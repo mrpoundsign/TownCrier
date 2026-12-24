@@ -1,0 +1,18 @@
+﻿[package]
+name = "tc-backup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tc-config = { workspace = true }
+tc-eventlog = { workspace = true }
+tc-logging = { workspace = true }
+thiserror = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

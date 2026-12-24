@@ -1,0 +1,1050 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TownCrier — Multi-Language Voice Subtitles</title>
+<style>
+  :root {
+    --bg: rgba(15, 23, 42, 0.90);
+    --border: rgba(56, 189, 248, 0.50);
+    --text: #F8FAFC;
+    --orig-text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --badge-bg: rgba(56, 189, 248, 0.18);
+    --badge-border: rgba(56, 189, 248, 0.42);
+    --orig-badge-bg: rgba(56, 189, 248, 0.32);
+    --orig-badge-text: #F8FAFC;
+    --row-divider: rgba(51, 65, 85, 0.55);
+    --pill-bg: rgba(15, 23, 42, 0.85);
+    --pill-text: #38BDF8;
+    --card-radius: 14px;
+    --scale: 1;
+    --sub-max-lines: 2;
+    --sub-text-align: left;
+    --sub-text-align-last: auto;
+    --sub-row-justify: flex-start;
+    --sub-text-flex: 1 1 auto;
+    --sub-pill-align: center;
+    --sub-flex-dir: column;
+    --sub-flex-justify: flex-end;
+    --sub-overflow: visible;
+    --sub-card-max-height: none;
+    --sub-card-flex-shrink: 0;
+    --sub-card-min-height: auto;
+    --sub-rows-overflow-y: visible;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    font-family: 'Segoe UI', 'Yu Gothic UI', 'Meiryo', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', Inter, system-ui, -apple-system, sans-serif;
+    color: var(--text);
+  }
+  .stage {
+    position: fixed;
+    inset: 0;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: stretch;
+    overflow: hidden;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .stage.top {
+    justify-content: flex-start;
+  }
+  .stage.left {
+    align-items: flex-start;
+  }
+  .mic-pill {
+    align-self: var(--sub-pill-align);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--pill-bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 5px 14px;
+    font-size: calc(0.80rem * var(--scale));
+    font-weight: 700;
+    color: var(--pill-text);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+  .mic-pill.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .eq {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2.5px;
+    height: 12px;
+  }
+  .eq span {
+    width: 3px;
+    background: var(--pill-text);
+    border-radius: 2px;
+    animation: bounce 0.8s ease-in-out infinite;
+  }
+  .eq span:nth-child(1) { height: 5px; animation-delay: 0s; }
+  .eq span:nth-child(2) { height: 12px; animation-delay: 0.15s; }
+  .eq span:nth-child(3) { height: 8px; animation-delay: 0.30s; }
+  @keyframes bounce {
+    0%, 100% { transform: scaleY(0.45); }
+    50% { transform: scaleY(1); }
+  }
+  .card {
+    width: 100%;
+    max-width: none;
+    display: flex;
+    flex-direction: column;
+    max-height: var(--sub-card-max-height);
+    flex-shrink: var(--sub-card-flex-shrink);
+    min-height: var(--sub-card-min-height);
+    background: var(--bg);
+    border: 1.5px solid var(--border);
+    border-radius: var(--card-radius);
+    padding: 14px 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58), 0 0 22px rgba(56, 189, 248, 0.14);
+    backdrop-filter: blur(10px);
+    transform: translateY(14px);
+    opacity: 0;
+    transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .stage.top .card {
+    transform: translateY(-14px);
+  }
+  .card.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: var(--sub-rows-overflow-y);
+    min-height: 0;
+    scrollbar-width: none;
+  }
+  .rows::-webkit-scrollbar {
+    display: none;
+  }
+  .rows.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+  }
+  .rows.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
+  .rows.fade-top.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
+  }
+  .lang-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: var(--sub-row-justify);
+    gap: 12px;
+    padding-top: 8px;
+    border-top: 1px solid var(--row-divider);
+  }
+  .lang-row:first-child {
+    padding-top: 0;
+    border-top: none;
+  }
+  .lang-badge {
+    flex: 0 0 auto;
+    min-width: calc(42px * var(--scale));
+    text-align: center;
+    font-size: calc(0.74rem * var(--scale));
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--badge-bg);
+    border: 1px solid var(--badge-border);
+    color: var(--accent);
+  }
+  .lang-row.original .lang-badge {
+    background: var(--orig-badge-bg);
+    color: var(--orig-badge-text);
+  }
+  .lang-text {
+    flex: var(--sub-text-flex);
+    font-size: calc(1.24rem * var(--scale));
+    line-height: 1.42;
+    font-weight: 600;
+    color: var(--text);
+    text-align: var(--sub-text-align);
+    text-align-last: var(--sub-text-align-last);
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
+    word-break: break-word;
+  }
+  .lang-row.original .lang-text {
+    color: var(--orig-text);
+  }
+  .card.line-clamped .lang-row {
+    align-items: flex-start;
+  }
+  .card.line-clamped .lang-badge {
+    margin-top: calc(0.22rem * var(--scale));
+  }
+  .card.line-clamped .lang-text {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    max-height: calc(var(--sub-max-lines) * 1.42em + 6px);
+    padding: 3px 5px;
+    margin: -3px -5px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .card.line-clamped .lang-text::-webkit-scrollbar {
+    display: none;
+  }
+  .lang-text.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 100%);
+  }
+  .lang-text.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 14px), transparent 100%);
+  }
+  .lang-text.fade-top.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 calc(100% - 14px), transparent 100%);
+  }
+  .card.partial .provisional-tail {
+    opacity: 0.82;
+    font-style: italic;
+  }
+  .card.partial .provisional-tail::after {
+    content: ' …';
+    opacity: 0.7;
+  }
+  .card.partial.partial-blocks .provisional-tail,
+  .card.partial.partial-garbled .provisional-tail {
+    opacity: 0.92;
+    font-style: normal;
+  }
+  .card.partial.partial-blocks .provisional-tail::after,
+  .card.partial.partial-garbled .provisional-tail::after {
+    content: none;
+  }
+  .partial-blocks-wrap {
+    display: inline;
+  }
+  .partial-block {
+    display: inline-block;
+    height: 0.86em;
+    border-radius: 5px;
+    vertical-align: -0.1em;
+    background: linear-gradient(90deg, rgba(248, 250, 252, 0.20) 0%, rgba(56, 189, 248, 0.54) 50%, rgba(248, 250, 252, 0.20) 100%);
+    background-size: 200% 100%;
+    animation: tcPartialShimmer 1.35s ease-in-out infinite;
+  }
+  .partial-garble {
+    font-family: ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
+    letter-spacing: 0.03em;
+    animation: tcGarblePulse 1.1s ease-in-out infinite;
+  }
+  @keyframes tcPartialShimmer {
+    0% { background-position: 180% 0; opacity: 0.65; }
+    50% { opacity: 0.96; }
+    100% { background-position: -20% 0; opacity: 0.65; }
+  }
+  @keyframes tcGarblePulse {
+    0%, 100% { opacity: 0.78; }
+    50% { opacity: 1; }
+  }
+</style>
+<style id="customOverlayCSS"></style>
+<style id="standaloneFitOverride">
+  :root {
+    --sub-flex-dir: column !important;
+    --sub-flex-justify: flex-end !important;
+    --sub-overflow: hidden !important;
+    --sub-card-max-height: none !important;
+    --sub-card-flex-shrink: 0 !important;
+    --sub-card-min-height: auto !important;
+    --sub-rows-overflow-y: visible !important;
+  }
+</style>
+</head>
+<body>
+<div id="stage" class="stage">
+  <div id="micPill" class="mic-pill" aria-hidden="true">
+    <div class="eq"><span></span><span></span><span></span></div>
+    <span>Listening</span>
+  </div>
+  <div id="card" class="card" role="region" aria-live="polite">
+    <div id="rows" class="rows"></div>
+  </div>
+</div>
+<script>
+(function() {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token') || '';
+  const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
+  const posOverride = (params.get('pos') || params.get('position') || '').toLowerCase();
+  const alignOverride = (params.get('align') || '').toLowerCase();
+  const fadeOverride = params.has('fade') ? parseInt(params.get('fade'), 10) : null;
+  const scaleOverride = params.has('scale') ? parseInt(params.get('scale'), 10) : null;
+  const partialOverride = (params.get('partial') || '').trim().toLowerCase();
+  const edgeFadeOverride = params.has('edgefade') ? (params.get('edgefade') !== '0' && params.get('edgefade') !== 'false') : null;
+  let maxLinesOverride = null;
+  if (params.has('lines')) {
+    const rawLines = (params.get('lines') || '').trim().toLowerCase();
+    if (rawLines === '0' || rawLines === '-1' || rawLines === 'none' || rawLines === 'unlimited' || rawLines === 'off' || rawLines === 'all') {
+      maxLinesOverride = -1;
+    } else {
+      const parsedLines = parseInt(rawLines, 10);
+      if (!isNaN(parsedLines) && parsedLines >= 1) {
+        maxLinesOverride = Math.min(12, parsedLines);
+      }
+    }
+  }
+  const langsOverride = (params.get('langs') || '')
+    .split(',')
+    .map(function(s) { return s.trim().toLowerCase(); })
+    .filter(Boolean)
+    .map(function(c) { return (c === 'fil' || c === 'tgl') ? 'tl' : c; });
+
+  const stage = document.getElementById('stage');
+  const micPill = document.getElementById('micPill');
+  const card = document.getElementById('card');
+  const rowsEl = document.getElementById('rows');
+  const customStyleEl = document.getElementById('customOverlayCSS');
+
+  let fadeSeconds = 10;
+  let fadeTimer = null;
+  let partialMode = 'italic';
+  let overflowMode = 'overflow';
+  let edgeFade = (edgeFadeOverride !== null) ? edgeFadeOverride : true;
+  let maxLines = 2;
+  let garbleTimer = null;
+  let garbleEntries = [];
+  const MAX_ROLLING_UTTS = 50;
+  let scrollTimer = null;
+  let scrollRaf = 0;
+  let langScrollRafs = [];
+  let stalePartialTimer = null;
+  let rollingUtts = [];
+  let loadedOverlayRev = '';
+
+  const GARBLE_ASCII = '▓▒░#*+=~%?&@0123456789ABCDEF';
+  const GARBLE_WIDE = '▓▒░◇◆▪▫■□';
+  const GARBLE_PUNCT_RE = /^[\s.,!?;:'"()[\]{}…—–\-¡¿、。！？「」『』]$/;
+
+  function normalizePartialMode(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    if (v === 'off' || v === 'none' || v === 'hidden' || v === 'disabled') return 'off';
+    if (v === 'blocks' || v === 'block' || v === 'redact' || v === 'redacted' || v === 'bars') return 'blocks';
+    if (v === 'garbled' || v === 'garble' || v === 'scramble' || v === 'scrambled' || v === 'cipher' || v === 'decode') return 'garbled';
+    if (v === 'confirmed' || v === 'stable' || v === 'hide_tail' || v === 'progressive') return 'confirmed';
+    if (v === 'italic' || v === 'italics' || v === 'text' || v === 'live') return 'italic';
+    return '';
+  }
+
+  function garbleChar(ch) {
+    if (!ch || GARBLE_PUNCT_RE.test(ch)) return ch;
+    const pool = ch.charCodeAt(0) > 0x2E80 ? GARBLE_WIDE : GARBLE_ASCII;
+    return pool.charAt(Math.floor(Math.random() * pool.length));
+  }
+
+  function makeGarbledString(orig) {
+    let out = '';
+    for (let i = 0; i < orig.length; i++) {
+      out += garbleChar(orig[i]);
+    }
+    return out;
+  }
+
+  function stopGarble() {
+    if (garbleTimer) {
+      clearInterval(garbleTimer);
+      garbleTimer = null;
+    }
+    garbleEntries = [];
+  }
+
+  function startGarble() {
+    if (garbleTimer || garbleEntries.length === 0) return;
+    garbleTimer = setInterval(function() {
+      garbleEntries.forEach(function(item) {
+        if (!item.el || !item.el.isConnected) return;
+        const cur = item.chars;
+        for (let i = 0; i < cur.length; i++) {
+          if (!GARBLE_PUNCT_RE.test(item.orig[i]) && Math.random() < 0.42) {
+            cur[i] = garbleChar(item.orig[i]);
+          }
+        }
+        item.el.textContent = cur.join('');
+      });
+    }, 95);
+  }
+
+  function renderBlocksInto(containerEl, text) {
+    const wrap = document.createElement('span');
+    wrap.className = 'partial-blocks-wrap';
+    const tokens = String(text || '').split(/(\s+)/);
+    let blockIdx = 0;
+    tokens.forEach(function(tok) {
+      if (!tok) return;
+      if (/^\s+$/.test(tok)) {
+        wrap.appendChild(document.createTextNode(tok));
+        return;
+      }
+      let units = 0;
+      for (let i = 0; i < tok.length; i++) {
+        units += tok.charCodeAt(i) > 0x2E80 ? 1.65 : 0.85;
+      }
+      const wCh = Math.max(1.8, Math.min(14, units)).toFixed(2);
+      const blk = document.createElement('span');
+      blk.className = 'partial-block';
+      blk.style.width = wCh + 'ch';
+      blk.style.animationDelay = ((blockIdx % 8) * 0.11).toFixed(2) + 's';
+      wrap.appendChild(blk);
+      blockIdx++;
+    });
+    containerEl.appendChild(wrap);
+  }
+
+  function updateEdgeFade() {
+    if (!rowsEl) return;
+    if (!edgeFade || overflowMode !== 'strict') {
+      rowsEl.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    const maxScroll = rowsEl.scrollHeight - rowsEl.clientHeight;
+    if (maxScroll <= 2) {
+      rowsEl.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    rowsEl.classList.toggle('fade-top', rowsEl.scrollTop > 2);
+    rowsEl.classList.toggle('fade-bottom', rowsEl.scrollTop < maxScroll - 2);
+  }
+
+  function updateLangEdgeFade(el) {
+    if (!el) return;
+    if (!edgeFade || maxLines < 2) {
+      el.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 2) {
+      el.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    el.classList.toggle('fade-top', el.scrollTop > 2);
+    el.classList.toggle('fade-bottom', el.scrollTop < maxScroll - 2);
+  }
+
+  function stopScroll() {
+    if (scrollTimer) {
+      clearTimeout(scrollTimer);
+      scrollTimer = null;
+    }
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+    if (langScrollRafs.length > 0) {
+      langScrollRafs.forEach(function(id) {
+        cancelAnimationFrame(id);
+      });
+      langScrollRafs = [];
+    }
+  }
+
+  function applyLayout(snap) {
+    const pos = posOverride || (snap && snap.position) || 'bottom';
+    const align = alignOverride || (snap && snap.align) || 'center';
+    stage.classList.toggle('top', pos === 'top');
+    stage.classList.toggle('left', align === 'left');
+
+    const rawScale = (scaleOverride !== null && !isNaN(scaleOverride)) ? scaleOverride : ((snap && snap.scale) || 100);
+    const cleanScale = Math.min(300, Math.max(50, rawScale));
+    document.documentElement.style.setProperty('--scale', (cleanScale / 100).toFixed(2));
+
+    if (fadeOverride !== null && !isNaN(fadeOverride)) {
+      fadeSeconds = fadeOverride;
+    } else if (snap && typeof snap.fade_seconds === 'number') {
+      fadeSeconds = snap.fade_seconds;
+    }
+    if (customStyleEl && snap) {
+      customStyleEl.textContent = snap.custom_css || '';
+    }
+    if (pos === 'top') {
+      const flexDir = getComputedStyle(stage).getPropertyValue('--sub-flex-dir').trim();
+      stage.style.justifyContent = (flexDir === 'column-reverse') ? 'flex-end' : 'flex-start';
+    } else {
+      stage.style.justifyContent = '';
+    }
+
+    let parsedStyle = {};
+    if (snap && snap.style_json) {
+      try {
+        parsedStyle = JSON.parse(snap.style_json) || {};
+      } catch (_) {
+        parsedStyle = {};
+      }
+    }
+    partialMode = normalizePartialMode(partialOverride) ||
+      normalizePartialMode(snap && snap.partial_mode) ||
+      normalizePartialMode(parsedStyle.subPartialMode) ||
+      'italic';
+    overflowMode = 'overflow';
+    edgeFade = false;
+    if (maxLinesOverride !== null) {
+      maxLines = maxLinesOverride;
+    } else if (snap && typeof snap.max_lines === 'number') {
+      if (snap.max_lines < 0) {
+        maxLines = -1;
+      } else if (snap.max_lines === 0) {
+        maxLines = 2;
+      } else {
+        maxLines = Math.min(12, Math.max(1, Math.round(snap.max_lines)));
+      }
+    } else {
+      maxLines = 2;
+    }
+    card.classList.toggle('line-clamped', maxLines > 0);
+    if (maxLines > 0) {
+      document.documentElement.style.setProperty('--sub-max-lines', String(maxLines));
+    } else {
+      document.documentElement.style.removeProperty('--sub-max-lines');
+    }
+  }
+
+  function clearFadeTimer() {
+    if (fadeTimer) {
+      clearTimeout(fadeTimer);
+      fadeTimer = null;
+    }
+  }
+
+  function stopStalePartialTimer() {
+    if (stalePartialTimer) {
+      clearTimeout(stalePartialTimer);
+      stalePartialTimer = null;
+    }
+  }
+
+  function hideCard(clearHistory) {
+    clearFadeTimer();
+    stopStalePartialTimer();
+    stopGarble();
+    stopScroll();
+    if (clearHistory) {
+      rollingUtts = [];
+    } else if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].isPartial) {
+      rollingUtts[rollingUtts.length - 1].isPartial = false;
+    }
+    card.classList.remove('visible', 'partial', 'partial-blocks', 'partial-garbled');
+    rowsEl.classList.remove('fade-top', 'fade-bottom');
+    rowsEl.querySelectorAll('.lang-text').forEach(function(el) {
+      el.classList.remove('fade-top', 'fade-bottom');
+    });
+  }
+
+  function scheduleFade() {
+    clearFadeTimer();
+    if (fadeSeconds > 0) {
+      fadeTimer = setTimeout(function() { hideCard(true); }, fadeSeconds * 1000);
+    }
+  }
+
+  function animateScrollTo(target, durationMs, onDone) {
+    stopScroll();
+    const start = rowsEl.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) <= 1 || durationMs <= 0) {
+      rowsEl.scrollTop = target;
+      updateEdgeFade();
+      if (onDone) onDone();
+      return;
+    }
+    const startTime = performance.now();
+    function step(now) {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      rowsEl.scrollTop = start + delta * eased;
+      updateEdgeFade();
+      if (t < 1) {
+        scrollRaf = requestAnimationFrame(step);
+      } else {
+        scrollRaf = 0;
+        if (onDone) onDone();
+      }
+    }
+    scrollRaf = requestAnimationFrame(step);
+  }
+
+  function animateLangScrollTo(el, target, durationMs) {
+    if (!el) return;
+    const start = el.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) <= 1 || durationMs <= 0) {
+      el.scrollTop = target;
+      updateLangEdgeFade(el);
+      return;
+    }
+    const startTime = performance.now();
+    let rafId = 0;
+    function step(now) {
+      if (!el.isConnected) {
+        rafId = 0;
+        return;
+      }
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      el.scrollTop = start + delta * eased;
+      updateLangEdgeFade(el);
+      if (t < 1) {
+        rafId = requestAnimationFrame(step);
+        langScrollRafs.push(rafId);
+      } else {
+        rafId = 0;
+      }
+    }
+    rafId = requestAnimationFrame(step);
+    langScrollRafs.push(rafId);
+  }
+
+  function applySubtitleScroll(prevScrollTop, prevLangScrollTop, wasVisible, preserveFadeTimer) {
+    stopScroll();
+    if (!preserveFadeTimer) {
+      scheduleFade();
+    }
+    rowsEl.querySelectorAll('.lang-row').forEach(function(row) {
+      const txtEl = row.querySelector('.lang-text');
+      if (!txtEl) return;
+      const code = row.dataset.lang || '';
+      if (maxLines > 0) {
+        const maxLangScroll = Math.max(0, txtEl.scrollHeight - txtEl.clientHeight);
+        if (maxLangScroll <= 2) {
+          txtEl.scrollTop = 0;
+          updateLangEdgeFade(txtEl);
+        } else {
+          const prev = (prevLangScrollTop && typeof prevLangScrollTop[code] === 'number') ? prevLangScrollTop[code] : null;
+          const startPos = (wasVisible && prev !== null) ? Math.min(prev, maxLangScroll) : Math.max(0, maxLangScroll - 28);
+          txtEl.scrollTop = startPos;
+          updateLangEdgeFade(txtEl);
+          const delta = maxLangScroll - startPos;
+          if (delta > 1) {
+            const dur = Math.max(140, Math.min(320, delta * 4));
+            animateLangScrollTo(txtEl, maxLangScroll, dur);
+          } else {
+            txtEl.scrollTop = maxLangScroll;
+            updateLangEdgeFade(txtEl);
+          }
+        }
+      } else {
+        txtEl.scrollTop = 0;
+        txtEl.classList.remove('fade-top', 'fade-bottom');
+      }
+    });
+    if (overflowMode !== 'strict') {
+      rowsEl.scrollTop = 0;
+      updateEdgeFade();
+      return;
+    }
+    const maxScroll = Math.max(0, rowsEl.scrollHeight - rowsEl.clientHeight);
+    if (maxScroll <= 2) {
+      rowsEl.scrollTop = 0;
+      updateEdgeFade();
+      return;
+    }
+    const startPos = wasVisible ? Math.min(prevScrollTop || 0, maxScroll) : Math.max(0, maxScroll - 28);
+    rowsEl.scrollTop = startPos;
+    updateEdgeFade();
+    const delta = maxScroll - startPos;
+    if (delta > 1) {
+      const dur = Math.max(140, Math.min(320, delta * 4));
+      animateScrollTo(maxScroll, dur);
+    } else {
+      rowsEl.scrollTop = maxScroll;
+      updateEdgeFade();
+    }
+  }
+
+  function setSpeaking(active) {
+    micPill.classList.toggle('visible', !!active);
+  }
+
+  function selectLines(lines) {
+    if (!Array.isArray(lines) || lines.length === 0) return [];
+    if (langsOverride.length === 0) return lines;
+    const byLang = {};
+    lines.forEach(function(ln) {
+      if (ln && ln.lang) byLang[ln.lang.toLowerCase()] = ln;
+    });
+    const out = [];
+    langsOverride.forEach(function(code) {
+      if (byLang[code]) out.push(byLang[code]);
+    });
+    return out;
+  }
+
+  function joinUtteranceSep(prevText, nextText) {
+    if (!prevText || !nextText) return '';
+    if (/\s$/.test(prevText) || /^\s/.test(nextText)) return '';
+    const lastCh = prevText.charCodeAt(prevText.length - 1);
+    const firstCh = nextText.charCodeAt(0);
+    if (lastCh > 0x2E80 && firstCh > 0x2E80) return '';
+    return ' ';
+  }
+
+  function upsertRollingUtterance(ev, chosenLines) {
+    const id = (ev && ev.id) || ('utt-' + Date.now());
+    const isPartial = !!(ev && ev.is_partial);
+    const linesByLang = Object.create(null);
+    const langOrder = [];
+    chosenLines.forEach(function(ln) {
+      const code = (ln.lang || 'en').toLowerCase();
+      if (!linesByLang[code]) langOrder.push(code);
+      linesByLang[code] = ln;
+    });
+    const entry = { id: id, isPartial: isPartial, linesByLang: linesByLang, langOrder: langOrder };
+
+    if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].id === id) {
+      rollingUtts[rollingUtts.length - 1] = entry;
+      return;
+    }
+    if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].isPartial) {
+      rollingUtts.pop();
+    }
+    rollingUtts.push(entry);
+    while (rollingUtts.length > MAX_ROLLING_UTTS) {
+      rollingUtts.shift();
+    }
+  }
+
+  function renderRollingDOM(preserveFadeTimer) {
+    if (rollingUtts.length === 0) return;
+    const visibleUtts = rollingUtts;
+    const prevScrollTop = rowsEl.scrollTop;
+    const prevLangScrollTop = Object.create(null);
+    rowsEl.querySelectorAll('.lang-row').forEach(function(row) {
+      const code = row.dataset.lang;
+      const txtEl = row.querySelector('.lang-text');
+      if (code && txtEl) {
+        prevLangScrollTop[code] = txtEl.scrollTop;
+      }
+    });
+    const wasVisible = card.classList.contains('visible');
+    const mode = normalizePartialMode(partialMode) || 'italic';
+    const latestPartial = !!visibleUtts[visibleUtts.length - 1].isPartial;
+
+    if (!preserveFadeTimer) {
+      clearFadeTimer();
+    }
+    stopStalePartialTimer();
+    stopGarble();
+    stopScroll();
+    rowsEl.innerHTML = '';
+
+    let baseOrder = [];
+    for (let i = visibleUtts.length - 1; i >= 0; i--) {
+      if (visibleUtts[i].langOrder.length > baseOrder.length) {
+        baseOrder = visibleUtts[i].langOrder;
+      }
+    }
+    const langOrder = baseOrder.slice();
+    visibleUtts.forEach(function(u) {
+      u.langOrder.forEach(function(c) {
+        if (langOrder.indexOf(c) === -1) langOrder.push(c);
+      });
+    });
+
+    langOrder.forEach(function(code) {
+      let badgeLabel = code.toUpperCase();
+      let isOrig = false;
+      const txt = document.createElement('span');
+      txt.className = 'lang-text';
+      let prevRenderedText = '';
+
+      visibleUtts.forEach(function(u) {
+        const ln = u.linesByLang[code];
+        if (!ln) return;
+        if (ln.label) badgeLabel = ln.label;
+        if (ln.is_original) isOrig = true;
+
+        if (!u.isPartial) {
+          const text = ln.text || '';
+          if (!text) return;
+          const sep = joinUtteranceSep(prevRenderedText, text);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + text;
+          txt.appendChild(cSpan);
+          prevRenderedText = text;
+          return;
+        }
+
+        if (mode === 'off') return;
+        const hasSplit = (typeof ln.confirmed_text === 'string' && ln.confirmed_text.length > 0) ||
+          (typeof ln.provisional_text === 'string' && ln.provisional_text.length > 0);
+        const confirmed = hasSplit ? (ln.confirmed_text || '') : '';
+        const provisional = hasSplit ? (ln.provisional_text || '') : (ln.text || '');
+
+        if (mode === 'confirmed') {
+          const cleanConf = confirmed.replace(/\s+$/, '');
+          if (!cleanConf) return;
+          const sep = joinUtteranceSep(prevRenderedText, cleanConf);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + cleanConf;
+          txt.appendChild(cSpan);
+          prevRenderedText = cleanConf;
+          return;
+        }
+
+        if (confirmed) {
+          const sep = joinUtteranceSep(prevRenderedText, confirmed);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + confirmed;
+          txt.appendChild(cSpan);
+          prevRenderedText = confirmed;
+        }
+        if (provisional) {
+          const sep = joinUtteranceSep(prevRenderedText, provisional);
+          if (sep) txt.appendChild(document.createTextNode(sep));
+          const pSpan = document.createElement('span');
+          pSpan.className = 'provisional-tail';
+          if (mode === 'blocks') {
+            renderBlocksInto(pSpan, provisional);
+          } else if (mode === 'garbled') {
+            const gSpan = document.createElement('span');
+            gSpan.className = 'partial-garble';
+            const chars = Array.from(makeGarbledString(provisional));
+            gSpan.textContent = chars.join('');
+            pSpan.appendChild(gSpan);
+            garbleEntries.push({ el: gSpan, orig: Array.from(provisional), chars: chars });
+          } else {
+            pSpan.textContent = provisional;
+          }
+          txt.appendChild(pSpan);
+          prevRenderedText = provisional;
+        }
+      });
+
+      if (txt.childNodes.length === 0) return;
+      const row = document.createElement('div');
+      row.className = 'lang-row' + (isOrig ? ' original' : '');
+      row.dataset.lang = code;
+      const badge = document.createElement('span');
+      badge.className = 'lang-badge';
+      badge.textContent = badgeLabel;
+      row.appendChild(badge);
+      row.appendChild(txt);
+      rowsEl.appendChild(row);
+    });
+
+    const hasActiveTail = latestPartial && mode !== 'off' && mode !== 'confirmed';
+    card.classList.toggle('partial', hasActiveTail);
+    card.classList.toggle('partial-blocks', hasActiveTail && mode === 'blocks');
+    card.classList.toggle('partial-garbled', hasActiveTail && mode === 'garbled');
+    card.classList.add('visible');
+
+    if (hasActiveTail && mode === 'garbled' && garbleEntries.length > 0) {
+      startGarble();
+    }
+    if (latestPartial && !preserveFadeTimer) {
+      stalePartialTimer = setTimeout(function() {
+        stalePartialTimer = null;
+        if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].isPartial) {
+          rollingUtts[rollingUtts.length - 1].isPartial = false;
+          renderRollingDOM(true);
+        }
+      }, 4000);
+    }
+    applySubtitleScroll(prevScrollTop, prevLangScrollTop, wasVisible, preserveFadeTimer);
+  }
+
+  function renderSubtitle(ev) {
+    const chosen = selectLines(ev && ev.lines);
+    if (chosen.length === 0) return;
+
+    const isPartial = !!(ev && ev.is_partial);
+    const mode = normalizePartialMode(partialMode) || 'italic';
+    if (isPartial && mode === 'off') {
+      return;
+    }
+    if (isPartial && mode === 'confirmed') {
+      const hasAnyConfirmed = chosen.some(function(ln) {
+        return ln && typeof ln.confirmed_text === 'string' && ln.confirmed_text.trim().length > 0;
+      });
+      if (!hasAnyConfirmed) return;
+    }
+    upsertRollingUtterance(ev, chosen);
+    renderRollingDOM();
+  }
+
+  function loadSnapshot() {
+    const url = '/api/overlay/subtitles' + (token ? '?token=' + encodeURIComponent(token) + '&' : '?') + '_ts=' + Date.now();
+    return fetch(url, { cache: 'no-store' })
+      .then(function(r) { return r.json(); })
+      .then(function(snap) {
+        if (snap && snap.overlay_rev) {
+          if (!loadedOverlayRev) {
+            loadedOverlayRev = snap.overlay_rev;
+          } else if (loadedOverlayRev !== snap.overlay_rev) {
+            window.location.reload();
+            return;
+          }
+        }
+        applyLayout(snap);
+        if (isPreview) {
+          setSpeaking(true);
+          const langs = (snap && Array.isArray(snap.target_languages) && snap.target_languages.length > 0) ? snap.target_languages : ['en', 'es', 'ja'];
+          const sampleMap = {
+            en: { label: 'EN', text: 'Hello everyone! Welcome to the stream today.', orig: true },
+            es: { label: 'ES', text: '¡Hola a todos! Bienvenidos a la transmisión de hoy.', orig: false },
+            ja: { label: 'JA', text: '皆さんこんにちは！今日の配信へようこそ。', orig: false },
+            tl: { label: 'TL', text: 'Kumusta kayong lahat! Maligayang pagdating sa stream.', orig: false }
+          };
+          const lines = langs.map(function(code, idx) {
+            const c = String(code || '').toLowerCase();
+            const item = sampleMap[c] || { label: c.toUpperCase(), text: 'Live subtitle preview text (' + c.toUpperCase() + ')', orig: idx === 0 };
+            return { lang: c, label: item.label, text: item.text, is_original: idx === 0 || item.orig };
+          });
+          rollingUtts = [];
+          upsertRollingUtterance({ id: 'preview-sub', is_partial: false }, lines);
+          renderRollingDOM(true);
+          clearFadeTimer();
+          return;
+        }
+        setSpeaking(snap && snap.speaking);
+        if (snap && snap.latest && Array.isArray(snap.latest.lines) && snap.latest.lines.length > 0) {
+          const last = rollingUtts.length > 0 ? rollingUtts[rollingUtts.length - 1] : null;
+          if (!last || last.id !== snap.latest.id || last.isPartial !== !!snap.latest.is_partial) {
+            renderSubtitle(snap.latest);
+            return;
+          }
+        }
+        if (card.classList.contains('visible') && rollingUtts.length > 0) {
+          if (partialMode === 'off' && rollingUtts[rollingUtts.length - 1].isPartial) {
+            rollingUtts.pop();
+          }
+          if (rollingUtts.length === 0) {
+            hideCard(true);
+            rowsEl.innerHTML = '';
+          } else {
+            renderRollingDOM(true);
+          }
+        }
+      })
+      .catch(function() {});
+  }
+
+  let sseDisconnected = false;
+  let subES = null;
+  let subReconnectTimer = null;
+  let pageUnloading = false;
+
+  function closeSSE() {
+    pageUnloading = true;
+    if (subReconnectTimer) {
+      clearTimeout(subReconnectTimer);
+      subReconnectTimer = null;
+    }
+    if (subES) {
+      try { subES.close(); } catch (_) {}
+      subES = null;
+    }
+  }
+  window.addEventListener('beforeunload', closeSSE);
+  window.addEventListener('pagehide', closeSSE);
+  window.addEventListener('message', function(ev) {
+    if (ev.origin === window.location.origin && ev.data && ev.data.type === 'tc:overlay:close') {
+      closeSSE();
+    }
+  });
+  window.addEventListener('resize', function() {
+    if (maxLines > 0) {
+      rowsEl.querySelectorAll('.lang-text').forEach(function(el) {
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        updateLangEdgeFade(el);
+      });
+    }
+    if (overflowMode === 'strict') {
+      rowsEl.scrollTop = Math.max(0, rowsEl.scrollHeight - rowsEl.clientHeight);
+      updateEdgeFade();
+    }
+  });
+
+  function connectSSE() {
+    if (pageUnloading) return;
+    if (subReconnectTimer) {
+      clearTimeout(subReconnectTimer);
+      subReconnectTimer = null;
+    }
+    if (subES) {
+      try { subES.close(); } catch (_) {}
+      subES = null;
+    }
+    const url = '/api/overlay/subtitles/stream' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const es = new EventSource(url);
+    subES = es;
+    es.onopen = function() {
+      if (sseDisconnected) {
+        sseDisconnected = false;
+        loadSnapshot();
+      }
+    };
+    es.onmessage = function(e) {
+      try {
+        const ev = JSON.parse(e.data);
+        switch (ev.kind) {
+          case 'speaking':
+            setSpeaking(ev.speaking);
+            break;
+          case 'subtitle':
+            if (!ev.is_partial) {
+              setSpeaking(false);
+            }
+            renderSubtitle(ev);
+            break;
+          case 'clear':
+            setSpeaking(false);
+            hideCard(true);
+            rowsEl.innerHTML = '';
+            break;
+          case 'reload':
+            loadSnapshot();
+            break;
+        }
+      } catch (_) {}
+    };
+    es.onerror = function() {
+      sseDisconnected = true;
+      if (subES === es) {
+        subES = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (!pageUnloading && !subReconnectTimer) {
+        subReconnectTimer = setTimeout(connectSSE, 2000);
+      }
+    };
+  }
+
+  loadSnapshot().then(connectSSE, connectSSE);
+})();
+</script>
+</body>
+</html>

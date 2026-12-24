@@ -1,0 +1,3834 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TownCrier — OBS Overlay Style Designer</title>
+<style>
+  :root {
+    --ui-bg: #0B1120;
+    --ui-surface: #0F172A;
+    --ui-border: #334155;
+    --ui-text: #F8FAFC;
+    --ui-muted: #94A3B8;
+    --ui-accent: #38BDF8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--ui-bg);
+    color: var(--ui-text);
+    font-family: 'Segoe UI', 'Yu Gothic UI', 'Meiryo', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', Inter, system-ui, -apple-system, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    background: var(--ui-surface);
+    border-bottom: 1px solid var(--ui-border);
+    padding: 14px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  header h1 {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: var(--ui-accent);
+  }
+  header p {
+    font-size: 0.85rem;
+    color: var(--ui-muted);
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .tab-bar {
+    display: flex;
+    background: #090D16;
+    border: 1px solid var(--ui-border);
+    border-radius: 10px;
+    padding: 3px;
+    gap: 4px;
+  }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    color: var(--ui-muted);
+    padding: 7px 14px;
+    border-radius: 7px;
+    font-size: 0.86rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 140ms ease;
+  }
+  .tab-btn:hover {
+    color: var(--ui-text);
+    background: rgba(51, 65, 85, 0.45);
+  }
+  .tab-btn.active {
+    background: var(--ui-accent);
+    color: #090D16;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--ui-border);
+    background: #1E293B;
+    color: var(--ui-text);
+    padding: 8px 14px;
+    border-radius: 8px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    transition: all 150ms ease;
+  }
+  button:hover {
+    border-color: var(--ui-accent);
+    background: #334155;
+  }
+  .status-pill {
+    font-size: 0.84rem;
+    color: #34D399;
+    font-weight: 600;
+  }
+  .main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 390px 1fr;
+    gap: 20px;
+    padding: 20px 24px;
+  }
+  @media (max-width: 960px) {
+    .main { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--ui-surface);
+    border: 1px solid var(--ui-border);
+    border-radius: 12px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .panel h2 {
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: var(--ui-accent);
+    border-bottom: 1px solid rgba(51, 65, 85, 0.6);
+    padding-bottom: 6px;
+  }
+  .field-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 0.88rem;
+  }
+  .field-row label {
+    color: var(--ui-text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+  }
+  input[type="color"] {
+    width: 38px;
+    height: 28px;
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    background: transparent;
+    cursor: pointer;
+  }
+  input[type="range"] {
+    width: 130px;
+    accent-color: var(--ui-accent);
+  }
+  input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--ui-accent);
+    cursor: pointer;
+  }
+  .preview-stage {
+    position: relative;
+    flex: 1;
+    min-height: 460px;
+    border-radius: 12px;
+    border: 1px solid var(--ui-border);
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+  }
+  .preview-stage.checker {
+    background-image:
+      linear-gradient(45deg, #1e293b 25%, transparent 25%),
+      linear-gradient(-45deg, #1e293b 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #1e293b 75%),
+      linear-gradient(-45deg, transparent 75%, #1e293b 75%);
+    background-size: 24px 24px;
+    background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+    background-color: #0f172a;
+  }
+  .preview-stage.dark { background: #090D16; }
+  .preview-stage.light { background: #E2E8F0; }
+
+  /* Chat & TTS Overlay Classes inside Preview */
+  .preview-scope {
+    --bg: rgba(15, 23, 42, 0.92);
+    --border: rgba(56, 189, 248, 0.48);
+    --bg-row: rgba(15, 23, 42, 0.86);
+    --bg-paid: rgba(30, 41, 59, 0.94);
+    --border-row: rgba(51, 65, 85, 0.65);
+    --border-paid: rgba(56, 189, 248, 0.75);
+    --text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --trans-color: #BAE6FD;
+    --font-scale: 1;
+    --card-radius: 10px;
+    font-size: calc(15px * var(--font-scale));
+    color: var(--text);
+  }
+  .preview-scope .card {
+    max-width: 680px;
+    background: var(--bg);
+    border: 1.5px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    margin-bottom: 18px;
+  }
+  .preview-scope .header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .preview-scope .badge, .preview-scope .plat, .preview-scope .badge-icon, .preview-scope .plat-icon {
+    display: inline-block;
+    font-size: 0.72em;
+    font-weight: 800;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: #334155;
+    color: #F8FAFC;
+  }
+  .preview-scope .plat { margin-right: 6px; }
+  .preview-scope .badge-icon, .preview-scope .plat-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    background: transparent;
+    width: 1.2em;
+    height: 1.2em;
+    vertical-align: middle;
+  }
+  .preview-scope .plat-icon { margin-right: 5px; margin-top: -0.12em; }
+  .preview-scope .badge-icon svg, .preview-scope .plat-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .preview-scope .avatar {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    width: 1.45em;
+    height: 1.45em;
+    border-radius: 50%;
+    vertical-align: middle;
+    margin-right: 6px;
+    margin-top: -0.15em;
+    font-size: 0.78em;
+    font-weight: 800;
+    color: #0F172A;
+    border: 1px solid rgba(248, 250, 252, 0.25);
+  }
+  .preview-scope .badge.twitch, .preview-scope .plat.twitch { background: #9146FF; }
+  .preview-scope .badge.youtube, .preview-scope .plat.youtube { background: #FF0033; }
+  .preview-scope .badge.kick, .preview-scope .plat.kick { background: #53FC18; color: #090D16; }
+  .preview-scope .badge.tiktok, .preview-scope .plat.tiktok { background: #00F2FE; color: #090D16; }
+  .preview-scope .speaker, .preview-scope .user {
+    font-weight: 700;
+    color: var(--accent);
+    margin-right: 6px;
+  }
+  .preview-scope .voice-pill {
+    font-size: 0.74rem;
+    color: var(--muted);
+    background: rgba(148, 163, 184, 0.14);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .preview-scope .caption {
+    font-size: 1.15em;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .preview-scope .feed {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: 520px;
+  }
+  .preview-scope .msg {
+    background: var(--bg-row);
+    border: 1px solid var(--border-row);
+    border-radius: var(--card-radius);
+    padding: 8px 12px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+    line-height: 1.38;
+  }
+  .preview-scope .msg.paid {
+    background: var(--bg-paid);
+    border-color: var(--border-paid);
+  }
+  .preview-scope .msg.like {
+    border-color: rgba(254, 44, 85, 0.55);
+    padding: 6px 12px;
+  }
+  .preview-scope .text { color: var(--text); }
+  .preview-scope .trans {
+    display: block;
+    font-size: 0.9em;
+    color: var(--trans-color);
+    margin-top: 2px;
+  }
+  .preview-scope .status {
+    float: right;
+    font-size: 0.78em;
+    color: var(--muted);
+    margin-left: 8px;
+  }
+  .preview-scope .emote {
+    display: inline-block;
+    height: 1.45em;
+    width: auto;
+    max-width: 3.5em;
+    vertical-align: middle;
+    object-fit: contain;
+    margin: -0.15em 0.12em;
+  }
+  .preview-scope .cheermote {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    vertical-align: middle;
+    margin: 0 0.12em;
+  }
+  .preview-scope .cheermote .emote {
+    margin: -0.15em 0;
+  }
+  .preview-scope .cheermote-bits {
+    font-size: 0.85em;
+    font-weight: 800;
+    line-height: 1;
+  }
+
+  /* Voice Subtitles Overlay Classes inside Preview */
+  #previewSubtitlesView {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 100%;
+    flex: 1;
+  }
+  .sub-preview-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: min(820px, 100%);
+    gap: 12px;
+    font-size: 0.80rem;
+    color: var(--ui-muted);
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(51, 65, 85, 0.75);
+    border-radius: 8px;
+    padding: 6px 12px;
+  }
+  .sub-preview-toolbar label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: var(--ui-text);
+  }
+  .sub-preview-box {
+    width: min(820px, 100%);
+    height: 240px;
+    border: 1px dashed rgba(56, 189, 248, 0.40);
+    border-radius: 10px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .subtitles-preview-scope {
+    --bg: rgba(15, 23, 42, 0.90);
+    --border: rgba(56, 189, 248, 0.50);
+    --text: #F8FAFC;
+    --orig-text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --badge-bg: rgba(56, 189, 248, 0.18);
+    --badge-border: rgba(56, 189, 248, 0.42);
+    --orig-badge-bg: rgba(56, 189, 248, 0.32);
+    --orig-badge-text: #F8FAFC;
+    --row-divider: rgba(51, 65, 85, 0.55);
+    --pill-bg: rgba(15, 23, 42, 0.85);
+    --pill-text: #38BDF8;
+    --card-radius: 14px;
+    --scale: 1;
+    --sub-text-align: left;
+    --sub-text-align-last: auto;
+    --sub-row-justify: flex-start;
+    --sub-text-flex: 1 1 auto;
+    --sub-pill-align: center;
+    --sub-flex-dir: column;
+    --sub-flex-justify: flex-end;
+    --sub-overflow: visible;
+    --sub-card-max-height: none;
+    --sub-card-flex-shrink: 0;
+    --sub-card-min-height: auto;
+    --sub-rows-overflow-y: visible;
+    display: flex;
+    flex-direction: var(--sub-flex-dir);
+    align-items: stretch;
+    justify-content: var(--sub-flex-justify);
+    overflow: var(--sub-overflow);
+    gap: 10px;
+    width: 100%;
+    height: 100%;
+    flex: 1;
+  }
+  .subtitles-preview-scope .mic-pill {
+    align-self: var(--sub-pill-align);
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--pill-bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 5px 14px;
+    font-size: calc(0.80rem * var(--scale));
+    font-weight: 700;
+    color: var(--pill-text);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  }
+  .subtitles-preview-scope .eq {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2.5px;
+    height: 12px;
+  }
+  .subtitles-preview-scope .eq span {
+    width: 3px;
+    background: var(--pill-text);
+    border-radius: 2px;
+    animation: subBounce 0.8s ease-in-out infinite;
+  }
+  .subtitles-preview-scope .eq span:nth-child(1) { height: 5px; animation-delay: 0s; }
+  .subtitles-preview-scope .eq span:nth-child(2) { height: 12px; animation-delay: 0.15s; }
+  .subtitles-preview-scope .eq span:nth-child(3) { height: 8px; animation-delay: 0.30s; }
+  @keyframes subBounce {
+    0%, 100% { transform: scaleY(0.45); }
+    50% { transform: scaleY(1); }
+  }
+  .subtitles-preview-scope .card {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    max-height: var(--sub-card-max-height);
+    flex-shrink: var(--sub-card-flex-shrink);
+    min-height: var(--sub-card-min-height);
+    background: var(--bg);
+    border: 1.5px solid var(--border);
+    border-radius: var(--card-radius);
+    padding: 14px 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58), 0 0 22px rgba(56, 189, 248, 0.14);
+    backdrop-filter: blur(10px);
+  }
+  .subtitles-preview-scope .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: var(--sub-rows-overflow-y);
+    min-height: 0;
+    scrollbar-width: none;
+  }
+  .subtitles-preview-scope .rows::-webkit-scrollbar {
+    display: none;
+  }
+  .subtitles-preview-scope .rows.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+  }
+  .subtitles-preview-scope .rows.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
+  .subtitles-preview-scope .rows.fade-top.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
+  }
+  .subtitles-preview-scope .lang-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: var(--sub-row-justify);
+    gap: 12px;
+    padding-top: 8px;
+    border-top: 1px solid var(--row-divider);
+  }
+  .subtitles-preview-scope .lang-row:first-child {
+    padding-top: 0;
+    border-top: none;
+  }
+  .subtitles-preview-scope .lang-badge {
+    flex: 0 0 auto;
+    min-width: calc(42px * var(--scale));
+    text-align: center;
+    font-size: calc(0.74rem * var(--scale));
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--badge-bg);
+    border: 1px solid var(--badge-border);
+    color: var(--accent);
+  }
+  .subtitles-preview-scope .lang-row.original .lang-badge {
+    background: var(--orig-badge-bg);
+    color: var(--orig-badge-text);
+  }
+  .subtitles-preview-scope .lang-text {
+    flex: var(--sub-text-flex);
+    font-size: calc(1.24rem * var(--scale));
+    line-height: 1.42;
+    font-weight: 600;
+    color: var(--text);
+    text-align: var(--sub-text-align);
+    text-align-last: var(--sub-text-align-last);
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
+    word-break: break-word;
+  }
+  .subtitles-preview-scope .lang-row.original .lang-text {
+    color: var(--orig-text);
+  }
+  .subtitles-preview-scope .card.partial .provisional-tail {
+    opacity: 0.82;
+    font-style: italic;
+  }
+  .subtitles-preview-scope .card.partial .provisional-tail::after {
+    content: ' …';
+    opacity: 0.7;
+  }
+  .subtitles-preview-scope .card.partial.partial-blocks .provisional-tail,
+  .subtitles-preview-scope .card.partial.partial-garbled .provisional-tail {
+    opacity: 0.92;
+    font-style: normal;
+  }
+  .subtitles-preview-scope .card.partial.partial-blocks .provisional-tail::after,
+  .subtitles-preview-scope .card.partial.partial-garbled .provisional-tail::after {
+    content: none;
+  }
+  .subtitles-preview-scope .partial-blocks-wrap {
+    display: inline;
+  }
+  .subtitles-preview-scope .partial-block {
+    display: inline-block;
+    height: 0.86em;
+    border-radius: 5px;
+    vertical-align: -0.1em;
+    background: linear-gradient(90deg, rgba(248, 250, 252, 0.20) 0%, rgba(56, 189, 248, 0.54) 50%, rgba(248, 250, 252, 0.20) 100%);
+    background-size: 200% 100%;
+    animation: tcPartialShimmer 1.35s ease-in-out infinite;
+  }
+  .subtitles-preview-scope .partial-garble {
+    font-family: ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
+    letter-spacing: 0.03em;
+    animation: tcGarblePulse 1.1s ease-in-out infinite;
+  }
+  @keyframes tcPartialShimmer {
+    0% { background-position: 180% 0; opacity: 0.65; }
+    50% { opacity: 0.96; }
+    100% { background-position: -20% 0; opacity: 0.65; }
+  }
+  @keyframes tcGarblePulse {
+    0%, 100% { opacity: 0.78; }
+    50% { opacity: 1; }
+  }
+
+  /* Unified Canvas Layout Editor */
+  select, input[type="number"] {
+    background: #090D16;
+    color: var(--ui-text);
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 0.85rem;
+  }
+  .layout-stage-wrap {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 420px;
+  }
+  .layout-stage {
+    position: relative;
+    isolation: isolate;
+    width: 100%;
+    max-width: 960px;
+    aspect-ratio: 16 / 9;
+    border-radius: 10px;
+    border: 1.5px dashed rgba(56, 189, 248, 0.45);
+    overflow: hidden;
+    user-select: none;
+    background-image:
+      linear-gradient(to right, rgba(148, 163, 184, 0.08) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(148, 163, 184, 0.08) 1px, transparent 1px);
+    background-size: 5% 5%;
+  }
+  .drag-box {
+    position: absolute;
+    border: 2px solid rgba(56, 189, 248, 0.72);
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.76);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    cursor: move;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: border-color 120ms ease;
+  }
+  .drag-box.selected {
+    border-color: #34D399;
+    box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.28), 0 10px 26px rgba(0, 0, 0, 0.55);
+  }
+  .drag-box-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    background: rgba(30, 41, 59, 0.92);
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #38BDF8;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.65);
+  }
+  .drag-box.selected .drag-box-hdr {
+    color: #34D399;
+  }
+  .drag-box-body {
+    flex: 1;
+    padding: 8px 10px;
+    font-size: 0.78rem;
+    color: var(--ui-muted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    line-height: 1.35;
+  }
+  .resize-handle {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 16px;
+    height: 16px;
+    cursor: nwse-resize;
+    background: linear-gradient(135deg, transparent 45%, #38BDF8 45%, #38BDF8 65%, transparent 65%, transparent 80%, #38BDF8 80%);
+  }
+  .drag-box.selected .resize-handle {
+    background: linear-gradient(135deg, transparent 45%, #34D399 45%, #34D399 65%, transparent 65%, transparent 80%, #34D399 80%);
+  }
+  .center-guide-x, .center-guide-y {
+    position: absolute;
+    pointer-events: none;
+    z-index: 10000;
+    transition: border-color 120ms ease, opacity 120ms ease;
+  }
+  .center-guide-x {
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    border-left: 1px dashed rgba(56, 189, 248, 0.25);
+  }
+  .center-guide-y {
+    top: 50%;
+    left: 0;
+    right: 0;
+    border-top: 1px dashed rgba(56, 189, 248, 0.25);
+  }
+  .center-guide-x.active {
+    border-left: 1.5px solid #34D399;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
+  }
+  .center-guide-y.active {
+    border-top: 1.5px solid #34D399;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
+  }
+  .uni-align-row {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .uni-align-btn {
+    flex: 1 1 auto;
+    padding: 3px 6px;
+    font-size: 0.73rem;
+    border-radius: 5px;
+    text-align: center;
+  }
+  .uni-num-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+  }
+  .uni-num-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 0.70rem;
+    color: var(--ui-muted);
+  }
+  .uni-num-cell input[type="number"] {
+    width: 100%;
+    padding: 3px 4px;
+    font-size: 0.76rem;
+    font-variant-numeric: tabular-nums;
+  }
+  body.uni-reordering, body.uni-reordering * {
+    cursor: grabbing !important;
+  }
+  .uni-widget-list {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    --drop-marker-color: var(--ui-accent);
+  }
+  .uni-widget-list[data-drop]::before,
+  .uni-widget-list[data-drop]::after {
+    position: fixed;
+    pointer-events: none;
+    content: "";
+    z-index: 10001;
+  }
+  .uni-widget-list[data-drop]::before {
+    left: calc(var(--drop-x, 0px) - 7px);
+    top: calc(var(--drop-y, 0px) - 4px);
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    border: 2px solid var(--drop-marker-color);
+    background: var(--ui-surface);
+    box-sizing: border-box;
+  }
+  .uni-widget-list[data-drop]::after {
+    left: var(--drop-x, 0px);
+    top: calc(var(--drop-y, 0px) - 1px);
+    width: var(--drop-w, 0px);
+    height: 2px;
+    border-radius: 999px;
+    background: var(--drop-marker-color);
+  }
+  @media (forced-colors: active) {
+    .uni-widget-list[data-drop]::before {
+      border-color: Highlight;
+      background: Canvas;
+    }
+    .uni-widget-list[data-drop]::after {
+      background: Highlight;
+    }
+  }
+  .widget-cfg-card {
+    background: #090D16;
+    border: 1px solid var(--ui-border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    scroll-margin: 16px;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+  .widget-cfg-card:has(.uni-drag-handle:focus-visible) {
+    outline: 2px solid var(--ui-accent);
+    outline-offset: 2px;
+  }
+  .widget-cfg-card.uni-dragging {
+    position: relative;
+    z-index: 20;
+    opacity: 0.96;
+    scale: 1.02;
+    border-color: var(--ui-accent);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.6);
+    pointer-events: none;
+  }
+  .widget-cfg-card.uni-grabbed {
+    position: relative;
+    z-index: 20;
+    scale: 1.02;
+    border-color: #34D399;
+    box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.28), 0 10px 24px rgba(0, 0, 0, 0.55);
+  }
+  .uni-card-title-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .uni-drag-handle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ui-muted);
+    opacity: 0.72;
+    font-size: 0.85rem;
+    line-height: 1;
+    cursor: grab;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  .uni-drag-handle:is(:hover, :focus-visible) {
+    opacity: 1;
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.35);
+    color: var(--ui-text);
+    outline: none;
+  }
+  .uni-drag-handle[aria-pressed="true"] {
+    opacity: 1;
+    background: rgba(52, 211, 153, 0.22);
+    border-color: #34D399;
+    color: #34D399;
+  }
+  .uni-key-hint {
+    display: none;
+    font-size: 0.71rem;
+    color: var(--ui-muted);
+    margin-top: -2px;
+  }
+  .widget-cfg-card:has(.uni-drag-handle:focus-visible) .uni-key-hint,
+  .widget-cfg-card.uni-grabbed .uni-key-hint {
+    display: block;
+  }
+  .widget-cfg-card.uni-grabbed .uni-key-hint {
+    color: #34D399;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .plugin-input, .plugin-textarea {
+    background: #090D16;
+    color: var(--ui-text);
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 0.85rem;
+  }
+  .plugin-input {
+    width: 170px;
+  }
+  .plugin-textarea {
+    width: 100%;
+    min-height: 76px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    resize: vertical;
+  }
+  .plugin-help {
+    font-size: 0.76rem;
+    color: var(--ui-muted);
+    margin-top: -6px;
+    line-height: 1.35;
+  }
+  .plugin-mini-btn {
+    padding: 3px 8px;
+    font-size: 0.76rem;
+  }
+  .plugin-range-val {
+    min-width: 36px;
+    text-align: right;
+    font-size: 0.78rem;
+    color: var(--ui-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  #previewPluginWidgetView {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-height: 440px;
+  }
+  #pluginPreviewFrame {
+    width: 100%;
+    height: 100%;
+    flex: 1;
+    min-height: 440px;
+    border: none;
+    background: transparent;
+  }
+  .hidden { display: none !important; }
+</style>
+<style id="designerDynamicCSS"></style>
+<style id="subtitlesDynamicCSS"></style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>🎨 TownCrier — OBS Overlay Style Designer</h1>
+    <p>Adjust colors, tags, and layout below. Changes save automatically and live-refresh your OBS Browser Sources.</p>
+  </div>
+  <div class="header-right">
+    <div id="tabBar" class="tab-bar">
+      <button type="button" id="tabBtnLayout" class="tab-btn" data-tab="layout">📐 Unified Canvas</button>
+      <button type="button" id="tabBtnChatTTS" class="tab-btn active" data-tab="chat_tts">💬 Chat & Now-Speaking</button>
+      <button type="button" id="tabBtnSubtitles" class="tab-btn" data-tab="subtitles">🎙️ Voice Subtitles</button>
+    </div>
+    <div class="actions">
+      <span id="saveStatus" class="status-pill">✓ Live-synced with OBS</span>
+      <button id="resetBtn" type="button">↺ Reset to Default</button>
+    </div>
+  </div>
+</header>
+
+<div class="main">
+  <!-- Controls Panel: Chat & Now-Speaking -->
+  <div id="controlsChatTTS" class="panel">
+    <h2>Colors & Backgrounds</h2>
+    <div class="field-row">
+      <label for="bgColor">Message Background</label>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <input type="color" id="bgColor" value="#0f172a">
+        <input type="range" id="bgOpacity" min="0" max="100" value="86" title="Background Opacity">
+      </div>
+    </div>
+    <div class="field-row">
+      <label for="paidBgColor">Paid / Alert Background</label>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <input type="color" id="paidBgColor" value="#1e293b">
+        <input type="range" id="paidBgOpacity" min="0" max="100" value="94" title="Paid Background Opacity">
+      </div>
+    </div>
+    <div class="field-row">
+      <label for="borderColor">Card Border Color</label>
+      <input type="color" id="borderColor" value="#38bdf8">
+    </div>
+    <div class="field-row">
+      <label for="nameColor">Username / Speaker Color</label>
+      <input type="color" id="nameColor" value="#38bdf8">
+    </div>
+    <div class="field-row">
+      <label for="textColor">Primary Message Text Color</label>
+      <input type="color" id="textColor" value="#f8fafc">
+    </div>
+    <div class="field-row">
+      <label for="transColor">Original Foreign Text (🌐) Color</label>
+      <input type="color" id="transColor" value="#bae6fd">
+    </div>
+
+    <h2>Elements & Visibility</h2>
+    <div class="field-row">
+      <label for="platformBadgeMode">Platform Badge</label>
+      <select id="platformBadgeMode">
+        <option value="tag">Text Tag (TWITCH, YOUTUBE...)</option>
+        <option value="icon">Platform Icon</option>
+        <option value="both">Icon + Text Tag</option>
+        <option value="off">Hidden</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="showUserAvatars"> Show User Avatars (Profile Icons)</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="useUserNameColors"> Use Chatter's Platform Name Color (Twitch / Kick)</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="platformNameColors"> Color Usernames by Platform</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="platformRowColors"> Color Message Background by Platform</label>
+    </div>
+    <details style="margin:2px 0 4px 16px;">
+      <summary style="cursor:pointer;font-size:0.84rem;color:var(--ui-muted);user-select:none;">Platform Row Backgrounds</summary>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+        <div class="field-row"><label for="platformBgTwitch">Twitch Background</label><input type="color" id="platformBgTwitch" value="#1c1433"></div>
+        <div class="field-row"><label for="platformBgYouTube">YouTube Background</label><input type="color" id="platformBgYouTube" value="#2a1219"></div>
+        <div class="field-row"><label for="platformBgKick">Kick Background</label><input type="color" id="platformBgKick" value="#102418"></div>
+        <div class="field-row"><label for="platformBgTikTok">TikTok Background</label><input type="color" id="platformBgTikTok" value="#11222d"></div>
+      </div>
+    </details>
+    <div class="field-row">
+      <label><input type="checkbox" id="eventTypeColors" checked> Colorize by Event Type</label>
+    </div>
+    <details style="margin:2px 0 4px 16px;">
+      <summary style="cursor:pointer;font-size:0.84rem;color:var(--ui-muted);user-select:none;">Event Type Colors</summary>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+        <div class="field-row"><label><input type="checkbox" id="eventColorsByPlatform"> Per-Platform Event Colors</label></div>
+        <div id="globalEventColorsWrap" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="field-row"><label for="eventColorPositive">Positive (Follow / Sub / Gift / Raid)</label><input type="color" id="eventColorPositive" value="#34d399"></div>
+          <div class="field-row"><label for="eventColorActionable">Actionable (Redeem / Held)</label><input type="color" id="eventColorActionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="eventColorMod">Moderation (Delete / Ban / Clear)</label><input type="color" id="eventColorMod" value="#ef4444"></div>
+        </div>
+        <div id="platEventColorsWrap" style="display:none;flex-direction:column;gap:8px;">
+          <div style="font-size:0.8rem;font-weight:700;color:var(--ui-text);">Twitch</div>
+          <div class="field-row"><label for="evPlat_twitch_positive">Positive</label><input type="color" id="evPlat_twitch_positive" value="#34d399"></div>
+          <div class="field-row"><label for="evPlat_twitch_actionable">Actionable</label><input type="color" id="evPlat_twitch_actionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="evPlat_twitch_mod">Moderation</label><input type="color" id="evPlat_twitch_mod" value="#ef4444"></div>
+          <div style="font-size:0.8rem;font-weight:700;color:var(--ui-text);margin-top:4px;">YouTube</div>
+          <div class="field-row"><label for="evPlat_youtube_positive">Positive</label><input type="color" id="evPlat_youtube_positive" value="#34d399"></div>
+          <div class="field-row"><label for="evPlat_youtube_actionable">Actionable</label><input type="color" id="evPlat_youtube_actionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="evPlat_youtube_mod">Moderation</label><input type="color" id="evPlat_youtube_mod" value="#ef4444"></div>
+          <div style="font-size:0.8rem;font-weight:700;color:var(--ui-text);margin-top:4px;">Kick</div>
+          <div class="field-row"><label for="evPlat_kick_positive">Positive</label><input type="color" id="evPlat_kick_positive" value="#34d399"></div>
+          <div class="field-row"><label for="evPlat_kick_actionable">Actionable</label><input type="color" id="evPlat_kick_actionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="evPlat_kick_mod">Moderation</label><input type="color" id="evPlat_kick_mod" value="#ef4444"></div>
+          <div style="font-size:0.8rem;font-weight:700;color:var(--ui-text);margin-top:4px;">TikTok</div>
+          <div class="field-row"><label for="evPlat_tiktok_positive">Positive</label><input type="color" id="evPlat_tiktok_positive" value="#34d399"></div>
+          <div class="field-row"><label for="evPlat_tiktok_actionable">Actionable</label><input type="color" id="evPlat_tiktok_actionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="evPlat_tiktok_mod">Moderation</label><input type="color" id="evPlat_tiktok_mod" value="#ef4444"></div>
+        </div>
+      </div>
+    </details>
+    <div class="field-row">
+      <label><input type="checkbox" id="showStatusIcon" checked> Show TTS Status Icons (🗣️ / ⏳)</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="showOriginalTrans" checked> Show Original Foreign Text Line (🌐)</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="showVoicePill" checked> Show Voice Badge on Now-Speaking</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="showCardBorders" checked> Show Card Borders & Drop Shadow</label>
+    </div>
+
+    <h2>Typography & Shape</h2>
+    <div class="field-row">
+      <label for="fontScale">Font Size Scale</label>
+      <input type="range" id="fontScale" min="70" max="200" value="100">
+    </div>
+    <div class="field-row">
+      <label for="cardRadius">Corner Radius</label>
+      <input type="range" id="cardRadius" min="0" max="24" value="10">
+    </div>
+  </div>
+
+  <!-- Controls Panel: Voice Subtitles -->
+  <div id="controlsSubtitles" class="panel hidden">
+    <h2>Subtitle Card & Badge Colors</h2>
+    <div class="field-row">
+      <label for="subBgColor">Card Background</label>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <input type="color" id="subBgColor" value="#0f172a">
+        <input type="range" id="subBgOpacity" min="0" max="100" value="90" title="Card Background Opacity">
+      </div>
+    </div>
+    <div class="field-row">
+      <label for="subBorderColor">Card Border & Accent</label>
+      <input type="color" id="subBorderColor" value="#38bdf8">
+    </div>
+    <div class="field-row">
+      <label for="subBadgeColor">Language Tag ([EN] / [JA]) Color</label>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <input type="color" id="subBadgeColor" value="#38bdf8">
+        <input type="range" id="subBadgeOpacity" min="0" max="100" value="18" title="Language Tag Background Opacity">
+      </div>
+    </div>
+    <div class="field-row">
+      <label for="subTextColor">Translated Text Color</label>
+      <input type="color" id="subTextColor" value="#f8fafc">
+    </div>
+    <div class="field-row">
+      <label for="subOrigTextColor">Spoken (Original) Text Color</label>
+      <input type="color" id="subOrigTextColor" value="#f8fafc">
+    </div>
+    <div class="field-row">
+      <label for="subDividerColor">Language Row Divider Color</label>
+      <input type="color" id="subDividerColor" value="#334155">
+    </div>
+    <div class="field-row">
+      <label for="subPillColor">"Listening" Indicator Color</label>
+      <input type="color" id="subPillColor" value="#38bdf8">
+    </div>
+
+    <h2>Elements & Visibility</h2>
+    <div class="field-row">
+      <label><input type="checkbox" id="subShowMicPill" checked> Show "Listening" Mic Indicator Pill</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="subShowLangBadges" checked> Show Language Tags ([EN], [ES], [JA]...)</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="subHighlightOriginal" checked> Highlight Spoken Language Tag</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="subShowDividers" checked> Show Horizontal Dividers Between Languages</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="subShowCardBg" checked> Show Card Background & Blur</label>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="subShowCardBorders" checked> Show Card Border & Drop Shadow</label>
+    </div>
+
+    <h2>Text Outline & Typography</h2>
+    <div class="field-row">
+      <label><input type="checkbox" id="subTextOutline"> Enable Text Outline</label>
+      <input type="color" id="subOutlineColor" value="#000000" title="Text Outline Color">
+    </div>
+    <div class="field-row">
+      <label for="subOutlineWidth">Outline Thickness</label>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <input type="range" id="subOutlineWidth" min="1" max="5" step="0.5" value="2">
+        <span id="subOutlineWidthVal" class="plugin-range-val">2px</span>
+      </div>
+    </div>
+    <div class="field-row">
+      <label for="subFontScale">Subtitle Font Scale</label>
+      <input type="range" id="subFontScale" min="60" max="220" value="100">
+    </div>
+    <div class="field-row">
+      <label for="subCardRadius">Card Corner Radius</label>
+      <input type="range" id="subCardRadius" min="0" max="28" value="14">
+    </div>
+
+    <h2>Alignment & Box Layout</h2>
+    <div class="field-row">
+      <label for="subPartialMode">Provisional Captions</label>
+      <select id="subPartialMode">
+        <option value="italic">Live Text (Italics)</option>
+        <option value="blocks">Blocks (Animated)</option>
+        <option value="garbled">Garbled (Animated)</option>
+        <option value="confirmed">Confirmed Only (Hide Tail)</option>
+        <option value="off">Off (Final Only)</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <label for="subTextAlign">Text Alignment</label>
+      <select id="subTextAlign">
+        <option value="left">Left</option>
+        <option value="center">Center</option>
+        <option value="right">Right</option>
+        <option value="justify">Justify</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <label for="subOverflowMode">Box Overflow</label>
+      <select id="subOverflowMode">
+        <option value="overflow">Allow Overflow (Expand)</option>
+        <option value="strict">Strict Box (Contain &amp; Scroll)</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <label for="subOverflowDir">Overflow Direction</label>
+      <select id="subOverflowDir">
+        <option value="up">Up (Anchor Bottom)</option>
+        <option value="down">Down (Anchor Top)</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="subEdgeFade"> Soft Scroll Edge Fade</label>
+    </div>
+  </div>
+
+  <!-- Controls Panel: Unified Canvas Layout -->
+  <div id="controlsLayout" class="panel hidden">
+    <h2>Canvas Resolution (/overlay)</h2>
+    <div class="field-row">
+      <label for="uniResPreset">Preset</label>
+      <select id="uniResPreset">
+        <option value="1920x1080">1920 × 1080 (1080p)</option>
+        <option value="1280x720">1280 × 720 (720p)</option>
+        <option value="2560x1440">2560 × 1440 (1440p)</option>
+        <option value="3840x2160">3840 × 2160 (4K)</option>
+        <option value="1080x1920">1080 × 1920 (Vertical)</option>
+        <option value="custom">Custom...</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <label>Width × Height (px)</label>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <input type="number" id="uniWidth" min="640" max="7680" value="1920" style="width:76px;">
+        <span>×</span>
+        <input type="number" id="uniHeight" min="360" max="4320" value="1080" style="width:76px;">
+      </div>
+    </div>
+    <div class="field-row">
+      <label><input type="checkbox" id="uniSnapGrid" checked> Snap Drag & Resize to 2% Grid</label>
+    </div>
+
+    <h2>Enabled Modules (Drag ⋮⋮ to Layer • Top = Front)</h2>
+    <div id="uniLayerStatus" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    <div id="uniWidgetList" class="uni-widget-list">
+      <div id="uniCardTTS" class="widget-cfg-card" data-widget="tts">
+        <div class="field-row">
+          <div class="uni-card-title-group">
+            <button type="button" class="uni-drag-handle" aria-label="Reorder Now Speaking layer" aria-pressed="false" title="Drag to reorder layer (Space + Arrow keys)">⋮⋮</button>
+            <label><input type="checkbox" id="uniVisTTS" checked> 🗣️ Now Speaking</label>
+          </div>
+          <span id="uniRectTTS" style="font-size:0.78rem;color:var(--ui-muted);">24%, 4%</span>
+        </div>
+        <div class="field-row">
+          <label for="uniScaleTTS">Widget Scale</label>
+          <input type="range" id="uniScaleTTS" min="50" max="200" value="100">
+        </div>
+      </div>
+      <div id="uniCardChat" class="widget-cfg-card" data-widget="chat">
+        <div class="field-row">
+          <div class="uni-card-title-group">
+            <button type="button" class="uni-drag-handle" aria-label="Reorder Live Chat layer" aria-pressed="false" title="Drag to reorder layer (Space + Arrow keys)">⋮⋮</button>
+            <label><input type="checkbox" id="uniVisChat" checked> 💬 Live Chat</label>
+          </div>
+          <span id="uniRectChat" style="font-size:0.78rem;color:var(--ui-muted);">2%, 36%</span>
+        </div>
+        <div class="field-row">
+          <label for="uniScaleChat">Widget Scale</label>
+          <input type="range" id="uniScaleChat" min="50" max="200" value="100">
+        </div>
+      </div>
+      <div id="uniCardSubtitles" class="widget-cfg-card" data-widget="subtitles">
+        <div class="field-row">
+          <div class="uni-card-title-group">
+            <button type="button" class="uni-drag-handle" aria-label="Reorder Voice Subtitles layer" aria-pressed="false" title="Drag to reorder layer (Space + Arrow keys)">⋮⋮</button>
+            <label><input type="checkbox" id="uniVisSubtitles" checked> 🎙️ Voice Subtitles</label>
+          </div>
+          <span id="uniRectSubtitles" style="font-size:0.78rem;color:var(--ui-muted);">22%, 74%</span>
+        </div>
+        <div class="field-row">
+          <label for="uniScaleSubtitles">Widget Scale</label>
+          <input type="range" id="uniScaleSubtitles" min="50" max="200" value="100">
+        </div>
+      </div>
+    </div>
+    <p style="font-size:0.80rem;color:var(--ui-muted);line-height:1.4;">
+      Drag widgets on the canvas to position them, use the bottom-right handle to resize, and drag ⋮⋮ in the list above to reorder which modules appear in front. Colors and fonts come from each widget's Style tab.
+    </p>
+  </div>
+
+  <!-- Controls Panel: Plugin Widget Style (Dynamic) -->
+  <div id="controlsPluginWidget" class="panel hidden"></div>
+
+  <!-- Live Preview Panel -->
+  <div class="panel">
+    <div style="display:flex;align-items:center;justify-content:space-between;">
+      <h2 id="previewTitle">Live Overlay Preview</h2>
+      <div style="display:flex;gap:6px;">
+        <button type="button" data-bg="checker" class="bg-btn">Checkerboard</button>
+        <button type="button" data-bg="dark" class="bg-btn">Dark</button>
+        <button type="button" data-bg="light" class="bg-btn">Light</button>
+      </div>
+    </div>
+
+    <div id="previewStage" class="preview-stage checker">
+      <!-- Chat & TTS Preview View -->
+      <div id="previewChatTTSView" class="preview-scope" style="display:flex;flex-direction:column;justify-content:space-between;flex:1;">
+        <div id="previewTTSCardWrap">
+          <div class="card">
+            <div class="header">
+              <span class="badge-icon twitch" data-plat-icon="twitch"></span>
+              <span class="badge twitch">TWITCH</span>
+              <span class="speaker twitch has-user-color" style="--user-color:#B983FF">StreamerFan42</span>
+              <span class="voice-pill">kokoro:af_heart</span>
+            </div>
+            <div class="caption">StreamerFan42 says: This stream overlay looks awesome!</div>
+          </div>
+        </div>
+
+        <div id="previewChatFeedWrap" class="feed">
+          <div class="msg plat-twitch">
+            <span class="status">🗣️</span>
+            <span class="plat-icon twitch" data-plat-icon="twitch"></span>
+            <span class="plat twitch">twitch</span>
+            <span class="avatar" style="background:#9146FF">N</span>
+            <span class="user twitch has-user-color" style="--user-color:#B983FF">NightOwl:</span>
+            <span class="text">Let's gooo! <img class="emote" alt=":)" title=":)" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Ccircle cx='14' cy='14' r='12' fill='%23FACC15'/%3E%3Ccircle cx='10' cy='11' r='2' fill='%230F172A'/%3E%3Ccircle cx='18' cy='11' r='2' fill='%230F172A'/%3E%3Cpath d='M9 16c1.4 2.8 8.6 2.8 10 0' stroke='%230F172A' stroke-width='2.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E"> <span class="cheermote"><img class="emote" alt="Cheer100" title="Cheer100" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 25,11 14,26 3,11' fill='%239C3EE8'/%3E%3Cpolygon points='14,2 20,11 14,26' fill='%23C084FC' opacity='0.65'/%3E%3C/svg%3E"><span class="cheermote-bits" style="color:#9c3ee8">100</span></span> Great raid earlier!</span>
+          </div>
+          <div class="msg plat-youtube">
+            <span class="status">🗣️</span>
+            <span class="plat-icon youtube" data-plat-icon="youtube"></span>
+            <span class="plat youtube">youtube</span>
+            <span class="avatar" style="background:#EF4444">C</span>
+            <span class="user youtube">Carlos_MX:</span>
+            <span class="text">Hello friends, this stream is amazing today! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6' fill='%2338BDF8'/%3E%3C/svg%3E"></span>
+            <span class="trans">🌐 ¡Hola amigos, este directo está increíble hoy! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6' fill='%2338BDF8'/%3E%3C/svg%3E"></span>
+          </div>
+          <div class="msg paid plat-kick ev-positive">
+            <span class="status">⏳</span>
+            <span class="plat-icon kick" data-plat-icon="kick"></span>
+            <span class="plat kick">kick</span>
+            <span class="avatar" style="background:#53FC18">P</span>
+            <span class="user kick has-user-color" style="--user-color:#53FC18">PixelHero:</span>
+            <span class="text">Raided with 45 viewers</span>
+          </div>
+          <div class="msg plat-tiktok">
+            <span class="status">🗣️</span>
+            <span class="plat-icon tiktok" data-plat-icon="tiktok"></span>
+            <span class="plat tiktok">tiktok</span>
+            <span class="avatar" style="background:#00F2FE">S</span>
+            <span class="user tiktok">SoraLive:</span>
+            <span class="text">Dropping by from TikTok Live — loving the vibe!</span>
+          </div>
+          <div class="msg like plat-tiktok ev-positive">
+            <span class="status">❤️</span>
+            <span class="plat-icon tiktok" data-plat-icon="tiktok"></span>
+            <span class="plat tiktok">tiktok</span>
+            <span class="avatar" style="background:#00F2FE">M</span>
+            <span class="user tiktok">MinaChan</span>
+            <span class="text">Liked the stream (×15)</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Voice Subtitles Preview View -->
+      <div id="previewSubtitlesView" class="hidden">
+        <div class="sub-preview-toolbar">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+            <span>Widget Box Boundary (dashed)</span>
+            <span id="subPreviewHint" style="color:var(--ui-accent);font-weight:600;white-space:nowrap;"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;">
+            <label><input type="checkbox" id="previewSubLongCheck"> Long Text</label>
+            <label><input type="checkbox" id="previewSubPartialCheck"> Provisional (Live…)</label>
+          </div>
+        </div>
+        <div class="sub-preview-box">
+          <div id="previewSubtitlesScope" class="subtitles-preview-scope">
+            <div class="mic-pill">
+              <div class="eq"><span></span><span></span><span></span></div>
+              <span>Listening</span>
+            </div>
+            <div id="previewSubtitlesCard" class="card">
+              <div id="previewSubtitlesRows" class="rows">
+                <div class="lang-row original">
+                  <span class="lang-badge">EN</span>
+                  <span class="lang-text">Hello everyone, welcome back to the stream!</span>
+                </div>
+                <div class="lang-row">
+                  <span class="lang-badge">ES</span>
+                  <span class="lang-text">¡Hola a todos, bienvenidos de nuevo al directo!</span>
+                </div>
+                <div class="lang-row">
+                  <span class="lang-badge">JA</span>
+                  <span class="lang-text">皆さんこんにちは、配信にお帰りなさい！</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Unified Canvas Layout View -->
+      <div id="previewLayoutView" class="layout-stage-wrap hidden">
+        <div id="layoutStage" class="layout-stage">
+          <div id="guideCenterX" class="center-guide-x"></div>
+          <div id="guideCenterY" class="center-guide-y"></div>
+          <div id="dragTTS" class="drag-box" data-widget="tts">
+            <div class="drag-box-hdr"><span>🗣️ Now Speaking</span><span class="dim-lbl"></span></div>
+            <div class="drag-box-body">StreamerFan42 says: This stream overlay looks awesome!</div>
+            <div class="resize-handle"></div>
+          </div>
+          <div id="dragChat" class="drag-box" data-widget="chat">
+            <div class="drag-box-hdr"><span>💬 Live Chat</span><span class="dim-lbl"></span></div>
+            <div class="drag-box-body">NightOwl: Let's gooo!<br>Carlos_MX: ¡Hola amigos!</div>
+            <div class="resize-handle"></div>
+          </div>
+          <div id="dragSubtitles" class="drag-box" data-widget="subtitles">
+            <div class="drag-box-hdr"><span>🎙️ Voice Subtitles</span><span class="dim-lbl"></span></div>
+            <div class="drag-box-body">[EN] Hello everyone!<br>[ES] ¡Hola a todos!</div>
+            <div class="resize-handle"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Plugin Widget Live Preview View -->
+      <div id="previewPluginWidgetView" class="hidden">
+        <iframe id="pluginPreviewFrame" allowtransparency="true" frameborder="0" scrolling="no" title="Plugin Overlay Preview"></iframe>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/overlay/assets/emotes.js"></script>
+<script>
+(function() {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token') || '';
+  const requestedTab = (params.get('tab') || '').toLowerCase();
+  const apiUrl = '/api/overlay/style' + (token ? '?token=' + encodeURIComponent(token) : '');
+
+  const defaults = {
+    bgColor: '#0f172a',
+    bgOpacity: 86,
+    paidBgColor: '#1e293b',
+    paidBgOpacity: 94,
+    borderColor: '#38bdf8',
+    nameColor: '#38bdf8',
+    textColor: '#f8fafc',
+    transColor: '#bae6fd',
+    platformBadgeMode: 'tag',
+    showUserAvatars: false,
+    useUserNameColors: false,
+    platformNameColors: false,
+    platformRowColors: false,
+    platformBgTwitch: '#1c1433',
+    platformBgYouTube: '#2a1219',
+    platformBgKick: '#102418',
+    platformBgTikTok: '#11222d',
+    eventTypeColors: true,
+    eventColorPositive: '#34d399',
+    eventColorActionable: '#f59e0b',
+    eventColorMod: '#ef4444',
+    eventColorsByPlatform: false,
+    platformEventColors: {},
+    showStatusIcon: true,
+    showOriginalTrans: true,
+    showVoicePill: true,
+    showCardBorders: true,
+    fontScale: 100,
+    cardRadius: 10
+  };
+
+  const subDefaults = {
+    subBgColor: '#0f172a',
+    subBgOpacity: 90,
+    subBorderColor: '#38bdf8',
+    subBadgeColor: '#38bdf8',
+    subBadgeOpacity: 18,
+    subTextColor: '#f8fafc',
+    subOrigTextColor: '#f8fafc',
+    subDividerColor: '#334155',
+    subPillColor: '#38bdf8',
+    subShowMicPill: true,
+    subShowLangBadges: true,
+    subHighlightOriginal: true,
+    subShowDividers: true,
+    subShowCardBg: true,
+    subShowCardBorders: true,
+    subTextOutline: false,
+    subOutlineColor: '#000000',
+    subOutlineWidth: 2,
+    subFontScale: 100,
+    subCardRadius: 14,
+    subPartialMode: 'italic',
+    subTextAlign: 'left',
+    subOverflowMode: 'overflow',
+    subOverflowDir: 'up',
+    subEdgeFade: true
+  };
+
+  const sampleSentences = {
+    en: { badge: 'EN', text: 'Hello everyone, welcome back to the stream!' },
+    es: { badge: 'ES', text: '¡Hola a todos, bienvenidos de nuevo al directo!' },
+    tl: { badge: 'FIL', text: 'Kumusta sa inyong lahat, maligayang pagbabalik sa stream!' },
+    ja: { badge: 'JA', text: '皆さんこんにちは、配信にお帰りなさい！' },
+    fr: { badge: 'FR', text: 'Bonjour à tous, bon retour sur le stream !' },
+    de: { badge: 'DE', text: 'Hallo zusammen, willkommen zurück im Stream!' },
+    it: { badge: 'IT', text: 'Ciao a tutti, bentornati nella live!' },
+    pt: { badge: 'PT', text: 'Olá a todos, bem-vindos de volta à live!' },
+    ko: { badge: 'KO', text: '여러분 안녕하세요, 방송에 다시 오신 것을 환영합니다!' },
+    zh: { badge: 'ZH', text: '大家好，欢迎回到直播间！' },
+    ru: { badge: 'RU', text: 'Всем привет, с возвращением на стрим!' },
+    hi: { badge: 'HI', text: 'सभी को नमस्ते, स्ट्रीम में आपका फिर से स्वागत है!' }
+  };
+  const longSampleText = 'This is a much longer live caption example to test wrapping, alignment, strict box containment, and upward or downward overflow behavior inside your widget bounds without losing the latest words!';
+
+  const els = {};
+  const platEvKeys = ['twitch', 'youtube', 'kick', 'tiktok'];
+  const platEvCats = ['positive', 'actionable', 'mod'];
+  const platEvEls = {};
+  Object.keys(defaults).forEach(function(k) {
+    const el = document.getElementById(k);
+    if (el) els[k] = el;
+  });
+  platEvKeys.forEach(function(p) {
+    platEvEls[p] = {};
+    platEvCats.forEach(function(c) {
+      platEvEls[p][c] = document.getElementById('evPlat_' + p + '_' + c);
+    });
+  });
+  const globalEventColorsWrap = document.getElementById('globalEventColorsWrap');
+  const platEventColorsWrap = document.getElementById('platEventColorsWrap');
+  if (window.TownCrierOverlay) {
+    document.querySelectorAll('[data-plat-icon]').forEach(function(node) {
+      node.innerHTML = window.TownCrierOverlay.platformSVG(node.getAttribute('data-plat-icon'));
+    });
+  }
+  const subEls = {};
+  Object.keys(subDefaults).forEach(function(k) {
+    subEls[k] = document.getElementById(k);
+  });
+
+  const dynamicCSS = document.getElementById('designerDynamicCSS');
+  const subDynamicCSS = document.getElementById('subtitlesDynamicCSS');
+  const saveStatus = document.getElementById('saveStatus');
+  const previewStage = document.getElementById('previewStage');
+  const tabBar = document.getElementById('tabBar');
+  const tabBtnLayout = document.getElementById('tabBtnLayout');
+  const tabBtnChatTTS = document.getElementById('tabBtnChatTTS');
+  const tabBtnSubtitles = document.getElementById('tabBtnSubtitles');
+  const controlsLayout = document.getElementById('controlsLayout');
+  const controlsChatTTS = document.getElementById('controlsChatTTS');
+  const controlsSubtitles = document.getElementById('controlsSubtitles');
+  const controlsPluginWidget = document.getElementById('controlsPluginWidget');
+  const previewLayoutView = document.getElementById('previewLayoutView');
+  const previewChatTTSView = document.getElementById('previewChatTTSView');
+  const previewSubtitlesView = document.getElementById('previewSubtitlesView');
+  const previewPluginWidgetView = document.getElementById('previewPluginWidgetView');
+  const pluginPreviewFrame = document.getElementById('pluginPreviewFrame');
+  const previewTTSCardWrap = document.getElementById('previewTTSCardWrap');
+  const previewChatFeedWrap = document.getElementById('previewChatFeedWrap');
+  const previewSubtitlesCard = document.getElementById('previewSubtitlesCard');
+  const previewSubtitlesRows = document.getElementById('previewSubtitlesRows');
+  const previewSubLongCheck = document.getElementById('previewSubLongCheck');
+  const previewSubPartialCheck = document.getElementById('previewSubPartialCheck');
+  const subPreviewHint = document.getElementById('subPreviewHint');
+  const subPreviewBox = document.querySelector('.sub-preview-box');
+  const subOutlineWidthVal = document.getElementById('subOutlineWidthVal');
+  const uniWidgetList = document.getElementById('uniWidgetList');
+  const uniLayerStatus = document.getElementById('uniLayerStatus');
+
+  let activeTab = 'chat_tts';
+  let activeSubPreviewLangs = ['en', 'es', 'ja'];
+  let saveTimer = null;
+  let pluginWidgets = [];
+  let pluginWidgetsByKey = Object.create(null);
+  let hostThemeVars = {};
+  let activePluginPreviewSrc = '';
+
+  // --- Unified Canvas State ---
+  const defaultUniLayout = {
+    tts:       { x: 24, y: 4,  w: 52, h: 16, z: 1, scale: 100, visible: true },
+    chat:      { x: 2,  y: 36, w: 28, h: 60, z: 2, scale: 100, visible: true },
+    subtitles: { x: 22, y: 74, w: 56, h: 22, z: 3, scale: 100, visible: true }
+  };
+  let uniState = JSON.parse(JSON.stringify(defaultUniLayout));
+  let uniModules = { tts: true, chat: true, subtitles: false };
+  const layoutStage = document.getElementById('layoutStage');
+  const guideCenterX = document.getElementById('guideCenterX');
+  const guideCenterY = document.getElementById('guideCenterY');
+  const uniResPreset = document.getElementById('uniResPreset');
+  const uniWidthEl = document.getElementById('uniWidth');
+  const uniHeightEl = document.getElementById('uniHeight');
+  const uniSnapGrid = document.getElementById('uniSnapGrid');
+  const dragBoxes = {
+    tts: document.getElementById('dragTTS'),
+    chat: document.getElementById('dragChat'),
+    subtitles: document.getElementById('dragSubtitles')
+  };
+  const uniCards = {
+    tts: document.getElementById('uniCardTTS'),
+    chat: document.getElementById('uniCardChat'),
+    subtitles: document.getElementById('uniCardSubtitles')
+  };
+  const uniVis = {
+    tts: document.getElementById('uniVisTTS'),
+    chat: document.getElementById('uniVisChat'),
+    subtitles: document.getElementById('uniVisSubtitles')
+  };
+  const uniScale = {
+    tts: document.getElementById('uniScaleTTS'),
+    chat: document.getElementById('uniScaleChat'),
+    subtitles: document.getElementById('uniScaleSubtitles')
+  };
+  const uniRectLbl = {
+    tts: document.getElementById('uniRectTTS'),
+    chat: document.getElementById('uniRectChat'),
+    subtitles: document.getElementById('uniRectSubtitles')
+  };
+  const uniNumInputs = {};
+  const uniMinSizes = {};
+
+  function sanitizeAssetPath(raw) {
+    const clean = String(raw || '').trim().replace(/^\/+/, '');
+    if (!clean || clean.includes('..') || clean.includes('\\') || /^[a-zA-Z]+:/.test(clean)) {
+      return 'index.html';
+    }
+    return clean;
+  }
+
+  function buildPluginPreviewURL(w) {
+    const asset = sanitizeAssetPath(w.entry_asset);
+    const q = new URLSearchParams();
+    q.set('preview', '1');
+    q.set('embedded', '1');
+    if (w.widget_id) q.set('widget', w.widget_id);
+    if (token) q.set('token', token);
+    return '/plugins/' + encodeURIComponent(w.plugin_uuid) + '/overlay/' + asset + '?' + q.toString();
+  }
+
+  function defaultsFromPluginSchema(w) {
+    const vals = {};
+    if (w && Array.isArray(w.style_schema)) {
+      w.style_schema.forEach(function(f) {
+        if (f && f.key && f.default !== undefined && f.default !== null) {
+          vals[f.key] = f.default;
+        }
+      });
+    }
+    return vals;
+  }
+
+  function normalizedPluginStyle(w) {
+    const st = (w && w.style) ? w.style : {};
+    return {
+      values: Object.assign(defaultsFromPluginSchema(w), st.values || {}),
+      custom_css: String(st.custom_css || ''),
+      use_host_theme: !!(w && w.supports_host_theme && st.use_host_theme),
+      hide_card_borders: !!st.hide_card_borders
+    };
+  }
+
+  function postPluginPreviewStyle(w, st) {
+    if (!w || !pluginPreviewFrame || !pluginPreviewFrame.contentWindow) return;
+    try {
+      pluginPreviewFrame.contentWindow.postMessage({
+        type: 'tc:overlay:style',
+        widget_id: w.widget_id,
+        style: st,
+        host_theme: hostThemeVars || {}
+      }, window.location.origin);
+    } catch (_) {}
+  }
+
+  pluginPreviewFrame.addEventListener('load', function() {
+    const w = pluginWidgetsByKey[activeTab];
+    if (w) {
+      postPluginPreviewStyle(w, normalizedPluginStyle(w));
+    }
+  });
+
+  function schedulePluginStyleSave(w, st, statusMsg) {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(function() {
+      saveStylePayload({
+        target: 'plugin_widget',
+        plugin_uuid: w.plugin_uuid,
+        widget_id: w.widget_id,
+        plugin_style: st
+      }, statusMsg || ('✓ Auto-saved & Live-Updated ' + (w.name || w.widget_id)));
+    }, 150);
+  }
+
+  function renderPluginWidgetEditor(w) {
+    controlsPluginWidget.innerHTML = '';
+    if (!w) return;
+
+    const st = normalizedPluginStyle(w);
+    w.style = st;
+
+    const hdr = document.createElement('h2');
+    hdr.textContent = (w.name || w.widget_id) + (w.plugin_name ? (' (' + w.plugin_name + ')') : '');
+    controlsPluginWidget.appendChild(hdr);
+
+    if (w.description) {
+      const desc = document.createElement('p');
+      desc.className = 'plugin-help';
+      desc.style.marginTop = '0';
+      desc.textContent = w.description;
+      controlsPluginWidget.appendChild(desc);
+    }
+
+    function applyChange(immediateSaveMsg) {
+      w.style = st;
+      postPluginPreviewStyle(w, st);
+      schedulePluginStyleSave(w, st, immediateSaveMsg);
+    }
+
+    let currentSection = '';
+    const schema = Array.isArray(w.style_schema) ? w.style_schema : [];
+    schema.forEach(function(f, idx) {
+      if (!f || !f.key) return;
+      const sec = String(f.section || '').trim();
+      if (sec && sec !== currentSection) {
+        currentSection = sec;
+        const sh = document.createElement('h2');
+        sh.textContent = sec;
+        controlsPluginWidget.appendChild(sh);
+      }
+      if (f.type === 'section') {
+        const sh = document.createElement('h2');
+        sh.textContent = f.label || f.key;
+        controlsPluginWidget.appendChild(sh);
+        return;
+      }
+
+      const inputId = 'pwField_' + idx + '_' + f.key.replace(/[^A-Za-z0-9_-]/g, '_');
+      const row = document.createElement('div');
+      row.className = 'field-row';
+      const lbl = document.createElement('label');
+      lbl.setAttribute('for', inputId);
+      const val = st.values[f.key];
+
+      if (f.type === 'bool') {
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.id = inputId;
+        cb.checked = !!val;
+        cb.addEventListener('change', function() {
+          st.values[f.key] = cb.checked;
+          applyChange();
+        });
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(f.label || f.key));
+        row.appendChild(lbl);
+        controlsPluginWidget.appendChild(row);
+      } else if (f.type === 'color') {
+        lbl.textContent = f.label || f.key;
+        const inp = document.createElement('input');
+        inp.type = 'color';
+        inp.id = inputId;
+        inp.value = (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim())) ? val.trim() : '#38bdf8';
+        inp.addEventListener('input', function() {
+          st.values[f.key] = inp.value;
+          applyChange();
+        });
+        inp.addEventListener('change', function() {
+          st.values[f.key] = inp.value;
+          applyChange();
+        });
+        row.appendChild(lbl);
+        row.appendChild(inp);
+        controlsPluginWidget.appendChild(row);
+      } else if (f.type === 'number') {
+        lbl.textContent = f.label || f.key;
+        row.appendChild(lbl);
+        const hasRange = (typeof f.min === 'number' && typeof f.max === 'number' && f.max > f.min);
+        if (hasRange) {
+          const wrap = document.createElement('div');
+          wrap.style.display = 'flex';
+          wrap.style.alignItems = 'center';
+          wrap.style.gap = '6px';
+          const rng = document.createElement('input');
+          rng.type = 'range';
+          rng.id = inputId;
+          rng.min = String(f.min);
+          rng.max = String(f.max);
+          if (typeof f.step === 'number' && f.step > 0) rng.step = String(f.step);
+          rng.value = (val !== undefined && val !== null) ? String(val) : String(f.min);
+          const readout = document.createElement('span');
+          readout.className = 'plugin-range-val';
+          readout.textContent = rng.value;
+          rng.addEventListener('input', function() {
+            const num = Number(rng.value);
+            readout.textContent = rng.value;
+            st.values[f.key] = num;
+            applyChange();
+          });
+          wrap.appendChild(rng);
+          wrap.appendChild(readout);
+          row.appendChild(wrap);
+        } else {
+          const numInp = document.createElement('input');
+          numInp.type = 'number';
+          numInp.id = inputId;
+          if (typeof f.min === 'number') numInp.min = String(f.min);
+          if (typeof f.max === 'number') numInp.max = String(f.max);
+          if (typeof f.step === 'number' && f.step > 0) numInp.step = String(f.step);
+          numInp.value = (val !== undefined && val !== null) ? String(val) : '0';
+          numInp.addEventListener('input', function() {
+            const num = Number(numInp.value);
+            if (!Number.isNaN(num)) {
+              st.values[f.key] = num;
+              applyChange();
+            }
+          });
+          row.appendChild(numInp);
+        }
+        controlsPluginWidget.appendChild(row);
+      } else if (f.type === 'select') {
+        lbl.textContent = f.label || f.key;
+        const sel = document.createElement('select');
+        sel.id = inputId;
+        (Array.isArray(f.options) ? f.options : []).forEach(function(opt) {
+          if (!opt) return;
+          const o = document.createElement('option');
+          o.value = String(opt.value || '');
+          o.textContent = String(opt.label || opt.value || '');
+          sel.appendChild(o);
+        });
+        if (val !== undefined && val !== null) {
+          sel.value = String(val);
+        }
+        sel.addEventListener('change', function() {
+          st.values[f.key] = sel.value;
+          applyChange();
+        });
+        row.appendChild(lbl);
+        row.appendChild(sel);
+        controlsPluginWidget.appendChild(row);
+      } else if (f.type === 'multiline') {
+        lbl.textContent = f.label || f.key;
+        row.appendChild(lbl);
+        controlsPluginWidget.appendChild(row);
+        const ta = document.createElement('textarea');
+        ta.className = 'plugin-textarea';
+        ta.id = inputId;
+        if (f.placeholder) ta.placeholder = f.placeholder;
+        ta.value = (val !== undefined && val !== null) ? String(val) : '';
+        ta.addEventListener('input', function() {
+          st.values[f.key] = ta.value;
+          applyChange();
+        });
+        controlsPluginWidget.appendChild(ta);
+      } else if (f.type === 'info') {
+        lbl.textContent = f.label || f.key;
+        const infoSpan = document.createElement('span');
+        infoSpan.style.fontSize = '0.82rem';
+        infoSpan.style.color = 'var(--ui-muted)';
+        infoSpan.textContent = (val !== undefined && val !== null) ? String(val) : '';
+        row.appendChild(lbl);
+        row.appendChild(infoSpan);
+        controlsPluginWidget.appendChild(row);
+      } else {
+        lbl.textContent = f.label || f.key;
+        const txt = document.createElement('input');
+        txt.type = 'text';
+        txt.className = 'plugin-input';
+        txt.id = inputId;
+        if (f.placeholder) txt.placeholder = f.placeholder;
+        txt.value = (val !== undefined && val !== null) ? String(val) : '';
+        txt.addEventListener('input', function() {
+          st.values[f.key] = txt.value;
+          applyChange();
+        });
+        row.appendChild(lbl);
+        row.appendChild(txt);
+        controlsPluginWidget.appendChild(row);
+      }
+
+      if (f.help) {
+        const helpEl = document.createElement('div');
+        helpEl.className = 'plugin-help';
+        helpEl.textContent = f.help;
+        controlsPluginWidget.appendChild(helpEl);
+      }
+    });
+
+    const advHdr = document.createElement('h2');
+    advHdr.textContent = 'Theme & Custom CSS';
+    controlsPluginWidget.appendChild(advHdr);
+
+    const borderRow = document.createElement('div');
+    borderRow.className = 'field-row';
+    const borderLbl = document.createElement('label');
+    const borderCb = document.createElement('input');
+    borderCb.type = 'checkbox';
+    borderCb.checked = !st.hide_card_borders;
+    borderCb.addEventListener('change', function() {
+      st.hide_card_borders = !borderCb.checked;
+      applyChange();
+    });
+    borderLbl.appendChild(borderCb);
+    borderLbl.appendChild(document.createTextNode('Show Card Borders & Drop Shadow'));
+    borderRow.appendChild(borderLbl);
+    controlsPluginWidget.appendChild(borderRow);
+
+    if (w.supports_host_theme) {
+      const themeRow = document.createElement('div');
+      themeRow.className = 'field-row';
+      const themeLbl = document.createElement('label');
+      const themeCb = document.createElement('input');
+      themeCb.type = 'checkbox';
+      themeCb.checked = !!st.use_host_theme;
+      themeCb.addEventListener('change', function() {
+        st.use_host_theme = themeCb.checked;
+        applyChange();
+      });
+      themeLbl.appendChild(themeCb);
+      themeLbl.appendChild(document.createTextNode('🎨 Match TownCrier Overlay Theme'));
+      themeRow.appendChild(themeLbl);
+      controlsPluginWidget.appendChild(themeRow);
+    }
+
+    if (w.allow_custom_css) {
+      const cssRow = document.createElement('div');
+      cssRow.className = 'field-row';
+      const cssLbl = document.createElement('label');
+      cssLbl.setAttribute('for', 'pluginCustomCSSEditor');
+      cssLbl.textContent = 'Custom CSS';
+      cssRow.appendChild(cssLbl);
+      controlsPluginWidget.appendChild(cssRow);
+
+      const cssTA = document.createElement('textarea');
+      cssTA.id = 'pluginCustomCSSEditor';
+      cssTA.className = 'plugin-textarea';
+      cssTA.rows = 4;
+      cssTA.placeholder = '.card { border-radius: 16px; }';
+      cssTA.value = st.custom_css || '';
+      cssTA.addEventListener('input', function() {
+        st.custom_css = cssTA.value;
+        applyChange();
+      });
+      controlsPluginWidget.appendChild(cssTA);
+    }
+
+    const previewSrc = buildPluginPreviewURL(w);
+    if (activePluginPreviewSrc !== previewSrc) {
+      activePluginPreviewSrc = previewSrc;
+      pluginPreviewFrame.src = previewSrc;
+    } else {
+      postPluginPreviewStyle(w, st);
+    }
+  }
+
+  function hexAlphaByte(clean) {
+    if (clean.length !== 8) return 255;
+    const a = parseInt(clean.substring(6, 8), 16);
+    return Number.isNaN(a) ? 255 : a;
+  }
+
+  // Native <input type="color"> only accepts #rrggbb, so any #rrggbbaa alpha suffix is stashed on the
+  // element and re-appended on read to avoid silently dropping transparency set in the desktop app.
+  function setColorInputValue(el, val) {
+    const raw = (typeof val === 'string') ? val.trim() : '';
+    const m = /^#?([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/.exec(raw);
+    if (!m) {
+      el.dataset.alphaSuffix = '';
+      el.value = val;
+      return;
+    }
+    el.dataset.alphaSuffix = (m[2] && m[2].toLowerCase() !== 'ff') ? m[2].toLowerCase() : '';
+    el.value = '#' + m[1].toLowerCase();
+  }
+
+  function readColorInputValue(el) {
+    return el.value + (el.dataset.alphaSuffix || '');
+  }
+
+  function hexToRgba(hex, alphaPct) {
+    const clean = (hex || '#0f172a').replace('#', '');
+    const r = parseInt(clean.substring(0, 2), 16) || 15;
+    const g = parseInt(clean.substring(2, 4), 16) || 23;
+    const b = parseInt(clean.substring(4, 6), 16) || 42;
+    const a = ((Math.max(0, Math.min(100, Number(alphaPct))) / 100) * (hexAlphaByte(clean) / 255)).toFixed(2);
+    return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + a + ')';
+  }
+
+  function setActiveTab(tab) {
+    const isPluginTab = !!pluginWidgetsByKey[tab];
+    if (tab === 'subtitles' || tab === 'layout' || isPluginTab) {
+      activeTab = tab;
+    } else {
+      activeTab = 'chat_tts';
+    }
+
+    tabBtnLayout.classList.toggle('active', activeTab === 'layout');
+    tabBtnChatTTS.classList.toggle('active', activeTab === 'chat_tts');
+    tabBtnSubtitles.classList.toggle('active', activeTab === 'subtitles');
+    tabBar.querySelectorAll('.plugin-tab-btn').forEach(function(b) {
+      b.classList.toggle('active', b.dataset.tab === activeTab);
+    });
+
+    controlsLayout.classList.toggle('hidden', activeTab !== 'layout');
+    controlsChatTTS.classList.toggle('hidden', activeTab !== 'chat_tts');
+    controlsSubtitles.classList.toggle('hidden', activeTab !== 'subtitles');
+    controlsPluginWidget.classList.toggle('hidden', !isPluginTab);
+
+    previewLayoutView.classList.toggle('hidden', activeTab !== 'layout');
+    previewChatTTSView.classList.toggle('hidden', activeTab !== 'chat_tts');
+    previewSubtitlesView.classList.toggle('hidden', activeTab !== 'subtitles');
+    previewPluginWidgetView.classList.toggle('hidden', !isPluginTab);
+
+    if (isPluginTab) {
+      renderPluginWidgetEditor(pluginWidgetsByKey[activeTab]);
+    } else if (activeTab === 'subtitles') {
+      requestAnimationFrame(function() {
+        renderSubtitlePreviewRows(activeSubPreviewLangs);
+      });
+    }
+  }
+
+  tabBtnLayout.addEventListener('click', function() { setActiveTab('layout'); });
+  tabBtnChatTTS.addEventListener('click', function() { setActiveTab('chat_tts'); });
+  tabBtnSubtitles.addEventListener('click', function() { setActiveTab('subtitles'); });
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function snapVal(v) { return uniSnapGrid.checked ? Math.round(v / 2) * 2 : Math.round(v * 10) / 10; }
+  function roundTenth(v) { return Math.round(v * 10) / 10; }
+  function normalizeZ(val, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(-999, Math.min(999, Math.round(n)));
+  }
+  function defaultZForKey(k) {
+    if (defaultUniLayout[k] && typeof defaultUniLayout[k].z === 'number') {
+      return defaultUniLayout[k].z;
+    }
+    const idx = pluginWidgets.findIndex(function(w) { return w && w.key === k; });
+    return idx >= 0 ? (4 + idx) : 1;
+  }
+  function selectCanvasBox(k) {
+    Object.values(dragBoxes).forEach(function(b) { if (b) b.classList.remove('selected'); });
+    if (k && dragBoxes[k]) dragBoxes[k].classList.add('selected');
+  }
+
+  function attachUnifiedWidgetLayoutControls(k, cardEl) {
+    if (!cardEl || cardEl.querySelector('.uni-align-row')) return;
+
+    const alignRow = document.createElement('div');
+    alignRow.className = 'uni-align-row';
+    const alignDefs = [
+      { label: '⇤ Left', fn: function(st) { st.x = 0; } },
+      { label: '⇔ Center H', fn: function(st) { st.x = roundTenth((100 - st.w) / 2); } },
+      { label: '⇥ Right', fn: function(st) { st.x = roundTenth(100 - st.w); } },
+      { label: '⇕ Center V', fn: function(st) { st.y = roundTenth((100 - st.h) / 2); } }
+    ];
+    alignDefs.forEach(function(def) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'uni-align-btn';
+      btn.textContent = def.label;
+      btn.addEventListener('click', function() {
+        if (!uniState[k]) return;
+        def.fn(uniState[k]);
+        saveUnifiedLayout(true);
+      });
+      alignRow.appendChild(btn);
+    });
+    cardEl.appendChild(alignRow);
+
+    const numGrid = document.createElement('div');
+    numGrid.className = 'uni-num-grid';
+    const fields = ['x', 'y', 'w', 'h'];
+    const labels = { x: 'X %', y: 'Y %', w: 'W %', h: 'H %' };
+    const inputs = {};
+    fields.forEach(function(f) {
+      const cell = document.createElement('label');
+      cell.className = 'uni-num-cell';
+      const lbl = document.createElement('span');
+      lbl.textContent = labels[f];
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.step = '0.5';
+      inp.min = (f === 'w' || f === 'h') ? '8' : '0';
+      inp.max = '100';
+      inp.addEventListener('change', function() {
+        if (!uniState[k]) return;
+        const val = parseFloat(inp.value);
+        if (Number.isNaN(val)) return;
+        const limits = uniMinSizes[k] || { minW: 10, minH: 8 };
+        if (f === 'w') {
+          uniState[k].w = clamp(roundTenth(val), limits.minW, 100 - uniState[k].x);
+        } else if (f === 'h') {
+          uniState[k].h = clamp(roundTenth(val), limits.minH, 100 - uniState[k].y);
+        } else if (f === 'x') {
+          uniState[k].x = clamp(roundTenth(val), 0, 100 - uniState[k].w);
+        } else {
+          uniState[k].y = clamp(roundTenth(val), 0, 100 - uniState[k].h);
+        }
+        saveUnifiedLayout(true);
+      });
+      cell.appendChild(lbl);
+      cell.appendChild(inp);
+      numGrid.appendChild(cell);
+      inputs[f] = inp;
+    });
+    cardEl.appendChild(numGrid);
+    if (!cardEl.querySelector('.uni-key-hint')) {
+      const hint = document.createElement('div');
+      hint.className = 'uni-key-hint';
+      hint.setAttribute('aria-hidden', 'true');
+      hint.textContent = 'Space to reorder';
+      cardEl.appendChild(hint);
+    }
+    uniNumInputs[k] = inputs;
+  }
+
+  function allUnifiedWidgetKeys() {
+    const keys = ['tts', 'chat', 'subtitles'];
+    pluginWidgets.forEach(function(w) {
+      if (w && w.key) keys.push(w.key);
+    });
+    return keys;
+  }
+
+  function buildDefaultUniLayout() {
+    const out = JSON.parse(JSON.stringify(defaultUniLayout));
+    pluginWidgets.forEach(function(w, idx) {
+      if (!w || !w.key) return;
+      out[w.key] = {
+        x: (typeof w.default_x === 'number') ? w.default_x : 0,
+        y: (typeof w.default_y === 'number') ? w.default_y : 0,
+        w: (typeof w.default_w === 'number' && w.default_w > 0) ? w.default_w : 30,
+        h: (typeof w.default_h === 'number' && w.default_h > 0) ? w.default_h : 20,
+        z: 4 + idx,
+        scale: 100,
+        visible: w.default_visible !== false
+      };
+    });
+    return out;
+  }
+
+  function bindUnifiedWidget(k) {
+    const vis = uniVis[k];
+    const scale = uniScale[k];
+    const box = dragBoxes[k];
+    if (uniCards[k]) {
+      attachUnifiedWidgetLayoutControls(k, uniCards[k]);
+    }
+    if (!vis || !scale || !box || box.dataset.bound === '1') return;
+    box.dataset.bound = '1';
+
+    vis.addEventListener('change', function() {
+      uniState[k].visible = vis.checked;
+      saveUnifiedLayout(true);
+    });
+    scale.addEventListener('input', function() {
+      uniState[k].scale = Number(scale.value);
+      saveUnifiedLayout(true);
+    });
+
+    box.addEventListener('pointerdown', function(ev) {
+      ev.preventDefault();
+      selectCanvasBox(k);
+      const isResize = ev.target.classList.contains('resize-handle');
+      const rect = layoutStage.getBoundingClientRect();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const orig = Object.assign({}, uniState[k]);
+      const limits = uniMinSizes[k] || { minW: 10, minH: 8 };
+
+      function onMove(mv) {
+        const dxPct = ((mv.clientX - startX) / rect.width) * 100;
+        const dyPct = ((mv.clientY - startY) / rect.height) * 100;
+        let snappedCX = false;
+        let snappedCY = false;
+        if (isResize) {
+          uniState[k].w = clamp(snapVal(orig.w + dxPct), limits.minW, 100 - orig.x);
+          uniState[k].h = clamp(snapVal(orig.h + dyPct), limits.minH, 100 - orig.y);
+        } else {
+          const rawX = clamp(orig.x + dxPct, 0, 100 - orig.w);
+          const rawY = clamp(orig.y + dyPct, 0, 100 - orig.h);
+          const centerX = roundTenth((100 - orig.w) / 2);
+          const centerY = roundTenth((100 - orig.h) / 2);
+          if (Math.abs(rawX - centerX) <= 1.5) {
+            uniState[k].x = centerX;
+            snappedCX = true;
+          } else {
+            uniState[k].x = clamp(snapVal(rawX), 0, 100 - orig.w);
+          }
+          if (Math.abs(rawY - centerY) <= 1.5) {
+            uniState[k].y = centerY;
+            snappedCY = true;
+          } else {
+            uniState[k].y = clamp(snapVal(rawY), 0, 100 - orig.h);
+          }
+        }
+        if (guideCenterX) guideCenterX.classList.toggle('active', snappedCX);
+        if (guideCenterY) guideCenterY.classList.toggle('active', snappedCY);
+        renderUnifiedStage();
+      }
+      function onUp() {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        if (guideCenterX) guideCenterX.classList.remove('active');
+        if (guideCenterY) guideCenterY.classList.remove('active');
+        saveUnifiedLayout(true);
+      }
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+  }
+
+  function rebuildPluginDesignerNodes(widgets) {
+    tabBar.querySelectorAll('.plugin-tab-btn').forEach(function(b) {
+      if (b.parentNode) b.parentNode.removeChild(b);
+    });
+    if (uniWidgetList) {
+      uniWidgetList.querySelectorAll('.plugin-widget-card').forEach(function(c) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+      });
+    }
+    layoutStage.querySelectorAll('.plugin-drag-box').forEach(function(b) {
+      if (b.parentNode) b.parentNode.removeChild(b);
+    });
+
+    Object.keys(dragBoxes).forEach(function(k) {
+      if (k.startsWith('plugin:')) {
+        delete dragBoxes[k];
+        delete uniCards[k];
+        delete uniVis[k];
+        delete uniScale[k];
+        delete uniRectLbl[k];
+        delete uniModules[k];
+        delete uniMinSizes[k];
+        delete uniNumInputs[k];
+      }
+    });
+
+    pluginWidgets = Array.isArray(widgets) ? widgets : [];
+    pluginWidgetsByKey = Object.create(null);
+
+    pluginWidgets.forEach(function(w) {
+      if (!w || !w.key) return;
+      pluginWidgetsByKey[w.key] = w;
+      uniModules[w.key] = true;
+      uniMinSizes[w.key] = {
+        minW: (typeof w.min_w === 'number' && w.min_w > 0) ? w.min_w : 10,
+        minH: (typeof w.min_h === 'number' && w.min_h > 0) ? w.min_h : 8
+      };
+
+      const tabBtn = document.createElement('button');
+      tabBtn.type = 'button';
+      tabBtn.className = 'tab-btn plugin-tab-btn';
+      tabBtn.dataset.tab = w.key;
+      tabBtn.textContent = '🧩 ' + (w.name || w.widget_id);
+      tabBtn.addEventListener('click', function() { setActiveTab(w.key); });
+      tabBar.appendChild(tabBtn);
+
+      const card = document.createElement('div');
+      card.className = 'widget-cfg-card plugin-widget-card';
+      card.dataset.widget = w.key;
+      const topRow = document.createElement('div');
+      topRow.className = 'field-row';
+      const titleGroup = document.createElement('div');
+      titleGroup.className = 'uni-card-title-group';
+      const dragBtn = document.createElement('button');
+      dragBtn.type = 'button';
+      dragBtn.className = 'uni-drag-handle';
+      dragBtn.setAttribute('aria-label', 'Reorder ' + (w.name || w.widget_id) + ' layer');
+      dragBtn.setAttribute('aria-pressed', 'false');
+      dragBtn.title = 'Drag to reorder layer (Space + Arrow keys)';
+      dragBtn.textContent = '⋮⋮';
+      const visLbl = document.createElement('label');
+      const visCb = document.createElement('input');
+      visCb.type = 'checkbox';
+      visCb.checked = w.default_visible !== false;
+      visLbl.appendChild(visCb);
+      visLbl.appendChild(document.createTextNode('🧩 ' + (w.name || w.widget_id)));
+      titleGroup.appendChild(dragBtn);
+      titleGroup.appendChild(visLbl);
+      const rectSpan = document.createElement('span');
+      rectSpan.style.fontSize = '0.78rem';
+      rectSpan.style.color = 'var(--ui-muted)';
+      topRow.appendChild(titleGroup);
+      topRow.appendChild(rectSpan);
+
+      const scaleRow = document.createElement('div');
+      scaleRow.className = 'field-row';
+      const scaleLbl = document.createElement('label');
+      scaleLbl.textContent = 'Widget Scale';
+      const scaleInp = document.createElement('input');
+      scaleInp.type = 'range';
+      scaleInp.min = '50';
+      scaleInp.max = '200';
+      scaleInp.value = '100';
+      const styleBtn = document.createElement('button');
+      styleBtn.type = 'button';
+      styleBtn.className = 'plugin-mini-btn';
+      styleBtn.textContent = '🎨 Style';
+      styleBtn.addEventListener('click', function() { setActiveTab(w.key); });
+      const rightCtrl = document.createElement('div');
+      rightCtrl.style.display = 'flex';
+      rightCtrl.style.alignItems = 'center';
+      rightCtrl.style.gap = '6px';
+      rightCtrl.appendChild(scaleInp);
+      rightCtrl.appendChild(styleBtn);
+      scaleRow.appendChild(scaleLbl);
+      scaleRow.appendChild(rightCtrl);
+
+      card.appendChild(topRow);
+      card.appendChild(scaleRow);
+      if (uniWidgetList) uniWidgetList.appendChild(card);
+
+      const box = document.createElement('div');
+      box.className = 'drag-box plugin-drag-box';
+      box.dataset.widget = w.key;
+      const boxHdr = document.createElement('div');
+      boxHdr.className = 'drag-box-hdr';
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = '🧩 ' + (w.name || w.widget_id);
+      const dimSpan = document.createElement('span');
+      dimSpan.className = 'dim-lbl';
+      boxHdr.appendChild(titleSpan);
+      boxHdr.appendChild(dimSpan);
+      const boxBody = document.createElement('div');
+      boxBody.className = 'drag-box-body';
+      boxBody.textContent = w.description || (w.plugin_name ? (w.plugin_name + ' Overlay Widget') : 'Plugin Overlay Widget');
+      const resizeHandle = document.createElement('div');
+      resizeHandle.className = 'resize-handle';
+      box.appendChild(boxHdr);
+      box.appendChild(boxBody);
+      box.appendChild(resizeHandle);
+      layoutStage.appendChild(box);
+
+      dragBoxes[w.key] = box;
+      uniCards[w.key] = card;
+      uniVis[w.key] = visCb;
+      uniScale[w.key] = scaleInp;
+      uniRectLbl[w.key] = rectSpan;
+      bindUnifiedWidget(w.key);
+    });
+  }
+
+  function syncWidgetListOrderFromState() {
+    if (!uniWidgetList) return;
+    const cards = Array.from(uniWidgetList.children).filter(function(el) {
+      return el.classList && el.classList.contains('widget-cfg-card');
+    });
+    const orderKeys = allUnifiedWidgetKeys();
+    const tieOrder = Object.create(null);
+    orderKeys.forEach(function(k, idx) { tieOrder[k] = idx; });
+
+    cards.sort(function(a, b) {
+      const ka = a.dataset.widget || '';
+      const kb = b.dataset.widget || '';
+      const za = normalizeZ(uniState[ka] ? uniState[ka].z : undefined, defaultZForKey(ka));
+      const zb = normalizeZ(uniState[kb] ? uniState[kb].z : undefined, defaultZForKey(kb));
+      if (zb !== za) return zb - za; // Top of list = Front / highest Z
+      const ta = (tieOrder[ka] !== undefined) ? tieOrder[ka] : 9999;
+      const tb = (tieOrder[kb] !== undefined) ? tieOrder[kb] : 9999;
+      return ta - tb;
+    });
+
+    cards.forEach(function(card) {
+      uniWidgetList.appendChild(card);
+    });
+  }
+
+  function commitLayerOrderFromDOM(autoSave) {
+    if (!uniWidgetList) return;
+    const cards = Array.from(uniWidgetList.children).filter(function(el) {
+      return el.classList && el.classList.contains('widget-cfg-card');
+    });
+    const total = cards.length;
+    cards.forEach(function(card, idx) {
+      const k = card.dataset.widget;
+      if (k && uniState[k]) {
+        uniState[k].z = total - idx;
+      }
+    });
+    saveUnifiedLayout(autoSave);
+  }
+
+  function initUnifiedLayerReorder() {
+    if (!uniWidgetList || uniWidgetList.dataset.reorderBound === '1') return;
+    uniWidgetList.dataset.reorderBound = '1';
+
+    let dragTokenSeq = 0;
+    let layerAnnounceTimer = null;
+    let activePointerDrag = null;
+    let activeKeyboardGrab = null;
+    let ignoringProgrammaticBlur = false;
+
+    function prefersReducedMotion() {
+      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    }
+
+    function visibleLayerCards() {
+      return Array.from(uniWidgetList.children).filter(function(el) {
+        return el.classList && el.classList.contains('widget-cfg-card') && !el.classList.contains('hidden');
+      });
+    }
+
+    function cardDisplayName(card) {
+      if (!card) return 'Layer';
+      const lbl = card.querySelector('.uni-card-title-group label');
+      return lbl ? lbl.textContent.trim() : (card.dataset.widget || 'Layer');
+    }
+
+    function announceLayerStatus(msg, delayMs) {
+      if (!uniLayerStatus) return;
+      if (layerAnnounceTimer) {
+        clearTimeout(layerAnnounceTimer);
+        layerAnnounceTimer = null;
+      }
+      uniLayerStatus.textContent = '';
+      const run = function() {
+        uniLayerStatus.textContent = msg;
+      };
+      if (delayMs > 0) {
+        layerAnnounceTimer = setTimeout(run, delayMs);
+      } else {
+        requestAnimationFrame(run);
+      }
+    }
+
+    function layerPositionLabel(card) {
+      const vis = visibleLayerCards();
+      const idx = vis.indexOf(card);
+      const pos = idx >= 0 ? (idx + 1) : 1;
+      const total = vis.length || 1;
+      let edge = '';
+      if (total > 1) {
+        if (pos === 1) edge = ' (front)';
+        else if (pos === total) edge = ' (back)';
+      }
+      return 'layer ' + pos + ' of ' + total + edge;
+    }
+
+    function getScrollContainer(el) {
+      let cur = el ? el.parentElement : null;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const cs = getComputedStyle(cur);
+        if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight + 1) {
+          return cur;
+        }
+        cur = cur.parentElement;
+      }
+      return document.scrollingElement || document.documentElement;
+    }
+
+    function getScrollTop(scrollEl) {
+      if (!scrollEl || scrollEl === document.body || scrollEl === document.documentElement) {
+        return window.scrollY || document.documentElement.scrollTop || 0;
+      }
+      return scrollEl.scrollTop;
+    }
+
+    function scrollContainerBy(scrollEl, deltaY) {
+      if (!deltaY) return;
+      if (!scrollEl || scrollEl === document.body || scrollEl === document.documentElement) {
+        window.scrollBy(0, deltaY);
+      } else {
+        scrollEl.scrollTop += deltaY;
+      }
+    }
+
+    function moveCardAtomic(card, refNode) {
+      if (!card || refNode === card || refNode === card.nextElementSibling) return false;
+      if ('moveBefore' in Element.prototype) {
+        try {
+          uniWidgetList.moveBefore(card, refNode || null);
+          return false;
+        } catch (_) {}
+      }
+      if (refNode) {
+        refNode.before(card);
+      } else {
+        uniWidgetList.append(card);
+      }
+      return true;
+    }
+
+    function captureCardRects(cards) {
+      const map = new Map();
+      cards.forEach(function(c) {
+        map.set(c, c.getBoundingClientRect());
+      });
+      return map;
+    }
+
+    function animateCardMoveFLIP(movedCard, oldRects, cards, scrollDeltaY) {
+      if (prefersReducedMotion()) return;
+      cards.forEach(function(c) {
+        const prev = oldRects.get(c);
+        if (!prev) return;
+        const next = c.getBoundingClientRect();
+        const dx = prev.left - next.left;
+        const dy = (prev.top - next.top) - (scrollDeltaY || 0);
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+        c.getAnimations().forEach(function(a) { a.cancel(); });
+        const anim = c.animate(
+          [
+            { translate: dx + 'px ' + dy + 'px' },
+            { translate: '0px 0px' }
+          ],
+          { duration: 180, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
+        );
+        if (c === movedCard) {
+          c.classList.add('uni-dragging');
+          const tok = c.dataset.dragTok || '';
+          const clearRaise = function() {
+            if (c.dataset.dragTok === tok) {
+              c.classList.remove('uni-dragging');
+            }
+          };
+          anim.finished.then(clearRaise).catch(clearRaise);
+        }
+      });
+    }
+
+    function clearDropMarker() {
+      uniWidgetList.removeAttribute('data-drop');
+      uniWidgetList.style.removeProperty('--drop-x');
+      uniWidgetList.style.removeProperty('--drop-y');
+      uniWidgetList.style.removeProperty('--drop-w');
+    }
+
+    function computeDropTarget(card, clientY) {
+      const vis = visibleLayerCards();
+      const curIdx = vis.indexOf(card);
+      const listRect = uniWidgetList.getBoundingClientRect();
+      const pointerRelY = clamp(
+        clientY - (listRect.top + uniWidgetList.clientTop) + uniWidgetList.scrollTop,
+        0,
+        uniWidgetList.scrollHeight
+      );
+      let targetIdx = vis.length;
+      for (let i = 0; i < vis.length; i++) {
+        const mid = vis[i].offsetTop + (vis[i].offsetHeight / 2);
+        if (pointerRelY < mid) {
+          targetIdx = i;
+          break;
+        }
+      }
+      const isNoOp = (curIdx < 0) || (targetIdx === curIdx) || (targetIdx === curIdx + 1);
+      const refNode = (targetIdx < vis.length) ? vis[targetIdx] : null;
+      return { vis: vis, curIdx: curIdx, targetIdx: targetIdx, isNoOp: isNoOp, refNode: refNode };
+    }
+
+    function updateDropMarker(drop) {
+      if (!drop || drop.isNoOp || drop.vis.length === 0) {
+        clearDropMarker();
+        return;
+      }
+      let dropX = 0;
+      let dropY = 0;
+      let dropW = 0;
+      if (drop.targetIdx === 0) {
+        const r = drop.vis[0].getBoundingClientRect();
+        dropX = r.left + 8;
+        dropY = r.top - 7;
+        dropW = Math.max(0, r.width - 16);
+      } else if (drop.targetIdx >= drop.vis.length) {
+        const r = drop.vis[drop.vis.length - 1].getBoundingClientRect();
+        dropX = r.left + 8;
+        dropY = r.bottom + 7;
+        dropW = Math.max(0, r.width - 16);
+      } else {
+        const prevR = drop.vis[drop.targetIdx - 1].getBoundingClientRect();
+        const nextR = drop.vis[drop.targetIdx].getBoundingClientRect();
+        dropX = nextR.left + 8;
+        dropY = (prevR.bottom + nextR.top) / 2;
+        dropW = Math.max(0, nextR.width - 16);
+      }
+      uniWidgetList.setAttribute('data-drop', '');
+      uniWidgetList.style.setProperty('--drop-x', dropX.toFixed(1) + 'px');
+      uniWidgetList.style.setProperty('--drop-y', dropY.toFixed(1) + 'px');
+      uniWidgetList.style.setProperty('--drop-w', dropW.toFixed(1) + 'px');
+    }
+
+    function dropKeyboardGrab(opts) {
+      if (!activeKeyboardGrab) return;
+      const g = activeKeyboardGrab;
+      activeKeyboardGrab = null;
+      g.handle.setAttribute('aria-pressed', 'false');
+      g.card.classList.remove('uni-grabbed');
+      const hint = g.card.querySelector('.uni-key-hint');
+      if (hint) hint.textContent = 'Space to reorder';
+      if (opts && opts.announce) {
+        announceLayerStatus(opts.announce, opts.delayMs || 0);
+      }
+    }
+
+    uniWidgetList.addEventListener('pointerdown', function(ev) {
+      const handle = ev.target.closest('.uni-drag-handle');
+      if (!handle || ev.button !== 0 || activePointerDrag) return;
+      const card = handle.closest('.widget-cfg-card');
+      if (!card || card.classList.contains('hidden')) return;
+      if (visibleLayerCards().length < 2) return;
+
+      if (activeKeyboardGrab) {
+        dropKeyboardGrab({ announce: '' });
+      }
+      ev.preventDefault();
+
+      selectCanvasBox(card.dataset.widget);
+      const dragTok = String(++dragTokenSeq);
+      card.dataset.dragTok = dragTok;
+      card.getAnimations().forEach(function(a) { a.finish(); });
+
+      const scrollEl = getScrollContainer(uniWidgetList);
+      const startScrollTop = getScrollTop(scrollEl);
+      const startY = ev.clientY;
+      let lastClientY = ev.clientY;
+      let lastFrameTime = performance.now();
+      let rafId = 0;
+
+      const drag = {
+        pointerId: ev.pointerId,
+        card: card,
+        handle: handle,
+        dragTok: dragTok,
+        lastDrop: computeDropTarget(card, ev.clientY)
+      };
+      activePointerDrag = drag;
+
+      document.body.classList.add('uni-reordering');
+      card.classList.add('uni-dragging');
+      try {
+        handle.setPointerCapture(ev.pointerId);
+      } catch (_) {}
+
+      function applyDragVisual(clientY) {
+        lastClientY = clientY;
+        const scrollDelta = getScrollTop(scrollEl) - startScrollTop;
+        const dy = (clientY - startY) + scrollDelta;
+        card.style.translate = '0px ' + dy.toFixed(1) + 'px';
+        drag.lastDrop = computeDropTarget(card, clientY);
+        updateDropMarker(drag.lastDrop);
+      }
+
+      function tickAutoScroll(now) {
+        if (activePointerDrag !== drag) return;
+        const dt = Math.min(50, Math.max(0, now - lastFrameTime));
+        lastFrameTime = now;
+
+        const isRootScroll = (!scrollEl || scrollEl === document.body || scrollEl === document.documentElement);
+        const vpTop = isRootScroll ? 0 : scrollEl.getBoundingClientRect().top;
+        const vpBottom = isRootScroll ? window.innerHeight : scrollEl.getBoundingClientRect().bottom;
+        const vpH = Math.max(1, vpBottom - vpTop);
+        const zone = Math.min(card.offsetHeight || 64, vpH / 3);
+
+        let speed = 0;
+        if (lastClientY < vpTop + zone) {
+          const dist = (vpTop + zone) - lastClientY;
+          speed = -clamp((dist / Math.max(1, zone)) * 0.45, 0.08, 1.1);
+        } else if (lastClientY > vpBottom - zone) {
+          const dist = lastClientY - (vpBottom - zone);
+          speed = clamp((dist / Math.max(1, zone)) * 0.45, 0.08, 1.1);
+        }
+
+        if (speed !== 0) {
+          const before = getScrollTop(scrollEl);
+          scrollContainerBy(scrollEl, speed * dt);
+          if (getScrollTop(scrollEl) !== before) {
+            applyDragVisual(lastClientY);
+          }
+        }
+        rafId = requestAnimationFrame(tickAutoScroll);
+      }
+      rafId = requestAnimationFrame(tickAutoScroll);
+
+      function cleanupDrag() {
+        if (activePointerDrag !== drag) return;
+        activePointerDrag = null;
+        if (rafId) cancelAnimationFrame(rafId);
+        document.removeEventListener('pointermove', onPointerMove);
+        document.removeEventListener('pointerup', onPointerUp);
+        document.removeEventListener('pointercancel', onPointerCancel);
+        document.removeEventListener('keydown', onDragKeyDown, true);
+        handle.removeEventListener('lostpointercapture', onLostCapture);
+        document.body.classList.remove('uni-reordering');
+        clearDropMarker();
+        try {
+          if (handle.hasPointerCapture(drag.pointerId)) {
+            handle.releasePointerCapture(drag.pointerId);
+          }
+        } catch (_) {}
+      }
+
+      function animateBackInPlace() {
+        const curRect = card.getBoundingClientRect();
+        card.style.translate = '';
+        if (prefersReducedMotion()) {
+          if (card.dataset.dragTok === dragTok) card.classList.remove('uni-dragging');
+          return;
+        }
+        const restRect = card.getBoundingClientRect();
+        const dx = curRect.left - restRect.left;
+        const dy = curRect.top - restRect.top;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
+          if (card.dataset.dragTok === dragTok) card.classList.remove('uni-dragging');
+          return;
+        }
+        card.getAnimations().forEach(function(a) { a.cancel(); });
+        const anim = card.animate(
+          [
+            { translate: dx + 'px ' + dy + 'px' },
+            { translate: '0px 0px' }
+          ],
+          { duration: 160, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
+        );
+        const finishBack = function() {
+          if (card.dataset.dragTok === dragTok) card.classList.remove('uni-dragging');
+        };
+        anim.finished.then(finishBack).catch(finishBack);
+      }
+
+      function onPointerMove(mv) {
+        if (mv.pointerId !== drag.pointerId) return;
+        applyDragVisual(mv.clientY);
+      }
+
+      function onPointerUp(up) {
+        if (up.pointerId !== drag.pointerId) return;
+        applyDragVisual(up.clientY);
+        const drop = drag.lastDrop;
+        cleanupDrag();
+
+        if (drop && !drop.isNoOp) {
+          card.getAnimations().forEach(function(a) { a.finish(); });
+          const vis = drop.vis;
+          const oldRects = captureCardRects(vis);
+          const oldScroll = getScrollTop(scrollEl);
+          card.style.translate = '';
+          const usedFallback = moveCardAtomic(card, drop.refNode);
+          card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          const newScroll = getScrollTop(scrollEl);
+          animateCardMoveFLIP(card, oldRects, vis, newScroll - oldScroll);
+          if (prefersReducedMotion() && card.dataset.dragTok === dragTok) {
+            card.classList.remove('uni-dragging');
+          }
+          commitLayerOrderFromDOM(true);
+          announceLayerStatus(cardDisplayName(card) + ' moved to ' + layerPositionLabel(card), usedFallback ? 500 : 0);
+        } else {
+          animateBackInPlace();
+        }
+      }
+
+      function onPointerCancel(cancelEv) {
+        if (cancelEv.pointerId !== drag.pointerId) return;
+        cleanupDrag();
+        animateBackInPlace();
+      }
+
+      function onLostCapture(lostEv) {
+        if (lostEv.pointerId !== drag.pointerId) return;
+        if (!handle.hasPointerCapture(drag.pointerId)) {
+          cleanupDrag();
+          animateBackInPlace();
+        }
+      }
+
+      function onDragKeyDown(kev) {
+        if (kev.key !== 'Escape') return;
+        kev.preventDefault();
+        kev.stopPropagation();
+        cleanupDrag();
+        animateBackInPlace();
+        announceLayerStatus('Cancelled reordering ' + cardDisplayName(card), 0);
+      }
+
+      document.addEventListener('pointermove', onPointerMove);
+      document.addEventListener('pointerup', onPointerUp);
+      document.addEventListener('pointercancel', onPointerCancel);
+      document.addEventListener('keydown', onDragKeyDown, true);
+      handle.addEventListener('lostpointercapture', onLostCapture);
+    });
+
+    uniWidgetList.addEventListener('keydown', function(ev) {
+      const handle = ev.target.closest('.uni-drag-handle');
+      if (!handle) return;
+      const card = handle.closest('.widget-cfg-card');
+      if (!card || card.classList.contains('hidden')) return;
+
+      if (ev.key === ' ' || ev.key === 'Enter') {
+        ev.preventDefault();
+        if (activeKeyboardGrab && activeKeyboardGrab.handle === handle) {
+          dropKeyboardGrab({
+            announce: 'Dropped ' + cardDisplayName(card) + ' at ' + layerPositionLabel(card)
+          });
+          return;
+        }
+        if (activeKeyboardGrab) {
+          dropKeyboardGrab({ announce: '' });
+        }
+        if (visibleLayerCards().length < 2) return;
+        selectCanvasBox(card.dataset.widget);
+        activeKeyboardGrab = {
+          card: card,
+          handle: handle,
+          origNextSibling: card.nextElementSibling
+        };
+        handle.setAttribute('aria-pressed', 'true');
+        card.classList.add('uni-grabbed');
+        const hint = card.querySelector('.uni-key-hint');
+        if (hint) hint.textContent = 'Arrows to move · Space to drop · Esc to cancel';
+        announceLayerStatus(
+          'Grabbed ' + cardDisplayName(card) + ' at ' + layerPositionLabel(card) + '. Use Up and Down arrow keys to move, Space to drop, Escape to cancel.',
+          0
+        );
+        return;
+      }
+
+      if (!activeKeyboardGrab || activeKeyboardGrab.handle !== handle) return;
+
+      if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        const vis = visibleLayerCards();
+        const curIdx = vis.indexOf(card);
+        if (curIdx < 0) return;
+        const targetIdx = (ev.key === 'ArrowUp') ? (curIdx - 1) : (curIdx + 1);
+        if (targetIdx < 0 || targetIdx >= vis.length) return;
+
+        const refNode = (ev.key === 'ArrowUp') ? vis[targetIdx] : (targetIdx + 1 < vis.length ? vis[targetIdx + 1] : null);
+        const scrollEl = getScrollContainer(uniWidgetList);
+        const oldRects = captureCardRects(vis);
+        const oldScroll = getScrollTop(scrollEl);
+
+        ignoringProgrammaticBlur = true;
+        const usedFallback = moveCardAtomic(card, refNode);
+        card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        handle.focus({ preventScroll: true });
+        ignoringProgrammaticBlur = false;
+
+        const newScroll = getScrollTop(scrollEl);
+        animateCardMoveFLIP(null, oldRects, vis, newScroll - oldScroll);
+        commitLayerOrderFromDOM(true);
+        announceLayerStatus(cardDisplayName(card) + ' moved to ' + layerPositionLabel(card), usedFallback ? 500 : 0);
+        return;
+      }
+
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        const origNext = activeKeyboardGrab.origNextSibling;
+        const vis = visibleLayerCards();
+        const scrollEl = getScrollContainer(uniWidgetList);
+        const oldRects = captureCardRects(vis);
+        const oldScroll = getScrollTop(scrollEl);
+
+        ignoringProgrammaticBlur = true;
+        const usedFallback = moveCardAtomic(card, (origNext && origNext.parentNode === uniWidgetList) ? origNext : null);
+        card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        handle.focus({ preventScroll: true });
+        ignoringProgrammaticBlur = false;
+
+        const newScroll = getScrollTop(scrollEl);
+        animateCardMoveFLIP(null, oldRects, vis, newScroll - oldScroll);
+        commitLayerOrderFromDOM(true);
+        dropKeyboardGrab({
+          announce: 'Cancelled reordering ' + cardDisplayName(card) + ', restored to ' + layerPositionLabel(card),
+          delayMs: usedFallback ? 500 : 0
+        });
+      }
+    });
+
+    uniWidgetList.addEventListener('focusout', function(ev) {
+      if (ignoringProgrammaticBlur || !activeKeyboardGrab) return;
+      if (ev.target === activeKeyboardGrab.handle) {
+        dropKeyboardGrab({ announce: '' });
+      }
+    });
+
+    uniWidgetList.addEventListener('focusin', function(ev) {
+      const card = ev.target.closest('.widget-cfg-card');
+      if (!card) return;
+      let isFocusVisible = false;
+      try {
+        isFocusVisible = ev.target.matches(':focus-visible');
+      } catch (_) {}
+      if (isFocusVisible && card.getAnimations().length === 0) {
+        card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    });
+  }
+
+  function renderUnifiedStage() {
+    const w = clamp(parseInt(uniWidthEl.value, 10) || 1920, 640, 7680);
+    const h = clamp(parseInt(uniHeightEl.value, 10) || 1080, 360, 4320);
+    layoutStage.style.aspectRatio = w + ' / ' + h;
+    layoutStage.style.maxWidth = (h > w) ? '420px' : '960px';
+
+    const presetVal = w + 'x' + h;
+    let foundPreset = false;
+    for (let i = 0; i < uniResPreset.options.length; i++) {
+      if (uniResPreset.options[i].value === presetVal) {
+        uniResPreset.value = presetVal;
+        foundPreset = true;
+        break;
+      }
+    }
+    if (!foundPreset) uniResPreset.value = 'custom';
+
+    allUnifiedWidgetKeys().forEach(function(k) {
+      const enabled = !!uniModules[k];
+      if (!uniCards[k] || !dragBoxes[k] || !uniState[k]) return;
+      uniCards[k].classList.toggle('hidden', !enabled);
+      const st = uniState[k];
+      const zVal = normalizeZ(st.z, defaultZForKey(k));
+      st.z = zVal;
+      uniVis[k].checked = st.visible !== false;
+      uniScale[k].value = st.scale || 100;
+      const box = dragBoxes[k];
+      box.classList.toggle('hidden', !enabled || st.visible === false);
+      box.style.left = st.x + '%';
+      box.style.top = st.y + '%';
+      box.style.width = st.w + '%';
+      box.style.height = st.h + '%';
+      box.style.zIndex = String(zVal);
+      const dim = Math.round(st.w * w / 100) + '×' + Math.round(st.h * h / 100) + ' (' + (st.scale || 100) + '%)';
+      box.querySelector('.dim-lbl').textContent = 'Z:' + zVal + ' • ' + dim;
+      uniRectLbl[k].textContent = roundTenth(st.x) + '%, ' + roundTenth(st.y) + '% • ' + dim;
+      const inps = uniNumInputs[k];
+      if (inps) {
+        if (document.activeElement !== inps.x) inps.x.value = String(roundTenth(st.x));
+        if (document.activeElement !== inps.y) inps.y.value = String(roundTenth(st.y));
+        if (document.activeElement !== inps.w) inps.w.value = String(roundTenth(st.w));
+        if (document.activeElement !== inps.h) inps.h.value = String(roundTenth(st.h));
+      }
+    });
+  }
+
+  function saveUnifiedLayout(autoSave) {
+    renderUnifiedStage();
+    if (!autoSave) return;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(function() {
+      saveStylePayload({
+        target: 'unified',
+        unified_width: clamp(parseInt(uniWidthEl.value, 10) || 1920, 640, 7680),
+        unified_height: clamp(parseInt(uniHeightEl.value, 10) || 1080, 360, 4320),
+        unified_layout_json: JSON.stringify(uniState)
+      }, '✓ Auto-saved & Live-Updated Unified Canvas');
+    }, 150);
+  }
+
+  uniResPreset.addEventListener('change', function() {
+    if (uniResPreset.value === 'custom') return;
+    const parts = uniResPreset.value.split('x');
+    if (parts.length === 2) {
+      uniWidthEl.value = parts[0];
+      uniHeightEl.value = parts[1];
+      saveUnifiedLayout(true);
+    }
+  });
+  uniWidthEl.addEventListener('change', function() { saveUnifiedLayout(true); });
+  uniHeightEl.addEventListener('change', function() { saveUnifiedLayout(true); });
+
+  ['tts', 'chat', 'subtitles'].forEach(bindUnifiedWidget);
+  initUnifiedLayerReorder();
+  syncWidgetListOrderFromState();
+
+  let previewGarbleTimer = null;
+  let previewGarbleEntries = [];
+  let previewScrollTimer = null;
+  let previewScrollRaf = 0;
+  let previewScrollHover = false;
+
+  const GARBLE_ASCII = '▓▒░#*+=~%?&@0123456789ABCDEF';
+  const GARBLE_WIDE = '▓▒░◇◆▪▫■□';
+  const GARBLE_PUNCT_RE = /^[\s.,!?;:'"()[\]{}…—–\-¡¿、。！？「」『』]$/;
+
+  function garbleChar(ch) {
+    if (!ch || GARBLE_PUNCT_RE.test(ch)) return ch;
+    const pool = ch.charCodeAt(0) > 0x2E80 ? GARBLE_WIDE : GARBLE_ASCII;
+    return pool.charAt(Math.floor(Math.random() * pool.length));
+  }
+
+  function makeGarbledString(orig) {
+    let out = '';
+    for (let i = 0; i < orig.length; i++) {
+      out += garbleChar(orig[i]);
+    }
+    return out;
+  }
+
+  function stopPreviewGarble() {
+    if (previewGarbleTimer) {
+      clearInterval(previewGarbleTimer);
+      previewGarbleTimer = null;
+    }
+    previewGarbleEntries = [];
+  }
+
+  function startPreviewGarble() {
+    if (previewGarbleTimer || previewGarbleEntries.length === 0) return;
+    previewGarbleTimer = setInterval(function() {
+      previewGarbleEntries.forEach(function(item) {
+        if (!item.el || !item.el.isConnected) return;
+        const cur = item.chars;
+        for (let i = 0; i < cur.length; i++) {
+          if (!GARBLE_PUNCT_RE.test(item.orig[i]) && Math.random() < 0.42) {
+            cur[i] = garbleChar(item.orig[i]);
+          }
+        }
+        item.el.textContent = cur.join('');
+      });
+    }, 95);
+  }
+
+  function renderBlocksInto(containerEl, text) {
+    const wrap = document.createElement('span');
+    wrap.className = 'partial-blocks-wrap';
+    const tokens = String(text || '').split(/(\s+)/);
+    let blockIdx = 0;
+    tokens.forEach(function(tok) {
+      if (!tok) return;
+      if (/^\s+$/.test(tok)) {
+        wrap.appendChild(document.createTextNode(tok));
+        return;
+      }
+      let units = 0;
+      for (let i = 0; i < tok.length; i++) {
+        units += tok.charCodeAt(i) > 0x2E80 ? 1.65 : 0.85;
+      }
+      const wCh = Math.max(1.8, Math.min(14, units)).toFixed(2);
+      const blk = document.createElement('span');
+      blk.className = 'partial-block';
+      blk.style.width = wCh + 'ch';
+      blk.style.animationDelay = ((blockIdx % 8) * 0.11).toFixed(2) + 's';
+      wrap.appendChild(blk);
+      blockIdx++;
+    });
+    containerEl.appendChild(wrap);
+  }
+
+  function updateSubEdgeFade(rowsEl, enabled) {
+    if (!rowsEl) return;
+    if (!enabled) {
+      rowsEl.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    const maxScroll = rowsEl.scrollHeight - rowsEl.clientHeight;
+    if (maxScroll <= 2) {
+      rowsEl.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    rowsEl.classList.toggle('fade-top', rowsEl.scrollTop > 2);
+    rowsEl.classList.toggle('fade-bottom', rowsEl.scrollTop < maxScroll - 2);
+  }
+
+  function stopPreviewScroll() {
+    if (previewScrollTimer) {
+      clearTimeout(previewScrollTimer);
+      previewScrollTimer = null;
+    }
+    if (previewScrollRaf) {
+      cancelAnimationFrame(previewScrollRaf);
+      previewScrollRaf = 0;
+    }
+  }
+
+  function splitPreviewProgressive(text) {
+    const str = String(text || '');
+    const chars = Array.from(str);
+    if (chars.length <= 4) {
+      return { confirmed: '', provisional: str };
+    }
+    const target = Math.floor(chars.length * 0.62);
+    let splitChar = -1;
+    for (let i = target; i >= Math.floor(chars.length * 0.35); i--) {
+      if (/\s/.test(chars[i])) {
+        splitChar = i + 1;
+        break;
+      }
+    }
+    if (splitChar < 0) {
+      for (let i = target + 1; i < chars.length - 1; i++) {
+        if (/\s/.test(chars[i])) {
+          splitChar = i + 1;
+          break;
+        }
+      }
+    }
+    if (splitChar < 0) {
+      splitChar = target;
+    }
+    return {
+      confirmed: chars.slice(0, splitChar).join(''),
+      provisional: chars.slice(splitChar).join('')
+    };
+  }
+
+  function updatePreviewHint() {
+    if (!subPreviewHint) return;
+    const isStrict = !!(subEls.subOverflowMode && subEls.subOverflowMode.value === 'strict');
+    const edgeFade = !!(subEls.subEdgeFade && subEls.subEdgeFade.checked);
+    const partialOn = !!(previewSubPartialCheck && previewSubPartialCheck.checked);
+    const partialMode = (subEls.subPartialMode && subEls.subPartialMode.value) || 'italic';
+    const parts = [];
+    if (partialOn) {
+      if (partialMode === 'off') parts.push('Provisional off (waits for final phrase)');
+      else if (partialMode === 'confirmed') parts.push('Confirmed Only (provisional tail hidden)');
+      else if (partialMode === 'blocks') parts.push('Progressive + Blocks tail');
+      else if (partialMode === 'garbled') parts.push('Progressive + Garbled tail');
+      else parts.push('Progressive + Italics tail');
+    }
+    if (isStrict && previewSubtitlesRows) {
+      const canScroll = previewSubtitlesRows.scrollHeight > previewSubtitlesRows.clientHeight + 2;
+      if (canScroll) {
+        parts.push(edgeFade ? 'Rolling transcript + Edge Fade' : 'Rolling transcript (wheel-scroll)');
+      } else {
+        parts.push('Strict Box (fits)');
+      }
+    } else if (!isStrict) {
+      parts.push('Expandable');
+    }
+    subPreviewHint.textContent = parts.join(' • ');
+  }
+
+  function applyPreviewFollowScroll(prevScrollTop) {
+    stopPreviewScroll();
+    if (!previewSubtitlesRows) return;
+    const isStrict = !!(subEls.subOverflowMode && subEls.subOverflowMode.value === 'strict');
+    const edgeFade = !!(subEls.subEdgeFade && subEls.subEdgeFade.checked);
+    if (!isStrict) {
+      previewSubtitlesRows.scrollTop = 0;
+      updateSubEdgeFade(previewSubtitlesRows, false);
+      updatePreviewHint();
+      return;
+    }
+    const maxScroll = Math.max(0, previewSubtitlesRows.scrollHeight - previewSubtitlesRows.clientHeight);
+    if (maxScroll <= 2) {
+      previewSubtitlesRows.scrollTop = 0;
+      updateSubEdgeFade(previewSubtitlesRows, false);
+      updatePreviewHint();
+      return;
+    }
+    if (previewScrollHover && prevScrollTop > 0) {
+      previewSubtitlesRows.scrollTop = Math.min(prevScrollTop, maxScroll);
+      updateSubEdgeFade(previewSubtitlesRows, edgeFade);
+      updatePreviewHint();
+      return;
+    }
+    const startPos = Math.min(prevScrollTop || 0, maxScroll);
+    previewSubtitlesRows.scrollTop = startPos;
+    updateSubEdgeFade(previewSubtitlesRows, edgeFade);
+    updatePreviewHint();
+
+    const delta = maxScroll - startPos;
+    if (delta > 1) {
+      const duration = Math.max(180, Math.min(360, delta * 3));
+      const startTime = performance.now();
+      function step(now) {
+        const t = Math.min(1, (now - startTime) / duration);
+        const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+        previewSubtitlesRows.scrollTop = startPos + delta * eased;
+        updateSubEdgeFade(previewSubtitlesRows, !!(subEls.subEdgeFade && subEls.subEdgeFade.checked));
+        if (t < 1) {
+          previewScrollRaf = requestAnimationFrame(step);
+        } else {
+          previewScrollRaf = 0;
+        }
+      }
+      previewScrollRaf = requestAnimationFrame(step);
+    }
+  }
+
+  function renderSubtitlePreviewRows(langs) {
+    const codes = (Array.isArray(langs) && langs.length > 0) ? langs : activeSubPreviewLangs;
+    activeSubPreviewLangs = codes;
+    const useLong = !!(previewSubLongCheck && previewSubLongCheck.checked);
+    const partialOn = !!(previewSubPartialCheck && previewSubPartialCheck.checked);
+    const partialMode = (subEls.subPartialMode && subEls.subPartialMode.value) || 'italic';
+    const effectivePartial = partialOn && partialMode !== 'off';
+    const prevScrollTop = previewSubtitlesRows ? previewSubtitlesRows.scrollTop : 0;
+
+    stopPreviewGarble();
+    previewSubtitlesRows.innerHTML = '';
+
+    codes.forEach(function(rawCode, idx) {
+      const code = (rawCode || 'en').toLowerCase();
+      const sample = sampleSentences[code] || { badge: code.toUpperCase(), text: sampleSentences.en.text };
+      const row = document.createElement('div');
+      row.className = 'lang-row' + (idx === 0 ? ' original' : '');
+      const b = document.createElement('span');
+      b.className = 'lang-badge';
+      b.textContent = sample.badge;
+      const t = document.createElement('span');
+      t.className = 'lang-text';
+      const rawText = (useLong && idx === 0) ? longSampleText : (useLong ? (sample.text + ' ' + sample.text) : sample.text);
+
+      if (!effectivePartial) {
+        t.textContent = rawText;
+      } else {
+        const split = splitPreviewProgressive(rawText);
+        if (partialMode === 'confirmed') {
+          t.textContent = split.confirmed.replace(/\s+$/, '');
+        } else {
+          if (split.confirmed) {
+            const cSpan = document.createElement('span');
+            cSpan.className = 'confirmed-part';
+            cSpan.textContent = split.confirmed;
+            t.appendChild(cSpan);
+          }
+          if (split.provisional) {
+            const pSpan = document.createElement('span');
+            pSpan.className = 'provisional-tail';
+            if (partialMode === 'blocks') {
+              renderBlocksInto(pSpan, split.provisional);
+            } else if (partialMode === 'garbled') {
+              const gSpan = document.createElement('span');
+              gSpan.className = 'partial-garble';
+              const chars = Array.from(makeGarbledString(split.provisional));
+              gSpan.textContent = chars.join('');
+              pSpan.appendChild(gSpan);
+              previewGarbleEntries.push({ el: gSpan, orig: Array.from(split.provisional), chars: chars });
+            } else {
+              pSpan.textContent = split.provisional;
+            }
+            t.appendChild(pSpan);
+          }
+        }
+      }
+
+      row.appendChild(b);
+      row.appendChild(t);
+      previewSubtitlesRows.appendChild(row);
+    });
+
+    if (previewSubtitlesCard) {
+      previewSubtitlesCard.classList.toggle('partial', effectivePartial && partialMode !== 'confirmed');
+      previewSubtitlesCard.classList.toggle('partial-blocks', effectivePartial && partialMode === 'blocks');
+      previewSubtitlesCard.classList.toggle('partial-garbled', effectivePartial && partialMode === 'garbled');
+    }
+    if (effectivePartial && partialMode === 'garbled' && previewGarbleEntries.length > 0) {
+      startPreviewGarble();
+    }
+    applyPreviewFollowScroll(prevScrollTop);
+  }
+  if (previewSubLongCheck) {
+    previewSubLongCheck.addEventListener('change', function() { renderSubtitlePreviewRows(activeSubPreviewLangs); });
+  }
+  if (previewSubPartialCheck) {
+    previewSubPartialCheck.addEventListener('change', function() { renderSubtitlePreviewRows(activeSubPreviewLangs); });
+  }
+  if (previewSubtitlesRows) {
+    previewSubtitlesRows.addEventListener('scroll', function() {
+      const isStrict = !!(subEls.subOverflowMode && subEls.subOverflowMode.value === 'strict');
+      const edgeFade = !!(subEls.subEdgeFade && subEls.subEdgeFade.checked);
+      updateSubEdgeFade(previewSubtitlesRows, isStrict && edgeFade);
+    });
+  }
+  if (subPreviewBox) {
+    subPreviewBox.addEventListener('mouseenter', function() { previewScrollHover = true; });
+    subPreviewBox.addEventListener('mouseleave', function() { previewScrollHover = false; });
+  }
+
+  function readState() {
+    const mode = (els.platformBadgeMode && els.platformBadgeMode.value) || 'tag';
+    const out = {
+      bgColor: els.bgColor.value,
+      bgOpacity: Number(els.bgOpacity.value),
+      paidBgColor: els.paidBgColor.value,
+      paidBgOpacity: Number(els.paidBgOpacity.value),
+      borderColor: els.borderColor.value,
+      nameColor: els.nameColor.value,
+      textColor: els.textColor.value,
+      transColor: els.transColor.value,
+      showPlatformTag: mode !== 'off',
+      platformBadgeMode: mode,
+      showUserAvatars: els.showUserAvatars.checked,
+      useUserNameColors: els.useUserNameColors.checked,
+      platformNameColors: els.platformNameColors.checked,
+      platformRowColors: els.platformRowColors.checked,
+      platformBgTwitch: els.platformBgTwitch.value,
+      platformBgYouTube: els.platformBgYouTube.value,
+      platformBgKick: els.platformBgKick.value,
+      platformBgTikTok: els.platformBgTikTok.value,
+      eventTypeColors: els.eventTypeColors.checked,
+      eventColorPositive: els.eventColorPositive.value,
+      eventColorActionable: els.eventColorActionable.value,
+      eventColorMod: els.eventColorMod.value,
+      eventColorsByPlatform: !!(els.eventColorsByPlatform && els.eventColorsByPlatform.checked),
+      platformEventColors: {},
+      showStatusIcon: els.showStatusIcon.checked,
+      showOriginalTrans: els.showOriginalTrans.checked,
+      showVoicePill: els.showVoicePill.checked,
+      showCardBorders: els.showCardBorders.checked,
+      fontScale: Number(els.fontScale.value),
+      cardRadius: Number(els.cardRadius.value)
+    };
+    Object.keys(out).forEach(function(k) {
+      if (els[k] && els[k].type === 'color') out[k] = readColorInputValue(els[k]);
+    });
+    platEvKeys.forEach(function(p) {
+      const pEls = platEvEls[p];
+      if (!pEls) return;
+      out.platformEventColors[p] = {
+        positive: pEls.positive ? readColorInputValue(pEls.positive) : out.eventColorPositive,
+        actionable: pEls.actionable ? readColorInputValue(pEls.actionable) : out.eventColorActionable,
+        mod: pEls.mod ? readColorInputValue(pEls.mod) : out.eventColorMod
+      };
+    });
+    return out;
+  }
+
+  function syncEventColorModeUI(byPlat) {
+    if (globalEventColorsWrap) globalEventColorsWrap.style.display = byPlat ? 'none' : 'flex';
+    if (platEventColorsWrap) platEventColorsWrap.style.display = byPlat ? 'flex' : 'none';
+  }
+
+  function applyStateToControls(st) {
+    const merged = Object.assign({}, defaults, st || {});
+    if (!st || !st.platformBadgeMode) {
+      merged.platformBadgeMode = (st && st.showPlatformTag === false) ? 'off' : 'tag';
+    }
+    Object.keys(defaults).forEach(function(k) {
+      if (!els[k]) return;
+      if (typeof defaults[k] === 'boolean') {
+        els[k].checked = !!merged[k];
+      } else if (els[k].type === 'color') {
+        setColorInputValue(els[k], merged[k]);
+      } else {
+        els[k].value = merged[k];
+      }
+    });
+    const rawPlatEv = (st && st.platformEventColors) || {};
+    platEvKeys.forEach(function(p) {
+      const pEls = platEvEls[p];
+      const pCols = rawPlatEv[p] || {};
+      if (!pEls) return;
+      if (pEls.positive) setColorInputValue(pEls.positive, pCols.positive || merged.eventColorPositive);
+      if (pEls.actionable) setColorInputValue(pEls.actionable, pCols.actionable || merged.eventColorActionable);
+      if (pEls.mod) setColorInputValue(pEls.mod, pCols.mod || merged.eventColorMod);
+    });
+    syncEventColorModeUI(!!merged.eventColorsByPlatform);
+  }
+
+  function generateCSS(st, scopeSelector) {
+    const scope = scopeSelector || ':root, .preview-scope';
+    const bgRow = hexToRgba(st.bgColor, st.bgOpacity);
+    const bgPaid = hexToRgba(st.paidBgColor, st.paidBgOpacity);
+    const borderRgba = hexToRgba(st.borderColor, st.showCardBorders ? 65 : 0);
+    const pfx = scopeSelector ? (scopeSelector + ' ') : '';
+    const lines = [
+      scope + ' {',
+      '  --bg: ' + bgRow + ';',
+      '  --bg-row: ' + bgRow + ';',
+      '  --bg-paid: ' + bgPaid + ';',
+      '  --border: ' + borderRgba + ';',
+      '  --border-row: ' + borderRgba + ';',
+      '  --border-paid: ' + hexToRgba(st.borderColor, st.showCardBorders ? 85 : 0) + ';',
+      '  --accent: ' + st.nameColor + ';',
+      '  --text: ' + st.textColor + ';',
+      '  --trans-color: ' + st.transColor + ';',
+      '  --font-scale: ' + (st.fontScale / 100).toFixed(2) + ';',
+      '  --card-radius: ' + st.cardRadius + 'px;',
+      '}'
+    ];
+    const badgeMode = (st.platformBadgeMode || (st.showPlatformTag === false ? 'off' : 'tag')).toLowerCase();
+    if (badgeMode === 'off') {
+      lines.push(pfx + '.plat, ' + pfx + '.badge { display: none !important; }');
+      lines.push(pfx + '.plat-icon, ' + pfx + '.badge-icon { display: none !important; }');
+    } else if (badgeMode === 'icon') {
+      lines.push(pfx + '.plat, ' + pfx + '.badge { display: none !important; }');
+      lines.push(pfx + '.plat-icon, ' + pfx + '.badge-icon { display: inline-flex !important; }');
+    } else if (badgeMode === 'both') {
+      lines.push(pfx + '.plat, ' + pfx + '.badge { display: inline-block !important; }');
+      lines.push(pfx + '.plat-icon, ' + pfx + '.badge-icon { display: inline-flex !important; }');
+    } else {
+      lines.push(pfx + '.plat-icon, ' + pfx + '.badge-icon { display: none !important; }');
+    }
+    if (st.showUserAvatars) {
+      lines.push(pfx + '.avatar { display: inline-flex !important; }');
+    } else {
+      lines.push(pfx + '.avatar { display: none !important; }');
+    }
+    if (st.platformNameColors) {
+      lines.push(pfx + '.user.twitch, ' + pfx + '.speaker.twitch { color: #B983FF !important; }');
+      lines.push(pfx + '.user.youtube, ' + pfx + '.speaker.youtube { color: #FF4D6D !important; }');
+      lines.push(pfx + '.user.kick, ' + pfx + '.speaker.kick { color: #53FC18 !important; }');
+      lines.push(pfx + '.user.tiktok, ' + pfx + '.speaker.tiktok { color: #00F2FE !important; }');
+    }
+    if (st.useUserNameColors) {
+      lines.push(pfx + '.user.has-user-color, ' + pfx + '.speaker.has-user-color { color: var(--user-color) !important; }');
+    }
+    if (!st.showStatusIcon) {
+      lines.push(pfx + '.status { display: none !important; }');
+    }
+    if (!st.showOriginalTrans) {
+      lines.push(pfx + '.trans { display: none !important; }');
+    }
+    if (!st.showVoicePill) {
+      lines.push(pfx + '.voice-pill { display: none !important; }');
+    }
+    if (!st.showCardBorders) {
+      lines.push(pfx + '.msg, ' + pfx + '.msg.paid, ' + pfx + '.msg.like, ' + pfx + '.card { border-color: transparent !important; box-shadow: none !important; }');
+      lines.push(pfx + '.text, ' + pfx + '.user, ' + pfx + '.speaker, ' + pfx + '.caption { text-shadow: 0 2px 4px rgba(0,0,0,0.9) !important; }');
+    }
+    if (Number(st.bgOpacity) <= 0) {
+      lines.push(pfx + '.msg, ' + pfx + '.card { backdrop-filter: none !important; }');
+    }
+    if (Number(st.paidBgOpacity) <= 0) {
+      lines.push(pfx + '.msg.paid { backdrop-filter: none !important; }');
+    }
+    const platBgs = {
+      twitch: st.platformBgTwitch,
+      youtube: st.platformBgYouTube,
+      kick: st.platformBgKick,
+      tiktok: st.platformBgTikTok
+    };
+    if (st.platformRowColors) {
+      Object.keys(platBgs).forEach(function(p) {
+        if (platBgs[p]) {
+          lines.push(pfx + '.msg.plat-' + p + ' { background: ' + hexToRgba(platBgs[p], st.bgOpacity) + ' !important; }');
+        }
+      });
+    }
+    if (st.eventTypeColors) {
+      const eventAlpha = Number(st.paidBgOpacity) > 0 ? Number(st.paidBgOpacity) : Number(st.bgOpacity);
+      const evAccents = {
+        positive: st.eventColorPositive,
+        actionable: st.eventColorActionable,
+        moderation: st.eventColorMod
+      };
+      const rawPlatEv = st.platformEventColors || {};
+      const byPlat = !!st.eventColorsByPlatform;
+      Object.keys(evAccents).forEach(function(cat) {
+        const accentHex = evAccents[cat];
+        if (!accentHex) return;
+        // Event colors are solid row backgrounds, never tints: these rules are
+        // emitted after the platform background rules so event rows always win.
+        const bgRGBA = hexToRgba(accentHex, eventAlpha);
+        lines.push(pfx + '.msg.ev-' + cat + ' { background: ' + bgRGBA + ' !important; }');
+        if (byPlat) {
+          const evFieldKey = (cat === 'moderation') ? 'mod' : cat;
+          Object.keys(platBgs).forEach(function(p) {
+            const pCols = rawPlatEv[p] || {};
+            const platAccent = (pCols[evFieldKey]) ? pCols[evFieldKey] : accentHex;
+            const platBgRGBA = hexToRgba(platAccent, eventAlpha);
+            lines.push(pfx + '.msg.plat-' + p + '.ev-' + cat + ' { background: ' + platBgRGBA + ' !important; }');
+          });
+        }
+      });
+    }
+    return lines.join('\n');
+  }
+
+  function readSubState() {
+    const out = {
+      subBgColor: subEls.subBgColor.value,
+      subBgOpacity: Number(subEls.subBgOpacity.value),
+      subBorderColor: subEls.subBorderColor.value,
+      subBadgeColor: subEls.subBadgeColor.value,
+      subBadgeOpacity: Number(subEls.subBadgeOpacity.value),
+      subTextColor: subEls.subTextColor.value,
+      subOrigTextColor: subEls.subOrigTextColor.value,
+      subDividerColor: subEls.subDividerColor.value,
+      subPillColor: subEls.subPillColor.value,
+      subShowMicPill: subEls.subShowMicPill.checked,
+      subShowLangBadges: subEls.subShowLangBadges.checked,
+      subHighlightOriginal: subEls.subHighlightOriginal.checked,
+      subShowDividers: subEls.subShowDividers.checked,
+      subShowCardBg: subEls.subShowCardBg.checked,
+      subShowCardBorders: subEls.subShowCardBorders.checked,
+      subTextOutline: subEls.subTextOutline.checked,
+      subOutlineColor: subEls.subOutlineColor.value,
+      subOutlineWidth: Number(subEls.subOutlineWidth.value),
+      subFontScale: Number(subEls.subFontScale.value),
+      subCardRadius: Number(subEls.subCardRadius.value),
+      subPartialMode: subEls.subPartialMode ? subEls.subPartialMode.value : 'italic',
+      subTextAlign: subEls.subTextAlign.value,
+      subOverflowMode: subEls.subOverflowMode.value,
+      subOverflowDir: subEls.subOverflowDir.value,
+      subEdgeFade: subEls.subEdgeFade ? !!subEls.subEdgeFade.checked : true
+    };
+    Object.keys(out).forEach(function(k) {
+      if (subEls[k] && subEls[k].type === 'color') out[k] = readColorInputValue(subEls[k]);
+    });
+    return out;
+  }
+
+  function applySubStateToControls(st) {
+    const merged = Object.assign({}, subDefaults, st || {});
+    if (st && st.subShowCardBg === undefined && typeof st.subShowCardBorders === 'boolean') {
+      merged.subShowCardBg = st.subShowCardBorders;
+    }
+    Object.keys(subDefaults).forEach(function(k) {
+      if (!subEls[k]) return;
+      if (typeof subDefaults[k] === 'boolean') {
+        subEls[k].checked = !!merged[k];
+      } else if (subEls[k].type === 'color') {
+        setColorInputValue(subEls[k], merged[k]);
+      } else {
+        subEls[k].value = merged[k];
+      }
+    });
+    if (subOutlineWidthVal && subEls.subOutlineWidth) {
+      subOutlineWidthVal.textContent = subEls.subOutlineWidth.value + 'px';
+    }
+  }
+
+  function buildTextOutlineShadow(color, widthPx) {
+    const w = Math.max(1, Math.min(5, Number(widthPx) || 2));
+    const c = color || '#000000';
+    const shadows = [];
+    const steps = 16;
+    for (let i = 0; i < steps; i++) {
+      const ang = (i * 2 * Math.PI) / steps;
+      const dx = (Math.cos(ang) * w).toFixed(2);
+      const dy = (Math.sin(ang) * w).toFixed(2);
+      shadows.push(dx + 'px ' + dy + 'px 0 ' + c);
+    }
+    if (w > 2) {
+      const inner = w * 0.5;
+      for (let i = 0; i < 8; i++) {
+        const ang = (i * 2 * Math.PI) / 8;
+        const dx = (Math.cos(ang) * inner).toFixed(2);
+        const dy = (Math.sin(ang) * inner).toFixed(2);
+        shadows.push(dx + 'px ' + dy + 'px 0 ' + c);
+      }
+    }
+    shadows.push('0 2px 6px rgba(0,0,0,0.45)');
+    return shadows.join(', ');
+  }
+
+  function generateSubtitlesCSS(st, scopeSelector) {
+    const scope = scopeSelector || ':root, .subtitles-preview-scope';
+    const pfx = scopeSelector ? (scopeSelector + ' ') : '';
+    const showBg = st.subShowCardBg !== false && Number(st.subBgOpacity) > 0;
+    const showBorder = st.subShowCardBorders !== false;
+    const bgCard = hexToRgba(st.subBgColor, showBg ? st.subBgOpacity : 0);
+    const borderRgba = hexToRgba(st.subBorderColor, showBorder ? 55 : 0);
+    const badgeBg = hexToRgba(st.subBadgeColor, st.subBadgeOpacity);
+    const badgeBorder = hexToRgba(st.subBadgeColor, Math.min(100, st.subBadgeOpacity + 28));
+    const origBadgeBg = st.subHighlightOriginal
+      ? hexToRgba(st.subBadgeColor, Math.min(100, st.subBadgeOpacity + 22))
+      : badgeBg;
+    const origBadgeText = st.subHighlightOriginal ? '#F8FAFC' : st.subBadgeColor;
+    const dividerRgba = hexToRgba(st.subDividerColor, st.subShowDividers ? 60 : 0);
+    const pillBg = hexToRgba(st.subBgColor, 85);
+
+    const align = st.subTextAlign || 'left';
+    let textAlign = 'left';
+    let textAlignLast = 'auto';
+    let rowJustify = 'flex-start';
+    let pillAlign = 'flex-start';
+    let textFlex = '1 1 auto';
+    if (align === 'center') {
+      textAlign = 'center';
+      rowJustify = 'center';
+      pillAlign = 'center';
+      textFlex = st.subShowLangBadges ? '0 1 auto' : '1 1 auto';
+    } else if (align === 'right') {
+      textAlign = 'right';
+      rowJustify = 'flex-end';
+      pillAlign = 'flex-end';
+      textFlex = st.subShowLangBadges ? '0 1 auto' : '1 1 auto';
+    } else if (align === 'justify') {
+      textAlign = 'justify';
+      textAlignLast = 'left';
+      rowJustify = 'flex-start';
+      pillAlign = 'flex-start';
+      textFlex = '1 1 auto';
+    }
+
+    const isStrict = st.subOverflowMode === 'strict';
+    const isDown = st.subOverflowDir === 'down';
+    const flexDir = isDown ? 'column-reverse' : 'column';
+    const flexJustify = 'flex-end';
+    const boxOverflow = isStrict ? 'hidden' : 'visible';
+    const cardMaxHeight = isStrict ? '100%' : 'none';
+    const cardFlexShrink = isStrict ? '1' : '0';
+    const cardMinHeight = isStrict ? '0' : 'auto';
+    const rowsOverflowY = isStrict ? 'auto' : 'visible';
+
+    const lines = [
+      scope + ' {',
+      '  --bg: ' + bgCard + ';',
+      '  --border: ' + borderRgba + ';',
+      '  --accent: ' + st.subBadgeColor + ';',
+      '  --badge-bg: ' + badgeBg + ';',
+      '  --badge-border: ' + badgeBorder + ';',
+      '  --orig-badge-bg: ' + origBadgeBg + ';',
+      '  --orig-badge-text: ' + origBadgeText + ';',
+      '  --text: ' + st.subTextColor + ';',
+      '  --orig-text: ' + st.subOrigTextColor + ';',
+      '  --row-divider: ' + dividerRgba + ';',
+      '  --pill-bg: ' + pillBg + ';',
+      '  --pill-text: ' + st.subPillColor + ';',
+      '  --scale: ' + (st.subFontScale / 100).toFixed(2) + ';',
+      '  --card-radius: ' + st.subCardRadius + 'px;',
+      '  --sub-text-align: ' + textAlign + ';',
+      '  --sub-text-align-last: ' + textAlignLast + ';',
+      '  --sub-row-justify: ' + rowJustify + ';',
+      '  --sub-text-flex: ' + textFlex + ';',
+      '  --sub-pill-align: ' + pillAlign + ';',
+      '  --sub-flex-dir: ' + flexDir + ';',
+      '  --sub-flex-justify: ' + flexJustify + ';',
+      '  --sub-overflow: ' + boxOverflow + ';',
+      '  --sub-card-max-height: ' + cardMaxHeight + ';',
+      '  --sub-card-flex-shrink: ' + cardFlexShrink + ';',
+      '  --sub-card-min-height: ' + cardMinHeight + ';',
+      '  --sub-rows-overflow-y: ' + rowsOverflowY + ';',
+      '}'
+    ];
+    if (!st.subShowMicPill) {
+      lines.push(pfx + '.mic-pill { display: none !important; }');
+    }
+    if (!st.subShowLangBadges) {
+      lines.push(pfx + '.lang-badge { display: none !important; }');
+    }
+    if (!st.subShowDividers) {
+      lines.push(pfx + '.lang-row { border-top-color: transparent !important; }');
+    }
+    if (!showBg) {
+      lines.push(pfx + '.card { background: transparent !important; backdrop-filter: none !important; }');
+    }
+    if (!showBorder) {
+      lines.push(pfx + '.card { border-color: transparent !important; box-shadow: none !important; }');
+      lines.push(pfx + '.mic-pill { border-color: transparent !important; box-shadow: none !important; }');
+    }
+    if (st.subTextOutline) {
+      lines.push(pfx + '.lang-text { text-shadow: ' + buildTextOutlineShadow(st.subOutlineColor, st.subOutlineWidth) + ' !important; }');
+    } else if (!showBg) {
+      lines.push(pfx + '.lang-text { text-shadow: 0 2px 6px rgba(0,0,0,0.95), 0 0 12px rgba(0,0,0,0.85) !important; }');
+    }
+    return lines.join('\n');
+  }
+
+  function saveStylePayload(payload, statusMsg) {
+    saveStatus.textContent = '⏳ Saving & updating OBS...';
+    fetch(apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+      .then(function(r) {
+        if (!r.ok) throw new Error('Save failed');
+        return r.json();
+      })
+      .then(function(out) {
+        if (out && out.host_theme) {
+          hostThemeVars = out.host_theme;
+        }
+        saveStatus.textContent = statusMsg || '✓ Auto-saved & Live-Updated OBS';
+      })
+      .catch(function() {
+        saveStatus.textContent = '⚠️ Save failed';
+      });
+  }
+
+  function syncChatTTSFromControls(autoSave) {
+    const st = readState();
+    dynamicCSS.textContent = generateCSS(st, '.preview-scope');
+    if (autoSave) {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = setTimeout(function() {
+        saveStylePayload({
+          target: 'chat_tts',
+          custom_css: generateCSS(st, ''),
+          style_json: JSON.stringify(st)
+        }, '✓ Auto-saved & Live-Updated OBS');
+      }, 150);
+    }
+  }
+
+  function syncSubtitlesFromControls(autoSave) {
+    const st = readSubState();
+    if (subOutlineWidthVal && subEls.subOutlineWidth) {
+      subOutlineWidthVal.textContent = subEls.subOutlineWidth.value + 'px';
+    }
+    subDynamicCSS.textContent = generateSubtitlesCSS(st, '.subtitles-preview-scope');
+    renderSubtitlePreviewRows(activeSubPreviewLangs);
+    if (autoSave) {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = setTimeout(function() {
+        saveStylePayload({
+          target: 'subtitles',
+          subtitles_custom_css: generateSubtitlesCSS(st, ''),
+          subtitles_style_json: JSON.stringify(st)
+        }, '✓ Auto-saved & Live-Updated OBS Subtitles');
+      }, 150);
+    }
+  }
+
+  Object.keys(els).forEach(function(k) {
+    if (!els[k]) return;
+    els[k].addEventListener('input', function() {
+      if (k === 'eventColorsByPlatform') syncEventColorModeUI(!!els[k].checked);
+      syncChatTTSFromControls(true);
+    });
+    els[k].addEventListener('change', function() {
+      if (k === 'eventColorsByPlatform') syncEventColorModeUI(!!els[k].checked);
+      syncChatTTSFromControls(true);
+    });
+  });
+  platEvKeys.forEach(function(p) {
+    const pEls = platEvEls[p];
+    if (!pEls) return;
+    platEvCats.forEach(function(c) {
+      if (!pEls[c]) return;
+      pEls[c].addEventListener('input', function() { syncChatTTSFromControls(true); });
+      pEls[c].addEventListener('change', function() { syncChatTTSFromControls(true); });
+    });
+  });
+
+  Object.keys(subEls).forEach(function(k) {
+    if (!subEls[k]) return;
+    subEls[k].addEventListener('input', function() { syncSubtitlesFromControls(true); });
+    subEls[k].addEventListener('change', function() {
+      if (k === 'subPartialMode' && previewSubPartialCheck) {
+        previewSubPartialCheck.checked = true;
+      } else if ((k === 'subOverflowMode' && subEls[k].value === 'strict') || (k === 'subEdgeFade' && subEls[k].checked)) {
+        if (previewSubLongCheck && !previewSubLongCheck.checked) {
+          previewSubLongCheck.checked = true;
+        }
+      }
+      syncSubtitlesFromControls(true);
+    });
+  });
+
+  document.querySelectorAll('.bg-btn').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      previewStage.className = 'preview-stage ' + (btn.dataset.bg || 'checker');
+    });
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', function() {
+    if (saveTimer) clearTimeout(saveTimer);
+    if (activeTab === 'layout') {
+      uniState = buildDefaultUniLayout();
+      uniWidthEl.value = 1920;
+      uniHeightEl.value = 1080;
+      syncWidgetListOrderFromState();
+      renderUnifiedStage();
+      saveStylePayload({
+        target: 'unified',
+        unified_width: 1920,
+        unified_height: 1080,
+        unified_layout_json: ''
+      }, '✓ Reset Unified Canvas Layout to 1920×1080 Default');
+    } else if (pluginWidgetsByKey[activeTab]) {
+      const w = pluginWidgetsByKey[activeTab];
+      const defStyle = {
+        values: defaultsFromPluginSchema(w),
+        custom_css: '',
+        use_host_theme: false,
+        hide_card_borders: false
+      };
+      w.style = defStyle;
+      renderPluginWidgetEditor(w);
+      postPluginPreviewStyle(w, defStyle);
+      saveStylePayload({
+        target: 'plugin_widget',
+        plugin_uuid: w.plugin_uuid,
+        widget_id: w.widget_id,
+        plugin_style: defStyle
+      }, '✓ Reset ' + (w.name || w.widget_id) + ' to Default');
+    } else if (activeTab === 'subtitles') {
+      applySubStateToControls(subDefaults);
+      subDynamicCSS.textContent = '';
+      renderSubtitlePreviewRows(activeSubPreviewLangs);
+      saveStylePayload({
+        target: 'subtitles',
+        subtitles_custom_css: '',
+        subtitles_style_json: ''
+      }, '✓ Reset Subtitles to Default Obsidian Slate');
+    } else {
+      applyStateToControls(defaults);
+      dynamicCSS.textContent = '';
+      saveStylePayload({
+        target: 'chat_tts',
+        custom_css: '',
+        style_json: ''
+      }, '✓ Reset to Default Obsidian Slate');
+    }
+  });
+
+  fetch(apiUrl, { cache: 'no-store' })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      const ttsOn = data.tts_enabled !== false;
+      const chatOn = data.chat_enabled !== false;
+      const subOn = !!data.subtitles_enabled;
+      const hasChatTTS = ttsOn || chatOn;
+      hostThemeVars = data.host_theme || {};
+
+      rebuildPluginDesignerNodes(data.plugin_widgets || []);
+      const hasPluginWidgets = pluginWidgets.length > 0;
+      const anyOn = hasChatTTS || subOn || hasPluginWidgets;
+
+      uniModules.tts = ttsOn;
+      uniModules.chat = chatOn;
+      uniModules.subtitles = subOn;
+      uniState = buildDefaultUniLayout();
+      uniWidthEl.value = data.unified_width || 1920;
+      uniHeightEl.value = data.unified_height || 1080;
+      if (data.unified_layout_json) {
+        try {
+          const parsed = JSON.parse(data.unified_layout_json);
+          allUnifiedWidgetKeys().forEach(function(k) {
+            if (parsed[k]) uniState[k] = Object.assign({}, uniState[k] || {}, parsed[k]);
+          });
+        } catch (_) {}
+      }
+      allUnifiedWidgetKeys().forEach(function(k) {
+        if (uniState[k]) {
+          uniState[k].z = normalizeZ(uniState[k].z, defaultZForKey(k));
+        }
+      });
+      syncWidgetListOrderFromState();
+      renderUnifiedStage();
+
+      previewTTSCardWrap.classList.toggle('hidden', !ttsOn);
+      previewChatFeedWrap.classList.toggle('hidden', !chatOn);
+      tabBtnLayout.classList.toggle('hidden', !anyOn);
+      tabBtnChatTTS.classList.toggle('hidden', !hasChatTTS);
+      tabBtnSubtitles.classList.toggle('hidden', !subOn);
+      tabBar.classList.toggle('hidden', !anyOn);
+
+      if (Array.isArray(data.target_languages) && data.target_languages.length > 0) {
+        renderSubtitlePreviewRows(data.target_languages);
+      }
+
+      const matchedPluginTab = Object.keys(pluginWidgetsByKey).find(function(k) {
+        return k.toLowerCase() === requestedTab;
+      });
+      if (matchedPluginTab) {
+        setActiveTab(matchedPluginTab);
+      } else if (requestedTab === 'layout' && anyOn) {
+        setActiveTab('layout');
+      } else if ((requestedTab === 'subtitles' && subOn) || (!hasChatTTS && subOn && !hasPluginWidgets)) {
+        setActiveTab('subtitles');
+      } else if (!hasChatTTS && !subOn && hasPluginWidgets) {
+        setActiveTab(pluginWidgets[0].key);
+      } else {
+        setActiveTab('chat_tts');
+      }
+
+      if (data.style_json) {
+        try {
+          applyStateToControls(JSON.parse(data.style_json));
+        } catch (_) {
+          applyStateToControls(defaults);
+        }
+      } else {
+        applyStateToControls(defaults);
+      }
+      syncChatTTSFromControls(false);
+
+      let subStyleInit = null;
+      if (data.subtitles_style_json) {
+        try {
+          subStyleInit = JSON.parse(data.subtitles_style_json);
+        } catch (_) {
+          subStyleInit = null;
+        }
+      }
+      if (!subStyleInit) {
+        subStyleInit = Object.assign({}, subDefaults);
+      }
+      if (data.subtitles_partial_mode) {
+        subStyleInit.subPartialMode = data.subtitles_partial_mode;
+      }
+      applySubStateToControls(subStyleInit);
+      syncSubtitlesFromControls(false);
+    })
+    .catch(function() {
+      syncChatTTSFromControls(false);
+      syncSubtitlesFromControls(false);
+    });
+})();
+</script>
+</body>
+</html>

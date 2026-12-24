@@ -1,0 +1,37 @@
+﻿[package]
+name = "tc-pluginhost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+prost = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tc-chat = { workspace = true }
+tc-config = { workspace = true }
+tc-netguard = { workspace = true }
+tc-pluginsdk = { workspace = true }
+tc-proto = { workspace = true }
+tc-secrets = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+walkdir = { workspace = true }
+wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }

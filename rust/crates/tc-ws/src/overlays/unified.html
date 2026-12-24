@@ -1,0 +1,2232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TownCrier — Unified OBS Canvas Overlay</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    font-family: 'Segoe UI', 'Yu Gothic UI', 'Meiryo', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', Inter, system-ui, -apple-system, sans-serif;
+  }
+  .canvas {
+    position: relative;
+    isolation: isolate;
+    width: 1920px;
+    height: 1080px;
+    transform-origin: top left;
+    pointer-events: none;
+  }
+  .widget-slot {
+    position: absolute;
+    overflow: visible;
+    display: flex;
+    flex-direction: column;
+  }
+  .widget-inner {
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    transform-origin: top left;
+    display: flex;
+    flex-direction: column;
+  }
+  .hidden { display: none !important; }
+  .plugin-widget-frame {
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: transparent;
+    display: block;
+    overflow: hidden;
+  }
+
+  /* --- Now Speaking Widget --- */
+  #widgetTTS {
+    --bg: rgba(15, 23, 42, 0.92);
+    --border: rgba(56, 189, 248, 0.48);
+    --text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --font-scale: 1;
+    color: var(--text);
+    font-size: calc(16px * var(--font-scale));
+  }
+  #widgetTTS .card {
+    width: 100%;
+    background: var(--bg);
+    border: 1.5px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 24px rgba(56, 189, 248, 0.14);
+    backdrop-filter: blur(10px);
+    opacity: 0;
+    transform: translateY(10px);
+    transition: opacity 220ms ease, transform 220ms ease;
+  }
+  #widgetTTS .card.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  #widgetTTS .header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  #widgetTTS .badge, #widgetTTS .badge-icon {
+    display: inline-block;
+    font-size: 0.72em;
+    font-weight: 800;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: #334155;
+    color: #F8FAFC;
+  }
+  #widgetTTS .badge-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    background: transparent;
+    width: 1.25em;
+    height: 1.25em;
+  }
+  #widgetTTS .badge-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #widgetTTS .badge.twitch { background: #9146FF; }
+  #widgetTTS .badge.youtube { background: #FF0033; }
+  #widgetTTS .badge.kick { background: #53FC18; color: #090D16; }
+  #widgetTTS .badge.tiktok { background: #00F2FE; color: #090D16; }
+  #widgetTTS .speaker {
+    font-weight: 700;
+    color: var(--accent);
+  }
+  #widgetTTS .voice-pill {
+    font-size: 0.74rem;
+    color: var(--muted);
+    background: rgba(148, 163, 184, 0.14);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  #widgetTTS .caption {
+    font-size: 1.15em;
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.4;
+  }
+
+  /* --- Live Chat Widget --- */
+  #widgetChat {
+    --bg-row: rgba(15, 23, 42, 0.86);
+    --bg-paid: rgba(30, 41, 59, 0.94);
+    --border-row: rgba(51, 65, 85, 0.65);
+    --border-paid: rgba(56, 189, 248, 0.75);
+    --text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --trans-color: #BAE6FD;
+    --font-scale: 1;
+    --card-radius: 10px;
+    color: var(--text);
+    font-size: calc(15px * var(--font-scale));
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  #widgetChat .summary-bar {
+    display: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+    background: rgba(15, 23, 42, 0.92);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: var(--card-radius);
+    padding: 6px 12px;
+    font-size: 0.85em;
+    font-weight: 700;
+    color: var(--text);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  }
+  #widgetChat .summary-bar.visible {
+    display: flex;
+  }
+  #widgetChat .likes-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: rgba(254, 44, 85, 0.16);
+    border: 1px solid rgba(254, 44, 85, 0.50);
+    color: #FDA4AF;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    transition: transform 180ms ease, box-shadow 180ms ease;
+  }
+  #widgetChat .likes-chip.pulse {
+    transform: scale(1.07);
+    box-shadow: 0 0 12px rgba(254, 44, 85, 0.45);
+  }
+  #widgetChat .feed {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: 6px;
+    overflow: hidden;
+  }
+  #widgetChat.summary-bottom .feed {
+    order: 1;
+  }
+  #widgetChat.summary-bottom .summary-bar {
+    order: 2;
+  }
+  #widgetChat .feed.scroll-down {
+    justify-content: flex-start;
+  }
+  #widgetChat .msg {
+    background: var(--bg-row);
+    border: 1px solid var(--border-row);
+    border-radius: var(--card-radius);
+    padding: 8px 12px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+    line-height: 1.38;
+    transition: opacity 300ms ease;
+  }
+  #widgetChat .msg.fading {
+    opacity: 0;
+  }
+  #widgetChat .msg-line {
+    display: flow-root;
+    transition: opacity 300ms ease;
+  }
+  #widgetChat .msg-line.cont {
+    margin-top: 4px;
+  }
+  #widgetChat .msg-line.fading {
+    opacity: 0;
+  }
+  #widgetChat .msg.paid {
+    background: var(--bg-paid);
+    border-color: var(--border-paid);
+  }
+  #widgetChat .msg.like {
+    border-color: rgba(254, 44, 85, 0.55);
+    padding: 6px 12px;
+  }
+  #widgetChat .plat-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    width: 1.15em;
+    height: 1.15em;
+    vertical-align: middle;
+    margin-right: 5px;
+    margin-top: -0.12em;
+  }
+  #widgetChat .plat-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #widgetChat .avatar {
+    display: none;
+    position: relative;
+    align-items: center;
+    justify-content: center;
+    width: 1.45em;
+    height: 1.45em;
+    border-radius: 50%;
+    overflow: hidden;
+    vertical-align: middle;
+    margin-right: 6px;
+    margin-top: -0.15em;
+    flex-shrink: 0;
+    font-size: 0.78em;
+    font-weight: 800;
+    color: #0F172A;
+    border: 1px solid rgba(248, 250, 252, 0.25);
+  }
+  #widgetChat .avatar-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  #widgetChat .avatar.has-img .avatar-initial {
+    opacity: 0;
+  }
+  #widgetChat .plat {
+    display: inline-block;
+    font-size: 0.70em;
+    font-weight: 800;
+    text-transform: uppercase;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #334155;
+    color: #F8FAFC;
+    margin-right: 6px;
+  }
+  #widgetChat .plat.twitch { background: #9146FF; }
+  #widgetChat .plat.youtube { background: #FF0033; }
+  #widgetChat .plat.kick { background: #53FC18; color: #090D16; }
+  #widgetChat .plat.tiktok { background: #00F2FE; color: #090D16; }
+  #widgetChat .plat.stt { background: #0284C7; color: #F8FAFC; }
+  #widgetChat .user {
+    font-weight: 700;
+    color: var(--accent);
+    margin-right: 6px;
+  }
+  #widgetChat .text { color: var(--text); }
+  #widgetChat .msg-action { font-style: italic; }
+  #widgetChat .trans {
+    display: block;
+    font-size: 0.9em;
+    color: var(--trans-color);
+    margin-top: 2px;
+  }
+  #widgetChat .status {
+    float: right;
+    font-size: 0.78em;
+    color: var(--muted);
+    margin-left: 8px;
+  }
+  #widgetChat .emote {
+    display: inline-block;
+    height: 1.45em;
+    width: auto;
+    max-width: 3.5em;
+    vertical-align: middle;
+    object-fit: contain;
+    margin: -0.15em 0.12em;
+  }
+  #widgetChat .cheermote {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    vertical-align: middle;
+    margin: 0 0.12em;
+  }
+  #widgetChat .cheermote .emote {
+    margin: -0.15em 0;
+  }
+  #widgetChat .cheermote-bits {
+    font-size: 0.85em;
+    font-weight: 800;
+    line-height: 1;
+  }
+
+  /* --- Voice Subtitles Widget --- */
+  #widgetSubtitles {
+    --bg: rgba(15, 23, 42, 0.90);
+    --border: rgba(56, 189, 248, 0.50);
+    --text: #F8FAFC;
+    --orig-text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --badge-bg: rgba(56, 189, 248, 0.18);
+    --badge-border: rgba(56, 189, 248, 0.42);
+    --orig-badge-bg: rgba(56, 189, 248, 0.32);
+    --orig-badge-text: #F8FAFC;
+    --row-divider: rgba(51, 65, 85, 0.55);
+    --pill-bg: rgba(15, 23, 42, 0.85);
+    --pill-text: #38BDF8;
+    --card-radius: 14px;
+    --scale: 1;
+    --sub-max-lines: 2;
+    --sub-text-align: left;
+    --sub-text-align-last: auto;
+    --sub-row-justify: flex-start;
+    --sub-text-flex: 1 1 auto;
+    --sub-pill-align: center;
+    --sub-flex-dir: column;
+    --sub-flex-justify: flex-end;
+    --sub-overflow: visible;
+    --sub-card-max-height: none;
+    --sub-card-flex-shrink: 0;
+    --sub-card-min-height: auto;
+    --sub-rows-overflow-y: visible;
+    color: var(--text);
+    flex-direction: var(--sub-flex-dir);
+    justify-content: var(--sub-flex-justify);
+    align-items: stretch;
+    overflow: var(--sub-overflow);
+    gap: 10px;
+  }
+  #widgetSubtitles .mic-pill {
+    align-self: var(--sub-pill-align);
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--pill-bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 5px 14px;
+    font-size: calc(0.80rem * var(--scale));
+    font-weight: 700;
+    color: var(--pill-text);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+  #widgetSubtitles .mic-pill.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  #widgetSubtitles .eq {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2.5px;
+    height: 12px;
+  }
+  #widgetSubtitles .eq span {
+    width: 3px;
+    background: var(--pill-text);
+    border-radius: 2px;
+    animation: uniBounce 0.8s ease-in-out infinite;
+  }
+  #widgetSubtitles .eq span:nth-child(1) { height: 5px; animation-delay: 0s; }
+  #widgetSubtitles .eq span:nth-child(2) { height: 12px; animation-delay: 0.15s; }
+  #widgetSubtitles .eq span:nth-child(3) { height: 8px; animation-delay: 0.30s; }
+  @keyframes uniBounce {
+    0%, 100% { transform: scaleY(0.45); }
+    50% { transform: scaleY(1); }
+  }
+  #widgetSubtitles .card {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    max-height: var(--sub-card-max-height);
+    flex-shrink: var(--sub-card-flex-shrink);
+    min-height: var(--sub-card-min-height);
+    background: var(--bg);
+    border: 1.5px solid var(--border);
+    border-radius: var(--card-radius);
+    padding: 14px 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58), 0 0 22px rgba(56, 189, 248, 0.14);
+    backdrop-filter: blur(10px);
+    opacity: 0;
+    transform: translateY(10px);
+    transition: opacity 220ms ease, transform 220ms ease;
+  }
+  #widgetSubtitles .card.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  #widgetSubtitles .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: var(--sub-rows-overflow-y);
+    min-height: 0;
+    scrollbar-width: none;
+  }
+  #widgetSubtitles .rows::-webkit-scrollbar {
+    display: none;
+  }
+  #widgetSubtitles .rows.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+  }
+  #widgetSubtitles .rows.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
+  #widgetSubtitles .rows.fade-top.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
+  }
+  #widgetSubtitles .lang-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: var(--sub-row-justify);
+    gap: 12px;
+    padding-top: 8px;
+    border-top: 1px solid var(--row-divider);
+  }
+  #widgetSubtitles .lang-row:first-child {
+    padding-top: 0;
+    border-top: none;
+  }
+  #widgetSubtitles .lang-badge {
+    flex: 0 0 auto;
+    min-width: calc(42px * var(--scale));
+    text-align: center;
+    font-size: calc(0.74rem * var(--scale));
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--badge-bg);
+    border: 1px solid var(--badge-border);
+    color: var(--accent);
+  }
+  #widgetSubtitles .lang-row.original .lang-badge {
+    background: var(--orig-badge-bg);
+    color: var(--orig-badge-text);
+  }
+  #widgetSubtitles .lang-text {
+    flex: var(--sub-text-flex);
+    font-size: calc(1.24rem * var(--scale));
+    line-height: 1.42;
+    font-weight: 600;
+    color: var(--text);
+    text-align: var(--sub-text-align);
+    text-align-last: var(--sub-text-align-last);
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
+    word-break: break-word;
+  }
+  #widgetSubtitles .lang-row.original .lang-text {
+    color: var(--orig-text);
+  }
+  #widgetSubtitles .card.line-clamped .lang-row {
+    align-items: flex-start;
+  }
+  #widgetSubtitles .card.line-clamped .lang-badge {
+    margin-top: calc(0.22rem * var(--scale));
+  }
+  #widgetSubtitles .card.line-clamped .lang-text {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    max-height: calc(var(--sub-max-lines) * 1.42em + 6px);
+    padding: 3px 5px;
+    margin: -3px -5px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  #widgetSubtitles .card.line-clamped .lang-text::-webkit-scrollbar {
+    display: none;
+  }
+  #widgetSubtitles .lang-text.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 100%);
+  }
+  #widgetSubtitles .lang-text.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 14px), transparent 100%);
+  }
+  #widgetSubtitles .lang-text.fade-top.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 calc(100% - 14px), transparent 100%);
+  }
+  #widgetSubtitles .card.partial .provisional-tail {
+    opacity: 0.82;
+    font-style: italic;
+  }
+  #widgetSubtitles .card.partial .provisional-tail::after {
+    content: ' …';
+    opacity: 0.7;
+  }
+  #widgetSubtitles .card.partial.partial-blocks .provisional-tail,
+  #widgetSubtitles .card.partial.partial-garbled .provisional-tail {
+    opacity: 0.92;
+    font-style: normal;
+  }
+  #widgetSubtitles .card.partial.partial-blocks .provisional-tail::after,
+  #widgetSubtitles .card.partial.partial-garbled .provisional-tail::after {
+    content: none;
+  }
+  #widgetSubtitles .partial-blocks-wrap {
+    display: inline;
+  }
+  #widgetSubtitles .partial-block {
+    display: inline-block;
+    height: 0.86em;
+    border-radius: 5px;
+    vertical-align: -0.1em;
+    background: linear-gradient(90deg, rgba(248, 250, 252, 0.20) 0%, rgba(56, 189, 248, 0.54) 50%, rgba(248, 250, 252, 0.20) 100%);
+    background-size: 200% 100%;
+    animation: tcPartialShimmer 1.35s ease-in-out infinite;
+  }
+  #widgetSubtitles .partial-garble {
+    font-family: ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
+    letter-spacing: 0.03em;
+    animation: tcGarblePulse 1.1s ease-in-out infinite;
+  }
+  @keyframes tcPartialShimmer {
+    0% { background-position: 180% 0; opacity: 0.65; }
+    50% { opacity: 0.96; }
+    100% { background-position: -20% 0; opacity: 0.65; }
+  }
+  @keyframes tcGarblePulse {
+    0%, 100% { opacity: 0.78; }
+    50% { opacity: 1; }
+  }
+</style>
+<style id="ttsScopedCSS"></style>
+<style id="chatScopedCSS"></style>
+<style id="subtitlesScopedCSS"></style>
+</head>
+<body>
+<div id="canvas" class="canvas">
+  <div id="slotTTS" class="widget-slot hidden">
+    <div id="widgetTTS" class="widget-inner">
+      <div id="ttsCard" class="card">
+        <div class="header">
+          <span id="ttsPlatIcon" class="badge-icon"></span>
+          <span id="ttsPlat" class="badge"></span>
+          <span id="ttsSpeaker" class="speaker"></span>
+          <span id="ttsVoice" class="voice-pill"></span>
+        </div>
+        <div id="ttsCaption" class="caption"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="slotChat" class="widget-slot hidden">
+    <div id="widgetChat" class="widget-inner">
+      <div id="chatSummaryBar" class="summary-bar"></div>
+      <div id="chatFeed" class="feed"></div>
+    </div>
+  </div>
+
+  <div id="slotSubtitles" class="widget-slot hidden">
+    <div id="widgetSubtitles" class="widget-inner">
+      <div id="subMicPill" class="mic-pill">
+        <div class="eq"><span></span><span></span><span></span></div>
+        <span>Listening</span>
+      </div>
+      <div id="subCard" class="card">
+        <div id="subRows" class="rows"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/overlay/assets/emotes.js"></script>
+<script>
+(function() {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token') || '';
+  const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
+  const wOverride = parseInt(params.get('w') || '0', 10);
+  const hOverride = parseInt(params.get('h') || '0', 10);
+  const partialOverride = (params.get('partial') || '').trim().toLowerCase();
+  const edgeFadeOverride = params.has('edgefade') ? (params.get('edgefade') !== '0' && params.get('edgefade') !== 'false') : null;
+  let maxLinesOverride = null;
+  if (params.has('lines')) {
+    const rawLines = (params.get('lines') || '').trim().toLowerCase();
+    if (rawLines === '0' || rawLines === '-1' || rawLines === 'none' || rawLines === 'unlimited' || rawLines === 'off' || rawLines === 'all') {
+      maxLinesOverride = -1;
+    } else {
+      const parsedLines = parseInt(rawLines, 10);
+      if (!isNaN(parsedLines) && parsedLines >= 1) {
+        maxLinesOverride = Math.min(12, parsedLines);
+      }
+    }
+  }
+  const chatFadeRaw = params.get('fade');
+  const hasChatFadeOverride = chatFadeRaw !== null && chatFadeRaw.trim() !== '';
+  const chatFadeOverrideSec = hasChatFadeOverride ? Math.max(0, parseInt(chatFadeRaw, 10) || 0) : 0;
+  const chatSummaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
+  const chatScrollParam = (params.get('scroll') || '').trim().toLowerCase();
+  const chatGroupParam = (params.get('group') || '').trim().toLowerCase();
+  const qSuffix = token ? ('?token=' + encodeURIComponent(token)) : '';
+
+  const defaultLayout = {
+    tts:       { x: 24, y: 4,  w: 52, h: 16, z: 1, scale: 100, visible: true },
+    chat:      { x: 2,  y: 36, w: 28, h: 60, z: 2, scale: 100, visible: true },
+    subtitles: { x: 22, y: 74, w: 56, h: 22, z: 3, scale: 100, visible: true }
+  };
+
+  function normalizeZ(val, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(-999, Math.min(999, Math.round(n)));
+  }
+
+  const canvasEl = document.getElementById('canvas');
+  const slotTTS = document.getElementById('slotTTS');
+  const slotChat = document.getElementById('slotChat');
+  const slotSubtitles = document.getElementById('slotSubtitles');
+  const widgetTTS = document.getElementById('widgetTTS');
+  const widgetChat = document.getElementById('widgetChat');
+  const widgetSubtitles = document.getElementById('widgetSubtitles');
+
+  const ttsScopedCSS = document.getElementById('ttsScopedCSS');
+  const chatScopedCSS = document.getElementById('chatScopedCSS');
+  const subtitlesScopedCSS = document.getElementById('subtitlesScopedCSS');
+
+  let canvasW = 1920;
+  let canvasH = 1080;
+  let pageUnloading = false;
+  let chatConnected = false;
+  let chatDisconnected = false;
+  let chatES = null;
+  let chatReconnectTimer = null;
+  let subConnected = false;
+  let subDisconnected = false;
+  let subES = null;
+  let subReconnectTimer = null;
+  let wsConnected = false;
+  let wsDisconnected = false;
+  let ttsWS = null;
+  let ttsReconnectTimer = null;
+  let unifiedReloadES = null;
+  let unifiedReloadDisconnected = false;
+  let unifiedReloadTimer = null;
+  let metaRetryTimer = null;
+  let subFadeSeconds = 10;
+  let subFadeTimer = null;
+  let subPartialMode = 'italic';
+  let subOverflowMode = 'overflow';
+  let subEdgeFade = (edgeFadeOverride !== null) ? edgeFadeOverride : true;
+  let subMaxLines = 2;
+  let subGarbleTimer = null;
+  let subGarbleEntries = [];
+  const MAX_ROLLING_UTTS = 50;
+  let subScrollTimer = null;
+  let subScrollRaf = 0;
+  let subLangScrollRafs = [];
+  let stalePartialTimer = null;
+  let rollingUtts = [];
+  let loadedOverlayRev = '';
+  const pluginSlots = Object.create(null);
+
+  function notifyParent(payload) {
+    if (window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage(payload, window.location.origin);
+      } catch (_) {}
+    }
+  }
+
+  function cacheBust(url) {
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_ts=' + Date.now();
+  }
+
+  function sanitizeAssetPath(raw) {
+    const clean = String(raw || '').trim().replace(/^\/+/, '');
+    if (!clean || clean.includes('..') || clean.includes('\\') || /^[a-zA-Z]+:/.test(clean)) {
+      return 'index.html';
+    }
+    return clean;
+  }
+
+  function buildPluginWidgetURL(w) {
+    const asset = sanitizeAssetPath(w.entry_asset);
+    const q = new URLSearchParams();
+    q.set('embedded', '1');
+    if (isPreview) q.set('preview', '1');
+    if (w.widget_id) q.set('widget', w.widget_id);
+    if (token) q.set('token', token);
+    return '/plugins/' + encodeURIComponent(w.plugin_uuid) + '/overlay/' + asset + '?' + q.toString();
+  }
+
+  function postStyleToPluginFrame(entry, hostTheme) {
+    if (!entry || !entry.iframe || !entry.iframe.contentWindow) return;
+    try {
+      entry.iframe.contentWindow.postMessage({
+        type: 'tc:overlay:style',
+        widget_id: entry.widget.widget_id,
+        style: entry.widget.style || {},
+        host_theme: hostTheme || {}
+      }, window.location.origin);
+    } catch (_) {}
+  }
+
+  function applyPluginStyleMsg(msg) {
+    if (!msg) return;
+    const key = 'plugin:' + (msg.plugin_uuid || '') + ':' + (msg.widget_id || '');
+    const entry = pluginSlots[key];
+    if (entry && msg.style) {
+      entry.widget.style = msg.style;
+      if (msg.host_theme) entry.hostTheme = msg.host_theme;
+      postStyleToPluginFrame(entry, entry.hostTheme);
+    }
+  }
+
+  function closeUnifiedReloadStream() {
+    if (unifiedReloadTimer) {
+      clearTimeout(unifiedReloadTimer);
+      unifiedReloadTimer = null;
+    }
+    if (unifiedReloadES) {
+      try { unifiedReloadES.close(); } catch (_) {}
+      unifiedReloadES = null;
+    }
+    unifiedReloadDisconnected = false;
+  }
+
+  function closeAllStreams() {
+    pageUnloading = true;
+    closeUnifiedReloadStream();
+    if (chatReconnectTimer) {
+      clearTimeout(chatReconnectTimer);
+      chatReconnectTimer = null;
+    }
+    if (chatOutcomeReloadTimer) {
+      clearTimeout(chatOutcomeReloadTimer);
+      chatOutcomeReloadTimer = null;
+    }
+    if (subReconnectTimer) {
+      clearTimeout(subReconnectTimer);
+      subReconnectTimer = null;
+    }
+    if (ttsReconnectTimer) {
+      clearTimeout(ttsReconnectTimer);
+      ttsReconnectTimer = null;
+    }
+    if (metaRetryTimer) {
+      clearTimeout(metaRetryTimer);
+      metaRetryTimer = null;
+    }
+    if (chatES) {
+      try { chatES.close(); } catch (_) {}
+      chatES = null;
+    }
+    if (subES) {
+      try { subES.close(); } catch (_) {}
+      subES = null;
+    }
+    if (ttsWS) {
+      try { ttsWS.close(); } catch (_) {}
+      ttsWS = null;
+    }
+    chatConnected = false;
+    subConnected = false;
+    wsConnected = false;
+    Object.keys(pluginSlots).forEach(function(k) {
+      const entry = pluginSlots[k];
+      if (entry && entry.iframe && entry.iframe.contentWindow) {
+        try {
+          entry.iframe.contentWindow.postMessage({ type: 'tc:overlay:close' }, window.location.origin);
+        } catch (_) {}
+      }
+    });
+  }
+
+  window.addEventListener('beforeunload', closeAllStreams);
+  window.addEventListener('pagehide', closeAllStreams);
+  window.addEventListener('message', function(ev) {
+    if (ev.origin === window.location.origin && ev.data && ev.data.type === 'tc:overlay:close') {
+      closeAllStreams();
+    }
+  });
+
+  function ensureUnifiedReloadStream() {
+    if (pageUnloading || unifiedReloadES) return;
+    if (unifiedReloadTimer) {
+      clearTimeout(unifiedReloadTimer);
+      unifiedReloadTimer = null;
+    }
+    const es = new EventSource('/api/overlay/events' + qSuffix);
+    unifiedReloadES = es;
+    es.onopen = function() {
+      notifyParent({ type: 'tc:unified:status', status: 'synced' });
+      if (unifiedReloadDisconnected) {
+        unifiedReloadDisconnected = false;
+        loadAllMeta();
+      }
+    };
+    es.addEventListener('reload', function() {
+      loadAllMeta();
+    });
+    es.addEventListener('plugin_style', function(e) {
+      try {
+        applyPluginStyleMsg(JSON.parse(e.data || '{}'));
+      } catch (_) {}
+    });
+    es.onmessage = function(e) {
+      try {
+        const ev = JSON.parse(e.data);
+        if (ev && ev.kind === 'reload') {
+          loadAllMeta();
+        }
+      } catch (_) {}
+    };
+    es.onerror = function() {
+      unifiedReloadDisconnected = true;
+      if (unifiedReloadES === es) {
+        unifiedReloadES = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (pageUnloading) return;
+      notifyParent({ type: 'tc:unified:status', status: 'reconnecting' });
+      if (!unifiedReloadTimer) {
+        unifiedReloadTimer = setTimeout(ensureUnifiedReloadStream, 2000);
+      }
+    };
+  }
+
+  function scopeCSS(rawCSS, containerSelector) {
+    if (!rawCSS) return '';
+    const targets = containerSelector.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+    return rawCSS.replace(/([^{}]+)\{([^}]*)\}/g, function(_, sel, body) {
+      const scoped = sel.split(',').map(function(part) {
+        const p = part.trim();
+        if (!p) return '';
+        if (p === ':root' || p === '.preview-scope' || p === '.subtitles-preview-scope') {
+          return targets.join(', ');
+        }
+        return targets.map(function(t) { return t + ' ' + p; }).join(', ');
+      }).filter(Boolean).join(', ');
+      return scoped + ' {' + body + '}';
+    });
+  }
+
+  function fitCanvas() {
+    canvasEl.style.width = canvasW + 'px';
+    canvasEl.style.height = canvasH + 'px';
+    const vw = window.innerWidth || canvasW;
+    const vh = window.innerHeight || canvasH;
+    const scale = Math.min(vw / canvasW, vh / canvasH);
+    canvasEl.style.transform = (Math.abs(scale - 1) < 0.002) ? 'none' : ('scale(' + scale.toFixed(4) + ')');
+  }
+  window.addEventListener('resize', fitCanvas);
+
+  function applySlot(slotEl, innerEl, cfg, enabled, defaultZ) {
+    const merged = Object.assign({}, cfg || {});
+    if (!enabled || merged.visible === false) {
+      slotEl.classList.add('hidden');
+      return false;
+    }
+    slotEl.classList.remove('hidden');
+    slotEl.style.left = (merged.x || 0) + '%';
+    slotEl.style.top = (merged.y || 0) + '%';
+    slotEl.style.width = (merged.w || 30) + '%';
+    slotEl.style.height = (merged.h || 20) + '%';
+    slotEl.style.zIndex = String(normalizeZ(merged.z, defaultZ || 1));
+    const sc = (merged.scale || 100) / 100;
+    if (Math.abs(sc - 1) < 0.01) {
+      innerEl.style.transform = 'none';
+      innerEl.style.width = '100%';
+      innerEl.style.height = '100%';
+    } else {
+      innerEl.style.transform = 'scale(' + sc.toFixed(2) + ')';
+      innerEl.style.width = (100 / sc).toFixed(2) + '%';
+      innerEl.style.height = (100 / sc).toFixed(2) + '%';
+    }
+    return true;
+  }
+
+  // --- Chat Helpers ---
+  const chatSummaryBar = document.getElementById('chatSummaryBar');
+  const chatFeed = document.getElementById('chatFeed');
+  let chatFadeSec = hasChatFadeOverride ? chatFadeOverrideSec : 0;
+  let chatSessionID = 0;
+  let chatSessionMode = 'latest';
+  let showChatSummary = false;
+  let chatSummaryPosition = 'bottom';
+  let chatScrollDirection = 'up';
+  let chatGroupMessages = false;
+  let showTikTokLikesCounter = false;
+  let showUserAvatars = false;
+  let tiktokLikesTotal = 0;
+  let chatLikesPulseTimer = null;
+  let chatSummaryState = {};
+  let chatSnapshotReady = false;
+  let chatPendingEvents = [];
+  let chatPresetOutcome = '';
+  let chatOutcomeReloadTimer = null;
+  const chatFadeTimers = new Set();
+
+  function chatPresetHasOutcomeFilter() {
+    const v = String(chatPresetOutcome || '').trim().toLowerCase();
+    return v !== '' && v !== 'all' && v !== 'all events';
+  }
+
+  function scheduleChatOutcomeReload() {
+    if (chatOutcomeReloadTimer || pageUnloading) return;
+    chatOutcomeReloadTimer = setTimeout(function() {
+      chatOutcomeReloadTimer = null;
+      if (!pageUnloading) loadChatSnapshot();
+    }, 1500);
+  }
+
+  function markChatSnapshotReady() {
+    chatSnapshotReady = true;
+    const buffered = chatPendingEvents;
+    chatPendingEvents = [];
+    buffered.forEach(function(ev) {
+      if (!ev || ev.kind === 'reload' || ev.kind === 'chat_reload') return;
+      handleChatStreamEvent(ev);
+    });
+  }
+
+  function resolveChatGroupMessages(val) {
+    if (chatGroupParam === '1' || chatGroupParam === 'true' || chatGroupParam === 'on' || chatGroupParam === 'yes') {
+      return true;
+    }
+    if (chatGroupParam === '0' || chatGroupParam === 'false' || chatGroupParam === 'off' || chatGroupParam === 'no') {
+      return false;
+    }
+    return !!val;
+  }
+
+  function applyChatWidgetLayout(pos, dir) {
+    let resolvedPos = String(pos || '').trim().toLowerCase() === 'top' ? 'top' : 'bottom';
+    if (chatSummaryPosParam === 'top' || chatSummaryPosParam === 'bottom') {
+      resolvedPos = chatSummaryPosParam;
+    }
+    let resolvedDir = String(dir || '').trim().toLowerCase() === 'down' ? 'down' : 'up';
+    if (chatScrollParam === 'up' || chatScrollParam === 'down') {
+      resolvedDir = chatScrollParam;
+    }
+    chatSummaryPosition = resolvedPos;
+    chatScrollDirection = resolvedDir;
+    if (widgetChat) {
+      widgetChat.classList.toggle('summary-bottom', chatSummaryPosition === 'bottom');
+    }
+    if (chatFeed) {
+      chatFeed.classList.toggle('scroll-down', chatScrollDirection === 'down');
+    }
+  }
+
+  function buildChatQuery() {
+    const q = new URLSearchParams();
+    q.set('limit', '25');
+    if (chatSummaryPosParam) q.set('summary_pos', chatSummaryPosParam);
+    if (chatScrollParam) q.set('scroll', chatScrollParam);
+    if (chatGroupParam) q.set('group', chatGroupParam);
+    if (token) q.set('token', token);
+    return q.toString();
+  }
+
+  function renderChatSummary(s, pulseLikes) {
+    if (!chatSummaryBar) return;
+    const parts = [];
+    if (showChatSummary && s) {
+      if (s.total_subs > 0) parts.push('⭐ ' + s.total_subs + ' Subs');
+      if (s.total_gift_subs > 0) parts.push('🎁 ' + s.total_gift_subs + ' Gift Subs');
+      if (s.total_bits > 0) parts.push('🪙 ' + Math.round(s.total_bits) + ' Bits');
+      if (s.total_kicks > 0) parts.push('🟢 ' + Math.round(s.total_kicks) + ' Kicks');
+      if (s.total_diamonds > 0) parts.push('💎 ' + Math.round(s.total_diamonds) + ' Diamonds');
+      if (s.total_jewels > 0) parts.push('💠 ' + Math.round(s.total_jewels) + ' Jewels');
+      if (s.super_chat_by_curr) {
+        Object.keys(s.super_chat_by_curr).sort().forEach(function(c) {
+          const v = s.super_chat_by_curr[c];
+          if (v > 0) parts.push('💵 ' + c + ' ' + v.toFixed(2));
+        });
+      }
+      if (s.total_raids > 0) parts.push('🚀 ' + s.total_raids + ' Raids (' + (s.total_raid_viewers || 0) + ')');
+      if (s.total_follows > 0) parts.push('❤️ ' + s.total_follows + ' Follows');
+    }
+    const hasLikesChip = showTikTokLikesCounter && tiktokLikesTotal > 0;
+    if (!hasLikesChip && parts.length === 0) {
+      chatSummaryBar.classList.remove('visible');
+      chatSummaryBar.textContent = '';
+      return;
+    }
+    chatSummaryBar.textContent = '';
+    if (hasLikesChip) {
+      const chip = document.createElement('span');
+      chip.className = 'likes-chip';
+      chip.textContent = '❤️ ' + window.TownCrierOverlay.formatLikesCount(tiktokLikesTotal) + ' Likes';
+      chatSummaryBar.appendChild(chip);
+      if (pulseLikes) {
+        chip.classList.add('pulse');
+        if (chatLikesPulseTimer) clearTimeout(chatLikesPulseTimer);
+        chatLikesPulseTimer = setTimeout(function() {
+          chip.classList.remove('pulse');
+        }, 260);
+      }
+    }
+    if (parts.length > 0) {
+      const span = document.createElement('span');
+      span.textContent = (hasLikesChip ? '•   ' : '') + parts.join('   •   ');
+      chatSummaryBar.appendChild(span);
+    }
+    chatSummaryBar.classList.add('visible');
+  }
+
+  function clearChatFadeTimers() {
+    chatFadeTimers.forEach(function(id) {
+      clearTimeout(id);
+    });
+    chatFadeTimers.clear();
+  }
+
+  function clearChatFeed() {
+    clearChatFadeTimers();
+    chatFeed.innerHTML = '';
+  }
+
+  function scheduleChatFadeTimer(fn, delayMs) {
+    const id = setTimeout(function() {
+      chatFadeTimers.delete(id);
+      fn();
+    }, delayMs);
+    chatFadeTimers.add(id);
+    return id;
+  }
+
+  function cancelChatFadeTimer(id) {
+    if (id !== null && id !== undefined) {
+      clearTimeout(id);
+      chatFadeTimers.delete(id);
+    }
+  }
+
+  function computeChatRemainingFadeMs(entry, isSnapshot) {
+    if (chatFadeSec <= 0) return -1;
+    const totalMs = chatFadeSec * 1000;
+    if (!isSnapshot) return totalMs;
+    const isSTT = !!(entry && (String(entry.kind || '').toLowerCase() === 'stt' || String(entry.platform || '').toLowerCase() === 'stt'));
+    const rawTs = (entry && ((isSTT && entry.updated_at) || entry.created_at)) || '';
+    const ts = rawTs ? Date.parse(rawTs) : NaN;
+    if (!isNaN(ts)) {
+      const ageMs = Date.now() - ts;
+      if (ageMs >= totalMs) return 0;
+      if (ageMs > 0) return totalMs - ageMs;
+    }
+    return totalMs;
+  }
+
+  function outcomeIcon(outcome, spoken) {
+    if (spoken || outcome === 'spoken') return '🗣️';
+    if (outcome === 'queued') return '⏳';
+    if (outcome === 'stt') return '🎙️';
+    return '';
+  }
+  function appendChatEntry(entry, isSnapshot) {
+    if (!entry) return;
+    const remMs = computeChatRemainingFadeMs(entry, !!isSnapshot);
+    if (remMs === 0) return;
+    window.TownCrierOverlay.appendChatMessage({
+      feed: chatFeed,
+      entry: entry,
+      remMs: remMs,
+      fullFadeMs: chatFadeSec > 0 ? chatFadeSec * 1000 : -1,
+      maxRows: 25,
+      scrollDirection: chatScrollDirection,
+      groupMessages: chatGroupMessages,
+      showUserAvatars: showUserAvatars,
+      token: token,
+      scheduleFade: scheduleChatFadeTimer,
+      cancelFade: cancelChatFadeTimer,
+      outcomeIcon: outcomeIcon
+    });
+  }
+  function loadChatSnapshot() {
+    chatSnapshotReady = false;
+    fetch(cacheBust('/api/overlay/chat?' + buildChatQuery()), { cache: 'no-store' })
+      .then(function(r) { return r.json(); })
+      .then(function(snap) {
+        chatSessionMode = ((snap.preset && snap.preset.session_mode) || 'latest').toLowerCase();
+        chatPresetOutcome = (snap.preset && snap.preset.outcome) || '';
+        chatSessionID = Number(snap.session_id || 0);
+        chatFadeSec = hasChatFadeOverride ? chatFadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
+        showChatSummary = !!(snap.show_summary || (snap.preset && snap.preset.show_summary));
+        chatGroupMessages = resolveChatGroupMessages(snap.group_messages);
+        applyChatWidgetLayout(snap.summary_position, snap.scroll_direction);
+        showTikTokLikesCounter = !!snap.show_tiktok_likes_counter;
+        showUserAvatars = !!snap.show_user_avatars;
+        tiktokLikesTotal = Math.max(0, Number(snap.tiktok_likes_total || 0));
+        chatSummaryState = snap.summary || {};
+        renderChatSummary(chatSummaryState, false);
+        clearChatFeed();
+        (snap.entries || []).slice().reverse().forEach(function(e) { appendChatEntry(e, true); });
+        markChatSnapshotReady();
+      })
+      .catch(function() { markChatSnapshotReady(); });
+  }
+  function refreshChatSummaryOnly() {
+    if (!showChatSummary) return;
+    fetch(cacheBust('/api/overlay/chat?' + buildChatQuery()), { cache: 'no-store' })
+      .then(function(r) { return r.json(); })
+      .then(function(snap) {
+        showChatSummary = !!(snap.show_summary || (snap.preset && snap.preset.show_summary));
+        chatSummaryState = snap.summary || {};
+        renderChatSummary(chatSummaryState, false);
+      })
+      .catch(function() {});
+  }
+  function handleChatStreamEvent(ev) {
+    if (!ev) return;
+    if (ev.kind === 'reload') {
+      loadAllMeta();
+    } else if (ev.kind === 'plugin_style' && ev.plugin_style) {
+      applyPluginStyleMsg(ev.plugin_style);
+    } else if (ev.kind === 'chat_reload') {
+      if (chatSessionMode !== 'all') {
+        loadChatSnapshot();
+      }
+    } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
+      const nextTotal = Math.max(0, Number(ev.tiktok_likes.total || 0));
+      const increased = nextTotal > tiktokLikesTotal;
+      tiktokLikesTotal = nextTotal;
+      renderChatSummary(chatSummaryState, increased);
+    } else if (ev.kind === 'append' && ev.entry) {
+      const entrySID = Number(ev.entry.session_id || 0);
+      if (chatSessionMode !== 'all' && entrySID > 0 && entrySID !== chatSessionID) {
+        chatSessionID = entrySID;
+        clearChatFeed();
+        chatSummaryState = {};
+        renderChatSummary(chatSummaryState, false);
+      }
+      appendChatEntry(ev.entry, false);
+      if (showChatSummary && ev.entry.is_paid_or_event) {
+        refreshChatSummaryOnly();
+      }
+    } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
+      const row = chatFeed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
+      if (row) {
+        const st = row.querySelector('.status');
+        if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
+      } else if (chatPresetHasOutcomeFilter()) {
+        scheduleChatOutcomeReload();
+      }
+    } else if (ev.kind === 'update' && ev.event_id && ev.content) {
+      window.TownCrierOverlay.updateChatMessage(chatFeed, ev.event_id, ev.content);
+    }
+  }
+  function ensureChatStream() {
+    if (pageUnloading) return;
+    loadChatSnapshot();
+    if (chatConnected) return;
+    if (chatReconnectTimer) {
+      clearTimeout(chatReconnectTimer);
+      chatReconnectTimer = null;
+    }
+    chatConnected = true;
+    const es = new EventSource('/api/overlay/stream?' + buildChatQuery());
+    chatES = es;
+    es.onopen = function() {
+      if (chatDisconnected) {
+        chatDisconnected = false;
+        loadChatSnapshot();
+      }
+    };
+    es.onmessage = function(e) {
+      try {
+        const ev = JSON.parse(e.data);
+        if (!chatSnapshotReady) {
+          chatPendingEvents.push(ev);
+          if (chatPendingEvents.length > 200) chatPendingEvents.shift();
+          return;
+        }
+        handleChatStreamEvent(ev);
+      } catch (_) {}
+    };
+    es.onerror = function() {
+      chatConnected = false;
+      chatDisconnected = true;
+      if (chatES === es) {
+        chatES = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (!pageUnloading && !chatReconnectTimer) {
+        chatReconnectTimer = setTimeout(ensureChatStream, 2000);
+      }
+    };
+  }
+
+  // --- Subtitles Helpers ---
+  const subMicPill = document.getElementById('subMicPill');
+  const subCard = document.getElementById('subCard');
+  const subRows = document.getElementById('subRows');
+
+  const GARBLE_ASCII = '▓▒░#*+=~%?&@0123456789ABCDEF';
+  const GARBLE_WIDE = '▓▒░◇◆▪▫■□';
+  const GARBLE_PUNCT_RE = /^[\s.,!?;:'"()[\]{}…—–\-¡¿、。！？「」『』]$/;
+
+  function normalizePartialMode(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    if (v === 'off' || v === 'none' || v === 'hidden' || v === 'disabled') return 'off';
+    if (v === 'blocks' || v === 'block' || v === 'redact' || v === 'redacted' || v === 'bars') return 'blocks';
+    if (v === 'garbled' || v === 'garble' || v === 'scramble' || v === 'scrambled' || v === 'cipher' || v === 'decode') return 'garbled';
+    if (v === 'confirmed' || v === 'stable' || v === 'hide_tail' || v === 'progressive') return 'confirmed';
+    if (v === 'italic' || v === 'italics' || v === 'text' || v === 'live') return 'italic';
+    return '';
+  }
+
+  function garbleChar(ch) {
+    if (!ch || GARBLE_PUNCT_RE.test(ch)) return ch;
+    const pool = ch.charCodeAt(0) > 0x2E80 ? GARBLE_WIDE : GARBLE_ASCII;
+    return pool.charAt(Math.floor(Math.random() * pool.length));
+  }
+
+  function makeGarbledString(orig) {
+    let out = '';
+    for (let i = 0; i < orig.length; i++) {
+      out += garbleChar(orig[i]);
+    }
+    return out;
+  }
+
+  function stopSubGarble() {
+    if (subGarbleTimer) {
+      clearInterval(subGarbleTimer);
+      subGarbleTimer = null;
+    }
+    subGarbleEntries = [];
+  }
+
+  function startSubGarble() {
+    if (subGarbleTimer || subGarbleEntries.length === 0) return;
+    subGarbleTimer = setInterval(function() {
+      subGarbleEntries.forEach(function(item) {
+        if (!item.el || !item.el.isConnected) return;
+        const cur = item.chars;
+        for (let i = 0; i < cur.length; i++) {
+          if (!GARBLE_PUNCT_RE.test(item.orig[i]) && Math.random() < 0.42) {
+            cur[i] = garbleChar(item.orig[i]);
+          }
+        }
+        item.el.textContent = cur.join('');
+      });
+    }, 95);
+  }
+
+  function renderBlocksInto(containerEl, text) {
+    const wrap = document.createElement('span');
+    wrap.className = 'partial-blocks-wrap';
+    const tokens = String(text || '').split(/(\s+)/);
+    let blockIdx = 0;
+    tokens.forEach(function(tok) {
+      if (!tok) return;
+      if (/^\s+$/.test(tok)) {
+        wrap.appendChild(document.createTextNode(tok));
+        return;
+      }
+      let units = 0;
+      for (let i = 0; i < tok.length; i++) {
+        units += tok.charCodeAt(i) > 0x2E80 ? 1.65 : 0.85;
+      }
+      const wCh = Math.max(1.8, Math.min(14, units)).toFixed(2);
+      const blk = document.createElement('span');
+      blk.className = 'partial-block';
+      blk.style.width = wCh + 'ch';
+      blk.style.animationDelay = ((blockIdx % 8) * 0.11).toFixed(2) + 's';
+      wrap.appendChild(blk);
+      blockIdx++;
+    });
+    containerEl.appendChild(wrap);
+  }
+
+  function updateSubEdgeFade() {
+    if (!subRows) return;
+    if (!subEdgeFade || subOverflowMode !== 'strict') {
+      subRows.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    const maxScroll = subRows.scrollHeight - subRows.clientHeight;
+    if (maxScroll <= 2) {
+      subRows.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    subRows.classList.toggle('fade-top', subRows.scrollTop > 2);
+    subRows.classList.toggle('fade-bottom', subRows.scrollTop < maxScroll - 2);
+  }
+
+  function updateSubLangEdgeFade(el) {
+    if (!el) return;
+    if (!subEdgeFade || subMaxLines < 2) {
+      el.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 2) {
+      el.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    el.classList.toggle('fade-top', el.scrollTop > 2);
+    el.classList.toggle('fade-bottom', el.scrollTop < maxScroll - 2);
+  }
+
+  function applySubMaxLines(rawMaxLines) {
+    if (maxLinesOverride !== null) {
+      subMaxLines = maxLinesOverride;
+    } else if (typeof rawMaxLines === 'number') {
+      if (rawMaxLines < 0) {
+        subMaxLines = -1;
+      } else if (rawMaxLines === 0) {
+        subMaxLines = 2;
+      } else {
+        subMaxLines = Math.min(12, Math.max(1, Math.round(rawMaxLines)));
+      }
+    } else {
+      subMaxLines = 2;
+    }
+    subCard.classList.toggle('line-clamped', subMaxLines > 0);
+    if (widgetSubtitles) {
+      if (subMaxLines > 0) {
+        widgetSubtitles.style.setProperty('--sub-max-lines', String(subMaxLines));
+      } else {
+        widgetSubtitles.style.removeProperty('--sub-max-lines');
+      }
+    }
+  }
+
+  function stopSubScroll() {
+    if (subScrollTimer) {
+      clearTimeout(subScrollTimer);
+      subScrollTimer = null;
+    }
+    if (subScrollRaf) {
+      cancelAnimationFrame(subScrollRaf);
+      subScrollRaf = 0;
+    }
+    if (subLangScrollRafs.length > 0) {
+      subLangScrollRafs.forEach(function(id) {
+        cancelAnimationFrame(id);
+      });
+      subLangScrollRafs = [];
+    }
+  }
+
+  function stopStalePartialTimer() {
+    if (stalePartialTimer) {
+      clearTimeout(stalePartialTimer);
+      stalePartialTimer = null;
+    }
+  }
+
+  function hideSubCard() {
+    if (subFadeTimer) { clearTimeout(subFadeTimer); subFadeTimer = null; }
+    stopStalePartialTimer();
+    stopSubGarble();
+    stopSubScroll();
+    rollingUtts = [];
+    subCard.classList.remove('visible', 'partial', 'partial-blocks', 'partial-garbled');
+    subRows.classList.remove('fade-top', 'fade-bottom');
+    subRows.querySelectorAll('.lang-text').forEach(function(el) {
+      el.classList.remove('fade-top', 'fade-bottom');
+    });
+  }
+
+  function scheduleSubFade() {
+    if (subFadeTimer) { clearTimeout(subFadeTimer); subFadeTimer = null; }
+    if (subFadeSeconds > 0) {
+      subFadeTimer = setTimeout(hideSubCard, subFadeSeconds * 1000);
+    }
+  }
+
+  function animateSubScrollTo(target, durationMs, onDone) {
+    stopSubScroll();
+    const start = subRows.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) <= 1 || durationMs <= 0) {
+      subRows.scrollTop = target;
+      updateSubEdgeFade();
+      if (onDone) onDone();
+      return;
+    }
+    const startTime = performance.now();
+    function step(now) {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      subRows.scrollTop = start + delta * eased;
+      updateSubEdgeFade();
+      if (t < 1) {
+        subScrollRaf = requestAnimationFrame(step);
+      } else {
+        subScrollRaf = 0;
+        if (onDone) onDone();
+      }
+    }
+    subScrollRaf = requestAnimationFrame(step);
+  }
+
+  function animateSubLangScrollTo(el, target, durationMs) {
+    if (!el) return;
+    const start = el.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) <= 1 || durationMs <= 0) {
+      el.scrollTop = target;
+      updateSubLangEdgeFade(el);
+      return;
+    }
+    const startTime = performance.now();
+    let rafId = 0;
+    function step(now) {
+      if (!el.isConnected) {
+        rafId = 0;
+        return;
+      }
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      el.scrollTop = start + delta * eased;
+      updateSubLangEdgeFade(el);
+      if (t < 1) {
+        rafId = requestAnimationFrame(step);
+        subLangScrollRafs.push(rafId);
+      } else {
+        rafId = 0;
+      }
+    }
+    rafId = requestAnimationFrame(step);
+    subLangScrollRafs.push(rafId);
+  }
+
+  function applySubtitleScroll(prevScrollTop, prevLangScrollTop, wasVisible, preserveFadeTimer) {
+    stopSubScroll();
+    if (!preserveFadeTimer) {
+      scheduleSubFade();
+    }
+    subRows.querySelectorAll('.lang-row').forEach(function(row) {
+      const txtEl = row.querySelector('.lang-text');
+      if (!txtEl) return;
+      const code = row.dataset.lang || '';
+      if (subMaxLines > 0) {
+        const maxLangScroll = Math.max(0, txtEl.scrollHeight - txtEl.clientHeight);
+        if (maxLangScroll <= 2) {
+          txtEl.scrollTop = 0;
+          updateSubLangEdgeFade(txtEl);
+        } else {
+          const prev = (prevLangScrollTop && typeof prevLangScrollTop[code] === 'number') ? prevLangScrollTop[code] : null;
+          const startPos = (wasVisible && prev !== null) ? Math.min(prev, maxLangScroll) : Math.max(0, maxLangScroll - 28);
+          txtEl.scrollTop = startPos;
+          updateSubLangEdgeFade(txtEl);
+          const delta = maxLangScroll - startPos;
+          if (delta > 1) {
+            const dur = Math.max(140, Math.min(320, delta * 4));
+            animateSubLangScrollTo(txtEl, maxLangScroll, dur);
+          } else {
+            txtEl.scrollTop = maxLangScroll;
+            updateSubLangEdgeFade(txtEl);
+          }
+        }
+      } else {
+        txtEl.scrollTop = 0;
+        txtEl.classList.remove('fade-top', 'fade-bottom');
+      }
+    });
+    if (subOverflowMode !== 'strict') {
+      subRows.scrollTop = 0;
+      updateSubEdgeFade();
+      return;
+    }
+    const maxScroll = Math.max(0, subRows.scrollHeight - subRows.clientHeight);
+    if (maxScroll <= 2) {
+      subRows.scrollTop = 0;
+      updateSubEdgeFade();
+      return;
+    }
+    const startPos = wasVisible ? Math.min(prevScrollTop || 0, maxScroll) : Math.max(0, maxScroll - 28);
+    subRows.scrollTop = startPos;
+    updateSubEdgeFade();
+    const delta = maxScroll - startPos;
+    if (delta > 1) {
+      const dur = Math.max(140, Math.min(320, delta * 4));
+      animateSubScrollTo(maxScroll, dur);
+    } else {
+      subRows.scrollTop = maxScroll;
+      updateSubEdgeFade();
+    }
+  }
+
+  function joinUtteranceSep(prevText, nextText) {
+    if (!prevText || !nextText) return '';
+    if (/\s$/.test(prevText) || /^\s/.test(nextText)) return '';
+    const lastCh = prevText.charCodeAt(prevText.length - 1);
+    const firstCh = nextText.charCodeAt(0);
+    if (lastCh > 0x2E80 && firstCh > 0x2E80) return '';
+    return ' ';
+  }
+
+  function upsertRollingUtterance(ev, chosenLines) {
+    const id = (ev && ev.id) || ('utt-' + Date.now());
+    const isPartial = !!(ev && ev.is_partial);
+    const linesByLang = Object.create(null);
+    const langOrder = [];
+    chosenLines.forEach(function(ln) {
+      const code = (ln.lang || 'en').toLowerCase();
+      if (!linesByLang[code]) langOrder.push(code);
+      linesByLang[code] = ln;
+    });
+    const entry = { id: id, isPartial: isPartial, linesByLang: linesByLang, langOrder: langOrder };
+
+    if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].id === id) {
+      rollingUtts[rollingUtts.length - 1] = entry;
+      return;
+    }
+    if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].isPartial) {
+      rollingUtts.pop();
+    }
+    rollingUtts.push(entry);
+    while (rollingUtts.length > MAX_ROLLING_UTTS) {
+      rollingUtts.shift();
+    }
+  }
+
+  function renderRollingDOM(preserveFadeTimer) {
+    if (rollingUtts.length === 0) return;
+    const visibleUtts = rollingUtts;
+    const prevScrollTop = subRows.scrollTop;
+    const prevLangScrollTop = Object.create(null);
+    subRows.querySelectorAll('.lang-row').forEach(function(row) {
+      const code = row.dataset.lang;
+      const txtEl = row.querySelector('.lang-text');
+      if (code && txtEl) {
+        prevLangScrollTop[code] = txtEl.scrollTop;
+      }
+    });
+    const wasVisible = subCard.classList.contains('visible');
+    const mode = normalizePartialMode(subPartialMode) || 'italic';
+    const latestPartial = !!visibleUtts[visibleUtts.length - 1].isPartial;
+
+    if (!preserveFadeTimer && subFadeTimer) {
+      clearTimeout(subFadeTimer);
+      subFadeTimer = null;
+    }
+    stopStalePartialTimer();
+    stopSubGarble();
+    stopSubScroll();
+    subRows.innerHTML = '';
+
+    let baseOrder = [];
+    for (let i = visibleUtts.length - 1; i >= 0; i--) {
+      if (visibleUtts[i].langOrder.length > baseOrder.length) {
+        baseOrder = visibleUtts[i].langOrder;
+      }
+    }
+    const langOrder = baseOrder.slice();
+    visibleUtts.forEach(function(u) {
+      u.langOrder.forEach(function(c) {
+        if (langOrder.indexOf(c) === -1) langOrder.push(c);
+      });
+    });
+
+    langOrder.forEach(function(code) {
+      let badgeLabel = code.toUpperCase();
+      let isOrig = false;
+      const t = document.createElement('span');
+      t.className = 'lang-text';
+      let prevRenderedText = '';
+
+      visibleUtts.forEach(function(u) {
+        const ln = u.linesByLang[code];
+        if (!ln) return;
+        if (ln.label) badgeLabel = ln.label;
+        if (ln.is_original) isOrig = true;
+
+        if (!u.isPartial) {
+          const text = ln.text || '';
+          if (!text) return;
+          const sep = joinUtteranceSep(prevRenderedText, text);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + text;
+          t.appendChild(cSpan);
+          prevRenderedText = text;
+          return;
+        }
+
+        if (mode === 'off') return;
+        const hasSplit = (typeof ln.confirmed_text === 'string' && ln.confirmed_text.length > 0) ||
+          (typeof ln.provisional_text === 'string' && ln.provisional_text.length > 0);
+        const confirmed = hasSplit ? (ln.confirmed_text || '') : '';
+        const provisional = hasSplit ? (ln.provisional_text || '') : (ln.text || '');
+
+        if (mode === 'confirmed') {
+          const cleanConf = confirmed.replace(/\s+$/, '');
+          if (!cleanConf) return;
+          const sep = joinUtteranceSep(prevRenderedText, cleanConf);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + cleanConf;
+          t.appendChild(cSpan);
+          prevRenderedText = cleanConf;
+          return;
+        }
+
+        if (confirmed) {
+          const sep = joinUtteranceSep(prevRenderedText, confirmed);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + confirmed;
+          t.appendChild(cSpan);
+          prevRenderedText = confirmed;
+        }
+        if (provisional) {
+          const sep = joinUtteranceSep(prevRenderedText, provisional);
+          if (sep) t.appendChild(document.createTextNode(sep));
+          const pSpan = document.createElement('span');
+          pSpan.className = 'provisional-tail';
+          if (mode === 'blocks') {
+            renderBlocksInto(pSpan, provisional);
+          } else if (mode === 'garbled') {
+            const gSpan = document.createElement('span');
+            gSpan.className = 'partial-garble';
+            const chars = Array.from(makeGarbledString(provisional));
+            gSpan.textContent = chars.join('');
+            pSpan.appendChild(gSpan);
+            subGarbleEntries.push({ el: gSpan, orig: Array.from(provisional), chars: chars });
+          } else {
+            pSpan.textContent = provisional;
+          }
+          t.appendChild(pSpan);
+          prevRenderedText = provisional;
+        }
+      });
+
+      if (t.childNodes.length === 0) return;
+      const row = document.createElement('div');
+      row.className = 'lang-row' + (isOrig ? ' original' : '');
+      row.dataset.lang = code;
+      const b = document.createElement('span');
+      b.className = 'lang-badge';
+      b.textContent = badgeLabel;
+      row.appendChild(b);
+      row.appendChild(t);
+      subRows.appendChild(row);
+    });
+
+    const hasActiveTail = latestPartial && mode !== 'off' && mode !== 'confirmed';
+    subCard.classList.toggle('partial', hasActiveTail);
+    subCard.classList.toggle('partial-blocks', hasActiveTail && mode === 'blocks');
+    subCard.classList.toggle('partial-garbled', hasActiveTail && mode === 'garbled');
+    subCard.classList.add('visible');
+
+    if (hasActiveTail && mode === 'garbled' && subGarbleEntries.length > 0) {
+      startSubGarble();
+    }
+    if (latestPartial && !preserveFadeTimer) {
+      stalePartialTimer = setTimeout(function() {
+        stalePartialTimer = null;
+        if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].isPartial) {
+          rollingUtts[rollingUtts.length - 1].isPartial = false;
+          renderRollingDOM(true);
+        }
+      }, 4000);
+    }
+    applySubtitleScroll(prevScrollTop, prevLangScrollTop, wasVisible, preserveFadeTimer);
+  }
+
+  function renderSubtitle(ev) {
+    if (!ev || !Array.isArray(ev.lines) || ev.lines.length === 0) return;
+    const isPartial = !!ev.is_partial;
+    const mode = normalizePartialMode(subPartialMode) || 'italic';
+    if (isPartial && mode === 'off') {
+      return;
+    }
+    if (isPartial && mode === 'confirmed') {
+      const hasAnyConfirmed = ev.lines.some(function(ln) {
+        return ln && typeof ln.confirmed_text === 'string' && ln.confirmed_text.trim().length > 0;
+      });
+      if (!hasAnyConfirmed) return;
+    }
+    upsertRollingUtterance(ev, ev.lines);
+    renderRollingDOM();
+  }
+  function loadSubtitlesSnapshot() {
+    fetch(cacheBust('/api/overlay/subtitles' + qSuffix), { cache: 'no-store' })
+      .then(function(r) { return r.json(); })
+      .then(function(snap) {
+        if (snap && typeof snap.fade_seconds === 'number') subFadeSeconds = snap.fade_seconds;
+        if (snap && typeof snap.max_lines === 'number') {
+          applySubMaxLines(snap.max_lines);
+        }
+        subMicPill.classList.toggle('visible', !!(snap && snap.speaking));
+        if (snap && snap.latest && Array.isArray(snap.latest.lines) && snap.latest.lines.length > 0) {
+          const last = rollingUtts.length > 0 ? rollingUtts[rollingUtts.length - 1] : null;
+          if (!last || last.id !== snap.latest.id || last.isPartial !== !!snap.latest.is_partial) {
+            renderSubtitle(snap.latest);
+            return;
+          }
+        }
+        if (subCard.classList.contains('visible') && rollingUtts.length > 0) {
+          renderRollingDOM(true);
+        }
+      })
+      .catch(function() {});
+  }
+  function ensureSubtitlesStream() {
+    if (pageUnloading) return;
+    loadSubtitlesSnapshot();
+    if (subConnected) return;
+    if (subReconnectTimer) {
+      clearTimeout(subReconnectTimer);
+      subReconnectTimer = null;
+    }
+    subConnected = true;
+    const es = new EventSource('/api/overlay/subtitles/stream' + qSuffix);
+    subES = es;
+    es.onopen = function() {
+      if (subDisconnected) {
+        subDisconnected = false;
+        loadSubtitlesSnapshot();
+      }
+    };
+    es.onmessage = function(e) {
+      try {
+        const ev = JSON.parse(e.data);
+        switch (ev.kind) {
+          case 'speaking':
+            subMicPill.classList.toggle('visible', !!ev.speaking);
+            break;
+          case 'subtitle':
+            if (!ev.is_partial) {
+              subMicPill.classList.toggle('visible', false);
+            }
+            renderSubtitle(ev);
+            break;
+          case 'clear':
+            if (subFadeTimer) { clearTimeout(subFadeTimer); subFadeTimer = null; }
+            stopStalePartialTimer();
+            stopSubGarble();
+            stopSubScroll();
+            rollingUtts = [];
+            subMicPill.classList.toggle('visible', false);
+            subCard.classList.remove('visible', 'partial', 'partial-blocks', 'partial-garbled');
+            subRows.classList.remove('fade-top', 'fade-bottom');
+            subRows.innerHTML = '';
+            break;
+          case 'reload':
+            loadAllMeta();
+            break;
+        }
+      } catch (_) {}
+    };
+    es.onerror = function() {
+      subConnected = false;
+      subDisconnected = true;
+      if (subES === es) {
+        subES = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (!pageUnloading && !subReconnectTimer) {
+        subReconnectTimer = setTimeout(ensureSubtitlesStream, 2000);
+      }
+    };
+  }
+
+  // --- Now Speaking WS Helpers ---
+  const ttsCard = document.getElementById('ttsCard');
+  const ttsPlatIcon = document.getElementById('ttsPlatIcon');
+  const ttsPlat = document.getElementById('ttsPlat');
+  const ttsSpeaker = document.getElementById('ttsSpeaker');
+  const ttsVoice = document.getElementById('ttsVoice');
+  const ttsCaption = document.getElementById('ttsCaption');
+  let ttsActiveID = '';
+  let ttsHideTimer = null;
+
+  function showTTSSpeech(se) {
+    if (ttsHideTimer) {
+      clearTimeout(ttsHideTimer);
+      ttsHideTimer = null;
+    }
+    ttsActiveID = se.id || '';
+    const p = (se.platform || 'tts').toLowerCase();
+    if (ttsPlatIcon) {
+      ttsPlatIcon.className = 'badge-icon ' + p;
+      ttsPlatIcon.innerHTML = window.TownCrierOverlay.platformSVG(p);
+    }
+    ttsPlat.className = 'badge ' + p;
+    ttsPlat.textContent = p.toUpperCase();
+    ttsSpeaker.className = 'speaker ' + p;
+    ttsSpeaker.textContent = se.username || 'Chat TTS';
+    if (se.voiceId) {
+      ttsVoice.textContent = se.voiceId;
+      ttsVoice.style.display = 'inline-block';
+    } else {
+      ttsVoice.style.display = 'none';
+    }
+    ttsCaption.textContent = se.text || '';
+    ttsCard.classList.add('visible');
+    ttsHideTimer = setTimeout(hideTTSSpeech, 30000);
+  }
+
+  function hideTTSSpeech() {
+    if (ttsHideTimer) {
+      clearTimeout(ttsHideTimer);
+      ttsHideTimer = null;
+    }
+    ttsActiveID = '';
+    ttsCard.classList.remove('visible');
+  }
+
+  function ensureTTSWS() {
+    if (pageUnloading || wsConnected) return;
+    if (ttsReconnectTimer) {
+      clearTimeout(ttsReconnectTimer);
+      ttsReconnectTimer = null;
+    }
+    wsConnected = true;
+    const proto = (window.location.protocol === 'https:') ? 'wss://' : 'ws://';
+    const ws = new WebSocket(proto + window.location.host + '/ws' + qSuffix);
+    ttsWS = ws;
+    ws.onopen = function() {
+      if (wsDisconnected) {
+        wsDisconnected = false;
+        loadAllMeta();
+      }
+    };
+    ws.onmessage = function(ev) {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.speechEvent) {
+          const se = msg.speechEvent;
+          if (se.finished) {
+            if (!ttsActiveID || se.id === ttsActiveID) {
+              hideTTSSpeech();
+            }
+          } else if (se.text) {
+            showTTSSpeech(se);
+          }
+        } else if (msg.state) {
+          loadAllMeta();
+          const st = msg.state;
+          if (st.panicked || !st.currentlySpeaking) {
+            hideTTSSpeech();
+          } else if (!ttsActiveID && st.currentlySpeaking) {
+            showTTSSpeech({
+              id: 'state-init',
+              text: st.currentlySpeaking,
+              voiceId: st.currentVoice || '',
+              username: 'Now Speaking',
+              platform: 'tts'
+            });
+          }
+        }
+      } catch (_) {}
+    };
+    ws.onclose = function() {
+      wsConnected = false;
+      wsDisconnected = true;
+      if (ttsWS === ws) {
+        ttsWS = null;
+      }
+      if (!pageUnloading && !ttsReconnectTimer) {
+        ttsReconnectTimer = setTimeout(ensureTTSWS, 2500);
+      }
+    };
+  }
+
+  const previewSampleSentences = {
+    en: { badge: 'EN', text: 'Hello everyone, welcome back to the stream!' },
+    es: { badge: 'ES', text: '¡Hola a todos, bienvenidos de nuevo al directo!' },
+    tl: { badge: 'FIL', text: 'Kumusta sa inyong lahat, maligayang pagbabalik sa stream!' },
+    ja: { badge: 'JA', text: '皆さんこんにちは、配信にお帰りなさい！' },
+    fr: { badge: 'FR', text: 'Bonjour à tous, bon retour sur le stream !' },
+    de: { badge: 'DE', text: 'Hallo zusammen, willkommen zurück im Stream!' },
+    it: { badge: 'IT', text: 'Ciao a tutti, bentornati nella live!' },
+    pt: { badge: 'PT', text: 'Olá a todos, bem-vindos de volta à live!' },
+    ko: { badge: 'KO', text: '여러분 안녕하세요, 방송에 다시 오신 것을 환영합니다!' },
+    zh: { badge: 'ZH', text: '大家好，欢迎回到直播间！' },
+    ru: { badge: 'RU', text: 'Всем привет, с возвращением на стрим!' },
+    hi: { badge: 'HI', text: 'सभी को नमस्ते, स्ट्रीम में आपका फिर से स्वागत है!' }
+  };
+
+  function renderPreviewDummyData(data) {
+    if (data && data.tts_enabled) {
+      if (ttsPlatIcon) {
+        ttsPlatIcon.className = 'badge-icon twitch';
+        ttsPlatIcon.innerHTML = window.TownCrierOverlay.platformSVG('twitch');
+      }
+      ttsPlat.className = 'badge twitch';
+      ttsPlat.textContent = 'TWITCH';
+      ttsSpeaker.className = 'speaker twitch';
+      ttsSpeaker.textContent = 'StreamerFan42';
+      window.TownCrierOverlay.applyUserColor(ttsSpeaker, '#9146FF');
+      ttsVoice.textContent = 'kokoro:af_heart';
+      ttsVoice.style.display = 'inline-block';
+      ttsCaption.textContent = 'StreamerFan42 says: This stream overlay looks awesome!';
+      ttsCard.classList.add('visible');
+    } else {
+      ttsCard.classList.remove('visible');
+    }
+
+    if (data && data.chat_enabled) {
+      chatGroupMessages = resolveChatGroupMessages(data.chat_group_messages);
+      applyChatWidgetLayout(data.chat_summary_position, data.chat_scroll_direction);
+      showChatSummary = true;
+      showTikTokLikesCounter = true;
+      tiktokLikesTotal = 12450;
+      renderChatSummary({ total_subs: 3, total_bits: 500, total_follows: 12 }, false);
+      clearChatFeed();
+      const smileEmoteURL = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Ccircle cx='14' cy='14' r='12' fill='%23FACC15'/%3E%3Ccircle cx='10' cy='11' r='2' fill='%230F172A'/%3E%3Ccircle cx='18' cy='11' r='2' fill='%230F172A'/%3E%3Cpath d='M9 16c1.4 2.8 8.6 2.8 10 0' stroke='%230F172A' stroke-width='2.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E";
+      const cheerEmoteURL = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 25,11 14,26 3,11' fill='%239C3EE8'/%3E%3Cpolygon points='14,2 20,11 14,26' fill='%23C084FC' opacity='0.65'/%3E%3C/svg%3E";
+      const starEmoteURL = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6' fill='%2338BDF8'/%3E%3C/svg%3E";
+      const prevFade = chatFadeSec;
+      chatFadeSec = 0;
+      const nowISO = new Date().toISOString();
+      [
+        {
+          id: 'prev-chat-1',
+          platform: 'twitch',
+          user_name: 'NightOwl',
+          display_name: 'NightOwl',
+          user_color: '#B983FF',
+          raw_text: "Let's gooo! :) Cheer100 Great raid earlier!",
+          emotes: [
+            { start: 12, end: 14, name: ':)', url: smileEmoteURL },
+            { start: 15, end: 23, name: 'Cheer100', url: cheerEmoteURL, bits: 100, color: '#9c3ee8' }
+          ],
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-1b',
+          platform: 'twitch',
+          user_name: 'NightOwl',
+          display_name: 'NightOwl',
+          user_color: '#B983FF',
+          raw_text: 'Those drops were wild too!',
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-2',
+          platform: 'youtube',
+          user_name: 'Carlos_MX',
+          display_name: 'Carlos_MX',
+          raw_text: '¡Hola amigos, este directo está increíble hoy! :star:',
+          translated_text: 'Hello friends, this stream is amazing today! :star:',
+          emotes: [
+            { start: 47, end: 53, name: ':star:', url: starEmoteURL }
+          ],
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-3',
+          platform: 'kick',
+          user_name: 'PixelHero',
+          display_name: 'PixelHero',
+          user_color: '#53FC18',
+          kind: 'raid',
+          is_paid_or_event: true,
+          raw_text: 'Raided with 45 viewers',
+          outcome: 'queued',
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-4',
+          platform: 'tiktok',
+          user_name: 'SoraLive',
+          display_name: 'SoraLive',
+          raw_text: 'Dropping by from TikTok Live — loving the vibe!',
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-5',
+          platform: 'tiktok',
+          user_name: 'MinaChan',
+          display_name: 'MinaChan',
+          kind: 'like',
+          is_paid_or_event: true,
+          raw_text: 'Liked the stream (×15)',
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        }
+      ].forEach(function(e) { appendChatEntry(e, true); });
+      chatFadeSec = prevFade;
+    } else {
+      showChatSummary = false;
+      showTikTokLikesCounter = false;
+      renderChatSummary({}, false);
+      clearChatFeed();
+    }
+
+    if (data && data.subtitles_enabled) {
+      subFadeSeconds = 0;
+      if (subFadeTimer) { clearTimeout(subFadeTimer); subFadeTimer = null; }
+      subMicPill.classList.add('visible');
+      const langs = (Array.isArray(data.target_languages) && data.target_languages.length > 0) ? data.target_languages : ['en', 'es', 'ja'];
+      const sampleLines = langs.map(function(rawCode, idx) {
+        const code = String(rawCode || 'en').toLowerCase();
+        const s = previewSampleSentences[code] || { badge: code.toUpperCase(), text: previewSampleSentences.en.text };
+        return {
+          lang: code,
+          label: s.badge,
+          text: s.text,
+          is_original: idx === 0
+        };
+      });
+      rollingUtts = [];
+      upsertRollingUtterance({ id: 'preview-sub', is_partial: false }, sampleLines);
+      renderRollingDOM(true);
+    } else {
+      hideSubCard();
+      subMicPill.classList.remove('visible');
+    }
+  }
+
+  function loadAllMeta() {
+    if (metaRetryTimer) {
+      clearTimeout(metaRetryTimer);
+      metaRetryTimer = null;
+    }
+    fetch(cacheBust('/api/overlay/style' + qSuffix), { cache: 'no-store' })
+      .then(function(r) {
+        if (!r.ok) throw new Error('style fetch failed');
+        return r.json();
+      })
+      .then(function(data) {
+        if (data && data.overlay_rev) {
+          if (!loadedOverlayRev) {
+            loadedOverlayRev = data.overlay_rev;
+          } else if (loadedOverlayRev !== data.overlay_rev) {
+            window.location.reload();
+            return;
+          }
+        }
+        canvasW = (wOverride > 0) ? wOverride : (data.unified_width || 1920);
+        canvasH = (hOverride > 0) ? hOverride : (data.unified_height || 1080);
+        fitCanvas();
+        notifyParent({ type: 'tc:unified:meta', width: canvasW, height: canvasH });
+
+        ttsScopedCSS.textContent = scopeCSS(data.tts_custom_css || data.custom_css || '', '#widgetTTS');
+        chatScopedCSS.textContent = scopeCSS(data.chat_custom_css || data.custom_css || '', '#widgetChat');
+        subtitlesScopedCSS.textContent = scopeCSS(data.subtitles_custom_css || '', '#widgetSubtitles');
+        let parsedSubStyle = {};
+        if (data.subtitles_style_json) {
+          try {
+            parsedSubStyle = JSON.parse(data.subtitles_style_json) || {};
+          } catch (_) {
+            parsedSubStyle = {};
+          }
+        }
+        subPartialMode = normalizePartialMode(partialOverride) ||
+          normalizePartialMode(data.subtitles_partial_mode) ||
+          normalizePartialMode(parsedSubStyle.subPartialMode) ||
+          'italic';
+        subOverflowMode = (parsedSubStyle.subOverflowMode === 'strict') ? 'strict' : 'overflow';
+        if (edgeFadeOverride !== null) {
+          subEdgeFade = edgeFadeOverride;
+        } else {
+          subEdgeFade = parsedSubStyle.subEdgeFade !== false;
+        }
+        if (typeof data.subtitles_max_lines === 'number') {
+          applySubMaxLines(data.subtitles_max_lines);
+        } else {
+          applySubMaxLines(subMaxLines);
+        }
+        if (subCard.classList.contains('visible') && rollingUtts.length > 0) {
+          if (subPartialMode === 'off' && rollingUtts[rollingUtts.length - 1].isPartial) {
+            rollingUtts.pop();
+          }
+          if (rollingUtts.length === 0) {
+            stopStalePartialTimer();
+            stopSubGarble();
+            stopSubScroll();
+            subCard.classList.remove('visible', 'partial', 'partial-blocks', 'partial-garbled');
+            subRows.classList.remove('fade-top', 'fade-bottom');
+            subRows.innerHTML = '';
+          } else {
+            renderRollingDOM(true);
+          }
+        }
+
+        let layout = JSON.parse(JSON.stringify(defaultLayout));
+        let parsedLayout = {};
+        if (data.unified_layout_json) {
+          try {
+            parsedLayout = JSON.parse(data.unified_layout_json) || {};
+            if (parsedLayout.tts) layout.tts = Object.assign(layout.tts, parsedLayout.tts);
+            if (parsedLayout.chat) layout.chat = Object.assign(layout.chat, parsedLayout.chat);
+            if (parsedLayout.subtitles) layout.subtitles = Object.assign(layout.subtitles, parsedLayout.subtitles);
+          } catch (_) {}
+        }
+
+        const showTTS = applySlot(slotTTS, widgetTTS, layout.tts, !!data.tts_enabled, 1);
+        const showChat = applySlot(slotChat, widgetChat, layout.chat, !!data.chat_enabled, 2);
+        const showSub = applySlot(slotSubtitles, widgetSubtitles, layout.subtitles, !!data.subtitles_enabled, 3);
+        chatGroupMessages = resolveChatGroupMessages(data.chat_group_messages);
+        applyChatWidgetLayout(data.chat_summary_position, data.chat_scroll_direction);
+        if (isPreview) {
+          renderPreviewDummyData(data);
+        } else {
+          if (showTTS) ensureTTSWS();
+          if (showChat) ensureChatStream();
+          if (showSub) ensureSubtitlesStream();
+        }
+
+        const pluginWidgets = Array.isArray(data.plugin_widgets) ? data.plugin_widgets : [];
+        const hostTheme = data.host_theme || {};
+        const seenPluginKeys = Object.create(null);
+
+        pluginWidgets.forEach(function(w, idx) {
+          if (!w || !w.key || !w.plugin_uuid || !w.widget_id) return;
+          seenPluginKeys[w.key] = true;
+          const defSlot = {
+            x: (typeof w.default_x === 'number') ? w.default_x : 0,
+            y: (typeof w.default_y === 'number') ? w.default_y : 0,
+            w: (typeof w.default_w === 'number' && w.default_w > 0) ? w.default_w : 30,
+            h: (typeof w.default_h === 'number' && w.default_h > 0) ? w.default_h : 20,
+            z: 4 + idx,
+            scale: 100,
+            visible: w.default_visible !== false
+          };
+          const slotCfg = parsedLayout[w.key] ? Object.assign({}, defSlot, parsedLayout[w.key]) : defSlot;
+          const baseSrc = buildPluginWidgetURL(w);
+
+          let entry = pluginSlots[w.key];
+          if (!entry) {
+            const slotEl = document.createElement('div');
+            slotEl.className = 'widget-slot hidden';
+            slotEl.dataset.pluginWidget = w.key;
+            const innerEl = document.createElement('div');
+            innerEl.className = 'widget-inner';
+            const iframe = document.createElement('iframe');
+            iframe.className = 'plugin-widget-frame';
+            iframe.setAttribute('allowtransparency', 'true');
+            iframe.setAttribute('frameborder', '0');
+            iframe.setAttribute('scrolling', 'no');
+            iframe.title = w.name || w.widget_id;
+            innerEl.appendChild(iframe);
+            slotEl.appendChild(innerEl);
+            canvasEl.appendChild(slotEl);
+            entry = { slotEl: slotEl, innerEl: innerEl, iframe: iframe, baseSrc: '', widget: w, hostTheme: hostTheme };
+            iframe.addEventListener('load', function() {
+              postStyleToPluginFrame(entry, entry.hostTheme);
+            });
+            pluginSlots[w.key] = entry;
+          }
+          entry.widget = w;
+          entry.hostTheme = hostTheme;
+          if (entry.baseSrc !== baseSrc) {
+            entry.baseSrc = baseSrc;
+            entry.iframe.src = baseSrc;
+          } else {
+            postStyleToPluginFrame(entry, hostTheme);
+          }
+          applySlot(entry.slotEl, entry.innerEl, slotCfg, slotCfg.visible !== false, 4 + idx);
+        });
+
+        Object.keys(pluginSlots).forEach(function(k) {
+          if (!seenPluginKeys[k]) {
+            const stale = pluginSlots[k];
+            if (stale && stale.slotEl && stale.slotEl.parentNode) {
+              stale.slotEl.parentNode.removeChild(stale.slotEl);
+            }
+            delete pluginSlots[k];
+          }
+        });
+
+        if (isPreview || !showChat) {
+          ensureUnifiedReloadStream();
+        } else {
+          // Live /overlay with active Chat SSE already receives reload & plugin_style events on /api/overlay/stream.
+          closeUnifiedReloadStream();
+        }
+      })
+      .catch(function() {
+        if (pageUnloading) return;
+        notifyParent({ type: 'tc:unified:status', status: 'offline' });
+        if (!metaRetryTimer) {
+          metaRetryTimer = setTimeout(loadAllMeta, 2500);
+        }
+      });
+  }
+
+  loadAllMeta();
+})();
+</script>
+</body>
+</html>

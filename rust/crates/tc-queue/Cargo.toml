@@ -1,0 +1,20 @@
+﻿[package]
+name = "tc-queue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex = { workspace = true }
+lru = { workspace = true }
+parking_lot = { workspace = true }
+sha2 = { workspace = true }
+tc-audio = { workspace = true }
+tc-chat = { workspace = true }
+tc-config = { workspace = true }
+tc-tts = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
