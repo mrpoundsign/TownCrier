@@ -345,6 +345,29 @@ func (b *TTSBackend) SynthesizeStream(text, voiceID string, speed float32, onChu
 	return eng.SynthesizeStream(text, voiceID, speed, onChunk)
 }
 
+func appendMultilingualKokoroVoices(voices []string, kokoroSpeakers int) []string {
+	if kokoroSpeakers < 53 {
+		return voices
+	}
+	seen := make(map[string]struct{}, len(voices)+len(tts.KokoroIntlVoiceCatalog))
+	out := make([]string, 0, len(voices)+len(tts.KokoroIntlVoiceCatalog))
+	for _, v := range voices {
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	for _, v := range tts.KokoroIntlVoiceCatalog {
+		if _, dup := seen[v.ID]; dup {
+			continue
+		}
+		seen[v.ID] = struct{}{}
+		out = append(out, v.ID)
+	}
+	return out
+}
+
 // Voices returns available voices across loaded TTS engines.
 func (b *TTSBackend) Voices() []string {
 	b.mu.Lock()
@@ -353,7 +376,7 @@ func (b *TTSBackend) Voices() []string {
 	if eng == nil {
 		return nil
 	}
-	return eng.Voices()
+	return appendMultilingualKokoroVoices(eng.Voices(), eng.FamilyNumSpeakers(tts.ModelKokoro))
 }
 
 // NumSpeakers returns total speaker count across loaded TTS engines.

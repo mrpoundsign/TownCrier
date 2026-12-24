@@ -157,7 +157,31 @@ func (m *MultiEngine) FamilyProvider(family string) string {
 	if eng, ok := m.engines[fam]; ok && eng != nil {
 		return eng.Provider()
 	}
+	if fam == ModelKokoro {
+		if eng, ok := m.engines[ModelKokoroIntl]; ok && eng != nil {
+			return eng.Provider()
+		}
+	}
 	return ""
+}
+
+// FamilyNumSpeakers returns the speaker count for a specific loaded model family.
+func (m *MultiEngine) FamilyNumSpeakers(family string) int {
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam == ModelKokoroIntl {
+		fam = ModelKokoro
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if eng, ok := m.engines[fam]; ok && eng != nil {
+		return eng.NumSpeakers()
+	}
+	if fam == ModelKokoro {
+		if eng, ok := m.engines[ModelKokoroIntl]; ok && eng != nil {
+			return eng.NumSpeakers()
+		}
+	}
+	return 0
 }
 
 // Provider returns a summary of active execution providers across loaded engines.
@@ -201,8 +225,16 @@ func (m *MultiEngine) resolveEngineAndVoice(voiceID string) (*SherpaEngine, stri
 		return eng, voiceID, nil
 	}
 
-	// If "kitten_mini" was requested and only "kitten_nano" is loaded (or vice versa), cross-route seamlessly
+	// If "kokoro_intl" / "kokoro" or "kitten_mini" / "kitten_nano" share a loaded sibling engine, cross-route seamlessly.
 	switch targetFam {
+	case ModelKokoroIntl:
+		if eng, ok := m.engines[ModelKokoro]; ok {
+			return eng, voiceID, nil
+		}
+	case ModelKokoro:
+		if eng, ok := m.engines[ModelKokoroIntl]; ok {
+			return eng, voiceID, nil
+		}
 	case ModelKittenMini:
 		if eng, ok := m.engines[ModelKittenNano]; ok {
 			return eng, strings.Replace(voiceID, "kitten_mini:", "kitten_nano:", 1), nil

@@ -1252,3 +1252,30 @@ func TestTranslateBackendPullModelOnRequiresSuccess(t *testing.T) {
 		t.Fatalf("expected pullModelOn to succeed when status=success is emitted, got %v", err)
 	}
 }
+
+func TestAppendMultilingualKokoroVoices(t *testing.T) {
+	base := []string{"af", "am_adam", "kokoro_intl:ef_dora"}
+
+	// Multilingual Kokoro (>= 53 speakers) appends missing kokoro_intl IDs without duplicates.
+	got54 := appendMultilingualKokoroVoices(base, 54)
+	if !slices.Contains(got54, "kokoro_intl:pm_alex") {
+		t.Fatalf("expected kokoro_intl:pm_alex to be appended for 54-speaker Kokoro")
+	}
+	if count := func() int {
+		n := 0
+		for _, v := range got54 {
+			if v == "kokoro_intl:ef_dora" {
+				n++
+			}
+		}
+		return n
+	}(); count != 1 {
+		t.Fatalf("expected kokoro_intl:ef_dora once without duplicates, got %d", count)
+	}
+
+	// Legacy v0.19 (11 speakers) leaves the voice list unchanged.
+	got11 := appendMultilingualKokoroVoices([]string{"af", "am_adam"}, 11)
+	if slices.Contains(got11, "kokoro_intl:pm_alex") {
+		t.Fatalf("did not expect kokoro_intl:pm_alex for 11-speaker Kokoro, got %v", got11)
+	}
+}
