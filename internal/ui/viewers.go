@@ -227,6 +227,17 @@ func (v *ViewersTabView) effectiveBaseSpeed(platform string) float32 {
 	return 1.0
 }
 
+func (v *ViewersTabView) effectiveBasePitch(platform string) float32 {
+	if v.session == nil || v.session.Config() == nil {
+		return 0
+	}
+	cfg := v.session.Config()
+	if strings.TrimSpace(platform) != "" {
+		return cfg.EffectiveChatPitch(strings.ToLower(strings.TrimSpace(platform)))
+	}
+	return config.ClampPitchSemitones(cfg.GlobalChatRules.DefaultPitch)
+}
+
 func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne.CanvasObject {
 	title := formatViewerAccountsTitle(vc)
 
@@ -279,6 +290,15 @@ func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne
 		speedStr := fmt.Sprintf("  •  Speed: %.2fx", mult)
 		if math.Abs(float64(effSpd-mult)) >= 0.005 {
 			speedStr = fmt.Sprintf("  •  Speed: %.2fx (%.2fx effective)", mult, effSpd)
+		}
+		if pitchOff := config.ClampPitchSemitones(vc.Pitch); pitchOff != 0 {
+			basePitch := v.effectiveBasePitch(plat)
+			effPitch := chat.ResolveEffectivePitch(basePitch, pitchOff)
+			if math.Abs(float64(effPitch-pitchOff)) >= 0.05 {
+				speedStr += fmt.Sprintf("  •  Pitch: %s (%s effective)", FormatPitchSemitones(pitchOff), FormatPitchSemitones(effPitch))
+			} else {
+				speedStr += "  •  Pitch: " + FormatPitchSemitones(pitchOff)
+			}
 		}
 		if vc.Ignored {
 			silencedTxt := canvas.NewText("Silenced  •  Saved voice: "+voiceName+speedStr, mutedMetaCol)
@@ -426,6 +446,7 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 		initVoice = tts.VoiceIDFromLabel(voiceLabels[0])
 	}
 	initSpeed := float32(1.0)
+	initPitch := float32(0)
 
 	ignoredCheck := widget.NewCheck("Ignore Chatter (silence completely)", nil)
 	allowedCheck := widget.NewCheck("Always Allow (bypass bot filter)", nil)
@@ -438,16 +459,18 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 		if existing.Speed > 0 {
 			initSpeed = existing.Speed
 		}
+		initPitch = config.ClampPitchSemitones(existing.Pitch)
 		ignoredCheck.SetChecked(existing.Ignored)
 		allowedCheck.SetChecked(existing.Allowed)
 	}
 
-	voiceField := NewVoiceSpeedField(
+	voiceField := NewVoiceSpeedPitchField(
 		v.window,
 		v.session,
-		"Select Chatter Voice & Speed",
+		"Select Chatter Voice, Speed & Pitch",
 		initVoice,
 		initSpeed,
+		initPitch,
 		nil,
 		v.setStatus,
 	)
@@ -456,6 +479,12 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 			return v.effectiveBaseSpeed(accounts[0].Platform)
 		}
 		return v.effectiveBaseSpeed(platformSelect.Selected)
+	})
+	voiceField.SetBasePitchProvider(func() float32 {
+		if len(accounts) > 0 {
+			return v.effectiveBasePitch(accounts[0].Platform)
+		}
+		return v.effectiveBasePitch(platformSelect.Selected)
 	})
 	formElements := []fyne.CanvasObject{
 		widget.NewLabelWithStyle("Linked Platform Accounts:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -467,7 +496,7 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 		nickEntry,
 	}
 	if v.ttsEnabled {
-		formElements = append(formElements, container.NewBorder(nil, nil, widget.NewLabel("Assigned Voice & Speed:"), nil, voiceField.Container))
+		formElements = append(formElements, container.NewBorder(nil, nil, widget.NewLabel("Assigned Voice, Speed & Pitch:"), nil, voiceField.Container))
 	}
 	formElements = append(formElements, ignoredCheck, allowedCheck)
 	form := container.NewVBox(formElements...)
@@ -499,6 +528,7 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 			Accounts: accounts,
 			Voice:    voiceField.VoiceID(),
 			Speed:    voiceField.Speed(),
+			Pitch:    voiceField.Pitch(),
 			Nickname: strings.TrimSpace(nickEntry.Text),
 			Ignored:  ignoredCheck.Checked,
 			Allowed:  allowedCheck.Checked,

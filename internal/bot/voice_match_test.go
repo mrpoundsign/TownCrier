@@ -420,6 +420,114 @@ func TestSpeakTTSExplicitVoiceModesAndBotOutputRouting(t *testing.T) {
 	require.Equal(t, spokenCall{text: "Bot mode", voiceID: "", speed: 0, outputID: ""}, waitCalls(9))
 }
 
+func TestSpeakTTSPitchModes(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.DefaultConfig()
+	cfg.GlobalChatRules.DefaultPitch = 2.0
+	cfg.VoiceDetection.ResponseVoiceID = "bm_lewis"
+	cfg.VoiceDetection.ResponseSpeed = 1.1
+	cfg.VoiceDetection.ResponsePitch = -3.5
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-bot",
+			Name:    "Bot Pitch",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s1", Kind: "speak_tts", Enabled: true, Text: "Bot pitched", VoiceMode: config.TTSVoiceModeBot},
+			},
+		},
+		{
+			ID:      "act-default",
+			Name:    "Default Pitch",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s2", Kind: "speak_tts", Enabled: true, Text: "Default pitched", VoiceMode: config.TTSVoiceModeDefault},
+			},
+		},
+		{
+			ID:      "act-custom-zero",
+			Name:    "Custom Zero Pitch",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s3", Kind: "speak_tts", Enabled: true, Text: "Custom zero", VoiceMode: config.TTSVoiceModeCustom, VoiceID: "af_bella", Speed: 1.0, Pitch: 0},
+			},
+		},
+		{
+			ID:      "act-custom-high",
+			Name:    "Custom High Pitch",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s4", Kind: "speak_tts", Enabled: true, Text: "Chipmunk alert", VoiceMode: config.TTSVoiceModeCustom, VoiceID: "af_bella", Speed: 1.0, Pitch: 7.5},
+			},
+		},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "c1", Name: "Bot", Enabled: true, Trigger: "!pbot", MatchMode: "exact", ActionID: "act-bot"},
+		{ID: "c2", Name: "Default", Enabled: true, Trigger: "!pdef", MatchMode: "exact", ActionID: "act-default"},
+		{ID: "c3", Name: "Custom Zero", Enabled: true, Trigger: "!pzero", MatchMode: "exact", ActionID: "act-custom-zero"},
+		{ID: "c4", Name: "Custom High", Enabled: true, Trigger: "!phigh", MatchMode: "exact", ActionID: "act-custom-high"},
+	}
+
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var reqs []SpeakTTSRequest
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SpeakTTSWithOptions: func(req SpeakTTSRequest) error {
+			mu.Lock()
+			reqs = append(reqs, req)
+			mu.Unlock()
+			return nil
+		},
+	})
+	eng.Start()
+	defer func() { _ = eng.Close() }()
+
+	waitReq := func(n int) SpeakTTSRequest {
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(reqs) == n
+		}, 2*time.Second, 20*time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		return reqs[n-1]
+	}
+
+	eng.OnEvent(&chat.Event{ID: "p1", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "u", Text: "!pbot"})
+	r1 := waitReq(1)
+	require.Equal(t, "bm_lewis", r1.VoiceID)
+	require.Equal(t, float32(-3.5), r1.Pitch)
+	require.True(t, r1.HasPitch)
+
+	eng.OnEvent(&chat.Event{ID: "p2", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "u", Text: "!pdef"})
+	r2 := waitReq(2)
+	require.Equal(t, "", r2.VoiceID)
+	require.Equal(t, float32(0), r2.Pitch)
+	require.False(t, r2.HasPitch)
+
+	eng.OnEvent(&chat.Event{ID: "p3", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "u", Text: "!pzero"})
+	r3 := waitReq(3)
+	require.Equal(t, "af_bella", r3.VoiceID)
+	require.Equal(t, float32(0), r3.Pitch)
+	require.True(t, r3.HasPitch, "custom mode 0 st must set HasPitch=true so it does not inherit non-zero GlobalChatRules.DefaultPitch")
+
+	eng.OnEvent(&chat.Event{ID: "p4", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "u", Text: "!phigh"})
+	r4 := waitReq(4)
+	require.Equal(t, "af_bella", r4.VoiceID)
+	require.Equal(t, float32(7.5), r4.Pitch)
+	require.True(t, r4.HasPitch)
+}
+
 func TestVoiceCommandPhraseChoiceGroupExpansion(t *testing.T) {
 	t.Run("contains matches either expansion", func(t *testing.T) {
 		vc := config.BotVoiceCommandDef{Phrase: "(activate, switch to) desktop", MatchMode: "contains"}

@@ -25,7 +25,30 @@ const (
 	MinWindowHeight     = 600
 	MaxWindowWidth      = 7680
 	MaxWindowHeight     = 4320
+
+	// MinPitchSemitones is the minimum supported TTS pitch offset (-1 octave).
+	MinPitchSemitones float32 = -12.0
+	// MaxPitchSemitones is the maximum supported TTS pitch offset (+1 octave).
+	MaxPitchSemitones float32 = 12.0
 )
+
+// ClampPitchSemitones clamps a TTS pitch shift in semitones to [-12.0, +12.0],
+// sanitizing NaN/Inf to 0 and snapping near-zero values (< 0.05 st) to 0.
+func ClampPitchSemitones(st float32) float32 {
+	if math.IsNaN(float64(st)) || math.IsInf(float64(st), 0) {
+		return 0
+	}
+	if st < MinPitchSemitones {
+		return MinPitchSemitones
+	}
+	if st > MaxPitchSemitones {
+		return MaxPitchSemitones
+	}
+	if st > -0.05 && st < 0.05 {
+		return 0
+	}
+	return st
+}
 
 // Config represents the application configuration hierarchy.
 type Config struct {
@@ -715,6 +738,7 @@ type VoiceDetectionConfig struct {
 	WakeSoundEnabled *bool   `json:"wake_sound_enabled,omitempty"`
 	ResponseVoiceID  string  `json:"response_voice_id,omitempty"`
 	ResponseSpeed    float32 `json:"response_speed,omitempty"`
+	ResponsePitch    float32 `json:"response_pitch,omitempty"`
 	ResponseOutputID string  `json:"response_output_id,omitempty"`
 }
 
@@ -768,6 +792,7 @@ func NormalizeVoiceDetectionConfig(vd *VoiceDetectionConfig) {
 	case vd.ResponseSpeed > 2.0:
 		vd.ResponseSpeed = 2.0
 	}
+	vd.ResponsePitch = ClampPitchSemitones(vd.ResponsePitch)
 }
 
 // SetVoiceDetectionEnabled explicitly sets the master Voice Detection enabled state.
@@ -1599,6 +1624,7 @@ type CustomVoiceBlend struct {
 	VoiceB  string  `json:"voice_b"`          // Base voice B canonical ID (weight = WeightB)
 	WeightB float32 `json:"weight_b"`         // Interpolation factor for VoiceB in [0.0, 1.0] (default 0.5)
 	Gender  string  `json:"gender,omitempty"` // "", "f", "m", or "n" (empty = infer from dominant base voice)
+	Pitch   float32 `json:"pitch,omitempty"`  // Optional baked-in pitch offset in semitones [-12, +12]
 }
 
 // NormalizeCustomVoiceBlends cleans, clamps, and deduplicates saved custom voice blends.
@@ -1686,6 +1712,7 @@ func NormalizeCustomVoiceBlends(blends []CustomVoiceBlend) []CustomVoiceBlend {
 			VoiceB:  voiceB,
 			WeightB: w,
 			Gender:  gender,
+			Pitch:   ClampPitchSemitones(raw.Pitch),
 		})
 	}
 	if len(out) == 0 {
@@ -1882,6 +1909,7 @@ type GlobalChatRules struct {
 	AvoidReservedChatterVoices        bool     `json:"avoid_reserved_chatter_voices,omitempty"`
 	DefaultVoice                      string   `json:"default_voice"`
 	DefaultSpeed                      float32  `json:"default_speed"`
+	DefaultPitch                      float32  `json:"default_pitch,omitempty"`
 }
 
 const (
@@ -2021,6 +2049,7 @@ type PlatformOverrides struct {
 	SmartGenderVoices             bool    `json:"smart_gender_voices,omitempty"`
 	DefaultVoice                  string  `json:"default_voice"`
 	DefaultSpeed                  float32 `json:"default_speed"`
+	DefaultPitch                  float32 `json:"default_pitch,omitempty"`
 }
 
 type ReadRules struct {
@@ -2039,6 +2068,7 @@ type NotificationEventConfig struct {
 	Enabled   bool    `json:"enabled"`
 	Template  string  `json:"template"`
 	Voice     string  `json:"voice"`
+	Pitch     float32 `json:"pitch,omitempty"`
 	SoundFile string  `json:"sound_file"`
 	Threshold float64 `json:"threshold"`
 }
@@ -2066,6 +2096,7 @@ type ViewerConfig struct {
 	Accounts []ViewerAccount `json:"accounts,omitempty"`
 	Voice    string          `json:"voice"`
 	Speed    float32         `json:"speed"`
+	Pitch    float32         `json:"pitch,omitempty"`
 	Nickname string          `json:"nickname"`
 	Ignored  bool            `json:"ignored"`
 	Allowed  bool            `json:"allowed"`
@@ -2786,6 +2817,22 @@ func (c *Config) EffectiveChatRules(platform string) (speakNames, speakEmotes, d
 	return speakNames, speakEmotes, deduplicateEmotes, maxDuplicateWords, speakPlatformName, voice, speed
 }
 
+// EffectiveChatPitch returns the effective base TTS pitch offset in semitones [-12, +12] for a platform,
+// inheriting GlobalChatRules.DefaultPitch unless the platform specifies a custom voice override.
+func (c *Config) EffectiveChatPitch(platform string) float32 {
+	if c == nil {
+		return 0
+	}
+	pitch := ClampPitchSemitones(c.GlobalChatRules.DefaultPitch)
+	if p, ok := c.Platforms[platform]; ok {
+		ov := p.Overrides
+		if NormalizeVoiceOverrideMode(ov.VoiceOverrideMode) == OverrideModeCustom || ov.OverrideRules {
+			pitch = ClampPitchSemitones(ov.DefaultPitch)
+		}
+	}
+	return pitch
+}
+
 // EffectiveNaturalizeNames reports whether automatic username naturalization is enabled for a platform,
 // taking per-setting platform overrides into account.
 func (c *Config) EffectiveNaturalizeNames(platform string) bool {
@@ -3503,13 +3550,24 @@ func migrate(cfg *Config) error {
 				if p.Overrides.PlayAlertOnIgnoredMentionMode == "" {
 					p.Overrides.PlayAlertOnIgnoredMentionMode = BoolToOverrideMode(p.Overrides.PlayAlertOnIgnoredMention)
 				}
-				if p.Overrides.VoiceOverrideMode == "" && (strings.TrimSpace(p.Overrides.DefaultVoice) != "" || (p.Overrides.DefaultSpeed > 0 && p.Overrides.DefaultSpeed != 1.0)) {
+				if p.Overrides.VoiceOverrideMode == "" && (strings.TrimSpace(p.Overrides.DefaultVoice) != "" || (p.Overrides.DefaultSpeed > 0 && p.Overrides.DefaultSpeed != 1.0) || ClampPitchSemitones(p.Overrides.DefaultPitch) != 0) {
 					p.Overrides.VoiceOverrideMode = OverrideModeCustom
 				}
 				p.Overrides.OverrideRules = false
 			}
+			p.Overrides.DefaultPitch = ClampPitchSemitones(p.Overrides.DefaultPitch)
+			for nk, nv := range p.Notifications {
+				nv.Pitch = ClampPitchSemitones(nv.Pitch)
+				p.Notifications[nk] = nv
+			}
 			cfg.Platforms[platKey] = p
 		}
+	}
+
+	cfg.GlobalChatRules.DefaultPitch = ClampPitchSemitones(cfg.GlobalChatRules.DefaultPitch)
+	for vk, vv := range cfg.Viewers {
+		vv.Pitch = ClampPitchSemitones(vv.Pitch)
+		cfg.Viewers[vk] = vv
 	}
 
 	if cfg.GlobalChatRules.MaxDuplicateWords == 0 {

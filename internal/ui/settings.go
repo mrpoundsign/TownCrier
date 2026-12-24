@@ -1264,7 +1264,7 @@ func (v *SettingsView) RefreshVoices() {
 			if defSpeed <= 0 {
 				defSpeed = 1.0
 			}
-			v.globalVoiceField.SetVoiceAndSpeed(defVoice, defSpeed)
+			v.globalVoiceField.SetVoiceSpeedPitch(defVoice, defSpeed, cfg.GlobalChatRules.DefaultPitch)
 		}
 		if v.rulesPermittedVoicesLabel != nil {
 			v.rulesPermittedVoicesLabel.SetText(FormatPermittedVoicesSummary(cfg.TTS.EffectiveEnabledModels(), cfg.GlobalChatRules.DisabledChatterVoices))
@@ -1497,7 +1497,7 @@ func (v *SettingsView) SyncFromConfig() {
 	v.syncSpatialAudioControlsFromConfig()
 	v.refreshExtraOutputs()
 	if v.globalVoiceField != nil {
-		v.globalVoiceField.SetVoiceAndSpeed(v.cfg.GlobalChatRules.DefaultVoice, v.cfg.GlobalChatRules.DefaultSpeed)
+		v.globalVoiceField.SetVoiceSpeedPitch(v.cfg.GlobalChatRules.DefaultVoice, v.cfg.GlobalChatRules.DefaultSpeed, v.cfg.GlobalChatRules.DefaultPitch)
 	}
 	if v.rulesNamesCheck != nil {
 		v.rulesNamesCheck.SetChecked(v.cfg.GlobalChatRules.SpeakNames)
@@ -4624,16 +4624,18 @@ func (v *SettingsView) buildGlobalVoiceCard() *SectionCard {
 		sp = 1.0
 	}
 
-	v.globalVoiceField = NewVoiceSpeedField(
+	v.globalVoiceField = NewVoiceSpeedPitchField(
 		v.window,
 		v.session,
-		"Edit Global Default Voice & Speed",
+		"Edit Global Default Voice, Speed & Pitch",
 		selectedVoice,
 		sp,
-		func(voiceID string, speed float32) {
+		cfg.GlobalChatRules.DefaultPitch,
+		func(voiceID string, speed, pitch float32) {
 			v.updateConfig(func(c *config.Config) {
 				c.GlobalChatRules.DefaultVoice = voiceID
 				c.GlobalChatRules.DefaultSpeed = speed
+				c.GlobalChatRules.DefaultPitch = config.ClampPitchSemitones(pitch)
 			})
 			v.refreshPlatformOverrides()
 		},
@@ -4643,11 +4645,12 @@ func (v *SettingsView) buildGlobalVoiceCard() *SectionCard {
 	v.globalVoiceField.EditBtn.Importance = widget.MediumImportance
 	var previewVoiceBtn *widget.Button
 	previewVoiceBtn = widget.NewButtonWithIcon("Preview", theme.MediaPlayIcon(), func() {
-		SynthesizeAndPlayPreview(
+		SynthesizeAndPlayPreviewWithPitch(
 			v.session,
 			"Welcome to TownCrier! Your voice and audio output are working cleanly.",
 			v.globalVoiceField.VoiceID(),
 			v.globalVoiceField.Speed(),
+			v.globalVoiceField.Pitch(),
 			previewVoiceBtn,
 			v.setStatus,
 		)
@@ -4663,7 +4666,7 @@ func (v *SettingsView) buildGlobalVoiceCard() *SectionCard {
 	)
 	cardContent := NewFormRow(136, "Active Narrator:", voiceActionRow)
 
-	return NewSectionCard("Global Default Voice", "Fallback narrator voice and speed for chatters without overrides", cardContent)
+	return NewSectionCard("Global Default Voice", "Fallback narrator voice, speed, and pitch for chatters without overrides", cardContent)
 }
 
 func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {

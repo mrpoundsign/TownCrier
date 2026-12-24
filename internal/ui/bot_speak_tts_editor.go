@@ -45,7 +45,9 @@ type botSpeakTTSEditor struct {
 	outIDToLabel        map[string]string
 	selectedVoiceID     string
 	selectedSpeed       float32
+	selectedPitch       float32
 	origSpeed           float32
+	origPitch           float32
 	origAudioOutputID   string
 	defaultToBotVoice     bool
 	preserveLegacyUnset   bool
@@ -75,7 +77,9 @@ func newBotSpeakTTSEditor(
 		onStatus:            onStatus,
 		selectedVoiceID:     strings.TrimSpace(cur.VoiceID),
 		selectedSpeed:       cur.Speed,
+		selectedPitch:       config.ClampPitchSemitones(cur.Pitch),
 		origSpeed:           cur.Speed,
+		origPitch:           config.ClampPitchSemitones(cur.Pitch),
 		origAudioOutputID:   strings.TrimSpace(cur.AudioOutputID),
 		defaultToBotVoice:   defaultToBotVoice,
 		preserveLegacyUnset: config.NormalizeTTSVoiceMode(cur.VoiceMode) == "" && strings.TrimSpace(cur.VoiceID) == "",
@@ -123,16 +127,18 @@ func (e *botSpeakTTSEditor) initWidgets(cur config.BotSubActionDef, defaultToBot
 		if initSpeed <= 0 {
 			initSpeed = e.fallbackGlobalDefaultSpeed()
 		}
-		ShowVoiceSpeedDialogOnOutput(
+		ShowVoiceSpeedPitchDialogOnOutput(
 			e.win,
 			e.session,
 			e.resolvedPreviewOutputID(),
 			"Select Sub-Action Voice",
 			initVoice,
 			initSpeed,
-			func(newVoiceID string, newSpeed float32) {
+			e.selectedPitch,
+			func(newVoiceID string, newSpeed, newPitch float32) {
 				e.selectedVoiceID = newVoiceID
 				e.selectedSpeed = newSpeed
+				e.selectedPitch = config.ClampPitchSemitones(newPitch)
 				e.refreshVoiceDetails()
 			},
 			e.onStatus,
@@ -209,12 +215,13 @@ func (e *botSpeakTTSEditor) initWidgets(cur config.BotSubActionDef, defaultToBot
 		if sampleText == "" {
 			sampleText = "This is a TownCrier voice test."
 		}
-		voiceID, speed := e.resolvedPreviewVoiceAndSpeed()
-		SynthesizeAndPlayPreviewOnOutput(
+		voiceID, speed, pitch := e.resolvedPreviewVoiceSpeedPitch()
+		SynthesizeAndPlayPreviewWithPitchOnOutput(
 			e.session,
 			sampleText,
 			voiceID,
 			speed,
+			pitch,
 			e.resolvedPreviewOutputID(),
 			e.testBtn,
 			e.onStatus,
@@ -255,6 +262,10 @@ func (e *botSpeakTTSEditor) fallbackGlobalDefaultSpeed() float32 {
 	return 1.0
 }
 
+func (e *botSpeakTTSEditor) fallbackGlobalDefaultPitch() float32 {
+	return config.ClampPitchSemitones(e.fullCfg.GlobalChatRules.DefaultPitch)
+}
+
 func (e *botSpeakTTSEditor) resolvedPreviewOutputID() string {
 	if e.outputSelect == nil {
 		return ""
@@ -267,20 +278,35 @@ func (e *botSpeakTTSEditor) resolvedPreviewOutputID() string {
 }
 
 func (e *botSpeakTTSEditor) resolvedPreviewVoiceAndSpeed() (string, float32) {
+	v, sp, _ := e.resolvedPreviewVoiceSpeedPitch()
+	return v, sp
+}
+
+func (e *botSpeakTTSEditor) resolvedPreviewVoiceSpeedPitch() (string, float32, float32) {
 	switch e.currentMode() {
 	case config.TTSVoiceModeBot:
 		respVoice := strings.TrimSpace(e.fullCfg.VoiceDetection.ResponseVoiceID)
 		respSpeed := e.fullCfg.VoiceDetection.ResponseSpeed
-		if e.preserveLegacyUnset && !e.userTouchedVoice && e.origSpeed > 0 {
-			respSpeed = e.origSpeed
+		respPitch := config.ClampPitchSemitones(e.fullCfg.VoiceDetection.ResponsePitch)
+		if e.preserveLegacyUnset && !e.userTouchedVoice {
+			if e.origSpeed > 0 {
+				respSpeed = e.origSpeed
+			}
+			if e.origPitch != 0 {
+				respPitch = e.origPitch
+			}
 		}
+		hasRespOverride := respVoice != "" || e.fullCfg.VoiceDetection.ResponseSpeed > 0 || config.ClampPitchSemitones(e.fullCfg.VoiceDetection.ResponsePitch) != 0
 		if respVoice == "" {
 			respVoice = e.fallbackGlobalDefaultVoice()
 		}
 		if respSpeed <= 0 {
 			respSpeed = e.fallbackGlobalDefaultSpeed()
 		}
-		return respVoice, respSpeed
+		if !hasRespOverride && respPitch == 0 {
+			respPitch = e.fallbackGlobalDefaultPitch()
+		}
+		return respVoice, respSpeed, respPitch
 	case config.TTSVoiceModeCustom:
 		v := strings.TrimSpace(e.selectedVoiceID)
 		if v == "" {
@@ -290,15 +316,19 @@ func (e *botSpeakTTSEditor) resolvedPreviewVoiceAndSpeed() (string, float32) {
 		if sp <= 0 {
 			sp = e.fallbackGlobalDefaultSpeed()
 		}
-		return v, sp
+		return v, sp, config.ClampPitchSemitones(e.selectedPitch)
 	case "":
 		sp := e.origSpeed
 		if sp <= 0 {
 			sp = e.fallbackGlobalDefaultSpeed()
 		}
-		return e.fallbackGlobalDefaultVoice(), sp
+		p := e.origPitch
+		if p == 0 {
+			p = e.fallbackGlobalDefaultPitch()
+		}
+		return e.fallbackGlobalDefaultVoice(), sp, p
 	default:
-		return e.fallbackGlobalDefaultVoice(), e.fallbackGlobalDefaultSpeed()
+		return e.fallbackGlobalDefaultVoice(), e.fallbackGlobalDefaultSpeed(), e.fallbackGlobalDefaultPitch()
 	}
 }
 
@@ -309,15 +339,27 @@ func (e *botSpeakTTSEditor) refreshVoiceDetails() {
 	switch e.currentMode() {
 	case config.TTSVoiceModeBot:
 		respVoice := strings.TrimSpace(e.fullCfg.VoiceDetection.ResponseVoiceID)
-		if respVoice != "" {
-			respSpeed := e.fullCfg.VoiceDetection.ResponseSpeed
-			if e.preserveLegacyUnset && !e.userTouchedVoice && e.origSpeed > 0 {
-				respSpeed = e.origSpeed
+		respSpeed := e.fullCfg.VoiceDetection.ResponseSpeed
+		respPitch := config.ClampPitchSemitones(e.fullCfg.VoiceDetection.ResponsePitch)
+		hasLegacyOverride := e.preserveLegacyUnset && !e.userTouchedVoice && (e.origSpeed > 0 || e.origPitch != 0)
+		hasRespOverride := respVoice != "" || respSpeed > 0 || respPitch != 0 || hasLegacyOverride
+		if hasRespOverride {
+			if e.preserveLegacyUnset && !e.userTouchedVoice {
+				if e.origSpeed > 0 {
+					respSpeed = e.origSpeed
+				}
+				if e.origPitch != 0 {
+					respPitch = e.origPitch
+				}
+			}
+			effVoice := respVoice
+			if effVoice == "" {
+				effVoice = e.fallbackGlobalDefaultVoice()
 			}
 			if respSpeed <= 0 {
 				respSpeed = e.fallbackGlobalDefaultSpeed()
 			}
-			e.voiceSummaryLbl.SetText("Uses: " + FormatVoiceSpeedSummary(respVoice, respSpeed))
+			e.voiceSummaryLbl.SetText("Uses: " + FormatVoiceSpeedPitchSummary(effVoice, respSpeed, respPitch))
 		} else {
 			defVoice := e.fallbackGlobalDefaultVoice()
 			e.voiceSummaryLbl.SetText(fmt.Sprintf("Uses: Global Default (%s) — configure Bot / Response Voice in Commands & Voice", cleanVoiceDisplayName(tts.VoiceDisplayName(defVoice))))
@@ -329,7 +371,8 @@ func (e *botSpeakTTSEditor) refreshVoiceDetails() {
 	case config.TTSVoiceModeDefault:
 		defVoice := e.fallbackGlobalDefaultVoice()
 		defSpeed := e.fallbackGlobalDefaultSpeed()
-		e.voiceSummaryLbl.SetText("Uses: " + FormatVoiceSpeedSummary(defVoice, defSpeed))
+		defPitch := e.fallbackGlobalDefaultPitch()
+		e.voiceSummaryLbl.SetText("Uses: " + FormatVoiceSpeedPitchSummary(defVoice, defSpeed, defPitch))
 		e.voiceSummaryLbl.Refresh()
 		e.voiceDetailBox.Objects = []fyne.CanvasObject{
 			container.NewThemeOverride(e.voiceSummaryLbl, sharedMutedTextTheme),
@@ -343,7 +386,7 @@ func (e *botSpeakTTSEditor) refreshVoiceDetails() {
 		if sp <= 0 {
 			sp = e.fallbackGlobalDefaultSpeed()
 		}
-		e.voiceSummaryLbl.SetText(FormatVoiceSpeedSummary(v, sp))
+		e.voiceSummaryLbl.SetText(FormatVoiceSpeedPitchSummary(v, sp, e.selectedPitch))
 		e.voiceSummaryLbl.Refresh()
 		e.voiceDetailBox.Objects = []fyne.CanvasObject{
 			container.NewBorder(nil, nil, nil, e.chooseVoiceBtn, e.voiceSummaryLbl),
@@ -354,7 +397,11 @@ func (e *botSpeakTTSEditor) refreshVoiceDetails() {
 		if defSpeed <= 0 {
 			defSpeed = e.fallbackGlobalDefaultSpeed()
 		}
-		e.voiceSummaryLbl.SetText("Uses Bot / Response Voice on voice commands, else " + FormatVoiceSpeedSummary(defVoice, defSpeed))
+		defPitch := e.origPitch
+		if defPitch == 0 {
+			defPitch = e.fallbackGlobalDefaultPitch()
+		}
+		e.voiceSummaryLbl.SetText("Uses Bot / Response Voice on voice commands, else " + FormatVoiceSpeedPitchSummary(defVoice, defSpeed, defPitch))
 		e.voiceSummaryLbl.Refresh()
 		e.voiceDetailBox.Objects = []fyne.CanvasObject{
 			container.NewThemeOverride(e.voiceSummaryLbl, sharedMutedTextTheme),
@@ -374,6 +421,7 @@ func (e *botSpeakTTSEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.VoiceMode = ""
 		dst.VoiceID = ""
 		dst.Speed = e.origSpeed
+		dst.Pitch = e.origPitch
 		if e.userTouchedOutput && e.outputSelect != nil {
 			dst.AudioOutputID = e.outLabelToID[e.outputSelect.Selected]
 		} else {
@@ -388,9 +436,11 @@ func (e *botSpeakTTSEditor) ApplyTo(dst *config.BotSubActionDef) {
 	if mode == config.TTSVoiceModeCustom {
 		dst.VoiceID = strings.TrimSpace(e.selectedVoiceID)
 		dst.Speed = e.selectedSpeed
+		dst.Pitch = config.ClampPitchSemitones(e.selectedPitch)
 	} else {
 		dst.VoiceID = ""
 		dst.Speed = 0
+		dst.Pitch = 0
 	}
 }
 

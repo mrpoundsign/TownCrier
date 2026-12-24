@@ -511,6 +511,18 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					OutputID: outputID,
 				})
 			},
+			SpeakTTSWithOptions: func(req bot.SpeakTTSRequest) error {
+				return s.SpeakCustom(ws.SpeakRequest{
+					Text:     req.Text,
+					VoiceID:  req.VoiceID,
+					Speed:    req.Speed,
+					Pitch:    req.Pitch,
+					HasPitch: req.HasPitch,
+					Priority: req.Priority,
+					Username: req.Username,
+					OutputID: req.OutputID,
+				})
+			},
 			PlaySound: s.PlaySoundFile,
 			PlaySoundWithOptions: func(ctx context.Context, outputID, presetID, path string, volume float32) error {
 				_, err := s.PlaySoundWithOptions(ctx, outputID, presetID, path, volume, false)
@@ -3798,6 +3810,9 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 				if notif.Voice != "" && event.VoiceOverride == "" {
 					event.VoiceOverride = notif.Voice
 				}
+				if notif.Pitch != 0 && event.PitchOverride == 0 {
+					event.PitchOverride = notif.Pitch
+				}
 			}
 		}
 
@@ -4040,11 +4055,12 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		Text:     sanitizedText,
 		VoiceID:  resolved.VoiceID,
 		Speed:    resolved.Speed,
+		Pitch:    resolved.Pitch,
 		Priority: priority,
 		Spatial:  spatialPos,
 	}
 
-	log.Printf("[Session] Enqueued speech item: %q (voice=%s, speed=%.2f, priority=%d)", sanitizedText, item.VoiceID, item.Speed, priority)
+	log.Printf("[Session] Enqueued speech item: %q (voice=%s, speed=%.2f, pitch=%+.1fst, priority=%d)", sanitizedText, item.VoiceID, item.Speed, item.Pitch, priority)
 	if err := s.queue.Enqueue(item); err != nil {
 		return err
 	}

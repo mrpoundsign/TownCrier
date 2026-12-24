@@ -11,11 +11,12 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
-// ResolvedSpeech contains the fully resolved voice, speed, spatial seat, and formatted text ready for TTS.
+// ResolvedSpeech contains the fully resolved voice, speed, pitch, spatial seat, and formatted text ready for TTS.
 type ResolvedSpeech struct {
 	Text        string
 	VoiceID     string
 	Speed       float32
+	Pitch       float32
 	SpeakEmotes bool
 	Coalesced   bool
 	SpatialSeat *AudienceSeat
@@ -320,6 +321,12 @@ func ResolveEffectiveSpeed(baseSpeed, viewerMultiplier float32) float32 {
 	return speed
 }
 
+// ResolveEffectivePitch computes the final TTS pitch offset in semitones by adding a per-user
+// pitch offset to the effective default/platform base pitch, clamped to [-12.0, +12.0].
+func ResolveEffectivePitch(basePitch, viewerOffset float32) float32 {
+	return config.ClampPitchSemitones(config.ClampPitchSemitones(basePitch) + config.ClampPitchSemitones(viewerOffset))
+}
+
 // ResolveWithOptions resolves voice, speed, and formatted speech text for an event.
 // When commitState is true, the router immediately updates its consecutive-speaker tracking state.
 // When commitState is false, the caller is responsible for calling RecordSpoken once the event is actually enqueued for speech.
@@ -337,17 +344,20 @@ func (r *Router) ResolveWithOptions(event *Event, cfg *config.Config, commitStat
 
 	// 1. Determine effective rules (Per-Setting Platform Overrides vs Global Rules)
 	speakNames, speakEmotes, _, _, speakPlatformName, effectiveDefaultVoice, effectiveDefaultSpeed := cfg.EffectiveChatRules(event.Platform)
+	effectiveDefaultPitch := cfg.EffectiveChatPitch(event.Platform)
 	coalesceSec := cfg.EffectiveCoalesceSeconds(event.Platform)
 	pCfg := cfg.Platforms[event.Platform]
 
 	// 2. Lookup Viewer Overrides (case-insensitive)
 	var viewerVoice string
 	var viewerSpeed float32
+	var viewerPitch float32
 
 	if len(cfg.Viewers) > 0 {
 		if v, ok := config.LookupViewer(cfg.Viewers, event.Platform, event.UserID, event.UserName); ok {
 			viewerVoice = v.Voice
 			viewerSpeed = v.Speed
+			viewerPitch = v.Pitch
 		}
 	}
 
@@ -387,8 +397,12 @@ func (r *Router) ResolveWithOptions(event *Event, cfg *config.Config, commitStat
 		voiceID = "af_bella"
 	}
 
-	// 4. Resolve Speed (Platform/Global Base Speed * Per-Viewer Multiplier)
+	// 4. Resolve Speed (Platform/Global Base Speed * Per-Viewer Multiplier) & Pitch
 	speed := ResolveEffectiveSpeed(effectiveDefaultSpeed, viewerSpeed)
+	pitch := ResolveEffectivePitch(effectiveDefaultPitch, viewerPitch)
+	if event.Kind != EventKindMessage && config.ClampPitchSemitones(event.PitchOverride) != 0 {
+		pitch = config.ClampPitchSemitones(event.PitchOverride)
+	}
 
 	// 5. Determine Spoken Display Name (strip leading '@' so TTS never speaks "at")
 	spokenName := resolveSpokenName(event, cfg)
@@ -434,6 +448,7 @@ func (r *Router) ResolveWithOptions(event *Event, cfg *config.Config, commitStat
 		Text:        strings.TrimSpace(text),
 		VoiceID:     voiceID,
 		Speed:       speed,
+		Pitch:       pitch,
 		SpeakEmotes: speakEmotes,
 		Coalesced:   coalesced,
 		SpatialSeat: spatialSeat,

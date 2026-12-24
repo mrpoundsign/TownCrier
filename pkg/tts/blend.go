@@ -158,6 +158,7 @@ func MakePreviewBlend(b config.CustomVoiceBlend) (config.CustomVoiceBlend, error
 		VoiceB:  voiceB,
 		WeightB: w,
 		Gender:  strings.ToLower(strings.TrimSpace(b.Gender)),
+		Pitch:   config.ClampPitchSemitones(b.Pitch),
 	}, nil
 }
 
@@ -244,6 +245,15 @@ func CustomVoiceBlendByID(voiceIDOrLabel string) (config.CustomVoiceBlend, bool)
 	customBlendsMu.RUnlock()
 
 	return AutoVoiceBlendByID(voiceIDOrLabel)
+}
+
+// CustomBlendPitch returns the baked-in pitch offset in semitones for a registered custom voice blend,
+// or 0 for standard voices and unpitched blends.
+func CustomBlendPitch(voiceIDOrLabel string) float32 {
+	if b, ok := CustomVoiceBlendByID(voiceIDOrLabel); ok {
+		return config.ClampPitchSemitones(b.Pitch)
+	}
+	return 0
 }
 
 // CustomVoiceOptionsForFamily returns VoiceOptions for registered blends belonging to the given family.

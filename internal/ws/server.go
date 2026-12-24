@@ -32,6 +32,8 @@ type SpeakRequest struct {
 	Text     string
 	VoiceID  string
 	Speed    float32
+	Pitch    float32
+	HasPitch bool
 	Priority int
 	Username string
 	OutputID string
