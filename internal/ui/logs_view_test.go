@@ -1848,6 +1848,12 @@ func TestLogsViewScaledRowWidgets(t *testing.T) {
 			pillTextSizes = append(pillTextSizes, x.TextSize)
 		case *hoverStatusPillWidget:
 			collectPillTextSizes(x.pill)
+		case *StatusPill:
+			if r := test.WidgetRenderer(x); r != nil {
+				for _, child := range r.Objects() {
+					collectPillTextSizes(child)
+				}
+			}
 		case *fyne.Container:
 			for _, child := range x.Objects {
 				collectPillTextSizes(child)

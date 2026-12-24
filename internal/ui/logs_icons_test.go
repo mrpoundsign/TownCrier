@@ -397,8 +397,9 @@ func TestLogsViewInPlaceTTSStatusUpdateMaintainsColumnPosition(t *testing.T) {
 		t.Fatalf("expected initial TTS column positioned and sized > 0, got pos=%v size=%v", origPos, origSize)
 	}
 
-	// Simulate LiveUpdateOutcome changing Spoken/Outcome and triggering renderEntries without window resize.
+	// Simulate LiveUpdateOutcome changing PassedFilters/Spoken/Outcome and triggering renderEntries without window resize.
 	v.bus.RunUI(func() {
+		v.entries[0].PassedFilters = true
 		v.entries[0].Spoken = true
 		v.entries[0].Outcome = "spoken"
 	})
@@ -406,8 +407,11 @@ func TestLogsViewInPlaceTTSStatusUpdateMaintainsColumnPosition(t *testing.T) {
 	v.renderEntries()
 
 	updatedObj := cached.rowCols.Objects[4]
-	if updatedObj == origObj {
-		t.Fatalf("expected Objects[4] to be replaced on TTS outcome update")
+	if updatedObj != origObj {
+		t.Fatalf("expected pooled muted TTS column Objects[4] to be reused in place on Filtered->Spoken update")
+	}
+	if cached.ttsMutedText == nil || cached.ttsMutedText.Text != "Spoken" {
+		t.Fatalf("expected pooled TTS muted text updated to 'Spoken', got %v", cached.ttsMutedText)
 	}
 	if cached.ttsStatusCell != updatedObj {
 		t.Fatalf("expected cached.ttsStatusCell to match Objects[4]")

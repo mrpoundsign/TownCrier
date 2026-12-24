@@ -179,16 +179,19 @@ func (c *PluginImageCache) downloadAndDecode(rawURL string) (image.Image, int, e
 }
 
 // downscalePluginImage scales src down proportionally using bilinear filtering whenever either
-// dimension exceeds maxDim so large WebP/PNG remote thumbnails do not pin megabytes of uncompressed
-// pixel buffers in memory.
+// dimension exceeds maxDim and normalizes the result to *image.RGBA so Fyne's GL uploader takes
+// the zero-copy TexImage2D fast path.
 func downscalePluginImage(src image.Image, maxDim int) image.Image {
 	if src == nil || maxDim <= 0 {
 		return src
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 || (w <= maxDim && h <= maxDim) {
+	if w <= 0 || h <= 0 {
 		return src
+	}
+	if w <= maxDim && h <= maxDim {
+		return imageToRGBA(src)
 	}
 	var dstW, dstH int
 	if w >= h {
@@ -198,7 +201,7 @@ func downscalePluginImage(src image.Image, maxDim int) image.Image {
 		dstH = maxDim
 		dstW = max(1, w*maxDim/h)
 	}
-	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, b, xdraw.Over, nil)
 	return dst
 }

@@ -170,8 +170,7 @@ func (r *settingsSidebarRow) CreateRenderer() fyne.WidgetRenderer {
 
 	var icon *canvas.Image
 	if r.item != nil && r.item.Icon != nil {
-		icon = canvas.NewImageFromResource(r.item.Icon)
-		icon.FillMode = canvas.ImageFillContain
+		icon = &canvas.Image{FillMode: canvas.ImageFillContain}
 		icon.SetMinSize(fyne.NewSize(16, 16))
 	}
 
@@ -194,11 +193,13 @@ func (r *settingsSidebarRow) CreateRenderer() fyne.WidgetRenderer {
 }
 
 type settingsSidebarRowRenderer struct {
-	row    *settingsSidebarRow
-	bg     *canvas.Rectangle
-	accent *canvas.Rectangle
-	icon   *canvas.Image
-	label  *canvas.Text
+	row       *settingsSidebarRow
+	bg        *canvas.Rectangle
+	accent    *canvas.Rectangle
+	icon      *canvas.Image
+	iconRes   fyne.Resource
+	iconScale float32
+	label     *canvas.Text
 }
 
 func (rend *settingsSidebarRowRenderer) sync() {
@@ -225,8 +226,13 @@ func (rend *settingsSidebarRowRenderer) sync() {
 	}
 	if r.item != nil {
 		rend.label.Text = r.item.Text
-		if rend.icon != nil && r.item.Icon != nil && rend.icon.Resource != r.item.Icon {
-			rend.icon.Resource = r.item.Icon
+		if rend.icon != nil && r.item.Icon != nil {
+			sc := canvasScaleForObject(r)
+			if rend.iconRes != r.item.Icon || rend.iconScale != sc {
+				rend.iconRes = r.item.Icon
+				rend.iconScale = sc
+				bindCachedSVGImage(rend.icon, r.item.Icon, fyne.NewSize(16, 16), r)
+			}
 		}
 	}
 }

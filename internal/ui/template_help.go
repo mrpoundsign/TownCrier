@@ -151,10 +151,10 @@ func newTemplateHelpMarker(win fyne.Window, eventKey, title string, vars []Templ
 		target:   target,
 		minSize:  fyne.NewSize(20, 20),
 	}
-	m.iconImg = canvas.NewImageFromResource(resHelpQuestion)
-	m.iconImg.FillMode = canvas.ImageFillContain
+	m.iconImg = &canvas.Image{FillMode: canvas.ImageFillContain}
 	m.iconImg.SetMinSize(m.minSize)
 	m.ExtendBaseWidget(m)
+	bindCachedSVGImage(m.iconImg, resHelpQuestion, m.minSize, m)
 	return m
 }
 

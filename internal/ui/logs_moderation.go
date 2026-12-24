@@ -1005,9 +1005,9 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 
 	// Identity Header
 	platRes, _ := entryPlatformIconAndTip(e)
-	platImg := canvas.NewImageFromResource(platRes)
-	platImg.FillMode = canvas.ImageFillContain
+	platImg := &canvas.Image{FillMode: canvas.ImageFillContain}
 	platImg.SetMinSize(fyne.NewSize(24, 24))
+	bindCachedSVGImage(platImg, platRes, fyne.NewSize(24, 24), platImg)
 
 	nameTxt := canvas.NewText(displayName, colorChromeWhite)
 	nameTxt.TextStyle = fyne.TextStyle{Bold: true}

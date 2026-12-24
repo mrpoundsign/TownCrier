@@ -50,21 +50,47 @@ type logRowSlot struct {
 	entry eventlog.Entry
 	root  fyne.CanvasObject
 
-	rowBg         *canvas.Rectangle
-	divider       *canvas.Rectangle
-	rowCols       *fyne.Container
-	rowLayout     *logTableLayout
-	timeCell      fyne.CanvasObject
-	timeLbl       *hoverCellLabel
-	svcIcon       *hoverIconWidget
-	svcIconBox    *fyne.Container
-	userLbl       *hoverCellLabel
-	plainMsgLbl   *wrappedCellLabel
+	rowBg     *canvas.Rectangle
+	divider   *canvas.Rectangle
+	rowCols   *fyne.Container
+	rowLayout *logTableLayout
+
+	timeCell *fyne.Container
+	timePad  *paddingLayout
+	timeLbl  *hoverCellLabel
+
+	emptySvcCell *fyne.Container
+	svcBox       *fyne.Container
+	svcPad       *paddingLayout
+	svcRow       *fyne.Container
+	svcIcon      *hoverIconWidget
+	svcTagBg     *canvas.Rectangle
+	svcTagText   *canvas.Text
+	svcTagPad    *paddingLayout
+	svcTagPill   *hoverStatusPillWidget
+	svcLastMode  string
+
+	emptyUserCell   *fyne.Container
+	userLbl         *hoverCellLabel
+	userBadgeLayout *userBadgeCellLayout
+	roleIconPool    [maxPooledRoleIcons]*hoverIconWidget
+	roleIconBox     *fyne.Container
+	userAvatar      *avatarIconWidget
+	userComposite   *fyne.Container
+	avatarBindGen   uint64
+
+	plainMsgLbl *wrappedCellLabel
+	emoteCell   *emoteMessageCell
+
 	ttsMutedText  *canvas.Text
 	ttsMutedPill  *hoverStatusPillWidget
+	ttsMutedPad   *paddingLayout
 	ttsMutedBox   *fyne.Container
+	ttsBadgeObj   *StatusPill
+	ttsBadgePill  *hoverStatusPillWidget
+	ttsBadgePad   *paddingLayout
+	ttsBadgeBox   *fyne.Container
 	ttsStatusCell *fyne.Container
-	emoteCell     *emoteMessageCell
 
 	grouped          bool
 	boundID          string
@@ -162,20 +188,60 @@ func newEmptyLogRowSlot(v *LogsView) *logRowSlot {
 	padS := chatPaddingScale(s)
 	icS := chatIconScale(s)
 	iconSz := fyne.NewSize(20*icS, 20*icS)
+	roleSz := fyne.NewSize(16*icS, 16*icS)
 
 	timeLbl := v.newTimeCellLabel("", "")
-	timeCell := newPaddingBox(4*padS, 4*padS, 0, 0, timeLbl)
+	timePad := &paddingLayout{padLeft: 4 * padS, padTop: 4 * padS}
+	timeCell := container.New(timePad, timeLbl)
 
+	emptySvcCell := container.NewStack()
+	emptySvcCell.Hide()
 	svcIcon := v.newHoverIcon(resPlatformTwitch, iconSz, "", nil)
-	svcIconBox := container.NewVBox(NewGap(1, 4*s), container.NewCenter(svcIcon))
+	svcTagLabel, svcTagBgCol, svcTagFgCol := platformTagStyle("twitch")
+	svcTagBg := canvas.NewRectangle(svcTagBgCol)
+	svcTagBg.CornerRadius = 4 * padS
+	svcTagText := canvas.NewText(svcTagLabel, svcTagFgCol)
+	svcTagText.TextStyle = fyne.TextStyle{Bold: true}
+	svcTagText.TextSize = 10.5 * s
+	svcTagPad := &paddingLayout{padLeft: 6 * padS, padTop: 2 * padS, padRight: 6 * padS, padBottom: 2 * padS}
+	svcTagPillInner := container.NewCenter(container.NewStack(svcTagBg, container.New(svcTagPad, svcTagText)))
+	svcTagPill := v.newHoverPillContainer(svcTagPillInner, "", nil)
+	svcTagPill.Hide()
+	svcRow := container.NewHBox(svcIcon, svcTagPill)
+	svcPad := &paddingLayout{padTop: 4 * s}
+	svcBox := container.New(svcPad, container.NewCenter(svcRow))
 
+	emptyUserCell := container.NewStack()
+	emptyUserCell.Hide()
 	userLbl := v.newClickableWrappedUserLabel("", "", fyne.TextStyle{Bold: true}, nil)
+	var roleIconPool [maxPooledRoleIcons]*hoverIconWidget
+	roleObjs := make([]fyne.CanvasObject, maxPooledRoleIcons)
+	for i := range maxPooledRoleIcons {
+		ic := v.newHoverIcon(resRoleSubscriber, roleSz, "", nil)
+		ic.Hide()
+		roleIconPool[i] = ic
+		roleObjs[i] = ic
+	}
+	roleIconBox := container.NewHBox(roleObjs...)
+	roleIconBox.Hide()
+	userAvatar := newAvatarIconWidget(nil, iconSz, "", v.showTooltipForObject)
+	userAvatar.Hide()
+	userBadgeLayout := &userBadgeCellLayout{scale: s, avatarObj: userAvatar}
+	userComposite := container.New(userBadgeLayout, userLbl, roleIconBox, userAvatar)
+
 	plainMsg := v.newWrappedCellLabel("", "", fyne.TextStyle{})
 
 	ttsMutedText := canvas.NewText("", color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF})
 	ttsMutedText.TextSize = 12.5 * s
 	ttsMutedPill := v.newHoverPillContainer(newPaddingBox(6*padS, 2*padS, 6*padS, 2*padS, container.NewCenter(ttsMutedText)), "", nil)
-	ttsMutedBox := container.NewVBox(newPaddingBox(0, 3*padS, 0, 0, container.NewCenter(ttsMutedPill)))
+	ttsMutedPad := &paddingLayout{padTop: 3 * padS}
+	ttsMutedBox := container.NewVBox(container.New(ttsMutedPad, container.NewCenter(ttsMutedPill)))
+
+	ttsBadgeObj := NewScaledStatusPill("", badgeSky, s)
+	ttsBadgePill := v.newHoverPillContainer(ttsBadgeObj, "", nil)
+	ttsBadgePad := &paddingLayout{padTop: 3 * padS}
+	ttsBadgeBox := container.NewVBox(container.New(ttsBadgePad, container.NewCenter(ttsBadgePill)))
+	ttsBadgeBox.Hide()
 
 	rowLayout := &logTableLayout{
 		getWidth: v.currentTableWidth,
@@ -184,7 +250,7 @@ func newEmptyLogRowSlot(v *LogsView) *logRowSlot {
 	}
 	rowCols := container.New(rowLayout,
 		timeCell,
-		svcIconBox,
+		svcBox,
 		userLbl,
 		plainMsg,
 		ttsMutedBox,
@@ -199,23 +265,42 @@ func newEmptyLogRowSlot(v *LogsView) *logRowSlot {
 	)
 
 	return &logRowSlot{
-		view:          v,
-		root:          root,
-		rowBg:         rowBg,
-		divider:       divider,
-		rowCols:       rowCols,
-		rowLayout:     rowLayout,
-		timeCell:      timeCell,
-		timeLbl:       timeLbl,
-		svcIcon:       svcIcon,
-		svcIconBox:    svcIconBox,
-		userLbl:       userLbl,
-		plainMsgLbl:   plainMsg,
-		ttsMutedText:  ttsMutedText,
-		ttsMutedPill:  ttsMutedPill,
-		ttsMutedBox:   ttsMutedBox,
-		ttsStatusCell: ttsMutedBox,
-		boundScale:    s,
+		view:            v,
+		root:            root,
+		rowBg:           rowBg,
+		divider:         divider,
+		rowCols:         rowCols,
+		rowLayout:       rowLayout,
+		timeCell:        timeCell,
+		timePad:         timePad,
+		timeLbl:         timeLbl,
+		emptySvcCell:    emptySvcCell,
+		svcBox:          svcBox,
+		svcPad:          svcPad,
+		svcRow:          svcRow,
+		svcIcon:         svcIcon,
+		svcTagBg:        svcTagBg,
+		svcTagText:      svcTagText,
+		svcTagPad:       svcTagPad,
+		svcTagPill:      svcTagPill,
+		emptyUserCell:   emptyUserCell,
+		userLbl:         userLbl,
+		userBadgeLayout: userBadgeLayout,
+		roleIconPool:    roleIconPool,
+		roleIconBox:     roleIconBox,
+		userAvatar:      userAvatar,
+		userComposite:   userComposite,
+		plainMsgLbl:     plainMsg,
+		ttsMutedText:    ttsMutedText,
+		ttsMutedPill:    ttsMutedPill,
+		ttsMutedPad:     ttsMutedPad,
+		ttsMutedBox:     ttsMutedBox,
+		ttsBadgeObj:     ttsBadgeObj,
+		ttsBadgePill:    ttsBadgePill,
+		ttsBadgePad:     ttsBadgePad,
+		ttsBadgeBox:     ttsBadgeBox,
+		ttsStatusCell:   ttsMutedBox,
+		boundScale:      s,
 	}
 }
 
@@ -275,7 +360,12 @@ func (w *logListItemWidget) Recycle() {
 	}
 	if w.row != nil {
 		w.row.setEmotesOnScreen(false)
+		w.row.emoteCell = nil
+		w.row.avatarBindGen++
 		w.row.boundID = ""
+		if w.row.rowCols != nil && len(w.row.rowCols.Objects) > 3 && w.row.plainMsgLbl != nil {
+			w.row.rowCols.Objects[3] = w.row.plainMsgLbl
+		}
 		if w.row.userLbl != nil {
 			w.row.userLbl.hovered = false
 			w.row.userLbl.TextStyle = w.row.userLbl.baseStyle
@@ -363,9 +453,11 @@ func (r *logRowSlot) Bind(item logDisplayItem, st ws.ChatTTSOverlayStyle, s floa
 			r.entry.Speed != e.Speed {
 			r.entry = e
 			r.boundActiveSpeak = activeSpeak
-			ttsCell := v.ttsStatusIcons(e)
+			ttsCell := r.bindOrBuildTTSCell(e, s, st, activeSpeak)
 			if !st.ShowStatusIcon {
 				ttsCell.Hide()
+			} else if !ttsCell.Visible() {
+				ttsCell.Show()
 			}
 			r.ttsStatusCell = ttsCell
 			r.rowCols.Objects[4] = ttsCell
@@ -393,6 +485,10 @@ func (r *logRowSlot) Bind(item logDisplayItem, st ws.ChatTTSOverlayStyle, s floa
 	timeTip := fmt.Sprintf("Time: %s Local (%s UTC)",
 		e.CreatedAt.Local().Format("2006-01-02 15:04:05"),
 		e.CreatedAt.UTC().Format("2006-01-02 15:04:05"))
+	if r.timePad != nil && r.boundScale != s {
+		r.timePad.padLeft = 4 * padS
+		r.timePad.padTop = 4 * padS
+	}
 	r.timeLbl.tooltip = timeTip
 	r.timeLbl.textSize = 13 * s
 	r.timeLbl.innerPad = 4 * padS
@@ -407,10 +503,11 @@ func (r *logRowSlot) Bind(item logDisplayItem, st ws.ChatTTSOverlayStyle, s floa
 		r.rowCols.Objects[4],
 	}
 
-	// [1] Service column & [2] User column (reuse pre-allocated widgets on common icon/plain-user path)
+	// [1] Service column & [2] User column (pooled across all badge modes, roles, events & avatars)
 	if grouped {
-		r.rowCols.Objects[1] = container.NewStack()
-		r.rowCols.Objects[2] = container.NewStack()
+		r.avatarBindGen++
+		r.rowCols.Objects[1] = r.emptySvcCell
+		r.rowCols.Objects[2] = r.emptyUserCell
 	} else {
 		r.rowCols.Objects[1] = r.bindOrBuildServiceCell(e, s, iconSz, st)
 		r.rowCols.Objects[2] = r.bindOrBuildUserCell(e, s, iconSz, st)
@@ -464,129 +561,298 @@ func (r *logRowSlot) Bind(item logDisplayItem, st ws.ChatTTSOverlayStyle, s floa
 }
 
 func (r *logRowSlot) bindOrBuildServiceCell(e eventlog.Entry, s float32, iconSz fyne.Size, st ws.ChatTTSOverlayStyle) fyne.CanvasObject {
+	if r.svcBox == nil || r.svcIcon == nil || r.svcTagPill == nil || r.svcTagBg == nil || r.svcTagText == nil || r.svcTagPad == nil || r.svcPad == nil {
+		return r.view.buildServiceCell(e, s, iconSz, st)
+	}
 	svcMode := strings.ToLower(strings.TrimSpace(st.PlatformBadgeMode))
-	if (svcMode == "" || svcMode == "icon") && r.svcIcon != nil && r.svcIconBox != nil && r.boundScale == s {
-		platRes, platTip := entryPlatformIconAndTip(e)
+	if svcMode == "" {
+		svcMode = "icon"
+	}
+	padS := chatPaddingScale(s)
+	scaleChanged := r.boundScale != s
+	modeChanged := r.svcLastMode != svcMode
+	r.svcLastMode = svcMode
+
+	if scaleChanged {
+		r.svcPad.padTop = 4 * s
+		r.svcTagBg.CornerRadius = 4 * padS
+		r.svcTagText.TextSize = 10.5 * s
+		r.svcTagPad.padLeft = 6 * padS
+		r.svcTagPad.padTop = 2 * padS
+		r.svcTagPad.padRight = 6 * padS
+		r.svcTagPad.padBottom = 2 * padS
+	}
+
+	if svcMode == "off" {
+		if r.svcBox.Visible() {
+			r.svcBox.Hide()
+		}
+		return r.svcBox
+	}
+
+	platRes, platTip := entryPlatformIconAndTip(e)
+	showIcon := svcMode == "icon" || svcMode == "both"
+	showTag := svcMode == "tag" || svcMode == "both"
+
+	if showIcon {
 		r.svcIcon.tooltip = platTip
+		sizeChanged := r.svcIcon.minSize != iconSz
 		r.svcIcon.minSize = iconSz
-		if r.svcIcon.res != platRes {
+		if r.svcIcon.res != platRes || sizeChanged || scaleChanged {
 			r.svcIcon.res = platRes
 			r.svcIcon.Refresh()
 		}
-		if !r.svcIconBox.Visible() {
-			r.svcIconBox.Show()
+		if !r.svcIcon.Visible() {
+			r.svcIcon.Show()
 		}
-		return r.svcIconBox
+	} else if r.svcIcon.Visible() {
+		r.svcIcon.Hide()
 	}
-	return r.view.buildServiceCell(e, s, iconSz, st)
+
+	if showTag {
+		label, bgCol, fgCol := platformTagStyle(e.Platform)
+		r.svcTagPill.tooltip = platTip
+		tagDirty := scaleChanged || r.svcTagText.Text != label || r.svcTagText.Color != fgCol || r.svcTagBg.FillColor != bgCol
+		if tagDirty {
+			r.svcTagBg.FillColor = bgCol
+			r.svcTagText.Text = label
+			r.svcTagText.Color = fgCol
+			r.svcTagBg.Refresh()
+			r.svcTagText.Refresh()
+			r.svcTagPill.Refresh()
+		}
+		if !r.svcTagPill.Visible() {
+			r.svcTagPill.Show()
+		}
+	} else if r.svcTagPill.Visible() {
+		r.svcTagPill.Hide()
+	}
+
+	if !r.svcBox.Visible() {
+		r.svcBox.Show()
+	}
+	if modeChanged || scaleChanged {
+		r.svcRow.Refresh()
+		r.svcBox.Refresh()
+	}
+	return r.svcBox
 }
 
 func (r *logRowSlot) bindOrBuildUserCell(e eventlog.Entry, s float32, iconSz fyne.Size, st ws.ChatTTSOverlayStyle) fyne.CanvasObject {
+	r.avatarBindGen++
 	isEmptySTTUser := (strings.EqualFold(e.Kind, "stt") || e.Outcome == eventlog.OutcomeSTT) &&
 		strings.TrimSpace(e.DisplayName) == "" && strings.TrimSpace(e.UserName) == ""
 	if isEmptySTTUser {
-		return container.NewStack()
+		return r.emptyUserCell
 	}
-	// Fast zero-allocation reuse path for plain viewers without role badges, stream-event icons, or avatars.
-	kindLower := strings.ToLower(strings.TrimSpace(e.Kind))
-	hasEventIcon := e.IsPaidOrEvent || (kindLower != "" && kindLower != "message" && kindLower != "chat" && kindLower != "moderation" && kindLower != "stt")
-	if r.userLbl != nil && !st.ShowUserAvatars && len(e.Roles) == 0 && !hasEventIcon {
-		displayName := e.DisplayName
-		if displayName == "" {
-			displayName = e.UserName
+	if r.userLbl == nil {
+		return r.view.buildUserCell(e, s, iconSz, st)
+	}
+
+	displayName := e.DisplayName
+	if displayName == "" {
+		displayName = e.UserName
+	}
+	if displayName == "" {
+		displayName = "—"
+	}
+	uName := e.UserName
+	if uName == "" {
+		uName = e.DisplayName
+	}
+	userTip := formatLogUserTooltip(e, displayName)
+	var onUserTap func()
+	if uName != "" && e.Kind != "moderation" && e.Kind != "stt" {
+		userTip += " • Click for recent chat, profile & moderation"
+		entryCopy := e
+		v := r.view
+		onUserTap = func() {
+			v.showUserModerationModal(entryCopy)
 		}
-		if displayName == "" {
-			displayName = "—"
-		}
-		uName := e.UserName
-		if uName == "" {
-			uName = e.DisplayName
-		}
-		userTip := formatLogUserTooltip(e, displayName)
-		var onUserTap func()
-		if uName != "" && e.Kind != "moderation" && e.Kind != "stt" {
-			userTip += " • Click for recent chat, profile & moderation"
-			entryCopy := e
-			v := r.view
-			onUserTap = func() {
-				v.showUserModerationModal(entryCopy)
+	}
+
+	r.userLbl.hovered = false
+	r.userLbl.TextStyle = r.userLbl.baseStyle
+	r.userLbl.tooltip = userTip
+	r.userLbl.onTap = onUserTap
+	r.userLbl.textSize = chatBaseTextSize() * s
+	r.userLbl.innerPad = chatBaseInnerPadding() * chatPaddingScale(s)
+	r.userLbl.textColor = resolveLogUserColor(e, st)
+	r.userLbl.Text = displayName
+	r.userLbl.Refresh()
+
+	// Populate pooled role/event icons with zero heap allocations.
+	var specs [maxPooledRoleIcons]roleIconSpec
+	nIcons := collectRoleIconSpecs(e, &specs)
+	if nIcons > 0 && r.roleIconBox != nil {
+		icS := chatIconScale(s)
+		roleSz := fyne.NewSize(16*icS, 16*icS)
+		for i := range nIcons {
+			ic := r.roleIconPool[i]
+			ic.tooltip = specs[i].tip
+			szChanged := ic.minSize != roleSz
+			ic.minSize = roleSz
+			if ic.res != specs[i].res || szChanged || r.boundScale != s {
+				ic.res = specs[i].res
+				ic.Refresh()
+			}
+			if !ic.Visible() {
+				ic.Show()
 			}
 		}
-		r.userLbl.hovered = false
-		r.userLbl.TextStyle = r.userLbl.baseStyle
-		r.userLbl.tooltip = userTip
-		r.userLbl.onTap = onUserTap
-		r.userLbl.textSize = chatBaseTextSize() * s
-		r.userLbl.innerPad = chatBaseInnerPadding() * chatPaddingScale(s)
-		r.userLbl.textColor = resolveLogUserColor(e, st)
-		r.userLbl.Text = displayName
-		r.userLbl.Refresh()
-		return r.userLbl
+		for i := nIcons; i < maxPooledRoleIcons; i++ {
+			if r.roleIconPool[i].Visible() {
+				r.roleIconPool[i].Hide()
+			}
+		}
+		if !r.roleIconBox.Visible() {
+			r.roleIconBox.Show()
+		}
+		r.roleIconBox.Refresh()
+	} else if r.roleIconBox != nil && r.roleIconBox.Visible() {
+		r.roleIconBox.Hide()
 	}
-	return r.view.buildUserCell(e, s, iconSz, st)
+
+	// Populate pooled circular avatar widget (guarded against stale async loads by avatarBindGen).
+	if st.ShowUserAvatars && r.userAvatar != nil {
+		avKey := strings.ToLower(strings.TrimSpace(e.Platform)) + ":" + strings.ToLower(strings.TrimSpace(uName))
+		if uName == "" {
+			avKey = strings.ToLower(strings.TrimSpace(e.Platform)) + ":" + strings.ToLower(strings.TrimSpace(displayName))
+		}
+		var resolveFn func(context.Context) string
+		if strings.TrimSpace(e.AvatarURL) == "" && r.view.session != nil && uName != "" &&
+			(strings.EqualFold(e.Platform, "twitch") || strings.EqualFold(e.Platform, "kick")) {
+			sess := r.view.session
+			plat := e.Platform
+			ch := e.Channel
+			usr := uName
+			resolveFn = func(ctx context.Context) string {
+				return sess.ResolveUserAvatarURL(ctx, plat, ch, usr)
+			}
+		}
+		bindGen := r.avatarBindGen
+		r.userAvatar.SetTooltip(userTip)
+		r.userAvatar.SetMinSize(iconSz)
+		loaded := r.view.effectiveAvatarCache().LoadWithBus(r.view.bus, avKey, e.AvatarURL, resolveFn, displayName, e.Platform, func(res fyne.Resource) {
+			if r.avatarBindGen != bindGen {
+				return
+			}
+			r.userAvatar.SetResource(res)
+		})
+		r.userAvatar.res = loaded
+		r.userAvatar.Refresh()
+		if !r.userAvatar.Visible() {
+			r.userAvatar.Show()
+		}
+	} else if r.userAvatar != nil && r.userAvatar.Visible() {
+		r.userAvatar.Hide()
+	}
+
+	if (nIcons > 0 || st.ShowUserAvatars) && r.userComposite != nil {
+		if r.userBadgeLayout != nil {
+			r.userBadgeLayout.scale = s
+			r.userBadgeLayout.cachedNaturalW = 0
+		}
+		r.userComposite.Refresh()
+		return r.userComposite
+	}
+	return r.userLbl
 }
 
 func (r *logRowSlot) bindOrBuildTTSCell(e eventlog.Entry, s float32, _ ws.ChatTTSOverlayStyle, activeSpeak bool) *fyne.Container {
 	v := r.view
-	// Fast zero-allocation path for resting muted statuses ("Spoken", "Filtered", "STT") at unchanged scale.
-	if r.ttsMutedBox != nil && r.ttsMutedText != nil && r.ttsMutedPill != nil && r.boundScale == s && !activeSpeak {
-		mutedSpoken := color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF}
-		mutedFiltered := color.NRGBA{R: 0xD4, G: 0xA3, B: 0x59, A: 0xFF}
-		var label string
-		var col color.NRGBA
-		var tip string
-		var onTap func()
+	padS := chatPaddingScale(s)
+	mutedSpoken := color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF}
+	mutedFiltered := color.NRGBA{R: 0xD4, G: 0xA3, B: 0x59, A: 0xFF}
 
-		switch {
-		case (e.Kind == "stt" || e.Outcome == eventlog.OutcomeSTT) && !strings.Contains(e.OutcomeDetail, "Fired:"):
+	var (
+		usePill bool
+		label   string
+		tone    badgeTone
+		col     color.NRGBA
+		tip     string
+		onTap   func()
+	)
+
+	switch {
+	case e.Kind == "stt" || e.Outcome == eventlog.OutcomeSTT:
+		tip = "Microphone Speech-to-Text"
+		if e.OutcomeDetail != "" {
+			tip += "  •  " + e.OutcomeDetail
+		}
+		if strings.Contains(e.OutcomeDetail, "Fired:") {
+			usePill = true
+			label = "Voice Cmd"
+			tone = badgeSky
+		} else {
 			label = "STT"
 			col = mutedSpoken
-			tip = "Microphone Speech-to-Text"
-			if e.OutcomeDetail != "" {
-				tip += "  •  " + e.OutcomeDetail
-			}
-		case e.Kind == "stt" || e.Outcome == eventlog.OutcomeSTT ||
-			e.Outcome == eventlog.OutcomeQueued ||
-			e.Outcome == eventlog.OutcomeDroppedPanic ||
-			e.Outcome == eventlog.OutcomeDroppedModeration:
-			return v.ttsStatusIcons(e)
-		default:
-			_, filterTip := filterStatusIconAndTip(e)
-			_, spokenTip := spokenStatusIconAndTip(e)
-			_, voiceTip := voiceStatusIconAndTip(e)
-			tip = filterTip + "  •  " + spokenTip + "  •  " + voiceTip
-			if e.UserName != "" && e.Kind != "moderation" {
-				plat := e.Platform
-				uName := e.UserName
-				tip += " (Click to assign voice)"
-				onTap = func() {
-					v.showAssignVoiceDialog(plat, uName)
-				}
-			}
-			switch e.Outcome {
-			case eventlog.OutcomeDroppedStale,
-				eventlog.OutcomeSkipped,
-				eventlog.OutcomeErrorTTS,
-				eventlog.OutcomeTTSDisabled,
-				eventlog.OutcomeDroppedBot,
-				eventlog.OutcomeDroppedBotCommand,
-				eventlog.OutcomeDroppedReadRules,
-				eventlog.OutcomeDroppedDisabled,
-				eventlog.OutcomeDroppedThreshold,
-				eventlog.OutcomeDroppedSanitized:
-				label = "Filtered"
-				col = mutedFiltered
-			default:
-				if !e.PassedFilters {
-					label = "Filtered"
-					col = mutedFiltered
-				} else {
-					label = "Spoken"
-					col = mutedSpoken
-				}
+		}
+	default:
+		_, filterTip := filterStatusIconAndTip(e)
+		_, spokenTip := spokenStatusIconAndTip(e)
+		_, voiceTip := voiceStatusIconAndTip(e)
+		tip = filterTip + "  •  " + spokenTip + "  •  " + voiceTip
+		if e.UserName != "" && e.Kind != "moderation" {
+			plat := e.Platform
+			uName := e.UserName
+			tip += " (Click to assign voice)"
+			onTap = func() {
+				v.showAssignVoiceDialog(plat, uName)
 			}
 		}
+		switch {
+		case activeSpeak:
+			usePill = true
+			label = "Speaking"
+			tone = badgeEmerald
+		case e.Outcome == eventlog.OutcomeQueued:
+			usePill = true
+			label = "Queued"
+			tone = badgeSky
+		case e.Outcome == eventlog.OutcomeDroppedPanic || e.Outcome == eventlog.OutcomeDroppedModeration:
+			usePill = true
+			label = "Muted"
+			tone = badgeRose
+		case e.Outcome == eventlog.OutcomeDroppedStale ||
+			e.Outcome == eventlog.OutcomeSkipped ||
+			e.Outcome == eventlog.OutcomeErrorTTS ||
+			e.Outcome == eventlog.OutcomeTTSDisabled ||
+			e.Outcome == eventlog.OutcomeDroppedBot ||
+			e.Outcome == eventlog.OutcomeDroppedBotCommand ||
+			e.Outcome == eventlog.OutcomeDroppedReadRules ||
+			e.Outcome == eventlog.OutcomeDroppedDisabled ||
+			e.Outcome == eventlog.OutcomeDroppedThreshold ||
+			e.Outcome == eventlog.OutcomeDroppedSanitized:
+			label = "Filtered"
+			col = mutedFiltered
+		case !e.PassedFilters:
+			label = "Filtered"
+			col = mutedFiltered
+		default:
+			label = "Spoken"
+			col = mutedSpoken
+		}
+	}
 
+	if usePill && r.ttsBadgeBox != nil && r.ttsBadgeObj != nil && r.ttsBadgePill != nil {
+		if r.ttsBadgePad != nil && r.boundScale != s {
+			r.ttsBadgePad.padTop = 3 * padS
+		}
+		r.ttsBadgePill.tooltip = tip
+		r.ttsBadgePill.onTap = onTap
+		scaleChanged := r.ttsBadgeObj.scale != s
+		r.ttsBadgeObj.scale = s
+		r.ttsBadgeObj.SetState(label, tone)
+		if scaleChanged {
+			r.ttsBadgeObj.Refresh()
+		}
+		return r.ttsBadgeBox
+	}
+	if r.ttsMutedBox != nil && r.ttsMutedText != nil && r.ttsMutedPill != nil {
+		if r.ttsMutedPad != nil && r.boundScale != s {
+			r.ttsMutedPad.padTop = 3 * padS
+		}
 		r.ttsMutedPill.tooltip = tip
 		r.ttsMutedPill.onTap = onTap
 		if r.ttsMutedText.Text != label || r.ttsMutedText.Color != col || r.ttsMutedText.TextSize != 12.5*s {
@@ -781,6 +1047,8 @@ func (v *LogsView) initListWidget() {
 			}
 		},
 	)
+	vl.Overscan = 2
+	vl.MaxPoolSize = 16
 	vl.OnRecycle = func(obj fyne.CanvasObject) {
 		if itemWidget, ok := obj.(*logListItemWidget); ok {
 			itemWidget.Recycle()

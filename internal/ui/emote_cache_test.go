@@ -640,3 +640,41 @@ func TestEmoteMessageCellCheermoteBitCountAndAnimation(t *testing.T) {
 		t.Fatalf("expected 0 visible animated emotes after SetOnScreen(false), got %d", cnt)
 	}
 }
+
+func TestEmoteCacheStaticLRUEviction(t *testing.T) {
+	cache := NewEmoteCache(t.TempDir(), nil)
+	defer cache.Close()
+	cache.maxStaticItems = 3
+
+	putStatic := func(u string) {
+		cache.Put(u, resPlatformTwitch)
+	}
+
+	u1 := "https://static-cdn.jtvnw.net/emoticons/v2/1/default/dark/1.0"
+	u2 := "https://static-cdn.jtvnw.net/emoticons/v2/2/default/dark/1.0"
+	u3 := "https://static-cdn.jtvnw.net/emoticons/v2/3/default/dark/1.0"
+	u4 := "https://static-cdn.jtvnw.net/emoticons/v2/4/default/dark/1.0"
+
+	putStatic(u1)
+	putStatic(u2)
+	putStatic(u3)
+	// Touch u1 so u2 becomes LRU.
+	cache.mu.Lock()
+	cache.accessSeq++
+	cache.lastUsed[emoteCacheStem(u1)] = cache.accessSeq
+	cache.mu.Unlock()
+
+	putStatic(u4)
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.staticCount != 3 || len(cache.mem) != 3 {
+		t.Fatalf("expected static cache capped at 3 entries, got staticCount=%d len(mem)=%d", cache.staticCount, len(cache.mem))
+	}
+	if _, ok := cache.mem[emoteCacheStem(u2)]; ok {
+		t.Fatal("expected LRU static emote u2 to be evicted")
+	}
+	if _, ok := cache.mem[emoteCacheStem(u1)]; !ok {
+		t.Fatal("expected MRU static emote u1 to remain cached")
+	}
+}

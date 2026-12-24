@@ -649,6 +649,14 @@ func (v *LogsView) setTabActiveUI(active bool) {
 			v.renderEntriesUI()
 			return
 		}
+		if v.listWidget != nil {
+			v.listWidget.RefreshData()
+		}
+	}
+	if !active && wasActive && v.listWidget != nil {
+		v.updateVisibleEmotes()
+		v.listWidget.RecycleAll()
+		return
 	}
 	if wasActive != active {
 		v.updateVisibleEmotes()
@@ -1882,13 +1890,15 @@ func (v *LogsView) PushInMemoryEntry(entry eventlog.Entry) {
 			v.renderCount++
 			entry.ID = fmt.Sprintf("inmem-%d-%d", entry.CreatedAt.UnixNano(), v.renderCount)
 		}
-		v.entries = append([]eventlog.Entry{entry}, v.entries...)
-		if len(v.entries) > maxLiveTailRows {
-			for _, dropped := range v.entries[maxLiveTailRows:] {
-				delete(v.heightCache, dropped.ID)
-			}
-			v.entries = v.entries[:maxLiveTailRows]
+		if len(v.entries) < maxLiveTailRows {
+			v.entries = append(v.entries, eventlog.Entry{})
+		} else {
+			dropped := v.entries[len(v.entries)-1]
+			delete(v.heightCache, dropped.ID)
+			delete(v.showOriginalByID, dropped.ID)
 		}
+		copy(v.entries[1:], v.entries[:len(v.entries)-1])
+		v.entries[0] = entry
 		v.totalCount++
 		v.summary.AddEntry(entry)
 		if !v.scrolledFromTop {

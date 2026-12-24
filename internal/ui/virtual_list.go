@@ -41,6 +41,7 @@ type VirtualList struct {
 	BottomPad         float32
 	RowGap            float32
 	Overscan          int
+	MaxPoolSize       int
 
 	scroller    *container.Scroll
 	content     *fyne.Container
@@ -348,6 +349,19 @@ func (vl *VirtualList) RefreshData() {
 	}
 }
 
+func (vl *VirtualList) releaseToPool(item fyne.CanvasObject) {
+	if item == nil {
+		return
+	}
+	if vl.OnRecycle != nil {
+		vl.OnRecycle(item)
+	}
+	if vl.MaxPoolSize > 0 && len(vl.pool) >= vl.MaxPoolSize {
+		return
+	}
+	vl.pool = append(vl.pool, item)
+}
+
 // RecycleAll recycles every currently mounted item back to the pool (invoking OnRecycle
 // on each) and clears the visible child list until the next RefreshData or scroll.
 func (vl *VirtualList) RecycleAll() {
@@ -356,10 +370,7 @@ func (vl *VirtualList) RecycleAll() {
 	}
 	vl.recycled = true
 	for _, m := range vl.visible {
-		if vl.OnRecycle != nil {
-			vl.OnRecycle(m.item)
-		}
-		vl.pool = append(vl.pool, m.item)
+		vl.releaseToPool(m.item)
 	}
 	clear(vl.visible)
 	vl.visible = vl.visible[:0]
@@ -611,10 +622,7 @@ func (vl *VirtualList) syncVisible(forceUpdate bool) {
 	// Recycle items no longer in [firstID, lastID].
 	for _, prev := range vl.wasVisible {
 		if prev.id < firstID || prev.id > lastID {
-			if vl.OnRecycle != nil {
-				vl.OnRecycle(prev.item)
-			}
-			vl.pool = append(vl.pool, prev.item)
+			vl.releaseToPool(prev.item)
 		}
 	}
 

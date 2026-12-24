@@ -763,7 +763,7 @@ func TestMainWindowRemoteStatusPill(t *testing.T) {
 	if !mw.remotePillBox.Visible() {
 		t.Fatal("expected remote status pill visible when remote is enabled")
 	}
-	if mw.remotePillDot.Resource != resStatusDotAmber || !strings.Contains(mw.remotePillBtn.Text, "Local Fallback") {
+	if mw.remotePillDotRes != resStatusDotAmber || mw.remotePillDot.Image == nil || !strings.Contains(mw.remotePillBtn.Text, "Local Fallback") {
 		t.Fatalf("expected Amber Local Fallback pill, got text=%q", mw.remotePillBtn.Text)
 	}
 
@@ -774,7 +774,7 @@ func TestMainWindowRemoteStatusPill(t *testing.T) {
 			"tts:kokoro": {Kind: remote.ModelKindTTS, ID: "kokoro", DisplayName: "Kokoro-82M", Status: remote.ModelStatusDownloading, ProgressPct: 62},
 		},
 	}, "")
-	if mw.remotePillDot.Resource != resStatusDotAmber || !strings.Contains(mw.remotePillBtn.Text, "Downloading Kokoro-82M (62%)") {
+	if mw.remotePillDotRes != resStatusDotAmber || mw.remotePillDot.Image == nil || !strings.Contains(mw.remotePillBtn.Text, "Downloading Kokoro-82M (62%)") {
 		t.Fatalf("expected Downloading Kokoro-82M (62%%), got %q", mw.remotePillBtn.Text)
 	}
 
@@ -786,7 +786,7 @@ func TestMainWindowRemoteStatusPill(t *testing.T) {
 			"tts:kokoro": {Kind: remote.ModelKindTTS, ID: "kokoro", DisplayName: "Kokoro-82M", Status: remote.ModelStatusReady, ProgressPct: 100},
 		},
 	}, "")
-	if mw.remotePillDot.Resource != resStatusDotGreen || !strings.Contains(mw.remotePillBtn.Text, "RTX 2070 SUPER") {
+	if mw.remotePillDotRes != resStatusDotGreen || mw.remotePillDot.Image == nil || !strings.Contains(mw.remotePillBtn.Text, "RTX 2070 SUPER") {
 		t.Fatalf("expected Green RTX 2070 SUPER pill, got %q", mw.remotePillBtn.Text)
 	}
 }

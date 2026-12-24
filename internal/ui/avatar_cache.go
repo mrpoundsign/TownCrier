@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"image"
 	"image/color"
+	"image/draw"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
@@ -98,14 +99,30 @@ var (
 )
 
 type decodedAvatarEntry struct {
-	img image.Image
+	img *image.RGBA
 	seq uint64
 }
 
+// imageToRGBA returns src directly if it is already an *image.RGBA, or copies it into a
+// tightly packed *image.RGBA so Fyne's GL imgToTexture takes the zero-copy TexImage2D path.
+func imageToRGBA(src image.Image) *image.RGBA {
+	if src == nil {
+		return nil
+	}
+	if rgba, ok := src.(*image.RGBA); ok {
+		return rgba
+	}
+	b := src.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
+	return dst
+}
+
 // decodedAvatarImage decodes raster bytes from res at most once and caches the resulting
-// image.Image (bounded by avatarMaxMemoryItems) so repeated UI refreshes and duplicate chat
-// rows share one decoded pixel buffer instead of re-decoding PNG bytes on every Refresh.
-func decodedAvatarImage(res fyne.Resource) image.Image {
+// *image.RGBA (bounded by avatarMaxMemoryItems) so repeated UI refreshes and duplicate chat
+// rows share one zero-copy GL pixel buffer instead of re-decoding PNG bytes or converting
+// *image.NRGBA on every upload.
+func decodedAvatarImage(res fyne.Resource) *image.RGBA {
 	if res == nil {
 		return nil
 	}
@@ -130,10 +147,11 @@ func decodedAvatarImage(res fyne.Resource) image.Image {
 	if err != nil || img == nil {
 		return nil
 	}
+	rgba := imageToRGBA(img)
 	if comparable {
 		decodedAvatarMu.Lock()
 		decodedAvatarSeq++
-		decodedAvatarImg[res] = decodedAvatarEntry{img: img, seq: decodedAvatarSeq}
+		decodedAvatarImg[res] = decodedAvatarEntry{img: rgba, seq: decodedAvatarSeq}
 		for len(decodedAvatarImg) > avatarMaxMemoryItems {
 			var oldestKey fyne.Resource
 			var oldestSeq uint64
@@ -153,7 +171,7 @@ func decodedAvatarImage(res fyne.Resource) image.Image {
 		}
 		decodedAvatarMu.Unlock()
 	}
-	return img
+	return rgba
 }
 
 // DefaultAvatarCache returns the process-wide shared circular avatar cache.
@@ -643,11 +661,26 @@ func (w *avatarIconWidget) SetResource(res fyne.Resource) {
 	w.Refresh()
 }
 
+func (w *avatarIconWidget) SetTooltip(tip string) {
+	if w == nil {
+		return
+	}
+	w.tooltip = tip
+}
+
+func (w *avatarIconWidget) SetMinSize(sz fyne.Size) {
+	if w == nil {
+		return
+	}
+	w.minSize = sz
+}
+
 func (w *avatarIconWidget) CreateRenderer() fyne.WidgetRenderer {
 	res := w.res
 	var img *canvas.Image
 	if dec := decodedAvatarImage(res); dec != nil {
 		img = canvas.NewImageFromImage(dec)
+		img.ScaleMode = canvas.ImageScaleFastest
 	} else {
 		img = canvas.NewImageFromResource(res)
 	}
@@ -696,6 +729,7 @@ func (r *avatarIconRenderer) Objects() []fyne.CanvasObject {
 
 func (r *avatarIconRenderer) Refresh() {
 	res := r.w.res
+	r.img.SetMinSize(r.w.minSize)
 	if res == r.lastRes {
 		return
 	}
@@ -703,9 +737,11 @@ func (r *avatarIconRenderer) Refresh() {
 	if dec := decodedAvatarImage(res); dec != nil {
 		r.img.Resource = nil
 		r.img.Image = dec
+		r.img.ScaleMode = canvas.ImageScaleFastest
 	} else {
 		r.img.Image = nil
 		r.img.Resource = res
+		r.img.ScaleMode = canvas.ImageScaleSmooth
 	}
 	r.img.Refresh()
 }

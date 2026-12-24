@@ -223,6 +223,7 @@ type MainWindow struct {
 	pendingRelease      *updater.ReleaseInfo
 	remotePillBox       *fyne.Container
 	remotePillDot       *canvas.Image
+	remotePillDotRes    fyne.Resource
 	remotePillBtn       *widget.Button
 	panicBtn            *widget.Button
 	hotkeyMgr           *GlobalHotkeyManager
@@ -753,6 +754,7 @@ func (mw *MainWindow) initStatusBar() {
 		})
 	}
 
+	mw.remotePillDotRes = resStatusDotSlate
 	mw.remotePillDot = newStatusDotIcon(resStatusDotSlate)
 	mw.remotePillBtn = widget.NewButton("LAN: Connecting...", mw.openRemoteProcessingSettings)
 	mw.remotePillBtn.Importance = widget.LowImportance
@@ -853,8 +855,9 @@ func (mw *MainWindow) syncRemoteStatusPill(connected bool, info remote.InfoRespo
 		dotRes, label = formatConnectedRemotePill(info)
 	}
 
-	if mw.remotePillDot != nil && dotRes != nil && mw.remotePillDot.Resource != dotRes {
-		mw.remotePillDot.Resource = dotRes
+	if mw.remotePillDot != nil && dotRes != nil && mw.remotePillDotRes != dotRes {
+		mw.remotePillDotRes = dotRes
+		bindCachedSVGImage(mw.remotePillDot, dotRes, fyne.NewSize(12, 12), mw.remotePillDot)
 		mw.remotePillDot.Refresh()
 	}
 	if mw.remotePillBtn.Text != label {

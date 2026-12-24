@@ -45,9 +45,10 @@ func newOriginIcon(origin string, size float32) fyne.CanvasObject {
 	if size <= 0 {
 		size = 14
 	}
-	img := canvas.NewImageFromResource(originIconResource(origin))
-	img.FillMode = canvas.ImageFillContain
-	img.SetMinSize(fyne.NewSize(size, size))
+	sz := fyne.NewSize(size, size)
+	img := &canvas.Image{FillMode: canvas.ImageFillContain}
+	img.SetMinSize(sz)
+	bindCachedSVGImage(img, originIconResource(origin), sz, img)
 	return container.NewCenter(img)
 }
 

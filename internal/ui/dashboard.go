@@ -147,6 +147,7 @@ type DashboardView struct {
 	nowSpeakerText     *canvas.Text
 	nowQuoteLabel      *wrappedCellLabel
 	nowPlatIcon        *canvas.Image
+	nowPlatRes         fyne.Resource
 	nowVoicePill       *StatusPill
 	nowMetaLabel       *widget.Label
 	queueDepthLabel    *widget.Label
@@ -350,9 +351,10 @@ func (v *DashboardView) buildSpeakingCard() *SectionCard {
 	}
 	v.nowPlayingLabel = newClampedWrapLabel(initialText, fyne.TextStyle{Bold: true})
 
-	v.nowPlatIcon = canvas.NewImageFromResource(resPlatformTwitch)
-	v.nowPlatIcon.FillMode = canvas.ImageFillContain
+	v.nowPlatRes = resPlatformTwitch
+	v.nowPlatIcon = &canvas.Image{FillMode: canvas.ImageFillContain}
 	v.nowPlatIcon.SetMinSize(fyne.NewSize(16, 16))
+	bindCachedSVGImage(v.nowPlatIcon, resPlatformTwitch, fyne.NewSize(16, 16), v.nowPlatIcon)
 
 	v.nowSpeakerText = canvas.NewText("", colorSkySoft)
 	v.nowSpeakerText.TextStyle = fyne.TextStyle{Bold: true}
@@ -1053,8 +1055,12 @@ func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 			plat = item.Event.Platform
 		}
 		if v.nowPlatIcon != nil {
-			v.nowPlatIcon.Resource = platformIconResource(plat)
-			v.nowPlatIcon.Refresh()
+			res := platformIconResource(plat)
+			if v.nowPlatRes != res {
+				v.nowPlatRes = res
+				bindCachedSVGImage(v.nowPlatIcon, res, fyne.NewSize(16, 16), v.nowPlatIcon)
+				v.nowPlatIcon.Refresh()
+			}
 		}
 		if v.nowSpeakerText != nil {
 			v.nowSpeakerText.Text = speaker

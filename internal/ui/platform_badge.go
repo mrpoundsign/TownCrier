@@ -68,7 +68,9 @@ type platformConnectionBadge struct {
 	res         fyne.Resource
 	dotString   string
 	streamCount int
+	iconImage   *canvas.Image
 	dotImage    *canvas.Image
+	dotRes      fyne.Resource
 	countCircle *canvas.Circle
 	countText   *canvas.Text
 	countBadge  *fyne.Container
@@ -96,14 +98,17 @@ func newPlatformConnectionBadge(platform string, res fyne.Resource, initialDot, 
 		onTap:     onTap,
 	}
 
-	iconImg := canvas.NewImageFromResource(res)
-	iconImg.FillMode = canvas.ImageFillContain
-	iconImg.SetMinSize(fyne.NewSize(18, 18))
+	iconSz := fyne.NewSize(18, 18)
+	b.iconImage = &canvas.Image{FillMode: canvas.ImageFillContain}
+	b.iconImage.SetMinSize(iconSz)
+	bindCachedSVGImage(b.iconImage, res, iconSz, b)
 
+	dotSz := fyne.NewSize(10, 10)
 	dotRes := statusDotResource(initialDot)
-	b.dotImage = canvas.NewImageFromResource(dotRes)
-	b.dotImage.FillMode = canvas.ImageFillContain
-	b.dotImage.SetMinSize(fyne.NewSize(10, 10))
+	b.dotRes = dotRes
+	b.dotImage = &canvas.Image{FillMode: canvas.ImageFillContain}
+	b.dotImage.SetMinSize(dotSz)
+	bindCachedSVGImage(b.dotImage, dotRes, dotSz, b)
 
 	b.countCircle = canvas.NewCircle(color.NRGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF})
 	b.countText = canvas.NewText("", color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xFF})
@@ -116,7 +121,7 @@ func newPlatformConnectionBadge(platform string, res fyne.Resource, initialDot, 
 	)
 	b.countBadge.Hide()
 
-	b.rootBox = container.NewHBox(iconImg, container.NewCenter(container.NewStack(b.dotImage, b.countBadge)))
+	b.rootBox = container.NewHBox(b.iconImage, container.NewCenter(container.NewStack(b.dotImage, b.countBadge)))
 
 	b.ExtendBaseWidget(b)
 	return b
@@ -124,8 +129,46 @@ func newPlatformConnectionBadge(platform string, res fyne.Resource, initialDot, 
 
 // CreateRenderer implements fyne.Widget.
 func (b *platformConnectionBadge) CreateRenderer() fyne.WidgetRenderer {
-	return widget.NewSimpleRenderer(b.rootBox)
+	return &platformBadgeRenderer{b: b}
 }
+
+type platformBadgeRenderer struct {
+	b         *platformConnectionBadge
+	lastScale float32
+}
+
+func (r *platformBadgeRenderer) syncScale() {
+	scale := canvasScaleForObject(r.b)
+	if r.lastScale == scale {
+		return
+	}
+	r.lastScale = scale
+	bindCachedSVGImage(r.b.iconImage, r.b.res, fyne.NewSize(18, 18), r.b)
+	bindCachedSVGImage(r.b.dotImage, r.b.dotRes, fyne.NewSize(10, 10), r.b)
+	r.b.iconImage.Refresh()
+	r.b.dotImage.Refresh()
+}
+
+func (r *platformBadgeRenderer) Layout(size fyne.Size) {
+	r.syncScale()
+	r.b.rootBox.Move(fyne.NewPos(0, 0))
+	r.b.rootBox.Resize(size)
+}
+
+func (r *platformBadgeRenderer) MinSize() fyne.Size {
+	return r.b.rootBox.MinSize()
+}
+
+func (r *platformBadgeRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.b.rootBox}
+}
+
+func (r *platformBadgeRenderer) Refresh() {
+	r.syncScale()
+	r.b.rootBox.Refresh()
+}
+
+func (r *platformBadgeRenderer) Destroy() {}
 
 // SetStatus updates the indicator dot and hover tooltip message.
 func (b *platformConnectionBadge) SetStatus(dot, tip string) {
@@ -149,8 +192,12 @@ func (b *platformConnectionBadge) SetStatusWithCount(dot, tip string, streamCoun
 		} else {
 			b.streamCount = 0
 		}
-		b.dotImage.Resource = statusDotResource(dot)
-		b.dotImage.Refresh()
+		dotRes := statusDotResource(dot)
+		if b.dotRes != dotRes {
+			b.dotRes = dotRes
+			bindCachedSVGImage(b.dotImage, dotRes, fyne.NewSize(10, 10), b)
+			b.dotImage.Refresh()
+		}
 		b.countBadge.Hide()
 		b.dotImage.Show()
 	}

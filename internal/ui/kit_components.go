@@ -730,8 +730,7 @@ func (r *ActionRow) CreateRenderer() fyne.WidgetRenderer {
 	accent := canvas.NewRectangle(colorSkyBlue)
 	accent.CornerRadius = 2
 
-	icon := canvas.NewImageFromResource(nil)
-	icon.FillMode = canvas.ImageFillContain
+	icon := &canvas.Image{FillMode: canvas.ImageFillContain}
 
 	title := canvas.NewText(r.title, colorChromeWhite)
 	title.TextStyle = fyne.TextStyle{Bold: true}
@@ -756,13 +755,15 @@ func (r *ActionRow) CreateRenderer() fyne.WidgetRenderer {
 }
 
 type actionRowRenderer struct {
-	row      *ActionRow
-	bg       *canvas.Rectangle
-	accent   *canvas.Rectangle
-	icon     *canvas.Image
-	title    *canvas.Text
-	subtitle *canvas.Text
-	pill     *StatusPill
+	row       *ActionRow
+	bg        *canvas.Rectangle
+	accent    *canvas.Rectangle
+	icon      *canvas.Image
+	iconRes   fyne.Resource
+	iconScale float32
+	title     *canvas.Text
+	subtitle  *canvas.Text
+	pill      *StatusPill
 }
 
 const (
@@ -795,8 +796,11 @@ func (rend *actionRowRenderer) sync() {
 	}
 
 	if r.leadingIcon != nil {
-		if rend.icon.Resource != r.leadingIcon {
-			rend.icon.Resource = r.leadingIcon
+		sc := canvasScaleForObject(r)
+		if rend.iconRes != r.leadingIcon || rend.iconScale != sc {
+			rend.iconRes = r.leadingIcon
+			rend.iconScale = sc
+			bindCachedSVGImage(rend.icon, r.leadingIcon, fyne.NewSize(arIconSz, arIconSz), r)
 		}
 		rend.icon.Show()
 	} else {
@@ -1012,8 +1016,7 @@ func (e *EmptyState) CreateRenderer() fyne.WidgetRenderer {
 	bg.StrokeColor = colorCardHeaderSep
 	bg.StrokeWidth = 1
 
-	ico := canvas.NewImageFromResource(e.icon)
-	ico.FillMode = canvas.ImageFillContain
+	ico := &canvas.Image{FillMode: canvas.ImageFillContain}
 	ico.SetMinSize(fyne.NewSize(28, 28))
 
 	title := canvas.NewText(e.title, colorChromeWhite)
@@ -1059,20 +1062,27 @@ func (e *EmptyState) CreateRenderer() fyne.WidgetRenderer {
 }
 
 type emptyStateRenderer struct {
-	e        *EmptyState
-	root     fyne.CanvasObject
-	ico      *canvas.Image
-	icoWrap  fyne.CanvasObject
-	title    *canvas.Text
-	desc     *widget.Label
-	descWrap fyne.CanvasObject
-	btn      *widget.Button
-	btnWrap  fyne.CanvasObject
+	e         *EmptyState
+	root      fyne.CanvasObject
+	ico       *canvas.Image
+	icoRes    fyne.Resource
+	icoScale  float32
+	icoWrap   fyne.CanvasObject
+	title     *canvas.Text
+	desc      *widget.Label
+	descWrap  fyne.CanvasObject
+	btn       *widget.Button
+	btnWrap   fyne.CanvasObject
 }
 
 func (r *emptyStateRenderer) sync() {
 	if r.e.icon != nil {
-		r.ico.Resource = r.e.icon
+		sc := canvasScaleForObject(r.e)
+		if r.icoRes != r.e.icon || r.icoScale != sc {
+			r.icoRes = r.e.icon
+			r.icoScale = sc
+			bindCachedSVGImage(r.ico, r.e.icon, fyne.NewSize(28, 28), r.e)
+		}
 		r.icoWrap.Show()
 	} else {
 		r.icoWrap.Hide()

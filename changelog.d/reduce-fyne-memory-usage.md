@@ -1,0 +1,8 @@
+### Changed
+- Added a shared bounded LRU `*image.RGBA` SVG icon raster cache (`SVGRasterCache`) keyed by `(resourceName, pixW, pixH, resolvedThemeColorRGBA)` using `oksvg` and `rasterx`, bypassing Fyne's per-instance SVG XML decoder, `cache.svgs` size thrashing, `ThemeOverride` `ResetThemeCaches()` wipes, and `RGBA -> NRGBA -> RGBA` pixel copies across repeated UI icons (platform icons, role/event badges, status dots, sidebar/search rows, `ActionRow`, `EmptyState`, `hoverIconWidget`, and `platformConnectionBadge`).
+- Stored `*image.RGBA` directly in `AvatarCache` and `PluginImageCache` and configured `canvas.ImageScaleFastest` (GPU bilinear `gl.LINEAR`) so cached avatars, SVG icons, and plugin thumbnails take Fyne's zero-copy `TexImage2D` upload path without software `CatmullRom.Scale`.
+- Added a bounded LRU cap (`emoteMaxStaticItems = 512`) for static emotes in `EmoteCache` alongside the existing 32 MiB animated emote budget.
+- Closed `LogsView` / `logRowSlot` pooling gaps across all four `PlatformBadgeMode` values (`tag`, `icon`, `both`, `off`), role/event icons (fixed 6-slot pool), circular user avatars (with stale-callback `avatarBindGen` guard), active/queued/muted/voice-command TTS `StatusPill`s, and grouped-row placeholders; added `VirtualList.MaxPoolSize = 16`, `Overscan = 2`, hidden-tab `RecycleAll()`, and in-place shifting in `PushInMemoryEntry`.
+
+### Fixed
+- Avoided redundant per-bind `hoverStatusPillWidget`, `hoverIconWidget`, and `Gap` allocations inside `LogsView` that previously pinned tens of thousands of widget renderers in Fyne's global `cache.renderers` map.
