@@ -3,9 +3,11 @@
 // Command genmodels converts lingua-go's embedded language models for TownCrier's
 // 23 n-gram languages into compact gzip-compressed TCM1 binary files.
 //
-// Run from the repository root while lingua-go is in the Go module cache:
+// Temporarily add lingua-go, run the generator from the repository root, then tidy:
 //
+//	go get github.com/pemistahl/lingua-go@v1.4.0
 //	go run pkg/translate/cmd/genmodels/main.go
+//	go mod tidy
 package main
 
 import (
@@ -33,7 +35,7 @@ const (
 
 func hashNgram64(s string) uint64 {
 	h := fnvOffset64
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		h ^= uint64(s[i])
 		h *= fnvPrime64
 	}
@@ -174,7 +176,7 @@ func readFirstZipEntry(zipBytes []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	return io.ReadAll(rc)
 }
 

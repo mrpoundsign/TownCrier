@@ -750,7 +750,7 @@ func (r *hoverIconRenderer) syncImage() bool {
 	pixW, pixH := svgPixelDims(r.w.minSize, scale)
 	var colorKey uint32
 	if tr, ok := res.(fyne.ThemedResource); ok {
-		_, colorKey = resolveThemedResourceColor(tr, r.w)
+		_, colorKey, _ = resolveThemedResourceColor(tr, r.w)
 	}
 	if r.lastRes == res && r.lastPixW == pixW && r.lastPixH == pixH && r.lastColor == colorKey && (res == nil || r.img.Image != nil || r.img.Resource != nil) {
 		return false

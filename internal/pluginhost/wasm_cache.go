@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ const (
 	wasmCacheCloseWaitTimeout       = 2 * time.Second
 	wasmMemHintsFilename            = "mem_hints.json"
 	maxWasmMemHintEntries           = 64
+	maxWasmMemHintsFileBytes        = 64 * 1024
 )
 
 func clampWasmMemoryMB(mb uint32) uint32 {
@@ -42,8 +44,14 @@ func (m *Manager) loadWasmMemHintsLocked() {
 	if dir == "" {
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(dir, wasmMemHintsFilename))
+	hintPath := filepath.Join(dir, wasmMemHintsFilename)
+	f, err := os.Open(hintPath)
 	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxWasmMemHintsFileBytes+1))
+	if err != nil || len(data) > maxWasmMemHintsFileBytes {
 		return
 	}
 	var raw map[string]uint32
@@ -312,11 +320,26 @@ func pruneWasmCacheDir(rootDir, activeSubdir string, policy wasmCachePrunePolicy
 	}
 	now := nowFn()
 
-	// 1. Remove stale wazero-* version/platform sibling directories.
+	// 1. Remove stale wazero-* version/platform sibling directories and orphan .mem-hints-*.tmp files.
 	if rootEntries, err := os.ReadDir(rootDir); err == nil {
 		for _, ent := range rootEntries {
 			name := ent.Name()
-			if !ent.IsDir() || ent.Type()&os.ModeSymlink != 0 || name == activeSubdir || !strings.HasPrefix(name, "wazero-") {
+			if ent.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if !ent.IsDir() {
+				if strings.HasPrefix(name, ".mem-hints-") && strings.HasSuffix(name, ".tmp") {
+					info, infoErr := ent.Info()
+					if infoErr == nil && info.Mode().IsRegular() && (policy.orphanTmpMaxAge <= 0 || now.Sub(info.ModTime()) >= policy.orphanTmpMaxAge) {
+						if rmErr := os.Remove(filepath.Join(rootDir, name)); rmErr == nil {
+							stats.orphanTmpsRemoved++
+							stats.bytesFreed += info.Size()
+						}
+					}
+				}
+				continue
+			}
+			if name == activeSubdir || !strings.HasPrefix(name, "wazero-") {
 				continue
 			}
 			stalePath := filepath.Join(rootDir, name)

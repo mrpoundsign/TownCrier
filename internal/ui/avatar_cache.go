@@ -109,7 +109,7 @@ func imageToRGBA(src image.Image) *image.RGBA {
 	if src == nil {
 		return nil
 	}
-	if rgba, ok := src.(*image.RGBA); ok {
+	if rgba, ok := src.(*image.RGBA); ok && rgba.Rect.Min.Eq(image.Point{}) && rgba.Stride == rgba.Rect.Dx()*4 {
 		return rgba
 	}
 	b := src.Bounds()

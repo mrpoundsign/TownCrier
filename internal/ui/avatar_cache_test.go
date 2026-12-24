@@ -176,3 +176,18 @@ func TestAvatarIconWidgetSharedDecodedImageAndNoOpRefresh(t *testing.T) {
 	require.Equal(t, canvas.ImageScaleFastest, r1.img.ScaleMode)
 	require.NotSame(t, initialImg, r1.img.Image, "SetResource with new resource must update decoded image")
 }
+
+func TestImageToRGBACopiesSubImageAndPaddedStride(t *testing.T) {
+	parent := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	parent.SetRGBA(5, 6, color.RGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF})
+	sub := parent.SubImage(image.Rect(4, 4, 12, 12)).(*image.RGBA)
+	require.False(t, sub.Rect.Min.Eq(image.Point{}))
+
+	packed := imageToRGBA(sub)
+	require.NotSame(t, sub, packed)
+	require.True(t, packed.Rect.Min.Eq(image.Point{}))
+	require.Equal(t, 8, packed.Rect.Dx())
+	require.Equal(t, 8, packed.Rect.Dy())
+	require.Equal(t, 8*4, packed.Stride)
+	require.Equal(t, color.RGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}, packed.RGBAAt(1, 2))
+}

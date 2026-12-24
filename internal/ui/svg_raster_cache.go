@@ -141,7 +141,7 @@ func packColorRGBA(col color.Color) uint32 {
 	return ((r >> 8) << 24) | ((g >> 8) << 16) | ((b >> 8) << 8) | (a >> 8)
 }
 
-func resolveThemedResourceColor(res fyne.ThemedResource, owner fyne.CanvasObject) (color.Color, uint32) {
+func resolveThemedResourceColor(res fyne.ThemedResource, owner fyne.CanvasObject) (color.Color, uint32, fyne.ThemeVariant) {
 	variant := theme.VariantDark
 	if a := fyne.CurrentApp(); a != nil && a.Settings() != nil {
 		variant = a.Settings().ThemeVariant()
@@ -156,7 +156,7 @@ func resolveThemedResourceColor(res fyne.ThemedResource, owner fyne.CanvasObject
 		th = theme.Current()
 	}
 	col := th.Color(res.ThemeColorName(), variant)
-	return col, packColorRGBA(col)
+	return col, packColorRGBA(col), variant
 }
 
 func isSVGResourceByNameOrContent(res fyne.Resource) (isSVG bool, knownNonSVG bool) {
@@ -219,13 +219,14 @@ func (c *SVGRasterCache) GetPixels(res fyne.Resource, pixW, pixH int, owner fyne
 	var (
 		colorKey    uint32
 		themedCol   color.Color
+		themedVar   fyne.ThemeVariant
 		themedRes   fyne.ThemedResource
 		isThemedRes bool
 	)
 	if tr, ok := res.(fyne.ThemedResource); ok {
 		isThemedRes = true
 		themedRes = tr
-		themedCol, colorKey = resolveThemedResourceColor(tr, owner)
+		themedCol, colorKey, themedVar = resolveThemedResourceColor(tr, owner)
 	}
 
 	// Only use the fast pre-Content cache lookup when the resource name uniquely identifies the SVG.
@@ -254,11 +255,22 @@ func (c *SVGRasterCache) GetPixels(res fyne.Resource, pixW, pixH int, owner fyne
 	if !isSVG && !isSVGBytes(data) {
 		return nil
 	}
+	if name != "" && !isSVG {
+		c.mu.Lock()
+		if el, ok := c.items[key]; ok {
+			c.lru.MoveToFront(el)
+			img := el.Value.(*svgRasterEntry).img
+			c.mu.Unlock()
+			c.hitCount.Add(1)
+			return img
+		}
+		c.mu.Unlock()
+	}
 
 	// For themed resources whose widget-local theme overrides the global color,
 	// rewrite fill/stroke hex colors so widget overrides (e.g. muted/danger themes) stay accurate.
 	if isThemedRes && owner != nil && themedCol != nil {
-		globalCol := theme.Color(themedRes.ThemeColorName())
+		globalCol := theme.Current().Color(themedRes.ThemeColorName(), themedVar)
 		if packColorRGBA(globalCol) != colorKey {
 			data = recolorSVGBytes(data, themedCol)
 		}

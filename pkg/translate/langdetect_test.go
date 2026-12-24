@@ -1,6 +1,8 @@
 package translate
 
 import (
+	"bytes"
+	"encoding/binary"
 	"runtime"
 	"strings"
 	"testing"
@@ -110,5 +112,36 @@ func TestCompactLanguageDetectorMemoryBudget(t *testing.T) {
 	}
 	if objDelta > maxObjDelta {
 		t.Errorf("HeapObjects delta %d exceeds budget %d", objDelta, maxObjDelta)
+	}
+}
+
+func TestDecodeCompactModelReaderValidation(t *testing.T) {
+	// 1. Invalid magic
+	if _, err := decodeCompactModelReader(bytes.NewReader([]byte("NOPE12345678")), "bad_magic"); err == nil {
+		t.Fatal("expected error for invalid TCM1 magic")
+	}
+
+	// 2. Group count overflows declared totalNgrams
+	var overflow bytes.Buffer
+	overflow.WriteString("TCM1")
+	_ = binary.Write(&overflow, binary.LittleEndian, uint32(1)) // totalNgrams = 1
+	_ = binary.Write(&overflow, binary.LittleEndian, uint32(1)) // numGroups = 1
+	_ = binary.Write(&overflow, binary.LittleEndian, float32(-1.0))
+	_ = binary.Write(&overflow, binary.LittleEndian, uint32(5)) // cnt = 5 > totalNgrams
+	if _, err := decodeCompactModelReader(&overflow, "overflow"); err == nil {
+		t.Fatal("expected error for overflowing group count")
+	}
+
+	// 3. Final cursor != totalNgrams
+	var short bytes.Buffer
+	short.WriteString("TCM1")
+	_ = binary.Write(&short, binary.LittleEndian, uint32(2)) // totalNgrams = 2
+	_ = binary.Write(&short, binary.LittleEndian, uint32(1)) // numGroups = 1
+	_ = binary.Write(&short, binary.LittleEndian, float32(-1.0))
+	_ = binary.Write(&short, binary.LittleEndian, uint32(1)) // cnt = 1
+	short.WriteByte(1)
+	short.WriteByte('a')
+	if _, err := decodeCompactModelReader(&short, "short"); err == nil {
+		t.Fatal("expected error for entry count mismatch")
 	}
 }

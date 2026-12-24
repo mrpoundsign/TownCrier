@@ -239,3 +239,18 @@ func TestVirtualListMaxPoolSizeCapsIdlePool(t *testing.T) {
 	require.Equal(t, 0, vl.VisibleCount())
 	require.LessOrEqual(t, len(vl.pool), 4)
 }
+
+func TestSVGRasterCacheNamedWithoutExtensionHitsCache(t *testing.T) {
+	c := NewSVGRasterCache(16)
+	res := fyne.NewStaticResource("custom-badge-icon", []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#38bdf8"/></svg>`))
+
+	img1 := c.GetPixels(res, 24, 24, nil)
+	require.NotNil(t, img1)
+	require.Equal(t, uint64(1), c.DecodeCount())
+	require.Equal(t, uint64(0), c.HitCount())
+
+	img2 := c.GetPixels(res, 24, 24, nil)
+	require.Same(t, img1, img2)
+	require.Equal(t, uint64(1), c.DecodeCount())
+	require.Equal(t, uint64(1), c.HitCount())
+}

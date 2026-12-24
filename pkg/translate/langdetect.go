@@ -5,8 +5,11 @@ import (
 	"compress/gzip"
 	"embed"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log"
 	"math"
 	"slices"
 	"strings"
@@ -242,9 +245,13 @@ func getNgramTable(lang langID, n int) *compactNgramTable {
 	slot := &modelSlots[lang][n]
 	slot.once.Do(func() {
 		tbl, err := loadCompactModel(supportedLangs[lang].iso, n)
-		if err == nil {
-			slot.table = tbl
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				log.Printf("translate: failed to load compact language model %s_%d: %v", supportedLangs[lang].iso, n, err)
+			}
+			return
 		}
+		slot.table = tbl
 	})
 	return slot.table
 }
@@ -270,13 +277,21 @@ func loadCompactModel(iso string, n int) (*compactNgramTable, error) {
 	defer func() { _ = gz.Close() }()
 
 	br := bufio.NewReaderSize(gz, 64*1024)
+	return decodeCompactModelReader(br, path)
+}
+
+func decodeCompactModelReader(r io.Reader, name string) (*compactNgramTable, error) {
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReader(r)
+	}
 
 	var hdr [12]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return nil, err
 	}
 	if string(hdr[0:4]) != "TCM1" {
-		return nil, fmt.Errorf("invalid TCM1 magic in %s", path)
+		return nil, fmt.Errorf("invalid TCM1 magic in %s", name)
 	}
 	totalNgrams := binary.LittleEndian.Uint32(hdr[4:8])
 	numGroups := binary.LittleEndian.Uint32(hdr[8:12])
@@ -309,7 +324,7 @@ func loadCompactModel(iso string, n int) (*compactNgramTable, error) {
 		lp := math.Float32frombits(binary.LittleEndian.Uint32(grpHdr[0:4]))
 		cnt := binary.LittleEndian.Uint32(grpHdr[4:8])
 		if uint64(cursor)+uint64(cnt) > uint64(totalNgrams) {
-			return nil, fmt.Errorf("invalid TCM1 group count in %s: %d+%d > %d", path, cursor, cnt, totalNgrams)
+			return nil, fmt.Errorf("invalid TCM1 group count in %s: %d+%d > %d", name, cursor, cnt, totalNgrams)
 		}
 		if usePalette {
 			palette[g] = lp
@@ -340,7 +355,7 @@ func loadCompactModel(iso string, n int) (*compactNgramTable, error) {
 		}
 	}
 	if cursor != totalNgrams {
-		return nil, fmt.Errorf("invalid TCM1 entry count in %s: got %d, want %d", path, cursor, totalNgrams)
+		return nil, fmt.Errorf("invalid TCM1 entry count in %s: got %d, want %d", name, cursor, totalNgrams)
 	}
 
 	tbl := &compactNgramTable{
