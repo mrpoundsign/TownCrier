@@ -2,12 +2,14 @@ package youtube
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -585,5 +587,440 @@ func TestExtractTextAndEmotesHighResAndEmojiIDFallback(t *testing.T) {
 	}
 	if len(spans) != 1 || spans[0].Name != "🔥" || spans[0].Start != 5 || spans[0].End != 6 || spans[0].URL != "https://yt3.ggpht.com/fire_48.png" {
 		t.Fatalf("unexpected emoji span: %+v", spans)
+	}
+}
+
+func TestParseLiveChatResponse_ContinuationPollDelays(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		contJSON  string
+		wantCont  string
+		wantDelay time.Duration
+	}{
+		{
+			name:      "invalidation 10s fallback capped to 1.5s",
+			contJSON:  `{"invalidationContinuationData":{"continuation":"inv-10s","timeoutMs":10000}}`,
+			wantCont:  "inv-10s",
+			wantDelay: maxInvalidationPollDelay,
+		},
+		{
+			name:      "invalidation 1.2s preserved",
+			contJSON:  `{"invalidationContinuationData":{"continuation":"inv-1200","timeoutMs":1200}}`,
+			wantCont:  "inv-1200",
+			wantDelay: 1200 * time.Millisecond,
+		},
+		{
+			name:      "invalidation sub-second clamped to 1s",
+			contJSON:  `{"invalidationContinuationData":{"continuation":"inv-300","timeoutMs":300}}`,
+			wantCont:  "inv-300",
+			wantDelay: minInnerTubePollDelay,
+		},
+		{
+			name:      "timed 3s preserved",
+			contJSON:  `{"timedContinuationData":{"continuation":"timed-3s","timeoutMs":3000}}`,
+			wantCont:  "timed-3s",
+			wantDelay: 3 * time.Second,
+		},
+		{
+			name:      "timed 10s capped to 5s",
+			contJSON:  `{"timedContinuationData":{"continuation":"timed-10s","timeoutMs":10000}}`,
+			wantCont:  "timed-10s",
+			wantDelay: maxTimedPollDelay,
+		},
+		{
+			name:      "reload defaults to 1.5s",
+			contJSON:  `{"reloadContinuationData":{"continuation":"reload-1"}}`,
+			wantCont:  "reload-1",
+			wantDelay: defaultInnerTubePollDelay,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			payload := fmt.Sprintf(`{"continuationContents":{"liveChatContinuation":{"continuations":[%s],"actions":[]}}}`, tc.contJSON)
+			_, _, nextCont, delay, err := ParseLiveChatResponse([]byte(payload))
+			if err != nil {
+				t.Fatalf("ParseLiveChatResponse failed: %v", err)
+			}
+			if nextCont != tc.wantCont {
+				t.Errorf("nextCont = %q, want %q", nextCont, tc.wantCont)
+			}
+			if delay != tc.wantDelay {
+				t.Errorf("pollDelay = %v, want %v", delay, tc.wantDelay)
+			}
+		})
+	}
+}
+
+func TestExtractLiveChatViewContinuation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		json string
+		want string
+	}{
+		{
+			name: "top chat selected switches to live chat",
+			json: `{
+				"continuationContents": {
+					"liveChatContinuation": {
+						"header": {
+							"liveChatHeaderRenderer": {
+								"viewSelector": {
+									"sortFilterSubMenuRenderer": {
+										"subMenuItems": [
+											{"title": "Top chat", "selected": true, "continuation": {"reloadContinuationData": {"continuation": "TOP_CONT"}}},
+											{"title": "Live chat", "selected": false, "continuation": {"reloadContinuationData": {"continuation": "LIVE_CONT"}}}
+										]
+									}
+								}
+							}
+						}
+					}
+				}
+			}`,
+			want: "LIVE_CONT",
+		},
+		{
+			name: "live chat already selected returns empty",
+			json: `{
+				"continuationContents": {
+					"liveChatContinuation": {
+						"header": {
+							"liveChatHeaderRenderer": {
+								"viewSelector": {
+									"sortFilterSubMenuRenderer": {
+										"subMenuItems": [
+											{"title": "Top chat", "selected": false, "continuation": {"reloadContinuationData": {"continuation": "TOP_CONT"}}},
+											{"title": "Live chat", "selected": true, "continuation": {"reloadContinuationData": {"continuation": "LIVE_CONT"}}}
+										]
+									}
+								}
+							}
+						}
+					}
+				}
+			}`,
+			want: "",
+		},
+		{
+			name: "isSelected and reloadContinuationItemsCommand supported",
+			json: `{
+				"continuationContents": {
+					"liveChatContinuation": {
+						"header": {
+							"liveChatHeaderRenderer": {
+								"viewSelector": {
+									"sortFilterSubMenuRenderer": {
+										"subMenuItems": [
+											{"title": "Top chat", "isSelected": true, "continuation": {"reloadContinuationItemsCommand": {"continuation": "TOP_ALT"}}},
+											{"title": "Live chat", "isSelected": false, "continuation": {"reloadContinuationItemsCommand": {"continuation": "LIVE_ALT"}}}
+										]
+									}
+								}
+							}
+						}
+					}
+				}
+			}`,
+			want: "LIVE_ALT",
+		},
+		{
+			name: "localized two-item switcher falls back to second item",
+			json: `{
+				"continuationContents": {
+					"liveChatContinuation": {
+						"header": {
+							"liveChatHeaderRenderer": {
+								"viewSelector": {
+									"sortFilterSubMenuRenderer": {
+										"subMenuItems": [
+											{"title": "Principaux messages", "selected": true, "continuation": {"reloadContinuationData": {"continuation": "FR_TOP"}}},
+											{"title": "Chat en direct", "selected": false, "continuation": {"reloadContinuationData": {"continuation": "FR_LIVE"}}}
+										]
+									}
+								}
+							}
+						}
+					}
+				}
+			}`,
+			want: "FR_LIVE",
+		},
+		{
+			name: "missing header returns empty",
+			json: `{"continuationContents":{"liveChatContinuation":{"continuations":[]}}}`,
+			want: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			page, err := parseLiveChatResponseFull([]byte(tc.json))
+			if err != nil {
+				t.Fatalf("parseLiveChatResponseFull failed: %v", err)
+			}
+			if page.liveChatReloadCont != tc.want {
+				t.Errorf("liveChatReloadCont = %q, want %q", page.liveChatReloadCont, tc.want)
+			}
+		})
+	}
+}
+
+func TestConnector_SwitchesTopChatToLiveChatWithoutReplay(t *testing.T) {
+	t.Parallel()
+
+	nowUsec := strconv.FormatInt(time.Now().UnixMicro(), 10)
+	oldUsec := strconv.FormatInt(time.Now().Add(-2*time.Minute).UnixMicro(), 10)
+
+	var sawLiveReload atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req getLiveChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Continuation {
+		case "INITIAL_TOP_CONT":
+			_, _ = fmt.Fprintf(w, `{
+				"continuationContents": {
+					"liveChatContinuation": {
+						"header": {
+							"liveChatHeaderRenderer": {
+								"viewSelector": {
+									"sortFilterSubMenuRenderer": {
+										"subMenuItems": [
+											{"title": "Top chat", "selected": true, "continuation": {"reloadContinuationData": {"continuation": "TOP_RELOAD"}}},
+											{"title": "Live chat", "selected": false, "continuation": {"reloadContinuationData": {"continuation": "LIVE_RELOAD"}}}
+										]
+									}
+								}
+							}
+						},
+						"continuations": [{"invalidationContinuationData": {"continuation": "TOP_NEXT", "timeoutMs": 10000}}],
+						"actions": [
+							{"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"id": "top-only-msg", "timestampUsec": %q, "authorName": {"simpleText": "TopUser"}, "message": {"simpleText": "Should be replaced by live chat reload"}}}}}
+						]
+					}
+				}
+			}`, nowUsec)
+		case "LIVE_RELOAD":
+			sawLiveReload.Store(true)
+			_, _ = fmt.Fprintf(w, `{
+				"continuationContents": {
+					"liveChatContinuation": {
+						"header": {
+							"liveChatHeaderRenderer": {
+								"viewSelector": {
+									"sortFilterSubMenuRenderer": {
+										"subMenuItems": [
+											{"title": "Top chat", "selected": false, "continuation": {"reloadContinuationData": {"continuation": "TOP_RELOAD"}}},
+											{"title": "Live chat", "selected": true, "continuation": {"reloadContinuationData": {"continuation": "LIVE_RELOAD"}}}
+										]
+									}
+								}
+							}
+						},
+						"continuations": [],
+						"actions": [
+							{"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"id": "old-history-msg", "timestampUsec": %q, "authorName": {"simpleText": "HistoryUser"}, "message": {"simpleText": "Old backlog message"}}}}},
+							{"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"id": "fresh-live-msg", "timestampUsec": %q, "authorName": {"simpleText": "LiveUser"}, "message": {"simpleText": "Fresh unfiltered message"}}}}}
+						]
+					}
+				}
+			}`, oldUsec, nowUsec)
+		default:
+			http.Error(w, "unexpected continuation: "+req.Continuation, http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var got []*chat.Event
+	conn := NewConnector(func(ev *chat.Event) {
+		mu.Lock()
+		got = append(got, ev)
+		mu.Unlock()
+	}, nil, nil)
+	conn.baseURL = srv.URL
+
+	conn.streamLiveChat(context.Background(), StreamInfo{VideoID: "vid-live-switch"}, "apiKey", "INITIAL_TOP_CONT")
+
+	if !sawLiveReload.Load() {
+		t.Fatal("expected streamLiveChat to switch to LIVE_RELOAD continuation")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("expected exactly 1 fresh Live chat event (no Top chat dup, no historical replay), got %d: %+v", len(got), got)
+	}
+	if got[0].ID != "fresh-live-msg" || got[0].UserName != "LiveUser" {
+		t.Errorf("unexpected event: %+v", got[0])
+	}
+}
+
+func TestConnector_LiveChatSwitchFailureFallsBackToDefaultView(t *testing.T) {
+	t.Parallel()
+
+	nowUsec := strconv.FormatInt(time.Now().UnixMicro(), 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req getLiveChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Continuation {
+		case "INITIAL_TOP_CONT":
+			_, _ = fmt.Fprintf(w, `{
+				"continuationContents": {
+					"liveChatContinuation": {
+						"header": {
+							"liveChatHeaderRenderer": {
+								"viewSelector": {
+									"sortFilterSubMenuRenderer": {
+										"subMenuItems": [
+											{"title": "Top chat", "selected": true, "continuation": {"reloadContinuationData": {"continuation": "TOP_RELOAD"}}},
+											{"title": "Live chat", "selected": false, "continuation": {"reloadContinuationData": {"continuation": "BROKEN_LIVE_RELOAD"}}}
+										]
+									}
+								}
+							}
+						},
+						"continuations": [],
+						"actions": [
+							{"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"id": "fallback-msg", "timestampUsec": %q, "authorName": {"simpleText": "FallbackUser"}, "message": {"simpleText": "Still delivered"}}}}}
+						]
+					}
+				}
+			}`, nowUsec)
+		case "BROKEN_LIVE_RELOAD":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	var got []*chat.Event
+	conn := NewConnector(func(ev *chat.Event) {
+		got = append(got, ev)
+	}, nil, nil)
+	conn.baseURL = srv.URL
+
+	conn.streamLiveChat(context.Background(), StreamInfo{VideoID: "vid-fallback"}, "apiKey", "INITIAL_TOP_CONT")
+
+	if len(got) != 1 || got[0].ID != "fallback-msg" {
+		t.Fatalf("expected fallback to default Top chat page on reload error, got %+v", got)
+	}
+}
+
+func TestConnector_TransientPollErrorsRetryAndFatalErrorsExit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries 429 and 503 then recovers", func(t *testing.T) {
+		t.Parallel()
+		var attempts atomic.Int32
+		nowUsec := strconv.FormatInt(time.Now().UnixMicro(), 10)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			switch n {
+			case 1:
+				w.WriteHeader(http.StatusTooManyRequests)
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				_, _ = fmt.Fprintf(w, `{
+					"continuationContents": {
+						"liveChatContinuation": {
+							"continuations": [],
+							"actions": [
+								{"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"id": "recovered-msg", "timestampUsec": %q, "authorName": {"simpleText": "Survivor"}, "message": {"simpleText": "Back online"}}}}}
+							]
+						}
+					}
+				}`, nowUsec)
+			}
+		}))
+		defer srv.Close()
+
+		var got []*chat.Event
+		conn := NewConnector(func(ev *chat.Event) {
+			got = append(got, ev)
+		}, nil, nil)
+		conn.baseURL = srv.URL
+		conn.transientBackoffBase = 5 * time.Millisecond
+
+		conn.streamLiveChat(context.Background(), StreamInfo{VideoID: "vid-retry"}, "apiKey", "CONT_1")
+
+		if attempts.Load() != 3 {
+			t.Fatalf("expected 3 attempts (429 -> 503 -> 200), got %d", attempts.Load())
+		}
+		if len(got) != 1 || got[0].ID != "recovered-msg" {
+			t.Fatalf("expected recovered message after transient errors, got %+v", got)
+		}
+	})
+
+	t.Run("exits immediately on HTTP 400", func(t *testing.T) {
+		t.Parallel()
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		conn := NewConnector(nil, nil, nil)
+		conn.baseURL = srv.URL
+		conn.transientBackoffBase = 5 * time.Millisecond
+
+		conn.streamLiveChat(context.Background(), StreamInfo{VideoID: "vid-400"}, "apiKey", "BAD_CONT")
+
+		if attempts.Load() != 1 {
+			t.Fatalf("expected HTTP 400 to exit without retry (1 attempt), got %d", attempts.Load())
+		}
+	})
+}
+
+func TestComputePollSleepRateLimitAndRetryAfter(t *testing.T) {
+	t.Parallel()
+
+	if got := computePollSleep(1500*time.Millisecond, 0, 300*time.Millisecond, 250*time.Millisecond); got != 1200*time.Millisecond {
+		t.Errorf("computePollSleep with RTT subtraction = %v, want 1.2s", got)
+	}
+	if got := computePollSleep(1500*time.Millisecond, 0, 1800*time.Millisecond, 250*time.Millisecond); got != 250*time.Millisecond {
+		t.Errorf("computePollSleep minGap clamp = %v, want 250ms", got)
+	}
+	if got := computePollSleep(1500*time.Millisecond, 3500*time.Millisecond, 200*time.Millisecond, 250*time.Millisecond); got != 3300*time.Millisecond {
+		t.Errorf("computePollSleep with rateLimitFloor = %v, want 3.3s", got)
+	}
+
+	floor := nextRateLimitFloor(0)
+	if floor != 2500*time.Millisecond {
+		t.Errorf("first rateLimitFloor = %v, want 2.5s", floor)
+	}
+	floor = nextRateLimitFloor(floor)
+	if floor != 3500*time.Millisecond {
+		t.Errorf("second rateLimitFloor = %v, want 3.5s", floor)
+	}
+	for range 5 {
+		floor = nextRateLimitFloor(floor)
+	}
+	if floor != maxTimedPollDelay {
+		t.Errorf("capped rateLimitFloor = %v, want %v", floor, maxTimedPollDelay)
+	}
+
+	if got := parseRetryAfterHeader("4"); got != 4*time.Second {
+		t.Errorf("parseRetryAfterHeader(4) = %v, want 4s", got)
+	}
+	if got := parseRetryAfterHeader("120"); got != maxRetryAfterWait {
+		t.Errorf("parseRetryAfterHeader(120) = %v, want %v", got, maxRetryAfterWait)
+	}
+	if got := parseRetryAfterHeader("invalid"); got != 0 {
+		t.Errorf("parseRetryAfterHeader(invalid) = %v, want 0", got)
+	}
+	futureDate := time.Now().UTC().Add(5 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfterHeader(futureDate); got <= 0 || got > 6*time.Second {
+		t.Errorf("parseRetryAfterHeader(HTTP-date) = %v, expected in (0, 6s]", got)
 	}
 }
