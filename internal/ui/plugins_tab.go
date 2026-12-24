@@ -535,7 +535,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 
 	if p.State == pluginhost.StatusAwaitingTrust && p.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE {
 		body = append(body, NewCalloutBanner(
-			"Security Notice: Native plugins run unsandboxed with your Windows user permissions. Verify publisher and fingerprint before approving.",
+			"Security Notice: Native plugins run unsandboxed with your user permissions. Verify publisher and fingerprint before approving.",
 			badgeAmber,
 		))
 	}
@@ -589,7 +589,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 				publisher = "Unknown Publisher"
 			}
 			msg := fmt.Sprintf(
-				"Native plugin %q runs outside the WebAssembly sandbox with your Windows user permissions.\n\nPublisher: %s\nPlugin ID: %s\nManifest: %s\nBinary: %s\nSHA-256: %s\n\nTrust and launch this binary?",
+				"Native plugin %q runs outside the WebAssembly sandbox with your user permissions.\n\nPublisher: %s\nPlugin ID: %s\nManifest: %s\nBinary: %s\nSHA-256: %s\n\nTrust and launch this binary?",
 				p.Name,
 				publisher,
 				p.UUID,

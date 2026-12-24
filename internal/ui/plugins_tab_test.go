@@ -86,6 +86,30 @@ func TestSettingsPluginsTabVisibilityAndTrustRefresh(t *testing.T) {
 	require.True(t, slices.Contains(view.subTabs.Items, view.pluginsTabItem), "expected Plugins sub-tab to always be visible")
 	require.NotNil(t, view.pluginsTab)
 	require.Len(t, view.pluginsTab.cardsBox.Objects, 1)
+
+	cardTexts, cardButtons, _, _ := inspectCuratedOverlay(view.pluginsTab.cardsBox.Objects[0])
+	require.Contains(t, cardTexts, "Security Notice: Native plugins run unsandboxed with your user permissions. Verify publisher and fingerprint before approving.")
+	for _, txt := range cardTexts {
+		require.NotContains(t, txt, "Windows user permissions")
+	}
+
+	require.Contains(t, cardButtons, "Review & Approve…")
+	var dialogTexts []string
+	fyne.DoAndWait(func() {
+		test.Tap(cardButtons["Review & Approve…"])
+		top := w.Canvas().Overlays().Top()
+		require.NotNil(t, top)
+		dialogTexts, _, _, _ = inspectCuratedOverlay(top)
+		top.Hide()
+	})
+	foundDialogNotice := false
+	for _, txt := range dialogTexts {
+		require.NotContains(t, txt, "Windows user permissions")
+		if strings.Contains(txt, "runs outside the WebAssembly sandbox with your user permissions.") {
+			foundDialogNotice = true
+		}
+	}
+	require.True(t, foundDialogNotice, "expected Trust Native Plugin dialog to mention OS-agnostic user permissions, got: %v", dialogTexts)
 }
 
 func inspectCuratedOverlay(obj fyne.CanvasObject) (texts []string, buttons map[string]*widget.Button, links []string, popupWidth float32) {
@@ -309,6 +333,10 @@ func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
 		require.Contains(t, finalTexts, "WASM • Sandboxed")
 		require.Contains(t, finalTexts, "Native Helper")
 		require.Contains(t, finalTexts, "Native • Unsandboxed")
+		require.Contains(t, finalTexts, "Runs unsandboxed with your user permissions.")
+		for _, txt := range finalTexts {
+			require.NotContains(t, txt, "Windows user permissions")
+		}
 		require.Contains(t, finalTexts, "2 Available")
 		require.Contains(t, finalLinks, "Project Page ↗")
 		require.Contains(t, finalButtons, "Install")
