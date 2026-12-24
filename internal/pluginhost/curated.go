@@ -242,6 +242,7 @@ func (m *Manager) probeWASMManifest(path string) (*pluginv1.Manifest, error) {
 		return nil, err
 	}
 	probe := &pluginEntry{
+		mgr:     m,
 		name:    filepath.Base(path),
 		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
 		path:    path,

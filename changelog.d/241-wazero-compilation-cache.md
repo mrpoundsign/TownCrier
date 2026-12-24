@@ -1,0 +1,9 @@
+### Added
+- **Persistent `wazero` WASM Compilation Cache & Automatic Pruning (`internal/pluginhost`, `pkg/config`, `internal/app`)**: Wired a shared `wazero.NewCompilationCacheWithDir` into `pluginhost.Manager` backed by the machine-local cache directory (`%LOCALAPPDATA%\com.github.mrpoundsign.towncrier\cache\wasm` on Windows, `~/.cache/com.github.mrpoundsign.towncrier/cache/wasm` on Linux, `~/Library/Caches/com.github.mrpoundsign.towncrier/cache/wasm` on macOS; isolated under `<config-dir>/cache/wasm` for `--config-dir` and tests, and in-memory only for memory stores). Eliminates redundant WASM-to-native recompilation across TownCrier restarts, hot reloads, curated install probes, and `max_memory_mb > 32` re-instantiations, while properly releasing `CompiledModule` references on shutdown and automatically pruning stale `wazero-*` version directories, orphaned wazero `*.tmp` files, and oldest entries over the cache budget (256 MiB / 64 entries).
+
+### Fixed
+- **Async Plugin Lifecycle & Crash Isolation (`internal/ui`, `internal/pluginhost`)**:
+  - Moved plugin reloads, restarts, enable/disable toggles, and native trust actions in **Settings → Plugins** (`PluginsTabView`) onto background goroutines with panic recovery so reloading a WASM or native plugin never freezes the UI thread or crashes TownCrier.
+  - Hardened `stopEntry` and `wasmBackend.Close` to mark stopped/closing immediately, hold the WASM call lock until `wazero.Runtime.Close()` completes, and drain the event worker cleanly.
+  - Cleared `nativeBackend` `OnConfigAction` file overrides synchronously in `readLoop` upon response receipt so follow-up host calls cannot race against stale overrides.
+  - Added panic recovery across plugin dispatch, timer, event worker, native IPC, `handleHostCall`, and status/UI update listener boundaries so a misbehaving plugin or callback isolates cleanly to an error state without terminating TownCrier.

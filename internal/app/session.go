@@ -478,6 +478,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 
 	pluginBaseDir := ""
 	pluginKVPath := ":memory:"
+	pluginWasmCacheDir := ""
 	botDBPath := ":memory:"
 	botDataDir := ""
 	if loc := strings.TrimSpace(configStore.Location()); loc != "" && loc != "memory" {
@@ -486,6 +487,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		pluginKVPath = filepath.Join(pluginBaseDir, "plugins_kv.db")
 		botDataDir = filepath.Join(baseDir, "bot-data")
 		botDBPath = filepath.Join(baseDir, "bot_state.db")
+	}
+	if cacheDir := config.StoreCacheDir(configStore); cacheDir != "" {
+		pluginWasmCacheDir = filepath.Join(cacheDir, "wasm")
 	}
 	s.botDataDir = botDataDir
 
@@ -646,6 +650,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	s.pluginMgr = pluginhost.NewManager(pluginhost.Options{
 		BaseDir:        pluginBaseDir,
 		KVDBPath:       pluginKVPath,
+		WasmCacheDir:   pluginWasmCacheDir,
 		PluginWorkDirs: pluginWorkDirs,
 		Secrets:        store,
 		Callbacks: pluginhost.HostCallbacks{

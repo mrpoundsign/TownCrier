@@ -133,6 +133,7 @@ type nativeBackend struct {
 
 	configActionMu      sync.Mutex
 	overridesMu         sync.RWMutex
+	activeConfigReqID   uint64
 	activeFileOverrides map[string]string
 
 	lifeCtx    context.Context
@@ -325,6 +326,7 @@ func pipeOutputToLogs(r io.Reader, logs *logBuffer, stream string) {
 
 func (b *nativeBackend) readLoop() {
 	defer b.handleDisconnect()
+	defer recoverPluginPanic(b.entry, b.mgr, "native.readLoop", nil)
 	for {
 		var pEnv pluginv1.PluginEnvelope
 		if err := pluginsdk.ReadFrame(b.conn, &pEnv); err != nil {
@@ -345,6 +347,12 @@ func (b *nativeBackend) readLoop() {
 				delete(b.pending, pEnv.GetRequestId())
 			}
 			b.pendMu.Unlock()
+			b.overridesMu.Lock()
+			if b.activeConfigReqID != 0 && pEnv.GetRequestId() == b.activeConfigReqID {
+				b.activeFileOverrides = nil
+				b.activeConfigReqID = 0
+			}
+			b.overridesMu.Unlock()
 			if ok && ch != nil {
 				ch <- &pEnv
 			}
@@ -359,6 +367,7 @@ func (b *nativeBackend) readLoop() {
 				b.overridesMu.RUnlock()
 			}
 			go func() {
+				defer recoverPluginPanic(b.entry, b.mgr, "native.hostCall", nil)
 				resp := b.mgr.handleHostCall(callCtx, b.entry, envCopy)
 				_ = b.writeEnvelope(&pluginv1.HostEnvelope{
 					RequestId: envCopy.GetRequestId(),
@@ -370,6 +379,8 @@ func (b *nativeBackend) readLoop() {
 }
 
 func (b *nativeBackend) waitProcess() {
+	defer close(b.doneCh)
+	defer recoverPluginPanic(b.entry, b.mgr, "native.waitProcess", nil)
 	err := b.cmd.Wait()
 	b.pendMu.Lock()
 	intentional := b.closed
@@ -386,7 +397,6 @@ func (b *nativeBackend) waitProcess() {
 		})
 		b.mgr.notifyStatusChange()
 	}
-	close(b.doneCh)
 }
 
 func (b *nativeBackend) handleDisconnect() {
@@ -411,21 +421,25 @@ func (b *nativeBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope
 	if env == nil {
 		return nil, errors.New("nil HostEnvelope")
 	}
+	reqID := b.nextID.Add(1)
 	if _, isCfg := env.Payload.(*pluginv1.HostEnvelope_OnConfigAction); isCfg {
 		b.configActionMu.Lock()
 		defer b.configActionMu.Unlock()
 		if ov, ok := ctx.Value(configActionFileOverridesContextKey{}).(map[string]string); ok && len(ov) > 0 {
 			b.overridesMu.Lock()
+			b.activeConfigReqID = reqID
 			b.activeFileOverrides = maps.Clone(ov)
 			b.overridesMu.Unlock()
 			defer func() {
 				b.overridesMu.Lock()
-				b.activeFileOverrides = nil
+				if b.activeConfigReqID == reqID {
+					b.activeFileOverrides = nil
+					b.activeConfigReqID = 0
+				}
 				b.overridesMu.Unlock()
 			}()
 		}
 	}
-	reqID := b.nextID.Add(1)
 	env.RequestId = reqID
 
 	timeout := nativeCallTimeout
