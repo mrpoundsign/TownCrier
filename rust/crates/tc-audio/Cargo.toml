@@ -11,5 +11,8 @@ rustfft = { workspace = true }
 symphonia = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,0 +1,37 @@
+[package]
+name = "tc-ui-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+image = { workspace = true }
+parking_lot = { workspace = true }
+serde_json = { workspace = true }
+tc-app = { workspace = true }
+tc-audio = { workspace = true }
+tc-bot = { workspace = true }
+tc-chat = { workspace = true }
+tc-config = { workspace = true }
+tc-eventlog = { workspace = true }
+tc-pluginhost = { workspace = true }
+tc-proto = { workspace = true }
+tc-remote = { workspace = true }
+tc-secrets = { workspace = true }
+tc-tts = { workspace = true }
+tc-ui-bot = { workspace = true }
+tc-ui-dashboard = { workspace = true }
+tc-ui-kit = { workspace = true }
+tc-ui-logs = { workspace = true }
+tc-ui-plugins = { workspace = true }
+tc-ui-settings = { workspace = true }
+tc-ui-viewers = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
+tempfile = { workspace = true }

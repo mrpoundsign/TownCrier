@@ -173,6 +173,7 @@ pub fn make_preview_blend(b: &CustomVoiceBlend) -> Result<CustomVoiceBlend> {
         voice_b: voice_b.to_string(),
         weight_b: clamp_blend_weight(b.weight_b),
         gender: b.gender.trim().to_ascii_lowercase(),
+        pitch: tc_config::clamp_pitch_semitones(b.pitch),
     })
 }
 
@@ -246,6 +247,14 @@ pub fn custom_voice_blend_by_id(voice_id_or_label: &str) -> Option<CustomVoiceBl
         }
     }
     auto_voice_blend_by_id(voice_id_or_label)
+}
+
+/// Returns the baked-in pitch offset in semitones for a registered custom voice blend,
+/// or `0.0` for standard voices and unpitched blends.
+pub fn custom_blend_pitch(voice_id_or_label: &str) -> f32 {
+    custom_voice_blend_by_id(voice_id_or_label)
+        .map(|b| tc_config::clamp_pitch_semitones(b.pitch))
+        .unwrap_or(0.0)
 }
 
 /// Returns voice options for registered manual blends belonging to `family`.

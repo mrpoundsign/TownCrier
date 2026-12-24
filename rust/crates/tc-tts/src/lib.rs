@@ -19,6 +19,7 @@ pub mod onnx_metadata;
 pub mod presets;
 pub mod remote_engine;
 pub mod sherpa;
+pub mod sync_adapter;
 
 pub use audit::*;
 pub use auto_blend::*;
@@ -34,6 +35,7 @@ pub use onnx_metadata::*;
 pub use presets::*;
 pub use remote_engine::*;
 pub use sherpa::*;
+pub use sync_adapter::*;
 
 #[cfg(test)]
 mod tests_auto_blend;

@@ -1,0 +1,37 @@
+[package]
+name = "tc-ui-settings-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+egui = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tc-app = { workspace = true }
+tc-audio = { workspace = true }
+tc-backup = { workspace = true }
+tc-bots = { workspace = true }
+tc-chat = { workspace = true }
+tc-config = { workspace = true }
+tc-eventlog = { workspace = true }
+tc-logging = { workspace = true }
+tc-phrase = { workspace = true }
+tc-remote = { workspace = true }
+tc-secrets = { workspace = true }
+tc-streamdeck = { workspace = true }
+tc-stt = { workspace = true }
+tc-translate = { workspace = true }
+tc-tts = { workspace = true }
+tc-ui-kit = { workspace = true }
+tc-ws = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { workspace = true }
+tempfile = { workspace = true }

@@ -244,6 +244,7 @@ async fn loop_break_and_continue_modes() {
             enabled: true,
             variables: vec![BotVariableDef {
                 name: "i".into(),
+                group: String::new(),
                 scope: "action".into(),
                 kind: "int".into(),
                 default_value: "0".into(),
@@ -1331,6 +1332,7 @@ async fn engine_concurrent_actions_vars_sync_and_close_race() {
     }];
     cfg.bot.variables = vec![BotVariableDef {
         name: "hits".into(),
+        group: String::new(),
         kind: "int".into(),
         scope: "session".into(),
         default_value: "0".into(),
@@ -1962,6 +1964,7 @@ async fn sensitive_variable_trace_masking_and_live_interpolation() {
     cfg.bot.variables = vec![
         BotVariableDef {
             name: "apiKey".into(),
+            group: String::new(),
             scope: "global".into(),
             kind: "string".into(),
             default_value: "init-key".into(),
@@ -1969,6 +1972,7 @@ async fn sensitive_variable_trace_masking_and_live_interpolation() {
         },
         BotVariableDef {
             name: "sessToken".into(),
+            group: String::new(),
             scope: "session".into(),
             kind: "string".into(),
             default_value: "init-tok".into(),
@@ -1981,6 +1985,7 @@ async fn sensitive_variable_trace_masking_and_live_interpolation() {
         enabled: true,
         variables: vec![BotVariableDef {
             name: "localSec".into(),
+            group: String::new(),
             scope: "action".into(),
             kind: "string".into(),
             default_value: "loc-init".into(),

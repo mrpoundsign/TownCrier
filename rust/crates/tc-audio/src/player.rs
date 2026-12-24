@@ -119,7 +119,7 @@ fn system_time_to_nanos(t: SystemTime) -> i64 {
 /// Panic mute (`stop()` / `panic_stop()`) flips atomic flags without blocking the render
 /// callback so audio zeroes out immediately (<15 µs).
 pub struct SoftwarePlayer {
-    sample_rate: u32,
+    sample_rate: AtomicU32,
     strict_device: bool,
     state: Mutex<PlayerBufferState>,
 
@@ -158,7 +158,7 @@ impl SoftwarePlayer {
             default_sample_rate
         };
         let p = Self {
-            sample_rate: sr,
+            sample_rate: AtomicU32::new(sr),
             strict_device,
             state: Mutex::new(PlayerBufferState {
                 target_dev_hex: target_device_id_hex.to_string(),
@@ -198,7 +198,14 @@ impl SoftwarePlayer {
 
     /// Returns the configured sample rate in Hz.
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.sample_rate.load(Ordering::Acquire)
+    }
+
+    /// Updates the player's output sample rate in Hz (ignores `0`).
+    pub fn set_sample_rate(&self, sample_rate: u32) {
+        if sample_rate > 0 {
+            self.sample_rate.store(sample_rate, Ordering::Release);
+        }
     }
 
     /// Returns the currently targeted device ID string.
@@ -491,8 +498,9 @@ impl Player for SoftwarePlayer {
         }
         self.recover_stopped_device_if_needed();
 
-        let target_rate = if self.sample_rate > 0 {
-            self.sample_rate as i32
+        let target_rate = self.sample_rate() as i32;
+        let target_rate = if target_rate > 0 {
+            target_rate
         } else {
             sample_rate
         };
@@ -556,7 +564,7 @@ impl Player for SoftwarePlayer {
             guard.cursor = 0;
             return;
         }
-        let threshold = (self.sample_rate as usize) * 2 / 2; // 500 ms in interleaved stereo samples
+        let threshold = (self.sample_rate() as usize) * 2 / 2; // 500 ms in interleaved stereo samples
         let mut current_idx = 0usize;
         for (i, &b) in guard.sentence_boundaries.iter().enumerate() {
             if b <= guard.cursor {
@@ -711,11 +719,9 @@ impl StereoPlayer for SoftwarePlayer {
         self.recover_stopped_device_if_needed();
 
         let owned;
-        let data = if sample_rate > 0
-            && self.sample_rate > 0
-            && sample_rate != (self.sample_rate as i32)
-        {
-            owned = resample_stereo_pcm(interleaved_stereo, sample_rate, self.sample_rate as i32);
+        let my_rate = self.sample_rate();
+        let data = if sample_rate > 0 && my_rate > 0 && sample_rate != (my_rate as i32) {
+            owned = resample_stereo_pcm(interleaved_stereo, sample_rate, my_rate as i32);
             owned.as_slice()
         } else {
             interleaved_stereo

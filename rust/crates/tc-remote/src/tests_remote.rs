@@ -388,6 +388,7 @@ fn make_test_blend(idx: usize, w: f32) -> CustomVoiceBlend {
         voice_b: "am_adam".to_string(),
         weight_b: w,
         gender: String::new(),
+        pitch: 0.0,
     }
 }
 
@@ -494,6 +495,7 @@ async fn test_server_ensure_models_wait_and_blend_isolation() {
         voice_b: "am_adam".to_string(),
         weight_b: 0.35,
         gender: String::new(),
+        pitch: 0.0,
     };
     let blend_b = CustomVoiceBlend {
         id: "kokoro_blend:shared_name".to_string(),
@@ -503,6 +505,7 @@ async fn test_server_ensure_models_wait_and_blend_isolation() {
         voice_b: "bf_emma".to_string(),
         weight_b: 0.65,
         gender: String::new(),
+        pitch: 0.0,
     };
 
     cli.ensure_models(EnsureModelsRequest {

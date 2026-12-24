@@ -607,6 +607,7 @@ pub fn generate_auto_blends<S1: AsRef<str>, S2: AsRef<str>>(
                 voice_b: pair.voice_b.clone(),
                 weight_b: pair.weight_b,
                 gender: "f".to_string(),
+                pitch: 0.0,
             });
         }
         for (i, pair) in p.masc_pairs.iter().take(masc_quotas[idx]).enumerate() {
@@ -622,6 +623,7 @@ pub fn generate_auto_blends<S1: AsRef<str>, S2: AsRef<str>>(
                 voice_b: pair.voice_b.clone(),
                 weight_b: pair.weight_b,
                 gender: "m".to_string(),
+                pitch: 0.0,
             });
         }
         for (i, pair) in p.neut_pairs.iter().take(neut_quotas[idx]).enumerate() {
@@ -637,6 +639,7 @@ pub fn generate_auto_blends<S1: AsRef<str>, S2: AsRef<str>>(
                 voice_b: pair.voice_b.clone(),
                 weight_b: pair.weight_b,
                 gender: "n".to_string(),
+                pitch: 0.0,
             });
         }
     }

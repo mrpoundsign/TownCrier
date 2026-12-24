@@ -929,15 +929,25 @@ pub async fn download_model_family(
     use_gpu: bool,
     on_progress: Option<DownloadProgressFunc>,
 ) -> Result<()> {
-    download_model_family_inner(
+    download_model_family_with_cancel(
         kokoro_dir,
         family,
         use_gpu,
-        false,
         Arc::new(AtomicBool::new(false)),
         on_progress,
     )
     .await
+}
+
+/// Downloads and extracts the archive for `family` with cooperative cancellation support.
+pub async fn download_model_family_with_cancel(
+    kokoro_dir: &Path,
+    family: &str,
+    use_gpu: bool,
+    cancel: Arc<AtomicBool>,
+    on_progress: Option<DownloadProgressFunc>,
+) -> Result<()> {
+    download_model_family_inner(kokoro_dir, family, use_gpu, false, cancel, on_progress).await
 }
 
 /// Forces re-download and extraction of the latest archive(s) for `family`.

@@ -398,6 +398,7 @@ fn classify_voice_gender_custom_blends() {
             voice_b: "am_adam".into(),
             weight_b: 0.5,
             gender: "n".into(),
+            pitch: 0.0,
         },
         CustomVoiceBlend {
             id: "kokoro_blend:auto_fem".into(),
@@ -447,6 +448,7 @@ fn neutral_voice_routing_and_prefer_neutral_policy() {
             voice_b: "supertonic:f1".into(),
             weight_b: 0.50,
             gender: "n".into(),
+            pitch: 0.0,
         },
         CustomVoiceBlend {
             id: "supertonic_blend:auto_n_02".into(),
@@ -456,6 +458,7 @@ fn neutral_voice_routing_and_prefer_neutral_policy() {
             voice_b: "supertonic:f2".into(),
             weight_b: 0.50,
             gender: "n".into(),
+            pitch: 0.0,
         },
     ]);
 

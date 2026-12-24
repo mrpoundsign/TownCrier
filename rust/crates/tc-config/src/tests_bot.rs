@@ -505,6 +505,7 @@ fn test_sensitive_variable_helpers_and_clone() {
         variables: vec![
             BotVariableDef {
                 name: "apiKey".into(),
+                group: String::new(),
                 scope: "global".into(),
                 kind: "string".into(),
                 default_value: "sec-1".into(),
@@ -512,6 +513,7 @@ fn test_sensitive_variable_helpers_and_clone() {
             },
             BotVariableDef {
                 name: "sessTok".into(),
+                group: String::new(),
                 scope: "session".into(),
                 kind: "string".into(),
                 default_value: "tok-2".into(),
@@ -519,6 +521,7 @@ fn test_sensitive_variable_helpers_and_clone() {
             },
             BotVariableDef {
                 name: "publicVar".into(),
+                group: String::new(),
                 scope: "global".into(),
                 kind: "string".into(),
                 default_value: "hello".into(),
@@ -531,6 +534,7 @@ fn test_sensitive_variable_helpers_and_clone() {
             variables: vec![
                 BotVariableDef {
                     name: "localSec".into(),
+                    group: String::new(),
                     scope: "action".into(),
                     kind: "string".into(),
                     default_value: "loc".into(),
@@ -538,6 +542,7 @@ fn test_sensitive_variable_helpers_and_clone() {
                 },
                 BotVariableDef {
                     name: "localPub".into(),
+                    group: String::new(),
                     scope: "action".into(),
                     kind: "string".into(),
                     default_value: "pub".into(),

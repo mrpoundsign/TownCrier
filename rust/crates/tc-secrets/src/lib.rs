@@ -109,33 +109,88 @@ impl OsKeyringProvider {
     }
 }
 
+/// Returns the Windows Credential Manager `TargetName` matching Go's
+/// `github.com/zalando/go-keyring` format (`"{service}:{user}"`).
+#[allow(dead_code)]
+fn windows_go_target_name(service: &str, user: &str) -> String {
+    format!("{service}:{user}")
+}
+
+/// Decodes a Windows Credential Manager secret blob written by either Go's
+/// `go-keyring` (raw UTF-8 bytes) or Rust's `keyring::Entry::set_password` (UTF-16LE).
+#[allow(dead_code)]
+fn decode_windows_credential_bytes(bytes: &[u8]) -> Result<String, SecretError> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    if !bytes.contains(&0) {
+        if let Ok(utf8) = String::from_utf8(bytes.to_vec()) {
+            return Ok(utf8);
+        }
+    }
+    if bytes.len().is_multiple_of(2) {
+        let mut units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        if let Ok(utf16) = String::from_utf16(&units) {
+            return Ok(utf16);
+        }
+    }
+    String::from_utf8(bytes.to_vec())
+        .map_err(|e| SecretError::Backend(format!("invalid credential encoding: {e}")))
+}
+
 #[cfg(windows)]
 impl KeyringProvider for OsKeyringProvider {
     fn set(&self, service: &str, user: &str, password: &str) -> Result<(), SecretError> {
-        let entry =
-            keyring::Entry::new(service, user).map_err(|e| SecretError::Backend(e.to_string()))?;
+        let target = windows_go_target_name(service, user);
+        let entry = keyring::Entry::new_with_target(&target, service, user)
+            .map_err(|e| SecretError::Backend(e.to_string()))?;
         entry
-            .set_password(password)
+            .set_secret(password.as_bytes())
             .map_err(|e| SecretError::Backend(e.to_string()))
     }
 
     fn get(&self, service: &str, user: &str) -> Result<String, SecretError> {
-        let entry =
+        let target = windows_go_target_name(service, user);
+        let go_entry = keyring::Entry::new_with_target(&target, service, user)
+            .map_err(|e| SecretError::Backend(e.to_string()))?;
+        match go_entry.get_secret() {
+            Ok(bytes) => return decode_windows_credential_bytes(&bytes),
+            Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(SecretError::Backend(e.to_string())),
+        }
+
+        // Fall back to keyring-rs's default `{user}.{service}` target name.
+        let legacy_entry =
             keyring::Entry::new(service, user).map_err(|e| SecretError::Backend(e.to_string()))?;
-        match entry.get_password() {
-            Ok(val) => Ok(val),
+        match legacy_entry.get_secret() {
+            Ok(bytes) => decode_windows_credential_bytes(&bytes),
             Err(keyring::Error::NoEntry) => Err(SecretError::NotFound),
             Err(e) => Err(SecretError::Backend(e.to_string())),
         }
     }
 
     fn delete(&self, service: &str, user: &str) -> Result<(), SecretError> {
-        let entry =
-            keyring::Entry::new(service, user).map_err(|e| SecretError::Backend(e.to_string()))?;
-        match entry.delete_credential() {
-            Ok(()) => Ok(()),
-            Err(keyring::Error::NoEntry) => Err(SecretError::NotFound),
-            Err(e) => Err(SecretError::Backend(e.to_string())),
+        let target = windows_go_target_name(service, user);
+        let go_entry = keyring::Entry::new_with_target(&target, service, user)
+            .map_err(|e| SecretError::Backend(e.to_string()))?;
+        let primary_res = go_entry.delete_credential();
+
+        let legacy_res = keyring::Entry::new(service, user)
+            .ok()
+            .map(|e| e.delete_credential());
+
+        match (primary_res, legacy_res) {
+            (Ok(()), _) | (Err(keyring::Error::NoEntry), Some(Ok(()))) => Ok(()),
+            (Err(keyring::Error::NoEntry), _) => Err(SecretError::NotFound),
+            (Err(e), _) => Err(SecretError::Backend(e.to_string())),
         }
     }
 }
@@ -505,5 +560,45 @@ mod tests {
         let store: MemoryKeyring = MemoryKeyring::new();
         store.set("k", "v").expect("set should succeed");
         assert_eq!(store.get("k").expect("get should succeed"), "v");
+    }
+
+    #[test]
+    fn windows_go_target_name_matches_go_keyring() {
+        assert_eq!(
+            windows_go_target_name("TownCrier", "remote_auth_token"),
+            "TownCrier:remote_auth_token"
+        );
+        assert_eq!(
+            windows_go_target_name("TownCrier", "twitch_oauth"),
+            "TownCrier:twitch_oauth"
+        );
+    }
+
+    #[test]
+    fn decode_windows_credential_bytes_handles_utf8_utf16_and_empty() {
+        assert_eq!(decode_windows_credential_bytes(&[]).unwrap(), "");
+        assert_eq!(
+            decode_windows_credential_bytes(b"tok_abc123").unwrap(),
+            "tok_abc123"
+        );
+        assert_eq!(
+            decode_windows_credential_bytes("s3crét🔑".as_bytes()).unwrap(),
+            "s3crét🔑"
+        );
+
+        let mut utf16_bytes = Vec::new();
+        for unit in "rust_secret".encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            decode_windows_credential_bytes(&utf16_bytes).unwrap(),
+            "rust_secret"
+        );
+
+        utf16_bytes.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            decode_windows_credential_bytes(&utf16_bytes).unwrap(),
+            "rust_secret"
+        );
     }
 }

@@ -41,6 +41,20 @@ members = [
     "crates/tc-app",
     # Wave 7 (Cross-language parity & benchmarks)
     "crates/tc-bench",
+    # Wave 8 (Desktop UI)
+    "crates/tc-ui-kit",
+    "crates/tc-ui-dashboard",
+    "crates/tc-ui-logs",
+    "crates/tc-ui-viewers",
+    "crates/tc-ui-platforms",
+    "crates/tc-ui-voice-subtitles",
+    "crates/tc-ui-overlays",
+    "crates/tc-ui-bot",
+    "crates/tc-ui-plugins",
+    "crates/tc-ui-settings-core",
+    "crates/tc-ui-settings",
+    "crates/tc-ui-shell",
+    "crates/tc-desktop",
 ]
 
 [workspace.package]
@@ -76,6 +90,22 @@ tc-platform-tiktok = { path = "crates/tc-platform-tiktok" }
 tc-pluginhost = { path = "crates/tc-pluginhost" }
 tc-bot = { path = "crates/tc-bot" }
 tc-ws = { path = "crates/tc-ws" }
+tc-backup = { path = "crates/tc-backup" }
+tc-singleinstance = { path = "crates/tc-singleinstance" }
+tc-streamdeck = { path = "crates/tc-streamdeck" }
+tc-app = { path = "crates/tc-app" }
+tc-ui-kit = { path = "crates/tc-ui-kit" }
+tc-ui-dashboard = { path = "crates/tc-ui-dashboard" }
+tc-ui-logs = { path = "crates/tc-ui-logs" }
+tc-ui-viewers = { path = "crates/tc-ui-viewers" }
+tc-ui-platforms = { path = "crates/tc-ui-platforms" }
+tc-ui-voice-subtitles = { path = "crates/tc-ui-voice-subtitles" }
+tc-ui-overlays = { path = "crates/tc-ui-overlays" }
+tc-ui-bot = { path = "crates/tc-ui-bot" }
+tc-ui-plugins = { path = "crates/tc-ui-plugins" }
+tc-ui-settings-core = { path = "crates/tc-ui-settings-core" }
+tc-ui-settings = { path = "crates/tc-ui-settings" }
+tc-ui-shell = { path = "crates/tc-ui-shell" }
 
 # Async & networking (pure-Rust rustls, NO openssl/native-tls)
 tokio = { version = "1", features = ["full"] }
@@ -127,6 +157,7 @@ wasmtime = "27"
 wasmtime-wasi = "27"
 
 # Audio & DSP
+cpal = "0.18"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "pcm", "wav", "isomp4"] }
 ringbuf = "0.4"
 rustfft = "6"
@@ -150,8 +181,27 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Desktop GUI (egui / eframe)
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
+egui_kittest = "0.38"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+tray-icon = "0.29"
+rfd = "0.18"
 
 # Benchmarking & testing
 criterion = { version = "0.5", features = ["async_tokio"] }

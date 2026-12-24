@@ -26,6 +26,38 @@ pub const MIN_WINDOW_HEIGHT: i32 = 600;
 pub const MAX_WINDOW_WIDTH: i32 = 7680;
 pub const MAX_WINDOW_HEIGHT: i32 = 4320;
 
+/// Minimum supported TTS pitch shift in semitones (-1 octave).
+pub const MIN_PITCH_SEMITONES: f32 = -12.0;
+/// Maximum supported TTS pitch shift in semitones (+1 octave).
+pub const MAX_PITCH_SEMITONES: f32 = 12.0;
+
+/// Clamps a TTS pitch shift in semitones to `[-12.0, +12.0]`, sanitizing NaN/Inf to `0.0`
+/// and snapping near-zero values (`< 0.05` st) to `0.0`.
+pub fn clamp_pitch_semitones(st: f32) -> f32 {
+    if !st.is_finite() {
+        return 0.0;
+    }
+    let clamped = st.clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
+    if clamped > -0.05 && clamped < 0.05 {
+        0.0
+    } else {
+        clamped
+    }
+}
+
+pub const TIKTOK_LIKES_MODE_OFF: &str = "off";
+pub const TIKTOK_LIKES_MODE_TICKER: &str = "ticker";
+pub const TIKTOK_LIKES_MODE_FEED: &str = "feed";
+
+/// Normalizes the OBS Chat Overlay TikTok likes display mode (`"off"`, `"ticker"`, `"feed"`).
+pub fn normalize_chat_overlay_tiktok_likes_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        TIKTOK_LIKES_MODE_TICKER | "popup" | "bottom" | "compact" => TIKTOK_LIKES_MODE_TICKER,
+        TIKTOK_LIKES_MODE_FEED | "rows" | "chat" => TIKTOK_LIKES_MODE_FEED,
+        _ => TIKTOK_LIKES_MODE_OFF,
+    }
+}
+
 pub const TRANSLATION_PROVIDER_MYMEMORY: &str = "mymemory";
 pub const TRANSLATION_PROVIDER_GOOGLE: &str = "google";
 pub const TRANSLATION_PROVIDER_DEEPL: &str = "deepl";
@@ -367,6 +399,8 @@ pub struct WebSocketConfig {
     pub chat_overlay_show_tiktok_likes_counter: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub chat_overlay_show_tiktok_likes_feed: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub chat_overlay_tiktok_likes_mode: String,
     #[serde(skip_serializing_if = "is_zero_i32")]
     pub chat_overlay_fade_seconds: i32,
     #[serde(skip_serializing_if = "is_false")]
@@ -409,6 +443,7 @@ impl Default for WebSocketConfig {
             chat_overlay_scroll_direction: String::new(),
             chat_overlay_show_tiktok_likes_counter: false,
             chat_overlay_show_tiktok_likes_feed: false,
+            chat_overlay_tiktok_likes_mode: String::new(),
             chat_overlay_fade_seconds: 0,
             chat_overlay_group_messages: false,
             subtitles_overlay_enabled: false,
@@ -437,6 +472,20 @@ impl WebSocketConfig {
 }
 
 /// Master Offline Speech Recognition (Silero VAD + Whisper) subsystem config.
+impl WebSocketConfig {
+    /// Resolves the active TikTok likes display mode, migrating legacy
+    /// `chat_overlay_show_tiktok_likes_feed = true` to `TIKTOK_LIKES_MODE_TICKER`.
+    pub fn effective_chat_overlay_tiktok_likes_mode(&self) -> &'static str {
+        if !self.chat_overlay_tiktok_likes_mode.trim().is_empty() {
+            return normalize_chat_overlay_tiktok_likes_mode(&self.chat_overlay_tiktok_likes_mode);
+        }
+        if self.chat_overlay_show_tiktok_likes_feed {
+            return TIKTOK_LIKES_MODE_TICKER;
+        }
+        TIKTOK_LIKES_MODE_OFF
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceDetectionConfig {
@@ -452,6 +501,10 @@ pub struct VoiceDetectionConfig {
     pub response_voice_id: String,
     #[serde(skip_serializing_if = "is_zero_f32")]
     pub response_speed: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub response_pitch: f32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub response_output_id: String,
 }
 
 impl VoiceDetectionConfig {
@@ -462,6 +515,8 @@ impl VoiceDetectionConfig {
             && self.wake_sound_enabled.is_none()
             && self.response_voice_id.is_empty()
             && self.response_speed == 0.0
+            && self.response_pitch == 0.0
+            && self.response_output_id.is_empty()
     }
 
     pub fn effective_wake_sound_enabled(&self) -> bool {
@@ -942,6 +997,8 @@ pub struct CustomVoiceBlend {
     pub weight_b: f32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gender: String,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub pitch: f32,
 }
 
 /// TTS engine and model configuration.
@@ -1145,6 +1202,8 @@ pub struct GlobalChatRules {
     pub avoid_reserved_chatter_voices: bool,
     pub default_voice: String,
     pub default_speed: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub default_pitch: f32,
 }
 
 impl Default for GlobalChatRules {
@@ -1172,6 +1231,7 @@ impl Default for GlobalChatRules {
             avoid_reserved_chatter_voices: false,
             default_voice: "supertonic:f1".to_string(),
             default_speed: 1.0,
+            default_pitch: 0.0,
         }
     }
 }
@@ -1239,6 +1299,8 @@ pub struct PlatformOverrides {
     pub smart_gender_voices: bool,
     pub default_voice: String,
     pub default_speed: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub default_pitch: f32,
 }
 
 /// Platform chat read eligibility rules.
@@ -1264,6 +1326,8 @@ pub struct NotificationEventConfig {
     pub enabled: bool,
     pub template: String,
     pub voice: String,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub pitch: f32,
     pub sound_file: String,
     pub threshold: f64,
 }
@@ -1302,6 +1366,8 @@ pub struct ViewerConfig {
     pub accounts: Vec<ViewerAccount>,
     pub voice: String,
     pub speed: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub pitch: f32,
     pub nickname: String,
     pub ignored: bool,
     pub allowed: bool,
@@ -2115,6 +2181,7 @@ pub fn normalize_custom_voice_blends(blends: &[CustomVoiceBlend]) -> Vec<CustomV
             voice_b: voice_b.to_string(),
             weight_b: w,
             gender: gender.to_string(),
+            pitch: clamp_pitch_semitones(raw.pitch),
         });
     }
     out
@@ -2362,6 +2429,7 @@ fn notif(enabled: bool, template: &str, threshold: f64) -> NotificationEventConf
         enabled,
         template: template.to_string(),
         voice: String::new(),
+        pitch: 0.0,
         sound_file: String::new(),
         threshold,
     }
@@ -2839,6 +2907,20 @@ impl Config {
         } else {
             self.voice_subtitles.obs_mute_sync_input.trim().to_string()
         }
+    }
+
+    /// Returns the effective base TTS pitch offset in semitones `[-12.0, +12.0]` for a platform.
+    pub fn effective_chat_pitch(&self, platform: &str) -> f32 {
+        let mut pitch = clamp_pitch_semitones(self.global_chat_rules.default_pitch);
+        if let Some(p) = self.platforms.get(platform) {
+            let ov = &p.overrides;
+            if normalize_voice_override_mode(&ov.voice_override_mode) == OVERRIDE_MODE_CUSTOM
+                || ov.override_rules
+            {
+                pitch = clamp_pitch_semitones(ov.default_pitch);
+            }
+        }
+        pitch
     }
 
     pub fn effective_chat_rules(&self, platform: &str) -> EffectiveChatRules {

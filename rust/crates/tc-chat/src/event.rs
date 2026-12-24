@@ -236,6 +236,8 @@ pub struct Event {
     pub reward_title: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub voice_override: String,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub pitch_override: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<serde_json::Value>,
 }
@@ -279,6 +281,7 @@ impl Default for Event {
             reward_id: String::new(),
             reward_title: String::new(),
             voice_override: String::new(),
+            pitch_override: 0.0,
             raw: None,
         }
     }
@@ -296,6 +299,10 @@ impl Event {
         }
         self.amount > 0.0
     }
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
 }
 
 /// Detects and strips IRC/Twitch CTCP `/me` framing (`"\x01ACTION <text>\x01"`).

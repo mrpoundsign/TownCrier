@@ -1147,6 +1147,7 @@ fn test_bot_variable_declarations_normalize_clone_and_round_trip() {
     cfg.bot.variables = vec![
         BotVariableDef {
             name: "  ".into(),
+            group: String::new(),
             scope: "global".into(),
             kind: "string".into(),
             default_value: "ignored".into(),
@@ -1154,6 +1155,7 @@ fn test_bot_variable_declarations_normalize_clone_and_round_trip() {
         },
         BotVariableDef {
             name: " totalHugs ".into(),
+            group: String::new(),
             scope: "global".into(),
             kind: "integer".into(),
             default_value: "10".into(),
@@ -1161,6 +1163,7 @@ fn test_bot_variable_declarations_normalize_clone_and_round_trip() {
         },
         BotVariableDef {
             name: "streamDeaths".into(),
+            group: String::new(),
             scope: "global_ephemeral".into(),
             kind: "int".into(),
             default_value: "0".into(),
@@ -1168,6 +1171,7 @@ fn test_bot_variable_declarations_normalize_clone_and_round_trip() {
         },
         BotVariableDef {
             name: "streamDeaths".into(),
+            group: String::new(),
             scope: "session".into(),
             kind: "int".into(),
             default_value: "5".into(),
@@ -1181,6 +1185,7 @@ fn test_bot_variable_declarations_normalize_clone_and_round_trip() {
         variables: vec![
             BotVariableDef {
                 name: " localStep ".into(),
+                group: String::new(),
                 scope: "global".into(),
                 kind: "float".into(),
                 default_value: "1.5".into(),
@@ -1188,6 +1193,7 @@ fn test_bot_variable_declarations_normalize_clone_and_round_trip() {
             },
             BotVariableDef {
                 name: String::new(),
+                group: String::new(),
                 scope: "action".into(),
                 kind: "string".into(),
                 default_value: "skip".into(),
@@ -1229,6 +1235,7 @@ fn test_normalize_bot_variables_auto_promotes_json_array_list() {
     cfg.bot.variables = vec![
         BotVariableDef {
             name: "streamers".into(),
+            group: String::new(),
             scope: "global".into(),
             kind: "string".into(),
             default_value: "[]".into(),
@@ -1236,6 +1243,7 @@ fn test_normalize_bot_variables_auto_promotes_json_array_list() {
         },
         BotVariableDef {
             name: "vips".into(),
+            group: String::new(),
             scope: "session".into(),
             kind: "string".into(),
             default_value: r#"["Alice"]"#.into(),
@@ -1243,6 +1251,7 @@ fn test_normalize_bot_variables_auto_promotes_json_array_list() {
         },
         BotVariableDef {
             name: "tag".into(),
+            group: String::new(),
             scope: "global".into(),
             kind: "string".into(),
             default_value: "[VIP]".into(),
@@ -1250,6 +1259,7 @@ fn test_normalize_bot_variables_auto_promotes_json_array_list() {
         },
         BotVariableDef {
             name: "empty".into(),
+            group: String::new(),
             scope: "global".into(),
             kind: "string".into(),
             default_value: String::new(),
@@ -1647,6 +1657,7 @@ fn test_custom_voice_blends_normalize_clone_and_migrate() {
             voice_b: "am_adam".into(),
             weight_b: 1.5,
             gender: "F".into(),
+            pitch: 0.0,
         },
         CustomVoiceBlend {
             id: String::new(),
@@ -1656,6 +1667,7 @@ fn test_custom_voice_blends_normalize_clone_and_migrate() {
             voice_b: "am_michael".into(),
             weight_b: -0.2,
             gender: "invalid".into(),
+            pitch: 0.0,
         },
         CustomVoiceBlend {
             id: "supertonic_blend:calm_host".into(),
@@ -1665,6 +1677,7 @@ fn test_custom_voice_blends_normalize_clone_and_migrate() {
             voice_b: "supertonic:m2".into(),
             weight_b: 0.35,
             gender: "n".into(),
+            pitch: 0.0,
         },
         CustomVoiceBlend {
             id: String::new(),
@@ -1674,6 +1687,7 @@ fn test_custom_voice_blends_normalize_clone_and_migrate() {
             voice_b: "piper:spk_1".into(),
             weight_b: 0.5,
             gender: String::new(),
+            pitch: 0.0,
         },
     ];
 
@@ -1878,6 +1892,7 @@ fn test_normalize_custom_voice_blends_caps_at_100() {
             voice_b: "am_adam".into(),
             weight_b: 0.5,
             gender: String::new(),
+            pitch: 0.0,
         })
         .collect();
     let norm = normalize_custom_voice_blends(&many);

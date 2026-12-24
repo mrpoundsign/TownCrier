@@ -16,6 +16,21 @@ pub const DEFAULT_STREAMER_BOT_ENDPOINT: &str = "/";
 pub const SECRET_STREAMER_BOT_SERVER_PASSWORD: &str = "bot_sb_server_password";
 pub const SECRET_STREAMER_BOT_BRIDGE_PASSWORD: &str = "bot_sb_bridge_password";
 
+pub const TTS_VOICE_MODE_DEFAULT: &str = "default";
+pub const TTS_VOICE_MODE_BOT: &str = "bot";
+pub const TTS_VOICE_MODE_CUSTOM: &str = "custom";
+pub const BOT_VOICE_AUDIO_OUTPUT_SENTINEL: &str = "@bot";
+
+/// Normalizes a `speak_tts` `voice_mode` string (`"bot"`, `"default"`, `"custom"`, or `""`).
+pub fn normalize_tts_voice_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        TTS_VOICE_MODE_BOT => TTS_VOICE_MODE_BOT,
+        TTS_VOICE_MODE_DEFAULT => TTS_VOICE_MODE_DEFAULT,
+        TTS_VOICE_MODE_CUSTOM => TTS_VOICE_MODE_CUSTOM,
+        _ => "",
+    }
+}
+
 pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -91,6 +106,8 @@ pub struct BotCSharpScriptDef {
 pub struct BotVariableDef {
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub scope: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
@@ -137,6 +154,8 @@ pub struct BotCommandDef {
 pub struct BotTriggerDef {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub enabled: bool,
     pub source: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -170,6 +189,8 @@ pub struct BotTriggerDef {
 pub struct BotTimerDef {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub enabled: bool,
     pub interval_seconds: i32,
     #[serde(skip_serializing_if = "is_zero_i32")]
@@ -191,6 +212,8 @@ pub struct BotTimerDef {
 pub struct BotVoiceCommandDef {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub enabled: bool,
     pub phrase: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -246,6 +269,8 @@ pub struct BotActionDef {
     pub expose_to_deck: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub queue_id: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub stop_on_error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deck_visual: Option<BotDeckVisualDef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -263,6 +288,8 @@ pub struct BotSubActionDef {
     pub id: String,
     pub kind: String,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub stop_on_error: bool,
 
     // Shared / Speech / Chat
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -272,9 +299,13 @@ pub struct BotSubActionDef {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comment_color: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub voice_mode: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub voice_id: String,
     #[serde(skip_serializing_if = "is_zero_f32")]
     pub speed: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub pitch: f32,
     #[serde(skip_serializing_if = "is_zero_i32")]
     pub priority: i32,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -904,8 +935,14 @@ fn normalize_bot_variables(vars: &[BotVariableDef], action_only: bool) -> Vec<Bo
         } else {
             v.default_value.clone()
         };
+        let group = if action_only {
+            String::new()
+        } else {
+            v.group.trim().to_string()
+        };
         let norm = BotVariableDef {
             name: name.to_string(),
+            group,
             scope: normalize_bot_var_scope(&v.scope, action_only).to_string(),
             kind: norm_kind.to_string(),
             default_value: def_val,

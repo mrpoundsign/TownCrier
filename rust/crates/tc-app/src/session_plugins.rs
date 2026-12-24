@@ -1223,11 +1223,19 @@ impl Session {
         for b in &cfg.bots.custom_bots {
             add_unique(&mut seen_b, &mut bots, b);
         }
+        let mut viewer_nicknames = std::collections::HashMap::new();
+        for (k, vc) in &cfg.viewers {
+            let nick = vc.nickname.trim();
+            if !nick.is_empty() {
+                viewer_nicknames.insert(k.clone(), nick.to_string());
+            }
+        }
         Ok(GetChatFilterConfigResponse {
             ignored_prefixes: prefixes,
             bot_command_triggers: triggers,
             custom_bots: bots,
             broadcaster_accounts: broadcasters,
+            viewer_nicknames,
         })
     }
 

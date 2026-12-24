@@ -582,6 +582,7 @@ async fn engine_declared_global_session_and_per_action_variables() {
     cfg.bot.variables = vec![
         BotVariableDef {
             name: "lifetime".into(),
+            group: String::new(),
             scope: "global".into(),
             kind: "int".into(),
             default_value: "10".into(),
@@ -589,6 +590,7 @@ async fn engine_declared_global_session_and_per_action_variables() {
         },
         BotVariableDef {
             name: "deaths".into(),
+            group: String::new(),
             scope: "session".into(),
             kind: "int".into(),
             default_value: "0".into(),
@@ -602,6 +604,7 @@ async fn engine_declared_global_session_and_per_action_variables() {
             enabled: true,
             variables: vec![BotVariableDef {
                 name: "tmp".into(),
+                group: String::new(),
                 scope: "action".into(),
                 kind: "string".into(),
                 default_value: "child-def".into(),
@@ -623,6 +626,7 @@ async fn engine_declared_global_session_and_per_action_variables() {
             enabled: true,
             variables: vec![BotVariableDef {
                 name: "tmp".into(),
+                group: String::new(),
                 scope: "action".into(),
                 kind: "int".into(),
                 default_value: "5".into(),
@@ -1595,6 +1599,7 @@ async fn list_variables_first_time_chatter_auto_shoutout_workflow() {
     cfg.bot.variables = vec![
         BotVariableDef {
             name: "vip_shoutouts".into(),
+            group: String::new(),
             scope: "global".into(),
             kind: "list".into(),
             default_value: "GZClayground, FriendTwo".into(),
@@ -1602,6 +1607,7 @@ async fn list_variables_first_time_chatter_auto_shoutout_workflow() {
         },
         BotVariableDef {
             name: "shouted_out".into(),
+            group: String::new(),
             scope: "session".into(),
             kind: "list".into(),
             default_value: String::new(),

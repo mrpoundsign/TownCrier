@@ -11,8 +11,10 @@ pub mod earcon;
 pub mod error;
 pub mod fft;
 pub mod hrtf;
+pub mod pitch;
 pub mod player;
 pub mod spatial;
+pub mod system;
 
 pub use alert::{
     decode_mp3_bytes, decode_wav_bytes, default_chime_samples, default_translation_chime_samples,
@@ -31,6 +33,10 @@ pub use earcon::{
 };
 pub use error::AudioError;
 pub use fft::fft_radix2;
+pub use pitch::{
+    clamp_pitch_semitones, pitch_ratio_from_semitones, shift_pitch_semitones, MAX_PITCH_SEMITONES,
+    MIN_PITCH_SEMITONES,
+};
 pub use player::{
     create_pcm_ring, DuckablePlayer, FallbackListener, PcmConsumer, PcmProducer, PlayOptions,
     Player, SoftwarePlayer, StereoPlayer, DEFAULT_PLAYBACK_STALL_TIMEOUT,
@@ -41,3 +47,4 @@ pub use spatial::{
     SpatialProcessor, MAX_RESAMPLE_SPATIAL_SAMPLE_RATE, MAX_SPATIAL_SAMPLE_RATE,
     MIN_SPATIAL_SAMPLE_RATE,
 };
+pub use system::{SystemAudioCapture, SystemAudioPlayer, SystemDeviceEnumerator};

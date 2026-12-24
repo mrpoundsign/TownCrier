@@ -19,12 +19,13 @@ use crate::pronouns::PronounCache;
 use crate::spatial_tracker::{AudienceSeat, ChatterSpatialSelectOptions, ChatterSpatialTracker};
 use crate::voice_tracker::{ChatterVoiceSelectOptions, ChatterVoiceTracker};
 
-/// Fully resolved voice, speed, spatial seat, and formatted text ready for TTS.
+/// Fully resolved voice, speed, pitch, spatial seat, and formatted text ready for TTS.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSpeech {
     pub text: String,
     pub voice_id: String,
     pub speed: f32,
+    pub pitch: f32,
     pub speak_emotes: bool,
     pub coalesced: bool,
     pub spatial_seat: Option<AudienceSeat>,
@@ -271,6 +272,7 @@ impl Router {
                 text: String::new(),
                 voice_id: "af_bella".to_string(),
                 speed: 1.0,
+                pitch: 0.0,
                 speak_emotes: false,
                 coalesced: false,
                 spatial_seat: None,
@@ -289,18 +291,19 @@ impl Router {
 
         // 1. Effective rules (Per-Setting Platform Overrides vs Global Rules)
         let eff = cfg.effective_chat_rules(&event.platform);
+        let eff_pitch = cfg.effective_chat_pitch(&event.platform);
         let coalesce_sec = cfg.effective_coalesce_seconds(&event.platform);
         let p_cfg = cfg.platforms.get(&event.platform);
 
         // 2. Viewer Overrides (case-insensitive)
-        let (viewer_voice, viewer_speed) = lookup_viewer(
+        let (viewer_voice, viewer_speed, viewer_pitch) = lookup_viewer(
             &cfg.viewers,
             &event.platform,
             &event.user_id,
             &event.user_name,
         )
-        .map(|v| (v.voice.as_str(), v.speed))
-        .unwrap_or(("", 0.0));
+        .map(|v| (v.voice.as_str(), v.speed, v.pitch))
+        .unwrap_or(("", 0.0, 0.0));
 
         // 3. Resolve Voice (Viewer -> Event -> Smart Chatter Hash -> Platform -> Global)
         let mut voice_id = viewer_voice.to_string();
@@ -345,8 +348,14 @@ impl Router {
             voice_id = "af_bella".to_string();
         }
 
-        // 4. Resolve Speed
+        // 4. Resolve Speed & Pitch
         let speed = resolve_effective_speed(eff.speed, viewer_speed);
+        let mut pitch = resolve_effective_pitch(eff_pitch, viewer_pitch);
+        if event.kind != EventKind::Message
+            && tc_config::clamp_pitch_semitones(event.pitch_override) != 0.0
+        {
+            pitch = tc_config::clamp_pitch_semitones(event.pitch_override);
+        }
 
         // 5. Spoken Display Name
         let spoken_name = resolve_spoken_name(event, Some(cfg));
@@ -398,6 +407,7 @@ impl Router {
             text: text.trim().to_string(),
             voice_id,
             speed,
+            pitch,
             speak_emotes: eff.speak_emotes,
             coalesced,
             spatial_seat,
@@ -504,6 +514,15 @@ pub fn resolve_effective_speed(base_speed: f32, viewer_multiplier: f32) -> f32 {
         viewer_multiplier
     };
     (base * mult).clamp(0.25, 3.0)
+}
+
+/// Computes the final TTS pitch offset in semitones by adding a per-user pitch offset
+/// to the effective default/platform base pitch, clamped to `[-12.0, +12.0]`.
+pub fn resolve_effective_pitch(base_pitch: f32, viewer_offset: f32) -> f32 {
+    tc_config::clamp_pitch_semitones(
+        tc_config::clamp_pitch_semitones(base_pitch)
+            + tc_config::clamp_pitch_semitones(viewer_offset),
+    )
 }
 
 fn format_event_text(event: &Event, spoken_name: &str, p_cfg: Option<&PlatformConfig>) -> String {

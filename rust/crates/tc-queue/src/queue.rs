@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use tc_audio::{
-    default_translation_chime_samples, prepare_spatial_pcm, resample_pcm, AlertSoundCache,
-    PlayOptions, Player, SoftwarePlayer, SpatialOptions, SpatialPosition, SpatialProcessor,
-    StereoPlayer,
+    clamp_pitch_semitones, default_translation_chime_samples, prepare_spatial_pcm, resample_pcm,
+    shift_pitch_semitones, AlertSoundCache, PlayOptions, Player, SoftwarePlayer, SpatialOptions,
+    SpatialPosition, SpatialProcessor, StereoPlayer,
 };
 use tc_chat::Event;
 use tc_config::Config;
-use tc_tts::{Engine, StreamingEngine};
+use tc_tts::{custom_blend_pitch, Engine, StreamingEngine};
 
 use crate::audio_cache::AudioCache;
 use crate::error::QueueError;
@@ -165,6 +165,8 @@ pub struct Item {
     pub text: String,
     pub voice_id: String,
     pub speed: f32,
+    /// Optional pitch shift in semitones `[-12.0, +12.0]`.
+    pub pitch: f32,
     /// Enqueue timestamp; `None` behaves like Go's zero `time.Time` and is filled on enqueue.
     pub enqueued_at: Option<Instant>,
     /// `0` = High (Paid/Events, never dropped for staleness), `1` = Normal (Chat).
@@ -185,6 +187,7 @@ impl Default for Item {
             text: String::new(),
             voice_id: String::new(),
             speed: 0.0,
+            pitch: 0.0,
             enqueued_at: None,
             priority: 0,
             output_id: String::new(),
@@ -1465,6 +1468,7 @@ fn dispatch_streaming(
     spatial_opts: Option<SpatialOptions>,
     synth_or_play_err: &mut String,
 ) -> bool {
+    let effective_pitch = clamp_pitch_semitones(item.pitch + custom_blend_pitch(&item.voice_id));
     let mut chunk_count = 0usize;
     let mut started_playing = false;
     let mut aborted_during_play = false;
@@ -1542,18 +1546,26 @@ fn dispatch_streaming(
                 pre_buffer_sr = sample_rate;
             }
 
+            let pitched_storage: Vec<f32>;
+            let chunk_samples: &[f32] = if effective_pitch != 0.0 {
+                pitched_storage = shift_pitch_semitones(raw_samples, sample_rate, effective_pitch);
+                &pitched_storage
+            } else {
+                raw_samples
+            };
+
             let samples: Vec<f32> = if chunk_count == 1 && needs_translation_chime {
                 let chime = translation_chime_for_rate(shared, cfg, pre_buffer_sr);
                 if !chime.is_empty() {
-                    let mut combined = Vec::with_capacity(chime.len() + raw_samples.len());
+                    let mut combined = Vec::with_capacity(chime.len() + chunk_samples.len());
                     combined.extend_from_slice(&chime);
-                    combined.extend_from_slice(raw_samples);
+                    combined.extend_from_slice(chunk_samples);
                     combined
                 } else {
-                    raw_samples.to_vec()
+                    chunk_samples.to_vec()
                 }
             } else {
-                raw_samples.to_vec()
+                chunk_samples.to_vec()
             };
 
             // Pre-buffer ~0.9s before starting playback so short openings don't underrun.
@@ -1659,15 +1671,21 @@ fn dispatch_non_streaming(
     spatial_opts: Option<SpatialOptions>,
     synth_or_play_err: &mut String,
 ) -> bool {
+    let effective_pitch = clamp_pitch_semitones(item.pitch + custom_blend_pitch(&item.voice_id));
+    let active_cache = if effective_pitch == 0.0 {
+        audio_cache
+    } else {
+        None
+    };
     let model_tag = engine.provider();
     let (mut samples, sample_rate) = if let Some(hit) =
-        audio_cache.and_then(|c| c.get(&item.voice_id, speed, &item.text, &model_tag))
+        active_cache.and_then(|c| c.get(&item.voice_id, speed, &item.text, &model_tag))
     {
         (hit.samples.to_vec(), hit.sample_rate as i32)
     } else {
         match engine.synthesize(&item.text, &item.voice_id, speed) {
             Ok((s, sr)) if !s.is_empty() => {
-                if let Some(cache) = audio_cache {
+                if let Some(cache) = active_cache {
                     if let Err(e) = cache.record_and_maybe_store(
                         &item.voice_id,
                         speed,
@@ -1680,7 +1698,12 @@ fn dispatch_non_streaming(
                         tracing::warn!(error = %e, "audio cache store failed");
                     }
                 }
-                (s, sr as i32)
+                let final_samples = if effective_pitch != 0.0 {
+                    shift_pitch_semitones(&s, sr as i32, effective_pitch)
+                } else {
+                    s
+                };
+                (final_samples, sr as i32)
             }
             Ok(_) => {
                 *synth_or_play_err = "synthesis returned empty samples".to_string();

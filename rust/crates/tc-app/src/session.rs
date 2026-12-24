@@ -128,6 +128,7 @@ pub type VoiceTranscriptFn = Arc<dyn Fn(VoiceTranscriptEvent) + Send + Sync>;
 pub type NotificationHandlerFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub type PromptInputHandlerFn = Arc<dyn Fn(&str, &str, &str) -> (String, bool) + Send + Sync>;
 pub type ExtraPlayerFactoryFn = Arc<dyn Fn(&str) -> Result<PlayerHandle, String> + Send + Sync>;
+pub type MicDeviceSwitcherFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 pub type STTEngineFactoryFn =
     Arc<dyn Fn(&str, &str, i32, bool) -> Result<Arc<dyn SttEngine>, String> + Send + Sync>;
 pub type STTSegmenterFactoryFn =
@@ -186,6 +187,8 @@ pub(crate) struct SessionRuntimeState {
     pub on_obs_status: Option<OBSStatusFn>,
     pub extra_obs_status: Vec<OBSStatusFn>,
     pub on_mic_level: Option<MicLevelFn>,
+    pub mic_device_switcher: Option<MicDeviceSwitcherFn>,
+    pub active_mic_device_id: String,
 
     pub idle_provider: IdleProviderFn,
     pub user_idle: bool,
@@ -249,6 +252,7 @@ pub(crate) struct SttState {
 pub(crate) struct RemoteState {
     pub client: Option<Arc<RemoteClient>>,
     pub sub_id: Option<u64>,
+    pub last_token: String,
     pub on_status: HashMap<u64, RemoteStatusFn>,
 }
 
@@ -916,6 +920,8 @@ impl Session {
                     on_obs_status: None,
                     extra_obs_status: Vec::new(),
                     on_mic_level: None,
+                    mic_device_switcher: None,
+                    active_mic_device_id: cfg_val.audio.mic_device_id.clone(),
                     idle_provider: Arc::new(system_idle_duration),
                     user_idle: false,
                     last_output_mode: init_mode,
@@ -1041,6 +1047,7 @@ impl Session {
                 remote_mu: RwLock::new(RemoteState {
                     client: None,
                     sub_id: None,
+                    last_token: String::new(),
                     on_status: HashMap::new(),
                 }),
                 remote_sub_seq: AtomicU64::new(0),
@@ -2161,6 +2168,10 @@ impl Session {
             && self.inner.mic_monitor.is_active()
     }
 
+    pub fn set_mic_device_switcher(&self, f: Option<MicDeviceSwitcherFn>) {
+        self.inner.state.write().mic_device_switcher = f;
+    }
+
     pub fn sync_mic_monitor(&self, cfg: &Config) {
         let thresh = if cfg.audio.mic_threshold_db == 0.0 {
             DEFAULT_MIC_THRESHOLD_DB
@@ -2175,6 +2186,28 @@ impl Session {
         self.inner
             .mic_monitor
             .set_parameters(thresh, Duration::from_millis(rel_ms as u64));
+
+        // Hot-switch the live OS microphone capture stream when the selected device changes.
+        let switch_req = {
+            let mut st = self.inner.state.write();
+            if st.active_mic_device_id != cfg.audio.mic_device_id {
+                st.active_mic_device_id = cfg.audio.mic_device_id.clone();
+                st.mic_device_switcher.clone().map(|f| {
+                    (
+                        f,
+                        cfg.audio.mic_device_id.clone(),
+                        cfg.audio.mic_device_name.clone(),
+                    )
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((switcher, dev_id, dev_name)) = switch_req {
+            if let Err(err) = switcher(&dev_id, &dev_name) {
+                tracing::warn!(device_id = %dev_id, device_name = %dev_name, err = %err, "failed to switch microphone device live");
+            }
+        }
 
         let plugin_wants_mic = self
             .plugin_manager()
@@ -4597,6 +4630,7 @@ impl Session {
             text: sanitized_text,
             voice_id: resolved.voice_id.clone(),
             speed: resolved.speed,
+            pitch: resolved.pitch,
             enqueued_at: None,
             priority,
             output_id: String::new(),

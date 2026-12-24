@@ -263,6 +263,7 @@ fn prepare_family_blends_kokoro_and_cleanup() {
         voice_b: "am_adam".to_string(),
         weight_b: 0.25,
         gender: String::new(),
+        pitch: 0.0,
     }];
     let preview = CustomVoiceBlend {
         family: MODEL_KOKORO.to_string(),
@@ -390,6 +391,7 @@ fn prepare_family_blends_supertonic_and_cleanup() {
         voice_b: "supertonic:m2".to_string(),
         weight_b: 0.25,
         gender: String::new(),
+        pitch: 0.0,
     }];
 
     let prep = prepare_family_blends(MODEL_SUPERTONIC, dir.path(), &blends, None)
@@ -448,6 +450,7 @@ fn custom_blend_registry_catalog_and_usage_audit() {
             voice_b: "am_adam".to_string(),
             weight_b: 0.3,
             gender: "f".to_string(),
+            pitch: 0.0,
         },
         CustomVoiceBlend {
             id: "supertonic_blend:deep_calm".to_string(),
@@ -457,6 +460,7 @@ fn custom_blend_registry_catalog_and_usage_audit() {
             voice_b: "supertonic:m2".to_string(),
             weight_b: 0.7,
             gender: "m".to_string(),
+            pitch: 0.0,
         },
     ];
     set_custom_voice_blends(&blends);

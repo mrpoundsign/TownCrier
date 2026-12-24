@@ -1,0 +1,27 @@
+[package]
+name = "tc-ui-voice-subtitles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+egui = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+tc-app = { workspace = true }
+tc-audio = { workspace = true }
+tc-bot = { workspace = true }
+tc-config = { workspace = true }
+tc-obs = { workspace = true }
+tc-stt = { workspace = true }
+tc-translate = { workspace = true }
+tc-ui-kit = { workspace = true }
+tc-ws = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { workspace = true }
+tc-secrets = { workspace = true }
+tempfile = { workspace = true }

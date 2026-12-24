@@ -1,0 +1,30 @@
+[package]
+name = "tc-ui-platforms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+egui = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+tc-app = { workspace = true }
+tc-audio = { workspace = true }
+tc-chat = { workspace = true }
+tc-config = { workspace = true }
+tc-oauth = { workspace = true }
+tc-platform-kick = { workspace = true }
+tc-platform-tiktok = { workspace = true }
+tc-platform-twitch = { workspace = true }
+tc-platform-youtube = { workspace = true }
+tc-secrets = { workspace = true }
+tc-tts = { workspace = true }
+tc-ui-kit = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { workspace = true }
+tempfile = { workspace = true }

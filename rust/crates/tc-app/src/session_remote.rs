@@ -5,12 +5,49 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tc_config::{normalize_remote_tts_models, Config, ALL_REMOTE_TTS_MODELS};
-use tc_remote::{Client as RemoteClient, EnsureModelsRequest, InfoResponse, MODEL_KIND_TTS};
-use tc_tts::canonical_blend_family;
+use tc_queue::EngineHandle;
+use tc_remote::{
+    normalize_endpoint, Client as RemoteClient, EnsureModelsRequest, InfoResponse, MODEL_KIND_TTS,
+};
+use tc_tts::{
+    all_model_families, canonical_blend_family, default_model_dir, effective_auto_blends,
+    is_any_model_family_installed, is_model_family_installed, set_auto_voice_blends,
+    set_custom_voice_blends, BlendSyncEngine, FailoverConfig, FailoverEngine, MultiEngine,
+    RemoteEngine, SyncAsyncEngine, MODEL_KOKORO_INTL,
+};
 
 use crate::session::{run_sync, RemoteStatusFn, Session, REMOTE_AUTH_TOKEN_SECRET_KEY};
+
+fn build_local_multi_engine(cfg: &Config) -> tc_tts::Result<Arc<MultiEngine>> {
+    let model_dir = default_model_dir();
+    let enabled = cfg.tts.effective_enabled_models();
+    let threads = cfg.tts.num_threads.max(4);
+    let max_clause = if cfg.tts.max_clause_words > 0 {
+        cfg.tts.max_clause_words
+    } else {
+        tc_tts::DEFAULT_MAX_CLAUSE_WORDS
+    };
+    set_custom_voice_blends(&cfg.tts.custom_blends);
+    set_auto_voice_blends(&effective_auto_blends(
+        &enabled,
+        &cfg.global_chat_rules.disabled_chatter_voices,
+        cfg.global_chat_rules.hash_chatter_voices,
+        cfg.global_chat_rules.auto_blend_count,
+    ));
+    let compute_mode = cfg.tts.effective_kokoro_compute_mode();
+    let eng = MultiEngine::new_with_compute_mode(
+        &model_dir,
+        &enabled,
+        threads,
+        compute_mode,
+        max_clause,
+        cfg.tts.idle_unload_minutes,
+    )?;
+    Ok(Arc::new(eng))
+}
 
 /// Returns the canonical TTS model families served by `cli`
 /// (or all known families while connecting so custom blends and voice choices sync cleanly).
@@ -123,7 +160,171 @@ impl Session {
                 self.sync_remote_tts_desired_models(&c);
             }
             self.notify_remote_status(conn, info, last_err);
+        } else {
+            self.notify_remote_status(false, InfoResponse::default(), String::new());
         }
+    }
+
+    /// Attempts to initialize the local neural TTS engine (`MultiEngine`) and attach it
+    /// to this session when TTS is enabled and remote TTS offload is not active.
+    pub fn initialize_local_tts_engine(&self) -> Result<(), String> {
+        let cfg = self.config();
+        if !cfg.tts.enabled {
+            return Ok(());
+        }
+        let eng = build_local_multi_engine(&cfg).map_err(|e| e.to_string())?;
+        self.set_engine(Some(EngineHandle::from_streaming(eng)));
+        Ok(())
+    }
+
+    /// Reconciles the session's active `RemoteClient`, `RemoteEngine` / `FailoverEngine`,
+    /// synchronous `EngineHandle` bridge, and subsystem routing (`reload_config`) against
+    /// the current session configuration and auth token.
+    ///
+    /// Returns `Ok(true)` if remote processing is enabled and connected, or `Ok(false)` if
+    /// disabled or currently offline/connecting.
+    pub async fn reconcile_remote_connection(&self) -> Result<bool, String> {
+        let cfg = self.config();
+        let token = self.remote_auth_token();
+
+        let want_endpoint = if cfg.effective_remote_enabled() {
+            normalize_endpoint(&cfg.remote.endpoint_url).map_err(|e| e.to_string())?
+        } else {
+            String::new()
+        };
+
+        if want_endpoint.is_empty() {
+            self.inner.remote_mu.write().last_token.clear();
+            if self.remote_client().is_some() {
+                self.set_remote_client(None);
+            }
+            if self.failover_tts_engine().is_some() {
+                self.set_failover_tts_engine(None);
+                self.set_engine(None);
+                if cfg.tts.enabled {
+                    let _ = self.initialize_local_tts_engine();
+                }
+            }
+            let _ = self.reload_config(&cfg);
+            return Ok(false);
+        }
+
+        let reuse = {
+            let rm = self.inner.remote_mu.read();
+            rm.client
+                .as_ref()
+                .filter(|c| c.endpoint() == want_endpoint && rm.last_token == token)
+                .cloned()
+        };
+
+        let active_cli = match reuse {
+            Some(cli) => cli,
+            None => {
+                let new_cli = Arc::new(
+                    RemoteClient::new(&want_endpoint, &token)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                );
+                self.inner.remote_mu.write().last_token = token.clone();
+                self.set_remote_client(Some(Arc::clone(&new_cli)));
+                new_cli
+            }
+        };
+
+        set_custom_voice_blends(&cfg.tts.custom_blends);
+
+        if cfg.tts.enabled && cfg.effective_remote_tts_enabled() {
+            let models =
+                resolve_remote_tts_models_for_client(Some(&cfg), Some(active_cli.as_ref()));
+            let rem_tts = Arc::new(
+                RemoteEngine::new((*active_cli).clone(), &models).map_err(|e| e.to_string())?,
+            );
+
+            let model_dir = default_model_dir();
+            let model_dir_check = model_dir.clone();
+            let models_for_local = models.clone();
+            let needs_fp32 = cfg.tts.needs_kokoro_fp32();
+            let threads = cfg.tts.num_threads.max(4);
+            let compute_mode = cfg.tts.effective_kokoro_compute_mode().to_string();
+            let max_clause = if cfg.tts.max_clause_words > 0 {
+                cfg.tts.max_clause_words
+            } else {
+                tc_tts::DEFAULT_MAX_CLAUSE_WORDS
+            };
+            let idle_min = cfg.tts.idle_unload_minutes;
+
+            let failover = FailoverEngine::new(FailoverConfig {
+                remote: rem_tts,
+                remote_families: models,
+                primary_local: None,
+                fallback_to_local: cfg.remote.fallback_to_local,
+                local_ready_check: Some(Arc::new(move || {
+                    is_any_model_family_installed(&model_dir_check)
+                })),
+                local_factory: Some(Arc::new(move || {
+                    let mut installed = Vec::new();
+                    for fam in &models_for_local {
+                        if is_model_family_installed(&model_dir, fam, needs_fp32) {
+                            installed.push(fam.clone());
+                        }
+                    }
+                    if installed.is_empty() {
+                        for spec in all_model_families() {
+                            if spec.id == MODEL_KOKORO_INTL {
+                                continue;
+                            }
+                            if is_model_family_installed(&model_dir, spec.id, needs_fp32) {
+                                installed.push(spec.id.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    let multi = MultiEngine::new_with_compute_mode(
+                        &model_dir,
+                        &installed,
+                        threads,
+                        &compute_mode,
+                        max_clause,
+                        idle_min,
+                    )?;
+                    let eng: Arc<dyn BlendSyncEngine> = Arc::new(multi);
+                    Ok(eng)
+                })),
+                fallback_unload_grace: Duration::from_secs(60),
+                on_mode_change: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            self.set_failover_tts_engine(Some(Arc::clone(&failover)));
+            let rt_handle = self
+                .inner
+                .rt_handle
+                .clone()
+                .unwrap_or_else(tokio::runtime::Handle::current);
+            let adapter = Arc::new(SyncAsyncEngine::new(failover, rt_handle));
+            self.set_engine(Some(EngineHandle::from_streaming(adapter)));
+        } else if self.failover_tts_engine().is_some() {
+            self.set_failover_tts_engine(None);
+            self.set_engine(None);
+        }
+
+        let _ = self.reload_config(&cfg);
+
+        if cfg.effective_remote_enabled() && !Self::is_test_build() {
+            let cli_bg = Arc::clone(&active_cli);
+            let req = self.build_ensure_remote_models_request(&cfg);
+            let spawn_handle = self
+                .inner
+                .rt_handle
+                .clone()
+                .unwrap_or_else(tokio::runtime::Handle::current);
+            spawn_handle.spawn(async move {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(15), cli_bg.ensure_models(req)).await;
+            });
+        }
+
+        Ok(active_cli.connected())
     }
 
     pub(crate) fn sync_remote_tts_desired_models(&self, cli: &RemoteClient) {

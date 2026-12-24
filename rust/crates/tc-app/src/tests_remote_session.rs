@@ -384,3 +384,49 @@ async fn remote_connect_refreshes_failover_engine_desired_models() {
     s.close();
     task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_remote_connection_wires_client_failover_and_sync_engine() {
+    let srv = RemoteServer::new(ServerConfig {
+        tts_models: vec![MODEL_KOKORO.into()],
+        tts: Some(Arc::new(StubTtsBackend)),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = srv.router();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let mut cfg = Config::default();
+    cfg.tts.enabled = true;
+    cfg.remote.enabled = true;
+    cfg.remote.endpoint_url = format!("http://{addr}");
+    cfg.remote.offload_tts = true;
+    cfg.remote.fallback_to_local = false;
+
+    let (s, _, _) = new_test_session(cfg);
+
+    let connected = s.reconcile_remote_connection().await.unwrap();
+    assert!(connected);
+    assert!(s.remote_client().is_some());
+    assert!(s.failover_tts_engine().is_some());
+    let eng = s.engine().expect("sync engine bridge should be attached");
+    let (pcm, sr) = eng
+        .as_engine()
+        .synthesize("hello world", "af_heart", 1.0)
+        .unwrap();
+    assert_eq!(sr, 24_000);
+    assert!(!pcm.is_empty());
+
+    // Disabling remote tears down client and failover engine cleanly.
+    s.update_config(|c| c.remote.enabled = false).unwrap();
+    let connected_after = s.reconcile_remote_connection().await.unwrap();
+    assert!(!connected_after);
+    assert!(s.remote_client().is_none());
+    assert!(s.failover_tts_engine().is_none());
+
+    s.close();
+    task.abort();
+}

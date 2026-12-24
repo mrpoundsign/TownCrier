@@ -134,6 +134,7 @@ fn auto_blends_hidden_from_manual_pickers_but_resolvable() {
         voice_b: "supertonic:f2".to_string(),
         weight_b: 0.5,
         gender: "f".to_string(),
+        pitch: 0.0,
     }];
     set_custom_voice_blends(&manual);
 

@@ -272,6 +272,7 @@ fn get_chat_filter_config_permissions_and_payload() {
                     bot_command_triggers: vec!["!so".into(), "!lurk".into()],
                     custom_bots: vec!["octothorpebot".into()],
                     broadcaster_accounts: vec!["mrpoundsign".into()],
+                    viewer_nicknames: std::collections::HashMap::new(),
                 })
             })),
             ..Default::default()

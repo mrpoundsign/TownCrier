@@ -937,24 +937,37 @@ impl Session {
                             let bdir = base_dir.clone();
                             let threads = vs.num_threads;
                             let use_gpu = vs.compute_device != "cpu";
+                            let compute_dev = vs.compute_device.clone();
                             let f_opt = eng_factory.clone();
+                            let local_factory: Option<tc_stt::LocalEngineFactoryFn> =
+                                if let Some(f) = f_opt {
+                                    Some(Arc::new(move || {
+                                        f(&fam, &bdir, threads, use_gpu)
+                                            .map_err(tc_stt::SttError::Other)
+                                    }))
+                                } else if !Self::is_test_build() {
+                                    Some(Arc::new(move || {
+                                        tc_stt::new_best_engine(
+                                            &fam,
+                                            std::path::Path::new(&bdir),
+                                            threads,
+                                            &compute_dev,
+                                        )
+                                    }))
+                                } else {
+                                    None
+                                };
                             match tc_stt::FailoverEngine::new(tc_stt::FailoverConfig {
                                 remote: Arc::new(rem_eng),
                                 fallback_to_local: cfg.remote.fallback_to_local,
                                 local_ready_check: Some(Arc::new({
-                                    let bdir_c = bdir.clone();
-                                    let fam_c = fam.clone();
+                                    let bdir_c = base_dir.clone();
+                                    let fam_c = vs.model_family.clone();
                                     move || {
                                         is_model_installed(std::path::Path::new(&bdir_c), &fam_c)
                                     }
                                 })),
-                                local_factory: f_opt.map(|f| {
-                                    Arc::new(move || {
-                                        f(&fam, &bdir, threads, use_gpu)
-                                            .map_err(tc_stt::SttError::Other)
-                                    })
-                                        as tc_stt::LocalEngineFactoryFn
-                                }),
+                                local_factory,
                                 fallback_unload_grace: Duration::from_secs(30),
                                 on_mode_change: None,
                             }) {
@@ -974,6 +987,14 @@ impl Session {
                     vs.num_threads,
                     vs.compute_device != "cpu",
                 )
+            } else if !Self::is_test_build() {
+                tc_stt::new_best_engine(
+                    &vs.model_family,
+                    std::path::Path::new(&base_dir),
+                    vs.num_threads,
+                    &vs.compute_device,
+                )
+                .map_err(|e| e.to_string())
             } else {
                 Err("no local STT engine factory configured".to_string())
             };
@@ -1028,6 +1049,10 @@ impl Session {
             };
             let res = if let Some(ref f) = seg_factory {
                 f(seg_cfg)
+            } else if !Self::is_test_build() {
+                tc_stt::SherpaSegmenter::new(seg_cfg)
+                    .map(|s| Arc::new(s) as Arc<dyn tc_stt::Segmenter>)
+                    .map_err(|e| e.to_string())
             } else {
                 Err("no local VAD segmenter factory configured".to_string())
             };

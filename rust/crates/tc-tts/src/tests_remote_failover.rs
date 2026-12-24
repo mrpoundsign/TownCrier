@@ -281,6 +281,7 @@ async fn failover_engine_waits_while_downloading_and_falls_back_only_offline() {
         voice_b: "am_adam".to_string(),
         weight_b: 0.4,
         gender: String::new(),
+        pitch: 0.0,
     }]);
 
     let back = Arc::new(StubTtsBackend::new(false, vec![0.42, 0.43]));
@@ -415,6 +416,7 @@ async fn hybrid_failover_routing_and_blend_sync() {
             voice_b: "am_adam".to_string(),
             weight_b: 0.5,
             gender: String::new(),
+            pitch: 0.0,
         },
         CustomVoiceBlend {
             id: "supertonic_blend:s_mix".to_string(),
@@ -424,6 +426,7 @@ async fn hybrid_failover_routing_and_blend_sync() {
             voice_b: "supertonic:m1".to_string(),
             weight_b: 0.5,
             gender: String::new(),
+            pitch: 0.0,
         },
     ];
     fe.sync_custom_blends(&blends).await.unwrap();
@@ -478,6 +481,7 @@ async fn remote_engine_push_custom_blends_preserves_ensure_stt() {
             voice_b: "am_adam".to_string(),
             weight_b: 0.5,
             gender: String::new(),
+            pitch: 0.0,
         }])
         .await
         .unwrap();

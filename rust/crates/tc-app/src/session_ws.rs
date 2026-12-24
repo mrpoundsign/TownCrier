@@ -1087,6 +1087,7 @@ impl Session {
                 text: text.to_string(),
                 voice_id,
                 speed,
+                pitch: 0.0,
                 enqueued_at: None,
                 priority: req.priority,
                 output_id: req.output_id.trim().to_string(),
