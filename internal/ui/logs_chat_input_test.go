@@ -187,24 +187,24 @@ func TestLogsViewChatInputSendSuccessAndErrorToaster(t *testing.T) {
 	}))
 
 	isToastVisible := func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return lv.toastBox.Visible()
+		var vis bool
+		lv.bus.RunUI(func() { vis = lv.toastBox.Visible() })
+		return vis
 	}
 	toastReason := func() string {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return lv.toastReasonLbl.Text
+		var txt string
+		lv.bus.RunUI(func() { txt = lv.toastReasonLbl.Text })
+		return txt
 	}
 	entryText := func() string {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return lv.chatInputEntry.Text
+		var txt string
+		lv.bus.RunUI(func() { txt = lv.chatInputEntry.Text })
+		return txt
 	}
 	isInputIdle := func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return !lv.chatSendBtn.Disabled()
+		var idle bool
+		lv.bus.RunUI(func() { idle = !lv.chatSendBtn.Disabled() })
+		return idle
 	}
 
 	// 1. "All" with no targets shows error toaster and preserves text.
@@ -344,24 +344,24 @@ func TestLogsViewChatInputAllEnabledPlatformsOfflineBestEffort(t *testing.T) {
 	require.Equal(t, "all", lv.chatTargetPicker.Selected())
 
 	isInputIdle := func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return !lv.chatSendBtn.Disabled()
+		var idle bool
+		lv.bus.RunUI(func() { idle = !lv.chatSendBtn.Disabled() })
+		return idle
 	}
 	isToastVisible := func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return lv.toastBox.Visible()
+		var vis bool
+		lv.bus.RunUI(func() { vis = lv.toastBox.Visible() })
+		return vis
 	}
 	toastReason := func() string {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return lv.toastReasonLbl.Text
+		var txt string
+		lv.bus.RunUI(func() { txt = lv.toastReasonLbl.Text })
+		return txt
 	}
 	entryText := func() string {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return lv.chatInputEntry.Text
+		var txt string
+		lv.bus.RunUI(func() { txt = lv.chatInputEntry.Text })
+		return txt
 	}
 
 	// 1. Even with streams offline, "All" tries all 3 enabled platforms; Twitch succeeds so no toaster is shown.

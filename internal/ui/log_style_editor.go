@@ -1,8 +1,8 @@
 package ui
 
 import (
+	"context"
 	"strings"
-	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -42,11 +42,9 @@ type logStyleEditor struct {
 
 	*eventColorPickerGroup
 
-	mu        sync.Mutex
-	saveTimer *time.Timer
-	closed    bool
-	syncing   bool
-	syncSave  bool
+	closed   bool
+	syncing  bool
+	syncSave bool
 }
 
 // BuildLogAppearanceCard constructs the Log Appearance & Colors card for General -> Display & Appearance.
@@ -310,12 +308,9 @@ func (e *logStyleEditor) readState() ws.ChatTTSOverlayStyle {
 }
 
 func (e *logStyleEditor) resetToDefault() {
-	e.mu.Lock()
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	if e.view != nil && e.view.tasks != nil {
+		e.view.tasks.CancelKey("logs.style_save")
 	}
-	e.mu.Unlock()
 
 	def := ws.DefaultChatTTSOverlayStyle()
 	e.applyState(def)
@@ -325,20 +320,17 @@ func (e *logStyleEditor) resetToDefault() {
 			c.Logging.LogStyleJSON = ""
 		})
 	}
-	e.notifyUpdated("Reset desktop log appearance to Obsidian Slate defaults.", false)
+	e.notifyUpdated("Reset desktop log appearance to Obsidian Slate defaults.")
 }
 
 func (e *logStyleEditor) Close() {
 	if e == nil {
 		return
 	}
-	e.mu.Lock()
 	e.closed = true
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	if e.view != nil && e.view.tasks != nil {
+		e.view.tasks.CancelKey("logs.style_save")
 	}
-	e.mu.Unlock()
 }
 
 func (e *logStyleEditor) persistSyncMode(synced bool, styleJSON, statusMsg string) {
@@ -350,63 +342,51 @@ func (e *logStyleEditor) persistSyncMode(synced bool, styleJSON, statusMsg strin
 			}
 		})
 	}
-	e.notifyUpdated(statusMsg, false)
+	e.notifyUpdated(statusMsg)
 }
 
 func (e *logStyleEditor) scheduleSave(statusMsg string) {
 	styleJSON := e.readState().MarshalJSONString()
 
-	e.mu.Lock()
 	if e.closed {
-		e.mu.Unlock()
 		return
 	}
-	if e.syncSave {
-		e.mu.Unlock()
-		e.persistStyle(styleJSON, statusMsg, false)
+	if e.syncSave || e.view == nil || e.view.tasks == nil {
+		e.persistStyleSync(styleJSON, statusMsg)
 		return
 	}
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-	}
-	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
-		e.mu.Lock()
-		closed := e.closed
-		e.mu.Unlock()
-		if closed {
-			return
+	sess := e.view.session
+	view := e.view
+	e.view.tasks.RunDebounced("logs.style_save", 150*time.Millisecond, func(_ context.Context) UIEvent {
+		if sess != nil {
+			_ = sess.UpdateConfig(func(c *config.Config) {
+				c.Logging.SetUseChatOverlayStyle(false)
+				c.Logging.LogStyleJSON = styleJSON
+			})
 		}
-		e.persistStyle(styleJSON, statusMsg, true)
+		return logsStyleSavedEvent{view: view, statusMsg: statusMsg}
 	})
-	e.mu.Unlock()
 }
 
-func (e *logStyleEditor) persistStyle(styleJSON, statusMsg string, asyncUI bool) {
+func (e *logStyleEditor) persistStyleSync(styleJSON, statusMsg string) {
 	if e.view != nil && e.view.session != nil {
 		_ = e.view.session.UpdateConfig(func(c *config.Config) {
 			c.Logging.SetUseChatOverlayStyle(false)
 			c.Logging.LogStyleJSON = styleJSON
 		})
 	}
-	e.notifyUpdated(statusMsg, asyncUI)
+	e.notifyUpdated(statusMsg)
 }
 
-func (e *logStyleEditor) notifyUpdated(statusMsg string, asyncUI bool) {
+func (e *logStyleEditor) notifyUpdated(statusMsg string) {
 	if e.view == nil {
 		return
 	}
-	fire := func() {
-		e.view.ApplyLogStyle()
-		if e.view.onLogStyleChanged != nil {
-			e.view.onLogStyleChanged()
-		}
-		if statusMsg != "" {
-			e.view.setStatus(statusMsg)
-		}
+	e.view.ApplyLogStyle()
+	if e.view.onLogStyleChanged != nil {
+		e.view.onLogStyleChanged()
 	}
-	if asyncUI && fyne.CurrentApp() != nil {
-		fyne.Do(fire)
-	} else {
-		fire()
+	if statusMsg != "" {
+		e.view.setStatus(statusMsg)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,14 @@ const (
 	TabIndexBot       = 4
 )
 
+const (
+	tabIDDashboard = "dashboard"
+	tabIDViewers   = "viewers"
+	tabIDLogs      = "logs"
+	tabIDSettings  = "settings"
+	tabIDBot       = "bot"
+)
+
 var (
 	mainWindowCloseTimeout        = 3 * time.Second
 	mainWindowQuitWatchdogTimeout = 4 * time.Second
@@ -59,11 +68,89 @@ func NotifyAppLoopExited() {
 	appLoopExited.Store(true)
 }
 
+// Internal MainWindow UIBus events.
+type mwPromptResp struct {
+	val string
+	ok  bool
+}
+
+type mwPromptInputEvent struct {
+	title      string
+	prompt     string
+	defaultVal string
+	reply      chan mwPromptResp
+}
+
+func (mwPromptInputEvent) uiEvent() {}
+
+type mwUpdateAvailableEvent struct {
+	rel *updater.ReleaseInfo
+}
+
+func (mwUpdateAvailableEvent) uiEvent() {}
+
+type mwPermissionsChangedEvent struct {
+	resetDismiss bool
+}
+
+func (mwPermissionsChangedEvent) uiEvent()            {}
+func (mwPermissionsChangedEvent) CoalesceKey() string { return "mw.permissions" }
+
+type mwHotkeyPanicEvent struct{}
+
+func (mwHotkeyPanicEvent) uiEvent() {}
+
+type mwHotkeyCycleModeEvent struct{}
+
+func (mwHotkeyCycleModeEvent) uiEvent() {}
+
+type mwPersistGeometryEvent struct{}
+
+func (mwPersistGeometryEvent) uiEvent()            {}
+func (mwPersistGeometryEvent) CoalesceKey() string { return "mw.persist_geometry" }
+
+type mwShowAndFocusEvent struct{}
+
+func (mwShowAndFocusEvent) uiEvent()            {}
+func (mwShowAndFocusEvent) CoalesceKey() string { return "mw.show_and_focus" }
+
+type mwTTSFlagEvent struct {
+	enabled bool
+}
+
+func (mwTTSFlagEvent) uiEvent()            {}
+func (mwTTSFlagEvent) CoalesceKey() string { return "mw.tts_flag" }
+
+type mwLoggingFlagEvent struct {
+	enabled bool
+}
+
+func (mwLoggingFlagEvent) uiEvent()            {}
+func (mwLoggingFlagEvent) CoalesceKey() string { return "mw.logging_flag" }
+
+type mwBotFlagEvent struct {
+	enabled bool
+}
+
+func (mwBotFlagEvent) uiEvent()            {}
+func (mwBotFlagEvent) CoalesceKey() string { return "mw.bot_flag" }
+
+type mwRefreshRemotePillEvent struct{}
+
+func (mwRefreshRemotePillEvent) uiEvent()            {}
+func (mwRefreshRemotePillEvent) CoalesceKey() string { return "mw.refresh_remote_pill" }
+
 // MainWindow coordinates the primary Fyne desktop window, tabs, header bar, and global panic hotkeys.
+// All mutable UI state is owned exclusively by the Fyne UI thread via UIBus (zero view mutexes).
 type MainWindow struct {
 	fyneApp fyne.App
 	Window  fyne.Window
 	Session *app.Session
+
+	bus      *UIBus
+	tasks    *TaskRunner
+	tabDeck  *TabDeck
+	unsubBus func()
 
 	headerBar        *fyne.Container
 	navButtons       *fyne.Container
@@ -80,6 +167,7 @@ type MainWindow struct {
 	settingsBtn  *widget.Button
 
 	pluginNavBox       *fyne.Container
+	pluginNavKeys      []string
 	pluginImageCache   *PluginImageCache
 	pluginTabs         map[string]*mountedPluginMainTab
 	pluginTabsOrder    []string
@@ -95,7 +183,6 @@ type MainWindow struct {
 
 	dashboardTab *DashboardView
 	botTab       *BotTabView
-	botBuildMu   sync.Mutex
 	twitchTab    *TwitchTabView
 	youtubeTab   *YouTubeTabView
 	tiktokTab    *TikTokTabView
@@ -108,43 +195,40 @@ type MainWindow struct {
 	youtubeStatusDot *platformConnectionBadge
 	tiktokStatusDot  *platformConnectionBadge
 	kickStatusDot    *platformConnectionBadge
-	statusMu         sync.RWMutex
 	platformStatuses map[string]platformStatusState
 	closeIntercept   func()
 	performQuit      func()
 	closeDone        chan struct{}
 	trayRegistered   bool
 	trayAvailable    func() bool
-	trayMenu               *fyne.Menu
-	trayPanicItem          *fyne.MenuItem
-	hiddenInTray           atomic.Bool
+	trayMenu         *fyne.Menu
+	trayPanicItem    *fyne.MenuItem
+	hiddenInTray     atomic.Bool
 
-	tooltipLayer       *fyne.Container
-	tooltipBubble      *fyne.Container
-	tooltipText        *canvas.Text
-	volumeSlider       *widget.Slider
-	volContainer       *fyne.Container
-	volumeMu           sync.Mutex
-	volumeSaveTimer    *time.Timer
-	micMuteBtn         *widget.Button
-	updateBtn          *widget.Button
-	pluginTrustBtn     *widget.Button
-	reauthBtn          *widget.Button
-	reauthDismissed    bool
-	pendingRelease     *updater.ReleaseInfo
-	remotePillBox      *fyne.Container
-	remotePillDot      *canvas.Image
-	remotePillBtn      *widget.Button
-	panicBtn           *widget.Button
-	hotkeyMgr          *GlobalHotkeyManager
-	activeShortcut     *desktop.CustomShortcut
-	modeHotkeyMgr      *GlobalHotkeyManager
-	activeModeShortcut *desktop.CustomShortcut
+	tooltipLayer        *fyne.Container
+	tooltipBubble       *fyne.Container
+	tooltipText         *canvas.Text
+	volumeSlider        *widget.Slider
+	volLabel            *widget.Label
+	syncingVolumeSlider bool
+	volContainer        *fyne.Container
+	micMuteBtn          *widget.Button
+	updateBtn           *widget.Button
+	pluginTrustBtn      *widget.Button
+	reauthBtn           *widget.Button
+	reauthDismissed     bool
+	pendingRelease      *updater.ReleaseInfo
+	remotePillBox       *fyne.Container
+	remotePillDot       *canvas.Image
+	remotePillBtn       *widget.Button
+	panicBtn            *widget.Button
+	hotkeyMgr           *GlobalHotkeyManager
+	activeShortcut      *desktop.CustomShortcut
+	modeHotkeyMgr       *GlobalHotkeyManager
+	activeModeShortcut  *desktop.CustomShortcut
 
-	windowGeomMu           sync.Mutex
 	lastNormalW            int
 	lastNormalH            int
-	windowSaveTimer        *time.Timer
 	initialMaximized       bool
 	appliedInitialMaximize bool
 }
@@ -161,46 +245,37 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 
 	appLoopExited.Store(false)
 
+	bus := NewUIBus()
+	tasks := NewTaskRunner(context.Background(), bus)
+	deck := NewTabDeck()
+
 	mw := &MainWindow{
 		fyneApp:          fyneApp,
 		Window:           w,
 		Session:          session,
+		bus:              bus,
+		tasks:            tasks,
+		tabDeck:          deck,
 		platformStatuses: make(map[string]platformStatusState),
 		closeDone:        make(chan struct{}),
 		lastNormalW:      winW,
 		lastNormalH:      winH,
 		initialMaximized: cfg.WindowMaximized,
 	}
+
+	mw.unsubBus = bus.SubscribeAll(mw.handleBusEvent)
+
 	if session != nil && fyneApp != nil {
 		session.SetNotificationHandler(func(title, body string) {
 			fyneApp.SendNotification(fyne.NewNotification(title, body))
 		})
 		session.SetPromptInputHandler(func(ctx context.Context, title, prompt, defaultVal string) (string, bool) {
-			type promptResp struct {
-				val string
-				ok  bool
-			}
-			ch := make(chan promptResp, 1)
-			fyne.Do(func() {
-				entry := widget.NewEntry()
-				entry.SetText(defaultVal)
-				var items []fyne.CanvasObject
-				if strings.TrimSpace(prompt) != "" {
-					lbl := widget.NewLabel(prompt)
-					lbl.Wrapping = fyne.TextWrapWord
-					items = append(items, lbl)
-				}
-				items = append(items, entry)
-				content := container.NewVBox(items...)
-				dlg := dialog.NewCustomConfirm(title, "OK", "Cancel", content, func(confirmed bool) {
-					if confirmed {
-						ch <- promptResp{val: entry.Text, ok: true}
-					} else {
-						ch <- promptResp{val: defaultVal, ok: false}
-					}
-				}, w)
-				dlg.Resize(fyne.NewSize(380, 160))
-				dlg.Show()
+			ch := make(chan mwPromptResp, 1)
+			mw.bus.Emit(mwPromptInputEvent{
+				title:      title,
+				prompt:     prompt,
+				defaultVal: defaultVal,
+				reply:      ch,
 			})
 			select {
 			case <-ctx.Done():
@@ -211,64 +286,55 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		})
 	}
 
-	mw.initStatusBar()
-	log.Println("[MainWindow] Initializing views...")
-	mw.initViews()
-	log.Println("[MainWindow] Initializing header...")
-	mw.initHeader()
-	mw.syncServiceVisibility()
-	log.Println("[MainWindow] Initializing shortcuts...")
-	mw.initShortcuts()
-	mw.syncTTSState(session.Config().TTS.Enabled)
-	mw.syncLoggingState(session.Config().Logging.Enabled)
-	mw.syncBotState(session.Config().Bot.Enabled)
-	mw.remoteStatusUnsub = session.AddOnRemoteStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
-		rc := session.RemoteConfig()
-		if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
-			return
-		}
-		fyne.Do(func() {
-			mw.syncRemoteStatusPill(connected, info, lastErr)
-			switch {
-			case !connected && rc.FallbackToLocal:
-				mw.SetStatus("Remote worker offline — using installed local fallback.")
-			case !connected:
-				mw.SetStatus("Remote worker offline.")
-			case info.State == remote.StateUpdating:
-				mw.SetStatus("Remote worker is updating models...")
-			case info.State == remote.StateReady:
-				mw.SetStatus("Remote worker ready (" + rc.EndpointURL + ").")
+	mw.bus.RunUI(func() {
+		mw.initStatusBar()
+		log.Println("[MainWindow] Initializing views...")
+		mw.initViews()
+		log.Println("[MainWindow] Initializing header...")
+		mw.initHeader()
+		mw.syncServiceVisibilityLocked()
+		log.Println("[MainWindow] Initializing shortcuts...")
+		mw.initShortcuts()
+		mw.applyTTSState(session.Config().TTS.Enabled)
+		mw.applyLoggingState(session.Config().Logging.Enabled)
+		mw.applyBotTabVisibility(session.Config().Bot.Enabled)
+		mw.remoteStatusUnsub = session.AddOnRemoteStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
+			rc := session.RemoteConfig()
+			if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
+				return
 			}
+			mw.bus.Emit(RemoteStatusEvent{
+				Connected: connected,
+				Info:      info,
+				LastErr:   lastErr,
+			})
 		})
+		mw.refreshRemoteStatusPillLocked()
+		log.Println("[MainWindow] Setting window content...")
+
+		mainContent := container.NewBorder(
+			mw.headerBar,
+			mw.statusBar,
+			nil,
+			nil,
+			mw.contentContainer,
+		)
+
+		mw.tooltipText = canvas.NewText("", color.NRGBA{R: 248, G: 250, B: 252, A: 255})
+		mw.tooltipText.TextSize = 11
+		mw.tooltipBubble = container.NewStack(
+			canvas.NewRectangle(color.NRGBA{R: 15, G: 23, B: 42, A: 235}),
+			container.NewPadded(mw.tooltipText),
+		)
+		mw.tooltipBubble.Hide()
+		mw.tooltipLayer = container.NewWithoutLayout(mw.tooltipBubble)
+
+		rootContent := container.NewStack(mainContent, mw.tooltipLayer)
+
+		w.SetContent(newResizeNotifyContainer(rootContent, mw.onMainWindowResized))
+		w.Resize(fyne.NewSize(float32(winW), float32(winH)))
+		w.CenterOnScreen()
 	})
-	mw.refreshRemoteStatusPill()
-	log.Println("[MainWindow] Setting window content...")
-
-	uiRenderMu.Lock()
-	defer uiRenderMu.Unlock()
-
-	mainContent := container.NewBorder(
-		mw.headerBar,
-		mw.statusBar,
-		nil,
-		nil,
-		mw.contentContainer,
-	)
-
-	mw.tooltipText = canvas.NewText("", color.NRGBA{R: 248, G: 250, B: 252, A: 255})
-	mw.tooltipText.TextSize = 11
-	mw.tooltipBubble = container.NewStack(
-		canvas.NewRectangle(color.NRGBA{R: 15, G: 23, B: 42, A: 235}),
-		container.NewPadded(mw.tooltipText),
-	)
-	mw.tooltipBubble.Hide()
-	mw.tooltipLayer = container.NewWithoutLayout(mw.tooltipBubble)
-
-	rootContent := container.NewStack(mainContent, mw.tooltipLayer)
-
-	w.SetContent(newResizeNotifyContainer(rootContent, mw.onMainWindowResized))
-	w.Resize(fyne.NewSize(float32(winW), float32(winH)))
-	w.CenterOnScreen()
 
 	var cleanupStarted atomic.Bool
 	cleanup := func() {
@@ -276,18 +342,9 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 			return
 		}
 		log.Println("[MainWindow] Close requested, shutting down subsystems...")
-		mw.windowGeomMu.Lock()
-		if mw.windowSaveTimer != nil {
-			mw.windowSaveTimer.Stop()
-			mw.windowSaveTimer = nil
+		if mw.tasks != nil {
+			mw.tasks.Close()
 		}
-		mw.windowGeomMu.Unlock()
-		mw.volumeMu.Lock()
-		if mw.volumeSaveTimer != nil {
-			mw.volumeSaveTimer.Stop()
-			mw.volumeSaveTimer = nil
-		}
-		mw.volumeMu.Unlock()
 		if mw.hotkeyMgr != nil {
 			mw.hotkeyMgr.Close()
 		}
@@ -326,15 +383,19 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 			mw.remoteStatusUnsub()
 			mw.remoteStatusUnsub = nil
 		}
+		if mw.unsubBus != nil {
+			mw.unsubBus()
+			mw.unsubBus = nil
+		}
+		if mw.tasks != nil {
+			mw.tasks.Close()
+		}
 		mw.closeAllPluginTabs()
-		if mw.dashboardTab != nil {
-			mw.dashboardTab.Close()
+		if mw.tabDeck != nil {
+			mw.tabDeck.Dispose()
 		}
-		if mw.chatLogsTab != nil {
-			mw.chatLogsTab.Close()
-		}
-		if mw.settingsTab != nil {
-			mw.settingsTab.Close()
+		if mw.bus != nil {
+			mw.bus.Close()
 		}
 		w.Hide()
 
@@ -393,14 +454,18 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	w.SetCloseIntercept(mw.closeIntercept)
 
 	w.SetOnClosed(func() {
-		if mw.dashboardTab != nil {
-			mw.dashboardTab.Close()
+		if mw.unsubBus != nil {
+			mw.unsubBus()
+			mw.unsubBus = nil
 		}
-		if mw.chatLogsTab != nil {
-			mw.chatLogsTab.Close()
+		if mw.tasks != nil {
+			mw.tasks.Close()
 		}
-		if mw.settingsTab != nil {
-			mw.settingsTab.Close()
+		if mw.tabDeck != nil {
+			mw.tabDeck.Dispose()
+		}
+		if mw.bus != nil {
+			mw.bus.Close()
 		}
 		cleanup()
 	})
@@ -409,6 +474,161 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	mw.startStartupUpdateCheck()
 
 	return mw
+}
+
+// Bus returns the MainWindow's root UIBus.
+func (mw *MainWindow) Bus() *UIBus {
+	if mw == nil {
+		return nil
+	}
+	return mw.bus
+}
+
+// Tasks returns the MainWindow's root context-scoped TaskRunner.
+func (mw *MainWindow) Tasks() *TaskRunner {
+	if mw == nil {
+		return nil
+	}
+	return mw.tasks
+}
+
+func (mw *MainWindow) handleBusEvent(ev UIEvent) {
+	switch e := ev.(type) {
+	case StatusTextEvent:
+		if mw.statusLabel != nil && mw.statusLabel.Text != e.Text {
+			mw.statusLabel.SetText(e.Text)
+		}
+	case QueueStateEvent:
+		mw.syncPanicUI(e.Paused, e.Panicked)
+	case TTSModeEvent:
+		mw.applyTTSModeUI(e.Mode, e.SpeakingActive, e.UserIdle)
+	case PlatformStatusEvent:
+		mw.applyPlatformStatus(e.Platform, e.Status, e.Detail)
+	case RemoteStatusEvent:
+		mw.applyRemoteStatus(e.Connected, e.Info, e.LastErr)
+	case mwRefreshRemotePillEvent:
+		mw.refreshRemoteStatusPillLocked()
+	case VolumeChangedEvent:
+		mw.applyVolumeSlider(e.Volume)
+	case MicMuteEvent:
+		mw.refreshMicMuteButton()
+	case PluginStatusEvent:
+		mw.syncPluginMainTabs()
+	case mwPermissionsChangedEvent:
+		if e.resetDismiss {
+			mw.reauthDismissed = false
+		}
+		mw.refreshPermissionBadgeLocked()
+	case mwHotkeyPanicEvent:
+		mw.triggerTogglePanicLocked()
+	case mwHotkeyCycleModeEvent:
+		mw.triggerCycleTTSModeLocked()
+	case mwPersistGeometryEvent:
+		mw.persistWindowGeometry()
+	case mwShowAndFocusEvent:
+		mw.ShowAndFocus()
+	case mwTTSFlagEvent:
+		mw.applyTTSState(e.enabled)
+	case mwLoggingFlagEvent:
+		mw.applyLoggingState(e.enabled)
+	case mwBotFlagEvent:
+		mw.applyBotTabVisibility(e.enabled)
+	case mwUpdateAvailableEvent:
+		mw.applyUpdateAvailable(e.rel)
+	case mwPromptInputEvent:
+		mw.showPromptInputDialog(e)
+	case ConfigChangedEvent:
+		if e.Domain == "overlay_layout" && mw.isSettingsBuilt() {
+			mw.settingsTab.SyncFromConfig()
+		}
+		if mw.tabDeck != nil {
+			mw.tabDeck.BroadcastEvent(e)
+		}
+	case NavigateEvent:
+		if e.PluginViewKey != "" {
+			mw.selectPluginViewLocked(e.PluginViewKey)
+			return
+		}
+		mw.selectTabLocked(e.TabIndex)
+	}
+}
+
+func (mw *MainWindow) showPromptInputDialog(e mwPromptInputEvent) {
+	entry := widget.NewEntry()
+	entry.SetText(e.defaultVal)
+	var items []fyne.CanvasObject
+	if strings.TrimSpace(e.prompt) != "" {
+		lbl := widget.NewLabel(e.prompt)
+		lbl.Wrapping = fyne.TextWrapWord
+		items = append(items, lbl)
+	}
+	items = append(items, entry)
+	content := container.NewVBox(items...)
+	dlg := dialog.NewCustomConfirm(e.title, "OK", "Cancel", content, func(confirmed bool) {
+		if confirmed {
+			e.reply <- mwPromptResp{val: entry.Text, ok: true}
+		} else {
+			e.reply <- mwPromptResp{val: e.defaultVal, ok: false}
+		}
+	}, mw.Window)
+	dlg.Resize(fyne.NewSize(380, 160))
+	dlg.Show()
+}
+
+func (mw *MainWindow) applyVolumeSlider(newVol float32) {
+	if mw.volumeSlider == nil || mw.volLabel == nil {
+		return
+	}
+	mw.syncingVolumeSlider = true
+	pct := float64(int(newVol*100 + 0.5))
+	mw.volLabel.SetText(fmt.Sprintf("Vol: %d%%", int(pct)))
+	mw.volumeSlider.SetValue(pct)
+	mw.syncingVolumeSlider = false
+}
+
+func (mw *MainWindow) applyRemoteStatus(connected bool, info remote.InfoResponse, lastErr string) {
+	if mw.Session == nil {
+		return
+	}
+	rc := mw.Session.RemoteConfig()
+	if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
+		return
+	}
+	mw.syncRemoteStatusPill(connected, info, lastErr)
+	switch {
+	case !connected && rc.FallbackToLocal:
+		mw.SetStatus("Remote worker offline — using installed local fallback.")
+	case !connected:
+		mw.SetStatus("Remote worker offline.")
+	case info.State == remote.StateUpdating:
+		mw.SetStatus("Remote worker is updating models...")
+	case info.State == remote.StateReady:
+		mw.SetStatus("Remote worker ready (" + rc.EndpointURL + ").")
+	}
+}
+
+func (mw *MainWindow) applyUpdateAvailable(rel *updater.ReleaseInfo) {
+	if rel == nil {
+		return
+	}
+	mw.pendingRelease = rel
+	if mw.updateBtn != nil {
+		mw.updateBtn.SetText("Update v" + rel.Version)
+		mw.updateBtn.Show()
+	}
+	if mw.headerBar != nil {
+		mw.headerBar.Refresh()
+	}
+	mw.SetStatus("Update available: TownCrier v" + rel.Version + " — click 'Update' in the top bar.")
+
+	if mw.Session == nil || mw.Session.IsStreamLive() {
+		return
+	}
+	curCfg := mw.Session.Config()
+	if curCfg != nil && curCfg.Update.SkippedVersion == rel.Version {
+		return
+	}
+	ShowTownCrierUpdateDialog(mw.Window, mw.Session, rel)
 }
 
 func (mw *MainWindow) startStartupSchemaRegressionCheck() {
@@ -420,12 +640,14 @@ func (mw *MainWindow) startStartupSchemaRegressionCheck() {
 			if newCfg != nil {
 				mw.settingsTab.cfg = newCfg.Clone()
 			}
-			mw.settingsTab.SyncFromConfig()
+			if mw.isSettingsBuilt() {
+				mw.settingsTab.SyncFromConfig()
+			}
 		}
 		if mw.viewersTab != nil {
 			mw.viewersTab.Refresh()
 		}
-		if mw.chatLogsTab != nil {
+		if mw.isLogsBuilt() && mw.chatLogsTab != nil {
 			mw.chatLogsTab.SyncFromConfig()
 			mw.chatLogsTab.ApplyLogLayout()
 			mw.chatLogsTab.ApplyLogStyle()
@@ -447,7 +669,7 @@ func (mw *MainWindow) startStartupSchemaRegressionCheck() {
 }
 
 func (mw *MainWindow) startStartupUpdateCheck() {
-	if testing.Testing() || mw.Session == nil {
+	if testing.Testing() || mw.Session == nil || mw.tasks == nil {
 		return
 	}
 	cfg := mw.Session.Config()
@@ -455,38 +677,17 @@ func (mw *MainWindow) startStartupUpdateCheck() {
 		return
 	}
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	mw.tasks.Run(func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
 		defer cancel()
 
 		checker := NewTownCrierUpdater()
 		rel, isNewer, err := checker.CheckLatest(ctx, AppVersion)
 		if err != nil || !isNewer || rel == nil {
-			return
+			return nil
 		}
-
-		fyne.Do(func() {
-			mw.pendingRelease = rel
-			if mw.updateBtn != nil {
-				mw.updateBtn.SetText("Update v" + rel.Version)
-				mw.updateBtn.Show()
-			}
-			if mw.headerBar != nil {
-				mw.headerBar.Refresh()
-			}
-			mw.SetStatus("Update available: TownCrier v" + rel.Version + " — click 'Update' in the top bar.")
-
-			// Never interrupt an active broadcast with a modal update dialog
-			if mw.Session.IsStreamLive() {
-				return
-			}
-			curCfg := mw.Session.Config()
-			if curCfg != nil && curCfg.Update.SkippedVersion == rel.Version {
-				return
-			}
-			ShowTownCrierUpdateDialog(mw.Window, mw.Session, rel)
-		})
-	}()
+		return mwUpdateAvailableEvent{rel: rel}
+	})
 }
 
 func (mw *MainWindow) initStatusBar() {
@@ -501,17 +702,19 @@ func (mw *MainWindow) initStatusBar() {
 
 	if q := mw.Session.Queue(); q != nil {
 		q.SetOnStateChanged(func(paused, panicked bool) {
-			fyne.Do(func() {
-				mw.syncPanicUI(paused, panicked)
+			mw.bus.Emit(QueueStateEvent{
+				Paused:   paused,
+				Panicked: panicked,
+				MicGated: q.IsMicPaused(),
+				Depth:    q.Depth(),
 			})
 		})
-		q.SetOnMicGateStateChanged(func(_ bool) {
-			fyne.Do(func() {
-				uiRenderMu.Lock()
-				defer uiRenderMu.Unlock()
-				if mw.dashboardTab != nil {
-					mw.dashboardTab.SyncQueueState(q.IsPaused(), q.IsPanicked())
-				}
+		q.SetOnMicGateStateChanged(func(micGated bool) {
+			mw.bus.Emit(QueueStateEvent{
+				Paused:   q.IsPaused(),
+				Panicked: q.IsPanicked(),
+				MicGated: micGated,
+				Depth:    q.Depth(),
 			})
 		})
 	}
@@ -532,19 +735,18 @@ func (mw *MainWindow) initStatusBar() {
 	mw.statusBar = container.NewStack(
 		canvas.NewRectangle(colorFooterSurface),
 		container.NewVBox(
-			widget.NewSeparator(),
+			NewDivider(0),
 			container.NewPadded(statusRow),
 		),
 	)
 }
 
-// SetStatus updates the persistent bottom status bar across all tabs.
+// SetStatus updates the persistent bottom status bar across all tabs (safe from any goroutine).
 func (mw *MainWindow) SetStatus(msg string) {
-	fyne.Do(func() {
-		if mw.statusLabel != nil {
-			mw.statusLabel.SetText(msg)
-		}
-	})
+	if mw == nil || mw.bus == nil {
+		return
+	}
+	mw.bus.Emit(StatusTextEvent{Text: msg})
 }
 
 func (mw *MainWindow) openRemoteProcessingSettings() {
@@ -555,6 +757,13 @@ func (mw *MainWindow) openRemoteProcessingSettings() {
 }
 
 func (mw *MainWindow) refreshRemoteStatusPill() {
+	if mw == nil {
+		return
+	}
+	mw.bus.RunUI(mw.refreshRemoteStatusPillLocked)
+}
+
+func (mw *MainWindow) refreshRemoteStatusPillLocked() {
 	if mw.remotePillBox == nil || mw.Session == nil {
 		return
 	}
@@ -739,56 +948,94 @@ func (mw *MainWindow) initViews() {
 	player := mw.Session.Player()
 	engine := mw.Session.Engine()
 
-	mw.dashboardTab = NewDashboardView(mw.Window, mw.Session)
+	mw.dashboardTab = NewDashboardViewWithBus(mw.Window, mw.Session, mw.bus)
 	mw.dashboardTab.SetStatusHandler(mw.SetStatus)
+
 	mw.twitchTab = NewTwitchTabView(mw.Window, mw.Session)
+	mw.twitchTab.SetBus(mw.bus)
+	mw.twitchTab.managedStatusByBus = true
 	mw.twitchTab.SetStatusHandler(func(msg string) {
 		mw.SetStatus(msg)
 		mw.updatePlatformBadge("twitch", "", "")
-		if mw.settingsTab != nil {
+		if mw.isSettingsBuilt() && mw.settingsTab != nil {
 			mw.settingsTab.RefreshGeneralSummary()
 		}
 	})
 	mw.youtubeTab = NewYouTubeTabView(mw.Window, mw.Session)
+	mw.youtubeTab.SetBus(mw.bus)
+	mw.youtubeTab.managedStatusByBus = true
 	mw.youtubeTab.SetStatusHandler(func(msg string) {
 		mw.SetStatus(msg)
 		mw.updatePlatformBadge("youtube", "", "")
-		if mw.settingsTab != nil {
+		if mw.isSettingsBuilt() && mw.settingsTab != nil {
 			mw.settingsTab.RefreshGeneralSummary()
 		}
 	})
 	mw.tiktokTab = NewTikTokTabView(mw.Window, mw.Session)
+	mw.tiktokTab.SetBus(mw.bus)
+	mw.tiktokTab.managedStatusByBus = true
 	mw.tiktokTab.SetStatusHandler(func(msg string) {
 		mw.SetStatus(msg)
 		mw.updatePlatformBadge("tiktok", "", "")
-		if mw.settingsTab != nil {
+		if mw.isSettingsBuilt() && mw.settingsTab != nil {
 			mw.settingsTab.RefreshGeneralSummary()
 		}
 	})
 	mw.kickTab = NewKickTabView(mw.Window, mw.Session)
+	mw.kickTab.SetBus(mw.bus)
+	mw.kickTab.managedStatusByBus = true
 	mw.kickTab.SetStatusHandler(func(msg string) {
 		mw.SetStatus(msg)
 		mw.updatePlatformBadge("kick", "", "")
-		if mw.settingsTab != nil {
+		if mw.isSettingsBuilt() && mw.settingsTab != nil {
 			mw.settingsTab.RefreshGeneralSummary()
 		}
 	})
+
 	mw.viewersTab = NewViewersTabView(mw.Window, mw.Session)
+	mw.viewersTab.SetBus(mw.bus)
 	mw.viewersTab.SetStatusHandler(mw.SetStatus)
-	mw.chatLogsTab = NewLogsView(mw.Window, mw.Session)
+
+	mw.chatLogsTab = NewLogsViewWithBus(mw.Window, mw.Session, mw.bus)
 	mw.chatLogsTab.SetStatusHandler(mw.SetStatus)
-	mw.chatLogsTab.SetOnAssignVoice(func(platform, username string) {
-		mw.viewersTab.Refresh()
+	mw.chatLogsTab.SetOnAssignVoice(func(_, _ string) {
+		mw.bus.Emit(ConfigChangedEvent{Domain: "viewers"})
 	})
-	mw.dashboardTab.SetOnAssignVoice(func(platform, username string) {
-		mw.viewersTab.Refresh()
+	mw.dashboardTab.SetOnAssignVoice(func(_, _ string) {
+		mw.bus.Emit(ConfigChangedEvent{Domain: "viewers"})
 	})
-	mw.settingsTab = NewSettingsView(mw.Window, cfg, player, engine)
+
+	mw.settingsTab = NewSettingsViewWithBus(mw.Window, cfg, player, engine, mw.bus)
+	mw.settingsTab.OnHide()
 	mw.settingsTab.SetSession(mw.Session)
+	mw.settingsTab.SetOnPlatformTabBuilt(func(plat string) {
+		st, ok := mw.platformStatuses[plat]
+		if !ok || (st.status == "" && st.detail == "") {
+			return
+		}
+		switch plat {
+		case "twitch":
+			if mw.twitchTab != nil {
+				mw.twitchTab.UpdateStatus(st.status, st.detail)
+			}
+		case "youtube":
+			if mw.youtubeTab != nil {
+				mw.youtubeTab.UpdateStatus(st.status, st.detail)
+			}
+		case "tiktok":
+			if mw.tiktokTab != nil {
+				mw.tiktokTab.UpdateStatus(st.status, st.detail)
+			}
+		case "kick":
+			if mw.kickTab != nil {
+				mw.kickTab.UpdateStatus(st.status, st.detail)
+			}
+		}
+	})
 	mw.settingsTab.SetStatusHandler(mw.SetStatus)
 	mw.settingsTab.SetTooltipShower(mw.showTooltipForObject)
-	mw.settingsTab.SetOnAssignVoice(func(platform, username string) {
-		mw.viewersTab.Refresh()
+	mw.settingsTab.SetOnAssignVoice(func(_, _ string) {
+		mw.bus.Emit(ConfigChangedEvent{Domain: "viewers"})
 	})
 	mw.settingsTab.SetHotkeyChangedHandler(func(hotkey string) error {
 		return mw.ApplyPanicHotkey(hotkey)
@@ -806,11 +1053,7 @@ func (mw *MainWindow) initViews() {
 		mw.syncTTSModeUI(mode, speakingActive, userIdle)
 	})
 	mw.Session.SetOnOverlayLayoutChanged(func() {
-		fyne.Do(func() {
-			if mw.settingsTab != nil {
-				mw.settingsTab.SyncFromConfig()
-			}
-		})
+		mw.bus.Emit(ConfigChangedEvent{Domain: "overlay_layout"})
 	})
 	mw.settingsTab.SetServicesChangedHandler(func() {
 		mw.syncServiceVisibility()
@@ -833,7 +1076,7 @@ func (mw *MainWindow) initViews() {
 		mw.SelectPluginView(viewKey)
 	})
 	mw.settingsTab.SetChatScaleChangedHandler(func(_ int) {
-		if mw.chatLogsTab != nil {
+		if mw.isLogsBuilt() && mw.chatLogsTab != nil {
 			mw.chatLogsTab.ApplyChatScale()
 		}
 		if mw.dashboardTab != nil {
@@ -846,7 +1089,7 @@ func (mw *MainWindow) initViews() {
 		}
 	})
 	mw.settingsTab.SetLogLayoutChangedHandler(func() {
-		if mw.chatLogsTab != nil {
+		if mw.isLogsBuilt() && mw.chatLogsTab != nil {
 			mw.chatLogsTab.ApplyLogLayout()
 		}
 		if mw.dashboardTab != nil {
@@ -859,7 +1102,7 @@ func (mw *MainWindow) initViews() {
 		}
 	})
 	mw.settingsTab.SetLogStyleChangedHandler(func() {
-		if mw.chatLogsTab != nil {
+		if mw.isLogsBuilt() && mw.chatLogsTab != nil {
 			mw.chatLogsTab.ApplyLogStyle()
 		}
 		if mw.dashboardTab != nil {
@@ -876,12 +1119,12 @@ func (mw *MainWindow) initViews() {
 		DefaultEmoteCache().SetAnimationEnabled(enabled)
 	})
 	mw.settingsTab.SetOverlayChangedHandler(func() {
-		if mw.chatLogsTab != nil {
+		if mw.isLogsBuilt() && mw.chatLogsTab != nil {
 			mw.chatLogsTab.refreshLiveLogCards()
 		}
 	})
 	mw.chatLogsTab.SetOnLiveLogsChanged(func() {
-		if mw.settingsTab != nil {
+		if mw.isSettingsBuilt() && mw.settingsTab != nil {
 			mw.settingsTab.RefreshChatOverlayPresets()
 		}
 		if mw.dashboardTab != nil {
@@ -889,36 +1132,34 @@ func (mw *MainWindow) initViews() {
 		}
 	})
 	mw.settingsTab.SetRemoteChangedHandler(func() {
-		fyne.Do(mw.refreshRemoteStatusPill)
+		mw.bus.Emit(mwRefreshRemotePillEvent{})
 	})
 	mw.settingsTab.SetModelsChangedHandler(func() {
-		if mw.settingsTab != nil {
+		if mw.isSettingsBuilt() && mw.settingsTab != nil {
 			mw.settingsTab.RefreshVoices()
 		}
-		if mw.twitchTab != nil {
-			mw.twitchTab.RefreshVoices()
+		if mw.isSettingsBuilt() {
+			if mw.twitchTab != nil {
+				mw.twitchTab.RefreshVoices()
+			}
+			if mw.youtubeTab != nil {
+				mw.youtubeTab.RefreshVoices()
+			}
+			if mw.tiktokTab != nil {
+				mw.tiktokTab.RefreshVoices()
+			}
+			if mw.kickTab != nil {
+				mw.kickTab.RefreshVoices()
+			}
 		}
-		if mw.youtubeTab != nil {
-			mw.youtubeTab.RefreshVoices()
-		}
-		if mw.tiktokTab != nil {
-			mw.tiktokTab.RefreshVoices()
-		}
-		if mw.kickTab != nil {
-			mw.kickTab.RefreshVoices()
-		}
-		if mw.viewersTab != nil {
-			mw.viewersTab.Refresh()
-		}
+		mw.bus.Emit(ConfigChangedEvent{Domain: "models"})
 	})
 	mw.settingsTab.SetBackupAppliedHandler(func(restoredCfg *config.Config, dbRestored bool) {
 		if restoredCfg != nil {
 			DefaultEmoteCache().SetAnimationEnabled(restoredCfg.Logging.AnimateEmotes)
 		}
-		if mw.viewersTab != nil {
-			mw.viewersTab.Refresh()
-		}
-		if mw.chatLogsTab != nil {
+		mw.bus.Emit(ConfigChangedEvent{Domain: "backup"})
+		if mw.isLogsBuilt() && mw.chatLogsTab != nil {
 			mw.chatLogsTab.SyncFromConfig()
 			mw.chatLogsTab.ApplyLogLayout()
 			mw.chatLogsTab.ApplyLogStyle()
@@ -938,27 +1179,128 @@ func (mw *MainWindow) initViews() {
 	})
 
 	mw.settingsTab.SetPlatformTabs(mw.twitchTab, mw.youtubeTab, mw.tiktokTab, mw.kickTab)
-	mw.botTab = NewBotTabView(mw.Window, mw.Session, mw.SetStatus)
+	mw.botTab = NewBotTabViewWithBus(mw.Window, mw.Session, mw.SetStatus, mw.bus)
 	mw.botTab.SetTooltipShower(mw.showTooltipForObject)
 	mw.botTab.SetOnConfigChanged(func() {
-		if mw.settingsTab != nil {
+		if mw.isSettingsBuilt() && mw.settingsTab != nil {
 			mw.settingsTab.SyncFromConfig()
 		}
 	})
 
-	mw.dashboardObj = mw.dashboardTab.Build()
-	// BotTabView is lazy-built on first TabIndexBot selection so startup avoids measuring
-	// user-configured Bot rewards/scripts (and any emoji fallback fonts in them).
-	mw.viewersObj = newWidthClampContainer(mw.viewersTab.Build())
-	mw.chatLogsObj = newWidthClampContainer(mw.chatLogsTab.Build())
-	mw.settingsObj = mw.settingsTab.Build()
+	// Register all top-level tabs lazily in TabDeck; only Dashboard builds on startup.
+	mw.tabDeck.Register(NewLazyTabSlot(tabIDDashboard, &FuncTabController{
+		BuildFn: func() fyne.CanvasObject {
+			obj := mw.dashboardTab.Build()
+			mw.dashboardObj = obj
+			return obj
+		},
+		OnShowFn:  mw.dashboardTab.OnShow,
+		OnHideFn:  mw.dashboardTab.OnHide,
+		OnEventFn: mw.dashboardTab.OnEvent,
+		DisposeFn: mw.dashboardTab.Dispose,
+	}, nil))
 
-	mw.contentContainer = container.NewStack(
-		mw.dashboardObj,
-		mw.viewersObj,
-		mw.chatLogsObj,
-		mw.settingsObj,
-	)
+	wrapWidthClamp := func(obj fyne.CanvasObject) fyne.CanvasObject {
+		return newWidthClampContainer(obj)
+	}
+
+	mw.tabDeck.Register(NewLazyTabSlot(tabIDViewers, &FuncTabController{
+		BuildFn: func() fyne.CanvasObject {
+			obj := mw.viewersTab.Build()
+			mw.viewersObj = obj
+			return obj
+		},
+		OnShowFn:  mw.viewersTab.OnShow,
+		OnHideFn:  mw.viewersTab.OnHide,
+		OnEventFn: mw.viewersTab.OnEvent,
+		DisposeFn: mw.viewersTab.Dispose,
+	}, wrapWidthClamp))
+
+	mw.tabDeck.Register(NewLazyTabSlot(tabIDLogs, &FuncTabController{
+		BuildFn: func() fyne.CanvasObject {
+			obj := mw.chatLogsTab.Build()
+			mw.chatLogsObj = obj
+			return obj
+		},
+		OnShowFn: func() {
+			mw.chatLogsTab.SetTabActive(true)
+			mw.chatLogsTab.OnTabSelected()
+		},
+		OnHideFn: func() {
+			mw.chatLogsTab.SetTabActive(false)
+		},
+		DisposeFn: func() {
+			mw.chatLogsTab.Close()
+		},
+	}, wrapWidthClamp))
+
+	settingsJustBuilt := false
+	mw.tabDeck.Register(NewLazyTabSlot(tabIDSettings, &FuncTabController{
+		BuildFn: func() fyne.CanvasObject {
+			settingsJustBuilt = true
+			obj := mw.settingsTab.Build()
+			mw.settingsObj = obj
+			for plat, st := range mw.platformStatuses {
+				if st.status != "" || st.detail != "" {
+					switch plat {
+					case "twitch":
+						if mw.twitchTab != nil {
+							mw.twitchTab.UpdateStatus(st.status, st.detail)
+						}
+					case "youtube":
+						if mw.youtubeTab != nil {
+							mw.youtubeTab.UpdateStatus(st.status, st.detail)
+						}
+					case "tiktok":
+						if mw.tiktokTab != nil {
+							mw.tiktokTab.UpdateStatus(st.status, st.detail)
+						}
+					case "kick":
+						if mw.kickTab != nil {
+							mw.kickTab.UpdateStatus(st.status, st.detail)
+						}
+					}
+				}
+			}
+			return obj
+		},
+		OnShowFn: func() {
+			if settingsJustBuilt {
+				settingsJustBuilt = false
+				mw.settingsTab.viewActive = true
+				mw.settingsTab.hiddenByLifecycle.Store(mw.settingsTab.trayHidden)
+				return
+			}
+			mw.settingsTab.OnShow()
+		},
+		OnHideFn: func() {
+			mw.settingsTab.OnHide()
+		},
+		DisposeFn: func() {
+			mw.settingsTab.Close()
+		},
+	}, nil))
+
+	botJustBuilt := false
+	mw.tabDeck.Register(NewLazyTabSlot(tabIDBot, &FuncTabController{
+		BuildFn: func() fyne.CanvasObject {
+			botJustBuilt = true
+			obj := mw.botTab.Build()
+			mw.botObj = obj
+			return obj
+		},
+		OnShowFn: func() {
+			if botJustBuilt {
+				botJustBuilt = false
+				return
+			}
+			mw.botTab.OnShow()
+		},
+		OnHideFn:  mw.botTab.OnHide,
+		DisposeFn: mw.botTab.Close,
+	}, nil))
+
+	mw.contentContainer = mw.tabDeck.Container()
 
 	mw.dashboardBtn = widget.NewButtonWithIcon("Dashboard", theme.HomeIcon(), func() { mw.SelectTab(TabIndexDashboard) })
 	mw.botBtn = widget.NewButtonWithIcon("Bot", resTabBot, func() { mw.SelectTab(TabIndexBot) })
@@ -966,180 +1308,149 @@ func (mw *MainWindow) initViews() {
 	mw.logsBtn = widget.NewButtonWithIcon("Logs", theme.DocumentIcon(), func() { mw.SelectTab(TabIndexLogs) })
 	mw.settingsBtn = widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), func() { mw.SelectTab(TabIndexSettings) })
 
-	mw.SelectTab(TabIndexDashboard)
+	mw.selectTabLocked(TabIndexDashboard)
 	mw.initPluginTabs()
 }
 
-func (mw *MainWindow) isBotTabBuilt() bool {
-	if mw == nil || mw.botTab == nil {
+func tabIDForIndex(index int) string {
+	switch index {
+	case TabIndexDashboard:
+		return tabIDDashboard
+	case TabIndexViewers:
+		return tabIDViewers
+	case TabIndexLogs:
+		return tabIDLogs
+	case TabIndexSettings:
+		return tabIDSettings
+	case TabIndexBot:
+		return tabIDBot
+	default:
+		return ""
+	}
+}
+
+func (mw *MainWindow) isSlotBuilt(id string) bool {
+	if mw == nil || mw.tabDeck == nil {
 		return false
 	}
-	uiRenderMu.Lock()
-	built := mw.botObj != nil
-	uiRenderMu.Unlock()
+	return mw.tabDeck.Slot(id).IsBuilt()
+}
+
+func (mw *MainWindow) ensureSlotBuilt(id string) bool {
+	if mw == nil || mw.tabDeck == nil {
+		return false
+	}
+	slot := mw.tabDeck.Slot(id)
+	if slot == nil {
+		return false
+	}
+	obj, builtNow := slot.EnsureBuilt()
+	if builtNow && obj != nil {
+		obj.Hide()
+		mw.tabDeck.Container().Add(obj)
+	}
+	return builtNow
+}
+
+func (mw *MainWindow) isBotTabBuilt() bool {
+	return mw.isSlotBuilt(tabIDBot)
+}
+
+func (mw *MainWindow) isSettingsBuilt() bool {
+	return mw.isSlotBuilt(tabIDSettings)
+}
+
+func (mw *MainWindow) isLogsBuilt() bool {
+	return mw.isSlotBuilt(tabIDLogs)
+}
+
+// EnsureSettingsBuilt mounts the lazy Settings tab on demand without changing the active tab.
+func (mw *MainWindow) EnsureSettingsBuilt() bool {
+	var built bool
+	mw.bus.RunUI(func() {
+		built = mw.ensureSlotBuilt(tabIDSettings)
+	})
 	return built
 }
 
-func (mw *MainWindow) ensureBotTabBuilt() bool {
-	if mw == nil || mw.botTab == nil {
-		return false
+// EnsureViewersBuilt mounts the lazy Viewers tab on demand without changing the active tab.
+func (mw *MainWindow) EnsureViewersBuilt() bool {
+	var built bool
+	mw.bus.RunUI(func() {
+		built = mw.ensureSlotBuilt(tabIDViewers)
+	})
+	return built
+}
+
+// EnsureLogsBuilt mounts the lazy Logs tab on demand without changing the active tab.
+func (mw *MainWindow) EnsureLogsBuilt() bool {
+	var built bool
+	mw.bus.RunUI(func() {
+		built = mw.ensureSlotBuilt(tabIDLogs)
+	})
+	return built
+}
+
+// EnsureBotBuilt mounts the lazy Bot tab on demand without changing the active tab.
+func (mw *MainWindow) EnsureBotBuilt() bool {
+	var built bool
+	mw.bus.RunUI(func() {
+		built = mw.ensureSlotBuilt(tabIDBot)
+	})
+	return built
+}
+
+func (mw *MainWindow) syncNavButtonHighlights() {
+	setImp := func(btn *widget.Button, active bool) {
+		if btn == nil {
+			return
+		}
+		want := widget.MediumImportance
+		if active {
+			want = widget.HighImportance
+		}
+		if btn.Importance != want {
+			btn.Importance = want
+			btn.Refresh()
+		}
 	}
-	mw.botBuildMu.Lock()
-	defer mw.botBuildMu.Unlock()
-	uiRenderMu.Lock()
-	needBuild := mw.botObj == nil
-	uiRenderMu.Unlock()
-	if !needBuild {
-		return false
-	}
-	built := mw.botTab.Build()
-	uiRenderMu.Lock()
-	defer uiRenderMu.Unlock()
-	if mw.botObj != nil {
-		return false
-	}
-	mw.botObj = built
-	if mw.contentContainer != nil && built != nil {
-		mw.contentContainer.Objects = append(mw.contentContainer.Objects, built)
-	}
-	return true
+	setImp(mw.dashboardBtn, mw.activePluginViewID == "" && mw.currentTab == TabIndexDashboard)
+	setImp(mw.botBtn, mw.activePluginViewID == "" && mw.currentTab == TabIndexBot)
+	setImp(mw.viewersBtn, mw.activePluginViewID == "" && mw.currentTab == TabIndexViewers)
+	setImp(mw.logsBtn, mw.activePluginViewID == "" && mw.currentTab == TabIndexLogs)
+	setImp(mw.settingsBtn, mw.activePluginViewID == "" && mw.currentTab == TabIndexSettings)
+	mw.syncPluginTabHighlight()
 }
 
 // SelectTab activates the specified main view (Dashboard, Bot, Viewers, Logs, or Settings).
 func (mw *MainWindow) SelectTab(index int) {
-	if index != TabIndexSettings && mw.settingsTab != nil {
-		mw.settingsTab.DismissSearch()
+	if mw == nil {
+		return
 	}
-	if mw.dashboardTab != nil {
-		mw.dashboardTab.SetTabActive(index == TabIndexDashboard)
-	}
-	if mw.chatLogsTab != nil {
-		mw.chatLogsTab.SetTabActive(index == TabIndexLogs)
-	}
-	justBuiltBot := false
-	if index == TabIndexBot {
-		justBuiltBot = mw.ensureBotTabBuilt()
-	}
+	mw.bus.RunUI(func() {
+		mw.selectTabLocked(index)
+	})
+}
 
-	uiRenderMu.Lock()
+func (mw *MainWindow) selectTabLocked(index int) {
+	id := tabIDForIndex(index)
+	if id == "" || mw.tabDeck == nil {
+		return
+	}
 	mw.activePluginViewID = ""
 	mw.currentTab = index
-
-	if mw.dashboardObj != nil {
-		mw.dashboardObj.Hide()
-	}
-	if mw.botObj != nil {
-		mw.botObj.Hide()
-	}
-	if mw.viewersObj != nil {
-		mw.viewersObj.Hide()
-	}
-	if mw.chatLogsObj != nil {
-		mw.chatLogsObj.Hide()
-	}
-	if mw.settingsObj != nil {
-		mw.settingsObj.Hide()
-	}
-
-	if mw.dashboardBtn != nil {
-		mw.dashboardBtn.Importance = widget.MediumImportance
-	}
-	if mw.botBtn != nil {
-		mw.botBtn.Importance = widget.MediumImportance
-	}
-	if mw.viewersBtn != nil {
-		mw.viewersBtn.Importance = widget.MediumImportance
-	}
-	if mw.logsBtn != nil {
-		mw.logsBtn.Importance = widget.MediumImportance
-	}
-	if mw.settingsBtn != nil {
-		mw.settingsBtn.Importance = widget.MediumImportance
-	}
-
-	switch index {
-	case TabIndexDashboard:
-		if mw.dashboardObj != nil {
-			mw.dashboardObj.Show()
-		}
-		if mw.dashboardBtn != nil {
-			mw.dashboardBtn.Importance = widget.HighImportance
-		}
-	case TabIndexBot:
-		if mw.botObj != nil {
-			mw.botObj.Show()
-		}
-		if mw.botBtn != nil {
-			mw.botBtn.Importance = widget.HighImportance
-		}
-	case TabIndexViewers:
-		if mw.viewersObj != nil {
-			mw.viewersObj.Show()
-		}
-		if mw.viewersBtn != nil {
-			mw.viewersBtn.Importance = widget.HighImportance
-		}
-	case TabIndexLogs:
-		if mw.chatLogsObj != nil {
-			mw.chatLogsObj.Show()
-		}
-		if mw.logsBtn != nil {
-			mw.logsBtn.Importance = widget.HighImportance
-		}
-	case TabIndexSettings:
-		if mw.settingsObj != nil {
-			mw.settingsObj.Show()
-		}
-		if mw.settingsBtn != nil {
-			mw.settingsBtn.Importance = widget.HighImportance
-		}
-	}
-
-	if mw.dashboardBtn != nil {
-		mw.dashboardBtn.Refresh()
-	}
-	if mw.botBtn != nil {
-		mw.botBtn.Refresh()
-	}
-	if mw.viewersBtn != nil {
-		mw.viewersBtn.Refresh()
-	}
-	if mw.logsBtn != nil {
-		mw.logsBtn.Refresh()
-	}
-	if mw.settingsBtn != nil {
-		mw.settingsBtn.Refresh()
-	}
-	if mw.contentContainer != nil {
-		mw.contentContainer.Refresh()
-	}
-	mw.syncPluginTabVisibilityAndHighlight()
-	uiRenderMu.Unlock()
-
-	switch index {
-	case TabIndexBot:
-		if !justBuiltBot && mw.isBotTabBuilt() {
-			mw.botTab.Refresh()
-		}
-	case TabIndexViewers:
-		if mw.viewersTab != nil {
-			mw.viewersTab.Refresh()
-		}
-	case TabIndexLogs:
-		if mw.chatLogsTab != nil {
-			mw.chatLogsTab.OnTabSelected()
-		}
-	case TabIndexSettings:
-		if mw.settingsTab != nil {
-			mw.settingsTab.SyncFromConfig()
-		}
-	}
+	mw.tabDeck.Select(id)
+	mw.syncNavButtonHighlights()
 }
 
 func (mw *MainWindow) syncServiceVisibility() {
-	uiRenderMu.Lock()
-	defer uiRenderMu.Unlock()
+	if mw == nil {
+		return
+	}
+	mw.bus.RunUI(mw.syncServiceVisibilityLocked)
+}
 
+func (mw *MainWindow) syncServiceVisibilityLocked() {
 	cfg := mw.Session.Config()
 
 	twitchCfg, hasTwitch := cfg.Platforms["twitch"]
@@ -1154,57 +1465,47 @@ func (mw *MainWindow) syncServiceVisibility() {
 	kickCfg, hasKick := cfg.Platforms["kick"]
 	kickVisible := !hasKick || kickCfg.EverEnabled || kickCfg.Enabled
 
-	if mw.settingsTab != nil {
+	if mw.isSettingsBuilt() && mw.settingsTab != nil {
 		mw.settingsTab.SyncPlatformTabVisibility()
 	}
 
-	if mw.twitchStatusDot != nil {
-		if twitchVisible {
-			mw.twitchStatusDot.Show()
+	setVis := func(badge *platformConnectionBadge, visible bool) {
+		if badge == nil {
+			return
+		}
+		if visible {
+			badge.Show()
 		} else {
-			mw.twitchStatusDot.Hide()
+			badge.Hide()
 		}
 	}
-	if mw.youtubeStatusDot != nil {
-		if ytVisible {
-			mw.youtubeStatusDot.Show()
-		} else {
-			mw.youtubeStatusDot.Hide()
-		}
-	}
-	if mw.tiktokStatusDot != nil {
-		if ttVisible {
-			mw.tiktokStatusDot.Show()
-		} else {
-			mw.tiktokStatusDot.Hide()
-		}
-	}
-	if mw.kickStatusDot != nil {
-		if kickVisible {
-			mw.kickStatusDot.Show()
-		} else {
-			mw.kickStatusDot.Hide()
-		}
-	}
-	mw.updatePlatformBadgeLocked("twitch", "", "")
-	mw.updatePlatformBadgeLocked("youtube", "", "")
-	mw.updatePlatformBadgeLocked("tiktok", "", "")
-	mw.updatePlatformBadgeLocked("kick", "", "")
+	setVis(mw.twitchStatusDot, twitchVisible)
+	setVis(mw.youtubeStatusDot, ytVisible)
+	setVis(mw.tiktokStatusDot, ttVisible)
+	setVis(mw.kickStatusDot, kickVisible)
+
+	mw.applyPlatformStatus("twitch", "", "")
+	mw.applyPlatformStatus("youtube", "", "")
+	mw.applyPlatformStatus("tiktok", "", "")
+	mw.applyPlatformStatus("kick", "", "")
+
 	if mw.headerBar != nil {
 		mw.headerBar.Refresh()
 	}
 
-	if mw.twitchTab != nil {
-		mw.twitchTab.SyncFromConfig()
-	}
-	if mw.youtubeTab != nil {
-		mw.youtubeTab.SyncFromConfig()
-	}
-	if mw.tiktokTab != nil {
-		mw.tiktokTab.SyncFromConfig()
-	}
-	if mw.kickTab != nil {
-		mw.kickTab.SyncFromConfig()
+	if mw.isSettingsBuilt() {
+		if mw.twitchTab != nil {
+			mw.twitchTab.SyncFromConfig()
+		}
+		if mw.youtubeTab != nil {
+			mw.youtubeTab.SyncFromConfig()
+		}
+		if mw.tiktokTab != nil {
+			mw.tiktokTab.SyncFromConfig()
+		}
+		if mw.kickTab != nil {
+			mw.kickTab.SyncFromConfig()
+		}
 	}
 }
 
@@ -1228,10 +1529,7 @@ func (mw *MainWindow) initHeader() {
 	)
 
 	mw.Session.SetOnTwitchStatus(func(status string, detail string) {
-		if mw.twitchTab != nil {
-			mw.twitchTab.UpdateStatus(status, detail)
-		}
-		mw.updatePlatformBadge("twitch", status, detail)
+		mw.bus.Emit(PlatformStatusEvent{Platform: "twitch", Status: status, Detail: detail})
 	})
 
 	ytDot, ytTip := mw.resolvePlatformStatus("youtube", "", "")
@@ -1250,10 +1548,7 @@ func (mw *MainWindow) initHeader() {
 	)
 
 	mw.Session.SetOnYouTubeStatus(func(status string, detail string) {
-		if mw.youtubeTab != nil {
-			mw.youtubeTab.UpdateStatus(status, detail)
-		}
-		mw.updatePlatformBadge("youtube", status, detail)
+		mw.bus.Emit(PlatformStatusEvent{Platform: "youtube", Status: status, Detail: detail})
 	})
 
 	ttDot, ttTip := mw.resolvePlatformStatus("tiktok", "", "")
@@ -1272,10 +1567,7 @@ func (mw *MainWindow) initHeader() {
 	)
 
 	mw.Session.SetOnTikTokStatus(func(status string, detail string) {
-		if mw.tiktokTab != nil {
-			mw.tiktokTab.UpdateStatus(status, detail)
-		}
-		mw.updatePlatformBadge("tiktok", status, detail)
+		mw.bus.Emit(PlatformStatusEvent{Platform: "tiktok", Status: status, Detail: detail})
 	})
 
 	kickDot, kickTip := mw.resolvePlatformStatus("kick", "", "")
@@ -1294,10 +1586,7 @@ func (mw *MainWindow) initHeader() {
 	)
 
 	mw.Session.SetOnKickStatus(func(status string, detail string) {
-		if mw.kickTab != nil {
-			mw.kickTab.UpdateStatus(status, detail)
-		}
-		mw.updatePlatformBadge("kick", status, detail)
+		mw.bus.Emit(PlatformStatusEvent{Platform: "kick", Status: status, Detail: detail})
 	})
 
 	// Master volume slider
@@ -1305,43 +1594,30 @@ func (mw *MainWindow) initHeader() {
 	if vol <= 0 {
 		vol = 1.0
 	}
-	volLabel := widget.NewLabelWithStyle(fmt.Sprintf("Vol: %d%%", int(vol*100)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	mw.volLabel = widget.NewLabelWithStyle(fmt.Sprintf("Vol: %d%%", int(vol*100)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	mw.volumeSlider = widget.NewSlider(0, 100)
 	mw.volumeSlider.SetValue(float64(vol * 100))
-	var syncingVolumeSlider bool
 	mw.volumeSlider.OnChanged = func(val float64) {
 		gain := float32(val / 100.0)
-		volLabel.SetText(fmt.Sprintf("Vol: %d%%", int(val)))
-		if syncingVolumeSlider {
+		mw.volLabel.SetText(fmt.Sprintf("Vol: %d%%", int(val)))
+		if mw.syncingVolumeSlider {
 			return
 		}
 		mw.Session.SetAudioVolume(gain)
 
-		mw.volumeMu.Lock()
-		if mw.volumeSaveTimer != nil {
-			mw.volumeSaveTimer.Stop()
-		}
-		mw.volumeSaveTimer = time.AfterFunc(200*time.Millisecond, func() {
+		mw.tasks.RunDebounced("audio.volume_save", 200*time.Millisecond, func(context.Context) UIEvent {
 			_ = mw.Session.PersistVolume(gain)
 			if wsSrv := mw.Session.WSServer(); wsSrv != nil {
 				wsSrv.BroadcastState()
 			}
+			return nil
 		})
-		mw.volumeMu.Unlock()
 	}
 	mw.Session.SetOnVolumeChanged(func(newVol float32) {
-		fyne.Do(func() {
-			syncingVolumeSlider = true
-			pct := float64(int(newVol*100 + 0.5))
-			volLabel.SetText(fmt.Sprintf("Vol: %d%%", int(pct)))
-			mw.volumeSlider.SetValue(pct)
-			syncingVolumeSlider = false
-		})
+		mw.bus.Emit(VolumeChangedEvent{Volume: newVol})
 	})
 
-	volSliderSpacer := canvas.NewRectangle(color.Transparent)
-	volSliderSpacer.SetMinSize(fyne.NewSize(90, 1))
-	volContainer := container.NewBorder(nil, nil, volLabel, nil, container.NewStack(volSliderSpacer, mw.volumeSlider))
+	volContainer := container.NewBorder(nil, nil, mw.volLabel, nil, container.NewStack(NewGap(90, 1), mw.volumeSlider))
 	mw.volContainer = volContainer
 
 	mw.pluginTrustBtn = widget.NewButtonWithIcon("Plugin Approval", theme.WarningIcon(), func() {
@@ -1389,7 +1665,7 @@ func (mw *MainWindow) initHeader() {
 		mw.youtubeStatusDot,
 		mw.tiktokStatusDot,
 		mw.kickStatusDot,
-		widget.NewSeparator(),
+		NewVerticalDivider(2),
 		mw.navButtons,
 	)
 	mw.micMuteBtn = widget.NewButtonWithIcon("Mic", theme.VolumeUpIcon(), func() {
@@ -1411,7 +1687,7 @@ func (mw *MainWindow) initHeader() {
 	mw.refreshMicMuteButton()
 	if mw.Session != nil {
 		mw.Session.AddOnMicMuteState(func() {
-			fyne.Do(mw.refreshMicMuteButton)
+			mw.bus.Emit(MicMuteEvent{})
 		})
 	}
 
@@ -1421,7 +1697,7 @@ func (mw *MainWindow) initHeader() {
 		canvas.NewRectangle(colorFooterSurface),
 		container.NewVBox(
 			container.NewPadded(container.NewHBox(mw.leftSide, layout.NewSpacer(), rightSide)),
-			widget.NewSeparator(),
+			NewDivider(0),
 		),
 	)
 	mw.applyBotTabVisibility(cfg.Bot.Enabled)
@@ -1430,15 +1706,12 @@ func (mw *MainWindow) initHeader() {
 }
 
 func (mw *MainWindow) initPermissionNotifications() {
-	mw.refreshPermissionBadge()
+	mw.refreshPermissionBadgeLocked()
 	if mw.Session == nil {
 		return
 	}
 	onAuth := func() {
-		mw.reauthDismissed = false
-		if fyne.CurrentApp() != nil {
-			fyne.Do(mw.refreshPermissionBadge)
-		}
+		mw.bus.Emit(mwPermissionsChangedEvent{resetDismiss: true})
 	}
 	if twOAuth := mw.Session.TwitchOAuth(); twOAuth != nil {
 		twOAuth.AddOnAuthChange(onAuth)
@@ -1452,6 +1725,13 @@ func (mw *MainWindow) initPermissionNotifications() {
 }
 
 func (mw *MainWindow) refreshPermissionBadge() {
+	if mw == nil {
+		return
+	}
+	mw.bus.RunUI(mw.refreshPermissionBadgeLocked)
+}
+
+func (mw *MainWindow) refreshPermissionBadgeLocked() {
 	if mw.reauthBtn == nil {
 		return
 	}
@@ -1555,12 +1835,12 @@ func (mw *MainWindow) refreshMicMuteButton() {
 
 type mountedPluginMainTab struct {
 	key        string
+	slotID     string
 	pluginUUID string
 	viewID     string
 	title      string
 	iconName   string
 	host       *PluginTabHost
-	obj        fyne.CanvasObject
 	btn        *widget.Button
 }
 
@@ -1573,75 +1853,64 @@ func (mw *MainWindow) initPluginTabs() {
 	mw.pluginImageCache = NewPluginImageCache(nil)
 	mw.pluginTabs = make(map[string]*mountedPluginMainTab)
 	mw.pluginStatusUnsub = mw.Session.PluginManager().SubscribeStatusChange(func() {
-		fyne.Do(mw.syncPluginMainTabs)
+		mw.bus.Emit(PluginStatusEvent{})
 	})
 	mw.syncPluginMainTabs()
 }
 
 func (mw *MainWindow) closeAllPluginTabs() {
 	for _, pt := range mw.pluginTabs {
-		if pt.host != nil {
+		if mw.tabDeck != nil && pt.slotID != "" {
+			mw.tabDeck.Unregister(pt.slotID)
+		} else if pt.host != nil {
 			pt.host.Close()
 		}
 	}
 	clear(mw.pluginTabs)
 	mw.pluginTabsOrder = nil
+	mw.pluginNavKeys = nil
 }
 
 // SelectPluginView activates a mounted plugin main tab by key ("<uuid>:<view_id>").
 func (mw *MainWindow) SelectPluginView(key string) {
-	mw.currentTab = -1
-	mw.activePluginViewID = key
-	if mw.dashboardTab != nil {
-		mw.dashboardTab.SetTabActive(false)
+	if mw == nil {
+		return
 	}
-	if mw.chatLogsTab != nil {
-		mw.chatLogsTab.SetTabActive(false)
-	}
-	for _, o := range []fyne.CanvasObject{mw.dashboardObj, mw.botObj, mw.viewersObj, mw.chatLogsObj, mw.settingsObj} {
-		if o != nil {
-			o.Hide()
-		}
-	}
-	for _, b := range []*widget.Button{mw.dashboardBtn, mw.botBtn, mw.viewersBtn, mw.logsBtn, mw.settingsBtn} {
-		if b != nil {
-			b.Importance = widget.MediumImportance
-			b.Refresh()
-		}
-	}
-	mw.syncPluginTabVisibilityAndHighlight()
-	if mw.contentContainer != nil {
-		mw.contentContainer.Refresh()
-	}
+	mw.bus.RunUI(func() {
+		mw.selectPluginViewLocked(key)
+	})
 }
 
-func (mw *MainWindow) syncPluginTabVisibilityAndHighlight() {
+func (mw *MainWindow) selectPluginViewLocked(key string) {
+	pt := mw.pluginTabs[key]
+	if pt == nil || mw.tabDeck == nil {
+		return
+	}
+	mw.currentTab = -1
+	mw.activePluginViewID = key
+	mw.tabDeck.Select(pt.slotID)
+	mw.syncNavButtonHighlights()
+}
+
+func (mw *MainWindow) syncPluginTabHighlight() {
 	for _, key := range mw.pluginTabsOrder {
 		pt := mw.pluginTabs[key]
-		if pt == nil {
+		if pt == nil || pt.btn == nil {
 			continue
 		}
-		active := mw.activePluginViewID != "" && mw.activePluginViewID == key
-		if pt.obj != nil {
-			if active {
-				pt.obj.Show()
-			} else {
-				pt.obj.Hide()
-			}
+		want := widget.MediumImportance
+		if mw.activePluginViewID != "" && mw.activePluginViewID == key {
+			want = widget.HighImportance
 		}
-		if pt.btn != nil {
-			if active {
-				pt.btn.Importance = widget.HighImportance
-			} else {
-				pt.btn.Importance = widget.MediumImportance
-			}
+		if pt.btn.Importance != want {
+			pt.btn.Importance = want
 			pt.btn.Refresh()
 		}
 	}
 }
 
 func (mw *MainWindow) syncPluginMainTabs() {
-	if mw.Session == nil || mw.Session.PluginManager() == nil || mw.contentContainer == nil || mw.pluginNavBox == nil {
+	if mw.Session == nil || mw.Session.PluginManager() == nil || mw.tabDeck == nil || mw.pluginNavBox == nil {
 		return
 	}
 	mgr := mw.Session.PluginManager()
@@ -1666,8 +1935,6 @@ func (mw *MainWindow) syncPluginMainTabs() {
 			awaitingTrustCount++
 		}
 		if st.State == pluginhost.StatusDisabled || st.State == pluginhost.StatusAwaitingTrust {
-			// Keep already-mounted crashed views so user sees isolated Restart / View Logs banner,
-			// unless intentionally disabled or untrusted.
 			continue
 		}
 		for _, vd := range st.Views {
@@ -1704,21 +1971,17 @@ func (mw *MainWindow) syncPluginMainTabs() {
 	// Remove tabs that are no longer desired.
 	for key, pt := range mw.pluginTabs {
 		if !desiredSet[key] {
-			if pt.obj != nil {
-				mw.contentContainer.Remove(pt.obj)
-			}
-			if pt.host != nil {
-				pt.host.Close()
-			}
+			mw.tabDeck.Unregister(pt.slotID)
 			delete(mw.pluginTabs, key)
 			if mw.activePluginViewID == key {
-				mw.SelectTab(TabIndexDashboard)
+				mw.selectTabLocked(TabIndexDashboard)
 			}
 		}
 	}
 
-	var order []string
-	var navObjs []fyne.CanvasObject
+	order := make([]string, 0, len(desired))
+	navKeys := make([]string, 0, min(len(desired), maxInlinePluginTabs)+1)
+	navObjs := make([]fyne.CanvasObject, 0, min(len(desired), maxInlinePluginTabs)+1)
 	var overflow []*mountedPluginMainTab
 
 	for i, wv := range desired {
@@ -1728,12 +1991,12 @@ func (mw *MainWindow) syncPluginMainTabs() {
 			if title == "" {
 				title = wv.pluginName
 			}
-			host := NewPluginTabHost(mgr, mw.Window, mw.pluginImageCache, wv.pluginUUID, wv.pluginName, wv.desc.GetId(), mw.SetStatus)
-			wrapped := newWidthClampContainer(host.Root())
-			wrapped.Hide()
-			mw.contentContainer.Add(wrapped)
-
+			slotID := "plugin:" + wv.key
 			keyCopy := wv.key
+			pluginUUID := wv.pluginUUID
+			pluginName := wv.pluginName
+			viewID := wv.desc.GetId()
+
 			iconRes := resolvePluginIcon(wv.desc.GetIconName())
 			var btn *widget.Button
 			if iconRes != nil {
@@ -1744,18 +2007,34 @@ func (mw *MainWindow) syncPluginMainTabs() {
 
 			pt = &mountedPluginMainTab{
 				key:        wv.key,
-				pluginUUID: wv.pluginUUID,
-				viewID:     wv.desc.GetId(),
+				slotID:     slotID,
+				pluginUUID: pluginUUID,
+				viewID:     viewID,
 				title:      title,
 				iconName:   wv.desc.GetIconName(),
-				host:       host,
-				obj:        wrapped,
 				btn:        btn,
 			}
+			ptRef := pt
+			mw.tabDeck.Register(NewLazyTabSlot(slotID, &FuncTabController{
+				BuildFn: func() fyne.CanvasObject {
+					host := NewPluginTabHostWithBus(mgr, mw.Window, mw.pluginImageCache, pluginUUID, pluginName, viewID, mw.SetStatus, mw.bus)
+					ptRef.host = host
+					return host.Root()
+				},
+				DisposeFn: func() {
+					if ptRef.host != nil {
+						ptRef.host.Close()
+						ptRef.host = nil
+					}
+				},
+			}, func(obj fyne.CanvasObject) fyne.CanvasObject {
+				return newWidthClampContainer(obj)
+			}))
 			mw.pluginTabs[wv.key] = pt
 		}
 		order = append(order, wv.key)
 		if i < maxInlinePluginTabs {
+			navKeys = append(navKeys, wv.key)
 			navObjs = append(navObjs, pt.btn)
 		} else {
 			overflow = append(overflow, pt)
@@ -1764,6 +2043,8 @@ func (mw *MainWindow) syncPluginMainTabs() {
 	mw.pluginTabsOrder = order
 
 	if len(overflow) > 0 {
+		overflowKey := "overflow:" + strings.Join(order[maxInlinePluginTabs:], ",")
+		navKeys = append(navKeys, overflowKey)
 		overflowItems := make([]*fyne.MenuItem, 0, len(overflow))
 		for _, pt := range overflow {
 			keyCopy := pt.key
@@ -1787,26 +2068,36 @@ func (mw *MainWindow) syncPluginMainTabs() {
 		navObjs = append(navObjs, overflowBtn)
 	}
 
-	mw.pluginNavBox.Objects = navObjs
-	if len(navObjs) == 0 {
-		mw.pluginNavBox.Hide()
-	} else {
-		mw.pluginNavBox.Show()
+	if !slices.Equal(mw.pluginNavKeys, navKeys) {
+		mw.pluginNavKeys = navKeys
+		mw.pluginNavBox.Objects = navObjs
+		if len(navObjs) == 0 {
+			mw.pluginNavBox.Hide()
+		} else {
+			mw.pluginNavBox.Show()
+		}
+		mw.pluginNavBox.Refresh()
+		if mw.navButtons != nil {
+			mw.navButtons.Refresh()
+		}
+		if mw.leftSide != nil {
+			mw.leftSide.Refresh()
+		}
+		if mw.headerBar != nil {
+			mw.headerBar.Refresh()
+		}
 	}
-	mw.pluginNavBox.Refresh()
-	mw.syncPluginTabVisibilityAndHighlight()
-	if mw.navButtons != nil {
-		mw.navButtons.Refresh()
-	}
-	if mw.leftSide != nil {
-		mw.leftSide.Refresh()
-	}
-	if mw.headerBar != nil {
-		mw.headerBar.Refresh()
-	}
+	mw.syncPluginTabHighlight()
 }
 
 func (mw *MainWindow) triggerTogglePanic() {
+	if mw == nil {
+		return
+	}
+	mw.bus.RunUI(mw.triggerTogglePanicLocked)
+}
+
+func (mw *MainWindow) triggerTogglePanicLocked() {
 	if mw.Session != nil && !mw.Session.Config().TTS.Enabled {
 		return
 	}
@@ -1824,30 +2115,41 @@ func (mw *MainWindow) triggerTogglePanic() {
 }
 
 func (mw *MainWindow) syncTTSState(enabled bool) {
-	fyne.Do(func() {
-		if mw.volContainer != nil {
-			if enabled {
-				mw.volContainer.Show()
-			} else {
-				mw.volContainer.Hide()
-			}
+	if mw.bus != nil {
+		mw.bus.Emit(mwTTSFlagEvent{enabled: enabled})
+		return
+	}
+	mw.applyTTSState(enabled)
+}
+
+func (mw *MainWindow) applyTTSState(enabled bool) {
+	if mw.volContainer != nil {
+		if enabled {
+			mw.volContainer.Show()
+		} else {
+			mw.volContainer.Hide()
 		}
-		if mw.panicBtn != nil {
-			if enabled {
-				mw.panicBtn.Show()
-			} else {
-				mw.panicBtn.Hide()
-			}
+	}
+	if mw.panicBtn != nil {
+		if enabled {
+			mw.panicBtn.Show()
+		} else {
+			mw.panicBtn.Hide()
 		}
-		if mw.dashboardTab != nil {
-			mw.dashboardTab.SyncTTSState(enabled)
-		}
-		if mw.viewersTab != nil {
-			mw.viewersTab.SyncTTSState(enabled)
-		}
-		if mw.settingsTab != nil {
+	}
+	if mw.dashboardTab != nil {
+		mw.dashboardTab.SyncTTSState(enabled)
+	}
+	if mw.viewersTab != nil {
+		mw.viewersTab.SyncTTSState(enabled)
+	}
+	if mw.settingsTab != nil {
+		mw.settingsTab.ttsEnabled = enabled
+		if mw.isSettingsBuilt() {
 			mw.settingsTab.SyncTTSState(enabled)
 		}
+	}
+	if mw.isSettingsBuilt() {
 		if mw.twitchTab != nil {
 			mw.twitchTab.SyncTTSState(enabled)
 		}
@@ -1860,31 +2162,40 @@ func (mw *MainWindow) syncTTSState(enabled bool) {
 		if mw.kickTab != nil {
 			mw.kickTab.SyncTTSState(enabled)
 		}
-	})
+	}
 }
 
 func (mw *MainWindow) syncLoggingState(enabled bool) {
-	fyne.Do(func() {
-		if mw.logsBtn != nil {
-			if enabled {
-				mw.logsBtn.Show()
-			} else {
-				mw.logsBtn.Hide()
-			}
+	if mw.bus != nil {
+		mw.bus.Emit(mwLoggingFlagEvent{enabled: enabled})
+		return
+	}
+	mw.applyLoggingState(enabled)
+}
+
+func (mw *MainWindow) applyLoggingState(enabled bool) {
+	if mw.logsBtn != nil {
+		if enabled {
+			mw.logsBtn.Show()
+		} else {
+			mw.logsBtn.Hide()
 		}
-		if !enabled && mw.currentTab == TabIndexLogs {
-			mw.SelectTab(TabIndexDashboard)
-		}
-		if mw.chatLogsTab != nil {
-			mw.chatLogsTab.SyncLoggingState(enabled)
-		}
-		if mw.dashboardTab != nil {
-			mw.dashboardTab.SyncLoggingState(enabled)
-		}
-		if mw.settingsTab != nil {
+	}
+	if !enabled && mw.currentTab == TabIndexLogs {
+		mw.selectTabLocked(TabIndexDashboard)
+	}
+	if mw.isLogsBuilt() && mw.chatLogsTab != nil {
+		mw.chatLogsTab.SyncLoggingState(enabled)
+	}
+	if mw.dashboardTab != nil {
+		mw.dashboardTab.SyncLoggingState(enabled)
+	}
+	if mw.settingsTab != nil {
+		mw.settingsTab.loggingEnabled = enabled
+		if mw.isSettingsBuilt() {
 			mw.settingsTab.SyncLoggingState(enabled)
 		}
-	})
+	}
 }
 
 func (mw *MainWindow) applyBotTabVisibility(enabled bool) {
@@ -1896,7 +2207,7 @@ func (mw *MainWindow) applyBotTabVisibility(enabled bool) {
 		}
 	}
 	if !enabled && mw.currentTab == TabIndexBot {
-		mw.SelectTab(TabIndexDashboard)
+		mw.selectTabLocked(TabIndexDashboard)
 	}
 	if mw.navButtons != nil {
 		mw.navButtons.Refresh()
@@ -1910,15 +2221,14 @@ func (mw *MainWindow) applyBotTabVisibility(enabled bool) {
 }
 
 func (mw *MainWindow) syncBotState(enabled bool) {
-	fyne.Do(func() {
-		mw.applyBotTabVisibility(enabled)
-	})
+	if mw.bus != nil {
+		mw.bus.Emit(mwBotFlagEvent{enabled: enabled})
+		return
+	}
+	mw.applyBotTabVisibility(enabled)
 }
 
 func (mw *MainWindow) syncPanicUI(paused, panicked bool) {
-	uiRenderMu.Lock()
-	defer uiRenderMu.Unlock()
-
 	hk := mw.currentHotkeyLabel()
 	if mw.panicBtn != nil {
 		if panicked {
@@ -1948,6 +2258,13 @@ func (mw *MainWindow) syncPanicUI(paused, panicked bool) {
 }
 
 func (mw *MainWindow) triggerCycleTTSMode() {
+	if mw == nil {
+		return
+	}
+	mw.bus.RunUI(mw.triggerCycleTTSModeLocked)
+}
+
+func (mw *MainWindow) triggerCycleTTSModeLocked() {
 	if mw.Session == nil || !mw.Session.Config().TTS.Enabled {
 		return
 	}
@@ -1957,10 +2274,18 @@ func (mw *MainWindow) triggerCycleTTSMode() {
 }
 
 func (mw *MainWindow) syncTTSModeUI(mode string, speakingActive bool, userIdle bool) {
-	if mw.dashboardTab != nil {
-		mw.dashboardTab.SyncTTSModeState(mode, speakingActive, userIdle)
+	if mw.bus != nil {
+		mw.bus.Emit(TTSModeEvent{Mode: mode, SpeakingActive: speakingActive, UserIdle: userIdle})
+		return
 	}
-	if mw.settingsTab != nil {
+	mw.applyTTSModeUI(mode, speakingActive, userIdle)
+}
+
+func (mw *MainWindow) applyTTSModeUI(mode string, speakingActive bool, userIdle bool) {
+	if mw.dashboardTab != nil {
+		mw.dashboardTab.applyTTSModeState(mode, speakingActive, userIdle)
+	}
+	if mw.isSettingsBuilt() && mw.settingsTab != nil {
 		mw.settingsTab.SyncTTSModeState(mode, speakingActive, userIdle)
 	}
 }
@@ -1975,23 +2300,19 @@ func (mw *MainWindow) initShortcuts() {
 
 	// 2. System-wide global panic hotkey + in-window shortcut
 	mw.hotkeyMgr = NewGlobalHotkeyManagerWithID(HotkeyIDPanic, func() {
-		fyne.Do(func() {
-			mw.triggerTogglePanic()
-		})
+		mw.bus.Emit(mwHotkeyPanicEvent{})
 	})
 
-	if err := mw.ApplyPanicHotkey(mw.currentHotkeyLabel()); err != nil {
+	if err := mw.applyPanicHotkeyLocked(mw.currentHotkeyLabel()); err != nil {
 		log.Printf("[MainWindow] Warning: failed to register global panic hotkey: %v", err)
 	}
 
 	// 3. System-wide global TTS Mode Toggle hotkey + in-window shortcut
 	mw.modeHotkeyMgr = NewGlobalHotkeyManagerWithID(HotkeyIDModeToggle, func() {
-		fyne.Do(func() {
-			mw.triggerCycleTTSMode()
-		})
+		mw.bus.Emit(mwHotkeyCycleModeEvent{})
 	})
 
-	if err := mw.ApplyModeToggleHotkey(mw.currentModeToggleHotkeyLabel()); err != nil {
+	if err := mw.applyModeToggleHotkeyLocked(mw.currentModeToggleHotkeyLabel()); err != nil {
 		log.Printf("[MainWindow] Warning: failed to register global mode toggle hotkey: %v", err)
 	}
 
@@ -2020,6 +2341,14 @@ func (mw *MainWindow) initShortcuts() {
 
 // ApplyPanicHotkey dynamically updates both the in-window shortcut and OS-wide global hotkey.
 func (mw *MainWindow) ApplyPanicHotkey(hotkeyStr string) error {
+	var err error
+	mw.bus.RunUI(func() {
+		err = mw.applyPanicHotkeyLocked(hotkeyStr)
+	})
+	return err
+}
+
+func (mw *MainWindow) applyPanicHotkeyLocked(hotkeyStr string) error {
 	spec, err := ParseHotkey(hotkeyStr)
 	if err != nil {
 		return err
@@ -2058,6 +2387,14 @@ func (mw *MainWindow) ApplyPanicHotkey(hotkeyStr string) error {
 
 // ApplyModeToggleHotkey dynamically updates both the in-window shortcut and OS-wide global hotkey for cycling TTS output mode.
 func (mw *MainWindow) ApplyModeToggleHotkey(hotkeyStr string) error {
+	var err error
+	mw.bus.RunUI(func() {
+		err = mw.applyModeToggleHotkeyLocked(hotkeyStr)
+	})
+	return err
+}
+
+func (mw *MainWindow) applyModeToggleHotkeyLocked(hotkeyStr string) error {
 	spec, err := ParseHotkey(hotkeyStr)
 	if err != nil {
 		return err
@@ -2110,7 +2447,7 @@ func (mw *MainWindow) resolvePlatformStatus(platform, rawStatus, detail string) 
 		name = platform
 	}
 
-		if !pCfg.Enabled {
+	if !pCfg.Enabled {
 		return "gray", name + ": Inactive"
 	}
 
@@ -2183,23 +2520,41 @@ func formatYouTubeStreamsTooltip(baseTip string, streams []youtube.StreamInfo) s
 }
 
 func (mw *MainWindow) updatePlatformBadge(platform, status, detail string) {
-	mw.updatePlatformBadgeInternal(platform, status, detail, true)
+	if mw.bus != nil {
+		mw.bus.Emit(PlatformStatusEvent{Platform: platform, Status: status, Detail: detail})
+		return
+	}
+	mw.applyPlatformStatus(platform, status, detail)
 }
 
-func (mw *MainWindow) updatePlatformBadgeLocked(platform, status, detail string) {
-	mw.updatePlatformBadgeInternal(platform, status, detail, false)
-}
-
-func (mw *MainWindow) updatePlatformBadgeInternal(platform, status, detail string, lockRender bool) {
-	mw.statusMu.Lock()
+func (mw *MainWindow) applyPlatformStatus(platform, status, detail string) {
 	if mw.platformStatuses == nil {
 		mw.platformStatuses = make(map[string]platformStatusState)
 	}
 	if status != "" || detail != "" {
 		mw.platformStatuses[platform] = platformStatusState{status: status, detail: detail}
+		if mw.isSettingsBuilt() {
+			switch platform {
+			case "twitch":
+				if mw.twitchTab != nil {
+					mw.twitchTab.UpdateStatus(status, detail)
+				}
+			case "youtube":
+				if mw.youtubeTab != nil {
+					mw.youtubeTab.UpdateStatus(status, detail)
+				}
+			case "tiktok":
+				if mw.tiktokTab != nil {
+					mw.tiktokTab.UpdateStatus(status, detail)
+				}
+			case "kick":
+				if mw.kickTab != nil {
+					mw.kickTab.UpdateStatus(status, detail)
+				}
+			}
+		}
 	}
 	current := mw.platformStatuses[platform]
-	mw.statusMu.Unlock()
 
 	dot, tip := mw.resolvePlatformStatus(platform, current.status, current.detail)
 	streamCount := 0
@@ -2209,37 +2564,24 @@ func (mw *MainWindow) updatePlatformBadgeInternal(platform, status, detail strin
 		tip = formatYouTubeStreamsTooltip(tip, streams)
 	}
 
-	applyBadge := func() {
-		switch platform {
-		case "twitch":
-			if mw.twitchStatusDot != nil {
-				mw.twitchStatusDot.SetStatus(dot, tip)
-			}
-		case "youtube":
-			if mw.youtubeStatusDot != nil {
-				mw.youtubeStatusDot.SetStatusWithCount(dot, tip, streamCount)
-			}
-		case "tiktok":
-			if mw.tiktokStatusDot != nil {
-				mw.tiktokStatusDot.SetStatus(dot, tip)
-			}
-		case "kick":
-			if mw.kickStatusDot != nil {
-				mw.kickStatusDot.SetStatus(dot, tip)
-			}
+	switch platform {
+	case "twitch":
+		if mw.twitchStatusDot != nil {
+			mw.twitchStatusDot.SetStatus(dot, tip)
+		}
+	case "youtube":
+		if mw.youtubeStatusDot != nil {
+			mw.youtubeStatusDot.SetStatusWithCount(dot, tip, streamCount)
+		}
+	case "tiktok":
+		if mw.tiktokStatusDot != nil {
+			mw.tiktokStatusDot.SetStatus(dot, tip)
+		}
+	case "kick":
+		if mw.kickStatusDot != nil {
+			mw.kickStatusDot.SetStatus(dot, tip)
 		}
 	}
-
-	if !lockRender {
-		applyBadge()
-		return
-	}
-
-	fyne.Do(func() {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		applyBadge()
-	})
 }
 
 // ApplyPostShowWindowState restores OS-level maximized window state on first show and brings the window to the foreground.
@@ -2261,7 +2603,6 @@ func (mw *MainWindow) onMainWindowResized() {
 	maximized := isWindowMaximized(mw.Window)
 	sz := mw.Window.Canvas().Size()
 
-	mw.windowGeomMu.Lock()
 	if !maximized {
 		wInt := int(math.Round(float64(sz.Width)))
 		hInt := int(math.Round(float64(sz.Height)))
@@ -2270,15 +2611,11 @@ func (mw *MainWindow) onMainWindowResized() {
 			mw.lastNormalH = hInt
 		}
 	}
-	if !testing.Testing() {
-		if mw.windowSaveTimer != nil {
-			mw.windowSaveTimer.Stop()
-		}
-		mw.windowSaveTimer = time.AfterFunc(500*time.Millisecond, func() {
-			fyne.Do(mw.persistWindowGeometry)
+	if !testing.Testing() && mw.tasks != nil {
+		mw.tasks.RunDebounced("window.geometry_save", 500*time.Millisecond, func(context.Context) UIEvent {
+			return mwPersistGeometryEvent{}
 		})
 	}
-	mw.windowGeomMu.Unlock()
 }
 
 func (mw *MainWindow) persistWindowGeometry() {
@@ -2286,7 +2623,6 @@ func (mw *MainWindow) persistWindowGeometry() {
 		return
 	}
 	maximized := isWindowMaximized(mw.Window)
-	mw.windowGeomMu.Lock()
 	saveW, saveH := mw.lastNormalW, mw.lastNormalH
 	if !maximized && mw.Window.Canvas() != nil {
 		sz := mw.Window.Canvas().Size()
@@ -2298,6 +2634,5 @@ func (mw *MainWindow) persistWindowGeometry() {
 			mw.lastNormalH = saveH
 		}
 	}
-	mw.windowGeomMu.Unlock()
 	_ = mw.Session.SaveWindowGeometry(saveW, saveH, maximized)
 }

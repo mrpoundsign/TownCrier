@@ -22,17 +22,226 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
+type viewerRowItem struct {
+	key        string
+	cfg        config.ViewerConfig
+	title      string
+	primaryID  string
+	platform   string
+	rowTone    badgeTone
+	statusPill string
+	statusTone badgeTone
+	nickPill   string
+	linkedPill string
+	voiceText  string
+	speedText  string
+	silenced   bool
+	linkedMeta string
+}
+
+// viewerRowWidget is a recyclable Obsidian Slate list row template used inside
+// ViewersTabView's virtualized widget.List. UpdateItem mutates it in-place with
+// zero widget reallocations.
+type viewerRowWidget struct {
+	widget.BaseWidget
+
+	accentBar   *canvas.Rectangle
+	platIcon    *canvas.Image
+	userLbl     *canvas.Text
+	statusPill  *StatusPill
+	statusWrap  *fyne.Container
+	nickPill    *StatusPill
+	nickWrap    *fyne.Container
+	linkedPill  *StatusPill
+	linkedWrap  *fyne.Container
+	titleRow    *fyne.Container
+	voiceTxt    *canvas.Text
+	metaRestTxt *canvas.Text
+	metaRow     *fyne.Container
+	editBtn     *widget.Button
+	deleteBtn   *widget.Button
+	root        fyne.CanvasObject
+
+	onEdit   func()
+	onDelete func()
+}
+
+func newViewerRowWidget() *viewerRowWidget {
+	r := &viewerRowWidget{}
+
+	r.accentBar = canvas.NewRectangle(colorSkyBlue)
+	r.accentBar.CornerRadius = 2
+	r.accentBar.SetMinSize(fyne.NewSize(3, 32))
+
+	r.platIcon = canvas.NewImageFromResource(resPlatformTwitch)
+	r.platIcon.FillMode = canvas.ImageFillContain
+	r.platIcon.SetMinSize(fyne.NewSize(18, 18))
+
+	r.userLbl = canvas.NewText("", colorChromeWhite)
+	r.userLbl.TextStyle = fyne.TextStyle{Bold: true}
+	r.userLbl.TextSize = 14
+
+	r.statusPill = NewStatusPill("", badgeEmerald)
+	r.statusWrap = container.NewCenter(r.statusPill)
+	r.statusWrap.Hide()
+	r.nickPill = NewStatusPill("", badgeSlate)
+	r.nickWrap = container.NewCenter(r.nickPill)
+	r.nickWrap.Hide()
+	r.linkedPill = NewStatusPill("", badgeSky)
+	r.linkedWrap = container.NewCenter(r.linkedPill)
+	r.linkedWrap.Hide()
+
+	mutedMetaCol := color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF}
+	r.voiceTxt = canvas.NewText("", colorChromeWhite)
+	r.voiceTxt.TextStyle = fyne.TextStyle{Bold: true}
+	r.voiceTxt.TextSize = 13.5
+
+	r.metaRestTxt = canvas.NewText("", mutedMetaCol)
+	r.metaRestTxt.TextSize = 13
+
+	r.editBtn = widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
+		if r.onEdit != nil {
+			r.onEdit()
+		}
+	})
+	r.editBtn.Importance = widget.MediumImportance
+
+	r.deleteBtn = widget.NewButtonWithIcon("", resIconTrashMuted, func() {
+		if r.onDelete != nil {
+			r.onDelete()
+		}
+	})
+	r.deleteBtn.Importance = widget.LowImportance
+
+	r.titleRow = container.NewHBox(
+		container.NewCenter(r.platIcon),
+		container.NewCenter(r.userLbl),
+		r.statusWrap,
+		r.nickWrap,
+		r.linkedWrap,
+	)
+	r.metaRow = container.NewHBox(r.voiceTxt, r.metaRestTxt)
+	info := container.NewVBox(r.titleRow, r.metaRow)
+
+	actions := container.NewCenter(container.NewHBox(
+		r.editBtn,
+		NewGap(10, 1),
+		r.deleteBtn,
+	))
+
+	r.root = newPaddingBox(0, 3, 0, 3, NewRowCard(
+		container.NewBorder(nil, nil, r.accentBar, actions, newPaddingBox(8, 0, 0, 0, info)),
+	))
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+func (r *viewerRowWidget) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(r.root)
+}
+
+func (r *viewerRowWidget) Bind(item viewerRowItem, onEdit func(), onDelete func()) {
+	r.onEdit = onEdit
+	r.onDelete = onDelete
+
+	_, _, accent := badgeToneColors(item.rowTone)
+	if r.accentBar.FillColor != accent {
+		r.accentBar.FillColor = accent
+		r.accentBar.Refresh()
+	}
+
+	if ico := platformIconResource(item.platform); r.platIcon.Resource != ico {
+		r.platIcon.Resource = ico
+		r.platIcon.Refresh()
+	}
+
+	if r.userLbl.Text != item.primaryID {
+		r.userLbl.Text = item.primaryID
+		r.userLbl.Refresh()
+	}
+
+	if item.statusPill != "" {
+		r.statusPill.SetState(item.statusPill, item.statusTone)
+		r.statusPill.Show()
+		r.statusWrap.Show()
+	} else {
+		r.statusWrap.Hide()
+	}
+
+	if item.nickPill != "" {
+		r.nickPill.SetState(item.nickPill, badgeSlate)
+		r.nickPill.Show()
+		r.nickWrap.Show()
+	} else {
+		r.nickWrap.Hide()
+	}
+
+	if item.linkedPill != "" {
+		r.linkedPill.SetState(item.linkedPill, badgeSky)
+		r.linkedPill.Show()
+		r.linkedWrap.Show()
+	} else {
+		r.linkedWrap.Hide()
+	}
+
+	if item.silenced || item.voiceText == "" {
+		r.voiceTxt.Hide()
+		rest := item.speedText
+		if item.linkedMeta != "" {
+			if rest != "" {
+				rest += "  •  Linked: " + item.linkedMeta
+			} else {
+				rest = "Linked: " + item.linkedMeta
+			}
+		}
+		if r.metaRestTxt.Text != rest {
+			r.metaRestTxt.Text = rest
+			r.metaRestTxt.Refresh()
+		}
+	} else {
+		r.voiceTxt.Show()
+		if r.voiceTxt.Text != item.voiceText {
+			r.voiceTxt.Text = item.voiceText
+			r.voiceTxt.Refresh()
+		}
+		rest := item.speedText
+		if item.linkedMeta != "" {
+			rest += "  •  Linked: " + item.linkedMeta
+		}
+		if r.metaRestTxt.Text != rest {
+			r.metaRestTxt.Text = rest
+			r.metaRestTxt.Refresh()
+		}
+	}
+	r.titleRow.Refresh()
+	r.metaRow.Refresh()
+}
+
 // ViewersTabView provides chatter voice override management, nickname mapping, and ignore rules.
+// All state is owned exclusively by the Fyne UI thread (zero view mutexes) and rendered via
+// a virtualized widget.List with recycled row templates.
 type ViewersTabView struct {
 	window  fyne.Window
 	session *app.Session
+	bus     *UIBus
 
-	searchEntry *ScrollPassEntry
-	tableList   *fyne.Container
-	countLbl    *canvas.Text
-	onStatus    func(msg string)
-	ttsEnabled  bool
+	searchBar      *SearchBar
+	searchEntry    *ScrollPassEntry
+	viewerList     *widget.List
+	emptyState     *EmptyState
+	statTotalVal   *canvas.Text
+	statAllowedVal *canvas.Text
+	statIgnoredVal *canvas.Text
+	items          []viewerRowItem
+
+	onStatus   func(msg string)
+	ttsEnabled bool
+	built      bool
+	visible    bool
+	dirty      bool
 }
+
+var _ TabController = (*ViewersTabView)(nil)
 
 // NewViewersTabView constructs a ViewersTabView.
 func NewViewersTabView(w fyne.Window, session *app.Session) *ViewersTabView {
@@ -43,9 +252,13 @@ func NewViewersTabView(w fyne.Window, session *app.Session) *ViewersTabView {
 	return &ViewersTabView{
 		window:     w,
 		session:    session,
-		tableList:  container.NewVBox(),
 		ttsEnabled: ttsOn,
 	}
+}
+
+// SetBus attaches the shared window UIBus to this view.
+func (v *ViewersTabView) SetBus(bus *UIBus) {
+	v.bus = bus
 }
 
 // SetStatusHandler registers a callback invoked when viewer overrides are added, edited, or deleted.
@@ -54,87 +267,158 @@ func (v *ViewersTabView) SetStatusHandler(fn func(msg string)) {
 }
 
 func (v *ViewersTabView) setStatus(msg string) {
-	fyne.Do(func() {
-		if v.onStatus != nil {
-			v.onStatus(msg)
-		}
-	})
+	if v.bus != nil {
+		v.bus.Emit(StatusTextEvent{Text: msg})
+		return
+	}
+	if v.onStatus != nil {
+		v.onStatus(msg)
+	}
+}
+
+// VisibleCount returns the number of viewer rows currently matching the active search filter.
+func (v *ViewersTabView) VisibleCount() int {
+	if v == nil {
+		return 0
+	}
+	return len(v.items)
 }
 
 // Build creates the Fyne CanvasObject for the Viewers tab.
 func (v *ViewersTabView) Build() fyne.CanvasObject {
-	v.searchEntry = NewScrollPassEntry()
-	v.searchEntry.SetPlaceHolder("Search viewer overrides by name or ID...")
-	v.searchEntry.OnChanged = func(s string) {
+	v.built = true
+	v.searchBar = NewSearchBar("Search viewer overrides by name or ID...", func(_ string) {
 		v.refreshTable()
-	}
+	})
+	v.searchEntry = v.searchBar.Entry()
 
 	addBtn := widget.NewButtonWithIcon("Add Viewer Override", theme.ContentAddIcon(), func() {
 		v.showEditDialog("", nil)
 	})
 	addBtn.Importance = widget.HighImportance
 
-	v.countLbl = canvas.NewText("", color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF})
-	v.countLbl.TextSize = 12.5
+	var totalTile, allowedTile, ignoredTile fyne.CanvasObject
+	totalTile, v.statTotalVal = NewStatTileWithValueRef("Configured Overrides", "0", "Viewer profiles saved", colorSkyBlue)
+	allowedTile, v.statAllowedVal = NewStatTileWithValueRef("Always Allowed", "0", "Bypass filter restrictions", colorSuccessGreen)
+	ignoredTile, v.statIgnoredVal = NewStatTileWithValueRef("Ignored / Muted", "0", "Silenced from speech output", colorDangerRed)
 
-	topBar := container.NewBorder(
-		nil, nil,
-		widget.NewLabel("Search:"),
-		newPaddingBox(12, 0, 0, 0, container.NewCenter(v.countLbl)),
-		v.searchEntry,
+	statsRow := container.NewGridWithColumns(3, totalTile, allowedTile, ignoredTile)
+
+	v.viewerList = widget.NewList(
+		func() int {
+			return len(v.items)
+		},
+		func() fyne.CanvasObject {
+			return newViewerRowWidget()
+		},
+		func(id widget.ListItemID, obj fyne.CanvasObject) {
+			if id < 0 || id >= len(v.items) {
+				return
+			}
+			row, ok := obj.(*viewerRowWidget)
+			if !ok {
+				return
+			}
+			item := v.items[id]
+			row.Bind(
+				item,
+				func() {
+					copyVC := item.cfg
+					v.showEditDialog(item.key, &copyVC)
+				},
+				func() {
+					dialog.ShowConfirm("Delete Override", "Remove voice override for "+item.title+"?", func(ok bool) {
+						if !ok {
+							return
+						}
+						v.deleteViewer(item.key)
+					}, v.window)
+				},
+			)
+		},
 	)
+	v.viewerList.HideSeparators = true
 
-	v.refreshTable()
-
-	cfg := v.session.Config()
-	totalCount := len(cfg.Viewers)
-	allowedCount, ignoredCount := 0, 0
-	for _, vc := range cfg.Viewers {
-		if vc.Allowed {
-			allowedCount++
-		}
-		if vc.Ignored {
-			ignoredCount++
-		}
-	}
-	statsRow := container.NewGridWithColumns(3,
-		NewStatTile("Configured Overrides", strconv.Itoa(totalCount), "Viewer profiles saved", colorSkyBlue),
-		NewStatTile("Always Allowed", strconv.Itoa(allowedCount), "Bypass filter restrictions", colorSuccessGreen),
-		NewStatTile("Ignored / Muted", strconv.Itoa(ignoredCount), "Silenced from speech output", colorDangerRed),
+	v.emptyState = NewEmptyState(
+		theme.AccountIcon(),
+		"No viewer overrides configured",
+		"Click Add Viewer Override above to assign custom voices, spoken nicknames, or allow/ignore rules.",
 	)
+	v.emptyState.Hide()
+
+	listArea := container.NewStack(v.viewerList, container.NewCenter(v.emptyState))
+	callout := NewCalloutBanner("Voice Priority: Viewer Override > Event Voice > Platform Override > Global Default Voice. Click Edit on any row to link multiple platform accounts.", badgeSky)
 
 	listCard := NewSectionCard(
 		"Viewer Voice & Moderation Overrides",
 		"Assign custom neural voices, spoken nicknames, or allow/ignore rules per viewer across linked platforms",
-		container.NewVBox(
-			topBar,
-			v.tableList,
-			NewCalloutBanner("Voice Priority: Viewer Override > Event Voice > Platform Override > Global Default Voice. Click Edit on any row to link multiple platform accounts.", badgeSky),
+		container.NewBorder(
+			newPaddingBox(0, 0, 0, 6, v.searchBar),
+			newPaddingBox(6, 0, 0, 0, callout),
+			nil,
+			nil,
+			listArea,
 		),
 	)
 	listCard.SetHeaderRight(addBtn)
 
-	content := container.NewVBox(
-		statsRow,
-		listCard,
-	)
-	tableScroll := newPanelVScroll(content)
-	v.searchEntry.SetParentScroll(tableScroll)
-
-	return tableScroll
+	v.refreshTable()
+	return newPaddingBox(4, 4, 4, 4, container.NewBorder(newPaddingBox(0, 0, 0, 8, statsRow), nil, nil, nil, listCard))
 }
 
-// Refresh reloads the viewer overrides table from active session configuration.
-func (v *ViewersTabView) Refresh() {
-	fyne.Do(func() {
+// OnShow refreshes viewer rows if configuration changed while the tab was hidden.
+func (v *ViewersTabView) OnShow() {
+	v.visible = true
+	if v.dirty {
+		v.dirty = false
 		v.refreshTable()
-	})
+	}
+}
+
+// OnHide marks the tab inactive so background config changes defer refresh until next visit.
+func (v *ViewersTabView) OnHide() {
+	v.visible = false
+}
+
+// OnEvent handles UIBus notifications relevant to the Viewers tab.
+func (v *ViewersTabView) OnEvent(ev UIEvent) {
+	if cc, ok := ev.(ConfigChangedEvent); ok {
+		switch cc.Domain {
+		case "viewers", "tts", "models", "backup":
+			if !v.built || !v.visible {
+				v.dirty = true
+				return
+			}
+			v.refreshTable()
+		}
+	}
+}
+
+// Dispose implements TabController.
+func (v *ViewersTabView) Dispose() {
+	v.visible = false
+}
+
+// Refresh reloads the viewer overrides list from active session configuration.
+func (v *ViewersTabView) Refresh() {
+	if !v.built {
+		v.dirty = true
+		return
+	}
+	v.refreshTable()
 }
 
 // SyncTTSState synchronizes the Viewers tab with TTS enabled state.
 func (v *ViewersTabView) SyncTTSState(enabled bool) {
+	if v.ttsEnabled == enabled {
+		return
+	}
 	v.ttsEnabled = enabled
-	v.Refresh()
+	if v.built && v.visible {
+		v.refreshTable()
+	} else {
+		v.dirty = true
+	}
 }
 
 func viewerMatchesQuery(key string, vc config.ViewerConfig, query string) bool {
@@ -155,43 +439,155 @@ func viewerMatchesQuery(key string, vc config.ViewerConfig, query string) bool {
 	return false
 }
 
-func (v *ViewersTabView) refreshTable() {
-	v.tableList.Objects = nil
+func (v *ViewersTabView) buildViewerRowItem(key string, vc config.ViewerConfig) viewerRowItem {
+	accs := vc.EffectiveAccounts()
+	if len(accs) == 0 && vc.UserID != "" {
+		accs = []config.ViewerAccount{{Platform: vc.Platform, UserID: vc.UserID}}
+	}
 
+	item := viewerRowItem{
+		key:     key,
+		cfg:     vc,
+		title:   formatViewerAccountsTitle(vc),
+		rowTone: badgeSky,
+	}
+	if len(accs) > 0 {
+		item.platform = accs[0].Platform
+		item.primaryID = accs[0].UserID
+	}
+
+	switch {
+	case vc.Allowed:
+		item.rowTone = badgeEmerald
+		item.statusPill = "Allowed"
+		item.statusTone = badgeEmerald
+	case vc.Ignored:
+		item.rowTone = badgeRose
+		item.statusPill = "Ignored"
+		item.statusTone = badgeRose
+	}
+	if vc.Nickname != "" {
+		item.nickPill = "Spoken: " + vc.Nickname
+	}
+	if len(accs) > 1 {
+		item.linkedPill = fmt.Sprintf("+%d Linked", len(accs)-1)
+		linkedParts := make([]string, 0, len(accs)-1)
+		for _, acc := range accs[1:] {
+			linkedParts = append(linkedParts, fmt.Sprintf("%s (%s)", acc.UserID, modPlatformDisplayName(acc.Platform)))
+		}
+		item.linkedMeta = strings.Join(linkedParts, ", ")
+	}
+
+	if v.ttsEnabled {
+		mult := vc.Speed
+		if mult <= 0 {
+			mult = 1.0
+		}
+		plat := vc.Platform
+		if plat == "" && len(vc.Accounts) > 0 {
+			plat = vc.Accounts[0].Platform
+		}
+		baseSpd := v.effectiveBaseSpeed(plat)
+		effSpd := chat.ResolveEffectiveSpeed(baseSpd, mult)
+		voiceName := cleanVoiceDisplayName(vc.Voice)
+
+		speedStr := fmt.Sprintf("  •  Speed: %.2fx", mult)
+		if math.Abs(float64(effSpd-mult)) >= 0.005 {
+			speedStr = fmt.Sprintf("  •  Speed: %.2fx (%.2fx effective)", mult, effSpd)
+		}
+		if pitchOff := config.ClampPitchSemitones(vc.Pitch); pitchOff != 0 {
+			basePitch := v.effectiveBasePitch(plat)
+			effPitch := chat.ResolveEffectivePitch(basePitch, pitchOff)
+			if math.Abs(float64(effPitch-pitchOff)) >= 0.05 {
+				speedStr += fmt.Sprintf("  •  Pitch: %s (%s effective)", FormatPitchSemitones(pitchOff), FormatPitchSemitones(effPitch))
+			} else {
+				speedStr += "  •  Pitch: " + FormatPitchSemitones(pitchOff)
+			}
+		}
+		if vc.Ignored {
+			item.silenced = true
+			item.speedText = "Silenced  •  Saved voice: " + voiceName + speedStr
+		} else {
+			item.voiceText = voiceName
+			item.speedText = speedStr
+		}
+	}
+	return item
+}
+
+func (v *ViewersTabView) refreshTable() {
+	if v.session == nil {
+		return
+	}
 	cfg := v.session.Config()
 	query := ""
 	if v.searchEntry != nil {
 		query = strings.ToLower(strings.TrimSpace(v.searchEntry.Text))
 	}
 
-	var keys []string
-	for k := range cfg.Viewers {
-		vc := cfg.Viewers[k]
+	totalCount := len(cfg.Viewers)
+	allowedCount, ignoredCount := 0, 0
+	keys := make([]string, 0, totalCount)
+	for k, vc := range cfg.Viewers {
+		if vc.Allowed {
+			allowedCount++
+		}
+		if vc.Ignored {
+			ignoredCount++
+		}
 		if viewerMatchesQuery(k, vc, query) {
 			keys = append(keys, k)
 		}
 	}
 	sort.Strings(keys)
 
-	if v.countLbl != nil {
-		v.countLbl.Text = fmt.Sprintf("Showing %d of %d configured overrides", len(keys), len(cfg.Viewers))
-		v.countLbl.Refresh()
+	if v.statTotalVal != nil {
+		s := strconv.Itoa(totalCount)
+		if v.statTotalVal.Text != s {
+			v.statTotalVal.Text = s
+			v.statTotalVal.Refresh()
+		}
+	}
+	if v.statAllowedVal != nil {
+		s := strconv.Itoa(allowedCount)
+		if v.statAllowedVal.Text != s {
+			v.statAllowedVal.Text = s
+			v.statAllowedVal.Refresh()
+		}
+	}
+	if v.statIgnoredVal != nil {
+		s := strconv.Itoa(ignoredCount)
+		if v.statIgnoredVal.Text != s {
+			v.statIgnoredVal.Text = s
+			v.statIgnoredVal.Refresh()
+		}
 	}
 
-	if len(keys) == 0 {
-		v.tableList.Add(widget.NewLabelWithStyle("No viewer overrides configured.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
-		v.tableList.Refresh()
-		return
+	nextItems := make([]viewerRowItem, len(keys))
+	for i, k := range keys {
+		nextItems[i] = v.buildViewerRowItem(k, cfg.Viewers[k])
+	}
+	v.items = nextItems
+
+	if v.searchBar != nil {
+		v.searchBar.SetCountText(fmt.Sprintf("Showing %d of %d configured overrides", len(keys), totalCount))
 	}
 
-	for _, k := range keys {
-		key := k
-		vc := cfg.Viewers[key]
-		row := v.buildViewerRow(key, vc)
-		v.tableList.Add(row)
+	if v.emptyState != nil && v.viewerList != nil {
+		if len(keys) == 0 {
+			if query != "" {
+				v.emptyState.SetMessage("No matching viewer overrides", "Try clearing or shortening your search query.")
+			} else {
+				v.emptyState.SetMessage("No viewer overrides configured", "Click Add Viewer Override above to assign custom voices, spoken nicknames, or allow/ignore rules.")
+			}
+			v.viewerList.Hide()
+			v.emptyState.Show()
+		} else {
+			v.emptyState.Hide()
+			v.viewerList.Show()
+			v.viewerList.Refresh()
+		}
 	}
-
-	v.tableList.Refresh()
 }
 
 func formatViewerAccountsTitle(vc config.ViewerConfig) string {
@@ -238,128 +634,6 @@ func (v *ViewersTabView) effectiveBasePitch(platform string) float32 {
 	return config.ClampPitchSemitones(cfg.GlobalChatRules.DefaultPitch)
 }
 
-func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne.CanvasObject {
-	title := formatViewerAccountsTitle(vc)
-
-	accs := vc.EffectiveAccounts()
-	if len(accs) == 0 && vc.UserID != "" {
-		accs = []config.ViewerAccount{{Platform: vc.Platform, UserID: vc.UserID}}
-	}
-	var titleObjs []fyne.CanvasObject
-	if len(accs) > 0 {
-		primary := accs[0]
-		ico := canvas.NewImageFromResource(platformIconResource(primary.Platform))
-		ico.FillMode = canvas.ImageFillContain
-		ico.SetMinSize(fyne.NewSize(18, 18))
-		titleObjs = append(titleObjs, container.NewCenter(ico), widget.NewLabelWithStyle(primary.UserID, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
-	}
-	var rowTone badgeTone
-	switch {
-	case vc.Allowed:
-		rowTone = badgeEmerald
-		titleObjs = append(titleObjs, container.NewCenter(NewBadgePill("Allowed", badgeEmerald)))
-	case vc.Ignored:
-		rowTone = badgeRose
-		titleObjs = append(titleObjs, container.NewCenter(NewBadgePill("Ignored", badgeRose)))
-	default:
-		rowTone = badgeSky
-	}
-	if vc.Nickname != "" {
-		titleObjs = append(titleObjs, container.NewCenter(NewBadgePill("Spoken: "+vc.Nickname, badgeSlate)))
-	}
-	if len(accs) > 1 {
-		titleObjs = append(titleObjs, container.NewCenter(NewBadgePill(fmt.Sprintf("+%d Linked", len(accs)-1), badgeSky)))
-	}
-	titleRow := container.NewHBox(titleObjs...)
-
-	var metaObjs []fyne.CanvasObject
-	mutedMetaCol := color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF}
-	if v.ttsEnabled {
-		mult := vc.Speed
-		if mult <= 0 {
-			mult = 1.0
-		}
-		plat := vc.Platform
-		if plat == "" && len(vc.Accounts) > 0 {
-			plat = vc.Accounts[0].Platform
-		}
-		baseSpd := v.effectiveBaseSpeed(plat)
-		effSpd := chat.ResolveEffectiveSpeed(baseSpd, mult)
-		voiceName := cleanVoiceDisplayName(vc.Voice)
-
-		speedStr := fmt.Sprintf("  •  Speed: %.2fx", mult)
-		if math.Abs(float64(effSpd-mult)) >= 0.005 {
-			speedStr = fmt.Sprintf("  •  Speed: %.2fx (%.2fx effective)", mult, effSpd)
-		}
-		if pitchOff := config.ClampPitchSemitones(vc.Pitch); pitchOff != 0 {
-			basePitch := v.effectiveBasePitch(plat)
-			effPitch := chat.ResolveEffectivePitch(basePitch, pitchOff)
-			if math.Abs(float64(effPitch-pitchOff)) >= 0.05 {
-				speedStr += fmt.Sprintf("  •  Pitch: %s (%s effective)", FormatPitchSemitones(pitchOff), FormatPitchSemitones(effPitch))
-			} else {
-				speedStr += "  •  Pitch: " + FormatPitchSemitones(pitchOff)
-			}
-		}
-		if vc.Ignored {
-			silencedTxt := canvas.NewText("Silenced  •  Saved voice: "+voiceName+speedStr, mutedMetaCol)
-			silencedTxt.TextSize = 13
-			metaObjs = append(metaObjs, silencedTxt)
-		} else {
-			voiceTxt := canvas.NewText(voiceName, colorChromeWhite)
-			voiceTxt.TextStyle = fyne.TextStyle{Bold: true}
-			voiceTxt.TextSize = 13.5
-			speedTxt := canvas.NewText(speedStr, mutedMetaCol)
-			speedTxt.TextSize = 13.5
-			metaObjs = append(metaObjs, voiceTxt, speedTxt)
-		}
-	}
-	if len(accs) > 1 {
-		linkedParts := make([]string, 0, len(accs)-1)
-		for _, acc := range accs[1:] {
-			linkedParts = append(linkedParts, fmt.Sprintf("%s (%s)", acc.UserID, modPlatformDisplayName(acc.Platform)))
-		}
-		prefix := "Linked: "
-		if len(metaObjs) > 0 {
-			prefix = "  •  Linked: "
-		}
-		linkedTxt := canvas.NewText(prefix+strings.Join(linkedParts, ", "), mutedMetaCol)
-		linkedTxt.TextSize = 13
-		metaObjs = append(metaObjs, linkedTxt)
-	}
-	metaRow := container.NewHBox(metaObjs...)
-
-	editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
-		copyVC := vc
-		v.showEditDialog(key, &copyVC)
-	})
-	editBtn.Importance = widget.MediumImportance
-
-	deleteBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-		dialog.ShowConfirm("Delete Override", "Remove voice override for "+title+"?", func(ok bool) {
-			if !ok {
-				return
-			}
-			v.deleteViewer(key)
-		}, v.window)
-	})
-	deleteBtn.Importance = widget.LowImportance
-
-	btnGap := canvas.NewRectangle(color.Transparent)
-	btnGap.SetMinSize(fyne.NewSize(10, 1))
-	actions := container.NewCenter(container.NewHBox(
-		editBtn,
-		btnGap,
-		deleteBtn,
-	))
-	info := container.NewVBox(titleRow, metaRow)
-
-	_, _, accent := badgeToneColors(rowTone)
-	bar := canvas.NewRectangle(accent)
-	bar.CornerRadius = 2
-	bar.SetMinSize(fyne.NewSize(3, 32))
-	return newPaddingBox(0, 3, 0, 3, NewRowCard(container.NewBorder(nil, nil, bar, actions, newPaddingBox(8, 0, 0, 0, info))))
-}
-
 func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.ViewerConfig) {
 	isEdit := existing != nil
 
@@ -368,26 +642,42 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 		accounts = append(accounts, existing.EffectiveAccounts()...)
 	}
 
-	accountsList := container.NewVBox()
+	accountsBox := container.NewVBox()
+	emptyAccLbl := widget.NewLabelWithStyle("No linked platform accounts yet — enter one below.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
 	var refreshAccountsUI func()
+	accountsKC := NewKeyedContainer[string, config.ViewerAccount](
+		accountsBox,
+		func(key string, acc config.ViewerAccount) fyne.CanvasObject {
+			accText := fmt.Sprintf("• [%s] %s", strings.ToUpper(acc.Platform), acc.UserID)
+			rmBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+				for i, a := range accounts {
+					if strings.ToLower(a.Platform+":"+a.UserID) == key {
+						accounts = append(accounts[:i], accounts[i+1:]...)
+						break
+					}
+				}
+				refreshAccountsUI()
+			})
+			rmBtn.Importance = widget.LowImportance
+			return container.NewBorder(nil, nil, widget.NewLabelWithStyle(accText, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), rmBtn)
+		},
+		nil,
+	)
+
 	refreshAccountsUI = func() {
-		accountsList.Objects = nil
-		if len(accounts) == 0 {
-			accountsList.Add(widget.NewLabelWithStyle("No linked platform accounts yet — enter one below.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}))
-		} else {
-			for i, acc := range accounts {
-				idx := i
-				accText := fmt.Sprintf("• [%s] %s", strings.ToUpper(acc.Platform), acc.UserID)
-				rmBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-					accounts = append(accounts[:idx], accounts[idx+1:]...)
-					refreshAccountsUI()
-				})
-				rmBtn.Importance = widget.LowImportance
-				row := container.NewBorder(nil, nil, widget.NewLabelWithStyle(accText, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), rmBtn)
-				accountsList.Add(row)
-			}
+		items := make([]KeyedItem[string, config.ViewerAccount], 0, len(accounts))
+		for _, acc := range accounts {
+			items = append(items, KeyedItem[string, config.ViewerAccount]{
+				Key:  strings.ToLower(acc.Platform + ":" + acc.UserID),
+				Data: acc,
+			})
 		}
-		accountsList.Refresh()
+		accountsKC.Reconcile(items)
+		if len(items) == 0 {
+			emptyAccLbl.Show()
+		} else {
+			emptyAccLbl.Hide()
+		}
 	}
 	refreshAccountsUI()
 
@@ -488,10 +778,11 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 	})
 	formElements := []fyne.CanvasObject{
 		widget.NewLabelWithStyle("Linked Platform Accounts:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		accountsList,
+		emptyAccLbl,
+		accountsBox,
 		widget.NewLabel("Add Platform Username / Handle:"),
 		addAccountRow,
-		widget.NewSeparator(),
+		NewDivider(2),
 		widget.NewLabel("Spoken Nickname:"),
 		nickEntry,
 	}
@@ -510,7 +801,6 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 		if !confirmed {
 			return
 		}
-		// Include any pending text typed into userEntry before Save was clicked
 		if strings.TrimSpace(userEntry.Text) != "" {
 			_ = addAccount()
 		}

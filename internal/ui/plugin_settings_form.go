@@ -373,9 +373,12 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 			btn.Disable()
 			f.reportStatus("Running " + btn.Text + "...")
 			snapshot := f.collectAsProto()
-			go func() {
-				err := f.mgr.InvokeConfigAction(context.Background(), f.pluginUUID, key, snapshot)
-				fyne.Do(func() {
+			bus := NewUIBus()
+			tasks := NewTaskRunner(context.Background(), bus)
+			tasks.Run(func(ctx context.Context) UIEvent {
+				err := f.mgr.InvokeConfigAction(ctx, f.pluginUUID, key, snapshot)
+				return uiPostEvent{fn: func() {
+					defer bus.Close()
 					btn.Enable()
 					f.RefreshFromHost()
 					if err != nil {
@@ -386,8 +389,8 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 						return
 					}
 					f.reportStatus(btn.Text + " completed")
-				})
-			}()
+				}}
+			})
 		})
 		if disabled {
 			btn.Disable()

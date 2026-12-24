@@ -76,6 +76,7 @@ func TestSettingsPluginsTabVisibilityAndTrustRefresh(t *testing.T) {
 		return []audio.DeviceInfo{{ID: "spk1", Name: "Mock Speakers", IsDefault: true}}, nil
 	})
 	_ = view.Build()
+	view.EnsureTabBuilt(view.pluginsTabItem)
 	defer func() {
 		if view.pluginsTab != nil {
 			view.pluginsTab.Close()

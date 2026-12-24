@@ -87,28 +87,12 @@ func TestOverlayEditorsScheduleSaveAndCloseRace(t *testing.T) {
 		name string
 		has  func() bool
 	}{
-		{"chatTTS", func() bool {
-			view.overlayChatTTSEd.mu.Lock()
-			defer view.overlayChatTTSEd.mu.Unlock()
-			return view.overlayChatTTSEd.saveTimer != nil
-		}},
-		{"subtitles", func() bool {
-			view.overlaySubtitlesEd.mu.Lock()
-			defer view.overlaySubtitlesEd.mu.Unlock()
-			return view.overlaySubtitlesEd.saveTimer != nil
-		}},
-		{"plugin", func() bool {
-			view.overlayPluginEd.mu.Lock()
-			defer view.overlayPluginEd.mu.Unlock()
-			return view.overlayPluginEd.saveTimer != nil
-		}},
-		{"canvas", func() bool {
-			view.overlayCanvasEd.mu.Lock()
-			defer view.overlayCanvasEd.mu.Unlock()
-			return view.overlayCanvasEd.saveTimer != nil
-		}},
+		{"chatTTS", view.overlayChatTTSEd.hasPendingSave},
+		{"subtitles", view.overlaySubtitlesEd.hasPendingSave},
+		{"plugin", view.overlayPluginEd.hasPendingSave},
+		{"canvas", view.overlayCanvasEd.hasPendingSave},
 	} {
-		require.False(t, check.has(), "expected %s saveTimer to remain nil after Close()", check.name)
+		require.False(t, check.has(), "expected %s save timer to remain cleared after Close()", check.name)
 	}
 
 	// 2. Session-less SettingsView: verify debounce timer persist executes updateConfig on UI thread via fyne.Do.
@@ -131,6 +115,7 @@ func TestOverlayEditorsScheduleSaveAndCloseRace(t *testing.T) {
 		statusHits.Add(1)
 	})
 	require.NotNil(t, view2.Build())
+	view2.EnsureTabBuilt(view2.obsTabItem)
 
 	view2.overlayChatTTSEd.persist("", ws.DefaultChatTTSOverlayStyle().MarshalJSONString(), "saved", true)
 	fyne.DoAndWait(func() {})

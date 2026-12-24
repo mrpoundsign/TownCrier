@@ -518,6 +518,9 @@ func (v *SettingsView) updateSettingsBreadcrumb(selected *container.TabItem) {
 
 func (v *SettingsView) applySelectedSettingsTab(selected *container.TabItem) {
 	v.DismissSearch()
+	if selected != nil {
+		v.EnsureTabBuilt(selected)
+	}
 	if v.settingsContentHost != nil {
 		if selected != nil && selected.Content != nil {
 			selected.Content.Show()

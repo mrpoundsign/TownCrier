@@ -106,9 +106,10 @@ func TestMainWindowPanicToggle(t *testing.T) {
 
 	// Activate Panic Mode
 	mw.triggerTogglePanic()
-	uiRenderMu.Lock()
-	panickedBtnText := mw.panicBtn.Text
-	uiRenderMu.Unlock()
+	var panickedBtnText string
+	mw.Bus().RunUI(func() {
+		panickedBtnText = mw.panicBtn.Text
+	})
 	if !session.IsPanicked() {
 		t.Error("expected session to be panicked after first toggle")
 	}
@@ -118,9 +119,10 @@ func TestMainWindowPanicToggle(t *testing.T) {
 
 	// Deactivate Panic Mode
 	mw.triggerTogglePanic()
-	uiRenderMu.Lock()
-	unmutedBtnText := mw.panicBtn.Text
-	uiRenderMu.Unlock()
+	var unmutedBtnText string
+	mw.Bus().RunUI(func() {
+		unmutedBtnText = mw.panicBtn.Text
+	})
 	if session.IsPanicked() {
 		t.Error("expected session to not be panicked after second toggle")
 	}
@@ -133,9 +135,10 @@ func TestMainWindowPanicToggle(t *testing.T) {
 		c.Safety.PanicHotkey = "Alt+F9"
 	})
 	hotkeyErr := mw.ApplyPanicHotkey("Alt+F9")
-	uiRenderMu.Lock()
-	hotkeyBtnText := mw.panicBtn.Text
-	uiRenderMu.Unlock()
+	var hotkeyBtnText string
+	mw.Bus().RunUI(func() {
+		hotkeyBtnText = mw.panicBtn.Text
+	})
 	if hotkeyErr != nil {
 		t.Errorf("ApplyPanicHotkey failed: %v", hotkeyErr)
 	}
@@ -157,6 +160,7 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 			mw.hotkeyMgr.Close()
 		}
 	}()
+	mw.EnsureSettingsBuilt()
 
 	// Settings sub-tabs initially have 12 items: General, Audio & Devices, Text-to-Speech, Rules & Safety, OBS & Overlays, Logs & Backups, Remote Processing, Plugins, Twitch, YouTube, TikTok, Kick
 	if len(mw.settingsTab.subTabs.Items) != 12 {
@@ -357,6 +361,7 @@ func TestMainWindowServiceVisibilityToggleWhileRunningRace(t *testing.T) {
 		}
 		mw.Window.Close()
 	}()
+	mw.EnsureSettingsBuilt()
 
 	for range 3 {
 		mw.settingsTab.youtubeCheck.SetChecked(false)
@@ -811,5 +816,55 @@ func TestMainWindowLazyBuildsBotTab(t *testing.T) {
 	}
 	if !mw.botObj.Visible() {
 		t.Fatal("expected lazily built botObj to be visible after SelectTab(TabIndexBot)")
+	}
+}
+
+func TestMainWindowLazyMountsNonDashboardTabsAndTrayPausesActiveTab(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	mw := NewMainWindow(appObj, sess)
+	defer mw.Window.Close()
+
+	// Only Dashboard should be constructed on startup.
+	if mw.dashboardObj == nil {
+		t.Fatal("expected Dashboard to be eagerly built on startup")
+	}
+	if mw.viewersObj != nil || mw.chatLogsObj != nil || mw.settingsObj != nil || mw.botObj != nil {
+		t.Fatalf("expected non-Dashboard tabs to remain unbuilt at startup (viewers=%v logs=%v settings=%v bot=%v)",
+			mw.viewersObj != nil, mw.chatLogsObj != nil, mw.settingsObj != nil, mw.botObj != nil)
+	}
+
+	// Hide to tray pauses active Dashboard tab; ShowAndFocus resumes it.
+	mw.hideToTray()
+	if mw.dashboardTab.tabActive {
+		t.Fatal("expected Dashboard tabActive=false while hidden in tray")
+	}
+	mw.ShowAndFocus()
+	if !mw.dashboardTab.tabActive {
+		t.Fatal("expected Dashboard tabActive=true after restoring from tray")
+	}
+
+	// First visit mounts each remaining tab lazily.
+	mw.SelectTab(TabIndexViewers)
+	if mw.viewersObj == nil || !mw.tabDeck.Slot(tabIDViewers).IsBuilt() {
+		t.Fatal("expected SelectTab(TabIndexViewers) to lazily build Viewers tab")
+	}
+	if mw.dashboardTab.tabActive {
+		t.Fatal("expected Dashboard OnHide to clear tabActive when switching away")
+	}
+
+	mw.SelectTab(TabIndexLogs)
+	if mw.chatLogsObj == nil || !mw.tabDeck.Slot(tabIDLogs).IsBuilt() {
+		t.Fatal("expected SelectTab(TabIndexLogs) to lazily build Logs tab")
+	}
+
+	mw.SelectTab(TabIndexSettings)
+	if mw.settingsObj == nil || !mw.tabDeck.Slot(tabIDSettings).IsBuilt() {
+		t.Fatal("expected SelectTab(TabIndexSettings) to lazily build Settings tab")
 	}
 }

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"slices"
@@ -28,6 +29,7 @@ type settingsSearchEntry struct {
 	Subsection string
 	Setting    string
 	Keywords   string
+	CardTitle  string
 	TabItem    *container.TabItem
 	Panel      *sectionedPanel
 	SectionIdx int
@@ -753,6 +755,7 @@ func (v *SettingsView) jumpToSearchResult(entry settingsSearchEntry) {
 	v.DismissSearch()
 
 	if v.subTabs != nil && entry.TabItem != nil {
+		v.EnsureTabBuilt(entry.TabItem)
 		if !slices.Contains(v.subTabs.Items, entry.TabItem) {
 			v.subTabs.Append(entry.TabItem)
 		}
@@ -760,30 +763,98 @@ func (v *SettingsView) jumpToSearchResult(entry settingsSearchEntry) {
 		v.applySelectedSettingsTab(v.subTabs.Selected())
 	}
 
-	if entry.Panel != nil && entry.SectionIdx >= 0 {
-		entry.Panel.ScrollTo(entry.SectionIdx)
+	panel := entry.Panel
+	if panel == nil && entry.TabItem != nil {
+		panel = v.panelForSettingsTab(entry.TabItem)
+	}
+	if panel != nil && entry.SectionIdx >= 0 && entry.SectionIdx < len(panel.sections) {
+		panel.ScrollTo(entry.SectionIdx)
+	}
+
+	targetCard := entry.TargetCard
+	if targetCard == nil && panel != nil && entry.SectionIdx >= 0 && entry.SectionIdx < len(panel.sections) {
+		targetCard = findSectionCardByTitle(panel.sections[entry.SectionIdx].Target, entry.CardTitle)
+	} else if targetCard == nil && entry.TabItem != nil && entry.TabItem.Content != nil {
+		targetCard = findSectionCardByTitle(entry.TabItem.Content, entry.CardTitle)
 	}
 
 	target := entry.TargetObj
-	if target == nil && entry.TargetCard != nil {
-		target = entry.TargetCard
+	if target == nil && targetCard != nil {
+		target = targetCard
 	}
 
 	var scroll *container.Scroll
-	if entry.Panel != nil {
-		scroll = entry.Panel.Scroll()
+	if panel != nil {
+		scroll = panel.Scroll()
 	} else if entry.TabItem != nil {
 		scroll = findFirstScroll(entry.TabItem.Content)
 	}
 
 	if scroll != nil && target != nil {
 		v.scrollPanelToTarget(scroll, target)
-		fyne.Do(func() {
-			v.scrollPanelToTarget(scroll, target)
+		v.ensureBus().Post(func() {
+			if !v.closed.Load() {
+				v.scrollPanelToTarget(scroll, target)
+			}
 		})
 	}
 
-	v.highlightSettingsCard(entry.TargetCard)
+	v.highlightSettingsCard(targetCard)
+}
+
+func findSectionCardByTitle(root fyne.CanvasObject, wantTitle string) *SectionCard {
+	if root == nil {
+		return nil
+	}
+	wantLower := strings.ToLower(strings.TrimSpace(wantTitle))
+	var firstVisible *SectionCard
+	var exact *SectionCard
+	var partial *SectionCard
+
+	var walk func(fyne.CanvasObject)
+	walk = func(o fyne.CanvasObject) {
+		if o == nil || exact != nil {
+			return
+		}
+		switch node := o.(type) {
+		case *SectionCard:
+			if !node.Visible() {
+				return
+			}
+			if firstVisible == nil {
+				firstVisible = node
+			}
+			if wantLower != "" {
+				t := strings.ToLower(strings.TrimSpace(node.Title))
+				if t == wantLower {
+					exact = node
+					return
+				}
+				if partial == nil && (strings.Contains(t, wantLower) || strings.Contains(wantLower, t)) {
+					partial = node
+				}
+			}
+			if node.Content != nil {
+				walk(node.Content)
+			}
+		case *fyne.Container:
+			for _, child := range node.Objects {
+				walk(child)
+			}
+		case *container.Scroll:
+			walk(node.Content)
+		case *container.ThemeOverride:
+			walk(node.Content)
+		}
+	}
+	walk(root)
+	if exact != nil {
+		return exact
+	}
+	if partial != nil {
+		return partial
+	}
+	return firstVisible
 }
 
 func (v *SettingsView) scrollPanelToTarget(scroll *container.Scroll, target fyne.CanvasObject) {
@@ -811,6 +882,9 @@ func (v *SettingsView) highlightSettingsCard(card *SectionCard) {
 		v.searchHighlightTimer.Stop()
 		v.searchHighlightTimer = nil
 	}
+	if v.tasks != nil {
+		v.tasks.CancelKey("settings_search_highlight")
+	}
 	gen := v.searchHighlightGen.Add(1)
 	if v.searchHighlightedCard != nil && v.searchHighlightedCard != card {
 		v.searchHighlightedCard.SetHighlighted(false)
@@ -825,15 +899,9 @@ func (v *SettingsView) highlightSettingsCard(card *SectionCard) {
 	if dur <= 0 {
 		dur = settingsSearchHighlightDefault
 	}
-	schedule := v.searchScheduleTimer
-	if schedule == nil {
-		schedule = time.AfterFunc
-	}
-	v.searchHighlightTimer = schedule(dur, func() {
-		fyne.Do(func() {
-			uiRenderMu.Lock()
-			defer uiRenderMu.Unlock()
-			if v.searchHighlightGen.Load() != gen {
+	clearFn := func() {
+		v.ensureBus().Post(func() {
+			if v.closed.Load() || v.searchHighlightGen.Load() != gen {
 				return
 			}
 			if v.searchHighlightedCard != nil {
@@ -841,6 +909,24 @@ func (v *SettingsView) highlightSettingsCard(card *SectionCard) {
 				v.searchHighlightedCard = nil
 			}
 		})
+	}
+	if v.searchScheduleTimer != nil {
+		v.searchHighlightTimer = v.searchScheduleTimer(dur, clearFn)
+		return
+	}
+	v.ensureTasks().RunDebounced("settings_search_highlight", dur, func(ctx context.Context) UIEvent {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() || v.searchHighlightGen.Load() != gen {
+				return
+			}
+			if v.searchHighlightedCard != nil {
+				v.searchHighlightedCard.SetHighlighted(false)
+				v.searchHighlightedCard = nil
+			}
+		}}
 	})
 }
 
@@ -981,10 +1067,250 @@ func (v *SettingsView) buildSettingsSearchIndex() []settingsSearchEntry {
 				sectionIdx: -1,
 				add:        addEntry,
 			})
+			continue
 		}
+
+		// Unmounted lazy built-in tab: contribute declarative search entries without building widget trees.
+		v.appendDeclarativeSearchEntries(item, addEntry)
 	}
 
 	return entries
+}
+
+type declSearchItem struct {
+	subsection string
+	sectionIdx int
+	cardTitle  string
+	setting    string
+	keywords   string
+	priority   int
+}
+
+func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, add func(settingsSearchEntry)) {
+	if item == nil {
+		return
+	}
+	section := strings.TrimSpace(item.Text)
+	emit := func(list []declSearchItem) {
+		for _, d := range list {
+			prio := d.priority
+			if prio == 0 {
+				prio = 1
+			}
+			add(settingsSearchEntry{
+				Section:    section,
+				Subsection: d.subsection,
+				Setting:    d.setting,
+				Keywords:   d.keywords,
+				CardTitle:  d.cardTitle,
+				TabItem:    item,
+				SectionIdx: d.sectionIdx,
+				Priority:   prio,
+			})
+		}
+	}
+
+	switch item {
+	case v.audioDevicesTabItem:
+		emit([]declSearchItem{
+			{subsection: "Input", sectionIdx: 0, cardTitle: "Microphone Input", setting: "Input", priority: 2},
+			{subsection: "Input", sectionIdx: 0, cardTitle: "Microphone Input", setting: "Microphone Input", keywords: "mic capture device wasapi input"},
+			{subsection: "Input", sectionIdx: 0, cardTitle: "Microphone Input", setting: "Microphone Mute", keywords: "mute mic silence"},
+			{subsection: "Input", sectionIdx: 0, cardTitle: "Microphone Input", setting: "Voice Threshold", keywords: "mic gate vad db sensitivity"},
+			{subsection: "Input", sectionIdx: 0, cardTitle: "Microphone Input", setting: "Release Hold Delay", keywords: "mic gate release ms"},
+			{subsection: "Input", sectionIdx: 0, cardTitle: "OBS Mic Mute Sync", setting: "OBS Mic Mute Sync", keywords: "obs mute sync source microphone"},
+			{subsection: "Output", sectionIdx: 1, cardTitle: "Audio Output Device", setting: "Output", priority: 2},
+			{subsection: "Output", sectionIdx: 1, cardTitle: "Audio Output Device", setting: "Output Device", keywords: "speakers headphones playback wasapi vb-cable audio device"},
+			{subsection: "Output", sectionIdx: 1, cardTitle: "Audio Output Device", setting: "Additional Audio Outputs", keywords: "extra outputs headphones private audio routing"},
+			{subsection: "Output", sectionIdx: 1, cardTitle: "3D Audience Spatial Audio (Headphones)", setting: "3D Audience Spatial Audio (Headphones)", keywords: "spatial hrtf binaural headphones stage width distance ambience"},
+			{subsection: "Sounds & Alerts", sectionIdx: 2, cardTitle: "Sounds & Alert Chimes", setting: "Sounds & Alerts", priority: 2},
+			{subsection: "Sounds & Alerts", sectionIdx: 2, cardTitle: "Sounds & Alert Chimes", setting: "Sounds & Alert Chimes", keywords: "chime alert sound wav mp3"},
+			{subsection: "Sounds & Alerts", sectionIdx: 2, cardTitle: "Sounds & Alert Chimes", setting: "Offline / Auto-AFK Fallback Chime", keywords: "afk chime alert sound"},
+			{subsection: "Sounds & Alerts", sectionIdx: 2, cardTitle: "Sounds & Alert Chimes", setting: "Wake Phrase Activation Beep", keywords: "wake beep sound"},
+			{subsection: "Sounds & Alerts", sectionIdx: 2, cardTitle: "Sounds & Alert Chimes", setting: "Chat Translation Notification Chime", keywords: "translation chime sound"},
+			{subsection: "Sounds & Alerts", sectionIdx: 2, cardTitle: "Sounds & Alert Chimes", setting: "Play alert sound on ignored mention", keywords: "mention alert chime sound"},
+		})
+
+	case v.ttsTabItem:
+		if !v.ttsEnabled {
+			return
+		}
+		emit([]declSearchItem{
+			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "Global Default Voice", setting: "Voice & Output Mode", priority: 2},
+			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "Global Default Voice", setting: "Global Default Voice", keywords: "narrator voice speed default"},
+			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "TTS Output Mode & Auto-AFK", setting: "Output Mode", keywords: "always on auto afk idle mode"},
+			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "TTS Output Mode & Auto-AFK", setting: "Auto-AFK Timeout", keywords: "idle timeout seconds"},
+			{subsection: "Mic Gate", sectionIdx: 1, cardTitle: "Microphone Voice Activity Gate & Ducking", setting: "Mic Gate", priority: 2},
+			{subsection: "Mic Gate", sectionIdx: 1, cardTitle: "Microphone Voice Activity Gate & Ducking", setting: "Mic VAD Gate Mode", keywords: "duck pause microphone speaking"},
+			{subsection: "Mic Gate", sectionIdx: 1, cardTitle: "Microphone Voice Activity Gate & Ducking", setting: "Ducked TTS Volume", keywords: "ducking volume percent"},
+			{subsection: "Performance & Impact", sectionIdx: 2, cardTitle: "TTS Hardware Presets & Impact", setting: "Performance & Impact", priority: 2},
+			{subsection: "Performance & Impact", sectionIdx: 2, cardTitle: "TTS Hardware Presets & Impact", setting: "Performance Preset", keywords: "fast lean balanced gpu directml ram vram hardware preset"},
+			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "Model Packs & Tuning", priority: 2},
+			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "Kokoro-82M Compute Mode", keywords: "gpu directml cuda cpu low ram faster acceleration"},
+			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "Enabled Voice Model Packs", keywords: "kokoro supertonic piper matcha download voices"},
+			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "CPU Threads", keywords: "threads tuning performance"},
+			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "Idle Model Auto-Unload", keywords: "ram unload memory idle"},
+			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "Check for Voice Updates", keywords: "update voice models"},
+			{subsection: "Voice Blender", sectionIdx: 4, cardTitle: "Create Custom Voice Blend", setting: "Voice Blender", priority: 2, keywords: "blend custom voice mix kokoro"},
+		})
+
+	case v.speechRecTabItem:
+		if !v.voiceDetectionEnabled {
+			return
+		}
+		emit([]declSearchItem{
+			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition", setting: "Whisper Engine", priority: 2},
+			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition", setting: "Whisper Model", keywords: "stt speech recognition turbo tiny base small"},
+			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition", setting: "Compute Device", keywords: "vulkan gpu igpu dgpu cpu whisper"},
+			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition", setting: "VAD Phrase Pause", keywords: "silence pause ms"},
+			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Voice Commands & Wake Phrase", setting: "Wake Phrase & Commands", priority: 2},
+			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Voice Commands & Wake Phrase", setting: "Wake Phrase", keywords: "wake word trigger voice commands"},
+			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Voice Commands & Wake Phrase", setting: "Bot / Response Voice", keywords: "response voice output"},
+			{subsection: "Spoken Languages", sectionIdx: 2, cardTitle: "Spoken Languages", setting: "Spoken Languages", priority: 2, keywords: "stt language spoken"},
+			{subsection: "Custom Vocabulary", sectionIdx: 3, cardTitle: "Custom Vocabulary & Spelling Corrections", setting: "Custom Vocabulary", priority: 2, keywords: "prompt vocabulary terms aliases spelling corrections"},
+		})
+
+	case v.voiceSubtitlesTabItem:
+		if !v.voiceSubtitlesEnabled {
+			return
+		}
+		emit([]declSearchItem{
+			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "Live Voice Subtitles", setting: "Subtitles", priority: 2},
+			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "Live Voice Subtitles", setting: "Display Languages", keywords: "subtitle languages translate obs cc"},
+			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "Live Voice Subtitles", setting: "Overlay Position & Layout", keywords: "position alignment fade scale max lines provisional captions"},
+		})
+
+	case v.rulesTabItem:
+		if !v.ttsEnabled {
+			return
+		}
+		emit([]declSearchItem{
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Chat Rules", priority: 2},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Speak Chatter Names (e.g. 'User says...')", keywords: "names username"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Naturalize Usernames (CamelCase / snake_case)", keywords: "naturalize username"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Coalesce Same-Speaker Delay", keywords: "consecutive speaker seconds"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Speak Emotes & Emojis", keywords: "emotes emoji deduplicate prefix"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Suppress Copypasta Waves", keywords: "copypasta spam duplicate words zalgo ascii"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "@ Mentions & Replies", keywords: "mentions replies ignore"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Allow @ mentions to broadcaster", keywords: "broadcaster streamer mention reply"},
+			{subsection: "Auto-Voices", sectionIdx: 1, cardTitle: "Automatic Chatter Voices", setting: "Auto-Voices", priority: 2},
+			{subsection: "Auto-Voices", sectionIdx: 1, cardTitle: "Automatic Chatter Voices", setting: "Assign Consistent Random Voices to Chatters", keywords: "hash chatter voices smart gender permitted voices auto blend"},
+			{subsection: "Bot Filtering", sectionIdx: 2, cardTitle: "Bot Filters", setting: "Bot Filtering", priority: 2},
+			{subsection: "Bot Filtering", sectionIdx: 2, cardTitle: "Bot Filters", setting: "Ignore Known Stream Bots (Nightbot, StreamElements, Fossabot, etc.)", keywords: "bot filter known bots"},
+			{subsection: "Bot Filtering", sectionIdx: 2, cardTitle: "Bot Filters", setting: "Ignore Broadcaster / Streamer Self-Chat (skip reading your own chat messages aloud)", keywords: "broadcaster self chat ignore streamer"},
+			{subsection: "Bot Filtering", sectionIdx: 2, cardTitle: "Bot Filters", setting: "Custom Bot Usernames", keywords: "custom bots ignore list"},
+			{subsection: "Safety & Hotkeys", sectionIdx: 3, cardTitle: "Streamer Safety & Blocklist", setting: "Safety & Hotkeys", priority: 2},
+			{subsection: "Safety & Hotkeys", sectionIdx: 3, cardTitle: "Streamer Safety & Blocklist", setting: "Emergency Panic Mute Hotkey", keywords: "hotkey shortcut panic mute stop"},
+			{subsection: "Safety & Hotkeys", sectionIdx: 3, cardTitle: "Streamer Safety & Blocklist", setting: "TTS Output Mode Toggle Hotkey", keywords: "hotkey toggle mode afk"},
+			{subsection: "Safety & Hotkeys", sectionIdx: 3, cardTitle: "Streamer Safety & Blocklist", setting: "Block Default Bad Words", keywords: "profanity slur blocklist safety filter"},
+			{subsection: "Safety & Hotkeys", sectionIdx: 3, cardTitle: "Streamer Safety & Blocklist", setting: "Custom Blocked Words", keywords: "block word profanity filter"},
+		})
+
+	case v.translationTabItem:
+		if !v.translationEnabled && !v.voiceSubtitlesEnabled {
+			return
+		}
+		emit([]declSearchItem{
+			{subsection: "Providers & Cache", sectionIdx: 0, cardTitle: "Shared Translation Service (Providers, Failover & Cache)", setting: "Providers & Cache", priority: 2},
+			{subsection: "Providers & Cache", sectionIdx: 0, cardTitle: "Shared Translation Service (Providers, Failover & Cache)", setting: "Translation Routing & Provider Chain", keywords: "mymemory google deepl libretranslate ollama local llm api key failover"},
+			{subsection: "Providers & Cache", sectionIdx: 0, cardTitle: "Shared Translation Service (Providers, Failover & Cache)", setting: "Sentence Cache & Test Translation", keywords: "cache clear test translation"},
+		})
+		if v.translationEnabled {
+			emit([]declSearchItem{
+				{subsection: "Target Language", sectionIdx: 1, cardTitle: "Incoming Chat Translation (Target Language & Detection)", setting: "Target Language", priority: 2},
+				{subsection: "Target Language", sectionIdx: 1, cardTitle: "Incoming Chat Translation (Target Language & Detection)", setting: "Chat Target Language", keywords: "target language foreign detection sensitivity"},
+				{subsection: "Target Language", sectionIdx: 1, cardTitle: "Incoming Chat Translation (Target Language & Detection)", setting: "Ignored Phrases (Never Translate)", keywords: "ignore phrase skip translation"},
+			})
+		}
+
+	case v.obsTabItem:
+		emit([]declSearchItem{
+			{subsection: "Core Overlays", sectionIdx: 0, cardTitle: "OBS Browser Source Overlays", setting: "Core Overlays", priority: 2},
+			{subsection: "Core Overlays", sectionIdx: 0, cardTitle: "OBS Browser Source Overlays", setting: "OBS Browser Source Overlays", keywords: "obs unified canvas individual browser source tts chat subtitles overlay"},
+			{subsection: "Core Overlays", sectionIdx: 0, cardTitle: "OBS Browser Source Overlays", setting: "Overlay URL Host & LAN Masking", keywords: "lan ip reveal mask overlay url"},
+			{subsection: "Stream Deck & API", sectionIdx: 1, cardTitle: "Stream Deck & Control API", setting: "Stream Deck & API", priority: 2},
+			{subsection: "Stream Deck & API", sectionIdx: 1, cardTitle: "Stream Deck & Control API", setting: "External Control API & Elgato Stream Deck", keywords: "websocket ws rest api stream deck poundcontrol"},
+			{subsection: "Stream Deck & API", sectionIdx: 1, cardTitle: "Stream Deck & Control API", setting: "Auth Token", keywords: "obs token secret bearer keyring auth"},
+			{subsection: "Stream Deck & API", sectionIdx: 1, cardTitle: "Stream Deck & Control API", setting: "Listen On & Port", keywords: "host bind port network lan 0.0.0.0 localhost"},
+		})
+
+	case v.logsTabItem:
+		if v.loggingEnabled {
+			emit([]declSearchItem{
+				{subsection: "Event Logs", sectionIdx: 0, cardTitle: "Event Log Retention", setting: "Event Logs", priority: 2},
+				{subsection: "Event Logs", sectionIdx: 0, cardTitle: "Event Log Retention", setting: "Event Log Retention & Storage", keywords: "sqlite database retention compact prune"},
+			})
+		}
+		emit([]declSearchItem{
+			{subsection: "Backups & Recovery", sectionIdx: 1, cardTitle: "Backup, Restore & Migration", setting: "Backups & Recovery", priority: 2},
+			{subsection: "Backups & Recovery", sectionIdx: 1, cardTitle: "Backup, Restore & Migration", setting: "Export & Import Backup (.zip)", keywords: "backup restore migration zip snapshot"},
+			{subsection: "Backups & Recovery", sectionIdx: 1, cardTitle: "Local Storage & Automatic Protection", setting: "Inspect & Roll Back Snapshots", keywords: "schema snapshot rollback"},
+		})
+
+	case v.remoteTabItem:
+		emit([]declSearchItem{
+			{subsection: "Connection", sectionIdx: 0, cardTitle: "Remote Worker Connection", setting: "Connection", priority: 2},
+			{subsection: "Connection", sectionIdx: 0, cardTitle: "Remote Worker Connection", setting: "Enable Remote Processing Worker", keywords: "remote worker lan gpu offload server url scan lan auth token"},
+			{subsection: "Offload & Fallback", sectionIdx: 1, cardTitle: "Offload Subsystems & Offline Fallback", setting: "Offload & Fallback", priority: 2},
+			{subsection: "Offload & Fallback", sectionIdx: 1, cardTitle: "Offload Subsystems & Offline Fallback", setting: "Offload TTS / STT / Translation", keywords: "offload fallback local remote"},
+			{subsection: "Server & Model State", sectionIdx: 2, cardTitle: "Server & Model State", setting: "Server & Model State", priority: 2, keywords: "sync models updates vram gpu telemetry"},
+		})
+
+	case v.pluginsTabItem:
+		emit([]declSearchItem{
+			{subsection: "Plugins", sectionIdx: -1, cardTitle: "", setting: "Installed & Curated Plugins", priority: 2, keywords: "plugins wasm native crowddj curated trust approve"},
+		})
+
+	case v.twitchSettingsItem:
+		emit([]declSearchItem{
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Connection & Read Rules", priority: 2},
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Twitch Channel & OAuth", keywords: "twitch login connect irc eventsub"},
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Role Gated", keywords: "twitch role gated subscriber vip moderator follower read mode"},
+			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2},
+			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Channel Point Redemptions & Alerts", keywords: "twitch channel point reward bits cheers subs follows raids"},
+		})
+		if v.ttsEnabled {
+			emit([]declSearchItem{
+				{subsection: "Chat & Voice Overrides", sectionIdx: 2, cardTitle: "", setting: "Chat & Voice Overrides", priority: 2, keywords: "twitch voice override chat rules translation"},
+			})
+		}
+
+	case v.youtubeSettingsItem:
+		emit([]declSearchItem{
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Connection & Read Rules", priority: 2},
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "YouTube Channel & Role Gated", keywords: "youtube live chat channel role gated"},
+			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2, keywords: "youtube super chat super sticker membership"},
+		})
+		if v.ttsEnabled {
+			emit([]declSearchItem{
+				{subsection: "Chat & Voice Overrides", sectionIdx: 2, cardTitle: "", setting: "Chat & Voice Overrides", priority: 2, keywords: "youtube voice override chat rules"},
+			})
+		}
+
+	case v.tiktokSettingsItem:
+		emit([]declSearchItem{
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Connection & Read Rules", priority: 2},
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "TikTok Username & Role Gated", keywords: "tiktok live username eulerstream role gated"},
+			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2, keywords: "tiktok gifts likes follows shares"},
+		})
+		if v.ttsEnabled {
+			emit([]declSearchItem{
+				{subsection: "Chat & Voice Overrides", sectionIdx: 2, cardTitle: "", setting: "Chat & Voice Overrides", priority: 2, keywords: "tiktok voice override chat rules"},
+			})
+		}
+
+	case v.kickSettingsItem:
+		emit([]declSearchItem{
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Connection & Read Rules", priority: 2},
+			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Kick Channel & Role Gated", keywords: "kick live chat channel role gated"},
+			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2, keywords: "kick subs gifted hosts alerts"},
+		})
+		if v.ttsEnabled {
+			emit([]declSearchItem{
+				{subsection: "Chat & Voice Overrides", sectionIdx: 2, cardTitle: "", setting: "Chat & Voice Overrides", priority: 2, keywords: "kick voice override chat rules"},
+			})
+		}
+	}
 }
 
 type searchWalkCtx struct {

@@ -168,6 +168,11 @@ func DefaultAvatarCache() *AvatarCache {
 	return defaultAvatarCacheInst
 }
 
+type avatarFetchWaiter struct {
+	bus *UIBus
+	fn  func(fyne.Resource)
+}
+
 // AvatarCache caches circular-cropped user avatars in memory (LRU) and on disk,
 // providing instant deterministic circular monogram fallbacks while fetching remote images asynchronously.
 type AvatarCache struct {
@@ -179,7 +184,7 @@ type AvatarCache struct {
 	lastUsed        map[string]uint64
 	accessSeq       uint64
 	monograms       map[string]fyne.Resource
-	inFlight        map[string][]func(fyne.Resource)
+	inFlight        map[string][]avatarFetchWaiter
 	failedAt        map[string]time.Time
 	diskMissed      map[string]bool
 	sem             chan struct{}
@@ -201,7 +206,7 @@ func NewAvatarCache(cacheDir string, client *http.Client) *AvatarCache {
 		mem:             make(map[string]fyne.Resource),
 		lastUsed:        make(map[string]uint64),
 		monograms:       make(map[string]fyne.Resource),
-		inFlight:        make(map[string][]func(fyne.Resource)),
+		inFlight:        make(map[string][]avatarFetchWaiter),
 		failedAt:        make(map[string]time.Time),
 		diskMissed:      make(map[string]bool),
 		sem:             make(chan struct{}, 4),
@@ -421,6 +426,11 @@ func fmtKey(platform string, initial rune, fill color.NRGBA) string {
 // Otherwise it returns a deterministic circular monogram fallback immediately and (when not skipped by test isolation)
 // resolves and downloads the remote avatar asynchronously, invoking onLoaded on the Fyne UI thread.
 func (c *AvatarCache) Load(key, directURL string, resolveURL func(context.Context) string, fallbackName, platform string, onLoaded func(fyne.Resource)) fyne.Resource {
+	return c.LoadWithBus(nil, key, directURL, resolveURL, fallbackName, platform, onLoaded)
+}
+
+// LoadWithBus behaves like Load, delivering onLoaded through bus (or fyne.Do when bus is nil).
+func (c *AvatarCache) LoadWithBus(bus *UIBus, key, directURL string, resolveURL func(context.Context) string, fallbackName, platform string, onLoaded func(fyne.Resource)) fyne.Resource {
 	if c == nil {
 		return generateMonogramAvatarResource(fallbackName, platform)
 	}
@@ -486,13 +496,13 @@ func (c *AvatarCache) Load(key, directURL string, resolveURL func(context.Contex
 	}
 	if waiters, pending := c.inFlight[stem]; pending {
 		if onLoaded != nil {
-			c.inFlight[stem] = append(waiters, onLoaded)
+			c.inFlight[stem] = append(waiters, avatarFetchWaiter{bus: bus, fn: onLoaded})
 		}
 		c.mu.Unlock()
 		return mono
 	}
 	if onLoaded != nil {
-		c.inFlight[stem] = []func(fyne.Resource){onLoaded}
+		c.inFlight[stem] = []avatarFetchWaiter{{bus: bus, fn: onLoaded}}
 	} else {
 		c.inFlight[stem] = nil
 	}
@@ -521,17 +531,27 @@ func (c *AvatarCache) fetchAndStore(stem, directURL string, resolveURL func(cont
 
 		if res != nil && len(waiters) > 0 {
 			loaded := res
-			invoke := func() {
-				for _, fn := range waiters {
-					if fn != nil {
+			grouped := make(map[*UIBus][]func(fyne.Resource))
+			for _, w := range waiters {
+				if w.fn != nil {
+					grouped[w.bus] = append(grouped[w.bus], w.fn)
+				}
+			}
+			for bus, fns := range grouped {
+				list := fns
+				invoke := func() {
+					for _, fn := range list {
 						fn(loaded)
 					}
 				}
-			}
-			if fyne.CurrentApp() != nil {
-				fyne.Do(invoke)
-			} else {
-				invoke()
+				switch {
+				case bus != nil:
+					bus.Post(invoke)
+				case fyne.CurrentApp() != nil:
+					fyne.Do(invoke)
+				default:
+					invoke()
+				}
 			}
 		}
 	}()
@@ -584,9 +604,9 @@ func (c *AvatarCache) fetchAndStore(stem, directURL string, resolveURL func(cont
 }
 
 // avatarIconWidget displays a circular user avatar with hover tooltip support and live resource replacement.
+// Owned exclusively by the UI thread.
 type avatarIconWidget struct {
 	widget.BaseWidget
-	mu      sync.Mutex
 	res     fyne.Resource
 	minSize fyne.Size
 	tooltip string
@@ -613,16 +633,12 @@ func (w *avatarIconWidget) SetResource(res fyne.Resource) {
 	if w == nil || res == nil {
 		return
 	}
-	w.mu.Lock()
 	w.res = res
-	w.mu.Unlock()
 	w.Refresh()
 }
 
 func (w *avatarIconWidget) CreateRenderer() fyne.WidgetRenderer {
-	w.mu.Lock()
 	res := w.res
-	w.mu.Unlock()
 	var img *canvas.Image
 	if dec := decodedAvatarImage(res); dec != nil {
 		img = canvas.NewImageFromImage(dec)
@@ -673,9 +689,7 @@ func (r *avatarIconRenderer) Objects() []fyne.CanvasObject {
 }
 
 func (r *avatarIconRenderer) Refresh() {
-	r.w.mu.Lock()
 	res := r.w.res
-	r.w.mu.Unlock()
 	if res == r.lastRes {
 		return
 	}

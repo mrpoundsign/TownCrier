@@ -49,6 +49,19 @@ func (v *LogsView) effectiveLiveLogPresets() []config.LiveLogPreset {
 	return config.DefaultLiveLogPresets()
 }
 
+type liveLogCardModel struct {
+	preset    config.LiveLogPreset
+	loggingOn bool
+	sig       string
+}
+
+func liveLogCardSignature(p config.LiveLogPreset, loggingOn bool) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%t|%t|%t|%t|%d|%s|%s|%s|%t",
+		p.ID, p.Name, p.SessionMode, p.Platform, p.EventType, p.Outcome,
+		p.HideBots, p.ShowSummary, p.ShowChatInput, p.ShowSTT,
+		p.ChatScale, p.ScrollDirection, p.SummaryPosition, p.GroupMessages, loggingOn)
+}
+
 func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 	headerTitle := canvas.NewText("Saved Live Log Views", colorChromeWhite)
 	headerTitle.TextStyle = fyne.TextStyle{Bold: true}
@@ -69,6 +82,24 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 	headerRow := newPaddingBox(6, 0, 6, 4, container.NewBorder(nil, nil, nil, container.NewCenter(addBtn), container.NewVBox(headerTitle, headerSub)))
 
 	v.liveLogsCardsBox = container.NewVBox()
+	v.liveLogsKeyed = NewKeyedContainer(
+		v.liveLogsCardsBox,
+		func(_ string, m liveLogCardModel) fyne.CanvasObject {
+			return v.buildLiveLogPresetCard(m.preset, m.loggingOn)
+		},
+		func(obj fyne.CanvasObject, _ string, m liveLogCardModel) {
+			holder, ok := obj.(*fyne.Container)
+			if !ok || len(holder.Objects) == 0 {
+				return
+			}
+			// Only rebuild card inner content when the preset signature actually changed.
+			if cardBox, ok := holder.Objects[0].(*liveLogCardBox); ok && cardBox.sig == m.sig {
+				return
+			}
+			holder.Objects = []fyne.CanvasObject{v.buildLiveLogPresetCardBox(m.preset, m.loggingOn, m.sig)}
+			holder.Refresh()
+		},
+	)
 	v.refreshLiveLogCards()
 
 	makeWorkflowTip := func(title, desc string, accent color.NRGBA) fyne.CanvasObject {
@@ -104,315 +135,314 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 	return newPanelVScroll(newPaddingBox(10, 8, 16, 12, content))
 }
 
+type liveLogCardBox struct {
+	widget.BaseWidget
+	sig   string
+	child fyne.CanvasObject
+}
+
+func (b *liveLogCardBox) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(b.child)
+}
+
+func (v *LogsView) buildLiveLogPresetCard(preset config.LiveLogPreset, loggingOn bool) fyne.CanvasObject {
+	sig := liveLogCardSignature(preset, loggingOn)
+	return container.NewStack(v.buildLiveLogPresetCardBox(preset, loggingOn, sig))
+}
+
+func (v *LogsView) buildLiveLogPresetCardBox(preset config.LiveLogPreset, loggingOn bool, sig string) *liveLogCardBox {
+	p := preset
+	openBtn := widget.NewButtonWithIcon("Open Window", theme.VisibilityIcon(), func() {
+		v.OpenLiveLogWindow(p)
+	})
+	openBtn.Importance = widget.HighImportance
+	if !loggingOn {
+		openBtn.Disable()
+	}
+
+	editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
+		cp := p
+		v.showLiveLogPresetDialog(&cp)
+	})
+	editBtn.Importance = widget.MediumImportance
+
+	delBtn := widget.NewButtonWithIcon("Delete", theme.DeleteIcon(), func() {
+		v.deleteLiveLogPreset(p.ID)
+	})
+	delBtn.Importance = widget.MediumImportance
+
+	sessLbl := "All Sessions"
+	if strings.EqualFold(strings.TrimSpace(p.SessionMode), "latest") {
+		sessLbl = "Latest Session"
+	}
+	platLbl := strings.TrimSpace(p.Platform)
+	if platLbl == "" {
+		platLbl = platformOptionAll
+	}
+	var pills []fyne.CanvasObject
+	pills = append(pills, NewBadgePill(sessLbl, badgeSky))
+	pills = append(pills, NewBadgePill(platLbl, badgeSlate))
+	if evType := strings.TrimSpace(p.EventType); evType != "" && evType != eventTypeAll {
+		pills = append(pills, NewBadgePill(evType, badgeAmber))
+	}
+	if p.HideBots {
+		pills = append(pills, NewBadgePill("Hide Bots", badgeEmerald))
+	}
+	if p.ShowChatInput {
+		pills = append(pills, NewBadgePill("Send Chat", badgeSky))
+	}
+	if p.ShowSTT {
+		pills = append(pills, NewBadgePill("STT", badgeSky))
+	}
+	if p.ChatScale > 0 {
+		pills = append(pills, NewBadgePill(fmt.Sprintf("%d%% Scale", NormalizeChatScale(p.ChatScale)), badgeSlate))
+	} else {
+		pills = append(pills, NewBadgePill("Default Scale", badgeSlate))
+	}
+	if normDir := config.NormalizePresetScrollDirection(p.ScrollDirection); normDir != "" {
+		if normDir == config.ScrollDirectionUp {
+			pills = append(pills, NewBadgePill("Scroll Up", badgeSlate))
+		} else {
+			pills = append(pills, NewBadgePill("Scroll Down", badgeSlate))
+		}
+	}
+	if normPos := config.NormalizePresetSummaryPosition(p.SummaryPosition); normPos != "" {
+		if normPos == config.SummaryPositionBottom {
+			pills = append(pills, NewBadgePill("Summary: Bottom", badgeSlate))
+		} else {
+			pills = append(pills, NewBadgePill("Summary: Top", badgeSlate))
+		}
+	}
+	switch config.NormalizePresetGroupMessages(p.GroupMessages) {
+	case config.PresetToggleOn:
+		pills = append(pills, NewBadgePill("Grouped", badgeSlate))
+	case config.PresetToggleOff:
+		pills = append(pills, NewBadgePill("Ungrouped", badgeSlate))
+	}
+	pillsRow := container.NewHBox(pills...)
+
+	actions := container.NewHBox(
+		openBtn,
+		NewGap(8, 1),
+		editBtn,
+		NewGap(8, 1),
+		container.NewThemeOverride(delBtn, sharedDangerButtonTheme),
+	)
+	cardBody := newPaddingBox(0, 2, 0, 2, container.NewBorder(nil, nil, container.NewCenter(pillsRow), container.NewCenter(actions), nil))
+	card := NewSectionCard(p.Name, "", cardBody)
+	box := &liveLogCardBox{
+		sig:   sig,
+		child: newPaddingBox(0, 3, 0, 3, card),
+	}
+	box.ExtendBaseWidget(box)
+	return box
+}
+
 func (v *LogsView) refreshLiveLogCards() {
-	uiRenderMu.Lock()
-	defer uiRenderMu.Unlock()
-	if v.liveLogsCardsBox == nil {
+	if v.liveLogsCardsBox == nil || v.liveLogsKeyed == nil {
 		return
 	}
 	presets := v.effectiveLiveLogPresets()
-	v.liveLogsCardsBox.Objects = nil
-
-	var loggingOn = true
+	loggingOn := true
 	if v.session != nil && v.session.Config() != nil {
-		cfg := v.session.Config()
-		loggingOn = cfg.Logging.Enabled
+		loggingOn = v.session.Config().Logging.Enabled
 	}
-
-	for _, preset := range presets {
-		p := preset
-		openBtn := widget.NewButtonWithIcon("Open Window", theme.VisibilityIcon(), func() {
-			v.OpenLiveLogWindow(p)
+	items := make([]KeyedItem[string, liveLogCardModel], 0, len(presets))
+	for _, p := range presets {
+		items = append(items, KeyedItem[string, liveLogCardModel]{
+			Key: p.ID,
+			Data: liveLogCardModel{
+				preset:    p,
+				loggingOn: loggingOn,
+				sig:       liveLogCardSignature(p, loggingOn),
+			},
 		})
-		openBtn.Importance = widget.HighImportance
-		if !loggingOn {
-			openBtn.Disable()
-		}
-
-		editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
-			cp := p
-			v.showLiveLogPresetDialog(&cp)
-		})
-		editBtn.Importance = widget.MediumImportance
-
-		delBtn := widget.NewButtonWithIcon("Delete", theme.DeleteIcon(), func() {
-			v.deleteLiveLogPreset(p.ID)
-		})
-		delBtn.Importance = widget.MediumImportance
-
-		sessLbl := "All Sessions"
-		if strings.EqualFold(strings.TrimSpace(p.SessionMode), "latest") {
-			sessLbl = "Latest Session"
-		}
-		platLbl := strings.TrimSpace(p.Platform)
-		if platLbl == "" {
-			platLbl = platformOptionAll
-		}
-		var pills []fyne.CanvasObject
-		pills = append(pills, NewBadgePill(sessLbl, badgeSky))
-		pills = append(pills, NewBadgePill(platLbl, badgeSlate))
-		if evType := strings.TrimSpace(p.EventType); evType != "" && evType != eventTypeAll {
-			pills = append(pills, NewBadgePill(evType, badgeAmber))
-		}
-		if p.HideBots {
-			pills = append(pills, NewBadgePill("Hide Bots", badgeEmerald))
-		}
-		if p.ShowChatInput {
-			pills = append(pills, NewBadgePill("Send Chat", badgeSky))
-		}
-		if p.ShowSTT {
-			pills = append(pills, NewBadgePill("STT", badgeSky))
-		}
-		if p.ChatScale > 0 {
-			pills = append(pills, NewBadgePill(fmt.Sprintf("%d%% Scale", NormalizeChatScale(p.ChatScale)), badgeSlate))
-		} else {
-			pills = append(pills, NewBadgePill("Default Scale", badgeSlate))
-		}
-		if normDir := config.NormalizePresetScrollDirection(p.ScrollDirection); normDir != "" {
-			if normDir == config.ScrollDirectionUp {
-				pills = append(pills, NewBadgePill("Scroll Up", badgeSlate))
-			} else {
-				pills = append(pills, NewBadgePill("Scroll Down", badgeSlate))
-			}
-		}
-		if normPos := config.NormalizePresetSummaryPosition(p.SummaryPosition); normPos != "" {
-			if normPos == config.SummaryPositionBottom {
-				pills = append(pills, NewBadgePill("Summary: Bottom", badgeSlate))
-			} else {
-				pills = append(pills, NewBadgePill("Summary: Top", badgeSlate))
-			}
-		}
-		switch config.NormalizePresetGroupMessages(p.GroupMessages) {
-		case config.PresetToggleOn:
-			pills = append(pills, NewBadgePill("Grouped", badgeSlate))
-		case config.PresetToggleOff:
-			pills = append(pills, NewBadgePill("Ungrouped", badgeSlate))
-		}
-		pillsRow := container.NewHBox(pills...)
-
-		btnGap1 := canvas.NewRectangle(color.Transparent)
-		btnGap1.SetMinSize(fyne.NewSize(8, 1))
-		btnGap2 := canvas.NewRectangle(color.Transparent)
-		btnGap2.SetMinSize(fyne.NewSize(8, 1))
-		actions := container.NewHBox(
-			openBtn,
-			btnGap1,
-			editBtn,
-			btnGap2,
-			container.NewThemeOverride(delBtn, sharedDangerButtonTheme),
-		)
-		cardBody := newPaddingBox(0, 2, 0, 2, container.NewBorder(nil, nil, container.NewCenter(pillsRow), container.NewCenter(actions), nil))
-		card := NewSectionCard(p.Name, "", cardBody)
-		v.liveLogsCardsBox.Add(newPaddingBox(0, 3, 0, 3, card))
 	}
-	v.liveLogsCardsBox.Refresh()
+	v.liveLogsKeyed.Reconcile(items)
 }
 
 func (v *LogsView) saveLiveLogPreset(p config.LiveLogPreset) {
-	if strings.TrimSpace(p.ID) == "" {
-		p.ID = fmt.Sprintf("live-log-%d", time.Now().UnixNano())
-	}
-	if strings.TrimSpace(p.Name) == "" {
-		p.Name = "Live Log"
-	}
+	v.bus.RunUI(func() {
+		if strings.TrimSpace(p.ID) == "" {
+			p.ID = fmt.Sprintf("live-log-%d", time.Now().UnixNano())
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			p.Name = "Live Log"
+		}
 
-	if v.session != nil {
-		_ = v.session.UpdateConfig(func(c *config.Config) {
-			if len(c.Logging.LiveLogs) == 0 {
-				c.Logging.LiveLogs = config.DefaultLiveLogPresets()
-			}
-			replaced := false
-			for i := range c.Logging.LiveLogs {
-				if c.Logging.LiveLogs[i].ID == p.ID {
-					c.Logging.LiveLogs[i] = p
-					replaced = true
-					break
+		if v.session != nil {
+			_ = v.session.UpdateConfig(func(c *config.Config) {
+				if len(c.Logging.LiveLogs) == 0 {
+					c.Logging.LiveLogs = config.DefaultLiveLogPresets()
 				}
-			}
-			if !replaced {
-				c.Logging.LiveLogs = append(c.Logging.LiveLogs, p)
-			}
-		})
-	}
-
-	v.mu.Lock()
-	openWin := v.openLiveWindows[p.ID]
-	v.mu.Unlock()
-	if openWin != nil {
-		openWin.preset = p
-		if openWin.win != nil {
-			openWin.win.SetTitle("TownCrier — " + p.Name)
+				replaced := false
+				for i := range c.Logging.LiveLogs {
+					if c.Logging.LiveLogs[i].ID == p.ID {
+						c.Logging.LiveLogs[i] = p
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					c.Logging.LiveLogs = append(c.Logging.LiveLogs, p)
+				}
+			})
 		}
-		if openWin.view != nil {
-			openWin.view.applyLivePreset(p)
-		}
-	}
 
-	v.refreshLiveLogCards()
-	if v.onLiveLogsChanged != nil {
-		v.onLiveLogsChanged()
-	}
-	v.setStatus(fmt.Sprintf("Saved Live Log '%s'.", p.Name))
+		if openWin := v.openLiveWindows[p.ID]; openWin != nil {
+			openWin.preset = p
+			if openWin.win != nil {
+				openWin.win.SetTitle("TownCrier — " + p.Name)
+			}
+			if openWin.view != nil {
+				openWin.view.applyLivePreset(p)
+			}
+		}
+
+		v.refreshLiveLogCards()
+		if v.onLiveLogsChanged != nil {
+			v.onLiveLogsChanged()
+		}
+		v.setStatus(fmt.Sprintf("Saved Live Log '%s'.", p.Name))
+	})
 }
 
 func (v *LogsView) deleteLiveLogPreset(id string) {
-	v.mu.Lock()
-	openWin := v.openLiveWindows[id]
-	delete(v.openLiveWindows, id)
-	v.mu.Unlock()
-	if openWin != nil {
-		openWin.Close()
-	}
+	v.bus.RunUI(func() {
+		openWin := v.openLiveWindows[id]
+		delete(v.openLiveWindows, id)
+		if openWin != nil {
+			openWin.Close()
+		}
 
-	if v.session != nil {
-		_ = v.session.UpdateConfig(func(c *config.Config) {
-			filtered := make([]config.LiveLogPreset, 0, len(c.Logging.LiveLogs))
-			for _, item := range c.Logging.LiveLogs {
-				if item.ID != id {
-					filtered = append(filtered, item)
+		if v.session != nil {
+			_ = v.session.UpdateConfig(func(c *config.Config) {
+				filtered := make([]config.LiveLogPreset, 0, len(c.Logging.LiveLogs))
+				for _, item := range c.Logging.LiveLogs {
+					if item.ID != id {
+						filtered = append(filtered, item)
+					}
 				}
-			}
-			c.Logging.LiveLogs = filtered
-		})
-	}
+				c.Logging.LiveLogs = filtered
+			})
+		}
 
-	v.refreshLiveLogCards()
-	if v.onLiveLogsChanged != nil {
-		v.onLiveLogsChanged()
-	}
-	v.setStatus("Removed Live Log card.")
+		v.refreshLiveLogCards()
+		if v.onLiveLogsChanged != nil {
+			v.onLiveLogsChanged()
+		}
+		v.setStatus("Removed Live Log card.")
+	})
 }
 
 // OpenLiveLogWindow opens or focuses a zero-chrome pop-out window for the given LiveLogPreset.
 func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
-	v.mu.Lock()
-	if v.openLiveWindows == nil {
-		v.openLiveWindows = make(map[string]*liveLogWindow)
-	}
-	if existing, ok := v.openLiveWindows[preset.ID]; ok && existing != nil && existing.win != nil {
-		v.mu.Unlock()
-		existing.win.Show()
-		bringWindowToForegroundFunc(existing.win)
-		return existing.win
-	}
-	v.mu.Unlock()
-
-	appInstance := fyne.CurrentApp()
-	if appInstance == nil {
-		return nil
-	}
-
-	win := appInstance.NewWindow("TownCrier — " + preset.Name)
-	win.Resize(fyne.NewSize(860, 514))
-
-	popView := NewLogsView(win, v.session)
-	popView.SetEmoteCache(v.emoteCache)
-	popView.SetAvatarCache(v.avatarCache)
-	popView.SetStatusHandler(v.onStatus)
-	popView.SetOnAssignVoice(v.onAssignVoice)
-	popView.SetOnLogStyleChanged(v.onLogStyleChanged)
-	popView.zeroChrome = true
-
-	content := popView.buildZeroChrome(preset)
-	uiRenderMu.Lock()
-	win.SetContent(content)
-	uiRenderMu.Unlock()
-
-	lw := &liveLogWindow{
-		preset: preset,
-		win:    win,
-		view:   popView,
-	}
-
-	v.mu.Lock()
-	if v.openLiveWindows == nil {
-		v.openLiveWindows = make(map[string]*liveLogWindow)
-	}
-	if existing, ok := v.openLiveWindows[preset.ID]; ok && existing != nil && existing.win != nil {
-		v.mu.Unlock()
-		popView.Close()
-		win.Close()
-		existing.win.Show()
-		bringWindowToForegroundFunc(existing.win)
-		return existing.win
-	}
-	v.openLiveWindows[preset.ID] = lw
-	v.mu.Unlock()
-
-	win.SetOnClosed(func() {
-		popView.Close()
-		v.mu.Lock()
-		if v.openLiveWindows != nil && v.openLiveWindows[preset.ID] == lw {
-			delete(v.openLiveWindows, preset.ID)
+	var result fyne.Window
+	v.bus.RunUI(func() {
+		if v.openLiveWindows == nil {
+			v.openLiveWindows = make(map[string]*liveLogWindow)
 		}
-		v.mu.Unlock()
-	})
+		if existing, ok := v.openLiveWindows[preset.ID]; ok && existing != nil && existing.win != nil {
+			existing.win.Show()
+			bringWindowToForegroundFunc(existing.win)
+			result = existing.win
+			return
+		}
 
-	win.Show()
-	return win
+		appInstance := fyne.CurrentApp()
+		if appInstance == nil {
+			return
+		}
+
+		win := appInstance.NewWindow("TownCrier — " + preset.Name)
+		win.Resize(fyne.NewSize(860, 514))
+
+		popView := NewLogsViewWithBus(win, v.session, v.bus)
+		popView.SetEmoteCache(v.emoteCache)
+		popView.SetAvatarCache(v.avatarCache)
+		popView.SetStatusHandler(v.onStatus)
+		popView.SetOnAssignVoice(v.onAssignVoice)
+		popView.SetOnLogStyleChanged(v.onLogStyleChanged)
+		popView.zeroChrome = true
+
+		content := popView.buildZeroChrome(preset)
+		win.SetContent(content)
+
+		lw := &liveLogWindow{
+			preset: preset,
+			win:    win,
+			view:   popView,
+		}
+		v.openLiveWindows[preset.ID] = lw
+
+		win.SetOnClosed(func() {
+			popView.Close()
+			v.bus.RunUI(func() {
+				if v.openLiveWindows != nil && v.openLiveWindows[preset.ID] == lw {
+					delete(v.openLiveWindows, preset.ID)
+				}
+			})
+		})
+
+		win.Show()
+		result = win
+	})
+	return result
 }
 
 // buildZeroChrome constructs a zero-configuration-chrome Live Log view for pop-out windows.
 // Only the optional Alerts Summary banner and the live log table are rendered.
 func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObject {
-	v.zeroChrome = true
-	v.initializing = true
-	defer func() { v.initializing = false }()
+	var root fyne.CanvasObject
+	v.bus.RunUI(func() {
+		v.zeroChrome = true
+		v.closed = false
+		v.subscribeBus()
+		v.resetTaskRunner()
+		v.initializing = true
+		defer func() { v.initializing = false }()
 
-	v.tooltipBubble, v.tooltipText = buildTooltipBubble()
-	v.tooltipLayer = container.NewWithoutLayout(v.tooltipBubble)
+		v.tooltipBubble, v.tooltipText = buildTooltipBubble()
+		v.tooltipLayer = container.NewWithoutLayout(v.tooltipBubble)
 
-	v.initSummaryTotalsBanner()
+		v.initSummaryTotalsBanner()
 
-	v.heldQueueContainer = v.buildHeldQueueBanner()
+		v.heldQueueContainer = v.buildHeldQueueBanner()
 
-	v.initListBox()
-	listScroll := newPanelVScroll(v.listBox)
-	v.listScroll = listScroll
-	listScroll.OnScrolled = func(pos fyne.Position) {
-		if v.tooltipBubble != nil && v.tooltipBubble.Visible() {
-			v.tooltipBubble.Hide()
+		v.initListWidget()
+
+		v.summaryTopSlot = container.NewStack()
+		v.summaryBottomSlot = container.NewStack()
+		v.placeSummaryBanner()
+
+		topItems := []fyne.CanvasObject{
+			v.summaryTopSlot,
+			v.heldQueueContainer,
+			v.buildTableHeader(),
 		}
-		away := v.isScrolledAwayFromLive(pos)
-		v.mu.Lock()
-		v.scrolledFromTop = away
-		v.mu.Unlock()
-		v.updateVisibleEmotes()
-		v.maybeLoadMoreOnScroll(pos)
-	}
+		topSection := container.NewVBox(topItems...)
 
-	v.summaryTopSlot = container.NewStack()
-	v.summaryBottomSlot = container.NewStack()
-	v.placeSummaryBanner()
+		v.listBg = canvas.NewRectangle(colorLogViewportBg)
+		mainLayout := container.NewBorder(
+			topSection,
+			v.summaryBottomSlot,
+			nil,
+			nil,
+			container.NewStack(v.listBg, v.listWidget),
+		)
+		v.chatPanelThemeOverride = container.NewThemeOverride(mainLayout, NewScaledChatTheme(v.chatScaleFactor()))
 
-	topItems := []fyne.CanvasObject{
-		v.summaryTopSlot,
-		v.heldQueueContainer,
-		v.buildTableHeader(),
-	}
-	topSection := container.NewVBox(topItems...)
+		v.chatInputBar = v.buildChatInputBar()
+		v.toastLayer = v.buildToastLayer()
 
-	v.listBg = canvas.NewRectangle(colorLogViewportBg)
-	mainLayout := container.NewBorder(
-		topSection,
-		v.summaryBottomSlot,
-		nil,
-		nil,
-		container.NewStack(v.listBg, newResizeNotifyContainer(listScroll, v.updateVisibleEmotes)),
-	)
-	uiRenderMu.Lock()
-	v.chatPanelThemeOverride = container.NewThemeOverride(mainLayout, NewScaledChatTheme(v.chatScaleFactor()))
-	uiRenderMu.Unlock()
+		v.setLivePresetState(preset)
+		v.subscribeLiveTailUI()
+		v.refreshQueryUI()
 
-	v.chatInputBar = v.buildChatInputBar()
-	v.toastLayer = v.buildToastLayer()
-
-	v.setLivePresetState(preset)
-	v.subscribeLiveTail()
-	v.RefreshQuery()
-
-	outerLayout := container.NewBorder(nil, v.chatInputBar, nil, nil, v.chatPanelThemeOverride)
-	return container.NewStack(outerLayout, v.toastLayer, v.tooltipLayer)
+		outerLayout := container.NewBorder(nil, v.chatInputBar, nil, nil, v.chatPanelThemeOverride)
+		root = container.NewStack(outerLayout, v.toastLayer, v.tooltipLayer)
+	})
+	return root
 }
 
 func canonicalPlatformOption(raw string) string {
@@ -513,7 +543,6 @@ func (v *LogsView) setLivePresetState(preset config.LiveLogPreset) {
 	}
 
 	presetCopy := preset
-	v.mu.Lock()
 	v.activePreset = &presetCopy
 	v.selectedSessionID = sid
 	v.selectedSessionIDs = nil
@@ -530,28 +559,19 @@ func (v *LogsView) setLivePresetState(preset config.LiveLogPreset) {
 	v.scrolledFromTop = false
 	v.pendingScrollToLive = true
 	v.currentPage = 0
-	clearedRows := make([]*cachedLogRow, 0, len(v.rowCache))
-	for _, r := range v.rowCache {
-		clearedRows = append(clearedRows, r)
-	}
-	clear(v.rowCache)
-	v.emoteRows = nil
-	v.mu.Unlock()
-	for _, r := range clearedRows {
-		r.setEmotesOnScreen(false)
+	v.styleSeq++
+	v.invalidateRowHeights()
+	if v.listWidget != nil {
+		v.listWidget.DrainPool()
 	}
 
 	if v.chatPanelThemeOverride != nil {
-		uiRenderMu.Lock()
 		v.chatPanelThemeOverride.Theme = NewScaledChatTheme(v.chatScaleFactor())
 		v.chatPanelThemeOverride.Refresh()
-		uiRenderMu.Unlock()
 	}
 	if v.tableHeaderThemeOverride != nil {
-		uiRenderMu.Lock()
 		v.tableHeaderThemeOverride.Theme = NewScaledChatTheme(min(v.chatScaleFactor(), 1.0))
 		v.tableHeaderThemeOverride.Refresh()
-		uiRenderMu.Unlock()
 	}
 
 	v.placeSummaryBanner()
@@ -567,25 +587,26 @@ func (v *LogsView) setLivePresetState(preset config.LiveLogPreset) {
 }
 
 func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
-	v.setLivePresetState(preset)
-	v.RefreshQuery()
+	v.bus.RunUI(func() {
+		v.setLivePresetState(preset)
+		v.refreshQueryUI()
+	})
 }
 
 func (v *LogsView) previewLiveLogPreset(p config.LiveLogPreset) {
-	if strings.TrimSpace(p.ID) == "" {
-		return
-	}
-	v.mu.Lock()
-	openWin := v.openLiveWindows[p.ID]
-	v.mu.Unlock()
-	if openWin != nil {
-		if openWin.win != nil && strings.TrimSpace(p.Name) != "" {
-			openWin.win.SetTitle("TownCrier — " + strings.TrimSpace(p.Name))
+	v.bus.RunUI(func() {
+		if strings.TrimSpace(p.ID) == "" {
+			return
 		}
-		if openWin.view != nil {
-			openWin.view.applyLivePreset(p)
+		if openWin := v.openLiveWindows[p.ID]; openWin != nil {
+			if openWin.win != nil && strings.TrimSpace(p.Name) != "" {
+				openWin.win.SetTitle("TownCrier — " + strings.TrimSpace(p.Name))
+			}
+			if openWin.view != nil {
+				openWin.view.applyLivePreset(p)
+			}
 		}
-	}
+	})
 }
 
 func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {

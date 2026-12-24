@@ -1,8 +1,9 @@
 package ui
 
 import (
+	"context"
 	"fmt"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -12,31 +13,57 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+type modelDownloadProgressEvent struct {
+	hasTotal bool
+	ratio    float64
+	text     string
+}
+
+func (modelDownloadProgressEvent) uiEvent()            {}
+func (modelDownloadProgressEvent) CoalesceKey() string { return "model_download.progress" }
+
 // ModelDownloadModal manages a blocking modal dialog overlay shown during voice model downloads.
 // It intercepts all mouse and keyboard interactions across the parent window until downloading
 // and extracting finish, fail, or are cancelled.
 type ModelDownloadModal struct {
-	mu          sync.Mutex
-	win         fyne.Window
-	dlg         dialog.Dialog
-	titleLbl    *widget.Label
-	stepLbl     *widget.Label
-	progress    *widget.ProgressBar
-	progressLbl *widget.Label
-	noticeLbl   *widget.Label
-	cancelBtn   *widget.Button
-	onCancel    func()
-	lastUpdate  time.Time
-	dismissed   bool
-	cancelling  bool
+	bus            *UIBus
+	tasks          *TaskRunner
+	win            fyne.Window
+	dlg            dialog.Dialog
+	titleLbl       *widget.Label
+	stepLbl        *widget.Label
+	progress       *widget.ProgressBar
+	progressLbl    *widget.Label
+	noticeLbl      *widget.Label
+	cancelBtn      *widget.Button
+	onCancel       func()
+	lastUpdateNano atomic.Int64
+	dismissed      atomic.Bool
+	cancelling     atomic.Bool
 }
 
 // NewModelDownloadModal constructs and displays a modal download dialog attached to the given window.
 func NewModelDownloadModal(win fyne.Window, initialModelName string, initialSizeMB int, onCancel func()) *ModelDownloadModal {
+	bus := NewUIBus()
 	m := &ModelDownloadModal{
+		bus:      bus,
+		tasks:    NewTaskRunner(context.Background(), bus),
 		win:      win,
 		onCancel: onCancel,
 	}
+	bus.SubscribeAll(func(ev UIEvent) {
+		if m.dismissed.Load() {
+			return
+		}
+		if pe, ok := ev.(modelDownloadProgressEvent); ok {
+			if m.progress != nil && pe.hasTotal {
+				m.progress.SetValue(pe.ratio)
+			}
+			if m.progressLbl != nil {
+				m.progressLbl.SetText(pe.text)
+			}
+		}
+	})
 
 	m.titleLbl = widget.NewLabelWithStyle("Downloading Voice Model Files", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 	stepText := fmt.Sprintf("Downloading %s (~%d MB)...", initialModelName, initialSizeMB)
@@ -57,20 +84,19 @@ func NewModelDownloadModal(win fyne.Window, initialModelName string, initialSize
 	m.noticeLbl.Wrapping = fyne.TextWrapWord
 
 	m.cancelBtn = widget.NewButtonWithIcon("Cancel Download", theme.CancelIcon(), func() {
-		m.mu.Lock()
-		if m.cancelling || m.dismissed {
-			m.mu.Unlock()
+		if m.dismissed.Load() || !m.cancelling.CompareAndSwap(false, true) {
 			return
 		}
-		m.cancelling = true
 		cancelFn := m.onCancel
 		m.cancelBtn.Disable()
 		m.cancelBtn.SetText("Cancelling download...")
 		m.stepLbl.SetText("Cancelling download and cleaning up temporary files...")
-		m.mu.Unlock()
 
 		if cancelFn != nil {
-			go cancelFn()
+			m.tasks.Run(func(context.Context) UIEvent {
+				cancelFn()
+				return nil
+			})
 		}
 	})
 
@@ -102,9 +128,7 @@ func NewModelDownloadModal(win fyne.Window, initialModelName string, initialSize
 
 // SetStep updates the current step description and resets the progress bar for a new model pack.
 func (m *ModelDownloadModal) SetStep(currentStep, totalSteps int, modelName string, sizeMB int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.dismissed || m.cancelling {
+	if m.dismissed.Load() || m.cancelling.Load() {
 		return
 	}
 
@@ -123,7 +147,10 @@ func (m *ModelDownloadModal) SetStep(currentStep, totalSteps int, modelName stri
 		}
 	}
 
-	fyne.Do(func() {
+	m.bus.Post(func() {
+		if m.dismissed.Load() || m.cancelling.Load() {
+			return
+		}
 		if m.stepLbl != nil {
 			m.stepLbl.SetText(stepText)
 		}
@@ -138,20 +165,17 @@ func (m *ModelDownloadModal) SetStep(currentStep, totalSteps int, modelName stri
 
 // UpdateProgress updates the progress bar and byte progress label at up to ~30 Hz.
 func (m *ModelDownloadModal) UpdateProgress(current, total int64) {
-	m.mu.Lock()
-	if m.dismissed || m.cancelling {
-		m.mu.Unlock()
+	if m.dismissed.Load() || m.cancelling.Load() {
 		return
 	}
 
-	now := time.Now()
+	nowNano := time.Now().UnixNano()
+	lastNano := m.lastUpdateNano.Load()
 	// Throttle UI refreshes to ~30Hz (33ms) unless completed
-	if current < total && now.Sub(m.lastUpdate) < 33*time.Millisecond {
-		m.mu.Unlock()
+	if current < total && nowNano-lastNano < int64(33*time.Millisecond) {
 		return
 	}
-	m.lastUpdate = now
-	m.mu.Unlock()
+	m.lastUpdateNano.Store(nowNano)
 
 	ratio := 0.0
 	var text string
@@ -169,50 +193,43 @@ func (m *ModelDownloadModal) UpdateProgress(current, total int64) {
 		text = fmt.Sprintf("%.1f MB downloaded", curMB)
 	}
 
-	fyne.Do(func() {
-		m.mu.Lock()
-		dismissed := m.dismissed
-		m.mu.Unlock()
-		if dismissed {
-			return
-		}
-		if m.progress != nil && total > 0 {
-			m.progress.SetValue(ratio)
-		}
-		if m.progressLbl != nil {
-			m.progressLbl.SetText(text)
-		}
+	m.bus.Emit(modelDownloadProgressEvent{
+		hasTotal: total > 0,
+		ratio:    ratio,
+		text:     text,
 	})
 }
 
 // Dismiss closes and dismisses the modal dialog thread-safely.
 func (m *ModelDownloadModal) Dismiss() {
-	m.mu.Lock()
-	if m.dismissed {
-		m.mu.Unlock()
+	if !m.dismissed.CompareAndSwap(false, true) {
 		return
 	}
-	m.dismissed = true
 	dlg := m.dlg
-	m.mu.Unlock()
-
-	if dlg != nil {
-		fyne.Do(func() {
+	if dlg != nil && m.bus != nil {
+		m.bus.Post(func() {
 			dlg.Hide()
+			if m.tasks != nil {
+				m.tasks.Close()
+			}
+			m.bus.Close()
 		})
+		return
+	}
+	if m.tasks != nil {
+		m.tasks.Close()
+	}
+	if m.bus != nil {
+		m.bus.Close()
 	}
 }
 
 // IsDismissed reports whether the modal has been dismissed.
 func (m *ModelDownloadModal) IsDismissed() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.dismissed
+	return m.dismissed.Load()
 }
 
 // IsCancelling reports whether user clicked cancel.
 func (m *ModelDownloadModal) IsCancelling() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.cancelling
+	return m.cancelling.Load()
 }

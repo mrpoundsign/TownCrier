@@ -13,6 +13,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -468,18 +469,19 @@ func encodePNGBytes(img image.Image) ([]byte, error) {
 type animWidgetState struct {
 	asset     *EmoteAsset
 	lastFrame int
+	bus       *UIBus
 }
 
 type frameUpdate struct {
 	w        *emoteInlineWidget
 	frameIdx int
 	frame    *image.RGBA
+	bus      *UIBus
 }
 
 // emoteAnimator coordinates animation playback across all visible animated emote widgets
 // using a single shared timer, lockstep timestamps, and a 20 FPS maximum update rate.
-// Lock order: uiRenderMu -> view mu -> emoteInlineWidget.mu -> emoteAnimator.mu.
-// emoteAnimator.mu must never be held across fyne.Do calls.
+// emoteAnimator.mu is never held across UIBus.Post or fyne.Do calls.
 type emoteAnimator struct {
 	mu         sync.Mutex
 	enabled    bool
@@ -511,7 +513,7 @@ func (a *emoteAnimator) CurrentElapsed() time.Duration {
 	return 0
 }
 
-func (a *emoteAnimator) SetVisible(w *emoteInlineWidget, asset *EmoteAsset, visible bool, shownFrame int) {
+func (a *emoteAnimator) SetVisible(w *emoteInlineWidget, asset *EmoteAsset, visible bool, shownFrame int, bus *UIBus) {
 	if a == nil || w == nil {
 		return
 	}
@@ -521,7 +523,7 @@ func (a *emoteAnimator) SetVisible(w *emoteInlineWidget, asset *EmoteAsset, visi
 		return
 	}
 	if visible && asset.IsAnimated() {
-		a.visible[w] = &animWidgetState{asset: asset, lastFrame: shownFrame}
+		a.visible[w] = &animWidgetState{asset: asset, lastFrame: shownFrame, bus: bus}
 		if a.enabled && !a.inFlight {
 			now := time.Now()
 			delay := a.nextDelayLocked(now)
@@ -539,6 +541,43 @@ func (a *emoteAnimator) SetVisible(w *emoteInlineWidget, asset *EmoteAsset, visi
 		a.timer = nil
 		a.nextFireAt = time.Time{}
 		a.tickSeq++
+	}
+}
+
+func dispatchEmoteFrameUpdates(updates []frameUpdate, onAllDone func()) {
+	if len(updates) == 0 {
+		if onAllDone != nil {
+			onAllDone()
+		}
+		return
+	}
+	grouped := make(map[*UIBus][]frameUpdate, 2)
+	for _, u := range updates {
+		grouped[u.bus] = append(grouped[u.bus], u)
+	}
+	var remaining atomic.Int32
+	remaining.Store(int32(len(grouped)))
+	finishGroup := func() {
+		if remaining.Add(-1) == 0 && onAllDone != nil {
+			onAllDone()
+		}
+	}
+	for bus, grp := range grouped {
+		list := grp
+		run := func() {
+			for _, u := range list {
+				u.w.applyAnimationFrame(u.frameIdx, u.frame)
+			}
+			finishGroup()
+		}
+		switch {
+		case bus != nil:
+			bus.Post(run)
+		case fyne.CurrentApp() != nil:
+			fyne.Do(run)
+		default:
+			run()
+		}
 	}
 }
 
@@ -568,19 +607,12 @@ func (a *emoteAnimator) SetEnabled(enabled bool) {
 					w:        w,
 					frameIdx: 0,
 					frame:    st.asset.Frames[0],
+					bus:      st.bus,
 				})
 			}
 		}
 		a.mu.Unlock()
-		if len(resets) > 0 {
-			fyne.Do(func() {
-				uiRenderMu.Lock()
-				for _, u := range resets {
-					u.w.applyAnimationFrame(u.frameIdx, u.frame)
-				}
-				uiRenderMu.Unlock()
-			})
-		}
+		dispatchEmoteFrameUpdates(resets, nil)
 		return
 	}
 
@@ -696,6 +728,7 @@ func (a *emoteAnimator) onTick(seq uint64) {
 				w:        w,
 				frameIdx: idx,
 				frame:    st.asset.Frames[idx],
+				bus:      st.bus,
 			})
 		}
 	}
@@ -706,15 +739,7 @@ func (a *emoteAnimator) onTick(seq uint64) {
 	a.tickCount++
 	a.mu.Unlock()
 
-	fyne.Do(func() {
-		if len(updates) > 0 {
-			uiRenderMu.Lock()
-			for _, u := range updates {
-				u.w.applyAnimationFrame(u.frameIdx, u.frame)
-			}
-			uiRenderMu.Unlock()
-		}
-
+	rearm := func() {
 		a.mu.Lock()
 		a.inFlight = false
 		if !a.closed && a.enabled && len(a.visible) > 0 {
@@ -722,27 +747,19 @@ func (a *emoteAnimator) onTick(seq uint64) {
 			a.armTimerLocked(fireNow, a.nextDelayLocked(fireNow))
 		}
 		a.mu.Unlock()
-	})
+	}
+
+	dispatchEmoteFrameUpdates(updates, rearm)
 }
 
 // applyAnimationFrame updates only the underlying canvas.Image frame (never re-laying out the row).
+// Always runs on the UI thread via UIBus.Post (or fyne.Do fallback).
 func (w *emoteInlineWidget) applyAnimationFrame(idx int, frame *image.RGBA) {
-	if w == nil || frame == nil {
-		return
-	}
-	w.mu.Lock()
-	r := w.renderer
-	onScreen := w.onScreen
-	asset := w.asset
-	if r == nil || !onScreen || asset == nil {
-		w.mu.Unlock()
+	if w == nil || frame == nil || w.renderer == nil || !w.onScreen || w.asset == nil {
 		return
 	}
 	w.frameIdx = idx
-	img := r.img
-	w.mu.Unlock()
-
-	if img != nil {
+	if img := w.renderer.img; img != nil {
 		img.Image = frame
 		img.Resource = nil
 		img.ScaleMode = canvas.ImageScaleFastest

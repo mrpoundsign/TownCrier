@@ -2223,11 +2223,11 @@ func (v *BotTabView) openCSharpScriptEditorDialog(scriptID string, stepTarget *c
 		lines := countCSharpLines(draft.Code)
 		resultLbl.SetText(fmt.Sprintf("Compiling %q…", curName))
 		compileBtn.Disable()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		v.ensureTasks().RunLatest("compile_csharp_editor", func(parentCtx context.Context) UIEvent {
+			ctx, cancel := context.WithTimeout(parentCtx, 25*time.Second)
 			defer cancel()
 			err := v.session.CompileCSharpSource(ctx, draft)
-			fyne.Do(func() {
+			return uiPostEvent{fn: func() {
 				compileBtn.Enable()
 				if err != nil {
 					msg := fmt.Sprintf("Compile failed: %v", err)
@@ -2238,8 +2238,8 @@ func (v *BotTabView) openCSharpScriptEditorDialog(scriptID string, stepTarget *c
 				msg := fmt.Sprintf("Compiled %q cleanly (%d line(s)).", curName, lines)
 				resultLbl.SetText(msg)
 				v.reportStatus(msg)
-			})
-		}()
+			}}
+		})
 	})
 	if v.session == nil || v.session.CSharpSidecarPluginUUID() == "" {
 		compileBtn.Disable()

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
@@ -402,11 +401,14 @@ func (v *BotTabView) verifySBCSharpScript(script config.BotCSharpScriptDef) {
 	if v.sbCSharpResultLbl != nil {
 		v.sbCSharpResultLbl.SetText(fmt.Sprintf("Compiling %q…", script.Name))
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	v.ensureTasks().RunLatest("sb_csharp_compile", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 25*time.Second)
 		defer cancel()
 		err := v.session.CompileCSharpScript(ctx, script.ID)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err != nil {
 				msg := fmt.Sprintf("Compile failed (%s): %v", script.ID, err)
 				if v.sbCSharpResultLbl != nil {
@@ -420,8 +422,8 @@ func (v *BotTabView) verifySBCSharpScript(script config.BotCSharpScriptDef) {
 				v.sbCSharpResultLbl.SetText(msg)
 			}
 			v.reportStatus(msg)
-		})
-	}()
+		}}
+	})
 }
 
 func (v *BotTabView) removeSBCSharpScript(scriptID string) {
@@ -618,19 +620,22 @@ func (v *BotTabView) saveAndConnectSBBridge() {
 		b.StreamerBot.BridgeEndpoint = ep
 	})
 	if v.session != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		v.ensureTasks().RunLatest("sb_bridge_connect", func(parentCtx context.Context) UIEvent {
+			ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 			defer cancel()
 			err := v.session.ConnectStreamerBotBridge(ctx)
-			fyne.Do(func() {
+			return uiPostEvent{fn: func() {
+				if v.closed.Load() {
+					return
+				}
 				if err != nil {
 					v.reportStatus("Streamer.bot bridge error: " + err.Error())
 				} else {
 					v.reportStatus("Connected to external Streamer.bot WebSocket.")
 				}
 				v.Refresh()
-			})
-		}()
+			}}
+		})
 	}
 }
 
@@ -640,18 +645,21 @@ func (v *BotTabView) testSBBridgeConnection() {
 	}
 	host, port, ep, pw := v.readSBBridgeFields()
 	v.reportStatus(fmt.Sprintf("Testing Streamer.bot bridge at %s:%d%s…", host, port, ep))
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	v.ensureTasks().RunLatest("sb_bridge_test", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 		defer cancel()
 		st, err := v.session.TestStreamerBotBridge(ctx, host, port, ep, pw)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err != nil {
 				v.reportStatus("Streamer.bot bridge test failed: " + err.Error())
 				return
 			}
 			v.reportStatus(fmt.Sprintf("Streamer.bot reachable (%s v%s — %d action(s))", st.ServerName, st.ServerVersion, st.ActionCount))
-		})
-	}()
+		}}
+	})
 }
 
 func (v *BotTabView) readSBBridgeFields() (host string, port int, endpoint, password string) {
@@ -698,6 +706,3 @@ func parseKeyValueLines(raw string) map[string]string {
 	}
 	return out
 }
-
-// Keep unused canvas import clean if needed by build tags.
-var _ = canvas.NewRectangle

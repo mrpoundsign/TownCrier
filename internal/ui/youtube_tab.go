@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -17,8 +18,13 @@ import (
 
 // YouTubeTabView provides the Fyne UI controls for zero-config YouTube Live integration.
 type YouTubeTabView struct {
-	window  fyne.Window
-	session *app.Session
+	window             fyne.Window
+	session            *app.Session
+	managedStatusByBus bool
+	bus                *UIBus
+	ownBus             bool
+	tasks              *TaskRunner
+	closed             atomic.Bool
 
 	channelEntry       *ScrollPassEntry
 	channelRow         *fyne.Container
@@ -32,7 +38,6 @@ type YouTubeTabView struct {
 	oauthStatusLabel   *widget.Label
 	oauthConnectBtn    *widget.Button
 	oauthDisconnectBtn *widget.Button
-	oauthCancel        context.CancelFunc
 	syncingProfile     bool
 	allChatCheck       *widget.Check
 	ignorePrefixCheck  *widget.Check
@@ -68,6 +73,53 @@ func NewYouTubeTabView(w fyne.Window, session *app.Session) *YouTubeTabView {
 		session:    session,
 		roleChecks: make(map[string]*widget.Check),
 		ttsEnabled: ttsOn,
+	}
+}
+
+// SetBus attaches a shared UIBus to YouTubeTabView.
+func (v *YouTubeTabView) SetBus(bus *UIBus) {
+	if v == nil || bus == nil || v.bus == bus {
+		return
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+	v.bus = bus
+	if v.tasks != nil {
+		v.tasks.Close()
+		v.tasks = nil
+	}
+}
+
+func (v *YouTubeTabView) ensureBus() *UIBus {
+	if v.bus == nil {
+		v.bus = NewUIBus()
+		v.ownBus = true
+	}
+	return v.bus
+}
+
+func (v *YouTubeTabView) ensureTasks() *TaskRunner {
+	if v.tasks == nil {
+		v.tasks = NewTaskRunner(context.Background(), v.ensureBus())
+	}
+	return v.tasks
+}
+
+// Close cancels in-flight YouTube OAuth or lookup tasks and closes any owned bus.
+func (v *YouTubeTabView) Close() {
+	if v == nil {
+		return
+	}
+	v.closed.Store(true)
+	if v.tasks != nil {
+		v.tasks.Close()
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+		v.bus = nil
 	}
 }
 
@@ -136,7 +188,10 @@ func (v *YouTubeTabView) SyncFromConfig() {
 // SyncTTSState updates all YouTube TTS-dependent controls to reflect whether TTS is enabled or disabled.
 func (v *YouTubeTabView) SyncTTSState(enabled bool) {
 	v.ttsEnabled = enabled
-	fyne.Do(func() {
+	v.ensureBus().Post(func() {
+		if v.closed.Load() {
+			return
+		}
 		if v.rulesCard != nil {
 			if enabled {
 				v.rulesCard.Show()
@@ -166,10 +221,8 @@ func (v *YouTubeTabView) SyncTTSState(enabled bool) {
 
 // UpdateStatus updates the connection status badge on the YouTube tab.
 func (v *YouTubeTabView) UpdateStatus(status string, detail string) {
-	fyne.Do(func() {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		if v.statusBadge == nil {
+	v.ensureBus().Post(func() {
+		if v.closed.Load() || v.statusBadge == nil {
 			return
 		}
 		switch status {
@@ -233,9 +286,11 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *Sectio
 
 	v.updateConnectionStatus(pCfg.Enabled, pCfg.AccountName)
 
-	v.session.SetOnYouTubeStatus(func(status string, detail string) {
-		v.UpdateStatus(status, detail)
-	})
+	if !v.managedStatusByBus {
+		v.session.SetOnYouTubeStatus(func(status string, detail string) {
+			v.UpdateStatus(status, detail)
+		})
+	}
 
 	v.hintLabel = widget.NewLabel("Zero-Config Mode: Enter your YouTube channel name, channel URL, or live video URL (no @ required). Public chat, Super Chats, Super Stickers, Gifts (Jewels), and Memberships work automatically with no OAuth or API key needed.")
 	v.hintLabel.Wrapping = fyne.TextWrapWord
@@ -250,10 +305,7 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *Sectio
 	v.oauthConnectBtn.Importance = widget.HighImportance
 
 	v.oauthDisconnectBtn = widget.NewButton("Disconnect Profile", func() {
-		if v.oauthCancel != nil {
-			v.oauthCancel()
-			v.oauthCancel = nil
-		}
+		v.ensureTasks().CancelKey("oauth_pkce")
 		if v.session != nil && v.session.YouTubeOAuth() != nil {
 			_ = v.session.YouTubeOAuth().Disconnect()
 			if nextTok, err := v.session.YouTubeOAuth().LoadToken(); err == nil && nextTok != nil && v.channelEntry != nil {
@@ -302,7 +354,14 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *Sectio
 
 	if v.session != nil && v.session.YouTubeOAuth() != nil {
 		v.session.YouTubeOAuth().SetOnAuthChange(func() {
-			fyne.Do(v.refreshOAuthState)
+			if v.closed.Load() {
+				return
+			}
+			v.ensureBus().Post(func() {
+				if !v.closed.Load() {
+					v.refreshOAuthState()
+				}
+			})
 		})
 	}
 
@@ -341,13 +400,18 @@ func (v *YouTubeTabView) refreshOAuthState() {
 				channelIdent = tok.ChannelID
 			default:
 				// Backfill channel identity asynchronously for tokens saved before channel metadata was stored
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				v.ensureTasks().RunLatest("oauth_channel_backfill", func(parentCtx context.Context) UIEvent {
+					ctx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 					defer cancel()
 					if cid, _, handle, fErr := v.session.YouTubeOAuth().FetchAuthenticatedChannel(ctx); fErr == nil && (handle != "" || cid != "") {
-						fyne.Do(v.refreshOAuthState)
+						return uiPostEvent{fn: func() {
+							if !v.closed.Load() {
+								v.refreshOAuthState()
+							}
+						}}
 					}
-				}()
+					return nil
+				})
 			}
 			if v.channelEntry != nil && strings.TrimSpace(v.channelEntry.Text) == "" {
 				target := strings.TrimPrefix(tok.ChannelHandle, "@")
@@ -439,12 +503,6 @@ func (v *YouTubeTabView) startOAuthFlow() {
 	if v.session == nil || v.session.YouTubeOAuth() == nil {
 		return
 	}
-	if v.oauthCancel != nil {
-		v.oauthCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	v.oauthCancel = cancel
-
 	if v.oauthConnectBtn != nil {
 		v.oauthConnectBtn.SetText("Waiting for Google Sign-In...")
 		v.oauthConnectBtn.Disable()
@@ -453,7 +511,8 @@ func (v *YouTubeTabView) startOAuthFlow() {
 		v.oauthStatusLabel.SetText("Select your Google account & YouTube profile in browser...")
 	}
 
-	go func() {
+	v.ensureTasks().RunLatest("oauth_pkce", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 		defer cancel()
 		tok, err := v.session.YouTubeOAuth().AuthenticatePKCE(ctx, func(authURL string) error {
 			u, err := url.Parse(authURL)
@@ -462,7 +521,10 @@ func (v *YouTubeTabView) startOAuthFlow() {
 			}
 			return openExternalURL(u)
 		})
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err == nil && tok != nil && v.channelEntry != nil {
 				target := strings.TrimPrefix(tok.ChannelHandle, "@")
 				if target == "" {
@@ -482,8 +544,8 @@ func (v *YouTubeTabView) startOAuthFlow() {
 			if v.onStatus != nil {
 				v.onStatus("Connected YouTube profile!")
 			}
-		})
-	}()
+		}}
+	})
 }
 
 func (v *YouTubeTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
@@ -737,8 +799,8 @@ func (v *YouTubeTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCar
 
 // RefreshVoices updates the platform override voice field when enabled model packs change in Settings.
 func (v *YouTubeTabView) RefreshVoices() {
-	fyne.Do(func() {
-		if v.overrides != nil {
+	v.ensureBus().Post(func() {
+		if !v.closed.Load() && v.overrides != nil {
 			v.overrides.Refresh()
 		}
 	})

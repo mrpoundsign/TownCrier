@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -17,8 +18,13 @@ import (
 
 // TikTokTabView provides the Fyne UI controls for zero-config TikTok Live integration.
 type TikTokTabView struct {
-	window  fyne.Window
-	session *app.Session
+	window             fyne.Window
+	session            *app.Session
+	managedStatusByBus bool
+	bus                *UIBus
+	ownBus             bool
+	tasks              *TaskRunner
+	closed             atomic.Bool
 
 	usernameEntry     *ScrollPassEntry
 	statusDot         *canvas.Image
@@ -66,6 +72,53 @@ func NewTikTokTabView(w fyne.Window, session *app.Session) *TikTokTabView {
 		session:    session,
 		roleChecks: make(map[string]*widget.Check),
 		ttsEnabled: ttsOn,
+	}
+}
+
+// SetBus attaches a shared UIBus to TikTokTabView.
+func (v *TikTokTabView) SetBus(bus *UIBus) {
+	if v == nil || bus == nil || v.bus == bus {
+		return
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+	v.bus = bus
+	if v.tasks != nil {
+		v.tasks.Close()
+		v.tasks = nil
+	}
+}
+
+func (v *TikTokTabView) ensureBus() *UIBus {
+	if v.bus == nil {
+		v.bus = NewUIBus()
+		v.ownBus = true
+	}
+	return v.bus
+}
+
+func (v *TikTokTabView) ensureTasks() *TaskRunner {
+	if v.tasks == nil {
+		v.tasks = NewTaskRunner(context.Background(), v.ensureBus())
+	}
+	return v.tasks
+}
+
+// Close cancels in-flight TikTok outbound tasks and closes any owned bus.
+func (v *TikTokTabView) Close() {
+	if v == nil {
+		return
+	}
+	v.closed.Store(true)
+	if v.tasks != nil {
+		v.tasks.Close()
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+		v.bus = nil
 	}
 }
 
@@ -140,7 +193,10 @@ func (v *TikTokTabView) SyncFromConfig() {
 // SyncTTSState updates all TikTok TTS-dependent controls to reflect whether TTS is enabled or disabled.
 func (v *TikTokTabView) SyncTTSState(enabled bool) {
 	v.ttsEnabled = enabled
-	fyne.Do(func() {
+	v.ensureBus().Post(func() {
+		if v.closed.Load() {
+			return
+		}
 		if v.rulesCard != nil {
 			if enabled {
 				v.rulesCard.Show()
@@ -170,10 +226,8 @@ func (v *TikTokTabView) SyncTTSState(enabled bool) {
 
 // UpdateStatus updates the connection status badge on the TikTok tab.
 func (v *TikTokTabView) UpdateStatus(status string, detail string) {
-	fyne.Do(func() {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		if v.statusBadge == nil {
+	v.ensureBus().Post(func() {
+		if v.closed.Load() || v.statusBadge == nil {
 			return
 		}
 		switch status {
@@ -237,9 +291,11 @@ func (v *TikTokTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 
 	v.updateConnectionStatus(pCfg.Enabled, pCfg.AccountName)
 
-	v.session.SetOnTikTokStatus(func(status string, detail string) {
-		v.UpdateStatus(status, detail)
-	})
+	if !v.managedStatusByBus {
+		v.session.SetOnTikTokStatus(func(status string, detail string) {
+			v.UpdateStatus(status, detail)
+		})
+	}
 
 	hintLabel := widget.NewLabel("Zero-Config Mode: Enter a TikTok username or live URL (no @ required). Public WebCast chat, gifts (with 2-second combo streak debouncing), and follows work automatically with no OAuth or API key needed.")
 	hintLabel.Wrapping = fyne.TextWrapWord
@@ -298,9 +354,12 @@ func (v *TikTokTabView) buildOutboundChatCard(pCfg config.PlatformConfig) *Secti
 			return
 		}
 		v.tikfinityTestBtn.Disable()
-		go func() {
-			err := v.session.SendPlatformChat(context.Background(), "tiktok", "", msg, "", false, "")
-			fyne.Do(func() {
+		v.ensureTasks().RunLatest("tikfinity_test_send", func(ctx context.Context) UIEvent {
+			err := v.session.SendPlatformChat(ctx, "tiktok", "", msg, "", false, "")
+			return uiPostEvent{fn: func() {
+				if v.closed.Load() {
+					return
+				}
 				v.tikfinityTestBtn.Enable()
 				v.refreshTikFinityStatus()
 				if v.onStatus != nil {
@@ -310,8 +369,8 @@ func (v *TikTokTabView) buildOutboundChatCard(pCfg config.PlatformConfig) *Secti
 						v.onStatus("Sent test message to TikFinity.")
 					}
 				}
-			})
-		}()
+			}}
+		})
 	})
 
 	_, _, _, dedAddr := v.session.TikFinityBridgeStatus()
@@ -778,8 +837,8 @@ func (v *TikTokTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard
 
 // RefreshVoices updates the platform override voice field when enabled model packs change in Settings.
 func (v *TikTokTabView) RefreshVoices() {
-	fyne.Do(func() {
-		if v.overrides != nil {
+	v.ensureBus().Post(func() {
+		if !v.closed.Load() && v.overrides != nil {
 			v.overrides.Refresh()
 		}
 	})

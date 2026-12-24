@@ -197,7 +197,6 @@ func (v *SettingsView) buildRemoteModeBanner(subsystem string) fyne.CanvasObject
 	)
 	wrap := container.NewVBox(banner)
 
-	v.remoteUIMu.Lock()
 	if v.remoteModeBanners == nil {
 		v.remoteModeBanners = make(map[string]*remoteModeBanner)
 	}
@@ -205,19 +204,16 @@ func (v *SettingsView) buildRemoteModeBanner(subsystem string) fyne.CanvasObject
 		root:  wrap,
 		label: lbl,
 	}
-	v.refreshSingleRemoteModeBannerLocked(subsystem)
-	v.remoteUIMu.Unlock()
+	v.refreshSingleRemoteModeBanner(subsystem)
 	return wrap
 }
 
 func (v *SettingsView) refreshRemoteModeBanners() {
-	v.remoteUIMu.Lock()
-	defer v.remoteUIMu.Unlock()
-	if v.remoteClosed.Load() {
+	if v.closed.Load() {
 		return
 	}
 	for sub := range v.remoteModeBanners {
-		v.refreshSingleRemoteModeBannerLocked(sub)
+		v.refreshSingleRemoteModeBanner(sub)
 	}
 }
 
@@ -239,7 +235,7 @@ func remoteTTSShortNames(families []string) []string {
 	return out
 }
 
-func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
+func (v *SettingsView) refreshSingleRemoteModeBanner(subsystem string) {
 	b, ok := v.remoteModeBanners[subsystem]
 	if !ok || b == nil {
 		return
@@ -327,7 +323,7 @@ func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
 		} else {
 			bannerText = fmt.Sprintf("%s | Model: %s", statusMsg, model)
 		}
-		if v.translationRemoteBadgeBg != nil && v.translationRemoteBadgeLbl != nil {
+		if v.translationRemotePill != nil || (v.translationRemoteBadgeBg != nil && v.translationRemoteBadgeLbl != nil) {
 			var remSt translate.ProviderStatus
 			if v.session != nil && v.session.Translator() != nil {
 				remSt = v.session.Translator().ProviderStatus(translate.ProviderRemote)
@@ -357,14 +353,19 @@ func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
 				badgeText = "Connecting..."
 				tone = badgeSky
 			}
-			fill, border, fg := badgeToneColors(tone)
-			if v.translationRemoteBadgeLbl.Text != badgeText || v.translationRemoteBadgeBg.FillColor != fill {
-				v.translationRemoteBadgeBg.FillColor = fill
-				v.translationRemoteBadgeBg.StrokeColor = border
-				v.translationRemoteBadgeLbl.Text = badgeText
-				v.translationRemoteBadgeLbl.Color = fg
-				v.translationRemoteBadgeBg.Refresh()
-				v.translationRemoteBadgeLbl.Refresh()
+			if v.translationRemotePill != nil {
+				v.translationRemotePill.SetText(badgeText)
+				v.translationRemotePill.SetTone(tone)
+			} else {
+				fill, border, fg := badgeToneColors(tone)
+				if v.translationRemoteBadgeLbl.Text != badgeText || v.translationRemoteBadgeBg.FillColor != fill {
+					v.translationRemoteBadgeBg.FillColor = fill
+					v.translationRemoteBadgeBg.StrokeColor = border
+					v.translationRemoteBadgeLbl.Text = badgeText
+					v.translationRemoteBadgeLbl.Color = fg
+					v.translationRemoteBadgeBg.Refresh()
+					v.translationRemoteBadgeLbl.Refresh()
+				}
 			}
 		}
 	default:
@@ -502,7 +503,24 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 	v.remoteServerStatusLbl.Wrapping = fyne.TextWrapWord
 	v.remoteIdleInfoLbl = widget.NewLabel("Automatic model updates run only after 1 hour with 0 connected clients.")
 	v.remoteIdleInfoLbl.Wrapping = fyne.TextWrapWord
+	v.remoteModelsEmptyLbl = widget.NewLabel("")
+	v.remoteModelsEmptyLbl.Wrapping = fyne.TextWrapWord
+	v.remoteModelsEmptyLbl.Hide()
 	v.remoteModelsListBox = container.NewVBox()
+	remoteModelRows := make(map[string]*remoteModelRowWidgets)
+	v.remoteModelsKeyed = NewKeyedContainer[string, remote.ModelState](
+		v.remoteModelsListBox,
+		func(key string, m remote.ModelState) fyne.CanvasObject {
+			rw := newRemoteModelRowWidgets(m)
+			remoteModelRows[key] = rw
+			return rw.root
+		},
+		func(_ fyne.CanvasObject, key string, m remote.ModelState) {
+			if rw := remoteModelRows[key]; rw != nil {
+				rw.update(m)
+			}
+		},
+	)
 
 	v.remoteSyncModelsBtn = widget.NewButtonWithIcon("Sync Models Now", theme.DownloadIcon(), func() {
 		v.triggerRemoteEnsureModels()
@@ -523,24 +541,17 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 			container.NewThemeOverride(v.remoteIdleInfoLbl, sharedMutedTextTheme),
 			container.NewHBox(v.remoteSyncModelsBtn, v.remoteCheckUpdatesBtn, v.remoteApplyUpdatesBtn),
 			widget.NewSeparator(),
+			container.NewThemeOverride(v.remoteModelsEmptyLbl, sharedMutedTextTheme),
 			v.remoteModelsListBox,
 		),
 	)
 
 	if v.session != nil && v.remoteStatusUnsub == nil {
-		v.remoteStatusUnsub = v.session.AddOnRemoteStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
-			if v.remoteClosed.Load() {
+		v.remoteStatusUnsub = v.session.AddOnRemoteStatus(func(bool, remote.InfoResponse, string) {
+			if v.closed.Load() {
 				return
 			}
-			fyne.Do(func() {
-				uiRenderMu.Lock()
-				defer uiRenderMu.Unlock()
-				if v.remoteClosed.Load() {
-					return
-				}
-				v.refreshRemoteStatusUI()
-				v.refreshRemoteModeBanners()
-			})
+			v.ensureBus().Emit(settingsRemoteStatusEvent{target: v})
 		})
 	}
 	v.refreshRemoteStatusUI()
@@ -760,7 +771,11 @@ func (v *SettingsView) presentDiscoveredWorkers(beacons []remote.DiscoveryBeacon
 		return
 	}
 
-	currentEndpoint := firstNonEmpty(v.remoteEndpointEntry.Text, v.readConfig().Remote.EndpointURL)
+	entryEndpoint := ""
+	if v.remoteEndpointEntry != nil {
+		entryEndpoint = v.remoteEndpointEntry.Text
+	}
+	currentEndpoint := firstNonEmpty(entryEndpoint, v.readConfig().Remote.EndpointURL)
 	curNorm := normalizedRemoteEndpoint(currentEndpoint)
 
 	labels := make([]string, len(beacons))
@@ -794,18 +809,21 @@ func (v *SettingsView) presentDiscoveredWorkers(beacons []remote.DiscoveryBeacon
 
 func (v *SettingsView) scanLANRemoteWorkers() {
 	v.setStatus("Scanning LAN for TownCrier remote workers...")
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	v.ensureTasks().RunLatest("scan_lan_remote", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
 		defer cancel()
 		beacons, err := remote.DiscoverServers(ctx, remote.DefaultDiscoveryPort, 1800*time.Millisecond)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err != nil {
 				v.setStatus("LAN discovery error: " + err.Error())
 				return
 			}
 			v.presentDiscoveredWorkers(beacons)
-		})
-	}()
+		}}
+	})
 }
 
 func (v *SettingsView) testRemoteConnection() {
@@ -816,30 +834,35 @@ func (v *SettingsView) testRemoteConnection() {
 		return
 	}
 	v.setStatus("Probing remote worker " + endpoint + "...")
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	sess := v.session
+	v.ensureTasks().RunLatest("test_remote_conn", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 		defer cancel()
 		info, rtt, err := remote.TestConnection(ctx, endpoint, token)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err != nil {
 				v.setStatus("Warning: Remote connection failed: " + err.Error())
 				setStatusIndicator(v.remoteServerStatusDot, v.remoteServerStatusLbl, resStatusDotRed, "Offline / Error: "+err.Error())
 				return
 			}
 			v.setStatus(fmt.Sprintf("Connected to %s (%s, %s)", endpoint, info.State, rtt.Round(time.Millisecond)))
-			if v.session != nil {
-				if cli := v.session.RemoteClient(); cli != nil {
+			if sess != nil {
+				if cli := sess.RemoteClient(); cli != nil {
 					cli.UpdateInfoFromResponse(*info)
-					go func() {
-						eCtx, eCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					v.ensureTasks().RunLatest("ensure_remote_models_after_probe", func(eParent context.Context) UIEvent {
+						eCtx, eCancel := context.WithTimeout(eParent, 10*time.Second)
 						defer eCancel()
-						_, _ = v.session.EnsureRemoteModels(eCtx)
-					}()
+						_, _ = sess.EnsureRemoteModels(eCtx)
+						return nil
+					})
 				}
 			}
 			v.refreshRemoteStatusUI()
-		})
-	}()
+		}}
+	})
 }
 
 func (v *SettingsView) triggerRemoteEnsureModels() {
@@ -847,20 +870,24 @@ func (v *SettingsView) triggerRemoteEnsureModels() {
 		v.setStatus("Enable and configure a remote server URL first.")
 		return
 	}
+	sess := v.session
 	v.setStatus("Syncing required models & custom blends to remote worker...")
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	v.ensureTasks().RunLatest("ensure_remote_models", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 		defer cancel()
-		_, err := v.session.EnsureRemoteModels(ctx)
-		fyne.Do(func() {
+		_, err := sess.EnsureRemoteModels(ctx)
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err != nil {
 				v.setStatus("Model sync failed: " + err.Error())
 			} else {
 				v.setStatus("Requested models synced to remote worker.")
 			}
 			v.refreshRemoteStatusUI()
-		})
-	}()
+		}}
+	})
 }
 
 func (v *SettingsView) triggerRemoteCheckUpdates() {
@@ -868,12 +895,16 @@ func (v *SettingsView) triggerRemoteCheckUpdates() {
 		v.setStatus("Enable and configure a remote server URL first.")
 		return
 	}
+	cli := v.session.RemoteClient()
 	v.setStatus("Checking remote worker for upstream model updates...")
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	v.ensureTasks().RunLatest("check_remote_updates", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 		defer cancel()
-		info, err := v.session.RemoteClient().CheckUpdates(ctx)
-		fyne.Do(func() {
+		info, err := cli.CheckUpdates(ctx)
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err != nil {
 				v.setStatus("Update check failed: " + err.Error())
 				return
@@ -884,28 +915,32 @@ func (v *SettingsView) triggerRemoteCheckUpdates() {
 				v.setStatus("All remote worker models are up to date.")
 			}
 			v.refreshRemoteStatusUI()
-		})
-	}()
+		}}
+	})
 }
 
 func (v *SettingsView) triggerRemoteApplyUpdates() {
 	if v.session == nil || v.session.RemoteClient() == nil {
 		return
 	}
+	cli := v.session.RemoteClient()
 	v.setStatus("Applying model updates on remote worker...")
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	v.ensureTasks().RunLatest("apply_remote_updates", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
 		defer cancel()
-		_, err := v.session.RemoteClient().ApplyUpdates(ctx)
-		fyne.Do(func() {
+		_, err := cli.ApplyUpdates(ctx)
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err != nil {
 				v.setStatus("Remote update failed: " + err.Error())
 			} else {
 				v.setStatus("Remote worker models updated and reloaded.")
 			}
 			v.refreshRemoteStatusUI()
-		})
-	}()
+		}}
+	})
 }
 
 func remoteModelsSignature(models map[string]remote.ModelState) string {
@@ -965,10 +1000,25 @@ func (v *SettingsView) refreshRemoteDependentViews() {
 	}
 }
 
+func (v *SettingsView) setRemoteModelsEmptyMessage(msg string) {
+	if v.remoteModelsKeyed != nil {
+		v.remoteModelsKeyed.Reconcile(nil)
+	}
+	if v.remoteModelsEmptyLbl != nil {
+		if msg == "" {
+			v.remoteModelsEmptyLbl.Hide()
+		} else {
+			if v.remoteModelsEmptyLbl.Text != msg {
+				v.remoteModelsEmptyLbl.SetText(msg)
+			}
+			v.remoteModelsEmptyLbl.Show()
+		}
+	}
+}
+
 func (v *SettingsView) refreshRemoteStatusUI() {
-	v.remoteUIMu.Lock()
-	if v.remoteClosed.Load() || v.remoteServerStatusLbl == nil || v.remoteModelsListBox == nil {
-		v.remoteUIMu.Unlock()
+	if v.closed.Load() || v.remoteServerStatusLbl == nil || v.remoteModelsListBox == nil {
+		v.refreshRemoteDependentViews()
 		return
 	}
 	var rc config.RemoteConfig
@@ -1008,12 +1058,8 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 		const disabledSig = "state:disabled"
 		if v.remoteModelsSig != disabledSig {
 			v.remoteModelsSig = disabledSig
-			v.remoteModelsListBox.Objects = []fyne.CanvasObject{
-				container.NewThemeOverride(widget.NewLabel("Enable Remote Processing above to inspect remote models."), sharedMutedTextTheme),
-			}
-			v.remoteModelsListBox.Refresh()
+			v.setRemoteModelsEmptyMessage("Enable Remote Processing above to inspect remote models.")
 		}
-		v.remoteUIMu.Unlock()
 		v.refreshRemoteDependentViews()
 		return
 	}
@@ -1042,10 +1088,8 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 		const connectingSig = "state:connecting"
 		if v.remoteModelsSig != connectingSig {
 			v.remoteModelsSig = connectingSig
-			v.remoteModelsListBox.Objects = nil
-			v.remoteModelsListBox.Refresh()
+			v.setRemoteModelsEmptyMessage("")
 		}
-		v.remoteUIMu.Unlock()
 		v.refreshRemoteDependentViews()
 		return
 	}
@@ -1087,12 +1131,8 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 		const offlineSig = "state:offline"
 		if v.remoteModelsSig != offlineSig {
 			v.remoteModelsSig = offlineSig
-			v.remoteModelsListBox.Objects = []fyne.CanvasObject{
-				container.NewThemeOverride(widget.NewLabel("Waiting for remote worker to come online..."), sharedMutedTextTheme),
-			}
-			v.remoteModelsListBox.Refresh()
+			v.setRemoteModelsEmptyMessage("Waiting for remote worker to come online...")
 		}
-		v.remoteUIMu.Unlock()
 		v.refreshRemoteDependentViews()
 		return
 	}
@@ -1194,65 +1234,96 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 		}
 		sort.Strings(keys)
 
-		v.remoteModelsListBox.Objects = nil
 		if len(keys) == 0 {
-			v.remoteModelsListBox.Add(container.NewThemeOverride(
-				widget.NewLabel("No models reported yet — click Sync Models Now to install required models."),
-				sharedMutedTextTheme,
-			))
+			v.setRemoteModelsEmptyMessage("No models reported yet — click Sync Models Now to install required models.")
 		} else {
+			if v.remoteModelsEmptyLbl != nil {
+				v.remoteModelsEmptyLbl.Hide()
+			}
+			items := make([]KeyedItem[string, remote.ModelState], 0, len(keys))
 			for _, k := range keys {
-				m := info.Models[k]
-				v.remoteModelsListBox.Add(renderRemoteModelRow(m))
+				items = append(items, KeyedItem[string, remote.ModelState]{Key: k, Data: info.Models[k]})
+			}
+			if v.remoteModelsKeyed != nil {
+				v.remoteModelsKeyed.Reconcile(items)
 			}
 		}
-		v.remoteModelsListBox.Refresh()
 	}
-	v.remoteUIMu.Unlock()
 	v.refreshRemoteDependentViews()
 }
 
-func renderRemoteModelRow(m remote.ModelState) fyne.CanvasObject {
-	name := firstNonEmpty(m.DisplayName, m.ID)
-	kindTag := strings.ToUpper(m.Kind)
-	titleLbl := widget.NewLabelWithStyle(fmt.Sprintf("[%s] %s", kindTag, name), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	titleLbl.Truncation = fyne.TextTruncateEllipsis
+type remoteModelRowWidgets struct {
+	root      fyne.CanvasObject
+	titleLbl  *widget.Label
+	statusLbl *widget.Label
+	bar       *widget.ProgressBar
+}
 
-	statusText := m.Status
+func formatRemoteModelTitle(m remote.ModelState) string {
+	return fmt.Sprintf("[%s] %s", strings.ToUpper(m.Kind), firstNonEmpty(m.DisplayName, m.ID))
+}
+
+func formatRemoteModelStatusText(m remote.ModelState) string {
 	switch m.Status {
 	case remote.ModelStatusReady:
+		statusText := "Ready"
 		if m.Provider != "" {
 			statusText = "Ready (" + m.Provider + ")"
-		} else {
-			statusText = "Ready"
 		}
 		if m.UpdateAvailable {
 			statusText += " • Update Available"
 		}
+		return statusText
 	case remote.ModelStatusNotInstalled:
-		statusText = "Available on demand"
+		return "Available on demand"
 	case remote.ModelStatusDownloading:
-		statusText = fmt.Sprintf("Downloading (%d%%)", m.ProgressPct)
+		return fmt.Sprintf("Downloading (%d%%)", m.ProgressPct)
 	case remote.ModelStatusUpdating:
-		statusText = fmt.Sprintf("Updating (%d%%)", m.ProgressPct)
+		return fmt.Sprintf("Updating (%d%%)", m.ProgressPct)
 	case remote.ModelStatusLoading:
-		statusText = "Loading into memory..."
+		return "Loading into memory..."
 	case remote.ModelStatusQueued:
-		statusText = "Queued for install..."
+		return "Queued for install..."
 	case remote.ModelStatusError:
-		statusText = "Error: " + firstNonEmpty(m.Error, "failed")
+		return "Error: " + firstNonEmpty(m.Error, "failed")
+	default:
+		return m.Status
 	}
-	statusLbl := widget.NewLabel(statusText)
-	row := container.NewBorder(nil, nil, newOriginIcon(originRemote, 15), statusLbl, titleLbl)
+}
 
-	if m.Status == remote.ModelStatusDownloading || m.Status == remote.ModelStatusUpdating {
-		bar := widget.NewProgressBar()
-		bar.Min = 0
-		bar.Max = 100
-		bar.SetValue(float64(m.ProgressPct))
-		return container.NewVBox(row, bar)
+func newRemoteModelRowWidgets(m remote.ModelState) *remoteModelRowWidgets {
+	titleLbl := widget.NewLabelWithStyle(formatRemoteModelTitle(m), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	titleLbl.Truncation = fyne.TextTruncateEllipsis
+	statusLbl := widget.NewLabel(formatRemoteModelStatusText(m))
+	row := container.NewBorder(nil, nil, newOriginIcon(originRemote, 15), statusLbl, titleLbl)
+	bar := widget.NewProgressBar()
+	bar.Min = 0
+	bar.Max = 100
+	rw := &remoteModelRowWidgets{
+		titleLbl:  titleLbl,
+		statusLbl: statusLbl,
+		bar:       bar,
+		root:      container.NewVBox(row, bar),
 	}
-	return row
+	rw.update(m)
+	return rw
+}
+
+func (rw *remoteModelRowWidgets) update(m remote.ModelState) {
+	title := formatRemoteModelTitle(m)
+	if rw.titleLbl.Text != title {
+		rw.titleLbl.SetText(title)
+	}
+	status := formatRemoteModelStatusText(m)
+	if rw.statusLbl.Text != status {
+		rw.statusLbl.SetText(status)
+	}
+	if m.Status == remote.ModelStatusDownloading || m.Status == remote.ModelStatusUpdating {
+		rw.bar.SetValue(float64(m.ProgressPct))
+		rw.bar.Show()
+	} else {
+		rw.bar.Hide()
+	}
 }
 
 func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()) {
@@ -1267,12 +1338,9 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 	}
 	tts.SetCustomVoiceBlends(cfg.TTS.CustomBlends)
 
-	v.mu.Lock()
-	v.reloadSeq++
-	mySeq := v.reloadSeq
+	mySeq := v.reloadSeq.Add(1)
 	oldEng := v.engine
 	v.engine = nil
-	v.mu.Unlock()
 
 	v.session.SetEngine(nil)
 	if oldEng != nil {
@@ -1289,9 +1357,13 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 		maxClause = tts.DefaultMaxClauseWords
 	}
 	idleMin := cfg.TTS.IdleUnloadMinutes
+	fallbackToLocal := cfg.Remote.FallbackToLocal
+	preset := cfg.TTS.Preset
+	useGPU := cfg.TTS.UseGPU
+	sess := v.session
 
 	v.remoteReloadWG.Go(func() {
-		if v.remoteClosed.Load() {
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
 			return
 		}
 		remTTS, err := tts.NewRemoteEngine(cli, remoteModels)
@@ -1302,7 +1374,7 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 
 		failover, err := tts.NewFailoverEngine(tts.FailoverConfig{
 			Remote:          remTTS,
-			FallbackToLocal: cfg.Remote.FallbackToLocal,
+			FallbackToLocal: fallbackToLocal,
 			LocalReadyCheck: func() bool {
 				return tts.IsAnyModelFamilyInstalled(modelDir)
 			},
@@ -1333,39 +1405,30 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 			return
 		}
 
-		if v.remoteClosed.Load() {
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
 			_ = failover.Close()
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_, _ = v.session.EnsureRemoteModels(ctx)
+		_, _ = sess.EnsureRemoteModels(ctx)
 		cancel()
 
-		if v.remoteClosed.Load() {
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
 			_ = failover.Close()
 			return
 		}
-		fyne.Do(func() {
-			uiRenderMu.Lock()
-			defer uiRenderMu.Unlock()
-			if v.remoteClosed.Load() {
-				_ = failover.Close()
-				return
-			}
-			v.mu.Lock()
-			if v.reloadSeq != mySeq {
-				v.mu.Unlock()
+		v.ensureBus().Post(func() {
+			if v.closed.Load() || v.reloadSeq.Load() != mySeq {
 				_ = failover.Close()
 				return
 			}
 			v.engine = failover
 			v.prevModels = append([]string(nil), remoteModels...)
-			v.prevPreset = cfg.TTS.Preset
-			v.prevUseGPU = cfg.TTS.UseGPU
+			v.prevPreset = preset
+			v.prevUseGPU = useGPU
 			v.prevComputeMode = computeMode
-			v.mu.Unlock()
 
-			v.session.SetEngine(failover)
+			sess.SetEngine(failover)
 			if onDoneUI != nil {
 				onDoneUI()
 			}

@@ -83,11 +83,13 @@ func TestSettingsGlobalVoiceFieldAndRefresh(t *testing.T) {
 	defer func() { _ = session.Close() }()
 
 	view := NewSettingsView(win, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(session)
 	content := view.Build()
 	if content == nil {
 		t.Fatal("expected non-nil content from SettingsView.Build")
 	}
+	view.EnsureTabBuilt(view.ttsTabItem)
 	if view.globalVoiceField == nil {
 		t.Fatal("expected non-nil globalVoiceField")
 	}

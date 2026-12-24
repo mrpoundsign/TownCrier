@@ -1107,6 +1107,8 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 	})
 	mw.settingsTab.SetModelDir(kokoroDir)
 	mw.settingsTab.SetSTTModelDir(sttDir)
+	mw.EnsureSettingsBuilt()
+	mw.settingsTab.EnsureAllTabsBuilt()
 	mw.settingsTab.refreshDeviceList()
 	mw.settingsTab.refreshCaptureDeviceList()
 	if srv := session.WSServer(); srv != nil {

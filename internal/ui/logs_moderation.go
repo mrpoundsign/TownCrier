@@ -25,6 +25,26 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
 )
 
+type heldQueueRowData struct {
+	idx     int
+	ev      twitch.AutoModHoldEvent
+	pending bool
+	scale   float32
+}
+
+type heldQueueRowWidget struct {
+	widget.BaseWidget
+	root    fyne.CanvasObject
+	rowBg   *canvas.Rectangle
+	btns    []*widget.Button
+	pending bool
+	scale   float32
+}
+
+func (w *heldQueueRowWidget) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(w.root)
+}
+
 func (v *LogsView) buildHeldQueueBanner() *fyne.Container {
 	v.heldQueueHeaderLbl = widget.NewLabelWithStyle(
 		"HELD FOR REVIEW (0) — Oldest at Top (FIFO)",
@@ -33,32 +53,61 @@ func (v *LogsView) buildHeldQueueBanner() *fyne.Container {
 	)
 
 	v.heldQueueItemsBox = container.NewVBox()
+	v.heldQueueKeyed = NewKeyedContainer(
+		v.heldQueueItemsBox,
+		func(_ string, d heldQueueRowData) fyne.CanvasObject {
+			return v.buildHeldQueueRowWidget(d)
+		},
+		func(obj fyne.CanvasObject, _ string, d heldQueueRowData) {
+			rw, ok := obj.(*heldQueueRowWidget)
+			if !ok {
+				return
+			}
+			var rowBgColor color.Color = color.NRGBA{R: 0x29, G: 0x17, B: 0x08, A: 0xFF}
+			if d.idx%2 == 1 {
+				rowBgColor = color.NRGBA{R: 0x33, G: 0x1B, B: 0x08, A: 0xFF}
+			}
+			if rw.rowBg.FillColor != rowBgColor {
+				rw.rowBg.FillColor = rowBgColor
+				rw.rowBg.Refresh()
+			}
+			if rw.pending != d.pending {
+				rw.pending = d.pending
+				for _, b := range rw.btns {
+					if b == nil {
+						continue
+					}
+					if d.pending {
+						b.Disable()
+					} else {
+						b.Enable()
+					}
+				}
+			}
+		},
+	)
 
 	v.heldQueueToggleBtn = widget.NewButton("v Collapse", func() {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		v.mu.Lock()
-		v.heldQueueExpanded = !v.heldQueueExpanded
-		expanded := v.heldQueueExpanded
-		v.mu.Unlock()
-
-		if expanded {
-			v.heldQueueToggleBtn.SetText("v Collapse")
-			if v.heldQueueItemsBox != nil {
-				v.heldQueueItemsBox.Show()
+		v.bus.RunUI(func() {
+			v.heldQueueExpanded = !v.heldQueueExpanded
+			if v.heldQueueExpanded {
+				v.heldQueueToggleBtn.SetText("v Collapse")
+				if v.heldQueueItemsBox != nil {
+					v.heldQueueItemsBox.Show()
+				}
+			} else {
+				v.heldQueueToggleBtn.SetText("> Expand")
+				if v.heldQueueItemsBox != nil {
+					v.heldQueueItemsBox.Hide()
+				}
 			}
-		} else {
-			v.heldQueueToggleBtn.SetText("> Expand")
-			if v.heldQueueItemsBox != nil {
-				v.heldQueueItemsBox.Hide()
+			if v.heldQueueContainer != nil {
+				v.heldQueueContainer.Refresh()
 			}
-		}
-		if v.heldQueueContainer != nil {
-			v.heldQueueContainer.Refresh()
-		}
-		if v.chatPanelThemeOverride != nil {
-			v.chatPanelThemeOverride.Refresh()
-		}
+			if v.chatPanelThemeOverride != nil {
+				v.chatPanelThemeOverride.Refresh()
+			}
+		})
 	})
 
 	headerBg := canvas.NewRectangle(color.NRGBA{R: 0x3B, G: 0x1D, B: 0x06, A: 0xFF})
@@ -95,38 +144,35 @@ func (v *LogsView) buildHeldQueueBanner() *fyne.Container {
 }
 
 func (v *LogsView) renderHeldQueue() {
-	uiRenderMu.Lock()
-	defer func() {
-		v.mu.Lock()
-		v.mu.Unlock() //nolint:staticcheck // establishes happens-before edge after Fyne cache updates
-		uiRenderMu.Unlock()
-	}()
-	v.renderHeldQueueLocked()
+	if v == nil {
+		return
+	}
+	v.bus.RunUI(func() {
+		v.renderHeldQueueUI()
+	})
 }
 
 func (v *LogsView) setHeldMessagePending(msgID string, pending bool) {
 	if v == nil || msgID == "" {
 		return
 	}
-	v.mu.Lock()
-	if pending {
-		if v.heldPending == nil {
-			v.heldPending = make(map[string]struct{})
+	v.bus.RunUI(func() {
+		if pending {
+			if v.heldPending == nil {
+				v.heldPending = make(map[string]struct{})
+			}
+			v.heldPending[msgID] = struct{}{}
+		} else {
+			delete(v.heldPending, msgID)
 		}
-		v.heldPending[msgID] = struct{}{}
-	} else {
-		delete(v.heldPending, msgID)
-	}
-	v.mu.Unlock()
+	})
 }
 
 func (v *LogsView) isHeldMessagePending(msgID string) bool {
 	if v == nil || msgID == "" {
 		return false
 	}
-	v.mu.Lock()
 	_, ok := v.heldPending[msgID]
-	v.mu.Unlock()
 	return ok
 }
 
@@ -157,13 +203,8 @@ func heldQueueSignature(held []twitch.AutoModHoldEvent, scale float32, isPending
 	return b.String()
 }
 
-func (v *LogsView) renderHeldQueueLocked() {
-	v.mu.Lock()
-	closed := v.closed
-	expanded := v.heldQueueExpanded
-	prevSig := v.heldQueueSig
-	v.mu.Unlock()
-	if closed || v.heldQueueContainer == nil || v.heldQueueItemsBox == nil || v.heldQueueHeaderLbl == nil {
+func (v *LogsView) renderHeldQueueUI() {
+	if v.closed || v.heldQueueContainer == nil || v.heldQueueItemsBox == nil || v.heldQueueHeaderLbl == nil {
 		return
 	}
 
@@ -172,18 +213,20 @@ func (v *LogsView) renderHeldQueueLocked() {
 		held = v.session.HeldMessages()
 	}
 
-	sig := heldQueueSignature(held, v.chatScaleFactor(), v.isHeldMessagePending)
+	scale := v.chatScaleFactor()
+	sig := heldQueueSignature(held, scale, v.isHeldMessagePending)
 	wantVisible := len(held) > 0
-	if sig == prevSig && v.heldQueueContainer.Visible() == wantVisible && (!wantVisible || v.heldQueueItemsBox.Visible() == expanded) {
+	if sig == v.heldQueueSig && v.heldQueueContainer.Visible() == wantVisible && (!wantVisible || v.heldQueueItemsBox.Visible() == v.heldQueueExpanded) {
 		return
 	}
-
-	v.mu.Lock()
 	v.heldQueueSig = sig
-	v.mu.Unlock()
 
 	if !wantVisible {
-		v.heldQueueItemsBox.Objects = nil
+		if v.heldQueueKeyed != nil {
+			v.heldQueueKeyed.Reconcile(nil)
+		} else {
+			v.heldQueueItemsBox.Objects = nil
+		}
 		v.heldQueueContainer.Hide()
 		v.heldQueueContainer.Refresh()
 		if v.chatPanelThemeOverride != nil {
@@ -193,13 +236,24 @@ func (v *LogsView) renderHeldQueueLocked() {
 	}
 
 	v.heldQueueHeaderLbl.SetText(fmt.Sprintf("HELD FOR REVIEW (%d) — Oldest at Top (FIFO)", len(held)))
-	v.heldQueueItemsBox.Objects = nil
 
+	rows := make([]KeyedItem[string, heldQueueRowData], len(held))
 	for i, ev := range held {
-		v.heldQueueItemsBox.Add(v.buildHeldQueueRow(i, ev))
+		rows[i] = KeyedItem[string, heldQueueRowData]{
+			Key: ev.MessageID,
+			Data: heldQueueRowData{
+				idx:     i,
+				ev:      ev,
+				pending: v.isHeldMessagePending(ev.MessageID),
+				scale:   scale,
+			},
+		}
+	}
+	if v.heldQueueKeyed != nil {
+		v.heldQueueKeyed.Reconcile(rows)
 	}
 
-	if expanded {
+	if v.heldQueueExpanded {
 		v.heldQueueItemsBox.Show()
 	} else {
 		v.heldQueueItemsBox.Hide()
@@ -212,8 +266,9 @@ func (v *LogsView) renderHeldQueueLocked() {
 	}
 }
 
-func (v *LogsView) buildHeldQueueRow(idx int, ev twitch.AutoModHoldEvent) fyne.CanvasObject {
-	s := v.chatScaleFactor()
+func (v *LogsView) buildHeldQueueRowWidget(d heldQueueRowData) *heldQueueRowWidget {
+	ev := d.ev
+	s := d.scale
 	icS := chatIconScale(s)
 	iconSz := fyne.NewSize(18*icS, 18*icS)
 
@@ -246,10 +301,10 @@ func (v *LogsView) buildHeldQueueRow(idx int, ev twitch.AutoModHoldEvent) fyne.C
 	msgLine := strings.ReplaceAll(strings.TrimSpace(ev.Text), "\n", " ")
 	msgLbl := v.newWrappedCellLabel(msgLine, "Held Text: "+msgLine, fyne.TextStyle{})
 
-	actionsBox := v.heldQueueActionButtons(ev)
+	actionsBox, btns := v.heldQueueActionButtons(ev, d.pending)
 
 	var rowBgColor color.Color = color.NRGBA{R: 0x29, G: 0x17, B: 0x08, A: 0xFF}
-	if idx%2 == 1 {
+	if d.idx%2 == 1 {
 		rowBgColor = color.NRGBA{R: 0x33, G: 0x1B, B: 0x08, A: 0xFF}
 	}
 	rowBg := canvas.NewRectangle(rowBgColor)
@@ -258,15 +313,24 @@ func (v *LogsView) buildHeldQueueRow(idx int, ev twitch.AutoModHoldEvent) fyne.C
 
 	headerLine := container.NewBorder(nil, nil, metaIcons, actionsBox, userLbl)
 	rowContent := container.NewVBox(headerLine, msgLbl)
-	return container.NewStack(
+	root := container.NewStack(
 		rowBg,
 		container.NewBorder(nil, divider, nil, nil, container.NewPadded(rowContent)),
 	)
+	rw := &heldQueueRowWidget{
+		root:    root,
+		rowBg:   rowBg,
+		btns:    btns,
+		pending: d.pending,
+		scale:   s,
+	}
+	rw.ExtendBaseWidget(rw)
+	return rw
 }
 
 // heldQueueActionButtons builds the 4 action buttons for a Held-for-Review queue item:
 // [0] Allow | [1] Deny | [2] Deny & Timeout | [3] Deny & Ban
-func (v *LogsView) heldQueueActionButtons(ev twitch.AutoModHoldEvent) *fyne.Container {
+func (v *LogsView) heldQueueActionButtons(ev twitch.AutoModHoldEvent, pending bool) (*fyne.Container, []*widget.Button) {
 	evCopy := ev
 	var allowBtn, denyBtn, toBtn, banBtn *widget.Button
 	allBtns := func() []*widget.Button {
@@ -293,102 +357,134 @@ func (v *LogsView) heldQueueActionButtons(ev twitch.AutoModHoldEvent) *fyne.Cont
 	})
 	banBtn.Importance = widget.DangerImportance
 
-	if v.isHeldMessagePending(evCopy.MessageID) {
-		for _, b := range allBtns() {
+	btns := allBtns()
+	if pending {
+		for _, b := range btns {
 			if b != nil {
 				b.Disable()
 			}
 		}
 	}
 
-	return container.NewCenter(container.NewHBox(allowBtn, denyBtn, toBtn, banBtn))
+	return container.NewCenter(container.NewHBox(allowBtn, denyBtn, toBtn, banBtn)), btns
+}
+
+func (v *LogsView) handleModActionDoneUI(e logsModActionDoneEvent) {
+	if v.isClosed() {
+		return
+	}
+	if e.msgID != "" {
+		delete(v.heldPending, e.msgID)
+	}
+	for _, b := range e.reenableBtns {
+		if b != nil {
+			b.Enable()
+		}
+	}
+	if e.statusMsg != "" && v.onStatus != nil {
+		v.onStatus(e.statusMsg)
+	}
+	if e.hideToast {
+		v.hideErrorToastUI()
+	}
+	if e.refreshHeld {
+		v.renderHeldQueueUI()
+	}
+	if e.refreshQuery {
+		v.refreshQueryUI()
+	}
+	if e.toastTitle != "" && e.toastReason != "" {
+		v.showErrorToastWithTitle(e.toastTitle, e.toastReason)
+	}
 }
 
 func (v *LogsView) resolveHeldMessage(ev twitch.AutoModHoldEvent, action string, btns ...*widget.Button) {
 	if v.session == nil {
 		return
 	}
-	v.setHeldMessagePending(ev.MessageID, true)
-	for _, b := range btns {
-		if b != nil {
-			b.Disable()
+	v.bus.RunUI(func() {
+		if v.heldPending == nil {
+			v.heldPending = make(map[string]struct{})
 		}
-	}
-	uName := ev.UserName
-	if uName == "" {
-		uName = ev.UserLogin
-	}
-	go func() {
-		err := v.session.ResolveHeldMessage(context.Background(), ev.MessageID, action)
-		v.setHeldMessagePending(ev.MessageID, false)
-		if err != nil {
-			if errors.Is(err, twitch.ErrAutoModMessageNotFound) {
-				msg := fmt.Sprintf("Held message from @%s already expired or was resolved on Twitch.", uName)
-				v.setStatus(msg)
-				fyne.Do(func() {
-					if v.isClosed() {
-						return
-					}
-					v.renderHeldQueue()
-					v.RefreshQuery()
-					v.showErrorToastWithTitle("Held message expired", msg)
-				})
-				return
+		v.heldPending[ev.MessageID] = struct{}{}
+		for _, b := range btns {
+			if b != nil {
+				b.Disable()
 			}
-			msg := fmt.Sprintf("AutoMod %s failed for @%s: %v", action, uName, err)
-			v.setStatus("Warning: " + msg)
-			fyne.Do(func() {
-				if v.isClosed() {
-					return
-				}
-				uiRenderMu.Lock()
-				for _, b := range btns {
-					if b != nil {
-						b.Enable()
+		}
+		uName := ev.UserName
+		if uName == "" {
+			uName = ev.UserLogin
+		}
+		sess := v.session
+		btnsCopy := slices.Clone(btns)
+		run := func(ctx context.Context) UIEvent {
+			err := sess.ResolveHeldMessage(ctx, ev.MessageID, action)
+			if err != nil {
+				if errors.Is(err, twitch.ErrAutoModMessageNotFound) {
+					msg := fmt.Sprintf("Held message from @%s already expired or was resolved on Twitch.", uName)
+					return logsModActionDoneEvent{
+						view:         v,
+						msgID:        ev.MessageID,
+						statusMsg:    msg,
+						toastTitle:   "Held message expired",
+						toastReason:  msg,
+						refreshHeld:  true,
+						refreshQuery: true,
 					}
 				}
-				uiRenderMu.Unlock()
-				v.renderHeldQueue()
-				v.showErrorToastWithTitle("AutoMod action failed", msg)
-			})
-			return
+				msg := fmt.Sprintf("AutoMod %s failed for @%s: %v", action, uName, err)
+				return logsModActionDoneEvent{
+					view:         v,
+					msgID:        ev.MessageID,
+					statusMsg:    "Warning: " + msg,
+					toastTitle:   "AutoMod action failed",
+					toastReason:  msg,
+					refreshHeld:  true,
+					reenableBtns: btnsCopy,
+				}
+			}
+			status := fmt.Sprintf("Denied held message from @%s.", uName)
+			if strings.EqualFold(action, "ALLOW") {
+				status = fmt.Sprintf("Approved held message from @%s.", uName)
+			}
+			return logsModActionDoneEvent{
+				view:         v,
+				msgID:        ev.MessageID,
+				statusMsg:    status,
+				hideToast:    true,
+				refreshHeld:  true,
+				refreshQuery: true,
+			}
 		}
-		if strings.EqualFold(action, "ALLOW") {
-			v.setStatus(fmt.Sprintf("Approved held message from @%s.", uName))
+		if v.tasks != nil {
+			v.tasks.Run(run)
 		} else {
-			v.setStatus(fmt.Sprintf("Denied held message from @%s.", uName))
+			v.handleModActionDoneUI(run(context.Background()).(logsModActionDoneEvent))
 		}
-		fyne.Do(func() {
-			if v.isClosed() {
-				return
-			}
-			v.hideErrorToast()
-			v.renderHeldQueue()
-			v.RefreshQuery()
-		})
-	}()
+	})
 }
 
 func (v *LogsView) toggleMuteUserTTS(e eventlog.Entry) {
 	if v.session == nil {
 		return
 	}
-	uName := e.UserName
-	if uName == "" {
-		uName = e.DisplayName
-	}
-	muted, err := v.session.ToggleLocalMuteUserTTS(e.Platform, e.UserID, uName)
-	if err != nil {
-		v.setStatus("Warning: Failed to update local TTS mute: " + err.Error())
-		return
-	}
-	if muted {
-		v.setStatus(fmt.Sprintf("Muted @%s in local TTS only (queued speech purged).", uName))
-	} else {
-		v.setStatus(fmt.Sprintf("Unmuted @%s in local TTS.", uName))
-	}
-	fyne.Do(func() {
-		v.renderEntries()
+	v.bus.RunUI(func() {
+		uName := e.UserName
+		if uName == "" {
+			uName = e.DisplayName
+		}
+		muted, err := v.session.ToggleLocalMuteUserTTS(e.Platform, e.UserID, uName)
+		if err != nil {
+			v.setStatus("Warning: Failed to update local TTS mute: " + err.Error())
+			return
+		}
+		if muted {
+			v.setStatus(fmt.Sprintf("Muted @%s in local TTS only (queued speech purged).", uName))
+		} else {
+			v.setStatus(fmt.Sprintf("Unmuted @%s in local TTS.", uName))
+		}
+		v.renderEntriesUI()
 	})
 }
 
@@ -430,16 +526,25 @@ func (v *LogsView) confirmDeleteMessage(e eventlog.Entry) {
 		if !ok {
 			return
 		}
-		go func() {
-			if err := v.session.ModerateDeleteMessage(context.Background(), e); err != nil {
-				v.setStatus(fmt.Sprintf("Warning: Failed to delete message from @%s: %v", uName, err))
-				return
+		sess := v.session
+		run := func(ctx context.Context) UIEvent {
+			if err := sess.ModerateDeleteMessage(ctx, e); err != nil {
+				return logsModActionDoneEvent{
+					view:      v,
+					statusMsg: fmt.Sprintf("Warning: Failed to delete message from @%s: %v", uName, err),
+				}
 			}
-			v.setStatus(fmt.Sprintf("Deleted message from @%s and purged from TTS.", uName))
-			fyne.Do(func() {
-				v.RefreshQuery()
-			})
-		}()
+			return logsModActionDoneEvent{
+				view:         v,
+				statusMsg:    fmt.Sprintf("Deleted message from @%s and purged from TTS.", uName),
+				refreshQuery: true,
+			}
+		}
+		if v.tasks != nil {
+			v.tasks.Run(run)
+		} else {
+			v.handleModActionDoneUI(run(context.Background()).(logsModActionDoneEvent))
+		}
 	}, v.window)
 	d.Resize(fyne.NewSize(460, 220))
 	d.Show()
@@ -543,25 +648,33 @@ func (v *LogsView) showTimeoutDialog(e eventlog.Entry, heldEv *twitch.AutoModHol
 		}
 		dur := selectedSec
 		reason := strings.TrimSpace(reasonEntry.Text)
-		go func() {
+		sess := v.session
+		run := func(ctx context.Context) UIEvent {
 			if heldEv != nil {
-				_ = v.session.ResolveHeldMessage(context.Background(), heldEv.MessageID, "DENY")
+				_ = sess.ResolveHeldMessage(ctx, heldEv.MessageID, "DENY")
 			}
-			if err := v.session.ModerateTimeoutUser(context.Background(), e, dur, reason); err != nil {
+			if err := sess.ModerateTimeoutUser(ctx, e, dur, reason); err != nil {
 				msg := fmt.Sprintf("Failed to timeout @%s: %v", uName, err)
-				v.setStatus("Warning: " + msg)
-				fyne.Do(func() {
-					v.showErrorToastWithTitle("Timeout failed", msg)
-					v.renderHeldQueue()
-				})
-				return
+				return logsModActionDoneEvent{
+					view:        v,
+					statusMsg:   "Warning: " + msg,
+					toastTitle:  "Timeout failed",
+					toastReason: msg,
+					refreshHeld: true,
+				}
 			}
-			v.setStatus(fmt.Sprintf("Timed out @%s for %ds and purged queued TTS.", uName, dur))
-			fyne.Do(func() {
-				v.renderHeldQueue()
-				v.RefreshQuery()
-			})
-		}()
+			return logsModActionDoneEvent{
+				view:         v,
+				statusMsg:    fmt.Sprintf("Timed out @%s for %ds and purged queued TTS.", uName, dur),
+				refreshHeld:  true,
+				refreshQuery: true,
+			}
+		}
+		if v.tasks != nil {
+			v.tasks.Run(run)
+		} else {
+			v.handleModActionDoneUI(run(context.Background()).(logsModActionDoneEvent))
+		}
 	}, v.window)
 	d.Resize(fyne.NewSize(500, 290))
 	d.Show()
@@ -625,25 +738,33 @@ func (v *LogsView) showBanDialog(e eventlog.Entry, heldEv *twitch.AutoModHoldEve
 			return
 		}
 		reason := strings.TrimSpace(reasonEntry.Text)
-		go func() {
+		sess := v.session
+		run := func(ctx context.Context) UIEvent {
 			if heldEv != nil {
-				_ = v.session.ResolveHeldMessage(context.Background(), heldEv.MessageID, "DENY")
+				_ = sess.ResolveHeldMessage(ctx, heldEv.MessageID, "DENY")
 			}
-			if err := v.session.ModerateBanUser(context.Background(), e, reason); err != nil {
+			if err := sess.ModerateBanUser(ctx, e, reason); err != nil {
 				msg := fmt.Sprintf("Failed to ban @%s: %v", uName, err)
-				v.setStatus("Warning: " + msg)
-				fyne.Do(func() {
-					v.showErrorToastWithTitle("Ban failed", msg)
-					v.renderHeldQueue()
-				})
-				return
+				return logsModActionDoneEvent{
+					view:        v,
+					statusMsg:   "Warning: " + msg,
+					toastTitle:  "Ban failed",
+					toastReason: msg,
+					refreshHeld: true,
+				}
 			}
-			v.setStatus(fmt.Sprintf("Permanently banned @%s and muted in TTS.", uName))
-			fyne.Do(func() {
-				v.renderHeldQueue()
-				v.RefreshQuery()
-			})
-		}()
+			return logsModActionDoneEvent{
+				view:         v,
+				statusMsg:    fmt.Sprintf("Permanently banned @%s and muted in TTS.", uName),
+				refreshHeld:  true,
+				refreshQuery: true,
+			}
+		}
+		if v.tasks != nil {
+			v.tasks.Run(run)
+		} else {
+			v.handleModActionDoneUI(run(context.Background()).(logsModActionDoneEvent))
+		}
 	}, v.window)
 	d.Resize(fyne.NewSize(500, 260))
 	d.Show()
@@ -736,10 +857,7 @@ func (v *LogsView) loadRecentUserEntries(e eventlog.Entry, limit int) []eventlog
 		}
 	}
 
-	v.mu.Lock()
-	memEntries := slices.Clone(v.entries)
-	v.mu.Unlock()
-	for _, item := range memEntries {
+	for _, item := range v.entries {
 		addIfNew(item)
 	}
 	addIfNew(e)
@@ -1002,9 +1120,7 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 
 	// Recent Chat History
 	history := v.loadRecentUserEntries(e, 15)
-	v.mu.Lock()
 	activeID := v.activeSpeakingID
-	v.mu.Unlock()
 
 	historyBox := container.NewVBox()
 	for _, rowEntry := range history {

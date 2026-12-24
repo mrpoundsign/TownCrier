@@ -3,7 +3,6 @@ package ui
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"image"
 	"image/color"
 	"io"
 	"math"
@@ -50,6 +49,11 @@ func DefaultEmoteCache() *EmoteCache {
 	return defaultEmoteCacheInst
 }
 
+type emoteFetchWaiter struct {
+	bus *UIBus
+	fn  func(*EmoteAsset)
+}
+
 // EmoteCache caches downloaded platform emote images (static and animated) in memory and on disk.
 type EmoteCache struct {
 	mu           sync.Mutex
@@ -60,7 +64,7 @@ type EmoteCache struct {
 	accessSeq    uint64
 	animBytes    int64
 	maxAnimBytes int64
-	inFlight     map[string][]func(*EmoteAsset)
+	inFlight     map[string][]emoteFetchWaiter
 	failedAt     map[string]time.Time
 	sem          chan struct{}
 	animator     *emoteAnimator
@@ -80,7 +84,7 @@ func NewEmoteCache(cacheDir string, client *http.Client) *EmoteCache {
 		mem:          make(map[string]*EmoteAsset),
 		lastUsed:     make(map[string]uint64),
 		maxAnimBytes: emoteMaxAnimBytes,
-		inFlight:     make(map[string][]func(*EmoteAsset)),
+		inFlight:     make(map[string][]emoteFetchWaiter),
 		failedAt:     make(map[string]time.Time),
 		sem:          make(chan struct{}, 6),
 		animator:     newEmoteAnimator(),
@@ -210,6 +214,12 @@ func (c *EmoteCache) GetOrFetch(rawURL string, onLoaded func(fyne.Resource)) fyn
 // GetOrFetchAsset returns the cached emote asset (static or animated) immediately if available in memory or on disk.
 // Otherwise it initiates a deduplicated asynchronous HTTP fetch and invokes onLoaded on the Fyne UI thread.
 func (c *EmoteCache) GetOrFetchAsset(rawURL string, onLoaded func(*EmoteAsset)) *EmoteAsset {
+	return c.GetOrFetchAssetWithBus(nil, rawURL, onLoaded)
+}
+
+// GetOrFetchAssetWithBus returns the cached emote asset immediately if available, or fetches
+// asynchronously and delivers onLoaded through bus (or fyne.Do when bus is nil).
+func (c *EmoteCache) GetOrFetchAssetWithBus(bus *UIBus, rawURL string, onLoaded func(*EmoteAsset)) *EmoteAsset {
 	u := chat.NormalizeTwitchEmoteURL(rawURL)
 	if c == nil || u == "" {
 		return nil
@@ -261,13 +271,13 @@ func (c *EmoteCache) GetOrFetchAsset(rawURL string, onLoaded func(*EmoteAsset)) 
 	}
 	if cbs, busy := c.inFlight[stem]; busy {
 		if onLoaded != nil {
-			c.inFlight[stem] = append(cbs, onLoaded)
+			c.inFlight[stem] = append(cbs, emoteFetchWaiter{bus: bus, fn: onLoaded})
 		}
 		c.mu.Unlock()
 		return nil
 	}
 	if onLoaded != nil {
-		c.inFlight[stem] = []func(*EmoteAsset){onLoaded}
+		c.inFlight[stem] = []emoteFetchWaiter{{bus: bus, fn: onLoaded}}
 	} else {
 		c.inFlight[stem] = nil
 	}
@@ -313,13 +323,28 @@ func (c *EmoteCache) fetchAsync(rawURL, stem string) {
 	}
 
 	if len(callbacks) > 0 {
-		fyne.Do(func() {
-			for _, cb := range callbacks {
-				if cb != nil {
-					cb(asset)
+		grouped := make(map[*UIBus][]func(*EmoteAsset))
+		for _, w := range callbacks {
+			if w.fn != nil {
+				grouped[w.bus] = append(grouped[w.bus], w.fn)
+			}
+		}
+		for bus, fns := range grouped {
+			list := fns
+			run := func() {
+				for _, fn := range list {
+					fn(asset)
 				}
 			}
-		})
+			switch {
+			case bus != nil:
+				bus.Post(run)
+			case fyne.CurrentApp() != nil:
+				fyne.Do(run)
+			default:
+				run()
+			}
+		}
 	}
 }
 
@@ -349,11 +374,11 @@ func (c *EmoteCache) downloadEmoteBytes(rawURL string) ([]byte, error) {
 }
 
 // emoteInlineWidget renders a scaled inline emote image (or a compact :name: fallback while loading)
-// with a mouse-over tooltip displaying the emote code.
+// with a mouse-over tooltip displaying the emote code. Owned exclusively by the UI thread via UIBus.
 type emoteInlineWidget struct {
 	widget.BaseWidget
-	mu sync.RWMutex
 
+	bus      *UIBus
 	cache    *EmoteCache
 	name     string
 	imageURL string
@@ -367,7 +392,7 @@ type emoteInlineWidget struct {
 
 var _ desktop.Hoverable = (*emoteInlineWidget)(nil)
 
-func newScaledEmoteInlineWidget(cache *EmoteCache, name, imageURL string, scale float32, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *emoteInlineWidget {
+func newScaledEmoteInlineWidget(cache *EmoteCache, bus *UIBus, name, imageURL string, scale float32, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *emoteInlineWidget {
 	if cache == nil {
 		cache = DefaultEmoteCache()
 	}
@@ -375,6 +400,7 @@ func newScaledEmoteInlineWidget(cache *EmoteCache, name, imageURL string, scale 
 		scale = 1.0
 	}
 	w := &emoteInlineWidget{
+		bus:      bus,
 		cache:    cache,
 		name:     name,
 		imageURL: imageURL,
@@ -383,78 +409,44 @@ func newScaledEmoteInlineWidget(cache *EmoteCache, name, imageURL string, scale 
 	}
 	w.ExtendBaseWidget(w)
 	if imageURL != "" {
-		initialAsset := cache.GetOrFetchAsset(imageURL, func(loaded *EmoteAsset) {
+		w.asset = cache.GetOrFetchAssetWithBus(bus, imageURL, func(loaded *EmoteAsset) {
 			if loaded == nil {
 				return
 			}
-			w.mu.Lock()
 			w.asset = loaded
 			w.frameIdx = 0
-			w.mu.Unlock()
-
 			w.Refresh()
-
-			w.mu.Lock()
 			if w.onScreen && loaded.IsAnimated() && w.cache != nil && w.cache.animator != nil {
-				w.cache.animator.SetVisible(w, loaded, true, w.frameIdx)
+				w.cache.animator.SetVisible(w, loaded, true, w.frameIdx, w.bus)
 			}
-			w.mu.Unlock()
 		})
-		w.mu.Lock()
-		w.asset = initialAsset
-		w.mu.Unlock()
 	}
 	return w
 }
 
 func (w *emoteInlineWidget) hasAsset() bool {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
 	return w.asset != nil && (len(w.asset.Frames) > 0 || w.asset.StaticResource != nil)
 }
 
 func (w *emoteInlineWidget) renderSnapshot() (asset *EmoteAsset, frameIdx int, animEnabled bool) {
-	w.mu.RLock()
-	asset = w.asset
-	frameIdx = w.frameIdx
-	cache := w.cache
-	w.mu.RUnlock()
-	return asset, frameIdx, cache != nil && cache.AnimationEnabled()
+	return w.asset, w.frameIdx, w.cache != nil && w.cache.AnimationEnabled()
 }
 
 // SetOnScreen updates whether this emote widget is currently visible inside an active scroll viewport
 // and registers/unregisters it with the EmoteCache's shared animation coordinator.
 func (w *emoteInlineWidget) SetOnScreen(visible bool) {
-	if w == nil {
-		return
-	}
-	w.mu.Lock()
-	if w.onScreen == visible {
-		w.mu.Unlock()
+	if w == nil || w.onScreen == visible {
 		return
 	}
 	w.onScreen = visible
 	cache := w.cache
 	asset := w.asset
 	animEnabled := cache != nil && cache.AnimationEnabled()
-	var resetFrame *image.RGBA
 	if visible && !animEnabled && w.frameIdx != 0 && asset != nil && len(asset.Frames) > 0 {
-		w.frameIdx = 0
-		resetFrame = asset.Frames[0]
+		w.applyAnimationFrame(0, asset.Frames[0])
 	}
 	if cache != nil && cache.animator != nil && asset.IsAnimated() {
-		cache.animator.SetVisible(w, asset, visible, w.frameIdx)
-	}
-	w.mu.Unlock()
-
-	if resetFrame != nil {
-		go func(f *image.RGBA) {
-			fyne.Do(func() {
-				uiRenderMu.Lock()
-				w.applyAnimationFrame(0, f)
-				uiRenderMu.Unlock()
-			})
-		}(resetFrame)
+		cache.animator.SetVisible(w, asset, visible, w.frameIdx, w.bus)
 	}
 }
 
@@ -519,9 +511,7 @@ func (w *emoteInlineWidget) CreateRenderer() fyne.WidgetRenderer {
 		img:      img,
 		fallback: fallback,
 	}
-	w.mu.Lock()
 	w.renderer = r
-	w.mu.Unlock()
 
 	r.Refresh()
 	return r
@@ -590,11 +580,9 @@ func (r *emoteInlineRenderer) Objects() []fyne.CanvasObject {
 }
 
 func (r *emoteInlineRenderer) Destroy() {
-	r.w.mu.Lock()
 	if r.w.renderer == r {
 		r.w.renderer = nil
 	}
-	r.w.mu.Unlock()
 	r.w.SetOnScreen(false)
 }
 
@@ -756,10 +744,11 @@ func splitWordsForFlow(s string) []inlineToken {
 
 // emoteMessageCell renders a chat message with inline emote images (when EmoteSpans are present)
 // or a fast wrappedCellLabel (when plain text), plus an optional muted secondary note line.
+// Owned exclusively by the UI thread.
 type emoteMessageCell struct {
 	widget.BaseWidget
 
-	mu          sync.Mutex
+	bus         *UIBus
 	onScreen    bool
 	cache       *EmoteCache
 	scale       float32
@@ -781,19 +770,14 @@ func (c *emoteMessageCell) SetTextStyle(style fyne.TextStyle) {
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
 	c.textStyle = style
-	c.mu.Unlock()
 	if c.plainLabel != nil {
 		c.plainLabel.SetTextStyle(style)
 	}
 }
 
 func (c *emoteMessageCell) effectiveTextStyle() fyne.TextStyle {
-	c.mu.Lock()
-	style := c.textStyle
-	c.mu.Unlock()
-	return style
+	return c.textStyle
 }
 
 // SetTextColor overrides the text color used for non-emote text spans in this cell.
@@ -801,25 +785,24 @@ func (c *emoteMessageCell) SetTextColor(col color.Color) {
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
 	c.textColor = col
-	c.mu.Unlock()
 	if c.plainLabel != nil {
 		c.plainLabel.SetTextColor(col)
 	}
 }
 
 func (c *emoteMessageCell) effectiveTextColor() color.Color {
-	c.mu.Lock()
-	col := c.textColor
-	c.mu.Unlock()
-	if col != nil {
-		return col
+	if c.textColor != nil {
+		return c.textColor
 	}
 	return colorChromeWhite
 }
 
 func newScaledEmoteMessageCell(cache *EmoteCache, scale float32, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *emoteMessageCell {
+	return newScaledEmoteMessageCellWithBus(cache, nil, scale, onHover)
+}
+
+func newScaledEmoteMessageCellWithBus(cache *EmoteCache, bus *UIBus, scale float32, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *emoteMessageCell {
 	if cache == nil {
 		cache = DefaultEmoteCache()
 	}
@@ -835,6 +818,7 @@ func newScaledEmoteMessageCell(cache *EmoteCache, scale float32, onHover func(ob
 	sub.Hide()
 
 	c := &emoteMessageCell{
+		bus:        bus,
 		cache:      cache,
 		scale:      scale,
 		onHover:    onHover,
@@ -889,12 +873,8 @@ func (c *emoteMessageCell) SetOnScreen(visible bool) {
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
 	c.onScreen = visible
-	objs := slices.Clone(c.flowBox.Objects)
-	c.mu.Unlock()
-
-	setFlowObjectsOnScreen(objs, visible)
+	setFlowObjectsOnScreen(c.flowBox.Objects, visible)
 }
 
 func (c *emoteMessageCell) buildFlowObjects(tokens []inlineToken, maxW, s float32) ([]fyne.CanvasObject, bool) {
@@ -906,7 +886,7 @@ func (c *emoteMessageCell) buildFlowObjects(tokens []inlineToken, maxW, s float3
 	objs := make([]fyne.CanvasObject, 0, len(tokens))
 	for _, tok := range tokens {
 		if tok.isEmote {
-			ew := newScaledEmoteInlineWidget(c.cache, tok.name, tok.imageURL, s, c.onHover)
+			ew := newScaledEmoteInlineWidget(c.cache, c.bus, tok.name, tok.imageURL, s, c.onHover)
 			if tok.bits > 0 {
 				bitsLbl := canvas.NewText(strconv.Itoa(tok.bits), parseEmoteHexColor(tok.colorHex, colorSkyBlue))
 				bitsLbl.TextSize = bitsSz
@@ -951,17 +931,12 @@ func (c *emoteMessageCell) SetContent(platform, rawText string, emotes []chat.Em
 	c.subLabel.scale = s
 	c.plainLabel.tooltip = tooltip
 
-	c.mu.Lock()
-	prevObjs := slices.Clone(c.flowBox.Objects)
-	c.mu.Unlock()
-	setFlowObjectsOnScreen(prevObjs, false)
+	setFlowObjectsOnScreen(c.flowBox.Objects, false)
 
 	if len(emotes) == 0 {
-		c.mu.Lock()
 		c.tokens = nil
 		c.hasLongWord = false
 		c.flowBox.Objects = nil
-		c.mu.Unlock()
 		c.flowBox.Hide()
 		full := rawText
 		if subText != "" {
@@ -983,14 +958,11 @@ func (c *emoteMessageCell) SetContent(platform, rawText string, emotes []chat.Em
 	initW := c.flowLayout.effectiveWidth(c.Size().Width)
 	objs, hasLong := c.buildFlowObjects(tokens, initW, s)
 
-	c.mu.Lock()
-	onScreen := c.onScreen
 	c.tokens = tokens
 	c.lastFlowW = initW
 	c.hasLongWord = hasLong
 	c.flowBox.Objects = objs
-	c.mu.Unlock()
-	if onScreen {
+	if c.onScreen {
 		setFlowObjectsOnScreen(objs, true)
 	}
 	c.flowBox.Show()
@@ -1010,7 +982,6 @@ func (c *emoteMessageCell) Resize(size fyne.Size) {
 	if size.Width > 40 {
 		c.flowLayout.wrapWidth = size.Width
 		if c.flowBox.Visible() {
-			c.mu.Lock()
 			needRebuild := len(c.tokens) > 0 && math.Abs(float64(size.Width-c.lastFlowW)) > 4
 			if needRebuild && !c.hasLongWord {
 				needRebuild = false
@@ -1021,26 +992,13 @@ func (c *emoteMessageCell) Resize(size fyne.Size) {
 					}
 				}
 			}
-			var tokens []inlineToken
 			if needRebuild {
-				tokens = c.tokens
-			}
-			c.mu.Unlock()
-
-			if needRebuild {
-				c.mu.Lock()
-				prevObjs := slices.Clone(c.flowBox.Objects)
-				c.mu.Unlock()
-				setFlowObjectsOnScreen(prevObjs, false)
-
-				objs, hasLong := c.buildFlowObjects(tokens, size.Width, c.effectiveScale())
-				c.mu.Lock()
-				onScreen := c.onScreen
+				setFlowObjectsOnScreen(c.flowBox.Objects, false)
+				objs, hasLong := c.buildFlowObjects(c.tokens, size.Width, c.effectiveScale())
 				c.lastFlowW = size.Width
 				c.hasLongWord = hasLong
 				c.flowBox.Objects = objs
-				c.mu.Unlock()
-				if onScreen {
+				if c.onScreen {
 					setFlowObjectsOnScreen(objs, true)
 				}
 				c.flowBox.Refresh()

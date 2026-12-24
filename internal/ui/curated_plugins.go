@@ -291,7 +291,7 @@ func curatedActionState(e pluginhost.CuratedRelease, installed []pluginhost.Plug
 	return "Install", "", badgeSlate, true
 }
 
-func buildCuratedIconTile(e pluginhost.CuratedRelease, cache *curatedIconCache, closed *atomic.Bool) fyne.CanvasObject {
+func buildCuratedIconTile(e pluginhost.CuratedRelease, cache *curatedIconCache, bus *UIBus, closed *atomic.Bool) fyne.CanvasObject {
 	bg := canvas.NewRectangle(colorObsidianSlate)
 	bg.CornerRadius = 8
 	bg.StrokeColor = colorSlateBorder
@@ -308,10 +308,10 @@ func buildCuratedIconTile(e pluginhost.CuratedRelease, cache *curatedIconCache, 
 
 	if iconURL := strings.TrimSpace(e.IconURL); iconURL != "" && cache != nil {
 		cache.Fetch(iconURL, func(res curatedIconResult, err error) {
-			if err != nil || closed.Load() {
+			if err != nil || closed.Load() || bus == nil {
 				return
 			}
-			fyne.Do(func() {
+			bus.Post(func() {
 				if closed.Load() {
 					return
 				}
@@ -344,51 +344,24 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 	mgr := v.session.PluginManager()
 	iconCache := v.curatedIconResolver()
 
+	dialogBus := v.ensureBus()
+	dialogTasks := NewTaskRunner(context.Background(), dialogBus)
+
 	var dialogClosed atomic.Bool
-	var fetchMu sync.Mutex
-	var fetchCancel context.CancelFunc
 	var loading atomic.Bool
 
 	statusPillBox := container.NewHBox()
-	listBox := container.NewVBox(NewRowCard(container.NewCenter(widget.NewLabel("Loading catalog…"))))
+	stateBox := container.NewVBox(NewRowCard(container.NewCenter(widget.NewLabel("Loading catalog…"))))
 
-	subtitleLbl := widget.NewLabel("Signed, SHA-256 verified plugins from the TownCrier catalog")
-	subtitleLbl.Wrapping = fyne.TextWrapWord
-	headerLeft := container.NewVBox(
-		container.NewThemeOverride(subtitleLbl, sharedMutedTextTheme),
-		statusPillBox,
+	var (
+		catalogEntries   []pluginhost.CuratedRelease
+		catalogInstalled []pluginhost.PluginStatus
+		catalogCfg       *config.Config
 	)
 
 	var pane dialog.Dialog
 	var refreshBtn *widget.Button
 	var loadCatalog func() <-chan struct{}
-
-	refreshBtn = widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), func() {
-		if loadCatalog != nil && !loading.Load() {
-			loadCatalog()
-		}
-	})
-	refreshBtn.Importance = widget.MediumImportance
-
-	headerBar := container.NewBorder(nil, nil, nil, container.NewCenter(refreshBtn), headerLeft)
-	root := container.NewBorder(
-		newPaddingBox(0, 0, 0, 8, headerBar),
-		nil, nil, nil,
-		newPanelVScroll(listBox),
-	)
-
-	pane = dialog.NewCustom("Browse Plugins", "Close", root, v.window)
-	pane.SetOnClosed(func() {
-		dialogClosed.Store(true)
-		fetchMu.Lock()
-		cancel := fetchCancel
-		fetchMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-	})
-	pane.Resize(fitBotDialogSize(v.window, 660, 480))
-	pane.Show()
 
 	buildCard := func(e pluginhost.CuratedRelease, installed []pluginhost.PluginStatus, cfg *config.Config) fyne.CanvasObject {
 		actionTitle, statusPillText, statusPillTone, highImportance := curatedActionState(e, installed, cfg)
@@ -407,11 +380,14 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 		install := func(manual string) {
 			button.Disable()
 			button.SetText("Installing…")
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			dialogTasks.Run(func(parentCtx context.Context) UIEvent {
+				ctx, cancel := context.WithTimeout(parentCtx, 5*time.Minute)
 				defer cancel()
 				err := mgr.InstallCurated(ctx, e, manual)
-				fyne.Do(func() {
+				return uiPostEvent{fn: func() {
+					if dialogClosed.Load() {
+						return
+					}
 					if err != nil {
 						button.SetText(actionTitle)
 						button.Enable()
@@ -421,15 +397,18 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 					pane.Hide()
 					v.Refresh()
 					v.reportStatus(e.Name + " " + e.Version + " installed")
-				})
-			}()
+				}}
+			})
 		}
 
 		button.OnTapped = func() {
 			button.Disable()
-			go func() {
+			dialogTasks.Run(func(context.Context) UIEvent {
 				manual, err := mgr.ManualCuratedInstall(e.UUID)
-				fyne.Do(func() {
+				return uiPostEvent{fn: func() {
+					if dialogClosed.Load() {
+						return
+					}
 					if err != nil {
 						button.Enable()
 						dialog.ShowError(err, v.window)
@@ -453,8 +432,8 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 					}, v.window)
 					confirm.SetConfirmText("Stop and reinstall")
 					confirm.Show()
-				})
-			}()
+				}}
+			})
 		}
 
 		titleRow := container.NewHBox(
@@ -500,7 +479,7 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 			infoCol.Add(container.NewBorder(nil, nil, nil, footerItems[1], footerItems[0]))
 		}
 
-		iconTile := buildCuratedIconTile(e, iconCache, &dialogClosed)
+		iconTile := buildCuratedIconTile(e, iconCache, dialogBus, &dialogClosed)
 		rowContent := container.NewBorder(
 			nil, nil,
 			newPaddingBox(0, 0, 10, 0, iconTile),
@@ -509,6 +488,55 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 		)
 		return NewRowCard(rowContent)
 	}
+
+	catalogList := NewVirtualList(
+		func() int { return len(catalogEntries) },
+		func() fyne.CanvasObject { return container.NewStack() },
+		func(id int, obj fyne.CanvasObject) {
+			slot, ok := obj.(*fyne.Container)
+			if !ok || id < 0 || id >= len(catalogEntries) {
+				return
+			}
+			slot.Objects = []fyne.CanvasObject{buildCard(catalogEntries[id], catalogInstalled, catalogCfg)}
+			slot.Refresh()
+		},
+	)
+	catalogList.FallbackViewportH = 480
+	catalogList.Overscan = 2
+	catalogList.ItemMetrics = func(_ int, _ float32) (float32, bool) {
+		return 140, false
+	}
+	catalogList.Hide()
+
+	subtitleLbl := widget.NewLabel("Signed, SHA-256 verified plugins from the TownCrier catalog")
+	subtitleLbl.Wrapping = fyne.TextWrapWord
+	headerLeft := container.NewVBox(
+		container.NewThemeOverride(subtitleLbl, sharedMutedTextTheme),
+		statusPillBox,
+	)
+
+	refreshBtn = widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), func() {
+		if loadCatalog != nil && !loading.Load() {
+			loadCatalog()
+		}
+	})
+	refreshBtn.Importance = widget.MediumImportance
+
+	headerBar := container.NewBorder(nil, nil, nil, container.NewCenter(refreshBtn), headerLeft)
+	root := container.NewBorder(
+		newPaddingBox(0, 0, 0, 8, headerBar),
+		nil, nil, nil,
+		container.NewStack(catalogList, newPanelVScroll(stateBox)),
+	)
+
+	pane = dialog.NewCustom("Browse Plugins", "Close", root, v.window)
+	pane.SetOnClosed(func() {
+		dialogClosed.Store(true)
+		dialogTasks.Close()
+		catalogList.DrainPool()
+	})
+	pane.Resize(fitBotDialogSize(v.window, 660, 480))
+	pane.Show()
 
 	loadCatalog = func() <-chan struct{} {
 		done := make(chan struct{})
@@ -519,33 +547,21 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 		refreshBtn.Disable()
 		refreshBtn.SetText("Refreshing…")
 
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			fetchMu.Lock()
+		dialogTasks.RunLatest("catalog_fetch", func(parentCtx context.Context) UIEvent {
 			if dialogClosed.Load() {
-				fetchMu.Unlock()
-				cancel()
 				loading.Store(false)
 				close(done)
-				return
+				return nil
 			}
-			fetchCancel = cancel
-			fetchMu.Unlock()
-
+			ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 			entries, err := fetchCatalog(ctx)
-
-			fetchMu.Lock()
-			if fetchCancel != nil {
-				fetchCancel = nil
-			}
-			fetchMu.Unlock()
 			cancel()
 
 			if err != nil {
 				log.Printf("[BrowsePlugins] catalog load failed: %v", err)
 			}
 
-			fyne.Do(func() {
+			finish := func() {
 				defer close(done)
 				defer func() {
 					if v.onCuratedLoaded != nil {
@@ -560,39 +576,57 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 					refreshBtn.SetText("Refresh")
 					refreshBtn.Enable()
 					statusPillBox.Refresh()
-					listBox.Refresh()
+					stateBox.Refresh()
 					pane.Refresh()
 				}()
 
-				listBox.RemoveAll()
+				stateBox.RemoveAll()
 				statusPillBox.Objects = nil
 				if err != nil {
+					catalogEntries = nil
+					catalogList.RecycleAll()
+					catalogList.Hide()
+					stateBox.Show()
 					statusPillBox.Add(NewBadgePill("Catalog Error", badgeRose))
-					listBox.Add(NewCalloutBanner(err.Error(), badgeRose))
+					stateBox.Add(NewCalloutBanner(err.Error(), badgeRose))
 					return
 				}
 
-				installed := mgr.Plugins()
-				cfg := v.currentConfig()
+				catalogInstalled = mgr.Plugins()
+				catalogCfg = v.currentConfig()
 
-				count := 0
+				filtered := make([]pluginhost.CuratedRelease, 0, len(entries))
 				for _, e := range entries {
 					if !e.IsWASM() && e.Platform != runtime.GOOS+"/"+runtime.GOARCH {
 						continue
 					}
-					count++
-					listBox.Add(buildCard(e, installed, cfg))
+					filtered = append(filtered, e)
 				}
+				catalogEntries = filtered
 
-				statusPillBox.Add(NewBadgePill(fmt.Sprintf("%d Available", count), badgeSky))
+				statusPillBox.Add(NewBadgePill(fmt.Sprintf("%d Available", len(filtered)), badgeSky))
 
-				if count == 0 {
+				if len(filtered) == 0 {
+					catalogList.RecycleAll()
+					catalogList.Hide()
 					emptyLbl := widget.NewLabel("No curated releases are currently published for " + runtime.GOOS + "/" + runtime.GOARCH + ".")
 					emptyLbl.Wrapping = fyne.TextWrapWord
-					listBox.Add(NewRowCard(emptyLbl))
+					stateBox.Add(NewRowCard(emptyLbl))
+					stateBox.Show()
+					return
 				}
-			})
-		}()
+
+				stateBox.Hide()
+				catalogList.Show()
+				catalogList.RefreshData()
+			}
+			if parentCtx.Err() != nil {
+				loading.Store(false)
+				close(done)
+				return nil
+			}
+			return uiPostEvent{fn: finish}
+		})
 		return done
 	}
 

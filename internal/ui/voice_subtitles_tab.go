@@ -289,9 +289,7 @@ func parseSTTThreadsOption(label string) int {
 
 // SetSTTGPUDeviceEnumerator overrides Vulkan GPU enumeration on SettingsView (used in headless unit tests).
 func (v *SettingsView) SetSTTGPUDeviceEnumerator(fn func() ([]stt.GPUDevice, error)) {
-	v.mu.Lock()
 	v.sttGPUEnum = fn
-	v.mu.Unlock()
 }
 
 func formatActiveSTTProviderBadge(prov string) string {
@@ -311,9 +309,7 @@ func (v *SettingsView) refreshSTTComputeDeviceList(forceRefresh bool) {
 	}
 
 	var devs []stt.GPUDevice
-	v.mu.Lock()
 	enumFn := v.sttGPUEnum
-	v.mu.Unlock()
 
 	if forceRefresh && enumFn == nil {
 		devs, _ = stt.RefreshGPUDevices()
@@ -373,9 +369,7 @@ func (v *SettingsView) refreshSTTComputeDeviceList(forceRefresh bool) {
 		selectedLabel = customLbl
 	}
 
-	v.mu.Lock()
 	v.vsComputeDeviceMap = devMap
-	v.mu.Unlock()
 
 	prevInit := v.initializing
 	v.initializing = true
@@ -386,9 +380,7 @@ func (v *SettingsView) refreshSTTComputeDeviceList(forceRefresh bool) {
 }
 
 func (v *SettingsView) effectiveSTTModelDir() string {
-	v.mu.Lock()
 	dir := v.sttModelDir
-	v.mu.Unlock()
 	if strings.TrimSpace(dir) != "" {
 		return dir
 	}
@@ -403,8 +395,11 @@ func (v *SettingsView) effectiveSTTModelDir() string {
 
 // SyncSTTStatus updates the live VAD/Whisper status label on the Voice Subtitles tab.
 func (v *SettingsView) SyncSTTStatus(speaking bool, transcribing bool, errText string) {
-	fyne.Do(func() {
-		if v.vsSTTStatusLabel == nil {
+	if v == nil || v.closed.Load() {
+		return
+	}
+	v.ensureBus().Post(func() {
+		if v.closed.Load() || v.vsSTTStatusLabel == nil {
 			return
 		}
 		if strings.TrimSpace(errText) != "" {
@@ -464,8 +459,11 @@ func (v *SettingsView) SyncSTTStatus(speaking bool, transcribing bool, errText s
 
 // SyncVoiceSubtitlePreview renders the latest stacked multi-language subtitle event in the live preview panel.
 func (v *SettingsView) SyncVoiceSubtitlePreview(ev ws.SubtitleEvent) {
-	fyne.Do(func() {
-		if v.vsLivePreviewLabel == nil {
+	if v == nil || v.closed.Load() {
+		return
+	}
+	v.ensureBus().Post(func() {
+		if v.closed.Load() || v.vsLivePreviewLabel == nil {
 			return
 		}
 		if ev.Kind == "clear" {
@@ -543,8 +541,11 @@ func (v *SettingsView) SyncVoiceSubtitlePreview(ev ws.SubtitleEvent) {
 
 // SyncVoiceTranscript updates the "Last Heard by Whisper" diagnostic label in Voice Detection settings.
 func (v *SettingsView) SyncVoiceTranscript(ev bot.VoiceTranscriptEvent) {
-	fyne.Do(func() {
-		if v.vdLastHeardLabel == nil {
+	if v == nil || v.closed.Load() {
+		return
+	}
+	v.ensureBus().Post(func() {
+		if v.closed.Load() || v.vdLastHeardLabel == nil {
 			return
 		}
 		if strings.TrimSpace(ev.RawText) == "" {
@@ -707,14 +708,18 @@ func (v *SettingsView) refreshVoiceSubtitleModelStatus() {
 		v.vsDownloadModelBtn.Importance = widget.LowImportance
 		v.vsDownloadModelBtn.Disable()
 		if !testing.Testing() {
-			go func(checkDir, checkFam string, checkSpec stt.ModelSpec) {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			checkDir, checkFam, checkSpec := dir, fam, spec
+			v.ensureTasks().RunLatest("stt_model_update_check", func(parentCtx context.Context) UIEvent {
+				ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 				defer cancel()
 				updateAvail, _, _ := stt.CheckSTTModelUpdate(ctx, checkDir, checkFam)
 				if !updateAvail {
-					return
+					return nil
 				}
-				fyne.Do(func() {
+				return uiPostEvent{fn: func() {
+					if v.closed.Load() {
+						return
+					}
 					curCfg := v.currentConfig()
 					if curCfg == nil || config.NormalizeVoiceSubtitleModel(curCfg.VoiceSubtitles.ModelFamily) != checkFam {
 						return
@@ -732,8 +737,8 @@ func (v *SettingsView) refreshVoiceSubtitleModelStatus() {
 					v.vsDownloadModelBtn.Enable()
 					v.vsModelStatusLabel.Refresh()
 					v.vsDownloadModelBtn.Refresh()
-				})
-			}(dir, fam, spec)
+				}}
+			})
 		}
 	case legacyInstalled:
 		v.vsModelStatusLabel.TextStyle = fyne.TextStyle{Bold: true}
@@ -1002,17 +1007,23 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		}
 		targetDir := v.effectiveSTTModelDir()
 
-		dlCtx, cancel := context.WithCancel(context.Background())
+		dlCtx, cancel := context.WithCancel(v.ensureTasks().Context())
 		modal := NewModelDownloadModal(v.window, spec.DisplayName, spec.ApproxSizeMB, cancel)
 
-		go func() {
+		v.ensureTasks().RunLatest("stt_model_download", func(taskCtx context.Context) UIEvent {
+			stopLink := context.AfterFunc(taskCtx, cancel)
+			defer stopLink()
+			defer cancel()
 			err := stt.ForceDownloadModelWithContext(dlCtx, targetDir, spec.ID, func(cur, tot int64) {
 				modal.UpdateProgress(cur, tot)
 			})
 			cancelled := modal.IsCancelling()
 			modal.Dismiss()
 
-			fyne.Do(func() {
+			return uiPostEvent{fn: func() {
+				if v.closed.Load() {
+					return
+				}
 				v.refreshVoiceSubtitleModelStatus()
 				if cancelled {
 					v.setStatus("Model download cancelled.")
@@ -1030,17 +1041,15 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 				}
 				v.SyncSTTStatus(false, false, "")
 				v.setStatus("Downloaded and initialized " + spec.DisplayName + ".")
-			})
-		}()
+			}}
+		})
 	})
 
 	v.vsComputeDeviceSelect = widget.NewSelect([]string{"Auto (Best Vulkan GPU / iGPU)"}, func(selected string) {
 		if v.initializing {
 			return
 		}
-		v.mu.Lock()
 		devVal, ok := v.vsComputeDeviceMap[selected]
-		v.mu.Unlock()
 		if !ok || devVal == "" {
 			devVal = stt.ComputeDeviceAuto
 		}
@@ -1147,34 +1156,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.vdWakeWindowSelect.SetSelected(formatWakeWindowOption(cfg.VoiceDetection.EffectiveWakeWindowSec()))
 	v.initializing = prevInit
 
-	v.vdWakeSoundCheck = widget.NewCheck("Play beep on wake", func(checked bool) {
-		if v.initializing {
-			return
-		}
-		v.updateConfig(func(c *config.Config) {
-			c.VoiceDetection.SetWakeSoundEnabled(checked)
-		})
-		v.refreshAudioSourceStrips()
-		if checked {
-			v.setStatus("Wake-phrase activation beep enabled.")
-		} else {
-			v.setStatus("Wake-phrase activation beep disabled.")
-		}
-	})
-	prevInitSound := v.initializing
-	v.initializing = true
-	v.vdWakeSoundCheck.SetChecked(cfg.VoiceDetection.EffectiveWakeSoundEnabled())
-	v.initializing = prevInitSound
-
-	vdWakeTestBtn := widget.NewButtonWithIcon("Test", theme.MediaPlayIcon(), func() {
-		if v.session == nil {
-			return
-		}
-		go func() {
-			_ = v.session.PlayWakeWordChime()
-		}()
-	})
-	v.vdWakeTestBtn = vdWakeTestBtn
+	v.initWakeBeepControls()
 
 	v.vdResponseVoiceLabel = widget.NewLabel(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed, cfg.VoiceDetection.ResponsePitch))
 	v.vdResponseVoiceLabel.Truncation = fyne.TextTruncateEllipsis
@@ -1998,8 +1980,9 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		v.vsTestSubtitleBtn.Disable()
 		v.vsLivePreviewLabel.SetText("Translating across configured target languages...")
 
-		go func(input string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		input := phrase
+		v.ensureTasks().RunLatest("subtitle_test_preview", func(parentCtx context.Context) UIEvent {
+			ctx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 			defer cancel()
 
 			cur := v.currentConfig().VoiceSubtitles
@@ -2029,7 +2012,10 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 				}
 			}
 
-			fyne.Do(func() {
+			return uiPostEvent{fn: func() {
+				if v.closed.Load() {
+					return
+				}
 				v.vsTestSubtitleBtn.Enable()
 				if len(ev.Lines) > 0 {
 					v.SyncVoiceSubtitlePreview(ev)
@@ -2040,8 +2026,8 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 					v.vsLivePreviewLabel.SetText("Warning: Subtitle test error: " + err.Error())
 					v.setStatus("Warning: Subtitle test failed: " + err.Error())
 				}
-			})
-		}(phrase)
+			}}
+		})
 	})
 
 	v.vsTestSubtitleBtn.Importance = widget.HighImportance
@@ -2156,9 +2142,7 @@ func (v *SettingsView) buildOBSMicMuteCard() *SectionCard {
 		if v.initializing {
 			return
 		}
-		v.mu.Lock()
 		isKnown := slices.Contains(v.vsOBSMuteSourceOpts, val)
-		v.mu.Unlock()
 		if isKnown {
 			applyOBSMuteSource(val)
 		}
@@ -2268,32 +2252,31 @@ func (v *SettingsView) refreshOBSMuteSourceOptions(forceRefresh bool) {
 		snap := client.DiscoverySnapshot()
 		if len(snap.Inputs) > 0 {
 			opts := sortedOBSInputNames(snap.Inputs, true)
-			v.mu.Lock()
 			v.vsOBSMuteSourceOpts = opts
-			v.mu.Unlock()
 			v.vsOBSMuteSourceEntry.SetOptions(opts)
 		}
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	v.ensureTasks().RunLatest("vs_obs_inputs", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
 		defer cancel()
 		inputs, err := client.ListInputs(ctx, true)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err != nil {
 				v.setStatus("Warning: Failed to list OBS inputs: " + err.Error())
 				return
 			}
 			if v.vsOBSMuteSourceEntry != nil {
 				opts := sortedOBSInputNames(inputs, true)
-				v.mu.Lock()
 				v.vsOBSMuteSourceOpts = opts
-				v.mu.Unlock()
 				v.vsOBSMuteSourceEntry.SetOptions(opts)
 			}
 			v.setStatus(fmt.Sprintf("Loaded %d OBS input(s).", len(inputs)))
-		})
-	}()
+		}}
+	})
 }
 
 func (v *SettingsView) refreshOBSMuteSyncStatus() {
@@ -2427,11 +2410,14 @@ func (v *SettingsView) showOBSConnectionDialog() {
 				client.StartAutoReconnect(nextHost, nextPort, pw)
 				v.setStatus(fmt.Sprintf("Connecting to OBS WebSocket at %s:%d...", nextHost, nextPort))
 			default:
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				v.ensureTasks().RunLatest("vs_obs_connect", func(parentCtx context.Context) UIEvent {
+					ctx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 					defer cancel()
 					err := client.Connect(ctx, nextHost, nextPort, pw)
-					fyne.Do(func() {
+					return uiPostEvent{fn: func() {
+						if v.closed.Load() {
+							return
+						}
 						if err != nil {
 							v.setStatus("OBS connection failed: " + err.Error())
 						} else {
@@ -2439,8 +2425,8 @@ func (v *SettingsView) showOBSConnectionDialog() {
 						}
 						v.refreshOBSMuteSourceOptions(false)
 						v.refreshOBSMuteSyncStatus()
-					})
-				}()
+					}}
+				})
 			}
 		}
 		v.refreshOBSMuteSyncStatus()

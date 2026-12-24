@@ -127,13 +127,16 @@ func TriggerManualUpdateCheck(parent fyne.Window, session *app.Session, onStatus
 		onStatus("Checking GitHub Releases for updates...")
 	}
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	bus := NewUIBus()
+	tasks := NewTaskRunner(context.Background(), bus)
+	tasks.Run(func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
 		defer cancel()
 
 		checker := NewTownCrierUpdater()
 		rel, isNewer, err := checker.CheckLatest(ctx, AppVersion)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			defer bus.Close()
 			if err != nil {
 				msg := "Warning: Update check failed: " + err.Error()
 				if onStatus != nil {
@@ -155,6 +158,6 @@ func TriggerManualUpdateCheck(parent fyne.Window, session *app.Session, onStatus
 				onStatus("↑ Update available: TownCrier v" + rel.Version)
 			}
 			ShowTownCrierUpdateDialog(parent, session, rel)
-		})
-	}()
+		}}
+	})
 }

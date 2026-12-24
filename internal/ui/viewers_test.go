@@ -33,14 +33,30 @@ func TestViewersTabViewBuild(t *testing.T) {
 		t.Fatal("expected non-nil content from ViewersTabView.Build")
 	}
 
-	if len(view.tableList.Objects) != 1 {
-		t.Errorf("expected 1 row in tableList, got %d", len(view.tableList.Objects))
+	if view.VisibleCount() != 1 || view.viewerList == nil || view.viewerList.Length() != 1 {
+		t.Errorf("expected 1 row in virtualized viewerList, got visible=%d listLen=%d", view.VisibleCount(), view.viewerList.Length())
+	}
+	if view.statTotalVal == nil || view.statTotalVal.Text != "1" {
+		t.Errorf("expected statTotalVal=1, got %v", view.statTotalVal)
 	}
 
-	// Delete
+	// Search filtering updates virtualized list count without destroying widgets
+	view.searchEntry.SetText("nonexistent")
+	if view.VisibleCount() != 0 || !view.emptyState.Visible() {
+		t.Errorf("expected 0 visible rows and emptyState visible for unmatched query, got %d", view.VisibleCount())
+	}
+	view.searchEntry.SetText("chatter1")
+	if view.VisibleCount() != 1 || view.emptyState.Visible() {
+		t.Errorf("expected 1 visible row for matched query, got %d", view.VisibleCount())
+	}
+
+	// Delete updates config, list, and live KPI stat tile
 	view.deleteViewer("twitch:chatter1")
 	if len(session.Config().Viewers) != 0 {
 		t.Errorf("expected 0 viewers after delete, got %d", len(session.Config().Viewers))
+	}
+	if view.VisibleCount() != 0 || view.statTotalVal.Text != "0" {
+		t.Errorf("expected 0 visible rows and statTotalVal=0 after delete, got visible=%d stat=%q", view.VisibleCount(), view.statTotalVal.Text)
 	}
 }
 

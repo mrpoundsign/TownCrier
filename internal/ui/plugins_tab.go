@@ -32,6 +32,10 @@ type PluginsTabView struct {
 	onStatus  func(string)
 	onOpenTab func(string)
 
+	bus    *UIBus
+	ownBus bool
+	closed atomic.Bool
+
 	enabledCheck  *widget.Check
 	reloadBtn     *widget.Button
 	openDirBtn    *widget.Button
@@ -51,7 +55,6 @@ type PluginsTabView struct {
 	opMu            sync.Mutex
 	opQueue         []pluginOpTask
 	opRunning       bool
-	closed          atomic.Bool
 	curatedIcons    *curatedIconCache
 	onCuratedLoaded func()
 }
@@ -61,6 +64,7 @@ type pluginOpTask struct {
 	busyMsg    string
 	doneMsg    string
 	errPrefix  string
+	bus        *UIBus
 	fn         func() error
 }
 
@@ -76,6 +80,26 @@ func NewPluginsTabView(win fyne.Window, sess *app.Session, onStatus func(string)
 // SetOnOpenTab registers a callback invoked when the user clicks "Open <View>" on a running plugin card.
 func (v *PluginsTabView) SetOnOpenTab(fn func(string)) {
 	v.onOpenTab = fn
+}
+
+// SetBus attaches a shared UIBus to PluginsTabView.
+func (v *PluginsTabView) SetBus(bus *UIBus) {
+	if v == nil || bus == nil || v.bus == bus {
+		return
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+	v.bus = bus
+}
+
+func (v *PluginsTabView) ensureBus() *UIBus {
+	if v.bus == nil {
+		v.bus = NewUIBus()
+		v.ownBus = true
+	}
+	return v.bus
 }
 
 // Build constructs the Fyne canvas hierarchy for Settings -> Plugins.
@@ -168,7 +192,14 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 
 	if v.session != nil && v.session.PluginManager() != nil {
 		v.unsub = v.session.PluginManager().SubscribeStatusChange(func() {
-			fyne.Do(v.Refresh)
+			if v.closed.Load() {
+				return
+			}
+			v.ensureBus().Post(func() {
+				if !v.closed.Load() {
+					v.Refresh()
+				}
+			})
 		})
 	}
 
@@ -226,12 +257,20 @@ func (v *PluginsTabView) setRuntimeOpen(open bool) {
 	}
 }
 
-// Close unsubscribes any plugin status listener.
+// Close unsubscribes any plugin status listener and cancels in-flight tasks.
 func (v *PluginsTabView) Close() {
+	if v == nil {
+		return
+	}
 	v.closed.Store(true)
 	if v.unsub != nil {
 		v.unsub()
 		v.unsub = nil
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+		v.bus = nil
 	}
 }
 
@@ -261,6 +300,7 @@ func (v *PluginsTabView) runPluginOp(pluginUUID, busyMsg, doneMsg, errPrefix str
 		busyMsg:    busyMsg,
 		doneMsg:    doneMsg,
 		errPrefix:  errPrefix,
+		bus:        v.ensureBus(),
 		fn:         fn,
 	}
 	v.opMu.Lock()
@@ -302,7 +342,7 @@ func (v *PluginsTabView) drainPluginOps() {
 			}
 		}()
 
-		fyne.Do(func() {
+		task.bus.Post(func() {
 			remaining := v.busyOps.Add(-1)
 			if task.pluginUUID == "" {
 				v.globalBusyOps.Add(-1)

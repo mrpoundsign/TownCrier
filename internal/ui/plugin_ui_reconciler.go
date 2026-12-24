@@ -2,12 +2,13 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -85,16 +86,14 @@ type reconciledNode struct {
 	check        *widget.Check
 	sel          *widget.Select
 	slider       *widget.Slider
-	listWidget   *widget.List
-	listRows     []*pluginv1.VirtualListRow
-	debounceStop *time.Timer
-	pendingText  string
-	hasPending   bool
+	listWidget *widget.List
+	listRows   []*pluginv1.VirtualListRow
+	pendingText string
+	hasPending  bool
 
 	// Preservation flags
 	focused            bool
 	dragging           bool
-	dragResetTimer     *time.Timer
 	suppressNextChange bool
 }
 
@@ -109,12 +108,16 @@ type ReconcilerCallbacks struct {
 }
 
 // PluginUIReconciler mounts and incrementally patches a declarative UINode tree onto Fyne widgets.
-// All public methods must be invoked on the Fyne UI thread (via fyne.Do).
+// All public methods must be invoked on the Fyne UI thread via UIBus.
 type PluginUIReconciler struct {
 	window     fyne.Window
 	viewID     string
 	imageCache *PluginImageCache
 	cb         ReconcilerCallbacks
+	bus        *UIBus
+	ownBus     bool
+	tasks      *TaskRunner
+	closed     atomic.Bool
 
 	rootWrap *fyne.Container
 	revision uint64
@@ -139,6 +142,53 @@ func NewPluginUIReconciler(win fyne.Window, viewID string, cache *PluginImageCac
 		nodes:         make(map[string]*reconciledNode),
 		scrollOffsets: make(map[string]fyne.Position),
 		selectedTabs:  make(map[string]string),
+	}
+}
+
+// SetBus attaches a shared UIBus to PluginUIReconciler.
+func (r *PluginUIReconciler) SetBus(bus *UIBus) {
+	if r == nil || bus == nil || r.bus == bus {
+		return
+	}
+	if r.ownBus && r.bus != nil {
+		r.bus.Close()
+		r.ownBus = false
+	}
+	r.bus = bus
+	if r.tasks != nil {
+		r.tasks.Close()
+		r.tasks = nil
+	}
+}
+
+func (r *PluginUIReconciler) ensureBus() *UIBus {
+	if r.bus == nil {
+		r.bus = NewUIBus()
+		r.ownBus = true
+	}
+	return r.bus
+}
+
+func (r *PluginUIReconciler) ensureTasks() *TaskRunner {
+	if r.tasks == nil {
+		r.tasks = NewTaskRunner(context.Background(), r.ensureBus())
+	}
+	return r.tasks
+}
+
+// Close stops all pending debounce/drag timers and closes any owned bus.
+func (r *PluginUIReconciler) Close() {
+	if r == nil {
+		return
+	}
+	r.closed.Store(true)
+	if r.tasks != nil {
+		r.tasks.Close()
+	}
+	if r.ownBus && r.bus != nil {
+		r.bus.Close()
+		r.ownBus = false
+		r.bus = nil
 	}
 }
 
@@ -267,17 +317,11 @@ func (r *PluginUIReconciler) ApplyPatch(batch *pluginv1.UIPatchBatch) bool {
 }
 
 func (r *PluginUIReconciler) cleanupNodeTimers(n *reconciledNode) {
-	if n == nil {
+	if n == nil || r.tasks == nil {
 		return
 	}
-	if n.debounceStop != nil {
-		n.debounceStop.Stop()
-		n.debounceStop = nil
-	}
-	if n.dragResetTimer != nil {
-		n.dragResetTimer.Stop()
-		n.dragResetTimer = nil
-	}
+	r.tasks.CancelKey("debounce:" + n.id)
+	r.tasks.CancelKey("drag:" + n.id)
 }
 
 func (r *PluginUIReconciler) unregisterSubtree(id string) {
@@ -1076,9 +1120,8 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		entry = newFocusAwareEntry(func(focused bool) {
 			rn.focused = focused
 			if !focused && rn.hasPending {
-				if rn.debounceStop != nil {
-					rn.debounceStop.Stop()
-					rn.debounceStop = nil
+				if r.tasks != nil {
+					r.tasks.CancelKey("debounce:" + id)
 				}
 				txt := rn.pendingText
 				rn.hasPending = false
@@ -1106,18 +1149,15 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		rearmDebounce := func(text string) {
 			rn.pendingText = text
 			rn.hasPending = true
-			if rn.debounceStop != nil {
-				rn.debounceStop.Stop()
-			}
-			rn.debounceStop = time.AfterFunc(debounce, func() {
-				fyne.Do(func() {
-					if !rn.hasPending {
+			r.ensureTasks().RunDebounced("debounce:"+id, debounce, func(context.Context) UIEvent {
+				return uiPostEvent{fn: func() {
+					if r.closed.Load() || !rn.hasPending {
 						return
 					}
 					val := rn.pendingText
 					rn.hasPending = false
 					r.emitEvent(id, pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE, val, 0, false)
-				})
+				}}
 			})
 		}
 		if wasFocused && !in.GetForceValue() {
@@ -1140,9 +1180,8 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 			rearmDebounce(text)
 		}
 		entry.OnSubmitted = func(text string) {
-			if rn.debounceStop != nil {
-				rn.debounceStop.Stop()
-				rn.debounceStop = nil
+			if r.tasks != nil {
+				r.tasks.CancelKey("debounce:" + id)
 			}
 			rn.hasPending = false
 			r.emitEvent(id, pluginv1.UIEventKind_UI_EVENT_KIND_SUBMIT, text, 0, false)
@@ -1213,20 +1252,18 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 				return
 			}
 			rn.dragging = true
-			if rn.dragResetTimer != nil {
-				rn.dragResetTimer.Stop()
-			}
-			rn.dragResetTimer = time.AfterFunc(450*time.Millisecond, func() {
-				fyne.Do(func() {
-					rn.dragging = false
-				})
+			r.ensureTasks().RunDebounced("drag:"+id, 450*time.Millisecond, func(context.Context) UIEvent {
+				return uiPostEvent{fn: func() {
+					if !r.closed.Load() {
+						rn.dragging = false
+					}
+				}}
 			})
 			r.emitEvent(id, pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE, "", val, false)
 		}
 		sl.OnChangeEnded = func(val float64) {
-			if rn.dragResetTimer != nil {
-				rn.dragResetTimer.Stop()
-				rn.dragResetTimer = nil
+			if r.tasks != nil {
+				r.tasks.CancelKey("drag:" + id)
 			}
 			rn.dragging = false
 			if rn.suppressNextChange {
@@ -1241,7 +1278,6 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		rn.kind = "virtual_list"
 		vl := k.VirtualList
 		rn.listRows = slices.Clone(vl.GetRows())
-		var rowHeightsMu sync.Mutex
 		rowHeights := make(map[int]float32)
 
 		var list *widget.List
@@ -1274,14 +1310,9 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 				stack.Refresh()
 
 				if h := cellObj.MinSize().Height; h > 0 {
-					rowHeightsMu.Lock()
-					prev := rowHeights[itemID]
-					if h != prev {
+					if h != rowHeights[itemID] {
 						rowHeights[itemID] = h
-						rowHeightsMu.Unlock()
 						list.SetItemHeight(itemID, h+4)
-					} else {
-						rowHeightsMu.Unlock()
 					}
 				}
 			},
@@ -1439,10 +1470,13 @@ func (r *PluginUIReconciler) loadRemoteImage(img *canvas.Image, rawURL string) {
 		return
 	}
 	r.imageCache.Fetch(rawURL, r.cb.AllowedHosts, r.cb.EnforceHosts, func(decoded image.Image, err error) {
-		if err != nil || decoded == nil {
+		if err != nil || decoded == nil || r.closed.Load() {
 			return
 		}
-		fyne.Do(func() {
+		r.ensureBus().Post(func() {
+			if r.closed.Load() {
+				return
+			}
 			img.Resource = nil
 			img.Image = decoded
 			img.Refresh()

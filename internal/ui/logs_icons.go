@@ -3,10 +3,8 @@ package ui
 import (
 	"fmt"
 	"image/color"
-	"maps"
 	"math"
 	"strings"
-	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -2187,9 +2185,7 @@ func (v *LogsView) ttsStatusIcons(e eventlog.Entry) *fyne.Container {
 		}
 	}
 
-	v.mu.Lock()
 	activeID := v.activeSpeakingID
-	v.mu.Unlock()
 
 	s := v.chatScaleFactor()
 	padS := chatPaddingScale(s)
@@ -2287,86 +2283,4 @@ func cleanVoiceDisplayName(voiceID string) string {
 		return strings.TrimSpace(name[:idx])
 	}
 	return name
-}
-
-// logListLayout stacks log table rows vertically like a VBox while omitting the
-// vertical padding gap before rows marked flushWithPrev so consecutive grouped
-// messages from the same user sit together as a single visual card.
-type logListLayout struct {
-	mu            sync.RWMutex
-	flushWithPrev map[fyne.CanvasObject]bool
-	onLayout      func()
-}
-
-func (l *logListLayout) SetFlushRows(flush map[fyne.CanvasObject]bool) {
-	if l == nil {
-		return
-	}
-	var cp map[fyne.CanvasObject]bool
-	if len(flush) > 0 {
-		cp = make(map[fyne.CanvasObject]bool, len(flush))
-		maps.Copy(cp, flush)
-	}
-	l.mu.Lock()
-	l.flushWithPrev = cp
-	l.mu.Unlock()
-}
-
-func (l *logListLayout) flushMap() map[fyne.CanvasObject]bool {
-	if l == nil {
-		return nil
-	}
-	l.mu.RLock()
-	m := l.flushWithPrev
-	l.mu.RUnlock()
-	return m
-}
-
-func (l *logListLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	pad := theme.Padding()
-	flush := l.flushMap()
-	var y float32
-	first := true
-	for _, obj := range objects {
-		if obj == nil || !obj.Visible() {
-			continue
-		}
-		if !first && !flush[obj] {
-			y += pad
-		}
-		first = false
-		h := obj.MinSize().Height
-		pos := fyne.NewPos(0, y)
-		if obj.Position() != pos {
-			obj.Move(pos)
-		}
-		targetSz := fyne.NewSize(size.Width, h)
-		if obj.Size() != targetSz {
-			obj.Resize(targetSz)
-		}
-		y += h
-	}
-	if l.onLayout != nil {
-		l.onLayout()
-	}
-}
-
-func (l *logListLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
-	pad := theme.Padding()
-	flush := l.flushMap()
-	var minW, minH float32
-	first := true
-	for _, obj := range objects {
-		if obj == nil || !obj.Visible() {
-			continue
-		}
-		if !first && !flush[obj] {
-			minH += pad
-		}
-		first = false
-		ms := obj.MinSize()
-		minW = max(minW, ms.Width)
-		minH += ms.Height
-	}
-	return fyne.NewSize(minW, minH)
 }

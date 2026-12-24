@@ -79,6 +79,7 @@ func TestBotTabViewBuildTestRunAndOBSSecret(t *testing.T) {
 	view := NewBotTabView(win, sess, func(msg string) {
 		lastStatus = msg
 	})
+	defer view.Close()
 	obj := view.Build()
 	tabs, ok := obj.(*container.AppTabs)
 	require.True(t, ok, "expected *container.AppTabs from BotTabView.Build()")
@@ -671,48 +672,44 @@ func TestOBSSubActionEditorLiveDiscoverySnapshotAndApply(t *testing.T) {
 	}, nil, nil)
 	defer ed.Close()
 
-	uiRenderMu.Lock()
-	win.SetContent(ed.CanvasObject())
-	uiRenderMu.Unlock()
+	ed.bus.RunUI(func() {
+		win.SetContent(ed.CanvasObject())
+	})
 
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		status := ed.statusLbl.Text
-		ed.mu.RLock()
-		nScenes := len(ed.scenes)
-		nItems := len(ed.sceneItems)
-		nFilters := len(ed.filters)
-		nInputs := len(ed.inputs)
-		nTrans := len(ed.transitions)
-		ed.mu.RUnlock()
-		uiRenderMu.Unlock()
-		return strings.Contains(status, "OBS Connected") &&
-			nScenes >= 2 &&
-			nItems >= 1 &&
-			nFilters >= 1 &&
-			nInputs >= 2 &&
-			nTrans >= 1
+		var ok bool
+		ed.bus.RunUI(func() {
+			status := ed.statusLbl.Text
+			ok = strings.Contains(status, "OBS Connected") &&
+				len(ed.scenes) >= 2 &&
+				len(ed.sceneItems) >= 1 &&
+				len(ed.filters) >= 1 &&
+				len(ed.inputs) >= 2 &&
+				len(ed.transitions) >= 1
+		})
+		return ok
 	}, 3*time.Second, 20*time.Millisecond)
 
-	uiRenderMu.Lock()
-	ed.opSelect.SetSelected(botOptionLabel(botOBSOperationOptions, "set_transform"))
-	ed.snapshotTransformFromOBS()
-	uiRenderMu.Unlock()
+	ed.bus.RunUI(func() {
+		ed.opSelect.SetSelected(botOptionLabel(botOBSOperationOptions, "set_transform"))
+		ed.snapshotTransformFromOBS()
+	})
 
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		snapStatus := ed.snapshotStatLbl.Text
-		posX := ed.posXEntry.Text
-		scaleX := ed.scaleXEntry.Text
-		uiRenderMu.Unlock()
-		return strings.Contains(snapStatus, "Captured") && posX == "140.5" && scaleX == "1.35"
+		var ok bool
+		ed.bus.RunUI(func() {
+			ok = strings.Contains(ed.snapshotStatLbl.Text, "Captured") &&
+				ed.posXEntry.Text == "140.5" &&
+				ed.scaleXEntry.Text == "1.35"
+		})
+		return ok
 	}, 3*time.Second, 20*time.Millisecond)
 
 	var saved config.BotSubActionDef
 	saved.Kind = "obs"
-	uiRenderMu.Lock()
-	ed.ApplyTo(&saved)
-	uiRenderMu.Unlock()
+	ed.bus.RunUI(func() {
+		ed.ApplyTo(&saved)
+	})
 	require.Equal(t, "set_transform", saved.OBSOperation)
 	require.Equal(t, "Main", saved.OBSScene)
 	require.Equal(t, "Camera", saved.OBSSource)
@@ -792,32 +789,31 @@ func TestBotConditionEditorOBSScenesAndBranches(t *testing.T) {
 	ed := newBotConditionEditor(win, client, config.BotSubActionDef{Kind: "if_else"}, actLabels, actToID, idToAct, nil, nil, nil)
 	defer ed.Close()
 
-	uiRenderMu.Lock()
-	win.SetContent(ed.CanvasObject())
-	// Picking Current OBS Scene preset normalizes LHS to %obs.scene% and loads OBS scenes for RHS.
-	ed.lhsEntry.SetText(botOptionLabel(botConditionLHSPresetOptions, "%obs.scene%"))
-	lhsText := ed.lhsEntry.Text
-	uiRenderMu.Unlock()
+	var lhsText string
+	ed.bus.RunUI(func() {
+		win.SetContent(ed.CanvasObject())
+		// Picking Current OBS Scene preset normalizes LHS to %obs.scene% and loads OBS scenes for RHS.
+		ed.lhsEntry.SetText(botOptionLabel(botConditionLHSPresetOptions, "%obs.scene%"))
+		lhsText = ed.lhsEntry.Text
+	})
 	require.Equal(t, "%obs.scene%", lhsText)
 
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		hint := ed.rhsHintLbl.Text
-		ed.mu.RLock()
-		n := len(ed.obsScenes)
-		ed.mu.RUnlock()
-		uiRenderMu.Unlock()
-		return n == 2 && strings.Contains(hint, "2 OBS scenes")
+		var ok bool
+		ed.bus.RunUI(func() {
+			ok = len(ed.obsScenes) == 2 && strings.Contains(ed.rhsHintLbl.Text, "2 OBS scenes")
+		})
+		return ok
 	}, 3*time.Second, 20*time.Millisecond)
 
 	var saved config.BotSubActionDef
 	saved.Kind = "if_else"
-	uiRenderMu.Lock()
-	ed.rhsEntry.SetText("Enhance")
-	ed.thenBranch.modeSelect.SetSelected(botOptionLabel(botConditionBranchModeOptions, "run_action_break"))
-	ed.elseBranch.modeSelect.SetSelected(botOptionLabel(botConditionBranchModeOptions, "continue"))
-	ed.ApplyTo(&saved)
-	uiRenderMu.Unlock()
+	ed.bus.RunUI(func() {
+		ed.rhsEntry.SetText("Enhance")
+		ed.thenBranch.modeSelect.SetSelected(botOptionLabel(botConditionBranchModeOptions, "run_action_break"))
+		ed.elseBranch.modeSelect.SetSelected(botOptionLabel(botConditionBranchModeOptions, "continue"))
+		ed.ApplyTo(&saved)
+	})
 	require.Equal(t, "%obs.scene%", saved.LHS)
 	require.Equal(t, "eq", saved.Operator)
 	require.Equal(t, "Enhance", saved.RHS)
@@ -830,10 +826,11 @@ func TestBotConditionEditorOBSScenesAndBranches(t *testing.T) {
 	// Re-opening preserves branch mode and target action; custom multi-step branches stay intact.
 	ed2 := newBotConditionEditor(win, client, saved, actLabels, actToID, idToAct, nil, nil, nil)
 	defer ed2.Close()
-	uiRenderMu.Lock()
-	thenMode := ed2.thenBranch.modeSelect.Selected
-	thenAct := ed2.thenBranch.actSelect.Selected
-	uiRenderMu.Unlock()
+	var thenMode, thenAct string
+	ed2.bus.RunUI(func() {
+		thenMode = ed2.thenBranch.modeSelect.Selected
+		thenAct = ed2.thenBranch.actSelect.Selected
+	})
 	require.Equal(t, botOptionLabel(botConditionBranchModeOptions, "run_action_break"), thenMode)
 	require.Equal(t, "Enhance Zoom", thenAct)
 
@@ -845,10 +842,11 @@ func TestBotConditionEditorOBSScenesAndBranches(t *testing.T) {
 	ed3 := newBotConditionEditor(win, client, customStep, actLabels, actToID, idToAct, nil, nil, nil)
 	defer ed3.Close()
 	var roundTripped config.BotSubActionDef
-	uiRenderMu.Lock()
-	customMode := ed3.thenBranch.modeSelect.Selected
-	ed3.ApplyTo(&roundTripped)
-	uiRenderMu.Unlock()
+	var customMode string
+	ed3.bus.RunUI(func() {
+		customMode = ed3.thenBranch.modeSelect.Selected
+		ed3.ApplyTo(&roundTripped)
+	})
 	require.True(t, strings.HasPrefix(customMode, keepCustomBranchPrefix))
 	require.Len(t, roundTripped.ThenSubActions, 2)
 	require.Equal(t, "delay", roundTripped.ThenSubActions[0].Kind)
@@ -911,36 +909,34 @@ func TestBotTriggerEditorPlatformFilteringAndPersistence(t *testing.T) {
 	}, pluginTriggerChoices{}, actLabels, actToID, idToAct, nil, nil)
 	defer ed.Close()
 
-	uiRenderMu.Lock()
-	win.SetContent(ed.CanvasObject())
-	// Switching platform to TikTok filters events to TikTok-compatible ones (no Twitch redemption)
-	ed.platSelect.SetSelected("TikTok")
-	require.NotContains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "redemption"))
-	require.Contains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "gift"))
-	require.Contains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "like"))
-
-	ed.eventSelect.SetSelected(botOptionLabel(botPlatformEventOptions, "gift"))
-	require.Contains(t, ed.amtUnitLbl.Text, "Diamonds")
-	ed.mu.RLock()
-	giftOpts := append([]string(nil), ed.rewardOptions...)
-	ed.mu.RUnlock()
-	require.Contains(t, giftOpts, "Rose (1 Diamonds)")
-
-	ed.rewardEntry.SetText("Rose (1 Diamonds)")
-	require.Equal(t, "Rose", ed.rewardEntry.Text)
-
-	ed.filterModeSelect.SetSelected(botOptionLabel(botItemFilterModeOptions, "contains"))
-	ed.minAmtEntry.SetText("10")
-	ed.maxAmtEntry.SetText("500")
-	ed.globalCDEntry.SetText("5")
-	ed.userCDEntry.SetText("30")
-	ed.consumeTTSChk.SetChecked(true)
-
 	var saved config.BotTriggerDef
-	saved.ID = "tr-1"
-	saved.Enabled = true
-	ed.ApplyTo(&saved)
-	uiRenderMu.Unlock()
+	ed.bus.RunUI(func() {
+		win.SetContent(ed.CanvasObject())
+		// Switching platform to TikTok filters events to TikTok-compatible ones (no Twitch redemption)
+		ed.platSelect.SetSelected("TikTok")
+		require.NotContains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "redemption"))
+		require.Contains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "gift"))
+		require.Contains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "like"))
+
+		ed.eventSelect.SetSelected(botOptionLabel(botPlatformEventOptions, "gift"))
+		require.Contains(t, ed.amtUnitLbl.Text, "Diamonds")
+		giftOpts := append([]string(nil), ed.rewardOptions...)
+		require.Contains(t, giftOpts, "Rose (1 Diamonds)")
+
+		ed.rewardEntry.SetText("Rose (1 Diamonds)")
+		require.Equal(t, "Rose", ed.rewardEntry.Text)
+
+		ed.filterModeSelect.SetSelected(botOptionLabel(botItemFilterModeOptions, "contains"))
+		ed.minAmtEntry.SetText("10")
+		ed.maxAmtEntry.SetText("500")
+		ed.globalCDEntry.SetText("5")
+		ed.userCDEntry.SetText("30")
+		ed.consumeTTSChk.SetChecked(true)
+
+		saved.ID = "tr-1"
+		saved.Enabled = true
+		ed.ApplyTo(&saved)
+	})
 
 	require.Equal(t, "platform_event", saved.Source)
 	require.Equal(t, "tiktok", saved.Platform)
@@ -1671,9 +1667,9 @@ func TestBotTabQueuesAndVarsLiveRefreshOnListMutation(t *testing.T) {
 				}
 			}
 		}
-		uiRenderMu.Lock()
-		walk(view.varsBox)
-		uiRenderMu.Unlock()
+		view.ensureBus().RunUI(func() {
+			walk(view.varsBox)
+		})
 		return strings.Join(parts, " | ")
 	}
 
@@ -2933,18 +2929,18 @@ func TestBotTabView_TestRunResultsDialog(t *testing.T) {
 			return false
 		}
 		var texts []string
-		uiRenderMu.Lock()
-		for _, ov := range overlays {
-			findWidgetsInTree(ov, func(o fyne.CanvasObject) {
-				switch x := o.(type) {
-				case *widget.Label:
-					texts = append(texts, x.Text)
-				case *canvas.Text:
-					texts = append(texts, x.Text)
-				}
-			})
-		}
-		uiRenderMu.Unlock()
+		view.ensureBus().RunUI(func() {
+			for _, ov := range overlays {
+				findWidgetsInTree(ov, func(o fyne.CanvasObject) {
+					switch x := o.(type) {
+					case *widget.Label:
+						texts = append(texts, x.Text)
+					case *canvas.Text:
+						texts = append(texts, x.Text)
+					}
+				})
+			}
+		})
 		joined := strings.Join(texts, " | ")
 		upper := strings.ToUpper(joined)
 		return strings.Contains(joined, "Completed") &&
@@ -3673,6 +3669,7 @@ func TestBotActionCardDeckToggleAndBadge(t *testing.T) {
 	view := NewBotTabView(win, sess, func(msg string) {
 		lastStatus = msg
 	})
+	defer view.Close()
 	_ = view.Build()
 
 	require.Empty(t, sess.ListExternalActions().BotActions)
@@ -3763,19 +3760,19 @@ func TestBotTriggerEditorPluginHintsAndDefaultName(t *testing.T) {
 	)
 	defer ed.Close()
 
-	uiRenderMu.Lock()
-	win.SetContent(ed.CanvasObject())
-	ed.sourceSelect.SetSelected(botOptionLabel(botTriggerSourceOptions, "plugin_trigger"))
-	ed.pluginTrigPicker.SetSelected("CrowdDJ — Song Added to Queue")
-
-	require.Equal(t, "crowddj.song_requested", ed.rawKindEntry.Text)
-	require.Contains(t, ed.pluginHintLbl.Text, "Fires when a song request is added to the queue.")
-	require.Contains(t, ed.pluginHintLbl.Text, "%songTitle%")
-	require.Contains(t, ed.pluginHintLbl.Text, "%queuePosition%")
-
 	var saved config.BotTriggerDef
-	ed.ApplyTo(&saved)
-	uiRenderMu.Unlock()
+	ed.bus.RunUI(func() {
+		win.SetContent(ed.CanvasObject())
+		ed.sourceSelect.SetSelected(botOptionLabel(botTriggerSourceOptions, "plugin_trigger"))
+		ed.pluginTrigPicker.SetSelected("CrowdDJ — Song Added to Queue")
+
+		require.Equal(t, "crowddj.song_requested", ed.rawKindEntry.Text)
+		require.Contains(t, ed.pluginHintLbl.Text, "Fires when a song request is added to the queue.")
+		require.Contains(t, ed.pluginHintLbl.Text, "%songTitle%")
+		require.Contains(t, ed.pluginHintLbl.Text, "%queuePosition%")
+
+		ed.ApplyTo(&saved)
+	})
 
 	require.Equal(t, "plugin_trigger", saved.Source)
 	require.Equal(t, "crowddj.song_requested", saved.EventKind)
@@ -3851,16 +3848,16 @@ func TestBotTriggerEditorPluginHintNoOverlap(t *testing.T) {
 		scroll.SetMinSize(fyne.NewSize(380, 280))
 		ed.SetOnLayoutChanged(func() { refreshPanelVScroll(scroll) })
 
-		uiRenderMu.Lock()
-		win.SetContent(container.NewThemeOverride(scroll, sharedCompactActionsTheme))
-		win.Resize(fyne.NewSize(600, 520))
-		win.Show()
+		ed.bus.RunUI(func() {
+			win.SetContent(container.NewThemeOverride(scroll, sharedCompactActionsTheme))
+			win.Resize(fyne.NewSize(600, 520))
+			win.Show()
 
-		ed.sourceSelect.SetSelected(botOptionLabel(botTriggerSourceOptions, "plugin_trigger"))
-		ed.pluginTrigPicker.SetSelected(trigLabel)
-		win.Canvas().Refresh(scroll)
-		assertNoVerticalOverlap(t, ed)
-		uiRenderMu.Unlock()
+			ed.sourceSelect.SetSelected(botOptionLabel(botTriggerSourceOptions, "plugin_trigger"))
+			ed.pluginTrigPicker.SetSelected(trigLabel)
+			win.Canvas().Refresh(scroll)
+			assertNoVerticalOverlap(t, ed)
+		})
 	})
 
 	t.Run("EditFlow", func(t *testing.T) {
@@ -3884,13 +3881,13 @@ func TestBotTriggerEditorPluginHintNoOverlap(t *testing.T) {
 		scroll.SetMinSize(fyne.NewSize(380, 280))
 		ed.SetOnLayoutChanged(func() { refreshPanelVScroll(scroll) })
 
-		uiRenderMu.Lock()
-		win.SetContent(container.NewThemeOverride(scroll, sharedCompactActionsTheme))
-		win.Resize(fyne.NewSize(600, 520))
-		win.Show()
-		ed.Relayout()
-		win.Canvas().Refresh(scroll)
-		assertNoVerticalOverlap(t, ed)
-		uiRenderMu.Unlock()
+		ed.bus.RunUI(func() {
+			win.SetContent(container.NewThemeOverride(scroll, sharedCompactActionsTheme))
+			win.Resize(fyne.NewSize(600, 520))
+			win.Show()
+			ed.Relayout()
+			win.Canvas().Refresh(scroll)
+			assertNoVerticalOverlap(t, ed)
+		})
 	})
 }

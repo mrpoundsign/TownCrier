@@ -1,12 +1,13 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -287,11 +288,12 @@ type chatTTSStyleEditor struct {
 	ttsCardRadiusSld     *widget.Slider
 	ttsCardRadiusLbl     *widget.Label
 
-	mu        sync.Mutex
-	saveTimer *time.Timer
-	closed    bool
-	syncing   bool
-	syncSave  bool
+	bus      *UIBus
+	ownBus   bool
+	tasks    *TaskRunner
+	closed   atomic.Bool
+	syncing  bool
+	syncSave bool
 }
 
 var (
@@ -330,7 +332,21 @@ func platformBadgeModeToLabel(mode string) string {
 }
 
 func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
-	e := &chatTTSStyleEditor{settings: settings, syncing: true}
+	var bus *UIBus
+	ownBus := false
+	if settings != nil {
+		bus = settings.ensureBus()
+	} else {
+		bus = NewUIBus()
+		ownBus = true
+	}
+	e := &chatTTSStyleEditor{
+		settings: settings,
+		bus:      bus,
+		ownBus:   ownBus,
+		tasks:    NewTaskRunner(context.Background(), bus),
+		syncing:  true,
+	}
 	var win fyne.Window
 	if settings != nil {
 		win = settings.window
@@ -847,12 +863,9 @@ func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 }
 
 func (e *chatTTSStyleEditor) resetToDefault() {
-	e.mu.Lock()
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	if e.tasks != nil {
+		e.tasks.CancelKey("save")
 	}
-	e.mu.Unlock()
 
 	e.applyState(ws.DefaultChatTTSOverlayStyle())
 	e.persist("", "", "Reset Chat & Now-Speaking Style to Default Obsidian Slate.", false)
@@ -862,43 +875,39 @@ func (e *chatTTSStyleEditor) Close() {
 	if e == nil {
 		return
 	}
-	e.mu.Lock()
-	e.closed = true
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	e.closed.Store(true)
+	if e.tasks != nil {
+		e.tasks.Close()
 	}
-	e.mu.Unlock()
+	if e.ownBus && e.bus != nil {
+		e.bus.Close()
+		e.ownBus = false
+	}
+}
+
+func (e *chatTTSStyleEditor) hasPendingSave() bool {
+	return e != nil && e.tasks != nil && e.tasks.PendingKeyCount() > 0
 }
 
 func (e *chatTTSStyleEditor) scheduleSave(statusMsg string) {
+	if e.closed.Load() {
+		return
+	}
 	st := e.readState()
 	customCSS := st.GenerateCSS()
 	styleJSON := st.MarshalJSONString()
 
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return
-	}
 	if e.syncSave {
-		e.mu.Unlock()
 		e.persist(customCSS, styleJSON, statusMsg, false)
 		return
 	}
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-	}
-	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
-		e.mu.Lock()
-		closed := e.closed
-		e.mu.Unlock()
-		if closed {
-			return
+	e.tasks.RunDebounced("save", 150*time.Millisecond, func(ctx context.Context) UIEvent {
+		if e.closed.Load() || ctx.Err() != nil {
+			return nil
 		}
 		e.persist(customCSS, styleJSON, statusMsg, true)
+		return nil
 	})
-	e.mu.Unlock()
 }
 
 func (e *chatTTSStyleEditor) persist(customCSS, styleJSON, statusMsg string, asyncUI bool) {
@@ -917,8 +926,11 @@ func (e *chatTTSStyleEditor) persist(customCSS, styleJSON, statusMsg string, asy
 			srv.BroadcastOverlayReload()
 		}
 		if asyncUI {
-			if fyne.CurrentApp() != nil {
-				fyne.Do(func() {
+			if !e.closed.Load() && e.bus != nil {
+				e.bus.Post(func() {
+					if e.closed.Load() {
+						return
+					}
 					if statusMsg != "" {
 						e.settings.setStatus(statusMsg)
 					}
@@ -944,8 +956,12 @@ func (e *chatTTSStyleEditor) persist(customCSS, styleJSON, statusMsg string, asy
 		e.settings.notifyLogStyleChanged()
 	}
 	if asyncUI {
-		if fyne.CurrentApp() != nil {
-			fyne.Do(applyAndNotify)
+		if !e.closed.Load() && e.bus != nil {
+			e.bus.Post(func() {
+				if !e.closed.Load() {
+					applyAndNotify()
+				}
+			})
 		}
 	} else {
 		applyAndNotify()
@@ -991,11 +1007,12 @@ type subtitlesStyleEditor struct {
 	soloMaxLinesRow  fyne.CanvasObject
 	edgeFadeCheck    *widget.Check
 
-	mu        sync.Mutex
-	saveTimer *time.Timer
-	closed    bool
-	syncing   bool
-	syncSave  bool
+	bus      *UIBus
+	ownBus   bool
+	tasks    *TaskRunner
+	closed   atomic.Bool
+	syncing  bool
+	syncSave bool
 }
 
 var (
@@ -1005,7 +1022,21 @@ var (
 )
 
 func newSubtitlesStyleEditor(settings *SettingsView) *subtitlesStyleEditor {
-	e := &subtitlesStyleEditor{settings: settings, syncing: true}
+	var bus *UIBus
+	ownBus := false
+	if settings != nil {
+		bus = settings.ensureBus()
+	} else {
+		bus = NewUIBus()
+		ownBus = true
+	}
+	e := &subtitlesStyleEditor{
+		settings: settings,
+		bus:      bus,
+		ownBus:   ownBus,
+		tasks:    NewTaskRunner(context.Background(), bus),
+		syncing:  true,
+	}
 	var win fyne.Window
 	if settings != nil {
 		win = settings.window
@@ -1393,12 +1424,9 @@ func (e *subtitlesStyleEditor) readState() ws.SubtitlesOverlayStyle {
 }
 
 func (e *subtitlesStyleEditor) resetToDefault() {
-	e.mu.Lock()
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	if e.tasks != nil {
+		e.tasks.CancelKey("save")
 	}
-	e.mu.Unlock()
 
 	e.applyState(ws.DefaultSubtitlesOverlayStyle(), config.DefaultVoiceSubtitleMaxLines)
 	if e.settings != nil {
@@ -1446,16 +1474,24 @@ func (e *subtitlesStyleEditor) Close() {
 	if e == nil {
 		return
 	}
-	e.mu.Lock()
-	e.closed = true
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	e.closed.Store(true)
+	if e.tasks != nil {
+		e.tasks.Close()
 	}
-	e.mu.Unlock()
+	if e.ownBus && e.bus != nil {
+		e.bus.Close()
+		e.ownBus = false
+	}
+}
+
+func (e *subtitlesStyleEditor) hasPendingSave() bool {
+	return e != nil && e.tasks != nil && e.tasks.PendingKeyCount() > 0
 }
 
 func (e *subtitlesStyleEditor) scheduleSave(statusMsg string) {
+	if e.closed.Load() {
+		return
+	}
 	st := e.readState()
 	globalTheme := ws.DefaultChatTTSOverlayStyle()
 	if e.settings != nil {
@@ -1466,29 +1502,17 @@ func (e *subtitlesStyleEditor) scheduleSave(statusMsg string) {
 	customCSS := st.GenerateCSSWithTheme(globalTheme)
 	styleJSON := st.MarshalJSONString()
 
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return
-	}
 	if e.syncSave {
-		e.mu.Unlock()
 		e.persist(customCSS, styleJSON, statusMsg, false)
 		return
 	}
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-	}
-	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
-		e.mu.Lock()
-		closed := e.closed
-		e.mu.Unlock()
-		if closed {
-			return
+	e.tasks.RunDebounced("save", 150*time.Millisecond, func(ctx context.Context) UIEvent {
+		if e.closed.Load() || ctx.Err() != nil {
+			return nil
 		}
 		e.persist(customCSS, styleJSON, statusMsg, true)
+		return nil
 	})
-	e.mu.Unlock()
 }
 
 func (e *subtitlesStyleEditor) persist(customCSS, styleJSON, statusMsg string, asyncUI bool) {
@@ -1507,8 +1531,12 @@ func (e *subtitlesStyleEditor) persist(customCSS, styleJSON, statusMsg string, a
 			}
 		}
 		if asyncUI {
-			if fyne.CurrentApp() != nil {
-				fyne.Do(notify)
+			if !e.closed.Load() && e.bus != nil {
+				e.bus.Post(func() {
+					if !e.closed.Load() {
+						notify()
+					}
+				})
 			}
 		} else {
 			notify()
@@ -1533,8 +1561,12 @@ func (e *subtitlesStyleEditor) persist(customCSS, styleJSON, statusMsg string, a
 		}
 	}
 	if asyncUI {
-		if fyne.CurrentApp() != nil {
-			fyne.Do(applyAndNotify)
+		if !e.closed.Load() && e.bus != nil {
+			e.bus.Post(func() {
+				if !e.closed.Load() {
+					applyAndNotify()
+				}
+			})
 		}
 	} else {
 		applyAndNotify()
@@ -1550,24 +1582,34 @@ type pluginOverlayStyleEditor struct {
 	selectorRow  fyne.CanvasObject
 	formBox      *fyne.Container
 
-	mu           sync.Mutex
-	saveTimer    *time.Timer
-	widgetTimers map[string]*time.Timer
-	closed       bool
-	syncing      bool
-	widgets      []ws.PluginOverlayWidget
-	labelToKey   map[string]string
-	keyToLabel   map[string]string
-	selectedKey  string
-	activeState  config.PluginOverlayStyle
+	bus         *UIBus
+	ownBus      bool
+	tasks       *TaskRunner
+	closed      atomic.Bool
+	syncing     bool
+	widgets     []ws.PluginOverlayWidget
+	labelToKey  map[string]string
+	keyToLabel  map[string]string
+	selectedKey string
+	activeState config.PluginOverlayStyle
 }
 
 func newPluginOverlayStyleEditor(settings *SettingsView) *pluginOverlayStyleEditor {
+	var bus *UIBus
+	ownBus := false
+	if settings != nil {
+		bus = settings.ensureBus()
+	} else {
+		bus = NewUIBus()
+		ownBus = true
+	}
 	e := &pluginOverlayStyleEditor{
-		settings:     settings,
-		labelToKey:   make(map[string]string),
-		keyToLabel:   make(map[string]string),
-		widgetTimers: make(map[string]*time.Timer),
+		settings:   settings,
+		bus:        bus,
+		ownBus:     ownBus,
+		tasks:      NewTaskRunner(context.Background(), bus),
+		labelToKey: make(map[string]string),
+		keyToLabel: make(map[string]string),
 	}
 
 	previewBtn := widget.NewButtonWithIcon("Open Live Preview", theme.VisibilityIcon(), func() {
@@ -2053,12 +2095,9 @@ func (e *pluginOverlayStyleEditor) resetSelectedToDefault() {
 	if !ok {
 		return
 	}
-	e.mu.Lock()
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	if e.tasks != nil {
+		e.tasks.CancelKey(w.Key)
 	}
-	e.mu.Unlock()
 
 	def := config.PluginOverlayStyle{
 		Values:          pluginSchemaDefaults(w),
@@ -2087,19 +2126,18 @@ func (e *pluginOverlayStyleEditor) Close() {
 	if e == nil {
 		return
 	}
-	e.mu.Lock()
-	e.closed = true
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	e.closed.Store(true)
+	if e.tasks != nil {
+		e.tasks.Close()
 	}
-	for k, t := range e.widgetTimers {
-		if t != nil {
-			t.Stop()
-		}
-		delete(e.widgetTimers, k)
+	if e.ownBus && e.bus != nil {
+		e.bus.Close()
+		e.ownBus = false
 	}
-	e.mu.Unlock()
+}
+
+func (e *pluginOverlayStyleEditor) hasPendingSave() bool {
+	return e != nil && e.tasks != nil && e.tasks.PendingKeyCount() > 0
 }
 
 func (e *pluginOverlayStyleEditor) scheduleSave(pluginUUID, widgetID, title string) {
@@ -2107,6 +2145,9 @@ func (e *pluginOverlayStyleEditor) scheduleSave(pluginUUID, widgetID, title stri
 }
 
 func (e *pluginOverlayStyleEditor) scheduleSaveWidget(pluginUUID, widgetID, title string, st config.PluginOverlayStyle) {
+	if e.closed.Load() {
+		return
+	}
 	snapshot := clonePluginOverlayStyle(st)
 	key := ws.PluginWidgetLayoutKey(pluginUUID, widgetID)
 	for i := range e.widgets {
@@ -2116,24 +2157,13 @@ func (e *pluginOverlayStyleEditor) scheduleSaveWidget(pluginUUID, widgetID, titl
 		}
 	}
 
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return
-	}
-	if prev := e.widgetTimers[key]; prev != nil {
-		prev.Stop()
-	}
-	e.widgetTimers[key] = time.AfterFunc(150*time.Millisecond, func() {
-		e.mu.Lock()
-		closed := e.closed
-		e.mu.Unlock()
-		if closed {
-			return
+	e.tasks.RunDebounced(key, 150*time.Millisecond, func(ctx context.Context) UIEvent {
+		if e.closed.Load() || ctx.Err() != nil {
+			return nil
 		}
 		e.persist(pluginUUID, widgetID, snapshot, "Auto-saved & Live-Updated "+title+".", true)
+		return nil
 	})
-	e.mu.Unlock()
 }
 
 func (e *pluginOverlayStyleEditor) persist(pluginUUID, widgetID string, st config.PluginOverlayStyle, statusMsg string, asyncUI bool) {
@@ -2152,8 +2182,12 @@ func (e *pluginOverlayStyleEditor) persist(pluginUUID, widgetID string, st confi
 		}
 		if statusMsg != "" {
 			if asyncUI {
-				if fyne.CurrentApp() != nil {
-					fyne.Do(func() { e.settings.setStatus(statusMsg) })
+				if !e.closed.Load() && e.bus != nil {
+					e.bus.Post(func() {
+						if !e.closed.Load() {
+							e.settings.setStatus(statusMsg)
+						}
+					})
 				}
 			} else {
 				e.settings.setStatus(statusMsg)
@@ -2174,8 +2208,12 @@ func (e *pluginOverlayStyleEditor) persist(pluginUUID, widgetID string, st confi
 		}
 	}
 	if asyncUI {
-		if fyne.CurrentApp() != nil {
-			fyne.Do(applyAndNotify)
+		if !e.closed.Load() && e.bus != nil {
+			e.bus.Post(func() {
+				if !e.closed.Load() {
+					applyAndNotify()
+				}
+			})
 		}
 	} else {
 		applyAndNotify()

@@ -71,16 +71,24 @@ type botMasterDetailConfig struct {
 type botMasterDetailView struct {
 	cfg botMasterDetailConfig
 
-	summaryBox    *fyne.Container
-	searchEntry   *actionSearchEntry
-	clearBtn      *widget.Button
-	sortSelect    *widget.Select
-	sidebarBox    *fyne.Container
-	sidebarScroll *container.Scroll
-	detailBox     *fyne.Container
-	detailScroll  *container.Scroll
-	body          *fyne.Container
-	card          *SectionCard
+	summaryBox      *fyne.Container
+	searchEntry     *actionSearchEntry
+	clearBtn        *widget.Button
+	sortSelect      *widget.Select
+	sidebarList     *VirtualList
+	sidebarRows     []botSidebarRowModel
+	sidebarEmptyBox *fyne.Container
+	sidebarEmptyLbl *widget.Label
+	sidebarNoMatch  *widget.Label
+	sidebarClearBtn *widget.Button
+	sidebarBox      *fyne.Container
+	sidebarScroll   *container.Scroll
+	detailBox       *fyne.Container
+	detailScroll    *container.Scroll
+	emptyListDetail fyne.CanvasObject
+	emptySelDetail  fyne.CanvasObject
+	body            *fyne.Container
+	card            *SectionCard
 
 	selectedID              string
 	renderedDetailID        string
@@ -103,8 +111,59 @@ func newBotMasterDetailView(cfg botMasterDetailConfig) *botMasterDetailView {
 	}
 	b.summaryBox = container.NewHBox()
 	b.searchEntry = newActionSearchEntryWithPlaceholder(cfg.SearchPlaceholder)
-	b.sidebarBox = container.NewVBox()
-	b.sidebarScroll = newPanelVScroll(b.sidebarBox)
+
+	b.sidebarList = NewVirtualList(
+		func() int { return len(b.sidebarRows) },
+		func() fyne.CanvasObject { return newRecyclableSidebarRow() },
+		func(id int, obj fyne.CanvasObject) {
+			if id < 0 || id >= len(b.sidebarRows) {
+				return
+			}
+			if row, ok := obj.(*actionSidebarRow); ok {
+				row.SetRow(b.sidebarRows[id])
+			}
+		},
+	)
+	b.sidebarList.RowGap = sharedCompactActionsTheme.Size(theme.SizeNamePadding)
+	b.sidebarList.MinWidth = 140
+	b.sidebarList.Overscan = 4
+	b.sidebarList.FallbackViewportH = 600
+	b.sidebarList.ItemMetrics = func(id int, _ float32) (float32, bool) {
+		if id >= 0 && id < len(b.sidebarRows) && b.sidebarRows[id].isCategory {
+			return 26, false
+		}
+		return 22, false
+	}
+	b.sidebarScroll = b.sidebarList.scroller
+	b.sidebarBox = b.sidebarList.content
+
+	b.sidebarEmptyLbl = widget.NewLabel(fmt.Sprintf("No %s yet.", cfg.ItemNounPlural))
+	b.sidebarNoMatch = widget.NewLabel("")
+	b.sidebarNoMatch.Wrapping = fyne.TextWrapWord
+	b.sidebarClearBtn = widget.NewButtonWithIcon("Clear Search", theme.CancelIcon(), func() {
+		if b.searchEntry != nil {
+			b.searchEntry.SetText("")
+			if b.cfg.Window != nil && b.cfg.Window.Canvas() != nil {
+				b.cfg.Window.Canvas().Focus(b.searchEntry)
+			}
+		}
+	})
+	b.sidebarClearBtn.Importance = widget.LowImportance
+	b.sidebarEmptyBox = container.NewVBox(
+		newPaddingBox(6, 4, 6, 4, container.NewThemeOverride(b.sidebarEmptyLbl, sharedCompactMutedTextTheme)),
+		newPaddingBox(8, 8, 8, 4, container.NewThemeOverride(b.sidebarNoMatch, sharedCompactMutedTextTheme)),
+		newPaddingBox(8, 0, 8, 4, b.sidebarClearBtn),
+	)
+	b.sidebarEmptyBox.Hide()
+
+	emptyListLbl := widget.NewLabel(cfg.EmptyListText)
+	emptyListLbl.Wrapping = fyne.TextWrapWord
+	b.emptyListDetail = newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyListLbl, sharedCompactMutedTextTheme))
+
+	emptySelLbl := widget.NewLabel(cfg.EmptySelectionText)
+	emptySelLbl.Wrapping = fyne.TextWrapWord
+	b.emptySelDetail = newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptySelLbl, sharedCompactMutedTextTheme))
+
 	b.detailBox = container.NewVBox()
 	b.detailScroll = newPanelVScroll(b.detailBox)
 
@@ -197,7 +256,7 @@ func newBotMasterDetailView(cfg botMasterDetailConfig) *botMasterDetailView {
 		nil,
 		nil,
 		nil,
-		b.sidebarScroll,
+		container.NewStack(b.sidebarList, b.sidebarEmptyBox),
 	)
 	split := container.NewHSplit(sidebarPane, b.detailScroll)
 	split.SetOffset(0.30)
@@ -332,36 +391,6 @@ func (b *botMasterDetailView) selectAndRevealGroup(id, customGroup, fallbackKey 
 	}
 }
 
-func scrollSidebarToRow(scroll *container.Scroll, rowTop, rowHeight, totalH float32) {
-	if scroll == nil {
-		return
-	}
-	pad := sharedCompactActionsTheme.Size(theme.SizeNamePadding)
-	targetY := max(float32(0), rowTop-pad)
-	viewH := scroll.Size().Height
-	if viewH > 0 {
-		curY := scroll.Offset.Y
-		rowBottom := rowTop + rowHeight
-		if rowTop >= curY && rowBottom <= curY+viewH {
-			return
-		}
-		if rowTop < curY {
-			targetY = max(float32(0), rowTop-pad)
-		} else {
-			targetY = rowBottom - viewH + pad
-		}
-		maxY := max(float32(0), totalH-viewH)
-		if targetY > maxY {
-			targetY = maxY
-		}
-		if targetY < 0 {
-			targetY = 0
-		}
-	}
-	scroll.Offset = fyne.NewPos(0, targetY)
-	scroll.Refresh()
-}
-
 func (b *botMasterDetailView) expandAll() {
 	if b.expandedGroups == nil {
 		b.expandedGroups = make(map[string]bool)
@@ -385,6 +414,17 @@ func (b *botMasterDetailView) collapseAll() {
 	clear(b.expandedGroups)
 }
 
+func (b *botMasterDetailView) setDetailSingle(obj fyne.CanvasObject) {
+	if b.detailBox == nil {
+		return
+	}
+	if len(b.detailBox.Objects) == 1 && b.detailBox.Objects[0] == obj {
+		return
+	}
+	b.detailBox.Objects = []fyne.CanvasObject{obj}
+	b.detailBox.Refresh()
+}
+
 func (b *botMasterDetailView) render(
 	items []botBrowserItem,
 	summaryPills []fyne.CanvasObject,
@@ -404,24 +444,25 @@ func (b *botMasterDetailView) render(
 	if len(items) == 0 {
 		b.lastGroupKeys = nil
 		b.selectedID = ""
+		b.renderedDetailID = ""
 		if b.summaryBox != nil {
 			pills := append(slices.Clone(summaryPills), layout.NewSpacer())
 			b.summaryBox.Objects = pills
 			b.summaryBox.Refresh()
 		}
-		if b.sidebarBox != nil {
-			emptySide := widget.NewLabel(fmt.Sprintf("No %s yet.", b.cfg.ItemNounPlural))
-			b.sidebarBox.Objects = []fyne.CanvasObject{
-				newPaddingBox(6, 4, 6, 4, container.NewThemeOverride(emptySide, sharedCompactMutedTextTheme)),
-			}
-			b.sidebarBox.Refresh()
+		b.sidebarRows = b.sidebarRows[:0]
+		if b.sidebarList != nil {
+			b.sidebarList.RecycleAll()
+			b.sidebarList.Hide()
 		}
-		emptyDetail := widget.NewLabel(b.cfg.EmptyListText)
-		emptyDetail.Wrapping = fyne.TextWrapWord
-		b.detailBox.Objects = []fyne.CanvasObject{
-			newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyDetail, sharedCompactMutedTextTheme)),
+		if b.sidebarEmptyBox != nil {
+			b.sidebarEmptyLbl.Show()
+			b.sidebarNoMatch.Hide()
+			b.sidebarClearBtn.Hide()
+			b.sidebarEmptyBox.Show()
+			b.sidebarBox = b.sidebarEmptyBox
 		}
-		b.detailBox.Refresh()
+		b.setDetailSingle(b.emptyListDetail)
 		b.refreshContainers()
 		return
 	}
@@ -596,30 +637,23 @@ func (b *botMasterDetailView) render(
 		b.selectedID = ""
 	}
 
-	if b.sidebarBox != nil {
+	if b.sidebarList != nil {
 		if searching && matchedCount == 0 {
 			b.pendingScrollToSelected = false
-			noMatchLbl := widget.NewLabel(fmt.Sprintf("No %s match %q.", b.cfg.ItemNounPlural, strings.TrimSpace(searchQuery)))
-			noMatchLbl.Wrapping = fyne.TextWrapWord
-			clearSearchBtn := widget.NewButtonWithIcon("Clear Search", theme.CancelIcon(), func() {
-				if b.searchEntry != nil {
-					b.searchEntry.SetText("")
-					if b.cfg.Window != nil && b.cfg.Window.Canvas() != nil {
-						b.cfg.Window.Canvas().Focus(b.searchEntry)
-					}
-				}
-			})
-			clearSearchBtn.Importance = widget.LowImportance
-			b.sidebarBox.Objects = []fyne.CanvasObject{
-				newPaddingBox(8, 8, 8, 4, container.NewThemeOverride(noMatchLbl, sharedCompactMutedTextTheme)),
-				newPaddingBox(8, 0, 8, 4, clearSearchBtn),
+			b.sidebarRows = b.sidebarRows[:0]
+			b.sidebarList.RecycleAll()
+			b.sidebarList.Hide()
+			if b.sidebarEmptyBox != nil {
+				b.sidebarEmptyLbl.Hide()
+				b.sidebarNoMatch.SetText(fmt.Sprintf("No %s match %q.", b.cfg.ItemNounPlural, strings.TrimSpace(searchQuery)))
+				b.sidebarNoMatch.Show()
+				b.sidebarClearBtn.Show()
+				b.sidebarEmptyBox.Show()
+				b.sidebarBox = b.sidebarEmptyBox
 			}
-			b.sidebarBox.Refresh()
 		} else {
-			sidebarRows := make([]fyne.CanvasObject, 0, len(buckets)*2)
-			pad := sharedCompactActionsTheme.Size(theme.SizeNamePadding)
-			var yAccum, selRowTop, selRowH float32
-			foundSelRow := false
+			rows := b.sidebarRows[:0]
+			selRowIdx := -1
 			for _, gb := range buckets {
 				if len(gb.indices) == 0 {
 					continue
@@ -632,35 +666,36 @@ func (b *botMasterDetailView) render(
 					isExpanded = b.expandedGroups != nil && b.expandedGroups[groupKey]
 				}
 
-				catRow := newActionCategoryRow(gb.title, strconv.Itoa(len(gb.indices)), isExpanded, func() {
-					if searching {
-						if b.searchCollapsedGroups == nil {
-							b.searchCollapsedGroups = make(map[string]bool)
-						}
-						if isExpanded {
-							b.searchCollapsedGroups[groupKey] = true
+				rows = append(rows, botSidebarRowModel{
+					isCategory: true,
+					expanded:   isExpanded,
+					title:      gb.title,
+					badge:      strconv.Itoa(len(gb.indices)),
+					onTap: func() {
+						if searching {
+							if b.searchCollapsedGroups == nil {
+								b.searchCollapsedGroups = make(map[string]bool)
+							}
+							if isExpanded {
+								b.searchCollapsedGroups[groupKey] = true
+							} else {
+								delete(b.searchCollapsedGroups, groupKey)
+							}
 						} else {
-							delete(b.searchCollapsedGroups, groupKey)
+							if b.expandedGroups == nil {
+								b.expandedGroups = make(map[string]bool)
+							}
+							if isExpanded {
+								delete(b.expandedGroups, groupKey)
+							} else {
+								b.expandedGroups[groupKey] = true
+							}
 						}
-					} else {
-						if b.expandedGroups == nil {
-							b.expandedGroups = make(map[string]bool)
+						if b.cfg.OnRefresh != nil {
+							b.cfg.OnRefresh()
 						}
-						if isExpanded {
-							delete(b.expandedGroups, groupKey)
-						} else {
-							b.expandedGroups[groupKey] = true
-						}
-					}
-					if b.cfg.OnRefresh != nil {
-						b.cfg.OnRefresh()
-					}
+					},
 				})
-				sidebarRows = append(sidebarRows, catRow)
-				if yAccum > 0 {
-					yAccum += pad
-				}
-				yAccum += catRow.MinSize().Height
 
 				if isExpanded {
 					for _, itemIdx := range gb.indices {
@@ -669,29 +704,34 @@ func (b *botMasterDetailView) render(
 						if b.firstVisibleID == "" {
 							b.firstVisibleID = itemID
 						}
-						itemRow := newBotBrowserItemRow(it.Title, it.Badge, it.Enabled, itemID == b.selectedID, it.DotColor, func() {
-							b.selectItem(itemID)
-						})
-						sidebarRows = append(sidebarRows, itemRow)
-						if yAccum > 0 {
-							yAccum += pad
-						}
-						rowH := itemRow.MinSize().Height
 						if itemID == b.selectedID {
-							selRowTop = yAccum
-							selRowH = rowH
-							foundSelRow = true
+							selRowIdx = len(rows)
 						}
-						yAccum += rowH
+						rows = append(rows, botSidebarRowModel{
+							isCategory: false,
+							selected:   itemID == b.selectedID,
+							enabled:    it.Enabled,
+							dotColor:   it.DotColor,
+							title:      it.Title,
+							badge:      it.Badge,
+							onTap: func() {
+								b.selectItem(itemID)
+							},
+						})
 					}
 				}
 			}
-			b.sidebarBox.Objects = sidebarRows
-			b.sidebarBox.Refresh()
+			b.sidebarRows = rows
+			if b.sidebarEmptyBox != nil {
+				b.sidebarEmptyBox.Hide()
+			}
+			b.sidebarList.Show()
+			b.sidebarList.RefreshData()
+			b.sidebarBox = b.sidebarList.content
 			if b.pendingScrollToSelected {
 				b.pendingScrollToSelected = false
-				if foundSelRow {
-					scrollSidebarToRow(b.sidebarScroll, selRowTop, selRowH, yAccum)
+				if selRowIdx >= 0 {
+					b.sidebarList.ScrollToIndex(selRowIdx)
 				}
 			}
 		}
@@ -703,18 +743,13 @@ func (b *botMasterDetailView) render(
 			b.renderedDetailID == b.selectedID &&
 			len(b.detailBox.Objects) > 0
 		if !preserve {
-			b.detailBox.Objects = []fyne.CanvasObject{buildDetail(selectedIdx)}
+			b.setDetailSingle(buildDetail(selectedIdx))
 			b.renderedDetailID = b.selectedID
 		}
 	} else {
 		b.renderedDetailID = ""
-		emptyLbl := widget.NewLabel(b.cfg.EmptySelectionText)
-		emptyLbl.Wrapping = fyne.TextWrapWord
-		b.detailBox.Objects = []fyne.CanvasObject{
-			newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyLbl, sharedCompactMutedTextTheme)),
-		}
+		b.setDetailSingle(b.emptySelDetail)
 	}
-	b.detailBox.Refresh()
 	b.refreshContainers()
 }
 

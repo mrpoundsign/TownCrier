@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -32,17 +32,16 @@ type pluginTriggerChoices struct {
 type botTriggerEditor struct {
 	win         fyne.Window
 	session     *app.Session
-	onStatus    func(string)
-	ctx         context.Context
-	cancel      context.CancelFunc
+	onStatus        func(string)
+	bus             *UIBus
+	tasks           *TaskRunner
+	closed          atomic.Bool
 	actToID         map[string]string
 	idToAct         map[string]string
 	plugChoices     pluginTriggerChoices
 	onLayoutChanged func()
 
-	mu                   sync.RWMutex
 	syncing              bool
-	fetchGen             atomic.Uint64
 	allOBSInputOpts      []string
 	rewardOptions        []string
 	rewardDisplayToValue map[string]string
@@ -99,13 +98,14 @@ func newBotTriggerEditor(
 	existingGroups []string,
 	onStatus func(string),
 ) *botTriggerEditor {
-	ctx, cancel := context.WithCancel(context.Background())
+	bus := NewUIBus()
+	tasks := NewTaskRunner(context.Background(), bus)
 	ed := &botTriggerEditor{
 		win:                  win,
 		session:              sess,
 		onStatus:             onStatus,
-		ctx:                  ctx,
-		cancel:               cancel,
+		bus:                  bus,
+		tasks:                tasks,
 		actToID:              actLabelToID,
 		idToAct:              actIDToLabel,
 		plugChoices:          plugChoices,
@@ -118,13 +118,19 @@ func newBotTriggerEditor(
 	return ed
 }
 
-// Close cancels any in-flight reward discovery request and waits for active fyne.Do renders.
+// Close cancels any in-flight reward discovery request.
 func (e *botTriggerEditor) Close() {
-	if e.cancel != nil {
-		e.cancel()
+	e.closed.Store(true)
+	if e.tasks != nil {
+		if testing.Testing() {
+			e.tasks.CloseWithTimeout(2 * time.Second)
+		} else {
+			e.tasks.Close()
+		}
 	}
-	uiRenderMu.Lock()
-	uiRenderMu.Unlock() //nolint:staticcheck // barrier ensuring any in-flight fyne.Do batch completes before Close returns
+	if e.bus != nil {
+		e.bus.Close()
+	}
 }
 
 // CanvasObject returns the trigger editor UI container.
@@ -243,11 +249,8 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels, exis
 		if e.syncing {
 			return
 		}
-		e.mu.RLock()
-		all := slices.Clone(e.allOBSInputOpts)
-		e.mu.RUnlock()
 		e.syncing = true
-		e.obsInputEntry.SetOptions(filterSelectOptions(all, val))
+		e.obsInputEntry.SetOptions(filterSelectOptions(e.allOBSInputOpts, val))
 		e.syncing = false
 	}
 	e.obsInputRefBtn = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
@@ -296,19 +299,16 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels, exis
 		if e.syncing {
 			return
 		}
-		e.mu.RLock()
 		mapped, ok := e.rewardDisplayToValue[val]
-		all := slices.Clone(e.rewardOptions)
-		e.mu.RUnlock()
 		if ok && mapped != val {
 			e.syncing = true
 			e.rewardEntry.SetText(mapped)
-			e.rewardEntry.SetOptions(filterSelectOptions(all, mapped))
+			e.rewardEntry.SetOptions(filterSelectOptions(e.rewardOptions, mapped))
 			e.syncing = false
 			return
 		}
 		e.syncing = true
-		e.rewardEntry.SetOptions(filterSelectOptions(all, val))
+		e.rewardEntry.SetOptions(filterSelectOptions(e.rewardOptions, val))
 		e.syncing = false
 	}
 
@@ -472,10 +472,7 @@ func (e *botTriggerEditor) selectedOBSEventKey() string {
 }
 
 func (e *botTriggerEditor) selectedEventKey() string {
-	e.mu.RLock()
-	k, ok := e.eventLabelToKey[e.eventSelect.Selected]
-	e.mu.RUnlock()
-	if ok {
+	if k, ok := e.eventLabelToKey[e.eventSelect.Selected]; ok {
 		return k
 	}
 	return strings.TrimSpace(e.eventSelect.Selected)
@@ -513,10 +510,8 @@ func (e *botTriggerEditor) syncEventOptions(preferredKey string) {
 	}
 
 	sortStringsNaturalFold(opts)
-	e.mu.Lock()
 	e.eventLabelToKey = l2k
 	e.eventKeyToLabel = k2l
-	e.mu.Unlock()
 
 	e.syncing = true
 	e.eventSelect.Options = opts
@@ -604,10 +599,8 @@ func (e *botTriggerEditor) syncSectionVisibility(forceRefresh bool) {
 func (e *botTriggerEditor) setRewardSuggestions(opts []string, displayToVal map[string]string, hint string) {
 	sortedOpts := slices.Clone(opts)
 	sortStringsNaturalFold(sortedOpts)
-	e.mu.Lock()
 	e.rewardOptions = sortedOpts
 	e.rewardDisplayToValue = displayToVal
-	e.mu.Unlock()
 	prevSync := e.syncing
 	e.syncing = true
 	e.rewardEntry.SetOptions(filterSelectOptions(sortedOpts, e.rewardEntry.Text))
@@ -619,7 +612,7 @@ func (e *botTriggerEditor) setRewardSuggestions(opts []string, displayToVal map[
 func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 	plat := strings.ToLower(strings.TrimSpace(e.selectedPlatformKey()))
 	evKey := strings.ToLower(strings.TrimSpace(e.selectedEventKey()))
-	gen := e.fetchGen.Add(1)
+	e.tasks.CancelKey("item_suggestions")
 
 	switch {
 	case evKey == "cheer":
@@ -685,18 +678,16 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 			return
 		}
 		e.rewardRefreshBtn.Enable()
-		go func() {
-			reqCtx, cancel := context.WithTimeout(e.ctx, 4*time.Second)
+		e.tasks.RunLatest("item_suggestions", func(parentCtx context.Context) UIEvent {
+			reqCtx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
 			defer cancel()
 			rewards, err := e.session.ListTwitchCustomRewards(reqCtx)
-			if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
-				return
+			if parentCtx.Err() != nil {
+				return nil
 			}
 			if err != nil {
-				fyne.Do(func() {
-					uiRenderMu.Lock()
-					defer uiRenderMu.Unlock()
-					if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
+				return uiPostEvent{fn: func() {
+					if e.closed.Load() {
 						return
 					}
 					if forceRefresh && e.onStatus != nil {
@@ -704,8 +695,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 					}
 					e.rewardHintLbl.SetText("Connect Twitch OAuth (with broadcaster Channel Points access) to list custom rewards, or type a reward title.")
 					e.Relayout()
-				})
-				return
+				}}
 			}
 			opts := make([]string, 0, len(rewards)+len(autoOpts))
 			nextMap := make(map[string]string, len(rewards)+len(autoOpts))
@@ -718,15 +708,13 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 				opts = append(opts, a)
 				nextMap[a] = a
 			}
-			fyne.Do(func() {
-				uiRenderMu.Lock()
-				defer uiRenderMu.Unlock()
-				if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
+			return uiPostEvent{fn: func() {
+				if e.closed.Load() {
 					return
 				}
 				e.setRewardSuggestions(opts, nextMap, fmt.Sprintf("Loaded %d Twitch custom reward(s) + automatic rewards. Type or pick one.", len(rewards)))
-			})
-		}()
+			}}
+		})
 
 	case evKey == "redemption" && plat == "kick":
 		e.rewardRefreshBtn.Show()
@@ -738,17 +726,15 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 			return
 		}
 		e.rewardRefreshBtn.Enable()
-		go func() {
-			reqCtx, cancel := context.WithTimeout(e.ctx, 4*time.Second)
+		e.tasks.RunLatest("item_suggestions", func(parentCtx context.Context) UIEvent {
+			reqCtx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
 			defer cancel()
 			rewards, err := e.session.ListKickCustomRewards(reqCtx)
-			if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
-				return
+			if parentCtx.Err() != nil {
+				return nil
 			}
-			fyne.Do(func() {
-				uiRenderMu.Lock()
-				defer uiRenderMu.Unlock()
-				if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
+			return uiPostEvent{fn: func() {
+				if e.closed.Load() {
 					return
 				}
 				if err != nil {
@@ -770,8 +756,8 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 					nextMap[lbl] = rw.Title
 				}
 				e.setRewardSuggestions(opts, nextMap, fmt.Sprintf("Loaded %d Kick channel reward(s).", len(rewards)))
-			})
-		}()
+			}}
+		})
 
 	default:
 		e.rewardRefreshBtn.Hide()
@@ -780,9 +766,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 }
 
 func (e *botTriggerEditor) setOBSInputOptions(opts []string) {
-	e.mu.Lock()
 	e.allOBSInputOpts = slices.Clone(opts)
-	e.mu.Unlock()
 	if e.obsInputEntry == nil {
 		return
 	}
@@ -799,6 +783,7 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 	obsKey := e.selectedOBSEventKey()
 	isScene := obsKey == "CurrentProgramSceneChanged" || obsKey == "CurrentPreviewSceneChanged"
 	if e.session == nil || e.session.OBSClient() == nil || !e.session.OBSClient().IsConnected() {
+		e.tasks.CancelKey("obs_suggestions")
 		e.setOBSInputOptions(nil)
 		if isScene {
 			e.obsInputHintLbl.SetText("Optional: filter by OBS scene name (connect to OBS to pick from your scenes, or leave blank for any).")
@@ -826,31 +811,29 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 	}
 
 	if !forceRefresh {
+		e.tasks.CancelKey("obs_suggestions")
 		applySnap()
 		return
 	}
 
-	gen := e.fetchGen.Add(1)
-	go func() {
-		reqCtx, cancel := context.WithTimeout(e.ctx, 4*time.Second)
+	e.tasks.RunLatest("obs_suggestions", func(parentCtx context.Context) UIEvent {
+		reqCtx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
 		defer cancel()
 		if isScene {
 			_, _ = client.ListScenes(reqCtx, true)
 		} else {
 			_, _ = client.ListInputs(reqCtx, true)
 		}
-		if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
-			return
+		if parentCtx.Err() != nil {
+			return nil
 		}
-		fyne.Do(func() {
-			uiRenderMu.Lock()
-			defer uiRenderMu.Unlock()
-			if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
+		return uiPostEvent{fn: func() {
+			if e.closed.Load() {
 				return
 			}
 			applySnap()
-		})
-	}()
+		}}
+	})
 }
 
 // ApplyTo writes the trigger configuration from the editor widgets onto dst.
@@ -867,11 +850,9 @@ func (e *botTriggerEditor) ApplyTo(dst *config.BotTriggerDef) {
 		dst.EventKind = e.selectedEventKey()
 
 		rawFilter := strings.TrimSpace(e.rewardEntry.Text)
-		e.mu.RLock()
 		if mapped, ok := e.rewardDisplayToValue[rawFilter]; ok {
 			rawFilter = mapped
 		}
-		e.mu.RUnlock()
 		dst.RewardFilter = strings.TrimSpace(rawFilter)
 		dst.ItemFilterMode = botOptionKey(botItemFilterModeOptions, e.filterModeSelect.Selected)
 		if dst.ItemFilterMode == "" {

@@ -73,6 +73,7 @@ func TestPresentDiscoveredWorkersSingleBeaconRequiresConfirmation(t *testing.T) 
 	sv := NewSettingsView(w, cfg, nil, nil)
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureTabBuilt(sv.remoteTabItem)
 	t.Cleanup(sv.Close)
 
 	sv.presentDiscoveredWorkers([]remote.DiscoveryBeacon{{
@@ -113,6 +114,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 	sv.SetModelDir(t.TempDir())
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureTabBuilt(sv.remoteTabItem)
 	t.Cleanup(sv.Close)
 
 	// Re-selecting the same host preserves the existing auth token.
@@ -193,6 +195,7 @@ func TestRemoteTranslateModelManagedByServerLabel(t *testing.T) {
 	sv := NewSettingsView(w, cfg, nil, nil)
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureTabBuilt(sv.remoteTabItem)
 	t.Cleanup(sv.Close)
 
 	if sv.remoteTranslateModelLbl == nil || !strings.Contains(sv.remoteTranslateModelLbl.Text, "disabled") {
@@ -298,6 +301,7 @@ func TestStrictRemoteLockingAcrossTTSSTTAndTranslation(t *testing.T) {
 	sv := NewSettingsView(w, cfg, nil, nil)
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureAllTabsBuilt()
 	t.Cleanup(sv.Close)
 	sv.syncRemoteControlsFromConfig()
 
@@ -508,6 +512,7 @@ func TestApplyRemoteConfigReloadsTTSEngineOnTokenChange(t *testing.T) {
 	sv.SetModelDir(t.TempDir())
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureTabBuilt(sv.remoteTabItem)
 	t.Cleanup(sv.Close)
 
 	sv.remoteTokenEntry.Text = "secret-2"

@@ -1,13 +1,14 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -604,9 +605,10 @@ type overlayCanvasEditor struct {
 	stage     *unifiedCanvasStage
 	layersBox *fyne.Container
 
-	mu            sync.Mutex
-	saveTimer     *time.Timer
-	closed        bool
+	bus           *UIBus
+	ownBus        bool
+	tasks         *TaskRunner
+	closed        atomic.Bool
 	syncing       bool
 	canvasW       int
 	canvasH       int
@@ -627,8 +629,19 @@ var unifiedCanvasPresetOptions = []string{
 }
 
 func newOverlayCanvasEditor(settings *SettingsView) *overlayCanvasEditor {
+	var bus *UIBus
+	ownBus := false
+	if settings != nil {
+		bus = settings.ensureBus()
+	} else {
+		bus = NewUIBus()
+		ownBus = true
+	}
 	e := &overlayCanvasEditor{
 		settings:  settings,
+		bus:       bus,
+		ownBus:    ownBus,
+		tasks:     NewTaskRunner(context.Background(), bus),
 		syncing:   true,
 		canvasW:   1920,
 		canvasH:   1080,
@@ -1367,12 +1380,9 @@ func (e *overlayCanvasEditor) syncRowLabels() {
 }
 
 func (e *overlayCanvasEditor) resetToDefaults() {
-	e.mu.Lock()
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	if e.tasks != nil {
+		e.tasks.CancelKey("save")
 	}
-	e.mu.Unlock()
 
 	e.canvasW = 1920
 	e.canvasH = 1080
@@ -1390,47 +1400,41 @@ func (e *overlayCanvasEditor) Close() {
 	if e == nil {
 		return
 	}
-	e.mu.Lock()
-	e.closed = true
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	e.closed.Store(true)
+	if e.tasks != nil {
+		e.tasks.Close()
 	}
-	e.mu.Unlock()
+	if e.ownBus && e.bus != nil {
+		e.bus.Close()
+		e.ownBus = false
+	}
+}
+
+func (e *overlayCanvasEditor) hasPendingSave() bool {
+	return e != nil && e.tasks != nil && e.tasks.PendingKeyCount() > 0
 }
 
 func (e *overlayCanvasEditor) scheduleSave(statusMsg string) {
+	if e.closed.Load() {
+		return
+	}
 	w := e.canvasW
 	h := e.canvasH
 	layoutJSON := ws.MarshalUnifiedLayout(e.layoutMap)
 
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return
-	}
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-	}
-	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
-		e.mu.Lock()
-		closed := e.closed
-		e.mu.Unlock()
-		if closed {
-			return
+	e.tasks.RunDebounced("save", 150*time.Millisecond, func(ctx context.Context) UIEvent {
+		if e.closed.Load() || ctx.Err() != nil {
+			return nil
 		}
 		e.persistSnapshot(w, h, layoutJSON, statusMsg, true)
+		return nil
 	})
-	e.mu.Unlock()
 }
 
 func (e *overlayCanvasEditor) commitNow(statusMsg string) {
-	e.mu.Lock()
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
-		e.saveTimer = nil
+	if e.tasks != nil {
+		e.tasks.CancelKey("save")
 	}
-	e.mu.Unlock()
 
 	layoutJSON := ws.MarshalUnifiedLayout(e.layoutMap)
 	e.persistSnapshot(e.canvasW, e.canvasH, layoutJSON, statusMsg, false)
@@ -1448,8 +1452,12 @@ func (e *overlayCanvasEditor) persistSnapshot(w, h int, layoutJSON, statusMsg st
 		}
 		if statusMsg != "" {
 			if asyncUI {
-				if fyne.CurrentApp() != nil {
-					fyne.Do(func() { e.settings.setStatus(statusMsg) })
+				if !e.closed.Load() && e.bus != nil {
+					e.bus.Post(func() {
+						if !e.closed.Load() {
+							e.settings.setStatus(statusMsg)
+						}
+					})
 				}
 			} else {
 				e.settings.setStatus(statusMsg)
@@ -1468,8 +1476,12 @@ func (e *overlayCanvasEditor) persistSnapshot(w, h int, layoutJSON, statusMsg st
 		}
 	}
 	if asyncUI {
-		if fyne.CurrentApp() != nil {
-			fyne.Do(applyAndNotify)
+		if !e.closed.Load() && e.bus != nil {
+			e.bus.Post(func() {
+				if !e.closed.Load() {
+					applyAndNotify()
+				}
+			})
 		}
 	} else {
 		applyAndNotify()
