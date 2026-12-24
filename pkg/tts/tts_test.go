@@ -1096,3 +1096,67 @@ func TestLocalKokoroONNXMetadataMatchesStaticMap(t *testing.T) {
 	}
 }
 
+func TestMultiEngineResolveKokoroIntlCrossRouting(t *testing.T) {
+	kokoroEng := &SherpaEngine{family: ModelKokoro, numSpk: 54}
+	m := &MultiEngine{
+		engines: map[string]*SherpaEngine{
+			ModelKokoro: kokoroEng,
+		},
+		order:         []string{ModelKokoro},
+		primaryFamily: ModelKokoro,
+	}
+
+	if got := m.FamilyNumSpeakers(ModelKokoro); got != 54 {
+		t.Fatalf("FamilyNumSpeakers(kokoro) = %d, want 54", got)
+	}
+	if got := m.FamilyNumSpeakers(ModelKokoroIntl); got != 54 {
+		t.Fatalf("FamilyNumSpeakers(kokoro_intl) = %d, want 54", got)
+	}
+
+	for _, voiceID := range []string{
+		"kokoro_intl:pm_alex",
+		"pm_alex",
+		"Alex — Portuguese Male (kokoro_intl:pm_alex)",
+	} {
+		eng, resolved, err := m.resolveEngineAndVoice(voiceID)
+		if err != nil {
+			t.Fatalf("resolveEngineAndVoice(%q) error: %v", voiceID, err)
+		}
+		if eng != kokoroEng {
+			t.Fatalf("resolveEngineAndVoice(%q) returned wrong engine", voiceID)
+		}
+		if resolved != voiceID {
+			t.Fatalf("resolveEngineAndVoice(%q) = %q, want unchanged", voiceID, resolved)
+		}
+	}
+
+	// Unrelated unloaded family still falls back to primary engine.
+	eng, resolved, err := m.resolveEngineAndVoice("supertonic:m1")
+	if err != nil {
+		t.Fatalf("resolveEngineAndVoice(supertonic:m1) error: %v", err)
+	}
+	if eng != kokoroEng || resolved == "supertonic:m1" {
+		t.Fatalf("expected unloaded supertonic voice to fall back to primary kokoro engine, got resolved=%q", resolved)
+	}
+
+	// Reverse cross-routing: only kokoro_intl loaded serves kokoro English voices.
+	intlEng := &SherpaEngine{family: ModelKokoroIntl, numSpk: 54}
+	mRev := &MultiEngine{
+		engines: map[string]*SherpaEngine{
+			ModelKokoroIntl: intlEng,
+		},
+		order:         []string{ModelKokoroIntl},
+		primaryFamily: ModelKokoroIntl,
+	}
+	eng, resolved, err = mRev.resolveEngineAndVoice("am_adam")
+	if err != nil {
+		t.Fatalf("reverse resolveEngineAndVoice(am_adam) error: %v", err)
+	}
+	if eng != intlEng || resolved != "am_adam" {
+		t.Fatalf("expected kokoro_intl engine with unchanged am_adam, got resolved=%q", resolved)
+	}
+	if got := mRev.FamilyNumSpeakers(ModelKokoro); got != 54 {
+		t.Fatalf("reverse FamilyNumSpeakers(kokoro) = %d, want 54", got)
+	}
+}
+

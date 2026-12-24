@@ -193,6 +193,13 @@ func (e *RemoteEngine) Voices() []string {
 				add(v.ID)
 			}
 		}
+		if fam == ModelKokoro && (info.NumSpeakers == 0 || info.NumSpeakers >= 53) {
+			if intlSpec, ok := ModelSpecByID(ModelKokoroIntl); ok {
+				for _, v := range intlSpec.Voices {
+					add(v.ID)
+				}
+			}
+		}
 	}
 	for _, b := range CustomVoiceBlends() {
 		add(b.ID)

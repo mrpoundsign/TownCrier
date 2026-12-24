@@ -371,3 +371,41 @@ func TestRemoteEnginePushCustomBlendsPreservesEnsureSTT(t *testing.T) {
 		t.Fatal("expected EnsureTranslate=true preserved after PushCustomBlends")
 	}
 }
+
+func TestRemoteEngineVoicesIncludesKokoroIntlWhenMultilingual(t *testing.T) {
+	cli, err := remote.NewClient("http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	remEng, err := NewRemoteEngine(cli, []string{ModelKokoro})
+	if err != nil {
+		t.Fatalf("NewRemoteEngine: %v", err)
+	}
+
+	// Before initial connect (NumSpeakers == 0), assume multilingual Kokoro catalog.
+	if voices := remEng.Voices(); !slices.Contains(voices, "kokoro_intl:pm_alex") {
+		t.Fatalf("expected kokoro_intl:pm_alex in RemoteEngine.Voices() before connect, got %d voices", len(voices))
+	}
+
+	// When server reports multilingual Kokoro (54 speakers), include kokoro_intl voices.
+	cli.UpdateInfoFromResponse(remote.InfoResponse{
+		State:       remote.StateReady,
+		Voices:      []string{"af", "am_adam"},
+		NumSpeakers: 54,
+	})
+	if voices := remEng.Voices(); !slices.Contains(voices, "kokoro_intl:pm_alex") {
+		t.Fatalf("expected kokoro_intl:pm_alex when server NumSpeakers=54, got %v", voices)
+	}
+
+	// When server reports legacy v0.19 English-only Kokoro (11 speakers), omit kokoro_intl voices.
+	cli.UpdateInfoFromResponse(remote.InfoResponse{
+		State:       remote.StateReady,
+		Voices:      []string{"af", "am_adam"},
+		NumSpeakers: 11,
+	})
+	if voices := remEng.Voices(); slices.Contains(voices, "kokoro_intl:pm_alex") {
+		t.Fatalf("did not expect kokoro_intl:pm_alex when server NumSpeakers=11, got %v", voices)
+	}
+}
