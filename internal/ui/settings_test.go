@@ -1331,16 +1331,24 @@ func TestSettingsView_GranularWebServerAndOverlayToggles(t *testing.T) {
 	if view.wsChatOverlayTikTokLikesCounterCheck == nil || view.wsChatOverlayTikTokLikesCounterCheck.Checked {
 		t.Fatal("expected wsChatOverlayTikTokLikesCounterCheck to default to unchecked (false)")
 	}
-	if view.wsChatOverlayTikTokLikesFeedCheck == nil || view.wsChatOverlayTikTokLikesFeedCheck.Checked {
-		t.Fatal("expected wsChatOverlayTikTokLikesFeedCheck to default to unchecked (false)")
+	if view.wsChatOverlayTikTokLikesModeSelect == nil || view.wsChatOverlayTikTokLikesModeSelect.Selected != "Off" {
+		t.Fatalf("expected wsChatOverlayTikTokLikesModeSelect to default to 'Off', got %v", view.wsChatOverlayTikTokLikesModeSelect)
 	}
 	view.wsChatOverlayTikTokLikesCounterCheck.SetChecked(true)
 	if !sess.Config().WebSocket.ChatOverlayShowTikTokLikesCounter {
 		t.Fatal("expected ChatOverlayShowTikTokLikesCounter to be true after checking wsChatOverlayTikTokLikesCounterCheck")
 	}
-	view.wsChatOverlayTikTokLikesFeedCheck.SetChecked(true)
-	if !sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed {
-		t.Fatal("expected ChatOverlayShowTikTokLikesFeed to be true after checking wsChatOverlayTikTokLikesFeedCheck")
+	view.wsChatOverlayTikTokLikesModeSelect.SetSelected("Bottom Popup (Compact)")
+	if sess.Config().WebSocket.ChatOverlayTikTokLikesMode != config.TikTokLikesModeTicker || !sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed {
+		t.Fatalf("expected ticker mode and legacy flag true, got mode=%q feed=%v", sess.Config().WebSocket.ChatOverlayTikTokLikesMode, sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed)
+	}
+	view.wsChatOverlayTikTokLikesModeSelect.SetSelected("Chat Feed Rows (Debounced)")
+	if sess.Config().WebSocket.ChatOverlayTikTokLikesMode != config.TikTokLikesModeFeed || !sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed {
+		t.Fatalf("expected feed mode and legacy flag true, got mode=%q feed=%v", sess.Config().WebSocket.ChatOverlayTikTokLikesMode, sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed)
+	}
+	view.wsChatOverlayTikTokLikesModeSelect.SetSelected("Off")
+	if sess.Config().WebSocket.ChatOverlayTikTokLikesMode != config.TikTokLikesModeOff || sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed {
+		t.Fatalf("expected off mode and legacy flag false, got mode=%q feed=%v", sess.Config().WebSocket.ChatOverlayTikTokLikesMode, sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed)
 	}
 	if view.wsChatOverlayGroupCheck == nil || view.wsChatOverlayGroupCheck.Checked {
 		t.Fatal("expected wsChatOverlayGroupCheck to default to unchecked (false)")

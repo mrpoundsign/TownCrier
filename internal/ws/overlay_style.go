@@ -345,12 +345,12 @@ func (s ChatTTSOverlayStyle) GenerateCSS() string {
 	}
 	if !s.ShowCardBorders {
 		lines = append(lines,
-			".msg, .msg.paid, .msg.like, .card { border-color: transparent !important; box-shadow: none !important; }",
-			".text, .user, .speaker, .caption { text-shadow: 0 2px 4px rgba(0,0,0,0.9) !important; }",
+			".msg, .msg.paid, .msg.like, .like-ticker, .card { border-color: transparent !important; box-shadow: none !important; }",
+			".text, .like-ticker-text, .user, .speaker, .caption { text-shadow: 0 2px 4px rgba(0,0,0,0.9) !important; }",
 		)
 	}
 	if s.BgOpacity <= 0 {
-		lines = append(lines, ".msg, .card { backdrop-filter: none !important; }")
+		lines = append(lines, ".msg, .like-ticker, .card { backdrop-filter: none !important; }")
 	}
 	if s.PaidBgOpacity <= 0 {
 		lines = append(lines, ".msg.paid { backdrop-filter: none !important; }")

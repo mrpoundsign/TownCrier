@@ -559,7 +559,8 @@ type WebSocketConfig struct {
 	ChatOverlaySummaryPosition        string `json:"chat_overlay_summary_position,omitempty"`         // "bottom" (default) or "top"
 	ChatOverlayScrollDirection        string `json:"chat_overlay_scroll_direction,omitempty"`         // "up" (default, newest at bottom) or "down" (newest at top)
 	ChatOverlayShowTikTokLikesCounter bool   `json:"chat_overlay_show_tiktok_likes_counter,omitempty"` // Whether /overlay/chat displays the live TikTok total likes counter
-	ChatOverlayShowTikTokLikesFeed    bool   `json:"chat_overlay_show_tiktok_likes_feed,omitempty"`    // Whether /overlay/chat displays debounced TikTok like feed rows
+	ChatOverlayShowTikTokLikesFeed    bool   `json:"chat_overlay_show_tiktok_likes_feed,omitempty"`    // Legacy flag (migrated to ChatOverlayTikTokLikesMode="ticker" when unset)
+	ChatOverlayTikTokLikesMode        string `json:"chat_overlay_tiktok_likes_mode,omitempty"`         // "off" (default), "ticker" (bottom popup), or "feed" (debounced chat rows)
 	ChatOverlayFadeSeconds            int    `json:"chat_overlay_fade_seconds,omitempty"`             // Auto-fade chat overlay rows after N seconds (0 = never fade)
 	ChatOverlayGroupMessages          bool   `json:"chat_overlay_group_messages,omitempty"`           // Whether /overlay/chat groups consecutive messages from the same user
 	SubtitlesOverlayEnabled bool                          `json:"subtitles_overlay_enabled,omitempty"` // OBS Multi-Language Voice Subtitles Overlay (/overlay/subtitles)
@@ -614,7 +615,35 @@ const (
 
 	PresetToggleOn  = "on"
 	PresetToggleOff = "off"
+
+	TikTokLikesModeOff    = "off"
+	TikTokLikesModeTicker = "ticker"
+	TikTokLikesModeFeed   = "feed"
 )
+
+// NormalizeChatOverlayTikTokLikesMode returns "ticker", "feed", or "off" (default) for the OBS Chat Overlay TikTok likes display mode.
+func NormalizeChatOverlayTikTokLikesMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case TikTokLikesModeTicker, "popup", "bottom", "compact":
+		return TikTokLikesModeTicker
+	case TikTokLikesModeFeed, "rows", "chat":
+		return TikTokLikesModeFeed
+	default:
+		return TikTokLikesModeOff
+	}
+}
+
+// EffectiveChatOverlayTikTokLikesMode resolves the active TikTok likes display mode,
+// migrating legacy ChatOverlayShowTikTokLikesFeed=true configs to TikTokLikesModeTicker when the new field is unset.
+func (w WebSocketConfig) EffectiveChatOverlayTikTokLikesMode() string {
+	if strings.TrimSpace(w.ChatOverlayTikTokLikesMode) != "" {
+		return NormalizeChatOverlayTikTokLikesMode(w.ChatOverlayTikTokLikesMode)
+	}
+	if w.ChatOverlayShowTikTokLikesFeed {
+		return TikTokLikesModeTicker
+	}
+	return TikTokLikesModeOff
+}
 
 // NormalizeChatOverlayFadeSeconds clamps the OBS chat overlay auto-fade duration to 0..3600 seconds (0 = never fade).
 func NormalizeChatOverlayFadeSeconds(sec int) int {
@@ -3370,6 +3399,9 @@ func migrate(cfg *Config) error {
 	}
 	if strings.TrimSpace(cfg.WebSocket.ChatOverlayScrollDirection) != "" {
 		cfg.WebSocket.ChatOverlayScrollDirection = NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection)
+	}
+	if strings.TrimSpace(cfg.WebSocket.ChatOverlayTikTokLikesMode) != "" {
+		cfg.WebSocket.ChatOverlayTikTokLikesMode = NormalizeChatOverlayTikTokLikesMode(cfg.WebSocket.ChatOverlayTikTokLikesMode)
 	}
 
 	if strings.TrimSpace(cfg.UIScale) == "" {

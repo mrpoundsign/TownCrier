@@ -70,7 +70,11 @@
     transform: scale(1.07);
     box-shadow: 0 0 12px rgba(254, 44, 85, 0.45);
   }
+  .summary-bar {
+    order: 1;
+  }
   .feed {
+    order: 2;
     flex: 1;
     min-height: 0;
     display: flex;
@@ -79,11 +83,63 @@
     gap: 6px;
     overflow: hidden;
   }
+  .like-ticker {
+    order: 3;
+    display: none;
+    flex: 0 0 auto;
+    align-items: center;
+    min-width: 0;
+    background: var(--bg-row);
+    border: 1px solid var(--border-row);
+    border-radius: var(--card-radius);
+    padding: 5px 10px;
+    font-size: 0.88em;
+    line-height: 1.3;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+    backdrop-filter: blur(8px);
+    white-space: nowrap;
+    overflow: hidden;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 280ms ease, transform 280ms ease;
+  }
+  .like-ticker.visible {
+    display: flex;
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .like-ticker.fading {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  .like-ticker .user {
+    flex-shrink: 0;
+  }
+  .like-ticker-text {
+    color: var(--text);
+    opacity: 0.88;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .like-ticker .status {
+    float: none;
+    margin-left: auto;
+    padding-left: 8px;
+    flex-shrink: 0;
+    transition: transform 180ms ease;
+  }
+  .like-ticker .status.pulse {
+    transform: scale(1.22);
+  }
   .wrapper.summary-bottom .feed {
     order: 1;
   }
-  .wrapper.summary-bottom .summary-bar {
+  .wrapper.summary-bottom .like-ticker {
     order: 2;
+  }
+  .wrapper.summary-bottom .summary-bar {
+    order: 3;
   }
   .feed.scroll-down {
     justify-content: flex-start;
@@ -235,6 +291,7 @@
 <div class="wrapper">
   <div id="summaryBar" class="summary-bar"></div>
   <div id="feed" class="feed" role="log" aria-live="polite"></div>
+  <div id="likeTicker" class="like-ticker" aria-live="polite"></div>
 </div>
 <script src="/overlay/assets/emotes.js"></script>
 <script>
@@ -247,6 +304,7 @@
   const groupParam = (params.get('group') || '').trim().toLowerCase();
   const likesParam = (params.get('likes') || '').toLowerCase();
   const likesFeedParam = (params.get('likes_feed') || '').toLowerCase();
+  const likesModeParam = (params.get('likes_mode') || '').trim().toLowerCase();
   const token = params.get('token') || '';
   const maxRows = Math.min(100, Math.max(5, parseInt(params.get('limit') || '25', 10) || 25));
   const fadeParamRaw = params.get('fade');
@@ -256,6 +314,7 @@
   const wrapperEl = document.querySelector('.wrapper');
   const summaryBar = document.getElementById('summaryBar');
   const feed = document.getElementById('feed');
+  const likeTickerEl = document.getElementById('likeTicker');
   const baseScaleStyleEl = document.getElementById('baseOverlayScale');
   const customStyleEl = document.getElementById('customOverlayCSS');
   let showSummary = false;
@@ -264,9 +323,16 @@
   let groupMessages = false;
   let showTikTokLikesCounter = false;
   let showTikTokLikesFeed = false;
+  let tikTokLikesMode = 'off';
   let showUserAvatars = false;
   let tiktokLikesTotal = 0;
   let likesPulseTimer = null;
+  const likeTickerCtrl = window.TownCrierOverlay.createLikeTickerController({
+    el: likeTickerEl,
+    hideDelayMs: 5000,
+    getShowUserAvatars: function() { return showUserAvatars; },
+    getToken: function() { return token; }
+  });
   let summaryState = {};
   let fadeSec = hasFadeOverride ? fadeOverrideSec : 0;
   let activeSessionID = 0;
@@ -310,6 +376,7 @@
   function clearFeed() {
     clearFadeTimers();
     feed.innerHTML = '';
+    likeTickerCtrl.clear();
   }
 
   function scheduleFadeTimer(fn, delayMs) {
@@ -471,6 +538,7 @@
     if (groupParam) q.set('group', groupParam);
     if (likesParam) q.set('likes', likesParam);
     if (likesFeedParam) q.set('likes_feed', likesFeedParam);
+    if (likesModeParam) q.set('likes_mode', likesModeParam);
     q.set('limit', String(maxRows));
     if (token) q.set('token', token);
     return q.toString();
@@ -507,7 +575,11 @@
         applyChatLayout(snap.summary_position, snap.scroll_direction);
         showTikTokLikesCounter = !!snap.show_tiktok_likes_counter;
         showTikTokLikesFeed = !!snap.show_tiktok_likes_feed;
+        tikTokLikesMode = String(snap.tiktok_likes_mode || (showTikTokLikesFeed ? 'ticker' : 'off')).trim().toLowerCase();
         showUserAvatars = !!snap.show_user_avatars;
+        if (tikTokLikesMode !== 'ticker') {
+          likeTickerCtrl.clear();
+        }
         tiktokLikesTotal = Math.max(0, Number(snap.tiktok_likes_total || 0));
         summaryState = snap.summary || {};
         renderSummary(summaryState, false);
@@ -563,6 +635,7 @@
       try { chatES.close(); } catch (_) {}
       chatES = null;
     }
+    likeTickerCtrl.clear();
   }
   window.addEventListener('beforeunload', closeStream);
   window.addEventListener('pagehide', closeStream);
@@ -585,7 +658,14 @@
       const increased = nextTotal > tiktokLikesTotal;
       tiktokLikesTotal = nextTotal;
       renderSummary(summaryState, increased);
+    } else if (ev.kind === 'tiktok_like_ticker' && ev.tiktok_like_ticker) {
+      if (tikTokLikesMode === 'ticker') {
+        likeTickerCtrl.show(ev.tiktok_like_ticker);
+      }
     } else if (ev.kind === 'append' && ev.entry) {
+      if (String(ev.entry.id || '').indexOf('tt-like-feed-') === 0 && tikTokLikesMode !== 'feed') {
+        return;
+      }
       const entrySID = Number(ev.entry.session_id || 0);
       if (sessionMode !== 'all' && entrySID > 0 && entrySID !== activeSessionID) {
         activeSessionID = entrySID;

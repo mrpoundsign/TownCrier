@@ -1266,6 +1266,7 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("websocket", "obs overlay api token port host lan dual pc")
 	addIf("overlay host", "lan dual pc network ip browser source")
 	addIf("tiktok live likes", "tiktok likes counter feed heart tap obs chat overlay")
+	addIf("tiktok likes display", "tiktok likes popup ticker bottom compact feed rows heart tap obs chat overlay")
 	addIf("events & likes bar", "summary banner position top bottom likes counter obs chat overlay")
 	addIf("chat scroll direction", "scroll up down newest top bottom order obs chat overlay")
 	addIf("default chat scroll direction", "log window live log scroll up down newest top bottom order")

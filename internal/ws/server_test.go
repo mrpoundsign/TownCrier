@@ -1320,6 +1320,70 @@ func TestOverlayAvatarEndpointTikTokLikesStreamAndQueryOverrides(t *testing.T) {
 	}
 }
 
+func TestOverlayChatTikTokLikesModeOverridesAndTickerJSON(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
+	srv.SetFeatures(false, false, true)
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	baseURL := "http://" + srv.Addr()
+	cases := []struct {
+		query    string
+		wantMode string
+		wantFeed bool
+	}{
+		{query: "", wantMode: config.TikTokLikesModeOff, wantFeed: false},
+		{query: "?likes_mode=ticker", wantMode: config.TikTokLikesModeTicker, wantFeed: true},
+		{query: "?likes_mode=feed", wantMode: config.TikTokLikesModeFeed, wantFeed: true},
+		{query: "?likes_mode=off", wantMode: config.TikTokLikesModeOff, wantFeed: false},
+		{query: "?likes_feed=ticker", wantMode: config.TikTokLikesModeTicker, wantFeed: true},
+		{query: "?likes_feed=feed&likes_mode=off", wantMode: config.TikTokLikesModeOff, wantFeed: false},
+	}
+	for _, tc := range cases {
+		res, err := http.Get(baseURL + "/api/overlay/chat" + tc.query)
+		if err != nil {
+			t.Fatalf("GET /api/overlay/chat%s: %v", tc.query, err)
+		}
+		var snap ChatOverlaySnapshot
+		if err := json.NewDecoder(res.Body).Decode(&snap); err != nil {
+			_ = res.Body.Close()
+			t.Fatalf("decode %s: %v", tc.query, err)
+		}
+		_ = res.Body.Close()
+		if snap.TikTokLikesMode != tc.wantMode || snap.ShowTikTokLikesFeed != tc.wantFeed {
+			t.Fatalf("query %q: got mode=%q feed=%v, want mode=%q feed=%v", tc.query, snap.TikTokLikesMode, snap.ShowTikTokLikesFeed, tc.wantMode, tc.wantFeed)
+		}
+	}
+
+	ev := OverlayStreamEvent{
+		Kind: "tiktok_like_ticker",
+		TikTokLikeTicker: &TikTokLikeTickerEvent{
+			ID:          "tt-like-ticker-1",
+			Platform:    "tiktok",
+			Channel:     "creator",
+			UserName:    "arson",
+			DisplayName: "Arson",
+			Count:       30,
+			Text:        "liked the stream (×30)",
+		},
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal ticker event: %v", err)
+	}
+	var decoded OverlayStreamEvent
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal ticker event: %v", err)
+	}
+	if decoded.Kind != "tiktok_like_ticker" || decoded.TikTokLikeTicker == nil || decoded.TikTokLikeTicker.DisplayName != "Arson" || decoded.TikTokLikeTicker.Count != 30 {
+		t.Fatalf("unexpected decoded ticker event: %+v", decoded)
+	}
+}
+
 func TestOverlayChatSummaryPositionAndScrollDirection(t *testing.T) {
 	ctrl := newMockController()
 	srv := NewServer(ctrl)

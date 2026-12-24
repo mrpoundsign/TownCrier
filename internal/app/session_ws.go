@@ -301,6 +301,7 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 	overlayStyle := ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON)
 	scale := int(math.Round(overlayStyle.FontScale))
 
+	likesMode := cfg.WebSocket.EffectiveChatOverlayTikTokLikesMode()
 	snap := &ws.ChatOverlaySnapshot{
 		SessionID:              filter.SessionID,
 		FadeSeconds:            config.NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds),
@@ -310,7 +311,8 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 		ScrollDirection:        config.NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection),
 		GroupMessages:          cfg.WebSocket.ChatOverlayGroupMessages,
 		ShowTikTokLikesCounter: cfg.WebSocket.ChatOverlayShowTikTokLikesCounter,
-		ShowTikTokLikesFeed:    cfg.WebSocket.ChatOverlayShowTikTokLikesFeed,
+		ShowTikTokLikesFeed:    likesMode != config.TikTokLikesModeOff,
+		TikTokLikesMode:        likesMode,
 		ShowUserAvatars:        overlayStyle.ShowUserAvatars,
 		Scale:                  scale,
 		CustomCSS:              cfg.WebSocket.OverlayCustomCSS,
@@ -583,12 +585,19 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 	if fn == nil {
 		return func() {}
 	}
-	unsubEphemeral := s.subscribeEphemeralOverlay(func(entry *eventlog.Entry) {
+	unsubEphemeral := s.subscribeEphemeralOverlay(func(entry *eventlog.Entry, isTicker bool) {
 		if entry == nil {
 			return
 		}
 		cfg := s.ConfigSnapshot()
-		if cfg == nil || !cfg.WebSocket.ChatOverlayShowTikTokLikesFeed {
+		if cfg == nil {
+			return
+		}
+		mode := cfg.WebSocket.EffectiveChatOverlayTikTokLikesMode()
+		if isTicker && mode != config.TikTokLikesModeTicker {
+			return
+		}
+		if !isTicker && mode != config.TikTokLikesModeFeed {
 			return
 		}
 		_, _, filter := s.resolveOverlayPresetAndFilter(context.Background(), presetID, 100)
@@ -604,6 +613,24 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 			return
 		}
 		if !eventlog.EntryMatchesFilter(*entry, filter) {
+			return
+		}
+		if isTicker {
+			fn(ws.OverlayStreamEvent{
+				Kind: "tiktok_like_ticker",
+				TikTokLikeTicker: &ws.TikTokLikeTickerEvent{
+					ID:          entry.ID,
+					Platform:    entry.Platform,
+					Channel:     entry.Channel,
+					UserID:      entry.UserID,
+					UserName:    entry.UserName,
+					DisplayName: entry.DisplayName,
+					AvatarURL:   entry.AvatarURL,
+					UserColor:   entry.UserColor,
+					Count:       entry.Count,
+					Text:        entry.RawText,
+				},
+			})
 			return
 		}
 		fn(ws.OverlayStreamEvent{
@@ -670,14 +697,14 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 	}
 }
 
-func (s *Session) subscribeEphemeralOverlay(fn func(*eventlog.Entry)) func() {
+func (s *Session) subscribeEphemeralOverlay(fn func(*eventlog.Entry, bool)) func() {
 	if fn == nil {
 		return func() {}
 	}
 	id := s.ephemeralOverlaySeq.Add(1)
 	s.ephemeralOverlayMu.Lock()
 	if s.ephemeralOverlaySubs == nil {
-		s.ephemeralOverlaySubs = make(map[uint64]func(*eventlog.Entry))
+		s.ephemeralOverlaySubs = make(map[uint64]func(*eventlog.Entry, bool))
 	}
 	s.ephemeralOverlaySubs[id] = fn
 	s.ephemeralOverlayMu.Unlock()
@@ -688,7 +715,7 @@ func (s *Session) subscribeEphemeralOverlay(fn func(*eventlog.Entry)) func() {
 	}
 }
 
-func (s *Session) broadcastEphemeralOverlayEntry(entry *eventlog.Entry) {
+func (s *Session) broadcastEphemeralOverlay(entry *eventlog.Entry, isTicker bool) {
 	if entry == nil {
 		return
 	}
@@ -701,7 +728,7 @@ func (s *Session) broadcastEphemeralOverlayEntry(entry *eventlog.Entry) {
 		s.ephemeralOverlayMu.Unlock()
 		return
 	}
-	subs := make([]func(*eventlog.Entry), 0, len(s.ephemeralOverlaySubs))
+	subs := make([]func(*eventlog.Entry, bool), 0, len(s.ephemeralOverlaySubs))
 	for _, fn := range s.ephemeralOverlaySubs {
 		if fn != nil {
 			subs = append(subs, fn)
@@ -709,8 +736,16 @@ func (s *Session) broadcastEphemeralOverlayEntry(entry *eventlog.Entry) {
 	}
 	s.ephemeralOverlayMu.Unlock()
 	for _, fn := range subs {
-		fn(cp)
+		fn(cp, isTicker)
 	}
+}
+
+func (s *Session) broadcastEphemeralOverlayEntry(entry *eventlog.Entry) {
+	s.broadcastEphemeralOverlay(entry, false)
+}
+
+func (s *Session) broadcastEphemeralOverlayTicker(entry *eventlog.Entry) {
+	s.broadcastEphemeralOverlay(entry, true)
 }
 
 // ResolveUserAvatarURL implements ws.AvatarProvider, lazily resolving and caching Twitch/Kick user avatars.

@@ -645,6 +645,103 @@
     return true;
   }
 
+  function createLikeTickerController(opts) {
+    const el = opts && opts.el;
+    const hideDelayMs = (opts && typeof opts.hideDelayMs === 'number' && opts.hideDelayMs > 0) ? opts.hideDelayMs : 5000;
+    const getShowUserAvatars = (opts && typeof opts.getShowUserAvatars === 'function') ? opts.getShowUserAvatars : function() { return false; };
+    const getToken = (opts && typeof opts.getToken === 'function') ? opts.getToken : function() { return ''; };
+    let hideTimer = null;
+    let collapseTimer = null;
+    let pulseTimer = null;
+
+    function clearTimers() {
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+      if (collapseTimer) {
+        clearTimeout(collapseTimer);
+        collapseTimer = null;
+      }
+      if (pulseTimer) {
+        clearTimeout(pulseTimer);
+        pulseTimer = null;
+      }
+    }
+
+    function clear() {
+      clearTimers();
+      if (!el) return;
+      el.classList.remove('visible', 'fading');
+      el.textContent = '';
+    }
+
+    function show(ev) {
+      if (!el || !ev) return;
+      const alreadyShown = el.classList.contains('visible');
+      const wasVisible = alreadyShown && !el.classList.contains('fading');
+      clearTimers();
+
+      const plat = String(ev.platform || 'tiktok').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'tiktok';
+      const displayName = String(ev.display_name || ev.user_name || 'Viewer').trim() || 'Viewer';
+      const count = Math.max(0, Number(ev.count || 0));
+      const text = String(ev.text || (count > 1 ? 'liked the stream (×' + count + ')' : 'liked the stream'));
+
+      el.textContent = '';
+      const badges = createPlatformBadge(plat, false);
+      el.appendChild(badges.iconEl);
+      el.appendChild(badges.tagEl);
+      el.appendChild(createAvatar(ev, !!getShowUserAvatars(), String(getToken() || '')));
+
+      const userEl = document.createElement('span');
+      userEl.className = 'user ' + plat;
+      userEl.textContent = displayName;
+      applyUserColor(userEl, ev.user_color);
+      el.appendChild(userEl);
+
+      const textEl = document.createElement('span');
+      textEl.className = 'like-ticker-text';
+      textEl.textContent = text;
+      el.appendChild(textEl);
+
+      const statusEl = document.createElement('span');
+      statusEl.className = 'status';
+      statusEl.textContent = '❤️';
+      el.appendChild(statusEl);
+
+      if (!alreadyShown) {
+        el.classList.add('visible', 'fading');
+        void el.offsetWidth;
+        el.classList.remove('fading');
+      } else {
+        el.classList.remove('fading');
+      }
+
+      if (wasVisible) {
+        statusEl.classList.add('pulse');
+        pulseTimer = setTimeout(function() {
+          pulseTimer = null;
+          statusEl.classList.remove('pulse');
+        }, 240);
+      }
+
+      hideTimer = setTimeout(function() {
+        hideTimer = null;
+        el.classList.add('fading');
+        collapseTimer = setTimeout(function() {
+          collapseTimer = null;
+          el.classList.remove('visible', 'fading');
+          el.textContent = '';
+        }, 300);
+      }, hideDelayMs);
+    }
+
+    return {
+      show: show,
+      clear: clear
+    };
+  }
+
   window.TownCrierOverlay = {
     platformSVG: platformSVG,
     createPlatformBadge: createPlatformBadge,
@@ -655,6 +752,7 @@
     msgExtraClasses: msgExtraClasses,
     chatGroupKey: chatGroupKey,
     appendChatMessage: appendChatMessage,
-    updateChatMessage: updateChatMessage
+    updateChatMessage: updateChatMessage,
+    createLikeTickerController: createLikeTickerController
   };
 })();
