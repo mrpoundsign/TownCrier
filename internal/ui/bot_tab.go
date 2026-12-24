@@ -961,7 +961,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		}()
 	})
 
-	v.voiceResponseLbl = widget.NewLabel(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed))
+	v.voiceResponseLbl = widget.NewLabel(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed, cfg.VoiceDetection.ResponsePitch))
 	v.voiceResponseLbl.Truncation = fyne.TextTruncateEllipsis
 	chooseRespVoiceBtn := widget.NewButtonWithIcon("Choose Voice…", theme.VolumeUpIcon(), func() {
 		curVD := v.currentConfig().VoiceDetection
@@ -970,11 +970,12 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		if initSpeed <= 0 {
 			initSpeed = 1.0
 		}
-		ShowVoiceSpeedDialogOnOutput(v.window, v.session, curVD.ResponseOutputID, "Select Bot / Response Voice", initVoice, initSpeed, func(newVoiceID string, newSpeed float32) {
+		ShowVoiceSpeedPitchDialogOnOutput(v.window, v.session, curVD.ResponseOutputID, "Select Bot / Response Voice", initVoice, initSpeed, curVD.ResponsePitch, func(newVoiceID string, newSpeed, newPitch float32) {
 			if v.session != nil {
 				_ = v.session.UpdateConfig(func(c *config.Config) {
 					c.VoiceDetection.ResponseVoiceID = newVoiceID
 					c.VoiceDetection.ResponseSpeed = newSpeed
+					c.VoiceDetection.ResponsePitch = config.ClampPitchSemitones(newPitch)
 					config.NormalizeVoiceDetectionConfig(&c.VoiceDetection)
 				})
 			}
@@ -982,7 +983,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			if v.onConfigChanged != nil {
 				v.onConfigChanged()
 			}
-			v.reportStatus("Bot / response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
+			v.reportStatus("Bot / response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed, newPitch))
 		}, v.onStatus)
 	})
 	clearRespVoiceBtn := widget.NewButton("Use Default", func() {
@@ -990,6 +991,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			_ = v.session.UpdateConfig(func(c *config.Config) {
 				c.VoiceDetection.ResponseVoiceID = ""
 				c.VoiceDetection.ResponseSpeed = 0
+				c.VoiceDetection.ResponsePitch = 0
 			})
 		}
 		v.Refresh()
@@ -1240,13 +1242,24 @@ func (v *BotTabView) syncVoiceResponseOutputSelect(fullCfg *config.Config) {
 	v.initializing = prevInit
 }
 
-func formatVoiceResponseSummary(voiceID string, speed float32) string {
+func formatVoiceResponseSummary(voiceID string, speed float32, pitch float32) string {
 	clean := strings.TrimSpace(voiceID)
+	clampedPitch := config.ClampPitchSemitones(pitch)
 	if clean == "" {
+		if speed > 0 || clampedPitch != 0 {
+			var parts []string
+			if speed > 0 {
+				parts = append(parts, fmt.Sprintf("%.2fx", speed))
+			}
+			if clampedPitch != 0 {
+				parts = append(parts, FormatPitchSemitones(clampedPitch))
+			}
+			return fmt.Sprintf("Global Default TTS Voice (%s)", strings.Join(parts, " • "))
+		}
 		return "Global Default TTS Voice"
 	}
-	if speed > 0 {
-		return FormatVoiceSpeedSummary(clean, speed)
+	if speed > 0 || clampedPitch != 0 {
+		return FormatVoiceSpeedPitchSummary(clean, speed, clampedPitch)
 	}
 	return tts.VoiceDisplayName(clean)
 }
@@ -2589,11 +2602,23 @@ func (v *BotTabView) summarizeSubActionInner(b config.BotAutomationConfig, sa co
 			base = fmt.Sprintf("Speak TTS: %q", sa.Text)
 		case config.TTSVoiceModeCustom:
 			if strings.TrimSpace(sa.VoiceID) != "" {
-				base = fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
+				voiceLbl := cleanVoiceDisplayName(sa.VoiceID)
+				if p := config.ClampPitchSemitones(sa.Pitch); p != 0 {
+					voiceLbl += ", " + FormatPitchSemitones(p)
+				}
+				base = fmt.Sprintf("Speak TTS (%s): %q", voiceLbl, sa.Text)
+			} else if p := config.ClampPitchSemitones(sa.Pitch); p != 0 {
+				base = fmt.Sprintf("Speak TTS (%s): %q", FormatPitchSemitones(p), sa.Text)
 			}
 		default:
 			if strings.TrimSpace(sa.VoiceID) != "" {
-				base = fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
+				voiceLbl := cleanVoiceDisplayName(sa.VoiceID)
+				if p := config.ClampPitchSemitones(sa.Pitch); p != 0 {
+					voiceLbl += ", " + FormatPitchSemitones(p)
+				}
+				base = fmt.Sprintf("Speak TTS (%s): %q", voiceLbl, sa.Text)
+			} else if p := config.ClampPitchSemitones(sa.Pitch); p != 0 {
+				base = fmt.Sprintf("Speak TTS (%s): %q", FormatPitchSemitones(p), sa.Text)
 			}
 		}
 		if outName := v.audioOutputName(sa.AudioOutputID); outName != "" {
@@ -4948,7 +4973,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			v.initializing = prevInit
 		}
 		if v.voiceResponseLbl != nil {
-			v.voiceResponseLbl.SetText(formatVoiceResponseSummary(fullCfg.VoiceDetection.ResponseVoiceID, fullCfg.VoiceDetection.ResponseSpeed))
+			v.voiceResponseLbl.SetText(formatVoiceResponseSummary(fullCfg.VoiceDetection.ResponseVoiceID, fullCfg.VoiceDetection.ResponseSpeed, fullCfg.VoiceDetection.ResponsePitch))
 		}
 		v.syncVoiceResponseOutputSelect(fullCfg)
 		if v.voiceMonitorStatusLbl != nil {

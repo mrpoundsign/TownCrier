@@ -118,6 +118,7 @@ type Event struct {
 	RewardID      string      `json:"reward_id,omitempty"`
 	RewardTitle   string      `json:"reward_title,omitempty"`
 	VoiceOverride string      `json:"voice_override,omitempty"`
+	PitchOverride float32     `json:"pitch_override,omitempty"`
 	Raw           any         `json:"raw,omitempty"`
 }
 

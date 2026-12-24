@@ -656,12 +656,13 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 		initVoice = tts.VoiceIDFromLabel(voiceLabels[0])
 	}
 
-	voiceField := NewVoiceSpeedField(
+	voiceField := NewVoiceSpeedPitchField(
 		win,
 		session,
-		"Select Chatter Voice & Speed",
+		"Select Chatter Voice, Speed & Pitch",
 		initVoice,
 		1.0,
+		0,
 		nil,
 		onStatus,
 	)
@@ -677,6 +678,12 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 			return session.Config().GlobalChatRules.DefaultSpeed
 		}
 		return 1.0
+	})
+	voiceField.SetBasePitchProvider(func() float32 {
+		if session == nil || session.Config() == nil {
+			return 0
+		}
+		return session.Config().EffectiveChatPitch(strings.ToLower(strings.TrimSpace(platform)))
 	})
 
 	ignoreCheck := widget.NewCheck("Ignore this chatter (silent)", nil)
@@ -718,7 +725,7 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 		if vc.Speed > 0 {
 			speed = vc.Speed
 		}
-		voiceField.SetVoiceAndSpeed(voice, speed)
+		voiceField.SetVoiceSpeedPitch(voice, speed, vc.Pitch)
 		ignoreCheck.SetChecked(vc.Ignored)
 	}
 
@@ -747,7 +754,7 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 		widget.NewLabel(fmt.Sprintf("Assign voice for: %s (%s)", username, platform)),
 		widget.NewLabel("Link to Existing Viewer Profile:"),
 		linkSelect,
-		container.NewBorder(nil, nil, widget.NewLabel("Voice & Speed:"), nil, voiceField.Container),
+		container.NewBorder(nil, nil, widget.NewLabel("Voice, Speed & Pitch:"), nil, voiceField.Container),
 		ignoreCheck,
 	)
 
@@ -781,6 +788,7 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 					}
 					existing.Voice = voiceField.VoiceID()
 					existing.Speed = voiceField.Speed()
+					existing.Pitch = voiceField.Pitch()
 					existing.Ignored = ignoreCheck.Checked
 					cfg.Viewers[selectedKey] = existing
 					return
@@ -794,6 +802,7 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 				Accounts: []config.ViewerAccount{{Platform: platform, UserID: username}},
 				Voice:    voiceField.VoiceID(),
 				Speed:    voiceField.Speed(),
+				Pitch:    voiceField.Pitch(),
 				Ignored:  ignoreCheck.Checked,
 			}
 		})

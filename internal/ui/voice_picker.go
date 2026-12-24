@@ -346,43 +346,86 @@ func BuildVoiceGroupsForModels(enabledModels []string, currentVoiceID string) []
 	return groups
 }
 
+// FormatPitchSemitones formats a pitch shift in semitones concisely (e.g. "0 st", "+3 st", "-2.5 st").
+func FormatPitchSemitones(st float32) string {
+	clamped := audio.ClampPitchSemitones(st)
+	if clamped == 0 {
+		return "0 st"
+	}
+	rounded := math.Round(float64(clamped)*10) / 10
+	if math.Abs(rounded-math.Round(rounded)) < 0.05 {
+		return fmt.Sprintf("%+.0f st", rounded)
+	}
+	return fmt.Sprintf("%+.1f st", rounded)
+}
+
 // FormatVoiceSpeedSummary formats a voice ID and speed multiplier for inline display next to an Edit button.
 func FormatVoiceSpeedSummary(voiceID string, speed float32) string {
+	return FormatVoiceSpeedPitchSummary(voiceID, speed, 0)
+}
+
+// FormatVoiceSpeedPitchSummary formats a voice ID, speed multiplier, and optional pitch offset in semitones.
+func FormatVoiceSpeedPitchSummary(voiceID string, speed float32, pitch float32) string {
 	id := tts.VoiceIDFromLabel(voiceID)
 	if speed <= 0 {
 		speed = 1.0
 	}
-	return fmt.Sprintf("%s  •  %.2fx", cleanVoiceDisplayName(tts.VoiceDisplayName(id)), speed)
+	base := fmt.Sprintf("%s  •  %.2fx", cleanVoiceDisplayName(tts.VoiceDisplayName(id)), speed)
+	if p := audio.ClampPitchSemitones(pitch); p != 0 {
+		return base + "  •  " + FormatPitchSemitones(p)
+	}
+	return base
 }
 
 // FormatChatterVoiceSpeedSummary formats a chatter's voice ID, per-user speed multiplier, and resulting effective speed.
 func FormatChatterVoiceSpeedSummary(voiceID string, multiplier float32, baseSpeed float32) string {
+	return FormatChatterVoiceSpeedPitchSummary(voiceID, multiplier, baseSpeed, 0, 0)
+}
+
+// FormatChatterVoiceSpeedPitchSummary formats a chatter's voice ID, speed multiplier, and optional pitch offset.
+func FormatChatterVoiceSpeedPitchSummary(voiceID string, multiplier float32, baseSpeed float32, pitchOffset float32, basePitch float32) string {
 	id := tts.VoiceIDFromLabel(voiceID)
 	if multiplier <= 0 {
 		multiplier = 1.0
 	}
 	eff := chat.ResolveEffectiveSpeed(baseSpeed, multiplier)
+	var out string
 	if math.Abs(float64(eff-multiplier)) >= 0.005 {
-		return fmt.Sprintf("%s  •  %.2fx (%.2fx effective)", tts.VoiceDisplayName(id), multiplier, eff)
+		out = fmt.Sprintf("%s  •  %.2fx (%.2fx effective)", tts.VoiceDisplayName(id), multiplier, eff)
+	} else {
+		out = fmt.Sprintf("%s  •  %.2fx", tts.VoiceDisplayName(id), multiplier)
 	}
-	return fmt.Sprintf("%s  •  %.2fx", tts.VoiceDisplayName(id), multiplier)
+	off := audio.ClampPitchSemitones(pitchOffset)
+	effPitch := chat.ResolveEffectivePitch(basePitch, off)
+	if off != 0 {
+		if math.Abs(float64(effPitch-off)) >= 0.05 {
+			out += fmt.Sprintf("  •  %s (%s effective)", FormatPitchSemitones(off), FormatPitchSemitones(effPitch))
+		} else {
+			out += "  •  " + FormatPitchSemitones(off)
+		}
+	}
+	return out
 }
 
-// VoiceSpeedField provides an inline summary label and an Edit button that opens ShowVoiceSpeedDialog.
+// VoiceSpeedField provides an inline summary label and an Edit button that opens the Voice/Speed/Pitch dialog.
 type VoiceSpeedField struct {
 	Container  *fyne.Container
 	OriginSlot *fyne.Container
 	Label      *widget.Label
 	EditBtn    *widget.Button
 
-	window      fyne.Window
-	session     *app.Session
-	dialogTitle string
-	voiceID     string
-	speed       float32
-	baseSpeedFn func() float32
-	onChanged   func(voiceID string, speed float32)
-	onStatus    func(msg string)
+	window             fyne.Window
+	session            *app.Session
+	dialogTitle        string
+	voiceID            string
+	speed              float32
+	pitch              float32
+	showPitch          bool
+	baseSpeedFn        func() float32
+	basePitchFn        func() float32
+	onChanged          func(voiceID string, speed float32)
+	onChangedWithPitch func(voiceID string, speed, pitch float32)
+	onStatus           func(msg string)
 }
 
 func resolveInitialVoiceID(session *app.Session, voiceID string) string {
@@ -409,16 +452,32 @@ func (f *VoiceSpeedField) effectiveBaseSpeed() (float32, bool) {
 	return sp, true
 }
 
+func (f *VoiceSpeedField) effectiveBasePitch() float32 {
+	if f.basePitchFn == nil {
+		return 0
+	}
+	return audio.ClampPitchSemitones(f.basePitchFn())
+}
+
 func (f *VoiceSpeedField) summaryText() string {
 	if baseSpd, isMult := f.effectiveBaseSpeed(); isMult {
-		return FormatChatterVoiceSpeedSummary(f.voiceID, f.speed, baseSpd)
+		return FormatChatterVoiceSpeedPitchSummary(f.voiceID, f.speed, baseSpd, f.pitch, f.effectiveBasePitch())
 	}
-	return FormatVoiceSpeedSummary(f.voiceID, f.speed)
+	return FormatVoiceSpeedPitchSummary(f.voiceID, f.speed, f.pitch)
 }
 
 // SetBaseSpeedProvider configures the field to treat Speed() as a per-user multiplier on top of the returned base speed.
 func (f *VoiceSpeedField) SetBaseSpeedProvider(fn func() float32) {
 	f.baseSpeedFn = fn
+	if f.Label != nil {
+		f.Label.SetText(f.summaryText())
+		f.Label.Refresh()
+	}
+}
+
+// SetBasePitchProvider configures the field to treat Pitch() as an additive per-user offset on top of the returned base pitch.
+func (f *VoiceSpeedField) SetBasePitchProvider(fn func() float32) {
+	f.basePitchFn = fn
 	if f.Label != nil {
 		f.Label.SetText(f.summaryText())
 		f.Label.Refresh()
@@ -467,19 +526,38 @@ func NewVoiceSpeedField(
 	onChanged func(voiceID string, speed float32),
 	onStatus func(msg string),
 ) *VoiceSpeedField {
+	f := NewVoiceSpeedPitchField(w, session, dialogTitle, initialVoice, initialSpeed, 0, nil, onStatus)
+	f.showPitch = false
+	f.onChanged = onChanged
+	return f
+}
+
+// NewVoiceSpeedPitchField creates an inline voice, speed, and pitch display paired with an Edit button.
+func NewVoiceSpeedPitchField(
+	w fyne.Window,
+	session *app.Session,
+	dialogTitle string,
+	initialVoice string,
+	initialSpeed float32,
+	initialPitch float32,
+	onChanged func(voiceID string, speed, pitch float32),
+	onStatus func(msg string),
+) *VoiceSpeedField {
 	if initialSpeed <= 0 {
 		initialSpeed = 1.0
 	}
 	canonVoice := resolveInitialVoiceID(session, initialVoice)
 
 	f := &VoiceSpeedField{
-		window:      w,
-		session:     session,
-		dialogTitle: dialogTitle,
-		voiceID:     canonVoice,
-		speed:       initialSpeed,
-		onChanged:   onChanged,
-		onStatus:    onStatus,
+		window:             w,
+		session:            session,
+		dialogTitle:        dialogTitle,
+		voiceID:            canonVoice,
+		speed:              initialSpeed,
+		pitch:              audio.ClampPitchSemitones(initialPitch),
+		showPitch:          true,
+		onChangedWithPitch: onChanged,
+		onStatus:           onStatus,
 	}
 
 	f.OriginSlot = container.NewHBox()
@@ -494,19 +572,26 @@ func NewVoiceSpeedField(
 			enabledModels = f.session.Config().TTS.EffectiveEnabledModels()
 		}
 		baseSpd, isMult := f.effectiveBaseSpeed()
+		basePitch := f.effectiveBasePitch()
 		showVoiceSpeedDialogInternal(
 			f.window,
 			f.session,
 			enabledModels,
 			true,
 			isMult,
+			f.showPitch,
 			baseSpd,
+			basePitch,
 			"",
 			f.dialogTitle,
 			f.voiceID,
 			f.speed,
-			func(newVoiceID string, newSpeed float32) {
-				f.SetVoiceAndSpeed(newVoiceID, newSpeed)
+			f.pitch,
+			func(newVoiceID string, newSpeed, newPitch float32) {
+				f.SetVoiceSpeedPitch(newVoiceID, newSpeed, newPitch)
+				if f.onChangedWithPitch != nil {
+					f.onChangedWithPitch(f.voiceID, f.speed, f.pitch)
+				}
 				if f.onChanged != nil {
 					f.onChanged(f.voiceID, f.speed)
 				}
@@ -521,11 +606,17 @@ func NewVoiceSpeedField(
 
 // SetVoiceAndSpeed updates the field's current voice ID and speed and refreshes its summary label.
 func (f *VoiceSpeedField) SetVoiceAndSpeed(voiceID string, speed float32) {
+	f.SetVoiceSpeedPitch(voiceID, speed, f.pitch)
+}
+
+// SetVoiceSpeedPitch updates the field's current voice ID, speed, and pitch and refreshes its summary label.
+func (f *VoiceSpeedField) SetVoiceSpeedPitch(voiceID string, speed, pitch float32) {
 	if speed <= 0 {
 		speed = 1.0
 	}
 	f.voiceID = resolveInitialVoiceID(f.session, voiceID)
 	f.speed = speed
+	f.pitch = audio.ClampPitchSemitones(pitch)
 	if f.Label != nil {
 		f.Label.SetText(f.summaryText())
 		f.Label.Refresh()
@@ -546,6 +637,11 @@ func (f *VoiceSpeedField) Speed() float32 {
 	return f.speed
 }
 
+// Pitch returns the currently selected pitch offset in semitones [-12, +12].
+func (f *VoiceSpeedField) Pitch() float32 {
+	return audio.ClampPitchSemitones(f.pitch)
+}
+
 // ShowVoiceSpeedDialog opens a modal dialog to select a voice (grouped by enabled model packs with no dropdowns),
 // adjust speech speed, and preview the voice with sample text before saving.
 func ShowVoiceSpeedDialog(
@@ -558,6 +654,20 @@ func ShowVoiceSpeedDialog(
 	onStatus func(msg string),
 ) {
 	ShowVoiceSpeedDialogOnOutput(w, session, "", title, initialVoice, initialSpeed, onSave, onStatus)
+}
+
+// ShowVoiceSpeedPitchDialog opens the voice, speed, and pitch modal dialog on the primary audio output.
+func ShowVoiceSpeedPitchDialog(
+	w fyne.Window,
+	session *app.Session,
+	title string,
+	initialVoice string,
+	initialSpeed float32,
+	initialPitch float32,
+	onSave func(voiceID string, speed, pitch float32),
+	onStatus func(msg string),
+) {
+	ShowVoiceSpeedPitchDialogOnOutput(w, session, "", title, initialVoice, initialSpeed, initialPitch, onSave, onStatus)
 }
 
 // ShowVoiceSpeedDialogOnOutput opens the voice & speed dialog and routes voice previews
@@ -576,7 +686,31 @@ func ShowVoiceSpeedDialogOnOutput(
 	if session != nil {
 		enabledModels = session.Config().TTS.EffectiveEnabledModels()
 	}
-	showVoiceSpeedDialogInternal(w, session, enabledModels, true, false, 1.0, outputID, title, initialVoice, initialSpeed, onSave, onStatus)
+	showVoiceSpeedDialogInternal(w, session, enabledModels, true, false, false, 1.0, 0, outputID, title, initialVoice, initialSpeed, 0, func(voiceID string, speed, _ float32) {
+		if onSave != nil {
+			onSave(voiceID, speed)
+		}
+	}, onStatus)
+}
+
+// ShowVoiceSpeedPitchDialogOnOutput opens the voice, speed, and pitch dialog and routes voice previews
+// through outputID (empty = primary Audio Output).
+func ShowVoiceSpeedPitchDialogOnOutput(
+	w fyne.Window,
+	session *app.Session,
+	outputID string,
+	title string,
+	initialVoice string,
+	initialSpeed float32,
+	initialPitch float32,
+	onSave func(voiceID string, speed, pitch float32),
+	onStatus func(msg string),
+) {
+	var enabledModels []string
+	if session != nil {
+		enabledModels = session.Config().TTS.EffectiveEnabledModels()
+	}
+	showVoiceSpeedDialogInternal(w, session, enabledModels, true, false, true, 1.0, 0, outputID, title, initialVoice, initialSpeed, initialPitch, onSave, onStatus)
 }
 
 // ShowVoiceSpeedDialogForModels opens the voice & speed selection and preview dialog restricted strictly
@@ -591,7 +725,11 @@ func ShowVoiceSpeedDialogForModels(
 	onSave func(voiceID string, speed float32),
 	onStatus func(msg string),
 ) {
-	showVoiceSpeedDialogInternal(w, session, allowedModels, false, false, 1.0, "", title, initialVoice, initialSpeed, onSave, onStatus)
+	showVoiceSpeedDialogInternal(w, session, allowedModels, false, false, false, 1.0, 0, "", title, initialVoice, initialSpeed, 0, func(voiceID string, speed, _ float32) {
+		if onSave != nil {
+			onSave(voiceID, speed)
+		}
+	}, onStatus)
 }
 
 func showVoiceSpeedDialogInternal(
@@ -600,19 +738,26 @@ func showVoiceSpeedDialogInternal(
 	enabledModels []string,
 	includeCurrentIfDisabled bool,
 	isMultiplier bool,
+	showPitch bool,
 	baseSpeed float32,
+	basePitch float32,
 	outputID string,
 	title string,
 	initialVoice string,
 	initialSpeed float32,
-	onSave func(voiceID string, speed float32),
+	initialPitch float32,
+	onSave func(voiceID string, speed, pitch float32),
 	onStatus func(msg string),
 ) {
 	if w == nil {
 		return
 	}
 	if title == "" {
-		title = "Edit Voice & Speed"
+		if showPitch {
+			title = "Edit Voice, Speed & Pitch"
+		} else {
+			title = "Edit Voice & Speed"
+		}
 	}
 	if initialSpeed <= 0 {
 		initialSpeed = 1.0
@@ -805,6 +950,32 @@ func showVoiceSpeedDialogInternal(
 		speedLabel.SetText(formatSpeedText(float32(val)))
 	}
 
+	clampedInitPitch := audio.ClampPitchSemitones(initialPitch)
+	formatPitchText := func(val float32) string {
+		clamped := audio.ClampPitchSemitones(val)
+		if isMultiplier && audio.ClampPitchSemitones(basePitch) != 0 {
+			eff := chat.ResolveEffectivePitch(basePitch, clamped)
+			return fmt.Sprintf("%s (Effective: %s)", FormatPitchSemitones(clamped), FormatPitchSemitones(eff))
+		}
+		return FormatPitchSemitones(clamped)
+	}
+	pitchTitle := "Pitch:"
+	if isMultiplier {
+		pitchTitle = "Pitch Offset:"
+	}
+	pitchLabel := widget.NewLabel(formatPitchText(clampedInitPitch))
+	pitchSlider := widget.NewSlider(float64(audio.MinPitchSemitones), float64(audio.MaxPitchSemitones))
+	pitchSlider.Step = 0.5
+	pitchSlider.SetValue(float64(clampedInitPitch))
+	pitchSlider.OnChanged = func(val float64) {
+		pitchLabel.SetText(formatPitchText(float32(val)))
+	}
+	pitchResetBtn := widget.NewButton("Reset", func() {
+		pitchSlider.SetValue(0)
+		pitchLabel.SetText(formatPitchText(0))
+	})
+	pitchResetBtn.Importance = widget.LowImportance
+
 	sampleEntry := NewScrollPassEntry()
 	sampleEntry.SetText(defaultPreviewSampleText)
 
@@ -814,11 +985,19 @@ func showVoiceSpeedDialogInternal(
 		if isMultiplier {
 			previewSpeed = chat.ResolveEffectiveSpeed(baseSpeed, previewSpeed)
 		}
-		SynthesizeAndPlayPreviewOnOutput(
+		var previewPitch float32
+		if showPitch {
+			previewPitch = audio.ClampPitchSemitones(float32(pitchSlider.Value))
+			if isMultiplier {
+				previewPitch = chat.ResolveEffectivePitch(basePitch, previewPitch)
+			}
+		}
+		SynthesizeAndPlayPreviewWithPitchOnOutput(
 			session,
 			sampleEntry.Text,
 			selectedVoice,
 			previewSpeed,
+			previewPitch,
 			outputID,
 			previewBtn,
 			onStatus,
@@ -826,13 +1005,19 @@ func showVoiceSpeedDialogInternal(
 	})
 	previewBtn.Importance = widget.HighImportance
 
-	bottomControls := container.NewVBox(
+	bottomItems := []fyne.CanvasObject{
 		widget.NewSeparator(),
 		container.NewBorder(nil, nil, widget.NewLabelWithStyle(speedTitle, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), speedLabel, speedSlider),
+	}
+	if showPitch {
+		bottomItems = append(bottomItems, container.NewBorder(nil, nil, widget.NewLabelWithStyle(pitchTitle, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), container.NewHBox(pitchLabel, pitchResetBtn), pitchSlider))
+	}
+	bottomItems = append(bottomItems,
 		widget.NewLabelWithStyle("Preview Sample Text:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		sampleEntry,
 		previewBtn,
 	)
+	bottomControls := container.NewVBox(bottomItems...)
 
 	content := container.NewBorder(
 		container.NewVBox(headerRow, filterBar, widget.NewSeparator()),
@@ -847,10 +1032,14 @@ func showVoiceSpeedDialogInternal(
 			return
 		}
 		if onSave != nil {
-			onSave(selectedVoice, float32(speedSlider.Value))
+			var savedPitch float32
+			if showPitch {
+				savedPitch = audio.ClampPitchSemitones(float32(pitchSlider.Value))
+			}
+			onSave(selectedVoice, float32(speedSlider.Value), savedPitch)
 		}
 	}, w)
-	dlg.Resize(fyne.NewSize(740, 660))
+	dlg.Resize(fyne.NewSize(740, 700))
 	dlg.Show()
 }
 
@@ -863,7 +1052,20 @@ func SynthesizeAndPlayPreview(
 	previewBtn *widget.Button,
 	onStatus func(msg string),
 ) {
-	SynthesizeAndPlayPreviewOnOutput(session, text, voice, speed, "", previewBtn, onStatus)
+	SynthesizeAndPlayPreviewWithPitchOnOutput(session, text, voice, speed, 0, "", previewBtn, onStatus)
+}
+
+// SynthesizeAndPlayPreviewWithPitch synthesizes sample text with the given voice, speed, and pitch on the primary session audio player.
+func SynthesizeAndPlayPreviewWithPitch(
+	session *app.Session,
+	text string,
+	voice string,
+	speed float32,
+	pitch float32,
+	previewBtn *widget.Button,
+	onStatus func(msg string),
+) {
+	SynthesizeAndPlayPreviewWithPitchOnOutput(session, text, voice, speed, pitch, "", previewBtn, onStatus)
 }
 
 // SynthesizeAndPlayPreviewOnOutput synthesizes sample text with the given voice and speed and plays it through outputID
@@ -873,6 +1075,21 @@ func SynthesizeAndPlayPreviewOnOutput(
 	text string,
 	voice string,
 	speed float32,
+	outputID string,
+	previewBtn *widget.Button,
+	onStatus func(msg string),
+) {
+	SynthesizeAndPlayPreviewWithPitchOnOutput(session, text, voice, speed, 0, outputID, previewBtn, onStatus)
+}
+
+// SynthesizeAndPlayPreviewWithPitchOnOutput synthesizes sample text with the given voice, speed, and pitch offset
+// in semitones and plays it through outputID (empty = primary Audio Output).
+func SynthesizeAndPlayPreviewWithPitchOnOutput(
+	session *app.Session,
+	text string,
+	voice string,
+	speed float32,
+	pitch float32,
 	outputID string,
 	previewBtn *widget.Button,
 	onStatus func(msg string),
@@ -926,6 +1143,7 @@ func SynthesizeAndPlayPreviewOnOutput(
 		}
 
 		t0 := time.Now()
+		effectivePitch := audio.ClampPitchSemitones(pitch + tts.CustomBlendPitch(voice))
 		if player != nil {
 			player.ResetPanic()
 			if q := session.Queue(); q != nil {
@@ -954,6 +1172,13 @@ func SynthesizeAndPlayPreviewOnOutput(
 				}
 				if sampleRate > 0 {
 					preBufferSR = sampleRate
+				}
+				if effectivePitch != 0 {
+					sr := sampleRate
+					if sr <= 0 {
+						sr = preBufferSR
+					}
+					samples = audio.ShiftPitchSemitones(samples, sr, effectivePitch)
 				}
 				minPreBufferSamples := preBufferSR * 9 / 10
 				if !startedPlaying {
@@ -1007,6 +1232,13 @@ func SynthesizeAndPlayPreviewOnOutput(
 		}
 
 		samples, sampleRate, err := eng.Synthesize(text, voice, speed)
+		if err == nil && len(samples) > 0 && effectivePitch != 0 {
+			sr := sampleRate
+			if sr <= 0 {
+				sr = 24000
+			}
+			samples = audio.ShiftPitchSemitones(samples, sr, effectivePitch)
+		}
 		dur := time.Since(t0)
 
 		fyne.Do(func() {

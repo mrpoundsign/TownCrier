@@ -184,7 +184,7 @@ type BotActionDef struct {
 
 // BotSubActionDef configures a single atomic step inside a BotActionDef.
 // Built-in kinds:
-//   - "speak_tts": text, voice_mode ("bot"|"default"|"custom"), voice_id, speed, priority, audio_output_id
+//   - "speak_tts": text, voice_mode ("bot"|"default"|"custom"), voice_id, speed, pitch, priority, audio_output_id
 //   - "play_sound": sound_preset, sound_path, sound_volume, audio_output_id
 //   - "send_chat": platform, channel, text, as_announcement
 //   - "moderate": platform, operation ("delete"|"timeout"|"ban"|"unban"), target, duration_seconds, reason
@@ -226,6 +226,7 @@ type BotSubActionDef struct {
 	VoiceMode         string   `json:"voice_mode,omitempty"`
 	VoiceID           string   `json:"voice_id,omitempty"`
 	Speed             float32  `json:"speed,omitempty"`
+	Pitch             float32  `json:"pitch,omitempty"`
 	Priority          int      `json:"priority,omitempty"`
 	SoundPath         string   `json:"sound_path,omitempty"`
 	SoundPreset       string   `json:"sound_preset,omitempty"`
@@ -596,6 +597,7 @@ func normalizeAnnouncementColor(color string) string {
 
 func normalizeBotSubActions(subs []BotSubActionDef) {
 	for i := range subs {
+		subs[i].Pitch = ClampPitchSemitones(subs[i].Pitch)
 		subs[i].AnnouncementColor = normalizeAnnouncementColor(subs[i].AnnouncementColor)
 		if strings.EqualFold(strings.TrimSpace(subs[i].Kind), "send_chat") {
 			subs[i].Platforms = NormalizeChatPlatforms(subs[i].Platforms, subs[i].Platform)

@@ -633,7 +633,7 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			st.recordStep(kind, "Speak TTS", "Skipped: resolved speech text is empty", StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		if e.bridge.SpeakTTSOnOutput == nil && e.bridge.SpeakTTS == nil {
+		if e.bridge.SpeakTTSWithOptions == nil && e.bridge.SpeakTTSOnOutput == nil && e.bridge.SpeakTTS == nil {
 			st.recordStep(kind, "Speak TTS", fmt.Sprintf("Warning: TTS bridge unavailable (text: %q)", truncateTraceDetail(text, 200)), StepStatusWarning, time.Since(stepStart))
 			return
 		}
@@ -648,6 +648,8 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		mode := config.NormalizeTTSVoiceMode(sa.VoiceMode)
 		var voiceID string
 		var speed float32
+		var pitch float32
+		var hasPitch bool
 		switch mode {
 		case config.TTSVoiceModeBot:
 			if fullCfg != nil {
@@ -655,21 +657,38 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				if fullCfg.VoiceDetection.ResponseSpeed > 0 {
 					speed = fullCfg.VoiceDetection.ResponseSpeed
 				}
+				if voiceID != "" || fullCfg.VoiceDetection.ResponseSpeed > 0 || config.ClampPitchSemitones(fullCfg.VoiceDetection.ResponsePitch) != 0 {
+					pitch = config.ClampPitchSemitones(fullCfg.VoiceDetection.ResponsePitch)
+					hasPitch = true
+				}
 			}
 		case config.TTSVoiceModeDefault:
 			voiceID = ""
 			speed = 0
+			pitch = 0
+			hasPitch = false
 		case config.TTSVoiceModeCustom:
 			voiceID = strings.TrimSpace(sa.VoiceID)
 			speed = sa.Speed
+			pitch = config.ClampPitchSemitones(sa.Pitch)
+			hasPitch = true
 		default:
 			speed = sa.Speed
+			if p := config.ClampPitchSemitones(sa.Pitch); p != 0 {
+				pitch = p
+				hasPitch = true
+			}
 			if cleanVoice := strings.TrimSpace(sa.VoiceID); cleanVoice != "" {
 				voiceID = cleanVoice
+				hasPitch = true
 			} else if st.args["voicePhrase"] != "" && fullCfg != nil {
 				voiceID = strings.TrimSpace(fullCfg.VoiceDetection.ResponseVoiceID)
 				if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
 					speed = fullCfg.VoiceDetection.ResponseSpeed
+				}
+				if !hasPitch && (voiceID != "" || fullCfg.VoiceDetection.ResponseSpeed > 0 || config.ClampPitchSemitones(fullCfg.VoiceDetection.ResponsePitch) != 0) {
+					pitch = config.ClampPitchSemitones(fullCfg.VoiceDetection.ResponsePitch)
+					hasPitch = true
 				}
 			}
 		}
@@ -687,9 +706,21 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			outputID = rawOut
 		}
 		var err error
-		if e.bridge.SpeakTTSOnOutput != nil {
+		switch {
+		case e.bridge.SpeakTTSWithOptions != nil:
+			err = e.bridge.SpeakTTSWithOptions(SpeakTTSRequest{
+				Text:     text,
+				VoiceID:  voiceID,
+				Speed:    speed,
+				Pitch:    pitch,
+				HasPitch: hasPitch,
+				Priority: sa.Priority,
+				Username: user,
+				OutputID: outputID,
+			})
+		case e.bridge.SpeakTTSOnOutput != nil:
 			err = e.bridge.SpeakTTSOnOutput(text, voiceID, speed, sa.Priority, user, outputID)
-		} else {
+		default:
 			err = e.bridge.SpeakTTS(text, voiceID, speed, sa.Priority, user)
 		}
 		detail := fmt.Sprintf("Text: %q", truncateTraceDetail(text, 240))

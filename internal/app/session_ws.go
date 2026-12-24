@@ -871,6 +871,10 @@ func (s *Session) SpeakCustom(req ws.SpeakRequest) error {
 			speed = 1.0
 		}
 	}
+	pitch := config.ClampPitchSemitones(req.Pitch)
+	if !req.HasPitch && pitch == 0 {
+		pitch = config.ClampPitchSemitones(cfg.GlobalChatRules.DefaultPitch)
+	}
 	user := strings.TrimSpace(req.Username)
 	if user == "" {
 		user = "RemoteControl"
@@ -895,6 +899,7 @@ func (s *Session) SpeakCustom(req ws.SpeakRequest) error {
 		Text:       text,
 		VoiceID:    voiceID,
 		Speed:      speed,
+		Pitch:      pitch,
 		EnqueuedAt: time.Now(),
 		Priority:   req.Priority,
 		OutputID:   strings.TrimSpace(req.OutputID),

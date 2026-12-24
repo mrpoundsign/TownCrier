@@ -880,7 +880,7 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 		v.initializing = prevInit
 	}
 	if v.vdResponseVoiceLabel != nil {
-		v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed))
+		v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed, cfg.VoiceDetection.ResponsePitch))
 	}
 	v.syncVoiceResponseOutputSelect()
 	if v.vsOverlayPosSelect != nil {
@@ -1176,7 +1176,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	})
 	v.vdWakeTestBtn = vdWakeTestBtn
 
-	v.vdResponseVoiceLabel = widget.NewLabel(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed))
+	v.vdResponseVoiceLabel = widget.NewLabel(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed, cfg.VoiceDetection.ResponsePitch))
 	v.vdResponseVoiceLabel.Truncation = fyne.TextTruncateEllipsis
 	vdRespChooseBtn := widget.NewButton("Choose…", func() {
 		curVD := v.currentConfig().VoiceDetection
@@ -1185,26 +1185,28 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		if initSpeed <= 0 {
 			initSpeed = 1.0
 		}
-		ShowVoiceSpeedDialogOnOutput(v.window, v.session, curVD.ResponseOutputID, "Select Bot / Response Voice", initVoice, initSpeed, func(newVoiceID string, newSpeed float32) {
+		ShowVoiceSpeedPitchDialogOnOutput(v.window, v.session, curVD.ResponseOutputID, "Select Bot / Response Voice", initVoice, initSpeed, curVD.ResponsePitch, func(newVoiceID string, newSpeed, newPitch float32) {
 			v.updateConfig(func(c *config.Config) {
 				c.VoiceDetection.ResponseVoiceID = newVoiceID
 				c.VoiceDetection.ResponseSpeed = newSpeed
+				c.VoiceDetection.ResponsePitch = config.ClampPitchSemitones(newPitch)
 				config.NormalizeVoiceDetectionConfig(&c.VoiceDetection)
 			})
 			if v.vdResponseVoiceLabel != nil {
 				cur := v.currentConfig().VoiceDetection
-				v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary(cur.ResponseVoiceID, cur.ResponseSpeed))
+				v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary(cur.ResponseVoiceID, cur.ResponseSpeed, cur.ResponsePitch))
 			}
-			v.setStatus("Bot / response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
+			v.setStatus("Bot / response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed, newPitch))
 		}, v.setStatus)
 	})
 	vdRespClearBtn := widget.NewButton("Default", func() {
 		v.updateConfig(func(c *config.Config) {
 			c.VoiceDetection.ResponseVoiceID = ""
 			c.VoiceDetection.ResponseSpeed = 0
+			c.VoiceDetection.ResponsePitch = 0
 		})
 		if v.vdResponseVoiceLabel != nil {
-			v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary("", 0))
+			v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary("", 0, 0))
 		}
 		v.setStatus("Bot / response voice reset to Global Default.")
 	})

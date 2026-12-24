@@ -28,6 +28,7 @@ type Item struct {
 	Text       string
 	VoiceID    string
 	Speed      float32
+	Pitch      float32                // Optional pitch shift in semitones [-12, +12]
 	EnqueuedAt time.Time
 	Priority   int                    // 0 = High (Paid/Events), 1 = Normal (Chat)
 	OutputID   string                 // Optional named AudioConfig.Outputs ID (empty = primary device)
@@ -1085,7 +1086,8 @@ func (q *Queue) processItem(item *Item, depth int) {
 		return
 	}
 
-	log.Printf("[Queue] Synthesizing speech for %q (voice=%s, speed=%.2f)...", item.Text, item.VoiceID, speed)
+	effectivePitch := audio.ClampPitchSemitones(item.Pitch + tts.CustomBlendPitch(item.VoiceID))
+	log.Printf("[Queue] Synthesizing speech for %q (voice=%s, speed=%.2f, pitch=%+.1fst)...", item.Text, item.VoiceID, speed, effectivePitch)
 
 	needsTranslationChime := item.Event != nil && strings.TrimSpace(item.Event.TranslatedText) != "" && cfg != nil && cfg.Translation.PlayChimeBeforeSpeak
 
@@ -1208,6 +1210,13 @@ func (q *Queue) processItem(item *Item, depth int) {
 			if sampleRate > 0 {
 				preBufferSR = sampleRate
 			}
+			if effectivePitch != 0 {
+				sr := sampleRate
+				if sr <= 0 {
+					sr = preBufferSR
+				}
+				samples = audio.ShiftPitchSemitones(samples, sr, effectivePitch)
+			}
 			if chunkCount == 1 && needsTranslationChime {
 				if chime := q.translationChimeForRate(cfg, preBufferSR); len(chime) > 0 {
 					combined := make([]float32, 0, len(chime)+len(samples))
@@ -1323,6 +1332,14 @@ func (q *Queue) processItem(item *Item, depth int) {
 		if player == nil {
 			log.Printf("[Queue] Playback skipped: audio player is nil")
 			return
+		}
+
+		if effectivePitch != 0 {
+			sr := sampleRate
+			if sr <= 0 {
+				sr = 24000
+			}
+			samples = audio.ShiftPitchSemitones(samples, sr, effectivePitch)
 		}
 
 		if needsTranslationChime {

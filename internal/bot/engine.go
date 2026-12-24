@@ -76,12 +76,25 @@ type BotControlRequest struct {
 	Mode      string // "enable", "disable", "toggle"
 }
 
+// SpeakTTSRequest configures a bot-initiated TTS utterance with optional voice, speed, pitch, and output routing.
+type SpeakTTSRequest struct {
+	Text     string
+	VoiceID  string
+	Speed    float32
+	Pitch    float32
+	HasPitch bool
+	Priority int
+	Username string
+	OutputID string
+}
+
 // HostBridge connects the bot automation engine to TownCrier subsystems without import cycles.
 type HostBridge struct {
 	GetConfig              func() *config.Config
 	IsStreamLive           func() bool
 	SpeakTTS               func(text, voiceID string, speed float32, priority int, username string) error
 	SpeakTTSOnOutput       func(text, voiceID string, speed float32, priority int, username, outputID string) error
+	SpeakTTSWithOptions    func(req SpeakTTSRequest) error
 	PlaySound              func(path string) error
 	PlaySoundWithOptions   func(ctx context.Context, outputID, presetID, path string, volume float32) error
 	SendChat               func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error

@@ -15,6 +15,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
@@ -50,6 +51,9 @@ type VoiceBlenderView struct {
 
 	ratioSlider *widget.Slider
 	ratioLabel  *widget.Label
+
+	pitchSlider *widget.Slider
+	pitchLabel  *widget.Label
 
 	sampleEntry *ScrollPassEntry
 	speedSlider *widget.Slider
@@ -177,6 +181,19 @@ func (vb *VoiceBlenderView) build() {
 		vb.updateRatioLabel()
 	}
 
+	vb.pitchLabel = widget.NewLabel("0 st")
+	vb.pitchSlider = widget.NewSlider(float64(audio.MinPitchSemitones), float64(audio.MaxPitchSemitones))
+	vb.pitchSlider.Step = 0.5
+	vb.pitchSlider.SetValue(0)
+	vb.pitchSlider.OnChanged = func(val float64) {
+		vb.pitchLabel.SetText(FormatPitchSemitones(float32(val)))
+	}
+	pitchResetBtn := widget.NewButton("Reset", func() {
+		vb.pitchSlider.SetValue(0)
+		vb.pitchLabel.SetText("0 st")
+	})
+	pitchResetBtn.Importance = widget.LowImportance
+
 	vb.sampleEntry = NewScrollPassEntry()
 	vb.sampleEntry.SetText(defaultPreviewSampleText)
 
@@ -219,6 +236,7 @@ func (vb *VoiceBlenderView) build() {
 	ratioBox := NewSubgroupBox(container.NewVBox(
 		container.NewBorder(nil, nil, vb.ratioLabel, vb.swapBtn),
 		vb.ratioSlider,
+		container.NewBorder(nil, nil, widget.NewLabel("Voice Pitch:"), container.NewHBox(vb.pitchLabel, pitchResetBtn), vb.pitchSlider),
 	))
 
 	previewBox := NewSubgroupBox(container.NewVBox(
@@ -466,6 +484,7 @@ func (vb *VoiceBlenderView) currentDraftBlend() (config.CustomVoiceBlend, error)
 		VoiceB:  voiceB,
 		WeightB: weightB,
 		Gender:  genderCodeFromSelection(vb.genderSelect.Selected),
+		Pitch:   config.ClampPitchSemitones(float32(vb.pitchSlider.Value)),
 	}, nil
 }
 
@@ -547,6 +566,13 @@ func (vb *VoiceBlenderView) onPreviewTapped() {
 			samples, sampleRate, synthErr = previewer.SynthesizeBlendPreview(draft, sampleText, speed)
 		} else {
 			samples, sampleRate, synthErr = eng.Synthesize(sampleText, draft.VoiceA, speed)
+		}
+		if synthErr == nil && len(samples) > 0 && draft.Pitch != 0 {
+			sr := sampleRate
+			if sr <= 0 {
+				sr = 24000
+			}
+			samples = audio.ShiftPitchSemitones(samples, sr, draft.Pitch)
 		}
 		dur := time.Since(t0)
 
@@ -645,6 +671,12 @@ func (vb *VoiceBlenderView) clearEditState() {
 	vb.syncing = true
 	vb.nameEntry.SetText("")
 	vb.genderSelect.SetSelected(blendGenderAuto)
+	if vb.pitchSlider != nil {
+		vb.pitchSlider.SetValue(0)
+	}
+	if vb.pitchLabel != nil {
+		vb.pitchLabel.SetText("0 st")
+	}
 	vb.saveBtn.SetText("Save Custom Voice")
 	vb.cancelEditBtn.Hide()
 	vb.syncing = false
@@ -665,6 +697,13 @@ func (vb *VoiceBlenderView) startEditingBlend(b config.CustomVoiceBlend) {
 	vb.editingID = b.ID
 	vb.syncing = true
 	vb.ratioSlider.SetValue(min(max(1.0-float64(b.WeightB), 0), 1))
+	clampedPitch := config.ClampPitchSemitones(b.Pitch)
+	if vb.pitchSlider != nil {
+		vb.pitchSlider.SetValue(float64(clampedPitch))
+	}
+	if vb.pitchLabel != nil {
+		vb.pitchLabel.SetText(FormatPitchSemitones(clampedPitch))
+	}
 	vb.nameEntry.SetText(b.Name)
 	vb.genderSelect.SetSelected(genderSelectionFromCode(b.Gender))
 	vb.saveBtn.SetText("Update Custom Voice")
@@ -709,6 +748,9 @@ func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
 			pctA, shortBlendBaseName(blend.VoiceA),
 			pctB, shortBlendBaseName(blend.VoiceB),
 			famShort)
+		if p := config.ClampPitchSemitones(blend.Pitch); p != 0 {
+			subText += "  •  Pitch: " + FormatPitchSemitones(p)
+		}
 		if !enabledSet[fam] {
 			subText += "  (Enable " + famShort + " pack to synthesize)"
 		}

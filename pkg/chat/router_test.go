@@ -142,6 +142,63 @@ func TestRouterSpeedResolution(t *testing.T) {
 	}
 }
 
+func TestRouterPitchResolution(t *testing.T) {
+	router := NewRouter()
+	cfg := config.DefaultConfig()
+	cfg.GlobalChatRules.DefaultPitch = 2.0
+
+	// 1. Default chatter inherits global base pitch
+	evDefault := &Event{Platform: "twitch", UserID: "regular", Kind: EventKindMessage, Text: "hi"}
+	res := router.Resolve(evDefault, cfg)
+	if res.Pitch != 2.0 {
+		t.Errorf("expected global pitch 2.0, got %v", res.Pitch)
+	}
+
+	// 2. Per-viewer pitch offset adds to base pitch (2.0 + 3.5 = 5.5)
+	cfg.Viewers["twitch:chip"] = config.ViewerConfig{
+		Platform: "twitch",
+		UserID:   "chip",
+		Pitch:    3.5,
+	}
+	evChip := &Event{Platform: "twitch", UserID: "chip", Kind: EventKindMessage, Text: "squeak"}
+	res = router.Resolve(evChip, cfg)
+	if res.Pitch != 5.5 {
+		t.Errorf("expected combined pitch 5.5 (2.0 + 3.5), got %v", res.Pitch)
+	}
+
+	// 3. Clamps at MaxPitchSemitones (+12)
+	cfg.Viewers["twitch:ultra"] = config.ViewerConfig{
+		Platform: "twitch",
+		UserID:   "ultra",
+		Pitch:    11.0,
+	}
+	res = router.Resolve(&Event{Platform: "twitch", UserID: "ultra", Kind: EventKindMessage, Text: "hi"}, cfg)
+	if res.Pitch != config.MaxPitchSemitones {
+		t.Errorf("expected clamped pitch %v, got %v", config.MaxPitchSemitones, res.Pitch)
+	}
+
+	// 4. Platform custom voice override replaces base pitch, viewer offset still adds
+	p := cfg.Platforms["twitch"]
+	p.Overrides.VoiceOverrideMode = config.OverrideModeCustom
+	p.Overrides.DefaultPitch = -3.0
+	cfg.Platforms["twitch"] = p
+	res = router.Resolve(evDefault, cfg)
+	if res.Pitch != -3.0 {
+		t.Errorf("expected platform override pitch -3.0, got %v", res.Pitch)
+	}
+	res = router.Resolve(evChip, cfg)
+	if res.Pitch != 0.5 {
+		t.Errorf("expected platform+viewer pitch 0.5 (-3.0 + 3.5), got %v", res.Pitch)
+	}
+
+	// 5. Notification alert PitchOverride takes precedence on non-chat events
+	alertEv := &Event{Platform: "twitch", UserID: "chip", Kind: EventKindSub, PitchOverride: 6.0}
+	res = router.Resolve(alertEv, cfg)
+	if res.Pitch != 6.0 {
+		t.Errorf("expected alert PitchOverride 6.0, got %v", res.Pitch)
+	}
+}
+
 func TestRouterTextFormatting(t *testing.T) {
 	router := NewRouter()
 	cfg := config.DefaultConfig()

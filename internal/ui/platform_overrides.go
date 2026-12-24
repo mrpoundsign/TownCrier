@@ -441,6 +441,7 @@ func (c *PlatformOverridesControl) build() {
 		}
 		c.updateConfig(func(cfg *config.Config) {
 			p := cfg.Platforms[c.PlatformKey]
+			wasCustom := config.NormalizeVoiceOverrideMode(p.Overrides.VoiceOverrideMode) == config.OverrideModeCustom
 			p.Overrides.VoiceOverrideMode = config.OverrideModeCustom
 			if strings.TrimSpace(p.Overrides.DefaultVoice) == "" {
 				p.Overrides.DefaultVoice = resolveInitialVoiceID(c.session, cfg.GlobalChatRules.DefaultVoice)
@@ -451,6 +452,9 @@ func (c *PlatformOverridesControl) build() {
 					sp = 1.0
 				}
 				p.Overrides.DefaultSpeed = sp
+			}
+			if !wasCustom && p.Overrides.DefaultPitch == 0 {
+				p.Overrides.DefaultPitch = config.ClampPitchSemitones(cfg.GlobalChatRules.DefaultPitch)
 			}
 			cfg.Platforms[c.PlatformKey] = p
 		})
@@ -470,18 +474,24 @@ func (c *PlatformOverridesControl) build() {
 				initSpeed = 1.0
 			}
 		}
-		ShowVoiceSpeedDialog(
+		initPitch := ov.DefaultPitch
+		if config.NormalizeVoiceOverrideMode(ov.VoiceOverrideMode) != config.OverrideModeCustom && initPitch == 0 {
+			initPitch = cfg.GlobalChatRules.DefaultPitch
+		}
+		ShowVoiceSpeedPitchDialog(
 			c.window,
 			c.session,
-			"Edit "+c.PlatformTitle+" Default Voice & Speed",
+			"Edit "+c.PlatformTitle+" Default Voice, Speed & Pitch",
 			initVoice,
 			initSpeed,
-			func(newVoiceID string, newSpeed float32) {
+			initPitch,
+			func(newVoiceID string, newSpeed, newPitch float32) {
 				c.updateConfig(func(cfg *config.Config) {
 					p := cfg.Platforms[c.PlatformKey]
 					p.Overrides.VoiceOverrideMode = config.OverrideModeCustom
 					p.Overrides.DefaultVoice = newVoiceID
 					p.Overrides.DefaultSpeed = newSpeed
+					p.Overrides.DefaultPitch = config.ClampPitchSemitones(newPitch)
 					cfg.Platforms[c.PlatformKey] = p
 				})
 				c.Refresh()
@@ -758,13 +768,14 @@ func (c *PlatformOverridesControl) Refresh() {
 
 	c.syncMentionSubControls()
 
-	// 9. Default Voice & Speed
+	// 9. Default Voice, Speed & Pitch
 	globalVoice := resolveInitialVoiceID(c.session, g.DefaultVoice)
 	globalSpeed := g.DefaultSpeed
 	if globalSpeed <= 0 {
 		globalSpeed = 1.0
 	}
-	globalVoiceOpt := fmt.Sprintf("Global (%s)", FormatVoiceSpeedSummary(globalVoice, globalSpeed))
+	globalPitch := config.ClampPitchSemitones(g.DefaultPitch)
+	globalVoiceOpt := fmt.Sprintf("Global (%s)", FormatVoiceSpeedPitchSummary(globalVoice, globalSpeed, globalPitch))
 
 	customVoice := strings.TrimSpace(ov.DefaultVoice)
 	if customVoice == "" {
@@ -776,7 +787,11 @@ func (c *PlatformOverridesControl) Refresh() {
 	if customSpeed <= 0 {
 		customSpeed = globalSpeed
 	}
-	customVoiceOpt := fmt.Sprintf("Custom (%s)", FormatVoiceSpeedSummary(customVoice, customSpeed))
+	customPitch := config.ClampPitchSemitones(ov.DefaultPitch)
+	if config.NormalizeVoiceOverrideMode(ov.VoiceOverrideMode) != config.OverrideModeCustom && customPitch == 0 {
+		customPitch = globalPitch
+	}
+	customVoiceOpt := fmt.Sprintf("Custom (%s)", FormatVoiceSpeedPitchSummary(customVoice, customSpeed, customPitch))
 
 	c.VoiceSelect.Options = []string{globalVoiceOpt, customVoiceOpt}
 	if config.NormalizeVoiceOverrideMode(ov.VoiceOverrideMode) == config.OverrideModeCustom || (ov.OverrideRules && strings.TrimSpace(ov.DefaultVoice) != "") {
