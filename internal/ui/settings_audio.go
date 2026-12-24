@@ -1404,6 +1404,9 @@ func (v *SettingsView) refreshExtraOutputs() {
 				}
 			},
 		)
+		v.extraOutputsKeyed.SetDisposeFunc(func(_ fyne.CanvasObject, key string) {
+			delete(rowMap, key)
+		})
 	}
 
 	items := make([]KeyedItem[string, config.AudioOutputDef], 0, len(outputs))

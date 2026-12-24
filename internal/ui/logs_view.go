@@ -114,6 +114,24 @@ type logsLiveUpdateEvent struct {
 
 func (logsLiveUpdateEvent) uiEvent() {}
 
+// OnDrop schedules a coalesced query reconciliation if a live event is evicted
+// by shared-bus discrete overflow so rows, total count, and summary stay accurate.
+func (e logsLiveUpdateEvent) OnDrop() {
+	if e.view == nil || e.view.bus == nil {
+		return
+	}
+	e.view.bus.Emit(logsOverflowRefreshEvent{view: e.view})
+}
+
+type logsOverflowRefreshEvent struct {
+	view *LogsView
+}
+
+func (logsOverflowRefreshEvent) uiEvent() {}
+func (e logsOverflowRefreshEvent) CoalesceKey() string {
+	return fmt.Sprintf("logs.overflow.%p", e.view)
+}
+
 type logsHeldQueueChangedEvent struct {
 	view *LogsView
 }
@@ -491,6 +509,19 @@ func (v *LogsView) OnEvent(ev UIEvent) {
 			return
 		}
 		v.renderHeldQueueUI()
+	case logsOverflowRefreshEvent:
+		if e.view != v {
+			return
+		}
+		v.refreshSessionDropdown()
+		if v.subTabs != nil || v.zeroChrome {
+			if !v.tabActive {
+				v.queryDirty = true
+			} else {
+				v.refreshQueryUI()
+			}
+		}
+		v.refreshMaintenanceWidgets(true)
 	case logsFlushRenderEvent:
 		if e.view != v {
 			return

@@ -337,6 +337,18 @@ func (v *PluginsTabView) browseCurated() {
 	v.browseCuratedWithFetcher(pluginhost.CuratedCatalog)
 }
 
+type curatedInstallRecoverEvent struct {
+	dialogID uint64
+}
+
+func (curatedInstallRecoverEvent) uiEvent() {}
+
+func (e curatedInstallRecoverEvent) CoalesceKey() string {
+	return fmt.Sprintf("curated.install_recover.%d", e.dialogID)
+}
+
+var curatedDialogSeq atomic.Uint64
+
 func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Context) ([]pluginhost.CuratedRelease, error)) <-chan struct{} {
 	if v.window == nil || v.session == nil || v.session.PluginManager() == nil {
 		done := make(chan struct{})
@@ -348,6 +360,7 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 
 	dialogBus := v.ensureBus()
 	dialogTasks := NewTaskRunner(context.Background(), dialogBus)
+	dialogID := curatedDialogSeq.Add(1)
 
 	var dialogClosed atomic.Bool
 	var loading atomic.Bool
@@ -360,6 +373,8 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 		catalogInstalled []pluginhost.PluginStatus
 		catalogCfg       *config.Config
 		installingUUIDs  = make(map[string]bool)
+		dropMu           sync.Mutex
+		droppedUUIDs     = make(map[string]struct{})
 		activeDoneClose  func()
 		catalogList      *VirtualList
 	)
@@ -367,6 +382,44 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 	var pane dialog.Dialog
 	var refreshBtn *widget.Button
 	var loadCatalog func() <-chan struct{}
+
+	// Recover installingUUIDs on the UI thread if an install or manual-check completion
+	// is evicted under shared-bus discrete overflow (coalescing event is immune to eviction).
+	unsubRecover := Subscribe(dialogBus, func(ev curatedInstallRecoverEvent) {
+		if ev.dialogID != dialogID || dialogClosed.Load() {
+			return
+		}
+		dropMu.Lock()
+		recovered := make([]string, 0, len(droppedUUIDs))
+		for uuid := range droppedUUIDs {
+			recovered = append(recovered, uuid)
+		}
+		clear(droppedUUIDs)
+		dropMu.Unlock()
+		if len(recovered) == 0 {
+			return
+		}
+		for _, uuid := range recovered {
+			delete(installingUUIDs, uuid)
+		}
+		catalogInstalled = mgr.Plugins()
+		catalogCfg = v.currentConfig()
+		if !v.closed.Load() {
+			v.Refresh()
+		}
+		if catalogList != nil {
+			catalogList.RefreshData()
+		}
+	})
+	queueDropRecovery := func(uuid string) {
+		if dialogClosed.Load() {
+			return
+		}
+		dropMu.Lock()
+		droppedUUIDs[uuid] = struct{}{}
+		dropMu.Unlock()
+		dialogBus.Emit(curatedInstallRecoverEvent{dialogID: dialogID})
+	}
 
 	buildCard := func(e pluginhost.CuratedRelease, installed []pluginhost.PluginStatus, cfg *config.Config) fyne.CanvasObject {
 		actionTitle, statusPillText, statusPillTone, highImportance := curatedActionState(e, installed, cfg)
@@ -399,32 +452,37 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 				ctx, cancel := context.WithTimeout(parentCtx, 5*time.Minute)
 				defer cancel()
 				err := mgr.InstallCurated(ctx, e, manual)
-				return uiPostEvent{fn: func() {
-					delete(installingUUIDs, e.UUID)
-					if dialogClosed.Load() {
-						return
-					}
-					if err != nil {
-						if catalogList != nil {
-							catalogList.RefreshData()
+				return uiPostEvent{
+					fn: func() {
+						delete(installingUUIDs, e.UUID)
+						if dialogClosed.Load() {
+							return
 						}
-						dialog.ShowError(err, v.window)
-						return
-					}
-					if !v.closed.Load() {
-						v.Refresh()
-						v.reportStatus(e.Name + " " + e.Version + " installed")
-					}
-					if len(installingUUIDs) > 0 {
-						// Keep the dialog open while sibling installs remain in flight so
-						// pane.Hide()'s SetOnClosed callback does not cancel unrelated installs.
-						if catalogList != nil {
-							catalogList.RefreshData()
+						if err != nil {
+							if catalogList != nil {
+								catalogList.RefreshData()
+							}
+							dialog.ShowError(err, v.window)
+							return
 						}
-						return
-					}
-					pane.Hide()
-				}}
+						catalogInstalled = mgr.Plugins()
+						catalogCfg = v.currentConfig()
+						if !v.closed.Load() {
+							v.Refresh()
+							v.reportStatus(e.Name + " " + e.Version + " installed")
+						}
+						if len(installingUUIDs) > 0 {
+							// Keep the dialog open while sibling installs remain in flight so
+							// pane.Hide()'s SetOnClosed callback does not cancel unrelated installs.
+							if catalogList != nil {
+								catalogList.RefreshData()
+							}
+							return
+						}
+						pane.Hide()
+					},
+					onDrop: func() { queueDropRecovery(e.UUID) },
+				}
 			})
 		}
 
@@ -438,41 +496,44 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 			}
 			dialogTasks.Run(func(context.Context) UIEvent {
 				manual, err := mgr.ManualCuratedInstall(e.UUID)
-				return uiPostEvent{fn: func() {
-					if dialogClosed.Load() {
-						delete(installingUUIDs, e.UUID)
-						return
-					}
-					if err != nil {
-						delete(installingUUIDs, e.UUID)
-						if catalogList != nil {
-							catalogList.RefreshData()
+				return uiPostEvent{
+					fn: func() {
+						if dialogClosed.Load() {
+							delete(installingUUIDs, e.UUID)
+							return
 						}
-						dialog.ShowError(err, v.window)
-						return
-					}
-					if manual == "" {
-						install("")
-						return
-					}
-					itemKind := "folder"
-					if e.IsWASM() {
-						itemKind = "file"
-					}
-					message := fmt.Sprintf("Replace the installation at\n%s\nwith %s %s?\n\nTownCrier will verify the download, stop plugins, and reload them after installation. Your original %s will be kept under\n%s.", manual, e.Name, e.Version, itemKind, filepath.Join(mgr.BaseDir(), "manual-backups"))
-					confirm := dialog.NewConfirm("Stop and reinstall", message, func(ok bool) {
-						if ok {
-							install(manual)
-						} else {
+						if err != nil {
 							delete(installingUUIDs, e.UUID)
 							if catalogList != nil {
 								catalogList.RefreshData()
 							}
+							dialog.ShowError(err, v.window)
+							return
 						}
-					}, v.window)
-					confirm.SetConfirmText("Stop and reinstall")
-					confirm.Show()
-				}}
+						if manual == "" {
+							install("")
+							return
+						}
+						itemKind := "folder"
+						if e.IsWASM() {
+							itemKind = "file"
+						}
+						message := fmt.Sprintf("Replace the installation at\n%s\nwith %s %s?\n\nTownCrier will verify the download, stop plugins, and reload them after installation. Your original %s will be kept under\n%s.", manual, e.Name, e.Version, itemKind, filepath.Join(mgr.BaseDir(), "manual-backups"))
+						confirm := dialog.NewConfirm("Stop and reinstall", message, func(ok bool) {
+							if ok {
+								install(manual)
+							} else {
+								delete(installingUUIDs, e.UUID)
+								if catalogList != nil {
+									catalogList.RefreshData()
+								}
+							}
+						}, v.window)
+						confirm.SetConfirmText("Stop and reinstall")
+						confirm.Show()
+					},
+					onDrop: func() { queueDropRecovery(e.UUID) },
+				}
 			})
 		}
 
@@ -574,6 +635,7 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 	pane = dialog.NewCustom("Browse Plugins", "Close", root, v.window)
 	pane.SetOnClosed(func() {
 		dialogClosed.Store(true)
+		unsubRecover()
 		dialogTasks.Close()
 		if activeDoneClose != nil {
 			activeDoneClose()

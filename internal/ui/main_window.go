@@ -211,6 +211,9 @@ type MainWindow struct {
 	volumeSlider        *widget.Slider
 	volLabel            *widget.Label
 	syncingVolumeSlider bool
+	pendingVolumeBits   atomic.Uint32
+	volumeSavePending   atomic.Bool
+	volumeSaveSeq       atomic.Uint64
 	volContainer        *fyne.Container
 	micMuteBtn          *widget.Button
 	updateBtn           *widget.Button
@@ -401,8 +404,10 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		w.Hide()
 		detachSubscriptions()
 		if mw.tasks != nil {
+			mw.tasks.CancelKey("audio.volume_save")
 			mw.tasks.Close()
 		}
+		mw.flushPendingVolumeSave()
 		mw.closeAllPluginTabs()
 		if mw.tabDeck != nil {
 			mw.tabDeck.Dispose()
@@ -468,8 +473,10 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	w.SetOnClosed(func() {
 		detachSubscriptions()
 		if mw.tasks != nil {
+			mw.tasks.CancelKey("audio.volume_save")
 			mw.tasks.Close()
 		}
+		mw.flushPendingVolumeSave()
 		mw.closeAllPluginTabs()
 		if mw.tabDeck != nil {
 			mw.tabDeck.Dispose()
@@ -492,6 +499,18 @@ func (mw *MainWindow) Bus() *UIBus {
 		return nil
 	}
 	return mw.bus
+}
+
+// flushPendingVolumeSave synchronously persists any debounced master volume edit
+// that had not yet completed before shutdown closed the task runner.
+func (mw *MainWindow) flushPendingVolumeSave() {
+	if mw == nil || mw.Session == nil {
+		return
+	}
+	if mw.volumeSavePending.Swap(false) {
+		gain := math.Float32frombits(mw.pendingVolumeBits.Load())
+		_ = mw.Session.PersistVolume(gain)
+	}
 }
 
 // Tasks returns the MainWindow's root context-scoped TaskRunner.
@@ -519,6 +538,11 @@ func (mw *MainWindow) handleBusEvent(ev UIEvent) {
 	case mwRefreshRemotePillEvent:
 		mw.refreshRemoteStatusPillLocked()
 	case VolumeChangedEvent:
+		mw.volumeSaveSeq.Add(1)
+		mw.volumeSavePending.Store(false)
+		if mw.tasks != nil {
+			mw.tasks.CancelKey("audio.volume_save")
+		}
 		mw.applyVolumeSlider(e.Volume)
 	case MicMuteEvent:
 		mw.refreshMicMuteButton()
@@ -1592,9 +1616,15 @@ func (mw *MainWindow) initHeader() {
 			return
 		}
 		mw.Session.SetAudioVolume(gain)
+		seq := mw.volumeSaveSeq.Add(1)
+		mw.pendingVolumeBits.Store(math.Float32bits(gain))
+		mw.volumeSavePending.Store(true)
 
 		mw.tasks.RunDebounced("audio.volume_save", 200*time.Millisecond, func(context.Context) UIEvent {
 			_ = mw.Session.PersistVolume(gain)
+			if mw.volumeSaveSeq.Load() == seq {
+				mw.volumeSavePending.Store(false)
+			}
 			if wsSrv := mw.Session.WSServer(); wsSrv != nil {
 				wsSrv.BroadcastState()
 			}

@@ -226,6 +226,13 @@ type uiGuardedCoalescingEvent struct {
 
 func (g uiGuardedCoalescingEvent) CoalesceKey() string { return g.key }
 
+// DropHookEvent is optionally implemented by discrete UIEvents that need a cleanup
+// or reconciliation callback if dropped due to bus close or maxPending eviction.
+type DropHookEvent interface {
+	UIEvent
+	OnDrop()
+}
+
 func eventDropHook(ev UIEvent) func() {
 	switch e := ev.(type) {
 	case uiPostEvent:
@@ -234,6 +241,8 @@ func eventDropHook(ev UIEvent) func() {
 		return e.drop
 	case uiGuardedCoalescingEvent:
 		return e.drop
+	case DropHookEvent:
+		return e.OnDrop
 	default:
 		return nil
 	}

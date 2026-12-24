@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -870,8 +871,9 @@ func TestCodeRabbitPR248FixesRace(t *testing.T) {
 
 	// Keyed state must be fully pruned after delivery/drop.
 	runner.mu.Lock()
-	require.Empty(t, runner.keyed, "keyed state must be pruned once guarded deliveries settle")
+	keyedLen := len(runner.keyed)
 	runner.mu.Unlock()
+	require.Zero(t, keyedLen, "keyed state must be pruned once guarded deliveries settle")
 
 	// 2. PlatformStatusEvent badge refresh (empty status/detail) must NOT clobber a pending transition.
 	var platEvents []PlatformStatusEvent
@@ -1060,4 +1062,112 @@ func TestCodeRabbitPR248UIFixes(t *testing.T) {
 	curY := vl.ScrollOffset().Y
 	require.GreaterOrEqual(t, top5, curY-1, "target row top must remain within viewport after row expansion")
 	require.LessOrEqual(t, bot5, curY+200+1, "target row bottom must remain within viewport after row expansion")
+}
+
+func TestCodeRabbitPR248Round2FixesRace(t *testing.T) {
+	// 1. LogsView recovers dropped live appends via coalescing overflow refresh when UIBus overflows.
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("CodeRabbitRound2")
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.Enabled = true
+	cfgStore, err := config.NewFileStore(config.TestLocations(t.TempDir()))
+	require.NoError(t, err)
+	require.NoError(t, cfgStore.Save(cfg))
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), cfgStore)
+	defer func() { _ = sess.Close() }()
+
+	sqlStore, err := eventlog.NewSQLiteBackend(filepath.Join(t.TempDir(), "events.db"))
+	require.NoError(t, err)
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{ChatRetentionDays: 30, EventRetentionDays: 30}, sqlStore)
+	logMgr.SetEnabled(true)
+	sess.SetEventLogger(logMgr)
+
+	smallBus := NewUIBus(WithSyncMode(true), WithMaxPending(2))
+	defer smallBus.Close()
+
+	lv := NewLogsViewWithBus(w, sess, smallBus)
+	lv.SetEmoteCache(NewEmoteCache(t.TempDir(), nil))
+	lv.SetAvatarCache(NewAvatarCache(t.TempDir(), nil))
+	_ = lv.Build()
+	defer lv.Close()
+	lv.SetTabActive(true)
+
+	// Record 5 chat entries via logMgr.Append while the bounded bus (maxPending=2)
+	// has not flushed yet, forcing eviction of the oldest 3 discrete live updates
+	// and verifying OnDrop -> coalesced logsOverflowRefreshEvent reconciles all 5 rows.
+	now := time.Now().UTC()
+	for i := range 5 {
+		entry := &eventlog.Entry{
+			ID:          fmt.Sprintf("ovf-%d", i),
+			CreatedAt:   now.Add(time.Duration(i) * time.Millisecond),
+			Platform:    "twitch",
+			Channel:     "chan",
+			Kind:        "chat",
+			UserName:    fmt.Sprintf("user%d", i),
+			DisplayName: fmt.Sprintf("User%d", i),
+			RawText:     fmt.Sprintf("msg %d", i),
+			Outcome:     eventlog.OutcomeSpoken,
+			Spoken:      true,
+		}
+		require.NoError(t, logMgr.Append(context.Background(), entry))
+	}
+	require.GreaterOrEqual(t, smallBus.Stats().Dropped, uint64(3), "expected discrete queue eviction under maxPending=2")
+	smallBus.Flush()
+	lv.tasks.Wait()
+	smallBus.Flush()
+	require.Equal(t, 5, lv.totalCount, "overflow recovery query must reconcile dropped live appends")
+	require.Len(t, lv.entries, 5)
+
+	// Also verify hidden tab marks queryDirty on overflow and reconciles when shown.
+	lv.SetTabActive(false)
+	for i := 5; i < 9; i++ {
+		entry := &eventlog.Entry{
+			ID:          fmt.Sprintf("ovf-%d", i),
+			CreatedAt:   now.Add(time.Duration(i) * time.Millisecond),
+			Platform:    "twitch",
+			Channel:     "chan",
+			Kind:        "chat",
+			UserName:    fmt.Sprintf("user%d", i),
+			DisplayName: fmt.Sprintf("User%d", i),
+			RawText:     fmt.Sprintf("msg %d", i),
+			Outcome:     eventlog.OutcomeSpoken,
+			Spoken:      true,
+		}
+		require.NoError(t, logMgr.Append(context.Background(), entry))
+	}
+	smallBus.Flush()
+	require.True(t, lv.queryDirty, "hidden LogsView must defer overflow reconciliation via queryDirty")
+	lv.SetTabActive(true)
+	lv.tasks.Wait()
+	smallBus.Flush()
+	require.Equal(t, 9, lv.totalCount, "showing LogsView must reconcile deferred overflow")
+	require.Len(t, lv.entries, 9)
+
+	// 2. MainWindow flushes pending debounced volume save on quit before TaskRunner closes.
+	volApp := test.NewApp()
+	volCfg := config.DefaultConfig()
+	volCfg.Audio.Volume = 0.85
+	volStore, err := config.NewFileStore(config.TestLocations(t.TempDir()))
+	require.NoError(t, err)
+	require.NoError(t, volStore.Save(volCfg))
+
+	volSess := app.NewSession(volCfg, secrets.NewMemoryStore(), volStore)
+	mw := NewMainWindow(volApp, volSess)
+	mw.volumeSlider.SetValue(42)
+	require.True(t, mw.volumeSavePending.Load(), "slider edit must mark pending volume save")
+
+	// Quit immediately (well within the 200ms debounce window) without changing geometry.
+	mw.performQuit()
+	select {
+	case <-mw.closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for MainWindow quit")
+	}
+
+	reloaded, loadErr := volStore.Load()
+	require.NoError(t, loadErr)
+	require.InDelta(t, 0.42, float64(reloaded.Audio.Volume), 0.005, "pending debounced volume must be persisted on quit")
 }
