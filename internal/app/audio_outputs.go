@@ -24,6 +24,12 @@ func (s *Session) SetExtraPlayerFactory(fn func(deviceID string) (audio.Player, 
 	s.extraPlayerFactory = fn
 }
 
+// ResolveOutputPlayer returns the audio.Player for outputID (empty = primary Audio Output).
+// Named secondary outputs are opened lazily on first use and fail closed if unavailable.
+func (s *Session) ResolveOutputPlayer(outputID string) (audio.Player, error) {
+	return s.resolveOutputPlayer(outputID)
+}
+
 func (s *Session) resolveOutputPlayer(outputID string) (audio.Player, error) {
 	clean := strings.TrimSpace(outputID)
 	if clean == "" {
@@ -61,6 +67,9 @@ func (s *Session) resolveOutputPlayer(outputID string) (audio.Player, error) {
 	s.extraOutputsMu.Unlock()
 
 	if stalePlayer != nil {
+		if q := s.Queue(); q != nil {
+			q.UntrackPreviewPlayer(stalePlayer)
+		}
 		_ = stalePlayer.Close()
 	}
 
@@ -109,6 +118,9 @@ func (s *Session) resolveOutputPlayer(outputID string) (audio.Player, error) {
 	s.extraOutputsMu.Unlock()
 
 	if discardPlayer != nil {
+		if q := s.Queue(); q != nil {
+			q.UntrackPreviewPlayer(discardPlayer)
+		}
 		_ = discardPlayer.Close()
 	}
 	return p, nil
@@ -140,6 +152,9 @@ func (s *Session) SyncAudioOutputs(cfg *config.Config) {
 	s.extraOutputsMu.Unlock()
 
 	for _, p := range toClose {
+		if q := s.Queue(); q != nil {
+			q.UntrackPreviewPlayer(p)
+		}
 		_ = p.Close()
 	}
 }
@@ -183,6 +198,9 @@ func (s *Session) closeExtraAudioOutputs() {
 	s.extraOutputsMu.Unlock()
 
 	for _, p := range toClose {
+		if q := s.Queue(); q != nil {
+			q.UntrackPreviewPlayer(p)
+		}
 		_ = p.Close()
 	}
 }

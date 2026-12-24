@@ -1367,6 +1367,87 @@ func TestQueueResumeInvokesOnPanicCleared(t *testing.T) {
 	}
 }
 
+func TestQueueSyncPreviewPlayerPauseAndResume(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	primary := &mockPlayer{}
+	preview := &mockPlayer{}
+	var gated atomic.Bool
+	q := NewQueue(primary, &mockEngine{}, func() *config.Config { return cfg })
+	q.SetMicGateFunc(gated.Load)
+	defer q.Close()
+
+	// 1. When queue is running, SyncPreviewPlayerPause does not pause preview.
+	q.SyncPreviewPlayerPause(preview)
+	if preview.IsPaused() {
+		t.Fatal("expected preview not paused when queue is running")
+	}
+
+	// 2. When queue is manually paused, SyncPreviewPlayerPause pauses preview and Resume resumes at sentence start.
+	q.Pause()
+	q.SyncPreviewPlayerPause(preview)
+	if !preview.IsPaused() {
+		t.Fatal("expected preview paused when queue is paused")
+	}
+	q.Resume()
+	if preview.IsPaused() {
+		t.Fatal("expected preview resumed after Queue.Resume")
+	}
+	if got := preview.resumeSentenceCount.Load(); got != 1 {
+		t.Fatalf("expected preview ResumeFromSentenceStart called once, got %d", got)
+	}
+
+	// 3. ResumeExact resumes preview without incrementing ResumeFromSentenceStart.
+	q.Pause()
+	q.SyncPreviewPlayerPause(preview)
+	q.ResumeExact()
+	if preview.IsPaused() {
+		t.Fatal("expected preview resumed after Queue.ResumeExact")
+	}
+	if got := preview.resumeSentenceCount.Load(); got != 1 {
+		t.Fatalf("expected preview ResumeFromSentenceStart still 1 after ResumeExact, got %d", got)
+	}
+
+	// 4. Mic gate pause/release also tracks and resumes preview.
+	gated.Store(true)
+	q.NotifyMicGateChanged()
+	q.SyncPreviewPlayerPause(preview)
+	if !preview.IsPaused() {
+		t.Fatal("expected preview paused during mic gate")
+	}
+	gated.Store(false)
+	q.NotifyMicGateChanged()
+	if preview.IsPaused() {
+		t.Fatal("expected preview resumed after mic gate released")
+	}
+	if got := preview.resumeSentenceCount.Load(); got != 2 {
+		t.Fatalf("expected preview ResumeFromSentenceStart called twice, got %d", got)
+	}
+
+	// 5. UntrackPreviewPlayer prevents Resume from touching a closed/removed preview player.
+	q.Pause()
+	q.SyncPreviewPlayerPause(preview)
+	q.UntrackPreviewPlayer(preview)
+	q.Resume()
+	if !preview.IsPaused() {
+		t.Fatal("expected untracked preview player not to be resumed")
+	}
+
+	// 6. Named preview player equal to activePlayer is still tracked if activePlayer clears before Resume.
+	q.Pause()
+	q.mu.Lock()
+	q.activePlayer = preview
+	q.mu.Unlock()
+	q.SyncPreviewPlayerPause(preview)
+	q.mu.Lock()
+	q.activePlayer = nil
+	q.mu.Unlock()
+	q.Resume()
+	if preview.IsPaused() {
+		t.Fatal("expected preview player to be resumed even if activePlayer cleared before Resume")
+	}
+}
+
 type blockingDevicePlayer struct {
 	*audio.DevicePlayer
 	inPlayOnce   sync.Once

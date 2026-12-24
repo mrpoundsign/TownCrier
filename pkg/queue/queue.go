@@ -44,6 +44,7 @@ type Queue struct {
 
 	player                audio.Player
 	activePlayer          audio.Player
+	previewPlayers        map[audio.Player]struct{}
 	playerResolver        func(outputID string) (audio.Player, error)
 	engine                tts.Engine
 	cfgFn                 func() *config.Config
@@ -144,6 +145,10 @@ func (q *Queue) syncMicGateState() {
 	panicked := q.panicked
 	closed := q.closed
 	p := q.player
+	var previewPlayers []audio.Player
+	if !closed && !panicked && !gated && changed && !manualPaused {
+		previewPlayers = q.takePreviewPlayersLocked()
+	}
 	fn := q.onMicGateStateChanged
 	if !gated || changed {
 		q.cond.Broadcast()
@@ -155,6 +160,11 @@ func (q *Queue) syncMicGateState() {
 			p.Pause()
 		} else if changed && !manualPaused {
 			p.ResumeFromSentenceStart()
+		}
+	}
+	for _, pp := range previewPlayers {
+		if pp != p {
+			pp.ResumeFromSentenceStart()
 		}
 	}
 	q.micSyncMu.Unlock()
@@ -224,6 +234,12 @@ func (q *Queue) Pause() {
 	q.paused = true
 	p := q.player
 	ap := q.activePlayer
+	var previewPlayers []audio.Player
+	for pp := range q.previewPlayers {
+		if pp != nil {
+			previewPlayers = append(previewPlayers, pp)
+		}
+	}
 	fn := q.onStateChanged
 	extras := slices.Clone(q.extraState)
 	panicked := q.panicked
@@ -235,6 +251,11 @@ func (q *Queue) Pause() {
 	if ap != nil && ap != p {
 		ap.Pause()
 	}
+	for _, pp := range previewPlayers {
+		if pp != p && pp != ap {
+			pp.Pause()
+		}
+	}
 
 	if fn != nil {
 		fn(true, panicked)
@@ -242,6 +263,69 @@ func (q *Queue) Pause() {
 	for _, ex := range extras {
 		ex(true, panicked)
 	}
+}
+
+func (q *Queue) takePreviewPlayersLocked() []audio.Player {
+	if len(q.previewPlayers) == 0 {
+		return nil
+	}
+	out := make([]audio.Player, 0, len(q.previewPlayers))
+	for pp := range q.previewPlayers {
+		if pp != nil {
+			out = append(out, pp)
+		}
+	}
+	clear(q.previewPlayers)
+	return out
+}
+
+// SyncPreviewPlayerPause pauses p and registers it for resume if the queue is currently paused or mic-paused.
+// It re-checks under lock so a concurrent Resume, ResumeExact, or mic-gate release cannot leave p paused.
+func (q *Queue) SyncPreviewPlayerPause(p audio.Player) {
+	if p == nil {
+		return
+	}
+	q.mu.Lock()
+	if p == q.player {
+		shouldPause := !q.closed && (q.paused || q.micPaused)
+		q.mu.Unlock()
+		if shouldPause {
+			p.Pause()
+		}
+		return
+	}
+	shouldPause := !q.closed && (q.paused || q.micPaused)
+	if shouldPause {
+		if q.previewPlayers == nil {
+			q.previewPlayers = make(map[audio.Player]struct{})
+		}
+		q.previewPlayers[p] = struct{}{}
+	}
+	q.mu.Unlock()
+	if !shouldPause {
+		return
+	}
+	p.Pause()
+	q.mu.Lock()
+	closed := q.closed
+	stillPaused := !closed && (q.paused || q.micPaused)
+	if !stillPaused {
+		delete(q.previewPlayers, p)
+	}
+	q.mu.Unlock()
+	if !closed && !stillPaused {
+		p.ResumeFromSentenceStart()
+	}
+}
+
+// UntrackPreviewPlayer removes p from the set of paused named preview players before closing p.
+func (q *Queue) UntrackPreviewPlayer(p audio.Player) {
+	if p == nil {
+		return
+	}
+	q.mu.Lock()
+	delete(q.previewPlayers, p)
+	q.mu.Unlock()
 }
 
 func (q *Queue) resetPanicLocked() {
@@ -265,6 +349,10 @@ func (q *Queue) Resume() {
 	q.panicked = false
 	p := q.player
 	ap := q.activePlayer
+	var previewPlayers []audio.Player
+	if !micPaused {
+		previewPlayers = q.takePreviewPlayersLocked()
+	}
 	if wasPanicked {
 		q.resetPanicLocked()
 	}
@@ -281,6 +369,11 @@ func (q *Queue) Resume() {
 		}
 		if ap != nil && ap != p {
 			ap.ResumeFromSentenceStart()
+		}
+		for _, pp := range previewPlayers {
+			if pp != p && pp != ap {
+				pp.ResumeFromSentenceStart()
+			}
 		}
 	}
 
@@ -301,6 +394,10 @@ func (q *Queue) ResumeExact() {
 	q.panicked = false
 	p := q.player
 	ap := q.activePlayer
+	var previewPlayers []audio.Player
+	if !micPaused {
+		previewPlayers = q.takePreviewPlayersLocked()
+	}
 	if wasPanicked {
 		q.resetPanicLocked()
 	}
@@ -317,6 +414,11 @@ func (q *Queue) ResumeExact() {
 		}
 		if ap != nil && ap != p {
 			ap.Resume()
+		}
+		for _, pp := range previewPlayers {
+			if pp != p && pp != ap {
+				pp.Resume()
+			}
 		}
 	}
 
@@ -712,6 +814,7 @@ func (q *Queue) Close() {
 		return
 	}
 	q.closed = true
+	clear(q.previewPlayers)
 	q.abortWithReasonLocked("skipped", "Queue closed")
 	q.cond.Broadcast()
 	q.mu.Unlock()
