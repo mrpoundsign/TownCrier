@@ -1895,9 +1895,13 @@ func (v *LogsView) PushInMemoryEntry(entry eventlog.Entry) {
 		if len(v.entries) < maxLiveTailRows {
 			v.entries = append(v.entries, eventlog.Entry{})
 		} else {
-			dropped := v.entries[len(v.entries)-1]
-			delete(v.heightCache, dropped.ID)
-			delete(v.showOriginalByID, dropped.ID)
+			for i := maxLiveTailRows - 1; i < len(v.entries); i++ {
+				dropped := v.entries[i]
+				delete(v.heightCache, dropped.ID)
+				delete(v.showOriginalByID, dropped.ID)
+			}
+			clear(v.entries[maxLiveTailRows:])
+			v.entries = v.entries[:maxLiveTailRows]
 		}
 		copy(v.entries[1:], v.entries[:len(v.entries)-1])
 		v.entries[0] = entry

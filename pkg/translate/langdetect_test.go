@@ -3,9 +3,9 @@ package translate
 import (
 	"bytes"
 	"encoding/binary"
-	"runtime"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestCompactLanguageDetectorSamples(t *testing.T) {
@@ -83,35 +83,49 @@ func TestCompactNgramTableQuantizedHungarianFivegram(t *testing.T) {
 }
 
 func TestCompactLanguageDetectorMemoryBudget(t *testing.T) {
-	runtime.GC()
-	var before runtime.MemStats
-	runtime.ReadMemStats(&before)
+	var (
+		tablesLoaded int
+		totalNgrams  uint64
+		retainedB    uint64
+		allocObjects uint64
+	)
 
+	// Compute retained memory directly from the loaded SoA table structures so the
+	// assertion is independent of shared modelSlots warm state or test execution order.
 	for _, lid := range latinLangs {
 		for n := 1; n <= 5; n++ {
-			if tbl := getNgramTable(lid, n); tbl == nil {
+			tbl := getNgramTable(lid, n)
+			if tbl == nil {
 				t.Fatalf("failed to load model %s_%d", supportedLangs[lid].iso, n)
+			}
+			tablesLoaded++
+			totalNgrams += uint64(len(tbl.hashes))
+			retainedB += uint64(unsafe.Sizeof(*tbl)) + uint64(len(tbl.hashes))*8 + uint64(len(tbl.vals))*2 + uint64(len(tbl.palette))*4
+			allocObjects += 3 // struct + hashes slice backing array + vals slice backing array
+			if tbl.palette != nil {
+				allocObjects++
 			}
 		}
 	}
 
-	runtime.GC()
-	var after runtime.MemStats
-	runtime.ReadMemStats(&after)
-
-	heapDeltaMB := float64(int64(after.HeapAlloc)-int64(before.HeapAlloc)) / (1024 * 1024)
-	objDelta := int64(after.HeapObjects) - int64(before.HeapObjects)
-	t.Logf("19 Latin x n=1..5: HeapAlloc delta=%.2f MB, HeapObjects delta=%+d", heapDeltaMB, objDelta)
+	retainedMB := float64(retainedB) / (1024 * 1024)
+	t.Logf("19 Latin x n=1..5: tables=%d ngrams=%d retained=%.2f MB allocObjects=%d", tablesLoaded, totalNgrams, retainedMB, allocObjects)
 
 	const (
-		maxHeapDeltaMB = 95.0
-		maxObjDelta    = 1000
+		maxRetainedMB   = 95.0
+		maxAllocObjects = 400
 	)
-	if heapDeltaMB > maxHeapDeltaMB {
-		t.Errorf("HeapAlloc delta %.2f MB exceeds budget %.2f MB", heapDeltaMB, maxHeapDeltaMB)
+	if tablesLoaded != len(latinLangs)*5 {
+		t.Errorf("loaded %d tables, want %d", tablesLoaded, len(latinLangs)*5)
 	}
-	if objDelta > maxObjDelta {
-		t.Errorf("HeapObjects delta %d exceeds budget %d", objDelta, maxObjDelta)
+	if totalNgrams < 7_000_000 {
+		t.Errorf("unexpectedly low n-gram count %d", totalNgrams)
+	}
+	if retainedMB > maxRetainedMB {
+		t.Errorf("retained SoA memory %.2f MB exceeds budget %.2f MB", retainedMB, maxRetainedMB)
+	}
+	if allocObjects > maxAllocObjects {
+		t.Errorf("retained backing objects %d exceeds budget %d", allocObjects, maxAllocObjects)
 	}
 }
 

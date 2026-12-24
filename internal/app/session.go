@@ -824,9 +824,8 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	})
 	if s.pluginMgr != nil {
 		s.pluginMgr.SubscribeStatusChange(func() {
-			snap := s.ConfigSnapshot()
-			s.syncMicMonitor(snap)
-			s.syncWSServer(snap)
+			s.syncMicMonitor(s.ConfigSnapshot())
+			s.syncWSServer(s.ConfigSnapshot())
 			if s.wsServer != nil && s.wsServer.IsRunning() {
 				s.wsServer.BroadcastOverlayReload()
 			}

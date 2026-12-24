@@ -106,9 +106,6 @@ func main() {
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
 	}
-	if os.Getenv("FYNE_CACHE") == "" {
-		_ = os.Setenv("FYNE_CACHE", "15s")
-	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}

@@ -146,14 +146,14 @@ type DashboardView struct {
 	nowHeroTop         *fyne.Container
 	nowSpeakerText     *canvas.Text
 	nowQuoteLabel      *wrappedCellLabel
-	nowPlatIcon        *canvas.Image
+	nowPlatIcon        *cachedSVGImage
 	nowPlatRes         fyne.Resource
 	nowVoicePill       *StatusPill
 	nowMetaLabel       *widget.Label
 	queueDepthLabel    *widget.Label
 	nextUpLabel        *widget.Label
 	ttsModeSelect      *widget.Select
-	ttsModeStatusDot   *canvas.Image
+	ttsModeStatusDot   *cachedSVGImage
 	ttsModeStatusLabel *widget.Label
 	pauseResumeBtn     *widget.Button
 	skipBtn            *widget.Button
@@ -352,9 +352,7 @@ func (v *DashboardView) buildSpeakingCard() *SectionCard {
 	v.nowPlayingLabel = newClampedWrapLabel(initialText, fyne.TextStyle{Bold: true})
 
 	v.nowPlatRes = resPlatformTwitch
-	v.nowPlatIcon = &canvas.Image{FillMode: canvas.ImageFillContain}
-	v.nowPlatIcon.SetMinSize(fyne.NewSize(16, 16))
-	bindCachedSVGImage(v.nowPlatIcon, resPlatformTwitch, fyne.NewSize(16, 16), v.nowPlatIcon)
+	v.nowPlatIcon = newCachedSVGImage(resPlatformTwitch, fyne.NewSize(16, 16))
 
 	v.nowSpeakerText = canvas.NewText("", colorSkySoft)
 	v.nowSpeakerText.TextStyle = fyne.TextStyle{Bold: true}
@@ -1068,8 +1066,7 @@ func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 			res := platformIconResource(plat)
 			if v.nowPlatRes != res {
 				v.nowPlatRes = res
-				bindCachedSVGImage(v.nowPlatIcon, res, fyne.NewSize(16, 16), v.nowPlatIcon)
-				v.nowPlatIcon.Refresh()
+				v.nowPlatIcon.SetResource(res)
 			}
 		}
 		if v.nowSpeakerText != nil {

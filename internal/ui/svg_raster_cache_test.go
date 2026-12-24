@@ -254,3 +254,22 @@ func TestSVGRasterCacheNamedWithoutExtensionHitsCache(t *testing.T) {
 	require.Equal(t, uint64(1), c.DecodeCount())
 	require.Equal(t, uint64(1), c.HitCount())
 }
+
+func TestCachedSVGImageRebindsOnResourceChange(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+
+	w := newCachedSVGImage(resStatusDotAmber, fyne.NewSize(12, 12))
+	wantAmber := DefaultSVGRasterCache().Get(resStatusDotAmber, fyne.NewSize(12, 12), canvasScaleForObject(w), w)
+	wantGreen := DefaultSVGRasterCache().Get(resStatusDotGreen, fyne.NewSize(12, 12), canvasScaleForObject(w), w)
+
+	require.Equal(t, resStatusDotAmber, w.Resource())
+	require.Same(t, wantAmber, w.BoundImage())
+
+	rend := test.WidgetRenderer(w).(*cachedSVGImageRenderer)
+	w.SetResource(resStatusDotGreen)
+	rend.Refresh()
+	require.Equal(t, resStatusDotGreen, w.Resource())
+	require.Same(t, wantGreen, w.BoundImage())
+	require.NotSame(t, wantAmber, w.BoundImage())
+}

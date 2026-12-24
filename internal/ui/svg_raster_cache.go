@@ -15,6 +15,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 	"github.com/fyne-io/oksvg"
 	"github.com/srwiley/rasterx"
 )
@@ -403,3 +404,101 @@ func bindCachedSVGImage(img *canvas.Image, res fyne.Resource, logicalSize fyne.S
 	img.Resource = res
 	return false
 }
+
+// cachedSVGImage renders an SVG resource via DefaultSVGRasterCache and automatically rebinds
+// when its resource, resolved theme color, or owning canvas scale changes (e.g. ApplyUIScale
+// or moving between HiDPI monitors).
+type cachedSVGImage struct {
+	widget.BaseWidget
+	res     fyne.Resource
+	minSize fyne.Size
+	img     *canvas.Image
+}
+
+func newCachedSVGImage(res fyne.Resource, minSize fyne.Size) *cachedSVGImage {
+	img := &canvas.Image{FillMode: canvas.ImageFillContain}
+	img.SetMinSize(minSize)
+	w := &cachedSVGImage{
+		res:     res,
+		minSize: minSize,
+		img:     img,
+	}
+	w.ExtendBaseWidget(w)
+	bindCachedSVGImage(w.img, res, minSize, w)
+	return w
+}
+
+func (w *cachedSVGImage) SetResource(res fyne.Resource) {
+	if w == nil || w.res == res {
+		return
+	}
+	w.res = res
+	w.Refresh()
+}
+
+func (w *cachedSVGImage) Resource() fyne.Resource {
+	if w == nil {
+		return nil
+	}
+	return w.res
+}
+
+func (w *cachedSVGImage) BoundImage() image.Image {
+	if w == nil || w.img == nil {
+		return nil
+	}
+	return w.img.Image
+}
+
+func (w *cachedSVGImage) CreateRenderer() fyne.WidgetRenderer {
+	r := &cachedSVGImageRenderer{w: w}
+	r.syncImage()
+	return r
+}
+
+type cachedSVGImageRenderer struct {
+	w         *cachedSVGImage
+	lastRes   fyne.Resource
+	lastScale float32
+	lastColor uint32
+}
+
+func (r *cachedSVGImageRenderer) syncImage() bool {
+	res := r.w.res
+	scale := canvasScaleForObject(r.w)
+	var colorKey uint32
+	if tr, ok := res.(fyne.ThemedResource); ok {
+		_, colorKey, _ = resolveThemedResourceColor(tr, r.w)
+	}
+	if r.lastRes == res && r.lastScale == scale && r.lastColor == colorKey && (res == nil || r.w.img.Image != nil || r.w.img.Resource != nil) {
+		return false
+	}
+	r.lastRes = res
+	r.lastScale = scale
+	r.lastColor = colorKey
+	bindCachedSVGImage(r.w.img, res, r.w.minSize, r.w)
+	return true
+}
+
+func (r *cachedSVGImageRenderer) Layout(size fyne.Size) {
+	if r.syncImage() {
+		r.w.img.Refresh()
+	}
+	r.w.img.Move(fyne.NewPos(0, 0))
+	r.w.img.Resize(size)
+}
+
+func (r *cachedSVGImageRenderer) MinSize() fyne.Size {
+	return r.w.minSize
+}
+
+func (r *cachedSVGImageRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.w.img}
+}
+
+func (r *cachedSVGImageRenderer) Refresh() {
+	r.syncImage()
+	r.w.img.Refresh()
+}
+
+func (r *cachedSVGImageRenderer) Destroy() {}

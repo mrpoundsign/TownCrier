@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 
@@ -27,11 +26,11 @@ type TikTokTabView struct {
 	closed             atomic.Bool
 
 	usernameEntry     *ScrollPassEntry
-	statusDot         *canvas.Image
+	statusDot         *cachedSVGImage
 	statusBadge       *widget.Label
 	enableCheck          *widget.Check
 	tikfinityEnableCheck *widget.Check
-	tikfinityStatusDot   *canvas.Image
+	tikfinityStatusDot   *cachedSVGImage
 	tikfinityStatusLbl   *widget.Label
 	tikfinityStartSBBtn  *widget.Button
 	tikfinityTestEntry   *ScrollPassEntry

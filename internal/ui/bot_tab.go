@@ -83,7 +83,7 @@ type BotTabView struct {
 	closed        atomic.Bool
 
 	engineStatusLbl *widget.Label
-	obsStatusDot    *canvas.Image
+	obsStatusDot    *cachedSVGImage
 	obsStatusLbl    *widget.Label
 
 	commandsBox           *fyne.Container
@@ -176,7 +176,7 @@ type BotTabView struct {
 	obsRefreshBtn    *widget.Button
 
 	// Streamer.bot compatibility tab controls exposed for tests and programmatic updates.
-	sbServerStatusDot     *canvas.Image
+	sbServerStatusDot     *cachedSVGImage
 	sbServerStatusLbl     *widget.Label
 	sbServerEnabledChk    *widget.Check
 	sbDedicatedChk        *widget.Check
@@ -187,7 +187,7 @@ type BotTabView struct {
 	sbServerURLEntry      *ScrollPassEntry
 	sbDedicatedURLEntry   *ScrollPassEntry
 
-	sbBridgeStatusDot     *canvas.Image
+	sbBridgeStatusDot     *cachedSVGImage
 	sbBridgeStatusLbl     *widget.Label
 	sbBridgeActionsLbl    *widget.Label
 	sbBridgeEnabledChk    *widget.Check
@@ -201,7 +201,7 @@ type BotTabView struct {
 	sbBridgeDisconnBtn    *widget.Button
 	sbBridgeTestBtn       *widget.Button
 
-	sbCSharpStatusDot  *canvas.Image
+	sbCSharpStatusDot  *cachedSVGImage
 	sbCSharpStatusLbl  *widget.Label
 	sbCSharpScriptsBox *fyne.Container
 	sbCSharpResultLbl  *widget.Label

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 
@@ -28,7 +27,7 @@ type YouTubeTabView struct {
 
 	channelEntry       *ScrollPassEntry
 	channelRow         *fyne.Container
-	statusDot          *canvas.Image
+	statusDot          *cachedSVGImage
 	statusBadge        *widget.Label
 	enableCheck        *widget.Check
 	hintLabel          *widget.Label

@@ -307,11 +307,18 @@ func hasSpanishLexicalSignal(text string) bool {
 	return hits >= 2
 }
 
+// sttCandidateISOs preserves the exact 20-language candidate set previously used by STT
+// so confidence normalization thresholds match prior behavior without loading extra models.
+var sttCandidateISOs = []string{
+	"en", "tl", "ja", "es", "fr", "de", "it", "pt", "ko", "zh",
+	"ru", "hi", "id", "vi", "th", "ar", "nl", "pl", "tr", "uk",
+}
+
 func detectTextLangInAllowed(text string, allowed []string) string {
 	if (len(allowed) == 0 || slices.Contains(allowed, "es")) && hasSpanishLexicalSignal(text) {
 		return "es"
 	}
-	for _, v := range translate.DetectLanguageConfidences(text) {
+	for _, v := range translate.DetectLanguageConfidencesFor(text, sttCandidateISOs) {
 		if v.Confidence < 0.35 {
 			break
 		}

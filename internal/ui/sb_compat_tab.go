@@ -349,8 +349,7 @@ func (v *BotTabView) refreshSBCSharpCard(b config.BotAutomationConfig) {
 	}
 	v.sbCSharpStatusLbl.SetText(statusText)
 	if v.sbCSharpStatusDot != nil {
-		v.sbCSharpStatusDot.Resource = dotRes
-		v.sbCSharpStatusDot.Refresh()
+		v.sbCSharpStatusDot.SetResource(dotRes)
 	}
 
 	if v.sbCSharpScriptsBox == nil {
@@ -496,8 +495,7 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 	if !sharedOn && !dedOn {
 		v.sbServerStatusLbl.SetText("Inbound WS Disabled")
 		if v.sbServerStatusDot != nil {
-			v.sbServerStatusDot.Resource = resStatusDotSlate
-			v.sbServerStatusDot.Refresh()
+			v.sbServerStatusDot.SetResource(resStatusDotSlate)
 		}
 		return
 	}
@@ -514,14 +512,12 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 		if sharedOn {
 			v.sbServerStatusLbl.SetText(fmt.Sprintf("Shared /sb-ws Active (%d client(s)) • Dedicated Error: %s", clients, dedErr))
 			if v.sbServerStatusDot != nil {
-				v.sbServerStatusDot.Resource = resStatusDotAmber
-				v.sbServerStatusDot.Refresh()
+				v.sbServerStatusDot.SetResource(resStatusDotAmber)
 			}
 		} else {
 			v.sbServerStatusLbl.SetText("Dedicated Listener Error: " + dedErr)
 			if v.sbServerStatusDot != nil {
-				v.sbServerStatusDot.Resource = resStatusDotRed
-				v.sbServerStatusDot.Refresh()
+				v.sbServerStatusDot.SetResource(resStatusDotRed)
 			}
 		}
 		return
@@ -537,8 +533,7 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 	}
 	v.sbServerStatusLbl.SetText(fmt.Sprintf("Listening on %s (%d client(s))", strings.Join(endpoints, " & "), clients))
 	if v.sbServerStatusDot != nil {
-		v.sbServerStatusDot.Resource = resStatusDotGreen
-		v.sbServerStatusDot.Refresh()
+		v.sbServerStatusDot.SetResource(resStatusDotGreen)
 	}
 }
 
@@ -570,8 +565,7 @@ func (v *BotTabView) updateSBBridgeStatusBadge(st streamerbot.BridgeStatus) {
 	}
 	v.sbBridgeStatusLbl.SetText(text)
 	if v.sbBridgeStatusDot != nil {
-		v.sbBridgeStatusDot.Resource = dotRes
-		v.sbBridgeStatusDot.Refresh()
+		v.sbBridgeStatusDot.SetResource(dotRes)
 	}
 	if v.sbBridgeActionsLbl != nil {
 		v.sbBridgeActionsLbl.SetText(actionsText)

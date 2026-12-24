@@ -574,7 +574,7 @@ func splitDetectorWords(text string) []string {
 	return words
 }
 
-func detectLangWithRules(words []string) langID {
+func detectLangWithRules(words []string, candidates []langID, allowed [langCount]bool) langID {
 	var totalCounts [langCount]uint32
 	halfWordCount := float64(len(words)) * 0.5
 
@@ -600,7 +600,7 @@ func detectLangWithRules(words []string) langID {
 				wordCounts[langJA]++
 			case scriptLatin, scriptCyrillic:
 				for _, lid := range uniqueCharLangs {
-					if strings.ContainsRune(supportedLangs[lid].uniqueRunes, r) {
+					if allowed[lid] && strings.ContainsRune(supportedLangs[lid].uniqueRunes, r) {
 						wordCounts[lid]++
 					}
 				}
@@ -612,7 +612,7 @@ func detectLangWithRules(words []string) langID {
 		bestLang := langUnknown
 		bestCnt := uint32(0)
 		secondCnt := uint32(0)
-		for lid := langEN; lid < langCount; lid++ {
+		for _, lid := range candidates {
 			c := wordCounts[lid]
 			if c == 0 {
 				continue
@@ -633,7 +633,7 @@ func detectLangWithRules(words []string) langID {
 			totalCounts[langUnknown]++
 		case nonZero == 1:
 			totalCounts[single]++
-		case wordCounts[langZH] > 0 && wordCounts[langJA] > 0:
+		case wordCounts[langZH] > 0 && wordCounts[langJA] > 0 && allowed[langZH] && allowed[langJA]:
 			totalCounts[langJA]++
 		case bestCnt > secondCnt:
 			totalCounts[bestLang]++
@@ -697,7 +697,17 @@ func wordMatchesSingleScript(word string) scriptKind {
 	return detected
 }
 
-func filterLangsByRules(words []string) []langID {
+func intersectWithAllowed(src []langID, allowed [langCount]bool) []langID {
+	out := make([]langID, 0, len(src))
+	for _, lid := range src {
+		if allowed[lid] {
+			out = append(out, lid)
+		}
+	}
+	return out
+}
+
+func filterLangsByRules(words []string, candidates []langID, allowed [langCount]bool) []langID {
 	var scriptCounts [scriptCount]uint32
 	halfWordCount := float64(len(words)) * 0.5
 
@@ -730,38 +740,51 @@ func filterLangsByRules(words []string) []langID {
 	}
 
 	if numScripts == 0 || (numScripts > 1 && allEqual) {
-		all := make([]langID, 0, int(langCount)-1)
-		for lid := langEN; lid < langCount; lid++ {
-			all = append(all, lid)
-		}
-		return all
+		return slices.Clone(candidates)
 	}
 
 	var filtered []langID
 	switch bestScript {
 	case scriptLatin:
-		filtered = slices.Clone(latinLangs)
+		filtered = intersectWithAllowed(latinLangs, allowed)
 	case scriptCyrillic:
-		filtered = slices.Clone(cyrillicLangs)
+		filtered = intersectWithAllowed(cyrillicLangs, allowed)
 	case scriptHan:
-		filtered = slices.Clone(hanLangs)
+		filtered = intersectWithAllowed(hanLangs, allowed)
 	case scriptHiragana, scriptKatakana:
-		filtered = []langID{langJA}
+		if allowed[langJA] {
+			filtered = []langID{langJA}
+		}
 	case scriptHangul:
-		filtered = []langID{langKO}
+		if allowed[langKO] {
+			filtered = []langID{langKO}
+		}
 	case scriptArabic:
-		filtered = []langID{langAR}
+		if allowed[langAR] {
+			filtered = []langID{langAR}
+		}
 	case scriptDevanagari:
-		filtered = []langID{langHI}
+		if allowed[langHI] {
+			filtered = []langID{langHI}
+		}
 	case scriptThai:
-		filtered = []langID{langTH}
+		if allowed[langTH] {
+			filtered = []langID{langTH}
+		}
 	case scriptGreek:
-		filtered = []langID{langEL}
+		if allowed[langEL] {
+			filtered = []langID{langEL}
+		}
 	case scriptHebrew:
-		filtered = []langID{langHE}
+		if allowed[langHE] {
+			filtered = []langID{langHE}
+		}
 	}
 
-	if len(filtered) <= 1 {
+	if len(filtered) == 0 {
+		return slices.Clone(candidates)
+	}
+	if len(filtered) == 1 {
 		return filtered
 	}
 
@@ -804,18 +827,51 @@ func filterLangsByRules(words []string) []langID {
 	return filtered
 }
 
-func makeAllZeroConfidences() []LangConfidence {
-	out := make([]LangConfidence, 0, int(langCount)-1)
+func allSupportedLangIDs() []langID {
+	out := make([]langID, 0, int(langCount)-1)
 	for lid := langEN; lid < langCount; lid++ {
+		out = append(out, lid)
+	}
+	return out
+}
+
+func resolveCandidateLangIDs(candidateISOs []string) []langID {
+	if len(candidateISOs) == 0 {
+		return allSupportedLangIDs()
+	}
+	var seen [langCount]bool
+	out := make([]langID, 0, len(candidateISOs))
+	for _, raw := range candidateISOs {
+		norm := NormalizeLangCode(raw)
+		if norm == "" {
+			continue
+		}
+		for lid := langEN; lid < langCount; lid++ {
+			if supportedLangs[lid].iso == norm && !seen[lid] {
+				seen[lid] = true
+				out = append(out, lid)
+				break
+			}
+		}
+	}
+	if len(out) == 0 {
+		return allSupportedLangIDs()
+	}
+	return out
+}
+
+func makeAllZeroConfidences(candidates []langID) []LangConfidence {
+	out := make([]LangConfidence, 0, len(candidates))
+	for _, lid := range candidates {
 		out = append(out, LangConfidence{ISO: supportedLangs[lid].iso, Confidence: 0})
 	}
 	return out
 }
 
-func makeSingleWinnerConfidences(winner langID) []LangConfidence {
-	out := make([]LangConfidence, 0, int(langCount)-1)
+func makeSingleWinnerConfidences(candidates []langID, winner langID) []LangConfidence {
+	out := make([]LangConfidence, 0, len(candidates))
 	out = append(out, LangConfidence{ISO: supportedLangs[winner].iso, Confidence: 1})
-	for lid := langEN; lid < langCount; lid++ {
+	for _, lid := range candidates {
 		if lid == winner {
 			continue
 		}
@@ -827,18 +883,33 @@ func makeSingleWinnerConfidences(winner langID) []LangConfidence {
 // DetectLanguageConfidences computes normalized confidence scores across TownCrier's 29 supported
 // languages using the compact pointer-free Lingua-compatible n-gram detector, sorted descending.
 func DetectLanguageConfidences(text string) []LangConfidence {
+	return detectLanguageConfidencesForIDs(text, allSupportedLangIDs())
+}
+
+// DetectLanguageConfidencesFor computes normalized confidence scores restricted to candidateISOs
+// (falling back to all 29 supported languages when empty or unmatched), reusing the shared models.
+func DetectLanguageConfidencesFor(text string, candidateISOs []string) []LangConfidence {
+	return detectLanguageConfidencesForIDs(text, resolveCandidateLangIDs(candidateISOs))
+}
+
+func detectLanguageConfidencesForIDs(text string, candidates []langID) []LangConfidence {
+	var allowed [langCount]bool
+	for _, lid := range candidates {
+		allowed[lid] = true
+	}
+
 	words := splitDetectorWords(text)
 	if len(words) == 0 {
-		return makeAllZeroConfidences()
+		return makeAllZeroConfidences(candidates)
 	}
 
-	if byRule := detectLangWithRules(words); byRule != langUnknown {
-		return makeSingleWinnerConfidences(byRule)
+	if byRule := detectLangWithRules(words, candidates, allowed); byRule != langUnknown {
+		return makeSingleWinnerConfidences(candidates, byRule)
 	}
 
-	filtered := filterLangsByRules(words)
+	filtered := filterLangsByRules(words, candidates, allowed)
 	if len(filtered) == 1 {
-		return makeSingleWinnerConfidences(filtered[0])
+		return makeSingleWinnerConfidences(candidates, filtered[0])
 	}
 
 	charCount := 0
@@ -951,7 +1022,7 @@ func DetectLanguageConfidences(text string) []LangConfidence {
 	}
 
 	if !valid {
-		return makeAllZeroConfidences()
+		return makeAllZeroConfidences(candidates)
 	}
 
 	var weights [langCount]float64
@@ -965,8 +1036,8 @@ func DetectLanguageConfidences(text string) []LangConfidence {
 		denom += w
 	}
 
-	out := make([]LangConfidence, 0, int(langCount)-1)
-	for lid := langEN; lid < langCount; lid++ {
+	out := make([]LangConfidence, 0, len(candidates))
+	for _, lid := range candidates {
 		conf := 0.0
 		if present[lid] && denom > 0 {
 			conf = weights[lid] / denom

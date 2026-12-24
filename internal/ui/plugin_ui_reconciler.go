@@ -1512,6 +1512,11 @@ func (r *PluginUIReconciler) loadNodeRemoteImage(n *reconciledNode, rawURL strin
 			}
 			img.Resource = nil
 			img.Image = decoded
+			if _, isRGBA := decoded.(*image.RGBA); isRGBA {
+				img.ScaleMode = canvas.ImageScaleFastest
+			} else {
+				img.ScaleMode = canvas.ImageScaleSmooth
+			}
 			img.Refresh()
 		})
 	})
@@ -1532,6 +1537,11 @@ func (r *PluginUIReconciler) loadRemoteImage(img *canvas.Image, rawURL string) {
 			}
 			img.Resource = nil
 			img.Image = decoded
+			if _, isRGBA := decoded.(*image.RGBA); isRGBA {
+				img.ScaleMode = canvas.ImageScaleFastest
+			} else {
+				img.ScaleMode = canvas.ImageScaleSmooth
+			}
 			img.Refresh()
 		})
 	})
@@ -1665,11 +1675,14 @@ func applyPluginImageData(img *canvas.Image, data []byte) {
 		sum := sha256.Sum256(data)
 		img.Resource = fyne.NewStaticResource(fmt.Sprintf("plugin-image-%x.svg", sum[:8]), data)
 		img.Image = nil
+		img.ScaleMode = canvas.ImageScaleSmooth
 		return
 	}
 	if decoded, _, err := image.Decode(bytes.NewReader(data)); err == nil {
-		img.Image = decoded
+		rgba := imageToRGBA(decoded)
+		img.Image = rgba
 		img.Resource = nil
+		img.ScaleMode = canvas.ImageScaleFastest
 	}
 }
 

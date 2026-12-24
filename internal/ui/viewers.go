@@ -46,7 +46,7 @@ type viewerRowWidget struct {
 	widget.BaseWidget
 
 	accentBar   *canvas.Rectangle
-	platIcon    *canvas.Image
+	platIcon    *cachedSVGImage
 	platIconRes fyne.Resource
 	userLbl     *canvas.Text
 	statusPill  *StatusPill
@@ -75,9 +75,7 @@ func newViewerRowWidget() *viewerRowWidget {
 	r.accentBar.SetMinSize(fyne.NewSize(3, 32))
 
 	r.platIconRes = resPlatformTwitch
-	r.platIcon = &canvas.Image{FillMode: canvas.ImageFillContain}
-	r.platIcon.SetMinSize(fyne.NewSize(18, 18))
-	bindCachedSVGImage(r.platIcon, resPlatformTwitch, fyne.NewSize(18, 18), r.platIcon)
+	r.platIcon = newCachedSVGImage(resPlatformTwitch, fyne.NewSize(18, 18))
 
 	r.userLbl = canvas.NewText("Viewer", colorChromeWhite)
 	r.userLbl.TextStyle = fyne.TextStyle{Bold: true}
@@ -155,8 +153,7 @@ func (r *viewerRowWidget) Bind(item viewerRowItem, onEdit func(), onDelete func(
 
 	if ico := platformIconResource(item.platform); r.platIconRes != ico {
 		r.platIconRes = ico
-		bindCachedSVGImage(r.platIcon, ico, fyne.NewSize(18, 18), r.platIcon)
-		r.platIcon.Refresh()
+		r.platIcon.SetResource(ico)
 	}
 
 	if r.userLbl.Text != item.primaryID {

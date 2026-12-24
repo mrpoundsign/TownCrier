@@ -222,7 +222,7 @@ type MainWindow struct {
 	reauthDismissed     bool
 	pendingRelease      *updater.ReleaseInfo
 	remotePillBox       *fyne.Container
-	remotePillDot       *canvas.Image
+	remotePillDot       *cachedSVGImage
 	remotePillDotRes    fyne.Resource
 	remotePillBtn       *widget.Button
 	panicBtn            *widget.Button
@@ -857,8 +857,7 @@ func (mw *MainWindow) syncRemoteStatusPill(connected bool, info remote.InfoRespo
 
 	if mw.remotePillDot != nil && dotRes != nil && mw.remotePillDotRes != dotRes {
 		mw.remotePillDotRes = dotRes
-		bindCachedSVGImage(mw.remotePillDot, dotRes, fyne.NewSize(12, 12), mw.remotePillDot)
-		mw.remotePillDot.Refresh()
+		mw.remotePillDot.SetResource(dotRes)
 	}
 	if mw.remotePillBtn.Text != label {
 		mw.remotePillBtn.SetText(label)

@@ -253,7 +253,7 @@ type SettingsView struct {
 	ttsOutputModeCard                    *SectionCard
 	ttsOutputModeSelect                  *widget.Select
 	idleTimeoutSelect                    *widget.Select
-	ttsModeStatusDot                     *canvas.Image
+	ttsModeStatusDot                     *cachedSVGImage
 	ttsModeStatusLabel                   *widget.Label
 	ttsModeBadgeSlot                     *fyne.Container
 	ttsModeBadgePill                     *StatusPill
@@ -317,7 +317,7 @@ type SettingsView struct {
 	wsTokenEntry                         *ScrollPassEntry
 	wsGenerateTokenBtn                   *widget.Button
 	wsCopyTokenBtn                       *widget.Button
-	wsStatusDot                          *canvas.Image
+	wsStatusDot                          *cachedSVGImage
 	wsStatusLabel                        *widget.Label
 	wsRevealLANIPs                       bool
 	wsLANIfaces                          []ws.NetworkInterface
@@ -530,7 +530,7 @@ type SettingsView struct {
 	remoteOffloadTranslateCheck          *widget.Check
 	remoteTranslateModelLbl              *widget.Label
 	remoteFallbackCheck                  *widget.Check
-	remoteServerStatusDot                *canvas.Image
+	remoteServerStatusDot                *cachedSVGImage
 	remoteServerStatusLbl                *widget.Label
 	remoteIdleInfoLbl                    *widget.Label
 	remoteModelsListBox                  *fyne.Container
@@ -548,7 +548,7 @@ type SettingsView struct {
 	vsMicDeviceSelect       *widget.Select
 	vsMicRefreshBtn         *widget.Button
 	vsMicLevelBar           *LevelMeter
-	vsSTTStatusDot          *canvas.Image
+	vsSTTStatusDot          *cachedSVGImage
 	vsSTTStatusLabel        *widget.Label
 	vsModelSelect           *widget.Select
 	vsModelOriginSlot       *fyne.Container

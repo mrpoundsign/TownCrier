@@ -552,6 +552,7 @@ func TestMemoryAndObjectCountsBaseline(t *testing.T) {
 				lv.SetAvatarCache(avatarCache)
 				lvRoot := lv.Build()
 				w.SetContent(lvRoot)
+				lv.subTabs.SelectIndex(1)
 				w.Resize(fyne.NewSize(1200, 760))
 				lv.SetTabActive(true)
 
@@ -649,6 +650,7 @@ func BenchmarkLogsView500RealisticScroll(b *testing.B) {
 	lv.SetEmoteCache(emoteCache)
 	lv.SetAvatarCache(avatarCache)
 	w.SetContent(lv.Build())
+	lv.subTabs.SelectIndex(1)
 	w.Resize(fyne.NewSize(1200, 760))
 	lv.SetTabActive(true)
 

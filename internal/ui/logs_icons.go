@@ -2331,25 +2331,20 @@ func buildTooltipBubble() (*fyne.Container, *canvas.Text) {
 	return box, txt
 }
 
-func newStatusDotIcon(res fyne.Resource) *canvas.Image {
+func newStatusDotIcon(res fyne.Resource) *cachedSVGImage {
 	if res == nil {
 		res = resStatusDotSlate
 	}
-	sz := fyne.NewSize(12, 12)
-	img := &canvas.Image{FillMode: canvas.ImageFillContain}
-	img.SetMinSize(sz)
-	bindCachedSVGImage(img, res, sz, nil)
-	return img
+	return newCachedSVGImage(res, fyne.NewSize(12, 12))
 }
 
-func newStatusIndicatorRow(dot *canvas.Image, lbl *widget.Label) *fyne.Container {
+func newStatusIndicatorRow(dot *cachedSVGImage, lbl *widget.Label) *fyne.Container {
 	return container.NewBorder(nil, nil, container.NewCenter(dot), nil, lbl)
 }
 
-func setStatusIndicator(dot *canvas.Image, lbl *widget.Label, res fyne.Resource, text string) {
+func setStatusIndicator(dot *cachedSVGImage, lbl *widget.Label, res fyne.Resource, text string) {
 	if dot != nil && res != nil {
-		bindCachedSVGImage(dot, res, fyne.NewSize(12, 12), dot)
-		dot.Refresh()
+		dot.SetResource(res)
 	}
 	if lbl != nil {
 		lbl.SetText(text)
