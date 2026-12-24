@@ -54,6 +54,9 @@ testdata/scratch/
 # --- Local-only planning repo (separate git repository) ---
 planning/
 
+# --- Rust workspace build artifacts ---
+rust/target/
+
 # --- Editors / OS ---
 .idea/
 *.swp

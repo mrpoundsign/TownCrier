@@ -1,0 +1,27 @@
+﻿[package]
+name = "tc-translate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+lingua = { workspace = true }
+lru = { workspace = true }
+once_cell = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tc-chat = { workspace = true }
+tc-config = { workspace = true }
+tc-phrase = { workspace = true }
+tc-remote = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,52 @@
+﻿[package]
+name = "tc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+hex = { workspace = true }
+once_cell = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tc-audio = { workspace = true }
+tc-bot = { workspace = true }
+tc-bots = { workspace = true }
+tc-chat = { workspace = true }
+tc-compat-streamerbot = { workspace = true }
+tc-config = { workspace = true }
+tc-eventlog = { workspace = true }
+tc-netguard = { workspace = true }
+tc-obs = { workspace = true }
+tc-platform-kick = { workspace = true }
+tc-platform-tiktok = { workspace = true }
+tc-platform-twitch = { workspace = true }
+tc-platform-youtube = { workspace = true }
+tc-phrase = { workspace = true }
+tc-pluginhost = { workspace = true }
+tc-pluginsdk = { workspace = true }
+tc-proto = { workspace = true }
+tc-queue = { workspace = true }
+tc-remote = { workspace = true }
+tc-secrets = { workspace = true }
+tc-stt = { workspace = true }
+tc-translate = { workspace = true }
+tc-tts = { workspace = true }
+tc-ws = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tc-logging = { workspace = true }
+tempfile = { workspace = true }

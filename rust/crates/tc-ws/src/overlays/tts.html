@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TownCrier — Now Speaking Overlay</title>
+<style>
+  :root {
+    --bg: rgba(15, 23, 42, 0.92);
+    --border: rgba(56, 189, 248, 0.48);
+    --text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --font-scale: 1;
+    --card-radius: 14px;
+    --scale: 1;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    font-family: 'Segoe UI', Inter, system-ui, -apple-system, sans-serif;
+    font-size: calc(16px * var(--font-scale));
+    color: var(--text);
+  }
+  .stage {
+    position: fixed;
+    inset: 0;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    align-items: stretch;
+    pointer-events: none;
+  }
+  .card {
+    width: 100%;
+    max-width: none;
+    background: var(--bg);
+    border: 1.5px solid var(--border);
+    border-radius: var(--card-radius);
+    padding: 14px 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 20px rgba(56, 189, 248, 0.16);
+    backdrop-filter: blur(10px);
+    transform: translateY(10px) scale(var(--scale));
+    transform-origin: top left;
+    opacity: 0;
+    transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .card.visible {
+    opacity: 1;
+    transform: translateY(0) scale(var(--scale));
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .badge, .badge-icon {
+    font-size: 0.72em;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: #334155;
+    color: #F8FAFC;
+  }
+  .badge-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    background: transparent;
+    width: 1.25rem;
+    height: 1.25rem;
+  }
+  .badge-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .badge.twitch { background: #9146FF; }
+  .badge.youtube { background: #FF0033; }
+  .badge.kick { background: #53FC18; color: #090D16; }
+  .badge.tiktok { background: #00F2FE; color: #090D16; }
+  .speaker {
+    font-size: 1.02em;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .voice-pill {
+    font-size: 0.74em;
+    color: var(--muted);
+    background: rgba(148, 163, 184, 0.14);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .eq {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 14px;
+    margin-left: auto;
+  }
+  .eq span {
+    width: 3px;
+    background: var(--accent);
+    border-radius: 2px;
+    animation: bounce 0.85s ease-in-out infinite;
+  }
+  .eq span:nth-child(1) { height: 6px; animation-delay: 0s; }
+  .eq span:nth-child(2) { height: 13px; animation-delay: 0.15s; }
+  .eq span:nth-child(3) { height: 9px; animation-delay: 0.3s; }
+  .eq span:nth-child(4) { height: 12px; animation-delay: 0.45s; }
+  @keyframes bounce {
+    0%, 100% { transform: scaleY(0.45); }
+    50% { transform: scaleY(1); }
+  }
+  .caption {
+    font-size: 1.22em;
+    line-height: 1.4;
+    font-weight: 600;
+    color: var(--text);
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
+    word-break: break-word;
+  }
+</style>
+<style id="baseOverlayScale"></style>
+<style id="customOverlayCSS"></style>
+</head>
+<body>
+<div id="stage" class="stage">
+  <div id="card" class="card" role="status" aria-live="polite">
+    <div class="header">
+      <span id="platIcon" class="badge-icon"></span>
+      <span id="platBadge" class="badge">TTS</span>
+      <span id="speakerName" class="speaker">Now Speaking</span>
+      <span id="voicePill" class="voice-pill"></span>
+      <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+    </div>
+    <div id="captionText" class="caption"></div>
+  </div>
+</div>
+<script src="/overlay/assets/emotes.js"></script>
+<script>
+(function() {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token') || '';
+  const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
+  const stage = document.getElementById('stage');
+  const card = document.getElementById('card');
+  const platIcon = document.getElementById('platIcon');
+  const platBadge = document.getElementById('platBadge');
+  const speakerName = document.getElementById('speakerName');
+  const voicePill = document.getElementById('voicePill');
+  const captionText = document.getElementById('captionText');
+  const baseScaleStyleEl = document.getElementById('baseOverlayScale');
+  const customStyleEl = document.getElementById('customOverlayCSS');
+
+  const scaleParamRaw = params.get('scale');
+  const scalePct = scaleParamRaw !== null && scaleParamRaw.trim() !== '' ? parseInt(scaleParamRaw, 10) : NaN;
+  if (!isNaN(scalePct) && scalePct >= 50 && scalePct <= 300) {
+    document.documentElement.style.setProperty('--scale', (scalePct / 100).toFixed(2));
+  }
+
+  function loadStyle() {
+    const styleUrl = '/api/overlay/style' + (token ? '?token=' + encodeURIComponent(token) + '&' : '?') + '_ts=' + Date.now();
+    fetch(styleUrl, { cache: 'no-store' })
+      .then(function(r) { return r.json(); })
+      .then(function(st) {
+        if (baseScaleStyleEl) {
+          let fontScalePct = NaN;
+          if (st.style_json) {
+            try {
+              const parsed = JSON.parse(st.style_json);
+              if (parsed && parsed.ttsOverride && parsed.ttsOverride.enabled && typeof parsed.ttsOverride.fontScale === 'number') {
+                fontScalePct = parsed.ttsOverride.fontScale;
+              } else if (parsed && typeof parsed.fontScale === 'number') {
+                fontScalePct = parsed.fontScale;
+              }
+            } catch (_) {}
+          }
+          if (!isNaN(fontScalePct) && fontScalePct >= 50 && fontScalePct <= 300) {
+            baseScaleStyleEl.textContent = ':root { --font-scale: ' + (fontScalePct / 100).toFixed(2) + '; }';
+          } else {
+            baseScaleStyleEl.textContent = '';
+          }
+        }
+        if (customStyleEl) {
+          customStyleEl.textContent = st.tts_custom_css || st.custom_css || '';
+        }
+      })
+      .catch(function() {});
+  }
+  loadStyle();
+
+  let activeId = '';
+  let hideTimer = null;
+  let wsDisconnected = false;
+  let activeWS = null;
+  let wsReconnectTimer = null;
+  let reloadES = null;
+  let reloadReconnectTimer = null;
+  let pageUnloading = false;
+
+  function closeWS() {
+    pageUnloading = true;
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (reloadReconnectTimer) {
+      clearTimeout(reloadReconnectTimer);
+      reloadReconnectTimer = null;
+    }
+    if (activeWS) {
+      try { activeWS.close(); } catch (_) {}
+      activeWS = null;
+    }
+    if (reloadES) {
+      try { reloadES.close(); } catch (_) {}
+      reloadES = null;
+    }
+  }
+  window.addEventListener('beforeunload', closeWS);
+  window.addEventListener('pagehide', closeWS);
+  window.addEventListener('message', function(ev) {
+    if (ev.origin === window.location.origin && ev.data && ev.data.type === 'tc:overlay:close') {
+      closeWS();
+    }
+  });
+
+  function showSpeech(ev) {
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+    activeId = ev.id || '';
+    const plat = (ev.platform || 'tts').toLowerCase();
+    if (platIcon && window.TownCrierOverlay) {
+      platIcon.className = 'badge-icon ' + plat;
+      platIcon.innerHTML = window.TownCrierOverlay.platformSVG(plat);
+    }
+    platBadge.textContent = plat.toUpperCase();
+    platBadge.className = 'badge ' + plat;
+    speakerName.textContent = ev.username || 'Chat TTS';
+    speakerName.className = 'speaker ' + plat;
+    if (ev.voiceId) {
+      voicePill.textContent = ev.voiceId;
+      voicePill.style.display = 'inline-block';
+    } else {
+      voicePill.style.display = 'none';
+    }
+    captionText.textContent = ev.text || '';
+    card.classList.add('visible');
+    hideTimer = setTimeout(hideSpeech, 30000);
+  }
+
+  function hideSpeech() {
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+    activeId = '';
+    card.classList.remove('visible');
+  }
+
+  function connect() {
+    if (pageUnloading) return;
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (activeWS) {
+      try { activeWS.close(); } catch (_) {}
+      activeWS = null;
+    }
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = proto + '//' + window.location.host + '/ws' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const ws = new WebSocket(wsUrl);
+    activeWS = ws;
+
+    ws.onopen = function() {
+      if (wsDisconnected) {
+        wsDisconnected = false;
+        loadStyle();
+      }
+    };
+
+    ws.onmessage = function(e) {
+      try {
+        const env = JSON.parse(e.data);
+        if (env.speechEvent) {
+          const se = env.speechEvent;
+          if (se.finished) {
+            if (!activeId || se.id === activeId) {
+              hideSpeech();
+            }
+          } else if (se.text) {
+            showSpeech(se);
+          }
+        } else if (env.state) {
+          loadStyle();
+          const st = env.state;
+          if (st.panicked || !st.currentlySpeaking) {
+            hideSpeech();
+          } else if (!activeId && st.currentlySpeaking) {
+            showSpeech({
+              id: 'state-init',
+              text: st.currentlySpeaking,
+              voiceId: st.currentVoice || '',
+              username: 'Now Speaking',
+              platform: 'tts'
+            });
+          }
+        }
+      } catch (_) {}
+    };
+
+    ws.onclose = function() {
+      wsDisconnected = true;
+      if (activeWS === ws) {
+        activeWS = null;
+      }
+      if (!pageUnloading && !wsReconnectTimer) {
+        wsReconnectTimer = setTimeout(connect, 2000);
+      }
+    };
+  }
+
+  function connectReloadEvents() {
+    if (pageUnloading || reloadES) return;
+    if (reloadReconnectTimer) {
+      clearTimeout(reloadReconnectTimer);
+      reloadReconnectTimer = null;
+    }
+    const url = '/api/overlay/events' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const es = new EventSource(url);
+    reloadES = es;
+    es.addEventListener('reload', function() { loadStyle(); });
+    es.onmessage = function(e) {
+      try {
+        const ev = JSON.parse(e.data);
+        if (ev && ev.kind === 'reload') loadStyle();
+      } catch (_) {}
+    };
+    es.onerror = function() {
+      if (reloadES === es) reloadES = null;
+      try { es.close(); } catch (_) {}
+      if (!pageUnloading && !reloadReconnectTimer) {
+        reloadReconnectTimer = setTimeout(connectReloadEvents, 2000);
+      }
+    };
+  }
+
+  connectReloadEvents();
+  if (isPreview) {
+    showSpeech({
+      id: 'preview-tts',
+      platform: 'twitch',
+      username: 'StreamerFan42',
+      voiceId: 'af_heart',
+      text: 'This is a live preview of your Now Speaking overlay!'
+    });
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+  } else {
+    connect();
+  }
+})();
+</script>
+</body>
+</html>

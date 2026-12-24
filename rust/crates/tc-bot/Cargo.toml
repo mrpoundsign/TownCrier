@@ -1,0 +1,29 @@
+﻿[package]
+name = "tc-bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tc-chat = { workspace = true }
+tc-config = { workspace = true }
+tc-netguard = { workspace = true }
+tc-obs = { workspace = true }
+tc-phrase = { workspace = true }
+tc-proto = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }

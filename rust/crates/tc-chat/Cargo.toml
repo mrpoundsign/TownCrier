@@ -1,0 +1,22 @@
+﻿[package]
+name = "tc-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+once_cell = { workspace = true }
+parking_lot = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tc-config = { workspace = true }
+tc-tts = { workspace = true }
+tokio = { workspace = true }
+urlencoding = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }
