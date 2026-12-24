@@ -25,6 +25,7 @@ type ChatOverlaySnapshot struct {
 	GroupMessages          bool                  `json:"group_messages"`
 	ShowTikTokLikesCounter bool                  `json:"show_tiktok_likes_counter"`
 	ShowTikTokLikesFeed    bool                  `json:"show_tiktok_likes_feed"`
+	TikTokLikesMode        string                `json:"tiktok_likes_mode"`
 	TikTokLikesTotal       int                   `json:"tiktok_likes_total"`
 	TikTokLikesChannel     string                `json:"tiktok_likes_channel,omitempty"`
 	ShowUserAvatars        bool                  `json:"show_user_avatars"`
@@ -91,17 +92,32 @@ type TikTokLikesUpdate struct {
 	Total   int    `json:"total"`
 }
 
+// TikTokLikeTickerEvent carries a compact single-slot bottom popup update for /api/overlay/stream subscribers.
+type TikTokLikeTickerEvent struct {
+	ID          string `json:"id,omitempty"`
+	Platform    string `json:"platform,omitempty"`
+	Channel     string `json:"channel,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	UserName    string `json:"user_name,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	AvatarURL   string `json:"avatar_url,omitempty"`
+	UserColor   string `json:"user_color,omitempty"`
+	Count       int    `json:"count,omitempty"`
+	Text        string `json:"text,omitempty"`
+}
+
 // OverlayStreamEvent represents a real-time Server-Sent Event pushed to /api/overlay/stream subscribers.
 type OverlayStreamEvent struct {
-	Kind        string                   `json:"kind"` // "append", "outcome", "update", "reload", "chat_reload", "tiktok_likes", "plugin", or "plugin_style"
-	SessionID   int64                    `json:"session_id,omitempty"`
-	Entry       *eventlog.Entry          `json:"entry,omitempty"`
-	EventID     string                   `json:"event_id,omitempty"`
-	Update      *eventlog.OutcomeUpdate  `json:"update,omitempty"`
-	Content     *eventlog.ContentUpdate  `json:"content,omitempty"`
-	TikTokLikes *TikTokLikesUpdate       `json:"tiktok_likes,omitempty"`
-	Plugin      *PluginOverlayEvent      `json:"plugin,omitempty"`
-	PluginStyle *PluginOverlayStyleEvent `json:"plugin_style,omitempty"`
+	Kind             string                   `json:"kind"` // "append", "outcome", "update", "reload", "chat_reload", "tiktok_likes", "tiktok_like_ticker", "plugin", or "plugin_style"
+	SessionID        int64                    `json:"session_id,omitempty"`
+	Entry            *eventlog.Entry          `json:"entry,omitempty"`
+	EventID          string                   `json:"event_id,omitempty"`
+	Update           *eventlog.OutcomeUpdate  `json:"update,omitempty"`
+	Content          *eventlog.ContentUpdate  `json:"content,omitempty"`
+	TikTokLikes      *TikTokLikesUpdate       `json:"tiktok_likes,omitempty"`
+	TikTokLikeTicker *TikTokLikeTickerEvent   `json:"tiktok_like_ticker,omitempty"`
+	Plugin           *PluginOverlayEvent      `json:"plugin,omitempty"`
+	PluginStyle      *PluginOverlayStyleEvent `json:"plugin_style,omitempty"`
 }
 
 // OverlayProvider is an optional interface implemented by Controller (such as app.Session)
@@ -381,6 +397,7 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 	groupParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("group")))
 	likesParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes")))
 	likesFeedParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes_feed")))
+	likesModeParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes_mode")))
 	limit := 25
 	if lStr := strings.TrimSpace(r.URL.Query().Get("limit")); lStr != "" {
 		if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 && parsed <= 100 {
@@ -419,6 +436,7 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 			ShowSummary:     false,
 			SummaryPosition: config.SummaryPositionBottom,
 			ScrollDirection: config.ScrollDirectionUp,
+			TikTokLikesMode: config.TikTokLikesModeOff,
 			Scale:           100,
 			Entries:         []eventlog.Entry{},
 		}
@@ -448,12 +466,27 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		case "0", "false", "off", "no":
 			snap.ShowTikTokLikesCounter = false
 		}
-		switch likesFeedParam {
-		case "1", "true", "on", "yes":
-			snap.ShowTikTokLikesFeed = true
-		case "0", "false", "off", "no":
-			snap.ShowTikTokLikesFeed = false
+		if strings.TrimSpace(snap.TikTokLikesMode) == "" {
+			if snap.ShowTikTokLikesFeed {
+				snap.TikTokLikesMode = config.TikTokLikesModeTicker
+			} else {
+				snap.TikTokLikesMode = config.TikTokLikesModeOff
+			}
+		} else {
+			snap.TikTokLikesMode = config.NormalizeChatOverlayTikTokLikesMode(snap.TikTokLikesMode)
 		}
+		switch likesFeedParam {
+		case "0", "false", "off", "no":
+			snap.TikTokLikesMode = config.TikTokLikesModeOff
+		case config.TikTokLikesModeTicker, "popup", "bottom", "compact":
+			snap.TikTokLikesMode = config.TikTokLikesModeTicker
+		case config.TikTokLikesModeFeed, "rows", "1", "true", "on", "yes":
+			snap.TikTokLikesMode = config.TikTokLikesModeFeed
+		}
+		if likesModeParam != "" {
+			snap.TikTokLikesMode = config.NormalizeChatOverlayTikTokLikesMode(likesModeParam)
+		}
+		snap.ShowTikTokLikesFeed = snap.TikTokLikesMode != config.TikTokLikesModeOff
 		applyLayoutOverrides(snap)
 		if styleProv, ok := s.ctrl.(OverlayStyleProvider); ok && styleProv != nil {
 			st := styleProv.GetOverlayStyle()

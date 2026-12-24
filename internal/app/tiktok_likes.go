@@ -10,11 +10,14 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 const (
-	defaultTikTokLikeDebounce = 4 * time.Second
-	defaultTikTokLikeMaxHold  = 8 * time.Second
+	defaultTikTokLikeDebounce       = 4 * time.Second
+	defaultTikTokLikeMaxHold        = 8 * time.Second
+	defaultTikTokLikeTickerThrottle = 500 * time.Millisecond
+	defaultTikTokLikeTickerSession  = 5 * time.Second
 )
 
 type pendingLikeBurst struct {
@@ -31,19 +34,33 @@ type pendingLikeBurst struct {
 	timer       *time.Timer
 }
 
-// tiktokLikeTracker maintains the live TikTok stream total like count and coalesces rapid per-viewer
-// tap bursts into debounced ephemeral overlay entries without writing to SQLite or triggering TTS.
+// tiktokLikeTracker maintains the live TikTok stream total like count and emits either
+// debounced ephemeral chat feed entries or throttled single-slot bottom ticker updates
+// without writing to SQLite or triggering TTS.
 type tiktokLikeTracker struct {
-	mu             sync.Mutex
-	debounceWindow time.Duration
-	maxHoldWindow  time.Duration
-	channel        string
-	totalLikes     int
-	closed         bool
-	pending        map[string]*pendingLikeBurst
-	seq            atomic.Uint64
-	onTotalChanged func(channel string, total int)
-	onFeedEntry    func(entry *eventlog.Entry)
+	mu                   sync.Mutex
+	debounceWindow       time.Duration
+	maxHoldWindow        time.Duration
+	tickerThrottleWindow time.Duration
+	tickerSessionWindow  time.Duration
+	channel              string
+	totalLikes           int
+	closed               bool
+	pending              map[string]*pendingLikeBurst
+	tickerLastEmit        time.Time
+	tickerPending         *pendingLikeBurst
+	tickerTimer           *time.Timer
+	tickerTimerGen        uint64
+	tickerActiveUserKey   string
+	tickerActiveCount     int
+	tickerActiveAvatarURL string
+	tickerActiveUserColor string
+	tickerActiveRoles     []string
+	tickerActiveAt        time.Time
+	seq                  atomic.Uint64
+	onTotalChanged       func(channel string, total int)
+	onFeedEntry          func(entry *eventlog.Entry)
+	onTickerEntry        func(entry *eventlog.Entry)
 }
 
 func newTikTokLikeTracker(
@@ -51,6 +68,7 @@ func newTikTokLikeTracker(
 	maxHoldWindow time.Duration,
 	onTotalChanged func(channel string, total int),
 	onFeedEntry func(entry *eventlog.Entry),
+	onTickerEntry func(entry *eventlog.Entry),
 ) *tiktokLikeTracker {
 	if debounceWindow <= 0 {
 		debounceWindow = defaultTikTokLikeDebounce
@@ -59,11 +77,14 @@ func newTikTokLikeTracker(
 		maxHoldWindow = max(defaultTikTokLikeMaxHold, debounceWindow)
 	}
 	return &tiktokLikeTracker{
-		debounceWindow: debounceWindow,
-		maxHoldWindow:  maxHoldWindow,
-		pending:        make(map[string]*pendingLikeBurst),
-		onTotalChanged: onTotalChanged,
-		onFeedEntry:    onFeedEntry,
+		debounceWindow:       debounceWindow,
+		maxHoldWindow:        maxHoldWindow,
+		tickerThrottleWindow: defaultTikTokLikeTickerThrottle,
+		tickerSessionWindow:  defaultTikTokLikeTickerSession,
+		pending:              make(map[string]*pendingLikeBurst),
+		onTotalChanged:       onTotalChanged,
+		onFeedEntry:          onFeedEntry,
+		onTickerEntry:        onTickerEntry,
 	}
 }
 
@@ -74,6 +95,13 @@ func formatTikTokLikeText(count int) string {
 	return fmt.Sprintf("Liked the stream (×%d)", count)
 }
 
+func formatTikTokLikeTickerText(count int) string {
+	if count <= 1 {
+		return "liked the stream"
+	}
+	return fmt.Sprintf("liked the stream (×%d)", count)
+}
+
 func (t *tiktokLikeTracker) stopPendingLocked() {
 	for k, b := range t.pending {
 		if b.timer != nil {
@@ -81,6 +109,19 @@ func (t *tiktokLikeTracker) stopPendingLocked() {
 		}
 		delete(t.pending, k)
 	}
+	t.tickerTimerGen++
+	if t.tickerTimer != nil {
+		t.tickerTimer.Stop()
+		t.tickerTimer = nil
+	}
+	t.tickerPending = nil
+	t.tickerActiveUserKey = ""
+	t.tickerActiveCount = 0
+	t.tickerActiveAvatarURL = ""
+	t.tickerActiveUserColor = ""
+	t.tickerActiveRoles = nil
+	t.tickerActiveAt = time.Time{}
+	t.tickerLastEmit = time.Time{}
 }
 
 // SeedRoomLikes initializes or refreshes the live room total like count on TikTok WebCast handshake.
@@ -141,11 +182,13 @@ func (t *tiktokLikeTracker) Snapshot() (channel string, total int) {
 	return t.channel, t.totalLikes
 }
 
-// RecordLike updates the live total like count and, when emitFeed is true, debounces per-viewer like bursts.
-func (t *tiktokLikeTracker) RecordLike(ev *chat.Event, emitFeed bool) {
+// RecordLike updates the live total like count and, depending on mode, emits either
+// debounced chat feed rows ("feed") or throttled single-slot bottom ticker updates ("ticker").
+func (t *tiktokLikeTracker) RecordLike(ev *chat.Event, mode string) {
 	if t == nil || ev == nil {
 		return
 	}
+	normMode := config.NormalizeChatOverlayTikTokLikesMode(mode)
 
 	var (
 		totalIncreased bool
@@ -154,6 +197,8 @@ func (t *tiktokLikeTracker) RecordLike(ev *chat.Event, emitFeed bool) {
 		totalCB        func(string, int)
 		flushedBurst   *pendingLikeBurst
 		feedCB         func(*eventlog.Entry)
+		tickerFlush    *pendingLikeBurst
+		tickerCB       func(*eventlog.Entry)
 	)
 
 	t.mu.Lock()
@@ -181,7 +226,7 @@ func (t *tiktokLikeTracker) RecordLike(ev *chat.Event, emitFeed bool) {
 		totalCB = t.onTotalChanged
 	}
 
-	if emitFeed && ev.Count > 0 {
+	if ev.Count > 0 && (normMode == config.TikTokLikesModeFeed || normMode == config.TikTokLikesModeTicker) {
 		userKey := strings.ToLower(strings.TrimSpace(ev.UserID))
 		if userKey == "" {
 			userKey = strings.ToLower(strings.TrimSpace(ev.UserName))
@@ -206,62 +251,128 @@ func (t *tiktokLikeTracker) RecordLike(ev *chat.Event, emitFeed bool) {
 		}
 
 		now := time.Now()
-		if existing, ok := t.pending[userKey]; ok {
-			existing.count += ev.Count
-			existing.totalLikes = t.totalLikes
-			if ev.Channel != "" {
-				existing.channel = strings.TrimPrefix(strings.TrimSpace(ev.Channel), "@")
+		switch normMode {
+		case config.TikTokLikesModeFeed:
+			if existing, ok := t.pending[userKey]; ok {
+				existing.count += ev.Count
+				existing.totalLikes = t.totalLikes
+				if ev.Channel != "" {
+					existing.channel = strings.TrimPrefix(strings.TrimSpace(ev.Channel), "@")
+				}
+				if userName != "" {
+					existing.userName = userName
+				}
+				if displayName != "" {
+					existing.displayName = displayName
+				}
+				if ev.AvatarURL != "" {
+					existing.avatarURL = ev.AvatarURL
+				}
+				if ev.UserColor != "" {
+					existing.userColor = ev.UserColor
+				}
+				if len(ev.Roles) > 0 {
+					existing.roles = slices.Clone(ev.Roles)
+				}
+				remainingHold := t.maxHoldWindow - now.Sub(existing.firstAt)
+				if remainingHold <= 0 {
+					if existing.timer != nil {
+						existing.timer.Stop()
+					}
+					flushedBurst = existing
+					delete(t.pending, userKey)
+					feedCB = t.onFeedEntry
+				} else {
+					delay := min(t.debounceWindow, remainingHold)
+					if existing.timer != nil {
+						existing.timer.Reset(delay)
+					}
+				}
+			} else {
+				delay := min(t.debounceWindow, t.maxHoldWindow)
+				burst := &pendingLikeBurst{
+					channel:     strings.TrimPrefix(strings.TrimSpace(ev.Channel), "@"),
+					userID:      strings.TrimSpace(ev.UserID),
+					userName:    userName,
+					displayName: displayName,
+					avatarURL:   strings.TrimSpace(ev.AvatarURL),
+					userColor:   chat.NormalizeHexColor(ev.UserColor),
+					roles:       slices.Clone(ev.Roles),
+					count:       ev.Count,
+					totalLikes:  t.totalLikes,
+					firstAt:     now,
+				}
+				if burst.channel == "" {
+					burst.channel = t.channel
+				}
+				burst.timer = time.AfterFunc(delay, func() {
+					t.flushKey(userKey)
+				})
+				t.pending[userKey] = burst
 			}
-			if userName != "" {
-				existing.userName = userName
+
+		case config.TikTokLikesModeTicker:
+			sameActiveUser := t.tickerActiveUserKey == userKey && now.Sub(t.tickerActiveAt) <= t.tickerSessionWindow
+			if sameActiveUser {
+				t.tickerActiveCount += ev.Count
+			} else {
+				t.tickerActiveUserKey = userKey
+				t.tickerActiveCount = ev.Count
+				t.tickerActiveAvatarURL = ""
+				t.tickerActiveUserColor = ""
+				t.tickerActiveRoles = nil
 			}
-			if displayName != "" {
-				existing.displayName = displayName
+			t.tickerActiveAt = now
+			if av := strings.TrimSpace(ev.AvatarURL); av != "" {
+				t.tickerActiveAvatarURL = av
 			}
-			if ev.AvatarURL != "" {
-				existing.avatarURL = ev.AvatarURL
-			}
-			if ev.UserColor != "" {
-				existing.userColor = ev.UserColor
+			if col := chat.NormalizeHexColor(ev.UserColor); col != "" {
+				t.tickerActiveUserColor = col
 			}
 			if len(ev.Roles) > 0 {
-				existing.roles = slices.Clone(ev.Roles)
+				t.tickerActiveRoles = slices.Clone(ev.Roles)
 			}
-			remainingHold := t.maxHoldWindow - now.Sub(existing.firstAt)
-			if remainingHold <= 0 {
-				if existing.timer != nil {
-					existing.timer.Stop()
-				}
-				flushedBurst = existing
-				delete(t.pending, userKey)
-				feedCB = t.onFeedEntry
-			} else {
-				delay := min(t.debounceWindow, remainingHold)
-				if existing.timer != nil {
-					existing.timer.Reset(delay)
-				}
-			}
-		} else {
-			delay := min(t.debounceWindow, t.maxHoldWindow)
+
 			burst := &pendingLikeBurst{
 				channel:     strings.TrimPrefix(strings.TrimSpace(ev.Channel), "@"),
 				userID:      strings.TrimSpace(ev.UserID),
 				userName:    userName,
 				displayName: displayName,
-				avatarURL:   strings.TrimSpace(ev.AvatarURL),
-				userColor:   chat.NormalizeHexColor(ev.UserColor),
-				roles:       slices.Clone(ev.Roles),
-				count:       ev.Count,
+				avatarURL:   t.tickerActiveAvatarURL,
+				userColor:   t.tickerActiveUserColor,
+				roles:       slices.Clone(t.tickerActiveRoles),
+				count:       t.tickerActiveCount,
 				totalLikes:  t.totalLikes,
 				firstAt:     now,
 			}
 			if burst.channel == "" {
 				burst.channel = t.channel
 			}
-			burst.timer = time.AfterFunc(delay, func() {
-				t.flushKey(userKey)
-			})
-			t.pending[userKey] = burst
+
+			if t.tickerLastEmit.IsZero() || now.Sub(t.tickerLastEmit) >= t.tickerThrottleWindow {
+				t.tickerTimerGen++
+				if t.tickerTimer != nil {
+					t.tickerTimer.Stop()
+					t.tickerTimer = nil
+				}
+				t.tickerPending = nil
+				t.tickerLastEmit = now
+				tickerFlush = burst
+				tickerCB = t.onTickerEntry
+			} else {
+				t.tickerPending = burst
+				if t.tickerTimer == nil {
+					remaining := t.tickerThrottleWindow - now.Sub(t.tickerLastEmit)
+					if remaining <= 0 {
+						remaining = time.Millisecond
+					}
+					t.tickerTimerGen++
+					gen := t.tickerTimerGen
+					t.tickerTimer = time.AfterFunc(remaining, func() {
+						t.flushTicker(gen)
+					})
+				}
+			}
 		}
 	}
 	t.mu.Unlock()
@@ -271,6 +382,27 @@ func (t *tiktokLikeTracker) RecordLike(ev *chat.Event, emitFeed bool) {
 	}
 	if flushedBurst != nil && feedCB != nil {
 		feedCB(t.buildEntry(flushedBurst))
+	}
+	if tickerFlush != nil && tickerCB != nil {
+		tickerCB(t.buildTickerEntry(tickerFlush))
+	}
+}
+
+func (t *tiktokLikeTracker) flushTicker(gen uint64) {
+	t.mu.Lock()
+	if t.closed || t.tickerTimerGen != gen || t.tickerPending == nil {
+		t.mu.Unlock()
+		return
+	}
+	burst := t.tickerPending
+	t.tickerPending = nil
+	t.tickerTimer = nil
+	t.tickerLastEmit = time.Now()
+	tickerCB := t.onTickerEntry
+	t.mu.Unlock()
+
+	if tickerCB != nil {
+		tickerCB(t.buildTickerEntry(burst))
 	}
 }
 
@@ -311,6 +443,30 @@ func (t *tiktokLikeTracker) buildEntry(b *pendingLikeBurst) *eventlog.Entry {
 		UserColor:     b.userColor,
 		Roles:         slices.Clone(b.roles),
 		RawText:       formatTikTokLikeText(b.count),
+		Amount:        float64(b.count),
+		UnitAmount:    float64(b.totalLikes),
+		Currency:      "likes",
+		Count:         b.count,
+	}
+}
+
+func (t *tiktokLikeTracker) buildTickerEntry(b *pendingLikeBurst) *eventlog.Entry {
+	now := time.Now().UTC()
+	return &eventlog.Entry{
+		ID:            fmt.Sprintf("tt-like-ticker-%d-%d", now.UnixNano(), t.seq.Add(1)),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Platform:      "tiktok",
+		Channel:       b.channel,
+		Kind:          string(chat.EventKindLike),
+		IsPaidOrEvent: false,
+		UserID:        b.userID,
+		UserName:      b.userName,
+		DisplayName:   b.displayName,
+		AvatarURL:     b.avatarURL,
+		UserColor:     b.userColor,
+		Roles:         slices.Clone(b.roles),
+		RawText:       formatTikTokLikeTickerText(b.count),
 		Amount:        float64(b.count),
 		UnitAmount:    float64(b.totalLikes),
 		Currency:      "likes",

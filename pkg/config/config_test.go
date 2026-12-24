@@ -1686,6 +1686,66 @@ func TestChatOverlayFadeSecondsNormalizationAndPersistence(t *testing.T) {
 	}
 }
 
+func TestChatOverlayTikTokLikesModeNormalizerAndMigration(t *testing.T) {
+	cases := map[string]string{
+		"":        TikTokLikesModeOff,
+		"off":     TikTokLikesModeOff,
+		"unknown": TikTokLikesModeOff,
+		"ticker":  TikTokLikesModeTicker,
+		"POPUP":   TikTokLikesModeTicker,
+		"bottom":  TikTokLikesModeTicker,
+		"compact": TikTokLikesModeTicker,
+		"feed":    TikTokLikesModeFeed,
+		"ROWS":    TikTokLikesModeFeed,
+		"chat":    TikTokLikesModeFeed,
+	}
+	for in, want := range cases {
+		if got := NormalizeChatOverlayTikTokLikesMode(in); got != want {
+			t.Fatalf("NormalizeChatOverlayTikTokLikesMode(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// Legacy flag migration: unset mode + feed=true -> ticker
+	var legacy WebSocketConfig
+	legacy.ChatOverlayShowTikTokLikesFeed = true
+	if got := legacy.EffectiveChatOverlayTikTokLikesMode(); got != TikTokLikesModeTicker {
+		t.Fatalf("legacy EffectiveChatOverlayTikTokLikesMode() = %q, want %q", got, TikTokLikesModeTicker)
+	}
+
+	// Explicit "off" overrides legacy feed=true
+	legacy.ChatOverlayTikTokLikesMode = TikTokLikesModeOff
+	if got := legacy.EffectiveChatOverlayTikTokLikesMode(); got != TikTokLikesModeOff {
+		t.Fatalf("explicit off EffectiveChatOverlayTikTokLikesMode() = %q, want %q", got, TikTokLikesModeOff)
+	}
+
+	// Round-trip explicit modes through Save/Load with normalization
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{raw: "POPUP", want: TikTokLikesModeTicker},
+		{raw: "ROWS", want: TikTokLikesModeFeed},
+		{raw: "off", want: TikTokLikesModeOff},
+	} {
+		cfg := DefaultConfig()
+		cfg.WebSocket.ChatOverlayTikTokLikesMode = tc.raw
+		if err := Save(cfgPath, cfg); err != nil {
+			t.Fatalf("Save mode %q: %v", tc.raw, err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load mode %q: %v", tc.raw, err)
+		}
+		if loaded.WebSocket.ChatOverlayTikTokLikesMode != tc.want {
+			t.Fatalf("loaded ChatOverlayTikTokLikesMode for %q = %q, want %q", tc.raw, loaded.WebSocket.ChatOverlayTikTokLikesMode, tc.want)
+		}
+		if loaded.WebSocket.EffectiveChatOverlayTikTokLikesMode() != tc.want {
+			t.Fatalf("effective mode for %q = %q, want %q", tc.raw, loaded.WebSocket.EffectiveChatOverlayTikTokLikesMode(), tc.want)
+		}
+	}
+}
+
 func TestOverlayAndLogLayoutNormalizersAndRoundTrip(t *testing.T) {
 	if got := NormalizeChatOverlaySummaryPosition(""); got != SummaryPositionBottom {
 		t.Fatalf("NormalizeChatOverlaySummaryPosition(\"\") = %q, want %q", got, SummaryPositionBottom)

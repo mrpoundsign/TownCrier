@@ -261,7 +261,7 @@ type SettingsView struct {
 	wsChatOverlayScrollDirSelect         *widget.Select
 	wsChatOverlaySummaryCheck            *widget.Check
 	wsChatOverlayTikTokLikesCounterCheck *widget.Check
-	wsChatOverlayTikTokLikesFeedCheck    *widget.Check
+	wsChatOverlayTikTokLikesModeSelect   *widget.Select
 	wsChatOverlayGroupCheck              *widget.Check
 	wsChatOverlayPresetMap               map[string]string
 	wsChatOverlayLink                    *widget.Hyperlink
@@ -1680,8 +1680,8 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.wsChatOverlayTikTokLikesCounterCheck != nil {
 		v.wsChatOverlayTikTokLikesCounterCheck.SetChecked(v.cfg.WebSocket.ChatOverlayShowTikTokLikesCounter)
 	}
-	if v.wsChatOverlayTikTokLikesFeedCheck != nil {
-		v.wsChatOverlayTikTokLikesFeedCheck.SetChecked(v.cfg.WebSocket.ChatOverlayShowTikTokLikesFeed)
+	if v.wsChatOverlayTikTokLikesModeSelect != nil {
+		v.wsChatOverlayTikTokLikesModeSelect.SetSelected(formatChatOverlayTikTokLikesModeOption(v.cfg.WebSocket.EffectiveChatOverlayTikTokLikesMode()))
 	}
 	if v.wsChatOverlayGroupCheck != nil {
 		v.wsChatOverlayGroupCheck.SetChecked(v.cfg.WebSocket.ChatOverlayGroupMessages)
@@ -3203,23 +3203,32 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 	})
 	v.wsChatOverlayTikTokLikesCounterCheck.SetChecked(cfg.WebSocket.ChatOverlayShowTikTokLikesCounter)
 
-	v.wsChatOverlayTikTokLikesFeedCheck = widget.NewCheck("Show TikTok Likes in Chat Feed (Debounced)", func(checked bool) {
+	v.wsChatOverlayTikTokLikesModeSelect = widget.NewSelect([]string{
+		"Off",
+		"Bottom Popup (Compact)",
+		"Chat Feed Rows (Debounced)",
+	}, func(opt string) {
 		if v.initializing {
 			return
 		}
+		mode := parseChatOverlayTikTokLikesModeOption(opt)
 		v.updateConfig(func(c *config.Config) {
-			c.WebSocket.ChatOverlayShowTikTokLikesFeed = checked
+			c.WebSocket.ChatOverlayTikTokLikesMode = mode
+			c.WebSocket.ChatOverlayShowTikTokLikesFeed = mode != config.TikTokLikesModeOff
 		})
 		if v.session != nil && v.session.WSServer() != nil {
 			v.session.WSServer().BroadcastOverlayReload()
 		}
-		if checked {
-			v.setStatus("OBS Chat Overlay TikTok Like feed rows enabled.")
-		} else {
-			v.setStatus("OBS Chat Overlay TikTok Like feed rows disabled.")
+		switch mode {
+		case config.TikTokLikesModeTicker:
+			v.setStatus("OBS Chat Overlay TikTok Likes set to Bottom Popup (Compact).")
+		case config.TikTokLikesModeFeed:
+			v.setStatus("OBS Chat Overlay TikTok Likes set to Chat Feed Rows (Debounced).")
+		default:
+			v.setStatus("OBS Chat Overlay TikTok Likes display disabled.")
 		}
 	})
-	v.wsChatOverlayTikTokLikesFeedCheck.SetChecked(cfg.WebSocket.ChatOverlayShowTikTokLikesFeed)
+	v.wsChatOverlayTikTokLikesModeSelect.SetSelected(formatChatOverlayTikTokLikesModeOption(cfg.WebSocket.EffectiveChatOverlayTikTokLikesMode()))
 
 	v.wsChatOverlayGroupCheck = widget.NewCheck("Group Consecutive Messages from Same User", func(checked bool) {
 		if v.initializing {
@@ -3248,13 +3257,35 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 			NewFormRow(140, "Events & Likes Bar:", wrapSelectMinWidth(v.wsChatOverlaySummaryPosSelect, "Bottom (Default)")),
 			NewFormRow(140, "Chat Scroll Direction:", wrapSelectMinWidth(v.wsChatOverlayScrollDirSelect, "Scroll Up (Newest at Bottom)", "Scroll Down (Newest at Top)")),
 		),
+		NewFormRow(140, "TikTok Likes Display:", wrapSelectMinWidth(v.wsChatOverlayTikTokLikesModeSelect, "Off", "Bottom Popup (Compact)", "Chat Feed Rows (Debounced)")),
 		container.NewGridWithColumns(2,
 			v.wsChatOverlaySummaryCheck,
 			v.wsChatOverlayTikTokLikesCounterCheck,
-			v.wsChatOverlayTikTokLikesFeedCheck,
 			v.wsChatOverlayGroupCheck,
 		),
 	))
+}
+
+func formatChatOverlayTikTokLikesModeOption(mode string) string {
+	switch config.NormalizeChatOverlayTikTokLikesMode(mode) {
+	case config.TikTokLikesModeTicker:
+		return "Bottom Popup (Compact)"
+	case config.TikTokLikesModeFeed:
+		return "Chat Feed Rows (Debounced)"
+	default:
+		return "Off"
+	}
+}
+
+func parseChatOverlayTikTokLikesModeOption(opt string) string {
+	switch opt {
+	case "Bottom Popup (Compact)":
+		return config.TikTokLikesModeTicker
+	case "Chat Feed Rows (Debounced)":
+		return config.TikTokLikesModeFeed
+	default:
+		return config.TikTokLikesModeOff
+	}
 }
 
 func (v *SettingsView) syncVoiceSubtitlesPartialSelect() {

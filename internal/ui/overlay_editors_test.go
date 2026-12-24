@@ -482,7 +482,7 @@ func TestChatTTSBehaviorControlsMovedIntoStyleTab(t *testing.T) {
 		view.wsChatOverlayFadeSelect,
 		view.wsChatOverlaySummaryCheck,
 		view.wsChatOverlayTikTokLikesCounterCheck,
-		view.wsChatOverlayTikTokLikesFeedCheck,
+		view.wsChatOverlayTikTokLikesModeSelect,
 		view.wsChatOverlayGroupCheck,
 	}
 	for i, obj := range moved {

@@ -25,6 +25,7 @@ func TestSessionOverlayLikesConfigAndCloseRace(t *testing.T) {
 	cfg.WebSocket.TTSOverlayEnabled = true
 	cfg.WebSocket.ChatOverlayShowTikTokLikesCounter = true
 	cfg.WebSocket.ChatOverlayShowTikTokLikesFeed = true
+	cfg.WebSocket.ChatOverlayTikTokLikesMode = config.TikTokLikesModeTicker
 
 	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
 	defer func() { _ = sess.Close() }()
@@ -35,11 +36,13 @@ func TestSessionOverlayLikesConfigAndCloseRace(t *testing.T) {
 	sess.SetEventLogger(logMgr)
 	require.NoError(t, sess.Start())
 
-	// Tune tracker windows short so debounce & maxHold flush paths fire during the test.
+	// Tune tracker windows short so debounce, maxHold & ticker throttle flush paths fire during the test.
 	if sess.tiktokLikes != nil {
 		sess.tiktokLikes.mu.Lock()
 		sess.tiktokLikes.debounceWindow = 10 * time.Millisecond
 		sess.tiktokLikes.maxHoldWindow = 25 * time.Millisecond
+		sess.tiktokLikes.tickerThrottleWindow = 10 * time.Millisecond
+		sess.tiktokLikes.tickerSessionWindow = 50 * time.Millisecond
 		sess.tiktokLikes.mu.Unlock()
 	}
 
@@ -49,6 +52,15 @@ func TestSessionOverlayLikesConfigAndCloseRace(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := range 30 {
+			if i%2 == 0 {
+				_ = sess.UpdateConfig(func(c *config.Config) {
+					c.WebSocket.ChatOverlayTikTokLikesMode = config.TikTokLikesModeTicker
+				})
+			} else {
+				_ = sess.UpdateConfig(func(c *config.Config) {
+					c.WebSocket.ChatOverlayTikTokLikesMode = config.TikTokLikesModeFeed
+				})
+			}
 			sess.tiktokLikes.SeedRoomLikes("@creator", 500+i*10)
 			_ = sess.DispatchEvent(&chat.Event{
 				ID:          fmt.Sprintf("tt-like-%d", i),

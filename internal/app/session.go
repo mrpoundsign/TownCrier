@@ -158,7 +158,7 @@ type Session struct {
 	heldSubSeq    atomic.Uint64
 
 	ephemeralOverlayMu   sync.Mutex
-	ephemeralOverlaySubs map[uint64]func(*eventlog.Entry)
+	ephemeralOverlaySubs map[uint64]func(*eventlog.Entry, bool)
 	ephemeralOverlaySeq  atomic.Uint64
 
 	sttMu            sync.Mutex
@@ -464,6 +464,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		},
 		func(entry *eventlog.Entry) {
 			s.broadcastEphemeralOverlayEntry(entry)
+		},
+		func(entry *eventlog.Entry) {
+			s.broadcastEphemeralOverlayTicker(entry)
 		},
 	)
 	s.tiktokConnector.SetOnRoomLikes(func(channel string, totalLikes int) {
@@ -3736,8 +3739,11 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			}
 		}
 		if s.tiktokLikes != nil && strings.EqualFold(event.Platform, "tiktok") {
-			emitFeed := !ignoredOrBot && !likeEnabled && cfg.WebSocket.ChatOverlayShowTikTokLikesFeed
-			s.tiktokLikes.RecordLike(event, emitFeed)
+			likeMode := config.TikTokLikesModeOff
+			if !ignoredOrBot && !likeEnabled {
+				likeMode = cfg.WebSocket.EffectiveChatOverlayTikTokLikesMode()
+			}
+			s.tiktokLikes.RecordLike(event, likeMode)
 		}
 		if !likeEnabled {
 			return nil

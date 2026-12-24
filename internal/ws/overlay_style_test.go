@@ -60,6 +60,11 @@ func TestChatTTSOverlayStyleParseAndCSS(t *testing.T) {
 	require.Contains(t, css, ".voice-pill { display: none !important; }")
 	require.Contains(t, css, "border-color: transparent !important; box-shadow: none !important;")
 	require.Contains(t, css, ".msg.paid { backdrop-filter: none !important; }")
+	require.Contains(t, css, ".like-ticker")
+	require.Contains(t, css, ".like-ticker-text")
+
+	transparentBG := ParseChatTTSOverlayStyle(`{"bgOpacity": 0}`)
+	require.Contains(t, transparentBG.GenerateCSS(), ".msg, .like-ticker, .card { backdrop-filter: none !important; }")
 
 	raw := parsed.MarshalJSONString()
 	roundTrip := ParseChatTTSOverlayStyle(raw)
