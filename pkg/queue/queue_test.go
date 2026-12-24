@@ -1432,6 +1432,20 @@ func TestQueueSyncPreviewPlayerPauseAndResume(t *testing.T) {
 	if !preview.IsPaused() {
 		t.Fatal("expected untracked preview player not to be resumed")
 	}
+
+	// 6. Named preview player equal to activePlayer is still tracked if activePlayer clears before Resume.
+	q.Pause()
+	q.mu.Lock()
+	q.activePlayer = preview
+	q.mu.Unlock()
+	q.SyncPreviewPlayerPause(preview)
+	q.mu.Lock()
+	q.activePlayer = nil
+	q.mu.Unlock()
+	q.Resume()
+	if preview.IsPaused() {
+		t.Fatal("expected preview player to be resumed even if activePlayer cleared before Resume")
+	}
 }
 
 type blockingDevicePlayer struct {

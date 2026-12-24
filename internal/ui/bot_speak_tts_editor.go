@@ -47,11 +47,12 @@ type botSpeakTTSEditor struct {
 	selectedSpeed       float32
 	origSpeed           float32
 	origAudioOutputID   string
-	defaultToBotVoice   bool
-	preserveLegacyUnset bool
-	userTouchedVoice    bool
-	updatingOutput      bool
-	userTouchedOutput   bool
+	defaultToBotVoice     bool
+	preserveLegacyUnset   bool
+	userTouchedVoice      bool
+	updatingOutput        bool
+	userTouchedOutput     bool
+	autoSelectedBotOutput bool
 }
 
 func newBotSpeakTTSEditor(
@@ -104,6 +105,7 @@ func (e *botSpeakTTSEditor) initWidgets(cur config.BotSubActionDef, defaultToBot
 			return
 		}
 		e.userTouchedOutput = true
+		e.autoSelectedBotOutput = false
 	})
 	e.updatingOutput = true
 	e.outputSelect.SetSelected(selectedOutLabel)
@@ -162,7 +164,18 @@ func (e *botSpeakTTSEditor) initWidgets(cur config.BotSubActionDef, defaultToBot
 				e.updatingOutput = true
 				e.outputSelect.SetSelected(botLbl)
 				e.updatingOutput = false
+				e.autoSelectedBotOutput = true
 			}
+		}
+	}
+	restoreOrigOutputIfAuto := func() {
+		if e.autoSelectedBotOutput && !e.userTouchedOutput {
+			if origLbl, ok := e.outIDToLabel[e.origAudioOutputID]; ok {
+				e.updatingOutput = true
+				e.outputSelect.SetSelected(origLbl)
+				e.updatingOutput = false
+			}
+			e.autoSelectedBotOutput = false
 		}
 	}
 
@@ -184,6 +197,8 @@ func (e *botSpeakTTSEditor) initWidgets(cur config.BotSubActionDef, defaultToBot
 		}
 		if mode == config.TTSVoiceModeBot {
 			selectBotOutputIfUnset()
+		} else {
+			restoreOrigOutputIfAuto()
 		}
 		e.refreshVoiceDetails()
 	}
@@ -256,6 +271,9 @@ func (e *botSpeakTTSEditor) resolvedPreviewVoiceAndSpeed() (string, float32) {
 	case config.TTSVoiceModeBot:
 		respVoice := strings.TrimSpace(e.fullCfg.VoiceDetection.ResponseVoiceID)
 		respSpeed := e.fullCfg.VoiceDetection.ResponseSpeed
+		if e.preserveLegacyUnset && !e.userTouchedVoice && e.origSpeed > 0 {
+			respSpeed = e.origSpeed
+		}
 		if respVoice == "" {
 			respVoice = e.fallbackGlobalDefaultVoice()
 		}
@@ -293,6 +311,9 @@ func (e *botSpeakTTSEditor) refreshVoiceDetails() {
 		respVoice := strings.TrimSpace(e.fullCfg.VoiceDetection.ResponseVoiceID)
 		if respVoice != "" {
 			respSpeed := e.fullCfg.VoiceDetection.ResponseSpeed
+			if e.preserveLegacyUnset && !e.userTouchedVoice && e.origSpeed > 0 {
+				respSpeed = e.origSpeed
+			}
 			if respSpeed <= 0 {
 				respSpeed = e.fallbackGlobalDefaultSpeed()
 			}

@@ -286,7 +286,7 @@ func (q *Queue) SyncPreviewPlayerPause(p audio.Player) {
 		return
 	}
 	q.mu.Lock()
-	if p == q.player || p == q.activePlayer {
+	if p == q.player {
 		shouldPause := !q.closed && (q.paused || q.micPaused)
 		q.mu.Unlock()
 		if shouldPause {
@@ -307,12 +307,13 @@ func (q *Queue) SyncPreviewPlayerPause(p audio.Player) {
 	}
 	p.Pause()
 	q.mu.Lock()
-	stillPaused := !q.closed && (q.paused || q.micPaused)
+	closed := q.closed
+	stillPaused := !closed && (q.paused || q.micPaused)
 	if !stillPaused {
 		delete(q.previewPlayers, p)
 	}
 	q.mu.Unlock()
-	if !stillPaused {
+	if !closed && !stillPaused {
 		p.ResumeFromSentenceStart()
 	}
 }

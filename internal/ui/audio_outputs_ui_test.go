@@ -271,19 +271,30 @@ func TestBotSpeakTTSEditorModesAndOutputRouting(t *testing.T) {
 	require.Equal(t, "Default (Primary Output)", edSavedPrimary.outputSelect.Selected)
 
 	// 4. Opening a legacy unset step exclusively linked to a voice command displays Bot Voice + @bot,
-	// while saving only a text change preserves legacy unset VoiceMode/AudioOutputID.
+	// uses origSpeed for preview/summary when set, preserves legacy unset on text-only edits,
+	// and restores Primary Output if switching away from Bot Voice without touching output.
 	edLegacyVoice := newBotSpeakTTSEditor(win, sess, *cfg, config.BotSubActionDef{
 		ID:      "s3",
 		Kind:    "speak_tts",
 		Enabled: true,
 		Text:    "Voice reply",
+		Speed:   0.9,
 	}, true, nil, nil)
 	require.Equal(t, botTTSSourceBotLabel, edLegacyVoice.voiceModeSelect.Selected)
 	require.Equal(t, "Bot / Response Output (Headphones (Private))", edLegacyVoice.outputSelect.Selected)
+	_, legVoicePreviewSpeed := edLegacyVoice.resolvedPreviewVoiceAndSpeed()
+	require.InDelta(t, 0.9, float64(legVoicePreviewSpeed), 0.001)
+	require.Contains(t, edLegacyVoice.voiceSummaryLbl.Text, "0.90x")
 	edLegacyVoice.textEntry.SetText("Updated voice reply")
 	edLegacyVoice.ApplyTo(&applied)
 	require.Equal(t, "Updated voice reply", applied.Text)
 	require.Equal(t, "", applied.VoiceMode)
+	require.InDelta(t, 0.9, float64(applied.Speed), 0.001)
+	require.Equal(t, "", applied.AudioOutputID)
+	edLegacyVoice.voiceModeSelect.SetSelected(botTTSSourceCustomLabel)
+	require.Equal(t, "Default (Primary Output)", edLegacyVoice.outputSelect.Selected)
+	edLegacyVoice.ApplyTo(&applied)
+	require.Equal(t, config.TTSVoiceModeCustom, applied.VoiceMode)
 	require.Equal(t, "", applied.AudioOutputID)
 
 	// 5. Legacy unset step on a shared action preserves VoiceMode="", Speed, and AudioOutputID on text-only edits,
