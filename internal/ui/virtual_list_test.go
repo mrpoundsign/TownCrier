@@ -107,3 +107,52 @@ func TestVirtualListPoolingVariableHeightsFlushAndRecycle(t *testing.T) {
 			vl.VisibleCount(), prevRecycled, recycled)
 	}
 }
+
+func TestVirtualListRefreshDataAfterFiltering(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("Filtered list")
+	defer w.Close()
+
+	rows := make([]string, 80)
+	for i := range rows {
+		rows[i] = fmt.Sprintf("row-%d", i)
+	}
+	vl := NewVirtualList(
+		func() int { return len(rows) },
+		func() fyne.CanvasObject { return widget.NewLabel("") },
+		func(id int, obj fyne.CanvasObject) { obj.(*widget.Label).SetText(rows[id]) },
+	)
+	w.SetContent(vl)
+	w.Resize(fyne.NewSize(400, 200))
+	vl.ScrollToBottom()
+	if vl.ScrollOffset().Y <= 0 || vl.VisibleObject(len(rows)-1) == nil {
+		t.Fatal("expected the initial list to be scrolled to its last row")
+	}
+
+	rows = []string{"filtered result"}
+	vl.RefreshData()
+	if offset := vl.ScrollOffset().Y; offset != 0 {
+		t.Errorf("scroll offset after content shrank = %v, want 0", offset)
+	}
+	if n := vl.VisibleCount(); n != 1 {
+		t.Fatalf("mounted rows after filtering = %d, want 1", n)
+	}
+	row, ok := vl.VisibleObject(0).(*widget.Label)
+	if !ok || row.Text != rows[0] {
+		t.Fatalf("first row after filtering = %v, want label %q", row, rows[0])
+	}
+
+	rows = nil
+	vl.RefreshData()
+	if vl.VisibleCount() != 0 || vl.VisibleObject(0) != nil {
+		t.Fatal("clearing the results should unmount all rows")
+	}
+
+	rows = []string{"new result"}
+	vl.RefreshData()
+	row, ok = vl.VisibleObject(0).(*widget.Label)
+	if !ok || row.Text != rows[0] {
+		t.Fatalf("first row after repopulating = %v, want label %q", row, rows[0])
+	}
+}

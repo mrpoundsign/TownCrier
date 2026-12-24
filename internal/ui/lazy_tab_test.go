@@ -142,3 +142,39 @@ func TestTabDeckLazyMountingAndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected lifecycle order:\ngot:  %v\nwant prefix: %v", log, wantPrefix)
 	}
 }
+
+func TestTabDeckUnregisterActiveTabWhileWindowHidden(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	var log []string
+	plugin := &recordingTabController{name: "plugin", log: &log}
+	next := &recordingTabController{name: "next", log: &log}
+	deck := NewTabDeck()
+	defer deck.Dispose()
+	deck.Register(NewLazyTabSlot("plugin", plugin, nil))
+	deck.Register(NewLazyTabSlot("next", next, nil))
+
+	deck.SetWindowVisible(false)
+	if !deck.Select("plugin") || deck.ActiveID() != "plugin" {
+		t.Fatal("selecting a tab while hidden should build and activate it")
+	}
+	if plugin.root == nil || plugin.root.Visible() || plugin.showCnt != 0 {
+		t.Fatal("selecting a tab while hidden must not show it")
+	}
+
+	deck.Unregister("plugin")
+	deck.Unregister("plugin")
+	if deck.ActiveID() != "" || deck.Slot("plugin") != nil || len(deck.Container().Objects) != 0 {
+		t.Fatal("unregistering the active tab should clear selection and remove its content")
+	}
+	deck.BroadcastEvent(StatusTextEvent{Text: "after removal"})
+	deck.SetWindowVisible(true)
+	if want := []string{"plugin:build", "plugin:dispose", "next:event"}; !slices.Equal(log, want) {
+		t.Fatalf("lifecycle before selecting the next tab: got %v, want %v", log, want)
+	}
+
+	if !deck.Select("next") || next.showCnt != 1 || next.root == nil || !next.root.Visible() {
+		t.Fatal("the remaining lazy tab should build and show after the window is restored")
+	}
+}

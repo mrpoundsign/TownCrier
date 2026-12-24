@@ -20,7 +20,7 @@ type testCoalescedEvent struct {
 	Val int
 }
 
-func (testCoalescedEvent) uiEvent()            {}
+func (testCoalescedEvent) uiEvent()              {}
 func (e testCoalescedEvent) CoalesceKey() string { return e.Key }
 
 func TestUIBusCoalescingAndSyncFlush(t *testing.T) {
@@ -273,5 +273,37 @@ func TestTaskRunnerRunLatestAndDebounced(t *testing.T) {
 
 	if !runner.CloseWithTimeout(time.Second) {
 		t.Fatal("expected CloseWithTimeout to succeed cleanly")
+	}
+}
+
+func TestUIBusUnsubscribeDuringDelivery(t *testing.T) {
+	bus := NewUIBus(WithSyncMode(true))
+	defer bus.Close()
+
+	var removed, remaining []int
+	var unsubscribe func()
+	unsubscribe = Subscribe(bus, func(ev testDiscreteEvent) {
+		removed = append(removed, ev.Seq)
+		unsubscribe()
+	})
+	Subscribe(bus, func(ev testDiscreteEvent) {
+		remaining = append(remaining, ev.Seq)
+	})
+
+	// Self-unsubscribing on the first event should suppress the second event
+	// in the same batch as well as anything delivered in a later flush.
+	bus.Emit(testDiscreteEvent{Seq: 1})
+	bus.Emit(testDiscreteEvent{Seq: 2})
+	bus.Flush()
+
+	unsubscribe()
+	bus.Emit(testDiscreteEvent{Seq: 3})
+	bus.Flush()
+
+	if want := []int{1}; !slices.Equal(removed, want) {
+		t.Errorf("self-unsubscribed handler got %v, want %v", removed, want)
+	}
+	if want := []int{1, 2, 3}; !slices.Equal(remaining, want) {
+		t.Errorf("remaining subscriber got %v, want %v", remaining, want)
 	}
 }

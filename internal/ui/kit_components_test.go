@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"testing"
 
 	"fyne.io/fyne/v2"
@@ -180,5 +181,46 @@ func TestKeyedContainerReusesWidgetsInPlace(t *testing.T) {
 	kc.Dispose()
 	if disposed != 3 || kc.Len() != 0 || len(box.Objects) != 0 {
 		t.Fatalf("expected clean Dispose, got disposed=%d len=%d objs=%d", disposed, kc.Len(), len(box.Objects))
+	}
+}
+
+func TestKeyedContainerReordersAndDisposesInDisplayOrder(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+
+	box := container.NewVBox()
+	kc := NewKeyedContainer(box, func(_ string, text string) fyne.CanvasObject {
+		return widget.NewLabel(text)
+	}, nil)
+	var disposed []string
+	kc.SetDisposeFunc(func(_ fyne.CanvasObject, key string) {
+		disposed = append(disposed, key)
+	})
+
+	first := KeyedItem[string, string]{Key: "first", Data: "First"}
+	second := KeyedItem[string, string]{Key: "second", Data: "Second"}
+	last := KeyedItem[string, string]{Key: "last", Data: "Last"}
+	if !kc.Reconcile([]KeyedItem[string, string]{first, second, last}) || len(box.Objects) != 3 {
+		t.Fatal("expected three objects after the initial reconcile")
+	}
+	firstObj, secondObj, lastObj := box.Objects[0], box.Objects[1], box.Objects[2]
+
+	if !kc.Reconcile([]KeyedItem[string, string]{last, first, second}) {
+		t.Fatal("a reorder with the same keys should report a structural change")
+	}
+	if len(box.Objects) != 3 || box.Objects[0] != lastObj || box.Objects[1] != firstObj || box.Objects[2] != secondObj {
+		t.Fatal("existing widgets should appear in the new order")
+	}
+	if len(disposed) != 0 {
+		t.Fatalf("reordering disposed live widgets: %v", disposed)
+	}
+
+	kc.Dispose()
+	kc.Dispose()
+	if want := []string{"last", "first", "second"}; !slices.Equal(disposed, want) {
+		t.Errorf("disposed widgets = %v, want %v", disposed, want)
+	}
+	if kc.Len() != 0 || len(box.Objects) != 0 {
+		t.Error("disposing the keyed container should clear its children")
 	}
 }
