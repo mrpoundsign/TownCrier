@@ -56,8 +56,9 @@ type liveLogCardModel struct {
 }
 
 func liveLogCardSignature(p config.LiveLogPreset, loggingOn bool) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%t|%t|%t|%t|%d|%s|%s|%s|%t",
+	return fmt.Sprintf("%q|%q|%q|%q|%q|%q|%q|%q|%t|%t|%t|%t|%d|%q|%q|%q|%t",
 		p.ID, p.Name, p.SessionMode, p.Platform, p.EventType, p.Outcome,
+		p.UserQuery, p.TextQuery,
 		p.HideBots, p.ShowSummary, p.ShowChatInput, p.ShowSTT,
 		p.ChatScale, p.ScrollDirection, p.SummaryPosition, p.GroupMessages, loggingOn)
 }
@@ -917,6 +918,9 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	)
 	formWrap := container.NewPadded(formBox)
 
+	if v.window == nil {
+		return
+	}
 	d := dialog.NewCustomConfirm(title, "Save", "Cancel", formWrap, func(ok bool) {
 		if !ok {
 			if hasOriginal {

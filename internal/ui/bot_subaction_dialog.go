@@ -200,12 +200,17 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		sess := v.session
 		outLabel := soundOutputSelect.Selected
 		v.ensureTasks().Run(func(ctx context.Context) UIEvent {
-			if _, err := sess.PlaySoundWithOptions(ctx, outID, presetID, pathStr, vol, false); err != nil {
-				v.ensureBus().Post(func() { v.reportStatus("Warning: Sound test failed: " + err.Error()) })
-			} else {
-				v.ensureBus().Post(func() { v.reportStatus("Played test sound on " + outLabel) })
-			}
-			return nil
+			_, err := sess.PlaySoundWithOptions(ctx, outID, presetID, pathStr, vol, false)
+			return uiPostEvent{fn: func() {
+				if v.closed.Load() {
+					return
+				}
+				if err != nil {
+					v.reportStatus("Warning: Sound test failed: " + err.Error())
+				} else {
+					v.reportStatus("Played test sound on " + outLabel)
+				}
+			}}
 		})
 	})
 

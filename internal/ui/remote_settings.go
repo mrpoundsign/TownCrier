@@ -521,6 +521,9 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 			}
 		},
 	)
+	v.remoteModelsKeyed.SetDisposeFunc(func(_ fyne.CanvasObject, key string) {
+		delete(remoteModelRows, key)
+	})
 
 	v.remoteSyncModelsBtn = widget.NewButtonWithIcon("Sync Models Now", theme.DownloadIcon(), func() {
 		v.triggerRemoteEnsureModels()
@@ -1343,10 +1346,6 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 	v.engine = nil
 
 	v.session.SetEngine(nil)
-	if oldEng != nil {
-		_ = oldEng.Close()
-		tts.ReclaimOSMemory()
-	}
 
 	modelDir := v.modelDir
 	computeMode := cfg.TTS.EffectiveKokoroComputeMode()
@@ -1362,14 +1361,18 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 	useGPU := cfg.TTS.UseGPU
 	sess := v.session
 
-	v.remoteReloadWG.Go(func() {
-		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
-			return
+	v.ensureTasks().RunLatest("reload_local_tts", func(taskCtx context.Context) UIEvent {
+		if oldEng != nil {
+			_ = oldEng.Close()
+			tts.ReclaimOSMemory()
+		}
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq || taskCtx.Err() != nil {
+			return nil
 		}
 		remTTS, err := tts.NewRemoteEngine(cli, remoteModels)
 		if err != nil {
 			v.setStatus("Failed to initialize remote TTS engine: " + err.Error())
-			return
+			return nil
 		}
 
 		failover, err := tts.NewFailoverEngine(tts.FailoverConfig{
@@ -1402,22 +1405,22 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 		if err != nil {
 			_ = remTTS.Close()
 			v.setStatus("Failed to initialize remote TTS failover: " + err.Error())
-			return
+			return nil
 		}
 
-		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq || taskCtx.Err() != nil {
 			_ = failover.Close()
-			return
+			return nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(taskCtx, 15*time.Second)
 		_, _ = sess.EnsureRemoteModels(ctx)
 		cancel()
 
-		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq || taskCtx.Err() != nil {
 			_ = failover.Close()
-			return
+			return nil
 		}
-		v.ensureBus().Post(func() {
+		return uiPostEvent{fn: func() {
 			if v.closed.Load() || v.reloadSeq.Load() != mySeq {
 				_ = failover.Close()
 				return
@@ -1440,6 +1443,6 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 			}
 			v.setStatus("Remote TTS active: " + failover.Provider())
 			v.refreshRemoteModeBanners()
-		})
+		}}
 	})
 }

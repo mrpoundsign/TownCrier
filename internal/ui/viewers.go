@@ -77,13 +77,14 @@ func newViewerRowWidget() *viewerRowWidget {
 	r.platIcon.FillMode = canvas.ImageFillContain
 	r.platIcon.SetMinSize(fyne.NewSize(18, 18))
 
-	r.userLbl = canvas.NewText("", colorChromeWhite)
+	r.userLbl = canvas.NewText("Viewer", colorChromeWhite)
 	r.userLbl.TextStyle = fyne.TextStyle{Bold: true}
 	r.userLbl.TextSize = 14
 
-	r.statusPill = NewStatusPill("", badgeEmerald)
+	// Keep one representative StatusPill visible in CreateItem so widget.List measures
+	// the full badged row height instead of clipping badges during Bind().
+	r.statusPill = NewStatusPill("Allowed", badgeEmerald)
 	r.statusWrap = container.NewCenter(r.statusPill)
-	r.statusWrap.Hide()
 	r.nickPill = NewStatusPill("", badgeSlate)
 	r.nickWrap = container.NewCenter(r.nickPill)
 	r.nickWrap.Hide()
@@ -92,11 +93,11 @@ func newViewerRowWidget() *viewerRowWidget {
 	r.linkedWrap.Hide()
 
 	mutedMetaCol := color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF}
-	r.voiceTxt = canvas.NewText("", colorChromeWhite)
+	r.voiceTxt = canvas.NewText("Voice", colorChromeWhite)
 	r.voiceTxt.TextStyle = fyne.TextStyle{Bold: true}
 	r.voiceTxt.TextSize = 13.5
 
-	r.metaRestTxt = canvas.NewText("", mutedMetaCol)
+	r.metaRestTxt = canvas.NewText(" • 1.00x", mutedMetaCol)
 	r.metaRestTxt.TextSize = 13
 
 	r.editBtn = widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
@@ -267,12 +268,12 @@ func (v *ViewersTabView) SetStatusHandler(fn func(msg string)) {
 }
 
 func (v *ViewersTabView) setStatus(msg string) {
-	if v.bus != nil {
-		v.bus.Emit(StatusTextEvent{Text: msg})
-		return
-	}
 	if v.onStatus != nil {
 		v.onStatus(msg)
+		return
+	}
+	if v.bus != nil {
+		v.bus.Emit(StatusTextEvent{Text: msg})
 	}
 }
 
@@ -338,6 +339,9 @@ func (v *ViewersTabView) Build() fyne.CanvasObject {
 		},
 	)
 	v.viewerList.HideSeparators = true
+	v.viewerList.OnSelected = func(_ widget.ListItemID) {
+		v.viewerList.UnselectAll()
+	}
 
 	v.emptyState = NewEmptyState(
 		theme.AccountIcon(),
@@ -363,6 +367,7 @@ func (v *ViewersTabView) Build() fyne.CanvasObject {
 	listCard.SetHeaderRight(addBtn)
 
 	v.refreshTable()
+	v.dirty = false
 	return newPaddingBox(4, 4, 4, 4, container.NewBorder(newPaddingBox(0, 0, 0, 8, statsRow), nil, nil, nil, listCard))
 }
 

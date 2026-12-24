@@ -86,9 +86,10 @@ type VoiceBlenderView struct {
 	activeFamily    string
 	familyLabelToID map[string]string
 	familyIDToLabel map[string]string
-	voiceLabelToID  map[string]string
-	voiceIDToLabel  map[string]string
-	syncing         bool
+	voiceLabelToID    map[string]string
+	voiceIDToLabel    map[string]string
+	previewingBlendID string
+	syncing           bool
 }
 
 // NewVoiceBlenderView constructs the Voice Blender cards and binds them to session state.
@@ -415,7 +416,7 @@ func newVoiceBlendRowWidget(vb *VoiceBlenderView) *voiceBlendRowWidget {
 		if sp <= 0 {
 			sp = 1.0
 		}
-		SynthesizeAndPlayPreview(r.vb.session, defaultPreviewSampleText, r.blend.ID, sp, r.playBtn, r.vb.onStatus)
+		r.vb.playSavedBlendPreview(r.blend.ID, sp)
 	})
 	r.editBtn = widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		r.vb.startEditingBlend(r.blend)
@@ -463,7 +464,7 @@ func (r *voiceBlendRowWidget) Bind(blend config.CustomVoiceBlend, famEnabled boo
 	if r.subLbl.Text != subText {
 		r.subLbl.SetText(subText)
 	}
-	if famEnabled {
+	if famEnabled && r.vb.previewingBlendID != blend.ID {
 		r.playBtn.Enable()
 	} else {
 		r.playBtn.Disable()
@@ -777,6 +778,10 @@ func (vb *VoiceBlenderView) onPreviewTapped() {
 			samples = audio.ShiftPitchSemitones(samples, sr, draft.Pitch)
 		}
 		dur := time.Since(t0)
+		if synthErr == nil && player != nil {
+			player.MarkSentenceBoundary()
+			_ = player.Play(samples, sampleRate)
+		}
 
 		return uiPostEvent{fn: func() {
 			if vb.closed.Load() {
@@ -788,10 +793,71 @@ func (vb *VoiceBlenderView) onPreviewTapped() {
 				return
 			}
 			vb.setStatus(fmt.Sprintf("Synthesized blend preview in %v. Playing...", dur.Round(time.Millisecond)))
-			if player != nil {
-				player.MarkSentenceBoundary()
-				_ = player.Play(samples, sampleRate)
+		}}
+	})
+}
+
+func (vb *VoiceBlenderView) playSavedBlendPreview(blendID string, speed float32) {
+	if vb == nil || vb.closed.Load() || blendID == "" {
+		return
+	}
+	if vb.session == nil {
+		vb.setStatus("TTS session not initialized.")
+		return
+	}
+	eng := vb.session.Engine()
+	if eng == nil {
+		vb.setStatus("TTS engine not loaded.")
+		return
+	}
+	vb.previewingBlendID = blendID
+	if vb.savedList != nil {
+		vb.savedList.RefreshData()
+	}
+	vb.setStatus(fmt.Sprintf("Synthesizing preview with '%s'...", blendID))
+	sess := vb.session
+	vb.ensureTasks().RunLatest("saved_blend_preview", func(ctx context.Context) UIEvent {
+		if ctx.Err() != nil {
+			return nil
+		}
+		player := sess.Player()
+		if player != nil {
+			player.ResetPanic()
+			if q := sess.Queue(); q != nil && (q.IsPaused() || q.IsMicPaused()) {
+				player.Pause()
 			}
+		}
+		t0 := time.Now()
+		samples, sampleRate, err := eng.Synthesize(defaultPreviewSampleText, blendID, speed)
+		if err == nil && len(samples) > 0 {
+			if blendPitch := audio.ClampPitchSemitones(tts.CustomBlendPitch(blendID)); blendPitch != 0 {
+				sr := sampleRate
+				if sr <= 0 {
+					sr = 24000
+				}
+				samples = audio.ShiftPitchSemitones(samples, sr, blendPitch)
+			}
+		}
+		dur := time.Since(t0)
+		if err == nil && ctx.Err() == nil && player != nil {
+			player.MarkSentenceBoundary()
+			_ = player.Play(samples, sampleRate)
+		}
+		return uiPostEvent{fn: func() {
+			if vb.closed.Load() {
+				return
+			}
+			if vb.previewingBlendID == blendID {
+				vb.previewingBlendID = ""
+				if vb.savedList != nil {
+					vb.savedList.RefreshData()
+				}
+			}
+			if err != nil {
+				vb.setStatus(fmt.Sprintf("Synthesis failed: %v", err))
+				return
+			}
+			vb.setStatus(fmt.Sprintf("Synthesized in %v. Playing preview...", dur.Round(time.Millisecond)))
 		}}
 	})
 }
@@ -892,13 +958,21 @@ func (vb *VoiceBlenderView) startEditingBlend(b config.CustomVoiceBlend) {
 	if fam == "" {
 		return
 	}
-	if lbl, ok := vb.familyIDToLabel[fam]; ok {
-		vb.syncing = true
-		vb.activeFamily = fam
-		vb.familySelect.SetSelected(lbl)
-		vb.syncing = false
-		vb.populateVoicesForFamily(fam, b.VoiceA, b.VoiceB)
+	lbl, ok := vb.familyIDToLabel[fam]
+	if !ok {
+		famShort := fam
+		if spec, found := tts.ModelSpecByID(fam); found {
+			famShort = spec.ShortName
+		}
+		vb.setStatus("Enable the " + famShort + " model pack to edit this custom blend.")
+		return
 	}
+	vb.syncing = true
+	vb.activeFamily = fam
+	vb.familySelect.SetSelected(lbl)
+	vb.syncing = false
+	vb.updateFamilyOriginBadge(fam)
+	vb.populateVoicesForFamily(fam, b.VoiceA, b.VoiceB)
 	vb.editingID = b.ID
 	vb.syncing = true
 	vb.ratioSlider.SetValue(min(max(1.0-float64(b.WeightB), 0), 1))
@@ -945,7 +1019,7 @@ func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
 	}
 
 	enabledSet := make(map[string]bool)
-	for _, m := range cfg.TTS.EffectiveEnabledModels() {
+	for _, m := range filterEnabledModelsForRemote(vb.session, cfg.TTS.EffectiveEnabledModels()) {
 		if fam := tts.CanonicalBlendFamily(m); fam != "" {
 			enabledSet[fam] = true
 		}

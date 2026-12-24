@@ -240,6 +240,7 @@ func (d *TabDeck) Register(slot *LazyTabSlot) {
 	if d == nil || slot == nil || slot.id == "" || d.disposed {
 		return
 	}
+	wasActive := d.activeID == slot.id
 	if prev, exists := d.slots[slot.id]; exists && prev != nil {
 		if prev.rootObject != nil {
 			d.stack.Remove(prev.rootObject)
@@ -249,6 +250,10 @@ func (d *TabDeck) Register(slot *LazyTabSlot) {
 		d.order = append(d.order, slot.id)
 	}
 	d.slots[slot.id] = slot
+	if wasActive {
+		d.activeID = ""
+		d.Select(slot.id)
+	}
 }
 
 // Unregister removes and disposes a slot by ID (for dynamic plugin tabs).
@@ -341,6 +346,10 @@ func (d *TabDeck) SetWindowVisible(visible bool) {
 		return
 	}
 	if visible {
+		obj, builtNow := active.EnsureBuilt()
+		if builtNow && obj != nil {
+			d.stack.Add(obj)
+		}
 		active.Show()
 		d.stack.Refresh()
 	} else {

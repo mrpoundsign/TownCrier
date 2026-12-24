@@ -142,16 +142,17 @@ func (v *TwitchTabView) Close() {
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
-		v.bus = nil
 	}
 }
 
 // Build generates the Fyne CanvasObject for the Twitch tab.
 func (v *TwitchTabView) Build() fyne.CanvasObject {
+	v.ensureBus()
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
 	cfg := v.session.Config()
+	v.ttsEnabled = cfg.TTS.Enabled
 	pCfg, hasTwitch := cfg.Platforms["twitch"]
 	if !hasTwitch {
 		pCfg = config.DefaultConfig().Platforms["twitch"]
@@ -215,11 +216,14 @@ func (v *TwitchTabView) SyncFromConfig() {
 
 // SyncTTSState updates all Twitch TTS-dependent controls to reflect whether TTS is enabled or disabled.
 func (v *TwitchTabView) SyncTTSState(enabled bool) {
-	v.ttsEnabled = enabled
+	if v == nil || v.closed.Load() {
+		return
+	}
 	v.ensureBus().Post(func() {
 		if v.closed.Load() {
 			return
 		}
+		v.ttsEnabled = enabled
 		if v.rulesCard != nil {
 			if enabled {
 				v.rulesCard.Show()
@@ -256,6 +260,9 @@ func (v *TwitchTabView) SyncTTSState(enabled bool) {
 
 // UpdateStatus updates the connection status badge on the Twitch tab.
 func (v *TwitchTabView) UpdateStatus(status string, detail string) {
+	if v == nil || v.closed.Load() {
+		return
+	}
 	v.ensureBus().Post(func() {
 		if v.closed.Load() || v.statusBadge == nil {
 			return
@@ -666,7 +673,15 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 	}
 	log.Printf("[Twitch UI] Starting OAuth Device Code flow for %s", modalSuffix)
 
-	v.ensureTasks().RunLatest("oauth_device", func(parentCtx context.Context) UIEvent {
+	isBotFlow := v.session != nil && oauthMgr == v.session.TwitchBotOAuth()
+	deviceKey := "oauth_device_primary"
+	pollKey := "oauth_poll_primary"
+	if isBotFlow {
+		deviceKey = "oauth_device_bot"
+		pollKey = "oauth_poll_bot"
+	}
+
+	v.ensureTasks().RunLatest(deviceKey, func(parentCtx context.Context) UIEvent {
 		reqCtx, reqCancel := context.WithTimeout(parentCtx, 15*time.Second)
 		dResp, err := oauthMgr.RequestDeviceCode(reqCtx, nil)
 		reqCancel()
@@ -683,7 +698,9 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 				if v.onStatus != nil {
 					v.onStatus(fmt.Sprintf("Twitch OAuth error: %v", err))
 				}
-				dialog.ShowError(fmt.Errorf("failed to start Twitch OAuth: %w", err), v.window)
+				if v.window != nil {
+					dialog.ShowError(fmt.Errorf("failed to start Twitch OAuth: %w", err), v.window)
+				}
 			}}
 		}
 
@@ -693,6 +710,9 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 			}
 			if btn != nil {
 				btn.Enable()
+			}
+			if v.window == nil {
+				return
 			}
 
 			codeLabel := widget.NewLabelWithStyle(dResp.UserCode, fyne.TextAlignCenter, fyne.TextStyle{Bold: true, Monospace: true})
@@ -732,7 +752,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 
 			var modal dialog.Dialog
 			cancelBtn := widget.NewButton("Cancel", func() {
-				v.ensureTasks().CancelKey("oauth_poll")
+				v.ensureTasks().CancelKey(pollKey)
 				if modal != nil {
 					modal.Hide()
 				}
@@ -744,7 +764,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 			modal = dialog.NewCustomWithoutButtons("Authorize "+modalSuffix, container.NewVBox(content, cancelBtn), v.window)
 			modal.Show()
 
-			v.ensureTasks().RunLatest("oauth_poll", func(pollParent context.Context) UIEvent {
+			v.ensureTasks().RunLatest(pollKey, func(pollParent context.Context) UIEvent {
 				pollCtx, pollCancel := context.WithTimeout(pollParent, time.Duration(dResp.ExpiresIn)*time.Second)
 				defer pollCancel()
 				_, pollErr := oauthMgr.PollToken(pollCtx, dResp.DeviceCode, dResp.Interval)
@@ -765,7 +785,9 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 						if v.onStatus != nil {
 							v.onStatus(fmt.Sprintf("Twitch OAuth failed: %v", pollErr))
 						}
-						dialog.ShowError(fmt.Errorf("twitch authorization failed: %w", pollErr), v.window)
+						if v.window != nil {
+							dialog.ShowError(fmt.Errorf("twitch authorization failed: %w", pollErr), v.window)
+						}
 						return
 					}
 

@@ -206,6 +206,7 @@ type BotTabView struct {
 	sbOpenBotDataBtn   *widget.Button
 
 	pluginStatusUnsub func()
+	tabHidden         atomic.Bool
 	initializing      bool
 	confirmActionFn   func(title, message, confirmLabel string, onConfirm func())
 	copiedSubActions  *subActionClipboardPayload
@@ -249,11 +250,16 @@ func (v *BotTabView) SetBus(bus *UIBus) {
 		return
 	}
 	v.unsubscribeBus()
+	if v.tasks != nil {
+		v.tasks.Close()
+		v.tasks = nil
+	}
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
 	}
 	v.bus = bus
+	v.varsRefreshPending.Store(false)
 	v.subscribeBusEvents()
 }
 
@@ -297,11 +303,13 @@ func (v *BotTabView) unsubscribeBus() {
 
 // OnShow implements TabController.
 func (v *BotTabView) OnShow() {
+	v.tabHidden.Store(false)
 	v.Refresh()
 }
 
 // OnHide implements TabController.
 func (v *BotTabView) OnHide() {
+	v.tabHidden.Store(true)
 	v.hideTooltip()
 }
 
@@ -316,6 +324,13 @@ func (v *BotTabView) Close() {
 		return
 	}
 	v.closed.Store(true)
+	if v.session != nil {
+		v.session.SetOnOBSStatus(nil)
+		v.session.SetOnStreamerBotBridgeStatus(nil)
+	}
+	if st := v.botStore(); st != nil {
+		st.SetOnChange(nil)
+	}
 	if v.pluginStatusUnsub != nil {
 		v.pluginStatusUnsub()
 		v.pluginStatusUnsub = nil
@@ -327,7 +342,6 @@ func (v *BotTabView) Close() {
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
-		v.bus = nil
 	}
 }
 
@@ -466,24 +480,25 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	}
 
 	if v.session != nil {
+		bus := v.ensureBus()
 		v.session.SetOnOBSStatus(func(st obs.ClientStatus) {
 			if v.closed.Load() {
 				return
 			}
-			v.ensureBus().Emit(botOBSStatusEvent{target: v, status: st})
+			bus.Emit(botOBSStatusEvent{target: v, status: st})
 		})
 		v.session.SetOnStreamerBotBridgeStatus(func(st streamerbot.BridgeStatus) {
 			if v.closed.Load() {
 				return
 			}
-			v.ensureBus().Emit(botSBBridgeStatusEvent{target: v, status: st})
+			bus.Emit(botSBBridgeStatusEvent{target: v, status: st})
 		})
 		if mgr := v.session.PluginManager(); mgr != nil && v.pluginStatusUnsub == nil {
 			v.pluginStatusUnsub = mgr.SubscribeStatusChange(func() {
 				if v.closed.Load() {
 					return
 				}
-				v.ensureBus().Emit(botPluginStatusEvent{target: v})
+				bus.Emit(botPluginStatusEvent{target: v})
 			})
 		}
 		v.session.AddOnVoiceTranscript(v.SyncVoiceTranscript)
@@ -502,13 +517,17 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 }
 
 func (v *BotTabView) scheduleQueuesAndVarsRefresh() {
-	if v.closed.Load() || !v.queuesTabActive.Load() {
+	if v.closed.Load() || v.tabHidden.Load() || !v.queuesTabActive.Load() {
 		return
 	}
 	if !v.varsRefreshPending.CompareAndSwap(false, true) {
 		return
 	}
-	v.ensureBus().Emit(botQueuesVarsRefreshEvent{target: v})
+	if bus := v.bus; bus != nil {
+		bus.Emit(botQueuesVarsRefreshEvent{target: v})
+	} else {
+		v.varsRefreshPending.Store(false)
+	}
 }
 
 // Refresh reloads all Bot Automation lists and status labels from Session.

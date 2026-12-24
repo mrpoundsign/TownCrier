@@ -94,8 +94,9 @@ func (v *BotTabView) runSelectedActionTest() {
 	if v.window == nil {
 		args := buildActionTestRunArgs(selectedAction)
 		actID := selectedAction.ID
+		taskCtx := v.ensureTasks().Context()
 		v.testRunWg.Go(func() {
-			_, _ = v.session.BotEngine().TestActionByID(v.ensureTasks().Context(), actID, args)
+			_, _ = v.session.BotEngine().TestActionByID(taskCtx, actID, args)
 		})
 		return
 	}
@@ -154,14 +155,15 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 			dlg.Show()
 		}
 
+		bus := v.ensureBus()
 		v.testRunWg.Go(func() {
 			defer cancel()
 			res, err := v.session.BotEngine().TestActionByID(ctx, target.ID, args)
-			if closed.Load() || runGen.Load() != gen {
+			if v.closed.Load() || closed.Load() || runGen.Load() != gen {
 				return
 			}
-			v.ensureBus().Post(func() {
-				if closed.Load() || runGen.Load() != gen {
+			bus.Post(func() {
+				if v.closed.Load() || closed.Load() || runGen.Load() != gen {
 					return
 				}
 				activeCancel = nil

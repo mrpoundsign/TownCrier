@@ -336,13 +336,58 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 
 type botQueueRowWidgets struct {
 	root        fyne.CanvasObject
+	rowBox      *fyne.Container
 	titleLbl    *widget.Label
+	builtInWrap *fyne.Container
 	builtInPill *StatusPill
 	modePill    *StatusPill
 	runPill     *StatusPill
 	pendPill    *StatusPill
 	capText     *canvas.Text
 	data        botQueueRowData
+}
+
+func bindBotQueueRow(rw *botQueueRowWidgets, d botQueueRowData) {
+	rw.data = d
+	if rw.titleLbl.Text != d.displayName {
+		rw.titleLbl.SetText(d.displayName)
+	}
+	if d.isBuiltIn {
+		rw.builtInWrap.Show()
+	} else {
+		rw.builtInWrap.Hide()
+	}
+	mode := "Concurrent"
+	modeTone := badgeSky
+	if d.queue.Blocking {
+		mode = "Blocking"
+		modeTone = badgeSlate
+	}
+	rw.modePill.SetState(mode, modeTone)
+
+	runTone := badgeSlate
+	if d.stat.Running > 0 {
+		runTone = badgeSky
+	}
+	rw.runPill.SetState(fmt.Sprintf("%d Running", d.stat.Running), runTone)
+
+	pendTone := badgeSlate
+	if d.stat.Pending > 0 {
+		pendTone = badgeAmber
+	}
+	rw.pendPill.SetState(fmt.Sprintf("%d Pending", d.stat.Pending), pendTone)
+
+	capTxt := fmt.Sprintf("Cap %d", d.queue.MaxPending)
+	if rw.capText.Text != capTxt {
+		rw.capText.Text = capTxt
+		rw.capText.Refresh()
+	}
+	if rw.rowBox != nil {
+		rw.rowBox.Refresh()
+	}
+	if rw.root != nil {
+		rw.root.Refresh()
+	}
 }
 
 func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
@@ -358,9 +403,12 @@ func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 			v.queuesKeyed = NewKeyedContainer[string, botQueueRowData](
 				v.queuesBox,
 				func(key string, d botQueueRowData) fyne.CanvasObject {
+					builtInPill := NewStatusPill("Built-in", badgeSlate)
+					builtInWrap := container.NewCenter(builtInPill)
 					rw := &botQueueRowWidgets{
 						titleLbl:    widget.NewLabelWithStyle(d.displayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-						builtInPill: NewStatusPill("Built-in", badgeSlate),
+						builtInWrap: builtInWrap,
+						builtInPill: builtInPill,
 						modePill:    NewStatusPill("Blocking", badgeSlate),
 						runPill:     NewStatusPill("0 Running", badgeSlate),
 						pendPill:    NewStatusPill("0 Pending", badgeSlate),
@@ -372,7 +420,7 @@ func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 					editBtn := widget.NewButton("Edit", func() {
 						v.openQueueDialog(rw.data.idx)
 					})
-					titleSlot := container.New(&fixedWidthLayout{width: 245}, container.NewHBox(rw.titleLbl, container.NewCenter(rw.builtInPill)))
+					titleSlot := container.New(&fixedWidthLayout{width: 245}, container.NewHBox(rw.titleLbl, builtInWrap))
 					modeSlot := container.New(&fixedWidthLayout{width: 96}, container.NewCenter(rw.modePill))
 					rowItems := []fyne.CanvasObject{
 						titleSlot,
@@ -404,54 +452,21 @@ func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 						delBtn.Importance = widget.LowImportance
 						rowItems = append(rowItems, newPaddingBox(8, 0, 0, 0, delBtn))
 					}
-					rw.root = NewCompactRowCard(container.NewHBox(rowItems...))
+					rw.rowBox = container.NewHBox(rowItems...)
+					rw.root = NewCompactRowCard(rw.rowBox)
+					bindBotQueueRow(rw, d)
 					rowMap[key] = rw
 					return rw.root
 				},
 				func(_ fyne.CanvasObject, key string, d botQueueRowData) {
-					rw := rowMap[key]
-					if rw == nil {
-						return
-					}
-					rw.data = d
-					if rw.titleLbl.Text != d.displayName {
-						rw.titleLbl.SetText(d.displayName)
-					}
-					if d.isBuiltIn {
-						rw.builtInPill.Show()
-					} else {
-						rw.builtInPill.Hide()
-					}
-					mode := "Concurrent"
-					modeTone := badgeSky
-					if d.queue.Blocking {
-						mode = "Blocking"
-						modeTone = badgeSlate
-					}
-					rw.modePill.SetText(mode)
-					rw.modePill.SetTone(modeTone)
-
-					runTone := badgeSlate
-					if d.stat.Running > 0 {
-						runTone = badgeSky
-					}
-					rw.runPill.SetText(fmt.Sprintf("%d Running", d.stat.Running))
-					rw.runPill.SetTone(runTone)
-
-					pendTone := badgeSlate
-					if d.stat.Pending > 0 {
-						pendTone = badgeAmber
-					}
-					rw.pendPill.SetText(fmt.Sprintf("%d Pending", d.stat.Pending))
-					rw.pendPill.SetTone(pendTone)
-
-					capTxt := fmt.Sprintf("Cap %d", d.queue.MaxPending)
-					if rw.capText.Text != capTxt {
-						rw.capText.Text = capTxt
-						rw.capText.Refresh()
+					if rw := rowMap[key]; rw != nil {
+						bindBotQueueRow(rw, d)
 					}
 				},
 			)
+			v.queuesKeyed.SetDisposeFunc(func(_ fyne.CanvasObject, key string) {
+				delete(rowMap, key)
+			})
 		}
 		qItems := make([]KeyedItem[string, botQueueRowData], 0, len(b.Queues))
 		for i, q := range b.Queues {
@@ -695,6 +710,10 @@ func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 					}
 				},
 			)
+			v.groupsKeyed.SetDisposeFunc(func(_ fyne.CanvasObject, key string) {
+				delete(lblMap, key)
+				delete(dataMap, key)
+			})
 		}
 		if st == nil {
 			v.groupsKeyed.Reconcile(nil)

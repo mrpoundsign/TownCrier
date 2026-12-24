@@ -374,10 +374,11 @@ type LogsView struct {
 	displayItems      []logDisplayItem
 	entryDisplayIdx   map[string]int
 	heightCache       map[string]float32
-	heightCacheWidth  float32
-	heightCacheScale  float32
-	heightCacheStyle  uint64
-	heightCacheGroup  bool
+	heightCacheWidth     float32
+	heightCacheScale     float32
+	heightCacheStyle     uint64
+	heightCacheGroup     bool
+	pendingPrependAnchor int
 	styleSeq          uint64
 	showOriginalByID  map[string]bool
 	lastExcludedUsers []string
@@ -1171,8 +1172,15 @@ func (v *LogsView) Close() {
 	}
 	var toClose []*liveLogWindow
 	var unsub, unsubHeld func()
+	var tasks *TaskRunner
+	alreadyClosed := false
 	v.bus.RunUI(func() {
+		if v.closed {
+			alreadyClosed = true
+			return
+		}
 		v.closed = true
+		tasks = v.tasks
 		unsub = v.unsubLive
 		v.unsubLive = nil
 		unsubHeld = v.unsubHeld
@@ -1193,7 +1201,13 @@ func (v *LogsView) Close() {
 		}
 		v.openLiveWindows = nil
 		if v.listWidget != nil {
-			v.listWidget.RecycleAll()
+			v.listWidget.DrainPool()
+		}
+		if v.heldQueueKeyed != nil {
+			v.heldQueueKeyed.Dispose()
+		}
+		if v.liveLogsKeyed != nil {
+			v.liveLogsKeyed.Dispose()
 		}
 		if v.unsubBus != nil {
 			v.unsubBus()
@@ -1204,14 +1218,17 @@ func (v *LogsView) Close() {
 			v.unsubLiveBatch = nil
 		}
 	})
+	if alreadyClosed {
+		return
+	}
 	if unsub != nil {
 		unsub()
 	}
 	if unsubHeld != nil {
 		unsubHeld()
 	}
-	if v.tasks != nil {
-		v.tasks.CloseWithTimeout(2 * time.Second)
+	if tasks != nil {
+		tasks.CloseWithTimeout(2 * time.Second)
 	}
 	for _, lw := range toClose {
 		lw.Close()
@@ -1423,11 +1440,6 @@ func (v *LogsView) refreshQueryUI() {
 		v.tasks.CancelKey("logs.query")
 		v.tasks.CancelKey("logs.load_more")
 		v.tasks.CancelKey("logs.render")
-		v.tasks.CancelKey("logs.toast_hide")
-	}
-	v.toastSeq++
-	if v.logStyleEd != nil {
-		v.logStyleEd.Close()
 	}
 	v.loadingMore = false
 	v.loadedOlderChunks = false
@@ -1497,6 +1509,18 @@ func (v *LogsView) handleLiveUpdateBatch(events []logsLiveUpdateEvent) {
 	needRefreshMaintenance := false
 	needSessionRefresh := false
 
+	var filter eventlog.QueryFilter
+	filterLoaded := false
+	getFilter := func() eventlog.QueryFilter {
+		if !filterLoaded {
+			filter = v.currentFilter()
+			filterLoaded = true
+		}
+		return filter
+	}
+
+	var appended []eventlog.Entry
+
 	for _, item := range events {
 		if item.view != v {
 			continue
@@ -1514,6 +1538,7 @@ func (v *LogsView) handleLiveUpdateBatch(events []logsLiveUpdateEvent) {
 			if ev.Entry.SessionID > v.latestSessionID {
 				v.latestSessionID = ev.Entry.SessionID
 				needSessionRefresh = true
+				filterLoaded = false
 				if v.selectedSessionID == sessionIDLatest {
 					needRefreshQuery = true
 					continue
@@ -1525,90 +1550,141 @@ func (v *LogsView) handleLiveUpdateBatch(events []logsLiveUpdateEvent) {
 			continue
 		}
 
-		filter := v.currentFilter()
+		curFilter := getFilter()
 
 		switch ev.Kind {
 		case eventlog.LiveUpdateAppend:
-			if ev.Entry == nil || !entryMatchesFilter(*ev.Entry, filter) {
+			if ev.Entry == nil || !entryMatchesFilter(*ev.Entry, curFilter) {
 				continue
 			}
-			v.entries = append([]eventlog.Entry{*ev.Entry}, v.entries...)
-			trimLimit := max(maxLiveTailRows, filter.Limit)
-			if !v.loadedOlderChunks && !v.scrolledFromTop && len(v.entries) > trimLimit {
-				v.entries = v.entries[:trimLimit]
-			}
-			if !v.scrolledFromTop {
-				v.pendingScrollToLive = true
-			}
+			appended = append(appended, *ev.Entry)
 			v.totalCount++
-			if !filter.SkipSummary {
+			if !curFilter.SkipSummary {
 				v.summary.AddEntry(*ev.Entry)
 			}
 			needRender = true
 
 		case eventlog.LiveUpdateOutcome:
 			updated := false
-			for i := range v.entries {
-				if v.entries[i].ID == ev.EventID {
-					v.entries[i].Spoken = ev.Update.Spoken
-					v.entries[i].Outcome = ev.Update.Outcome
-					v.entries[i].OutcomeDetail = ev.Update.OutcomeDetail
+			for i := range appended {
+				if appended[i].ID == ev.EventID {
+					appended[i].Spoken = ev.Update.Spoken
+					appended[i].Outcome = ev.Update.Outcome
+					appended[i].OutcomeDetail = ev.Update.OutcomeDetail
 					if ev.Update.Speed > 0 {
-						v.entries[i].Speed = ev.Update.Speed
+						appended[i].Speed = ev.Update.Speed
 					}
-					v.entries[i].UpdatedAt = ev.Update.UpdatedAt
-					delete(v.heightCache, ev.EventID)
+					appended[i].UpdatedAt = ev.Update.UpdatedAt
 					updated = true
 					break
 				}
 			}
+			if !updated {
+				for i := range v.entries {
+					if v.entries[i].ID == ev.EventID {
+						v.entries[i].Spoken = ev.Update.Spoken
+						v.entries[i].Outcome = ev.Update.Outcome
+						v.entries[i].OutcomeDetail = ev.Update.OutcomeDetail
+						if ev.Update.Speed > 0 {
+							v.entries[i].Speed = ev.Update.Speed
+						}
+						v.entries[i].UpdatedAt = ev.Update.UpdatedAt
+						delete(v.heightCache, ev.EventID)
+						updated = true
+						break
+					}
+				}
+			}
 			if !v.tabActive {
 				v.renderDirty = true
-				if filter.OutcomeMode != "" && filter.OutcomeMode != eventlog.FilterOutcomeAll {
+				if curFilter.OutcomeMode != "" && curFilter.OutcomeMode != eventlog.FilterOutcomeAll {
 					v.queryDirty = true
 				}
 				continue
 			}
 			if updated {
-				if filter.OutcomeMode != "" && filter.OutcomeMode != eventlog.FilterOutcomeAll {
+				if curFilter.OutcomeMode != "" && curFilter.OutcomeMode != eventlog.FilterOutcomeAll {
 					needRefreshQuery = true
 				} else {
 					needRender = true
 				}
-			} else if filter.OutcomeMode == eventlog.FilterOutcomeSpokenOnly || filter.OutcomeMode == eventlog.FilterOutcomeDroppedQueue {
+			} else if curFilter.OutcomeMode == eventlog.FilterOutcomeSpokenOnly || curFilter.OutcomeMode == eventlog.FilterOutcomeDroppedQueue {
 				needRefreshQuery = true
 			}
 
 		case eventlog.LiveUpdateUpdate:
 			updated := false
-			for i := range v.entries {
-				if v.entries[i].ID == ev.EventID {
-					v.entries[i].RawText = ev.Content.RawText
-					v.entries[i].TranslatedText = ev.Content.TranslatedText
-					v.entries[i].SourceLang = ev.Content.SourceLang
-					v.entries[i].OutcomeDetail = ev.Content.OutcomeDetail
-					v.entries[i].UpdatedAt = ev.Content.UpdatedAt
-					delete(v.heightCache, ev.EventID)
+			for i := range appended {
+				if appended[i].ID == ev.EventID {
+					appended[i].RawText = ev.Content.RawText
+					appended[i].TranslatedText = ev.Content.TranslatedText
+					appended[i].SourceLang = ev.Content.SourceLang
+					appended[i].OutcomeDetail = ev.Content.OutcomeDetail
+					appended[i].UpdatedAt = ev.Content.UpdatedAt
 					updated = true
 					break
 				}
 			}
+			if !updated {
+				for i := range v.entries {
+					if v.entries[i].ID == ev.EventID {
+						v.entries[i].RawText = ev.Content.RawText
+						v.entries[i].TranslatedText = ev.Content.TranslatedText
+						v.entries[i].SourceLang = ev.Content.SourceLang
+						v.entries[i].OutcomeDetail = ev.Content.OutcomeDetail
+						v.entries[i].UpdatedAt = ev.Content.UpdatedAt
+						delete(v.heightCache, ev.EventID)
+						updated = true
+						break
+					}
+				}
+			}
 			if !v.tabActive {
 				v.renderDirty = true
-				if filter.TextQuery != "" {
+				if curFilter.TextQuery != "" {
 					v.queryDirty = true
 				}
 				continue
 			}
 			if updated {
-				if filter.TextQuery != "" {
+				if curFilter.TextQuery != "" {
 					needRefreshQuery = true
 				} else {
 					needRender = true
 				}
-			} else if filter.TextQuery != "" {
+			} else if curFilter.TextQuery != "" {
 				needRefreshQuery = true
 			}
+		}
+	}
+
+	if len(appended) > 0 && !needRefreshQuery {
+		// Prepend newest batch in reverse arrival order (newest at index 0) in a single allocation.
+		next := make([]eventlog.Entry, len(appended)+len(v.entries))
+		for i, entry := range appended {
+			next[len(appended)-1-i] = entry
+		}
+		copy(next[len(appended):], v.entries)
+		v.entries = next
+
+		curFilter := getFilter()
+		const maxLiveTailHistoryCap = 2000
+		trimLimit := max(maxLiveTailRows, curFilter.Limit)
+		if v.loadedOlderChunks || v.scrolledFromTop {
+			trimLimit = max(trimLimit, maxLiveTailHistoryCap)
+		}
+		if len(v.entries) > trimLimit {
+			for _, evicted := range v.entries[trimLimit:] {
+				delete(v.heightCache, evicted.ID)
+				delete(v.showOriginalByID, evicted.ID)
+			}
+			v.entries = v.entries[:trimLimit]
+		}
+		if !v.scrolledFromTop {
+			v.pendingScrollToLive = true
+		} else if !v.isScrollUp() && v.listWidget != nil {
+			// Anchor scroll offset in Scroll Down mode when prepending above the viewport.
+			v.pendingPrependAnchor += len(appended)
 		}
 	}
 
@@ -1616,7 +1692,11 @@ func (v *LogsView) handleLiveUpdateBatch(events []logsLiveUpdateEvent) {
 		v.refreshSessionDropdown()
 	}
 	if needRefreshQuery {
-		v.refreshQueryUI()
+		if !v.tabActive {
+			v.queryDirty = true
+		} else {
+			v.refreshQueryUI()
+		}
 	} else if needRender {
 		v.scheduleLiveRenderUI()
 	}

@@ -306,15 +306,15 @@ func (v *DashboardView) Close() {
 		return
 	}
 	v.closed = true
+	if v.logView != nil {
+		v.logView.Close()
+	}
 	if v.unsub != nil {
 		v.unsub()
 		v.unsub = nil
 	}
 	if v.ownsBus && v.bus != nil {
 		v.bus.Close()
-	}
-	if v.logView != nil {
-		v.logView.Close()
 	}
 }
 
@@ -397,7 +397,10 @@ func (v *DashboardView) buildSpeakingCard() *SectionCard {
 }
 
 func (v *DashboardView) buildControlsCard() *SectionCard {
-	q := v.session.Queue()
+	var q *queue.Queue
+	if v.session != nil {
+		q = v.session.Queue()
+	}
 	initialDepth := 0
 	isPaused := false
 	if q != nil {

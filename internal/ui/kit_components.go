@@ -270,7 +270,10 @@ func (r *statusPillRenderer) MinSize() fyne.Size {
 func (r *statusPillRenderer) Layout(size fyne.Size) {
 	padX, padY, dotSz, dotGap := r.metrics()
 	minSz := r.MinSize()
-	pillW := min(size.Width, max(minSz.Width, size.Width))
+	pillW := min(size.Width, minSz.Width)
+	if pillW <= 0 {
+		pillW = size.Width
+	}
 	pillH := min(size.Height, minSz.Height)
 	if pillH <= 0 {
 		pillH = size.Height
@@ -549,6 +552,8 @@ func (r *keyValueRowRenderer) Layout(size fyne.Size) {
 	if center != nil && center.Visible() {
 		cx := keyW + gap
 		cw := max(rightEdge-cx, 0)
+		// Resize width first so wrapping labels report accurate wrapped height.
+		center.Resize(fyne.NewSize(cw, size.Height))
 		ch := center.MinSize().Height
 		if ch <= 0 || ch > size.Height {
 			ch = size.Height
@@ -676,6 +681,17 @@ func (r *ActionRow) SetSelected(selected bool) {
 // SetOnTapped registers an optional tap callback.
 func (r *ActionRow) SetOnTapped(fn func()) {
 	r.onTap = fn
+	if r.hovered {
+		r.Refresh()
+	}
+}
+
+// ResetHover clears stale hover state when recycling an ActionRow inside a list.
+func (r *ActionRow) ResetHover() {
+	if r.hovered {
+		r.hovered = false
+		r.Refresh()
+	}
 }
 
 // Tapped implements fyne.Tappable.
@@ -891,6 +907,12 @@ func (rend *actionRowRenderer) Layout(size fyne.Size) {
 	if hasBadge {
 		titleMaxW = max(availW-badgeSz.Width-8, 0)
 	}
+	if titleMaxW > 0 {
+		fitActionSidebarText(rend.title, r.title, titleMaxW)
+	} else {
+		rend.title.Text = ""
+	}
+	titleSz = rend.title.MinSize()
 	titleW := min(titleSz.Width, titleMaxW)
 	rend.title.Move(fyne.NewPos(leftX, curY+(topH-titleSz.Height)/2))
 	rend.title.Resize(fyne.NewSize(titleW, titleSz.Height))
@@ -901,6 +923,11 @@ func (rend *actionRowRenderer) Layout(size fyne.Size) {
 	}
 
 	if hasSub {
+		if availW > 0 {
+			fitActionSidebarText(rend.subtitle, r.subtitle, availW)
+		} else {
+			rend.subtitle.Text = ""
+		}
 		rend.subtitle.Move(fyne.NewPos(leftX, curY+topH+3))
 		rend.subtitle.Resize(fyne.NewSize(availW, subSz.Height))
 	}
@@ -1006,41 +1033,49 @@ func (e *EmptyState) CreateRenderer() fyne.WidgetRenderer {
 	})
 	btn.Importance = widget.HighImportance
 
+	icoWrap := container.NewCenter(ico)
+	btnWrap := container.NewCenter(btn)
 	col := container.NewVBox(
-		container.NewCenter(ico),
+		icoWrap,
 		title,
 		descWrap,
-		container.NewCenter(btn),
+		btnWrap,
 	)
 	root := container.NewStack(bg, newPaddingBox(20, 18, 20, 18, container.NewCenter(col)))
 
 	r := &emptyStateRenderer{
-		e:     e,
-		root:  root,
-		ico:   ico,
-		title: title,
-		desc:  desc,
-		btn:   btn,
+		e:        e,
+		root:     root,
+		ico:      ico,
+		icoWrap:  icoWrap,
+		title:    title,
+		desc:     desc,
+		descWrap: descWrap,
+		btn:      btn,
+		btnWrap:  btnWrap,
 	}
 	r.sync()
 	return r
 }
 
 type emptyStateRenderer struct {
-	e     *EmptyState
-	root  fyne.CanvasObject
-	ico   *canvas.Image
-	title *canvas.Text
-	desc  *widget.Label
-	btn   *widget.Button
+	e        *EmptyState
+	root     fyne.CanvasObject
+	ico      *canvas.Image
+	icoWrap  fyne.CanvasObject
+	title    *canvas.Text
+	desc     *widget.Label
+	descWrap fyne.CanvasObject
+	btn      *widget.Button
+	btnWrap  fyne.CanvasObject
 }
 
 func (r *emptyStateRenderer) sync() {
 	if r.e.icon != nil {
 		r.ico.Resource = r.e.icon
-		r.ico.Show()
+		r.icoWrap.Show()
 	} else {
-		r.ico.Hide()
+		r.icoWrap.Hide()
 	}
 	r.title.Text = r.e.title
 	if strings.TrimSpace(r.e.title) == "" {
@@ -1052,17 +1087,17 @@ func (r *emptyStateRenderer) sync() {
 		r.desc.SetText(r.e.description)
 	}
 	if strings.TrimSpace(r.e.description) == "" {
-		r.desc.Hide()
+		r.descWrap.Hide()
 	} else {
-		r.desc.Show()
+		r.descWrap.Show()
 	}
 	if strings.TrimSpace(r.e.actionLabel) != "" && r.e.onAction != nil {
 		if r.btn.Text != r.e.actionLabel {
 			r.btn.SetText(r.e.actionLabel)
 		}
-		r.btn.Show()
+		r.btnWrap.Show()
 	} else {
-		r.btn.Hide()
+		r.btnWrap.Hide()
 	}
 }
 
@@ -1177,13 +1212,17 @@ type collapsibleSectionRenderer struct {
 
 func (r *collapsibleSectionRenderer) sync() {
 	if r.sec.expanded {
-		r.toggleBtn.SetIcon(theme.MenuDropUpIcon())
+		if r.toggleBtn.Icon != theme.MenuDropUpIcon() {
+			r.toggleBtn.SetIcon(theme.MenuDropUpIcon())
+		}
 		r.sep.Show()
 		if r.sec.content != nil {
 			r.sec.content.Show()
 		}
 	} else {
-		r.toggleBtn.SetIcon(theme.MenuExpandIcon())
+		if r.toggleBtn.Icon != theme.MenuExpandIcon() {
+			r.toggleBtn.SetIcon(theme.MenuExpandIcon())
+		}
 		r.sep.Hide()
 		if r.sec.content != nil {
 			r.sec.content.Hide()

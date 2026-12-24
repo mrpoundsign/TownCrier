@@ -124,16 +124,17 @@ func (v *KickTabView) Close() {
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
-		v.bus = nil
 	}
 }
 
 // Build generates the Fyne CanvasObject for the Kick tab.
 func (v *KickTabView) Build() fyne.CanvasObject {
+	v.ensureBus()
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
 	cfg := v.session.Config()
+	v.ttsEnabled = cfg.TTS.Enabled
 	pCfg, hasKick := cfg.Platforms["kick"]
 	if !hasKick {
 		pCfg = config.DefaultConfig().Platforms["kick"]
@@ -192,11 +193,14 @@ func (v *KickTabView) SyncFromConfig() {
 
 // SyncTTSState updates all Kick TTS-dependent controls to reflect whether TTS is enabled or disabled.
 func (v *KickTabView) SyncTTSState(enabled bool) {
-	v.ttsEnabled = enabled
+	if v == nil || v.closed.Load() {
+		return
+	}
 	v.ensureBus().Post(func() {
 		if v.closed.Load() {
 			return
 		}
+		v.ttsEnabled = enabled
 		if v.rulesCard != nil {
 			if enabled {
 				v.rulesCard.Show()
@@ -226,6 +230,9 @@ func (v *KickTabView) SyncTTSState(enabled bool) {
 
 // UpdateStatus updates the connection status badge on the Kick tab.
 func (v *KickTabView) UpdateStatus(status string, detail string) {
+	if v == nil || v.closed.Load() {
+		return
+	}
 	v.ensureBus().Post(func() {
 		if v.closed.Load() || v.statusBadge == nil {
 			return

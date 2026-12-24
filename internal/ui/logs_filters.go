@@ -685,6 +685,9 @@ func (v *LogsView) SetSelectedSessions(ids []int64) {
 }
 
 func (v *LogsView) showMultiSessionDialog() {
+	if v.window == nil {
+		return
+	}
 	var sessions []eventlog.StreamSession
 	if v.session != nil && v.session.EventLogger() != nil {
 		if sList, err := v.session.EventLogger().ListSessions(context.Background(), 50); err == nil {
@@ -1109,6 +1112,9 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 // showDatePickerDialog opens an interactive Calendar Date Picker modal with month/year navigation,
 // a 7-column day grid, direct YYYY-MM-DD input, and Today / Clear buttons.
 func (v *LogsView) showDatePickerDialog(title string, initial *time.Time, endOfDay bool, onSelect func(*time.Time)) {
+	if v.window == nil {
+		return
+	}
 	now := time.Now()
 	viewDate := now
 	if initial != nil && !initial.IsZero() {

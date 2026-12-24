@@ -45,6 +45,9 @@ func NewKeyedContainer[K comparable, T any](
 
 // SetDisposeFunc registers an optional cleanup hook invoked when a keyed child is removed.
 func (kc *KeyedContainer[K, T]) SetDisposeFunc(fn func(obj fyne.CanvasObject, key K)) {
+	if kc == nil {
+		return
+	}
 	kc.disposeFn = fn
 }
 
@@ -72,7 +75,6 @@ func (kc *KeyedContainer[K, T]) Reconcile(items []KeyedItem[K, T]) bool {
 			continue
 		}
 		seen[item.Key] = struct{}{}
-		nextKeys = append(nextKeys, item.Key)
 
 		obj, exists := kc.mounted[item.Key]
 		if !exists {
@@ -86,11 +88,22 @@ func (kc *KeyedContainer[K, T]) Reconcile(items []KeyedItem[K, T]) bool {
 			kc.updateFn(obj, item.Key, item.Data)
 		}
 		if obj != nil {
+			nextKeys = append(nextKeys, item.Key)
 			nextObjs = append(nextObjs, obj)
 		}
 	}
 
-	// Prune keys no longer present.
+	// Prune keys no longer present in deterministic previous-order sequence.
+	for _, k := range kc.order {
+		if _, keep := seen[k]; !keep {
+			if obj, ok := kc.mounted[k]; ok {
+				if kc.disposeFn != nil && obj != nil {
+					kc.disposeFn(obj, k)
+				}
+				delete(kc.mounted, k)
+			}
+		}
+	}
 	for k, obj := range kc.mounted {
 		if _, keep := seen[k]; !keep {
 			if kc.disposeFn != nil && obj != nil {

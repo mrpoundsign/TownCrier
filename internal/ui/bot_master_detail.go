@@ -192,7 +192,9 @@ func newBotMasterDetailView(cfg botMasterDetailConfig) *botMasterDetailView {
 		if b.cfg.OnRefresh != nil {
 			b.cfg.OnRefresh()
 		}
-		if b.sidebarScroll != nil {
+		if b.sidebarList != nil {
+			b.sidebarList.ScrollToTop()
+		} else if b.sidebarScroll != nil {
 			b.sidebarScroll.ScrollToTop()
 		}
 	}
@@ -219,7 +221,9 @@ func newBotMasterDetailView(cfg botMasterDetailConfig) *botMasterDetailView {
 		if b.cfg.OnRefresh != nil {
 			b.cfg.OnRefresh()
 		}
-		if b.sidebarScroll != nil {
+		if b.sidebarList != nil {
+			b.sidebarList.ScrollToTop()
+		} else if b.sidebarScroll != nil {
 			b.sidebarScroll.ScrollToTop()
 		}
 	})

@@ -564,15 +564,19 @@ func dispatchEmoteFrameUpdates(updates []frameUpdate, onAllDone func()) {
 	}
 	for bus, grp := range grouped {
 		list := grp
+		var groupOnce sync.Once
+		complete := func() {
+			groupOnce.Do(finishGroup)
+		}
 		run := func() {
+			defer complete()
 			for _, u := range list {
 				u.w.applyAnimationFrame(u.frameIdx, u.frame)
 			}
-			finishGroup()
 		}
 		switch {
 		case bus != nil:
-			bus.Post(run)
+			bus.PostOrDrop(run, complete)
 		case fyne.CurrentApp() != nil:
 			fyne.Do(run)
 		default:
@@ -756,6 +760,9 @@ func (a *emoteAnimator) onTick(seq uint64) {
 // Always runs on the UI thread via UIBus.Post (or fyne.Do fallback).
 func (w *emoteInlineWidget) applyAnimationFrame(idx int, frame *image.RGBA) {
 	if w == nil || frame == nil || w.renderer == nil || !w.onScreen || w.asset == nil {
+		return
+	}
+	if idx != 0 && w.cache != nil && !w.cache.AnimationEnabled() {
 		return
 	}
 	w.frameIdx = idx

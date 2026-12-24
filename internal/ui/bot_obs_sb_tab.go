@@ -64,14 +64,25 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 		v.ensureTasks().RunLatest("obs_refresh_lists", func(parentCtx context.Context) UIEvent {
 			ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 			defer cancel()
-			_, _ = client.ListScenes(ctx, true)
-			_, _ = client.ListInputs(ctx, true)
-			_, _ = client.ListTransitions(ctx, true)
+			_, err1 := client.ListScenes(ctx, true)
+			_, err2 := client.ListInputs(ctx, true)
+			_, err3 := client.ListTransitions(ctx, true)
+			firstErr := err1
+			if firstErr == nil {
+				firstErr = err2
+			}
+			if firstErr == nil {
+				firstErr = err3
+			}
 			return uiPostEvent{fn: func() {
 				if v.closed.Load() {
 					return
 				}
 				v.refreshOBSInventorySummary()
+				if firstErr != nil {
+					v.reportStatus("Warning: Partial OBS list refresh failed: " + firstErr.Error())
+					return
+				}
 				v.reportStatus("Refreshed OBS scenes, inputs, and transitions.")
 			}}
 		})
@@ -409,13 +420,12 @@ func populateBotVarKeyChoices(
 		varKeyHintLbl.Hide()
 	}
 	varKeySelect.Refresh()
-	*syncing = false
-
 	if selKey, ok := varOptionToKey[varKeySelect.Selected]; ok {
 		if kind, hasKind := varKeyToKind[selKey]; hasKind && kind != "" && varKindSelect != nil {
 			varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, kind))
 		}
 	}
+	*syncing = false
 	return varOptionToKey, varKeyToKind
 }
 

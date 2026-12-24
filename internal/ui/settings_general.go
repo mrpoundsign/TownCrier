@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -26,11 +27,16 @@ func (v *SettingsView) buildFeaturesCard() *SectionCard {
 		v.ttsEnabled = checked
 		if !checked {
 			if v.session != nil {
-				if eng := v.session.Engine(); eng != nil {
-					_ = eng.Close()
-					v.session.SetEngine(nil)
+				eng := v.session.Engine()
+				v.engine = nil
+				v.session.SetEngine(nil)
+				if eng != nil {
+					v.ensureTasks().Run(func(context.Context) UIEvent {
+						_ = eng.Close()
+						tts.ReclaimOSMemory()
+						return nil
+					})
 				}
-				tts.ReclaimOSMemory()
 			}
 			v.setStatus("Text-to-Speech disabled.")
 		} else {

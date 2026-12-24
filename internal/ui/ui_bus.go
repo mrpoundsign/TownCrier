@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"runtime"
 	"sync"
@@ -86,11 +87,32 @@ func WithDispatchFunc(fn func(func())) UIBusOption {
 }
 
 type uiBusSubscriber struct {
-	id         uint64
-	eventType  reflect.Type // nil for wildcard subscribers
-	onSingle   func(UIEvent)
-	onBatch    func([]UIEvent)
-	onTypedAll func([]UIEvent) // receives only events matching eventType
+	id          uint64
+	active      *atomic.Bool
+	eventType   reflect.Type // nil for wildcard subscribers
+	isInterface bool
+	onSingle    func(UIEvent)
+	onBatch     func([]UIEvent)
+	onTypedAll  func([]UIEvent) // receives only events matching eventType
+}
+
+func (s *uiBusSubscriber) matches(ev UIEvent) bool {
+	if s.eventType == nil {
+		return true
+	}
+	t := reflect.TypeOf(ev)
+	if t == nil {
+		return false
+	}
+	if s.isInterface {
+		return t.Implements(s.eventType)
+	}
+	return t == s.eventType
+}
+
+type uiQueueEntry struct {
+	ev        UIEvent
+	coalesced bool
 }
 
 // UIBus enforces the single-owner UI thread rule: background goroutines emit immutable
@@ -98,27 +120,29 @@ type uiBusSubscriber struct {
 // high-frequency events and drains batches onto the Fyne UI thread via one fyne.Do per batch.
 //
 // Lock order: dispatchMu is always outer; mu is always inner. mu is never held while
-// invoking subscriber callbacks or dispatchFn.
+// invoking subscriber callbacks, onDrop callbacks, or dispatchFn.
 type UIBus struct {
 	dispatchMu    sync.Mutex
 	dispatchOwner atomic.Uint64
+	closed        atomic.Bool
 
 	mu               sync.Mutex
-	closed           bool
 	syncMode         bool
 	flushInterval    time.Duration
 	flushIntervalSet bool
 	maxPending       int
 	dispatchFn       func(func())
 
-	draining       bool
+	drainDepth     int
 	scheduled      bool
 	dispatchQueued bool
 	timer          *time.Timer
+	timerGen       uint64
 
-	pending        []UIEvent
-	coalesced      map[string]UIEvent
-	coalescedOrder []string
+	queue         []uiQueueEntry
+	coalescedIdx  map[string]int
+	discreteCount int
+	dropCursor    int
 
 	nextSubID uint64
 	subs      []uiBusSubscriber
@@ -139,7 +163,7 @@ func NewUIBus(opts ...UIBusOption) *UIBus {
 	b := &UIBus{
 		flushInterval: defaultUIBusFlushInterval,
 		maxPending:    defaultUIBusMaxPending,
-		coalesced:     make(map[string]UIEvent),
+		coalescedIdx:  make(map[string]int),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -169,7 +193,8 @@ func defaultUIBusDispatch(fn func()) {
 // uiPostEvent carries an internal UI-thread callback (e.g., asset/cache completions
 // and lockstep animation frame batches) through UIBus's single coalesced drain loop.
 type uiPostEvent struct {
-	fn func()
+	fn     func()
+	onDrop func()
 }
 
 func (uiPostEvent) uiEvent() {}
@@ -182,6 +207,21 @@ func (b *UIBus) Post(fn func()) {
 	}
 	b.Emit(uiPostEvent{fn: fn})
 }
+
+// PostOrDrop queues fn on the UI thread with a guaranteed fallback: if the bus is
+// nil, closed, closes before fn runs, or evicts the queued entry due to maxPending,
+// onDrop is invoked instead (outside bus locks) so callers never deadlock waiting on
+// a completion barrier.
+func (b *UIBus) PostOrDrop(fn, onDrop func()) {
+	if b == nil || fn == nil {
+		if onDrop != nil {
+			onDrop()
+		}
+		return
+	}
+	b.Emit(uiPostEvent{fn: fn, onDrop: onDrop})
+}
+
 // Emit queues an immutable UIEvent for delivery on the UI thread.
 // Emit is safe to call concurrently from any goroutine and never blocks on UI work
 // when coalescing or sync mode is active.
@@ -190,81 +230,143 @@ func (b *UIBus) Emit(ev UIEvent) {
 		return
 	}
 
-	b.emittedCount.Add(1)
-
 	b.mu.Lock()
-	if b.closed {
+	if b.closed.Load() {
 		b.mu.Unlock()
+		if post, ok := ev.(uiPostEvent); ok && post.onDrop != nil {
+			post.onDrop()
+		}
 		return
 	}
 
-	b.enqueueLocked(ev)
+	b.emittedCount.Add(1)
+	droppedFn := b.enqueueLocked(ev)
 
 	if b.syncMode {
 		b.mu.Unlock()
+		if droppedFn != nil {
+			droppedFn()
+		}
 		return
 	}
 
 	if b.flushInterval > 0 {
-		if !b.scheduled && !b.dispatchQueued && !b.draining {
-			b.scheduled = true
-			delay := b.flushInterval
-			b.timer = time.AfterFunc(delay, b.onTimerFired)
+		if !b.scheduled && !b.dispatchQueued && b.drainDepth == 0 {
+			b.armTimerLocked(b.flushInterval)
 		}
 		b.mu.Unlock()
+		if droppedFn != nil {
+			droppedFn()
+		}
 		return
 	}
 
 	// Immediate dispatch mode (flushInterval == 0).
 	// If a drain loop is already active on the UI thread (including re-entrant Emit
 	// from a handler), the active loop will pick up this event before returning.
-	if b.draining || b.dispatchQueued {
+	if b.drainDepth > 0 || b.dispatchQueued {
 		b.mu.Unlock()
+		if droppedFn != nil {
+			droppedFn()
+		}
 		return
 	}
 	b.dispatchQueued = true
 	dispatch := b.dispatchFn
 	b.mu.Unlock()
 
+	if droppedFn != nil {
+		droppedFn()
+	}
 	dispatch(b.drainAll)
 }
 
-func (b *UIBus) enqueueLocked(ev UIEvent) {
+func (b *UIBus) armTimerLocked(delay time.Duration) {
+	b.timerGen++
+	gen := b.timerGen
+	b.scheduled = true
+	b.timer = time.AfterFunc(delay, func() {
+		b.onTimerFired(gen)
+	})
+}
+
+func (b *UIBus) hasPendingLocked() bool {
+	return b.discreteCount > 0 || len(b.coalescedIdx) > 0
+}
+
+func (b *UIBus) compactQueueLocked() {
+	live := b.discreteCount + len(b.coalescedIdx)
+	if len(b.queue) < 256 || len(b.queue) <= live*2 {
+		return
+	}
+	dst := 0
+	for _, entry := range b.queue {
+		if entry.ev == nil {
+			continue
+		}
+		b.queue[dst] = entry
+		if entry.coalesced {
+			if ce, ok := entry.ev.(CoalescingEvent); ok {
+				b.coalescedIdx[ce.CoalesceKey()] = dst
+			}
+		}
+		dst++
+	}
+	clear(b.queue[dst:])
+	b.queue = b.queue[:dst]
+	b.dropCursor = 0
+}
+
+func (b *UIBus) enqueueLocked(ev UIEvent) (droppedOnDrop func()) {
 	if ce, ok := ev.(CoalescingEvent); ok {
 		if key := ce.CoalesceKey(); key != "" {
-			if _, exists := b.coalesced[key]; exists {
+			if oldIdx, exists := b.coalescedIdx[key]; exists {
+				if oldIdx >= 0 && oldIdx < len(b.queue) {
+					b.queue[oldIdx].ev = nil
+				}
 				b.coalescedCount.Add(1)
-			} else {
-				b.coalescedOrder = append(b.coalescedOrder, key)
 			}
-			b.coalesced[key] = ev
-			return
+			b.coalescedIdx[key] = len(b.queue)
+			b.queue = append(b.queue, uiQueueEntry{ev: ev, coalesced: true})
+			b.compactQueueLocked()
+			return nil
 		}
 	}
 
-	if b.maxPending > 0 && len(b.pending) >= b.maxPending {
-		// Drop oldest discrete event to keep the queue bounded and non-blocking.
-		copy(b.pending, b.pending[1:])
-		b.pending[len(b.pending)-1] = ev
-		b.droppedCount.Add(1)
-		return
+	if b.maxPending > 0 && b.discreteCount >= b.maxPending {
+		// Drop oldest live discrete event to keep the queue bounded and non-blocking.
+		for i := b.dropCursor; i < len(b.queue); i++ {
+			if b.queue[i].ev != nil && !b.queue[i].coalesced {
+				if post, ok := b.queue[i].ev.(uiPostEvent); ok && post.onDrop != nil {
+					droppedOnDrop = post.onDrop
+				}
+				b.queue[i].ev = nil
+				b.discreteCount--
+				b.dropCursor = i + 1
+				b.droppedCount.Add(1)
+				break
+			}
+		}
 	}
-	b.pending = append(b.pending, ev)
+	b.queue = append(b.queue, uiQueueEntry{ev: ev})
+	b.discreteCount++
+	b.compactQueueLocked()
+	return droppedOnDrop
 }
 
-func (b *UIBus) onTimerFired() {
+func (b *UIBus) onTimerFired(gen uint64) {
 	b.mu.Lock()
-	if b.closed || !b.scheduled {
+	if b.closed.Load() || !b.scheduled || b.timerGen != gen {
 		b.mu.Unlock()
 		return
 	}
 	b.scheduled = false
 	b.timer = nil
-	if b.dispatchQueued || b.draining {
+	if b.dispatchQueued || b.drainDepth > 0 {
 		b.mu.Unlock()
 		return
 	}
-	if len(b.pending) == 0 && len(b.coalescedOrder) == 0 {
+	if !b.hasPendingLocked() {
 		b.mu.Unlock()
 		return
 	}
@@ -276,9 +378,8 @@ func (b *UIBus) onTimerFired() {
 }
 
 // Flush synchronously drains all pending and coalesced events (including cascading
-// events emitted during handlers) on the calling goroutine. Primarily intended for
-// deterministic unit tests and clean teardown; do not call re-entrantly from inside
-// a subscriber callback.
+// events emitted during handlers) on the calling goroutine. Safe to call re-entrantly
+// from the active dispatch goroutine.
 func (b *UIBus) Flush() {
 	if b == nil {
 		return
@@ -286,7 +387,7 @@ func (b *UIBus) Flush() {
 	b.drainAll()
 }
 
-func testGoroutineID() uint64 {
+func currentGoroutineID() uint64 {
 	var buf [64]byte
 	n := runtime.Stack(buf[:], false)
 	var id uint64
@@ -301,24 +402,17 @@ func testGoroutineID() uint64 {
 }
 
 func (b *UIBus) drainAll() {
-	if testing.Testing() {
-		gid := testGoroutineID()
-		if b.dispatchOwner.Load() == gid {
-			b.drainLocked()
-			return
-		}
-		b.dispatchMu.Lock()
-		b.dispatchOwner.Store(gid)
-		defer func() {
-			b.dispatchOwner.Store(0)
-			b.dispatchMu.Unlock()
-		}()
+	gid := currentGoroutineID()
+	if b.dispatchOwner.Load() == gid {
 		b.drainLocked()
 		return
 	}
 	b.dispatchMu.Lock()
-	defer b.dispatchMu.Unlock()
-
+	b.dispatchOwner.Store(gid)
+	defer func() {
+		b.dispatchOwner.Store(0)
+		b.dispatchMu.Unlock()
+	}()
 	b.drainLocked()
 }
 
@@ -336,7 +430,7 @@ func (b *UIBus) RunUI(fn func()) {
 		fn()
 		return
 	}
-	gid := testGoroutineID()
+	gid := currentGoroutineID()
 	if b.dispatchOwner.Load() == gid {
 		fn()
 		return
@@ -349,8 +443,13 @@ func (b *UIBus) RunUI(fn func()) {
 	}()
 
 	b.mu.Lock()
-	b.draining = true
+	b.drainDepth++
 	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.drainDepth--
+		b.mu.Unlock()
+	}()
 
 	fn()
 
@@ -358,34 +457,49 @@ func (b *UIBus) RunUI(fn func()) {
 }
 
 func (b *UIBus) drainLocked() {
+	b.mu.Lock()
+	b.drainDepth++
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.drainDepth--
+		if b.drainDepth == 0 && !b.closed.Load() && !b.syncMode && !b.scheduled && !b.dispatchQueued && b.hasPendingLocked() {
+			delay := b.flushInterval
+			if delay <= 0 {
+				delay = time.Millisecond
+			}
+			b.armTimerLocked(delay)
+		}
+		b.mu.Unlock()
+	}()
+
 	for range defaultUIBusMaxDrainPass {
 		b.mu.Lock()
-		b.draining = true
 		b.dispatchQueued = false
 		if b.timer != nil {
 			b.timer.Stop()
 			b.timer = nil
+			b.timerGen++
 		}
 		b.scheduled = false
 
-		if b.closed || (len(b.pending) == 0 && len(b.coalescedOrder) == 0) {
-			b.draining = false
+		if b.closed.Load() || !b.hasPendingLocked() {
 			b.mu.Unlock()
 			return
 		}
 
-		batchLen := len(b.pending) + len(b.coalescedOrder)
+		batchLen := b.discreteCount + len(b.coalescedIdx)
 		batch := make([]UIEvent, 0, batchLen)
-		batch = append(batch, b.pending...)
-		b.pending = b.pending[:0]
-
-		for _, key := range b.coalescedOrder {
-			if ev, ok := b.coalesced[key]; ok {
-				batch = append(batch, ev)
-				delete(b.coalesced, key)
+		for _, entry := range b.queue {
+			if entry.ev != nil {
+				batch = append(batch, entry.ev)
 			}
 		}
-		b.coalescedOrder = b.coalescedOrder[:0]
+		clear(b.queue)
+		b.queue = b.queue[:0]
+		clear(b.coalescedIdx)
+		b.discreteCount = 0
+		b.dropCursor = 0
 
 		subs := make([]uiBusSubscriber, len(b.subs))
 		copy(subs, b.subs)
@@ -395,62 +509,54 @@ func (b *UIBus) drainLocked() {
 		b.dispatchedCount.Add(uint64(len(batch)))
 		b.deliverBatch(batch, subs)
 	}
-
-	b.mu.Lock()
-	b.draining = false
-	if !b.closed && !b.syncMode && b.flushInterval > 0 && !b.scheduled && (len(b.pending) > 0 || len(b.coalescedOrder) > 0) {
-		b.scheduled = true
-		b.timer = time.AfterFunc(b.flushInterval, b.onTimerFired)
-	}
-	b.mu.Unlock()
 }
 
 func (b *UIBus) deliverBatch(batch []UIEvent, subs []uiBusSubscriber) {
 	if len(batch) == 0 {
 		return
 	}
-	var filtered []UIEvent
-	hasPosts := false
-	for _, ev := range batch {
-		if post, ok := ev.(uiPostEvent); ok {
-			hasPosts = true
-			if post.fn != nil {
+	i := 0
+	for i < len(batch) {
+		if post, ok := batch[i].(uiPostEvent); ok {
+			if b.closed.Load() {
+				if post.onDrop != nil {
+					post.onDrop()
+				}
+			} else if post.fn != nil {
 				post.fn()
 			}
-		} else if hasPosts {
-			filtered = append(filtered, ev)
+			i++
+			continue
+		}
+		start := i
+		for i < len(batch) {
+			if _, ok := batch[i].(uiPostEvent); ok {
+				break
+			}
+			i++
+		}
+		if !b.closed.Load() && len(subs) > 0 {
+			b.deliverEvents(batch[start:i], subs)
 		}
 	}
-	if hasPosts {
-		if len(filtered) == 0 {
-			// Also collect any events before the first uiPostEvent.
-			for _, ev := range batch {
-				if _, ok := ev.(uiPostEvent); !ok {
-					filtered = append(filtered, ev)
-				}
-			}
-		} else {
-			// Rebuild cleanly in original order excluding uiPostEvent.
-			filtered = filtered[:0]
-			for _, ev := range batch {
-				if _, ok := ev.(uiPostEvent); !ok {
-					filtered = append(filtered, ev)
-				}
-			}
+}
+
+func (b *UIBus) deliverEvents(batch []UIEvent, subs []uiBusSubscriber) {
+	for i := range subs {
+		if b.closed.Load() {
+			return
 		}
-		batch = filtered
-	}
-	if len(batch) == 0 || len(subs) == 0 {
-		return
-	}
-	for _, sub := range subs {
+		sub := &subs[i]
+		if sub.active != nil && !sub.active.Load() {
+			continue
+		}
 		switch {
 		case sub.onBatch != nil:
 			sub.onBatch(batch)
 		case sub.onTypedAll != nil:
 			var matched []UIEvent
 			for _, ev := range batch {
-				if reflect.TypeOf(ev) == sub.eventType {
+				if sub.matches(ev) {
 					matched = append(matched, ev)
 				}
 			}
@@ -459,7 +565,10 @@ func (b *UIBus) deliverBatch(batch []UIEvent, subs []uiBusSubscriber) {
 			}
 		case sub.onSingle != nil:
 			for _, ev := range batch {
-				if sub.eventType == nil || reflect.TypeOf(ev) == sub.eventType {
+				if b.closed.Load() || (sub.active != nil && !sub.active.Load()) {
+					break
+				}
+				if sub.matches(ev) {
 					sub.onSingle(ev)
 				}
 			}
@@ -491,7 +600,8 @@ func Subscribe[T UIEvent](b *UIBus, fn func(T)) func() {
 	}
 	targetType := reflect.TypeFor[T]()
 	return b.addSubscriber(uiBusSubscriber{
-		eventType: targetType,
+		eventType:   targetType,
+		isInterface: targetType.Kind() == reflect.Interface,
 		onSingle: func(ev UIEvent) {
 			if typed, ok := ev.(T); ok {
 				fn(typed)
@@ -508,7 +618,8 @@ func SubscribeBatch[T UIEvent](b *UIBus, fn func([]T)) func() {
 	}
 	targetType := reflect.TypeFor[T]()
 	return b.addSubscriber(uiBusSubscriber{
-		eventType: targetType,
+		eventType:   targetType,
+		isInterface: targetType.Kind() == reflect.Interface,
 		onTypedAll: func(raw []UIEvent) {
 			typed := make([]T, 0, len(raw))
 			for _, ev := range raw {
@@ -524,7 +635,15 @@ func SubscribeBatch[T UIEvent](b *UIBus, fn func([]T)) func() {
 }
 
 func (b *UIBus) addSubscriber(sub uiBusSubscriber) func() {
+	active := &atomic.Bool{}
+	active.Store(true)
+	sub.active = active
+
 	b.mu.Lock()
+	if b.closed.Load() {
+		b.mu.Unlock()
+		return func() {}
+	}
 	b.nextSubID++
 	id := b.nextSubID
 	sub.id = id
@@ -534,6 +653,7 @@ func (b *UIBus) addSubscriber(sub uiBusSubscriber) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			active.Store(false)
 			b.mu.Lock()
 			for i := range b.subs {
 				if b.subs[i].id == id {
@@ -552,7 +672,7 @@ func (b *UIBus) Stats() UIBusStats {
 		return UIBusStats{}
 	}
 	b.mu.Lock()
-	pending := len(b.pending) + len(b.coalescedOrder)
+	pending := b.discreteCount + len(b.coalescedIdx)
 	b.mu.Unlock()
 	return UIBusStats{
 		Emitted:      b.emittedCount.Load(),
@@ -564,23 +684,42 @@ func (b *UIBus) Stats() UIBusStats {
 	}
 }
 
-// Close stops any pending flush timer, drops queued events, and prevents further emissions.
+// Close stops any pending flush timer, drops queued events (invoking any PostOrDrop
+// fallback handlers outside bus locks), and prevents further emissions or subscriptions.
 func (b *UIBus) Close() {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
-	b.closed = true
+	b.closed.Store(true)
 	if b.timer != nil {
 		b.timer.Stop()
 		b.timer = nil
 	}
+	b.timerGen++
 	b.scheduled = false
-	b.pending = nil
-	clear(b.coalesced)
-	b.coalescedOrder = nil
+	var dropped []func()
+	for _, entry := range b.queue {
+		if post, ok := entry.ev.(uiPostEvent); ok && post.onDrop != nil {
+			dropped = append(dropped, post.onDrop)
+		}
+	}
+	clear(b.queue)
+	b.queue = nil
+	clear(b.coalescedIdx)
+	b.discreteCount = 0
+	b.dropCursor = 0
+	for i := range b.subs {
+		if b.subs[i].active != nil {
+			b.subs[i].active.Store(false)
+		}
+	}
 	b.subs = nil
 	b.mu.Unlock()
+
+	for _, fn := range dropped {
+		fn()
+	}
 }
 
 // TaskRunner executes context-scoped asynchronous work for windows and tabs, posting
@@ -591,15 +730,17 @@ type TaskRunner struct {
 	bus    *UIBus
 	wg     sync.WaitGroup
 
-	mu     sync.Mutex
-	closed bool
-	keyed  map[string]*keyedTaskState
+	mu      sync.Mutex
+	closed  bool
+	anonSeq uint64
+	keyed   map[string]*keyedTaskState
 }
 
 type keyedTaskState struct {
-	gen    uint64
-	timer  *time.Timer
-	cancel context.CancelFunc
+	timerGen uint64
+	runGen   uint64
+	timer    *time.Timer
+	cancel   context.CancelFunc
 }
 
 // NewTaskRunner creates a TaskRunner whose lifetime is bounded by parent (or context.Background() if nil).
@@ -664,20 +805,21 @@ func (r *TaskRunner) RunLatest(key string, fn func(ctx context.Context) UIEvent)
 	}
 	st := r.ensureKeyedLocked(key)
 	r.cancelKeyedLocked(st)
-	st.gen++
-	gen := st.gen
+	st.runGen++
+	gen := st.runGen
 	taskCtx, taskCancel := context.WithCancel(r.ctx)
 	st.cancel = taskCancel
 	r.wg.Go(func() {
 		defer taskCancel()
 		ev := fn(taskCtx)
-		if ev == nil || taskCtx.Err() != nil {
-			return
-		}
 		r.mu.Lock()
-		stillLatest := !r.closed && st.gen == gen
+		stillLatest := !r.closed && st.runGen == gen && taskCtx.Err() == nil
+		if st.runGen == gen {
+			st.cancel = nil
+			r.pruneKeyedLocked(key, st)
+		}
 		r.mu.Unlock()
-		if stillLatest && r.bus != nil {
+		if stillLatest && ev != nil && r.bus != nil {
 			r.bus.Emit(ev)
 		}
 	})
@@ -700,33 +842,43 @@ func (r *TaskRunner) RunDebounced(key string, delay time.Duration, fn func(ctx c
 		r.mu.Unlock()
 		return
 	}
-	st := r.ensureKeyedLocked(key)
+	mapKey := key
+	if mapKey == "" {
+		r.anonSeq++
+		mapKey = fmt.Sprintf("\x00anon-%d", r.anonSeq)
+	}
+	st := r.ensureKeyedLocked(mapKey)
 	r.cancelKeyedLocked(st)
-	st.gen++
-	gen := st.gen
+	st.timerGen++
+	tGen := st.timerGen
+	r.wg.Add(1)
 	st.timer = time.AfterFunc(delay, func() {
+		defer r.wg.Done()
 		r.mu.Lock()
-		if r.closed || st.gen != gen {
+		if r.closed || st.timerGen != tGen {
 			r.mu.Unlock()
 			return
 		}
 		st.timer = nil
+		st.runGen++
+		rGen := st.runGen
 		taskCtx, taskCancel := context.WithCancel(r.ctx)
 		st.cancel = taskCancel
-		r.wg.Go(func() {
-			defer taskCancel()
-			ev := fn(taskCtx)
-			if ev == nil || taskCtx.Err() != nil {
-				return
-			}
-			r.mu.Lock()
-			stillLatest := !r.closed && st.gen == gen
-			r.mu.Unlock()
-			if stillLatest && r.bus != nil {
-				r.bus.Emit(ev)
-			}
-		})
 		r.mu.Unlock()
+
+		defer taskCancel()
+		ev := fn(taskCtx)
+
+		r.mu.Lock()
+		stillLatest := !r.closed && st.runGen == rGen && taskCtx.Err() == nil
+		if st.runGen == rGen {
+			st.cancel = nil
+			r.pruneKeyedLocked(mapKey, st)
+		}
+		r.mu.Unlock()
+		if stillLatest && ev != nil && r.bus != nil {
+			r.bus.Emit(ev)
+		}
 	})
 	r.mu.Unlock()
 }
@@ -748,36 +900,50 @@ func (r *TaskRunner) RunCoalesced(key string, delay time.Duration, fn func(ctx c
 		r.mu.Unlock()
 		return
 	}
-	st := r.ensureKeyedLocked(key)
+	mapKey := key
+	if mapKey == "" {
+		r.anonSeq++
+		mapKey = fmt.Sprintf("\x00anon-%d", r.anonSeq)
+	}
+	st := r.ensureKeyedLocked(mapKey)
 	if st.timer != nil {
 		r.mu.Unlock()
 		return
 	}
-	st.gen++
-	gen := st.gen
+	st.timerGen++
+	tGen := st.timerGen
+	r.wg.Add(1)
 	st.timer = time.AfterFunc(delay, func() {
+		defer r.wg.Done()
 		r.mu.Lock()
-		if r.closed || st.gen != gen {
+		if r.closed || st.timerGen != tGen {
 			r.mu.Unlock()
 			return
 		}
 		st.timer = nil
+		if st.cancel != nil {
+			st.cancel()
+			st.cancel = nil
+		}
+		st.runGen++
+		rGen := st.runGen
 		taskCtx, taskCancel := context.WithCancel(r.ctx)
 		st.cancel = taskCancel
-		r.wg.Go(func() {
-			defer taskCancel()
-			ev := fn(taskCtx)
-			if ev == nil || taskCtx.Err() != nil {
-				return
-			}
-			r.mu.Lock()
-			stillLatest := !r.closed && st.gen == gen
-			r.mu.Unlock()
-			if stillLatest && r.bus != nil {
-				r.bus.Emit(ev)
-			}
-		})
 		r.mu.Unlock()
+
+		defer taskCancel()
+		ev := fn(taskCtx)
+
+		r.mu.Lock()
+		stillLatest := !r.closed && st.runGen == rGen && taskCtx.Err() == nil
+		if st.runGen == rGen {
+			st.cancel = nil
+			r.pruneKeyedLocked(mapKey, st)
+		}
+		r.mu.Unlock()
+		if stillLatest && ev != nil && r.bus != nil {
+			r.bus.Emit(ev)
+		}
 	})
 	r.mu.Unlock()
 }
@@ -795,7 +961,7 @@ func (r *TaskRunner) HasPendingKey(key string) bool {
 	return false
 }
 
-// PendingKeyCount returns the number of keyed tasks that currently have an armed debounce/coalesce timer.
+// PendingKeyCount returns the number of named keyed tasks that currently have an armed debounce/coalesce timer.
 func (r *TaskRunner) PendingKeyCount() int {
 	if r == nil {
 		return 0
@@ -803,8 +969,8 @@ func (r *TaskRunner) PendingKeyCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := 0
-	for _, st := range r.keyed {
-		if st.timer != nil {
+	for k, st := range r.keyed {
+		if len(k) > 0 && k[0] != '\x00' && st.timer != nil {
 			n++
 		}
 	}
@@ -819,7 +985,7 @@ func (r *TaskRunner) CancelKey(key string) {
 	r.mu.Lock()
 	if st, ok := r.keyed[key]; ok {
 		r.cancelKeyedLocked(st)
-		st.gen++
+		delete(r.keyed, key)
 	}
 	r.mu.Unlock()
 }
@@ -834,17 +1000,28 @@ func (r *TaskRunner) ensureKeyedLocked(key string) *keyedTaskState {
 }
 
 func (r *TaskRunner) cancelKeyedLocked(st *keyedTaskState) {
+	st.timerGen++
 	if st.timer != nil {
-		st.timer.Stop()
+		stopped := st.timer.Stop()
 		st.timer = nil
+		if stopped {
+			r.wg.Done()
+		}
 	}
+	st.runGen++
 	if st.cancel != nil {
 		st.cancel()
 		st.cancel = nil
 	}
 }
 
-// Wait blocks until all currently running tasks finish (useful in unit tests).
+func (r *TaskRunner) pruneKeyedLocked(key string, st *keyedTaskState) {
+	if cur, ok := r.keyed[key]; ok && cur == st && st.timer == nil && st.cancel == nil {
+		delete(r.keyed, key)
+	}
+}
+
+// Wait blocks until all currently running tasks and armed timers finish (useful in unit tests).
 func (r *TaskRunner) Wait() {
 	if r == nil {
 		return
@@ -865,7 +1042,6 @@ func (r *TaskRunner) Close() {
 	r.closed = true
 	for _, st := range r.keyed {
 		r.cancelKeyedLocked(st)
-		st.gen++
 	}
 	clear(r.keyed)
 	r.mu.Unlock()

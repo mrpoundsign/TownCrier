@@ -119,16 +119,17 @@ func (v *YouTubeTabView) Close() {
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
-		v.bus = nil
 	}
 }
 
 // Build generates the Fyne CanvasObject for the YouTube tab.
 func (v *YouTubeTabView) Build() fyne.CanvasObject {
+	v.ensureBus()
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
 	cfg := v.session.Config()
+	v.ttsEnabled = cfg.TTS.Enabled
 	pCfg, hasYouTube := cfg.Platforms["youtube"]
 	if !hasYouTube {
 		pCfg = config.DefaultConfig().Platforms["youtube"]
@@ -187,11 +188,14 @@ func (v *YouTubeTabView) SyncFromConfig() {
 
 // SyncTTSState updates all YouTube TTS-dependent controls to reflect whether TTS is enabled or disabled.
 func (v *YouTubeTabView) SyncTTSState(enabled bool) {
-	v.ttsEnabled = enabled
+	if v == nil || v.closed.Load() {
+		return
+	}
 	v.ensureBus().Post(func() {
 		if v.closed.Load() {
 			return
 		}
+		v.ttsEnabled = enabled
 		if v.rulesCard != nil {
 			if enabled {
 				v.rulesCard.Show()
@@ -221,6 +225,9 @@ func (v *YouTubeTabView) SyncTTSState(enabled bool) {
 
 // UpdateStatus updates the connection status badge on the YouTube tab.
 func (v *YouTubeTabView) UpdateStatus(status string, detail string) {
+	if v == nil || v.closed.Load() {
+		return
+	}
 	v.ensureBus().Post(func() {
 		if v.closed.Load() || v.statusBadge == nil {
 			return

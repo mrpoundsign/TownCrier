@@ -45,6 +45,7 @@ type PluginsTabView struct {
 	runtimeBody   fyne.CanvasObject
 	runtimeToggle *widget.Button
 	runtimeOpen   bool
+	runtimeInit   bool
 	extraBox      *fyne.Container
 	cardsBox      *fyne.Container
 	unsub           func()
@@ -191,11 +192,16 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 	)
 
 	if v.session != nil && v.session.PluginManager() != nil {
+		if v.unsub != nil {
+			v.unsub()
+			v.unsub = nil
+		}
+		bus := v.ensureBus()
 		v.unsub = v.session.PluginManager().SubscribeStatusChange(func() {
 			if v.closed.Load() {
 				return
 			}
-			v.ensureBus().Post(func() {
+			bus.Post(func() {
 				if !v.closed.Load() {
 					v.Refresh()
 				}
@@ -270,7 +276,6 @@ func (v *PluginsTabView) Close() {
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
-		v.bus = nil
 	}
 }
 
@@ -342,7 +347,7 @@ func (v *PluginsTabView) drainPluginOps() {
 			}
 		}()
 
-		task.bus.Post(func() {
+		task.bus.PostOrDrop(func() {
 			remaining := v.busyOps.Add(-1)
 			if task.pluginUUID == "" {
 				v.globalBusyOps.Add(-1)
@@ -366,6 +371,11 @@ func (v *PluginsTabView) drainPluginOps() {
 				v.reportStatus(task.doneMsg)
 			case task.busyMsg != "":
 				v.reportStatus("")
+			}
+		}, func() {
+			v.busyOps.Add(-1)
+			if task.pluginUUID == "" {
+				v.globalBusyOps.Add(-1)
 			}
 		})
 	}
@@ -437,7 +447,10 @@ func (v *PluginsTabView) Refresh() {
 		v.summaryBadge.Objects = summaryPills
 		v.summaryBadge.Refresh()
 	}
-	v.setRuntimeOpen(len(plugins) == 0)
+	if !v.runtimeInit {
+		v.runtimeInit = true
+		v.setRuntimeOpen(len(plugins) == 0)
+	}
 
 	if len(plugins) == 0 {
 		dirMsg := "Place .wasm modules in plugins/wasm/ or native plugin.json bundles in plugins/native/."
@@ -789,10 +802,13 @@ func (v *PluginsTabView) openPluginSettingsDialog(mgr *pluginhost.Manager, p plu
 	if v.window == nil {
 		return
 	}
-	form := newPluginSettingsForm(v.window, mgr, p.UUID, p.GlobalSchema, v.reportStatus)
+	form := newPluginSettingsFormWithBus(v.window, mgr, p.UUID, p.GlobalSchema, v.reportStatus, v.ensureBus())
 	content := form.Build()
 	content.Resize(fyne.NewSize(560, 480))
 	dlg := dialog.NewCustom("Configure — "+p.Name, "Close", content, v.window)
+	dlg.SetOnClosed(func() {
+		form.Close()
+	})
 	dlg.Resize(fyne.NewSize(600, 540))
 	dlg.Show()
 }

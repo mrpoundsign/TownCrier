@@ -34,11 +34,16 @@ type heldQueueRowData struct {
 
 type heldQueueRowWidget struct {
 	widget.BaseWidget
-	root    fyne.CanvasObject
+	root    *fyne.Container
 	rowBg   *canvas.Rectangle
 	btns    []*widget.Button
 	pending bool
 	scale   float32
+	sig     string
+}
+
+func heldQueueItemSig(d heldQueueRowData) string {
+	return fmt.Sprintf("%.2f|%q|%q|%q|%q", d.scale, d.ev.UserName, d.ev.UserLogin, d.ev.Reason, d.ev.Text)
 }
 
 func (w *heldQueueRowWidget) CreateRenderer() fyne.WidgetRenderer {
@@ -61,6 +66,18 @@ func (v *LogsView) buildHeldQueueBanner() *fyne.Container {
 		func(obj fyne.CanvasObject, _ string, d heldQueueRowData) {
 			rw, ok := obj.(*heldQueueRowWidget)
 			if !ok {
+				return
+			}
+			itemSig := heldQueueItemSig(d)
+			if rw.sig != itemSig {
+				rebuilt := v.buildHeldQueueRowWidget(d)
+				rw.root.Objects = rebuilt.root.Objects
+				rw.rowBg = rebuilt.rowBg
+				rw.btns = rebuilt.btns
+				rw.pending = rebuilt.pending
+				rw.scale = rebuilt.scale
+				rw.sig = itemSig
+				rw.root.Refresh()
 				return
 			}
 			var rowBgColor color.Color = color.NRGBA{R: 0x29, G: 0x17, B: 0x08, A: 0xFF}
@@ -323,6 +340,7 @@ func (v *LogsView) buildHeldQueueRowWidget(d heldQueueRowData) *heldQueueRowWidg
 		btns:    btns,
 		pending: d.pending,
 		scale:   s,
+		sig:     heldQueueItemSig(d),
 	}
 	rw.ExtendBaseWidget(rw)
 	return rw
@@ -407,6 +425,7 @@ func (v *LogsView) resolveHeldMessage(ev twitch.AutoModHoldEvent, action string,
 			v.heldPending = make(map[string]struct{})
 		}
 		v.heldPending[ev.MessageID] = struct{}{}
+		v.renderHeldQueueUI()
 		for _, b := range btns {
 			if b != nil {
 				b.Disable()

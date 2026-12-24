@@ -271,15 +271,16 @@ func buildBotVarValueEditorWithOpts(kind, initialVal string, sensitive bool, onC
 		}
 
 	case "bool", "boolean":
-		sel := widget.NewSelect([]string{"false", "true"}, func(_ string) {
-			if onChange != nil {
-				onChange()
-			}
-		})
+		sel := widget.NewSelect([]string{"false", "true"}, nil)
 		if strings.EqualFold(strings.TrimSpace(initialVal), "true") {
 			sel.SetSelected("true")
 		} else {
 			sel.SetSelected("false")
+		}
+		sel.OnChanged = func(_ string) {
+			if onChange != nil {
+				onChange()
+			}
 		}
 		return sel, func() string {
 			return sel.Selected
@@ -499,13 +500,14 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 	groupWidget, groupEntry := newBotGroupSelectEntry(existingGroups, oldGroup, "Optional group")
 	groupEntry.OnChanged = func(_ string) { markDirty() }
 
-	scopeSel := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), func(_ string) {
-		markDirty()
-	})
+	scopeSel := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), nil)
 	if isSession {
 		scopeSel.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "session"))
 	} else {
 		scopeSel.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "global_persistent"))
+	}
+	scopeSel.OnChanged = func(_ string) {
+		markDirty()
 	}
 
 	draftCur := liveVal

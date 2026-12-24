@@ -118,16 +118,17 @@ func (v *TikTokTabView) Close() {
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
-		v.bus = nil
 	}
 }
 
 // Build generates the Fyne CanvasObject for the TikTok tab.
 func (v *TikTokTabView) Build() fyne.CanvasObject {
+	v.ensureBus()
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
 	cfg := v.session.Config()
+	v.ttsEnabled = cfg.TTS.Enabled
 	pCfg, hasTikTok := cfg.Platforms["tiktok"]
 	if !hasTikTok {
 		pCfg = config.DefaultConfig().Platforms["tiktok"]
@@ -192,11 +193,14 @@ func (v *TikTokTabView) SyncFromConfig() {
 
 // SyncTTSState updates all TikTok TTS-dependent controls to reflect whether TTS is enabled or disabled.
 func (v *TikTokTabView) SyncTTSState(enabled bool) {
-	v.ttsEnabled = enabled
+	if v == nil || v.closed.Load() {
+		return
+	}
 	v.ensureBus().Post(func() {
 		if v.closed.Load() {
 			return
 		}
+		v.ttsEnabled = enabled
 		if v.rulesCard != nil {
 			if enabled {
 				v.rulesCard.Show()
@@ -226,6 +230,9 @@ func (v *TikTokTabView) SyncTTSState(enabled bool) {
 
 // UpdateStatus updates the connection status badge on the TikTok tab.
 func (v *TikTokTabView) UpdateStatus(status string, detail string) {
+	if v == nil || v.closed.Load() {
+		return
+	}
 	v.ensureBus().Post(func() {
 		if v.closed.Load() || v.statusBadge == nil {
 			return

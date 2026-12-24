@@ -472,6 +472,7 @@ func openSearchablePickerDialogWithOrder(
 			} else {
 				row.sep.Hide()
 			}
+			row.root.Refresh()
 		},
 	)
 	rowsList.FallbackViewportH = 440

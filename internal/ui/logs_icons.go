@@ -1765,6 +1765,16 @@ func computeLogTableColumnsWithOpts(totalWidth, scale float32, opts logTableColu
 		return timeW + svcW + userW + ttsW + float32(numGaps)*gap + rightPad
 	}
 
+	shrinkOne := func(a *float32, aFloor, excess float32) float32 {
+		slack := max(*a-aFloor, 0)
+		if slack <= 0 || excess <= 0 {
+			return excess
+		}
+		take := min(excess, slack)
+		*a -= take
+		return excess - take
+	}
+
 	shrinkPair := func(a *float32, aFloor float32, b *float32, bFloor float32, excess float32) float32 {
 		slackA := max(*a-aFloor, 0)
 		slackB := max(*b-bFloor, 0)
@@ -1789,7 +1799,7 @@ func computeLogTableColumnsWithOpts(totalWidth, scale float32, opts logTableColu
 			if svcW > 0 {
 				excess = shrinkPair(&userW, userFloor, &svcW, svcFloor, excess)
 			} else {
-				excess = shrinkPair(&userW, userFloor, &userW, userFloor, excess)
+				excess = shrinkOne(&userW, userFloor, excess)
 			}
 		}
 		// Stage B: shrink TTS Status and Time columns toward their floors.
@@ -1797,7 +1807,7 @@ func computeLogTableColumnsWithOpts(totalWidth, scale float32, opts logTableColu
 			if ttsW > 0 {
 				excess = shrinkPair(&ttsW, ttsFloor, &timeW, timeFloor, excess)
 			} else {
-				excess = shrinkPair(&timeW, timeFloor, &timeW, timeFloor, excess)
+				excess = shrinkOne(&timeW, timeFloor, excess)
 			}
 		}
 		// Stage C: tiny-viewport guarantee so rows never overflow horizontally.

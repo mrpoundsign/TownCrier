@@ -1137,7 +1137,7 @@ func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, a
 		}
 		emit([]declSearchItem{
 			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "Global Default Voice", setting: "Voice & Output Mode", priority: 2},
-			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "Global Default Voice", setting: "Global Default Voice", keywords: "narrator voice speed default"},
+			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "Global Default Voice", setting: "Global Default Voice", keywords: "narrator voice speed pitch semitones default"},
 			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "TTS Output Mode & Auto-AFK", setting: "Output Mode", keywords: "always on auto afk idle mode"},
 			{subsection: "Voice & Output Mode", sectionIdx: 0, cardTitle: "TTS Output Mode & Auto-AFK", setting: "Auto-AFK Timeout", keywords: "idle timeout seconds"},
 			{subsection: "Mic Gate", sectionIdx: 1, cardTitle: "Microphone Voice Activity Gate & Ducking", setting: "Mic Gate", priority: 2},
@@ -1151,7 +1151,8 @@ func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, a
 			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "CPU Threads", keywords: "threads tuning performance"},
 			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "Idle Model Auto-Unload", keywords: "ram unload memory idle"},
 			{subsection: "Model Packs & Tuning", sectionIdx: 3, cardTitle: "Voice Model Packs & Downloads", setting: "Check for Voice Updates", keywords: "update voice models"},
-			{subsection: "Voice Blender", sectionIdx: 4, cardTitle: "Create Custom Voice Blend", setting: "Voice Blender", priority: 2, keywords: "blend custom voice mix kokoro"},
+			{subsection: "Voice Blender", sectionIdx: 4, cardTitle: "Voice Blender", setting: "Voice Blender", priority: 2, keywords: "blend custom voice mix pitch semitones kokoro supertonic"},
+			{subsection: "Voice Blender", sectionIdx: 4, cardTitle: "Saved Custom Voices", setting: "Saved Custom Voices", keywords: "saved blend custom voice delete edit"},
 		})
 
 	case v.speechRecTabItem:
@@ -1159,15 +1160,15 @@ func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, a
 			return
 		}
 		emit([]declSearchItem{
-			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition", setting: "Whisper Engine", priority: 2},
-			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition", setting: "Whisper Model", keywords: "stt speech recognition turbo tiny base small"},
-			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition", setting: "Compute Device", keywords: "vulkan gpu igpu dgpu cpu whisper"},
-			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition", setting: "VAD Phrase Pause", keywords: "silence pause ms"},
-			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Voice Commands & Wake Phrase", setting: "Wake Phrase & Commands", priority: 2},
-			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Voice Commands & Wake Phrase", setting: "Wake Phrase", keywords: "wake word trigger voice commands"},
-			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Voice Commands & Wake Phrase", setting: "Bot / Response Voice", keywords: "response voice output"},
-			{subsection: "Spoken Languages", sectionIdx: 2, cardTitle: "Spoken Languages", setting: "Spoken Languages", priority: 2, keywords: "stt language spoken"},
-			{subsection: "Custom Vocabulary", sectionIdx: 3, cardTitle: "Custom Vocabulary & Spelling Corrections", setting: "Custom Vocabulary", priority: 2, keywords: "prompt vocabulary terms aliases spelling corrections"},
+			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition Engine", setting: "Whisper Engine", priority: 2},
+			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition Engine", setting: "Whisper Model", keywords: "stt speech recognition turbo tiny base small"},
+			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition Engine", setting: "Compute Device", keywords: "vulkan gpu igpu dgpu cpu whisper"},
+			{subsection: "Whisper Engine", sectionIdx: 0, cardTitle: "Whisper Speech Recognition Engine", setting: "VAD Phrase Pause", keywords: "silence pause ms"},
+			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Wake Phrase & Bot Voice Commands", setting: "Wake Phrase & Commands", priority: 2},
+			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Wake Phrase & Bot Voice Commands", setting: "Wake Phrase", keywords: "wake word trigger voice commands"},
+			{subsection: "Wake Phrase & Commands", sectionIdx: 1, cardTitle: "Wake Phrase & Bot Voice Commands", setting: "Bot / Response Voice", keywords: "response voice output"},
+			{subsection: "Languages & Last Heard", sectionIdx: 2, cardTitle: "Spoken Languages & Recent Transcript", setting: "Spoken Languages", priority: 2, keywords: "stt language spoken last heard"},
+			{subsection: "Vocabulary & Accuracy", sectionIdx: 3, cardTitle: "Vocabulary & Spelling Accuracy", setting: "Custom Vocabulary", priority: 2, keywords: "prompt vocabulary terms aliases spelling corrections"},
 		})
 
 	case v.voiceSubtitlesTabItem:
@@ -1175,9 +1176,9 @@ func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, a
 			return
 		}
 		emit([]declSearchItem{
-			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "Live Voice Subtitles", setting: "Subtitles", priority: 2},
-			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "Live Voice Subtitles", setting: "Display Languages", keywords: "subtitle languages translate obs cc"},
-			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "Live Voice Subtitles", setting: "Overlay Position & Layout", keywords: "position alignment fade scale max lines provisional captions"},
+			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "OBS Display Languages (Configured Target List)", setting: "Subtitles", priority: 2},
+			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "OBS Display Languages (Configured Target List)", setting: "Display Languages", keywords: "subtitle languages translate obs cc"},
+			{subsection: "Subtitles", sectionIdx: 0, cardTitle: "Subtitle Display & Live Preview", setting: "Overlay Position & Layout", keywords: "position alignment fade scale max lines provisional captions"},
 		})
 
 	case v.rulesTabItem:
@@ -1185,16 +1186,16 @@ func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, a
 			return
 		}
 		emit([]declSearchItem{
-			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Chat Rules", priority: 2},
-			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Speak Chatter Names (e.g. 'User says...')", keywords: "names username"},
-			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Naturalize Usernames (CamelCase / snake_case)", keywords: "naturalize username"},
-			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Coalesce Same-Speaker Delay", keywords: "consecutive speaker seconds"},
-			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Speak Emotes & Emojis", keywords: "emotes emoji deduplicate prefix"},
-			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Suppress Copypasta Waves", keywords: "copypasta spam duplicate words zalgo ascii"},
-			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "@ Mentions & Replies", keywords: "mentions replies ignore"},
-			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Global Chat Reading Rules", setting: "Allow @ mentions to broadcaster", keywords: "broadcaster streamer mention reply"},
-			{subsection: "Auto-Voices", sectionIdx: 1, cardTitle: "Automatic Chatter Voices", setting: "Auto-Voices", priority: 2},
-			{subsection: "Auto-Voices", sectionIdx: 1, cardTitle: "Automatic Chatter Voices", setting: "Assign Consistent Random Voices to Chatters", keywords: "hash chatter voices smart gender permitted voices auto blend"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Chat Rules (Global Defaults)", setting: "Chat Rules", priority: 2},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Chat Rules (Global Defaults)", setting: "Speak Chatter Names (e.g. 'User says...')", keywords: "names username"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Chat Rules (Global Defaults)", setting: "Naturalize Usernames (CamelCase / snake_case)", keywords: "naturalize username"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Chat Rules (Global Defaults)", setting: "Coalesce Same-Speaker Delay", keywords: "consecutive speaker seconds"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Chat Rules (Global Defaults)", setting: "Speak Emotes & Emojis", keywords: "emotes emoji deduplicate prefix"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Chat Rules (Global Defaults)", setting: "Suppress Copypasta Waves", keywords: "copypasta spam duplicate words zalgo ascii"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Chat Rules (Global Defaults)", setting: "@ Mentions & Replies", keywords: "mentions replies ignore"},
+			{subsection: "Chat Rules", sectionIdx: 0, cardTitle: "Chat Rules (Global Defaults)", setting: "Allow @ mentions to broadcaster", keywords: "broadcaster streamer mention reply"},
+			{subsection: "Auto-Voices", sectionIdx: 1, cardTitle: "Auto-Assigned Chatter Voices", setting: "Auto-Voices", priority: 2},
+			{subsection: "Auto-Voices", sectionIdx: 1, cardTitle: "Auto-Assigned Chatter Voices", setting: "Assign Consistent Random Voices to Chatters", keywords: "hash chatter voices smart gender permitted voices auto blend"},
 			{subsection: "Bot Filtering", sectionIdx: 2, cardTitle: "Bot Filters", setting: "Bot Filtering", priority: 2},
 			{subsection: "Bot Filtering", sectionIdx: 2, cardTitle: "Bot Filters", setting: "Ignore Known Stream Bots (Nightbot, StreamElements, Fossabot, etc.)", keywords: "bot filter known bots"},
 			{subsection: "Bot Filtering", sectionIdx: 2, cardTitle: "Bot Filters", setting: "Ignore Broadcaster / Streamer Self-Chat (skip reading your own chat messages aloud)", keywords: "broadcaster self chat ignore streamer"},
@@ -1226,7 +1227,7 @@ func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, a
 	case v.obsTabItem:
 		emit([]declSearchItem{
 			{subsection: "Core Overlays", sectionIdx: 0, cardTitle: "OBS Browser Source Overlays", setting: "Core Overlays", priority: 2},
-			{subsection: "Core Overlays", sectionIdx: 0, cardTitle: "OBS Browser Source Overlays", setting: "OBS Browser Source Overlays", keywords: "obs unified canvas individual browser source tts chat subtitles overlay"},
+			{subsection: "Core Overlays", sectionIdx: 0, cardTitle: "OBS Browser Source Overlays", setting: "OBS Browser Source Overlays", keywords: "obs unified canvas individual browser source tts chat subtitles tiktok likes popup ticker overlay"},
 			{subsection: "Core Overlays", sectionIdx: 0, cardTitle: "OBS Browser Source Overlays", setting: "Overlay URL Host & LAN Masking", keywords: "lan ip reveal mask overlay url"},
 			{subsection: "Stream Deck & API", sectionIdx: 1, cardTitle: "Stream Deck & Control API", setting: "Stream Deck & API", priority: 2},
 			{subsection: "Stream Deck & API", sectionIdx: 1, cardTitle: "Stream Deck & Control API", setting: "External Control API & Elgato Stream Deck", keywords: "websocket ws rest api stream deck poundcontrol"},
@@ -1237,8 +1238,8 @@ func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, a
 	case v.logsTabItem:
 		if v.loggingEnabled {
 			emit([]declSearchItem{
-				{subsection: "Event Logs", sectionIdx: 0, cardTitle: "Event Log Retention", setting: "Event Logs", priority: 2},
-				{subsection: "Event Logs", sectionIdx: 0, cardTitle: "Event Log Retention", setting: "Event Log Retention & Storage", keywords: "sqlite database retention compact prune"},
+				{subsection: "Event Logs", sectionIdx: 0, cardTitle: "Log Retention Policy", setting: "Event Logs", priority: 2},
+				{subsection: "Event Logs", sectionIdx: 0, cardTitle: "Log Retention Policy", setting: "Event Log Retention & Storage", keywords: "sqlite database retention compact prune"},
 			})
 		}
 		emit([]declSearchItem{
@@ -1265,49 +1266,53 @@ func (v *SettingsView) appendDeclarativeSearchEntries(item *container.TabItem, a
 		emit([]declSearchItem{
 			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Connection & Read Rules", priority: 2},
 			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Twitch Channel & OAuth", keywords: "twitch login connect irc eventsub"},
-			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Role Gated", keywords: "twitch role gated subscriber vip moderator follower read mode"},
-			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2},
-			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Channel Point Redemptions & Alerts", keywords: "twitch channel point reward bits cheers subs follows raids"},
 		})
 		if v.ttsEnabled {
 			emit([]declSearchItem{
-				{subsection: "Chat & Voice Overrides", sectionIdx: 2, cardTitle: "", setting: "Chat & Voice Overrides", priority: 2, keywords: "twitch voice override chat rules translation"},
+				{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Role Gated", keywords: "twitch role gated subscriber vip moderator follower read mode"},
+				{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2},
+				{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Channel Point Redemptions & Alerts", keywords: "twitch channel point reward bits cheers subs follows raids"},
+				{subsection: "Voice & Filter Overrides", sectionIdx: 2, cardTitle: "", setting: "Voice & Filter Overrides", priority: 2, keywords: "twitch voice override chat rules translation"},
 			})
 		}
 
 	case v.youtubeSettingsItem:
 		emit([]declSearchItem{
-			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Connection & Read Rules", priority: 2},
-			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "YouTube Channel & Role Gated", keywords: "youtube live chat channel role gated"},
-			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2, keywords: "youtube super chat super sticker membership"},
+			{subsection: "Connection", sectionIdx: 0, cardTitle: "", setting: "Connection", priority: 2},
+			{subsection: "Connection", sectionIdx: 0, cardTitle: "", setting: "YouTube Channel & OAuth", keywords: "youtube live chat channel oauth"},
 		})
 		if v.ttsEnabled {
 			emit([]declSearchItem{
-				{subsection: "Chat & Voice Overrides", sectionIdx: 2, cardTitle: "", setting: "Chat & Voice Overrides", priority: 2, keywords: "youtube voice override chat rules"},
+				{subsection: "Read Rules", sectionIdx: 1, cardTitle: "", setting: "Read Rules", priority: 2, keywords: "youtube role gated read mode"},
+				{subsection: "Notifications", sectionIdx: 2, cardTitle: "", setting: "Notifications", priority: 2, keywords: "youtube super chat super sticker membership alerts"},
+				{subsection: "Overrides", sectionIdx: 3, cardTitle: "", setting: "Overrides", priority: 2, keywords: "youtube voice override chat rules"},
 			})
 		}
 
 	case v.tiktokSettingsItem:
 		emit([]declSearchItem{
-			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Connection & Read Rules", priority: 2},
-			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "TikTok Username & Role Gated", keywords: "tiktok live username eulerstream role gated"},
-			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2, keywords: "tiktok gifts likes follows shares"},
+			{subsection: "Connection", sectionIdx: 0, cardTitle: "", setting: "Connection", priority: 2},
+			{subsection: "Connection", sectionIdx: 0, cardTitle: "", setting: "TikTok Username & EulerStream", keywords: "tiktok live username eulerstream"},
+			{subsection: "Outbound Chat", sectionIdx: 1, cardTitle: "", setting: "Outbound Chat", priority: 2, keywords: "tiktok outbound chat tikfinity webhook"},
 		})
 		if v.ttsEnabled {
 			emit([]declSearchItem{
-				{subsection: "Chat & Voice Overrides", sectionIdx: 2, cardTitle: "", setting: "Chat & Voice Overrides", priority: 2, keywords: "tiktok voice override chat rules"},
+				{subsection: "Read Rules", sectionIdx: 2, cardTitle: "", setting: "Read Rules", priority: 2, keywords: "tiktok role gated read mode"},
+				{subsection: "Notifications", sectionIdx: 3, cardTitle: "", setting: "Notifications", priority: 2, keywords: "tiktok gifts likes follows shares alerts"},
+				{subsection: "Overrides", sectionIdx: 4, cardTitle: "", setting: "Overrides", priority: 2, keywords: "tiktok voice override chat rules"},
 			})
 		}
 
 	case v.kickSettingsItem:
 		emit([]declSearchItem{
-			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Connection & Read Rules", priority: 2},
-			{subsection: "Connection & Read Rules", sectionIdx: 0, cardTitle: "", setting: "Kick Channel & Role Gated", keywords: "kick live chat channel role gated"},
-			{subsection: "Features & Alerts", sectionIdx: 1, cardTitle: "", setting: "Features & Alerts", priority: 2, keywords: "kick subs gifted hosts alerts"},
+			{subsection: "Connection", sectionIdx: 0, cardTitle: "", setting: "Connection", priority: 2},
+			{subsection: "Connection", sectionIdx: 0, cardTitle: "", setting: "Kick Channel & OAuth", keywords: "kick live chat channel oauth"},
 		})
 		if v.ttsEnabled {
 			emit([]declSearchItem{
-				{subsection: "Chat & Voice Overrides", sectionIdx: 2, cardTitle: "", setting: "Chat & Voice Overrides", priority: 2, keywords: "kick voice override chat rules"},
+				{subsection: "Read Rules", sectionIdx: 1, cardTitle: "", setting: "Read Rules", priority: 2, keywords: "kick role gated read mode"},
+				{subsection: "Notifications", sectionIdx: 2, cardTitle: "", setting: "Notifications", priority: 2, keywords: "kick subs gifted hosts alerts"},
+				{subsection: "Overrides", sectionIdx: 3, cardTitle: "", setting: "Overrides", priority: 2, keywords: "kick voice override chat rules"},
 			})
 		}
 	}

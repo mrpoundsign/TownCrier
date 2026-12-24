@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -544,7 +543,6 @@ type SettingsView struct {
 	remoteLastToken                      string
 	remoteModelsSig                      string
 	remoteModeBanners                    map[string]*remoteModeBanner
-	remoteReloadWG                       sync.WaitGroup
 
 	// Voice Detection & Subtitles controls (internal/ui/voice_subtitles_tab.go)
 	vsMicDeviceSelect       *widget.Select
@@ -690,6 +688,10 @@ func (v *SettingsView) SetBus(bus *UIBus) {
 		return
 	}
 	v.unsubscribeBus()
+	if v.tasks != nil {
+		v.tasks.Close()
+		v.tasks = nil
+	}
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
@@ -1252,6 +1254,9 @@ func (v *SettingsView) EnsureTabBuilt(item *container.TabItem) bool {
 	if builder == nil {
 		return false
 	}
+	if liveCfg := v.currentConfig(); liveCfg != nil {
+		v.cfg = liveCfg
+	}
 	prevInit := v.initializing
 	v.initializing = true
 	v.tabBuilt[item] = true
@@ -1420,7 +1425,6 @@ func (v *SettingsView) Close() {
 	if v.ownBus && v.bus != nil {
 		v.bus.Close()
 		v.ownBus = false
-		v.bus = nil
 	}
 }
 
@@ -1438,7 +1442,6 @@ func (v *SettingsView) closePluginSubTabs() {
 		v.remoteStatusUnsub()
 		v.remoteStatusUnsub = nil
 	}
-	v.remoteReloadWG.Wait()
 	for _, ps := range v.pluginSubTabs {
 		if ps.host != nil {
 			ps.host.Close()
@@ -1656,6 +1659,7 @@ func (v *SettingsView) wirePanelBreadcrumbCallbacks() {
 		v.rulesPanel,
 		v.translationPanel,
 		v.obsPanel,
+		v.remotePanel,
 	}
 	if v.twitchTab != nil {
 		panels = append(panels, v.twitchTab.panel)
@@ -1939,10 +1943,24 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.wsOverlayCustomEntry != nil {
 		v.wsOverlayCustomEntry.SetText(v.cfg.WebSocket.OverlayHost)
 	}
-	v.listLANInterfaces(true)
-	v.refreshListenSelectOptions()
-	v.refreshOverlayHostSelectOptions()
-	v.refreshWSStatusLabel()
+	if v.isTabBuilt(v.obsTabItem) {
+		v.listLANInterfaces(true)
+		v.refreshListenSelectOptions()
+		v.refreshOverlayHostSelectOptions()
+		v.refreshWSStatusLabel()
+	}
+	if v.isTabBuilt(v.twitchSettingsItem) && v.twitchTab != nil {
+		v.twitchTab.SyncFromConfig()
+	}
+	if v.isTabBuilt(v.youtubeSettingsItem) && v.youtubeTab != nil {
+		v.youtubeTab.SyncFromConfig()
+	}
+	if v.isTabBuilt(v.tiktokSettingsItem) && v.tiktokTab != nil {
+		v.tiktokTab.SyncFromConfig()
+	}
+	if v.isTabBuilt(v.kickSettingsItem) && v.kickTab != nil {
+		v.kickTab.SyncFromConfig()
+	}
 	if v.checkUpdatesCheck != nil {
 		v.checkUpdatesCheck.SetChecked(v.cfg.Update.CheckOnStartup)
 	}
@@ -2040,6 +2058,18 @@ func (v *SettingsView) updateConfig(fn func(c *config.Config)) {
 // Only the General sub-tab builds eagerly; all other Settings sub-tabs mount lazily on first visit.
 func (v *SettingsView) Build() fyne.CanvasObject {
 	v.ensureBus()
+	if liveCfg := v.currentConfig(); liveCfg != nil {
+		v.cfg = liveCfg
+		v.ttsEnabled = liveCfg.TTS.Enabled
+		v.loggingEnabled = liveCfg.Logging.Enabled
+		v.translationEnabled = liveCfg.Translation.Enabled
+		v.voiceDetectionEnabled = liveCfg.EffectiveVoiceDetectionEnabled()
+		v.voiceSubtitlesEnabled = liveCfg.EffectiveVoiceSubtitlesEnabled()
+		v.prevModels = slices.Clone(liveCfg.TTS.EffectiveEnabledModels())
+		v.prevPreset = liveCfg.TTS.Preset
+		v.prevUseGPU = liveCfg.TTS.UseGPU
+		v.prevComputeMode = liveCfg.TTS.EffectiveKokoroComputeMode()
+	}
 	v.initializing = true
 	defer func() { v.initializing = false }()
 

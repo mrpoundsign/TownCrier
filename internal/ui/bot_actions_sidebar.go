@@ -346,12 +346,22 @@ func (rend *actionSidebarRowRenderer) MinSize() fyne.Size {
 
 func (rend *actionSidebarRowRenderer) Refresh() {
 	rend.sync()
+	if sz := rend.row.Size(); !sz.IsZero() {
+		rend.Layout(sz)
+	}
 	rend.bg.Refresh()
 	rend.accent.Refresh()
 	rend.guide.Refresh()
 	rend.prefix.Refresh()
 	rend.title.Refresh()
 	rend.badge.Refresh()
+}
+
+func (r *actionSidebarRow) ResetHover() {
+	if r != nil && r.hovered {
+		r.hovered = false
+		r.Refresh()
+	}
 }
 
 func (rend *actionSidebarRowRenderer) Objects() []fyne.CanvasObject {

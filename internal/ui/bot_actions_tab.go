@@ -96,7 +96,9 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 		}
 		clear(v.searchCollapsedActionGroups)
 		v.refreshActions(v.currentConfig().Bot)
-		if v.actionsSidebarScroll != nil {
+		if v.actionsSidebarList != nil {
+			v.actionsSidebarList.ScrollToTop()
+		} else if v.actionsSidebarScroll != nil {
 			v.actionsSidebarScroll.ScrollToTop()
 		}
 	}
@@ -235,8 +237,9 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 			return
 		}
 		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-			if actIdx < len(cfg.Actions) {
-				cfg.Actions[actIdx].Enabled = checked
+			curIdx := findActionIndexByID(cfg, a.ID, actIdx)
+			if curIdx >= 0 {
+				cfg.Actions[curIdx].Enabled = checked
 			}
 		})
 	})

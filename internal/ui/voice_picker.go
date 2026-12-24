@@ -797,6 +797,7 @@ func (r *voicePickerRowWidget) CreateRenderer() fyne.WidgetRenderer {
 
 func (r *voicePickerRowWidget) Bind(it voicePickerFlatItem, selected bool, onTap func()) {
 	if it.isHeader {
+		r.onTap = nil
 		r.itemWrap.Hide()
 		if it.showSep {
 			r.sep.Show()
@@ -809,6 +810,7 @@ func (r *voicePickerRowWidget) Bind(it voicePickerFlatItem, selected bool, onTap
 		}
 		r.hdrSlot.Refresh()
 		r.headerWrap.Show()
+		r.root.Refresh()
 		return
 	}
 	r.headerWrap.Hide()
@@ -1192,6 +1194,19 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 	previewBtn *widget.Button,
 	onStatus func(msg string),
 ) {
+	if session == nil {
+		if onStatus != nil {
+			onStatus("TTS session not initialized.")
+		}
+		return
+	}
+	eng := session.Engine()
+	if eng == nil {
+		if onStatus != nil {
+			onStatus("TTS engine not loaded.")
+		}
+		return
+	}
 	bus := NewUIBus()
 	reportStatus := func(msg string) {
 		if onStatus != nil {
@@ -1201,32 +1216,26 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 		}
 	}
 
-	if session == nil {
-		reportStatus("TTS session not initialized.")
-		bus.Close()
-		return
-	}
-	eng := session.Engine()
-	if eng == nil {
-		reportStatus("TTS engine not loaded.")
-		bus.Close()
-		return
-	}
-
 	cleanOut := strings.TrimSpace(outputID)
 	if previewBtn != nil {
 		previewBtn.Disable()
 	}
-	reportStatus(fmt.Sprintf("Synthesizing preview with '%s'...", voice))
+	if onStatus != nil {
+		onStatus(fmt.Sprintf("Synthesizing preview with '%s'...", voice))
+	}
 
 	tasks := NewTaskRunner(context.Background(), bus)
+	finish := func() {
+		tasks.Close()
+		bus.Close()
+	}
 	tasks.Run(func(context.Context) UIEvent {
 		var player audio.Player
 		if cleanOut != "" {
 			resolved, pErr := session.ResolveOutputPlayer(cleanOut)
 			if pErr != nil || resolved == nil {
 				return uiPostEvent{fn: func() {
-					defer bus.Close()
+					defer finish()
 					if previewBtn != nil {
 						previewBtn.Enable()
 					}
@@ -1317,7 +1326,7 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 				}
 			}
 			return uiPostEvent{fn: func() {
-				defer bus.Close()
+				defer finish()
 				if previewBtn != nil {
 					previewBtn.Enable()
 				}
@@ -1342,9 +1351,13 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 			samples = audio.ShiftPitchSemitones(samples, sr, effectivePitch)
 		}
 		dur := time.Since(t0)
+		if err == nil && player != nil {
+			player.MarkSentenceBoundary()
+			_ = player.Play(samples, sampleRate)
+		}
 
 		return uiPostEvent{fn: func() {
-			defer bus.Close()
+			defer finish()
 			if previewBtn != nil {
 				previewBtn.Enable()
 			}
@@ -1357,10 +1370,6 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 
 			if onStatus != nil {
 				onStatus(fmt.Sprintf("Synthesized in %v. Playing preview...", dur.Round(time.Millisecond)))
-			}
-			if player != nil {
-				player.MarkSentenceBoundary()
-				_ = player.Play(samples, sampleRate)
 			}
 		}}
 	})

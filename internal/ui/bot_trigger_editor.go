@@ -709,7 +709,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 				nextMap[a] = a
 			}
 			return uiPostEvent{fn: func() {
-				if e.closed.Load() {
+				if e.closed.Load() || e.selectedEventKey() != evKey || e.selectedPlatformKey() != plat {
 					return
 				}
 				e.setRewardSuggestions(opts, nextMap, fmt.Sprintf("Loaded %d Twitch custom reward(s) + automatic rewards. Type or pick one.", len(rewards)))
@@ -734,7 +734,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 				return nil
 			}
 			return uiPostEvent{fn: func() {
-				if e.closed.Load() {
+				if e.closed.Load() || e.selectedEventKey() != evKey || e.selectedPlatformKey() != plat {
 					return
 				}
 				if err != nil {
@@ -816,6 +816,7 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 		return
 	}
 
+	reqOBSKey := obsKey
 	e.tasks.RunLatest("obs_suggestions", func(parentCtx context.Context) UIEvent {
 		reqCtx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
 		defer cancel()
@@ -828,7 +829,7 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 			return nil
 		}
 		return uiPostEvent{fn: func() {
-			if e.closed.Load() {
+			if e.closed.Load() || e.selectedOBSEventKey() != reqOBSKey {
 				return
 			}
 			applySnap()

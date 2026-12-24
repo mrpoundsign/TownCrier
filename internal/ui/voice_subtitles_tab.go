@@ -1978,23 +1978,29 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			phrase = "Hello everyone, welcome back to the stream!"
 		}
 		v.vsTestSubtitleBtn.Disable()
+		v.vsLivePreviewRows.Hide()
 		v.vsLivePreviewLabel.SetText("Translating across configured target languages...")
+		v.vsLivePreviewLabel.Show()
 
 		input := phrase
+		sess := v.session
+		cur := v.currentConfig().VoiceSubtitles
+		cur.SpokenLanguages = slices.Clone(cur.SpokenLanguages)
+		cur.TargetLanguages = slices.Clone(cur.TargetLanguages)
+		config.NormalizeVoiceSubtitlesConfig(&cur)
+
 		v.ensureTasks().RunLatest("subtitle_test_preview", func(parentCtx context.Context) UIEvent {
 			ctx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 			defer cancel()
 
-			cur := v.currentConfig().VoiceSubtitles
-			config.NormalizeVoiceSubtitlesConfig(&cur)
 			detLang := stt.ResolveSpokenLang("", input, cur.SpokenLanguages)
 
 			var (
 				ev  ws.SubtitleEvent
 				err error
 			)
-			if v.session != nil {
-				ev, err = v.session.ProcessVoiceSubtitleText(ctx, input, detLang)
+			if sess != nil {
+				ev, err = sess.ProcessVoiceSubtitleText(ctx, input, detLang)
 			} else {
 				svc := translate.NewService()
 				items, trErr := svc.TranslateMulti(ctx, input, detLang, cur.TargetLanguages, config.TranslationRoutingPriority, []translate.Options{
@@ -2023,7 +2029,9 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 					return
 				}
 				if err != nil {
+					v.vsLivePreviewRows.Hide()
 					v.vsLivePreviewLabel.SetText("Warning: Subtitle test error: " + err.Error())
+					v.vsLivePreviewLabel.Show()
 					v.setStatus("Warning: Subtitle test failed: " + err.Error())
 				}
 			}}

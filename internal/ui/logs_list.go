@@ -71,7 +71,6 @@ type logRowSlot struct {
 	boundStyleSeq    uint64
 	boundShowOrig    bool
 	boundActiveSpeak bool
-	boundMsgKey      string
 }
 
 func (r *logRowSlot) setEmotesOnScreen(visible bool) {
@@ -276,7 +275,10 @@ func (w *logListItemWidget) Recycle() {
 	if w.row != nil {
 		w.row.setEmotesOnScreen(false)
 		w.row.boundID = ""
-		w.row.boundMsgKey = ""
+		if w.row.userLbl != nil {
+			w.row.userLbl.hovered = false
+			w.row.userLbl.TextStyle = w.row.userLbl.baseStyle
+		}
 	}
 }
 
@@ -447,13 +449,15 @@ func (r *logRowSlot) Bind(item logDisplayItem, st ws.ChatTTSOverlayStyle, s floa
 	}
 	r.syncDivider(item.hasGroupedNext)
 
+	// Always invalidate cached MinSize when a row rebinds (even when reusing the same
+	// plain-text child widget pointers) so logTableLayout recomputes height for the new text.
+	r.rowLayout.Invalidate()
 	structChanged := scaleOrStyleChanged ||
 		prevObjs[1] != r.rowCols.Objects[1] ||
 		prevObjs[2] != r.rowCols.Objects[2] ||
 		prevObjs[3] != r.rowCols.Objects[3] ||
 		prevObjs[4] != r.rowCols.Objects[4]
 	if structChanged {
-		r.rowLayout.Invalidate()
 		r.rowCols.Refresh()
 	}
 }
@@ -482,8 +486,10 @@ func (r *logRowSlot) bindOrBuildUserCell(e eventlog.Entry, s float32, iconSz fyn
 	if isEmptySTTUser {
 		return container.NewStack()
 	}
-	// Fast zero-allocation reuse path for plain viewers without role badges or avatars.
-	if r.userLbl != nil && !st.ShowUserAvatars && len(e.Roles) == 0 && !e.IsPaidOrEvent {
+	// Fast zero-allocation reuse path for plain viewers without role badges, stream-event icons, or avatars.
+	kindLower := strings.ToLower(strings.TrimSpace(e.Kind))
+	hasEventIcon := e.IsPaidOrEvent || (kindLower != "" && kindLower != "message" && kindLower != "chat" && kindLower != "moderation" && kindLower != "stt")
+	if r.userLbl != nil && !st.ShowUserAvatars && len(e.Roles) == 0 && !hasEventIcon {
 		displayName := e.DisplayName
 		if displayName == "" {
 			displayName = e.UserName
@@ -505,6 +511,8 @@ func (r *logRowSlot) bindOrBuildUserCell(e eventlog.Entry, s float32, iconSz fyn
 				v.showUserModerationModal(entryCopy)
 			}
 		}
+		r.userLbl.hovered = false
+		r.userLbl.TextStyle = r.userLbl.baseStyle
 		r.userLbl.tooltip = userTip
 		r.userLbl.onTap = onUserTap
 		r.userLbl.textSize = chatBaseTextSize() * s
@@ -1063,6 +1071,10 @@ func (v *LogsView) renderEntriesUI() {
 		}
 	}
 
+	prevScrollY := v.listWidget.ScrollOffset().Y
+	anchorCount := v.pendingPrependAnchor
+	v.pendingPrependAnchor = 0
+
 	v.displayItems = items
 	v.listWidget.RefreshData()
 
@@ -1071,6 +1083,13 @@ func (v *LogsView) renderEntriesUI() {
 			v.listWidget.ScrollToBottom()
 		} else {
 			v.listWidget.ScrollToTop()
+		}
+	} else if anchorCount > 0 && !scrollUp && v.scrolledFromTop && len(items) > 0 {
+		// Offset by newly prepended top items so reading history in Scroll Down mode stays anchored.
+		idx := min(anchorCount, len(items)-1)
+		deltaY := v.listWidget.ItemY(idx)
+		if deltaY > 0 {
+			v.listWidget.SetScrollOffset(fyne.NewPos(0, prevScrollY+deltaY))
 		}
 	}
 	v.updateVisibleEmotes()

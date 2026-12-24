@@ -211,7 +211,8 @@ func TestCuratedIconCache(t *testing.T) {
 	svgRes, err := fetch(srv.URL + "/icon.svg")
 	require.NoError(t, err)
 	require.NotNil(t, svgRes.resource)
-	require.Equal(t, "curated_icon.svg", svgRes.resource.Name())
+	require.True(t, strings.HasPrefix(svgRes.resource.Name(), "curated_icon_") && strings.HasSuffix(svgRes.resource.Name(), ".svg"),
+		"expected content-hashed curated SVG resource name, got %q", svgRes.resource.Name())
 
 	_, err = fetch("ftp://example.com/icon.png")
 	require.ErrorContains(t, err, "https://")

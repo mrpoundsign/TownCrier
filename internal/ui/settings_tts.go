@@ -1517,16 +1517,19 @@ func (v *SettingsView) missingModelFamilies(enabledModels []string, useGPU bool)
 }
 
 func (v *SettingsView) rollbackTTSConfig(prevModels []string, prevPreset string, prevUseGPU bool, prevComputeMode string, threads, maxClause, idleMin int) {
-	v.rollbackTTSConfigWithDir(v.modelDir, prevModels, prevPreset, prevUseGPU, prevComputeMode, threads, maxClause, idleMin)
+	v.rollbackTTSConfigWithDir(v.reloadSeq.Load(), v.modelDir, prevModels, prevPreset, prevUseGPU, prevComputeMode, threads, maxClause, idleMin)
 }
 
-func (v *SettingsView) rollbackTTSConfigWithDir(modelDir string, prevModels []string, prevPreset string, prevUseGPU bool, prevComputeMode string, threads, maxClause, idleMin int) {
+func (v *SettingsView) rollbackTTSConfigWithDir(mySeq uint64, modelDir string, prevModels []string, prevPreset string, prevUseGPU bool, prevComputeMode string, threads, maxClause, idleMin int) {
+	if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+		return
+	}
 	if len(prevModels) == 0 {
 		prevModels = []string{tts.ModelKokoro}
 	}
 	normPrevMode := tts.NormalizeComputeMode(prevComputeMode, prevUseGPU)
 	v.ensureBus().Post(func() {
-		if v.closed.Load() {
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
 			return
 		}
 		v.updateConfig(func(c *config.Config) {
@@ -1545,9 +1548,12 @@ func (v *SettingsView) rollbackTTSConfigWithDir(modelDir string, prevModels []st
 		}
 	})
 
+	if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+		return
+	}
 	eng, err := tts.NewMultiEngineWithComputeMode(modelDir, prevModels, threads, normPrevMode, maxClause, idleMin)
 	v.ensureBus().Post(func() {
-		if v.closed.Load() {
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
 			if eng != nil {
 				_ = eng.Close()
 			}
@@ -1647,11 +1653,13 @@ func (v *SettingsView) reloadLocalTTSEngine(onDoneUI func()) {
 		// Download any missing enabled model families
 		if len(missing) > 0 {
 			for idx, fam := range missing {
-				if v.reloadSeq.Load() != mySeq || cancelCtx.Err() != nil {
+				if v.reloadSeq.Load() != mySeq || v.closed.Load() || cancelCtx.Err() != nil {
 					if modal != nil {
 						modal.Dismiss()
 					}
-					v.rollbackTTSConfigWithDir(modelDir, prevModels, prevPreset, prevUseGPU, prevComputeMode, threads, maxClause, idleMin)
+					if !v.closed.Load() && v.reloadSeq.Load() == mySeq {
+						v.rollbackTTSConfigWithDir(mySeq, modelDir, prevModels, prevPreset, prevUseGPU, prevComputeMode, threads, maxClause, idleMin)
+					}
 					return nil
 				}
 
@@ -1681,6 +1689,9 @@ func (v *SettingsView) reloadLocalTTSEngine(onDoneUI func()) {
 					if modal != nil {
 						modal.Dismiss()
 					}
+					if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+						return nil
+					}
 					if errors.Is(dlErr, context.Canceled) || cancelCtx.Err() != nil {
 						v.setStatus("Voice model download cancelled.")
 					} else {
@@ -1692,7 +1703,7 @@ func (v *SettingsView) reloadLocalTTSEngine(onDoneUI func()) {
 							}
 						})
 					}
-					v.rollbackTTSConfigWithDir(modelDir, prevModels, prevPreset, prevUseGPU, prevComputeMode, threads, maxClause, idleMin)
+					v.rollbackTTSConfigWithDir(mySeq, modelDir, prevModels, prevPreset, prevUseGPU, prevComputeMode, threads, maxClause, idleMin)
 					return nil
 				}
 			}
@@ -1812,12 +1823,34 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 			return nil
 		}
 
+		restoreExistingEngine := func() {
+			if testing.Testing() || v.closed.Load() || v.reloadSeq.Load() != mySeq {
+				return
+			}
+			eng, err := tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
+			v.ensureBus().Post(func() {
+				if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+					if eng != nil {
+						_ = eng.Close()
+					}
+					return
+				}
+				if err == nil && eng != nil {
+					v.engine = eng
+					if v.session != nil {
+						v.session.SetEngine(eng)
+					}
+				}
+			})
+		}
+
 		// Force-download and replace each outdated model pack
 		for idx, fam := range outdated {
-			if v.reloadSeq.Load() != mySeq || cancelCtx.Err() != nil {
+			if v.reloadSeq.Load() != mySeq || v.closed.Load() || cancelCtx.Err() != nil {
 				if modal != nil {
 					modal.Dismiss()
 				}
+				restoreExistingEngine()
 				return nil
 			}
 
@@ -1839,6 +1872,10 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 				if modal != nil {
 					modal.Dismiss()
 				}
+				if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+					return nil
+				}
+				restoreExistingEngine()
 				msg := fmt.Sprintf("Warning: Failed to update %s: %v", spec.ShortName, dlErr)
 				v.setStatus(msg)
 				finishErrUI := func() {
@@ -1918,7 +1955,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 	if testing.Testing() {
 		_ = runUpdate(context.Background())
 	} else {
-		v.ensureTasks().RunLatest("update_outdated_models", runUpdate)
+		v.ensureTasks().RunLatest("reload_local_tts", runUpdate)
 	}
 }
 

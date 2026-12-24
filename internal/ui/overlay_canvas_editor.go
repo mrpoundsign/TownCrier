@@ -593,6 +593,12 @@ type canvasModuleRowRefs struct {
 	hEntry     *ScrollPassEntry
 }
 
+type canvasPendingSave struct {
+	w          int
+	h          int
+	layoutJSON string
+}
+
 type overlayCanvasEditor struct {
 	settings *SettingsView
 	card     *SectionCard
@@ -609,6 +615,7 @@ type overlayCanvasEditor struct {
 	ownBus        bool
 	tasks         *TaskRunner
 	closed        atomic.Bool
+	pendingSave   atomic.Pointer[canvasPendingSave]
 	syncing       bool
 	canvasW       int
 	canvasH       int
@@ -1247,19 +1254,27 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 		hEnt := makeCoordEntry("h", it.rect.H)
 
 		applyCoordsBtn := widget.NewButton("Set", func() {
-			for _, pair := range []struct {
-				fn  func(string)
-				val string
-			}{
-				{xEnt.OnSubmitted, xEnt.Text},
-				{yEnt.OnSubmitted, yEnt.Text},
-				{wEnt.OnSubmitted, wEnt.Text},
-				{hEnt.OnSubmitted, hEnt.Text},
-			} {
-				if pair.fn != nil {
-					pair.fn(pair.val)
-				}
+			if e.syncing {
+				return
 			}
+			parseField := func(raw string, fallback float64) float64 {
+				val, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+				if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+					return fallback
+				}
+				return math.Round(val*10) / 10
+			}
+			cur := e.layoutMap[it.key]
+			// Clamp dimensions first so X/Y clamp against the new W/H atomically in a single commit.
+			cur.W = clampCanvasFloat(parseField(wEnt.Text, cur.W), max(8.0, it.minW), 100)
+			cur.H = clampCanvasFloat(parseField(hEnt.Text, cur.H), max(6.0, it.minH), 100)
+			cur.X = clampCanvasFloat(parseField(xEnt.Text, cur.X), 0, 100-cur.W)
+			cur.Y = clampCanvasFloat(parseField(yEnt.Text, cur.Y), 0, 100-cur.H)
+			e.layoutMap[it.key] = cur
+			e.syncRowInputs(it.key)
+			e.syncStageFromState()
+			e.syncRowLabels()
+			e.commitNow("Updated module geometry.")
 		})
 		applyCoordsBtn.Importance = widget.LowImportance
 
@@ -1402,7 +1417,10 @@ func (e *overlayCanvasEditor) Close() {
 	}
 	e.closed.Store(true)
 	if e.tasks != nil {
-		e.tasks.Close()
+		e.tasks.CloseWithTimeout(time.Second)
+	}
+	if snap := e.pendingSave.Swap(nil); snap != nil && e.settings != nil && e.settings.session != nil {
+		e.persistSnapshot(snap.w, snap.h, snap.layoutJSON, "", false)
 	}
 	if e.ownBus && e.bus != nil {
 		e.bus.Close()
@@ -1421,17 +1439,20 @@ func (e *overlayCanvasEditor) scheduleSave(statusMsg string) {
 	w := e.canvasW
 	h := e.canvasH
 	layoutJSON := ws.MarshalUnifiedLayout(e.layoutMap)
+	e.pendingSave.Store(&canvasPendingSave{w: w, h: h, layoutJSON: layoutJSON})
 
 	e.tasks.RunDebounced("save", 150*time.Millisecond, func(ctx context.Context) UIEvent {
 		if e.closed.Load() || ctx.Err() != nil {
 			return nil
 		}
+		e.pendingSave.Store(nil)
 		e.persistSnapshot(w, h, layoutJSON, statusMsg, true)
 		return nil
 	})
 }
 
 func (e *overlayCanvasEditor) commitNow(statusMsg string) {
+	e.pendingSave.Store(nil)
 	if e.tasks != nil {
 		e.tasks.CancelKey("save")
 	}

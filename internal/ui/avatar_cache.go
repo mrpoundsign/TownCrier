@@ -594,10 +594,16 @@ func (c *AvatarCache) fetchAndStore(stem, directURL string, resolveURL func(cont
 		return
 	}
 	if c.cacheDir != "" {
-		if writeErr := os.WriteFile(filepath.Join(c.cacheDir, stem+".png"), pngBytes, 0o644); writeErr == nil {
-			c.mu.Lock()
-			delete(c.diskMissed, stem)
-			c.mu.Unlock()
+		finalPath := filepath.Join(c.cacheDir, stem+".png")
+		tmpPath := finalPath + ".tmp"
+		if writeErr := os.WriteFile(tmpPath, pngBytes, 0o644); writeErr == nil {
+			if renameErr := os.Rename(tmpPath, finalPath); renameErr == nil {
+				c.mu.Lock()
+				delete(c.diskMissed, stem)
+				c.mu.Unlock()
+			} else {
+				_ = os.Remove(tmpPath)
+			}
 		}
 	}
 	res = fyne.NewStaticResource("avatar-"+stem+".png", pngBytes)

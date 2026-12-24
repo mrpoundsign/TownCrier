@@ -641,6 +641,9 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 	v.rulesSmartGenderCheck = smartGenderCheck
 
 	hashVoicesCheck := widget.NewCheck("Assign Unique Voices to Chatters Automatically (Collision-Aware Hash — Never Pollutes Viewers List)", func(b bool) {
+		if v.initializing {
+			return
+		}
 		if b {
 			smartGenderCheck.Enable()
 			permittedVoicesBtn.Enable()
@@ -1102,6 +1105,9 @@ func (v *SettingsView) showRecordHotkeyDialog(initial HotkeySpec, onSave func(ho
 		fyne.TextStyle{Bold: true},
 	)
 
+	if v.window == nil || v.window.Canvas() == nil {
+		return
+	}
 	prevTypedKey := v.window.Canvas().OnTypedKey()
 	restoreHook := func() {
 		v.window.Canvas().SetOnTypedKey(prevTypedKey)
@@ -1166,6 +1172,9 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 	botVersionLabel := widget.NewLabel(botListVersionText())
 
 	autoUpdateBotsCheck := widget.NewCheck("Auto-update bot list from GitHub", func(b bool) {
+		if v.initializing {
+			return
+		}
 		v.updateConfig(func(c *config.Config) {
 			c.Bots.AutoUpdate = b
 		})

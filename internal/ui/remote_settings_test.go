@@ -122,7 +122,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 		Name: "towncrier-gpu",
 		URL:  "http://192.168.86.125:8770",
 	})
-	sv.remoteReloadWG.Wait()
+	sv.ensureTasks().Wait()
 	if got := sv.remoteTokenEntry.Text; got != "home-server-secret" {
 		t.Fatalf("expected token preserved on same-host re-selection, got %q", got)
 	}
@@ -135,7 +135,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 		Name: "other-worker",
 		URL:  "http://192.168.86.188:8770",
 	})
-	sv.remoteReloadWG.Wait()
+	sv.ensureTasks().Wait()
 	if sv.remoteTokenEntry.Text != "" {
 		t.Fatalf("expected remoteTokenEntry cleared on host change, got %q", sv.remoteTokenEntry.Text)
 	}
@@ -517,7 +517,7 @@ func TestApplyRemoteConfigReloadsTTSEngineOnTokenChange(t *testing.T) {
 
 	sv.remoteTokenEntry.Text = "secret-2"
 	sv.applyRemoteConfig()
-	sv.remoteReloadWG.Wait()
+	sv.ensureTasks().Wait()
 
 	newCli := sess.RemoteClient()
 	if newCli == nil || newCli == oldCli {

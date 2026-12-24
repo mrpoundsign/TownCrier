@@ -275,7 +275,11 @@ func (v *BotTabView) syncStreamerBotFieldsFromConfig(b config.BotAutomationConfi
 		v.sbServerHostEntry.SetText(sb.ServerHost)
 	}
 	if v.sbServerPortEntry != nil {
-		v.sbServerPortEntry.SetText(strconv.Itoa(sb.ServerPort))
+		p := sb.ServerPort
+		if p <= 0 {
+			p = config.DefaultStreamerBotPort
+		}
+		v.sbServerPortEntry.SetText(strconv.Itoa(p))
 	}
 	if v.sbServerPasswordEntry != nil && v.session != nil {
 		v.sbServerPasswordEntry.SetText(v.session.StreamerBotServerPassword())
@@ -294,7 +298,11 @@ func (v *BotTabView) syncStreamerBotFieldsFromConfig(b config.BotAutomationConfi
 		v.sbBridgeHostEntry.SetText(sb.BridgeHost)
 	}
 	if v.sbBridgePortEntry != nil {
-		v.sbBridgePortEntry.SetText(strconv.Itoa(sb.BridgePort))
+		p := sb.BridgePort
+		if p <= 0 {
+			p = config.DefaultStreamerBotPort
+		}
+		v.sbBridgePortEntry.SetText(strconv.Itoa(p))
 	}
 	if v.sbBridgeEndpointEntry != nil {
 		v.sbBridgeEndpointEntry.SetText(sb.BridgeEndpoint)

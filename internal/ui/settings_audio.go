@@ -141,14 +141,19 @@ func (v *SettingsView) buildAudioInputOutputCards() *SectionCard {
 
 		if v.player != nil {
 			player := v.player
-			v.ensureTasks().RunLatest("switch_audio_device", func(context.Context) UIEvent {
-				err := player.SwitchDevice(devHex)
-				if err != nil {
-					v.setStatus(fmt.Sprintf("Failed to switch audio device: %v", err))
-				} else {
-					v.setStatus("Active audio device: " + selected)
+			selName := selected
+			v.ensureTasks().RunLatest("switch_audio_device", func(ctx context.Context) UIEvent {
+				if ctx.Err() != nil {
+					return nil
 				}
-				return nil
+				err := player.SwitchDevice(devHex)
+				if ctx.Err() != nil {
+					return nil
+				}
+				if err != nil {
+					return settingsStatusEvent{target: v, msg: fmt.Sprintf("Failed to switch audio device: %v", err)}
+				}
+				return settingsStatusEvent{target: v, msg: "Active audio device: " + selName}
 			})
 		}
 	})
@@ -164,7 +169,10 @@ func (v *SettingsView) buildAudioInputOutputCards() *SectionCard {
 	testOutputBtn := widget.NewButtonWithIcon("Test Output", theme.MediaPlayIcon(), func() {
 		sess := v.session
 		player := v.player
-		v.ensureTasks().Run(func(context.Context) UIEvent {
+		v.ensureTasks().RunLatest("audio_test_chime", func(ctx context.Context) UIEvent {
+			if ctx.Err() != nil {
+				return nil
+			}
 			var err error
 			if sess != nil {
 				err = sess.PlayAlertSound(true)
@@ -178,11 +186,9 @@ func (v *SettingsView) buildAudioInputOutputCards() *SectionCard {
 				}
 			}
 			if err != nil {
-				v.setStatus("Warning: Audio output test failed: " + err.Error())
-			} else {
-				v.setStatus("Played test chime on active audio output.")
+				return settingsStatusEvent{target: v, msg: "Warning: Audio output test failed: " + err.Error()}
 			}
-			return nil
+			return settingsStatusEvent{target: v, msg: "Played test chime on active audio output."}
 		})
 	})
 

@@ -388,11 +388,16 @@ type emoteInlineWidget struct {
 	onScreen bool
 	renderer *emoteInlineRenderer
 	onHover  func(obj fyne.CanvasObject, tip string, hovered bool)
+	onLoaded func()
 }
 
 var _ desktop.Hoverable = (*emoteInlineWidget)(nil)
 
 func newScaledEmoteInlineWidget(cache *EmoteCache, bus *UIBus, name, imageURL string, scale float32, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *emoteInlineWidget {
+	return newScaledEmoteInlineWidgetWithLoaded(cache, bus, name, imageURL, scale, onHover, nil)
+}
+
+func newScaledEmoteInlineWidgetWithLoaded(cache *EmoteCache, bus *UIBus, name, imageURL string, scale float32, onHover func(obj fyne.CanvasObject, tip string, hovered bool), onLoaded func()) *emoteInlineWidget {
 	if cache == nil {
 		cache = DefaultEmoteCache()
 	}
@@ -406,6 +411,7 @@ func newScaledEmoteInlineWidget(cache *EmoteCache, bus *UIBus, name, imageURL st
 		imageURL: imageURL,
 		scale:    scale,
 		onHover:  onHover,
+		onLoaded: onLoaded,
 	}
 	w.ExtendBaseWidget(w)
 	if imageURL != "" {
@@ -416,6 +422,9 @@ func newScaledEmoteInlineWidget(cache *EmoteCache, bus *UIBus, name, imageURL st
 			w.asset = loaded
 			w.frameIdx = 0
 			w.Refresh()
+			if w.onLoaded != nil {
+				w.onLoaded()
+			}
 			if w.onScreen && loaded.IsAnimated() && w.cache != nil && w.cache.animator != nil {
 				w.cache.animator.SetVisible(w, loaded, true, w.frameIdx, w.bus)
 			}
@@ -886,7 +895,12 @@ func (c *emoteMessageCell) buildFlowObjects(tokens []inlineToken, maxW, s float3
 	objs := make([]fyne.CanvasObject, 0, len(tokens))
 	for _, tok := range tokens {
 		if tok.isEmote {
-			ew := newScaledEmoteInlineWidget(c.cache, c.bus, tok.name, tok.imageURL, s, c.onHover)
+			ew := newScaledEmoteInlineWidgetWithLoaded(c.cache, c.bus, tok.name, tok.imageURL, s, c.onHover, func() {
+				if c.flowBox != nil && c.flowBox.Visible() {
+					c.flowBox.Refresh()
+					c.rootBox.Refresh()
+				}
+			})
 			if tok.bits > 0 {
 				bitsLbl := canvas.NewText(strconv.Itoa(tok.bits), parseEmoteHexColor(tok.colorHex, colorSkyBlue))
 				bitsLbl.TextSize = bitsSz

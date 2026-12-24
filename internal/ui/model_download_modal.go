@@ -171,8 +171,8 @@ func (m *ModelDownloadModal) UpdateProgress(current, total int64) {
 
 	nowNano := time.Now().UnixNano()
 	lastNano := m.lastUpdateNano.Load()
-	// Throttle UI refreshes to ~30Hz (33ms) unless completed
-	if current < total && nowNano-lastNano < int64(33*time.Millisecond) {
+	// Throttle UI refreshes to ~30Hz (33ms) unless completed (including unknown-length streams where total <= 0)
+	if (total <= 0 || current < total) && nowNano-lastNano < int64(33*time.Millisecond) {
 		return
 	}
 	m.lastUpdateNano.Store(nowNano)

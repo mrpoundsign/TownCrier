@@ -288,12 +288,18 @@ type chatTTSStyleEditor struct {
 	ttsCardRadiusSld     *widget.Slider
 	ttsCardRadiusLbl     *widget.Label
 
-	bus      *UIBus
-	ownBus   bool
-	tasks    *TaskRunner
-	closed   atomic.Bool
-	syncing  bool
-	syncSave bool
+	bus         *UIBus
+	ownBus      bool
+	tasks       *TaskRunner
+	closed      atomic.Bool
+	pendingSave atomic.Pointer[stylePendingSave]
+	syncing     bool
+	syncSave    bool
+}
+
+type stylePendingSave struct {
+	customCSS string
+	styleJSON string
 }
 
 var (
@@ -877,7 +883,10 @@ func (e *chatTTSStyleEditor) Close() {
 	}
 	e.closed.Store(true)
 	if e.tasks != nil {
-		e.tasks.Close()
+		e.tasks.CloseWithTimeout(time.Second)
+	}
+	if snap := e.pendingSave.Swap(nil); snap != nil && e.settings != nil && e.settings.session != nil {
+		e.persist(snap.customCSS, snap.styleJSON, "", false)
 	}
 	if e.ownBus && e.bus != nil {
 		e.bus.Close()
@@ -898,13 +907,16 @@ func (e *chatTTSStyleEditor) scheduleSave(statusMsg string) {
 	styleJSON := st.MarshalJSONString()
 
 	if e.syncSave {
+		e.pendingSave.Store(nil)
 		e.persist(customCSS, styleJSON, statusMsg, false)
 		return
 	}
+	e.pendingSave.Store(&stylePendingSave{customCSS: customCSS, styleJSON: styleJSON})
 	e.tasks.RunDebounced("save", 150*time.Millisecond, func(ctx context.Context) UIEvent {
 		if e.closed.Load() || ctx.Err() != nil {
 			return nil
 		}
+		e.pendingSave.Store(nil)
 		e.persist(customCSS, styleJSON, statusMsg, true)
 		return nil
 	})
@@ -1007,12 +1019,13 @@ type subtitlesStyleEditor struct {
 	soloMaxLinesRow  fyne.CanvasObject
 	edgeFadeCheck    *widget.Check
 
-	bus      *UIBus
-	ownBus   bool
-	tasks    *TaskRunner
-	closed   atomic.Bool
-	syncing  bool
-	syncSave bool
+	bus         *UIBus
+	ownBus      bool
+	tasks       *TaskRunner
+	closed      atomic.Bool
+	pendingSave atomic.Pointer[stylePendingSave]
+	syncing     bool
+	syncSave    bool
 }
 
 var (
@@ -1476,7 +1489,10 @@ func (e *subtitlesStyleEditor) Close() {
 	}
 	e.closed.Store(true)
 	if e.tasks != nil {
-		e.tasks.Close()
+		e.tasks.CloseWithTimeout(time.Second)
+	}
+	if snap := e.pendingSave.Swap(nil); snap != nil && e.settings != nil && e.settings.session != nil {
+		e.persist(snap.customCSS, snap.styleJSON, "", false)
 	}
 	if e.ownBus && e.bus != nil {
 		e.bus.Close()
@@ -1503,13 +1519,16 @@ func (e *subtitlesStyleEditor) scheduleSave(statusMsg string) {
 	styleJSON := st.MarshalJSONString()
 
 	if e.syncSave {
+		e.pendingSave.Store(nil)
 		e.persist(customCSS, styleJSON, statusMsg, false)
 		return
 	}
+	e.pendingSave.Store(&stylePendingSave{customCSS: customCSS, styleJSON: styleJSON})
 	e.tasks.RunDebounced("save", 150*time.Millisecond, func(ctx context.Context) UIEvent {
 		if e.closed.Load() || ctx.Err() != nil {
 			return nil
 		}
+		e.pendingSave.Store(nil)
 		e.persist(customCSS, styleJSON, statusMsg, true)
 		return nil
 	})
@@ -1802,11 +1821,20 @@ func (e *pluginOverlayStyleEditor) BuildWidgetContent(w ws.PluginOverlayWidget) 
 		})
 		localSyncing = false
 		resetBtn := widget.NewButtonWithIcon("Reset to Default", theme.ViewRefreshIcon(), func() {
+			if e.tasks != nil {
+				e.tasks.CancelKey(w.Key)
+			}
 			def := config.PluginOverlayStyle{
 				Values:          pluginSchemaDefaults(w),
 				CustomCSS:       "",
 				UseHostTheme:    false,
 				HideCardBorders: false,
+			}
+			for i := range e.widgets {
+				if e.widgets[i].Key == w.Key {
+					e.widgets[i].Style = clonePluginOverlayStyle(def)
+					break
+				}
 			}
 			localSyncing = true
 			populate(def)
@@ -2128,7 +2156,7 @@ func (e *pluginOverlayStyleEditor) Close() {
 	}
 	e.closed.Store(true)
 	if e.tasks != nil {
-		e.tasks.Close()
+		e.tasks.CloseWithTimeout(time.Second)
 	}
 	if e.ownBus && e.bus != nil {
 		e.bus.Close()

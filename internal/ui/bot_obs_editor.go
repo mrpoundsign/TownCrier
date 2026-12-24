@@ -620,11 +620,12 @@ func (e *obsSubActionEditor) triggerSceneItemsRefresh(scene string, forceRefresh
 	if e.obsClient == nil || !e.obsClient.IsConnected() {
 		return
 	}
+	reqScene := scene
 	e.tasks.RunLatest("scene_items", func(parentCtx context.Context) UIEvent {
 		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 		defer cancel()
 
-		items, err := e.obsClient.ListSceneItems(ctx, scene, forceRefresh)
+		items, err := e.obsClient.ListSceneItems(ctx, reqScene, forceRefresh)
 		if err != nil || parentCtx.Err() != nil {
 			return nil
 		}
@@ -640,7 +641,7 @@ func (e *obsSubActionEditor) triggerSceneItemsRefresh(scene string, forceRefresh
 		}
 		sortStringsNaturalFold(opts)
 		return uiPostEvent{fn: func() {
-			if e.closed.Load() {
+			if e.closed.Load() || e.normalizeSceneText() != reqScene {
 				return
 			}
 			e.sceneItems = items
@@ -672,11 +673,12 @@ func (e *obsSubActionEditor) triggerFilterRefreshForTarget(target string) {
 		return
 	}
 
+	reqTarget := target
 	e.tasks.RunLatest("filters", func(parentCtx context.Context) UIEvent {
 		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 		defer cancel()
 
-		filters, err := e.obsClient.ListSourceFilters(ctx, target)
+		filters, err := e.obsClient.ListSourceFilters(ctx, reqTarget)
 		if err != nil || parentCtx.Err() != nil {
 			return nil
 		}
@@ -687,7 +689,7 @@ func (e *obsSubActionEditor) triggerFilterRefreshForTarget(target string) {
 		}
 		sortStringsNaturalFold(opts)
 		return uiPostEvent{fn: func() {
-			if e.closed.Load() {
+			if e.closed.Load() || e.resolveFilterTarget() != reqTarget {
 				return
 			}
 			e.filters = filters

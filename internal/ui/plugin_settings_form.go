@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -37,6 +39,10 @@ type pluginSettingsForm struct {
 	schema     []*pluginv1.SettingField
 	onStatus   func(string)
 
+	bus      *UIBus
+	ownBus   bool
+	tasks    *TaskRunner
+	closed   atomic.Bool
 	hostBox  *fyne.Container
 	bindings map[string]*pluginFormBinding
 }
@@ -48,14 +54,47 @@ func newPluginSettingsForm(
 	schema []*pluginv1.SettingField,
 	onStatus func(string),
 ) *pluginSettingsForm {
+	return newPluginSettingsFormWithBus(win, mgr, pluginUUID, schema, onStatus, nil)
+}
+
+func newPluginSettingsFormWithBus(
+	win fyne.Window,
+	mgr *pluginhost.Manager,
+	pluginUUID string,
+	schema []*pluginv1.SettingField,
+	onStatus func(string),
+	bus *UIBus,
+) *pluginSettingsForm {
+	ownBus := false
+	if bus == nil {
+		bus = NewUIBus()
+		ownBus = true
+	}
 	return &pluginSettingsForm{
 		win:        win,
 		mgr:        mgr,
 		pluginUUID: pluginUUID,
 		schema:     schema,
 		onStatus:   onStatus,
+		bus:        bus,
+		ownBus:     ownBus,
+		tasks:      NewTaskRunner(context.Background(), bus),
 		hostBox:    container.NewVBox(),
 		bindings:   make(map[string]*pluginFormBinding),
+	}
+}
+
+func (f *pluginSettingsForm) Close() {
+	if f == nil {
+		return
+	}
+	f.closed.Store(true)
+	if f.tasks != nil {
+		f.tasks.Close()
+	}
+	if f.ownBus && f.bus != nil {
+		f.bus.Close()
+		f.ownBus = false
 	}
 }
 
@@ -370,15 +409,21 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 		btnText, disabled := buttonParts(curVal, label)
 		var btn *widget.Button
 		btn = widget.NewButton(btnText, func() {
+			if f.closed.Load() || f.mgr == nil {
+				return
+			}
+			origText := btn.Text
 			btn.Disable()
-			f.reportStatus("Running " + btn.Text + "...")
+			f.reportStatus("Running " + origText + "...")
 			snapshot := f.collectAsProto()
-			bus := NewUIBus()
-			tasks := NewTaskRunner(context.Background(), bus)
-			tasks.Run(func(ctx context.Context) UIEvent {
+			f.tasks.RunLatest("config_action:"+key, func(parentCtx context.Context) UIEvent {
+				ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+				defer cancel()
 				err := f.mgr.InvokeConfigAction(ctx, f.pluginUUID, key, snapshot)
 				return uiPostEvent{fn: func() {
-					defer bus.Close()
+					if f.closed.Load() {
+						return
+					}
 					btn.Enable()
 					f.RefreshFromHost()
 					if err != nil {
@@ -388,7 +433,7 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 						}
 						return
 					}
-					f.reportStatus(btn.Text + " completed")
+					f.reportStatus(origText + " completed")
 				}}
 			})
 		})

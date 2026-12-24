@@ -120,16 +120,28 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 			if v.session == nil || v.session.EventLogger() == nil {
 				return
 			}
-			deleted, err := v.session.EventLogger().PruneNow(context.Background())
-			if err != nil {
-				v.setStatus("Log prune error: " + err.Error())
-				return
-			}
-			if v.subTabs != nil {
-				v.refreshQueryUI()
-			}
-			v.refreshMaintenanceWidgets(true)
-			v.setStatus(fmt.Sprintf("Pruned %d expired log entries.", deleted))
+			logger := v.session.EventLogger()
+			v.pruneBtn.Disable()
+			v.tasks.RunLatest("logs.prune", func(ctx context.Context) UIEvent {
+				deleted, err := logger.PruneNow(ctx)
+				return uiPostEvent{fn: func() {
+					if v.closed {
+						return
+					}
+					if v.pruneBtn != nil && (v.enableLogCheck == nil || v.enableLogCheck.Checked) {
+						v.pruneBtn.Enable()
+					}
+					if err != nil {
+						v.setStatus("Log prune error: " + err.Error())
+						return
+					}
+					if v.subTabs != nil {
+						v.refreshQueryUI()
+					}
+					v.refreshMaintenanceWidgets(true)
+					v.setStatus(fmt.Sprintf("Pruned %d expired log entries.", deleted))
+				}}
+			})
 		})
 	})
 	v.pruneBtn.Importance = widget.MediumImportance
@@ -138,6 +150,38 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		v.triggerHistoricalSTTCoalesce()
 	})
 	v.coalesceSTTBtn.Importance = widget.MediumImportance
+
+	v.ensureChatDisplayControls(cfg)
+
+	if !cfg.Logging.Enabled {
+		v.logSTTCheck.Disable()
+		v.logSTTWhenOfflineCheck.Disable()
+		v.chatRetSel.Disable()
+		v.eventRetSel.Disable()
+		v.pruneBtn.Disable()
+		v.coalesceSTTBtn.Disable()
+	}
+
+	retentionGroup := NewSubgroupBox(container.NewVBox(
+		v.enableLogCheck,
+		v.logSTTCheck,
+		v.logSTTWhenOfflineCheck,
+		NewFormRow(210, "Chat Message TTL:", wrapSelectMinWidth(v.chatRetSel, chatRetOptions...)),
+		NewFormRow(210, "Alert & Paid Event TTL:", wrapSelectMinWidth(v.eventRetSel, eventRetOptions...)),
+	))
+
+	body := container.NewVBox(
+		NewSubsectionHeader("Retention Policy"),
+		retentionGroup,
+	)
+	return NewSectionCard("Log Retention Policy", "Configure automatic log expiration windows for chat and stream events", body)
+}
+
+func (v *LogsView) ensureChatDisplayControls(cfg *config.Config) {
+	if v.chatScaleSel != nil && v.animateEmotesCheck != nil && v.chatScrollDirSel != nil &&
+		v.summaryPosSel != nil && v.showChatInputCheck != nil && v.groupMessagesCheck != nil {
+		return
+	}
 
 	defaultScalePct := NormalizeChatScale(cfg.Logging.ChatScale)
 	v.chatScaleCustomEntry = widget.NewEntry()
@@ -235,14 +279,8 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 	}
 
 	if !cfg.Logging.Enabled {
-		v.logSTTCheck.Disable()
-		v.logSTTWhenOfflineCheck.Disable()
-		v.chatRetSel.Disable()
-		v.eventRetSel.Disable()
 		v.chatScaleSel.Disable()
 		v.chatScaleCustomEntry.Disable()
-		v.pruneBtn.Disable()
-		v.coalesceSTTBtn.Disable()
 	}
 
 	v.animateEmotesCheck = widget.NewCheck("Animate Emotes in Logs & Activity Feed", func(checked bool) {
@@ -353,27 +391,15 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		})
 	})
 	v.groupMessagesCheck.SetChecked(cfg.Logging.GroupConsecutiveMessages)
-
-	retentionGroup := NewSubgroupBox(container.NewVBox(
-		v.enableLogCheck,
-		v.logSTTCheck,
-		v.logSTTWhenOfflineCheck,
-		NewFormRow(210, "Chat Message TTL:", wrapSelectMinWidth(v.chatRetSel, chatRetOptions...)),
-		NewFormRow(210, "Alert & Paid Event TTL:", wrapSelectMinWidth(v.eventRetSel, eventRetOptions...)),
-	))
-
-	body := container.NewVBox(
-		NewSubsectionHeader("Retention Policy"),
-		retentionGroup,
-	)
-	return NewSectionCard("Log Retention Policy", "Configure automatic log expiration windows for chat and stream events", body)
 }
 
 // BuildChatDisplayCard constructs the Chat Feed Display card (scale, scroll direction, summary position & animated emotes) for General -> Display & Appearance.
 func (v *LogsView) BuildChatDisplayCard() *SectionCard {
-	if v.chatScaleSel == nil || v.animateEmotesCheck == nil || v.chatScrollDirSel == nil || v.summaryPosSel == nil || v.showChatInputCheck == nil || v.groupMessagesCheck == nil {
-		_ = v.BuildRetentionCard()
+	cfg := config.DefaultConfig()
+	if v.session != nil {
+		cfg = v.session.Config()
 	}
+	v.ensureChatDisplayControls(cfg)
 	displayGroup := NewSubgroupBox(container.NewVBox(
 		NewFormRow(210, "Default Chat Panel Scale:", container.NewHBox(wrapSelectMinWidth(v.chatScaleSel, ChatScaleOptions()...), v.chatScaleCustomBox)),
 		NewFormRow(210, "Default Chat Scroll Direction:", wrapSelectMinWidth(v.chatScrollDirSel, logScrollDirOptions...)),

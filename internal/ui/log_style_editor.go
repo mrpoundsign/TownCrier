@@ -334,6 +334,9 @@ func (e *logStyleEditor) Close() {
 }
 
 func (e *logStyleEditor) persistSyncMode(synced bool, styleJSON, statusMsg string) {
+	if e.view != nil && e.view.tasks != nil {
+		e.view.tasks.CancelKey("logs.style_save")
+	}
 	if e.view != nil && e.view.session != nil {
 		_ = e.view.session.UpdateConfig(func(c *config.Config) {
 			c.Logging.SetUseChatOverlayStyle(synced)

@@ -142,6 +142,7 @@ func (vl *VirtualList) ScrollToTop() {
 }
 
 // ScrollToBottom scrolls to the bottom of the list and updates visible items.
+// Loops up to 3 passes so dynamically expanding bottom rows settle flush with the viewport bottom.
 func (vl *VirtualList) ScrollToBottom() {
 	if vl == nil || vl.scroller == nil {
 		return
@@ -150,18 +151,30 @@ func (vl *VirtualList) ScrollToBottom() {
 	w := vl.effectiveWidth()
 	vl.ensureMetrics(w)
 	realVPH := vl.scroller.Size().Height
-	if realVPH <= 0 {
-		vpH := vl.effectiveViewportHeight()
-		vl.scroller.Offset = fyne.NewPos(0, max(vl.totalHeight-vpH, 0))
+	vpH := realVPH
+	if vpH <= 0 {
+		vpH = vl.effectiveViewportHeight()
+	}
+
+	for range 3 {
+		prevH := vl.totalHeight
+		targetY := max(vl.totalHeight-vpH, 0)
+		if realVPH > 0 {
+			targetH := max(vl.totalHeight, realVPH)
+			if vl.content.Size().Height != targetH || vl.content.Size().Width != w {
+				prevSync := vl.syncing
+				vl.syncing = true
+				vl.content.Resize(fyne.NewSize(w, targetH))
+				vl.syncing = prevSync
+			}
+		}
+		vl.scroller.Offset = fyne.NewPos(0, targetY)
 		vl.syncVisible(false)
-		return
+		if math.Abs(float64(vl.totalHeight-prevH)) <= 0.5 && math.Abs(float64(vl.scroller.Offset.Y-max(vl.totalHeight-vpH, 0))) <= 0.5 {
+			break
+		}
 	}
-	targetH := max(vl.totalHeight, realVPH)
-	if vl.content.Size().Height != targetH || vl.content.Size().Width != w {
-		vl.content.Resize(fyne.NewSize(w, targetH))
-	}
-	vl.scroller.ScrollToBottom()
-	vl.syncVisible(false)
+	vl.scroller.Refresh()
 }
 
 // ScrollToIndex scrolls the list so item id is within the viewport.
@@ -169,6 +182,7 @@ func (vl *VirtualList) ScrollToIndex(id int) {
 	if vl == nil || vl.scroller == nil {
 		return
 	}
+	wasRecycled := vl.recycled
 	vl.recycled = false
 	vl.ensureMetrics(vl.effectiveWidth())
 	if id < 0 || id >= len(vl.yTops) {
@@ -190,6 +204,9 @@ func (vl *VirtualList) ScrollToIndex(id int) {
 		vl.SetScrollOffset(fyne.NewPos(0, max(top-pad, 0)))
 	case bottom > curY+vpH:
 		vl.SetScrollOffset(fyne.NewPos(0, max(bottom-vpH+pad, 0)))
+	case wasRecycled:
+		vl.syncVisible(false)
+		vl.scroller.Refresh()
 	}
 }
 
@@ -291,7 +308,9 @@ func (vl *VirtualList) RefreshItem(id int) {
 		actualH := item.MinSize().Height
 		if actualH > 0 && math.Abs(float64(actualH-vl.heights[id])) > 0.5 {
 			vl.adjustItemHeight(id, actualH, w)
-			vl.scroller.Refresh()
+			if vl.scroller != nil {
+				vl.scroller.Refresh()
+			}
 		}
 	}
 }
@@ -356,20 +375,29 @@ func (vl *VirtualList) effectiveViewportHeight() float32 {
 }
 
 func (vl *VirtualList) handleScrolled(pos fyne.Position) {
+	vl.recycled = false
 	vl.syncVisible(false)
 	if vl.OnScrolled != nil {
 		vl.OnScrolled(pos)
 	}
 }
 
+func (vl *VirtualList) minWidth() float32 {
+	if vl != nil && vl.MinWidth > 0 {
+		return vl.MinWidth
+	}
+	return defaultPanelMinWidth
+}
+
 func (vl *VirtualList) effectiveWidth() float32 {
+	minW := vl.minWidth()
 	if vl.scroller != nil && vl.scroller.Size().Width > 0 {
-		return vl.scroller.Size().Width
+		return max(vl.scroller.Size().Width, minW)
 	}
 	if vl.Size().Width > 0 {
-		return vl.Size().Width
+		return max(vl.Size().Width, minW)
 	}
-	return defaultVirtualListFallbackWidth
+	return max(defaultVirtualListFallbackWidth, minW)
 }
 
 func (vl *VirtualList) itemCount() int {
@@ -463,10 +491,19 @@ func (vl *VirtualList) adjustItemHeight(id int, actualH, width float32) {
 			m.item.Move(fyne.NewPos(0, vl.yTops[m.id]))
 		}
 	}
-	vpH := vl.scroller.Size().Height
+	var vpH float32
+	if vl.scroller != nil {
+		vpH = vl.scroller.Size().Height
+	}
 	targetH := max(vl.totalHeight, vpH)
-	if vl.content.Size().Height != targetH {
+	if vl.content != nil && vl.content.Size().Height != targetH {
+		prevSync := vl.syncing
+		vl.syncing = true
 		vl.content.Resize(fyne.NewSize(width, targetH))
+		vl.syncing = prevSync
+	}
+	if delta < 0 {
+		vl.syncVisible(false)
 	}
 }
 
@@ -510,21 +547,23 @@ func (vl *VirtualList) syncVisible(forceUpdate bool) {
 
 	// Clamp scroll offset if content shrank below current offset.
 	realVPH := vl.scroller.Size().Height
-	if realVPH > 0 {
+	vpH := realVPH
+	if vpH <= 0 {
+		vpH = vl.effectiveViewportHeight()
+	}
+	switch {
+	case realVPH > 0:
 		maxOff := max(vl.totalHeight-realVPH, 0)
 		if vl.scroller.Offset.Y > maxOff {
 			vl.scroller.Offset.Y = maxOff
 		}
+	case vl.totalHeight <= 0:
+		vl.scroller.Offset.Y = 0
+	case vl.scroller.Offset.Y >= vl.totalHeight:
+		vl.scroller.Offset.Y = max(vl.totalHeight-vpH, 0)
 	}
 
 	viewTop := vl.scroller.Offset.Y
-	vpH := realVPH
-	if vpH <= 0 {
-		vpH = vl.FallbackViewportH
-		if vpH <= 0 {
-			vpH = defaultVirtualListFallbackViewportH
-		}
-	}
 	viewBottom := viewTop + vpH
 
 	firstID := count
@@ -638,7 +677,7 @@ func (vl *VirtualList) CreateRenderer() fyne.WidgetRenderer {
 // Resize updates the inner scroller size and re-syncs visible items for the new width/height.
 func (vl *VirtualList) Resize(s fyne.Size) {
 	vl.BaseWidget.Resize(s)
-	if vl.scroller != nil {
+	if vl.scroller != nil && vl.scroller.Size() != s {
 		vl.scroller.Resize(s)
 		vl.syncVisible(false)
 	}
@@ -646,7 +685,11 @@ func (vl *VirtualList) Resize(s fyne.Size) {
 
 // Refresh refreshes metrics and visible items in place.
 func (vl *VirtualList) Refresh() {
-	vl.RefreshData()
+	if vl == nil {
+		return
+	}
+	vl.recycled = false
+	vl.metricsValid = false
 	vl.BaseWidget.Refresh()
 }
 
@@ -677,6 +720,7 @@ func (r *virtualListRenderer) Objects() []fyne.CanvasObject {
 }
 
 func (r *virtualListRenderer) Refresh() {
+	r.list.recycled = false
 	r.list.syncVisible(true)
 	r.list.scroller.Refresh()
 }

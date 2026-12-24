@@ -389,6 +389,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 		} else {
 			e.rhsHintLbl.SetText("Loading OBS scenes...")
 		}
+		reqLHS := lhs
 		e.tasks.RunLatest("obs_scenes", func(parentCtx context.Context) UIEvent {
 			reqCtx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 			defer cancel()
@@ -397,7 +398,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 				return nil
 			}
 			return uiPostEvent{fn: func() {
-				if e.closed.Load() {
+				if e.closed.Load() || strings.TrimSpace(e.lhsEntry.Text) != reqLHS {
 					return
 				}
 				e.obsScenes = slices.Clone(scenes)
