@@ -3,7 +3,6 @@ package pluginhost
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -339,17 +338,13 @@ func TestWasmCompilationCachePersistenceFallbackAndPruneE2E(t *testing.T) {
 	}
 	t.Parallel()
 
-	root := repoRootFromPluginHost(t)
 	baseDir := t.TempDir()
 	wasmDir := filepath.Join(baseDir, "wasm", "wasm-greeter")
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
 
 	wasmOut := filepath.Join(wasmDir, "wasm-greeter.wasm")
-	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", wasmOut, "./examples/plugins/wasm-greeter")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build wasm-greeter failed: %s", string(out))
+	wasmBytes := buildWasmFixtureBytes(t, "wasm-greeter", "./examples/plugins/wasm-greeter")
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
 
 	cacheDir := filepath.Join(t.TempDir(), "wasm-cache")
 	staleDir := filepath.Join(cacheDir, "wazero-v0.0.1-legacy-os")

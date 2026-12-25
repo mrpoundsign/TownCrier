@@ -43,7 +43,7 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
 	require.NoError(t, os.MkdirAll(nativeDir, 0o755))
 
-	// Build wasm-greeter and native-echo concurrently to cut compiler wait time in half.
+	// Reuse shared compiled wasm-greeter and native-echo fixtures across tests.
 	wasmOut := filepath.Join(wasmDir, "wasm-greeter.wasm")
 	binName := "native-echo"
 	if runtime.GOOS == "windows" {
@@ -52,27 +52,23 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 	nativeBinOut := filepath.Join(nativeDir, binName)
 
 	var (
-		wasmErr, nativeErr error
-		wasmOutLog, nativeOutLog []byte
-		buildWG sync.WaitGroup
+		wasmBytes    []byte
+		wasmCacheDir string
+		nativeBytes  []byte
+		buildWG      sync.WaitGroup
 	)
 	buildWG.Add(2)
 	go func() {
 		defer buildWG.Done()
-		cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", wasmOut, "./examples/plugins/wasm-greeter")
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
-		wasmOutLog, wasmErr = cmd.CombinedOutput()
+		wasmBytes, wasmCacheDir = prewarmWasmFixture(t, "wasm-greeter", "./examples/plugins/wasm-greeter")
 	}()
 	go func() {
 		defer buildWG.Done()
-		cmd := exec.Command("go", "build", "-o", nativeBinOut, "./examples/plugins/native-echo")
-		cmd.Dir = root
-		nativeOutLog, nativeErr = cmd.CombinedOutput()
+		nativeBytes = buildNativeFixtureBytes(t, "native-echo", "./examples/plugins/native-echo")
 	}()
 	buildWG.Wait()
-	require.NoError(t, wasmErr, "build wasm-greeter failed: %s", string(wasmOutLog))
-	require.NoError(t, nativeErr, "build native-echo failed: %s", string(nativeOutLog))
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
+	require.NoError(t, os.WriteFile(nativeBinOut, nativeBytes, 0o755))
 
 	pjBytes, err := os.ReadFile(filepath.Join(root, "examples", "plugins", "native-echo", "plugin.json"))
 	require.NoError(t, err)
@@ -90,9 +86,10 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 	defer httpSrv.Close()
 
 	mgr := NewManager(Options{
-		BaseDir:  baseDir,
-		KVDBPath: ":memory:",
-		Secrets:  secrets.NewMemoryStore(),
+		BaseDir:      baseDir,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.0.0-test",
 			OnSpeak: func(req SpeakRequest) error {
@@ -430,10 +427,8 @@ func TestEndToEndNativeUIAndOverlayAssetPlugin(t *testing.T) {
 		binName += ".exe"
 	}
 	binOut := filepath.Join(plugDir, binName)
-	buildCmd := exec.Command("go", "build", "-o", binOut, "./examples/plugins/ui-demo")
-	buildCmd.Dir = root
-	out, err := buildCmd.CombinedOutput()
-	require.NoError(t, err, "build ui-demo failed: %s", string(out))
+	nativeBytes := buildNativeFixtureBytes(t, "ui-demo", "./examples/plugins/ui-demo")
+	require.NoError(t, os.WriteFile(binOut, nativeBytes, 0o755))
 
 	pjBytes, err := os.ReadFile(filepath.Join(root, "examples", "plugins", "ui-demo", "plugin.json"))
 	require.NoError(t, err)
@@ -539,17 +534,16 @@ func main() {}
 	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(pluginASrc), 0o644))
 
 	var (
-		errA, errB error
-		logA, logB []byte
-		wg         sync.WaitGroup
+		greeterBytes []byte
+		wasmCacheDir string
+		errB         error
+		logB         []byte
+		wg           sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", greeterWasm, "./examples/plugins/wasm-greeter")
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
-		logA, errA = cmd.CombinedOutput()
+		greeterBytes, wasmCacheDir = prewarmWasmFixture(t, "wasm-greeter", "./examples/plugins/wasm-greeter")
 	}()
 	go func() {
 		defer wg.Done()
@@ -559,14 +553,15 @@ func main() {}
 		logB, errB = cmd.CombinedOutput()
 	}()
 	wg.Wait()
-	require.NoError(t, errA, "build wasm-greeter failed: %s", string(logA))
 	require.NoError(t, errB, "build plugin-a failed: %s", string(logB))
+	require.NoError(t, os.WriteFile(greeterWasm, greeterBytes, 0o600))
 
 	cfg := config.DefaultConfig()
 	mgr := NewManager(Options{
-		BaseDir:  baseDir,
-		KVDBPath: ":memory:",
-		Secrets:  secrets.NewMemoryStore(),
+		BaseDir:      baseDir,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			GetConfig: func() *config.Config { return cfg.Clone() },
 		},

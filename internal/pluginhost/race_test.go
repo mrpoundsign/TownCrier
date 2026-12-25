@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -105,23 +104,19 @@ func TestRestartPlugin_ConcurrentDispatchAndOverlayIsolation(t *testing.T) {
 		t.Skip("skipping Go compiler WASM build in -short mode")
 	}
 
-	root := repoRootFromPluginHost(t)
 	baseDir := t.TempDir()
 	wasmDir := filepath.Join(baseDir, "wasm")
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
 	wasmOut := filepath.Join(wasmDir, "wasm-greeter.wasm")
 
-	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", wasmOut, "./examples/plugins/wasm-greeter")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build wasm-greeter failed: %s", string(out))
+	wasmBytes, wasmCacheDir := prewarmWasmFixture(t, "wasm-greeter", "./examples/plugins/wasm-greeter")
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
 
 	cfg := config.DefaultConfig()
 	mgr := NewManager(Options{
 		BaseDir:      baseDir,
 		KVDBPath:     ":memory:",
-		WasmCacheDir: filepath.Join(t.TempDir(), "wasm-cache"),
+		WasmCacheDir: wasmCacheDir,
 		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.0.0-test",

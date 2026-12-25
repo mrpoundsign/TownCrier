@@ -3,7 +3,6 @@ package pluginhost
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -95,7 +94,6 @@ func TestWasmLLMChatOneShotTimerRetryAndShutdown(t *testing.T) {
 	}
 	t.Parallel()
 
-	root := repoRootFromPluginHost(t)
 	tmp := t.TempDir()
 	baseDir := filepath.Join(tmp, "plugins")
 	kvDBPath := filepath.Join(tmp, "plugins_kv.db")
@@ -105,15 +103,10 @@ func TestWasmLLMChatOneShotTimerRetryAndShutdown(t *testing.T) {
 	require.NoError(t, os.MkdirAll(dupWasmDir, 0o755))
 
 	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
-	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	outLog, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
+	wasmBytes, wasmCacheDir := prewarmWasmFixture(t, "llmplugin", "./internal/pluginhost/testdata/llmplugin")
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
 
 	// Write a second copy with the same UUID to verify rejected duplicate instances do not execute Shutdown.
-	wasmBytes, err := os.ReadFile(wasmOut)
-	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dupWasmDir, "llmplugin.wasm"), wasmBytes, 0o644))
 
 	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
@@ -126,9 +119,10 @@ func TestWasmLLMChatOneShotTimerRetryAndShutdown(t *testing.T) {
 	sec := secrets.NewMemoryStore()
 
 	mgr := NewManager(Options{
-		BaseDir:  baseDir,
-		KVDBPath: kvDBPath,
-		Secrets:  sec,
+		BaseDir:      baseDir,
+		KVDBPath:     kvDBPath,
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      sec,
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.6.0-test",
 			GetConfig: func() *config.Config {
@@ -267,18 +261,14 @@ func TestWasmLLMCallLock_RespectsCallerDeadlineAndCancelsOnClose(t *testing.T) {
 	}
 	t.Parallel()
 
-	root := repoRootFromPluginHost(t)
 	tmp := t.TempDir()
 	baseDir := filepath.Join(tmp, "plugins")
 	wasmDir := filepath.Join(baseDir, "wasm", "llmplugin")
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
 
 	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
-	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	outLog, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
+	wasmBytes, wasmCacheDir := prewarmWasmFixture(t, "llmplugin", "./internal/pluginhost/testdata/llmplugin")
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
 
 	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
 	cfg := config.DefaultConfig()
@@ -286,9 +276,10 @@ func TestWasmLLMCallLock_RespectsCallerDeadlineAndCancelsOnClose(t *testing.T) {
 	var hangOnce sync.Once
 
 	mgr := NewManager(Options{
-		BaseDir:  baseDir,
-		KVDBPath: ":memory:",
-		Secrets:  secrets.NewMemoryStore(),
+		BaseDir:      baseDir,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.6.0-test",
 			GetConfig:  func() *config.Config { return cfg.Clone() },
@@ -358,18 +349,14 @@ func TestWasmCallLock_FreshExecBudgetAfterWaitAndTightDeadlineSkip(t *testing.T)
 	}
 	t.Parallel()
 
-	root := repoRootFromPluginHost(t)
 	tmp := t.TempDir()
 	baseDir := filepath.Join(tmp, "plugins")
 	wasmDir := filepath.Join(baseDir, "wasm", "llmplugin")
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
 
 	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
-	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	outLog, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
+	wasmBytes, wasmCacheDir := prewarmWasmFixture(t, "llmplugin", "./internal/pluginhost/testdata/llmplugin")
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
 
 	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
 	cfg := config.DefaultConfig()
@@ -378,9 +365,10 @@ func TestWasmCallLock_FreshExecBudgetAfterWaitAndTightDeadlineSkip(t *testing.T)
 	var enteredOnce sync.Once
 
 	mgr := NewManager(Options{
-		BaseDir:  baseDir,
-		KVDBPath: ":memory:",
-		Secrets:  secrets.NewMemoryStore(),
+		BaseDir:      baseDir,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.6.0-test",
 			GetConfig:  func() *config.Config { return cfg.Clone() },
@@ -518,18 +506,14 @@ func TestWasmPluginCancelHostCallDoesNotCloseModule(t *testing.T) {
 	}
 	t.Parallel()
 
-	root := repoRootFromPluginHost(t)
 	tmp := t.TempDir()
 	baseDir := filepath.Join(tmp, "plugins")
 	wasmDir := filepath.Join(baseDir, "wasm", "llmplugin")
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
 
 	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
-	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	outLog, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
+	wasmBytes, wasmCacheDir := prewarmWasmFixture(t, "llmplugin", "./internal/pluginhost/testdata/llmplugin")
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
 
 	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
 	cfg := config.DefaultConfig()
@@ -537,9 +521,10 @@ func TestWasmPluginCancelHostCallDoesNotCloseModule(t *testing.T) {
 	var enteredOnce sync.Once
 
 	mgr := NewManager(Options{
-		BaseDir:  baseDir,
-		KVDBPath: ":memory:",
-		Secrets:  secrets.NewMemoryStore(),
+		BaseDir:      baseDir,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.6.0-test",
 			GetConfig:  func() *config.Config { return cfg.Clone() },
@@ -609,18 +594,14 @@ func TestWasmPluginCallerDeadlineDoesNotCloseModule(t *testing.T) {
 	}
 	t.Parallel()
 
-	root := repoRootFromPluginHost(t)
 	tmp := t.TempDir()
 	baseDir := filepath.Join(tmp, "plugins")
 	wasmDir := filepath.Join(baseDir, "wasm", "llmplugin")
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
 
 	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
-	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	outLog, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
+	wasmBytes, wasmCacheDir := prewarmWasmFixture(t, "llmplugin", "./internal/pluginhost/testdata/llmplugin")
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
 
 	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
 	cfg := config.DefaultConfig()
@@ -631,9 +612,10 @@ func TestWasmPluginCallerDeadlineDoesNotCloseModule(t *testing.T) {
 	closeRelease := func() { releaseOnce.Do(func() { close(releaseHost) }) }
 
 	mgr := NewManager(Options{
-		BaseDir:  baseDir,
-		KVDBPath: ":memory:",
-		Secrets:  secrets.NewMemoryStore(),
+		BaseDir:      baseDir,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.6.0-test",
 			GetConfig:  func() *config.Config { return cfg.Clone() },

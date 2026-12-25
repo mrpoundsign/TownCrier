@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -276,16 +275,10 @@ func TestCuratedWASMMigrationAndVerification(t *testing.T) {
 	}
 	t.Parallel()
 
-	root := repoRootFromPluginHost(t)
 	buildDir := t.TempDir()
 	builtWasm := filepath.Join(buildDir, "wsplugin.wasm")
-	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-ldflags=-s -w", "-o", builtWasm, "./internal/pluginhost/testdata/wsplugin")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	outLog, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build wsplugin.wasm failed: %s", string(outLog))
-	wasmBytes, err := os.ReadFile(builtWasm)
-	require.NoError(t, err)
+	wasmBytes, wasmCacheDir := prewarmWasmFixture(t, "wsplugin", "./internal/pluginhost/testdata/wsplugin")
+	require.NoError(t, os.WriteFile(builtWasm, wasmBytes, 0o600))
 
 	const uuid = "com.github.mrpoundsign.towncrier.test.wsplugin"
 	base := t.TempDir()
@@ -296,9 +289,10 @@ func TestCuratedWASMMigrationAndVerification(t *testing.T) {
 	require.NoError(t, store.Save(cfg))
 
 	mgr := NewManager(Options{
-		BaseDir:  base,
-		KVDBPath: ":memory:",
-		Secrets:  secrets.NewMemoryStore(),
+		BaseDir:      base,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			GetConfig: func() *config.Config { c, err := store.Load(); require.NoError(t, err); return c },
 			UpdateConfig: func(fn func(*config.Config)) error {
