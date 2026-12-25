@@ -207,7 +207,10 @@ type Session struct {
 	notifyHandler func(title, body string)
 	promptMu      sync.RWMutex
 	promptHandler func(ctx context.Context, title, prompt, defaultVal string) (string, bool)
-	botDataDir    string
+	botDataDir     string
+	pluginMediaDir string
+	pluginMediaMu  sync.RWMutex
+	pluginMediaMem map[string]pluginMediaEntry
 
 	remoteMu       sync.RWMutex
 	remoteClient   *remote.Client
@@ -492,6 +495,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		pluginWasmCacheDir = filepath.Join(cacheDir, "wasm")
 	}
 	s.botDataDir = botDataDir
+	if pluginBaseDir != "" {
+		s.pluginMediaDir = filepath.Join(pluginBaseDir, "overlay-media")
+	}
 
 	if botStore, bErr := bot.OpenStore(botDBPath); bErr != nil {
 		log.Printf("[Session] Warning: failed to open bot state store (%s): %v", botDBPath, bErr)
@@ -679,6 +685,16 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			OnOverlayBroadcast: func(pluginUUID, eventName, jsonPayload string) {
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
+				}
+			},
+			OnPluginStopped: func(pluginUUID string) {
+				if s.wsServer != nil {
+					s.wsServer.ClearPluginEvents(pluginUUID)
+				}
+			},
+			OnPluginStarted: func(pluginUUID string, instanceID uint64) {
+				if s.wsServer != nil && s.wsServer.IsRunning() {
+					s.wsServer.BroadcastPluginReloaded(pluginUUID, instanceID)
 				}
 			},
 			GetConfig:    s.Config,

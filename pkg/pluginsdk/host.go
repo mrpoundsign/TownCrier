@@ -3,12 +3,14 @@ package pluginsdk
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+	"google.golang.org/protobuf/proto"
 )
 
 type hostTransport interface {
@@ -17,13 +19,148 @@ type hostTransport interface {
 
 // Host exposes TownCrier's versioned Protobuf capabilities to a running plugin.
 type Host struct {
-	tr      hostTransport
-	locMu   sync.RWMutex
-	hostLoc *time.Location
+	tr                hostTransport
+	locMu             sync.RWMutex
+	hostLoc           *time.Location
+	metaMu            sync.RWMutex
+	hostAPIVersion    *pluginv1.ProtocolVersion
+	hostAppVersion    string
+	supportedCaps     map[string]struct{}
+	supportedCapsList []string
+	grantedCaps       map[string]struct{}
+	grantedCapsList   []string
 }
 
 func newHost(tr hostTransport) *Host {
 	return &Host{tr: tr}
+}
+
+func (h *Host) setInitInfo(req *pluginv1.InitRequest) {
+	if h == nil || req == nil {
+		return
+	}
+	var apiVer *pluginv1.ProtocolVersion
+	if req.GetHostApiVersion() != nil {
+		if cloned, ok := proto.Clone(req.GetHostApiVersion()).(*pluginv1.ProtocolVersion); ok {
+			apiVer = cloned
+		}
+	}
+	supList := make([]string, 0, len(req.GetSupportedCapabilities()))
+	supSet := make(map[string]struct{}, len(req.GetSupportedCapabilities()))
+	for _, raw := range req.GetSupportedCapabilities() {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			continue
+		}
+		if _, dup := supSet[c]; !dup {
+			supSet[c] = struct{}{}
+			supList = append(supList, c)
+		}
+	}
+	grantList := make([]string, 0, len(req.GetGrantedCapabilities()))
+	grantSet := make(map[string]struct{}, len(req.GetGrantedCapabilities()))
+	for _, raw := range req.GetGrantedCapabilities() {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			continue
+		}
+		if _, dup := grantSet[c]; !dup {
+			grantSet[c] = struct{}{}
+			grantList = append(grantList, c)
+		}
+	}
+	h.metaMu.Lock()
+	h.hostAPIVersion = apiVer
+	h.hostAppVersion = strings.TrimSpace(req.GetHostAppVersion())
+	h.supportedCaps = supSet
+	h.supportedCapsList = supList
+	h.grantedCaps = grantSet
+	h.grantedCapsList = grantList
+	h.metaMu.Unlock()
+}
+
+// HasCapability reports whether the running TownCrier host advertises capName in supported_capabilities.
+func (h *Host) HasCapability(capName string) bool {
+	if h == nil {
+		return false
+	}
+	c := strings.TrimSpace(capName)
+	if c == "" {
+		return false
+	}
+	h.metaMu.RLock()
+	_, ok := h.supportedCaps[c]
+	h.metaMu.RUnlock()
+	return ok
+}
+
+// HasGrantedCapability reports whether capName is in granted_capabilities for this plugin.
+// On pre-v1.7 hosts that do not populate granted_capabilities, it falls back to supported_capabilities.
+func (h *Host) HasGrantedCapability(capName string) bool {
+	if h == nil {
+		return false
+	}
+	c := strings.TrimSpace(capName)
+	if c == "" {
+		return false
+	}
+	h.metaMu.RLock()
+	if len(h.grantedCaps) > 0 {
+		_, ok := h.grantedCaps[c]
+		h.metaMu.RUnlock()
+		return ok
+	}
+	_, ok := h.supportedCaps[c]
+	h.metaMu.RUnlock()
+	return ok
+}
+
+// SupportedCapabilities returns a copy of the capabilities advertised by the host.
+func (h *Host) SupportedCapabilities() []string {
+	if h == nil {
+		return nil
+	}
+	h.metaMu.RLock()
+	out := slices.Clone(h.supportedCapsList)
+	h.metaMu.RUnlock()
+	return out
+}
+
+// GrantedCapabilities returns a copy of the capabilities granted to this plugin.
+func (h *Host) GrantedCapabilities() []string {
+	if h == nil {
+		return nil
+	}
+	h.metaMu.RLock()
+	out := slices.Clone(h.grantedCapsList)
+	h.metaMu.RUnlock()
+	return out
+}
+
+// HostAppVersion returns the TownCrier application version reported at Init.
+func (h *Host) HostAppVersion() string {
+	if h == nil {
+		return ""
+	}
+	h.metaMu.RLock()
+	v := h.hostAppVersion
+	h.metaMu.RUnlock()
+	return v
+}
+
+// HostAPIVersion returns a copy of the host ProtocolVersion reported at Init.
+func (h *Host) HostAPIVersion() *pluginv1.ProtocolVersion {
+	if h == nil {
+		return nil
+	}
+	h.metaMu.RLock()
+	v := h.hostAPIVersion
+	h.metaMu.RUnlock()
+	if v == nil {
+		return nil
+	}
+	cloned, _ := proto.Clone(v).(*pluginv1.ProtocolVersion)
+	return cloned
 }
 
 func (h *Host) setHostLocation(tzName string, utcOffsetSeconds int) {

@@ -305,6 +305,9 @@ func (m *Manager) reloadLocked() error {
 	m.entries = newEntries
 	m.mu.Unlock()
 
+	for _, ent := range newEntries {
+		m.notifyPluginStarted(ent)
+	}
 	m.notifyStatusChange()
 	return nil
 }
@@ -354,6 +357,72 @@ func stopEntry(ent *pluginEntry) {
 	}
 	if ent.ws != nil {
 		ent.ws.Wait()
+	}
+	if ent.mgr != nil && ent.mgr.opts.Callbacks.OnPluginStopped != nil {
+		ent.mu.RLock()
+		uuid := strings.TrimSpace(ent.uuid)
+		ent.mu.RUnlock()
+		if uuid != "" {
+			ent.mgr.opts.Callbacks.OnPluginStopped(uuid)
+		}
+	}
+}
+
+func (m *Manager) notifyPluginStarted(ent *pluginEntry) {
+	if ent == nil || m.opts.Callbacks.OnPluginStarted == nil {
+		return
+	}
+	ent.mu.RLock()
+	st := ent.state
+	uuid := strings.TrimSpace(ent.uuid)
+	instID := ent.instanceID
+	ent.mu.RUnlock()
+	if st == StatusRunning && uuid != "" {
+		m.opts.Callbacks.OnPluginStarted(uuid, instID)
+	}
+}
+
+func (m *Manager) replaySavedOverlayStyles(ent *pluginEntry, cfg *config.Config) {
+	if ent == nil || cfg == nil || len(cfg.WebSocket.PluginOverlayStyles) == 0 {
+		return
+	}
+	ent.mu.RLock()
+	st := ent.state
+	be := ent.backend
+	man := ent.manifest
+	uuid := strings.TrimSpace(ent.uuid)
+	ent.mu.RUnlock()
+	if st != StatusRunning || be == nil || man == nil || uuid == "" {
+		return
+	}
+	for _, wd := range man.GetOverlayWidgets() {
+		if wd == nil {
+			continue
+		}
+		widgetID := strings.TrimSpace(wd.GetId())
+		if widgetID == "" {
+			continue
+		}
+		styleKey := uuid + ":" + widgetID
+		saved, ok := cfg.WebSocket.PluginOverlayStyles[styleKey]
+		if !ok || (len(saved.Values) == 0 && saved.CustomCSS == "" && !saved.UseHostTheme) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := be.Dispatch(ctx, &pluginv1.HostEnvelope{
+			Payload: &pluginv1.HostEnvelope_OnOverlayStyleChanged{
+				OnOverlayStyleChanged: &pluginv1.OnOverlayStyleChangedRequest{
+					WidgetId:     widgetID,
+					Values:       mapToSettingsProto(saved.Values, wd.GetStyleSchema()),
+					CustomCss:    saved.CustomCSS,
+					UseHostTheme: saved.UseHostTheme,
+				},
+			},
+		})
+		cancel()
+		if err != nil {
+			ent.logs.Append(fmt.Sprintf("overlay style replay (%s) failed: %v", widgetID, err))
+		}
 	}
 }
 
@@ -493,6 +562,7 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 	m.entries[newKey] = newEnt
 	m.mu.Unlock()
 
+	m.notifyPluginStarted(newEnt)
 	m.notifyStatusChange()
 	return nil
 }
@@ -602,6 +672,7 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 
 	ent.state = StatusRunning
 	ent.startEventWorker()
+	m.replaySavedOverlayStyles(ent, cfg)
 	return ent
 }
 
@@ -720,6 +791,7 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 
 	ent.state = StatusRunning
 	ent.startEventWorker()
+	m.replaySavedOverlayStyles(ent, cfg)
 	return ent
 }
 
@@ -729,6 +801,10 @@ func (m *Manager) initBackend(ent *pluginEntry, be pluginBackend) error {
 		appVer = "dev"
 	}
 	gs := m.GetGlobalSettings(ent.uuid)
+	var granted []string
+	if ent.manifest != nil {
+		granted = ResolveGrantedCapabilities(ent.manifest.GetRequiredCapabilities(), ent.manifest.GetOptionalCapabilities())
+	}
 	tzName, tzOff := time.Now().Zone()
 	resp, err := be.Dispatch(context.Background(), &pluginv1.HostEnvelope{
 		Payload: &pluginv1.HostEnvelope_Init{
@@ -741,6 +817,7 @@ func (m *Manager) initBackend(ent *pluginEntry, be pluginBackend) error {
 				},
 				HostAppVersion:        appVer,
 				SupportedCapabilities: slices.Clone(SupportedCapabilities),
+				GrantedCapabilities:   granted,
 				GlobalSettings:        gs,
 				HostUtcOffsetSeconds:  int32(tzOff),
 				HostTzName:            tzName,
@@ -766,6 +843,8 @@ func (m *Manager) Plugins() []PluginStatus {
 	for _, ent := range m.entries {
 		ent.mu.RLock()
 		var caps []string
+		var optCaps []string
+		var grantedCaps []string
 		var perms *pluginv1.Permissions
 		var allowed []string
 		var schema []*pluginv1.SettingField
@@ -776,6 +855,8 @@ func (m *Manager) Plugins() []PluginStatus {
 		apiVer := ""
 		if ent.manifest != nil {
 			caps = slices.Clone(ent.manifest.GetRequiredCapabilities())
+			optCaps = slices.Clone(ent.manifest.GetOptionalCapabilities())
+			grantedCaps = ResolveGrantedCapabilities(caps, optCaps)
 			perms = ent.manifest.GetPermissions()
 			if perms != nil {
 				allowed = slices.Clone(perms.GetAllowedHosts())
@@ -811,6 +892,8 @@ func (m *Manager) Plugins() []PluginStatus {
 			BinarySHA256:         ent.binarySHA256,
 			APIVersion:           apiVer,
 			RequiredCapabilities: caps,
+			OptionalCapabilities: optCaps,
+			GrantedCapabilities:  grantedCaps,
 			Permissions:          perms,
 			AllowedHosts:      allowed,
 			HasGlobalSettings: len(schema) > 0,
@@ -850,7 +933,8 @@ func (m *Manager) FindRunningPluginByCapability(capability string) (string, bool
 	}
 	var matches []string
 	for _, st := range m.Plugins() {
-		if st.State == StatusRunning && slices.Contains(st.RequiredCapabilities, want) && strings.TrimSpace(st.UUID) != "" {
+		hasCap := slices.Contains(st.RequiredCapabilities, want) || slices.Contains(st.GrantedCapabilities, want)
+		if st.State == StatusRunning && hasCap && strings.TrimSpace(st.UUID) != "" {
 			matches = append(matches, st.UUID)
 		}
 	}
@@ -2472,6 +2556,39 @@ func (m *Manager) NotifyOverlayStyleChanged(ctx context.Context, pluginUUID, wid
 			return pluginsdk.FromProto(ack.GetError())
 		}
 		return errors.New("plugin rejected overlay style change")
+	}
+	return nil
+}
+
+// InvokeOverlayWidgetAction invokes OnConfigAction on a running plugin using the target overlay widget's StyleSchema.
+func (m *Manager) InvokeOverlayWidgetAction(ctx context.Context, pluginUUID, widgetID, actionKey string, values map[string]any) error {
+	_, be, man, err := m.runningBackend(pluginUUID)
+	if err != nil {
+		return err
+	}
+	var schema []*pluginv1.SettingField
+	for _, w := range man.GetOverlayWidgets() {
+		if w != nil && w.GetId() == widgetID {
+			schema = w.GetStyleSchema()
+			break
+		}
+	}
+	resp, err := be.Dispatch(ctx, &pluginv1.HostEnvelope{
+		Payload: &pluginv1.HostEnvelope_OnConfigAction{
+			OnConfigAction: &pluginv1.OnConfigActionRequest{
+				ActionKey: actionKey,
+				Settings:  mapToSettingsProto(values, schema),
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if ack := resp.GetAck(); ack != nil && !ack.GetOk() {
+		if ack.GetError() != nil {
+			return pluginsdk.FromProto(ack.GetError())
+		}
+		return errors.New("overlay widget action failed")
 	}
 	return nil
 }

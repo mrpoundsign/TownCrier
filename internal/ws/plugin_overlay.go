@@ -2,8 +2,10 @@ package ws
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"path"
@@ -26,17 +28,22 @@ type PluginOverlaySelectOption struct {
 
 // PluginOverlayWidgetField describes one editable visual setting in a plugin overlay widget's Designer form.
 type PluginOverlayWidgetField struct {
-	Key         string                      `json:"key"`
-	Label       string                      `json:"label"`
-	Type        string                      `json:"type"` // "text", "multiline", "number", "bool", "select", "color", "section"
-	Section     string                      `json:"section,omitempty"`
-	Default     any                         `json:"default,omitempty"`
-	Placeholder string                      `json:"placeholder,omitempty"`
-	Help        string                      `json:"help,omitempty"`
-	Options     []PluginOverlaySelectOption `json:"options,omitempty"`
-	Min         *float64                    `json:"min,omitempty"`
-	Max         *float64                    `json:"max,omitempty"`
-	Step        *float64                    `json:"step,omitempty"`
+	Key            string                      `json:"key"`
+	Label          string                      `json:"label"`
+	Type           string                      `json:"type"` // "text", "multiline", "number", "bool", "select", "color", "section", "info", "link", "button", "file"
+	Section        string                      `json:"section,omitempty"`
+	Default        any                         `json:"default,omitempty"`
+	Placeholder    string                      `json:"placeholder,omitempty"`
+	Help           string                      `json:"help,omitempty"`
+	Options        []PluginOverlaySelectOption `json:"options,omitempty"`
+	Min            *float64                    `json:"min,omitempty"`
+	Max            *float64                    `json:"max,omitempty"`
+	Step           *float64                    `json:"step,omitempty"`
+	Unit           string                      `json:"unit,omitempty"`
+	Copyable       bool                        `json:"copyable,omitempty"`
+	LinkLabel      string                      `json:"link_label,omitempty"`
+	Disabled       bool                        `json:"disabled,omitempty"`
+	FileExtensions []string                    `json:"file_extensions,omitempty"`
 }
 
 // PluginOverlayWidget describes a plugin-declared OBS overlay widget exposed to Unified Canvas and Style Designer.
@@ -77,6 +84,22 @@ type PluginOverlayWidgetProvider interface {
 	GetPluginOverlayStyle(pluginUUID, widgetID string) config.PluginOverlayStyle
 	SavePluginOverlayStyle(pluginUUID, widgetID string, style config.PluginOverlayStyle) error
 }
+
+// PluginOverlayActionProvider is an optional interface implemented by Controller (e.g., app.Session)
+// to invoke declarative action buttons declared inside a plugin overlay widget's StyleSchema.
+type PluginOverlayActionProvider interface {
+	InvokePluginOverlayAction(ctx context.Context, pluginUUID, widgetID, actionKey string, values map[string]any) error
+}
+
+// PluginOverlayMediaProvider is an optional interface implemented by Controller (e.g., app.Session)
+// to store, serve, and delete host-managed media files picked for plugin overlay widget StyleSchema fields.
+type PluginOverlayMediaProvider interface {
+	SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filename string, data []byte) (string, error)
+	GetPluginOverlayMedia(pluginUUID, widgetID, fieldKey string) (contentType string, data []byte, found bool, err error)
+	DeletePluginOverlayMedia(pluginUUID, widgetID, fieldKey string) error
+}
+
+const maxPluginOverlayMediaUploadBytes = 6 << 20 // 6 MiB HTTP request body limit (accommodates 4 MiB media + multipart/base64 overhead)
 
 // PluginOverlayStyleStorageKey returns the canonical config map key for a plugin widget's saved style.
 func PluginOverlayStyleStorageKey(pluginUUID, widgetID string) string {
@@ -127,11 +150,6 @@ func sanitizeOverlayAssetPath(raw string) (string, bool) {
 }
 
 func (s *Server) handlePluginRoutes(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
 	rest := strings.TrimPrefix(r.URL.Path, "/plugins/")
 	slash := strings.IndexByte(rest, '/')
 	if slash <= 0 {
@@ -142,6 +160,24 @@ func (s *Server) handlePluginRoutes(w http.ResponseWriter, r *http.Request) {
 	sub := rest[slash+1:]
 	if pluginUUID == "" || strings.Contains(pluginUUID, "..") {
 		http.Error(w, "invalid plugin uuid", http.StatusBadRequest)
+		return
+	}
+
+	if sub == "action" {
+		s.handlePluginOverlayAction(w, r, pluginUUID)
+		return
+	}
+	if sub == "media" {
+		s.handlePluginOverlayMediaUpload(w, r, pluginUUID)
+		return
+	}
+	if after, ok := strings.CutPrefix(sub, "media/"); ok {
+		s.handlePluginOverlayMediaItem(w, r, pluginUUID, after)
+		return
+	}
+
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
@@ -159,6 +195,164 @@ func (s *Server) handlePluginRoutes(w http.ResponseWriter, r *http.Request) {
 		s.servePluginOverlayAsset(w, r, pluginUUID, asset)
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) handlePluginOverlayAction(w http.ResponseWriter, r *http.Request, pluginUUID string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	prov, ok := s.ctrl.(PluginOverlayActionProvider)
+	if !ok || prov == nil {
+		http.Error(w, "plugin overlay action provider unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		WidgetID  string         `json:"widget_id"`
+		ActionKey string         `json:"action_key"`
+		Values    map[string]any `json:"values"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+	widgetID := strings.TrimSpace(req.WidgetID)
+	actionKey := strings.TrimSpace(req.ActionKey)
+	if widgetID == "" || actionKey == "" {
+		http.Error(w, "widget_id and action_key are required", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := prov.InvokePluginOverlayAction(ctx, pluginUUID, widgetID, actionKey, req.Values); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+}
+
+func (s *Server) handlePluginOverlayMediaUpload(w http.ResponseWriter, r *http.Request, pluginUUID string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	prov, ok := s.ctrl.(PluginOverlayMediaProvider)
+	if !ok || prov == nil {
+		http.Error(w, "plugin overlay media provider unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPluginOverlayMediaUploadBytes)
+
+	var widgetID, fieldKey, filename string
+	var data []byte
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(maxPluginOverlayMediaUploadBytes); err != nil {
+			http.Error(w, "invalid multipart upload: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		widgetID = strings.TrimSpace(r.FormValue("widget_id"))
+		fieldKey = strings.TrimSpace(r.FormValue("field_key"))
+		file, hdr, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, "file field is required", http.StatusBadRequest)
+			return
+		}
+		defer func() { _ = file.Close() }()
+		filename = hdr.Filename
+		data, err = io.ReadAll(io.LimitReader(file, maxPluginOverlayMediaUploadBytes))
+		if err != nil {
+			http.Error(w, "failed reading upload", http.StatusBadRequest)
+			return
+		}
+	} else {
+		var req struct {
+			WidgetID   string `json:"widget_id"`
+			FieldKey   string `json:"field_key"`
+			Filename   string `json:"filename"`
+			DataBase64 string `json:"data_base64"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+			return
+		}
+		widgetID = strings.TrimSpace(req.WidgetID)
+		fieldKey = strings.TrimSpace(req.FieldKey)
+		filename = strings.TrimSpace(req.Filename)
+		rawB64 := strings.TrimSpace(req.DataBase64)
+		if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(rawB64[:idx]), "data:") {
+			rawB64 = rawB64[idx+1:]
+		}
+		decoded, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			http.Error(w, "invalid data_base64 payload", http.StatusBadRequest)
+			return
+		}
+		data = decoded
+	}
+
+	if widgetID == "" || fieldKey == "" || len(data) == 0 {
+		http.Error(w, "widget_id, field_key, and file data are required", http.StatusBadRequest)
+		return
+	}
+	mediaURL, err := prov.SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filename, data)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]string{"url": mediaURL})
+}
+
+func (s *Server) handlePluginOverlayMediaItem(w http.ResponseWriter, r *http.Request, pluginUUID, rest string) {
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		http.NotFound(w, r)
+		return
+	}
+	widgetID := strings.TrimSpace(parts[0])
+	fieldKey := strings.TrimSpace(parts[1])
+	prov, ok := s.ctrl.(PluginOverlayMediaProvider)
+	if !ok || prov == nil {
+		http.Error(w, "plugin overlay media provider unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		ct, data, found, err := prov.GetPluginOverlayMedia(pluginUUID, widgetID, fieldKey)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		if ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if strings.HasPrefix(strings.ToLower(ct), "image/svg+xml") {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	case http.MethodDelete:
+		if err := prov.DeletePluginOverlayMedia(pluginUUID, widgetID, fieldKey); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
@@ -340,6 +534,15 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 					return
 				}
 				flusher.Flush()
+				continue
+			}
+			if ev.Kind == "plugin_reloaded" && ev.PluginReload != nil && ev.PluginReload.PluginUUID == pluginUUID {
+				if raw, err := json.Marshal(ev.PluginReload); err == nil {
+					if _, err := fmt.Fprintf(w, "event: plugin_reloaded\ndata: %s\n\n", raw); err != nil {
+						return
+					}
+					flusher.Flush()
+				}
 				continue
 			}
 			if ev.Kind == "plugin_style" && ev.PluginStyle != nil && ev.PluginStyle.PluginUUID == pluginUUID {

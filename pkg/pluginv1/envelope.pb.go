@@ -117,6 +117,7 @@ type InitRequest struct {
 	GlobalSettings        *SettingsMap           `protobuf:"bytes,4,opt,name=global_settings,json=globalSettings,proto3" json:"global_settings,omitempty"`
 	HostUtcOffsetSeconds  int32                  `protobuf:"varint,5,opt,name=host_utc_offset_seconds,json=hostUtcOffsetSeconds,proto3" json:"host_utc_offset_seconds,omitempty"`
 	HostTzName            string                 `protobuf:"bytes,6,opt,name=host_tz_name,json=hostTzName,proto3" json:"host_tz_name,omitempty"`
+	GrantedCapabilities   []string               `protobuf:"bytes,7,rep,name=granted_capabilities,json=grantedCapabilities,proto3" json:"granted_capabilities,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -191,6 +192,13 @@ func (x *InitRequest) GetHostTzName() string {
 		return x.HostTzName
 	}
 	return ""
+}
+
+func (x *InitRequest) GetGrantedCapabilities() []string {
+	if x != nil {
+		return x.GrantedCapabilities
+	}
+	return nil
 }
 
 type ShutdownRequest struct {
@@ -2047,7 +2055,7 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\x12GetManifestRequest\"\x82\x01\n" +
 	"\x10ManifestResponse\x129\n" +
 	"\bmanifest\x18\x01 \x01(\v2\x1d.towncrier.plugin.v1.ManifestR\bmanifest\x123\n" +
-	"\x05error\x18\x02 \x01(\v2\x1d.towncrier.plugin.v1.APIErrorR\x05error\"\xe2\x02\n" +
+	"\x05error\x18\x02 \x01(\v2\x1d.towncrier.plugin.v1.APIErrorR\x05error\"\x95\x03\n" +
 	"\vInitRequest\x12N\n" +
 	"\x10host_api_version\x18\x01 \x01(\v2$.towncrier.plugin.v1.ProtocolVersionR\x0ehostApiVersion\x12(\n" +
 	"\x10host_app_version\x18\x02 \x01(\tR\x0ehostAppVersion\x125\n" +
@@ -2055,7 +2063,8 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\x0fglobal_settings\x18\x04 \x01(\v2 .towncrier.plugin.v1.SettingsMapR\x0eglobalSettings\x125\n" +
 	"\x17host_utc_offset_seconds\x18\x05 \x01(\x05R\x14hostUtcOffsetSeconds\x12 \n" +
 	"\fhost_tz_name\x18\x06 \x01(\tR\n" +
-	"hostTzName\"\x11\n" +
+	"hostTzName\x121\n" +
+	"\x14granted_capabilities\x18\a \x03(\tR\x13grantedCapabilities\"\x11\n" +
 	"\x0fShutdownRequest\"R\n" +
 	"\vAckResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x123\n" +

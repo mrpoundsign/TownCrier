@@ -90,8 +90,10 @@
 
     const styleListeners = [];
     const eventListeners = [];
+    const reloadListeners = [];
     if (typeof opts.onStyle === 'function') styleListeners.push(opts.onStyle);
     if (typeof opts.onEvent === 'function') eventListeners.push(opts.onEvent);
+    if (typeof opts.onReload === 'function') reloadListeners.push(opts.onReload);
 
     let lastStyle = { values: {}, custom_css: '', use_host_theme: false, hide_card_borders: false };
     let lastHostTheme = {};
@@ -138,26 +140,31 @@
         .catch(function() {});
     }
 
+    function fetchState() {
+      if (!pluginUUID) return;
+      fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix), { cache: 'no-store' })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(data) {
+          if (!data) return;
+          if (widgetId && data.styles && data.styles[widgetId]) {
+            emitStyle(data.styles[widgetId], data.host_theme || lastHostTheme);
+          } else if (data.host_theme) {
+            emitStyle(null, data.host_theme);
+          }
+          if (data.events && typeof data.events === 'object') {
+            Object.keys(data.events).forEach(function(evName) {
+              dispatchPluginEvent(evName, data.events[evName]);
+            });
+          }
+        })
+        .catch(function() {});
+    }
+
     if (pluginUUID) {
       fetchWidgetStyle();
 
       if (!preview || opts.connectInPreview) {
-        fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix), { cache: 'no-store' })
-          .then(function(r) { return r.ok ? r.json() : null; })
-          .then(function(data) {
-            if (!data) return;
-            if (widgetId && data.styles && data.styles[widgetId]) {
-              emitStyle(data.styles[widgetId], data.host_theme || lastHostTheme);
-            } else if (data.host_theme) {
-              emitStyle(null, data.host_theme);
-            }
-            if (data.events && typeof data.events === 'object') {
-              Object.keys(data.events).forEach(function(evName) {
-                dispatchPluginEvent(evName, data.events[evName]);
-              });
-            }
-          })
-          .catch(function() {});
+        fetchState();
       }
     }
 
@@ -205,6 +212,22 @@
       es.addEventListener('reload', function() {
         fetchWidgetStyle();
         if (opts.reloadOnHostReload === true) {
+          window.location.reload();
+        }
+      });
+      es.addEventListener('plugin_reloaded', function(ev) {
+        let parsed = {};
+        try {
+          parsed = JSON.parse(ev.data || '{}');
+        } catch (_) {}
+        reloadListeners.forEach(function(fn) {
+          try {
+            fn(parsed);
+          } catch (_) {}
+        });
+        fetchWidgetStyle();
+        fetchState();
+        if (opts.reloadOnPluginReload === true) {
           window.location.reload();
         }
       });
@@ -292,6 +315,11 @@
       },
       subscribeEvent: function(name) {
         bindEventName(name);
+      },
+      onReload: function(fn) {
+        if (typeof fn === 'function') {
+          reloadListeners.push(fn);
+        }
       },
       close: closeConnection
     };

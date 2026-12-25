@@ -1309,3 +1309,123 @@ func TestDispatchVoiceTranscriptFiltering(t *testing.T) {
 	require.Empty(t, gotUnsub)
 	require.Empty(t, gotNoPerm)
 }
+
+func TestOptionalCapabilitiesReplayCallbacksAndWidgetAction(t *testing.T) {
+	t.Parallel()
+
+	// ResolveGrantedCapabilities deduplicates, trims, and filters unsupported entries.
+	granted := ResolveGrantedCapabilities(
+		[]string{"core.v1", " overlay.widgets.v2 "},
+		[]string{"core.v1", "eventlog.v1", "future.v99", "capabilities.optional.v1"},
+	)
+	require.Equal(t, []string{"core.v1", "overlay.widgets.v2", "eventlog.v1", "capabilities.optional.v1"}, granted)
+
+	var stoppedUUIDs []string
+	store := config.NewMemoryStore(nil)
+	cfg, err := store.Load()
+	require.NoError(t, err)
+	cfg.WebSocket.PluginOverlayStyles = map[string]config.PluginOverlayStyle{
+		"com.example.opt:jar": {
+			Values:       map[string]any{"gravity": 1.8},
+			CustomCSS:    ".jar { opacity: 0.9; }",
+			UseHostTheme: true,
+		},
+	}
+	require.NoError(t, store.Save(cfg))
+
+	mgr := NewManager(Options{
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config {
+				c, _ := store.Load()
+				return c
+			},
+			OnPluginStopped: func(uuid string) {
+				stoppedUUIDs = append(stoppedUUIDs, uuid)
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	man := &pluginv1.Manifest{
+		Uuid:                 "com.example.opt",
+		Name:                 "OptionalCapPlugin",
+		RequiredCapabilities: []string{"core.v1", "overlay.widgets.v2"},
+		OptionalCapabilities: []string{"eventlog.v1", "future.v99"},
+		Permissions:          &pluginv1.Permissions{OverlayBroadcast: true},
+		OverlayWidgets: []*pluginv1.OverlayWidgetDescriptor{
+			{
+				Id:   "jar",
+				Name: "Jar",
+				StyleSchema: []*pluginv1.SettingField{
+					{Key: "gravity", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER},
+					{Key: "redrop", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BUTTON},
+				},
+			},
+		},
+	}
+	require.Nil(t, CheckCapabilities(man.GetRequiredCapabilities()))
+	require.Nil(t, ValidateManifest(man))
+
+	var gotInit *pluginv1.InitRequest
+	var gotStyle *pluginv1.OnOverlayStyleChangedRequest
+	var gotAction *pluginv1.OnConfigActionRequest
+	ent := &pluginEntry{
+		mgr:      mgr,
+		uuid:     man.GetUuid(),
+		name:     man.GetName(),
+		state:    StatusRunning,
+		manifest: man,
+		logs:     &logBuffer{},
+		backend: &stubBackend{
+			dispatchFn: func(_ context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+				switch p := env.Payload.(type) {
+				case *pluginv1.HostEnvelope_Init:
+					gotInit = p.Init
+				case *pluginv1.HostEnvelope_OnOverlayStyleChanged:
+					gotStyle = p.OnOverlayStyleChanged
+				case *pluginv1.HostEnvelope_OnConfigAction:
+					gotAction = p.OnConfigAction
+				}
+				return &pluginv1.PluginEnvelope{
+					RequestId: env.GetRequestId(),
+					Payload:   &pluginv1.PluginEnvelope_Ack{Ack: &pluginv1.AckResponse{Ok: true}},
+				}, nil
+			},
+		},
+	}
+	mgr.mu.Lock()
+	mgr.entries[ent.uuid] = ent
+	mgr.mu.Unlock()
+
+	// initBackend passes resolved granted_capabilities.
+	require.NoError(t, mgr.initBackend(ent, ent.backend))
+	require.NotNil(t, gotInit)
+	require.Equal(t, []string{"core.v1", "overlay.widgets.v2", "eventlog.v1"}, gotInit.GetGrantedCapabilities())
+
+	// Plugins() and FindRunningPluginByCapability expose optional & granted capabilities.
+	listed := mgr.Plugins()
+	require.Len(t, listed, 1)
+	require.Equal(t, []string{"eventlog.v1", "future.v99"}, listed[0].OptionalCapabilities)
+	require.Equal(t, []string{"core.v1", "overlay.widgets.v2", "eventlog.v1"}, listed[0].GrantedCapabilities)
+	foundUUID, ok := mgr.FindRunningPluginByCapability("eventlog.v1")
+	require.True(t, ok)
+	require.Equal(t, man.GetUuid(), foundUUID)
+
+	// replaySavedOverlayStyles pushes persisted styles on startup/reload.
+	mgr.replaySavedOverlayStyles(ent, cfg)
+	require.NotNil(t, gotStyle)
+	require.Equal(t, "jar", gotStyle.GetWidgetId())
+	require.InDelta(t, 1.8, pluginsdk.GetSettingNumber(gotStyle.GetValues(), "gravity", 0), 0.001)
+	require.Equal(t, ".jar { opacity: 0.9; }", gotStyle.GetCustomCss())
+	require.True(t, gotStyle.GetUseHostTheme())
+
+	// InvokeOverlayWidgetAction dispatches OnConfigAction with widget schema values.
+	require.NoError(t, mgr.InvokeOverlayWidgetAction(context.Background(), man.GetUuid(), "jar", "redrop", map[string]any{"gravity": 2.4}))
+	require.NotNil(t, gotAction)
+	require.Equal(t, "redrop", gotAction.GetActionKey())
+	require.InDelta(t, 2.4, pluginsdk.GetSettingNumber(gotAction.GetSettings(), "gravity", 0), 0.001)
+
+	// stopEntry triggers OnPluginStopped callback.
+	stopEntry(ent)
+	require.Equal(t, []string{man.GetUuid()}, stoppedUUIDs)
+}

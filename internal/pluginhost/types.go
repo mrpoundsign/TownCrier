@@ -40,6 +40,8 @@ type HostCallbacks struct {
 	OnSpeak            func(req SpeakRequest) error
 	OnOverlayBroadcast func(pluginUUID, eventName, jsonPayload string)
 	OnStatusChange     func()
+	OnPluginStopped    func(pluginUUID string)
+	OnPluginStarted    func(pluginUUID string, instanceID uint64)
 	GetConfig          func() *config.Config
 	UpdateConfig       func(fn func(c *config.Config)) error
 	OnSendChat         func(ctx context.Context, pluginUUID string, req *pluginv1.SendChatRequest) error
@@ -85,6 +87,8 @@ type PluginStatus struct {
 	BinarySHA256      string
 	APIVersion           string
 	RequiredCapabilities []string
+	OptionalCapabilities []string
+	GrantedCapabilities  []string
 	Permissions          *pluginv1.Permissions
 	AllowedHosts      []string
 	HasGlobalSettings bool

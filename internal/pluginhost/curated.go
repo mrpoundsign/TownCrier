@@ -422,9 +422,15 @@ func (m *Manager) manualCuratedInstall(uuid string) (string, error) {
 	return manual, nil
 }
 
-func (m *Manager) swapCuratedInstall(uuid, stage, dest, approvedManual string, onMoved func() error) (installErr error) {
+func (m *Manager) swapCuratedInstall(uuid, stage, dest, approvedManual string, isWASM bool, onMoved func() error) (installErr error) {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return errors.New("plugin manager is closed")
+	}
 	manual, err := m.manualCuratedInstall(uuid)
 	if err != nil {
 		return err
@@ -463,8 +469,77 @@ func (m *Manager) swapCuratedInstall(uuid, stage, dest, approvedManual string, o
 		return err
 	}
 
-	m.stopAllEntries()
-	defer func() { installErr = errors.Join(installErr, m.reloadLocked()) }()
+	cleanSource := filepath.Clean(source)
+	cleanDest := filepath.Clean(dest)
+	cleanSourceJSON := filepath.Clean(filepath.Join(source, "plugin.json"))
+	cleanDestJSON := filepath.Clean(filepath.Join(dest, "plugin.json"))
+	var toStop []*pluginEntry
+	m.mu.Lock()
+	for k, ent := range m.entries {
+		if ent == nil {
+			continue
+		}
+		ent.mu.RLock()
+		entUUID := ent.uuid
+		entPath := filepath.Clean(ent.path)
+		ent.mu.RUnlock()
+		if k == uuid || entUUID == uuid || entPath == cleanSource || entPath == cleanDest || entPath == cleanSourceJSON || entPath == cleanDestJSON {
+			toStop = append(toStop, ent)
+			delete(m.entries, k)
+		}
+	}
+	m.mu.Unlock()
+	for _, ent := range toStop {
+		stopEntry(ent)
+	}
+
+	swapped := false
+	defer func() {
+		livePath := source
+		if swapped && installErr == nil {
+			livePath = dest
+		}
+		cfg := m.currentConfig()
+		if cfg != nil && !cfg.Plugins.Enabled {
+			m.notifyStatusChange()
+			return
+		}
+		if _, statErr := os.Stat(livePath); os.IsNotExist(statErr) {
+			m.notifyStatusChange()
+			return
+		}
+		loadPath := livePath
+		if !isWASM {
+			loadPath = filepath.Join(livePath, "plugin.json")
+		}
+		var newEnt *pluginEntry
+		if isWASM {
+			newEnt = m.loadWasmEntry(loadPath, cfg)
+		} else {
+			newEnt = m.loadNativeEntry(loadPath, cfg)
+		}
+		newKey := newEnt.uuid
+		if newKey == "" {
+			newKey = "err:" + loadPath
+		}
+		m.mu.Lock()
+		if existing, exists := m.entries[newKey]; exists {
+			existing.mu.RLock()
+			existingPath := existing.path
+			existing.mu.RUnlock()
+			m.mu.Unlock()
+			stopEntry(newEnt)
+			msg := fmt.Sprintf("plugin UUID collision: %q is already loaded from %s", newKey, existingPath)
+			installErr = errors.Join(installErr, errors.New(msg))
+			m.notifyStatusChange()
+			return
+		}
+		markPluginAdmitted(newEnt)
+		m.entries[newKey] = newEnt
+		m.mu.Unlock()
+		m.notifyPluginStarted(newEnt)
+		m.notifyStatusChange()
+	}()
 	if backup != "" {
 		if err := os.Rename(source, backup); err != nil {
 			return err
@@ -487,15 +562,16 @@ func (m *Manager) swapCuratedInstall(uuid, stage, dest, approvedManual string, o
 			return restore(errors.Join(err, moveErr))
 		}
 	}
+	swapped = true
 	return nil
 }
 
 func (m *Manager) activateCuratedWASM(uuid, stagePath, dest, approvedManual string) error {
-	return m.swapCuratedInstall(uuid, stagePath, dest, approvedManual, nil)
+	return m.swapCuratedInstall(uuid, stagePath, dest, approvedManual, true, nil)
 }
 
 func (m *Manager) activateCurated(uuid, stage, dest string, pin config.TrustedNativePlugin, approvedManualDir string) error {
-	return m.swapCuratedInstall(uuid, stage, dest, approvedManualDir, func() error {
+	return m.swapCuratedInstall(uuid, stage, dest, approvedManualDir, false, func() error {
 		var previous config.TrustedNativePlugin
 		var hadPrevious bool
 		err := m.opts.Callbacks.UpdateConfig(func(c *config.Config) {

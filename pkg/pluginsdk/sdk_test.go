@@ -341,3 +341,42 @@ func TestDispatchOnVoiceTranscript(t *testing.T) {
 	require.Equal(t, "stt fail", respErr.GetAck().GetError().GetMessage())
 }
 
+func TestHostCapabilityDiscoveryAndFallback(t *testing.T) {
+	t.Parallel()
+
+	// v1.7+ host populates both supported_capabilities and granted_capabilities.
+	h := newHost(nil)
+	resp := dispatchEnvelope(stubPlainPlugin{}, h, &pluginv1.HostEnvelope{
+		RequestId: 40,
+		Payload: &pluginv1.HostEnvelope_Init{
+			Init: &pluginv1.InitRequest{
+				HostApiVersion:        &pluginv1.ProtocolVersion{Major: 1, Minor: 7, Patch: 0},
+				HostAppVersion:        "v0.5.0-beta2",
+				SupportedCapabilities: []string{"core.v1", "eventlog.v1", " overlay.widgets.v2 ", "core.v1"},
+				GrantedCapabilities:   []string{"core.v1", "overlay.widgets.v2"},
+			},
+		},
+	})
+	require.True(t, resp.GetAck().GetOk())
+	require.Equal(t, "v0.5.0-beta2", h.HostAppVersion())
+	require.Equal(t, uint32(7), h.HostAPIVersion().GetMinor())
+	require.True(t, h.HasCapability("eventlog.v1"))
+	require.True(t, h.HasCapability("overlay.widgets.v2"))
+	require.False(t, h.HasCapability("missing.v1"))
+	require.True(t, h.HasGrantedCapability("core.v1"))
+	require.True(t, h.HasGrantedCapability("overlay.widgets.v2"))
+	require.False(t, h.HasGrantedCapability("eventlog.v1"))
+	require.Equal(t, []string{"core.v1", "eventlog.v1", "overlay.widgets.v2"}, h.SupportedCapabilities())
+	require.Equal(t, []string{"core.v1", "overlay.widgets.v2"}, h.GrantedCapabilities())
+
+	// Pre-v1.7 host without granted_capabilities falls back to supported_capabilities.
+	legacyHost := newHost(nil)
+	legacyHost.setInitInfo(&pluginv1.InitRequest{
+		HostApiVersion:        &pluginv1.ProtocolVersion{Major: 1, Minor: 6, Patch: 0},
+		SupportedCapabilities: []string{"core.v1", "eventlog.v1"},
+	})
+	require.True(t, legacyHost.HasGrantedCapability("eventlog.v1"))
+	require.False(t, legacyHost.HasGrantedCapability("overlay.widgets.v2"))
+	require.Empty(t, legacyHost.GrantedCapabilities())
+}
+

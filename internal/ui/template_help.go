@@ -1401,3 +1401,14 @@ func withBotVarHelpSelectVars(win fyne.Window, fieldTitle string, se *widget.Sel
 	marker := newTemplateHelpMarker(win, "bot_vars", fieldTitle, vars, onStatus, &se.Entry)
 	return container.NewBorder(nil, nil, nil, container.NewCenter(marker), se)
 }
+
+func withBotVarHelpScrollPassVars(win fyne.Window, fieldTitle string, ent *ScrollPassEntry, vars []TemplateVar, onStatus func(string)) fyne.CanvasObject {
+	if ent == nil {
+		return widget.NewLabel("")
+	}
+	if len(vars) == 0 {
+		vars = BotTemplateVars()
+	}
+	marker := newTemplateHelpMarker(win, "bot_vars", fieldTitle, vars, onStatus, &ent.Entry)
+	return container.NewBorder(nil, nil, nil, container.NewCenter(marker), ent)
+}

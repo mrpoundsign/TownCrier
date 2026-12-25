@@ -115,3 +115,38 @@ func TestScrollPassEntry_CanvasFallbackResolution(t *testing.T) {
 		t.Errorf("expected canvas fallback to resolve enclosing VScroll and scroll Offset.Y > 0, got %v", panelScroll.Offset.Y)
 	}
 }
+
+func TestScrollPassEntry_AccordionAndVariants(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("TestAccordionScrollPass")
+
+	single := NewScrollPassEntry()
+	multi := NewScrollPassMultiLineEntry()
+	pass := NewScrollPassPasswordEntry()
+	accItem := widget.NewAccordionItem("Section", container.NewVBox(single, multi, pass))
+	accItem.Open = true
+	acc := widget.NewAccordion(accItem)
+
+	vbox := container.NewVBox(acc)
+	for range 30 {
+		vbox.Add(widget.NewLabel("Filler row"))
+	}
+	panelScroll := newPanelVScroll(vbox)
+	w.SetContent(panelScroll)
+	w.Resize(fyne.NewSize(360, 180))
+
+	prevY := panelScroll.Offset.Y
+	for name, ent := range map[string]*ScrollPassEntry{
+		"single":   single,
+		"multi":    multi,
+		"password": pass,
+	} {
+		target := lastScrollableChild(t, ent)
+		target.Scrolled(&fyne.ScrollEvent{Scrolled: fyne.NewDelta(0, -40)})
+		if panelScroll.Offset.Y <= prevY {
+			t.Errorf("%s entry inside Accordion did not forward scroll: prev=%v got=%v", name, prevY, panelScroll.Offset.Y)
+		}
+		prevY = panelScroll.Offset.Y
+	}
+}

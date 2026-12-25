@@ -106,9 +106,15 @@ type TikTokLikeTickerEvent struct {
 	Text        string `json:"text,omitempty"`
 }
 
+// PluginReloadEvent notifies plugin overlay clients that their plugin instance restarted.
+type PluginReloadEvent struct {
+	PluginUUID string `json:"plugin_uuid"`
+	Generation uint64 `json:"generation"`
+}
+
 // OverlayStreamEvent represents a real-time Server-Sent Event pushed to /api/overlay/stream subscribers.
 type OverlayStreamEvent struct {
-	Kind             string                   `json:"kind"` // "append", "outcome", "update", "reload", "chat_reload", "tiktok_likes", "tiktok_like_ticker", "plugin", or "plugin_style"
+	Kind             string                   `json:"kind"` // "append", "outcome", "update", "reload", "chat_reload", "tiktok_likes", "tiktok_like_ticker", "plugin", "plugin_style", or "plugin_reloaded"
 	SessionID        int64                    `json:"session_id,omitempty"`
 	Entry            *eventlog.Entry          `json:"entry,omitempty"`
 	EventID          string                   `json:"event_id,omitempty"`
@@ -118,6 +124,7 @@ type OverlayStreamEvent struct {
 	TikTokLikeTicker *TikTokLikeTickerEvent   `json:"tiktok_like_ticker,omitempty"`
 	Plugin           *PluginOverlayEvent      `json:"plugin,omitempty"`
 	PluginStyle      *PluginOverlayStyleEvent `json:"plugin_style,omitempty"`
+	PluginReload     *PluginReloadEvent       `json:"plugin_reload,omitempty"`
 }
 
 // OverlayProvider is an optional interface implemented by Controller (such as app.Session)
@@ -361,14 +368,16 @@ func (s *Server) handleAPIOverlayStyle(w http.ResponseWriter, r *http.Request) {
 		s.populateOverlayStyleMeta(&out)
 		if target == "plugin_widget" && req.PluginStyle != nil {
 			s.BroadcastPluginStyle(req.PluginUUID, req.WidgetID, *req.PluginStyle, out.HostTheme)
-		} else if target == "" || target == "chat_tts" {
-			for _, pw := range out.PluginWidgets {
-				if pw.SupportsHostTheme && pw.Style.UseHostTheme {
-					s.BroadcastPluginStyle(pw.PluginUUID, pw.WidgetID, pw.Style, out.HostTheme)
+		} else {
+			if target == "" || target == "chat_tts" {
+				for _, pw := range out.PluginWidgets {
+					if pw.SupportsHostTheme && pw.Style.UseHostTheme {
+						s.BroadcastPluginStyle(pw.PluginUUID, pw.WidgetID, pw.Style, out.HostTheme)
+					}
 				}
 			}
+			s.BroadcastOverlayReload()
 		}
-		s.BroadcastOverlayReload()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(out)

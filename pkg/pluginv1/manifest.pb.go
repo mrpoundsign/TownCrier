@@ -738,6 +738,7 @@ type SettingField struct {
 	MinValue       float64                `protobuf:"fixed64,11,opt,name=min_value,json=minValue,proto3" json:"min_value,omitempty"`
 	MaxValue       float64                `protobuf:"fixed64,12,opt,name=max_value,json=maxValue,proto3" json:"max_value,omitempty"`
 	Step           float64                `protobuf:"fixed64,13,opt,name=step,proto3" json:"step,omitempty"`
+	Unit           string                 `protobuf:"bytes,14,opt,name=unit,proto3" json:"unit,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -861,6 +862,13 @@ func (x *SettingField) GetStep() float64 {
 		return x.Step
 	}
 	return 0
+}
+
+func (x *SettingField) GetUnit() string {
+	if x != nil {
+		return x.Unit
+	}
+	return ""
 }
 
 // ActionDescriptor describes an automatable action exposed by a plugin.
@@ -1436,6 +1444,7 @@ type Manifest struct {
 	Views                []*ViewDescriptor          `protobuf:"bytes,17,rep,name=views,proto3" json:"views,omitempty"`
 	OverlayWidgets       []*OverlayWidgetDescriptor `protobuf:"bytes,18,rep,name=overlay_widgets,json=overlayWidgets,proto3" json:"overlay_widgets,omitempty"`
 	MinTowncrierVersion  string                     `protobuf:"bytes,19,opt,name=min_towncrier_version,json=minTowncrierVersion,proto3" json:"min_towncrier_version,omitempty"`
+	OptionalCapabilities []string                   `protobuf:"bytes,20,rep,name=optional_capabilities,json=optionalCapabilities,proto3" json:"optional_capabilities,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -1603,6 +1612,13 @@ func (x *Manifest) GetMinTowncrierVersion() string {
 	return ""
 }
 
+func (x *Manifest) GetOptionalCapabilities() []string {
+	if x != nil {
+		return x.OptionalCapabilities
+	}
+	return nil
+}
+
 var File_plugin_v1_manifest_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_manifest_proto_rawDesc = "" +
@@ -1650,7 +1666,7 @@ const file_plugin_v1_manifest_proto_rawDesc = "" +
 	"\x06values\x18\x01 \x03(\v2,.towncrier.plugin.v1.SettingsMap.ValuesEntryR\x06values\x1a\\\n" +
 	"\vValuesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x127\n" +
-	"\x05value\x18\x02 \x01(\v2!.towncrier.plugin.v1.SettingValueR\x05value:\x028\x01\"\xd9\x03\n" +
+	"\x05value\x18\x02 \x01(\v2!.towncrier.plugin.v1.SettingValueR\x05value:\x028\x01\"\xed\x03\n" +
 	"\fSettingField\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05label\x18\x02 \x01(\tR\x05label\x129\n" +
@@ -1665,7 +1681,8 @@ const file_plugin_v1_manifest_proto_rawDesc = "" +
 	" \x01(\bR\brequired\x12\x1b\n" +
 	"\tmin_value\x18\v \x01(\x01R\bminValue\x12\x1b\n" +
 	"\tmax_value\x18\f \x01(\x01R\bmaxValue\x12\x12\n" +
-	"\x04step\x18\r \x01(\x01R\x04step\"\xec\x02\n" +
+	"\x04step\x18\r \x01(\x01R\x04step\x12\x12\n" +
+	"\x04unit\x18\x0e \x01(\tR\x04unit\"\xec\x02\n" +
 	"\x10ActionDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -1717,7 +1734,7 @@ const file_plugin_v1_manifest_proto_rawDesc = "" +
 	"\x0edefault_hidden\x18\f \x01(\bR\rdefaultHidden\x12.\n" +
 	"\x13supports_host_theme\x18\r \x01(\bR\x11supportsHostTheme\x12D\n" +
 	"\fstyle_schema\x18\x0e \x03(\v2!.towncrier.plugin.v1.SettingFieldR\vstyleSchema\x12,\n" +
-	"\x12disable_custom_css\x18\x0f \x01(\bR\x10disableCustomCss\"\xb5\a\n" +
+	"\x12disable_custom_css\x18\x0f \x01(\bR\x10disableCustomCss\"\xea\a\n" +
 	"\bManifest\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
@@ -1739,7 +1756,8 @@ const file_plugin_v1_manifest_proto_rawDesc = "" +
 	"\bcommands\x18\x10 \x03(\v2&.towncrier.plugin.v1.CommandDescriptorR\bcommands\x129\n" +
 	"\x05views\x18\x11 \x03(\v2#.towncrier.plugin.v1.ViewDescriptorR\x05views\x12U\n" +
 	"\x0foverlay_widgets\x18\x12 \x03(\v2,.towncrier.plugin.v1.OverlayWidgetDescriptorR\x0eoverlayWidgets\x122\n" +
-	"\x15min_towncrier_version\x18\x13 \x01(\tR\x13minTowncrierVersion*[\n" +
+	"\x15min_towncrier_version\x18\x13 \x01(\tR\x13minTowncrierVersion\x123\n" +
+	"\x15optional_capabilities\x18\x14 \x03(\tR\x14optionalCapabilities*[\n" +
 	"\vRuntimeKind\x12\x1c\n" +
 	"\x18RUNTIME_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11RUNTIME_KIND_WASM\x10\x01\x12\x17\n" +
