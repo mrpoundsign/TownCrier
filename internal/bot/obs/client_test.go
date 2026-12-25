@@ -141,3 +141,174 @@ func TestOBSClientAuthCallsAndEvents(t *testing.T) {
 	require.Contains(t, reqs, "PressInputPropertiesButton")
 	_ = http.StatusOK
 }
+
+func TestOBSClientStatusCallbacksAreStrictlyOrdered(t *testing.T) {
+	srv := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = sendEnvelope(conn, opHello, map[string]any{
+			"obsWebSocketVersion": "5.4.2",
+			"rpcVersion":          1,
+		})
+		if _, err := recvEnvelope(conn); err != nil {
+			return
+		}
+		_ = sendEnvelope(conn, opIdentified, map[string]any{"negotiatedRpcVersion": 1})
+		for {
+			reqEnv, err := recvEnvelope(conn)
+			if err != nil {
+				return
+			}
+			if reqEnv.Op != opRequest {
+				continue
+			}
+			var req requestPayload
+			_ = json.Unmarshal(reqEnv.D, &req)
+			_ = sendEnvelope(conn, opRequestResponse, map[string]any{
+				"requestType":   req.RequestType,
+				"requestId":     req.RequestID,
+				"requestStatus": map[string]any{"result": true, "code": 100},
+				"responseData":  map[string]any{"obsVersion": "30.2.0", "obsWebSocketVersion": "5.4.2"},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(u.Port())
+	require.NoError(t, err)
+	host, _, _ := strings.Cut(u.Host, ":")
+
+	connectingEntered := make(chan struct{})
+	releaseConnecting := make(chan struct{})
+	var enterOnce sync.Once
+	var mu sync.Mutex
+	var got []ConnectionState
+
+	client := NewClient(nil, func(st ClientStatus) {
+		if st.State == StateConnecting {
+			enterOnce.Do(func() { close(connectingEntered) })
+			<-releaseConnecting
+		}
+		mu.Lock()
+		got = append(got, st.State)
+		mu.Unlock()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx, host, port, ""))
+
+	select {
+	case <-connectingEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseConnecting)
+		t.Fatal("timed out waiting for StateConnecting callback")
+	}
+	// Yield so an unordered StateConnected goroutine overtakes StateConnecting.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseConnecting)
+	client.Disconnect()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []ConnectionState{StateConnecting, StateConnected, StateDisconnected}, got)
+}
+
+func TestOBSClientEventCallbacksAreStrictlyOrdered(t *testing.T) {
+	srv := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = sendEnvelope(conn, opHello, map[string]any{
+			"obsWebSocketVersion": "5.4.2",
+			"rpcVersion":          1,
+		})
+		if _, err := recvEnvelope(conn); err != nil {
+			return
+		}
+		_ = sendEnvelope(conn, opIdentified, map[string]any{"negotiatedRpcVersion": 1})
+		// Push two back-to-back mute transitions immediately after Identify.
+		_ = sendEnvelope(conn, opEvent, map[string]any{
+			"eventType": "InputMuteStateChanged",
+			"eventData": map[string]any{"inputName": "Mic/Aux", "inputMuted": true},
+		})
+		_ = sendEnvelope(conn, opEvent, map[string]any{
+			"eventType": "InputMuteStateChanged",
+			"eventData": map[string]any{"inputName": "Mic/Aux", "inputMuted": false},
+		})
+		for {
+			reqEnv, err := recvEnvelope(conn)
+			if err != nil {
+				return
+			}
+			if reqEnv.Op != opRequest {
+				continue
+			}
+			var req requestPayload
+			_ = json.Unmarshal(reqEnv.D, &req)
+			_ = sendEnvelope(conn, opRequestResponse, map[string]any{
+				"requestType":   req.RequestType,
+				"requestId":     req.RequestID,
+				"requestStatus": map[string]any{"result": true, "code": 100},
+				"responseData":  map[string]any{},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(u.Port())
+	require.NoError(t, err)
+	host, _, _ := strings.Cut(u.Host, ":")
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var mu sync.Mutex
+	var got []bool
+	done := make(chan struct{})
+	var doneOnce sync.Once
+
+	client := NewClient(func(ev Event) {
+		if ev.Type != "InputMuteStateChanged" {
+			return
+		}
+		muted, _ := ev.Data["inputMuted"].(bool)
+		if muted {
+			firstOnce.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+		mu.Lock()
+		got = append(got, muted)
+		n := len(got)
+		mu.Unlock()
+		if n == 2 {
+			doneOnce.Do(func() { close(done) })
+		}
+	}, nil)
+	defer client.Disconnect()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx, host, port, ""))
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseFirst)
+		t.Fatal("timed out waiting for first InputMuteStateChanged event")
+	}
+	// Yield so an unordered second event goroutine overtakes the first.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFirst)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for both InputMuteStateChanged events")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []bool{true, false}, got)
+}

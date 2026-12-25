@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/net/websocket"
+
+	"github.com/mrpoundsign/TownCrier/pkg/syncx"
 )
 
 const (
@@ -127,7 +129,8 @@ type Client struct {
 	reqCounter  atomic.Uint64
 	onEvent     func(Event)
 	onStatus    func(ClientStatus)
-	statusWG    sync.WaitGroup
+	statusFIFO  syncx.FIFO
+	eventFIFO   syncx.FIFO
 	closing     bool
 	manualClose bool
 
@@ -356,7 +359,8 @@ func (c *Client) Disconnect() {
 	cb := c.onStatus
 	c.mu.Unlock()
 
-	c.statusWG.Wait()
+	c.statusFIFO.Wait()
+	c.eventFIFO.Wait()
 	if cb != nil {
 		cb(st)
 	}
@@ -460,10 +464,7 @@ func (c *Client) readLoop(conn *websocket.Conn, gen uint64, dropCh chan struct{}
 			if ev.EventType != "" {
 				e := Event{Type: ev.EventType, Data: ev.EventData}
 				c.applyEventState(e)
-				if c.onEvent != nil {
-					cb := c.onEvent
-					go cb(e)
-				}
+				c.emitEvent(e)
 			}
 		}
 	}
@@ -501,6 +502,9 @@ func (c *Client) closeActiveConn(manual bool, waitErr error) {
 		waiters = append(waiters, ch)
 		delete(c.pending, id)
 	}
+	if wasConnected && onEv != nil && !closing {
+		c.eventFIFO.Enqueue(func() { onEv(Event{Type: "ObsDisconnected"}) })
+	}
 	c.mu.Unlock()
 
 	c.stateMu.Lock()
@@ -513,26 +517,25 @@ func (c *Client) closeActiveConn(manual bool, waitErr error) {
 	for _, ch := range waiters {
 		ch <- pendingResult{err: waitErr}
 	}
-	if wasConnected && onEv != nil && !closing {
-		go onEv(Event{Type: "ObsDisconnected"})
+}
+
+func (c *Client) emitEvent(ev Event) {
+	c.mu.RLock()
+	cb := c.onEvent
+	if cb != nil && !c.closing {
+		c.eventFIFO.Enqueue(func() { cb(ev) })
 	}
+	c.mu.RUnlock()
 }
 
 func (c *Client) setStatus(st ClientStatus) {
 	c.mu.Lock()
 	c.status = st
 	cb := c.onStatus
-	if cb == nil || c.closing {
-		c.mu.Unlock()
-		return
+	if cb != nil && !c.closing {
+		c.statusFIFO.Enqueue(func() { cb(st) })
 	}
-	c.statusWG.Add(1)
 	c.mu.Unlock()
-
-	go func() {
-		defer c.statusWG.Done()
-		cb(st)
-	}()
 }
 
 func sendEnvelope(conn *websocket.Conn, op int, data any) error {

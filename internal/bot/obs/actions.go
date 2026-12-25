@@ -114,9 +114,8 @@ func (c *Client) hydrateDiscovery() {
 	if active, rErr := c.Call(ctx, "GetRecordStatus", nil); rErr == nil {
 		c.setCachedRecordActiveIfUnknown(boolMapVal(active, "outputActive", false))
 	}
-	if c.IsConnected() && c.onEvent != nil {
-		cb := c.onEvent
-		cb(Event{
+	if c.IsConnected() {
+		c.emitEvent(Event{
 			Type: "Connected",
 			Data: map[string]any{"address": c.Status().Address},
 		})

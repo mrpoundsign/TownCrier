@@ -24,6 +24,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
+	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
@@ -3226,4 +3227,297 @@ func TestSessionCamelCaseVocabularyAutoNormalizationAndChatterIsolation(t *testi
 		t.Fatalf("expected aliased multi-term prompt regurgitation suppressed, got %+v", gotTranscripts)
 	}
 	trMu.Unlock()
+}
+
+func TestSessionOBSMuteSyncLateConnectingAndInFlightSupersede(t *testing.T) {
+	var (
+		obsMu        sync.Mutex
+		wsWriteMu    sync.Mutex
+		activeConn   *websocket.Conn
+		muteGate     chan struct{}
+		muteEntered  = make(chan struct{}, 8)
+		muteResponse = true
+		connReady    = make(chan struct{}, 4)
+	)
+	setMuteGate := func(block bool) chan struct{} {
+		obsMu.Lock()
+		defer obsMu.Unlock()
+		if block {
+			muteGate = make(chan struct{})
+			return muteGate
+		}
+		muteGate = nil
+		return nil
+	}
+
+	sendWS := func(c *websocket.Conn, op int, d any) {
+		rawD, _ := json.Marshal(d)
+		env, _ := json.Marshal(map[string]any{"op": op, "d": json.RawMessage(rawD)})
+		wsWriteMu.Lock()
+		_ = websocket.Message.Send(c, string(env))
+		wsWriteMu.Unlock()
+	}
+	pushOBSEvent := func(evType string, data map[string]any) {
+		obsMu.Lock()
+		c := activeConn
+		obsMu.Unlock()
+		if c != nil {
+			sendWS(c, 5, map[string]any{"eventType": evType, "eventData": data})
+		}
+	}
+
+	obsSrv := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		defer func() {
+			obsMu.Lock()
+			if activeConn == conn {
+				activeConn = nil
+			}
+			obsMu.Unlock()
+			_ = conn.Close()
+		}()
+		sendWS(conn, 0, map[string]any{"obsWebSocketVersion": "5.4.2", "rpcVersion": 1})
+		var idRaw string
+		if err := websocket.Message.Receive(conn, &idRaw); err != nil {
+			return
+		}
+		sendWS(conn, 2, map[string]any{"negotiatedRpcVersion": 1})
+		obsMu.Lock()
+		activeConn = conn
+		obsMu.Unlock()
+		select {
+		case connReady <- struct{}{}:
+		default:
+		}
+
+		for {
+			var raw string
+			if err := websocket.Message.Receive(conn, &raw); err != nil {
+				return
+			}
+			var env struct {
+				Op int             `json:"op"`
+				D  json.RawMessage `json:"d"`
+			}
+			_ = json.Unmarshal([]byte(raw), &env)
+			if env.Op != 6 {
+				continue
+			}
+			var req struct {
+				RequestType string `json:"requestType"`
+				RequestID   string `json:"requestId"`
+			}
+			_ = json.Unmarshal(env.D, &req)
+			switch req.RequestType {
+			case "GetVersion":
+				sendWS(conn, 7, map[string]any{
+					"requestType":   req.RequestType,
+					"requestId":     req.RequestID,
+					"requestStatus": map[string]any{"result": true, "code": 100},
+					"responseData":  map[string]any{"obsVersion": "30.2.3", "obsWebSocketVersion": "5.4.2"},
+				})
+			case "GetInputMute":
+				obsMu.Lock()
+				gate := muteGate
+				muted := muteResponse
+				obsMu.Unlock()
+				go func(reqType, reqID string, g chan struct{}, m bool) {
+					if g != nil {
+						select {
+						case muteEntered <- struct{}{}:
+						default:
+						}
+						<-g
+					}
+					sendWS(conn, 7, map[string]any{
+						"requestType":   reqType,
+						"requestId":     reqID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"inputMuted": m},
+					})
+				}(req.RequestType, req.RequestID, gate, muted)
+			case "GetInputList":
+				sendWS(conn, 7, map[string]any{
+					"requestType":   req.RequestType,
+					"requestId":     req.RequestID,
+					"requestStatus": map[string]any{"result": true, "code": 100},
+					"responseData":  map[string]any{"inputs": []any{map[string]any{"inputName": "Mic/Aux", "inputKind": "wasapi_input_capture"}}},
+				})
+			case "GetSceneList":
+				sendWS(conn, 7, map[string]any{
+					"requestType":   req.RequestType,
+					"requestId":     req.RequestID,
+					"requestStatus": map[string]any{"result": true, "code": 100},
+					"responseData":  map[string]any{"currentProgramSceneName": "Main", "scenes": []any{map[string]any{"sceneName": "Main"}}},
+				})
+			case "GetSceneTransitionList":
+				sendWS(conn, 7, map[string]any{
+					"requestType":   req.RequestType,
+					"requestId":     req.RequestID,
+					"requestStatus": map[string]any{"result": true, "code": 100},
+					"responseData":  map[string]any{"transitions": []any{map[string]any{"transitionName": "Fade"}}},
+				})
+			default:
+				sendWS(conn, 7, map[string]any{
+					"requestType":   req.RequestType,
+					"requestId":     req.RequestID,
+					"requestStatus": map[string]any{"result": true, "code": 100},
+					"responseData":  map[string]any{},
+				})
+			}
+		}
+	}))
+	defer obsSrv.Close()
+
+	u, err := url.Parse(obsSrv.URL)
+	if err != nil {
+		t.Fatalf("parse obs url: %v", err)
+	}
+	obsHost, obsPortStr, _ := strings.Cut(u.Host, ":")
+	obsPort, _ := strconv.Atoi(obsPortStr)
+
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.Audio.OBSMicMuteSyncEnabled = true
+	cfg.Audio.OBSMicMuteSyncInput = "Mic/Aux"
+	cfg.Bot.Enabled = false
+	cfg.Bot.OBS.Enabled = true
+	cfg.Bot.OBS.AutoReconnect = true
+	cfg.Bot.OBS.Host = obsHost
+	cfg.Bot.OBS.Port = obsPort
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	// 1. Block the initial GetInputMute(true) RPC on auto-connect, verify unrelated UpdateConfig does not abort it.
+	gate1 := setMuteGate(true)
+	defer func() {
+		select {
+		case <-gate1:
+		default:
+			close(gate1)
+		}
+	}()
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+	select {
+	case <-connReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OBS auto-connect")
+	}
+
+	select {
+	case <-muteEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first in-flight GetInputMute RPC")
+	}
+
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Audio.MicThresholdDB = -31
+	}); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+
+	setMuteGate(false)
+	close(gate1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !sess.IsOBSMicMuted() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sess.IsOBSMicMuted() {
+		t.Fatal("expected unrelated UpdateConfig not to abort in-flight GetInputMute=true hydration")
+	}
+
+	// 2. Block a second GetInputMute(true) RPC and send a live InputMuteStateChanged(false) while it is in flight;
+	// live unmute must win immediately and releasing the stale RPC must NOT re-mute.
+	obsMu.Lock()
+	muteResponse = true
+	obsMu.Unlock()
+	gate2 := setMuteGate(true)
+	defer func() {
+		select {
+		case <-gate2:
+		default:
+			close(gate2)
+		}
+	}()
+	sess.syncOBSMuteSyncForce(sess.Config(), true)
+	select {
+	case <-muteEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second in-flight GetInputMute RPC")
+	}
+
+	pushOBSEvent("InputMuteStateChanged", map[string]any{"inputName": "Mic/Aux", "inputMuted": false})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.IsOBSMicMuted() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sess.IsOBSMicMuted() {
+		t.Fatal("expected live InputMuteStateChanged(false) to clear mute while GetInputMute was in flight")
+	}
+
+	setMuteGate(false)
+	close(gate2)
+	time.Sleep(40 * time.Millisecond)
+	if sess.IsOBSMicMuted() {
+		t.Fatal("expected superseded in-flight GetInputMute=true response not to re-mute after live unmute")
+	}
+}
+
+func TestSessionEventDispatchedCallbacksAreStrictlyOrdered(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var mu sync.Mutex
+	var got []string
+	done := make(chan struct{})
+	var doneOnce sync.Once
+
+	sess.SetOnEventDispatched(func(ev *chat.Event, _ string) {
+		if ev.ID == "ev-1" {
+			firstOnce.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+		mu.Lock()
+		got = append(got, ev.ID)
+		n := len(got)
+		mu.Unlock()
+		if n == 2 {
+			doneOnce.Do(func() { close(done) })
+		}
+	})
+
+	if err := sess.DispatchEvent(&chat.Event{ID: "ev-1", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "first"}); err != nil {
+		t.Fatalf("DispatchEvent ev-1: %v", err)
+	}
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseFirst)
+		t.Fatal("timed out waiting for ev-1 callback")
+	}
+	if err := sess.DispatchEvent(&chat.Event{ID: "ev-2", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "bob", Text: "second"}); err != nil {
+		t.Fatalf("DispatchEvent ev-2: %v", err)
+	}
+	// Yield so an unordered ev-2 goroutine overtakes ev-1.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFirst)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for both dispatched callbacks")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0] != "ev-1" || got[1] != "ev-2" {
+		t.Fatalf("onEventDispatched order = %v, want [ev-1 ev-2]", got)
+	}
 }

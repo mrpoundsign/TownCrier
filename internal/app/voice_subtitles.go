@@ -410,65 +410,82 @@ func (s *Session) failOpenOBSMute() {
 	}
 }
 
+func (s *Session) cancelOBSMuteSyncLocked() {
+	if s.obsMuteSyncCancel != nil {
+		s.obsMuteSyncCancel()
+		s.obsMuteSyncCancel = nil
+	}
+}
+
+func (s *Session) cancelOBSMuteSync() {
+	s.obsMuteSyncMu.Lock()
+	s.obsMuteSyncGen.Add(1)
+	s.cancelOBSMuteSyncLocked()
+	s.obsMuteSyncMu.Unlock()
+}
+
 func (s *Session) syncOBSMuteSync(cfg *config.Config) {
 	s.syncOBSMuteSyncForce(cfg, false)
 }
 
 func (s *Session) syncOBSMuteSyncForce(cfg *config.Config, force bool) {
-	gen := s.obsMuteSyncGen.Add(1)
+	s.obsMuteSyncMu.Lock()
 	if cfg == nil || !cfg.EffectiveOBSMicMuteSyncEnabled() {
-		s.obsMuteSyncMu.Lock()
+		s.cancelOBSMuteSyncLocked()
+		s.obsMuteSyncGen.Add(1)
 		s.lastOBSMuteSyncKey = ""
-		s.obsMuteSyncMu.Unlock()
 		s.failOpenOBSMute()
+		s.obsMuteSyncMu.Unlock()
 		return
 	}
 	input := cfg.EffectiveOBSMicMuteSyncInput()
 	if input == "" {
-		s.obsMuteSyncMu.Lock()
+		s.cancelOBSMuteSyncLocked()
+		s.obsMuteSyncGen.Add(1)
 		s.lastOBSMuteSyncKey = ""
-		s.obsMuteSyncMu.Unlock()
 		s.failOpenOBSMute()
+		s.obsMuteSyncMu.Unlock()
 		return
 	}
 	client := s.OBSClient()
 	if client == nil || !client.IsConnected() {
-		s.obsMuteSyncMu.Lock()
+		s.cancelOBSMuteSyncLocked()
+		s.obsMuteSyncGen.Add(1)
 		s.lastOBSMuteSyncKey = ""
-		s.obsMuteSyncMu.Unlock()
 		// Fail-open: default to open mic when OBS is disconnected.
 		s.failOpenOBSMute()
+		s.obsMuteSyncMu.Unlock()
 		return
 	}
 
 	key := strings.ToLower(input)
-	s.obsMuteSyncMu.Lock()
 	if !force && s.lastOBSMuteSyncKey == key {
 		s.obsMuteSyncMu.Unlock()
 		return
 	}
+	s.cancelOBSMuteSyncLocked()
 	s.lastOBSMuteSyncKey = key
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	s.obsMuteSyncCancel = cancel
+	gen := s.obsMuteSyncGen.Add(1)
 	s.obsMuteSyncMu.Unlock()
 
-	queryMute := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	go func() {
 		defer cancel()
 		muted, err := client.GetInputMute(ctx, input)
-		if s.obsMuteSyncGen.Load() != gen {
+		s.obsMuteSyncMu.Lock()
+		if s.obsMuteSyncGen.Load() != gen || ctx.Err() != nil {
+			s.obsMuteSyncMu.Unlock()
 			return
 		}
 		if err != nil {
 			// Fail-open if source is missing or query fails.
 			s.failOpenOBSMute()
-			return
+		} else {
+			s.applyOBSMuteTarget(muted)
 		}
-		s.applyOBSMuteTarget(muted)
-	}
-	if testing.Testing() {
-		queryMute()
-	} else {
-		go queryMute()
-	}
+		s.obsMuteSyncMu.Unlock()
+	}()
 }
 
 func (s *Session) handleOBSStatusForVoiceSubtitles(st obs.ClientStatus) {
@@ -476,11 +493,12 @@ func (s *Session) handleOBSStatusForVoiceSubtitles(st obs.ClientStatus) {
 		s.syncOBSMuteSyncForce(s.Config(), true)
 		return
 	}
-	s.obsMuteSyncGen.Add(1)
 	s.obsMuteSyncMu.Lock()
+	s.cancelOBSMuteSyncLocked()
+	s.obsMuteSyncGen.Add(1)
 	s.lastOBSMuteSyncKey = ""
-	s.obsMuteSyncMu.Unlock()
 	s.failOpenOBSMute()
+	s.obsMuteSyncMu.Unlock()
 }
 
 func (s *Session) handleOBSEventForVoiceSubtitles(ev obs.Event) {
@@ -499,8 +517,11 @@ func (s *Session) handleOBSEventForVoiceSubtitles(ev obs.Event) {
 			return
 		}
 		muted, _ := ev.Data["inputMuted"].(bool)
+		s.obsMuteSyncMu.Lock()
+		s.cancelOBSMuteSyncLocked()
 		s.obsMuteSyncGen.Add(1)
 		s.applyOBSMuteTarget(muted)
+		s.obsMuteSyncMu.Unlock()
 	case "InputNameChanged":
 		oldName, _ := ev.Data["oldInputName"].(string)
 		newName, _ := ev.Data["inputName"].(string)
@@ -521,8 +542,11 @@ func (s *Session) handleOBSEventForVoiceSubtitles(ev obs.Event) {
 	case "InputRemoved":
 		inputName, _ := ev.Data["inputName"].(string)
 		if strings.EqualFold(strings.TrimSpace(inputName), target) {
+			s.obsMuteSyncMu.Lock()
+			s.cancelOBSMuteSyncLocked()
 			s.obsMuteSyncGen.Add(1)
 			s.failOpenOBSMute()
+			s.obsMuteSyncMu.Unlock()
 		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
+	"github.com/mrpoundsign/TownCrier/pkg/syncx"
 )
 
 // ConnectionStatus represents the live YouTube connection state.
@@ -136,6 +137,7 @@ type Connector struct {
 	onEvent            func(event *chat.Event)
 	onModeration       func(modEvent *chat.ModerationEvent)
 	onStatusChange     func(status ConnectionStatus, detail string)
+	statusFIFO         syncx.FIFO
 }
 
 // NewConnector creates a new YouTube Live connector.
@@ -376,7 +378,7 @@ func (c *Connector) updateStatus(status ConnectionStatus, detail string) {
 func (c *Connector) updateStatusLocked(status ConnectionStatus, detail string) {
 	c.status = status
 	if fn := c.onStatusChange; fn != nil {
-		go fn(status, detail)
+		c.statusFIFO.Enqueue(func() { fn(status, detail) })
 	}
 }
 
