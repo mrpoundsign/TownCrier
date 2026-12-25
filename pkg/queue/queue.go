@@ -13,6 +13,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/syncx"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
@@ -78,6 +79,7 @@ type Queue struct {
 	extraFinished []func(item *Item)
 	extraDepth    []func(depth int)
 	extraState    []func(paused, panicked bool)
+	depthFIFO     syncx.FIFO
 }
 
 // NewQueue creates a new Priority Speech Queue and starts the background dispatcher.
@@ -592,17 +594,14 @@ func (q *Queue) CancelMessage(targetMessageID string) {
 	q.chatQueue, removed = filterOutIDWithRemoved(q.chatQueue, targetMessageID, removed)
 
 	depth := len(q.eventsQueue) + len(q.chatQueue)
-	depthFn := q.onDepthChanged
 	outcomeFn := q.onItemOutcome
+	q.notifyDepthLocked(depth)
 	q.mu.Unlock()
 
 	if outcomeFn != nil {
 		for _, it := range removed {
 			outcomeFn(it, false, "dropped_moderation", "Removed from queue by message deletion")
 		}
-	}
-	if depthFn != nil {
-		go depthFn(depth)
 	}
 }
 
@@ -625,17 +624,14 @@ func (q *Queue) CancelUser(platform string, targetUserID string) {
 	q.chatQueue, removed = filterOutUserWithRemoved(q.chatQueue, platform, targetUserID, removed)
 
 	depth := len(q.eventsQueue) + len(q.chatQueue)
-	depthFn := q.onDepthChanged
 	outcomeFn := q.onItemOutcome
+	q.notifyDepthLocked(depth)
 	q.mu.Unlock()
 
 	if outcomeFn != nil {
 		for _, it := range removed {
 			outcomeFn(it, false, "dropped_moderation", "Removed from queue by user ban/timeout")
 		}
-	}
-	if depthFn != nil {
-		go depthFn(depth)
 	}
 }
 
@@ -655,17 +651,14 @@ func (q *Queue) CancelAllForPlatform(platform string) {
 	q.chatQueue, removed = filterOutPlatformWithRemoved(q.chatQueue, platform, removed)
 
 	depth := len(q.eventsQueue) + len(q.chatQueue)
-	depthFn := q.onDepthChanged
 	outcomeFn := q.onItemOutcome
+	q.notifyDepthLocked(depth)
 	q.mu.Unlock()
 
 	if outcomeFn != nil {
 		for _, it := range removed {
 			outcomeFn(it, false, "dropped_moderation", "Removed from queue by platform clear_chat")
 		}
-	}
-	if depthFn != nil {
-		go depthFn(depth)
 	}
 }
 
@@ -796,14 +789,14 @@ func (q *Queue) notifyDepthLocked(depth int) {
 	fn := q.onDepthChanged
 	extras := slices.Clone(q.extraDepth)
 	if fn != nil || len(extras) > 0 {
-		go func() {
+		q.depthFIFO.Enqueue(func() {
 			if fn != nil {
 				fn(depth)
 			}
 			for _, ex := range extras {
 				ex(depth)
 			}
-		}()
+		})
 	}
 }
 

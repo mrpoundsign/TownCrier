@@ -14,6 +14,7 @@ import (
 
 	"github.com/gempir/go-twitch-irc/v4"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
+	"github.com/mrpoundsign/TownCrier/pkg/syncx"
 	"golang.org/x/net/websocket"
 )
 
@@ -129,6 +130,7 @@ type Connector struct {
 	onAutoModHold    func(holdEvent *AutoModHoldEvent)
 	onStatusChange   func(status ConnectionStatus, detail string)
 	onStreamLive     func(live bool)
+	statusFIFO       syncx.FIFO
 }
 
 const maxSeenEventIDs = 256
@@ -546,14 +548,14 @@ func (c *Connector) setStreamLiveLocked(live bool) {
 		}
 	}
 	if fn := c.onStreamLive; fn != nil {
-		go fn(live)
+		c.statusFIFO.Enqueue(func() { fn(live) })
 	}
 }
 
 func (c *Connector) updateStatusLocked(status ConnectionStatus, detail string) {
 	c.status = status
 	if fn := c.onStatusChange; fn != nil {
-		go fn(status, detail)
+		c.statusFIFO.Enqueue(func() { fn(status, detail) })
 	}
 }
 

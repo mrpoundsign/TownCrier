@@ -1024,3 +1024,54 @@ func TestComputePollSleepRateLimitAndRetryAfter(t *testing.T) {
 		t.Errorf("parseRetryAfterHeader(HTTP-date) = %v, expected in (0, 6s]", got)
 	}
 }
+
+func TestConnectorStatusCallbacksAreStrictlyOrdered(t *testing.T) {
+	t.Parallel()
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var mu sync.Mutex
+	var got []ConnectionStatus
+	done := make(chan struct{})
+	var doneOnce sync.Once
+
+	conn := NewConnector(nil, nil, func(st ConnectionStatus, _ string) {
+		if st == StatusWaitingForStream {
+			firstOnce.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+		mu.Lock()
+		got = append(got, st)
+		n := len(got)
+		mu.Unlock()
+		if n == 2 {
+			doneOnce.Do(func() { close(done) })
+		}
+	})
+
+	conn.mu.Lock()
+	conn.updateStatusLocked(StatusWaitingForStream, "@creator")
+	conn.updateStatusLocked(StatusConnected, "@creator")
+	conn.mu.Unlock()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseFirst)
+		t.Fatal("timed out waiting for StatusWaitingForStream callback")
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFirst)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for both status callbacks")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0] != StatusWaitingForStream || got[1] != StatusConnected {
+		t.Fatalf("status callback order = %v, want [%s %s]", got, StatusWaitingForStream, StatusConnected)
+	}
+}

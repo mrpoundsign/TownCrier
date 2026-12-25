@@ -35,6 +35,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/syncx"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
@@ -185,7 +186,9 @@ type Session struct {
 	sttUttGen              atomic.Uint64
 	obsMuteSyncGen         atomic.Uint64
 	obsMuteSyncMu          sync.Mutex
+	obsMuteSyncCancel      context.CancelFunc
 	lastOBSMuteSyncKey     string
+	eventDispatchFIFO      syncx.FIFO
 	micMuted               atomic.Bool
 	obsMicMuted            atomic.Bool
 	micManualOverride      atomic.Bool
@@ -950,6 +953,7 @@ func (s *Session) Stop() error {
 
 	s.stopIdleMonitor()
 	s.stopOAuthBackgroundRefresh()
+	s.cancelOBSMuteSync()
 	if micMon != nil {
 		micMon.Stop()
 	}
@@ -1018,6 +1022,7 @@ func (s *Session) Close() error {
 
 	s.stopIdleMonitor()
 	s.stopOAuthBackgroundRefresh()
+	s.cancelOBSMuteSync()
 	if micMon != nil {
 		micMon.Stop()
 	}
@@ -1770,6 +1775,22 @@ func (s *Session) SetOnEventDispatched(fn func(event *chat.Event, voiceID string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onEventDispatched = fn
+}
+
+func (s *Session) emitEventDispatched(event *chat.Event, rawText string, rawEmotes []chat.EmoteSpan, voiceID string) {
+	s.mu.RLock()
+	onDispatched := s.onEventDispatched
+	if onDispatched != nil {
+		evCopy := *event
+		if rawText != "" {
+			evCopy.Text = rawText
+		}
+		evCopy.EmoteSpans = rawEmotes
+		s.eventDispatchFIFO.Enqueue(func() {
+			onDispatched(&evCopy, voiceID)
+		})
+	}
+	s.mu.RUnlock()
 }
 
 // SetPlayer attaches or updates the audio playback device.
@@ -3998,18 +4019,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	if !cfg.TTS.Enabled {
 		log.Printf("[Session] Event passed filters but TTS is disabled: user=%q", event.UserName)
 		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeTTSDisabled, "TTS disabled in settings"))
-
-		s.mu.RLock()
-		onDispatched := s.onEventDispatched
-		s.mu.RUnlock()
-		if onDispatched != nil {
-			evCopy := *event
-			if rawText != "" {
-				evCopy.Text = rawText
-			}
-			evCopy.EmoteSpans = rawEmotes
-			go onDispatched(&evCopy, resolved.VoiceID)
-		}
+		s.emitEventDispatched(event, rawText, rawEmotes, resolved.VoiceID)
 		return nil
 	}
 
@@ -4023,18 +4033,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		log.Printf("[Session] Event passed filters but TTS output is inactive (%s): user=%q", mode, event.UserName)
 		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeTTSDisabled, reason))
 		_ = s.PlayAlertSound(false)
-
-		s.mu.RLock()
-		onDispatched := s.onEventDispatched
-		s.mu.RUnlock()
-		if onDispatched != nil {
-			evCopy := *event
-			if rawText != "" {
-				evCopy.Text = rawText
-			}
-			evCopy.EmoteSpans = rawEmotes
-			go onDispatched(&evCopy, resolved.VoiceID)
-		}
+		s.emitEventDispatched(event, rawText, rawEmotes, resolved.VoiceID)
 		return nil
 	}
 
@@ -4080,18 +4079,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		s.router.RecordChatterVoice(event, resolved.VoiceID)
 	}
 
-	s.mu.RLock()
-	onDispatched := s.onEventDispatched
-	s.mu.RUnlock()
-	if onDispatched != nil {
-		evCopy := *event
-		if rawText != "" {
-			evCopy.Text = rawText
-		}
-		evCopy.EmoteSpans = rawEmotes
-		go onDispatched(&evCopy, resolved.VoiceID)
-	}
-
+	s.emitEventDispatched(event, rawText, rawEmotes, resolved.VoiceID)
 	return nil
 }
 

@@ -17,6 +17,7 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
+	"github.com/mrpoundsign/TownCrier/pkg/syncx"
 )
 
 // ConnectionStatus represents the live Kick Pusher connection state.
@@ -247,6 +248,7 @@ type Connector struct {
 	onModeration        func(modEvent *chat.ModerationEvent)
 	onStatusChange      func(status ConnectionStatus, detail string)
 	onStreamStateChange func(live bool)
+	statusFIFO          syncx.FIFO
 	checkLiveFn         func(ctx context.Context, slug string) (bool, error)
 	checkFollowerFn     func(ctx context.Context, slug, username string) (bool, time.Time, error)
 	followerCache       map[string]followerCacheEntry
@@ -526,7 +528,7 @@ func (c *Connector) updateStatusLocked(status ConnectionStatus, detail string) {
 	c.status = status
 	c.statusDetail = detail
 	if fn := c.onStatusChange; fn != nil {
-		go fn(status, detail)
+		c.statusFIFO.Enqueue(func() { fn(status, detail) })
 	}
 }
 

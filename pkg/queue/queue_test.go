@@ -1517,3 +1517,60 @@ func TestQueueSubmitPlaybackCleanupCannotRelatchAfterResume(t *testing.T) {
 		t.Fatal("expected second item to enqueue samples into DevicePlayer (IsPlaying() == true before Stop)")
 	}
 }
+
+func TestQueueDepthCallbacksAreStrictlyOrdered(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	q := NewQueue(&mockPlayer{}, &mockEngine{}, func() *config.Config { return cfg })
+	defer q.Close()
+	q.Pause()
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var mu sync.Mutex
+	var got []int
+	done := make(chan struct{})
+	var doneOnce sync.Once
+
+	q.SetOnQueueDepthChanged(func(depth int) {
+		if depth == 1 {
+			firstOnce.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+		mu.Lock()
+		got = append(got, depth)
+		n := len(got)
+		mu.Unlock()
+		if n == 2 {
+			doneOnce.Do(func() { close(done) })
+		}
+	})
+
+	if err := q.Enqueue(&Item{ID: "fifo-1", Text: "Hello", VoiceID: "af_bella", Speed: 1.0}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseFirst)
+		t.Fatal("timed out waiting for depth=1 callback")
+	}
+
+	q.Clear()
+	// Yield so an unordered depth=0 goroutine overtakes depth=1.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFirst)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for both depth callbacks")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0] != 1 || got[1] != 0 {
+		t.Fatalf("depth callback order = %v, want [1 0]", got)
+	}
+}
