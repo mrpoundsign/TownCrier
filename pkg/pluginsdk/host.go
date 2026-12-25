@@ -105,7 +105,9 @@ func (h *Host) HasGrantedCapability(capName string) bool {
 		return false
 	}
 	h.metaMu.RLock()
-	if len(h.grantedCaps) > 0 {
+	isLegacyHost := h.hostAPIVersion == nil ||
+		(h.hostAPIVersion.GetMajor() == 1 && h.hostAPIVersion.GetMinor() < 7)
+	if len(h.grantedCaps) > 0 || !isLegacyHost {
 		_, ok := h.grantedCaps[c]
 		h.metaMu.RUnlock()
 		return ok

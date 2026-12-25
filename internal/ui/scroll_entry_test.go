@@ -150,3 +150,63 @@ func TestScrollPassEntry_AccordionAndVariants(t *testing.T) {
 		prevY = panelScroll.Offset.Y
 	}
 }
+
+func TestScrollPassEntry_FormTraversalAndReadOnlyScroll(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("TestFormScrollPass")
+
+	single := NewScrollPassEntry()
+	multi := NewScrollPassMultiLineEntry()
+	pass := NewScrollPassPasswordEntry()
+	form := widget.NewForm(
+		widget.NewFormItem("Single", single),
+		widget.NewFormItem("Multi", multi),
+		widget.NewFormItem("Password", pass),
+	)
+	vbox := container.NewVBox(form)
+	for range 30 {
+		vbox.Add(widget.NewLabel("Filler row"))
+	}
+	// Plain container.NewVScroll without explicit SetParentScroll tests findEnclosingScroll(*widget.Form).
+	panelScroll := container.NewVScroll(vbox)
+	w.SetContent(panelScroll)
+	w.Resize(fyne.NewSize(360, 180))
+
+	prevY := panelScroll.Offset.Y
+	for name, ent := range map[string]*ScrollPassEntry{
+		"single":   single,
+		"multi":    multi,
+		"password": pass,
+	} {
+		target := lastScrollableChild(t, ent)
+		target.Scrolled(&fyne.ScrollEvent{Scrolled: fyne.NewDelta(0, -40)})
+		if panelScroll.Offset.Y <= prevY {
+			t.Errorf("%s entry inside Form did not forward scroll: prev=%v got=%v", name, prevY, panelScroll.Offset.Y)
+		}
+		prevY = panelScroll.Offset.Y
+	}
+
+	// Disabled multi-line entry with readOnlyScroll routes wheel events to innerScroll, not outer scroll.
+	var innerScrolled bool
+	var outerScrolled bool
+	logEnt := NewScrollPassMultiLineEntry()
+	logEnt.SetReadOnlyScroll(true)
+	logEnt.Disable()
+	logEnt.innerScroll = &recordingScrollable{onScroll: func() { innerScrolled = true }}
+	logEnt.SetParentScroll(&recordingScrollable{onScroll: func() { outerScrolled = true }})
+	logEnt.handleScrolled(&fyne.ScrollEvent{Scrolled: fyne.NewDelta(0, -40)})
+	if !innerScrolled || outerScrolled {
+		t.Errorf("expected read-only disabled entry to scroll inner=%v outer=%v, want inner=true outer=false", innerScrolled, outerScrolled)
+	}
+}
+
+type recordingScrollable struct {
+	onScroll func()
+}
+
+func (r *recordingScrollable) Scrolled(*fyne.ScrollEvent) {
+	if r.onScroll != nil {
+		r.onScroll()
+	}
+}

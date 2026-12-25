@@ -878,11 +878,54 @@ func TestSessionPluginOverlayMediaValidationSanitizationAndStorage(t *testing.T)
 			require.NotContains(t, gotStr, "onload=")
 			require.NotContains(t, gotStr, "javascript:")
 
+			// Rejects spoofed non-SVG bytes whose content type does not match extension.
+			_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "cup", "cup.png", []byte("not a real png"))
+			require.Error(t, err)
+
 			// Deletes cleanly.
 			require.NoError(t, sess.DeletePluginOverlayMedia("com.example.jar", "jar", "cup"))
 			_, _, found, err = sess.GetPluginOverlayMedia("com.example.jar", "jar", "cup")
 			require.NoError(t, err)
 			require.False(t, found)
+
+			// Distinct field keys sharing a dotted prefix (logo vs logo.v2) must not collide.
+			pngBytes := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d}
+			_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "logo.v2", "v2.png", pngBytes)
+			require.NoError(t, err)
+			_, _, found, err = sess.GetPluginOverlayMedia("com.example.jar", "jar", "logo")
+			require.NoError(t, err)
+			require.False(t, found, "reading logo must not match logo.v2.png")
+			_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "logo", "logo.svg", dirtySVG)
+			require.NoError(t, err)
+			ctV2, gotV2, foundV2, err := sess.GetPluginOverlayMedia("com.example.jar", "jar", "logo.v2")
+			require.NoError(t, err)
+			require.True(t, foundV2)
+			require.Equal(t, "image/png", ctV2)
+			require.Equal(t, pngBytes, gotV2)
+			require.NoError(t, sess.DeletePluginOverlayMedia("com.example.jar", "jar", "logo"))
+			_, _, foundV2, err = sess.GetPluginOverlayMedia("com.example.jar", "jar", "logo.v2")
+			require.NoError(t, err)
+			require.True(t, foundV2, "deleting logo must not remove logo.v2.png")
+
+			// Spoofed PNG upload must not overwrite existing valid PNG.
+			_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "logo.v2", "bad.png", []byte("plain text"))
+			require.Error(t, err)
+			_, gotV2, foundV2, err = sess.GetPluginOverlayMedia("com.example.jar", "jar", "logo.v2")
+			require.NoError(t, err)
+			require.True(t, foundV2)
+			require.Equal(t, pngBytes, gotV2)
+
+			// On disk store, failing rename (directory blocking targetPath) preserves previous variant.
+			if sess.pluginMediaDir != "" {
+				blocker := filepath.Join(sess.pluginMediaDir, "com.example.jar", "jar", "logo.v2.svg")
+				require.NoError(t, os.MkdirAll(blocker, 0o755))
+				_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "logo.v2", "replace.svg", dirtySVG)
+				require.Error(t, err)
+				_, gotV2, foundV2, err = sess.GetPluginOverlayMedia("com.example.jar", "jar", "logo.v2")
+				require.NoError(t, err)
+				require.True(t, foundV2, "failed replacement must preserve existing logo.v2.png")
+				require.Equal(t, pngBytes, gotV2)
+			}
 		})
 	}
 }

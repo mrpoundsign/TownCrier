@@ -2,7 +2,10 @@ package ws
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -162,11 +165,53 @@ type Server struct {
 	sbHandler               http.Handler
 
 	overlaySubsMu    sync.Mutex
-	overlaySubs      map[uint64]chan OverlayStreamEvent
+	overlaySubs      map[uint64]*overlaySubscriber
 	overlaySubSeq    uint64
 	subtitleSubs     map[uint64]chan SubtitleEvent
 	subtitleSubSeq   uint64
 	pluginLastEvents map[string]map[string]PluginOverlayEvent
+}
+
+const overlayAuthCookieName = "tc_overlay_auth"
+
+func overlayAuthCookieValue(expected string) string {
+	mac := hmac.New(sha256.New, []byte(expected))
+	_, _ = mac.Write([]byte("towncrier-overlay-auth-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+type overlaySubscriber struct {
+	ch            chan OverlayStreamEvent
+	pluginUUID    string
+	pendingMu     sync.Mutex
+	pendingReload map[string]uint64
+	reloadNotify  chan struct{}
+}
+
+func (sub *overlaySubscriber) queuePendingReload(pluginUUID string, generation uint64) {
+	sub.pendingMu.Lock()
+	if sub.pendingReload == nil {
+		sub.pendingReload = make(map[string]uint64)
+	}
+	if cur, exists := sub.pendingReload[pluginUUID]; !exists || generation >= cur {
+		sub.pendingReload[pluginUUID] = generation
+	}
+	sub.pendingMu.Unlock()
+	select {
+	case sub.reloadNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (sub *overlaySubscriber) takePendingReloads() map[string]uint64 {
+	sub.pendingMu.Lock()
+	defer sub.pendingMu.Unlock()
+	if len(sub.pendingReload) == 0 {
+		return nil
+	}
+	out := sub.pendingReload
+	sub.pendingReload = nil
+	return out
 }
 
 // NewServer creates a new WebSocket & HTTP control server bound to the given Controller.
@@ -181,22 +226,36 @@ func NewServer(ctrl Controller) *Server {
 		overlayMode:             "unified",
 		subtitlesOverlayEnabled: true,
 		clients:                 make(map[*wsClient]struct{}),
-		overlaySubs:             make(map[uint64]chan OverlayStreamEvent),
+		overlaySubs:             make(map[uint64]*overlaySubscriber),
 		subtitleSubs:            make(map[uint64]chan SubtitleEvent),
 		pluginLastEvents:        make(map[string]map[string]PluginOverlayEvent),
 	}
 }
 
-func (s *Server) addOverlayStreamChan(ch chan OverlayStreamEvent) uint64 {
+func (s *Server) addOverlaySubscriber(ch chan OverlayStreamEvent, pluginUUID string) (uint64, *overlaySubscriber) {
+	sub := &overlaySubscriber{
+		ch:           ch,
+		pluginUUID:   strings.TrimSpace(pluginUUID),
+		reloadNotify: make(chan struct{}, 1),
+	}
 	s.overlaySubsMu.Lock()
 	defer s.overlaySubsMu.Unlock()
 	if s.overlaySubs == nil {
-		s.overlaySubs = make(map[uint64]chan OverlayStreamEvent)
+		s.overlaySubs = make(map[uint64]*overlaySubscriber)
 	}
 	s.overlaySubSeq++
 	id := s.overlaySubSeq
-	s.overlaySubs[id] = ch
+	s.overlaySubs[id] = sub
+	return id, sub
+}
+
+func (s *Server) addOverlayStreamChan(ch chan OverlayStreamEvent) uint64 {
+	id, _ := s.addOverlaySubscriber(ch, "")
 	return id
+}
+
+func (s *Server) addPluginOverlaySubscriber(ch chan OverlayStreamEvent, pluginUUID string) (uint64, *overlaySubscriber) {
+	return s.addOverlaySubscriber(ch, pluginUUID)
 }
 
 func (s *Server) removeOverlayStreamChan(id uint64) {
@@ -210,9 +269,9 @@ func (s *Server) removeOverlayStreamChan(id uint64) {
 func (s *Server) BroadcastOverlayReload() {
 	s.overlaySubsMu.Lock()
 	ev := OverlayStreamEvent{Kind: "reload"}
-	for _, ch := range s.overlaySubs {
+	for _, sub := range s.overlaySubs {
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 		}
 	}
@@ -232,9 +291,9 @@ func (s *Server) BroadcastOverlayReload() {
 func (s *Server) BroadcastOverlayChatReload(sessionID int64) {
 	s.overlaySubsMu.Lock()
 	ev := OverlayStreamEvent{Kind: "chat_reload", SessionID: sessionID}
-	for _, ch := range s.overlaySubs {
+	for _, sub := range s.overlaySubs {
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 		}
 	}
@@ -251,9 +310,9 @@ func (s *Server) BroadcastOverlayTikTokLikes(channel string, total int) {
 			Total:   max(0, total),
 		},
 	}
-	for _, ch := range s.overlaySubs {
+	for _, sub := range s.overlaySubs {
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 		}
 	}
@@ -314,9 +373,12 @@ func (s *Server) BroadcastPluginEvent(pluginUUID, eventName, jsonPayload string)
 			}
 		}
 	}
-	for _, ch := range s.overlaySubs {
+	for _, sub := range s.overlaySubs {
+		if sub.pluginUUID != "" && sub.pluginUUID != pluginUUID {
+			continue
+		}
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 		}
 	}
@@ -333,10 +395,11 @@ func (s *Server) BroadcastPluginStyle(pluginUUID, widgetID string, style config.
 	if style.Values != nil {
 		styleCopy.Values = maps.Clone(style.Values)
 	}
+	cleanUUID := strings.TrimSpace(pluginUUID)
 	ev := OverlayStreamEvent{
 		Kind: "plugin_style",
 		PluginStyle: &PluginOverlayStyleEvent{
-			PluginUUID: strings.TrimSpace(pluginUUID),
+			PluginUUID: cleanUUID,
 			WidgetID:   strings.TrimSpace(widgetID),
 			Style:      styleCopy,
 			HostTheme:  maps.Clone(hostTheme),
@@ -344,9 +407,12 @@ func (s *Server) BroadcastPluginStyle(pluginUUID, widgetID string, style config.
 	}
 	s.overlaySubsMu.Lock()
 	defer s.overlaySubsMu.Unlock()
-	for _, ch := range s.overlaySubs {
+	for _, sub := range s.overlaySubs {
+		if sub.pluginUUID != "" && sub.pluginUUID != cleanUUID {
+			continue
+		}
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 		}
 	}
@@ -386,10 +452,14 @@ func (s *Server) BroadcastPluginReloaded(pluginUUID string, generation uint64) {
 	}
 	s.overlaySubsMu.Lock()
 	defer s.overlaySubsMu.Unlock()
-	for _, ch := range s.overlaySubs {
+	for _, sub := range s.overlaySubs {
+		if sub.pluginUUID != "" && sub.pluginUUID != uuid {
+			continue
+		}
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
+			sub.queuePendingReload(uuid, generation)
 		}
 	}
 }
@@ -837,19 +907,19 @@ func (s *Server) broadcastEnvelope(env *controlv1.ServerEnvelope) {
 	}
 }
 
-func (s *Server) checkAuth(r *http.Request) bool {
+func (s *Server) checkTokenAuth(r *http.Request) (ok bool, viaQuery bool) {
 	s.mu.RLock()
 	expected := s.authToken
 	s.mu.RUnlock()
 
 	if expected == "" {
-		return true
+		return true, false
 	}
 
 	// Check ?token= query parameter
 	if qToken := strings.TrimSpace(r.URL.Query().Get("token")); qToken != "" {
 		if subtle.ConstantTimeCompare([]byte(qToken), []byte(expected)) == 1 {
-			return true
+			return true, true
 		}
 	}
 
@@ -858,14 +928,42 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	if rest, ok := strings.CutPrefix(authHeader, "Bearer "); ok {
 		token := strings.TrimSpace(rest)
 		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
-			return true
+			return true, false
 		}
 	}
 	if subtle.ConstantTimeCompare([]byte(authHeader), []byte(expected)) == 1 {
-		return true
+		return true, false
 	}
 
-	return false
+	return false, false
+}
+
+func (s *Server) checkCookieAuth(r *http.Request) bool {
+	s.mu.RLock()
+	expected := s.authToken
+	host := s.host
+	s.mu.RUnlock()
+
+	if expected == "" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	cookie, err := r.Cookie(overlayAuthCookieName)
+	if err != nil || cookie == nil || strings.TrimSpace(cookie.Value) == "" {
+		return false
+	}
+	want := overlayAuthCookieValue(expected)
+	return subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(want)) == 1
+}
+
+func (s *Server) checkAuth(r *http.Request) bool {
+	ok, _ := s.checkTokenAuth(r)
+	return ok
 }
 
 func (s *Server) withAuthNoCORS(next http.Handler) http.Handler {
@@ -911,18 +1009,29 @@ func (s *Server) withCORSAndAuth(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Add("Vary", "Origin")
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if !s.checkAuth(r) {
+		ok, viaQuery := s.checkTokenAuth(r)
+		if !ok && !s.checkCookieAuth(r) {
 			s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
 				Ok:    false,
 				Error: "unauthorized: invalid or missing auth token",
 			})
 			return
+		}
+		if expected != "" && viaQuery {
+			http.SetCookie(w, &http.Cookie{
+				Name:     overlayAuthCookieName,
+				Value:    overlayAuthCookieValue(expected),
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+				Secure:   r.TLS != nil,
+			})
 		}
 		next.ServeHTTP(w, r)
 	})

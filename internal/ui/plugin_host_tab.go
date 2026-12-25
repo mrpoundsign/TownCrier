@@ -312,6 +312,7 @@ func (h *PluginTabHost) showStatusPanel(state pluginhost.RunState, msg string) {
 			body = strings.Join(lines, "\n")
 		}
 		entry := NewScrollPassMultiLineEntry()
+		entry.SetReadOnlyScroll(true)
 		entry.SetText(body)
 		entry.Disable()
 		dlg := dialog.NewCustom("Plugin Logs — "+h.pluginName, "Close", newPanelVScroll(entry), h.window)

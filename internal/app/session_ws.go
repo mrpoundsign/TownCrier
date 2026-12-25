@@ -706,6 +706,69 @@ func (s *Session) pluginMediaMemKey(pluginUUID, widgetID, fieldKey string) strin
 	return pluginUUID + "/" + widgetID + "/" + fieldKey
 }
 
+func validatePluginOverlayMediaContent(ext, expectedMIME string, data []byte) error {
+	detected := http.DetectContentType(data)
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+		if detected != expectedMIME {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	case ".wav":
+		isWAV := detected == "audio/wave" || (len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WAVE")))
+		if !isWAV {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	case ".ogg":
+		if detected != "application/ogg" && !bytes.HasPrefix(data, []byte("OggS")) {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	case ".webm":
+		if !bytes.HasPrefix(data, []byte{0x1a, 0x45, 0xdf, 0xa3}) {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	case ".mp3":
+		isMP3 := detected == "audio/mpeg" || bytes.HasPrefix(data, []byte("ID3")) || (len(data) >= 2 && data[0] == 0xff && data[1]&0xe0 == 0xe0)
+		if !isMP3 {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	case ".woff":
+		if !bytes.HasPrefix(data, []byte("wOFF")) {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	case ".woff2":
+		if !bytes.HasPrefix(data, []byte("wOF2")) {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	case ".ttf":
+		isTTF := len(data) >= 4 && (bytes.Equal(data[:4], []byte{0x00, 0x01, 0x00, 0x00}) || bytes.Equal(data[:4], []byte("true")) || bytes.Equal(data[:4], []byte("typ1")))
+		if !isTTF {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	case ".otf":
+		if !bytes.HasPrefix(data, []byte("OTTO")) {
+			return fmt.Errorf("media content type %q does not match extension %q", detected, ext)
+		}
+	}
+	return nil
+}
+
+func pluginMediaFileMatchesField(name, fkey string) (ext, mimeType string, ok bool) {
+	rawExt := filepath.Ext(name)
+	if rawExt == "" {
+		return "", "", false
+	}
+	ext = normalizeMediaExt(rawExt)
+	mimeType, ok = pluginMediaSafeExtMIME[ext]
+	if !ok {
+		return "", "", false
+	}
+	stem := strings.TrimSuffix(name, rawExt)
+	if stem != fkey {
+		return "", "", false
+	}
+	return ext, mimeType, true
+}
+
 // SavePluginOverlayMedia implements ws.PluginOverlayMediaProvider, validating, sanitizing, and storing widget media.
 func (s *Session) SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filename string, data []byte) (string, error) {
 	uuid := strings.TrimSpace(pluginUUID)
@@ -747,8 +810,13 @@ func (s *Session) SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filenam
 			return "", err
 		}
 		data = cleaned
-	} else if len(data) > maxPluginOverlayMediaBytes {
-		return "", errors.New("media file exceeds 4 MiB limit")
+	} else {
+		if len(data) > maxPluginOverlayMediaBytes {
+			return "", errors.New("media file exceeds 4 MiB limit")
+		}
+		if err := validatePluginOverlayMediaContent(ext, mimeType, data); err != nil {
+			return "", err
+		}
 	}
 
 	sum := sha256.Sum256(data)
@@ -773,14 +841,6 @@ func (s *Session) SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filenam
 			return "", err
 		}
 		s.pluginMediaMu.Lock()
-		if entries, err := os.ReadDir(dir); err == nil {
-			prefix := fkey + "."
-			for _, ent := range entries {
-				if !ent.IsDir() && strings.HasPrefix(ent.Name(), prefix) {
-					_ = os.Remove(filepath.Join(dir, ent.Name()))
-				}
-			}
-		}
 		targetPath := filepath.Join(dir, fkey+ext)
 		tmpPath := targetPath + ".tmp"
 		writeErr := os.WriteFile(tmpPath, data, 0644)
@@ -788,6 +848,19 @@ func (s *Session) SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filenam
 			writeErr = os.Rename(tmpPath, targetPath)
 			if writeErr != nil {
 				_ = os.Remove(tmpPath)
+			}
+		}
+		if writeErr == nil {
+			targetName := filepath.Base(targetPath)
+			if entries, err := os.ReadDir(dir); err == nil {
+				for _, ent := range entries {
+					if ent.IsDir() || ent.Name() == targetName {
+						continue
+					}
+					if _, _, match := pluginMediaFileMatchesField(ent.Name(), fkey); match {
+						_ = os.Remove(filepath.Join(dir, ent.Name()))
+					}
+				}
 			}
 		}
 		s.pluginMediaMu.Unlock()
@@ -830,13 +903,11 @@ func (s *Session) GetPluginOverlayMedia(pluginUUID, widgetID, fieldKey string) (
 		}
 		return "", nil, false, err
 	}
-	prefix := fkey + "."
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasPrefix(ent.Name(), prefix) {
+		if ent.IsDir() {
 			continue
 		}
-		ext := normalizeMediaExt(filepath.Ext(ent.Name()))
-		ct, ok := pluginMediaSafeExtMIME[ext]
+		_, ct, ok := pluginMediaFileMatchesField(ent.Name(), fkey)
 		if !ok {
 			continue
 		}
@@ -878,9 +949,11 @@ func (s *Session) DeletePluginOverlayMedia(pluginUUID, widgetID, fieldKey string
 		}
 		return err
 	}
-	prefix := fkey + "."
 	for _, ent := range entries {
-		if !ent.IsDir() && strings.HasPrefix(ent.Name(), prefix) {
+		if ent.IsDir() {
+			continue
+		}
+		if _, _, match := pluginMediaFileMatchesField(ent.Name(), fkey); match {
 			if rmErr := os.Remove(filepath.Join(dir, ent.Name())); rmErr != nil && !os.IsNotExist(rmErr) {
 				return rmErr
 			}

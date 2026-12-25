@@ -1924,12 +1924,13 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 
 		switch field.Type {
 		case "bool":
-			cb := widget.NewCheck(label, func(checked bool) {
+			bVal, _ := val.(bool)
+			cb := widget.NewCheck(label, nil)
+			cb.Checked = bVal
+			cb.OnChanged = func(checked bool) {
 				state.Values[field.Key] = checked
 				onChanged()
-			})
-			bVal, _ := val.(bool)
-			cb.SetChecked(bVal)
+			}
 			sectionRows = append(sectionRows, cb)
 
 		case "color":
@@ -1953,8 +1954,10 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 				} else {
 					sld.Step = 1
 				}
-				sld.Value = max(*field.Min, min(*field.Max, roundToStep(numVal, sld.Step)))
-				readout := widget.NewLabel(formatSliderValue(sld.Value, sld.Step, field.Unit))
+				initVal := max(*field.Min, min(*field.Max, roundToStep(numVal, sld.Step)))
+				sld.Value = initVal
+				state.Values[field.Key] = initVal
+				readout := widget.NewLabel(formatSliderValue(initVal, sld.Step, field.Unit))
 				sld.OnChanged = func(v float64) {
 					rv := roundToStep(v, sld.Step)
 					readout.SetText(formatSliderValue(rv, sld.Step, field.Unit))
@@ -2156,11 +2159,19 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 			}
 			clearBtn := widget.NewButton("Clear", func() {
 				if e.settings != nil && e.settings.session != nil {
-					_ = e.settings.session.DeletePluginOverlayMedia(w.PluginUUID, w.WidgetID, field.Key)
+					if delErr := e.settings.session.DeletePluginOverlayMedia(w.PluginUUID, w.WidgetID, field.Key); delErr != nil {
+						if win != nil {
+							dialog.ShowError(delErr, win)
+						}
+						return
+					}
 				}
-				ent.SetText("")
 				state.Values[field.Key] = ""
-				onChanged()
+				if ent.Text != "" {
+					ent.SetText("")
+				} else {
+					onChanged()
+				}
 			})
 			btns := container.NewHBox(browseBtn, clearBtn)
 			sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewBorder(nil, nil, nil, btns, ent)))
@@ -2189,19 +2200,21 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 	flushSection()
 
 	var themeRows []fyne.CanvasObject
-	bordersCheck := widget.NewCheck("Show Card Borders & Drop Shadow", func(checked bool) {
+	bordersCheck := widget.NewCheck("Show Card Borders & Drop Shadow", nil)
+	bordersCheck.Checked = !state.HideCardBorders
+	bordersCheck.OnChanged = func(checked bool) {
 		state.HideCardBorders = !checked
 		onChanged()
-	})
-	bordersCheck.SetChecked(!state.HideCardBorders)
+	}
 	themeRows = append(themeRows, bordersCheck)
 
 	if w.SupportsHostTheme {
-		hostThemeCheck := widget.NewCheck("Match TownCrier Overlay Theme", func(checked bool) {
+		hostThemeCheck := widget.NewCheck("Match TownCrier Overlay Theme", nil)
+		hostThemeCheck.Checked = state.UseHostTheme
+		hostThemeCheck.OnChanged = func(checked bool) {
 			state.UseHostTheme = checked
 			onChanged()
-		})
-		hostThemeCheck.SetChecked(state.UseHostTheme)
+		}
 		themeRows = append(themeRows, hostThemeCheck)
 	}
 

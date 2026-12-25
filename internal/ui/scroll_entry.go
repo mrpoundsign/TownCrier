@@ -15,9 +15,10 @@ import (
 // focused, while retaining normal internal text scrolling when focused.
 type ScrollPassEntry struct {
 	widget.Entry
-	focused      bool
-	parentScroll fyne.Scrollable
-	innerScroll  fyne.Scrollable
+	focused        bool
+	readOnlyScroll bool
+	parentScroll   fyne.Scrollable
+	innerScroll    fyne.Scrollable
 }
 
 // GetText returns the entry's current text (must be called on the Fyne UI thread).
@@ -80,8 +81,14 @@ func (e *ScrollPassEntry) SetParentScroll(s fyne.Scrollable) {
 	e.parentScroll = s
 }
 
+// SetReadOnlyScroll preserves internal text scrolling even when the entry is disabled
+// (for example, read-only multi-line log viewer dialogs).
+func (e *ScrollPassEntry) SetReadOnlyScroll(enabled bool) {
+	e.readOnlyScroll = enabled
+}
+
 func (e *ScrollPassEntry) handleScrolled(ev *fyne.ScrollEvent) {
-	if e.focused && !e.Disabled() {
+	if (e.focused && !e.Disabled()) || e.readOnlyScroll {
 		if e.innerScroll != nil {
 			e.innerScroll.Scrolled(ev)
 		}
@@ -157,6 +164,14 @@ func findEnclosingScroll(node, target fyne.CanvasObject, currentScroll fyne.Scro
 		for _, item := range co.Items {
 			if item != nil {
 				if res := findEnclosingScroll(item.Detail, target, nextScroll); res != nil {
+					return res
+				}
+			}
+		}
+	case *widget.Form:
+		for _, item := range co.Items {
+			if item != nil {
+				if res := findEnclosingScroll(item.Widget, target, nextScroll); res != nil {
 					return res
 				}
 			}
@@ -314,6 +329,12 @@ func bindScrollPassEntries(node fyne.CanvasObject, scroll fyne.Scrollable) {
 		for _, item := range co.Items {
 			if item != nil {
 				bindScrollPassEntries(item.Detail, scroll)
+			}
+		}
+	case *widget.Form:
+		for _, item := range co.Items {
+			if item != nil {
+				bindScrollPassEntries(item.Widget, scroll)
 			}
 		}
 	case *widget.PopUp:
