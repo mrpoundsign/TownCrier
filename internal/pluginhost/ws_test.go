@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -84,17 +83,13 @@ func TestWasmPluginWebSocketLifecycleEndToEnd(t *testing.T) {
 	}
 	t.Parallel()
 
-	root := repoRootFromPluginHost(t)
 	baseDir := t.TempDir()
 	wasmDir := filepath.Join(baseDir, "wasm")
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
 	wasmOut := filepath.Join(wasmDir, "wsplugin.wasm")
 
-	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/wsplugin")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	outLog, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build wsplugin.wasm failed: %s", string(outLog))
+	wasmBytes, wasmCacheDir := prewarmWasmFixture(t, "wsplugin", "./internal/pluginhost/testdata/wsplugin")
+	require.NoError(t, os.WriteFile(wasmOut, wasmBytes, 0o600))
 
 	var mu sync.Mutex
 	var serverConns []*websocket.Conn
@@ -127,9 +122,10 @@ func TestWasmPluginWebSocketLifecycleEndToEnd(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
 	cfg := config.DefaultConfig()
 	mgr := NewManager(Options{
-		BaseDir:  baseDir,
-		KVDBPath: ":memory:",
-		Secrets:  secrets.NewMemoryStore(),
+		BaseDir:      baseDir,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: wasmCacheDir,
+		Secrets:      secrets.NewMemoryStore(),
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.3.0-test",
 			GetConfig:  func() *config.Config { return cfg.Clone() },
@@ -173,7 +169,7 @@ func TestWasmPluginWebSocketLifecycleEndToEnd(t *testing.T) {
 	}, 5*time.Second, 25*time.Millisecond)
 
 	// Send text and binary frames and verify echoes arrive cleanly.
-	_, _, err = mgr.RunPluginAction(context.Background(), uuid, "send_text", pluginsdk.ActionArgsFromMap(map[string]any{
+	_, _, err := mgr.RunPluginAction(context.Background(), uuid, "send_text", pluginsdk.ActionArgsFromMap(map[string]any{
 		"conn_id": "goxlr",
 		"text":    `{"data":"GetStatus"}`,
 	}))

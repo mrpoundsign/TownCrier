@@ -1,0 +1,127 @@
+name: Quality Gate
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Optional git ref or SHA to check out
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint & Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Check Go Modernization
+        run: |
+          DIFF="$(go fix -diff ./...)"
+          if [ -n "$DIFF" ]; then
+            echo "$DIFF"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint (v2)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+
+  test-pkg:
+    name: Test — pkg, cmd & examples
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run pkg/cmd/examples Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-pkg
+
+  test-internal:
+    name: Test — internal (non-UI)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run internal non-UI Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-internal
+
+  test-pluginhost:
+    name: Test — pluginhost & stress
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run pluginhost & Stress Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-pluginhost
+
+  test-ui:
+    name: Test — UI shards
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run UI Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-ui
+
+  test-stress:
+    name: Test — race stress (core & UI)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run Race Stress Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-stress
