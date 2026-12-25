@@ -450,6 +450,12 @@ func (m *Manager) swapCuratedInstall(uuid, stage, dest, approvedManual string, i
 			return err
 		}
 	}
+	sourceIsWASM := isWASM
+	if manual != "" {
+		if info, statErr := os.Stat(source); statErr == nil {
+			sourceIsWASM = !info.IsDir()
+		}
+	}
 	_, err = os.Lstat(source)
 	var backup string
 	if err == nil {
@@ -496,8 +502,10 @@ func (m *Manager) swapCuratedInstall(uuid, stage, dest, approvedManual string, i
 	swapped := false
 	defer func() {
 		livePath := source
+		liveIsWASM := sourceIsWASM
 		if swapped && installErr == nil {
 			livePath = dest
+			liveIsWASM = isWASM
 		}
 		cfg := m.currentConfig()
 		if cfg != nil && !cfg.Plugins.Enabled {
@@ -509,11 +517,11 @@ func (m *Manager) swapCuratedInstall(uuid, stage, dest, approvedManual string, i
 			return
 		}
 		loadPath := livePath
-		if !isWASM {
+		if !liveIsWASM {
 			loadPath = filepath.Join(livePath, "plugin.json")
 		}
 		var newEnt *pluginEntry
-		if isWASM {
+		if liveIsWASM {
 			newEnt = m.loadWasmEntry(loadPath, cfg)
 		} else {
 			newEnt = m.loadNativeEntry(loadPath, cfg)

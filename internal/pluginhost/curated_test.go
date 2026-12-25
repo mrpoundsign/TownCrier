@@ -417,6 +417,7 @@ func TestCuratedInstallDoesNotReloadSiblingPlugin(t *testing.T) {
 		runtime:    pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
 		path:       targetDest,
 		state:      StatusRunning,
+		admitted:   true,
 		logs:       &logBuffer{},
 	}
 	mgr.mu.Lock()
@@ -434,4 +435,77 @@ func TestCuratedInstallDoesNotReloadSiblingPlugin(t *testing.T) {
 	require.Same(t, siblingEnt, stillSibling)
 	require.Equal(t, uint64(42), stillSibling.instanceID)
 	require.Equal(t, StatusRunning, stillSibling.state)
+}
+
+func TestSwapCuratedRollbackPreservesManualWASMRuntime(t *testing.T) {
+	base := t.TempDir()
+	loc := config.TestLocations(base)
+	store, err := config.NewFileStore(loc)
+	require.NoError(t, err)
+	cfg := config.DefaultConfig()
+	cfg.Plugins.Enabled = true
+	require.NoError(t, store.Save(cfg))
+
+	mgr := NewManager(Options{
+		BaseDir:  base,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config {
+				c, _ := store.Load()
+				return c
+			},
+			UpdateConfig: func(fn func(*config.Config)) error {
+				c, loadErr := store.Load()
+				if loadErr != nil {
+					return loadErr
+				}
+				fn(c)
+				return store.Save(c)
+			},
+		},
+	})
+	t.Cleanup(func() { require.NoError(t, mgr.Close()) })
+
+	// Create a manual WASM file and a native stage directory to swap over it.
+	const pluginUUID = "com.example.crossrt"
+	manualWasm := filepath.Join(base, "wasm", "manual.wasm")
+	nativeStage := filepath.Join(base, "stage-native")
+	nativeDest := filepath.Join(base, "native", pluginUUID)
+	require.NoError(t, os.MkdirAll(filepath.Dir(manualWasm), 0o755))
+	require.NoError(t, os.MkdirAll(nativeStage, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(nativeDest), 0o755))
+	require.NoError(t, os.WriteFile(manualWasm, []byte("not-real-wasm"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(nativeStage, "plugin.json"), []byte(`{"uuid":"`+pluginUUID+`","name":"CrossRT"}`), 0o600))
+
+	// Seed mgr.entries with the running manual WASM entry so manualCuratedInstall resolves its UUID.
+	mgr.mu.Lock()
+	mgr.entries[pluginUUID] = &pluginEntry{
+		mgr:     mgr,
+		uuid:    pluginUUID,
+		name:    "CrossRT",
+		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		path:    manualWasm,
+		state:   StatusRunning,
+		logs:    &logBuffer{},
+	}
+	mgr.mu.Unlock()
+
+	// Force onMoved to fail so swapCuratedInstall rolls back to manualWasm.
+	err = mgr.swapCuratedInstall(pluginUUID, nativeStage, nativeDest, manualWasm, false, func() error {
+		return os.ErrPermission
+	})
+	require.ErrorIs(t, err, os.ErrPermission)
+
+	// The reloaded error entry must target manualWasm directly (WASM loader), NOT manualWasm/plugin.json (native loader).
+	mgr.mu.RLock()
+	var reloadedPath string
+	var reloadedRT pluginv1.RuntimeKind
+	for _, ent := range mgr.entries {
+		reloadedPath = ent.path
+		reloadedRT = ent.runtime
+	}
+	mgr.mu.RUnlock()
+	require.Equal(t, manualWasm, reloadedPath)
+	require.Equal(t, pluginv1.RuntimeKind_RUNTIME_KIND_WASM, reloadedRT)
 }

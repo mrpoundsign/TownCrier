@@ -1374,6 +1374,7 @@ func TestOptionalCapabilitiesReplayCallbacksAndWidgetAction(t *testing.T) {
 		uuid:     man.GetUuid(),
 		name:     man.GetName(),
 		state:    StatusRunning,
+		admitted: true,
 		manifest: man,
 		logs:     &logBuffer{},
 		backend: &stubBackend{
@@ -1425,7 +1426,73 @@ func TestOptionalCapabilitiesReplayCallbacksAndWidgetAction(t *testing.T) {
 	require.Equal(t, "redrop", gotAction.GetActionKey())
 	require.InDelta(t, 2.4, pluginsdk.GetSettingNumber(gotAction.GetSettings(), "gravity", 0), 0.001)
 
-	// stopEntry triggers OnPluginStopped callback.
+	// Stopping a rejected/unadmitted duplicate with the same UUID must NOT invoke OnPluginStopped.
+	dupEnt := &pluginEntry{
+		mgr:   mgr,
+		uuid:  man.GetUuid(),
+		name:  man.GetName(),
+		state: StatusRunning,
+		logs:  &logBuffer{},
+	}
+	stopEntry(dupEnt)
+	require.Empty(t, stoppedUUIDs)
+
+	// stopEntry triggers OnPluginStopped callback for the admitted entry.
 	stopEntry(ent)
 	require.Equal(t, []string{man.GetUuid()}, stoppedUUIDs)
+
+	// Optional capabilities (ws.v1, exports.v1, overlay.routes.v1) pass operation gates.
+	optMan := &pluginv1.Manifest{
+		Uuid:                 "com.example.optgates",
+		Name:                 "OptGates",
+		RequiredCapabilities: []string{"core.v1"},
+		OptionalCapabilities: []string{"ws.v1", "exports.v1", "overlay.routes.v1"},
+		Permissions:          &pluginv1.Permissions{AllowedHosts: []string{"127.0.0.1"}},
+	}
+	optEnt := &pluginEntry{
+		mgr:      mgr,
+		uuid:     optMan.GetUuid(),
+		name:     optMan.GetName(),
+		state:    StatusRunning,
+		manifest: optMan,
+		logs:     &logBuffer{},
+		backend: &stubBackend{
+			dispatchFn: func(_ context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+				return &pluginv1.PluginEnvelope{
+					RequestId: env.GetRequestId(),
+					Payload:   &pluginv1.PluginEnvelope_GetOverlayAssetResponse{GetOverlayAssetResponse: &pluginv1.GetOverlayAssetResponse{Found: true, ContentType: "text/html", Body: []byte("<p>ok</p>")}},
+				}, nil
+			},
+		},
+	}
+	mgr.mu.Lock()
+	mgr.entries[optEnt.uuid] = optEnt
+	mgr.mu.Unlock()
+
+	// GetOverlayTheme passes via optional overlay.routes.v1.
+	themeResp := mgr.handleHostCall(context.Background(), optEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_GetOverlayTheme{GetOverlayTheme: &pluginv1.GetOverlayThemeRequest{}},
+	})
+	require.True(t, themeResp.GetOk())
+
+	// WsConnect/WsSend/WsClose pass the ws.v1 capability gate (fail with INVALID_ARGUMENT, not PERMISSION_DENIED).
+	optEnt.ws = newWSHub()
+	defer optEnt.stopWS()
+	wsResp := mgr.handleHostCall(context.Background(), optEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_WsClose{WsClose: &pluginv1.WSCloseRequest{}},
+	})
+	require.NotEqual(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, wsResp.GetError().GetCode())
+
+	// SaveExportFile passes the exports.v1 capability gate (fails with INVALID_ARGUMENT for empty data, not PERMISSION_DENIED).
+	expResp := mgr.handleHostCall(context.Background(), optEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveExportFile{SaveExportFile: &pluginv1.SaveExportFileRequest{}},
+	})
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, expResp.GetError().GetCode())
+
+	// GetOverlayAsset passes the optional overlay.routes.v1 gate.
+	ct, body, found, assetErr := mgr.GetOverlayAsset(context.Background(), optEnt.uuid, "index.html")
+	require.NoError(t, assetErr)
+	require.True(t, found)
+	require.Equal(t, "text/html", ct)
+	require.Equal(t, []byte("<p>ok</p>"), body)
 }

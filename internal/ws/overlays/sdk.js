@@ -97,6 +97,10 @@
 
     let lastStyle = { values: {}, custom_css: '', use_host_theme: false, hide_card_borders: false };
     let lastHostTheme = {};
+    let reloadEpoch = 0;
+    let liveEventSeq = 0;
+    let liveStyleSeq = 0;
+    const liveEventRevisions = Object.create(null);
 
     function emitStyle(styleObj, hostTheme) {
       if (styleObj && typeof styleObj === 'object') {
@@ -130,30 +134,46 @@
       });
     }
 
+    function recordLiveEvent(eventName, outerOrPayload) {
+      liveEventSeq += 1;
+      liveEventRevisions[eventName] = liveEventSeq;
+      dispatchPluginEvent(eventName, outerOrPayload);
+    }
+
     function fetchWidgetStyle() {
       if (!pluginUUID) return;
+      const reqEpoch = reloadEpoch;
+      const startStyleSeq = liveStyleSeq;
       fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/widget-style' + qSuffix), { cache: 'no-store' })
         .then(function(r) { return r.ok ? r.json() : null; })
         .then(function(data) {
-          if (data) emitStyle(data.style || {}, data.host_theme || {});
+          if (!data || reqEpoch !== reloadEpoch || liveStyleSeq > startStyleSeq) return;
+          emitStyle(data.style || {}, data.host_theme || {});
         })
         .catch(function() {});
     }
 
     function fetchState() {
       if (!pluginUUID) return;
+      const reqEpoch = reloadEpoch;
+      const startEventSeq = liveEventSeq;
+      const startStyleSeq = liveStyleSeq;
       fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix), { cache: 'no-store' })
         .then(function(r) { return r.ok ? r.json() : null; })
         .then(function(data) {
-          if (!data) return;
-          if (widgetId && data.styles && data.styles[widgetId]) {
-            emitStyle(data.styles[widgetId], data.host_theme || lastHostTheme);
-          } else if (data.host_theme) {
-            emitStyle(null, data.host_theme);
+          if (!data || reqEpoch !== reloadEpoch) return;
+          if (liveStyleSeq === startStyleSeq) {
+            if (widgetId && data.styles && data.styles[widgetId]) {
+              emitStyle(data.styles[widgetId], data.host_theme || lastHostTheme);
+            } else if (data.host_theme) {
+              emitStyle(null, data.host_theme);
+            }
           }
           if (data.events && typeof data.events === 'object') {
             Object.keys(data.events).forEach(function(evName) {
-              dispatchPluginEvent(evName, data.events[evName]);
+              if ((liveEventRevisions[evName] || 0) <= startEventSeq) {
+                dispatchPluginEvent(evName, data.events[evName]);
+              }
             });
           }
         })
@@ -181,7 +201,7 @@
       es.addEventListener(name, function(ev) {
         try {
           const parsed = JSON.parse(ev.data);
-          dispatchPluginEvent(name, parsed);
+          recordLiveEvent(name, parsed);
         } catch (_) {}
       });
     }
@@ -206,6 +226,7 @@
       es.addEventListener('style', function(ev) {
         try {
           const parsed = JSON.parse(ev.data);
+          liveStyleSeq += 1;
           emitStyle(parsed.style || {}, parsed.host_theme || lastHostTheme);
         } catch (_) {}
       });
@@ -220,6 +241,7 @@
         try {
           parsed = JSON.parse(ev.data || '{}');
         } catch (_) {}
+        reloadEpoch += 1;
         reloadListeners.forEach(function(fn) {
           try {
             fn(parsed);
@@ -234,7 +256,7 @@
       es.onmessage = function(ev) {
         try {
           const parsed = JSON.parse(ev.data);
-          dispatchPluginEvent((parsed && parsed.event_name) || '', parsed);
+          recordLiveEvent((parsed && parsed.event_name) || '', parsed);
         } catch (_) {}
       };
       es.onerror = function() {
@@ -251,7 +273,7 @@
         es.addEventListener(name, function(ev) {
           try {
             const parsed = JSON.parse(ev.data);
-            dispatchPluginEvent(name, parsed);
+            recordLiveEvent(name, parsed);
           } catch (_) {}
         });
       });
@@ -289,6 +311,7 @@
       if (widgetId && ev.data.widget_id && ev.data.widget_id !== widgetId) {
         return;
       }
+      liveStyleSeq += 1;
       emitStyle(ev.data.style || {}, ev.data.host_theme || lastHostTheme);
     });
 

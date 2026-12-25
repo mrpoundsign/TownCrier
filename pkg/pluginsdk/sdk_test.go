@@ -378,5 +378,16 @@ func TestHostCapabilityDiscoveryAndFallback(t *testing.T) {
 	require.True(t, legacyHost.HasGrantedCapability("eventlog.v1"))
 	require.False(t, legacyHost.HasGrantedCapability("overlay.widgets.v2"))
 	require.Empty(t, legacyHost.GrantedCapabilities())
+
+	// v1.7+ host with an explicitly empty granted_capabilities list must be authoritative.
+	v17Empty := newHost(nil)
+	v17Empty.setInitInfo(&pluginv1.InitRequest{
+		HostApiVersion:        &pluginv1.ProtocolVersion{Major: 1, Minor: 7, Patch: 0},
+		SupportedCapabilities: []string{"core.v1", "eventlog.v1"},
+		GrantedCapabilities:   nil,
+	})
+	require.True(t, v17Empty.HasCapability("eventlog.v1"))
+	require.False(t, v17Empty.HasGrantedCapability("eventlog.v1"))
+	require.Empty(t, v17Empty.GrantedCapabilities())
 }
 

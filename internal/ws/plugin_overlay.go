@@ -468,7 +468,7 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 	widgetFilter := strings.TrimSpace(r.URL.Query().Get("widget"))
 
 	evCh := make(chan OverlayStreamEvent, 64)
-	subID := s.addOverlayStreamChan(evCh)
+	subID, sub := s.addPluginOverlaySubscriber(evCh, pluginUUID)
 	defer s.removeOverlayStreamChan(subID)
 
 	stopCh := s.stopChan()
@@ -528,6 +528,18 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			flusher.Flush()
+		case <-sub.reloadNotify:
+			if pending := sub.takePendingReloads(); len(pending) > 0 {
+				if gen, ok := pending[pluginUUID]; ok {
+					ev := PluginReloadEvent{PluginUUID: pluginUUID, Generation: gen}
+					if raw, err := json.Marshal(ev); err == nil {
+						if _, err := fmt.Fprintf(w, "event: plugin_reloaded\ndata: %s\n\n", raw); err != nil {
+							return
+						}
+						flusher.Flush()
+					}
+				}
+			}
 		case ev := <-evCh:
 			if ev.Kind == "reload" {
 				if _, err := fmt.Fprintf(w, "event: reload\ndata: {}\n\n"); err != nil {

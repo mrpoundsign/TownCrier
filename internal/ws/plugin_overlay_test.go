@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -567,4 +568,121 @@ drain:
 		}
 	}
 	require.Equal(t, []string{"plugin_style"}, gotKinds)
+}
+
+func TestPluginOverlayCookieAuthAndFullQueueReload(t *testing.T) {
+	t.Parallel()
+
+	ctrl := &mockPluginActionMediaController{
+		mockPluginOverlayController: &mockPluginOverlayController{},
+		mediaData: map[string]struct {
+			ct   string
+			data []byte
+		}{
+			"com.example.jar/jar/cup": {
+				ct:   "image/png",
+				data: []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a},
+			},
+		},
+	}
+	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
+	require.NoError(t, srv.Start("127.0.0.1", 0, "secret-tok"))
+	defer func() { _ = srv.Stop() }()
+	base := "http://" + srv.Addr()
+	mediaURL := base + "/plugins/com.example.jar/media/jar/cup"
+
+	// 1. Without token or cookie -> 401.
+	resp, err := http.Get(mediaURL)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	// 2. Loading overlay with ?token= sets HttpOnly SameSite=Strict HMAC cookie (not raw token).
+	initResp, err := http.Get(base + "/plugins/com.example.jar/widget-style?widget=jar&token=secret-tok")
+	require.NoError(t, err)
+	_ = initResp.Body.Close()
+	require.Equal(t, http.StatusOK, initResp.StatusCode)
+	var authCookie *http.Cookie
+	for _, c := range initResp.Cookies() {
+		if c.Name == overlayAuthCookieName {
+			authCookie = c
+			break
+		}
+	}
+	require.NotNil(t, authCookie, "expected tc_overlay_auth cookie to be set")
+	require.True(t, authCookie.HttpOnly)
+	require.Equal(t, http.SameSiteStrictMode, authCookie.SameSite)
+	require.Equal(t, "/", authCookie.Path)
+	require.NotEqual(t, "secret-tok", authCookie.Value)
+
+	// 3. Subsequent media fetch with cookie only (no ?token=) -> 200.
+	cookieReq, err := http.NewRequest(http.MethodGet, mediaURL, nil)
+	require.NoError(t, err)
+	cookieReq.AddCookie(authCookie)
+	cookieResp, err := http.DefaultClient.Do(cookieReq)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(cookieResp.Body)
+	_ = cookieResp.Body.Close()
+	require.Equal(t, http.StatusOK, cookieResp.StatusCode)
+	require.Equal(t, []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, body)
+
+	// 4. Cross-origin Origin or Sec-Fetch-Site: cross-site with cookie -> 401.
+	evilOriginReq, err := http.NewRequest(http.MethodGet, mediaURL, nil)
+	require.NoError(t, err)
+	evilOriginReq.AddCookie(authCookie)
+	evilOriginReq.Header.Set("Origin", "https://evil.example")
+	evilOriginResp, err := http.DefaultClient.Do(evilOriginReq)
+	require.NoError(t, err)
+	_ = evilOriginResp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, evilOriginResp.StatusCode)
+
+	crossSiteReq, err := http.NewRequest(http.MethodGet, mediaURL, nil)
+	require.NoError(t, err)
+	crossSiteReq.AddCookie(authCookie)
+	crossSiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSiteResp, err := http.DefaultClient.Do(crossSiteReq)
+	require.NoError(t, err)
+	_ = crossSiteResp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, crossSiteResp.StatusCode)
+
+	// 5. Rotating auth token invalidates the existing cookie.
+	srv.SetAuthToken("rotated-tok")
+	staleReq, err := http.NewRequest(http.MethodGet, mediaURL, nil)
+	require.NoError(t, err)
+	staleReq.AddCookie(authCookie)
+	staleResp, err := http.DefaultClient.Do(staleReq)
+	require.NoError(t, err)
+	_ = staleResp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, staleResp.StatusCode)
+
+	// 6. Full 64-slot queue must NOT drop plugin_reloaded (coalesced via reloadNotify).
+	evCh := make(chan OverlayStreamEvent, 64)
+	subID, sub := srv.addPluginOverlaySubscriber(evCh, "com.example.jar")
+	defer srv.removeOverlayStreamChan(subID)
+	for i := range 64 {
+		evCh <- OverlayStreamEvent{Kind: "plugin", Plugin: &PluginOverlayEvent{PluginUUID: "com.example.jar", EventName: fmt.Sprintf("e%d", i)}}
+	}
+	srv.BroadcastPluginReloaded("com.example.jar", 42)
+	select {
+	case <-sub.reloadNotify:
+		pending := sub.takePendingReloads()
+		require.Equal(t, uint64(42), pending["com.example.jar"])
+	case <-time.After(time.Second):
+		t.Fatal("expected reloadNotify when subscriber channel is full")
+	}
+
+	// Unrelated plugin broadcasts must not enqueue on this plugin's subscriber.
+	drained := 0
+	for range 64 {
+		<-evCh
+		drained++
+	}
+	require.Equal(t, 64, drained)
+	srv.BroadcastPluginEvent("com.example.other", "tick", `{"x":1}`)
+	select {
+	case ev := <-evCh:
+		t.Fatalf("unexpected event from unrelated plugin: %+v", ev)
+	default:
+	}
 }

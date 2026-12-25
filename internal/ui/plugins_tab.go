@@ -879,6 +879,7 @@ func (v *PluginsTabView) openPluginLogsDialog(mgr *pluginhost.Manager, p pluginh
 		text = strings.Join(lines, "\n")
 	}
 	entry := NewScrollPassMultiLineEntry()
+	entry.SetReadOnlyScroll(true)
 	entry.SetText(text)
 	entry.Disable()
 	dlg := dialog.NewCustom("Plugin Logs — "+p.Name, "Close", newPanelVScroll(entry), v.window)

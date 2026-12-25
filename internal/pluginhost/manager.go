@@ -54,6 +54,7 @@ type pluginEntry struct {
 	manifest      *pluginv1.Manifest
 	actionVisuals map[string]*pluginv1.ActionVisualState
 	state         RunState
+	admitted      bool
 	errMsg       string
 	apiErr       *pluginv1.APIError
 	logs         *logBuffer
@@ -338,6 +339,8 @@ func stopEntry(ent *pluginEntry) {
 	}
 	ent.mu.Lock()
 	ent.state = StatusStopped
+	wasAdmitted := ent.admitted
+	ent.admitted = false
 	be := ent.backend
 	ent.backend = nil
 	ent.mu.Unlock()
@@ -358,7 +361,7 @@ func stopEntry(ent *pluginEntry) {
 	if ent.ws != nil {
 		ent.ws.Wait()
 	}
-	if ent.mgr != nil && ent.mgr.opts.Callbacks.OnPluginStopped != nil {
+	if wasAdmitted && ent.mgr != nil && ent.mgr.opts.Callbacks.OnPluginStopped != nil {
 		ent.mu.RLock()
 		uuid := strings.TrimSpace(ent.uuid)
 		ent.mu.RUnlock()
@@ -430,16 +433,24 @@ func markPluginAdmitted(ent *pluginEntry) {
 	if ent == nil {
 		return
 	}
-	ent.mu.RLock()
+	ent.mu.Lock()
+	ent.admitted = true
 	st := ent.state
 	be := ent.backend
-	ent.mu.RUnlock()
+	ent.mu.Unlock()
 	if st != StatusRunning || be == nil {
 		return
 	}
 	if wb, ok := be.(*wasmBackend); ok {
 		wb.markInitialized()
 	}
+}
+
+func manifestHasGrantedCapability(man *pluginv1.Manifest, capName string) bool {
+	if man == nil {
+		return false
+	}
+	return slices.Contains(ResolveGrantedCapabilities(man.GetRequiredCapabilities(), man.GetOptionalCapabilities()), capName)
 }
 
 func (m *Manager) stopAllEntries() {
@@ -1291,7 +1302,7 @@ func subscribesBeforeTTS(man *pluginv1.Manifest) bool {
 			return true
 		}
 	}
-	return slices.Contains(man.GetRequiredCapabilities(), "bot.before_tts.v1")
+	return manifestHasGrantedCapability(man, "bot.before_tts.v1")
 }
 
 // InvokeBeforeTTS runs synchronous pre-TTS middleware across subscribed plugins within a strict <= 500ms budget.
@@ -1383,7 +1394,7 @@ func (m *Manager) RunPluginAction(ctx context.Context, pluginUUID, actionID stri
 	if err != nil {
 		return false, args, err
 	}
-	hasCap := slices.Contains(man.GetRequiredCapabilities(), "bot.actions.v1")
+	hasCap := manifestHasGrantedCapability(man, "bot.actions.v1")
 	if len(man.GetActions()) == 0 && !hasCap {
 		return false, args, pluginsdk.FromProto(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_CAPABILITY,
@@ -1876,12 +1887,12 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		}
 
 	case *pluginv1.PluginEnvelope_WsConnect:
-		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+		if !manifestHasGrantedCapability(manifest, "ws.v1") {
 			return &pluginv1.HostCallResponse{
 				Ok: false,
 				Error: &pluginv1.APIError{
 					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
-					Message:           "plugin does not declare ws.v1 required capability",
+					Message:           "plugin does not have ws.v1 capability granted",
 					MissingCapability: "ws.v1",
 				},
 			}
@@ -1897,12 +1908,12 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		return &pluginv1.HostCallResponse{Ok: true}
 
 	case *pluginv1.PluginEnvelope_WsSend:
-		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+		if !manifestHasGrantedCapability(manifest, "ws.v1") {
 			return &pluginv1.HostCallResponse{
 				Ok: false,
 				Error: &pluginv1.APIError{
 					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
-					Message:           "plugin does not declare ws.v1 required capability",
+					Message:           "plugin does not have ws.v1 capability granted",
 					MissingCapability: "ws.v1",
 				},
 			}
@@ -1913,12 +1924,12 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		return &pluginv1.HostCallResponse{Ok: true}
 
 	case *pluginv1.PluginEnvelope_WsClose:
-		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+		if !manifestHasGrantedCapability(manifest, "ws.v1") {
 			return &pluginv1.HostCallResponse{
 				Ok: false,
 				Error: &pluginv1.APIError{
 					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
-					Message:           "plugin does not declare ws.v1 required capability",
+					Message:           "plugin does not have ws.v1 capability granted",
 					MissingCapability: "ws.v1",
 				},
 			}
@@ -1979,12 +1990,12 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		}
 
 	case *pluginv1.PluginEnvelope_SaveExportFile:
-		if !slices.Contains(manifest.GetRequiredCapabilities(), "exports.v1") {
+		if !manifestHasGrantedCapability(manifest, "exports.v1") {
 			return &pluginv1.HostCallResponse{
 				Ok: false,
 				Error: &pluginv1.APIError{
 					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
-					Message:           "plugin does not declare exports.v1 required capability",
+					Message:           "plugin does not have exports.v1 capability granted",
 					MissingCapability: "exports.v1",
 				},
 			}
@@ -2020,11 +2031,12 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		}
 
 	case *pluginv1.PluginEnvelope_GetOverlayTheme:
-		caps := manifest.GetRequiredCapabilities()
+		caps := ResolveGrantedCapabilities(manifest.GetRequiredCapabilities(), manifest.GetOptionalCapabilities())
 		if !slices.Contains(caps, "core.v1") &&
 			!slices.Contains(caps, "exports.v1") &&
 			!slices.Contains(caps, "overlay.routes.v1") &&
-			!slices.Contains(caps, "overlay.widgets.v1") {
+			!slices.Contains(caps, "overlay.widgets.v1") &&
+			!slices.Contains(caps, "overlay.widgets.v2") {
 			return &pluginv1.HostCallResponse{
 				Ok: false,
 				Error: &pluginv1.APIError{
@@ -2442,8 +2454,9 @@ func (m *Manager) GetOverlayAsset(ctx context.Context, pluginUUID, assetPath str
 	if err != nil {
 		return "", nil, false, err
 	}
-	hasCap := slices.Contains(man.GetRequiredCapabilities(), "overlay.routes.v1") ||
-		slices.Contains(man.GetRequiredCapabilities(), "overlay.widgets.v1") ||
+	hasCap := manifestHasGrantedCapability(man, "overlay.routes.v1") ||
+		manifestHasGrantedCapability(man, "overlay.widgets.v1") ||
+		manifestHasGrantedCapability(man, "overlay.widgets.v2") ||
 		len(man.GetOverlayWidgets()) > 0
 	if !man.GetPermissions().GetOverlayBroadcast() && !hasCap {
 		return "", nil, false, pluginsdk.FromProto(&pluginv1.APIError{

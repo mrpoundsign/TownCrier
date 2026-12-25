@@ -1768,8 +1768,9 @@
           rng.max = String(f.max);
           const stepNum = (typeof f.step === 'number' && f.step > 0) ? f.step : 1;
           rng.step = String(stepNum);
-          const initNum = (val !== undefined && val !== null) ? roundPluginStep(val, stepNum) : f.min;
+          const initNum = (val !== undefined && val !== null) ? Math.min(f.max, Math.max(f.min, roundPluginStep(val, stepNum))) : f.min;
           rng.value = String(initNum);
+          st.values[f.key] = initNum;
           const readout = document.createElement('span');
           readout.className = 'plugin-range-val';
           readout.textContent = formatPluginSliderValue(initNum, stepNum, f.unit);
@@ -1974,12 +1975,19 @@
         clrBtn.type = 'button';
         clrBtn.textContent = 'Clear';
         clrBtn.addEventListener('click', function() {
+          clrBtn.disabled = true;
           fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/media/' + encodeURIComponent(w.widget_id) + '/' + encodeURIComponent(f.key) + (token ? ('?token=' + encodeURIComponent(token)) : ''), {
             method: 'DELETE'
-          }).catch(function() {});
-          txt.value = '';
-          st.values[f.key] = '';
-          applyChange();
+          }).then(function(r) {
+            if (!r.ok) return r.text().then(function(t) { throw new Error(t || ('HTTP ' + r.status)); });
+            txt.value = '';
+            st.values[f.key] = '';
+            applyChange();
+          }).catch(function(err) {
+            if (saveStatus) saveStatus.textContent = 'Clear failed: ' + (err && err.message ? err.message : String(err));
+          }).finally(function() {
+            clrBtn.disabled = false;
+          });
         });
         btnBar.appendChild(pickBtn);
         btnBar.appendChild(clrBtn);
