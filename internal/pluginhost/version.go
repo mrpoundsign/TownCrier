@@ -14,12 +14,12 @@ const (
 	// HostAPIMajor is the plugin protocol major version supported by this TownCrier build.
 	HostAPIMajor uint32 = 1
 	// HostAPIMinor is the plugin protocol minor version supported by this TownCrier build.
-	HostAPIMinor uint32 = 6
+	HostAPIMinor uint32 = 7
 	// HostAPIPatch is the plugin protocol patch version supported by this TownCrier build.
 	HostAPIPatch uint32 = 0
 )
 
-// SupportedCapabilities lists the capability identifiers provided by this TownCrier build (v1.6.0).
+// SupportedCapabilities lists the capability identifiers provided by this TownCrier build (v1.7.0).
 var SupportedCapabilities = []string{
 	"core.v1",
 	"events.v1",
@@ -36,6 +36,8 @@ var SupportedCapabilities = []string{
 	"ui.v1",
 	"overlay.routes.v1",
 	"overlay.widgets.v1",
+	"overlay.widgets.v2",
+	"capabilities.optional.v1",
 	"bot.events.v1",
 	"bot.before_tts.v1",
 	"bot.chat.v1",
@@ -237,6 +239,29 @@ func CheckMinTownCrierVersion(minRequired, hostAppVersion string) *pluginv1.APIE
 		}
 	}
 	return nil
+}
+
+// ResolveGrantedCapabilities returns the deduplicated list of trimmed capabilities
+// from required and optional that are supported by this host.
+func ResolveGrantedCapabilities(required, optional []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(required)+len(optional))
+	for _, list := range [][]string{required, optional} {
+		for _, raw := range list {
+			capName := strings.TrimSpace(raw)
+			if capName == "" {
+				continue
+			}
+			if _, ok := seen[capName]; ok {
+				continue
+			}
+			if slices.Contains(SupportedCapabilities, capName) {
+				seen[capName] = struct{}{}
+				out = append(out, capName)
+			}
+		}
+	}
+	return out
 }
 
 // CheckCapabilities verifies all capabilities requested by a plugin manifest are supported by this host.

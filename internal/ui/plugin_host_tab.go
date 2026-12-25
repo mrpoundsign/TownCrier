@@ -311,7 +311,7 @@ func (h *PluginTabHost) showStatusPanel(state pluginhost.RunState, msg string) {
 		if len(lines) > 0 {
 			body = strings.Join(lines, "\n")
 		}
-		entry := widget.NewMultiLineEntry()
+		entry := NewScrollPassMultiLineEntry()
 		entry.SetText(body)
 		entry.Disable()
 		dlg := dialog.NewCustom("Plugin Logs — "+h.pluginName, "Close", newPanelVScroll(entry), h.window)

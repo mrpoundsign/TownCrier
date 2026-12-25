@@ -479,10 +479,10 @@ func (v *SettingsView) rebuildActiveOverlayModeUI(force bool) {
 		for _, pw := range pluginWidgets {
 			w := pw
 			asset := strings.TrimSpace(strings.TrimPrefix(w.EntryAsset, "/"))
-			pathRoute := "/plugins/" + url.PathEscape(w.PluginUUID) + "/overlay"
-			if asset != "" && asset != "index.html" {
-				pathRoute += "/" + asset
+			if asset == "" {
+				asset = "index.html"
 			}
+			pathRoute := "/plugins/" + url.PathEscape(w.PluginUUID) + "/overlay/" + asset
 			targetURL := v.overlayURL(pathRoute, map[string]string{"widget": w.WidgetID})
 			title := widgetDisplayTitle(w)
 
@@ -1157,10 +1157,10 @@ func (v *SettingsView) refreshPluginOverlaysSection() bool {
 	for _, pw := range widgets {
 		w := pw
 		asset := strings.TrimSpace(strings.TrimPrefix(w.EntryAsset, "/"))
-		pathRoute := "/plugins/" + url.PathEscape(w.PluginUUID) + "/overlay"
-		if asset != "" && asset != "index.html" {
-			pathRoute += "/" + asset
+		if asset == "" {
+			asset = "index.html"
 		}
+		pathRoute := "/plugins/" + url.PathEscape(w.PluginUUID) + "/overlay/" + asset
 		targetURL := v.overlayURL(pathRoute, map[string]string{"widget": w.WidgetID})
 		title := w.Name
 		if strings.TrimSpace(title) == "" {

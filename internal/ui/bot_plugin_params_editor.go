@@ -100,7 +100,7 @@ func (e *botPluginParamsEditor) SetAction(ad *pluginv1.ActionDescriptor) {
 	e.fallbackEntry = nil
 
 	if ad == nil || len(ad.GetParamsSchema()) == 0 {
-		ent := widget.NewMultiLineEntry()
+		ent := NewScrollPassMultiLineEntry()
 		ent.SetMinRowsVisible(3)
 		if ad == nil {
 			ent.SetPlaceHolder("Plugin offline — optional key=value args (one per line)")
@@ -115,9 +115,9 @@ func (e *botPluginParamsEditor) SetAction(ad *pluginv1.ActionDescriptor) {
 			}
 			ent.SetText(strings.Join(lines, "\n"))
 		}
-		e.fallbackEntry = ent
+		e.fallbackEntry = &ent.Entry
 		e.root.Objects = []fyne.CanvasObject{
-			widget.NewForm(widget.NewFormItem("Parameters", withBotVarHelpVars(e.win, "Plugin Action Parameters", ent, e.botVars, e.onStatus))),
+			widget.NewForm(widget.NewFormItem("Parameters", withBotVarHelpScrollPassVars(e.win, "Plugin Action Parameters", ent, e.botVars, e.onStatus))),
 		}
 		e.root.Refresh()
 		return
@@ -225,18 +225,18 @@ func (e *botPluginParamsEditor) buildSchemaItem(sf *pluginv1.SettingField) (*wid
 		}
 
 	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_MULTILINE:
-		ent := widget.NewMultiLineEntry()
+		ent := NewScrollPassMultiLineEntry()
 		ent.SetMinRowsVisible(3)
 		ent.SetPlaceHolder(sf.GetPlaceholder())
 		ent.SetText(curVal)
-		control = withBotVarHelpVars(e.win, label, ent, e.botVars, e.onStatus)
+		control = withBotVarHelpScrollPassVars(e.win, label, ent, e.botVars, e.onStatus)
 		bind = &pluginParamBinding{
 			key:  key,
 			read: func() string { return ent.Text },
 		}
 
 	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_PASSWORD:
-		ent := widget.NewPasswordEntry()
+		ent := NewScrollPassPasswordEntry()
 		ent.SetPlaceHolder(sf.GetPlaceholder())
 		ent.SetText(curVal)
 		control = ent
@@ -247,14 +247,14 @@ func (e *botPluginParamsEditor) buildSchemaItem(sf *pluginv1.SettingField) (*wid
 
 	default:
 		// TEXT, NUMBER, COLOR, FILE, HOTKEY, UNSPECIFIED
-		ent := widget.NewEntry()
+		ent := NewScrollPassEntry()
 		if ph := strings.TrimSpace(sf.GetPlaceholder()); ph != "" {
 			ent.SetPlaceHolder(ph)
 		} else if sf.GetType() == pluginv1.SettingFieldType_SETTING_FIELD_TYPE_COLOR {
 			ent.SetPlaceHolder("#RRGGBB or %var%")
 		}
 		ent.SetText(curVal)
-		control = withBotVarHelpVars(e.win, label, ent, e.botVars, e.onStatus)
+		control = withBotVarHelpScrollPassVars(e.win, label, ent, e.botVars, e.onStatus)
 		bind = &pluginParamBinding{
 			key:  key,
 			read: func() string { return strings.TrimSpace(ent.Text) },

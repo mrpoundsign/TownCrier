@@ -100,6 +100,7 @@ message SettingField {
   double min_value = 11;
   double max_value = 12;
   double step = 13;
+  string unit = 14;
 }
 
 // ActionDescriptor describes an automatable action exposed by a plugin.
@@ -196,4 +197,5 @@ message Manifest {
   repeated ViewDescriptor views = 17;
   repeated OverlayWidgetDescriptor overlay_widgets = 18;
   string min_towncrier_version = 19;
+  repeated string optional_capabilities = 20;
 }

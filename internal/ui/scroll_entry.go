@@ -33,6 +33,24 @@ func NewScrollPassEntry() *ScrollPassEntry {
 	return e
 }
 
+// NewScrollPassMultiLineEntry creates a new multi-line ScrollPassEntry.
+func NewScrollPassMultiLineEntry() *ScrollPassEntry {
+	e := &ScrollPassEntry{}
+	e.MultiLine = true
+	e.Wrapping = fyne.TextWrapWord
+	e.ExtendBaseWidget(e)
+	return e
+}
+
+// NewScrollPassPasswordEntry creates a new password ScrollPassEntry.
+func NewScrollPassPasswordEntry() *ScrollPassEntry {
+	e := &ScrollPassEntry{}
+	e.Password = true
+	e.Wrapping = fyne.TextWrap(fyne.TextTruncateClip)
+	e.ExtendBaseWidget(e)
+	return e
+}
+
 // FocusGained marks the entry as focused so scroll wheel events control the entry text.
 func (e *ScrollPassEntry) FocusGained() {
 	e.focused = true
@@ -135,6 +153,18 @@ func findEnclosingScroll(node, target fyne.CanvasObject, currentScroll fyne.Scro
 				}
 			}
 		}
+	case *widget.Accordion:
+		for _, item := range co.Items {
+			if item != nil {
+				if res := findEnclosingScroll(item.Detail, target, nextScroll); res != nil {
+					return res
+				}
+			}
+		}
+	case *widget.PopUp:
+		return findEnclosingScroll(co.Content, target, nextScroll)
+	case *container.ThemeOverride:
+		return findEnclosingScroll(co.Content, target, nextScroll)
 	}
 	return nil
 }
@@ -279,6 +309,16 @@ func bindScrollPassEntries(node fyne.CanvasObject, scroll fyne.Scrollable) {
 	case *widget.Card:
 		bindScrollPassEntries(co.Content, scroll)
 	case *SectionCard:
+		bindScrollPassEntries(co.Content, scroll)
+	case *widget.Accordion:
+		for _, item := range co.Items {
+			if item != nil {
+				bindScrollPassEntries(item.Detail, scroll)
+			}
+		}
+	case *widget.PopUp:
+		bindScrollPassEntries(co.Content, scroll)
+	case *container.ThemeOverride:
 		bindScrollPassEntries(co.Content, scroll)
 	}
 }

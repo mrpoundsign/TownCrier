@@ -3,8 +3,11 @@ package ui
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"math"
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -12,6 +15,8 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -1948,14 +1953,19 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 				} else {
 					sld.Step = 1
 				}
-				sld.Value = max(*field.Min, min(*field.Max, numVal))
-				readout := widget.NewLabel(strconv.FormatFloat(sld.Value, 'f', -1, 64))
+				sld.Value = max(*field.Min, min(*field.Max, roundToStep(numVal, sld.Step)))
+				readout := widget.NewLabel(formatSliderValue(sld.Value, sld.Step, field.Unit))
 				sld.OnChanged = func(v float64) {
-					readout.SetText(strconv.FormatFloat(v, 'f', -1, 64))
-					state.Values[field.Key] = v
+					rv := roundToStep(v, sld.Step)
+					readout.SetText(formatSliderValue(rv, sld.Step, field.Unit))
+					state.Values[field.Key] = rv
 					onChanged()
 				}
-				sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 52}, readout), sld)))
+				readoutW := float32(52)
+				if strings.TrimSpace(field.Unit) != "" {
+					readoutW = 68
+				}
+				sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: readoutW}, readout), sld)))
 			} else {
 				ent := NewScrollPassEntry()
 				ent.SetText(strconv.FormatFloat(numVal, 'f', -1, 64))
@@ -2024,7 +2034,136 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 			}
 			infoLbl := widget.NewLabel(infoStr)
 			infoLbl.Wrapping = fyne.TextWrapWord
-			sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewThemeOverride(infoLbl, sharedMutedTextTheme)))
+			if field.Copyable && strings.TrimSpace(infoStr) != "" {
+				copyBtn := widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
+					if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
+						a.Clipboard().SetContent(infoStr)
+						if e.settings != nil {
+							e.settings.setStatus("Copied to clipboard.")
+						}
+					}
+				})
+				sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewBorder(nil, nil, nil, copyBtn, container.NewThemeOverride(infoLbl, sharedMutedTextTheme))))
+			} else {
+				sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewThemeOverride(infoLbl, sharedMutedTextTheme)))
+			}
+
+		case "link":
+			rawURL := ""
+			if val != nil {
+				rawURL = strings.TrimSpace(fmt.Sprint(val))
+			}
+			linkText := strings.TrimSpace(field.LinkLabel)
+			if linkText == "" {
+				linkText = strings.TrimSpace(field.Placeholder)
+			}
+			if linkText == "" {
+				linkText = rawURL
+			}
+			parsed, err := url.Parse(rawURL)
+			if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" {
+				hl := widget.NewHyperlink(linkText, parsed)
+				sectionRows = append(sectionRows, NewFormRow(210, label+":", hl))
+			} else {
+				lblW := widget.NewLabel(linkText)
+				lblW.Wrapping = fyne.TextWrapWord
+				sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewThemeOverride(lblW, sharedMutedTextTheme)))
+			}
+
+		case "button":
+			btnText := label
+			if defStr, ok := field.Default.(string); ok && strings.TrimSpace(defStr) != "" {
+				btnText = strings.TrimSpace(defStr)
+			}
+			var btn *widget.Button
+			btn = widget.NewButton(btnText, func() {
+				if e.closed.Load() || e.settings == nil || e.settings.session == nil {
+					return
+				}
+				snapshot := maps.Clone(state.Values)
+				btn.Disable()
+				e.settings.setStatus("Running " + btnText + "...")
+				e.tasks.RunLatest("overlay_action:"+w.PluginUUID+":"+w.WidgetID+":"+field.Key, func(parentCtx context.Context) UIEvent {
+					ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
+					defer cancel()
+					err := e.settings.session.InvokePluginOverlayAction(ctx, w.PluginUUID, w.WidgetID, field.Key, snapshot)
+					return uiPostEvent{fn: func() {
+						if e.closed.Load() {
+							return
+						}
+						if !field.Disabled {
+							btn.Enable()
+						}
+						if err != nil {
+							e.settings.setStatus("Action failed: " + err.Error())
+							if win != nil {
+								dialog.ShowError(err, win)
+							}
+							return
+						}
+						e.settings.setStatus(btnText + " completed.")
+					}}
+				})
+			})
+			if field.Disabled || e.settings == nil || e.settings.session == nil {
+				btn.Disable()
+			}
+			sectionRows = append(sectionRows, btn)
+
+		case "file":
+			ent := NewScrollPassEntry()
+			if field.Placeholder != "" {
+				ent.SetPlaceHolder(field.Placeholder)
+			}
+			if val != nil {
+				ent.SetText(fmt.Sprint(val))
+			}
+			ent.OnChanged = func(txt string) {
+				state.Values[field.Key] = txt
+				onChanged()
+			}
+			browseBtn := widget.NewButtonWithIcon("Browse…", theme.FolderOpenIcon(), func() {
+				if win == nil || e.settings == nil || e.settings.session == nil {
+					return
+				}
+				openDlg := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+					if err != nil || reader == nil {
+						return
+					}
+					defer func() { _ = reader.Close() }()
+					data, readErr := io.ReadAll(io.LimitReader(reader, 5<<20))
+					if readErr != nil {
+						dialog.ShowError(readErr, win)
+						return
+					}
+					filename := filepath.Base(reader.URI().Path())
+					mediaURL, saveErr := e.settings.session.SavePluginOverlayMedia(w.PluginUUID, w.WidgetID, field.Key, filename, data)
+					if saveErr != nil {
+						dialog.ShowError(saveErr, win)
+						return
+					}
+					ent.SetText(mediaURL)
+					state.Values[field.Key] = mediaURL
+					onChanged()
+				}, win)
+				if len(field.FileExtensions) > 0 {
+					openDlg.SetFilter(storage.NewExtensionFileFilter(field.FileExtensions))
+				}
+				openDlg.Show()
+			})
+			if win == nil || e.settings == nil || e.settings.session == nil {
+				browseBtn.Disable()
+			}
+			clearBtn := widget.NewButton("Clear", func() {
+				if e.settings != nil && e.settings.session != nil {
+					_ = e.settings.session.DeletePluginOverlayMedia(w.PluginUUID, w.WidgetID, field.Key)
+				}
+				ent.SetText("")
+				state.Values[field.Key] = ""
+				onChanged()
+			})
+			btns := container.NewHBox(browseBtn, clearBtn)
+			sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewBorder(nil, nil, nil, btns, ent)))
 
 		default:
 			ent := NewScrollPassEntry()
@@ -2088,6 +2227,46 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 		NewSubgroupBox(container.NewVBox(themeRows...)),
 	)
 	return objs
+}
+
+func stepDecimalPlaces(step float64) int {
+	if step <= 0 || math.IsNaN(step) || math.IsInf(step, 0) {
+		return 0
+	}
+	s := strconv.FormatFloat(step, 'f', -1, 64)
+	if idx := strings.IndexByte(s, '.'); idx >= 0 {
+		return min(6, len(s)-idx-1)
+	}
+	return 0
+}
+
+func roundToStep(v, step float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	prec := stepDecimalPlaces(step)
+	if step > 0 {
+		v = math.Round(v/step) * step
+	}
+	pow := math.Pow(10, float64(prec))
+	rounded := math.Round(v*pow) / pow
+	if rounded == 0 {
+		return 0
+	}
+	return rounded
+}
+
+func formatSliderValue(v, step float64, unit string) string {
+	rounded := roundToStep(v, step)
+	prec := stepDecimalPlaces(step)
+	txt := strconv.FormatFloat(rounded, 'f', prec, 64)
+	if prec > 0 {
+		txt = strings.TrimRight(strings.TrimRight(txt, "0"), ".")
+	}
+	if u := strings.TrimSpace(unit); u != "" {
+		return txt + u
+	}
+	return txt
 }
 
 func toFloat64(v any) float64 {
@@ -2208,7 +2387,6 @@ func (e *pluginOverlayStyleEditor) persist(pluginUUID, widgetID string, st confi
 				styleJSON = cfg.WebSocket.OverlayStyleJSON
 			}
 			srv.BroadcastPluginStyle(pluginUUID, widgetID, st, ws.ResolveHostThemeVars(styleJSON))
-			srv.BroadcastOverlayReload()
 		}
 		if statusMsg != "" {
 			if asyncUI {

@@ -453,6 +453,10 @@ func TestPluginSettingsForm_FileFieldRendersEntryAndBrowseButton(t *testing.T) {
 			entries = append(entries, e)
 			return
 		}
+		if e, ok := o.(*ScrollPassEntry); ok {
+			entries = append(entries, &e.Entry)
+			return
+		}
 		if c, ok := o.(*fyne.Container); ok {
 			for _, ch := range c.Objects {
 				collectEntries(ch)

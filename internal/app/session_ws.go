@@ -1,13 +1,20 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"maps"
 	"math"
+	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -400,6 +407,12 @@ func protoFieldTypeToDesignerType(ft pluginv1.SettingFieldType) string {
 		return "multiline"
 	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_INFO:
 		return "info"
+	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_LINK:
+		return "link"
+	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BUTTON:
+		return "button"
+	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE:
+		return "file"
 	default:
 		return "text"
 	}
@@ -424,8 +437,78 @@ func settingValueToAny(sv *pluginv1.SettingValue) any {
 		if v.LinkVal != nil {
 			return v.LinkVal.GetUrl()
 		}
+	case *pluginv1.SettingValue_ButtonVal:
+		if v.ButtonVal != nil {
+			return v.ButtonVal.GetLabel()
+		}
 	}
 	return nil
+}
+
+type pluginMediaEntry struct {
+	contentType string
+	ext         string
+	data        []byte
+}
+
+const (
+	maxPluginOverlaySVGBytes   = 1 << 20 // 1 MiB
+	maxPluginOverlayMediaBytes = 4 << 20 // 4 MiB
+)
+
+var (
+	pluginMediaSafeExtMIME = map[string]string{
+		".png":   "image/png",
+		".jpg":   "image/jpeg",
+		".jpeg":  "image/jpeg",
+		".webp":  "image/webp",
+		".gif":   "image/gif",
+		".svg":   "image/svg+xml; charset=utf-8",
+		".mp3":   "audio/mpeg",
+		".wav":   "audio/wav",
+		".ogg":   "audio/ogg",
+		".webm":  "video/webm",
+		".woff":  "font/woff",
+		".woff2": "font/woff2",
+		".ttf":   "font/ttf",
+		".otf":   "font/otf",
+	}
+	reSVGForbiddenTag = regexp.MustCompile(`(?is)<\s*(script|foreignObject)\b[^>]*>.*?<\s*/\s*(script|foreignObject)\s*>|<\s*(script|foreignObject)\b[^>]*/?\s*>`)
+	reSVGEventAttr    = regexp.MustCompile(`(?is)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
+	reSVGScriptURI    = regexp.MustCompile(`(?is)(href|xlink:href|src)\s*=\s*(?:"\s*(?:javascript|vbscript):[^"]*"|'\s*(?:javascript|vbscript):[^']*'|(?:javascript|vbscript):[^\s>]+)`)
+)
+
+func isSafeOverlayMediaID(id string) bool {
+	if id == "" || len(id) > 128 || strings.Contains(id, "..") {
+		return false
+	}
+	for i := range len(id) {
+		ch := id[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeMediaExt(raw string) string {
+	ext := strings.ToLower(strings.TrimSpace(raw))
+	if ext != "" && !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	return ext
+}
+
+func sanitizeOverlaySVG(data []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(data)
+	if !bytes.Contains(bytes.ToLower(trimmed), []byte("<svg")) {
+		return nil, errors.New("SVG file must contain a root <svg> element")
+	}
+	clean := reSVGForbiddenTag.ReplaceAll(trimmed, nil)
+	clean = reSVGEventAttr.ReplaceAll(clean, nil)
+	clean = reSVGScriptURI.ReplaceAll(clean, nil)
+	return clean, nil
 }
 
 // ListPluginOverlayWidgets implements ws.PluginOverlayWidgetProvider, enumerating active plugin widgets for /overlay and /overlay/designer.
@@ -484,14 +567,25 @@ func (s *Session) ListPluginOverlayWidgets() []ws.PluginOverlayWidget {
 					})
 				}
 				wf := ws.PluginOverlayWidgetField{
-					Key:         f.GetKey(),
-					Label:       f.GetLabel(),
-					Type:        protoFieldTypeToDesignerType(f.GetType()),
-					Section:     f.GetSection(),
-					Default:     settingValueToAny(f.GetDefaultValue()),
-					Placeholder: f.GetPlaceholder(),
-					Help:        f.GetHelp(),
-					Options:     opts,
+					Key:            f.GetKey(),
+					Label:          f.GetLabel(),
+					Type:           protoFieldTypeToDesignerType(f.GetType()),
+					Section:        f.GetSection(),
+					Default:        settingValueToAny(f.GetDefaultValue()),
+					Placeholder:    f.GetPlaceholder(),
+					Help:           f.GetHelp(),
+					Options:        opts,
+					Unit:           strings.TrimSpace(f.GetUnit()),
+					FileExtensions: f.GetFileExtensions(),
+				}
+				if iv := f.GetDefaultValue().GetInfoVal(); iv != nil {
+					wf.Copyable = iv.GetCopyable()
+				}
+				if lv := f.GetDefaultValue().GetLinkVal(); lv != nil {
+					wf.LinkLabel = lv.GetLabel()
+				}
+				if bv := f.GetDefaultValue().GetButtonVal(); bv != nil {
+					wf.Disabled = bv.GetDisabled()
 				}
 				if f.GetMinValue() != 0 || f.GetMaxValue() != 0 {
 					minV := f.GetMinValue()
@@ -576,6 +670,221 @@ func (s *Session) SavePluginOverlayStyle(pluginUUID, widgetID string, style conf
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = s.pluginMgr.NotifyOverlayStyleChanged(ctx, cleanUUID, cleanWidget, stCopy.Values, stCopy.CustomCSS, stCopy.UseHostTheme)
+	}
+	return nil
+}
+
+// InvokePluginOverlayAction implements ws.PluginOverlayActionProvider, dispatching an overlay widget button click to the plugin.
+func (s *Session) InvokePluginOverlayAction(ctx context.Context, pluginUUID, widgetID, actionKey string, values map[string]any) error {
+	if s.pluginMgr == nil {
+		return errors.New("plugin manager unavailable")
+	}
+	cleanUUID := strings.TrimSpace(pluginUUID)
+	cleanWidget := strings.TrimSpace(widgetID)
+	cleanAction := strings.TrimSpace(actionKey)
+	if cleanUUID == "" || cleanWidget == "" || cleanAction == "" {
+		return errors.New("plugin UUID, widget ID, and action key are required")
+	}
+	return s.pluginMgr.InvokeOverlayWidgetAction(ctx, cleanUUID, cleanWidget, cleanAction, values)
+}
+
+func (s *Session) allowedMediaExtensionsForField(pluginUUID, widgetID, fieldKey string) []string {
+	for _, w := range s.ListPluginOverlayWidgets() {
+		if w.PluginUUID != pluginUUID || w.WidgetID != widgetID {
+			continue
+		}
+		for _, f := range w.StyleSchema {
+			if f.Key == fieldKey {
+				return f.FileExtensions
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Session) pluginMediaMemKey(pluginUUID, widgetID, fieldKey string) string {
+	return pluginUUID + "/" + widgetID + "/" + fieldKey
+}
+
+// SavePluginOverlayMedia implements ws.PluginOverlayMediaProvider, validating, sanitizing, and storing widget media.
+func (s *Session) SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filename string, data []byte) (string, error) {
+	uuid := strings.TrimSpace(pluginUUID)
+	wid := strings.TrimSpace(widgetID)
+	fkey := strings.TrimSpace(fieldKey)
+	if !isSafeOverlayMediaID(uuid) || !isSafeOverlayMediaID(wid) || !isSafeOverlayMediaID(fkey) {
+		return "", errors.New("invalid plugin media identifier")
+	}
+	if len(data) == 0 {
+		return "", errors.New("media file is empty")
+	}
+
+	ext := normalizeMediaExt(filepath.Ext(strings.TrimSpace(filename)))
+	mimeType, ok := pluginMediaSafeExtMIME[ext]
+	if !ok {
+		return "", fmt.Errorf("unsupported media file extension %q", ext)
+	}
+
+	if declared := s.allowedMediaExtensionsForField(uuid, wid, fkey); len(declared) > 0 {
+		matched := false
+		for _, d := range declared {
+			if normalizeMediaExt(d) == ext {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return "", fmt.Errorf("file extension %q is not allowed for field %q", ext, fkey)
+		}
+	}
+
+	isSVG := ext == ".svg"
+	if isSVG {
+		if len(data) > maxPluginOverlaySVGBytes {
+			return "", errors.New("SVG media file exceeds 1 MiB limit")
+		}
+		cleaned, err := sanitizeOverlaySVG(data)
+		if err != nil {
+			return "", err
+		}
+		data = cleaned
+	} else if len(data) > maxPluginOverlayMediaBytes {
+		return "", errors.New("media file exceeds 4 MiB limit")
+	}
+
+	sum := sha256.Sum256(data)
+	ver := hex.EncodeToString(sum[:])[:8]
+
+	if s.pluginMediaDir == "" {
+		s.pluginMediaMu.Lock()
+		if s.pluginMediaMem == nil {
+			s.pluginMediaMem = make(map[string]pluginMediaEntry)
+		}
+		copyData := make([]byte, len(data))
+		copy(copyData, data)
+		s.pluginMediaMem[s.pluginMediaMemKey(uuid, wid, fkey)] = pluginMediaEntry{
+			contentType: mimeType,
+			ext:         ext,
+			data:        copyData,
+		}
+		s.pluginMediaMu.Unlock()
+	} else {
+		dir := filepath.Join(s.pluginMediaDir, uuid, wid)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return "", err
+		}
+		s.pluginMediaMu.Lock()
+		if entries, err := os.ReadDir(dir); err == nil {
+			prefix := fkey + "."
+			for _, ent := range entries {
+				if !ent.IsDir() && strings.HasPrefix(ent.Name(), prefix) {
+					_ = os.Remove(filepath.Join(dir, ent.Name()))
+				}
+			}
+		}
+		targetPath := filepath.Join(dir, fkey+ext)
+		tmpPath := targetPath + ".tmp"
+		writeErr := os.WriteFile(tmpPath, data, 0644)
+		if writeErr == nil {
+			writeErr = os.Rename(tmpPath, targetPath)
+			if writeErr != nil {
+				_ = os.Remove(tmpPath)
+			}
+		}
+		s.pluginMediaMu.Unlock()
+		if writeErr != nil {
+			return "", writeErr
+		}
+	}
+
+	return fmt.Sprintf("/plugins/%s/media/%s/%s?v=%s", url.PathEscape(uuid), url.PathEscape(wid), url.PathEscape(fkey), ver), nil
+}
+
+// GetPluginOverlayMedia implements ws.PluginOverlayMediaProvider, reading stored widget media bytes and MIME type.
+func (s *Session) GetPluginOverlayMedia(pluginUUID, widgetID, fieldKey string) (string, []byte, bool, error) {
+	uuid := strings.TrimSpace(pluginUUID)
+	wid := strings.TrimSpace(widgetID)
+	fkey := strings.TrimSpace(fieldKey)
+	if !isSafeOverlayMediaID(uuid) || !isSafeOverlayMediaID(wid) || !isSafeOverlayMediaID(fkey) {
+		return "", nil, false, errors.New("invalid plugin media identifier")
+	}
+
+	if s.pluginMediaDir == "" {
+		s.pluginMediaMu.RLock()
+		ent, ok := s.pluginMediaMem[s.pluginMediaMemKey(uuid, wid, fkey)]
+		s.pluginMediaMu.RUnlock()
+		if !ok {
+			return "", nil, false, nil
+		}
+		out := make([]byte, len(ent.data))
+		copy(out, ent.data)
+		return ent.contentType, out, true, nil
+	}
+
+	dir := filepath.Join(s.pluginMediaDir, uuid, wid)
+	s.pluginMediaMu.RLock()
+	defer s.pluginMediaMu.RUnlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil, false, nil
+		}
+		return "", nil, false, err
+	}
+	prefix := fkey + "."
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasPrefix(ent.Name(), prefix) {
+			continue
+		}
+		ext := normalizeMediaExt(filepath.Ext(ent.Name()))
+		ct, ok := pluginMediaSafeExtMIME[ext]
+		if !ok {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, ent.Name()))
+		if err != nil {
+			return "", nil, false, err
+		}
+		if ct == "" {
+			ct = http.DetectContentType(data)
+		}
+		return ct, data, true, nil
+	}
+	return "", nil, false, nil
+}
+
+// DeletePluginOverlayMedia implements ws.PluginOverlayMediaProvider, removing stored widget media.
+func (s *Session) DeletePluginOverlayMedia(pluginUUID, widgetID, fieldKey string) error {
+	uuid := strings.TrimSpace(pluginUUID)
+	wid := strings.TrimSpace(widgetID)
+	fkey := strings.TrimSpace(fieldKey)
+	if !isSafeOverlayMediaID(uuid) || !isSafeOverlayMediaID(wid) || !isSafeOverlayMediaID(fkey) {
+		return errors.New("invalid plugin media identifier")
+	}
+
+	if s.pluginMediaDir == "" {
+		s.pluginMediaMu.Lock()
+		delete(s.pluginMediaMem, s.pluginMediaMemKey(uuid, wid, fkey))
+		s.pluginMediaMu.Unlock()
+		return nil
+	}
+
+	dir := filepath.Join(s.pluginMediaDir, uuid, wid)
+	s.pluginMediaMu.Lock()
+	defer s.pluginMediaMu.Unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	prefix := fkey + "."
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasPrefix(ent.Name(), prefix) {
+			if rmErr := os.Remove(filepath.Join(dir, ent.Name())); rmErr != nil && !os.IsNotExist(rmErr) {
+				return rmErr
+			}
+		}
 	}
 	return nil
 }

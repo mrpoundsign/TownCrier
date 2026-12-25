@@ -1670,6 +1670,33 @@
       schedulePluginStyleSave(w, st, immediateSaveMsg);
     }
 
+    function pluginStepDecimals(step) {
+      if (typeof step !== 'number' || !Number.isFinite(step) || step <= 0) return 0;
+      const s = String(step);
+      const dot = s.indexOf('.');
+      return dot >= 0 ? Math.min(6, s.length - dot - 1) : 0;
+    }
+
+    function roundPluginStep(val, step) {
+      let n = Number(val);
+      if (!Number.isFinite(n)) return 0;
+      const prec = pluginStepDecimals(step);
+      if (typeof step === 'number' && Number.isFinite(step) && step > 0) {
+        n = Math.round(n / step) * step;
+      }
+      const p = Math.pow(10, prec);
+      const r = Math.round(n * p) / p;
+      return r === 0 ? 0 : r;
+    }
+
+    function formatPluginSliderValue(val, step, unit) {
+      const prec = pluginStepDecimals(step);
+      const r = roundPluginStep(val, step);
+      let txt = prec > 0 ? r.toFixed(prec).replace(/\.?0+$/, '') : String(r);
+      const u = String(unit || '').trim();
+      return u ? (txt + u) : txt;
+    }
+
     let currentSection = '';
     const schema = Array.isArray(w.style_schema) ? w.style_schema : [];
     schema.forEach(function(f, idx) {
@@ -1739,14 +1766,16 @@
           rng.id = inputId;
           rng.min = String(f.min);
           rng.max = String(f.max);
-          if (typeof f.step === 'number' && f.step > 0) rng.step = String(f.step);
-          rng.value = (val !== undefined && val !== null) ? String(val) : String(f.min);
+          const stepNum = (typeof f.step === 'number' && f.step > 0) ? f.step : 1;
+          rng.step = String(stepNum);
+          const initNum = (val !== undefined && val !== null) ? roundPluginStep(val, stepNum) : f.min;
+          rng.value = String(initNum);
           const readout = document.createElement('span');
           readout.className = 'plugin-range-val';
-          readout.textContent = rng.value;
+          readout.textContent = formatPluginSliderValue(initNum, stepNum, f.unit);
           rng.addEventListener('input', function() {
-            const num = Number(rng.value);
-            readout.textContent = rng.value;
+            const num = roundPluginStep(rng.value, stepNum);
+            readout.textContent = formatPluginSliderValue(num, stepNum, f.unit);
             st.values[f.key] = num;
             applyChange();
           });
@@ -1808,12 +1837,157 @@
         controlsPluginWidget.appendChild(ta);
       } else if (f.type === 'info') {
         lbl.textContent = f.label || f.key;
+        const infoText = (val !== undefined && val !== null) ? String(val) : '';
+        const infoWrap = document.createElement('div');
+        infoWrap.style.display = 'flex';
+        infoWrap.style.alignItems = 'center';
+        infoWrap.style.gap = '6px';
         const infoSpan = document.createElement('span');
         infoSpan.style.fontSize = '0.82rem';
         infoSpan.style.color = 'var(--ui-muted)';
-        infoSpan.textContent = (val !== undefined && val !== null) ? String(val) : '';
+        infoSpan.textContent = infoText;
+        infoWrap.appendChild(infoSpan);
+        if (f.copyable && infoText.trim()) {
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.textContent = 'Copy';
+          copyBtn.addEventListener('click', function() {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(infoText).then(function() {
+                if (saveStatus) saveStatus.textContent = 'Copied to clipboard.';
+              }).catch(function() {});
+            }
+          });
+          infoWrap.appendChild(copyBtn);
+        }
         row.appendChild(lbl);
-        row.appendChild(infoSpan);
+        row.appendChild(infoWrap);
+        controlsPluginWidget.appendChild(row);
+      } else if (f.type === 'link') {
+        lbl.textContent = f.label || f.key;
+        const rawUrl = (val !== undefined && val !== null) ? String(val).trim() : '';
+        const linkLbl = String(f.link_label || f.placeholder || rawUrl || f.label || f.key).trim();
+        row.appendChild(lbl);
+        if (/^https?:\/\/\S+/i.test(rawUrl)) {
+          const a = document.createElement('a');
+          a.href = rawUrl;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = linkLbl;
+          a.style.color = 'var(--ui-accent, #38bdf8)';
+          row.appendChild(a);
+        } else {
+          const span = document.createElement('span');
+          span.style.fontSize = '0.82rem';
+          span.style.color = 'var(--ui-muted)';
+          span.textContent = linkLbl;
+          row.appendChild(span);
+        }
+        controlsPluginWidget.appendChild(row);
+      } else if (f.type === 'button') {
+        const btnText = (typeof f.default === 'string' && f.default.trim()) ? f.default.trim() : (f.label || f.key);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = btnText;
+        btn.disabled = !!f.disabled;
+        btn.addEventListener('click', function() {
+          btn.disabled = true;
+          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/action' + (token ? ('?token=' + encodeURIComponent(token)) : ''), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              widget_id: w.widget_id,
+              action_key: f.key,
+              values: st.values || {}
+            })
+          }).then(function(r) {
+            if (!r.ok) return r.text().then(function(t) { throw new Error(t || ('HTTP ' + r.status)); });
+            if (saveStatus) saveStatus.textContent = '✓ ' + btnText + ' completed';
+          }).catch(function(err) {
+            if (saveStatus) saveStatus.textContent = 'Action failed: ' + (err && err.message ? err.message : String(err));
+          }).finally(function() {
+            if (!f.disabled) btn.disabled = false;
+          });
+        });
+        row.appendChild(btn);
+        controlsPluginWidget.appendChild(row);
+      } else if (f.type === 'file') {
+        lbl.textContent = f.label || f.key;
+        const wrap = document.createElement('div');
+        wrap.style.display = 'flex';
+        wrap.style.flexDirection = 'column';
+        wrap.style.gap = '6px';
+        wrap.style.width = '100%';
+        const txt = document.createElement('input');
+        txt.type = 'text';
+        txt.className = 'plugin-input';
+        txt.id = inputId;
+        if (f.placeholder) txt.placeholder = f.placeholder;
+        txt.value = (val !== undefined && val !== null) ? String(val) : '';
+        txt.addEventListener('input', function() {
+          st.values[f.key] = txt.value;
+          applyChange();
+        });
+        const btnBar = document.createElement('div');
+        btnBar.style.display = 'flex';
+        btnBar.style.gap = '6px';
+        const fileInp = document.createElement('input');
+        fileInp.type = 'file';
+        fileInp.style.display = 'none';
+        if (Array.isArray(f.file_extensions) && f.file_extensions.length > 0) {
+          fileInp.accept = f.file_extensions.map(function(ext) {
+            const e = String(ext || '').trim();
+            return e && e[0] !== '.' ? ('.' + e) : e;
+          }).filter(Boolean).join(',');
+        }
+        const pickBtn = document.createElement('button');
+        pickBtn.type = 'button';
+        pickBtn.textContent = 'Choose File…';
+        pickBtn.addEventListener('click', function() { fileInp.click(); });
+        fileInp.addEventListener('change', function() {
+          const file = fileInp.files && fileInp.files[0];
+          if (!file) return;
+          const fd = new FormData();
+          fd.append('widget_id', w.widget_id);
+          fd.append('field_key', f.key);
+          fd.append('file', file);
+          pickBtn.disabled = true;
+          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/media' + (token ? ('?token=' + encodeURIComponent(token)) : ''), {
+            method: 'POST',
+            body: fd
+          }).then(function(r) {
+            if (!r.ok) return r.text().then(function(t) { throw new Error(t || ('HTTP ' + r.status)); });
+            return r.json();
+          }).then(function(data) {
+            const url = (data && data.url) ? String(data.url) : '';
+            txt.value = url;
+            st.values[f.key] = url;
+            applyChange();
+          }).catch(function(err) {
+            if (saveStatus) saveStatus.textContent = 'Upload failed: ' + (err && err.message ? err.message : String(err));
+          }).finally(function() {
+            pickBtn.disabled = false;
+            fileInp.value = '';
+          });
+        });
+        const clrBtn = document.createElement('button');
+        clrBtn.type = 'button';
+        clrBtn.textContent = 'Clear';
+        clrBtn.addEventListener('click', function() {
+          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/media/' + encodeURIComponent(w.widget_id) + '/' + encodeURIComponent(f.key) + (token ? ('?token=' + encodeURIComponent(token)) : ''), {
+            method: 'DELETE'
+          }).catch(function() {});
+          txt.value = '';
+          st.values[f.key] = '';
+          applyChange();
+        });
+        btnBar.appendChild(pickBtn);
+        btnBar.appendChild(clrBtn);
+        btnBar.appendChild(fileInp);
+        wrap.appendChild(txt);
+        wrap.appendChild(btnBar);
+        row.appendChild(lbl);
+        row.appendChild(wrap);
         controlsPluginWidget.appendChild(row);
       } else {
         lbl.textContent = f.label || f.key;

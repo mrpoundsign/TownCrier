@@ -356,3 +356,82 @@ func TestCuratedWASMMigrationAndVerification(t *testing.T) {
 	}
 	require.True(t, running)
 }
+
+func TestCuratedInstallDoesNotReloadSiblingPlugin(t *testing.T) {
+	base := t.TempDir()
+	store := config.NewMemoryStore(nil)
+	cfg, err := store.Load()
+	require.NoError(t, err)
+	cfg.Plugins.Enabled = true
+	require.NoError(t, store.Save(cfg))
+
+	const targetUUID = "com.example.target"
+	const siblingUUID = "com.example.sibling"
+	var stopped []string
+
+	mgr := NewManager(Options{
+		BaseDir: base,
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config {
+				c, _ := store.Load()
+				return c
+			},
+			UpdateConfig: func(fn func(*config.Config)) error {
+				c, loadErr := store.Load()
+				if loadErr != nil {
+					return loadErr
+				}
+				fn(c)
+				return store.Save(c)
+			},
+			OnPluginStopped: func(uuid string) {
+				stopped = append(stopped, uuid)
+			},
+		},
+	})
+	t.Cleanup(func() { require.NoError(t, mgr.Close()) })
+
+	siblingPath := filepath.Join(base, "wasm", siblingUUID+".wasm")
+	targetDest := filepath.Join(base, "wasm", targetUUID+".wasm")
+	stagePath := filepath.Join(base, "stage.wasm")
+	require.NoError(t, os.MkdirAll(filepath.Dir(targetDest), 0755))
+	require.NoError(t, os.WriteFile(siblingPath, []byte("sib"), 0600))
+	require.NoError(t, os.WriteFile(targetDest, []byte("old-target"), 0600))
+	require.NoError(t, os.WriteFile(stagePath, []byte("new-target"), 0600))
+
+	siblingEnt := &pluginEntry{
+		mgr:        mgr,
+		instanceID: 42,
+		uuid:       siblingUUID,
+		name:       "Sibling",
+		runtime:    pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		path:       siblingPath,
+		state:      StatusRunning,
+		logs:       &logBuffer{},
+	}
+	targetEnt := &pluginEntry{
+		mgr:        mgr,
+		instanceID: 7,
+		uuid:       targetUUID,
+		name:       "Target",
+		runtime:    pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		path:       targetDest,
+		state:      StatusRunning,
+		logs:       &logBuffer{},
+	}
+	mgr.mu.Lock()
+	mgr.entries[siblingUUID] = siblingEnt
+	mgr.entries[targetUUID] = targetEnt
+	mgr.mu.Unlock()
+
+	// Swapping target stops only target and leaves sibling's instance intact.
+	require.NoError(t, mgr.activateCuratedWASM(targetUUID, stagePath, targetDest, ""))
+	require.Equal(t, []string{targetUUID}, stopped)
+
+	mgr.mu.RLock()
+	stillSibling := mgr.entries[siblingUUID]
+	mgr.mu.RUnlock()
+	require.Same(t, siblingEnt, stillSibling)
+	require.Equal(t, uint64(42), stillSibling.instanceID)
+	require.Equal(t, StatusRunning, stillSibling.state)
+}

@@ -814,3 +814,75 @@ func TestHandlePluginGetChatFilterConfig_ViewerNicknamesPlatformConflict(t *test
 	_, hasBare := got["alex"]
 	require.False(t, hasBare, "conflicting cross-platform handle must not produce an ambiguous bare alias")
 }
+
+func TestSessionPluginOverlayMediaValidationSanitizationAndStorage(t *testing.T) {
+	t.Parallel()
+
+	dirtySVG := []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>evil()</script><foreignObject><div>x</div></foreignObject><a href="javascript:alert(2)"><circle cx="10" cy="10" r="5"/></a></svg>`)
+
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) *Session
+	}{
+		{
+			name: "memory store",
+			setup: func(t *testing.T) *Session {
+				t.Helper()
+				cfg := config.DefaultConfig()
+				return NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+			},
+		},
+		{
+			name: "disk store",
+			setup: func(t *testing.T) *Session {
+				t.Helper()
+				cfg := config.DefaultConfig()
+				fs, err := config.NewFileStore(config.TestLocations(t.TempDir()))
+				require.NoError(t, err)
+				require.NoError(t, fs.Save(cfg))
+				return NewSession(cfg, secrets.NewMemoryStore(), fs)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := tc.setup(t)
+			defer func() { _ = sess.Close() }()
+
+			// Rejects invalid/traversal IDs, empty data, disallowed extensions, non-SVG .svg, and >1 MiB SVG.
+			_, err := sess.SavePluginOverlayMedia("../bad", "jar", "cup", "cup.svg", dirtySVG)
+			require.Error(t, err)
+			_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "cup", "cup.svg", nil)
+			require.Error(t, err)
+			_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "cup", "evil.exe", []byte("MZ"))
+			require.Error(t, err)
+			_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "cup", "not.svg", []byte("<html>nope</html>"))
+			require.Error(t, err)
+			oversized := append([]byte(`<svg xmlns="http://www.w3.org/2000/svg">`), make([]byte, maxPluginOverlaySVGBytes)...)
+			_, err = sess.SavePluginOverlayMedia("com.example.jar", "jar", "cup", "big.svg", oversized)
+			require.Error(t, err)
+
+			// Saves and sanitizes valid SVG.
+			mediaURL, err := sess.SavePluginOverlayMedia("com.example.jar", "jar", "cup", "cup.svg", dirtySVG)
+			require.NoError(t, err)
+			require.Contains(t, mediaURL, "/plugins/com.example.jar/media/jar/cup?v=")
+
+			ct, got, found, err := sess.GetPluginOverlayMedia("com.example.jar", "jar", "cup")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, "image/svg+xml; charset=utf-8", ct)
+			gotStr := string(got)
+			require.Contains(t, gotStr, "<svg")
+			require.Contains(t, gotStr, "<circle")
+			require.NotContains(t, gotStr, "<script")
+			require.NotContains(t, gotStr, "<foreignObject")
+			require.NotContains(t, gotStr, "onload=")
+			require.NotContains(t, gotStr, "javascript:")
+
+			// Deletes cleanly.
+			require.NoError(t, sess.DeletePluginOverlayMedia("com.example.jar", "jar", "cup"))
+			_, _, found, err = sess.GetPluginOverlayMedia("com.example.jar", "jar", "cup")
+			require.NoError(t, err)
+			require.False(t, found)
+		})
+	}
+}

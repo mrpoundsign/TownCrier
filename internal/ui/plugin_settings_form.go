@@ -29,7 +29,7 @@ type pluginFormBinding struct {
 	getValue   func() any
 	applyValue func(*pluginv1.SettingValue)
 	clearCheck *widget.Check
-	secretBox  *widget.Entry
+	secretBox  *ScrollPassEntry
 }
 
 type pluginSettingsForm struct {
@@ -43,6 +43,7 @@ type pluginSettingsForm struct {
 	ownBus   bool
 	tasks    *TaskRunner
 	closed   atomic.Bool
+	scroll   *container.Scroll
 	hostBox  *fyne.Container
 	bindings map[string]*pluginFormBinding
 }
@@ -143,7 +144,8 @@ func (f *pluginSettingsForm) Build() fyne.CanvasObject {
 	})
 
 	btnBar := container.NewHBox(layout.NewSpacer(), resetBtn, saveBtn)
-	return container.NewBorder(nil, container.NewVBox(widget.NewSeparator(), btnBar), nil, nil, newPanelVScroll(f.hostBox))
+	f.scroll = newPanelVScroll(f.hostBox)
+	return container.NewBorder(nil, container.NewVBox(widget.NewSeparator(), btnBar), nil, nil, f.scroll)
 }
 
 func (f *pluginSettingsForm) Rebuild() {
@@ -198,6 +200,9 @@ func (f *pluginSettingsForm) Rebuild() {
 		objs = append(objs, acc)
 	}
 	f.hostBox.Objects = objs
+	if f.scroll != nil {
+		bindScrollPassEntries(f.hostBox, f.scroll)
+	}
 	f.hostBox.Refresh()
 }
 
@@ -262,7 +267,7 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 		rows = append(rows, chk)
 
 	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_MULTILINE:
-		ent := widget.NewMultiLineEntry()
+		ent := NewScrollPassMultiLineEntry()
 		ent.SetMinRowsVisible(4)
 		ent.SetPlaceHolder(sf.GetPlaceholder())
 		ent.SetText(settingStringValue(curVal))
@@ -274,7 +279,7 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 		rows = append(rows, widget.NewLabelWithStyle(label, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), ent)
 
 	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_PASSWORD:
-		ent := widget.NewPasswordEntry()
+		ent := NewScrollPassPasswordEntry()
 		if f.mgr.HasSecret(f.pluginUUID, key) {
 			ent.SetPlaceHolder("•••••••• (saved in OS keyring — enter to replace)")
 		} else {
@@ -290,7 +295,7 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 		rows = append(rows, widget.NewLabelWithStyle(label, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), ent, clr)
 
 	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER:
-		ent := widget.NewEntry()
+		ent := NewScrollPassEntry()
 		ent.SetPlaceHolder(sf.GetPlaceholder())
 		if curVal != nil {
 			ent.SetText(strconv.FormatFloat(curVal.GetNumberVal(), 'f', -1, 64))
@@ -455,7 +460,7 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 		rows = append(rows, btn)
 
 	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE:
-		ent := widget.NewEntry()
+		ent := NewScrollPassEntry()
 		ent.SetPlaceHolder(sf.GetPlaceholder())
 		ent.SetText(settingStringValue(curVal))
 		browseBtn := widget.NewButtonWithIcon("Browse…", theme.FolderOpenIcon(), func() {
@@ -497,7 +502,7 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 		)
 
 	default:
-		ent := widget.NewEntry()
+		ent := NewScrollPassEntry()
 		ent.SetPlaceHolder(sf.GetPlaceholder())
 		ent.SetText(settingStringValue(curVal))
 		f.bindings[key] = &pluginFormBinding{

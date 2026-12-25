@@ -405,3 +405,166 @@ func TestOverlayModeStrictRouteGating(t *testing.T) {
 	require.Equal(t, http.StatusOK, getStatus("/overlay/preview?target=subtitles"))
 	require.Equal(t, http.StatusOK, getStatus("/plugins/com.example.dj/overlay"))
 }
+
+type mockPluginActionMediaController struct {
+	*mockPluginOverlayController
+	gotWidgetID  string
+	gotActionKey string
+	gotValues    map[string]any
+	mediaData    map[string]struct {
+		ct   string
+		data []byte
+	}
+}
+
+func (m *mockPluginActionMediaController) InvokePluginOverlayAction(_ context.Context, _, widgetID, actionKey string, values map[string]any) error {
+	m.gotWidgetID = widgetID
+	m.gotActionKey = actionKey
+	m.gotValues = values
+	return nil
+}
+
+func (m *mockPluginActionMediaController) SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filename string, data []byte) (string, error) {
+	if strings.HasSuffix(strings.ToLower(filename), ".exe") {
+		return "", io.ErrUnexpectedEOF
+	}
+	if m.mediaData == nil {
+		m.mediaData = make(map[string]struct {
+			ct   string
+			data []byte
+		})
+	}
+	ct := "image/png"
+	if strings.HasSuffix(strings.ToLower(filename), ".svg") {
+		ct = "image/svg+xml; charset=utf-8"
+	}
+	m.mediaData[pluginUUID+"/"+widgetID+"/"+fieldKey] = struct {
+		ct   string
+		data []byte
+	}{ct: ct, data: data}
+	return "/plugins/" + pluginUUID + "/media/" + widgetID + "/" + fieldKey + "?v=test", nil
+}
+
+func (m *mockPluginActionMediaController) GetPluginOverlayMedia(pluginUUID, widgetID, fieldKey string) (string, []byte, bool, error) {
+	item, ok := m.mediaData[pluginUUID+"/"+widgetID+"/"+fieldKey]
+	if !ok {
+		return "", nil, false, nil
+	}
+	return item.ct, item.data, true, nil
+}
+
+func (m *mockPluginActionMediaController) DeletePluginOverlayMedia(pluginUUID, widgetID, fieldKey string) error {
+	delete(m.mediaData, pluginUUID+"/"+widgetID+"/"+fieldKey)
+	return nil
+}
+
+func TestPluginOverlayActionMediaClearReloadAndTargetedStyle(t *testing.T) {
+	ctrl := &mockPluginActionMediaController{
+		mockPluginOverlayController: &mockPluginOverlayController{},
+	}
+	srv := NewServer(ctrl)
+	srv.SetFeatures(false, true, false)
+	require.NoError(t, srv.Start("127.0.0.1", 0, ""))
+	defer func() { _ = srv.Stop() }()
+
+	base := "http://" + srv.Addr()
+
+	// 1. ClearPluginEvents wipes cached payloads for target plugin only.
+	srv.BroadcastPluginEvent("com.example.a", "state", `{"v":1}`)
+	srv.BroadcastPluginEvent("com.example.b", "state", `{"v":2}`)
+	srv.ClearPluginEvents("com.example.a")
+	require.Empty(t, srv.snapshotPluginEvents("com.example.a"))
+	require.Len(t, srv.snapshotPluginEvents("com.example.b"), 1)
+
+	// 2. POST /plugins/<uuid>/action routes to InvokePluginOverlayAction.
+	actResp, err := http.Post(base+"/plugins/com.example.jar/action", "application/json",
+		strings.NewReader(`{"widget_id":"jar","action_key":"redrop","values":{"gravity":2.5}}`))
+	require.NoError(t, err)
+	_ = actResp.Body.Close()
+	require.Equal(t, http.StatusOK, actResp.StatusCode)
+	require.Equal(t, "jar", ctrl.gotWidgetID)
+	require.Equal(t, "redrop", ctrl.gotActionKey)
+	require.Equal(t, 2.5, ctrl.gotValues["gravity"])
+
+	// 3. POST/GET/DELETE /plugins/<uuid>/media handles SVG upload with strict CSP + nosniff.
+	uploadBody := `{"widget_id":"jar","field_key":"custom_cup","filename":"cup.svg","data_base64":"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg=="}`
+	upResp, err := http.Post(base+"/plugins/com.example.jar/media", "application/json", strings.NewReader(uploadBody))
+	require.NoError(t, err)
+	var upOut struct {
+		URL string `json:"url"`
+	}
+	require.NoError(t, json.NewDecoder(upResp.Body).Decode(&upOut))
+	_ = upResp.Body.Close()
+	require.Equal(t, http.StatusOK, upResp.StatusCode)
+	require.Equal(t, "/plugins/com.example.jar/media/jar/custom_cup?v=test", upOut.URL)
+
+	getResp, err := http.Get(base + upOut.URL)
+	require.NoError(t, err)
+	gotSVG, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	require.Equal(t, http.StatusOK, getResp.StatusCode)
+	require.Equal(t, "nosniff", getResp.Header.Get("X-Content-Type-Options"))
+	require.Contains(t, getResp.Header.Get("Content-Security-Policy"), "default-src 'none'")
+	require.Contains(t, string(gotSVG), "<svg")
+
+	delReq, err := http.NewRequest(http.MethodDelete, base+"/plugins/com.example.jar/media/jar/custom_cup", nil)
+	require.NoError(t, err)
+	delResp, err := http.DefaultClient.Do(delReq)
+	require.NoError(t, err)
+	_ = delResp.Body.Close()
+	require.Equal(t, http.StatusOK, delResp.StatusCode)
+
+	getAfterDel, err := http.Get(base + "/plugins/com.example.jar/media/jar/custom_cup")
+	require.NoError(t, err)
+	_ = getAfterDel.Body.Close()
+	require.Equal(t, http.StatusNotFound, getAfterDel.StatusCode)
+
+	// 4. BroadcastPluginReloaded delivers plugin_reloaded event on /plugins/<uuid>/events.
+	sseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, base+"/plugins/com.example.jar/events", nil)
+	require.NoError(t, err)
+	sseResp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = sseResp.Body.Close() }()
+	reader := bufio.NewReader(sseResp.Body)
+	_, _ = reader.ReadString('\n')
+	_, _ = reader.ReadString('\n')
+
+	srv.BroadcastPluginReloaded("com.example.jar", 99)
+	var sseBuf strings.Builder
+	for range 4 {
+		line, rErr := reader.ReadString('\n')
+		require.NoError(t, rErr)
+		sseBuf.WriteString(line)
+		if strings.Contains(sseBuf.String(), "99") {
+			break
+		}
+	}
+	require.Contains(t, sseBuf.String(), "event: plugin_reloaded")
+	require.Contains(t, sseBuf.String(), `"generation":99`)
+
+	// 5. POST /api/overlay/style with target="plugin_widget" emits plugin_style WITHOUT global reload.
+	evCh := make(chan OverlayStreamEvent, 8)
+	subID := srv.addOverlayStreamChan(evCh)
+	defer srv.removeOverlayStreamChan(subID)
+
+	postBody := bytes.NewBufferString(`{"target":"plugin_widget","plugin_uuid":"com.example.jar","widget_id":"jar","plugin_style":{"values":{"gravity":2.1}}}`)
+	stResp, err := http.Post(base+"/api/overlay/style", "application/json", postBody)
+	require.NoError(t, err)
+	_ = stResp.Body.Close()
+	require.Equal(t, http.StatusOK, stResp.StatusCode)
+
+	var gotKinds []string
+	deadline := time.After(150 * time.Millisecond)
+drain:
+	for {
+		select {
+		case ev := <-evCh:
+			gotKinds = append(gotKinds, ev.Kind)
+		case <-deadline:
+			break drain
+		}
+	}
+	require.Equal(t, []string{"plugin_style"}, gotKinds)
+}

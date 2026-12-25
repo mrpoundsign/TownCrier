@@ -352,6 +352,48 @@ func (s *Server) BroadcastPluginStyle(pluginUUID, widgetID string, style config.
 	}
 }
 
+// ClearPluginEvents removes all cached overlay SSE payloads for pluginUUID.
+func (s *Server) ClearPluginEvents(pluginUUID string) {
+	uuid := strings.TrimSpace(pluginUUID)
+	if uuid == "" {
+		return
+	}
+	s.overlaySubsMu.Lock()
+	delete(s.pluginLastEvents, uuid)
+	s.overlaySubsMu.Unlock()
+}
+
+// ClearAllPluginEvents removes all cached overlay SSE payloads across every plugin.
+func (s *Server) ClearAllPluginEvents() {
+	s.overlaySubsMu.Lock()
+	s.pluginLastEvents = make(map[string]map[string]PluginOverlayEvent)
+	s.overlaySubsMu.Unlock()
+}
+
+// BroadcastPluginReloaded notifies connected /plugins/<uuid>/events SSE subscribers
+// that a specific plugin instance started or reloaded.
+func (s *Server) BroadcastPluginReloaded(pluginUUID string, generation uint64) {
+	uuid := strings.TrimSpace(pluginUUID)
+	if uuid == "" {
+		return
+	}
+	ev := OverlayStreamEvent{
+		Kind: "plugin_reloaded",
+		PluginReload: &PluginReloadEvent{
+			PluginUUID: uuid,
+			Generation: generation,
+		},
+	}
+	s.overlaySubsMu.Lock()
+	defer s.overlaySubsMu.Unlock()
+	for _, ch := range s.overlaySubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
 func (s *Server) snapshotPluginEvents(pluginUUID string) []PluginOverlayEvent {
 	s.overlaySubsMu.Lock()
 	defer s.overlaySubsMu.Unlock()

@@ -26,6 +26,7 @@ message InitRequest {
   SettingsMap global_settings = 4;
   int32 host_utc_offset_seconds = 5;
   string host_tz_name = 6;
+  repeated string granted_capabilities = 7;
 }
 
 message ShutdownRequest {}
