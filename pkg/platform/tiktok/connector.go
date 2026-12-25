@@ -16,6 +16,7 @@ import (
 	"github.com/mrpoundsign/gotiktoklive"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
+	"github.com/mrpoundsign/TownCrier/pkg/syncx"
 )
 
 // ConnectionStatus represents the live TikTok connection state.
@@ -100,6 +101,7 @@ type Connector struct {
 	onStatusChange    func(status ConnectionStatus, detail string)
 	onRoomLikes       func(channel string, totalLikes int)
 	sendChatFn        func(ctx context.Context, text string) error
+	statusFIFO        syncx.FIFO
 }
 
 // NewConnector creates a new TikTok Live connector.
@@ -469,7 +471,7 @@ func (c *Connector) updateStatus(status ConnectionStatus, detail string) {
 func (c *Connector) updateStatusLocked(status ConnectionStatus, detail string) {
 	c.status = status
 	if fn := c.onStatusChange; fn != nil {
-		go fn(status, detail)
+		c.statusFIFO.Enqueue(func() { fn(status, detail) })
 	}
 }
 

@@ -1,6 +1,7 @@
 package twitch
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -578,5 +579,69 @@ func TestConnectorIRCActionMessages(t *testing.T) {
 	}
 	if len(events[1].EmoteSpans) != 1 || events[1].EmoteSpans[0].Start != 6 || events[1].EmoteSpans[0].End != 11 {
 		t.Errorf("events[1].EmoteSpans = %+v, want [6,11]", events[1].EmoteSpans)
+	}
+}
+
+func TestConnectorStatusCallbacksAreStrictlyOrdered(t *testing.T) {
+	t.Parallel()
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var mu sync.Mutex
+	var got []string
+	done := make(chan struct{})
+	var doneOnce sync.Once
+
+	record := func(entry string, gate bool) {
+		if gate {
+			firstOnce.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+		mu.Lock()
+		got = append(got, entry)
+		n := len(got)
+		mu.Unlock()
+		if n == 3 {
+			doneOnce.Do(func() { close(done) })
+		}
+	}
+
+	conn := NewConnector(nil, nil, func(st ConnectionStatus, _ string) {
+		record("status:"+string(st), st == StatusConnecting)
+	})
+	conn.SetOnStreamStateChange(func(live bool) {
+		if live {
+			record("live:true", false)
+		} else {
+			record("live:false", false)
+		}
+	})
+
+	conn.mu.Lock()
+	conn.updateStatusLocked(StatusConnecting, "#chan")
+	conn.setStreamLiveLocked(true)
+	conn.updateStatusLocked(StatusConnected, "#chan")
+	conn.mu.Unlock()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseFirst)
+		t.Fatal("timed out waiting for StatusConnecting callback")
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFirst)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for all callbacks")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"status:connecting", "live:true", "status:connected"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("callback order = %v, want %v", got, want)
 	}
 }
