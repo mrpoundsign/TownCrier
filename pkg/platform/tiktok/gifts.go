@@ -15,7 +15,10 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 )
 
-const DefaultGiftDebounceWindow = 2 * time.Second
+const (
+	DefaultGiftDebounceWindow = 2 * time.Second
+	defaultGiftRecentFlushTTL = 15 * time.Second
+)
 
 // Known fallback icon URLs for common TikTok gifts when room GiftInfo is unavailable.
 const (
@@ -175,6 +178,7 @@ type GiftInput struct {
 	Roles        []string
 	FanClubLevel int
 	GiftID       int64
+	GroupID      int64
 	GiftName     string
 	UnitDiamonds int
 	RepeatCount  int
@@ -185,19 +189,31 @@ type GiftInput struct {
 }
 
 type pendingStreak struct {
-	input GiftInput
-	timer *time.Timer
+	input        GiftInput
+	emittedCount int
+	timer        *time.Timer
+}
+
+type recentStreak struct {
+	emittedCount int
+	repeatEnd    bool
+	hasGroupID   bool
+	expiresAt    time.Time
 }
 
 // GiftDebouncer coalesces rapid TikTok gift combo streaks into a single announcement (D33).
 // Streakable gifts are flushed immediately when RepeatEnd is true, or after the sliding
-// debounce window (default 2s) expires without further increments.
+// debounce window (default 2s) expires without further increments. Recently flushed
+// streaks are retained for a short TTL so delayed RepeatEnd frames do not emit duplicates.
 type GiftDebouncer struct {
-	mu      sync.Mutex
-	window  time.Duration
-	onEmit  func(ev *chat.Event)
-	pending map[string]*pendingStreak
-	closed  bool
+	mu        sync.Mutex
+	window    time.Duration
+	recentTTL time.Duration
+	nowFn     func() time.Time
+	onEmit    func(ev *chat.Event)
+	pending   map[string]*pendingStreak
+	recent    map[string]recentStreak
+	closed    bool
 }
 
 // NewGiftDebouncer creates a new GiftDebouncer with the given debounce window and callback.
@@ -206,9 +222,20 @@ func NewGiftDebouncer(window time.Duration, onEmit func(ev *chat.Event)) *GiftDe
 		window = DefaultGiftDebounceWindow
 	}
 	return &GiftDebouncer{
-		window:  window,
-		onEmit:  onEmit,
-		pending: make(map[string]*pendingStreak),
+		window:    window,
+		recentTTL: max(defaultGiftRecentFlushTTL, window*4),
+		nowFn:     time.Now,
+		onEmit:    onEmit,
+		pending:   make(map[string]*pendingStreak),
+		recent:    make(map[string]recentStreak),
+	}
+}
+
+func (d *GiftDebouncer) pruneRecentLocked(now time.Time) {
+	for k, rec := range d.recent {
+		if !now.Before(rec.expiresAt) {
+			delete(d.recent, k)
+		}
 	}
 }
 
@@ -237,6 +264,9 @@ func (d *GiftDebouncer) Submit(in GiftInput) {
 		userKey = in.UserName
 	}
 	streakKey := userKey + ":" + strconv.FormatInt(in.GiftID, 10)
+	if in.GroupID != 0 {
+		streakKey += ":" + strconv.FormatInt(in.GroupID, 10)
+	}
 
 	var immediateEmit *chat.Event
 
@@ -245,33 +275,132 @@ func (d *GiftDebouncer) Submit(in GiftInput) {
 		d.mu.Unlock()
 		return
 	}
+	now := d.nowFn()
+	d.pruneRecentLocked(now)
 
 	existing, exists := d.pending[streakKey]
 	if exists {
+		prevImageURL := existing.input.ImageURL
 		if in.RepeatCount >= existing.input.RepeatCount {
 			existing.input = in
+			if existing.input.ImageURL == "" {
+				existing.input.ImageURL = prevImageURL
+			}
 		} else {
 			existing.input.RepeatEnd = in.RepeatEnd
+			if existing.input.ImageURL == "" {
+				existing.input.ImageURL = in.ImageURL
+			}
 		}
 		if in.RepeatEnd {
 			existing.timer.Stop()
 			finalInput := existing.input
+			alreadyEmitted := existing.emittedCount
 			delete(d.pending, streakKey)
-			immediateEmit = buildGiftChatEvent(finalInput)
+			d.recent[streakKey] = recentStreak{
+				emittedCount: max(alreadyEmitted, finalInput.RepeatCount),
+				repeatEnd:    true,
+				hasGroupID:   finalInput.GroupID != 0,
+				expiresAt:    now.Add(d.recentTTL),
+			}
+			if delta := finalInput.RepeatCount - alreadyEmitted; delta > 0 {
+				emitInput := finalInput
+				emitInput.RepeatCount = delta
+				immediateEmit = buildGiftChatEvent(emitInput)
+			}
 		} else {
 			existing.timer.Reset(d.window)
 		}
 	} else {
-		if in.RepeatEnd {
-			immediateEmit = buildGiftChatEvent(in)
-		} else {
-			ps := &pendingStreak{
-				input: in,
+		rec, hasRecent := d.recent[streakKey]
+		switch {
+		case hasRecent && rec.hasGroupID:
+			switch {
+			case in.RepeatCount <= rec.emittedCount:
+				rec.repeatEnd = rec.repeatEnd || in.RepeatEnd
+				rec.expiresAt = now.Add(d.recentTTL)
+				d.recent[streakKey] = rec
+			case in.RepeatEnd:
+				delta := in.RepeatCount - rec.emittedCount
+				d.recent[streakKey] = recentStreak{
+					emittedCount: in.RepeatCount,
+					repeatEnd:    true,
+					hasGroupID:   true,
+					expiresAt:    now.Add(d.recentTTL),
+				}
+				emitInput := in
+				emitInput.RepeatCount = delta
+				immediateEmit = buildGiftChatEvent(emitInput)
+			default:
+				delete(d.recent, streakKey)
+				ps := &pendingStreak{
+					input:        in,
+					emittedCount: rec.emittedCount,
+				}
+				ps.timer = time.AfterFunc(d.window, func() {
+					d.flushKey(streakKey, ps)
+				})
+				d.pending[streakKey] = ps
 			}
-			ps.timer = time.AfterFunc(d.window, func() {
-				d.flushKey(streakKey)
-			})
-			d.pending[streakKey] = ps
+		case hasRecent && !rec.repeatEnd:
+			switch {
+			case in.RepeatEnd:
+				if in.RepeatCount <= rec.emittedCount {
+					rec.repeatEnd = true
+					rec.expiresAt = now.Add(d.recentTTL)
+					d.recent[streakKey] = rec
+				} else {
+					delta := in.RepeatCount - rec.emittedCount
+					d.recent[streakKey] = recentStreak{
+						emittedCount: in.RepeatCount,
+						repeatEnd:    true,
+						hasGroupID:   false,
+						expiresAt:    now.Add(d.recentTTL),
+					}
+					emitInput := in
+					emitInput.RepeatCount = delta
+					immediateEmit = buildGiftChatEvent(emitInput)
+				}
+			case in.RepeatCount > rec.emittedCount:
+				delete(d.recent, streakKey)
+				ps := &pendingStreak{
+					input:        in,
+					emittedCount: rec.emittedCount,
+				}
+				ps.timer = time.AfterFunc(d.window, func() {
+					d.flushKey(streakKey, ps)
+				})
+				d.pending[streakKey] = ps
+			default:
+				delete(d.recent, streakKey)
+				ps := &pendingStreak{
+					input:        in,
+					emittedCount: 0,
+				}
+				ps.timer = time.AfterFunc(d.window, func() {
+					d.flushKey(streakKey, ps)
+				})
+				d.pending[streakKey] = ps
+			}
+		default:
+			if in.RepeatEnd {
+				d.recent[streakKey] = recentStreak{
+					emittedCount: in.RepeatCount,
+					repeatEnd:    true,
+					hasGroupID:   in.GroupID != 0,
+					expiresAt:    now.Add(d.recentTTL),
+				}
+				immediateEmit = buildGiftChatEvent(in)
+			} else {
+				ps := &pendingStreak{
+					input:        in,
+					emittedCount: 0,
+				}
+				ps.timer = time.AfterFunc(d.window, func() {
+					d.flushKey(streakKey, ps)
+				})
+				d.pending[streakKey] = ps
+			}
 		}
 	}
 	d.mu.Unlock()
@@ -281,18 +410,28 @@ func (d *GiftDebouncer) Submit(in GiftInput) {
 	}
 }
 
-func (d *GiftDebouncer) flushKey(streakKey string) {
+func (d *GiftDebouncer) flushKey(streakKey string, expected *pendingStreak) {
 	d.mu.Lock()
 	ps, ok := d.pending[streakKey]
-	if !ok || d.closed {
+	if !ok || ps != expected || d.closed {
 		d.mu.Unlock()
 		return
 	}
 	finalInput := ps.input
+	alreadyEmitted := ps.emittedCount
 	delete(d.pending, streakKey)
+	now := d.nowFn()
+	d.pruneRecentLocked(now)
+	d.recent[streakKey] = recentStreak{
+		emittedCount: max(alreadyEmitted, finalInput.RepeatCount),
+		repeatEnd:    false,
+		hasGroupID:   finalInput.GroupID != 0,
+		expiresAt:    now.Add(d.recentTTL),
+	}
 	d.mu.Unlock()
 
-	if d.onEmit != nil {
+	if delta := finalInput.RepeatCount - alreadyEmitted; delta > 0 && d.onEmit != nil {
+		finalInput.RepeatCount = delta
 		d.onEmit(buildGiftChatEvent(finalInput))
 	}
 }
@@ -306,6 +445,7 @@ func (d *GiftDebouncer) Close() {
 		ps.timer.Stop()
 		delete(d.pending, k)
 	}
+	clear(d.recent)
 }
 
 func buildGiftChatEvent(in GiftInput) *chat.Event {

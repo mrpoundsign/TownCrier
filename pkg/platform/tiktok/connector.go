@@ -28,10 +28,11 @@ const (
 )
 
 const (
-	defaultStreamWaitPoll    = 15 * time.Second
-	defaultStreamIdleTimeout = 90 * time.Second
-	defaultHeartbeatInterval = 60 * time.Second
-	offlinePollLogEveryN     = 20
+	defaultStreamWaitPoll          = 15 * time.Second
+	defaultStreamIdleTimeout       = 90 * time.Second
+	defaultHeartbeatInterval       = 60 * time.Second
+	defaultHeartMeBarrageDedupWindow = 15 * time.Second
+	offlinePollLogEveryN           = 20
 )
 
 // ErrStreamNotLive indicates that the target TikTok user is not currently broadcasting live.
@@ -88,10 +89,12 @@ type Connector struct {
 	username          string
 	status            ConnectionStatus
 	running           bool
-	cancelFn          context.CancelFunc
-	debouncer         *GiftDebouncer
-	catalog           *GiftCatalog
-	trackUserFn       func(username string) (<-chan gotiktoklive.Event, func(), error)
+	cancelFn           context.CancelFunc
+	debouncer          *GiftDebouncer
+	catalog            *GiftCatalog
+	heartMeDedupWindow time.Duration
+	recentHeartMe      map[string]time.Time
+	trackUserFn        func(username string) (<-chan gotiktoklive.Event, func(), error)
 	checkLiveFn       func(ctx context.Context, username string) (bool, error)
 	onEvent           func(event *chat.Event)
 	onStatusChange    func(status ConnectionStatus, detail string)
@@ -109,9 +112,11 @@ func NewConnector(
 		debounceWindow:    DefaultGiftDebounceWindow,
 		streamIdleTimeout: defaultStreamIdleTimeout,
 		heartbeatInterval: defaultHeartbeatInterval,
-		status:            StatusDisconnected,
-		catalog:           NewGiftCatalog(),
-		onEvent:           onEvent,
+		status:             StatusDisconnected,
+		catalog:            NewGiftCatalog(),
+		heartMeDedupWindow: defaultHeartMeBarrageDedupWindow,
+		recentHeartMe:      make(map[string]time.Time),
+		onEvent:            onEvent,
 		onStatusChange:    onStatusChange,
 	}
 	return c
@@ -449,6 +454,7 @@ func (c *Connector) stopLoopLocked() {
 		c.debouncer.Close()
 		c.debouncer = nil
 	}
+	clear(c.recentHeartMe)
 }
 
 func (c *Connector) updateStatus(status ConnectionStatus, detail string) {
@@ -650,8 +656,11 @@ func (c *Connector) handleRawEventWithStats(rawEv gotiktoklive.Event, stats *str
 			stats.giftEvents++
 		}
 		in := c.mapGiftEvent(e)
-		log.Printf("[TikTok] Inbound gift frame on @%s from @%s: gift=%q (id=%d) repeat=%d repeatEnd=%v streakable=%v unitDiamonds=%d",
-			c.Username(), in.UserName, in.GiftName, in.GiftID, in.RepeatCount, in.RepeatEnd, in.IsStreakable, in.UnitDiamonds)
+		log.Printf("[TikTok] Inbound gift frame on @%s from @%s: gift=%q (id=%d groupID=%d) repeat=%d repeatEnd=%v streakable=%v unitDiamonds=%d",
+			c.Username(), in.UserName, in.GiftName, in.GiftID, in.GroupID, in.RepeatCount, in.RepeatEnd, in.IsStreakable, in.UnitDiamonds)
+		if in.GiftID == DefaultHeartMeGiftID || strings.EqualFold(in.GiftName, "Heart Me") {
+			c.recordHeartMeGift(in.UserID, in.UserName, in.Timestamp)
+		}
 		c.mu.Lock()
 		deb := c.debouncer
 		c.mu.Unlock()
@@ -826,16 +835,45 @@ func (c *Connector) mapGiftEvent(e gotiktoklive.GiftEvent) GiftInput {
 
 	giftName := strings.TrimSpace(e.Name)
 	unitDiamonds := e.Diamonds
-	var imageURL string
+	imageURL := firstNonEmptyURL(e.IconURLs)
+	if imageURL == "" {
+		imageURL = firstNonEmptyURL(e.ImageURLs)
+	}
 	if c != nil && c.catalog != nil {
-		if entry, ok := c.catalog.Lookup(e.ID, giftName); ok {
+		entry, ok := c.catalog.Lookup(e.ID, giftName)
+		if ok {
 			if giftName == "" && entry.Name != "" {
 				giftName = entry.Name
 			}
 			if unitDiamonds <= 0 && entry.Diamonds > 0 {
 				unitDiamonds = entry.Diamonds
 			}
-			imageURL = entry.ImageURL
+			if imageURL == "" {
+				imageURL = entry.ImageURL
+			}
+		}
+		if (e.ID > 0 || giftName != "") && (giftName != "" || imageURL != "") {
+			regID := e.ID
+			if regID <= 0 && ok {
+				regID = entry.ID
+			}
+			needsRegister := !ok ||
+				(regID > 0 && entry.ID != regID) ||
+				(entry.Name == "" && giftName != "") ||
+				(entry.Diamonds <= 0 && unitDiamonds > 0) ||
+				(entry.ImageURL == "" && imageURL != "")
+			if needsRegister {
+				regImage := imageURL
+				if regImage == "" {
+					regImage = entry.ImageURL
+				}
+				c.catalog.Register(GiftCatalogEntry{
+					ID:       regID,
+					Name:     giftName,
+					Diamonds: unitDiamonds,
+					ImageURL: regImage,
+				})
+			}
 		}
 	}
 
@@ -848,6 +886,7 @@ func (c *Connector) mapGiftEvent(e gotiktoklive.GiftEvent) GiftInput {
 		Roles:        roles,
 		FanClubLevel: fanClubLevel,
 		GiftID:       e.ID,
+		GroupID:      e.GroupID,
 		GiftName:     giftName,
 		UnitDiamonds: unitDiamonds,
 		RepeatCount:  e.RepeatCount,
@@ -882,11 +921,15 @@ func (c *Connector) handleBarrageEvent(e gotiktoklive.BarrageEvent) {
 	switch e.Type {
 	case "FANSLEVELUPGRADE":
 		userID, userName, displayName := extractUserFields(e.User)
+		if c.hasRecentHeartMeGift(userID, userName, ts) {
+			log.Printf("[TikTok] Skipping synthetic Heart Me barrage on @%s for @%s (id=%d): real Heart Me gift received recently", c.Username(), userName, msgID)
+			return
+		}
 		roles, fanLvl := extractRoles(e.User, nil)
 		if e.CurrentGrade > fanLvl {
 			fanLvl = e.CurrentGrade
 		}
-		iconURL := firstNonEmptyURL(e.IconURLs)
+		iconURL := firstHeartMeBarrageIconURL(e.IconURLs)
 		if iconURL == "" && c.catalog != nil {
 			if entry, ok := c.catalog.Lookup(DefaultHeartMeGiftID, "Heart Me"); ok {
 				iconURL = entry.ImageURL
@@ -1150,6 +1193,87 @@ func mapLikeEvent(e gotiktoklive.LikeEvent) *chat.Event {
 		UnitAmount:   float64(e.TotalLikes),
 		Currency:     "likes",
 	}
+}
+
+func heartMeUserKey(userID, userName string) string {
+	if id := strings.TrimSpace(userID); id != "" {
+		return id
+	}
+	return strings.ToLower(strings.TrimSpace(userName))
+}
+
+func (c *Connector) recordHeartMeGift(userID, userName string, ts time.Time) {
+	if c == nil {
+		return
+	}
+	key := heartMeUserKey(userID, userName)
+	if key == "" {
+		return
+	}
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	window := c.heartMeDedupWindow
+	if window <= 0 {
+		window = defaultHeartMeBarrageDedupWindow
+	}
+	if c.recentHeartMe == nil {
+		c.recentHeartMe = make(map[string]time.Time)
+	}
+	for k, prev := range c.recentHeartMe {
+		if ts.Sub(prev) > window {
+			delete(c.recentHeartMe, k)
+		}
+	}
+	c.recentHeartMe[key] = ts
+}
+
+func (c *Connector) hasRecentHeartMeGift(userID, userName string, ts time.Time) bool {
+	if c == nil {
+		return false
+	}
+	key := heartMeUserKey(userID, userName)
+	if key == "" {
+		return false
+	}
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	window := c.heartMeDedupWindow
+	if window <= 0 {
+		window = defaultHeartMeBarrageDedupWindow
+	}
+	for k, prev := range c.recentHeartMe {
+		if ts.Sub(prev) > window {
+			delete(c.recentHeartMe, k)
+		}
+	}
+	lastTS, ok := c.recentHeartMe[key]
+	if !ok {
+		return false
+	}
+	diff := ts.Sub(lastTS)
+	return diff >= -2*time.Second && diff <= window
+}
+
+func isBarrageUpgradeIconURL(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.Contains(lower, "fans_upgrade") || strings.Contains(lower, "upgrade_arrow")
+}
+
+func firstHeartMeBarrageIconURL(urls []string) string {
+	for _, u := range urls {
+		trimmed := strings.TrimSpace(u)
+		if trimmed == "" || isBarrageUpgradeIconURL(trimmed) {
+			continue
+		}
+		return trimmed
+	}
+	return ""
 }
 
 func extractAvatarURL(u *gotiktoklive.User) string {

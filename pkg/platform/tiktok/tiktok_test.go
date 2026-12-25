@@ -861,6 +861,439 @@ func TestConnectorOutboundChatSender(t *testing.T) {
 	}
 }
 
+func TestMapGiftEvent_CapturesLiveIconURLsAndWarmsCatalog(t *testing.T) {
+	t.Parallel()
+	c := NewConnector(nil, nil)
+
+	// 1. Custom gift Nana Surge with IconURLs and GroupID.
+	nanaIcon := "https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/nana_surge_icon.webp"
+	nanaIn := c.mapGiftEvent(gotiktoklive.GiftEvent{
+		MessageID:   2001,
+		ID:          11223,
+		GroupID:     77001,
+		Name:        "Nana Surge",
+		Diamonds:    5,
+		Type:        1,
+		RepeatCount: 1,
+		IconURLs:    []string{"", nanaIcon},
+		ImageURLs:   []string{"https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/nana_surge_img.webp"},
+		User:        &gotiktoklive.User{ID: 301, Username: "nana_fan", Nickname: "Nana Fan"},
+	})
+	if nanaIn.ImageURL != nanaIcon {
+		t.Errorf("Nana Surge ImageURL = %q, want %q", nanaIn.ImageURL, nanaIcon)
+	}
+	if nanaIn.GroupID != 77001 {
+		t.Errorf("Nana Surge GroupID = %d, want 77001", nanaIn.GroupID)
+	}
+	nanaEv := buildGiftChatEvent(nanaIn)
+	if len(nanaEv.EmoteSpans) != 1 || nanaEv.EmoteSpans[0].URL != nanaIcon {
+		t.Fatalf("Nana Surge EmoteSpans = %+v, want URL %q", nanaEv.EmoteSpans, nanaIcon)
+	}
+	if entry, ok := c.Catalog().Lookup(11223, "Nana Surge"); !ok || entry.ImageURL != nanaIcon || entry.Diamonds != 5 {
+		t.Fatalf("expected warmed catalog entry for Nana Surge, got %+v (ok=%v)", entry, ok)
+	}
+
+	// 2. Custom gift Popular Vote with only ImageURLs warms catalog; subsequent empty frame reuses it.
+	voteImg := "https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/popular_vote.webp"
+	voteIn := c.mapGiftEvent(gotiktoklive.GiftEvent{
+		MessageID:   2002,
+		ID:          44556,
+		GroupID:     77002,
+		Name:        "Popular Vote",
+		Diamonds:    1,
+		Type:        1,
+		RepeatCount: 2,
+		ImageURLs:   []string{voteImg},
+		User:        &gotiktoklive.User{ID: 302, Username: "voter", Nickname: "Voter"},
+	})
+	if voteIn.ImageURL != voteImg {
+		t.Errorf("Popular Vote ImageURL = %q, want %q", voteIn.ImageURL, voteImg)
+	}
+	voteFollowup := c.mapGiftEvent(gotiktoklive.GiftEvent{
+		MessageID:   2003,
+		ID:          44556,
+		GroupID:     77002,
+		Name:        "Popular Vote",
+		Diamonds:    1,
+		Type:        1,
+		RepeatCount: 2,
+		RepeatEnd:   true,
+		User:        &gotiktoklive.User{ID: 302, Username: "voter", Nickname: "Voter"},
+	})
+	if voteFollowup.ImageURL != voteImg {
+		t.Errorf("Popular Vote follow-up ImageURL = %q, want warmed catalog URL %q", voteFollowup.ImageURL, voteImg)
+	}
+
+	// 3. Existing catalog entry is not overwritten by a frame with no icon URLs.
+	c.mapGiftEvent(gotiktoklive.GiftEvent{
+		MessageID:   2004,
+		ID:          DefaultRoseGiftID,
+		Name:        "Rose",
+		Diamonds:    1,
+		RepeatCount: 1,
+		User:        &gotiktoklive.User{ID: 303, Username: "roser", Nickname: "Roser"},
+	})
+	if entry, ok := c.Catalog().Lookup(DefaultRoseGiftID, "Rose"); !ok || entry.ImageURL != DefaultRoseIconURL {
+		t.Fatalf("expected Rose catalog icon to remain intact, got %+v (ok=%v)", entry, ok)
+	}
+}
+
+func TestGiftDebouncer_SuppressesPostFlushRepeatEnd(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		giftID    int64
+		giftName  string
+		groupID   int64
+		counts    []int
+		wantCount int
+	}{
+		{
+			name:      "single-tap with GroupID",
+			giftID:    11223,
+			giftName:  "Nana Surge",
+			groupID:   9001,
+			counts:    []int{1},
+			wantCount: 1,
+		},
+		{
+			name:      "multi-tap with GroupID",
+			giftID:    44556,
+			giftName:  "Popular Vote",
+			groupID:   9002,
+			counts:    []int{1, 2},
+			wantCount: 2,
+		},
+		{
+			name:      "no GroupID fallback",
+			giftID:    55667,
+			giftName:  "Finger Heart",
+			groupID:   0,
+			counts:    []int{1, 2},
+			wantCount: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var emitted []*chat.Event
+			flushedCh := make(chan struct{}, 4)
+
+			d := NewGiftDebouncer(30*time.Millisecond, func(ev *chat.Event) {
+				mu.Lock()
+				emitted = append(emitted, ev)
+				mu.Unlock()
+				flushedCh <- struct{}{}
+			})
+			defer d.Close()
+
+			for i, cnt := range tc.counts {
+				d.Submit(GiftInput{
+					MessageID:    fmt.Sprintf("m-%d", i),
+					UserID:       "u1",
+					UserName:     "viewer1",
+					GiftID:       tc.giftID,
+					GroupID:      tc.groupID,
+					GiftName:     tc.giftName,
+					UnitDiamonds: 5,
+					RepeatCount:  cnt,
+					RepeatEnd:    false,
+					IsStreakable: true,
+				})
+			}
+
+			select {
+			case <-flushedCh:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("timed out waiting for initial debounce flush")
+			}
+
+			// Delayed RepeatEnd=true with a new MessageID and identical RepeatCount must be suppressed.
+			d.Submit(GiftInput{
+				MessageID:    "m-end",
+				UserID:       "u1",
+				UserName:     "viewer1",
+				GiftID:       tc.giftID,
+				GroupID:      tc.groupID,
+				GiftName:     tc.giftName,
+				UnitDiamonds: 5,
+				RepeatCount:  tc.wantCount,
+				RepeatEnd:    true,
+				IsStreakable: true,
+			})
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(emitted) != 1 {
+				t.Fatalf("expected 1 emitted event, got %d (%+v)", len(emitted), emitted)
+			}
+			if emitted[0].Count != tc.wantCount {
+				t.Errorf("Count = %d, want %d", emitted[0].Count, tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestGiftDebouncer_PostFlushContinuationDelta(t *testing.T) {
+	t.Parallel()
+	t.Run("multi-frame continuation emits delta", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		var emitted []*chat.Event
+		flushedCh := make(chan struct{}, 4)
+
+		d := NewGiftDebouncer(30*time.Millisecond, func(ev *chat.Event) {
+			mu.Lock()
+			emitted = append(emitted, ev)
+			mu.Unlock()
+			flushedCh <- struct{}{}
+		})
+		defer d.Close()
+
+		d.Submit(GiftInput{
+			UserID:       "u1",
+			UserName:     "viewer1",
+			GiftID:       11223,
+			GroupID:      9003,
+			GiftName:     "Nana Surge",
+			UnitDiamonds: 5,
+			RepeatCount:  1,
+			RepeatEnd:    false,
+			IsStreakable: true,
+		})
+		d.Submit(GiftInput{
+			UserID:       "u1",
+			UserName:     "viewer1",
+			GiftID:       11223,
+			GroupID:      9003,
+			GiftName:     "Nana Surge",
+			UnitDiamonds: 5,
+			RepeatCount:  2,
+			RepeatEnd:    false,
+			IsStreakable: true,
+		})
+
+		select {
+		case <-flushedCh:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("timed out waiting for first flush")
+		}
+
+		d.Submit(GiftInput{
+			UserID:       "u1",
+			UserName:     "viewer1",
+			GiftID:       11223,
+			GroupID:      9003,
+			GiftName:     "Nana Surge",
+			UnitDiamonds: 5,
+			RepeatCount:  3,
+			RepeatEnd:    false,
+			IsStreakable: true,
+		})
+		d.Submit(GiftInput{
+			UserID:       "u1",
+			UserName:     "viewer1",
+			GiftID:       11223,
+			GroupID:      9003,
+			GiftName:     "Nana Surge",
+			UnitDiamonds: 5,
+			RepeatCount:  4,
+			RepeatEnd:    true,
+			IsStreakable: true,
+		})
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(emitted) != 2 {
+			t.Fatalf("expected 2 events, got %d", len(emitted))
+		}
+		if emitted[0].Count != 2 || emitted[0].Amount != 10 {
+			t.Errorf("event 0 = (count=%d, amount=%v), want (2, 10)", emitted[0].Count, emitted[0].Amount)
+		}
+		if emitted[1].Count != 2 || emitted[1].Amount != 10 {
+			t.Errorf("event 1 = (count=%d, amount=%v), want delta (2, 10)", emitted[1].Count, emitted[1].Amount)
+		}
+	})
+
+	t.Run("direct RepeatEnd continuation emits delta", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		var emitted []*chat.Event
+		flushedCh := make(chan struct{}, 4)
+
+		d := NewGiftDebouncer(30*time.Millisecond, func(ev *chat.Event) {
+			mu.Lock()
+			emitted = append(emitted, ev)
+			mu.Unlock()
+			flushedCh <- struct{}{}
+		})
+		defer d.Close()
+
+		d.Submit(GiftInput{
+			UserID:       "u2",
+			UserName:     "viewer2",
+			GiftID:       44556,
+			GroupID:      9004,
+			GiftName:     "Popular Vote",
+			UnitDiamonds: 1,
+			RepeatCount:  2,
+			RepeatEnd:    false,
+			IsStreakable: true,
+		})
+
+		select {
+		case <-flushedCh:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("timed out waiting for first flush")
+		}
+
+		d.Submit(GiftInput{
+			UserID:       "u2",
+			UserName:     "viewer2",
+			GiftID:       44556,
+			GroupID:      9004,
+			GiftName:     "Popular Vote",
+			UnitDiamonds: 1,
+			RepeatCount:  3,
+			RepeatEnd:    true,
+			IsStreakable: true,
+		})
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(emitted) != 2 {
+			t.Fatalf("expected 2 events, got %d", len(emitted))
+		}
+		if emitted[0].Count != 2 || emitted[1].Count != 1 {
+			t.Errorf("counts = (%d, %d), want (2, 1)", emitted[0].Count, emitted[1].Count)
+		}
+	})
+}
+
+func TestGiftDebouncer_DistinctGroupIDsEmitSeparately(t *testing.T) {
+	t.Parallel()
+	var emitted []*chat.Event
+	d := NewGiftDebouncer(500*time.Millisecond, func(ev *chat.Event) {
+		emitted = append(emitted, ev)
+	})
+	defer d.Close()
+
+	d.Submit(GiftInput{
+		MessageID:    "g1",
+		UserID:       "u1",
+		UserName:     "viewer1",
+		GiftID:       11223,
+		GroupID:      9101,
+		GiftName:     "Nana Surge",
+		UnitDiamonds: 5,
+		RepeatCount:  1,
+		RepeatEnd:    true,
+		IsStreakable: true,
+	})
+	d.Submit(GiftInput{
+		MessageID:    "g2",
+		UserID:       "u1",
+		UserName:     "viewer1",
+		GiftID:       11223,
+		GroupID:      9102,
+		GiftName:     "Nana Surge",
+		UnitDiamonds: 5,
+		RepeatCount:  1,
+		RepeatEnd:    true,
+		IsStreakable: true,
+	})
+
+	if len(emitted) != 2 {
+		t.Fatalf("expected 2 distinct GroupID events, got %d", len(emitted))
+	}
+	if emitted[0].ID != "g1" || emitted[1].ID != "g2" {
+		t.Errorf("unexpected event IDs: %q, %q", emitted[0].ID, emitted[1].ID)
+	}
+}
+
+func TestConnector_FansLevelUpgradeHeartMeQuirks(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotEvents []*chat.Event
+	c := NewConnector(func(ev *chat.Event) {
+		mu.Lock()
+		gotEvents = append(gotEvents, ev)
+		mu.Unlock()
+	}, nil)
+	c.mu.Lock()
+	c.username = "creator"
+	c.debouncer = NewGiftDebouncer(500*time.Millisecond, func(ev *chat.Event) {
+		mu.Lock()
+		gotEvents = append(gotEvents, ev)
+		mu.Unlock()
+	})
+	c.mu.Unlock()
+	defer func() { _ = c.Stop() }()
+
+	baseTime := time.Date(2026, 12, 24, 22, 0, 0, 0, time.UTC)
+
+	// 1. Real Heart Me GiftEvent followed 5.5s later by FANSLEVELUPGRADE barrage for same user.
+	c.handleRawEventWithStats(gotiktoklive.GiftEvent{
+		MessageID:   3001,
+		Timestamp:   baseTime.UnixMilli(),
+		ID:          DefaultHeartMeGiftID,
+		Name:        "Heart Me",
+		Diamonds:    1,
+		RepeatCount: 1,
+		RepeatEnd:   true,
+		User:        &gotiktoklive.User{ID: 7001, Username: "heart_user", Nickname: "Heart User"},
+	}, nil)
+	c.handleRawEventWithStats(gotiktoklive.BarrageEvent{
+		MessageID:    3002,
+		Timestamp:    baseTime.Add(5500 * time.Millisecond).UnixMilli(),
+		Type:         "FANSLEVELUPGRADE",
+		CurrentGrade: 4,
+		IconURLs:     []string{"https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/fans_upgrade_arrow_v1.png"},
+		User:         &gotiktoklive.User{ID: 7001, Username: "heart_user", Nickname: "Heart User"},
+	}, nil)
+
+	// 2. Standalone FANSLEVELUPGRADE for a different user carrying fans_upgrade_arrow_v1.png falls back to Heart Me icon.
+	c.handleRawEventWithStats(gotiktoklive.BarrageEvent{
+		MessageID:    3003,
+		Timestamp:    baseTime.Add(6 * time.Second).UnixMilli(),
+		Type:         "FANSLEVELUPGRADE",
+		CurrentGrade: 2,
+		IconURLs:     []string{"https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/fans_upgrade_arrow_v1.png"},
+		User:         &gotiktoklive.User{ID: 7002, Username: "other_user", Nickname: "Other User"},
+	}, nil)
+
+	// 3. FANSLEVELUPGRADE for the first user >15s later still emits.
+	c.handleRawEventWithStats(gotiktoklive.BarrageEvent{
+		MessageID:    3004,
+		Timestamp:    baseTime.Add(20 * time.Second).UnixMilli(),
+		Type:         "FANSLEVELUPGRADE",
+		CurrentGrade: 5,
+		IconURLs:     []string{"https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/fans_upgrade_arrow_v1.png"},
+		User:         &gotiktoklive.User{ID: 7001, Username: "heart_user", Nickname: "Heart User"},
+	}, nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotEvents) != 3 {
+		t.Fatalf("expected 3 Heart Me events (skipping duplicate barrage 3002), got %d: %+v", len(gotEvents), gotEvents)
+	}
+	if gotEvents[0].ID != "tt-gift-3001" {
+		t.Errorf("event 0 ID = %q, want tt-gift-3001", gotEvents[0].ID)
+	}
+	if gotEvents[1].ID != "tt-barrage-gift-3003" {
+		t.Errorf("event 1 ID = %q, want tt-barrage-gift-3003", gotEvents[1].ID)
+	}
+	if len(gotEvents[1].EmoteSpans) != 1 || gotEvents[1].EmoteSpans[0].URL != DefaultHeartMeIconURL {
+		t.Errorf("event 1 EmoteSpans = %+v, want fallback DefaultHeartMeIconURL", gotEvents[1].EmoteSpans)
+	}
+	if gotEvents[2].ID != "tt-barrage-gift-3004" {
+		t.Errorf("event 2 ID = %q, want tt-barrage-gift-3004", gotEvents[2].ID)
+	}
+}
+
 
 
 
