@@ -18,7 +18,7 @@ require (
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/k2-fsa/sherpa-onnx-go v1.13.8
 	github.com/mrpoundsign/appinstaller v0.2.1
-	github.com/mrpoundsign/gotiktoklive v0.0.5-tc.3
+	github.com/mrpoundsign/gotiktoklive v0.0.5-tc.5
 	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef
 	github.com/stretchr/testify v1.11.1
 	github.com/tetratelabs/wazero v1.12.0
