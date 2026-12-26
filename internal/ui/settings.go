@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -25,6 +24,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
@@ -653,7 +653,7 @@ func NewSettingsViewWithBus(w fyne.Window, cfg *config.Config, player audio.Play
 	}
 	defaultModelDir := tts.DefaultModelDir()
 	defaultSTTModelDir := stt.DefaultSTTModelDir()
-	if testing.Testing() {
+	if testguard.Active() {
 		defaultModelDir = ""
 		defaultSTTModelDir = ""
 	}
@@ -1098,48 +1098,60 @@ func (v *SettingsView) SetPlatformTabs(twitch *TwitchTabView, yt *YouTubeTabView
 }
 
 // SelectPlatformTab switches the active Settings sub-tab to the specified platform.
+// Callers must run on the Fyne UI thread in production (serialized via UIBus.RunUI in headless tests).
 func (v *SettingsView) SelectPlatformTab(platform string) {
-	if v.subTabs == nil {
+	if v == nil {
 		return
 	}
-	v.SyncPlatformTabVisibility()
-	var target *container.TabItem
-	switch strings.ToLower(platform) {
-	case "twitch":
-		target = v.twitchSettingsItem
-	case "youtube":
-		target = v.youtubeSettingsItem
-	case "tiktok":
-		target = v.tiktokSettingsItem
-	case "kick":
-		target = v.kickSettingsItem
-	}
-	if target != nil {
-		v.EnsureTabBuilt(target)
-		found := slices.Contains(v.subTabs.Items, target)
-		if !found {
-			v.subTabs.Append(target)
+	v.ensureBus().RunUI(func() {
+		if v.subTabs == nil {
+			return
 		}
-		v.subTabs.Select(target)
-		v.applySelectedSettingsTab(v.subTabs.Selected())
-	}
+		v.SyncPlatformTabVisibility()
+		var target *container.TabItem
+		switch strings.ToLower(platform) {
+		case "twitch":
+			target = v.twitchSettingsItem
+		case "youtube":
+			target = v.youtubeSettingsItem
+		case "tiktok":
+			target = v.tiktokSettingsItem
+		case "kick":
+			target = v.kickSettingsItem
+		}
+		if target != nil {
+			v.EnsureTabBuilt(target)
+			found := slices.Contains(v.subTabs.Items, target)
+			if !found {
+				v.subTabs.Append(target)
+			}
+			v.subTabs.Select(target)
+			v.applySelectedSettingsTab(v.subTabs.Selected())
+		}
+	})
 }
 
 // SelectPluginsTab switches the active Settings sub-tab to Plugins and refreshes plugin cards.
+// Callers must run on the Fyne UI thread in production (serialized via UIBus.RunUI in headless tests).
 func (v *SettingsView) SelectPluginsTab() {
-	if v.subTabs == nil || v.pluginsTabItem == nil {
+	if v == nil {
 		return
 	}
-	v.SyncPlatformTabVisibility()
-	v.EnsureTabBuilt(v.pluginsTabItem)
-	if !slices.Contains(v.subTabs.Items, v.pluginsTabItem) {
-		v.subTabs.Append(v.pluginsTabItem)
-	}
-	v.subTabs.Select(v.pluginsTabItem)
-	v.applySelectedSettingsTab(v.subTabs.Selected())
-	if v.pluginsTab != nil {
-		v.pluginsTab.Refresh()
-	}
+	v.ensureBus().RunUI(func() {
+		if v.subTabs == nil || v.pluginsTabItem == nil {
+			return
+		}
+		v.SyncPlatformTabVisibility()
+		v.EnsureTabBuilt(v.pluginsTabItem)
+		if !slices.Contains(v.subTabs.Items, v.pluginsTabItem) {
+			v.subTabs.Append(v.pluginsTabItem)
+		}
+		v.subTabs.Select(v.pluginsTabItem)
+		v.applySelectedSettingsTab(v.subTabs.Selected())
+		if v.pluginsTab != nil {
+			v.pluginsTab.Refresh()
+		}
+	})
 }
 
 // SyncPlatformTabVisibility shows or hides platform sub-tabs in Settings based on enabled status.
@@ -1262,30 +1274,35 @@ func (v *SettingsView) isTabBuilt(item *container.TabItem) bool {
 }
 
 // EnsureTabBuilt lazily constructs and wires the widget tree for item if not already built.
+// Callers must run on the Fyne UI thread in production (serialized via UIBus.RunUI in headless tests).
 func (v *SettingsView) EnsureTabBuilt(item *container.TabItem) bool {
 	if v == nil || item == nil {
 		return false
 	}
-	if v.tabBuilt[item] || item.Content != nil {
-		return false
-	}
-	builder := v.tabBuilders[item]
-	if builder == nil {
-		return false
-	}
-	if liveCfg := v.currentConfig(); liveCfg != nil {
-		v.cfg = liveCfg
-	}
-	prevInit := v.initializing
-	v.initializing = true
-	v.tabBuilt[item] = true
-	content := builder()
-	item.Content = content
-	v.initializing = prevInit
+	var built bool
+	v.ensureBus().RunUI(func() {
+		if v.tabBuilt[item] || item.Content != nil {
+			return
+		}
+		builder := v.tabBuilders[item]
+		if builder == nil {
+			return
+		}
+		if liveCfg := v.currentConfig(); liveCfg != nil {
+			v.cfg = liveCfg
+		}
+		prevInit := v.initializing
+		v.initializing = true
+		v.tabBuilt[item] = true
+		content := builder()
+		item.Content = content
+		v.initializing = prevInit
 
-	v.wirePanelBreadcrumbCallbacks()
-	v.settingsSearchDirty = true
-	return true
+		v.wirePanelBreadcrumbCallbacks()
+		v.settingsSearchDirty = true
+		built = true
+	})
+	return built
 }
 
 // EnsureAllTabsBuilt mounts every registered Settings sub-tab on demand (useful for tests & docshots).

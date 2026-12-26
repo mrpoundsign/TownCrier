@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"testing"
 
 	"github.com/mrpoundsign/appinstaller/pkg/installer"
 	"github.com/mrpoundsign/appinstaller/pkg/installerui"
@@ -102,19 +101,11 @@ func buildAppSpec() installer.AppSpec {
 				DefaultOn:   streamdeck.IsElgatoInstalled(streamDeckPluginsDirOverride),
 				RunOnUpdate: true,
 				IsInstalled: func(_ string) bool {
-					targetDir := streamDeckPluginsDirOverride
-					if targetDir == "" && testing.Testing() {
-						return false
-					}
-					return streamdeck.IsPluginInstalled(targetDir)
+					return streamdeck.IsPluginInstalled(streamDeckPluginsDirOverride)
 				},
 				Run: func(_ context.Context, _ string, progress func(cur, total int64, status string)) error {
 					progress(0, 1, "Installing Elgato Stream Deck plugin...")
-					targetDir := streamDeckPluginsDirOverride
-					if targetDir == "" && testing.Testing() {
-						targetDir = filepath.Join(os.TempDir(), "towncrier-test-sd-plugins")
-					}
-					if _, err := streamdeck.InstallPlugin(targetDir); err != nil {
+					if _, err := streamdeck.InstallPlugin(streamDeckPluginsDirOverride); err != nil {
 						return err
 					}
 					progress(1, 1, "Installed Elgato Stream Deck plugin v"+streamdeck.BundledPluginVersion()+".")

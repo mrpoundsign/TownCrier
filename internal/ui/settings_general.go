@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	"testing"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -13,6 +12,8 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
+
+var settingsReloadTTSEngineOnBackupApply = true
 
 func (v *SettingsView) buildFeaturesCard() *SectionCard {
 	cfg := v.currentConfig()
@@ -561,7 +562,7 @@ func (v *SettingsView) buildBackupCards() (*SectionCard, *SectionCard) {
 		if v.onBackupApplied != nil {
 			v.onBackupApplied(v.cfg, dbRestored)
 		}
-		if modelsChanged && !testing.Testing() {
+		if modelsChanged && settingsReloadTTSEngineOnBackupApply {
 			v.reloadTTSEngine(nil)
 		}
 	}

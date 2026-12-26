@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -221,10 +220,52 @@ type Session struct {
 	remoteUnsub    func()
 	onRemoteStatus map[uint64]func(connected bool, info remote.InfoResponse, lastErr string)
 	remoteSubSeq   atomic.Uint64
+
+	disableAutoNetworkProbes  bool
+	ephemeralDefaultPorts     bool
+	syncVoiceSubtitlesInPlace bool
 }
 
 // SessionOption configures optional overrides on a newly constructed Session.
 type SessionOption func(*Session)
+
+// WithAutoNetworkProbes controls whether Session performs automatic background outbound
+// probes (bot list auto-update, Kick avatar fallback lookup, remote EnsureModels sync,
+// Streamer.bot bridge auto-connect, and Silero VAD auto-download).
+func WithAutoNetworkProbes(enabled bool) SessionOption {
+	return func(s *Session) {
+		s.disableAutoNetworkProbes = !enabled
+	}
+}
+
+// WithEphemeralDefaultPorts controls whether default WS/Streamer.bot listener ports bind
+// to port 0 (or skip the dedicated default Streamer.bot listener) to avoid port collisions.
+func WithEphemeralDefaultPorts(enabled bool) SessionOption {
+	return func(s *Session) {
+		s.ephemeralDefaultPorts = enabled
+	}
+}
+
+// WithSyncVoiceSubtitles controls whether syncVoiceSubtitles executes inline on the caller
+// goroutine instead of spawning a background goroutine.
+func WithSyncVoiceSubtitles(enabled bool) SessionOption {
+	return func(s *Session) {
+		s.syncVoiceSubtitlesInPlace = enabled
+	}
+}
+
+var (
+	defaultSessionOptsMu sync.RWMutex
+	defaultSessionOpts   []SessionOption
+)
+
+// SetDefaultSessionOptions sets package-level default SessionOptions applied to every
+// subsequent NewSession call before any caller-supplied options.
+func SetDefaultSessionOptions(opts ...SessionOption) {
+	defaultSessionOptsMu.Lock()
+	defaultSessionOpts = slices.Clone(opts)
+	defaultSessionOptsMu.Unlock()
+}
 
 // NewSession creates an application session initialized with configuration, secret store, and config store.
 func NewSession(cfg *config.Config, store secrets.Store, configStore config.Store, opts ...SessionOption) *Session {
@@ -855,12 +896,20 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			}
 		})
 	}
+	defaultSessionOptsMu.RLock()
+	defOpts := slices.Clone(defaultSessionOpts)
+	defaultSessionOptsMu.RUnlock()
+	for _, opt := range defOpts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
-	if cfgClone.Bots.AutoUpdate && !testing.Testing() {
+	if cfgClone.Bots.AutoUpdate && !s.disableAutoNetworkProbes {
 		go func() {
 			_, _, _ = s.CheckKnownBotsUpdate(context.Background())
 		}()
@@ -3785,7 +3834,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		}
 	}
 	s.syncAndEnrichFollowerRole(event)
-	if !testing.Testing() && strings.TrimSpace(event.AvatarURL) == "" && strings.EqualFold(event.Platform, "kick") && s.kickConnector != nil {
+	if !s.disableAutoNetworkProbes && strings.TrimSpace(event.AvatarURL) == "" && strings.EqualFold(event.Platform, "kick") && s.kickConnector != nil {
 		avCtx, avCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		if av := s.kickConnector.LookupAvatarByUserID(avCtx, event.UserID, event.Channel, event.UserName); av != "" {
 			event.AvatarURL = av

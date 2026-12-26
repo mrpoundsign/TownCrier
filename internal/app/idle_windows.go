@@ -4,9 +4,10 @@ package app
 
 import (
 	"syscall"
-	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 var (
@@ -23,7 +24,7 @@ type lastInputInfo struct {
 
 // SystemIdleDuration returns the elapsed duration since the last system-wide keyboard or mouse input on Windows.
 func SystemIdleDuration() time.Duration {
-	if testing.Testing() {
+	if testguard.Active() {
 		return 0
 	}
 

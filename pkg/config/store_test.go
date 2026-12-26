@@ -5,7 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
+
+func init() { testguard.Enable() }
 
 type customOnlyLocationStore struct {
 	loc string

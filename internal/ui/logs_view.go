@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -34,6 +33,7 @@ const (
 )
 
 var (
+	defaultLiveRenderCoalesce = liveRenderCoalesceDuration
 	colorLogViewportBg        = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF} // #FFFFFF
 	colorLogViewportMutedText = color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0xFF} // #475569 (readable on white)
 )
@@ -447,14 +447,12 @@ func NewLogsViewWithBus(w fyne.Window, session *app.Session, bus *UIBus) *LogsVi
 		hideBots:          true,
 		showSummary:       true,
 		tabActive:         true,
-		heldQueueExpanded: true,
-		entryDisplayIdx:   make(map[string]int),
-		heightCache:       make(map[string]float32),
-		showOriginalByID:  make(map[string]bool),
-		heldPending:       make(map[string]struct{}),
-	}
-	if !testing.Testing() {
-		v.liveRenderCoalesce = liveRenderCoalesceDuration
+		heldQueueExpanded:  true,
+		liveRenderCoalesce: defaultLiveRenderCoalesce,
+		entryDisplayIdx:    make(map[string]int),
+		heightCache:        make(map[string]float32),
+		showOriginalByID:   make(map[string]bool),
+		heldPending:        make(map[string]struct{}),
 	}
 	v.subscribeBus()
 	v.initListWidget()
@@ -523,7 +521,7 @@ func (v *LogsView) OnEvent(ev UIEvent) {
 				v.refreshQueryUI()
 			}
 		}
-		v.refreshMaintenanceWidgets(true)
+		v.refreshMaintenanceWidgets()
 	case logsFlushRenderEvent:
 		if e.view != v {
 			return
@@ -1753,7 +1751,7 @@ func (v *LogsView) handleLiveUpdateBatch(events []logsLiveUpdateEvent) {
 		v.scheduleLiveRenderUI()
 	}
 	if needRefreshMaintenance {
-		v.refreshMaintenanceWidgets(true)
+		v.refreshMaintenanceWidgets()
 	}
 }
 

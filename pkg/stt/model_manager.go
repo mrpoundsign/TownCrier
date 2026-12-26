@@ -18,9 +18,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
@@ -72,7 +72,7 @@ func fileExistsNonEmpty(p string) bool {
 
 // IsVadInstalled reports whether silero_vad.onnx is present in baseSTTDir.
 func IsVadInstalled(baseSTTDir string) bool {
-	if strings.TrimSpace(baseSTTDir) == "" && testing.Testing() {
+	if strings.TrimSpace(baseSTTDir) == "" && testguard.Active() {
 		return false
 	}
 	return fileExistsNonEmpty(VadModelPath(baseSTTDir))

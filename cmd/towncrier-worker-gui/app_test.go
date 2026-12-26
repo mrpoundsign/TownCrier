@@ -14,7 +14,10 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/worker"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
+
+func init() { testguard.Enable() }
 
 type guiMockTTS struct{}
 

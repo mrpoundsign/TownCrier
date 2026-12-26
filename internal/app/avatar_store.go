@@ -19,11 +19,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 const (
@@ -637,7 +638,7 @@ func (s *AvatarStore) scheduleAsyncFetch(stem, targetURL string, resolveFn func(
 		s.mu.Unlock()
 		return
 	}
-	if s.isDefaultClient && testing.Testing() {
+	if s.isDefaultClient && testguard.Active() {
 		s.mu.Unlock()
 		return
 	}
@@ -1057,7 +1058,7 @@ func (s *AvatarStore) GetOrFetch(ctx context.Context, platform, user, size, fall
 	s.mu.Lock()
 	remembered := s.liveURLs[stem].url
 	rememberedFailed := remembered != "" && s.isInCooldownLocked(stem, normalizeAvatarSourceURL(remembered), time.Now())
-	if s.isDefaultClient && testing.Testing() {
+	if s.isDefaultClient && testguard.Active() {
 		s.mu.Unlock()
 		return nil, "", "", false
 	}

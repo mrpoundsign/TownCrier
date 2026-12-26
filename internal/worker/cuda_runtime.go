@@ -16,8 +16,9 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"testing"
 	"time"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 // CUDAArchiveFormat identifies the container encoding of a runtime dependency archive.
@@ -108,7 +109,7 @@ var requiredCUDADLLs = []string{
 // HasNvidiaGPU reports whether an NVIDIA GPU is detected via nvidia-smi.
 // Always returns false during Go unit tests for hardware/registry isolation.
 func HasNvidiaGPU() bool {
-	if testing.Testing() {
+	if testguard.Active() {
 		return false
 	}
 	return NewNvidiaSMIProbe()() != nil

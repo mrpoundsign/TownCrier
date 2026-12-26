@@ -7,7 +7,18 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
+
+func init() {
+	testguard.Enable()
+	SetDefaultSessionOptions(
+		WithAutoNetworkProbes(false),
+		WithEphemeralDefaultPorts(true),
+		WithSyncVoiceSubtitles(true),
+	)
+}
 
 type loopbackOnlyTransport struct {
 	base http.RoundTripper

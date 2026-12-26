@@ -5,7 +5,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
+
+func init() { testguard.Enable() }
 
 func TestCaptureMonitorStopDoesNotHoldMutexDuringDeviceStop(t *testing.T) {
 	m := NewCaptureMonitor(-35.0, 200*time.Millisecond)

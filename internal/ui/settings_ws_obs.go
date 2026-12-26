@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"testing"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -1775,15 +1774,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.streamDeckStatusLabel.Wrapping = fyne.TextWrapWord
 
 	refreshStreamDeckUI := func(justInstalledPath string) {
-		var st streamdeck.PluginStatus
-		if testing.Testing() && v.streamDeckPluginsDir == "" {
-			st = streamdeck.PluginStatus{
-				Installed:      false,
-				BundledVersion: streamdeck.BundledPluginVersion(),
-			}
-		} else {
-			st = streamdeck.CheckPluginStatus(v.streamDeckPluginsDir)
-		}
+		st := streamdeck.CheckPluginStatus(v.streamDeckPluginsDir)
 		if !st.Installed {
 			v.streamDeckStatusLabel.SetText("Stream Deck Plugin: Not installed (Bundled: v" + st.BundledVersion + ")")
 			if v.streamDeckInstallBtn != nil {

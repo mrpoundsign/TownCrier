@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"testing"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -138,7 +137,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 					if v.subTabs != nil {
 						v.refreshQueryUI()
 					}
-					v.refreshMaintenanceWidgets(true)
+					v.refreshMaintenanceWidgets()
 					v.setStatus(fmt.Sprintf("Pruned %d expired log entries.", deleted))
 				}}
 			})
@@ -476,21 +475,8 @@ func (v *LogsView) applyMaintenanceResultUI(e logsMaintenanceResultEvent) {
 	}
 }
 
-func (v *LogsView) refreshMaintenanceWidgets(syncInTests bool) {
+func (v *LogsView) refreshMaintenanceWidgets() {
 	if v == nil || v.closed || (v.storageStatsRow == nil && v.coalesceSTTRow == nil) {
-		return
-	}
-	if syncInTests && testing.Testing() {
-		ctx := context.Background()
-		evCount, sessCount, dbSize := v.fetchStorageStats(ctx)
-		showCoalesce := v.shouldShowCoalesceSTTRow(ctx)
-		v.applyMaintenanceResultUI(logsMaintenanceResultEvent{
-			view:         v,
-			eventCount:   evCount,
-			sessCount:    sessCount,
-			dbSize:       dbSize,
-			showCoalesce: showCoalesce,
-		})
 		return
 	}
 	if v.tasks == nil {
@@ -547,7 +533,7 @@ func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
 	coalesceDesc.Wrapping = fyne.TextWrapWord
 	v.coalesceSTTRow = NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(v.coalesceSTTBtn), container.NewThemeOverride(coalesceDesc, sharedSubtleTextTheme)))
 	v.coalesceSTTRow.Hide()
-	v.refreshMaintenanceWidgets(true)
+	v.refreshMaintenanceWidgets()
 
 	body := container.NewVBox(
 		NewSubsectionHeader("Database Footprint"),
@@ -597,11 +583,6 @@ func (v *LogsView) triggerHistoricalSTTCoalesce() {
 		if v.session == nil || !v.setCoalescingSTTBusyUI(true) {
 			return
 		}
-		if testing.Testing() {
-			preview, err := v.session.CompactHistoricalSTTLogs(context.Background(), true)
-			v.handleSTTCoalescePreviewUI(logsSTTCoalescePreviewEvent{view: v, preview: preview, err: err})
-			return
-		}
 		if v.tasks == nil {
 			v.setCoalescingSTTBusyUI(false)
 			return
@@ -625,7 +606,7 @@ func (v *LogsView) handleSTTCoalescePreviewUI(e logsSTTCoalescePreviewEvent) {
 	}
 	if e.preview.RowsRemoved == 0 {
 		v.setCoalescingSTTBusyUI(false)
-		v.refreshMaintenanceWidgets(true)
+		v.refreshMaintenanceWidgets()
 		msg := "Historical STT logs are already clean — no fragmented rows found."
 		v.setStatus(msg)
 		if v.window != nil {
@@ -671,11 +652,6 @@ func (v *LogsView) startHistoricalSTTCoalesceUI(maxCreatedAtMs int64) {
 		v.setCoalescingSTTBusyUI(false)
 		return
 	}
-	if testing.Testing() {
-		res, err := v.session.CompactHistoricalSTTLogsUpTo(context.Background(), false, maxCreatedAtMs)
-		v.handleSTTCoalesceDoneUI(logsSTTCoalesceDoneEvent{view: v, res: res, err: err})
-		return
-	}
 	if v.tasks == nil {
 		v.setCoalescingSTTBusyUI(false)
 		return
@@ -696,7 +672,7 @@ func (v *LogsView) handleSTTCoalesceDoneUI(e logsSTTCoalesceDoneEvent) {
 		}
 		return
 	}
-	v.refreshMaintenanceWidgets(true)
+	v.refreshMaintenanceWidgets()
 	if e.res.RowsRemoved == 0 {
 		v.setStatus("Historical STT logs are already clean — no fragmented rows found.")
 		return

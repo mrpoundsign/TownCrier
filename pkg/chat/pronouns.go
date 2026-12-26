@@ -13,8 +13,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"testing"
 	"time"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 const (
@@ -189,7 +190,7 @@ func isValidPronounHandle(handle string) bool {
 
 func (c *PronounCache) scheduleLookup(key string) {
 	c.mu.Lock()
-	if testing.Testing() && !c.customClient {
+	if testguard.Active() && !c.customClient {
 		c.mu.Unlock()
 		return
 	}

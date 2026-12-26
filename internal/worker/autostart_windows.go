@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"testing"
 
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 const (
@@ -25,7 +26,7 @@ func AutostartSupported() bool {
 // IsStartAtLoginEnabled reports whether TownCrier Worker is registered in HKCU Run.
 // During test execution, it always returns false without accessing the Windows Registry.
 func IsStartAtLoginEnabled() (bool, error) {
-	if testing.Testing() {
+	if testguard.Active() {
 		return false, nil
 	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, windowsRunKeyPath, registry.QUERY_VALUE)
@@ -50,7 +51,7 @@ func IsStartAtLoginEnabled() (bool, error) {
 // SetStartAtLogin creates or removes the HKCU Run entry for TownCrier Worker.
 // During test execution, it returns nil without modifying the Windows Registry.
 func SetStartAtLogin(enabled bool, exePath string, startMinimized bool) error {
-	if testing.Testing() {
+	if testguard.Active() {
 		return nil
 	}
 	if !enabled {

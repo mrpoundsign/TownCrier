@@ -12,12 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	_ "modernc.org/sqlite" // Register pure-Go SQLite driver
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 // VarEntry represents a persisted or ephemeral global bot variable.
@@ -115,12 +115,9 @@ func OpenStore(dbPath string) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("bot store dbPath cannot be empty")
 	}
-	if testing.Testing() && path != ":memory:" {
-		tempDir := filepath.Clean(os.TempDir())
-		cleanPath := filepath.Clean(path)
-		rel, err := filepath.Rel(tempDir, cleanPath)
-		if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-			return nil, fmt.Errorf("refusing to open bot_state db outside temp dir during unit tests: %s", path)
+	if path != ":memory:" {
+		if err := testguard.CheckTempPath(path, "refusing to open bot_state db outside temp dir during unit tests: "+path); err != nil {
+			return nil, err
 		}
 	}
 	if path != ":memory:" {

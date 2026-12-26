@@ -6,11 +6,12 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/gen2brain/malgo"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 const (
@@ -274,7 +275,7 @@ func (m *CaptureMonitor) Start(targetDeviceIDHex string) error {
 	}
 	closeCaptureHardware(oldDev, oldCtx)
 
-	if testing.Testing() {
+	if testguard.Active() {
 		m.mu.Lock()
 		m.deviceIDHex = targetDeviceIDHex
 		m.running = true

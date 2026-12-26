@@ -12,7 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 const (
@@ -3283,16 +3284,8 @@ func saveLocked(path string, cfg *Config) error {
 	if path == "" {
 		return errors.New("cannot save config: explicit path must be provided")
 	}
-	if testing.Testing() {
-		// During unit tests, never write to the host user config.
-		// Only writes inside os.TempDir() are permitted.
-		tempDir := filepath.Clean(os.TempDir())
-		cleanPath := filepath.Clean(path)
-		rel, err := filepath.Rel(tempDir, cleanPath)
-		isTemp := err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
-		if !isTemp {
-			return errors.New("refusing to save configuration outside of temporary directory during unit tests")
-		}
+	if err := testguard.CheckTempPath(path, "refusing to save configuration outside of temporary directory during unit tests"); err != nil {
+		return err
 	}
 
 	dir := filepath.Dir(path)

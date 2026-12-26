@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
@@ -156,7 +155,7 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 	if port <= 0 || port > 65535 {
 		port = config.DefaultWebSocketPort
 	}
-	if testing.Testing() && (cfg.WebSocket.Port == 0 || cfg.WebSocket.Port == config.DefaultWebSocketPort) {
+	if s.ephemeralDefaultPorts && (cfg.WebSocket.Port == 0 || cfg.WebSocket.Port == config.DefaultWebSocketPort) {
 		port = 0
 	}
 	if s.wsServer.IsRunning() {

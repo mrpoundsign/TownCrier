@@ -3,13 +3,15 @@ package streamdeck
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 // PluginDirName is the Elgato Stream Deck bundle directory name.
@@ -128,7 +130,7 @@ func DefaultPluginsDir() (string, error) {
 
 // IsElgatoInstalled reports whether the Elgato Stream Deck application folder or plugins directory exists.
 func IsElgatoInstalled(targetBaseDir string) bool {
-	if testing.Testing() && strings.TrimSpace(targetBaseDir) == "" {
+	if testguard.Active() && strings.TrimSpace(targetBaseDir) == "" {
 		return false
 	}
 	if strings.TrimSpace(targetBaseDir) == "" {
@@ -153,6 +155,9 @@ func IsElgatoInstalled(targetBaseDir string) bool {
 // IsPluginInstalled reports whether the TownCrier Stream Deck plugin manifest and runtime bundle
 // are present in targetBaseDir (or DefaultPluginsDir if targetBaseDir is empty).
 func IsPluginInstalled(targetBaseDir string) bool {
+	if testguard.Active() && strings.TrimSpace(targetBaseDir) == "" {
+		return false
+	}
 	if strings.TrimSpace(targetBaseDir) == "" {
 		dir, err := DefaultPluginsDir()
 		if err != nil {
@@ -174,6 +179,9 @@ func IsPluginInstalled(targetBaseDir string) bool {
 // InstallPlugin extracts the embedded com.github.mrpoundsign.towncrier.sdPlugin bundle into targetBaseDir
 // (or DefaultPluginsDir if targetBaseDir is empty) and returns the installed .sdPlugin directory path.
 func InstallPlugin(targetBaseDir string) (string, error) {
+	if testguard.Active() && strings.TrimSpace(targetBaseDir) == "" {
+		return "", errors.New("streamdeck: refusing to install into host plugins directory during unit tests")
+	}
 	if strings.TrimSpace(targetBaseDir) == "" {
 		dir, err := DefaultPluginsDir()
 		if err != nil {

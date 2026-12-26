@@ -17,3 +17,28 @@ linters:
     - perfsprint
     - gocritic
     - makezero
+    - depguard
+    - forbidigo
+  settings:
+    depguard:
+      rules:
+        no-testing-in-prod:
+          files:
+            - "!$test"
+          deny:
+            - pkg: "testing"
+              desc: "production packages must not import testing; use explicit options/DI or test-only hooks"
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^testguard\.Enable$'
+          pkg: '^github\.com/mrpoundsign/TownCrier/pkg/testguard$'
+          msg: "testguard.Enable() must only be called from *_test.go files"
+        - pattern: '^app\.SetDefaultSessionOptions$'
+          pkg: '^github\.com/mrpoundsign/TownCrier/internal/app$'
+          msg: "app.SetDefaultSessionOptions() must only be called from *_test.go files"
+  exclusions:
+    rules:
+      - path: _test\.go$
+        linters:
+          - forbidigo
