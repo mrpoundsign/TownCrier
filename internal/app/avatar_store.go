@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -57,6 +58,11 @@ type rememberedAvatarURL struct {
 	seq uint64
 }
 
+type rememberedNormURL struct {
+	url string
+	seq uint64
+}
+
 type avatarInFlight struct {
 	done chan struct{}
 	full cachedAvatarBytes
@@ -88,7 +94,7 @@ type AvatarStore struct {
 	maintStarted   bool
 
 	liveURLs      map[string]rememberedAvatarURL
-	cachedNormURL map[string]string
+	cachedNormURL map[string]rememberedNormURL
 	lastTouched   map[string]time.Time
 	fullMem       map[string]cachedAvatarBytes
 	thumbMem      map[string]cachedAvatarBytes
@@ -98,11 +104,78 @@ type AvatarStore struct {
 	closed        bool
 }
 
+// isDisallowedAvatarIP reports whether ip targets loopback, private, link-local,
+// CGNAT, multicast, or unspecified address space that must not be dialed when fetching
+// untrusted viewer avatar URLs from chat/gift events.
+func isDisallowedAvatarIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() ||
+		ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// RFC 6598 Carrier-Grade NAT (100.64.0.0/10)
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+	}
+	return false
+}
+
+func newSafeAvatarHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, err
+			}
+			for _, ipAddr := range ips {
+				if isDisallowedAvatarIP(ipAddr.IP) {
+					return nil, &net.OpError{Op: "dial", Net: network, Err: os.ErrPermission}
+				}
+			}
+			// Dial the verified literal IP directly to avoid DNS-rebinding TOCTOU.
+			var lastErr error
+			for _, ipAddr := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return http.ErrUseLastResponse
+			}
+			if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
+				return os.ErrPermission
+			}
+			return nil
+		},
+	}
+}
+
 // NewAvatarStore constructs an AvatarStore writing under cacheDir/{full,thumb,meta} when cacheDir != "".
 func NewAvatarStore(cacheDir string, client *http.Client) *AvatarStore {
 	isDefault := client == nil
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = newSafeAvatarHTTPClient()
 	}
 	cleanDir := strings.TrimSpace(cacheDir)
 	if cleanDir != "" {
@@ -123,7 +196,7 @@ func NewAvatarStore(cacheDir string, client *http.Client) *AvatarStore {
 		maxDiskBytes:    avatarDefaultMaxDiskBytes,
 		pruneInterval:   avatarDefaultPruneInterval,
 		liveURLs:        make(map[string]rememberedAvatarURL),
-		cachedNormURL:   make(map[string]string),
+		cachedNormURL:   make(map[string]rememberedNormURL),
 		lastTouched:     make(map[string]time.Time),
 		fullMem:         make(map[string]cachedAvatarBytes),
 		thumbMem:        make(map[string]cachedAvatarBytes),
@@ -357,6 +430,53 @@ func storeAvatarBytesLRU(m map[string]cachedAvatarBytes, limit int, stem string,
 	}
 }
 
+func (s *AvatarStore) storeCachedNormURLLocked(stem, norm string) {
+	if norm == "" {
+		return
+	}
+	s.accessSeq++
+	s.cachedNormURL[stem] = rememberedNormURL{url: norm, seq: s.accessSeq}
+	for len(s.cachedNormURL) > avatarMaxLiveURLs {
+		var oldestKey string
+		var oldestSeq uint64
+		for k, v := range s.cachedNormURL {
+			if k == stem {
+				continue
+			}
+			if oldestKey == "" || v.seq < oldestSeq {
+				oldestKey = k
+				oldestSeq = v.seq
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.cachedNormURL, oldestKey)
+	}
+}
+
+func (s *AvatarStore) sweepExpiredFailedLocked(now time.Time) {
+	for k, ts := range s.failedAt {
+		if now.Sub(ts) >= avatarFailCooldown {
+			delete(s.failedAt, k)
+		}
+	}
+}
+
+func isHexAvatarStem(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *AvatarStore) storeVariantsLocked(stem string, full, thumb cachedAvatarBytes, normSourceURL string) {
 	if len(full.data) > 0 {
 		s.accessSeq++
@@ -369,7 +489,7 @@ func (s *AvatarStore) storeVariantsLocked(stem string, full, thumb cachedAvatarB
 		storeAvatarBytesLRU(s.thumbMem, avatarMaxThumbMem, stem, thumb)
 	}
 	if normSourceURL != "" {
-		s.cachedNormURL[stem] = normSourceURL
+		s.storeCachedNormURLLocked(stem, normSourceURL)
 	}
 	delete(s.failedAt, stem)
 }
@@ -405,7 +525,7 @@ func (s *AvatarStore) touchLastSeen(stem string) {
 
 func (s *AvatarStore) cachedNormURLOrDisk(stem string) string {
 	s.mu.Lock()
-	norm := s.cachedNormURL[stem]
+	norm := s.cachedNormURL[stem].url
 	cacheDir := s.cacheDir
 	s.mu.Unlock()
 	if norm != "" || cacheDir == "" {
@@ -414,10 +534,10 @@ func (s *AvatarStore) cachedNormURLOrDisk(stem string) string {
 	diskNorm := readMetaURLFromDisk(cacheDir, stem)
 	if diskNorm != "" {
 		s.mu.Lock()
-		if s.cachedNormURL[stem] == "" {
-			s.cachedNormURL[stem] = diskNorm
+		if s.cachedNormURL[stem].url == "" {
+			s.storeCachedNormURLLocked(stem, diskNorm)
 		}
-		norm = s.cachedNormURL[stem]
+		norm = s.cachedNormURL[stem].url
 		s.mu.Unlock()
 	}
 	return norm
@@ -474,6 +594,16 @@ func (s *AvatarStore) scheduleAsyncFetch(stem, targetURL string, resolveFn func(
 		full, thumb, fetched := s.downloadAndCache(ctx, stem, fetchURL)
 		s.finishFlight(stem, flight, full, thumb, normalizeAvatarSourceURL(fetchURL), fetched)
 	}()
+}
+
+// RememberIfMissing seeds an upstream avatar URL only when the store has no known live URL,
+// in-memory entry, or disk file for the viewer. Used for historical event-log backfills so
+// older DESC-ordered rows never overwrite a newer live/cached avatar.
+func (s *AvatarStore) RememberIfMissing(platform, user, liveURL string) {
+	if s == nil || s.Has(platform, user) {
+		return
+	}
+	s.Remember(platform, user, liveURL)
 }
 
 // Remember records an upstream avatar URL and schedules a non-blocking local cache warm/refresh
@@ -827,15 +957,17 @@ func (s *AvatarStore) Clear() int {
 			}
 		}
 	}
-	// Also clean up any orphaned legacy flat *.png / *.tmp files directly inside cacheDir.
+	// Also clean up any orphaned legacy flat <32-hex>.png / *.tmp files directly inside cacheDir.
 	if entries, err := os.ReadDir(cacheDir); err == nil {
 		for _, ent := range entries {
 			if ent.IsDir() {
 				continue
 			}
-			ext := strings.ToLower(filepath.Ext(ent.Name()))
-			if ext == ".png" || ext == ".tmp" {
-				if os.Remove(filepath.Join(cacheDir, ent.Name())) == nil {
+			name := ent.Name()
+			ext := strings.ToLower(filepath.Ext(name))
+			base := strings.TrimSuffix(name, filepath.Ext(name))
+			if (ext == ".png" && isHexAvatarStem(base)) || ext == ".tmp" {
+				if os.Remove(filepath.Join(cacheDir, name)) == nil {
 					removed++
 				}
 			}
@@ -862,6 +994,11 @@ func (s *AvatarStore) Prune() (removedStems int, freedBytes int64) {
 	cacheDir := s.cacheDir
 	maxInactive := s.maxInactiveAge
 	maxBytes := s.maxDiskBytes
+	activeFlights := make(map[string]struct{}, len(s.inFlight))
+	for stem := range s.inFlight {
+		activeFlights[stem] = struct{}{}
+	}
+	s.sweepExpiredFailedLocked(time.Now())
 	s.mu.Unlock()
 	if cacheDir == "" {
 		return 0, 0
@@ -869,7 +1006,7 @@ func (s *AvatarStore) Prune() (removedStems int, freedBytes int64) {
 
 	now := time.Now()
 
-	// 1. Remove orphaned legacy flat *.png files and stale *.tmp files directly in cacheDir.
+	// 1. Remove orphaned legacy flat <32-hex>.png files and stale *.tmp files directly in cacheDir.
 	if entries, err := os.ReadDir(cacheDir); err == nil {
 		for _, ent := range entries {
 			if ent.IsDir() {
@@ -877,9 +1014,10 @@ func (s *AvatarStore) Prune() (removedStems int, freedBytes int64) {
 			}
 			name := ent.Name()
 			ext := strings.ToLower(filepath.Ext(name))
+			base := strings.TrimSuffix(name, filepath.Ext(name))
 			fullPath := filepath.Join(cacheDir, name)
 			info, statErr := ent.Info()
-			if ext == ".png" {
+			if ext == ".png" && isHexAvatarStem(base) {
 				if os.Remove(fullPath) == nil && statErr == nil {
 					freedBytes += info.Size()
 				}
@@ -938,8 +1076,13 @@ func (s *AvatarStore) Prune() (removedStems int, freedBytes int64) {
 	var active []*diskStemInfo
 	var totalBytes int64
 
-	// 3. Phase 1: remove stems inactive longer than maxInactiveAge.
+	// 3. Phase 1: remove stems inactive longer than maxInactiveAge (skipping active flights).
 	for _, rec := range byStem {
+		if _, busy := activeFlights[rec.stem]; busy {
+			active = append(active, rec)
+			totalBytes += rec.bytes
+			continue
+		}
 		if maxInactive > 0 && now.Sub(rec.lastSeen) > maxInactive {
 			for _, f := range rec.files {
 				_ = os.Remove(f)
@@ -961,6 +1104,9 @@ func (s *AvatarStore) Prune() (removedStems int, freedBytes int64) {
 		for _, rec := range active {
 			if totalBytes <= target {
 				break
+			}
+			if _, busy := activeFlights[rec.stem]; busy {
+				continue
 			}
 			for _, f := range rec.files {
 				_ = os.Remove(f)
@@ -1022,7 +1168,9 @@ func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, th
 		}
 	} else {
 		// Preserve any existing cached avatar on upstream failure; apply retry cooldown.
-		s.failedAt[stem] = time.Now()
+		now := time.Now()
+		s.sweepExpiredFailedLocked(now)
+		s.failedAt[stem] = now
 	}
 	if cur, exists := s.inFlight[stem]; exists && cur == flight {
 		delete(s.inFlight, stem)
@@ -1161,12 +1309,27 @@ func writeAtomicFile(path string, data []byte) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	tmpName := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 	}
 }
 

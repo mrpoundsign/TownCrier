@@ -146,6 +146,26 @@ type LocalAvatarProvider interface {
 	ServeLocalAvatar(ctx context.Context, platform, channel, username, size string) (data []byte, contentType string, etag string, ok bool)
 }
 
+// etagMatches checks an HTTP If-None-Match header against etag, supporting "*",
+// comma-separated lists, and weak ETag prefixes (W/"...").
+func etagMatches(ifNoneMatch, etag string) bool {
+	want := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	if want == "" {
+		return false
+	}
+	for raw := range strings.SplitSeq(ifNoneMatch, ",") {
+		cand := strings.TrimSpace(raw)
+		if cand == "*" {
+			return true
+		}
+		cand = strings.TrimPrefix(cand, "W/")
+		if cand == want {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleOverlayTTS(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -720,14 +740,14 @@ func (s *Server) handleAPIOverlayAvatar(w http.ResponseWriter, r *http.Request) 
 	if localProv, ok := s.ctrl.(LocalAvatarProvider); ok && localProv != nil {
 		data, contentType, etag, found := localProv.ServeLocalAvatar(ctx, platform, channel, username, size)
 		if !found || len(data) == 0 {
-			w.Header().Set("Cache-Control", "public, max-age=300")
+			w.Header().Set("Cache-Control", "private, max-age=30")
 			http.NotFound(w, r)
 			return
 		}
 		if etag != "" {
 			w.Header().Set("ETag", etag)
-			if strings.TrimSpace(r.Header.Get("If-None-Match")) == etag {
-				w.Header().Set("Cache-Control", "public, max-age=3600")
+			if etagMatches(r.Header.Get("If-None-Match"), etag) {
+				w.Header().Set("Cache-Control", "private, max-age=300")
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
@@ -735,7 +755,7 @@ func (s *Server) handleAPIOverlayAvatar(w http.ResponseWriter, r *http.Request) 
 		if contentType != "" {
 			w.Header().Set("Content-Type", contentType)
 		}
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.Header().Set("Cache-Control", "private, max-age=300")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)

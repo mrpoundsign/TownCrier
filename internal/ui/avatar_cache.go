@@ -213,6 +213,7 @@ type AvatarCache struct {
 	monograms       map[string]fyne.Resource
 	inFlight        map[string][]avatarFetchWaiter
 	failedAt        map[string]time.Time
+	lastDirectURL   map[string]string
 	diskMissed      map[string]bool
 	sem             chan struct{}
 }
@@ -228,6 +229,7 @@ func NewAvatarCacheWithStore(store *app.AvatarStore) *AvatarCache {
 		monograms: make(map[string]fyne.Resource),
 		inFlight:  make(map[string][]avatarFetchWaiter),
 		failedAt:  make(map[string]time.Time),
+		lastDirectURL: make(map[string]string),
 		sem:       make(chan struct{}, 4),
 	}
 }
@@ -250,6 +252,7 @@ func NewAvatarCache(cacheDir string, client *http.Client) *AvatarCache {
 		monograms:       make(map[string]fyne.Resource),
 		inFlight:        make(map[string][]avatarFetchWaiter),
 		failedAt:        make(map[string]time.Time),
+		lastDirectURL:   make(map[string]string),
 		diskMissed:      make(map[string]bool),
 		sem:             make(chan struct{}, 4),
 	}
@@ -328,6 +331,7 @@ func (c *AvatarCache) storeMemLocked(stem string, res fyne.Resource, etag string
 		}
 		delete(c.mem, oldestStem)
 		delete(c.lastUsed, oldestStem)
+		delete(c.lastDirectURL, oldestStem)
 	}
 }
 
@@ -342,6 +346,7 @@ func (c *AvatarCache) Invalidate(key string) {
 	delete(c.mem, stem)
 	delete(c.lastUsed, stem)
 	delete(c.failedAt, stem)
+	delete(c.lastDirectURL, stem)
 	if c.diskMissed != nil {
 		delete(c.diskMissed, stem)
 	}
@@ -372,6 +377,7 @@ func (c *AvatarCache) Clear() {
 	clear(c.mem)
 	clear(c.lastUsed)
 	clear(c.failedAt)
+	clear(c.lastDirectURL)
 	if c.diskMissed != nil {
 		clear(c.diskMissed)
 	}
@@ -695,6 +701,15 @@ func (c *AvatarCache) loadFromStore(bus *UIBus, stem, cacheKey, cleanDirect stri
 		return mono
 	}
 	if cleanDirect != "" {
+		c.mu.Lock()
+		if prev := c.lastDirectURL[stem]; prev != cleanDirect {
+			if c.lastDirectURL == nil {
+				c.lastDirectURL = make(map[string]string)
+			}
+			c.lastDirectURL[stem] = cleanDirect
+			delete(c.failedAt, stem)
+		}
+		c.mu.Unlock()
 		c.store.Remember(plat, user, cleanDirect)
 	}
 	if thumbData, etag, hit := c.store.PeekCached(plat, user, "thumb"); hit && len(thumbData) > 0 {

@@ -287,4 +287,36 @@ func TestAvatarCacheWithStore_ExpirySurvivalETagAndClear(t *testing.T) {
 	memLen := len(cache.mem)
 	cache.mu.Unlock()
 	require.Zero(t, memLen)
+
+	// New cleanDirect URL must clear UI failure cooldown immediately.
+	expired.Store(true)
+	doneBad := make(chan struct{})
+	_ = cache.Load("tiktok:bob", srv.URL+"/expired.png", nil, "Bob", "tiktok", func(fyne.Resource) { close(doneBad) })
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cache.mu.Lock()
+		_, failed := cache.failedAt[avatarCacheStem("tiktok:bob")]
+		cache.mu.Unlock()
+		if failed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cache.mu.Lock()
+	_, bobFailed := cache.failedAt[avatarCacheStem("tiktok:bob")]
+	cache.mu.Unlock()
+	require.True(t, bobFailed)
+
+	expired.Store(false)
+	serveRose.Store(true)
+	loadedCh := make(chan fyne.Resource, 1)
+	_ = cache.Load("tiktok:bob", srv.URL+"/fresh.png", nil, "Bob", "tiktok", func(r fyne.Resource) {
+		loadedCh <- r
+	})
+	select {
+	case got := <-loadedCh:
+		require.NotNil(t, got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected new direct URL to clear failure cooldown and fetch immediately")
+	}
 }

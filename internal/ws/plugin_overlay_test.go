@@ -764,7 +764,7 @@ func TestPluginOverlayCookieAuthAndFullQueueReload(t *testing.T) {
 	_ = crossSiteResp.Body.Close()
 	require.Equal(t, http.StatusUnauthorized, crossSiteResp.StatusCode)
 
-	// 5. Rotating auth token invalidates the existing cookie.
+	// 5. Rotating auth token invalidates the existing cookie (including clear + re-enable with original token).
 	srv.SetAuthToken("rotated-tok")
 	staleReq, err := http.NewRequest(http.MethodGet, mediaURL, nil)
 	require.NoError(t, err)
@@ -773,6 +773,16 @@ func TestPluginOverlayCookieAuthAndFullQueueReload(t *testing.T) {
 	require.NoError(t, err)
 	_ = staleResp.Body.Close()
 	require.Equal(t, http.StatusUnauthorized, staleResp.StatusCode)
+
+	srv.SetAuthToken("")
+	srv.SetAuthToken("secret-tok")
+	reusedReq, err := http.NewRequest(http.MethodGet, mediaURL, nil)
+	require.NoError(t, err)
+	reusedReq.AddCookie(authCookie)
+	reusedResp, err := http.DefaultClient.Do(reusedReq)
+	require.NoError(t, err)
+	_ = reusedResp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, reusedResp.StatusCode)
 
 	// 6. Full 64-slot queue must NOT drop plugin_reloaded (coalesced via reloadNotify).
 	evCh := make(chan OverlayStreamEvent, 64)

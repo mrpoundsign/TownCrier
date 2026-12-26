@@ -203,9 +203,9 @@ type overlayCookiePayload struct {
 	IAT   int64           `json:"iat"`
 }
 
-func (s *Server) deriveOverlayCookieKey(expected string) [32]byte {
+func deriveOverlayCookieKey(cookieKey [32]byte, expected string) [32]byte {
 	h := sha256.New()
-	_, _ = h.Write(s.cookieKey[:])
+	_, _ = h.Write(cookieKey[:])
 	_, _ = h.Write([]byte(":"))
 	_, _ = h.Write([]byte(expected))
 	_, _ = h.Write([]byte(":towncrier-overlay-auth-v2"))
@@ -214,7 +214,7 @@ func (s *Server) deriveOverlayCookieKey(expected string) [32]byte {
 	return key
 }
 
-func (s *Server) sealOverlayCookie(expected string, scope cookieAuthScope) (string, error) {
+func (s *Server) sealOverlayCookie(cookieKey [32]byte, expected string, scope cookieAuthScope) (string, error) {
 	if scope != cookieScopeOverlay && scope != cookieScopeDesigner {
 		return "", errors.New("invalid overlay cookie scope")
 	}
@@ -230,7 +230,7 @@ func (s *Server) sealOverlayCookie(expected string, scope cookieAuthScope) (stri
 	if err != nil {
 		return "", err
 	}
-	key := s.deriveOverlayCookieKey(expected)
+	key := deriveOverlayCookieKey(cookieKey, expected)
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return "", err
@@ -247,7 +247,7 @@ func (s *Server) sealOverlayCookie(expected string, scope cookieAuthScope) (stri
 	return base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
-func (s *Server) openOverlayCookie(expected, raw string) (overlayCookiePayload, bool) {
+func (s *Server) openOverlayCookie(cookieKey [32]byte, expected, raw string) (overlayCookiePayload, bool) {
 	if expected == "" || strings.TrimSpace(raw) == "" {
 		return overlayCookiePayload{}, false
 	}
@@ -255,7 +255,7 @@ func (s *Server) openOverlayCookie(expected, raw string) (overlayCookiePayload, 
 	if err != nil {
 		return overlayCookiePayload{}, false
 	}
-	key := s.deriveOverlayCookieKey(expected)
+	key := deriveOverlayCookieKey(cookieKey, expected)
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return overlayCookiePayload{}, false
@@ -333,7 +333,9 @@ func NewServer(ctrl Controller) *Server {
 		subtitleSubs:            make(map[uint64]chan SubtitleEvent),
 		pluginLastEvents:        make(map[string]map[string]PluginOverlayEvent),
 	}
-	_, _ = rand.Read(s.cookieKey[:])
+	if _, err := rand.Read(s.cookieKey[:]); err != nil {
+		panic("ws: crypto/rand unavailable: " + err.Error())
+	}
 	return s
 }
 
@@ -670,6 +672,11 @@ func (s *Server) SetAuthToken(token string) {
 	prev := s.authToken
 	s.authToken = trimmed
 	if trimmed != "" && trimmed != prev {
+		var nextKey [32]byte
+		if _, err := rand.Read(nextKey[:]); err != nil {
+			panic("ws: crypto/rand unavailable: " + err.Error())
+		}
+		s.cookieKey = nextKey
 		oldEpoch = s.authEpochCh
 		s.authEpochCh = make(chan struct{})
 		if len(s.clients) > 0 {
@@ -1056,9 +1063,15 @@ func (s *Server) checkTokenAuth(r *http.Request) (ok bool, viaQuery bool) {
 	s.mu.RLock()
 	expected := s.authToken
 	s.mu.RUnlock()
+	return checkTokenAuthWithExpected(r, expected)
+}
 
+func checkTokenAuthWithExpected(r *http.Request, expected string) (ok bool, viaQuery bool) {
 	if expected == "" {
 		return true, false
+	}
+	if r == nil {
+		return false, false
 	}
 
 	// Check ?token= query parameter
@@ -1083,13 +1096,8 @@ func (s *Server) checkTokenAuth(r *http.Request) (ok bool, viaQuery bool) {
 	return false, false
 }
 
-func (s *Server) parseCookieAuth(r *http.Request) (overlayCookiePayload, bool) {
-	s.mu.RLock()
-	expected := s.authToken
-	host := s.host
-	s.mu.RUnlock()
-
-	if expected == "" {
+func (s *Server) parseCookieAuthWithState(r *http.Request, expected, host string, cookieKey [32]byte) (overlayCookiePayload, bool) {
+	if expected == "" || r == nil {
 		return overlayCookiePayload{}, false
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) {
@@ -1102,7 +1110,7 @@ func (s *Server) parseCookieAuth(r *http.Request) (overlayCookiePayload, bool) {
 	if err != nil || cookie == nil {
 		return overlayCookiePayload{}, false
 	}
-	return s.openOverlayCookie(expected, cookie.Value)
+	return s.openOverlayCookie(cookieKey, expected, cookie.Value)
 }
 
 func (s *Server) checkAuth(r *http.Request) bool {
@@ -1164,6 +1172,7 @@ func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.R
 		s.mu.RLock()
 		expected := s.authToken
 		host := s.host
+		cookieKey := s.cookieKey
 		s.mu.RUnlock()
 
 		if expected != "" {
@@ -1187,8 +1196,8 @@ func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.R
 		}
 		reqScope := requiredScopeFn(r)
 		mintScope := mintScopeFn(r)
-		ok, viaQuery := s.checkTokenAuth(r)
-		existingCookie, hasCookie := s.parseCookieAuth(r)
+		ok, viaQuery := checkTokenAuthWithExpected(r, expected)
+		existingCookie, hasCookie := s.parseCookieAuthWithState(r, expected, host, cookieKey)
 		if !ok {
 			if !hasCookie {
 				s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
@@ -1209,7 +1218,7 @@ func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.R
 		// without downgrading an existing higher-scoped (e.g. designer) cookie.
 		if expected != "" && viaQuery && mintScope != cookieScopeNone {
 			if !hasCookie || !cookieScopeAllows(existingCookie.Scope, mintScope) {
-				if val, err := s.sealOverlayCookie(expected, mintScope); err == nil {
+				if val, err := s.sealOverlayCookie(cookieKey, expected, mintScope); err == nil {
 					http.SetCookie(w, &http.Cookie{
 						Name:     overlayAuthCookieName,
 						Value:    val,
@@ -1259,9 +1268,7 @@ func (s *Server) handleWebSocket(conn *websocket.Conn) {
 
 	req := conn.Request()
 	defaultBinary := false
-	readOnly := false
 	if req != nil {
-		readOnly = !s.checkAuth(req)
 		qFmt := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("format")))
 		if qFmt == "protobuf" || qFmt == "proto" || qFmt == "bin" || qFmt == "binary" {
 			defaultBinary = true
@@ -1276,7 +1283,21 @@ func (s *Server) handleWebSocket(conn *websocket.Conn) {
 		binary: defaultBinary,
 	}
 
+	// Re-verify auth under s.mu.Lock() before registering so a concurrent SetAuthToken
+	// cannot leave an unauthenticated/stale-cookie connection registered after rotation.
+	readOnly := false
 	s.mu.Lock()
+	if s.authToken != "" {
+		hasToken, _ := checkTokenAuthWithExpected(req, s.authToken)
+		readOnly = !hasToken
+		if !hasToken {
+			cookie, hasCookie := s.parseCookieAuthWithState(req, s.authToken, s.host, s.cookieKey)
+			if !hasCookie || !cookieScopeAllows(cookie.Scope, cookieScopeOverlay) {
+				s.mu.Unlock()
+				return
+			}
+		}
+	}
 	s.clients[client] = struct{}{}
 	s.mu.Unlock()
 
