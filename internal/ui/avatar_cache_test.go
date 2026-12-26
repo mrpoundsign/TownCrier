@@ -19,6 +19,8 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/test"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/TownCrier/internal/app"
 )
 
 func makeSolidTestPNG(t *testing.T, w, h int, c color.NRGBA) []byte {
@@ -190,4 +192,99 @@ func TestImageToRGBACopiesSubImageAndPaddedStride(t *testing.T) {
 	require.Equal(t, 8, packed.Rect.Dy())
 	require.Equal(t, 8*4, packed.Stride)
 	require.Equal(t, color.RGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}, packed.RGBAAt(1, 2))
+}
+
+func TestAvatarCacheWithStore_ExpirySurvivalETagAndClear(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	greenPNG := makeSolidTestPNG(t, 120, 120, color.NRGBA{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF})
+	rosePNG := makeSolidTestPNG(t, 120, 120, color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF})
+
+	var expired atomic.Bool
+	var serveRose atomic.Bool
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if expired.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		if serveRose.Load() {
+			_, _ = w.Write(rosePNG)
+			return
+		}
+		_, _ = w.Write(greenPNG)
+	}))
+	defer srv.Close()
+
+	storeDir := t.TempDir()
+	store := app.NewAvatarStore(storeDir, srv.Client())
+	defer store.Close()
+
+	// Pre-populate AvatarStore, then mark upstream URL expired.
+	_, _, _, ok := store.GetOrFetch(context.Background(), "tiktok", "alice", "thumb", srv.URL+"/alice-v1.png", nil)
+	require.True(t, ok)
+	expired.Store(true)
+	hitsBefore := hits.Load()
+
+	cache := NewAvatarCacheWithStore(store)
+	res1 := cache.Load("tiktok:alice", srv.URL+"/alice-v1.png", nil, "Alice", "tiktok", nil)
+	require.NotNil(t, res1)
+	require.Equal(t, hitsBefore, hits.Load(), "UI cache must serve from AvatarStore without extra HTTP request")
+
+	// No duplicate flat PNG file should be written directly under storeDir.
+	flatEntries, err := os.ReadDir(storeDir)
+	require.NoError(t, err)
+	for _, ent := range flatEntries {
+		require.True(t, ent.IsDir(), "expected no flat UI files directly in %s, got %s", storeDir, ent.Name())
+	}
+
+	decoded1, _, err := image.Decode(bytes.NewReader(res1.Content()))
+	require.NoError(t, err)
+	require.Equal(t, avatarRenderSize, decoded1.Bounds().Dx())
+	r1, g1, b1, a1 := decoded1.At(avatarRenderSize/2, avatarRenderSize/2).RGBA()
+	require.NotZero(t, a1)
+	require.InDelta(t, 0x10, int(r1>>8), 2)
+	require.InDelta(t, 0xB9, int(g1>>8), 2)
+	require.InDelta(t, 0x81, int(b1>>8), 2)
+
+	// Refresh AvatarStore to a new image (new ETag) -> UI AvatarCache must re-crop automatically.
+	_, oldTag, _ := store.PeekCached("tiktok", "alice", "thumb")
+	expired.Store(false)
+	serveRose.Store(true)
+	store.Remember("tiktok", "alice", srv.URL+"/alice-v2.png")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, curTag, hit := store.PeekCached("tiktok", "alice", "thumb")
+		if hit && curTag != oldTag {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	res2 := cache.Load("tiktok:alice", srv.URL+"/alice-v2.png", nil, "Alice", "tiktok", nil)
+	require.NotNil(t, res2)
+	require.NotEqual(t, res1.Content(), res2.Content(), "ETag change must trigger circular re-crop")
+	decoded2, _, err := image.Decode(bytes.NewReader(res2.Content()))
+	require.NoError(t, err)
+	r2, g2, b2, _ := decoded2.At(avatarRenderSize/2, avatarRenderSize/2).RGBA()
+	require.InDelta(t, 0xF4, int(r2>>8), 2)
+	require.InDelta(t, 0x3F, int(g2>>8), 2)
+	require.InDelta(t, 0x5E, int(b2>>8), 2)
+
+	// Invalidate & Clear evict in-memory circular crops cleanly.
+	cache.Invalidate("tiktok:alice")
+	cache.mu.Lock()
+	_, existsAfterInv := cache.mem[avatarCacheStem("tiktok:alice")]
+	cache.mu.Unlock()
+	require.False(t, existsAfterInv)
+
+	_ = cache.Load("tiktok:alice", "", nil, "Alice", "tiktok", nil)
+	cache.Clear()
+	cache.mu.Lock()
+	memLen := len(cache.mem)
+	cache.mu.Unlock()
+	require.Zero(t, memLen)
 }

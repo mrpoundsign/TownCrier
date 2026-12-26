@@ -1032,7 +1032,13 @@ func (mw *MainWindow) initViews() {
 	mw.viewersTab.SetBus(mw.bus)
 	mw.viewersTab.SetStatusHandler(mw.SetStatus)
 
+	sharedAvatarCache := NewAvatarCacheWithStore(mw.Session.AvatarStore())
+	if mw.dashboardTab != nil && mw.dashboardTab.logView != nil {
+		mw.dashboardTab.logView.SetAvatarCache(sharedAvatarCache)
+	}
+
 	mw.chatLogsTab = NewLogsViewWithBus(mw.Window, mw.Session, mw.bus)
+	mw.chatLogsTab.SetAvatarCache(sharedAvatarCache)
 	mw.chatLogsTab.SetTabActive(false)
 	mw.chatLogsTab.SetStatusHandler(mw.SetStatus)
 	mw.chatLogsTab.SetOnAssignVoice(func(_, _ string) {
@@ -1045,6 +1051,7 @@ func (mw *MainWindow) initViews() {
 	mw.settingsTab = NewSettingsViewWithBus(mw.Window, cfg, player, engine, mw.bus)
 	mw.settingsTab.OnHide()
 	mw.settingsTab.SetSession(mw.Session)
+	mw.settingsTab.SetAvatarCache(sharedAvatarCache)
 	mw.settingsTab.SetOnPlatformTabBuilt(func(plat string) {
 		st, ok := mw.platformStatuses[plat]
 		if !ok || (st.status == "" && st.detail == "") {

@@ -10,10 +10,12 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,12 +34,21 @@ const (
 	avatarMaxFullMem      = 128
 	avatarMaxThumbMem     = 256
 	avatarWarmConcurrency = 4
+
+	avatarDefaultRefreshTTL     = 24 * time.Hour
+	avatarDefaultMaxInactiveAge = 30 * 24 * time.Hour
+	avatarDefaultMaxDiskBytes   = int64(200 * 1024 * 1024) // 200 MiB
+	avatarPruneTargetPct        = 85
+	avatarDefaultPruneInterval  = 6 * time.Hour
+	avatarTouchThrottle         = 1 * time.Hour
+	avatarTempFileMaxAge        = 1 * time.Hour
 )
 
 type cachedAvatarBytes struct {
 	data        []byte
 	contentType string
 	etag        string
+	fetchedAt   time.Time
 	seq         uint64
 }
 
@@ -56,6 +67,11 @@ type avatarInFlight struct {
 // AvatarStore caches viewer avatars locally in two variants — full-size validated image
 // bytes and a reduced <=96x96 PNG thumbnail — shared across OBS overlays, plugins, and the UI.
 // When cacheDir is empty it operates purely in memory (used in isolated tests).
+//
+// Disk layout under cacheDir:
+//   - full/<stem>.<ext>  — validated original bytes; ModTime is strictly fetchedAt (refresh TTL).
+//   - thumb/<stem>.png   — <=96x96 PNG thumbnail; ModTime is touched for lastSeen (pruning).
+//   - meta/<stem>.url    — normalized source URL; ModTime may also be touched for lastSeen.
 type AvatarStore struct {
 	mu              sync.Mutex
 	cacheDir        string
@@ -65,17 +81,24 @@ type AvatarStore struct {
 	bgCancel        context.CancelFunc
 	sem             chan struct{}
 
-	liveURLs  map[string]rememberedAvatarURL
-	cachedURL map[string]string
-	fullMem   map[string]cachedAvatarBytes
-	thumbMem  map[string]cachedAvatarBytes
-	failedAt  map[string]time.Time
-	inFlight  map[string]*avatarInFlight
-	accessSeq uint64
-	closed    bool
+	refreshTTL     time.Duration
+	maxInactiveAge time.Duration
+	maxDiskBytes   int64
+	pruneInterval  time.Duration
+	maintStarted   bool
+
+	liveURLs      map[string]rememberedAvatarURL
+	cachedNormURL map[string]string
+	lastTouched   map[string]time.Time
+	fullMem       map[string]cachedAvatarBytes
+	thumbMem      map[string]cachedAvatarBytes
+	failedAt      map[string]time.Time
+	inFlight      map[string]*avatarInFlight
+	accessSeq     uint64
+	closed        bool
 }
 
-// NewAvatarStore constructs an AvatarStore writing under cacheDir/{full,thumb} when cacheDir != "".
+// NewAvatarStore constructs an AvatarStore writing under cacheDir/{full,thumb,meta} when cacheDir != "".
 func NewAvatarStore(cacheDir string, client *http.Client) *AvatarStore {
 	isDefault := client == nil
 	if client == nil {
@@ -85,6 +108,7 @@ func NewAvatarStore(cacheDir string, client *http.Client) *AvatarStore {
 	if cleanDir != "" {
 		_ = os.MkdirAll(filepath.Join(cleanDir, "full"), 0o755)
 		_ = os.MkdirAll(filepath.Join(cleanDir, "thumb"), 0o755)
+		_ = os.MkdirAll(filepath.Join(cleanDir, "meta"), 0o755)
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &AvatarStore{
@@ -94,8 +118,13 @@ func NewAvatarStore(cacheDir string, client *http.Client) *AvatarStore {
 		bgCtx:           bgCtx,
 		bgCancel:        bgCancel,
 		sem:             make(chan struct{}, avatarWarmConcurrency),
+		refreshTTL:      avatarDefaultRefreshTTL,
+		maxInactiveAge:  avatarDefaultMaxInactiveAge,
+		maxDiskBytes:    avatarDefaultMaxDiskBytes,
+		pruneInterval:   avatarDefaultPruneInterval,
 		liveURLs:        make(map[string]rememberedAvatarURL),
-		cachedURL:       make(map[string]string),
+		cachedNormURL:   make(map[string]string),
+		lastTouched:     make(map[string]time.Time),
 		fullMem:         make(map[string]cachedAvatarBytes),
 		thumbMem:        make(map[string]cachedAvatarBytes),
 		failedAt:        make(map[string]time.Time),
@@ -114,7 +143,55 @@ func (s *AvatarStore) SetHTTPClient(client *http.Client) {
 	s.mu.Unlock()
 }
 
-// Close cancels any in-flight background warm operations.
+// SetRetentionPolicy overrides stale-while-revalidate refresh TTL, inactivity age, and total disk budget.
+// Zero or negative values disable the corresponding threshold.
+func (s *AvatarStore) SetRetentionPolicy(refreshTTL, maxInactiveAge time.Duration, maxDiskBytes int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.refreshTTL = refreshTTL
+	s.maxInactiveAge = maxInactiveAge
+	s.maxDiskBytes = maxDiskBytes
+	s.mu.Unlock()
+}
+
+// StartMaintenance launches a single background goroutine that prunes stale avatars on startup
+// and periodically thereafter until Close is called. No-op when operating purely in memory.
+func (s *AvatarStore) StartMaintenance() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.maintStarted || s.cacheDir == "" || s.pruneInterval <= 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.maintStarted = true
+	bgCtx := s.bgCtx
+	interval := s.pruneInterval
+	s.mu.Unlock()
+
+	go func() {
+		if removed, freed := s.Prune(); removed > 0 {
+			log.Printf("[AvatarStore] Startup prune removed %d inactive/excess avatar entries (%.2f MiB)", removed, float64(freed)/(1024*1024))
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				if removed, freed := s.Prune(); removed > 0 {
+					log.Printf("[AvatarStore] Periodic prune removed %d inactive/excess avatar entries (%.2f MiB)", removed, float64(freed)/(1024*1024))
+				}
+			}
+		}
+	}()
+}
+
+// Close cancels any in-flight background warm or maintenance operations.
 func (s *AvatarStore) Close() {
 	if s == nil {
 		return
@@ -174,6 +251,48 @@ func isHTTPURL(raw string) bool {
 	return strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://")
 }
 
+// normalizeAvatarSourceURL strips volatile signing/cache-bust query parameters (such as TikTok
+// x-expires / x-signature / lk3s / nonce) so signed-URL rotation does not trigger redundant
+// re-downloads while actual avatar asset path changes invalidate immediately across restarts.
+func normalizeAvatarSourceURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment = ""
+
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			kl := strings.ToLower(k)
+			if isVolatileAvatarQueryParam(kl) {
+				q.Del(k)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
+func isVolatileAvatarQueryParam(lowerKey string) bool {
+	switch lowerKey {
+	case "x-expires", "x-signature", "expires", "signature", "sig",
+		"token", "policy", "key-pair-id", "lk3s", "nonce", "t", "v":
+		return true
+	}
+	return strings.HasPrefix(lowerKey, "x-amz-") || strings.HasPrefix(lowerKey, "x-goog-")
+}
+
+func (s *AvatarStore) isStaleLocked(fetchedAt time.Time) bool {
+	return s.refreshTTL > 0 && !fetchedAt.IsZero() && time.Since(fetchedAt) >= s.refreshTTL
+}
+
 func (s *AvatarStore) storeLiveURLLocked(stem, liveURL string) {
 	s.accessSeq++
 	s.liveURLs[stem] = rememberedAvatarURL{url: liveURL, seq: s.accessSeq}
@@ -193,6 +312,27 @@ func (s *AvatarStore) storeLiveURLLocked(stem, liveURL string) {
 			break
 		}
 		delete(s.liveURLs, oldestKey)
+	}
+}
+
+func (s *AvatarStore) storeLastTouchedLocked(stem string, now time.Time) {
+	s.lastTouched[stem] = now
+	for len(s.lastTouched) > avatarMaxLiveURLs {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, ts := range s.lastTouched {
+			if k == stem {
+				continue
+			}
+			if oldestKey == "" || ts.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = ts
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.lastTouched, oldestKey)
 	}
 }
 
@@ -217,7 +357,7 @@ func storeAvatarBytesLRU(m map[string]cachedAvatarBytes, limit int, stem string,
 	}
 }
 
-func (s *AvatarStore) storeVariantsLocked(stem string, full, thumb cachedAvatarBytes, sourceURL string) {
+func (s *AvatarStore) storeVariantsLocked(stem string, full, thumb cachedAvatarBytes, normSourceURL string) {
 	if len(full.data) > 0 {
 		s.accessSeq++
 		full.seq = s.accessSeq
@@ -228,45 +368,71 @@ func (s *AvatarStore) storeVariantsLocked(stem string, full, thumb cachedAvatarB
 		thumb.seq = s.accessSeq
 		storeAvatarBytesLRU(s.thumbMem, avatarMaxThumbMem, stem, thumb)
 	}
-	if sourceURL != "" {
-		s.cachedURL[stem] = sourceURL
+	if normSourceURL != "" {
+		s.cachedNormURL[stem] = normSourceURL
 	}
 	delete(s.failedAt, stem)
 }
 
-// Remember records an upstream avatar URL and schedules a non-blocking local cache warm if needed.
-func (s *AvatarStore) Remember(platform, user, liveURL string) {
+// touchLastSeen updates the last-seen timestamp for stem at most once per avatarTouchThrottle.
+// Only thumb/<stem>.png (or meta/<stem>.url if thumb is absent) is touched so full/<stem>.* ModTime
+// continues to strictly represent fetchedAt for stale-while-revalidate refresh TTL.
+func (s *AvatarStore) touchLastSeen(stem string) {
+	if s == nil || stem == "" {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	cacheDir := s.cacheDir
+	if cacheDir == "" || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if last, ok := s.lastTouched[stem]; ok && now.Sub(last) < avatarTouchThrottle {
+		s.mu.Unlock()
+		return
+	}
+	s.storeLastTouchedLocked(stem, now)
+	s.mu.Unlock()
+
+	thumbPath := filepath.Join(cacheDir, "thumb", stem+".png")
+	if err := os.Chtimes(thumbPath, now, now); err == nil {
+		return
+	}
+	metaPath := filepath.Join(cacheDir, "meta", stem+".url")
+	_ = os.Chtimes(metaPath, now, now)
+}
+
+func (s *AvatarStore) cachedNormURLOrDisk(stem string) string {
+	s.mu.Lock()
+	norm := s.cachedNormURL[stem]
+	cacheDir := s.cacheDir
+	s.mu.Unlock()
+	if norm != "" || cacheDir == "" {
+		return norm
+	}
+	diskNorm := readMetaURLFromDisk(cacheDir, stem)
+	if diskNorm != "" {
+		s.mu.Lock()
+		if s.cachedNormURL[stem] == "" {
+			s.cachedNormURL[stem] = diskNorm
+		}
+		norm = s.cachedNormURL[stem]
+		s.mu.Unlock()
+	}
+	return norm
+}
+
+func (s *AvatarStore) scheduleAsyncFetch(stem, targetURL string, resolveFn func(context.Context) string) {
 	if s == nil {
 		return
 	}
-	_, _, stem, ok := normalizeAvatarPlatformUser(platform, user)
-	if !ok {
-		return
-	}
-	cleanURL := strings.TrimSpace(liveURL)
-	if !isHTTPURL(cleanURL) {
-		return
-	}
-
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
-	prevURL := s.liveURLs[stem].url
-	s.storeLiveURLLocked(stem, cleanURL)
-	if prevURL != cleanURL {
-		delete(s.failedAt, stem)
-	}
 	if s.isDefaultClient && testing.Testing() {
-		s.mu.Unlock()
-		return
-	}
-	if s.cachedURL[stem] == cleanURL {
-		s.mu.Unlock()
-		return
-	}
-	if _, alreadyFull := s.fullMem[stem]; alreadyFull && prevURL == cleanURL {
 		s.mu.Unlock()
 		return
 	}
@@ -278,8 +444,7 @@ func (s *AvatarStore) Remember(platform, user, liveURL string) {
 		s.mu.Unlock()
 		return
 	}
-	// If disk already has this avatar and the URL didn't change, don't re-download.
-	if s.cacheDir != "" && prevURL == "" && s.diskHasFull(stem) {
+	if !isHTTPURL(targetURL) && resolveFn == nil {
 		s.mu.Unlock()
 		return
 	}
@@ -298,9 +463,85 @@ func (s *AvatarStore) Remember(platform, user, liveURL string) {
 			s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, "", false)
 			return
 		}
-		full, thumb, fetched := s.downloadAndCache(ctx, stem, cleanURL)
-		s.finishFlight(stem, flight, full, thumb, cleanURL, fetched)
+		fetchURL := targetURL
+		if !isHTTPURL(fetchURL) && resolveFn != nil {
+			fetchURL = strings.TrimSpace(resolveFn(ctx))
+		}
+		if !isHTTPURL(fetchURL) {
+			s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, "", false)
+			return
+		}
+		full, thumb, fetched := s.downloadAndCache(ctx, stem, fetchURL)
+		s.finishFlight(stem, flight, full, thumb, normalizeAvatarSourceURL(fetchURL), fetched)
 	}()
+}
+
+// Remember records an upstream avatar URL and schedules a non-blocking local cache warm/refresh
+// when the avatar is missing, its normalized source URL changed, or the cached copy is stale.
+func (s *AvatarStore) Remember(platform, user, liveURL string) {
+	if s == nil {
+		return
+	}
+	_, _, stem, ok := normalizeAvatarPlatformUser(platform, user)
+	if !ok {
+		return
+	}
+	cleanURL := strings.TrimSpace(liveURL)
+	if !isHTTPURL(cleanURL) {
+		return
+	}
+	normNew := normalizeAvatarSourceURL(cleanURL)
+
+	cachedNorm := s.cachedNormURLOrDisk(stem)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	prevURL := s.liveURLs[stem].url
+	s.storeLiveURLLocked(stem, cleanURL)
+
+	urlChanged := (cachedNorm != "" && normNew != "" && cachedNorm != normNew) ||
+		(prevURL != "" && normalizeAvatarSourceURL(prevURL) != normNew)
+	if urlChanged {
+		delete(s.failedAt, stem)
+	}
+
+	var memFetchedAt time.Time
+	hasMemFull := false
+	if entry, found := s.fullMem[stem]; found && len(entry.data) > 0 {
+		hasMemFull = true
+		memFetchedAt = entry.fetchedAt
+	}
+	cacheDir := s.cacheDir
+	stale := hasMemFull && s.isStaleLocked(memFetchedAt)
+	s.mu.Unlock()
+
+	if hasMemFull {
+		s.touchLastSeen(stem)
+		if !urlChanged && !stale {
+			return
+		}
+		s.scheduleAsyncFetch(stem, cleanURL, nil)
+		return
+	}
+
+	if cacheDir != "" {
+		if diskFetchedAt, found := diskFullModTime(cacheDir, stem); found {
+			s.touchLastSeen(stem)
+			s.mu.Lock()
+			diskStale := s.isStaleLocked(diskFetchedAt)
+			s.mu.Unlock()
+			if !urlChanged && !diskStale {
+				return
+			}
+			s.scheduleAsyncFetch(stem, cleanURL, nil)
+			return
+		}
+	}
+
+	s.scheduleAsyncFetch(stem, cleanURL, nil)
 }
 
 // Has reports whether an avatar URL or cached file is known for the given platform/user.
@@ -327,7 +568,6 @@ func (s *AvatarStore) Has(platform, user string) bool {
 	}
 	cacheDir := s.cacheDir
 	s.mu.Unlock()
-
 	if cacheDir == "" {
 		return false
 	}
@@ -340,8 +580,107 @@ func (s *AvatarStore) Has(platform, user string) bool {
 	return false
 }
 
+// PeekCached returns locally cached avatar bytes ("full" or "thumb") without performing any
+// upstream HTTP request. If the cached copy is stale and a live URL is remembered, a background
+// stale-while-revalidate refresh is scheduled.
+func (s *AvatarStore) PeekCached(platform, user, size string) (data []byte, etag string, ok bool) {
+	if s == nil {
+		return nil, "", false
+	}
+	_, _, stem, valid := normalizeAvatarPlatformUser(platform, user)
+	if !valid {
+		return nil, "", false
+	}
+	wantThumb := strings.EqualFold(strings.TrimSpace(size), "thumb")
+
+	entry, hit := s.lookupLocalVariant(stem, wantThumb)
+	if !hit {
+		return nil, "", false
+	}
+	s.touchLastSeen(stem)
+
+	s.mu.Lock()
+	stale := s.isStaleLocked(entry.fetchedAt)
+	remembered := s.liveURLs[stem].url
+	s.mu.Unlock()
+	if stale && isHTTPURL(remembered) {
+		s.scheduleAsyncFetch(stem, remembered, nil)
+	}
+	return entry.data, entry.etag, true
+}
+
+func (s *AvatarStore) lookupLocalVariant(stem string, wantThumb bool) (cachedAvatarBytes, bool) {
+	// 1. In-memory LRU hit.
+	s.mu.Lock()
+	if wantThumb {
+		if entry, found := s.thumbMem[stem]; found && len(entry.data) > 0 {
+			s.accessSeq++
+			entry.seq = s.accessSeq
+			s.thumbMem[stem] = entry
+			s.mu.Unlock()
+			return entry, true
+		}
+	} else {
+		if entry, found := s.fullMem[stem]; found && len(entry.data) > 0 {
+			s.accessSeq++
+			entry.seq = s.accessSeq
+			s.fullMem[stem] = entry
+			s.mu.Unlock()
+			return entry, true
+		}
+	}
+	cacheDir := s.cacheDir
+	s.mu.Unlock()
+
+	if cacheDir == "" {
+		return cachedAvatarBytes{}, false
+	}
+
+	// 2. Disk hit (using full/<stem>.* ModTime strictly as fetchedAt).
+	fullModTime, hasFullDisk := diskFullModTime(cacheDir, stem)
+	if wantThumb {
+		if entry, found := s.readThumbFromDisk(stem); found {
+			if hasFullDisk {
+				entry.fetchedAt = fullModTime
+			}
+			s.mu.Lock()
+			s.accessSeq++
+			entry.seq = s.accessSeq
+			storeAvatarBytesLRU(s.thumbMem, avatarMaxThumbMem, stem, entry)
+			s.mu.Unlock()
+			return entry, true
+		}
+	}
+	if fullEntry, found := s.readFullFromDisk(stem); found {
+		var thumbEntry cachedAvatarBytes
+		if wantThumb {
+			if srcImg, _, decErr := image.Decode(bytes.NewReader(fullEntry.data)); decErr == nil && srcImg != nil {
+				if tb := encodeThumbPNG(srcImg); len(tb) > 0 {
+					thumbEntry = cachedAvatarBytes{
+						data:        tb,
+						contentType: "image/png",
+						etag:        computeETag(tb),
+						fetchedAt:   fullEntry.fetchedAt,
+					}
+					writeAtomicFile(filepath.Join(cacheDir, "thumb", stem+".png"), tb)
+				}
+			}
+		}
+		s.mu.Lock()
+		s.storeVariantsLocked(stem, fullEntry, thumbEntry, "")
+		s.mu.Unlock()
+		if wantThumb && len(thumbEntry.data) > 0 {
+			return thumbEntry, true
+		}
+		return fullEntry, true
+	}
+	return cachedAvatarBytes{}, false
+}
+
 // GetOrFetch returns the requested avatar variant ("full" or "thumb"), fetching and caching it
 // from the remembered live URL, fallbackLiveURL, or resolveFn on a local miss.
+// On a local hit, cached bytes are returned immediately; if stale or the normalized source URL
+// changed, a non-blocking background refresh is scheduled (stale-while-revalidate).
 func (s *AvatarStore) GetOrFetch(ctx context.Context, platform, user, size, fallbackLiveURL string, resolveFn func(context.Context) string) (data []byte, contentType, etag string, ok bool) {
 	if s == nil {
 		return nil, "", "", false
@@ -352,69 +691,36 @@ func (s *AvatarStore) GetOrFetch(ctx context.Context, platform, user, size, fall
 	}
 	wantThumb := strings.EqualFold(strings.TrimSpace(size), "thumb")
 
-	// 1. In-memory LRU hit.
-	s.mu.Lock()
-	if wantThumb {
-		if entry, found := s.thumbMem[stem]; found && len(entry.data) > 0 {
-			s.accessSeq++
-			entry.seq = s.accessSeq
-			s.thumbMem[stem] = entry
-			s.mu.Unlock()
-			return entry.data, entry.contentType, entry.etag, true
-		}
-	} else {
-		if entry, found := s.fullMem[stem]; found && len(entry.data) > 0 {
-			s.accessSeq++
-			entry.seq = s.accessSeq
-			s.fullMem[stem] = entry
-			s.mu.Unlock()
-			return entry.data, entry.contentType, entry.etag, true
-		}
-	}
-	cacheDir := s.cacheDir
-	remembered := s.liveURLs[stem].url
-	s.mu.Unlock()
+	if entry, hit := s.lookupLocalVariant(stem, wantThumb); hit {
+		s.touchLastSeen(stem)
+		cachedNorm := s.cachedNormURLOrDisk(stem)
 
-	// 2. Disk hit (or local thumb generation from cached full image).
-	if cacheDir != "" {
-		if wantThumb {
-			if entry, found := s.readThumbFromDisk(stem); found {
+		s.mu.Lock()
+		stale := s.isStaleLocked(entry.fetchedAt)
+		remembered := s.liveURLs[stem].url
+		s.mu.Unlock()
+
+		candidateURL := strings.TrimSpace(fallbackLiveURL)
+		if !isHTTPURL(candidateURL) {
+			candidateURL = remembered
+		}
+		urlChanged := cachedNorm != "" && isHTTPURL(candidateURL) && normalizeAvatarSourceURL(candidateURL) != cachedNorm
+		if urlChanged || stale {
+			if urlChanged {
 				s.mu.Lock()
-				s.accessSeq++
-				entry.seq = s.accessSeq
-				storeAvatarBytesLRU(s.thumbMem, avatarMaxThumbMem, stem, entry)
+				delete(s.failedAt, stem)
 				s.mu.Unlock()
-				return entry.data, entry.contentType, entry.etag, true
 			}
+			s.scheduleAsyncFetch(stem, candidateURL, resolveFn)
 		}
-		if fullEntry, found := s.readFullFromDisk(stem); found {
-			var thumbEntry cachedAvatarBytes
-			if wantThumb {
-				if srcImg, _, decErr := image.Decode(bytes.NewReader(fullEntry.data)); decErr == nil && srcImg != nil {
-					if tb := encodeThumbPNG(srcImg); len(tb) > 0 {
-						thumbEntry = cachedAvatarBytes{
-							data:        tb,
-							contentType: "image/png",
-							etag:        computeETag(tb),
-						}
-						writeAtomicFile(filepath.Join(cacheDir, "thumb", stem+".png"), tb)
-					}
-				}
-			}
-			s.mu.Lock()
-			s.storeVariantsLocked(stem, fullEntry, thumbEntry, "")
-			s.mu.Unlock()
-			if wantThumb {
-				if len(thumbEntry.data) > 0 {
-					return thumbEntry.data, thumbEntry.contentType, thumbEntry.etag, true
-				}
-				return fullEntry.data, fullEntry.contentType, fullEntry.etag, true
-			}
-			return fullEntry.data, fullEntry.contentType, fullEntry.etag, true
-		}
+		return entry.data, entry.contentType, entry.etag, true
 	}
 
 	// 3. Resolve upstream URL.
+	s.mu.Lock()
+	remembered := s.liveURLs[stem].url
+	s.mu.Unlock()
+
 	targetURL := remembered
 	if !isHTTPURL(targetURL) {
 		targetURL = strings.TrimSpace(fallbackLiveURL)
@@ -427,14 +733,18 @@ func (s *AvatarStore) GetOrFetch(ctx context.Context, platform, user, size, fall
 	}
 
 	// 4. Single-flight fetch.
+	normTarget := normalizeAvatarSourceURL(targetURL)
 	s.mu.Lock()
 	if s.isDefaultClient && testing.Testing() {
 		s.mu.Unlock()
 		return nil, "", "", false
 	}
-	if s.liveURLs[stem].url != targetURL {
+	prevURL := s.liveURLs[stem].url
+	if prevURL != targetURL {
 		s.storeLiveURLLocked(stem, targetURL)
-		delete(s.failedAt, stem)
+		if normalizeAvatarSourceURL(prevURL) != normTarget {
+			delete(s.failedAt, stem)
+		}
 	}
 	if failAt, failed := s.failedAt[stem]; failed && time.Since(failAt) < avatarFailCooldown {
 		s.mu.Unlock()
@@ -454,8 +764,236 @@ func (s *AvatarStore) GetOrFetch(ctx context.Context, platform, user, size, fall
 	s.mu.Unlock()
 
 	full, thumb, fetched := s.downloadAndCache(ctx, stem, targetURL)
-	s.finishFlight(stem, flight, full, thumb, targetURL, fetched)
+	s.finishFlight(stem, flight, full, thumb, normTarget, fetched)
 	return pickAvatarVariant(full, thumb, wantThumb, fetched)
+}
+
+// Invalidate removes a single viewer's cached avatar from memory and disk and clears failure cooldowns.
+func (s *AvatarStore) Invalidate(platform, user string) {
+	if s == nil {
+		return
+	}
+	_, _, stem, ok := normalizeAvatarPlatformUser(platform, user)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	delete(s.fullMem, stem)
+	delete(s.thumbMem, stem)
+	delete(s.liveURLs, stem)
+	delete(s.cachedNormURL, stem)
+	delete(s.failedAt, stem)
+	delete(s.lastTouched, stem)
+	cacheDir := s.cacheDir
+	s.mu.Unlock()
+
+	if cacheDir != "" {
+		s.removeStemFiles(cacheDir, stem)
+	}
+}
+
+// Clear removes all cached viewer avatars from memory and disk (including any legacy flat PNGs).
+// Returns the number of files deleted from disk.
+func (s *AvatarStore) Clear() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	clear(s.fullMem)
+	clear(s.thumbMem)
+	clear(s.liveURLs)
+	clear(s.cachedNormURL)
+	clear(s.failedAt)
+	clear(s.lastTouched)
+	cacheDir := s.cacheDir
+	s.mu.Unlock()
+
+	if cacheDir == "" {
+		return 0
+	}
+	removed := 0
+	for _, sub := range []string{"full", "thumb", "meta"} {
+		dir := filepath.Join(cacheDir, sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			if os.Remove(filepath.Join(dir, ent.Name())) == nil {
+				removed++
+			}
+		}
+	}
+	// Also clean up any orphaned legacy flat *.png / *.tmp files directly inside cacheDir.
+	if entries, err := os.ReadDir(cacheDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(ent.Name()))
+			if ext == ".png" || ext == ".tmp" {
+				if os.Remove(filepath.Join(cacheDir, ent.Name())) == nil {
+					removed++
+				}
+			}
+		}
+	}
+	return removed
+}
+
+type diskStemInfo struct {
+	stem     string
+	bytes    int64
+	lastSeen time.Time
+	files    []string
+}
+
+// Prune cleans up orphaned legacy flat PNGs, stale temp files, inactive viewer avatars older
+// than maxInactiveAge, and oldest-last-seen entries whenever total disk usage exceeds maxDiskBytes
+// (pruning down to 85% watermark).
+func (s *AvatarStore) Prune() (removedStems int, freedBytes int64) {
+	if s == nil {
+		return 0, 0
+	}
+	s.mu.Lock()
+	cacheDir := s.cacheDir
+	maxInactive := s.maxInactiveAge
+	maxBytes := s.maxDiskBytes
+	s.mu.Unlock()
+	if cacheDir == "" {
+		return 0, 0
+	}
+
+	now := time.Now()
+
+	// 1. Remove orphaned legacy flat *.png files and stale *.tmp files directly in cacheDir.
+	if entries, err := os.ReadDir(cacheDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			ext := strings.ToLower(filepath.Ext(name))
+			fullPath := filepath.Join(cacheDir, name)
+			info, statErr := ent.Info()
+			if ext == ".png" {
+				if os.Remove(fullPath) == nil && statErr == nil {
+					freedBytes += info.Size()
+				}
+			} else if ext == ".tmp" && statErr == nil && now.Sub(info.ModTime()) > avatarTempFileMaxAge {
+				if os.Remove(fullPath) == nil {
+					freedBytes += info.Size()
+				}
+			}
+		}
+	}
+
+	// 2. Scan full/, thumb/, meta/ and group files by stem.
+	byStem := make(map[string]*diskStemInfo)
+	for _, sub := range []string{"full", "thumb", "meta"} {
+		dir := filepath.Join(cacheDir, sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			fullPath := filepath.Join(dir, name)
+			info, statErr := ent.Info()
+			if statErr != nil {
+				continue
+			}
+			if strings.EqualFold(filepath.Ext(name), ".tmp") {
+				if now.Sub(info.ModTime()) > avatarTempFileMaxAge {
+					if os.Remove(fullPath) == nil {
+						freedBytes += info.Size()
+					}
+				}
+				continue
+			}
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			if stem == "" {
+				continue
+			}
+			rec := byStem[stem]
+			if rec == nil {
+				rec = &diskStemInfo{stem: stem}
+				byStem[stem] = rec
+			}
+			rec.bytes += info.Size()
+			rec.files = append(rec.files, fullPath)
+			if info.ModTime().After(rec.lastSeen) {
+				rec.lastSeen = info.ModTime()
+			}
+		}
+	}
+
+	var evicted []string
+	var active []*diskStemInfo
+	var totalBytes int64
+
+	// 3. Phase 1: remove stems inactive longer than maxInactiveAge.
+	for _, rec := range byStem {
+		if maxInactive > 0 && now.Sub(rec.lastSeen) > maxInactive {
+			for _, f := range rec.files {
+				_ = os.Remove(f)
+			}
+			freedBytes += rec.bytes
+			evicted = append(evicted, rec.stem)
+			continue
+		}
+		active = append(active, rec)
+		totalBytes += rec.bytes
+	}
+
+	// 4. Phase 2: enforce total disk cap by evicting oldest-last-seen down to target watermark.
+	if maxBytes > 0 && totalBytes > maxBytes {
+		target := (maxBytes * avatarPruneTargetPct) / 100
+		slices.SortFunc(active, func(a, b *diskStemInfo) int {
+			return a.lastSeen.Compare(b.lastSeen)
+		})
+		for _, rec := range active {
+			if totalBytes <= target {
+				break
+			}
+			for _, f := range rec.files {
+				_ = os.Remove(f)
+			}
+			totalBytes -= rec.bytes
+			freedBytes += rec.bytes
+			evicted = append(evicted, rec.stem)
+		}
+	}
+
+	if len(evicted) > 0 {
+		s.mu.Lock()
+		for _, stem := range evicted {
+			delete(s.fullMem, stem)
+			delete(s.thumbMem, stem)
+			delete(s.liveURLs, stem)
+			delete(s.cachedNormURL, stem)
+			delete(s.lastTouched, stem)
+			delete(s.failedAt, stem)
+		}
+		s.mu.Unlock()
+	}
+
+	return len(evicted), freedBytes
+}
+
+func (s *AvatarStore) removeStemFiles(cacheDir, stem string) {
+	for _, spec := range avatarDiskExts {
+		_ = os.Remove(filepath.Join(cacheDir, "full", stem+spec.ext))
+	}
+	_ = os.Remove(filepath.Join(cacheDir, "thumb", stem+".png"))
+	_ = os.Remove(filepath.Join(cacheDir, "meta", stem+".url"))
+	_ = os.Remove(filepath.Join(cacheDir, stem+".png"))
 }
 
 func pickAvatarVariant(full, thumb cachedAvatarBytes, wantThumb, ok bool) ([]byte, string, string, bool) {
@@ -471,15 +1009,19 @@ func pickAvatarVariant(full, thumb cachedAvatarBytes, wantThumb, ok bool) ([]byt
 	return nil, "", "", false
 }
 
-func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, thumb cachedAvatarBytes, sourceURL string, ok bool) {
+func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, thumb cachedAvatarBytes, normSourceURL string, ok bool) {
 	flight.full = full
 	flight.thmb = thumb
 	flight.ok = ok
 
 	s.mu.Lock()
 	if ok {
-		s.storeVariantsLocked(stem, full, thumb, sourceURL)
+		s.storeVariantsLocked(stem, full, thumb, normSourceURL)
+		if s.cacheDir != "" {
+			s.storeLastTouchedLocked(stem, time.Now())
+		}
 	} else {
+		// Preserve any existing cached avatar on upstream failure; apply retry cooldown.
 		s.failedAt[stem] = time.Now()
 	}
 	if cur, exists := s.inFlight[stem]; exists && cur == flight {
@@ -532,23 +1074,35 @@ func (s *AvatarStore) downloadAndCache(ctx context.Context, stem, targetURL stri
 		return cachedAvatarBytes{}, cachedAvatarBytes{}, false
 	}
 
+	now := time.Now()
 	full = cachedAvatarBytes{
 		data:        limited,
 		contentType: contentType,
 		etag:        computeETag(limited),
+		fetchedAt:   now,
 	}
 	if tb := encodeThumbPNG(srcImg); len(tb) > 0 {
 		thumb = cachedAvatarBytes{
 			data:        tb,
 			contentType: "image/png",
 			etag:        computeETag(tb),
+			fetchedAt:   now,
 		}
 	}
 
 	if cacheDir != "" {
 		writeAtomicFile(filepath.Join(cacheDir, "full", stem+ext), full.data)
+		// Remove stale files from prior image formats (e.g., .png -> .jpg).
+		for _, spec := range avatarDiskExts {
+			if spec.ext != ext {
+				_ = os.Remove(filepath.Join(cacheDir, "full", stem+spec.ext))
+			}
+		}
 		if len(thumb.data) > 0 {
 			writeAtomicFile(filepath.Join(cacheDir, "thumb", stem+".png"), thumb.data)
+		}
+		if norm := normalizeAvatarSourceURL(targetURL); norm != "" {
+			writeAtomicFile(filepath.Join(cacheDir, "meta", stem+".url"), []byte(norm))
 		}
 	}
 	return full, thumb, true
@@ -626,16 +1180,32 @@ var avatarDiskExts = []struct {
 	{".gif", "image/gif"},
 }
 
-func (s *AvatarStore) diskHasFull(stem string) bool {
-	if s.cacheDir == "" {
-		return false
+func diskFullModTime(cacheDir, stem string) (time.Time, bool) {
+	if cacheDir == "" {
+		return time.Time{}, false
 	}
 	for _, spec := range avatarDiskExts {
-		if _, err := os.Stat(filepath.Join(s.cacheDir, "full", stem+spec.ext)); err == nil {
-			return true
+		if info, err := os.Stat(filepath.Join(cacheDir, "full", stem+spec.ext)); err == nil {
+			return info.ModTime(), true
 		}
 	}
-	return false
+	return time.Time{}, false
+}
+
+func readMetaURLFromDisk(cacheDir, stem string) string {
+	if cacheDir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(cacheDir, "meta", stem+".url"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func (s *AvatarStore) diskHasFull(stem string) bool {
+	_, ok := diskFullModTime(s.cacheDir, stem)
+	return ok
 }
 
 func (s *AvatarStore) readFullFromDisk(stem string) (cachedAvatarBytes, bool) {
@@ -644,6 +1214,10 @@ func (s *AvatarStore) readFullFromDisk(stem string) (cachedAvatarBytes, bool) {
 	}
 	for _, spec := range avatarDiskExts {
 		p := filepath.Join(s.cacheDir, "full", stem+spec.ext)
+		info, statErr := os.Stat(p)
+		if statErr != nil || info.Size() <= 0 || info.Size() > avatarStoreMaxBytes {
+			continue
+		}
 		data, err := os.ReadFile(p)
 		if err != nil || len(data) == 0 || len(data) > avatarStoreMaxBytes {
 			continue
@@ -655,6 +1229,7 @@ func (s *AvatarStore) readFullFromDisk(stem string) (cachedAvatarBytes, bool) {
 			data:        data,
 			contentType: spec.contentType,
 			etag:        computeETag(data),
+			fetchedAt:   info.ModTime(),
 		}, true
 	}
 	return cachedAvatarBytes{}, false
@@ -665,6 +1240,10 @@ func (s *AvatarStore) readThumbFromDisk(stem string) (cachedAvatarBytes, bool) {
 		return cachedAvatarBytes{}, false
 	}
 	p := filepath.Join(s.cacheDir, "thumb", stem+".png")
+	info, statErr := os.Stat(p)
+	if statErr != nil || info.Size() <= 0 || info.Size() > avatarStoreMaxBytes {
+		return cachedAvatarBytes{}, false
+	}
 	data, err := os.ReadFile(p)
 	if err != nil || len(data) == 0 || len(data) > avatarStoreMaxBytes {
 		return cachedAvatarBytes{}, false
@@ -676,5 +1255,6 @@ func (s *AvatarStore) readThumbFromDisk(stem string) (cachedAvatarBytes, bool) {
 		data:        data,
 		contentType: "image/png",
 		etag:        computeETag(data),
+		fetchedAt:   info.ModTime(),
 	}, true
 }

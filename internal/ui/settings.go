@@ -147,6 +147,7 @@ type SettingsView struct {
 	onServicesChanged         func()
 	onModelsChanged           func()
 	onAssignVoice             func(platform, username string)
+	avatarCache               *AvatarCache
 	subTabs                   *settingsTabModel
 	settingsSidebarBox        *fyne.Container
 	settingsSidebarRows       []*settingsSidebarRow
@@ -710,6 +711,17 @@ func (v *SettingsView) SetBus(bus *UIBus) {
 // SetOnPlatformTabBuilt registers a callback invoked right after a lazy platform sub-tab is built.
 func (v *SettingsView) SetOnPlatformTabBuilt(fn func(platform string)) {
 	v.onPlatformBuilt = fn
+}
+
+// SetAvatarCache shares a UI AvatarCache with the Settings LogsView sub-tab.
+func (v *SettingsView) SetAvatarCache(cache *AvatarCache) {
+	if v == nil {
+		return
+	}
+	v.avatarCache = cache
+	if v.logsView != nil {
+		v.logsView.SetAvatarCache(cache)
+	}
 }
 
 func (v *SettingsView) ensureBus() *UIBus {
@@ -2102,6 +2114,9 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	summaryCard := v.buildGeneralSummaryCard()
 
 	v.logsView = NewLogsViewWithBus(v.window, v.session, v.ensureBus())
+	if v.avatarCache != nil {
+		v.logsView.SetAvatarCache(v.avatarCache)
+	}
 	v.logsView.SetStatusHandler(v.setStatus)
 	v.logsView.SetOnAssignVoice(v.onAssignVoice)
 	v.logsView.SetOnChatScaleChanged(v.onChatScaleChanged)

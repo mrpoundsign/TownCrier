@@ -526,6 +526,23 @@ func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
 	pruneDesc.Wrapping = fyne.TextWrapWord
 	pruneRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(container.NewThemeOverride(v.pruneBtn, sharedDangerButtonTheme)), container.NewThemeOverride(pruneDesc, sharedSubtleTextTheme)))
 
+	v.clearAvatarCacheBtn = widget.NewButtonWithIcon("Clear Avatar Cache", theme.DeleteIcon(), func() {
+		removed := 0
+		if v.session != nil && v.session.AvatarStore() != nil {
+			removed = v.session.AvatarStore().Clear()
+		}
+		v.effectiveAvatarCache().Clear()
+		if removed > 0 {
+			v.setStatus(fmt.Sprintf("Cleared %d cached viewer avatar files.", removed))
+		} else {
+			v.setStatus("Viewer avatar cache cleared.")
+		}
+	})
+	v.clearAvatarCacheBtn.Importance = widget.MediumImportance
+	clearAvatarDesc := widget.NewLabel("Clear locally cached viewer avatars from disk and memory. Avatars will be re-downloaded automatically on next chat message or overlay load.")
+	clearAvatarDesc.Wrapping = fyne.TextWrapWord
+	clearAvatarRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(container.NewThemeOverride(v.clearAvatarCacheBtn, sharedDangerButtonTheme)), container.NewThemeOverride(clearAvatarDesc, sharedSubtleTextTheme)))
+
 	coalesceDesc := widget.NewLabel("Merge fragmented historical voice (STT) rows across mid-sentence pauses (creates an automatic SQLite backup first).")
 	coalesceDesc.Wrapping = fyne.TextWrapWord
 	v.coalesceSTTRow = NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(v.coalesceSTTBtn), container.NewThemeOverride(coalesceDesc, sharedSubtleTextTheme)))
@@ -537,6 +554,7 @@ func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
 		v.storageStatsRow,
 		NewSubsectionHeader("Manual Cleanup"),
 		pruneRow,
+		clearAvatarRow,
 		v.coalesceSTTRow,
 	)
 	return NewSectionCard("Storage & Database Maintenance", "Monitor local event log storage and prune expired records on demand", body)

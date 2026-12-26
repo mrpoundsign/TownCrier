@@ -29,6 +29,8 @@ import (
 	"fyne.io/fyne/v2/widget"
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+
+	"github.com/mrpoundsign/TownCrier/internal/app"
 )
 
 const (
@@ -191,14 +193,21 @@ type avatarFetchWaiter struct {
 	fn  func(fyne.Resource)
 }
 
-// AvatarCache caches circular-cropped user avatars in memory (LRU) and on disk,
-// providing instant deterministic circular monogram fallbacks while fetching remote images asynchronously.
+type cachedCircularAvatar struct {
+	res  fyne.Resource
+	etag string
+}
+
+// AvatarCache caches circular-cropped user avatars in memory (LRU), optionally backed by
+// the shared app.AvatarStore (preferred) or a standalone flat disk cache (tests/benchmarks),
+// providing instant deterministic circular monogram fallbacks while fetching asynchronously.
 type AvatarCache struct {
 	mu              sync.Mutex
+	store           *app.AvatarStore
 	cacheDir        string
 	httpClient      *http.Client
 	isDefaultClient bool
-	mem             map[string]fyne.Resource
+	mem             map[string]cachedCircularAvatar
 	lastUsed        map[string]uint64
 	accessSeq       uint64
 	monograms       map[string]fyne.Resource
@@ -208,7 +217,22 @@ type AvatarCache struct {
 	sem             chan struct{}
 }
 
-// NewAvatarCache constructs an AvatarCache writing PNG files under cacheDir (if non-empty).
+// NewAvatarCacheWithStore constructs a UI AvatarCache backed by the shared pure-Go app.AvatarStore.
+// Circular cropping and monogram fallbacks remain purely in memory in the UI layer; no duplicate
+// disk files are written by AvatarCache itself.
+func NewAvatarCacheWithStore(store *app.AvatarStore) *AvatarCache {
+	return &AvatarCache{
+		store:     store,
+		mem:       make(map[string]cachedCircularAvatar),
+		lastUsed:  make(map[string]uint64),
+		monograms: make(map[string]fyne.Resource),
+		inFlight:  make(map[string][]avatarFetchWaiter),
+		failedAt:  make(map[string]time.Time),
+		sem:       make(chan struct{}, 4),
+	}
+}
+
+// NewAvatarCache constructs a standalone AvatarCache writing PNG files under cacheDir (if non-empty).
 func NewAvatarCache(cacheDir string, client *http.Client) *AvatarCache {
 	isDefault := client == nil
 	if client == nil {
@@ -221,7 +245,7 @@ func NewAvatarCache(cacheDir string, client *http.Client) *AvatarCache {
 		cacheDir:        cacheDir,
 		httpClient:      client,
 		isDefaultClient: isDefault,
-		mem:             make(map[string]fyne.Resource),
+		mem:             make(map[string]cachedCircularAvatar),
 		lastUsed:        make(map[string]uint64),
 		monograms:       make(map[string]fyne.Resource),
 		inFlight:        make(map[string][]avatarFetchWaiter),
@@ -231,16 +255,57 @@ func NewAvatarCache(cacheDir string, client *http.Client) *AvatarCache {
 	}
 }
 
+func parseAvatarPlatformUser(key, platform string) (plat, user string, ok bool) {
+	plat = strings.ToLower(strings.TrimSpace(platform))
+	trimmedKey := strings.TrimSpace(key)
+	if kPlat, kUser, found := strings.Cut(trimmedKey, ":"); found {
+		kp := strings.ToLower(strings.TrimSpace(kPlat))
+		switch kp {
+		case "twitch", "youtube", "tiktok", "kick":
+			plat = kp
+			user = strings.TrimPrefix(strings.TrimSpace(kUser), "@")
+		}
+	}
+	if user == "" {
+		user = strings.TrimPrefix(trimmedKey, "@")
+	}
+	switch plat {
+	case "twitch", "youtube", "tiktok", "kick":
+	default:
+		return "", "", false
+	}
+	if user == "" {
+		return "", "", false
+	}
+	return plat, user, true
+}
+
 func avatarCacheStem(key string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(key))))
 	return hex.EncodeToString(sum[:16])
 }
 
-func (c *AvatarCache) storeMemLocked(stem string, res fyne.Resource) {
+func evictDecodedAvatarResource(res fyne.Resource) {
 	if res == nil {
 		return
 	}
-	c.mem[stem] = res
+	rt := reflect.TypeOf(res)
+	if rt == nil || !rt.Comparable() {
+		return
+	}
+	decodedAvatarMu.Lock()
+	delete(decodedAvatarImg, res)
+	decodedAvatarMu.Unlock()
+}
+
+func (c *AvatarCache) storeMemLocked(stem string, res fyne.Resource, etag string) {
+	if res == nil {
+		return
+	}
+	if prev, exists := c.mem[stem]; exists && prev.res != nil && prev.res != res {
+		evictDecodedAvatarResource(prev.res)
+	}
+	c.mem[stem] = cachedCircularAvatar{res: res, etag: etag}
 	c.accessSeq++
 	c.lastUsed[stem] = c.accessSeq
 	for len(c.mem) > avatarMaxMemoryItems {
@@ -258,8 +323,77 @@ func (c *AvatarCache) storeMemLocked(stem string, res fyne.Resource) {
 		if oldestStem == "" {
 			break
 		}
+		if victim := c.mem[oldestStem]; victim.res != nil {
+			evictDecodedAvatarResource(victim.res)
+		}
 		delete(c.mem, oldestStem)
 		delete(c.lastUsed, oldestStem)
+	}
+}
+
+// Invalidate evicts a single viewer's circular avatar from memory (and standalone disk cache if any).
+func (c *AvatarCache) Invalidate(key string) {
+	if c == nil {
+		return
+	}
+	stem := avatarCacheStem(key)
+	c.mu.Lock()
+	prev := c.mem[stem]
+	delete(c.mem, stem)
+	delete(c.lastUsed, stem)
+	delete(c.failedAt, stem)
+	if c.diskMissed != nil {
+		delete(c.diskMissed, stem)
+	}
+	cacheDir := c.cacheDir
+	standalone := c.store == nil
+	c.mu.Unlock()
+
+	if prev.res != nil {
+		evictDecodedAvatarResource(prev.res)
+	}
+	if standalone && cacheDir != "" {
+		_ = os.Remove(filepath.Join(cacheDir, stem+".png"))
+	}
+}
+
+// Clear evicts all cached circular avatars from memory (and standalone disk cache if any).
+func (c *AvatarCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	old := make([]fyne.Resource, 0, len(c.mem))
+	for _, entry := range c.mem {
+		if entry.res != nil {
+			old = append(old, entry.res)
+		}
+	}
+	clear(c.mem)
+	clear(c.lastUsed)
+	clear(c.failedAt)
+	if c.diskMissed != nil {
+		clear(c.diskMissed)
+	}
+	cacheDir := c.cacheDir
+	standalone := c.store == nil
+	c.mu.Unlock()
+
+	for _, res := range old {
+		evictDecodedAvatarResource(res)
+	}
+	if standalone && cacheDir != "" {
+		if entries, err := os.ReadDir(cacheDir); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				ext := strings.ToLower(filepath.Ext(ent.Name()))
+				if ext == ".png" || ext == ".tmp" {
+					_ = os.Remove(filepath.Join(cacheDir, ent.Name()))
+				}
+			}
+		}
 	}
 }
 
@@ -462,12 +596,16 @@ func (c *AvatarCache) LoadWithBus(bus *UIBus, key, directURL string, resolveURL 
 	}
 	stem := avatarCacheStem(cacheKey)
 
+	if c.store != nil {
+		return c.loadFromStore(bus, stem, cacheKey, cleanDirect, resolveURL, fallbackName, platform, onLoaded)
+	}
+
 	c.mu.Lock()
-	if res, ok := c.mem[stem]; ok && res != nil {
+	if entry, ok := c.mem[stem]; ok && entry.res != nil {
 		c.accessSeq++
 		c.lastUsed[stem] = c.accessSeq
 		c.mu.Unlock()
-		return res
+		return entry.res
 	}
 	cacheDir := c.cacheDir
 	diskMissed := c.diskMissed[stem]
@@ -479,14 +617,14 @@ func (c *AvatarCache) LoadWithBus(bus *UIBus, key, directURL string, resolveURL 
 			if _, _, decErr := image.DecodeConfig(bytes.NewReader(data)); decErr == nil {
 				res := fyne.NewStaticResource("avatar-"+stem+".png", data)
 				c.mu.Lock()
-				if existing, ok := c.mem[stem]; ok && existing != nil {
+				if existing, ok := c.mem[stem]; ok && existing.res != nil {
 					c.accessSeq++
 					c.lastUsed[stem] = c.accessSeq
 					c.mu.Unlock()
-					return existing
+					return existing.res
 				}
 				delete(c.diskMissed, stem)
-				c.storeMemLocked(stem, res)
+				c.storeMemLocked(stem, res, "")
 				c.mu.Unlock()
 				return res
 			}
@@ -502,11 +640,11 @@ func (c *AvatarCache) LoadWithBus(bus *UIBus, key, directURL string, resolveURL 
 	}
 
 	c.mu.Lock()
-	if res, ok := c.mem[stem]; ok && res != nil {
+	if entry, ok := c.mem[stem]; ok && entry.res != nil {
 		c.accessSeq++
 		c.lastUsed[stem] = c.accessSeq
 		c.mu.Unlock()
-		return res
+		return entry.res
 	}
 	if failTime, failed := c.failedAt[stem]; failed && time.Since(failTime) < avatarFailCooldown {
 		c.mu.Unlock()
@@ -530,48 +668,154 @@ func (c *AvatarCache) LoadWithBus(bus *UIBus, key, directURL string, resolveURL 
 	return mono
 }
 
+func circularAvatarResource(stem, etag string, raw []byte) fyne.Resource {
+	if len(raw) == 0 {
+		return nil
+	}
+	srcImg, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	pngBytes := encodeCircularAvatarPNG(srcImg)
+	if len(pngBytes) == 0 {
+		return nil
+	}
+	cleanTag := strings.Trim(etag, `"`)
+	name := "avatar-" + stem + ".png"
+	if cleanTag != "" {
+		name = "avatar-" + stem + "-" + cleanTag + ".png"
+	}
+	return fyne.NewStaticResource(name, pngBytes)
+}
+
+func (c *AvatarCache) loadFromStore(bus *UIBus, stem, cacheKey, cleanDirect string, resolveURL func(context.Context) string, fallbackName, platform string, onLoaded func(fyne.Resource)) fyne.Resource {
+	mono := c.monogramResource(fallbackName, platform)
+	plat, user, ok := parseAvatarPlatformUser(cacheKey, platform)
+	if !ok {
+		return mono
+	}
+	if cleanDirect != "" {
+		c.store.Remember(plat, user, cleanDirect)
+	}
+	if thumbData, etag, hit := c.store.PeekCached(plat, user, "thumb"); hit && len(thumbData) > 0 {
+		c.mu.Lock()
+		if entry, exists := c.mem[stem]; exists && entry.res != nil && entry.etag == etag {
+			c.accessSeq++
+			c.lastUsed[stem] = c.accessSeq
+			c.mu.Unlock()
+			return entry.res
+		}
+		c.mu.Unlock()
+
+		if res := circularAvatarResource(stem, etag, thumbData); res != nil {
+			c.mu.Lock()
+			if entry, exists := c.mem[stem]; exists && entry.res != nil && entry.etag == etag {
+				c.accessSeq++
+				c.lastUsed[stem] = c.accessSeq
+				c.mu.Unlock()
+				return entry.res
+			}
+			delete(c.failedAt, stem)
+			c.storeMemLocked(stem, res, etag)
+			c.mu.Unlock()
+			return res
+		}
+	}
+
+	if cleanDirect == "" && resolveURL == nil && !c.store.Has(plat, user) {
+		return mono
+	}
+
+	c.mu.Lock()
+	if failTime, failed := c.failedAt[stem]; failed && time.Since(failTime) < avatarFailCooldown {
+		c.mu.Unlock()
+		return mono
+	}
+	if waiters, pending := c.inFlight[stem]; pending {
+		if onLoaded != nil {
+			c.inFlight[stem] = append(waiters, avatarFetchWaiter{bus: bus, fn: onLoaded})
+		}
+		c.mu.Unlock()
+		return mono
+	}
+	if onLoaded != nil {
+		c.inFlight[stem] = []avatarFetchWaiter{{bus: bus, fn: onLoaded}}
+	} else {
+		c.inFlight[stem] = nil
+	}
+	c.mu.Unlock()
+
+	go c.fetchFromStore(stem, plat, user, cleanDirect, resolveURL)
+	return mono
+}
+
+func (c *AvatarCache) finishFetch(stem string, res fyne.Resource, etag string) {
+	c.mu.Lock()
+	waiters := c.inFlight[stem]
+	delete(c.inFlight, stem)
+	if res != nil {
+		delete(c.failedAt, stem)
+		c.storeMemLocked(stem, res, etag)
+	} else {
+		c.failedAt[stem] = time.Now()
+	}
+	c.mu.Unlock()
+
+	if res != nil && len(waiters) > 0 {
+		loaded := res
+		grouped := make(map[*UIBus][]func(fyne.Resource))
+		for _, w := range waiters {
+			if w.fn != nil {
+				grouped[w.bus] = append(grouped[w.bus], w.fn)
+			}
+		}
+		for bus, fns := range grouped {
+			list := fns
+			invoke := func() {
+				for _, fn := range list {
+					fn(loaded)
+				}
+			}
+			switch {
+			case bus != nil:
+				bus.Post(invoke)
+			case fyne.CurrentApp() != nil:
+				fyne.Do(invoke)
+			default:
+				invoke()
+			}
+		}
+	}
+}
+
+func (c *AvatarCache) fetchFromStore(stem, plat, user, directURL string, resolveURL func(context.Context) string) {
+	c.sem <- struct{}{}
+	defer func() { <-c.sem }()
+
+	var res fyne.Resource
+	var etag string
+	defer func() {
+		c.finishFetch(stem, res, etag)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	thumbData, _, gotETag, ok := c.store.GetOrFetch(ctx, plat, user, "thumb", directURL, resolveURL)
+	if !ok || len(thumbData) == 0 {
+		return
+	}
+	res = circularAvatarResource(stem, gotETag, thumbData)
+	etag = gotETag
+}
+
 func (c *AvatarCache) fetchAndStore(stem, directURL string, resolveURL func(context.Context) string) {
 	c.sem <- struct{}{}
 	defer func() { <-c.sem }()
 
 	var res fyne.Resource
 	defer func() {
-		c.mu.Lock()
-		waiters := c.inFlight[stem]
-		delete(c.inFlight, stem)
-		if res != nil {
-			delete(c.failedAt, stem)
-			c.storeMemLocked(stem, res)
-		} else {
-			c.failedAt[stem] = time.Now()
-		}
-		c.mu.Unlock()
-
-		if res != nil && len(waiters) > 0 {
-			loaded := res
-			grouped := make(map[*UIBus][]func(fyne.Resource))
-			for _, w := range waiters {
-				if w.fn != nil {
-					grouped[w.bus] = append(grouped[w.bus], w.fn)
-				}
-			}
-			for bus, fns := range grouped {
-				list := fns
-				invoke := func() {
-					for _, fn := range list {
-						fn(loaded)
-					}
-				}
-				switch {
-				case bus != nil:
-					bus.Post(invoke)
-				case fyne.CurrentApp() != nil:
-					fyne.Do(invoke)
-				default:
-					invoke()
-				}
-			}
-		}
+		c.finishFetch(stem, res, "")
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -364,7 +364,7 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 
 		popView := NewLogsViewWithBus(win, v.session, v.bus)
 		popView.SetEmoteCache(v.emoteCache)
-		popView.SetAvatarCache(v.avatarCache)
+		popView.SetAvatarCache(v.effectiveAvatarCache())
 		popView.SetStatusHandler(v.onStatus)
 		popView.SetOnAssignVoice(v.onAssignVoice)
 		popView.SetOnLogStyleChanged(v.onLogStyleChanged)
