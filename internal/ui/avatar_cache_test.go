@@ -364,5 +364,26 @@ func TestAvatarCacheWithStore_ExpirySurvivalETagAndClear(t *testing.T) {
 	uiSlow.mu.Unlock()
 	require.Zero(t, remaining, "Clear must reject in-flight completion")
 
+	// Bare username key canonicalizes to platform:user stem and receives live store updates.
+	bareStem := avatarCacheStem("twitch:alice")
+	_, _, _, ok = store.GetOrFetch(context.Background(), "twitch", "alice", "thumb", srv.URL+"/alice-v1.png", nil)
+	require.True(t, ok)
+	bareRes := cache.Load("Alice", "", nil, "Alice", "twitch", nil)
+	require.NotNil(t, bareRes)
+	cache.mu.Lock()
+	_, foundCanonical := cache.mem[bareStem]
+	cache.mu.Unlock()
+	require.True(t, foundCanonical, "bare key must use canonical platform:user stem")
+
+	// refreshWaiters are drained even when a background refresh settles unchanged/failed.
+	cache.mu.Lock()
+	cache.refreshWaiters[bareStem] = []avatarFetchWaiter{{fn: func(fyne.Resource) {}}}
+	cache.mu.Unlock()
+	cache.handleStoreUpdate(bareStem, nil, "", false)
+	cache.mu.Lock()
+	waiterCount := len(cache.refreshWaiters[bareStem])
+	cache.mu.Unlock()
+	require.Zero(t, waiterCount, "unchanged/failed refresh settlement must clear refreshWaiters")
+
 	cache.Close()
 }

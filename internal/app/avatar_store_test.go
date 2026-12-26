@@ -620,8 +620,14 @@ func TestAvatarStore_HardeningEdgeCases(t *testing.T) {
 	defer iStore.Close()
 	iStore.Remember("tiktok", "evict", invSrv.URL+"/evict.png")
 	<-invStarted
+	_, _, evictStem, _ := normalizeAvatarPlatformUser("tiktok", "evict")
+	iStore.mu.Lock()
+	evictFlight := iStore.inFlight[evictStem]
+	iStore.mu.Unlock()
+	require.NotNil(t, evictFlight)
 	iStore.Invalidate("tiktok", "evict")
 	close(blockInv)
+	<-evictFlight.done
 	waitForAvatarFlights(t, iStore)
 	require.False(t, iStore.Has("tiktok", "evict"), "invalidated flight must not restore evicted avatar")
 
@@ -634,4 +640,122 @@ func TestAvatarStore_HardeningEdgeCases(t *testing.T) {
 	retained := restarted.liveURLs[chainStem].url
 	restarted.mu.Unlock()
 	require.Equal(t, srv.URL+"/v2.png?x-expires=123", retained, "matching historical URL should be retained for stale refresh")
+}
+
+func TestAvatarStore_CodexAndMuseHardening(t *testing.T) {
+	smallV1 := makeTestPNG(t, 64, 64, color.NRGBA{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF})
+	smallV2 := makeTestPNG(t, 64, 64, color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF})
+	oversized := makeTestPNG(t, 1200, 1200, color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF})
+
+	blockA := make(chan struct{})
+	aStarted := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oversized.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(oversized)
+		case "/slow-a.png":
+			select {
+			case aStarted <- struct{}{}:
+			default:
+			}
+			<-blockA
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(smallV1)
+		case "/fast-b.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(smallV2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	store := NewAvatarStore(cacheDir, srv.Client())
+	defer store.Close()
+
+	// 1. Decompression-bomb cap: reject images > 1080x1080 before full decode.
+	_, _, _, ok := store.GetOrFetch(context.Background(), "tiktok", "huge", "full", srv.URL+"/oversized.png", nil)
+	require.False(t, ok, "avatars larger than 1080x1080 must be rejected")
+
+	// 2. Post-invalidation race: Flight A (gen 1) settling after Invalidate + Flight B (gen 2)
+	// must NOT delete Flight B's freshly written disk files.
+	store.Remember("tiktok", "racegen", srv.URL+"/slow-a.png")
+	<-aStarted
+	_, _, raceStem, _ := normalizeAvatarPlatformUser("tiktok", "racegen")
+	store.mu.Lock()
+	flightA := store.inFlight[raceStem]
+	store.mu.Unlock()
+	require.NotNil(t, flightA)
+	store.Invalidate("tiktok", "racegen")
+	gotB, _, _, ok := store.GetOrFetch(context.Background(), "tiktok", "racegen", "full", srv.URL+"/fast-b.png", nil)
+	require.True(t, ok)
+	require.Equal(t, smallV2, gotB)
+	close(blockA)
+	<-flightA.done
+	waitForAvatarFlights(t, store)
+
+	_, err := os.Stat(filepath.Join(cacheDir, "full", raceStem+".png"))
+	require.NoError(t, err, "stale flight A must not delete flight B's disk file")
+	reloaded := NewAvatarStore(cacheDir, srv.Client())
+	defer reloaded.Close()
+	gotDisk, _, ok := reloaded.PeekCached("tiktok", "racegen", "full")
+	require.True(t, ok)
+	require.Equal(t, smallV2, gotDisk)
+
+	// 3. Semaphore starvation before acquire must NOT poison failedAt cooldown.
+	starveStore := NewAvatarStore(t.TempDir(), srv.Client())
+	defer starveStore.Close()
+	for range cap(starveStore.sem) {
+		starveStore.sem <- struct{}{}
+	}
+	expiredCtx, cancelExpired := context.WithCancel(context.Background())
+	cancelExpired()
+	_, _, starveStem, _ := normalizeAvatarPlatformUser("kick", "starved")
+	flight := &avatarInFlight{done: make(chan struct{}), normURL: normalizeAvatarSourceURL(srv.URL + "/fast-b.png")}
+	starveStore.inFlight[starveStem] = flight
+	starveStore.runFlight(expiredCtx, starveStem, flight, srv.URL+"/fast-b.png", nil, false)
+	starveStore.mu.Lock()
+	_, poisoned := starveStore.failedAt[starveStem]
+	starveStore.mu.Unlock()
+	require.False(t, poisoned, "semaphore starvation must not record failure cooldown")
+	for range cap(starveStore.sem) {
+		<-starveStore.sem
+	}
+
+	// 4. GetOrFetch joining an existing flight with a newer fallbackLiveURL chains follow-up refresh.
+	blockJoin := make(chan struct{})
+	joinStarted := make(chan struct{}, 1)
+	joinSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/old.png" {
+			select {
+			case joinStarted <- struct{}{}:
+			default:
+			}
+			<-blockJoin
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(smallV1)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(smallV2)
+	}))
+	defer joinSrv.Close()
+	jStore := NewAvatarStore(t.TempDir(), joinSrv.Client())
+	defer jStore.Close()
+	jStore.Remember("youtube", "joiner", joinSrv.URL+"/old.png")
+	<-joinStarted
+	joined := make(chan struct{})
+	go func() {
+		_, _, _, _ = jStore.GetOrFetch(context.Background(), "youtube", "joiner", "full", joinSrv.URL+"/new.png", nil)
+		close(joined)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(blockJoin)
+	<-joined
+	waitForAvatarFlights(t, jStore)
+	gotJoin, _, ok := jStore.PeekCached("youtube", "joiner", "full")
+	require.True(t, ok)
+	require.Equal(t, smallV2, gotJoin, "joining GetOrFetch with newer URL should chain follow-up fetch")
 }
