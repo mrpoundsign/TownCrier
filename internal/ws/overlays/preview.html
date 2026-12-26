@@ -165,7 +165,6 @@
 <script>
 (function() {
   const params = new URLSearchParams(window.location.search);
-  const token = params.get('token') || '';
   const requestedBg = (params.get('bg') || '').toLowerCase();
 
   const previewStage = document.getElementById('previewStage');
@@ -261,7 +260,6 @@
   const headerTitle = document.querySelector('header h1');
   const q = new URLSearchParams();
   q.set('preview', '1');
-  if (token) q.set('token', token);
 
   let frameSrc = '/overlay?' + q.toString();
   switch (target) {

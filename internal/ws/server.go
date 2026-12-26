@@ -2,9 +2,12 @@ package ws
 
 import (
 	"context"
-	"crypto/hmac"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -150,6 +153,7 @@ type Server struct {
 	bindPort                int
 	port                    int
 	authToken               string
+	cookieKey               [32]byte
 	controlEnabled          bool
 	ttsOverlayEnabled       bool
 	chatOverlayEnabled      bool
@@ -174,10 +178,107 @@ type Server struct {
 
 const overlayAuthCookieName = "tc_overlay_auth"
 
-func overlayAuthCookieValue(expected string) string {
-	mac := hmac.New(sha256.New, []byte(expected))
-	_, _ = mac.Write([]byte("towncrier-overlay-auth-v1"))
-	return hex.EncodeToString(mac.Sum(nil))
+type cookieAuthScope string
+
+const (
+	cookieScopeNone     cookieAuthScope = ""
+	cookieScopeOverlay  cookieAuthScope = "overlay"
+	cookieScopeDesigner cookieAuthScope = "designer"
+)
+
+func cookieScopeAllows(have, required cookieAuthScope) bool {
+	if required == cookieScopeNone {
+		return false
+	}
+	if have == cookieScopeDesigner {
+		return required == cookieScopeOverlay || required == cookieScopeDesigner
+	}
+	return have == cookieScopeOverlay && required == cookieScopeOverlay
+}
+
+type overlayCookiePayload struct {
+	CID   string          `json:"cid"`
+	Scope cookieAuthScope `json:"scope"`
+	IAT   int64           `json:"iat"`
+}
+
+func (s *Server) deriveOverlayCookieKey(expected string) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write(s.cookieKey[:])
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(expected))
+	_, _ = h.Write([]byte(":towncrier-overlay-auth-v2"))
+	var key [32]byte
+	copy(key[:], h.Sum(nil))
+	return key
+}
+
+func (s *Server) sealOverlayCookie(expected string, scope cookieAuthScope) (string, error) {
+	if scope != cookieScopeOverlay && scope != cookieScopeDesigner {
+		return "", errors.New("invalid overlay cookie scope")
+	}
+	var cidBytes [16]byte
+	if _, err := rand.Read(cidBytes[:]); err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(overlayCookiePayload{
+		CID:   hex.EncodeToString(cidBytes[:]),
+		Scope: scope,
+		IAT:   time.Now().Unix(),
+	})
+	if err != nil {
+		return "", err
+	}
+	key := s.deriveOverlayCookieKey(expected)
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := aead.Seal(nonce, nonce, payload, nil)
+	return base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func (s *Server) openOverlayCookie(expected, raw string) (overlayCookiePayload, bool) {
+	if expected == "" || strings.TrimSpace(raw) == "" {
+		return overlayCookiePayload{}, false
+	}
+	sealed, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return overlayCookiePayload{}, false
+	}
+	key := s.deriveOverlayCookieKey(expected)
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return overlayCookiePayload{}, false
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return overlayCookiePayload{}, false
+	}
+	nonceSize := aead.NonceSize()
+	if len(sealed) < nonceSize+aead.Overhead() {
+		return overlayCookiePayload{}, false
+	}
+	plain, err := aead.Open(nil, sealed[:nonceSize], sealed[nonceSize:], nil)
+	if err != nil {
+		return overlayCookiePayload{}, false
+	}
+	var payload overlayCookiePayload
+	if err := json.Unmarshal(plain, &payload); err != nil {
+		return overlayCookiePayload{}, false
+	}
+	if payload.CID == "" || (payload.Scope != cookieScopeOverlay && payload.Scope != cookieScopeDesigner) {
+		return overlayCookiePayload{}, false
+	}
+	return payload, true
 }
 
 type overlaySubscriber struct {
@@ -216,7 +317,7 @@ func (sub *overlaySubscriber) takePendingReloads() map[string]uint64 {
 
 // NewServer creates a new WebSocket & HTTP control server bound to the given Controller.
 func NewServer(ctrl Controller) *Server {
-	return &Server{
+	s := &Server{
 		ctrl:                    ctrl,
 		host:                    config.DefaultWebSocketHost,
 		port:                    config.DefaultWebSocketPort,
@@ -230,6 +331,8 @@ func NewServer(ctrl Controller) *Server {
 		subtitleSubs:            make(map[uint64]chan SubtitleEvent),
 		pluginLastEvents:        make(map[string]map[string]PluginOverlayEvent),
 	}
+	_, _ = rand.Read(s.cookieKey[:])
+	return s
 }
 
 func (s *Server) addOverlaySubscriber(ch chan OverlayStreamEvent, pluginUUID string) (uint64, *overlaySubscriber) {
@@ -660,7 +763,7 @@ func (s *Server) Start(host string, port int, authToken string) error {
 		},
 		Handler: s.handleWebSocket,
 	}
-	mux.Handle("/ws", s.withCORSAndAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/ws", s.withOverlayAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.isControlEnabled() && !s.isTTSOverlayEnabled() {
 			s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
 				Ok:    false,
@@ -680,32 +783,32 @@ func (s *Server) Start(host string, port int, authToken string) error {
 		}
 		h.ServeHTTP(w, r)
 	}))
-	mux.Handle("/api/status", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPStatus))))
-	mux.Handle("/api/speak", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPSpeak))))
-	mux.Handle("/api/mode", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPMode))))
-	mux.Handle("/api/panic", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPPanic))))
-	mux.Handle("/api/queue", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPQueue))))
-	mux.Handle("/api/volume", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPVolume))))
-	mux.Handle("/api/actions", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPListActions))))
-	mux.Handle("/api/bot/run", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPRunBotAction))))
-	mux.Handle("/api/plugins/run", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPRunPluginAction))))
+	mux.Handle("/api/status", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPStatus))))
+	mux.Handle("/api/speak", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPSpeak))))
+	mux.Handle("/api/mode", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPMode))))
+	mux.Handle("/api/panic", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPPanic))))
+	mux.Handle("/api/queue", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPQueue))))
+	mux.Handle("/api/volume", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPVolume))))
+	mux.Handle("/api/actions", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPListActions))))
+	mux.Handle("/api/bot/run", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPRunBotAction))))
+	mux.Handle("/api/plugins/run", s.withControlAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPRunPluginAction))))
 
 	// OBS Browser Source Overlay endpoints
-	mux.Handle("/overlay", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayUnified)))
+	mux.Handle("/overlay", s.withOverlayAuth(http.HandlerFunc(s.handleOverlayUnified)))
 	mux.Handle("/overlay/assets/", http.HandlerFunc(s.handleOverlayAsset))
-	mux.Handle("/overlay/tts", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayTTS)))
-	mux.Handle("/overlay/chat", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayChat)))
-	mux.Handle("/overlay/subtitles", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlaySubtitles)))
-	mux.Handle("/overlay/preview", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayPreview)))
-	mux.Handle("/overlay/designer", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayDesigner)))
-	mux.Handle("/api/overlay/chat", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayChat)))
-	mux.Handle("/api/overlay/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStream)))
-	mux.Handle("/api/overlay/subtitles", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlaySubtitles)))
-	mux.Handle("/api/overlay/subtitles/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlaySubtitlesStream)))
-	mux.Handle("/api/overlay/events", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayEvents)))
-	mux.Handle("/api/overlay/style", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStyle)))
-	mux.Handle("/api/overlay/avatar", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayAvatar)))
-	mux.Handle("/plugins/", s.withCORSAndAuth(http.HandlerFunc(s.handlePluginRoutes)))
+	mux.Handle("/overlay/tts", s.withOverlayAuth(http.HandlerFunc(s.handleOverlayTTS)))
+	mux.Handle("/overlay/chat", s.withOverlayAuth(http.HandlerFunc(s.handleOverlayChat)))
+	mux.Handle("/overlay/subtitles", s.withOverlayAuth(http.HandlerFunc(s.handleOverlaySubtitles)))
+	mux.Handle("/overlay/preview", s.withOverlayAuth(http.HandlerFunc(s.handleOverlayPreview)))
+	mux.Handle("/overlay/designer", s.withDesignerAuth(http.HandlerFunc(s.handleOverlayDesigner)))
+	mux.Handle("/api/overlay/chat", s.withOverlayAuth(http.HandlerFunc(s.handleAPIOverlayChat)))
+	mux.Handle("/api/overlay/stream", s.withOverlayAuth(http.HandlerFunc(s.handleAPIOverlayStream)))
+	mux.Handle("/api/overlay/subtitles", s.withOverlayAuth(http.HandlerFunc(s.handleAPIOverlaySubtitles)))
+	mux.Handle("/api/overlay/subtitles/stream", s.withOverlayAuth(http.HandlerFunc(s.handleAPIOverlaySubtitlesStream)))
+	mux.Handle("/api/overlay/events", s.withOverlayAuth(http.HandlerFunc(s.handleAPIOverlayEvents)))
+	mux.Handle("/api/overlay/style", s.withOverlayReadDesignerWriteAuth(http.HandlerFunc(s.handleAPIOverlayStyle)))
+	mux.Handle("/api/overlay/avatar", s.withOverlayAuth(http.HandlerFunc(s.handleAPIOverlayAvatar)))
+	mux.Handle("/plugins/", s.withOverlayReadDesignerWriteAuth(http.HandlerFunc(s.handlePluginRoutes)))
 
 	// Local pprof diagnostic endpoints (http://127.0.0.1:8765/debug/pprof/)
 	mux.Handle("/debug/pprof/", s.withLoopbackOnly(s.withAuthNoCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -938,27 +1041,26 @@ func (s *Server) checkTokenAuth(r *http.Request) (ok bool, viaQuery bool) {
 	return false, false
 }
 
-func (s *Server) checkCookieAuth(r *http.Request) bool {
+func (s *Server) parseCookieAuth(r *http.Request) (overlayCookiePayload, bool) {
 	s.mu.RLock()
 	expected := s.authToken
 	host := s.host
 	s.mu.RUnlock()
 
 	if expected == "" {
-		return false
+		return overlayCookiePayload{}, false
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) {
-		return false
+		return overlayCookiePayload{}, false
 	}
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-		return false
+		return overlayCookiePayload{}, false
 	}
 	cookie, err := r.Cookie(overlayAuthCookieName)
-	if err != nil || cookie == nil || strings.TrimSpace(cookie.Value) == "" {
-		return false
+	if err != nil || cookie == nil {
+		return overlayCookiePayload{}, false
 	}
-	want := overlayAuthCookieValue(expected)
-	return subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(want)) == 1
+	return s.openOverlayCookie(expected, cookie.Value)
 }
 
 func (s *Server) checkAuth(r *http.Request) bool {
@@ -989,7 +1091,33 @@ func (s *Server) withAuthNoCORS(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) withControlAuth(next http.Handler) http.Handler {
+	return s.withCORSAndScopedAuth(func(*http.Request) cookieAuthScope { return cookieScopeNone }, func(*http.Request) cookieAuthScope { return cookieScopeNone }, next)
+}
+
+func (s *Server) withOverlayAuth(next http.Handler) http.Handler {
+	return s.withCORSAndScopedAuth(func(*http.Request) cookieAuthScope { return cookieScopeOverlay }, func(*http.Request) cookieAuthScope { return cookieScopeOverlay }, next)
+}
+
+func (s *Server) withDesignerAuth(next http.Handler) http.Handler {
+	return s.withCORSAndScopedAuth(func(*http.Request) cookieAuthScope { return cookieScopeDesigner }, func(*http.Request) cookieAuthScope { return cookieScopeDesigner }, next)
+}
+
+func (s *Server) withOverlayReadDesignerWriteAuth(next http.Handler) http.Handler {
+	scopeFn := func(r *http.Request) cookieAuthScope {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			return cookieScopeOverlay
+		}
+		return cookieScopeDesigner
+	}
+	return s.withCORSAndScopedAuth(scopeFn, scopeFn, next)
+}
+
 func (s *Server) withCORSAndAuth(next http.Handler) http.Handler {
+	return s.withControlAuth(next)
+}
+
+func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.Request) cookieAuthScope, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
 		expected := s.authToken
@@ -1015,23 +1143,41 @@ func (s *Server) withCORSAndAuth(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		reqScope := requiredScopeFn(r)
+		mintScope := mintScopeFn(r)
 		ok, viaQuery := s.checkTokenAuth(r)
-		if !ok && !s.checkCookieAuth(r) {
-			s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
-				Ok:    false,
-				Error: "unauthorized: invalid or missing auth token",
-			})
-			return
+		existingCookie, hasCookie := s.parseCookieAuth(r)
+		if !ok {
+			if !hasCookie {
+				s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
+					Ok:    false,
+					Error: "unauthorized: invalid or missing auth token",
+				})
+				return
+			}
+			if !cookieScopeAllows(existingCookie.Scope, reqScope) {
+				s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
+					Ok:    false,
+					Error: "forbidden: insufficient cookie scope",
+				})
+				return
+			}
 		}
-		if expected != "" && viaQuery {
-			http.SetCookie(w, &http.Cookie{
-				Name:     overlayAuthCookieName,
-				Value:    overlayAuthCookieValue(expected),
-				Path:     "/",
-				HttpOnly: true,
-				SameSite: http.SameSiteStrictMode,
-				Secure:   r.TLS != nil,
-			})
+		// Mint a per-client AES-256-GCM encrypted cookie on initial ?token= authentication,
+		// without downgrading an existing higher-scoped (e.g. designer) cookie.
+		if expected != "" && viaQuery && mintScope != cookieScopeNone {
+			if !hasCookie || !cookieScopeAllows(existingCookie.Scope, mintScope) {
+				if val, err := s.sealOverlayCookie(expected, mintScope); err == nil {
+					http.SetCookie(w, &http.Cookie{
+						Name:     overlayAuthCookieName,
+						Value:    val,
+						Path:     "/",
+						HttpOnly: true,
+						SameSite: http.SameSiteStrictMode,
+						Secure:   r.TLS != nil,
+					})
+				}
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -1071,7 +1217,9 @@ func (s *Server) handleWebSocket(conn *websocket.Conn) {
 
 	req := conn.Request()
 	defaultBinary := false
+	readOnly := false
 	if req != nil {
+		readOnly = !s.checkAuth(req)
 		qFmt := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("format")))
 		if qFmt == "protobuf" || qFmt == "proto" || qFmt == "bin" || qFmt == "binary" {
 			defaultBinary = true
@@ -1129,6 +1277,14 @@ func (s *Server) handleWebSocket(conn *websocket.Conn) {
 			_ = client.sendEnvelopeFormatted(&controlv1.ServerEnvelope{
 				Ok:    false,
 				Error: fmt.Sprintf("invalid command payload: %v", parseErr),
+			}, frame.binary)
+			continue
+		}
+
+		if readOnly && cmdEnv.GetGetState() == nil {
+			_ = client.sendEnvelopeFormatted(&controlv1.ServerEnvelope{
+				Ok:    false,
+				Error: "unauthorized: overlay session is read-only",
 			}, frame.binary)
 			continue
 		}

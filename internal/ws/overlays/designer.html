@@ -1388,9 +1388,8 @@
 <script>
 (function() {
   const params = new URLSearchParams(window.location.search);
-  const token = params.get('token') || '';
   const requestedTab = (params.get('tab') || '').toLowerCase();
-  const apiUrl = '/api/overlay/style' + (token ? '?token=' + encodeURIComponent(token) : '');
+  const apiUrl = '/api/overlay/style';
 
   const defaults = {
     bgColor: '#0f172a',
@@ -1588,7 +1587,6 @@
     q.set('preview', '1');
     q.set('embedded', '1');
     if (w.widget_id) q.set('widget', w.widget_id);
-    if (token) q.set('token', token);
     return '/plugins/' + encodeURIComponent(w.plugin_uuid) + '/overlay/' + asset + '?' + q.toString();
   }
 
@@ -1893,7 +1891,7 @@
         btn.disabled = !!f.disabled;
         btn.addEventListener('click', function() {
           btn.disabled = true;
-          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/action' + (token ? ('?token=' + encodeURIComponent(token)) : ''), {
+          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/action', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1953,7 +1951,7 @@
           fd.append('field_key', f.key);
           fd.append('file', file);
           pickBtn.disabled = true;
-          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/media' + (token ? ('?token=' + encodeURIComponent(token)) : ''), {
+          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/media', {
             method: 'POST',
             body: fd
           }).then(function(r) {
@@ -1976,7 +1974,7 @@
         clrBtn.textContent = 'Clear';
         clrBtn.addEventListener('click', function() {
           clrBtn.disabled = true;
-          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/media/' + encodeURIComponent(w.widget_id) + '/' + encodeURIComponent(f.key) + (token ? ('?token=' + encodeURIComponent(token)) : ''), {
+          fetch('/plugins/' + encodeURIComponent(w.plugin_uuid) + '/media/' + encodeURIComponent(w.widget_id) + '/' + encodeURIComponent(f.key), {
             method: 'DELETE'
           }).then(function(r) {
             if (!r.ok) return r.text().then(function(t) { throw new Error(t || ('HTTP ' + r.status)); });

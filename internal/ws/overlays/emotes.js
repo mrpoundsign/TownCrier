@@ -185,7 +185,7 @@
     return avatarPalette[Math.abs(h) % avatarPalette.length];
   }
 
-  function createAvatar(entry, showAvatars, token) {
+  function createAvatar(entry, showAvatars) {
     const wrap = document.createElement('span');
     const plat = String((entry && entry.platform) || 'chat').toLowerCase();
     const name = String((entry && (entry.display_name || entry.user_name)) || 'C').trim() || 'C';
@@ -203,15 +203,19 @@
 
     let imgSrc = '';
     const direct = String(entry.avatar_url || '').trim();
-    if (/^https?:\/\//i.test(direct)) {
-      imgSrc = direct;
-    } else if ((plat === 'twitch' || plat === 'kick') && entry.user_name) {
+    const isSupportedPlat = plat === 'twitch' || plat === 'kick' || plat === 'youtube' || plat === 'tiktok';
+    if (direct.startsWith('/api/overlay/avatar')) {
+      const sep = direct.includes('?') ? '&' : '?';
+      imgSrc = direct + (direct.includes('size=') ? '' : sep + 'size=thumb');
+    } else if (isSupportedPlat && entry.user_name && (direct !== '' || plat === 'twitch' || plat === 'kick')) {
       const q = new URLSearchParams();
       q.set('platform', plat);
       q.set('user', entry.user_name);
+      q.set('size', 'thumb');
       if (entry.channel) q.set('channel', entry.channel);
-      if (token) q.set('token', token);
       imgSrc = '/api/overlay/avatar?' + q.toString();
+    } else if (/^https?:\/\//i.test(direct)) {
+      imgSrc = direct;
     }
 
     if (imgSrc) {

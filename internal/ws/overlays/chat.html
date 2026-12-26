@@ -305,7 +305,6 @@
   const likesParam = (params.get('likes') || '').toLowerCase();
   const likesFeedParam = (params.get('likes_feed') || '').toLowerCase();
   const likesModeParam = (params.get('likes_mode') || '').trim().toLowerCase();
-  const token = params.get('token') || '';
   const maxRows = Math.min(100, Math.max(5, parseInt(params.get('limit') || '25', 10) || 25));
   const fadeParamRaw = params.get('fade');
   const hasFadeOverride = fadeParamRaw !== null && fadeParamRaw.trim() !== '';
@@ -331,7 +330,7 @@
     el: likeTickerEl,
     hideDelayMs: 5000,
     getShowUserAvatars: function() { return showUserAvatars; },
-    getToken: function() { return token; }
+    getToken: function() { return ''; }
   });
   let summaryState = {};
   let fadeSec = hasFadeOverride ? fadeOverrideSec : 0;
@@ -523,7 +522,6 @@
       scrollDirection: scrollDirection,
       groupMessages: groupMessages,
       showUserAvatars: showUserAvatars,
-      token: token,
       scheduleFade: scheduleFadeTimer,
       cancelFade: cancelFadeTimer,
       outcomeIcon: outcomeIcon
@@ -540,7 +538,6 @@
     if (likesFeedParam) q.set('likes_feed', likesFeedParam);
     if (likesModeParam) q.set('likes_mode', likesModeParam);
     q.set('limit', String(maxRows));
-    if (token) q.set('token', token);
     return q.toString();
   }
 

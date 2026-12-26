@@ -670,7 +670,6 @@
 <script>
 (function() {
   const params = new URLSearchParams(window.location.search);
-  const token = params.get('token') || '';
   let chatLikeTickerCtrl = null;
   const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
   const wOverride = parseInt(params.get('w') || '0', 10);
@@ -695,7 +694,7 @@
   const chatSummaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
   const chatScrollParam = (params.get('scroll') || '').trim().toLowerCase();
   const chatGroupParam = (params.get('group') || '').trim().toLowerCase();
-  const qSuffix = token ? ('?token=' + encodeURIComponent(token)) : '';
+  const qSuffix = '';
 
   const defaultLayout = {
     tts:       { x: 24, y: 4,  w: 52, h: 16, z: 1, scale: 100, visible: true },
@@ -783,7 +782,6 @@
     q.set('embedded', '1');
     if (isPreview) q.set('preview', '1');
     if (w.widget_id) q.set('widget', w.widget_id);
-    if (token) q.set('token', token);
     return '/plugins/' + encodeURIComponent(w.plugin_uuid) + '/overlay/' + asset + '?' + q.toString();
   }
 
@@ -997,7 +995,7 @@
     el: chatLikeTickerEl,
     hideDelayMs: 5000,
     getShowUserAvatars: function() { return showUserAvatars; },
-    getToken: function() { return token; }
+    getToken: function() { return ''; }
   });
   let chatSummaryState = {};
   let chatSnapshotReady = false;
@@ -1064,7 +1062,6 @@
     if (chatSummaryPosParam) q.set('summary_pos', chatSummaryPosParam);
     if (chatScrollParam) q.set('scroll', chatScrollParam);
     if (chatGroupParam) q.set('group', chatGroupParam);
-    if (token) q.set('token', token);
     return q.toString();
   }
 
@@ -1178,7 +1175,6 @@
       scrollDirection: chatScrollDirection,
       groupMessages: chatGroupMessages,
       showUserAvatars: showUserAvatars,
-      token: token,
       scheduleFade: scheduleChatFadeTimer,
       cancelFade: cancelChatFadeTimer,
       outcomeIcon: outcomeIcon

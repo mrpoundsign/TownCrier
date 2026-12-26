@@ -296,7 +296,6 @@
 <script>
 (function() {
   const params = new URLSearchParams(window.location.search);
-  const token = params.get('token') || '';
   const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
   const posOverride = (params.get('pos') || params.get('position') || '').toLowerCase();
   const alignOverride = (params.get('align') || '').toLowerCase();
@@ -896,7 +895,7 @@
   }
 
   function loadSnapshot() {
-    const url = '/api/overlay/subtitles' + (token ? '?token=' + encodeURIComponent(token) + '&' : '?') + '_ts=' + Date.now();
+    const url = '/api/overlay/subtitles?_ts=' + Date.now();
     return fetch(url, { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
@@ -998,7 +997,7 @@
       try { subES.close(); } catch (_) {}
       subES = null;
     }
-    const url = '/api/overlay/subtitles/stream' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const url = '/api/overlay/subtitles/stream';
     const es = new EventSource(url);
     subES = es;
     es.onopen = function() {
