@@ -186,7 +186,18 @@ const (
 	cookieScopeNone     cookieAuthScope = ""
 	cookieScopeOverlay  cookieAuthScope = "overlay"
 	cookieScopeDesigner cookieAuthScope = "designer"
+
+	overlayCookieMaxAge       = 30 * 24 * time.Hour
+	designerCookieMaxAge      = 7 * 24 * time.Hour
+	overlayCookieMaxClockSkew = 5 * time.Minute
 )
+
+func cookieMaxAgeForScope(scope cookieAuthScope) time.Duration {
+	if scope == cookieScopeDesigner {
+		return designerCookieMaxAge
+	}
+	return overlayCookieMaxAge
+}
 
 func cookieScopeAllows(have, required cookieAuthScope) bool {
 	if required == cookieScopeNone {
@@ -278,6 +289,17 @@ func (s *Server) openOverlayCookie(cookieKey [32]byte, expected, raw string) (ov
 		return overlayCookiePayload{}, false
 	}
 	if payload.CID == "" || (payload.Scope != cookieScopeOverlay && payload.Scope != cookieScopeDesigner) {
+		return overlayCookiePayload{}, false
+	}
+	if payload.IAT <= 0 {
+		return overlayCookiePayload{}, false
+	}
+	now := time.Now()
+	issuedAt := time.Unix(payload.IAT, 0)
+	if issuedAt.After(now.Add(overlayCookieMaxClockSkew)) {
+		return overlayCookiePayload{}, false
+	}
+	if now.Sub(issuedAt) > cookieMaxAgeForScope(payload.Scope) {
 		return overlayCookiePayload{}, false
 	}
 	return payload, true
@@ -1284,6 +1306,7 @@ func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.R
 						Name:     overlayAuthCookieName,
 						Value:    val,
 						Path:     "/",
+						MaxAge:   int(cookieMaxAgeForScope(mintScope).Seconds()),
 						HttpOnly: true,
 						SameSite: http.SameSiteStrictMode,
 						Secure:   r.TLS != nil,

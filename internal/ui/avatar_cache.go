@@ -266,8 +266,12 @@ func (c *AvatarCache) currentStemGenLocked(stem string) uint64 {
 
 const maxAvatarRefreshWaiters = 32
 
-func (c *AvatarCache) handleStoreUpdate(stem string, thumbData []byte, etag string) {
-	if len(thumbData) == 0 {
+func (c *AvatarCache) handleStoreUpdate(stem string, thumbData []byte, etag string, changed bool) {
+	if !changed || len(thumbData) == 0 {
+		// Flight settled without a new thumbnail (failed or unchanged ETag): drop waiters so closures never leak.
+		c.mu.Lock()
+		delete(c.refreshWaiters, stem)
+		c.mu.Unlock()
 		return
 	}
 	c.mu.Lock()
@@ -281,6 +285,11 @@ func (c *AvatarCache) handleStoreUpdate(stem string, thumbData []byte, etag stri
 	}
 	res := circularAvatarResource(stem, etag, thumbData)
 	if res == nil {
+		c.mu.Lock()
+		if c.currentStemGenLocked(stem) == startGen {
+			delete(c.refreshWaiters, stem)
+		}
+		c.mu.Unlock()
 		return
 	}
 
@@ -436,6 +445,11 @@ func (c *AvatarCache) Invalidate(key string) {
 	}
 	stem := avatarCacheStem(key)
 	c.mu.Lock()
+	if c.store != nil {
+		if plat, user, ok := parseAvatarPlatformUser(key, ""); ok {
+			stem = avatarCacheStem(plat + ":" + user)
+		}
+	}
 	c.nextGen++
 	c.stemGen[stem] = c.nextGen
 	prev := c.mem[stem]
@@ -704,7 +718,7 @@ func (c *AvatarCache) LoadWithBus(bus *UIBus, key, directURL string, resolveURL 
 	stem := avatarCacheStem(cacheKey)
 
 	if c.store != nil {
-		return c.loadFromStore(bus, stem, cacheKey, cleanDirect, resolveURL, fallbackName, platform, onLoaded)
+		return c.loadFromStore(bus, cacheKey, cleanDirect, resolveURL, fallbackName, platform, onLoaded)
 	}
 
 	c.mu.Lock()
@@ -796,12 +810,15 @@ func circularAvatarResource(stem, etag string, raw []byte) fyne.Resource {
 	return fyne.NewStaticResource(name, pngBytes)
 }
 
-func (c *AvatarCache) loadFromStore(bus *UIBus, stem, cacheKey, cleanDirect string, resolveURL func(context.Context) string, fallbackName, platform string, onLoaded func(fyne.Resource)) fyne.Resource {
+func (c *AvatarCache) loadFromStore(bus *UIBus, cacheKey, cleanDirect string, resolveURL func(context.Context) string, fallbackName, platform string, onLoaded func(fyne.Resource)) fyne.Resource {
 	mono := c.monogramResource(fallbackName, platform)
 	plat, user, ok := parseAvatarPlatformUser(cacheKey, platform)
 	if !ok {
 		return mono
 	}
+	// Canonicalize to the exact same stem key AvatarStore hashes (plat + ":" + lower(user))
+	// so handleStoreUpdate and refreshWaiters match even when callers pass a bare username.
+	stem := avatarCacheStem(plat + ":" + user)
 	if cleanDirect != "" {
 		c.mu.Lock()
 		if prev := c.lastDirectURL[stem]; prev != cleanDirect {

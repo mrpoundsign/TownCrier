@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -950,4 +953,31 @@ func TestWildcardCookieAuthAllowsSameOriginLANAndRejectsCrossOrigin(t *testing.T
 	default:
 		t.Fatal("expected requestAuthEpochChan to return closed request-bound epoch")
 	}
+
+	// Minted cookie carries positive MaxAge, and openOverlayCookie rejects expired or future IAT.
+	require.Equal(t, int(designerCookieMaxAge.Seconds()), authCookie.MaxAge)
+	var testKey [32]byte
+	makeCookie := func(scope cookieAuthScope, iat int64) string {
+		payload, mErr := json.Marshal(overlayCookiePayload{CID: "cid-1", Scope: scope, IAT: iat})
+		require.NoError(t, mErr)
+		key := deriveOverlayCookieKey(testKey, "lan-secret")
+		block, cErr := aes.NewCipher(key[:])
+		require.NoError(t, cErr)
+		aead, gErr := cipher.NewGCM(block)
+		require.NoError(t, gErr)
+		nonce := make([]byte, aead.NonceSize())
+		sealed := aead.Seal(nonce, nonce, payload, nil)
+		return base64.RawURLEncoding.EncodeToString(sealed)
+	}
+	srv.mu.Lock()
+	srv.cookieKey = testKey
+	srv.mu.Unlock()
+	_, okValid := srv.openOverlayCookie(testKey, "lan-secret", makeCookie(cookieScopeDesigner, time.Now().Unix()))
+	require.True(t, okValid)
+	_, okExpDesigner := srv.openOverlayCookie(testKey, "lan-secret", makeCookie(cookieScopeDesigner, time.Now().Add(-designerCookieMaxAge-time.Minute).Unix()))
+	require.False(t, okExpDesigner, "expired designer cookie must be rejected")
+	_, okExpOverlay := srv.openOverlayCookie(testKey, "lan-secret", makeCookie(cookieScopeOverlay, time.Now().Add(-overlayCookieMaxAge-time.Minute).Unix()))
+	require.False(t, okExpOverlay, "expired overlay cookie must be rejected")
+	_, okFuture := srv.openOverlayCookie(testKey, "lan-secret", makeCookie(cookieScopeOverlay, time.Now().Add(time.Hour).Unix()))
+	require.False(t, okFuture, "future-dated IAT cookie must be rejected")
 }

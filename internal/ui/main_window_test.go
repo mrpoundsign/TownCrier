@@ -398,8 +398,11 @@ func TestMainWindowPlatformStatusUpdateAndTapRace(t *testing.T) {
 	_ = session.ReloadConfig(c)
 
 	mw.updatePlatformBadge("twitch", "connected", "live")
-	// Call Tapped directly to avoid test.Tap's unlocked WalkVisibleObjectTree racing with concurrent status updates.
-	mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
+	// Serialize Tapped with concurrent PlatformStatusEvent drains on the UI bus
+	// (and avoid test.Tap's unlocked WalkVisibleObjectTree).
+	mw.Bus().RunUI(func() {
+		mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
+	})
 
 	pCfg.Enabled = false
 	pCfg.AccountName = ""
@@ -407,7 +410,9 @@ func TestMainWindowPlatformStatusUpdateAndTapRace(t *testing.T) {
 	_ = session.ReloadConfig(c)
 
 	mw.updatePlatformBadge("twitch", "disconnected", "reset")
-	mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
+	mw.Bus().RunUI(func() {
+		mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
+	})
 }
 
 type blockingClosePlayer struct {

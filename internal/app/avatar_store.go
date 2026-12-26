@@ -28,7 +28,8 @@ import (
 
 const (
 	avatarStoreMaxBytes   = 2 * 1024 * 1024 // 2 MiB
-	avatarStoreMaxDim     = 4096
+	avatarStoreMaxDim     = 1080
+	avatarStoreMaxPixels  = avatarStoreMaxDim * avatarStoreMaxDim
 	avatarThumbSize       = 96
 	avatarFailCooldown    = 5 * time.Minute
 	avatarMaxLiveURLs     = 4096
@@ -89,7 +90,10 @@ type avatarInFlight struct {
 //   - full/<stem>.<ext>  — validated original bytes; ModTime is strictly fetchedAt (refresh TTL).
 //   - thumb/<stem>.png   — <=96x96 PNG thumbnail; ModTime is touched for lastSeen (pruning).
 //   - meta/<stem>.url    — normalized source URL; ModTime may also be touched for lastSeen.
+// Lock order: diskMu is always outer; mu is always inner. diskMu is held only
+// during fast local atomic file renames/removals — never during HTTP or image decoding.
 type AvatarStore struct {
+	diskMu          sync.Mutex
 	mu              sync.Mutex
 	cacheDir        string
 	httpClient      *http.Client
@@ -115,7 +119,7 @@ type AvatarStore struct {
 	failedAt      map[string]failedAvatarAttempt
 	inFlight      map[string]*avatarInFlight
 	nextSubID     uint64
-	updateSubs    map[uint64]func(stem string, thumbData []byte, etag string)
+	updateSubs    map[uint64]func(stem string, thumbData []byte, etag string, changed bool)
 	accessSeq     uint64
 	closed        bool
 }
@@ -219,7 +223,7 @@ func NewAvatarStore(cacheDir string, client *http.Client) *AvatarStore {
 		thumbMem:        make(map[string]cachedAvatarBytes),
 		failedAt:        make(map[string]failedAvatarAttempt),
 		inFlight:        make(map[string]*avatarInFlight),
-		updateSubs:      make(map[uint64]func(stem string, thumbData []byte, etag string)),
+		updateSubs:      make(map[uint64]func(stem string, thumbData []byte, etag string, changed bool)),
 	}
 }
 
@@ -247,9 +251,10 @@ func (s *AvatarStore) SetRetentionPolicy(refreshTTL, maxInactiveAge time.Duratio
 	s.mu.Unlock()
 }
 
-// SubscribeUpdates registers a callback invoked (outside locks) whenever a background or
-// foreground fetch publishes a new thumbnail variant with a changed ETag.
-func (s *AvatarStore) SubscribeUpdates(fn func(stem string, thumbData []byte, etag string)) func() {
+// SubscribeUpdates registers a callback invoked (outside locks) whenever a fetch flight settles.
+// changed is true only when a new thumbnail variant with a different ETag was published;
+// otherwise thumbData is nil, etag is "", and changed is false so listeners can release waiters.
+func (s *AvatarStore) SubscribeUpdates(fn func(stem string, thumbData []byte, etag string, changed bool)) func() {
 	if s == nil || fn == nil {
 		return func() {}
 	}
@@ -261,7 +266,7 @@ func (s *AvatarStore) SubscribeUpdates(fn func(stem string, thumbData []byte, et
 	s.nextSubID++
 	id := s.nextSubID
 	if s.updateSubs == nil {
-		s.updateSubs = make(map[uint64]func(stem string, thumbData []byte, etag string))
+		s.updateSubs = make(map[uint64]func(stem string, thumbData []byte, etag string, changed bool))
 	}
 	s.updateSubs[id] = fn
 	s.mu.Unlock()
@@ -675,7 +680,8 @@ func (s *AvatarStore) runFlight(bgCtx context.Context, stem string, flight *avat
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
 	case <-ctx.Done():
-		s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, normalizeAvatarSourceURL(targetURL), false)
+		// Semaphore starvation / pre-acquire cancellation never contacted upstream — do not poison cooldown.
+		s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, normalizeAvatarSourceURL(targetURL), false, false)
 		return
 	}
 
@@ -686,7 +692,7 @@ func (s *AvatarStore) runFlight(bgCtx context.Context, stem string, flight *avat
 		}
 	}
 	if !isHTTPURL(fetchURL) {
-		s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, "", false)
+		s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, "", false, true)
 		return
 	}
 	normFetch := normalizeAvatarSourceURL(fetchURL)
@@ -694,18 +700,18 @@ func (s *AvatarStore) runFlight(bgCtx context.Context, stem string, flight *avat
 	flight.normURL = normFetch
 	if s.isInCooldownLocked(stem, normFetch, time.Now()) {
 		s.mu.Unlock()
-		s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, normFetch, false)
+		s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, normFetch, false, false)
 		return
 	}
 	if s.currentStemGenLocked(stem) != flight.startGen {
 		s.mu.Unlock()
-		s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, normFetch, false)
+		s.finishFlight(stem, flight, cachedAvatarBytes{}, cachedAvatarBytes{}, normFetch, false, false)
 		return
 	}
 	s.mu.Unlock()
 
 	full, thumb, fetched := s.downloadAndCache(ctx, stem, fetchURL, flight.startGen)
-	s.finishFlight(stem, flight, full, thumb, normFetch, fetched)
+	s.finishFlight(stem, flight, full, thumb, normFetch, fetched, !fetched)
 }
 
 // RememberIfMissing seeds an upstream avatar URL only when the store has no known live URL,
@@ -984,12 +990,14 @@ func (s *AvatarStore) lookupLocalVariant(stem string, wantThumb bool) (cachedAva
 						etag:        computeETag(tb),
 						fetchedAt:   fullEntry.fetchedAt,
 					}
+					s.diskMu.Lock()
 					s.mu.Lock()
 					stillValid := s.currentStemGenLocked(stem) == startGen
 					s.mu.Unlock()
 					if stillValid {
 						_ = writeAtomicFile(filepath.Join(cacheDir, "thumb", stem+".png"), tb)
 					}
+					s.diskMu.Unlock()
 				}
 			}
 		}
@@ -1072,6 +1080,12 @@ func (s *AvatarStore) GetOrFetch(ctx context.Context, platform, user, size, fall
 		return nil, "", "", false
 	}
 	if existing, pending := s.inFlight[stem]; pending {
+		if (normTarget != "" && normTarget != existing.normURL) || (preferResolve && resolveFn != nil) || (resolveFn != nil && !isHTTPURL(existing.normURL) && existing.pendingResolve == nil) {
+			existing.pendingURL = targetURL
+			existing.pendingResolve = resolveFn
+			existing.pendingPreferResolve = preferResolve
+			existing.hasPending = true
+		}
 		s.mu.Unlock()
 		select {
 		case <-existing.done:
@@ -1118,9 +1132,11 @@ func (s *AvatarStore) Invalidate(platform, user string) {
 	if !ok {
 		return
 	}
+	s.diskMu.Lock()
 	s.mu.Lock()
 	s.nextGen++
 	s.stemGen[stem] = s.nextGen
+	delete(s.inFlight, stem)
 	delete(s.fullMem, stem)
 	delete(s.thumbMem, stem)
 	delete(s.liveURLs, stem)
@@ -1133,6 +1149,7 @@ func (s *AvatarStore) Invalidate(platform, user string) {
 	if cacheDir != "" {
 		s.removeStemFiles(cacheDir, stem)
 	}
+	s.diskMu.Unlock()
 }
 
 // Clear removes all cached viewer avatars from memory and disk (including legacy 32-hex flat PNGs),
@@ -1142,9 +1159,12 @@ func (s *AvatarStore) Clear() int {
 	if s == nil {
 		return 0
 	}
+	s.diskMu.Lock()
+	defer s.diskMu.Unlock()
 	s.mu.Lock()
 	s.nextGen++
 	s.clearGen = s.nextGen
+	clear(s.inFlight)
 	clear(s.stemGen)
 	clear(s.fullMem)
 	clear(s.thumbMem)
@@ -1201,6 +1221,8 @@ type diskStemInfo struct {
 }
 
 func (s *AvatarStore) evictStemIfUnchanged(cacheDir string, rec *diskStemInfo, scanStart time.Time) bool {
+	s.diskMu.Lock()
+	defer s.diskMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, busy := s.inFlight[rec.stem]; busy {
@@ -1378,12 +1400,15 @@ func pickAvatarVariant(full, thumb cachedAvatarBytes, wantThumb, ok bool) ([]byt
 	return nil, "", "", false
 }
 
-func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, thumb cachedAvatarBytes, normSourceURL string, ok bool) {
+func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, thumb cachedAvatarBytes, normSourceURL string, ok, recordFailure bool) {
 	flight.full = full
 	flight.thmb = thumb
 	flight.ok = ok
 
-	var subs []func(stem string, thumbData []byte, etag string)
+	var subs []func(stem string, thumbData []byte, etag string, changed bool)
+	var notifyData []byte
+	var notifyETag string
+	notifyChanged := false
 	var pendingURL string
 	var pendingResolve func(context.Context) string
 	var pendingPreferResolve bool
@@ -1399,17 +1424,22 @@ func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, th
 			if cacheDir != "" {
 				s.storeLastTouchedLocked(stem, time.Now())
 			}
-			if len(thumb.data) > 0 && thumb.etag != prevThumbETag && len(s.updateSubs) > 0 {
-				subs = make([]func(stem string, thumbData []byte, etag string), 0, len(s.updateSubs))
-				for _, fn := range s.updateSubs {
-					subs = append(subs, fn)
-				}
+			if len(thumb.data) > 0 && thumb.etag != prevThumbETag {
+				notifyChanged = true
+				notifyData = thumb.data
+				notifyETag = thumb.etag
 			}
-		} else {
+		} else if recordFailure {
 			// Preserve any existing cached avatar on upstream failure; record cooldown per attempted URL.
 			now := time.Now()
 			s.sweepExpiredFailedLocked(now)
 			s.failedAt[stem] = failedAvatarAttempt{at: now, normURL: normSourceURL}
+		}
+		if len(s.updateSubs) > 0 {
+			subs = make([]func(stem string, thumbData []byte, etag string, changed bool), 0, len(s.updateSubs))
+			for _, fn := range s.updateSubs {
+				subs = append(subs, fn)
+			}
 		}
 	} else {
 		flight.ok = false
@@ -1428,11 +1458,8 @@ func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, th
 	s.mu.Unlock()
 	close(flight.done)
 
-	if !genValid && cacheDir != "" && ok {
-		s.removeStemFiles(cacheDir, stem)
-	}
 	for _, fn := range subs {
-		fn(stem, thumb.data, thumb.etag)
+		fn(stem, notifyData, notifyETag, notifyChanged)
 	}
 	if hasPending {
 		s.scheduleAsyncFetch(stem, pendingURL, pendingResolve, pendingPreferResolve)
@@ -1469,7 +1496,7 @@ func (s *AvatarStore) downloadAndCache(ctx context.Context, stem, targetURL stri
 	}
 
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(limited))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > avatarStoreMaxDim || cfg.Height > avatarStoreMaxDim {
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > avatarStoreMaxDim || cfg.Height > avatarStoreMaxDim || int64(cfg.Width)*int64(cfg.Height) > avatarStoreMaxPixels {
 		return cachedAvatarBytes{}, cachedAvatarBytes{}, false
 	}
 	contentType, ext := avatarFormatMeta(format)
@@ -1499,10 +1526,12 @@ func (s *AvatarStore) downloadAndCache(ctx context.Context, stem, targetURL stri
 	}
 
 	if cacheDir != "" {
+		s.diskMu.Lock()
 		s.mu.Lock()
 		stillValid := s.currentStemGenLocked(stem) == startGen
 		s.mu.Unlock()
 		if !stillValid {
+			s.diskMu.Unlock()
 			return cachedAvatarBytes{}, cachedAvatarBytes{}, false
 		}
 		if writeAtomicFile(filepath.Join(cacheDir, "full", stem+ext), full.data) {
@@ -1522,6 +1551,7 @@ func (s *AvatarStore) downloadAndCache(ctx context.Context, stem, targetURL stri
 				_ = writeAtomicFile(filepath.Join(cacheDir, "meta", stem+".url"), []byte(norm))
 			}
 		}
+		s.diskMu.Unlock()
 	}
 	return full, thumb, true
 }
@@ -1657,7 +1687,7 @@ func (s *AvatarStore) readFullFromDisk(stem string) (cachedAvatarBytes, bool) {
 		if err != nil || len(data) == 0 || len(data) > avatarStoreMaxBytes {
 			continue
 		}
-		if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(data)); decErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(data)); decErr != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > avatarStoreMaxDim || cfg.Height > avatarStoreMaxDim || int64(cfg.Width)*int64(cfg.Height) > avatarStoreMaxPixels {
 			continue
 		}
 		return cachedAvatarBytes{
@@ -1683,7 +1713,7 @@ func (s *AvatarStore) readThumbFromDisk(stem string) (cachedAvatarBytes, bool) {
 	if err != nil || len(data) == 0 || len(data) > avatarStoreMaxBytes {
 		return cachedAvatarBytes{}, false
 	}
-	if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(data)); decErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+	if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(data)); decErr != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > avatarStoreMaxDim || cfg.Height > avatarStoreMaxDim || int64(cfg.Width)*int64(cfg.Height) > avatarStoreMaxPixels {
 		return cachedAvatarBytes{}, false
 	}
 	return cachedAvatarBytes{
