@@ -675,26 +675,91 @@ type viewModelText struct {
 	Runs       []textRun `json:"runs"`
 }
 
+type viewModelImageSource struct {
+	URL    string `json:"url"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
+
 type viewModelImage struct {
-	Sources []struct {
-		URL string `json:"url"`
-	} `json:"sources"`
-	Thumbnails []struct {
-		URL string `json:"url"`
-	} `json:"thumbnails"`
+	Sources    []viewModelImageSource `json:"sources"`
+	Thumbnails []viewModelImageSource `json:"thumbnails"`
+}
+
+type viewModelAvatar struct {
+	Sources         []viewModelImageSource `json:"sources"`
+	Thumbnails      []viewModelImageSource `json:"thumbnails"`
+	AvatarViewModel *struct {
+		Image *viewModelImage `json:"image"`
+	} `json:"avatarViewModel"`
+	Avatar *struct {
+		AvatarViewModel *struct {
+			Image *viewModelImage `json:"image"`
+		} `json:"avatarViewModel"`
+	} `json:"avatar"`
+}
+
+func bestViewModelSourceURL(items []viewModelImageSource) string {
+	var bestURL string
+	bestWidth := -1
+	for _, v := range items {
+		u := strings.TrimSpace(v.URL)
+		if u == "" {
+			continue
+		}
+		if bestURL == "" || v.Width >= bestWidth {
+			bestURL = u
+			bestWidth = v.Width
+		}
+	}
+	if strings.HasPrefix(bestURL, "//") {
+		return "https:" + bestURL
+	}
+	return bestURL
+}
+
+func bestViewModelImageURL(img *viewModelImage) string {
+	if img == nil {
+		return ""
+	}
+	if u := bestViewModelSourceURL(img.Sources); u != "" {
+		return u
+	}
+	return bestViewModelSourceURL(img.Thumbnails)
+}
+
+func bestViewModelAvatarURL(av *viewModelAvatar) string {
+	if av == nil {
+		return ""
+	}
+	if av.AvatarViewModel != nil {
+		if u := bestViewModelImageURL(av.AvatarViewModel.Image); u != "" {
+			return u
+		}
+	}
+	if av.Avatar != nil && av.Avatar.AvatarViewModel != nil {
+		if u := bestViewModelImageURL(av.Avatar.AvatarViewModel.Image); u != "" {
+			return u
+		}
+	}
+	if u := bestViewModelSourceURL(av.Sources); u != "" {
+		return u
+	}
+	return bestViewModelSourceURL(av.Thumbnails)
 }
 
 type giftMessageViewModel struct {
-	ID                      string           `json:"id"`
-	TimestampUsec           string           `json:"timestampUsec"`
-	AuthorName              viewModelText    `json:"authorName"`
-	AuthorPhoto             *ytThumbnailList `json:"authorPhoto"`
-	AuthorAvatar            *viewModelImage  `json:"authorAvatar"`
-	AuthorExternalChannelID string           `json:"authorExternalChannelId"`
-	AuthorBadges            []authorBadge    `json:"authorBadges"`
-	Text                    viewModelText    `json:"text"`
-	GiftImage               *viewModelImage  `json:"giftImage"`
-	GiftImageA11yLabel      string           `json:"giftImageA11yLabel"`
+	ID                       string           `json:"id"`
+	TimestampUsec            string           `json:"timestampUsec"`
+	AuthorName               viewModelText    `json:"authorName"`
+	AuthorPhoto              *ytThumbnailList `json:"authorPhoto"`
+	AuthorAvatar             *viewModelAvatar `json:"authorAvatar"`
+	DecoratedAvatarViewModel *viewModelAvatar `json:"decoratedAvatarViewModel"`
+	AuthorExternalChannelID  string           `json:"authorExternalChannelId"`
+	AuthorBadges             []authorBadge    `json:"authorBadges"`
+	Text                     viewModelText    `json:"text"`
+	GiftImage                *viewModelImage  `json:"giftImage"`
+	GiftImageA11yLabel       string           `json:"giftImageA11yLabel"`
 }
 
 // ParseLiveChatResponse parses a raw InnerTube get_live_chat JSON payload into normalized chat events,
@@ -1177,28 +1242,7 @@ func parseGiftMessage(r *giftMessageViewModel) *chat.Event {
 		}
 	}
 
-	var giftURL string
-	if r.GiftImage != nil {
-		for _, v := range slices.Backward(r.GiftImage.Sources) {
-			u := strings.TrimSpace(v.URL)
-			if u != "" {
-				giftURL = u
-				break
-			}
-		}
-		if giftURL == "" {
-			for _, v := range slices.Backward(r.GiftImage.Thumbnails) {
-				u := strings.TrimSpace(v.URL)
-				if u != "" {
-					giftURL = u
-					break
-				}
-			}
-		}
-		if strings.HasPrefix(giftURL, "//") {
-			giftURL = "https:" + giftURL
-		}
-	}
+	giftURL := bestViewModelImageURL(r.GiftImage)
 
 	var spans []chat.EmoteSpan
 	if giftURL != "" {
@@ -1219,24 +1263,11 @@ func parseGiftMessage(r *giftMessageViewModel) *chat.Event {
 	}
 
 	avatarURL := bestThumbnailURL(r.AuthorPhoto)
-	if avatarURL == "" && r.AuthorAvatar != nil {
-		for _, v := range slices.Backward(r.AuthorAvatar.Sources) {
-			if u := strings.TrimSpace(v.URL); u != "" {
-				avatarURL = u
-				break
-			}
-		}
-		if avatarURL == "" {
-			for _, v := range slices.Backward(r.AuthorAvatar.Thumbnails) {
-				if u := strings.TrimSpace(v.URL); u != "" {
-					avatarURL = u
-					break
-				}
-			}
-		}
-		if strings.HasPrefix(avatarURL, "//") {
-			avatarURL = "https:" + avatarURL
-		}
+	if avatarURL == "" {
+		avatarURL = bestViewModelAvatarURL(r.AuthorAvatar)
+	}
+	if avatarURL == "" {
+		avatarURL = bestViewModelAvatarURL(r.DecoratedAvatarViewModel)
 	}
 
 	return &chat.Event{
