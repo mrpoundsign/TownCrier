@@ -547,6 +547,126 @@ func TestParseYouTubeGiftMessageViewModel(t *testing.T) {
 	}
 }
 
+func TestParseLiveChatResponse_GiftMessageAvatarVariants(t *testing.T) {
+	t.Parallel()
+	payload := []byte(`{
+		"continuationContents": {
+			"liveChatContinuation": {
+				"continuations": [],
+				"actions": [
+					{
+						"addChatItemAction": {
+							"item": {
+								"giftMessageViewModel": {
+									"id": "yt-avatar-vm-reversed",
+									"authorName": {"content": "@JakirSk-c1c "},
+									"text": {"content": "sent Vice City heart"},
+									"authorAvatar": {
+										"avatarViewModel": {
+											"image": {
+												"sources": [
+													{"url": "//yt4.ggpht.com/ytc/avatar=s64", "width": 64, "height": 64},
+													{"url": "//yt4.ggpht.com/ytc/avatar=s32", "width": 32, "height": 32}
+												]
+											}
+										}
+									}
+								}
+							}
+						}
+					},
+					{
+						"addChatItemAction": {
+							"item": {
+								"giftMessageViewModel": {
+									"id": "yt-avatar-decorated",
+									"authorName": {"content": "@DecoratedFan"},
+									"text": {"content": "sent Rose"},
+									"decoratedAvatarViewModel": {
+										"avatar": {
+											"avatarViewModel": {
+												"image": {
+													"sources": [
+														{"url": "https://yt4.ggpht.com/ytc/dec=s32", "width": 32, "height": 32},
+														{"url": "https://yt4.ggpht.com/ytc/dec=s64", "width": 64, "height": 64}
+													]
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					},
+					{
+						"addChatItemAction": {
+							"item": {
+								"giftMessageViewModel": {
+									"id": "yt-avatar-flat",
+									"authorName": {"content": "@FlatFan"},
+									"text": {"content": "sent Star"},
+									"authorAvatar": {
+										"sources": [
+											{"url": "//yt4.ggpht.com/ytc/flat=s32"},
+											{"url": "//yt4.ggpht.com/ytc/flat=s64"}
+										]
+									}
+								}
+							}
+						}
+					},
+					{
+						"addChatItemAction": {
+							"item": {
+								"giftMessageViewModel": {
+									"id": "yt-avatar-photo",
+									"authorName": {"content": "@PhotoFan"},
+									"text": {"content": "sent Fire"},
+									"authorPhoto": {
+										"thumbnails": [
+											{"url": "//yt3.ggpht.com/photo=s32"},
+											{"url": "//yt3.ggpht.com/photo=s64"}
+										]
+									},
+									"authorAvatar": {
+										"avatarViewModel": {
+											"image": {
+												"sources": [
+													{"url": "https://yt4.ggpht.com/ytc/ignored=s64", "width": 64, "height": 64}
+												]
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				]
+			}
+		}
+	}`)
+
+	events, _, _, _, err := ParseLiveChatResponse(payload)
+	if err != nil {
+		t.Fatalf("ParseLiveChatResponse: %v", err)
+	}
+	if len(events) != 4 {
+		t.Fatalf("expected 4 gift events, got %d", len(events))
+	}
+
+	want := []string{
+		"https://yt4.ggpht.com/ytc/avatar=s64",
+		"https://yt4.ggpht.com/ytc/dec=s64",
+		"https://yt4.ggpht.com/ytc/flat=s64",
+		"https://yt3.ggpht.com/photo=s64",
+	}
+	for i, w := range want {
+		if events[i].AvatarURL != w {
+			t.Errorf("events[%d].AvatarURL = %q, want %q", i, events[i].AvatarURL, w)
+		}
+	}
+}
+
 func TestExtractTextAndEmotesHighResAndEmojiIDFallback(t *testing.T) {
 	t.Parallel()
 	tr := textRuns{
