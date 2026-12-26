@@ -3,6 +3,7 @@ package twitch
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -518,8 +519,8 @@ func TestParseEventSubChatNotifications(t *testing.T) {
 	if err != nil || delMod == nil || delMod.Action != chat.ModActionDeleteMessage || delMod.TargetMessageID != "msg-uuid-123" {
 		t.Errorf("unexpected message_delete mod event: %+v err=%v", delMod, err)
 	}
-	banMod, err := ParseEventSubModeration("channel.chat.clear_user_messages", json.RawMessage(`{"broadcaster_user_login":"mrpoundsign","target_user_login":"troll"}`), "mrpoundsign")
-	if err != nil || banMod == nil || banMod.Action != chat.ModActionBanUser || banMod.TargetUserID != "troll" {
+	banMod, err := ParseEventSubModeration("channel.chat.clear_user_messages", json.RawMessage(`{"broadcaster_user_login":"mrpoundsign","target_user_id":"12345","target_user_login":"troll"}`), "mrpoundsign")
+	if err != nil || banMod == nil || banMod.Action != chat.ModActionBanUser || banMod.TargetUserID != "12345" || banMod.TargetUserName != "troll" {
 		t.Errorf("unexpected clear_user_messages mod event: %+v err=%v", banMod, err)
 	}
 	clearMod, err := ParseEventSubModeration("channel.chat.clear", json.RawMessage(`{"broadcaster_user_login":"mrpoundsign"}`), "mrpoundsign")
@@ -1286,6 +1287,76 @@ func TestParseEventSubOutgoingRaidAndReplyText(t *testing.T) {
 			t.Errorf("expected channel emote OwnerID='1001', got %q", ev.EmoteSpans[1].OwnerID)
 		}
 	})
+}
+
+func TestEventSubChatAndModerationShareMetadataTimestamp(t *testing.T) {
+	t.Parallel()
+	chatTS := time.Date(2026, 12, 26, 19, 0, 0, 250000000, time.UTC)
+	banTS := chatTS.Add(150 * time.Millisecond)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"data":[{"id":"sub-1","status":"enabled"}]}`))
+	})
+	mux.Handle("/ws", websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"w-1","message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":10}}}`)
+		time.Sleep(20 * time.Millisecond)
+		_ = websocket.Message.Send(conn, fmt.Sprintf(`{"metadata":{"message_id":"n-1","message_type":"notification","message_timestamp":%q,"subscription_type":"channel.chat.message"},"payload":{"subscription":{"id":"sub-1","type":"channel.chat.message"},"event":{"broadcaster_user_login":"mrpoundsign","chatter_user_id":"42","chatter_user_login":"troll","chatter_user_name":"Troll","message_id":"msg-42","message":{"text":"hello","fragments":[{"type":"text","text":"hello"}]},"badges":[]}}}`, chatTS.Format(time.RFC3339Nano)))
+		_ = websocket.Message.Send(conn, fmt.Sprintf(`{"metadata":{"message_id":"n-2","message_type":"notification","message_timestamp":%q,"subscription_type":"channel.chat.clear_user_messages"},"payload":{"subscription":{"id":"sub-2","type":"channel.chat.clear_user_messages"},"event":{"broadcaster_user_login":"mrpoundsign","target_user_id":"42","target_user_login":"troll"}}}`, banTS.Format(time.RFC3339Nano)))
+		time.Sleep(150 * time.Millisecond)
+	}))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	oauthMgr.SetEndpoints(srv.URL+"/device", srv.URL+"/token")
+	_ = oauthMgr.SaveTokens(&TokenResponse{AccessToken: "tok", RefreshToken: "ref", ExpiresIn: 3600})
+	_ = store.Set(SecretTwitchUserID, "9999")
+	_ = store.Set(SecretTwitchUserLogin, "mrpoundsign")
+
+	evCh := make(chan *chat.Event, 4)
+	modCh := make(chan *chat.ModerationEvent, 4)
+	conn := NewConnector(func(ev *chat.Event) { evCh <- ev }, func(ev *chat.ModerationEvent) { modCh <- ev }, nil)
+	conn.SetOAuthManager(oauthMgr)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	conn.SetEventSubEndpoints(wsURL, srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.mu.Lock()
+	conn.running = true
+	conn.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		_, _ = conn.connectAndStreamEventSub(ctx, wsURL, "mrpoundsign")
+	}()
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	var gotEv *chat.Event
+	var gotMod *chat.ModerationEvent
+	select {
+	case gotEv = <-evCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for EventSub chat event")
+	}
+	select {
+	case gotMod = <-modCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for EventSub moderation event")
+	}
+	if !gotEv.Timestamp.Equal(chatTS) {
+		t.Fatalf("expected EventSub chat timestamp %v, got %v", chatTS, gotEv.Timestamp)
+	}
+	if !gotMod.Timestamp.Equal(banTS) {
+		t.Fatalf("expected EventSub moderation timestamp %v, got %v", banTS, gotMod.Timestamp)
+	}
 }
 
 

@@ -334,11 +334,9 @@ func ParseEventSubModeration(subType string, eventRaw json.RawMessage, fallbackC
 		if err := json.Unmarshal(eventRaw, &ce); err != nil {
 			return nil, err
 		}
-		target := strings.ToLower(strings.TrimSpace(ce.TargetUserLogin))
-		if target == "" {
-			target = strings.TrimSpace(ce.TargetUserID)
-		}
-		if target == "" {
+		targetLogin := strings.ToLower(strings.TrimSpace(ce.TargetUserLogin))
+		targetID := strings.TrimSpace(ce.TargetUserID)
+		if targetID == "" && targetLogin == "" {
 			return nil, nil
 		}
 		ch := cleanChannelName(ce.BroadcasterUserLogin)
@@ -346,11 +344,12 @@ func ParseEventSubModeration(subType string, eventRaw json.RawMessage, fallbackC
 			ch = fallbackChannel
 		}
 		return &chat.ModerationEvent{
-			Platform:     "twitch",
-			Channel:      ch,
-			Action:       chat.ModActionBanUser,
-			TargetUserID: target,
-			Timestamp:    time.Now(),
+			Platform:       "twitch",
+			Channel:        ch,
+			Action:         chat.ModActionBanUser,
+			TargetUserID:   targetID,
+			TargetUserName: targetLogin,
+			Timestamp:      time.Now(),
 		}, nil
 
 	case "channel.chat.clear":
@@ -1703,6 +1702,10 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 			if subType == "" {
 				subType = env.Metadata.SubscriptionType
 			}
+			var metaTS time.Time
+			if ts, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(env.Metadata.MessageTimestamp)); parseErr == nil && !ts.IsZero() {
+				metaTS = ts.UTC()
+			}
 			switch subType {
 			case "stream.online":
 				c.setStreamLive(true)
@@ -1723,6 +1726,9 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 			case "channel.chat.message_delete", "channel.chat.clear_user_messages", "channel.chat.clear":
 				modEv, modErr := ParseEventSubModeration(subType, notif.Event, channel)
 				if modErr == nil && modEv != nil && c.onModeration != nil {
+					if !metaTS.IsZero() {
+						modEv.Timestamp = metaTS
+					}
 					c.onModeration(modEv)
 				}
 				continue
@@ -1737,6 +1743,9 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 				continue
 			}
 			if ev != nil {
+				if !metaTS.IsZero() {
+					ev.Timestamp = metaTS
+				}
 				if ev.Kind == chat.EventKindFollow {
 					c.MarkUserFollowing(ev.UserID, ev.UserName)
 				}

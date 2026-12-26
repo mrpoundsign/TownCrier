@@ -186,6 +186,7 @@ type ModerationEvent struct {
 	Action          ModerationAction `json:"action"`
 	TargetMessageID string           `json:"target_message_id,omitempty"`
 	TargetUserID    string           `json:"target_user_id,omitempty"`
+	TargetUserName  string           `json:"target_user_name,omitempty"`
 	Timestamp       time.Time        `json:"timestamp"`
 }
 

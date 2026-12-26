@@ -1604,10 +1604,10 @@ ON CONFLICT(id) DO UPDATE SET
 	spoken_text        = CASE WHEN excluded.spoken_text != '' THEN excluded.spoken_text ELSE event_logs.spoken_text END,
 	voice_id           = CASE WHEN excluded.voice_id != '' THEN excluded.voice_id ELSE event_logs.voice_id END,
 	speed              = CASE WHEN excluded.speed > 0 THEN excluded.speed ELSE event_logs.speed END,
-	passed_filters     = excluded.passed_filters,
-	spoken             = excluded.spoken,
-	outcome            = excluded.outcome,
-	outcome_detail     = excluded.outcome_detail;
+	passed_filters     = CASE WHEN event_logs.outcome = 'dropped_moderation' THEN event_logs.passed_filters ELSE excluded.passed_filters END,
+	spoken             = CASE WHEN event_logs.outcome = 'dropped_moderation' THEN event_logs.spoken ELSE excluded.spoken END,
+	outcome            = CASE WHEN event_logs.outcome = 'dropped_moderation' THEN event_logs.outcome ELSE excluded.outcome END,
+	outcome_detail     = CASE WHEN event_logs.outcome = 'dropped_moderation' THEN event_logs.outcome_detail ELSE excluded.outcome_detail END;
 `
 
 	_, err = s.db.ExecContext(
@@ -1661,8 +1661,13 @@ ON CONFLICT(id) DO UPDATE SET
 
 // UpdateOutcome updates the spoken state, outcome, detail, and effective playback speed for an event.
 func (s *SQLiteBackend) UpdateOutcome(ctx context.Context, id string, update OutcomeUpdate) error {
+	_, err := s.updateOutcomeGuarded(ctx, id, update)
+	return err
+}
+
+func (s *SQLiteBackend) updateOutcomeGuarded(ctx context.Context, id string, update OutcomeUpdate) (guarded bool, err error) {
 	if strings.TrimSpace(id) == "" {
-		return nil
+		return false, nil
 	}
 	updatedAt := update.UpdatedAt
 	if updatedAt.IsZero() {
@@ -1673,26 +1678,180 @@ func (s *SQLiteBackend) UpdateOutcome(ctx context.Context, id string, update Out
 	defer s.mu.Unlock()
 
 	if s.db == nil {
-		return errors.New("sqlite backend is closed")
+		return false, errors.New("sqlite backend is closed")
 	}
 
+	setClause := "spoken = ?, outcome = ?, outcome_detail = ?, updated_at = ?"
+	args := []any{boolToInt(update.Spoken), string(update.Outcome), update.OutcomeDetail, updatedAt.UTC().UnixMilli()}
 	if update.Speed > 0 {
-		const q = `
-UPDATE event_logs
-SET spoken = ?, outcome = ?, outcome_detail = ?, speed = ?, updated_at = ?
-WHERE id = ?;
-`
-		_, err := s.db.ExecContext(ctx, q, boolToInt(update.Spoken), string(update.Outcome), update.OutcomeDetail, update.Speed, updatedAt.UTC().UnixMilli(), id)
-		return err
+		setClause += ", speed = ?"
+		args = append(args, update.Speed)
+	}
+	args = append(args, id, string(OutcomeDroppedModeration))
+	q := `UPDATE event_logs SET ` + setClause + ` WHERE id = ? AND outcome != ?;`
+	res, err := s.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return false, err
+	}
+	if affected, _ := res.RowsAffected(); affected > 0 {
+		return false, nil
+	}
+	var one int
+	if scanErr := s.db.QueryRowContext(ctx, `SELECT 1 FROM event_logs WHERE id = ? AND outcome = ? LIMIT 1;`, id, string(OutcomeDroppedModeration)).Scan(&one); scanErr == nil {
+		return true, nil
+	}
+	return false, nil
+}
+
+// IsModerated reports whether any of the given event IDs is durably stored with outcome dropped_moderation.
+func (s *SQLiteBackend) IsModerated(ctx context.Context, ids ...string) bool {
+	cleaned := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(cleaned)), ",")
+	args := make([]any, 0, 1+len(cleaned))
+	args = append(args, string(OutcomeDroppedModeration))
+	for _, id := range cleaned {
+		args = append(args, id)
+	}
+	var one int
+	q := `SELECT 1 FROM event_logs WHERE outcome = ? AND id IN (` + placeholders + `) LIMIT 1;`
+	return s.db.QueryRowContext(ctx, q, args...).Scan(&one) == nil
+}
+
+func (s *SQLiteBackend) markModerated(ctx context.Context, sessionID int64, since, until time.Time, platform, detail, extraWhere string, extraArgs []any, updatedAt time.Time) (int64, error) {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		return 0, nil
+	}
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
 	}
 
-	const q = `
+	// Split session_id > 0 with a pre-stream since floor into two index-friendly statements
+	// so SQLite can seek idx_event_logs_session_id instead of falling back to an OR scan.
+	type scopeClause struct {
+		sql  string
+		args []any
+	}
+	var scopes []scopeClause
+	switch {
+	case sessionID > 0 && !since.IsZero():
+		scopes = []scopeClause{
+			{sql: ` AND session_id = ?`, args: []any{sessionID}},
+			{sql: ` AND session_id = 0 AND created_at >= ?`, args: []any{since.UTC().UnixMilli()}},
+		}
+	case sessionID > 0:
+		scopes = []scopeClause{{sql: ` AND session_id = ?`, args: []any{sessionID}}}
+	case !since.IsZero():
+		scopes = []scopeClause{{sql: ` AND session_id = 0 AND created_at >= ?`, args: []any{since.UTC().UnixMilli()}}}
+	default:
+		return 0, nil
+	}
+
+	baseArgs := make([]any, 0, 6+len(extraArgs))
+	baseArgs = append(baseArgs,
+		string(OutcomeDroppedModeration),
+		detail,
+		updatedAt.UTC().UnixMilli(),
+		plat,
+		string(OutcomeDroppedModeration),
+		string(OutcomeModerationEvent),
+	)
+	baseArgs = append(baseArgs, extraArgs...)
+	baseQ := `
 UPDATE event_logs
-SET spoken = ?, outcome = ?, outcome_detail = ?, updated_at = ?
-WHERE id = ?;
-`
-	_, err := s.db.ExecContext(ctx, q, boolToInt(update.Spoken), string(update.Outcome), update.OutcomeDetail, updatedAt.UTC().UnixMilli(), id)
-	return err
+SET spoken = 0, outcome = ?, outcome_detail = ?, updated_at = ?
+WHERE LOWER(TRIM(platform)) = ?
+  AND LOWER(TRIM(kind)) = 'message'
+  AND outcome NOT IN (?, ?)` + extraWhere
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, errors.New("sqlite backend is closed")
+	}
+	execCtx := func(query string, args ...any) (sql.Result, error) {
+		return s.db.ExecContext(ctx, query, args...)
+	}
+	var tx *sql.Tx
+	if len(scopes) > 1 {
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		execCtx = func(query string, args ...any) (sql.Result, error) {
+			return tx.ExecContext(ctx, query, args...)
+		}
+	}
+	var total int64
+	for _, sc := range scopes {
+		q := baseQ + sc.sql
+		args := append(append([]any(nil), baseArgs...), sc.args...)
+		if !until.IsZero() {
+			q += ` AND created_at <= ?`
+			args = append(args, until.UTC().UnixMilli())
+		}
+		res, err := execCtx(q, args...)
+		if err != nil {
+			return 0, err
+		}
+		affected, _ := res.RowsAffected()
+		total += affected
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
+}
+
+// MarkUserModerated marks chat messages from the given user on platform (scoped to sessionID/since and optional until)
+// as dropped_moderation atomically and returns the affected row count.
+// Refuses unscoped updates when both sessionID <= 0 and since is zero.
+func (s *SQLiteBackend) MarkUserModerated(ctx context.Context, sessionID int64, since, until time.Time, platform, userID, userName, detail string, updatedAt time.Time) (int64, error) {
+	cleanID := strings.TrimSpace(userID)
+	cleanName := strings.ToLower(strings.TrimLeft(strings.TrimSpace(userName), "@"))
+	if cleanID == "" && cleanName == "" {
+		return 0, nil
+	}
+	var (
+		extraWhere string
+		extraArgs  []any
+	)
+	switch {
+	case cleanID != "" && cleanName != "":
+		extraWhere = ` AND ((TRIM(user_id) != '' AND TRIM(user_id) = ?) OR (TRIM(user_id) = '' AND LOWER(LTRIM(TRIM(user_name), '@')) = ?))`
+		extraArgs = []any{cleanID, cleanName}
+	case cleanID != "":
+		extraWhere = ` AND TRIM(user_id) = ?`
+		extraArgs = []any{cleanID}
+	default:
+		extraWhere = ` AND LOWER(LTRIM(TRIM(user_name), '@')) = ?`
+		extraArgs = []any{cleanName}
+	}
+	return s.markModerated(ctx, sessionID, since, until, platform, detail, extraWhere, extraArgs, updatedAt)
+}
+
+// MarkPlatformModerated marks all chat messages on platform (scoped to sessionID/since and optional until)
+// as dropped_moderation atomically and returns the affected row count.
+// Refuses unscoped updates when both sessionID <= 0 and since is zero.
+func (s *SQLiteBackend) MarkPlatformModerated(ctx context.Context, sessionID int64, since, until time.Time, platform, detail string, updatedAt time.Time) (int64, error) {
+	return s.markModerated(ctx, sessionID, since, until, platform, detail, "", nil, updatedAt)
 }
 
 // UpdateContent updates raw_text, translated_text, source_lang, outcome_detail, and updated_at in place.
@@ -1989,7 +2148,13 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 		}
 	}
 
-	// 9. Hide Bots filter (excludes dropped_bot outcome, bot role tag, and configured known/custom/ignored bots)
+	// 9. Exclude held, moderated, and moderation action rows (used by OBS Chat Overlay)
+	if filter.ExcludeModerated {
+		whereClauses = append(whereClauses, "(outcome NOT IN (?, ?, ?) AND LOWER(TRIM(kind)) != 'moderation')")
+		args = append(args, string(OutcomeHeldForReview), string(OutcomeDroppedModeration), string(OutcomeModerationEvent))
+	}
+
+	// 10. Hide Bots filter (excludes dropped_bot outcome, bot role tag, and configured known/custom/ignored bots)
 	if filter.HideBots && filter.Outcome != OutcomeDroppedBot {
 		whereClauses = append(whereClauses, "(outcome != ? AND LOWER(roles_json) NOT LIKE ?)")
 		args = append(args, string(OutcomeDroppedBot), `%"bot"%`)

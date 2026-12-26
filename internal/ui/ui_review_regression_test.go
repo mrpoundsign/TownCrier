@@ -561,8 +561,9 @@ func TestLogsViewRecycleHeightInvalidationRetentionAndRefreshQuery(t *testing.T)
 	p2.UserQuery = "bob"
 	p3 := p1
 	p3.TextQuery = "world"
-	require.NotEqual(t, liveLogCardSignature(p1, true), liveLogCardSignature(p2, true))
-	require.NotEqual(t, liveLogCardSignature(p1, true), liveLogCardSignature(p3, true))
+	require.NotEqual(t, liveLogCardSignature(p1, true, false), liveLogCardSignature(p2, true, false))
+	require.NotEqual(t, liveLogCardSignature(p1, true, false), liveLogCardSignature(p3, true, false))
+	require.NotEqual(t, liveLogCardSignature(p1, true, false), liveLogCardSignature(p1, true, true))
 }
 
 // TestVirtualListRecycleScrollAndTabDeckActiveReplace verifies VirtualList recovers from

@@ -133,6 +133,8 @@ type Session struct {
 	streamMu                 sync.Mutex
 	livePlatforms            map[string]string
 	activeSessionID          int64
+	lastEndedSessionID       int64
+	lastSessionEndedAt       time.Time
 	liveRunID                int64
 	botTransitionMu          sync.Mutex
 	lastBotStreamTouchUnix   atomic.Int64
@@ -153,11 +155,18 @@ type Session struct {
 	configUpdateMu  sync.Mutex
 	avatarStore     *AvatarStore
 
-	heldMu        sync.Mutex
-	heldMessages  []twitch.AutoModHoldEvent
-	heldResolving map[string]struct{}
-	heldListeners map[uint64]func()
-	heldSubSeq    atomic.Uint64
+	heldMu          sync.Mutex
+	heldMessages    []twitch.AutoModHoldEvent
+	heldResolving   map[string]struct{}
+	heldListeners   map[uint64]func()
+	heldSubSeq      atomic.Uint64
+	deletedMsgIDs          map[string]struct{}
+	deletedMsgRing         []string
+	deletedMsgPos          int
+	bannedUserCutoffs      map[string]userModerationCutoff
+	bannedUserRing         []string
+	bannedUserPos          int
+	clearedPlatformCutoffs map[string]time.Time
 
 	ephemeralOverlayMu   sync.Mutex
 	ephemeralOverlaySubs map[uint64]func(*eventlog.Entry, bool)
@@ -2166,6 +2175,7 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 					}
 					if sid > 0 {
 						s.activeSessionID = sid
+						s.lastEndedSessionID = 0
 						activeSID = sid
 						activeStartedAt = startedAt
 						startedNew = isNew
@@ -2699,6 +2709,9 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 					sid, startedAt, startedNew = s.resumeOrStartEventLogSessionLocked(elog, now, platform, channel)
 				}
 				s.activeSessionID = sid
+				if sid > 0 {
+					s.lastEndedSessionID = 0
+				}
 				sessionStartedAt = startedAt
 
 				for otherPlat, otherChan := range s.livePlatforms {
@@ -2732,6 +2745,8 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 			if s.activeSessionID > 0 {
 				sid := s.activeSessionID
 				s.activeSessionID = 0
+				s.lastEndedSessionID = sid
+				s.lastSessionEndedAt = time.Now().UTC()
 				endedSessionID = sid
 				if elog != nil {
 					_ = elog.EndSession(context.Background(), sid, time.Now().UTC())
@@ -2821,6 +2836,10 @@ func (s *Session) endActiveStreamSession() {
 	s.streamMu.Lock()
 	sid := s.activeSessionID
 	wasLive := len(s.livePlatforms) > 0 || sid > 0
+	if sid > 0 {
+		s.lastEndedSessionID = sid
+		s.lastSessionEndedAt = time.Now().UTC()
+	}
 	s.activeSessionID = 0
 	s.liveRunID = 0
 	clear(s.livePlatforms)
@@ -3455,6 +3474,29 @@ func (s *Session) recordEventLog(entry *eventlog.Entry) {
 	_ = elog.Append(context.Background(), entry)
 }
 
+// recordEventLogChecked checks moderation state before appending (preventing any live overlay flash)
+// and re-checks immediately after Append so a concurrent moderation cannot leave a row visible.
+func (s *Session) recordEventLogChecked(event *chat.Event, entry *eventlog.Entry) bool {
+	if s.isEventModerated(event) {
+		if entry != nil {
+			entry.PassedFilters = false
+			entry.Spoken = false
+			entry.Outcome = eventlog.OutcomeDroppedModeration
+			entry.OutcomeDetail = "Moderated while processing"
+		}
+		log.Printf("[Moderation] Dropping %s:%q before log append because it was moderated during processing", event.Platform, event.ID)
+		s.recordEventLog(entry)
+		return false
+	}
+	s.recordEventLog(entry)
+	if s.isEventModerated(event) {
+		log.Printf("[Moderation] Dropping %s:%q after log append because it was moderated concurrently", event.Platform, event.ID)
+		_ = s.persistAndBroadcastDeleteMessage(context.Background(), event.Platform, event.ID, "Moderated while processing")
+		return false
+	}
+	return true
+}
+
 // RefreshTwitchOAuth notifies the Twitch connector to start or stop EventSub based on OAuth token status.
 func (s *Session) RefreshTwitchOAuth() {
 	if s.twitchConnector != nil {
@@ -3856,11 +3898,12 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	}
 
 	cfg := s.ConfigSnapshot()
-	if event.ID == "" {
-		event.ID = fmt.Sprintf("ev-%d-%d", time.Now().UTC().UnixNano(), s.eventSeq.Add(1))
+	now := time.Now().UTC()
+	if event.Timestamp.IsZero() || event.Timestamp.After(now) {
+		event.Timestamp = now
 	}
-	if event.Timestamp.IsZero() {
-		event.Timestamp = time.Now().UTC()
+	if event.ID == "" {
+		event.ID = fmt.Sprintf("ev-%d-%d", now.UnixNano(), s.eventSeq.Add(1))
 	}
 	if event.Kind == "" {
 		event.Kind = chat.EventKindMessage
@@ -3874,6 +3917,12 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		if _, login, _ := s.twitchOAuth.StoredUser(); login != "" {
 			event.Channel = login
 		}
+	}
+	if s.isEventModerated(event) {
+		log.Printf("[Moderation] Dropping late event %s:%q because it was already moderated", event.Platform, event.ID)
+		rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
+		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedModeration, "Moderated before processing"))
+		return nil
 	}
 	s.syncAndEnrichFollowerRole(event)
 	if !s.disableAutoNetworkProbes && strings.TrimSpace(event.AvatarURL) == "" && strings.EqualFold(event.Platform, "kick") && s.kickConnector != nil {
@@ -3934,7 +3983,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	}
 	if consumedByBot {
 		log.Printf("[Session] Event consumed by bot command or trigger: user=%q text=%q", event.UserName, event.Text)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBotCommand, "Handled and consumed by bot command or trigger"))
+		_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBotCommand, "Handled and consumed by bot command or trigger"))
 		return nil
 	}
 
@@ -3943,14 +3992,14 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	// 1. Bot Matcher (known bots, platform bot signals, secondary bot account, viewer blocklist/allowlist)
 	if ignoredOrBot {
 		log.Printf("[Session] Event dropped by bot matcher: user=%q", event.UserName)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored by bot matcher or viewer blocklist"))
+		_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored by bot matcher or viewer blocklist"))
 		return nil
 	}
 
 	// 1b. Broadcaster / Streamer Self-Chat Filter (TTS only; commands/plugins still run above)
 	if bots.ShouldIgnoreBroadcaster(event, cfg) {
 		log.Printf("[Session] Broadcaster self-chat dropped for TTS: user=%q", event.UserName)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored broadcaster self-chat"))
+		_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored broadcaster self-chat"))
 		return nil
 	}
 
@@ -3960,7 +4009,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			if notif, hasNotif := pCfg.Notifications[string(event.Kind)]; hasNotif {
 				if !notif.Enabled {
 					log.Printf("[Session] Notification event dropped (disabled): kind=%s user=%q", event.Kind, event.UserName)
-					s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedDisabled, fmt.Sprintf("Notification kind %q disabled", event.Kind)))
+					_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedDisabled, fmt.Sprintf("Notification kind %q disabled", event.Kind)))
 					return nil
 				}
 				if event.Kind == chat.EventKindRedemption {
@@ -3968,7 +4017,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 						if !strings.EqualFold(strings.TrimSpace(event.RewardID), targetReward) &&
 							!strings.EqualFold(strings.TrimSpace(event.RewardTitle), targetReward) {
 							log.Printf("[Session] Redemption filtered by CustomRewardID (%q != %q / %q): user=%q", targetReward, event.RewardID, event.RewardTitle, event.UserName)
-							s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedDisabled, fmt.Sprintf("Reward %q does not match designated reward filter %q", event.RewardTitle, targetReward)))
+							_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedDisabled, fmt.Sprintf("Reward %q does not match designated reward filter %q", event.RewardTitle, targetReward)))
 							return nil
 						}
 					}
@@ -3980,7 +4029,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 					}
 					if val < notif.Threshold {
 						log.Printf("[Session] Notification event below threshold (%.2f < %.2f): kind=%s user=%q", val, notif.Threshold, event.Kind, event.UserName)
-						s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedThreshold, fmt.Sprintf("Below threshold (%.2f < %.2f)", val, notif.Threshold)))
+						_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedThreshold, fmt.Sprintf("Below threshold (%.2f < %.2f)", val, notif.Threshold)))
 						return nil
 					}
 				}
@@ -3997,7 +4046,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			shouldSpeak, strippedText := chat.EvaluateReadRules(event, pCfg.ReadRules)
 			if !shouldSpeak {
 				log.Printf("[Session] Event dropped by ReadRules: user=%q roles=%v rules=%+v", event.UserName, event.Roles, pCfg.ReadRules)
-				s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedReadRules, "Rejected by platform read rules"))
+				_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedReadRules, "Rejected by platform read rules"))
 				return nil
 			}
 			if strippedText != "" {
@@ -4026,8 +4075,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		}
 		if chat.ShouldIgnoreMentionOrReply(event, mentionMode, allowBroadcaster, broadcaster) {
 			log.Printf("[Session] Event dropped by @mention/reply filter: user=%q mode=%s isReply=%v replyTo=%q mentions=%v", event.UserName, mentionMode, event.IsReply, event.ReplyToUser, event.Mentions)
-			s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedReadRules, "Ignored @mention or reply"))
-			if playAlertOnIgnored {
+			if s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedReadRules, "Ignored @mention or reply")) && playAlertOnIgnored {
 				_ = s.PlayCooldownAlertSound()
 			}
 			return nil
@@ -4106,13 +4154,13 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		event.EmoteSpans = nil // already applied to event.Text
 		if event.Text == "" && event.Kind == chat.EventKindMessage {
 			log.Printf("[Session] Chat message sanitized to empty text: user=%q", event.UserName)
-			s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Sanitized to empty text (emotes or blocked words)"))
+			_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Sanitized to empty text (emotes or blocked words)"))
 			return nil
 		}
 		if event.Kind == chat.EventKindMessage && !event.IsPaidOrEvent() && copypastaWindowSec > 0 && s.copypasta != nil {
 			if s.copypasta.IsDuplicate(event.Platform, event.Text, time.Duration(copypastaWindowSec)*time.Second, event.Timestamp) {
 				log.Printf("[Session] Duplicate copypasta suppressed: user=%q text=%q", event.UserName, event.Text)
-				s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Duplicate copypasta suppressed"))
+				_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Duplicate copypasta suppressed"))
 				return nil
 			}
 		}
@@ -4122,7 +4170,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	resolved := s.router.ResolveWithOptions(event, cfg, false)
 	if resolved.Text == "" {
 		log.Printf("[Session] Event resolved to empty text: user=%q", event.UserName)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Resolved template text is empty"))
+		_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Resolved template text is empty"))
 		return nil
 	}
 
@@ -4135,7 +4183,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	})
 	if sanitizedText == "" {
 		log.Printf("[Session] Event sanitized to empty text: user=%q original=%q", event.UserName, resolved.Text)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Formatted speech text sanitized to empty"))
+		_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Formatted speech text sanitized to empty"))
 		return nil
 	}
 
@@ -4152,7 +4200,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		)
 		if consume {
 			log.Printf("[Session] Event consumed by BeforeTTS middleware: user=%q", event.UserName)
-			s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, finalText, finalVoice, finalSpeed, false, eventlog.OutcomeDroppedBotCommand, "Consumed by BeforeTTS plugin middleware"))
+			_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, finalText, finalVoice, finalSpeed, false, eventlog.OutcomeDroppedBotCommand, "Consumed by BeforeTTS plugin middleware"))
 			return nil
 		}
 		sanitizedText = finalText
@@ -4163,7 +4211,9 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	// 6. Check if TTS is disabled or paused by TTS Output Mode / Auto-AFK
 	if !cfg.TTS.Enabled {
 		log.Printf("[Session] Event passed filters but TTS is disabled: user=%q", event.UserName)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeTTSDisabled, "TTS disabled in settings"))
+		if !s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeTTSDisabled, "TTS disabled in settings")) {
+			return nil
+		}
 		s.emitEventDispatched(event, rawText, rawEmotes, resolved.VoiceID)
 		return nil
 	}
@@ -4176,7 +4226,9 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			reason = "TTS paused while user is active at computer (Auto-AFK mode)"
 		}
 		log.Printf("[Session] Event passed filters but TTS output is inactive (%s): user=%q", mode, event.UserName)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeTTSDisabled, reason))
+		if !s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeTTSDisabled, reason)) {
+			return nil
+		}
 		_ = s.PlayAlertSound(false)
 		s.emitEventDispatched(event, rawText, rawEmotes, resolved.VoiceID)
 		return nil
@@ -4189,7 +4241,9 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	}
 
 	// 8. Record initial PassedFilters=true / Queued log entry before enqueueing so fast queue callbacks find the row
-	s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeQueued, ""))
+	if !s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeQueued, "")) {
+		return nil
+	}
 
 	var spatialPos *audio.SpatialPosition
 	if cfg.Audio.SpatialAudio.Enabled && !s.IsPanicked() && s.router != nil {
@@ -4219,6 +4273,11 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	if err := s.queue.Enqueue(item); err != nil {
 		return err
 	}
+	if s.isEventModerated(event) {
+		s.queue.CancelMessage(event.ID)
+		_ = s.persistAndBroadcastDeleteMessage(context.Background(), event.Platform, event.ID, "Moderated while processing")
+		return nil
+	}
 	if !s.IsPanicked() && s.router != nil {
 		s.router.RecordSpoken(event, cfg)
 		s.router.RecordChatterVoice(event, resolved.VoiceID)
@@ -4230,16 +4289,22 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 
 // DispatchModeration processes Twitch, YouTube, or Kick moderation sync events (D29).
 func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
-	if modEvent == nil || s.queue == nil {
+	if modEvent == nil {
 		return
 	}
-	if s.sbServer != nil && s.sbServer.IsActive() {
-		modCopy := *modEvent
-		s.sbServer.BroadcastModerationEvent(&modCopy)
-	}
-	if s.pluginMgr != nil {
-		modCopy := *modEvent
-		s.pluginMgr.DispatchModerationEvent(&modCopy)
+	if (s.sbServer != nil && s.sbServer.IsActive()) || s.pluginMgr != nil {
+		extMod := *modEvent
+		if strings.EqualFold(extMod.Platform, "twitch") && extMod.TargetUserName != "" {
+			extMod.TargetUserID = extMod.TargetUserName
+		} else if extMod.TargetUserID == "" {
+			extMod.TargetUserID = extMod.TargetUserName
+		}
+		if s.sbServer != nil && s.sbServer.IsActive() {
+			s.sbServer.BroadcastModerationEvent(&extMod)
+		}
+		if s.pluginMgr != nil {
+			s.pluginMgr.DispatchModerationEvent(&extMod)
+		}
 	}
 
 	cfg := s.ConfigSnapshot()
@@ -4254,12 +4319,16 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 		ts = time.Now().UTC()
 	}
 
+	auditUser := strings.TrimSpace(modEvent.TargetUserName)
+	if auditUser == "" {
+		auditUser = strings.TrimSpace(modEvent.TargetUserID)
+	}
 	detail := string(modEvent.Action)
 	if modEvent.TargetMessageID != "" {
 		detail += " (msg=" + modEvent.TargetMessageID + ")"
 	}
-	if modEvent.TargetUserID != "" {
-		detail += " (user=" + modEvent.TargetUserID + ")"
+	if auditUser != "" {
+		detail += " (user=" + auditUser + ")"
 	}
 
 	s.recordEventLog(&eventlog.Entry{
@@ -4271,8 +4340,8 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 		Kind:          "moderation",
 		IsPaidOrEvent: false,
 		UserID:        modEvent.TargetUserID,
-		UserName:      modEvent.TargetUserID,
-		DisplayName:   modEvent.TargetUserID,
+		UserName:      auditUser,
+		DisplayName:   auditUser,
 		RawText:       fmt.Sprintf("Moderation action: %s", modEvent.Action),
 		PassedFilters: false,
 		Spoken:        false,
@@ -4286,11 +4355,24 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 
 	switch modEvent.Action {
 	case chat.ModActionDeleteMessage:
-		s.queue.CancelMessage(modEvent.TargetMessageID)
+		if targetMsgID := strings.TrimSpace(modEvent.TargetMessageID); targetMsgID != "" {
+			if err := s.persistAndBroadcastDeleteMessage(context.Background(), modEvent.Platform, targetMsgID, "Deleted by moderator"); err != nil {
+				log.Printf("[Moderation] Delete persistence returned error (platform=%s, msg=%s): %v", modEvent.Platform, targetMsgID, err)
+			}
+		}
 	case chat.ModActionBanUser:
-		s.queue.CancelUser(modEvent.Platform, modEvent.TargetUserID)
+		if err := s.persistAndBroadcastUserModeration(context.Background(), 0, true, ts, modEvent.Platform, modEvent.TargetUserID, modEvent.TargetUserName, "User timed out / banned"); err != nil {
+			log.Printf("[Moderation] Ban persistence returned error (platform=%s, user_id=%s, user=%s): %v", modEvent.Platform, modEvent.TargetUserID, modEvent.TargetUserName, err)
+		}
 	case chat.ModActionClearChat:
-		s.queue.CancelAllForPlatform(modEvent.Platform)
+		plat := strings.TrimSpace(modEvent.Platform)
+		if plat == "" {
+			log.Printf("[Moderation] Ignoring clear_chat with empty platform")
+			break
+		}
+		if err := s.persistAndBroadcastClearChat(context.Background(), ts, plat, "Chat cleared by moderator"); err != nil {
+			log.Printf("[Moderation] ClearChat persistence returned error (platform=%s): %v", plat, err)
+		}
 	}
 }
 
