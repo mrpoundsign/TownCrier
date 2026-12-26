@@ -1539,19 +1539,142 @@ func (s *SQLiteBackend) UpdateOutcome(ctx context.Context, id string, update Out
 		const q = `
 UPDATE event_logs
 SET spoken = ?, outcome = ?, outcome_detail = ?, speed = ?, updated_at = ?
-WHERE id = ?;
+WHERE id = ?
+  AND (outcome != ? OR ? = ?);
 `
-		_, err := s.db.ExecContext(ctx, q, boolToInt(update.Spoken), string(update.Outcome), update.OutcomeDetail, update.Speed, updatedAt.UTC().UnixMilli(), id)
+		_, err := s.db.ExecContext(ctx, q, boolToInt(update.Spoken), string(update.Outcome), update.OutcomeDetail, update.Speed, updatedAt.UTC().UnixMilli(), id, string(OutcomeDroppedModeration), string(update.Outcome), string(OutcomeDroppedModeration))
 		return err
 	}
 
 	const q = `
 UPDATE event_logs
 SET spoken = ?, outcome = ?, outcome_detail = ?, updated_at = ?
-WHERE id = ?;
+WHERE id = ?
+  AND (outcome != ? OR ? = ?);
 `
-	_, err := s.db.ExecContext(ctx, q, boolToInt(update.Spoken), string(update.Outcome), update.OutcomeDetail, updatedAt.UTC().UnixMilli(), id)
+	_, err := s.db.ExecContext(ctx, q, boolToInt(update.Spoken), string(update.Outcome), update.OutcomeDetail, updatedAt.UTC().UnixMilli(), id, string(OutcomeDroppedModeration), string(update.Outcome), string(OutcomeDroppedModeration))
 	return err
+}
+
+func appendModerationScope(q string, args []any, sessionID int64, since time.Time) (string, []any, bool) {
+	if sessionID > 0 {
+		return q + ` AND session_id = ?`, append(args, sessionID), true
+	}
+	if !since.IsZero() {
+		return q + ` AND created_at >= ?`, append(args, since.UTC().UnixMilli()), true
+	}
+	return "", nil, false
+}
+
+func (s *SQLiteBackend) execBulkModerationLocked(ctx context.Context, q string, args []any) (int64, error) {
+	if s.db == nil {
+		return 0, errors.New("sqlite backend is closed")
+	}
+	res, err := s.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	return affected, nil
+}
+
+// MarkUserModerated marks chat messages from the given user on platform (scoped to sessionID, or created_at >= since)
+// as dropped_moderation in a single UPDATE statement and returns the affected row count.
+// Refuses unscoped updates when both sessionID <= 0 and since is zero.
+func (s *SQLiteBackend) MarkUserModerated(ctx context.Context, sessionID int64, since time.Time, platform, userID, userName, detail string, updatedAt time.Time) (int64, error) {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		return 0, nil
+	}
+	cleanID := strings.ToLower(strings.TrimSpace(userID))
+	cleanName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(userName), "@"))
+	if cleanID == "" && cleanName == "" {
+		return 0, nil
+	}
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+
+	args := []any{
+		string(OutcomeDroppedModeration),
+		detail,
+		updatedAt.UTC().UnixMilli(),
+		plat,
+		string(OutcomeDroppedModeration),
+		string(OutcomeModerationEvent),
+		string(OutcomeHeldForReview),
+	}
+	q := `
+UPDATE event_logs
+SET spoken = 0, outcome = ?, outcome_detail = ?, updated_at = ?
+WHERE LOWER(TRIM(platform)) = ?
+  AND LOWER(TRIM(kind)) = 'message'
+  AND outcome NOT IN (?, ?, ?)`
+
+	switch {
+	case cleanID != "" && cleanName != "" && cleanID != cleanName:
+		q += ` AND ((TRIM(user_id) != '' AND LOWER(TRIM(user_id)) = ?) OR (TRIM(user_id) = '' AND LOWER(LTRIM(TRIM(user_name), '@')) = ?))`
+		args = append(args, cleanID, cleanName)
+	case cleanID != "" && cleanName == "":
+		q += ` AND LOWER(TRIM(user_id)) = ?`
+		args = append(args, cleanID)
+	case cleanName != "" && cleanID == "":
+		q += ` AND LOWER(LTRIM(TRIM(user_name), '@')) = ?`
+		args = append(args, cleanName)
+	default:
+		// Single ambiguous identifier (e.g. Twitch IRC/EventSub login-or-ID)
+		q += ` AND (LOWER(TRIM(user_id)) = ? OR LOWER(LTRIM(TRIM(user_name), '@')) = ?)`
+		args = append(args, cleanID, cleanName)
+	}
+
+	var ok bool
+	q, args, ok = appendModerationScope(q, args, sessionID, since)
+	if !ok {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.execBulkModerationLocked(ctx, q, args)
+}
+
+// MarkPlatformModerated marks all chat messages on platform (scoped to sessionID, or created_at >= since)
+// as dropped_moderation in a single UPDATE statement and returns the affected row count.
+// Refuses unscoped updates when both sessionID <= 0 and since is zero.
+func (s *SQLiteBackend) MarkPlatformModerated(ctx context.Context, sessionID int64, since time.Time, platform, detail string, updatedAt time.Time) (int64, error) {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		return 0, nil
+	}
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+
+	args := []any{
+		string(OutcomeDroppedModeration),
+		detail,
+		updatedAt.UTC().UnixMilli(),
+		plat,
+		string(OutcomeDroppedModeration),
+		string(OutcomeModerationEvent),
+		string(OutcomeHeldForReview),
+	}
+	q := `
+UPDATE event_logs
+SET spoken = 0, outcome = ?, outcome_detail = ?, updated_at = ?
+WHERE LOWER(TRIM(platform)) = ?
+  AND LOWER(TRIM(kind)) = 'message'
+  AND outcome NOT IN (?, ?, ?)`
+
+	var ok bool
+	q, args, ok = appendModerationScope(q, args, sessionID, since)
+	if !ok {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.execBulkModerationLocked(ctx, q, args)
 }
 
 // UpdateContent updates raw_text, translated_text, source_lang, outcome_detail, and updated_at in place.
@@ -1848,7 +1971,13 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 		}
 	}
 
-	// 9. Hide Bots filter (excludes dropped_bot outcome, bot role tag, and configured known/custom/ignored bots)
+	// 9. Exclude held, moderated, and moderation action rows (used by OBS Chat Overlay)
+	if filter.ExcludeModerated {
+		whereClauses = append(whereClauses, "(outcome NOT IN (?, ?, ?) AND LOWER(TRIM(kind)) != 'moderation')")
+		args = append(args, string(OutcomeHeldForReview), string(OutcomeDroppedModeration), string(OutcomeModerationEvent))
+	}
+
+	// 10. Hide Bots filter (excludes dropped_bot outcome, bot role tag, and configured known/custom/ignored bots)
 	if filter.HideBots && filter.Outcome != OutcomeDroppedBot {
 		whereClauses = append(whereClauses, "(outcome != ? AND LOWER(roles_json) NOT LIKE ?)")
 		args = append(args, string(OutcomeDroppedBot), `%"bot"%`)

@@ -518,8 +518,8 @@ func TestParseEventSubChatNotifications(t *testing.T) {
 	if err != nil || delMod == nil || delMod.Action != chat.ModActionDeleteMessage || delMod.TargetMessageID != "msg-uuid-123" {
 		t.Errorf("unexpected message_delete mod event: %+v err=%v", delMod, err)
 	}
-	banMod, err := ParseEventSubModeration("channel.chat.clear_user_messages", json.RawMessage(`{"broadcaster_user_login":"mrpoundsign","target_user_login":"troll"}`), "mrpoundsign")
-	if err != nil || banMod == nil || banMod.Action != chat.ModActionBanUser || banMod.TargetUserID != "troll" {
+	banMod, err := ParseEventSubModeration("channel.chat.clear_user_messages", json.RawMessage(`{"broadcaster_user_login":"mrpoundsign","target_user_id":"12345","target_user_login":"troll"}`), "mrpoundsign")
+	if err != nil || banMod == nil || banMod.Action != chat.ModActionBanUser || banMod.TargetUserID != "12345" || banMod.TargetUserName != "troll" {
 		t.Errorf("unexpected clear_user_messages mod event: %+v err=%v", banMod, err)
 	}
 	clearMod, err := ParseEventSubModeration("channel.chat.clear", json.RawMessage(`{"broadcaster_user_login":"mrpoundsign"}`), "mrpoundsign")

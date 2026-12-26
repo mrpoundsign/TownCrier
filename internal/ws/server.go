@@ -181,11 +181,33 @@ func overlayAuthCookieValue(expected string) string {
 }
 
 type overlaySubscriber struct {
-	ch            chan OverlayStreamEvent
-	pluginUUID    string
-	pendingMu     sync.Mutex
-	pendingReload map[string]uint64
-	reloadNotify  chan struct{}
+	ch                chan OverlayStreamEvent
+	pluginUUID        string
+	pendingMu         sync.Mutex
+	pendingReload     map[string]uint64
+	reloadNotify      chan struct{}
+	pendingChatReload bool
+	modNotify         chan struct{}
+}
+
+func (sub *overlaySubscriber) queuePendingChatReload() {
+	sub.pendingMu.Lock()
+	sub.pendingChatReload = true
+	sub.pendingMu.Unlock()
+	select {
+	case sub.modNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (sub *overlaySubscriber) takePendingChatReload() bool {
+	sub.pendingMu.Lock()
+	defer sub.pendingMu.Unlock()
+	if !sub.pendingChatReload {
+		return false
+	}
+	sub.pendingChatReload = false
+	return true
 }
 
 func (sub *overlaySubscriber) queuePendingReload(pluginUUID string, generation uint64) {
@@ -237,6 +259,7 @@ func (s *Server) addOverlaySubscriber(ch chan OverlayStreamEvent, pluginUUID str
 		ch:           ch,
 		pluginUUID:   strings.TrimSpace(pluginUUID),
 		reloadNotify: make(chan struct{}, 1),
+		modNotify:    make(chan struct{}, 1),
 	}
 	s.overlaySubsMu.Lock()
 	defer s.overlaySubsMu.Unlock()
@@ -317,6 +340,38 @@ func (s *Server) BroadcastOverlayTikTokLikes(channel string, total int) {
 		}
 	}
 	s.overlaySubsMu.Unlock()
+}
+
+// BroadcastOverlayModeration notifies connected /api/overlay/stream SSE clients to purge moderated messages from the DOM.
+// Under backpressure (full subscriber buffer), events are queued and coalesced into a forced chat_reload so purges are never dropped.
+func (s *Server) BroadcastOverlayModeration(ev OverlayModerationEvent) {
+	streamEv := OverlayStreamEvent{
+		Kind:       "moderation",
+		Moderation: &ev,
+	}
+	s.overlaySubsMu.Lock()
+	subs := make([]*overlaySubscriber, 0, len(s.overlaySubs))
+	for _, sub := range s.overlaySubs {
+		if sub.pluginUUID == "" {
+			subs = append(subs, sub)
+		}
+	}
+	s.overlaySubsMu.Unlock()
+
+	for _, sub := range subs {
+		// If a forced reload is already pending, do not enqueue newer moderation events ahead of the drain.
+		sub.pendingMu.Lock()
+		reloadPending := sub.pendingChatReload
+		sub.pendingMu.Unlock()
+		if reloadPending {
+			continue
+		}
+		select {
+		case sub.ch <- streamEv:
+		default:
+			sub.queuePendingChatReload()
+		}
+	}
 }
 
 // BroadcastSubtitleEvent pushes a real-time multi-language voice subtitle event to all connected /api/overlay/subtitles/stream SSE subscribers.

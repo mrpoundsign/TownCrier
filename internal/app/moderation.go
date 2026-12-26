@@ -9,10 +9,91 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
 )
+
+const maxDeletedMessageTombstones = 256
+
+func deletedMessageKey(platform, msgID string) string {
+	cleanID := strings.TrimSpace(msgID)
+	if cleanID == "" {
+		return ""
+	}
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	return plat + ":" + cleanID
+}
+
+func (s *Session) recordDeletedMessageID(platform, msgID string) {
+	key := deletedMessageKey(platform, msgID)
+	if key == "" {
+		return
+	}
+	s.heldMu.Lock()
+	defer s.heldMu.Unlock()
+	if s.deletedMsgIDs == nil {
+		s.deletedMsgIDs = make(map[string]struct{}, maxDeletedMessageTombstones)
+	}
+	if _, exists := s.deletedMsgIDs[key]; exists {
+		return
+	}
+	if len(s.deletedMsgOrder) >= maxDeletedMessageTombstones {
+		evict := s.deletedMsgOrder[0]
+		s.deletedMsgOrder = s.deletedMsgOrder[1:]
+		delete(s.deletedMsgIDs, evict)
+	}
+	s.deletedMsgIDs[key] = struct{}{}
+	s.deletedMsgOrder = append(s.deletedMsgOrder, key)
+}
+
+func (s *Session) isDeletedMessageID(platform, msgID string) bool {
+	key := deletedMessageKey(platform, msgID)
+	if key == "" {
+		return false
+	}
+	s.heldMu.Lock()
+	defer s.heldMu.Unlock()
+	_, ok := s.deletedMsgIDs[key]
+	return ok
+}
+
+func (s *Session) moderationTimeFloor() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.startedAt
+}
+
+func (s *Session) persistAndBroadcastUserModeration(ctx context.Context, entry eventlog.Entry, detail string) {
+	targetSessionID := entry.SessionID
+	if targetSessionID <= 0 {
+		targetSessionID = s.ActiveSessionID()
+	}
+	var sinceFloor time.Time
+	var sinceUnixMs int64
+	if targetSessionID <= 0 {
+		sinceFloor = s.moderationTimeFloor()
+		if !sinceFloor.IsZero() {
+			sinceUnixMs = sinceFloor.UTC().UnixMilli()
+		}
+	}
+	if elog := s.EventLogger(); elog != nil {
+		if _, err := elog.MarkUserModerated(ctx, targetSessionID, sinceFloor, entry.Platform, entry.UserID, entry.UserName, detail); err != nil {
+			log.Printf("[Moderation] Failed to persist user moderation (platform=%s, user_id=%s, user=%s): %v", entry.Platform, entry.UserID, entry.UserName, err)
+		}
+	}
+	if srv := s.WSServer(); srv != nil && (targetSessionID > 0 || sinceUnixMs > 0) {
+		srv.BroadcastOverlayModeration(ws.OverlayModerationEvent{
+			Action:         string(chat.ModActionBanUser),
+			Platform:       entry.Platform,
+			SessionID:      targetSessionID,
+			SinceUnixMs:    sinceUnixMs,
+			TargetUserID:   strings.TrimSpace(entry.UserID),
+			TargetUserName: strings.TrimSpace(entry.UserName),
+		})
+	}
+}
 
 // HeldMessages returns a snapshot of all currently pending AutoMod/Blocked-Term held messages
 // in strict FIFO order (oldest at index 0, newest at the end).
@@ -135,6 +216,10 @@ func (s *Session) HandleAutoModHold(ev *twitch.AutoModHoldEvent) {
 	}
 
 	if status == "APPROVED" || status == "ALLOW" {
+		if s.isDeletedMessageID("twitch", target.MessageID) {
+			log.Printf("[Moderation] Skipping approved AutoMod message %s because it was already deleted", target.MessageID)
+			return
+		}
 		_ = s.DispatchEvent(&chat.Event{
 			ID:          target.MessageID,
 			Platform:    "twitch",
@@ -234,6 +319,10 @@ func (s *Session) ResolveHeldMessage(ctx context.Context, msgID string, action s
 	}
 
 	if cleanAction == "ALLOW" && removed != nil {
+		if s.isDeletedMessageID("twitch", removed.MessageID) {
+			log.Printf("[Moderation] Skipping resolved AutoMod message %s because it was already deleted", removed.MessageID)
+			return nil
+		}
 		_ = s.DispatchEvent(&chat.Event{
 			ID:          removed.MessageID,
 			Platform:    "twitch",
@@ -280,15 +369,25 @@ func (s *Session) ModerateDeleteMessage(ctx context.Context, entry eventlog.Entr
 		}
 	}
 
+	s.recordDeletedMessageID(entry.Platform, msgID)
 	if s.queue != nil {
 		s.queue.CancelMessage(msgID)
 	}
 	if elog := s.EventLogger(); elog != nil {
-		_ = elog.UpdateOutcome(ctx, msgID, eventlog.OutcomeUpdate{
+		if err := elog.UpdateOutcome(ctx, msgID, eventlog.OutcomeUpdate{
 			Spoken:        false,
 			Outcome:       eventlog.OutcomeDroppedModeration,
 			OutcomeDetail: "Deleted by moderator",
 			UpdatedAt:     time.Now().UTC(),
+		}); err != nil {
+			log.Printf("[Moderation] Failed to persist delete_message (platform=%s, msg=%s): %v", entry.Platform, msgID, err)
+		}
+	}
+	if srv := s.WSServer(); srv != nil {
+		srv.BroadcastOverlayModeration(ws.OverlayModerationEvent{
+			Action:          string(chat.ModActionDeleteMessage),
+			Platform:        entry.Platform,
+			TargetMessageID: msgID,
 		})
 	}
 	return nil
@@ -324,14 +423,7 @@ func (s *Session) ModerateTimeoutUser(ctx context.Context, entry eventlog.Entry,
 	}
 
 	s.purgeUserSpeech(entry.Platform, entry.UserID, entry.UserName)
-	if elog := s.EventLogger(); elog != nil && entry.ID != "" {
-		_ = elog.UpdateOutcome(ctx, entry.ID, eventlog.OutcomeUpdate{
-			Spoken:        false,
-			Outcome:       eventlog.OutcomeDroppedModeration,
-			OutcomeDetail: fmt.Sprintf("Timed out (%ds)", durationSec),
-			UpdatedAt:     time.Now().UTC(),
-		})
-	}
+	s.persistAndBroadcastUserModeration(ctx, entry, fmt.Sprintf("Timed out (%ds)", durationSec))
 	return nil
 }
 
@@ -363,15 +455,7 @@ func (s *Session) ModerateBanUser(ctx context.Context, entry eventlog.Entry, rea
 
 	s.purgeUserSpeech(entry.Platform, entry.UserID, entry.UserName)
 	_, _ = s.setUserLocallyMutedTTS(entry.Platform, entry.UserID, entry.UserName, true)
-
-	if elog := s.EventLogger(); elog != nil && entry.ID != "" {
-		_ = elog.UpdateOutcome(ctx, entry.ID, eventlog.OutcomeUpdate{
-			Spoken:        false,
-			Outcome:       eventlog.OutcomeDroppedModeration,
-			OutcomeDetail: "Permanently banned by moderator",
-			UpdatedAt:     time.Now().UTC(),
-		})
-	}
+	s.persistAndBroadcastUserModeration(ctx, entry, "Permanently banned by moderator")
 	return nil
 }
 

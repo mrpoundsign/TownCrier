@@ -1229,7 +1229,7 @@
     } else if (ev.kind === 'plugin_style' && ev.plugin_style) {
       applyPluginStyleMsg(ev.plugin_style);
     } else if (ev.kind === 'chat_reload') {
-      if (chatSessionMode !== 'all') {
+      if (ev.force || chatSessionMode !== 'all') {
         loadChatSnapshot();
       }
     } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
@@ -1253,6 +1253,8 @@
       if (showChatSummary && ev.entry.is_paid_or_event) {
         refreshChatSummaryOnly();
       }
+    } else if (window.TownCrierOverlay.handleChatModerationEvent(chatFeed, ev)) {
+      return;
     } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
       const row = chatFeed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
       if (row) {

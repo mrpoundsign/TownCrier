@@ -229,9 +229,10 @@ type QueryFilter struct {
 	TextQuery     string            `json:"text_query,omitempty"`
 	OutcomeMode   OutcomeFilterMode `json:"outcome_mode,omitempty"`
 	Outcome       EventOutcome      `json:"outcome,omitempty"`
-	HideBots      bool              `json:"hide_bots,omitempty"`
-	ShowSTT       bool              `json:"show_stt,omitempty"`
-	ExcludedUsers []string          `json:"excluded_users,omitempty"`
+	HideBots         bool              `json:"hide_bots,omitempty"`
+	ShowSTT          bool              `json:"show_stt,omitempty"`
+	ExcludeModerated bool              `json:"exclude_moderated,omitempty"`
+	ExcludedUsers    []string          `json:"excluded_users,omitempty"`
 	Limit         int               `json:"limit,omitempty"`
 	Offset        int               `json:"offset,omitempty"`
 	SkipSummary   bool              `json:"skip_summary,omitempty"`
@@ -419,6 +420,14 @@ func EntryMatchesFilter(e Entry, f QueryFilter) bool {
 		return false
 	}
 	kindLower := strings.ToLower(strings.TrimSpace(e.Kind))
+	if f.ExcludeModerated {
+		if e.Outcome == OutcomeHeldForReview ||
+			e.Outcome == OutcomeDroppedModeration ||
+			e.Outcome == OutcomeModerationEvent ||
+			kindLower == "moderation" {
+			return false
+		}
+	}
 	kfLower := strings.ToLower(strings.TrimSpace(f.KindFilter))
 	allowSTT := f.ShowSTT || kfLower == "stt"
 	if f.Platform != "" && f.Platform != "all" && !strings.EqualFold(e.Platform, f.Platform) {

@@ -597,6 +597,12 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 		if v.session != nil && v.session.WSServer() != nil {
 			v.session.WSServer().BroadcastOverlayReload()
 		}
+		if v.logsView != nil {
+			v.logsView.refreshLiveLogCards()
+		}
+		if v.onOverlayChanged != nil {
+			v.onOverlayChanged()
+		}
 		v.setStatus("OBS Chat Overlay Live Log set to: " + selected)
 	})
 	v.RefreshChatOverlayPresets()

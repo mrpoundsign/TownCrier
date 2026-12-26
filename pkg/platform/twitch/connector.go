@@ -720,16 +720,15 @@ func (c *Connector) handleClearChat(msg twitch.ClearChatMessage) {
 	}
 
 	// Chatter timed out or banned
-	target := msg.TargetUsername
-	if target == "" {
-		target = msg.TargetUserID
-	}
+	targetLogin := strings.ToLower(strings.TrimSpace(msg.TargetUsername))
+	targetID := strings.TrimSpace(msg.TargetUserID)
 	c.onModeration(&chat.ModerationEvent{
-		Platform:     "twitch",
-		Channel:      ch,
-		Action:       chat.ModActionBanUser,
-		TargetUserID: target,
-		Timestamp:    time.Now(),
+		Platform:       "twitch",
+		Channel:        ch,
+		Action:         chat.ModActionBanUser,
+		TargetUserID:   targetID,
+		TargetUserName: targetLogin,
+		Timestamp:      time.Now(),
 	})
 }
 

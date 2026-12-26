@@ -361,6 +361,48 @@ func (m *Manager) UpdateOutcome(ctx context.Context, id string, update OutcomeUp
 	return firstErr
 }
 
+// ErrBulkModerationUnsupported is returned when bulk moderation is invoked against a non-SQLite primary backend.
+var ErrBulkModerationUnsupported = errors.New("bulk moderation requires SQLite eventlog backend")
+
+func (m *Manager) markBulkModerated(fn func(*SQLiteBackend, time.Time) (int64, error)) (int64, error) {
+	m.mu.RLock()
+	if m.closed || !m.enabled || len(m.backends) == 0 {
+		m.mu.RUnlock()
+		return 0, nil
+	}
+	primary := m.backends[0]
+	m.mu.RUnlock()
+
+	sqlBackend, ok := primary.(*SQLiteBackend)
+	if !ok {
+		return 0, ErrBulkModerationUnsupported
+	}
+	affected, err := fn(sqlBackend, time.Now().UTC())
+	if err != nil {
+		return 0, err
+	}
+	if affected > 0 {
+		m.notifyReset()
+	}
+	return affected, nil
+}
+
+// MarkUserModerated marks chat messages from the given user on platform (scoped to sessionID, or created_at >= since)
+// as dropped_moderation on the primary SQLite backend and emits a single LiveUpdateReset when rows changed.
+func (m *Manager) MarkUserModerated(ctx context.Context, sessionID int64, since time.Time, platform, userID, userName, detail string) (int64, error) {
+	return m.markBulkModerated(func(sb *SQLiteBackend, now time.Time) (int64, error) {
+		return sb.MarkUserModerated(ctx, sessionID, since, platform, userID, userName, detail, now)
+	})
+}
+
+// MarkPlatformModerated marks chat messages on platform (scoped to sessionID, or created_at >= since)
+// as dropped_moderation on the primary SQLite backend and emits a single LiveUpdateReset when rows changed.
+func (m *Manager) MarkPlatformModerated(ctx context.Context, sessionID int64, since time.Time, platform, detail string) (int64, error) {
+	return m.markBulkModerated(func(sb *SQLiteBackend, now time.Time) (int64, error) {
+		return sb.MarkPlatformModerated(ctx, sessionID, since, platform, detail, now)
+	})
+}
+
 // UpdateContent updates the raw text, translation, source language, and outcome detail of an existing Entry
 // across all backends and broadcasts the update to Live Tail subscribers.
 func (m *Manager) UpdateContent(ctx context.Context, id string, update ContentUpdate) error {

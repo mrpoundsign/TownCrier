@@ -112,14 +112,27 @@ type PluginReloadEvent struct {
 	Generation uint64 `json:"generation"`
 }
 
+// OverlayModerationEvent notifies connected OBS Chat Overlay clients to purge moderated messages from the DOM.
+type OverlayModerationEvent struct {
+	Action          string `json:"action"` // "delete_message", "ban_user", "clear_chat"
+	Platform        string `json:"platform,omitempty"`
+	SessionID       int64  `json:"session_id,omitempty"`
+	SinceUnixMs     int64  `json:"since_unix_ms,omitempty"`
+	TargetMessageID string `json:"target_message_id,omitempty"`
+	TargetUserID    string `json:"target_user_id,omitempty"`
+	TargetUserName  string `json:"target_user_name,omitempty"`
+}
+
 // OverlayStreamEvent represents a real-time Server-Sent Event pushed to /api/overlay/stream subscribers.
 type OverlayStreamEvent struct {
-	Kind             string                   `json:"kind"` // "append", "outcome", "update", "reload", "chat_reload", "tiktok_likes", "tiktok_like_ticker", "plugin", "plugin_style", or "plugin_reloaded"
+	Kind             string                   `json:"kind"` // "append", "outcome", "update", "reload", "chat_reload", "moderation", "tiktok_likes", "tiktok_like_ticker", "plugin", "plugin_style", or "plugin_reloaded"
 	SessionID        int64                    `json:"session_id,omitempty"`
+	Force            bool                     `json:"force,omitempty"`
 	Entry            *eventlog.Entry          `json:"entry,omitempty"`
 	EventID          string                   `json:"event_id,omitempty"`
 	Update           *eventlog.OutcomeUpdate  `json:"update,omitempty"`
 	Content          *eventlog.ContentUpdate  `json:"content,omitempty"`
+	Moderation       *OverlayModerationEvent  `json:"moderation,omitempty"`
 	TikTokLikes      *TikTokLikesUpdate       `json:"tiktok_likes,omitempty"`
 	TikTokLikeTicker *TikTokLikeTickerEvent   `json:"tiktok_like_ticker,omitempty"`
 	Plugin           *PluginOverlayEvent      `json:"plugin,omitempty"`
@@ -532,7 +545,7 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 
 	// Single-stream overlay: always the Settings-assigned preset (see handleAPIOverlayChat).
 	evCh := make(chan OverlayStreamEvent, 64)
-	subID := s.addOverlayStreamChan(evCh)
+	subID, sub := s.addOverlaySubscriber(evCh, "")
 	defer s.removeOverlayStreamChan(subID)
 
 	unsub := prov.SubscribeOverlayChat("", func(ev OverlayStreamEvent) {
@@ -563,7 +576,39 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 	defer keepAlive.Stop()
 
 	ctx := r.Context()
+	flushModReload := func() bool {
+		if !s.isChatOverlayEnabled() {
+			return false
+		}
+		// Drain buffered pre-moderation events so a stale append can never arrive after a purge/reload.
+		for drained := false; !drained; {
+			select {
+			case <-evCh:
+			default:
+				drained = true
+			}
+		}
+		if sub.takePendingChatReload() {
+			raw, err := json.Marshal(OverlayStreamEvent{Kind: "chat_reload", Force: true})
+			if err != nil {
+				return true
+			}
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+				return false
+			}
+			flusher.Flush()
+		}
+		return true
+	}
 	for {
+		select {
+		case <-sub.modNotify:
+			if !flushModReload() {
+				return
+			}
+			continue
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -577,6 +622,10 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			flusher.Flush()
+		case <-sub.modNotify:
+			if !flushModReload() {
+				return
+			}
 		case ev := <-evCh:
 			if !s.isChatOverlayEnabled() {
 				return

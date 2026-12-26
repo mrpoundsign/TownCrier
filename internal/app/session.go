@@ -152,11 +152,13 @@ type Session struct {
 	configStore     config.Store
 	configUpdateMu  sync.Mutex
 
-	heldMu        sync.Mutex
-	heldMessages  []twitch.AutoModHoldEvent
-	heldResolving map[string]struct{}
-	heldListeners map[uint64]func()
-	heldSubSeq    atomic.Uint64
+	heldMu          sync.Mutex
+	heldMessages    []twitch.AutoModHoldEvent
+	heldResolving   map[string]struct{}
+	heldListeners   map[uint64]func()
+	heldSubSeq      atomic.Uint64
+	deletedMsgIDs   map[string]struct{}
+	deletedMsgOrder []string
 
 	ephemeralOverlayMu   sync.Mutex
 	ephemeralOverlaySubs map[uint64]func(*eventlog.Entry, bool)
@@ -3732,6 +3734,9 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	cfg := s.ConfigSnapshot()
 	if event.ID == "" {
 		event.ID = fmt.Sprintf("ev-%d-%d", time.Now().UTC().UnixNano(), s.eventSeq.Add(1))
+	} else if s.isDeletedMessageID(event.Platform, event.ID) {
+		log.Printf("[Moderation] Dropping late event %s:%q because it was already deleted", event.Platform, event.ID)
+		return nil
 	}
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now().UTC()
@@ -4125,12 +4130,16 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 		ts = time.Now().UTC()
 	}
 
+	auditUser := strings.TrimSpace(modEvent.TargetUserName)
+	if auditUser == "" {
+		auditUser = strings.TrimSpace(modEvent.TargetUserID)
+	}
 	detail := string(modEvent.Action)
 	if modEvent.TargetMessageID != "" {
 		detail += " (msg=" + modEvent.TargetMessageID + ")"
 	}
-	if modEvent.TargetUserID != "" {
-		detail += " (user=" + modEvent.TargetUserID + ")"
+	if auditUser != "" {
+		detail += " (user=" + auditUser + ")"
 	}
 
 	s.recordEventLog(&eventlog.Entry{
@@ -4142,8 +4151,8 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 		Kind:          "moderation",
 		IsPaidOrEvent: false,
 		UserID:        modEvent.TargetUserID,
-		UserName:      modEvent.TargetUserID,
-		DisplayName:   modEvent.TargetUserID,
+		UserName:      auditUser,
+		DisplayName:   auditUser,
 		RawText:       fmt.Sprintf("Moderation action: %s", modEvent.Action),
 		PassedFilters: false,
 		Spoken:        false,
@@ -4157,11 +4166,91 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 
 	switch modEvent.Action {
 	case chat.ModActionDeleteMessage:
+		targetMsgID := strings.TrimSpace(modEvent.TargetMessageID)
+		if targetMsgID != "" {
+			s.recordDeletedMessageID(modEvent.Platform, targetMsgID)
+		}
 		s.queue.CancelMessage(modEvent.TargetMessageID)
+		if elog := s.EventLogger(); elog != nil && targetMsgID != "" {
+			if err := elog.UpdateOutcome(context.Background(), targetMsgID, eventlog.OutcomeUpdate{
+				Spoken:        false,
+				Outcome:       eventlog.OutcomeDroppedModeration,
+				OutcomeDetail: "Deleted by moderator",
+				UpdatedAt:     time.Now().UTC(),
+			}); err != nil {
+				log.Printf("[Moderation] Failed to persist delete_message (platform=%s, msg=%s): %v", modEvent.Platform, targetMsgID, err)
+			}
+		}
+		if srv := s.WSServer(); srv != nil && targetMsgID != "" {
+			srv.BroadcastOverlayModeration(ws.OverlayModerationEvent{
+				Action:          string(chat.ModActionDeleteMessage),
+				Platform:        modEvent.Platform,
+				TargetMessageID: targetMsgID,
+			})
+		}
 	case chat.ModActionBanUser:
 		s.queue.CancelUser(modEvent.Platform, modEvent.TargetUserID)
+		targetID := strings.TrimSpace(modEvent.TargetUserID)
+		targetName := strings.TrimSpace(modEvent.TargetUserName)
+		if targetID != "" && targetName != "" && !strings.EqualFold(targetID, targetName) {
+			s.queue.CancelUser(modEvent.Platform, targetName)
+		} else if targetID == "" && targetName != "" {
+			s.queue.CancelUser(modEvent.Platform, targetName)
+		}
+		plat := strings.TrimSpace(modEvent.Platform)
+		sid := s.ActiveSessionID()
+		var sinceFloor time.Time
+		var sinceUnixMs int64
+		if sid <= 0 {
+			sinceFloor = s.moderationTimeFloor()
+			if !sinceFloor.IsZero() {
+				sinceUnixMs = sinceFloor.UTC().UnixMilli()
+			}
+		}
+		if elog := s.EventLogger(); elog != nil && plat != "" && (targetID != "" || targetName != "") {
+			if _, err := elog.MarkUserModerated(context.Background(), sid, sinceFloor, plat, targetID, targetName, "User timed out / banned"); err != nil {
+				log.Printf("[Moderation] Failed to persist ban_user (platform=%s, user_id=%s, user=%s): %v", plat, targetID, targetName, err)
+			}
+		}
+		if srv := s.WSServer(); srv != nil && plat != "" && (targetID != "" || targetName != "") && (sid > 0 || sinceUnixMs > 0) {
+			srv.BroadcastOverlayModeration(ws.OverlayModerationEvent{
+				Action:         string(chat.ModActionBanUser),
+				Platform:       plat,
+				SessionID:      sid,
+				SinceUnixMs:    sinceUnixMs,
+				TargetUserID:   targetID,
+				TargetUserName: targetName,
+			})
+		}
 	case chat.ModActionClearChat:
-		s.queue.CancelAllForPlatform(modEvent.Platform)
+		plat := strings.TrimSpace(modEvent.Platform)
+		s.queue.CancelAllForPlatform(plat)
+		if plat == "" {
+			log.Printf("[Moderation] Ignoring clear_chat with empty platform")
+			break
+		}
+		sid := s.ActiveSessionID()
+		var sinceFloor time.Time
+		var sinceUnixMs int64
+		if sid <= 0 {
+			sinceFloor = s.moderationTimeFloor()
+			if !sinceFloor.IsZero() {
+				sinceUnixMs = sinceFloor.UTC().UnixMilli()
+			}
+		}
+		if elog := s.EventLogger(); elog != nil {
+			if _, err := elog.MarkPlatformModerated(context.Background(), sid, sinceFloor, plat, "Chat cleared by moderator"); err != nil {
+				log.Printf("[Moderation] Failed to persist clear_chat (platform=%s): %v", plat, err)
+			}
+		}
+		if srv := s.WSServer(); srv != nil && (sid > 0 || sinceUnixMs > 0) {
+			srv.BroadcastOverlayModeration(ws.OverlayModerationEvent{
+				Action:      string(chat.ModActionClearChat),
+				Platform:    plat,
+				SessionID:   sid,
+				SinceUnixMs: sinceUnixMs,
+			})
+		}
 	}
 }
 

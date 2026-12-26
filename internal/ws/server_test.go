@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -1709,6 +1710,403 @@ func TestCORSAndOriginHardening(t *testing.T) {
 	}
 	if acao := resAuthed.Header.Get("Access-Control-Allow-Origin"); acao != "*" {
 		t.Fatalf("expected Access-Control-Allow-Origin=* when token configured, got %q", acao)
+	}
+}
+
+func TestOverlayModerationBroadcastAndHTMLWiring(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
+	srv.SetFeatures(false, true, true)
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	baseURL := "http://" + srv.Addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/overlay/stream", nil)
+	if err != nil {
+		t.Fatalf("new stream request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/overlay/stream: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	reader := bufio.NewReader(resp.Body)
+	// Read initial ": connected\n\n"
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("read connected line: %v", err)
+	}
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("read connected blank line: %v", err)
+	}
+
+	srv.BroadcastOverlayModeration(OverlayModerationEvent{
+		Action:          string(chat.ModActionDeleteMessage),
+		Platform:        "twitch",
+		TargetMessageID: "msg-bad-1",
+	})
+
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read SSE moderation line: %v", err)
+	}
+	if !strings.HasPrefix(line, "data: ") {
+		t.Fatalf("expected SSE data line, got %q", line)
+	}
+	var got OverlayStreamEvent
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &got); err != nil {
+		t.Fatalf("unmarshal SSE moderation event: %v", err)
+	}
+	if got.Kind != "moderation" || got.Moderation == nil || got.Moderation.Action != "delete_message" || got.Moderation.TargetMessageID != "msg-bad-1" || got.Moderation.Platform != "twitch" {
+		t.Fatalf("unexpected moderation SSE event: %+v", got)
+	}
+
+	// Verify embedded overlay HTML and emotes.js wire moderation removal helpers and data attributes.
+	client := &http.Client{Timeout: 3 * time.Second}
+	checkContains := func(path string, needles ...string) {
+		t.Helper()
+		res, err := client.Get(baseURL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		txt := string(body)
+		for _, needle := range needles {
+			if !strings.Contains(txt, needle) {
+				t.Errorf("expected %s to contain %q", path, needle)
+			}
+		}
+	}
+	checkContains("/overlay/assets/emotes.js", "removeChatMessage", "removeChatUser", "clearChatPlatform", "handleChatModerationEvent", "dataset.platform", "dataset.kind", "dataset.sessionId", "dataset.userId", "dataset.userName")
+	checkContains("/overlay/chat", "handleChatModerationEvent", "ev.force")
+	srv.SetOverlayMode("unified")
+	checkContains("/overlay", "handleChatModerationEvent", "ev.force")
+}
+
+type blockingSSERecorder struct {
+	mu           sync.Mutex
+	header       http.Header
+	status       int
+	buf          bytes.Buffer
+	firstFlush   bool
+	connectedCh  chan struct{}
+	releaseCh    chan struct{}
+	reloadSeenCh chan struct{}
+	reloadSignaled bool
+}
+
+func newBlockingSSERecorder() *blockingSSERecorder {
+	return &blockingSSERecorder{
+		header:       make(http.Header),
+		connectedCh:  make(chan struct{}),
+		releaseCh:    make(chan struct{}),
+		reloadSeenCh: make(chan struct{}),
+	}
+}
+
+func (b *blockingSSERecorder) Header() http.Header { return b.header }
+
+func (b *blockingSSERecorder) WriteHeader(code int) {
+	b.mu.Lock()
+	b.status = code
+	b.mu.Unlock()
+}
+
+func (b *blockingSSERecorder) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	n, err := b.buf.Write(p)
+	if !b.reloadSignaled && strings.Contains(b.buf.String(), `"kind":"chat_reload"`) {
+		b.reloadSignaled = true
+		close(b.reloadSeenCh)
+	}
+	b.mu.Unlock()
+	return n, err
+}
+
+func (b *blockingSSERecorder) Flush() {
+	b.mu.Lock()
+	isFirst := !b.firstFlush
+	b.firstFlush = true
+	b.mu.Unlock()
+	if isFirst {
+		close(b.connectedCh)
+		<-b.releaseCh
+	}
+}
+
+func TestOverlayModerationSaturatedSubscriberCoalescesAndDelivers(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
+	srv.SetFeatures(false, true, true)
+	srv.stopCh = make(chan struct{})
+	defer close(srv.stopCh)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/overlay/stream", nil).WithContext(ctx)
+	rec := newBlockingSSERecorder()
+
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		srv.handleAPIOverlayStream(rec, req)
+	}()
+
+	select {
+	case <-rec.connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE handler initial Flush")
+	}
+
+	srv.overlaySubsMu.Lock()
+	var liveSub *overlaySubscriber
+	for _, s := range srv.overlaySubs {
+		if s.pluginUUID == "" {
+			liveSub = s
+			break
+		}
+	}
+	srv.overlaySubsMu.Unlock()
+	if liveSub == nil {
+		t.Fatal("live SSE subscriber not registered")
+	}
+
+	for i := range cap(liveSub.ch) {
+		liveSub.ch <- OverlayStreamEvent{Kind: "append", EventID: fmt.Sprintf("stale-pre-mod-%d", i)}
+	}
+	srv.BroadcastOverlayModeration(OverlayModerationEvent{
+		Action:    string(chat.ModActionClearChat),
+		Platform:  "twitch",
+		SessionID: 1,
+	})
+	close(rec.releaseCh)
+
+	select {
+	case <-rec.reloadSeenCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected forced chat_reload over SSE stream under saturation")
+	}
+	cancel()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE handler exit")
+	}
+
+	rec.mu.Lock()
+	out := rec.buf.String()
+	rec.mu.Unlock()
+	if !strings.Contains(out, `"kind":"chat_reload"`) || !strings.Contains(out, `"force":true`) {
+		t.Fatalf("expected forced chat_reload payload, got %q", out)
+	}
+	if strings.Contains(out, "stale-pre-mod") {
+		t.Fatalf("expected zero stale buffered appends emitted alongside forced chat_reload, got %q", out)
+	}
+	if rem := len(liveSub.ch); rem != 0 {
+		t.Fatalf("expected evCh drained before emitting forced chat_reload, got %d leftover events", rem)
+	}
+}
+
+func TestOverlayEmotesJSModerationDOMBehavior(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	jsTest := `
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+
+class ClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  _sync() { this.el.className = Array.from(this.set).join(' '); }
+  add(...names) { names.forEach(n => n && this.set.add(n)); this._sync(); }
+  remove(...names) { names.forEach(n => this.set.delete(n)); this._sync(); }
+  contains(name) { return this.set.has(name); }
+  toggle(name, force) {
+    if (force === undefined) force = !this.set.has(name);
+    if (force) this.set.add(name); else this.set.delete(name);
+    this._sync();
+    return force;
+  }
+}
+
+function matchesSelector(el, sel) {
+  sel = sel.trim();
+  if (sel.includes(',')) return sel.split(',').some(p => matchesSelector(el, p));
+  const idMatch = sel.match(/^\[data-id="([^"]*)"\]$/);
+  if (idMatch) return (el.dataset.id || '') === idMatch[1].replace(/\\(.)/g, '$1');
+  if (sel === '.msg-line') return el.classList.contains('msg-line');
+  if (sel === '.msg-line:not(.fading)') return el.classList.contains('msg-line') && !el.classList.contains('fading');
+  if (sel === '.msg:not(.msg-grouped)') return el.classList.contains('msg') && !el.classList.contains('msg-grouped');
+  if (sel === '.msg-head') return el.classList.contains('msg-head');
+  if (sel === '.user') return el.classList.contains('user');
+  if (sel === '.status') return el.classList.contains('status');
+  return false;
+}
+
+class FakeEl {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.style = { setProperty() {}, removeProperty() {} };
+    this._className = '';
+    this.classList = new ClassList(this);
+    this.textContent = '';
+  }
+  get className() { return this._className; }
+  set className(v) {
+    this._className = String(v || '');
+    this.classList.set = new Set(this._className.split(/\s+/).filter(Boolean));
+  }
+  get firstChild() { return this.children[0] || null; }
+  get firstElementChild() { return this.children[0] || null; }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1] : null;
+  }
+  appendChild(ch) {
+    if (ch.parentNode) ch.parentNode.removeChild(ch);
+    ch.parentNode = this;
+    this.children.push(ch);
+    return ch;
+  }
+  insertBefore(ch, ref) {
+    if (ch.parentNode) ch.parentNode.removeChild(ch);
+    ch.parentNode = this;
+    const i = ref ? this.children.indexOf(ref) : -1;
+    if (i >= 0) this.children.splice(i, 0, ch); else this.children.push(ch);
+    return ch;
+  }
+  removeChild(ch) {
+    const i = this.children.indexOf(ch);
+    if (i >= 0) { this.children.splice(i, 1); ch.parentNode = null; }
+    return ch;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = node => {
+      for (const ch of node.children) {
+        if (matchesSelector(ch, sel)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const document = {
+  createElement: tag => new FakeEl(tag),
+  createTextNode: text => { const n = new FakeEl('#text'); n.textContent = text; return n; },
+};
+const CSS = { escape: s => String(s).replace(/(["\\])/g, '\\$1') };
+const window = {};
+vm.runInNewContext(fs.readFileSync('overlays/emotes.js', 'utf8'), { window, document, CSS, console, setTimeout, clearTimeout, URLSearchParams, Object, Array, Set, Number, String, Math });
+const O = window.TownCrierOverlay;
+
+// Fake timer queue to verify zombie fade timer cancellation.
+let nextTid = 1;
+const timers = new Map();
+const scheduleFade = (fn, ms) => { const id = nextTid++; timers.set(id, { fn, ms }); return id; };
+const cancelFade = id => { timers.delete(id); };
+const flushAllTimers = () => {
+  let guard = 0;
+  while (timers.size > 0 && guard++ < 50) {
+    const batch = Array.from(timers.entries());
+    for (const [id, t] of batch) {
+      if (!timers.has(id)) continue;
+      timers.delete(id);
+      t.fn();
+    }
+  }
+};
+
+// 1. Grouped card: removing line 1 promotes header to line 2 and cancels line 1's fade timer.
+const feed = new FakeEl('div');
+O.appendChatMessage({ feed, entry: { id: 'g1', platform: 'twitch', kind: 'message', session_id: 2, user_id: '10', user_name: 'alice', raw_text: 'one' }, groupMessages: true, remMs: 5000, scheduleFade, cancelFade });
+O.appendChatMessage({ feed, entry: { id: 'g2', platform: 'twitch', kind: 'message', session_id: 2, user_id: '10', user_name: 'alice', raw_text: 'two' }, groupMessages: true, remMs: -1, scheduleFade, cancelFade });
+assert.strictEqual(feed.children.length, 1);
+assert.strictEqual(timers.size, 1);
+assert.strictEqual(O.removeChatMessage(feed, 'g1'), true);
+assert.strictEqual(timers.size, 0, 'removing grouped line 1 must cancel its fade timer');
+const gCard = feed.firstElementChild;
+assert.ok(gCard && gCard.querySelector('.msg-head'), 'header must promote to surviving line g2');
+assert.strictEqual(gCard.querySelectorAll('.msg-line').length, 1);
+flushAllTimers();
+assert.strictEqual(feed.children.length, 1, 'g2 must survive after cancelled timer flush');
+// Removing sole remaining line removes empty grouped card wrapper.
+assert.strictEqual(O.removeChatMessage(feed, 'g2'), true);
+assert.strictEqual(feed.children.length, 0, 'empty .msg-grouped card must be removed');
+
+// 2. Ungrouped row: removing cancels fade timer cleanly.
+O.appendChatMessage({ feed, entry: { id: 'u1', platform: 'twitch', kind: 'message', session_id: 2, user_id: '20', user_name: 'bob', raw_text: 'hi' }, remMs: 5000, scheduleFade, cancelFade });
+assert.strictEqual(timers.size, 1);
+assert.strictEqual(O.handleChatModerationEvent(feed, { kind: 'outcome', event_id: 'u1', update: { outcome: 'dropped_moderation' } }), true);
+assert.strictEqual(timers.size, 0, 'removing ungrouped row must cancel its fade timer');
+assert.strictEqual(feed.children.length, 0);
+
+// 3. Separate user_id/user_name namespaces, kind='message' preservation, session scoping, empty-platform guard.
+O.appendChatMessage({ feed, entry: { id: 'm-troll', platform: 'twitch', kind: 'message', session_id: 2, user_id: '200', user_name: 'troll', raw_text: 'bad' } });
+O.appendChatMessage({ feed, entry: { id: 'm-legacy', platform: 'twitch', kind: 'message', session_id: 2, user_id: '', user_name: 'troll', raw_text: 'legacy bad' } });
+O.appendChatMessage({ feed, entry: { id: 'm-collide', platform: 'twitch', kind: 'message', session_id: 2, user_id: '300', user_name: '200', raw_text: 'numeric name innocent' } });
+O.appendChatMessage({ feed, entry: { id: 'm-old-sess', platform: 'twitch', kind: 'message', session_id: 1, user_id: '200', user_name: 'troll', raw_text: 'old session' } });
+O.appendChatMessage({ feed, entry: { id: 'm-sub', platform: 'twitch', kind: 'sub', session_id: 2, user_id: '200', user_name: 'troll', raw_text: 'subscribed!', is_paid_or_event: true } });
+O.appendChatMessage({ feed, entry: { id: 'm-yt', platform: 'youtube', kind: 'message', session_id: 2, user_id: '200', user_name: 'troll', raw_text: 'yt msg' } });
+
+assert.strictEqual(O.handleChatModerationEvent(feed, { kind: 'moderation', moderation: { action: 'ban_user', platform: 'twitch', session_id: 2, target_user_id: '200', target_user_name: '@troll' } }), true);
+assert.strictEqual(feed.querySelector('[data-id="m-troll"]'), null);
+assert.strictEqual(feed.querySelector('[data-id="m-legacy"]'), null);
+assert.ok(feed.querySelector('[data-id="m-collide"]'), 'numeric username collision must survive');
+assert.ok(feed.querySelector('[data-id="m-old-sess"]'), 'prior session row must survive');
+assert.ok(feed.querySelector('[data-id="m-sub"]'), 'subscription row must survive');
+assert.ok(feed.querySelector('[data-id="m-yt"]'), 'other platform row must survive');
+
+// Empty-platform clear_chat must NOT wipe all platforms.
+assert.strictEqual(O.clearChatPlatform(feed, ''), 0);
+assert.ok(feed.querySelector('[data-id="m-collide"]'));
+assert.ok(feed.querySelector('[data-id="m-yt"]'));
+
+// Scoped twitch clear_chat removes m-collide only, preserving sub, old session, and youtube.
+assert.strictEqual(O.handleChatModerationEvent(feed, { kind: 'moderation', moderation: { action: 'clear_chat', platform: 'twitch', session_id: 2 } }), true);
+assert.strictEqual(feed.querySelector('[data-id="m-collide"]'), null);
+assert.ok(feed.querySelector('[data-id="m-old-sess"]'));
+assert.ok(feed.querySelector('[data-id="m-sub"]'));
+assert.ok(feed.querySelector('[data-id="m-yt"]'));
+
+// Unscoped session_id=0 with since_unix_ms removes only rows created at/after since_unix_ms (never prior history).
+const floorMs = Date.parse('2026-12-26T10:00:00Z');
+O.appendChatMessage({ feed, entry: { id: 'hist-0', platform: 'twitch', kind: 'message', session_id: 0, created_at: '2026-12-26T09:00:00Z', user_id: '70', user_name: 'hist', raw_text: 'old' } });
+O.appendChatMessage({ feed, entry: { id: 'new-0', platform: 'twitch', kind: 'message', session_id: 0, created_at: '2026-12-26T10:05:00Z', user_id: '71', user_name: 'fresh', raw_text: 'new' } });
+assert.strictEqual(O.clearChatPlatform(feed, 'twitch', 0, 0), 0, 'completely unscoped clear must remove nothing');
+assert.strictEqual(O.clearChatPlatform(feed, 'twitch', 0, floorMs), 1);
+assert.ok(feed.querySelector('[data-id="hist-0"]'), 'pre-floor row must survive');
+assert.strictEqual(feed.querySelector('[data-id="new-0"]'), null, 'at/after-floor row must be removed');
+// Outcome moderation_event also removes visible row.
+assert.strictEqual(O.handleChatModerationEvent(feed, { kind: 'outcome', event_id: 'hist-0', update: { outcome: 'moderation_event' } }), true);
+assert.strictEqual(feed.querySelector('[data-id="hist-0"]'), null);
+console.log('DOM_TESTS_OK');
+`
+	cmd := exec.Command(nodePath, "-e", jsTest)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("node DOM test failed: %v\n%s", runErr, string(out))
+	}
+	if !strings.Contains(string(out), "DOM_TESTS_OK") {
+		t.Fatalf("unexpected node DOM test output: %s", string(out))
 	}
 }
 

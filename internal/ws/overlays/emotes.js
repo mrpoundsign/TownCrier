@@ -448,8 +448,18 @@
     }
   }
 
+  function cancelRowFade(row) {
+    if (!row) return;
+    if (typeof row._tcCancelFade === 'function') {
+      const fn = row._tcCancelFade;
+      row._tcCancelFade = null;
+      fn();
+    }
+  }
+
   function removeGroupedLine(card, line) {
     if (!card || !line) return;
+    cancelRowFade(line);
     promoteHeadInCard(card, line);
     if (line.parentNode === card) {
       card.removeChild(line);
@@ -495,16 +505,28 @@
     const isLike = String(entry.kind || '').toLowerCase() === 'like';
     const parsedAction = parseActionMessage(entry);
     const isAction = parsedAction.isAction;
-    const plat = (entry.platform || 'chat').toLowerCase();
+    const plat = String(entry.platform || 'chat').trim().toLowerCase() || 'chat';
     const groupKey = opts.groupMessages ? chatGroupKey(entry) : '';
     const scheduleFade = typeof opts.scheduleFade === 'function' ? opts.scheduleFade : null;
     const cancelFade = typeof opts.cancelFade === 'function' ? opts.cancelFade : null;
     const fullFadeMs = typeof opts.fullFadeMs === 'number' && opts.fullFadeMs > 0 ? opts.fullFadeMs : remMs;
+    const normUserId = String(entry.user_id || '').trim().toLowerCase();
+    const normUserName = String(entry.user_name || entry.username || '').trim().replace(/^@/, '').toLowerCase();
+    const normKind = String(entry.kind || 'message').trim().toLowerCase() || 'message';
+    const normSessionId = String(Number(entry.session_id || 0) || 0);
+    const parsedCreatedMs = entry.created_at ? Date.parse(entry.created_at) : NaN;
+    const normCreatedAtMs = Number.isFinite(parsedCreatedMs) && parsedCreatedMs > 0 ? String(Math.floor(parsedCreatedMs)) : '0';
 
     if (!groupKey) {
       const div = document.createElement('div');
       div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '') + msgExtraClasses(entry);
       div.dataset.id = entry.id || '';
+      div.dataset.platform = plat;
+      div.dataset.kind = normKind;
+      div.dataset.sessionId = normSessionId;
+      div.dataset.createdAtMs = normCreatedAtMs;
+      div.dataset.userId = normUserId;
+      div.dataset.userName = normUserName;
       div.appendChild(buildChatStatus(entry, isLike, opts.outcomeIcon));
       const head = buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars, opts.token || '');
       while (head.firstChild) {
@@ -514,7 +536,7 @@
       if (remMs > 0 && scheduleFade) {
         let fadeOutId = null;
         let removeId = null;
-        const armRowFade = function(delayMs) {
+        const clearTimers = function() {
           if (fadeOutId !== null && cancelFade) {
             cancelFade(fadeOutId);
             fadeOutId = null;
@@ -523,9 +545,13 @@
             cancelFade(removeId);
             removeId = null;
           }
+        };
+        const armRowFade = function(delayMs) {
+          clearTimers();
           div.classList.remove('fading');
           fadeOutId = scheduleFade(function() {
             fadeOutId = null;
+            if (!div.parentNode) return;
             div.classList.add('fading');
             removeId = scheduleFade(function() {
               removeId = null;
@@ -533,6 +559,7 @@
             }, 350);
           }, delayMs);
         };
+        div._tcCancelFade = clearTimers;
         div._tcRescheduleFade = function() {
           if (div.parentNode) {
             armRowFade(fullFadeMs > 0 ? fullFadeMs : remMs);
@@ -555,6 +582,12 @@
     const line = document.createElement('div');
     line.className = 'msg-line';
     line.dataset.id = entry.id || '';
+    line.dataset.platform = plat;
+    line.dataset.kind = normKind;
+    line.dataset.sessionId = normSessionId;
+    line.dataset.createdAtMs = normCreatedAtMs;
+    line.dataset.userId = normUserId;
+    line.dataset.userName = normUserName;
     line.dataset.isAction = isAction ? '1' : '0';
     const st = buildChatStatus(entry, isLike, opts.outcomeIcon);
     line.appendChild(st);
@@ -594,16 +627,34 @@
 
     if (remMs > 0 && scheduleFade) {
       const targetCard = card;
-      scheduleFade(function() {
+      let lineFadeOutId = null;
+      let lineRemoveId = null;
+      line._tcCancelFade = function() {
+        if (lineFadeOutId !== null && cancelFade) {
+          cancelFade(lineFadeOutId);
+          lineFadeOutId = null;
+        }
+        if (lineRemoveId !== null && cancelFade) {
+          cancelFade(lineRemoveId);
+          lineRemoveId = null;
+        }
+      };
+      lineFadeOutId = scheduleFade(function() {
+        lineFadeOutId = null;
+        if (line.parentNode !== targetCard) return;
         const activeLines = targetCard.querySelectorAll('.msg-line:not(.fading)').length;
         if (activeLines <= 1) {
           targetCard.classList.add('fading');
-          scheduleFade(function() {
+          lineRemoveId = scheduleFade(function() {
+            lineRemoveId = null;
+            if (line.parentNode !== targetCard) return;
             if (targetCard.parentNode) targetCard.parentNode.removeChild(targetCard);
           }, 350);
         } else {
           line.classList.add('fading');
-          scheduleFade(function() {
+          lineRemoveId = scheduleFade(function() {
+            lineRemoveId = null;
+            if (line.parentNode !== targetCard) return;
             removeGroupedLine(targetCard, line);
           }, 350);
         }
@@ -643,6 +694,113 @@
       row._tcRescheduleFade();
     }
     return true;
+  }
+
+  function removeChatRow(row) {
+    if (!row) return;
+    cancelRowFade(row);
+    if (row.classList && row.classList.contains('msg-line') && row.parentNode && row.parentNode.classList && row.parentNode.classList.contains('msg-grouped')) {
+      removeGroupedLine(row.parentNode, row);
+      return;
+    }
+    if (row.parentNode) {
+      row.parentNode.removeChild(row);
+    }
+  }
+
+  function removeChatMessage(feed, eventId) {
+    if (!feed || !eventId) return false;
+    const row = feed.querySelector('[data-id="' + CSS.escape(eventId) + '"]');
+    if (!row) return false;
+    removeChatRow(row);
+    return true;
+  }
+
+  function rowMatchesSession(row, sessionId, sinceUnixMs) {
+    const targetSID = Number(sessionId || 0);
+    const rowSID = Number((row && row.dataset && row.dataset.sessionId) || 0);
+    if (targetSID > 0) {
+      return rowSID === targetSID;
+    }
+    const sinceMs = Number(sinceUnixMs || 0);
+    if (sinceMs > 0) {
+      const rowCreatedMs = Number((row && row.dataset && row.dataset.createdAtMs) || 0);
+      return rowCreatedMs >= sinceMs;
+    }
+    return false;
+  }
+
+  function removeChatUser(feed, platform, targetUserId, targetUserName, sessionId, sinceUnixMs) {
+    if (!feed) return 0;
+    const plat = String(platform || '').trim().toLowerCase();
+    const cleanId = String(targetUserId || '').trim().toLowerCase();
+    const cleanName = String(targetUserName || '').trim().replace(/^@/, '').toLowerCase();
+    if (!cleanId && !cleanName) return 0;
+    let removed = 0;
+    const rows = Array.from(feed.querySelectorAll('.msg-line, .msg:not(.msg-grouped)'));
+    rows.forEach(function(row) {
+      if (plat && String(row.dataset.platform || '').toLowerCase() !== plat) return;
+      if (String(row.dataset.kind || 'message').toLowerCase() !== 'message') return;
+      if (!rowMatchesSession(row, sessionId, sinceUnixMs)) return;
+      const uid = String(row.dataset.userId || '').trim().toLowerCase();
+      const uname = String(row.dataset.userName || '').trim().replace(/^@/, '').toLowerCase();
+      let matched = false;
+      if (cleanId && cleanName && cleanId !== cleanName) {
+        matched = (uid !== '' && uid === cleanId) || (uid === '' && uname === cleanName);
+      } else if (cleanId && !cleanName) {
+        matched = uid === cleanId;
+      } else if (cleanName && !cleanId) {
+        matched = uname === cleanName;
+      } else {
+        matched = uid === cleanId || uname === cleanName;
+      }
+      if (matched) {
+        removeChatRow(row);
+        removed++;
+      }
+    });
+    return removed;
+  }
+
+  function clearChatPlatform(feed, platform, sessionId, sinceUnixMs) {
+    if (!feed) return 0;
+    const plat = String(platform || '').trim().toLowerCase();
+    if (!plat) return 0;
+    let removed = 0;
+    const rows = Array.from(feed.querySelectorAll('.msg-line, .msg:not(.msg-grouped)'));
+    rows.forEach(function(row) {
+      if (String(row.dataset.platform || '').toLowerCase() !== plat) return;
+      if (String(row.dataset.kind || 'message').toLowerCase() !== 'message') return;
+      if (!rowMatchesSession(row, sessionId, sinceUnixMs)) return;
+      removeChatRow(row);
+      removed++;
+    });
+    return removed;
+  }
+
+  function handleChatModerationEvent(feed, ev) {
+    if (!ev) return false;
+    if (ev.kind === 'outcome' && ev.event_id && ev.update) {
+      const out = String(ev.update.outcome || '').trim().toLowerCase();
+      if (out === 'dropped_moderation' || out === 'held_for_review' || out === 'moderation_event') {
+        removeChatMessage(feed, ev.event_id);
+        return true;
+      }
+      return false;
+    }
+    if (ev.kind === 'moderation' && ev.moderation) {
+      const mod = ev.moderation;
+      const act = String(mod.action || '').trim().toLowerCase();
+      if (act === 'delete_message') {
+        removeChatMessage(feed, mod.target_message_id);
+      } else if (act === 'ban_user') {
+        removeChatUser(feed, mod.platform, mod.target_user_id, mod.target_user_name, mod.session_id, mod.since_unix_ms);
+      } else if (act === 'clear_chat') {
+        clearChatPlatform(feed, mod.platform, mod.session_id, mod.since_unix_ms);
+      }
+      return true;
+    }
+    return false;
   }
 
   function createLikeTickerController(opts) {
@@ -753,6 +911,10 @@
     chatGroupKey: chatGroupKey,
     appendChatMessage: appendChatMessage,
     updateChatMessage: updateChatMessage,
+    removeChatMessage: removeChatMessage,
+    removeChatUser: removeChatUser,
+    clearChatPlatform: clearChatPlatform,
+    handleChatModerationEvent: handleChatModerationEvent,
     createLikeTickerController: createLikeTickerController
   };
 })();

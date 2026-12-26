@@ -334,11 +334,9 @@ func ParseEventSubModeration(subType string, eventRaw json.RawMessage, fallbackC
 		if err := json.Unmarshal(eventRaw, &ce); err != nil {
 			return nil, err
 		}
-		target := strings.ToLower(strings.TrimSpace(ce.TargetUserLogin))
-		if target == "" {
-			target = strings.TrimSpace(ce.TargetUserID)
-		}
-		if target == "" {
+		targetLogin := strings.ToLower(strings.TrimSpace(ce.TargetUserLogin))
+		targetID := strings.TrimSpace(ce.TargetUserID)
+		if targetID == "" && targetLogin == "" {
 			return nil, nil
 		}
 		ch := cleanChannelName(ce.BroadcasterUserLogin)
@@ -346,11 +344,12 @@ func ParseEventSubModeration(subType string, eventRaw json.RawMessage, fallbackC
 			ch = fallbackChannel
 		}
 		return &chat.ModerationEvent{
-			Platform:     "twitch",
-			Channel:      ch,
-			Action:       chat.ModActionBanUser,
-			TargetUserID: target,
-			Timestamp:    time.Now(),
+			Platform:       "twitch",
+			Channel:        ch,
+			Action:         chat.ModActionBanUser,
+			TargetUserID:   targetID,
+			TargetUserName: targetLogin,
+			Timestamp:      time.Now(),
 		}, nil
 
 	case "channel.chat.clear":

@@ -291,6 +291,7 @@ func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID stri
 		}
 	}
 	filter := eventlog.FilterFromPreset(preset, sessionID, excluded, limit)
+	filter.ExcludeModerated = true
 	if fromTime != nil {
 		filter.From = fromTime
 	}
@@ -1026,12 +1027,12 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 		return unsubEphemeral
 	}
 	unsubLog := elog.Subscribe(func(ev eventlog.LiveUpdate) {
-		_, _, filter := s.resolveOverlayPresetAndFilter(context.Background(), presetID, 100)
 		switch ev.Kind {
 		case eventlog.LiveUpdateAppend:
 			if ev.Entry == nil {
 				return
 			}
+			_, _, filter := s.resolveOverlayPresetAndFilter(context.Background(), presetID, 100)
 			if filter.SessionID > 0 && ev.Entry.SessionID > filter.SessionID {
 				filter.SessionID = ev.Entry.SessionID
 			}
@@ -1051,6 +1052,7 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 				Update:  &upd,
 			})
 		case eventlog.LiveUpdateUpdate:
+			_, _, filter := s.resolveOverlayPresetAndFilter(context.Background(), presetID, 100)
 			if ev.Entry != nil {
 				if filter.SessionID > 0 && ev.Entry.SessionID > filter.SessionID {
 					filter.SessionID = ev.Entry.SessionID

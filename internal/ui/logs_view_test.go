@@ -27,6 +27,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
@@ -3873,4 +3874,95 @@ func TestPushInMemoryEntryTruncatesOversizedSliceAndClearsCaches(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestLiveLogCardOBSOverlayBadge(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.Enabled = true
+	cfg.WebSocket.ChatOverlayEnabled = false
+	cfg.WebSocket.ChatOverlayPresetID = "default-latest-session"
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	w := testApp.NewWindow("OBS Overlay Badge Test")
+	defer w.Close()
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetSession(sess)
+	sv.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	sv.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	_ = sv.Build()
+	sv.EnsureTabBuilt(sv.obsTabItem)
+
+	lv := sv.logsView
+	if lv == nil {
+		lv = NewLogsView(w, sess)
+		sv.logsView = lv
+	}
+	_ = lv.Build()
+
+	var findCard func(obj fyne.CanvasObject, title string) *SectionCard
+	findCard = func(obj fyne.CanvasObject, title string) *SectionCard {
+		if card, ok := obj.(*SectionCard); ok && card.Title == title {
+			return card
+		}
+		if box, ok := obj.(*liveLogCardBox); ok {
+			return findCard(box.child, title)
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				if found := findCard(child, title); found != nil {
+					return found
+				}
+			}
+		}
+		return nil
+	}
+	findCardByTitle := func(title string) *SectionCard {
+		return findCard(lv.liveLogsCardsBox, title)
+	}
+
+	// 1. Disabled overlay: no card shows the OBS Chat Overlay badge
+	c1 := findCardByTitle("Latest Session")
+	c2 := findCardByTitle("All Events")
+	if c1 == nil || c2 == nil {
+		t.Fatalf("expected both default Live Log cards, got c1=%v c2=%v", c1, c2)
+	}
+	if c1.HeaderRight != nil || c2.HeaderRight != nil {
+		t.Fatalf("expected no OBS Chat Overlay badge when ChatOverlayEnabled=false")
+	}
+
+	// 2. Enabling via Settings checkbox moves badge onto Latest Session without manual refresh
+	sv.wsChatOverlayCheck.SetChecked(true)
+	c1 = findCardByTitle("Latest Session")
+	c2 = findCardByTitle("All Events")
+	if c1.HeaderRight == nil || c1.AccentColor != colorSuccessGreen {
+		t.Fatalf("expected Latest Session card to show OBS Chat Overlay badge and green accent")
+	}
+	if c2.HeaderRight != nil || c2.AccentColor == colorSuccessGreen {
+		t.Fatalf("expected All Events card NOT to show OBS Chat Overlay badge")
+	}
+
+	// 3. Switching preset via Settings dropdown moves badge immediately without manual refresh
+	sv.wsChatOverlayPresetSelect.SetSelected("All Events")
+	c1 = findCardByTitle("Latest Session")
+	c2 = findCardByTitle("All Events")
+	if c1.HeaderRight != nil || c1.AccentColor == colorSuccessGreen {
+		t.Fatalf("expected Latest Session card badge cleared after switch")
+	}
+	if c2.HeaderRight == nil || c2.AccentColor != colorSuccessGreen {
+		t.Fatalf("expected All Events card to show OBS Chat Overlay badge after switch")
+	}
+
+	// 4. Disabling via Settings checkbox clears all badges
+	sv.wsChatOverlayCheck.SetChecked(false)
+	c1 = findCardByTitle("Latest Session")
+	c2 = findCardByTitle("All Events")
+	if c1.HeaderRight != nil || c2.HeaderRight != nil {
+		t.Fatalf("expected all badges cleared when ChatOverlayEnabled=false")
+	}
 }

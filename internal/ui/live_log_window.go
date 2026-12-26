@@ -52,17 +52,18 @@ func (v *LogsView) effectiveLiveLogPresets() []config.LiveLogPreset {
 }
 
 type liveLogCardModel struct {
-	preset    config.LiveLogPreset
-	loggingOn bool
-	sig       string
+	preset          config.LiveLogPreset
+	loggingOn       bool
+	isOverlaySource bool
+	sig             string
 }
 
-func liveLogCardSignature(p config.LiveLogPreset, loggingOn bool) string {
-	return fmt.Sprintf("%q|%q|%q|%q|%q|%q|%q|%q|%t|%t|%t|%t|%d|%q|%q|%q|%t",
+func liveLogCardSignature(p config.LiveLogPreset, loggingOn bool, isOverlaySource bool) string {
+	return fmt.Sprintf("%q|%q|%q|%q|%q|%q|%q|%q|%t|%t|%t|%t|%d|%q|%q|%q|%t|%t",
 		p.ID, p.Name, p.SessionMode, p.Platform, p.EventType, p.Outcome,
 		p.UserQuery, p.TextQuery,
 		p.HideBots, p.ShowSummary, p.ShowChatInput, p.ShowSTT,
-		p.ChatScale, p.ScrollDirection, p.SummaryPosition, p.GroupMessages, loggingOn)
+		p.ChatScale, p.ScrollDirection, p.SummaryPosition, p.GroupMessages, loggingOn, isOverlaySource)
 }
 
 func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
@@ -88,7 +89,7 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 	v.liveLogsKeyed = NewKeyedContainer(
 		v.liveLogsCardsBox,
 		func(_ string, m liveLogCardModel) fyne.CanvasObject {
-			return v.buildLiveLogPresetCard(m.preset, m.loggingOn)
+			return v.buildLiveLogPresetCard(m.preset, m.loggingOn, m.isOverlaySource)
 		},
 		func(obj fyne.CanvasObject, _ string, m liveLogCardModel) {
 			holder, ok := obj.(*fyne.Container)
@@ -99,7 +100,7 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 			if cardBox, ok := holder.Objects[0].(*liveLogCardBox); ok && cardBox.sig == m.sig {
 				return
 			}
-			holder.Objects = []fyne.CanvasObject{v.buildLiveLogPresetCardBox(m.preset, m.loggingOn, m.sig)}
+			holder.Objects = []fyne.CanvasObject{v.buildLiveLogPresetCardBox(m.preset, m.loggingOn, m.isOverlaySource, m.sig)}
 			holder.Refresh()
 		},
 	)
@@ -148,12 +149,12 @@ func (b *liveLogCardBox) CreateRenderer() fyne.WidgetRenderer {
 	return widget.NewSimpleRenderer(b.child)
 }
 
-func (v *LogsView) buildLiveLogPresetCard(preset config.LiveLogPreset, loggingOn bool) fyne.CanvasObject {
-	sig := liveLogCardSignature(preset, loggingOn)
-	return container.NewStack(v.buildLiveLogPresetCardBox(preset, loggingOn, sig))
+func (v *LogsView) buildLiveLogPresetCard(preset config.LiveLogPreset, loggingOn bool, isOverlaySource bool) fyne.CanvasObject {
+	sig := liveLogCardSignature(preset, loggingOn, isOverlaySource)
+	return container.NewStack(v.buildLiveLogPresetCardBox(preset, loggingOn, isOverlaySource, sig))
 }
 
-func (v *LogsView) buildLiveLogPresetCardBox(preset config.LiveLogPreset, loggingOn bool, sig string) *liveLogCardBox {
+func (v *LogsView) buildLiveLogPresetCardBox(preset config.LiveLogPreset, loggingOn bool, isOverlaySource bool, sig string) *liveLogCardBox {
 	p := preset
 	openBtn := widget.NewButtonWithIcon("Open Window", theme.VisibilityIcon(), func() {
 		v.OpenLiveLogWindow(p)
@@ -233,6 +234,10 @@ func (v *LogsView) buildLiveLogPresetCardBox(preset config.LiveLogPreset, loggin
 	)
 	cardBody := newPaddingBox(0, 2, 0, 2, container.NewBorder(nil, nil, container.NewCenter(pillsRow), container.NewCenter(actions), nil))
 	card := NewSectionCard(p.Name, "", cardBody)
+	if isOverlaySource {
+		card.SetHeaderRight(NewBadgePill("OBS Chat Overlay", badgeEmerald))
+		card.AccentColor = colorSuccessGreen
+	}
 	box := &liveLogCardBox{
 		sig:   sig,
 		child: newPaddingBox(0, 3, 0, 3, card),
@@ -247,19 +252,27 @@ func (v *LogsView) refreshLiveLogCards() {
 	}
 	presets := v.effectiveLiveLogPresets()
 	loggingOn := true
+	chatOverlayActive := false
+	activeOverlayPresetID := ""
 	if v.session != nil {
 		if cfg := v.session.ConfigSnapshot(); cfg != nil {
 			loggingOn = cfg.Logging.Enabled
+			if cfg.Logging.Enabled && cfg.WebSocket.ChatOverlayEnabled {
+				chatOverlayActive = true
+				activeOverlayPresetID = cfg.ResolveLiveLogPreset(cfg.WebSocket.ChatOverlayPresetID).ID
+			}
 		}
 	}
 	items := make([]KeyedItem[string, liveLogCardModel], 0, len(presets))
 	for _, p := range presets {
+		isOverlaySource := chatOverlayActive && activeOverlayPresetID != "" && p.ID == activeOverlayPresetID
 		items = append(items, KeyedItem[string, liveLogCardModel]{
 			Key: p.ID,
 			Data: liveLogCardModel{
-				preset:    p,
-				loggingOn: loggingOn,
-				sig:       liveLogCardSignature(p, loggingOn),
+				preset:          p,
+				loggingOn:       loggingOn,
+				isOverlaySource: isOverlaySource,
+				sig:             liveLogCardSignature(p, loggingOn, isOverlaySource),
 			},
 		})
 	}

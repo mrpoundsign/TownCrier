@@ -202,13 +202,14 @@ func TestConnectorModerationHandling(t *testing.T) {
 
 	// 2. Ban user
 	conn.handleClearChat(twitch.ClearChatMessage{
+		TargetUserID:   "98765",
 		TargetUsername: "troll_user",
 	})
 
 	if len(modEvents) != 2 {
 		t.Fatalf("expected 2 mod events, got %d", len(modEvents))
 	}
-	if modEvents[1].Action != chat.ModActionBanUser || modEvents[1].TargetUserID != "troll_user" {
+	if modEvents[1].Action != chat.ModActionBanUser || modEvents[1].TargetUserID != "98765" || modEvents[1].TargetUserName != "troll_user" {
 		t.Errorf("unexpected ban user event: %+v", modEvents[1])
 	}
 

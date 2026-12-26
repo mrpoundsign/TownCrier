@@ -3,6 +3,7 @@ package eventlog
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -1914,3 +1915,153 @@ func TestManagerUpdateContentUpdatesFTSAndSubscribers(t *testing.T) {
 		t.Fatalf("unexpected live updates: %+v", updates)
 	}
 }
+
+func TestSQLiteExcludeModeratedAndBulkMark(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backend, err := NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := NewManager(RetentionPolicy{}, backend)
+	defer func() { _ = mgr.Close() }()
+
+	sess1, err := mgr.StartSession(ctx, time.Now().UTC(), "twitch", "streamer")
+	if err != nil {
+		t.Fatalf("StartSession 1: %v", err)
+	}
+	sess2, err := mgr.StartSession(ctx, time.Now().UTC().Add(time.Minute), "twitch", "streamer")
+	if err != nil {
+		t.Fatalf("StartSession 2: %v", err)
+	}
+
+	now := time.Now().UTC()
+	entries := []*Entry{
+		{ID: "s1-troll", SessionID: sess1.ID, CreatedAt: now, Platform: "twitch", Kind: "message", UserID: "200", UserName: "troll", RawText: "old session msg", PassedFilters: true, Spoken: true, Outcome: OutcomeSpoken},
+		{ID: "s2-troll-1", SessionID: sess2.ID, CreatedAt: now.Add(time.Second), Platform: "twitch", Kind: "message", UserID: "200", UserName: "Troll", RawText: "bad 1", PassedFilters: true, Spoken: true, Outcome: OutcomeSpoken},
+		{ID: "s2-troll-2", SessionID: sess2.ID, CreatedAt: now.Add(2 * time.Second), Platform: "twitch", Kind: "message", UserID: "", UserName: "@troll", RawText: "bad 2 legacy", PassedFilters: true, Spoken: false, Outcome: OutcomeQueued},
+		{ID: "s2-collision", SessionID: sess2.ID, CreatedAt: now.Add(2500 * time.Millisecond), Platform: "twitch", Kind: "message", UserID: "300", UserName: "200", RawText: "innocent numeric username", PassedFilters: true, Spoken: true, Outcome: OutcomeSpoken},
+		{ID: "s2-troll-sub", SessionID: sess2.ID, CreatedAt: now.Add(3 * time.Second), Platform: "twitch", Kind: "sub", UserID: "200", UserName: "troll", RawText: "subbed", IsPaidOrEvent: true, PassedFilters: true, Spoken: true, Outcome: OutcomeSpoken},
+		{ID: "s2-good-tw", SessionID: sess2.ID, CreatedAt: now.Add(4 * time.Second), Platform: "twitch", Kind: "message", UserID: "301", UserName: "alice", RawText: "hi twitch", PassedFilters: true, Spoken: true, Outcome: OutcomeSpoken},
+		{ID: "s2-good-yt", SessionID: sess2.ID, CreatedAt: now.Add(5 * time.Second), Platform: "youtube", Kind: "message", UserID: "200", UserName: "troll", RawText: "hi youtube", PassedFilters: true, Spoken: true, Outcome: OutcomeSpoken},
+		{ID: "s2-held", SessionID: sess2.ID, CreatedAt: now.Add(6 * time.Second), Platform: "twitch", Kind: "message", UserID: "400", UserName: "bob", RawText: "held", Outcome: OutcomeHeldForReview},
+		{ID: "s2-mod", SessionID: sess2.ID, CreatedAt: now.Add(7 * time.Second), Platform: "twitch", Kind: " Moderation ", UserID: "200", UserName: "troll", RawText: "Moderation action: delete_message", Outcome: OutcomeSpoken},
+	}
+	for _, e := range entries {
+		if err := mgr.Append(ctx, e); err != nil {
+			t.Fatalf("Append %s: %v", e.ID, err)
+		}
+	}
+
+	var resetCount int
+	var outcomeCount int
+	unsub := mgr.Subscribe(func(ev LiveUpdate) {
+		switch ev.Kind {
+		case LiveUpdateReset:
+			resetCount++
+		case LiveUpdateOutcome:
+			outcomeCount++
+		}
+	})
+	defer unsub()
+
+	// ExcludeModerated filters held & whitespace/mixed-case moderation rows in SQLite with accurate TotalCount and Limit
+	resEx, err := mgr.Query(ctx, QueryFilter{SessionID: sess2.ID, ExcludeModerated: true, Limit: 2})
+	if err != nil {
+		t.Fatalf("Query ExcludeModerated: %v", err)
+	}
+	if resEx.TotalCount != 6 {
+		t.Fatalf("expected TotalCount=6 excluding held & padded-kind mod rows, got %d", resEx.TotalCount)
+	}
+	if len(resEx.Entries) != 2 || resEx.Entries[0].ID != "s2-good-yt" || resEx.Entries[1].ID != "s2-good-tw" {
+		t.Fatalf("unexpected ExcludeModerated limit page: %+v", resEx.Entries)
+	}
+
+	// Unscoped sessionID==0 with zero since MUST refuse to wipe historical sessions
+	if n, err := mgr.MarkPlatformModerated(ctx, 0, time.Time{}, "twitch", "should skip"); err != nil || n != 0 {
+		t.Fatalf("expected unscoped MarkPlatformModerated to affect 0 rows, got n=%d err=%v", n, err)
+	}
+	if n, err := mgr.MarkUserModerated(ctx, 0, time.Time{}, "twitch", "200", "troll", "should skip"); err != nil || n != 0 {
+		t.Fatalf("expected unscoped MarkUserModerated to affect 0 rows, got n=%d err=%v", n, err)
+	}
+
+	// MarkUserModerated keeps user_id and user_name namespaces separate:
+	// matches s2-troll-1 (user_id=200) and s2-troll-2 (empty user_id, @troll),
+	// does NOT touch s2-collision (user_id=300, user_name=200), sub, youtube, or sess1.
+	modCount, err := mgr.MarkUserModerated(ctx, sess2.ID, time.Time{}, "twitch", "200", "@troll", "Timed out (600s)")
+	if err != nil {
+		t.Fatalf("MarkUserModerated: %v", err)
+	}
+	if modCount != 2 {
+		t.Fatalf("expected 2 updated rows from MarkUserModerated (excluding numeric username collision), got %d", modCount)
+	}
+	if resetCount != 1 || outcomeCount != 0 {
+		t.Fatalf("expected 1 LiveUpdateReset and 0 per-row LiveUpdateOutcome, got reset=%d outcome=%d", resetCount, outcomeCount)
+	}
+
+	// A late spoken UpdateOutcome must NOT undo OutcomeDroppedModeration.
+	if err := mgr.UpdateOutcome(ctx, "s2-troll-1", OutcomeUpdate{Spoken: true, Outcome: OutcomeSpoken, OutcomeDetail: "late"}); err != nil {
+		t.Fatalf("UpdateOutcome late spoken: %v", err)
+	}
+	resCheck, err := mgr.Query(ctx, QueryFilter{SessionID: sess2.ID, ExcludeModerated: true, Limit: 20})
+	if err != nil {
+		t.Fatalf("Query after late UpdateOutcome: %v", err)
+	}
+	for _, e := range resCheck.Entries {
+		if e.ID == "s2-troll-1" {
+			t.Fatalf("late UpdateOutcome resurrected moderated row s2-troll-1")
+		}
+	}
+
+	// MarkPlatformModerated with sessionID==0 and since floor affects only messages >= since
+	clrCount, err := mgr.MarkPlatformModerated(ctx, 0, now.Add(3500*time.Millisecond), "twitch", "Chat cleared by moderator")
+	if err != nil {
+		t.Fatalf("MarkPlatformModerated(since): %v", err)
+	}
+	if clrCount != 1 {
+		t.Fatalf("expected 1 row cleared >= since (s2-good-tw), got %d", clrCount)
+	}
+	// Now clear remaining sess2 twitch message (s2-collision) using explicit sessionID
+	clrCount2, err := mgr.MarkPlatformModerated(ctx, sess2.ID, time.Time{}, "twitch", "Chat cleared by moderator")
+	if err != nil {
+		t.Fatalf("MarkPlatformModerated(sess2): %v", err)
+	}
+	if clrCount2 != 1 {
+		t.Fatalf("expected 1 row cleared in sess2 (s2-collision), got %d", clrCount2)
+	}
+
+	resAfter, err := mgr.Query(ctx, QueryFilter{SessionID: sess2.ID, ExcludeModerated: true, Limit: 20})
+	if err != nil {
+		t.Fatalf("Query after clear: %v", err)
+	}
+	gotIDs := make(map[string]bool)
+	for _, e := range resAfter.Entries {
+		gotIDs[e.ID] = true
+	}
+	if !gotIDs["s2-troll-sub"] || !gotIDs["s2-good-yt"] || len(gotIDs) != 2 {
+		t.Fatalf("expected only s2-troll-sub and s2-good-yt to remain visible, got %v", gotIDs)
+	}
+	// Prior session message must be untouched
+	resS1, err := mgr.Query(ctx, QueryFilter{SessionID: sess1.ID, ExcludeModerated: true, Limit: 10})
+	if err != nil {
+		t.Fatalf("Query s1: %v", err)
+	}
+	if resS1.TotalCount != 1 || resS1.Entries[0].ID != "s1-troll" {
+		t.Fatalf("expected s1-troll untouched, got %+v", resS1.Entries)
+	}
+
+	// Non-SQLite primary backend returns ErrBulkModerationUnsupported instead of silent no-op
+	nonSQLMgr := NewManager(RetentionPolicy{}, nonSQLiteSink{})
+	defer func() { _ = nonSQLMgr.Close() }()
+	if _, err := nonSQLMgr.MarkPlatformModerated(ctx, sess2.ID, time.Time{}, "twitch", "clear"); !errors.Is(err, ErrBulkModerationUnsupported) {
+		t.Fatalf("expected ErrBulkModerationUnsupported, got %v", err)
+	}
+	if _, err := nonSQLMgr.MarkUserModerated(ctx, sess2.ID, time.Time{}, "twitch", "200", "troll", "ban"); !errors.Is(err, ErrBulkModerationUnsupported) {
+		t.Fatalf("expected ErrBulkModerationUnsupported, got %v", err)
+	}
+}
+
+type nonSQLiteSink struct{ BaseSink }
+
+func (nonSQLiteSink) Name() string { return "noop" }
+func (nonSQLiteSink) Append(context.Context, *Entry) error { return nil }

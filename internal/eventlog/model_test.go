@@ -207,3 +207,44 @@ func TestEntryMatchesFilterExcludedUsersPlatformAware(t *testing.T) {
 		t.Error("expected globalbot to be excluded on kick")
 	}
 }
+
+func TestEntryMatchesFilterExcludeModerated(t *testing.T) {
+	f := QueryFilter{ExcludeModerated: true}
+
+	excluded := []Entry{
+		{ID: "h1", Kind: "message", Outcome: OutcomeHeldForReview},
+		{ID: "d1", Kind: "message", Outcome: OutcomeDroppedModeration},
+		{ID: "m1", Kind: "moderation", Outcome: OutcomeModerationEvent},
+		{ID: "m2", Kind: "Moderation", Outcome: OutcomeSpoken},
+		{ID: "m3", Kind: "message", Outcome: OutcomeModerationEvent},
+	}
+	for _, e := range excluded {
+		if EntryMatchesFilter(e, f) {
+			t.Errorf("expected entry %+v to be excluded when ExcludeModerated=true", e)
+		}
+	}
+
+	// Even when KindFilter or OutcomeMode explicitly requests moderation, ExcludeModerated still wins.
+	modPreset := QueryFilter{KindFilter: "moderation", OutcomeMode: FilterOutcomeModeration, ExcludeModerated: true}
+	for _, e := range excluded {
+		if EntryMatchesFilter(e, modPreset) {
+			t.Errorf("expected entry %+v to be excluded even under moderation preset when ExcludeModerated=true", e)
+		}
+	}
+
+	allowed := []Entry{
+		{ID: "ok1", Kind: "message", Outcome: OutcomeSpoken, Spoken: true},
+		{ID: "ok2", Kind: "message", Outcome: OutcomeQueued},
+		{ID: "ok3", Kind: "sub", Outcome: OutcomeSpoken, Spoken: true},
+		{ID: "ok4", Kind: "stt", Outcome: OutcomeSTT},
+	}
+	for _, e := range allowed {
+		f2 := f
+		if e.Kind == "stt" {
+			f2.ShowSTT = true
+		}
+		if !EntryMatchesFilter(e, f2) {
+			t.Errorf("expected entry %+v to remain visible when ExcludeModerated=true", e)
+		}
+	}
+}
