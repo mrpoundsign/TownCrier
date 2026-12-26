@@ -73,7 +73,6 @@
     const params = new URLSearchParams(window.location.search);
     const pluginUUID = String(opts.pluginUUID || parsePluginUUID(window.location.pathname) || '').trim();
     const widgetId = String(opts.widgetId || params.get('widget') || '').trim();
-    const token = String(opts.token || params.get('token') || '').trim();
     const embedded = params.get('embedded') === '1';
     const preview = params.get('preview') === '1';
 
@@ -84,7 +83,6 @@
 
     const q = new URLSearchParams();
     if (widgetId) q.set('widget', widgetId);
-    if (token) q.set('token', token);
     const qStr = q.toString();
     const qSuffix = qStr ? ('?' + qStr) : '';
 

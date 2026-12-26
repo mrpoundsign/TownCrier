@@ -149,7 +149,6 @@
 <script>
 (function() {
   const params = new URLSearchParams(window.location.search);
-  const token = params.get('token') || '';
   const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
   const stage = document.getElementById('stage');
   const card = document.getElementById('card');
@@ -168,7 +167,7 @@
   }
 
   function loadStyle() {
-    const styleUrl = '/api/overlay/style' + (token ? '?token=' + encodeURIComponent(token) + '&' : '?') + '_ts=' + Date.now();
+    const styleUrl = '/api/overlay/style?_ts=' + Date.now();
     fetch(styleUrl, { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(st) {
@@ -280,7 +279,7 @@
       activeWS = null;
     }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = proto + '//' + window.location.host + '/ws' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const wsUrl = proto + '//' + window.location.host + '/ws';
     const ws = new WebSocket(wsUrl);
     activeWS = ws;
 
@@ -338,7 +337,7 @@
       clearTimeout(reloadReconnectTimer);
       reloadReconnectTimer = null;
     }
-    const url = '/api/overlay/events' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const url = '/api/overlay/events';
     const es = new EventSource(url);
     reloadES = es;
     es.addEventListener('reload', function() { loadStyle(); });

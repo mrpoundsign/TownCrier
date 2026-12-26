@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/websocket"
 
 	"github.com/mrpoundsign/TownCrier/internal/ws/controlv1"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -598,7 +599,7 @@ func TestPluginOverlayCookieAuthAndFullQueueReload(t *testing.T) {
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 
-	// 2. Loading overlay with ?token= sets HttpOnly SameSite=Strict HMAC cookie (not raw token).
+	// 2. Loading overlay with ?token= sets per-client AES-256-GCM encrypted HttpOnly SameSite=Strict cookie.
 	initResp, err := http.Get(base + "/plugins/com.example.jar/widget-style?widget=jar&token=secret-tok")
 	require.NoError(t, err)
 	_ = initResp.Body.Close()
@@ -615,6 +616,123 @@ func TestPluginOverlayCookieAuthAndFullQueueReload(t *testing.T) {
 	require.Equal(t, http.SameSiteStrictMode, authCookie.SameSite)
 	require.Equal(t, "/", authCookie.Path)
 	require.NotEqual(t, "secret-tok", authCookie.Value)
+
+	// A second client load mints a distinct ciphertext (unique per-client CID + random GCM nonce).
+	initResp2, err := http.Get(base + "/plugins/com.example.jar/widget-style?widget=jar&token=secret-tok")
+	require.NoError(t, err)
+	_ = initResp2.Body.Close()
+	var authCookie2 *http.Cookie
+	for _, c := range initResp2.Cookies() {
+		if c.Name == overlayAuthCookieName {
+			authCookie2 = c
+			break
+		}
+	}
+	require.NotNil(t, authCookie2)
+	require.NotEqual(t, authCookie.Value, authCookie2.Value, "each client must receive a distinct encrypted cookie")
+
+	// 2b. Overlay cookie is rejected on control API endpoints and mutating designer endpoints.
+	for _, path := range []string{"/api/panic", "/api/mode", "/api/bot/run"} {
+		ctrlReq, err := http.NewRequest(http.MethodPost, base+path, nil)
+		require.NoError(t, err)
+		ctrlReq.AddCookie(authCookie)
+		ctrlResp, err := http.DefaultClient.Do(ctrlReq)
+		require.NoError(t, err)
+		_ = ctrlResp.Body.Close()
+		require.Equal(t, http.StatusForbidden, ctrlResp.StatusCode, "overlay cookie must not authorize %s", path)
+	}
+	styleWriteReq, err := http.NewRequest(http.MethodPost, base+"/api/overlay/style", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	styleWriteReq.AddCookie(authCookie)
+	styleWriteResp, err := http.DefaultClient.Do(styleWriteReq)
+	require.NoError(t, err)
+	_ = styleWriteResp.Body.Close()
+	require.Equal(t, http.StatusForbidden, styleWriteResp.StatusCode, "overlay cookie must not save style")
+
+	actionWriteReq, err := http.NewRequest(http.MethodPost, base+"/plugins/com.example.jar/action", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	actionWriteReq.AddCookie(authCookie)
+	actionWriteResp, err := http.DefaultClient.Do(actionWriteReq)
+	require.NoError(t, err)
+	_ = actionWriteResp.Body.Close()
+	require.Equal(t, http.StatusForbidden, actionWriteResp.StatusCode, "overlay cookie must not run plugin designer action")
+
+	// Overlay cookie permits read-only /api/overlay/style GET and read-only /ws.
+	styleReadReq, err := http.NewRequest(http.MethodGet, base+"/api/overlay/style", nil)
+	require.NoError(t, err)
+	styleReadReq.AddCookie(authCookie)
+	styleReadResp, err := http.DefaultClient.Do(styleReadReq)
+	require.NoError(t, err)
+	_ = styleReadResp.Body.Close()
+	require.Equal(t, http.StatusOK, styleReadResp.StatusCode)
+
+	wsCfg, err := websocket.NewConfig("ws://"+srv.Addr()+"/ws", "http://"+srv.Addr())
+	require.NoError(t, err)
+	wsCfg.Header.Set("Cookie", authCookie.Name+"="+authCookie.Value)
+	wsConn, err := websocket.DialConfig(wsCfg)
+	require.NoError(t, err)
+	defer func() { _ = wsConn.Close() }()
+	// Consume initial StateSnapshot.
+	var initMsg string
+	require.NoError(t, websocket.Message.Receive(wsConn, &initMsg))
+	// Mutating command must be rejected on cookie-authenticated overlay WS.
+	require.NoError(t, websocket.Message.Send(wsConn, `{"action":"panic"}`))
+	var cmdResp controlv1.ServerEnvelope
+	var cmdRaw string
+	require.NoError(t, websocket.Message.Receive(wsConn, &cmdRaw))
+	require.NoError(t, json.Unmarshal([]byte(cmdRaw), &cmdResp))
+	require.False(t, cmdResp.GetOk())
+	require.Contains(t, cmdResp.GetError(), "read-only")
+
+	// 2c. Designer cookie allows POST /api/overlay/style, is not downgraded by /overlay/preview?token=,
+	// and is still forbidden on control API endpoints.
+	srv.SetOverlayDesignerEnabled(true)
+	desInitResp, err := http.Get(base + "/overlay/designer?token=secret-tok")
+	require.NoError(t, err)
+	_ = desInitResp.Body.Close()
+	require.Equal(t, http.StatusOK, desInitResp.StatusCode)
+	var designerCookie *http.Cookie
+	for _, c := range desInitResp.Cookies() {
+		if c.Name == overlayAuthCookieName {
+			designerCookie = c
+			break
+		}
+	}
+	require.NotNil(t, designerCookie)
+
+	// Opening /overlay/preview?token= with an existing designer cookie must not emit a downgraded cookie.
+	prevReq, err := http.NewRequest(http.MethodGet, base+"/overlay/preview?token=secret-tok", nil)
+	require.NoError(t, err)
+	prevReq.AddCookie(designerCookie)
+	prevResp, err := http.DefaultClient.Do(prevReq)
+	require.NoError(t, err)
+	_ = prevResp.Body.Close()
+	require.Empty(t, prevResp.Cookies(), "preview load must not downgrade designer cookie")
+
+	desWriteReq, err := http.NewRequest(http.MethodPost, base+"/api/overlay/style", strings.NewReader(`{"style_json":"{}"}`))
+	require.NoError(t, err)
+	desWriteReq.AddCookie(designerCookie)
+	desWriteResp, err := http.DefaultClient.Do(desWriteReq)
+	require.NoError(t, err)
+	_ = desWriteResp.Body.Close()
+	require.Equal(t, http.StatusOK, desWriteResp.StatusCode)
+
+	desCtrlReq, err := http.NewRequest(http.MethodPost, base+"/api/panic", nil)
+	require.NoError(t, err)
+	desCtrlReq.AddCookie(designerCookie)
+	desCtrlResp, err := http.DefaultClient.Do(desCtrlReq)
+	require.NoError(t, err)
+	_ = desCtrlResp.Body.Close()
+	require.Equal(t, http.StatusForbidden, desCtrlResp.StatusCode)
+
+	// 2d. Built-in overlay assets must not append token= to sub-requests.
+	for _, name := range []string{"emotes.js", "sdk.js", "chat.html", "tts.html", "unified.html", "subtitles.html", "preview.html", "designer.html"} {
+		data, err := overlayAssetsFS.ReadFile("overlays/" + name)
+		require.NoError(t, err, "read embedded %s", name)
+		content := string(data)
+		require.NotContains(t, content, "token=", "overlay %s should rely on HttpOnly cookie instead of token=", name)
+		require.NotContains(t, content, "q.set('token'", "overlay %s should rely on HttpOnly cookie instead of q.set('token')", name)
+	}
 
 	// 3. Subsequent media fetch with cookie only (no ?token=) -> 200.
 	cookieReq, err := http.NewRequest(http.MethodGet, mediaURL, nil)
