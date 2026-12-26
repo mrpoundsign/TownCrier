@@ -108,14 +108,16 @@ func TestAvatarStore_FullThumbDiskPersistenceAndExpirySurvival(t *testing.T) {
 	require.Equal(t, thumbData, diskThumb)
 	require.Equal(t, prevHits, hits.Load(), "disk hit must not contact upstream")
 
-	// Reject non-raster/SVG payloads.
+	// Reject non-raster/SVG payloads (reset expired so handler actually serves HTTP 200 SVG).
+	expired.Store(false)
+	hitsBeforeSVG := hits.Load()
 	_, _, _, ok = store.GetOrFetch(ctx, "youtube", "svguser", "full", srv.URL+"/svg", nil)
 	require.False(t, ok)
+	require.Greater(t, hits.Load(), hitsBeforeSVG, "SVG test must actually contact the SVG endpoint")
 
 	// Remember with a fresh valid URL clears prior failure cooldown.
 	_, _, _, ok = store.GetOrFetch(ctx, "youtube", "bob", "full", srv.URL+"/expired", nil)
 	require.False(t, ok)
-	expired.Store(false)
 	store.Remember("youtube", "bob", srv.URL+"/bob.png")
 	bobData, _, _, ok := store.GetOrFetch(ctx, "youtube", "bob", "full", "", nil)
 	require.True(t, ok)
@@ -247,13 +249,7 @@ func TestAvatarStore_URLChangeAcrossRestartAndFormatCleanup(t *testing.T) {
 
 	// New store after restart with changed avatar path AND format (.png -> .jpg).
 	store2.Remember("tiktok", "alice", srv.URL+"/v2/avatar?x-expires=999&x-signature=zzz")
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, statErr := os.Stat(filepath.Join(cacheDir, "full", stem+".jpg")); statErr == nil {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForAvatarFlights(t, store2)
 	_, err = os.Stat(filepath.Join(cacheDir, "full", stem+".jpg"))
 	require.NoError(t, err, "new .jpg file should be written")
 	_, err = os.Stat(filepath.Join(cacheDir, "full", stem+".png"))
@@ -323,10 +319,7 @@ func TestAvatarStore_StaleWhileRevalidateAndFailureRetention(t *testing.T) {
 	require.Equal(t, e1, eFail)
 	require.Equal(t, v1, gotFail)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && hits.Load() == hitsBeforeFail {
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForAvatarFlights(t, store)
 	require.Greater(t, hits.Load(), hitsBeforeFail)
 	stillV1, _, ok := store.PeekCached("twitch", "bob", "full")
 	require.True(t, ok)
@@ -344,15 +337,7 @@ func TestAvatarStore_StaleWhileRevalidateAndFailureRetention(t *testing.T) {
 	})
 	require.True(t, ok)
 	require.Equal(t, v1, imm, "stale-while-revalidate must return cached copy immediately")
-
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		cur, _, found := store.PeekCached("twitch", "bob", "full")
-		if found && bytes.Equal(cur, v2) {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForAvatarFlights(t, store)
 	gotV2, _, ok := store.PeekCached("twitch", "bob", "full")
 	require.True(t, ok)
 	require.Equal(t, v2, gotV2, "background refresh should promote v2")
@@ -449,11 +434,13 @@ func TestAvatarStore_RememberIfMissingAndSSRFAndLegacyFilenameSafety(t *testing.
 	}))
 	defer srv.Close()
 
-	// 1. SSRF guard: default safe client must reject loopback httptest server.
-	safeStore := NewAvatarStore(t.TempDir(), nil)
+	// 1. SSRF guard: pass newSafeAvatarHTTPClient() explicitly so we exercise the real safe dialer
+	// instead of hitting the default-client test shortcut.
+	safeStore := NewAvatarStore(t.TempDir(), newSafeAvatarHTTPClient())
 	defer safeStore.Close()
 	_, _, _, ok := safeStore.GetOrFetch(context.Background(), "tiktok", "ssrf", "full", srv.URL+"/new.png", nil)
-	require.False(t, ok, "default SSRF-safe client should refuse loopback avatar fetch")
+	require.False(t, ok, "SSRF-safe client should refuse loopback avatar fetch")
+	require.Zero(t, hits.Load(), "SSRF-safe dialer must block loopback before any HTTP request arrives")
 	for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1"} {
 		require.True(t, isDisallowedAvatarIP(net.ParseIP(blocked)), "expected %s to be disallowed", blocked)
 	}
@@ -490,4 +477,161 @@ func TestAvatarStore_RememberIfMissingAndSSRFAndLegacyFilenameSafety(t *testing.
 	require.NoError(t, err, "non-hex PNG must be preserved")
 	_, err = os.Stat(legacyHex)
 	require.True(t, os.IsNotExist(err), "32-char hex legacy flat PNG must be removed")
+}
+
+func waitForAvatarFlights(t *testing.T, store *AvatarStore) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		n := len(store.inFlight)
+		store.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for AvatarStore flights to finish")
+}
+
+func TestAvatarStore_HardeningEdgeCases(t *testing.T) {
+	v1 := makeTestPNG(t, 64, 64, color.NRGBA{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF})
+	v2 := makeTestPNG(t, 64, 64, color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF})
+	blockV1 := make(chan struct{})
+	v1Started := make(chan struct{}, 1)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/slow-v1.png":
+			select {
+			case v1Started <- struct{}{}:
+			default:
+			}
+			<-blockV1
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(v1)
+		case "/v2.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(v2)
+		case "/v1.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(v1)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Mid-flight URL change chains a follow-up fetch so latest URL wins.
+	cacheDir := t.TempDir()
+	store := NewAvatarStore(cacheDir, srv.Client())
+	defer store.Close()
+	store.Remember("tiktok", "chain", srv.URL+"/slow-v1.png")
+	<-v1Started
+	store.Remember("tiktok", "chain", srv.URL+"/v2.png")
+	close(blockV1)
+	waitForAvatarFlights(t, store)
+	gotChain, _, ok := store.PeekCached("tiktok", "chain", "full")
+	require.True(t, ok)
+	require.Equal(t, v2, gotChain, "mid-flight URL change should chain and promote v2")
+
+	// 2. Per-URL failure cooldown: repeated Remember(badURL) must NOT bypass cooldown.
+	store.SetRetentionPolicy(50*time.Millisecond, 24*time.Hour, 10*1024*1024)
+	_, _, _, ok = store.GetOrFetch(context.Background(), "youtube", "cool", "full", srv.URL+"/v1.png", nil)
+	require.True(t, ok)
+	store.Remember("youtube", "cool", srv.URL+"/bad-url.png")
+	waitForAvatarFlights(t, store)
+	hitsAfterFirstBad := hits.Load()
+	store.Remember("youtube", "cool", srv.URL+"/bad-url.png")
+	waitForAvatarFlights(t, store)
+	require.Equal(t, hitsAfterFirstBad, hits.Load(), "repeated failure of same new URL must respect cooldown")
+
+	// 3. Stale refresh prefers resolveFn over old remembered URL.
+	_, _, twitchStem, _ := normalizeAvatarPlatformUser("twitch", "res")
+	_, _, _, ok = store.GetOrFetch(context.Background(), "twitch", "res", "full", "", func(context.Context) string {
+		return srv.URL + "/v1.png"
+	})
+	require.True(t, ok)
+	oldTime := time.Now().Add(-2 * time.Second)
+	require.NoError(t, os.Chtimes(filepath.Join(cacheDir, "full", twitchStem+".png"), oldTime, oldTime))
+	store.mu.Lock()
+	ent := store.fullMem[twitchStem]
+	ent.fetchedAt = oldTime
+	store.fullMem[twitchStem] = ent
+	store.mu.Unlock()
+	imm, _, _, ok := store.GetOrFetch(context.Background(), "twitch", "res", "full", "", func(context.Context) string {
+		return srv.URL + "/v2.png"
+	})
+	require.True(t, ok)
+	require.Equal(t, v1, imm)
+	waitForAvatarFlights(t, store)
+	gotRes, _, ok := store.PeekCached("twitch", "res", "full")
+	require.True(t, ok)
+	require.Equal(t, v2, gotRes, "stale refresh must re-resolve via resolveFn")
+
+	// 4. Caller context cancellation must not fail the shared flight or record cooldown.
+	blockCancel := make(chan struct{})
+	cancelStarted := make(chan struct{}, 1)
+	cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case cancelStarted <- struct{}{}:
+		default:
+		}
+		<-blockCancel
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(v2)
+	}))
+	defer cancelSrv.Close()
+	cStore := NewAvatarStore(t.TempDir(), cancelSrv.Client())
+	defer cStore.Close()
+	shortCtx, cancel := context.WithCancel(context.Background())
+	res1 := make(chan bool, 1)
+	res2 := make(chan bool, 1)
+	go func() {
+		_, _, _, got := cStore.GetOrFetch(shortCtx, "kick", "shared", "full", cancelSrv.URL+"/a.png", nil)
+		res1 <- got
+	}()
+	<-cancelStarted
+	go func() {
+		_, _, _, got := cStore.GetOrFetch(context.Background(), "kick", "shared", "full", cancelSrv.URL+"/a.png", nil)
+		res2 <- got
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	require.False(t, <-res1)
+	close(blockCancel)
+	require.True(t, <-res2, "cancelling first caller must not fail second waiter")
+
+	// 5. Invalidate generation prevents an in-flight download from restoring evicted entry.
+	blockInv := make(chan struct{})
+	invStarted := make(chan struct{}, 1)
+	invSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case invStarted <- struct{}{}:
+		default:
+		}
+		<-blockInv
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(v1)
+	}))
+	defer invSrv.Close()
+	iStore := NewAvatarStore(t.TempDir(), invSrv.Client())
+	defer iStore.Close()
+	iStore.Remember("tiktok", "evict", invSrv.URL+"/evict.png")
+	<-invStarted
+	iStore.Invalidate("tiktok", "evict")
+	close(blockInv)
+	waitForAvatarFlights(t, iStore)
+	require.False(t, iStore.Has("tiktok", "evict"), "invalidated flight must not restore evicted avatar")
+
+	// 6. RememberIfMissing after restart retains matching refresh URL without overwriting.
+	restarted := NewAvatarStore(cacheDir, srv.Client())
+	defer restarted.Close()
+	restarted.RememberIfMissing("tiktok", "chain", srv.URL+"/v2.png?x-expires=123")
+	_, _, chainStem, _ := normalizeAvatarPlatformUser("tiktok", "chain")
+	restarted.mu.Lock()
+	retained := restarted.liveURLs[chainStem].url
+	restarted.mu.Unlock()
+	require.Equal(t, srv.URL+"/v2.png?x-expires=123", retained, "matching historical URL should be retained for stale refresh")
 }

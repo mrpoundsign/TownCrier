@@ -472,7 +472,7 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 	defer s.removeOverlayStreamChan(subID)
 
 	stopCh := s.stopChan()
-	authEpochCh := s.authEpochChan()
+	authEpochCh := s.requestAuthEpochChan(r)
 	select {
 	case <-stopCh:
 		return

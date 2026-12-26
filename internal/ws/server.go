@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"net/url"
 	"runtime"
 	"slices"
 	"strings"
@@ -1096,11 +1097,70 @@ func checkTokenAuthWithExpected(r *http.Request, expected string) (ok bool, viaQ
 	return false, false
 }
 
+type authEpochContextKey struct{}
+
+func (s *Server) requestAuthEpochChan(r *http.Request) <-chan struct{} {
+	if r != nil {
+		if ch, ok := r.Context().Value(authEpochContextKey{}).(<-chan struct{}); ok && ch != nil {
+			return ch
+		}
+	}
+	return s.authEpochChan()
+}
+
+func canonicalHostPort(rawHost, scheme string) string {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(h)
+	if err != nil {
+		// Bare host (possibly bracketed IPv6).
+		host = strings.Trim(h, "[]")
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	} else {
+		host = strings.Trim(host, "[]")
+		if port == "" {
+			if scheme == "https" {
+				port = "443"
+			} else {
+				port = "80"
+			}
+		}
+	}
+	return strings.ToLower(net.JoinHostPort(host, port))
+}
+
+func isSameRequestOrigin(r *http.Request, origin string) bool {
+	if r == nil {
+		return false
+	}
+	parsed, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	wantScheme := "http"
+	if r.TLS != nil {
+		wantScheme = "https"
+	}
+	if scheme != wantScheme {
+		return false
+	}
+	originHP := canonicalHostPort(parsed.Host, scheme)
+	reqHP := canonicalHostPort(r.Host, wantScheme)
+	return originHP != "" && originHP == reqHP
+}
+
 func (s *Server) parseCookieAuthWithState(r *http.Request, expected, host string, cookieKey [32]byte) (overlayCookiePayload, bool) {
 	if expected == "" || r == nil {
 		return overlayCookiePayload{}, false
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) && !isSameRequestOrigin(r, origin) {
 		return overlayCookiePayload{}, false
 	}
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
@@ -1173,6 +1233,7 @@ func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.R
 		expected := s.authToken
 		host := s.host
 		cookieKey := s.cookieKey
+		var authEpochCh <-chan struct{} = s.authEpochCh
 		s.mu.RUnlock()
 
 		if expected != "" {
@@ -1229,6 +1290,9 @@ func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.R
 					})
 				}
 			}
+		}
+		if authEpochCh != nil {
+			r = r.WithContext(context.WithValue(r.Context(), authEpochContextKey{}, authEpochCh))
 		}
 		next.ServeHTTP(w, r)
 	})
