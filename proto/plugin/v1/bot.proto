@@ -51,6 +51,10 @@ message StreamEvent {
   string reward_title = 31;
   int64 stream_session_id = 32;
   bool stream_is_live = 33;
+  // Local TownCrier avatar URL (/api/overlay/avatar?...) when available; falls back to live URL if no resolver is configured.
+  string avatar_url = 34;
+  // Raw upstream CDN avatar URL when provided by the platform.
+  string live_avatar_url = 35;
 }
 
 // ModerationEvent mirrors TownCrier's normalized chat.ModerationEvent.

@@ -151,6 +151,7 @@ type Session struct {
 	startedAt                time.Time
 	configStore     config.Store
 	configUpdateMu  sync.Mutex
+	avatarStore     *AvatarStore
 
 	heldMu        sync.Mutex
 	heldMessages  []twitch.AutoModHoldEvent
@@ -494,9 +495,12 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		botDataDir = filepath.Join(baseDir, "bot-data")
 		botDBPath = filepath.Join(baseDir, "bot_state.db")
 	}
+	avatarCacheDir := ""
 	if cacheDir := config.StoreCacheDir(configStore); cacheDir != "" {
 		pluginWasmCacheDir = filepath.Join(cacheDir, "wasm")
+		avatarCacheDir = filepath.Join(cacheDir, "avatars")
 	}
+	s.avatarStore = NewAvatarStore(avatarCacheDir, nil)
 	s.botDataDir = botDataDir
 	if pluginBaseDir != "" {
 		s.pluginMediaDir = filepath.Join(pluginBaseDir, "overlay-media")
@@ -842,6 +846,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		s.wsServer.BroadcastState()
 	})
 	if s.pluginMgr != nil {
+		s.pluginMgr.SetAvatarURLResolver(s.localOverlayAvatarURL)
 		s.pluginMgr.SubscribeStatusChange(func() {
 			s.syncMicMonitor(s.ConfigSnapshot())
 			s.syncWSServer(s.ConfigSnapshot())
@@ -1046,6 +1051,9 @@ func (s *Session) Close() error {
 	s.applyMicDucking()
 	if wsSrv != nil {
 		_ = wsSrv.Stop()
+	}
+	if s.avatarStore != nil {
+		s.avatarStore.Close()
 	}
 
 	if tw != nil {
@@ -3321,6 +3329,30 @@ func (s *Session) buildLogEntry(event *chat.Event, rawText string, rawEmotes []c
 	}
 }
 
+// AvatarStore returns the session's shared local viewer avatar store.
+func (s *Session) AvatarStore() *AvatarStore {
+	if s == nil {
+		return nil
+	}
+	return s.avatarStore
+}
+
+func (s *Session) localOverlayAvatarURL(platform, channel, username, liveURL string) string {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	user := strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if user == "" {
+		return ""
+	}
+	hasSource := strings.TrimSpace(liveURL) != "" ||
+		(s != nil && s.avatarStore != nil && s.avatarStore.Has(plat, user)) ||
+		(s != nil && plat == "twitch" && s.twitchConnector != nil) ||
+		(s != nil && plat == "kick" && s.kickConnector != nil)
+	if !hasSource {
+		return ""
+	}
+	return BuildLocalAvatarURL(plat, channel, user)
+}
+
 func (s *Session) recordEventLog(entry *eventlog.Entry) {
 	elog := s.EventLogger()
 	if elog == nil || entry == nil {
@@ -3756,6 +3788,9 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			event.AvatarURL = av
 		}
 		avCancel()
+	}
+	if av := strings.TrimSpace(event.AvatarURL); av != "" && s.avatarStore != nil {
+		s.avatarStore.Remember(event.Platform, event.UserName, av)
 	}
 	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
 	if !ignoredOrBot && (event.Kind == chat.EventKindMessage || event.IsPaidOrEvent()) {

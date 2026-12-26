@@ -1496,3 +1496,82 @@ func TestOptionalCapabilitiesReplayCallbacksAndWidgetAction(t *testing.T) {
 	require.Equal(t, "text/html", ct)
 	require.Equal(t, []byte("<p>ok</p>"), body)
 }
+
+func TestChatEventToProtoAndDispatch_AvatarURL(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	pbWithAvatar := chatEventToProto(&chat.Event{
+		ID:        "ev-1",
+		Platform:  "tiktok",
+		Kind:      chat.EventKindGift,
+		Timestamp: now,
+		UserName:  "alice",
+		AvatarURL: "  https://p16-common-sign.tiktokcdn-us.com/avatar.webp  ",
+	})
+	require.Equal(t, "https://p16-common-sign.tiktokcdn-us.com/avatar.webp", pbWithAvatar.GetAvatarUrl())
+
+	pbEmpty := chatEventToProto(&chat.Event{
+		ID:        "ev-2",
+		Platform:  "youtube",
+		Kind:      chat.EventKindMessage,
+		Timestamp: now,
+		UserName:  "bob",
+		AvatarURL: "   ",
+	})
+	require.Empty(t, pbEmpty.GetAvatarUrl())
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	ch := make(chan *pluginv1.OnEventRequest, 2)
+	ent := &pluginEntry{
+		uuid:    "com.example.avatars",
+		state:   StatusRunning,
+		eventCh: ch,
+		manifest: &pluginv1.Manifest{
+			Uuid:             "com.example.avatars",
+			Permissions:      &pluginv1.Permissions{ReadEvents: true},
+			SubscribedEvents: []string{string(chat.EventKindGift), string(chat.EventKindMessage)},
+		},
+	}
+	mgr.mu.Lock()
+	mgr.entries[ent.uuid] = ent
+	mgr.mu.Unlock()
+
+	mgr.SetAvatarURLResolver(func(platform, channel, username, liveURL string) string {
+		if liveURL == "" {
+			return ""
+		}
+		return "/api/overlay/avatar?platform=" + platform + "&user=" + username
+	})
+
+	mgr.DispatchStreamEventWithState(&chat.Event{
+		ID:        "live-gift-1",
+		Platform:  "youtube",
+		Kind:      chat.EventKindGift,
+		Timestamp: now,
+		UserName:  "charlie",
+		AvatarURL: " https://yt4.ggpht.com/ytc/avatar=s64 ",
+	}, 99, true)
+	mgr.DispatchStreamEventWithState(&chat.Event{
+		ID:        "live-msg-1",
+		Platform:  "twitch",
+		Kind:      chat.EventKindMessage,
+		Timestamp: now,
+		UserName:  "dave",
+	}, 99, true)
+
+	got1 := <-ch
+	require.Equal(t, "/api/overlay/avatar?platform=youtube&user=charlie", got1.GetStreamEvent().GetAvatarUrl())
+	require.Equal(t, "https://yt4.ggpht.com/ytc/avatar=s64", got1.GetStreamEvent().GetLiveAvatarUrl())
+	require.Equal(t, int64(99), got1.GetStreamEvent().GetStreamSessionId())
+	require.True(t, got1.GetStreamEvent().GetStreamIsLive())
+
+	got2 := <-ch
+	require.Empty(t, got2.GetStreamEvent().GetAvatarUrl())
+	require.Empty(t, got2.GetStreamEvent().GetLiveAvatarUrl())
+}

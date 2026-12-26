@@ -1035,6 +1035,10 @@ func (s *Session) handlePluginQueryEventLogs(ctx context.Context, req *pluginv1.
 				})
 			}
 		}
+		liveURL := strings.TrimSpace(e.AvatarURL)
+		if liveURL != "" && s.avatarStore != nil {
+			s.avatarStore.Remember(e.Platform, e.UserName, liveURL)
+		}
 		out.Entries = append(out.Entries, &pluginv1.EventLogEntry{
 			Id:              e.ID,
 			SessionId:       e.SessionID,
@@ -1051,6 +1055,8 @@ func (s *Session) handlePluginQueryEventLogs(ctx context.Context, req *pluginv1.
 			Spoken:          e.Spoken,
 			IsPaidOrEvent:   e.IsPaidOrEvent,
 			EmoteSpans:      spans,
+			AvatarUrl:       s.localOverlayAvatarURL(e.Platform, e.Channel, e.UserName, liveURL),
+			LiveAvatarUrl:   liveURL,
 		})
 	}
 	return out, nil

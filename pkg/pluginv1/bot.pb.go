@@ -299,8 +299,12 @@ type StreamEvent struct {
 	RewardTitle       string                 `protobuf:"bytes,31,opt,name=reward_title,json=rewardTitle,proto3" json:"reward_title,omitempty"`
 	StreamSessionId   int64                  `protobuf:"varint,32,opt,name=stream_session_id,json=streamSessionId,proto3" json:"stream_session_id,omitempty"`
 	StreamIsLive      bool                   `protobuf:"varint,33,opt,name=stream_is_live,json=streamIsLive,proto3" json:"stream_is_live,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Local TownCrier avatar URL (/api/overlay/avatar?...) when available; falls back to live URL if no resolver is configured.
+	AvatarUrl string `protobuf:"bytes,34,opt,name=avatar_url,json=avatarUrl,proto3" json:"avatar_url,omitempty"`
+	// Raw upstream CDN avatar URL when provided by the platform.
+	LiveAvatarUrl string `protobuf:"bytes,35,opt,name=live_avatar_url,json=liveAvatarUrl,proto3" json:"live_avatar_url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StreamEvent) Reset() {
@@ -562,6 +566,20 @@ func (x *StreamEvent) GetStreamIsLive() bool {
 		return x.StreamIsLive
 	}
 	return false
+}
+
+func (x *StreamEvent) GetAvatarUrl() string {
+	if x != nil {
+		return x.AvatarUrl
+	}
+	return ""
+}
+
+func (x *StreamEvent) GetLiveAvatarUrl() string {
+	if x != nil {
+		return x.LiveAvatarUrl
+	}
+	return ""
 }
 
 // ModerationEvent mirrors TownCrier's normalized chat.ModerationEvent.
@@ -4674,7 +4692,7 @@ const file_plugin_v1_bot_proto_rawDesc = "" +
 	"\x03end\x18\x02 \x01(\x05R\x03end\x12\x0e\n" +
 	"\x02id\x18\x03 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x04 \x01(\tR\x04name\x12\x10\n" +
-	"\x03url\x18\x05 \x01(\tR\x03url\"\xa0\b\n" +
+	"\x03url\x18\x05 \x01(\tR\x03url\"\xe7\b\n" +
 	"\vStreamEvent\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\bplatform\x18\x02 \x01(\tR\bplatform\x12\x18\n" +
@@ -4712,7 +4730,10 @@ const file_plugin_v1_bot_proto_rawDesc = "" +
 	"\treward_id\x18\x1e \x01(\tR\brewardId\x12!\n" +
 	"\freward_title\x18\x1f \x01(\tR\vrewardTitle\x12*\n" +
 	"\x11stream_session_id\x18  \x01(\x03R\x0fstreamSessionId\x12$\n" +
-	"\x0estream_is_live\x18! \x01(\bR\fstreamIsLive\"\xdd\x01\n" +
+	"\x0estream_is_live\x18! \x01(\bR\fstreamIsLive\x12\x1d\n" +
+	"\n" +
+	"avatar_url\x18\" \x01(\tR\tavatarUrl\x12&\n" +
+	"\x0flive_avatar_url\x18# \x01(\tR\rliveAvatarUrl\"\xdd\x01\n" +
 	"\x0fModerationEvent\x12\x1a\n" +
 	"\bplatform\x18\x01 \x01(\tR\bplatform\x12\x18\n" +
 	"\achannel\x18\x02 \x01(\tR\achannel\x12\x16\n" +
