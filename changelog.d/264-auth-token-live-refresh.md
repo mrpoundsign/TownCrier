@@ -1,0 +1,2 @@
+### Fixed
+- **Live Auth Token Refresh for Plugin Overlays & Active Streams (#264)**: Updated Settings plugin Browser Source hyperlinks to refresh in place and **Copy URL** buttons to compute `v.overlayURL(...)` dynamically on click (plus refreshing Live Log cards on **Generate** and saving the keyring token before config updates in **Apply Network Settings**). Also updated `ws.Server.SetAuthToken` to immediately close active `/ws` clients and SSE overlay/subtitle/plugin streams when auth is enabled or rotated so unauthenticated clients must reconnect and authenticate.

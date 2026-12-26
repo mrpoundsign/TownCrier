@@ -165,6 +165,7 @@ type Server struct {
 	lastStartErr            string
 	httpSrv                 *http.Server
 	stopCh                  chan struct{}
+	authEpochCh             chan struct{}
 	clients                 map[*wsClient]struct{}
 	sbHandler               http.Handler
 
@@ -327,6 +328,7 @@ func NewServer(ctrl Controller) *Server {
 		overlayMode:             "unified",
 		subtitlesOverlayEnabled: true,
 		clients:                 make(map[*wsClient]struct{}),
+		authEpochCh:             make(chan struct{}),
 		overlaySubs:             make(map[uint64]*overlaySubscriber),
 		subtitleSubs:            make(map[uint64]chan SubtitleEvent),
 		pluginLastEvents:        make(map[string]map[string]PluginOverlayEvent),
@@ -656,10 +658,38 @@ func (s *Server) Features() (controlEnabled, ttsOverlayEnabled, chatOverlayEnabl
 }
 
 // SetAuthToken updates the shared bearer/query authentication token at runtime.
+// When auth is enabled or rotated to a new non-empty token, all active WebSocket
+// clients and SSE overlay streams are disconnected so previously unauthenticated
+// or stale-cookie sessions must re-authenticate on reconnect.
 func (s *Server) SetAuthToken(token string) {
+	trimmed := strings.TrimSpace(token)
+	var oldEpoch chan struct{}
+	var clients []*wsClient
+
 	s.mu.Lock()
-	s.authToken = strings.TrimSpace(token)
+	prev := s.authToken
+	s.authToken = trimmed
+	if trimmed != "" && trimmed != prev {
+		oldEpoch = s.authEpochCh
+		s.authEpochCh = make(chan struct{})
+		if len(s.clients) > 0 {
+			clients = make([]*wsClient, 0, len(s.clients))
+			for c := range s.clients {
+				clients = append(clients, c)
+			}
+			clear(s.clients)
+		}
+	}
 	s.mu.Unlock()
+
+	if oldEpoch != nil {
+		close(oldEpoch)
+	}
+	for _, c := range clients {
+		if c != nil && c.conn != nil {
+			_ = c.conn.Close()
+		}
+	}
 }
 
 // SetStreamerBotHandler registers the HTTP/WebSocket handler mounted at `/sb-ws`.
@@ -700,6 +730,15 @@ func (s *Server) stopChan() <-chan struct{} {
 		return closedStopCh
 	}
 	return s.stopCh
+}
+
+func (s *Server) authEpochChan() <-chan struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.authEpochCh == nil {
+		return nil
+	}
+	return s.authEpochCh
 }
 
 // Start begins listening on host:port (use port 0 for an ephemeral OS port in tests).
@@ -746,6 +785,9 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	s.loopbackBound = loopbackBound
 	s.lastStartErr = ""
 	s.stopCh = make(chan struct{})
+	if s.authEpochCh == nil {
+		s.authEpochCh = make(chan struct{})
+	}
 
 	mux := http.NewServeMux()
 	wsServer := websocket.Server{

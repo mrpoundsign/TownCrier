@@ -804,3 +804,79 @@ func TestPluginOverlayCookieAuthAndFullQueueReload(t *testing.T) {
 	default:
 	}
 }
+
+func TestSetAuthTokenDisconnectsActiveSSEAndWS(t *testing.T) {
+	t.Parallel()
+
+	ctrl := &mockPluginOverlayController{}
+	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
+	srv.SetFeatures(true, true, true)
+	srv.SetSubtitlesOverlayEnabled(true)
+	require.NoError(t, srv.Start("127.0.0.1", 0, ""))
+	defer func() { _ = srv.Stop() }()
+	base := "http://" + srv.Addr()
+
+	// Connect two SSE streams and a /ws client while auth is disabled.
+	sseEndpoints := []string{
+		"/api/overlay/events",
+		"/api/overlay/subtitles/stream",
+		"/plugins/com.example.jar/events",
+	}
+	sseDone := make([]chan error, len(sseEndpoints))
+	for i, ep := range sseEndpoints {
+		resp, err := http.Get(base + ep)
+		require.NoError(t, err, "connect %s", ep)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "status %s", ep)
+		br := bufio.NewReader(resp.Body)
+		line, err := br.ReadString('\n')
+		require.NoError(t, err, "initial comment %s", ep)
+		require.Contains(t, line, ": connected")
+		doneCh := make(chan error, 1)
+		sseDone[i] = doneCh
+		go func(body io.ReadCloser, r *bufio.Reader, ch chan error) {
+			defer func() { _ = body.Close() }()
+			for {
+				_, readErr := r.ReadString('\n')
+				if readErr != nil {
+					ch <- readErr
+					return
+				}
+			}
+		}(resp.Body, br, doneCh)
+	}
+
+	wsConn, err := websocket.Dial("ws://"+srv.Addr()+"/ws", "", "http://"+srv.Addr())
+	require.NoError(t, err)
+	defer func() { _ = wsConn.Close() }()
+	var initMsg string
+	require.NoError(t, websocket.Message.Receive(wsConn, &initMsg))
+	wsDone := make(chan error, 1)
+	go func() {
+		var msg string
+		wsDone <- websocket.Message.Receive(wsConn, &msg)
+	}()
+
+	// Enable auth token — all open SSE streams and /ws clients must disconnect promptly.
+	srv.SetAuthToken("new-secret")
+
+	for i, ep := range sseEndpoints {
+		select {
+		case readErr := <-sseDone[i]:
+			require.Error(t, readErr, "expected SSE %s to close after SetAuthToken", ep)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("SSE %s stayed open after SetAuthToken", ep)
+		}
+		retryResp, retryErr := http.Get(base + ep)
+		require.NoError(t, retryErr)
+		_ = retryResp.Body.Close()
+		require.Equal(t, http.StatusUnauthorized, retryResp.StatusCode, "expected 401 on reconnect to %s", ep)
+	}
+
+	select {
+	case wsErr := <-wsDone:
+		require.Error(t, wsErr, "expected /ws connection to close after SetAuthToken")
+	case <-time.After(2 * time.Second):
+		t.Fatal("/ws connection stayed open after SetAuthToken")
+	}
+}

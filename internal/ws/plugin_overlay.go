@@ -472,8 +472,11 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 	defer s.removeOverlayStreamChan(subID)
 
 	stopCh := s.stopChan()
+	authEpochCh := s.authEpochChan()
 	select {
 	case <-stopCh:
+		return
+	case <-authEpochCh:
 		return
 	default:
 	}
@@ -522,6 +525,8 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 		case <-ctx.Done():
 			return
 		case <-stopCh:
+			return
+		case <-authEpochCh:
 			return
 		case <-keepAlive.C:
 			if _, err := fmt.Fprintf(w, ": ping\n\n"); err != nil {

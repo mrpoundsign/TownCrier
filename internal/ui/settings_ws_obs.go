@@ -414,6 +414,7 @@ func (v *SettingsView) rebuildActiveOverlayModeUI(force bool) {
 
 	// Detach every previously mounted child before rebuilding so no Fyne widget ever has two parents.
 	v.wsModeContentBox.Objects = nil
+	v.wsPluginOverlayLinks = nil
 	if v.overlayCanvasEd != nil {
 		v.overlayCanvasEd.ClearLayers()
 	}
@@ -483,21 +484,23 @@ func (v *SettingsView) rebuildActiveOverlayModeUI(force bool) {
 				asset = "index.html"
 			}
 			pathRoute := "/plugins/" + url.PathEscape(w.PluginUUID) + "/overlay/" + asset
-			targetURL := v.overlayURL(pathRoute, map[string]string{"widget": w.WidgetID})
+			widgetID := w.WidgetID
+			targetURL := v.overlayURL(pathRoute, map[string]string{"widget": widgetID})
 			title := widgetDisplayTitle(w)
 
 			copyBtn := widget.NewButtonWithIcon("Copy URL", theme.ContentCopyIcon(), func() {
+				curURL := v.overlayURL(pathRoute, map[string]string{"widget": widgetID})
 				if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
-					app.Clipboard().SetContent(targetURL)
+					app.Clipboard().SetContent(curURL)
 				}
-				v.setStatus("Copied Plugin Overlay URL: " + v.displayOverlayURL(targetURL))
+				v.setStatus("Copied Plugin Overlay URL: " + v.displayOverlayURL(curURL))
 			})
 			copyBtn.Importance = widget.HighImportance
 
 			previewBtn := widget.NewButtonWithIcon("Open Live Preview", theme.VisibilityIcon(), func() {
 				v.openOverlayPreviewTarget("plugin:"+w.Key, map[string]string{
 					"route":  pathRoute,
-					"widget": w.WidgetID,
+					"widget": widgetID,
 					"title":  title,
 				})
 			})
@@ -507,6 +510,11 @@ func (v *SettingsView) rebuildActiveOverlayModeUI(force bool) {
 			if parsed, err := url.Parse(targetURL); err == nil {
 				link.SetURL(parsed)
 			}
+			v.wsPluginOverlayLinks = append(v.wsPluginOverlayLinks, pluginOverlayLinkRef{
+				pathRoute: pathRoute,
+				widgetID:  widgetID,
+				link:      link,
+			})
 
 			cardRows := []fyne.CanvasObject{
 				container.NewBorder(nil, nil, nil, container.NewHBox(copyBtn, previewBtn), widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})),
@@ -958,6 +966,16 @@ func (v *SettingsView) refreshWSStatusLabel() {
 	updateOverlayLink(v.wsChatOverlayLink, "/overlay/chat")
 	updateOverlayLink(v.wsSubtitlesOverlayLink, "/overlay/subtitles")
 	updateOverlayLink(v.wsOverlayDesignerLink, "/overlay/designer")
+	for _, ref := range v.wsPluginOverlayLinks {
+		if ref.link == nil {
+			continue
+		}
+		raw := v.overlayURL(ref.pathRoute, map[string]string{"widget": ref.widgetID})
+		ref.link.SetText(v.displayOverlayURL(raw))
+		if parsed, err := url.Parse(raw); err == nil {
+			ref.link.SetURL(parsed)
+		}
+	}
 
 	if v.wsOverlayHostBar != nil {
 		reachable := v.reachableOverlayHosts()
@@ -1161,20 +1179,22 @@ func (v *SettingsView) refreshPluginOverlaysSection() bool {
 			asset = "index.html"
 		}
 		pathRoute := "/plugins/" + url.PathEscape(w.PluginUUID) + "/overlay/" + asset
-		targetURL := v.overlayURL(pathRoute, map[string]string{"widget": w.WidgetID})
+		widgetID := w.WidgetID
+		targetURL := v.overlayURL(pathRoute, map[string]string{"widget": widgetID})
 		title := w.Name
 		if strings.TrimSpace(title) == "" {
-			title = w.WidgetID
+			title = widgetID
 		}
 		if strings.TrimSpace(w.PluginName) != "" {
 			title = fmt.Sprintf("%s (%s)", title, w.PluginName)
 		}
 
 		copyBtn := widget.NewButtonWithIcon("Copy URL", theme.ContentCopyIcon(), func() {
+			curURL := v.overlayURL(pathRoute, map[string]string{"widget": widgetID})
 			if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
-				app.Clipboard().SetContent(targetURL)
+				app.Clipboard().SetContent(curURL)
 			}
-			v.setStatus("Copied Plugin Overlay URL: " + v.displayOverlayURL(targetURL))
+			v.setStatus("Copied Plugin Overlay URL: " + v.displayOverlayURL(curURL))
 		})
 		copyBtn.Importance = widget.HighImportance
 
@@ -1630,15 +1650,15 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		}
 		newToken := strings.TrimSpace(tokenEntry.Text)
 		if v.session != nil {
+			if tokErr := v.saveWSAuthToken(newToken); tokErr != nil {
+				v.setStatus(fmt.Sprintf("Warning: Failed to save Auth Token to OS Keyring: %v", tokErr))
+				return
+			}
 			v.updateConfig(func(c *config.Config) {
 				c.WebSocket.Host = newHost
 				c.WebSocket.Port = newPort
 				c.WebSocket.AuthToken = ""
 			})
-			if tokErr := v.saveWSAuthToken(newToken); tokErr != nil {
-				v.setStatus(fmt.Sprintf("Warning: Saved network settings, but failed to save Auth Token to OS Keyring: %v", tokErr))
-				return
-			}
 		} else {
 			v.updateConfig(func(c *config.Config) {
 				c.WebSocket.Host = newHost
@@ -1681,6 +1701,9 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 				appObj.Clipboard().SetContent(tok)
 			}
 			v.refreshWSStatusLabel()
+			if v.logsView != nil {
+				v.logsView.refreshLiveLogCards()
+			}
 			if v.onOverlayChanged != nil {
 				v.onOverlayChanged()
 			}
