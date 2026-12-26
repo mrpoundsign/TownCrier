@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/logging"
@@ -1963,5 +1964,69 @@ func TestSettingsView_LazySubTabMountingAndMicPause(t *testing.T) {
 	sv.SyncMicLevel(-3.0, true)
 	if sv.audioInputMicBar.Value() != 0 {
 		t.Fatalf("expected SyncMicLevel to be ignored while minimized to tray, got %v", sv.audioInputMicBar.Value())
+	}
+}
+
+func TestSettingsView_PluginOverlayURLsRefreshOnAuthTokenChange(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("PluginURLRefreshTest")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.WebSocket.Enabled = true
+	cfg.WebSocket.OverlayMode = "individual"
+	cfg.WebSocket.Host = "127.0.0.1"
+	cfg.WebSocket.Port = 8765
+
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	view := NewSettingsView(w, cfg, nil, nil)
+	view.SetSession(sess)
+	_ = view.Build()
+	view.EnsureTabBuilt(view.obsTabItem)
+
+	route := "/plugins/com.example.jar/overlay/index.html"
+	widgetID := "jar"
+	initialURL := view.overlayURL(route, map[string]string{"widget": widgetID})
+	if strings.Contains(initialURL, "token=") {
+		t.Fatalf("expected no token in initial URL, got %q", initialURL)
+	}
+	link := widget.NewHyperlink(view.displayOverlayURL(initialURL), nil)
+	view.wsPluginOverlayLinks = []pluginOverlayLinkRef{{pathRoute: route, widgetID: widgetID, link: link}}
+
+	// Generate token -> plugin overlay link updates in-place with masked display and raw target URL.
+	view.wsGenerateTokenBtn.Tapped(nil)
+	tok := view.wsTokenEntry.Text
+	if tok == "" {
+		t.Fatal("expected generated token")
+	}
+	if !strings.Contains(link.Text, "token=••••") || strings.Contains(link.Text, tok) {
+		t.Fatalf("plugin link text should mask token, got %q", link.Text)
+	}
+	if link.URL == nil || !strings.Contains(link.URL.String(), "token="+tok) {
+		t.Fatalf("plugin link URL should include new token, got %v", link.URL)
+	}
+
+	// Applying a custom token via Apply Network Settings updates the link immediately.
+	view.wsTokenEntry.SetText("custom-live-token")
+	view.wsApplyNetBtn.Tapped(nil)
+	if !strings.Contains(link.Text, "token=••••") || strings.Contains(link.Text, "custom-live-token") {
+		t.Fatalf("plugin link text should mask custom token, got %q", link.Text)
+	}
+	if link.URL == nil || !strings.Contains(link.URL.String(), "token=custom-live-token") {
+		t.Fatalf("plugin link URL should include custom token, got %v", link.URL)
+	}
+
+	// Clearing token via Apply Network Settings strips token from the link immediately.
+	view.wsTokenEntry.SetText("")
+	view.wsApplyNetBtn.Tapped(nil)
+	if strings.Contains(link.Text, "token=") {
+		t.Fatalf("plugin link text should omit token after clear, got %q", link.Text)
+	}
+	if link.URL == nil || strings.Contains(link.URL.String(), "token=") {
+		t.Fatalf("plugin link URL should omit token after clear, got %v", link.URL)
 	}
 }

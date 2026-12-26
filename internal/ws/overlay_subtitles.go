@@ -158,8 +158,11 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 	defer s.removeSubtitleStreamChan(subID)
 
 	stopCh := s.stopChan()
+	authEpochCh := s.authEpochChan()
 	select {
 	case <-stopCh:
+		return
+	case <-authEpochCh:
 		return
 	default:
 	}
@@ -182,6 +185,8 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 		case <-ctx.Done():
 			return
 		case <-stopCh:
+			return
+		case <-authEpochCh:
 			return
 		case <-keepAlive.C:
 			if !s.IsSubtitlesOverlayEnabled() {

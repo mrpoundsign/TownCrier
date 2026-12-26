@@ -108,6 +108,12 @@ type remotePackItemData struct {
 }
 
 // SettingsView provides the UI controls for audio, TTS, and global rules configuration.
+type pluginOverlayLinkRef struct {
+	pathRoute string
+	widgetID  string
+	link      *widget.Hyperlink
+}
+
 type SettingsView struct {
 	window      fyne.Window
 	cfg         *config.Config
@@ -309,6 +315,7 @@ type SettingsView struct {
 	wsSubtitlesOverlayLink               *widget.Hyperlink
 	wsCopySubtitlesOverlayBtn            *widget.Button
 	wsPluginOverlaysSection              *fyne.Container
+	wsPluginOverlayLinks                 []pluginOverlayLinkRef
 	wsEnabledCheck                       *widget.Check
 	wsControlSection                     *fyne.Container
 	wsNetSection                         *fyne.Container
