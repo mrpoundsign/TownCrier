@@ -140,6 +140,12 @@ type AvatarProvider interface {
 	ResolveUserAvatarURL(ctx context.Context, platform, channel, username string) string
 }
 
+// LocalAvatarProvider is an optional interface implemented by Controller (such as app.Session)
+// to serve locally cached viewer avatar image bytes across all supported platforms.
+type LocalAvatarProvider interface {
+	ServeLocalAvatar(ctx context.Context, platform, channel, username, size string) (data []byte, contentType string, etag string, ok bool)
+}
+
 func (s *Server) handleOverlayTTS(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -683,7 +689,50 @@ func (s *Server) handleAPIOverlayAvatar(w http.ResponseWriter, r *http.Request) 
 	platform := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("platform")))
 	username := strings.TrimSpace(r.URL.Query().Get("user"))
 	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
-	if (platform != "twitch" && platform != "kick") || username == "" {
+	size := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("size")))
+	if size != "thumb" {
+		size = "full"
+	}
+	switch platform {
+	case "twitch", "kick", "youtube", "tiktok":
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if username == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	if localProv, ok := s.ctrl.(LocalAvatarProvider); ok && localProv != nil {
+		data, contentType, etag, found := localProv.ServeLocalAvatar(ctx, platform, channel, username, size)
+		if !found || len(data) == 0 {
+			w.Header().Set("Cache-Control", "public, max-age=300")
+			http.NotFound(w, r)
+			return
+		}
+		if etag != "" {
+			w.Header().Set("ETag", etag)
+			if strings.TrimSpace(r.Header.Get("If-None-Match")) == etag {
+				w.Header().Set("Cache-Control", "public, max-age=3600")
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+		return
+	}
+
+	if platform != "twitch" && platform != "kick" {
 		http.NotFound(w, r)
 		return
 	}
@@ -694,9 +743,6 @@ func (s *Server) handleAPIOverlayAvatar(w http.ResponseWriter, r *http.Request) 
 		http.NotFound(w, r)
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
-	defer cancel()
 
 	avatarURL := strings.TrimSpace(prov.ResolveUserAvatarURL(ctx, platform, channel, username))
 	if !strings.HasPrefix(avatarURL, "https://") && !strings.HasPrefix(avatarURL, "http://") {

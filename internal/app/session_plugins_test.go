@@ -929,3 +929,55 @@ func TestSessionPluginOverlayMediaValidationSanitizationAndStorage(t *testing.T)
 		})
 	}
 }
+
+func TestHandlePluginQueryEventLogs_AvatarURL(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	dbPath := filepath.Join(t.TempDir(), "events.db")
+	sqlLog, err := eventlog.NewSQLiteBackend(dbPath)
+	require.NoError(t, err)
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlLog)
+	defer func() { _ = logMgr.Close() }()
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	defer func() { _ = sess.Close() }()
+
+	now := time.Now().UTC()
+	require.NoError(t, logMgr.Append(ctx, &eventlog.Entry{
+		ID:        "gift-avatar-1",
+		CreatedAt: now,
+		UpdatedAt: now,
+		Platform:  "tiktok",
+		Channel:   "mrpoundsign",
+		Kind:      "gift",
+		UserName:  "alice",
+		AvatarURL: "  https://p16-common-sign.tiktokcdn-us.com/alice.webp  ",
+		RawText:   "Rose",
+		Outcome:   eventlog.OutcomeSpoken,
+	}))
+	require.NoError(t, logMgr.Append(ctx, &eventlog.Entry{
+		ID:        "msg-no-avatar-1",
+		CreatedAt: now.Add(time.Second),
+		UpdatedAt: now.Add(time.Second),
+		Platform:  "youtube",
+		Channel:   "mrpoundsign",
+		Kind:      "message",
+		UserName:  "bob",
+		RawText:   "hello",
+		Outcome:   eventlog.OutcomeSpoken,
+	}))
+
+	res, err := sess.handlePluginQueryEventLogs(ctx, &pluginv1.QueryEventLogsRequest{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, res.GetEntries(), 2)
+
+	byID := make(map[string]*pluginv1.EventLogEntry, len(res.GetEntries()))
+	for _, entry := range res.GetEntries() {
+		byID[entry.GetId()] = entry
+	}
+	require.Equal(t, "/api/overlay/avatar?channel=mrpoundsign&platform=tiktok&user=alice", byID["gift-avatar-1"].GetAvatarUrl())
+	require.Equal(t, "https://p16-common-sign.tiktokcdn-us.com/alice.webp", byID["gift-avatar-1"].GetLiveAvatarUrl())
+	require.Empty(t, byID["msg-no-avatar-1"].GetAvatarUrl())
+	require.Empty(t, byID["msg-no-avatar-1"].GetLiveAvatarUrl())
+}

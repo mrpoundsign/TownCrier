@@ -39,8 +39,12 @@ type EventLogEntry struct {
 	Spoken          bool                   `protobuf:"varint,13,opt,name=spoken,proto3" json:"spoken,omitempty"`
 	IsPaidOrEvent   bool                   `protobuf:"varint,14,opt,name=is_paid_or_event,json=isPaidOrEvent,proto3" json:"is_paid_or_event,omitempty"`
 	EmoteSpans      []*EmoteSpan           `protobuf:"bytes,15,rep,name=emote_spans,json=emoteSpans,proto3" json:"emote_spans,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Local TownCrier avatar URL (/api/overlay/avatar?...) when available.
+	AvatarUrl string `protobuf:"bytes,16,opt,name=avatar_url,json=avatarUrl,proto3" json:"avatar_url,omitempty"`
+	// Raw upstream CDN avatar URL stored in the event log when available.
+	LiveAvatarUrl string `protobuf:"bytes,17,opt,name=live_avatar_url,json=liveAvatarUrl,proto3" json:"live_avatar_url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EventLogEntry) Reset() {
@@ -176,6 +180,20 @@ func (x *EventLogEntry) GetEmoteSpans() []*EmoteSpan {
 		return x.EmoteSpans
 	}
 	return nil
+}
+
+func (x *EventLogEntry) GetAvatarUrl() string {
+	if x != nil {
+		return x.AvatarUrl
+	}
+	return ""
+}
+
+func (x *EventLogEntry) GetLiveAvatarUrl() string {
+	if x != nil {
+		return x.LiveAvatarUrl
+	}
+	return ""
 }
 
 // StreamSessionInfo describes an active or historical livestreaming session.
@@ -665,7 +683,7 @@ var File_plugin_v1_eventlog_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_eventlog_proto_rawDesc = "" +
 	"\n" +
-	"\x18plugin/v1/eventlog.proto\x12\x13towncrier.plugin.v1\x1a\x13plugin/v1/bot.proto\"\xe6\x03\n" +
+	"\x18plugin/v1/eventlog.proto\x12\x13towncrier.plugin.v1\x1a\x13plugin/v1/bot.proto\"\xad\x04\n" +
 	"\rEventLogEntry\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
@@ -685,7 +703,10 @@ const file_plugin_v1_eventlog_proto_rawDesc = "" +
 	"\x06spoken\x18\r \x01(\bR\x06spoken\x12'\n" +
 	"\x10is_paid_or_event\x18\x0e \x01(\bR\risPaidOrEvent\x12?\n" +
 	"\vemote_spans\x18\x0f \x03(\v2\x1e.towncrier.plugin.v1.EmoteSpanR\n" +
-	"emoteSpans\"\xb3\x01\n" +
+	"emoteSpans\x12\x1d\n" +
+	"\n" +
+	"avatar_url\x18\x10 \x01(\tR\tavatarUrl\x12&\n" +
+	"\x0flive_avatar_url\x18\x11 \x01(\tR\rliveAvatarUrl\"\xb3\x01\n" +
 	"\x11StreamSessionInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\x12+\n" +
 	"\x12started_at_unix_ms\x18\x02 \x01(\x03R\x0fstartedAtUnixMs\x12'\n" +

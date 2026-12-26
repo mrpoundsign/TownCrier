@@ -23,6 +23,10 @@ message EventLogEntry {
   bool spoken = 13;
   bool is_paid_or_event = 14;
   repeated EmoteSpan emote_spans = 15;
+  // Local TownCrier avatar URL (/api/overlay/avatar?...) when available.
+  string avatar_url = 16;
+  // Raw upstream CDN avatar URL stored in the event log when available.
+  string live_avatar_url = 17;
 }
 
 // StreamSessionInfo describes an active or historical livestreaming session.

@@ -339,6 +339,13 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 	if res != nil {
 		if res.Entries != nil {
 			snap.Entries = res.Entries
+			if s.avatarStore != nil {
+				for i := range res.Entries {
+					if av := strings.TrimSpace(res.Entries[i].AvatarURL); av != "" {
+						s.avatarStore.Remember(res.Entries[i].Platform, res.Entries[i].UserName, av)
+					}
+				}
+			}
 		}
 		snap.Summary = res.Summary
 	}
@@ -1128,6 +1135,17 @@ func (s *Session) broadcastEphemeralOverlayEntry(entry *eventlog.Entry) {
 
 func (s *Session) broadcastEphemeralOverlayTicker(entry *eventlog.Entry) {
 	s.broadcastEphemeralOverlay(entry, true)
+}
+
+// ServeLocalAvatar implements ws.LocalAvatarProvider, returning locally cached avatar image bytes
+// ("full" or "thumb") across Twitch, Kick, YouTube, and TikTok, fetching and caching on a local miss.
+func (s *Session) ServeLocalAvatar(ctx context.Context, platform, channel, username, size string) ([]byte, string, string, bool) {
+	if s == nil || s.avatarStore == nil {
+		return nil, "", "", false
+	}
+	return s.avatarStore.GetOrFetch(ctx, platform, username, size, "", func(c context.Context) string {
+		return s.ResolveUserAvatarURL(c, platform, channel, username)
+	})
 }
 
 // ResolveUserAvatarURL implements ws.AvatarProvider, lazily resolving and caching Twitch/Kick user avatars.

@@ -206,6 +206,8 @@ type Manager struct {
 	uiSubMu     sync.Mutex
 	uiSubSeq    atomic.Uint64
 	uiListeners map[uint64]func(PluginUIUpdate)
+
+	avatarURLResolver func(platform, channel, username, liveURL string) string
 }
 
 // NewManager creates a plugin Manager. No runtimes or databases are opened until Start/Reload and plugin discovery.
@@ -1163,12 +1165,31 @@ func (m *Manager) DispatchStreamEvent(ev *chat.Event) {
 	m.DispatchStreamEventWithState(ev, 0, false)
 }
 
+// SetAvatarURLResolver registers a hook that maps a normalized event's upstream avatar URL
+// to a local same-origin TownCrier avatar endpoint (e.g. /api/overlay/avatar?...).
+func (m *Manager) SetAvatarURLResolver(fn func(platform, channel, username, liveURL string) string) {
+	m.mu.Lock()
+	m.avatarURLResolver = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) streamEventToProto(ev *chat.Event) *pluginv1.StreamEvent {
+	pbEv := chatEventToProto(ev)
+	m.mu.RLock()
+	resolver := m.avatarURLResolver
+	m.mu.RUnlock()
+	if resolver != nil {
+		pbEv.AvatarUrl = resolver(ev.Platform, ev.Channel, ev.UserName, pbEv.LiveAvatarUrl)
+	}
+	return pbEv
+}
+
 // DispatchStreamEventWithState fans out a normalized chat.Event along with active live stream session metadata.
 func (m *Manager) DispatchStreamEventWithState(ev *chat.Event, streamSessionID int64, streamIsLive bool) {
 	if ev == nil {
 		return
 	}
-	pbEv := chatEventToProto(ev)
+	pbEv := m.streamEventToProto(ev)
 	pbEv.StreamSessionId = streamSessionID
 	pbEv.StreamIsLive = streamIsLive
 	req := &pluginv1.OnEventRequest{
@@ -1346,7 +1367,7 @@ func (m *Manager) InvokeBeforeTTS(
 	budgetCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 
-	pbEv := chatEventToProto(ev)
+	pbEv := m.streamEventToProto(ev)
 	pbEv.StreamSessionId = streamSessionID
 	pbEv.StreamIsLive = streamIsLive
 
@@ -2892,5 +2913,7 @@ func chatEventToProto(ev *chat.Event) *pluginv1.StreamEvent {
 		Count:             int32(ev.Count),
 		RewardId:          ev.RewardID,
 		RewardTitle:       ev.RewardTitle,
+		AvatarUrl:         strings.TrimSpace(ev.AvatarURL),
+		LiveAvatarUrl:     strings.TrimSpace(ev.AvatarURL),
 	}
 }

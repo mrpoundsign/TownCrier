@@ -184,6 +184,20 @@ func (m *mockController) SubscribeOverlayChat(_ string, fn func(OverlayStreamEve
 	}
 }
 
+type localAvatarMockController struct {
+	*mockController
+}
+
+func (m *localAvatarMockController) ServeLocalAvatar(_ context.Context, platform, _, username, size string) ([]byte, string, string, bool) {
+	if username != "alice" {
+		return nil, "", "", false
+	}
+	if size == "thumb" {
+		return []byte("thumb-bytes-" + platform), "image/png", `"thumb-` + platform + `"`, true
+	}
+	return []byte("full-bytes-" + platform), "image/png", `"full-` + platform + `"`, true
+}
+
 func (m *mockController) ResolveUserAvatarURL(_ context.Context, platform, channel, username string) string {
 	if platform == "twitch" && strings.EqualFold(username, "alice") {
 		return "https://cdn.test/twitch-alice.png"
@@ -1261,6 +1275,71 @@ func TestOverlayAvatarEndpointTikTokLikesStreamAndQueryOverrides(t *testing.T) {
 	if resBadPlat.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on unsupported platform, got %d", resBadPlat.StatusCode)
 	}
+
+	// 1b. LocalAvatarProvider serves bytes directly for all 4 platforms with ETag / 304 and size=full|thumb.
+	t.Run("LocalAvatarProvider", func(t *testing.T) {
+		lc := &localAvatarMockController{mockController: newMockController()}
+		lsrv := NewServer(lc)
+		lsrv.SetOverlayMode("individual")
+		lsrv.SetFeatures(false, false, true)
+		if err := lsrv.Start("127.0.0.1", 0, ""); err != nil {
+			t.Fatalf("Start local avatar server failed: %v", err)
+		}
+		defer func() { _ = lsrv.Stop() }()
+		lBase := "http://" + lsrv.Addr()
+
+		for _, plat := range []string{"twitch", "kick", "youtube", "tiktok"} {
+			rFull, err := noRedirectClient.Get(lBase + "/api/overlay/avatar?platform=" + plat + "&user=alice&size=full")
+			if err != nil {
+				t.Fatalf("GET local avatar %s: %v", plat, err)
+			}
+			body, _ := io.ReadAll(rFull.Body)
+			_ = rFull.Body.Close()
+			if rFull.StatusCode != http.StatusOK {
+				t.Fatalf("expected 200 for %s full avatar, got %d", plat, rFull.StatusCode)
+			}
+			if string(body) != "full-bytes-"+plat {
+				t.Fatalf("unexpected body for %s full: %q", plat, string(body))
+			}
+			if gotCT := rFull.Header.Get("Content-Type"); gotCT != "image/png" {
+				t.Fatalf("unexpected Content-Type for %s: %q", plat, gotCT)
+			}
+			etag := rFull.Header.Get("ETag")
+			if etag == "" {
+				t.Fatalf("missing ETag for %s", plat)
+			}
+
+			req304, _ := http.NewRequest(http.MethodGet, lBase+"/api/overlay/avatar?platform="+plat+"&user=alice&size=full", nil)
+			req304.Header.Set("If-None-Match", etag)
+			r304, err := noRedirectClient.Do(req304)
+			if err != nil {
+				t.Fatalf("GET 304 for %s: %v", plat, err)
+			}
+			_ = r304.Body.Close()
+			if r304.StatusCode != http.StatusNotModified {
+				t.Fatalf("expected 304 for %s matching ETag, got %d", plat, r304.StatusCode)
+			}
+		}
+
+		rThumb, err := noRedirectClient.Get(lBase + "/api/overlay/avatar?platform=tiktok&user=alice&size=thumb")
+		if err != nil {
+			t.Fatalf("GET thumb avatar: %v", err)
+		}
+		thumbBody, _ := io.ReadAll(rThumb.Body)
+		_ = rThumb.Body.Close()
+		if rThumb.StatusCode != http.StatusOK || string(thumbBody) != "thumb-bytes-tiktok" {
+			t.Fatalf("unexpected thumb response: status=%d body=%q", rThumb.StatusCode, string(thumbBody))
+		}
+
+		rMiss, err := noRedirectClient.Get(lBase + "/api/overlay/avatar?platform=tiktok&user=missing")
+		if err != nil {
+			t.Fatalf("GET missing local avatar: %v", err)
+		}
+		_ = rMiss.Body.Close()
+		if rMiss.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for missing local avatar, got %d", rMiss.StatusCode)
+		}
+	})
 
 	// 2. ?likes=1&likes_feed=1 and ?likes=0&likes_feed=0 query overrides
 	resOn, err := http.Get(baseURL + "/api/overlay/chat?likes=1&likes_feed=1")
