@@ -1037,7 +1037,7 @@ func (s *Session) handlePluginQueryEventLogs(ctx context.Context, req *pluginv1.
 		}
 		liveURL := strings.TrimSpace(e.AvatarURL)
 		if liveURL != "" && s.avatarStore != nil {
-			s.avatarStore.Remember(e.Platform, e.UserName, liveURL)
+			s.avatarStore.RememberIfMissing(e.Platform, e.UserName, liveURL)
 		}
 		out.Entries = append(out.Entries, &pluginv1.EventLogEntry{
 			Id:              e.ID,

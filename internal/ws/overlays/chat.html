@@ -329,8 +329,7 @@
   const likeTickerCtrl = window.TownCrierOverlay.createLikeTickerController({
     el: likeTickerEl,
     hideDelayMs: 5000,
-    getShowUserAvatars: function() { return showUserAvatars; },
-    getToken: function() { return ''; }
+    getShowUserAvatars: function() { return showUserAvatars; }
   });
   let summaryState = {};
   let fadeSec = hasFadeOverride ? fadeOverrideSec : 0;

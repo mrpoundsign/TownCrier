@@ -205,8 +205,15 @@
     const direct = String(entry.avatar_url || '').trim();
     const isSupportedPlat = plat === 'twitch' || plat === 'kick' || plat === 'youtube' || plat === 'tiktok';
     if (direct.startsWith('/api/overlay/avatar')) {
-      const sep = direct.includes('?') ? '&' : '?';
-      imgSrc = direct + (direct.includes('size=') ? '' : sep + 'size=thumb');
+      try {
+        const u = new URL(direct, window.location.origin);
+        if (!u.searchParams.has('size')) {
+          u.searchParams.set('size', 'thumb');
+        }
+        imgSrc = u.pathname + u.search;
+      } catch (_) {
+        imgSrc = direct;
+      }
     } else if (isSupportedPlat && entry.user_name && (direct !== '' || plat === 'twitch' || plat === 'kick')) {
       const q = new URLSearchParams();
       q.set('platform', plat);
@@ -374,7 +381,7 @@
     return { text: raw, isAction: isAction, emotes: emotes };
   }
 
-  function buildChatHead(entry, isLike, isAction, plat, showUserAvatars, token) {
+  function buildChatHead(entry, isLike, isAction, plat, showUserAvatars) {
     const head = document.createElement('span');
     head.className = 'msg-head';
     const badges = createPlatformBadge(plat, false);
@@ -385,7 +392,7 @@
     if (isSTT && !rawName) {
       return head;
     }
-    head.appendChild(createAvatar(entry, showUserAvatars, token));
+    head.appendChild(createAvatar(entry, showUserAvatars));
     const user = document.createElement('span');
     user.className = 'user ' + plat;
     const baseName = rawName || 'Chat';
@@ -510,7 +517,7 @@
       div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '') + msgExtraClasses(entry);
       div.dataset.id = entry.id || '';
       div.appendChild(buildChatStatus(entry, isLike, opts.outcomeIcon));
-      const head = buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars, opts.token || '');
+      const head = buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars);
       while (head.firstChild) {
         div.appendChild(head.firstChild);
       }
@@ -573,7 +580,7 @@
           line.appendChild(prevHead);
           prevTop.classList.add('cont');
         } else {
-          line.appendChild(buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars, opts.token || ''));
+          line.appendChild(buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars));
         }
         buildChatBody(entry, parsedAction, plat, line);
         edge.insertBefore(line, edge.firstChild);
@@ -586,7 +593,7 @@
       card = document.createElement('div');
       card.className = 'msg' + msgExtraClasses(entry) + ' msg-grouped';
       card.dataset.groupKey = groupKey;
-      line.appendChild(buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars, opts.token || ''));
+      line.appendChild(buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars));
       buildChatBody(entry, parsedAction, plat, line);
       card.appendChild(line);
       if (scrollDirection === 'down') {
@@ -653,7 +660,6 @@
     const el = opts && opts.el;
     const hideDelayMs = (opts && typeof opts.hideDelayMs === 'number' && opts.hideDelayMs > 0) ? opts.hideDelayMs : 5000;
     const getShowUserAvatars = (opts && typeof opts.getShowUserAvatars === 'function') ? opts.getShowUserAvatars : function() { return false; };
-    const getToken = (opts && typeof opts.getToken === 'function') ? opts.getToken : function() { return ''; };
     let hideTimer = null;
     let collapseTimer = null;
     let pulseTimer = null;
@@ -695,7 +701,7 @@
       const badges = createPlatformBadge(plat, false);
       el.appendChild(badges.iconEl);
       el.appendChild(badges.tagEl);
-      el.appendChild(createAvatar(ev, !!getShowUserAvatars(), String(getToken() || '')));
+      el.appendChild(createAvatar(ev, !!getShowUserAvatars()));
 
       const userEl = document.createElement('span');
       userEl.className = 'user ' + plat;

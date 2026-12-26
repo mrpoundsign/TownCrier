@@ -1330,6 +1330,24 @@ func TestOverlayAvatarEndpointTikTokLikesStreamAndQueryOverrides(t *testing.T) {
 		if rThumb.StatusCode != http.StatusOK || string(thumbBody) != "thumb-bytes-tiktok" {
 			t.Fatalf("unexpected thumb response: status=%d body=%q", rThumb.StatusCode, string(thumbBody))
 		}
+		if cc := rThumb.Header.Get("Cache-Control"); cc != "private, max-age=300" {
+			t.Fatalf("expected Cache-Control private, max-age=300, got %q", cc)
+		}
+
+		// Weak and comma-separated If-None-Match ETags should return 304.
+		reqWeak, _ := http.NewRequest(http.MethodGet, lBase+"/api/overlay/avatar?platform=tiktok&user=alice&size=thumb", nil)
+		reqWeak.Header.Set("If-None-Match", `"other", W/`+rThumb.Header.Get("ETag"))
+		rWeak, err := noRedirectClient.Do(reqWeak)
+		if err != nil {
+			t.Fatalf("GET weak ETag 304: %v", err)
+		}
+		_ = rWeak.Body.Close()
+		if rWeak.StatusCode != http.StatusNotModified {
+			t.Fatalf("expected 304 for weak multi ETag, got %d", rWeak.StatusCode)
+		}
+		if !etagMatches("*", `"abc"`) || !etagMatches(`W/"abc"`, `"abc"`) || !etagMatches(`"x", "abc"`, `W/"abc"`) || etagMatches(`"x"`, `"abc"`) {
+			t.Fatal("etagMatches helper returned unexpected result")
+		}
 
 		rMiss, err := noRedirectClient.Get(lBase + "/api/overlay/avatar?platform=tiktok&user=missing")
 		if err != nil {

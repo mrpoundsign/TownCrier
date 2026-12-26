@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -375,8 +376,8 @@ func TestAvatarStore_PruneInvalidateAndClear(t *testing.T) {
 		require.True(t, ok)
 	}
 
-	// Legacy flat PNG and stale tmp file directly in cacheDir.
-	legacyFlat := filepath.Join(cacheDir, "legacydeadbeef.png")
+	// Legacy flat <32-hex>.png and stale tmp file directly in cacheDir.
+	legacyFlat := filepath.Join(cacheDir, "abcdef0123456789abcdef0123456789.png")
 	require.NoError(t, os.WriteFile(legacyFlat, []byte("old"), 0o644))
 	staleTmp := filepath.Join(cacheDir, "orphan.tmp")
 	require.NoError(t, os.WriteFile(staleTmp, []byte("tmp"), 0o644))
@@ -431,4 +432,62 @@ func TestAvatarStore_PruneInvalidateAndClear(t *testing.T) {
 	cleared := store.Clear()
 	require.GreaterOrEqual(t, cleared, 2)
 	require.False(t, store.Has("youtube", "u2"))
+}
+
+func TestAvatarStore_RememberIfMissingAndSSRFAndLegacyFilenameSafety(t *testing.T) {
+	vNew := makeTestPNG(t, 64, 64, color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF})
+	vOld := makeTestPNG(t, 64, 64, color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF})
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/old.png" {
+			_, _ = w.Write(vOld)
+			return
+		}
+		_, _ = w.Write(vNew)
+	}))
+	defer srv.Close()
+
+	// 1. SSRF guard: default safe client must reject loopback httptest server.
+	safeStore := NewAvatarStore(t.TempDir(), nil)
+	defer safeStore.Close()
+	_, _, _, ok := safeStore.GetOrFetch(context.Background(), "tiktok", "ssrf", "full", srv.URL+"/new.png", nil)
+	require.False(t, ok, "default SSRF-safe client should refuse loopback avatar fetch")
+	for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1"} {
+		require.True(t, isDisallowedAvatarIP(net.ParseIP(blocked)), "expected %s to be disallowed", blocked)
+	}
+	for _, allowed := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
+		require.False(t, isDisallowedAvatarIP(net.ParseIP(allowed)), "expected %s to be allowed", allowed)
+	}
+
+	// 2. RememberIfMissing must never overwrite an existing newer avatar.
+	cacheDir := t.TempDir()
+	store := NewAvatarStore(cacheDir, srv.Client())
+	defer store.Close()
+
+	_, _, _, ok = store.GetOrFetch(context.Background(), "youtube", "alice", "full", srv.URL+"/new.png", nil)
+	require.True(t, ok)
+	hitsAfterNew := hits.Load()
+	store.RememberIfMissing("youtube", "alice", srv.URL+"/old.png")
+	time.Sleep(40 * time.Millisecond)
+	require.Equal(t, hitsAfterNew, hits.Load(), "RememberIfMissing must not refetch known viewer")
+	got, _, ok := store.PeekCached("youtube", "alice", "full")
+	require.True(t, ok)
+	require.Equal(t, vNew, got)
+
+	// RememberIfMissing DOES seed unknown viewers.
+	store.RememberIfMissing("youtube", "charlie", srv.URL+"/old.png")
+	require.True(t, store.Has("youtube", "charlie"))
+
+	// 3. Prune must only delete 32-char lowercase hex legacy flat PNGs, preserving unrelated PNGs.
+	unrelated := filepath.Join(cacheDir, "custom-icon.png")
+	legacyHex := filepath.Join(cacheDir, "0123456789abcdef0123456789abcdef.png")
+	require.NoError(t, os.WriteFile(unrelated, []byte("keep"), 0o644))
+	require.NoError(t, os.WriteFile(legacyHex, []byte("drop"), 0o644))
+	store.Prune()
+	_, err := os.Stat(unrelated)
+	require.NoError(t, err, "non-hex PNG must be preserved")
+	_, err = os.Stat(legacyHex)
+	require.True(t, os.IsNotExist(err), "32-char hex legacy flat PNG must be removed")
 }

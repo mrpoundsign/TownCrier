@@ -342,7 +342,7 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 			if s.avatarStore != nil {
 				for i := range res.Entries {
 					if av := strings.TrimSpace(res.Entries[i].AvatarURL); av != "" {
-						s.avatarStore.Remember(res.Entries[i].Platform, res.Entries[i].UserName, av)
+						s.avatarStore.RememberIfMissing(res.Entries[i].Platform, res.Entries[i].UserName, av)
 					}
 				}
 			}
