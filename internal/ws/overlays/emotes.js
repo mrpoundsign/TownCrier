@@ -459,8 +459,18 @@
     }
   }
 
+  function cancelRowFade(row) {
+    if (!row) return;
+    if (typeof row._tcCancelFade === 'function') {
+      const fn = row._tcCancelFade;
+      row._tcCancelFade = null;
+      fn();
+    }
+  }
+
   function removeGroupedLine(card, line) {
     if (!card || !line) return;
+    cancelRowFade(line);
     promoteHeadInCard(card, line);
     if (line.parentNode === card) {
       card.removeChild(line);
@@ -484,12 +494,36 @@
           total--;
           continue;
         }
+        lines.forEach(cancelRowFade);
+      } else {
+        cancelRowFade(victimCard);
       }
       if (victimCard.parentNode === feed) {
         feed.removeChild(victimCard);
       }
       total--;
     }
+  }
+
+  function stampModerationMeta(el, meta) {
+    el.dataset.platform = meta.platform;
+    el.dataset.kind = meta.kind;
+    el.dataset.sessionId = meta.sessionId;
+    el.dataset.createdAtMs = meta.createdAtMs;
+    el.dataset.userId = meta.userId;
+    el.dataset.userName = meta.userName;
+  }
+
+  function cancelFadeTimers(timers, cancelFade) {
+    if (!timers) return;
+    if (timers.fade !== null && cancelFade) {
+      cancelFade(timers.fade);
+    }
+    if (timers.remove !== null && cancelFade) {
+      cancelFade(timers.remove);
+    }
+    timers.fade = null;
+    timers.remove = null;
   }
 
   function appendChatMessage(opts) {
@@ -501,21 +535,35 @@
     }
     const remMs = typeof opts.remMs === 'number' ? opts.remMs : -1;
     if (remMs === 0) return;
+    const normKind = String(entry.kind || 'message').trim().toLowerCase() || 'message';
+    if (normKind === 'moderation' || isModeratedOutcome(entry.outcome)) {
+      return;
+    }
     const maxRows = typeof opts.maxRows === 'number' && opts.maxRows > 0 ? opts.maxRows : 25;
     const scrollDirection = opts.scrollDirection === 'down' ? 'down' : 'up';
-    const isLike = String(entry.kind || '').toLowerCase() === 'like';
+    const isLike = normKind === 'like';
     const parsedAction = parseActionMessage(entry);
     const isAction = parsedAction.isAction;
-    const plat = (entry.platform || 'chat').toLowerCase();
+    const plat = String(entry.platform || 'chat').trim().toLowerCase() || 'chat';
     const groupKey = opts.groupMessages ? chatGroupKey(entry) : '';
     const scheduleFade = typeof opts.scheduleFade === 'function' ? opts.scheduleFade : null;
     const cancelFade = typeof opts.cancelFade === 'function' ? opts.cancelFade : null;
     const fullFadeMs = typeof opts.fullFadeMs === 'number' && opts.fullFadeMs > 0 ? opts.fullFadeMs : remMs;
+    const parsedCreatedMs = entry.created_at ? Date.parse(entry.created_at) : NaN;
+    const modMeta = {
+      platform: plat,
+      kind: normKind,
+      sessionId: String(Number(entry.session_id || 0) || 0),
+      createdAtMs: Number.isFinite(parsedCreatedMs) && parsedCreatedMs > 0 ? String(Math.floor(parsedCreatedMs)) : '0',
+      userId: String(entry.user_id || '').trim(),
+      userName: String(entry.user_name || entry.username || '').trim().replace(/^@+/, '').toLowerCase()
+    };
 
     if (!groupKey) {
       const div = document.createElement('div');
       div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '') + msgExtraClasses(entry);
       div.dataset.id = entry.id || '';
+      stampModerationMeta(div, modMeta);
       div.appendChild(buildChatStatus(entry, isLike, opts.outcomeIcon));
       const head = buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars);
       while (head.firstChild) {
@@ -523,27 +571,22 @@
       }
       buildChatBody(entry, parsedAction, plat, div);
       if (remMs > 0 && scheduleFade) {
-        let fadeOutId = null;
-        let removeId = null;
+        const rowTimers = { fade: null, remove: null };
+        const clearTimers = function() { cancelFadeTimers(rowTimers, cancelFade); };
         const armRowFade = function(delayMs) {
-          if (fadeOutId !== null && cancelFade) {
-            cancelFade(fadeOutId);
-            fadeOutId = null;
-          }
-          if (removeId !== null && cancelFade) {
-            cancelFade(removeId);
-            removeId = null;
-          }
+          clearTimers();
           div.classList.remove('fading');
-          fadeOutId = scheduleFade(function() {
-            fadeOutId = null;
+          rowTimers.fade = scheduleFade(function() {
+            rowTimers.fade = null;
+            if (!div.parentNode) return;
             div.classList.add('fading');
-            removeId = scheduleFade(function() {
-              removeId = null;
+            rowTimers.remove = scheduleFade(function() {
+              rowTimers.remove = null;
               if (div.parentNode) div.parentNode.removeChild(div);
             }, 350);
           }, delayMs);
         };
+        div._tcCancelFade = clearTimers;
         div._tcRescheduleFade = function() {
           if (div.parentNode) {
             armRowFade(fullFadeMs > 0 ? fullFadeMs : remMs);
@@ -566,6 +609,7 @@
     const line = document.createElement('div');
     line.className = 'msg-line';
     line.dataset.id = entry.id || '';
+    stampModerationMeta(line, modMeta);
     line.dataset.isAction = isAction ? '1' : '0';
     const st = buildChatStatus(entry, isLike, opts.outcomeIcon);
     line.appendChild(st);
@@ -605,16 +649,24 @@
 
     if (remMs > 0 && scheduleFade) {
       const targetCard = card;
-      scheduleFade(function() {
+      const lineTimers = { fade: null, remove: null };
+      line._tcCancelFade = function() { cancelFadeTimers(lineTimers, cancelFade); };
+      lineTimers.fade = scheduleFade(function() {
+        lineTimers.fade = null;
+        if (line.parentNode !== targetCard) return;
         const activeLines = targetCard.querySelectorAll('.msg-line:not(.fading)').length;
         if (activeLines <= 1) {
           targetCard.classList.add('fading');
-          scheduleFade(function() {
+          lineTimers.remove = scheduleFade(function() {
+            lineTimers.remove = null;
+            if (line.parentNode !== targetCard) return;
             if (targetCard.parentNode) targetCard.parentNode.removeChild(targetCard);
           }, 350);
         } else {
           line.classList.add('fading');
-          scheduleFade(function() {
+          lineTimers.remove = scheduleFade(function() {
+            lineTimers.remove = null;
+            if (line.parentNode !== targetCard) return;
             removeGroupedLine(targetCard, line);
           }, 350);
         }
@@ -654,6 +706,117 @@
       row._tcRescheduleFade();
     }
     return true;
+  }
+
+  function removeChatRow(row) {
+    if (!row) return;
+    cancelRowFade(row);
+    if (row.classList && row.classList.contains('msg-line') && row.parentNode && row.parentNode.classList && row.parentNode.classList.contains('msg-grouped')) {
+      removeGroupedLine(row.parentNode, row);
+      return;
+    }
+    if (row.parentNode) {
+      row.parentNode.removeChild(row);
+    }
+  }
+
+  function removeChatMessage(feed, eventId, platform) {
+    const id = String(eventId || '').trim();
+    if (!feed || !id) return false;
+    const plat = String(platform || '').trim().toLowerCase();
+    const rows = Array.from(feed.querySelectorAll('[data-id="' + CSS.escape(id) + '"]'));
+    let removed = false;
+    rows.forEach(function(row) {
+      if (plat && String((row.dataset && row.dataset.platform) || '').toLowerCase() !== plat) return;
+      removeChatRow(row);
+      removed = true;
+    });
+    return removed;
+  }
+
+  function rowMatchesSession(row, sessionId, sinceUnixMs, untilUnixMs) {
+    const targetSID = Number(sessionId || 0);
+    const rowSID = Number((row && row.dataset && row.dataset.sessionId) || 0);
+    const sinceMs = Number(sinceUnixMs || 0);
+    const untilMs = Number(untilUnixMs || 0);
+    const rowCreatedMs = Number((row && row.dataset && row.dataset.createdAtMs) || 0);
+    if (untilMs > 0 && rowCreatedMs > 0 && rowCreatedMs > untilMs) {
+      return false;
+    }
+    if (targetSID > 0) {
+      return rowSID === targetSID || (sinceMs > 0 && rowSID === 0 && (rowCreatedMs === 0 || rowCreatedMs >= sinceMs));
+    }
+    if (sinceMs > 0) {
+      return rowSID === 0 && (rowCreatedMs === 0 || rowCreatedMs >= sinceMs);
+    }
+    return false;
+  }
+
+  function isModeratedOutcome(outcome) {
+    const out = String(outcome || '').trim().toLowerCase();
+    return out === 'dropped_moderation' || out === 'held_for_review' || out === 'moderation_event';
+  }
+
+  function removeMatchingModerationRows(feed, platform, sessionId, sinceUnixMs, untilUnixMs, predicate) {
+    if (!feed) return 0;
+    const plat = String(platform || '').trim().toLowerCase();
+    if (!plat) return 0;
+    let removed = 0;
+    const rows = Array.from(feed.querySelectorAll('.msg-line, .msg:not(.msg-grouped)'));
+    rows.forEach(function(row) {
+      if (String(row.dataset.platform || '').toLowerCase() !== plat) return;
+      if (String(row.dataset.kind || 'message').toLowerCase() !== 'message') return;
+      if (!rowMatchesSession(row, sessionId, sinceUnixMs, untilUnixMs)) return;
+      if (predicate && !predicate(row)) return;
+      removeChatRow(row);
+      removed++;
+    });
+    return removed;
+  }
+
+  function removeChatUser(feed, platform, targetUserId, targetUserName, sessionId, sinceUnixMs, untilUnixMs) {
+    const cleanId = String(targetUserId || '').trim();
+    const cleanName = String(targetUserName || '').trim().replace(/^@+/, '').toLowerCase();
+    if (!cleanId && !cleanName) return 0;
+    return removeMatchingModerationRows(feed, platform, sessionId, sinceUnixMs, untilUnixMs, function(row) {
+      const uid = String(row.dataset.userId || '').trim();
+      const uname = String(row.dataset.userName || '').trim().replace(/^@+/, '').toLowerCase();
+      if (cleanId && cleanName) {
+        return (uid !== '' && uid === cleanId) || (uid === '' && uname === cleanName);
+      }
+      if (cleanId) {
+        return uid === cleanId;
+      }
+      return uname === cleanName;
+    });
+  }
+
+  function clearChatPlatform(feed, platform, sessionId, sinceUnixMs, untilUnixMs) {
+    return removeMatchingModerationRows(feed, platform, sessionId, sinceUnixMs, untilUnixMs, null);
+  }
+
+  function handleChatModerationEvent(feed, ev) {
+    if (!ev) return false;
+    if (ev.kind === 'outcome' && ev.event_id && ev.update) {
+      if (isModeratedOutcome(ev.update.outcome)) {
+        removeChatMessage(feed, ev.event_id);
+        return true;
+      }
+      return false;
+    }
+    if (ev.kind === 'moderation' && ev.moderation) {
+      const mod = ev.moderation;
+      const act = String(mod.action || '').trim().toLowerCase();
+      if (act === 'delete_message') {
+        removeChatMessage(feed, mod.target_message_id, mod.platform);
+      } else if (act === 'ban_user') {
+        removeChatUser(feed, mod.platform, mod.target_user_id, mod.target_user_name, mod.session_id, mod.since_unix_ms, mod.until_unix_ms);
+      } else if (act === 'clear_chat') {
+        clearChatPlatform(feed, mod.platform, mod.session_id, mod.since_unix_ms, mod.until_unix_ms);
+      }
+      return true;
+    }
+    return false;
   }
 
   function createLikeTickerController(opts) {
@@ -763,6 +926,10 @@
     chatGroupKey: chatGroupKey,
     appendChatMessage: appendChatMessage,
     updateChatMessage: updateChatMessage,
+    removeChatMessage: removeChatMessage,
+    removeChatUser: removeChatUser,
+    clearChatPlatform: clearChatPlatform,
+    handleChatModerationEvent: handleChatModerationEvent,
     createLikeTickerController: createLikeTickerController
   };
 })();

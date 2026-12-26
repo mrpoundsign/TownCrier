@@ -708,28 +708,32 @@ func (c *Connector) handleClearChat(msg twitch.ClearChatMessage) {
 		ch = c.Channel()
 	}
 
+	ts := msg.Time
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+
 	// If msg.TargetUsername is empty, entire chat was cleared
 	if msg.TargetUsername == "" {
 		c.onModeration(&chat.ModerationEvent{
 			Platform:  "twitch",
 			Channel:   ch,
 			Action:    chat.ModActionClearChat,
-			Timestamp: time.Now(),
+			Timestamp: ts,
 		})
 		return
 	}
 
 	// Chatter timed out or banned
-	target := msg.TargetUsername
-	if target == "" {
-		target = msg.TargetUserID
-	}
+	targetLogin := strings.ToLower(strings.TrimSpace(msg.TargetUsername))
+	targetID := strings.TrimSpace(msg.TargetUserID)
 	c.onModeration(&chat.ModerationEvent{
-		Platform:     "twitch",
-		Channel:      ch,
-		Action:       chat.ModActionBanUser,
-		TargetUserID: target,
-		Timestamp:    time.Now(),
+		Platform:       "twitch",
+		Channel:        ch,
+		Action:         chat.ModActionBanUser,
+		TargetUserID:   targetID,
+		TargetUserName: targetLogin,
+		Timestamp:      ts,
 	})
 }
 

@@ -341,7 +341,23 @@ func (m *Manager) UpdateOutcome(ctx context.Context, id string, update OutcomeUp
 	}
 
 	var firstErr error
-	for _, b := range backends {
+	for i, b := range backends {
+		if i == 0 {
+			if gb, ok := b.(guardedOutcomeBackend); ok {
+				guarded, err := gb.updateOutcomeGuarded(ctx, id, update)
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				if guarded {
+					// Row is guarded by OutcomeDroppedModeration; do not propagate to secondary backends or subscribers.
+					return nil
+				}
+				continue
+			}
+		}
 		if err := b.UpdateOutcome(ctx, id, update); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -359,6 +375,66 @@ func (m *Manager) UpdateOutcome(ctx context.Context, id string, update OutcomeUp
 	}
 
 	return firstErr
+}
+
+type guardedOutcomeBackend interface {
+	updateOutcomeGuarded(ctx context.Context, id string, update OutcomeUpdate) (guarded bool, err error)
+}
+
+// ErrBulkModerationUnsupported is returned when bulk moderation is invoked against a non-SQLite primary backend.
+var ErrBulkModerationUnsupported = errors.New("bulk moderation requires SQLite eventlog backend")
+
+func (m *Manager) primarySQLite() (sb *SQLiteBackend, active bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || !m.enabled || len(m.backends) == 0 {
+		return nil, false
+	}
+	sb, _ = m.backends[0].(*SQLiteBackend)
+	return sb, true
+}
+
+func (m *Manager) markBulkModerated(fn func(*SQLiteBackend, time.Time) (int64, error)) (int64, error) {
+	sb, active := m.primarySQLite()
+	if !active {
+		return 0, nil
+	}
+	if sb == nil {
+		return 0, ErrBulkModerationUnsupported
+	}
+	affected, err := fn(sb, time.Now().UTC())
+	if err != nil {
+		return 0, err
+	}
+	if affected > 0 {
+		m.notifyReset()
+	}
+	return affected, nil
+}
+
+// IsModerated reports whether any of the given event IDs is durably marked dropped_moderation on the primary SQLite backend.
+func (m *Manager) IsModerated(ctx context.Context, ids ...string) bool {
+	sb, active := m.primarySQLite()
+	if !active || sb == nil {
+		return false
+	}
+	return sb.IsModerated(ctx, ids...)
+}
+
+// MarkUserModerated marks chat messages from the given user on platform (scoped to sessionID/since and optional until)
+// as dropped_moderation on the primary SQLite backend and emits a single LiveUpdateReset when rows changed.
+func (m *Manager) MarkUserModerated(ctx context.Context, sessionID int64, since, until time.Time, platform, userID, userName, detail string) (int64, error) {
+	return m.markBulkModerated(func(sb *SQLiteBackend, now time.Time) (int64, error) {
+		return sb.MarkUserModerated(ctx, sessionID, since, until, platform, userID, userName, detail, now)
+	})
+}
+
+// MarkPlatformModerated marks chat messages on platform (scoped to sessionID/since and optional until)
+// as dropped_moderation on the primary SQLite backend and emits a single LiveUpdateReset when rows changed.
+func (m *Manager) MarkPlatformModerated(ctx context.Context, sessionID int64, since, until time.Time, platform, detail string) (int64, error) {
+	return m.markBulkModerated(func(sb *SQLiteBackend, now time.Time) (int64, error) {
+		return sb.MarkPlatformModerated(ctx, sessionID, since, until, platform, detail, now)
+	})
 }
 
 // UpdateContent updates the raw text, translation, source language, and outcome detail of an existing Entry

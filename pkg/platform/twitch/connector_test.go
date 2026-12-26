@@ -200,21 +200,29 @@ func TestConnectorModerationHandling(t *testing.T) {
 		t.Errorf("unexpected delete message event: %+v", modEvents[0])
 	}
 
-	// 2. Ban user
+	// 2. Ban user (non-zero msg.Time must propagate so moderation cutoffs match PRIVMSG clock domain)
+	banTime := time.Date(2026, 12, 26, 18, 30, 0, 123000000, time.UTC)
 	conn.handleClearChat(twitch.ClearChatMessage{
+		TargetUserID:   "98765",
 		TargetUsername: "troll_user",
+		Time:           banTime,
 	})
 
 	if len(modEvents) != 2 {
 		t.Fatalf("expected 2 mod events, got %d", len(modEvents))
 	}
-	if modEvents[1].Action != chat.ModActionBanUser || modEvents[1].TargetUserID != "troll_user" {
+	if modEvents[1].Action != chat.ModActionBanUser || modEvents[1].TargetUserID != "98765" || modEvents[1].TargetUserName != "troll_user" {
 		t.Errorf("unexpected ban user event: %+v", modEvents[1])
 	}
+	if !modEvents[1].Timestamp.Equal(banTime) {
+		t.Errorf("expected ban timestamp %v, got %v", banTime, modEvents[1].Timestamp)
+	}
 
-	// 3. Clear entire chat
+	// 3. Clear entire chat (non-zero msg.Time must propagate)
+	clearTime := banTime.Add(5 * time.Second)
 	conn.handleClearChat(twitch.ClearChatMessage{
 		TargetUsername: "",
+		Time:           clearTime,
 	})
 
 	if len(modEvents) != 3 {
@@ -222,6 +230,9 @@ func TestConnectorModerationHandling(t *testing.T) {
 	}
 	if modEvents[2].Action != chat.ModActionClearChat {
 		t.Errorf("unexpected clear chat event: %+v", modEvents[2])
+	}
+	if !modEvents[2].Timestamp.Equal(clearTime) {
+		t.Errorf("expected clear timestamp %v, got %v", clearTime, modEvents[2].Timestamp)
 	}
 }
 

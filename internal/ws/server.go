@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/internal/ws/controlv1"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -306,22 +307,98 @@ func (s *Server) openOverlayCookie(cookieKey [32]byte, expected, raw string) (ov
 }
 
 type overlaySubscriber struct {
-	ch            chan OverlayStreamEvent
-	pluginUUID    string
-	pendingMu     sync.Mutex
-	pendingReload map[string]uint64
-	reloadNotify  chan struct{}
+	ch                chan OverlayStreamEvent
+	pluginUUID        string
+	chatStream        bool
+	pendingMu         sync.Mutex
+	pendingReload     map[string]uint64
+	reloadNotify      chan struct{}
+	pendingChatReload bool
+	pendingFullReload bool
+	modNotify         chan struct{}
 }
 
-func (sub *overlaySubscriber) queuePendingReload(pluginUUID string, generation uint64) {
+func (sub *overlaySubscriber) signalModNotifyLocked() {
+	select {
+	case sub.modNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (sub *overlaySubscriber) enqueue(ev OverlayStreamEvent, dropWhenPendingReload bool, onFullLocked func()) {
 	sub.pendingMu.Lock()
+	if dropWhenPendingReload && sub.pendingChatReload {
+		sub.pendingMu.Unlock()
+		return
+	}
+	select {
+	case sub.ch <- ev:
+		sub.pendingMu.Unlock()
+	default:
+		if ev.Kind == "reload" && sub.chatStream {
+			sub.pendingFullReload = true
+			sub.pendingChatReload = true
+			sub.signalModNotifyLocked()
+		} else if onFullLocked != nil {
+			onFullLocked()
+		}
+		sub.pendingMu.Unlock()
+	}
+}
+
+func (sub *overlaySubscriber) sendModerationOrQueueReload(ev OverlayStreamEvent) {
+	sub.enqueue(ev, true, func() {
+		sub.pendingChatReload = true
+		sub.signalModNotifyLocked()
+	})
+}
+
+func (sub *overlaySubscriber) sendChatEvent(ev OverlayStreamEvent) {
+	sub.enqueue(ev, true, func() {
+		if ev.Kind == string(eventlog.LiveUpdateOutcome) && ev.Update != nil && eventlog.IsModeratedOutcome(ev.Update.Outcome) {
+			sub.pendingChatReload = true
+			sub.signalModNotifyLocked()
+		}
+	})
+}
+
+func (sub *overlaySubscriber) consumePendingChatReload() (needsReload bool, promoteFull bool, preserved []OverlayStreamEvent) {
+	sub.pendingMu.Lock()
+	defer sub.pendingMu.Unlock()
+	if !sub.pendingChatReload {
+		return false, false, nil
+	}
+	promoteFull = sub.pendingFullReload
+	limit := max(cap(sub.ch), 1)
+	for range limit {
+		select {
+		case ev := <-sub.ch:
+			switch ev.Kind {
+			case "reload":
+				promoteFull = true
+			case "plugin_style", "plugin", "plugin_reloaded", "tiktok_likes", "tiktok_like_ticker":
+				preserved = append(preserved, ev)
+			default:
+				// Chat events (append, outcome, update, moderation, chat_reload) are superseded by reload.
+			}
+		default:
+			sub.pendingChatReload = false
+			sub.pendingFullReload = false
+			return true, promoteFull, preserved
+		}
+	}
+	sub.pendingChatReload = false
+	sub.pendingFullReload = false
+	return true, promoteFull, preserved
+}
+
+func (sub *overlaySubscriber) queuePendingReloadLocked(pluginUUID string, generation uint64) {
 	if sub.pendingReload == nil {
 		sub.pendingReload = make(map[string]uint64)
 	}
 	if cur, exists := sub.pendingReload[pluginUUID]; !exists || generation >= cur {
 		sub.pendingReload[pluginUUID] = generation
 	}
-	sub.pendingMu.Unlock()
 	select {
 	case sub.reloadNotify <- struct{}{}:
 	default:
@@ -362,11 +439,13 @@ func NewServer(ctrl Controller) *Server {
 	return s
 }
 
-func (s *Server) addOverlaySubscriber(ch chan OverlayStreamEvent, pluginUUID string) (uint64, *overlaySubscriber) {
+func (s *Server) addOverlaySubscriber(ch chan OverlayStreamEvent, pluginUUID string, chatStream bool) (uint64, *overlaySubscriber) {
 	sub := &overlaySubscriber{
 		ch:           ch,
 		pluginUUID:   strings.TrimSpace(pluginUUID),
+		chatStream:   chatStream,
 		reloadNotify: make(chan struct{}, 1),
+		modNotify:    make(chan struct{}, 1),
 	}
 	s.overlaySubsMu.Lock()
 	defer s.overlaySubsMu.Unlock()
@@ -379,13 +458,17 @@ func (s *Server) addOverlaySubscriber(ch chan OverlayStreamEvent, pluginUUID str
 	return id, sub
 }
 
+func (s *Server) addChatOverlaySubscriber(ch chan OverlayStreamEvent) (uint64, *overlaySubscriber) {
+	return s.addOverlaySubscriber(ch, "", true)
+}
+
 func (s *Server) addOverlayStreamChan(ch chan OverlayStreamEvent) uint64 {
-	id, _ := s.addOverlaySubscriber(ch, "")
+	id, _ := s.addOverlaySubscriber(ch, "", false)
 	return id
 }
 
 func (s *Server) addPluginOverlaySubscriber(ch chan OverlayStreamEvent, pluginUUID string) (uint64, *overlaySubscriber) {
-	return s.addOverlaySubscriber(ch, pluginUUID)
+	return s.addOverlaySubscriber(ch, pluginUUID, false)
 }
 
 func (s *Server) removeOverlayStreamChan(id uint64) {
@@ -400,10 +483,7 @@ func (s *Server) BroadcastOverlayReload() {
 	s.overlaySubsMu.Lock()
 	ev := OverlayStreamEvent{Kind: "reload"}
 	for _, sub := range s.overlaySubs {
-		select {
-		case sub.ch <- ev:
-		default:
-		}
+		sub.enqueue(ev, false, nil)
 	}
 	subEv := SubtitleEvent{Kind: "reload"}
 	for _, ch := range s.subtitleSubs {
@@ -422,10 +502,7 @@ func (s *Server) BroadcastOverlayChatReload(sessionID int64) {
 	s.overlaySubsMu.Lock()
 	ev := OverlayStreamEvent{Kind: "chat_reload", SessionID: sessionID}
 	for _, sub := range s.overlaySubs {
-		select {
-		case sub.ch <- ev:
-		default:
-		}
+		sub.enqueue(ev, true, nil)
 	}
 	s.overlaySubsMu.Unlock()
 }
@@ -441,12 +518,25 @@ func (s *Server) BroadcastOverlayTikTokLikes(channel string, total int) {
 		},
 	}
 	for _, sub := range s.overlaySubs {
-		select {
-		case sub.ch <- ev:
-		default:
-		}
+		sub.enqueue(ev, false, nil)
 	}
 	s.overlaySubsMu.Unlock()
+}
+
+// BroadcastOverlayModeration notifies connected /api/overlay/stream SSE clients to purge moderated messages from the DOM.
+// Under backpressure (full subscriber buffer), events are queued and coalesced into a forced chat_reload so purges are never dropped.
+func (s *Server) BroadcastOverlayModeration(ev OverlayModerationEvent) {
+	streamEv := OverlayStreamEvent{
+		Kind:       "moderation",
+		Moderation: &ev,
+	}
+	s.overlaySubsMu.Lock()
+	defer s.overlaySubsMu.Unlock()
+	for _, sub := range s.overlaySubs {
+		if sub.chatStream {
+			sub.sendModerationOrQueueReload(streamEv)
+		}
+	}
 }
 
 // BroadcastSubtitleEvent pushes a real-time multi-language voice subtitle event to all connected /api/overlay/subtitles/stream SSE subscribers.
@@ -507,10 +597,7 @@ func (s *Server) BroadcastPluginEvent(pluginUUID, eventName, jsonPayload string)
 		if sub.pluginUUID != "" && sub.pluginUUID != pluginUUID {
 			continue
 		}
-		select {
-		case sub.ch <- ev:
-		default:
-		}
+		sub.enqueue(ev, false, nil)
 	}
 }
 
@@ -541,10 +628,7 @@ func (s *Server) BroadcastPluginStyle(pluginUUID, widgetID string, style config.
 		if sub.pluginUUID != "" && sub.pluginUUID != cleanUUID {
 			continue
 		}
-		select {
-		case sub.ch <- ev:
-		default:
-		}
+		sub.enqueue(ev, false, nil)
 	}
 }
 
@@ -586,11 +670,9 @@ func (s *Server) BroadcastPluginReloaded(pluginUUID string, generation uint64) {
 		if sub.pluginUUID != "" && sub.pluginUUID != uuid {
 			continue
 		}
-		select {
-		case sub.ch <- ev:
-		default:
-			sub.queuePendingReload(uuid, generation)
-		}
+		sub.enqueue(ev, false, func() {
+			sub.queuePendingReloadLocked(uuid, generation)
+		})
 	}
 }
 

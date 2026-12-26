@@ -229,9 +229,10 @@ type QueryFilter struct {
 	TextQuery     string            `json:"text_query,omitempty"`
 	OutcomeMode   OutcomeFilterMode `json:"outcome_mode,omitempty"`
 	Outcome       EventOutcome      `json:"outcome,omitempty"`
-	HideBots      bool              `json:"hide_bots,omitempty"`
-	ShowSTT       bool              `json:"show_stt,omitempty"`
-	ExcludedUsers []string          `json:"excluded_users,omitempty"`
+	HideBots         bool              `json:"hide_bots,omitempty"`
+	ShowSTT          bool              `json:"show_stt,omitempty"`
+	ExcludeModerated bool              `json:"exclude_moderated,omitempty"`
+	ExcludedUsers    []string          `json:"excluded_users,omitempty"`
 	Limit         int               `json:"limit,omitempty"`
 	Offset        int               `json:"offset,omitempty"`
 	SkipSummary   bool              `json:"skip_summary,omitempty"`
@@ -403,6 +404,14 @@ func FilterFromPreset(preset config.LiveLogPreset, sessionID int64, excludedUser
 	}
 }
 
+// IsModeratedOutcome reports whether o represents a held, denied/deleted, or moderation-action outcome
+// that must never be displayed in the OBS Chat Overlay.
+func IsModeratedOutcome(o EventOutcome) bool {
+	return o == OutcomeHeldForReview ||
+		o == OutcomeDroppedModeration ||
+		o == OutcomeModerationEvent
+}
+
 // EntryMatchesFilter evaluates whether an in-memory Entry satisfies a QueryFilter.
 func EntryMatchesFilter(e Entry, f QueryFilter) bool {
 	if len(f.SessionIDs) > 0 {
@@ -419,6 +428,11 @@ func EntryMatchesFilter(e Entry, f QueryFilter) bool {
 		return false
 	}
 	kindLower := strings.ToLower(strings.TrimSpace(e.Kind))
+	if f.ExcludeModerated {
+		if IsModeratedOutcome(e.Outcome) || kindLower == "moderation" {
+			return false
+		}
+	}
 	kfLower := strings.ToLower(strings.TrimSpace(f.KindFilter))
 	allowSTT := f.ShowSTT || kfLower == "stt"
 	if f.Platform != "" && f.Platform != "all" && !strings.EqualFold(e.Platform, f.Platform) {
