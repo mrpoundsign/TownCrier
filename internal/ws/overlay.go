@@ -570,7 +570,7 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 	defer unsub()
 
 	stopCh := s.stopChan()
-	authEpochCh := s.authEpochChan()
+	authEpochCh := s.requestAuthEpochChan(r)
 	select {
 	case <-stopCh:
 		return
@@ -644,7 +644,7 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 	defer s.removeOverlayStreamChan(subID)
 
 	stopCh := s.stopChan()
-	authEpochCh := s.authEpochChan()
+	authEpochCh := s.requestAuthEpochChan(r)
 	select {
 	case <-stopCh:
 		return

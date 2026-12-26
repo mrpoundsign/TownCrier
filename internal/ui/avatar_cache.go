@@ -204,14 +204,19 @@ type cachedCircularAvatar struct {
 type AvatarCache struct {
 	mu              sync.Mutex
 	store           *app.AvatarStore
+	unsubStore      func()
 	cacheDir        string
 	httpClient      *http.Client
 	isDefaultClient bool
+	nextGen         uint64
+	clearGen        uint64
+	stemGen         map[string]uint64
 	mem             map[string]cachedCircularAvatar
 	lastUsed        map[string]uint64
 	accessSeq       uint64
 	monograms       map[string]fyne.Resource
 	inFlight        map[string][]avatarFetchWaiter
+	refreshWaiters  map[string][]avatarFetchWaiter
 	failedAt        map[string]time.Time
 	lastDirectURL   map[string]string
 	diskMissed      map[string]bool
@@ -222,15 +227,102 @@ type AvatarCache struct {
 // Circular cropping and monogram fallbacks remain purely in memory in the UI layer; no duplicate
 // disk files are written by AvatarCache itself.
 func NewAvatarCacheWithStore(store *app.AvatarStore) *AvatarCache {
-	return &AvatarCache{
-		store:     store,
-		mem:       make(map[string]cachedCircularAvatar),
-		lastUsed:  make(map[string]uint64),
-		monograms: make(map[string]fyne.Resource),
-		inFlight:  make(map[string][]avatarFetchWaiter),
-		failedAt:  make(map[string]time.Time),
-		lastDirectURL: make(map[string]string),
-		sem:       make(chan struct{}, 4),
+	c := &AvatarCache{
+		store:          store,
+		stemGen:        make(map[string]uint64),
+		mem:            make(map[string]cachedCircularAvatar),
+		lastUsed:       make(map[string]uint64),
+		monograms:      make(map[string]fyne.Resource),
+		inFlight:       make(map[string][]avatarFetchWaiter),
+		refreshWaiters: make(map[string][]avatarFetchWaiter),
+		failedAt:       make(map[string]time.Time),
+		lastDirectURL:  make(map[string]string),
+		sem:            make(chan struct{}, 4),
+	}
+	if store != nil {
+		c.unsubStore = store.SubscribeUpdates(c.handleStoreUpdate)
+	}
+	return c
+}
+
+// Close unsubscribes from the backing AvatarStore update stream.
+func (c *AvatarCache) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	unsub := c.unsubStore
+	c.unsubStore = nil
+	clear(c.refreshWaiters)
+	c.mu.Unlock()
+	if unsub != nil {
+		unsub()
+	}
+}
+
+func (c *AvatarCache) currentStemGenLocked(stem string) uint64 {
+	return max(c.clearGen, c.stemGen[stem])
+}
+
+const maxAvatarRefreshWaiters = 32
+
+func (c *AvatarCache) handleStoreUpdate(stem string, thumbData []byte, etag string) {
+	if len(thumbData) == 0 {
+		return
+	}
+	c.mu.Lock()
+	startGen := c.currentStemGenLocked(stem)
+	waiters := c.refreshWaiters[stem]
+	_, hasMem := c.mem[stem]
+	c.mu.Unlock()
+
+	if !hasMem && len(waiters) == 0 {
+		return
+	}
+	res := circularAvatarResource(stem, etag, thumbData)
+	if res == nil {
+		return
+	}
+
+	c.mu.Lock()
+	if c.currentStemGenLocked(stem) != startGen {
+		c.mu.Unlock()
+		return
+	}
+	waiters = c.refreshWaiters[stem]
+	delete(c.refreshWaiters, stem)
+	delete(c.failedAt, stem)
+	c.storeMemLocked(stem, res, etag)
+	c.mu.Unlock()
+
+	dispatchAvatarWaiters(waiters, res)
+}
+
+func dispatchAvatarWaiters(waiters []avatarFetchWaiter, loaded fyne.Resource) {
+	if loaded == nil || len(waiters) == 0 {
+		return
+	}
+	grouped := make(map[*UIBus][]func(fyne.Resource))
+	for _, w := range waiters {
+		if w.fn != nil {
+			grouped[w.bus] = append(grouped[w.bus], w.fn)
+		}
+	}
+	for bus, fns := range grouped {
+		list := fns
+		invoke := func() {
+			for _, fn := range list {
+				fn(loaded)
+			}
+		}
+		switch {
+		case bus != nil:
+			bus.Post(invoke)
+		case fyne.CurrentApp() != nil:
+			fyne.Do(invoke)
+		default:
+			invoke()
+		}
 	}
 }
 
@@ -247,10 +339,12 @@ func NewAvatarCache(cacheDir string, client *http.Client) *AvatarCache {
 		cacheDir:        cacheDir,
 		httpClient:      client,
 		isDefaultClient: isDefault,
+		stemGen:         make(map[string]uint64),
 		mem:             make(map[string]cachedCircularAvatar),
 		lastUsed:        make(map[string]uint64),
 		monograms:       make(map[string]fyne.Resource),
 		inFlight:        make(map[string][]avatarFetchWaiter),
+		refreshWaiters:  make(map[string][]avatarFetchWaiter),
 		failedAt:        make(map[string]time.Time),
 		lastDirectURL:   make(map[string]string),
 		diskMissed:      make(map[string]bool),
@@ -342,11 +436,14 @@ func (c *AvatarCache) Invalidate(key string) {
 	}
 	stem := avatarCacheStem(key)
 	c.mu.Lock()
+	c.nextGen++
+	c.stemGen[stem] = c.nextGen
 	prev := c.mem[stem]
 	delete(c.mem, stem)
 	delete(c.lastUsed, stem)
 	delete(c.failedAt, stem)
 	delete(c.lastDirectURL, stem)
+	delete(c.refreshWaiters, stem)
 	if c.diskMissed != nil {
 		delete(c.diskMissed, stem)
 	}
@@ -368,6 +465,9 @@ func (c *AvatarCache) Clear() {
 		return
 	}
 	c.mu.Lock()
+	c.nextGen++
+	c.clearGen = c.nextGen
+	clear(c.stemGen)
 	old := make([]fyne.Resource, 0, len(c.mem))
 	for _, entry := range c.mem {
 		if entry.res != nil {
@@ -378,6 +478,7 @@ func (c *AvatarCache) Clear() {
 	clear(c.lastUsed)
 	clear(c.failedAt)
 	clear(c.lastDirectURL)
+	clear(c.refreshWaiters)
 	if c.diskMissed != nil {
 		clear(c.diskMissed)
 	}
@@ -668,9 +769,10 @@ func (c *AvatarCache) LoadWithBus(bus *UIBus, key, directURL string, resolveURL 
 	} else {
 		c.inFlight[stem] = nil
 	}
+	startGen := c.currentStemGenLocked(stem)
 	c.mu.Unlock()
 
-	go c.fetchAndStore(stem, cleanDirect, resolveURL)
+	go c.fetchAndStore(stem, startGen, cleanDirect, resolveURL)
 	return mono
 }
 
@@ -710,10 +812,18 @@ func (c *AvatarCache) loadFromStore(bus *UIBus, stem, cacheKey, cleanDirect stri
 			delete(c.failedAt, stem)
 		}
 		c.mu.Unlock()
-		c.store.Remember(plat, user, cleanDirect)
+		// Seed-only for UI/historical row loads so older log entries never downgrade a newer live avatar.
+		c.store.RememberIfMissing(plat, user, cleanDirect)
 	}
+	c.mu.Lock()
+	startGen := c.currentStemGenLocked(stem)
+	c.mu.Unlock()
 	if thumbData, etag, hit := c.store.PeekCached(plat, user, "thumb"); hit && len(thumbData) > 0 {
+		refreshing := onLoaded != nil && c.store.IsRefreshing(plat, user)
 		c.mu.Lock()
+		if refreshing && len(c.refreshWaiters[stem]) < maxAvatarRefreshWaiters {
+			c.refreshWaiters[stem] = append(c.refreshWaiters[stem], avatarFetchWaiter{bus: bus, fn: onLoaded})
+		}
 		if entry, exists := c.mem[stem]; exists && entry.res != nil && entry.etag == etag {
 			c.accessSeq++
 			c.lastUsed[stem] = c.accessSeq
@@ -724,6 +834,10 @@ func (c *AvatarCache) loadFromStore(bus *UIBus, stem, cacheKey, cleanDirect stri
 
 		if res := circularAvatarResource(stem, etag, thumbData); res != nil {
 			c.mu.Lock()
+			if c.currentStemGenLocked(stem) != startGen {
+				c.mu.Unlock()
+				return mono
+			}
 			if entry, exists := c.mem[stem]; exists && entry.res != nil && entry.etag == etag {
 				c.accessSeq++
 				c.lastUsed[stem] = c.accessSeq
@@ -758,16 +872,21 @@ func (c *AvatarCache) loadFromStore(bus *UIBus, stem, cacheKey, cleanDirect stri
 	} else {
 		c.inFlight[stem] = nil
 	}
+	fetchGen := c.currentStemGenLocked(stem)
 	c.mu.Unlock()
 
-	go c.fetchFromStore(stem, plat, user, cleanDirect, resolveURL)
+	go c.fetchFromStore(stem, fetchGen, plat, user, cleanDirect, resolveURL)
 	return mono
 }
 
-func (c *AvatarCache) finishFetch(stem string, res fyne.Resource, etag string) {
+func (c *AvatarCache) finishFetch(stem string, startGen uint64, res fyne.Resource, etag string) {
 	c.mu.Lock()
 	waiters := c.inFlight[stem]
 	delete(c.inFlight, stem)
+	if c.currentStemGenLocked(stem) != startGen {
+		c.mu.Unlock()
+		return
+	}
 	if res != nil {
 		delete(c.failedAt, stem)
 		c.storeMemLocked(stem, res, etag)
@@ -776,41 +895,19 @@ func (c *AvatarCache) finishFetch(stem string, res fyne.Resource, etag string) {
 	}
 	c.mu.Unlock()
 
-	if res != nil && len(waiters) > 0 {
-		loaded := res
-		grouped := make(map[*UIBus][]func(fyne.Resource))
-		for _, w := range waiters {
-			if w.fn != nil {
-				grouped[w.bus] = append(grouped[w.bus], w.fn)
-			}
-		}
-		for bus, fns := range grouped {
-			list := fns
-			invoke := func() {
-				for _, fn := range list {
-					fn(loaded)
-				}
-			}
-			switch {
-			case bus != nil:
-				bus.Post(invoke)
-			case fyne.CurrentApp() != nil:
-				fyne.Do(invoke)
-			default:
-				invoke()
-			}
-		}
+	if res != nil {
+		dispatchAvatarWaiters(waiters, res)
 	}
 }
 
-func (c *AvatarCache) fetchFromStore(stem, plat, user, directURL string, resolveURL func(context.Context) string) {
+func (c *AvatarCache) fetchFromStore(stem string, startGen uint64, plat, user, directURL string, resolveURL func(context.Context) string) {
 	c.sem <- struct{}{}
 	defer func() { <-c.sem }()
 
 	var res fyne.Resource
 	var etag string
 	defer func() {
-		c.finishFetch(stem, res, etag)
+		c.finishFetch(stem, startGen, res, etag)
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -824,13 +921,13 @@ func (c *AvatarCache) fetchFromStore(stem, plat, user, directURL string, resolve
 	etag = gotETag
 }
 
-func (c *AvatarCache) fetchAndStore(stem, directURL string, resolveURL func(context.Context) string) {
+func (c *AvatarCache) fetchAndStore(stem string, startGen uint64, directURL string, resolveURL func(context.Context) string) {
 	c.sem <- struct{}{}
 	defer func() { <-c.sem }()
 
 	var res fyne.Resource
 	defer func() {
-		c.finishFetch(stem, res, "")
+		c.finishFetch(stem, startGen, res, "")
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

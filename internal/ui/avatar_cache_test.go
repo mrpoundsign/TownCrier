@@ -310,13 +310,59 @@ func TestAvatarCacheWithStore_ExpirySurvivalETagAndClear(t *testing.T) {
 	expired.Store(false)
 	serveRose.Store(true)
 	loadedCh := make(chan fyne.Resource, 1)
-	_ = cache.Load("tiktok:bob", srv.URL+"/fresh.png", nil, "Bob", "tiktok", func(r fyne.Resource) {
+	syncRes := cache.Load("tiktok:bob", srv.URL+"/fresh.png", nil, "Bob", "tiktok", func(r fyne.Resource) {
 		loadedCh <- r
 	})
-	select {
-	case got := <-loadedCh:
-		require.NotNil(t, got)
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected new direct URL to clear failure cooldown and fetch immediately")
+	isRose := func(res fyne.Resource) bool {
+		if res == nil {
+			return false
+		}
+		img, _, decErr := image.Decode(bytes.NewReader(res.Content()))
+		if decErr != nil {
+			return false
+		}
+		r, g, b, a := img.At(avatarRenderSize/2, avatarRenderSize/2).RGBA()
+		return a > 0 && int(r>>8) >= 0xF0 && int(g>>8) <= 0x45 && int(b>>8) <= 0x65
 	}
+	if !isRose(syncRes) {
+		select {
+		case got := <-loadedCh:
+			require.True(t, isRose(got), "expected rose avatar crop after cooldown reset")
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected new direct URL to clear failure cooldown and fetch immediately")
+		}
+	}
+
+	// Historical Load with older V1 URL must NOT downgrade V2 already in AvatarStore.
+	store.Remember("tiktok", "alice", srv.URL+"/alice-v2.png")
+	hitsBeforeHist := hits.Load()
+	_ = cache.Load("tiktok:alice", srv.URL+"/alice-v1.png", nil, "Alice", "tiktok", nil)
+	time.Sleep(40 * time.Millisecond)
+	require.Equal(t, hitsBeforeHist, hits.Load(), "historical UI load must not trigger downgrade refresh to V1")
+
+	// Clear() invalidation generation rejects in-flight fetch completions.
+	block := make(chan struct{})
+	started := make(chan struct{}, 1)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-block
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(greenPNG)
+	}))
+	defer slowSrv.Close()
+	uiSlow := NewAvatarCache(t.TempDir(), slowSrv.Client())
+	_ = uiSlow.Load("twitch:slow", slowSrv.URL+"/slow.png", nil, "Slow", "twitch", nil)
+	<-started
+	uiSlow.Clear()
+	close(block)
+	time.Sleep(50 * time.Millisecond)
+	uiSlow.mu.Lock()
+	remaining := len(uiSlow.mem)
+	uiSlow.mu.Unlock()
+	require.Zero(t, remaining, "Clear must reject in-flight completion")
+
+	cache.Close()
 }

@@ -158,7 +158,7 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 	defer s.removeSubtitleStreamChan(subID)
 
 	stopCh := s.stopChan()
-	authEpochCh := s.authEpochChan()
+	authEpochCh := s.requestAuthEpochChan(r)
 	select {
 	case <-stopCh:
 		return

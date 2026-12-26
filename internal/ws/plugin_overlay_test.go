@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -888,5 +889,65 @@ func TestSetAuthTokenDisconnectsActiveSSEAndWS(t *testing.T) {
 		require.Error(t, wsErr, "expected /ws connection to close after SetAuthToken")
 	case <-time.After(2 * time.Second):
 		t.Fatal("/ws connection stayed open after SetAuthToken")
+	}
+}
+
+func TestWildcardCookieAuthAllowsSameOriginLANAndRejectsCrossOrigin(t *testing.T) {
+	srv := NewServer(newMockController())
+	srv.SetOverlayMode("individual")
+	srv.SetFeatures(true, true, true)
+	if err := srv.Start("0.0.0.0", 0, "lan-secret"); err != nil {
+		t.Fatalf("Start wildcard server failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	_, portStr, err := net.SplitHostPort(srv.Addr())
+	require.NoError(t, err)
+	localURL := "http://127.0.0.1:" + portStr
+
+	initResp, err := http.Get(localURL + "/overlay/designer?token=lan-secret")
+	require.NoError(t, err)
+	var authCookie *http.Cookie
+	for _, c := range initResp.Cookies() {
+		if c.Name == overlayAuthCookieName {
+			authCookie = c
+		}
+	}
+	_ = initResp.Body.Close()
+	require.NotNil(t, authCookie)
+
+	lanHost := "192.168.1.50:" + portStr
+	// Same-origin LAN Origin matching r.Host should be allowed on cookie auth.
+	sameReq, err := http.NewRequest(http.MethodGet, localURL+"/api/overlay/style", nil)
+	require.NoError(t, err)
+	sameReq.Host = lanHost
+	sameReq.Header.Set("Origin", "http://"+lanHost)
+	sameReq.AddCookie(authCookie)
+	sameResp, err := http.DefaultClient.Do(sameReq)
+	require.NoError(t, err)
+	_ = sameResp.Body.Close()
+	require.Equal(t, http.StatusOK, sameResp.StatusCode)
+
+	// Cross-origin Origin that does NOT match r.Host must remain rejected.
+	evilReq, err := http.NewRequest(http.MethodGet, localURL+"/api/overlay/style", nil)
+	require.NoError(t, err)
+	evilReq.Host = lanHost
+	evilReq.Header.Set("Origin", "https://evil.example")
+	evilReq.AddCookie(authCookie)
+	evilResp, err := http.DefaultClient.Do(evilReq)
+	require.NoError(t, err)
+	_ = evilResp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, evilResp.StatusCode)
+
+	// Request-bound SSE authEpochChan in context is returned instead of latest server epoch.
+	oldEpoch := make(chan struct{})
+	close(oldEpoch)
+	reqWithEpoch, err := http.NewRequest(http.MethodGet, localURL+"/api/overlay/events", nil)
+	require.NoError(t, err)
+	reqWithEpoch = reqWithEpoch.WithContext(context.WithValue(reqWithEpoch.Context(), authEpochContextKey{}, (<-chan struct{})(oldEpoch)))
+	select {
+	case <-srv.requestAuthEpochChan(reqWithEpoch):
+	default:
+		t.Fatal("expected requestAuthEpochChan to return closed request-bound epoch")
 	}
 }
