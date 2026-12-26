@@ -4,9 +4,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
-	"testing"
 
 	"github.com/gen2brain/malgo"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 // DeviceInfo represents an enumerated audio playback device.
@@ -83,7 +84,7 @@ func matchSingleHexDeviceID(canonical, fullHex, candidate string) bool {
 
 // EnumeratePlaybackDevices returns all available audio playback devices on the host system.
 func EnumeratePlaybackDevices() ([]DeviceInfo, error) {
-	if testing.Testing() {
+	if testguard.Active() {
 		return nil, nil
 	}
 	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
@@ -114,7 +115,7 @@ func EnumeratePlaybackDevices() ([]DeviceInfo, error) {
 
 // EnumerateCaptureDevices returns all available audio capture (microphone/input) devices on the host system.
 func EnumerateCaptureDevices() ([]DeviceInfo, error) {
-	if testing.Testing() {
+	if testguard.Active() {
 		return nil, nil
 	}
 	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)

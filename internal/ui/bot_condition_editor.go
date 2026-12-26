@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -131,11 +130,7 @@ func (e *botConditionEditor) SetTypedChoices(listPresets, numericPresets []botOp
 func (e *botConditionEditor) Close() {
 	e.closed.Store(true)
 	if e.tasks != nil {
-		if testing.Testing() {
-			e.tasks.CloseWithTimeout(2 * time.Second)
-		} else {
-			e.tasks.Close()
-		}
+		e.tasks.Close()
 	}
 	if e.bus != nil {
 		e.bus.Close()

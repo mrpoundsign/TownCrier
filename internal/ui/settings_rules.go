@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"testing"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -20,7 +19,10 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
-var DuplicateWordsOptions = []string{"Off (Unlimited)", "1", "2 (Default)", "3"}
+var (
+	settingsSyncAutoBlendsEngine = true
+	DuplicateWordsOptions        = []string{"Off (Unlimited)", "1", "2 (Default)", "3"}
+)
 
 func DuplicateWordsToOption(val int) string {
 	switch val {
@@ -232,7 +234,7 @@ func (v *SettingsView) syncAutoBlendsAsync() {
 		v.setStatus("Updated pre-compiled blended voice pool.")
 		return
 	}
-	if testing.Testing() {
+	if !settingsSyncAutoBlendsEngine {
 		return
 	}
 

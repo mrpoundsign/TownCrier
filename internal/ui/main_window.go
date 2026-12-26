@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -54,13 +53,16 @@ const (
 )
 
 var (
-	mainWindowCloseTimeout        = 3 * time.Second
-	mainWindowQuitWatchdogTimeout = 4 * time.Second
-	mainWindowForceExit           = func(code int) { os.Exit(code) }
-	enableForceExitWatchdogInTest bool
-	appLoopExited                 atomic.Bool
-	maximizeWindowFunc            = maximizeWindow
-	bringWindowToForegroundFunc   = bringWindowToForeground
+	mainWindowCloseTimeout              = 3 * time.Second
+	mainWindowQuitWatchdogTimeout       = 4 * time.Second
+	mainWindowForceExit                 = func(code int) { os.Exit(code) }
+	mainWindowEnableQuitWatchdog        = true
+	mainWindowStartupSchemaCheckEnabled = true
+	mainWindowStartupUpdateCheckEnabled = true
+	mainWindowPersistGeometryOnResize   = true
+	appLoopExited                       atomic.Bool
+	maximizeWindowFunc                  = maximizeWindow
+	bringWindowToForegroundFunc         = bringWindowToForeground
 )
 
 // NotifyAppLoopExited records that the main GUI event loop (fyne.App.Run) has terminated.
@@ -420,7 +422,7 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		timeout := mainWindowCloseTimeout
 		watchdogTimeout := mainWindowQuitWatchdogTimeout
 		forceExitFn := mainWindowForceExit
-		runWatchdog := !testing.Testing() || enableForceExitWatchdogInTest
+		runWatchdog := mainWindowEnableQuitWatchdog
 
 		go func() {
 			start := time.Now()
@@ -667,7 +669,7 @@ func (mw *MainWindow) applyUpdateAvailable(rel *updater.ReleaseInfo) {
 }
 
 func (mw *MainWindow) startStartupSchemaRegressionCheck() {
-	if testing.Testing() || mw.Session == nil {
+	if !mainWindowStartupSchemaCheckEnabled || mw.Session == nil {
 		return
 	}
 	CheckAndOfferSchemaDowngradeRestore(mw.Window, mw.Session, func(newCfg *config.Config, dbRestored bool) {
@@ -704,7 +706,7 @@ func (mw *MainWindow) startStartupSchemaRegressionCheck() {
 }
 
 func (mw *MainWindow) startStartupUpdateCheck() {
-	if testing.Testing() || mw.Session == nil || mw.tasks == nil {
+	if !mainWindowStartupUpdateCheckEnabled || mw.Session == nil || mw.tasks == nil {
 		return
 	}
 	cfg := mw.Session.ConfigSnapshot()
@@ -1542,10 +1544,12 @@ func (mw *MainWindow) initHeader() {
 		twitchTip,
 		mw.showTooltipForObject,
 		func() {
-			mw.SelectTab(TabIndexSettings)
-			if mw.settingsTab != nil {
-				mw.settingsTab.SelectPlatformTab("twitch")
-			}
+			mw.bus.RunUI(func() {
+				mw.selectTabLocked(TabIndexSettings)
+				if mw.settingsTab != nil {
+					mw.settingsTab.SelectPlatformTab("twitch")
+				}
+			})
 		},
 	)
 
@@ -1561,10 +1565,12 @@ func (mw *MainWindow) initHeader() {
 		ytTip,
 		mw.showTooltipForObject,
 		func() {
-			mw.SelectTab(TabIndexSettings)
-			if mw.settingsTab != nil {
-				mw.settingsTab.SelectPlatformTab("youtube")
-			}
+			mw.bus.RunUI(func() {
+				mw.selectTabLocked(TabIndexSettings)
+				if mw.settingsTab != nil {
+					mw.settingsTab.SelectPlatformTab("youtube")
+				}
+			})
 		},
 	)
 
@@ -1580,10 +1586,12 @@ func (mw *MainWindow) initHeader() {
 		ttTip,
 		mw.showTooltipForObject,
 		func() {
-			mw.SelectTab(TabIndexSettings)
-			if mw.settingsTab != nil {
-				mw.settingsTab.SelectPlatformTab("tiktok")
-			}
+			mw.bus.RunUI(func() {
+				mw.selectTabLocked(TabIndexSettings)
+				if mw.settingsTab != nil {
+					mw.settingsTab.SelectPlatformTab("tiktok")
+				}
+			})
 		},
 	)
 
@@ -1599,10 +1607,12 @@ func (mw *MainWindow) initHeader() {
 		kickTip,
 		mw.showTooltipForObject,
 		func() {
-			mw.SelectTab(TabIndexSettings)
-			if mw.settingsTab != nil {
-				mw.settingsTab.SelectPlatformTab("kick")
-			}
+			mw.bus.RunUI(func() {
+				mw.selectTabLocked(TabIndexSettings)
+				if mw.settingsTab != nil {
+					mw.settingsTab.SelectPlatformTab("kick")
+				}
+			})
 		},
 	)
 
@@ -1810,10 +1820,12 @@ func (mw *MainWindow) openPlatformPermissionsDialog() {
 			if dlg != nil {
 				dlg.Hide()
 			}
-			mw.SelectTab(TabIndexSettings)
-			if mw.settingsTab != nil {
-				mw.settingsTab.SelectPlatformTab(notice.Platform)
-			}
+			mw.bus.RunUI(func() {
+				mw.selectTabLocked(TabIndexSettings)
+				if mw.settingsTab != nil {
+					mw.settingsTab.SelectPlatformTab(notice.Platform)
+				}
+			})
 		})
 		openBtn.Importance = widget.HighImportance
 		card := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(openBtn), container.NewVBox(title, desc)))
@@ -2648,7 +2660,7 @@ func (mw *MainWindow) onMainWindowResized() {
 			mw.lastNormalH = hInt
 		}
 	}
-	if !testing.Testing() && mw.tasks != nil {
+	if mainWindowPersistGeometryOnResize && mw.tasks != nil {
 		mw.tasks.RunDebounced("window.geometry_save", 500*time.Millisecond, func(context.Context) UIEvent {
 			return mwPersistGeometryEvent{}
 		})

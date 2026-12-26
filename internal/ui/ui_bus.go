@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -76,6 +75,8 @@ func WithSyncMode(syncMode bool) UIBusOption {
 		b.syncMode = syncMode
 	}
 }
+
+var uiBusHeadlessTestMode bool
 
 // WithDispatchFunc overrides how UIBus schedules a batch drain onto the UI thread.
 // Defaults to fyne.Do in production and inline execution in headless tests when no
@@ -156,9 +157,6 @@ type UIBus struct {
 
 // NewUIBus constructs a coalescing UIBus.
 // In production, it defaults to a 16ms coalescing window dispatched via fyne.Do.
-// Under `go test`, unless WithFlushInterval or WithSyncMode is explicitly specified,
-// it defaults to immediate serialized dispatch so existing synchronous tests remain
-// race-free and deterministic without sleeps.
 func NewUIBus(opts ...UIBusOption) *UIBus {
 	b := &UIBus{
 		flushInterval: defaultUIBusFlushInterval,
@@ -170,7 +168,7 @@ func NewUIBus(opts ...UIBusOption) *UIBus {
 			opt(b)
 		}
 	}
-	if testing.Testing() && !b.flushIntervalSet && !b.syncMode {
+	if uiBusHeadlessTestMode && !b.flushIntervalSet && !b.syncMode {
 		b.flushInterval = 0
 	}
 	if b.dispatchFn == nil {
@@ -183,7 +181,7 @@ func defaultUIBusDispatch(fn func()) {
 	if fn == nil {
 		return
 	}
-	if testing.Testing() || fyne.CurrentApp() == nil {
+	if uiBusHeadlessTestMode || fyne.CurrentApp() == nil {
 		fn()
 		return
 	}
@@ -481,17 +479,14 @@ func (b *UIBus) drainAll() {
 	b.drainLocked()
 }
 
-// RunUI executes fn serialized with UIBus batch draining.
-// In production, callers already execute on Fyne's single GUI thread so fn runs directly
-// with zero locking overhead. Under `go test`, Fyne's headless test driver runs fyne.Do on
-// arbitrary goroutines without a main loop; RunUI serializes fn against background Emit()
-// calls (re-entrantly on the same goroutine, matching Fyne's single GUI thread semantics)
-// and drains any events emitted during fn before returning.
+// RunUI executes fn serialized with UIBus batch draining when uiBusHeadlessTestMode
+// is enabled (set in headless UI tests). In production, callers already execute on
+// Fyne's single GUI thread so fn runs directly with zero locking overhead.
 func (b *UIBus) RunUI(fn func()) {
 	if fn == nil {
 		return
 	}
-	if b == nil || !testing.Testing() {
+	if b == nil || !uiBusHeadlessTestMode {
 		fn()
 		return
 	}

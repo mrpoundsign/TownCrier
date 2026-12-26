@@ -8,7 +8,6 @@ import (
 	"log"
 	"slices"
 	"strings"
-	"testing"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -22,6 +21,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
@@ -40,7 +40,7 @@ func (s *Session) STTModelDir() string {
 	if dir != "" {
 		return dir
 	}
-	if testing.Testing() {
+	if testguard.Active() {
 		return ""
 	}
 	return stt.DefaultSTTModelDir()
@@ -700,7 +700,7 @@ func (s *Session) syncVoiceSubtitles(cfg *config.Config) {
 	if cfg == nil {
 		return
 	}
-	if !testing.Testing() {
+	if !s.syncVoiceSubtitlesInPlace {
 		cfgCopy := cfg.Clone()
 		go s.syncVoiceSubtitlesSync(cfgCopy)
 		return
@@ -738,7 +738,7 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 
 	if useRemoteSTT {
 		if !stt.IsVadInstalled(baseDir) {
-			if testing.Testing() && !hasCustomFactories {
+			if s.disableAutoNetworkProbes && !hasCustomFactories {
 				s.stopVoiceSubtitlesLocked(false)
 				s.notifySTTStatus("Silero VAD model missing — download required for voice activity detection.")
 				return
@@ -821,7 +821,7 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 						}
 					},
 				})
-				if err == nil && !testing.Testing() {
+				if err == nil && !s.disableAutoNetworkProbes {
 					go func() {
 						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 						defer cancel()

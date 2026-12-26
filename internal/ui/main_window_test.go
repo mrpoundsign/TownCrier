@@ -391,28 +391,38 @@ func TestMainWindowPlatformStatusUpdateAndTapRace(t *testing.T) {
 	}()
 
 	c := session.Config()
-	pCfg := c.Platforms["twitch"]
-	pCfg.Enabled = true
-	pCfg.AccountName = ""
-	c.Platforms["twitch"] = pCfg
-	_ = session.ReloadConfig(c)
+	for _, tc := range []struct {
+		platform string
+		badge    *platformConnectionBadge
+	}{
+		{platform: "twitch", badge: mw.twitchStatusDot},
+		{platform: "youtube", badge: mw.youtubeStatusDot},
+		{platform: "tiktok", badge: mw.tiktokStatusDot},
+		{platform: "kick", badge: mw.kickStatusDot},
+	} {
+		pCfg := c.Platforms[tc.platform]
+		pCfg.Enabled = true
+		pCfg.AccountName = ""
+		c.Platforms[tc.platform] = pCfg
+		_ = session.ReloadConfig(c)
 
-	mw.updatePlatformBadge("twitch", "connected", "live")
-	// Serialize Tapped with concurrent PlatformStatusEvent drains on the UI bus
-	// (and avoid test.Tap's unlocked WalkVisibleObjectTree).
-	mw.Bus().RunUI(func() {
-		mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
-	})
+		mw.updatePlatformBadge(tc.platform, "connected", "live")
+		// Serialize Tapped with concurrent PlatformStatusEvent drains on the UI bus
+		// (and avoid test.Tap's unlocked WalkVisibleObjectTree).
+		mw.Bus().RunUI(func() {
+			tc.badge.Tapped(&fyne.PointEvent{})
+		})
 
-	pCfg.Enabled = false
-	pCfg.AccountName = ""
-	c.Platforms["twitch"] = pCfg
-	_ = session.ReloadConfig(c)
+		pCfg.Enabled = false
+		pCfg.AccountName = ""
+		c.Platforms[tc.platform] = pCfg
+		_ = session.ReloadConfig(c)
 
-	mw.updatePlatformBadge("twitch", "disconnected", "reset")
-	mw.Bus().RunUI(func() {
-		mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
-	})
+		mw.updatePlatformBadge(tc.platform, "disconnected", "reset")
+		mw.Bus().RunUI(func() {
+			tc.badge.Tapped(&fyne.PointEvent{})
+		})
+	}
 }
 
 type blockingClosePlayer struct {
@@ -502,10 +512,10 @@ func TestMainWindowQuitWatchdogForcesExitOnHungEventLoop(t *testing.T) {
 	prevCloseTimeout := mainWindowCloseTimeout
 	prevWatchdogTimeout := mainWindowQuitWatchdogTimeout
 	prevForceExit := mainWindowForceExit
-	prevEnableTest := enableForceExitWatchdogInTest
+	prevEnableTest := mainWindowEnableQuitWatchdog
 	mainWindowCloseTimeout = 50 * time.Millisecond
 	mainWindowQuitWatchdogTimeout = 40 * time.Millisecond
-	enableForceExitWatchdogInTest = true
+	mainWindowEnableQuitWatchdog = true
 
 	exitCh := make(chan int, 1)
 	mainWindowForceExit = func(code int) {
@@ -518,7 +528,7 @@ func TestMainWindowQuitWatchdogForcesExitOnHungEventLoop(t *testing.T) {
 		mainWindowCloseTimeout = prevCloseTimeout
 		mainWindowQuitWatchdogTimeout = prevWatchdogTimeout
 		mainWindowForceExit = prevForceExit
-		enableForceExitWatchdogInTest = prevEnableTest
+		mainWindowEnableQuitWatchdog = prevEnableTest
 	}()
 
 	appObj := test.NewApp()

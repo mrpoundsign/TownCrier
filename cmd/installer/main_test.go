@@ -7,7 +7,10 @@ import (
 	"testing"
 
 	"github.com/mrpoundsign/TownCrier/internal/streamdeck"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
+
+func init() { testguard.Enable() }
 
 func TestBuildAppSpecStreamDeckComponent(t *testing.T) {
 	tmpRoot := t.TempDir()

@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -33,6 +32,7 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
@@ -129,7 +129,7 @@ func (c *curatedIconCache) Fetch(rawURL string, cb func(curatedIconResult, error
 		}
 		return
 	}
-	if c.isDefault && testing.Testing() {
+	if c.isDefault && testguard.Active() {
 		if cb != nil {
 			cb(curatedIconResult{}, errors.New("external icon fetch skipped during unit tests"))
 		}

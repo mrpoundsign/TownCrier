@@ -19,7 +19,6 @@ import (
 	"reflect"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 	"unicode"
 
@@ -31,6 +30,7 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 const (
@@ -756,7 +756,7 @@ func (c *AvatarCache) LoadWithBus(bus *UIBus, key, directURL string, resolveURL 
 	}
 
 	mono := c.monogramResource(fallbackName, platform)
-	if (cleanDirect == "" && resolveURL == nil) || (c.isDefaultClient && testing.Testing()) {
+	if (cleanDirect == "" && resolveURL == nil) || (c.isDefaultClient && testguard.Active()) {
 		return mono
 	}
 

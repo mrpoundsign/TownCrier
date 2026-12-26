@@ -6,7 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 // Store defines an abstraction for loading and persisting application configuration.
@@ -43,7 +44,7 @@ func productionCacheDir(configPath string, userCacheDirFn func() (string, error)
 // and machine-local cache directory (%LOCALAPPDATA% / ~/.cache).
 // In test environments, it returns an error to prevent tests from touching real user configs.
 func ProductionLocations() (*Locations, error) {
-	if testing.Testing() {
+	if testguard.Active() {
 		return nil, errors.New("ProductionLocations() cannot be used in unit tests; use config.TestLocations() or config.NewMemoryStore()")
 	}
 	path, err := ConfigPath()

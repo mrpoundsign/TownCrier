@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
@@ -401,7 +400,7 @@ func (s *Session) syncStreamerBotCompat(cfg *config.Config) {
 		s.sbServer.SetPassword(s.StreamerBotServerPassword())
 		s.sbServer.SetSharedEnabled(sb.ServerEnabled)
 		if sb.DedicatedListener {
-			if !testing.Testing() || sb.ServerPort != config.DefaultStreamerBotPort {
+			if !s.ephemeralDefaultPorts || sb.ServerPort != config.DefaultStreamerBotPort {
 				if err := s.sbServer.StartDedicated(sb.ServerHost, sb.ServerPort); err != nil {
 					log.Printf("[Session] Warning: Streamer.bot dedicated WS listener failed on %s:%d: %v", sb.ServerHost, sb.ServerPort, err)
 				}
@@ -429,7 +428,7 @@ func (s *Session) syncStreamerBotCompat(cfg *config.Config) {
 		}
 		return
 	}
-	if testing.Testing() {
+	if s.disableAutoNetworkProbes {
 		return
 	}
 	if bridgeKey != prevKey || s.sbBridge.Status().State == streamerbot.BridgeDisconnected {

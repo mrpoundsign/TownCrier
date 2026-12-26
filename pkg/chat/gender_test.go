@@ -9,8 +9,11 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
+
+func init() { testguard.Enable() }
 
 func TestClassifyVoiceGender(t *testing.T) {
 	cases := []struct {

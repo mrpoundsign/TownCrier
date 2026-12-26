@@ -20,8 +20,11 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
+
+func init() { testguard.Enable() }
 
 type mockTTSBackend struct {
 	closed atomic.Bool

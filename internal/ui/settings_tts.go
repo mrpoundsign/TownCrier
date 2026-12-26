@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -906,17 +905,9 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 				}
 				refreshPackLabels()
 			}
-			if testing.Testing() {
-				applyResult()
-				return nil
-			}
 			return uiPostEvent{fn: applyResult}
 		}
-		if testing.Testing() {
-			_ = runCheck(context.Background())
-		} else {
-			v.ensureTasks().RunLatest("check_model_updates", runCheck)
-		}
+		v.ensureTasks().RunLatest("check_model_updates", runCheck)
 	})
 
 	v.updateModelsBtn = widget.NewButtonWithIcon("Update Voice Models", theme.DownloadIcon(), func() {
@@ -1810,7 +1801,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 	cancelCtx, cancelFn := context.WithCancel(context.Background())
 
 	var modal *ModelDownloadModal
-	if !testing.Testing() && v.window != nil {
+	if v.window != nil {
 		firstSpec, _ := tts.ModelSpecByID(outdated[0])
 		modal = NewModelDownloadModal(v.window, firstSpec.ShortName, firstSpec.DownloadSizeMB, func() {
 			cancelFn()
@@ -1819,10 +1810,8 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 
 	runUpdate := func(taskCtx context.Context) UIEvent {
 		defer cancelFn()
-		if !testing.Testing() {
-			stopLink := context.AfterFunc(taskCtx, cancelFn)
-			defer stopLink()
-		}
+		stopLink := context.AfterFunc(taskCtx, cancelFn)
+		defer stopLink()
 
 		if oldEng != nil {
 			_ = oldEng.Close()
@@ -1837,7 +1826,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 		}
 
 		restoreExistingEngine := func() {
-			if testing.Testing() || v.closed.Load() || v.reloadSeq.Load() != mySeq {
+			if v.closed.Load() || v.reloadSeq.Load() != mySeq {
 				return
 			}
 			eng, err := tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
@@ -1908,11 +1897,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 						onDoneUI()
 					}
 				}
-				if testing.Testing() {
-					finishErrUI()
-				} else {
-					v.ensureBus().Post(finishErrUI)
-				}
+				v.ensureBus().Post(finishErrUI)
 				return nil
 			}
 		}
@@ -1923,18 +1908,14 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 
 		updatedStatuses := tts.InspectAllLocalModelStatuses(modelDir, needsFP32)
 
-		var eng tts.Engine
-		var engErr error
-		if !testing.Testing() {
-			v.setStatus("Reloading neural TTS engine(s)...")
-			tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
-				enabledModels,
-				disabledVoices,
-				hashVoices,
-				autoBlendCount,
-			))
-			eng, engErr = tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
-		}
+		v.setStatus("Reloading neural TTS engine(s)...")
+		tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+			enabledModels,
+			disabledVoices,
+			hashVoices,
+			autoBlendCount,
+		))
+		eng, engErr := tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
 
 		var closeEngOnce sync.Once
 		closeEng := func() {
@@ -1969,18 +1950,10 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 			}
 			v.setStatus("Voice model packs updated!")
 		}
-		if testing.Testing() {
-			finishUI()
-		} else {
-			v.ensureBus().PostOrDrop(finishUI, closeEng)
-		}
+		v.ensureBus().PostOrDrop(finishUI, closeEng)
 		return nil
 	}
 
-	if testing.Testing() {
-		_ = runUpdate(context.Background())
-	} else {
-		v.ensureTasks().RunLatest("reload_local_tts", runUpdate)
-	}
+	v.ensureTasks().RunLatest("reload_local_tts", runUpdate)
 }
 

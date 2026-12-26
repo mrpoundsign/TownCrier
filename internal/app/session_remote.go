@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -229,7 +228,7 @@ func (s *Session) SyncRemoteState(cfg *config.Config) {
 	if fe, ok := sttEng.(*stt.FailoverEngine); ok {
 		fe.SetFallbackToLocal(cfg.Remote.FallbackToLocal)
 	}
-	if cli := s.RemoteClient(); cli != nil && cfg.EffectiveRemoteEnabled() && !testing.Testing() {
+	if cli := s.RemoteClient(); cli != nil && cfg.EffectiveRemoteEnabled() && !s.disableAutoNetworkProbes {
 		go func(r remote.EnsureModelsRequest) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()

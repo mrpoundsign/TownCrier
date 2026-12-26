@@ -10,8 +10,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"testing"
 	"time"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 const (
@@ -531,17 +532,7 @@ type SchemaBackupInfo struct {
 }
 
 func checkTestPathWriteAllowed(path string) error {
-	if !testing.Testing() {
-		return nil
-	}
-	tempDir := filepath.Clean(os.TempDir())
-	cleanPath := filepath.Clean(path)
-	rel, err := filepath.Rel(tempDir, cleanPath)
-	isTemp := err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
-	if !isTemp {
-		return errors.New("refusing to write outside of temporary directory during unit tests")
-	}
-	return nil
+	return testguard.CheckTempPath(path, "refusing to write outside of temporary directory during unit tests")
 }
 
 // CreateConfigBackupSnapshot writes a timestamped schema-versioned backup (`<stem>.YYYY-MM-DD-HHMMSS-v<ver>.json`) of rawData before overwriting configPath.

@@ -5,7 +5,6 @@ import (
 	"regexp"
 	"strings"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -118,12 +117,15 @@ func ShowTownCrierUpdateDialog(parent fyne.Window, session *app.Session, rel *up
 	})
 }
 
-var manualUpdateCheckInFlight atomic.Bool
+var (
+	manualUpdateCheckInFlight atomic.Bool
+	manualUpdateCheckEnabled  = true
+)
 
 // TriggerManualUpdateCheck queries GitHub Releases asynchronously and either notifies the user
 // that TownCrier is up to date or opens the Update Available dialog.
 func TriggerManualUpdateCheck(parent fyne.Window, session *app.Session, onStatus func(msg string)) {
-	if testing.Testing() {
+	if !manualUpdateCheckEnabled {
 		return
 	}
 	if !manualUpdateCheckInFlight.CompareAndSwap(false, true) {

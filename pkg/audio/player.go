@@ -7,11 +7,12 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/gen2brain/malgo"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 const defaultPlaybackStallTimeout = 2 * time.Second
@@ -129,7 +130,7 @@ func NewStrictDevicePlayer(targetDeviceIDHex string, defaultSampleRate int) (*De
 }
 
 func newDevicePlayer(targetDeviceIDHex string, defaultSampleRate int, strictDevice bool) (*DevicePlayer, error) {
-	if testing.Testing() {
+	if testguard.Active() {
 		return nil, errors.New("hardware audio playback is disabled during unit tests")
 	}
 	if defaultSampleRate <= 0 {

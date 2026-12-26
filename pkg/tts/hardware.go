@@ -5,7 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
 
 // Kokoro compute mode constants ("gpu", "cpu_fast", "cpu_low_ram").
@@ -82,7 +83,7 @@ func DetectLocalHardware() LocalHardware {
 	localHardwareMu.Unlock()
 
 	var hw LocalHardware
-	if testing.Testing() {
+	if testguard.Active() {
 		hw = LocalHardware{
 			CPUThreads:  runtime.NumCPU(),
 			GPUProvider: DetectRuntimeGPUProvider(),

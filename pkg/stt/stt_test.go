@@ -21,7 +21,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
+
+func init() { testguard.Enable() }
 
 func TestModelFamilyNormalizationAndLabels(t *testing.T) {
 	if got := NormalizeModelFamily(""); got != ModelWhisperTurbo {

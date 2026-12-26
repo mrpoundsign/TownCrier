@@ -5,7 +5,11 @@ package tts
 import (
 	"strings"
 	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 )
+
+func init() { testguard.Enable() }
 
 func TestSelectKokoroModelAndProvider(t *testing.T) {
 	tests := []struct {

@@ -3669,6 +3669,8 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 	if card := lv.BuildStorageMaintenanceCard(); card == nil {
 		t.Fatal("expected non-nil BuildStorageMaintenanceCard")
 	}
+	lv.tasks.Wait()
+	lv.bus.Flush()
 	if lv.coalesceSTTBtn == nil || lv.coalesceSTTBtn.Disabled() {
 		t.Fatal("expected coalesceSTTBtn to be initialized and enabled when logging is enabled")
 	}
@@ -3698,6 +3700,10 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 	var statusMsg string
 	lv.onStatus = func(s string) { statusMsg = s }
 	lv.applyHistoricalSTTCoalesce()
+	lv.tasks.Wait()
+	lv.bus.Flush()
+	lv2.tasks.Wait()
+	lv2.bus.Flush()
 
 	res, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true, KindFilter: "stt"})
 	if err != nil || res.TotalCount != 1 {
@@ -3719,7 +3725,12 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 	if lv.coalesceSTTRow.Visible() {
 		t.Fatal("expected coalesceSTTRow to hide once historical compaction ran")
 	}
-	if card := lv.BuildStorageMaintenanceCard(); card == nil || lv.coalesceSTTRow.Visible() {
+	if card := lv.BuildStorageMaintenanceCard(); card == nil {
+		t.Fatal("expected non-nil BuildStorageMaintenanceCard")
+	}
+	lv.tasks.Wait()
+	lv.bus.Flush()
+	if lv.coalesceSTTRow.Visible() {
 		t.Fatal("expected coalesceSTTRow to stay hidden when rebuilding Storage & Database Maintenance")
 	}
 
@@ -3737,10 +3748,14 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 	if err := logMgr.RestoreBackup(backups[0].Path); err != nil {
 		t.Fatalf("RestoreBackup: %v", err)
 	}
+	lv.tasks.Wait()
+	lv.bus.Flush()
 	if logMgr.IsSTTCompacted(ctx) {
 		t.Fatal("expected IsSTTCompacted=false after restoring pre-compaction backup")
 	}
-	if !lv.coalesceSTTRow.Visible() {
+	var coalesceVisible bool
+	lv.bus.RunUI(func() { coalesceVisible = lv.coalesceSTTRow.Visible() })
+	if !coalesceVisible {
 		t.Fatal("expected coalesceSTTRow visible again after restoring fragmented backup")
 	}
 }

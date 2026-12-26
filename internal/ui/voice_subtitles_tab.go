@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -22,6 +21,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/testguard"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
@@ -379,6 +379,8 @@ func (v *SettingsView) refreshSTTComputeDeviceList(forceRefresh bool) {
 	v.initializing = prevInit
 }
 
+var sttModelUpdateCheckFn = stt.CheckSTTModelUpdate
+
 func (v *SettingsView) effectiveSTTModelDir() string {
 	dir := v.sttModelDir
 	if strings.TrimSpace(dir) != "" {
@@ -387,7 +389,7 @@ func (v *SettingsView) effectiveSTTModelDir() string {
 	if v.session != nil {
 		return v.session.STTModelDir()
 	}
-	if testing.Testing() {
+	if testguard.Active() {
 		return ""
 	}
 	return stt.DefaultSTTModelDir()
@@ -707,12 +709,12 @@ func (v *SettingsView) refreshVoiceSubtitleModelStatus() {
 		v.vsDownloadModelBtn.SetText("GPU Model Installed")
 		v.vsDownloadModelBtn.Importance = widget.LowImportance
 		v.vsDownloadModelBtn.Disable()
-		if !testing.Testing() {
+		if checkFn := sttModelUpdateCheckFn; checkFn != nil {
 			checkDir, checkFam, checkSpec := dir, fam, spec
 			v.ensureTasks().RunLatest("stt_model_update_check", func(parentCtx context.Context) UIEvent {
 				ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 				defer cancel()
-				updateAvail, _, _ := stt.CheckSTTModelUpdate(ctx, checkDir, checkFam)
+				updateAvail, _, _ := checkFn(ctx, checkDir, checkFam)
 				if !updateAvail {
 					return nil
 				}
