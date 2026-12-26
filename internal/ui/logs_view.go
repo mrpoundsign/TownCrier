@@ -310,6 +310,7 @@ type LogsView struct {
 	showChatInputCheck     *widget.Check
 	groupMessagesCheck     *widget.Check
 	pruneBtn               *widget.Button
+	clearAvatarCacheBtn    *widget.Button
 	coalesceSTTBtn         *widget.Button
 	coalesceSTTRow         fyne.CanvasObject
 	storageStatsRow        *fyne.Container
@@ -383,8 +384,9 @@ type LogsView struct {
 	tooltipLayer  *fyne.Container
 	tooltipBubble *fyne.Container
 	tooltipText   *canvas.Text
-	emoteCache    *EmoteCache
-	avatarCache   *AvatarCache
+	emoteCache         *EmoteCache
+	avatarCache        *AvatarCache
+	sessionAvatarCache *AvatarCache
 
 	headerLayout  *logTableLayout
 	headerRowCols *fyne.Container
@@ -791,6 +793,12 @@ func (v *LogsView) effectiveEmoteCache() *EmoteCache {
 func (v *LogsView) effectiveAvatarCache() *AvatarCache {
 	if v != nil && v.avatarCache != nil {
 		return v.avatarCache
+	}
+	if v != nil && v.session != nil && v.session.AvatarStore() != nil {
+		if v.sessionAvatarCache == nil || v.sessionAvatarCache.store != v.session.AvatarStore() {
+			v.sessionAvatarCache = NewAvatarCacheWithStore(v.session.AvatarStore())
+		}
+		return v.sessionAvatarCache
 	}
 	return DefaultAvatarCache()
 }

@@ -890,6 +890,9 @@ func (s *Session) Start() error {
 	}
 	s.startIdleMonitor()
 	s.EvaluateIdleState()
+	if s.avatarStore != nil {
+		s.avatarStore.StartMaintenance()
+	}
 	s.syncVoiceSubtitles(cfg)
 	s.syncMicMonitor(cfg)
 	s.migrateLegacyWebSocketAuthToken()
