@@ -1410,10 +1410,13 @@ func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, th
 	var notifyData []byte
 	var notifyETag string
 	notifyChanged := false
-	var pendingURL string
-	var pendingResolve func(context.Context) string
-	var pendingPreferResolve bool
-	hasPending := false
+	var (
+		nextFlight        *avatarInFlight
+		nextCtx           context.Context
+		nextURL           string
+		nextResolve       func(context.Context) string
+		nextPreferResolve bool
+	)
 
 	s.mu.Lock()
 	genValid := s.currentStemGenLocked(stem) == flight.startGen
@@ -1448,22 +1451,37 @@ func (s *AvatarStore) finishFlight(stem string, flight *avatarInFlight, full, th
 		flight.thmb = cachedAvatarBytes{}
 	}
 	if cur, exists := s.inFlight[stem]; exists && cur == flight {
-		delete(s.inFlight, stem)
-		if genValid && !s.closed && flight.hasPending {
-			hasPending = true
-			pendingURL = flight.pendingURL
-			pendingResolve = flight.pendingResolve
-			pendingPreferResolve = flight.pendingPreferResolve
+		if genValid && !s.closed && flight.hasPending &&
+			(!s.isDefaultClient || !testguard.Active()) &&
+			(isHTTPURL(flight.pendingURL) || flight.pendingResolve != nil) {
+			normNext := normalizeAvatarSourceURL(flight.pendingURL)
+			if flight.pendingPreferResolve || !s.isInCooldownLocked(stem, normNext, time.Now()) {
+				nextFlight = &avatarInFlight{
+					done:     make(chan struct{}),
+					normURL:  normNext,
+					startGen: s.currentStemGenLocked(stem),
+				}
+				nextCtx = s.bgCtx
+				nextURL = flight.pendingURL
+				nextResolve = flight.pendingResolve
+				nextPreferResolve = flight.pendingPreferResolve
+				s.inFlight[stem] = nextFlight
+			} else {
+				delete(s.inFlight, stem)
+			}
+		} else {
+			delete(s.inFlight, stem)
 		}
 	}
 	s.mu.Unlock()
+
+	if nextFlight != nil {
+		go s.runFlight(nextCtx, stem, nextFlight, nextURL, nextResolve, nextPreferResolve)
+	}
 	close(flight.done)
 
 	for _, fn := range subs {
 		fn(stem, notifyData, notifyETag, notifyChanged)
-	}
-	if hasPending {
-		s.scheduleAsyncFetch(stem, pendingURL, pendingResolve, pendingPreferResolve)
 	}
 }
 

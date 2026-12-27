@@ -746,12 +746,18 @@ func TestAvatarStore_CodexAndMuseHardening(t *testing.T) {
 	defer jStore.Close()
 	jStore.Remember("youtube", "joiner", joinSrv.URL+"/old.png")
 	<-joinStarted
+	_, _, joinStem, _ := normalizeAvatarPlatformUser("youtube", "joiner")
 	joined := make(chan struct{})
 	go func() {
 		_, _, _, _ = jStore.GetOrFetch(context.Background(), "youtube", "joiner", "full", joinSrv.URL+"/new.png", nil)
 		close(joined)
 	}()
-	time.Sleep(25 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		jStore.mu.Lock()
+		defer jStore.mu.Unlock()
+		f := jStore.inFlight[joinStem]
+		return f != nil && f.hasPending
+	}, 2*time.Second, 2*time.Millisecond, "joining GetOrFetch must queue pending refresh before releasing initial flight")
 	close(blockJoin)
 	<-joined
 	waitForAvatarFlights(t, jStore)
