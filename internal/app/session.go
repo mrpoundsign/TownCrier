@@ -125,9 +125,10 @@ type Session struct {
 	micMonitor      *audio.CaptureMonitor
 	onMicLevel      func(levelDB float32, active bool)
 
-	extraOutputsMu     sync.Mutex
-	extraPlayers       map[string]*managedAudioOutput
-	extraPlayerFactory func(deviceID string) (audio.Player, error)
+	extraOutputsMu       sync.Mutex
+	extraPlayers         map[string]*managedAudioOutput
+	extraOutputsPanicked bool
+	extraPlayerFactory   func(deviceID string) (audio.Player, error)
 
 	streamMu                 sync.Mutex
 	livePlatforms            map[string]string
@@ -2947,7 +2948,9 @@ func (s *Session) IsPanicked() bool {
 	if s.queue != nil {
 		return s.queue.IsPanicked()
 	}
-	return false
+	s.extraOutputsMu.Lock()
+	defer s.extraOutputsMu.Unlock()
+	return s.extraOutputsPanicked
 }
 
 // SetIdleProvider overrides the keyboard/mouse inactivity duration provider (useful for unit tests).

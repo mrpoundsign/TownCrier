@@ -115,7 +115,18 @@ func (s *Session) resolveOutputPlayer(outputID string) (audio.Player, error) {
 			player:   p,
 		}
 	}
+	needsPanic := s.extraOutputsPanicked
 	s.extraOutputsMu.Unlock()
+
+	if needsPanic {
+		p.PanicStop()
+		s.extraOutputsMu.Lock()
+		cleared := !s.extraOutputsPanicked
+		s.extraOutputsMu.Unlock()
+		if cleared {
+			p.ResetPanic()
+		}
+	}
 
 	if discardPlayer != nil {
 		if q := s.Queue(); q != nil {
@@ -159,9 +170,7 @@ func (s *Session) SyncAudioOutputs(cfg *config.Config) {
 	}
 }
 
-func (s *Session) extraPlayersSnapshot() []audio.Player {
-	s.extraOutputsMu.Lock()
-	defer s.extraOutputsMu.Unlock()
+func (s *Session) extraPlayersSnapshotLocked() []audio.Player {
 	if len(s.extraPlayers) == 0 {
 		return nil
 	}
@@ -175,13 +184,23 @@ func (s *Session) extraPlayersSnapshot() []audio.Player {
 }
 
 func (s *Session) panicExtraAudioOutputs() {
-	for _, p := range s.extraPlayersSnapshot() {
+	s.extraOutputsMu.Lock()
+	s.extraOutputsPanicked = true
+	players := s.extraPlayersSnapshotLocked()
+	s.extraOutputsMu.Unlock()
+
+	for _, p := range players {
 		p.PanicStop()
 	}
 }
 
 func (s *Session) resetPanicExtraAudioOutputs() {
-	for _, p := range s.extraPlayersSnapshot() {
+	s.extraOutputsMu.Lock()
+	s.extraOutputsPanicked = false
+	players := s.extraPlayersSnapshotLocked()
+	s.extraOutputsMu.Unlock()
+
+	for _, p := range players {
 		p.ResetPanic()
 	}
 }
@@ -211,6 +230,7 @@ func (s *Session) PlaySoundWithOptions(ctx context.Context, outputID, presetID, 
 	if s.IsPanicked() {
 		return 0, nil
 	}
+	startEpoch := s.panicEpoch()
 	cleanPreset := strings.TrimSpace(presetID)
 	cleanPath := strings.TrimSpace(path)
 
@@ -258,6 +278,9 @@ func (s *Session) PlaySoundWithOptions(ctx context.Context, outputID, presetID, 
 			return 0, fmt.Errorf("audio output %q unavailable", cleanOut)
 		}
 		return durationSec, nil
+	}
+	if s.IsPanicked() || s.panicEpoch() != startEpoch {
+		return 0, nil
 	}
 	if err := player.PlayWithOptions(samples, rate, audio.PlayOptions{Gain: gain, Pan: 0}); err != nil {
 		return 0, err
