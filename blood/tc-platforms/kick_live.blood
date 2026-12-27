@@ -1,0 +1,188 @@
+namespace tc_platforms
+
+// Live Kick Pusher WebSocket connector (wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9).
+// Supports slug, https://kick.com/<slug>, slug#chatroom_id, or numeric chatroom ID.
+
+pub const DEFAULT_KICK_PUSHER_WS: str = "wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=8.4.0-rc2&flash=false"
+
+@derive(Eq, Show)
+pub struct KickLiveConfig {
+    pub channel: str
+    pub pusher_ws_url: str = "wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=8.4.0-rc2&flash=false"
+    pub api_base_url: str = "https://kick.com"
+}
+
+// Returns (slug, chatroom_id_or_zero).
+pub fn normalize_kick_channel(raw: str) -> (str, i64) {
+    let s = raw.trim()
+    if (s.is_empty()) { return ("", 0) }
+    if (s.starts_with("http://") || s.starts_with("https://")) {
+        let after_scheme = try {
+            let p = s.find("://")?
+            s[p + 3..s.len()].clone()
+        } catch { _ => s.clone() }
+        let slash: Option<u64> = try { .Some(after_scheme.find("/")?) } catch { _ => .None }
+        if (slash is .Some(idx)) {
+            let rest = after_scheme[idx + 1..after_scheme.len()].clone()
+            let segs = rest.split("/")
+            if (segs.len() > 0 && !segs[0].trim().is_empty()) {
+                s = segs[0].trim()
+            }
+        }
+    }
+    if (s.starts_with("@")) { s = s[1..s.len()].trim() }
+    let hash_opt: Option<u64> = try { .Some(s.find("#")?) } catch { _ => .None }
+    if (hash_opt is .Some(hi)) {
+        let slug = std.text.ascii_lower_str(s[0..hi].trim())
+        let id_str = s[hi + 1..s.len()].trim()
+        let cr_id = std.num.parse_i64(id_str) ?? 0
+        return (slug, cr_id)
+    }
+    let as_num = std.num.parse_i64(s) ?? 0
+    if (as_num > 0) {
+        return (s.clone(), as_num)
+    }
+    (std.text.ascii_lower_str(s), 0)
+}
+
+pub fn resolve_kick_chatroom_id(api_base: str, slug: str) -> i64 needs { http.Client } {
+    let url = "${api_base}/api/v2/channels/${slug}"
+    let resp = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return 0 }
+    let ok = resp.filter_status_ok() catch { _ => return 0 }
+    let raw = ok.bytes()
+    let cur = std.json.Cursor.new(raw)
+    let id_opt: Option<u64> = try { .Some(cur.field("chatroom")?.field("id")?.as_u64()?) } catch { _ => .None }
+    if (id_opt is .Some(n)) { n.to_i64() } else { 0 }
+}
+
+pub fn parse_kick_pusher_frame(raw_json: str) -> Option<tc_chat.Event> {
+    let outer = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let ev_name = try { outer.field("event")?.as_str()? } catch { _ => return .None }
+    let data_str = try { outer.field("data")?.as_str()? } catch { _ => return .None }
+    let inner = std.json.Cursor.new(std.bytes.of_str(data_str).view_of())
+    if (ev_name.contains("ChatMessageEvent")) {
+        let id = try { inner.field("id")?.as_str()? } catch { _ => "" }
+        let content = try { inner.field("content")?.as_str()? } catch { _ => return .None }
+        let sender = try { inner.field("sender")?.field("username")?.as_str()? } catch { _ => "kick_user" }
+        return .Some(parse_kick_message(id, sender, content))
+    }
+    if (ev_name.contains("GiftedSubscriptionsEvent")) {
+        let gifter = try { inner.field("gifter_username")?.as_str()? } catch { _ => "kick_gifter" }
+        let cnt = try { inner.field("gifted_usernames")?.index(0)?.as_str()? } catch { _ => "" }
+        let txt = if (cnt.is_empty()) { "${gifter} gifted subscriptions!" } else { "${gifter} gifted a sub to ${cnt}!" }
+        return .Some(tc_chat.Event {
+            id: "kg-${gifter}"
+            platform: "kick"
+            kind: .Sub
+            user_name: gifter.clone()
+            display_name: gifter
+            text: txt
+        })
+    }
+    .None
+}
+
+pub fn run_kick_live(
+    cfg: KickLiveConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    on_status: |bool, str| -> (),
+    on_event: |tc_chat.Event| -> (),
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let (slug, chatroom_id) = normalize_kick_channel(cfg.channel)
+    if (slug.is_empty()) {
+        on_status(false, "Kick channel is empty")
+        return
+    }
+    if (chatroom_id <= 0) {
+        on_status(false, "Resolving Kick chatroom for ${slug}...")
+        chatroom_id = resolve_kick_chatroom_id(cfg.api_base_url, slug)
+    }
+    if (chatroom_id <= 0) {
+        on_status(false, "Could not resolve Kick chatroom_id for ${slug} (try slug#chatroom_id)")
+        return
+    }
+    on_status(false, "Connecting Kick #${slug} (${chatroom_id})...")
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: cfg.pusher_ws_url.starts_with("ws://")
+        allow_private_ips: cfg.pusher_ws_url.contains("127.0.0.1") || cfg.pusher_ws_url.contains("localhost")
+        connect_timeout_ms: 8000u64
+    }
+    let ws = http.WsConn.connect(cfg.pusher_ws_url, [], .None, dial_cfg) catch {
+        err => {
+            on_status(false, "Kick WS connect failed: ${err}")
+            return
+        }
+    }
+    let closed_cleanly = false
+    errdefer {
+        if (!closed_cleanly) {
+            http.WsConn.abort(move ws)
+        }
+    }
+    let sub_msg = "{\"event\":\"pusher:subscribe\",\"data\":{\"auth\":\"\",\"channel\":\"chatrooms.${chatroom_id}.v2\"}}"
+    let dl0 = (std.sys.Clock.now() / 1_000_000u64) + 3000u64
+    ws.send_text(sub_msg, dl0) catch {
+        err => {
+            on_status(false, "Kick subscribe failed: ${err}")
+            closed_cleanly = true
+            http.WsConn.abort(move ws)
+            return
+        }
+    }
+    on_status(true, "Connected Kick #${slug} (room ${chatroom_id})")
+
+    while (!stop_flag.load(.Relaxed)) {
+        let dl = (std.sys.Clock.now() / 1_000_000u64) + 250u64
+        let ev_opt = ws.next_event(dl) catch {
+            _ => {
+                on_status(false, "Kick disconnected (#${slug})")
+                closed_cleanly = true
+                http.WsConn.abort(move ws)
+                return
+            }
+        }
+        if (ev_opt is .Some(ev)) {
+            match (ev) {
+                .Message(msg) => {
+                    if (msg is .Text(raw)) {
+                        if (raw.contains("pusher:ping")) {
+                            let pdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                            ws.send_text("{\"event\":\"pusher:pong\",\"data\":{}}", pdl) catch { _ => () }
+                            continue
+                        }
+                        if (parse_kick_pusher_frame(raw) is .Some(chat_ev)) {
+                            on_event(chat_ev)
+                        }
+                    }
+                }
+                .Ping(data) => {
+                    let pdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                    ws.send_pong(data.view_of(), pdl) catch { _ => () }
+                }
+                .Closed(_) => {
+                    on_status(false, "Kick closed (#${slug})")
+                    closed_cleanly = true
+                    http.WsConn.abort(move ws)
+                    return
+                }
+                _ => ()
+            }
+        }
+    }
+    closed_cleanly = true
+    http.WsConn.close(move ws, http.WsClose.normal(), 1500u64)
+    on_status(false, "Disconnected Kick #${slug}")
+}
+
+test "kick channel normalizer and pusher frame parser" {
+    let (s1, id1) = normalize_kick_channel("https://kick.com/MyStreamer")
+    assert s1 == "mystreamer" && id1 == 0
+    let (s2, id2) = normalize_kick_channel("mystreamer#123456")
+    assert s2 == "mystreamer" && id2 == 123456
+    let (s3, id3) = normalize_kick_channel("987654")
+    assert s3 == "987654" && id3 == 987654
+
+    let frame = "{\"event\":\"App\\\\Events\\\\ChatMessageEvent\",\"data\":\"{\\\"id\\\":\\\"m1\\\",\\\"content\\\":\\\"hi [emote:77:KEKW]\\\",\\\"sender\\\":{\\\"username\\\":\\\"Alice\\\"}}\"}"
+    let .Some(ev) = parse_kick_pusher_frame(frame) else { assert false; return }
+    assert ev.platform == "kick" && ev.user_name == "Alice" && ev.text == "hi KEKW"
+}

@@ -2,8 +2,70 @@ namespace tc_desktop
 
 // Real disk persistence for TownCrier (Blood):
 // - Config: $HOME/.config/com.github.mrpoundsign.towncrier/blood-config.json (separate from Go config.json)
-// - Events: $HOME/.local/share/com.github.mrpoundsign.towncrier/blood-events.db (pure-Blood bsqlite)
+// - SQLite: $HOME/.local/share/com.github.mrpoundsign.towncrier/blood-events.db
+//           tables: event_logs, viewers, bot_vars, plugin_kv
 // - Exports: $HOME/.local/share/com.github.mrpoundsign.towncrier/{backups,exports}/
+
+@derive(std.Json, Eq, Show)
+pub struct PersistedPlatform {
+    pub id: str = ""
+    pub label: str = ""
+    pub channel: str = ""
+    pub username: str = ""
+    pub oauth_token: str = ""
+    pub default_voice: str = ""
+    pub speak_names: bool = true
+    pub speak_emotes: bool = false
+    pub speak_platform: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PersistedActionStep {
+    pub kind: str = "speak" // speak, sound, chat, set_var, obs_scene, obs_mute, http, log
+    pub target: str = ""
+    pub text: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PersistedAction {
+    pub id: str = ""
+    pub name: str = ""
+    pub group: str = "Custom"
+    pub enabled: bool = true
+    pub steps: Vec<PersistedActionStep> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PersistedCommand {
+    pub id: str = ""
+    pub trigger: str = ""
+    pub action_id: str = ""
+    pub cooldown_ms: i64 = 2000
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PersistedTimer {
+    pub name: str = ""
+    pub action_id: str = ""
+    pub interval_sec: i64 = 900
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PersistedVoiceTrigger {
+    pub id: str = ""
+    pub phrase: str = ""
+    pub action_id: str = ""
+    pub cooldown_ms: i64 = 1500
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PersistedTrustPin {
+    pub plugin_id: str = ""
+    pub sha256_hex: str = ""
+}
 
 @derive(std.Json, Eq, Show)
 pub struct DesktopPersistedConfig {
@@ -11,22 +73,56 @@ pub struct DesktopPersistedConfig {
     pub tts_mode_idx: u64 = 0
     pub default_voice: str = "af_heart"
     pub default_speed: f32 = 1.0
+    pub default_pitch: f32 = 0.0
+    pub blend_a: str = "af_heart"
+    pub blend_b: str = "bm_george"
+    pub blend_ratio: f32 = 0.4
+    pub spatial_enabled: bool = false
+    pub spatial_ambience: f32 = 0.2
     pub remote_enabled: bool = true
     pub remote_url: str = "http://192.168.86.125:8770"
     pub local_sherpa_enabled: bool = true
     pub audio_sink: str = ""
+    pub mic_source: str = ""
+    pub mic_enabled: bool = false
+    pub vad_mode_idx: u64 = 1
+    pub vad_threshold: f32 = 0.03
+    pub vad_hangover_ms: f32 = 350.0
     pub twitch_channel: str = ""
+    pub twitch_username: str = ""
+    pub twitch_oauth: str = ""
+    pub youtube_channel: str = ""
+    pub kick_channel: str = ""
+    pub tiktok_ws_url: str = "ws://127.0.0.1:21213"
     pub obs_host: str = "127.0.0.1"
     pub obs_port: u16 = 4455
     pub obs_password: str = ""
     pub server_port: u16 = 8765
     pub overlay_token: str = "tc-blood-overlay"
+    pub overlay_chat_x: f32 = 0.05
+    pub overlay_chat_y: f32 = 0.12
+    pub overlay_chat_w: f32 = 0.38
+    pub likes_mode_idx: u64 = 0
     pub trans_enabled: bool = false
     pub target_lang: str = "en"
+    pub trans_routing_idx: u64 = 0
     pub speak_names: bool = true
     pub speak_emotes: bool = false
     pub speak_platform: bool = false
+    pub dedupe_emotes: bool = true
+    pub max_dup_words: f32 = 2.0
+    pub coalesce_sec: f32 = 20.0
     pub ignore_known_bots: bool = true
+    pub filter_zalgo: bool = true
+    pub filter_ascii: bool = true
+    pub blocked_words: Vec<str> = []
+    pub custom_bots: Vec<str> = []
+    pub platforms: Vec<PersistedPlatform> = []
+    pub actions: Vec<PersistedAction> = []
+    pub commands: Vec<PersistedCommand> = []
+    pub timers: Vec<PersistedTimer> = []
+    pub voice_triggers: Vec<PersistedVoiceTrigger> = []
+    pub trusted_plugins: Vec<PersistedTrustPin> = []
 }
 
 pub fn blood_config_path(home: str) -> str {
@@ -45,8 +141,52 @@ pub fn blood_exports_dir(home: str) -> str {
     "${home}/.local/share/com.github.mrpoundsign.towncrier/exports"
 }
 
+pub fn blood_plugins_dir(home: str) -> str {
+    "${home}/.local/share/com.github.mrpoundsign.towncrier/plugins"
+}
+
 pub fn home_dir() -> str needs { std.sys.Env } {
-    std.sys.Env.var("HOME") ?? "."
+    if (std.sys.Env.var("HOME") is .Some(h)) {
+        if (!h.trim().is_empty()) { return h }
+    }
+    if (std.sys.Env.var("USERPROFILE") is .Some(u)) {
+        if (!u.trim().is_empty()) { return u }
+    }
+    "."
+}
+
+pub fn config_base_dir() -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("APPDATA") is .Some(a)) {
+        if (!a.trim().is_empty()) { return a }
+    }
+    "${home_dir()}/.config"
+}
+
+pub fn data_base_dir() -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("LOCALAPPDATA") is .Some(l)) {
+        if (!l.trim().is_empty()) { return l }
+    }
+    "${home_dir()}/.local/share"
+}
+
+pub fn blood_config_path_env() -> str needs { std.sys.Env } {
+    "${config_base_dir()}/com.github.mrpoundsign.towncrier/blood-config.json"
+}
+
+pub fn blood_events_db_path_env() -> str needs { std.sys.Env } {
+    "${data_base_dir()}/com.github.mrpoundsign.towncrier/blood-events.db"
+}
+
+pub fn blood_backups_dir_env() -> str needs { std.sys.Env } {
+    "${data_base_dir()}/com.github.mrpoundsign.towncrier/backups"
+}
+
+pub fn blood_exports_dir_env() -> str needs { std.sys.Env } {
+    "${data_base_dir()}/com.github.mrpoundsign.towncrier/exports"
+}
+
+pub fn blood_plugins_dir_env() -> str needs { std.sys.Env } {
+    "${data_base_dir()}/com.github.mrpoundsign.towncrier/plugins"
 }
 
 pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
@@ -63,7 +203,7 @@ pub fn load_persisted_config_from(path: str) -> DesktopPersistedConfig needs { s
 
 pub fn save_persisted_config_to(path: str, cfg: DesktopPersistedConfig) -> bool needs { std.sys.Fs } {
     ensure_parent_dir(path)
-    // Simple 5-backup rotation when prior config exists
+    // 5-backup rotation when prior config exists
     let prev = std.sys.Fs.read_text(path) catch { _ => "" }
     if (!prev.is_empty()) {
         for slot in [4u64, 3, 2, 1] {
@@ -78,34 +218,74 @@ pub fn save_persisted_config_to(path: str, cfg: DesktopPersistedConfig) -> bool 
     }
     let encoded = std.json.encode_pretty(cfg)
     let tmp = "${path}.tmp"
-    let ok = try {
+    try {
         std.sys.write_text(tmp, encoded)?
         std.sys.write_text(path, encoded)?
         true
     } catch {
         _ => false
     }
-    ok
 }
 
-pub fn append_event_to_db(db_path: str, id: str, platform: str, user: str, text: str, voice: str, is_paid: bool, status: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+const VIEWERS_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS viewers (
+    user_key TEXT PRIMARY KEY,
+    user_name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    voice_id TEXT NOT NULL,
+    pitch_st INTEGER NOT NULL DEFAULT 0,
+    muted INTEGER NOT NULL DEFAULT 0,
+    messages INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+fn init_all_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    tc_eventlog.init_schema(mut db)?
+    let _ = db.exec(VIEWERS_SCHEMA_SQL)?
+    let _ = db.exec(tc_bot.VARS_SCHEMA_SQL)?
+    tc_pluginhost.kv_init(mut db)?
+}
+
+pub struct EventInsertArgs {
+    pub id: str
+    pub platform: str
+    pub user: str
+    pub text: str
+    pub voice: str
+    pub status: str
+    pub is_paid: bool
+    pub now_ms: i64
+}
+
+pub fn append_event_to_db(db_path: str, args: EventInsertArgs) -> bool needs { std.sys.Fs } {
     ensure_parent_dir(db_path)
     let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
     defer { bsqlite.Database.close(move db) }
-    tc_eventlog.init_schema(mut db) catch { _ => return false }
+    init_all_tables(mut db) catch { _ => return false }
     tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
-        id: id.clone()
+        id: args.id.clone()
         session_id: 1
-        created_at: now_ms
-        platform: platform.clone()
-        kind: if (is_paid) { "paid" } else { "message" }
-        is_paid_event: is_paid
-        user_name: user.clone()
-        raw_text: text.clone()
-        spoken_text: text.clone()
-        voice_id: voice.clone()
-        outcome: status.clone()
+        created_at: args.now_ms
+        platform: args.platform.clone()
+        kind: if (args.is_paid) { "paid" } else { "message" }
+        is_paid_event: args.is_paid
+        user_name: args.user.clone()
+        raw_text: args.text.clone()
+        spoken_text: args.text.clone()
+        voice_id: args.voice.clone()
+        outcome: args.status.clone()
     }) catch { _ => return false }
+    true
+}
+
+pub fn update_event_translation_in_db(db_path: str, event_id: str, translated: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(translated)
+        bsqlite.OwnedVal.text(event_id)
+    ]
+    let _ = db.exec_params("UPDATE event_logs SET spoken_text = ? WHERE id = ?", params.view_of()) catch { _ => return false }
     true
 }
 
@@ -117,7 +297,7 @@ pub fn load_recent_events_from_db(db_path: str, limit: i64) -> Vec<FeedEntry> ne
     }
     let db = bsqlite.Database.open_rw(db_path) catch { _ => return out }
     defer { bsqlite.Database.close(move db) }
-    tc_eventlog.init_schema(mut db) catch { _ => return out }
+    init_all_tables(mut db) catch { _ => return out }
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
     let rs = db.query_params(
         "SELECT id, platform, user_name, raw_text, voice_id, is_paid_event, outcome FROM event_logs ORDER BY created_at DESC LIMIT ?",
@@ -156,6 +336,140 @@ pub fn redact_event_in_db(db_path: str, event_id: str) -> bool needs { std.sys.F
     true
 }
 
+pub fn prune_events_keep_latest(db_path: str, keep_latest: i64) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return false }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(keep_latest)]
+    let _ = db.exec_params(
+        "DELETE FROM event_logs WHERE rowid NOT IN (SELECT rowid FROM event_logs ORDER BY created_at DESC LIMIT ?)",
+        params.view_of(),
+    ) catch { _ => return false }
+    true
+}
+
+pub fn export_events_jsonl(db_path: str, out_path: str) -> u64 needs { std.sys.Fs } {
+    ensure_parent_dir(out_path)
+    let rows = load_recent_events_from_db(db_path, 50000)
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 128 + 16)
+    for r in rows {
+        let obj = std.json.encode(r)
+        out.push_str(obj)
+        out.push_byte('\n')
+    }
+    let text = out.to_str() ?? ""
+    std.sys.write_text(out_path, text) catch { _ => return 0 }
+    rows.len()
+}
+
+pub fn upsert_viewer_in_db(db_path: str, vw: ViewerRow) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(db_path)
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return false }
+    let key = std.text.ascii_lower_str(vw.user.trim())
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key)
+        bsqlite.OwnedVal.text(vw.user)
+        bsqlite.OwnedVal.text(vw.platform)
+        bsqlite.OwnedVal.text(vw.voice)
+        bsqlite.OwnedVal.Int(vw.pitch_st.to_i64())
+        bsqlite.OwnedVal.Int(if (vw.muted) { 1 } else { 0 })
+        bsqlite.OwnedVal.Int(vw.messages.to_i64())
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO viewers(user_key, user_name, platform, voice_id, pitch_st, muted, messages) VALUES(?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch { _ => return false }
+    true
+}
+
+pub fn load_viewers_from_db(db_path: str) -> Vec<ViewerRow> needs { std.sys.Fs } {
+    let out: Vec<ViewerRow> = []
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) { return out }
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return out }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return out }
+    let rs = db.query("SELECT user_name, platform, voice_id, pitch_st, muted, messages FROM viewers ORDER BY messages DESC") catch { _ => return out }
+    for i in 0..rs.len() {
+        let user = if (rs.cell(i, 0) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let plat = if (rs.cell(i, 1) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let voice = if (rs.cell(i, 2) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let pitch_i: i64 = if (rs.cell(i, 3) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        let muted_i: i64 = if (rs.cell(i, 4) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        let msgs_i: i64 = if (rs.cell(i, 5) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        if (!user.is_empty()) {
+            out.push(ViewerRow {
+                user: user
+                platform: if (plat.is_empty()) { "Twitch" } else { plat }
+                voice: if (voice.is_empty()) { "af_heart" } else { voice }
+                pitch_st: pitch_i.to_i32()
+                muted: muted_i != 0
+                messages: msgs_i.to_u64()
+            })
+        }
+    }
+    out
+}
+
+pub fn save_bot_var_in_db(db_path: str, name: str, value: str) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(db_path)
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return false }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("global")
+        bsqlite.OwnedVal.text(name)
+        bsqlite.OwnedVal.text(value)
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bot_vars(scope, name, value) VALUES(?, ?, ?)", params.view_of()) catch { _ => return false }
+    true
+}
+
+pub fn delete_bot_var_in_db(db_path: str, name: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return false }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+    let _ = db.exec_params("DELETE FROM bot_vars WHERE scope = 'global' AND name = ?", params.view_of()) catch { _ => return false }
+    true
+}
+
+pub fn load_bot_vars_from_db(db_path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) { return out }
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return out }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return out }
+    let rs = db.query("SELECT name, value FROM bot_vars WHERE scope = 'global' ORDER BY name") catch { _ => return out }
+    for i in 0..rs.len() {
+        let k = if (rs.cell(i, 0) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let val = if (rs.cell(i, 1) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        if (!k.is_empty()) { out.push((k, val)) }
+    }
+    out
+}
+
+pub fn save_plugin_kv_in_db(db_path: str, plugin_id: str, key: str, value: str) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(db_path)
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return false }
+    tc_pluginhost.kv_set(mut db, plugin_id, key, value) catch { _ => return false }
+    true
+}
+
+pub fn load_plugin_kv_in_db(db_path: str, plugin_id: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) { return .None }
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return .None }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return .None }
+    tc_pluginhost.kv_get(mut db, plugin_id, key) catch { _ => .None }
+}
+
 pub fn write_bytes_to_disk(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
     ensure_parent_dir(path)
     let v: Vec<u8> = Vec.with_capacity(data.len())
@@ -168,28 +482,33 @@ pub fn write_bytes_to_disk(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
     }
 }
 
-test "persisted config round-trip and sqlite event log in TempDir" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("tc-blood-persist")?
-        defer { std.r#test.TempDir.close(move tmp) catch { _ => () } }
-        let base = tmp.path()
-        let cfg_path = "${base}/blood-config.json"
-        let cfg = DesktopPersistedConfig {
-            volume: 0.72
-            twitch_channel: "mrpoundsign"
-            remote_url: "http://192.168.86.125:8770"
-        }
-        assert save_persisted_config_to(cfg_path, cfg)
-        let loaded = load_persisted_config_from(cfg_path)
+test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export" {
+    provide { std.sys.MemFs } {
+        let cfg_p = "/cfg/blood-config.json"
+        let db_p = "/data/blood-events.db"
+        let orig = DesktopPersistedConfig { volume: 0.42, remote_url: "http://192.168.1.9:8770", twitch_channel: "mrpoundsign" }
+        assert save_persisted_config_to(cfg_p, orig)
+        let loaded = load_persisted_config_from(cfg_p)
+        assert loaded.remote_url == "http://192.168.1.9:8770"
         assert loaded.twitch_channel == "mrpoundsign"
-        assert loaded.volume > 0.71 && loaded.volume < 0.73
 
-        let db_path = "${base}/blood-events.db"
-        assert append_event_to_db(db_path, "ev-1", "twitch", "alice", "hello!", "af_heart", false, "Spoken", 1000)
-        let rows = load_recent_events_from_db(db_path, 10)
-        assert rows.len() == 1 && rows[0].user == "alice"
-        assert redact_event_in_db(db_path, "ev-1")
-        let rows2 = load_recent_events_from_db(db_path, 10)
-        assert rows2[0].text == "[redacted]"
+        assert append_event_to_db(db_p, EventInsertArgs {
+            id: "ev1", platform: "twitch", user: "alice", text: "hi!", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 100
+        })
+        assert upsert_viewer_in_db(db_p, ViewerRow { user: "Alice", platform: "Twitch", voice: "bm_george", pitch_st: 2, muted: false, messages: 5 })
+        let vws = load_viewers_from_db(db_p)
+        assert vws.len() == 1 && vws[0].voice == "bm_george" && vws[0].pitch_st == 2
+
+        assert save_bot_var_in_db(db_p, "counter", "7")
+        let vars = load_bot_vars_from_db(db_p)
+        assert vars.len() == 1 && vars[0].1 == "7"
+
+        assert save_plugin_kv_in_db(db_p, "demo", "greeting", "yo")
+        assert load_plugin_kv_in_db(db_p, "demo", "greeting") == .Some("yo")
+
+        assert export_events_jsonl(db_p, "/exports/events.jsonl") == 1
+        assert redact_event_in_db(db_p, "ev1")
+        let rows = load_recent_events_from_db(db_p, 10)
+        assert rows.len() == 1 && rows[0].text == "[redacted]"
     }
 }

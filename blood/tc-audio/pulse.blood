@@ -18,7 +18,10 @@ const PA_CMD_CREATE_PLAYBACK_STREAM: u32 = 3u32
 const PA_CMD_DELETE_PLAYBACK_STREAM: u32 = 4u32
 const PA_CMD_AUTH: u32 = 8u32
 const PA_CMD_SET_CLIENT_NAME: u32 = 9u32
+const PA_CMD_CREATE_RECORD_STREAM: u32 = 15u32
+const PA_CMD_DELETE_RECORD_STREAM: u32 = 16u32
 const PA_CMD_GET_SINK_INFO_LIST: u32 = 22u32
+const PA_CMD_GET_SOURCE_INFO_LIST: u32 = 23u32
 const PA_CMD_FLUSH_PLAYBACK_STREAM: u32 = 25u32
 
 const PA_SEEK_RELATIVE: u32 = 0u32
@@ -219,6 +222,55 @@ pub fn pa_encode_delete_stream(tag: u32, stream_chan: u32) -> std.bytes.Bytes {
     p
 }
 
+pub fn pa_encode_create_record_stream(tag: u32, source_name: str, sample_rate: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(192)
+    pa_put_u32(mut p, PA_CMD_CREATE_RECORD_STREAM)
+    pa_put_u32(mut p, tag)
+    // sample_spec: FLOAT32LE, 1 channel (mono), sample_rate (16kHz)
+    p.push_byte('a')
+    p.push_byte(PA_SAMPLE_FLOAT32LE)
+    p.push_byte(1u8)
+    p.push_u32_be(sample_rate)
+    // channel_map: 1 channel, MONO (0)
+    p.push_byte('m')
+    p.push_byte(1u8)
+    p.push_byte(0u8)
+    // source_index, source_name
+    pa_put_u32(mut p, PA_INVALID_INDEX)
+    if (source_name.trim().is_empty()) {
+        pa_put_str_null(mut p)
+    } else {
+        pa_put_str(mut p, source_name.trim())
+    }
+    // maxlength, corked, fragsize (1280 bytes = 20ms @ 16kHz mono f32le)
+    pa_put_u32(mut p, PA_INVALID_INDEX)
+    pa_put_bool(mut p, false)
+    pa_put_u32(mut p, 2560u32) // 40ms
+    // proto >= 12: 7 bools (no_remap..variable_rate)
+    for _ in 0..7 {
+        pa_put_bool(mut p, false)
+    }
+    // proto >= 13: peak_detect, adjust_latency, proplist, direct_on_input
+    pa_put_bool(mut p, false)
+    pa_put_bool(mut p, true)
+    pa_put_proplist(mut p, [("media.name", "TownCrier Mic")])
+    pa_put_u32(mut p, PA_INVALID_INDEX)
+    // proto >= 14: early_requests
+    pa_put_bool(mut p, false)
+    // proto >= 15: dont_inhibit_auto_suspend, fail_on_suspend
+    pa_put_bool(mut p, false)
+    pa_put_bool(mut p, false)
+    p
+}
+
+pub fn pa_encode_delete_record_stream(tag: u32, stream_chan: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(24)
+    pa_put_u32(mut p, PA_CMD_DELETE_RECORD_STREAM)
+    pa_put_u32(mut p, tag)
+    pa_put_u32(mut p, stream_chan)
+    p
+}
+
 // Encodes interleaved f32 stereo samples directly into IEEE 754 float32 LE bytes.
 pub fn encode_f32_le_into(stereo: [f32], mut out: std.bytes.Bytes) {
     out.clear()
@@ -391,6 +443,102 @@ pub fn list_pulse_sinks() -> Vec<PulseSink> needs { std.sys.Unix, std.sys.Net, s
     pa_parse_sink_list(body.view_of())
 }
 
+pub fn list_pulse_sources() -> Vec<PulseSink> needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } fails { PulseError } {
+    let path = pulse_socket_path()
+    let fd = std.sys.Unix.connect(path) catch {
+        err => fail PulseError { message: "pulse connect ${path} failed: ${err}" }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let auth = pa_encode_auth(1u32)
+    send_frame(fd, PA_INVALID_INDEX, auth.view_of())?
+    let _ = recv_reply_for_tag(fd, 1u32)?
+
+    let name = pa_encode_set_client_name(2u32, "TownCrier-Blood-SrcProbe")
+    send_frame(fd, PA_INVALID_INDEX, name.view_of())?
+    let _ = recv_reply_for_tag(fd, 2u32)?
+
+    let req = std.bytes.Bytes.with_capacity(16)
+    pa_put_u32(mut req, PA_CMD_GET_SOURCE_INFO_LIST)
+    pa_put_u32(mut req, 3u32)
+    send_frame(fd, PA_INVALID_INDEX, req.view_of())?
+    let body = recv_reply_for_tag(fd, 3u32)?
+    pa_parse_sink_list(body.view_of())
+}
+
+// =========================================================================
+// Live Microphone Capture (Linear PulseRecorder, 16kHz Mono FLOAT32LE)
+// =========================================================================
+
+pub linear struct PulseRecorder {
+    pub fd: std.os.Fd
+    pub stream_chan: u32
+    pub next_tag: u32
+    pub sample_rate: u32
+}
+
+pub fn PulseRecorder.open(app_name: str, source_name: str, sample_rate: u32) -> PulseRecorder needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } fails { PulseError } {
+    let path = pulse_socket_path()
+    let fd = std.sys.Unix.connect(path) catch {
+        err => fail PulseError { message: "pulse mic connect ${path} failed: ${err}" }
+    }
+    let res: Result<u32, PulseError> = try {
+        pulse_handshake(fd, app_name)?
+        let create = pa_encode_create_record_stream(3u32, source_name, sample_rate)
+        send_frame(fd, PA_INVALID_INDEX, create.view_of())?
+        let reply = recv_reply_for_tag(fd, 3u32)?
+        let rv = reply.view_of()
+        if (rv.len() < 15 || rv[10] != 'L') {
+            fail PulseError { message: "pulse CREATE_RECORD_STREAM returned short reply (${rv.len()} B)" }
+        }
+        .Ok(read_u32_be(rv, 11))
+    } catch {
+        err => .Err(err)
+    }
+    match (res) {
+        .Ok(schan) => PulseRecorder {
+            fd: move fd
+            stream_chan: schan
+            next_tag: 4u32
+            sample_rate: sample_rate
+        }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+pub fn PulseRecorder.read_chunk(mut r: PulseRecorder, mut out_samples: Vec<f32>) -> bool needs { std.sys.Net } {
+    out_samples.clear()
+    let avail = std.sys.Net.readable(r.fd) catch { _ => return false }
+    if (avail < 20) {
+        return true
+    }
+    let (chan, body) = recv_frame(r.fd) catch { _ => return false }
+    if (chan == r.stream_chan) {
+        let bv = body.view_of()
+        let count = bv.len() / 4
+        for i in 0..count {
+            let off = i * 4
+            let bits = bv[off].to_u32() |
+                (bv[off + 1].to_u32() << 8) |
+                (bv[off + 2].to_u32() << 16) |
+                (bv[off + 3].to_u32() << 24)
+            out_samples.push(std.f32.from_bits(bits))
+        }
+    }
+    true
+}
+
+pub fn PulseRecorder.close(move r: PulseRecorder) needs { std.sys.Net } {
+    let del = pa_encode_delete_record_stream(r.next_tag, r.stream_chan)
+    let frame = pa_frame_bytes(PA_INVALID_INDEX, del.view_of())
+    std.sys.Net.send(r.fd, frame.view_of()) catch { _ => () }
+    let PulseRecorder { fd, .. } = move r
+    std.sys.Net.close_quiet(move fd)
+}
+
 // =========================================================================
 // Live Playback Controls & Linear PulsePlayer
 // =========================================================================
@@ -525,6 +673,7 @@ pub fn PulsePlayer.play_mono_pcm(
     paused_flag: std.sync.Atomic<bool>,
     skip_epoch: std.sync.Atomic<u64>,
     volume_bits: std.sync.Atomic<u32>,
+    duck_bits: std.sync.Atomic<u32>,
     on_progress: |PlaybackVu| -> (),
 ) -> bool needs { std.sys.Net, std.sys.Clock } {
     if (mono_in.len() == 0) {
@@ -586,7 +735,8 @@ pub fn PulsePlayer.play_mono_pcm(
 
         let count = std.num.min(chunk_frames, total_frames - offset)
         let live_vol = std.f32.from_bits(volume_bits.load(.Relaxed))
-        let gain = live_vol * req.gain
+        let duck_gain = std.f32.from_bits(duck_bits.load(.Relaxed))
+        let gain = live_vol * duck_gain * req.gain
         let mono_slice = samples.view_of()[offset..offset + count]
         let out_slice = stereo_buf.items.slice_mut(0, count * 2)
         let (_lg, _rg) = pan_mono_to_stereo_into(mono_slice, gain, req.pan, mut out_slice)
@@ -688,6 +838,14 @@ test "pulse frame and tagstruct encoding" {
     let del = pa_encode_delete_stream(4u32, 0u32)
     let (dcmd, dtag) = pa_parse_reply_header(del.view_of())
     assert dcmd == PA_CMD_DELETE_PLAYBACK_STREAM && dtag == 4u32
+
+    let rec = pa_encode_create_record_stream(5u32, "RDPSource", 16000u32)
+    let (rcmd, rtag) = pa_parse_reply_header(rec.view_of())
+    assert rcmd == PA_CMD_CREATE_RECORD_STREAM && rtag == 5u32
+
+    let rdel = pa_encode_delete_record_stream(6u32, 0u32)
+    let (rdcmd, rdtag) = pa_parse_reply_header(rdel.view_of())
+    assert rdcmd == PA_CMD_DELETE_RECORD_STREAM && rdtag == 6u32
 }
 
 test "pulse sink parser extracts sink name and description" {

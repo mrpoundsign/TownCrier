@@ -1,7 +1,7 @@
 namespace tc_sherpa
 
-// Optional offline local sherpa-onnx Kokoro-82M wrapper via C dlopen bridge.
-// Degrades gracefully when libsherpa-onnx-c-api.so or kokoro-en models are absent.
+// Optional offline local sherpa-onnx Kokoro-82M wrapper via C dlopen/LoadLibraryA bridge
+// + native Windows winmm audio output & microphone capture (stubbed to 0 on Linux/macOS).
 
 shareable extern service SherpaSys {
     fn init(num_threads: i32) -> i32 = "tc_sherpa_init"
@@ -10,6 +10,24 @@ shareable extern service SherpaSys {
     fn synth_len(text: std.ffi.CStr, sid: i32, speed: f32) -> i32 = "tc_sherpa_synth_len"
     fn take_samples(@ptr mut dst: [f32], dst_cap: i32, mut out_sr: i32) -> i32 = "tc_sherpa_take_samples"
     fn shutdown() = "tc_sherpa_shutdown"
+    fn prefer_x11_on_wsl() -> i32 = "tc_prefer_x11_on_wsl"
+}
+
+shareable extern service WinAudioSys {
+    fn available() -> i32 = "tc_winaudio_available"
+    fn sink_count() -> i32 = "tc_winaudio_sink_count"
+    fn sink_name(idx: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "tc_winaudio_sink_name"
+    fn source_count() -> i32 = "tc_winaudio_source_count"
+    fn source_name(idx: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "tc_winaudio_source_name"
+    fn open(sink_name: std.ffi.CStr, sample_rate: i32) -> i32 = "tc_winaudio_open"
+    fn clear_abort() -> i32 = "tc_winaudio_clear_abort"
+    fn write_f32(@ptr stereo: [f32], num_floats: i32) -> i32 = "tc_winaudio_write_f32"
+    fn flush() -> i32 = "tc_winaudio_flush"
+    fn drain() -> i32 = "tc_winaudio_drain"
+    fn close() -> i32 = "tc_winaudio_close"
+    fn mic_open(source_name: std.ffi.CStr, sample_rate: i32) -> i32 = "tc_winaudio_mic_open"
+    fn mic_read_f32(@ptr mut dst: [f32], cap: i32) -> i32 = "tc_winaudio_mic_read_f32"
+    fn mic_close() -> i32 = "tc_winaudio_mic_close"
 }
 
 pub fn kokoro_speaker_id(voice_id: str) -> i32 {
@@ -68,6 +86,13 @@ pub fn shutdown_local() needs { SherpaSys } {
     SherpaSys.shutdown()
 }
 
+// On WSLg, unsets WAYLAND_DISPLAY when DISPLAY is available so pkg/ui uses X11/XCB
+// and gets a full native Windows title bar, border, drag-to-move, and resize controls.
+// Set TC_ALLOW_WAYLAND=1 to opt back into Wayland.
+pub fn prefer_x11_on_wsl() -> bool needs { SherpaSys } {
+    SherpaSys.prefer_x11_on_wsl() != 0
+}
+
 // Synthesizes mono f32 PCM cleanly into a Blood-owned Vec<f32> (zero std.Unsafe!).
 pub fn synth_local(text: str, voice_id: str, speed: f32) -> Option<(u32, Vec<f32>)> needs { SherpaSys } {
     if (SherpaSys.is_ready() == 0 || text.trim().is_empty()) {
@@ -90,6 +115,97 @@ pub fn synth_local(text: str, voice_id: str, speed: f32) -> Option<(u32, Vec<f32
         return .None
     }
     .Some((out_sr.to_u32(), out))
+}
+
+// =========================================================================
+// Native Windows Audio (winmm) Wrappers (no-op stubs returning false/[] on POSIX)
+// =========================================================================
+
+pub fn win_audio_available() -> bool needs { WinAudioSys } {
+    WinAudioSys.available() != 0
+}
+
+pub fn win_list_sinks() -> Vec<str> needs { WinAudioSys } {
+    let out: Vec<str> = []
+    let n = WinAudioSys.sink_count()
+    let buf: Vec<u8> = Vec.filled(128, 0u8)
+    for i in 0..n {
+        let slice = buf.items.slice_mut(0, 128)
+        let got = WinAudioSys.sink_name(i, mut slice, 128)
+        if (got > 0) {
+            let s = std.text.from_utf8_slice(buf.view_of()[0..got.to_u64()]) catch { _ => "" }
+            if (!s.is_empty()) { out.push(s) }
+        }
+    }
+    out
+}
+
+pub fn win_list_sources() -> Vec<str> needs { WinAudioSys } {
+    let out: Vec<str> = []
+    let n = WinAudioSys.source_count()
+    let buf: Vec<u8> = Vec.filled(128, 0u8)
+    for i in 0..n {
+        let slice = buf.items.slice_mut(0, 128)
+        let got = WinAudioSys.source_name(i, mut slice, 128)
+        if (got > 0) {
+            let s = std.text.from_utf8_slice(buf.view_of()[0..got.to_u64()]) catch { _ => "" }
+            if (!s.is_empty()) { out.push(s) }
+        }
+    }
+    out
+}
+
+pub fn win_open(sink_name: str, sample_rate: u32) -> bool needs { WinAudioSys } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(sink_name) catch { _ => return false }
+        WinAudioSys.open(cname, sample_rate.to_i32()) != 0
+    }
+}
+
+pub fn win_write_f32(stereo: [f32]) -> bool needs { WinAudioSys } {
+    if (stereo.len() == 0) { return true }
+    WinAudioSys.write_f32(stereo, stereo.len().to_i32()) != 0
+}
+
+pub fn win_flush() needs { WinAudioSys } {
+    let _ = WinAudioSys.flush()
+}
+
+pub fn win_clear_abort() needs { WinAudioSys } {
+    let _ = WinAudioSys.clear_abort()
+}
+
+pub fn win_drain() needs { WinAudioSys } {
+    let _ = WinAudioSys.drain()
+}
+
+pub fn win_close() needs { WinAudioSys } {
+    let _ = WinAudioSys.close()
+}
+
+pub fn win_mic_open(source_name: str, sample_rate: u32) -> bool needs { WinAudioSys } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(source_name) catch { _ => return false }
+        WinAudioSys.mic_open(cname, sample_rate.to_i32()) != 0
+    }
+}
+
+pub fn win_mic_read(mut out: Vec<f32>) -> bool needs { WinAudioSys } {
+    out.clear()
+    let tmp: Vec<f32> = Vec.filled(1024, 0.0)
+    let slice = tmp.items.slice_mut(0, 1024)
+    let got = WinAudioSys.mic_read_f32(mut slice, 1024)
+    if (got < 0) {
+        return false
+    }
+    for i in 0..got.to_u64() {
+        out.push(tmp[i])
+    }
+    true
+}
+
+pub fn win_mic_close() needs { WinAudioSys } {
+    let _ = WinAudioSys.mic_close()
 }
 
 test "kokoro speaker id mapping matches Go KnownKokoroV10Voices" {

@@ -17,6 +17,10 @@ pub struct LiveServerState {
     pub overlay_token: str = "tc-local-dev"
     pub active_subtitle: str = ""
     pub subtitle_visible: bool = false
+    pub overlay_chat_x: f32 = 0.05
+    pub overlay_chat_y: f32 = 0.12
+    pub overlay_chat_w: f32 = 0.38
+    pub actions_summary: Vec<(str, str)> = []
     pub recent_feed: Vec<OverlayFeedItem> = []
 }
 
@@ -24,6 +28,8 @@ pub struct LiveServerState {
 pub enum ServerCmd {
     Speak { text: str, voice: str }
     PanicToggle
+    SkipCurrent
+    TogglePause
     CycleMode
     SetVolume(f32)
     TriggerAction(str)
@@ -71,14 +77,18 @@ fn json_escape_simple(s: str) -> str {
     out.to_str() ?? ""
 }
 
-pub fn render_live_chat_overlay_html(title: str) -> str {
+pub fn render_live_chat_overlay_html(title: str, x_frac: f32, y_frac: f32, w_frac: f32) -> str {
+    let left_pct = (x_frac * 100.0).to_i32()
+    let top_pct = (y_frac * 100.0).to_i32()
+    let width_pct = (w_frac * 100.0).to_i32()
     """
 <!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><title>${title}</title>
 <style>
-body{margin:0;padding:12px;background:transparent;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;}
-.msg{margin:6px 0;padding:8px 12px;border-radius:8px;background:rgba(15,23,42,0.82);border-left:3px solid #38BDF8;font-size:18px;}
+body{margin:0;padding:0;background:transparent;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;position:relative;width:100vw;height:100vh;}
+#feed{position:fixed;left:${left_pct}%;top:${top_pct}%;width:${width_pct}%;display:flex;flex-direction:column;gap:6px;}
+.msg{padding:8px 12px;border-radius:8px;background:rgba(15,23,42,0.82);border-left:3px solid #38BDF8;font-size:18px;}
 .paid{background:rgba(13,59,62,0.92);border-left-color:#22C55E;}
 .user{font-weight:700;color:#38BDF8;margin-right:8px;}
 </style>
@@ -203,6 +213,12 @@ fn handle_client(
     } else if (method == "POST" && path == "/api/panic") {
         let _ = cmd_tx.try_send(.PanicToggle)
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (method == "POST" && path == "/api/skip") {
+        let _ = cmd_tx.try_send(.SkipCurrent)
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (method == "POST" && path == "/api/pause") {
+        let _ = cmd_tx.try_send(.TogglePause)
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
     } else if (method == "POST" && path == "/api/mode") {
         let _ = cmd_tx.try_send(.CycleMode)
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
@@ -210,6 +226,24 @@ fn handle_client(
         let parsed = std.json.decode<VolumeReqBody>(body) catch { _ => VolumeReqBody {} }
         let _ = cmd_tx.try_send(.SetVolume(parsed.volume))
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (method == "GET" && path == "/api/actions") {
+        let json_body = std.sync.Shared.with_mutex(shared) { mut st =>
+            let out = std.bytes.Bytes.with_capacity(st.actions_summary.len() * 64 + 4)
+            out.push_byte('[')
+            for i in 0..st.actions_summary.len() {
+                if (i > 0) { out.push_byte(',') }
+                let (id, name) = st.actions_summary[i]
+                out.push_str("{\"id\":\"${json_escape_simple(id)}\",\"name\":\"${json_escape_simple(name)}\"}")
+            }
+            out.push_byte(']')
+            out.to_str() ?? "[]"
+        }
+        format_http_response("200 OK", "application/json", "", json_body)
+    } else if (method == "GET" && path == "/api/logs") {
+        let json_body = std.sync.Shared.with_mutex(shared) { mut st =>
+            feed_to_json(st.recent_feed.view_of())
+        }
+        format_http_response("200 OK", "application/json", "", json_body)
     } else if (method == "POST" && path == "/api/actions") {
         let parsed = std.json.decode<ActionReqBody>(body) catch { _ => ActionReqBody {} }
         let key = if (!parsed.id.trim().is_empty()) { parsed.id.trim() } else { parsed.name.trim() }
@@ -217,19 +251,19 @@ fn handle_client(
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
     } else if (method == "GET" && (path == "/overlay/chat" || path == "/overlay/subtitles")) {
         let qtok = parse_query_param(query, "token")
-        let (allowed, set_cookie) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let (allowed, set_cookie, ox, oy, ow) = std.sync.Shared.with_mutex(shared) { mut st =>
             let ok = check_overlay_auth(st.overlay_token, cookie, qtok)
             let hdr = if (ok && !qtok.is_empty() && qtok == st.overlay_token) {
                 "Set-Cookie: ${build_overlay_cookie_header(st.overlay_token)}"
             } else {
                 ""
             }
-            (ok, hdr)
+            (ok, hdr, st.overlay_chat_x, st.overlay_chat_y, st.overlay_chat_w)
         }
         if (!allowed) {
             format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "Invalid or missing overlay token")
         } else if (path == "/overlay/chat") {
-            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_chat_overlay_html("TownCrier Chat"))
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_chat_overlay_html("TownCrier Chat", ox, oy, ow))
         } else {
             format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_subtitle_overlay_html())
         }

@@ -76,21 +76,56 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
         let sp = rest.find(" ") catch { NotFound { .. } => return .None }
         rest = rest[sp + 1..rest.len()].trim()
     }
-    let cmd_idx = rest.find("PRIVMSG ") catch { NotFound { .. } => return .None }
-    let after_priv = rest[cmd_idx + 8..rest.len()].clone()
-    let msg_sep = after_priv.find(" :") catch { NotFound { .. } => return .None }
-    let raw_msg = after_priv[msg_sep + 2..after_priv.len()].clone()
-    let (cleaned, _is_act, _pref) = tc_chat.strip_ctcp_action(raw_msg)
-    let display = tags.lookup("display-name") ?? user_name.clone()
-    let id = tags.lookup("id") ?? ""
-    .Some(tc_chat.Event {
-        id: id
-        platform: "twitch"
-        kind: .Message
-        user_name: user_name
-        display_name: if (display.is_empty()) { user_name.clone() } else { display }
-        text: cleaned
-    })
+    let cmd_priv: Option<u64> = try { .Some(rest.find("PRIVMSG ")?) } catch { NotFound { .. } => .None }
+    if (cmd_priv is .Some(cmd_idx)) {
+        let after_priv = rest[cmd_idx + 8..rest.len()].clone()
+        let msg_sep = after_priv.find(" :") catch { NotFound { .. } => return .None }
+        let raw_msg = after_priv[msg_sep + 2..after_priv.len()].clone()
+        let (cleaned, _is_act, _pref) = tc_chat.strip_ctcp_action(raw_msg)
+        let display = tags.lookup("display-name") ?? user_name.clone()
+        let id = tags.lookup("id") ?? ""
+        let bits_str = tags.lookup("bits") ?? ""
+        let bits_val = std.num.parse_i64(bits_str) ?? 0
+        let kind: tc_chat.EventKind = if (bits_val > 0) { .Cheer } else { .Message }
+        return .Some(tc_chat.Event {
+            id: id
+            platform: "twitch"
+            kind: kind
+            user_name: user_name
+            display_name: if (display.is_empty()) { user_name.clone() } else { display }
+            text: cleaned
+            amount: bits_val.to_f64()
+        })
+    }
+    let cmd_un: Option<u64> = try { .Some(rest.find("USERNOTICE ")?) } catch { NotFound { .. } => .None }
+    if (cmd_un is .Some(un_idx)) {
+        let after_un = rest[un_idx + 11..rest.len()].clone()
+        let msg_sep_opt: Option<u64> = try { .Some(after_un.find(" :")?) } catch { NotFound { .. } => .None }
+        let user_msg = if (msg_sep_opt is .Some(ms)) { after_un[ms + 2..after_un.len()].clone() } else { "" }
+        let sys_msg = tags.lookup("system-msg") ?? ""
+        let cleaned_sys = std.text.replace(sys_msg, "\\s", " ")
+        let msg_id = std.text.ascii_lower_str(tags.lookup("msg-id") ?? "")
+        let kind: tc_chat.EventKind = if (msg_id == "sub" || msg_id == "resub" || msg_id == "subgift" || msg_id == "submysterygift") {
+            .Sub
+        } else if (msg_id == "raid") {
+            .Raid
+        } else {
+            .Message
+        }
+        let login = tags.lookup("login") ?? user_name.clone()
+        let display = tags.lookup("display-name") ?? login.clone()
+        let id = tags.lookup("id") ?? ""
+        let txt = if (!user_msg.trim().is_empty()) { user_msg.trim() } else { cleaned_sys }
+        return .Some(tc_chat.Event {
+            id: id
+            platform: "twitch"
+            kind: kind
+            user_name: login
+            display_name: if (display.is_empty()) { user_name.clone() } else { display }
+            text: txt
+        })
+    }
+    .None
 }
 
 // =========================================================================
@@ -196,7 +231,7 @@ test "oauth pkce s256 challenge produces unpadded base64url" {
     assert url.contains("code_challenge_method=S256")
 }
 
-test "twitch irc v3 parser decodes tags and ctcp action" {
+test "twitch irc v3 parser decodes tags, bits, usernotice, and ctcp action" {
     let line = "@display-name=Alice;id=msg-42 :alice!alice@alice.tmi.twitch.tv PRIVMSG #channel :\x01ACTION waves\x01"
     let .Some(ev) = parse_twitch_irc_line(line) else {
         assert false
@@ -206,6 +241,14 @@ test "twitch irc v3 parser decodes tags and ctcp action" {
     assert ev.display_name == "Alice"
     assert ev.user_name == "alice"
     assert ev.text == "waves"
+
+    let cheer_line = "@display-name=Bob;bits=500;id=c1 :bob!bob@bob.tmi.twitch.tv PRIVMSG #channel :Cheer500 nice!"
+    let .Some(cev) = parse_twitch_irc_line(cheer_line) else { assert false; return }
+    assert cev.kind == .Cheer && cev.amount == 500.0 && cev.is_paid_or_event()
+
+    let sub_line = "@display-name=Carol;login=carol;msg-id=resub;system-msg=Carol\\ssubscribed! :tmi.twitch.tv USERNOTICE #channel :Hyped!"
+    let .Some(sev) = parse_twitch_irc_line(sub_line) else { assert false; return }
+    assert sev.kind == .Sub && sev.display_name == "Carol" && sev.text == "Hyped!"
 }
 
 test "kick emote parser extracts emote spans" {

@@ -1,8 +1,8 @@
 namespace tc_desktop
 
-// Full Bot Automation Studio — modeled directly after docs/screenshots/bot-actions.png
-// 6 sub-tabs: Commands & Voice, Actions & Sub-Actions, Triggers & Timers,
-// Queues & Variables, OBS Studio, Streamer.bot Import.
+// Bot Automation Studio — full CRUD, real side-effect execution (Dry Run & Run Live),
+// real wall-clock timers, real SQLite global variables, live OBS WebSocket v5,
+// and real disk Streamer.bot (.sb) file importer.
 
 pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let card = st_card(mut v)
@@ -18,7 +18,6 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let prio_btn = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }
     let sec_btn = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
 
-    // Bot sub-navigation bar
     let subs: Vec<BotSubTab> = [
         .CommandsVoice, .ActionsSteps, .TriggersTimers, .QueuesVars, .ObsStudio, .StreamerBot
     ]
@@ -34,31 +33,24 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             v.row("act_hdr", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
                 v.col("ah_l", ui.Box.col(2.0)) { mut v =>
                     v.text("at", "Actions & Sub-Action Chains", h1)
-                    v.text("as", "Ordered workflows of TTS, chat messages, moderation, variables, HTTP, OBS, and plugin actions", muted)
+                    v.text("as", "Persisted workflows executing real TTS, presets, Twitch chat, OBS v5, HTTP, and SQLite vars", muted)
                 }
                 v.space()
                 ui.kit.button(mut v, "sb_btn", "Import .sb...", sec_btn, .Dark, .SelectBotSub(.StreamerBot))
                 ui.kit.button(mut v, "new_act_btn", "+ New Action", prio_btn, .Dark, .OpenNewActionModal)
             }
-            let total_steps: u64 = 0
-            for a in s.actions { total_steps += a.steps.len() }
-            v.row("act_stats", ui.Box.row(8.0).with_w(.Fill)) { mut v =>
-                stat_pill(mut v, "s1", "${s.actions.len()} Actions", c_sky())
-                stat_pill(mut v, "s2", "${total_steps} Total Steps", c_green())
-                stat_pill(mut v, "s3", "Recursion Guard: 8", c_amber())
-            }
-            // Master-Detail split
             v.row("act_split", ui.Box.row(12.0).with_w(.Fill).with_h(.Fill)) { mut v =>
-                // Left action list
-                v.col("act_list", ui.Box.col(6.0).with_w(.Fixed { pt: 290.0 }).with_h(.Fill).with_style(card)) { mut v =>
-                    v.text("al_h", "Action Groups", h2)
+                v.col("act_list", ui.Box.col(6.0).with_w(.Fixed { pt: 280.0 }).with_h(.Fill).with_style(card)) { mut v =>
+                    v.text("al_h", "Actions (${s.actions.len()})", h2)
+                    if (s.actions.len() == 0) {
+                        v.text("al_empty", "No actions yet. Click + New Action or import a .sb file.", muted)
+                    }
                     for i in 0..s.actions.len() {
                         let a = s.actions[i]
                         let st = if (i == s.selected_action_idx) { pill_sky } else { pill_idle }
                         v.button_styled("a_${i}", "${a.name} (${a.steps.len()})", st, .SelectAction(i))
                     }
                 }
-                // Right action detail + step reorder + dry-run trace
                 v.col("act_detail", ui.Box.col(8.0).with_w(.Fill).with_h(.Fill).with_style(card)) { mut v =>
                     if (s.selected_action_idx < s.actions.len()) {
                         let ai = s.selected_action_idx
@@ -68,18 +60,27 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             chip(mut v, "agrp", a.group, c_amber(), c_canvas())
                             v.space()
                             ui.kit.switch(mut v, "aen", "Enabled", a.enabled, .ToggleActionEnabled(ai), .Dark)
-                            ui.kit.button(mut v, "dryrun", "Test Run", prio_btn, .Dark, .RunBotDryRun)
+                            v.button_styled("dryrun", "Dry Run", pill_idle, .RunBotDryRun)
+                            ui.kit.button(mut v, "runlive", "Run Now (Live)", prio_btn, .Dark, .RunBotLive)
+                            v.button_styled("delact", "Delete", pill_idle, .DeleteSelectedAction)
                         }
-                        v.row("add_step_row", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
-                            v.field("step_txt", "Step text...", s.new_step_text, ui.FieldSpec {}, { move t => DesktopMsg.SetNewStepText(t) })
-                            v.button_styled("as_tts", "+ Speak", pill_idle, .AddSpeakStep)
-                            v.button_styled("as_snd", "+ Sound", pill_idle, .AddSoundStep)
-                            v.button_styled("as_log", "+ Log", pill_idle, .AddLogStep)
+                        v.row("step_inputs", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                            v.field("step_tgt", "Target (voice/preset/var/scene/URL)", s.new_step_target, ui.FieldSpec {}, { move t => DesktopMsg.SetNewStepTarget(t) })
+                            v.field("step_txt", "Text / value...", s.new_step_text, ui.FieldSpec {}, { move t => DesktopMsg.SetNewStepText(t) })
+                        }
+                        v.row("add_step_row", ui.Box.row(6.0).with_w(.Fill)) { mut v =>
+                            v.button_styled("as_tts", "+ Speak", pill_idle, .AddStepKind("speak"))
+                            v.button_styled("as_snd", "+ Sound", pill_idle, .AddStepKind("sound"))
+                            v.button_styled("as_chat", "+ Chat", pill_idle, .AddStepKind("chat"))
+                            v.button_styled("as_var", "+ SetVar", pill_idle, .AddStepKind("set_var"))
+                            v.button_styled("as_obs", "+ OBS Scene", pill_idle, .AddStepKind("obs_scene"))
+                            v.button_styled("as_http", "+ HTTP GET", pill_idle, .AddStepKind("http"))
+                            v.button_styled("as_log", "+ Log", pill_idle, .AddStepKind("log"))
                         }
                         for si in 0..a.steps.len() {
                             let step = a.steps[si]
                             v.row_ix(si, ui.Box.row(6.0).with_w(.Fill).with_align(.Center).with_style(inset)) { mut v =>
-                                v.text("sn", "${si + 1}. ${step}", text)
+                                v.text("sn", "${si + 1}. ${format_step_label(step)}", text)
                                 v.space()
                                 v.button_styled("up", "Up", pill_idle, .MoveStepUp(si))
                                 v.button_styled("dn", "Dn", pill_idle, .MoveStepDown(si))
@@ -87,11 +88,13 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             }
                         }
                         v.col("trace_box", ui.Box.col(3.0).with_w(.Fill).with_style(inset)) { mut v =>
-                            v.text("tr_h", "Dry-Run Trace (${s.bot_trace.len()} steps)", h2)
+                            v.text("tr_h", "Execution Trace (${s.bot_trace.len()})", h2)
                             for ti in 0..s.bot_trace.len() {
                                 v.text("tr_${ti}", s.bot_trace[ti], accent)
                             }
                         }
+                    } else {
+                        v.text("ad_none", "Select or create an action on the left.", muted)
                     }
                 }
             }
@@ -100,9 +103,10 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             v.row("cv_split", ui.Box.row(12.0).with_w(.Fill)) { mut v =>
                 v.col("cmds_card", ui.Box.col(8.0).with_w(.Fill).with_style(card)) { mut v =>
                     v.text("ch", "Chat Commands (${s.session.bot_engine.commands.len()})", h1)
+                    v.text("ch_s", "Links command trigger to the currently selected Action.", muted)
                     v.row("add_cmd", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
                         v.field("cmd_in", "!trigger", s.new_cmd_trigger, ui.FieldSpec {}, { move t => DesktopMsg.SetNewCmdTrigger(t) })
-                        ui.kit.button(mut v, "cmd_add", "+ Add Command", prio_btn, .Dark, .AddCommand)
+                        ui.kit.button(mut v, "cmd_add", "+ Add", prio_btn, .Dark, .AddCommand)
                     }
                     for i in 0..s.session.bot_engine.commands.len() {
                         let cmd = s.session.bot_engine.commands[i]
@@ -110,22 +114,29 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             chip(mut v, "tr", cmd.trigger, c_sky_dark(), c_white())
                             v.text("act", "-> ${cmd.action_id}", text)
                             v.space()
-                            v.text("cd", "Cooldown ${cmd.cooldown_ms}ms", muted)
+                            v.text("cd", "${cmd.cooldown_ms}ms", muted)
+                            v.button_styled("cdel", "Del", pill_idle, .DeleteCommand(i))
                         }
                     }
                 }
                 v.col("vt_card", ui.Box.col(8.0).with_w(.Fill).with_style(card)) { mut v =>
                     v.text("vh", "Wake-Word Voice Triggers (${s.session.voice_triggers.len()})", h1)
+                    v.row("vt_add", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                        v.field("vt_ph", "Spoken phrase (e.g. computer mute)", s.new_voice_phrase, ui.FieldSpec {}, { move t => DesktopMsg.SetNewVoicePhrase(t) })
+                        ui.kit.button(mut v, "vt_a", "+ Add", prio_btn, .Dark, .AddVoiceTrigger)
+                    }
                     for i in 0..s.session.voice_triggers.len() {
                         let vt = s.session.voice_triggers[i]
                         v.row_ix(i, ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(inset)) { mut v =>
                             chip(mut v, "vp", "\"${vt.phrase}\"", c_green(), c_canvas())
                             v.text("va", "-> ${vt.action_id}", text)
+                            v.space()
+                            v.button_styled("vdel", "Del", pill_idle, .DeleteVoiceTrigger(i))
                         }
                     }
                     v.row("vt_test", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
-                        v.field("vt_in", "Simulate spoken transcript...", s.voice_test_input, ui.FieldSpec {}, { move t => DesktopMsg.SetVoiceTestInput(t) })
-                        ui.kit.button(mut v, "vt_go", "Test Trigger", prio_btn, .Dark, .RunVoiceTriggerTest)
+                        v.field("vt_in", "Test transcript...", s.voice_test_input, ui.FieldSpec {}, { move t => DesktopMsg.SetVoiceTestInput(t) })
+                        ui.kit.button(mut v, "vt_go", "Test", prio_btn, .Dark, .RunVoiceTriggerTest)
                     }
                     v.text("vt_res", s.voice_test_result, accent)
                 }
@@ -133,28 +144,38 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
         .TriggersTimers => {
             v.col("timers_card", ui.Box.col(8.0).with_w(.Fill).with_style(card)) { mut v =>
-                v.text("th", "Automated Timers & Event Triggers", h1)
+                v.text("th", "Automated Timers (${s.timers.len()})", h1)
+                v.text("ts", "Fires the currently selected Action on interval using the live runtime clock.", muted)
+                v.row("tm_add", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                    v.field("tm_nm", "Timer name", s.new_timer_name, ui.FieldSpec {}, { move t => DesktopMsg.SetNewTimerName(t) })
+                    v.field("tm_sc", "Interval (sec)", s.new_timer_sec, ui.FieldSpec {}, { move t => DesktopMsg.SetNewTimerSec(t) })
+                    ui.kit.button(mut v, "tm_go", "+ Add Timer", prio_btn, .Dark, .AddTimer)
+                }
                 for i in 0..s.timers.len() {
                     let tm = s.timers[i]
                     v.row_ix(i, ui.Box.row(10.0).with_w(.Fill).with_align(.Center).with_style(inset)) { mut v =>
                         v.text("tn", tm.name, text)
-                        v.text("ti", "Every ${tm.interval_sec}s · ${tm.ticks} fires", muted)
+                        v.text("ti", "Every ${tm.interval_sec}s -> ${tm.action_id} (${tm.ticks} fires)", muted)
                         v.space()
                         ui.kit.switch(mut v, "ten", "Enabled", tm.enabled, .ToggleTimer(i), .Dark)
+                        v.button_styled("tdel", "Del", pill_idle, .DeleteTimer(i))
                     }
                 }
             }
         }
         .QueuesVars => {
             v.col("vars_card", ui.Box.col(8.0).with_w(.Fill).with_style(card)) { mut v =>
-                v.text("vwh", "Persistent Bot Variables (Global & Session)", h1)
+                v.text("vwh", "Persistent Global Variables (SQLite bot_vars)", h1)
                 v.row("add_var", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
                     v.field("vn", "var name", s.new_var_name, ui.FieldSpec {}, { move t => DesktopMsg.SetNewVarName(t) })
                     v.field("vv", "value", s.new_var_value, ui.FieldSpec {}, { move t => DesktopMsg.SetNewVarValue(t) })
-                    ui.kit.button(mut v, "vsave", "Set Var", prio_btn, .Dark, .SaveBotVar)
+                    ui.kit.button(mut v, "vsave", "Save Var", prio_btn, .Dark, .SaveBotVar)
                     ui.kit.button(mut v, "vhelp", "%vars% Help", sec_btn, .Dark, .ToggleTemplateHelp)
                 }
                 let keys = s.session.bot_engine.global_vars.keys_view()
+                if (keys.len() == 0) {
+                    v.text("vw_empty", "No persistent variables stored yet.", muted)
+                }
                 for i in 0..keys.len() {
                     let k = keys[i]
                     let val = s.session.bot_engine.global_vars.lookup(k) ?? ""
@@ -174,7 +195,9 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     let ocol = if (s.obs_connected) { c_green() } else { c_border() }
                     let ofg = if (s.obs_connected) { c_canvas() } else { c_white() }
                     chip(mut v, "ost", s.obs_status, ocol, ofg)
-                    chip(mut v, "osc", "Scene: ${s.obs_scene}", c_sky_dark(), c_white())
+                    if (!s.obs_scene.is_empty()) {
+                        chip(mut v, "osc", "Scene: ${s.obs_scene}", c_sky_dark(), c_white())
+                    }
                 }
                 v.row("obs_conn", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
                     v.field("obs_h", "Host", s.obs_host, ui.FieldSpec {}, { move t => DesktopMsg.SetObsHost(t) })
@@ -182,10 +205,14 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     v.field("obs_pw", "OBS Password (optional)", s.obs_password, ui.FieldSpec {}, { move t => DesktopMsg.SetObsPassword(t) })
                     ui.kit.button(mut v, "obs_go", if (s.obs_connected) { "Disconnect" } else { "Connect OBS" }, prio_btn, .Dark, .ToggleObsConnect)
                 }
-                v.row("scenes", ui.Box.row(8.0).with_w(.Fill)) { mut v =>
-                    for sc in s.obs_scenes {
-                        let st = if (s.obs_scene == sc) { pill_sky } else { pill_idle }
-                        v.button_styled("sc_${sc}", sc, st, .SelectObsScene(sc.clone()))
+                if (s.obs_scenes.len() == 0) {
+                    v.text("osc_empty", "Connect to OBS WebSocket v5 to load real scenes.", muted)
+                } else {
+                    v.row("scenes", ui.Box.row(8.0).with_w(.Fill)) { mut v =>
+                        for sc in s.obs_scenes {
+                            let st = if (s.obs_scene == sc) { pill_sky } else { pill_idle }
+                            v.button_styled("sc_${sc}", sc, st, .SelectObsScene(sc.clone()))
+                        }
                     }
                 }
                 ui.kit.divider_h(mut v, "odiv", .Dark)
@@ -195,14 +222,17 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     ui.kit.switch(mut v, "otts", "TownCrier TTS Muted", s.session.obs_mute.tts_input_muted, .ToggleObsTtsMute, .Dark)
                     ui.kit.switch(mut v, "omic", "Mic Input Muted", s.session.obs_mute.mic_muted, .ToggleObsMicMute, .Dark)
                 }
-                v.text("oauth", "Live WebSocket v5 (SHA-256 auth via tc_obs) -> ws://${s.obs_host}:${s.obs_port}", muted)
+                v.text("oauth", "Endpoint: ws://${s.obs_host}:${s.obs_port}", muted)
             }
         }
         .StreamerBot => {
             v.col("sb_card", ui.Box.col(10.0).with_w(.Fill).with_style(card)) { mut v =>
-                v.text("sbh", "Streamer.bot (.sb) Compatibility Importer", h1)
-                v.text("sbd", "Decompresses zlib/gzip .sb exports via std.compress.deflate and maps sub-actions directly into tc_bot.BotEngine.", muted)
-                ui.kit.button(mut v, "sb_go", "Import Sample .sb Action (zlib round-trip)", prio_btn, .Dark, .RunStreamerBotImport)
+                v.text("sbh", "Streamer.bot (.sb) File Importer", h1)
+                v.text("sbd", "Reads a real Streamer.bot export file from disk (zlib or UTF-8 JSON) and imports mapped actions into BotEngine.", muted)
+                v.row("sb_row", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                    v.field("sb_path", "/path/to/export.sb", s.sb_file_path, ui.FieldSpec {}, { move t => DesktopMsg.SetSbFilePath(t) })
+                    ui.kit.button(mut v, "sb_go", "Import .sb File", prio_btn, .Dark, .ImportSbFile)
+                }
                 v.col("sb_res", ui.Box.col(4.0).with_w(.Fill).with_style(inset)) { mut v =>
                     v.text("sb_st", s.sb_import_status, accent)
                 }

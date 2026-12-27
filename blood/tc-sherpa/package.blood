@@ -12,10 +12,30 @@ Package {
             "tc_sherpa_free_buf"
             "tc_sherpa_last_error"
             "tc_sherpa_shutdown"
+            "tc_prefer_x11_on_wsl"
+            "tc_winaudio_available"
+            "tc_winaudio_sink_count"
+            "tc_winaudio_sink_name"
+            "tc_winaudio_source_count"
+            "tc_winaudio_source_name"
+            "tc_winaudio_open"
+            "tc_winaudio_clear_abort"
+            "tc_winaudio_write_f32"
+            "tc_winaudio_flush"
+            "tc_winaudio_drain"
+            "tc_winaudio_close"
+            "tc_winaudio_mic_open"
+            "tc_winaudio_mic_read_f32"
+            "tc_winaudio_mic_close"
         ]
         linux: Link {
-            c_sources: ["sherpa_bridge.c"]
+            c_sources: ["sherpa_bridge.c", "win_audio.c"]
             libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["sherpa_bridge.c", "win_audio.c"]
+            libs: ["winmm"]
             c_flags: ["-O2", "-Wall"]
         }
     }

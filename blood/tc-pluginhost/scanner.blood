@@ -1,0 +1,140 @@
+namespace tc_pluginhost
+
+// Real disk plugin scanner + SHA-256 hashing (std.crypto.sha256) for TownCrier plugins.
+// Discovers actual plugin.json manifests from disk — zero hardcoded placeholder plugins.
+
+@derive(Eq, Show)
+pub struct DiscoveredPlugin {
+    pub id: str = ""
+    pub name: str = ""
+    pub version: str = "0.0.0"
+    pub backend: str = "native" // "wasm" or "native"
+    pub dir_path: str = ""
+    pub artifact_path: str = ""
+    pub has_binary: bool = false
+    pub sha256_hex: str = ""
+    pub trusted: bool = false
+    pub status: str = "Source Only"
+}
+
+fn hex_encode_bytes(data: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for b in data {
+        out.push_byte(hex.byte(((b >> 4) & 0x0Fu8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_file_hex(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    let digest = std.crypto.sha256(bytes.view_of())
+    .Some(hex_encode_bytes(digest[0..32]))
+}
+
+fn json_str_field(cur: std.json.Cursor, key: str) -> str {
+    try { cur.field(key)?.as_str()? } catch { _ => "" }
+}
+
+fn scan_one_plugin_folder(folder: str, entry_name: str, trusted: Map<str, str>) -> Option<DiscoveredPlugin> needs { std.sys.Fs } {
+    let manifest_path = "${folder}/plugin.json"
+    let raw_manifest = std.sys.Fs.read(manifest_path) catch { _ => return .None }
+    let cur = std.json.Cursor.new(raw_manifest.view_of())
+    let id = json_str_field(cur, "id")
+    if (id.is_empty()) { id = entry_name.clone() }
+    let name = json_str_field(cur, "name")
+    if (name.is_empty()) { name = entry_name.clone() }
+    let ver = json_str_field(cur, "version")
+    if (ver.is_empty()) { ver = "0.0.0" }
+    let kind = std.text.ascii_lower_str(json_str_field(cur, "runtime"))
+    let entrypoint = json_str_field(cur, "entrypoint")
+    let backend = if (kind == "wasm" || entrypoint.ends_with(".wasm")) { "wasm" } else { "native" }
+
+    // Look for a real compiled artifact (.wasm or entrypoint binary)
+    let artifact_path = ""
+    let has_bin = false
+    if (!entrypoint.is_empty()) {
+        let cand = "${folder}/${entrypoint}"
+        if (std.sys.Fs.exists(cand) catch { _ => false }) {
+            artifact_path = cand
+            has_bin = true
+        }
+    }
+    if (!has_bin) {
+        let wasm_cand = "${folder}/${id}.wasm"
+        if (std.sys.Fs.exists(wasm_cand) catch { _ => false }) {
+            artifact_path = wasm_cand
+            has_bin = true
+            backend = "wasm"
+        }
+    }
+    let hash_target = if (has_bin) { artifact_path.clone() } else { manifest_path }
+    let sha = sha256_file_hex(hash_target) ?? ""
+    let pinned = trusted.lookup(id) ?? ""
+    let is_trusted = !sha.is_empty() && std.text.ascii_lower_str(pinned) == std.text.ascii_lower_str(sha)
+    let status = if (!has_bin) {
+        "Source Only (not built)"
+    } else if (backend == "wasm") {
+        "WASM Ready"
+    } else if (is_trusted) {
+        "Trusted (SHA-256 pinned)"
+    } else {
+        "Awaiting Trust"
+    }
+    .Some(DiscoveredPlugin {
+        id: id
+        name: name
+        version: ver
+        backend: backend
+        dir_path: folder.clone()
+        artifact_path: artifact_path
+        has_binary: has_bin
+        sha256_hex: sha
+        trusted: is_trusted
+        status: status
+    })
+}
+
+pub fn scan_plugins_dirs(dirs: [str], trusted: Map<str, str>) -> Vec<DiscoveredPlugin> needs { std.sys.Fs } {
+    let out: Vec<DiscoveredPlugin> = []
+    let seen: Set<str> = Set.new()
+    for base in dirs {
+        if (base.trim().is_empty()) { continue }
+        let exists = std.sys.Fs.exists(base) catch { _ => false }
+        if (!exists) { continue }
+        let entries = std.sys.Fs.list(base) catch { _ => continue }
+        for e in entries {
+            let folder = "${base}/${e.name}"
+            if (scan_one_plugin_folder(folder, e.name, trusted) is .Some(dp)) {
+                if (!seen.contains(dp.id)) {
+                    let _ = seen.insert(dp.id.clone())
+                    out.push(dp)
+                }
+            }
+        }
+    }
+    out
+}
+
+test "plugin scanner discovers real plugin.json and computes sha256" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/plugins/demo-echo")?
+        std.sys.write_text("/plugins/demo-echo/plugin.json", "{\"id\":\"demo-echo\",\"name\":\"Demo Echo\",\"version\":\"1.2.3\",\"runtime\":\"native\",\"entrypoint\":\"demo-echo.bin\"}")?
+        std.sys.write_text("/plugins/demo-echo/demo-echo.bin", "fake-binary-bytes")?
+        let trusted: Map<str, str> = Map.new()
+        let found = scan_plugins_dirs(["/plugins"], trusted)
+        assert found.len() == 1
+        assert found[0].id == "demo-echo"
+        assert found[0].version == "1.2.3"
+        assert found[0].has_binary
+        assert found[0].sha256_hex.len() == 64
+        assert !found[0].trusted
+        assert found[0].status == "Awaiting Trust"
+
+        trusted.insert("demo-echo", found[0].sha256_hex.clone())
+        let found2 = scan_plugins_dirs(["/plugins"], trusted)
+        assert found2[0].trusted
+        assert found2[0].status == "Trusted (SHA-256 pinned)"
+    }
+}

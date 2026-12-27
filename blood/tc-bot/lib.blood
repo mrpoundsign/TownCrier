@@ -30,9 +30,21 @@ pub enum SubAction {
     ConditionalIf { var_name: str, equals_val: str, then_text: str }
     HttpRequest { url: str, allow_private: bool }
     ObsSetMute { input_name: str, muted: bool }
+    ObsSetScene { scene_name: str }
     RunAction { target_action_id: str }
     Log { message: str }
     Break
+}
+
+@derive(Eq, Show)
+pub enum BotEffect {
+    Speak { text: str, voice_id: str }
+    PlaySound(str)
+    SendChat { platform: str, text: str }
+    ObsSetScene(str)
+    ObsSetMute { input_name: str, muted: bool }
+    HttpGet { url: str, allow_private: bool }
+    PersistVar { name: str, value: str }
 }
 
 @derive(Eq, Show)
@@ -69,6 +81,7 @@ pub struct BotEngine {
     pub spoken_outputs: Vec<str> = []
     pub chat_outputs: Vec<str> = []
     pub obs_commands: Vec<str> = []
+    pub effects: Vec<BotEffect> = []
     pub trace: Vec<TraceStep> = []
 }
 
@@ -145,23 +158,31 @@ pub fn BotEngine.run_action(
                 let rendered = interpolate_vars(text, local_vars, eng.session_vars, eng.global_vars)
                 eng.trace.push(TraceStep { action_id: aid.clone(), kind: "speak_tts", detail: "[${voice_id}] ${rendered}" })
                 if (!dry_run) {
-                    eng.spoken_outputs.push(rendered)
+                    eng.spoken_outputs.push(rendered.clone())
+                    eng.effects.push(.Speak { text: rendered, voice_id: voice_id.clone() })
                 }
             }
             .PlaySound { preset_id } => {
                 eng.trace.push(TraceStep { action_id: aid.clone(), kind: "play_sound", detail: preset_id.clone() })
+                if (!dry_run) {
+                    eng.effects.push(.PlaySound(preset_id.clone()))
+                }
             }
             .SendChat { platform, text } => {
                 let rendered = interpolate_vars(text, local_vars, eng.session_vars, eng.global_vars)
                 eng.trace.push(TraceStep { action_id: aid.clone(), kind: "send_chat", detail: "[${platform}] ${rendered}" })
                 if (!dry_run) {
-                    eng.chat_outputs.push(rendered)
+                    eng.chat_outputs.push(rendered.clone())
+                    eng.effects.push(.SendChat { platform: platform.clone(), text: rendered })
                 }
             }
             .SetVar { scope, name, value } => {
                 let rendered = interpolate_vars(value, local_vars, eng.session_vars, eng.global_vars)
                 if (scope == "global") {
                     eng.global_vars.insert(name.clone(), rendered.clone())
+                    if (!dry_run) {
+                        eng.effects.push(.PersistVar { name: name.clone(), value: rendered.clone() })
+                    }
                 } else if (scope == "session") {
                     eng.session_vars.insert(name.clone(), rendered.clone())
                 } else {
@@ -181,6 +202,9 @@ pub fn BotEngine.run_action(
                 let next_str = "${cur + delta}"
                 if (scope == "global") {
                     eng.global_vars.insert(name.clone(), next_str.clone())
+                    if (!dry_run) {
+                        eng.effects.push(.PersistVar { name: name.clone(), value: next_str.clone() })
+                    }
                 } else if (scope == "session") {
                     eng.session_vars.insert(name.clone(), next_str.clone())
                 } else {
@@ -202,12 +226,22 @@ pub fn BotEngine.run_action(
             .HttpRequest { url, allow_private } => {
                 let _host = tc_core_utils.validate_outbound_url(url, allow_private) catch { _ => fail .BlockedUrl }
                 eng.trace.push(TraceStep { action_id: aid.clone(), kind: "http_request", detail: url.clone() })
+                if (!dry_run) {
+                    eng.effects.push(.HttpGet { url: url.clone(), allow_private: allow_private })
+                }
             }
             .ObsSetMute { input_name, muted } => {
                 let payload = tc_obs.build_set_input_mute_json("bot-obs", input_name, muted)
                 eng.trace.push(TraceStep { action_id: aid.clone(), kind: "obs_set_mute", detail: input_name.clone() })
                 if (!dry_run) {
                     eng.obs_commands.push(payload)
+                    eng.effects.push(.ObsSetMute { input_name: input_name.clone(), muted: muted })
+                }
+            }
+            .ObsSetScene { scene_name } => {
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "obs_set_scene", detail: scene_name.clone() })
+                if (!dry_run) {
+                    eng.effects.push(.ObsSetScene(scene_name.clone()))
                 }
             }
             .RunAction { target_action_id } => {
