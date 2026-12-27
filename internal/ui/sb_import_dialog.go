@@ -39,15 +39,19 @@ type SBImportDialog struct {
 	summaryBox     *fyne.Container
 	actionsListBox *fyne.Container
 
-	enableCommandsChk *widget.Check
-	enableBotChk      *widget.Check
-	importBtn         *widget.Button
+	enableCommandsChk   *widget.Check
+	enableBotChk        *widget.Check
+	enableRiskyStepsChk *widget.Check
+	importBtn           *widget.Button
 
-	result             *streamerbot.MappingResult
-	selectedActions    map[int]bool
-	actionChecks       map[int]*widget.Check
-	includeStandaloneC bool
-	includeStandaloneT bool
+	result                *streamerbot.MappingResult
+	selectedActions       map[int]bool
+	actionChecks          map[int]*widget.Check
+	standaloneCmdChk      *widget.Check
+	standaloneTimerChk    *widget.Check
+	includeStandaloneC    bool
+	includeStandaloneT    bool
+	suppressSelectionSync bool
 }
 
 // NewSBImportDialog constructs a Streamer.bot `.sb` import preview dialog bound to session.
@@ -92,6 +96,8 @@ func (d *SBImportDialog) LoadPayload(raw string) error {
 		d.result = nil
 		clear(d.selectedActions)
 		clear(d.actionChecks)
+		d.standaloneCmdChk = nil
+		d.standaloneTimerChk = nil
 		d.setError(err.Error())
 		d.refreshPreview()
 		return err
@@ -105,6 +111,8 @@ func (d *SBImportDialog) LoadPayload(raw string) error {
 	d.result = streamerbot.MapPackage(pkg, opts)
 	clear(d.selectedActions)
 	clear(d.actionChecks)
+	d.standaloneCmdChk = nil
+	d.standaloneTimerChk = nil
 	for i, item := range d.result.Actions {
 		switch item.Status {
 		case streamerbot.StatusSupported, streamerbot.StatusPartial:
@@ -115,6 +123,9 @@ func (d *SBImportDialog) LoadPayload(raw string) error {
 	}
 	d.includeStandaloneC = len(d.result.StandaloneCommands) > 0
 	d.includeStandaloneT = len(d.result.StandaloneTimers) > 0
+	if d.enableRiskyStepsChk != nil {
+		d.enableRiskyStepsChk.SetChecked(false)
+	}
 	d.refreshPreview()
 	return nil
 }
@@ -129,11 +140,12 @@ func (d *SBImportDialog) Apply() (streamerbot.ApplySummary, error) {
 	}
 
 	sel := streamerbot.ImportSelection{
-		SelectedActionIndices:     d.selectedActions,
-		IncludeStandaloneCommands: d.includeStandaloneC,
-		IncludeStandaloneTimers:   d.includeStandaloneT,
-		EnableImportedCommands:    d.enableCommandsChk != nil && d.enableCommandsChk.Checked,
-		EnableBotEngine:           d.enableBotChk != nil && d.enableBotChk.Checked,
+		SelectedActionIndices:          d.selectedActions,
+		IncludeStandaloneCommands:      d.includeStandaloneC,
+		IncludeStandaloneTimers:        d.includeStandaloneT,
+		EnableImportedCommands:         d.enableCommandsChk != nil && d.enableCommandsChk.Checked,
+		EnableImportedNetworkAndFileIO: d.enableRiskyStepsChk != nil && d.enableRiskyStepsChk.Checked,
+		EnableBotEngine:                d.enableBotChk != nil && d.enableBotChk.Checked,
 	}
 
 	var summary streamerbot.ApplySummary
@@ -161,6 +173,9 @@ func (d *SBImportDialog) Apply() (streamerbot.ApplySummary, error) {
 		}
 		if summary.CSharpSkipped > 0 {
 			msg += fmt.Sprintf(" (%d C# step(s) flagged for sidecar/manual port)", summary.CSharpSkipped)
+		}
+		if summary.QuarantinedSteps > 0 {
+			msg += fmt.Sprintf(" (%d HTTP/File I/O step(s) imported disabled for review)", summary.QuarantinedSteps)
 		}
 		d.onStatus(msg)
 	}
@@ -200,6 +215,8 @@ func (d *SBImportDialog) build() {
 		d.result = nil
 		clear(d.selectedActions)
 		clear(d.actionChecks)
+		d.standaloneCmdChk = nil
+		d.standaloneTimerChk = nil
 		d.setError("")
 		d.refreshPreview()
 	})
@@ -254,6 +271,10 @@ func (d *SBImportDialog) build() {
 	d.enableCommandsChk = widget.NewCheck("Enable imported commands immediately", nil)
 	d.enableCommandsChk.SetChecked(false)
 
+	d.enableRiskyStepsChk = widget.NewCheck("Enable imported HTTP & File I/O steps (trusted export)", nil)
+	d.enableRiskyStepsChk.SetChecked(false)
+	d.enableRiskyStepsChk.Hide()
+
 	botEnabled := d.session != nil && d.session.Config().Bot.Enabled
 	d.enableBotChk = widget.NewCheck("Enable Bot Automation engine", nil)
 	d.enableBotChk.SetChecked(!botEnabled)
@@ -274,7 +295,10 @@ func (d *SBImportDialog) build() {
 
 	footerSep := canvas.NewRectangle(colorCardHeaderSep)
 	footerSep.SetMinSize(fyne.NewSize(1, 1))
-	footerChecks := container.NewHBox(d.enableCommandsChk, d.enableBotChk)
+	footerChecks := container.NewVBox(
+		container.NewHBox(d.enableCommandsChk, d.enableBotChk),
+		d.enableRiskyStepsChk,
+	)
 	footer := container.NewVBox(
 		newPaddingBox(0, 6, 0, 4, footerSep),
 		container.NewBorder(nil, nil, footerChecks, container.NewHBox(cancelBtn, d.importBtn)),
@@ -344,6 +368,7 @@ func (d *SBImportDialog) selectByMode(mode string) {
 	if d.result == nil {
 		return
 	}
+	d.suppressSelectionSync = true
 	for i, item := range d.result.Actions {
 		var checked bool
 		switch mode {
@@ -361,42 +386,62 @@ func (d *SBImportDialog) selectByMode(mode string) {
 	}
 	d.includeStandaloneC = mode != "none" && len(d.result.StandaloneCommands) > 0
 	d.includeStandaloneT = mode != "none" && len(d.result.StandaloneTimers) > 0
-	if mode == "none" || mode == "all" {
-		d.refreshPreview()
-		return
+	if d.standaloneCmdChk != nil {
+		d.standaloneCmdChk.SetChecked(d.includeStandaloneC)
+	}
+	if d.standaloneTimerChk != nil {
+		d.standaloneTimerChk.SetChecked(d.includeStandaloneT)
+	}
+	d.suppressSelectionSync = false
+	if d.enableRiskyStepsChk != nil {
+		d.enableRiskyStepsChk.SetChecked(false)
 	}
 	d.updateImportButtonState()
 }
 
-func (d *SBImportDialog) selectedCount() int {
+func (d *SBImportDialog) selectedCounts() (selected, quarantined int) {
 	if d.result == nil {
-		return 0
+		return 0, 0
 	}
-	count := 0
 	for i := range d.result.Actions {
 		if d.selectedActions[i] {
-			count++
+			selected++
+			quarantined += d.result.Actions[i].QuarantinedSteps
 		}
 	}
 	if d.includeStandaloneC && len(d.result.StandaloneCommands) > 0 {
-		count++
+		selected++
 	}
 	if d.includeStandaloneT && len(d.result.StandaloneTimers) > 0 {
-		count++
+		selected++
 	}
-	return count
+	return selected, quarantined
+}
+
+func (d *SBImportDialog) selectedCount() int {
+	n, _ := d.selectedCounts()
+	return n
 }
 
 func (d *SBImportDialog) updateImportButtonState() {
-	if d.importBtn == nil {
+	if d.importBtn == nil || d.suppressSelectionSync {
 		return
 	}
-	n := d.selectedCount()
+	n, q := d.selectedCounts()
 	d.importBtn.SetText(fmt.Sprintf("Import Selected (%d)", n))
 	if n > 0 {
 		d.importBtn.Enable()
 	} else {
 		d.importBtn.Disable()
+	}
+	if d.enableRiskyStepsChk != nil {
+		if q > 0 {
+			d.enableRiskyStepsChk.SetText(fmt.Sprintf("Enable %d imported HTTP & File I/O step(s) (trusted export)", q))
+			d.enableRiskyStepsChk.Show()
+		} else {
+			d.enableRiskyStepsChk.SetChecked(false)
+			d.enableRiskyStepsChk.Hide()
+		}
 	}
 }
 
@@ -452,24 +497,36 @@ func (d *SBImportDialog) refreshPreview() {
 	d.summaryBox.Refresh()
 
 	clear(d.actionChecks)
+	d.standaloneCmdChk = nil
+	d.standaloneTimerChk = nil
 	cards := make([]fyne.CanvasObject, 0, len(d.result.Actions)+2)
 	for i, item := range d.result.Actions {
 		cards = append(cards, d.buildActionPreviewCard(i, item))
 	}
 	if len(d.result.StandaloneCommands) > 0 {
-		chk := widget.NewCheck(fmt.Sprintf("Import %d Standalone Command(s)", len(d.result.StandaloneCommands)), func(on bool) {
+		chk := widget.NewCheck(fmt.Sprintf("Import %d Standalone Command(s)", len(d.result.StandaloneCommands)), nil)
+		chk.Checked = d.includeStandaloneC
+		chk.OnChanged = func(on bool) {
+			if d.suppressSelectionSync {
+				return
+			}
 			d.includeStandaloneC = on
 			d.updateImportButtonState()
-		})
-		chk.SetChecked(d.includeStandaloneC)
+		}
+		d.standaloneCmdChk = chk
 		cards = append(cards, d.wrapPreviewCard(container.NewVBox(chk)))
 	}
 	if len(d.result.StandaloneTimers) > 0 {
-		chk := widget.NewCheck(fmt.Sprintf("Import %d Standalone Timer(s)", len(d.result.StandaloneTimers)), func(on bool) {
+		chk := widget.NewCheck(fmt.Sprintf("Import %d Standalone Timer(s)", len(d.result.StandaloneTimers)), nil)
+		chk.Checked = d.includeStandaloneT
+		chk.OnChanged = func(on bool) {
+			if d.suppressSelectionSync {
+				return
+			}
 			d.includeStandaloneT = on
 			d.updateImportButtonState()
-		})
-		chk.SetChecked(d.includeStandaloneT)
+		}
+		d.standaloneTimerChk = chk
 		cards = append(cards, d.wrapPreviewCard(container.NewVBox(chk)))
 	}
 	if len(cards) == 0 {
@@ -484,11 +541,18 @@ func (d *SBImportDialog) refreshPreview() {
 }
 
 func (d *SBImportDialog) buildActionPreviewCard(idx int, item streamerbot.MappedActionItem) fyne.CanvasObject {
-	chk := widget.NewCheck(item.Name, func(on bool) {
+	chk := widget.NewCheck(item.Name, nil)
+	chk.Checked = d.selectedActions[idx]
+	chk.OnChanged = func(on bool) {
+		if d.suppressSelectionSync {
+			return
+		}
 		d.selectedActions[idx] = on
+		if item.QuarantinedSteps > 0 && d.enableRiskyStepsChk != nil {
+			d.enableRiskyStepsChk.SetChecked(false)
+		}
 		d.updateImportButtonState()
-	})
-	chk.SetChecked(d.selectedActions[idx])
+	}
 	d.actionChecks[idx] = chk
 
 	statusLbl, statusTone := sbStatusBadge(item.Status)

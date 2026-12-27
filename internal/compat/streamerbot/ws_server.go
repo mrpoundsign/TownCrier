@@ -14,6 +14,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"slices"
 	"sort"
@@ -125,17 +126,23 @@ type WSStateBackend interface {
 }
 
 const (
-	activeViewerTTL = 15 * time.Minute
-	maxActiveViewer = 500
+	activeViewerTTL      = 15 * time.Minute
+	maxActiveViewer      = 500
+	defaultSBAuthTimeout = 15 * time.Second
 )
 
 // WSServer implements the Streamer.bot WebSocket server protocol (v0.2+ / 1.0.x)
 // for @streamerbot/client widgets and external Streamer.bot integrations.
 type WSServer struct {
-	backend WSBackend
+	backend     WSBackend
+	authTimeout time.Duration
 
 	mu            sync.RWMutex
-	sharedEnabled bool
+	// dedicatedStartMu serializes StartDedicated calls (lock order: dedicatedStartMu -> mu).
+	// StopDedicated, Close, and SetPassword do not acquire dedicatedStartMu so they never block
+	// behind net.Listen and can supersede an in-flight start via dedicatedGen.
+	dedicatedStartMu sync.Mutex
+	sharedEnabled    bool
 	password      string
 	clients       map[*sbClient]struct{}
 	listener      net.Listener
@@ -143,6 +150,7 @@ type WSServer struct {
 	dedicatedHost string
 	dedicatedPort int
 	dedicatedErr  string
+	dedicatedGen  uint64
 	closed        bool
 
 	viewersMu     sync.Mutex
@@ -155,6 +163,8 @@ type sbClient struct {
 	conn          *websocket.Conn
 	dedicated     bool
 	writeMu       sync.Mutex
+	deadlineMu    sync.Mutex // lock order: writeMu -> deadlineMu; closeNow acquires only deadlineMu
+	closed        bool
 	subMu         sync.RWMutex
 	subs          map[string]map[string]bool // lower(source) -> lower(type) -> true
 	authenticated bool
@@ -246,9 +256,7 @@ func (s *WSServer) SetSharedEnabled(enabled bool) {
 		}
 	}
 	s.mu.Unlock()
-	for _, c := range toClose {
-		_ = c.conn.Close()
-	}
+	closeClients(toClose)
 }
 
 // IsSharedEnabled reports whether the shared `/sb-ws` endpoint is enabled.
@@ -276,11 +284,37 @@ func (s *WSServer) IsActive() bool {
 }
 
 // SetPassword configures the optional shared WebSocket authentication password.
-// Leaving password empty disables Streamer.bot SHA-256 authentication on new connections.
+// Leaving password empty disables Streamer.bot SHA-256 authentication on loopback connections;
+// if a non-loopback dedicated listener is active, it is stopped immediately. Changing the
+// password disconnects all existing clients so sessions cannot survive rotation or clearing.
 func (s *WSServer) SetPassword(password string) {
 	s.mu.Lock()
+	changed := s.password != password
 	s.password = password
+	var (
+		srv     *http.Server
+		ln      net.Listener
+		toClose []*sbClient
+	)
+	stopNonLoopback := false
+	if password == "" {
+		srv, ln, toClose = s.detachNonLoopbackDedicatedLocked()
+		stopNonLoopback = srv != nil || ln != nil
+		if stopNonLoopback {
+			s.dedicatedErr = fmt.Sprintf("stopped non-loopback Streamer.bot WebSocket listener on %q after auth password was cleared", s.dedicatedHost)
+		}
+	}
+	if changed {
+		for c := range s.clients {
+			toClose = append(toClose, c)
+			delete(s.clients, c)
+		}
+	}
 	s.mu.Unlock()
+	if stopNonLoopback {
+		log.Printf("[SB-WS] Warning: stopping non-loopback dedicated listener because auth password was cleared")
+	}
+	_ = shutdownDedicated(srv, ln, toClose)
 }
 
 // HasPassword reports whether authentication is currently required.
@@ -309,77 +343,263 @@ func (s *WSServer) IsDebug() bool {
 
 // HTTPHandler returns an http.Handler suitable for mounting at `/sb-ws`.
 func (s *WSServer) HTTPHandler() http.Handler {
-	return s.endpointHandler(false)
+	return s.endpointHandler(false, 0)
 }
 
-func (s *WSServer) dedicatedHandler() http.Handler {
-	return s.endpointHandler(true)
+func (s *WSServer) dedicatedHandler(gen uint64) http.Handler {
+	return s.endpointHandler(true, gen)
 }
 
-func (s *WSServer) endpointHandler(dedicated bool) http.Handler {
+var sbForwardingHeaders = [...]string{
+	"X-Forwarded-For",
+	"Forwarded",
+	"X-Real-IP",
+	"X-Forwarded-Host",
+	"X-Forwarded-Proto",
+	"X-Forwarded-Port",
+	"Via",
+	"CF-Connecting-IP",
+	"True-Client-IP",
+	"X-Original-Forwarded-For",
+	"X-Client-IP",
+}
+
+func isAllowedPasswordlessSBOrigin(origin string) bool {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" {
+		return true
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	if parsed.User != nil || parsed.Opaque != "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return false
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if p := parsed.Port(); p != "" {
+		port, err := strconv.Atoi(p)
+		if err != nil || port < 1 || port > 65535 {
+			return false
+		}
+	}
+	h := netguard.NormalizeHost(parsed.Hostname())
+	if h == "" {
+		return false
+	}
+	return netguard.IsLoopbackHost(h)
+}
+
+func hasForwardingHeaders(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	for _, key := range sbForwardingHeaders {
+		if len(h.Values(key)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAdmissionMeta(req *http.Request) (remoteAddr, origin string, originMalformed, proxied bool) {
+	if req == nil {
+		return "", "", false, false
+	}
+	remoteAddr = req.RemoteAddr
+	proxied = hasForwardingHeaders(req.Header)
+	vals := req.Header.Values("Origin")
+	switch len(vals) {
+	case 0:
+		return remoteAddr, "", false, proxied
+	case 1:
+		trimmed := strings.TrimSpace(vals[0])
+		if trimmed == "" {
+			return remoteAddr, "", true, proxied
+		}
+		return remoteAddr, trimmed, false, proxied
+	default:
+		return remoteAddr, "", true, proxied
+	}
+}
+
+// checkPasswordlessAdmissionLocked enforces origin, peer, and direct-connection rules when no password is set.
+// Note: header inspection is defense-in-depth and cannot detect proxies that strip forwarding headers;
+// deployments behind a reverse proxy or TCP forwarder must configure an authentication password.
+// Caller must hold s.mu.
+func (s *WSServer) checkPasswordlessAdmissionLocked(dedicated bool, remoteAddr, origin string, originMalformed, proxied bool) string {
+	if s.password != "" {
+		return ""
+	}
+	if originMalformed || (origin != "" && !isAllowedPasswordlessSBOrigin(origin)) {
+		return "cross-origin request blocked: configure a Streamer.bot WS password for cross-origin access"
+	}
+	if dedicated && !netguard.IsLoopbackHost(s.dedicatedHost) {
+		return "Streamer.bot WebSocket auth password required for non-loopback listener"
+	}
+	if proxied {
+		return "Streamer.bot WebSocket auth password required for proxied clients"
+	}
+	if !netguard.IsLoopbackAddr(remoteAddr) {
+		return "Streamer.bot WebSocket auth password required for non-loopback clients"
+	}
+	return ""
+}
+
+func (s *WSServer) isEndpointOpenLocked(dedicated bool, dedicatedGen uint64) bool {
+	if s.closed {
+		return false
+	}
+	if dedicated {
+		return s.listener != nil && s.dedicatedGen == dedicatedGen
+	}
+	return s.sharedEnabled
+}
+
+func (s *WSServer) effectiveAuthTimeoutLocked() time.Duration {
+	if s.authTimeout > 0 {
+		return s.authTimeout
+	}
+	return defaultSBAuthTimeout
+}
+
+func (s *WSServer) endpointHandler(dedicated bool, dedicatedGen uint64) http.Handler {
 	wsSrv := websocket.Server{
 		Handshake: func(_ *websocket.Config, req *http.Request) error {
+			remoteAddr, origin, originMalformed, proxied := extractAdmissionMeta(req)
 			s.mu.RLock()
-			hasPass := s.password != ""
-			host := ""
-			if dedicated {
-				host = s.dedicatedHost
+			if dedicated && !s.isEndpointOpenLocked(true, dedicatedGen) {
+				s.mu.RUnlock()
+				return errors.New("dedicated Streamer.bot WebSocket listener is no longer active")
 			}
+			rejectReason := s.checkPasswordlessAdmissionLocked(dedicated, remoteAddr, origin, originMalformed, proxied)
 			s.mu.RUnlock()
-			if !hasPass && req != nil {
-				if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) {
-					return errors.New("cross-origin websocket connection rejected without Streamer.bot password")
-				}
+			if rejectReason != "" {
+				return errors.New(rejectReason)
 			}
 			return nil
 		},
 		Handler: func(conn *websocket.Conn) {
-			s.handleConn(conn, dedicated)
+			s.handleConn(conn, dedicated, dedicatedGen)
 		},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteAddr, origin, originMalformed, proxied := extractAdmissionMeta(r)
 		s.mu.RLock()
 		hasPass := s.password != ""
-		host := ""
-		if dedicated {
-			host = s.dedicatedHost
-		}
+		allowed := s.isEndpointOpenLocked(dedicated, dedicatedGen)
+		rejectReason := s.checkPasswordlessAdmissionLocked(dedicated, remoteAddr, origin, originMalformed, proxied)
 		s.mu.RUnlock()
 
 		if hasPass {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
-		} else if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !netguard.IsAllowedLocalOrigin(origin, host) {
+		} else {
+			if rejectReason != "" {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"status":"error","error":"cross-origin request blocked: configure a Streamer.bot WS password for cross-origin access"}`))
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"status": "error",
+					"error":  rejectReason,
+				})
 				return
 			}
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Add("Vary", "Origin")
+			if origin != "" {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+			}
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		allowed := s.IsSharedEnabled()
-		if dedicated {
-			allowed = s.IsDedicatedRunning()
-		}
 		if !allowed {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"status":"error","error":"Streamer.bot WebSocket compatibility endpoint is disabled in TownCrier settings"}`))
 			return
 		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		wsSrv.ServeHTTP(w, r)
 	})
 }
 
+func (s *WSServer) detachDedicatedLocked() (srv *http.Server, ln net.Listener, toClose []*sbClient) {
+	s.dedicatedGen++
+	srv = s.httpSrv
+	ln = s.listener
+	s.httpSrv = nil
+	s.listener = nil
+	s.dedicatedPort = 0
+	for c := range s.clients {
+		if c.dedicated {
+			toClose = append(toClose, c)
+			delete(s.clients, c)
+		}
+	}
+	return srv, ln, toClose
+}
+
+func (s *WSServer) detachNonLoopbackDedicatedLocked() (srv *http.Server, ln net.Listener, toClose []*sbClient) {
+	if s.password == "" && s.listener != nil && !netguard.IsLoopbackHost(s.dedicatedHost) {
+		return s.detachDedicatedLocked()
+	}
+	return nil, nil, nil
+}
+
+func closeClients(clients []*sbClient) {
+	for _, c := range clients {
+		c.closeNow()
+	}
+}
+
+func shutdownDedicated(srv *http.Server, ln net.Listener, toClose []*sbClient) error {
+	closeClients(toClose)
+	var retErr error
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		retErr = srv.Shutdown(ctx)
+		cancel()
+		if retErr != nil {
+			_ = srv.Close()
+		}
+	}
+	if ln != nil {
+		if closeErr := ln.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) && retErr == nil {
+			retErr = closeErr
+		}
+	}
+	return retErr
+}
+
+func nonLoopbackBindError(host string) string {
+	return fmt.Sprintf("auth password required to bind Streamer.bot WebSocket listener on non-loopback host %q", host)
+}
+
+func (s *WSServer) requireNonLoopbackPasswordLocked(host string) error {
+	if !netguard.IsLoopbackHost(host) && s.password == "" {
+		errMsg := nonLoopbackBindError(host)
+		s.dedicatedErr = errMsg
+		return errors.New(errMsg)
+	}
+	return nil
+}
+
 // StartDedicated starts an optional standalone Streamer.bot WebSocket listener on host:port (e.g. 127.0.0.1:8080).
+// Passing port == 0 while a listener is already active on the same host reuses that listener.
 func (s *WSServer) StartDedicated(host string, port int) error {
+	s.dedicatedStartMu.Lock()
+	defer s.dedicatedStartMu.Unlock()
+
 	cleanHost := strings.TrimSpace(host)
 	if cleanHost == "" {
 		cleanHost = "127.0.0.1"
@@ -388,31 +608,101 @@ func (s *WSServer) StartDedicated(host string, port int) error {
 		port = 8080
 	}
 
+	addr := net.JoinHostPort(cleanHost, strconv.Itoa(port))
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return errors.New("streamer.bot WS server is closed")
 	}
-	if s.listener != nil {
-		if strings.EqualFold(s.dedicatedHost, cleanHost) && (port == 0 || s.dedicatedPort == port) {
+	if err := s.requireNonLoopbackPasswordLocked(cleanHost); err != nil {
+		srv, ln, toClose := s.detachNonLoopbackDedicatedLocked()
+		s.mu.Unlock()
+		_ = shutdownDedicated(srv, ln, toClose)
+		return err
+	}
+	if s.listener != nil && strings.EqualFold(s.dedicatedHost, cleanHost) && (port == 0 || s.dedicatedPort == port) {
+		s.dedicatedErr = ""
+		s.mu.Unlock()
+		return nil
+	}
+	var (
+		prevSrv   *http.Server
+		prevLn    net.Listener
+		prevClose []*sbClient
+		gen       uint64
+	)
+	switch {
+	case s.listener != nil && port != 0 && s.dedicatedPort == port:
+		// Same explicit port on a different host: OS cannot bind twice, so detach and shut down first.
+		prevSrv, prevLn, prevClose = s.detachDedicatedLocked()
+		gen = s.dedicatedGen
+	case s.listener != nil:
+		// Different target port (or ephemeral port 0): bind first so a failed listen keeps the existing listener alive.
+		gen = s.dedicatedGen
+	default:
+		s.dedicatedGen++
+		gen = s.dedicatedGen
+	}
+	s.mu.Unlock()
+
+	if prevSrv != nil || prevLn != nil || len(prevClose) > 0 {
+		_ = shutdownDedicated(prevSrv, prevLn, prevClose)
+		s.mu.Lock()
+		if s.closed {
 			s.mu.Unlock()
-			return nil
+			return errors.New("streamer.bot WS server is closed")
+		}
+		if s.dedicatedGen != gen {
+			s.mu.Unlock()
+			return errors.New("dedicated Streamer.bot WebSocket listener start superseded")
+		}
+		if err := s.requireNonLoopbackPasswordLocked(cleanHost); err != nil {
+			s.mu.Unlock()
+			return err
 		}
 		s.mu.Unlock()
-		_ = s.StopDedicated()
-		s.mu.Lock()
 	}
 
-	addr := net.JoinHostPort(cleanHost, strconv.Itoa(port))
+	// Bind outside s.mu so slow DNS lookups cannot stall active requests or SetPassword.
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		s.dedicatedErr = err.Error()
+		s.mu.Lock()
+		if !s.closed && s.dedicatedGen == gen {
+			s.dedicatedErr = err.Error()
+		}
 		s.mu.Unlock()
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return errors.New("streamer.bot WS server is closed")
+	}
+	if s.dedicatedGen != gen {
+		// Superseded by a concurrent StopDedicated, Close, or newer StartDedicated.
+		s.mu.Unlock()
+		_ = ln.Close()
+		return errors.New("dedicated Streamer.bot WebSocket listener start superseded")
+	}
+	if err := s.requireNonLoopbackPasswordLocked(cleanHost); err != nil {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return err
+	}
+	var (
+		swapSrv   *http.Server
+		swapLn    net.Listener
+		swapClose []*sbClient
+	)
+	if s.listener != nil {
+		swapSrv, swapLn, swapClose = s.detachDedicatedLocked()
+		gen = s.dedicatedGen
+	}
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 	mux := http.NewServeMux()
-	mux.Handle("/", s.dedicatedHandler())
+	mux.Handle("/", s.dedicatedHandler(gen))
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -423,6 +713,10 @@ func (s *WSServer) StartDedicated(host string, port int) error {
 	s.dedicatedPort = actualPort
 	s.dedicatedErr = ""
 	s.mu.Unlock()
+
+	if swapSrv != nil || swapLn != nil || len(swapClose) > 0 {
+		_ = shutdownDedicated(swapSrv, swapLn, swapClose)
+	}
 
 	go func() {
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -436,33 +730,9 @@ func (s *WSServer) StartDedicated(host string, port int) error {
 // StopDedicated stops the optional standalone Streamer.bot WebSocket listener without disabling /sb-ws.
 func (s *WSServer) StopDedicated() error {
 	s.mu.Lock()
-	srv := s.httpSrv
-	ln := s.listener
-	s.httpSrv = nil
-	s.listener = nil
-	s.dedicatedPort = 0
-	var toClose []*sbClient
-	for c := range s.clients {
-		if c.dedicated {
-			toClose = append(toClose, c)
-			delete(s.clients, c)
-		}
-	}
+	srv, ln, toClose := s.detachDedicatedLocked()
 	s.mu.Unlock()
-
-	for _, c := range toClose {
-		_ = c.conn.Close()
-	}
-
-	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		return srv.Shutdown(ctx)
-	}
-	if ln != nil {
-		return ln.Close()
-	}
-	return nil
+	return shutdownDedicated(srv, ln, toClose)
 }
 
 // IsDedicatedRunning reports whether the dedicated standalone listener is active.
@@ -508,62 +778,57 @@ func (s *WSServer) Close() error {
 	s.mu.Lock()
 	s.closed = true
 	s.sharedEnabled = false
-	clients := make([]*sbClient, 0, len(s.clients))
+	srv, ln, toClose := s.detachDedicatedLocked()
 	for c := range s.clients {
-		clients = append(clients, c)
+		toClose = append(toClose, c)
+		delete(s.clients, c)
 	}
-	clear(s.clients)
 	s.mu.Unlock()
-
-	for _, c := range clients {
-		_ = c.conn.Close()
-	}
-	return s.StopDedicated()
+	return shutdownDedicated(srv, ln, toClose)
 }
 
-func (s *WSServer) isEndpointOpen(dedicated bool) bool {
+func (s *WSServer) isEndpointOpen(dedicated bool, dedicatedGen uint64) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed {
-		return false
-	}
-	if dedicated {
-		return s.listener != nil
-	}
-	return s.sharedEnabled
+	return s.isEndpointOpenLocked(dedicated, dedicatedGen)
 }
 
-const maxSBWSPayloadBytes = 4 << 20 // 4 MiB per Streamer.bot WebSocket frame
+const (
+	maxSBWSPayloadBytes        = 4 << 20  // 4 MiB per authenticated Streamer.bot WebSocket frame
+	maxSBWSPreAuthPayloadBytes = 16 << 10 // 16 KiB prior to Authenticate
+)
 
-func (s *WSServer) handleConn(conn *websocket.Conn, dedicated bool) {
+func (s *WSServer) handleConn(conn *websocket.Conn, dedicated bool, dedicatedGen uint64) {
 	defer func() { _ = conn.Close() }()
 	conn.MaxPayloadBytes = maxSBWSPayloadBytes
 
-	if !s.isEndpointOpen(dedicated) {
+	remoteAddr, origin, originMalformed, proxied := extractAdmissionMeta(conn.Request())
+
+	sessionID := randomHexToken(12)
+	s.mu.Lock()
+	if !s.isEndpointOpenLocked(dedicated, dedicatedGen) {
+		s.mu.Unlock()
 		return
 	}
-
-	s.mu.RLock()
+	if rejectReason := s.checkPasswordlessAdmissionLocked(dedicated, remoteAddr, origin, originMalformed, proxied); rejectReason != "" {
+		s.mu.Unlock()
+		log.Printf("[SB-WS] Rejecting unauthenticated connection (remote=%s, origin=%q, proxied=%v, dedicated=%v): %s", remoteAddr, origin, proxied, dedicated, rejectReason)
+		return
+	}
 	hasAuth := s.password != ""
-	s.mu.RUnlock()
-
+	var authTimeout time.Duration
 	c := &sbClient{
 		conn:          conn,
 		dedicated:     dedicated,
 		subs:          make(map[string]map[string]bool),
 		authenticated: !hasAuth,
-		sessionID:     randomHexToken(12),
+		sessionID:     sessionID,
 	}
 	if hasAuth {
 		c.salt = randomBase64Token(24)
 		c.challenge = randomBase64Token(24)
-	}
-
-	s.mu.Lock()
-	open := !s.closed && ((dedicated && s.listener != nil) || (!dedicated && s.sharedEnabled))
-	if !open {
-		s.mu.Unlock()
-		return
+		authTimeout = s.effectiveAuthTimeoutLocked()
+		conn.MaxPayloadBytes = maxSBWSPreAuthPayloadBytes
 	}
 	s.clients[c] = struct{}{}
 	clientTotal := len(s.clients)
@@ -575,6 +840,7 @@ func (s *WSServer) handleConn(conn *websocket.Conn, dedicated bool) {
 		delete(s.clients, c)
 		remaining := len(s.clients)
 		s.mu.Unlock()
+		c.closeNow()
 		log.Printf("[SB-WS] Client disconnected (session=%s, dedicated=%v, clients=%d)", c.sessionID, dedicated, remaining)
 	}()
 
@@ -589,6 +855,9 @@ func (s *WSServer) handleConn(conn *websocket.Conn, dedicated bool) {
 			"salt":      c.salt,
 			"challenge": c.challenge,
 		}
+		if !c.setReadDeadline(time.Now().Add(authTimeout)) {
+			return
+		}
 	}
 	if err := c.sendJSON(hello); err != nil {
 		return
@@ -599,7 +868,7 @@ func (s *WSServer) handleConn(conn *websocket.Conn, dedicated bool) {
 		if err := websocket.Message.Receive(conn, &raw); err != nil {
 			return
 		}
-		if !s.isEndpointOpen(dedicated) {
+		if !s.isEndpointOpen(dedicated, dedicatedGen) {
 			return
 		}
 		var req map[string]any
@@ -626,12 +895,34 @@ func (s *WSServer) handleRequest(c *sbClient, req map[string]any) (closeConn boo
 
 	if strings.EqualFold(reqType, "Authenticate") {
 		provided, _ := req["authentication"].(string)
-		s.mu.RLock()
-		pw := s.password
-		s.mu.RUnlock()
-
-		if pw == "" || verifySBAuth(pw, c.salt, c.challenge, provided) {
+		s.mu.Lock()
+		_, active := s.clients[c]
+		if !active {
+			s.mu.Unlock()
+			return true
+		}
+		if c.authenticated && s.password == "" {
+			s.mu.Unlock()
+			_ = c.sendJSON(map[string]any{
+				"id":     reqID,
+				"status": "ok",
+			})
+			return false
+		}
+		ok := s.password != "" && verifySBAuth(s.password, c.salt, c.challenge, provided)
+		if ok {
 			c.authenticated = true
+		} else {
+			c.authenticated = false
+			delete(s.clients, c)
+		}
+		s.mu.Unlock()
+
+		if ok {
+			c.conn.MaxPayloadBytes = maxSBWSPayloadBytes
+			if !c.setReadDeadline(time.Time{}) {
+				return true
+			}
 			_ = c.sendJSON(map[string]any{
 				"id":     reqID,
 				"status": "ok",
@@ -646,7 +937,14 @@ func (s *WSServer) handleRequest(c *sbClient, req map[string]any) (closeConn boo
 		return true
 	}
 
-	if !c.authenticated {
+	s.mu.RLock()
+	_, active := s.clients[c]
+	authed := c.authenticated
+	s.mu.RUnlock()
+	if !active {
+		return true
+	}
+	if !authed {
 		_ = c.sendJSON(map[string]any{
 			"id":     reqID,
 			"status": "error",
@@ -1318,7 +1616,7 @@ func (s *WSServer) broadcastEvent(source, evType string, data map[string]any) {
 	}
 	for _, c := range targets {
 		if sendErr := c.sendRaw(raw); sendErr != nil {
-			_ = c.conn.Close()
+			c.closeNow()
 		}
 	}
 }
@@ -1364,10 +1662,38 @@ func (c *sbClient) sendJSON(v any) error {
 	return c.sendRaw(raw)
 }
 
+func (c *sbClient) closeNow() {
+	c.deadlineMu.Lock()
+	if c.closed {
+		c.deadlineMu.Unlock()
+		return
+	}
+	c.closed = true
+	_ = c.conn.SetDeadline(time.Now())
+	c.deadlineMu.Unlock()
+	_ = c.conn.Close()
+}
+
+func (c *sbClient) setReadDeadline(t time.Time) bool {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if c.closed {
+		return false
+	}
+	_ = c.conn.SetReadDeadline(t)
+	return true
+}
+
 func (c *sbClient) sendRaw(raw []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.deadlineMu.Lock()
+	if c.closed {
+		c.deadlineMu.Unlock()
+		return net.ErrClosed
+	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	c.deadlineMu.Unlock()
 	return websocket.Message.Send(c.conn, string(raw))
 }
 

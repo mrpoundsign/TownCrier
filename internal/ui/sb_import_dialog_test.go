@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
@@ -229,6 +231,135 @@ func TestBotTabStreamerBotCompatSettingsAndSecrets(t *testing.T) {
 	require.Empty(t, sess.Config().Bot.CSharpScripts)
 }
 
+func TestBotTabStreamerBotDedicatedHostPulldown(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("SB Dedicated Host Pulldown Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	view.sbIfaceEnumerator = func() []ws.NetworkInterface {
+		return []ws.NetworkInterface{
+			{Name: "Ethernet", IP: "192.168.1.42", IsPrimary: true},
+			{Name: "Wi-Fi", IP: "192.168.1.88"},
+		}
+	}
+	_ = view.Build()
+
+	// 1. Default state selects localhost, hides custom row, and masks LAN IPs in dropdown options.
+	require.Equal(t, "Localhost only (127.0.0.1)", view.sbServerHostSelect.Selected)
+	require.False(t, view.sbCustomHostRow.Visible())
+	for _, opt := range view.sbServerHostSelect.Options {
+		require.NotContains(t, opt, "192.168.1.42")
+		require.NotContains(t, opt, "192.168.1.88")
+	}
+
+	// 2. Selecting All interfaces (0.0.0.0) with a password saves 0.0.0.0, keeps custom row hidden,
+	//    and masks the displayed Dedicated WS URL while preserving the raw connectable URL for Copy.
+	view.sbDedicatedChk.SetChecked(true)
+	view.sbServerPasswordEntry.SetText("lan-pw")
+	view.sbServerPortEntry.SetText("0")
+	view.sbServerHostSelect.SetSelected("All interfaces (0.0.0.0)")
+	view.saveSBServerSettings()
+
+	require.Equal(t, "0.0.0.0", sess.Config().Bot.StreamerBot.ServerHost)
+	require.False(t, view.sbCustomHostRow.Visible())
+	require.Contains(t, view.sbDedicatedRawURL, "192.168.1.42")
+	require.NotContains(t, view.sbDedicatedURLEntry.Text, "192.168.1.42")
+	require.Contains(t, view.sbDedicatedURLEntry.Text, "LAN")
+
+	// 3. Toggling Show LAN IPs reveals raw IPs in both dropdown options and displayed URL.
+	view.toggleSBRevealLANIPs()
+	require.Contains(t, view.sbServerHostSelect.Options, "Ethernet (192.168.1.42)")
+	require.Contains(t, view.sbDedicatedURLEntry.Text, "192.168.1.42")
+
+	// 4. Selecting a specific LAN interface saves that IP.
+	view.sbDedicatedChk.SetChecked(false)
+	view.sbServerHostSelect.SetSelected("Ethernet (192.168.1.42)")
+	view.saveSBServerSettings()
+	require.Equal(t, "192.168.1.42", sess.Config().Bot.StreamerBot.ServerHost)
+	require.Equal(t, "Ethernet (192.168.1.42)", view.sbServerHostSelect.Selected)
+	require.False(t, view.sbCustomHostRow.Visible())
+
+	// 5. Selecting Custom... reveals the custom host row and persists custom values.
+	view.sbServerHostSelect.SetSelected("Custom...")
+	require.True(t, view.sbCustomHostRow.Visible())
+	view.sbServerHostEntry.SetText("127.0.0.2")
+	view.saveSBServerSettings()
+	require.Equal(t, "127.0.0.2", sess.Config().Bot.StreamerBot.ServerHost)
+	require.Equal(t, "Custom...", view.sbServerHostSelect.Selected)
+	require.True(t, view.sbCustomHostRow.Visible())
+}
+
+func TestBotTabStreamerBotAuthPasswordGenerateCopyAndRotate(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	tmpLn, err := net.Listen("tcp", "0.0.0.0:0")
+	require.NoError(t, err)
+	freePort := tmpLn.Addr().(*net.TCPAddr).Port
+	require.NoError(t, tmpLn.Close())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.StreamerBot.ServerHost = "0.0.0.0"
+	cfg.Bot.StreamerBot.ServerPort = freePort
+	cfg.Bot.StreamerBot.DedicatedListener = true
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	// Initially blocked because 0.0.0.0 has no auth password.
+	require.False(t, sess.StreamerBotServer().IsDedicatedRunning())
+
+	win := fyneApp.NewWindow("SB Auth Password Test")
+	defer win.Close()
+
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) {
+		lastStatus = msg
+	})
+	_ = view.Build()
+	require.NotNil(t, view.sbGeneratePasswordBtn)
+	require.NotNil(t, view.sbCopyPasswordBtn)
+
+	// 1. Copy while empty warns without crashing.
+	view.sbCopyPasswordBtn.Tapped(nil)
+	require.Contains(t, lastStatus, "No Auth Password is set yet")
+
+	// 2. First Generate creates a 32-char password, saves to keyring, updates entry/clipboard,
+	//    and brings the previously blocked non-loopback dedicated listener online.
+	view.sbGeneratePasswordBtn.Tapped(nil)
+	pw1, err := secStore.Get(config.SecretStreamerBotServerPassword)
+	require.NoError(t, err)
+	require.Len(t, pw1, 32)
+	require.Equal(t, pw1, view.sbServerPasswordEntry.Text)
+	require.Equal(t, pw1, fyneApp.Clipboard().Content())
+	require.True(t, sess.StreamerBotServer().HasPassword())
+	require.True(t, sess.StreamerBotServer().IsDedicatedRunning())
+
+	// 3. Copy places the current password onto the clipboard.
+	fyneApp.Clipboard().SetContent("")
+	view.sbCopyPasswordBtn.Tapped(nil)
+	require.Equal(t, pw1, fyneApp.Clipboard().Content())
+
+	// 4. Second Generate while a password exists prompts for confirmation instead of rotating immediately.
+	view.sbGeneratePasswordBtn.Tapped(nil)
+	pwAfterPrompt, err := secStore.Get(config.SecretStreamerBotServerPassword)
+	require.NoError(t, err)
+	require.Equal(t, pw1, pwAfterPrompt)
+	require.NotEmpty(t, win.Canvas().Overlays().List())
+}
+
 func TestNestedIfElseSliceHelpersAndCSharpViewerGuard(t *testing.T) {
 	require.True(t, isCSharpSidecarStep(config.BotSubActionDef{Kind: "plugin_action", PluginActionID: "run_csharp_script"}))
 	require.True(t, isCSharpSidecarStep(config.BotSubActionDef{Kind: "plugin_action", PluginActionID: "run_csharp_method"}))
@@ -428,4 +559,231 @@ func TestSBCompatOAuthCheckboxRollbackOnSaveError(t *testing.T) {
 	require.True(t, view.sbAllowOAuthCredsChk.Checked, "checkbox must remain true when revoke save fails")
 	require.True(t, sess.Config().Bot.StreamerBot.AllowCSharpOAuthCredentials, "effective config must remain true when revoke save fails")
 	require.Contains(t, lastStatus, "Failed to update Twitch OAuth token access setting")
+}
+
+func TestSBImportDialogQuarantinedStepsOptInCheckbox(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("SB Import Quarantine Test")
+	defer win.Close()
+
+	var statusMsg string
+	dlg := NewSBImportDialog(win, sess, nil, func(msg string) {
+		statusMsg = msg
+	})
+
+	riskyJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-q",
+				"name": "Quarantine Test",
+				"subActions": [
+					{"id": "h1", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/api"},
+					{"id": "f1", "type": 1006, "enabled": true, "file": "notes.txt"}
+				]
+			}]
+		}
+	}`
+	safeJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-s",
+				"name": "Safe Test",
+				"subActions": [
+					{"id": "c1", "type": 124, "enabled": true}
+				]
+			}]
+		}
+	}`
+
+	require.NoError(t, dlg.LoadPayload(riskyJSON))
+	require.Equal(t, 2, dlg.Result().Summary.QuarantinedSteps)
+	require.True(t, dlg.enableRiskyStepsChk.Visible())
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+	require.Contains(t, dlg.enableRiskyStepsChk.Text, "2 imported HTTP & File I/O step(s)")
+
+	// Default Apply keeps steps disabled and reports quarantine in status.
+	sumDefault, err := dlg.Apply()
+	require.NoError(t, err)
+	require.Equal(t, 2, sumDefault.QuarantinedSteps)
+	require.Contains(t, statusMsg, "2 HTTP/File I/O step(s) imported disabled for review")
+	gotDef := sess.Config().Bot.Actions[0].SubActions
+	require.False(t, gotDef[0].Enabled)
+	require.False(t, gotDef[1].Enabled)
+
+	// Opt-in checkbox enables them on Apply.
+	dlg.enableRiskyStepsChk.SetChecked(true)
+	sumOptIn, err := dlg.Apply()
+	require.NoError(t, err)
+	require.Equal(t, 0, sumOptIn.QuarantinedSteps)
+	gotOptIn := sess.Config().Bot.Actions[1].SubActions
+	require.True(t, gotOptIn[0].Enabled)
+	require.True(t, gotOptIn[1].Enabled)
+
+	// Reloading a payload resets the checkbox back to unchecked.
+	require.NoError(t, dlg.LoadPayload(riskyJSON))
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+	require.True(t, dlg.enableRiskyStepsChk.Visible())
+
+	// Mixed export: unchecking the risky action hides and unchecks the opt-in checkbox dynamically.
+	mixedJSON := `{
+		"data": {
+			"actions": [
+				{
+					"id": "act-q",
+					"name": "Risky Action",
+					"subActions": [
+						{"id": "h1", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/api"},
+						{"id": "f1", "type": 1006, "enabled": true, "file": "notes.txt"}
+					]
+				},
+				{
+					"id": "act-s",
+					"name": "Safe Action",
+					"subActions": [
+						{"id": "c1", "type": 124, "enabled": true}
+					]
+				}
+			]
+		}
+	}`
+	require.NoError(t, dlg.LoadPayload(mixedJSON))
+	require.True(t, dlg.enableRiskyStepsChk.Visible())
+	require.Contains(t, dlg.enableRiskyStepsChk.Text, "2 imported HTTP & File I/O step(s)")
+	dlg.enableRiskyStepsChk.SetChecked(true)
+	dlg.actionChecks[0].SetChecked(false)
+	require.False(t, dlg.enableRiskyStepsChk.Visible())
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+	dlg.actionChecks[0].SetChecked(true)
+	require.True(t, dlg.enableRiskyStepsChk.Visible())
+	require.Contains(t, dlg.enableRiskyStepsChk.Text, "2 imported HTTP & File I/O step(s)")
+
+	// Adding a second risky action after opting in revokes prior opt-in so new steps aren't silently enabled.
+	twoRiskyJSON := `{
+		"data": {
+			"actions": [
+				{
+					"id": "act-r1",
+					"name": "Risky 1",
+					"subActions": [{"id": "h1", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/1"}]
+				},
+				{
+					"id": "act-r2",
+					"name": "Risky 2",
+					"subActions": [{"id": "h2", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/2"}]
+				}
+			]
+		}
+	}`
+	require.NoError(t, dlg.LoadPayload(twoRiskyJSON))
+	dlg.actionChecks[1].SetChecked(false)
+	require.Contains(t, dlg.enableRiskyStepsChk.Text, "1 imported HTTP & File I/O step(s)")
+	dlg.enableRiskyStepsChk.SetChecked(true)
+	dlg.actionChecks[1].SetChecked(true)
+	require.Contains(t, dlg.enableRiskyStepsChk.Text, "2 imported HTTP & File I/O step(s)")
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+
+	// Unchecking one of two risky actions also revokes opt-in consent so remaining count matches fresh consent.
+	dlg.enableRiskyStepsChk.SetChecked(true)
+	dlg.actionChecks[1].SetChecked(false)
+	require.Contains(t, dlg.enableRiskyStepsChk.Text, "1 imported HTTP & File I/O step(s)")
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+
+	// Equal-count replacement of risky actions revokes prior opt-in consent.
+	dlg.enableRiskyStepsChk.SetChecked(true)
+	dlg.actionChecks[0].SetChecked(false)
+	dlg.actionChecks[1].SetChecked(true)
+	require.Contains(t, dlg.enableRiskyStepsChk.Text, "1 imported HTTP & File I/O step(s)")
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+
+	// Bulk selection always revokes prior opt-in consent.
+	dlg.enableRiskyStepsChk.SetChecked(true)
+	dlg.selectByMode("all")
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+
+	// Loading an invalid payload after opting in clears the preview, unchecks, and hides the checkbox.
+	dlg.enableRiskyStepsChk.SetChecked(true)
+	require.Error(t, dlg.LoadPayload("not-valid-sb-payload"))
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+	require.False(t, dlg.enableRiskyStepsChk.Visible())
+
+	// Loading a safe export hides the checkbox.
+	require.NoError(t, dlg.LoadPayload(safeJSON))
+	require.False(t, dlg.enableRiskyStepsChk.Checked)
+	require.False(t, dlg.enableRiskyStepsChk.Visible())
+
+	// Quarantined step inside an If/Else Else branch (99902) is counted, opt-in enabled, and resets on toggle.
+	elseJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-else",
+				"name": "Else Quarantine",
+				"subActions": [{
+					"id": "if-e",
+					"type": 120,
+					"enabled": true,
+					"input": "x",
+					"operation": 0,
+					"value": "1",
+					"subActions": [
+						{"id": "else-b", "type": 99902, "enabled": true, "subActions": [
+							{"id": "eh", "type": 1007, "enabled": true, "method": "POST", "url": "https://example.com/else"}
+						]}
+					]
+				}]
+			}]
+		}
+	}`
+	require.NoError(t, dlg.LoadPayload(elseJSON))
+	require.Equal(t, 1, dlg.Result().Summary.QuarantinedSteps)
+	require.True(t, dlg.enableRiskyStepsChk.Visible())
+	require.Contains(t, dlg.enableRiskyStepsChk.Text, "1 imported HTTP & File I/O step(s)")
+	dlg.enableRiskyStepsChk.SetChecked(true)
+	sumElse, err := dlg.Apply()
+	require.NoError(t, err)
+	require.Equal(t, 0, sumElse.QuarantinedSteps)
+	lastAct := sess.Config().Bot.Actions[len(sess.Config().Bot.Actions)-1]
+	require.True(t, lastAct.SubActions[0].ElseSubActions[0].Enabled)
+
+	// Standalone commands & timers stay visually synchronized across none / supported / all modes.
+	standaloneJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-sa",
+				"name": "Action SA",
+				"subActions": [{"id": "b1", "type": 124, "enabled": true}]
+			}],
+			"commands": [{"id": "cmd-sa", "name": "Standalone Cmd", "commands": ["!hi"], "enabled": true}],
+			"timers": [{"id": "tmr-sa", "name": "Standalone Tmr", "interval": 60, "enabled": true}]
+		}
+	}`
+	require.NoError(t, dlg.LoadPayload(standaloneJSON))
+	require.NotNil(t, dlg.standaloneCmdChk)
+	require.NotNil(t, dlg.standaloneTimerChk)
+	require.True(t, dlg.standaloneCmdChk.Checked)
+	require.True(t, dlg.standaloneTimerChk.Checked)
+	dlg.standaloneCmdChk.SetChecked(false)
+	dlg.standaloneTimerChk.SetChecked(false)
+	require.Equal(t, 1, dlg.selectedCount())
+
+	dlg.selectByMode("supported")
+	require.True(t, dlg.standaloneCmdChk.Checked)
+	require.True(t, dlg.standaloneTimerChk.Checked)
+	require.Equal(t, 3, dlg.selectedCount())
+
+	dlg.selectByMode("none")
+	require.False(t, dlg.standaloneCmdChk.Checked)
+	require.False(t, dlg.standaloneTimerChk.Checked)
+	require.Equal(t, 0, dlg.selectedCount())
+
+	dlg.selectByMode("all")
+	require.True(t, dlg.standaloneCmdChk.Checked)
+	require.True(t, dlg.standaloneTimerChk.Checked)
+	require.Equal(t, 3, dlg.selectedCount())
 }

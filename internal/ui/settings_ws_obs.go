@@ -9,7 +9,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -201,16 +200,14 @@ func (v *SettingsView) syncRevealButtons() {
 		label = "Hide LAN IPs"
 		icon = theme.VisibilityOffIcon()
 	}
-	for _, btn := range []*widget.Button{v.wsRevealOverlayBtn, v.wsRevealNetBtn} {
+	for _, btn := range []*widget.Button{v.wsRevealOverlayBtn} {
 		if btn != nil {
 			btn.SetText(label)
 			btn.SetIcon(icon)
 		}
 	}
-	if v.wsHostEntry != nil {
-		txt := strings.TrimSpace(v.wsHostEntry.Text)
-		v.wsHostEntry.Password = !v.wsRevealLANIPs && txt != "" && !ws.IsLoopbackHost(txt) && !ws.IsWildcardHost(txt)
-		v.wsHostEntry.Refresh()
+	if v.wsListenCtrl != nil {
+		v.wsListenCtrl.SyncRevealButton()
 	}
 	if v.wsOverlayCustomEntry != nil {
 		txt := strings.TrimSpace(v.wsOverlayCustomEntry.Text)
@@ -228,7 +225,7 @@ func (v *SettingsView) toggleRevealLANIPs() {
 }
 
 func (v *SettingsView) refreshListenSelectOptions() {
-	if v.wsListenSelect == nil {
+	if v.wsListenCtrl == nil {
 		return
 	}
 	cfg := v.currentConfig()
@@ -239,60 +236,11 @@ func (v *SettingsView) refreshListenSelectOptions() {
 		}
 	}
 
-	ifaces := v.listLANInterfaces(false)
-	optMap := make(map[string]string, len(ifaces)+3)
-	options := make([]string, 0, len(ifaces)+3)
-	used := make(map[string]int)
-
-	localLabel := "Localhost only (127.0.0.1)"
-	options = append(options, localLabel)
-	optMap[localLabel] = "127.0.0.1"
-
-	selectedLabel := ""
-	if ws.IsLoopbackHost(curHost) && (curHost == "127.0.0.1" || strings.EqualFold(curHost, "localhost")) {
-		selectedLabel = localLabel
-	}
-
-	for _, iface := range ifaces {
-		opt := ws.OverlayHostOption{Host: iface.IP, Label: iface.Name, IsPrimary: iface.IsPrimary}
-		lbl := formatUniqueOptionLabel(opt, v.wsRevealLANIPs, used)
-		options = append(options, lbl)
-		optMap[lbl] = iface.IP
-		if strings.EqualFold(curHost, iface.IP) {
-			selectedLabel = lbl
-		}
-	}
-
-	allLabel := "All interfaces (0.0.0.0)"
-	options = append(options, allLabel)
-	optMap[allLabel] = "0.0.0.0"
-	if ws.IsWildcardHost(curHost) && (curHost == "0.0.0.0" || curHost == "*") {
-		selectedLabel = allLabel
-	}
-
-	customLabel := "Custom..."
-	options = append(options, customLabel)
-	optMap[customLabel] = "__custom__"
-	if selectedLabel == "" {
-		selectedLabel = customLabel
-	}
-
-	v.wsListenMap = optMap
-
 	prevInit := v.initializing
 	v.initializing = true
-	v.wsListenSelect.Options = options
-	v.wsListenSelect.SetSelected(selectedLabel)
+	v.wsListenCtrl.RefreshOptions(curHost)
+	v.wsListenMap = v.wsListenCtrl.OptionMap
 	v.initializing = prevInit
-	v.wsListenSelect.Refresh()
-
-	if v.wsCustomHostRow != nil {
-		if selectedLabel == customLabel {
-			v.wsCustomHostRow.Show()
-		} else {
-			v.wsCustomHostRow.Hide()
-		}
-	}
 }
 
 func (v *SettingsView) refreshOverlayHostSelectOptions() {
@@ -1474,11 +1422,6 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsRevealOverlayBtn.Importance = widget.LowImportance
 
-	v.wsRevealNetBtn = widget.NewButtonWithIcon("Show LAN IPs", theme.VisibilityIcon(), func() {
-		v.toggleRevealLANIPs()
-	})
-	v.wsRevealNetBtn.Importance = widget.LowImportance
-
 	v.wsOverlayCustomEntry = NewScrollPassEntry()
 	v.wsOverlayCustomEntry.SetPlaceHolder("e.g. 192.168.1.42 or gaming-pc.local")
 	if cfg != nil {
@@ -1570,52 +1513,31 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsEnabledCheck.SetChecked(cfg.WebSocket.Enabled)
 
-	hostEntry := NewScrollPassEntry()
-	hostEntry.SetPlaceHolder(config.DefaultWebSocketHost)
-	host := ws.NormalizeHost(cfg.WebSocket.Host)
-	if host == "" {
-		host = config.DefaultWebSocketHost
+	initHost := ws.NormalizeHost(cfg.WebSocket.Host)
+	if initHost == "" {
+		initHost = config.DefaultWebSocketHost
 	}
-	hostEntry.SetText(host)
+	v.wsListenCtrl = NewListenHostControl(ListenHostControlConfig{
+		Label:          "Listen On:",
+		Placeholder:    config.DefaultWebSocketHost,
+		InitialHost:    initHost,
+		IsInitializing: func() bool { return v.initializing },
+		IsRevealed:     func() bool { return v.wsRevealLANIPs },
+		OnToggleReveal: v.toggleRevealLANIPs,
+		ListInterfaces: v.listLANInterfaces,
+		OnRefreshInterfaces: func() {
+			v.refreshListenSelectOptions()
+			v.refreshOverlayHostSelectOptions()
+			v.refreshWSStatusLabel()
+		},
+		OnStatus: v.setStatus,
+	})
+	hostEntry := v.wsListenCtrl.HostEntry
 	v.wsHostEntry = hostEntry
-
-	v.wsListenSelect = widget.NewSelect(nil, func(selected string) {
-		if v.initializing {
-			return
-		}
-		target, ok := v.wsListenMap[selected]
-		if !ok {
-			return
-		}
-		if target == "__custom__" {
-			if v.wsCustomHostRow != nil {
-				v.wsCustomHostRow.Show()
-			}
-			return
-		}
-		if v.wsCustomHostRow != nil {
-			v.wsCustomHostRow.Hide()
-		}
-		if v.wsHostEntry != nil {
-			v.wsHostEntry.SetText(target)
-		}
-	})
-
-	refreshNetIfacesBtn := widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
-		v.listLANInterfaces(true)
-		v.refreshListenSelectOptions()
-		v.refreshOverlayHostSelectOptions()
-		v.refreshWSStatusLabel()
-		v.setStatus("Refreshed network interfaces.")
-	})
-	listenRow := container.NewBorder(
-		nil, nil,
-		widget.NewLabel("Listen On:"),
-		container.NewHBox(refreshNetIfacesBtn, v.wsRevealNetBtn),
-		v.wsListenSelect,
-	)
-	v.wsCustomHostRow = container.NewBorder(nil, nil, widget.NewLabel("Custom Bind Host:"), nil, hostEntry)
-	v.wsCustomHostRow.Hide()
+	v.wsListenSelect = v.wsListenCtrl.Select
+	v.wsCustomHostRow = v.wsListenCtrl.CustomRow
+	v.wsRevealNetBtn = v.wsListenCtrl.RevealBtn
+	listenRow := v.wsListenCtrl.ListenRow
 
 	portEntry := NewScrollPassEntry()
 	portEntry.SetPlaceHolder(strconv.Itoa(config.DefaultWebSocketPort))
@@ -1690,21 +1612,18 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsApplyNetBtn = applyNetBtn
 
-	v.wsGenerateTokenBtn = widget.NewButtonWithIcon("Generate", theme.ViewRefreshIcon(), func() {
-		applyGenerated := func() {
-			tok, genErr := ws.GenerateAuthToken()
-			if genErr != nil {
-				v.setStatus(fmt.Sprintf("Warning: Failed to generate Auth Token: %v", genErr))
-				return
-			}
-			if saveErr := v.saveWSAuthToken(tok); saveErr != nil {
-				v.setStatus(fmt.Sprintf("Warning: Failed to save Auth Token to OS Keyring: %v", saveErr))
-				return
-			}
-			tokenEntry.SetText(tok)
-			if appObj := fyne.CurrentApp(); appObj != nil && appObj.Clipboard() != nil {
-				appObj.Clipboard().SetContent(tok)
-			}
+	tokenCtrl := NewAuthSecretControl(AuthSecretControlConfig{
+		Window:               v.window,
+		Label:                "Auth Token:",
+		SecretName:           "Auth Token",
+		Entry:                tokenEntry,
+		GetText:              func() string { return tokenEntry.Text },
+		SetText:              tokenEntry.SetText,
+		CurrentSecret:        v.wsAuthToken,
+		SaveSecret:           v.saveWSAuthToken,
+		RotateConfirmTitle:   "Rotate Auth Token?",
+		RotateConfirmMessage: "Generate a new Auth Token?\n\nExisting OBS Browser Sources, Stream Deck, and PoundControl connections using the old token will need to be updated.",
+		OnSaved: func(_ string) {
 			v.refreshWSStatusLabel()
 			if v.logsView != nil {
 				v.logsView.refreshLiveLogCards()
@@ -1712,43 +1631,14 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 			if v.onOverlayChanged != nil {
 				v.onOverlayChanged()
 			}
-			v.setStatus("Generated new Auth Token (saved in OS Keyring) and copied to clipboard.")
-		}
-		if v.wsAuthToken() != "" && v.window != nil {
-			dialog.ShowConfirm(
-				"Rotate Auth Token?",
-				"Generate a new Auth Token?\n\nExisting OBS Browser Sources, Stream Deck, and PoundControl connections using the old token will need to be updated.",
-				func(confirmed bool) {
-					if confirmed {
-						applyGenerated()
-					}
-				},
-				v.window,
-			)
-			return
-		}
-		applyGenerated()
+		},
+		OnStatus: v.setStatus,
 	})
-	v.wsGenerateTokenBtn.Importance = widget.MediumImportance
-
-	v.wsCopyTokenBtn = widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
-		tok := strings.TrimSpace(tokenEntry.Text)
-		if tok == "" {
-			tok = v.wsAuthToken()
-		}
-		if tok == "" {
-			v.setStatus("Warning: No Auth Token is set yet — click Generate to create one.")
-			return
-		}
-		if appObj := fyne.CurrentApp(); appObj != nil && appObj.Clipboard() != nil {
-			appObj.Clipboard().SetContent(tok)
-		}
-		v.setStatus("Copied Auth Token to clipboard.")
-	})
-	v.wsCopyTokenBtn.Importance = widget.MediumImportance
+	v.wsGenerateTokenBtn = tokenCtrl.GenerateBtn
+	v.wsCopyTokenBtn = tokenCtrl.CopyBtn
 
 	portApplyRow := container.NewBorder(nil, nil, widget.NewLabel("Port:"), applyNetBtn, portEntry)
-	tokenRow := container.NewBorder(nil, nil, widget.NewLabel("Auth Token:"), container.NewHBox(v.wsGenerateTokenBtn, v.wsCopyTokenBtn), tokenEntry)
+	tokenRow := tokenCtrl.Row
 
 	lanWarnLbl := widget.NewLabel("Warning: Listening on LAN without an Auth Token — consider setting a token so other devices on your network cannot trigger TTS or bot actions.")
 	lanWarnLbl.Wrapping = fyne.TextWrapWord

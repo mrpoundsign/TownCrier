@@ -1,6 +1,8 @@
 package streamerbot
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -34,6 +36,8 @@ type MapOptions struct {
 // ImportedCSharpScript describes an Execute C# Code block detected in a Streamer.bot export.
 type ImportedCSharpScript struct {
 	ID            string   `json:"id"`
+	SourceID      string   `json:"source_id,omitempty"`
+	GeneratedID   bool     `json:"generated_id,omitempty"`
 	ActionID      string   `json:"action_id"`
 	ActionName    string   `json:"action_name"`
 	SubActionName string   `json:"sub_action_name"`
@@ -50,6 +54,8 @@ type SubActionReport struct {
 	TargetKind          string                `json:"target_kind,omitempty"`
 	Status              SupportStatus         `json:"status"`
 	Note                string                `json:"note,omitempty"`
+	Quarantined         bool                  `json:"quarantined,omitempty"`
+	DisabledByParent    bool                  `json:"disabled_by_parent,omitempty"`
 	CSharp              *ImportedCSharpScript `json:"csharp,omitempty"`
 	UnsupportedChildren int                   `json:"unsupported_children,omitempty"`
 }
@@ -76,8 +82,78 @@ type MappedActionItem struct {
 	HasCSharp        bool                   `json:"has_csharp,omitempty"`
 	SubActionReports []SubActionReport      `json:"sub_action_reports,omitempty"`
 	TriggerReports   []TriggerReport        `json:"trigger_reports,omitempty"`
-	CSharpScripts    []ImportedCSharpScript `json:"csharp_scripts,omitempty"`
-	Notes            []string               `json:"notes,omitempty"`
+	CSharpScripts      []ImportedCSharpScript `json:"csharp_scripts,omitempty"`
+	Notes              []string               `json:"notes,omitempty"`
+	QuarantinedSteps   int                    `json:"quarantined_steps,omitempty"`
+	QuarantinedSubIDs  map[string]bool        `json:"quarantined_sub_ids,omitempty"`
+	AmbiguousCSharpIDs map[string]bool        `json:"ambiguous_csharp_ids,omitempty"`
+}
+
+type actionMapCtx struct {
+	usedSubIDs          map[string]bool
+	usedCSharpIDs       map[string]bool
+	seenSourceCSharpIDs map[string]bool
+	dupCSharpSourceIDs  map[string]bool
+	quarantinedSubIDs   map[string]bool
+	nextSubSuffix       map[string]int
+	nextCSharpSuffix    map[string]int
+}
+
+func newActionMapCtx() *actionMapCtx {
+	return &actionMapCtx{
+		usedSubIDs:          make(map[string]bool),
+		usedCSharpIDs:       make(map[string]bool),
+		seenSourceCSharpIDs: make(map[string]bool),
+		dupCSharpSourceIDs:  make(map[string]bool),
+		quarantinedSubIDs:   make(map[string]bool),
+		nextSubSuffix:       make(map[string]int),
+		nextCSharpSuffix:    make(map[string]int),
+	}
+}
+
+func mergeChildSubActionReports(cReps []SubActionReport, status *SupportStatus, unsupported *int, quarantined, disabledByParent *bool) {
+	for _, cr := range cReps {
+		if cr.Quarantined {
+			*quarantined = true
+		}
+		if cr.DisabledByParent {
+			*disabledByParent = true
+		}
+		if cr.Status != StatusSupported {
+			*status = StatusPartial
+		}
+		if cr.Status == StatusUnsupported {
+			*unsupported++
+		}
+		*unsupported += cr.UnsupportedChildren
+	}
+}
+
+const noteDisabledByParentGroup = "disabled by parent group"
+
+func applyRiskyStepQuarantine(base *config.BotSubActionDef, rep *SubActionReport, ancestorEnabled, complete bool, missingNote, reviewNote string, actCtx *actionMapCtx) {
+	origEnabled := base.Enabled
+	base.Enabled = false
+	if !complete {
+		rep.Status = StatusPartial
+		rep.Note = missingNote
+		return
+	}
+	rep.Status = StatusSupported
+	if !origEnabled {
+		rep.Note = "disabled in source export"
+		return
+	}
+	if !ancestorEnabled {
+		rep.DisabledByParent = true
+		rep.Note = noteDisabledByParentGroup
+		return
+	}
+	rep.Quarantined = true
+	rep.Note = reviewNote
+	if actCtx != nil && base.ID != "" {
+		actCtx.quarantinedSubIDs[base.ID] = true
+	}
 }
 
 // ImportSummary summarizes compatibility counts across an entire export package.
@@ -92,6 +168,7 @@ type ImportSummary struct {
 	TotalTriggers      int `json:"total_triggers"`
 	TotalTimers        int `json:"total_timers"`
 	TotalCSharpScripts int `json:"total_csharp_scripts"`
+	QuarantinedSteps   int `json:"quarantined_steps,omitempty"`
 }
 
 // MappingResult is the complete preview & import output for a decoded Streamer.bot package.
@@ -106,11 +183,12 @@ type MappingResult struct {
 
 // ImportSelection controls which items from MappingResult are committed into TownCrier's BotAutomationConfig.
 type ImportSelection struct {
-	SelectedActionIndices     map[int]bool
-	IncludeStandaloneCommands bool
-	IncludeStandaloneTimers   bool
-	EnableImportedCommands    bool
-	EnableBotEngine           bool
+	SelectedActionIndices          map[int]bool
+	IncludeStandaloneCommands      bool
+	IncludeStandaloneTimers        bool
+	EnableImportedCommands         bool
+	EnableImportedNetworkAndFileIO bool
+	EnableBotEngine                bool
 }
 
 // ApplySummary reports counts and IDs of items added to TownCrier's BotAutomationConfig.
@@ -122,6 +200,7 @@ type ApplySummary struct {
 	QueuesAdded       int
 	ScriptsAdded      int
 	CSharpSkipped     int
+	QuarantinedSteps  int
 	ImportedActionIDs []string
 }
 
@@ -337,6 +416,7 @@ func MapPackage(pkg *ExportPackage, opts MapOptions) *MappingResult {
 		res.Summary.TotalTriggers += len(res.Actions[i].Triggers)
 		res.Summary.TotalTimers += len(res.Actions[i].Timers)
 		res.Summary.TotalCSharpScripts += len(res.Actions[i].CSharpScripts)
+		res.Summary.QuarantinedSteps += res.Actions[i].QuarantinedSteps
 		for _, tr := range res.Actions[i].TriggerReports {
 			if tr.Status == StatusUnsupported {
 				res.Summary.UnsupportedSteps++
@@ -401,9 +481,17 @@ func mapSingleAction(
 
 	var subNotes []string
 	var nextIdx int
-	mappedSubs, subReps, csScripts, subNotes := flattenAndMapSubActions(sbAct.SubActions, actID, actName, "", opts, &nextIdx)
+	actCtx := newActionMapCtx()
+	mappedSubs, subReps, csScripts, subNotes := flattenAndMapSubActions(sbAct.SubActions, actID, actName, "", true, opts, &nextIdx, actCtx)
 	item.Action.SubActions = mappedSubs
 	item.SubActionReports = subReps
+	if len(actCtx.quarantinedSubIDs) > 0 {
+		item.QuarantinedSubIDs = actCtx.quarantinedSubIDs
+	}
+	if len(actCtx.dupCSharpSourceIDs) > 0 {
+		item.AmbiguousCSharpIDs = actCtx.dupCSharpSourceIDs
+	}
+	item.QuarantinedSteps = len(actCtx.quarantinedSubIDs)
 	if len(csScripts) > 0 {
 		item.HasCSharp = true
 		item.CSharpScripts = append(item.CSharpScripts, csScripts...)
@@ -504,8 +592,10 @@ func finalizeActionStatus(item *MappedActionItem) {
 func flattenAndMapSubActions(
 	subs []SBSubAction,
 	actID, actName, groupPrefix string,
+	ancestorEnabled bool,
 	opts MapOptions,
 	nextIdx *int,
+	actCtx *actionMapCtx,
 ) (
 	mapped []config.BotSubActionDef,
 	reports []SubActionReport,
@@ -514,6 +604,7 @@ func flattenAndMapSubActions(
 ) {
 	for _, sa := range subs {
 		srcType := normalizeSBIdent(sa.Type.String())
+		effectiveEnabled := ancestorEnabled && sa.IsEnabled()
 		if isGroupContainerSubAction(srcType, sa) {
 			grpName := strings.TrimSpace(sa.Name)
 			nextPrefix := groupPrefix
@@ -526,7 +617,7 @@ func flattenAndMapSubActions(
 			}
 			if isRandom, ok := rawBool(sa.Raw, "random"); ok && isRandom && len(sa.SubActions) > 0 {
 				var childIdx int
-				cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, "", opts, &childIdx)
+				cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, "", effectiveEnabled, opts, &childIdx, actCtx)
 				csScripts = append(csScripts, cScripts...)
 				notes = append(notes, cNotes...)
 				stepIdx := *nextIdx
@@ -538,30 +629,25 @@ func flattenAndMapSubActions(
 				if groupPrefix != "" {
 					dispName = groupPrefix + " → " + dispName
 				}
-				saID := strings.TrimSpace(sa.ID)
-				if saID == "" {
-					saID = fmt.Sprintf("%s-sa-%d", actID, stepIdx+1)
-				}
+				saID := uniqueBotIDWithCursor(fmt.Sprintf("%s-sa-%d", actID, stepIdx+1), sa.ID, actCtx.usedSubIDs, actCtx.nextSubSuffix)
 				status := StatusSupported
+				hasQuarantined := false
+				hasDisabledByParent := false
 				unsupportedChildren := 0
-				for _, cr := range cReps {
-					if cr.Status != StatusSupported {
-						status = StatusPartial
-					}
-					if cr.Status == StatusUnsupported {
-						unsupportedChildren++
-					}
-					unsupportedChildren += cr.UnsupportedChildren
-				}
+				mergeChildSubActionReports(cReps, &status, &unsupportedChildren, &hasQuarantined, &hasDisabledByParent)
 				rep := SubActionReport{
 					Index:               stepIdx,
 					SourceName:          dispName,
 					SourceType:          sa.Type.String(),
 					TargetKind:          "random_group",
 					Status:              status,
+					Quarantined:         hasQuarantined,
+					DisabledByParent:    hasDisabledByParent,
 					UnsupportedChildren: unsupportedChildren,
 				}
-				if status != StatusSupported {
+				if len(cNotes) > 0 {
+					rep.Note = strings.Join(cNotes, "; ")
+				} else if status != StatusSupported {
 					rep.Note = dispName + ": some random group branches have caveats or require C# sidecar"
 				}
 				reports = append(reports, rep)
@@ -569,14 +655,19 @@ func flattenAndMapSubActions(
 					mapped = append(mapped, config.BotSubActionDef{
 						ID:         saID,
 						Kind:       "random_group",
-						Enabled:    sa.IsEnabled(),
+						Enabled:    effectiveEnabled,
 						Weight:     sa.Weight,
 						SubActions: cMapped,
 					})
 				}
 				continue
 			}
-			cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, nextPrefix, opts, nextIdx)
+			cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, nextPrefix, effectiveEnabled, opts, nextIdx, actCtx)
+			if !effectiveEnabled {
+				for i := range cMapped {
+					cMapped[i].Enabled = false
+				}
+			}
 			mapped = append(mapped, cMapped...)
 			reports = append(reports, cReps...)
 			csScripts = append(csScripts, cScripts...)
@@ -586,7 +677,7 @@ func flattenAndMapSubActions(
 
 		stepIdx := *nextIdx
 		*nextIdx++
-		mappedSA, rep, nestedCS := mapSubActionWithNested(stepIdx, actID, actName, groupPrefix, sa, opts)
+		mappedSA, rep, nestedCS := mapSubActionWithNested(stepIdx, actID, actName, groupPrefix, ancestorEnabled, sa, opts, actCtx)
 		reports = append(reports, rep)
 		if rep.CSharp != nil {
 			csScripts = append(csScripts, *rep.CSharp)
@@ -600,8 +691,12 @@ func flattenAndMapSubActions(
 			}
 			mapped = append(mapped, *mappedSA)
 		}
-		if rep.Note != "" && rep.Status != StatusSupported {
-			notes = append(notes, rep.Note)
+		if rep.Note != "" && (rep.Status != StatusSupported || rep.Quarantined || rep.DisabledByParent) {
+			note := rep.Note
+			if (rep.Quarantined || rep.Note == noteDisabledByParentGroup) && rep.SourceName != "" {
+				note = rep.SourceName + ": " + note
+			}
+			notes = append(notes, note)
 		}
 	}
 	return mapped, reports, csScripts, notes
@@ -614,7 +709,10 @@ func isGroupContainerSubAction(normType string, sa SBSubAction) bool {
 	return matchesAnySubType(normType, "core.group", "subactiongroup", "group")
 }
 
-func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSubAction, opts MapOptions) (*config.BotSubActionDef, SubActionReport, []ImportedCSharpScript) {
+func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, ancestorEnabled bool, sa SBSubAction, opts MapOptions, actCtx *actionMapCtx) (*config.BotSubActionDef, SubActionReport, []ImportedCSharpScript) {
+	if actCtx == nil {
+		actCtx = newActionMapCtx()
+	}
 	srcType := normalizeSBIdent(sa.Type.String())
 	srcName := strings.TrimSpace(sa.Name)
 	if srcName == "" {
@@ -629,10 +727,7 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 	if groupPrefix != "" {
 		srcName = groupPrefix + " → " + srcName
 	}
-	saID := strings.TrimSpace(sa.ID)
-	if saID == "" {
-		saID = fmt.Sprintf("%s-sa-%d", actID, idx+1)
-	}
+	saID := uniqueBotIDWithCursor(fmt.Sprintf("%s-sa-%d", actID, idx+1), sa.ID, actCtx.usedSubIDs, actCtx.nextSubSuffix)
 	base := config.BotSubActionDef{
 		ID:      saID,
 		Enabled: sa.IsEnabled(),
@@ -649,15 +744,13 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		method := strings.TrimSpace(rawString(sa.Raw, "method", "methodName"))
 		execCodeID := strings.TrimSpace(rawString(sa.Raw, "executeCodeId", "codeId"))
 		scriptID := execCodeID
-		if scriptID == "" {
-			scriptID = saID
-		}
 		subName := srcName
 		if method != "" {
 			subName = "Execute C# Method: " + method
 		}
 		cs := &ImportedCSharpScript{
 			ID:            scriptID,
+			SourceID:      execCodeID,
 			ActionID:      actID,
 			ActionName:    actName,
 			SubActionName: subName,
@@ -678,8 +771,18 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 				}
 			}
 			rep.TargetKind = "plugin_action"
-			rep.Status = StatusSupported
-			rep.Note = fmt.Sprintf("Execute C# Method %s() bound to C# sidecar plugin", method)
+			if scriptID == "" {
+				base.Enabled = false
+				rep.Status = StatusPartial
+				if method != "" {
+					rep.Note = fmt.Sprintf("Execute C# Method %s() missing target executeCodeId; imported disabled", method)
+				} else {
+					rep.Note = "Execute C# Method missing target executeCodeId; imported disabled"
+				}
+			} else {
+				rep.Status = StatusSupported
+				rep.Note = fmt.Sprintf("Execute C# Method %s() bound to C# sidecar plugin", method)
+			}
 			return &base, rep, nil
 		}
 		rep.TargetKind = "csharp"
@@ -702,9 +805,22 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		}
 		refs := rawStringSlice(sa.Raw, "references", "assemblies")
 		lines := countCodeLines(code)
-		scriptID := saID
+		origSourceID := strings.TrimSpace(sa.ID)
+		rawCSID := origSourceID
+		if rawCSID == "" {
+			rawCSID = saID
+		}
+		if origSourceID != "" {
+			if actCtx.seenSourceCSharpIDs[origSourceID] {
+				actCtx.dupCSharpSourceIDs[origSourceID] = true
+			}
+			actCtx.seenSourceCSharpIDs[origSourceID] = true
+		}
+		scriptID := uniqueBotIDWithCursor(actID+"-cs", rawCSID, actCtx.usedCSharpIDs, actCtx.nextCSharpSuffix)
 		cs := &ImportedCSharpScript{
 			ID:            scriptID,
+			SourceID:      origSourceID,
+			GeneratedID:   origSourceID == "" || scriptID != origSourceID,
 			ActionID:      actID,
 			ActionName:    actName,
 			SubActionName: srcName,
@@ -970,7 +1086,7 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 			"core.fileio.appendtofile", "appendtofile",
 			"core.fileio.fileexists", "fileexists",
 			"core.fileio.folderexists", "folderexists"):
-		mapped, outRep := mapFileIOSubAction(base, rep, srcType, srcName, sa, sa.Raw)
+		mapped, outRep := mapFileIOSubAction(base, rep, ancestorEnabled, srcType, srcName, sa, sa.Raw, actCtx)
 		return mapped, outRep, nil
 
 	case (sa.Type.HasInt && (sa.Type.Int == 8 || sa.Type.Int == 9 || sa.Type.Int == 553 || sa.Type.Int == 558 || sa.Type.Int == 1004 || sa.Type.Int == 1013)) ||
@@ -1033,7 +1149,7 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 	case (sa.Type.HasInt && sa.Type.Int == 7001) ||
 		matchesAnySubType(srcType,
 			"discord.sendwebhook", "discord.basicwebhook", "senddiscordwebhook", "discordwebhook"):
-		mapped, outRep := mapDiscordWebhookSubAction(base, rep, srcName, sa.Raw)
+		mapped, outRep := mapDiscordWebhookSubAction(base, rep, ancestorEnabled, srcName, sa.Raw, actCtx)
 		return mapped, outRep, nil
 
 	case matchesAnySubType(srcType,
@@ -1075,11 +1191,11 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 
 	case (sa.Type.HasInt && sa.Type.Int == 120) ||
 		matchesAnySubType(srcType, "core.logic.ifelse", "ifelse", "logic.ifelse", "logicifelse"):
-		return mapIfElseSubAction(base, rep, actID, actName, sa, opts)
+		return mapIfElseSubAction(base, rep, ancestorEnabled, actID, actName, sa, opts, actCtx)
 
 	case (sa.Type.HasInt && sa.Type.Int == 128) ||
 		matchesAnySubType(srcType, "core.logic.while", "while", "logic.while"):
-		return mapWhileSubAction(base, rep, actID, actName, sa, opts)
+		return mapWhileSubAction(base, rep, ancestorEnabled, actID, actName, sa, opts, actCtx)
 
 	case (sa.Type.HasInt && sa.Type.Int == 124) ||
 		matchesAnySubType(srcType, "core.logic.break", "break", "logic.break"):
@@ -1118,7 +1234,15 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 			base.ParseJSON = pj
 		}
 		rep.TargetKind = "http_request"
-		rep.Status = StatusSupported
+		applyRiskyStepQuarantine(
+			&base,
+			&rep,
+			ancestorEnabled,
+			strings.TrimSpace(base.URL) != "",
+			"missing request URL; imported disabled",
+			"imported disabled pending security review — verify URL/headers before enabling",
+			actCtx,
+		)
 		return &base, rep, nil
 
 	case (sa.Type.HasInt && (sa.Type.Int == 30 || sa.Type.Int == 33 || sa.Type.Int == 34 || sa.Type.Int == 38 || sa.Type.Int == 39 || sa.Type.Int == 43 || sa.Type.Int == 46)) ||
@@ -1455,7 +1579,7 @@ func friendlySBStepName(sa SBSubAction, normType string) string {
 	}
 }
 
-func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID, actName string, sa SBSubAction, opts MapOptions) (*config.BotSubActionDef, SubActionReport, []ImportedCSharpScript) {
+func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, ancestorEnabled bool, actID, actName string, sa SBSubAction, opts MapOptions, actCtx *actionMapCtx) (*config.BotSubActionDef, SubActionReport, []ImportedCSharpScript) {
 	lhs := NormalizeTemplate(rawString(sa.Raw, "input", "lhs", "variableName", "variable", "left"))
 	if lhs != "" && !strings.Contains(lhs, "%") {
 		lhs = "%" + lhs + "%"
@@ -1494,19 +1618,17 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 		}
 	}
 
-	applyBranch := func(children []SBSubAction, branchPrefix string) []config.BotSubActionDef {
+	applyBranch := func(children []SBSubAction, branchPrefix string, containerEnabled bool) []config.BotSubActionDef {
 		var branchIdx int
-		cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(children, actID, actName, branchPrefix, opts, &branchIdx)
-		nestedCS = append(nestedCS, cScripts...)
-		for _, cr := range cReps {
-			if cr.Status != StatusSupported {
-				worst = StatusPartial
+		branchEffective := ancestorEnabled && base.Enabled && containerEnabled
+		cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(children, actID, actName, branchPrefix, branchEffective, opts, &branchIdx, actCtx)
+		if !containerEnabled {
+			for i := range cMapped {
+				cMapped[i].Enabled = false
 			}
-			if cr.Status == StatusUnsupported {
-				unsupportedChildren++
-			}
-			unsupportedChildren += cr.UnsupportedChildren
 		}
+		nestedCS = append(nestedCS, cScripts...)
+		mergeChildSubActionReports(cReps, &worst, &unsupportedChildren, &rep.Quarantined, &rep.DisabledByParent)
 		childNotes = append(childNotes, cNotes...)
 		return cMapped
 	}
@@ -1515,15 +1637,15 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 		for _, child := range sa.SubActions {
 			switch {
 			case child.Type.HasInt && child.Type.Int == 99901:
-				base.ThenSubActions = append(base.ThenSubActions, applyBranch(child.SubActions, "Then")...)
+				base.ThenSubActions = append(base.ThenSubActions, applyBranch(child.SubActions, "Then", child.IsEnabled())...)
 			case child.Type.HasInt && child.Type.Int == 99902:
-				base.ElseSubActions = append(base.ElseSubActions, applyBranch(child.SubActions, "Else")...)
+				base.ElseSubActions = append(base.ElseSubActions, applyBranch(child.SubActions, "Else", child.IsEnabled())...)
 			default:
-				base.ThenSubActions = append(base.ThenSubActions, applyBranch([]SBSubAction{child}, "Then")...)
+				base.ThenSubActions = append(base.ThenSubActions, applyBranch([]SBSubAction{child}, "Then", true)...)
 			}
 		}
 	} else if len(sa.SubActions) > 0 {
-		base.ThenSubActions = append(base.ThenSubActions, applyBranch(sa.SubActions, "")...)
+		base.ThenSubActions = append(base.ThenSubActions, applyBranch(sa.SubActions, "", true)...)
 	}
 
 	// Streamer.bot also supports actionId / trueActionId / falseActionId references on If/Else sub-actions,
@@ -1568,7 +1690,7 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 	return &base, rep, nestedCS
 }
 
-func mapWhileSubAction(base config.BotSubActionDef, rep SubActionReport, actID, actName string, sa SBSubAction, opts MapOptions) (*config.BotSubActionDef, SubActionReport, []ImportedCSharpScript) {
+func mapWhileSubAction(base config.BotSubActionDef, rep SubActionReport, ancestorEnabled bool, actID, actName string, sa SBSubAction, opts MapOptions, actCtx *actionMapCtx) (*config.BotSubActionDef, SubActionReport, []ImportedCSharpScript) {
 	lhs := NormalizeTemplate(rawString(sa.Raw, "input", "lhs", "variableName", "variable", "left"))
 	if lhs != "" && !strings.Contains(lhs, "%") {
 		lhs = "%" + lhs + "%"
@@ -1595,20 +1717,12 @@ func mapWhileSubAction(base config.BotSubActionDef, rep SubActionReport, actID, 
 	base.CaseInsensitive = &ci
 
 	var branchIdx int
-	cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, "While", opts, &branchIdx)
+	cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, "While", ancestorEnabled && base.Enabled, opts, &branchIdx, actCtx)
 	base.SubActions = cMapped
 
 	worst := StatusSupported
 	unsupportedChildren := 0
-	for _, cr := range cReps {
-		if cr.Status != StatusSupported {
-			worst = StatusPartial
-		}
-		if cr.Status == StatusUnsupported {
-			unsupportedChildren++
-		}
-		unsupportedChildren += cr.UnsupportedChildren
-	}
+	mergeChildSubActionReports(cReps, &worst, &unsupportedChildren, &rep.Quarantined, &rep.DisabledByParent)
 
 	rep.TargetKind = "while"
 	rep.Status = worst
@@ -2290,7 +2404,7 @@ func mapPlatformActionSubAction(base config.BotSubActionDef, rep SubActionReport
 	return &base, rep
 }
 
-func mapFileIOSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, sa SBSubAction, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+func mapFileIOSubAction(base config.BotSubActionDef, rep SubActionReport, ancestorEnabled bool, srcType, srcName string, sa SBSubAction, raw map[string]any, actCtx *actionMapCtx) (*config.BotSubActionDef, SubActionReport) {
 	base.Kind = "file_io"
 	base.FilePath = NormalizeTemplate(rawString(raw, "file", "filePath", "path", "fileName", "folder", "folderPath"))
 	base.SaveVar = NormalizeTemplate(rawString(raw, "variableName", "destinationVariable", "outputVariable", "saveVar"))
@@ -2328,12 +2442,15 @@ func mapFileIOSubAction(base config.BotSubActionDef, rep SubActionReport, srcTyp
 		base.Text = NormalizeTemplate(rawString(raw, "value", "text", "content", "line", "message"))
 	}
 	rep.TargetKind = "file_io"
-	if strings.TrimSpace(base.FilePath) == "" {
-		rep.Status = StatusPartial
-		rep.Note = srcName + ": missing file path"
-	} else {
-		rep.Status = StatusSupported
-	}
+	applyRiskyStepQuarantine(
+		&base,
+		&rep,
+		ancestorEnabled,
+		strings.TrimSpace(base.FilePath) != "",
+		srcName+": missing file path; imported disabled",
+		"imported disabled pending security review — verify file path before enabling",
+		actCtx,
+	)
 	return &base, rep
 }
 
@@ -2448,7 +2565,7 @@ func mapBotControlSubAction(base config.BotSubActionDef, rep SubActionReport, sr
 	return &base, rep
 }
 
-func mapDiscordWebhookSubAction(base config.BotSubActionDef, rep SubActionReport, srcName string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+func mapDiscordWebhookSubAction(base config.BotSubActionDef, rep SubActionReport, ancestorEnabled bool, srcName string, raw map[string]any, actCtx *actionMapCtx) (*config.BotSubActionDef, SubActionReport) {
 	webhookURL := NormalizeTemplate(rawString(raw, "webhookUrl", "url", "webhook"))
 	content := NormalizeTemplate(rawString(raw, "content", "message", "text"))
 	payload := map[string]any{
@@ -2465,12 +2582,15 @@ func mapDiscordWebhookSubAction(base config.BotSubActionDef, rep SubActionReport
 	base.Headers = map[string]string{"Content-Type": "application/json"}
 	base.Body = string(bodyBytes)
 	rep.TargetKind = "http_request"
-	if strings.TrimSpace(webhookURL) == "" {
-		rep.Status = StatusPartial
-		rep.Note = srcName + ": Discord webhook URL is empty"
-	} else {
-		rep.Status = StatusSupported
-	}
+	applyRiskyStepQuarantine(
+		&base,
+		&rep,
+		ancestorEnabled,
+		strings.TrimSpace(webhookURL) != "",
+		srcName+": Discord webhook URL is empty; imported disabled",
+		"imported disabled pending security review — verify webhook URL before enabling",
+		actCtx,
+	)
 	return &base, rep
 }
 
@@ -3202,51 +3322,168 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 		}
 	}
 
+	hasSelectedScripts := false
+	for _, idx := range selectedIndices {
+		if len(res.Actions[idx].CSharpScripts) > 0 {
+			hasSelectedScripts = true
+			break
+		}
+	}
+	var (
+		usedScriptIDs             map[string]bool
+		fpByID                    map[string]string
+		remappedByFamily          map[csharpFamilyKey]string
+		precomputedScripts        map[int][]config.BotCSharpScriptDef
+		perActionScriptMap        map[int]map[string]string
+		packageScriptMap          map[string]string
+		ambiguousPackageScriptIDs map[string]bool
+	)
+
+	if hasSelectedScripts {
+		packageScriptMap = make(map[string]string)
+		ambiguousPackageScriptIDs = make(map[string]bool)
+		type scriptLoc struct {
+			actionIdx int
+			scriptIdx int
+		}
+		scriptFPs := make(map[scriptLoc]string)
+
+		// Detect source-level C# ID ambiguity across the ENTIRE package (regardless of partial selection)
+		// so deselecting one conflicting action cannot silently make the other appear unambiguous.
+		pkgFPByID := make(map[string]string)
+		for i := range res.Actions {
+			for ambigID := range res.Actions[i].AmbiguousCSharpIDs {
+				ambiguousPackageScriptIDs[ambigID] = true
+			}
+			for si, cs := range res.Actions[i].CSharpScripts {
+				if strings.TrimSpace(cs.Code) == "" || strings.TrimSpace(cs.ID) == "" {
+					continue
+				}
+				fp := csharpScriptFingerprint(cs.Code, cs.References)
+				scriptFPs[scriptLoc{actionIdx: i, scriptIdx: si}] = fp
+				if cs.GeneratedID && strings.TrimSpace(cs.SourceID) == "" {
+					continue
+				}
+				origID := strings.TrimSpace(cs.SourceID)
+				if origID == "" {
+					origID = strings.TrimSpace(cs.ID)
+				}
+				if prevFP, seen := pkgFPByID[origID]; seen && prevFP != fp {
+					ambiguousPackageScriptIDs[origID] = true
+				} else if !seen {
+					pkgFPByID[origID] = fp
+				}
+			}
+		}
+
+		usedScriptIDs = make(map[string]bool, len(cfg.CSharpScripts))
+		fpByID = make(map[string]string, len(cfg.CSharpScripts))
+		remappedByFamily = make(map[csharpFamilyKey]string)
+		scriptNextSuffix := make(map[string]int)
+		precomputedScripts = make(map[int][]config.BotCSharpScriptDef, len(selectedIndices))
+		perActionScriptMap = make(map[int]map[string]string, len(selectedIndices))
+		for _, cs := range cfg.CSharpScripts {
+			usedScriptIDs[cs.ID] = true
+			fp := csharpScriptFingerprint(cs.Code, cs.References)
+			indexExistingCSharpScript(cs.ID, fp, fpByID, remappedByFamily)
+		}
+		// Reserve IDs referenced by existing actions so importing a new script with a removed ID
+		// cannot silently reactivate a dangling C# plugin step.
+		for _, act := range cfg.Actions {
+			collectReferencedCSharpIDs(act.SubActions, usedScriptIDs)
+		}
+
+		for _, idx := range selectedIndices {
+			item := res.Actions[idx]
+			newActID := remappedActionIDs[item.Action.ID]
+			for si, cs := range item.CSharpScripts {
+				if strings.TrimSpace(cs.Code) == "" || strings.TrimSpace(cs.ID) == "" {
+					continue
+				}
+				origID := strings.TrimSpace(cs.SourceID)
+				if origID == "" {
+					origID = strings.TrimSpace(cs.ID)
+				}
+				isGenerated := cs.GeneratedID || (cs.SourceID != "" && cs.SourceID != cs.ID)
+				scriptActID := cs.ActionID
+				if remapped, ok := remappedActionIDs[scriptActID]; ok {
+					scriptActID = remapped
+				} else if scriptActID == "" {
+					scriptActID = newActID
+				}
+				if perActionScriptMap[idx] == nil {
+					perActionScriptMap[idx] = make(map[string]string)
+				}
+				fp := scriptFPs[scriptLoc{actionIdx: idx, scriptIdx: si}]
+				var (
+					finalID string
+					reused  bool
+				)
+				if fpByID[origID] == fp {
+					finalID, reused = origID, true
+				} else if id, ok := remappedByFamily[csharpFamilyKey{origID: origID, fp: fp}]; ok {
+					finalID, reused = id, true
+				}
+				if !reused {
+					finalID = uniqueBotIDWithCursor("sb-cs", origID, usedScriptIDs, scriptNextSuffix)
+					def := config.BotCSharpScriptDef{
+						ID:         finalID,
+						Name:       cs.SubActionName,
+						ActionID:   scriptActID,
+						ActionName: item.Action.Name,
+						Code:       cs.Code,
+						References: slices.Clone(cs.References),
+					}
+					precomputedScripts[idx] = append(precomputedScripts[idx], def)
+					fpByID[finalID] = fp
+					key := csharpFamilyKey{origID: origID, fp: fp}
+					if _, set := remappedByFamily[key]; !set {
+						remappedByFamily[key] = finalID
+					}
+				}
+				perActionScriptMap[idx][cs.ID] = finalID
+				if !isGenerated {
+					if prev, exists := packageScriptMap[origID]; exists && prev != finalID {
+						ambiguousPackageScriptIDs[origID] = true
+						delete(packageScriptMap, origID)
+					} else if !ambiguousPackageScriptIDs[origID] {
+						packageScriptMap[origID] = finalID
+					}
+				}
+			}
+		}
+	}
+
 	for _, idx := range selectedIndices {
 		item := res.Actions[idx]
 		newActID := remappedActionIDs[item.Action.ID]
 
+		quarantinedDisabled := 0
+		rctx := subActionRemapCtx{
+			actionIDs:           remappedActionIDs,
+			cmdIDs:              remappedCmdIDs,
+			timerIDs:            remappedTimerIDs,
+			localScriptIDs:      perActionScriptMap[idx],
+			packageScriptIDs:    packageScriptMap,
+			ambiguousMethodIDs:  ambiguousPackageScriptIDs,
+			quarantinedSubIDs:   item.QuarantinedSubIDs,
+			enableRiskySteps:    sel.EnableImportedNetworkAndFileIO,
+			quarantinedDisabled: &quarantinedDisabled,
+		}
 		clonedAct := item.Action
 		clonedAct.ID = newActID
-		clonedAct.SubActions = remapSubActions(item.Action.SubActions, newActID, remappedActionIDs, remappedCmdIDs, remappedTimerIDs)
+		clonedAct.SubActions = remapSubActions(item.Action.SubActions, newActID, rctx)
 		cfg.Actions = append(cfg.Actions, clonedAct)
 		summary.ActionsAdded++
 		summary.ImportedActionIDs = append(summary.ImportedActionIDs, newActID)
+		summary.QuarantinedSteps += quarantinedDisabled
 		boundCS := countBoundCSharpSubActions(clonedAct.SubActions)
 		if skipped := len(item.CSharpScripts) - boundCS; skipped > 0 {
 			summary.CSharpSkipped += skipped
 		}
-		for _, cs := range item.CSharpScripts {
-			if strings.TrimSpace(cs.Code) == "" || strings.TrimSpace(cs.ID) == "" {
-				continue
-			}
-			scriptActID := cs.ActionID
-			if remapped, ok := remappedActionIDs[scriptActID]; ok {
-				scriptActID = remapped
-			} else if scriptActID == "" {
-				scriptActID = newActID
-			}
-			def := config.BotCSharpScriptDef{
-				ID:         cs.ID,
-				Name:       cs.SubActionName,
-				ActionID:   scriptActID,
-				ActionName: clonedAct.Name,
-				Code:       cs.Code,
-				References: slices.Clone(cs.References),
-			}
-			idxExisting := -1
-			for si := range cfg.CSharpScripts {
-				if cfg.CSharpScripts[si].ID == def.ID {
-					idxExisting = si
-					break
-				}
-			}
-			if idxExisting >= 0 {
-				cfg.CSharpScripts[idxExisting] = def
-			} else {
-				cfg.CSharpScripts = append(cfg.CSharpScripts, def)
-				summary.ScriptsAdded++
-			}
+		if addedScripts := precomputedScripts[idx]; len(addedScripts) > 0 {
+			cfg.CSharpScripts = append(cfg.CSharpScripts, addedScripts...)
+			summary.ScriptsAdded += len(addedScripts)
 		}
 
 		for _, c := range precomputedCmds[idx] {
@@ -3287,10 +3524,23 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 	return summary
 }
 
+func collectReferencedCSharpIDs(subs []config.BotSubActionDef, used map[string]bool) {
+	for _, sa := range subs {
+		if sa.Kind == "plugin_action" && (sa.PluginActionID == "run_csharp_script" || sa.PluginActionID == "run_csharp_method") {
+			if id := strings.TrimSpace(sa.Params["script_id"]); id != "" {
+				used[id] = true
+			}
+		}
+		collectReferencedCSharpIDs(sa.ThenSubActions, used)
+		collectReferencedCSharpIDs(sa.ElseSubActions, used)
+		collectReferencedCSharpIDs(sa.SubActions, used)
+	}
+}
+
 func countBoundCSharpSubActions(subs []config.BotSubActionDef) int {
 	n := 0
 	for _, sa := range subs {
-		if sa.Kind == "plugin_action" && (sa.PluginActionID == "run_csharp_script" || sa.PluginActionID == "run_csharp_method") {
+		if sa.Kind == "plugin_action" && (sa.PluginActionID == "run_csharp_script" || sa.PluginActionID == "run_csharp_method") && strings.TrimSpace(sa.Params["script_id"]) != "" {
 			n++
 		}
 		n += countBoundCSharpSubActions(sa.ThenSubActions)
@@ -3300,7 +3550,77 @@ func countBoundCSharpSubActions(subs []config.BotSubActionDef) int {
 	return n
 }
 
-func remapSubActions(src []config.BotSubActionDef, actID string, idMap, cmdMap, timerMap map[string]string) []config.BotSubActionDef {
+type csharpFamilyKey struct {
+	origID string
+	fp     string
+}
+
+type subActionRemapCtx struct {
+	actionIDs           map[string]string
+	cmdIDs              map[string]string
+	timerIDs            map[string]string
+	localScriptIDs      map[string]string
+	packageScriptIDs    map[string]string
+	ambiguousMethodIDs  map[string]bool
+	quarantinedSubIDs   map[string]bool
+	enableRiskySteps    bool
+	quarantinedDisabled *int
+}
+
+func canonicalizeCSharpRefs(refs []string) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(refs))
+	for _, r := range refs {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func csharpScriptFingerprint(code string, refs []string) string {
+	h := sha256.New()
+	writeLP := func(s string) {
+		_, _ = fmt.Fprintf(h, "%d:", len(s))
+		_, _ = h.Write([]byte(s))
+	}
+	writeLP(code)
+	canon := canonicalizeCSharpRefs(refs)
+	_, _ = fmt.Fprintf(h, "|%d:", len(canon))
+	for _, r := range canon {
+		writeLP(r)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func indexExistingCSharpScript(id, fp string, fpByID map[string]string, remappedByFamily map[csharpFamilyKey]string) {
+	fpByID[id] = fp
+	base, ok := strings.CutPrefix(id, "sb-cs-")
+	if !ok || base == "" {
+		return
+	}
+	exactKey := csharpFamilyKey{origID: base, fp: fp}
+	if _, set := remappedByFamily[exactKey]; !set {
+		remappedByFamily[exactKey] = id
+	}
+	if lastDash := strings.LastIndexByte(base, '-'); lastDash > 0 {
+		suffix := base[lastDash+1:]
+		if n, err := strconv.Atoi(suffix); err == nil && n >= 2 && strconv.Itoa(n) == suffix {
+			numKey := csharpFamilyKey{origID: base[:lastDash], fp: fp}
+			if _, set := remappedByFamily[numKey]; !set {
+				remappedByFamily[numKey] = id
+			}
+		}
+	}
+}
+
+func remapSubActions(src []config.BotSubActionDef, actID string, rctx subActionRemapCtx) []config.BotSubActionDef {
 	if len(src) == 0 {
 		return nil
 	}
@@ -3308,42 +3628,80 @@ func remapSubActions(src []config.BotSubActionDef, actID string, idMap, cmdMap, 
 	for i, sa := range src {
 		c := sa
 		c.ID = fmt.Sprintf("%s-sa-%d", actID, i+1)
+		if sa.Kind == "http_request" || sa.Kind == "file_io" {
+			eligible := rctx.quarantinedSubIDs[sa.ID]
+			c.Enabled = rctx.enableRiskySteps && eligible
+			if eligible && !c.Enabled && rctx.quarantinedDisabled != nil {
+				*rctx.quarantinedDisabled++
+			}
+		}
 		if sa.Headers != nil {
 			c.Headers = maps.Clone(sa.Headers)
 		}
 		if sa.Params != nil {
 			c.Params = maps.Clone(sa.Params)
 		}
+		if sa.Kind == "plugin_action" && (sa.PluginActionID == "run_csharp_script" || sa.PluginActionID == "run_csharp_method") {
+			rawID := ""
+			if c.Params != nil {
+				rawID = strings.TrimSpace(c.Params["script_id"])
+			}
+			var (
+				remapped string
+				ok       bool
+			)
+			if rawID != "" {
+				if sa.PluginActionID == "run_csharp_script" {
+					remapped, ok = rctx.localScriptIDs[rawID]
+				} else if !rctx.ambiguousMethodIDs[rawID] {
+					remapped, ok = rctx.packageScriptIDs[rawID]
+				}
+			}
+			if ok {
+				c.Params["script_id"] = remapped
+			} else {
+				// Fail closed on any missing, unresolved, or ambiguous reference so it cannot bind to an unrelated script.
+				if c.Params == nil {
+					c.Params = make(map[string]string)
+				}
+				c.Params["script_id"] = ""
+				c.Enabled = false
+			}
+		}
 		if sa.TargetActionID != "" {
-			if remapped, ok := idMap[sa.TargetActionID]; ok {
+			if remapped, ok := rctx.actionIDs[sa.TargetActionID]; ok {
 				c.TargetActionID = remapped
 			}
 		}
 		if sa.Kind == "bot_control" && sa.Target != "" {
 			switch sa.Operation {
 			case "set_timer_enabled":
-				if remapped, ok := timerMap[sa.Target]; ok {
+				if remapped, ok := rctx.timerIDs[sa.Target]; ok {
 					c.Target = remapped
 				}
 			case "set_command_enabled":
-				if remapped, ok := cmdMap[sa.Target]; ok {
+				if remapped, ok := rctx.cmdIDs[sa.Target]; ok {
 					c.Target = remapped
 				}
 			case "set_action_enabled":
-				if remapped, ok := idMap[sa.Target]; ok {
+				if remapped, ok := rctx.actionIDs[sa.Target]; ok {
 					c.Target = remapped
 				}
 			}
 		}
-		c.ThenSubActions = remapSubActions(sa.ThenSubActions, c.ID+"-then", idMap, cmdMap, timerMap)
-		c.ElseSubActions = remapSubActions(sa.ElseSubActions, c.ID+"-else", idMap, cmdMap, timerMap)
-		c.SubActions = remapSubActions(sa.SubActions, c.ID+"-sub", idMap, cmdMap, timerMap)
+		c.ThenSubActions = remapSubActions(sa.ThenSubActions, c.ID+"-then", rctx)
+		c.ElseSubActions = remapSubActions(sa.ElseSubActions, c.ID+"-else", rctx)
+		c.SubActions = remapSubActions(sa.SubActions, c.ID+"-sub", rctx)
 		out[i] = c
 	}
 	return out
 }
 
 func uniqueBotID(prefix, preferred string, used map[string]bool) string {
+	return uniqueBotIDWithCursor(prefix, preferred, used, nil)
+}
+
+func uniqueBotIDWithCursor(prefix, preferred string, used map[string]bool, nextSuffix map[string]int) string {
 	base := strings.TrimSpace(preferred)
 	if base == "" {
 		base = prefix
@@ -3357,10 +3715,17 @@ func uniqueBotID(prefix, preferred string, used map[string]bool) string {
 		used[candidate] = true
 		return candidate
 	}
-	for n := 2; ; n++ {
+	start := 2
+	if nextSuffix != nil && nextSuffix[candidate] > start {
+		start = nextSuffix[candidate]
+	}
+	for n := start; ; n++ {
 		numbered := fmt.Sprintf("%s-%d", candidate, n)
 		if !used[numbered] {
 			used[numbered] = true
+			if nextSuffix != nil {
+				nextSuffix[candidate] = n + 1
+			}
 			return numbered
 		}
 	}

@@ -22,6 +22,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
@@ -181,9 +182,21 @@ type BotTabView struct {
 	sbServerEnabledChk    *widget.Check
 	sbDedicatedChk        *widget.Check
 	sbDebugLoggingChk     *widget.Check
+	sbListenCtrl          *ListenHostControl
 	sbServerHostEntry     *ScrollPassEntry
+	sbServerHostSelect    *widget.Select
+	sbServerHostMap       map[string]string
+	sbCustomHostRow       fyne.CanvasObject
+	sbRevealLANIPs        bool
+	sbRevealNetBtn        *widget.Button
+	sbLANIfaces           []ws.NetworkInterface
+	sbIfaceEnumerator     func() []ws.NetworkInterface
+	sbSharedRawURL        string
+	sbDedicatedRawURL     string
 	sbServerPortEntry     *ScrollPassEntry
 	sbServerPasswordEntry *widget.Entry
+	sbGeneratePasswordBtn *widget.Button
+	sbCopyPasswordBtn     *widget.Button
 	sbServerURLEntry      *ScrollPassEntry
 	sbDedicatedURLEntry   *ScrollPassEntry
 
