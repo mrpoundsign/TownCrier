@@ -23,6 +23,10 @@ const (
 	MaxConfigBytes int64 = 16 << 20
 	// MaxDBBytes caps decompressed SQLite event database entries inside a .zip archive.
 	MaxDBBytes int64 = 512 << 20
+	// MaxArchiveEntries caps the total number of entries allowed inside a backup .zip archive.
+	MaxArchiveEntries = 128
+	// MaxTotalArchiveBytes caps aggregate decompressed bytes read across all entries in a backup .zip archive.
+	MaxTotalArchiveBytes int64 = MaxDBBytes + 2*MaxConfigBytes
 )
 
 // Archive holds the parsed contents of a TownCrier .zip (or legacy .json) backup file.
@@ -56,25 +60,37 @@ type Manifest struct {
 	Warnings            []string  `json:"warnings,omitempty"`
 }
 
-func readBoundedZipEntry(zf *zip.File, maxBytes int64) ([]byte, error) {
+func readBoundedZipEntryWithTotal(zf *zip.File, entryCap, totalRemaining, maxTotalBytes int64) ([]byte, error) {
+	if totalRemaining < 0 {
+		return nil, fmt.Errorf("backup zip exceeds maximum total extracted size (%d bytes)", maxTotalBytes)
+	}
+	limit := min(entryCap, totalRemaining)
+
 	rc, err := zf.Open()
 	if err != nil {
 		return nil, fmt.Errorf("read zip entry %q: %w", zf.Name, err)
 	}
 	defer func() { _ = rc.Close() }()
 
-	entryBytes, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	entryBytes, err := io.ReadAll(io.LimitReader(rc, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("read zip entry %q: %w", zf.Name, err)
 	}
-	if int64(len(entryBytes)) > maxBytes {
-		return nil, fmt.Errorf("zip entry %q exceeds maximum allowed size (%d bytes)", zf.Name, maxBytes)
+	if int64(len(entryBytes)) > limit {
+		if int64(len(entryBytes)) > entryCap {
+			return nil, fmt.Errorf("zip entry %q exceeds maximum allowed size (%d bytes)", zf.Name, entryCap)
+		}
+		return nil, fmt.Errorf("backup zip exceeds maximum total extracted size (%d bytes)", maxTotalBytes)
 	}
 	return entryBytes, nil
 }
 
 // ParseArchiveBytes parses either a .zip backup archive or a standalone .json backup file.
 func ParseArchiveBytes(data []byte) (*Archive, error) {
+	return parseArchiveBytes(data, MaxConfigBytes, MaxDBBytes, MaxTotalArchiveBytes, MaxArchiveEntries)
+}
+
+func parseArchiveBytes(data []byte, maxConfigBytes, maxDBBytes, maxTotalBytes int64, maxEntries int) (*Archive, error) {
 	if len(data) == 0 {
 		return nil, errors.New("backup file is empty")
 	}
@@ -85,34 +101,58 @@ func ParseArchiveBytes(data []byte) (*Archive, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid backup zip archive: %w", err)
 		}
+		if len(zr.File) > maxEntries {
+			return nil, fmt.Errorf("backup zip contains %d entries, exceeding maximum (%d)", len(zr.File), maxEntries)
+		}
 
 		arch := &Archive{}
+		var (
+			seenConfig   bool
+			seenDB       bool
+			seenManifest bool
+			totalRead    int64
+		)
 		for _, zf := range zr.File {
 			base := strings.ToLower(filepath.Base(zf.Name))
 			switch base {
 			case "config-backup.json", "config.json":
-				entryBytes, readErr := readBoundedZipEntry(zf, MaxConfigBytes)
+				if seenConfig {
+					return nil, fmt.Errorf("backup zip contains duplicate configuration entry %q", zf.Name)
+				}
+				seenConfig = true
+				entryBytes, readErr := readBoundedZipEntryWithTotal(zf, maxConfigBytes, maxTotalBytes-totalRead, maxTotalBytes)
 				if readErr != nil {
 					return nil, readErr
 				}
+				totalRead += int64(len(entryBytes))
 				bundle, parseErr := config.ParseBackup(entryBytes)
 				if parseErr != nil {
 					return nil, fmt.Errorf("parse %s in backup zip: %w", zf.Name, parseErr)
 				}
 				arch.Bundle = bundle
 			case "events.db":
-				entryBytes, readErr := readBoundedZipEntry(zf, MaxDBBytes)
+				if seenDB {
+					return nil, fmt.Errorf("backup zip contains duplicate database entry %q", zf.Name)
+				}
+				seenDB = true
+				entryBytes, readErr := readBoundedZipEntryWithTotal(zf, maxDBBytes, maxTotalBytes-totalRead, maxTotalBytes)
 				if readErr != nil {
 					return nil, readErr
 				}
+				totalRead += int64(len(entryBytes))
 				if len(entryBytes) > 0 {
 					arch.DatabaseBytes = entryBytes
 				}
 			case "support-manifest.json", "manifest.json":
-				entryBytes, readErr := readBoundedZipEntry(zf, MaxConfigBytes)
+				if seenManifest {
+					return nil, fmt.Errorf("backup zip contains duplicate manifest entry %q", zf.Name)
+				}
+				seenManifest = true
+				entryBytes, readErr := readBoundedZipEntryWithTotal(zf, maxConfigBytes, maxTotalBytes-totalRead, maxTotalBytes)
 				if readErr != nil {
 					return nil, readErr
 				}
+				totalRead += int64(len(entryBytes))
 				var m Manifest
 				if json.Unmarshal(entryBytes, &m) == nil {
 					arch.Manifest = &m
@@ -133,6 +173,9 @@ func ParseArchiveBytes(data []byte) (*Archive, error) {
 	}
 
 	// Fallback: parse as standalone JSON backup bundle or raw config.json
+	if int64(len(data)) > maxConfigBytes {
+		return nil, fmt.Errorf("backup json exceeds maximum allowed size (%d bytes)", maxConfigBytes)
+	}
 	bundle, err := config.ParseBackup(data)
 	if err != nil {
 		return nil, err
@@ -252,10 +295,9 @@ func WriteSupportZip(w io.Writer, cfg *config.Config, elog *eventlog.Manager, ap
 				return nil, fmt.Errorf("create events.db zip entry: %w", err)
 			}
 			if snapErr := elog.WriteSnapshot(fw); snapErr != nil {
-				warnings = append(warnings, fmt.Sprintf("Could not snapshot events.db: %v", snapErr))
-			} else {
-				included = append(included, "events.db")
+				return nil, fmt.Errorf("snapshot events.db: %w", snapErr)
 			}
+			included = append(included, "events.db")
 		}
 	}
 

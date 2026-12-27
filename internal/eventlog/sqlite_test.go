@@ -3,7 +3,9 @@ package eventlog
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1912,5 +1914,329 @@ func TestManagerUpdateContentUpdatesFTSAndSubscribers(t *testing.T) {
 
 	if len(updates) != 2 || updates[1].Kind != LiveUpdateUpdate || updates[1].EventID != "stt-update-1" || updates[1].Content.RawText != "combined sentence omega" {
 		t.Fatalf("unexpected live updates: %+v", updates)
+	}
+}
+
+func TestSQLiteRestoreBackupFailurePreservesLiveDB(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "events.db")
+
+	backend, err := NewSQLiteBackend(dbFile)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	if err := backend.Append(ctx, &Entry{
+		ID:       "live-1",
+		Platform: "twitch",
+		Channel:  "streamer",
+		Kind:     "message",
+		UserID:   "u1",
+		UserName: "alice",
+		RawText:  "keep me safe",
+		Outcome:  OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append initial: %v", err)
+	}
+
+	// 1. Non-SQLite garbage file must fail and leave live DB intact & open.
+	garbagePath := filepath.Join(dir, "garbage.db")
+	if err := os.WriteFile(garbagePath, []byte("not a valid sqlite database payload"), 0o600); err != nil {
+		t.Fatalf("write garbage: %v", err)
+	}
+	if err := backend.RestoreBackup(garbagePath); err == nil {
+		t.Fatal("expected RestoreBackup to fail for non-SQLite garbage")
+	}
+
+	// 2. Corrupt SQLite header/pages must fail and leave live DB intact & open.
+	corruptPath := filepath.Join(dir, "corrupt.db")
+	corruptBytes, err := os.ReadFile(dbFile)
+	if err != nil {
+		t.Fatalf("read dbFile: %v", err)
+	}
+	for i := 100; i < len(corruptBytes) && i < 8192; i++ {
+		corruptBytes[i] ^= 0xFF
+	}
+	if err := os.WriteFile(corruptPath, corruptBytes, 0o600); err != nil {
+		t.Fatalf("write corrupt: %v", err)
+	}
+	if err := backend.RestoreBackup(corruptPath); err == nil {
+		t.Fatal("expected RestoreBackup to fail for corrupt SQLite file")
+	}
+
+	// 3. RestoreFromBytes with invalid bytes must fail and leave live DB intact & open.
+	if err := backend.RestoreFromBytes([]byte("corrupt import bytes")); err == nil {
+		t.Fatal("expected RestoreFromBytes to fail for corrupt bytes")
+	}
+
+	// Live DB must still be open, contain original data, and accept new writes.
+	if err := backend.Append(ctx, &Entry{
+		ID:       "live-2",
+		Platform: "twitch",
+		Channel:  "streamer",
+		Kind:     "message",
+		UserID:   "u2",
+		UserName: "bob",
+		RawText:  "still writable",
+		Outcome:  OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append after failed restores: %v", err)
+	}
+
+	res, err := backend.Query(ctx, QueryFilter{})
+	if err != nil {
+		t.Fatalf("Query after failed restores: %v", err)
+	}
+	if res.TotalCount != 2 {
+		t.Fatalf("expected 2 intact rows after failed restores, got %d", res.TotalCount)
+	}
+
+	// Verify no stray restore staging or rollback files remain.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if strings.Contains(name, ".restore-stage-") || strings.Contains(name, ".restore-rollback-") {
+			t.Errorf("unexpected leftover restore temp file: %s", name)
+		}
+	}
+}
+
+func TestSQLiteRestoreBackupNoStrayStagingBackups(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "events.db")
+	olderBackup := filepath.Join(dir, "old-v2.db")
+
+	// Create a valid older-schema (v2) backup DB.
+	rawDB, err := sql.Open("sqlite", olderBackup)
+	if err != nil {
+		t.Fatalf("open old backup: %v", err)
+	}
+	if _, err := rawDB.Exec(sqliteBaseTablesSchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create base schema: %v", err)
+	}
+	if _, err := rawDB.Exec(`PRAGMA user_version = 2;`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("set user_version=2: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO event_logs (id, session_id, created_at, updated_at, platform, channel, kind, user_id, user_name, display_name, raw_text, outcome) VALUES ('old-1', 0, 1000, 1000, 'twitch', 'ch', 'message', 'u1', 'alice', 'Alice', 'hello from v2', 'spoken');`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert old row: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close old backup: %v", err)
+	}
+
+	backend, err := NewSQLiteBackend(dbFile)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	if err := backend.RestoreBackup(olderBackup); err != nil {
+		t.Fatalf("RestoreBackup older schema: %v", err)
+	}
+	res, err := backend.Query(ctx, QueryFilter{})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if res.TotalCount != 1 || res.Entries[0].ID != "old-1" {
+		t.Fatalf("unexpected rows after restoring v2 backup: %+v", res.Entries)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if strings.Contains(name, ".restore-stage-") || strings.Contains(name, ".restore-rollback-") {
+			t.Errorf("unexpected leftover restore file: %s", name)
+		}
+	}
+}
+
+func TestSQLiteRestoreBackupRollbackRestoresOriginalAfterSwapFailure(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "events.db")
+	otherBackup := filepath.Join(dir, "other.db")
+
+	// Build a valid alternate backup DB with a different row.
+	otherBackend, err := NewSQLiteBackend(otherBackup)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend(other): %v", err)
+	}
+	if err := otherBackend.Append(ctx, &Entry{
+		ID:       "other-1",
+		Platform: "twitch",
+		Channel:  "ch",
+		Kind:     "message",
+		UserID:   "u9",
+		UserName: "other",
+		RawText:  "should be rolled back",
+		Outcome:  OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append(other): %v", err)
+	}
+	if err := otherBackend.Close(); err != nil {
+		t.Fatalf("Close(other): %v", err)
+	}
+
+	backend, err := NewSQLiteBackend(dbFile)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	if err := backend.Append(ctx, &Entry{
+		ID:       "orig-1",
+		Platform: "twitch",
+		Channel:  "ch",
+		Kind:     "message",
+		UserID:   "u1",
+		UserName: "alice",
+		RawText:  "original row",
+		Outcome:  OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append(orig): %v", err)
+	}
+	origVer := backend.loadedSchemaVersion
+
+	backend.restoreAfterSwapHook = func() error {
+		return errors.New("simulated post-swap failure")
+	}
+	if err := backend.RestoreBackup(otherBackup); err == nil || !strings.Contains(err.Error(), "simulated post-swap failure") {
+		t.Fatalf("expected simulated post-swap failure, got %v", err)
+	}
+	backend.restoreAfterSwapHook = nil
+
+	if backend.loadedSchemaVersion != origVer {
+		t.Errorf("expected schema version %d restored, got %d", origVer, backend.loadedSchemaVersion)
+	}
+	if err := backend.Append(ctx, &Entry{
+		ID:       "orig-2",
+		Platform: "twitch",
+		Channel:  "ch",
+		Kind:     "message",
+		UserID:   "u2",
+		UserName: "bob",
+		RawText:  "post-rollback write",
+		Outcome:  OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append after rollback: %v", err)
+	}
+	res, err := backend.Query(ctx, QueryFilter{})
+	if err != nil {
+		t.Fatalf("Query after rollback: %v", err)
+	}
+	if res.TotalCount != 2 {
+		t.Fatalf("expected 2 original+new rows after rollback, got %d (%+v)", res.TotalCount, res.Entries)
+	}
+	for _, entry := range res.Entries {
+		if entry.ID == "other-1" {
+			t.Fatalf("unexpected row from rolled-back backup: %+v", entry)
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if strings.Contains(name, ".restore-stage-") || strings.Contains(name, ".restore-rollback-") {
+			t.Errorf("unexpected leftover restore file after rollback: %s", name)
+		}
+	}
+}
+
+func TestSQLiteRestoreBackupFailsWhenLiveWALBusy(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "events.db")
+	otherBackup := filepath.Join(dir, "other.db")
+
+	otherBackend, err := NewSQLiteBackend(otherBackup)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend(other): %v", err)
+	}
+	if err := otherBackend.Close(); err != nil {
+		t.Fatalf("Close(other): %v", err)
+	}
+
+	backend, err := NewSQLiteBackend(dbFile)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	if err := backend.Append(ctx, &Entry{
+		ID:       "before-reader",
+		Platform: "twitch",
+		Channel:  "ch",
+		Kind:     "message",
+		UserID:   "u1",
+		UserName: "alice",
+		RawText:  "initial",
+		Outcome:  OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append before reader: %v", err)
+	}
+
+	// Open an independent read transaction pinning the WAL snapshot.
+	readerDB, err := sql.Open("sqlite", dbFile+"?_pragma=busy_timeout(100)")
+	if err != nil {
+		t.Fatalf("open readerDB: %v", err)
+	}
+	tx, err := readerDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		_ = readerDB.Close()
+		t.Fatalf("BeginTx: %v", err)
+	}
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM event_logs;`).Scan(&count); err != nil {
+		_ = tx.Rollback()
+		_ = readerDB.Close()
+		t.Fatalf("reader SELECT: %v", err)
+	}
+
+	// Commit a newer write while the reader transaction pins the old WAL state.
+	if err := backend.Append(ctx, &Entry{
+		ID:       "committed-in-wal",
+		Platform: "twitch",
+		Channel:  "ch",
+		Kind:     "message",
+		UserID:   "u2",
+		UserName: "bob",
+		RawText:  "must not be lost",
+		Outcome:  OutcomeSpoken,
+	}); err != nil {
+		_ = tx.Rollback()
+		_ = readerDB.Close()
+		t.Fatalf("Append while reader active: %v", err)
+	}
+
+	restoreErr := backend.RestoreBackup(otherBackup)
+	_ = tx.Rollback()
+	_ = readerDB.Close()
+
+	if restoreErr == nil || !strings.Contains(restoreErr.Error(), "checkpoint live sqlite database") {
+		t.Fatalf("expected busy WAL checkpoint error from RestoreBackup, got %v", restoreErr)
+	}
+
+	// Both committed rows must remain completely intact and the live handle open.
+	res, err := backend.Query(ctx, QueryFilter{})
+	if err != nil {
+		t.Fatalf("Query after aborted restore: %v", err)
+	}
+	if res.TotalCount != 2 {
+		t.Fatalf("expected 2 intact rows after aborted restore, got %d", res.TotalCount)
 	}
 }
