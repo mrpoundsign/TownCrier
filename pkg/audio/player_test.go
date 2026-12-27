@@ -755,4 +755,269 @@ func TestPlayerUnexpectedStopCallbackAndPausedNoFalseStall(t *testing.T) {
 	}
 }
 
+func TestDevicePlayerFallbackNoSelfDeadlock(t *testing.T) {
+	sentinelPtr := unsafe.Pointer(&struct{ x byte }{})
+	cases := []struct {
+		name       string
+		useSwitch  bool
+		hooks      *playbackDeviceHooks
+		wantReason string
+	}{
+		{
+			name:      "switch_device_not_found",
+			useSwitch: true,
+			hooks: &playbackDeviceHooks{
+				matchDevice: func(string) (unsafe.Pointer, bool) { return nil, false },
+				initDevice:  func(unsafe.Pointer) (*malgo.Device, error) { return nil, nil },
+				startDevice: func(*malgo.Device) error { return nil },
+			},
+			wantReason: "Requested audio device not found; fell back to default device",
+		},
+		{
+			name:      "switch_init_error_fallback",
+			useSwitch: true,
+			hooks: &playbackDeviceHooks{
+				matchDevice: func(string) (unsafe.Pointer, bool) { return sentinelPtr, true },
+				initDevice: func(ptr unsafe.Pointer) (*malgo.Device, error) {
+					if ptr != nil {
+						return nil, errors.New("open failed")
+					}
+					return nil, nil
+				},
+				startDevice: func(*malgo.Device) error { return nil },
+			},
+			wantReason: "Failed to open requested audio device; fell back to default device",
+		},
+		{
+			name:      "switch_start_error_fallback",
+			useSwitch: true,
+			hooks: &playbackDeviceHooks{
+				matchDevice: func(string) (unsafe.Pointer, bool) { return sentinelPtr, true },
+				initDevice:  func(unsafe.Pointer) (*malgo.Device, error) { return nil, nil },
+				startDevice: func() func(*malgo.Device) error {
+					var calls int
+					return func(*malgo.Device) error {
+						calls++
+						if calls == 1 {
+							return errors.New("start failed")
+						}
+						return nil
+					}
+				}(),
+			},
+			wantReason: "Failed to start requested audio device; fell back to default device",
+		},
+		{
+			name:      "reinit_device_not_found",
+			useSwitch: false,
+			hooks: &playbackDeviceHooks{
+				matchDevice: func(string) (unsafe.Pointer, bool) { return nil, false },
+				initDevice:  func(unsafe.Pointer) (*malgo.Device, error) { return nil, nil },
+				startDevice: func(*malgo.Device) error { return nil },
+			},
+			wantReason: "Requested audio device not found; fell back to default device",
+		},
+		{
+			name:      "reinit_init_error_fallback",
+			useSwitch: false,
+			hooks: &playbackDeviceHooks{
+				matchDevice: func(string) (unsafe.Pointer, bool) { return sentinelPtr, true },
+				initDevice: func(ptr unsafe.Pointer) (*malgo.Device, error) {
+					if ptr != nil {
+						return nil, errors.New("open failed")
+					}
+					return nil, nil
+				},
+				startDevice: func(*malgo.Device) error { return nil },
+			},
+			wantReason: "Failed to open requested audio device; fell back to default device",
+		},
+		{
+			name:      "reinit_start_error_fallback",
+			useSwitch: false,
+			hooks: &playbackDeviceHooks{
+				matchDevice: func(string) (unsafe.Pointer, bool) { return sentinelPtr, true },
+				initDevice:  func(unsafe.Pointer) (*malgo.Device, error) { return nil, nil },
+				startDevice: func() func(*malgo.Device) error {
+					var calls int
+					return func(*malgo.Device) error {
+						calls++
+						if calls == 1 {
+							return errors.New("start failed")
+						}
+						return nil
+					}
+				}(),
+			},
+			wantReason: "Failed to start requested audio device; fell back to default device",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &DevicePlayer{
+				sampleRate:   24000,
+				targetDevHex: "missing-device",
+				devHooks:     tc.hooks,
+			}
+			p.SetVolume(0.75)
+
+			reasonCh := make(chan string, 1)
+			p.SetFallbackListener(func(reason string) {
+				_ = p.Volume()
+				_ = p.IsPlaying()
+				reasonCh <- reason
+			})
+
+			errCh := make(chan error, 1)
+			go func() {
+				if tc.useSwitch {
+					errCh <- p.SwitchDevice("missing-device")
+				} else {
+					errCh <- p.reinitPlaybackDevice()
+				}
+			}()
+
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("deadlocked during fallback notification")
+			}
+
+			select {
+			case got := <-reasonCh:
+				if got != tc.wantReason {
+					t.Fatalf("expected fallback reason %q, got %q", tc.wantReason, got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for fallback notification")
+			}
+		})
+	}
+}
+
+func TestDevicePlayerConcurrentSwitchAndReinitStopsEveryDeviceOnce(t *testing.T) {
+	initial := &malgo.Device{}
+	created := []*malgo.Device{initial}
+	var (
+		mu          sync.Mutex
+		stopCounts  = make(map[*malgo.Device]int)
+		stopStarted = make(chan struct{}, 1)
+		releaseStop = make(chan struct{})
+		firstStop   = true
+	)
+
+	p := &DevicePlayer{
+		sampleRate:   24000,
+		targetDevHex: "dev-a",
+		device:       initial,
+		devHooks: &playbackDeviceHooks{
+			matchDevice: func(string) (unsafe.Pointer, bool) { return nil, true },
+			initDevice: func(unsafe.Pointer) (*malgo.Device, error) {
+				d := &malgo.Device{}
+				mu.Lock()
+				created = append(created, d)
+				mu.Unlock()
+				return d, nil
+			},
+			startDevice: func(*malgo.Device) error { return nil },
+			stopDevice: func(dev *malgo.Device) {
+				mu.Lock()
+				stopCounts[dev]++
+				shouldBlock := firstStop
+				firstStop = false
+				mu.Unlock()
+				if shouldBlock {
+					stopStarted <- struct{}{}
+					<-releaseStop
+				}
+			},
+		},
+	}
+
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	go func() { errCh1 <- p.SwitchDevice("dev-b") }()
+
+	select {
+	case <-stopStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first device stop")
+	}
+
+	// Start concurrent reinit while SwitchDevice is mid-stop.
+	go func() { errCh2 <- p.reinitPlaybackDevice() }()
+	time.Sleep(25 * time.Millisecond)
+	close(releaseStop)
+
+	if err := <-errCh1; err != nil {
+		t.Fatalf("SwitchDevice failed: %v", err)
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("reinitPlaybackDevice failed: %v", err)
+	}
+
+	p.mu.Lock()
+	active := p.device
+	p.mu.Unlock()
+	if active == nil {
+		t.Fatal("expected active device after concurrent switch/reinit")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, dev := range created {
+		want := 1
+		if dev == active {
+			want = 0
+		}
+		if stopCounts[dev] != want {
+			t.Errorf("device %p stopped %d times, want %d (active=%p)", dev, stopCounts[dev], want, active)
+		}
+	}
+}
+
+func TestDevicePlayerStartErrorFallbackUninitsFailedDevice(t *testing.T) {
+	sentinelPtr := unsafe.Pointer(&struct{ x byte }{})
+	failedDev := &malgo.Device{}
+	fallbackDev := &malgo.Device{}
+	var stopped []*malgo.Device
+
+	p := &DevicePlayer{
+		sampleRate:   24000,
+		targetDevHex: "bad-start",
+		devHooks: &playbackDeviceHooks{
+			matchDevice: func(string) (unsafe.Pointer, bool) { return sentinelPtr, true },
+			initDevice: func(ptr unsafe.Pointer) (*malgo.Device, error) {
+				if ptr != nil {
+					return failedDev, nil
+				}
+				return fallbackDev, nil
+			},
+			startDevice: func(dev *malgo.Device) error {
+				if dev == failedDev {
+					return errors.New("start failed")
+				}
+				return nil
+			},
+			stopDevice: func(dev *malgo.Device) {
+				stopped = append(stopped, dev)
+			},
+		},
+	}
+
+	if err := p.SwitchDevice("bad-start"); err != nil {
+		t.Fatalf("SwitchDevice failed: %v", err)
+	}
+	if len(stopped) != 1 || stopped[0] != failedDev {
+		t.Fatalf("expected failed device %p to be stopped once, got %v", failedDev, stopped)
+	}
+	if p.device != fallbackDev {
+		t.Fatalf("expected fallback device %p active, got %p", fallbackDev, p.device)
+	}
+}
+
 

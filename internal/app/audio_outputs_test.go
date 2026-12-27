@@ -337,3 +337,104 @@ func TestSessionSpatialAudioSweepPausedCancelledAndQueueResumeResetsNamedOutputs
 	sess.Queue().Resume()
 	require.Equal(t, resetsBefore+1, named.resetPanics.Load())
 }
+
+func TestSessionSecondaryOutputPanicDuringOpen(t *testing.T) {
+	t.Parallel()
+	t.Run("play_sound_with_options", func(t *testing.T) {
+		t.Parallel()
+		cfg := config.DefaultConfig()
+		cfg.Audio.Outputs = []config.AudioOutputDef{
+			{ID: "hp", Name: "Headphones", DeviceID: "dev-hp-race", DeviceName: "Headphones", Volume: 0.9},
+		}
+		sess := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+		defer func() { _ = sess.Close() }()
+
+		primary := newFakeOutputPlayer()
+		sess.SetPlayer(primary)
+
+		opening := make(chan struct{})
+		release := make(chan struct{})
+		var opened *fakeOutputPlayer
+		sess.SetExtraPlayerFactory(func(string) (audio.Player, error) {
+			close(opening)
+			<-release
+			opened = newFakeOutputPlayer()
+			return opened, nil
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := sess.PlaySoundWithOptions(context.Background(), "hp", "gentle_chime", "", 1.0, false)
+			errCh <- err
+		}()
+
+		select {
+		case <-opening:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for secondary output open")
+		}
+		sess.Panic()
+		close(release)
+
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for PlaySoundWithOptions")
+		}
+
+		require.NotNil(t, opened)
+		require.GreaterOrEqual(t, opened.panicStopped.Load(), int32(1), "newly opened secondary output must be panicked immediately")
+		opened.mu.Lock()
+		plays := opened.playCalls
+		opened.mu.Unlock()
+		require.Equal(t, 0, plays, "panicked secondary output must not emit audio")
+
+		sess.ClearPanic()
+		require.GreaterOrEqual(t, opened.resetPanics.Load(), int32(1), "ClearPanic must reset newly opened secondary output")
+	})
+
+	t.Run("direct_resolve_output_player", func(t *testing.T) {
+		t.Parallel()
+		cfg := config.DefaultConfig()
+		cfg.Audio.Outputs = []config.AudioOutputDef{
+			{ID: "hp", Name: "Headphones", DeviceID: "dev-hp-race-2", DeviceName: "Headphones", Volume: 0.9},
+		}
+		sess := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+		defer func() { _ = sess.Close() }()
+
+		opening := make(chan struct{})
+		release := make(chan struct{})
+		var opened *fakeOutputPlayer
+		sess.SetExtraPlayerFactory(func(string) (audio.Player, error) {
+			close(opening)
+			<-release
+			opened = newFakeOutputPlayer()
+			return opened, nil
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := sess.ResolveOutputPlayer("hp")
+			errCh <- err
+		}()
+
+		select {
+		case <-opening:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for secondary output open")
+		}
+		sess.Panic()
+		close(release)
+
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ResolveOutputPlayer")
+		}
+
+		require.NotNil(t, opened)
+		require.GreaterOrEqual(t, opened.panicStopped.Load(), int32(1), "ResolveOutputPlayer must panic player registered while panicked")
+	})
+}

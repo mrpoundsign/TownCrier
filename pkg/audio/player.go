@@ -69,6 +69,7 @@ type DevicePlayer struct {
 	targetDevHex string
 	strictDevice bool
 
+	deviceMu           sync.Mutex // Serializes device open/switch/reinit/close; lock order: deviceMu -> mu.
 	mu                 sync.Mutex
 	buffer             []float32
 	cursor             int
@@ -94,6 +95,14 @@ type DevicePlayer struct {
 	stallTimeoutDur  time.Duration
 	nowFn            func() time.Time
 	reinitFn         func() error
+	devHooks         *playbackDeviceHooks
+}
+
+type playbackDeviceHooks struct {
+	matchDevice func(deviceIDHex string) (unsafe.Pointer, bool)
+	initDevice  func(deviceIDPtr unsafe.Pointer) (*malgo.Device, error)
+	startDevice func(dev *malgo.Device) error
+	stopDevice  func(dev *malgo.Device)
 }
 
 func (p *DevicePlayer) now() time.Time {
@@ -150,73 +159,127 @@ func newDevicePlayer(targetDeviceIDHex string, defaultSampleRate int, strictDevi
 	}
 	p.SetVolume(1.0)
 
-	if err := p.initDevice(targetDeviceIDHex, false); err != nil {
+	dev, fbReason, err := p.openPlaybackDevice(ctx, p.sampleRate, strictDevice, nil, targetDeviceIDHex, false)
+	if err != nil {
 		_ = ctx.Uninit()
 		ctx.Free()
 		return nil, err
+	}
+	p.mu.Lock()
+	p.device = dev
+	p.mu.Unlock()
+	if fbReason != "" {
+		p.notifyFallback(fbReason)
 	}
 
 	return p, nil
 }
 
-func (p *DevicePlayer) initDevice(deviceIDHex string, isFallback bool) error {
+func (p *DevicePlayer) stopNativeDevice(dev *malgo.Device, hooks *playbackDeviceHooks) {
+	if dev == nil {
+		return
+	}
+	p.intentionalStop.Store(true)
+	if hooks != nil && hooks.stopDevice != nil {
+		hooks.stopDevice(dev)
+	} else {
+		_ = dev.Stop()
+		dev.Uninit()
+	}
+	p.intentionalStop.Store(false)
+}
+
+// openPlaybackDevice initializes and starts a playback device without holding p.mu.
+// Callers must serialize device lifecycle transitions with p.deviceMu (except during construction).
+func (p *DevicePlayer) openPlaybackDevice(
+	ctx *malgo.AllocatedContext,
+	sampleRate uint32,
+	strictDevice bool,
+	hooks *playbackDeviceHooks,
+	deviceIDHex string,
+	isFallback bool,
+) (*malgo.Device, string, error) {
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Playback)
 	deviceConfig.Playback.Format = malgo.FormatF32
 	deviceConfig.Playback.Channels = 2
-	deviceConfig.SampleRate = p.sampleRate
+	deviceConfig.SampleRate = sampleRate
 	deviceConfig.Alsa.NoMMap = 1
 
+	var (
+		deviceIDPtr    unsafe.Pointer
+		fallbackReason string
+	)
 	if deviceIDHex != "" && !isFallback {
-		// Attempt to match device ID from enumeration
 		matched := false
-		devices, err := p.ctx.Devices(malgo.Playback)
-		if err == nil {
-			for _, dev := range devices {
-				if MatchDeviceID(dev.ID, deviceIDHex) {
-					deviceConfig.Playback.DeviceID = dev.ID.Pointer()
-					matched = true
-					break
+		if hooks != nil && hooks.matchDevice != nil {
+			deviceIDPtr, matched = hooks.matchDevice(deviceIDHex)
+			deviceConfig.Playback.DeviceID = deviceIDPtr
+		} else if ctx != nil {
+			devices, err := ctx.Devices(malgo.Playback)
+			if err == nil {
+				for _, dev := range devices {
+					if MatchDeviceID(dev.ID, deviceIDHex) {
+						deviceIDPtr = dev.ID.Pointer()
+						deviceConfig.Playback.DeviceID = deviceIDPtr
+						matched = true
+						break
+					}
 				}
 			}
 		}
 		if !matched {
-			if p.strictDevice {
-				return fmt.Errorf("audio playback device %q not found", deviceIDHex)
+			if strictDevice {
+				return nil, "", fmt.Errorf("audio playback device %q not found", deviceIDHex)
 			}
-			p.notifyFallback("Requested audio device not found; fell back to default device")
+			fallbackReason = "Requested audio device not found; fell back to default device"
 		}
 	}
 
-	callbacks := malgo.DeviceCallbacks{
-		Data: p.onAudioCallback,
-		Stop: p.handleUnexpectedStop,
+	var (
+		device *malgo.Device
+		err    error
+	)
+	if hooks != nil && hooks.initDevice != nil {
+		device, err = hooks.initDevice(deviceIDPtr)
+	} else {
+		callbacks := malgo.DeviceCallbacks{
+			Data: p.onAudioCallback,
+			Stop: p.handleUnexpectedStop,
+		}
+		device, err = malgo.InitDevice(ctx.Context, deviceConfig, callbacks)
 	}
-
-	device, err := malgo.InitDevice(p.ctx.Context, deviceConfig, callbacks)
 	if err != nil {
-		if !isFallback && !p.strictDevice {
+		if !isFallback && !strictDevice {
 			// Fallback to default device (D31)
-			if fbErr := p.initDevice("", true); fbErr == nil {
-				p.notifyFallback("Failed to open requested audio device; fell back to default device")
-				return nil
+			if fbDev, _, fbErr := p.openPlaybackDevice(ctx, sampleRate, strictDevice, hooks, "", true); fbErr == nil {
+				return fbDev, "Failed to open requested audio device; fell back to default device", nil
 			}
 		}
-		return fmt.Errorf("init playback device: %w", err)
+		return nil, "", fmt.Errorf("init playback device: %w", err)
 	}
 
-	if err := device.Start(); err != nil {
-		device.Uninit()
-		if !isFallback && !p.strictDevice {
-			if fbErr := p.initDevice("", true); fbErr == nil {
-				p.notifyFallback("Failed to start requested audio device; fell back to default device")
-				return nil
+	if hooks != nil && hooks.startDevice != nil {
+		err = hooks.startDevice(device)
+	} else {
+		err = device.Start()
+	}
+	if err != nil {
+		if device != nil {
+			if hooks != nil && hooks.stopDevice != nil {
+				hooks.stopDevice(device)
+			} else {
+				device.Uninit()
 			}
 		}
-		return fmt.Errorf("start playback device: %w", err)
+		if !isFallback && !strictDevice {
+			if fbDev, _, fbErr := p.openPlaybackDevice(ctx, sampleRate, strictDevice, hooks, "", true); fbErr == nil {
+				return fbDev, "Failed to start requested audio device; fell back to default device", nil
+			}
+		}
+		return nil, "", fmt.Errorf("start playback device: %w", err)
 	}
 
-	p.device = device
-	return nil
+	return device, fallbackReason, nil
 }
 
 func (p *DevicePlayer) notifyFallback(reason string) {
@@ -627,29 +690,43 @@ func (p *DevicePlayer) reinitPlaybackDevice() error {
 		return p.reinitFn()
 	}
 
+	p.deviceMu.Lock()
+	defer p.deviceMu.Unlock()
+
 	p.mu.Lock()
-	if p.closed || p.ctx == nil {
+	if p.closed || (p.ctx == nil && p.devHooks == nil) {
 		p.mu.Unlock()
 		return ErrDeviceClosed
 	}
 	oldDev := p.device
 	p.device = nil
+	ctx := p.ctx
+	sampleRate := p.sampleRate
+	strictDevice := p.strictDevice
 	target := p.targetDevHex
+	hooks := p.devHooks
 	p.mu.Unlock()
 
-	if oldDev != nil {
-		p.intentionalStop.Store(true)
-		_ = oldDev.Stop()
-		oldDev.Uninit()
-		p.intentionalStop.Store(false)
+	p.stopNativeDevice(oldDev, hooks)
+
+	newDev, fbReason, err := p.openPlaybackDevice(ctx, sampleRate, strictDevice, hooks, target, false)
+	if err != nil {
+		return err
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.ctx == nil {
+	if p.closed || (p.ctx == nil && p.devHooks == nil) {
+		p.mu.Unlock()
+		p.stopNativeDevice(newDev, hooks)
 		return ErrDeviceClosed
 	}
-	return p.initDevice(target, false)
+	p.device = newDev
+	p.mu.Unlock()
+
+	if fbReason != "" {
+		p.notifyFallback(fbReason)
+	}
+	return nil
 }
 
 func (p *DevicePlayer) handlePlaybackStall(stopped bool) bool {
@@ -731,31 +808,45 @@ func NewStrictPlayer(targetDeviceIDHex string) (*DevicePlayer, error) {
 
 // SwitchDevice re-initializes playback on a new device ID.
 func (p *DevicePlayer) SwitchDevice(targetDeviceIDHex string) error {
+	p.deviceMu.Lock()
+	defer p.deviceMu.Unlock()
+
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || (p.ctx == nil && p.devHooks == nil) {
 		p.mu.Unlock()
 		return ErrDeviceClosed
 	}
 	oldDev := p.device
 	p.device = nil
 	p.targetDevHex = targetDeviceIDHex
+	ctx := p.ctx
+	sampleRate := p.sampleRate
+	strictDevice := p.strictDevice
+	hooks := p.devHooks
 	p.mu.Unlock()
 
-	if oldDev != nil {
-		p.intentionalStop.Store(true)
-		_ = oldDev.Stop()
-		oldDev.Uninit()
-		p.intentionalStop.Store(false)
+	p.stopNativeDevice(oldDev, hooks)
+
+	newDev, fbReason, err := p.openPlaybackDevice(ctx, sampleRate, strictDevice, hooks, targetDeviceIDHex, false)
+	if err != nil {
+		return err
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
+	if p.closed || (p.ctx == nil && p.devHooks == nil) {
+		p.mu.Unlock()
+		p.stopNativeDevice(newDev, hooks)
 		return ErrDeviceClosed
 	}
+	p.device = newDev
 	p.deviceStopped.Store(false)
 	p.recoveryAttempts.Store(0)
-	return p.initDevice(targetDeviceIDHex, false)
+	p.mu.Unlock()
+
+	if fbReason != "" {
+		p.notifyFallback(fbReason)
+	}
+	return nil
 }
 
 // PanicStop executes an Emergency Panic Mute (<50ms): latches panic, advances epoch, flushes audio queue, and zeroes outputs immediately.
@@ -774,27 +865,26 @@ func (p *DevicePlayer) ResetPanic() {
 
 // Close gracefully closes the audio device and context.
 func (p *DevicePlayer) Close() error {
+	p.closedAtomic.Store(true)
+	p.Stop()
+
+	p.deviceMu.Lock()
+	defer p.deviceMu.Unlock()
+
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil
 	}
 	p.closed = true
-	p.closedAtomic.Store(true)
 	dev := p.device
 	p.device = nil
 	ctx := p.ctx
 	p.ctx = nil
+	hooks := p.devHooks
 	p.mu.Unlock()
 
-	p.Stop()
-
-	if dev != nil {
-		p.intentionalStop.Store(true)
-		_ = dev.Stop()
-		dev.Uninit()
-		p.intentionalStop.Store(false)
-	}
+	p.stopNativeDevice(dev, hooks)
 	if ctx != nil {
 		_ = ctx.Uninit()
 		ctx.Free()
