@@ -201,18 +201,22 @@ func (c *Client) connectOnce(ctx context.Context, host string, port int, passwor
 		return fmt.Errorf("dial OBS at %s: %w", addr, err)
 	}
 
+	handshakeDeadline := time.Now().Add(5 * time.Second)
+	if dl, ok := dialCtx.Deadline(); ok && dl.Before(handshakeDeadline) {
+		handshakeDeadline = dl
+	}
+	if err := rawConn.SetDeadline(handshakeDeadline); err != nil {
+		_ = rawConn.Close()
+		c.setStatus(ClientStatus{State: StateError, Address: addr, LastError: err.Error()})
+		return fmt.Errorf("set OBS handshake deadline %s: %w", addr, err)
+	}
+
 	conn, err := websocket.NewClient(wsCfg, rawConn)
 	if err != nil {
 		_ = rawConn.Close()
 		c.setStatus(ClientStatus{State: StateError, Address: addr, LastError: err.Error()})
 		return fmt.Errorf("websocket handshake %s: %w", addr, err)
 	}
-
-	handshakeDeadline := time.Now().Add(5 * time.Second)
-	if dl, ok := dialCtx.Deadline(); ok && dl.Before(handshakeDeadline) {
-		handshakeDeadline = dl
-	}
-	_ = conn.SetDeadline(handshakeDeadline)
 
 	helloEnv, err := recvEnvelope(conn)
 	if err != nil || helloEnv.Op != opHello {

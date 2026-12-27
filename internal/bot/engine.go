@@ -1433,7 +1433,7 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 		if replyID == "" {
 			replyID = strings.TrimSpace(args["msgId"])
 		}
-		e.dispatchAction(cfg, found.ID, args, args["platform"], args["userId"], args["channel"], replyID, false, "", true)
+		e.dispatchAction(cfg, found.ID, args, args["platform"], args["userId"], args["channel"], replyID, false, "", true, false)
 		return nil
 	case "obs_event":
 		args := map[string]string{
@@ -1463,13 +1463,13 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 			}
 			args["sceneName"] = sceneName
 		}
-		e.dispatchAction(cfg, found.ID, args, "", "", "", "", false, "", true)
+		e.dispatchAction(cfg, found.ID, args, "", "", "", "", false, "", true, false)
 		return nil
 	default:
 		ev := synthesizeTestTriggerEvent(tr)
 		args := buildEventArgs(ev, ev.Text, platformTriggerPositionalArgs(ev))
 		args["triggerId"] = tr.ID
-		e.dispatchAction(cfg, found.ID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false, "", true)
+		e.dispatchAction(cfg, found.ID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false, "", true, false)
 		return nil
 	}
 }
@@ -1614,7 +1614,7 @@ func (e *Engine) dispatchActionByID(
 	platform, userID, channel, replyID string,
 	runImmediately bool,
 ) {
-	e.dispatchAction(cfg, actionID, args, platform, userID, channel, replyID, runImmediately, "", false)
+	e.dispatchAction(cfg, actionID, args, platform, userID, channel, replyID, runImmediately, "", false, false)
 }
 
 func (e *Engine) dispatchActionByIDWithQueue(
@@ -1625,7 +1625,7 @@ func (e *Engine) dispatchActionByIDWithQueue(
 	runImmediately bool,
 	queueOverride string,
 ) {
-	e.dispatchAction(cfg, actionID, args, platform, userID, channel, replyID, runImmediately, queueOverride, false)
+	e.dispatchAction(cfg, actionID, args, platform, userID, channel, replyID, runImmediately, queueOverride, false, false)
 }
 
 func (e *Engine) dispatchAction(
@@ -1636,6 +1636,7 @@ func (e *Engine) dispatchAction(
 	runImmediately bool,
 	queueOverride string,
 	isTest bool,
+	isTimer bool,
 ) {
 	var found *config.BotActionDef
 	for i := range cfg.Actions {
@@ -1648,7 +1649,7 @@ func (e *Engine) dispatchAction(
 	if found == nil || !found.Enabled {
 		return
 	}
-	if !isTest && strings.TrimSpace(args["timerName"]) == "" {
+	if !isTest && !isTimer {
 		e.resetTimersForManualAction(cfg, found.ID, found.Name, e.now())
 	}
 
@@ -1715,14 +1716,13 @@ func (e *Engine) resetTimersForManualAction(cfg config.BotAutomationConfig, acti
 	}
 }
 
-func (e *Engine) evaluateTimers(now time.Time) {
-	cfg := e.currentBotConfig()
-	live := false
-	if e.bridge.IsStreamLive != nil {
-		live = e.bridge.IsStreamLive()
-	}
-	lines := e.chatLines.Load()
+type pendingTimer struct {
+	name     string
+	actionID string
+	args     map[string]string
+}
 
+func (e *Engine) collectFiredTimers(cfg config.BotAutomationConfig, now time.Time, live bool, lines uint64) []pendingTimer {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -1730,7 +1730,7 @@ func (e *Engine) evaluateTimers(now time.Time) {
 	e.timerWasLive = live
 
 	if !cfg.Enabled || len(cfg.Timers) == 0 {
-		return
+		return nil
 	}
 
 	activeIDs := make(map[string]struct{}, len(cfg.Timers))
@@ -1753,6 +1753,8 @@ func (e *Engine) evaluateTimers(now time.Time) {
 	inGap := minGap > 0 && !e.lastAnyTimerFired.IsZero() && now.Sub(e.lastAnyTimerFired) < minGap
 	pacedFired := false
 
+	var pending []pendingTimer
+	linesStr := strconv.FormatUint(lines, 10)
 	n := len(cfg.Timers)
 	start := e.timerCursor % n
 	for offset := range n {
@@ -1786,17 +1788,35 @@ func (e *Engine) evaluateTimers(now time.Time) {
 				pacedFired = true
 			}
 		}
-		args := map[string]string{
-			"user":        "",
-			"displayName": "",
-			"timerId":     tm.ID,
-			"timerName":   tm.Name,
-			"triggerName": "Timed Actions",
-			"chatLines":   strconv.FormatUint(lines, 10),
-		}
-		e.injectCachedBroadcasterArgs(args, "twitch")
-		e.logf("[Bot] Timer %q fired -> action %q", tm.Name, tm.ActionID)
-		e.dispatchActionByID(cfg, tm.ActionID, args, "", "", "", "", false)
+		pending = append(pending, pendingTimer{
+			name:     tm.Name,
+			actionID: tm.ActionID,
+			args: map[string]string{
+				"user":        "",
+				"displayName": "",
+				"timerId":     tm.ID,
+				"timerName":   tm.Name,
+				"triggerName": "Timed Actions",
+				"chatLines":   linesStr,
+			},
+		})
+	}
+	return pending
+}
+
+func (e *Engine) evaluateTimers(now time.Time) {
+	cfg := e.currentBotConfig()
+	live := false
+	if e.bridge.IsStreamLive != nil {
+		live = e.bridge.IsStreamLive()
+	}
+	lines := e.chatLines.Load()
+
+	pending := e.collectFiredTimers(cfg, now, live, lines)
+	for _, d := range pending {
+		e.injectCachedBroadcasterArgs(d.args, "twitch")
+		e.logf("[Bot] Timer %q fired -> action %q", d.name, d.actionID)
+		e.dispatchAction(cfg, d.actionID, d.args, "", "", "", "", false, "", false, true)
 	}
 }
 

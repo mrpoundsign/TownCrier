@@ -3,9 +3,12 @@ package obs
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -311,4 +314,61 @@ func TestOBSClientEventCallbacksAreStrictlyOrdered(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, []bool{true, false}, got)
+}
+
+func TestOBSClientHandshakeDeadlineOnStalledUpgrade(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+
+	reqReceived := make(chan struct{}, 1)
+	stopSrv := make(chan struct{})
+	defer close(stopSrv)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		buf := make([]byte, 512)
+		if n, _ := conn.Read(buf); n > 0 {
+			reqReceived <- struct{}{}
+		}
+		select {
+		case <-stopSrv:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	host, portStr, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+
+	client := NewClient(nil, nil)
+	defer client.Disconnect()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- client.Connect(ctx, host, port, "")
+	}()
+
+	select {
+	case <-reqReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to receive WebSocket upgrade request")
+	}
+
+	select {
+	case err = <-errCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("websocket upgrade handshake did not honor deadline")
+	}
+
+	require.Error(t, err)
+	var netErr net.Error
+	require.True(t, (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded), "expected timeout/deadline error, got %v", err)
 }
