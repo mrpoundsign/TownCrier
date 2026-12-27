@@ -176,10 +176,33 @@ var requiredStreamSessionColumns = []columnSpec{
 // SQLiteBackend implements Backend using pure-Go SQLite (modernc.org/sqlite) with WAL mode
 // and dynamic created_at-based retention pruning.
 type SQLiteBackend struct {
-	mu                  sync.Mutex
-	db                  *sql.DB
-	dbPath              string
-	loadedSchemaVersion int
+	mu                   sync.Mutex
+	db                   *sql.DB
+	dbPath               string
+	loadedSchemaVersion  int
+	restoreAfterSwapHook func() error // Test-only hook invoked after staging swap before live reopen.
+}
+
+func openSQLiteDB(dbPath string) (*sql.DB, error) {
+	dsn := dbPath
+	if !strings.Contains(dsn, "?") {
+		dsn += "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-4000)&_pragma=foreign_keys(ON)"
+	}
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+
+	// Single writer connection avoids SQLITE_BUSY contention while keeping RAM minimal (~4 MB).
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if _, err := db.Exec(`PRAGMA auto_vacuum = INCREMENTAL;`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("configure sqlite auto_vacuum: %w", err)
+	}
+	return db, nil
 }
 
 // NewSQLiteBackend opens or initializes the SQLite event log database at dbPath.
@@ -196,23 +219,9 @@ func NewSQLiteBackend(dbPath string) (*SQLiteBackend, error) {
 		}
 	}
 
-	dsn := dbPath
-	if !strings.Contains(dsn, "?") {
-		dsn += "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-4000)&_pragma=foreign_keys(ON)"
-	}
-
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openSQLiteDB(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite event log: %w", err)
-	}
-
-	// Single writer connection avoids SQLITE_BUSY contention while keeping RAM minimal (~4 MB).
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-
-	if _, err := db.Exec(`PRAGMA auto_vacuum = INCREMENTAL;`); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("configure sqlite auto_vacuum: %w", err)
 	}
 
 	initialVer := getUserVersion(db)
@@ -256,12 +265,16 @@ func cleanDBFilePath(p string) string {
 }
 
 func migrateAndRecover(db *sql.DB, cleanFile string) error {
+	return migrateAndRecoverWithOptions(db, cleanFile, true)
+}
+
+func migrateAndRecoverWithOptions(db *sql.DB, cleanFile string, createBackup bool) error {
 	existingEventLogs := tableExists(db, "event_logs")
 	existingFTS := tableExists(db, "event_logs_fts")
 	userVersion := getUserVersion(db)
 
 	// 1. Pre-migration safety backup for existing on-disk databases before any schema/data migration runs
-	if !isMemoryPath(cleanFile) && existingEventLogs {
+	if createBackup && !isMemoryPath(cleanFile) && existingEventLogs {
 		if needsMigration(db, userVersion) {
 			if err := createPreMigrationBackup(db, cleanFile, userVersion); err != nil {
 				return fmt.Errorf("backup event log database before migration: %w", err)
@@ -1005,8 +1018,9 @@ func (s *SQLiteBackend) ListBackupInfos() ([]DBBackupInfo, error) {
 	return ListBackupInfos(dbPath)
 }
 
-// RestoreBackup safely closes the current SQLite database, replaces it with backupPath,
-// runs any needed migrations, and re-opens the live connection in place.
+// RestoreBackup stages and migrates backupPath in a temporary SQLite database first,
+// checkpoints the live WAL before closing, and swaps the staged file into place with
+// rollback of both the original file and live handle on error.
 func (s *SQLiteBackend) RestoreBackup(backupPath string) error {
 	if strings.TrimSpace(backupPath) == "" {
 		return errors.New("backup path cannot be empty")
@@ -1024,35 +1038,148 @@ func (s *SQLiteBackend) RestoreBackup(backupPath string) error {
 	}
 
 	cleanFile := cleanDBFilePath(s.dbPath)
+	prevVersion := s.loadedSchemaVersion
+
+	stageFile, err := os.CreateTemp(filepath.Dir(cleanFile), filepath.Base(cleanFile)+".restore-stage-*.db")
+	if err != nil {
+		return fmt.Errorf("create staged restore database: %w", err)
+	}
+	stagePath := stageFile.Name()
+	_ = stageFile.Close()
+	defer func() {
+		_ = os.Remove(stagePath)
+		_ = os.Remove(stagePath + "-wal")
+		_ = os.Remove(stagePath + "-shm")
+	}()
+
+	if err := copyFileContents(backupPath, stagePath); err != nil {
+		return fmt.Errorf("copy database backup to staging: %w", err)
+	}
+
+	stageDB, err := openSQLiteDB(stagePath)
+	if err != nil {
+		return fmt.Errorf("open staged sqlite database: %w", err)
+	}
+	var quickCheck string
+	if err := stageDB.QueryRow(`PRAGMA quick_check(1);`).Scan(&quickCheck); err != nil || !strings.EqualFold(strings.TrimSpace(quickCheck), "ok") {
+		_ = stageDB.Close()
+		if err != nil {
+			return fmt.Errorf("validate staged sqlite database: %w", err)
+		}
+		return fmt.Errorf("validate staged sqlite database failed: %s", quickCheck)
+	}
+	if err := migrateAndRecoverWithOptions(stageDB, stagePath, false); err != nil {
+		_ = stageDB.Close()
+		return fmt.Errorf("migrate staged sqlite database: %w", err)
+	}
+	if err := checkpointWALTruncate(stageDB); err != nil {
+		_ = stageDB.Close()
+		return fmt.Errorf("checkpoint staged sqlite database: %w", err)
+	}
+	newVersion := getUserVersion(stageDB)
+	if err := stageDB.Close(); err != nil {
+		return fmt.Errorf("close staged sqlite database: %w", err)
+	}
+	_ = os.Remove(stagePath + "-wal")
+	_ = os.Remove(stagePath + "-shm")
+
+	// Live DB validated and staged cleanly; require full WAL checkpoint before closing/moving.
 	if s.db != nil {
-		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
-		_ = s.db.Close()
+		if err := checkpointWALTruncate(s.db); err != nil {
+			return fmt.Errorf("checkpoint live sqlite database before restore: %w", err)
+		}
+		if err := s.db.Close(); err != nil {
+			return fmt.Errorf("close live sqlite database before restore: %w", err)
+		}
 		s.db = nil
 	}
 
+	rollbackPath := cleanFile + fmt.Sprintf(".restore-rollback-%d.db", time.Now().UnixNano())
+	movedOrig := false
+	_, statErr := os.Stat(cleanFile)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		if reopenDB, reopenErr := openSQLiteDB(cleanFile); reopenErr == nil {
+			s.db = reopenDB
+			s.loadedSchemaVersion = prevVersion
+		}
+		return fmt.Errorf("stat existing sqlite database: %w", statErr)
+	}
+	if statErr == nil {
+		if err := os.Rename(cleanFile, rollbackPath); err != nil {
+			if reopenDB, reopenErr := openSQLiteDB(cleanFile); reopenErr == nil {
+				s.db = reopenDB
+				s.loadedSchemaVersion = prevVersion
+			}
+			return fmt.Errorf("stage existing database for rollback: %w", err)
+		}
+		movedOrig = true
+	}
 	_ = os.Remove(cleanFile + "-wal")
 	_ = os.Remove(cleanFile + "-shm")
 
-	if err := copyFileContents(backupPath, cleanFile); err != nil {
-		return fmt.Errorf("copy database backup: %w", err)
+	installedStage := false
+	rollback := func(cause error) error {
+		if installedStage {
+			_ = os.Remove(cleanFile)
+		}
+		_ = os.Remove(cleanFile + "-wal")
+		_ = os.Remove(cleanFile + "-shm")
+		var rbErr error
+		if movedOrig {
+			if err := os.Rename(rollbackPath, cleanFile); err != nil {
+				rbErr = fmt.Errorf("restore rollback file: %w", err)
+			} else {
+				reopenDB, reopenErr := openSQLiteDB(cleanFile)
+				if reopenErr != nil {
+					rbErr = fmt.Errorf("reopen original sqlite database: %w", reopenErr)
+				} else {
+					s.db = reopenDB
+					s.loadedSchemaVersion = prevVersion
+				}
+			}
+		}
+		if rbErr != nil {
+			return errors.Join(cause, rbErr)
+		}
+		return cause
 	}
 
-	dsn := cleanFile + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-4000)&_pragma=foreign_keys(ON)"
-	db, err := sql.Open("sqlite", dsn)
+	if err := os.Rename(stagePath, cleanFile); err != nil {
+		return rollback(fmt.Errorf("swap staged sqlite database into place: %w", err))
+	}
+	installedStage = true
+
+	if s.restoreAfterSwapHook != nil {
+		if err := s.restoreAfterSwapHook(); err != nil {
+			return rollback(err)
+		}
+	}
+
+	db, err := openSQLiteDB(cleanFile)
 	if err != nil {
-		return fmt.Errorf("reopen restored sqlite database: %w", err)
+		return rollback(fmt.Errorf("reopen restored sqlite database: %w", err))
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	_, _ = db.Exec(`PRAGMA auto_vacuum = INCREMENTAL;`)
-
-	if err := migrateAndRecover(db, cleanFile); err != nil {
+	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return fmt.Errorf("migrate restored sqlite database: %w", err)
+		return rollback(fmt.Errorf("ping restored sqlite database: %w", err))
 	}
 
+	if movedOrig {
+		_ = os.Remove(rollbackPath)
+	}
 	s.db = db
-	s.loadedSchemaVersion = getUserVersion(db)
+	s.loadedSchemaVersion = newVersion
+	return nil
+}
+
+func checkpointWALTruncate(db *sql.DB) error {
+	var busy, logFrames, checkpointed int
+	if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return err
+	}
+	if busy != 0 || (logFrames >= 0 && checkpointed < logFrames) {
+		return fmt.Errorf("WAL checkpoint busy (%d/%d frames checkpointed)", checkpointed, logFrames)
+	}
 	return nil
 }
 
@@ -1125,16 +1252,30 @@ func (s *SQLiteBackend) WriteSnapshot(w io.Writer) error {
 	if isMemoryPath(cleanFile) || strings.TrimSpace(cleanFile) == "" {
 		return errors.New("cannot snapshot an in-memory database")
 	}
-	if s.db != nil {
-		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	if s.db == nil {
+		return errors.New("sqlite backend is closed")
+	}
+	if err := checkpointWALTruncate(s.db); err != nil {
+		return fmt.Errorf("checkpoint database for snapshot: %w", err)
 	}
 	in, err := os.Open(cleanFile)
 	if err != nil {
 		return fmt.Errorf("open database for snapshot: %w", err)
 	}
 	defer func() { _ = in.Close() }()
-	if _, err := io.Copy(w, in); err != nil {
+	info, err := in.Stat()
+	if err != nil {
+		return fmt.Errorf("stat database for snapshot: %w", err)
+	}
+	if info.Size() == 0 {
+		return errors.New("database file is empty")
+	}
+	written, err := io.Copy(w, in)
+	if err != nil {
 		return fmt.Errorf("stream database snapshot: %w", err)
+	}
+	if written != info.Size() {
+		return fmt.Errorf("incomplete database snapshot: wrote %d of %d bytes", written, info.Size())
 	}
 	return nil
 }
