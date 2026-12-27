@@ -447,13 +447,11 @@ func TestAutoModHoldAndModerationNeverLeakToChatOverlay(t *testing.T) {
 	require.True(t, s.isModerationBlocked("twitch", "rb-10", "", "", time.Time{}, false, false), "entry at wrap boundary must remain")
 
 	// 10. DispatchModeration handles nil queue without panicking
-	savedQueue := s.queue
-	s.queue = nil
-	s.DispatchModeration(&chat.ModerationEvent{Platform: "twitch", Action: chat.ModActionDeleteMessage, TargetMessageID: "nil-q-del"})
-	s.DispatchModeration(&chat.ModerationEvent{Platform: "twitch", Action: chat.ModActionBanUser, TargetUserID: "999", TargetUserName: "nil_q_user"})
-	s.DispatchModeration(&chat.ModerationEvent{Platform: "twitch", Action: chat.ModActionClearChat})
-	s.queue = savedQueue
-	require.True(t, s.isModerationBlocked("twitch", "nil-q-del", "", "", time.Time{}, false, false))
+	nilQSess := &Session{cfg: config.DefaultConfig()}
+	nilQSess.DispatchModeration(&chat.ModerationEvent{Platform: "twitch", Action: chat.ModActionDeleteMessage, TargetMessageID: "nil-q-del"})
+	nilQSess.DispatchModeration(&chat.ModerationEvent{Platform: "twitch", Action: chat.ModActionBanUser, TargetUserID: "999", TargetUserName: "nil_q_user"})
+	nilQSess.DispatchModeration(&chat.ModerationEvent{Platform: "twitch", Action: chat.ModActionClearChat})
+	require.True(t, nilQSess.isModerationBlocked("twitch", "nil-q-del", "", "", time.Time{}, false, false))
 
 	// 11. SubscribeOverlayChat skips held-* LiveUpdateOutcome and strips OutcomeDetail
 	var gotEvents []ws.OverlayStreamEvent
@@ -707,7 +705,7 @@ func TestDispatchEventDeletionTOCTOUAndDurableHoldApproval(t *testing.T) {
 	}))
 	require.NoError(t, s.DispatchEvent(&chat.Event{
 		ID: "kick-after-1", Platform: "kick", Channel: "streamer",
-		Timestamp: clearRef.Add(200 * time.Millisecond), UserID: "902", UserName: "kickuser", Text: "should survive clamped clear",
+		Timestamp: time.Now().UTC().Add(time.Second), UserID: "902", UserName: "kickuser", Text: "should survive clamped clear",
 	}))
 	snap, err = s.QueryOverlayChat(ctx, "", 25)
 	require.NoError(t, err)
