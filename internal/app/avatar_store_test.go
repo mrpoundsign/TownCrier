@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
@@ -361,13 +364,23 @@ func TestAvatarStore_PruneInvalidateAndClear(t *testing.T) {
 		require.True(t, ok)
 	}
 
-	// Legacy flat <32-hex>.png and stale tmp file directly in cacheDir.
+	// Legacy flat <32-hex>.png and stale tmp files directly in cacheDir, plus non-token .tmp backups to preserve.
 	legacyFlat := filepath.Join(cacheDir, "abcdef0123456789abcdef0123456789.png")
 	require.NoError(t, os.WriteFile(legacyFlat, []byte("old"), 0o644))
-	staleTmp := filepath.Join(cacheDir, "orphan.tmp")
+	staleTmp := filepath.Join(cacheDir, "abcdef0123456789abcdef0123456789.png.tmp")
 	require.NoError(t, os.WriteFile(staleTmp, []byte("tmp"), 0o644))
+	staleHexTmp := filepath.Join(cacheDir, "full", "abcdef0123456789abcdef0123456789.png.deadbeef1234.tmp")
+	require.NoError(t, os.WriteFile(staleHexTmp, []byte("tmp"), 0o644))
+	staleDecTmp := filepath.Join(cacheDir, "full", "abcdef0123456789abcdef0123456789.png.123456.tmp")
+	require.NoError(t, os.WriteFile(staleDecTmp, []byte("tmp"), 0o644))
+	backupTmp := filepath.Join(cacheDir, "full", "abcdef0123456789abcdef0123456789.png.backup.tmp")
+	require.NoError(t, os.WriteFile(backupTmp, []byte("keep"), 0o644))
+	archiveTmp := filepath.Join(cacheDir, "full", "abcdef0123456789abcdef0123456789.png.archive.tmp")
+	require.NoError(t, os.WriteFile(archiveTmp, []byte("keep"), 0o644))
 	twoHoursAgo := time.Now().Add(-2 * time.Hour)
-	require.NoError(t, os.Chtimes(staleTmp, twoHoursAgo, twoHoursAgo))
+	for _, p := range []string{staleTmp, staleHexTmp, staleDecTmp, backupTmp, archiveTmp} {
+		require.NoError(t, os.Chtimes(p, twoHoursAgo, twoHoursAgo))
+	}
 
 	setStemTimes := func(user string, ts time.Time) {
 		_, _, stem, _ := normalizeAvatarPlatformUser("tiktok", user)
@@ -384,7 +397,7 @@ func TestAvatarStore_PruneInvalidateAndClear(t *testing.T) {
 	setStemTimes("miduser", time.Now().Add(-10*24*time.Hour))
 	setStemTimes("newuser", time.Now().Add(-1*time.Hour))
 
-	// Prune inactive (>30d) + legacy flat PNG + stale tmp.
+	// Prune inactive (>30d) + legacy flat PNG + stale exact-token tmp files; preserve backup/archive tmp files.
 	store.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, 200*1024*1024)
 	removed, freed := store.Prune()
 	require.Equal(t, 1, removed)
@@ -396,6 +409,14 @@ func TestAvatarStore_PruneInvalidateAndClear(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "legacy flat PNG should be removed")
 	_, err = os.Stat(staleTmp)
 	require.True(t, os.IsNotExist(err), "stale temp file should be removed")
+	_, err = os.Stat(staleHexTmp)
+	require.True(t, os.IsNotExist(err), "stale hex temp file should be removed")
+	_, err = os.Stat(staleDecTmp)
+	require.True(t, os.IsNotExist(err), "stale decimal temp file should be removed")
+	_, err = os.Stat(backupTmp)
+	require.NoError(t, err, "backup.tmp must be preserved")
+	_, err = os.Stat(archiveTmp)
+	require.NoError(t, err, "archive.tmp must be preserved")
 
 	// Byte-budget prune should evict miduser (older than newuser).
 	store.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, 1)
@@ -404,7 +425,8 @@ func TestAvatarStore_PruneInvalidateAndClear(t *testing.T) {
 	require.False(t, store.Has("tiktok", "miduser"))
 	require.False(t, store.Has("tiktok", "newuser"))
 
-	// Repopulate two users, test Invalidate (single) and Clear (all).
+	// Repopulate two users under normal budget, test Invalidate (single) and Clear (all).
+	store.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, 200*1024*1024)
 	_, _, _, ok := store.GetOrFetch(ctx, "youtube", "u1", "full", srv.URL+"/u1.png", nil)
 	require.True(t, ok)
 	_, _, _, ok = store.GetOrFetch(ctx, "youtube", "u2", "full", srv.URL+"/u2.png", nil)
@@ -417,6 +439,10 @@ func TestAvatarStore_PruneInvalidateAndClear(t *testing.T) {
 	cleared := store.Clear()
 	require.GreaterOrEqual(t, cleared, 2)
 	require.False(t, store.Has("youtube", "u2"))
+	_, err = os.Stat(backupTmp)
+	require.NoError(t, err, "Clear() must preserve backup.tmp")
+	_, err = os.Stat(archiveTmp)
+	require.NoError(t, err, "Clear() must preserve archive.tmp")
 }
 
 func TestAvatarStore_RememberIfMissingAndSSRFAndLegacyFilenameSafety(t *testing.T) {
@@ -441,11 +467,11 @@ func TestAvatarStore_RememberIfMissingAndSSRFAndLegacyFilenameSafety(t *testing.
 	_, _, _, ok := safeStore.GetOrFetch(context.Background(), "tiktok", "ssrf", "full", srv.URL+"/new.png", nil)
 	require.False(t, ok, "SSRF-safe client should refuse loopback avatar fetch")
 	require.Zero(t, hits.Load(), "SSRF-safe dialer must block loopback before any HTTP request arrives")
-	for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1"} {
-		require.True(t, isDisallowedAvatarIP(net.ParseIP(blocked)), "expected %s to be disallowed", blocked)
+	for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "64:ff9b::169.254.169.254", "2002:7f00:0001::1", "2001::1"} {
+		require.True(t, netguard.IsBlockedOutboundNetIP(net.ParseIP(blocked)), "expected %s to be disallowed", blocked)
 	}
 	for _, allowed := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
-		require.False(t, isDisallowedAvatarIP(net.ParseIP(allowed)), "expected %s to be allowed", allowed)
+		require.False(t, netguard.IsBlockedOutboundNetIP(net.ParseIP(allowed)), "expected %s to be allowed", allowed)
 	}
 
 	// 2. RememberIfMissing must never overwrite an existing newer avatar.
@@ -704,25 +730,19 @@ func TestAvatarStore_CodexAndMuseHardening(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, smallV2, gotDisk)
 
-	// 3. Semaphore starvation before acquire must NOT poison failedAt cooldown.
+	// 3. Pre-cancelled context before runFlight must NOT poison failedAt cooldown.
 	starveStore := NewAvatarStore(t.TempDir(), srv.Client())
 	defer starveStore.Close()
-	for range cap(starveStore.sem) {
-		starveStore.sem <- struct{}{}
-	}
 	expiredCtx, cancelExpired := context.WithCancel(context.Background())
 	cancelExpired()
 	_, _, starveStem, _ := normalizeAvatarPlatformUser("kick", "starved")
 	flight := &avatarInFlight{done: make(chan struct{}), normURL: normalizeAvatarSourceURL(srv.URL + "/fast-b.png")}
 	starveStore.inFlight[starveStem] = flight
-	starveStore.runFlight(expiredCtx, starveStem, flight, srv.URL+"/fast-b.png", nil, false)
+	starveStore.runFlight(expiredCtx, starveStem, flight, srv.URL+"/fast-b.png", nil, false, time.Time{})
 	starveStore.mu.Lock()
 	_, poisoned := starveStore.failedAt[starveStem]
 	starveStore.mu.Unlock()
-	require.False(t, poisoned, "semaphore starvation must not record failure cooldown")
-	for range cap(starveStore.sem) {
-		<-starveStore.sem
-	}
+	require.False(t, poisoned, "pre-cancelled flight must not record failure cooldown")
 
 	// 4. GetOrFetch joining an existing flight with a newer fallbackLiveURL chains follow-up refresh.
 	blockJoin := make(chan struct{})
@@ -764,4 +784,815 @@ func TestAvatarStore_CodexAndMuseHardening(t *testing.T) {
 	gotJoin, _, ok := jStore.PeekCached("youtube", "joiner", "full")
 	require.True(t, ok)
 	require.Equal(t, smallV2, gotJoin, "joining GetOrFetch with newer URL should chain follow-up fetch")
+}
+
+func sumValidAvatarDiskBytes(cacheDir string) (int64, error) {
+	var total int64
+	for _, sub := range []string{"full", "thumb", "meta"} {
+		dir := filepath.Join(cacheDir, sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return 0, err
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			_, isTmp, ok := isValidAvatarSubdirFile(sub, ent.Name())
+			if !ok || isTmp {
+				continue
+			}
+			info, err := ent.Info()
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return 0, err
+			}
+			total += info.Size()
+		}
+	}
+	return total, nil
+}
+
+func TestAvatarStore_WriteTimeBudgetClearContainmentAndBoundedQueue(t *testing.T) {
+	pngA := makeTestPNG(t, 64, 64, color.NRGBA{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF})
+	pngB := makeTestPNG(t, 64, 64, color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF})
+	pngC := makeTestPNG(t, 64, 64, color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		switch r.URL.Path {
+		case "/a.png":
+			_, _ = w.Write(pngA)
+		case "/b.png":
+			_, _ = w.Write(pngB)
+		default:
+			_, _ = w.Write(pngC)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Async write-time disk budget prunes and matches actual filesystem byte sum.
+	budgetDir := t.TempDir()
+	budgetStore := NewAvatarStore(budgetDir, srv.Client())
+	defer budgetStore.Close()
+	_, _, _, ok := budgetStore.GetOrFetch(context.Background(), "twitch", "a", "full", srv.URL+"/a.png", nil)
+	require.True(t, ok)
+	_, _, stemA, _ := normalizeAvatarPlatformUser("twitch", "a")
+	rootA, rErr := os.OpenRoot(budgetDir)
+	require.NoError(t, rErr)
+	oneSize, okSize := stemDiskBytesInRoot(rootA, stemA)
+	require.True(t, okSize)
+	_ = rootA.Close()
+	require.Positive(t, oneSize)
+	budgetStore.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, oneSize+64)
+	_, _, _, ok = budgetStore.GetOrFetch(context.Background(), "twitch", "b", "full", srv.URL+"/b.png", nil)
+	require.True(t, ok)
+	_, _, _, ok = budgetStore.GetOrFetch(context.Background(), "twitch", "c", "full", srv.URL+"/c.png", nil)
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		budgetStore.mu.Lock()
+		settled := !budgetStore.pruneScheduled && budgetStore.diskBytesKnown
+		budgetStore.mu.Unlock()
+		if !settled {
+			return false
+		}
+		total, sErr := sumValidAvatarDiskBytes(budgetDir)
+		return sErr == nil && total <= oneSize+64
+	}, 3*time.Second, 15*time.Millisecond, "async write-time budget check must prune actual disk files")
+	budgetStore.mu.Lock()
+	reportedDisk := budgetStore.diskBytes
+	reportedKnown := budgetStore.diskBytesKnown
+	budgetStore.mu.Unlock()
+	require.True(t, reportedKnown)
+	actualDisk, sumErr := sumValidAvatarDiskBytes(budgetDir)
+	require.NoError(t, sumErr)
+	require.Equal(t, actualDisk, reportedDisk, "internal diskBytes must match filesystem sum")
+
+	// 1b. Cold-store Prune() evicting stems must leave diskBytesKnown == true and accurate diskBytes.
+	coldDir := t.TempDir()
+	seedStore := NewAvatarStore(coldDir, srv.Client())
+	_, _, _, ok = seedStore.GetOrFetch(context.Background(), "twitch", "cold1", "full", srv.URL+"/a.png", nil)
+	require.True(t, ok)
+	_, _, _, ok = seedStore.GetOrFetch(context.Background(), "twitch", "cold2", "full", srv.URL+"/b.png", nil)
+	require.True(t, ok)
+	seedStore.Close()
+	coldStore := NewAvatarStore(coldDir, srv.Client())
+	defer coldStore.Close()
+	coldStore.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, oneSize+64)
+	removedCold, _ := coldStore.Prune()
+	require.GreaterOrEqual(t, removedCold, 1)
+	coldStore.mu.Lock()
+	coldKnown := coldStore.diskBytesKnown
+	coldBytes := coldStore.diskBytes
+	coldStore.mu.Unlock()
+	require.True(t, coldKnown, "Prune() evicting stems must converge diskBytesKnown = true")
+	coldActual, coldErr := sumValidAvatarDiskBytes(coldDir)
+	require.NoError(t, coldErr)
+	require.Equal(t, coldActual, coldBytes, "cold Prune() diskBytes must equal remaining files")
+
+	// 1c. Concurrent cold-store burst exceeding maxDiskBytes converges and prunes promptly.
+	burstDir := t.TempDir()
+	burstStore := NewAvatarStore(burstDir, srv.Client())
+	defer burstStore.Close()
+	burstStore.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, oneSize+64)
+	var burstOK atomic.Int32
+	var burstWG sync.WaitGroup
+	for i := range 6 {
+		user := "burst" + string(rune('a'+i))
+		burstWG.Go(func() {
+			if _, _, _, gotOK := burstStore.GetOrFetch(context.Background(), "twitch", user, "full", srv.URL+"/a.png", nil); gotOK {
+				burstOK.Add(1)
+			}
+		})
+	}
+	burstWG.Wait()
+	require.GreaterOrEqual(t, burstOK.Load(), int32(2), "burst must successfully persist enough avatars to exceed budget")
+	require.Eventually(t, func() bool {
+		burstStore.mu.Lock()
+		settled := !burstStore.pruneScheduled && burstStore.diskBytesKnown
+		burstStore.mu.Unlock()
+		if !settled {
+			return false
+		}
+		total, sErr := sumValidAvatarDiskBytes(burstDir)
+		return sErr == nil && total <= oneSize+64
+	}, 3*time.Second, 15*time.Millisecond, "concurrent cold-store writes must converge and enforce budget")
+	burstStore.mu.Lock()
+	burstReported := burstStore.diskBytes
+	burstStore.mu.Unlock()
+	burstActual, burstErr := sumValidAvatarDiskBytes(burstDir)
+	require.NoError(t, burstErr)
+	require.Equal(t, burstActual, burstReported)
+
+	// 1d. Single oversized avatar (budget < one avatar) with no subsequent writes is evicted post-flight.
+	singleDir := t.TempDir()
+	singleStore := NewAvatarStore(singleDir, srv.Client())
+	defer singleStore.Close()
+	singleStore.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, 1)
+	_, _, _, ok = singleStore.GetOrFetch(context.Background(), "twitch", "oversized", "full", srv.URL+"/a.png", nil)
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		singleStore.mu.Lock()
+		settled := !singleStore.pruneScheduled && singleStore.diskBytesKnown
+		singleStore.mu.Unlock()
+		if !settled {
+			return false
+		}
+		total, sErr := sumValidAvatarDiskBytes(singleDir)
+		return sErr == nil && total == 0
+	}, 3*time.Second, 15*time.Millisecond, "single oversized avatar must be evicted post-flight without follow-up writes")
+
+	// 2. Clear() and Prune() preserve unrelated files, multi-suffix temp files, and symlinks.
+	setupContainmentFixture := func(t *testing.T) (cacheDir, outside, linkPath string, keepFiles []string, store *AvatarStore) {
+		t.Helper()
+		cacheDir = t.TempDir()
+		store = NewAvatarStore(cacheDir, srv.Client())
+		_, _, _, ok := store.GetOrFetch(context.Background(), "twitch", "validuser", "full", srv.URL+"/a.png", nil)
+		require.True(t, ok)
+
+		outside = filepath.Join(t.TempDir(), "outside.png")
+		require.NoError(t, os.WriteFile(outside, []byte("keep-outside"), 0o644))
+
+		oldTime := time.Now().Add(-2 * time.Hour)
+		keepFiles = []string{
+			filepath.Join(cacheDir, "full", "not-a-hex-stem.png"),
+			filepath.Join(cacheDir, "full", "0123456789abcdef0123456789abcdef.exe"),
+			filepath.Join(cacheDir, "full", "0123456789abcdef0123456789abcdef.png.backup.notes.tmp"),
+			filepath.Join(cacheDir, "thumb", "README.txt"),
+			filepath.Join(cacheDir, "meta", "notes.url"),
+			filepath.Join(cacheDir, "keep-root.tmp"),
+			filepath.Join(cacheDir, "0123456789abcdef0123456789abcdef.png.backup.notes.tmp"),
+		}
+		for _, kf := range keepFiles {
+			require.NoError(t, os.WriteFile(kf, []byte("keep"), 0o644))
+			require.NoError(t, os.Chtimes(kf, oldTime, oldTime))
+		}
+		linkPath = filepath.Join(cacheDir, "full", "0123456789abcdef0123456789abcdef.png")
+		if err := os.Symlink(outside, linkPath); err != nil {
+			linkPath = ""
+		}
+		return cacheDir, outside, linkPath, keepFiles, store
+	}
+
+	// 2a. Clear()
+	_, outsideC, linkC, keepC, clearStore := setupContainmentFixture(t)
+	defer clearStore.Close()
+	removed := clearStore.Clear()
+	require.GreaterOrEqual(t, removed, 1)
+	for _, kf := range keepC {
+		_, err := os.Stat(kf)
+		require.NoError(t, err, "Clear() must preserve unrelated file %s", kf)
+	}
+	if linkC != "" {
+		_, lerr := os.Lstat(linkC)
+		require.NoError(t, lerr, "Clear() must preserve symlink entry itself")
+	}
+	_, outsideErr := os.Stat(outsideC)
+	require.NoError(t, outsideErr, "Clear() must never follow symlinks outside cache root")
+
+	// 2b. Prune()
+	_, outsideP, linkP, keepP, pruneStore := setupContainmentFixture(t)
+	defer pruneStore.Close()
+	pruneStore.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, 1)
+	pruneStore.Prune()
+	for _, kf := range keepP {
+		_, err := os.Stat(kf)
+		require.NoError(t, err, "Prune() must preserve unrelated file %s", kf)
+	}
+	if linkP != "" {
+		_, lerr := os.Lstat(linkP)
+		require.NoError(t, lerr, "Prune() must preserve symlink entry itself")
+	}
+	_, outsideErr = os.Stat(outsideP)
+	require.NoError(t, outsideErr, "Prune() must never follow symlinks outside cache root")
+
+	// 2c. Symlinked subdirectory must be refused by Clear(), Prune(), Invalidate(), and downloadAndCache().
+	symRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	_, _, symStem, _ := normalizeAvatarPlatformUser("twitch", "symuser")
+	outsideAvatar := filepath.Join(outsideDir, symStem+".png")
+	require.NoError(t, os.WriteFile(outsideAvatar, pngA, 0o644))
+	symStore := NewAvatarStore(symRoot, srv.Client())
+	defer symStore.Close()
+	require.NoError(t, os.RemoveAll(filepath.Join(symRoot, "full")))
+	if err := os.Symlink(outsideDir, filepath.Join(symRoot, "full")); err == nil {
+		symStore.Clear()
+		symStore.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, 1)
+		symStore.Prune()
+		symStore.Invalidate("twitch", "symuser")
+		_, err = os.Stat(outsideAvatar)
+		require.NoError(t, err, "Clear()/Prune()/Invalidate() must refuse symlinked full/ subdirectory")
+
+		// downloadAndCache must not write through symlinked full/ directory either.
+		_, _, newStem, _ := normalizeAvatarPlatformUser("twitch", "symwrite")
+		_, _, _, _ = symStore.GetOrFetch(context.Background(), "twitch", "symwrite", "full", srv.URL+"/a.png", nil)
+		_, wErr := os.Stat(filepath.Join(outsideDir, newStem+".png"))
+		require.True(t, os.IsNotExist(wErr), "downloadAndCache must refuse symlinked full/ subdirectory")
+	}
+
+	// 3. Bounded worker pool drops excess queued async fetches without poisoning failedAt.
+	release := make(chan struct{})
+	blockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer blockSrv.Close()
+	qStore := NewAvatarStore(t.TempDir(), blockSrv.Client())
+	defer func() {
+		close(release)
+		qStore.Close()
+	}()
+	for i := range avatarWarmConcurrency + avatarFetchQueueCap + 32 {
+		user := "burst" + string(rune('a'+(i%26))) + string(rune('a'+((i/26)%26))) + string(rune('a'+((i/676)%26)))
+		qStore.Remember("twitch", user, blockSrv.URL+"/"+user+".png")
+	}
+	qStore.mu.Lock()
+	inFlightCount := len(qStore.inFlight)
+	poisonedCount := len(qStore.failedAt)
+	qStore.mu.Unlock()
+	require.LessOrEqual(t, inFlightCount, avatarWarmConcurrency+avatarFetchQueueCap)
+	require.Zero(t, poisonedCount, "dropped fetches on full queue must not poison failedAt")
+}
+
+func TestAvatarStore_CloseUnblocksQueuedGetOrFetch(t *testing.T) {
+	started := make(chan struct{}, avatarWarmConcurrency+2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	store := NewAvatarStore(t.TempDir(), srv.Client())
+	var relOnce sync.Once
+	releaseAll := func() { relOnce.Do(func() { close(release) }) }
+	defer store.Close()
+	defer releaseAll()
+
+	// Saturate all workers first.
+	for i := range avatarWarmConcurrency {
+		store.Remember("twitch", "worker"+string(rune('a'+i)), srv.URL+"/w")
+	}
+	for range avatarWarmConcurrency {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for workers to start")
+		}
+	}
+
+	// Queue synchronous GetOrFetch callers using context.Background().
+	const queuedCount = 6
+	doneCh := make(chan struct{}, queuedCount)
+	for i := range queuedCount {
+		user := "queued" + string(rune('a'+i))
+		go func() {
+			defer func() { doneCh <- struct{}{} }()
+			_, _, _, _ = store.GetOrFetch(context.Background(), "twitch", user, "full", srv.URL+"/"+user, nil)
+		}()
+	}
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return len(store.inFlight) >= avatarWarmConcurrency+queuedCount
+	}, 2*time.Second, 10*time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		store.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() hung waiting for workers/shutdown")
+	}
+	releaseAll()
+
+	for range queuedCount {
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Close() failed to unblock queued GetOrFetch(context.Background()) caller")
+		}
+	}
+	store.mu.Lock()
+	remaining := len(store.inFlight)
+	store.mu.Unlock()
+	require.Zero(t, remaining)
+}
+
+func TestAvatarStore_DownloadRejectsEmbeddedCredentialsAndSupersededFlight(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	store := NewAvatarStore(t.TempDir(), srv.Client())
+	defer store.Close()
+
+	badURL := "http://user:pass@" + strings.TrimPrefix(srv.URL, "http://") + "/a.png"
+	_, _, _, ok := store.GetOrFetch(context.Background(), "twitch", "creds", "full", badURL, nil)
+	require.False(t, ok)
+	require.Zero(t, hits.Load(), "downloadAndCache must reject embedded userinfo before sending request")
+
+	// Superseded stale flight (!genValid) must NOT notify subscribers when a newer flight is active.
+	_, _, stem, _ := normalizeAvatarPlatformUser("twitch", "superseded")
+	_, _, sentinelStem, _ := normalizeAvatarPlatformUser("twitch", "sentinel")
+	var notified atomic.Int32
+	sentinelSeen := make(chan struct{}, 1)
+	unsub := store.SubscribeUpdates(func(gotStem string, _ []byte, _ string, _ bool) {
+		if gotStem == stem {
+			notified.Add(1)
+		}
+		if gotStem == sentinelStem {
+			select {
+			case sentinelSeen <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsub()
+
+	staleFlight := &avatarInFlight{done: make(chan struct{}), startGen: 0}
+	liveFlight := &avatarInFlight{done: make(chan struct{}), startGen: 1}
+	store.mu.Lock()
+	store.stemGen[stem] = 1
+	store.inFlight[stem] = liveFlight
+	store.mu.Unlock()
+
+	store.finishFlight(stem, staleFlight, cachedAvatarBytes{}, cachedAvatarBytes{}, "", false, false, 0)
+	// Also emit a notice for stem at gen 0, then bump stemGen before notifyLoop drains,
+	// followed by a sentinel notice to prove notifyLoop processed everything queued.
+	store.mu.Lock()
+	store.emitUpdateLocked(avatarUpdateNotice{stem: stem, gen: 1, changed: true, thumbData: []byte("old"), etag: `"old"`})
+	store.stemGen[stem] = 2
+	store.emitUpdateLocked(avatarUpdateNotice{stem: sentinelStem, gen: 0})
+	store.mu.Unlock()
+	select {
+	case <-sentinelSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for notifyLoop to drain sentinel notice")
+	}
+	require.Zero(t, notified.Load(), "superseded stale flight and obsolete queued notice must not notify subscribers")
+	liveFlight.closeDone()
+
+	// Concurrent StartMaintenance + Close must never race on pruneWG.
+	for range 20 {
+		mStore := NewAvatarStore(t.TempDir(), srv.Client())
+		var wg sync.WaitGroup
+		wg.Go(func() { mStore.StartMaintenance() })
+		wg.Go(func() { mStore.Close() })
+		wg.Wait()
+	}
+
+	// Close() must wait for an in-flight subscriber callback to finish and never invoke callbacks after Close.
+	blockStore := NewAvatarStore(t.TempDir(), srv.Client())
+	subEntered := make(chan struct{})
+	releaseSub := make(chan struct{})
+	var subExited atomic.Bool
+	blockStore.SubscribeUpdates(func(_ string, _ []byte, _ string, _ bool) {
+		close(subEntered)
+		<-releaseSub
+		subExited.Store(true)
+	})
+	blockStore.mu.Lock()
+	blockStore.emitUpdateLocked(avatarUpdateNotice{stem: stem})
+	blockStore.mu.Unlock()
+	select {
+	case <-subEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subscriber callback to start")
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		blockStore.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+		t.Fatal("Close() returned while subscriber callback was still running")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(releaseSub)
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close() after subscriber exited")
+	}
+	require.True(t, subExited.Load())
+
+	// Async go Close() triggered from a subscriber callback must not deadlock.
+	reentStore := NewAvatarStore(t.TempDir(), srv.Client())
+	closedFromSub := make(chan struct{}, 1)
+	reentStore.SubscribeUpdates(func(_ string, _ []byte, _ string, _ bool) {
+		go func() {
+			reentStore.Close()
+			select {
+			case closedFromSub <- struct{}{}:
+			default:
+			}
+		}()
+	})
+	reentStore.mu.Lock()
+	reentStore.emitUpdateLocked(avatarUpdateNotice{stem: stem})
+	reentStore.mu.Unlock()
+	select {
+	case <-closedFromSub:
+	case <-time.After(3 * time.Second):
+		t.Fatal("async Close() from subscriber callback deadlocked")
+	}
+
+	// Over-budget triggerBudgetPrune must terminate promptly on persistent removal failure (no busy loop).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		pngBytes := makeTestPNG(t, 64, 64, color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF})
+		imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		}))
+		defer imgSrv.Close()
+		roDir := t.TempDir()
+		roStore := NewAvatarStore(roDir, imgSrv.Client())
+		defer roStore.Close()
+		_, _, _, ok = roStore.GetOrFetch(context.Background(), "twitch", "readonly", "full", imgSrv.URL+"/ro.png", nil)
+		require.True(t, ok)
+		_, _, roStem, _ := normalizeAvatarPlatformUser("twitch", "readonly")
+		fullDir := filepath.Join(roDir, "full")
+		roFile := filepath.Join(fullDir, roStem+".png")
+		require.NoError(t, os.Chmod(fullDir, 0o555))
+		t.Cleanup(func() { _ = os.Chmod(fullDir, 0o755) })
+		roStore.SetRetentionPolicy(24*time.Hour, 30*24*time.Hour, 1)
+		roStore.triggerBudgetPrune()
+		require.Eventually(t, func() bool {
+			roStore.mu.Lock()
+			defer roStore.mu.Unlock()
+			return !roStore.pruneScheduled
+		}, 2*time.Second, 10*time.Millisecond, "triggerBudgetPrune must exit instead of spinning on persistent removal error")
+		_, statErr := os.Stat(roFile)
+		require.NoError(t, statErr, "protected file must still exist after failed removal")
+		roStore.mu.Lock()
+		roKnown := roStore.diskBytesKnown
+		roStore.mu.Unlock()
+		require.False(t, roKnown, "failed removal must mark diskBytesKnown = false")
+	}
+
+	// Bounded notification queue under a blocked subscriber caps pendingNotices and delivers overflow signal.
+	ovStore := NewAvatarStore(t.TempDir(), srv.Client())
+	defer ovStore.Close()
+	ovEntered := make(chan struct{})
+	ovRelease := make(chan struct{})
+	var ovRelOnce sync.Once
+	releaseOv := func() { ovRelOnce.Do(func() { close(ovRelease) }) }
+	defer releaseOv() // LIFO: runs before ovStore.Close() so assertion failures never hang.
+	var ovSawOverflow atomic.Bool
+	ovStore.SubscribeUpdates(func(gotStem string, _ []byte, _ string, _ bool) {
+		if gotStem == "" {
+			ovSawOverflow.Store(true)
+			return
+		}
+		select {
+		case <-ovEntered:
+		default:
+			close(ovEntered)
+			<-ovRelease
+		}
+	})
+	ovStore.mu.Lock()
+	ovStore.emitUpdateLocked(avatarUpdateNotice{stem: "blocker", gen: 0})
+	ovStore.mu.Unlock()
+	select {
+	case <-ovEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for overflow blocker subscriber")
+	}
+	ovStore.mu.Lock()
+	for i := range avatarNotifyMaxPending + 50 {
+		ovStore.emitUpdateLocked(avatarUpdateNotice{stem: "s" + string(rune('a'+(i%26))) + string(rune('0'+(i/26))), gen: 0, changed: true, thumbData: []byte("x")})
+	}
+	pendingCount := len(ovStore.pendingNotices)
+	ovStore.mu.Unlock()
+	require.LessOrEqual(t, pendingCount, avatarNotifyMaxPending)
+	releaseOv()
+	require.Eventually(t, ovSawOverflow.Load, 2*time.Second, 10*time.Millisecond, "overflow sentinel must fire once subscriber unblocks")
+
+	// Saturated queue must still run an already-accepted flight.hasPending refresh inline instead of dropping it.
+	png1 := makeTestPNG(t, 16, 16, color.NRGBA{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF})
+	png2 := makeTestPNG(t, 16, 16, color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF})
+	satInlineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/v2.png" {
+			_, _ = w.Write(png2)
+			return
+		}
+		_, _ = w.Write(png1)
+	}))
+	defer satInlineSrv.Close()
+	satStore := NewAvatarStore(t.TempDir(), satInlineSrv.Client())
+	defer satStore.Close()
+	_, _, inlineStem, _ := normalizeAvatarPlatformUser("twitch", "inline")
+	inlineFlight := &avatarInFlight{
+		done:                 make(chan struct{}),
+		normURL:              normalizeAvatarSourceURL(satInlineSrv.URL + "/v1.png"),
+		pendingURL:           satInlineSrv.URL + "/v2.png",
+		pendingPreferResolve: false,
+		hasPending:           true,
+	}
+	satStore.mu.Lock()
+	satStore.workersStarted = true
+	satStore.inFlight[inlineStem] = inlineFlight
+	for range cap(satStore.jobs) {
+		satStore.jobs <- avatarFetchJob{stem: "filler", flight: &avatarInFlight{done: make(chan struct{})}}
+	}
+	satStore.mu.Unlock()
+	nextF, nextURL, nextRes, nextPref, _ := satStore.finishFlight(inlineStem, inlineFlight, cachedAvatarBytes{data: png1, contentType: "image/png"}, cachedAvatarBytes{}, inlineFlight.normURL, true, false, 0)
+	require.NotNil(t, nextF, "saturated queue must hand off pending refresh inline")
+	require.Equal(t, satInlineSrv.URL+"/v2.png", nextURL)
+	satStore.runFlight(context.Background(), inlineStem, nextF, nextURL, nextRes, nextPref, time.Now().Add(5*time.Second))
+	gotV2, _, okV2 := satStore.PeekCached("twitch", "inline", "full")
+	require.True(t, okV2)
+	require.Equal(t, png2, gotV2)
+
+	// Invalidate removing a legacy flat root PNG must not undercount remaining accounted files.
+	legDir := t.TempDir()
+	legStore := NewAvatarStore(legDir, satInlineSrv.Client())
+	defer legStore.Close()
+	_, _, _, ok = legStore.GetOrFetch(context.Background(), "twitch", "keepme", "full", satInlineSrv.URL+"/v1.png", nil)
+	require.True(t, ok)
+	_, _, _, ok = legStore.GetOrFetch(context.Background(), "twitch", "leguser", "full", satInlineSrv.URL+"/v1.png", nil)
+	require.True(t, ok)
+	_, _, legStem, _ := normalizeAvatarPlatformUser("twitch", "leguser")
+	require.NoError(t, os.WriteFile(filepath.Join(legDir, legStem+".png"), make([]byte, 50000), 0o644))
+	legStore.Invalidate("twitch", "leguser")
+	legActual, legErr := sumValidAvatarDiskBytes(legDir)
+	require.NoError(t, legErr)
+	legStore.mu.Lock()
+	legReported := legStore.diskBytes
+	legKnown := legStore.diskBytesKnown
+	legStore.mu.Unlock()
+	require.True(t, legKnown)
+	require.Equal(t, legActual, legReported, "legacy root file removal must not undercount remaining accounted files")
+
+	// Expired queued job deadline skips upstream HTTP and does not record failure cooldown.
+	var expHits atomic.Int32
+	expSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		expHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer expSrv.Close()
+	expStore := NewAvatarStore(t.TempDir(), expSrv.Client())
+	defer expStore.Close()
+	_, _, expStem, _ := normalizeAvatarPlatformUser("twitch", "expired")
+	expFlight := &avatarInFlight{done: make(chan struct{}), normURL: normalizeAvatarSourceURL(expSrv.URL + "/e.png")}
+	expStore.mu.Lock()
+	expStore.inFlight[expStem] = expFlight
+	expStore.mu.Unlock()
+	expStore.runFlight(context.Background(), expStem, expFlight, expSrv.URL+"/e.png", nil, false, time.Now().Add(-time.Second))
+	require.Zero(t, expHits.Load())
+	expStore.mu.Lock()
+	_, cooled := expStore.failedAt[expStem]
+	expStore.mu.Unlock()
+	require.False(t, cooled, "expired queued job must not poison failure cooldown")
+
+	// Over-budget finishFlight during an active prune sets prunePending instead of dropping the request.
+	ppStore := NewAvatarStore(t.TempDir(), satInlineSrv.Client())
+	defer ppStore.Close()
+	_, _, _, ok = ppStore.GetOrFetch(context.Background(), "twitch", "pp", "full", satInlineSrv.URL+"/v1.png", nil)
+	require.True(t, ok)
+	_, _, ppStem, _ := normalizeAvatarPlatformUser("twitch", "pp")
+	ppFlight := &avatarInFlight{done: make(chan struct{})}
+	ppStore.mu.Lock()
+	ppStore.maxDiskBytes = 1
+	ppStore.pruneScheduled = true
+	ppStore.prunePending = false
+	ppStore.inFlight[ppStem] = ppFlight
+	ppStore.mu.Unlock()
+	_, _, _, _, needPrunePP := ppStore.finishFlight(ppStem, ppFlight, cachedAvatarBytes{}, cachedAvatarBytes{}, "", false, false, 0)
+	require.False(t, needPrunePP)
+	ppStore.mu.Lock()
+	ppPending := ppStore.prunePending
+	ppStore.mu.Unlock()
+	require.True(t, ppPending, "over-budget flight settling during active prune must set prunePending")
+
+	// Missing managed subdirectories (full/thumb/meta) are recreated safely on write.
+	rmSubDir := t.TempDir()
+	rmSubStore := NewAvatarStore(rmSubDir, satInlineSrv.Client())
+	defer rmSubStore.Close()
+	for _, sub := range []string{"full", "thumb", "meta"} {
+		require.NoError(t, os.RemoveAll(filepath.Join(rmSubDir, sub)))
+	}
+	_, _, _, ok = rmSubStore.GetOrFetch(context.Background(), "twitch", "recreated", "thumb", satInlineSrv.URL+"/v1.png", nil)
+	require.True(t, ok)
+	for _, sub := range []string{"full", "thumb", "meta"} {
+		info, sErr := os.Stat(filepath.Join(rmSubDir, sub))
+		require.NoError(t, sErr, "missing subdir %s should be recreated", sub)
+		require.True(t, info.IsDir())
+	}
+
+	// Concurrent Close() callers both wait until teardown completes.
+	ccStore := NewAvatarStore(t.TempDir(), satInlineSrv.Client())
+	ccEntered := make(chan struct{})
+	ccRelease := make(chan struct{})
+	var ccRelOnce sync.Once
+	releaseCC := func() { ccRelOnce.Do(func() { close(ccRelease) }) }
+	defer releaseCC()
+	ccStore.SubscribeUpdates(func(_ string, _ []byte, _ string, _ bool) {
+		close(ccEntered)
+		<-ccRelease
+	})
+	ccStore.mu.Lock()
+	ccStore.emitUpdateLocked(avatarUpdateNotice{stem: "cc", gen: 0})
+	ccStore.mu.Unlock()
+	select {
+	case <-ccEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cc subscriber")
+	}
+	ccDone1 := make(chan struct{})
+	ccDone2 := make(chan struct{})
+	go func() { ccStore.Close(); close(ccDone1) }()
+	require.Eventually(t, func() bool {
+		ccStore.mu.Lock()
+		defer ccStore.mu.Unlock()
+		return ccStore.closed
+	}, 2*time.Second, 5*time.Millisecond)
+	go func() { ccStore.Close(); close(ccDone2) }()
+	select {
+	case <-ccDone2:
+		t.Fatal("second Close() returned before teardown finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+	releaseCC()
+	for _, ch := range []chan struct{}{ccDone1, ccDone2} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close() failed to finish after subscriber released")
+		}
+	}
+
+	// Coalesced changed + !changed notice delivers trailing terminal completion.
+	coalStore := NewAvatarStore(t.TempDir(), satInlineSrv.Client())
+	defer coalStore.Close()
+	coalBlock := make(chan struct{})
+	coalEntered := make(chan struct{})
+	var coalOnce sync.Once
+	releaseCoal := func() { coalOnce.Do(func() { close(coalBlock) }) }
+	defer releaseCoal()
+	var coalEvents []bool
+	var coalMu sync.Mutex
+	coalStore.SubscribeUpdates(func(gotStem string, _ []byte, _ string, changed bool) {
+		if gotStem == "coalblock" {
+			close(coalEntered)
+			<-coalBlock
+			return
+		}
+		if gotStem == "coalstem" {
+			coalMu.Lock()
+			coalEvents = append(coalEvents, changed)
+			coalMu.Unlock()
+		}
+	})
+	coalStore.mu.Lock()
+	coalStore.emitUpdateLocked(avatarUpdateNotice{stem: "coalblock", gen: 0})
+	coalStore.mu.Unlock()
+	select {
+	case <-coalEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalescing blocker")
+	}
+	coalStore.mu.Lock()
+	coalStore.emitUpdateLocked(avatarUpdateNotice{stem: "coalstem", gen: 0, changed: true, thumbData: png1, etag: `"e1"`})
+	coalStore.emitUpdateLocked(avatarUpdateNotice{stem: "coalstem", gen: 0, changed: false})
+	coalStore.mu.Unlock()
+	releaseCoal()
+	require.Eventually(t, func() bool {
+		coalMu.Lock()
+		defer coalMu.Unlock()
+		return len(coalEvents) == 2 && coalEvents[0] && !coalEvents[1]
+	}, 2*time.Second, 10*time.Millisecond, "coalesced changed + !changed must deliver trailing terminal completion")
+
+	// Clear() racing with an in-flight download holding diskMu prevents disk resurrection.
+	clrDir := t.TempDir()
+	clrEntered := make(chan struct{})
+	clrRelease := make(chan struct{})
+	var clrOnce sync.Once
+	releaseClr := func() { clrOnce.Do(func() { close(clrRelease) }) }
+	clrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(clrEntered)
+		<-clrRelease
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(png1)
+	}))
+	defer clrSrv.Close()
+	defer releaseClr()
+	clrStore := NewAvatarStore(clrDir, clrSrv.Client())
+	defer clrStore.Close()
+	clrFetchDone := make(chan struct{})
+	go func() {
+		defer close(clrFetchDone)
+		_, _, _, _ = clrStore.GetOrFetch(context.Background(), "twitch", "clruser", "full", clrSrv.URL+"/c.png", nil)
+	}()
+	select {
+	case <-clrEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for download handler")
+	}
+	clrStore.Clear()
+	releaseClr()
+	select {
+	case <-clrFetchDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cleared download")
+	}
+	waitForAvatarFlights(t, clrStore)
+	_, _, resurrected := clrStore.PeekCached("twitch", "clruser", "full")
+	require.False(t, resurrected, "Clear() must prevent in-flight download from resurrecting cleared avatar on disk")
+
+	// Symlinked subdirectory must not allow PeekCached/Has/touchLastSeen to read or touch external files.
+	symCacheDir := t.TempDir()
+	extDir := t.TempDir()
+	_, _, symStem, _ := normalizeAvatarPlatformUser("twitch", "symvictim")
+	extFile := filepath.Join(extDir, symStem+".png")
+	require.NoError(t, os.WriteFile(extFile, png1, 0o644))
+	oldMtime := time.Now().Add(-24 * time.Hour).Truncate(time.Second)
+	require.NoError(t, os.Chtimes(extFile, oldMtime, oldMtime))
+	require.NoError(t, os.RemoveAll(filepath.Join(symCacheDir, "thumb")))
+	if err := os.Symlink(extDir, filepath.Join(symCacheDir, "thumb")); err == nil {
+		symStore := NewAvatarStore(symCacheDir, satInlineSrv.Client())
+		defer symStore.Close()
+		require.False(t, symStore.Has("twitch", "symvictim"))
+		_, _, symHit := symStore.PeekCached("twitch", "symvictim", "thumb")
+		require.False(t, symHit, "PeekCached must not read through symlinked subdir")
+		symStore.touchLastSeen(symStem)
+		info, sErr := os.Stat(extFile)
+		require.NoError(t, sErr)
+		require.True(t, info.ModTime().Equal(oldMtime), "touchLastSeen must not Chtimes external file through symlinked subdir")
+	}
+
+	// removePendingNoticeLocked removes tombstones from pendingOrder so re-queued stems are not duplicated.
+	tombStore := NewAvatarStore(t.TempDir(), satInlineSrv.Client())
+	defer tombStore.Close()
+	tombStore.mu.Lock()
+	tombStore.updateSubs[1] = func(string, []byte, string, bool) {}
+	tombStore.pendingNotices["a"] = avatarUpdateNotice{stem: "a", gen: 1}
+	tombStore.pendingNotices["b"] = avatarUpdateNotice{stem: "b", gen: 1}
+	tombStore.pendingOrder = []string{"a", "b"}
+	tombStore.removePendingNoticeLocked("a")
+	tombOrder := append([]string(nil), tombStore.pendingOrder...)
+	tombStore.mu.Unlock()
+	require.Equal(t, []string{"b"}, tombOrder)
 }

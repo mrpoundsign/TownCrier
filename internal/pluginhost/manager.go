@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -305,6 +306,7 @@ type Manager struct {
 
 	opts       Options
 	httpClient *http.Client
+	wsDialer   func(ctx context.Context, network, addr string) (net.Conn, error)
 	kvStore    *KVStore
 	closed     bool
 
@@ -342,10 +344,18 @@ func NewManager(opts Options) *Manager {
 	}
 	return &Manager{
 		opts:       opts,
-		httpClient: &http.Client{Timeout: maxHTTPTimeout},
+		httpClient: newSafePluginHTTPClient(),
 		kvStore:    NewKVStore(kvPath),
 		entries:    make(map[string]*pluginEntry),
 	}
+}
+
+func (m *Manager) newPluginWSHub() *wsHub {
+	hub := newWSHub()
+	if m != nil && m.wsDialer != nil {
+		hub.dialer = m.wsDialer
+	}
+	return hub
 }
 
 // BaseDir returns the configured plugins base directory.
@@ -451,6 +461,9 @@ func (m *Manager) Close() error {
 
 	m.markWasmCacheClosed()
 	m.stopAllEntries()
+	if m.httpClient != nil {
+		m.httpClient.CloseIdleConnections()
+	}
 	cacheErr := m.closeWasmCompilationCache()
 	kvErr := m.kvStore.Close()
 	return errors.Join(cacheErr, kvErr)
@@ -671,7 +684,7 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 				runtime:    rt,
 				path:       path,
 				logs:       &logBuffer{},
-				ws:         newWSHub(),
+				ws:         m.newPluginWSHub(),
 			}
 			errEnt.setError(&pluginv1.APIError{
 				Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
@@ -751,7 +764,7 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 		path:       path,
 		state:      StatusError,
 		logs:       &logBuffer{},
-		ws:         newWSHub(),
+		ws:         m.newPluginWSHub(),
 	}
 	var startedBackend pluginBackend
 	defer func() {
@@ -838,7 +851,7 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 		path:       jsonPath,
 		state:      StatusError,
 		logs:       &logBuffer{},
-		ws:         newWSHub(),
+		ws:         m.newPluginWSHub(),
 	}
 	var startedBackend pluginBackend
 	defer func() {

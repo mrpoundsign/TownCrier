@@ -116,6 +116,7 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 			},
 		},
 	})
+	mgr.httpClient = httpSrv.Client()
 	defer func() { _ = mgr.Close() }()
 
 	require.NoError(t, mgr.Start())

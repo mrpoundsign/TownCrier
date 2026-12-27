@@ -387,3 +387,300 @@ func TestAvatarCacheWithStore_ExpirySurvivalETagAndClear(t *testing.T) {
 
 	cache.Close()
 }
+
+func TestAvatarCacheStoreRefreshRaceAndStandaloneSSRF(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	v1 := makeSolidTestPNG(t, 48, 48, color.NRGBA{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF})
+	v2 := makeSolidTestPNG(t, 48, 48, color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF})
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/v2.png" {
+			_, _ = w.Write(v2)
+			return
+		}
+		_, _ = w.Write(v1)
+	}))
+	defer srv.Close()
+
+	// 1. Standalone default client blocks loopback SSRF fetches before hitting server.
+	standalone := NewAvatarCache(t.TempDir(), nil)
+	defer standalone.Close()
+	standalone.fetchAndStore(avatarCacheStem("twitch:ssrf"), 0, srv.URL+"/v1.png", nil, nil)
+	require.Zero(t, hits.Load(), "standalone default AvatarCache client must block loopback")
+
+	// 2. Deterministic cold-cache loadFromStore vs handleStoreUpdate (!hasMem && len(waiters) == 0).
+	store := app.NewAvatarStore(t.TempDir(), srv.Client())
+	defer store.Close()
+	_, _, v1ETag, ok := store.GetOrFetch(context.Background(), "twitch", "racer", "thumb", srv.URL+"/v1.png", nil)
+	require.True(t, ok)
+
+	cache := NewAvatarCacheWithStore(store)
+	defer cache.Close()
+	stem := avatarCacheStem("twitch:racer")
+
+	peeked := make(chan struct{})
+	resume := make(chan struct{})
+	storeUpdated := make(chan struct{}, 4)
+	unsubObs := store.SubscribeUpdates(func(gotStem string, _ []byte, _ string, changed bool) {
+		if gotStem == stem && changed {
+			select {
+			case storeUpdated <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsubObs()
+
+	cache.onAfterPeekForTest = func(attempt int) {
+		if attempt == 0 {
+			close(peeked)
+			<-resume
+		}
+	}
+
+	gotCh := make(chan fyne.Resource, 1)
+	go func() {
+		gotCh <- cache.Load("twitch:racer", "", nil, "Racer", "twitch", nil)
+	}()
+
+	<-peeked
+	// Unrelated stem updates during a paused loadFromStore must NOT bump this stem's version.
+	for i := range 5 {
+		cache.handleStoreUpdate(avatarCacheStem("twitch:other"+string(rune('0'+i))), v2, `"other"`, true)
+	}
+	// While loadFromStore is paused with cold c.mem and stale v1 bytes, refresh store to v2
+	// so handleStoreUpdate runs through the !hasMem && len(waiters) == 0 branch.
+	store.Remember("twitch", "racer", srv.URL+"/v2.png")
+	var v2ETag string
+	select {
+	case <-storeUpdated:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for store update to v2")
+	}
+	_, v2ETag, ok = store.PeekCached("twitch", "racer", "thumb")
+	require.True(t, ok)
+	require.NotEqual(t, v1ETag, v2ETag)
+	// Give async notifyLoop a moment to invoke cache.handleStoreUpdate before resuming loadFromStore.
+	require.Eventually(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if al := cache.activeLoads[stem]; al != nil {
+			return al.version > 0
+		}
+		return false
+	}, 2*time.Second, 5*time.Millisecond)
+	close(resume)
+
+	gotRes := <-gotCh
+	require.NotNil(t, gotRes)
+	cache.mu.Lock()
+	memEntry := cache.mem[stem]
+	waitersAfter := len(cache.refreshWaiters[stem])
+	activeAfter := len(cache.activeLoads)
+	cache.mu.Unlock()
+	require.Equal(t, v2ETag, memEntry.etag, "cold-cache loadFromStore must NOT overwrite newer v2 with stale v1")
+	require.Zero(t, waitersAfter)
+	require.Zero(t, activeAfter, "activeLoads must be cleaned up when readers exit")
+
+	// 3. Dropped fetch on full UI queue dispatches fallback monogram to waiters instead of hanging.
+	qCache := NewAvatarCache(t.TempDir(), srv.Client())
+	defer qCache.Close()
+	qCache.mu.Lock()
+	qCache.workersStarted = true // keep queue deterministically full without draining filler jobs
+	for range cap(qCache.jobs) {
+		qCache.jobs <- avatarUIFetchJob{stem: "filler"}
+	}
+	qCache.mu.Unlock()
+	dropDone := make(chan fyne.Resource, 1)
+	qCache.Load("twitch:dropped", srv.URL+"/v1.png", nil, "Drop", "twitch", func(r fyne.Resource) {
+		dropDone <- r
+	})
+	select {
+	case fallback := <-dropDone:
+		require.NotNil(t, fallback)
+	case <-time.After(2 * time.Second):
+		t.Fatal("full UI queue must dispatch fallback resource instead of dropping callback")
+	}
+
+	// 4. Close() prevents late handleStoreUpdate from mutating cache state and Load after Close returns monogram.
+	cache.Close()
+	cache.handleStoreUpdate(stem, v1, `"late"`, true)
+	cache.mu.Lock()
+	closed := cache.closed
+	memAfterClose := cache.mem[stem]
+	cache.mu.Unlock()
+	require.True(t, closed)
+	require.Equal(t, v2ETag, memAfterClose.etag)
+	afterCloseRes := cache.Load("twitch:afterclose", srv.URL+"/v1.png", nil, "After", "twitch", nil)
+	require.NotNil(t, afterCloseRes)
+
+	// 5. Standalone AvatarCache rejects oversized source dimensions before full decode.
+	var bigBuf bytes.Buffer
+	bigImg := image.NewRGBA(image.Rect(0, 0, avatarStandaloneMaxSrcDim+1, 1))
+	require.NoError(t, png.Encode(&bigBuf, bigImg))
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(bigBuf.Bytes())
+	}))
+	defer bigSrv.Close()
+	bigCache := NewAvatarCache(t.TempDir(), bigSrv.Client())
+	defer bigCache.Close()
+	bigDone := make(chan struct{}, 1)
+	bigCache.Load("twitch:bigimg", bigSrv.URL+"/big.png", nil, "Big", "twitch", func(_ fyne.Resource) {
+		bigDone <- struct{}{}
+	})
+	bigStem := avatarCacheStem("twitch:bigimg")
+	require.Eventually(t, func() bool {
+		bigCache.mu.Lock()
+		defer bigCache.mu.Unlock()
+		_, failed := bigCache.failedAt[bigStem]
+		return failed
+	}, 2*time.Second, 10*time.Millisecond, "oversized standalone avatar must fail cleanly")
+	select {
+	case <-bigDone:
+		t.Fatal("oversized standalone avatar must not deliver a decoded image")
+	default:
+	}
+
+	// 6. Store overflow sentinel clears refreshWaiters and bumps activeLoads versions.
+	ovCache := NewAvatarCacheWithStore(store)
+	defer ovCache.Close()
+	ovStem := avatarCacheStem("twitch:overflow")
+	ovCache.mu.Lock()
+	ovCache.beginActiveLoadLocked(ovStem)
+	ovCache.refreshWaiters[ovStem] = []avatarFetchWaiter{{fn: func(_ fyne.Resource) {}}}
+	verBefore := ovCache.activeLoadVersionLocked(ovStem)
+	ovCache.mu.Unlock()
+	ovCache.handleStoreUpdate("", nil, "", false)
+	ovCache.mu.Lock()
+	verAfter := ovCache.activeLoadVersionLocked(ovStem)
+	waitersAfterOv := len(ovCache.refreshWaiters[ovStem])
+	ovCache.mu.Unlock()
+	ovCache.endActiveLoad(ovStem)
+	require.Greater(t, verAfter, verBefore)
+	require.Zero(t, waitersAfterOv)
+
+	// 7. Double retry-exhaustion during loadFromStore never returns nil or superseded snapshot.
+	retryStore := app.NewAvatarStore(t.TempDir(), srv.Client())
+	defer retryStore.Close()
+	_, _, _, ok = retryStore.GetOrFetch(context.Background(), "twitch", "retryuser", "thumb", srv.URL+"/v1.png", nil)
+	require.True(t, ok)
+	retryCache := NewAvatarCacheWithStore(retryStore)
+	defer retryCache.Close()
+	retryStem := avatarCacheStem("twitch:retryuser")
+	var peekHits atomic.Int32
+	retryCache.onAfterPeekForTest = func(_ int) {
+		peekHits.Add(1)
+		retryCache.handleStoreUpdate(retryStem, v1, `"stale-bump"`, false)
+	}
+	res := retryCache.Load("twitch:retryuser", "", nil, "RetryUser", "twitch", nil)
+	require.Equal(t, int32(2), peekHits.Load(), "both attempts must execute to reach retry exhaustion")
+	require.NotNil(t, res, "retry exhaustion must return monogram or validated mem, never nil")
+
+	// 8. Delayed thumbnail notice B must not consume a waiter registered observing B while newer
+	// refresh C is active, and does not strand the waiter when no follow-up flight is running.
+	dwEntered := make(chan struct{})
+	dwRelease := make(chan struct{})
+	var dwOnce sync.Once
+	releaseDW := func() { dwOnce.Do(func() { close(dwRelease) }) }
+	dwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(dwEntered)
+		<-dwRelease
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(v2)
+	}))
+	defer dwSrv.Close()
+	defer releaseDW()
+	dwStore := app.NewAvatarStore(t.TempDir(), dwSrv.Client())
+	defer dwStore.Close()
+	waitCache := NewAvatarCacheWithStore(dwStore)
+	defer waitCache.Close()
+	waitStem := avatarCacheStem("twitch:delayedwaiter")
+	dwStore.Remember("twitch", "delayedwaiter", dwSrv.URL+"/c.png")
+	select {
+	case <-dwEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active refresh C to start")
+	}
+	gotWaiterCh := make(chan fyne.Resource, 2)
+	waitCache.mu.Lock()
+	waitCache.refreshWaiters[waitStem] = []avatarFetchWaiter{{
+		fn:           func(r fyne.Resource) { gotWaiterCh <- r },
+		observedETag: `"etagB"`,
+	}}
+	waitCache.mu.Unlock()
+	waitCache.handleStoreUpdate(waitStem, v1, `"etagB"`, true)
+	select {
+	case <-gotWaiterCh:
+		t.Fatal("delayed notice matching observedETag must NOT consume waiter while newer refresh is active")
+	default:
+	}
+	waitCache.handleStoreUpdate(waitStem, v2, `"etagC"`, true)
+	select {
+	case r := <-gotWaiterCh:
+		require.NotNil(t, r)
+		require.Contains(t, r.Name(), "etagC")
+	case <-time.After(time.Second):
+		t.Fatal("newer refresh ETag must deliver to preserved waiter")
+	}
+	releaseDW()
+	require.Eventually(t, func() bool { return !dwStore.HasActiveFlight(waitStem) }, 2*time.Second, 10*time.Millisecond)
+	_, realETag, okReal := dwStore.PeekCached("twitch", "delayedwaiter", "thumb")
+	require.True(t, okReal)
+	orphanCh := make(chan fyne.Resource, 1)
+	waitCache.mu.Lock()
+	waitCache.refreshWaiters[waitStem] = []avatarFetchWaiter{{
+		fn:           func(r fyne.Resource) { orphanCh <- r },
+		observedETag: realETag,
+	}}
+	waitCache.mu.Unlock()
+	waitCache.handleStoreUpdate(waitStem, v2, realETag, true)
+	select {
+	case r := <-orphanCh:
+		require.NotNil(t, r)
+	case <-time.After(time.Second):
+		t.Fatal("settled same-ETag notice with no active flight must release waiter instead of stranding it")
+	}
+
+	// 9. finishFetch with superseded startGen must still dispatch current mem or fallback to inFlight waiters.
+	mmCache := NewAvatarCacheWithStore(store)
+	defer mmCache.Close()
+	mmStem := avatarCacheStem("twitch:mismatch")
+	mmFallback := generateMonogramAvatarResource("Mismatch", "twitch")
+	mmGot := make(chan fyne.Resource, 1)
+	mmCache.mu.Lock()
+	mmCache.stemGen[mmStem] = 2
+	mmCache.inFlight[mmStem] = []avatarFetchWaiter{{fn: func(r fyne.Resource) { mmGot <- r }}}
+	mmCache.mu.Unlock()
+	mmCache.finishFetch(mmStem, 1, nil, "", mmFallback)
+	select {
+	case r := <-mmGot:
+		require.Equal(t, mmFallback, r)
+	case <-time.After(time.Second):
+		t.Fatal("gen-mismatched finishFetch must dispatch current mem or fallback instead of dropping waiters")
+	}
+
+	// 10. Delayed store notification with a superseded ETag must not regress c.mem[stem].
+	staleStore := app.NewAvatarStore(t.TempDir(), srv.Client())
+	defer staleStore.Close()
+	_, _, _, ok = staleStore.GetOrFetch(context.Background(), "twitch", "staleetag", "thumb", srv.URL+"/v2.png", nil)
+	require.True(t, ok)
+	staleCache := NewAvatarCacheWithStore(staleStore)
+	defer staleCache.Close()
+	staleStem := avatarCacheStem("twitch:staleetag")
+	curRes := staleCache.Load("twitch:staleetag", "", nil, "StaleETag", "twitch", nil)
+	require.NotNil(t, curRes)
+	staleCache.mu.Lock()
+	curETag := staleCache.mem[staleStem].etag
+	staleCache.mu.Unlock()
+	staleCache.handleStoreUpdate(staleStem, v1, `"obsolete-etag"`, true)
+	staleCache.mu.Lock()
+	afterETag := staleCache.mem[staleStem].etag
+	staleCache.mu.Unlock()
+	require.Equal(t, curETag, afterETag, "delayed superseded notification must not regress c.mem")
+}

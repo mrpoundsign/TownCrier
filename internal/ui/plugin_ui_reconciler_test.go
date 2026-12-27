@@ -7,6 +7,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk/ui"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
@@ -132,6 +134,7 @@ func TestPluginImageCacheFetchAndAllowlist(t *testing.T) {
 	defer srv.Close()
 
 	cache := NewPluginImageCache(srv.Client())
+	defer cache.Close()
 	cache.allowHTTP = true
 
 	// Disallowed host fails fast
@@ -163,7 +166,378 @@ func TestPluginImageCacheFetchAndAllowlist(t *testing.T) {
 	})
 	require.NotNil(t, syncHit)
 	_ = fyne.NewSize(4, 4)
+
+	// Redirect to a disallowed host is blocked without hitting target server.
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer targetSrv.Close()
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/secret.png", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	redirCache := NewPluginImageCache(redirSrv.Client())
+	defer redirCache.Close()
+	redirCache.allowHTTP = true
+	redirDone := make(chan error, 1)
+	redirCache.Fetch(redirSrv.URL+"/start.png", []string{"127.0.0.1:*"}, true, func(_ image.Image, err error) {
+		redirDone <- err
+	})
+	select {
+	case rErr := <-redirDone:
+		require.NoError(t, rErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for allowed redirect fetch")
+	}
+	targetHits.Store(0)
+	_, _, _, denyErr := redirCache.downloadAndDecode(redirSrv.URL+"/start.png", []string{"example.com"}, true)
+	require.Error(t, denyErr)
+	require.Zero(t, targetHits.Load(), "redirect to disallowed host must be blocked")
+
+	// Deterministic concurrent cross-plugin redirect allowlist isolation + same-policy fan-out.
+	barrierEntered := make(chan struct{}, 2)
+	barrierRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseBarrier := func() { releaseOnce.Do(func() { close(barrierRelease) }) }
+	barrierRedirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		barrierEntered <- struct{}{}
+		<-barrierRelease
+		http.Redirect(w, r, targetSrv.URL+"/secret.png", http.StatusFound)
+	}))
+	defer barrierRedirSrv.Close()
+	defer releaseBarrier() // LIFO: runs before barrierRedirSrv.Close() so failures cannot hang.
+
+	redirURL, err := url.Parse(barrierRedirSrv.URL)
+	require.NoError(t, err)
+	targetURL, err := url.Parse(targetSrv.URL)
+	require.NoError(t, err)
+	isoCache := NewPluginImageCache(barrierRedirSrv.Client())
+	defer isoCache.Close()
+	isoCache.allowHTTP = true
+
+	targetHits.Store(0)
+	doneA := make(chan error, 1)
+	doneA2 := make(chan error, 1)
+	doneB := make(chan error, 1)
+	isoCache.Fetch(barrierRedirSrv.URL+"/iso.png", []string{redirURL.Host, targetURL.Host}, true, func(_ image.Image, e error) {
+		doneA <- e
+	})
+	select {
+	case <-barrierEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for plugin A to enter barrier")
+	}
+	// Plugin A is actively in-flight; start same-policy waiter A2 and restricted Plugin B.
+	isoCache.Fetch(barrierRedirSrv.URL+"/iso.png", []string{targetURL.Host, redirURL.Host}, true, func(_ image.Image, e error) {
+		doneA2 <- e
+	})
+	isoCache.Fetch(barrierRedirSrv.URL+"/iso.png", []string{redirURL.Host}, true, func(_ image.Image, e error) {
+		doneB <- e
+	})
+	select {
+	case <-barrierEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for plugin B to enter barrier")
+	}
+	releaseBarrier()
+
+	require.NoError(t, <-doneA, "plugin A with both hosts allowed should succeed")
+	require.NoError(t, <-doneA2, "same-policy plugin A2 should fan out and succeed")
+	require.ErrorIs(t, <-doneB, errPluginImageRedirectBlocked, "plugin B without redirect target allowed must fail concurrently")
+	require.Equal(t, int32(1), targetHits.Load(), "same-policy fan-out should hit target exactly once")
+
+	// Sequential cache hit must also re-validate cached redirect authorities.
+	var seqErr error
+	isoCache.Fetch(barrierRedirSrv.URL+"/iso.png", []string{redirURL.Host}, true, func(_ image.Image, e error) {
+		seqErr = e
+	})
+	require.ErrorIs(t, seqErr, errPluginImageRedirectBlocked, "cached redirected image must be rejected for caller without target host")
+
+	// Oversized source image dimensions rejected before full decode.
+	var bigBuf bytes.Buffer
+	bigImg := image.NewRGBA(image.Rect(0, 0, pluginImageMaxSrcDim+1, 1))
+	require.NoError(t, png.Encode(&bigBuf, bigImg))
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(bigBuf.Bytes())
+	}))
+	defer bigSrv.Close()
+	bigCache := NewPluginImageCache(bigSrv.Client())
+	defer bigCache.Close()
+	bigCache.allowHTTP = true
+	_, _, _, bigErr := bigCache.downloadAndDecode(bigSrv.URL+"/big.png", nil, false)
+	require.Error(t, bigErr)
+	require.Contains(t, bigErr.Error(), "bounds")
+
+	// Empty-host URL rejected synchronously before inflight.
+	var emptyHostErr error
+	isoCache.Fetch("https:///missing-host", nil, false, func(_ image.Image, e error) {
+		emptyHostErr = e
+	})
+	require.ErrorIs(t, emptyHostErr, netguard.ErrInvalidOutboundURL)
+
+	// Error redaction: malformed/credentialed redirects must not leak credentials or query tokens.
+	leakRedirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "https://secretuser:secretpass@[::1]:bad/?token=supersecret")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer leakRedirSrv.Close()
+	leakCache := NewPluginImageCache(leakRedirSrv.Client())
+	defer leakCache.Close()
+	leakCache.allowHTTP = true
+	_, _, _, leakErr := leakCache.downloadAndDecode(leakRedirSrv.URL+"/start?token=reqsecret", nil, false)
+	require.Error(t, leakErr)
+	require.NotContains(t, leakErr.Error(), "secretuser")
+	require.NotContains(t, leakErr.Error(), "secretpass")
+	require.NotContains(t, leakErr.Error(), "supersecret")
+	require.NotContains(t, leakErr.Error(), "reqsecret")
+
+	// Queue saturation, per-key waiter cap, and Close() waiter notification.
+	satEntered := make(chan struct{}, pluginImageMaxConcurrency+2)
+	satRelease := make(chan struct{})
+	var satOnce sync.Once
+	releaseSat := func() { satOnce.Do(func() { close(satRelease) }) }
+	satSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		satEntered <- struct{}{}
+		<-satRelease
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer satSrv.Close()
+	defer releaseSat() // LIFO: runs before satSrv.Close().
+	satCache := NewPluginImageCache(satSrv.Client())
+	satCache.allowHTTP = true
+
+	satURL := satSrv.URL + "/item-0.png"
+	closedWaiter := make(chan error, 1)
+	satCache.Fetch(satURL, nil, false, func(_ image.Image, e error) { closedWaiter <- e })
+	for i := 1; i < pluginImageMaxConcurrency; i++ {
+		satCache.Fetch(satSrv.URL+"/item-"+string(rune('0'+i))+".png", nil, false, nil)
+	}
+	for range pluginImageMaxConcurrency {
+		select {
+		case <-satEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for workers to saturate")
+		}
+	}
+	// Per-key waiter cap on saturated key (item-0 already has 1 waiter).
+	for range pluginImageMaxWaiters - 1 {
+		satCache.Fetch(satURL, nil, false, func(_ image.Image, _ error) {})
+	}
+	var waiterCapErr error
+	satCache.Fetch(satURL, nil, false, func(_ image.Image, e error) { waiterCapErr = e })
+	require.ErrorIs(t, waiterCapErr, errPluginImageWaitersFull)
+
+	// Fill bounded queue and confirm next distinct URL fails fast.
+	for i := range pluginImageQueueCap {
+		satCache.Fetch(satSrv.URL+"/q/"+string(rune('a'+(i%26)))+string(rune('0'+(i/26)))+".png", nil, false, nil)
+	}
+	var queueFullErr error
+	satCache.Fetch(satSrv.URL+"/overflow.png", nil, false, func(_ image.Image, e error) { queueFullErr = e })
+	require.ErrorIs(t, queueFullErr, errPluginImageQueueFull)
+
+	// Close() cancels in-flight/queued fetches and notifies pending waiters.
+	satCache.Close()
+	releaseSat()
+	select {
+	case cErr := <-closedWaiter:
+		require.Error(t, cErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close() to settle pending waiter")
+	}
+	var afterCloseErr error
+	satCache.Fetch(satSrv.URL+"/after.png", nil, false, func(_ image.Image, e error) { afterCloseErr = e })
+	require.ErrorIs(t, afterCloseErr, errPluginImageCacheClosed)
+
+	// Default NewPluginImageCache(nil) blocks loopback via netguard.
+	targetHits.Store(0)
+	safeCache := NewPluginImageCache(nil)
+	defer safeCache.Close()
+	safeCache.allowHTTP = true
+	_, _, _, ssrfErr := safeCache.downloadAndDecode(targetSrv.URL+"/secret.png", []string{"127.0.0.1:*"}, true)
+	require.ErrorIs(t, ssrfErr, netguard.ErrBlockedOutboundIP)
+	require.Zero(t, targetHits.Load())
+
+	// Callback synchronously calling Close() must not deadlock.
+	cbCloseCache := NewPluginImageCache(srv.Client())
+	cbCloseCache.allowHTTP = true
+	cbCloseDone := make(chan struct{}, 1)
+	cbCloseCache.Fetch(srv.URL+"/close-in-cb.png", nil, false, func(_ image.Image, _ error) {
+		cbCloseCache.Close()
+		cbCloseDone <- struct{}{}
+	})
+	select {
+	case <-cbCloseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() invoked from Fetch callback deadlocked")
+	}
+
+	// Non-2xx HTTP reason phrase must not leak server-controlled text.
+	statusClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Status:     "500 secret=leakme",
+				Body:       http.NoBody,
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	statusCache := NewPluginImageCache(statusClient)
+	defer statusCache.Close()
+	statusCache.allowHTTP = true
+	_, _, _, statusErr := statusCache.downloadAndDecode("http://127.0.0.1/status.png", nil, false)
+	require.Error(t, statusErr)
+	require.Contains(t, statusErr.Error(), "500")
+	require.NotContains(t, statusErr.Error(), "leakme")
+
+	// Ambiguous policy delimiters and enforcement mode cannot collide.
+	k1 := pluginImagePolicyKey("https://example.com/a.png", []string{"a.com\x00b.com"}, true)
+	k2 := pluginImagePolicyKey("https://example.com/a.png", []string{"a.com", "b.com"}, true)
+	k3 := pluginImagePolicyKey("https://example.com/a.png", []string{"a|b"}, true)
+	k4 := pluginImagePolicyKey("https://example.com/a.png", []string{"a", "b"}, true)
+	k5 := pluginImagePolicyKey("https://example.com/a.png", nil, false)
+	k6 := pluginImagePolicyKey("https://example.com/a.png", nil, true)
+	require.NotEqual(t, k1, k2)
+	require.NotEqual(t, k3, k4)
+	require.NotEqual(t, k5, k6)
+
+	// Successful fetch completing concurrently with Close() returns errPluginImageCacheClosed exactly once.
+	raceEntered := make(chan struct{})
+	releaseRace := make(chan struct{})
+	raceClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			close(raceEntered)
+			<-releaseRace
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Body:       ioNopCloser(bytes.NewReader(buf.Bytes())),
+				Header:     http.Header{"Content-Type": []string{"image/png"}},
+			}, nil
+		}),
+	}
+	raceCache := NewPluginImageCache(raceClient)
+	raceCache.allowHTTP = true
+	var raceCalls atomic.Int32
+	raceErrCh := make(chan error, 1)
+	raceCache.Fetch("http://127.0.0.1/race.png", nil, false, func(_ image.Image, e error) {
+		raceCalls.Add(1)
+		raceErrCh <- e
+	})
+	<-raceEntered
+	closeDone := make(chan struct{})
+	go func() {
+		raceCache.Close()
+		close(closeDone)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(releaseRace)
+	<-closeDone
+	select {
+	case rErr := <-raceErrCh:
+		require.ErrorIs(t, rErr, errPluginImageCacheClosed)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for closed fetch callback")
+	}
+	time.Sleep(20 * time.Millisecond)
+	require.Equal(t, int32(1), raceCalls.Load(), "callback must fire exactly once")
+
+	// Blocked dispatcher bounds deliverQueue + inflight at pluginImageMaxOutstanding.
+	dispEntered := make(chan struct{})
+	dispRelease := make(chan struct{})
+	dispCache := NewPluginImageCache(srv.Client())
+	dispCache.allowHTTP = true
+	var dispOnce sync.Once
+	releaseDisp := func() { dispOnce.Do(func() { close(dispRelease) }) }
+	defer releaseDisp()
+	defer dispCache.Close()
+
+	dispCache.Fetch(srv.URL+"/disp-blocker.png", nil, false, func(_ image.Image, _ error) {
+		close(dispEntered)
+		<-dispRelease
+	})
+	select {
+	case <-dispEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for dispatcher callback to block")
+	}
+	var gotSatErr atomic.Int32
+	for i := range pluginImageMaxOutstanding + 10 {
+		dispCache.Fetch(srv.URL+"/disp-"+string(rune('a'+(i%26)))+string(rune('0'+(i/26)))+".png", nil, false, func(_ image.Image, e error) {
+			if e == errPluginImageQueueFull {
+				gotSatErr.Add(1)
+			}
+		})
+	}
+	require.Eventually(t, func() bool {
+		dispCache.mu.Lock()
+		n := len(dispCache.deliverQueue) + len(dispCache.inflight)
+		dispCache.mu.Unlock()
+		return n <= pluginImageMaxOutstanding
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Positive(t, gotSatErr.Load(), "blocked dispatcher must trigger admission saturation")
+	releaseDisp()
+
+	// Concurrent Close() callers both wait until teardown completes.
+	ccEntered := make(chan struct{})
+	ccRelease := make(chan struct{})
+	var ccOnce sync.Once
+	releaseCC := func() { ccOnce.Do(func() { close(ccRelease) }) }
+	ccClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			close(ccEntered)
+			<-ccRelease
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
+		}),
+	}
+	ccCache := NewPluginImageCache(ccClient)
+	ccCache.allowHTTP = true
+	defer releaseCC()
+	ccCache.Fetch("http://127.0.0.1/cc.png", nil, false, nil)
+	select {
+	case <-ccEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for concurrent Close() fetch to start")
+	}
+	ccDone1 := make(chan struct{})
+	ccDone2 := make(chan struct{})
+	go func() { ccCache.Close(); close(ccDone1) }()
+	require.Eventually(t, func() bool {
+		ccCache.mu.Lock()
+		defer ccCache.mu.Unlock()
+		return ccCache.closed
+	}, 2*time.Second, 5*time.Millisecond)
+	go func() { ccCache.Close(); close(ccDone2) }()
+	select {
+	case <-ccDone2:
+		t.Fatal("second PluginImageCache.Close() returned before teardown finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+	releaseCC()
+	for _, ch := range []chan struct{}{ccDone1, ccDone2} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("PluginImageCache.Close() failed to complete")
+		}
+	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func ioNopCloser(r *bytes.Reader) *nopCloserReader { return &nopCloserReader{Reader: r} }
+
+type nopCloserReader struct{ *bytes.Reader }
+
+func (n *nopCloserReader) Close() error { return nil }
 
 func TestPluginUIReconcilerApplySnapshotPreservesCanvasFocusAndCursor(t *testing.T) {
 	a := test.NewApp()

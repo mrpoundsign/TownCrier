@@ -3,11 +3,13 @@ package pluginhost
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,9 +57,22 @@ func TestWSHubValidationAndLimits(t *testing.T) {
 	require.NotNil(t, errScheme)
 	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, errScheme.GetCode())
 
-	errDenied := hub.Connect([]string{"127.0.0.1:*"}, true, &pluginv1.WSConnectRequest{ConnId: "a", Url: "ws://10.0.0.5:14564"})
+	errDenied := hub.Connect([]string{"127.0.0.1:*"}, true, &pluginv1.WSConnectRequest{ConnId: "a", Url: "ws://10.0.0.5:14564/?token=wssecret"})
 	require.NotNil(t, errDenied)
 	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, errDenied.GetCode())
+	require.NotContains(t, errDenied.GetMessage(), "wssecret")
+
+	errCreds := hub.Connect([]string{"example.com"}, true, &pluginv1.WSConnectRequest{ConnId: "a", Url: "wss://user:secretpass@example.com/?token=wssecret"})
+	require.NotNil(t, errCreds)
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, errCreds.GetCode())
+	require.NotContains(t, errCreds.GetMessage(), "secretpass")
+	require.NotContains(t, errCreds.GetMessage(), "wssecret")
+
+	errMalformed := hub.Connect([]string{"example.com"}, true, &pluginv1.WSConnectRequest{ConnId: "a", Url: "wss://user:secretpass@[::1]:bad/?token=wssecret"})
+	require.NotNil(t, errMalformed)
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, errMalformed.GetCode())
+	require.NotContains(t, errMalformed.GetMessage(), "secretpass")
+	require.NotContains(t, errMalformed.GetMessage(), "wssecret")
 
 	errSendNotFound := hub.Send(&pluginv1.WSSendRequest{ConnId: "missing", Text: "hi"})
 	require.NotNil(t, errSendNotFound)
@@ -66,6 +81,37 @@ func TestWSHubValidationAndLimits(t *testing.T) {
 	errTooBig := hub.Send(&pluginv1.WSSendRequest{ConnId: "a", Text: strings.Repeat("x", maxWSMessageBytes+1)})
 	require.NotNil(t, errTooBig)
 	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, errTooBig.GetCode())
+}
+
+func TestWSHubBlocksPrivateAndLoopbackIPs(t *testing.T) {
+	t.Parallel()
+	var conns atomic.Int32
+	wsSrv := httptest.NewServer(websocket.Handler(func(c *websocket.Conn) {
+		conns.Add(1)
+		_ = c.Close()
+	}))
+	defer wsSrv.Close()
+
+	hub := newWSHub()
+	defer func() {
+		hub.Stop()
+		hub.Wait()
+	}()
+
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	require.Nil(t, hub.Connect([]string{"127.0.0.1:*"}, true, &pluginv1.WSConnectRequest{
+		ConnId: "ssrf",
+		Url:    wsURL,
+	}))
+	select {
+	case ev := <-hub.eventCh:
+		require.Equal(t, pluginv1.WSEventKind_WS_EVENT_KIND_ERROR, ev.GetKind())
+		require.Contains(t, ev.GetError(), "blocked IP")
+		require.NotContains(t, ev.GetError(), "127.0.0.1")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSRF WS error event")
+	}
+	require.Zero(t, conns.Load(), "default wsHub dialer must block loopback before TCP connect")
 }
 
 type recordedWSEvent struct {
@@ -131,6 +177,7 @@ func TestWasmPluginWebSocketLifecycleEndToEnd(t *testing.T) {
 			GetConfig:  func() *config.Config { return cfg.Clone() },
 		},
 	})
+	mgr.wsDialer = (&net.Dialer{Timeout: wsDialTimeout}).DialContext
 	require.NoError(t, mgr.Start())
 	defer func() { _ = mgr.Close() }()
 

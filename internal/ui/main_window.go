@@ -412,6 +412,12 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		}
 		mw.flushPendingVolumeSave()
 		mw.closeAllPluginTabs()
+		if mw.pluginImageCache != nil {
+			mw.pluginImageCache.Close()
+		}
+		if mw.settingsTab != nil && mw.settingsTab.pluginSubImageCache != nil {
+			mw.settingsTab.pluginSubImageCache.Close()
+		}
 		if mw.tabDeck != nil {
 			mw.tabDeck.Dispose()
 		}
@@ -481,6 +487,12 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		}
 		mw.flushPendingVolumeSave()
 		mw.closeAllPluginTabs()
+		if mw.pluginImageCache != nil {
+			mw.pluginImageCache.Close()
+		}
+		if mw.settingsTab != nil && mw.settingsTab.pluginSubImageCache != nil {
+			mw.settingsTab.pluginSubImageCache.Close()
+		}
 		if mw.tabDeck != nil {
 			mw.tabDeck.Dispose()
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
@@ -676,5 +678,30 @@ func TestEmoteCacheStaticLRUEviction(t *testing.T) {
 	}
 	if _, ok := cache.mem[emoteCacheStem(u1)]; !ok {
 		t.Fatal("expected MRU static emote u1 to remain cached")
+	}
+}
+
+func TestEmoteCacheDefaultClientBlocksSSRFAndBadSchemes(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("not-reached"))
+	}))
+	defer srv.Close()
+
+	cache := NewEmoteCache(t.TempDir(), nil)
+	defer cache.Close()
+
+	if _, err := cache.downloadEmoteBytes(srv.URL + "/emote.png"); !errors.Is(err, netguard.ErrBlockedOutboundIP) {
+		t.Fatalf("expected ErrBlockedOutboundIP from default EmoteCache client, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 hits to loopback server, got %d", hits.Load())
+	}
+	for _, bad := range []string{"file:///etc/passwd", "https://user:pass@example.com/e.png"} {
+		if _, err := cache.downloadEmoteBytes(bad); !errors.Is(err, netguard.ErrInvalidOutboundURL) {
+			t.Fatalf("expected ErrInvalidOutboundURL for %q, got %v", bad, err)
+		}
 	}
 }
