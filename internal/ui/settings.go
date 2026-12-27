@@ -336,9 +336,10 @@ type SettingsView struct {
 	wsOverlayCustomEntry                 *ScrollPassEntry
 	wsOverlayCustomRow                   *fyne.Container
 	wsRevealOverlayBtn                   *widget.Button
+	wsListenCtrl                         *ListenHostControl
 	wsListenSelect                       *widget.Select
 	wsListenMap                          map[string]string
-	wsCustomHostRow                      *fyne.Container
+	wsCustomHostRow                      fyne.CanvasObject
 	wsRevealNetBtn                       *widget.Button
 	wsApplyNetBtn                        *widget.Button
 	wsLANAuthWarnRow                     *fyne.Container

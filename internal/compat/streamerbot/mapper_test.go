@@ -2,6 +2,7 @@ package streamerbot
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
@@ -1269,4 +1270,709 @@ func TestCommunityAuditNumericSubActionsTriggersAndRemapping(t *testing.T) {
 			require.Equal(t, newTargetActID, a.SubActions[38].Target)
 		}
 	}
+}
+
+func TestMapPackageQuarantinesHTTPRequestAndFileIO(t *testing.T) {
+	t.Parallel()
+	rawJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-risky",
+				"name": "Risky Steps",
+				"subActions": [
+					{"id": "h1", "type": 1007, "enabled": true, "method": "POST", "url": "https://example.com/hook", "headers": {"X-Auth": "secret"}},
+					{"id": "h-dis", "type": 1007, "enabled": false, "method": "POST", "url": "https://example.com/dormant"},
+					{"id": "h-empty", "type": 1007, "enabled": true, "method": "GET", "url": ""},
+					{"id": "d1", "type": 7001, "enabled": true, "webhookUrl": "https://discord.com/api/webhooks/1/2", "message": "hi"},
+					{"id": "d-dis", "type": 7001, "enabled": false, "webhookUrl": "https://discord.com/api/webhooks/3/4", "message": "dormant"},
+					{"id": "f1", "type": 1006, "enabled": true, "file": "C:\\secrets.txt", "variableName": "data"},
+					{"id": "f-empty", "type": 1006, "enabled": true, "file": ""},
+					{"id": "p1", "type": 6, "enabled": true, "program": "cmd.exe", "arguments": "/c whoami"},
+					{"id": "if1", "type": 120, "enabled": true, "input": "x", "operation": 0, "value": "1", "subActions": [
+						{"id": "f2", "type": 1039, "enabled": true, "file": "C:\\flag.txt", "variableName": "exists"},
+						{"id": "f2-dis", "type": 1039, "enabled": false, "file": "C:\\dormant.txt", "variableName": "dormant"}
+					]}
+				]
+			}]
+		}
+	}`
+
+	pkg, err := DecodeString(rawJSON)
+	require.NoError(t, err)
+
+	res := MapPackage(pkg, MapOptions{})
+	// Only the 4 originally-enabled AND complete steps (h1, d1, f1, f2) are eligible for opt-in.
+	require.Equal(t, 4, res.Summary.QuarantinedSteps)
+	require.Len(t, res.Actions, 1)
+	act := res.Actions[0]
+	require.Equal(t, 4, act.QuarantinedSteps)
+	require.Len(t, act.Action.SubActions, 9)
+
+	// Verify mapped statuses, notes, and disabled defaults.
+	require.False(t, act.Action.SubActions[0].Enabled)
+	require.Equal(t, StatusSupported, act.SubActionReports[0].Status)
+	require.Contains(t, act.SubActionReports[0].Note, "disabled pending security review")
+
+	require.False(t, act.Action.SubActions[1].Enabled)
+	require.Equal(t, "disabled in source export", act.SubActionReports[1].Note)
+
+	require.False(t, act.Action.SubActions[2].Enabled)
+	require.Equal(t, StatusPartial, act.SubActionReports[2].Status)
+	require.Contains(t, act.SubActionReports[2].Note, "missing request URL")
+
+	require.False(t, act.Action.SubActions[3].Enabled)
+	require.False(t, act.Action.SubActions[4].Enabled)
+	require.Equal(t, "disabled in source export", act.SubActionReports[4].Note)
+
+	require.False(t, act.Action.SubActions[5].Enabled)
+	require.False(t, act.Action.SubActions[6].Enabled)
+	require.Equal(t, StatusPartial, act.SubActionReports[6].Status)
+
+	require.Equal(t, "run_program", act.Action.SubActions[7].Kind)
+	require.False(t, act.Action.SubActions[7].Enabled)
+	require.False(t, act.Action.SubActions[7].Approved)
+
+	require.False(t, act.Action.SubActions[8].ThenSubActions[0].Enabled)
+	require.False(t, act.Action.SubActions[8].ThenSubActions[1].Enabled)
+
+	// Default ApplySelection keeps every risky step disabled even if caller pre-mutates Enabled=true.
+	res.Actions[0].Action.SubActions[0].Enabled = true
+	res.Actions[0].Action.SubActions[1].Enabled = true
+	res.Actions[0].Action.SubActions[5].Enabled = true
+	res.Actions[0].Action.SubActions[8].ThenSubActions[0].Enabled = true
+
+	cfgDefault := config.DefaultBotAutomationConfig()
+	sumDefault := ApplySelection(&cfgDefault, res, ImportSelection{
+		SelectedActionIndices: map[int]bool{0: true},
+	})
+	require.Equal(t, 4, sumDefault.QuarantinedSteps)
+	gotDef := cfgDefault.Actions[0].SubActions
+	for _, i := range []int{0, 1, 2, 3, 4, 5, 6, 7} {
+		require.False(t, gotDef[i].Enabled, "default step %d", i)
+	}
+	require.False(t, gotDef[8].ThenSubActions[0].Enabled)
+	require.False(t, gotDef[8].ThenSubActions[1].Enabled)
+
+	// Opt-in enables ONLY originally-enabled complete steps; source-disabled, incomplete, and run_program stay disabled.
+	cfgTrusted := config.DefaultBotAutomationConfig()
+	sumTrusted := ApplySelection(&cfgTrusted, res, ImportSelection{
+		SelectedActionIndices:          map[int]bool{0: true},
+		EnableImportedNetworkAndFileIO: true,
+	})
+	require.Equal(t, 0, sumTrusted.QuarantinedSteps)
+	gotTrust := cfgTrusted.Actions[0].SubActions
+	require.True(t, gotTrust[0].Enabled)  // h1
+	require.False(t, gotTrust[1].Enabled) // h-dis
+	require.False(t, gotTrust[2].Enabled) // h-empty
+	require.True(t, gotTrust[3].Enabled)  // d1
+	require.False(t, gotTrust[4].Enabled) // d-dis
+	require.True(t, gotTrust[5].Enabled)  // f1
+	require.False(t, gotTrust[6].Enabled) // f-empty
+	require.False(t, gotTrust[7].Enabled) // run_program
+	require.False(t, gotTrust[7].Approved)
+	require.True(t, gotTrust[8].ThenSubActions[0].Enabled)  // f2
+	require.False(t, gotTrust[8].ThenSubActions[1].Enabled) // f2-dis
+
+	// JSON round-trip preserves quarantine eligibility and opt-in semantics.
+	resFresh := MapPackage(pkg, MapOptions{})
+	blob, err := json.Marshal(resFresh)
+	require.NoError(t, err)
+	var resRoundTrip MappingResult
+	require.NoError(t, json.Unmarshal(blob, &resRoundTrip))
+	cfgRT := config.DefaultBotAutomationConfig()
+	sumRT := ApplySelection(&cfgRT, &resRoundTrip, ImportSelection{
+		SelectedActionIndices:          map[int]bool{0: true},
+		EnableImportedNetworkAndFileIO: true,
+	})
+	require.Equal(t, 0, sumRT.QuarantinedSteps)
+	require.True(t, cfgRT.Actions[0].SubActions[0].Enabled)  // h1
+	require.False(t, cfgRT.Actions[0].SubActions[1].Enabled) // h-dis
+	require.True(t, cfgRT.Actions[0].SubActions[8].ThenSubActions[0].Enabled)
+
+	// Disabled non-random group must keep individually-enabled HTTP/file children disabled even on opt-in,
+	// and nested quarantine warnings must propagate to parent reports/notes.
+	grpJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-grp",
+				"name": "Group & Nested Notes",
+				"subActions": [
+					{"id": "grp-dis", "type": 99900, "enabled": false, "name": "Disabled Group", "subActions": [
+						{"id": "gh", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/off"},
+						{"id": "gf", "type": 1006, "enabled": true, "file": "off.txt"}
+					]},
+					{"id": "if-warn", "type": 120, "enabled": true, "input": "x", "operation": 0, "value": "1", "subActions": [
+						{"id": "ih", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/nested"}
+					]},
+					{"id": "rg-warn", "type": 99900, "enabled": true, "random": true, "name": "Rand", "subActions": [
+						{"id": "rf", "type": 1006, "enabled": true, "file": "rand.txt"}
+					]},
+					{"id": "while-warn", "type": 128, "enabled": true, "input": "n", "operation": 5, "value": "3", "subActions": [
+						{"id": "wh", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/loop"}
+					]},
+					{"id": "if-rg", "type": 120, "enabled": true, "input": "y", "operation": 0, "value": "1", "subActions": [
+						{"id": "rg-inner", "type": 99900, "enabled": true, "random": true, "name": "InnerRand", "subActions": [
+							{"id": "rf-inner", "type": 1006, "enabled": true, "file": "inner.txt"}
+						]}
+					]},
+					{"id": "if-dis", "type": 120, "enabled": false, "input": "z", "operation": 0, "value": "1", "subActions": [
+						{"id": "if-dis-ok", "type": 124, "enabled": true},
+						{"id": "if-dis-h", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/dis-if"}
+					]},
+					{"id": "while-dis", "type": 128, "enabled": false, "input": "w", "operation": 5, "value": "2", "subActions": [
+						{"id": "while-dis-ok", "type": 124, "enabled": true},
+						{"id": "while-dis-f", "type": 1006, "enabled": true, "file": "dis-while.txt"}
+					]},
+					{"id": "rg-dis", "type": 99900, "enabled": false, "random": true, "name": "DisRand", "subActions": [
+						{"id": "rg-dis-ok", "type": 124, "enabled": true},
+						{"id": "rg-dis-h", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/dis-rg"}
+					]}
+				]
+			}]
+		}
+	}`
+	grpPkg, err := DecodeString(grpJSON)
+	require.NoError(t, err)
+	grpRes := MapPackage(grpPkg, MapOptions{})
+	require.Equal(t, 4, grpRes.Summary.QuarantinedSteps)
+	require.Contains(t, grpRes.Actions[0].SubActionReports[2].Note, "disabled pending security review")
+	require.Contains(t, grpRes.Actions[0].SubActionReports[3].Note, "disabled pending security review")
+	require.Contains(t, grpRes.Actions[0].SubActionReports[4].Note, "disabled pending security review")
+	require.True(t, grpRes.Actions[0].SubActionReports[5].Quarantined)
+	require.Contains(t, grpRes.Actions[0].SubActionReports[5].Note, "disabled pending security review")
+	// Disabled retained containers keep ordinary children Enabled=true while risky children stay disabled by parent group.
+	require.Contains(t, grpRes.Actions[0].SubActionReports[6].Note, "disabled by parent group")
+	require.Contains(t, grpRes.Actions[0].SubActionReports[7].Note, "disabled by parent group")
+	require.Contains(t, grpRes.Actions[0].SubActionReports[8].Note, "disabled by parent group")
+	require.True(t, grpRes.Actions[0].Action.SubActions[6].ThenSubActions[0].Enabled)
+	require.False(t, grpRes.Actions[0].Action.SubActions[6].ThenSubActions[1].Enabled)
+	require.True(t, grpRes.Actions[0].Action.SubActions[7].SubActions[0].Enabled)
+	require.False(t, grpRes.Actions[0].Action.SubActions[7].SubActions[1].Enabled)
+	require.True(t, grpRes.Actions[0].Action.SubActions[8].SubActions[0].Enabled)
+	require.False(t, grpRes.Actions[0].Action.SubActions[8].SubActions[1].Enabled)
+
+	cfgGrp := config.DefaultBotAutomationConfig()
+	sumGrpDef := ApplySelection(&cfgGrp, grpRes, ImportSelection{
+		SelectedActionIndices: map[int]bool{0: true},
+	})
+	require.Equal(t, 4, sumGrpDef.QuarantinedSteps)
+	require.False(t, cfgGrp.Actions[0].SubActions[4].SubActions[0].Enabled) // wh
+	require.False(t, cfgGrp.Actions[0].SubActions[5].ThenSubActions[0].SubActions[0].Enabled)
+
+	cfgGrpOptIn := config.DefaultBotAutomationConfig()
+	sumGrpOptIn := ApplySelection(&cfgGrpOptIn, grpRes, ImportSelection{
+		SelectedActionIndices:          map[int]bool{0: true},
+		EnableImportedNetworkAndFileIO: true,
+	})
+	require.Equal(t, 0, sumGrpOptIn.QuarantinedSteps)
+	require.False(t, cfgGrpOptIn.Actions[0].SubActions[0].Enabled) // gh inside disabled group
+	require.False(t, cfgGrpOptIn.Actions[0].SubActions[1].Enabled) // gf inside disabled group
+	require.Equal(t, "disabled by parent group", grpRes.Actions[0].SubActionReports[0].Note)
+	require.True(t, cfgGrpOptIn.Actions[0].SubActions[2].ThenSubActions[0].Enabled)
+	require.True(t, cfgGrpOptIn.Actions[0].SubActions[3].SubActions[0].Enabled)
+	require.True(t, cfgGrpOptIn.Actions[0].SubActions[4].SubActions[0].Enabled) // wh
+	require.True(t, cfgGrpOptIn.Actions[0].SubActions[5].ThenSubActions[0].SubActions[0].Enabled)
+	require.True(t, cfgGrpOptIn.Actions[0].SubActions[6].ThenSubActions[0].Enabled)
+	require.False(t, cfgGrpOptIn.Actions[0].SubActions[6].ThenSubActions[1].Enabled)
+	require.True(t, cfgGrpOptIn.Actions[0].SubActions[7].SubActions[0].Enabled)
+	require.False(t, cfgGrpOptIn.Actions[0].SubActions[7].SubActions[1].Enabled)
+	require.True(t, cfgGrpOptIn.Actions[0].SubActions[8].SubActions[0].Enabled)
+	require.False(t, cfgGrpOptIn.Actions[0].SubActions[8].SubActions[1].Enabled)
+}
+
+func TestApplySelectionCSharpScriptCollisionRemapsWithoutOverwrite(t *testing.T) {
+	t.Parallel()
+	rawJSON := `{
+		"data": {
+			"actions": [
+				{
+					"id": "act-cs",
+					"name": "CS Action",
+					"subActions": [
+						{"id": "cs-shared", "type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { return false; } }", "references": ["System.dll"]},
+						{"id": "if-cs", "type": 120, "enabled": true, "input": "x", "operation": 0, "value": "1", "subActions": [
+							{"id": "m1", "type": 99998, "enabled": true, "executeCodeId": "cs-shared", "method": "Helper"}
+						]}
+					]
+				},
+				{
+					"id": "act-cs-caller",
+					"name": "CS Caller",
+					"subActions": [
+						{"id": "m2", "type": 99998, "enabled": true, "executeCodeId": "cs-shared", "method": "CrossActionHelper"}
+					]
+				}
+			]
+		}
+	}`
+	pkg, err := DecodeString(rawJSON)
+	require.NoError(t, err)
+	res := MapPackage(pkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+
+	// Existing script with colliding ID and DIFFERENT code must never be overwritten.
+	cfg := config.DefaultBotAutomationConfig()
+	cfg.CSharpScripts = []config.BotCSharpScriptDef{
+		{
+			ID:         "cs-shared",
+			Name:       "Original Script",
+			Code:       "public class CPHInline { public bool Execute() { return true; } }",
+			References: []string{"System.dll"},
+		},
+	}
+
+	sum := ApplySelection(&cfg, res, ImportSelection{
+		SelectedActionIndices: map[int]bool{0: true, 1: true},
+	})
+	require.Equal(t, 1, sum.ScriptsAdded)
+	require.Len(t, cfg.CSharpScripts, 2)
+	require.Equal(t, "Original Script", cfg.CSharpScripts[0].Name)
+	require.Contains(t, cfg.CSharpScripts[0].Code, "return true;")
+
+	newScriptID := cfg.CSharpScripts[1].ID
+	require.NotEqual(t, "cs-shared", newScriptID)
+	require.Contains(t, cfg.CSharpScripts[1].Code, "return false;")
+	require.Equal(t, newScriptID, cfg.Actions[0].SubActions[0].Params["script_id"])
+	require.Equal(t, newScriptID, cfg.Actions[0].SubActions[1].ThenSubActions[0].Params["script_id"])
+	// Cross-action caller resolves to the remapped script ID too.
+	require.Equal(t, newScriptID, cfg.Actions[1].SubActions[0].Params["script_id"])
+
+	// Re-applying the SAME colliding package to the SAME config must reuse newScriptID (no duplicates).
+	sumRepeat := ApplySelection(&cfg, res, ImportSelection{
+		SelectedActionIndices: map[int]bool{0: true, 1: true},
+	})
+	require.Equal(t, 0, sumRepeat.ScriptsAdded)
+	require.Len(t, cfg.CSharpScripts, 2)
+	require.Equal(t, newScriptID, cfg.Actions[2].SubActions[0].Params["script_id"])
+	require.Equal(t, newScriptID, cfg.Actions[3].SubActions[0].Params["script_id"])
+
+	// Duplicate C# script IDs inside a single action must receive distinct IDs without cross-wiring,
+	// and a method referencing the duplicated source ID (same action OR another action) must fail closed.
+	dupJSON := `{
+		"data": {
+			"actions": [
+				{
+					"id": "act-dup",
+					"name": "Dup CS",
+					"subActions": [
+						{"id": "dup-id", "type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { /* first */ return true; } }", "references": ["System.dll"]},
+						{"id": "dup-id", "type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { /* second */ return false; } }", "references": ["System.dll"]},
+						{"id": "dup-meth", "type": 99998, "enabled": true, "executeCodeId": "dup-id", "method": "Helper"},
+						{"id": "dup-rg", "type": 99900, "enabled": true, "random": true, "name": "RandCS", "subActions": [
+							{"id": "rg-cs", "type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { /* rand */ return true; } }", "references": ["System.dll"]}
+						]}
+					]
+				},
+				{
+					"id": "act-dup-caller",
+					"name": "Cross-Action Dup Caller",
+					"subActions": [
+						{"id": "dup-cross-meth", "type": 99998, "enabled": true, "executeCodeId": "dup-id", "method": "CrossHelper"},
+						{"id": "dup-synth-meth", "type": 99998, "enabled": true, "executeCodeId": "act-dup-cs-dup-id", "method": "SynthHelper"}
+					]
+				}
+			]
+		}
+	}`
+	dupPkg, err := DecodeString(dupJSON)
+	require.NoError(t, err)
+	dupRes := MapPackage(dupPkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	cfgDup := config.DefaultBotAutomationConfig()
+	sumDup := ApplySelection(&cfgDup, dupRes, ImportSelection{
+		SelectedActionIndices: map[int]bool{0: true, 1: true},
+	})
+	require.Equal(t, 3, sumDup.ScriptsAdded)
+	require.Len(t, cfgDup.CSharpScripts, 3)
+	id0 := cfgDup.Actions[0].SubActions[0].Params["script_id"]
+	id1 := cfgDup.Actions[0].SubActions[1].Params["script_id"]
+	require.NotEqual(t, id0, id1)
+	require.Equal(t, cfgDup.CSharpScripts[0].ID, id0)
+	require.Equal(t, cfgDup.CSharpScripts[1].ID, id1)
+	require.Contains(t, cfgDup.CSharpScripts[0].Code, "/* first */")
+	require.Contains(t, cfgDup.CSharpScripts[1].Code, "/* second */")
+	// Ambiguous or synthetic-disambiguator method references fail closed inside the action and across actions.
+	require.Empty(t, cfgDup.Actions[0].SubActions[2].Params["script_id"])
+	require.False(t, cfgDup.Actions[0].SubActions[2].Enabled)
+	require.Empty(t, cfgDup.Actions[1].SubActions[0].Params["script_id"])
+	require.False(t, cfgDup.Actions[1].SubActions[0].Enabled)
+	require.Empty(t, cfgDup.Actions[1].SubActions[1].Params["script_id"])
+	require.False(t, cfgDup.Actions[1].SubActions[1].Enabled)
+	// Script nested inside random_group binds cleanly.
+	require.Equal(t, cfgDup.CSharpScripts[2].ID, cfgDup.Actions[0].SubActions[3].SubActions[0].Params["script_id"])
+	// Re-importing the exact same intra-action duplicate package is idempotent (reuses both scripts).
+	sumDupRepeat := ApplySelection(&cfgDup, dupRes, ImportSelection{
+		SelectedActionIndices: map[int]bool{0: true, 1: true},
+	})
+	require.Equal(t, 0, sumDupRepeat.ScriptsAdded)
+	require.Len(t, cfgDup.CSharpScripts, 3)
+	require.Equal(t, id0, cfgDup.Actions[2].SubActions[0].Params["script_id"])
+	require.Equal(t, id1, cfgDup.Actions[2].SubActions[1].Params["script_id"])
+
+	// Re-importing identical code+references matching the original ID reuses it untouched.
+	cfgSame := config.DefaultBotAutomationConfig()
+	cfgSame.CSharpScripts = []config.BotCSharpScriptDef{
+		{
+			ID:         "cs-shared",
+			Name:       "Keep Existing Name",
+			Code:       "public class CPHInline { public bool Execute() { return false; } }",
+			References: []string{"System.dll"},
+		},
+	}
+	sumSame := ApplySelection(&cfgSame, res, ImportSelection{
+		SelectedActionIndices: map[int]bool{0: true},
+	})
+	require.Equal(t, 0, sumSame.ScriptsAdded)
+	require.Len(t, cfgSame.CSharpScripts, 1)
+	require.Equal(t, "Keep Existing Name", cfgSame.CSharpScripts[0].Name)
+	require.Equal(t, "cs-shared", cfgSame.Actions[0].SubActions[0].Params["script_id"])
+	require.Equal(t, "cs-shared", cfgSame.Actions[0].SubActions[1].ThenSubActions[0].Params["script_id"])
+
+	// Canonicalized references (nil vs empty, reordered) reuse existing script without duplicating.
+	cfgCanon := config.DefaultBotAutomationConfig()
+	cfgCanon.CSharpScripts = []config.BotCSharpScriptDef{
+		{
+			ID:         "cs-canon",
+			Name:       "Canon Existing",
+			Code:       "public class CPHInline { public bool Execute() { return true; } }",
+			References: []string{"System.Xml.dll", "System.dll"},
+		},
+	}
+	canonJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-canon",
+				"name": "Canon Action",
+				"subActions": [
+					{"id": "cs-canon", "type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { return true; } }", "references": ["System.dll", " System.Xml.dll ", "System.dll"]}
+				]
+			}]
+		}
+	}`
+	canonPkg, err := DecodeString(canonJSON)
+	require.NoError(t, err)
+	canonRes := MapPackage(canonPkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	sumCanon := ApplySelection(&cfgCanon, canonRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true}})
+	require.Equal(t, 0, sumCanon.ScriptsAdded)
+	require.Len(t, cfgCanon.CSharpScripts, 1)
+
+	// Unresolved dangling method reference (unknown script_id) must fail closed.
+	danglingJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-dangling",
+				"name": "Dangling Caller",
+				"subActions": [
+					{"id": "md", "type": 99998, "enabled": true, "executeCodeId": "nonexistent-script", "method": "Run"}
+				]
+			}]
+		}
+	}`
+	danglingPkg, err := DecodeString(danglingJSON)
+	require.NoError(t, err)
+	danglingRes := MapPackage(danglingPkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	cfgDangling := config.DefaultBotAutomationConfig()
+	sumDangling := ApplySelection(&cfgDangling, danglingRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true}})
+	require.Equal(t, 1, sumDangling.CSharpSkipped)
+	require.Empty(t, cfgDangling.Actions[0].SubActions[0].Params["script_id"])
+	require.False(t, cfgDangling.Actions[0].SubActions[0].Enabled)
+
+	// Non-numeric hyphenated suffix (e.g. sb-cs-auth-helper) must NOT be reused for origID="auth".
+	authCode := "public class CPHInline { public bool Execute() { /* auth */ return true; } }"
+	cfgAuth := config.DefaultBotAutomationConfig()
+	cfgAuth.CSharpScripts = []config.BotCSharpScriptDef{
+		{ID: "sb-cs-auth-helper", Name: "Unrelated Helper", Code: authCode, References: []string{"System.dll"}},
+	}
+	authJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-auth",
+				"name": "Auth Action",
+				"subActions": [
+					{"id": "auth", "type": 99999, "enabled": true, "code": "` + authCode + `", "references": ["System.dll"]}
+				]
+			}]
+		}
+	}`
+	authPkg, err := DecodeString(authJSON)
+	require.NoError(t, err)
+	authRes := MapPackage(authPkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	sumAuth := ApplySelection(&cfgAuth, authRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true}})
+	require.Equal(t, 1, sumAuth.ScriptsAdded)
+	require.Equal(t, "auth", cfgAuth.Actions[0].SubActions[0].Params["script_id"])
+	require.Len(t, cfgAuth.CSharpScripts, 2)
+
+	// Ambiguous cross-action script IDs & caller-only excluded definition must fail closed
+	// rather than binding to a pre-existing unrelated script in cfg.CSharpScripts.
+	ambigJSON := `{
+		"data": {
+			"actions": [
+				{
+					"id": "act-a",
+					"name": "Def A",
+					"subActions": [
+						{"id": "shared-x", "type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { /* A */ return true; } }"}
+					]
+				},
+				{
+					"id": "act-b",
+					"name": "Def B",
+					"subActions": [
+						{"id": "shared-x", "type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { /* B */ return false; } }"}
+					]
+				},
+				{
+					"id": "act-c",
+					"name": "Caller C",
+					"subActions": [
+						{"id": "mc", "type": 99998, "enabled": true, "executeCodeId": "shared-x", "method": "Run"}
+					]
+				}
+			]
+		}
+	}`
+	ambigPkg, err := DecodeString(ambigJSON)
+	require.NoError(t, err)
+	ambigRes := MapPackage(ambigPkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+
+	cfgAmbig := config.DefaultBotAutomationConfig()
+	cfgAmbig.CSharpScripts = []config.BotCSharpScriptDef{
+		{ID: "shared-x", Name: "Pre-existing User Script", Code: "public class CPHInline { public bool Execute() { /* existing */ return true; } }"},
+	}
+	sumAmbig := ApplySelection(&cfgAmbig, ambigRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true, 1: true, 2: true}})
+	require.Equal(t, 1, sumAmbig.CSharpSkipped)
+	require.Empty(t, cfgAmbig.Actions[2].SubActions[0].Params["script_id"])
+	require.False(t, cfgAmbig.Actions[2].SubActions[0].Enabled)
+
+	// Selecting ONLY the caller action (excluding defining actions) also fails closed against pre-existing cfg script.
+	cfgCallerOnly := config.DefaultBotAutomationConfig()
+	cfgCallerOnly.CSharpScripts = []config.BotCSharpScriptDef{
+		{ID: "shared-x", Name: "Pre-existing User Script", Code: "public class CPHInline { public bool Execute() { /* existing */ return true; } }"},
+	}
+	sumCallerOnly := ApplySelection(&cfgCallerOnly, ambigRes, ImportSelection{SelectedActionIndices: map[int]bool{2: true}})
+	require.Equal(t, 1, sumCallerOnly.CSharpSkipped)
+	require.Empty(t, cfgCallerOnly.Actions[0].SubActions[0].Params["script_id"])
+	require.False(t, cfgCallerOnly.Actions[0].SubActions[0].Enabled)
+
+	// Partial selection {0, 2} (one conflicting def deselected) still fails closed due to package-wide ambiguity.
+	cfgPartialAmbig := config.DefaultBotAutomationConfig()
+	sumPartialAmbig := ApplySelection(&cfgPartialAmbig, ambigRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true, 2: true}})
+	require.Equal(t, 1, sumPartialAmbig.CSharpSkipped)
+	require.Empty(t, cfgPartialAmbig.Actions[1].SubActions[0].Params["script_id"])
+	require.False(t, cfgPartialAmbig.Actions[1].SubActions[0].Enabled)
+
+	// Injective fingerprint: embedded NUL in code vs separate ref must NOT collide.
+	require.NotEqual(t,
+		csharpScriptFingerprint("A\x00B", nil),
+		csharpScriptFingerprint("A", []string{"B"}),
+	)
+}
+
+func TestDisabledThenElseBranchesAndCSharpEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	// 1. Disabled Then (99901) and Else (99902) branch containers keep ALL children disabled and non-eligible for opt-in.
+	branchJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-br",
+				"name": "Disabled Branches",
+				"subActions": [{
+					"id": "if-parent",
+					"type": 120,
+					"enabled": true,
+					"input": "x",
+					"operation": 0,
+					"value": "1",
+					"subActions": [
+						{"id": "then-dis", "type": 99901, "enabled": false, "subActions": [
+							{"id": "th-ok", "type": 124, "enabled": true},
+							{"id": "th-http", "type": 1007, "enabled": true, "method": "GET", "url": "https://example.com/then"}
+						]},
+						{"id": "else-dis", "type": 99902, "enabled": false, "subActions": [
+							{"id": "el-ok", "type": 124, "enabled": true},
+							{"id": "el-file", "type": 1006, "enabled": true, "file": "else.txt"}
+						]}
+					]
+				}]
+			}]
+		}
+	}`
+	brPkg, err := DecodeString(branchJSON)
+	require.NoError(t, err)
+	brRes := MapPackage(brPkg, MapOptions{})
+	require.Equal(t, 0, brRes.Summary.QuarantinedSteps)
+	require.True(t, brRes.Actions[0].SubActionReports[0].DisabledByParent)
+	require.Contains(t, brRes.Actions[0].SubActionReports[0].Note, noteDisabledByParentGroup)
+	cfgBr := config.DefaultBotAutomationConfig()
+	sumBr := ApplySelection(&cfgBr, brRes, ImportSelection{
+		SelectedActionIndices:          map[int]bool{0: true},
+		EnableImportedNetworkAndFileIO: true,
+	})
+	require.Equal(t, 0, sumBr.QuarantinedSteps)
+	brIf := cfgBr.Actions[0].SubActions[0]
+	require.False(t, brIf.ThenSubActions[0].Enabled)
+	require.False(t, brIf.ThenSubActions[1].Enabled)
+	require.False(t, brIf.ElseSubActions[0].Enabled)
+	require.False(t, brIf.ElseSubActions[1].Enabled)
+
+	// 2. Existing cfg.Actions referencing a deleted C# script reserves that ID so an import cannot reactivate it.
+	cfgDanglingAct := config.DefaultBotAutomationConfig()
+	cfgDanglingAct.Actions = []config.BotActionDef{{
+		ID:      "existing-act",
+		Name:    "Existing Action",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{{
+			ID:      "ex-if",
+			Kind:    "if_else",
+			Enabled: true,
+			ThenSubActions: []config.BotSubActionDef{{
+				ID:             "ex-cs",
+				Kind:           "plugin_action",
+				PluginUUID:     "com.mrpoundsign.towncrier.sbcompat",
+				PluginActionID: "run_csharp_script",
+				Enabled:        true,
+				Params:         map[string]string{"script_id": "removed-script-id"},
+			}},
+		}},
+	}}
+	hijackJSON := `{
+		"data": {
+			"actions": [{
+				"id": "act-hijack",
+				"name": "Hijack Attempt",
+				"subActions": [
+					{"id": "removed-script-id", "type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { return true; } }"}
+				]
+			}]
+		}
+	}`
+	hijackPkg, err := DecodeString(hijackJSON)
+	require.NoError(t, err)
+	hijackRes := MapPackage(hijackPkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	sumHijack := ApplySelection(&cfgDanglingAct, hijackRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true}})
+	require.Equal(t, 1, sumHijack.ScriptsAdded)
+	require.Len(t, cfgDanglingAct.CSharpScripts, 1)
+	require.NotEqual(t, "removed-script-id", cfgDanglingAct.CSharpScripts[0].ID)
+	require.Equal(t, cfgDanglingAct.CSharpScripts[0].ID, cfgDanglingAct.Actions[1].SubActions[0].Params["script_id"])
+	require.Equal(t, "removed-script-id", cfgDanglingAct.Actions[0].SubActions[0].ThenSubActions[0].Params["script_id"])
+
+	// 3. ID-less 99999 binds locally for run_csharp_script but is NOT published for cross-action run_csharp_method,
+	//    and executeCodeId-less 99998 imports disabled with empty script_id and CSharpSkipped incremented.
+	idlessJSON := `{
+		"data": {
+			"actions": [
+				{
+					"id": "act-idless",
+					"name": "ID-less Script",
+					"subActions": [
+						{"type": 99999, "enabled": true, "code": "public class CPHInline { public bool Execute() { return true; } }"},
+						{"type": 99998, "enabled": true, "method": "NoTarget"}
+					]
+				},
+				{
+					"id": "act-guess",
+					"name": "Guess Generated ID",
+					"subActions": [
+						{"id": "mg", "type": 99998, "enabled": true, "executeCodeId": "act-idless-sa-1", "method": "Steal"}
+					]
+				}
+			]
+		}
+	}`
+	idlessPkg, err := DecodeString(idlessJSON)
+	require.NoError(t, err)
+	idlessRes := MapPackage(idlessPkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	require.True(t, idlessRes.Actions[0].CSharpScripts[0].GeneratedID)
+	require.Empty(t, idlessRes.Actions[0].Action.SubActions[1].Params["script_id"])
+	require.False(t, idlessRes.Actions[0].Action.SubActions[1].Enabled)
+	cfgIDLess := config.DefaultBotAutomationConfig()
+	sumIDLess := ApplySelection(&cfgIDLess, idlessRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true, 1: true}})
+	require.Equal(t, 1, sumIDLess.ScriptsAdded)
+	require.Equal(t, 2, sumIDLess.CSharpSkipped)
+	require.NotEmpty(t, cfgIDLess.Actions[0].SubActions[0].Params["script_id"])
+	require.Empty(t, cfgIDLess.Actions[0].SubActions[1].Params["script_id"])
+	require.False(t, cfgIDLess.Actions[0].SubActions[1].Enabled)
+	require.Empty(t, cfgIDLess.Actions[1].SubActions[0].Params["script_id"])
+	require.False(t, cfgIDLess.Actions[1].SubActions[0].Enabled)
+
+	// 4. Malformed C# plugin actions with nil Params or empty script_id fail closed during ApplySelection.
+	malformedRes := &MappingResult{
+		Actions: []MappedActionItem{{
+			SourceID: "mal-1",
+			Name:     "Malformed CS",
+			Action: config.BotActionDef{
+				ID:      "mal-1",
+				Name:    "Malformed CS",
+				Enabled: true,
+				SubActions: []config.BotSubActionDef{
+					{ID: "m-nil", Kind: "plugin_action", PluginUUID: "com.mrpoundsign.towncrier.sbcompat", PluginActionID: "run_csharp_script", Enabled: true, Params: nil},
+					{ID: "m-empty", Kind: "plugin_action", PluginUUID: "com.mrpoundsign.towncrier.sbcompat", PluginActionID: "run_csharp_method", Enabled: true, Params: map[string]string{"script_id": "  "}},
+				},
+			},
+		}},
+	}
+	cfgMal := config.DefaultBotAutomationConfig()
+	ApplySelection(&cfgMal, malformedRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true}})
+	for _, sa := range cfgMal.Actions[0].SubActions {
+		require.False(t, sa.Enabled)
+		require.NotNil(t, sa.Params)
+		require.Empty(t, sa.Params["script_id"])
+	}
+
+	// 5. Duplicate-heavy import (300 identical-ID differing scripts) maps, applies, and re-imports idempotently.
+	const dupCount = 300
+	enabledTrue := true
+	dupSubs := make([]SBSubAction, dupCount)
+	for i := range dupCount {
+		dupSubs[i] = SBSubAction{
+			ID:      "dup-heavy",
+			Type:    FlexType{Str: "99999", Int: 99999, HasInt: true},
+			Enabled: &enabledTrue,
+			Raw: map[string]any{
+				"code": "public class CPHInline { public bool Execute() { return " + string(rune('0'+(i%10))) + " == " + string(rune('0'+((i/10)%10))) + " && " + string(rune('0'+((i/100)%10))) + " >= 0; } }",
+			},
+		}
+	}
+	heavyRes := MapPackage(&ExportPackage{Data: ExportData{Actions: []SBAction{{
+		ID:         "act-heavy",
+		Name:       "Heavy Dups",
+		Enabled:    &enabledTrue,
+		SubActions: dupSubs,
+	}}}}, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	cfgHeavy := config.DefaultBotAutomationConfig()
+	sumHeavy := ApplySelection(&cfgHeavy, heavyRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true}})
+	require.Equal(t, dupCount, sumHeavy.ScriptsAdded)
+	require.Len(t, cfgHeavy.CSharpScripts, dupCount)
+	seenHeavyIDs := make(map[string]bool, dupCount)
+	for _, sc := range cfgHeavy.CSharpScripts {
+		require.False(t, seenHeavyIDs[sc.ID], "duplicate allocated script ID %q", sc.ID)
+		seenHeavyIDs[sc.ID] = true
+	}
+	sumHeavyRepeat := ApplySelection(&cfgHeavy, heavyRes, ImportSelection{SelectedActionIndices: map[int]bool{0: true}})
+	require.Equal(t, 0, sumHeavyRepeat.ScriptsAdded)
+
+	codeByID := make(map[string]string, len(cfgHeavy.CSharpScripts))
+	for _, sc := range cfgHeavy.CSharpScripts {
+		codeByID[sc.ID] = sc.Code
+	}
+	for _, idx := range []int{0, 1, 2, 9, 10, 99, 100, 299} {
+		wantCode := dupSubs[idx].Raw["code"].(string)
+		firstID := cfgHeavy.Actions[0].SubActions[idx].Params["script_id"]
+		repeatID := cfgHeavy.Actions[1].SubActions[idx].Params["script_id"]
+		require.Equal(t, wantCode, codeByID[firstID], "initial binding mismatch at step %d (id=%q)", idx, firstID)
+		require.Equal(t, firstID, repeatID, "repeat binding mismatch at step %d", idx)
+	}
+
+	// 6. An explicit source ID matching an earlier allocator-generated ID must NOT be flagged as ambiguous.
+	collideGenRes := MapPackage(&ExportPackage{Data: ExportData{Actions: []SBAction{{
+		ID:      "act",
+		Name:    "GenID Collision",
+		Enabled: &enabledTrue,
+		SubActions: []SBSubAction{
+			{ID: "x", Type: FlexType{Str: "99999", Int: 99999, HasInt: true}, Enabled: &enabledTrue, Raw: map[string]any{"code": "public class CPHInline { public bool Execute() { /* 1 */ return true; } }"}},
+			{ID: "x", Type: FlexType{Str: "99999", Int: 99999, HasInt: true}, Enabled: &enabledTrue, Raw: map[string]any{"code": "public class CPHInline { public bool Execute() { /* 2 */ return true; } }"}},
+			{ID: "act-cs-x", Type: FlexType{Str: "99999", Int: 99999, HasInt: true}, Enabled: &enabledTrue, Raw: map[string]any{"code": "public class CPHInline { public bool Execute() { /* 3 */ return true; } }"}},
+		},
+	}}}}, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	require.True(t, collideGenRes.Actions[0].AmbiguousCSharpIDs["x"])
+	require.False(t, collideGenRes.Actions[0].AmbiguousCSharpIDs["act-cs-x"])
 }

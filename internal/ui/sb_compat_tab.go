@@ -17,6 +17,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
@@ -55,22 +56,80 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 		})
 	})
 
-	v.sbServerHostEntry = NewScrollPassEntry()
-	v.sbServerHostEntry.SetPlaceHolder(config.DefaultStreamerBotHost)
+	v.sbListenCtrl = NewListenHostControl(ListenHostControlConfig{
+		Label:          "Dedicated Host:",
+		LabelWidth:     155,
+		Placeholder:    config.DefaultStreamerBotHost,
+		IsInitializing: func() bool { return v.initializing },
+		IsRevealed:     func() bool { return v.sbRevealLANIPs },
+		OnToggleReveal: v.toggleSBRevealLANIPs,
+		ListInterfaces: v.listSBLANInterfaces,
+		OnRefreshInterfaces: func() {
+			v.refreshSBListenSelectOptions()
+			v.refreshSBServerStatusLabel(v.readConfig().Bot)
+		},
+		OnStatus: v.reportStatus,
+	})
+	v.sbServerHostEntry = v.sbListenCtrl.HostEntry
+	v.sbServerHostSelect = v.sbListenCtrl.Select
+	v.sbCustomHostRow = v.sbListenCtrl.CustomRow
+	v.sbRevealNetBtn = v.sbListenCtrl.RevealBtn
+
 	v.sbServerPortEntry = NewScrollPassEntry()
 	v.sbServerPortEntry.SetPlaceHolder(strconv.Itoa(config.DefaultStreamerBotPort))
 	v.sbServerPasswordEntry = widget.NewPasswordEntry()
 	v.sbServerPasswordEntry.SetPlaceHolder("Optional SHA-256 auth password (OS Keyring)")
 
+	pwCtrl := NewAuthSecretControl(AuthSecretControlConfig{
+		Window:     v.window,
+		Label:      "Auth Password:",
+		SecretName: "Auth Password",
+		LabelWidth: 155,
+		Entry:      v.sbServerPasswordEntry,
+		GetText:    func() string { return v.sbServerPasswordEntry.Text },
+		SetText:    v.sbServerPasswordEntry.SetText,
+		CurrentSecret: func() string {
+			if v.session == nil {
+				return ""
+			}
+			return v.session.StreamerBotServerPassword()
+		},
+		SaveSecret: func(tok string) error {
+			if v.session == nil {
+				return nil
+			}
+			return v.session.SetStreamerBotServerPassword(tok)
+		},
+		RotateConfirmTitle:   "Rotate Auth Password?",
+		RotateConfirmMessage: "Generate a new Auth Password?\n\nExisting Streamer.bot WebSocket clients using the old password will be disconnected immediately and must update their password.",
+		OnSaved: func(_ string) {
+			if v.readConfig().Bot.StreamerBot.DedicatedListener {
+				_ = v.updateBotConfig(func(*config.BotAutomationConfig) {})
+			}
+			v.refreshSBServerStatusLabel(v.readConfig().Bot)
+		},
+		OnStatus: v.reportStatus,
+	})
+	v.sbGeneratePasswordBtn = pwCtrl.GenerateBtn
+	v.sbCopyPasswordBtn = pwCtrl.CopyBtn
+
 	copySharedURLBtn := widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
 		if a := fyne.CurrentApp(); a != nil && v.sbServerURLEntry != nil {
-			a.Clipboard().SetContent(v.sbServerURLEntry.Text)
+			raw := v.sbSharedRawURL
+			if raw == "" {
+				raw = v.sbServerURLEntry.Text
+			}
+			a.Clipboard().SetContent(raw)
 			v.reportStatus("Copied Streamer.bot /sb-ws URL.")
 		}
 	})
 	copyDedicatedURLBtn := widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
 		if a := fyne.CurrentApp(); a != nil && v.sbDedicatedURLEntry != nil {
-			a.Clipboard().SetContent(v.sbDedicatedURLEntry.Text)
+			raw := v.sbDedicatedRawURL
+			if raw == "" {
+				raw = v.sbDedicatedURLEntry.Text
+			}
+			a.Clipboard().SetContent(raw)
 			v.reportStatus("Copied dedicated Streamer.bot WS URL.")
 		}
 	})
@@ -101,13 +160,11 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 			v.sbServerEnabledChk,
 			NewFormRow(155, "Shared WS URL:", container.NewBorder(nil, nil, nil, copySharedURLBtn, v.sbServerURLEntry)),
 			v.sbDedicatedChk,
-			container.NewGridWithColumns(
-				2,
-				NewFormRow(155, "Dedicated Host:", v.sbServerHostEntry),
-				NewFormRow(110, "Dedicated Port:", v.sbServerPortEntry),
-			),
+			v.sbListenCtrl.ListenRow,
+			v.sbCustomHostRow,
+			NewFormRow(155, "Dedicated Port:", v.sbServerPortEntry),
 			NewFormRow(155, "Dedicated WS URL:", container.NewBorder(nil, nil, nil, copyDedicatedURLBtn, v.sbDedicatedURLEntry)),
-			NewFormRow(155, "Auth Password:", v.sbServerPasswordEntry),
+			pwCtrl.Row,
 			v.sbDebugLoggingChk,
 			newPaddingBox(0, 4, 0, 2, container.NewHBox(saveServerBtn, testEventBtn)),
 		),
@@ -295,6 +352,8 @@ func (v *BotTabView) syncStreamerBotFieldsFromConfig(b config.BotAutomationConfi
 	if v.sbServerHostEntry != nil {
 		v.sbServerHostEntry.SetText(sb.ServerHost)
 	}
+	v.syncSBRevealButton()
+	v.refreshSBListenSelectOptions()
 	if v.sbServerPortEntry != nil {
 		p := sb.ServerPort
 		if p <= 0 {
@@ -470,7 +529,51 @@ func (v *BotTabView) removeSBCSharpScript(scriptID string) {
 	v.reportStatus("Removed imported C# script " + scriptID + ".")
 }
 
+func (v *BotTabView) listSBLANInterfaces(refresh bool) []ws.NetworkInterface {
+	if !refresh && v.sbLANIfaces != nil {
+		return v.sbLANIfaces
+	}
+	var ifaces []ws.NetworkInterface
+	if v.sbIfaceEnumerator != nil {
+		ifaces = append([]ws.NetworkInterface(nil), v.sbIfaceEnumerator()...)
+	} else {
+		ifaces = ws.ListLANInterfaces()
+	}
+	ws.SortNetworkInterfaces(ifaces)
+	v.sbLANIfaces = ifaces
+	return ifaces
+}
+
+func (v *BotTabView) syncSBRevealButton() {
+	if v.sbListenCtrl != nil {
+		v.sbListenCtrl.SyncRevealButton()
+	}
+}
+
+func (v *BotTabView) toggleSBRevealLANIPs() {
+	v.sbRevealLANIPs = !v.sbRevealLANIPs
+	v.syncSBRevealButton()
+	v.refreshSBListenSelectOptions()
+	v.refreshSBServerStatusLabel(v.readConfig().Bot)
+}
+
+func (v *BotTabView) refreshSBListenSelectOptions() {
+	if v.sbListenCtrl == nil {
+		return
+	}
+	curHost := ws.NormalizeHost(v.readConfig().Bot.StreamerBot.ServerHost)
+	if curHost == "" {
+		curHost = config.DefaultStreamerBotHost
+	}
+	prevInit := v.initializing
+	v.initializing = true
+	v.sbListenCtrl.RefreshOptions(curHost)
+	v.sbServerHostMap = v.sbListenCtrl.OptionMap
+	v.initializing = prevInit
+}
+
 func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
+	ifaces := v.listSBLANInterfaces(false)
 	cfg := v.currentConfig()
 	host := config.DefaultWebSocketHost
 	port := config.DefaultWebSocketPort
@@ -487,9 +590,11 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 			port = p
 		}
 	}
-	sharedURL := fmt.Sprintf("ws://%s/sb-ws", net.JoinHostPort(host, strconv.Itoa(port)))
+	sharedOpt := ws.ResolveOverlayHost(host, "", ws.IsLoopbackHost(host), ifaces)
+	v.sbSharedRawURL = fmt.Sprintf("ws://%s/sb-ws", net.JoinHostPort(sharedOpt.Host, strconv.Itoa(port)))
+	displaySharedURL := ws.FormatMaskedURL(v.sbSharedRawURL, sharedOpt.Label, v.sbRevealLANIPs)
 	if v.sbServerURLEntry != nil {
-		v.sbServerURLEntry.SetText(sharedURL)
+		v.sbServerURLEntry.SetText(displaySharedURL)
 	}
 
 	dedHost := strings.TrimSpace(b.StreamerBot.ServerHost)
@@ -500,12 +605,20 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 	if dedPort <= 0 {
 		dedPort = config.DefaultStreamerBotPort
 	}
-	dedURL := fmt.Sprintf("ws://%s/", net.JoinHostPort(dedHost, strconv.Itoa(dedPort)))
 	if v.session != nil && v.session.StreamerBotServer() != nil && v.session.StreamerBotServer().IsDedicatedRunning() {
-		dedURL = v.session.StreamerBotServer().DedicatedAddr()
+		srv := v.session.StreamerBotServer()
+		if h := strings.TrimSpace(srv.DedicatedHost()); h != "" {
+			dedHost = h
+		}
+		if p := srv.DedicatedPort(); p > 0 {
+			dedPort = p
+		}
 	}
+	dedOpt := ws.ResolveOverlayHost(dedHost, "", ws.IsLoopbackHost(dedHost), ifaces)
+	v.sbDedicatedRawURL = fmt.Sprintf("ws://%s/", net.JoinHostPort(dedOpt.Host, strconv.Itoa(dedPort)))
+	displayDedURL := ws.FormatMaskedURL(v.sbDedicatedRawURL, dedOpt.Label, v.sbRevealLANIPs)
 	if v.sbDedicatedURLEntry != nil {
-		v.sbDedicatedURLEntry.SetText(dedURL)
+		v.sbDedicatedURLEntry.SetText(displayDedURL)
 	}
 
 	if v.sbServerStatusLbl == nil {
@@ -548,9 +661,9 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 		endpoints = append(endpoints, "/sb-ws")
 	}
 	if dedRunning {
-		endpoints = append(endpoints, dedURL)
+		endpoints = append(endpoints, displayDedURL)
 	} else if dedOn {
-		endpoints = append(endpoints, dedURL+" (pending)")
+		endpoints = append(endpoints, displayDedURL+" (pending)")
 	}
 	v.sbServerStatusLbl.SetText(fmt.Sprintf("Listening on %s (%d client(s))", strings.Join(endpoints, " & "), clients))
 	if v.sbServerStatusDot != nil {
@@ -594,9 +707,16 @@ func (v *BotTabView) updateSBBridgeStatusBadge(st streamerbot.BridgeStatus) {
 }
 
 func (v *BotTabView) saveSBServerSettings() {
-	host := strings.TrimSpace(v.sbServerHostEntry.Text)
-	if host == "" {
-		host = config.DefaultStreamerBotHost
+	host := config.DefaultStreamerBotHost
+	if v.sbListenCtrl != nil {
+		host = v.sbListenCtrl.SelectedHost(config.DefaultStreamerBotHost)
+	} else if v.sbServerHostEntry != nil {
+		if h := ws.NormalizeHost(v.sbServerHostEntry.Text); h != "" {
+			host = h
+		}
+	}
+	if v.sbServerHostEntry != nil {
+		v.sbServerHostEntry.SetText(host)
 	}
 	port, err := strconv.Atoi(strings.TrimSpace(v.sbServerPortEntry.Text))
 	if err != nil || port <= 0 || port > 65535 {
@@ -622,6 +742,10 @@ func (v *BotTabView) saveSBServerSettings() {
 			b.StreamerBot.DebugLogging = v.sbDebugLoggingChk.Checked
 		}
 	})
+	v.listSBLANInterfaces(true)
+	v.syncSBRevealButton()
+	v.refreshSBListenSelectOptions()
+	v.refreshSBServerStatusLabel(v.readConfig().Bot)
 	v.reportStatus("Saved Streamer.bot WebSocket Server settings.")
 }
 
