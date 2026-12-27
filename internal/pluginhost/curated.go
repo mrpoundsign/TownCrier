@@ -7,13 +7,14 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -140,38 +141,153 @@ func CuratedCatalog(ctx context.Context) ([]CuratedRelease, error) {
 }
 
 func packageDigest(dir string) (string, error) {
-	h := sha256.New()
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return fmt.Errorf("unexpected file type at %s", path)
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
-		}
-		sum, err := fileSHA256(path)
-		if err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(h, "%s\x00%s\n", filepath.ToSlash(rel), sum)
-		return nil
-	})
-	return hex.EncodeToString(h.Sum(nil)), err
+	res, err := walkNativePackage(nativeWalkOpts{pluginDir: dir})
+	if err != nil {
+		return "", err
+	}
+	if res.packageSHA256 == "" {
+		return "", fmt.Errorf("unexpected non-regular file in %s", dir)
+	}
+	return res.packageSHA256, nil
 }
 
+const (
+	maxCuratedUnpackedBytes   int64 = 512 << 20
+	maxCuratedArchiveEntries        = 4096
+	maxCuratedCentralDirBytes       = 16 << 20
+)
+
 func unpackCurated(archive, dir string) error {
-	z, err := zip.OpenReader(archive)
+	return unpackCuratedWithLimit(archive, dir, maxCuratedUnpackedBytes)
+}
+
+// openValidatedCuratedZip validates both EOCD metadata and actual central-directory
+// header count in bounded memory before invoking zip.NewReader on the same open handle.
+func openValidatedCuratedZip(archive string, maxEntries int) (*os.File, *zip.Reader, error) {
+	f, err := os.Open(archive)
+	if err != nil {
+		return nil, nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+		}
+	}()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	size := fi.Size()
+	if size < 22 {
+		return nil, nil, zip.ErrFormat
+	}
+	tailLen := min(size, int64(22+65535))
+	tailOff := size - tailLen
+	buf := make([]byte, tailLen)
+	if _, err := f.ReadAt(buf, tailOff); err != nil {
+		return nil, nil, err
+	}
+	eocdIdx := -1
+	for i := len(buf) - 22; i >= 0; i-- {
+		if buf[i] == 0x50 && buf[i+1] == 0x4b && buf[i+2] == 0x05 && buf[i+3] == 0x06 {
+			commentLen := int(binary.LittleEndian.Uint16(buf[i+20 : i+22]))
+			if i+22+commentLen == len(buf) {
+				eocdIdx = i
+				break
+			}
+		}
+	}
+	if eocdIdx < 0 {
+		return nil, nil, zip.ErrFormat
+	}
+	eocdOff := tailOff + int64(eocdIdx)
+	cdExpectedEnd := uint64(eocdOff)
+	declaredEntries := uint64(binary.LittleEndian.Uint16(buf[eocdIdx+10 : eocdIdx+12]))
+	cdSize := uint64(binary.LittleEndian.Uint32(buf[eocdIdx+12 : eocdIdx+16]))
+	cdOffset := uint64(binary.LittleEndian.Uint32(buf[eocdIdx+16 : eocdIdx+20]))
+	hasSentinel := declaredEntries == 0xFFFF || cdSize == 0xFFFFFFFF || cdOffset == 0xFFFFFFFF
+	standardBoundsOK := !hasSentinel && cdOffset <= uint64(eocdOff) && cdSize == uint64(eocdOff)-cdOffset
+	z64Valid := false
+	if !standardBoundsOK && eocdIdx >= 20 {
+		loc := buf[eocdIdx-20 : eocdIdx]
+		if loc[0] == 0x50 && loc[1] == 0x4b && loc[2] == 0x06 && loc[3] == 0x07 {
+			z64Off := binary.LittleEndian.Uint64(loc[8:16])
+			locOff := uint64(eocdOff - 20)
+			if locOff >= 56 && z64Off <= locOff-56 {
+				var z64 [56]byte
+				if _, err := f.ReadAt(z64[:], int64(z64Off)); err == nil &&
+					z64[0] == 0x50 && z64[1] == 0x4b && z64[2] == 0x06 && z64[3] == 0x06 {
+					declaredEntries = binary.LittleEndian.Uint64(z64[32:40])
+					cdSize = binary.LittleEndian.Uint64(z64[40:48])
+					cdOffset = binary.LittleEndian.Uint64(z64[48:56])
+					cdExpectedEnd = z64Off
+					z64Valid = true
+				}
+			}
+		}
+	}
+	if hasSentinel && !z64Valid {
+		return nil, nil, zip.ErrFormat
+	}
+	if declaredEntries > uint64(maxEntries) {
+		return nil, nil, errors.New("archive exceeds maximum entry count")
+	}
+	if cdSize > maxCuratedCentralDirBytes || cdOffset > cdExpectedEnd || cdSize != cdExpectedEnd-cdOffset {
+		return nil, nil, zip.ErrFormat
+	}
+	// Scan actual central directory headers in bounded fixed-size reads so forged EOCD counts
+	// cannot force zip.NewReader to allocate unbounded File entries.
+	cdEnd := cdExpectedEnd
+	var hdr [46]byte
+	actualEntries := 0
+	for off := cdOffset; off < cdEnd; {
+		if cdEnd-off < 46 {
+			return nil, nil, zip.ErrFormat
+		}
+		if _, err := f.ReadAt(hdr[:], int64(off)); err != nil {
+			return nil, nil, err
+		}
+		if hdr[0] != 0x50 || hdr[1] != 0x4b || hdr[2] != 0x01 || hdr[3] != 0x02 {
+			return nil, nil, zip.ErrFormat
+		}
+		actualEntries++
+		if actualEntries > maxEntries {
+			return nil, nil, errors.New("archive exceeds maximum entry count")
+		}
+		step := uint64(46) +
+			uint64(binary.LittleEndian.Uint16(hdr[28:30])) +
+			uint64(binary.LittleEndian.Uint16(hdr[30:32])) +
+			uint64(binary.LittleEndian.Uint16(hdr[32:34]))
+		if step > cdEnd-off {
+			return nil, nil, zip.ErrFormat
+		}
+		off += step
+	}
+	if uint64(actualEntries) != declaredEntries {
+		return nil, nil, zip.ErrFormat
+	}
+	zr, err := zip.NewReader(f, size)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(zr.File) > maxEntries {
+		return nil, nil, errors.New("archive exceeds maximum entry count")
+	}
+	ok = true
+	return f, zr, nil
+}
+
+func unpackCuratedWithLimit(archive, dir string, maxBytes int64) error {
+	if maxBytes < 0 {
+		return errors.New("archive exceeds maximum unpacked size")
+	}
+	f, z, err := openValidatedCuratedZip(archive, maxCuratedArchiveEntries)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = z.Close() }()
-	var remaining int64 = 512 << 20
+	defer func() { _ = f.Close() }()
+	remaining := maxBytes
 	for _, f := range z.File {
 		name := strings.TrimSuffix(f.Name, "/")
 		local, err := filepath.Localize(name)
@@ -191,25 +307,43 @@ func unpackCurated(archive, dir string) error {
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 			return err
 		}
-		if err := copyZipFile(f, p); err != nil {
+		written, err := copyZipFile(f, p, remaining)
+		if err != nil {
 			return err
 		}
-		remaining -= int64(f.UncompressedSize64)
+		remaining -= written
 	}
 	return nil
 }
-func copyZipFile(f *zip.File, path string) error {
+
+func copyZipFile(f *zip.File, path string, maxBytes int64) (int64, error) {
+	if maxBytes < 0 {
+		return 0, errors.New("archive exceeds maximum unpacked size")
+	}
 	src, err := f.Open()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = src.Close() }()
 	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0700)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = io.Copy(dst, src)
-	return errors.Join(err, dst.Close())
+	limit := int64(math.MaxInt64)
+	if maxBytes < math.MaxInt64 {
+		limit = maxBytes + 1
+	}
+	n, copyErr := io.Copy(dst, io.LimitReader(src, limit))
+	closeErr := dst.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		_ = os.Remove(path)
+		return n, err
+	}
+	if n > maxBytes {
+		_ = os.Remove(path)
+		return n, errors.New("archive exceeds maximum unpacked size")
+	}
+	return n, nil
 }
 
 func downloadVerifiedCurated(ctx context.Context, rawURL, dstPath, wantSHA256 string, maxBytes int64) error {
@@ -339,23 +473,23 @@ func (m *Manager) InstallCurated(ctx context.Context, e CuratedRelease, approved
 	if err := unpackCurated(archive, stage); err != nil {
 		return err
 	}
-	desc, bin, binHash, err := parseNativeDescriptor(filepath.Join(stage, "plugin.json"))
+	info, err := parseNativeDescriptor(filepath.Join(stage, "plugin.json"))
 	if err != nil {
 		return err
 	}
-	if desc.UUID != e.UUID || desc.Version != e.Version {
+	if info.desc.UUID != e.UUID || info.desc.Version != e.Version {
 		return errors.New("release manifest differs from catalog")
 	}
-	sum, err := packageDigest(stage)
-	if err != nil {
-		return err
+	if info.packageSHA256 == "" {
+		return errors.New("curated native plugin package must not contain symlinks")
 	}
+	sum := info.packageSHA256
 	dest := filepath.Join(m.opts.BaseDir, "native", e.UUID)
-	rel, err := filepath.Rel(stage, bin)
+	rel, err := filepath.Rel(stage, info.binAbs)
 	if err != nil {
 		return err
 	}
-	pin := config.TrustedNativePlugin{PackageSHA256: sum, SHA256: binHash, BinaryPath: filepath.Join(dest, rel), ApprovedAt: time.Now().UTC().Format(time.RFC3339)}
+	pin := config.TrustedNativePlugin{PackageSHA256: sum, SHA256: info.binSHA256, DirSHA256: info.dirSHA256, BinaryPath: filepath.Join(dest, rel), ApprovedAt: time.Now().UTC().Format(time.RFC3339)}
 	return m.activateCurated(e.UUID, stage, dest, pin, approvedManualDir)
 }
 

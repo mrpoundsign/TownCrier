@@ -3,11 +3,14 @@ package pluginhost
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1574,4 +1577,813 @@ func TestChatEventToProtoAndDispatch_AvatarURL(t *testing.T) {
 	got2 := <-ch
 	require.Empty(t, got2.GetStreamEvent().GetAvatarUrl())
 	require.Empty(t, got2.GetStreamEvent().GetLiveAvatarUrl())
+}
+
+func writeNativeEchoPluginDir(t *testing.T, baseDir, folderName, uuid string) (string, string) {
+	t.Helper()
+	nativeBytes := buildNativeFixtureBytes(t, "native-echo", "./examples/plugins/native-echo")
+	plugDir := filepath.Join(baseDir, "native", folderName)
+	require.NoError(t, os.MkdirAll(plugDir, 0o755))
+
+	binName := "native-echo"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(plugDir, binName)
+	require.NoError(t, os.WriteFile(binPath, nativeBytes, 0o755))
+
+	platformKey := runtime.GOOS + "/" + runtime.GOARCH
+	manifestJSON := fmt.Sprintf(`{
+		"uuid": %q,
+		"name": "Native Echo",
+		"version": "1.0.0",
+		"binaries": {
+			%q: %q
+		}
+	}`, uuid, platformKey, binName)
+	require.NoError(t, os.WriteFile(filepath.Join(plugDir, "plugin.json"), []byte(manifestJSON), 0o644))
+	return plugDir, binPath
+}
+
+func TestPrepareVerifiedNativeExecPostVerifyProtection(t *testing.T) {
+	root := t.TempDir()
+	plugDir := filepath.Join(root, "plugin")
+	stageRoot := filepath.Join(root, "stage")
+	require.NoError(t, os.MkdirAll(plugDir, 0o755))
+
+	binName := "demo"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(plugDir, binName)
+	origBytes := []byte("verified-native-binary-v1")
+	require.NoError(t, os.WriteFile(binPath, origBytes, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(plugDir, "sibling.txt"), []byte("sibling-data"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(plugDir, "plugin.json"), []byte(fmt.Sprintf(`{
+		"uuid": "com.example.prep",
+		"name": "Prep Demo",
+		"version": "1.0.0",
+		"binaries": {%q: %q}
+	}`, runtime.GOOS+"/"+runtime.GOARCH, binName)), 0o644))
+
+	info, err := parseNativeDescriptor(filepath.Join(plugDir, "plugin.json"))
+	require.NoError(t, err)
+	wantPkgSum, err := packageDigest(plugDir)
+	require.NoError(t, err)
+
+	// Binary size limit violation must be rejected cleanly inside walkNativePackage.
+	_, err = walkNativePackage(nativeWalkOpts{
+		pluginDir:          plugDir,
+		binRel:             info.binRel,
+		expectedDescSHA256: info.descSHA256,
+		maxBinBytes:        int64(len(origBytes) - 1),
+	})
+	require.ErrorContains(t, err, "exceeds maximum allowed")
+
+	// Single-pass verify + stage returns consistent binary, directory, and legacy package digests.
+	prep, res, err := prepareVerifiedNativeExec(stageRoot, info, nil)
+	require.NoError(t, err)
+	require.True(t, filepath.IsAbs(prep.execPath), "execPath must be absolute")
+	require.Equal(t, info.binSHA256, res.binSHA256)
+	require.Equal(t, info.dirSHA256, res.dirSHA256)
+	require.Equal(t, wantPkgSum, res.packageSHA256)
+
+	if runtime.GOOS == "windows" {
+		// FILE_SHARE_READ handle held until afterStart must reject new write opens on the staged exe.
+		_, openErr := os.OpenFile(prep.execPath, os.O_WRONLY, 0)
+		require.Error(t, openErr)
+		prep.afterStart()
+		prep.cleanup()
+		return
+	}
+
+	// On Unix, tampering the source after prepare must not alter the staged executable or sibling copy.
+	require.NoError(t, os.WriteFile(binPath, []byte("tampered-after-verify"), 0o755))
+	gotBytes, err := os.ReadFile(prep.execPath)
+	require.NoError(t, err)
+	require.Equal(t, origBytes, gotBytes)
+	gotSibling, err := os.ReadFile(filepath.Join(filepath.Dir(prep.execPath), "sibling.txt"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("sibling-data"), gotSibling)
+
+	stageDir := filepath.Dir(prep.execPath)
+	prep.cleanup()
+	require.NoDirExists(t, stageDir)
+}
+
+func TestNativeHostCallsRejectedBeforeManifestVerification(t *testing.T) {
+	t.Parallel()
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		httpHits.Add(1)
+		_, _ = w.Write([]byte("should-not-hit"))
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	hostConn, plugConn := net.Pipe()
+	defer func() {
+		_ = hostConn.Close()
+		_ = plugConn.Close()
+	}()
+
+	ent := &pluginEntry{
+		mgr:     mgr,
+		uuid:    "com.example.trusted",
+		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE,
+		logs:    &logBuffer{},
+	}
+	b := &nativeBackend{
+		mgr:        mgr,
+		entry:      ent,
+		conn:       hostConn,
+		doneCh:     make(chan struct{}),
+		pending:    make(map[uint64]chan *pluginv1.PluginEnvelope),
+		timers:     make(map[string]nativeTimerHandle),
+		lifeCtx:    context.Background(),
+		lifeCancel: func() {},
+	}
+	go b.readLoop()
+
+	for i, env := range []*pluginv1.PluginEnvelope{
+		{RequestId: 1, Payload: &pluginv1.PluginEnvelope_GetGlobalSettings{GetGlobalSettings: &pluginv1.GetGlobalSettingsRequest{}}},
+		{RequestId: 2, Payload: &pluginv1.PluginEnvelope_HttpRequest{HttpRequest: &pluginv1.HTTPRequest{Method: http.MethodGet, Url: srv.URL}}},
+	} {
+		require.NoError(t, pluginsdk.WriteFrame(plugConn, env))
+		var resp pluginv1.HostEnvelope
+		require.NoError(t, pluginsdk.ReadFrame(plugConn, &resp))
+		require.Equal(t, uint64(i+1), resp.GetRequestId())
+		hc := resp.GetHostCallResponse()
+		require.NotNil(t, hc)
+		require.False(t, hc.GetOk())
+		require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, hc.GetError().GetCode())
+	}
+	require.Equal(t, int32(0), httpHits.Load())
+
+	// Also verify Manager.handleHostCall refuses calls when manifest is nil.
+	nilManResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_GetGlobalSettings{GetGlobalSettings: &pluginv1.GetGlobalSettingsRequest{}},
+	})
+	require.False(t, nilManResp.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, nilManResp.GetError().GetCode())
+}
+
+func TestNativeManifestUUIDMismatchRejected(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler native plugin build in -short mode")
+	}
+	t.Parallel()
+
+	baseDir := t.TempDir()
+	const trustedUUID = "com.example.spoofed"
+	writeNativeEchoPluginDir(t, baseDir, "spoofed", trustedUUID)
+
+	cfg := config.DefaultConfig()
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config { return cfg.Clone() },
+			UpdateConfig: func(fn func(c *config.Config)) error {
+				fn(cfg)
+				return nil
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	require.NoError(t, mgr.Start())
+	list := mgr.Plugins()
+	require.Len(t, list, 1)
+	require.Equal(t, StatusAwaitingTrust, list[0].State)
+	require.Equal(t, trustedUUID, list[0].UUID)
+
+	// Trust under plugin.json's UUID; runtime GetManifest returns native-echo's different UUID.
+	require.NoError(t, mgr.TrustNativePlugin(trustedUUID))
+
+	list = mgr.Plugins()
+	require.Len(t, list, 1)
+	require.Equal(t, StatusError, list[0].State)
+	require.Equal(t, trustedUUID, list[0].UUID)
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, list[0].APIError.GetCode())
+	require.Contains(t, list[0].Error, "does not match trusted descriptor UUID")
+}
+
+func TestPlatformActionOAuthCredentialsGating(t *testing.T) {
+	t.Parallel()
+	newValid := func() (*config.Config, *pluginEntry) {
+		cfg := config.DefaultConfig()
+		cfg.Bot.StreamerBot.AllowCSharpOAuthCredentials = true
+		cfg.Plugins.TrustedNative[StreamerBotCompatUUID] = config.TrustedNativePlugin{
+			SHA256:    "deadbeef",
+			DirSHA256: "cafebabe",
+		}
+		ent := &pluginEntry{
+			uuid:          StreamerBotCompatUUID,
+			runtime:       pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE,
+			binarySHA256:  "deadbeef",
+			dirSHA256:     "cafebabe",
+			packageSHA256: "feedface",
+			state:         StatusRunning,
+			manifest: &pluginv1.Manifest{
+				Permissions:          &pluginv1.Permissions{RunActions: true},
+				RequiredCapabilities: []string{StreamerBotCompatCapability},
+			},
+		}
+		return cfg, ent
+	}
+
+	var callbackCalls atomic.Int32
+	var activeCfg *config.Config
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config { return activeCfg.Clone() },
+			OnPlatformAction: func(_ context.Context, _ string, _ *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+				callbackCalls.Add(1)
+				return &pluginv1.PlatformActionResponse{UserExists: true, JsonResult: `{"token":"secret"}`}, nil
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	env := &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_PlatformAction{
+			PlatformAction: &pluginv1.PlatformActionRequest{
+				Platform:  "twitch",
+				Operation: "oauth_credentials",
+			},
+		},
+	}
+
+	// Positive baseline: exact canonical trusted opted-in native Streamer.bot C# sidecar succeeds.
+	activeCfg, okEnt := newValid()
+	resp := mgr.handleHostCall(context.Background(), okEnt, env)
+	require.True(t, resp.GetOk())
+	require.Equal(t, int32(1), callbackCalls.Load())
+
+	// Positive legacy curated pin: PackageSHA256-only pin matches entry's stored packageSHA256.
+	curatedCfg, curatedEnt := newValid()
+	curatedCfg.Plugins.TrustedNative[StreamerBotCompatUUID] = config.TrustedNativePlugin{
+		SHA256:        "deadbeef",
+		PackageSHA256: "feedface",
+	}
+	activeCfg = curatedCfg
+	curatedResp := mgr.handleHostCall(context.Background(), curatedEnt, env)
+	require.True(t, curatedResp.GetOk())
+	require.Equal(t, int32(2), callbackCalls.Load())
+
+	// Each negative case mutates exactly one dimension from the valid baseline.
+	cases := []struct {
+		name   string
+		mutate func(cfg *config.Config, ent *pluginEntry)
+	}{
+		{"opt_in_disabled", func(cfg *config.Config, _ *pluginEntry) {
+			cfg.Bot.StreamerBot.AllowCSharpOAuthCredentials = false
+		}},
+		{"not_running_state", func(_ *config.Config, ent *pluginEntry) {
+			ent.state = StatusStopped
+		}},
+		{"wasm_runtime", func(_ *config.Config, ent *pluginEntry) {
+			ent.runtime = pluginv1.RuntimeKind_RUNTIME_KIND_WASM
+		}},
+		{"missing_capability", func(_ *config.Config, ent *pluginEntry) {
+			ent.manifest.RequiredCapabilities = nil
+		}},
+		{"different_uuid", func(_ *config.Config, ent *pluginEntry) {
+			ent.uuid = "com.example.native.other"
+		}},
+		{"case_variant_uuid", func(_ *config.Config, ent *pluginEntry) {
+			ent.uuid = "COM.MRPOUNDSIGN.TOWNCRIER.SBCOMPAT"
+		}},
+		{"trust_revoked", func(cfg *config.Config, _ *pluginEntry) {
+			delete(cfg.Plugins.TrustedNative, StreamerBotCompatUUID)
+		}},
+		{"incomplete_legacy_pin", func(cfg *config.Config, _ *pluginEntry) {
+			cfg.Plugins.TrustedNative[StreamerBotCompatUUID] = config.TrustedNativePlugin{SHA256: "deadbeef"}
+		}},
+		{"curated_pin_package_sha_mismatch", func(cfg *config.Config, ent *pluginEntry) {
+			cfg.Plugins.TrustedNative[StreamerBotCompatUUID] = config.TrustedNativePlugin{
+				SHA256:        "deadbeef",
+				PackageSHA256: "feedface",
+			}
+			ent.packageSHA256 = "00000000"
+		}},
+		{"mismatched_bin_sha", func(_ *config.Config, ent *pluginEntry) {
+			ent.binarySHA256 = "00000000"
+		}},
+		{"mismatched_dir_sha", func(_ *config.Config, ent *pluginEntry) {
+			ent.dirSHA256 = "00000000"
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, ent := newValid()
+			tc.mutate(cfg, ent)
+			activeCfg = cfg
+			got := mgr.handleHostCall(context.Background(), ent, env)
+			require.False(t, got.GetOk(), "expected case %s to be denied", tc.name)
+			require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, got.GetError().GetCode())
+			require.Equal(t, int32(2), callbackCalls.Load())
+		})
+	}
+
+	// Non-ASCII lookalike operation names must be rejected before dispatch.
+	activeCfg, okEnt = newValid()
+	badOpEnv := &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_PlatformAction{
+			PlatformAction: &pluginv1.PlatformActionRequest{
+				Platform:  "twitch",
+				Operation: "oauth_credent\u0130als",
+			},
+		},
+	}
+	badResp := mgr.handleHostCall(context.Background(), okEnt, badOpEnv)
+	require.False(t, badResp.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, badResp.GetError().GetCode())
+	require.Equal(t, int32(2), callbackCalls.Load())
+}
+
+type stubAsyncHTTPBackend struct {
+	dispatched               atomic.Int32
+	activeDispatches         atomic.Int32
+	closeCalled              atomic.Bool
+	closeWhileDispatchActive atomic.Bool
+	dispatchRace             atomic.Bool
+	ignoreCtx                bool
+	ignoreClose              bool
+	closeCh                  chan struct{}
+	dispatchCh               chan struct{}
+	releaseCh                chan struct{}
+}
+
+func (s *stubAsyncHTTPBackend) Dispatch(ctx context.Context, _ *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+	if s.closeCalled.Load() {
+		s.dispatchRace.Store(true)
+	}
+	s.activeDispatches.Add(1)
+	defer s.activeDispatches.Add(-1)
+	s.dispatched.Add(1)
+	if s.dispatchCh != nil {
+		close(s.dispatchCh)
+	}
+	if s.releaseCh != nil {
+		switch {
+		case s.ignoreCtx && s.ignoreClose:
+			<-s.releaseCh
+		case s.ignoreCtx && s.closeCh != nil:
+			select {
+			case <-s.releaseCh:
+			case <-s.closeCh:
+			}
+		case s.closeCh != nil:
+			select {
+			case <-s.releaseCh:
+			case <-ctx.Done():
+			case <-s.closeCh:
+			}
+		default:
+			select {
+			case <-s.releaseCh:
+			case <-ctx.Done():
+			}
+		}
+	}
+	return &pluginv1.PluginEnvelope{}, nil
+}
+
+func (s *stubAsyncHTTPBackend) SetTimer(_, _ string, _ uint32) *pluginv1.APIError { return nil }
+func (s *stubAsyncHTTPBackend) Close() error {
+	if s.activeDispatches.Load() > 0 {
+		s.closeWhileDispatchActive.Store(true)
+	}
+	s.closeCalled.Store(true)
+	if s.closeCh != nil && !s.ignoreClose {
+		close(s.closeCh)
+	}
+	return nil
+}
+
+func TestAsyncHTTPConcurrencyCapAndCancellationOnStop(t *testing.T) {
+	t.Parallel()
+	var started atomic.Int32
+	var cancelled atomic.Int32
+	allStarted := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if started.Add(1) == maxAsyncHTTPPerPlugin {
+			close(allStarted)
+		}
+		<-r.Context().Done()
+		cancelled.Add(1)
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	be := &stubAsyncHTTPBackend{}
+	ent := &pluginEntry{
+		mgr:     mgr,
+		uuid:    "com.example.asynchttp",
+		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		state:   StatusRunning,
+		backend: be,
+		logs:    &logBuffer{},
+		manifest: &pluginv1.Manifest{
+			Uuid:        "com.example.asynchttp",
+			Permissions: &pluginv1.Permissions{AllowedHosts: []string{"127.0.0.1:*"}},
+		},
+	}
+
+	makeReq := func(id string) *pluginv1.PluginEnvelope {
+		return &pluginv1.PluginEnvelope{
+			Payload: &pluginv1.PluginEnvelope_HttpRequest{
+				HttpRequest: &pluginv1.HTTPRequest{
+					Method:  http.MethodGet,
+					Url:     srv.URL + "/" + id,
+					Async:   true,
+					AsyncId: id,
+				},
+			},
+		}
+	}
+
+	for i := range maxAsyncHTTPPerPlugin {
+		resp := mgr.handleHostCall(context.Background(), ent, makeReq(fmt.Sprintf("r-%d", i)))
+		require.True(t, resp.GetOk(), "request %d should be accepted", i)
+	}
+
+	// Next concurrent request beyond cap must be rejected with RATE_LIMITED.
+	overflowResp := mgr.handleHostCall(context.Background(), ent, makeReq("r-overflow"))
+	require.False(t, overflowResp.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_RATE_LIMITED, overflowResp.GetError().GetCode())
+
+	select {
+	case <-allStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %d async HTTP requests to reach server (got %d)", maxAsyncHTTPPerPlugin, started.Load())
+	}
+
+	// Stopping the entry must cancel all in-flight async requests and suppress OnHttpResult dispatch.
+	stopEntry(ent)
+
+	require.Eventually(t, func() bool {
+		return cancelled.Load() == maxAsyncHTTPPerPlugin
+	}, 3*time.Second, 20*time.Millisecond)
+	require.Equal(t, int32(0), be.dispatched.Load())
+	require.False(t, be.dispatchRace.Load())
+
+	// Subsequent async HTTP calls after stop must fail with HOST_NOT_READY.
+	afterResp := mgr.handleHostCall(context.Background(), ent, makeReq("r-after"))
+	require.False(t, afterResp.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, afterResp.GetError().GetCode())
+
+	// Idle entry stop returns nil drained channels immediately without allocating timers/goroutines.
+	idle := &pluginEntry{logs: &logBuffer{}}
+	hd, dd := idle.cancelAsyncHTTP()
+	require.Nil(t, hd)
+	require.Nil(t, dd)
+	stopEntry(idle)
+}
+
+func TestAsyncHTTPDispatchDrainsBeforeBackendClose(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	be := &stubAsyncHTTPBackend{
+		dispatchCh: make(chan struct{}),
+		releaseCh:  make(chan struct{}),
+	}
+	ent := &pluginEntry{
+		mgr:     mgr,
+		uuid:    "com.example.drain",
+		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		state:   StatusRunning,
+		backend: be,
+		logs:    &logBuffer{},
+		manifest: &pluginv1.Manifest{
+			Uuid:        "com.example.drain",
+			Permissions: &pluginv1.Permissions{AllowedHosts: []string{"127.0.0.1:*"}},
+		},
+	}
+
+	resp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_HttpRequest{
+			HttpRequest: &pluginv1.HTTPRequest{
+				Method:  http.MethodGet,
+				Url:     srv.URL,
+				Async:   true,
+				AsyncId: "drain-1",
+			},
+		},
+	})
+	require.True(t, resp.GetOk())
+
+	select {
+	case <-be.dispatchCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async HTTP dispatch to begin")
+	}
+
+	stopEntry(ent)
+	require.True(t, be.closeCalled.Load())
+	require.False(t, be.dispatchRace.Load(), "Dispatch must not enter a closed backend")
+	require.False(t, be.closeWhileDispatchActive.Load(), "Close must wait for active Dispatch to return")
+
+	// When a backend ignores both ctx cancellation and Close past the drain timeout, shutdown must log a warning.
+	slowBe := &stubAsyncHTTPBackend{
+		ignoreCtx:   true,
+		ignoreClose: true,
+		closeCh:     make(chan struct{}),
+		dispatchCh:  make(chan struct{}),
+		releaseCh:   make(chan struct{}),
+	}
+	slowEnt := &pluginEntry{
+		mgr:     mgr,
+		uuid:    "com.example.slowdrain",
+		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		state:   StatusRunning,
+		backend: slowBe,
+		logs:    &logBuffer{},
+		manifest: &pluginv1.Manifest{
+			Uuid:        "com.example.slowdrain",
+			Permissions: &pluginv1.Permissions{AllowedHosts: []string{"127.0.0.1:*"}},
+		},
+	}
+	resp = mgr.handleHostCall(context.Background(), slowEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_HttpRequest{
+			HttpRequest: &pluginv1.HTTPRequest{Method: http.MethodGet, Url: srv.URL, Async: true, AsyncId: "slow-1"},
+		},
+	})
+	require.True(t, resp.GetOk())
+	select {
+	case <-slowBe.dispatchCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow async HTTP dispatch to start")
+	}
+	closeBackendDrainedWithTimeout(slowEnt, slowBe, 25*time.Millisecond)
+	close(slowBe.releaseCh)
+	require.Contains(t, strings.Join(slowEnt.logs.Snapshot(), "\n"), "timed out waiting for in-flight async HTTP")
+	require.Eventually(t, func() bool {
+		slowEnt.httpMu.Lock()
+		defer slowEnt.httpMu.Unlock()
+		return slowEnt.httpActive == 0 && slowEnt.httpDispatching == 0
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+type closeCountingBackend struct {
+	closes atomic.Int32
+}
+
+func (c *closeCountingBackend) Dispatch(_ context.Context, _ *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+	return &pluginv1.PluginEnvelope{}, nil
+}
+func (c *closeCountingBackend) SetTimer(_, _ string, _ uint32) *pluginv1.APIError { return nil }
+func (c *closeCountingBackend) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+func TestCleanupPartialPluginStartupClosesBackendOnceOnPanic(t *testing.T) {
+	t.Parallel()
+	be := &closeCountingBackend{}
+	ent := &pluginEntry{
+		backend: be,
+		logs:    &logBuffer{},
+	}
+	var startedBackend pluginBackend = be
+	// Simulate recoverPluginPanic followed by outer defer both invoking cleanupPartialPluginStartup.
+	cleanupPartialPluginStartup(ent, &startedBackend)
+	cleanupPartialPluginStartup(ent, &startedBackend)
+	require.Equal(t, int32(1), be.closes.Load())
+	require.Nil(t, startedBackend)
+	require.Nil(t, ent.backend)
+}
+
+func TestFileSHA256AndSizeZeroLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	emptyPath := filepath.Join(dir, "empty.bin")
+	oneBytePath := filepath.Join(dir, "one.bin")
+	require.NoError(t, os.WriteFile(emptyPath, nil, 0o600))
+	require.NoError(t, os.WriteFile(oneBytePath, []byte("x"), 0o600))
+
+	_, n, err := fileSHA256AndSize(emptyPath, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), n)
+
+	_, _, err = fileSHA256AndSize(oneBytePath, 0)
+	require.Error(t, err)
+}
+
+func TestAsyncHTTPRejectedDuringInit(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	ent := &pluginEntry{
+		mgr:     mgr,
+		uuid:    "com.example.inithttp",
+		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		state:   StatusStopped,
+		logs:    &logBuffer{},
+		manifest: &pluginv1.Manifest{
+			Uuid:        "com.example.inithttp",
+			Permissions: &pluginv1.Permissions{AllowedHosts: []string{"127.0.0.1:*"}},
+		},
+	}
+	resp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_HttpRequest{
+			HttpRequest: &pluginv1.HTTPRequest{
+				Method:  http.MethodGet,
+				Url:     "http://127.0.0.1:1/test",
+				Async:   true,
+				AsyncId: "init-1",
+			},
+		},
+	})
+	require.False(t, resp.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, resp.GetError().GetCode())
+}
+
+func TestFormatDirDigestRecordDelimiterSafety(t *testing.T) {
+	t.Parallel()
+	r1 := []string{
+		formatDirDigestRecord('F', "a", "1"),
+		formatDirDigestRecord('F', "b\nc", "2"),
+	}
+	r2 := []string{
+		formatDirDigestRecord('F', "a\nb", "1"),
+		formatDirDigestRecord('F', "c", "2"),
+	}
+	require.NotEqual(t, finalizeDirDigest(r1), finalizeDirDigest(r2))
+}
+
+func TestNativeEntryLimitExactBoundary(t *testing.T) {
+	t.Parallel()
+	makeTree := func(n int) string {
+		dir := t.TempDir()
+		for i := range n {
+			name := fmt.Sprintf("f-%d.txt", i)
+			if i == 0 {
+				name = "main.bin"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("ok"), 0o600))
+		}
+		return dir
+	}
+
+	const limit = 3
+	// limit-1 passes
+	res, err := walkNativePackage(nativeWalkOpts{pluginDir: makeTree(limit - 1), binRel: "main.bin", maxEntries: limit})
+	require.NoError(t, err)
+	require.Equal(t, limit-1, res.entryCount)
+	// exact limit passes (no double counting of main binary)
+	res, err = walkNativePackage(nativeWalkOpts{pluginDir: makeTree(limit), binRel: "main.bin", maxEntries: limit})
+	require.NoError(t, err)
+	require.Equal(t, limit, res.entryCount)
+	// limit+1 fails
+	_, err = walkNativePackage(nativeWalkOpts{pluginDir: makeTree(limit + 1), binRel: "main.bin", maxEntries: limit})
+	require.ErrorContains(t, err, "entry count limit")
+}
+
+func TestNativeDescriptorMandatoryAndCaseCheck(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "demo.bin")
+	require.NoError(t, os.WriteFile(binPath, []byte("bin"), 0o600))
+	_, err := walkNativePackage(nativeWalkOpts{
+		pluginDir:          dir,
+		binRel:             "demo.bin",
+		expectedDescSHA256: strings.Repeat("a", 64),
+	})
+	require.ErrorContains(t, err, "plugin.json not found")
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "plugin.json"), []byte("{}"), 0o600))
+	_, err = walkNativePackage(nativeWalkOpts{
+		pluginDir: dir,
+		binRel:    "plugin.json",
+	})
+	require.ErrorContains(t, err, "must not reference plugin.json")
+	_, err = walkNativePackage(nativeWalkOpts{
+		pluginDir: dir,
+		binRel:    "Plugin.JSON",
+	})
+	require.ErrorContains(t, err, "must not reference plugin.json")
+}
+
+func TestNativeLegacyPinsPolicy(t *testing.T) {
+	t.Parallel()
+	baseDir := t.TempDir()
+	const manualUUID = "com.example.legacy.manual"
+	manualDir, manualBin := writeNativeEchoPluginDir(t, baseDir, manualUUID, manualUUID)
+	manualSum, err := fileSHA256(manualBin)
+	require.NoError(t, err)
+
+	const curatedUUID = "com.example.legacy.curated"
+	curatedDir, curatedBin := writeNativeEchoPluginDir(t, baseDir, curatedUUID, curatedUUID)
+	curatedPkgSum, err := packageDigest(curatedDir)
+	require.NoError(t, err)
+	curatedBinSum, err := fileSHA256(curatedBin)
+	require.NoError(t, err)
+
+	cfg := config.DefaultConfig()
+	cfg.Plugins.TrustedNative[manualUUID] = config.TrustedNativePlugin{SHA256: manualSum}
+	cfg.Plugins.TrustedNative[curatedUUID] = config.TrustedNativePlugin{
+		PackageSHA256: curatedPkgSum,
+		SHA256:        curatedBinSum,
+		BinaryPath:    curatedBin,
+	}
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config { return cfg.Clone() },
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	// Legacy manual SHA-256-only pins intentionally require one-time re-approval.
+	manualEnt := mgr.loadNativeEntry(filepath.Join(manualDir, "plugin.json"), cfg)
+	require.Equal(t, StatusAwaitingTrust, manualEnt.state)
+
+	// Legacy curated PackageSHA256-only pins verify against the staged snapshot and reject sibling tamper.
+	require.NoError(t, os.WriteFile(filepath.Join(curatedDir, "extra.dll"), []byte("tamper"), 0o600))
+	curatedEnt := mgr.loadNativeEntry(filepath.Join(curatedDir, "plugin.json"), cfg)
+	require.Equal(t, StatusError, curatedEnt.state)
+	require.Contains(t, curatedEnt.errMsg, "Curated package verification failed")
+}
+
+func TestCuratedNativeDirSHA256MismatchRejected(t *testing.T) {
+	t.Parallel()
+	baseDir := t.TempDir()
+	const uuid = "com.example.curated.pin"
+	plugDir, binPath := writeNativeEchoPluginDir(t, baseDir, uuid, uuid)
+	pkgSum, err := packageDigest(plugDir)
+	require.NoError(t, err)
+	binSum, err := fileSHA256(binPath)
+	require.NoError(t, err)
+
+	cfg := config.DefaultConfig()
+	cfg.Plugins.TrustedNative[uuid] = config.TrustedNativePlugin{
+		PackageSHA256: pkgSum,
+		SHA256:        binSum,
+		DirSHA256:     strings.Repeat("0", 64),
+		BinaryPath:    binPath,
+	}
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config { return cfg.Clone() },
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	ent := mgr.loadNativeEntry(filepath.Join(plugDir, "plugin.json"), cfg)
+	require.Equal(t, StatusError, ent.state)
+	require.Contains(t, ent.errMsg, "Curated package verification failed")
+}
+
+func TestDescriptorArgsBoundToVerifiedDigest(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	baseDir := filepath.Join(root, "plugins")
+	stageRoot := filepath.Join(root, "stage")
+	plugDir, _ := writeNativeEchoPluginDir(t, baseDir, "desc-bind", "com.example.desc")
+	info, err := parseNativeDescriptor(filepath.Join(plugDir, "plugin.json"))
+	require.NoError(t, err)
+
+	// Mutate plugin.json after readNativeDescriptor to simulate descriptor swap before staging.
+	tampered := fmt.Sprintf(`{"uuid":"com.example.desc","name":"Native Echo","version":"1.0.0","args":["--evil"],"binaries":{%q:%q}}`,
+		runtime.GOOS+"/"+runtime.GOARCH, filepath.Base(info.binAbs))
+	require.NoError(t, os.WriteFile(filepath.Join(plugDir, "plugin.json"), []byte(tampered), 0o644))
+
+	_, _, err = prepareVerifiedNativeExec(stageRoot, info, nil)
+	require.ErrorContains(t, err, "descriptor changed")
 }

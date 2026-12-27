@@ -21,9 +21,9 @@ import (
 
 const (
 	// StreamerBotCSharpCapability is declared by the optional .NET 8 Roslyn C# sidecar plugin.
-	StreamerBotCSharpCapability = "compat.streamerbot.v1"
+	StreamerBotCSharpCapability = pluginhost.StreamerBotCompatCapability
 	// StreamerBotCSharpDefaultUUID is the default UUID for TownCrier-SBCompat.
-	StreamerBotCSharpDefaultUUID = "com.mrpoundsign.towncrier.sbcompat"
+	StreamerBotCSharpDefaultUUID = pluginhost.StreamerBotCompatUUID
 )
 
 type sessionSBBackend struct {

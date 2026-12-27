@@ -356,9 +356,10 @@ type BotStreamerBotConfig struct {
 	BridgeAutoReconnect bool   `json:"bridge_auto_reconnect"`
 	BridgeHost          string `json:"bridge_host,omitempty"`
 	BridgePort          int    `json:"bridge_port,omitempty"`
-	BridgeEndpoint      string `json:"bridge_endpoint,omitempty"`
-	BridgeForwardEvents bool   `json:"bridge_forward_events,omitempty"`
-	DebugLogging        bool   `json:"debug_logging,omitempty"`
+	BridgeEndpoint               string `json:"bridge_endpoint,omitempty"`
+	BridgeForwardEvents          bool   `json:"bridge_forward_events,omitempty"`
+	DebugLogging                 bool   `json:"debug_logging,omitempty"`
+	AllowCSharpOAuthCredentials  bool   `json:"allow_csharp_oauth_credentials,omitempty"`
 }
 
 // DefaultBotAutomationConfig returns sensible default bot automation settings with Disabled state.

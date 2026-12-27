@@ -201,9 +201,10 @@ type BotTabView struct {
 	sbBridgeDisconnBtn    *widget.Button
 	sbBridgeTestBtn       *widget.Button
 
-	sbCSharpStatusDot  *cachedSVGImage
-	sbCSharpStatusLbl  *widget.Label
-	sbCSharpScriptsBox *fyne.Container
+	sbCSharpStatusDot    *cachedSVGImage
+	sbCSharpStatusLbl    *widget.Label
+	sbAllowOAuthCredsChk *widget.Check
+	sbCSharpScriptsBox   *fyne.Container
 	sbCSharpResultLbl  *widget.Label
 	sbOpenBotDataBtn   *widget.Button
 

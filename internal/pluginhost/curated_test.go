@@ -2,13 +2,16 @@ package pluginhost
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -502,4 +505,253 @@ func TestSwapCuratedRollbackPreservesManualWASMRuntime(t *testing.T) {
 	mgr.mu.RUnlock()
 	require.Equal(t, manualWasm, reloadedPath)
 	require.Equal(t, pluginv1.RuntimeKind_RUNTIME_KIND_WASM, reloadedRT)
+}
+
+func TestUnpackCuratedRejectsSpoofedUncompressedSize(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "spoofed.zip")
+
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	w, err := z.Create("bomb.bin")
+	require.NoError(t, err)
+	_, err = w.Write(bytes.Repeat([]byte("A"), 4096))
+	require.NoError(t, err)
+	require.NoError(t, z.Close())
+
+	raw := buf.Bytes()
+	// Patch uncompressed size to 10 in local file header (offset 22),
+	// optional data descriptor (0x08074b50, offset 12), and central directory header (offset 24).
+	lfhSig := []byte{0x50, 0x4b, 0x03, 0x04}
+	ddSig := []byte{0x50, 0x4b, 0x07, 0x08}
+	cdfhSig := []byte{0x50, 0x4b, 0x01, 0x02}
+
+	lfhOff := bytes.Index(raw, lfhSig)
+	require.GreaterOrEqual(t, lfhOff, 0)
+	binary.LittleEndian.PutUint32(raw[lfhOff+22:lfhOff+26], 10)
+	if ddOff := bytes.Index(raw, ddSig); ddOff >= 0 && ddOff+16 <= len(raw) {
+		binary.LittleEndian.PutUint32(raw[ddOff+12:ddOff+16], 10)
+	}
+	cdfhOff := bytes.Index(raw, cdfhSig)
+	require.GreaterOrEqual(t, cdfhOff, 0)
+	binary.LittleEndian.PutUint32(raw[cdfhOff+24:cdfhOff+28], 10)
+
+	require.NoError(t, os.WriteFile(archive, raw, 0o600))
+
+	// Sanity check: ZIP reader actually reports the forged size of 10 bytes.
+	zr, err := zip.OpenReader(archive)
+	require.NoError(t, err)
+	require.Len(t, zr.File, 1)
+	require.Equal(t, uint64(10), zr.File[0].UncompressedSize64)
+	require.NoError(t, zr.Close())
+
+	stage := filepath.Join(dir, "stage")
+	err = unpackCuratedWithLimit(archive, stage, 1024)
+	// Go's archive/zip checksumReader rejects reads beyond the forged UncompressedSize64 (zip.ErrFormat),
+	// and copyZipFile removes the partial file on error. Direct LimitReader cap enforcement is tested
+	// separately in TestCopyZipFileEnforcesByteLimit.
+	require.ErrorIs(t, err, zip.ErrFormat)
+	require.NoFileExists(t, filepath.Join(stage, "bomb.bin"))
+}
+
+func TestCopyZipFileEnforcesByteLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "big.zip")
+
+	f, err := os.Create(archive)
+	require.NoError(t, err)
+	z := zip.NewWriter(f)
+	w, err := z.Create("payload.bin")
+	require.NoError(t, err)
+	_, err = w.Write(bytes.Repeat([]byte("Z"), 4096))
+	require.NoError(t, err)
+	require.NoError(t, z.Close())
+	require.NoError(t, f.Close())
+
+	zr, err := zip.OpenReader(archive)
+	require.NoError(t, err)
+	defer func() { _ = zr.Close() }()
+
+	dst := filepath.Join(dir, "payload.bin")
+	n, err := copyZipFile(zr.File[0], dst, 1024)
+	require.ErrorContains(t, err, "maximum unpacked size")
+	require.Equal(t, int64(1025), n)
+	require.NoFileExists(t, dst)
+}
+
+func TestUnpackCuratedCumulativeLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "multi.zip")
+
+	f, err := os.Create(archive)
+	require.NoError(t, err)
+	z := zip.NewWriter(f)
+	for _, name := range []string{"a.bin", "b.bin"} {
+		w, createErr := z.Create(name)
+		require.NoError(t, createErr)
+		_, writeErr := w.Write(bytes.Repeat([]byte("B"), 700))
+		require.NoError(t, writeErr)
+	}
+	require.NoError(t, z.Close())
+	require.NoError(t, f.Close())
+
+	stage := filepath.Join(dir, "stage")
+	err = unpackCuratedWithLimit(archive, stage, 1024)
+	require.Error(t, err)
+	require.FileExists(t, filepath.Join(stage, "a.bin"))
+	require.NoFileExists(t, filepath.Join(stage, "b.bin"))
+}
+
+func TestUnpackCuratedRejectsTooManyEntries(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "many.zip")
+
+	f, err := os.Create(archive)
+	require.NoError(t, err)
+	z := zip.NewWriter(f)
+	for i := range maxCuratedArchiveEntries + 1 {
+		_, createErr := z.Create(fmt.Sprintf("d/f-%d", i))
+		require.NoError(t, createErr)
+	}
+	require.NoError(t, z.Close())
+	require.NoError(t, f.Close())
+
+	// Pre-parse bounded central-directory scan rejects oversized archives before zip.NewReader allocates entries.
+	_, _, err = openValidatedCuratedZip(archive, maxCuratedArchiveEntries)
+	require.ErrorContains(t, err, "maximum entry count")
+
+	// Forged EOCD claiming only 1 entry must still be rejected by the bounded central-directory scan.
+	raw, readErr := os.ReadFile(archive)
+	require.NoError(t, readErr)
+	eocdSig := []byte{0x50, 0x4b, 0x05, 0x06}
+	eocdOff := bytes.LastIndex(raw, eocdSig)
+	require.GreaterOrEqual(t, eocdOff, 0)
+	binary.LittleEndian.PutUint16(raw[eocdOff+8:eocdOff+10], 1)
+	binary.LittleEndian.PutUint16(raw[eocdOff+10:eocdOff+12], 1)
+	forgedArchive := filepath.Join(dir, "forged-eocd.zip")
+	require.NoError(t, os.WriteFile(forgedArchive, raw, 0o600))
+	_, _, err = openValidatedCuratedZip(forgedArchive, maxCuratedArchiveEntries)
+	require.ErrorContains(t, err, "maximum entry count")
+
+	stage := filepath.Join(dir, "stage")
+	err = unpackCuratedWithLimit(archive, stage, 1<<20)
+	require.ErrorContains(t, err, "maximum entry count")
+}
+
+func TestOpenValidatedCuratedZipRejectsBoundaryAndCountMismatch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for _, name := range []string{"a.txt", "b.txt"} {
+		w, err := z.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write([]byte("ok"))
+		require.NoError(t, err)
+	}
+	require.NoError(t, z.Close())
+	base := buf.Bytes()
+	eocdSig := []byte{0x50, 0x4b, 0x05, 0x06}
+	eocdOff := bytes.LastIndex(base, eocdSig)
+	require.GreaterOrEqual(t, eocdOff, 0)
+
+	// 1. Declared entry count mismatch (1 vs actual 2).
+	mismatch := bytes.Clone(base)
+	binary.LittleEndian.PutUint16(mismatch[eocdOff+10:eocdOff+12], 1)
+	pMismatch := filepath.Join(dir, "count-mismatch.zip")
+	require.NoError(t, os.WriteFile(pMismatch, mismatch, 0o600))
+	_, _, err := openValidatedCuratedZip(pMismatch, maxCuratedArchiveEntries)
+	require.ErrorIs(t, err, zip.ErrFormat)
+
+	// 2. Central directory does not end at EOCD (cdSize shrunk by 1 byte).
+	badBound := bytes.Clone(base)
+	cdSize := binary.LittleEndian.Uint32(badBound[eocdOff+12 : eocdOff+16])
+	binary.LittleEndian.PutUint32(badBound[eocdOff+12:eocdOff+16], cdSize-1)
+	pBadBound := filepath.Join(dir, "bad-boundary.zip")
+	require.NoError(t, os.WriteFile(pBadBound, badBound, 0o600))
+	_, _, err = openValidatedCuratedZip(pBadBound, maxCuratedArchiveEntries)
+	require.ErrorIs(t, err, zip.ErrFormat)
+}
+
+func TestOpenValidatedCuratedZipZIP64(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	w, err := z.Create("hello.txt")
+	require.NoError(t, err)
+	_, err = w.Write([]byte("zip64-payload"))
+	require.NoError(t, err)
+	require.NoError(t, z.Close())
+
+	base := buf.Bytes()
+	eocdSig := []byte{0x50, 0x4b, 0x05, 0x06}
+	eocdOff := bytes.LastIndex(base, eocdSig)
+	require.GreaterOrEqual(t, eocdOff, 0)
+	cdEntries := uint64(binary.LittleEndian.Uint16(base[eocdOff+10 : eocdOff+12]))
+	cdSize := uint64(binary.LittleEndian.Uint32(base[eocdOff+12 : eocdOff+16]))
+	cdOffset := uint64(binary.LittleEndian.Uint32(base[eocdOff+16 : eocdOff+20]))
+
+	buildZ64 := func(z64Entries, z64CDSize, z64CDOff, locZ64Off uint64) []byte {
+		var out bytes.Buffer
+		out.Write(base[:eocdOff])
+		var z64 [56]byte
+		copy(z64[0:4], []byte{0x50, 0x4b, 0x06, 0x06})
+		binary.LittleEndian.PutUint64(z64[4:12], 44)
+		binary.LittleEndian.PutUint16(z64[12:14], 45)
+		binary.LittleEndian.PutUint16(z64[14:16], 45)
+		binary.LittleEndian.PutUint64(z64[24:32], z64Entries)
+		binary.LittleEndian.PutUint64(z64[32:40], z64Entries)
+		binary.LittleEndian.PutUint64(z64[40:48], z64CDSize)
+		binary.LittleEndian.PutUint64(z64[48:56], z64CDOff)
+		out.Write(z64[:])
+		var loc [20]byte
+		copy(loc[0:4], []byte{0x50, 0x4b, 0x06, 0x07})
+		binary.LittleEndian.PutUint64(loc[8:16], locZ64Off)
+		binary.LittleEndian.PutUint32(loc[16:20], 1)
+		out.Write(loc[:])
+		var eocd [22]byte
+		copy(eocd[0:4], eocdSig)
+		binary.LittleEndian.PutUint16(eocd[8:10], 0xFFFF)
+		binary.LittleEndian.PutUint16(eocd[10:12], 0xFFFF)
+		binary.LittleEndian.PutUint32(eocd[12:16], 0xFFFFFFFF)
+		binary.LittleEndian.PutUint32(eocd[16:20], 0xFFFFFFFF)
+		out.Write(eocd[:])
+		return out.Bytes()
+	}
+
+	// Valid ZIP64 archive passes pre-validation and unpacks cleanly.
+	validPath := filepath.Join(dir, "valid-z64.zip")
+	require.NoError(t, os.WriteFile(validPath, buildZ64(cdEntries, cdSize, cdOffset, uint64(eocdOff)), 0o600))
+	f, zr, err := openValidatedCuratedZip(validPath, maxCuratedArchiveEntries)
+	require.NoError(t, err)
+	require.Len(t, zr.File, 1)
+	require.NoError(t, f.Close())
+	stage := filepath.Join(dir, "stage-z64")
+	require.NoError(t, unpackCuratedWithLimit(validPath, stage, 1024))
+	got, err := os.ReadFile(filepath.Join(stage, "hello.txt"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("zip64-payload"), got)
+
+	// Forged ZIP64 declaredEntries mismatch fails with zip.ErrFormat.
+	mismatchPath := filepath.Join(dir, "mismatch-z64.zip")
+	require.NoError(t, os.WriteFile(mismatchPath, buildZ64(2, cdSize, cdOffset, uint64(eocdOff)), 0o600))
+	_, _, err = openValidatedCuratedZip(mismatchPath, maxCuratedArchiveEntries)
+	require.ErrorIs(t, err, zip.ErrFormat)
+
+	// Forged ZIP64 declaredEntries above maxEntries fails with entry count error.
+	tooManyPath := filepath.Join(dir, "toomany-z64.zip")
+	require.NoError(t, os.WriteFile(tooManyPath, buildZ64(uint64(maxCuratedArchiveEntries+1), cdSize, cdOffset, uint64(eocdOff)), 0o600))
+	_, _, err = openValidatedCuratedZip(tooManyPath, maxCuratedArchiveEntries)
+	require.ErrorContains(t, err, "maximum entry count")
+
+	// Forged ZIP64 locator offset / boundary mismatch fails with zip.ErrFormat.
+	badLocPath := filepath.Join(dir, "badloc-z64.zip")
+	require.NoError(t, os.WriteFile(badLocPath, buildZ64(cdEntries, cdSize, cdOffset, uint64(eocdOff)+1), 0o600))
+	_, _, err = openValidatedCuratedZip(badLocPath, maxCuratedArchiveEntries)
+	require.ErrorIs(t, err, zip.ErrFormat)
 }

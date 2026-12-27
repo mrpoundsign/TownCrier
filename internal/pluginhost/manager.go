@@ -30,11 +30,15 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
-const eventQueueSize = 64
+const (
+	eventQueueSize        = 64
+	maxAsyncHTTPPerPlugin = 8
+)
 
 type pluginBackend interface {
 	Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error)
 	SetTimer(timerID, ctxStr string, intervalMs uint32) *pluginv1.APIError
+	// Close must be safe to call concurrently with an active Dispatch and should unblock any stalled Dispatch.
 	Close() error
 }
 
@@ -49,8 +53,10 @@ type pluginEntry struct {
 	description  string
 	runtime      pluginv1.RuntimeKind
 	path         string
-	binaryPath   string
-	binarySHA256 string
+	binaryPath    string
+	binarySHA256  string
+	dirSHA256     string
+	packageSHA256 string
 	manifest      *pluginv1.Manifest
 	actionVisuals map[string]*pluginv1.ActionVisualState
 	state         RunState
@@ -61,11 +67,126 @@ type pluginEntry struct {
 	backend      pluginBackend
 	ws           *wsHub
 
+	httpMu                sync.Mutex
+	httpCtx               context.Context
+	httpCancel            context.CancelFunc
+	httpClosed            bool
+	httpActive            int
+	httpDrainedCh         chan struct{}
+	httpDispatching       int
+	httpDispatchDrainedCh chan struct{}
+
 	eventMu       sync.Mutex
 	eventCh       chan *pluginv1.OnEventRequest
 	stopEv        chan struct{}
 	workerDone    chan struct{}
 	eventsHandled atomic.Uint64
+}
+
+func (e *pluginEntry) acquireAsyncHTTP() (context.Context, func(), *pluginv1.APIError) {
+	if e == nil {
+		return nil, nil, &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY,
+			Message: "plugin entry unavailable",
+		}
+	}
+	e.httpMu.Lock()
+	if e.httpClosed {
+		e.httpMu.Unlock()
+		return nil, nil, &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY,
+			Message: "plugin is stopping",
+		}
+	}
+	if e.httpActive >= maxAsyncHTTPPerPlugin {
+		e.httpMu.Unlock()
+		return nil, nil, &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_RATE_LIMITED,
+			Message: fmt.Sprintf("plugin async HTTP limit (%d concurrent requests) exceeded", maxAsyncHTTPPerPlugin),
+		}
+	}
+	if e.httpCtx == nil {
+		e.httpCtx, e.httpCancel = context.WithCancel(context.Background())
+	}
+	ctx := e.httpCtx
+	e.httpActive++
+	e.httpMu.Unlock()
+
+	release := sync.OnceFunc(func() {
+		e.httpMu.Lock()
+		e.httpActive--
+		if e.httpClosed && e.httpActive == 0 && e.httpDrainedCh != nil {
+			close(e.httpDrainedCh)
+			e.httpDrainedCh = nil
+		}
+		e.httpMu.Unlock()
+	})
+	return ctx, release, nil
+}
+
+func (e *pluginEntry) acquireAsyncHTTPDispatch() (func(), bool) {
+	if e == nil {
+		return nil, false
+	}
+	e.httpMu.Lock()
+	if e.httpClosed || (e.httpCtx != nil && e.httpCtx.Err() != nil) {
+		e.httpMu.Unlock()
+		return nil, false
+	}
+	e.httpDispatching++
+	e.httpMu.Unlock()
+
+	release := sync.OnceFunc(func() {
+		e.httpMu.Lock()
+		e.httpDispatching--
+		if e.httpClosed && e.httpDispatching == 0 && e.httpDispatchDrainedCh != nil {
+			close(e.httpDispatchDrainedCh)
+			e.httpDispatchDrainedCh = nil
+		}
+		e.httpMu.Unlock()
+	})
+	return release, true
+}
+
+func (e *pluginEntry) cancelAsyncHTTP() (<-chan struct{}, <-chan struct{}) {
+	if e == nil {
+		return nil, nil
+	}
+	e.httpMu.Lock()
+	e.httpClosed = true
+	cancel := e.httpCancel
+	var httpDrained, dispatchDrained chan struct{}
+	if e.httpActive > 0 {
+		if e.httpDrainedCh == nil {
+			e.httpDrainedCh = make(chan struct{})
+		}
+		httpDrained = e.httpDrainedCh
+	}
+	if e.httpDispatching > 0 {
+		if e.httpDispatchDrainedCh == nil {
+			e.httpDispatchDrainedCh = make(chan struct{})
+		}
+		dispatchDrained = e.httpDispatchDrainedCh
+	}
+	e.httpMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return httpDrained, dispatchDrained
+}
+
+func waitDrained(ch <-chan struct{}, timeout time.Duration) bool {
+	if ch == nil {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func (e *pluginEntry) stopWS() {
@@ -348,10 +469,7 @@ func stopEntry(ent *pluginEntry) {
 	ent.mu.Unlock()
 
 	done := ent.stopEventWorker()
-	ent.stopWS()
-	if be != nil {
-		_ = be.Close()
-	}
+	closeBackendDrained(ent, be)
 	if done != nil {
 		timer := time.NewTimer(2 * time.Second)
 		select {
@@ -580,6 +698,33 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 	return nil
 }
 
+func closeBackendDrained(ent *pluginEntry, be pluginBackend) {
+	closeBackendDrainedWithTimeout(ent, be, time.Second)
+}
+
+func closeBackendDrainedWithTimeout(ent *pluginEntry, be pluginBackend, timeout time.Duration) {
+	httpDrained, dispatchDrained := ent.cancelAsyncHTTP()
+	ent.stopWS()
+	drained := waitDrained(dispatchDrained, timeout)
+	if !drained && ent != nil && ent.logs != nil {
+		ent.logs.Append("warning: timed out waiting for in-flight async HTTP work before closing backend")
+	}
+	if be != nil {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[PluginHost] recovered panic closing backend: %v\n%s", r, debug.Stack())
+				}
+			}()
+			_ = be.Close()
+		}()
+	}
+	waitDrained(httpDrained, timeout)
+	if ent != nil && ent.ws != nil {
+		ent.ws.Wait()
+	}
+}
+
 func cleanupPartialPluginStartup(ent *pluginEntry, fallbackBackend *pluginBackend) {
 	if ent == nil {
 		return
@@ -588,26 +733,13 @@ func cleanupPartialPluginStartup(ent *pluginEntry, fallbackBackend *pluginBacken
 	be := ent.backend
 	ent.backend = nil
 	ent.mu.Unlock()
-	if be == nil && fallbackBackend != nil {
-		be = *fallbackBackend
+	if fallbackBackend != nil {
+		if be == nil {
+			be = *fallbackBackend
+		}
 		*fallbackBackend = nil
 	}
-	if ent.ws != nil {
-		ent.ws.Stop()
-	}
-	if be != nil {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("[PluginHost] recovered panic closing partial backend: %v\n%s", r, debug.Stack())
-				}
-			}()
-			_ = be.Close()
-		}()
-	}
-	if ent.ws != nil {
-		ent.ws.Wait()
-	}
+	closeBackendDrained(ent, be)
 }
 
 func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEntry) {
@@ -622,6 +754,11 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 		ws:         newWSHub(),
 	}
 	var startedBackend pluginBackend
+	defer func() {
+		if startedBackend != nil {
+			cleanupPartialPluginStartup(ent, &startedBackend)
+		}
+	}()
 	defer recoverPluginPanic(ent, m, "loadWasmEntry", func(_ string) {
 		cleanupPartialPluginStartup(ent, &startedBackend)
 	})
@@ -635,6 +772,10 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 	ent.binarySHA256 = hex.EncodeToString(sum[:])
 
 	be, manifest, apiErr, err := newWasmBackend(m, ent, path, wasmBytes)
+	if be != nil {
+		startedBackend = be
+	}
+	ent.mu.Lock()
 	if manifest != nil {
 		ent.uuid = strings.TrimSpace(manifest.GetUuid())
 		ent.name = strings.TrimSpace(manifest.GetName())
@@ -643,6 +784,7 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 		ent.description = strings.TrimSpace(manifest.GetDescription())
 		ent.manifest = manifest
 	}
+	ent.mu.Unlock()
 	if apiErr != nil || err != nil {
 		if apiErr == nil {
 			apiErr = &pluginv1.APIError{
@@ -653,29 +795,24 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 		ent.setError(apiErr)
 		return ent
 	}
-	startedBackend = be
 	if apiErr := CheckMinTownCrierVersion(manifest.GetMinTowncrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
-		startedBackend = nil
-		_ = be.Close()
 		ent.setError(apiErr)
 		return ent
 	}
 
 	if isPluginDisabled(cfg, ent.uuid) {
-		startedBackend = nil
-		_ = be.Close()
+		ent.mu.Lock()
 		ent.state = StatusDisabled
+		ent.mu.Unlock()
 		return ent
 	}
 
+	ent.mu.Lock()
 	ent.backend = be
-	startedBackend = nil
+	ent.state = StatusStopped
+	ent.mu.Unlock()
 	ent.ws.Start(ent)
 	if err := m.initBackend(ent, be); err != nil {
-		ent.ws.Stop()
-		_ = be.Close()
-		ent.ws.Wait()
-		ent.backend = nil
 		ent.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
 			Message: "Plugin Init failed: " + err.Error(),
@@ -683,7 +820,10 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 		return ent
 	}
 
+	ent.mu.Lock()
 	ent.state = StatusRunning
+	ent.mu.Unlock()
+	startedBackend = nil
 	ent.startEventWorker()
 	m.replaySavedOverlayStyles(ent, cfg)
 	return ent
@@ -701,22 +841,26 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 		ws:         newWSHub(),
 	}
 	var startedBackend pluginBackend
+	defer func() {
+		if startedBackend != nil {
+			cleanupPartialPluginStartup(ent, &startedBackend)
+		}
+	}()
 	defer recoverPluginPanic(ent, m, "loadNativeEntry", func(_ string) {
 		cleanupPartialPluginStartup(ent, &startedBackend)
 	})
 
-	desc, binPath, shaHex, err := parseNativeDescriptor(jsonPath)
-	if desc.UUID != "" {
-		ent.uuid = desc.UUID
+	info, err := readNativeDescriptor(jsonPath)
+	if info.desc.UUID != "" {
+		ent.uuid = info.desc.UUID
 	}
-	if desc.Name != "" {
-		ent.name = desc.Name
+	if info.desc.Name != "" {
+		ent.name = info.desc.Name
 	}
-	ent.version = desc.Version
-	ent.author = desc.Author
-	ent.description = desc.Description
-	ent.binaryPath = binPath
-	ent.binarySHA256 = shaHex
+	ent.version = info.desc.Version
+	ent.author = info.desc.Author
+	ent.description = info.desc.Description
+	ent.binaryPath = info.binAbs
 	if err != nil {
 		ent.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
@@ -724,7 +868,7 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 		})
 		return ent
 	}
-	if apiErr := CheckMinTownCrierVersion(desc.EffectiveMinTownCrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+	if apiErr := CheckMinTownCrierVersion(info.desc.EffectiveMinTownCrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
 		ent.setError(apiErr)
 		return ent
 	}
@@ -734,40 +878,99 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 		return ent
 	}
 
+	hasCandidatePin := false
 	if cfg != nil {
-		dir := filepath.Dir(jsonPath)
-		id := filepath.Base(dir)
-		if filepath.Dir(dir) == filepath.Join(m.BaseDir(), "native") && cfg.Plugins.TrustedNative[id].PackageSHA256 != "" && ent.uuid != id {
+		id := filepath.Base(info.dirAbs)
+		if filepath.Dir(info.dirAbs) == filepath.Join(m.BaseDir(), "native") && cfg.Plugins.TrustedNative[id].PackageSHA256 != "" && ent.uuid != id {
 			ent.setError(&pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, Message: "Curated plugin identity changed. Reinstall the verified release."})
 			return ent
 		}
 		pin := cfg.Plugins.TrustedNative[ent.uuid]
 		if pin.PackageSHA256 != "" {
 			expected := filepath.Join(m.BaseDir(), "native", ent.uuid)
-			sum, err := packageDigest(dir)
-			if err != nil || dir != expected || binPath != pin.BinaryPath || sum != pin.PackageSHA256 || shaHex != pin.SHA256 {
+			if info.dirAbs != expected || info.binAbs != pin.BinaryPath {
 				ent.setError(&pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, Message: "Curated package verification failed. Open Browse Plugins and reinstall the verified release."})
 				return ent
 			}
+			hasCandidatePin = true
+		} else {
+			hasCandidatePin = strings.TrimSpace(pin.SHA256) != "" && strings.TrimSpace(pin.DirSHA256) != ""
 		}
 	}
-	if !isNativeTrusted(cfg, ent.uuid, shaHex) {
+	if !hasCandidatePin {
+		if err := hashNativePackage(&info); err != nil {
+			ent.setError(&pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+				Message: err.Error(),
+			})
+			return ent
+		}
+		ent.binarySHA256 = info.binSHA256
+		ent.dirSHA256 = info.dirSHA256
+		ent.packageSHA256 = info.packageSHA256
 		ent.state = StatusAwaitingTrust
 		return ent
 	}
 
-	be, manifest, apiErr, err := startNativeBackend(m, ent, desc, binPath)
-	if manifest != nil {
-		ent.manifest = manifest
-		if manifest.GetUuid() != "" {
-			ent.uuid = manifest.GetUuid()
+	// Single-pass copy + hash + verify directly into the private per-run staging dir.
+	var stageRoot string
+	if strings.TrimSpace(m.opts.BaseDir) != "" {
+		stageRoot = filepath.Join(m.opts.BaseDir, ".native-stage")
+	}
+	prep, res, prepErr := prepareVerifiedNativeExec(stageRoot, info, ent.logs)
+	if prepErr != nil {
+		ent.setError(&pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: prepErr.Error(),
+		})
+		return ent
+	}
+	cleanupPrep := func() {
+		if prep.afterStart != nil {
+			prep.afterStart()
 		}
-		if manifest.GetName() != "" {
-			ent.name = manifest.GetName()
+		if prep.cleanup != nil {
+			prep.cleanup()
 		}
-		if manifest.GetVersion() != "" {
-			ent.version = manifest.GetVersion()
+	}
+	ent.binarySHA256 = res.binSHA256
+	ent.dirSHA256 = res.dirSHA256
+	ent.packageSHA256 = res.packageSHA256
+	info.binSHA256 = res.binSHA256
+	info.binSize = res.binSize
+	info.dirSHA256 = res.dirSHA256
+	info.packageSHA256 = res.packageSHA256
+
+	if cfg != nil {
+		pin := cfg.Plugins.TrustedNative[ent.uuid]
+		if pin.PackageSHA256 != "" {
+			expected := filepath.Join(m.BaseDir(), "native", ent.uuid)
+			dirPinOK := strings.TrimSpace(pin.DirSHA256) == "" || strings.EqualFold(strings.TrimSpace(pin.DirSHA256), res.dirSHA256)
+			if info.dirAbs != expected || info.binAbs != pin.BinaryPath ||
+				res.packageSHA256 == "" || res.packageSHA256 != pin.PackageSHA256 ||
+				!strings.EqualFold(res.binSHA256, strings.TrimSpace(pin.SHA256)) || !dirPinOK {
+				cleanupPrep()
+				ent.setError(&pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, Message: "Curated package verification failed. Open Browse Plugins and reinstall the verified release."})
+				return ent
+			}
+		} else if !strings.EqualFold(res.binSHA256, strings.TrimSpace(pin.SHA256)) ||
+			strings.TrimSpace(pin.DirSHA256) == "" ||
+			!strings.EqualFold(res.dirSHA256, strings.TrimSpace(pin.DirSHA256)) {
+			// Manual pins require both executable SHA-256 and directory SHA-256.
+			// Legacy SHA-256-only manual pins intentionally require one-time re-approval.
+			cleanupPrep()
+			ent.state = StatusAwaitingTrust
+			return ent
 		}
+	} else {
+		cleanupPrep()
+		ent.state = StatusAwaitingTrust
+		return ent
+	}
+
+	be, manifest, apiErr, err := startNativeBackendWithPrepared(m, ent, info, prep)
+	if be != nil {
+		startedBackend = be
 	}
 	if apiErr != nil || err != nil {
 		if apiErr == nil {
@@ -779,22 +982,27 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 		ent.setError(apiErr)
 		return ent
 	}
-	startedBackend = be
 	if apiErr := CheckMinTownCrierVersion(manifest.GetMinTowncrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
-		startedBackend = nil
-		_ = be.Close()
 		ent.setError(apiErr)
 		return ent
 	}
 
+	ent.mu.Lock()
+	if manifest != nil {
+		ent.manifest = manifest
+		if manifest.GetName() != "" {
+			ent.name = manifest.GetName()
+		}
+		if manifest.GetVersion() != "" {
+			ent.version = manifest.GetVersion()
+		}
+	}
 	ent.backend = be
-	startedBackend = nil
+	ent.state = StatusStopped
+	ent.mu.Unlock()
+	be.allowHostCalls()
 	ent.ws.Start(ent)
 	if err := m.initBackend(ent, be); err != nil {
-		ent.ws.Stop()
-		_ = be.Close()
-		ent.ws.Wait()
-		ent.backend = nil
 		ent.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
 			Message: "Plugin Init failed: " + err.Error(),
@@ -802,7 +1010,10 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 		return ent
 	}
 
+	ent.mu.Lock()
 	ent.state = StatusRunning
+	ent.mu.Unlock()
+	startedBackend = nil
 	ent.startEventWorker()
 	m.replaySavedOverlayStyles(ent, cfg)
 	return ent
@@ -1033,12 +1244,13 @@ func (m *Manager) TrustNativePlugin(pluginUUID string) error {
 	ent.mu.RLock()
 	rt := ent.runtime
 	hash := ent.binarySHA256
+	dirHash := ent.dirSHA256
 	binPath := ent.binaryPath
 	ent.mu.RUnlock()
 	if rt != pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE {
 		return errors.New("only native plugins require trust approval")
 	}
-	if hash == "" {
+	if hash == "" || dirHash == "" {
 		return errors.New("native plugin binary hash unavailable")
 	}
 
@@ -1049,6 +1261,7 @@ func (m *Manager) TrustNativePlugin(pluginUUID string) error {
 			}
 			c.Plugins.TrustedNative[uuid] = config.TrustedNativePlugin{
 				SHA256:     hash,
+				DirSHA256:  dirHash,
 				ApprovedAt: time.Now().UTC().Format(time.RFC3339),
 				BinaryPath: binPath,
 			}
@@ -1472,8 +1685,16 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 	uuid := ent.uuid
 	manifest := ent.manifest
 	rt := ent.runtime
+	st := ent.state
 	be := ent.backend
+	binSHA := ent.binarySHA256
+	dirSHA := ent.dirSHA256
+	pkgSHA := ent.packageSHA256
 	ent.mu.RUnlock()
+
+	if manifest == nil && rt == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE {
+		return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "host calls are not permitted before plugin manifest verification completes")
+	}
 
 	perms := manifest.GetPermissions()
 
@@ -1498,10 +1719,7 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		if pay.SaveGlobalSettings == nil {
 			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing save_global_settings payload")
 		}
-		var schema []*pluginv1.SettingField
-		if ent != nil && ent.manifest != nil {
-			schema = ent.manifest.GetGlobalSettingsSchema()
-		}
+		schema := manifest.GetGlobalSettingsSchema()
 		if err := m.saveGlobalSettingsWithSchema(uuid, pay.SaveGlobalSettings.GetSettings(), schema); err != nil {
 			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
 		}
@@ -1529,6 +1747,12 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 			allowed = perms.GetAllowedHosts()
 		}
 		if pay.HttpRequest.GetAsync() {
+			if st != StatusRunning {
+				return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "async HTTP is only permitted while plugin is running")
+			}
+			if strings.TrimSpace(pay.HttpRequest.GetUrl()) == "" {
+				return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "HTTPRequest requires a non-empty URL")
+			}
 			if enforce && !IsHostAllowed(pay.HttpRequest.GetUrl(), allowed) {
 				return &pluginv1.HostCallResponse{
 					Ok: false,
@@ -1538,18 +1762,44 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 					},
 				}
 			}
-			reqCopy := pay.HttpRequest
+			httpCtx, release, apiErr := ent.acquireAsyncHTTP()
+			if apiErr != nil {
+				return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
+			}
+			reqCopy, ok := proto.Clone(pay.HttpRequest).(*pluginv1.HTTPRequest)
+			if !ok || reqCopy == nil {
+				release()
+				return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, "failed cloning http_request")
+			}
+			allowedCopy := slices.Clone(allowed)
 			go func() {
-				resp, _ := ExecuteHTTP(context.Background(), m.httpClient, allowed, enforce, reqCopy)
-				if be != nil {
-					_, _ = be.Dispatch(context.Background(), &pluginv1.HostEnvelope{
-						Payload: &pluginv1.HostEnvelope_OnHttpResult{
-							OnHttpResult: &pluginv1.OnHTTPResultRequest{
-								AsyncId:  reqCopy.GetAsyncId(),
-								Response: resp,
-							},
+				defer release()
+				defer recoverPluginPanic(ent, m, "asyncHTTP", nil)
+				resp, _ := ExecuteHTTP(httpCtx, m.httpClient, allowedCopy, enforce, reqCopy)
+				if httpCtx.Err() != nil {
+					return
+				}
+				ent.mu.RLock()
+				curBe := ent.backend
+				st := ent.state
+				ent.mu.RUnlock()
+				if curBe == nil || st != StatusRunning || httpCtx.Err() != nil {
+					return
+				}
+				releaseDispatch, ok := ent.acquireAsyncHTTPDispatch()
+				if !ok {
+					return
+				}
+				defer releaseDispatch()
+				if _, err := curBe.Dispatch(httpCtx, &pluginv1.HostEnvelope{
+					Payload: &pluginv1.HostEnvelope_OnHttpResult{
+						OnHttpResult: &pluginv1.OnHTTPResultRequest{
+							AsyncId:  reqCopy.GetAsyncId(),
+							Response: resp,
 						},
-					})
+					},
+				}); err != nil && httpCtx.Err() == nil && ent.logs != nil {
+					ent.logs.Append("async http result dispatch error: " + err.Error())
 				}
 			}()
 			return &pluginv1.HostCallResponse{Ok: true}
@@ -1875,6 +2125,15 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		}
 		if pay.PlatformAction == nil {
 			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing platform_action payload")
+		}
+		op, ok := NormalizePlatformActionOp(pay.PlatformAction.GetOperation())
+		if !ok {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "platform_action operation must be ASCII")
+		}
+		if op == "oauth_credentials" {
+			if apiErr := AuthorizeOAuthCredentials(m.currentConfig(), rt, st, uuid, manifest, binSHA, dirSHA, pkgSHA); apiErr != nil {
+				return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
+			}
 		}
 		if m.opts.Callbacks.OnPlatformAction == nil {
 			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "platform_action callback unavailable")
@@ -2724,12 +2983,82 @@ func isPluginDisabled(cfg *config.Config, uuid string) bool {
 	return slices.Contains(cfg.Plugins.DisabledPlugins, uuid)
 }
 
-func isNativeTrusted(cfg *config.Config, uuid, shaHex string) bool {
+// AuthorizeOAuthCredentials enforces the full trust-boundary policy for reading
+// Twitch OAuth credentials via the Streamer.bot C# sidecar plugin.
+func AuthorizeOAuthCredentials(cfg *config.Config, rt pluginv1.RuntimeKind, state RunState, uuid string, manifest *pluginv1.Manifest, binSHA, dirSHA, pkgSHA string) *pluginv1.APIError {
+	if state != StatusRunning ||
+		rt != pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE ||
+		strings.TrimSpace(uuid) != StreamerBotCompatUUID ||
+		!manifestHasGrantedCapability(manifest, StreamerBotCompatCapability) {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: "oauth_credentials is restricted to the running trusted Streamer.bot C# sidecar plugin",
+		}
+	}
+	if cfg == nil || !cfg.Bot.StreamerBot.AllowCSharpOAuthCredentials {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: "oauth_credentials requires explicit opt-in in Bot → SB Compat settings",
+		}
+	}
+	pin, ok := cfg.Plugins.TrustedNative[StreamerBotCompatUUID]
+	if !ok || (strings.TrimSpace(pin.PackageSHA256) == "" && strings.TrimSpace(pin.DirSHA256) == "") {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: "oauth_credentials requires a complete verified package pin for the Streamer.bot C# sidecar",
+		}
+	}
+	if !isNativeTrusted(cfg, StreamerBotCompatUUID, binSHA, dirSHA, pkgSHA) {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: "oauth_credentials requires a currently trusted Streamer.bot C# sidecar package",
+		}
+	}
+	return nil
+}
+
+// AuthorizeRunningPluginOAuth validates that pluginUUID is a currently running,
+// trusted, opted-in Streamer.bot C# sidecar authorized to read OAuth credentials.
+func (m *Manager) AuthorizeRunningPluginOAuth(pluginUUID string) error {
+	if m == nil {
+		return errors.New("plugin manager unavailable")
+	}
+	uuid := strings.TrimSpace(pluginUUID)
+	if uuid != StreamerBotCompatUUID {
+		return errors.New("oauth_credentials is restricted to the trusted Streamer.bot C# sidecar plugin")
+	}
+	ent, _, man, err := m.runningBackend(uuid)
+	if err != nil {
+		return err
+	}
+	ent.mu.RLock()
+	rt := ent.runtime
+	st := ent.state
+	binSHA := ent.binarySHA256
+	dirSHA := ent.dirSHA256
+	pkgSHA := ent.packageSHA256
+	ent.mu.RUnlock()
+	if apiErr := AuthorizeOAuthCredentials(m.currentConfig(), rt, st, uuid, man, binSHA, dirSHA, pkgSHA); apiErr != nil {
+		return errors.New(apiErr.GetMessage())
+	}
+	return nil
+}
+
+func isNativeTrusted(cfg *config.Config, uuid, shaHex, dirHex, pkgHex string) bool {
 	if cfg == nil || uuid == "" || shaHex == "" {
 		return false
 	}
 	t, ok := cfg.Plugins.TrustedNative[uuid]
-	return ok && strings.EqualFold(strings.TrimSpace(t.SHA256), shaHex)
+	if !ok || !strings.EqualFold(strings.TrimSpace(t.SHA256), shaHex) {
+		return false
+	}
+	if wantPkg := strings.TrimSpace(t.PackageSHA256); wantPkg != "" {
+		if pkgHex == "" || !strings.EqualFold(wantPkg, pkgHex) {
+			return false
+		}
+		return strings.TrimSpace(t.DirSHA256) == "" || strings.EqualFold(strings.TrimSpace(t.DirSHA256), dirHex)
+	}
+	return dirHex != "" && strings.EqualFold(strings.TrimSpace(t.DirSHA256), dirHex)
 }
 
 func discoverPlugins(baseDir string, extraPaths []string) (wasmPaths, nativePaths []string) {

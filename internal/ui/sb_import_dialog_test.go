@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -377,4 +378,54 @@ func TestSBImportDialogUnsupportedStepsPill(t *testing.T) {
 	require.Equal(t, 0, dlg.Result().Summary.UnsupportedActions)
 	require.Equal(t, 1, dlg.Result().Summary.UnsupportedSteps)
 	require.Contains(t, collectCanvasTexts(dlg.summaryBox), "1 Unsupported Step")
+}
+
+type failingSaveStore struct {
+	config.Store
+	saveErr error
+}
+
+func (f failingSaveStore) Save(_ *config.Config) error { return f.saveErr }
+
+func TestSBCompatOAuthCheckboxRollbackOnSaveError(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	baseStore := config.NewMemoryStore(cfg)
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), failingSaveStore{
+		Store:   baseStore,
+		saveErr: errors.New("disk full"),
+	})
+	t.Cleanup(func() { _ = sess.Close() })
+
+	win := fyneApp.NewWindow("SB OAuth Rollback Test")
+	defer win.Close()
+
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) {
+		lastStatus = msg
+	})
+	_ = view.Build()
+	require.NotNil(t, view.sbAllowOAuthCredsChk)
+	require.False(t, view.sbAllowOAuthCredsChk.Checked)
+
+	view.sbAllowOAuthCredsChk.SetChecked(true)
+	require.False(t, view.sbAllowOAuthCredsChk.Checked, "checkbox must remain false when enable save fails")
+	require.False(t, sess.Config().Bot.StreamerBot.AllowCSharpOAuthCredentials, "effective config must remain false when enable save fails")
+	require.Contains(t, lastStatus, "Failed to update Twitch OAuth token access setting")
+
+	// Also verify failed revocation (true -> false) leaves both checkbox and effective config enabled.
+	require.NoError(t, sess.ReloadConfig(func() *config.Config {
+		c := sess.Config().Clone()
+		c.Bot.StreamerBot.AllowCSharpOAuthCredentials = true
+		return c
+	}()))
+	view.Refresh()
+	require.True(t, view.sbAllowOAuthCredsChk.Checked)
+	lastStatus = ""
+	view.sbAllowOAuthCredsChk.SetChecked(false)
+	require.True(t, view.sbAllowOAuthCredsChk.Checked, "checkbox must remain true when revoke save fails")
+	require.True(t, sess.Config().Bot.StreamerBot.AllowCSharpOAuthCredentials, "effective config must remain true when revoke save fails")
+	require.Contains(t, lastStatus, "Failed to update Twitch OAuth token access setting")
 }
