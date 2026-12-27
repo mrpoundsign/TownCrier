@@ -1,0 +1,196 @@
+namespace tc_stt
+
+// Speech-to-Text subsystem (pkg/stt):
+// - Silero-compatible mic-gate VAD with hangover & duck/pause signaling
+// - Wake-word voice trigger matcher with cooldown & argument extraction
+// - STT transcript compaction (internal/eventlog/stt_compact.go)
+
+@derive(Copy, Eq, Show)
+pub enum VadMode {
+    Off
+    Duck
+    Pause
+}
+
+@derive(Copy, Eq, Show)
+pub struct MicGateConfig {
+    pub mode: VadMode = .Pause
+    pub threshold_rms: f32 = 0.03
+    pub hangover_ms: i64 = 350
+    pub duck_multiplier: f32 = 0.25
+}
+
+@derive(Copy, Eq, Show)
+pub struct MicGateState {
+    pub speaking: bool = false
+    pub last_voice_ms: i64 = 0
+}
+
+pub fn frame_rms(samples: [f32]) -> f32 {
+    if (samples.len() == 0) {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for s in samples {
+        let v = s.to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum / samples.len().to_f64()).to_f32()
+}
+
+pub fn MicGateState.update(mut st: MicGateState, cfg: MicGateConfig, samples: [f32], now_ms: i64) -> bool {
+    if (cfg.mode == .Off) {
+        st.speaking = false
+        return false
+    }
+    let rms = frame_rms(samples)
+    if (rms >= cfg.threshold_rms) {
+        st.speaking = true
+        st.last_voice_ms = now_ms
+        return true
+    }
+    if (st.speaking && now_ms - st.last_voice_ms <= cfg.hangover_ms) {
+        return true
+    }
+    st.speaking = false
+    false
+}
+
+pub fn MicGateState.effective_duck(st: MicGateState, cfg: MicGateConfig) -> f32 {
+    if (st.speaking && cfg.mode == .Duck) {
+        cfg.duck_multiplier
+    } else {
+        1.0
+    }
+}
+
+// =========================================================================
+// Wake-word Voice Triggers
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct VoiceTrigger {
+    pub id: str
+    pub phrase: str
+    pub action_id: str
+    pub cooldown_ms: i64 = 1500
+    pub last_fired_ms: i64 = -999999
+}
+
+@derive(Eq, Show)
+pub struct TriggerMatch {
+    pub trigger_id: str
+    pub action_id: str
+    pub args: str
+}
+
+pub fn match_voice_triggers(mut triggers: Vec<VoiceTrigger>, transcript: str, now_ms: i64) -> Option<TriggerMatch> {
+    let norm = std.text.ascii_lower_str(transcript.trim())
+    if (norm.is_empty()) {
+        return .None
+    }
+    for i in 0..triggers.len() {
+        let phrase = std.text.ascii_lower_str(triggers[i].phrase.trim())
+        if (phrase.is_empty()) {
+            continue
+        }
+        if (norm == phrase || norm.starts_with("${phrase} ")) {
+            if (now_ms - triggers[i].last_fired_ms < triggers[i].cooldown_ms) {
+                return .None
+            }
+            triggers[i].last_fired_ms = now_ms
+            let args = if (norm.len() > phrase.len()) {
+                transcript.trim()[phrase.len()..transcript.trim().len()].trim()
+            } else {
+                ""
+            }
+            return .Some(TriggerMatch {
+                trigger_id: triggers[i].id.clone()
+                action_id: triggers[i].action_id.clone()
+                args: args
+            })
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// STT Transcript Compaction (merges consecutive fragments inside gap window)
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct TranscriptSegment {
+    pub start_ms: i64
+    pub end_ms: i64
+    pub text: str
+}
+
+pub fn compact_transcripts(segments: [TranscriptSegment], max_gap_ms: i64) -> Vec<TranscriptSegment> {
+    let out: Vec<TranscriptSegment> = []
+    for seg in segments {
+        let t = seg.text.trim()
+        if (t.is_empty()) {
+            continue
+        }
+        if (out.len() > 0) {
+            let last_idx = out.len() - 1
+            if (seg.start_ms - out[last_idx].end_ms <= max_gap_ms) {
+                out[last_idx].end_ms = seg.end_ms
+                out[last_idx].text = "${out[last_idx].text} ${t}"
+                continue
+            }
+        }
+        out.push(TranscriptSegment {
+            start_ms: seg.start_ms
+            end_ms: seg.end_ms
+            text: t
+        })
+    }
+    out
+}
+
+test "mic gate vad detects speech and honors hangover" {
+    let cfg = MicGateConfig { mode: .Duck, threshold_rms: 0.05, hangover_ms: 300, duck_multiplier: 0.2 }
+    let st = MicGateState {}
+    let loud: Vec<f32> = Vec.filled(64, 0.2)
+    let quiet: Vec<f32> = Vec.filled(64, 0.001)
+
+    assert !st.update(cfg, quiet.view_of(), 0)
+    assert st.effective_duck(cfg) == 1.0
+    assert st.update(cfg, loud.view_of(), 100)
+    assert st.effective_duck(cfg) == 0.2
+    // Still active inside hangover window
+    assert st.update(cfg, quiet.view_of(), 350)
+    // Released past hangover window
+    assert !st.update(cfg, quiet.view_of(), 450)
+    assert st.effective_duck(cfg) == 1.0
+}
+
+test "voice trigger matches phrase, extracts args, and enforces cooldown" {
+    let triggers: Vec<VoiceTrigger> = [
+        VoiceTrigger { id: "vt1", phrase: "computer mute", action_id: "panic_mute", cooldown_ms: 2000 }
+        VoiceTrigger { id: "vt2", phrase: "computer say", action_id: "speak", cooldown_ms: 1000 }
+    ]
+    let .Some(m1) = match_voice_triggers(mut triggers, "Computer say hello chat", 5000) else {
+        assert false
+        return
+    }
+    assert m1.trigger_id == "vt2"
+    assert m1.args == "hello chat"
+    // Cooldown blocks immediate re-fire
+    assert match_voice_triggers(mut triggers, "computer say again", 5500) is .None
+    // Fires again after cooldown
+    assert match_voice_triggers(mut triggers, "computer say again", 6500) is .Some(_)
+}
+
+test "compact transcripts merges nearby segments" {
+    let segs: Vec<TranscriptSegment> = [
+        TranscriptSegment { start_ms: 0, end_ms: 500, text: "hello" }
+        TranscriptSegment { start_ms: 700, end_ms: 1200, text: "world" }
+        TranscriptSegment { start_ms: 5000, end_ms: 5600, text: "later" }
+    ]
+    let out = compact_transcripts(segs.view_of(), 1000)
+    assert out.len() == 2
+    assert out[0].text == "hello world"
+    assert out[1].text == "later"
+}

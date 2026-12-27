@@ -1,0 +1,185 @@
+namespace tc_config
+
+// Extended TownCrier configuration schemas matching pkg/config/config.go:
+// SafetyConfig, BotConfig, LoggingConfig, RemoteConfig, SpatialAudioConfig,
+// PluginsConfig (SHA-256 trust pinning), VoiceSubtitlesConfig, BackupConfig,
+// and 5-backup atomic rotation isolated in std.sys.Fs (MemFs in tests).
+
+pub const MAX_CONFIG_BACKUPS: u64 = 5
+
+@derive(std.Json, Eq, Show)
+pub struct SafetyConfig {
+    pub filter_urls: bool = true
+    pub filter_zalgo: bool = true
+    pub filter_ascii_art: bool = true
+    pub max_message_runes: i64 = 300
+    pub copypasta_window_seconds: i64 = 30
+    pub ignore_mentions_mode: str = "off"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BotConfig {
+    pub ignore_known_bots: bool = true
+    pub ignore_broadcaster: bool = false
+    pub auto_update: bool = true
+    pub custom_bots: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LoggingConfig {
+    pub level: str = "info"
+    pub log_stt_transcripts: bool = false
+    pub max_file_mb: i64 = 10
+    pub max_backups: i64 = 3
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RemoteConfig {
+    pub enabled: bool = false
+    pub endpoint_url: str = ""
+    pub offload_tts: bool = true
+    pub tts_models: Vec<str> = ["kokoro"]
+    pub offload_stt: bool = true
+    pub offload_translate: bool = true
+    pub fallback_to_local: bool = true
+    pub translate_model: str = "qwen2.5:3b"
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct SpatialAudioConfig {
+    pub enabled: bool = false
+    pub spatialize_alerts: bool = false
+    pub room_ambience: f32 = 0.25
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginsConfig {
+    pub enabled: bool = true
+    pub trusted_native: Map<str, str> = Map.new() // plugin_id -> pinned SHA-256 hex
+    pub disabled_plugins: Vec<str> = []
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct VoiceSubtitlesConfig {
+    pub enabled: bool = false
+    pub overlay_enabled: bool = false
+    pub max_chars: i64 = 120
+    pub hide_after_ms: i64 = 5000
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct BackupConfig {
+    pub auto_backup: bool = true
+    pub keep_count: i64 = 5
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FullConfig {
+    pub base: Config = Config {}
+    pub safety: SafetyConfig = SafetyConfig {}
+    pub bots: BotConfig = BotConfig {}
+    pub logging: LoggingConfig = LoggingConfig {}
+    pub remote: RemoteConfig = RemoteConfig {}
+    pub spatial: SpatialAudioConfig = SpatialAudioConfig {}
+    pub plugins: PluginsConfig = PluginsConfig {}
+    pub subtitles: VoiceSubtitlesConfig = VoiceSubtitlesConfig {}
+    pub backup: BackupConfig = BackupConfig {}
+}
+
+pub fn default_full_config() -> FullConfig {
+    FullConfig {}
+}
+
+pub fn normalize_remote_tts_models(models: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in models {
+        let m = std.text.ascii_lower_str(raw.trim())
+        let canon = if (m == "kokoro_intl") { "kokoro" } else { m }
+        let valid = canon == "kokoro" || canon == "supertonic" ||
+            canon == "kitten_mini" || canon == "kitten_nano" || canon == "piper"
+        if (!valid) {
+            continue
+        }
+        let dup = for existing in out {
+            if (existing == canon) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!dup) {
+            out.push(canon)
+        }
+    }
+    if (out.len() == 0) {
+        out.push("kokoro")
+    }
+    out
+}
+
+pub fn save_config_with_backup(path: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Rotate .bak.4 -> .bak.5 ... .bak.1 -> .bak.2, current -> .bak.1
+    if (std.sys.Fs.exists(path)?) {
+        let i: u64 = MAX_CONFIG_BACKUPS
+        while (i > 1) {
+            let src = "${path}.bak.${i - 1}"
+            let dst = "${path}.bak.${i}"
+            if (std.sys.Fs.exists(src)?) {
+                let data = std.sys.Fs.read(src)?
+                std.sys.Fs.write(dst, data)?
+            }
+            i -= 1
+        }
+        let cur = std.sys.Fs.read(path)?
+        std.sys.Fs.write("${path}.bak.1", cur)?
+    }
+    save_config(path, cfg)?
+}
+
+pub fn PluginsConfig.is_native_trusted(p: PluginsConfig, plugin_id: str, sha256_hex: str) -> bool {
+    if (p.trusted_native.get_view(plugin_id) is .Some(pinned)) {
+        std.text.ascii_lower_str(pinned.trim()) == std.text.ascii_lower_str(sha256_hex.trim())
+    } else {
+        false
+    }
+}
+
+pub fn PluginsConfig.pin_native(mut p: PluginsConfig, plugin_id: str, sha256_hex: str) {
+    p.trusted_native.insert(plugin_id.clone(), std.text.ascii_lower_str(sha256_hex.trim()))
+}
+
+test "normalize remote tts models canonicalizes and deduplicates" {
+    let raw: Vec<str> = ["KOKORO_INTL", "kokoro", "unknown", "Supertonic", "piper"]
+    let got = normalize_remote_tts_models(raw.view_of())
+    assert got == ["kokoro", "supertonic", "piper"]
+
+    let empty: Vec<str> = ["invalid"]
+    assert normalize_remote_tts_models(empty.view_of()) == ["kokoro"]
+}
+
+test "5-backup config rotation works in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let path = "/cfg/config.json"
+        for i in 0..7i64 {
+            let cfg = default_config()
+            cfg.websocket.port = 18000 + i
+            save_config_with_backup(path, cfg)?
+        }
+        assert std.sys.Fs.exists("${path}.bak.1")?
+        assert std.sys.Fs.exists("${path}.bak.5")?
+        assert !std.sys.Fs.exists("${path}.bak.6")?
+        let latest = load_config(path)?
+        assert latest.websocket.port == 18006
+        let bak1 = load_config("${path}.bak.1")?
+        assert bak1.websocket.port == 18005
+    }
+}
+
+test "plugins sha256 trust pinning" {
+    let pc = PluginsConfig {}
+    assert !pc.is_native_trusted("crowddj", "abc123")
+    pc.pin_native("crowddj", "ABC123")
+    assert pc.is_native_trusted("crowddj", "abc123")
+    assert !pc.is_native_trusted("crowddj", "def456")
+}

@@ -1,0 +1,686 @@
+namespace tc_chat
+
+// Unified chat Event model, CTCP /me handling, emote span shifting, Twitch CDN URL normalization,
+// message sanitizer (matching pkg/chat/filter.go), sentence chunker (matching pkg/tts/chunker.go),
+// and 4-tier voice router (Viewer -> Event -> Platform -> Global).
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Message
+    Follow
+    Sub
+    Resub
+    GiftSub
+    GiftRedemption
+    SubUpgrade
+    Cheer
+    BitsBadgeTier
+    Raid
+    OutgoingRaid
+    Redemption
+    WatchStreak
+    SuperChat
+    SuperSticker
+    Gift
+    CharityDonation
+    Announcement
+    Share
+    Like
+}
+
+@derive(Eq, Show)
+pub struct EmoteSpan {
+    pub start: i64 = 0
+    pub end: i64 = 0
+    pub id: str = ""
+    pub name: str = ""
+    pub url: str = ""
+}
+
+const TWITCH_EMOTE_PREFIX: str = "https://static-cdn.jtvnw.net/emoticons/v2/"
+
+pub fn normalize_twitch_emote_url(raw_url: str) -> str {
+    let trimmed = raw_url.trim()
+    if (!trimmed.starts_with(TWITCH_EMOTE_PREFIX)) {
+        return trimmed
+    }
+    let rest = trimmed[TWITCH_EMOTE_PREFIX.len()..trimmed.len()].clone()
+    let idx = rest.find("/static/") catch { NotFound { .. } => return trimmed }
+    if (idx == 0) {
+        return trimmed
+    }
+    let before = rest[0..idx]
+    let after = rest[idx + 8..rest.len()]
+    "${TWITCH_EMOTE_PREFIX}${before}/default/${after}"
+}
+
+@derive(Eq, Show)
+pub struct Event {
+    pub id: str = ""
+    pub platform: str = ""
+    pub kind: EventKind = .Message
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub display_name: str = ""
+    pub text: str = ""
+    pub emote_spans: Vec<EmoteSpan> = []
+    pub amount: f64 = 0.0
+    pub is_bot_signal: bool = false
+    pub voice_override: str = ""
+    pub pitch_override: f32 = 0.0
+}
+
+pub fn Event.is_paid_or_event(e: Event) -> bool {
+    if (e.kind == .Like) {
+        return false
+    }
+    if (e.kind != .Message) {
+        return true
+    }
+    e.amount > 0.0
+}
+
+pub fn strip_ctcp_action(text: str) -> (str, bool, i64) {
+    let prefix = "\x01ACTION "
+    if (!text.starts_with(prefix)) {
+        return (text.clone(), false, 0)
+    }
+    let body = text[prefix.len()..text.len()].clone()
+    let cleaned = if (body.ends_with("\x01")) {
+        body[0..body.len() - 1].clone()
+    } else {
+        body
+    }
+    (cleaned, true, 8)
+}
+
+pub fn shift_emote_spans(spans: [EmoteSpan], delta: i64, max_runes: i64) -> Vec<EmoteSpan> {
+    let out: Vec<EmoteSpan> = []
+    for sp in spans {
+        let s = sp.start + delta
+        let e = sp.end + delta
+        if (s < 0 || e <= s) {
+            continue
+        }
+        if (max_runes >= 0 && e > max_runes) {
+            continue
+        }
+        out.push(EmoteSpan {
+            start: s
+            end: e
+            id: sp.id.clone()
+            name: sp.name.clone()
+            url: sp.url.clone()
+        })
+    }
+    out
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn is_combining_mark(cp: u32) -> bool {
+    if (cp == 0xFE0E || cp == 0xFE0F || cp == 0x20E3) {
+        return false
+    }
+    (cp >= 0x0300 && cp <= 0x036F) ||
+        (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F)
+}
+
+fn is_unicode_art_cp(cp: u32) -> bool {
+    (cp >= 0x2800 && cp <= 0x28FF) || (cp >= 0x2500 && cp <= 0x25FF)
+}
+
+fn is_ascii_alnum(cp: u32) -> bool {
+    (cp >= 0x30u32 && cp <= 0x39u32) ||
+        (cp >= 0x61u32 && cp <= 0x7Au32) ||
+        (cp >= 0x41u32 && cp <= 0x5Au32)
+}
+
+fn is_word_cp(cp: u32) -> bool {
+    is_ascii_alnum(cp) || cp == 0x5Fu32 || cp >= 0x80u32
+}
+
+fn is_collapsible_punct(cp: u32) -> bool {
+    cp == 0x3Fu32 || cp == 0x21u32 || cp == 0x2Cu32 ||
+        cp == 0x3Au32 || cp == 0x3Bu32 || cp == 0x2026u32 || cp == 0x2014u32
+}
+
+fn cp_to_lower(cp: u32) -> u32 {
+    if (cp >= 0x41u32 && cp <= 0x5Au32) {
+        cp + 32u32
+    } else {
+        cp
+    }
+}
+
+fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if (cp < 0x80) {
+        out.push_byte(cp.to_u8())
+    } else if (cp < 0x800) {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if (cp < 0x10000) {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+fn to_codepoints(s: str) -> Vec<u32> {
+    let cps: Vec<u32> = []
+    let n = s.len()
+    let i: u64 = 0
+    while (i < n) {
+        let b0 = s.byte(i).to_u32()
+        if (b0 < 0x80u32) {
+            cps.push(b0)
+            i += 1
+        } else if ((b0 & 0xE0u32) == 0xC0u32 && i + 1 < n) {
+            let b1 = s.byte(i + 1).to_u32() & 0x3Fu32
+            cps.push(((b0 & 0x1Fu32) << 6) | b1)
+            i += 2
+        } else if ((b0 & 0xF0u32) == 0xE0u32 && i + 2 < n) {
+            let b1 = s.byte(i + 1).to_u32() & 0x3Fu32
+            let b2 = s.byte(i + 2).to_u32() & 0x3Fu32
+            cps.push(((b0 & 0x0Fu32) << 12) | (b1 << 6) | b2)
+            i += 3
+        } else if ((b0 & 0xF8u32) == 0xF0u32 && i + 3 < n) {
+            let b1 = s.byte(i + 1).to_u32() & 0x3Fu32
+            let b2 = s.byte(i + 2).to_u32() & 0x3Fu32
+            let b3 = s.byte(i + 3).to_u32() & 0x3Fu32
+            cps.push(((b0 & 0x07u32) << 18) | (b1 << 12) | (b2 << 6) | b3)
+            i += 4
+        } else {
+            cps.push(b0)
+            i += 1
+        }
+    }
+    cps
+}
+
+fn strip_emote_spans(text: str, spans: [EmoteSpan]) -> str {
+    if (spans.len() == 0) {
+        return text.clone()
+    }
+    let cps = to_codepoints(text)
+    let drop_flags: Vec<bool> = Vec.filled(cps.len(), false)
+    for sp in spans {
+        if (sp.start < 0 || sp.end <= sp.start) {
+            continue
+        }
+        let s = sp.start.to_u64()
+        let e = std.num.min(sp.end.to_u64(), cps.len())
+        for i in s..e {
+            drop_flags[i] = true
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..cps.len() {
+        if (!drop_flags[i]) {
+            push_cp(mut b, cps[i])
+        }
+    }
+    b.to_str() ?? text.clone()
+}
+
+fn strip_zalgo(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let has_base = false
+    let combining_count: u64 = 0
+    for c in to_codepoints(text) {
+        if (is_combining_mark(c)) {
+            if (!has_base) {
+                continue
+            }
+            combining_count += 1
+            if (combining_count > 2) {
+                continue
+            }
+            push_cp(mut b, c)
+            continue
+        }
+        if (c == 0x20u32 || c == 0x09u32 || c == 0x0Au32 || c == 0x0Du32) {
+            has_base = false
+            combining_count = 0
+        } else {
+            has_base = true
+            combining_count = 0
+        }
+        push_cp(mut b, c)
+    }
+    b.to_str() ?? text.clone()
+}
+
+fn strip_ascii_art(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let non_space: u64 = 0
+    let sym_or_punct: u64 = 0
+    for c in to_codepoints(text) {
+        if (is_unicode_art_cp(c)) {
+            continue
+        }
+        push_cp(mut b, c)
+        if (c != 0x20u32 && c != 0x09u32 && c != 0x0Au32 && c != 0x0Du32) {
+            non_space += 1
+            if (!is_word_cp(c) && !is_combining_mark(c)) {
+                sym_or_punct += 1
+            }
+        }
+    }
+    if (non_space >= 12 && sym_or_punct * 4 > non_space * 3) {
+        return ""
+    }
+    b.to_str() ?? ""
+}
+
+fn replace_urls(text: str) -> str {
+    let words = split_ws(text)
+    let out: Vec<str> = []
+    for w in words {
+        let lw = std.text.ascii_lower_str(w)
+        if (lw.starts_with("http://") || lw.starts_with("https://") || lw.starts_with("www.")) {
+            out.push("link")
+        } else {
+            out.push(w.clone())
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while (i < n) {
+        while (i < n && is_ascii_space(text.byte(i))) {
+            i += 1
+        }
+        let start = i
+        while (i < n && !is_ascii_space(text.byte(i))) {
+            i += 1
+        }
+        if (i > start) {
+            out.push(text[start..i].clone())
+        }
+    }
+    out
+}
+
+fn trim_punct_norm(w: str) -> str {
+    let lower = std.text.ascii_lower_str(w)
+    let start: u64 = 0
+    let end = lower.len()
+    while (start < end && is_trim_punct(lower.byte(start))) {
+        start += 1
+    }
+    while (end > start && is_trim_punct(lower.byte(end - 1))) {
+        end -= 1
+    }
+    lower[start..end].clone()
+}
+
+fn is_trim_punct(b: u8) -> bool {
+    b == ',' || b == '.' || b == '!' || b == '?' || b == ':' || b == ';' ||
+        b == '"' || b == '\'' || b == '(' || b == ')' || b == '[' || b == ']' ||
+        b == '{' || b == '}' || b == '~' || b == '`' || b == '*' || b == '-' || b == '_'
+}
+
+fn collapse_duplicate_words(text: str, max_consecutive: i64) -> str {
+    if (max_consecutive <= 0) {
+        return text.clone()
+    }
+    let words = split_ws(text)
+    if (words.len().to_i64() <= max_consecutive) {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let last_norm = ""
+    let repeat_count: i64 = 0
+    for w in words {
+        let norm = trim_punct_norm(w)
+        if (norm.is_empty()) {
+            out.push(w.clone())
+            last_norm = ""
+            repeat_count = 0
+            continue
+        }
+        if (norm == last_norm) {
+            repeat_count += 1
+            if (repeat_count > max_consecutive) {
+                continue
+            }
+        } else {
+            last_norm = norm
+            repeat_count = 1
+        }
+        out.push(w.clone())
+    }
+    std.text.join(out, " ")
+}
+
+fn collapse_repeated_runes(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let last: u32 = 0
+    let last_written: u32 = 0
+    let repeat_count: u64 = 0
+    let dot_count: u64 = 0
+
+    for c in to_codepoints(text) {
+        if (c == 0x2Eu32) {
+            dot_count += 1
+            last = 0
+            repeat_count = 0
+            continue
+        }
+        if (dot_count == 1) {
+            push_cp(mut b, 0x2Eu32)
+            last_written = 0x2Eu32
+        } else if (dot_count >= 2) {
+            if (last_written != 0x2026u32) {
+                push_cp(mut b, 0x2026u32)
+                last_written = 0x2026u32
+            }
+        }
+        dot_count = 0
+
+        if (c == 0x2026u32 && last_written == 0x2026u32) {
+            last = c
+            repeat_count += 1
+            continue
+        }
+
+        let lower_c = cp_to_lower(c)
+        if (lower_c == cp_to_lower(last)) {
+            repeat_count += 1
+        } else {
+            last = c
+            repeat_count = 1
+        }
+        // Japanese laughter spam "wwwww" -> "w"
+        if (lower_c == 0x77u32 && repeat_count > 1) {
+            continue
+        }
+        if (is_collapsible_punct(c) && repeat_count > 1) {
+            continue
+        }
+        if (repeat_count > 2) {
+            continue
+        }
+        push_cp(mut b, c)
+        last_written = c
+    }
+    if (dot_count == 1) {
+        push_cp(mut b, 0x2Eu32)
+    } else if (dot_count >= 2 && last_written != 0x2026u32) {
+        push_cp(mut b, 0x2026u32)
+    }
+    collapse_mixed_punct(b.to_str() ?? "")
+}
+
+fn collapse_mixed_punct(text: str) -> str {
+    let cps = to_codepoints(text)
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while (i < cps.len()) {
+        if (cps[i] == 0x21u32 || cps[i] == 0x3Fu32) {
+            let j = i
+            while (j < cps.len() && (cps[j] == 0x21u32 || cps[j] == 0x3Fu32)) {
+                j += 1
+            }
+            if (j - i >= 2) {
+                b.push_str("?!")
+            } else {
+                push_cp(mut b, cps[i])
+            }
+            i = j
+        } else {
+            push_cp(mut b, cps[i])
+            i += 1
+        }
+    }
+    b.to_str() ?? text.clone()
+}
+
+fn mask_blocked_words(text: str, blocked: [str]) -> str {
+    if (blocked.len() == 0) {
+        return text.clone()
+    }
+    let words = split_ws(text)
+    let out: Vec<str> = []
+    for w in words {
+        let norm = trim_punct_norm(w)
+        let hit = for bw in blocked {
+            let nb = std.text.ascii_lower_str(bw.trim())
+            if (!nb.is_empty() && norm == nb) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (hit) {
+            out.push("***")
+        } else {
+            out.push(w.clone())
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn truncate_runes(text: str, max_runes: u64) -> str {
+    let cps = to_codepoints(text)
+    if (cps.len() <= max_runes) {
+        return text.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..max_runes {
+        push_cp(mut b, cps[i])
+    }
+    push_cp(mut b, 0x2026)
+    b.to_str() ?? ""
+}
+
+@derive(Eq, Show)
+pub struct SanitizeOptions {
+    pub speak_emotes: bool = false
+    pub emote_spans: Vec<EmoteSpan> = []
+    pub max_duplicate_words: i64 = 2
+    pub blocked_words: Vec<str> = []
+    pub strip_zalgo: bool = true
+    pub strip_ascii_art: bool = true
+    pub max_runes: u64 = 300
+}
+
+pub fn sanitize(text: str, opts: SanitizeOptions) -> str {
+    let cleaned = if (!opts.speak_emotes && opts.emote_spans.len() > 0) {
+        strip_emote_spans(text, opts.emote_spans.view_of())
+    } else {
+        text.clone()
+    }
+    if (opts.strip_zalgo) {
+        cleaned = strip_zalgo(cleaned)
+    }
+    if (opts.strip_ascii_art) {
+        cleaned = strip_ascii_art(cleaned)
+    }
+    cleaned = replace_urls(cleaned)
+    if (opts.max_duplicate_words > 0) {
+        cleaned = collapse_duplicate_words(cleaned, opts.max_duplicate_words)
+    }
+    cleaned = collapse_repeated_runes(cleaned)
+    if (opts.blocked_words.len() > 0) {
+        cleaned = mask_blocked_words(cleaned, opts.blocked_words.view_of())
+    }
+    cleaned = std.text.join(split_ws(cleaned), " ")
+    truncate_runes(cleaned, if (opts.max_runes == 0) { 300 } else { opts.max_runes })
+}
+
+fn is_common_abbrev(w: str) -> bool {
+    let lw = std.text.ascii_lower_str(w)
+    lw == "mr." || lw == "mrs." || lw == "ms." || lw == "dr." ||
+        lw == "st." || lw == "prof." || lw == "vs." || lw == "etc." ||
+        lw == "e.g." || lw == "i.e."
+}
+
+fn ends_with_hard_punct(w: str) -> bool {
+    if (w.is_empty()) {
+        return false
+    }
+    let end = w.len()
+    while (end > 0) {
+        let b = w.byte(end - 1)
+        if (b == '"' || b == '\'' || b == ')' || b == ']' || b == '}') {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if (end == 0) {
+        return false
+    }
+    let clean = w[0..end].clone()
+    if (is_common_abbrev(clean) || clean.ends_with("..")) {
+        return false
+    }
+    let last = clean.byte(clean.len() - 1)
+    last == '.' || last == '!' || last == '?' || last == ';' || last == ':'
+}
+
+// Mirrors pkg/tts.SplitIntoSentences.
+pub fn split_into_sentences(text: str) -> Vec<str> {
+    let words = split_ws(text)
+    let out: Vec<str> = []
+    if (words.len() == 0) {
+        return out
+    }
+    let cur: Vec<str> = []
+    for w in words {
+        let hit = ends_with_hard_punct(w)
+        cur.push(w.clone())
+        if (hit) {
+            out.push(std.text.join(cur, " "))
+            cur = []
+        }
+    }
+    if (cur.len() > 0) {
+        out.push(std.text.join(cur, " "))
+    }
+    out
+}
+
+// 4-tier voice resolution: Viewer Override -> Event Voice -> Platform Override -> Global Default.
+pub fn resolve_voice(cfg: tc_config.Config, ev: Event) -> str {
+    let viewer_key = std.text.ascii_lower_str(ev.user_name.trim())
+    if (!viewer_key.is_empty()) {
+        if (cfg.viewers.get_view(viewer_key) is .Some(v)) {
+            if (!v.voice.trim().is_empty()) {
+                return v.voice.trim()
+            }
+        }
+    }
+    if (!ev.voice_override.trim().is_empty()) {
+        return ev.voice_override.trim()
+    }
+    let rules = tc_config.effective_chat_rules(cfg, ev.platform)
+    if (!rules.voice.trim().is_empty()) {
+        return rules.voice.trim()
+    }
+    "af_heart"
+}
+
+test "sanitizer collapses spam, links, blocked words, and truncates" {
+    let s = sanitize(
+        "Heeeeeyyy!! Check out https://example.com awesomeeeee!!",
+        SanitizeOptions {},
+    )
+    assert s == "Heeyy! Check out link awesomee!"
+
+    let masked = sanitize(
+        "hello badword world",
+        SanitizeOptions { blocked_words: ["badword"] },
+    )
+    assert masked == "hello *** world"
+
+    assert sanitize("   spaces   and\ttabs   ", SanitizeOptions {}) == "spaces and tabs"
+    assert sanitize("", SanitizeOptions {}) == ""
+}
+
+test "ctcp action stripping and emote span shifting" {
+    let (body, is_act, pref) = strip_ctcp_action("\x01ACTION waves Kappa\x01")
+    assert is_act
+    assert body == "waves Kappa"
+    assert pref == 8
+    let shifted = shift_emote_spans(
+        [EmoteSpan { start: 14, end: 19, id: "25", name: "Kappa" }],
+        -pref,
+        11,
+    )
+    assert shifted.len() == 1
+    assert shifted[0].start == 6
+    assert shifted[0].end == 11
+}
+
+test "twitch emote url normalization" {
+    let got = normalize_twitch_emote_url("https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/2.0")
+    assert got == "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"
+}
+
+test "split into sentences preserves abbreviations" {
+    let s1 = split_into_sentences("Hello world! How are you today? Great.")
+    assert s1 == ["Hello world!", "How are you today?", "Great."]
+    let s2 = split_into_sentences("Dr. Smith arrived today. Welcome!")
+    assert s2 == ["Dr. Smith arrived today.", "Welcome!"]
+    assert split_into_sentences("Single line without punctuation") == ["Single line without punctuation"]
+}
+
+test "four-tier voice router precedence" {
+    let cfg = tc_config.default_config()
+    cfg.global_chat_rules.default_voice = "global_v"
+    cfg.platforms.insert("twitch", tc_config.PlatformConfig {
+        enabled: true
+        overrides: tc_config.PlatformOverrides { voice: "plat_v" }
+    })
+    cfg.viewers.insert("vip", tc_config.ViewerConfig { voice: "viewer_v" })
+
+    assert resolve_voice(cfg, Event { platform: "youtube", user_name: "bob" }) == "global_v"
+    assert resolve_voice(cfg, Event { platform: "twitch", user_name: "bob" }) == "plat_v"
+    assert resolve_voice(cfg, Event { platform: "twitch", user_name: "bob", voice_override: "event_v" }) == "event_v"
+    assert resolve_voice(cfg, Event { platform: "twitch", user_name: "vip", voice_override: "event_v" }) == "viewer_v"
+}
+
+test "event paid/event priority classification" {
+    assert !(Event { kind: .Message, amount: 0.0 }).is_paid_or_event()
+    assert (Event { kind: .Message, amount: 5.0 }).is_paid_or_event()
+    assert (Event { kind: .Sub }).is_paid_or_event()
+    assert !(Event { kind: .Like }).is_paid_or_event()
+}
+
+test "property: sanitizer respects max_runes and is idempotent on plain words" {
+    verify.property(seed: 42, trials: 120) { mut t =>
+        let n = t.pick(8)
+        let words: Vec<str> = []
+        for _ in 0..n {
+            let pick = t.pick(4)
+            let w = match (pick) {
+                0 => "hello"
+                1 => "chat"
+                2 => "world"
+                _ => "gg"
+            }
+            words.push(w)
+        }
+        let raw = std.text.join(words, " ")
+        let once = sanitize(raw, SanitizeOptions { max_runes: 24 })
+        let twice = sanitize(once, SanitizeOptions { max_runes: 24 })
+        to_codepoints(once).len() <= 25 && once == twice
+    }
+}

@@ -1,0 +1,238 @@
+namespace tc_ui
+
+// Obsidian Slate TownCrier Dashboard prototype on Blood's native pkg/ui.
+// Verified headlessly with ui.Scene.open + ui.FakeShell + ui.OutlineText (zero GPU/window required).
+
+@derive(Copy, Eq, Show)
+pub enum TTSMode {
+    AlwaysOn
+    AutoIdle
+    AlwaysOff
+}
+
+pub fn TTSMode.next(m: TTSMode) -> TTSMode {
+    match (m) {
+        .AlwaysOn => .AutoIdle
+        .AutoIdle => .AlwaysOff
+        .AlwaysOff => .AlwaysOn
+    }
+}
+
+pub fn TTSMode.label(m: TTSMode) -> str {
+    match (m) {
+        .AlwaysOn => "TTS: Always On"
+        .AutoIdle => "TTS: Auto Idle"
+        .AlwaysOff => "TTS: Always Off"
+    }
+}
+
+@derive(Eq, Show)
+pub struct FeedRow {
+    pub id: str
+    pub platform: str
+    pub user: str
+    pub text: str
+    pub voice: str
+    pub is_paid: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    CycleMode
+    TogglePanic
+    VolumeUp
+    VolumeDown
+    EnqueueDemo
+}
+
+pub struct DashboardState {
+    pub tts_mode: TTSMode = .AlwaysOn
+    pub panicked: bool = false
+    pub volume: i32 = 85 // 0..100 percent
+    pub queue: tc_queue.SpeechQueue = tc_queue.SpeechQueue.new(tc_config.QueueConfig {})
+    pub feed: Vec<FeedRow> = []
+    pub demo_seq: u64 = 0
+}
+
+pub fn DashboardState.demo(rows: u64) -> DashboardState {
+    let s = DashboardState {}
+    for i in 0..rows {
+        let paid = (i % 7) == 0
+        let plat = match (i % 4) {
+            0 => "Twitch"
+            1 => "YouTube"
+            2 => "Kick"
+            _ => "TikTok"
+        }
+        s.feed.push(FeedRow {
+            id: "row-${i}"
+            platform: plat
+            user: "viewer_${i}"
+            text: if (paid) { "Thanks for the awesome stream!" } else { "Hello chat #${i}!" }
+            voice: if (paid) { "bm_george" } else { "af_heart" }
+            is_paid: paid
+        })
+    }
+    let _ = s.queue.enqueue(tc_queue.SpeechItem {
+        id: "seed-1"
+        text: "Welcome to TownCrier in Blood!"
+        voice_id: "af_heart"
+        enqueued_at_ms: 0
+        priority: 1
+        is_paid_event: false
+    })
+    s
+}
+
+pub fn draw(s: DashboardState, mut v: ui.View<Msg>) {
+    let obsidian = ui.Color.from_rgb(0x0F172A, 1.0)
+    let slate_card = ui.Color.from_rgb(0x1E293B, 1.0)
+    let chrome_white = ui.Color.from_rgb(0xF8FAFC, 1.0)
+    let muted_slate = ui.Color.from_rgb(0x94A3B8, 1.0)
+    let sky_blue = ui.Color.from_rgb(0x38BDF8, 1.0)
+    let panic_red = ui.Color.from_rgb(0xEF4444, 1.0)
+
+    let root_style = v.style(ui.Style.plain().with_bg(obsidian))
+    let card_style = v.style(ui.Style.plain().with_bg(slate_card).with_radius(8.0))
+    let paid_style = v.style(ui.Style.plain().with_bg(slate_card).with_border(1.0, sky_blue).with_radius(6.0))
+    let title_style = v.style(ui.Style.plain().with_color(chrome_white))
+    let sub_style = v.style(ui.Style.plain().with_color(muted_slate))
+    let accent_style = v.style(ui.Style.plain().with_color(sky_blue))
+    let btn_mode_style = v.style(ui.Style.plain().with_bg(sky_blue).with_color(obsidian).with_radius(6.0).with_pad_xy(10.0, 6.0))
+    let btn_panic_style = v.style(
+        ui.Style.plain()
+            .with_bg(if (s.panicked) { panic_red } else { slate_card })
+            .with_color(chrome_white)
+            .with_border(1.0, panic_red)
+            .with_radius(6.0)
+            .with_pad_xy(10.0, 6.0),
+    )
+    let btn_ctrl_style = v.style(ui.Style.plain().with_bg(slate_card).with_color(chrome_white).with_radius(6.0).with_pad_xy(8.0, 4.0))
+
+    v.col("root", ui.Box.fill().with_pad_all(12.0).with_gap(10.0).with_style(root_style)) { mut v =>
+        // Top header bar
+        v.row("header", ui.Box.row(8.0).with_pad_all(10.0).with_style(card_style)) { mut v =>
+            v.text("title", "TownCrier (Blood)", title_style)
+            v.button_styled("mode_btn", s.tts_mode.label(), btn_mode_style, .CycleMode)
+            v.button_styled(
+                "panic_btn",
+                if (s.panicked) { "MUTED (Clear)" } else { "Panic Mute" },
+                btn_panic_style,
+                .TogglePanic,
+            )
+            v.text("queue_depth", "Queue: ${s.queue.depth()}", accent_style)
+        }
+
+        // Volume and quick-enqueue controls
+        v.row("controls", ui.Box.row(8.0).with_pad_all(8.0).with_style(card_style)) { mut v =>
+            v.button_styled("vol_down", "-", btn_ctrl_style, .VolumeDown)
+            v.text("vol_label", "Volume: ${s.volume}%", title_style)
+            v.button_styled("vol_up", "+", btn_ctrl_style, .VolumeUp)
+            v.button_styled("enqueue_btn", "+ Test Msg", btn_ctrl_style, .EnqueueDemo)
+            v.text("feed_count", "Feed: ${s.feed.len()} rows", sub_style)
+        }
+
+        // Virtualized live chat feed (renders only visible slice of 1,000+ rows)
+        let row_h_pt: f32 = 34.0
+        let total_rows = s.feed.len()
+        let heights: Vec<i64> = Vec.filled(total_rows, ui.engine.units(row_h_pt))
+        let heads: Vec<bool> = Vec.filled(total_rows, false)
+        let vlist = ui.VList.from(total_rows, 0, heights, heads, 520.0, 68.0)
+        let shown = vlist.shown()
+        v.list("feed", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill), shown) { mut v =>
+            let start = shown.first
+            let end = std.num.min(shown.end, total_rows)
+            for i in start..end {
+                let row = s.feed[i]
+                let st = if (row.is_paid) { paid_style } else { card_style }
+                v.row_ix(i, ui.Box.row(8.0).with_pad_xy(10.0, 6.0).with_style(st)) { mut v =>
+                    v.text("plat", "[${row.platform}]", accent_style)
+                    v.text("user", row.user, title_style)
+                    v.text("msg", row.text, title_style)
+                    v.text("voice", "(${row.voice})", sub_style)
+                }
+            }
+        }
+    }
+}
+
+pub fn on(mut s: DashboardState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match (msg) {
+        .CycleMode => s.tts_mode = s.tts_mode.next()
+        .TogglePanic => {
+            if (s.panicked) {
+                s.panicked = false
+                s.queue.clear_panic()
+            } else {
+                s.panicked = true
+                s.queue.panic_mute()
+            }
+        }
+        .VolumeUp => s.volume = std.num.min(100, s.volume + 5)
+        .VolumeDown => s.volume = std.num.max(0, s.volume - 5)
+        .EnqueueDemo => {
+            s.demo_seq += 1
+            let id = "demo-${s.demo_seq}"
+            let _ = s.queue.enqueue(tc_queue.SpeechItem {
+                id: id.clone()
+                text: "Demo message #${s.demo_seq}"
+                voice_id: "af_heart"
+                enqueued_at_ms: 0
+                priority: 1
+                is_paid_event: false
+            })
+            s.feed.push(FeedRow {
+                id: id
+                platform: "Twitch"
+                user: "tester"
+                text: "Demo message #${s.demo_seq}"
+                voice: "af_heart"
+                is_paid: false
+            })
+        }
+    }
+    move cmds
+}
+
+test "headless dashboard cycles TTS mode and toggles Panic Mute" {
+    let s = DashboardState.demo(8)
+    let w = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let mode_id = ui.key("root").child("header").child("mode_btn")
+    w.input_with(mut s, .Activate { id: mode_id }, draw, on)
+    assert s.tts_mode == .AutoIdle
+    w.input_with(mut s, .Activate { id: mode_id }, draw, on)
+    assert s.tts_mode == .AlwaysOff
+    w.input_with(mut s, .Activate { id: mode_id }, draw, on)
+    assert s.tts_mode == .AlwaysOn
+
+    let panic_id = ui.key("root").child("header").child("panic_btn")
+    assert s.queue.depth() == 1
+    w.input_with(mut s, .Activate { id: panic_id }, draw, on)
+    assert s.panicked
+    assert s.queue.depth() == 0
+    w.input_with(mut s, .Activate { id: panic_id }, draw, on)
+    assert !s.panicked
+
+    w.close()
+}
+
+test "headless virtualized feed renders 1000 rows without GPU" {
+    let s = DashboardState.demo(1000)
+    let w = ui.Scene.open<Msg>(256, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let vol_up_id = ui.key("root").child("controls").child("vol_up")
+    w.input_with(mut s, .Activate { id: vol_up_id }, draw, on)
+    assert s.volume == 90
+
+    let enq_id = ui.key("root").child("controls").child("enqueue_btn")
+    w.input_with(mut s, .Activate { id: enq_id }, draw, on)
+    assert s.feed.len() == 1001
+    assert s.queue.depth() == 2
+
+    w.close()
+}

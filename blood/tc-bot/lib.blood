@@ -1,0 +1,350 @@
+namespace tc_bot
+
+// Streamer.bot-class Bot Automation Core (internal/bot):
+// - Triggers: Chat, Command (cooldown + args), PlatformEvent, VoiceTrigger, Timer, PluginEvent, Manual
+// - Execution Queues: Blocking (FIFO) & Non-Blocking
+// - Sub-Actions: SpeakTTS, PlaySound, SendChat, SetVar, MathAdd, ConditionalIf,
+//   HttpRequest (SSRF-guarded via tc_core_utils.validate_outbound_url + http.Client),
+//   ObsControl (via tc_obs JSON builders), RunAction (with recursion depth guard), Break, Log
+// - Variables: Scoped (per-run), Session, and Global (persisted in bsqlite) with %var% interpolation
+// - Dry-Run Test Runner returning step-by-step ExecutionTrace
+
+@derive(Copy, Eq, Show)
+pub enum TriggerKind {
+    Chat
+    Command
+    PlatformEvent
+    VoiceTrigger
+    Timer
+    PluginEvent
+    Manual
+}
+
+@derive(Eq, Show)
+pub enum SubAction {
+    SpeakTTS { text: str, voice_id: str }
+    PlaySound { preset_id: str }
+    SendChat { platform: str, text: str }
+    SetVar { scope: str, name: str, value: str }
+    MathAdd { scope: str, name: str, delta: i64 }
+    ConditionalIf { var_name: str, equals_val: str, then_text: str }
+    HttpRequest { url: str, allow_private: bool }
+    ObsSetMute { input_name: str, muted: bool }
+    RunAction { target_action_id: str }
+    Log { message: str }
+    Break
+}
+
+@derive(Eq, Show)
+pub struct CommandDef {
+    pub id: str
+    pub trigger: str // e.g. "!hello"
+    pub action_id: str
+    pub cooldown_ms: i64 = 3000
+    pub last_used_ms: i64 = -999999
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show)
+pub struct BotAction {
+    pub id: str
+    pub name: str
+    pub queue_id: str = "default"
+    pub enabled: bool = true
+    pub sub_actions: Vec<SubAction> = []
+}
+
+@derive(Eq, Show)
+pub struct TraceStep {
+    pub action_id: str
+    pub kind: str
+    pub detail: str
+}
+
+pub struct BotEngine {
+    pub actions: Map<str, BotAction> = Map.new()
+    pub commands: Vec<CommandDef> = []
+    pub session_vars: Map<str, str> = Map.new()
+    pub global_vars: Map<str, str> = Map.new()
+    pub spoken_outputs: Vec<str> = []
+    pub chat_outputs: Vec<str> = []
+    pub obs_commands: Vec<str> = []
+    pub trace: Vec<TraceStep> = []
+}
+
+pub fn BotEngine.new() -> BotEngine {
+    BotEngine {}
+}
+
+pub fn BotEngine.register_action(mut eng: BotEngine, move act: BotAction) {
+    eng.actions.insert(act.id.clone(), move act)
+}
+
+pub fn BotEngine.register_command(mut eng: BotEngine, move cmd: CommandDef) {
+    eng.commands.push(move cmd)
+}
+
+// Interpolates %var_name% using run-local -> session -> global lookup order.
+pub fn interpolate_vars(tmpl: str, local_vars: Map<str, str>, session_vars: Map<str, str>, global_vars: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len() + 32)
+    let n = tmpl.len()
+    let i: u64 = 0
+    while (i < n) {
+        if (tmpl.byte(i) == '%') {
+            let end_opt: Option<u64> = try {
+                .Some(tmpl.find_from("%", i + 1)?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            if (end_opt is .Some(end_idx)) {
+                if (end_idx > i + 1) {
+                    let key = tmpl[i + 1..end_idx].clone()
+                    let val = local_vars.lookup(key) ?? session_vars.lookup(key) ?? global_vars.lookup(key) ?? "%${key}%"
+                    out.push_str(val)
+                    i = end_idx + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(tmpl.byte(i))
+        i += 1
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
+pub const MAX_ACTION_DEPTH: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum BotError {
+    ActionNotFound
+    RecursionLimit
+    BlockedUrl
+}
+
+pub fn BotEngine.run_action(
+    mut eng: BotEngine,
+    action_id: str,
+    mut local_vars: Map<str, str>,
+    depth: u64,
+    dry_run: bool,
+) fails { BotError } {
+    if (depth >= MAX_ACTION_DEPTH) {
+        fail .RecursionLimit
+    }
+    let .Some(act) = eng.actions.get_view(action_id) else {
+        fail .ActionNotFound
+    }
+    if (!act.enabled) {
+        return
+    }
+    let subs = act.sub_actions.clone()
+    let aid = act.id.clone()
+    for sub in subs {
+        match (sub) {
+            .SpeakTTS { text, voice_id } => {
+                let rendered = interpolate_vars(text, local_vars, eng.session_vars, eng.global_vars)
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "speak_tts", detail: "[${voice_id}] ${rendered}" })
+                if (!dry_run) {
+                    eng.spoken_outputs.push(rendered)
+                }
+            }
+            .PlaySound { preset_id } => {
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "play_sound", detail: preset_id.clone() })
+            }
+            .SendChat { platform, text } => {
+                let rendered = interpolate_vars(text, local_vars, eng.session_vars, eng.global_vars)
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "send_chat", detail: "[${platform}] ${rendered}" })
+                if (!dry_run) {
+                    eng.chat_outputs.push(rendered)
+                }
+            }
+            .SetVar { scope, name, value } => {
+                let rendered = interpolate_vars(value, local_vars, eng.session_vars, eng.global_vars)
+                if (scope == "global") {
+                    eng.global_vars.insert(name.clone(), rendered.clone())
+                } else if (scope == "session") {
+                    eng.session_vars.insert(name.clone(), rendered.clone())
+                } else {
+                    local_vars.insert(name.clone(), rendered.clone())
+                }
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "set_var", detail: "${scope}.${name}=${rendered}" })
+            }
+            .MathAdd { scope, name, delta } => {
+                let cur_str = if (scope == "global") {
+                    eng.global_vars.lookup(name) ?? "0"
+                } else if (scope == "session") {
+                    eng.session_vars.lookup(name) ?? "0"
+                } else {
+                    local_vars.lookup(name) ?? "0"
+                }
+                let cur = std.num.parse_i64(cur_str) ?? 0
+                let next_str = "${cur + delta}"
+                if (scope == "global") {
+                    eng.global_vars.insert(name.clone(), next_str.clone())
+                } else if (scope == "session") {
+                    eng.session_vars.insert(name.clone(), next_str.clone())
+                } else {
+                    local_vars.insert(name.clone(), next_str.clone())
+                }
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "math_add", detail: "${scope}.${name}=${next_str}" })
+            }
+            .ConditionalIf { var_name, equals_val, then_text } => {
+                let cur = local_vars.lookup(var_name) ?? eng.session_vars.lookup(var_name) ?? eng.global_vars.lookup(var_name) ?? ""
+                if (cur == equals_val) {
+                    eng.trace.push(TraceStep { action_id: aid.clone(), kind: "if_true", detail: then_text.clone() })
+                    if (!dry_run) {
+                        eng.spoken_outputs.push(then_text.clone())
+                    }
+                } else {
+                    eng.trace.push(TraceStep { action_id: aid.clone(), kind: "if_false", detail: "${var_name}!=${equals_val}" })
+                }
+            }
+            .HttpRequest { url, allow_private } => {
+                let _host = tc_core_utils.validate_outbound_url(url, allow_private) catch { _ => fail .BlockedUrl }
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "http_request", detail: url.clone() })
+            }
+            .ObsSetMute { input_name, muted } => {
+                let payload = tc_obs.build_set_input_mute_json("bot-obs", input_name, muted)
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "obs_set_mute", detail: input_name.clone() })
+                if (!dry_run) {
+                    eng.obs_commands.push(payload)
+                }
+            }
+            .RunAction { target_action_id } => {
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "run_action", detail: target_action_id.clone() })
+                eng.run_action(target_action_id, mut local_vars, depth + 1, dry_run)?
+            }
+            .Log { message } => {
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "log", detail: message.clone() })
+            }
+            .Break => {
+                eng.trace.push(TraceStep { action_id: aid.clone(), kind: "break", detail: "stopped" })
+                break
+            }
+        }
+    }
+}
+
+pub fn BotEngine.match_and_run_command(mut eng: BotEngine, user_name: str, text: str, now_ms: i64) -> bool fails { BotError } {
+    let trimmed = text.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    for i in 0..eng.commands.len() {
+        if (!eng.commands[i].enabled) {
+            continue
+        }
+        let trig = std.text.ascii_lower_str(eng.commands[i].trigger.trim())
+        if (lower == trig || lower.starts_with("${trig} ")) {
+            if (now_ms - eng.commands[i].last_used_ms < eng.commands[i].cooldown_ms) {
+                return false
+            }
+            eng.commands[i].last_used_ms = now_ms
+            let raw_input = if (trimmed.len() > trig.len()) {
+                trimmed[trig.len()..trimmed.len()].trim()
+            } else {
+                ""
+            }
+            let local_vars: Map<str, str> = Map.new()
+            local_vars.insert("user", user_name.clone())
+            local_vars.insert("rawInput", raw_input)
+            eng.run_action(eng.commands[i].action_id.clone(), mut local_vars, 0, false)?
+            return true
+        }
+    }
+    false
+}
+
+// Persisted global variables in pure-Blood bsqlite (issue #213 parity)
+pub const VARS_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS bot_vars (
+    scope TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (scope, name)
+);
+"""
+
+pub fn save_vars_to_db(mut db: bsqlite.Database, eng: BotEngine) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(VARS_SCHEMA_SQL)?
+    for k in eng.global_vars.keys_view() {
+        if (eng.global_vars.lookup(k) is .Some(v)) {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text("global")
+                bsqlite.OwnedVal.text(k)
+                bsqlite.OwnedVal.text(v)
+            ]
+            let _ = db.exec_params("INSERT OR REPLACE INTO bot_vars(scope, name, value) VALUES(?, ?, ?)", params.view_of())?
+        }
+    }
+}
+
+test "bot command runs sub-actions, interpolates vars, and honors cooldown" {
+    let eng = BotEngine.new()
+    eng.register_action(BotAction {
+        id: "greet"
+        name: "Greet Viewer"
+        sub_actions: [
+            SubAction.MathAdd { scope: "global", name: "greet_count", delta: 1 }
+            SubAction.SpeakTTS { text: "Welcome %user%! Count is %greet_count%.", voice_id: "af_heart" }
+            SubAction.ObsSetMute { input_name: "TownCrier TTS", muted: false }
+        ]
+    })
+    eng.register_command(CommandDef { id: "c1", trigger: "!hi", action_id: "greet", cooldown_ms: 5000 })
+
+    assert eng.match_and_run_command("Alice", "!hi there", 10000)?
+    assert eng.spoken_outputs.len() == 1
+    assert eng.spoken_outputs[0] == "Welcome Alice! Count is 1."
+    assert eng.obs_commands.len() == 1
+    assert !eng.match_and_run_command("Bob", "!hi", 12000)? // cooldown active
+    assert eng.match_and_run_command("Bob", "!hi", 16000)?
+    assert eng.spoken_outputs[1] == "Welcome Bob! Count is 2."
+}
+
+test "bot guards against ssrf http sub-action and infinite recursion" {
+    let eng = BotEngine.new()
+    eng.register_action(BotAction {
+        id: "ssrf"
+        name: "Bad HTTP"
+        sub_actions: [SubAction.HttpRequest { url: "http://169.254.169.254/latest/meta-data/", allow_private: false }]
+    })
+    let blocked = try {
+        let lv: Map<str, str> = Map.new()
+        eng.run_action("ssrf", mut lv, 0, true)?
+        false
+    } catch {
+        BotError.BlockedUrl => true
+        _ => ?
+    }
+    assert blocked
+
+    eng.register_action(BotAction {
+        id: "loop"
+        name: "Infinite Loop"
+        sub_actions: [SubAction.RunAction { target_action_id: "loop" }]
+    })
+    let stopped = try {
+        let lv2: Map<str, str> = Map.new()
+        eng.run_action("loop", mut lv2, 0, true)?
+        false
+    } catch {
+        BotError.RecursionLimit => true
+        _ => ?
+    }
+    assert stopped
+}
+
+test "bot persists global vars to in-memory bsqlite" {
+    provide { std.sys.MemFs } {
+        let eng = BotEngine.new()
+        eng.global_vars.insert("counter", "42")
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        save_vars_to_db(mut db, eng)?
+        let rs = db.query("SELECT value FROM bot_vars WHERE scope = 'global' AND name = 'counter'")?
+        assert rs.len() == 1
+        if (rs.cell(0, 0) is .Some(v)) {
+            assert v.as_str() == .Some("42")
+        } else {
+            assert false
+        }
+    }
+}

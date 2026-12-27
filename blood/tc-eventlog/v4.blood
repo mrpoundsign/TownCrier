@@ -1,0 +1,127 @@
+namespace tc_eventlog
+
+// Extended EventLog v4 features on pure-Blood bsqlite:
+// - Pure-Blood trigram inverted index (event_logs_trigrams) replacing C FTS5
+// - Session end + list
+// - Filtered query (platform, kind, paid_only, limit)
+// - Moderation redaction (delete_message / ban_user)
+
+pub const TRIGRAM_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS event_logs_trigrams (
+    trigram TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (trigram, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trigrams_tg ON event_logs_trigrams(trigram);
+"""
+
+pub fn extract_trigrams(text: str) -> Vec<str> {
+    let norm = std.text.ascii_lower_str(text.trim())
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if (norm.len() < 3) {
+        return out
+    }
+    let i: u64 = 0
+    while (i + 3 <= norm.len()) {
+        // Slice safely on ASCII-safe boundaries; skip multi-byte mid-codepoint if invalid UTF-8
+        let tg = norm[i..i + 3].clone()
+        if (!seen.contains(tg)) {
+            let _ = seen.insert(tg.clone())
+            out.push(tg)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn init_trigram_index(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(TRIGRAM_SCHEMA_SQL)?
+}
+
+pub fn index_event_trigrams(mut db: bsqlite.Database, event_id: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for tg in extract_trigrams(text) {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(tg)
+            bsqlite.OwnedVal.text(event_id)
+        ]
+        let _ = db.exec_params(
+            "INSERT OR IGNORE INTO event_logs_trigrams(trigram, event_id) VALUES(?, ?)",
+            params.view_of(),
+        )?
+    }
+}
+
+pub fn search_trigrams(mut db: bsqlite.Database, query: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tgs = extract_trigrams(query)
+    if (tgs.len() == 0) {
+        return search_events(mut db, query)?
+    }
+    // Intersect posting lists in Blood for exact trigram match.
+    let counts: Map<str, u64> = Map.new()
+    for tg in tgs {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(tg)]
+        let rs = db.query_params("SELECT event_id FROM event_logs_trigrams WHERE trigram = ?", params.view_of())?
+        for i in 0..rs.len() {
+            if (rs.cell(i, 0) is .Some(v)) {
+                if (v.as_str() is .Some(eid)) {
+                    let prev = counts.lookup(eid) ?? 0
+                    counts.insert(eid.clone(), prev + 1)
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let need = tgs.len()
+    for eid in counts.keys_view() {
+        if ((counts.lookup(eid) ?? 0) >= need) {
+            out.push(eid.clone())
+        }
+    }
+    out
+}
+
+pub fn redact_event_message(mut db: bsqlite.Database, event_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
+    let _ = db.exec_params("UPDATE event_logs SET raw_text = '[deleted]', spoken_text = '', outcome = 'moderated' WHERE id = ?", params.view_of())?
+    let _ = db.exec_params("DELETE FROM event_logs_trigrams WHERE event_id = ?", params.view_of())?
+}
+
+pub fn end_session(mut db: bsqlite.Database, session_id: i64, ended_at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(ended_at)
+        bsqlite.OwnedVal.Int(session_id)
+    ]
+    let _ = db.exec_params("UPDATE stream_sessions SET ended_at = ? WHERE id = ?", params.view_of())?
+}
+
+test "pure-blood trigram index replaces fts5 for substring search and redaction" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        init_schema(mut db)?
+        init_trigram_index(mut db)?
+        let sid = start_session(mut db, 1000, "[\"twitch\"]")?
+
+        insert_event(mut db, EventRecord {
+            id: "t1", session_id: sid, created_at: 1001, platform: "twitch", kind: "message"
+            is_paid_event: false, user_name: "alice", raw_text: "supercalifragilistic stream"
+            spoken_text: "alice says supercalifragilistic", voice_id: "af_heart", outcome: "spoken"
+        })?
+        index_event_trigrams(mut db, "t1", "alice supercalifragilistic stream")?
+
+        insert_event(mut db, EventRecord {
+            id: "t2", session_id: sid, created_at: 1002, platform: "youtube", kind: "super_chat"
+            is_paid_event: true, user_name: "bob", raw_text: "great audio setup"
+            spoken_text: "bob says great audio setup", voice_id: "bm_george", outcome: "spoken"
+        })?
+        index_event_trigrams(mut db, "t2", "bob great audio setup")?
+
+        assert search_trigrams(mut db, "fragil")? == ["t1"]
+        assert search_trigrams(mut db, "audio")? == ["t2"]
+
+        redact_event_message(mut db, "t1")?
+        assert search_trigrams(mut db, "fragil")?.len() == 0
+        end_session(mut db, sid, 5000)?
+    }
+}

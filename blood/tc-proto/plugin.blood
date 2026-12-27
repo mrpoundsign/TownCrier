@@ -1,0 +1,250 @@
+namespace tc_proto
+
+// Plugin Platform protocol (proto/plugin/v1) & TCRP loopback TCP framing.
+// Supports both WASM and Native Subprocess backends with a single versioned wire contract.
+
+pub const TCRP_MAGIC: u32 = 0x54435250 // "TCRP"
+pub const PLUGIN_ABI_VERSION: u32 = 1
+
+@derive(Copy, Eq, Show)
+pub enum PluginBackend {
+    Wasm
+    Native
+}
+
+@derive(Copy, Eq, Show)
+pub enum PluginStatus {
+    Discovered
+    AwaitingTrust
+    Running
+    Stopped
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct PluginManifest {
+    pub id: str = ""
+    pub name: str = ""
+    pub version: str = "1.0.0"
+    pub abi_version: u32 = PLUGIN_ABI_VERSION
+    pub backend: PluginBackend = .Wasm
+    pub capabilities: Vec<str> = []
+    pub overlay_routes: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct PluginEvent {
+    pub event_type: str = ""
+    pub platform: str = ""
+    pub user_name: str = ""
+    pub text: str = ""
+    pub amount: f64 = 0.0
+    pub timestamp_ms: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct UINode {
+    pub key: str = ""
+    pub kind: str = "text" // text, button, toggle, input, row, col, card, badge
+    pub label: str = ""
+    pub value: str = ""
+    pub children: Vec<UINode> = []
+}
+
+@derive(Eq, Show)
+pub struct UIPatchBatch {
+    pub revision: u64 = 0
+    pub plugin_id: str = ""
+    pub nodes: Vec<UINode> = []
+}
+
+@derive(Eq, Show)
+pub struct UIAction {
+    pub plugin_id: str = ""
+    pub key: str = ""
+    pub action: str = "click"
+    pub value: str = ""
+}
+
+@derive(Eq, Show)
+pub struct OverlayRoute {
+    pub plugin_id: str = ""
+    pub route: str = ""
+    pub title: str = ""
+    pub width: i32 = 1920
+    pub height: i32 = 1080
+    pub style_schema_json: str = "{}"
+}
+
+pub fn PluginManifest.encode(m: PluginManifest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.id)
+    w.string(2, m.name)
+    w.string(3, m.version)
+    w.uint32(4, m.abi_version)
+    let bk: i32 = match (m.backend) {
+        .Wasm => 0
+        .Native => 1
+    }
+    w.enum_i32(5, bk)
+    for cap in m.capabilities {
+        w.string(6, cap)
+    }
+    for rt in m.overlay_routes {
+        w.string(7, rt)
+    }
+    w.finish()
+}
+
+pub fn PluginManifest.decode(data: [u8]) -> PluginManifest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PluginManifest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.id = r.string(data, f)?
+                    2 => out.name = r.string(data, f)?
+                    3 => out.version = r.string(data, f)?
+                    4 => out.abi_version = r.uint32(data, f)?
+                    5 => {
+                        let v = r.enum_i32(data, f)?
+                        out.backend = if (v == 1) { .Native } else { .Wasm }
+                    }
+                    6 => out.capabilities.push(r.string(data, f)?)
+                    7 => out.overlay_routes.push(r.string(data, f)?)
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn PluginEvent.encode(e: PluginEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.event_type)
+    w.string(2, e.platform)
+    w.string(3, e.user_name)
+    w.string(4, e.text)
+    w.double(5, e.amount)
+    w.int64(6, e.timestamp_ms)
+    w.finish()
+}
+
+pub fn PluginEvent.decode(data: [u8]) -> PluginEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PluginEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.event_type = r.string(data, f)?
+                    2 => out.platform = r.string(data, f)?
+                    3 => out.user_name = r.string(data, f)?
+                    4 => out.text = r.string(data, f)?
+                    5 => out.amount = r.double(data, f)?
+                    6 => out.timestamp_ms = r.int64(data, f)?
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+// TCRP frame format: [4-byte BE magic "TCRP"][4-byte BE length][payload bytes]
+@derive(Copy, Eq, Show)
+pub enum TcrpError {
+    Truncated
+    BadMagic
+    PayloadTooLarge
+}
+
+pub const TCRP_MAX_FRAME_BYTES: u64 = 4_194_304
+
+pub fn tcrp_encode_frame(payload: [u8]) -> Vec<u8> fails { TcrpError } {
+    if (payload.len() > TCRP_MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    b.push_u32_be(TCRP_MAGIC)
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn tcrp_decode_frame(frame: [u8]) -> Vec<u8> fails { TcrpError } {
+    if (frame.len() < 8) {
+        fail .Truncated
+    }
+    let magic = (frame[0].to_u32() << 24) |
+        (frame[1].to_u32() << 16) |
+        (frame[2].to_u32() << 8) |
+        frame[3].to_u32()
+    if (magic != TCRP_MAGIC) {
+        fail .BadMagic
+    }
+    let len: u64 = ((frame[4].to_u32() << 24) |
+        (frame[5].to_u32() << 16) |
+        (frame[6].to_u32() << 8) |
+        frame[7].to_u32()).to_u64()
+    if (len > TCRP_MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (frame.len() < 8 + len) {
+        fail .Truncated
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(frame[8 + i])
+    }
+    out
+}
+
+test "plugin manifest and event proto round-trip" {
+    let m = PluginManifest {
+        id: "com.example.greeter"
+        name: "Greeter"
+        version: "1.2.0"
+        backend: .Native
+        capabilities: ["chat.read", "ui.tab"]
+        overlay_routes: ["/greeter"]
+    }
+    let wire = PluginManifest.encode(m)
+    let got = PluginManifest.decode(wire.view_of())?
+    assert got == m
+
+    let ev = PluginEvent {
+        event_type: "chat.message"
+        platform: "twitch"
+        user_name: "alice"
+        text: "hi!"
+        amount: 4.99
+        timestamp_ms: 1700000000
+    }
+    let ev_wire = PluginEvent.encode(ev)
+    let ev_got = PluginEvent.decode(ev_wire.view_of())?
+    assert ev_got == ev
+}
+
+test "tcrp framing round-trip and validation" {
+    let payload: Vec<u8> = [1, 2, 3, 4, 5]
+    let frame = tcrp_encode_frame(payload.view_of())?
+    assert frame.len() == 13
+    assert frame[0] == 0x54 && frame[1] == 0x43 && frame[2] == 0x52 && frame[3] == 0x50
+    let decoded = tcrp_decode_frame(frame.view_of())?
+    assert decoded == payload
+
+    let bad: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let rejected = try {
+        let _ = tcrp_decode_frame(bad.view_of())?
+        false
+    } catch {
+        TcrpError.BadMagic => true
+        _ => ?
+    }
+    assert rejected
+}

@@ -1,0 +1,206 @@
+namespace tc_translate
+
+// Offline language detection (script + stopword heuristic across 13 languages),
+// multi-provider translation router (priority / round_robin) over needs { http.Client },
+// and in-memory translation cache (tested 100% offline via http.Client.Stub).
+
+@derive(Eq, Show)
+pub struct DetectResult {
+    pub lang: str
+    pub confidence: f32
+}
+
+fn decode_first_scripts(text: str) -> (u64, u64, u64, u64, u64, u64) {
+    let ja: u64 = 0
+    let ko: u64 = 0
+    let zh: u64 = 0
+    let cyr: u64 = 0
+    let ar: u64 = 0
+    let hi: u64 = 0
+    let n = text.len()
+    let i: u64 = 0
+    while (i < n) {
+        let b0 = text.byte(i).to_u32()
+        let cp = b0
+        if (b0 < 0x80u32) {
+            i += 1
+        } else if ((b0 & 0xE0u32) == 0xC0u32 && i + 1 < n) {
+            cp = ((b0 & 0x1Fu32) << 6) | (text.byte(i + 1).to_u32() & 0x3Fu32)
+            i += 2
+        } else if ((b0 & 0xF0u32) == 0xE0u32 && i + 2 < n) {
+            cp = ((b0 & 0x0Fu32) << 12) | ((text.byte(i + 1).to_u32() & 0x3Fu32) << 6) | (text.byte(i + 2).to_u32() & 0x3Fu32)
+            i += 3
+        } else if ((b0 & 0xF8u32) == 0xF0u32 && i + 3 < n) {
+            cp = ((b0 & 0x07u32) << 18) | ((text.byte(i + 1).to_u32() & 0x3Fu32) << 12) | ((text.byte(i + 2).to_u32() & 0x3Fu32) << 6) | (text.byte(i + 3).to_u32() & 0x3Fu32)
+            i += 4
+        } else {
+            i += 1
+        }
+        if ((cp >= 0x3040u32 && cp <= 0x30FFu32) || (cp >= 0x31F0u32 && cp <= 0x31FFu32)) {
+            ja += 1
+        } else if (cp >= 0xAC00u32 && cp <= 0xD7AFu32) {
+            ko += 1
+        } else if (cp >= 0x4E00u32 && cp <= 0x9FFFu32) {
+            zh += 1
+        } else if (cp >= 0x0400u32 && cp <= 0x04FFu32) {
+            cyr += 1
+        } else if (cp >= 0x0600u32 && cp <= 0x06FFu32) {
+            ar += 1
+        } else if (cp >= 0x0900u32 && cp <= 0x097Fu32) {
+            hi += 1
+        }
+    }
+    (ja, ko, zh, cyr, ar, hi)
+}
+
+fn score_stopwords(words: [str], stops: [str]) -> u64 {
+    let score: u64 = 0
+    for w in words {
+        let lw = std.text.ascii_lower_str(w.trim())
+        for sw in stops {
+            if (lw == sw) {
+                score += 1
+                break
+            }
+        }
+    }
+    score
+}
+
+pub fn detect_language(text: str) -> DetectResult {
+    let trimmed = text.trim()
+    if (trimmed.is_empty()) {
+        return DetectResult { lang: "und", confidence: 0.0 }
+    }
+    let (ja, ko, zh, cyr, ar, hi) = decode_first_scripts(trimmed)
+    if (ja > 0) { return DetectResult { lang: "ja", confidence: 0.96 } }
+    if (ko > 0) { return DetectResult { lang: "ko", confidence: 0.96 } }
+    if (zh > 0) { return DetectResult { lang: "zh", confidence: 0.90 } }
+    if (cyr > 0) { return DetectResult { lang: "ru", confidence: 0.92 } }
+    if (ar > 0) { return DetectResult { lang: "ar", confidence: 0.95 } }
+    if (hi > 0) { return DetectResult { lang: "hi", confidence: 0.95 } }
+
+    let words = trimmed.split(" ")
+    let en = score_stopwords(words.view_of(), ["the", "is", "and", "to", "you", "hello", "this", "for", "that", "with"])
+    let es = score_stopwords(words.view_of(), ["el", "la", "que", "hola", "como", "gracias", "es", "de", "un", "una"])
+    let fr = score_stopwords(words.view_of(), ["le", "la", "bonjour", "merci", "est", "les", "des", "une", "pour", "pas"])
+    let de = score_stopwords(words.view_of(), ["der", "die", "das", "und", "ist", "hallo", "danke", "nicht", "ein", "mit"])
+    let pt = score_stopwords(words.view_of(), ["o", "a", "que", "nao", "obrigado", "ola", "como", "com", "uma", "para"])
+    let it = score_stopwords(words.view_of(), ["il", "la", "ciao", "grazie", "che", "non", "per", "una", "sono", "con"])
+    let nl = score_stopwords(words.view_of(), ["de", "het", "een", "en", "van", "is", "niet", "dat", "voor", "hallo"])
+
+    let best_lang = "en"
+    let best = en
+    if (es > best) { best = es; best_lang = "es" }
+    if (fr > best) { best = fr; best_lang = "fr" }
+    if (de > best) { best = de; best_lang = "de" }
+    if (pt > best) { best = pt; best_lang = "pt" }
+    if (it > best) { best = it; best_lang = "it" }
+    if (nl > best) { best = nl; best_lang = "nl" }
+
+    if (best == 0) {
+        DetectResult { lang: "en", confidence: 0.40 }
+    } else {
+        DetectResult { lang: best_lang, confidence: 0.85 }
+    }
+}
+
+// =========================================================================
+// Translation Cache & Multi-Provider Router
+// =========================================================================
+
+pub struct TranslationCache {
+    pub entries: Map<str, str> = Map.new()
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+}
+
+pub fn TranslationCache.key(text: str, source_lang: str, target_lang: str) -> str {
+    "${source_lang}->${target_lang}|${text.trim()}"
+}
+
+pub fn TranslationCache.get(mut c: TranslationCache, k: str) -> Option<str> {
+    if (c.entries.lookup(k) is .Some(v)) {
+        c.hits += 1
+        return .Some(v)
+    }
+    c.misses += 1
+    .None
+}
+
+pub fn TranslationCache.put(mut c: TranslationCache, k: str, val: str) {
+    c.entries.insert(k.clone(), val.clone())
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TranslatePayload {
+    pub text: str
+    pub source_lang: str
+    pub target_lang: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TranslateReply {
+    pub translated_text: str
+    pub provider: str = ""
+}
+
+pub fn pick_provider(providers: [str], routing: str, mut rr_cursor: u64) -> str {
+    if (providers.len() == 0) {
+        return "mymemory"
+    }
+    if (std.text.ascii_lower_str(routing.trim()) == "round_robin") {
+        let idx = rr_cursor % providers.len()
+        rr_cursor += 1
+        return providers[idx].clone()
+    }
+    providers[0].clone()
+}
+
+pub fn translate_via_http(endpoint: str, payload: TranslatePayload) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post(endpoint).with_json(payload)
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    let reply = resp.json<TranslateReply>()?
+    reply.translated_text
+}
+
+test "offline language detector handles CJK, Cyrillic, Arabic, Hindi, and European text" {
+    assert detect_language("こんにちは世界").lang == "ja"
+    assert detect_language("안녕하세요 여러분").lang == "ko"
+    assert detect_language("你好世界").lang == "zh"
+    assert detect_language("Привет чат").lang == "ru"
+    assert detect_language("مرحبا").lang == "ar"
+    assert detect_language("नमस्ते").lang == "hi"
+    assert detect_language("hola como estas gracias").lang == "es"
+    assert detect_language("bonjour merci pour le stream").lang == "fr"
+    assert detect_language("der und die und das ist").lang == "de"
+    assert detect_language("hello this is the stream").lang == "en"
+}
+
+test "round robin provider picker and cache" {
+    let providers: Vec<str> = ["mymemory", "deepl", "ollama"]
+    let cur: u64 = 0
+    assert pick_provider(providers.view_of(), "priority", mut cur) == "mymemory"
+    assert pick_provider(providers.view_of(), "round_robin", mut cur) == "mymemory"
+    assert pick_provider(providers.view_of(), "round_robin", mut cur) == "deepl"
+    assert pick_provider(providers.view_of(), "round_robin", mut cur) == "ollama"
+    assert pick_provider(providers.view_of(), "round_robin", mut cur) == "mymemory"
+
+    let cache = TranslationCache {}
+    let k = TranslationCache.key("hola", "es", "en")
+    assert cache.get(k) is .None
+    cache.put(k, "hello")
+    assert cache.get(k) == .Some("hello")
+    assert cache.hits == 1 && cache.misses == 1
+}
+
+test "translate client works offline with http.Client.Stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/translate", 200, "{\"translated_text\":\"Hello world!\",\"provider\":\"remote\"}")
+        let got = translate_via_http(
+            "https://worker.local/v1/translate",
+            TranslatePayload { text: "Hola mundo!", source_lang: "es", target_lang: "en" },
+        )?
+        assert got == "Hello world!"
+    }
+}

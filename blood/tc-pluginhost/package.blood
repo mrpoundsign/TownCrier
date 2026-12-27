@@ -1,0 +1,9 @@
+Package {
+    name: "tc_pluginhost"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "tc-proto", source: .Path { path: "../tc-proto" } }
+        Dep { name: "tc-config", source: .Path { path: "../tc-config" } }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

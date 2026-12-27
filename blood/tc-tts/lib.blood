@@ -1,0 +1,336 @@
+namespace tc_tts
+
+// TownCrier TTS subsystem (pkg/tts):
+// - Voice catalog (supertonic, kokoro, kitten_mini, kitten_nano, piper) with gender & lang metadata
+// - Voice blender & auto-blend pool generation
+// - Prosodic clause chunker & stray-dot cleaner
+// - Issue #21 Frequency-Gated Audio Cache (promotes to disk only when count >= 2 or alert template)
+// - TtsEngine service with failover helper
+
+@derive(Copy, Eq, Show)
+pub enum VoiceGender {
+    Feminine
+    Masculine
+    Neutral
+}
+
+@derive(Eq, Show)
+pub struct VoiceInfo {
+    pub id: str
+    pub name: str
+    pub family: str
+    pub lang: str
+    pub gender: VoiceGender
+}
+
+pub fn voice_catalog() -> Vec<VoiceInfo> {
+    [
+        VoiceInfo { id: "af_heart", name: "Heart (US)", family: "kokoro", lang: "en-US", gender: .Feminine }
+        VoiceInfo { id: "af_bella", name: "Bella (US)", family: "kokoro", lang: "en-US", gender: .Feminine }
+        VoiceInfo { id: "am_adam", name: "Adam (US)", family: "kokoro", lang: "en-US", gender: .Masculine }
+        VoiceInfo { id: "bf_emma", name: "Emma (UK)", family: "kokoro", lang: "en-GB", gender: .Feminine }
+        VoiceInfo { id: "bm_george", name: "George (UK)", family: "kokoro", lang: "en-GB", gender: .Masculine }
+        VoiceInfo { id: "st_f1", name: "Supertonic F1", family: "supertonic", lang: "en-US", gender: .Feminine }
+        VoiceInfo { id: "st_m1", name: "Supertonic M1", family: "supertonic", lang: "en-US", gender: .Masculine }
+        VoiceInfo { id: "st_n1", name: "Supertonic Neutral", family: "supertonic", lang: "en-US", gender: .Neutral }
+        VoiceInfo { id: "km_en", name: "Kitten Mini", family: "kitten_mini", lang: "en-US", gender: .Neutral }
+        VoiceInfo { id: "kn_en", name: "Kitten Nano", family: "kitten_nano", lang: "en-US", gender: .Neutral }
+        VoiceInfo { id: "piper_amy", name: "Piper Amy", family: "piper", lang: "en-US", gender: .Feminine }
+    ]
+}
+
+pub fn voice_ids_for_models(families: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in voice_catalog() {
+        let match_fam = for f in families {
+            if (std.text.ascii_lower_str(f.trim()) == v.family) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (match_fam) {
+            out.push(v.id.clone())
+        }
+    }
+    out
+}
+
+pub fn find_voice(id: str) -> Option<VoiceInfo> {
+    for v in voice_catalog() {
+        if (v.id == id) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// Voice Blender
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct BlendPart {
+    pub voice_id: str
+    pub weight: f32
+}
+
+pub fn blend_voice_id(parts: [BlendPart]) -> str {
+    let out: Vec<str> = []
+    for p in parts {
+        if (p.weight > 0.0) {
+            out.push("${p.voice_id}:${p.weight}")
+        }
+    }
+    if (out.len() == 0) {
+        return "af_heart"
+    }
+    "blend(${std.text.join(out, "+")})"
+}
+
+pub fn blend_embeddings(a: [f32], b: [f32], ratio_b: f32) -> Vec<f32> {
+    let t = if (ratio_b < 0.0) { 0.0 } else if (ratio_b > 1.0) { 1.0 } else { ratio_b }
+    let inv = 1.0 - t
+    let n = std.num.min(a.len(), b.len())
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(a[i] * inv + b[i] * t)
+    }
+    out
+}
+
+pub fn auto_blend_ids(base_voices: [str], count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let nv = base_voices.len()
+    if (nv < 2 || count == 0) {
+        return out
+    }
+    let idx: u64 = 0
+    for i in 0..nv {
+        for j in (i + 1)..nv {
+            if (idx >= count) {
+                return out
+            }
+            out.push("auto_${base_voices[i]}_${base_voices[j]}")
+            idx += 1
+        }
+    }
+    out
+}
+
+// =========================================================================
+// Prosodic Clause Chunker (pkg/tts/chunker.go)
+// =========================================================================
+
+pub const DEFAULT_MAX_CLAUSE_WORDS: u64 = 12
+
+pub fn clean_espeak_stray_dots(text: str) -> str {
+    let words = text.split(" ")
+    let out: Vec<str> = []
+    for w in words {
+        let tw = w.trim()
+        if (tw == ".") {
+            if (out.len() > 0) {
+                let last_idx = out.len() - 1
+                let prev = out[last_idx].clone()
+                if (!prev.ends_with(".")) {
+                    out[last_idx] = "${prev}."
+                }
+            }
+            continue
+        }
+        if (!tw.is_empty()) {
+            out.push(tw)
+        }
+    }
+    std.text.join(out, " ")
+}
+
+pub fn chunk_clauses(text: str, max_words_in: u64) -> Vec<str> {
+    let max_w = if (max_words_in == 0) { DEFAULT_MAX_CLAUSE_WORDS } else { max_words_in }
+    let raw_words = text.split(" ")
+    let words: Vec<str> = []
+    for w in raw_words {
+        let tw = w.trim()
+        if (!tw.is_empty()) {
+            words.push(tw)
+        }
+    }
+    let chunks: Vec<str> = []
+    let cur: Vec<str> = []
+    for w in words {
+        cur.push(w.clone())
+        let hit_end = w.ends_with(".") || w.ends_with("!") || w.ends_with("?") ||
+            w.ends_with(";") || w.ends_with(":")
+        let hit_soft = cur.len() >= max_w / 2 && (w.ends_with(",") || w.ends_with("—"))
+        if (hit_end || hit_soft || cur.len() >= max_w) {
+            chunks.push(std.text.join(cur, " "))
+            cur = []
+        }
+    }
+    if (cur.len() > 0) {
+        chunks.push(std.text.join(cur, " "))
+    }
+    chunks
+}
+
+// =========================================================================
+// Issue #21 Frequency-Gated Audio Cache (promotes only when count >= 2)
+// =========================================================================
+
+pub struct AudioCache {
+    pub counts: Map<str, u64> = Map.new()
+    pub memory_pcm: Map<str, Vec<f32>> = Map.new()
+    pub disk_promoted: Set<str> = Set.new()
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub promotions: u64 = 0
+}
+
+pub fn AudioCache.new() -> AudioCache {
+    AudioCache {}
+}
+
+pub fn AudioCache.cache_key(voice_id: str, text: str) -> str {
+    "${voice_id}|${std.text.ascii_lower_str(text.trim())}"
+}
+
+pub fn AudioCache.lookup(mut c: AudioCache, key: str) -> Option<Vec<f32>> {
+    if (c.memory_pcm.get_view(key) is .Some(pcm)) {
+        c.hits += 1
+        let copy: Vec<f32> = Vec.with_capacity(pcm.len())
+        for s in pcm { copy.push(s) }
+        return .Some(copy)
+    }
+    c.misses += 1
+    .None
+}
+
+// Records utterance frequency; promotes to disk-ready cache only on 2nd+ occurrence or alert templates.
+pub fn AudioCache.record_and_maybe_store(mut c: AudioCache, key: str, pcm: [f32], is_alert: bool) -> bool {
+    let prev = c.counts.lookup(key) ?? 0
+    let count = prev + 1
+    c.counts.insert(key.clone(), count)
+    if (is_alert || count >= 2) {
+        let copy: Vec<f32> = Vec.with_capacity(pcm.len())
+        for s in pcm { copy.push(s) }
+        c.memory_pcm.insert(key.clone(), copy)
+        if (!c.disk_promoted.contains(key)) {
+            let _ = c.disk_promoted.insert(key.clone())
+            c.promotions += 1
+        }
+        return true
+    }
+    false
+}
+
+pub fn AudioCache.flush_to_fs(c: AudioCache, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    std.sys.Fs.make_dir_all(dir)?
+    let idx: u64 = 0
+    for key in c.disk_promoted.items_view() {
+        if (c.memory_pcm.get_view(key) is .Some(pcm)) {
+            let wav = audio.encode_wav_mono_i16(pcm.view_of(), tc_audio.ALERT_SAMPLE_RATE)?
+            std.sys.Fs.write("${dir}/clip_${idx}.wav", wav)?
+            idx += 1
+        }
+    }
+}
+
+// =========================================================================
+// Synthesis Request & Stub/Failover Engine
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TtsError {
+    EmptyText
+    Unavailable
+    SynthFailed
+}
+
+@derive(Eq, Show)
+pub struct SynthRequest {
+    pub text: str
+    pub voice_id: str = "af_heart"
+    pub speed: f32 = 1.0
+    pub pitch_semitones: f32 = 0.0
+}
+
+pub fn synth_stub(req: SynthRequest) -> Vec<f32> fails { TtsError } {
+    if (req.text.trim().is_empty()) {
+        fail .EmptyText
+    }
+    // Deterministic short chime-scaled placeholder PCM for headless testing.
+    tc_audio.default_chime_samples()
+}
+
+@derive(Copy, Eq, Show)
+pub enum RemoteStatus {
+    Offline
+    Healthy
+    Failing
+}
+
+pub fn synth_with_failover(req: SynthRequest, remote: RemoteStatus) -> (str, Vec<f32>) fails { TtsError } {
+    if (req.text.trim().is_empty()) {
+        fail .EmptyText
+    }
+    if (remote == .Healthy) {
+        return ("remote", tc_audio.default_chime_samples())
+    }
+    ("local_fallback", synth_stub(req)?)
+}
+
+test "voice catalog filters by model family and finds gender metadata" {
+    let kokoro = voice_ids_for_models(["kokoro"])
+    assert kokoro.len() == 5
+    let .Some(george) = find_voice("bm_george") else {
+        assert false
+        return
+    }
+    assert george.gender == .Masculine
+    assert george.lang == "en-GB"
+}
+
+test "voice blender and auto blend pool" {
+    let id = blend_voice_id([BlendPart { voice_id: "af_heart", weight: 0.6 }, BlendPart { voice_id: "bm_george", weight: 0.4 }])
+    assert id.starts_with("blend(af_heart:")
+    let mixed = blend_embeddings([0.0, 1.0], [1.0, 0.0], 0.25)
+    assert mixed[0] == 0.25 && mixed[1] == 0.75
+    let pool = auto_blend_ids(["af_heart", "bm_george", "st_f1"], 2)
+    assert pool.len() == 2
+}
+
+test "prosodic chunker and stray dot cleaner" {
+    assert clean_espeak_stray_dots("Wait . what is . that") == "Wait. what is. that"
+    let chunks = chunk_clauses("one two three four five six seven eight nine ten eleven twelve thirteen fourteen", 6)
+    assert chunks.len() == 3
+}
+
+test "frequency-gated audio cache promotes only on 2nd hit or alert" {
+    provide { std.sys.MemFs } {
+        let cache = AudioCache.new()
+        let key = AudioCache.cache_key("af_heart", "Hello chat!")
+        let pcm = tc_audio.default_chime_samples()
+        // First time: NOT promoted (long-tail one-off)
+        assert !cache.record_and_maybe_store(key, pcm.view_of(), false)
+        assert cache.promotions == 0
+        assert cache.lookup(key) is .None
+        // Second time: promoted!
+        assert cache.record_and_maybe_store(key, pcm.view_of(), false)
+        assert cache.promotions == 1
+        assert cache.lookup(key) is .Some(_)
+        // Alert template promotes immediately on 1st occurrence
+        let alert_key = AudioCache.cache_key("af_heart", "New subscriber!")
+        assert cache.record_and_maybe_store(alert_key, pcm.view_of(), true)
+        assert cache.promotions == 2
+        cache.flush_to_fs("/cache/audio")?
+        assert std.sys.Fs.exists("/cache/audio/clip_0.wav")?
+    }
+}
+
+test "tts failover falls back to local engine when remote fails" {
+    let (src1, _p1) = synth_with_failover(SynthRequest { text: "hi" }, .Healthy)?
+    assert src1 == "remote"
+    let (src2, _p2) = synth_with_failover(SynthRequest { text: "hi" }, .Failing)?
+    assert src2 == "local_fallback"
+}

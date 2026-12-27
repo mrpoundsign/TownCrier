@@ -1,0 +1,178 @@
+namespace tc_app
+
+// Full TownCrier Session Coordinator (internal/app):
+// Wires Config, ChatRouter, BotMatcher, Translator (offline detect), SpeechQueue,
+// SoftwarePlayer, MicGate + VoiceTriggers, BotEngine, PluginRegistry, OBS MuteSync,
+// and Control API state into a single deterministic, testable pipeline.
+
+pub struct Session {
+    pub config: tc_config.FullConfig = tc_config.default_full_config()
+    pub router: tc_chat.SpeechRouter = tc_chat.SpeechRouter {}
+    pub bots: tc_core_utils.BotMatcher = tc_core_utils.BotMatcher.new([], [])
+    pub queue: tc_queue.SpeechQueue = tc_queue.SpeechQueue.new(tc_config.QueueConfig {})
+    pub player: tc_audio.SoftwarePlayer = tc_audio.SoftwarePlayer.new()
+    pub mic_cfg: tc_stt.MicGateConfig = tc_stt.MicGateConfig {}
+    pub mic_state: tc_stt.MicGateState = tc_stt.MicGateState {}
+    pub voice_triggers: Vec<tc_stt.VoiceTrigger> = []
+    pub bot_engine: tc_bot.BotEngine = tc_bot.BotEngine.new()
+    pub plugins: tc_pluginhost.PluginRegistry = tc_pluginhost.PluginRegistry.new()
+    pub obs_mute: tc_obs.MuteSyncState = tc_obs.MuteSyncState {}
+    pub ws_state: tc_ws.ApiState = tc_ws.ApiState {}
+    pub tiktok_dedup: tc_platforms.TikTokGiftDedup = tc_platforms.TikTokGiftDedup {}
+    pub processed_events: u64 = 0
+    pub ignored_bot_events: u64 = 0
+    pub suppressed_copypasta: u64 = 0
+    pub tts_enabled: bool = true
+}
+
+pub fn Session.new() -> Session {
+    Session {}
+}
+
+// Processes an inbound normalized stream event end-to-end.
+// Returns true if the event was enqueued for speech.
+pub fn Session.handle_event(mut s: Session, move ev: tc_chat.Event, now_ms: i64) -> bool {
+    s.processed_events += 1
+
+    // 1. Known-bot filtering (allow paid/event messages through)
+    if (s.config.bots.ignore_known_bots && !ev.is_paid_or_event()) {
+        if (s.bots.is_bot(ev.user_name, ev.is_bot_signal)) {
+            s.ignored_bot_events += 1
+            return false
+        }
+    }
+
+    // 2. Ignore mentions check
+    if (ev.kind == .Message && tc_chat.should_ignore_mention(s.config.safety.ignore_mentions_mode, false, ev.text)) {
+        return false
+    }
+
+    // 3. Copypasta suppression on normal chat
+    if (ev.kind == .Message && s.router.copypasta.is_duplicate(ev.text, now_ms)) {
+        s.suppressed_copypasta += 1
+        return false
+    }
+
+    // 4. Bot command trigger check (!command)
+    if (ev.kind == .Message && ev.text.trim().starts_with("!")) {
+        let ran = try {
+            s.bot_engine.match_and_run_command(ev.user_name, ev.text, now_ms)?
+        } catch {
+            tc_bot.BotError.ActionNotFound => false
+            tc_bot.BotError.RecursionLimit => false
+            tc_bot.BotError.BlockedUrl => false
+        }
+        if (ran) {
+            for spoken in s.bot_engine.spoken_outputs {
+                let _ = s.queue.enqueue(tc_queue.SpeechItem {
+                    id: "bot-${s.processed_events}"
+                    text: spoken.clone()
+                    voice_id: s.config.base.global_chat_rules.default_voice.clone()
+                    enqueued_at_ms: now_ms
+                    priority: 0
+                    is_paid_event: true
+                })
+            }
+            s.bot_engine.spoken_outputs.clear()
+            s.ws_state.queue_depth = s.queue.depth().to_i64()
+            return true
+        }
+    }
+
+    if (!s.tts_enabled || s.queue.panicked) {
+        return false
+    }
+
+    // 5. Route speech (D42 rules + sanitizer + coalescing + spatial seat)
+    let resolved = s.router.route(s.config.base, ev, now_ms)
+    if (resolved.text.trim().is_empty()) {
+        return false
+    }
+
+    // 6. Enqueue with priority (0 for paid/events, 1 for chat)
+    let is_paid = ev.is_paid_or_event()
+    let enq = s.queue.enqueue(tc_queue.SpeechItem {
+        id: if (ev.id.is_empty()) { "ev-${s.processed_events}" } else { ev.id.clone() }
+        text: resolved.text
+        voice_id: resolved.voice_id
+        speed: resolved.speed
+        enqueued_at_ms: now_ms
+        priority: if (is_paid) { 0 } else { 1 }
+        is_paid_event: is_paid
+    })
+    s.ws_state.queue_depth = s.queue.depth().to_i64()
+    enq
+}
+
+pub fn Session.panic_mute(mut s: Session) {
+    s.queue.panic_mute()
+    s.player.panic_stop()
+    s.ws_state.panicked = true
+    s.ws_state.queue_depth = 0
+}
+
+pub fn Session.clear_panic(mut s: Session) {
+    s.queue.clear_panic()
+    s.player.reset_panic()
+    s.ws_state.panicked = false
+}
+
+pub fn Session.handle_voice_transcript(mut s: Session, transcript: str, now_ms: i64) -> Option<str> {
+    let .Some(m) = tc_stt.match_voice_triggers(mut s.voice_triggers, transcript, now_ms) else {
+        return .None
+    }
+    if (m.action_id == "panic_mute") {
+        s.panic_mute()
+    } else if (m.action_id == "clear_panic") {
+        s.clear_panic()
+    }
+    .Some(m.action_id)
+}
+
+test "end-to-end multi-platform session: twitch, youtube superchat, bots, copypasta, commands, panic" {
+    let s = Session.new()
+    s.bot_engine.register_action(tc_bot.BotAction {
+        id: "shoutout"
+        name: "Shoutout"
+        sub_actions: [tc_bot.SubAction.SpeakTTS { text: "Shoutout from %user%!", voice_id: "af_heart" }]
+    })
+    s.bot_engine.register_command(tc_bot.CommandDef { id: "c1", trigger: "!so", action_id: "shoutout" })
+    s.voice_triggers.push(tc_stt.VoiceTrigger { id: "v1", phrase: "computer mute", action_id: "panic_mute" })
+
+    // 1. Twitch IRC normal message
+    let .Some(tw) = tc_platforms.parse_twitch_irc_line("@display-name=Alice;id=tw1 :alice!a@a PRIVMSG #ch :hello chat") else {
+        assert false
+        return
+    }
+    assert s.handle_event(move tw, 1000)
+
+    // 2. Duplicate copypasta suppressed
+    assert !s.handle_event(tc_chat.Event { id: "tw2", platform: "twitch", user_name: "bob", text: "hello chat" }, 2000)
+    assert s.suppressed_copypasta == 1
+
+    // 3. Known bot filtered out
+    assert !s.handle_event(tc_chat.Event { id: "b1", platform: "twitch", user_name: "Nightbot", text: "buy merch" }, 3000)
+    assert s.ignored_bot_events == 1
+
+    // 4. YouTube SuperChat jumps to priority 0
+    let yt = tc_platforms.make_youtube_superchat("yt1", "Carol", "Awesome stream!", 20.0, "USD")
+    assert s.handle_event(move yt, 4000)
+
+    // 5. Bot !so command triggers SpeakTTS
+    assert s.handle_event(tc_chat.Event { id: "cmd1", platform: "twitch", user_name: "mod", text: "!so cool" }, 5000)
+    assert s.queue.depth() == 3
+
+    // 6. Voice trigger "computer mute" triggers instant Panic Mute
+    assert s.handle_voice_transcript("Computer mute", 6000) == .Some("panic_mute")
+    assert s.queue.panicked && s.player.panicked
+    assert s.queue.depth() == 0
+    assert s.ws_state.panicked && s.ws_state.queue_depth == 0
+}
+
+test "session integrates offline language detect and tiktok gift dedup" {
+    let s = Session.new()
+    assert tc_translate.detect_language("こんにちは").lang == "ja"
+    assert s.tiktok_dedup.should_emit("u1", "galaxy", 1, false)
+    assert !s.tiktok_dedup.should_emit("u1", "galaxy", 1, false)
+    assert s.tiktok_dedup.should_emit("u1", "galaxy", 2, true)
+}

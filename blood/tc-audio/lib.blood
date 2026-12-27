@@ -1,0 +1,211 @@
+namespace tc_audio
+
+// Pure-Blood audio DSP matching TownCrier (pkg/audio/alert.go, pkg/audio/player.go)
+// plus zero-allocation ring-buffer playback callback with instant panic mute and
+// wrappers showcasing Blood's built-in pkg/audio (StereoConvolver, psola_shift, WAV).
+
+pub const ALERT_SAMPLE_RATE: u32 = 24000
+const TWO_PI: f64 = 6.283185307179586476925286766559
+const PI_OVER_4: f64 = 0.78539816339744830961566084581988
+const SQRT2: f64 = 1.4142135623730950488016887242097
+
+// Mirrors Go pkg/audio.DefaultChimeSamples (A5 880 Hz -> D6 1174.66 Hz, 140 ms @ 24 kHz).
+pub fn default_chime_samples() -> Vec<f32> {
+    let total_samples: u64 = 3360 // int(24000 * 0.140)
+    let split_sample: u64 = 1320  // int(24000 * 0.055)
+    let attack_samples: u64 = 72  // int(0.003 * 24000)
+    let out: Vec<f32> = Vec.with_capacity(total_samples)
+
+    for i in 0..total_samples {
+        let freq = if (i < split_sample) { 880.0 } else { 1174.66 }
+        let local_idx = if (i < split_sample) { i } else { i - split_sample }
+        let note_len = if (i < split_sample) { split_sample } else { total_samples - split_sample }
+
+        let t = local_idx.to_f64() / 24000.0
+        let env = if (local_idx < attack_samples) {
+            local_idx.to_f64() / attack_samples.to_f64()
+        } else {
+            1.0
+        }
+        let progress = local_idx.to_f64() / note_len.to_f64()
+        let decay = std.f64.exp(-4.2 * progress)
+        let fundamental = std.f64.sin(TWO_PI * freq * t)
+        let harmonic = 0.22 * std.f64.sin(TWO_PI * (freq * 2.0) * t)
+        let sample = 0.32 * env * decay * (fundamental + harmonic)
+        out.push(sample.to_f32())
+    }
+    out
+}
+
+// Mirrors Go pkg/audio.DefaultTranslationChimeSamples (E5 -> A5 -> C#6 + 40 ms gap @ 24 kHz).
+pub fn default_translation_chime_samples() -> Vec<f32> {
+    let n1: u64 = 1440  // 60ms E5
+    let n2: u64 = 1440  // 60ms A5
+    let n3: u64 = 2160  // 90ms C#6
+    let gap: u64 = 960  // 40ms gap
+    let active = n1 + n2 + n3
+    let total = active + gap
+    let attack_samples: u64 = 72
+    let out: Vec<f32> = Vec.filled(total, 0.0)
+
+    for i in 0..active {
+        let freq = if (i < n1) {
+            659.25
+        } else if (i < n1 + n2) {
+            880.0
+        } else {
+            1108.73
+        }
+        let local_idx = if (i < n1) {
+            i
+        } else if (i < n1 + n2) {
+            i - n1
+        } else {
+            i - (n1 + n2)
+        }
+        let note_len = if (i < n1) {
+            n1
+        } else if (i < n1 + n2) {
+            n2
+        } else {
+            n3
+        }
+
+        let t = local_idx.to_f64() / 24000.0
+        let env = if (local_idx < attack_samples) {
+            local_idx.to_f64() / attack_samples.to_f64()
+        } else {
+            1.0
+        }
+        let progress = local_idx.to_f64() / note_len.to_f64()
+        let decay = std.f64.exp(-4.0 * progress)
+        let fundamental = std.f64.sin(TWO_PI * freq * t)
+        let harmonic = 0.22 * std.f64.sin(TWO_PI * (freq * 2.0) * t)
+        out[i] = (0.30 * env * decay * (fundamental + harmonic)).to_f32()
+    }
+    out
+}
+
+// Mirrors Go pkg/audio.PanMonoToStereo (constant-power stereo panning, center == gain on both L & R).
+pub fn pan_mono_to_stereo(mono: [f32], gain_in: f32, pan_in: f32) -> (f32, f32, Vec<f32>) {
+    let gain = if (gain_in <= 0.0) {
+        1.0
+    } else if (gain_in > 2.0) {
+        2.0
+    } else {
+        gain_in
+    }
+    let pan = if (pan_in < -1.0) {
+        -1.0
+    } else if (pan_in > 1.0) {
+        1.0
+    } else {
+        pan_in
+    }
+
+    let left_gain: f32 = gain
+    let right_gain: f32 = gain
+    if (pan != 0.0) {
+        let angle = (pan.to_f64() + 1.0) * PI_OVER_4
+        let scale = SQRT2.to_f32() * gain
+        left_gain = std.f64.cos(angle).to_f32() * scale
+        right_gain = std.f64.sin(angle).to_f32() * scale
+    }
+
+    let stereo: Vec<f32> = Vec.with_capacity(mono.len() * 2)
+    for s in mono {
+        stereo.push(s * left_gain)
+        stereo.push(s * right_gain)
+    }
+    (left_gain, right_gain, stereo)
+}
+
+// Zero-allocation real-time playback callback using Blood's pkg/audio Ring buffer.
+// When panicked is true, immediately zeroes the output buffer and clears the ring.
+pub fn render_callback(mut ring: audio.Ring, mut out: [f32], panicked: bool) -> u64 {
+    if (panicked) {
+        for i in 0..out.len() {
+            out[i] = 0.0
+        }
+        ring.clear()
+        return 0
+    }
+    let got = ring.drain_into(mut out)
+    for i in got..out.len() {
+        out[i] = 0.0
+    }
+    got
+}
+
+// Showcases Blood's built-in partitioned-FFT StereoConvolver for binaural/room convolution.
+pub fn convolve_demo(mono: [f32], ir_l: [f32], ir_r: [f32]) -> (Vec<f32>, Vec<f32>) {
+    let conv = audio.StereoConvolver.from_stereo(ir_l, ir_r, 64)
+    let out_l: Vec<f32> = Vec.filled(64, 0.0)
+    let out_r: Vec<f32> = Vec.filled(64, 0.0)
+    conv.process_stereo(mono, mono, mut out_l, mut out_r)
+    (out_l, out_r)
+}
+
+// Showcases Blood's built-in TD-PSOLA pitch shifting for per-utterance pitch modifiers.
+pub fn pitch_shift_demo(mono: [f32], semitones: f32) -> Vec<f32> {
+    let period: f32 = 120.0
+    let ratio = std.f64.pow(2.0, semitones.to_f64() / 12.0).to_f32()
+    let marks = audio.psola_marks(mono, period)
+    audio.psola_shift(mono, marks.view_of(), period, ratio)
+}
+
+pub fn encode_chime_wav_i16() -> Vec<u8> fails { audio.Error } {
+    let chime = default_chime_samples()
+    audio.encode_wav_mono_i16(chime.view_of(), ALERT_SAMPLE_RATE)?
+}
+
+test "default chimes match expected lengths and silence tail" {
+    let chime = default_chime_samples()
+    assert chime.len() == 3360
+    assert chime[0] == 0.0
+
+    let tchime = default_translation_chime_samples()
+    assert tchime.len() == 6000
+    assert tchime[5999] == 0.0
+}
+
+test "pan mono to stereo center, left, and right" {
+    let mono: Vec<f32> = [0.5, -0.5]
+    let (lc, rc, sc) = pan_mono_to_stereo(mono.view_of(), 1.0, 0.0)
+    assert lc == 1.0 && rc == 1.0
+    assert sc[0] == 0.5 && sc[1] == 0.5
+
+    let (ll, rl, _sl) = pan_mono_to_stereo(mono.view_of(), 1.0, -1.0)
+    assert ll > 1.4 && rl < 0.001
+
+    let (lr, rr, _sr) = pan_mono_to_stereo(mono.view_of(), 1.0, 1.0)
+    assert rr > 1.4 && lr < 0.001
+}
+
+test "panic mute zeroes output and drains ring with zero heap allocs" {
+    let ring = audio.Ring.new(512)
+    let tone: Vec<f32> = Vec.filled(128, 0.5)
+    let _ = ring.push_bounded(tone.view_of())
+    let out: Vec<f32> = Vec.filled(128, 0.9)
+
+    let before = std.perf.heap_allocs()
+    let buf = out.items.slice_mut(0, 128)
+    let written = render_callback(mut ring, mut buf, true)
+    let after = std.perf.heap_allocs()
+    assert written == 0
+    assert ring.is_empty()
+    assert out[0] == 0.0 && out[127] == 0.0
+    assert after == before
+}
+
+test "pkg/audio stereo convolver and wav encode" {
+    let ir_l: Vec<f32> = [1.0, 0.0, 0.0, 0.0]
+    let ir_r: Vec<f32> = [0.0, 1.0, 0.0, 0.0]
+    let sig: Vec<f32> = Vec.filled(64, 0.25)
+    let (ol, or_) = convolve_demo(sig.view_of(), ir_l.view_of(), ir_r.view_of())
+    assert ol.len() == 64 && or_.len() == 64
+
+    let wav = encode_chime_wav_i16()?
+    assert wav.len() > 44
+    assert wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F'
+}

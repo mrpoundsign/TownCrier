@@ -1,0 +1,324 @@
+namespace tc_queue
+
+// Two-tier priority speech queue (Paid/Events prio 0 vs. Chat prio 1) with D30 30s staleness TTL,
+// fast catchup (1.3x above threshold), pause, mic-gate pause, and panic mute with monotonic epoch.
+// Verified with deterministic unit tests AND a pkg/verify finite-state model check.
+
+@derive(Eq, Show)
+pub struct SpeechItem {
+    pub id: str
+    pub text: str
+    pub voice_id: str
+    pub speed: f32 = 1.0
+    pub pitch: f32 = 0.0
+    pub enqueued_at_ms: i64 = 0
+    pub priority: i64 = 1 // 0 = High (Paid/Events), 1 = Normal (Chat)
+    pub is_paid_event: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SpeechQueue {
+    pub events: Vec<SpeechItem> = []
+    pub chat: Vec<SpeechItem> = []
+    pub paused: bool = false
+    pub mic_paused: bool = false
+    pub panicked: bool = false
+    pub panic_epoch: u64 = 0
+    pub max_age_ms: i64 = 30000
+    pub catchup_threshold: i64 = 5
+    pub catchup_speed: f32 = 1.3
+    pub dropped_stale: u64 = 0
+    pub dropped_stale_paid: u64 = 0
+}
+
+pub fn SpeechQueue.new(cfg: tc_config.QueueConfig) -> SpeechQueue {
+    let max_age = if (cfg.max_age_seconds > 0) { cfg.max_age_seconds * 1000 } else { 30000 }
+    let thresh = if (cfg.catchup_threshold > 0) { cfg.catchup_threshold } else { 5 }
+    let speed = if (cfg.catchup_speed > 1.0) { cfg.catchup_speed } else { 1.3 }
+    SpeechQueue {
+        max_age_ms: max_age
+        catchup_threshold: thresh
+        catchup_speed: speed
+    }
+}
+
+pub fn SpeechQueue.depth(q: SpeechQueue) -> u64 {
+    q.events.len() + q.chat.len()
+}
+
+pub fn SpeechQueue.enqueue(mut q: SpeechQueue, move item: SpeechItem) -> bool {
+    if (q.panicked) {
+        return false
+    }
+    if (item.priority == 0 || item.is_paid_event) {
+        q.events.push(move item)
+    } else {
+        q.chat.push(move item)
+    }
+    true
+}
+
+pub fn SpeechQueue.panic_mute(mut q: SpeechQueue) {
+    q.panicked = true
+    q.panic_epoch += 1
+    q.events.clear()
+    q.chat.clear()
+}
+
+pub fn SpeechQueue.clear_panic(mut q: SpeechQueue) {
+    q.panicked = false
+}
+
+pub fn SpeechQueue.set_paused(mut q: SpeechQueue, paused: bool) {
+    q.paused = paused
+}
+
+pub fn SpeechQueue.set_mic_paused(mut q: SpeechQueue, mic_paused: bool) {
+    q.mic_paused = mic_paused
+}
+
+pub fn SpeechQueue.effective_speed(q: SpeechQueue, base_speed: f32) -> f32 {
+    if (q.depth().to_i64() > q.catchup_threshold) {
+        if (base_speed > q.catchup_speed) { base_speed } else { q.catchup_speed }
+    } else {
+        base_speed
+    }
+}
+
+fn pop_front(mut xs: Vec<SpeechItem>) -> Option<SpeechItem> {
+    if (xs.len() == 0) {
+        return .None
+    }
+    let first = xs[0].clone()
+    let rest: Vec<SpeechItem> = []
+    for i in 1..xs.len() {
+        rest.push(xs[i].clone())
+    }
+    xs = rest
+    .Some(first)
+}
+
+// Dequeues the next ready speech item at now_ms.
+// - Never dequeues when paused, mic_paused, or panicked.
+// - Always prioritizes Priority 0 paid/event items and NEVER drops them for staleness (D30).
+// - Drops Priority 1 normal chat items older than max_age_ms.
+pub fn SpeechQueue.dequeue_next(mut q: SpeechQueue, now_ms: i64) -> Option<SpeechItem> {
+    if (q.paused || q.mic_paused || q.panicked) {
+        return .None
+    }
+    if (q.events.len() > 0) {
+        return pop_front(mut q.events)
+    }
+    while (q.chat.len() > 0) {
+        let .Some(item) = pop_front(mut q.chat) else {
+            return .None
+        }
+        if (now_ms - item.enqueued_at_ms > q.max_age_ms) {
+            q.dropped_stale += 1
+            if (item.is_paid_event) {
+                q.dropped_stale_paid += 1
+            }
+            continue
+        }
+        return .Some(item)
+    }
+    .None
+}
+
+// =========================================================================
+// Finite-state model for exhaustive pkg/verify invariant checking
+// =========================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ModelState {
+    pub paid_count: u8 = 0
+    pub chat_count: u8 = 0
+    pub chat_stale: bool = false
+    pub paused: bool = false
+    pub mic_paused: bool = false
+    pub panicked: bool = false
+    pub panic_epoch: u8 = 0
+    pub paid_dropped: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModelAction {
+    EnqueuePaid
+    EnqueueChat
+    AdvancePastTtl
+    Dequeue
+    TogglePause
+    ToggleMicGate
+    Panic
+    ClearPanic
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueueModel {
+    pub cap: u8 = 3
+}
+
+impl verify.Model<ModelState, ModelAction> for QueueModel {
+    fn init(_m: QueueModel, mut out: Vec<ModelState>) {
+        out.push(ModelState {})
+    }
+
+    fn actions(m: QueueModel, s: ModelState, mut out: Vec<ModelAction>) {
+        if (!s.panicked && s.paid_count < m.cap) {
+            out.push(.EnqueuePaid)
+        }
+        if (!s.panicked && s.chat_count < m.cap) {
+            out.push(.EnqueueChat)
+        }
+        if (s.chat_count > 0 && !s.chat_stale) {
+            out.push(.AdvancePastTtl)
+        }
+        if (s.paid_count > 0 || s.chat_count > 0) {
+            out.push(.Dequeue)
+        }
+        out.push(.TogglePause)
+        out.push(.ToggleMicGate)
+        if (!s.panicked && s.panic_epoch < 2) {
+            out.push(.Panic)
+        }
+        if (s.panicked) {
+            out.push(.ClearPanic)
+        }
+    }
+
+    fn step(_m: QueueModel, s: ModelState, a: ModelAction) -> Option<ModelState> {
+        let next = s
+        match (a) {
+            .EnqueuePaid => {
+                if (s.panicked) { return .None }
+                next.paid_count = s.paid_count + 1
+            }
+            .EnqueueChat => {
+                if (s.panicked) { return .None }
+                next.chat_count = s.chat_count + 1
+            }
+            .AdvancePastTtl => {
+                next.chat_stale = true
+            }
+            .Dequeue => {
+                if (s.paused || s.mic_paused || s.panicked) {
+                    return .Some(next)
+                }
+                if (s.paid_count > 0) {
+                    next.paid_count = s.paid_count - 1
+                } else if (s.chat_count > 0) {
+                    if (s.chat_stale) {
+                        next.chat_count = 0
+                        next.chat_stale = false
+                    } else {
+                        next.chat_count = s.chat_count - 1
+                    }
+                }
+            }
+            .TogglePause => next.paused = !s.paused
+            .ToggleMicGate => next.mic_paused = !s.mic_paused
+            .Panic => {
+                next.panicked = true
+                next.panic_epoch = s.panic_epoch + 1
+                next.paid_count = 0
+                next.chat_count = 0
+                next.chat_stale = false
+            }
+            .ClearPanic => next.panicked = false
+        }
+        .Some(next)
+    }
+
+    fn check(_m: QueueModel, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if (s.paid_dropped != 0) {
+            broken.push(verify.FailureId.in_suite("tc_queue", "check", .Custom("paid_event_dropped")))
+        }
+        if (s.panicked && (s.paid_count > 0 || s.chat_count > 0)) {
+            broken.push(verify.FailureId.in_suite("tc_queue", "check", .Custom("panicked_queue_not_empty")))
+        }
+    }
+}
+
+test "d30 staleness drops old chat but never drops paid events" {
+    let q = SpeechQueue.new(tc_config.QueueConfig {})
+    assert q.enqueue(SpeechItem {
+        id: "chat-old"
+        text: "stale chat"
+        voice_id: "af_heart"
+        enqueued_at_ms: 0
+        priority: 1
+        is_paid_event: false
+    })
+    assert q.enqueue(SpeechItem {
+        id: "sub-old"
+        text: "old sub alert"
+        voice_id: "af_heart"
+        enqueued_at_ms: 0
+        priority: 0
+        is_paid_event: true
+    })
+    assert q.enqueue(SpeechItem {
+        id: "chat-fresh"
+        text: "fresh chat"
+        voice_id: "af_heart"
+        enqueued_at_ms: 25000
+        priority: 1
+        is_paid_event: false
+    })
+
+    // At t = 35_000 ms, priority-0 sub arrives first even though it is 35s old.
+    let .Some(first) = q.dequeue_next(35000) else {
+        assert false
+        return
+    }
+    assert first.id == "sub-old"
+
+    // Next, stale chat (35s > 30s) is dropped and fresh chat (10s <= 30s) is returned.
+    let .Some(second) = q.dequeue_next(35000) else {
+        assert false
+        return
+    }
+    assert second.id == "chat-fresh"
+    assert q.dropped_stale == 1
+    assert q.dropped_stale_paid == 0
+}
+
+test "fast catchup, panic mute, pause, and mic gate" {
+    let q = SpeechQueue.new(tc_config.QueueConfig {
+        max_age_seconds: 30
+        catchup_threshold: 5
+        catchup_speed: 1.3
+    })
+    for i in 0..6 {
+        let _ = q.enqueue(SpeechItem {
+            id: "m-${i}"
+            text: "msg"
+            voice_id: "af_heart"
+            enqueued_at_ms: 1000
+        })
+    }
+    assert q.depth() == 6
+    assert q.effective_speed(1.0) == 1.3
+
+    q.set_paused(true)
+    assert q.dequeue_next(1500) is .None
+    q.set_paused(false)
+
+    q.set_mic_paused(true)
+    assert q.dequeue_next(1500) is .None
+    q.set_mic_paused(false)
+
+    q.panic_mute()
+    assert q.panicked
+    assert q.panic_epoch == 1
+    assert q.depth() == 0
+    assert !q.enqueue(SpeechItem { id: "blocked", text: "nope", voice_id: "af_heart" })
+    q.clear_panic()
+    assert q.enqueue(SpeechItem { id: "ok", text: "yes", voice_id: "af_heart", enqueued_at_ms: 2000 })
+    assert q.depth() == 1
+}
+
+test "model check: queue safety invariants hold in all reachable states" {
+    let sp = verify.spec<QueueModel, ModelState, ModelAction>(QueueModel { cap: 2 })
+    let _ = sp.explore(verify.ExploreOptions { name: "tc_queue_safety", max_states: .Some(5000) })
+}

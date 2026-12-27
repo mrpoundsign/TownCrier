@@ -1,0 +1,100 @@
+namespace tc_remote
+
+// LAN GPU worker client & circuit breaker (pkg/remote) + Worker API contract (internal/worker).
+// Tested 100% offline via http.Client.Stub & loopback semantics.
+
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub ok: bool = true
+    pub tts_models: Vec<str> = []
+    pub stt_ready: bool = false
+    pub ollama_ready: bool = false
+    pub vram_free_mb: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SummarizeRequest {
+    pub session_id: i64
+    pub messages: Vec<str>
+    pub max_tokens: i64 = 256
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SummarizeResponse {
+    pub summary: str
+    pub model: str = "gemma4:12b"
+}
+
+@derive(Copy, Eq, Show)
+pub struct CircuitBreaker {
+    pub failures: u64 = 0
+    pub max_failures: u64 = 3
+    pub open_until_ms: i64 = 0
+    pub cooldown_ms: i64 = 15000
+}
+
+pub fn CircuitBreaker.allow(cb: CircuitBreaker, now_ms: i64) -> bool {
+    if (cb.failures < cb.max_failures) {
+        return true
+    }
+    now_ms >= cb.open_until_ms
+}
+
+pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker) {
+    cb.failures = 0
+    cb.open_until_ms = 0
+}
+
+pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: i64) {
+    cb.failures += 1
+    if (cb.failures >= cb.max_failures) {
+        cb.open_until_ms = now_ms + cb.cooldown_ms
+    }
+}
+
+pub fn fetch_worker_health(base_url: str) -> HealthResponse needs { http.Client } fails { http.ClientError } {
+    let url = "${base_url}/health"
+    let resp = http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?
+    resp.json<HealthResponse>()?
+}
+
+pub fn request_summary(base_url: str, bearer_token: str, req_body: SummarizeRequest) -> SummarizeResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${base_url}/v1/summarize"
+    let req = http.ClientRequest.post(url).with_json(req_body)
+    let authed = if (!bearer_token.trim().is_empty()) {
+        req.with_bearer(bearer_token.trim())?
+    } else {
+        req
+    }
+    let resp = http.Client.execute(authed)?.filter_status_ok()?
+    resp.json<SummarizeResponse>()?
+}
+
+test "circuit breaker opens after threshold and recovers after cooldown" {
+    let cb = CircuitBreaker { max_failures: 3, cooldown_ms: 10000 }
+    assert cb.allow(0)
+    cb.record_failure(100)
+    cb.record_failure(200)
+    assert cb.allow(250)
+    cb.record_failure(300)
+    assert !cb.allow(5000)
+    assert cb.allow(10300)
+    cb.record_success()
+    assert cb.failures == 0
+    assert cb.allow(10400)
+}
+
+test "remote worker health and summarize via http.Client.Stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200, "{\"ok\":true,\"tts_models\":[\"kokoro\"],\"stt_ready\":true,\"ollama_ready\":true,\"vram_free_mb\":8192}")
+        let h = fetch_worker_health("https://gpu.lan")?
+        assert h.ok && h.stt_ready && h.vram_free_mb == 8192
+
+        http.ClientStubCtrl.on_post("/v1/summarize", 200, "{\"summary\":\"Great stream today!\",\"model\":\"gemma4:12b\"}")
+        let s = request_summary("https://gpu.lan", "tok-123", SummarizeRequest {
+            session_id: 42
+            messages: ["alice: gg", "bob: awesome stream"]
+        })?
+        assert s.summary == "Great stream today!"
+    }
+}

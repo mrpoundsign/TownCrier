@@ -1,0 +1,359 @@
+namespace tc_chat
+
+// Extended TownCrier chat routing pipeline (pkg/chat/router.go, naturalize.go,
+// copypasta.go, voice_tracker.go, spatial_tracker.go, filter.go emote prefixes):
+// - naturalize_name
+// - strip_twitch_emote_prefix (protecting global camelCase Twitch emotes)
+// - CopypastaTracker (30s duplicate window)
+// - ChatterVoiceTracker (deterministic hash + collision avoidance)
+// - ChatterSpatialTracker (front-audience seating)
+// - SpeechRouter (20s consecutive-speaker coalescing + IgnoreMentionsMode)
+
+fn is_lower_ascii(b: u8) -> bool { b >= 'a' && b <= 'z' }
+fn is_upper_ascii(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+fn is_digit_ascii(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn naturalize_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let s = if (trimmed.starts_with("@")) { trimmed[1..trimmed.len()].clone() } else { trimmed }
+    // Replace underscores/hyphens with spaces and split camelCase boundaries
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let prev: u8 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch == '_' || ch == '-' || ch == '.') {
+            b.push_byte(' ')
+            prev = ' '
+            continue
+        }
+        if (is_upper_ascii(ch) && is_lower_ascii(prev)) {
+            b.push_byte(' ')
+        }
+        b.push_byte(ch)
+        prev = ch
+    }
+    let spaced = b.to_str() ?? s.clone()
+    let words = split_ws(spaced)
+    // Drop pure-numeric trailing suffixes (e.g. "alice 123" or strip trailing digits from single word)
+    let out: Vec<str> = []
+    for w in words {
+        let end = w.len()
+        while (end > 0 && is_digit_ascii(w.byte(end - 1))) {
+            end -= 1
+        }
+        if (end > 0) {
+            out.push(w[0..end].clone())
+        }
+    }
+    if (out.len() == 0) {
+        s
+    } else {
+        std.text.join(out, " ")
+    }
+}
+
+fn is_twitch_camelcase_global(name: str) -> bool {
+    name == "bcWarrior" || name == "bleedPurple" || name == "cmonBruh" ||
+        name == "copyThis" || name == "corgiDerp" || name == "deIlluminati" ||
+        name == "duDudu" || name == "futureMan" || name == "imGlitch" ||
+        name == "mcaT" || name == "morfTime" || name == "pastaThat" ||
+        name == "redCoat" || name == "riPepperonis" || name == "twitchRaid"
+}
+
+fn split_camel_and_digits(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.Bytes.new()
+    let prev: u8 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (is_digit_ascii(ch)) {
+            continue
+        }
+        if (is_upper_ascii(ch) && is_lower_ascii(prev) && b.len() > 0) {
+            out.push(b.to_str() ?? "")
+            b.clear()
+        }
+        b.push_byte(ch)
+        prev = ch
+    }
+    if (b.len() > 0) {
+        out.push(b.to_str() ?? "")
+    }
+    out
+}
+
+pub fn strip_twitch_emote_prefix(name: str, owner_id: str) -> str {
+    if (name.is_empty()) {
+        return ""
+    }
+    let base = name.clone()
+    let mods = ["_HF", "_BW", "_SQ", "_TK", "_SG"]
+    for m in mods {
+        if (base.len() > m.len() && base.ends_with(m)) {
+            base = base[0..base.len() - m.len()].clone()
+            break
+        }
+    }
+    let owner = owner_id.trim()
+    if (owner == "0") {
+        return base
+    }
+    if (owner.is_empty() && is_twitch_camelcase_global(base)) {
+        return base
+    }
+    // Match ^[a-z][a-z0-9]{1,9}([A-Z].*)$
+    if (base.len() >= 3 && is_lower_ascii(base.byte(0))) {
+        let split_at: u64 = 0
+        for i in 1..std.num.min(base.len(), 11) {
+            let ch = base.byte(i)
+            if (is_upper_ascii(ch) && i >= 2) {
+                split_at = i
+                break
+            }
+            if (!is_lower_ascii(ch) && !is_digit_ascii(ch)) {
+                break
+            }
+        }
+        if (split_at >= 2) {
+            let suffix = base[split_at..base.len()].clone()
+            let parts = split_camel_and_digits(suffix)
+            if (parts.len() > 0) {
+                return std.text.join(parts, " ")
+            }
+        }
+    }
+    base
+}
+
+// =========================================================================
+// CopypastaTracker (sliding duplicate suppression window)
+// =========================================================================
+
+pub struct CopypastaTracker {
+    pub seen_at_ms: Map<str, i64> = Map.new()
+    pub window_ms: i64 = 30000
+}
+
+pub fn CopypastaTracker.is_duplicate(mut ct: CopypastaTracker, text: str, now_ms: i64) -> bool {
+    let key = std.text.ascii_lower_str(std.text.join(split_ws(text), " "))
+    if (key.is_empty()) {
+        return false
+    }
+    if (ct.seen_at_ms.lookup(key) is .Some(prev)) {
+        if (now_ms - prev <= ct.window_ms) {
+            return true
+        }
+    }
+    ct.seen_at_ms.insert(key, now_ms)
+    false
+}
+
+// =========================================================================
+// ChatterVoiceTracker & ChatterSpatialTracker
+// =========================================================================
+
+@overflow(wrap)
+fn fnv1a_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211
+    }
+    h
+}
+
+pub struct ChatterVoiceTracker {
+    pub assignments: Map<str, str> = Map.new()
+    pub used: Set<str> = Set.new()
+}
+
+pub fn ChatterVoiceTracker.assign(mut t: ChatterVoiceTracker, platform: str, user: str, pool: [str]) -> str {
+    if (pool.len() == 0) {
+        return "af_heart"
+    }
+    let key = "${std.text.ascii_lower_str(platform)}:${std.text.ascii_lower_str(user.trim())}"
+    if (t.assignments.lookup(key) is .Some(existing)) {
+        return existing
+    }
+    let start = fnv1a_hash(key) % pool.len()
+    let chosen = pool[start].clone()
+    // Avoid collisions while unused voices remain
+    for off in 0..pool.len() {
+        let cand = pool[(start + off) % pool.len()].clone()
+        if (!t.used.contains(cand)) {
+            chosen = cand
+            break
+        }
+    }
+    t.assignments.insert(key, chosen.clone())
+    let _ = t.used.insert(chosen.clone())
+    chosen
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudienceSeat {
+    pub index: i64
+    pub azimuth_deg: f32
+    pub elevation_deg: f32
+    pub distance_m: f32
+}
+
+pub fn seat_for_index(idx: i64) -> AudienceSeat {
+    // Spread 11 seats cleanly from -55 deg (left) to +55 deg (right)
+    let slot = idx % 11
+    let az = -55.0 + (slot.to_f32() * 11.0)
+    let row = (idx / 11) % 3
+    let dist = 1.6 + row.to_f32() * 0.8
+    AudienceSeat { index: idx, azimuth_deg: az, elevation_deg: 0.0, distance_m: dist }
+}
+
+pub struct ChatterSpatialTracker {
+    pub seats: Map<str, i64> = Map.new()
+    pub next_seat: i64 = 0
+}
+
+pub fn ChatterSpatialTracker.assign(mut t: ChatterSpatialTracker, platform: str, user: str) -> AudienceSeat {
+    let key = "${std.text.ascii_lower_str(platform)}:${std.text.ascii_lower_str(user.trim())}"
+    if (t.seats.lookup(key) is .Some(idx)) {
+        return seat_for_index(idx)
+    }
+    let idx = (fnv1a_hash(key) % 11).to_i64()
+    if (idx == t.next_seat) {
+        t.next_seat = (t.next_seat + 1) % 11
+    }
+    t.seats.insert(key, idx)
+    seat_for_index(idx)
+}
+
+// =========================================================================
+// SpeechRouter (consecutive-speaker coalescing + mention filtering)
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct ResolvedSpeech {
+    pub text: str
+    pub voice_id: str
+    pub speed: f32
+    pub coalesced: bool
+    pub seat: AudienceSeat
+}
+
+pub struct SpeechRouter {
+    pub last_speaker_key: str = ""
+    pub last_speaker_ms: i64 = -999999
+    pub coalesce_window_ms: i64 = 20000
+    pub voices: ChatterVoiceTracker = ChatterVoiceTracker {}
+    pub spatial: ChatterSpatialTracker = ChatterSpatialTracker {}
+    pub copypasta: CopypastaTracker = CopypastaTracker {}
+}
+
+pub fn should_ignore_mention(mode: str, is_reply: bool, text: str) -> bool {
+    let m = std.text.ascii_lower_str(mode.trim())
+    let trimmed = text.trim()
+    if (m == "all") {
+        return is_reply || trimmed.contains("@")
+    }
+    if (m == "replies_and_leading") {
+        return is_reply || trimmed.starts_with("@")
+    }
+    false
+}
+
+pub fn SpeechRouter.route(mut r: SpeechRouter, cfg: tc_config.Config, ev: Event, now_ms: i64) -> ResolvedSpeech {
+    let rules = tc_config.effective_chat_rules(cfg, ev.platform)
+    let voice = resolve_voice(cfg, ev)
+    let raw_name = if (!ev.display_name.trim().is_empty()) { ev.display_name.clone() } else { ev.user_name.clone() }
+    let spoken_name = naturalize_name(raw_name)
+    let speaker_key = "${std.text.ascii_lower_str(ev.platform)}:${std.text.ascii_lower_str(ev.user_name.trim())}"
+
+    let coalesced = ev.kind == .Message &&
+        !speaker_key.is_empty() &&
+        speaker_key == r.last_speaker_key &&
+        (now_ms - r.last_speaker_ms <= r.coalesce_window_ms)
+
+    let clean_text = sanitize(ev.text, SanitizeOptions {
+        speak_emotes: rules.speak_emotes
+        emote_spans: ev.emote_spans.clone()
+        max_duplicate_words: rules.max_duplicate_words
+        blocked_words: cfg.global_chat_rules.blocked_words.clone()
+    })
+
+    let final_text = if (rules.speak_names && !coalesced && !spoken_name.is_empty()) {
+        if (rules.speak_platform_name && !ev.platform.is_empty()) {
+            "${spoken_name} on ${ev.platform} says: ${clean_text}"
+        } else {
+            "${spoken_name} says: ${clean_text}"
+        }
+    } else {
+        clean_text
+    }
+
+    if (ev.kind == .Message) {
+        r.last_speaker_key = speaker_key
+        r.last_speaker_ms = now_ms
+    }
+    let seat = r.spatial.assign(ev.platform, ev.user_name)
+    ResolvedSpeech {
+        text: final_text
+        voice_id: voice
+        speed: rules.speed
+        coalesced: coalesced
+        seat: seat
+    }
+}
+
+test "naturalize name handles @, underscores, camelCase, and digits" {
+    assert naturalize_name("@cool_gamer_99") == "cool gamer"
+    assert naturalize_name("MrPoundsign") == "Mr Poundsign"
+}
+
+test "strip twitch emote prefix strips channel prefix and protects globals" {
+    assert strip_twitch_emote_prefix("mrpouEnhance", "12345") == "Enhance"
+    assert strip_twitch_emote_prefix("mrpouBigBrain_HF", "12345") == "Big Brain"
+    assert strip_twitch_emote_prefix("mrpouHype2025", "12345") == "Hype"
+    assert strip_twitch_emote_prefix("cmonBruh", "") == "cmonBruh"
+    assert strip_twitch_emote_prefix("customEmote", "0") == "customEmote"
+}
+
+test "copypasta tracker suppresses duplicates inside 30s window" {
+    let ct = CopypastaTracker {}
+    assert !ct.is_duplicate("Hello   chat!", 1000)
+    assert ct.is_duplicate("hello chat!", 15000)
+    assert !ct.is_duplicate("hello chat!", 40000)
+}
+
+test "chatter voice tracker avoids collisions across pool" {
+    let vt = ChatterVoiceTracker {}
+    let pool: Vec<str> = ["v1", "v2", "v3"]
+    let a = vt.assign("twitch", "alice", pool.view_of())
+    let b = vt.assign("twitch", "bob", pool.view_of())
+    let c = vt.assign("twitch", "carol", pool.view_of())
+    assert a != b && b != c && a != c
+    // Repeat returns stable assignment
+    assert vt.assign("twitch", "alice", pool.view_of()) == a
+}
+
+test "speech router coalesces consecutive speaker messages within 20s" {
+    let cfg = tc_config.default_config()
+    let router = SpeechRouter {}
+    let e1 = Event { platform: "twitch", user_name: "alice", display_name: "Alice", text: "hi!" }
+    let r1 = router.route(cfg, e1, 1000)
+    assert !r1.coalesced
+    assert r1.text == "Alice says: hi!"
+
+    let e2 = Event { platform: "twitch", user_name: "alice", display_name: "Alice", text: "nice stream" }
+    let r2 = router.route(cfg, e2, 5000)
+    assert r2.coalesced
+    assert r2.text == "nice stream"
+
+    let e3 = Event { platform: "twitch", user_name: "alice", display_name: "Alice", text: "back again" }
+    let r3 = router.route(cfg, e3, 30000)
+    assert !r3.coalesced
+    assert r3.text.starts_with("Alice says:")
+}
+
+test "ignore mentions modes" {
+    assert !should_ignore_mention("off", true, "@bob hi")
+    assert should_ignore_mention("replies_and_leading", false, "@bob hi")
+    assert !should_ignore_mention("replies_and_leading", false, "hi @bob")
+    assert should_ignore_mention("all", false, "hi @bob")
+}

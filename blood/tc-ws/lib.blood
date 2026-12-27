@@ -1,0 +1,190 @@
+namespace tc_ws
+
+// Control HTTP REST API & OBS Browser Overlay Server (internal/ws):
+// - /health, /api/state, /api/speak, /api/panic, /api/mode, /api/volume, /api/actions
+// - OBS browser overlays (/overlay/chat, /overlay/subtitles, /overlay/plugin/{id})
+//   with HttpOnly cookie/token auth (matching PR #258 security hardening!)
+// - Protobuf control.v1 binary command dispatcher
+
+@derive(std.Json, Eq, Show)
+pub struct ApiState {
+    pub tts_enabled: bool = true
+    pub output_mode: str = "always_on"
+    pub paused: bool = false
+    pub panicked: bool = false
+    pub queue_depth: i64 = 0
+    pub volume: f32 = 0.85
+    pub current_voice: str = "af_heart"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApiResponse {
+    pub ok: bool = true
+    pub error: str = ""
+    pub state: ApiState = ApiState {}
+}
+
+pub fn build_overlay_cookie_header(token: str) -> str {
+    "tc_overlay_token=${token}; HttpOnly; SameSite=Strict; Path=/overlay/"
+}
+
+pub fn check_overlay_auth(expected_token: str, cookie_header: str, query_token: str) -> bool {
+    if (expected_token.is_empty()) {
+        return true
+    }
+    if (!query_token.is_empty() && query_token == expected_token) {
+        return true
+    }
+    cookie_header.contains("tc_overlay_token=${expected_token}")
+}
+
+pub fn render_chat_overlay_html(title: str) -> str {
+    """
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>${title}</title>
+<style>body{margin:0;background:transparent;color:#F8FAFC;font-family:system-ui,sans-serif;}</style>
+</head>
+<body><div id="feed"></div></body>
+</html>
+"""
+}
+
+pub fn render_subtitle_overlay_html(text: str, visible: bool) -> str {
+    let disp = if (visible) { "block" } else { "none" }
+    """
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><style>
+.sub{display:${disp};padding:12px 18px;border-radius:10px;background:rgba(15,23,42,0.88);color:#F8FAFC;font-size:28px;}
+</style></head>
+<body><div class="sub">${text}</div></body>
+</html>
+"""
+}
+
+// Dispatches a binary control.v1 ClientEnvelope and returns a binary ServerEnvelope.
+pub fn dispatch_control_proto(raw: [u8], mut st: ApiState) -> Vec<u8> fails { proto.Error } {
+    let req = tc_proto.ClientEnvelope.decode(raw)?
+    match (req.command) {
+        .GetState => ()
+        .CycleTTSMode => {
+            st.output_mode = match (st.output_mode) {
+                "always_on" => "auto_idle"
+                "auto_idle" => "always_off"
+                _ => "always_on"
+            }
+            st.tts_enabled = st.output_mode != "always_off"
+        }
+        .SetTTSMode(cmd) => {
+            st.output_mode = match (cmd.mode) {
+                .AlwaysOn => "always_on"
+                .AutoIdle => "auto_idle"
+                .AlwaysOff => "always_off"
+                .Unspecified => st.output_mode.clone()
+            }
+            st.tts_enabled = st.output_mode != "always_off"
+        }
+        .Panic(act) => {
+            match (act) {
+                .Mute => st.panicked = true
+                .Clear => st.panicked = false
+                .Toggle => st.panicked = !st.panicked
+                .Unspecified => ()
+            }
+            if (st.panicked) {
+                st.queue_depth = 0
+            }
+        }
+        .QueueAction(qa) => {
+            match (qa) {
+                .Pause => st.paused = true
+                .Resume => st.paused = false
+                .Clear => st.queue_depth = 0
+                .Skip => {
+                    if (st.queue_depth > 0) {
+                        st.queue_depth -= 1
+                    }
+                }
+                .Unspecified => ()
+            }
+        }
+        .SetVolume(vc) => {
+            if (vc.volume is .Some(v)) {
+                st.volume = if (v < 0.0) { 0.0 } else if (v > 1.0) { 1.0 } else { v }
+            }
+            if (vc.delta is .Some(d)) {
+                let next = st.volume + d
+                st.volume = if (next < 0.0) { 0.0 } else if (next > 1.0) { 1.0 } else { next }
+            }
+        }
+        .Speak(sc) => {
+            if (!st.panicked && !sc.text.is_empty()) {
+                st.queue_depth += 1
+            }
+        }
+        .None => ()
+    }
+    let out_mode = match (st.output_mode) {
+        "always_on" => tc_proto.TTSOutputMode.AlwaysOn
+        "auto_idle" => tc_proto.TTSOutputMode.AutoIdle
+        "always_off" => tc_proto.TTSOutputMode.AlwaysOff
+        _ => tc_proto.TTSOutputMode.Unspecified
+    }
+    let resp = tc_proto.ServerEnvelope {
+        request_id: req.request_id.clone()
+        ok: true
+        payload: .State(tc_proto.StateSnapshot {
+            tts_enabled: st.tts_enabled
+            output_mode: out_mode
+            paused: st.paused
+            panicked: st.panicked
+            queue_depth: st.queue_depth.to_i32()
+            volume: st.volume
+            current_voice: st.current_voice.clone()
+        })
+    }
+    tc_proto.ServerEnvelope.encode(resp)
+}
+
+test "overlay cookie auth enforces HttpOnly SameSite=Strict token" {
+    let hdr = build_overlay_cookie_header("tok-xyz")
+    assert hdr.contains("HttpOnly")
+    assert hdr.contains("SameSite=Strict")
+    assert check_overlay_auth("tok-xyz", hdr, "")
+    assert check_overlay_auth("tok-xyz", "", "tok-xyz")
+    assert !check_overlay_auth("tok-xyz", "tc_overlay_token=wrong", "")
+    assert render_chat_overlay_html("TownCrier Chat").contains("TownCrier Chat")
+    assert render_subtitle_overlay_html("hello", true).contains("display:block")
+}
+
+test "control.v1 protobuf dispatcher handles mode, speak, volume, and panic" {
+    let st = ApiState { volume: 0.5 }
+    let r1 = dispatch_control_proto(
+        tc_proto.ClientEnvelope.encode(tc_proto.ClientEnvelope {
+            request_id: "1"
+            command: .Speak(tc_proto.SpeakCommand { text: "hello!" })
+        }).view_of(),
+        mut st,
+    )?
+    let d1 = tc_proto.ServerEnvelope.decode(r1.view_of())?
+    assert d1.ok && st.queue_depth == 1
+
+    let _ = dispatch_control_proto(
+        tc_proto.ClientEnvelope.encode(tc_proto.ClientEnvelope {
+            request_id: "2"
+            command: .SetVolume(tc_proto.SetVolumeCommand { delta: .Some(0.25) })
+        }).view_of(),
+        mut st,
+    )?
+    assert st.volume == 0.75
+
+    let _ = dispatch_control_proto(
+        tc_proto.ClientEnvelope.encode(tc_proto.ClientEnvelope {
+            request_id: "3"
+            command: .Panic(.Mute)
+        }).view_of(),
+        mut st,
+    )?
+    assert st.panicked && st.queue_depth == 0
+}

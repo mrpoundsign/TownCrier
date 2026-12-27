@@ -1,0 +1,201 @@
+namespace tc_ui
+
+// Full 8-Tab Obsidian Slate Desktop Shell (mirrors TownCrier Go/Fyne & Rust/egui UI):
+// 0: Dashboard  1: Logs (10,000-row virtualized VList)  2: Viewers  3: Platforms
+// 4: Bot Studio  5: Plugins  6: Overlays  7: Settings
+// Verified headlessly via ui.Scene.open + ui.FakeShell + ui.OutlineText (zero GPU/window).
+
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Dashboard
+    Logs
+    Viewers
+    Platforms
+    BotStudio
+    Plugins
+    Overlays
+    Settings
+}
+
+pub fn Tab.label(t: Tab) -> str {
+    match (t) {
+        .Dashboard => "Dashboard"
+        .Logs => "Logs"
+        .Viewers => "Viewers"
+        .Platforms => "Platforms"
+        .BotStudio => "Bot Studio"
+        .Plugins => "Plugins"
+        .Overlays => "Overlays"
+        .Settings => "Settings"
+    }
+}
+
+pub fn Tab.key(t: Tab) -> str {
+    match (t) {
+        .Dashboard => "tab_dashboard"
+        .Logs => "tab_logs"
+        .Viewers => "tab_viewers"
+        .Platforms => "tab_platforms"
+        .BotStudio => "tab_bot"
+        .Plugins => "tab_plugins"
+        .Overlays => "tab_overlays"
+        .Settings => "tab_settings"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellMsg {
+    SelectTab(Tab)
+    TogglePanic
+    CycleTTSMode
+    ApproveNativePlugin
+}
+
+pub struct ShellState {
+    pub active_tab: Tab = .Dashboard
+    pub tts_mode: TTSMode = .AlwaysOn
+    pub panicked: bool = false
+    pub log_count: u64 = 10000
+    pub viewer_count: u64 = 42
+    pub bot_actions: u64 = 12
+    pub plugin_trusted: bool = false
+    pub search_query: str = ""
+}
+
+pub fn draw_shell(s: ShellState, mut v: ui.View<ShellMsg>) {
+    let obsidian = ui.Color.from_rgb(0x0F172A, 1.0)
+    let card = ui.Color.from_rgb(0x1E293B, 1.0)
+    let white = ui.Color.from_rgb(0xF8FAFC, 1.0)
+    let muted = ui.Color.from_rgb(0x94A3B8, 1.0)
+    let sky = ui.Color.from_rgb(0x38BDF8, 1.0)
+    let red = ui.Color.from_rgb(0xEF4444, 1.0)
+
+    let root_st = v.style(ui.Style.plain().with_bg(obsidian))
+    let card_st = v.style(ui.Style.plain().with_bg(card).with_radius(8.0))
+    let text_st = v.style(ui.Style.plain().with_color(white))
+    let sub_st = v.style(ui.Style.plain().with_color(muted))
+    let accent_st = v.style(ui.Style.plain().with_color(sky))
+    let tab_active = v.style(ui.Style.plain().with_bg(sky).with_color(obsidian).with_radius(6.0).with_pad_xy(10.0, 6.0))
+    let tab_idle = v.style(ui.Style.plain().with_bg(card).with_color(white).with_radius(6.0).with_pad_xy(10.0, 6.0))
+    let panic_st = v.style(
+        ui.Style.plain()
+            .with_bg(if (s.panicked) { red } else { card })
+            .with_color(white)
+            .with_border(1.0, red)
+            .with_radius(6.0)
+            .with_pad_xy(10.0, 6.0),
+    )
+
+    v.col("shell", ui.Box.fill().with_pad_all(10.0).with_gap(8.0).with_style(root_st)) { mut v =>
+        // Top header bar with panic & mode controls
+        v.row("topbar", ui.Box.row(8.0).with_pad_all(8.0).with_style(card_st)) { mut v =>
+            v.text("brand", "TownCrier", text_st)
+            v.button_styled("mode", s.tts_mode.label(), tab_active, .CycleTTSMode)
+            v.button_styled("panic", if (s.panicked) { "PANIC ACTIVE" } else { "Panic Mute" }, panic_st, .TogglePanic)
+            v.text("cur_tab", s.active_tab.label(), accent_st)
+        }
+
+        // 8-tab navigation strip
+        let tabs: Vec<Tab> = [
+            .Dashboard, .Logs, .Viewers, .Platforms, .BotStudio, .Plugins, .Overlays, .Settings
+        ]
+        v.row("nav", ui.Box.row(4.0).with_pad_all(4.0)) { mut v =>
+            for t in tabs {
+                let st = if (t == s.active_tab) { tab_active } else { tab_idle }
+                v.button_styled(t.key(), t.label(), st, .SelectTab(t))
+            }
+        }
+
+        // Tab content pane
+        v.col("body", ui.Box.fill().with_pad_all(12.0).with_gap(8.0).with_style(card_st)) { mut v =>
+            match (s.active_tab) {
+                .Dashboard => {
+                    v.text("dash_h", "Live Overview", text_st)
+                    v.text("dash_sub", "Active TTS Engine: Kokoro-82M (DirectML/CPU fallback)", sub_st)
+                    v.text("dash_q", "Viewers: ${s.viewer_count} | Bot Actions: ${s.bot_actions}", accent_st)
+                }
+                .Logs => {
+                    v.text("logs_h", "Event Logs (${s.log_count} rows virtualized)", text_st)
+                    let heights: Vec<i64> = Vec.filled(s.log_count, ui.engine.units(28.0))
+                    let heads: Vec<bool> = Vec.filled(s.log_count, false)
+                    let vl = ui.VList.from(s.log_count, 0, heights, heads, 480.0, 56.0)
+                    let shown = vl.shown()
+                    v.list("log_list", ui.Box.col(2.0).with_w(.Fill).with_h(.Fill), shown) { mut v =>
+                        let end = std.num.min(shown.end, s.log_count)
+                        for i in shown.first..end {
+                            v.text("r_${i}", "[Twitch] viewer_${i}: Message #${i}", text_st)
+                        }
+                    }
+                }
+                .Viewers => {
+                    v.text("vw_h", "Viewer Voice Overrides (${s.viewer_count})", text_st)
+                    v.text("vw_sub", "vip_alice -> bm_george (+1.5 st)", accent_st)
+                }
+                .Platforms => {
+                    v.text("pl_h", "Connected Platforms (D42 Global + Overrides)", text_st)
+                    v.text("pl_list", "Twitch | YouTube | Kick | TikTok", accent_st)
+                }
+                .BotStudio => {
+                    v.text("bot_h", "Bot Automation Studio (${s.bot_actions} actions)", text_st)
+                    v.text("bot_sub", "Triggers -> Queues -> Sub-Actions | OBS v5 | Streamer.bot Import", sub_st)
+                }
+                .Plugins => {
+                    v.text("pg_h", "Plugin Platform (WASM + Native TCRP)", text_st)
+                    let status_txt = if (s.plugin_trusted) { "native-echo: Running (SHA-256 trusted)" } else { "native-echo: AwaitingTrust" }
+                    v.text("pg_st", status_txt, accent_st)
+                    if (!s.plugin_trusted) {
+                        v.button_styled("approve", "Approve SHA-256", tab_active, .ApproveNativePlugin)
+                    }
+                }
+                .Overlays => {
+                    v.text("ov_h", "OBS Browser Overlays (16:9 Canvas)", text_st)
+                    v.text("ov_urls", "/overlay/chat | /overlay/subtitles (HttpOnly cookie auth)", sub_st)
+                }
+                .Settings => {
+                    v.text("st_h", "Settings & Diagnostics", text_st)
+                    v.text("st_sub", "Global Chat Rules | Audio Devices | Remote GPU Worker | Backups", sub_st)
+                }
+            }
+        }
+    }
+}
+
+pub fn on_shell(mut s: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
+    match (msg) {
+        .SelectTab(t) => s.active_tab = t
+        .TogglePanic => s.panicked = !s.panicked
+        .CycleTTSMode => s.tts_mode = s.tts_mode.next()
+        .ApproveNativePlugin => s.plugin_trusted = true
+    }
+    move cmds
+}
+
+test "8-tab shell navigates all tabs, renders 10k logs, and approves native plugin" {
+    let s = ShellState {}
+    let w = ui.Scene.open<ShellMsg>(256, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+
+    let all_tabs: Vec<Tab> = [
+        .Logs, .Viewers, .Platforms, .BotStudio, .Plugins, .Overlays, .Settings, .Dashboard
+    ]
+    for t in all_tabs {
+        let tid = ui.key("shell").child("nav").child(t.key())
+        w.input_with(mut s, .Activate { id: tid }, draw_shell, on_shell)
+        assert s.active_tab == t
+    }
+
+    // Approve native plugin via UI button in Plugins tab
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("nav").child("tab_plugins") }, draw_shell, on_shell)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("approve") }, draw_shell, on_shell)
+    assert s.plugin_trusted
+
+    // Toggle panic & cycle TTS mode
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("topbar").child("panic") }, draw_shell, on_shell)
+    assert s.panicked
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("topbar").child("mode") }, draw_shell, on_shell)
+    assert s.tts_mode == .AutoIdle
+
+    w.close()
+}
