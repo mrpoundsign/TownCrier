@@ -1,0 +1,7 @@
+Package {
+    name: "tc_compat_streamerbot"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "tc-bot", source: .Path { path: "../tc-bot" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

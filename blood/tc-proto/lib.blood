@@ -1,0 +1,529 @@
+namespace tc_proto
+
+// Exact Blood wire codec for proto/control/v1/control.proto using pkg/proto.
+// Zero allocations beyond the wire buffer, zero FFI, proto3 default-elision parity.
+
+@derive(Copy, Eq, Show)
+pub enum TTSOutputMode {
+    Unspecified
+    AlwaysOn
+    AutoIdle
+    AlwaysOff
+}
+
+pub fn TTSOutputMode.to_i32(m: TTSOutputMode) -> i32 {
+    match m {
+        .Unspecified => 0
+        .AlwaysOn => 1
+        .AutoIdle => 2
+        .AlwaysOff => 3
+    }
+}
+
+pub fn TTSOutputMode.from_i32(v: i32) -> TTSOutputMode {
+    match v {
+        1 => .AlwaysOn
+        2 => .AutoIdle
+        3 => .AlwaysOff
+        _ => .Unspecified
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanicAction {
+    Unspecified
+    Toggle
+    Mute
+    Clear
+}
+
+pub fn PanicAction.to_i32(a: PanicAction) -> i32 {
+    match a {
+        .Unspecified => 0
+        .Toggle => 1
+        .Mute => 2
+        .Clear => 3
+    }
+}
+
+pub fn PanicAction.from_i32(v: i32) -> PanicAction {
+    match v {
+        1 => .Toggle
+        2 => .Mute
+        3 => .Clear
+        _ => .Unspecified
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueAction {
+    Unspecified
+    Pause
+    Resume
+    Skip
+    Clear
+}
+
+pub fn QueueAction.to_i32(a: QueueAction) -> i32 {
+    match a {
+        .Unspecified => 0
+        .Pause => 1
+        .Resume => 2
+        .Skip => 3
+        .Clear => 4
+    }
+}
+
+pub fn QueueAction.from_i32(v: i32) -> QueueAction {
+    match v {
+        1 => .Pause
+        2 => .Resume
+        3 => .Skip
+        4 => .Clear
+        _ => .Unspecified
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SetTTSModeCommand {
+    pub mode: TTSOutputMode = .Unspecified
+    pub idle_timeout_seconds: Option<i32> = .None
+}
+
+pub fn SetTTSModeCommand.encode(c: SetTTSModeCommand) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.enum_i32(1, c.mode.to_i32())
+    if (c.idle_timeout_seconds is .Some(sec)) {
+        w.present_int32(2, sec)
+    }
+    w.finish()
+}
+
+pub fn SetTTSModeCommand.decode(data: [u8]) -> SetTTSModeCommand fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SetTTSModeCommand {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.mode = TTSOutputMode.from_i32(r.enum_i32(data, f)?)
+                    2 => out.idle_timeout_seconds = .Some(r.int32(data, f)?)
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SpeakCommand {
+    pub text: str = ""
+    pub voice_id: str = ""
+    pub speed: f32 = 0.0
+    pub priority: i32 = 0
+    pub username: str = ""
+}
+
+pub fn SpeakCommand.encode(c: SpeakCommand) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, c.text)
+    w.string(2, c.voice_id)
+    w.float(3, c.speed)
+    w.int32(4, c.priority)
+    w.string(5, c.username)
+    w.finish()
+}
+
+pub fn SpeakCommand.decode(data: [u8]) -> SpeakCommand fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SpeakCommand {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.text = r.string(data, f)?
+                    2 => out.voice_id = r.string(data, f)?
+                    3 => out.speed = r.float(data, f)?
+                    4 => out.priority = r.int32(data, f)?
+                    5 => out.username = r.string(data, f)?
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct SetVolumeCommand {
+    pub volume: Option<f32> = .None
+    pub delta: Option<f32> = .None
+}
+
+pub fn SetVolumeCommand.encode(c: SetVolumeCommand) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if (c.volume is .Some(v)) {
+        w.present_float(1, v)
+    }
+    if (c.delta is .Some(d)) {
+        w.present_float(2, d)
+    }
+    w.finish()
+}
+
+pub fn SetVolumeCommand.decode(data: [u8]) -> SetVolumeCommand fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SetVolumeCommand {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.volume = .Some(r.float(data, f)?)
+                    2 => out.delta = .Some(r.float(data, f)?)
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum ClientCommand {
+    None
+    GetState
+    SetTTSMode(SetTTSModeCommand)
+    CycleTTSMode
+    Speak(SpeakCommand)
+    Panic(PanicAction)
+    QueueAction(QueueAction)
+    SetVolume(SetVolumeCommand)
+}
+
+@derive(Eq, Show)
+pub struct ClientEnvelope {
+    pub request_id: str = ""
+    pub command: ClientCommand = .None
+}
+
+pub fn ClientEnvelope.encode(env: ClientEnvelope) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, env.request_id)
+    match (env.command) {
+        .None => ()
+        .GetState => w.message(2, [])
+        .SetTTSMode(c) => {
+            let sub = SetTTSModeCommand.encode(c)
+            w.message(3, sub.view_of())
+        }
+        .CycleTTSMode => w.message(4, [])
+        .Speak(c) => {
+            let sub = SpeakCommand.encode(c)
+            w.message(5, sub.view_of())
+        }
+        .Panic(a) => {
+            let sw = proto.Writer.new()
+            sw.enum_i32(1, a.to_i32())
+            let sub = sw.finish()
+            w.message(6, sub.view_of())
+        }
+        .QueueAction(a) => {
+            let sw = proto.Writer.new()
+            sw.enum_i32(1, a.to_i32())
+            let sub = sw.finish()
+            w.message(7, sub.view_of())
+        }
+        .SetVolume(c) => {
+            let sub = SetVolumeCommand.encode(c)
+            w.message(8, sub.view_of())
+        }
+    }
+    w.finish()
+}
+
+pub fn ClientEnvelope.decode(data: [u8]) -> ClientEnvelope fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ClientEnvelope {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.request_id = r.string(data, f)?
+                    2 => {
+                        let _ = r.child(data, f)?
+                        out.command = .GetState
+                    }
+                    3 => out.command = .SetTTSMode(SetTTSModeCommand.decode(r.bytes_view(data, f)?)?)
+                    4 => {
+                        let _ = r.child(data, f)?
+                        out.command = .CycleTTSMode
+                    }
+                    5 => out.command = .Speak(SpeakCommand.decode(r.bytes_view(data, f)?)?)
+                    6 => {
+                        let sub = r.child(data, f)?
+                        let act = PanicAction.Unspecified
+                        loop {
+                            match (sub.next(data)?) {
+                                .None => break
+                                .Some(sf) => {
+                                    if (sf.number() == 1) {
+                                        act = PanicAction.from_i32(sub.enum_i32(data, sf)?)
+                                    }
+                                }
+                            }
+                        }
+                        out.command = .Panic(act)
+                    }
+                    7 => {
+                        let sub = r.child(data, f)?
+                        let act = QueueAction.Unspecified
+                        loop {
+                            match (sub.next(data)?) {
+                                .None => break
+                                .Some(sf) => {
+                                    if (sf.number() == 1) {
+                                        act = QueueAction.from_i32(sub.enum_i32(data, sf)?)
+                                    }
+                                }
+                            }
+                        }
+                        out.command = .QueueAction(act)
+                    }
+                    8 => out.command = .SetVolume(SetVolumeCommand.decode(r.bytes_view(data, f)?)?)
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct StateSnapshot {
+    pub tts_enabled: bool = false
+    pub output_mode: TTSOutputMode = .Unspecified
+    pub user_idle: bool = false
+    pub idle_seconds: i64 = 0
+    pub idle_timeout_seconds: i32 = 0
+    pub speaking_active: bool = false
+    pub paused: bool = false
+    pub panicked: bool = false
+    pub queue_depth: i32 = 0
+    pub volume: f32 = 0.0
+    pub current_voice: str = ""
+    pub currently_speaking: str = ""
+}
+
+pub fn StateSnapshot.encode(s: StateSnapshot) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, s.tts_enabled)
+    w.enum_i32(2, s.output_mode.to_i32())
+    w.bool(3, s.user_idle)
+    w.int64(4, s.idle_seconds)
+    w.int32(5, s.idle_timeout_seconds)
+    w.bool(6, s.speaking_active)
+    w.bool(7, s.paused)
+    w.bool(8, s.panicked)
+    w.int32(9, s.queue_depth)
+    w.float(10, s.volume)
+    w.string(11, s.current_voice)
+    w.string(12, s.currently_speaking)
+    w.finish()
+}
+
+pub fn StateSnapshot.decode(data: [u8]) -> StateSnapshot fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = StateSnapshot {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.tts_enabled = r.bool(data, f)?
+                    2 => out.output_mode = TTSOutputMode.from_i32(r.enum_i32(data, f)?)
+                    3 => out.user_idle = r.bool(data, f)?
+                    4 => out.idle_seconds = r.int64(data, f)?
+                    5 => out.idle_timeout_seconds = r.int32(data, f)?
+                    6 => out.speaking_active = r.bool(data, f)?
+                    7 => out.paused = r.bool(data, f)?
+                    8 => out.panicked = r.bool(data, f)?
+                    9 => out.queue_depth = r.int32(data, f)?
+                    10 => out.volume = r.float(data, f)?
+                    11 => out.current_voice = r.string(data, f)?
+                    12 => out.currently_speaking = r.string(data, f)?
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SpeechEvent {
+    pub id: str = ""
+    pub text: str = ""
+    pub voice_id: str = ""
+    pub username: str = ""
+    pub platform: str = ""
+    pub finished: bool = false
+}
+
+pub fn SpeechEvent.encode(e: SpeechEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.id)
+    w.string(2, e.text)
+    w.string(3, e.voice_id)
+    w.string(4, e.username)
+    w.string(5, e.platform)
+    w.bool(6, e.finished)
+    w.finish()
+}
+
+pub fn SpeechEvent.decode(data: [u8]) -> SpeechEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SpeechEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.id = r.string(data, f)?
+                    2 => out.text = r.string(data, f)?
+                    3 => out.voice_id = r.string(data, f)?
+                    4 => out.username = r.string(data, f)?
+                    5 => out.platform = r.string(data, f)?
+                    6 => out.finished = r.bool(data, f)?
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum ServerPayload {
+    None
+    State(StateSnapshot)
+    SpeechEvent(SpeechEvent)
+}
+
+@derive(Eq, Show)
+pub struct ServerEnvelope {
+    pub request_id: str = ""
+    pub ok: bool = false
+    pub error: str = ""
+    pub payload: ServerPayload = .None
+}
+
+pub fn ServerEnvelope.encode(env: ServerEnvelope) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, env.request_id)
+    w.bool(2, env.ok)
+    w.string(3, env.error)
+    match (env.payload) {
+        .None => ()
+        .State(s) => {
+            let sub = StateSnapshot.encode(s)
+            w.message(4, sub.view_of())
+        }
+        .SpeechEvent(e) => {
+            let sub = SpeechEvent.encode(e)
+            w.message(5, sub.view_of())
+        }
+    }
+    w.finish()
+}
+
+pub fn ServerEnvelope.decode(data: [u8]) -> ServerEnvelope fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ServerEnvelope {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                match (f.number()) {
+                    1 => out.request_id = r.string(data, f)?
+                    2 => out.ok = r.bool(data, f)?
+                    3 => out.error = r.string(data, f)?
+                    4 => out.payload = .State(StateSnapshot.decode(r.bytes_view(data, f)?)?)
+                    5 => out.payload = .SpeechEvent(SpeechEvent.decode(r.bytes_view(data, f)?)?)
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+test "server envelope state round-trip" {
+    let snap = StateSnapshot {
+        tts_enabled: true
+        output_mode: .AlwaysOn
+        idle_seconds: 12
+        idle_timeout_seconds: 300
+        speaking_active: true
+        queue_depth: 3
+        volume: 0.75
+        current_voice: "af_heart"
+        currently_speaking: "Hello chat!"
+    }
+    let env = ServerEnvelope {
+        request_id: "req-parity-1"
+        ok: true
+        payload: .State(snap)
+    }
+    let wire = ServerEnvelope.encode(env)
+    let got = ServerEnvelope.decode(wire.view_of())?
+    assert got.request_id == "req-parity-1"
+    assert got.ok
+    assert got.payload == env.payload
+}
+
+test "client envelope commands round-trip" {
+    let speak = ClientEnvelope {
+        request_id: "req-2"
+        command: .Speak(SpeakCommand {
+            text: "hi chat"
+            voice_id: "bm_george"
+            speed: 1.25
+            priority: 1
+            username: "mrpoundsign"
+        })
+    }
+    let w1 = ClientEnvelope.encode(speak)
+    let d1 = ClientEnvelope.decode(w1.view_of())?
+    assert d1 == speak
+
+    let vol = ClientEnvelope {
+        request_id: "req-3"
+        command: .SetVolume(SetVolumeCommand { volume: .None, delta: .Some(0.05) })
+    }
+    let w2 = ClientEnvelope.encode(vol)
+    let d2 = ClientEnvelope.decode(w2.view_of())?
+    assert d2 == vol
+
+    let get_st = ClientEnvelope { request_id: "req-4", command: .GetState }
+    let w3 = ClientEnvelope.encode(get_st)
+    let d3 = ClientEnvelope.decode(w3.view_of())?
+    assert d3 == get_st
+
+    let panic = ClientEnvelope { request_id: "req-5", command: .Panic(.Mute) }
+    let w4 = ClientEnvelope.encode(panic)
+    let d4 = ClientEnvelope.decode(w4.view_of())?
+    assert d4 == panic
+}
+
+test "proto3 default elision produces empty bytes" {
+    let empty = StateSnapshot {}
+    assert StateSnapshot.encode(empty).len() == 0
+    let zero_vol = SetVolumeCommand { volume: .Some(0.0) }
+    // Optional field explicitly present with default 0.0 MUST be encoded (tag + 4 zero bytes = 5 bytes).
+    assert SetVolumeCommand.encode(zero_vol).len() == 5
+}

@@ -1,0 +1,142 @@
+namespace tc_obs
+
+// OBS WebSocket v5 protocol codec, SHA-256 challenge-response auth,
+// request builders (scene switch, input mute, record, stream, hotkey), and mute-sync state.
+
+pub const OP_HELLO: i64 = 0
+pub const OP_IDENTIFY: i64 = 1
+pub const OP_IDENTIFIED: i64 = 2
+pub const OP_EVENT: i64 = 5
+pub const OP_REQUEST: i64 = 6
+pub const OP_REQUEST_RESPONSE: i64 = 7
+
+pub fn base64_encode(data: [u8]) -> str {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    let n = data.len()
+    while (i < n) {
+        let b0 = data[i].to_u32()
+        let b1 = if (i + 1 < n) { data[i + 1].to_u32() } else { 0u32 }
+        let b2 = if (i + 2 < n) { data[i + 2].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(tbl.byte(((triple >> 18) & 0x3Fu32).to_u64()))
+        out.push_byte(tbl.byte(((triple >> 12) & 0x3Fu32).to_u64()))
+        if (i + 1 < n) {
+            out.push_byte(tbl.byte(((triple >> 6) & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if (i + 2 < n) {
+            out.push_byte(tbl.byte((triple & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+// OBS WebSocket v5 auth: base64(sha256(base64(sha256(password + salt)) + challenge))
+pub fn compute_auth_response(password: str, salt: str, challenge: str) -> str {
+    let step1 = "${password}${salt}"
+    let h1 = std.crypto.sha256(std.bytes.of_str(step1).view_of())
+    let secret = base64_encode(h1[0..32])
+    let step2 = "${secret}${challenge}"
+    let h2 = std.crypto.sha256(std.bytes.of_str(step2).view_of())
+    base64_encode(h2[0..32])
+}
+
+pub fn build_identify_json(rpc_version: i64, auth: Option<str>) -> str {
+    if (auth is .Some(a)) {
+        """
+{"op":1,"d":{"rpcVersion":${rpc_version},"authentication":"${a}","eventSubscriptions":33}}
+"""
+    } else {
+        """
+{"op":1,"d":{"rpcVersion":${rpc_version},"eventSubscriptions":33}}
+"""
+    }
+}
+
+pub fn build_request_json(request_type: str, request_id: str, data_json: str) -> str {
+    """
+{"op":6,"d":{"requestType":"${request_type}","requestId":"${request_id}","requestData":${data_json}}}
+"""
+}
+
+pub fn build_set_scene_json(request_id: str, scene_name: str) -> str {
+    build_request_json("SetCurrentProgramScene", request_id, "{\"sceneName\":\"${scene_name}\"}")
+}
+
+pub fn build_set_input_mute_json(request_id: str, input_name: str, muted: bool) -> str {
+    let m = if (muted) { "true" } else { "false" }
+    build_request_json("SetInputMute", request_id, "{\"inputName\":\"${input_name}\",\"inputMuted\":${m}}")
+}
+
+pub fn build_toggle_record_json(request_id: str) -> str {
+    build_request_json("ToggleRecord", request_id, "{}")
+}
+
+pub fn build_toggle_stream_json(request_id: str) -> str {
+    build_request_json("ToggleStream", request_id, "{}")
+}
+
+pub fn build_trigger_hotkey_json(request_id: str, hotkey_name: str) -> str {
+    build_request_json("TriggerHotkeyByName", request_id, "{\"hotkeyName\":\"${hotkey_name}\"}")
+}
+
+@derive(Copy, Eq, Show)
+pub struct MuteSyncState {
+    pub mic_muted: bool = false
+    pub desktop_muted: bool = false
+    pub tts_input_muted: bool = false
+    pub connected: bool = false
+}
+
+pub fn MuteSyncState.apply_input_mute_event(mut s: MuteSyncState, input_name: str, muted: bool, target_tts_input: str) -> bool {
+    let name_l = std.text.ascii_lower_str(input_name.trim())
+    let target_l = std.text.ascii_lower_str(target_tts_input.trim())
+    if (!target_l.is_empty() && name_l == target_l) {
+        s.tts_input_muted = muted
+        return true
+    }
+    if (name_l.contains("mic")) {
+        s.mic_muted = muted
+        return true
+    }
+    if (name_l.contains("desktop")) {
+        s.desktop_muted = muted
+        return true
+    }
+    false
+}
+
+test "obs v5 auth challenge response matches deterministic sha256 base64" {
+    let r1 = compute_auth_response("secret", "salt123", "chal456")
+    let r2 = compute_auth_response("secret", "salt123", "chal456")
+    let r3 = compute_auth_response("wrong", "salt123", "chal456")
+    assert r1 == r2
+    assert r1 != r3
+    assert r1.len() == 44 // base64 of 32-byte SHA-256 ends in '='
+    assert r1.ends_with("=")
+}
+
+test "obs v5 request builders and mute sync" {
+    let j1 = build_set_scene_json("req-1", "Main Scene")
+    assert j1.contains("\"op\":6")
+    assert j1.contains("SetCurrentProgramScene")
+    assert j1.contains("Main Scene")
+
+    let j2 = build_set_input_mute_json("req-2", "TownCrier TTS", true)
+    assert j2.contains("\"inputMuted\":true")
+
+    let id_json = build_identify_json(1, .Some("abc"))
+    assert id_json.contains("\"authentication\":\"abc\"")
+
+    let ms = MuteSyncState { connected: true }
+    assert ms.apply_input_mute_event("TownCrier TTS", true, "TownCrier TTS")
+    assert ms.tts_input_muted
+    assert ms.apply_input_mute_event("USB Mic", true, "TownCrier TTS")
+    assert ms.mic_muted
+}

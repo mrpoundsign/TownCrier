@@ -1,0 +1,6 @@
+Package {
+    name: "tc_queue"
+    version: "0.1.0"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [Dep { name: "tc-config", source: .Path { path: "../tc-config" } }, Dep { name: "tc-chat", source: .Path { path: "../tc-chat" } }]
+}

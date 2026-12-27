@@ -1,0 +1,6 @@
+Package {
+    name: "tc_chat"
+    version: "0.1.0"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "tc-config", source: .Path { path: "../tc-config" } }]
+}

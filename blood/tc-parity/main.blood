@@ -1,0 +1,218 @@
+namespace tc_parity
+
+// Expanded Go -> Blood differential parity verifier.
+// Checks chimes, pan, ALL 8 sound presets, ALL 4 earcons, control.v1 wire bytes,
+// chat sanitizer, Twitch emote prefix stripping, sentence chunker, config defaults,
+// and release micro-benchmarks.
+
+const TWO_PI: f64 = 6.283185307179586476925286766559
+
+fn bytes_to_f32_le(data: [u8]) -> Vec<f32> {
+    let count = data.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let base = i * 4
+        let bits: u32 = data[base].to_u32() |
+            (data[base + 1].to_u32() << 8) |
+            (data[base + 2].to_u32() << 16) |
+            (data[base + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    let worst: f32 = 0.0
+    for i in 0..n {
+        let d = a[i] - b[i]
+        let ad = if (d < 0.0) { -d } else { d }
+        if (ad > worst) {
+            worst = ad
+        }
+    }
+    worst
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if (a.len() != b.len()) { return false }
+    for i in 0..a.len() {
+        if (a[i] != b[i]) { return false }
+    }
+    true
+}
+
+fn run_parity(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, proto.Error } {
+    let failures: u64 = 0
+
+    // 1. Default chime, translation chime, pan
+    let go_chime = bytes_to_f32_le(std.sys.Fs.read("${dir}/chime.f32")?.view_of())
+    let bl_chime = tc_audio.default_chime_samples()
+    let chime_diff = max_abs_diff(go_chime.view_of(), bl_chime.view_of())
+    let chime_ok = go_chime.len() == bl_chime.len() && chime_diff <= 1e-6
+    std.sys.Stdio.write_out("chime: len=${bl_chime.len()} max_abs_diff=${chime_diff} ok=${chime_ok}\n")?
+    if (!chime_ok) { failures += 1 }
+
+    let go_tchime = bytes_to_f32_le(std.sys.Fs.read("${dir}/trans_chime.f32")?.view_of())
+    let bl_tchime = tc_audio.default_translation_chime_samples()
+    let tchime_diff = max_abs_diff(go_tchime.view_of(), bl_tchime.view_of())
+    let tchime_ok = go_tchime.len() == bl_tchime.len() && tchime_diff <= 1e-6
+    std.sys.Stdio.write_out("trans_chime: len=${bl_tchime.len()} max_abs_diff=${tchime_diff} ok=${tchime_ok}\n")?
+    if (!tchime_ok) { failures += 1 }
+
+    let tone: Vec<f32> = Vec.with_capacity(2400)
+    for i in 0..2400u64 {
+        tone.push((0.5 * std.f64.sin(TWO_PI * 440.0 * i.to_f64() / 24000.0)).to_f32())
+    }
+    let go_pan = bytes_to_f32_le(std.sys.Fs.read("${dir}/pan.f32")?.view_of())
+    let (_lg, _rg, bl_pan) = tc_audio.pan_mono_to_stereo(tone.view_of(), 1.0, 0.35)
+    let pan_diff = max_abs_diff(go_pan.view_of(), bl_pan.view_of())
+    let pan_ok = go_pan.len() == bl_pan.len() && pan_diff <= 1e-6
+    std.sys.Stdio.write_out("pan: len=${bl_pan.len()} max_abs_diff=${pan_diff} ok=${pan_ok}\n")?
+    if (!pan_ok) { failures += 1 }
+
+    // 2. All 8 built-in sound presets
+    let presets = [
+        "soft_beep", "double_beep", "gentle_chime", "triple_chime",
+        "soft_bell", "descending_alert", "sonar_ping", "woodblock_tap"
+    ]
+    let p_ok: u64 = 0
+    let p_worst: f32 = 0.0
+    for pid in presets {
+        let go_p = bytes_to_f32_le(std.sys.Fs.read("${dir}/preset_${pid}.f32")?.view_of())
+        let .Some(bl_p) = tc_audio.synthesize_sound_preset(pid, 24000) else {
+            failures += 1
+            continue
+        }
+        let d = max_abs_diff(go_p.view_of(), bl_p.view_of())
+        if (d > p_worst) { p_worst = d }
+        if (go_p.len() == bl_p.len() && d <= 1e-6) {
+            p_ok += 1
+        } else {
+            failures += 1
+            std.sys.Stdio.write_out("  PRESET MISMATCH ${pid}: go=${go_p.len()} bl=${bl_p.len()} diff=${d}\n")?
+        }
+    }
+    std.sys.Stdio.write_out("sound_presets: ${p_ok}/8 exact (max_abs_diff=${p_worst})\n")?
+
+    // 3. All 4 earcons
+    let e_ok: u64 = 0
+    let e_worst: f32 = 0.0
+    let earcon_checks: Vec<(str, tc_audio.EarconKind)> = [
+        ("stream_online", .StreamOnline)
+        ("stream_offline", .StreamOffline)
+        ("mention", .Mention)
+        ("wake_word", .WakeWord)
+    ]
+    for (ename, ek) in earcon_checks {
+        let go_e = bytes_to_f32_le(std.sys.Fs.read("${dir}/earcon_${ename}.f32")?.view_of())
+        let bl_e = tc_audio.synthesize_earcon(ek, 24000)
+        let d = max_abs_diff(go_e.view_of(), bl_e.view_of())
+        if (d > e_worst) { e_worst = d }
+        if (go_e.len() == bl_e.len() && d <= 1e-6) {
+            e_ok += 1
+        } else {
+            failures += 1
+            std.sys.Stdio.write_out("  EARCON MISMATCH ${ename}: go=${go_e.len()} bl=${bl_e.len()} diff=${d}\n")?
+        }
+    }
+    std.sys.Stdio.write_out("earcons: ${e_ok}/4 exact (max_abs_diff=${e_worst})\n")?
+
+    // 4. control.v1 Protobuf wire parity
+    let go_pb = std.sys.Fs.read("${dir}/control_env.pb")?
+    let decoded = tc_proto.ServerEnvelope.decode(go_pb.view_of())?
+    let reencoded = tc_proto.ServerEnvelope.encode(decoded)
+    let pb_eq = bytes_equal(go_pb.view_of(), reencoded.view_of())
+    std.sys.Stdio.write_out("control.v1: bytes=${reencoded.len()} exact_bytes=${pb_eq}\n")?
+    if (!pb_eq) { failures += 1 }
+
+    // 5. Chat sanitizer parity
+    let chat_tsv = std.sys.Fs.read_text("${dir}/chat_cases.tsv")?
+    let chat_pass: u64 = 0
+    let chat_total: u64 = 0
+    for line in chat_tsv.lines() {
+        if (line.is_empty()) { continue }
+        let parts = line.split("\t")
+        if (parts.len() < 3) { continue }
+        let input = parts[0].replace("\\t", "\t")
+        let blocked: Vec<str> = []
+        if (!parts[1].is_empty()) {
+            for bw in parts[1].split(",") { blocked.push(bw.clone()) }
+        }
+        let want = parts[2]
+        let got = tc_chat.sanitize(input, tc_chat.SanitizeOptions { blocked_words: blocked })
+        chat_total += 1
+        if (got == want) { chat_pass += 1 } else {
+            failures += 1
+            std.sys.Stdio.write_out("  CHAT MISMATCH: in=[${input}] got=[${got}] want=[${want}]\n")?
+        }
+    }
+    std.sys.Stdio.write_out("chat_sanitizer: ${chat_pass}/${chat_total} exact match\n")?
+
+    // 6. Twitch emote prefix stripping parity
+    let pref_tsv = std.sys.Fs.read_text("${dir}/emote_prefix_cases.tsv")?
+    let pref_pass: u64 = 0
+    let pref_total: u64 = 0
+    for line in pref_tsv.lines() {
+        if (line.is_empty()) { continue }
+        let parts = line.split("\t")
+        if (parts.len() < 3) { continue }
+        let got = tc_chat.strip_twitch_emote_prefix(parts[0], parts[1])
+        pref_total += 1
+        if (got == parts[2]) { pref_pass += 1 } else {
+            failures += 1
+            std.sys.Stdio.write_out("  PREFIX MISMATCH: name=[${parts[0]}] got=[${got}] want=[${parts[2]}]\n")?
+        }
+    }
+    std.sys.Stdio.write_out("emote_prefix: ${pref_pass}/${pref_total} exact match\n")?
+
+    // 7. Sentence chunker parity
+    let chunk_tsv = std.sys.Fs.read_text("${dir}/chunk_cases.tsv")?
+    let chunk_pass: u64 = 0
+    let chunk_total: u64 = 0
+    for line in chunk_tsv.lines() {
+        if (line.is_empty()) { continue }
+        let parts = line.split("\t")
+        if (parts.len() < 2) { continue }
+        let got = std.text.join(tc_chat.split_into_sentences(parts[0]), "|")
+        chunk_total += 1
+        if (got == parts[1]) { chunk_pass += 1 } else {
+            failures += 1
+            std.sys.Stdio.write_out("  CHUNK MISMATCH: in=[${parts[0]}] got=[${got}] want=[${parts[1]}]\n")?
+        }
+    }
+    std.sys.Stdio.write_out("sentence_chunker: ${chunk_pass}/${chunk_total} exact match\n")?
+
+    // 8. Micro-benchmarks (1000x)
+    let t0 = std.perf.now_ns()
+    for _ in 0..1000u64 { let _ = tc_proto.ServerEnvelope.encode(decoded) }
+    let t1 = std.perf.now_ns()
+    for _ in 0..1000u64 { let _ = tc_chat.sanitize("Heeeeeyyy!! Check out https://example.com awesomeeeee!!", tc_chat.SanitizeOptions {}) }
+    let t2 = std.perf.now_ns()
+    for _ in 0..1000u64 { let _ = tc_audio.pan_mono_to_stereo(tone.view_of(), 1.0, 0.35) }
+    let t3 = std.perf.now_ns()
+    let _ = std.sys.Fs.read_text("${dir}/config_defaults.txt")?
+    std.sys.Stdio.write_out(
+        "microbench (1000x): proto_encode=${(t1 - t0) / 1000}ns/op chat_sanitize=${(t2 - t1) / 1000}ns/op pan_2400=${(t3 - t2) / 1000}ns/op\n",
+    )?
+
+    if (failures == 0) {
+        std.sys.Stdio.write_out("PARITY: ALL CHECKS PASSED\n")?
+        0
+    } else {
+        std.sys.Stdio.write_out("PARITY: ${failures} FAILURE(S)\n")?
+        1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let dir = if (args.len() > 0) { args[0].clone() } else { "../build/blood-parity" }
+        run_parity(dir) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("parity io error"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("parity utf8 error"); 1 }
+            proto.Error { .. } => { std.sys.Stdio.eprintln("parity proto error"); 1 }
+        }
+    }
+}

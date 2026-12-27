@@ -1,0 +1,160 @@
+namespace tc_eventlog
+
+// Pure-Blood SQLite 3 event log & session store backed by pkg/bsqlite.
+// Runs 100% in-memory via bsqlite.Database.open_memory_rw() in tests (zero disk I/O).
+
+pub const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS stream_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL DEFAULT 0,
+    platforms_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS event_logs (
+    id TEXT PRIMARY KEY,
+    session_id INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    platform TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    is_paid_event INTEGER NOT NULL DEFAULT 0,
+    user_name TEXT NOT NULL,
+    raw_text TEXT NOT NULL DEFAULT '',
+    spoken_text TEXT NOT NULL DEFAULT '',
+    voice_id TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL
+);
+"""
+
+@derive(Eq, Show)
+pub struct EventRecord {
+    pub id: str
+    pub session_id: i64
+    pub created_at: i64
+    pub platform: str
+    pub kind: str
+    pub is_paid_event: bool
+    pub user_name: str
+    pub raw_text: str
+    pub spoken_text: str
+    pub voice_id: str
+    pub outcome: str
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(SCHEMA_SQL)?
+}
+
+pub fn start_session(mut db: bsqlite.Database, started_at: i64, platforms_json: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(started_at)
+        bsqlite.OwnedVal.text(platforms_json)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO stream_sessions(started_at, platforms_json) VALUES(?, ?)",
+        params.view_of(),
+    )?
+    db.last_insert_rowid()
+}
+
+pub fn insert_event(mut db: bsqlite.Database, rec: EventRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let paid: i64 = if (rec.is_paid_event) { 1 } else { 0 }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(rec.id)
+        bsqlite.OwnedVal.Int(rec.session_id)
+        bsqlite.OwnedVal.Int(rec.created_at)
+        bsqlite.OwnedVal.text(rec.platform)
+        bsqlite.OwnedVal.text(rec.kind)
+        bsqlite.OwnedVal.Int(paid)
+        bsqlite.OwnedVal.text(rec.user_name)
+        bsqlite.OwnedVal.text(rec.raw_text)
+        bsqlite.OwnedVal.text(rec.spoken_text)
+        bsqlite.OwnedVal.text(rec.voice_id)
+        bsqlite.OwnedVal.text(rec.outcome)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO event_logs(id, session_id, created_at, platform, kind, is_paid_event, user_name, raw_text, spoken_text, voice_id, outcome) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn search_events(mut db: bsqlite.Database, needle: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pattern = "%${needle}%"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(pattern)
+        bsqlite.OwnedVal.text(pattern)
+    ]
+    let rs = db.query_params(
+        "SELECT id FROM event_logs WHERE raw_text LIKE ? OR user_name LIKE ? ORDER BY created_at DESC",
+        params.view_of(),
+    )?
+    let ids: Vec<str> = []
+    for i in 0..rs.len() {
+        if (rs.cell(i, 0) is .Some(v)) {
+            if (v.as_str() is .Some(s)) {
+                ids.push(s.clone())
+            }
+        }
+    }
+    ids
+}
+
+test "in-memory bsqlite session, insert, and LIKE search" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        init_schema(mut db)?
+        let sid = start_session(mut db, 1700000000000, "[\"twitch\",\"youtube\"]")?
+        assert sid == 1
+
+        insert_event(mut db, EventRecord {
+            id: "ev-1"
+            session_id: sid
+            created_at: 1700000001000
+            platform: "twitch"
+            kind: "message"
+            is_paid_event: false
+            user_name: "alice"
+            raw_text: "hello blood language!"
+            spoken_text: "alice says hello blood language!"
+            voice_id: "af_heart"
+            outcome: "spoken"
+        })?
+        insert_event(mut db, EventRecord {
+            id: "ev-2"
+            session_id: sid
+            created_at: 1700000002000
+            platform: "youtube"
+            kind: "super_chat"
+            is_paid_event: true
+            user_name: "bob"
+            raw_text: "great stream!"
+            spoken_text: "bob sent super chat: great stream!"
+            voice_id: "bm_george"
+            outcome: "spoken"
+        })?
+
+        let hits = search_events(mut db, "blood")?
+        assert hits == ["ev-1"]
+        let all_hits = search_events(mut db, "bob")?
+        assert all_hits == ["ev-2"]
+    }
+}
+
+test "probe whether bsqlite v0.0.25 supports FTS5 virtual tables" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        init_schema(mut db)?
+        let fts_ok = try {
+            let _ = db.exec("CREATE VIRTUAL TABLE event_logs_fts USING fts5(raw_text, tokenize='trigram')")?
+            true
+        } catch {
+            bsqlite.Error.Unsupported => false
+            bsqlite.Error.Sql { .. } => false
+            _ => ?
+        }
+        // Record whether FTS5 is supported (expected false in pure-Blood bsqlite v0.0.25).
+        assert !fts_ok
+    }
+}

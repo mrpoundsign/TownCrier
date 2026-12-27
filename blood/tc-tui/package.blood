@@ -1,0 +1,13 @@
+Package {
+    name: "tc_tui"
+    version: "0.1.0"
+    entry: "tc_tui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tc-app", source: .Path { path: "../tc-app" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tc-config", source: .Path { path: "../tc-config" } }
+        Dep { name: "tc-chat", source: .Path { path: "../tc-chat" } }
+        Dep { name: "tc-queue", source: .Path { path: "../tc-queue" } }
+    ]
+}

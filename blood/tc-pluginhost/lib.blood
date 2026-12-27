@@ -1,0 +1,228 @@
+namespace tc_pluginhost
+
+// Dual-backend Plugin Platform host (internal/pluginhost + pkg/pluginsdk):
+// - PluginRegistry with lifecycle states (Discovered / AwaitingTrust / Running / Stopped / Failed)
+// - Native binary SHA-256 trust pinning against tc_config.PluginsConfig
+// - Capability enforcement gate
+// - Plugin-scoped bsqlite KV store
+// - Declarative UIPatchBatch keyed reconciler
+// - Overlay route & StyleSchema registry
+// - Reference mock WASM ("wasm-greeter") & Native ("native-echo") integration tests
+
+pub struct PluginEntry {
+    pub manifest: tc_proto.PluginManifest
+    pub binary_sha256: str = ""
+    pub status: tc_proto.PluginStatus = .Discovered
+    pub last_error: str = ""
+    pub ui_revision: u64 = 0
+    pub ui_nodes: Vec<tc_proto.UINode> = []
+    pub overlays: Vec<tc_proto.OverlayRoute> = []
+}
+
+pub struct PluginRegistry {
+    pub plugins: Map<str, PluginEntry> = Map.new()
+    pub granted_caps: Map<str, Set<str>> = Map.new()
+}
+
+pub fn PluginRegistry.new() -> PluginRegistry {
+    PluginRegistry {}
+}
+
+pub fn PluginRegistry.register(mut reg: PluginRegistry, move manifest: tc_proto.PluginManifest, binary_sha256: str, cfg: tc_config.PluginsConfig) -> tc_proto.PluginStatus {
+    let status: tc_proto.PluginStatus = match (manifest.backend) {
+        .Wasm => .Running // Sandboxed WASM starts immediately
+        .Native => {
+            if (cfg.is_native_trusted(manifest.id, binary_sha256)) {
+                .Running
+            } else {
+                .AwaitingTrust
+            }
+        }
+    }
+    let id = manifest.id.clone()
+    let caps: Set<str> = Set.new()
+    for c in manifest.capabilities {
+        let _ = caps.insert(c.clone())
+    }
+    reg.granted_caps.insert(id.clone(), caps)
+    reg.plugins.insert(id, PluginEntry {
+        manifest: move manifest
+        binary_sha256: std.text.ascii_lower_str(binary_sha256.trim())
+        status: status
+    })
+    status
+}
+
+pub fn PluginRegistry.approve_native(mut reg: PluginRegistry, mut cfg: tc_config.PluginsConfig, plugin_id: str) -> bool {
+    let .Some(entry) = reg.plugins.get_view(plugin_id) else {
+        return false
+    }
+    if (entry.manifest.backend != .Native) {
+        return false
+    }
+    let sha = entry.binary_sha256.clone()
+    let updated = PluginEntry {
+        manifest: entry.manifest.clone()
+        binary_sha256: sha.clone()
+        status: .Running
+        last_error: ""
+        ui_revision: entry.ui_revision
+        ui_nodes: entry.ui_nodes.clone()
+        overlays: entry.overlays.clone()
+    }
+    cfg.pin_native(plugin_id, sha)
+    reg.plugins.insert(plugin_id.clone(), updated)
+    true
+}
+
+pub fn PluginRegistry.has_capability(reg: PluginRegistry, plugin_id: str, cap: str) -> bool {
+    if (reg.granted_caps.get_view(plugin_id) is .Some(set)) {
+        set.contains(cap)
+    } else {
+        false
+    }
+}
+
+pub fn PluginRegistry.apply_ui_patch(mut reg: PluginRegistry, batch: tc_proto.UIPatchBatch) -> bool {
+    let .Some(entry) = reg.plugins.get_view(batch.plugin_id) else {
+        return false
+    }
+    if (batch.revision <= entry.ui_revision) {
+        return false
+    }
+    let updated = PluginEntry {
+        manifest: entry.manifest.clone()
+        binary_sha256: entry.binary_sha256.clone()
+        status: entry.status
+        last_error: entry.last_error.clone()
+        ui_revision: batch.revision
+        ui_nodes: batch.nodes.clone()
+        overlays: entry.overlays.clone()
+    }
+    reg.plugins.insert(batch.plugin_id.clone(), updated)
+    true
+}
+
+pub fn PluginRegistry.register_overlay(mut reg: PluginRegistry, route: tc_proto.OverlayRoute) -> bool {
+    let .Some(entry) = reg.plugins.get_view(route.plugin_id) else {
+        return false
+    }
+    let overlays = entry.overlays.clone()
+    overlays.push(route.clone())
+    let updated = PluginEntry {
+        manifest: entry.manifest.clone()
+        binary_sha256: entry.binary_sha256.clone()
+        status: entry.status
+        last_error: entry.last_error.clone()
+        ui_revision: entry.ui_revision
+        ui_nodes: entry.ui_nodes.clone()
+        overlays: overlays
+    }
+    reg.plugins.insert(route.plugin_id.clone(), updated)
+    true
+}
+
+// =========================================================================
+// Plugin-scoped bsqlite KV store
+// =========================================================================
+
+pub const KV_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS plugin_kv (
+    plugin_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (plugin_id, key)
+);
+"""
+
+pub fn kv_init(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(KV_SCHEMA_SQL)?
+}
+
+pub fn kv_set(mut db: bsqlite.Database, plugin_id: str, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(plugin_id)
+        bsqlite.OwnedVal.text(key)
+        bsqlite.OwnedVal.text(value)
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO plugin_kv(plugin_id, key, value) VALUES(?, ?, ?)", params.view_of())?
+}
+
+pub fn kv_get(mut db: bsqlite.Database, plugin_id: str, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(plugin_id)
+        bsqlite.OwnedVal.text(key)
+    ]
+    let rs = db.query_params("SELECT value FROM plugin_kv WHERE plugin_id = ? AND key = ?", params.view_of())?
+    if (rs.len() == 0) {
+        return .None
+    }
+    if (rs.cell(0, 0) is .Some(v)) {
+        if (v.as_str() is .Some(s)) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+test "wasm plugin starts running while native plugin requires sha256 trust approval" {
+    let cfg = tc_config.PluginsConfig {}
+    let reg = PluginRegistry.new()
+
+    let wasm_st = reg.register(
+        tc_proto.PluginManifest { id: "wasm-greeter", name: "Greeter", backend: .Wasm, capabilities: ["chat.read"] },
+        "",
+        cfg,
+    )
+    assert wasm_st == .Running
+    assert reg.has_capability("wasm-greeter", "chat.read")
+    assert !reg.has_capability("wasm-greeter", "net.http")
+
+    let native_st = reg.register(
+        tc_proto.PluginManifest { id: "native-echo", name: "Echo", backend: .Native, capabilities: ["ui.tab"] },
+        "deadbeef",
+        cfg,
+    )
+    assert native_st == .AwaitingTrust
+    assert reg.approve_native(mut cfg, "native-echo")
+    assert cfg.is_native_trusted("native-echo", "deadbeef")
+    if (reg.plugins.get_view("native-echo") is .Some(e)) {
+        assert e.status == .Running
+    } else {
+        assert false
+    }
+}
+
+test "declarative ui patch reconciler rejects stale revisions" {
+    let cfg = tc_config.PluginsConfig {}
+    let reg = PluginRegistry.new()
+    let _ = reg.register(tc_proto.PluginManifest { id: "ui-demo", name: "UI Demo", backend: .Wasm }, "", cfg)
+    assert reg.apply_ui_patch(tc_proto.UIPatchBatch {
+        revision: 2
+        plugin_id: "ui-demo"
+        nodes: [tc_proto.UINode { key: "btn1", kind: "button", label: "Click Me" }]
+    })
+    assert !reg.apply_ui_patch(tc_proto.UIPatchBatch {
+        revision: 1
+        plugin_id: "ui-demo"
+        nodes: []
+    })
+    assert reg.register_overlay(tc_proto.OverlayRoute {
+        plugin_id: "ui-demo"
+        route: "/demo"
+        title: "Demo Overlay"
+    })
+}
+
+test "plugin-scoped bsqlite kv isolates keys per plugin" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        kv_init(mut db)?
+        kv_set(mut db, "p1", "count", "10")?
+        kv_set(mut db, "p2", "count", "99")?
+        assert kv_get(mut db, "p1", "count")? == .Some("10")
+        assert kv_get(mut db, "p2", "count")? == .Some("99")
+        assert kv_get(mut db, "p1", "missing")? is .None
+    }
+}

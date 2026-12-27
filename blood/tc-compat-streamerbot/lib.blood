@@ -1,0 +1,104 @@
+namespace tc_compat_streamerbot
+
+// Streamer.bot (.sb) import decoder & mapper (internal/compat/streamerbot):
+// - Base64 + zlib/gzip/deflate decode using std.compress.deflate / std.compress.gzip
+// - Maps imported actions/commands into tc_bot.BotAction & tc_bot.CommandDef
+// - Produces an honest ImportReport listing mapped & unsupported items
+
+@derive(std.Json, Eq, Show)
+pub struct SBSubAction {
+    pub type_id: i64 = 0
+    pub text: str = ""
+    pub name: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SBAction {
+    pub id: str = ""
+    pub name: str = ""
+    pub enabled: bool = true
+    pub sub_actions: Vec<SBSubAction> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SBExport {
+    pub version: i64 = 1
+    pub actions: Vec<SBAction> = []
+}
+
+@derive(Eq, Show)
+pub struct ImportReport {
+    pub mapped_actions: u64 = 0
+    pub mapped_sub_actions: u64 = 0
+    pub skipped_sub_actions: u64 = 0
+    pub warnings: Vec<str> = []
+}
+
+pub fn compress_sb_zlib(json_text: str) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(std.bytes.of_str(json_text).view_of())
+}
+
+pub fn decompress_sb_zlib(raw: [u8]) -> str fails { std.compress.deflate.Error, std.Malformed } {
+    let inflated = std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options.default())?
+    std.text.from_utf8(inflated)?
+}
+
+pub fn import_sb_json(raw_json: str, mut eng: tc_bot.BotEngine) -> ImportReport fails { std.json.Bad } {
+    let exp = std.json.decode<SBExport>(raw_json)?
+    let report = ImportReport {}
+    for act in exp.actions {
+        let mapped: Vec<tc_bot.SubAction> = []
+        for sub in act.sub_actions {
+            match (sub.type_id) {
+                // 10 = SendChat, 121 = SetGlobalVar, 1001 = Log, 1002 = SpeakTTS
+                10 => {
+                    mapped.push(.SendChat { platform: "twitch", text: sub.text.clone() })
+                    report.mapped_sub_actions += 1
+                }
+                121 => {
+                    mapped.push(.SetVar { scope: "global", name: sub.name.clone(), value: sub.value.clone() })
+                    report.mapped_sub_actions += 1
+                }
+                1001 => {
+                    mapped.push(.Log { message: sub.text.clone() })
+                    report.mapped_sub_actions += 1
+                }
+                1002 => {
+                    mapped.push(.SpeakTTS { text: sub.text.clone(), voice_id: "af_heart" })
+                    report.mapped_sub_actions += 1
+                }
+                _ => {
+                    report.skipped_sub_actions += 1
+                    report.warnings.push("unsupported sub-action type ${sub.type_id} in '${act.name}'")
+                }
+            }
+        }
+        eng.register_action(tc_bot.BotAction {
+            id: act.id.clone()
+            name: act.name.clone()
+            enabled: act.enabled
+            sub_actions: mapped
+        })
+        report.mapped_actions += 1
+    }
+    report
+}
+
+test "streamerbot zlib round-trip and action mapping" {
+    let json = "{\"version\":1,\"actions\":[{\"id\":\"sb-1\",\"name\":\"Welcome\",\"enabled\":true,\"sub_actions\":[{\"type_id\":1002,\"text\":\"Hi!\"},{\"type_id\":10,\"text\":\"Welcome!\"},{\"type_id\":9999,\"text\":\"unsupported\"}]}]}"
+    let packed = compress_sb_zlib(json)
+    let unpacked = decompress_sb_zlib(packed.view_of())?
+    assert unpacked == json
+
+    let eng = tc_bot.BotEngine.new()
+    let rep = import_sb_json(unpacked, mut eng)?
+    assert rep.mapped_actions == 1
+    assert rep.mapped_sub_actions == 2
+    assert rep.skipped_sub_actions == 1
+    assert rep.warnings.len() == 1
+    let lv: Map<str, str> = Map.new()
+    eng.run_action("sb-1", mut lv, 0, false)?
+    assert eng.spoken_outputs == ["Hi!"]
+    assert eng.chat_outputs == ["Welcome!"]
+}

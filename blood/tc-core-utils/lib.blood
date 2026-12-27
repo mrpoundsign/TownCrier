@@ -1,0 +1,361 @@
+namespace tc_core_utils
+
+// Core utility modules mirroring TownCrier Go packages:
+// - pkg/phrase: template expansion ({{user}}, {{text}}, {{amount}}, etc.)
+// - pkg/bots: known-bot matcher + custom allow/ignore overrides
+// - internal/netguard: SSRF IP/URL validator (loopback, RFC1918, link-local, metadata, IPv6 ULA)
+// - pkg/secrets: capability-typed Secrets service + in-memory test layer + redaction
+// - internal/singleinstance: lock-file single-instance guard (MemFs-isolated in tests)
+
+// =========================================================================
+// pkg/phrase
+// =========================================================================
+
+pub fn expand_template(tmpl: str, vars: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len() + 32)
+    let n = tmpl.len()
+    let i: u64 = 0
+    while (i < n) {
+        if (i + 1 < n && tmpl.byte(i) == '{' && tmpl.byte(i + 1) == '{') {
+            let start = i + 2
+            let end = start
+            let found = false
+            while (end + 1 < n) {
+                if (tmpl.byte(end) == '}' && tmpl.byte(end + 1) == '}') {
+                    found = true
+                    break
+                }
+                end += 1
+            }
+            if (found) {
+                let key = tmpl[start..end].trim()
+                if (vars.get_view(key) is .Some(val)) {
+                    out.push_str(val)
+                } else {
+                    let lk = std.text.ascii_lower_str(key)
+                    if (vars.get_view(lk) is .Some(val2)) {
+                        out.push_str(val2)
+                    } else {
+                        out.push_str("{{${key}}}")
+                    }
+                }
+                i = end + 2
+                continue
+            }
+        }
+        out.push_byte(tmpl.byte(i))
+        i += 1
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
+// =========================================================================
+// pkg/bots
+// =========================================================================
+
+pub fn default_known_bots() -> Vec<str> {
+    [
+        "nightbot"
+        "streamelements"
+        "streamlabs"
+        "moobot"
+        "fossabot"
+        "wizebot"
+        "kofistreambot"
+        "sery_bot"
+        "commanderroot"
+        "soundalerts"
+        "botisimo"
+        "cloudbot"
+        "own3d"
+        "creatisbot"
+    ]
+}
+
+pub struct BotMatcher {
+    pub known: Set<str> = Set.new()
+    pub custom_bots: Set<str> = Set.new()
+    pub allow_overrides: Set<str> = Set.new()
+}
+
+pub fn BotMatcher.new(custom: [str], allowed: [str]) -> BotMatcher {
+    let m = BotMatcher {}
+    for b in default_known_bots() {
+        let _ = m.known.insert(b.clone())
+    }
+    for b in custom {
+        let nb = std.text.ascii_lower_str(b.trim())
+        if (!nb.is_empty()) {
+            let _ = m.custom_bots.insert(nb)
+        }
+    }
+    for a in allowed {
+        let na = std.text.ascii_lower_str(a.trim())
+        if (!na.is_empty()) {
+            let _ = m.allow_overrides.insert(na)
+        }
+    }
+    m
+}
+
+pub fn BotMatcher.is_bot(m: BotMatcher, user_name: str, is_bot_signal: bool) -> bool {
+    let norm = std.text.ascii_lower_str(user_name.trim())
+    if (norm.is_empty()) {
+        return is_bot_signal
+    }
+    if (m.allow_overrides.contains(norm)) {
+        return false
+    }
+    if (is_bot_signal) {
+        return true
+    }
+    m.custom_bots.contains(norm) || m.known.contains(norm)
+}
+
+// =========================================================================
+// internal/netguard (SSRF validator)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum NetguardError {
+    InvalidUrl
+    BlockedScheme
+    BlockedHost
+    PrivateAddress
+}
+
+fn parse_ipv4(host: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = host.split(".")
+    if (parts.len() != 4) {
+        return .None
+    }
+    let a = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let b = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let c = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let d = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if (a > 255 || b > 255 || c > 255 || d > 255) {
+        return .None
+    }
+    .Some((a.to_u8(), b.to_u8(), c.to_u8(), d.to_u8()))
+}
+
+pub fn is_blocked_ipv4(a: u8, b: u8, c: u8, _d: u8) -> bool {
+    if (a == 0 || a == 127 || a == 10) { return true }
+    if (a == 172 && b >= 16 && b <= 31) { return true }
+    if (a == 192 && b == 168) { return true }
+    if (a == 169 && b == 254) { return true } // Link-local + cloud metadata 169.254.169.254
+    if (a == 100 && b >= 64 && b <= 127) { return true } // CGNAT
+    if (a == 198 && (b == 18 || b == 19)) { return true }
+    if (a == 192 && b == 0 && c == 0) { return true }
+    if (a >= 224) { return true } // Multicast / reserved
+    false
+}
+
+pub fn extract_url_host(url: str) -> str fails { NetguardError } {
+    let trimmed = url.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let after = if (lower.starts_with("https://")) {
+        trimmed[8..trimmed.len()].clone()
+    } else if (lower.starts_with("http://")) {
+        trimmed[7..trimmed.len()].clone()
+    } else if (lower.contains("://")) {
+        fail .BlockedScheme
+    } else {
+        fail .InvalidUrl
+    }
+    // Strip path/query/fragment
+    let cut = after.len()
+    for i in 0..after.len() {
+        let ch = after.byte(i)
+        if (ch == '/' || ch == '?' || ch == '#') {
+            cut = i
+            break
+        }
+    }
+    let authority = after[0..cut].clone()
+    if (authority.is_empty()) {
+        fail .InvalidUrl
+    }
+    // Strip userinfo@
+    let at_opt: Option<u64> = try {
+        .Some(authority.find("@")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    let hostport = if (at_opt is .Some(at_idx)) {
+        authority[at_idx + 1..authority.len()].clone()
+    } else {
+        authority
+    }
+    if (hostport.starts_with("[")) {
+        let end_idx = hostport.find("]") catch { NotFound { .. } => fail .InvalidUrl }
+        return std.text.ascii_lower_str(hostport[1..end_idx].clone())
+    }
+    let col_opt: Option<u64> = try {
+        .Some(hostport.find(":")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if (col_opt is .Some(col_idx)) {
+        std.text.ascii_lower_str(hostport[0..col_idx].clone())
+    } else {
+        std.text.ascii_lower_str(hostport)
+    }
+}
+
+pub fn validate_outbound_url(url: str, allow_private: bool) -> str fails { NetguardError } {
+    let host = extract_url_host(url)?
+    if (host.is_empty()) {
+        fail .InvalidUrl
+    }
+    if (!allow_private) {
+        if (host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host == "metadata.google.internal") {
+            fail .BlockedHost
+        }
+        if (host == "::1" || host == "::" || host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe80:")) {
+            fail .PrivateAddress
+        }
+        if (parse_ipv4(host) is .Some((a, b, c, d))) {
+            if (is_blocked_ipv4(a, b, c, d)) {
+                fail .PrivateAddress
+            }
+        }
+    }
+    host
+}
+
+// =========================================================================
+// pkg/secrets
+// =========================================================================
+
+pub service Secrets {
+    fn get(key: str) -> Option<str>
+    fn set(key: str, val: str)
+    fn delete(key: str)
+}
+
+pub struct SecretStore {
+    pub data: Map<str, str> = Map.new()
+}
+
+pub fn SecretStore.get(s: SecretStore, key: str) -> Option<str> {
+    s.data.lookup(key)
+}
+
+pub fn SecretStore.set(mut s: SecretStore, key: str, val: str) {
+    s.data.insert(key.clone(), val.clone())
+}
+
+pub fn SecretStore.delete(mut s: SecretStore, key: str) {
+    let _ = s.data.remove(key)
+}
+
+pub fn redact_secret(raw: str) -> str {
+    let n = raw.len()
+    if (n == 0) { return "" }
+    if (n <= 8) { return "***" }
+    let tail = raw[n - 4..n].clone()
+    "***${tail}"
+}
+
+pub fn redact_message(msg: str, secrets_list: [str]) -> str {
+    let out = msg.clone()
+    for sec in secrets_list {
+        if (sec.len() >= 4) {
+            out = out.replace(sec, "[REDACTED]")
+        }
+    }
+    out
+}
+
+// =========================================================================
+// internal/singleinstance
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum InstanceLockError {
+    AlreadyRunning
+    Io
+}
+
+pub fn acquire_instance_lock(lock_path: str, pid: u64) needs { std.sys.Fs } fails { InstanceLockError } {
+    let exists = std.sys.Fs.exists(lock_path) catch { _ => fail .Io }
+    if (exists) {
+        fail .AlreadyRunning
+    }
+    std.sys.write_text(lock_path, "${pid}") catch { _ => fail .Io }
+}
+
+pub fn release_instance_lock(lock_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(lock_path)?
+}
+
+test "phrase template expands case-insensitively and preserves unknown tags" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("user", "Alice")
+    vars.insert("amount", "$5.00")
+    let out = expand_template("{{user}} tipped {{AMOUNT}}! {{unknown}}", vars)
+    assert out == "Alice tipped $5.00! {{unknown}}"
+}
+
+test "bot matcher checks defaults, custom bots, signals, and allow overrides" {
+    let m = BotMatcher.new(["MyHelperBot"], ["nightbot"])
+    assert m.is_bot("StreamElements", false)
+    assert m.is_bot("myhelperbot", false)
+    assert m.is_bot("randomuser", true)
+    assert !m.is_bot("Nightbot", false)
+    assert !m.is_bot("alice", false)
+}
+
+test "netguard blocks ssrf targets and allows public https" {
+    assert validate_outbound_url("https://api.example.com/hook", false)? == "api.example.com"
+    let blocked = [
+        "http://127.0.0.1:8080/api"
+        "http://localhost/admin"
+        "http://169.254.169.254/latest/meta-data/"
+        "http://10.0.0.5/internal"
+        "http://192.168.1.1/"
+        "http://[::1]:8080/"
+        "file:///etc/passwd"
+    ]
+    for u in blocked {
+        let ok = try {
+            let _ = validate_outbound_url(u, false)?
+            true
+        } catch {
+            NetguardError.BlockedScheme => false
+            NetguardError.BlockedHost => false
+            NetguardError.PrivateAddress => false
+            _ => ?
+        }
+        assert !ok
+    }
+    assert validate_outbound_url("http://127.0.0.1:18080/test", true)? == "127.0.0.1"
+}
+
+test "secrets store and redaction" {
+    let s = SecretStore {}
+    s.set("twitch_token", "oauth:supersecret1234")
+    assert s.get("twitch_token") == .Some("oauth:supersecret1234")
+    assert redact_secret("supersecret1234") == "***1234"
+    assert redact_message("auth=supersecret1234 ok", ["supersecret1234"]) == "auth=[REDACTED] ok"
+    s.delete("twitch_token")
+    assert s.get("twitch_token") is .None
+}
+
+test "single instance lock prevents duplicate launch in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/run")?
+        acquire_instance_lock("/run/tc.lock", 1234)?
+        let dup = try {
+            acquire_instance_lock("/run/tc.lock", 5678)?
+            false
+        } catch {
+            InstanceLockError.AlreadyRunning => true
+            _ => ?
+        }
+        assert dup
+        release_instance_lock("/run/tc.lock")?
+        acquire_instance_lock("/run/tc.lock", 5678)?
+    }
+}

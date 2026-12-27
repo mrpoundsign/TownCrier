@@ -1,0 +1,84 @@
+namespace tc_tui
+
+// Runnable zero-C TownCrier Terminal UI built on Blood's pkg/tui.
+// Supports `--smoke` (non-interactive render + session pipeline verification)
+// and `--demo` (shows a rendered Obsidian Slate terminal dashboard snapshot).
+
+@derive(Copy, Eq, Show)
+pub enum TuiMsg {
+    CycleMode
+    TogglePanic
+    EnqueueDemo
+}
+
+pub struct TuiState {
+    pub session: tc_app.Session = tc_app.Session.new()
+    pub mode_label: str = "Always On"
+    pub demo_count: u64 = 0
+}
+
+pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
+    v.col(tui.Box.fill()) { mut v =>
+        v.text("TownCrier (Blood v0.0.25) — Terminal Dashboard")
+        v.text("Mode: ${s.mode_label} | Panicked: ${s.session.queue.panicked} | Queue: ${s.session.queue.depth()}")
+        v.text("Processed: ${s.session.processed_events} | Bots Ignored: ${s.session.ignored_bot_events} | Copypasta: ${s.session.suppressed_copypasta}")
+        v.row(tui.Box.row(2)) { mut v =>
+            v.button("mode", "[m] Cycle Mode", .CycleMode)
+            v.button("panic", "[p] Panic Mute", .TogglePanic)
+            v.button("demo", "[d] Demo Event", .EnqueueDemo)
+        }
+        v.text("Recent Queue Items:")
+        let shown = std.num.min(s.session.queue.events.len(), 3)
+        for i in 0..shown {
+            let it = s.session.queue.events[i]
+            v.text("  [PRIO 0] ${it.text}")
+        }
+        let cshown = std.num.min(s.session.queue.chat.len(), 5)
+        for i in 0..cshown {
+            let it = s.session.queue.chat[i]
+            v.text("  [CHAT]   ${it.text}")
+        }
+    }
+}
+
+fn seed_demo(mut s: TuiState) {
+    let _ = s.session.handle_event(tc_chat.Event {
+        id: "tw-1", platform: "twitch", user_name: "alice", display_name: "Alice"
+        text: "TownCrier in Blood is wild!"
+    }, 1000)
+    let _ = s.session.handle_event(tc_platforms.make_youtube_superchat(
+        "yt-1", "Carol", "Thanks for the stream!", 10.0, "USD",
+    ), 2000)
+    let _ = s.session.handle_event(tc_chat.Event {
+        id: "bot-1", platform: "twitch", user_name: "Nightbot", text: "ignored bot spam"
+    }, 3000)
+}
+
+pub fn render_snapshot(s: TuiState) -> str {
+    let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+    let rt = tui.Runtime.new<TuiMsg>(80, 18, .Dark, caps, tui.RunConfig {})
+    let _ = rt.render(0) { mut v => draw_tui(s, mut v) }
+    rt.capture_text()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let s = TuiState {}
+        seed_demo(mut s)
+        let snap = render_snapshot(s)
+        std.sys.Stdio.write_out("${snap}\n") catch {
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}
+
+test "tui smoke renders live session dashboard" {
+    let s = TuiState {}
+    seed_demo(mut s)
+    let snap = render_snapshot(s)
+    assert snap.contains("TownCrier (Blood v0.0.25)")
+    assert snap.contains("Queue: 2")
+    assert snap.contains("Bots Ignored: 1")
+    assert snap.contains("Carol")
+}

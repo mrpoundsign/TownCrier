@@ -1,0 +1,320 @@
+namespace tc_audio
+
+// Complete port of pkg/audio/earcon.go (all 8 BuiltinSoundPresets + 4 EarconKind),
+// SoftwarePlayer (play/pause/resume/rewind/sentence boundaries/ducking/volume/panic+epoch),
+// and linear PCM resampler.
+
+@derive(Copy, Eq, Show)
+pub enum EarconKind {
+    StreamOnline
+    StreamOffline
+    Mention
+    WakeWord
+}
+
+@derive(Copy)
+pub struct ToneSegment {
+    pub freq_hz: f64 = 0.0
+    pub duration_ms: i64 = 0
+    pub gain: f64 = 0.0
+    pub harm2_gain: f64 = 0.0
+    pub harm3_gain: f64 = 0.0
+    pub decay_rate: f64 = 0.0
+}
+
+@derive(Eq, Show)
+pub struct SoundPresetInfo {
+    pub id: str
+    pub name: str
+    pub description: str
+}
+
+pub fn builtin_sound_presets() -> Vec<SoundPresetInfo> {
+    [
+        SoundPresetInfo { id: "soft_beep", name: "Soft Beep", description: "Single warm 660 Hz tone (130 ms)" }
+        SoundPresetInfo { id: "double_beep", name: "Double Beep (Reminder)", description: "Two crisp 880 Hz reminder pips" }
+        SoundPresetInfo { id: "gentle_chime", name: "Gentle Chime (2-Note)", description: "Warm ascending C5 -> G5 bell chime" }
+        SoundPresetInfo { id: "triple_chime", name: "Triple Chime (3-Note)", description: "Bright C5 -> E5 -> G5 triad chime" }
+        SoundPresetInfo { id: "soft_bell", name: "Soft Glass Bell", description: "Resonant A5 bell tone with smooth fade" }
+        SoundPresetInfo { id: "descending_alert", name: "Descending Cue (2-Note)", description: "Calm G5 -> D5 descending chime" }
+        SoundPresetInfo { id: "sonar_ping", name: "Subtle Sonar Ping", description: "Clean 520 Hz sonar ping (280 ms fade)" }
+        SoundPresetInfo { id: "woodblock_tap", name: "Woodblock Double-Tap", description: "Two crisp percussive taps (920 Hz -> 1180 Hz)" }
+    ]
+}
+
+pub fn synthesize_tone_segments(segments: [ToneSegment], sample_rate_in: i64) -> Vec<f32> {
+    let sr = if (sample_rate_in <= 0) { 24000 } else { sample_rate_in }
+    let total: u64 = 0
+    for seg in segments {
+        let n = (sr * seg.duration_ms) / 1000
+        if (n > 0) {
+            total += n.to_u64()
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    let base_attack = std.num.max((sr * 6) / 1000, 1)
+
+    for seg in segments {
+        let n = (sr * seg.duration_ms) / 1000
+        if (n <= 0) {
+            continue
+        }
+        if (seg.freq_hz <= 0.0 || seg.gain <= 0.0) {
+            for _ in 0..n.to_u64() {
+                out.push(0.0)
+            }
+            continue
+        }
+        let attack_samples = std.num.min(base_attack, std.num.max(n / 4, 1))
+        let decay = if (seg.decay_rate <= 0.0) { 3.2 } else { seg.decay_rate }
+        let h2 = if (seg.harm2_gain == 0.0) { 0.15 } else { seg.harm2_gain }
+        let h3 = seg.harm3_gain
+        let fund_w = std.num.max(0.5, 1.0 - h2 - h3)
+        let denom = std.num.max(n - attack_samples, 1).to_f64()
+
+        for i in 0..n {
+            let t = i.to_f64() / sr.to_f64()
+            let env = if (i < attack_samples) {
+                i.to_f64() / attack_samples.to_f64()
+            } else {
+                let progress = (i - attack_samples).to_f64() / denom
+                std.f64.exp(-decay * progress)
+            }
+            let wave = fund_w * std.f64.sin(TWO_PI * seg.freq_hz * t) +
+                h2 * std.f64.sin(2.0 * TWO_PI * seg.freq_hz * t) +
+                (if (h3 > 0.0) { h3 * std.f64.sin(3.0 * TWO_PI * seg.freq_hz * t) } else { 0.0 })
+            let s = wave * env * seg.gain
+            let clamped = if (s > 1.0) {
+                1.0
+            } else if (s < -1.0) {
+                -1.0
+            } else {
+                s
+            }
+            out.push(clamped.to_f32())
+        }
+    }
+    out
+}
+
+pub fn synthesize_sound_preset(preset_id: str, sample_rate: i64) -> Option<Vec<f32>> {
+    let key = std.text.ascii_lower_str(preset_id.trim())
+    match (key) {
+        "soft_beep" => .Some(synthesize_tone_segments([
+            ToneSegment { freq_hz: 660.0, duration_ms: 130, gain: 0.28, decay_rate: 3.8 }
+        ], sample_rate))
+        "double_beep" => .Some(synthesize_tone_segments([
+            ToneSegment { freq_hz: 880.0, duration_ms: 70, gain: 0.28, decay_rate: 3.5 }
+            ToneSegment { duration_ms: 55 }
+            ToneSegment { freq_hz: 880.0, duration_ms: 85, gain: 0.28, decay_rate: 3.5 }
+        ], sample_rate))
+        "gentle_chime" => .Some(synthesize_tone_segments([
+            ToneSegment { freq_hz: 523.25, duration_ms: 110, gain: 0.26, decay_rate: 3.0 }
+            ToneSegment { freq_hz: 783.99, duration_ms: 200, gain: 0.26, decay_rate: 3.0 }
+        ], sample_rate))
+        "triple_chime" => .Some(synthesize_tone_segments([
+            ToneSegment { freq_hz: 523.25, duration_ms: 85, gain: 0.25, decay_rate: 3.0 }
+            ToneSegment { freq_hz: 659.25, duration_ms: 85, gain: 0.25, decay_rate: 3.0 }
+            ToneSegment { freq_hz: 783.99, duration_ms: 210, gain: 0.25, decay_rate: 3.0 }
+        ], sample_rate))
+        "soft_bell" => .Some(synthesize_tone_segments([
+            ToneSegment { freq_hz: 880.0, duration_ms: 340, gain: 0.28, harm2_gain: 0.20, harm3_gain: 0.08, decay_rate: 4.2 }
+        ], sample_rate))
+        "descending_alert" => .Some(synthesize_tone_segments([
+            ToneSegment { freq_hz: 783.99, duration_ms: 100, gain: 0.25, decay_rate: 3.2 }
+            ToneSegment { freq_hz: 587.33, duration_ms: 190, gain: 0.25, decay_rate: 3.2 }
+        ], sample_rate))
+        "sonar_ping" => .Some(synthesize_tone_segments([
+            ToneSegment { freq_hz: 520.0, duration_ms: 280, gain: 0.28, harm2_gain: 0.05, decay_rate: 4.5 }
+        ], sample_rate))
+        "woodblock_tap" => .Some(synthesize_tone_segments([
+            ToneSegment { freq_hz: 920.0, duration_ms: 35, gain: 0.34, harm2_gain: 0.10, decay_rate: 7.5 }
+            ToneSegment { duration_ms: 45 }
+            ToneSegment { freq_hz: 1180.0, duration_ms: 45, gain: 0.34, harm2_gain: 0.10, decay_rate: 7.5 }
+        ], sample_rate))
+        _ => .None
+    }
+}
+
+pub fn synthesize_earcon(kind: EarconKind, sample_rate: i64) -> Vec<f32> {
+    match (kind) {
+        .StreamOnline => synthesize_tone_segments([
+            ToneSegment { freq_hz: 523.25, duration_ms: 90, gain: 0.25 }
+            ToneSegment { freq_hz: 783.99, duration_ms: 140, gain: 0.28 }
+        ], sample_rate)
+        .StreamOffline => synthesize_tone_segments([
+            ToneSegment { freq_hz: 783.99, duration_ms: 90, gain: 0.22 }
+            ToneSegment { freq_hz: 523.25, duration_ms: 140, gain: 0.20 }
+        ], sample_rate)
+        .Mention => synthesize_tone_segments([
+            ToneSegment { freq_hz: 659.25, duration_ms: 65, gain: 0.30 }
+            ToneSegment { duration_ms: 30 }
+            ToneSegment { freq_hz: 880.00, duration_ms: 110, gain: 0.32 }
+        ], sample_rate)
+        .WakeWord => synthesize_tone_segments([
+            ToneSegment { freq_hz: 1174.66, duration_ms: 55, gain: 0.24 }
+            ToneSegment { duration_ms: 20 }
+            ToneSegment { freq_hz: 1760.00, duration_ms: 95, gain: 0.24 }
+        ], sample_rate)
+    }
+}
+
+// =========================================================================
+// SoftwarePlayer (deterministic real-time stereo mixer & panic controller)
+// =========================================================================
+
+pub struct SoftwarePlayer {
+    pub buffer: Vec<f32> = [] // interleaved stereo [L, R, L, R, ...]
+    pub cursor: u64 = 0       // sample index (even = frame start)
+    pub sentence_boundaries: Vec<u64> = []
+    pub volume: f32 = 1.0
+    pub duck_multiplier: f32 = 1.0
+    pub paused: bool = false
+    pub panicked: bool = false
+    pub panic_epoch: u64 = 0
+}
+
+pub fn SoftwarePlayer.new() -> SoftwarePlayer {
+    SoftwarePlayer {}
+}
+
+pub fn SoftwarePlayer.set_volume(mut p: SoftwarePlayer, vol: f32) {
+    p.volume = if (vol < 0.0) { 0.0 } else if (vol > 2.0) { 2.0 } else { vol }
+}
+
+pub fn SoftwarePlayer.set_duck(mut p: SoftwarePlayer, mult: f32) {
+    p.duck_multiplier = if (mult < 0.0) { 0.0 } else if (mult > 1.0) { 1.0 } else { mult }
+}
+
+pub fn SoftwarePlayer.mark_sentence_boundary(mut p: SoftwarePlayer) {
+    p.sentence_boundaries.push(p.buffer.len())
+}
+
+pub fn SoftwarePlayer.play_mono(mut p: SoftwarePlayer, mono: [f32], gain: f32, pan: f32) -> bool {
+    if (p.panicked) {
+        return false
+    }
+    let (_lg, _rg, stereo) = pan_mono_to_stereo(mono, gain, pan)
+    for s in stereo {
+        p.buffer.push(s)
+    }
+    true
+}
+
+pub fn SoftwarePlayer.panic_stop(mut p: SoftwarePlayer) {
+    p.panicked = true
+    p.panic_epoch += 1
+    p.buffer.clear()
+    p.cursor = 0
+    p.sentence_boundaries.clear()
+}
+
+pub fn SoftwarePlayer.reset_panic(mut p: SoftwarePlayer) {
+    p.panicked = false
+}
+
+pub fn SoftwarePlayer.rewind_sentence(mut p: SoftwarePlayer) {
+    let target: u64 = 0
+    for b in p.sentence_boundaries {
+        if (b < p.cursor) {
+            target = b
+        }
+    }
+    p.cursor = target
+}
+
+pub fn SoftwarePlayer.render_frames(mut p: SoftwarePlayer, frames: u64, mut out_stereo: [f32]) -> u64 {
+    let total_samples = std.num.min(frames * 2, out_stereo.len())
+    if (p.panicked || p.paused) {
+        for i in 0..total_samples {
+            out_stereo[i] = 0.0
+        }
+        return 0
+    }
+    let eff_gain = p.volume * p.duck_multiplier
+    let written: u64 = 0
+    for i in 0..total_samples {
+        if (p.cursor < p.buffer.len()) {
+            out_stereo[i] = p.buffer[p.cursor] * eff_gain
+            p.cursor += 1
+            written += 1
+        } else {
+            out_stereo[i] = 0.0
+        }
+    }
+    if (p.cursor >= p.buffer.len() && p.buffer.len() > 0) {
+        p.buffer.clear()
+        p.cursor = 0
+        p.sentence_boundaries.clear()
+    }
+    written / 2
+}
+
+pub fn resample_pcm(mono: [f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if (mono.len() == 0 || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate) {
+        let out: Vec<f32> = Vec.with_capacity(mono.len())
+        for s in mono { out.push(s) }
+        return out
+    }
+    let ratio = src_rate.to_f64() / dst_rate.to_f64()
+    let out_len = (mono.len().to_f64() / ratio).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(out_len)
+    for i in 0..out_len {
+        let pos = i.to_f64() * ratio
+        let idx = pos.to_u64()
+        let frac = (pos - idx.to_f64()).to_f32()
+        let s0 = mono[std.num.min(idx, mono.len() - 1)]
+        let s1 = mono[std.num.min(idx + 1, mono.len() - 1)]
+        out.push(s0 * (1.0 - frac) + s1 * frac)
+    }
+    out
+}
+
+test "all 8 sound presets and 4 earcons synthesize cleanly" {
+    let presets = builtin_sound_presets()
+    assert presets.len() == 8
+    for p in presets {
+        let .Some(buf) = synthesize_sound_preset(p.id, 24000) else {
+            assert false
+            return
+        }
+        assert buf.len() > 0
+    }
+    assert synthesize_sound_preset("does_not_exist", 24000) is .None
+    assert synthesize_earcon(.StreamOnline, 24000).len() == 5520
+    assert synthesize_earcon(.StreamOffline, 24000).len() == 5520
+    assert synthesize_earcon(.Mention, 24000).len() == 4920
+    assert synthesize_earcon(.WakeWord, 24000).len() == 4080
+}
+
+test "software player supports ducking, rewind, pause, and panic epoch" {
+    let p = SoftwarePlayer.new()
+    p.set_volume(0.5)
+    p.set_duck(0.5)
+    p.mark_sentence_boundary()
+    assert p.play_mono([0.8, 0.8, 0.8, 0.8], 1.0, 0.0)
+    p.mark_sentence_boundary()
+    assert p.play_mono([0.4, 0.4, 0.4, 0.4], 1.0, 0.0)
+
+    let out: Vec<f32> = Vec.filled(8, 0.0)
+    let buf = out.items.slice_mut(0, 8)
+    let frames = p.render_frames(4, mut buf)
+    assert frames == 4
+    // 0.8 * 0.5 volume * 0.5 duck = 0.2
+    assert out[0] > 0.19 && out[0] < 0.21
+
+    p.rewind_sentence()
+    assert p.cursor == 0
+
+    p.panic_stop()
+    assert p.panicked && p.panic_epoch == 1
+    assert p.buffer.len() == 0
+    assert !p.play_mono([1.0], 1.0, 0.0)
+}
+
+test "resample_pcm converts 48kHz to 24kHz" {
+    let src: Vec<f32> = Vec.filled(480, 0.5)
+    let dst = resample_pcm(src.view_of(), 48000, 24000)
+    assert dst.len() == 240
+    assert dst[0] > 0.49 && dst[0] < 0.51
+}

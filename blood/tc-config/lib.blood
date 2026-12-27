@@ -1,0 +1,290 @@
+namespace tc_config
+
+// TownCrier configuration model, D42 global-with-platform-overrides resolution,
+// JSON round-trip (@derive(std.Json)), and effect-typed persistence (MemFs-isolated in tests).
+
+pub const CURRENT_VERSION: i64 = 2
+pub const MIN_PITCH_SEMITONES: f32 = -12.0
+pub const MAX_PITCH_SEMITONES: f32 = 12.0
+
+pub fn clamp_pitch_semitones(st: f32) -> f32 {
+    if (st != st) {
+        return 0.0
+    }
+    let clamped = if (st < MIN_PITCH_SEMITONES) {
+        MIN_PITCH_SEMITONES
+    } else if (st > MAX_PITCH_SEMITONES) {
+        MAX_PITCH_SEMITONES
+    } else {
+        st
+    }
+    if (clamped > -0.05 && clamped < 0.05) {
+        0.0
+    } else {
+        clamped
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AudioConfig {
+    pub volume: f32 = 1.0
+    pub output_device_id: str = ""
+    pub spatial_enabled: bool = false
+    pub spatial_ambience: f32 = 0.25
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct QueueConfig {
+    pub max_age_seconds: i64 = 30
+    pub catchup_threshold: i64 = 5
+    pub catchup_speed: f32 = 1.3
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TTSConfig {
+    pub model_family: str = "supertonic"
+    pub default_pitch: f32 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TranslationConfig {
+    pub enabled: bool = false
+    pub target_lang: str = "en"
+    pub min_confidence: f32 = 0.65
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct WebSocketConfig {
+    pub enabled: bool = false
+    pub port: i64 = 18080
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GlobalChatRules {
+    pub speak_names: bool = true
+    pub speak_emotes: bool = false
+    pub deduplicate_emotes: bool = true
+    pub strip_emote_prefixes: bool = true
+    pub max_duplicate_words: i64 = 2
+    pub strip_zalgo: bool = true
+    pub strip_ascii_art: bool = true
+    pub speak_platform_name: bool = false
+    pub default_voice: str = "af_heart"
+    pub default_speed: f32 = 1.0
+    pub default_pitch: f32 = 0.0
+    pub blocked_words: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlatformOverrides {
+    pub override_rules: bool = false
+    pub speak_names_mode: str = "global"
+    pub speak_names: bool = true
+    pub speak_emotes_mode: str = "global"
+    pub speak_emotes: bool = false
+    pub deduplicate_emotes_mode: str = "global"
+    pub deduplicate_emotes: bool = true
+    pub max_duplicate_words_mode: str = "global"
+    pub max_duplicate_words: i64 = 2
+    pub speak_platform_name_mode: str = "global"
+    pub speak_platform_name: bool = false
+    pub voice: str = ""
+    pub speed: f32 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlatformConfig {
+    pub enabled: bool = false
+    pub channel: str = ""
+    pub overrides: PlatformOverrides = PlatformOverrides {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ViewerConfig {
+    pub voice: str = ""
+    pub pitch: f32 = 0.0
+    pub muted: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub version: i64 = CURRENT_VERSION
+    pub audio: AudioConfig = AudioConfig {}
+    pub tts: TTSConfig = TTSConfig {}
+    pub queue: QueueConfig = QueueConfig {}
+    pub translation: TranslationConfig = TranslationConfig {}
+    pub websocket: WebSocketConfig = WebSocketConfig {}
+    pub global_chat_rules: GlobalChatRules = GlobalChatRules {}
+    pub viewers: Map<str, ViewerConfig> = Map.new()
+    pub platforms: Map<str, PlatformConfig> = Map.new()
+}
+
+pub fn default_config() -> Config {
+    Config {}
+}
+
+@derive(Eq, Show)
+pub struct EffectiveChatRules {
+    pub speak_names: bool
+    pub speak_emotes: bool
+    pub deduplicate_emotes: bool
+    pub max_duplicate_words: i64
+    pub speak_platform_name: bool
+    pub voice: str
+    pub speed: f32
+}
+
+pub fn normalize_bool_override(mode: str) -> str {
+    let m = std.text.ascii_lower_str(mode.trim())
+    if (m == "on" || m == "true" || m == "yes" || m == "1") {
+        "on"
+    } else if (m == "off" || m == "false" || m == "no" || m == "0") {
+        "off"
+    } else {
+        "global"
+    }
+}
+
+pub fn effective_chat_rules(cfg: Config, platform: str) -> EffectiveChatRules {
+    let g = cfg.global_chat_rules
+    let res = EffectiveChatRules {
+        speak_names: g.speak_names
+        speak_emotes: g.speak_emotes
+        deduplicate_emotes: g.deduplicate_emotes
+        max_duplicate_words: g.max_duplicate_words
+        speak_platform_name: g.speak_platform_name
+        voice: g.default_voice.clone()
+        speed: g.default_speed
+    }
+    let .Some(p) = cfg.platforms.get_view(platform) else {
+        return res
+    }
+    let ov = p.overrides
+
+    match (normalize_bool_override(ov.speak_names_mode)) {
+        "on" => res.speak_names = true
+        "off" => res.speak_names = false
+        _ => {
+            if (ov.override_rules) {
+                res.speak_names = ov.speak_names
+            }
+        }
+    }
+    match (normalize_bool_override(ov.speak_emotes_mode)) {
+        "on" => res.speak_emotes = true
+        "off" => res.speak_emotes = false
+        _ => {
+            if (ov.override_rules) {
+                res.speak_emotes = ov.speak_emotes
+            }
+        }
+    }
+    match (normalize_bool_override(ov.deduplicate_emotes_mode)) {
+        "on" => res.deduplicate_emotes = true
+        "off" => res.deduplicate_emotes = false
+        _ => {
+            if (ov.override_rules) {
+                res.deduplicate_emotes = ov.deduplicate_emotes
+            }
+        }
+    }
+    let dup_mode = std.text.ascii_lower_str(ov.max_duplicate_words_mode.trim())
+    if (dup_mode == "off") {
+        res.max_duplicate_words = -1
+    } else if (dup_mode == "custom") {
+        res.max_duplicate_words = ov.max_duplicate_words
+    } else if (ov.override_rules) {
+        res.max_duplicate_words = ov.max_duplicate_words
+    }
+    match (normalize_bool_override(ov.speak_platform_name_mode)) {
+        "on" => res.speak_platform_name = true
+        "off" => res.speak_platform_name = false
+        _ => {
+            if (ov.override_rules) {
+                res.speak_platform_name = ov.speak_platform_name
+            }
+        }
+    }
+    if (!ov.voice.trim().is_empty()) {
+        res.voice = ov.voice.trim()
+    }
+    if (ov.speed > 0.0) {
+        res.speed = ov.speed
+    }
+    res
+}
+
+pub fn save_config(path: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = std.json.encode(cfg)
+    let tmp = "${path}.tmp"
+    std.sys.write_text(tmp, encoded)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if (!std.sys.Fs.exists(path)?) {
+        return default_config()
+    }
+    let raw = std.sys.Fs.read_text(path)?
+    std.json.decode<Config>(raw)?
+}
+
+test "d42 platform overrides inherit and override global rules" {
+    let cfg = default_config()
+    let yt = PlatformConfig {
+        enabled: true
+        channel: "@demo"
+        overrides: PlatformOverrides {
+            speak_emotes_mode: "on"
+            voice: "bm_george"
+            speed: 1.25
+        }
+    }
+    cfg.platforms.insert("youtube", yt)
+
+    let tw_rules = effective_chat_rules(cfg, "twitch")
+    assert tw_rules.speak_names == true
+    assert tw_rules.speak_emotes == false
+    assert tw_rules.voice == "af_heart"
+    assert tw_rules.speed == 1.0
+
+    let yt_rules = effective_chat_rules(cfg, "youtube")
+    assert yt_rules.speak_names == true
+    assert yt_rules.speak_emotes == true
+    assert yt_rules.voice == "bm_george"
+    assert yt_rules.speed == 1.25
+}
+
+test "pitch clamping sanitizes NaN and deadzone" {
+    assert clamp_pitch_semitones(20.0) == 12.0
+    assert clamp_pitch_semitones(-20.0) == -12.0
+    assert clamp_pitch_semitones(0.03) == 0.0
+    assert clamp_pitch_semitones(-0.04) == 0.0
+    assert clamp_pitch_semitones(3.5) == 3.5
+}
+
+test "atomic save and load isolated in MemFs" {
+    provide { std.sys.MemFs } {
+        let cfg = default_config()
+        cfg.audio.volume = 0.85
+        cfg.tts.model_family = "kokoro"
+        cfg.queue.max_age_seconds = 30
+        cfg.queue.catchup_threshold = 5
+        cfg.queue.catchup_speed = 1.3
+        cfg.websocket.enabled = true
+        cfg.websocket.port = 18080
+
+        // Missing file returns defaults without touching real disk
+        std.sys.Fs.make_dir_all("/virtual")?
+        let initial = load_config("/virtual/config.json")?
+        assert initial.audio.volume == 1.0
+
+        save_config("/virtual/config.json", cfg)?
+        assert !std.sys.Fs.exists("/virtual/config.json.tmp")?
+
+        let loaded = load_config("/virtual/config.json")?
+        assert loaded.tts.model_family == "kokoro"
+        assert loaded.audio.volume == 0.85
+        assert loaded.websocket.port == 18080
+    }
+}

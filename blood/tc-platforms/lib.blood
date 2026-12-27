@@ -1,0 +1,232 @@
+namespace tc_platforms
+
+// Unified streaming platform connectors & OAuth PKCE:
+// - OAuth PKCE (S256 challenge via std.crypto.sha256 + base64url)
+// - Twitch IRC v3 PRIVMSG tag parser (badges, display-name, emotes, CTCP /me)
+// - YouTube Live Chat SuperChat / message normalizer
+// - Kick Pusher chat parser + [emote:id:name] span extractor
+// - TikTok Webcast gift/like/chat normalizer with streak/barrage deduplication (#259, #260)
+
+fn base64url_encode(data: [u8]) -> str {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    let n = data.len()
+    while (i < n) {
+        let b0 = data[i].to_u32()
+        let b1 = if (i + 1 < n) { data[i + 1].to_u32() } else { 0u32 }
+        let b2 = if (i + 2 < n) { data[i + 2].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(tbl.byte(((triple >> 18) & 0x3Fu32).to_u64()))
+        out.push_byte(tbl.byte(((triple >> 12) & 0x3Fu32).to_u64()))
+        if (i + 1 < n) {
+            out.push_byte(tbl.byte(((triple >> 6) & 0x3Fu32).to_u64()))
+        }
+        if (i + 2 < n) {
+            out.push_byte(tbl.byte((triple & 0x3Fu32).to_u64()))
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+pub fn pkce_s256_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    base64url_encode(digest[0..32])
+}
+
+@derive(Eq, Show)
+pub struct OAuthAuthorizeParams {
+    pub base_url: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub scope: str
+    pub state: str
+    pub challenge: str
+}
+
+pub fn build_oauth_authorize_url(p: OAuthAuthorizeParams) -> str {
+    "${p.base_url}?response_type=code&client_id=${p.client_id}&redirect_uri=${p.redirect_uri}&scope=${p.scope}&state=${p.state}&code_challenge=${p.challenge}&code_challenge_method=S256"
+}
+
+// =========================================================================
+// Twitch IRC v3 PRIVMSG parser
+// =========================================================================
+
+pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
+    let rest = line.trim()
+    let tags: Map<str, str> = Map.new()
+    if (rest.starts_with("@")) {
+        let sp = rest.find(" ") catch { NotFound { .. } => return .None }
+        let raw_tags = rest[1..sp].clone()
+        for kv in raw_tags.split(";") {
+            let eq_opt: Option<u64> = try { .Some(kv.find("=")?) } catch { NotFound { .. } => .None }
+            if (eq_opt is .Some(eq_idx)) {
+                tags.insert(kv[0..eq_idx].clone(), kv[eq_idx + 1..kv.len()].clone())
+            }
+        }
+        rest = rest[sp + 1..rest.len()].trim()
+    }
+    let user_name = ""
+    if (rest.starts_with(":")) {
+        let ex_opt: Option<u64> = try { .Some(rest.find("!")?) } catch { NotFound { .. } => .None }
+        if (ex_opt is .Some(ex)) {
+            user_name = rest[1..ex].clone()
+        }
+        let sp = rest.find(" ") catch { NotFound { .. } => return .None }
+        rest = rest[sp + 1..rest.len()].trim()
+    }
+    let cmd_idx = rest.find("PRIVMSG ") catch { NotFound { .. } => return .None }
+    let after_priv = rest[cmd_idx + 8..rest.len()].clone()
+    let msg_sep = after_priv.find(" :") catch { NotFound { .. } => return .None }
+    let raw_msg = after_priv[msg_sep + 2..after_priv.len()].clone()
+    let (cleaned, _is_act, _pref) = tc_chat.strip_ctcp_action(raw_msg)
+    let display = tags.lookup("display-name") ?? user_name.clone()
+    let id = tags.lookup("id") ?? ""
+    .Some(tc_chat.Event {
+        id: id
+        platform: "twitch"
+        kind: .Message
+        user_name: user_name
+        display_name: if (display.is_empty()) { user_name.clone() } else { display }
+        text: cleaned
+    })
+}
+
+// =========================================================================
+// Kick [emote:id:name] parser
+// =========================================================================
+
+pub fn parse_kick_message(id: str, user_name: str, raw_text: str) -> tc_chat.Event {
+    let spans: Vec<tc_chat.EmoteSpan> = []
+    let out = std.bytes.Bytes.with_capacity(raw_text.len())
+    let i: u64 = 0
+    let n = raw_text.len()
+    let rune_pos: i64 = 0
+    while (i < n) {
+        if (raw_text[i..n].starts_with("[emote:")) {
+            let end_opt: Option<u64> = try { .Some(raw_text.find_from("]", i)?) } catch { NotFound { .. } => .None }
+            if (end_opt is .Some(end_idx)) {
+                let inner = raw_text[i + 7..end_idx].clone()
+                let parts = inner.split(":")
+                if (parts.len() >= 2) {
+                    let eid = parts[0].clone()
+                    let ename = parts[1].clone()
+                    let start = rune_pos
+                    out.push_str(ename)
+                    rune_pos += ename.len().to_i64()
+                    spans.push(tc_chat.EmoteSpan {
+                        start: start
+                        end: rune_pos
+                        id: eid
+                        name: ename
+                    })
+                    i = end_idx + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw_text.byte(i))
+        rune_pos += 1
+        i += 1
+    }
+    tc_chat.Event {
+        id: id.clone()
+        platform: "kick"
+        kind: .Message
+        user_name: user_name.clone()
+        display_name: user_name.clone()
+        text: out.to_str() ?? raw_text.clone()
+        emote_spans: spans
+    }
+}
+
+// =========================================================================
+// YouTube SuperChat event constructor
+// =========================================================================
+
+pub fn make_youtube_superchat(id: str, author: str, text: str, amount: f64, currency: str) -> tc_chat.Event {
+    let _ = currency
+    tc_chat.Event {
+        id: id.clone()
+        platform: "youtube"
+        kind: .SuperChat
+        user_name: author.clone()
+        display_name: author.clone()
+        text: text.clone()
+        amount: amount
+    }
+}
+
+// =========================================================================
+// TikTok gift streak/barrage deduplicator (Issues #259, #260)
+// =========================================================================
+
+pub struct TikTokGiftDedup {
+    pub seen_streak_keys: Map<str, i64> = Map.new()
+}
+
+// Returns true if this gift event should be emitted (not a duplicate streak/barrage repeat).
+pub fn TikTokGiftDedup.should_emit(mut d: TikTokGiftDedup, user_id: str, gift_id: str, repeat_count: i64, repeat_end: bool) -> bool {
+    let key = "${user_id}:${gift_id}"
+    let prev = d.seen_streak_keys.lookup(key) ?? -1
+    if (repeat_count <= prev) {
+        return false
+    }
+    if (repeat_end) {
+        let _ = d.seen_streak_keys.remove(key)
+        return true
+    }
+    d.seen_streak_keys.insert(key, repeat_count)
+    true
+}
+
+test "oauth pkce s256 challenge produces unpadded base64url" {
+    let ch = pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert ch.len() == 43
+    assert !ch.contains("=") && !ch.contains("+") && !ch.contains("/")
+    let url = build_oauth_authorize_url(OAuthAuthorizeParams {
+        base_url: "https://id.twitch.tv/oauth2/authorize"
+        client_id: "cid"
+        redirect_uri: "http://127.0.0.1:8080/cb"
+        scope: "chat:read"
+        state: "st"
+        challenge: ch
+    })
+    assert url.contains("code_challenge_method=S256")
+}
+
+test "twitch irc v3 parser decodes tags and ctcp action" {
+    let line = "@display-name=Alice;id=msg-42 :alice!alice@alice.tmi.twitch.tv PRIVMSG #channel :\x01ACTION waves\x01"
+    let .Some(ev) = parse_twitch_irc_line(line) else {
+        assert false
+        return
+    }
+    assert ev.id == "msg-42"
+    assert ev.display_name == "Alice"
+    assert ev.user_name == "alice"
+    assert ev.text == "waves"
+}
+
+test "kick emote parser extracts emote spans" {
+    let ev = parse_kick_message("k1", "bob", "hi [emote:12345:KEKW] gg")
+    assert ev.text == "hi KEKW gg"
+    assert ev.emote_spans.len() == 1
+    assert ev.emote_spans[0].id == "12345"
+    assert ev.emote_spans[0].name == "KEKW"
+    assert ev.emote_spans[0].start == 3 && ev.emote_spans[0].end == 7
+}
+
+test "tiktok gift dedup suppresses duplicate streak frames" {
+    let d = TikTokGiftDedup {}
+    assert d.should_emit("u1", "rose", 1, false)
+    assert !d.should_emit("u1", "rose", 1, false) // duplicate repeat
+    assert d.should_emit("u1", "rose", 3, false)
+    assert d.should_emit("u1", "rose", 5, true)  // final streak frame resets key
+    assert d.should_emit("u1", "rose", 1, false) // new streak allowed
+}
+
+test "youtube superchat is classified as paid event" {
+    let ev = make_youtube_superchat("yt1", "Carol", "Love the stream!", 10.0, "USD")
+    assert ev.is_paid_or_event()
+}
