@@ -1655,7 +1655,11 @@ func (e *Engine) execIncVarSubAction(sa config.BotSubActionDef, st *execState, s
 	if delta == 0 {
 		delta = 1
 	}
-	scopeLbl := traceScopeLabel(sa.Scope)
+	scopeLbl, scopeOK := resolveVarScope(sa.Scope)
+	if !scopeOK {
+		st.recordStep("inc_var", "Increment Variable", fmt.Sprintf("Skipped: unsupported variable scope %q", strings.TrimSpace(sa.Scope)), StepStatusWarning, time.Since(stepStart))
+		return
+	}
 	if key == "" {
 		st.recordStep("inc_var", "Increment Variable", "Skipped: variable key is empty", StepStatusWarning, time.Since(stepStart))
 		return
@@ -1667,6 +1671,39 @@ func (e *Engine) execIncVarSubAction(sa config.BotSubActionDef, st *execState, s
 	effKind := beforeKind
 
 	switch scopeLbl {
+	case "arg":
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		canon := key
+		if existing, ok := resolveActionVarKey(st.args, key); ok {
+			canon = existing
+		}
+		var curVal float64
+		if rawCur := strings.TrimSpace(st.args[canon]); rawCur != "" {
+			parsed, parseErr := strconv.ParseFloat(rawCur, 64)
+			if parseErr != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+				st.recordStep("inc_var", "Increment Variable", fmt.Sprintf("Skipped: arg.%s value %q is not a finite number", key, st.args[canon]), StepStatusWarning, time.Since(stepStart))
+				return
+			}
+			curVal = parsed
+		}
+		newVal := curVal + delta
+		if math.IsNaN(newVal) || math.IsInf(newVal, 0) {
+			st.recordStep("inc_var", "Increment Variable", fmt.Sprintf("Skipped: arg.%s += %g produces a non-finite value", key, delta), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		varKind := strings.TrimSpace(sa.VarKind)
+		afterVal = formatActionIncNumber(newVal, varKind, delta)
+		st.args[canon] = afterVal
+		switch {
+		case varKind != "":
+			effKind = varKind
+		case delta == float64(int64(delta)) && newVal == float64(int64(newVal)):
+			effKind = "int"
+		default:
+			effKind = "float"
+		}
 	case "action":
 		canon, ok := resolveActionVarKey(st.actionVars, key)
 		if !ok {
@@ -1707,7 +1744,7 @@ func (e *Engine) execIncVarSubAction(sa config.BotSubActionDef, st *execState, s
 				effKind = gv.Kind
 			}
 		}
-	default:
+	case "global":
 		if e.store == nil {
 			st.recordStep("inc_var", "Increment Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
 			return

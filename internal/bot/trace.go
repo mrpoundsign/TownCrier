@@ -136,17 +136,27 @@ func traceActionLabel(name, id string) string {
 	return "Untitled Action"
 }
 
-func traceScopeLabel(scope string) string {
+func resolveVarScope(scope string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", "global", "global_persistent", "persistent":
+		return "global", true
 	case "arg", "argument":
-		return "arg"
+		return "arg", true
 	case "action", "local", "per_action":
-		return "action"
+		return "action", true
 	case "user", "user_persistent":
-		return "user"
+		return "user", true
 	case "session", "global_ephemeral", "ephemeral":
-		return "session"
+		return "session", true
 	default:
+		return strings.ToLower(strings.TrimSpace(scope)), false
+	}
+}
+
+func traceScopeLabel(scope string) string {
+	lbl, ok := resolveVarScope(scope)
+	if !ok {
 		return "global"
 	}
+	return lbl
 }

@@ -6,7 +6,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 const (
@@ -15,8 +14,40 @@ const (
 	maxRoundDecimal = 12
 )
 
+func hasASCIIFoldPrefix(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func indexMathPrefix(s string) int {
+	off := 0
+	for off <= len(s)-len(mathPrefix) {
+		rel := strings.IndexByte(s[off:], '$')
+		if rel < 0 {
+			return -1
+		}
+		idx := off + rel
+		if hasASCIIFoldPrefix(s[idx:], mathPrefix) {
+			return idx
+		}
+		off = idx + 1
+	}
+	return -1
+}
+
 func containsMathExpr(s string) bool {
-	return len(s) >= len(mathPrefix)+1 && strings.Contains(strings.ToLower(s), mathPrefix)
+	return len(s) >= len(mathPrefix)+2 && indexMathPrefix(s) >= 0
 }
 
 // evalMathExpressions evaluates inline Streamer.bot-style $math(...)$ expressions.
@@ -26,13 +57,12 @@ func evalMathExpressions(in string) string {
 		return in
 	}
 
-	lower := strings.ToLower(in)
 	var b strings.Builder
 	b.Grow(len(in))
 
 	i := 0
 	for i < len(in) {
-		rel := strings.Index(lower[i:], mathPrefix)
+		rel := indexMathPrefix(in[i:])
 		if rel < 0 {
 			b.WriteString(in[i:])
 			break
@@ -112,8 +142,13 @@ func evalMathExpr(expr string) (float64, error) {
 }
 
 func (p *mathParser) skipSpace() {
-	for p.pos < len(p.src) && unicode.IsSpace(rune(p.src[p.pos])) {
-		p.pos++
+	for p.pos < len(p.src) {
+		switch p.src[p.pos] {
+		case ' ', '\t', '\n', '\r':
+			p.pos++
+		default:
+			return
+		}
 	}
 }
 

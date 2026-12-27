@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"math"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
+
+const maxMathAttemptsPerTemplate = 64
 
 // TemplateContext provides variable & argument lookup for single-pass %token% and ~global~ interpolation.
 type TemplateContext struct {
@@ -28,70 +31,183 @@ type TemplateContext struct {
 // and inline Streamer.bot-style $math(...)$ expressions in a single pass so substituted values
 // containing '%' or '~' cannot trigger recursive token expansion.
 func Interpolate(tmpl string, ctx TemplateContext) string {
+	return interpolatePass(tmpl, ctx, true)
+}
+
+func interpolatePass(tmpl string, ctx TemplateContext, allowMath bool) string {
 	if tmpl == "" {
 		return tmpl
 	}
 	hasPct := strings.Contains(tmpl, "%")
 	hasTilde := strings.Contains(tmpl, "~")
-	hasMath := containsMathExpr(tmpl)
+	hasMath := allowMath && containsMathExpr(tmpl)
+	lastMathClose := -1
+	if hasMath {
+		lastMathClose = strings.LastIndex(tmpl, ")$")
+		if lastMathClose < 0 {
+			hasMath = false
+		}
+	}
 	if !hasPct && !hasTilde && !hasMath {
 		return tmpl
 	}
 
-	out := tmpl
-	if hasPct || hasTilde {
-		var b strings.Builder
-		b.Grow(len(tmpl) + 16)
+	var b strings.Builder
+	b.Grow(len(tmpl) + 16)
 
-		i := 0
-		for i < len(tmpl) {
-			ch := tmpl[i]
-			if ch == '%' {
-				endRel := strings.IndexByte(tmpl[i+1:], '%')
-				if endRel < 0 {
-					b.WriteByte('%')
-					i++
-					continue
-				}
-				token := tmpl[i+1 : i+1+endRel]
-				if replacement, ok := evalToken(token, ctx); ok {
-					b.WriteString(replacement)
-					i = i + 1 + endRel + 1
-					continue
-				}
-				// Not a recognized token (e.g. "50% of %something"): keep '%' literal and continue scanning.
+	i := 0
+	mathAttempts := 0
+	for i < len(tmpl) {
+		ch := tmpl[i]
+		if hasMath && i < lastMathClose && mathAttempts < maxMathAttemptsPerTemplate && ch == '$' && hasASCIIFoldPrefix(tmpl[i:], mathPrefix) {
+			mathAttempts++
+			exprStart := i + len(mathPrefix)
+			endParen, ok := findClosingMathToken(tmpl, exprStart)
+			if !ok {
+				b.WriteString(tmpl[i:exprStart])
+				i = exprStart
+				continue
+			}
+			rawExpr := tmpl[exprStart:endParen]
+			expandedExpr, valid := expandMathTokens(rawExpr, ctx)
+			if !valid {
+				b.WriteString(tmpl[i : endParen+2])
+				i = endParen + 2
+				continue
+			}
+			val, err := evalMathExpr(expandedExpr)
+			if err != nil {
+				b.WriteString(tmpl[i : endParen+2])
+				i = endParen + 2
+				continue
+			}
+			b.WriteString(formatMathResult(val))
+			i = endParen + 2
+			continue
+		}
+		if hasPct && ch == '%' {
+			endRel := strings.IndexByte(tmpl[i+1:], '%')
+			if endRel < 0 {
 				b.WriteByte('%')
 				i++
 				continue
 			}
-			if ch == '~' {
-				endRel := strings.IndexByte(tmpl[i+1:], '~')
-				if endRel < 0 {
-					b.WriteByte('~')
-					i++
-					continue
-				}
-				token := tmpl[i+1 : i+1+endRel]
-				if replacement, ok := evalTildeGlobalToken(token, ctx); ok {
-					b.WriteString(replacement)
-					i = i + 1 + endRel + 1
-					continue
-				}
-				// Not a known global variable (e.g. decorative "~hello~"): keep '~' literal and continue scanning.
+			token := tmpl[i+1 : i+1+endRel]
+			if replacement, ok := evalToken(token, ctx); ok {
+				b.WriteString(replacement)
+				i = i + 1 + endRel + 1
+				continue
+			}
+			// Not a recognized token (e.g. "50% of %something"): keep '%' literal and continue scanning.
+			b.WriteByte('%')
+			i++
+			continue
+		}
+		if hasTilde && ch == '~' {
+			endRel := strings.IndexByte(tmpl[i+1:], '~')
+			if endRel < 0 {
 				b.WriteByte('~')
 				i++
 				continue
 			}
-			b.WriteByte(ch)
+			token := tmpl[i+1 : i+1+endRel]
+			if replacement, ok := evalTildeGlobalToken(token, ctx); ok {
+				b.WriteString(replacement)
+				i = i + 1 + endRel + 1
+				continue
+			}
+			// Not a known global variable (e.g. decorative "~hello~"): keep '~' literal and continue scanning.
+			b.WriteByte('~')
 			i++
+			continue
 		}
-		out = b.String()
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
+}
+
+// expandMathTokens resolves %token% and ~global~ placeholders inside $math(...)$ while
+// enforcing that every substituted value is a complete finite numeric literal, preventing
+// operator or precedence injection from untrusted chat/user variables.
+func expandMathTokens(rawExpr string, ctx TemplateContext) (string, bool) {
+	hasPct := strings.Contains(rawExpr, "%")
+	hasTilde := strings.Contains(rawExpr, "~")
+	if !hasPct && !hasTilde {
+		return rawExpr, true
 	}
 
-	if containsMathExpr(out) {
-		out = evalMathExpressions(out)
+	var b strings.Builder
+	b.Grow(len(rawExpr) + 16)
+
+	i := 0
+	for i < len(rawExpr) {
+		ch := rawExpr[i]
+		if hasPct && ch == '%' {
+			endRel := strings.IndexByte(rawExpr[i+1:], '%')
+			if endRel < 0 {
+				b.WriteByte('%')
+				i++
+				continue
+			}
+			token := rawExpr[i+1 : i+1+endRel]
+			if replacement, ok := evalToken(token, ctx); ok {
+				num, err := parseFiniteMathOperand(replacement)
+				if err != nil {
+					return "", false
+				}
+				writeSafeMathOperand(&b, num)
+				i = i + 1 + endRel + 1
+				continue
+			}
+			b.WriteByte('%')
+			i++
+			continue
+		}
+		if hasTilde && ch == '~' {
+			endRel := strings.IndexByte(rawExpr[i+1:], '~')
+			if endRel < 0 {
+				b.WriteByte('~')
+				i++
+				continue
+			}
+			token := rawExpr[i+1 : i+1+endRel]
+			if replacement, ok := evalTildeGlobalToken(token, ctx); ok {
+				num, err := parseFiniteMathOperand(replacement)
+				if err != nil {
+					return "", false
+				}
+				writeSafeMathOperand(&b, num)
+				i = i + 1 + endRel + 1
+				continue
+			}
+			b.WriteByte('~')
+			i++
+			continue
+		}
+		b.WriteByte(ch)
+		i++
 	}
-	return out
+	return b.String(), true
+}
+
+func parseFiniteMathOperand(raw string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, strconv.ErrSyntax
+	}
+	return v, nil
+}
+
+func writeSafeMathOperand(b *strings.Builder, v float64) {
+	formatted := formatMathResult(v)
+	if v < 0 {
+		b.WriteByte('(')
+		b.WriteString(formatted)
+		b.WriteByte(')')
+		return
+	}
+	b.WriteString(formatted)
 }
 
 func evalTildeGlobalToken(token string, ctx TemplateContext) (string, bool) {
