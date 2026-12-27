@@ -390,6 +390,12 @@ func (s *Session) handleStreamerBotBridgeEvent(ev streamerbot.BridgeEvent) {
 	s.botEngine.OnPluginTrigger(trigID, args)
 }
 
+// SyncStreamerBotCompat reconciles the inbound Streamer.bot WS listener and outbound bridge
+// against the current saved configuration and keyring secrets without mutating config.
+func (s *Session) SyncStreamerBotCompat() {
+	s.syncStreamerBotCompat(s.ConfigSnapshot())
+}
+
 func (s *Session) syncStreamerBotCompat(cfg *config.Config) {
 	if cfg == nil {
 		return

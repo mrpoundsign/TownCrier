@@ -600,7 +600,7 @@ func (s *WSServer) StartDedicated(host string, port int) error {
 	s.dedicatedStartMu.Lock()
 	defer s.dedicatedStartMu.Unlock()
 
-	cleanHost := strings.TrimSpace(host)
+	cleanHost := netguard.NormalizeHost(host)
 	if cleanHost == "" {
 		cleanHost = "127.0.0.1"
 	}

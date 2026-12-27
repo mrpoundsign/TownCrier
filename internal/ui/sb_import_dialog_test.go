@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -297,6 +298,164 @@ func TestBotTabStreamerBotDedicatedHostPulldown(t *testing.T) {
 	require.Equal(t, "127.0.0.2", sess.Config().Bot.StreamerBot.ServerHost)
 	require.Equal(t, "Custom...", view.sbServerHostSelect.Selected)
 	require.True(t, view.sbCustomHostRow.Visible())
+}
+
+type failingSecretStore struct {
+	*secrets.MemoryStore
+	setErr error
+}
+
+func (f failingSecretStore) Set(key, secret string) error {
+	if f.setErr != nil {
+		return f.setErr
+	}
+	return f.MemoryStore.Set(key, secret)
+}
+
+func TestServerNetControlsMaskingCustomPreserveAndSaveError(t *testing.T) {
+	// 1. maskLANIPsInText replaces longer prefix-overlapping IPs before shorter ones,
+	//    and masks custom non-loopback hosts without touching loopback or wildcard addresses.
+	ifaces := []ws.NetworkInterface{
+		{Name: "Ethernet", IP: "192.168.1.4"},
+		{Name: "Wi-Fi", IP: "192.168.1.42"},
+	}
+	masked := maskLANIPsInText(
+		"bind 192.168.1.42 and 192.168.1.4 and 10.20.30.40 (skip 127.0.0.1 and 0.0.0.0)",
+		"[10.20.30.40]",
+		ifaces,
+	)
+	require.NotContains(t, masked, "192.168.1.42")
+	require.NotContains(t, masked, "192.168.1.4")
+	require.NotContains(t, masked, "10.20.30.40")
+	require.Contains(t, masked, "Wi-Fi (LAN)")
+	require.Contains(t, masked, "Ethernet (LAN)")
+	require.Contains(t, masked, "LAN interface")
+	require.Contains(t, masked, "127.0.0.1")
+	require.Contains(t, masked, "0.0.0.0")
+
+	// Boundary-aware masking replaces exact IPv4:port and case-insensitive IPv6 literals
+	// without corrupting longer IPv4 addresses that share a prefix or diverging on UTF-8 case folding.
+	boundaryMasked := maskLANIPsInText(
+		"İ err 192.168.1.4:8080 vs 192.168.1.49 and [FE80::1]:8080",
+		"",
+		[]ws.NetworkInterface{
+			{Name: "Ethernet", IP: "192.168.1.4"},
+			{Name: "IPv6", IP: "fe80::1"},
+		},
+	)
+	require.Equal(t, "İ err Ethernet (LAN):8080 vs 192.168.1.49 and [IPv6 (LAN)]:8080", boundaryMasked)
+
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	tmpLn, err := net.Listen("tcp", "0.0.0.0:0")
+	require.NoError(t, err)
+	freePort := tmpLn.Addr().(*net.TCPAddr).Port
+	require.NoError(t, tmpLn.Close())
+
+	// 2. DedicatedError() raw LAN IP is masked while sbRevealLANIPs is false and revealed when toggled on.
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.StreamerBot.ServerHost = "192.168.1.42"
+	cfg.Bot.StreamerBot.ServerPort = freePort
+	cfg.Bot.StreamerBot.DedicatedListener = true
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("SB Server Controls Regression Test")
+	defer win.Close()
+
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) { lastStatus = msg })
+	view.sbIfaceEnumerator = func() []ws.NetworkInterface { return ifaces }
+	_ = view.Build()
+
+	require.Contains(t, view.sbServerStatusLbl.Text, "Dedicated Listener Error:")
+	require.NotContains(t, view.sbServerStatusLbl.Text, "192.168.1.42")
+	require.Contains(t, view.sbServerStatusLbl.Text, "Wi-Fi (LAN)")
+
+	view.toggleSBRevealLANIPs()
+	require.Contains(t, view.sbServerStatusLbl.Text, "192.168.1.42")
+	view.toggleSBRevealLANIPs()
+	require.NotContains(t, view.sbServerStatusLbl.Text, "192.168.1.42")
+
+	// 3. Toggling Show LAN IPs while "Custom..." is selected preserves "Custom..." and keeps custom row visible.
+	view.sbServerHostSelect.SetSelected("Custom...")
+	view.sbServerHostEntry.SetText("[::1]")
+	view.sbServerPortEntry.SetText("9999")
+	require.True(t, view.sbCustomHostRow.Visible())
+	view.toggleSBRevealLANIPs()
+	require.Equal(t, "Custom...", view.sbServerHostSelect.Selected)
+	require.True(t, view.sbCustomHostRow.Visible())
+	require.Equal(t, "[::1]", view.sbServerHostEntry.Text)
+	require.Equal(t, "9999", view.sbServerPortEntry.Text)
+
+	// 4. Generate preserves unsaved host/port/custom edits while reconciling the saved listener.
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.Bot.StreamerBot.ServerHost = "0.0.0.0"
+	}))
+	view.sbServerHostSelect.SetSelected("Custom...")
+	view.sbServerHostEntry.SetText("[::1]")
+	view.sbServerPortEntry.SetText("9999")
+	view.sbGeneratePasswordBtn.Tapped(nil)
+	require.Equal(t, "Custom...", view.sbServerHostSelect.Selected)
+	require.True(t, view.sbCustomHostRow.Visible())
+	require.Equal(t, "[::1]", view.sbServerHostEntry.Text)
+	require.Equal(t, "9999", view.sbServerPortEntry.Text)
+	require.True(t, sess.StreamerBotServer().IsDedicatedRunning())
+
+	// 5. Bracketed IPv6 custom host normalizes cleanly in sbDedicatedRawURL.
+	_ = sess.StreamerBotServer().StopDedicated()
+	view.refreshSBServerStatusLabel(config.BotAutomationConfig{
+		StreamerBot: config.BotStreamerBotConfig{
+			ServerHost:        "[::1]",
+			ServerPort:        freePort,
+			DedicatedListener: false,
+		},
+	})
+	require.Equal(t, fmt.Sprintf("ws://[::1]:%d/", freePort), view.sbDedicatedRawURL)
+
+	// 6. Failing keyring Set in saveSBServerSettings aborts config save and reports a warning.
+	failCfg := config.DefaultConfig()
+	failCfg.Bot.Enabled = true
+	failCfg.Bot.StreamerBot.ServerHost = "127.0.0.1"
+	failCfg.Bot.StreamerBot.ServerPort = 8080
+	failSess := app.NewSession(failCfg, failingSecretStore{
+		MemoryStore: secrets.NewMemoryStore(),
+		setErr:      errors.New("keyring locked"),
+	}, config.NewMemoryStore(failCfg))
+	t.Cleanup(func() { _ = failSess.Close() })
+	require.NoError(t, failSess.Start())
+
+	failView := NewBotTabView(win, failSess, func(msg string) { lastStatus = msg })
+	_ = failView.Build()
+	failView.sbServerPortEntry.SetText("8123")
+	failView.sbServerPasswordEntry.SetText("secret-pw")
+	lastStatus = ""
+	failView.saveSBServerSettings()
+	require.Contains(t, lastStatus, "Warning: Failed to save Auth Password to OS Keyring")
+	require.Equal(t, 8080, failSess.Config().Bot.StreamerBot.ServerPort)
+
+	// 7. Failing config store Save in saveSBServerSettings reports a warning instead of false success.
+	saveFailCfg := config.DefaultConfig()
+	saveFailCfg.Bot.Enabled = true
+	saveFailCfg.Bot.StreamerBot.ServerHost = "127.0.0.1"
+	saveFailCfg.Bot.StreamerBot.ServerPort = 8080
+	saveFailSess := app.NewSession(saveFailCfg, secrets.NewMemoryStore(), failingSaveStore{
+		Store:   config.NewMemoryStore(saveFailCfg),
+		saveErr: errors.New("disk full"),
+	})
+	t.Cleanup(func() { _ = saveFailSess.Close() })
+	require.NoError(t, saveFailSess.Start())
+
+	saveFailView := NewBotTabView(win, saveFailSess, func(msg string) { lastStatus = msg })
+	_ = saveFailView.Build()
+	saveFailView.sbServerPortEntry.SetText("8124")
+	lastStatus = ""
+	saveFailView.saveSBServerSettings()
+	require.Contains(t, lastStatus, "Warning: Failed to save Streamer.bot WebSocket Server settings")
 }
 
 func TestBotTabStreamerBotAuthPasswordGenerateCopyAndRotate(t *testing.T) {

@@ -185,7 +185,6 @@ type BotTabView struct {
 	sbListenCtrl          *ListenHostControl
 	sbServerHostEntry     *ScrollPassEntry
 	sbServerHostSelect    *widget.Select
-	sbServerHostMap       map[string]string
 	sbCustomHostRow       fyne.CanvasObject
 	sbRevealLANIPs        bool
 	sbRevealNetBtn        *widget.Button
