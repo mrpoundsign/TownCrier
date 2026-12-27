@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 
 	"golang.org/x/net/websocket"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
@@ -107,6 +109,7 @@ type wsHub struct {
 	closed  bool
 	nextGen uint64
 	conns   map[string]*wsConnHandle
+	dialer  func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	eventCh chan *pluginv1.WSEvent
 	stopCh  chan struct{}
@@ -117,6 +120,7 @@ type wsHub struct {
 func newWSHub() *wsHub {
 	return &wsHub{
 		conns:   make(map[string]*wsConnHandle),
+		dialer:  netguard.NewSafeDialContext(netguard.SafeClientOptions{DialTimeout: wsDialTimeout}),
 		eventCh: make(chan *pluginv1.WSEvent, wsEventQueueSize),
 		stopCh:  make(chan struct{}),
 	}
@@ -258,7 +262,7 @@ func (h *wsHub) Connect(allowedHosts []string, enforceAllowlist bool, req *plugi
 	if err != nil {
 		return &pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
-			Message: fmt.Sprintf("invalid websocket URL %q: %v", rawURL, err),
+			Message: "invalid websocket URL",
 		}
 	}
 	scheme := strings.ToLower(parsed.Scheme)
@@ -271,13 +275,13 @@ func (h *wsHub) Connect(allowedHosts []string, enforceAllowlist bool, req *plugi
 	if parsed.Hostname() == "" || parsed.User != nil {
 		return &pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
-			Message: fmt.Sprintf("invalid websocket host in %q", rawURL),
+			Message: "invalid websocket host or embedded credentials",
 		}
 	}
 	if enforceAllowlist && !IsWSAllowed(rawURL, allowedHosts) {
 		return &pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
-			Message: fmt.Sprintf("WebSocket connection to %q blocked by plugin allowed_hosts sandbox", rawURL),
+			Message: fmt.Sprintf("WebSocket connection to %s blocked by plugin allowed_hosts sandbox", sanitizeURLForError(rawURL)),
 			Detail:  "Declare matching hosts in manifest.permissions.allowed_hosts",
 		}
 	}
@@ -286,7 +290,7 @@ func (h *wsHub) Connect(allowedHosts []string, enforceAllowlist bool, req *plugi
 	if err != nil {
 		return &pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
-			Message: fmt.Sprintf("invalid websocket configuration: %v", err),
+			Message: "invalid websocket configuration",
 		}
 	}
 
@@ -329,7 +333,7 @@ func (h *wsHub) Connect(allowedHosts []string, enforceAllowlist bool, req *plugi
 		prev.closeConn()
 	}
 
-	go h.runConn(connCtx, handle, wsCfg, scheme == "wss", dialAddr)
+	go h.runConn(connCtx, handle, wsCfg, scheme == "wss", dialAddr, parsed.Hostname())
 	return nil
 }
 
@@ -376,12 +380,16 @@ func buildWSConfig(rawURL string, parsed *url.URL, headers map[string]string, su
 	return wsCfg, dialAddr, nil
 }
 
-func (h *wsHub) runConn(connCtx context.Context, handle *wsConnHandle, wsCfg *websocket.Config, useTLS bool, dialAddr string) {
+func (h *wsHub) runConn(connCtx context.Context, handle *wsConnHandle, wsCfg *websocket.Config, useTLS bool, dialAddr, serverName string) {
 	defer h.sockWG.Done()
 	defer handle.cancel()
 
+	dialFn := h.dialer
+	if dialFn == nil {
+		dialFn = netguard.NewSafeDialContext(netguard.SafeClientOptions{DialTimeout: wsDialTimeout})
+	}
 	dialCtx, dialCancel := context.WithTimeout(connCtx, wsDialTimeout)
-	rawConn, err := dialWSTransport(dialCtx, useTLS, dialAddr)
+	rawConn, err := dialWSTransport(dialCtx, dialFn, useTLS, dialAddr, serverName)
 	if err != nil {
 		dialCancel()
 		h.removeIfCurrent(handle.id, handle.gen)
@@ -389,7 +397,7 @@ func (h *wsHub) runConn(connCtx context.Context, handle *wsConnHandle, wsCfg *we
 			h.enqueueEvent(&pluginv1.WSEvent{
 				ConnId: handle.id,
 				Kind:   pluginv1.WSEventKind_WS_EVENT_KIND_ERROR,
-				Error:  err.Error(),
+				Error:  sanitizeWSError(err),
 			})
 			h.enqueueEvent(&pluginv1.WSEvent{
 				ConnId: handle.id,
@@ -413,7 +421,7 @@ func (h *wsHub) runConn(connCtx context.Context, handle *wsConnHandle, wsCfg *we
 			h.enqueueEvent(&pluginv1.WSEvent{
 				ConnId: handle.id,
 				Kind:   pluginv1.WSEventKind_WS_EVENT_KIND_ERROR,
-				Error:  err.Error(),
+				Error:  sanitizeWSError(err),
 			})
 			h.enqueueEvent(&pluginv1.WSEvent{
 				ConnId: handle.id,
@@ -479,6 +487,19 @@ func (h *wsHub) runConn(connCtx context.Context, handle *wsConnHandle, wsCfg *we
 	}
 }
 
+func sanitizeWSError(err error) string {
+	switch {
+	case errors.Is(err, netguard.ErrBlockedOutboundIP):
+		return "WebSocket connection blocked by SSRF network guard: blocked IP address"
+	case errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err):
+		return "WebSocket connection timed out"
+	case errors.Is(err, context.Canceled):
+		return "WebSocket connection canceled"
+	default:
+		return "WebSocket connection failed"
+	}
+}
+
 func (h *wsHub) stopChOpen() bool {
 	select {
 	case <-h.stopCh:
@@ -488,13 +509,23 @@ func (h *wsHub) stopChOpen() bool {
 	}
 }
 
-func dialWSTransport(ctx context.Context, useTLS bool, dialAddr string) (net.Conn, error) {
-	nd := &net.Dialer{Timeout: wsDialTimeout}
-	if useTLS {
-		td := &tls.Dialer{NetDialer: nd}
-		return td.DialContext(ctx, "tcp", dialAddr)
+func dialWSTransport(ctx context.Context, dialFn func(context.Context, string, string) (net.Conn, error), useTLS bool, dialAddr, serverName string) (net.Conn, error) {
+	rawConn, err := dialFn(ctx, "tcp", dialAddr)
+	if err != nil {
+		return nil, err
 	}
-	return nd.DialContext(ctx, "tcp", dialAddr)
+	if !useTLS {
+		return rawConn, nil
+	}
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
 }
 
 // Send transmits a text or binary frame on an open WebSocket connection.

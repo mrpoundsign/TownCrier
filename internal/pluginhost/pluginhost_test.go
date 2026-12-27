@@ -27,7 +27,17 @@ import (
 
 func TestCheckVersionAndCapabilities(t *testing.T) {
 	t.Parallel()
-	require.Nil(t, CheckVersion(1, 0))
+	require.True(t, CheckVersion(1, 0) == nil)
+	require.True(t, IsHostAllowed("https://bücher.example/img.png", []string{"xn--bcher-kva.example"}))
+	require.True(t, IsHostAllowed("https://xn--bcher-kva.example/img.png", []string{"bücher.example"}))
+	require.True(t, IsHostAllowed("https://sub.bücher.example/img.png", []string{"*.xn--bcher-kva.example"}))
+	require.True(t, IsHostAllowed("https://[2606:4700:4700::1111]/img.png", []string{"2606:4700:4700::1111"}))
+	require.True(t, IsHostAllowed("https://[2606:4700:4700::1111]:8443/img.png", []string{"[2606:4700:4700::1111]:*"}))
+	require.True(t, IsHostAllowed("https://[2606:4700:4700::1111]:8443/img.png", []string{"[2606:4700:4700::1111]:8443"}))
+	require.False(t, IsHostAllowed("https://[2606:4700:4700::1111]:9999/img.png", []string{"[2606:4700:4700::1111]:8443"}))
+	require.True(t, IsHostAllowed("https://sub.example.com:8080/img.png", []string{"*.example.com:8080"}))
+	require.False(t, IsHostAllowed("https://sub.example.com:9090/img.png", []string{"*.example.com:8080"}))
+	require.True(t, IsHostAllowed("https://sub.bücher.example:8443/img.png", []string{"*.xn--bcher-kva.example:*"}))
 
 	errZero := CheckVersion(0, 0)
 	require.NotNil(t, errZero)
@@ -181,6 +191,74 @@ func TestIsHostAllowedAndExecuteHTTP(t *testing.T) {
 	require.Equal(t, int32(200), okRedirResp.GetStatus())
 	require.Equal(t, []byte("secret"), okRedirResp.GetBody())
 	require.Equal(t, int32(1), disallowedHits.Load())
+
+	// Default SSRF-guarded client (client == nil) blocks loopback directly even when allowlisted.
+	disallowedHits.Store(0)
+	ssrfResp, ssrfErr := ExecuteHTTP(context.Background(), nil, []string{disallowedURL.Host}, true, &pluginv1.HTTPRequest{
+		Method: "GET",
+		Url:    disallowedSrv.URL + "/internal",
+	})
+	require.NotNil(t, ssrfErr)
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, ssrfErr.GetCode())
+	require.Equal(t, int32(http.StatusForbidden), ssrfResp.GetStatus())
+	require.Zero(t, disallowedHits.Load())
+
+	// Embedded credentials and non-HTTP schemes are rejected even when enforceAllowlist == false
+	// without leaking credentials or query tokens in returned error messages.
+	for _, badURL := range []string{"file:///etc/passwd", "https://secretuser:secretpass@example.com/?token=supersecret"} {
+		badResp, badErr := ExecuteHTTP(context.Background(), nil, nil, false, &pluginv1.HTTPRequest{
+			Method: "GET",
+			Url:    badURL,
+		})
+		require.NotNil(t, badErr)
+		require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, badErr.GetCode())
+		require.Equal(t, int32(http.StatusForbidden), badResp.GetStatus())
+		require.NotContains(t, badErr.GetMessage(), "secretuser")
+		require.NotContains(t, badErr.GetMessage(), "secretpass")
+		require.NotContains(t, badErr.GetMessage(), "supersecret")
+		require.NotContains(t, badResp.GetError(), "supersecret")
+	}
+
+	// Blocked redirect must not leak query tokens from the Location header.
+	leakRedirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://user:pw@example.com/next?token=leakme", http.StatusFound)
+	}))
+	defer leakRedirSrv.Close()
+	leakResp, leakErr := ExecuteHTTP(context.Background(), leakRedirSrv.Client(), nil, false, &pluginv1.HTTPRequest{
+		Method: "GET",
+		Url:    leakRedirSrv.URL + "/start",
+	})
+	require.NotNil(t, leakErr)
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, leakErr.GetCode())
+	require.NotContains(t, leakErr.GetMessage(), "leakme")
+	require.NotContains(t, leakErr.GetMessage(), "pw")
+	require.NotContains(t, leakResp.GetError(), "leakme")
+
+	// Malformed redirect Location and generic transport errors must not leak query tokens.
+	malformedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://[::1]:badport/x?token=malformedsecret")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer malformedSrv.Close()
+	malResp, malErr := ExecuteHTTP(context.Background(), malformedSrv.Client(), nil, false, &pluginv1.HTTPRequest{
+		Method: "GET",
+		Url:    malformedSrv.URL + "/start?token=reqsecret",
+	})
+	require.Nil(t, malErr)
+	require.NotEmpty(t, malResp.GetError())
+	require.NotContains(t, malResp.GetError(), "malformedsecret")
+	require.NotContains(t, malResp.GetError(), "reqsecret")
+
+	// Verify per-manager safe transports are distinct concrete *http.Transports with full maxHTTPTimeout
+	// header wait and no pre-installed CheckRedirect wrapper.
+	cli1 := newSafePluginHTTPClient()
+	cli2 := newSafePluginHTTPClient()
+	tr1, ok1 := cli1.Transport.(*http.Transport)
+	tr2, ok2 := cli2.Transport.(*http.Transport)
+	require.True(t, ok1 && ok2)
+	require.NotSame(t, tr1, tr2)
+	require.Equal(t, maxHTTPTimeout, tr1.ResponseHeaderTimeout)
+	require.Nil(t, cli1.CheckRedirect)
 }
 
 func TestSettingsKeyringRouting(t *testing.T) {
@@ -1990,6 +2068,7 @@ func TestAsyncHTTPConcurrencyCapAndCancellationOnStop(t *testing.T) {
 		KVDBPath: ":memory:",
 		Secrets:  secrets.NewMemoryStore(),
 	})
+	mgr.httpClient = srv.Client()
 	defer func() { _ = mgr.Close() }()
 
 	be := &stubAsyncHTTPBackend{}
@@ -2068,6 +2147,7 @@ func TestAsyncHTTPDispatchDrainsBeforeBackendClose(t *testing.T) {
 		KVDBPath: ":memory:",
 		Secrets:  secrets.NewMemoryStore(),
 	})
+	mgr.httpClient = srv.Client()
 	defer func() { _ = mgr.Close() }()
 
 	be := &stubAsyncHTTPBackend{

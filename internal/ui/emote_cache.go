@@ -24,6 +24,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 )
 
@@ -62,10 +63,11 @@ type emoteFetchWaiter struct {
 
 // EmoteCache caches downloaded platform emote images (static and animated) in memory and on disk.
 type EmoteCache struct {
-	mu           sync.Mutex
-	cacheDir     string
-	httpClient   *http.Client
-	mem            map[string]*EmoteAsset
+	mu              sync.Mutex
+	cacheDir        string
+	httpClient      *http.Client
+	isDefaultClient bool
+	mem             map[string]*EmoteAsset
 	lastUsed       map[string]uint64
 	accessSeq      uint64
 	staticCount    int
@@ -80,16 +82,24 @@ type EmoteCache struct {
 
 // NewEmoteCache creates a new EmoteCache backed by cacheDir and httpClient.
 func NewEmoteCache(cacheDir string, client *http.Client) *EmoteCache {
+	isDefault := client == nil
 	if client == nil {
-		client = &http.Client{Timeout: 6 * time.Second}
+		client = netguard.NewSafeHTTPClient(netguard.SafeClientOptions{
+			Timeout:               6 * time.Second,
+			DialTimeout:           4 * time.Second,
+			TLSHandshakeTimeout:   4 * time.Second,
+			ResponseHeaderTimeout: 5 * time.Second,
+			MaxRedirects:          5,
+		})
 	}
 	if cacheDir != "" {
 		_ = os.MkdirAll(cacheDir, 0o755)
 	}
 	return &EmoteCache{
-		cacheDir:     cacheDir,
-		httpClient:   client,
-		mem:            make(map[string]*EmoteAsset),
+		cacheDir:        cacheDir,
+		httpClient:      client,
+		isDefaultClient: isDefault,
+		mem:             make(map[string]*EmoteAsset),
 		lastUsed:       make(map[string]uint64),
 		maxStaticItems: emoteMaxStaticItems,
 		maxAnimBytes:   emoteMaxAnimBytes,
@@ -130,12 +140,17 @@ func (c *EmoteCache) VisibleAnimatedCount() int {
 	return c.animator.VisibleCount()
 }
 
-// Close stops the emote animation scheduler for this cache.
+// Close stops the emote animation scheduler and releases idle HTTP connections owned by this cache.
 func (c *EmoteCache) Close() {
-	if c == nil || c.animator == nil {
+	if c == nil {
 		return
 	}
-	c.animator.Close()
+	if c.animator != nil {
+		c.animator.Close()
+	}
+	if c.isDefaultClient && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func (c *EmoteCache) storeMemLocked(stem string, asset *EmoteAsset) {
@@ -391,7 +406,11 @@ func (c *EmoteCache) fetchAsync(rawURL, stem string) {
 }
 
 func (c *EmoteCache) downloadEmoteBytes(rawURL string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	validatedURL, err := netguard.ValidateOutboundURL(rawURL, false)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodGet, validatedURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
