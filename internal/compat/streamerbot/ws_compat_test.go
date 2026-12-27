@@ -1433,3 +1433,24 @@ func TestWSServerDedicatedConcurrentSamePortAndStaleGen(t *testing.T) {
 	require.Equal(t, "Hello", recvJSONMap(t, survivingConn)["request"])
 	_ = survivingConn.Close()
 }
+
+func TestWSServerStartDedicatedNormalizesBracketedIPv6(t *testing.T) {
+	ln, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	require.NoError(t, ln.Close())
+
+	srv := NewWSServer(&mockWSBackend{})
+	defer func() { _ = srv.Close() }()
+
+	require.NoError(t, srv.StartDedicated("[::1]", 0))
+	require.True(t, srv.IsDedicatedRunning())
+	require.Equal(t, "::1", srv.DedicatedHost())
+	firstPort := srv.DedicatedPort()
+	require.Positive(t, firstPort)
+
+	// Unbracketed "::1" matches the normalized dedicated host and reuses the listener.
+	require.NoError(t, srv.StartDedicated("::1", 0))
+	require.Equal(t, firstPort, srv.DedicatedPort())
+}

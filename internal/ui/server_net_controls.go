@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -68,7 +70,6 @@ type ListenHostControlConfig struct {
 	OnToggleReveal      func()
 	ListInterfaces      func(refresh bool) []ws.NetworkInterface
 	OnRefreshInterfaces func()
-	OnHostSelected      func(host string)
 	OnStatus            func(msg string)
 }
 
@@ -118,7 +119,7 @@ func NewListenHostControl(cfg ListenHostControlConfig) *ListenHostControl {
 		}
 		ctrl.revealLANIPs = !ctrl.revealLANIPs
 		ctrl.SyncRevealButton()
-		ctrl.RefreshOptions(ctrl.SelectedHost(ctrl.cfg.Placeholder))
+		ctrl.RefreshOptionsPreservingSelection(ctrl.cfg.Placeholder)
 	})
 	ctrl.RevealBtn.Importance = widget.LowImportance
 
@@ -127,7 +128,7 @@ func NewListenHostControl(cfg ListenHostControlConfig) *ListenHostControl {
 		if ctrl.cfg.OnRefreshInterfaces != nil {
 			ctrl.cfg.OnRefreshInterfaces()
 		} else {
-			ctrl.RefreshOptions(ctrl.SelectedHost(ctrl.cfg.Placeholder))
+			ctrl.RefreshOptionsPreservingSelection(ctrl.cfg.Placeholder)
 		}
 		if ctrl.cfg.OnStatus != nil {
 			ctrl.cfg.OnStatus("Refreshed network interfaces.")
@@ -147,9 +148,6 @@ func NewListenHostControl(cfg ListenHostControlConfig) *ListenHostControl {
 				ctrl.CustomRow.Show()
 			}
 			ctrl.SyncRevealButton()
-			if ctrl.cfg.OnHostSelected != nil {
-				ctrl.cfg.OnHostSelected("__custom__")
-			}
 			return
 		}
 		if ctrl.CustomRow != nil {
@@ -159,9 +157,6 @@ func NewListenHostControl(cfg ListenHostControlConfig) *ListenHostControl {
 			ctrl.HostEntry.SetText(target)
 		}
 		ctrl.SyncRevealButton()
-		if ctrl.cfg.OnHostSelected != nil {
-			ctrl.cfg.OnHostSelected(target)
-		}
 	})
 
 	innerRow := container.NewBorder(
@@ -221,6 +216,23 @@ func (c *ListenHostControl) SyncRevealButton() {
 	}
 }
 
+func (c *ListenHostControl) applyOptions(options []string, optMap map[string]string, selectedLabel string) {
+	c.OptionMap = optMap
+	prevSuppress := c.suppressChange
+	c.suppressChange = true
+	c.Select.Options = options
+	c.Select.SetSelected(selectedLabel)
+	c.suppressChange = prevSuppress
+	c.Select.Refresh()
+	if c.CustomRow != nil {
+		if selectedLabel == "Custom..." {
+			c.CustomRow.Show()
+		} else {
+			c.CustomRow.Hide()
+		}
+	}
+}
+
 // RefreshOptions rebuilds dropdown options for curHost and toggles CustomRow visibility.
 func (c *ListenHostControl) RefreshOptions(curHost string) {
 	if c.Select == nil {
@@ -231,22 +243,153 @@ func (c *ListenHostControl) RefreshOptions(curHost string) {
 		normHost = ws.NormalizeHost(c.cfg.Placeholder)
 	}
 	options, optMap, selectedLabel := buildListenHostOptions(normHost, c.listInterfaces(false), c.isRevealed())
-	c.OptionMap = optMap
+	c.applyOptions(options, optMap, selectedLabel)
+}
 
-	prevSuppress := c.suppressChange
-	c.suppressChange = true
-	c.Select.Options = options
-	c.Select.SetSelected(selectedLabel)
-	c.suppressChange = prevSuppress
-	c.Select.Refresh()
+// IsCustomSelected reports whether the dropdown currently has "Custom..." selected.
+func (c *ListenHostControl) IsCustomSelected() bool {
+	if c.Select == nil {
+		return false
+	}
+	return c.OptionMap[c.Select.Selected] == "__custom__"
+}
 
-	if c.CustomRow != nil {
-		if selectedLabel == "Custom..." {
-			c.CustomRow.Show()
-		} else {
-			c.CustomRow.Hide()
+// RefreshOptionsPreservingSelection rebuilds dropdown options while keeping "Custom..." selected
+// if the user is currently editing a custom bind host.
+func (c *ListenHostControl) RefreshOptionsPreservingSelection(fallback string) {
+	if c.Select == nil {
+		return
+	}
+	if !c.IsCustomSelected() {
+		c.RefreshOptions(c.SelectedHost(fallback))
+		return
+	}
+	options, optMap, _ := buildListenHostOptions(ws.NormalizeHost(fallback), c.listInterfaces(false), c.isRevealed())
+	c.applyOptions(options, optMap, "Custom...")
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func asciiLowerString(s string) string {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			buf := []byte(s)
+			for j := i; j < len(buf); j++ {
+				buf[j] = asciiLower(buf[j])
+			}
+			return string(buf)
 		}
 	}
+	return s
+}
+
+func isIPChar(b byte, ipv6 bool) bool {
+	return (b >= '0' && b <= '9') ||
+		(b >= 'a' && b <= 'f') ||
+		(b >= 'A' && b <= 'F') ||
+		b == '.' ||
+		(ipv6 && b == ':')
+}
+
+func replaceIPToken(text, rawLower, mask string) string {
+	n := len(rawLower)
+	if n == 0 || len(text) < n {
+		return text
+	}
+	isIPv6 := strings.ContainsRune(rawLower, ':')
+	var b strings.Builder
+	pos := 0
+	for i := 0; i <= len(text)-n; {
+		if asciiLower(text[i]) != rawLower[0] {
+			i++
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			if asciiLower(text[i+j]) != rawLower[j] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			i++
+			continue
+		}
+		end := i + n
+		leftOK := i == 0 || !isIPChar(text[i-1], isIPv6)
+		rightOK := end == len(text) || !isIPChar(text[end], isIPv6)
+		if leftOK && rightOK {
+			if pos == 0 {
+				b.Grow(len(text))
+			}
+			b.WriteString(text[pos:i])
+			b.WriteString(mask)
+			pos = end
+			i = end
+			continue
+		}
+		i++
+	}
+	if pos == 0 {
+		return text
+	}
+	b.WriteString(text[pos:])
+	return b.String()
+}
+
+// maskLANIPsInText redacts non-loopback, non-wildcard LAN IP literals in error/status text.
+func maskLANIPsInText(text, customHost string, ifaces []ws.NetworkInterface) string {
+	if text == "" {
+		return text
+	}
+	type replacement struct {
+		rawLower string
+		mask     string
+	}
+	seen := make(map[string]struct{}, len(ifaces)+1)
+	pairs := make([]replacement, 0, len(ifaces)+1)
+
+	for _, iface := range ifaces {
+		ip := ws.NormalizeHost(iface.IP)
+		if ip == "" || ws.IsLoopbackHost(ip) || ws.IsWildcardHost(ip) {
+			continue
+		}
+		key := asciiLowerString(ip)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		mask := ws.FormatOptionLabel(ws.OverlayHostOption{Host: ip, Label: iface.Name}, false)
+		if strings.TrimSpace(mask) == "" {
+			mask = "LAN interface"
+		}
+		pairs = append(pairs, replacement{rawLower: key, mask: mask})
+	}
+
+	if ch := ws.NormalizeHost(customHost); ch != "" && !ws.IsLoopbackHost(ch) && !ws.IsWildcardHost(ch) {
+		key := asciiLowerString(ch)
+		if _, exists := seen[key]; !exists {
+			pairs = append(pairs, replacement{rawLower: key, mask: "LAN interface"})
+		}
+	}
+
+	if len(pairs) == 0 {
+		return text
+	}
+	slices.SortFunc(pairs, func(a, b replacement) int {
+		return cmp.Compare(len(b.rawLower), len(a.rawLower))
+	})
+
+	out := text
+	for _, p := range pairs {
+		out = replaceIPToken(out, p.rawLower, p.mask)
+	}
+	return out
 }
 
 // SelectedHost returns the currently selected host or custom bind host, falling back to fallback.
@@ -364,7 +507,7 @@ func NewAuthSecretControl(cfg AuthSecretControlConfig) *AuthSecretControl {
 	ctrl.CopyBtn = widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
 		tok := ""
 		if cfg.GetText != nil {
-			tok = strings.TrimSpace(cfg.GetText())
+			tok = cfg.GetText()
 		}
 		if tok == "" && cfg.CurrentSecret != nil {
 			tok = cfg.CurrentSecret()

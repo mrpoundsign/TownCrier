@@ -338,7 +338,6 @@ type SettingsView struct {
 	wsRevealOverlayBtn                   *widget.Button
 	wsListenCtrl                         *ListenHostControl
 	wsListenSelect                       *widget.Select
-	wsListenMap                          map[string]string
 	wsCustomHostRow                      fyne.CanvasObject
 	wsRevealNetBtn                       *widget.Button
 	wsApplyNetBtn                        *widget.Button

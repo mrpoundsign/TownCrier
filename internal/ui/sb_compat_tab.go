@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -65,7 +64,7 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 		OnToggleReveal: v.toggleSBRevealLANIPs,
 		ListInterfaces: v.listSBLANInterfaces,
 		OnRefreshInterfaces: func() {
-			v.refreshSBListenSelectOptions()
+			v.refreshSBListenSelectOptionsPreservingSelection()
 			v.refreshSBServerStatusLabel(v.readConfig().Bot)
 		},
 		OnStatus: v.reportStatus,
@@ -103,8 +102,8 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 		RotateConfirmTitle:   "Rotate Auth Password?",
 		RotateConfirmMessage: "Generate a new Auth Password?\n\nExisting Streamer.bot WebSocket clients using the old password will be disconnected immediately and must update their password.",
 		OnSaved: func(_ string) {
-			if v.readConfig().Bot.StreamerBot.DedicatedListener {
-				_ = v.updateBotConfig(func(*config.BotAutomationConfig) {})
+			if v.session != nil && v.readConfig().Bot.StreamerBot.DedicatedListener {
+				v.session.SyncStreamerBotCompat()
 			}
 			v.refreshSBServerStatusLabel(v.readConfig().Bot)
 		},
@@ -553,7 +552,7 @@ func (v *BotTabView) syncSBRevealButton() {
 func (v *BotTabView) toggleSBRevealLANIPs() {
 	v.sbRevealLANIPs = !v.sbRevealLANIPs
 	v.syncSBRevealButton()
-	v.refreshSBListenSelectOptions()
+	v.refreshSBListenSelectOptionsPreservingSelection()
 	v.refreshSBServerStatusLabel(v.readConfig().Bot)
 }
 
@@ -568,7 +567,16 @@ func (v *BotTabView) refreshSBListenSelectOptions() {
 	prevInit := v.initializing
 	v.initializing = true
 	v.sbListenCtrl.RefreshOptions(curHost)
-	v.sbServerHostMap = v.sbListenCtrl.OptionMap
+	v.initializing = prevInit
+}
+
+func (v *BotTabView) refreshSBListenSelectOptionsPreservingSelection() {
+	if v.sbListenCtrl == nil {
+		return
+	}
+	prevInit := v.initializing
+	v.initializing = true
+	v.sbListenCtrl.RefreshOptionsPreservingSelection(config.DefaultStreamerBotHost)
 	v.initializing = prevInit
 }
 
@@ -578,26 +586,32 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 	host := config.DefaultWebSocketHost
 	port := config.DefaultWebSocketPort
 	if cfg != nil {
-		if strings.TrimSpace(cfg.WebSocket.Host) != "" {
-			host = strings.TrimSpace(cfg.WebSocket.Host)
+		if h := ws.NormalizeHost(cfg.WebSocket.Host); h != "" {
+			host = h
 		}
 		if cfg.WebSocket.Port > 0 {
 			port = cfg.WebSocket.Port
 		}
 	}
+	loopbackBound := ws.IsLoopbackHost(host)
 	if v.session != nil && v.session.WSServer() != nil && v.session.WSServer().IsRunning() {
-		if p := v.session.WSServer().Port(); p > 0 {
+		srv := v.session.WSServer()
+		if bh := ws.NormalizeHost(srv.BindHost()); bh != "" {
+			host = bh
+		}
+		if p := srv.Port(); p > 0 {
 			port = p
 		}
+		loopbackBound = srv.IsLoopbackBound()
 	}
-	sharedOpt := ws.ResolveOverlayHost(host, "", ws.IsLoopbackHost(host), ifaces)
-	v.sbSharedRawURL = fmt.Sprintf("ws://%s/sb-ws", net.JoinHostPort(sharedOpt.Host, strconv.Itoa(port)))
+	sharedOpt := ws.ResolveOverlayHost(host, "", loopbackBound, ifaces)
+	v.sbSharedRawURL = fmt.Sprintf("ws://%s/sb-ws", ws.JoinHostPort(sharedOpt.Host, port))
 	displaySharedURL := ws.FormatMaskedURL(v.sbSharedRawURL, sharedOpt.Label, v.sbRevealLANIPs)
 	if v.sbServerURLEntry != nil {
 		v.sbServerURLEntry.SetText(displaySharedURL)
 	}
 
-	dedHost := strings.TrimSpace(b.StreamerBot.ServerHost)
+	dedHost := ws.NormalizeHost(b.StreamerBot.ServerHost)
 	if dedHost == "" {
 		dedHost = config.DefaultStreamerBotHost
 	}
@@ -607,7 +621,7 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 	}
 	if v.session != nil && v.session.StreamerBotServer() != nil && v.session.StreamerBotServer().IsDedicatedRunning() {
 		srv := v.session.StreamerBotServer()
-		if h := strings.TrimSpace(srv.DedicatedHost()); h != "" {
+		if h := ws.NormalizeHost(srv.DedicatedHost()); h != "" {
 			dedHost = h
 		}
 		if p := srv.DedicatedPort(); p > 0 {
@@ -615,7 +629,7 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 		}
 	}
 	dedOpt := ws.ResolveOverlayHost(dedHost, "", ws.IsLoopbackHost(dedHost), ifaces)
-	v.sbDedicatedRawURL = fmt.Sprintf("ws://%s/", net.JoinHostPort(dedOpt.Host, strconv.Itoa(dedPort)))
+	v.sbDedicatedRawURL = fmt.Sprintf("ws://%s/", ws.JoinHostPort(dedOpt.Host, dedPort))
 	displayDedURL := ws.FormatMaskedURL(v.sbDedicatedRawURL, dedOpt.Label, v.sbRevealLANIPs)
 	if v.sbDedicatedURLEntry != nil {
 		v.sbDedicatedURLEntry.SetText(displayDedURL)
@@ -643,13 +657,17 @@ func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
 		dedErr = srv.DedicatedError()
 	}
 	if dedOn && dedErr != "" {
+		displayDedErr := dedErr
+		if !v.sbRevealLANIPs {
+			displayDedErr = maskLANIPsInText(displayDedErr, dedHost, ifaces)
+		}
 		if sharedOn {
-			v.sbServerStatusLbl.SetText(fmt.Sprintf("Shared /sb-ws Active (%d client(s)) • Dedicated Error: %s", clients, dedErr))
+			v.sbServerStatusLbl.SetText(fmt.Sprintf("Shared /sb-ws Active (%d client(s)) • Dedicated Error: %s", clients, displayDedErr))
 			if v.sbServerStatusDot != nil {
 				v.sbServerStatusDot.SetResource(resStatusDotAmber)
 			}
 		} else {
-			v.sbServerStatusLbl.SetText("Dedicated Listener Error: " + dedErr)
+			v.sbServerStatusLbl.SetText("Dedicated Listener Error: " + displayDedErr)
 			if v.sbServerStatusDot != nil {
 				v.sbServerStatusDot.SetResource(resStatusDotRed)
 			}
@@ -727,9 +745,13 @@ func (v *BotTabView) saveSBServerSettings() {
 		pw = v.sbServerPasswordEntry.Text
 	}
 	if v.session != nil {
-		_ = v.session.SetStreamerBotServerPassword(pw)
+		if pwErr := v.session.SetStreamerBotServerPassword(pw); pwErr != nil {
+			v.reportStatus(fmt.Sprintf("Warning: Failed to save Auth Password to OS Keyring: %v", pwErr))
+			return
+		}
 	}
-	_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+	v.listSBLANInterfaces(true)
+	if cfgErr := v.updateBotConfig(func(b *config.BotAutomationConfig) {
 		b.StreamerBot.ServerHost = host
 		b.StreamerBot.ServerPort = port
 		if v.sbServerEnabledChk != nil {
@@ -741,11 +763,15 @@ func (v *BotTabView) saveSBServerSettings() {
 		if v.sbDebugLoggingChk != nil {
 			b.StreamerBot.DebugLogging = v.sbDebugLoggingChk.Checked
 		}
-	})
-	v.listSBLANInterfaces(true)
-	v.syncSBRevealButton()
-	v.refreshSBListenSelectOptions()
-	v.refreshSBServerStatusLabel(v.readConfig().Bot)
+	}); cfgErr != nil {
+		v.reportStatus(fmt.Sprintf("Warning: Failed to save Streamer.bot WebSocket Server settings: %v", cfgErr))
+		return
+	}
+	if v.session == nil {
+		v.syncSBRevealButton()
+		v.refreshSBListenSelectOptions()
+		v.refreshSBServerStatusLabel(v.readConfig().Bot)
+	}
 	v.reportStatus("Saved Streamer.bot WebSocket Server settings.")
 }
 

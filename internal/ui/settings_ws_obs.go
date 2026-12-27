@@ -219,7 +219,7 @@ func (v *SettingsView) syncRevealButtons() {
 func (v *SettingsView) toggleRevealLANIPs() {
 	v.wsRevealLANIPs = !v.wsRevealLANIPs
 	v.syncRevealButtons()
-	v.refreshListenSelectOptions()
+	v.refreshListenSelectOptionsPreservingSelection()
 	v.refreshOverlayHostSelectOptions()
 	v.refreshWSStatusLabel()
 }
@@ -239,7 +239,16 @@ func (v *SettingsView) refreshListenSelectOptions() {
 	prevInit := v.initializing
 	v.initializing = true
 	v.wsListenCtrl.RefreshOptions(curHost)
-	v.wsListenMap = v.wsListenCtrl.OptionMap
+	v.initializing = prevInit
+}
+
+func (v *SettingsView) refreshListenSelectOptionsPreservingSelection() {
+	if v.wsListenCtrl == nil {
+		return
+	}
+	prevInit := v.initializing
+	v.initializing = true
+	v.wsListenCtrl.RefreshOptionsPreservingSelection(config.DefaultWebSocketHost)
 	v.initializing = prevInit
 }
 
@@ -1474,7 +1483,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 
 	refreshOverlayIfacesBtn := widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
 		v.listLANInterfaces(true)
-		v.refreshListenSelectOptions()
+		v.refreshListenSelectOptionsPreservingSelection()
 		v.refreshOverlayHostSelectOptions()
 		v.refreshWSStatusLabel()
 		v.setStatus("Refreshed network interfaces.")
@@ -1526,7 +1535,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		OnToggleReveal: v.toggleRevealLANIPs,
 		ListInterfaces: v.listLANInterfaces,
 		OnRefreshInterfaces: func() {
-			v.refreshListenSelectOptions()
+			v.refreshListenSelectOptionsPreservingSelection()
 			v.refreshOverlayHostSelectOptions()
 			v.refreshWSStatusLabel()
 		},
@@ -1555,19 +1564,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.wsTokenEntry = tokenEntry
 
 	applyNetBtn := widget.NewButtonWithIcon("Apply Network Settings", theme.ConfirmIcon(), func() {
-		newHost := ""
-		if v.wsListenSelect != nil {
-			selHost, ok := v.wsListenMap[v.wsListenSelect.Selected]
-			if ok && selHost != "__custom__" {
-				newHost = selHost
-			}
-		}
-		if newHost == "" {
-			newHost = ws.NormalizeHost(hostEntry.Text)
-		}
-		if newHost == "" {
-			newHost = config.DefaultWebSocketHost
-		}
+		newHost := v.wsListenCtrl.SelectedHost(config.DefaultWebSocketHost)
 		hostEntry.SetText(newHost)
 
 		newPort, err := strconv.Atoi(strings.TrimSpace(portEntry.Text))
@@ -1617,7 +1614,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		Label:                "Auth Token:",
 		SecretName:           "Auth Token",
 		Entry:                tokenEntry,
-		GetText:              func() string { return tokenEntry.Text },
+		GetText:              func() string { return strings.TrimSpace(tokenEntry.Text) },
 		SetText:              tokenEntry.SetText,
 		CurrentSecret:        v.wsAuthToken,
 		SaveSecret:           v.saveWSAuthToken,
