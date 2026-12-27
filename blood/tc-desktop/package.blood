@@ -1,0 +1,30 @@
+Package {
+    name: "tc_desktop"
+    version: "0.1.0"
+    entry: "tc_desktop.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "tc-app", source: .Path { path: "../tc-app" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tc-config", source: .Path { path: "../tc-config" } }
+        Dep { name: "tc-chat", source: .Path { path: "../tc-chat" } }
+        Dep { name: "tc-queue", source: .Path { path: "../tc-queue" } }
+        Dep { name: "tc-audio", source: .Path { path: "../tc-audio" }, caps: [.Clock, .Env, .Fs, .Net, .Scheduler] }
+        Dep { name: "tc-bot", source: .Path { path: "../tc-bot" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tc-pluginhost", source: .Path { path: "../tc-pluginhost" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "tc-platforms", source: .Path { path: "../tc-platforms" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tc-obs", source: .Path { path: "../tc-obs" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tc-remote", source: .Path { path: "../tc-remote" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tc-sherpa", source: .Path { path: "../tc-sherpa" }, allow_ffi: true }
+        Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "tc-translate", source: .Path { path: "../tc-translate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tc-ws", source: .Path { path: "../tc-ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
+        Dep { name: "tc-tts", source: .Path { path: "../tc-tts" }, caps: [.Fs] }
+        Dep { name: "tc-proto", source: .Path { path: "../tc-proto" } }
+        Dep { name: "tc-stt", source: .Path { path: "../tc-stt" }, caps: [.Fs] }
+        Dep { name: "tc-core-utils", source: .Path { path: "../tc-core-utils" }, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "tc-compat-streamerbot", source: .Path { path: "../tc-compat-streamerbot" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

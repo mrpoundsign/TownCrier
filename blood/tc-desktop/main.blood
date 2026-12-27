@@ -1,0 +1,963 @@
+namespace tc_desktop
+
+// TownCrier Native Desktop App (Blood v0.0.25 + pkg/ui).
+// Runs a full live multi-threaded runtime in WSLg:
+//   - Real PulseAudio native Unix-socket audio output (speakers, VU, <5ms Panic flush)
+//   - Real LAN GPU neural TTS (http://192.168.86.125:8770) + optional local sherpa-onnx Kokoro
+//   - Real live gemma4:12b translation
+//   - Real live Twitch IRC WebSocket client (wss://irc-ws.chat.twitch.tv:443)
+//   - Real live OBS WebSocket v5 client (ws://127.0.0.1:4455)
+//   - Real local HTTP REST & OBS Browser Overlay server (http://127.0.0.1:8765)
+//   - Real disk config (blood-config.json) + pure-Blood SQLite event log (blood-events.db)
+// Pass `--smoke` on the CLI to run live non-GUI audio + LAN GPU + sherpa-onnx verification.
+
+pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(c_canvas()) })
+    let nav_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border_w: 1.0
+        border: .Some(c_border())
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let foot_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border_w: 1.0
+        border: .Some(c_border())
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let pill_sky = st_pill_sky(mut v)
+    let pill_idle = st_pill_idle(mut v)
+    let panic_st = st_pill_danger(mut v, s.session.queue.panicked)
+    let text = st_text(mut v)
+    let muted = st_muted(mut v)
+    let close_st = v.style(ui.Style {
+        bg: .Some(c_red_dark())
+        border_w: 1.0
+        border: .Some(c_red())
+        color: .Some(c_white())
+        radius: 6.0
+        pad: ui.Insets.xy(9.0, 4.0)
+        hover_bg: .Some(c_red())
+    })
+
+    // Global keyboard shortcuts (F12 bootstraps the live timer tick)
+    v.key(.Escape, ui.Mods {}, .TogglePanic)
+    v.key(.F { n: 11 }, ui.Mods {}, .ToggleFullscreen)
+    v.key(.F { n: 12 }, ui.Mods {}, .Tick)
+    v.key(.Char { ch: 0x6Bu32 }, ui.Mods { cmd: true }, .ToggleQuickJump)
+    v.key(.Char { ch: 0x71u32 }, ui.Mods { cmd: true }, .QuitApp)
+
+    v.col("shell", ui.Box.fill().with_style(root_st)) { mut v =>
+        // Top Navigation & Window Controls Bar
+        v.row("topbar", ui.Box.row(6.0).with_w(.Fill).with_align(.Center).with_style(nav_st)) { mut v =>
+            chip(mut v, "dot_t", "T", platform_color("twitch"), c_white())
+            chip(mut v, "dot_y", "Y", platform_color("youtube"), c_white())
+            chip(mut v, "dot_tt", "d", platform_color("tiktok"), c_canvas())
+            chip(mut v, "dot_k", "K", platform_color("kick"), c_canvas())
+            let tabs: Vec<PrimaryTab> = [.Dashboard, .Bot, .Viewers, .Logs, .Settings]
+            for t in tabs {
+                let st = if (t == s.active_tab) { pill_sky } else { pill_idle }
+                v.button_styled(t.key(), t.label(), st, .SelectTab(t))
+            }
+            v.space()
+            let mic_lbl = if (s.mic_muted) { "Mic Off" } else { "Mic" }
+            v.button_styled("mic_btn", mic_lbl, pill_idle, .ToggleMicMute)
+            v.text("vol_lbl", "Vol: ${(s.volume * 100.0).to_i32()}%", text)
+            ui.kit.slider(mut v, "vol_sl", "", s.volume, ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 90.0 }, .Dark, { val => DesktopMsg.SetVolumeFloat(val) })
+            v.button_styled("qj_btn", "Jump", pill_idle, .ToggleQuickJump)
+            v.button_styled("ab_btn", "About", pill_idle, .ToggleAbout)
+            v.button_styled("fs_btn", "[ ]", pill_idle, .ToggleFullscreen)
+            v.button_styled("close_btn", "X", close_st, .QuitApp)
+        }
+
+        // Main Workspace Body
+        v.col("body", ui.Box.fill().with_pad_all(12.0).with_gap(10.0)) { mut v =>
+            match (s.active_tab) {
+                .Dashboard => draw_dashboard(s, mut v)
+                .Bot => draw_bot_studio(s, mut v)
+                .Viewers => draw_viewers(s, mut v)
+                .Logs => draw_logs(s, mut v)
+                .Settings => draw_settings(s, mut v)
+            }
+        }
+
+        // Persistent Bottom Status & Panic Footer
+        v.row("footer", ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(foot_st)) { mut v =>
+            let dot_col = if (s.session.queue.panicked) { c_red() } else if (s.audio_ok) { c_green() } else { c_amber() }
+            chip(mut v, "fdot", " ", dot_col, dot_col)
+            if (s.server_ok) {
+                chip(mut v, "fhttp", ":${s.server_port}", c_sky_dark(), c_white())
+            }
+            if (s.twitch_connected) {
+                chip(mut v, "ftw", "TWITCH LIVE", platform_color("twitch"), c_white())
+            }
+            if (s.obs_connected) {
+                chip(mut v, "fobs", "OBS LIVE", c_green(), c_canvas())
+            }
+            v.text("fstat", s.status_text, muted)
+            v.space()
+            let sim_lbl = if (s.auto_sim) { "Live Sim: ON" } else { "Live Sim: OFF" }
+            v.button_styled("sim_btn", sim_lbl, if (s.auto_sim) { pill_sky } else { pill_idle }, .ToggleAutoSim)
+            let panic_lbl = if (s.session.queue.panicked) { "PANIC ACTIVE (Click / Esc to Clear)" } else { "PANIC MUTE (Esc)" }
+            v.button_styled("panic_btn", panic_lbl, panic_st, .TogglePanic)
+        }
+
+        draw_modals(s, mut v)
+    }
+}
+
+pub fn on_desktop(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+    let was_tick = msg is .Tick
+    apply_msg(mut s, move msg, mut cmds)
+    if (was_tick && !s.is_live) {
+        cmds.after(std.time.millis(250), .Tick)
+    }
+    move cmds
+}
+
+fn sync_server_state(
+    shared: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
+    s: DesktopState,
+) {
+    let mode_str = match (s.tts_mode) {
+        .AlwaysOn => "always_on"
+        .AutoIdle => "auto_idle"
+        .AlwaysOff => "always_off"
+    }
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        st.api.tts_enabled = s.tts_mode != .AlwaysOff
+        st.api.output_mode = mode_str
+        st.api.paused = s.session.queue.paused
+        st.api.panicked = s.session.queue.panicked
+        st.api.queue_depth = s.session.queue.depth().to_i64()
+        st.api.volume = s.volume
+        st.api.current_voice = s.current_voice.clone()
+        st.overlay_token = s.overlay_token.clone()
+    }
+}
+
+fn smoke_print(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${line}\n") catch { _ => () }
+}
+
+fn run_live_smoke(remote_url: str) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    http.Client,
+    tc_sherpa.SherpaSys,
+} {
+    let failed = false
+    let panic_flag = std.sync.Atomic.new(false)
+    let paused_flag = std.sync.Atomic.new(false)
+    let skip_epoch = std.sync.Atomic.new(0u64)
+    let volume_bits = std.sync.Atomic.new(std.f32.to_bits(0.75f32))
+
+    // 1. Live PulseAudio sink discovery + real chime playback
+    let sink_label = "default"
+    let sinks_res: Result<Vec<tc_audio.PulseSink>, tc_audio.PulseError> = try {
+        .Ok(tc_audio.list_pulse_sinks()?)
+    } catch {
+        err => .Err(err)
+    }
+    if (sinks_res is .Ok(sinks)) {
+        if (sinks.len() > 0) {
+            sink_label = sinks[0].name.clone()
+        }
+    }
+    let open_res: Result<tc_audio.PulsePlayer, tc_audio.PulseError> = try {
+        .Ok(tc_audio.PulsePlayer.open("TownCrier-Blood-Smoke", "")?)
+    } catch {
+        err => .Err(err)
+    }
+    match (move open_res) {
+        .Ok(p) => {
+            let chime = tc_audio.default_chime_samples()
+            let ok = p.play_mono_pcm(
+                chime.view_of(),
+                tc_audio.PlaybackRequest { sample_rate: tc_audio.ALERT_SAMPLE_RATE, gain: 0.85, pan: 0.0, epoch: 0u64 },
+                panic_flag,
+                paused_flag,
+                skip_epoch,
+                volume_bits,
+            ) { _vu => () }
+            if (ok) {
+                smoke_print("SMOKE_AUDIO: OK (sink=${sink_label}, samples=${chime.len()})")
+            } else {
+                smoke_print("SMOKE_AUDIO: FAIL (playback interrupted)")
+                failed = true
+            }
+
+            // 2. Live LAN GPU worker info + Kokoro TTS synth + PulseAudio speech + translate
+            let info_res: Result<tc_remote.WorkerInfo, str> = try {
+                .Ok(tc_remote.fetch_worker_info(remote_url, "")?)
+            } catch {
+                http.ClientError.Request { .. } => .Err("http request failed")
+                http.ClientError.Response { status, .. } => .Err("http status ${status}")
+                _ => .Err("invalid header")
+            }
+            match (info_res) {
+                .Ok(info) => {
+                    let tts_res: Result<tc_remote.SynthesizedPcm, str> = try {
+                        .Ok(tc_remote.synthesize_remote(tc_remote.RemoteTtsCall {
+                            base_url: remote_url.clone()
+                            text: "Blood audio online."
+                            voice_id: "af_heart"
+                            speed: 1.0
+                        })?)
+                    } catch {
+                        http.ClientError.Request { .. } => .Err("http request failed")
+                        http.ClientError.Response { status, .. } => .Err("http status ${status}")
+                        std.Malformed { .. } => .Err("malformed pcm frame")
+                        _ => .Err("invalid header")
+                    }
+                    let tts_info = match (tts_res) {
+                        .Ok(pcm) => {
+                            let spoken = p.play_mono_pcm(
+                                pcm.samples.view_of(),
+                                tc_audio.PlaybackRequest { sample_rate: pcm.sample_rate, gain: 0.9, pan: 0.0, epoch: 0u64 },
+                                panic_flag,
+                                paused_flag,
+                                skip_epoch,
+                                volume_bits,
+                            ) { _vu => () }
+                            "tts=${pcm.samples.len()}@${pcm.sample_rate}Hz played=${spoken}"
+                        }
+                        .Err(e) => {
+                            failed = true
+                            "tts=ERR(${e})"
+                        }
+                    }
+                    let tr_res: Result<tc_remote.RemoteTranslateResp, str> = try {
+                        .Ok(tc_remote.translate_remote(tc_remote.RemoteTranslateCall {
+                            base_url: remote_url.clone()
+                            text: "buena jugada"
+                            source_lang: "es"
+                            target_lang: "en"
+                            force_translate: true
+                        })?)
+                    } catch {
+                        http.ClientError.Request { .. } => .Err("http request failed")
+                        http.ClientError.Response { status, .. } => .Err("http status ${status}")
+                        _ => .Err("invalid header")
+                    }
+                    let tr_info = match (tr_res) {
+                        .Ok(tr) => "translate=\"${tr.translated_text}\""
+                        .Err(e) => "translate=ERR(${e})"
+                    }
+                    smoke_print("SMOKE_LAN: OK (gpu=${info.gpu_name}, ${tts_info}, ${tr_info})")
+                }
+                .Err(e) => {
+                    smoke_print("SMOKE_LAN: SKIP (${remote_url} unreachable: ${e})")
+                }
+            }
+            tc_audio.PulsePlayer.close(move p)
+        }
+        .Err(err) => {
+            smoke_print("SMOKE_AUDIO: FAIL (${err.message})")
+            failed = true
+        }
+    }
+
+    // 3. Optional local offline sherpa-onnx Kokoro-82M check
+    if (tc_sherpa.try_init_local(4)) {
+        if (tc_sherpa.synth_local("Local test.", "af_heart", 1.0) is .Some((sr, samples))) {
+            smoke_print("SMOKE_SHERPA: OK (samples=${samples.len()}@${sr}Hz)")
+        } else {
+            smoke_print("SMOKE_SHERPA: INIT_OK_SYNTH_EMPTY")
+        }
+        tc_sherpa.shutdown_local()
+    } else {
+        smoke_print("SMOKE_SHERPA: SKIP (local sherpa-onnx/model not loaded)")
+    }
+
+    if (failed) { 1u8 } else { 0u8 }
+}
+
+fn run_runtime_smoke(remote_url: str) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    http.Client,
+    tc_sherpa.SherpaSys,
+} {
+    let cmd_ch = std.sync.Channel.new<RuntimeCmd>(32)
+    let cmd_tx = cmd_ch.sink()
+    let job_ch = std.sync.Channel.new<AudioJob>(32)
+    let job_tx = job_ch.sink()
+    let player_ch = std.sync.Channel.new<tc_audio.PulsePlayer>(4)
+    let player_tx = player_ch.sink()
+    let ev_ch = std.sync.Channel.new<BackendEvent>(128)
+    let ev_tx = ev_ch.sink()
+    let server_state = std.sync.Shared.new_mutex(tc_ws.LiveServerState {})
+
+    let panic_flag = std.sync.Atomic.new(false)
+    let paused_flag = std.sync.Atomic.new(false)
+    let skip_epoch = std.sync.Atomic.new(0u64)
+    let volume_bits = std.sync.Atomic.new(std.f32.to_bits(0.85f32))
+    let stop_flag = std.sync.Atomic.new(false)
+    let sherpa_ready_flag = std.sync.Atomic.new(false)
+
+    let audio_ok = false
+    let open0: Result<tc_audio.PulsePlayer, tc_audio.PulseError> = try {
+        .Ok(tc_audio.PulsePlayer.open("TownCrier-Blood-RuntimeSmoke", "")?)
+    } catch {
+        err => .Err(err)
+    }
+    match (move open0) {
+        .Ok(p) => {
+            audio_ok = true
+            smoke_print("RT_AUDIO_OPEN: OK")
+            match (player_tx.try_send(move p)) {
+                .Ok(()) => ()
+                .Err(.Full { item }) => tc_audio.PulsePlayer.close(move item)
+                .Err(.Closed { item }) => tc_audio.PulsePlayer.close(move item)
+            }
+        }
+        .Err(err) => smoke_print("RT_AUDIO_OPEN: FAIL (${err.message})")
+    }
+
+    let remote_ok = false
+    let got_started = false
+    let got_finished = false
+    let finished_ok = false
+    let vu_count: u64 = 0
+    let peak_rms: f32 = 0.0
+    let speech_vu_count: u64 = 0
+    let speech_peak_rms: f32 = 0.0
+
+    let init_cfg = RuntimeInitConfig {
+        remote_enabled: true
+        remote_url: remote_url.clone()
+        local_sherpa_enabled: false
+    }
+
+    scope {
+        let audio_task = fork {
+            let a_ev = std.sync.Sink.share(ev_tx)
+            run_audio_worker(job_ch, player_ch, a_ev, panic_flag, paused_flag, skip_epoch, volume_bits, stop_flag)
+            std.sync.Sink.release(move a_ev)
+        }
+        let tts_task = fork {
+            let t_job = std.sync.Sink.share(job_tx)
+            let t_ev = std.sync.Sink.share(ev_tx)
+            let t_srv = server_state.share()
+            run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_srv)
+            std.sync.Sink.release(move t_job)
+            std.sync.Sink.release(move t_ev)
+            std.sync.Shared.release_mutex(move t_srv)
+        }
+
+        // Send instant chime directly on job_tx (exact GUI fast path)
+        let _ = job_tx.try_send(AudioJob {
+            id: "rt-chime", user: "Alert", text: "Chime", voice: "dsp", backend: "tc_audio"
+            sample_rate: tc_audio.ALERT_SAMPLE_RATE, samples: tc_audio.default_chime_samples()
+            gain: 0.9, pan: 0.0, epoch: 0u64, is_speech: false
+        })
+        // Send live TTS speech command through cmd_tx -> tts_task -> job_tx -> audio_task
+        let _ = cmd_tx.try_send(.Speak {
+            id: "rt-1", platform: "twitch", user: "Tester"
+            text: "Multi-threaded GUI runtime audio is working!"
+            voice: "af_heart", speed: 1.0, gain: 1.0, pan: 0.0, is_paid: false
+        })
+
+        // Poll events for up to 10 seconds
+        for _ in 0..500 {
+            let drained_any = false
+            for _ in 0..32 {
+                match (ev_ch.try_recv()) {
+                    .Ok(ev) => {
+                        drained_any = true
+                        match (ev) {
+                            .AudioStatus { ok, detail } => smoke_print("RT_AUDIO_STATUS: ok=${ok} ${detail}")
+                            .RemoteStatus { ok, detail, .. } => {
+                                if (ok) { remote_ok = true }
+                                smoke_print("RT_REMOTE: ok=${ok} ${detail}")
+                            }
+                            .SpeechStarted { id, backend, .. } => {
+                                got_started = true
+                                smoke_print("RT_SPEECH_STARTED: id=${id} backend=${backend}")
+                            }
+                            .VuUpdate { rms_l, .. } => {
+                                vu_count += 1
+                                if (rms_l > peak_rms) { peak_rms = rms_l }
+                                if (got_started && !got_finished) {
+                                    speech_vu_count += 1
+                                    if (rms_l > speech_peak_rms) { speech_peak_rms = rms_l }
+                                }
+                            }
+                            .SpeechFinished { id, interrupted } => {
+                                got_finished = true
+                                finished_ok = !interrupted
+                                smoke_print("RT_SPEECH_FINISHED: id=${id} interrupted=${interrupted}")
+                            }
+                            .LocalSherpaStatus { ready, detail } => smoke_print("RT_SHERPA: ready=${ready} ${detail}")
+                            _ => ()
+                        }
+                    }
+                    _ => break
+                }
+            }
+            if (got_finished) { break }
+            if (!drained_any) { std.sys.Clock.sleep(std.time.millis(20)) }
+        }
+
+        stop_flag.store(true, .Release)
+        let _ = cmd_tx.try_send(.Shutdown)
+        let _ = std.tasks.Task.join_ok(move audio_task)
+        let _ = std.tasks.Task.join_ok(move tts_task)
+    }
+
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Sink.release(move job_tx)
+    std.sync.Sink.release(move player_tx)
+    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Channel.close_drain(move player_ch) { move p => tc_audio.PulsePlayer.close(move p) }
+    std.sync.Channel.release(move ev_ch)
+    std.sync.Shared.release_mutex(move server_state)
+
+    smoke_print("RT_SUMMARY: audio_ok=${audio_ok} remote_ok=${remote_ok} started=${got_started} vu_count=${vu_count} peak_rms=${peak_rms} speech_vu_count=${speech_vu_count} speech_peak_rms=${speech_peak_rms} finished_ok=${finished_ok}")
+    if (audio_ok && remote_ok && got_started && vu_count > 0 && peak_rms > 0.01 && speech_vu_count > 10 && speech_peak_rms > 0.01 && finished_ok) {
+        smoke_print("SMOKE_RUNTIME: PASS")
+        0u8
+    } else {
+        smoke_print("SMOKE_RUNTIME: FAIL")
+        1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+        tc_sherpa.SherpaSys,
+    } {
+        let home = home_dir()
+        let cfg_path = blood_config_path(home)
+        let db_path = blood_events_db_path(home)
+        let persisted = load_persisted_config_from(cfg_path)
+
+        for arg in std.os.args() {
+            if (arg == "--smoke") {
+                return run_live_smoke(persisted.remote_url.clone())
+            }
+            if (arg == "--smoke-runtime") {
+                return run_runtime_smoke(persisted.remote_url.clone())
+            }
+        }
+
+        let saved_feed = load_recent_events_from_db(db_path, 50)
+        let init_cfg = RuntimeInitConfig {
+            remote_enabled: persisted.remote_enabled
+            remote_url: persisted.remote_url.clone()
+            local_sherpa_enabled: persisted.local_sherpa_enabled
+            events_db_path: db_path
+            config_path: cfg_path.clone()
+            backups_dir: blood_backups_dir(home)
+            exports_dir: blood_exports_dir(home)
+        }
+        let s = DesktopState.live_init(persisted, saved_feed)
+
+        let sh = ui.Window.open(1280.0, 820.0, "TownCrier (Blood)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if (!sh.is_open()) {
+            return 2u8
+        }
+        defer { sh.close() }
+        let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+
+        // Linear runtime channels & atomics (kept strictly outside DesktopState)
+        let cmd_ch = std.sync.Channel.new<RuntimeCmd>(128)
+        let cmd_tx = cmd_ch.sink()
+        let job_ch = std.sync.Channel.new<AudioJob>(64)
+        let job_tx = job_ch.sink()
+        let player_ch = std.sync.Channel.new<tc_audio.PulsePlayer>(4)
+        let player_tx = player_ch.sink()
+        let ev_ch = std.sync.Channel.new<BackendEvent>(256)
+        let ev_tx = ev_ch.sink()
+        let srv_cmd_ch = std.sync.Channel.new<tc_ws.ServerCmd>(32)
+        let srv_cmd_tx = srv_cmd_ch.sink()
+        let obs_cmd_ch = std.sync.Channel.new<tc_obs.ObsCommand>(32)
+        let obs_cmd_tx = obs_cmd_ch.sink()
+        let tw_ctrl_ch = std.sync.Channel.new<Option<tc_platforms.TwitchLiveConfig>>(8)
+        let tw_ctrl_tx = tw_ctrl_ch.sink()
+        let obs_ctrl_ch = std.sync.Channel.new<Option<tc_obs.ObsLiveConfig>>(8)
+        let obs_ctrl_tx = obs_ctrl_ch.sink()
+
+        // Enumerate PulseAudio sinks and open playback stream on main thread (Unix/Env are main-thread services)
+        let init_sinks: Result<Vec<tc_audio.PulseSink>, tc_audio.PulseError> = try {
+            .Ok(tc_audio.list_pulse_sinks()?)
+        } catch {
+            err => .Err(err)
+        }
+        if (init_sinks is .Ok(sks)) {
+            let names: Vec<str> = []
+            for sk in sks { names.push(sk.name.clone()) }
+            s.audio_sinks = names
+        }
+        let open0: Result<tc_audio.PulsePlayer, tc_audio.PulseError> = try {
+            .Ok(tc_audio.PulsePlayer.open("TownCrier-Blood", s.selected_sink)?)
+        } catch {
+            err => .Err(err)
+        }
+        match (move open0) {
+            .Ok(p) => {
+                let lbl = if (s.selected_sink.is_empty()) {
+                    if (s.audio_sinks.len() > 0) { "PulseAudio: ${s.audio_sinks[0]}" } else { "PulseAudio: default" }
+                } else {
+                    "PulseAudio: ${s.selected_sink}"
+                }
+                s.audio_ok = true
+                s.audio_status = lbl
+                match (player_tx.try_send(move p)) {
+                    .Ok(()) => ()
+                    .Err(.Full { item }) => tc_audio.PulsePlayer.close(move item)
+                    .Err(.Closed { item }) => tc_audio.PulsePlayer.close(move item)
+                }
+            }
+            .Err(err) => {
+                s.audio_ok = false
+                s.audio_status = err.message
+            }
+        }
+
+        let server_state = std.sync.Shared.new_mutex(tc_ws.LiveServerState {
+            overlay_token: s.overlay_token.clone()
+        })
+
+        let panic_flag = std.sync.Atomic.new(false)
+        let paused_flag = std.sync.Atomic.new(false)
+        let skip_epoch = std.sync.Atomic.new(0u64)
+        let volume_bits = std.sync.Atomic.new(std.f32.to_bits(s.volume))
+        let stop_flag = std.sync.Atomic.new(false)
+        let tw_stop = std.sync.Atomic.new(false)
+        let obs_stop = std.sync.Atomic.new(false)
+        let sherpa_ready_flag = std.sync.Atomic.new(false)
+
+        if (s.audio_ok) {
+            std.sys.Stdio.eprintln("[tc] ${s.audio_status} (sinks=${s.audio_sinks.len()})")
+        } else {
+            std.sys.Stdio.eprintln("[tc] Audio open failed: ${s.audio_status}")
+        }
+
+        scope {
+            // 1. Live PulseAudio playback worker (100% shareable: Net + Clock + Tasks)
+            let audio_task = fork {
+                let a_ev = std.sync.Sink.share(ev_tx)
+                run_audio_worker(job_ch, player_ch, a_ev, panic_flag, paused_flag, skip_epoch, volume_bits, stop_flag)
+                std.sync.Sink.release(move a_ev)
+            }
+
+            // 2. Live TTS / Translate / Persistence coordinator
+            let tts_task = fork {
+                let t_job = std.sync.Sink.share(job_tx)
+                let t_ev = std.sync.Sink.share(ev_tx)
+                let t_srv = server_state.share()
+                run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_srv)
+                std.sync.Sink.release(move t_job)
+                std.sync.Sink.release(move t_ev)
+                std.sync.Shared.release_mutex(move t_srv)
+            }
+
+            // 3. Live local HTTP REST + OBS Browser Overlay server
+            let srv_port = s.server_port
+            let http_task = fork {
+                let h_srv = server_state.share()
+                let h_ev = std.sync.Sink.share(ev_tx)
+                let h_cmd = std.sync.Sink.share(srv_cmd_tx)
+                tc_ws.run_control_server(srv_port, h_srv, h_cmd, stop_flag) { ok, port, url =>
+                    let _ = h_ev.try_send(.ServerStatus { ok: ok, port: port, url: url.clone() })
+                }
+                std.sync.Shared.release_mutex(move h_srv)
+                std.sync.Sink.release(move h_ev)
+                std.sync.Sink.release(move h_cmd)
+            }
+
+            // 4. Controllable Live Twitch IRC WebSocket supervisor
+            let tw_task = fork {
+                let tw_ev = std.sync.Sink.share(ev_tx)
+                while (!stop_flag.load(.Relaxed)) {
+                    match (tw_ctrl_ch.try_recv()) {
+                        .Ok(Some(cfg)) => {
+                            tw_stop.store(false, .Release)
+                            tc_platforms.run_twitch_live(
+                                cfg,
+                                tw_stop,
+                                { ok, detail => let _ = tw_ev.try_send(.TwitchStatus { connected: ok, detail: detail.clone() }) },
+                                { chat_ev =>
+                                    let usr = if (chat_ev.display_name.is_empty()) { chat_ev.user_name.clone() } else { chat_ev.display_name.clone() }
+                                    let _ = tw_ev.try_send(.IncomingChat {
+                                        id: if (chat_ev.id.is_empty()) { "tw-live" } else { chat_ev.id.clone() }
+                                        platform: "twitch"
+                                        user: usr
+                                        text: chat_ev.text.clone()
+                                        badge: "LIVE"
+                                        is_paid: chat_ev.is_paid_or_event()
+                                    })
+                                },
+                            )
+                        }
+                        .Ok(.None) => tw_stop.store(true, .Release)
+                        .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(50))
+                        .Err(.Closed) => break
+                    }
+                }
+                std.sync.Sink.release(move tw_ev)
+            }
+
+            // 5. Controllable Live OBS WebSocket v5 supervisor
+            let ob_task = fork {
+                let ob_ev = std.sync.Sink.share(ev_tx)
+                while (!stop_flag.load(.Relaxed)) {
+                    match (obs_ctrl_ch.try_recv()) {
+                        .Ok(Some(cfg)) => {
+                            obs_stop.store(false, .Release)
+                            tc_obs.run_obs_live(
+                                cfg,
+                                obs_stop,
+                                obs_cmd_ch,
+                                { ok, detail => let _ = ob_ev.try_send(.ObsStatus { connected: ok, detail: detail.clone() }) },
+                                { scenes => let _ = ob_ev.try_send(.ObsScenes(scenes.clone())) },
+                            )
+                        }
+                        .Ok(.None) => obs_stop.store(true, .Release)
+                        .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(50))
+                        .Err(.Closed) => break
+                    }
+                }
+                std.sync.Sink.release(move ob_ev)
+            }
+
+            // Bootstrap the 33ms live tick timer before entering official Window.run_with loop
+            let _ = scene.step_host_with(s, mut sh, draw_desktop)
+            scene.input_with(mut s, .Key { key: .F { n: 12 } }, draw_desktop) { mut state, move msg, move cmds =>
+                let was_tick = msg is .Tick
+                let prev_panic = state.session.queue.panicked
+                apply_msg(mut state, move msg, mut cmds)
+                let cur_panic = state.session.queue.panicked
+                panic_flag.store(cur_panic, .Release)
+                if (cur_panic && !prev_panic) { let _ = skip_epoch.fetch_add(1u64, .AcqRel) }
+                paused_flag.store(state.session.queue.paused, .Release)
+                volume_bits.store(std.f32.to_bits(state.volume), .Release)
+                if (was_tick) { cmds.after(std.time.millis(33), .Tick) }
+                move cmds
+            }
+            ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw_desktop) { mut state, move msg, move cmds =>
+                let was_tick = msg is .Tick
+                let prev_panic = state.session.queue.panicked
+                apply_msg(mut state, move msg, mut cmds)
+
+                // Instant atomic sync for Panic / Pause / Volume
+                let cur_panic = state.session.queue.panicked
+                panic_flag.store(cur_panic, .Release)
+                if (cur_panic && !prev_panic) {
+                    let _ = skip_epoch.fetch_add(1u64, .AcqRel)
+                }
+                paused_flag.store(state.session.queue.paused, .Release)
+                volume_bits.store(std.f32.to_bits(state.volume), .Release)
+
+                // Drain outbound runtime commands
+                if (state.pending_cmds.len() > 0) {
+                    let drained = std.mem.take(mut state.pending_cmds)
+                    for cmd in drained {
+                        match (cmd) {
+                            .ConnectTwitch { channel, username, oauth_token } => {
+                                tw_stop.store(true, .Release)
+                                let _ = tw_ctrl_tx.try_send(.Some(tc_platforms.TwitchLiveConfig {
+                                    channel: channel.clone()
+                                    username: username.clone()
+                                    oauth_token: oauth_token.clone()
+                                }))
+                            }
+                            .DisconnectTwitch => {
+                                tw_stop.store(true, .Release)
+                                let _ = tw_ctrl_tx.try_send(.None)
+                            }
+                            .ConnectObs { host, port, password } => {
+                                obs_stop.store(true, .Release)
+                                let _ = obs_ctrl_tx.try_send(.Some(tc_obs.ObsLiveConfig {
+                                    host: host.clone()
+                                    port: port
+                                    password: password.clone()
+                                }))
+                            }
+                            .DisconnectObs => {
+                                obs_stop.store(true, .Release)
+                                let _ = obs_cmd_tx.try_send(.Disconnect)
+                            }
+                            .ObsSetScene(sc) => { let _ = obs_cmd_tx.try_send(.SetScene(sc.clone())) }
+                            .ObsSetMute { input_name, muted } => { let _ = obs_cmd_tx.try_send(.SetInputMute { input_name: input_name.clone(), muted: muted }) }
+                            .ObsToggleRecord => { let _ = obs_cmd_tx.try_send(.ToggleRecord) }
+                            .ObsToggleStream => { let _ = obs_cmd_tx.try_send(.ToggleStream) }
+                            .SkipCurrent => { let _ = skip_epoch.fetch_add(1u64, .AcqRel) }
+                            // Fast-path chimes, earcons & presets straight to job_tx (bypassing TTS HTTP queue!)
+                            .PlayChime => {
+                                let _ = job_tx.try_send(AudioJob {
+                                    id: "chime", user: "Alert", text: "Chime", voice: "dsp", backend: "tc_audio"
+                                    sample_rate: tc_audio.ALERT_SAMPLE_RATE, samples: tc_audio.default_chime_samples()
+                                    gain: 0.9, pan: 0.0, epoch: skip_epoch.load(.Relaxed), is_speech: false
+                                })
+                            }
+                            .PlayTranslationChime => {
+                                let _ = job_tx.try_send(AudioJob {
+                                    id: "tr-chime", user: "Translate", text: "Translation Chime", voice: "dsp", backend: "tc_audio"
+                                    sample_rate: tc_audio.ALERT_SAMPLE_RATE, samples: tc_audio.default_translation_chime_samples()
+                                    gain: 0.9, pan: 0.0, epoch: skip_epoch.load(.Relaxed), is_speech: false
+                                })
+                            }
+                            .PlayPreset(pid) => {
+                                if (tc_audio.synthesize_sound_preset(pid, 24000) is .Some(samples)) {
+                                    let _ = job_tx.try_send(AudioJob {
+                                        id: "preset-${pid}", user: "Preset", text: pid.clone(), voice: "dsp", backend: "tc_audio"
+                                        sample_rate: 24000u32, samples: samples
+                                        gain: 0.9, pan: 0.0, epoch: skip_epoch.load(.Relaxed), is_speech: false
+                                    })
+                                }
+                            }
+                            .PlayEarcon(kind) => {
+                                let _ = job_tx.try_send(AudioJob {
+                                    id: "earcon", user: "Earcon", text: "Earcon", voice: "dsp", backend: "tc_audio"
+                                    sample_rate: 24000u32, samples: tc_audio.synthesize_earcon(kind, 24000)
+                                    gain: 0.85, pan: 0.0, epoch: skip_epoch.load(.Relaxed), is_speech: false
+                                })
+                            }
+                            .RefreshAudioSinks => {
+                                let ref_res: Result<Vec<tc_audio.PulseSink>, tc_audio.PulseError> = try {
+                                    .Ok(tc_audio.list_pulse_sinks()?)
+                                } catch {
+                                    err => .Err(err)
+                                }
+                                match (ref_res) {
+                                    .Ok(sks) => {
+                                        let names: Vec<str> = []
+                                        for sk in sks { names.push(sk.name.clone()) }
+                                        let n = names.len()
+                                        apply_backend_event(mut state, .AudioSinks(names))
+                                        apply_backend_event(mut state, .Toast { msg: "Refreshed PulseAudio sinks (${n})", is_err: false })
+                                    }
+                                    .Err(err) => apply_backend_event(mut state, .Toast { msg: "Sink refresh failed: ${err.message}", is_err: true })
+                                }
+                            }
+                            .SelectAudioSink(name) => {
+                                let next_open: Result<tc_audio.PulsePlayer, tc_audio.PulseError> = try {
+                                    .Ok(tc_audio.PulsePlayer.open("TownCrier-Blood", name)?)
+                                } catch {
+                                    err => .Err(err)
+                                }
+                                match (move next_open) {
+                                    .Ok(p) => {
+                                        let lbl = if (name.is_empty()) { "PulseAudio: default" } else { "PulseAudio: ${name}" }
+                                        apply_backend_event(mut state, .AudioStatus { ok: true, detail: lbl })
+                                        match (player_tx.try_send(move p)) {
+                                            .Ok(()) => ()
+                                            .Err(.Full { item }) => tc_audio.PulsePlayer.close(move item)
+                                            .Err(.Closed { item }) => tc_audio.PulsePlayer.close(move item)
+                                        }
+                                    }
+                                    .Err(err) => apply_backend_event(mut state, .AudioStatus { ok: false, detail: err.message })
+                                }
+                            }
+                            .ClearAudioQueue => {
+                                let _ = skip_epoch.fetch_add(1u64, .AcqRel)
+                                let _ = cmd_tx.try_send(.ClearAudioQueue)
+                            }
+                            other => { let _ = cmd_tx.try_send(other.clone()) }
+                        }
+                    }
+                    sync_server_state(server_state, state)
+                }
+
+                // Drain inbound REST API commands & backend worker events
+                let got_inbound = false
+                for _ in 0..16 {
+                    match (srv_cmd_ch.try_recv()) {
+                        .Ok(.Speak { text, voice }) => {
+                            apply_backend_event(mut state, .ServerApiSpeak { text: text, voice: voice })
+                            got_inbound = true
+                        }
+                        .Ok(.PanicToggle) => {
+                            apply_backend_event(mut state, .ServerApiPanicToggle)
+                            let pnow = state.session.queue.panicked
+                            panic_flag.store(pnow, .Release)
+                            if (pnow) { let _ = skip_epoch.fetch_add(1u64, .AcqRel) }
+                            got_inbound = true
+                        }
+                        .Ok(.CycleMode) => {
+                            apply_backend_event(mut state, .ServerApiCycleMode)
+                            got_inbound = true
+                        }
+                        .Ok(.SetVolume(v)) => {
+                            apply_backend_event(mut state, .ServerApiSetVolume(v))
+                            volume_bits.store(std.f32.to_bits(state.volume), .Release)
+                            got_inbound = true
+                        }
+                        .Ok(.TriggerAction(k)) => {
+                            apply_backend_event(mut state, .ServerApiTriggerAction(k))
+                            got_inbound = true
+                        }
+                        _ => break
+                    }
+                }
+                for _ in 0..64 {
+                    match (ev_ch.try_recv()) {
+                        .Ok(ev) => {
+                            match (ev) {
+                                .AudioNeedReconnect => {
+                                    let re_open: Result<tc_audio.PulsePlayer, tc_audio.PulseError> = try {
+                                        .Ok(tc_audio.PulsePlayer.open("TownCrier-Blood", state.selected_sink)?)
+                                    } catch {
+                                        err => .Err(err)
+                                    }
+                                    match (move re_open) {
+                                        .Ok(p) => {
+                                            let lbl = if (state.selected_sink.is_empty()) { "PulseAudio: default" } else { "PulseAudio: ${state.selected_sink}" }
+                                            std.sys.Stdio.eprintln("[tc] Audio reconnected: ${lbl}")
+                                            apply_backend_event(mut state, .AudioStatus { ok: true, detail: lbl })
+                                            match (player_tx.try_send(move p)) {
+                                                .Ok(()) => ()
+                                                .Err(.Full { item }) => tc_audio.PulsePlayer.close(move item)
+                                                .Err(.Closed { item }) => tc_audio.PulsePlayer.close(move item)
+                                            }
+                                        }
+                                        .Err(err) => {
+                                            std.sys.Stdio.eprintln("[tc] Audio reconnect failed: ${err.message}")
+                                            apply_backend_event(mut state, .AudioStatus { ok: false, detail: err.message })
+                                        }
+                                    }
+                                }
+                                .AudioStatus { ok, detail } => {
+                                    std.sys.Stdio.eprintln("[tc] AudioStatus ok=${ok}: ${detail}")
+                                    apply_backend_event(mut state, .AudioStatus { ok: ok, detail: detail })
+                                }
+                                .RemoteStatus { ok, detail, gpu_name, provider } => {
+                                    std.sys.Stdio.eprintln("[tc] RemoteStatus ok=${ok}: ${detail}")
+                                    apply_backend_event(mut state, .RemoteStatus { ok: ok, detail: detail, gpu_name: gpu_name, provider: provider })
+                                }
+                                .SpeechStarted { id, user, text, voice, backend } => {
+                                    std.sys.Stdio.eprintln("[tc] SpeechStarted id=${id} backend=${backend}")
+                                    apply_backend_event(mut state, .SpeechStarted { id: id, user: user, text: text, voice: voice, backend: backend })
+                                }
+                                .SpeechFinished { id, interrupted } => {
+                                    std.sys.Stdio.eprintln("[tc] SpeechFinished id=${id} interrupted=${interrupted}")
+                                    apply_backend_event(mut state, .SpeechFinished { id: id, interrupted: interrupted })
+                                }
+                                other => apply_backend_event(mut state, move other)
+                            }
+                            got_inbound = true
+                        }
+                        _ => break
+                    }
+                }
+                if (got_inbound) {
+                    sync_server_state(server_state, state)
+                }
+
+                if (was_tick) {
+                    cmds.after(std.time.millis(33), .Tick)
+                }
+                move cmds
+            }
+
+            // Clean shutdown
+            stop_flag.store(true, .Release)
+            tw_stop.store(true, .Release)
+            obs_stop.store(true, .Release)
+            panic_flag.store(true, .Release)
+            let _ = skip_epoch.fetch_add(1u64, .AcqRel)
+            let _ = save_persisted_config_to(cfg_path, build_persisted_cfg(s))
+            let _ = cmd_tx.try_send(.Shutdown)
+
+            let _ = std.tasks.Task.join_ok(move audio_task)
+            let _ = std.tasks.Task.join_ok(move tts_task)
+            let _ = std.tasks.Task.join_ok(move http_task)
+            let _ = std.tasks.Task.join_ok(move tw_task)
+            let _ = std.tasks.Task.join_ok(move ob_task)
+        }
+
+        std.sync.Sink.release(move cmd_tx)
+        std.sync.Sink.release(move job_tx)
+        std.sync.Sink.release(move player_tx)
+        std.sync.Sink.release(move ev_tx)
+        std.sync.Sink.release(move srv_cmd_tx)
+        std.sync.Sink.release(move obs_cmd_tx)
+        std.sync.Sink.release(move tw_ctrl_tx)
+        std.sync.Sink.release(move obs_ctrl_tx)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move job_ch)
+        std.sync.Channel.close_drain(move player_ch) { move p => tc_audio.PulsePlayer.close(move p) }
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Channel.release(move srv_cmd_ch)
+        std.sync.Channel.release(move obs_cmd_ch)
+        std.sync.Channel.release(move tw_ctrl_ch)
+        std.sync.Channel.release(move obs_ctrl_ch)
+        std.sync.Shared.release_mutex(move server_state)
+        0u8
+    }
+}
+
+test "full desktop app navigates all tabs, bot sub-tabs, settings sections, modals, and quit" {
+    let s = DesktopState.demo()
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Dashboard: inject YT $20 & Nightbot
+    let q0 = s.session.queue.depth()
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("hero").child("queue_card").child("sim_row1").child("inj_yt") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("hero").child("queue_card").child("sim_row2").child("inj_bot") }, draw_desktop, on_desktop)
+    assert s.session.queue.depth() == q0 + 1
+    assert s.session.ignored_bot_events == 1
+
+    // Bot Studio: test all 6 sub-tabs, dry-run, and Streamer.bot import
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("topbar").child("nav_bot") }, draw_desktop, on_desktop)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("act_split").child("act_detail").child("ad_top").child("dryrun") }, draw_desktop, on_desktop)
+    assert s.bot_trace.len() > 0
+
+    for bt in [BotSubTab.CommandsVoice, .TriggersTimers, .QueuesVars, .ObsStudio, .StreamerBot, .ActionsSteps] {
+        w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("bot_subnav").child(bt.key()) }, draw_desktop, on_desktop)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+        assert s.bot_sub == bt
+    }
+
+    // Settings: visit all 10 sections cleanly
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("topbar").child("nav_settings") }, draw_desktop, on_desktop)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    for sec in [
+        SettingsSection.Platforms, .SafetyBots, .TtsBlender, .AudioSpatial,
+        .SpeechSubtitles, .Translation, .ObsOverlays, .Plugins, .RemoteBackups, .GeneralRules
+    ] {
+        w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("set_split").child("set_nav").child(sec.key()) }, draw_desktop, on_desktop)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+        assert s.settings_sec == sec
+    }
+
+    // Logs +1000 stress test
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("topbar").child("nav_logs") }, draw_desktop, on_desktop)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("log_bar").child("lstress") }, draw_desktop, on_desktop)
+    assert s.feed.len() > 1000
+
+    // Footer Panic Mute empties queue
+    w.input_with(mut s, .Activate { id: ui.key("shell").child("footer").child("panic_btn") }, draw_desktop, on_desktop)
+    assert s.session.queue.panicked && s.session.queue.depth() == 0
+
+    // Close button queues quit command cleanly
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .QuitApp, mut cmds)
+    assert cmds.len() == 1
+
+    w.close()
+}

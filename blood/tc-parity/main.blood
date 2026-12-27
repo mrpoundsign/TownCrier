@@ -184,6 +184,7 @@ fn run_parity(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     std.sys.Stdio.write_out("sentence_chunker: ${chunk_pass}/${chunk_total} exact match\n")?
 
     // 8. Micro-benchmarks (1000x)
+    let pan_buf: Vec<f32> = Vec.filled(4800, 0.0)
     let t0 = std.perf.now_ns()
     for _ in 0..1000u64 { let _ = tc_proto.ServerEnvelope.encode(decoded) }
     let t1 = std.perf.now_ns()
@@ -191,9 +192,14 @@ fn run_parity(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     let t2 = std.perf.now_ns()
     for _ in 0..1000u64 { let _ = tc_audio.pan_mono_to_stereo(tone.view_of(), 1.0, 0.35) }
     let t3 = std.perf.now_ns()
+    for _ in 0..1000u64 {
+        let s = pan_buf.items.slice_mut(0, 4800)
+        let _ = tc_audio.pan_mono_to_stereo_into(tone.view_of(), 1.0, 0.35, mut s)
+    }
+    let t4 = std.perf.now_ns()
     let _ = std.sys.Fs.read_text("${dir}/config_defaults.txt")?
     std.sys.Stdio.write_out(
-        "microbench (1000x): proto_encode=${(t1 - t0) / 1000}ns/op chat_sanitize=${(t2 - t1) / 1000}ns/op pan_2400=${(t3 - t2) / 1000}ns/op\n",
+        "microbench (1000x): proto_encode=${(t1 - t0) / 1000}ns/op chat_sanitize=${(t2 - t1) / 1000}ns/op pan_2400=${(t3 - t2) / 1000}ns/op pan_into_2400=${(t4 - t3) / 1000}ns/op\n",
     )?
 
     if (failures == 0) {

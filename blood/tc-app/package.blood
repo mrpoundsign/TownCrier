@@ -9,7 +9,7 @@ Package {
         Dep { name: "tc-tts", source: .Path { path: "../tc-tts" }, caps: [.Fs] }
         Dep { name: "tc-stt", source: .Path { path: "../tc-stt" }, caps: [.Fs] }
         Dep { name: "tc-translate", source: .Path { path: "../tc-translate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "tc-obs", source: .Path { path: "../tc-obs" } }
+        Dep { name: "tc-obs", source: .Path { path: "../tc-obs" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-remote", source: .Path { path: "../tc-remote" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-chat", source: .Path { path: "../tc-chat" } }
         Dep { name: "tc-queue", source: .Path { path: "../tc-queue" } }

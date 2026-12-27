@@ -500,7 +500,133 @@ pub struct SanitizeOptions {
     pub max_runes: u64 = 300
 }
 
+fn is_pure_ascii_safe(text: str) -> (bool, bool) {
+    let n = text.len()
+    let non_space: u64 = 0
+    let sym_or_punct: u64 = 0
+    for i in 0..n {
+        let b = text.byte(i)
+        if (b >= 0x80u8) {
+            return (false, false)
+        }
+        if (b != ' ' && b != '\t' && b != '\n' && b != '\r') {
+            non_space += 1
+            let is_w = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+            if (!is_w) {
+                sym_or_punct += 1
+            }
+        }
+    }
+    let flood = non_space >= 12 && sym_or_punct * 4 > non_space * 3
+    (true, flood)
+}
+
+fn sanitize_ascii_fast(text: str, opts: SanitizeOptions) -> str {
+    let max_runes = if (opts.max_runes == 0) { 300 } else { opts.max_runes }
+    let cleaned = replace_urls(text)
+    if (opts.max_duplicate_words > 0) {
+        cleaned = collapse_duplicate_words(cleaned, opts.max_duplicate_words)
+    }
+    // Single-pass ASCII rune repeat & mixed-punct collapse without Vec<u32> allocation
+    let b = std.bytes.Bytes.with_capacity(cleaned.len())
+    let n = cleaned.len()
+    let last: u8 = 0
+    let last_written: u8 = 0
+    let repeat_count: u64 = 0
+    let dot_count: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        let ch = cleaned.byte(i)
+        if (ch == '.') {
+            dot_count += 1
+            last = 0
+            repeat_count = 0
+            i += 1
+            continue
+        }
+        if (dot_count == 1) {
+            b.push_byte('.')
+            last_written = '.'
+        } else if (dot_count >= 2 && last_written != 0xFFu8) {
+            push_cp(mut b, 0x2026u32)
+            last_written = 0xFFu8
+        }
+        dot_count = 0
+
+        if (ch == '!' || ch == '?') {
+            let j = i
+            while (j < n && (cleaned.byte(j) == '!' || cleaned.byte(j) == '?')) {
+                j += 1
+            }
+            if (j - i >= 2) {
+                let first = cleaned.byte(i)
+                let mixed = for k in i..j {
+                    if (cleaned.byte(k) != first) { break true }
+                } else { false }
+                if (mixed) {
+                    b.push_str("?!")
+                } else {
+                    b.push_byte(first)
+                }
+            } else {
+                b.push_byte(ch)
+            }
+            last = ch
+            last_written = ch
+            repeat_count = 1
+            i = j
+            continue
+        }
+        let lc = if (ch >= 'A' && ch <= 'Z') { ch + 32 } else { ch }
+        let ll = if (last >= 'A' && last <= 'Z') { last + 32 } else { last }
+        if (lc == ll) {
+            repeat_count += 1
+        } else {
+            last = ch
+            repeat_count = 1
+        }
+        if (lc == 'w' && repeat_count > 1) {
+            i += 1
+            continue
+        }
+        if ((ch == ',' || ch == ':' || ch == ';') && repeat_count > 1) {
+            i += 1
+            continue
+        }
+        if (repeat_count > 2) {
+            i += 1
+            continue
+        }
+        b.push_byte(ch)
+        last_written = ch
+        i += 1
+    }
+    if (dot_count == 1) {
+        b.push_byte('.')
+    } else if (dot_count >= 2 && last_written != 0xFFu8) {
+        push_cp(mut b, 0x2026u32)
+    }
+    let out = b.to_str() ?? cleaned
+    if (opts.blocked_words.len() > 0) {
+        out = mask_blocked_words(out, opts.blocked_words.view_of())
+    }
+    if (out.len() > max_runes) {
+        truncate_runes(out, max_runes)
+    } else {
+        out
+    }
+}
+
 pub fn sanitize(text: str, opts: SanitizeOptions) -> str {
+    if (opts.speak_emotes || opts.emote_spans.len() == 0) {
+        let (is_ascii, is_flood) = is_pure_ascii_safe(text)
+        if (is_ascii) {
+            if (opts.strip_ascii_art && is_flood) {
+                return ""
+            }
+            return sanitize_ascii_fast(text, opts)
+        }
+    }
     let cleaned = if (!opts.speak_emotes && opts.emote_spans.len() > 0) {
         strip_emote_spans(text, opts.emote_spans.view_of())
     } else {

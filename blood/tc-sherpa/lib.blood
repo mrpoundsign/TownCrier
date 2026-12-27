@@ -1,0 +1,104 @@
+namespace tc_sherpa
+
+// Optional offline local sherpa-onnx Kokoro-82M wrapper via C dlopen bridge.
+// Degrades gracefully when libsherpa-onnx-c-api.so or kokoro-en models are absent.
+
+shareable extern service SherpaSys {
+    fn init(num_threads: i32) -> i32 = "tc_sherpa_init"
+    fn is_ready() -> i32 = "tc_sherpa_is_ready"
+    fn sample_rate() -> i32 = "tc_sherpa_sample_rate"
+    fn synth_len(text: std.ffi.CStr, sid: i32, speed: f32) -> i32 = "tc_sherpa_synth_len"
+    fn take_samples(@ptr mut dst: [f32], dst_cap: i32, mut out_sr: i32) -> i32 = "tc_sherpa_take_samples"
+    fn shutdown() = "tc_sherpa_shutdown"
+}
+
+pub fn kokoro_speaker_id(voice_id: str) -> i32 {
+    let bare = std.text.ascii_lower_str(voice_id.trim())
+    if (bare.starts_with("kokoro:")) {
+        bare = bare[7..bare.len()].clone()
+    } else if (bare.starts_with("kokoro_intl:")) {
+        bare = bare[12..bare.len()].clone()
+    }
+    match (bare) {
+        "af_alloy" => 0
+        "af_aoede" => 1
+        "af_bella" => 2
+        "af" => 3
+        "af_heart" => 3
+        "af_jessica" => 4
+        "af_kore" => 5
+        "af_nicole" => 6
+        "af_nova" => 7
+        "af_river" => 8
+        "af_sarah" => 9
+        "af_sky" => 10
+        "am_adam" => 11
+        "am_echo" => 12
+        "am_eric" => 13
+        "am_fenrir" => 14
+        "am_liam" => 15
+        "am_michael" => 16
+        "am_onyx" => 17
+        "am_puck" => 18
+        "am_santa" => 19
+        "bf_alice" => 20
+        "bf_emma" => 21
+        "bf_isabella" => 22
+        "bf_lily" => 23
+        "bm_daniel" => 24
+        "bm_fable" => 25
+        "bm_george" => 26
+        "bm_lewis" => 27
+        "ef_dora" => 28
+        "em_alex" => 29
+        "ff_siwis" => 30
+        _ => 3
+    }
+}
+
+pub fn try_init_local(num_threads: i32) -> bool needs { SherpaSys } {
+    SherpaSys.init(num_threads) != 0
+}
+
+pub fn is_local_ready() -> bool needs { SherpaSys } {
+    SherpaSys.is_ready() != 0
+}
+
+pub fn shutdown_local() needs { SherpaSys } {
+    SherpaSys.shutdown()
+}
+
+// Synthesizes mono f32 PCM cleanly into a Blood-owned Vec<f32> (zero std.Unsafe!).
+pub fn synth_local(text: str, voice_id: str, speed: f32) -> Option<(u32, Vec<f32>)> needs { SherpaSys } {
+    if (SherpaSys.is_ready() == 0 || text.trim().is_empty()) {
+        return .None
+    }
+    let sid = kokoro_speaker_id(voice_id)
+    let len = provide { std.mem.Arena } {
+        let ctext = std.ffi.CStr.from_str(text) catch { _ => return .None }
+        SherpaSys.synth_len(ctext, sid, speed)
+    }
+    if (len <= 0) {
+        return .None
+    }
+    let n = len.to_u64()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let out_sr: i32 = 24000
+    let dst = out.items.slice_mut(0, n)
+    let copied = SherpaSys.take_samples(mut dst, len, mut out_sr)
+    if (copied <= 0) {
+        return .None
+    }
+    .Some((out_sr.to_u32(), out))
+}
+
+test "kokoro speaker id mapping matches Go KnownKokoroV10Voices" {
+    assert kokoro_speaker_id("af_alloy") == 0
+    assert kokoro_speaker_id("af_heart") == 3
+    assert kokoro_speaker_id("af") == 3
+    assert kokoro_speaker_id("am_adam") == 11
+    assert kokoro_speaker_id("bf_emma") == 21
+    assert kokoro_speaker_id("bm_george") == 26
+    assert kokoro_speaker_id("kokoro_intl:ff_siwis") == 30
+    assert kokoro_speaker_id("unknown_voice") == 3
+}

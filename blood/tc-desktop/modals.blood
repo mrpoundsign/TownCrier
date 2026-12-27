@@ -1,0 +1,76 @@
+namespace tc_desktop
+
+// Native ui.kit.dialog modals (Quick Jump Ctrl+K, Viewer Mod Modal, New Bot Action,
+// Template Help, About) + floating ui.kit.toast notification.
+
+pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let text = st_text(mut v)
+    let muted = st_muted(mut v)
+    let accent = st_accent(mut v)
+    let pill_sky = st_pill_sky(mut v)
+    let pill_idle = st_pill_idle(mut v)
+    let prio_btn = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }
+
+    // Viewer Mod Modal
+    let vw_open = s.editing_viewer_idx is .Some(_)
+    ui.kit.dialog(mut v, "dlg_viewer", vw_open, "Viewer Voice & Moderation", .Dark, .CloseViewerModal) { mut v =>
+        if (s.editing_viewer_idx is .Some(idx)) {
+            if (idx < s.viewers.len()) {
+                let vw = s.viewers[idx]
+                v.text("vu", "${vw.user} (${vw.platform})", accent)
+                v.button_styled("vv", "Voice Override: ${vw.voice} (click to cycle)", pill_idle, .CycleViewerVoice(idx))
+                ui.kit.slider(mut v, "vp", "Pitch Offset: ${vw.pitch_st} semitones", vw.pitch_st.to_f32(), ui.kit.SliderSpec { min: -12.0, max: 12.0, step: 1.0, width: 260.0 }, .Dark, { p => DesktopMsg.SetViewerPitch(p) })
+                ui.kit.switch(mut v, "vm", "Mute Viewer TTS", vw.muted, .ToggleViewerMute(idx), .Dark)
+                ui.kit.button(mut v, "vclose", "Done", prio_btn, .Dark, .CloseViewerModal)
+            }
+        }
+    }
+
+    // New Bot Action Modal
+    ui.kit.dialog(mut v, "dlg_new_act", s.show_new_action_modal, "Create New Bot Action", .Dark, .CloseNewActionModal) { mut v =>
+        v.field("na_in", "Action name...", s.new_action_name, ui.FieldSpec {}, { move t => DesktopMsg.SetNewActionName(t) })
+        v.row("na_btns", ui.Box.row(8.0)) { mut v =>
+            ui.kit.button(mut v, "na_ok", "Create", prio_btn, .Dark, .CreateNewAction)
+            v.button_styled("na_cancel", "Cancel", pill_idle, .CloseNewActionModal)
+        }
+    }
+
+    // Quick Jump Modal (Ctrl+K)
+    ui.kit.dialog(mut v, "dlg_jump", s.show_quick_jump, "Quick Jump (Ctrl+K)", .Dark, .ToggleQuickJump) { mut v =>
+        v.text("qj_h", "Jump directly to any view:", muted)
+        v.row("qj_r1", ui.Box.row(6.0)) { mut v =>
+            v.button_styled("j_d", "Dashboard", pill_sky, .SelectTab(.Dashboard))
+            v.button_styled("j_b", "Bot Studio", pill_idle, .SelectTab(.Bot))
+            v.button_styled("j_v", "Viewers", pill_idle, .SelectTab(.Viewers))
+            v.button_styled("j_l", "Logs", pill_idle, .SelectTab(.Logs))
+            v.button_styled("j_s", "Settings", pill_idle, .SelectTab(.Settings))
+        }
+        v.row("qj_r2", ui.Box.row(6.0)) { mut v =>
+            v.button_styled("j_pl", "Plugins", pill_idle, .SelectSettings(.Plugins))
+            v.button_styled("j_ov", "OBS Overlays", pill_idle, .SelectSettings(.ObsOverlays))
+            v.button_styled("j_au", "Audio & Spatial", pill_idle, .SelectSettings(.AudioSpatial))
+        }
+    }
+
+    // Template Variables Help
+    ui.kit.dialog(mut v, "dlg_vars", s.show_template_help, "Template Variables Help", .Dark, .ToggleTemplateHelp) { mut v =>
+        v.text("tv1", "{{user}} / %user% — Triggering viewer display name", text)
+        v.text("tv2", "{{text}} / %rawInput% — Message or command arguments", text)
+        v.text("tv3", "%shoutouts% — Global persistent variable (bsqlite)", accent)
+        v.text("tv4", "%session_subs% — Current stream session counter", accent)
+    }
+
+    // About Modal
+    ui.kit.dialog(mut v, "dlg_about", s.show_about, "About TownCrier (Blood v0.0.25)", .Dark, .ToggleAbout) { mut v =>
+        v.text("ab1", "Native GPU-accelerated desktop app written in Blood v0.0.25.", text)
+        v.text("ab2", "22 workspace packages · 79+ verified native tests · 0 lint findings", accent)
+        v.text("ab3", "Shortcuts: Esc = Panic Mute | Ctrl+K = Quick Jump | F11 = Fullscreen | Ctrl+Q = Quit", muted)
+        v.text("ab4", "Audio parity: 0.0 max diff on chimes, pan, 8/8 presets, 4/4 earcons", muted)
+    }
+
+    // Toast notification
+    if (!s.toast_msg.is_empty()) {
+        let tone: ui.kit.FeedbackTone = if (s.toast_is_err) { .Danger } else { .Ok }
+        ui.kit.toast(mut v, "app_toast", tone, s.toast_msg, "Dismiss", .Dark, .Some(.DismissToast))
+    }
+}
