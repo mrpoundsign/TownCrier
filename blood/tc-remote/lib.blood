@@ -190,6 +190,24 @@ fn opt_json_u64_2(cur: std.json.Cursor, k1: str, k2: str) -> Option<u64> {
     try { .Some(cur.field(k1)?.field(k2)?.as_u64()?) } catch { _ => .None }
 }
 
+fn opt_json_str_array(cur: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr_opt: Option<std.json.Cursor> = try { .Some(cur.field(key)?) } catch { _ => .None }
+    if (arr_opt is .Some(arr)) {
+        let idx: u64 = 0
+        while (idx < 512) {
+            let item_opt: Option<str> = try { .Some(arr.index(idx)?.as_str()?) } catch { _ => .None }
+            if (item_opt is .Some(s)) {
+                if (!s.is_empty()) { out.push(s) }
+                idx += 1
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_worker_info_json(raw: [u8]) -> WorkerInfo {
     let info = WorkerInfo {}
     let cur = std.json.Cursor.new(raw)
@@ -202,6 +220,8 @@ pub fn parse_worker_info_json(raw: [u8]) -> WorkerInfo {
     if (opt_json_str2(cur, "gpu", "name") is .Some(v)) { info.gpu_name = v }
     if (opt_json_u64_2(cur, "gpu", "vram_used_mb") is .Some(v)) { info.vram_used_mb = v.to_i64() }
     if (opt_json_u64_2(cur, "gpu", "vram_total_mb") is .Some(v)) { info.vram_total_mb = v.to_i64() }
+    info.loaded_families = opt_json_str_array(cur, "loaded_families")
+    info.voices = opt_json_str_array(cur, "voices")
     info
 }
 
@@ -263,6 +283,46 @@ pub fn translate_remote(call: RemoteTranslateCall) -> RemoteTranslateResp needs 
     resp.json<RemoteTranslateResp>()?
 }
 
+@derive(Eq, Show)
+pub struct RemoteSttCall {
+    pub base_url: str
+    pub bearer_token: str = ""
+    pub sample_rate: u32 = 16000u32
+    pub samples: Vec<f32> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RemoteSttResp {
+    pub text: str = ""
+    pub raw_text: str = ""
+    pub detected_lang: str = ""
+    pub provider: str = ""
+}
+
+pub fn encode_f32_le_vec(samples: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(samples.len() * 4)
+    for s in samples {
+        b.push_u32_le(std.f32.to_bits(s))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn transcribe_remote(call: RemoteSttCall) -> RemoteSttResp needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${normalize_base_url(call.base_url)}/v1/stt/transcribe"
+    let raw = encode_f32_le_vec(call.samples.view_of())
+    let req = http.ClientRequest.post(url)
+        .with_header("X-TownCrier-Sample-Rate", "${call.sample_rate}")?
+        .with_header("X-TownCrier-Audio-Format", "f32le")?
+        .with_bytes_body(move raw)
+    let authed = if (!call.bearer_token.trim().is_empty()) {
+        req.with_bearer(call.bearer_token.trim())?
+    } else {
+        req
+    }
+    let resp = http.Client.execute(authed)?.filter_status_ok()?
+    resp.json<RemoteSttResp>()?
+}
+
 test "circuit breaker opens after threshold and recovers after cooldown" {
     let cb = CircuitBreaker { max_failures: 3, cooldown_ms: 10000 }
     assert cb.allow(0)
@@ -302,13 +362,15 @@ test "remote worker /v1/info, /v1/tts/synthesize pcm frame, and /v1/translate" {
     assert decoded.samples[2] == -0.5
 
     let info_json = """
-{"state":"ready","message":"Ready","provider":"TTS: Kokoro-82M (cuda)","capabilities":{"tts":true,"stt":true,"translate":true},"gpu":{"name":"RTX 2070 SUPER","vram_used_mb":5632,"vram_total_mb":8192}}
+{"state":"ready","message":"Ready","provider":"TTS: Kokoro-82M (cuda)","capabilities":{"tts":true,"stt":true,"translate":true},"gpu":{"name":"RTX 2070 SUPER","vram_used_mb":5632,"vram_total_mb":8192},"loaded_families":["kokoro","supertonic"],"voices":["af_heart","bm_george","supertonic:f1"]}
 """
     let info = parse_worker_info_json(std.bytes.of_str(info_json).view_of())
     assert info.state == "ready"
     assert info.tts_ready && info.stt_ready && info.translate_ready
     assert info.gpu_name == "RTX 2070 SUPER"
     assert info.vram_used_mb == 5632 && info.vram_total_mb == 8192
+    assert info.loaded_families.len() == 2 && info.loaded_families[1] == "supertonic"
+    assert info.voices.len() == 3 && info.voices[2] == "supertonic:f1"
 
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/info", 200, info_json)
@@ -324,5 +386,13 @@ test "remote worker /v1/info, /v1/tts/synthesize pcm frame, and /v1/translate" {
             force_translate: true
         })?
         assert tr.translated_text == "Good play!"
+
+        http.ClientStubCtrl.on_post("/v1/stt/transcribe", 200, "{\"text\":\"computer mute\",\"detected_lang\":\"en\",\"provider\":\"vulkan\"}")
+        let stt = transcribe_remote(RemoteSttCall {
+            base_url: "http://192.168.86.125:8770"
+            sample_rate: 16000u32
+            samples: [0.0, 0.1, -0.1, 0.0]
+        })?
+        assert stt.text == "computer mute" && stt.detected_lang == "en"
     }
 }

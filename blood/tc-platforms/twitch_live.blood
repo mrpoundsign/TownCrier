@@ -41,9 +41,11 @@ pub fn build_twitch_login_lines(cfg: TwitchLiveConfig) -> Vec<str> {
 }
 
 // Runs a live Twitch IRC WebSocket session until stop_flag becomes true or connection closes.
+// Reads optional outbound chat lines from `out_rx` (sent as `PRIVMSG #<channel> :<text>`).
 pub fn run_twitch_live(
     cfg: TwitchLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
+    out_rx: std.sync.Channel<str>,
     on_status: |bool, str| -> (),
     on_event: |tc_chat.Event| -> (),
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
@@ -85,6 +87,19 @@ pub fn run_twitch_live(
     on_status(true, "Connected to #${ch}")
 
     while (!stop_flag.load(.Relaxed)) {
+        // Send any queued outbound chat messages (PRIVMSG)
+        for _ in 0..8 {
+            match (out_rx.try_recv()) {
+                .Ok(msg_text) => {
+                    let trimmed = msg_text.trim()
+                    if (!trimmed.is_empty() && !cfg.oauth_token.trim().is_empty()) {
+                        let sdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                        ws.send_text("PRIVMSG #${ch} :${trimmed}", sdl) catch { _ => () }
+                    }
+                }
+                _ => break
+            }
+        }
         let dl = (std.sys.Clock.now() / 1_000_000u64) + 250u64
         let ev_opt = ws.next_event(dl) catch {
             _ => {

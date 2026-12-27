@@ -1,6 +1,9 @@
 namespace tc_desktop
 
-// Full TownCrier Desktop App state model matching Go TownCrier & Rust tc-ui-*.
+// TownCrier Desktop App state model (Blood v0.0.25).
+// DesktopState.live_init() contains ZERO fake viewers, ZERO fake chat, ZERO fake totals,
+// ZERO fake plugins, ZERO fake connected statuses — everything comes from disk/SQLite/live I/O.
+// DesktopState.demo() exists solely for offline headless unit tests.
 
 @derive(Copy, Eq, Show)
 pub enum PrimaryTab {
@@ -138,17 +141,17 @@ pub fn TTSMode.label(m: TTSMode) -> str {
     }
 }
 
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct FeedEntry {
     pub id: str
     pub time_str: str
     pub platform: str
     pub user: str
     pub text: str
-    pub badge: str = ""      // "GIFT", "SUB", "SUPER CHAT", "ES->EN"
+    pub badge: str = ""
     pub voice: str = "af_heart"
     pub is_paid: bool = false
-    pub status: str = "Queued" // "Speaking", "Spoken", "Queued", "Bot Filtered", "Muted", "Moderated"
+    pub status: str = "Queued"
 }
 
 @derive(Eq, Show)
@@ -166,7 +169,11 @@ pub struct PlatformRow {
     pub id: str
     pub label: str
     pub channel: str
-    pub connected: bool = true
+    pub username: str = ""
+    pub oauth_token: str = ""
+    pub default_voice: str = ""
+    pub connected: bool = false
+    pub status_text: str = "Disconnected"
     pub speak_names: bool = true
     pub speak_emotes: bool = false
     pub speak_platform: bool = false
@@ -178,15 +185,17 @@ pub struct ActionItem {
     pub name: str
     pub group: str
     pub enabled: bool = true
-    pub steps: Vec<str> = []
+    pub steps: Vec<PersistedActionStep> = []
 }
 
 @derive(Eq, Show)
 pub struct TimerItem {
     pub name: str
-    pub interval_sec: i64
+    pub action_id: str = ""
+    pub interval_sec: i64 = 900
     pub enabled: bool = true
     pub ticks: u64 = 0
+    pub last_fired_ms: i64 = 0
 }
 
 @derive(Eq, Show)
@@ -209,54 +218,57 @@ pub enum DesktopMsg {
     SkipCurrent
     ClearQueue
     SetVolumeFloat(f32)
-    ToggleAutoSim
     Tick
-    // Dashboard feed & simulation
+    // Dashboard feed & manual speech
     SetTestInput(str)
     SpeakTestInput
-    InjectTwitch
-    InjectYouTubePaid
-    InjectTikTokGift
-    InjectKickEmote
-    InjectTranslated
-    InjectNightbot
-    InjectBotCmd
     OpenViewerByName(str)
-    // Logs
+    // Logs (real SQLite actions)
     SetLogSearch(str)
     PickLogPlatform(u64)
     TogglePaidOnly
-    AddStressLogs
+    ExportLogsJsonl
+    PruneOldLogs
     RedactLogRow(u64)
-    // Viewers modal & CRUD
+    // Viewers modal & CRUD (persisted to SQLite)
     SetViewerSearch(str)
     SetNewViewerName(str)
     AddViewer
     OpenViewerModal(u64)
     CloseViewerModal
     CycleViewerVoice(u64)
+    PrevViewerVoice(u64)
     SetViewerPitch(f32)
     ToggleViewerMute(u64)
-    // Bot Studio
+    // Bot Studio (real CRUD + real execution)
     SelectAction(u64)
     ToggleActionEnabled(u64)
+    DeleteSelectedAction
     OpenNewActionModal
     CloseNewActionModal
     SetNewActionName(str)
     CreateNewAction
     SetNewStepText(str)
-    AddSpeakStep
-    AddSoundStep
-    AddLogStep
+    SetNewStepTarget(str)
+    AddStepKind(str)
     MoveStepUp(u64)
     MoveStepDown(u64)
     DeleteStep(u64)
     RunBotDryRun
+    RunBotLive
     SetNewCmdTrigger(str)
     AddCommand
+    DeleteCommand(u64)
+    SetNewVoicePhrase(str)
+    AddVoiceTrigger
+    DeleteVoiceTrigger(u64)
     SetVoiceTestInput(str)
     RunVoiceTriggerTest
+    SetNewTimerName(str)
+    SetNewTimerSec(str)
+    AddTimer
     ToggleTimer(u64)
+    DeleteTimer(u64)
     SetNewVarName(str)
     SetNewVarValue(str)
     SaveBotVar
@@ -266,7 +278,8 @@ pub enum DesktopMsg {
     ToggleObsStream
     ToggleObsTtsMute
     ToggleObsMicMute
-    RunStreamerBotImport
+    SetSbFilePath(str)
+    ImportSbFile
     // Settings (all 10 sections)
     SetSettingsSearch(str)
     ToggleSpeakNames
@@ -278,7 +291,10 @@ pub enum DesktopMsg {
     ToggleStripAscii
     SetMaxDupWords(f32)
     SetCoalesceSec(f32)
-    TogglePlatformConn(u64)
+    SetPlatformChannel(u64, str)
+    SetPlatformUsername(u64, str)
+    SetPlatformOauth(u64, str)
+    TogglePlatformConnect(u64)
     TogglePlatformNames(u64)
     TogglePlatformEmotes(u64)
     TogglePlatformTag(u64)
@@ -289,6 +305,9 @@ pub enum DesktopMsg {
     SetNetguardUrl(str)
     TestNetguardUrl
     PickModelFamily(u64)
+    PickVoiceFamilyFilter(u64)
+    PrevDefaultVoice
+    NextDefaultVoice
     SetDefaultSpeed(f32)
     SetDefaultPitch(f32)
     CycleBlendA
@@ -310,9 +329,13 @@ pub enum DesktopMsg {
     SetOverlayChatW(f32)
     PickLikesMode(u64)
     RegenOverlayToken
-    ApproveNativePlugin
+    RescanPlugins
+    ApprovePlugin(u64)
+    SelectPluginForKv(u64)
+    SetPluginKvKey(str)
     SetPluginKvVal(str)
     SavePluginKv
+    LoadPluginKv
     ToggleRemoteEnabled
     SetRemoteUrl(str)
     SaveConfigToDisk
@@ -326,16 +349,14 @@ pub enum DesktopMsg {
     PlayEarconNow(tc_audio.EarconKind)
     RefreshAudioSinks
     CycleAudioSink
+    CycleMicSource
     TestTranslateRemote
     ProbeRemoteNow
     ToggleLocalSherpa
     LoadLocalSherpaNow
     SetTtsTestText(str)
-    CycleDefaultVoice
     TestDefaultVoiceNow
     TestBlendVoiceNow
-    SetTwitchChannel(str)
-    ToggleTwitchConnect
     SetObsHost(str)
     SetObsPortText(str)
     SetObsPassword(str)
@@ -348,54 +369,64 @@ pub struct DesktopState {
     pub settings_sec: SettingsSection = .GeneralRules
     pub tts_mode: TTSMode = .AlwaysOn
     pub volume: f32 = 0.85
-    pub mic_muted: bool = false
-    pub auto_sim: bool = false
+    pub mic_muted: bool = true
+    pub mic_level: f32 = 0.0
+    pub mic_status: str = "Mic: off"
+    pub mic_sources: Vec<str> = []
+    pub selected_mic_idx: u64 = 0
+    pub selected_mic: str = ""
+    pub active_subtitle: str = ""
     pub tick_count: u64 = 0
-    pub speak_progress: f32 = 0.35
-    pub vu_level: f32 = 0.42
-    pub current_user: str = "TheRealPixelKnight_TTV"
-    pub current_text: str = "That boss fight comeback was unreal!"
-    pub current_voice: str = "Bella — US Female · 1.05x"
-    pub is_speaking: bool = true
+    pub speak_progress: f32 = 0.0
+    pub vu_level: f32 = 0.0
+    pub current_user: str = "Idle"
+    pub current_text: str = "No active speech."
+    pub current_voice: str = "af_heart"
+    pub is_speaking: bool = false
     pub session: tc_app.Session = tc_app.Session.new()
-    pub now_ms: i64 = 10000
+    pub now_ms: i64 = 0
     pub seq: u64 = 0
-    // Session totals
-    pub total_bits: i64 = 500
-    pub total_diamonds: i64 = 5
-    pub total_usd: i64 = 10
-    pub total_subs: i64 = 1
-    pub total_follows: i64 = 1
+    // Real session totals (start at 0 in live_init)
+    pub total_bits: i64 = 0
+    pub total_diamonds: i64 = 0
+    pub total_usd: i64 = 0
+    pub total_subs: i64 = 0
+    pub total_follows: i64 = 0
     // Feed & filters
-    pub test_input: str = "Hello chat from Blood!"
+    pub test_input: str = ""
     pub feed: Vec<FeedEntry> = []
     pub log_search: str = ""
     pub log_plat_idx: u64 = 0
     pub paid_only: bool = false
-    // Viewers
+    // Viewers (from SQLite)
     pub viewer_search: str = ""
     pub new_viewer_name: str = ""
     pub viewers: Vec<ViewerRow> = []
     pub editing_viewer_idx: Option<u64> = .None
-    // Platforms
+    // Platforms (all disconnected until connected live)
     pub platforms: Vec<PlatformRow> = []
-    // Bot Studio
+    // Bot Studio (persisted)
     pub actions: Vec<ActionItem> = []
     pub selected_action_idx: u64 = 0
     pub show_new_action_modal: bool = false
     pub new_action_name: str = ""
-    pub new_step_text: str = "Hype in the chat!"
+    pub new_step_text: str = ""
+    pub new_step_target: str = ""
     pub bot_trace: Vec<str> = []
-    pub new_cmd_trigger: str = "!gg"
-    pub voice_test_input: str = "computer mute"
-    pub voice_test_result: str = "Ready to test wake-word triggers."
+    pub new_cmd_trigger: str = ""
+    pub new_voice_phrase: str = ""
+    pub voice_test_input: str = ""
+    pub voice_test_result: str = "No trigger tested yet."
+    pub new_timer_name: str = ""
+    pub new_timer_sec: str = "900"
     pub timers: Vec<TimerItem> = []
-    pub new_var_name: str = "counter"
-    pub new_var_value: str = "1"
-    pub obs_scene: str = "Main Scene"
+    pub new_var_name: str = ""
+    pub new_var_value: str = ""
+    pub obs_scene: str = ""
     pub obs_recording: bool = false
-    pub obs_streaming: bool = true
-    pub sb_import_status: str = "Load & import a sample Streamer.bot (.sb) zlib export."
+    pub obs_streaming: bool = false
+    pub sb_file_path: str = ""
+    pub sb_import_status: str = "Enter the path to a real Streamer.bot (.sb) export file."
     // Settings
     pub settings_search: str = ""
     pub max_dup_words: f32 = 2.0
@@ -405,32 +436,39 @@ pub struct DesktopState {
     pub netguard_url: str = "http://169.254.169.254/latest/meta-data/"
     pub netguard_result: str = "Enter a URL to validate SSRF safety."
     pub model_family_idx: u64 = 0
+    pub voice_family_filter_idx: u64 = 0
+    pub available_voices: Vec<str> = []
+    pub loaded_families: Vec<str> = []
     pub default_voice_idx: u64 = 0
     pub tts_test_text: str = "Hello! This is a TownCrier neural voice test."
-    pub default_speed: f32 = 1.05
+    pub default_speed: f32 = 1.0
     pub default_pitch: f32 = 0.0
     pub blend_a_idx: u64 = 0
     pub blend_b_idx: u64 = 1
     pub blend_ratio: f32 = 0.4
     pub preset_idx: u64 = 2
-    pub preset_preview_info: str = "Click 'Synthesize' to run real tc_audio preset DSP."
-    pub vad_mode_idx: u64 = 2
+    pub preset_preview_info: str = "Click 'Play Preset' to synthesize and play real tc_audio DSP."
+    pub vad_mode_idx: u64 = 1
     pub vad_threshold: f32 = 0.03
     pub vad_hangover_ms: f32 = 350.0
-    pub trans_enabled: bool = true
+    pub trans_enabled: bool = false
     pub target_lang_idx: u64 = 0
     pub trans_routing_idx: u64 = 0
-    pub detect_sample: str = "こんにちは世界！いい配信ですね"
+    pub detect_sample: str = ""
     pub overlay_chat_x: f32 = 0.05
     pub overlay_chat_y: f32 = 0.12
     pub overlay_chat_w: f32 = 0.38
-    pub likes_mode_idx: u64 = 1
-    pub overlay_token: str = "tc_b100d_9f2a4c"
-    pub plugin_trusted: bool = false
-    pub plugin_kv_val: str = "hello_from_ui"
-    pub plugin_kv_saved: str = "(not saved yet)"
+    pub likes_mode_idx: u64 = 0
+    pub overlay_token: str = "tc-blood-overlay"
+    // Real discovered plugins (from disk scan only)
+    pub discovered_plugins: Vec<tc_pluginhost.DiscoveredPlugin> = []
+    pub trusted_plugins: Map<str, str> = Map.new()
+    pub selected_plugin_idx: u64 = 0
+    pub plugin_kv_key: str = "greeting"
+    pub plugin_kv_val: str = ""
+    pub plugin_kv_saved: str = "(none)"
     pub remote_url: str = "http://192.168.86.125:8770"
-    // Live runtime state & outbound command queue (non-linear; drained by main.blood loop)
+    // Live runtime state & outbound command queue
     pub is_live: bool = false
     pub pending_cmds: Vec<RuntimeCmd> = []
     pub audio_ok: bool = false
@@ -442,20 +480,17 @@ pub struct DesktopState {
     pub remote_status: str = "LAN GPU: probing..."
     pub local_sherpa_enabled: bool = true
     pub local_sherpa_ready: bool = false
-    pub local_sherpa_status: str = "Local ONNX: checking..."
+    pub local_sherpa_status: str = "Local ONNX: standby"
     pub server_ok: bool = false
     pub server_port: u16 = 8765
     pub server_url: str = "http://127.0.0.1:8765"
-    pub twitch_channel: str = ""
-    pub twitch_connected: bool = false
-    pub twitch_status: str = "Twitch: disconnected"
     pub obs_host: str = "127.0.0.1"
     pub obs_port: u16 = 4455
     pub obs_port_text: str = "4455"
     pub obs_password: str = ""
     pub obs_connected: bool = false
     pub obs_status: str = "OBS: disconnected"
-    pub obs_scenes: Vec<str> = ["Main Scene", "Just Chatting", "Gaming", "BRB"]
+    pub obs_scenes: Vec<str> = []
     pub trans_result: str = ""
     // Modals & toast
     pub show_quick_jump: bool = false
@@ -463,7 +498,7 @@ pub struct DesktopState {
     pub show_template_help: bool = false
     pub toast_msg: str = ""
     pub toast_is_err: bool = false
-    pub status_text: str = "Monitoring Twitch (#pixelstreamer), YouTube, TikTok, and Kick · Ready."
+    pub status_text: str = "Ready."
 }
 
 pub fn voice_list() -> Vec<str> {
@@ -485,175 +520,349 @@ pub fn log_platform_labels() -> Vec<str> {
     ["All", "Twitch", "YouTube", "Kick", "TikTok"]
 }
 
-fn fmt_time(seq: u64) -> str {
-    let sec = (50 + seq * 7) % 60
-    let min = (41 + (50 + seq * 7) / 60) % 60
-    let ss = if (sec < 10) { "0${sec}" } else { "${sec}" }
-    let mm = if (min < 10) { "0${min}" } else { "${min}" }
-    "14:${mm}:${ss}"
+pub fn voice_family_labels() -> Vec<str> {
+    ["All", "Kokoro", "Supertonic", "Kitten", "Piper"]
 }
 
-pub fn DesktopState.demo() -> DesktopState {
+pub fn filtered_voices(s: DesktopState) -> Vec<str> {
+    let base = if (s.available_voices.len() > 0) { s.available_voices } else { voice_list() }
+    if (s.voice_family_filter_idx == 0) {
+        return base
+    }
+    let out: Vec<str> = []
+    for v in base {
+        let vl = std.text.ascii_lower_str(v)
+        let keep = match (s.voice_family_filter_idx) {
+            1 => vl.starts_with("af") || vl.starts_with("am") || vl.starts_with("bf") || vl.starts_with("bm") || vl.starts_with("kokoro")
+            2 => vl.starts_with("supertonic") || vl.starts_with("st_")
+            3 => vl.starts_with("kitten")
+            4 => vl.starts_with("piper")
+            _ => true
+        }
+        if (keep) { out.push(v.clone()) }
+    }
+    if (out.len() == 0) { base } else { out }
+}
+
+pub fn active_default_voice(s: DesktopState) -> str {
+    let v = s.session.config.base.global_chat_rules.default_voice.clone()
+    if (v.is_empty()) { "af_heart" } else { v }
+}
+
+pub fn format_step_label(st: PersistedActionStep) -> str {
+    match (st.kind) {
+        "speak" => "Speak TTS (${st.target}): \"${st.text}\""
+        "sound" => "Play Sound: ${st.target}"
+        "chat" => "Send Chat (${st.target}): \"${st.text}\""
+        "set_var" => "Set Var %${st.target}% = \"${st.value}\""
+        "obs_scene" => "OBS Set Scene: ${st.target}"
+        "obs_mute" => "OBS Set Mute: ${st.target} -> ${st.value}"
+        "http" => "HTTP GET: ${st.target}"
+        _ => "Log: \"${st.text}\""
+    }
+}
+
+pub fn action_item_to_bot(a: ActionItem) -> tc_bot.BotAction {
+    let subs: Vec<tc_bot.SubAction> = []
+    for st in a.steps {
+        match (st.kind) {
+            "speak" => subs.push(.SpeakTTS { text: st.text.clone(), voice_id: if (st.target.is_empty()) { "af_heart" } else { st.target.clone() } })
+            "sound" => subs.push(.PlaySound { preset_id: if (st.target.is_empty()) { "gentle_chime" } else { st.target.clone() } })
+            "chat" => subs.push(.SendChat { platform: if (st.target.is_empty()) { "twitch" } else { st.target.clone() }, text: st.text.clone() })
+            "set_var" => subs.push(.SetVar { scope: "global", name: st.target.clone(), value: st.value.clone() })
+            "obs_scene" => subs.push(.ObsSetScene { scene_name: st.target.clone() })
+            "obs_mute" => subs.push(.ObsSetMute { input_name: st.target.clone(), muted: st.value == "true" || st.value == "mute" })
+            "http" => subs.push(.HttpRequest { url: st.target.clone(), allow_private: false })
+            _ => subs.push(.Log { message: st.text.clone() })
+        }
+    }
+    tc_bot.BotAction {
+        id: a.id.clone()
+        name: a.name.clone()
+        enabled: a.enabled
+        sub_actions: subs
+    }
+}
+
+fn sync_bot_engine_from_state(mut s: DesktopState) {
+    s.session.bot_engine.actions.clear()
+    for a in s.actions {
+        s.session.bot_engine.register_action(action_item_to_bot(a))
+    }
+}
+
+fn fmt_hms_from_clock() -> str {
+    "live"
+}
+
+pub fn format_wall_hms() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let rfc = http.format_date(ts) // e.g. "Sun, 27 Dec 2026 10:46:49 GMT"
+    if (rfc.len() >= 25) {
+        let hh = std.num.parse_i64(rfc[17..19]) ?? 0
+        let mm = std.num.parse_i64(rfc[20..22]) ?? 0
+        let ss = std.num.parse_i64(rfc[23..25]) ?? 0
+        let off = std.sys.Clock.zone_offset(ts) catch { _ => 0 }
+        let total = (hh * 3600 + mm * 60 + ss + off) % 86400
+        let norm = if (total < 0) { total + 86400 } else { total }
+        let lh = norm / 3600
+        let lm = (norm % 3600) / 60
+        let ls = norm % 60
+        let hs = if (lh < 10) { "0${lh}" } else { "${lh}" }
+        let ms = if (lm < 10) { "0${lm}" } else { "${lm}" }
+        let sss = if (ls < 10) { "0${ls}" } else { "${ls}" }
+        return "${hs}:${ms}:${sss}"
+    }
+    "now"
+}
+
+fn hash_pan_for_user(user: str) -> f32 {
+    let h: u64 = 14695981039346656037u64
+    let lower = std.text.ascii_lower_str(user)
+    for i in 0..lower.len() {
+        h = (h ^ lower.byte(i).to_u64()) * 1099511628211u64
+    }
+    let bucket = (h % 101u64).to_f32() / 100.0 // 0.0 .. 1.0
+    (bucket * 1.5) - 0.75 // -0.75 .. +0.75
+}
+
+fn default_platforms_from_cfg(cfg: DesktopPersistedConfig) -> Vec<PlatformRow> {
+    if (cfg.platforms.len() >= 4) {
+        let out: Vec<PlatformRow> = []
+        for p in cfg.platforms {
+            out.push(PlatformRow {
+                id: p.id.clone(), label: p.label.clone(), channel: p.channel.clone()
+                username: p.username.clone(), oauth_token: p.oauth_token.clone()
+                default_voice: p.default_voice.clone()
+                connected: false, status_text: "Disconnected"
+                speak_names: p.speak_names, speak_emotes: p.speak_emotes, speak_platform: p.speak_platform
+            })
+        }
+        return out
+    }
+    [
+        PlatformRow { id: "twitch", label: "Twitch", channel: cfg.twitch_channel.clone(), username: cfg.twitch_username.clone(), oauth_token: cfg.twitch_oauth.clone(), connected: false, status_text: "Disconnected" }
+        PlatformRow { id: "youtube", label: "YouTube", channel: cfg.youtube_channel.clone(), connected: false, status_text: "Disconnected", speak_platform: true }
+        PlatformRow { id: "kick", label: "Kick", channel: cfg.kick_channel.clone(), connected: false, status_text: "Disconnected" }
+        PlatformRow { id: "tiktok", label: "TikTok", channel: cfg.tiktok_ws_url.clone(), connected: false, status_text: "Disconnected", speak_platform: true }
+    ]
+}
+
+// CLEAN live initialization — ZERO fake/placeholder viewers, totals, messages, plugins, or connections!
+pub fn DesktopState.live_init(
+    cfg: DesktopPersistedConfig,
+    saved_feed: Vec<FeedEntry>,
+    saved_viewers: Vec<ViewerRow>,
+    saved_vars: Vec<(str, str)>,
+    plugins: Vec<tc_pluginhost.DiscoveredPlugin>,
+) -> DesktopState {
     let s = DesktopState {}
-    s.session.bot_engine.register_action(tc_bot.BotAction {
-        id: "new_sub"
-        name: "New Sub Celebration"
-        sub_actions: [
-            tc_bot.SubAction.MathAdd { scope: "session", name: "session_subs", delta: 1 }
-            tc_bot.SubAction.ConditionalIf { var_name: "obs_scene", equals_val: "Gaming", then_text: "Hype sub during Gaming!" }
-            tc_bot.SubAction.SendChat { platform: "twitch", text: "Welcome %user% to the Pixel Crew! Sub #%session_subs%" }
-        ]
-    })
-    s.session.bot_engine.register_action(tc_bot.BotAction {
-        id: "shoutout"
-        name: "Shoutout"
-        sub_actions: [
-            tc_bot.SubAction.MathAdd { scope: "global", name: "shoutouts", delta: 1 }
-            tc_bot.SubAction.SpeakTTS { text: "Shoutout from %user%! Total: %shoutouts%.", voice_id: "bm_george" }
-            tc_bot.SubAction.ObsSetMute { input_name: "TownCrier TTS", muted: false }
-        ]
-    })
-    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-so", trigger: "!so", action_id: "shoutout", cooldown_ms: 1000 })
-    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-sub", trigger: "!sub", action_id: "new_sub", cooldown_ms: 1000 })
-    s.session.bot_engine.global_vars.insert("shoutouts", "14")
-    s.session.bot_engine.session_vars.insert("session_subs", "3")
-    s.session.bot_engine.session_vars.insert("obs_scene", "Gaming")
-    s.session.voice_triggers.push(tc_stt.VoiceTrigger { id: "vt-mute", phrase: "computer mute", action_id: "panic_mute" })
-    s.session.voice_triggers.push(tc_stt.VoiceTrigger { id: "vt-clear", phrase: "computer unmute", action_id: "clear_panic" })
-    s.session.obs_mute.connected = true
-
-    s.actions = [
-        ActionItem {
-            id: "new_sub", name: "New Sub Celebration", group: "Community & Shoutouts", enabled: true
-            steps: [
-                "Inc Var (Session): session_subs += 1"
-                "If \"obs_scene\" Equals \"Gaming\" (Then: hype alert)"
-                "Send Chat (Twitch): \"Welcome %user% to the Pixel Crew!\""
-            ]
-        }
-        ActionItem {
-            id: "shoutout", name: "Shoutout", group: "Community & Shoutouts", enabled: true
-            steps: [
-                "Inc Var (Global): shoutouts += 1"
-                "Speak TTS (bm_george): \"Shoutout from %user%!\""
-                "OBS Set Mute: TownCrier TTS -> unmuted"
-            ]
-        }
-        ActionItem {
-            id: "scene_brb", name: "Switch to BRB Scene", group: "OBS & Scenes", enabled: true
-            steps: [
-                "Play Sound: gentle_chime"
-                "OBS Set Scene: BRB"
-                "Log: switched to BRB"
-            ]
-        }
-    ]
-    s.timers = [
-        TimerItem { name: "Hydration Reminder", interval_sec: 1800, enabled: true, ticks: 2 }
-        TimerItem { name: "Social Links Shout", interval_sec: 900, enabled: true, ticks: 5 }
-        TimerItem { name: "Discord Promo", interval_sec: 2700, enabled: false, ticks: 0 }
-    ]
-
-    let _ = s.session.plugins.register(
-        tc_proto.PluginManifest { id: "wasm-greeter", name: "WASM Greeter", version: "1.0.0", backend: .Wasm, capabilities: ["chat.read", "tts.speak"] },
-        "", s.session.config.plugins,
-    )
-    let _ = s.session.plugins.register(
-        tc_proto.PluginManifest { id: "native-echo", name: "Native Echo", version: "1.2.0", backend: .Native, capabilities: ["ui.tab", "overlay.routes.v1"] },
-        "a3f9c120d8e4b771", s.session.config.plugins,
-    )
-
-    s.viewers = [
-        ViewerRow { user: "TheRealPixelKnight_TTV", platform: "Twitch", voice: "af_bella", pitch_st: 0, muted: false, messages: 42 }
-        ViewerRow { user: "CyberpunkSynthwaveDev", platform: "YouTube", voice: "bm_george", pitch_st: 1, muted: false, messages: 19 }
-        ViewerRow { user: "YukiPixel", platform: "TikTok", voice: "bf_emma", pitch_st: 2, muted: false, messages: 11 }
-        ViewerRow { user: "CommandCenterModerator", platform: "Kick", voice: "am_adam", pitch_st: -1, muted: false, messages: 27 }
-        ViewerRow { user: "SorenDev", platform: "YouTube", voice: "st_f1", pitch_st: 0, muted: false, messages: 8 }
-    ]
-    s.platforms = [
-        PlatformRow { id: "twitch", label: "Twitch", channel: "#pixelstreamer", connected: true, speak_names: true, speak_emotes: false, speak_platform: false }
-        PlatformRow { id: "youtube", label: "YouTube", channel: "@pixelstreamer", connected: true, speak_names: true, speak_emotes: false, speak_platform: true }
-        PlatformRow { id: "kick", label: "Kick", channel: "pixelstreamer", connected: true, speak_names: true, speak_emotes: true, speak_platform: false }
-        PlatformRow { id: "tiktok", label: "TikTok", channel: "@pixelstreamer", connected: true, speak_names: true, speak_emotes: false, speak_platform: true }
-    ]
-
-    // Rich pre-seeded Live Activity Feed matching docs/screenshots/dashboard.png
-    s.feed = [
-        FeedEntry { id: "f1", time_str: "14:41:50", platform: "twitch", user: "TheRealPixelKnight_TTV", text: "That boss fight comeback was unreal!", voice: "af_bella", is_paid: false, status: "Speaking" }
-        FeedEntry { id: "f2", time_str: "14:41:25", platform: "youtube", user: "CyberpunkSynthwaveDev", text: "Voice zoom command timed right on the finisher was comedy gold.", voice: "bm_george", is_paid: false, status: "Spoken" }
-        FeedEntry { id: "f3", time_str: "14:41:00", platform: "tiktok", user: "YukiPixel", text: "Sent 5x Galaxy Rose!", badge: "GIFT", voice: "bf_emma", is_paid: true, status: "Spoken" }
-        FeedEntry { id: "f4", time_str: "14:40:30", platform: "kick", user: "CommandCenterModerator", text: "Remember to hydrate! Sound mix is super crisp today.", voice: "am_adam", is_paid: false, status: "Spoken" }
-        FeedEntry { id: "f5", time_str: "14:39:45", platform: "twitch", user: "CountessVonStreamington", text: "Subscribed at Tier 1!", badge: "SUB", voice: "af_heart", is_paid: true, status: "Spoken" }
-        FeedEntry { id: "f6", time_str: "14:39:00", platform: "twitch", user: "MateoGG", text: "What an incredible play!", badge: "ES->EN", voice: "bm_george", is_paid: false, status: "Spoken" }
-        FeedEntry { id: "f7", time_str: "14:38:30", platform: "youtube", user: "SorenDev", text: "Cleanest boss rush run all week, keep pushing!", badge: "SUPER CHAT", voice: "st_f1", is_paid: true, status: "Spoken" }
-    ]
-    let _ = s.session.queue.enqueue(tc_queue.SpeechItem { id: "q1", text: "Hype run tonight!", voice_id: "af_heart", enqueued_at_ms: 10000, priority: 1, is_paid_event: false })
-    let _ = s.session.queue.enqueue(tc_queue.SpeechItem { id: "q2", text: "SorenDev sent SuperChat!", voice_id: "bm_george", enqueued_at_ms: 10000, priority: 0, is_paid_event: true })
-    s.session.processed_events = 7
-    s.bot_trace = ["Click 'Test Run' to execute the selected action in dry-run mode."]
-    s
-}
-
-pub fn DesktopState.live_init(cfg: DesktopPersistedConfig, saved_feed: Vec<FeedEntry>) -> DesktopState {
-    let s = DesktopState.demo()
     s.is_live = true
+    s.available_voices = voice_list()
     s.volume = std.num.clamp(cfg.volume, 0.0, 1.0)
     s.tts_mode = TTSMode.from_index(cfg.tts_mode_idx)
     s.session.tts_enabled = s.tts_mode != .AlwaysOff
+    s.session.config.base.global_chat_rules.default_voice = if (cfg.default_voice.is_empty()) { "af_heart" } else { cfg.default_voice.clone() }
     s.default_speed = std.num.clamp(cfg.default_speed, 0.6, 2.0)
+    s.default_pitch = std.num.clamp(cfg.default_pitch, -12.0, 12.0)
+    s.blend_ratio = std.num.clamp(cfg.blend_ratio, 0.0, 1.0)
+    s.session.config.spatial.enabled = cfg.spatial_enabled
+    s.session.config.spatial.room_ambience = std.num.clamp(cfg.spatial_ambience, 0.0, 1.0)
     s.session.config.remote.enabled = cfg.remote_enabled
     s.remote_url = cfg.remote_url.clone()
     s.local_sherpa_enabled = cfg.local_sherpa_enabled
     s.selected_sink = cfg.audio_sink.clone()
-    s.twitch_channel = cfg.twitch_channel.clone()
+    s.selected_mic = cfg.mic_source.clone()
+    s.mic_muted = !cfg.mic_enabled
+    s.vad_mode_idx = cfg.vad_mode_idx
+    s.vad_threshold = std.num.clamp(cfg.vad_threshold, 0.01, 0.30)
+    s.vad_hangover_ms = std.num.clamp(cfg.vad_hangover_ms, 50.0, 1000.0)
     s.obs_host = cfg.obs_host.clone()
     s.obs_port = cfg.obs_port
     s.obs_port_text = "${cfg.obs_port}"
     s.obs_password = cfg.obs_password.clone()
     s.server_port = cfg.server_port
     s.overlay_token = cfg.overlay_token.clone()
+    s.overlay_chat_x = std.num.clamp(cfg.overlay_chat_x, 0.0, 0.70)
+    s.overlay_chat_y = std.num.clamp(cfg.overlay_chat_y, 0.0, 0.70)
+    s.overlay_chat_w = std.num.clamp(cfg.overlay_chat_w, 0.20, 0.80)
+    s.likes_mode_idx = cfg.likes_mode_idx
     s.trans_enabled = cfg.trans_enabled
+    let ls = lang_list()
+    for i in 0..ls.len() {
+        if (ls[i] == cfg.target_lang) { s.target_lang_idx = i }
+    }
+    s.trans_routing_idx = cfg.trans_routing_idx
     s.session.config.base.global_chat_rules.speak_names = cfg.speak_names
     s.session.config.base.global_chat_rules.speak_emotes = cfg.speak_emotes
     s.session.config.base.global_chat_rules.speak_platform_name = cfg.speak_platform
+    s.session.config.base.global_chat_rules.deduplicate_emotes = cfg.dedupe_emotes
+    s.max_dup_words = std.num.clamp(cfg.max_dup_words, 0.0, 5.0)
+    s.coalesce_sec = std.num.clamp(cfg.coalesce_sec, 0.0, 60.0)
     s.session.config.bots.ignore_known_bots = cfg.ignore_known_bots
-    s.session.queue.events.clear()
-    s.session.queue.chat.clear()
-    s.is_speaking = false
-    s.speak_progress = 0.0
-    s.vu_level = 0.0
-    s.current_user = "Ready"
-    s.current_text = "Type text below or click + Twitch / + YT $20 to hear real speech!"
-    if (saved_feed.len() > 0) {
-        s.feed = saved_feed.clone()
+    s.session.config.safety.filter_zalgo = cfg.filter_zalgo
+    s.session.config.safety.filter_ascii_art = cfg.filter_ascii
+    s.session.config.base.global_chat_rules.blocked_words = cfg.blocked_words.clone()
+    s.session.config.bots.custom_bots = cfg.custom_bots.clone()
+    for cb in cfg.custom_bots {
+        let _ = s.session.bots.custom_bots.insert(std.text.ascii_lower_str(cb))
     }
-    s.status_text = "Live runtime starting (PulseAudio + LAN GPU + Local ONNX + HTTP :${cfg.server_port})..."
+
+    s.platforms = default_platforms_from_cfg(cfg)
+    s.feed = saved_feed.clone()
+    s.viewers = saved_viewers.clone()
+    for (k, val) in saved_vars {
+        s.session.bot_engine.global_vars.insert(k.clone(), val.clone())
+    }
+    for pa in cfg.actions {
+        s.actions.push(ActionItem {
+            id: pa.id.clone(), name: pa.name.clone(), group: pa.group.clone()
+            enabled: pa.enabled, steps: pa.steps.clone()
+        })
+    }
+    sync_bot_engine_from_state(mut s)
+    for pc in cfg.commands {
+        s.session.bot_engine.register_command(tc_bot.CommandDef {
+            id: pc.id.clone(), trigger: pc.trigger.clone(), action_id: pc.action_id.clone()
+            cooldown_ms: pc.cooldown_ms, enabled: pc.enabled
+        })
+    }
+    for pt in cfg.timers {
+        s.timers.push(TimerItem {
+            name: pt.name.clone(), action_id: pt.action_id.clone()
+            interval_sec: pt.interval_sec, enabled: pt.enabled, ticks: 0, last_fired_ms: 0
+        })
+    }
+    for pv in cfg.voice_triggers {
+        s.session.voice_triggers.push(tc_stt.VoiceTrigger {
+            id: pv.id.clone(), phrase: pv.phrase.clone(), action_id: pv.action_id.clone(), cooldown_ms: pv.cooldown_ms
+        })
+    }
+    for pin in cfg.trusted_plugins {
+        s.trusted_plugins.insert(pin.plugin_id.clone(), pin.sha256_hex.clone())
+    }
+    s.discovered_plugins = plugins.clone()
+    s.status_text = "Starting live services (PulseAudio + LAN GPU + HTTP :${cfg.server_port})..."
     s
 }
 
-fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
+// Offline unit-test fixture ONLY (never used in live runtime!).
+pub fn DesktopState.demo() -> DesktopState {
+    let s = DesktopState {}
+    s.available_voices = voice_list()
+    s.platforms = default_platforms_from_cfg(DesktopPersistedConfig {})
+    s.actions = [
+        ActionItem {
+            id: "shoutout", name: "Shoutout", group: "Community", enabled: true
+            steps: [
+                PersistedActionStep { kind: "speak", target: "bm_george", text: "Shoutout from %user%!" }
+                PersistedActionStep { kind: "sound", target: "gentle_chime" }
+            ]
+        }
+    ]
+    sync_bot_engine_from_state(mut s)
+    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-so", trigger: "!so", action_id: "shoutout", cooldown_ms: 1000 })
+    s.timers = [TimerItem { name: "Hydration", action_id: "shoutout", interval_sec: 1800, enabled: false }]
+    s.viewers = [ViewerRow { user: "Alice", platform: "Twitch", voice: "af_heart", pitch_st: 0, muted: false, messages: 1 }]
+    s.feed = [FeedEntry { id: "f1", time_str: "test", platform: "twitch", user: "Alice", text: "Hello test!", voice: "af_heart", is_paid: false, status: "Spoken" }]
+    s
+}
+
+pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
     let ls = lang_list()
+    let vs = s.available_voices
+    let plats: Vec<PersistedPlatform> = []
+    for p in s.platforms {
+        plats.push(PersistedPlatform {
+            id: p.id.clone(), label: p.label.clone(), channel: p.channel.clone()
+            username: p.username.clone(), oauth_token: p.oauth_token.clone()
+            default_voice: p.default_voice.clone()
+            speak_names: p.speak_names, speak_emotes: p.speak_emotes, speak_platform: p.speak_platform
+        })
+    }
+    let acts: Vec<PersistedAction> = []
+    for a in s.actions {
+        acts.push(PersistedAction { id: a.id.clone(), name: a.name.clone(), group: a.group.clone(), enabled: a.enabled, steps: a.steps.clone() })
+    }
+    let cmds: Vec<PersistedCommand> = []
+    for c in s.session.bot_engine.commands {
+        cmds.push(PersistedCommand { id: c.id.clone(), trigger: c.trigger.clone(), action_id: c.action_id.clone(), cooldown_ms: c.cooldown_ms, enabled: c.enabled })
+    }
+    let tms: Vec<PersistedTimer> = []
+    for t in s.timers {
+        tms.push(PersistedTimer { name: t.name.clone(), action_id: t.action_id.clone(), interval_sec: t.interval_sec, enabled: t.enabled })
+    }
+    let vts: Vec<PersistedVoiceTrigger> = []
+    for vt in s.session.voice_triggers {
+        vts.push(PersistedVoiceTrigger { id: vt.id.clone(), phrase: vt.phrase.clone(), action_id: vt.action_id.clone(), cooldown_ms: vt.cooldown_ms })
+    }
+    let pins: Vec<PersistedTrustPin> = []
+    for k in s.trusted_plugins.keys_view() {
+        if (s.trusted_plugins.lookup(k) is .Some(h)) {
+            pins.push(PersistedTrustPin { plugin_id: k.clone(), sha256_hex: h.clone() })
+        }
+    }
+    let tw_ch = if (s.platforms.len() > 0) { s.platforms[0].channel.clone() } else { "" }
+    let tw_u = if (s.platforms.len() > 0) { s.platforms[0].username.clone() } else { "" }
+    let tw_o = if (s.platforms.len() > 0) { s.platforms[0].oauth_token.clone() } else { "" }
+    let yt_ch = if (s.platforms.len() > 1) { s.platforms[1].channel.clone() } else { "" }
+    let kk_ch = if (s.platforms.len() > 2) { s.platforms[2].channel.clone() } else { "" }
+    let tt_ch = if (s.platforms.len() > 3) { s.platforms[3].channel.clone() } else { "ws://127.0.0.1:21213" }
     DesktopPersistedConfig {
         volume: s.volume
         tts_mode_idx: s.tts_mode.index()
-        default_voice: s.session.config.base.global_chat_rules.default_voice.clone()
+        default_voice: active_default_voice(s)
         default_speed: s.default_speed
+        default_pitch: s.default_pitch
+        blend_a: if (vs.len() > 0) { vs[s.blend_a_idx % vs.len()].clone() } else { "af_heart" }
+        blend_b: if (vs.len() > 0) { vs[s.blend_b_idx % vs.len()].clone() } else { "bm_george" }
+        blend_ratio: s.blend_ratio
+        spatial_enabled: s.session.config.spatial.enabled
+        spatial_ambience: s.session.config.spatial.room_ambience
         remote_enabled: s.session.config.remote.enabled
         remote_url: s.remote_url.clone()
         local_sherpa_enabled: s.local_sherpa_enabled
         audio_sink: s.selected_sink.clone()
-        twitch_channel: s.twitch_channel.clone()
+        mic_source: s.selected_mic.clone()
+        mic_enabled: !s.mic_muted
+        vad_mode_idx: s.vad_mode_idx
+        vad_threshold: s.vad_threshold
+        vad_hangover_ms: s.vad_hangover_ms
+        twitch_channel: tw_ch
+        twitch_username: tw_u
+        twitch_oauth: tw_o
+        youtube_channel: yt_ch
+        kick_channel: kk_ch
+        tiktok_ws_url: tt_ch
         obs_host: s.obs_host.clone()
         obs_port: s.obs_port
         obs_password: s.obs_password.clone()
         server_port: s.server_port
         overlay_token: s.overlay_token.clone()
+        overlay_chat_x: s.overlay_chat_x
+        overlay_chat_y: s.overlay_chat_y
+        overlay_chat_w: s.overlay_chat_w
+        likes_mode_idx: s.likes_mode_idx
         trans_enabled: s.trans_enabled
         target_lang: ls[s.target_lang_idx % ls.len()].clone()
+        trans_routing_idx: s.trans_routing_idx
         speak_names: s.session.config.base.global_chat_rules.speak_names
         speak_emotes: s.session.config.base.global_chat_rules.speak_emotes
         speak_platform: s.session.config.base.global_chat_rules.speak_platform_name
+        dedupe_emotes: s.session.config.base.global_chat_rules.deduplicate_emotes
+        max_dup_words: s.max_dup_words
+        coalesce_sec: s.coalesce_sec
         ignore_known_bots: s.session.config.bots.ignore_known_bots
+        filter_zalgo: s.session.config.safety.filter_zalgo
+        filter_ascii: s.session.config.safety.filter_ascii_art
+        blocked_words: s.session.config.base.global_chat_rules.blocked_words.clone()
+        custom_bots: s.session.config.bots.custom_bots.clone()
+        platforms: plats
+        actions: acts
+        commands: cmds
+        timers: tms
+        voice_triggers: vts
+        trusted_plugins: pins
     }
 }
 
@@ -663,117 +872,76 @@ fn emit_cmd(mut s: DesktopState, move cmd: RuntimeCmd) {
     }
 }
 
-pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
-    match (move ev) {
-        .AudioStatus { ok, detail } => {
-            s.audio_ok = ok
-            s.audio_status = detail
-        }
-        .AudioNeedReconnect => ()
-        .AudioSinks(sinks) => {
-            s.audio_sinks = sinks
-        }
-        .VuUpdate { rms_l, rms_r, progress } => {
-            let _ = rms_r
-            s.vu_level = std.num.clamp(rms_l * 3.5, 0.0, 1.0)
-            s.speak_progress = std.num.clamp(progress, 0.0, 1.0)
-        }
-        .SpeechStarted { id, user, text, voice, backend } => {
-            s.is_speaking = true
-            s.speak_progress = 0.0
-            s.current_user = user
-            s.current_text = text
-            s.current_voice = "${backend}"
-            let _ = voice
-            for i in 0..s.feed.len() {
-                if (s.feed[i].id == id) {
-                    s.feed[i].status = "Speaking"
-                }
-            }
-        }
-        .SpeechFinished { id, interrupted } => {
-            s.is_speaking = false
-            s.vu_level = 0.0
-            s.speak_progress = if (interrupted) { 0.0 } else { 1.0 }
-            let final_st = if (interrupted) { "Skipped" } else { "Spoken" }
-            for i in 0..s.feed.len() {
-                if (s.feed[i].id == id) {
-                    s.feed[i].status = final_st.clone()
-                }
-            }
-        }
-        .RemoteStatus { ok, detail, gpu_name, provider } => {
-            let _ = gpu_name
-            let _ = provider
-            s.remote_ok = ok
-            s.remote_status = detail
-        }
-        .LocalSherpaStatus { ready, detail } => {
-            s.local_sherpa_ready = ready
-            s.local_sherpa_status = detail
-        }
-        .TranslationResult { ok, text, detail } => {
-            s.trans_result = if (ok) { "${text}  (${detail})" } else { detail }
-        }
-        .TwitchStatus { connected, detail } => {
-            s.twitch_connected = connected
-            s.twitch_status = detail.clone()
-            toast(mut s, detail, !connected && detail.contains("fail"))
-        }
-        .IncomingChat { id, platform, user, text, badge, is_paid } => {
-            let kind = if (is_paid) { tc_chat.EventKind.SuperChat } else { tc_chat.EventKind.Message }
-            ingest_ev(mut s, tc_chat.Event {
-                id: id, platform: platform, kind: kind, user_name: user.clone(), display_name: user, text: text
-            }, badge)
-        }
-        .ObsStatus { connected, detail } => {
-            s.obs_connected = connected
-            s.session.obs_mute.connected = connected
-            s.obs_status = detail
-        }
-        .ObsScenes(scenes) => {
-            if (scenes.len() > 0) {
-                s.obs_scenes = scenes
-            }
-        }
-        .ServerStatus { ok, port, url } => {
-            s.server_ok = ok
-            s.server_port = port
-            s.server_url = url
-        }
-        .ServerApiSpeak { text, voice } => {
-            let _ = voice
-            ingest_ev(mut s, tc_chat.Event {
-                id: "api-${s.seq}", platform: "twitch", user_name: "API", display_name: "REST API", text: text
-            }, "API")
-        }
-        .ServerApiPanicToggle => {
-            if (s.session.queue.panicked) {
-                s.session.clear_panic()
-                toast(mut s, "Panic cleared via REST API.", false)
-            } else {
-                s.session.panic_mute()
-                s.is_speaking = false
-                s.vu_level = 0.0
-                s.speak_progress = 0.0
-                toast(mut s, "PANIC MUTE via REST API!", true)
-            }
-        }
-        .ServerApiCycleMode => {
-            let next = (s.tts_mode.index() + 1) % 3
-            s.tts_mode = TTSMode.from_index(next)
-            s.session.tts_enabled = s.tts_mode != .AlwaysOff
-            toast(mut s, "TTS Mode -> ${s.tts_mode.label()}", false)
-        }
-        .ServerApiSetVolume(v) => {
-            s.volume = std.num.clamp(v, 0.0, 1.0)
-            s.session.player.set_volume(s.volume)
-        }
-        .ServerApiTriggerAction(key) => {
-            toast(mut s, "REST API triggered action: ${key}", false)
-        }
-        .Toast { msg, is_err } => toast(mut s, msg, is_err)
+fn dispatch_bot_effects(mut s: DesktopState) {
+    if (s.session.bot_engine.effects.len() == 0) {
+        return
     }
+    let effs = std.mem.take(mut s.session.bot_engine.effects)
+    for eff in effs {
+        match (eff) {
+            .Speak { text, voice_id } => {
+                s.seq += 1
+                let eid = "bot-${s.seq}"
+                emit_cmd(mut s, .Speak {
+                    id: eid, platform: "bot", user: "Bot", text: text.clone()
+                    voice: voice_id.clone(), speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                    gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+                })
+            }
+            .PlaySound(pid) => emit_cmd(mut s, .PlayPreset(pid.clone()))
+            .SendChat { platform, text } => {
+                if (platform == "twitch") {
+                    emit_cmd(mut s, .SendTwitchChat(text.clone()))
+                }
+            }
+            .ObsSetScene(sc) => {
+                s.obs_scene = sc.clone()
+                s.session.bot_engine.session_vars.insert("obs_scene", sc.clone())
+                emit_cmd(mut s, .ObsSetScene(sc.clone()))
+            }
+            .ObsSetMute { input_name, muted } => {
+                emit_cmd(mut s, .ObsSetMute { input_name: input_name.clone(), muted: muted })
+            }
+            .HttpGet { url, allow_private } => {
+                emit_cmd(mut s, .BotHttpGet { url: url.clone(), allow_private: allow_private })
+            }
+            .PersistVar { name, value } => {
+                emit_cmd(mut s, .SaveBotVar { name: name.clone(), value: value.clone() })
+            }
+        }
+    }
+}
+
+fn run_action_live(mut s: DesktopState, action_id: str, user_name: str, dry_run: bool) {
+    s.session.bot_engine.trace.clear()
+    s.session.bot_engine.effects.clear()
+    let lv: Map<str, str> = Map.new()
+    lv.insert("user", user_name.clone())
+    try {
+        s.session.bot_engine.run_action(action_id, mut lv, 0, dry_run)?
+    } catch {
+        tc_bot.BotError.ActionNotFound => s.bot_trace = ["[error] Action '${action_id}' not found."]
+        tc_bot.BotError.RecursionLimit => s.bot_trace = ["[error] Recursion limit hit!"]
+        tc_bot.BotError.BlockedUrl => s.bot_trace = ["[error] SSRF URL blocked by Netguard!"]
+    }
+    if (s.session.bot_engine.trace.len() > 0) {
+        let lines: Vec<str> = []
+        for st in s.session.bot_engine.trace {
+            lines.push("[${st.kind}] ${st.detail}")
+        }
+        s.bot_trace = lines
+    }
+    if (!dry_run) {
+        dispatch_bot_effects(mut s)
+    }
+}
+
+fn find_platform_idx(s: DesktopState, plat_id: str) -> Option<u64> {
+    let low = std.text.ascii_lower_str(plat_id)
+    for i in 0..s.platforms.len() {
+        if (s.platforms[i].id == low) { return .Some(i) }
+    }
+    .None
 }
 
 fn toast(mut s: DesktopState, msg: str, is_err: bool) {
@@ -782,7 +950,7 @@ fn toast(mut s: DesktopState, msg: str, is_err: bool) {
     s.status_text = msg.clone()
 }
 
-fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str) {
+fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: str) {
     s.now_ms += 1500
     s.seq += 1
     let plat = ev.platform.clone()
@@ -790,24 +958,74 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str) {
     let txt = ev.text.clone()
     let eid = "ev-${s.seq}"
     let paid = ev.is_paid_or_event()
-    let voice = s.session.config.base.global_chat_rules.default_voice.clone()
-    for vw in s.viewers {
-        if (std.text.ascii_lower_str(vw.user) == std.text.ascii_lower_str(user)) {
-            if (vw.muted) {
-                let next_feed: Vec<FeedEntry> = [
-                    FeedEntry {
-                        id: eid, time_str: fmt_time(s.seq), platform: plat
-                        user: user, text: txt, badge: badge.clone(), voice: voice, is_paid: paid, status: "Muted"
-                    }
-                ]
-                for row in s.feed { next_feed.push(row.clone()) }
-                s.feed = next_feed
-                return
-            }
-            voice = vw.voice.clone()
+
+    // Update REAL session totals from REAL platform events
+    match (ev.kind) {
+        .Cheer => s.total_bits += ev.amount.to_i64()
+        .Gift => s.total_diamonds += ev.amount.to_i64()
+        .SuperChat => s.total_usd += ev.amount.to_i64()
+        .Sub => s.total_subs += 1
+        .Follow => s.total_follows += 1
+        _ => ()
+    }
+
+    // Check matching Bot Command FIRST (executes real side effects!)
+    let cmd_hit = try {
+        s.session.bot_engine.match_and_run_command(user, txt, s.now_ms)?
+    } catch {
+        _ => false
+    }
+    if (cmd_hit) {
+        dispatch_bot_effects(mut s)
+    }
+
+    // Resolve voice: Viewer Override -> Platform Override -> Global Default
+    let voice = active_default_voice(s)
+    let pitch_st: i32 = s.default_pitch.to_i32()
+    let speak_names = s.session.config.base.global_chat_rules.speak_names
+    if (find_platform_idx(s, plat) is .Some(pi)) {
+        if (!s.platforms[pi].default_voice.is_empty()) {
+            voice = s.platforms[pi].default_voice.clone()
+        }
+        speak_names = s.platforms[pi].speak_names
+    }
+
+    // Auto-upsert viewer into SQLite & check mute/voice/pitch override
+    let found_idx: Option<u64> = .None
+    for i in 0..s.viewers.len() {
+        if (std.text.ascii_lower_str(s.viewers[i].user) == std.text.ascii_lower_str(user)) {
+            found_idx = .Some(i)
             break
         }
     }
+    let is_muted = false
+    if (found_idx is .Some(vi)) {
+        s.viewers[vi].messages += 1
+        is_muted = s.viewers[vi].muted
+        if (!s.viewers[vi].voice.is_empty()) { voice = s.viewers[vi].voice.clone() }
+        if (s.viewers[vi].pitch_st != 0) { pitch_st = s.viewers[vi].pitch_st }
+        emit_cmd(mut s, .UpsertViewer(s.viewers[vi].clone()))
+    } else {
+        let new_vw = ViewerRow {
+            user: user.clone(), platform: platform_label(plat), voice: voice.clone()
+            pitch_st: 0, muted: false, messages: 1
+        }
+        s.viewers.push(new_vw.clone())
+        emit_cmd(mut s, .UpsertViewer(new_vw))
+    }
+
+    if (is_muted) {
+        let next_feed: Vec<FeedEntry> = [
+            FeedEntry {
+                id: eid, time_str: time_str.clone(), platform: plat
+                user: user, text: txt, badge: badge.clone(), voice: voice, is_paid: paid, status: "Muted"
+            }
+        ]
+        for row in s.feed { next_feed.push(row.clone()) }
+        s.feed = next_feed
+        return
+    }
+
     let accepted = s.session.handle_event(move ev, s.now_ms)
     let st = if (accepted) {
         "Queued"
@@ -817,11 +1035,8 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str) {
         "Bot Filtered"
     }
     if (accepted && s.is_live && s.tts_mode != .AlwaysOff) {
-        let spoken = if (s.session.config.base.global_chat_rules.speak_names) {
-            "${user} says ${txt}"
-        } else {
-            txt.clone()
-        }
+        let spoken = if (speak_names) { "${user} says ${txt}" } else { txt.clone() }
+        let pan = if (s.session.config.spatial.enabled) { hash_pan_for_user(user) } else { 0.0 }
         emit_cmd(mut s, .Speak {
             id: eid.clone()
             platform: plat.clone()
@@ -829,44 +1044,188 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str) {
             text: spoken
             voice: voice.clone()
             speed: s.default_speed
+            pitch_st: pitch_st
             gain: 1.0
-            pan: 0.0
+            pan: pan
             is_paid: paid
+            auto_translate: s.trans_enabled
         })
     }
     let next_feed: Vec<FeedEntry> = [
         FeedEntry {
-            id: eid, time_str: fmt_time(s.seq), platform: plat
+            id: eid, time_str: time_str.clone(), platform: plat
             user: user, text: txt, badge: badge.clone(), voice: voice, is_paid: paid, status: st
         }
     ]
-    for row in s.feed {
-        next_feed.push(row.clone())
-    }
+    for row in s.feed { next_feed.push(row.clone()) }
     s.feed = next_feed
 }
 
-fn advance_queue(mut s: DesktopState) {
-    s.now_ms += 250
-    if (s.session.queue.dequeue_next(s.now_ms) is .Some(item)) {
-        s.is_speaking = true
-        s.speak_progress = 0.0
-        s.current_user = item.id.clone()
-        s.current_text = item.text.clone()
-        s.current_voice = "${item.voice_id} · ${item.speed}x"
-        s.vu_level = 0.72
-        s.status_text = "Speaking [${item.voice_id}] P${item.priority}: ${item.text}"
-    } else {
-        s.is_speaking = false
-        s.speak_progress = 0.0
-        s.vu_level = 0.04
+pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
+    match (move ev) {
+        .AudioStatus { ok, detail } => {
+            s.audio_ok = ok
+            s.audio_status = detail
+        }
+        .AudioNeedReconnect => ()
+        .AudioSinks(sinks) => s.audio_sinks = sinks
+        .MicSources(srcs) => s.mic_sources = srcs
+        .MicStatus { detail } => s.mic_status = detail
+        .MicLevel(rms) => s.mic_level = std.num.clamp(rms * 4.0, 0.0, 1.0)
+        .SubtitleUpdate { text } => s.active_subtitle = text
+        .VoiceTranscript { text, now_ms } => {
+            s.active_subtitle = text.clone()
+            if (s.session.handle_voice_transcript(text, now_ms) is .Some(aid)) {
+                if (aid == "panic_mute") {
+                    s.session.panic_mute()
+                    toast(mut s, "Voice trigger: PANIC MUTE", true)
+                } else if (aid == "clear_panic") {
+                    s.session.clear_panic()
+                    toast(mut s, "Voice trigger: Panic cleared", false)
+                } else {
+                    run_action_live(mut s, aid, "Voice", false)
+                    toast(mut s, "Voice trigger executed: ${aid}", false)
+                }
+            }
+        }
+        .VuUpdate { rms_l, rms_r, progress } => {
+            let _ = rms_r
+            s.vu_level = std.num.clamp(rms_l * 3.5, 0.0, 1.0)
+            s.speak_progress = std.num.clamp(progress, 0.0, 1.0)
+        }
+        .SpeechStarted { id, user, text, voice, backend } => {
+            let _ = voice
+            s.is_speaking = true
+            s.speak_progress = 0.0
+            s.current_user = user
+            s.current_text = text
+            s.current_voice = backend
+            for i in 0..s.feed.len() {
+                if (s.feed[i].id == id) { s.feed[i].status = "Speaking" }
+            }
+        }
+        .SpeechFinished { id, interrupted } => {
+            s.is_speaking = false
+            s.vu_level = 0.0
+            s.speak_progress = if (interrupted) { 0.0 } else { 1.0 }
+            let final_st = if (interrupted) { "Skipped" } else { "Spoken" }
+            for i in 0..s.feed.len() {
+                if (s.feed[i].id == id) { s.feed[i].status = final_st.clone() }
+            }
+        }
+        .TranslationApplied { id, translated_text, src_lang, dst_lang } => {
+            for i in 0..s.feed.len() {
+                if (s.feed[i].id == id) {
+                    s.feed[i].text = "${translated_text} [${src_lang}->${dst_lang}]"
+                    s.feed[i].badge = "${src_lang}->${dst_lang}"
+                }
+            }
+        }
+        .RemoteStatus { ok, detail, gpu_name, provider, voices, families } => {
+            let _ = gpu_name
+            let _ = provider
+            s.remote_ok = ok
+            s.remote_status = detail
+            if (voices.len() > 0) { s.available_voices = voices }
+            if (families.len() > 0) { s.loaded_families = families }
+        }
+        .LocalSherpaStatus { ready, detail } => {
+            s.local_sherpa_ready = ready
+            s.local_sherpa_status = detail
+        }
+        .TranslationResult { ok, text, detail } => {
+            s.trans_result = if (ok) { "${text}  (${detail})" } else { detail }
+        }
+        .PlatformStatus { platform, connected, detail } => {
+            if (find_platform_idx(s, platform) is .Some(pi)) {
+                s.platforms[pi].connected = connected
+                s.platforms[pi].status_text = detail.clone()
+            }
+            toast(mut s, "${platform}: ${detail}", !connected && detail.contains("fail"))
+        }
+        .IncomingChat { id, platform, user, text, badge, is_paid, time_str } => {
+            let kind = if (is_paid) { tc_chat.EventKind.SuperChat } else { tc_chat.EventKind.Message }
+            ingest_ev(mut s, tc_chat.Event {
+                id: id, platform: platform, kind: kind, user_name: user.clone(), display_name: user, text: text
+            }, badge, time_str)
+        }
+        .ObsStatus { connected, detail } => {
+            s.obs_connected = connected
+            s.session.obs_mute.connected = connected
+            s.obs_status = detail
+        }
+        .ObsScenes(scenes) => {
+            s.obs_scenes = scenes.clone()
+            if (scenes.len() > 0 && s.obs_scene.is_empty()) {
+                s.obs_scene = scenes[0].clone()
+            }
+        }
+        .PluginsScanned(list) => {
+            s.discovered_plugins = list
+        }
+        .PluginKvLoaded { value } => {
+            s.plugin_kv_saved = value
+        }
+        .LogsReloaded(rows) => {
+            s.feed = rows
+        }
+        .SbImported { actions, report } => {
+            for a in actions {
+                s.actions.push(a.clone())
+            }
+            sync_bot_engine_from_state(mut s)
+            s.sb_import_status = report.clone()
+            toast(mut s, report, false)
+        }
+        .ServerStatus { ok, port, url } => {
+            s.server_ok = ok
+            s.server_port = port
+            s.server_url = url
+        }
+        .ServerApiSpeak { text, voice } => {
+            s.seq += 1
+            let eid = "api-${s.seq}"
+            let vc = if (voice.is_empty()) { active_default_voice(s) } else { voice }
+            emit_cmd(mut s, .Speak {
+                id: eid, platform: "api", user: "REST API", text: text
+                voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+            })
+        }
+        .ServerApiPanicToggle => {
+            if (s.session.queue.panicked) {
+                s.session.clear_panic()
+                toast(mut s, "Panic cleared via REST API.", false)
+            } else {
+                s.session.panic_mute()
+                s.is_speaking = false
+                s.vu_level = 0.0
+                toast(mut s, "PANIC MUTE via REST API!", true)
+            }
+        }
+        .ServerApiCycleMode => {
+            let next = (s.tts_mode.index() + 1) % 3
+            s.tts_mode = TTSMode.from_index(next)
+            s.session.tts_enabled = s.tts_mode != .AlwaysOff
+        }
+        .ServerApiSetVolume(v) => {
+            s.volume = std.num.clamp(v, 0.0, 1.0)
+            s.session.player.set_volume(s.volume)
+        }
+        .ServerApiTriggerAction(key) => {
+            run_action_live(mut s, key, "REST API", false)
+            toast(mut s, "Triggered action: ${key}", false)
+        }
+        .Toast { msg, is_err } => toast(mut s, msg, is_err)
     }
 }
 
-fn cycle_from(opts: [str], cur: str) -> str {
+fn cycle_from(opts: [str], cur: str, step: i64) -> str {
+    if (opts.len() == 0) { return cur.clone() }
     for i in 0..opts.len() {
         if (opts[i] == cur) {
-            return opts[(i + 1) % opts.len()].clone()
+            let next = ((i.to_i64() + step) % opts.len().to_i64() + opts.len().to_i64()) % opts.len().to_i64()
+            return opts[next.to_u64()].clone()
         }
     }
     opts[0].clone()
@@ -891,66 +1250,53 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .TogglePanic => {
             if (s.session.queue.panicked) {
                 s.session.clear_panic()
-                toast(mut s, "Panic cleared — ready for speech.", false)
+                toast(mut s, "Panic cleared.", false)
             } else {
                 s.session.panic_mute()
                 s.is_speaking = false
                 s.speak_progress = 0.0
                 s.vu_level = 0.0
-                toast(mut s, "PANIC MUTE ACTIVE — speech queue & audio flushed!", true)
+                toast(mut s, "PANIC MUTE ACTIVE — audio flushed!", true)
             }
         }
         .ToggleMicMute => {
             s.mic_muted = !s.mic_muted
-            toast(mut s, if (s.mic_muted) { "Microphone muted" } else { "Microphone active" }, false)
+            emit_cmd(mut s, .SetMicEnabled(!s.mic_muted, s.selected_mic.clone()))
+            toast(mut s, if (s.mic_muted) { "Microphone off" } else { "Microphone active (VAD + STT)" }, false)
         }
         .TogglePaused => {
             let next_p = !s.session.queue.paused
             s.session.queue.set_paused(next_p)
-            toast(mut s, if (next_p) { "Speech queue paused" } else { "Speech queue resumed" }, false)
+            toast(mut s, if (next_p) { "Speech paused" } else { "Speech resumed" }, false)
         }
         .SkipCurrent => {
-            advance_queue(mut s)
             emit_cmd(mut s, .SkipCurrent)
-            toast(mut s, "Skipped to next queued message.", false)
+            toast(mut s, "Skipped current speech.", false)
         }
         .ClearQueue => {
             s.session.queue.events.clear()
             s.session.queue.chat.clear()
             emit_cmd(mut s, .ClearAudioQueue)
-            toast(mut s, "Cleared all pending queue items.", false)
+            toast(mut s, "Cleared pending queue.", false)
         }
         .SetVolumeFloat(v) => {
             s.volume = std.num.clamp(v, 0.0, 1.0)
             s.session.player.set_volume(s.volume)
         }
-        .ToggleAutoSim => {
-            s.auto_sim = !s.auto_sim
-            toast(mut s, if (s.auto_sim) { "Live stream simulator ON" } else { "Live stream simulator OFF" }, false)
-        }
         .Tick => {
             s.tick_count += 1
-            if (!s.is_live) {
-                if (s.is_speaking && !s.session.queue.paused && !s.session.queue.panicked) {
-                    s.speak_progress += 0.08
-                    s.vu_level = 0.35 + ((s.tick_count % 5).to_f32() * 0.12)
-                    if (s.speak_progress >= 1.0) {
-                        advance_queue(mut s)
+            // Check real Bot Timers once every ~30 ticks (~1s)
+            if (s.is_live && (s.tick_count % 30) == 0) {
+                s.now_ms += 1000
+                for i in 0..s.timers.len() {
+                    if (s.timers[i].enabled && s.timers[i].interval_sec > 0 && !s.timers[i].action_id.is_empty()) {
+                        let iv_ms = s.timers[i].interval_sec * 1000
+                        if (s.now_ms - s.timers[i].last_fired_ms >= iv_ms) {
+                            s.timers[i].last_fired_ms = s.now_ms
+                            s.timers[i].ticks += 1
+                            run_action_live(mut s, s.timers[i].action_id.clone(), "Timer", false)
+                        }
                     }
-                } else if (!s.session.queue.paused && !s.session.queue.panicked && s.session.queue.depth() > 0) {
-                    advance_queue(mut s)
-                }
-            }
-            if (s.auto_sim && (s.tick_count % 120) == 0) {
-                let kind = (s.tick_count / 120) % 3
-                if (kind == 0) {
-                    s.total_bits += 100
-                    ingest_ev(mut s, tc_chat.Event { id: "sim-${s.seq}", platform: "twitch", user_name: "PixelFan", display_name: "PixelFan", text: "Auto-sim Twitch hype!", amount: 1.0 }, "100 BITS")
-                } else if (kind == 1) {
-                    s.total_diamonds += 5
-                    ingest_ev(mut s, tc_chat.Event { id: "sim-${s.seq}", platform: "tiktok", kind: .Gift, user_name: "YukiPixel", display_name: "YukiPixel", text: "Sent 5x Rose!", amount: 5.0 }, "GIFT")
-                } else {
-                    ingest_ev(mut s, tc_platforms.parse_kick_message("sim-${s.seq}", "KickViewer", "Nice play [emote:99:Pog]!"), "")
                 }
             }
         }
@@ -960,51 +1306,22 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let txt = s.test_input.trim()
                 s.seq += 1
                 let eid = "manual-${s.seq}"
-                let vc = s.session.config.base.global_chat_rules.default_voice.clone()
-                if (s.is_live) {
-                    // Always bypass copypasta dedup for explicit manual Speak button clicks!
-                    let next_feed: Vec<FeedEntry> = [
-                        FeedEntry {
-                            id: eid.clone(), time_str: fmt_time(s.seq), platform: "twitch"
-                            user: "Streamer", text: txt.clone(), badge: "TEST", voice: vc.clone(), is_paid: false, status: "Queued"
-                        }
-                    ]
-                    for row in s.feed { next_feed.push(row.clone()) }
-                    s.feed = next_feed
-                    emit_cmd(mut s, .Speak {
-                        id: eid, platform: "twitch", user: "Streamer", text: txt.clone()
-                        voice: vc, speed: s.default_speed, gain: 1.0, pan: 0.0, is_paid: false
-                    })
-                } else {
-                    ingest_ev(mut s, tc_chat.Event { id: eid, platform: "twitch", user_name: "streamer", display_name: "Streamer", text: txt.clone() }, "")
-                }
+                let vc = active_default_voice(s)
+                let next_feed: Vec<FeedEntry> = [
+                    FeedEntry {
+                        id: eid.clone(), time_str: fmt_hms_from_clock(), platform: "twitch"
+                        user: "Streamer", text: txt.clone(), badge: "SPEAK", voice: vc.clone(), is_paid: false, status: "Queued"
+                    }
+                ]
+                for row in s.feed { next_feed.push(row.clone()) }
+                s.feed = next_feed
+                emit_cmd(mut s, .Speak {
+                    id: eid, platform: "twitch", user: "Streamer", text: txt.clone()
+                    voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                    gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+                })
                 toast(mut s, "Speaking: ${txt}", false)
             }
-        }
-        .InjectTwitch => {
-            s.total_follows += 1
-            ingest_ev(mut s, tc_chat.Event { id: "tw-${s.seq}", platform: "twitch", user_name: "TheRealPixelKnight_TTV", display_name: "TheRealPixelKnight_TTV", text: "Twitch chat hype #${s.seq + 1}!" }, "")
-        }
-        .InjectYouTubePaid => {
-            s.total_usd += 20
-            ingest_ev(mut s, tc_platforms.make_youtube_superchat("yt-${s.seq}", "SorenDev", "SuperChat #${s.seq + 1} — keep building!", 20.0, "USD"), "SUPER CHAT")
-        }
-        .InjectTikTokGift => {
-            s.total_diamonds += 5
-            ingest_ev(mut s, tc_chat.Event { id: "tt-${s.seq}", platform: "tiktok", kind: .Gift, user_name: "YukiPixel", display_name: "YukiPixel", text: "Sent 5x Galaxy Rose!", amount: 5.0 }, "GIFT")
-        }
-        .InjectKickEmote => {
-            ingest_ev(mut s, tc_platforms.parse_kick_message("kk-${s.seq}", "CommandCenterModerator", "Nice [emote:12345:KEKW] clutch!"), "")
-        }
-        .InjectTranslated => {
-            ingest_ev(mut s, tc_chat.Event { id: "tr-${s.seq}", platform: "twitch", user_name: "MateoGG", display_name: "MateoGG", text: "What an incredible play!" }, "ES->EN")
-        }
-        .InjectNightbot => {
-            ingest_ev(mut s, tc_chat.Event { id: "nb-${s.seq}", platform: "twitch", user_name: "Nightbot", display_name: "Nightbot", text: "Follow our socials!" }, "")
-        }
-        .InjectBotCmd => {
-            s.total_subs += 1
-            ingest_ev(mut s, tc_chat.Event { id: "cmd-${s.seq}", platform: "twitch", user_name: "mod_alex", display_name: "ModAlex", text: "!so @mrpoundsign" }, "SUB")
         }
         .OpenViewerByName(uname) => {
             for i in 0..s.viewers.len() {
@@ -1013,33 +1330,23 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     return
                 }
             }
-            s.viewers.push(ViewerRow { user: uname.clone(), platform: "Twitch", voice: "af_heart", pitch_st: 0, muted: false, messages: 1 })
+            let vw = ViewerRow { user: uname.clone(), platform: "Twitch", voice: active_default_voice(s), pitch_st: 0, muted: false, messages: 0 }
+            s.viewers.push(vw.clone())
+            emit_cmd(mut s, .UpsertViewer(vw))
             s.editing_viewer_idx = .Some(s.viewers.len() - 1)
         }
         .SetLogSearch(q) => s.log_search = q
         .PickLogPlatform(i) => s.log_plat_idx = i
         .TogglePaidOnly => s.paid_only = !s.paid_only
-        .AddStressLogs => {
-            for i in 0..1000u64 {
-                let paid = (i % 15) == 0
-                let plat = match (i % 4) { 0 => "twitch", 1 => "youtube", 2 => "kick", _ => "tiktok" }
-                s.seq += 1
-                s.feed.push(FeedEntry {
-                    id: "st-${s.seq}", time_str: fmt_time(s.seq), platform: plat
-                    user: "viewer_${i}", text: if (paid) { "Stress SuperChat #${i}!" } else { "Stress log row #${i}" }
-                    badge: if (paid) { "SUPER CHAT" } else { "" }, voice: if (paid) { "bm_george" } else { "af_heart" }
-                    is_paid: paid, status: "Spoken"
-                })
-            }
-            toast(mut s, "Added 1,000 stress log rows (${s.feed.len()} total).", false)
-        }
+        .ExportLogsJsonl => emit_cmd(mut s, .ExportLogsJsonl)
+        .PruneOldLogs => emit_cmd(mut s, .PruneOldLogs(500))
         .RedactLogRow(idx) => {
             if (idx < s.feed.len()) {
                 let eid = s.feed[idx].id.clone()
-                s.feed[idx].text = "[deleted by moderator]"
+                s.feed[idx].text = "[redacted]"
                 s.feed[idx].status = "Moderated"
                 emit_cmd(mut s, .RedactEvent(eid))
-                toast(mut s, "Redacted message #${idx}.", false)
+                toast(mut s, "Redacted event in SQLite.", false)
             }
         }
         .SetViewerSearch(q) => s.viewer_search = q
@@ -1047,7 +1354,9 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .AddViewer => {
             let n = s.new_viewer_name.trim()
             if (!n.is_empty()) {
-                s.viewers.push(ViewerRow { user: n.clone(), platform: "Twitch", voice: "af_heart", pitch_st: 0, muted: false, messages: 0 })
+                let vw = ViewerRow { user: n.clone(), platform: "Twitch", voice: active_default_voice(s), pitch_st: 0, muted: false, messages: 0 }
+                s.viewers.push(vw.clone())
+                emit_cmd(mut s, .UpsertViewer(vw))
                 s.new_viewer_name = ""
                 toast(mut s, "Added viewer ${n}.", false)
             }
@@ -1056,26 +1365,49 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .CloseViewerModal => s.editing_viewer_idx = .None
         .CycleViewerVoice(i) => {
             if (i < s.viewers.len()) {
-                let opts = voice_list()
-                s.viewers[i].voice = cycle_from(opts.view_of(), s.viewers[i].voice)
+                let opts = filtered_voices(s)
+                s.viewers[i].voice = cycle_from(opts.view_of(), s.viewers[i].voice, 1)
+                emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+            }
+        }
+        .PrevViewerVoice(i) => {
+            if (i < s.viewers.len()) {
+                let opts = filtered_voices(s)
+                s.viewers[i].voice = cycle_from(opts.view_of(), s.viewers[i].voice, -1)
+                emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
             }
         }
         .SetViewerPitch(p) => {
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].pitch_st = p.to_i32()
+                    emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
                 }
             }
         }
         .ToggleViewerMute(i) => {
             if (i < s.viewers.len()) {
                 s.viewers[i].muted = !s.viewers[i].muted
+                emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
             }
         }
         .SelectAction(i) => s.selected_action_idx = i
         .ToggleActionEnabled(i) => {
             if (i < s.actions.len()) {
                 s.actions[i].enabled = !s.actions[i].enabled
+                sync_bot_engine_from_state(mut s)
+            }
+        }
+        .DeleteSelectedAction => {
+            if (s.selected_action_idx < s.actions.len()) {
+                let kept: Vec<ActionItem> = []
+                for j in 0..s.actions.len() {
+                    if (j != s.selected_action_idx) { kept.push(s.actions[j].clone()) }
+                }
+                s.actions = kept
+                s.selected_action_idx = 0
+                sync_bot_engine_from_state(mut s)
+                toast(mut s, "Deleted action.", false)
             }
         }
         .OpenNewActionModal => s.show_new_action_modal = true
@@ -1084,29 +1416,33 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .CreateNewAction => {
             let n = s.new_action_name.trim()
             if (!n.is_empty()) {
-                let id = "custom_${s.actions.len() + 1}"
-                s.actions.push(ActionItem { id: id.clone(), name: n.clone(), group: "Custom", enabled: true, steps: ["Speak TTS (af_heart): \"${n} triggered!\""] })
-                s.session.bot_engine.register_action(tc_bot.BotAction { id: id, name: n.clone(), sub_actions: [tc_bot.SubAction.SpeakTTS { text: "${n} triggered!", voice_id: "af_heart" }] })
+                s.seq += 1
+                let id = "act_${s.seq}"
+                s.actions.push(ActionItem {
+                    id: id, name: n.clone(), group: "Custom", enabled: true
+                    steps: [PersistedActionStep { kind: "speak", target: active_default_voice(s), text: "${n} triggered!" }]
+                })
                 s.selected_action_idx = s.actions.len() - 1
                 s.new_action_name = ""
                 s.show_new_action_modal = false
+                sync_bot_engine_from_state(mut s)
                 toast(mut s, "Created action '${n}'.", false)
             }
         }
         .SetNewStepText(t) => s.new_step_text = t
-        .AddSpeakStep => {
+        .SetNewStepTarget(t) => s.new_step_target = t
+        .AddStepKind(kind) => {
             if (s.selected_action_idx < s.actions.len()) {
-                s.actions[s.selected_action_idx].steps.push("Speak TTS (af_heart): \"${s.new_step_text}\"")
-            }
-        }
-        .AddSoundStep => {
-            if (s.selected_action_idx < s.actions.len()) {
-                s.actions[s.selected_action_idx].steps.push("Play Sound: gentle_chime")
-            }
-        }
-        .AddLogStep => {
-            if (s.selected_action_idx < s.actions.len()) {
-                s.actions[s.selected_action_idx].steps.push("Log: \"${s.new_step_text}\"")
+                let tgt = match (kind) {
+                    "speak" => if (s.new_step_target.trim().is_empty()) { active_default_voice(s) } else { s.new_step_target.trim() }
+                    "sound" => if (s.new_step_target.trim().is_empty()) { "gentle_chime" } else { s.new_step_target.trim() }
+                    "chat" => if (s.new_step_target.trim().is_empty()) { "twitch" } else { s.new_step_target.trim() }
+                    _ => s.new_step_target.trim()
+                }
+                s.actions[s.selected_action_idx].steps.push(PersistedActionStep {
+                    kind: kind, target: tgt, text: s.new_step_text.clone(), value: s.new_step_text.clone()
+                })
+                sync_bot_engine_from_state(mut s)
             }
         }
         .MoveStepUp(si) => {
@@ -1115,6 +1451,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let tmp = s.actions[ai].steps[si - 1].clone()
                 s.actions[ai].steps[si - 1] = s.actions[ai].steps[si].clone()
                 s.actions[ai].steps[si] = tmp
+                sync_bot_engine_from_state(mut s)
             }
         }
         .MoveStepDown(si) => {
@@ -1123,39 +1460,30 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let tmp = s.actions[ai].steps[si + 1].clone()
                 s.actions[ai].steps[si + 1] = s.actions[ai].steps[si].clone()
                 s.actions[ai].steps[si] = tmp
+                sync_bot_engine_from_state(mut s)
             }
         }
         .DeleteStep(si) => {
             let ai = s.selected_action_idx
             if (ai < s.actions.len() && si < s.actions[ai].steps.len()) {
-                let kept: Vec<str> = []
+                let kept: Vec<PersistedActionStep> = []
                 for j in 0..s.actions[ai].steps.len() {
                     if (j != si) { kept.push(s.actions[ai].steps[j].clone()) }
                 }
                 s.actions[ai].steps = kept
+                sync_bot_engine_from_state(mut s)
             }
         }
         .RunBotDryRun => {
             if (s.selected_action_idx < s.actions.len()) {
-                let aid = s.actions[s.selected_action_idx].id.clone()
-                s.session.bot_engine.trace.clear()
-                let lv: Map<str, str> = Map.new()
-                lv.insert("user", "Alice")
-                try {
-                    s.session.bot_engine.run_action(aid, mut lv, 0, true)?
-                } catch {
-                    tc_bot.BotError.ActionNotFound => s.bot_trace = ["[dry-run] Simulated ${s.actions[s.selected_action_idx].steps.len()} custom UI steps."]
-                    tc_bot.BotError.RecursionLimit => s.bot_trace = ["[error] Recursion limit hit!"]
-                    tc_bot.BotError.BlockedUrl => s.bot_trace = ["[error] SSRF URL blocked!"]
-                }
-                if (s.session.bot_engine.trace.len() > 0) {
-                    let lines: Vec<str> = []
-                    for st in s.session.bot_engine.trace {
-                        lines.push("[${st.kind}] ${st.detail}")
-                    }
-                    s.bot_trace = lines
-                }
+                run_action_live(mut s, s.actions[s.selected_action_idx].id.clone(), "Tester", true)
                 toast(mut s, "Dry-run complete (${s.bot_trace.len()} steps).", false)
+            }
+        }
+        .RunBotLive => {
+            if (s.selected_action_idx < s.actions.len()) {
+                run_action_live(mut s, s.actions[s.selected_action_idx].id.clone(), "Streamer", false)
+                toast(mut s, "Executed live (${s.bot_trace.len()} steps).", false)
             }
         }
         .SetNewCmdTrigger(t) => s.new_cmd_trigger = t
@@ -1163,23 +1491,77 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             let trig = s.new_cmd_trigger.trim()
             if (!trig.is_empty() && s.selected_action_idx < s.actions.len()) {
                 let aid = s.actions[s.selected_action_idx].id.clone()
-                s.session.bot_engine.register_command(tc_bot.CommandDef { id: "c-${s.session.bot_engine.commands.len() + 1}", trigger: trig.clone(), action_id: aid, cooldown_ms: 2000 })
+                s.seq += 1
+                s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-${s.seq}", trigger: trig.clone(), action_id: aid, cooldown_ms: 2000 })
                 s.new_cmd_trigger = ""
                 toast(mut s, "Added command ${trig}.", false)
+            }
+        }
+        .DeleteCommand(i) => {
+            if (i < s.session.bot_engine.commands.len()) {
+                let kept: Vec<tc_bot.CommandDef> = []
+                for j in 0..s.session.bot_engine.commands.len() {
+                    if (j != i) { kept.push(s.session.bot_engine.commands[j].clone()) }
+                }
+                s.session.bot_engine.commands = kept
+            }
+        }
+        .SetNewVoicePhrase(p) => s.new_voice_phrase = p
+        .AddVoiceTrigger => {
+            let ph = s.new_voice_phrase.trim()
+            if (!ph.is_empty()) {
+                let aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "panic_mute" }
+                s.seq += 1
+                s.session.voice_triggers.push(tc_stt.VoiceTrigger { id: "vt-${s.seq}", phrase: ph.clone(), action_id: aid, cooldown_ms: 1500 })
+                s.new_voice_phrase = ""
+                toast(mut s, "Added voice trigger '${ph}'.", false)
+            }
+        }
+        .DeleteVoiceTrigger(i) => {
+            if (i < s.session.voice_triggers.len()) {
+                let kept: Vec<tc_stt.VoiceTrigger> = []
+                for j in 0..s.session.voice_triggers.len() {
+                    if (j != i) { kept.push(s.session.voice_triggers[j].clone()) }
+                }
+                s.session.voice_triggers = kept
             }
         }
         .SetVoiceTestInput(t) => s.voice_test_input = t
         .RunVoiceTriggerTest => {
             s.now_ms += 5000
             if (s.session.handle_voice_transcript(s.voice_test_input, s.now_ms) is .Some(aid)) {
-                s.voice_test_result = "MATCHED trigger -> action '${aid}'"
+                s.voice_test_result = "MATCHED -> action '${aid}'"
                 toast(mut s, "Voice trigger matched: ${aid}", false)
             } else {
-                s.voice_test_result = "No matching voice trigger (or on cooldown)."
+                s.voice_test_result = "No matching voice trigger."
+            }
+        }
+        .SetNewTimerName(n) => s.new_timer_name = n
+        .SetNewTimerSec(sec) => s.new_timer_sec = sec
+        .AddTimer => {
+            let nm = s.new_timer_name.trim()
+            let sec = std.num.parse_i64(s.new_timer_sec.trim()) ?? 900
+            if (!nm.is_empty() && sec > 0) {
+                let aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
+                s.timers.push(TimerItem { name: nm.clone(), action_id: aid, interval_sec: sec, enabled: true, ticks: 0, last_fired_ms: s.now_ms })
+                s.new_timer_name = ""
+                toast(mut s, "Added timer '${nm}' (${sec}s).", false)
             }
         }
         .ToggleTimer(i) => {
-            if (i < s.timers.len()) { s.timers[i].enabled = !s.timers[i].enabled }
+            if (i < s.timers.len()) {
+                s.timers[i].enabled = !s.timers[i].enabled
+                s.timers[i].last_fired_ms = s.now_ms
+            }
+        }
+        .DeleteTimer(i) => {
+            if (i < s.timers.len()) {
+                let kept: Vec<TimerItem> = []
+                for j in 0..s.timers.len() {
+                    if (j != i) { kept.push(s.timers[j].clone()) }
+                }
+                s.timers = kept
+            }
         }
         .SetNewVarName(n) => s.new_var_name = n
         .SetNewVarValue(v) => s.new_var_value = v
@@ -1187,11 +1569,13 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             let k = s.new_var_name.trim()
             if (!k.is_empty()) {
                 s.session.bot_engine.global_vars.insert(k.clone(), s.new_var_value.clone())
-                toast(mut s, "Saved global var %${k}% = ${s.new_var_value}", false)
+                emit_cmd(mut s, .SaveBotVar { name: k.clone(), value: s.new_var_value.clone() })
+                toast(mut s, "Saved %${k}% = ${s.new_var_value}", false)
             }
         }
         .DeleteBotVar(k) => {
             let _ = s.session.bot_engine.global_vars.remove(k)
+            emit_cmd(mut s, .DeleteBotVar(k))
         }
         .SelectObsScene(sc) => {
             s.obs_scene = sc.clone()
@@ -1217,48 +1601,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.session.obs_mute.mic_muted = next_m
             emit_cmd(mut s, .ObsSetMute { input_name: "Mic/Aux", muted: next_m })
         }
-        .RunStreamerBotImport => {
-            let sample = "{\"version\":1,\"actions\":[{\"id\":\"sb-welcome\",\"name\":\"SB Welcome Raid\",\"enabled\":true,\"sub_actions\":[{\"type_id\":1002,\"text\":\"Welcome raiders!\"},{\"type_id\":10,\"text\":\"Thanks for the raid!\"},{\"type_id\":9999,\"text\":\"unsupported\"}]}]}"
-            let packed = tc_compat_streamerbot.compress_sb_zlib(sample)
-            let unpacked = try {
-                tc_compat_streamerbot.decompress_sb_zlib(packed.view_of())?
-            } catch {
-                std.Malformed { .. } => {
-                    toast(mut s, "Streamer.bot UTF-8 decode failed.", true)
-                    return
-                }
-                std.compress.deflate.Error.Malformed => {
-                    toast(mut s, "Streamer.bot zlib malformed.", true)
-                    return
-                }
-                std.compress.deflate.Error.Truncated => {
-                    toast(mut s, "Streamer.bot zlib truncated.", true)
-                    return
-                }
-                std.compress.deflate.Error.OutputTooLarge => {
-                    toast(mut s, "Streamer.bot zlib output too large.", true)
-                    return
-                }
-                std.compress.deflate.Error.ChecksumMismatch => {
-                    toast(mut s, "Streamer.bot zlib checksum mismatch.", true)
-                    return
-                }
-                std.compress.deflate.Error.BlockLimit => {
-                    toast(mut s, "Streamer.bot zlib block limit.", true)
-                    return
-                }
-                std.compress.deflate.Error.UnsupportedDictionary => {
-                    toast(mut s, "Streamer.bot zlib unsupported dict.", true)
-                    return
-                }
-            }
-            if (!unpacked.is_empty()) {
-                let rep = tc_compat_streamerbot.import_sb_json(unpacked, mut s.session.bot_engine) catch {
-                    std.json.Bad { .. } => tc_compat_streamerbot.ImportReport {}
-                }
-                s.actions.push(ActionItem { id: "sb-welcome", name: "SB Welcome Raid", group: "Streamer.bot Import", enabled: true, steps: ["Speak TTS: Welcome raiders!", "Send Chat: Thanks for the raid!"] })
-                s.sb_import_status = "Imported ${rep.mapped_actions} action(s), ${rep.mapped_sub_actions} sub-action(s), skipped ${rep.skipped_sub_actions} (${packed.len()} zlib bytes)."
-                toast(mut s, "Streamer.bot import succeeded!", false)
+        .SetSbFilePath(p) => s.sb_file_path = p
+        .ImportSbFile => {
+            if (s.sb_file_path.trim().is_empty()) {
+                toast(mut s, "Enter a .sb file path first.", true)
+            } else {
+                emit_cmd(mut s, .ImportSbFile(s.sb_file_path.trim()))
             }
         }
         .SetSettingsSearch(q) => s.settings_search = q
@@ -1271,7 +1619,36 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ToggleStripAscii => s.session.config.safety.filter_ascii_art = !s.session.config.safety.filter_ascii_art
         .SetMaxDupWords(v) => s.max_dup_words = std.num.clamp(v, 0.0, 5.0)
         .SetCoalesceSec(v) => s.coalesce_sec = std.num.clamp(v, 0.0, 60.0)
-        .TogglePlatformConn(i) => { if (i < s.platforms.len()) { s.platforms[i].connected = !s.platforms[i].connected } }
+        .SetPlatformChannel(i, ch) => { if (i < s.platforms.len()) { s.platforms[i].channel = ch } }
+        .SetPlatformUsername(i, u) => { if (i < s.platforms.len()) { s.platforms[i].username = u } }
+        .SetPlatformOauth(i, tok) => { if (i < s.platforms.len()) { s.platforms[i].oauth_token = tok } }
+        .TogglePlatformConnect(i) => {
+            if (i < s.platforms.len()) {
+                let p = s.platforms[i].clone()
+                if (p.connected) {
+                    s.platforms[i].connected = false
+                    s.platforms[i].status_text = "Disconnecting..."
+                    match (p.id) {
+                        "twitch" => emit_cmd(mut s, .DisconnectTwitch)
+                        "youtube" => emit_cmd(mut s, .DisconnectYouTube)
+                        "kick" => emit_cmd(mut s, .DisconnectKick)
+                        "tiktok" => emit_cmd(mut s, .DisconnectTikTok)
+                        _ => ()
+                    }
+                } else if (!p.channel.trim().is_empty()) {
+                    s.platforms[i].status_text = "Connecting..."
+                    match (p.id) {
+                        "twitch" => emit_cmd(mut s, .ConnectTwitch { channel: p.channel.trim(), username: p.username.trim(), oauth_token: p.oauth_token.trim() })
+                        "youtube" => emit_cmd(mut s, .ConnectYouTube { channel_or_url: p.channel.trim() })
+                        "kick" => emit_cmd(mut s, .ConnectKick { channel: p.channel.trim() })
+                        "tiktok" => emit_cmd(mut s, .ConnectTikTok { ws_url: p.channel.trim() })
+                        _ => ()
+                    }
+                } else {
+                    toast(mut s, "Enter a channel/URL for ${p.label} first.", true)
+                }
+            }
+        }
         .TogglePlatformNames(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_names = !s.platforms[i].speak_names } }
         .TogglePlatformEmotes(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_emotes = !s.platforms[i].speak_emotes } }
         .TogglePlatformTag(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_platform = !s.platforms[i].speak_platform } }
@@ -1305,10 +1682,27 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
         }
         .PickModelFamily(i) => s.model_family_idx = i
+        .PickVoiceFamilyFilter(i) => s.voice_family_filter_idx = i
+        .PrevDefaultVoice => {
+            let vs = filtered_voices(s)
+            let next = cycle_from(vs.view_of(), active_default_voice(s), -1)
+            s.session.config.base.global_chat_rules.default_voice = next
+        }
+        .NextDefaultVoice => {
+            let vs = filtered_voices(s)
+            let next = cycle_from(vs.view_of(), active_default_voice(s), 1)
+            s.session.config.base.global_chat_rules.default_voice = next
+        }
         .SetDefaultSpeed(v) => s.default_speed = std.num.clamp(v, 0.6, 2.0)
         .SetDefaultPitch(v) => s.default_pitch = std.num.clamp(v, -12.0, 12.0)
-        .CycleBlendA => s.blend_a_idx = (s.blend_a_idx + 1) % voice_list().len()
-        .CycleBlendB => s.blend_b_idx = (s.blend_b_idx + 1) % voice_list().len()
+        .CycleBlendA => {
+            let vs = filtered_voices(s)
+            s.blend_a_idx = (s.blend_a_idx + 1) % std.num.max(1, vs.len())
+        }
+        .CycleBlendB => {
+            let vs = filtered_voices(s)
+            s.blend_b_idx = (s.blend_b_idx + 1) % std.num.max(1, vs.len())
+        }
         .SetBlendRatio(v) => s.blend_ratio = std.num.clamp(v, 0.0, 1.0)
         .CyclePreset => s.preset_idx = (s.preset_idx + 1) % preset_list().len()
         .SynthPresetPreview => {
@@ -1317,36 +1711,80 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let rms = tc_stt.frame_rms(samples.view_of())
                 s.preset_preview_info = "Playing '${pid}': ${samples.len()} samples @ 24kHz (RMS=${rms})"
                 emit_cmd(mut s, .PlayPreset(pid.clone()))
-                toast(mut s, "Playing ${pid} (${samples.len()} samples)", false)
             }
         }
         .ToggleSpatial => s.session.config.spatial.enabled = !s.session.config.spatial.enabled
         .SetSpatialAmbience(v) => s.session.config.spatial.room_ambience = std.num.clamp(v, 0.0, 1.0)
-        .PickVadMode(i) => s.vad_mode_idx = i
-        .SetVadThreshold(v) => s.vad_threshold = std.num.clamp(v, 0.01, 0.3)
-        .SetVadHangover(v) => s.vad_hangover_ms = std.num.clamp(v, 50.0, 1000.0)
-        .ToggleTranslation => s.trans_enabled = !s.trans_enabled
-        .CycleTargetLang => s.target_lang_idx = (s.target_lang_idx + 1) % lang_list().len()
+        .PickVadMode(i) => {
+            s.vad_mode_idx = i
+            emit_cmd(mut s, .UpdateVadConfig { mode_idx: i, threshold: s.vad_threshold, hangover_ms: s.vad_hangover_ms })
+        }
+        .SetVadThreshold(v) => {
+            s.vad_threshold = std.num.clamp(v, 0.01, 0.30)
+            emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold: s.vad_threshold, hangover_ms: s.vad_hangover_ms })
+        }
+        .SetVadHangover(v) => {
+            s.vad_hangover_ms = std.num.clamp(v, 50.0, 1000.0)
+            emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold: s.vad_threshold, hangover_ms: s.vad_hangover_ms })
+        }
+        .ToggleTranslation => {
+            s.trans_enabled = !s.trans_enabled
+            let ls = lang_list()
+            emit_cmd(mut s, .UpdateTranslateConfig { enabled: s.trans_enabled, target_lang: ls[s.target_lang_idx % ls.len()].clone() })
+        }
+        .CycleTargetLang => {
+            s.target_lang_idx = (s.target_lang_idx + 1) % lang_list().len()
+            let ls = lang_list()
+            emit_cmd(mut s, .UpdateTranslateConfig { enabled: s.trans_enabled, target_lang: ls[s.target_lang_idx % ls.len()].clone() })
+        }
         .PickTransRouting(i) => s.trans_routing_idx = i
         .SetDetectSample(t) => s.detect_sample = t
-        .SetOverlayChatX(v) => s.overlay_chat_x = std.num.clamp(v, 0.0, 0.7)
-        .SetOverlayChatY(v) => s.overlay_chat_y = std.num.clamp(v, 0.0, 0.7)
-        .SetOverlayChatW(v) => s.overlay_chat_w = std.num.clamp(v, 0.2, 0.8)
+        .SetOverlayChatX(v) => s.overlay_chat_x = std.num.clamp(v, 0.0, 0.70)
+        .SetOverlayChatY(v) => s.overlay_chat_y = std.num.clamp(v, 0.0, 0.70)
+        .SetOverlayChatW(v) => s.overlay_chat_w = std.num.clamp(v, 0.20, 0.80)
         .PickLikesMode(i) => s.likes_mode_idx = i
         .RegenOverlayToken => {
             s.seq += 1
-            s.overlay_token = "tc_b100d_${s.seq}x7e"
+            s.overlay_token = "tc_live_${s.seq}"
             toast(mut s, "Rotated overlay auth token.", false)
         }
-        .ApproveNativePlugin => {
-            let _ = s.session.plugins.approve_native(mut s.session.config.plugins, "native-echo")
-            s.plugin_trusted = true
-            toast(mut s, "Approved native-echo SHA-256 -> Running!", false)
+        .RescanPlugins => emit_cmd(mut s, .RescanPlugins)
+        .ApprovePlugin(idx) => {
+            if (idx < s.discovered_plugins.len()) {
+                let p = s.discovered_plugins[idx].clone()
+                if (!p.sha256_hex.is_empty()) {
+                    s.trusted_plugins.insert(p.id.clone(), p.sha256_hex.clone())
+                    s.discovered_plugins[idx].trusted = true
+                    s.discovered_plugins[idx].status = "Trusted (SHA-256 pinned)"
+                    let cfg = build_persisted_cfg(s)
+                    emit_cmd(mut s, .SaveConfig(cfg))
+                    toast(mut s, "Pinned SHA-256 for ${p.name}", false)
+                }
+            }
         }
+        .SelectPluginForKv(idx) => {
+            if (idx < s.discovered_plugins.len()) {
+                s.selected_plugin_idx = idx
+                emit_cmd(mut s, .LoadPluginKv { plugin_id: s.discovered_plugins[idx].id.clone(), key: s.plugin_kv_key.clone() })
+            }
+        }
+        .SetPluginKvKey(k) => s.plugin_kv_key = k
         .SetPluginKvVal(v) => s.plugin_kv_val = v
         .SavePluginKv => {
-            s.plugin_kv_saved = s.plugin_kv_val.clone()
-            toast(mut s, "Saved plugin KV value.", false)
+            if (s.selected_plugin_idx < s.discovered_plugins.len()) {
+                let pid = s.discovered_plugins[s.selected_plugin_idx].id.clone()
+                emit_cmd(mut s, .SavePluginKv { plugin_id: pid, key: s.plugin_kv_key.clone(), value: s.plugin_kv_val.clone() })
+                s.plugin_kv_saved = s.plugin_kv_val.clone()
+                toast(mut s, "Saved KV to SQLite.", false)
+            } else {
+                toast(mut s, "No plugin selected.", true)
+            }
+        }
+        .LoadPluginKv => {
+            if (s.selected_plugin_idx < s.discovered_plugins.len()) {
+                let pid = s.discovered_plugins[s.selected_plugin_idx].id.clone()
+                emit_cmd(mut s, .LoadPluginKv { plugin_id: pid, key: s.plugin_kv_key.clone() })
+            }
         }
         .ToggleRemoteEnabled => {
             s.session.config.remote.enabled = !s.session.config.remote.enabled
@@ -1358,60 +1796,18 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .SetRemoteUrl(u) => s.remote_url = u
         .SaveConfigToDisk => {
-            let cfg = build_persisted_cfg(s)
-            emit_cmd(mut s, .SaveConfig(cfg))
-            toast(mut s, "Saving blood-config.json (5-backup rotation)...", false)
+            emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
+            toast(mut s, "Saving blood-config.json...", false)
         }
-        .ExportBackupZip => {
-            let cfg_json = std.json.encode_pretty(build_persisted_cfg(s))
-            if (s.is_live) {
-                emit_cmd(mut s, .ExportBackupZip(cfg_json))
-            } else {
-                let entries: Vec<tc_core_utils.BackupEntry> = [
-                    tc_core_utils.BackupEntry { name: "config.json", content: std.bytes.of_str(cfg_json) }
-                ]
-                try {
-                    let z = tc_core_utils.create_backup_zip(entries.view_of())?
-                    toast(mut s, "Built real ZIP backup in memory (${z.len()} bytes).", false)
-                } catch {
-                    err => toast(mut s, "Backup ZIP encode failed: $err", true)
-                }
-            }
-        }
-        .ExportStreamDeckZip => {
-            if (s.is_live) {
-                emit_cmd(mut s, .ExportStreamDeckZip { port: s.server_port })
-            } else {
-                try {
-                    let z = tc_core_utils.build_streamdeck_plugin_zip("1.0.0", s.server_port.to_i64())?
-                    toast(mut s, "Built Stream Deck .sdPlugin ZIP (${z.len()} bytes).", false)
-                } catch {
-                    err => toast(mut s, "Stream Deck ZIP encode failed: $err", true)
-                }
-            }
-        }
+        .ExportBackupZip => emit_cmd(mut s, .ExportBackupZip(std.json.encode_pretty(build_persisted_cfg(s))))
+        .ExportStreamDeckZip => emit_cmd(mut s, .ExportStreamDeckZip { port: s.server_port })
         .BackendBatch(evs) => {
-            for ev in evs {
-                apply_backend_event(mut s, ev.clone())
-            }
+            for ev in evs { apply_backend_event(mut s, ev.clone()) }
         }
-        .PlayPresetNow => {
-            let pid = preset_list()[s.preset_idx % preset_list().len()]
-            emit_cmd(mut s, .PlayPreset(pid.clone()))
-            toast(mut s, "Playing preset: ${pid}", false)
-        }
-        .PlayChimeNow => {
-            emit_cmd(mut s, .PlayChime)
-            toast(mut s, "Playing alert chime", false)
-        }
-        .PlayTranslationChimeNow => {
-            emit_cmd(mut s, .PlayTranslationChime)
-            toast(mut s, "Playing translation chime", false)
-        }
-        .PlayEarconNow(kind) => {
-            emit_cmd(mut s, .PlayEarcon(kind))
-            toast(mut s, "Playing earcon", false)
-        }
+        .PlayPresetNow => emit_cmd(mut s, .PlayPreset(preset_list()[s.preset_idx % preset_list().len()].clone()))
+        .PlayChimeNow => emit_cmd(mut s, .PlayChime)
+        .PlayTranslationChimeNow => emit_cmd(mut s, .PlayTranslationChime)
+        .PlayEarconNow(kind) => emit_cmd(mut s, .PlayEarcon(kind))
         .RefreshAudioSinks => emit_cmd(mut s, .RefreshAudioSinks)
         .CycleAudioSink => {
             if (s.audio_sinks.len() > 0) {
@@ -1422,13 +1818,21 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 toast(mut s, "Audio sink -> ${next}", false)
             } else {
                 emit_cmd(mut s, .SelectAudioSink(""))
-                toast(mut s, "Reopening default PulseAudio sink...", false)
+            }
+        }
+        .CycleMicSource => {
+            if (s.mic_sources.len() > 0) {
+                s.selected_mic_idx = (s.selected_mic_idx + 1) % s.mic_sources.len()
+                let next = s.mic_sources[s.selected_mic_idx].clone()
+                s.selected_mic = next.clone()
+                emit_cmd(mut s, .SetMicEnabled(!s.mic_muted, next.clone()))
+                toast(mut s, "Mic source -> ${next}", false)
             }
         }
         .TestTranslateRemote => {
             let ls = lang_list()
             let tgt = ls[s.target_lang_idx % ls.len()].clone()
-            s.trans_result = "Translating via LAN gemma4:12b..."
+            s.trans_result = "Translating..."
             emit_cmd(mut s, .TestTranslate { text: s.detect_sample.clone(), source_lang: "", target_lang: tgt })
         }
         .ProbeRemoteNow => {
@@ -1443,31 +1847,20 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 local_enabled: s.local_sherpa_enabled
             })
         }
-        .LoadLocalSherpaNow => {
-            emit_cmd(mut s, .InitLocalSherpa)
-            toast(mut s, "Loading local Kokoro ONNX in background...", false)
-        }
+        .LoadLocalSherpaNow => emit_cmd(mut s, .InitLocalSherpa)
         .SetTtsTestText(t) => s.tts_test_text = t
-        .CycleDefaultVoice => {
-            let vs = voice_list()
-            s.default_voice_idx = (s.default_voice_idx + 1) % vs.len()
-            let next_v = vs[s.default_voice_idx].clone()
-            s.session.config.base.global_chat_rules.default_voice = next_v.clone()
-            toast(mut s, "Default voice -> ${next_v}", false)
-        }
         .TestDefaultVoiceNow => {
             let txt = if (s.tts_test_text.trim().is_empty()) { "Hello! This is a TownCrier neural voice test." } else { s.tts_test_text.trim() }
-            let vc = s.session.config.base.global_chat_rules.default_voice.clone()
+            let vc = active_default_voice(s)
             s.seq += 1
-            let eid = "tts-test-${s.seq}"
             emit_cmd(mut s, .Speak {
-                id: eid, platform: "twitch", user: "VoiceTest", text: txt
-                voice: vc.clone(), speed: s.default_speed, gain: 1.0, pan: 0.0, is_paid: false
+                id: "tts-test-${s.seq}", platform: "twitch", user: "VoiceTest", text: txt
+                voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
             })
-            toast(mut s, "Testing voice ${vc}...", false)
         }
         .TestBlendVoiceNow => {
-            let vs = voice_list()
+            let vs = filtered_voices(s)
             let va = vs[s.blend_a_idx % vs.len()]
             let vb = vs[s.blend_b_idx % vs.len()]
             let bid = tc_tts.blend_voice_id([
@@ -1476,25 +1869,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             ])
             let txt = if (s.tts_test_text.trim().is_empty()) { "Testing blended voice." } else { s.tts_test_text.trim() }
             s.seq += 1
-            let eid = "blend-test-${s.seq}"
             emit_cmd(mut s, .Speak {
-                id: eid, platform: "twitch", user: "BlendTest", text: txt
-                voice: bid.clone(), speed: s.default_speed, gain: 1.0, pan: 0.0, is_paid: false
+                id: "blend-test-${s.seq}", platform: "twitch", user: "BlendTest", text: txt
+                voice: bid, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
             })
-            toast(mut s, "Testing blend ${bid}...", false)
-        }
-        .SetTwitchChannel(ch) => s.twitch_channel = ch
-        .ToggleTwitchConnect => {
-            if (s.twitch_connected) {
-                emit_cmd(mut s, .DisconnectTwitch)
-                s.twitch_connected = false
-                s.twitch_status = "Twitch: disconnecting..."
-            } else if (!s.twitch_channel.trim().is_empty()) {
-                emit_cmd(mut s, .ConnectTwitch { channel: s.twitch_channel.trim(), username: "", oauth_token: "" })
-                s.twitch_status = "Twitch: connecting to #${s.twitch_channel.trim()}..."
-            } else {
-                toast(mut s, "Enter a Twitch channel name first.", true)
-            }
         }
         .SetObsHost(h) => s.obs_host = h
         .SetObsPortText(pt) => {
@@ -1515,5 +1894,20 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 s.obs_status = "OBS: connecting..."
             }
         }
+    }
+}
+
+test "live_init starts with zero fake viewers, totals, platforms, or plugins" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    assert s.total_bits == 0 && s.total_diamonds == 0 && s.total_usd == 0 && s.total_subs == 0 && s.total_follows == 0
+    assert s.feed.len() == 0
+    assert s.viewers.len() == 0
+    assert s.actions.len() == 0
+    assert s.timers.len() == 0
+    assert s.discovered_plugins.len() == 0
+    assert s.obs_scenes.len() == 0
+    assert !s.obs_connected
+    for p in s.platforms {
+        assert !p.connected
     }
 }

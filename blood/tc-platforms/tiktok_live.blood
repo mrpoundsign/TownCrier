@@ -1,0 +1,129 @@
+namespace tc_platforms
+
+// Live TikTok WebSocket bridge connector (e.g. TikFinity ws://127.0.0.1:21213 or local EulerStream relay).
+
+@derive(Eq, Show)
+pub struct TikTokLiveConfig {
+    pub ws_url: str = "ws://127.0.0.1:21213"
+    pub username: str = ""
+}
+
+pub fn parse_tiktok_bridge_event(raw_json: str) -> Option<tc_chat.Event> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let ev_type = std.text.ascii_lower_str(try { cur.field("event")?.as_str()? } catch { _ => return .None })
+    let data_opt: Option<std.json.Cursor> = try { .Some(cur.field("data")?) } catch { _ => .None }
+    let d = if (data_opt is .Some(dc)) { dc } else { cur }
+    let user = try { d.field("nickname")?.as_str()? } catch {
+        _ => try { d.field("uniqueId")?.as_str()? } catch { _ => "tiktok_user" }
+    }
+    let uid = try { d.field("uniqueId")?.as_str()? } catch { _ => user.clone() }
+    let id = try { d.field("msgId")?.as_str()? } catch { _ => "tt-${ev_type}" }
+    if (ev_type == "chat" || ev_type == "comment") {
+        let comment = try { d.field("comment")?.as_str()? } catch { _ => return .None }
+        return .Some(tc_chat.Event {
+            id: id, platform: "tiktok", kind: .Message
+            user_name: uid, display_name: user, text: comment
+        })
+    }
+    if (ev_type == "gift") {
+        let gname = try { d.field("giftName")?.as_str()? } catch { _ => "Gift" }
+        let diamonds = try { d.field("diamondCount")?.as_u64()? } catch { _ => 1u64 }
+        let cnt = try { d.field("repeatCount")?.as_u64()? } catch { _ => 1u64 }
+        return .Some(tc_chat.Event {
+            id: id, platform: "tiktok", kind: .Gift
+            user_name: uid, display_name: user
+            text: "Sent ${cnt}x ${gname}!"
+            amount: (diamonds * cnt).to_f64()
+        })
+    }
+    if (ev_type == "follow") {
+        return .Some(tc_chat.Event {
+            id: id, platform: "tiktok", kind: .Follow
+            user_name: uid, display_name: user, text: "followed the stream!"
+        })
+    }
+    if (ev_type == "subscribe" || ev_type == "sub") {
+        return .Some(tc_chat.Event {
+            id: id, platform: "tiktok", kind: .Sub
+            user_name: uid, display_name: user, text: "subscribed on TikTok!"
+        })
+    }
+    .None
+}
+
+pub fn run_tiktok_live(
+    cfg: TikTokLiveConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    on_status: |bool, str| -> (),
+    on_event: |tc_chat.Event| -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if (cfg.ws_url.trim().is_empty()) {
+        on_status(false, "TikTok bridge WS URL is empty")
+        return
+    }
+    on_status(false, "Connecting TikTok bridge (${cfg.ws_url})...")
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: cfg.ws_url.starts_with("ws://")
+        allow_private_ips: cfg.ws_url.contains("127.0.0.1") || cfg.ws_url.contains("localhost") || cfg.ws_url.contains("192.168.")
+        connect_timeout_ms: 6000u64
+    }
+    let ws = http.WsConn.connect(cfg.ws_url, [], .None, dial_cfg) catch {
+        err => {
+            on_status(false, "TikTok bridge failed: ${err}")
+            return
+        }
+    }
+    let closed_cleanly = false
+    errdefer {
+        if (!closed_cleanly) {
+            http.WsConn.abort(move ws)
+        }
+    }
+    on_status(true, "Connected TikTok bridge")
+    while (!stop_flag.load(.Relaxed)) {
+        let dl = (std.sys.Clock.now() / 1_000_000u64) + 250u64
+        let ev_opt = ws.next_event(dl) catch {
+            _ => {
+                on_status(false, "TikTok bridge disconnected")
+                closed_cleanly = true
+                http.WsConn.abort(move ws)
+                return
+            }
+        }
+        if (ev_opt is .Some(ev)) {
+            match (ev) {
+                .Message(msg) => {
+                    if (msg is .Text(raw)) {
+                        if (parse_tiktok_bridge_event(raw) is .Some(chat_ev)) {
+                            on_event(chat_ev)
+                        }
+                    }
+                }
+                .Ping(data) => {
+                    let pdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                    ws.send_pong(data.view_of(), pdl) catch { _ => () }
+                }
+                .Closed(_) => {
+                    on_status(false, "TikTok bridge closed")
+                    closed_cleanly = true
+                    http.WsConn.abort(move ws)
+                    return
+                }
+                _ => ()
+            }
+        }
+    }
+    closed_cleanly = true
+    http.WsConn.close(move ws, http.WsClose.normal(), 1500u64)
+    on_status(false, "Disconnected TikTok bridge")
+}
+
+test "tiktok bridge parser decodes chat and gifts" {
+    let chat_j = "{\"event\":\"chat\",\"data\":{\"msgId\":\"1\",\"uniqueId\":\"yuki\",\"nickname\":\"Yuki\",\"comment\":\"Hi chat!\"}}"
+    let .Some(ev1) = parse_tiktok_bridge_event(chat_j) else { assert false; return }
+    assert ev1.platform == "tiktok" && ev1.display_name == "Yuki" && ev1.text == "Hi chat!"
+
+    let gift_j = "{\"event\":\"gift\",\"data\":{\"msgId\":\"2\",\"uniqueId\":\"yuki\",\"nickname\":\"Yuki\",\"giftName\":\"Rose\",\"diamondCount\":1,\"repeatCount\":5}}"
+    let .Some(ev2) = parse_tiktok_bridge_event(gift_j) else { assert false; return }
+    assert ev2.kind == .Gift && ev2.amount == 5.0 && ev2.text == "Sent 5x Rose!"
+}

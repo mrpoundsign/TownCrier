@@ -1,6 +1,6 @@
 namespace tc_desktop
 
-// Viewers Directory & 10,000-row Virtualized Logs tabs.
+// Viewers Directory (SQLite-persisted) & Virtualized Logs (real JSONL export & prune).
 
 pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let card = st_card(mut v)
@@ -14,30 +14,30 @@ pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 
     v.row("vw_top", ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(card)) { mut v =>
         v.field("vw_search", "Search viewers...", s.viewer_search, ui.FieldSpec {}, { move t => DesktopMsg.SetViewerSearch(t) })
-        v.field("vw_new", "New viewer name...", s.new_viewer_name, ui.FieldSpec {}, { move t => DesktopMsg.SetNewViewerName(t) })
+        v.field("vw_new", "Add viewer name...", s.new_viewer_name, ui.FieldSpec {}, { move t => DesktopMsg.SetNewViewerName(t) })
         ui.kit.button(mut v, "vw_add", "+ Add Viewer", prio_btn, .Dark, .AddViewer)
     }
 
     v.col("vw_card", ui.Box.col(6.0).with_w(.Fill).with_h(.Fill).with_style(card)) { mut v =>
         v.text("vh", "Viewer Voice Overrides & Moderation (${s.viewers.len()})", h1)
+        if (s.viewers.len() == 0) {
+            v.text("vw_empty", "No viewers recorded yet. Real chatters appear automatically when platforms connect, or add one above.", muted)
+        }
         let q = std.text.ascii_lower_str(s.viewer_search.trim())
         for i in 0..s.viewers.len() {
             let vw = s.viewers[i]
-            if (!q.is_empty() && !std.text.ascii_lower_str(vw.user).contains(q)) {
-                continue
-            }
-            v.row_ix(i, ui.Box.row(10.0).with_w(.Fill).with_align(.Center).with_style(inset)) { mut v =>
+            if (!q.is_empty() && !std.text.ascii_lower_str(vw.user).contains(q)) { continue }
+            v.row_ix(i, ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(inset)) { mut v =>
                 let init = if (vw.user.len() >= 2) { vw.user[0..2].clone() } else { vw.user.clone() }
                 ui.kit.avatar_initials(mut v, "av", init, 28.0, platform_color(vw.platform), c_white(), .Circle)
                 chip(mut v, "vp", platform_label(vw.platform), platform_color(vw.platform), c_white())
                 v.text("vn", vw.user, text)
                 v.text("vm", "${vw.messages} msgs", muted)
                 v.space()
-                v.button_styled("vv", "Voice: ${vw.voice}", pill_idle, .CycleViewerVoice(i))
+                v.button_styled("vprev", "<", pill_idle, .PrevViewerVoice(i))
+                v.button_styled("vv", vw.voice, pill_idle, .CycleViewerVoice(i))
                 v.text("pt", "Pitch ${vw.pitch_st} st", accent)
-                if (vw.muted) {
-                    chip(mut v, "mb", "MUTED", c_red(), c_white())
-                }
+                if (vw.muted) { chip(mut v, "mb", "MUTED", c_red(), c_white()) }
                 v.button_styled("ed", "Edit...", pill_idle, .OpenViewerModal(i))
             }
         }
@@ -51,7 +51,6 @@ pub fn draw_logs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let h1 = st_h1(mut v)
     let text = st_text(mut v)
     let muted = st_muted(mut v)
-    let pill_sky = st_pill_sky(mut v)
     let pill_idle = st_pill_idle(mut v)
 
     let plat_labels = log_platform_labels()
@@ -73,33 +72,38 @@ pub fn draw_logs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 
     v.row("log_bar", ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(card)) { mut v =>
-        v.field("log_q", "Search logs (trigram-indexed in bsqlite)...", s.log_search, ui.FieldSpec {}, { move t => DesktopMsg.SetLogSearch(t) })
-        ui.kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx, 330.0, .Dark, { idx => DesktopMsg.PickLogPlatform(idx) })
+        v.field("log_q", "Filter events...", s.log_search, ui.FieldSpec {}, { move t => DesktopMsg.SetLogSearch(t) })
+        ui.kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx, 320.0, .Dark, { idx => DesktopMsg.PickLogPlatform(idx) })
         ui.kit.switch(mut v, "lpaid", "Paid Only", s.paid_only, .TogglePaidOnly, .Dark)
-        v.button_styled("lstress", "+1000 Rows", pill_sky, .AddStressLogs)
+        v.button_styled("lexp", "Export JSONL", pill_idle, .ExportLogsJsonl)
+        v.button_styled("lprune", "Prune (Keep 500)", pill_idle, .PruneOldLogs)
     }
 
     v.col("log_card", ui.Box.col(6.0).with_w(.Fill).with_h(.Fill).with_style(card)) { mut v =>
-        v.text("lh", "Event Logs — ${rows.len()} / ${s.feed.len()} rows (O(visible) virtualized VList)", h1)
-        let total = rows.len()
-        let heights: Vec<i64> = Vec.filled(total, ui.engine.units(34.0))
-        let heads: Vec<bool> = Vec.filled(total, false)
-        let vl = ui.VList.from(total, 0, heights, heads, 520.0, 68.0)
-        let shown = vl.shown()
-        v.list("log_vlist", ui.Box.col(3.0).with_w(.Fill).with_h(.Fill), shown) { mut v =>
-            let end = std.num.min(shown.end, total)
-            for i in shown.first..end {
-                let r = rows[i]
-                let orig_idx = row_indices[i]
-                let rst = if (r.is_paid) { paid_st } else { row_st }
-                v.row_ix(i, ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(rst)) { mut v =>
-                    v.text("tm", r.time_str, muted)
-                    chip(mut v, "pl", platform_label(r.platform), platform_color(r.platform), c_white())
-                    v.text("usr", r.user, text)
-                    v.text("msg", r.text, text)
-                    v.space()
-                    v.text("st", r.status, muted)
-                    v.button_styled("red", "Redact", pill_idle, .RedactLogRow(orig_idx))
+        v.text("lh", "Event Logs — ${rows.len()} / ${s.feed.len()} rows (SQLite blood-events.db)", h1)
+        if (rows.len() == 0) {
+            v.text("l_empty", "No matching events in SQLite.", muted)
+        } else {
+            let total = rows.len()
+            let heights: Vec<i64> = Vec.filled(total, ui.engine.units(34.0))
+            let heads: Vec<bool> = Vec.filled(total, false)
+            let vl = ui.VList.from(total, 0, heights, heads, 520.0, 68.0)
+            let shown = vl.shown()
+            v.list("log_vlist", ui.Box.col(3.0).with_w(.Fill).with_h(.Fill), shown) { mut v =>
+                let end = std.num.min(shown.end, total)
+                for i in shown.first..end {
+                    let r = rows[i]
+                    let orig_idx = row_indices[i]
+                    let rst = if (r.is_paid) { paid_st } else { row_st }
+                    v.row_ix(i, ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(rst)) { mut v =>
+                        v.text("tm", r.time_str, muted)
+                        chip(mut v, "pl", platform_label(r.platform), platform_color(r.platform), c_white())
+                        v.text("usr", r.user, text)
+                        v.text("msg", r.text, text)
+                        v.space()
+                        v.text("st", r.status, muted)
+                        v.button_styled("red", "Redact", pill_idle, .RedactLogRow(orig_idx))
+                    }
                 }
             }
         }
