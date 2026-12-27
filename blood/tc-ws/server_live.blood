@@ -1,0 +1,387 @@
+namespace tc_ws
+
+// Live local HTTP REST & OBS Browser Overlay server (default 127.0.0.1:8765).
+// Uses std.sys.Net directly with non-blocking accept polling so stop_flag shuts down cleanly.
+
+@derive(std.Json, Eq, Show)
+pub struct OverlayFeedItem {
+    pub platform: str
+    pub user: str
+    pub text: str
+    pub is_paid: bool = false
+}
+
+@derive(Eq, Show)
+pub struct LiveServerState {
+    pub api: ApiState = ApiState {}
+    pub overlay_token: str = "tc-local-dev"
+    pub active_subtitle: str = ""
+    pub subtitle_visible: bool = false
+    pub recent_feed: Vec<OverlayFeedItem> = []
+}
+
+@derive(Eq, Show)
+pub enum ServerCmd {
+    Speak { text: str, voice: str }
+    PanicToggle
+    CycleMode
+    SetVolume(f32)
+    TriggerAction(str)
+}
+
+@derive(std.Json, Eq, Show)
+struct SpeakReqBody {
+    pub text: str = ""
+    pub voice: str = "af_heart"
+}
+
+@derive(std.Json, Eq, Show)
+struct VolumeReqBody {
+    pub volume: f32 = 0.85
+}
+
+@derive(std.Json, Eq, Show)
+struct ActionReqBody {
+    pub name: str = ""
+    pub id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct SubtitleResp {
+    pub text: str
+    pub visible: bool
+}
+
+fn json_escape_simple(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch == '"') {
+            out.push_str("\\\"")
+        } else if (ch == '\\') {
+            out.push_str("\\\\")
+        } else if (ch == '\n') {
+            out.push_str("\\n")
+        } else if (ch == '\r') {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn render_live_chat_overlay_html(title: str) -> str {
+    """
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>${title}</title>
+<style>
+body{margin:0;padding:12px;background:transparent;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;}
+.msg{margin:6px 0;padding:8px 12px;border-radius:8px;background:rgba(15,23,42,0.82);border-left:3px solid #38BDF8;font-size:18px;}
+.paid{background:rgba(13,59,62,0.92);border-left-color:#22C55E;}
+.user{font-weight:700;color:#38BDF8;margin-right:8px;}
+</style>
+</head>
+<body>
+<div id="feed"></div>
+<script>
+async function poll(){try{const r=await fetch('/api/overlay/feed');if(!r.ok)return;const d=await r.json();const el=document.getElementById('feed');el.innerHTML='';for(const m of d){const row=document.createElement('div');row.className='msg'+(m.is_paid?' paid':'');const u=document.createElement('span');u.className='user';u.textContent=m.user;row.appendChild(u);row.appendChild(document.createTextNode(m.text));el.appendChild(row);}}catch(e){}}
+poll();setInterval(poll,500);
+</script>
+</body>
+</html>
+"""
+}
+
+pub fn render_live_subtitle_overlay_html() -> str {
+    """
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>TownCrier Subtitles</title>
+<style>
+body{margin:0;display:flex;align-items:flex-end;justify-content:center;height:100vh;background:transparent;font-family:system-ui,sans-serif;}
+#sub{margin-bottom:28px;padding:12px 22px;border-radius:10px;background:rgba(15,23,42,0.9);color:#F8FAFC;font-size:28px;font-weight:600;max-width:85vw;text-align:center;display:none;}
+</style>
+</head>
+<body>
+<div id="sub"></div>
+<script>
+async function poll(){try{const r=await fetch('/api/overlay/subtitle');if(!r.ok)return;const d=await r.json();const el=document.getElementById('sub');if(d.visible&&d.text){el.textContent=d.text;el.style.display='block';}else{el.style.display='none';}}catch(e){}}
+poll();setInterval(poll,250);
+</script>
+</body>
+</html>
+"""
+}
+
+fn parse_query_param(query: str, key: str) -> str {
+    let prefix = "${key}="
+    for part in query.split("&") {
+        if (part.starts_with(prefix)) {
+            return part[prefix.len()..part.len()].clone()
+        }
+    }
+    ""
+}
+
+fn format_http_response(status: str, content_type: str, extra_header: str, body: str) -> std.bytes.Bytes {
+    let bb = std.bytes.of_str(body)
+    let hdr = std.bytes.Bytes.with_capacity(256 + bb.len())
+    hdr.push_str("HTTP/1.1 ${status}\r\n")
+    hdr.push_str("Content-Type: ${content_type}\r\n")
+    hdr.push_str("Content-Length: ${bb.len()}\r\n")
+    hdr.push_str("Cache-Control: no-store\r\n")
+    hdr.push_str("Connection: close\r\n")
+    if (!extra_header.is_empty()) {
+        hdr.push_str("${extra_header}\r\n")
+    }
+    hdr.push_str("\r\n")
+    hdr.push_bytes(bb.view_of())
+    hdr
+}
+
+fn parse_http_request(raw: str) -> (str, str, str, str, str) {
+    let hdr_end: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { NotFound { .. } => .None }
+    let head = if (hdr_end is .Some(hi)) { raw[0..hi].clone() } else { raw.clone() }
+    let body = if (hdr_end is .Some(hi)) { raw[hi + 4..raw.len()].clone() } else { "" }
+    let lines = head.split("\r\n")
+    let req_line = if (lines.len() > 0) { lines[0].clone() } else { "" }
+    let parts = req_line.split(" ")
+    let method = if (parts.len() > 0) { parts[0].clone() } else { "GET" }
+    let target = if (parts.len() > 1) { parts[1].clone() } else { "/" }
+    let q_idx: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
+    let path = if (q_idx is .Some(qi)) { target[0..qi].clone() } else { target.clone() }
+    let query = if (q_idx is .Some(qi)) { target[qi + 1..target.len()].clone() } else { "" }
+    let cookie = ""
+    for line in lines {
+        let ll = std.text.ascii_lower_str(line)
+        if (ll.starts_with("cookie:")) {
+            cookie = line[7..line.len()].trim()
+        }
+    }
+    (method, path, query, cookie, body)
+}
+
+fn feed_to_json(items: [OverlayFeedItem]) -> str {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 96 + 4)
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if (i > 0) { out.push_byte(',') }
+        let it = items[i]
+        let paid = if (it.is_paid) { "true" } else { "false" }
+        out.push_str("{\"platform\":\"${json_escape_simple(it.platform)}\",\"user\":\"${json_escape_simple(it.user)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid}}")
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+fn handle_client(
+    move client: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    cmd_tx: std.sync.Sink<ServerCmd>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    defer { std.sys.Net.close_quiet(move client) }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let _ = std.sys.Net.recv_upto(client, mut buf, 4096) catch { _ => return }
+    let raw = buf.to_str() catch { _ => return }
+    let (method, path, query, cookie, body) = parse_http_request(raw)
+
+    let resp = if (method == "GET" && path == "/health") {
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true,\"app\":\"TownCrier-Blood\"}")
+    } else if (method == "GET" && (path == "/api/state" || path == "/api/status")) {
+        let snap = std.sync.Shared.with_mutex(shared) { mut st =>
+            std.json.encode(st.api)
+        }
+        format_http_response("200 OK", "application/json", "", snap)
+    } else if (method == "POST" && path == "/api/speak") {
+        let parsed = std.json.decode<SpeakReqBody>(body) catch { _ => SpeakReqBody {} }
+        if (!parsed.text.trim().is_empty()) {
+            let _ = cmd_tx.try_send(.Speak { text: parsed.text.trim(), voice: parsed.voice.clone() })
+        }
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (method == "POST" && path == "/api/panic") {
+        let _ = cmd_tx.try_send(.PanicToggle)
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (method == "POST" && path == "/api/mode") {
+        let _ = cmd_tx.try_send(.CycleMode)
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (method == "POST" && path == "/api/volume") {
+        let parsed = std.json.decode<VolumeReqBody>(body) catch { _ => VolumeReqBody {} }
+        let _ = cmd_tx.try_send(.SetVolume(parsed.volume))
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (method == "POST" && path == "/api/actions") {
+        let parsed = std.json.decode<ActionReqBody>(body) catch { _ => ActionReqBody {} }
+        let key = if (!parsed.id.trim().is_empty()) { parsed.id.trim() } else { parsed.name.trim() }
+        let _ = cmd_tx.try_send(.TriggerAction(key))
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (method == "GET" && (path == "/overlay/chat" || path == "/overlay/subtitles")) {
+        let qtok = parse_query_param(query, "token")
+        let (allowed, set_cookie) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, cookie, qtok)
+            let hdr = if (ok && !qtok.is_empty() && qtok == st.overlay_token) {
+                "Set-Cookie: ${build_overlay_cookie_header(st.overlay_token)}"
+            } else {
+                ""
+            }
+            (ok, hdr)
+        }
+        if (!allowed) {
+            format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "Invalid or missing overlay token")
+        } else if (path == "/overlay/chat") {
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_chat_overlay_html("TownCrier Chat"))
+        } else {
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_subtitle_overlay_html())
+        }
+    } else if (method == "GET" && path == "/api/overlay/feed") {
+        let qtok = parse_query_param(query, "token")
+        let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, cookie, qtok)
+            let j = if (ok) { feed_to_json(st.recent_feed.view_of()) } else { "[]" }
+            (ok, j)
+        }
+        if (!allowed) {
+            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+        } else {
+            format_http_response("200 OK", "application/json", "", json_body)
+        }
+    } else if (method == "GET" && path == "/api/overlay/subtitle") {
+        let qtok = parse_query_param(query, "token")
+        let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, cookie, qtok)
+            let j = if (ok) {
+                std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
+            } else {
+                ""
+            }
+            (ok, j)
+        }
+        if (!allowed) {
+            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+        } else {
+            format_http_response("200 OK", "application/json", "", json_body)
+        }
+    } else {
+        format_http_response("404 Not Found", "application/json", "", "{\"error\":\"not_found\"}")
+    }
+    std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+}
+
+// Binds 127.0.0.1:<port> (port 0 picks ephemeral) and serves HTTP REST + OBS overlays until stop_flag is set.
+pub fn run_control_server(
+    port: u16,
+    shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    cmd_tx: std.sync.Sink<ServerCmd>,
+    stop_flag: std.sync.Atomic<bool>,
+    on_status: |bool, u16, str| -> (),
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST
+        port: port
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 32 }) catch {
+        err => {
+            on_status(false, port, "HTTP bind failed: ${err}")
+            return
+        }
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
+    let bound_port = std.sys.Net.local_port(listener) catch { _ => port }
+    on_status(true, bound_port, "http://127.0.0.1:${bound_port}")
+
+    while (!stop_flag.load(.Relaxed)) {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            _ => .None
+        }
+        match (move accepted) {
+            .Some(cli) => {
+                std.sys.Net.set_nonblocking(cli, false) catch { _ => () }
+                handle_client(move cli, shared, cmd_tx)
+            }
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(30))
+            }
+        }
+    }
+    on_status(false, bound_port, "Server stopped")
+}
+
+fn http_roundtrip(addr: std.sys.SocketAddr, raw_req: str) -> str needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(addr, .None) catch { _ => return "" }
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, std.bytes.of_str(raw_req).view_of()) catch { _ => return "" }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let _ = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { _ => return "" }
+    buf.to_str() catch { _ => "" }
+}
+
+test "live control server serves /health, /api/state, /api/speak, and auth overlay cookie" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let shared = std.sync.Shared.new_mutex(LiveServerState {
+            overlay_token: "tok-test-99"
+            active_subtitle: "Hello OBS"
+            subtitle_visible: true
+            recent_feed: [
+                OverlayFeedItem { platform: "twitch", user: "alice", text: "gg!", is_paid: false }
+            ]
+        })
+        let ch = std.sync.Channel.new<ServerCmd>(8)
+        let sink = ch.sink()
+        let stop = std.sync.Atomic.new(false)
+        let ready_port = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                let shared_srv = shared.share()
+                let sink_srv = std.sync.Sink.share(sink)
+                run_control_server(0u16, shared_srv, sink_srv, stop) { ok, p, _msg =>
+                    if (ok) { ready_port.store(p.to_u64(), .Release) }
+                }
+                std.sync.Shared.release_mutex(move shared_srv)
+                std.sync.Sink.release(move sink_srv)
+            }
+            // Wait up to 2s for bind
+            let port: u16 = 0u16
+            for _ in 0..80 {
+                let p = ready_port.load(.Acquire)
+                if (p > 0) {
+                    port = p.to_u16()
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert port > 0u16
+
+            let addr = std.sys.SocketAddr.V4 {
+                ip: std.sys.Ipv4Addr.LOCALHOST
+                port: port
+            }
+
+            // 1. GET /health
+            let s1 = http_roundtrip(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s1.contains("200 OK") && s1.contains("TownCrier-Blood")
+
+            // 2. POST /api/speak
+            let body = "{\"text\":\"Test live\",\"voice\":\"am_adam\"}"
+            let req2 = "POST /api/speak HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+            let s2 = http_roundtrip(addr, req2)
+            assert s2.contains("200 OK")
+
+            let cmd_res = ch.try_recv()
+            assert cmd_res is .Ok(_)
+
+            // 3. GET /overlay/chat?token=tok-test-99
+            let s3 = http_roundtrip(addr, "GET /overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s3.contains("200 OK") && s3.contains("HttpOnly") && s3.contains("SameSite=Strict")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        std.sync.Shared.release_mutex(move shared)
+    }
+}

@@ -1,0 +1,162 @@
+namespace tc_desktop
+
+// TownCrier Obsidian Slate Dashboard — modeled directly after docs/screenshots/dashboard.png:
+// - Top 2-column split: Currently Speaking (left) & Queue & Playback Controls (right)
+// - Bottom full-width Live Activity Feed with Session Totals, colored platform badges,
+//   clickable usernames (opens Viewer Mod Modal), event pills, paid row tint, and status chips.
+
+pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let card = st_card(mut v)
+    let inset = st_inset(mut v)
+    let paid_st = st_paid_row(mut v)
+    let row_st = st_row_card(mut v)
+    let h1 = st_h1(mut v)
+    let text = st_text(mut v)
+    let muted = st_muted(mut v)
+    let accent = st_accent(mut v)
+    let pill_sky = st_pill_sky(mut v)
+    let pill_idle = st_pill_idle(mut v)
+    let prio_btn = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }
+    let sec_btn = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+
+    // Top 2-column hero row
+    v.row("hero", ui.Box.row(12.0).with_w(.Fill)) { mut v =>
+        // Left: Currently Speaking
+        v.col("speaking_card", ui.Box.col(8.0).with_w(.Fill).with_style(card)) { mut v =>
+            v.row("sp_hdr", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                v.col("sp_title", ui.Box.col(2.0)) { mut v =>
+                    v.text("st", "Currently Speaking", h1)
+                    v.text("ss", "Active speech output", muted)
+                }
+                v.space()
+                chip(mut v, "sp_voice", s.current_voice, c_inset(), c_sky())
+            }
+            v.row("sp_who", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                if (s.session.queue.panicked) {
+                    chip(mut v, "live_b", "PANIC MUTED", c_red(), c_white())
+                } else if (s.session.queue.paused) {
+                    chip(mut v, "live_b", "PAUSED", c_amber(), c_canvas())
+                } else if (s.is_speaking) {
+                    chip(mut v, "live_b", "SPEAKING LIVE", c_green(), c_canvas())
+                } else {
+                    chip(mut v, "live_b", "IDLE", c_border(), c_white())
+                }
+                v.text("sp_user", s.current_user, accent)
+                v.space()
+                ui.kit.meter(mut v, "vu", s.vu_level, 0.72, 0.90, 90.0, .Dark)
+            }
+            v.col("quote", ui.Box.col(6.0).with_w(.Fill).with_style(inset)) { mut v =>
+                v.text("qtext", "\"${s.current_text}\"", text)
+                let prog = v.spring("sp_prog", s.speak_progress, motion.REFLOW)
+                ui.kit.progress_bar(mut v, "sp_bar", prog, 0.0, .Dark)
+            }
+            v.row("sp_foot", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                chip(mut v, "out_tag", if (s.audio_ok) { "LIVE AUDIO" } else { "AUDIO" }, if (s.audio_ok) { c_green() } else { c_border() }, if (s.audio_ok) { c_canvas() } else { c_white() })
+                v.text("out_name", "${s.audio_status} · ${s.remote_status}", muted)
+            }
+            v.row("quick_speak", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                v.field("test_input", "Type text to speak...", s.test_input, ui.FieldSpec {}, { move t => DesktopMsg.SetTestInput(t) })
+                ui.kit.button(mut v, "speak_btn", "Speak", prio_btn, .Dark, .SpeakTestInput)
+            }
+        }
+
+        // Right: Queue & Playback Controls
+        v.col("queue_card", ui.Box.col(8.0).with_w(.Fill).with_style(card)) { mut v =>
+            v.row("q_hdr", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                v.col("q_title", ui.Box.col(2.0)) { mut v =>
+                    v.text("qt", "Queue & Playback Controls", h1)
+                    v.text("qs", "Manage live TTS output mode and speech queue", muted)
+                }
+                v.space()
+                v.text("qcnt", "Queue: ${s.session.queue.depth()} pending", accent)
+            }
+            v.row("mode_row", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                v.text("mlbl", "TTS Mode:", text)
+                ui.kit.segments(mut v, "tts_seg", ["Always On", "Auto Idle", "Always Off"], s.tts_mode.index(), 280.0, .Dark, { idx => DesktopMsg.PickTTSMode(idx) })
+            }
+            v.row("ctrl_btns", ui.Box.row(8.0).with_w(.Fill)) { mut v =>
+                let pause_lbl = if (s.session.queue.paused) { "Resume Speech" } else { "Pause Speech" }
+                ui.kit.button(mut v, "pause_btn", pause_lbl, prio_btn, .Dark, .TogglePaused)
+                ui.kit.button(mut v, "skip_btn", "Skip Current", sec_btn, .Dark, .SkipCurrent)
+                ui.kit.button(mut v, "clear_btn", "Clear Pending Queue", sec_btn, .Dark, .ClearQueue)
+            }
+            v.row("next_up", ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(inset)) { mut v =>
+                chip(mut v, "nu_chip", "NEXT UP", c_sky_dark(), c_white())
+                let nu_txt = if (s.session.queue.events.len() > 0) {
+                    "[PRIO 0] ${s.session.queue.events[0].text}"
+                } else if (s.session.queue.chat.len() > 0) {
+                    s.session.queue.chat[0].text.clone()
+                } else {
+                    "No messages waiting in speech buffer."
+                }
+                v.text("nu_txt", nu_txt, text)
+            }
+            v.text("sim_lbl", "Simulate Live Stream Events:", muted)
+            v.row("sim_row1", ui.Box.row(6.0).with_w(.Fill)) { mut v =>
+                v.button_styled("inj_tw", "+ Twitch", pill_idle, .InjectTwitch)
+                v.button_styled("inj_yt", "+ YT $20", pill_sky, .InjectYouTubePaid)
+                v.button_styled("inj_tt", "+ TikTok Gift", pill_idle, .InjectTikTokGift)
+                v.button_styled("inj_kk", "+ Kick", pill_idle, .InjectKickEmote)
+            }
+            v.row("sim_row2", ui.Box.row(6.0).with_w(.Fill)) { mut v =>
+                v.button_styled("inj_tr", "+ ES->EN", pill_idle, .InjectTranslated)
+                v.button_styled("inj_cmd", "+ !so Cmd", pill_idle, .InjectBotCmd)
+                v.button_styled("inj_bot", "+ Nightbot", pill_idle, .InjectNightbot)
+                v.button_styled("test_ch", "Play Chime", pill_idle, .PlayChimeNow)
+            }
+        }
+    }
+
+    // Bottom full-width Live Activity Feed
+    v.col("feed_card", ui.Box.col(8.0).with_w(.Fill).with_h(.Fill).with_style(card)) { mut v =>
+        v.row("feed_top", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+            v.col("ft_l", ui.Box.col(2.0)) { mut v =>
+                v.text("fh", "Live Activity Feed", h1)
+                v.text("fs", "Click any username to open Viewer Voice/Mod modal · Paid events tint emerald", muted)
+            }
+            v.space()
+            v.text("fl_lbl", "Session Totals:", muted)
+            stat_pill(mut v, "tb", "${s.total_bits} Bits", c_sky())
+            stat_pill(mut v, "td", "${s.total_diamonds} Diamonds", c_amber())
+            stat_pill(mut v, "tu", "${s.total_usd} USD", c_green())
+            stat_pill(mut v, "ts", "${s.total_subs} Sub", ui.Color.from_rgb(0xA855F7, 1.0))
+            stat_pill(mut v, "tf", "${s.total_follows} Follow", c_white())
+        }
+
+        // Virtualized tabular feed
+        let total = s.feed.len()
+        let heights: Vec<i64> = Vec.filled(total, ui.engine.units(38.0))
+        let heads: Vec<bool> = Vec.filled(total, false)
+        let vl = ui.VList.from(total, 0, heights, heads, 320.0, 76.0)
+        let shown = vl.shown()
+        v.list("dash_feed", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill), shown) { mut v =>
+            let end = std.num.min(shown.end, total)
+            for i in shown.first..end {
+                let row = s.feed[i]
+                let rst = if (row.is_paid) { paid_st } else { row_st }
+                v.row_ix(i, ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(rst)) { mut v =>
+                    v.text("tm", row.time_str, muted)
+                    chip(mut v, "pl", platform_label(row.platform), platform_color(row.platform), c_white())
+                    let user_st = v.style(ui.Style { color: .Some(c_sky()), hover_color: .Some(c_white()), pad: ui.Insets.xy(2.0, 1.0) })
+                    v.button_styled("usr", row.user, user_st, .OpenViewerByName(row.user.clone()))
+                    if (!row.badge.is_empty()) {
+                        let bcol = if (row.is_paid) { c_paid_border() } else { c_border() }
+                        chip(mut v, "bd", row.badge, bcol, c_white())
+                    }
+                    v.text("msg", row.text, text)
+                    v.space()
+                    let scol = if (row.status == "Speaking") {
+                        c_green()
+                    } else if (row.status == "Queued") {
+                        c_sky_dark()
+                    } else if (row.status == "Muted" || row.status == "Moderated") {
+                        c_red()
+                    } else {
+                        c_border()
+                    }
+                    chip(mut v, "st", row.status, scol, c_white())
+                }
+            }
+        }
+    }
+}

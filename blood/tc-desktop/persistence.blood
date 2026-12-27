@@ -1,0 +1,195 @@
+namespace tc_desktop
+
+// Real disk persistence for TownCrier (Blood):
+// - Config: $HOME/.config/com.github.mrpoundsign.towncrier/blood-config.json (separate from Go config.json)
+// - Events: $HOME/.local/share/com.github.mrpoundsign.towncrier/blood-events.db (pure-Blood bsqlite)
+// - Exports: $HOME/.local/share/com.github.mrpoundsign.towncrier/{backups,exports}/
+
+@derive(std.Json, Eq, Show)
+pub struct DesktopPersistedConfig {
+    pub volume: f32 = 0.85
+    pub tts_mode_idx: u64 = 0
+    pub default_voice: str = "af_heart"
+    pub default_speed: f32 = 1.0
+    pub remote_enabled: bool = true
+    pub remote_url: str = "http://192.168.86.125:8770"
+    pub local_sherpa_enabled: bool = true
+    pub audio_sink: str = ""
+    pub twitch_channel: str = ""
+    pub obs_host: str = "127.0.0.1"
+    pub obs_port: u16 = 4455
+    pub obs_password: str = ""
+    pub server_port: u16 = 8765
+    pub overlay_token: str = "tc-blood-overlay"
+    pub trans_enabled: bool = false
+    pub target_lang: str = "en"
+    pub speak_names: bool = true
+    pub speak_emotes: bool = false
+    pub speak_platform: bool = false
+    pub ignore_known_bots: bool = true
+}
+
+pub fn blood_config_path(home: str) -> str {
+    "${home}/.config/com.github.mrpoundsign.towncrier/blood-config.json"
+}
+
+pub fn blood_events_db_path(home: str) -> str {
+    "${home}/.local/share/com.github.mrpoundsign.towncrier/blood-events.db"
+}
+
+pub fn blood_backups_dir(home: str) -> str {
+    "${home}/.local/share/com.github.mrpoundsign.towncrier/backups"
+}
+
+pub fn blood_exports_dir(home: str) -> str {
+    "${home}/.local/share/com.github.mrpoundsign.towncrier/exports"
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "."
+}
+
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => return }
+    if (!parent.is_empty()) {
+        std.sys.Fs.make_dir_all(parent) catch { _ => () }
+    }
+}
+
+pub fn load_persisted_config_from(path: str) -> DesktopPersistedConfig needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => return DesktopPersistedConfig {} }
+    std.json.decode<DesktopPersistedConfig>(raw) catch { _ => DesktopPersistedConfig {} }
+}
+
+pub fn save_persisted_config_to(path: str, cfg: DesktopPersistedConfig) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(path)
+    // Simple 5-backup rotation when prior config exists
+    let prev = std.sys.Fs.read_text(path) catch { _ => "" }
+    if (!prev.is_empty()) {
+        for slot in [4u64, 3, 2, 1] {
+            let src = "${path}.bak.${slot}"
+            let dst = "${path}.bak.${slot + 1}"
+            let data = std.sys.Fs.read_text(src) catch { _ => "" }
+            if (!data.is_empty()) {
+                std.sys.write_text(dst, data) catch { _ => () }
+            }
+        }
+        std.sys.write_text("${path}.bak.1", prev) catch { _ => () }
+    }
+    let encoded = std.json.encode_pretty(cfg)
+    let tmp = "${path}.tmp"
+    let ok = try {
+        std.sys.write_text(tmp, encoded)?
+        std.sys.write_text(path, encoded)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+pub fn append_event_to_db(db_path: str, id: str, platform: str, user: str, text: str, voice: str, is_paid: bool, status: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(db_path)
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    tc_eventlog.init_schema(mut db) catch { _ => return false }
+    tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
+        id: id.clone()
+        session_id: 1
+        created_at: now_ms
+        platform: platform.clone()
+        kind: if (is_paid) { "paid" } else { "message" }
+        is_paid_event: is_paid
+        user_name: user.clone()
+        raw_text: text.clone()
+        spoken_text: text.clone()
+        voice_id: voice.clone()
+        outcome: status.clone()
+    }) catch { _ => return false }
+    true
+}
+
+pub fn load_recent_events_from_db(db_path: str, limit: i64) -> Vec<FeedEntry> needs { std.sys.Fs } {
+    let out: Vec<FeedEntry> = []
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) {
+        return out
+    }
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return out }
+    defer { bsqlite.Database.close(move db) }
+    tc_eventlog.init_schema(mut db) catch { _ => return out }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
+    let rs = db.query_params(
+        "SELECT id, platform, user_name, raw_text, voice_id, is_paid_event, outcome FROM event_logs ORDER BY created_at DESC LIMIT ?",
+        params.view_of(),
+    ) catch { _ => return out }
+    for i in 0..rs.len() {
+        let id = if (rs.cell(i, 0) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let plat = if (rs.cell(i, 1) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let usr = if (rs.cell(i, 2) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let txt = if (rs.cell(i, 3) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let vc = if (rs.cell(i, 4) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let paid_i: i64 = if (rs.cell(i, 5) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        let status = if (rs.cell(i, 6) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        out.push(FeedEntry {
+            id: id
+            time_str: "saved"
+            platform: if (plat.is_empty()) { "twitch" } else { plat }
+            user: usr
+            text: txt
+            voice: if (vc.is_empty()) { "af_heart" } else { vc }
+            is_paid: paid_i != 0
+            status: if (status.is_empty()) { "Spoken" } else { status }
+        })
+    }
+    out
+}
+
+pub fn redact_event_in_db(db_path: str, event_id: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
+    let _ = db.exec_params(
+        "UPDATE event_logs SET raw_text = '[redacted]', spoken_text = '[redacted]', outcome = 'moderated' WHERE id = ?",
+        params.view_of(),
+    ) catch { _ => return false }
+    true
+}
+
+pub fn write_bytes_to_disk(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(path)
+    let v: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { v.push(b) }
+    try {
+        std.sys.Fs.write(path, v)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+test "persisted config round-trip and sqlite event log in TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tc-blood-persist")?
+        defer { std.r#test.TempDir.close(move tmp) catch { _ => () } }
+        let base = tmp.path()
+        let cfg_path = "${base}/blood-config.json"
+        let cfg = DesktopPersistedConfig {
+            volume: 0.72
+            twitch_channel: "mrpoundsign"
+            remote_url: "http://192.168.86.125:8770"
+        }
+        assert save_persisted_config_to(cfg_path, cfg)
+        let loaded = load_persisted_config_from(cfg_path)
+        assert loaded.twitch_channel == "mrpoundsign"
+        assert loaded.volume > 0.71 && loaded.volume < 0.73
+
+        let db_path = "${base}/blood-events.db"
+        assert append_event_to_db(db_path, "ev-1", "twitch", "alice", "hello!", "af_heart", false, "Spoken", 1000)
+        let rows = load_recent_events_from_db(db_path, 10)
+        assert rows.len() == 1 && rows[0].user == "alice"
+        assert redact_event_in_db(db_path, "ev-1")
+        let rows2 = load_recent_events_from_db(db_path, 10)
+        assert rows2[0].text == "[redacted]"
+    }
+}

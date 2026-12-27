@@ -4,7 +4,7 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-core-utils", source: .Path { path: "../tc-core-utils" }, caps: [.Clock, .Env, .Fs, .Stdio] }
-        Dep { name: "tc-obs", source: .Path { path: "../tc-obs" } }
+        Dep { name: "tc-obs", source: .Path { path: "../tc-obs" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

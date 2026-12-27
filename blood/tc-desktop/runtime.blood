@@ -1,0 +1,639 @@
+namespace tc_desktop
+
+// Multi-threaded live runtime coordinating:
+// 1. PulseAudio native Unix-socket playback worker (real WSLg audio, VU, instant Panic/Skip flush)
+// 2. TTS & Queue coordinator (LAN GPU Kokoro/Supertonic/Kitten/Piper -> local sherpa-onnx -> tone fallback)
+// 3. Local HTTP REST + OBS Browser Overlay server (http://127.0.0.1:8765)
+// 4. Controllable Live Twitch IRC WebSocket client (wss://irc-ws.chat.twitch.tv:443)
+// 5. Controllable Live OBS WebSocket v5 client (ws://127.0.0.1:4455)
+// All linear handles (Channel, Sink, Shared, Atomic, PulsePlayer, Fd) live strictly inside runtime workers;
+// DesktopState only holds non-linear RuntimeCmd / BackendEvent values.
+
+@derive(Eq, Show)
+pub enum RuntimeCmd {
+    Speak {
+        id: str
+        platform: str
+        user: str
+        text: str
+        voice: str
+        speed: f32
+        gain: f32
+        pan: f32
+        is_paid: bool
+    }
+    PlayPreset(str)
+    PlayChime
+    PlayTranslationChime
+    PlayEarcon(tc_audio.EarconKind)
+    TestTranslate { text: str, source_lang: str, target_lang: str }
+    ProbeRemote { url: str, bearer: str }
+    UpdateRemoteConfig { enabled: bool, url: str, local_enabled: bool }
+    RefreshAudioSinks
+    SelectAudioSink(str)
+    ConnectTwitch { channel: str, username: str, oauth_token: str }
+    DisconnectTwitch
+    ConnectObs { host: str, port: u16, password: str }
+    DisconnectObs
+    ObsSetScene(str)
+    ObsSetMute { input_name: str, muted: bool }
+    ObsToggleRecord
+    ObsToggleStream
+    SaveConfig(DesktopPersistedConfig)
+    ExportBackupZip(str)
+    ExportStreamDeckZip { port: u16 }
+    RedactEvent(str)
+    InitLocalSherpa
+    SkipCurrent
+    ClearAudioQueue
+    Shutdown
+}
+
+@derive(Eq, Show)
+pub enum BackendEvent {
+    AudioStatus { ok: bool, detail: str }
+    AudioNeedReconnect
+    AudioSinks(Vec<str>)
+    VuUpdate { rms_l: f32, rms_r: f32, progress: f32 }
+    SpeechStarted { id: str, user: str, text: str, voice: str, backend: str }
+    SpeechFinished { id: str, interrupted: bool }
+    RemoteStatus { ok: bool, detail: str, gpu_name: str, provider: str }
+    LocalSherpaStatus { ready: bool, detail: str }
+    TranslationResult { ok: bool, text: str, detail: str }
+    TwitchStatus { connected: bool, detail: str }
+    IncomingChat {
+        id: str
+        platform: str
+        user: str
+        text: str
+        badge: str
+        is_paid: bool
+    }
+    ObsStatus { connected: bool, detail: str }
+    ObsScenes(Vec<str>)
+    ServerStatus { ok: bool, port: u16, url: str }
+    ServerApiSpeak { text: str, voice: str }
+    ServerApiPanicToggle
+    ServerApiCycleMode
+    ServerApiSetVolume(f32)
+    ServerApiTriggerAction(str)
+    Toast { msg: str, is_err: bool }
+}
+
+@derive(Eq, Show)
+pub struct AudioJob {
+    pub id: str
+    pub user: str
+    pub text: str
+    pub voice: str
+    pub backend: str
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+    pub gain: f32
+    pub pan: f32
+    pub epoch: u64
+    pub is_speech: bool
+}
+
+fn push_ev(tx: std.sync.Sink<BackendEvent>, move ev: BackendEvent) {
+    let _ = tx.try_send(move ev)
+}
+
+fn push_toast(tx: std.sync.Sink<BackendEvent>, msg: str, is_err: bool) {
+    let _ = tx.try_send(.Toast { msg: msg.clone(), is_err: is_err })
+}
+
+// =========================================================================
+// 1. Live PulseAudio Playback Worker
+// =========================================================================
+
+fn close_player_opt(move opt: Option<tc_audio.PulsePlayer>) needs { std.sys.Net } {
+    match (move opt) {
+        .Some(old_p) => tc_audio.PulsePlayer.close(move old_p)
+        .None => ()
+    }
+}
+
+pub fn run_audio_worker(
+    job_rx: std.sync.Channel<AudioJob>,
+    player_rx: std.sync.Channel<tc_audio.PulsePlayer>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    panic_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    skip_epoch: std.sync.Atomic<u64>,
+    volume_bits: std.sync.Atomic<u32>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let player_opt: Option<tc_audio.PulsePlayer> = match (player_rx.try_recv()) {
+        .Ok(p) => .Some(move p)
+        .Err(.Empty) => .None
+        .Err(.Closed) => .None
+    }
+
+    while (!stop_flag.load(.Relaxed)) {
+        match (player_rx.try_recv()) {
+            .Ok(next_p) => {
+                close_player_opt(std.mem.replace(mut player_opt, .Some(move next_p)))
+            }
+            .Err(.Empty) => ()
+            .Err(.Closed) => ()
+        }
+
+        match (job_rx.try_recv()) {
+            .Ok(job) => {
+                if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != job.epoch) {
+                    if (job.is_speech) {
+                        push_ev(ev_tx, .SpeechFinished { id: job.id.clone(), interrupted: true })
+                    }
+                    continue
+                }
+                if (player_opt is .None) {
+                    push_ev(ev_tx, .AudioStatus { ok: false, detail: "Audio reconnecting..." })
+                    push_ev(ev_tx, .AudioNeedReconnect)
+                    if (job.is_speech) {
+                        push_ev(ev_tx, .SpeechFinished { id: job.id.clone(), interrupted: true })
+                    }
+                    continue
+                }
+                if (job.is_speech) {
+                    push_ev(ev_tx, .SpeechStarted {
+                        id: job.id.clone()
+                        user: job.user.clone()
+                        text: job.text.clone()
+                        voice: job.voice.clone()
+                        backend: job.backend.clone()
+                    })
+                }
+                let taken = std.mem.replace(mut player_opt, .None)
+                let completed = match (move taken) {
+                    .Some(p) => {
+                        let req = tc_audio.PlaybackRequest {
+                            sample_rate: job.sample_rate
+                            gain: job.gain
+                            pan: job.pan
+                            epoch: job.epoch
+                        }
+                        let ok = p.play_mono_pcm(
+                            job.samples.view_of(),
+                            req,
+                            panic_flag,
+                            paused_flag,
+                            skip_epoch,
+                            volume_bits,
+                        ) { vu =>
+                            let peak = std.num.max(vu.rms_l, vu.rms_r)
+                            push_ev(ev_tx, .VuUpdate { rms_l: peak, rms_r: vu.rms_r, progress: vu.progress })
+                        }
+                        if (!ok && !panic_flag.load(.Relaxed) && skip_epoch.load(.Relaxed) == job.epoch) {
+                            tc_audio.PulsePlayer.close(move p)
+                            push_ev(ev_tx, .AudioStatus { ok: false, detail: "PulseAudio stream reset — reconnecting..." })
+                            push_ev(ev_tx, .AudioNeedReconnect)
+                        } else {
+                            close_player_opt(std.mem.replace(mut player_opt, .Some(move p)))
+                        }
+                        ok
+                    }
+                    .None => false
+                }
+                if (job.is_speech) {
+                    push_ev(ev_tx, .SpeechFinished { id: job.id.clone(), interrupted: !completed })
+                }
+            }
+            .Err(.Empty) => {
+                // Keep draining PulseAudio's ~10 Hz REQUEST/STARTED events while idle so the socket never fills
+                let idle_p = std.mem.replace(mut player_opt, .None)
+                match (move idle_p) {
+                    .Some(p) => {
+                        p.drain_incoming()
+                        close_player_opt(std.mem.replace(mut player_opt, .Some(move p)))
+                    }
+                    .None => ()
+                }
+                std.sys.Clock.sleep(std.time.millis(12))
+            }
+            .Err(.Closed) => break
+        }
+    }
+
+    match (move player_opt) {
+        .Some(old_p) => {
+            tc_audio.PulsePlayer.flush(mut old_p)
+            tc_audio.PulsePlayer.close(move old_p)
+        }
+        .None => ()
+    }
+}
+
+// =========================================================================
+// 2. TTS Synthesis, Translation, Persistence & Command Worker
+// =========================================================================
+
+pub struct RuntimeInitConfig {
+    pub remote_enabled: bool = true
+    pub remote_url: str = "http://192.168.86.125:8770"
+    pub local_sherpa_enabled: bool = true
+    pub events_db_path: str = ""
+    pub config_path: str = ""
+    pub backups_dir: str = ""
+    pub exports_dir: str = ""
+}
+
+fn synth_speech_pcm(
+    text: str,
+    voice: str,
+    speed: f32,
+    remote_enabled: bool,
+    remote_url: str,
+    sherpa_ready: bool,
+) -> (u32, Vec<f32>, str) needs { http.Client, tc_sherpa.SherpaSys } {
+    // 1. Try LAN GPU worker (CUDA Kokoro / Supertonic / Kitten / Piper)
+    if (remote_enabled && !remote_url.trim().is_empty()) {
+        let res: Option<tc_remote.SynthesizedPcm> = try {
+            .Some(tc_remote.synthesize_remote(tc_remote.RemoteTtsCall {
+                base_url: remote_url.clone()
+                text: text.clone()
+                voice_id: voice.clone()
+                speed: speed
+            })?)
+        } catch {
+            _ => .None
+        }
+        if (res is .Some(pcm)) {
+            if (pcm.samples.len() > 0) {
+                return (pcm.sample_rate, pcm.samples, "LAN GPU (${voice})")
+            }
+        }
+    }
+    // 2. Try local offline sherpa-onnx Kokoro-82M (dlopen)
+    if (sherpa_ready) {
+        if (tc_sherpa.synth_local(text, voice, speed) is .Some((sr, samples))) {
+            if (samples.len() > 0) {
+                return (sr, samples, "Local ONNX (${voice})")
+            }
+        }
+    }
+    // 3. Fallback audible alert chime so playback always confirms receipt
+    (tc_audio.ALERT_SAMPLE_RATE, tc_audio.default_chime_samples(), "Chime Fallback (no TTS backend)")
+}
+
+pub fn run_tts_worker(
+    init_cfg: RuntimeInitConfig,
+    cmd_rx: std.sync.Channel<RuntimeCmd>,
+    job_tx: std.sync.Sink<AudioJob>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    panic_flag: std.sync.Atomic<bool>,
+    skip_epoch: std.sync.Atomic<u64>,
+    stop_flag: std.sync.Atomic<bool>,
+    sherpa_ready_flag: std.sync.Atomic<bool>,
+    server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
+) needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tc_sherpa.SherpaSys } {
+    let remote_enabled = init_cfg.remote_enabled
+    let remote_url = init_cfg.remote_url.clone()
+
+    // 1. Send startup online earcon IMMEDIATELY (<200 ms after launch, before any HTTP/ONNX I/O!)
+    let startup_epoch = skip_epoch.load(.Relaxed)
+    let _ = job_tx.try_send(AudioJob {
+        id: "startup"
+        user: "System"
+        text: "TownCrier online"
+        voice: "earcon"
+        backend: "PulseAudio"
+        sample_rate: 24000u32
+        samples: tc_audio.synthesize_earcon(.StreamOnline, 24000)
+        gain: 0.6
+        pan: 0.0
+        epoch: startup_epoch
+        is_speech: false
+    })
+
+    // 2. Fast LAN GPU worker probe (<100 ms on LAN)
+    let lan_online = false
+    if (remote_enabled && !remote_url.trim().is_empty()) {
+        let info_res: Result<tc_remote.WorkerInfo, str> = try {
+            .Ok(tc_remote.fetch_worker_info(remote_url, "")?)
+        } catch {
+            http.ClientError.Request { .. } => .Err("http request failed")
+            http.ClientError.Response { status, .. } => .Err("http status ${status}")
+            _ => .Err("invalid header")
+        }
+        match (info_res) {
+            .Ok(info) => {
+                lan_online = info.state == "ready" || info.tts_ready
+                let gpu = if (!info.gpu_name.is_empty()) { info.gpu_name } else { "LAN GPU" }
+                push_ev(ev_tx, .RemoteStatus {
+                    ok: lan_online
+                    detail: "LAN Ready: ${gpu} (${info.vram_used_mb}/${info.vram_total_mb} MB)"
+                    gpu_name: gpu
+                    provider: info.provider
+                })
+            }
+            .Err(err) => {
+                push_ev(ev_tx, .RemoteStatus {
+                    ok: false
+                    detail: "LAN offline (${remote_url}): ${err}"
+                    gpu_name: ""
+                    provider: ""
+                })
+            }
+        }
+    }
+
+    // 3. Do NOT block startup loading 114 MB Kokoro ONNX over /mnt/c/ when LAN GPU is already online!
+    if (init_cfg.local_sherpa_enabled) {
+        if (lan_online) {
+            push_ev(ev_tx, .LocalSherpaStatus {
+                ready: false
+                detail: "Local ONNX: standby (LAN GPU active — click Load Local ONNX to preload)"
+            })
+        } else {
+            let ready = tc_sherpa.try_init_local(4)
+            sherpa_ready_flag.store(ready, .Release)
+            push_ev(ev_tx, .LocalSherpaStatus {
+                ready: ready
+                detail: if (ready) { "Local Kokoro ONNX ready (CPU)" } else { "Local ONNX unavailable" }
+            })
+        }
+    } else {
+        push_ev(ev_tx, .LocalSherpaStatus {
+            ready: false
+            detail: "Local ONNX: disabled"
+        })
+    }
+
+    while (!stop_flag.load(.Relaxed)) {
+        match (cmd_rx.try_recv()) {
+            .Ok(cmd) => {
+                match (cmd) {
+                    .Shutdown => break
+                    .Speak { id, platform, user, text, voice, speed, gain, pan, is_paid } => {
+                        if (panic_flag.load(.Relaxed)) {
+                            continue
+                        }
+                        let epoch = skip_epoch.load(.Relaxed)
+                        if (is_paid) {
+                            let _ = job_tx.try_send(AudioJob {
+                                id: "${id}-chime"
+                                user: user.clone()
+                                text: ""
+                                voice: "chime"
+                                backend: "DSP"
+                                sample_rate: tc_audio.ALERT_SAMPLE_RATE
+                                samples: tc_audio.default_chime_samples()
+                                gain: 0.85
+                                pan: pan
+                                epoch: epoch
+                                is_speech: false
+                            })
+                        }
+                        let (sr, pcm, backend) = synth_speech_pcm(text, voice, speed, remote_enabled, remote_url, sherpa_ready_flag.load(.Acquire))
+                        if (!panic_flag.load(.Relaxed) && skip_epoch.load(.Relaxed) == epoch) {
+                            // Update OBS overlay subtitle + feed
+                            std.sync.Shared.with_mutex(server_state) { mut st =>
+                                st.active_subtitle = "${user}: ${text}"
+                                st.subtitle_visible = true
+                                if (st.recent_feed.len() >= 30) {
+                                    let trimmed: Vec<tc_ws.OverlayFeedItem> = []
+                                    for i in 1..st.recent_feed.len() {
+                                        trimmed.push(st.recent_feed[i].clone())
+                                    }
+                                    st.recent_feed = trimmed
+                                }
+                                st.recent_feed.push(tc_ws.OverlayFeedItem {
+                                    platform: platform.clone()
+                                    user: user.clone()
+                                    text: text.clone()
+                                    is_paid: is_paid
+                                })
+                            }
+                            let _ = job_tx.try_send(AudioJob {
+                                id: id.clone()
+                                user: user.clone()
+                                text: text.clone()
+                                voice: voice.clone()
+                                backend: backend
+                                sample_rate: sr
+                                samples: pcm
+                                gain: gain
+                                pan: pan
+                                epoch: epoch
+                                is_speech: true
+                            })
+                        }
+                        if (!init_cfg.events_db_path.is_empty()) {
+                            let ts = std.sys.Clock.now() / 1_000_000u64
+                            let _ = append_event_to_db(init_cfg.events_db_path, id, platform, user, text, voice, is_paid, "Spoken", ts.to_i64())
+                        }
+                    }
+                    .PlayPreset(pid) => {
+                        if (tc_audio.synthesize_sound_preset(pid, 24000) is .Some(samples)) {
+                            let _ = job_tx.try_send(AudioJob {
+                                id: "preset-${pid}"
+                                user: "Preset"
+                                text: pid.clone()
+                                voice: "dsp"
+                                backend: "tc_audio"
+                                sample_rate: 24000u32
+                                samples: samples
+                                gain: 0.9
+                                pan: 0.0
+                                epoch: skip_epoch.load(.Relaxed)
+                                is_speech: false
+                            })
+                        }
+                    }
+                    .PlayChime => {
+                        let _ = job_tx.try_send(AudioJob {
+                            id: "chime"
+                            user: "Alert"
+                            text: "Chime"
+                            voice: "dsp"
+                            backend: "tc_audio"
+                            sample_rate: tc_audio.ALERT_SAMPLE_RATE
+                            samples: tc_audio.default_chime_samples()
+                            gain: 0.9
+                            pan: 0.0
+                            epoch: skip_epoch.load(.Relaxed)
+                            is_speech: false
+                        })
+                    }
+                    .PlayTranslationChime => {
+                        let _ = job_tx.try_send(AudioJob {
+                            id: "tr-chime"
+                            user: "Translate"
+                            text: "Translation Chime"
+                            voice: "dsp"
+                            backend: "tc_audio"
+                            sample_rate: tc_audio.ALERT_SAMPLE_RATE
+                            samples: tc_audio.default_translation_chime_samples()
+                            gain: 0.9
+                            pan: 0.0
+                            epoch: skip_epoch.load(.Relaxed)
+                            is_speech: false
+                        })
+                    }
+                    .PlayEarcon(kind) => {
+                        let _ = job_tx.try_send(AudioJob {
+                            id: "earcon"
+                            user: "Earcon"
+                            text: "Earcon"
+                            voice: "dsp"
+                            backend: "tc_audio"
+                            sample_rate: 24000u32
+                            samples: tc_audio.synthesize_earcon(kind, 24000)
+                            gain: 0.85
+                            pan: 0.0
+                            epoch: skip_epoch.load(.Relaxed)
+                            is_speech: false
+                        })
+                    }
+                    .TestTranslate { text, source_lang, target_lang } => {
+                        let tr_res: Result<tc_remote.RemoteTranslateResp, str> = try {
+                            .Ok(tc_remote.translate_remote(tc_remote.RemoteTranslateCall {
+                                base_url: remote_url.clone()
+                                text: text.clone()
+                                source_lang: source_lang.clone()
+                                target_lang: target_lang.clone()
+                                force_translate: true
+                            })?)
+                        } catch {
+                            http.ClientError.Request { .. } => .Err("http request failed")
+                            http.ClientError.Response { status, .. } => .Err("http status ${status}")
+                            _ => .Err("invalid header")
+                        }
+                        match (tr_res) {
+                            .Ok(resp) => {
+                                push_ev(ev_tx, .TranslationResult {
+                                    ok: true
+                                    text: resp.translated_text
+                                    detail: "Translated via ${resp.provider}"
+                                })
+                            }
+                            .Err(err) => {
+                                push_ev(ev_tx, .TranslationResult {
+                                    ok: false
+                                    text: ""
+                                    detail: "Translate failed: ${err}"
+                                })
+                            }
+                        }
+                    }
+                    .ProbeRemote { url, bearer } => {
+                        remote_url = url.clone()
+                        let p_res: Result<tc_remote.WorkerInfo, str> = try {
+                            .Ok(tc_remote.fetch_worker_info(url, bearer)?)
+                        } catch {
+                            http.ClientError.Request { .. } => .Err("http request failed")
+                            http.ClientError.Response { status, .. } => .Err("http status ${status}")
+                            _ => .Err("invalid header")
+                        }
+                        match (p_res) {
+                            .Ok(info) => {
+                                let gpu = if (!info.gpu_name.is_empty()) { info.gpu_name } else { "LAN GPU" }
+                                push_ev(ev_tx, .RemoteStatus {
+                                    ok: true
+                                    detail: "LAN Ready: ${gpu} (${info.vram_used_mb}/${info.vram_total_mb} MB)"
+                                    gpu_name: gpu.clone()
+                                    provider: info.provider
+                                })
+                                push_toast(ev_tx, "Connected to ${gpu}!", false)
+                            }
+                            .Err(err) => {
+                                push_ev(ev_tx, .RemoteStatus {
+                                    ok: false
+                                    detail: "LAN probe failed: ${err}"
+                                    gpu_name: ""
+                                    provider: ""
+                                })
+                                push_toast(ev_tx, "LAN probe failed: ${err}", true)
+                            }
+                        }
+                    }
+                    .UpdateRemoteConfig { enabled, url, local_enabled } => {
+                        remote_enabled = enabled
+                        remote_url = url.clone()
+                        if (local_enabled && !sherpa_ready_flag.load(.Acquire)) {
+                            push_ev(ev_tx, .LocalSherpaStatus {
+                                ready: false
+                                detail: "Local ONNX: standby (click Load Local ONNX to preload)"
+                            })
+                        }
+                    }
+                    .InitLocalSherpa => {
+                        if (!sherpa_ready_flag.load(.Acquire)) {
+                            push_ev(ev_tx, .LocalSherpaStatus { ready: false, detail: "Local ONNX: loading Kokoro (~10s)..." })
+                            let ready = tc_sherpa.try_init_local(4)
+                            sherpa_ready_flag.store(ready, .Release)
+                            push_ev(ev_tx, .LocalSherpaStatus {
+                                ready: ready
+                                detail: if (ready) { "Local Kokoro ONNX ready (CPU)" } else { "Local ONNX failed to load" }
+                            })
+                            push_toast(ev_tx, if (ready) { "Local Kokoro ONNX loaded!" } else { "Local ONNX failed to load." }, !ready)
+                        }
+                    }
+                    .RefreshAudioSinks => ()
+                    .SelectAudioSink(_name) => ()
+                    .SaveConfig(cfg) => {
+                        if (!init_cfg.config_path.is_empty()) {
+                            if (save_persisted_config_to(init_cfg.config_path, cfg)) {
+                                push_toast(ev_tx, "Saved config -> ${init_cfg.config_path}", false)
+                            } else {
+                                push_toast(ev_tx, "Failed to save config!", true)
+                            }
+                        }
+                    }
+                    .ExportBackupZip(cfg_json) => {
+                        let entries: Vec<tc_core_utils.BackupEntry> = [
+                            tc_core_utils.BackupEntry { name: "blood-config.json", content: std.bytes.of_str(cfg_json) }
+                        ]
+                        try {
+                            let z = tc_core_utils.create_backup_zip(entries.view_of())?
+                            let out = "${init_cfg.backups_dir}/towncrier-blood-backup.zip"
+                            if (write_bytes_to_disk(out, z.view_of())) {
+                                push_toast(ev_tx, "Wrote backup ZIP (${z.len()} B) -> ${out}", false)
+                            } else {
+                                push_toast(ev_tx, "Failed writing backup ZIP", true)
+                            }
+                        } catch {
+                            err => push_toast(ev_tx, "Backup ZIP failed: ${err}", true)
+                        }
+                    }
+                    .ExportStreamDeckZip { port } => {
+                        try {
+                            let z = tc_core_utils.build_streamdeck_plugin_zip("1.0.0", port.to_i64())?
+                            let out = "${init_cfg.exports_dir}/TownCrier.sdPlugin.zip"
+                            if (write_bytes_to_disk(out, z.view_of())) {
+                                push_toast(ev_tx, "Wrote .sdPlugin ZIP (${z.len()} B) -> ${out}", false)
+                            } else {
+                                push_toast(ev_tx, "Failed writing .sdPlugin ZIP", true)
+                            }
+                        } catch {
+                            err => push_toast(ev_tx, ".sdPlugin ZIP failed: ${err}", true)
+                        }
+                    }
+                    .RedactEvent(eid) => {
+                        if (!init_cfg.events_db_path.is_empty()) {
+                            let _ = redact_event_in_db(init_cfg.events_db_path, eid)
+                        }
+                    }
+                    .ClearAudioQueue => {
+                        // Drain pending audio jobs immediately
+                        for _ in 0..128 {
+                            if (cmd_rx.try_recv() is .Ok(_)) {
+                                continue
+                            }
+                            break
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            .Err(.Empty) => {
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+            .Err(.Closed) => break
+        }
+    }
+    if (sherpa_ready_flag.load(.Acquire)) {
+        tc_sherpa.shutdown_local()
+    }
+}

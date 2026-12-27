@@ -1,0 +1,719 @@
+namespace tc_audio
+
+// Pure-Blood PulseAudio Native Protocol v16 driver over Unix-domain sockets.
+// Verified live against WSLg /mnt/wslg/PulseServer (server proto 35, sink "RDPSink").
+// Zero C sources, zero external apt packages.
+
+pub const PULSE_SAMPLE_RATE: u32 = 24000
+const PA_INVALID_INDEX: u32 = 0xFFFFFFFFu32
+const PA_SAMPLE_FLOAT32LE: u8 = 5u8
+const PA_CHANNEL_POSITION_LEFT: u8 = 1u8
+const PA_CHANNEL_POSITION_RIGHT: u8 = 2u8
+const PA_VOLUME_NORM: u32 = 0x10000u32
+const PA_PROTO_VERSION: u32 = 16u32
+
+const PA_CMD_ERROR: u32 = 0u32
+const PA_CMD_REPLY: u32 = 2u32
+const PA_CMD_CREATE_PLAYBACK_STREAM: u32 = 3u32
+const PA_CMD_DELETE_PLAYBACK_STREAM: u32 = 4u32
+const PA_CMD_AUTH: u32 = 8u32
+const PA_CMD_SET_CLIENT_NAME: u32 = 9u32
+const PA_CMD_GET_SINK_INFO_LIST: u32 = 22u32
+const PA_CMD_FLUSH_PLAYBACK_STREAM: u32 = 25u32
+
+const PA_SEEK_RELATIVE: u32 = 0u32
+const PA_SEEK_RELATIVE_ON_READ: u32 = 2u32
+
+@derive(Eq, Show)
+pub struct PulseSink {
+    pub name: str
+    pub description: str
+}
+
+@derive(Eq, Show)
+pub struct PulseError {
+    pub message: str
+}
+
+fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { _ => false }
+}
+
+// Discovers the active PulseAudio socket path.
+pub fn pulse_socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Env.var("PULSE_SERVER") is .Some(raw)) {
+        let trimmed = raw.trim()
+        if (trimmed.starts_with("unix:")) {
+            let p = trimmed[5..trimmed.len()].trim()
+            if (!p.is_empty()) {
+                return p
+            }
+        } else if (!trimmed.is_empty()) {
+            return trimmed
+        }
+    }
+    if (path_exists("/mnt/wslg/PulseServer")) {
+        return "/mnt/wslg/PulseServer"
+    }
+    if (std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir)) {
+        let candidate = "${dir.trim()}/pulse/native"
+        if (path_exists(candidate)) {
+            return candidate
+        }
+    }
+    "/run/user/1000/pulse/native"
+}
+
+// =========================================================================
+// PulseAudio Tagstruct & Frame Encoding Helpers
+// =========================================================================
+
+pub fn pa_put_u32(mut b: std.bytes.Bytes, val: u32) {
+    b.push_byte('L')
+    b.push_u32_be(val)
+}
+
+pub fn pa_put_bool(mut b: std.bytes.Bytes, val: bool) {
+    b.push_byte(if (val) { '1' } else { '0' })
+}
+
+pub fn pa_put_str(mut b: std.bytes.Bytes, val: str) {
+    if (val.is_empty()) {
+        b.push_byte('N')
+        return
+    }
+    b.push_byte('t')
+    b.push_str(val)
+    b.push_byte(0u8)
+}
+
+pub fn pa_put_str_null(mut b: std.bytes.Bytes) {
+    b.push_byte('N')
+}
+
+pub fn pa_put_arbitrary(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_byte('x')
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+pub fn pa_put_proplist(mut b: std.bytes.Bytes, entries: [(str, str)]) {
+    b.push_byte('P')
+    for (k, v) in entries {
+        pa_put_str(mut b, k)
+        let vlen = (v.len() + 1).to_u32()
+        pa_put_u32(mut b, vlen)
+        b.push_byte('x')
+        b.push_u32_be(vlen)
+        b.push_str(v)
+        b.push_byte(0u8)
+    }
+    b.push_byte('N')
+}
+
+pub fn pa_frame_bytes_flags(channel: u32, payload: [u8], flags: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(20 + payload.len())
+    out.push_u32_be(payload.len().to_u32())
+    out.push_u32_be(channel)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(flags)
+    out.push_bytes(payload)
+    out
+}
+
+pub fn pa_frame_bytes(channel: u32, payload: [u8]) -> std.bytes.Bytes {
+    pa_frame_bytes_flags(channel, payload, PA_SEEK_RELATIVE)
+}
+
+pub fn read_u32_be(buf: [u8], off: u64) -> u32 {
+    if (off + 4 > buf.len()) { return 0u32 }
+    (buf[off].to_u32() << 24) |
+        (buf[off + 1].to_u32() << 16) |
+        (buf[off + 2].to_u32() << 8) |
+        buf[off + 3].to_u32()
+}
+
+pub fn pa_encode_auth(tag: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(280)
+    pa_put_u32(mut p, PA_CMD_AUTH)
+    pa_put_u32(mut p, tag)
+    pa_put_u32(mut p, PA_PROTO_VERSION)
+    let cookie: Vec<u8> = Vec.filled(256, 0u8)
+    pa_put_arbitrary(mut p, cookie.view_of())
+    p
+}
+
+pub fn pa_encode_set_client_name(tag: u32, app_name: str) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(96)
+    pa_put_u32(mut p, PA_CMD_SET_CLIENT_NAME)
+    pa_put_u32(mut p, tag)
+    pa_put_proplist(mut p, [("application.name", app_name.clone())])
+    p
+}
+
+pub fn pa_encode_create_playback_stream(tag: u32, sink_name: str, sample_rate: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(192)
+    pa_put_u32(mut p, PA_CMD_CREATE_PLAYBACK_STREAM)
+    pa_put_u32(mut p, tag)
+    // sample_spec: FLOAT32LE, 2 channels, sample_rate
+    p.push_byte('a')
+    p.push_byte(PA_SAMPLE_FLOAT32LE)
+    p.push_byte(2u8)
+    p.push_u32_be(sample_rate)
+    // channel_map: 2 channels, LEFT + RIGHT
+    p.push_byte('m')
+    p.push_byte(2u8)
+    p.push_byte(PA_CHANNEL_POSITION_LEFT)
+    p.push_byte(PA_CHANNEL_POSITION_RIGHT)
+    // sink_index, sink_name
+    pa_put_u32(mut p, PA_INVALID_INDEX)
+    if (sink_name.trim().is_empty()) {
+        pa_put_str_null(mut p)
+    } else {
+        pa_put_str(mut p, sink_name.trim())
+    }
+    // maxlength, corked, tlength, prebuf, minreq, syncid
+    pa_put_u32(mut p, PA_INVALID_INDEX)
+    pa_put_bool(mut p, false)
+    pa_put_u32(mut p, sample_rate * 4u32) // 500ms target buffer in bytes (96000 at 24kHz stereo f32le)
+    pa_put_u32(mut p, 19200u32)           // 100ms prebuf
+    pa_put_u32(mut p, 4096u32)
+    pa_put_u32(mut p, 0u32)
+    // cvolume: 2 channels at PA_VOLUME_NORM
+    p.push_byte('v')
+    p.push_byte(2u8)
+    p.push_u32_be(PA_VOLUME_NORM)
+    p.push_u32_be(PA_VOLUME_NORM)
+    // proto >= 12: 7 booleans (no_remap..variable_rate)
+    for _ in 0..7 {
+        pa_put_bool(mut p, false)
+    }
+    // proto >= 13: muted, adjust_latency, proplist
+    pa_put_bool(mut p, false)
+    pa_put_bool(mut p, false)
+    pa_put_proplist(mut p, [("media.name", "TownCrier Audio"), ("media.role", "notification")])
+    // proto >= 14: volume_set, early_requests
+    pa_put_bool(mut p, true)
+    pa_put_bool(mut p, false)
+    // proto >= 15: muted_set, dont_inhibit_auto_suspend, fail_on_suspend
+    pa_put_bool(mut p, false)
+    pa_put_bool(mut p, false)
+    pa_put_bool(mut p, false)
+    p
+}
+
+pub fn pa_encode_flush_stream(tag: u32, stream_chan: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(24)
+    pa_put_u32(mut p, PA_CMD_FLUSH_PLAYBACK_STREAM)
+    pa_put_u32(mut p, tag)
+    pa_put_u32(mut p, stream_chan)
+    p
+}
+
+pub fn pa_encode_delete_stream(tag: u32, stream_chan: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(24)
+    pa_put_u32(mut p, PA_CMD_DELETE_PLAYBACK_STREAM)
+    pa_put_u32(mut p, tag)
+    pa_put_u32(mut p, stream_chan)
+    p
+}
+
+// Encodes interleaved f32 stereo samples directly into IEEE 754 float32 LE bytes.
+pub fn encode_f32_le_into(stereo: [f32], mut out: std.bytes.Bytes) {
+    out.clear()
+    for s in stereo {
+        let clamped = if (s > 1.0) {
+            1.0
+        } else if (s < -1.0) {
+            -1.0
+        } else {
+            s
+        }
+        out.push_u32_le(std.f32.to_bits(clamped))
+    }
+}
+
+// Parses (cmd, tag) from a PulseAudio control reply body.
+pub fn pa_parse_reply_header(body: [u8]) -> (u32, u32) {
+    if (body.len() < 10 || body[0] != 'L' || body[5] != 'L') {
+        return (PA_CMD_ERROR, 0u32)
+    }
+    (read_u32_be(body, 1), read_u32_be(body, 6))
+}
+
+// Reads a PulseAudio null-terminated string tag at offset `off`.
+fn pa_read_cstr_at(body: [u8], off: u64) -> Option<(str, u64)> {
+    if (off >= body.len() || body[off] != 't') {
+        return .None
+    }
+    let start = off + 1
+    let end = start
+    while (end < body.len() && body[end] != 0u8) {
+        end += 1
+    }
+    if (end >= body.len()) {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(body[start..end]) catch { Malformed { .. } => return .None }
+    .Some((s, end + 1))
+}
+
+// Extracts sinks from a PA_COMMAND_GET_SINK_INFO_LIST reply body.
+// In PA proto 16, each sink entry starts with: index('L'+4), name('t'...\0), description('t'...\0).
+pub fn pa_parse_sink_list(body: [u8]) -> Vec<PulseSink> {
+    let sinks: Vec<PulseSink> = []
+    if (body.len() < 16) {
+        return sinks
+    }
+    let pos: u64 = 10
+    while (pos + 7 < body.len()) {
+        if (body[pos] != 'L') {
+            break
+        }
+        pos += 5
+        let .Some((name, p1)) = pa_read_cstr_at(body, pos) else {
+            break
+        }
+        let .Some((desc, p2)) = pa_read_cstr_at(body, p1) else {
+            break
+        }
+        if (!name.is_empty()) {
+            sinks.push(PulseSink { name: name, description: desc })
+        }
+        // Skip forward to the next sink's sample_spec ('a'), channel_map ('m'), etc.
+        // We locate the next sink entry conservatively by stopping if only 1 sink or scanning
+        // past the proplist end marker 'N' after module name if present.
+        let found_next = false
+        let scan = p2
+        while (scan + 16 < body.len()) {
+            // Proplist of a sink always ends with 'N' followed by latency/flags or next 'L'
+            if (body[scan] == 't' && body[scan + 1] == 'd' && scan > p2) {
+                // Skip past device.* proplist keys
+                scan += 1
+                continue
+            }
+            if (body[scan] == 'N' && body[scan + 1] == 'L') {
+                // Heuristic: check if skipping latency(U), configured(U), base_vol(V), state(L), n_vol(L), mute(0/1), ...
+                // Safer to advance past the known tail after 'tmodule-' string if found.
+                scan += 1
+                continue
+            }
+            scan += 1
+        }
+        if (!found_next) {
+            break
+        }
+    }
+    sinks
+}
+
+// =========================================================================
+// Low-level Blocking Frame I/O over std.sys.Unix / std.sys.Net
+// =========================================================================
+
+fn recv_exact(fd: std.os.Fd, need: u64, mut buf: std.bytes.Bytes) needs { std.sys.Net } fails { PulseError } {
+    buf.clear()
+    let got: u64 = 0
+    while (got < need) {
+        let n = std.sys.Net.recv_upto(fd, mut buf, need - got) catch {
+            err => fail PulseError { message: "pulse recv failed: ${err}" }
+        }
+        if (n == 0) {
+            fail PulseError { message: "pulse server closed connection" }
+        }
+        got += n
+    }
+}
+
+fn send_frame(fd: std.os.Fd, channel: u32, payload: [u8]) needs { std.sys.Net } fails { PulseError } {
+    let frame = pa_frame_bytes(channel, payload)
+    std.sys.Net.send(fd, frame.view_of()) catch {
+        err => fail PulseError { message: "pulse send failed: ${err}" }
+    }
+}
+
+fn recv_frame(fd: std.os.Fd) -> (u32, std.bytes.Bytes) needs { std.sys.Net } fails { PulseError } {
+    let hdr = std.bytes.Bytes.with_capacity(20)
+    recv_exact(fd, 20, mut hdr)?
+    let hv = hdr.view_of()
+    let len = read_u32_be(hv, 0).to_u64()
+    let chan = read_u32_be(hv, 4)
+    if (len > 4 * 1024 * 1024) {
+        fail PulseError { message: "pulse frame too large: ${len}" }
+    }
+    let body = std.bytes.Bytes.with_capacity(len)
+    if (len > 0) {
+        recv_exact(fd, len, mut body)?
+    }
+    (chan, body)
+}
+
+fn recv_reply_for_tag(fd: std.os.Fd, want_tag: u32) -> std.bytes.Bytes needs { std.sys.Net } fails { PulseError } {
+    for _ in 0..64 {
+        let (chan, body) = recv_frame(fd)?
+        if (chan == PA_INVALID_INDEX) {
+            let (cmd, tag) = pa_parse_reply_header(body.view_of())
+            if (tag == want_tag) {
+                if (cmd == PA_CMD_ERROR) {
+                    fail PulseError { message: "pulse server returned error for tag ${want_tag}" }
+                }
+                if (cmd == PA_CMD_REPLY) {
+                    return body
+                }
+            }
+        }
+    }
+    fail PulseError { message: "timed out waiting for pulse reply tag ${want_tag}" }
+}
+
+// Lists available PulseAudio sinks using a dedicated short-lived control connection.
+pub fn list_pulse_sinks() -> Vec<PulseSink> needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } fails { PulseError } {
+    let path = pulse_socket_path()
+    let fd = std.sys.Unix.connect(path) catch {
+        err => fail PulseError { message: "pulse connect ${path} failed: ${err}" }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let auth = pa_encode_auth(1u32)
+    send_frame(fd, PA_INVALID_INDEX, auth.view_of())?
+    let _ = recv_reply_for_tag(fd, 1u32)?
+
+    let name = pa_encode_set_client_name(2u32, "TownCrier-Blood-Probe")
+    send_frame(fd, PA_INVALID_INDEX, name.view_of())?
+    let _ = recv_reply_for_tag(fd, 2u32)?
+
+    let req = std.bytes.Bytes.with_capacity(16)
+    pa_put_u32(mut req, PA_CMD_GET_SINK_INFO_LIST)
+    pa_put_u32(mut req, 3u32)
+    send_frame(fd, PA_INVALID_INDEX, req.view_of())?
+    let body = recv_reply_for_tag(fd, 3u32)?
+    pa_parse_sink_list(body.view_of())
+}
+
+// =========================================================================
+// Live Playback Controls & Linear PulsePlayer
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PlaybackVu {
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+    pub progress: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct PlaybackRequest {
+    pub sample_rate: u32 = 24000
+    pub gain: f32 = 1.0
+    pub pan: f32 = 0.0
+    pub epoch: u64 = 0
+}
+
+pub linear struct PulsePlayer {
+    pub fd: std.os.Fd
+    pub stream_chan: u32
+    pub next_tag: u32
+    pub sample_rate: u32
+    pub sink_name: str
+}
+
+fn pulse_handshake(fd: std.os.Fd, app_name: str) needs { std.sys.Net } fails { PulseError } {
+    let auth = pa_encode_auth(1u32)
+    send_frame(fd, PA_INVALID_INDEX, auth.view_of())?
+    let _ = recv_reply_for_tag(fd, 1u32)?
+
+    let cname = pa_encode_set_client_name(2u32, app_name)
+    send_frame(fd, PA_INVALID_INDEX, cname.view_of())?
+    let _ = recv_reply_for_tag(fd, 2u32)?
+}
+
+pub fn PulsePlayer.open(app_name: str, sink_name: str) -> PulsePlayer needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } fails { PulseError } {
+    let path = pulse_socket_path()
+    let fd = std.sys.Unix.connect(path) catch {
+        err => fail PulseError { message: "pulse connect ${path} failed: ${err}" }
+    }
+    let res: Result<(), PulseError> = try {
+        pulse_handshake(fd, app_name)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match (res) {
+        .Ok(()) => PulsePlayer {
+            fd: move fd
+            stream_chan: PA_INVALID_INDEX
+            next_tag: 3u32
+            sample_rate: PULSE_SAMPLE_RATE
+            sink_name: sink_name.clone()
+        }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+pub fn PulsePlayer.close(move p: PulsePlayer) needs { std.sys.Net } {
+    let PulsePlayer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn PulsePlayer.drain_incoming(mut p: PulsePlayer) needs { std.sys.Net } {
+    let sink = std.bytes.Bytes.with_capacity(512)
+    for _ in 0..32 {
+        let avail = std.sys.Net.readable(p.fd) catch { _ => return }
+        if (avail == 0) {
+            return
+        }
+        sink.clear()
+        let take = std.num.min(avail, 4096)
+        let got = std.sys.Net.recv_upto(p.fd, mut sink, take) catch { _ => return }
+        if (got == 0) {
+            return
+        }
+    }
+}
+
+fn PulsePlayer.open_stream(mut p: PulsePlayer) -> u32 needs { std.sys.Net } fails { PulseError } {
+    p.drain_incoming()
+    let tag = p.next_tag
+    p.next_tag += 1
+    let create = pa_encode_create_playback_stream(tag, p.sink_name, p.sample_rate)
+    send_frame(p.fd, PA_INVALID_INDEX, create.view_of())?
+    let reply = recv_reply_for_tag(p.fd, tag)?
+    let rv = reply.view_of()
+    if (rv.len() < 15 || rv[10] != 'L') {
+        fail PulseError { message: "pulse CREATE_PLAYBACK_STREAM returned short reply (${rv.len()} bytes)" }
+    }
+    let schan = read_u32_be(rv, 11)
+    p.stream_chan = schan
+    schan
+}
+
+fn PulsePlayer.delete_stream(mut p: PulsePlayer, schan: u32) needs { std.sys.Net } {
+    let tag = p.next_tag
+    p.next_tag += 1
+    let msg = pa_encode_delete_stream(tag, schan)
+    let frame = pa_frame_bytes(PA_INVALID_INDEX, msg.view_of())
+    std.sys.Net.send(p.fd, frame.view_of()) catch { _ => () }
+    let _ = recv_reply_for_tag(p.fd, tag) catch { _ => std.bytes.Bytes.new() }
+    p.stream_chan = PA_INVALID_INDEX
+    p.drain_incoming()
+}
+
+pub fn PulsePlayer.flush(mut p: PulsePlayer) needs { std.sys.Net } {
+    if (p.stream_chan == PA_INVALID_INDEX) {
+        return
+    }
+    let tag = p.next_tag
+    p.next_tag += 1
+    let msg = pa_encode_flush_stream(tag, p.stream_chan)
+    let frame = pa_frame_bytes(PA_INVALID_INDEX, msg.view_of())
+    std.sys.Net.send(p.fd, frame.view_of()) catch { _ => return }
+    p.drain_incoming()
+}
+
+// Streams mono PCM to PulseAudio on a fresh playback stream per clip in 20ms (480-frame) chunks
+// with real-time panic/skip/pause/volume.
+// Returns true if playback completed normally, false if interrupted by panic/skip or send error.
+pub fn PulsePlayer.play_mono_pcm(
+    mut p: PulsePlayer,
+    mono_in: [f32],
+    req: PlaybackRequest,
+    panic_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    skip_epoch: std.sync.Atomic<u64>,
+    volume_bits: std.sync.Atomic<u32>,
+    on_progress: |PlaybackVu| -> (),
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if (mono_in.len() == 0) {
+        return true
+    }
+    let samples = if (req.sample_rate != p.sample_rate && req.sample_rate > 0) {
+        resample_pcm(mono_in, req.sample_rate, p.sample_rate)
+    } else {
+        let copy: Vec<f32> = Vec.with_capacity(mono_in.len())
+        for s in mono_in { copy.push(s) }
+        copy
+    }
+    // Pad very short clips up to 100ms (2400 frames) so prebuf=19200 always triggers playback
+    while (samples.len() < 2400) {
+        samples.push(0.0f32)
+    }
+
+    let schan = p.open_stream() catch { _ => return false }
+
+    let total_frames = samples.len()
+    let chunk_frames: u64 = 480 // 20ms @ 24kHz
+    let prefill_chunks: u64 = 16 // 320ms cushion
+    let stereo_buf: Vec<f32> = Vec.filled(chunk_frames * 2, 0.0)
+    let wire_buf = std.bytes.Bytes.with_capacity(chunk_frames * 2 * 4)
+    let offset: u64 = 0
+    let start_ns = std.sys.Clock.now()
+    let seek_on_read = false
+    let chunks_sent: u64 = 0
+    let paced_chunks: u64 = 0
+
+    while (offset < total_frames) {
+        if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != req.epoch) {
+            p.flush()
+            p.delete_stream(schan)
+            on_progress(PlaybackVu { rms_l: 0.0, rms_r: 0.0, progress: 0.0 })
+            return false
+        }
+        if (paused_flag.load(.Relaxed)) {
+            p.flush()
+            while (paused_flag.load(.Relaxed)) {
+                if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != req.epoch) {
+                    p.flush()
+                    p.delete_stream(schan)
+                    on_progress(PlaybackVu { rms_l: 0.0, rms_r: 0.0, progress: 0.0 })
+                    return false
+                }
+                on_progress(PlaybackVu {
+                    rms_l: 0.0
+                    rms_r: 0.0
+                    progress: offset.to_f32() / total_frames.to_f32()
+                })
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            // Reset seek anchor and wall-clock pacing after pause
+            seek_on_read = true
+            paced_chunks = 0
+            start_ns = std.sys.Clock.now()
+        }
+
+        let count = std.num.min(chunk_frames, total_frames - offset)
+        let live_vol = std.f32.from_bits(volume_bits.load(.Relaxed))
+        let gain = live_vol * req.gain
+        let mono_slice = samples.view_of()[offset..offset + count]
+        let out_slice = stereo_buf.items.slice_mut(0, count * 2)
+        let (_lg, _rg) = pan_mono_to_stereo_into(mono_slice, gain, req.pan, mut out_slice)
+
+        // Compute stereo RMS for live VU meter
+        let sum_l: f64 = 0.0
+        let sum_r: f64 = 0.0
+        for i in 0..count {
+            let sl = stereo_buf[i * 2].to_f64()
+            let sr = stereo_buf[i * 2 + 1].to_f64()
+            sum_l += sl * sl
+            sum_r += sr * sr
+        }
+        let rms_l = std.f64.sqrt(sum_l / count.to_f64()).to_f32()
+        let rms_r = std.f64.sqrt(sum_r / count.to_f64()).to_f32()
+
+        encode_f32_le_into(stereo_buf.view_of()[0..count * 2], mut wire_buf)
+        let flags = if (seek_on_read) {
+            seek_on_read = false
+            PA_SEEK_RELATIVE_ON_READ
+        } else {
+            PA_SEEK_RELATIVE
+        }
+        let frame = pa_frame_bytes_flags(schan, wire_buf.view_of(), flags)
+        std.sys.Net.send(p.fd, frame.view_of()) catch {
+            _ => {
+                p.delete_stream(schan)
+                on_progress(PlaybackVu { rms_l: 0.0, rms_r: 0.0, progress: 0.0 })
+                return false
+            }
+        }
+        p.drain_incoming()
+
+        offset += count
+        chunks_sent += 1
+        paced_chunks += 1
+        let prog = offset.to_f32() / total_frames.to_f32()
+        on_progress(PlaybackVu { rms_l: rms_l, rms_r: rms_r, progress: prog })
+
+        // Only pace after prefill so the server holds a ~320ms cushion against RDPSink pull bursts
+        if (paced_chunks >= prefill_chunks) {
+            let target_ns = start_ns + (paced_chunks - prefill_chunks + 1) * 19_500_000u64
+            let now_ns = std.sys.Clock.now()
+            if (target_ns > now_ns) {
+                let wait_ms = (target_ns - now_ns) / 1_000_000u64
+                if (wait_ms > 0) {
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+            }
+        }
+    }
+
+    // Prefill-aware interruptible tail wait so buffered audio finishes cleanly before deleting stream
+    let buffered = std.num.min(chunks_sent, prefill_chunks)
+    let tail_steps = buffered * 2 + 18
+    for _ in 0..tail_steps {
+        if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != req.epoch) {
+            p.flush()
+            p.delete_stream(schan)
+            on_progress(PlaybackVu { rms_l: 0.0, rms_r: 0.0, progress: 0.0 })
+            return false
+        }
+        p.drain_incoming()
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    p.delete_stream(schan)
+    on_progress(PlaybackVu { rms_l: 0.0, rms_r: 0.0, progress: 1.0 })
+    true
+}
+
+// =========================================================================
+// Offline Unit Tests
+// =========================================================================
+
+test "pulse frame and tagstruct encoding" {
+    let auth = pa_encode_auth(1u32)
+    let av = auth.view_of()
+    assert av[0] == 'L' && read_u32_be(av, 1) == PA_CMD_AUTH
+    assert read_u32_be(av, 6) == 1u32
+    assert read_u32_be(av, 11) == PA_PROTO_VERSION
+
+    let frame = pa_frame_bytes(0xFFFFFFFFu32, av)
+    let fv = frame.view_of()
+    assert read_u32_be(fv, 0) == av.len().to_u32()
+    assert read_u32_be(fv, 4) == 0xFFFFFFFFu32
+    assert read_u32_be(fv, 16) == PA_SEEK_RELATIVE
+    assert fv.len() == 20 + av.len()
+
+    let seek_frame = pa_frame_bytes_flags(0u32, av, PA_SEEK_RELATIVE_ON_READ)
+    let sfv = seek_frame.view_of()
+    assert read_u32_be(sfv, 4) == 0u32
+    assert read_u32_be(sfv, 16) == PA_SEEK_RELATIVE_ON_READ
+
+    let stream = pa_encode_create_playback_stream(3u32, "RDPSink", 24000u32)
+    assert stream.len() > 80
+    let (cmd, tag) = pa_parse_reply_header(stream.view_of())
+    assert cmd == PA_CMD_CREATE_PLAYBACK_STREAM && tag == 3u32
+
+    let del = pa_encode_delete_stream(4u32, 0u32)
+    let (dcmd, dtag) = pa_parse_reply_header(del.view_of())
+    assert dcmd == PA_CMD_DELETE_PLAYBACK_STREAM && dtag == 4u32
+}
+
+test "pulse sink parser extracts sink name and description" {
+    let b = std.bytes.Bytes.with_capacity(64)
+    pa_put_u32(mut b, PA_CMD_REPLY)
+    pa_put_u32(mut b, 3u32)
+    pa_put_u32(mut b, 0u32)
+    pa_put_str(mut b, "RDPSink")
+    pa_put_str(mut b, "RDP Sink")
+    b.push_byte('a')
+    b.push_byte(3u8)
+    let sinks = pa_parse_sink_list(b.view_of())
+    assert sinks.len() == 1
+    assert sinks[0].name == "RDPSink"
+    assert sinks[0].description == "RDP Sink"
+}
+
+test "encode_f32_le_into clamps and packs ieee754" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let samples: Vec<f32> = [0.0, 1.0, -2.5, 0.5]
+    encode_f32_le_into(samples.view_of(), mut out)
+    assert out.len() == 16
+    let v = out.view_of()
+    assert v[0] == 0u8 && v[1] == 0u8 && v[2] == 0u8 && v[3] == 0u8
+    // 1.0f32 == 0x3F800000 LE -> 00 00 80 3F
+    assert v[4] == 0x00u8 && v[5] == 0x00u8 && v[6] == 0x80u8 && v[7] == 0x3Fu8
+    // clamped -1.0f32 == 0xBF800000 LE -> 00 00 80 BF
+    assert v[8] == 0x00u8 && v[9] == 0x00u8 && v[10] == 0x80u8 && v[11] == 0xBFu8
+}

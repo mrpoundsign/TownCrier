@@ -1,0 +1,282 @@
+namespace tc_desktop
+
+// Complete 10-section Settings sidebar + scrollable detail pane including:
+// - General & Chat Rules
+// - Platforms (D42 overrides + live OAuth PKCE S256 URL)
+// - Safety & Bots (blocked words, custom bots, interactive SSRF Netguard URL tester)
+// - TTS & Voice Blender (interactive ratio slider & blend ID generator)
+// - Audio & Spatial (8 sound presets + live tc_audio DSP synthesize/RMS readout)
+// - Speech & Subtitles (Mic-Gate VAD Off|Duck|Pause + sliders)
+// - Translation (live 13-language offline detector!)
+// - OBS Overlays (live 16:9 v.canvas WYSIWYG stage + sliders + cookie auth)
+// - Plugins (WASM + Native SHA-256 approval + KV inspector)
+// - Remote & Backups (real ZIP backup & Stream Deck .sdPlugin ZIP builders)
+
+pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let card = st_card(mut v)
+    let surface = st_surface(mut v)
+    let inset = st_inset(mut v)
+    let h1 = st_h1(mut v)
+    let h2 = st_h2(mut v)
+    let text = st_text(mut v)
+    let muted = st_muted(mut v)
+    let accent = st_accent(mut v)
+    let pill_sky = st_pill_sky(mut v)
+    let pill_idle = st_pill_idle(mut v)
+    let prio_btn = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }
+
+    let sections: Vec<SettingsSection> = [
+        .GeneralRules, .Platforms, .SafetyBots, .TtsBlender, .AudioSpatial,
+        .SpeechSubtitles, .Translation, .ObsOverlays, .Plugins, .RemoteBackups
+    ]
+
+    v.row("set_split", ui.Box.row(12.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+        // Left sub-sidebar
+        v.col("set_nav", ui.Box.col(5.0).with_w(.Fixed { pt: 230.0 }).with_h(.Fill).with_style(surface)) { mut v =>
+            v.field("set_q", "Search settings...", s.settings_search, ui.FieldSpec {}, { move t => DesktopMsg.SetSettingsSearch(t) })
+            let q = std.text.ascii_lower_str(s.settings_search.trim())
+            for sec in sections {
+                if (!q.is_empty() && !std.text.ascii_lower_str(sec.label()).contains(q)) {
+                    continue
+                }
+                let st = if (sec == s.settings_sec) { pill_sky } else { pill_idle }
+                v.button_styled(sec.key(), sec.label(), st, .SelectSettings(sec))
+            }
+        }
+
+        // Right detail pane
+        v.scroll("set_scroll", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill).with_style(card)) { mut v =>
+            match (s.settings_sec) {
+                .GeneralRules => {
+                    v.text("gh", "General & Global Chat Rules (D42)", h1)
+                    ui.kit.switch(mut v, "gn", "Speak Viewer Names", s.session.config.base.global_chat_rules.speak_names, .ToggleSpeakNames, .Dark)
+                    ui.kit.switch(mut v, "ge", "Speak Emotes", s.session.config.base.global_chat_rules.speak_emotes, .ToggleSpeakEmotes, .Dark)
+                    ui.kit.switch(mut v, "gp", "Speak Platform Name", s.session.config.base.global_chat_rules.speak_platform_name, .ToggleSpeakPlatform, .Dark)
+                    ui.kit.switch(mut v, "gd", "Deduplicate Emotes Per Sentence", s.session.config.base.global_chat_rules.deduplicate_emotes, .ToggleDedupeEmotes, .Dark)
+                    ui.kit.slider(mut v, "gmd", "Max Consecutive Duplicate Words: ${s.max_dup_words.to_i32()}", s.max_dup_words, ui.kit.SliderSpec { min: 0.0, max: 5.0, step: 1.0, width: 260.0 }, .Dark, { val => DesktopMsg.SetMaxDupWords(val) })
+                    ui.kit.slider(mut v, "gcs", "Coalesce Same Speaker Window: ${s.coalesce_sec.to_i32()}s", s.coalesce_sec, ui.kit.SliderSpec { min: 0.0, max: 60.0, step: 5.0, width: 260.0 }, .Dark, { val => DesktopMsg.SetCoalesceSec(val) })
+                }
+                .Platforms => {
+                    v.text("ph", "Streaming Platforms & Live Twitch IRC (WSS)", h1)
+                    v.col("tw_live", ui.Box.col(6.0).with_w(.Fill).with_style(inset)) { mut v =>
+                        v.row("tw_hdr", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                            chip(mut v, "tw_b", "TWITCH", platform_color("twitch"), c_white())
+                            v.text("tw_s", s.twitch_status, if (s.twitch_connected) { accent } else { muted })
+                        }
+                        v.row("tw_row", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                            v.field("tw_ch", "Channel (e.g. mrpoundsign)", s.twitch_channel, ui.FieldSpec {}, { move t => DesktopMsg.SetTwitchChannel(t) })
+                            ui.kit.button(mut v, "tw_go", if (s.twitch_connected) { "Disconnect Twitch" } else { "Connect Twitch (Live)" }, prio_btn, .Dark, .ToggleTwitchConnect)
+                        }
+                    }
+                    for i in 0..s.platforms.len() {
+                        let pl = s.platforms[i]
+                        v.col_ix(i, ui.Box.col(6.0).with_w(.Fill).with_style(inset)) { mut v =>
+                            v.row("pt", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                                chip(mut v, "pb", platform_label(pl.id), platform_color(pl.id), c_white())
+                                v.text("pc", "${pl.label} · ${pl.channel}", text)
+                                v.space()
+                                ui.kit.switch(mut v, "pe", "Connected", pl.connected, .TogglePlatformConn(i), .Dark)
+                            }
+                            v.row("po", ui.Box.row(14.0).with_w(.Fill)) { mut v =>
+                                ui.kit.switch(mut v, "psn", "Speak Names", pl.speak_names, .TogglePlatformNames(i), .Dark)
+                                ui.kit.switch(mut v, "pse", "Speak Emotes", pl.speak_emotes, .TogglePlatformEmotes(i), .Dark)
+                                ui.kit.switch(mut v, "psp", "Speak Platform", pl.speak_platform, .TogglePlatformTag(i), .Dark)
+                            }
+                        }
+                    }
+                    let ch = tc_platforms.pkce_s256_challenge("blood-demo-verifier-1234567890")
+                    v.text("pkce", "Live PKCE S256 Challenge: ${ch}", accent)
+                }
+                .SafetyBots => {
+                    v.text("sh", "Safety, Known Bots & SSRF Netguard", h1)
+                    ui.kit.switch(mut v, "sb_kb", "Ignore Known Bots (Nightbot, StreamElements, etc.)", s.session.config.bots.ignore_known_bots, .ToggleIgnoreBots, .Dark)
+                    ui.kit.switch(mut v, "sb_z", "Strip Zalgo Combining Towers", s.session.config.safety.filter_zalgo, .ToggleStripZalgo, .Dark)
+                    ui.kit.switch(mut v, "sb_a", "Strip Braille & ASCII Symbol Floods", s.session.config.safety.filter_ascii_art, .ToggleStripAscii, .Dark)
+                    v.row("bw_row", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                        v.field("bw_in", "Add blocked word...", s.new_blocked_word, ui.FieldSpec {}, { move t => DesktopMsg.SetNewBlockedWord(t) })
+                        ui.kit.button(mut v, "bw_add", "+ Block Word", prio_btn, .Dark, .AddBlockedWord)
+                    }
+                    let bw_joined = std.text.join(s.session.config.base.global_chat_rules.blocked_words, ", ")
+                    v.text("bw_list", "Blocked (${s.session.config.base.global_chat_rules.blocked_words.len()}): ${bw_joined}", muted)
+                    v.row("cb_row", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                        v.field("cb_in", "Add custom bot username...", s.new_custom_bot, ui.FieldSpec {}, { move t => DesktopMsg.SetNewCustomBot(t) })
+                        ui.kit.button(mut v, "cb_add", "+ Ignore Bot", prio_btn, .Dark, .AddCustomBot)
+                    }
+                    ui.kit.divider_h(mut v, "ng_div", .Dark)
+                    v.text("ng_h", "Live SSRF Netguard URL Tester", h2)
+                    v.row("ng_row", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                        v.field("ng_in", "https://...", s.netguard_url, ui.FieldSpec {}, { move t => DesktopMsg.SetNetguardUrl(t) })
+                        ui.kit.button(mut v, "ng_btn", "Validate URL", prio_btn, .Dark, .TestNetguardUrl)
+                    }
+                    v.text("ng_res", s.netguard_result, accent)
+                }
+                .TtsBlender => {
+                    v.text("th", "TTS Engine & Interactive Voice Blender", h1)
+                    ui.kit.segments(mut v, "mf", ["Kokoro-82M", "Supertonic", "Kitten Mini", "Piper"], s.model_family_idx, 360.0, .Dark, { idx => DesktopMsg.PickModelFamily(idx) })
+                    let cur_v = s.session.config.base.global_chat_rules.default_voice
+                    v.row("tv_row", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                        v.button_styled("tv_cyc", "Voice: ${cur_v}", pill_idle, .CycleDefaultVoice)
+                        v.field("tv_in", "Type test speech text...", s.tts_test_text, ui.FieldSpec {}, { move t => DesktopMsg.SetTtsTestText(t) })
+                        ui.kit.button(mut v, "tv_go", "Test Voice (Speak)", prio_btn, .Dark, .TestDefaultVoiceNow)
+                    }
+                    ui.kit.slider(mut v, "spd", "Default Speed: ${s.default_speed}x", s.default_speed, ui.kit.SliderSpec { min: 0.6, max: 2.0, step: 0.05, width: 260.0 }, .Dark, { val => DesktopMsg.SetDefaultSpeed(val) })
+                    ui.kit.slider(mut v, "pch", "Default Pitch: ${s.default_pitch.to_i32()} semitones", s.default_pitch, ui.kit.SliderSpec { min: -12.0, max: 12.0, step: 1.0, width: 260.0 }, .Dark, { val => DesktopMsg.SetDefaultPitch(val) })
+                    ui.kit.divider_h(mut v, "vb_div", .Dark)
+                    let vs = voice_list()
+                    let va = vs[s.blend_a_idx % vs.len()]
+                    let vb = vs[s.blend_b_idx % vs.len()]
+                    let bid = tc_tts.blend_voice_id([
+                        tc_tts.BlendPart { voice_id: va.clone(), weight: 1.0 - s.blend_ratio }
+                        tc_tts.BlendPart { voice_id: vb.clone(), weight: s.blend_ratio }
+                    ])
+                    v.text("vbh", "Voice Blender", h2)
+                    v.row("vb_row", ui.Box.row(8.0)) { mut v =>
+                        v.button_styled("vba", "Voice A: ${va}", pill_idle, .CycleBlendA)
+                        v.button_styled("vbb", "Voice B: ${vb}", pill_idle, .CycleBlendB)
+                        ui.kit.button(mut v, "vb_go", "Test Blend (Speak)", prio_btn, .Dark, .TestBlendVoiceNow)
+                    }
+                    ui.kit.slider(mut v, "vbr", "Mix Ratio (A -> B): ${(s.blend_ratio * 100.0).to_i32()}%", s.blend_ratio, ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 260.0 }, .Dark, { val => DesktopMsg.SetBlendRatio(val) })
+                    v.text("vb_out", "Generated Blend ID: ${bid}", accent)
+                }
+                .AudioSpatial => {
+                    v.text("ah", "Audio Output (PulseAudio Live), Presets & 3D Spatialization", h1)
+                    v.text("pa_st", "${s.audio_status} · ${s.audio_sinks.len()} sink(s)", accent)
+                    v.row("pa_row", ui.Box.row(8.0).with_align(.Center)) { mut v =>
+                        v.button_styled("pa_ref", "Refresh Sinks", pill_idle, .RefreshAudioSinks)
+                        let sink_lbl = if (s.selected_sink.is_empty()) { "Sink: default" } else { "Sink: ${s.selected_sink}" }
+                        v.button_styled("pa_cyc", sink_lbl, pill_idle, .CycleAudioSink)
+                        ui.kit.button(mut v, "pa_chime", "Play Chime", prio_btn, .Dark, .PlayChimeNow)
+                        v.button_styled("pa_tchime", "Translation Chime", pill_idle, .PlayTranslationChimeNow)
+                    }
+                    v.row("ec_row", ui.Box.row(6.0).with_align(.Center)) { mut v =>
+                        v.button_styled("ec_on", "Online Earcon", pill_idle, .PlayEarconNow(.StreamOnline))
+                        v.button_styled("ec_off", "Offline Earcon", pill_idle, .PlayEarconNow(.StreamOffline))
+                        v.button_styled("ec_men", "Mention Earcon", pill_idle, .PlayEarconNow(.Mention))
+                        v.button_styled("ec_wk", "Wake Earcon", pill_idle, .PlayEarconNow(.WakeWord))
+                    }
+                    ui.kit.slider(mut v, "avol", "Master Volume: ${(s.volume * 100.0).to_i32()}%", s.volume, ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 260.0 }, .Dark, { val => DesktopMsg.SetVolumeFloat(val) })
+                    let ps = preset_list()
+                    let cur_p = ps[s.preset_idx % ps.len()]
+                    v.row("ap_row", ui.Box.row(8.0).with_align(.Center)) { mut v =>
+                        v.button_styled("ap_cyc", "Preset: ${cur_p}", pill_idle, .CyclePreset)
+                        ui.kit.button(mut v, "ap_go", "Play Preset", prio_btn, .Dark, .SynthPresetPreview)
+                    }
+                    v.text("ap_info", s.preset_preview_info, accent)
+                    ui.kit.divider_h(mut v, "sp_div", .Dark)
+                    ui.kit.switch(mut v, "sp_en", "3D Spatial Audience Seating (StereoConvolver)", s.session.config.spatial.enabled, .ToggleSpatial, .Dark)
+                    ui.kit.slider(mut v, "sp_amb", "Room Ambience: ${(s.session.config.spatial.room_ambience * 100.0).to_i32()}%", s.session.config.spatial.room_ambience, ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 260.0 }, .Dark, { val => DesktopMsg.SetSpatialAmbience(val) })
+                }
+                .SpeechSubtitles => {
+                    v.text("sth", "Speech Recognition (Mic-Gate VAD) & Subtitles", h1)
+                    ui.kit.segments(mut v, "vadm", ["Off", "Duck Audio", "Pause Speech"], s.vad_mode_idx, 300.0, .Dark, { idx => DesktopMsg.PickVadMode(idx) })
+                    ui.kit.slider(mut v, "vadt", "RMS Threshold: ${s.vad_threshold}", s.vad_threshold, ui.kit.SliderSpec { min: 0.01, max: 0.30, step: 0.01, width: 260.0 }, .Dark, { val => DesktopMsg.SetVadThreshold(val) })
+                    ui.kit.slider(mut v, "vadh", "Hangover: ${s.vad_hangover_ms.to_i32()} ms", s.vad_hangover_ms, ui.kit.SliderSpec { min: 50.0, max: 1000.0, step: 25.0, width: 260.0 }, .Dark, { val => DesktopMsg.SetVadHangover(val) })
+                }
+                .Translation => {
+                    v.text("trh", "Translation & Live Offline Language Detector", h1)
+                    ui.kit.switch(mut v, "tr_en", "Enable Auto-Translation", s.trans_enabled, .ToggleTranslation, .Dark)
+                    let ls = lang_list()
+                    v.row("tr_pick", ui.Box.row(10.0).with_align(.Center)) { mut v =>
+                        v.button_styled("tr_lang", "Target Lang: ${ls[s.target_lang_idx % ls.len()]}", pill_idle, .CycleTargetLang)
+                        ui.kit.segments(mut v, "tr_rt", ["Priority", "Round-Robin"], s.trans_routing_idx, 200.0, .Dark, { idx => DesktopMsg.PickTransRouting(idx) })
+                    }
+                    ui.kit.divider_h(mut v, "det_div", .Dark)
+                    v.text("det_h", "Try Offline 13-Language Detector (pure Blood)", h2)
+                    v.field("det_in", "Type text in any script...", s.detect_sample, ui.FieldSpec {}, { move t => DesktopMsg.SetDetectSample(t) })
+                    let det = tc_translate.detect_language(s.detect_sample)
+                    v.text("det_out", "Detected: ${det.lang} (confidence ${(det.confidence * 100.0).to_i32()}%)", accent)
+                    v.row("tr_live", ui.Box.row(8.0).with_align(.Center)) { mut v =>
+                        ui.kit.button(mut v, "tr_go", "Translate Live (LAN gemma4:12b)", prio_btn, .Dark, .TestTranslateRemote)
+                    }
+                    if (!s.trans_result.is_empty()) {
+                        v.text("tr_res", "Live Translation: ${s.trans_result}", accent)
+                    }
+                }
+                .ObsOverlays => {
+                    v.text("ovh", "OBS Browser Overlays — 16:9 Layout Stage", h1)
+                    v.text("ovu", "${s.server_url}/overlay/chat?token=${s.overlay_token}  |  /overlay/subtitles?token=${s.overlay_token}", accent)
+                    v.row("ov_tok", ui.Box.row(8.0).with_align(.Center)) { mut v =>
+                        v.text("tok", "HttpOnly Cookie Token: ${s.overlay_token}", muted)
+                        v.button_styled("rot", "Rotate Token", pill_idle, .RegenOverlayToken)
+                    }
+                    ui.kit.segments(mut v, "likes", ["Likes: Off", "Ticker", "Feed"], s.likes_mode_idx, 260.0, .Dark, { idx => DesktopMsg.PickLikesMode(idx) })
+                    ui.kit.slider(mut v, "ox", "Chat Box X: ${(s.overlay_chat_x * 100.0).to_i32()}%", s.overlay_chat_x, ui.kit.SliderSpec { min: 0.0, max: 0.65, step: 0.01, width: 240.0 }, .Dark, { val => DesktopMsg.SetOverlayChatX(val) })
+                    ui.kit.slider(mut v, "oy", "Chat Box Y: ${(s.overlay_chat_y * 100.0).to_i32()}%", s.overlay_chat_y, ui.kit.SliderSpec { min: 0.0, max: 0.65, step: 0.01, width: 240.0 }, .Dark, { val => DesktopMsg.SetOverlayChatY(val) })
+                    ui.kit.slider(mut v, "ow", "Chat Box Width: ${(s.overlay_chat_w * 100.0).to_i32()}%", s.overlay_chat_w, ui.kit.SliderSpec { min: 0.20, max: 0.80, step: 0.02, width: 240.0 }, .Dark, { val => DesktopMsg.SetOverlayChatW(val) })
+                    // Live 16:9 canvas preview box
+                    let sw: f32 = 480.0
+                    let sh: f32 = 270.0
+                    v.canvas("stage16x9", ui.Size { w: sw, h: sh }) { mut c, _t =>
+                        let grid_st = ui.canvas.StrokeStyle.plain(c_border())
+                        c.line(ui.canvas.Pt.new(0.0, sh * 0.5), ui.canvas.Pt.new(sw, sh * 0.5), grid_st)
+                        c.line(ui.canvas.Pt.new(sw * 0.5, 0.0), ui.canvas.Pt.new(sw * 0.5, sh), grid_st)
+                        let cx = s.overlay_chat_x * sw
+                        let cy = s.overlay_chat_y * sh
+                        let cw = s.overlay_chat_w * sw
+                        let ch: f32 = 90.0
+                        let box_st = ui.canvas.StrokeStyle.plain(c_sky())
+                        c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + cw, cy), box_st)
+                        c.line(ui.canvas.Pt.new(cx + cw, cy), ui.canvas.Pt.new(cx + cw, cy + ch), box_st)
+                        c.line(ui.canvas.Pt.new(cx + cw, cy + ch), ui.canvas.Pt.new(cx, cy + ch), box_st)
+                        c.line(ui.canvas.Pt.new(cx, cy + ch), ui.canvas.Pt.new(cx, cy), box_st)
+                        let sub_st = ui.canvas.StrokeStyle.plain(c_green())
+                        c.line(ui.canvas.Pt.new(sw * 0.15, sh * 0.86), ui.canvas.Pt.new(sw * 0.85, sh * 0.86), sub_st)
+                    }
+                    v.text("st_cap", "Cyan box = Chat overlay · Green bar = Subtitles safe zone (16:9)", muted)
+                }
+                .Plugins => {
+                    v.text("plh", "Dual-Backend Plugin Platform (WASM + Native TCRP)", h1)
+                    v.col("pw", ui.Box.col(4.0).with_w(.Fill).with_style(inset)) { mut v =>
+                        v.row("pwt", ui.Box.row(8.0).with_align(.Center)) { mut v =>
+                            v.text("pwn", "wasm-greeter (v1.0.0)", text)
+                            chip(mut v, "pwb", "RUNNING", c_green(), c_canvas())
+                            chip(mut v, "pwk", "WASM Sandbox", c_border(), c_white())
+                        }
+                        v.text("pwc", "Capabilities: chat.read, tts.speak", muted)
+                    }
+                    v.col("pn", ui.Box.col(4.0).with_w(.Fill).with_style(inset)) { mut v =>
+                        v.row("pnt", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                            v.text("pnn", "native-echo (v1.2.0)", text)
+                            if (s.plugin_trusted) {
+                                chip(mut v, "pnb", "RUNNING", c_green(), c_canvas())
+                            } else {
+                                chip(mut v, "pnb", "AWAITING TRUST", c_amber(), c_canvas())
+                            }
+                            chip(mut v, "pnk", "Native TCRP", c_sky_dark(), c_white())
+                            v.space()
+                            if (!s.plugin_trusted) {
+                                ui.kit.button(mut v, "approve", "Approve SHA-256", prio_btn, .Dark, .ApproveNativePlugin)
+                            }
+                        }
+                        v.text("pnh", "Pinned SHA-256: a3f9c120d8e4b771", accent)
+                    }
+                    v.row("pkv", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                        v.field("pkv_in", "Plugin KV value...", s.plugin_kv_val, ui.FieldSpec {}, { move t => DesktopMsg.SetPluginKvVal(t) })
+                        ui.kit.button(mut v, "pkv_save", "Write KV", prio_btn, .Dark, .SavePluginKv)
+                    }
+                    v.text("pkv_out", "Stored KV [native-echo/greeting]: ${s.plugin_kv_saved}", muted)
+                }
+                .RemoteBackups => {
+                    v.text("rbh", "Remote LAN GPU Worker, Local ONNX & Disk Backups", h1)
+                    ui.kit.switch(mut v, "rem_en", "Enable LAN GPU Offload", s.session.config.remote.enabled, .ToggleRemoteEnabled, .Dark)
+                    v.row("rem_row", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
+                        v.field("rem_url", "Worker URL", s.remote_url, ui.FieldSpec {}, { move t => DesktopMsg.SetRemoteUrl(t) })
+                        ui.kit.button(mut v, "rem_probe", "Probe Worker", prio_btn, .Dark, .ProbeRemoteNow)
+                    }
+                    v.text("rem_st", s.remote_status, if (s.remote_ok) { accent } else { muted })
+                    ui.kit.switch(mut v, "sh_en", "Local Offline sherpa-onnx Kokoro Fallback (CPU)", s.local_sherpa_enabled, .ToggleLocalSherpa, .Dark)
+                    v.row("sh_row", ui.Box.row(8.0).with_align(.Center)) { mut v =>
+                        v.text("sh_st", s.local_sherpa_status, if (s.local_sherpa_ready) { accent } else { muted })
+                        v.button_styled("sh_load", "Load Local ONNX", pill_idle, .LoadLocalSherpaNow)
+                    }
+                    ui.kit.divider_h(mut v, "bk_div", .Dark)
+                    v.row("bk_btns", ui.Box.row(8.0)) { mut v =>
+                        ui.kit.button(mut v, "save_cfg", "Save Config (5 Backups)", prio_btn, .Dark, .SaveConfigToDisk)
+                        v.button_styled("exp_zip", "Write Backup ZIP", pill_idle, .ExportBackupZip)
+                        v.button_styled("exp_sd", "Write Stream Deck .sdPlugin", pill_idle, .ExportStreamDeckZip)
+                    }
+                }
+            }
+        }
+    }
+}

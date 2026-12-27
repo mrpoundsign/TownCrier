@@ -120,6 +120,39 @@ pub fn pan_mono_to_stereo(mono: [f32], gain_in: f32, pan_in: f32) -> (f32, f32, 
     (left_gain, right_gain, stereo)
 }
 
+// Zero-allocation constant-power stereo panning writing directly into a caller-owned slice.
+pub fn pan_mono_to_stereo_into(mono: [f32], gain_in: f32, pan_in: f32, mut out_stereo: [f32]) -> (f32, f32) {
+    let gain = if (gain_in <= 0.0) {
+        1.0
+    } else if (gain_in > 2.0) {
+        2.0
+    } else {
+        gain_in
+    }
+    let pan = if (pan_in < -1.0) {
+        -1.0
+    } else if (pan_in > 1.0) {
+        1.0
+    } else {
+        pan_in
+    }
+    let left_gain: f32 = gain
+    let right_gain: f32 = gain
+    if (pan != 0.0) {
+        let angle = (pan.to_f64() + 1.0) * PI_OVER_4
+        let scale = SQRT2.to_f32() * gain
+        left_gain = std.f64.cos(angle).to_f32() * scale
+        right_gain = std.f64.sin(angle).to_f32() * scale
+    }
+    let frames = std.num.min(mono.len(), out_stereo.len() / 2)
+    for i in 0..frames {
+        let s = mono[i]
+        out_stereo[i * 2] = s * left_gain
+        out_stereo[i * 2 + 1] = s * right_gain
+    }
+    (left_gain, right_gain)
+}
+
 // Zero-allocation real-time playback callback using Blood's pkg/audio Ring buffer.
 // When panicked is true, immediately zeroes the output buffer and clears the ring.
 pub fn render_callback(mut ring: audio.Ring, mut out: [f32], panicked: bool) -> u64 {
@@ -180,6 +213,15 @@ test "pan mono to stereo center, left, and right" {
 
     let (lr, rr, _sr) = pan_mono_to_stereo(mono.view_of(), 1.0, 1.0)
     assert rr > 1.4 && lr < 0.001
+
+    let dst: Vec<f32> = Vec.filled(4, 0.0)
+    let before = std.perf.heap_allocs()
+    let dst_slice = dst.items.slice_mut(0, 4)
+    let (li, ri) = pan_mono_to_stereo_into(mono.view_of(), 1.0, 0.0, mut dst_slice)
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert li == 1.0 && ri == 1.0
+    assert dst[0] == 0.5 && dst[1] == 0.5 && dst[2] == -0.5 && dst[3] == -0.5
 }
 
 test "panic mute zeroes output and drains ring with zero heap allocs" {

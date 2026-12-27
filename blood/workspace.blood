@@ -5,6 +5,7 @@ Workspace {
         "tc-audio"
         "tc-core-utils"
         "tc-tts"
+        "tc-sherpa"
         "tc-stt"
         "tc-translate"
         "tc-obs"
@@ -20,6 +21,7 @@ Workspace {
         "tc-app"
         "tc-ui"
         "tc-tui"
+        "tc-desktop"
         "tc-parity"
     ]
     grants: [

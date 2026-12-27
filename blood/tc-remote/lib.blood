@@ -70,6 +70,199 @@ pub fn request_summary(base_url: str, bearer_token: str, req_body: SummarizeRequ
     resp.json<SummarizeResponse>()?
 }
 
+// =========================================================================
+// Live TownCrier LAN GPU Worker Protocol (/v1/info, /v1/tts/synthesize, /v1/translate)
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct WorkerInfo {
+    pub state: str = "unknown"
+    pub message: str = ""
+    pub provider: str = ""
+    pub gpu_name: str = ""
+    pub vram_used_mb: i64 = 0
+    pub vram_total_mb: i64 = 0
+    pub tts_ready: bool = false
+    pub stt_ready: bool = false
+    pub translate_ready: bool = false
+    pub loaded_families: Vec<str> = []
+    pub voices: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SynthesizeRemoteReq {
+    pub text: str
+    pub voice_id: str
+    pub speed: f32 = 1.0
+    pub stream: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SynthesizedPcm {
+    pub sample_rate: u32 = 24000
+    pub samples: Vec<f32> = []
+}
+
+@derive(Eq, Show)
+pub struct RemoteTtsCall {
+    pub base_url: str
+    pub bearer_token: str = ""
+    pub text: str
+    pub voice_id: str = "af_heart"
+    pub speed: f32 = 1.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TranslateRemoteBody {
+    pub text: str
+    pub source_lang: str = ""
+    pub target_lang: str = "en"
+    pub force_translate: bool = false
+}
+
+@derive(Eq, Show)
+pub struct RemoteTranslateCall {
+    pub base_url: str
+    pub bearer_token: str = ""
+    pub text: str
+    pub source_lang: str = ""
+    pub target_lang: str = "en"
+    pub force_translate: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RemoteTranslateResp {
+    pub translated_text: str = ""
+    pub source_lang: str = ""
+    pub provider: str = ""
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() |
+        (buf[off + 1].to_u32() << 8) |
+        (buf[off + 2].to_u32() << 16) |
+        (buf[off + 3].to_u32() << 24)
+}
+
+// Decodes TownCrier worker's binary PCM frame:
+// [uint32 LE sample_rate][uint32 LE num_samples][num_samples * float32 LE]
+pub fn decode_pcm_frame(raw: [u8]) -> SynthesizedPcm fails { std.Malformed } {
+    if (raw.len() < 8) {
+        fail std.Malformed { at: raw.len() }
+    }
+    let sample_rate = read_u32_le(raw, 0)
+    let num_samples = read_u32_le(raw, 4).to_u64()
+    let expected = 8 + num_samples * 4
+    if (raw.len() < expected) {
+        fail std.Malformed { at: raw.len() }
+    }
+    let samples: Vec<f32> = Vec.with_capacity(num_samples)
+    for i in 0..num_samples {
+        let bits = read_u32_le(raw, 8 + i * 4)
+        samples.push(std.f32.from_bits(bits))
+    }
+    SynthesizedPcm { sample_rate: sample_rate, samples: samples }
+}
+
+pub fn encode_pcm_frame(sample_rate: u32, samples: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + samples.len() * 4)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(samples.len().to_u32())
+    for s in samples {
+        b.push_u32_le(std.f32.to_bits(s))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn opt_json_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    try { .Some(cur.field(key)?.as_str()?) } catch { _ => .None }
+}
+
+fn opt_json_bool2(cur: std.json.Cursor, k1: str, k2: str) -> Option<bool> {
+    try { .Some(cur.field(k1)?.field(k2)?.as_bool()?) } catch { _ => .None }
+}
+
+fn opt_json_str2(cur: std.json.Cursor, k1: str, k2: str) -> Option<str> {
+    try { .Some(cur.field(k1)?.field(k2)?.as_str()?) } catch { _ => .None }
+}
+
+fn opt_json_u64_2(cur: std.json.Cursor, k1: str, k2: str) -> Option<u64> {
+    try { .Some(cur.field(k1)?.field(k2)?.as_u64()?) } catch { _ => .None }
+}
+
+pub fn parse_worker_info_json(raw: [u8]) -> WorkerInfo {
+    let info = WorkerInfo {}
+    let cur = std.json.Cursor.new(raw)
+    if (opt_json_str(cur, "state") is .Some(v)) { info.state = v }
+    if (opt_json_str(cur, "message") is .Some(v)) { info.message = v }
+    if (opt_json_str(cur, "provider") is .Some(v)) { info.provider = v }
+    if (opt_json_bool2(cur, "capabilities", "tts") is .Some(v)) { info.tts_ready = v }
+    if (opt_json_bool2(cur, "capabilities", "stt") is .Some(v)) { info.stt_ready = v }
+    if (opt_json_bool2(cur, "capabilities", "translate") is .Some(v)) { info.translate_ready = v }
+    if (opt_json_str2(cur, "gpu", "name") is .Some(v)) { info.gpu_name = v }
+    if (opt_json_u64_2(cur, "gpu", "vram_used_mb") is .Some(v)) { info.vram_used_mb = v.to_i64() }
+    if (opt_json_u64_2(cur, "gpu", "vram_total_mb") is .Some(v)) { info.vram_total_mb = v.to_i64() }
+    info
+}
+
+pub fn normalize_base_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if (trimmed.ends_with("/")) {
+        return trimmed[0..trimmed.len() - 1].clone()
+    }
+    trimmed
+}
+
+pub fn fetch_worker_info(base_url: str, bearer_token: str) -> WorkerInfo needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${normalize_base_url(base_url)}/v1/info"
+    let req = http.ClientRequest.get(url)
+    let authed = if (!bearer_token.trim().is_empty()) {
+        req.with_bearer(bearer_token.trim())?
+    } else {
+        req
+    }
+    let resp = http.Client.execute(authed)?.filter_status_ok()?
+    let body = resp.bytes()
+    parse_worker_info_json(body)
+}
+
+pub fn synthesize_remote(call: RemoteTtsCall) -> SynthesizedPcm needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.Malformed } {
+    let url = "${normalize_base_url(call.base_url)}/v1/tts/synthesize"
+    let payload = SynthesizeRemoteReq {
+        text: call.text.clone()
+        voice_id: call.voice_id.clone()
+        speed: call.speed
+        stream: false
+    }
+    let req = http.ClientRequest.post(url).with_json(payload)
+    let authed = if (!call.bearer_token.trim().is_empty()) {
+        req.with_bearer(call.bearer_token.trim())?
+    } else {
+        req
+    }
+    let resp = http.Client.execute(authed)?.filter_status_ok()?
+    let raw = resp.bytes()
+    decode_pcm_frame(raw)?
+}
+
+pub fn translate_remote(call: RemoteTranslateCall) -> RemoteTranslateResp needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${normalize_base_url(call.base_url)}/v1/translate"
+    let payload = TranslateRemoteBody {
+        text: call.text.clone()
+        source_lang: call.source_lang.clone()
+        target_lang: call.target_lang.clone()
+        force_translate: call.force_translate
+    }
+    let req = http.ClientRequest.post(url).with_json(payload)
+    let authed = if (!call.bearer_token.trim().is_empty()) {
+        req.with_bearer(call.bearer_token.trim())?
+    } else {
+        req
+    }
+    let resp = http.Client.execute(authed)?.filter_status_ok()?
+    resp.json<RemoteTranslateResp>()?
+}
+
 test "circuit breaker opens after threshold and recovers after cooldown" {
     let cb = CircuitBreaker { max_failures: 3, cooldown_ms: 10000 }
     assert cb.allow(0)
@@ -96,5 +289,40 @@ test "remote worker health and summarize via http.Client.Stub" {
             messages: ["alice: gg", "bob: awesome stream"]
         })?
         assert s.summary == "Great stream today!"
+    }
+}
+
+test "remote worker /v1/info, /v1/tts/synthesize pcm frame, and /v1/translate" {
+    let pcm_in: Vec<f32> = [0.0, 0.5, -0.5, 1.0]
+    let wire = encode_pcm_frame(24000u32, pcm_in.view_of())
+    let decoded = decode_pcm_frame(wire.view_of())?
+    assert decoded.sample_rate == 24000u32
+    assert decoded.samples.len() == 4
+    assert decoded.samples[1] == 0.5
+    assert decoded.samples[2] == -0.5
+
+    let info_json = """
+{"state":"ready","message":"Ready","provider":"TTS: Kokoro-82M (cuda)","capabilities":{"tts":true,"stt":true,"translate":true},"gpu":{"name":"RTX 2070 SUPER","vram_used_mb":5632,"vram_total_mb":8192}}
+"""
+    let info = parse_worker_info_json(std.bytes.of_str(info_json).view_of())
+    assert info.state == "ready"
+    assert info.tts_ready && info.stt_ready && info.translate_ready
+    assert info.gpu_name == "RTX 2070 SUPER"
+    assert info.vram_used_mb == 5632 && info.vram_total_mb == 8192
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/info", 200, info_json)
+        let wi = fetch_worker_info("http://192.168.86.125:8770/", "")?
+        assert wi.state == "ready" && wi.gpu_name == "RTX 2070 SUPER"
+
+        http.ClientStubCtrl.on_post("/v1/translate", 200, "{\"translated_text\":\"Good play!\",\"source_lang\":\"es\",\"provider\":\"ollama\"}")
+        let tr = translate_remote(RemoteTranslateCall {
+            base_url: "http://192.168.86.125:8770"
+            text: "buena jugada"
+            source_lang: "es"
+            target_lang: "en"
+            force_translate: true
+        })?
+        assert tr.translated_text == "Good play!"
     }
 }

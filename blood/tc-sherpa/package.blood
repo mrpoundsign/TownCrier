@@ -1,0 +1,22 @@
+Package {
+    name: "tc_sherpa"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "tc_sherpa_init"
+            "tc_sherpa_is_ready"
+            "tc_sherpa_sample_rate"
+            "tc_sherpa_synth"
+            "tc_sherpa_synth_len"
+            "tc_sherpa_take_samples"
+            "tc_sherpa_free_buf"
+            "tc_sherpa_last_error"
+            "tc_sherpa_shutdown"
+        ]
+        linux: Link {
+            c_sources: ["sherpa_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+    }
+}

@@ -1,0 +1,221 @@
+namespace tc_obs
+
+// Live OBS WebSocket v5 client using http.WsConn.
+// Performs Hello -> SHA-256 Auth -> Identify -> GetSceneList, and executes scene/mute commands.
+
+@derive(Eq, Show)
+pub struct ObsLiveConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 4455
+    pub password: str = ""
+}
+
+@derive(Eq, Show)
+pub enum ObsCommand {
+    SetScene(str)
+    SetInputMute { input_name: str, muted: bool }
+    ToggleRecord
+    ToggleStream
+    RefreshScenes
+    Disconnect
+}
+
+pub fn parse_obs_hello_auth(raw: [u8]) -> Option<(str, str)> {
+    let cur = std.json.Cursor.new(raw)
+    let auth_cur = cur.field("d").field("authentication") catch { _ => return .None }
+    let salt = auth_cur.field("salt").as_str() catch { _ => return .None }
+    let challenge = auth_cur.field("challenge").as_str() catch { _ => return .None }
+    if (salt.is_empty() || challenge.is_empty()) {
+        return .None
+    }
+    .Some((salt, challenge))
+}
+
+pub fn parse_obs_op(raw: [u8]) -> i64 {
+    let cur = std.json.Cursor.new(raw)
+    let op = cur.field("op").as_u64() catch { _ => return -1 }
+    op.to_i64()
+}
+
+pub fn extract_scene_names_from_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let needle = "\"sceneName\":\""
+    let pos: u64 = 0
+    while (pos < raw.len()) {
+        let hit: Option<u64> = try { .Some(raw.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = hit else { break }
+        let start = idx + needle.len()
+        let end_opt: Option<u64> = try { .Some(raw.find_from("\"", start)?) } catch { NotFound { .. } => .None }
+        let .Some(end_idx) = end_opt else { break }
+        let name = raw[start..end_idx].clone()
+        if (!name.is_empty() && !out.contains(name)) {
+            out.push(name)
+        }
+        pos = end_idx + 1
+    }
+    out
+}
+
+pub fn run_obs_live(
+    cfg: ObsLiveConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    cmd_rx: std.sync.Channel<ObsCommand>,
+    on_status: |bool, str| -> (),
+    on_scenes: |Vec<str>| -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let url = "ws://${cfg.host.trim()}:${cfg.port}"
+    on_status(false, "Connecting to OBS at ${url}...")
+    let ws = http.WsConn.connect(url, [], .None, http.WsDialConfig {
+        allow_insecure: true
+        allow_private_ips: true
+        connect_timeout_ms: 4000u64
+    }) catch {
+        err => {
+            on_status(false, "OBS offline (${url}): ${err}")
+            return
+        }
+    }
+    let closed_cleanly = false
+    errdefer {
+        if (!closed_cleanly) {
+            http.WsConn.abort(move ws)
+        }
+    }
+
+    // 1. Wait for op=0 Hello
+    let hello_dl = (std.sys.Clock.now() / 1_000_000u64) + 3000u64
+    let auth_resp: Option<str> = .None
+    let got_hello = false
+    for _ in 0..8 {
+        let ev_opt = ws.next_event(hello_dl) catch { _ => break }
+        if (ev_opt is .Some(ev)) {
+            if (ev is .Message(m)) {
+                if (m is .Text(txt)) {
+                    let bytes = std.bytes.of_str(txt)
+                    if (parse_obs_op(bytes.view_of()) == OP_HELLO) {
+                        if (parse_obs_hello_auth(bytes.view_of()) is .Some((salt, challenge))) {
+                            auth_resp = .Some(compute_auth_response(cfg.password, salt, challenge))
+                        }
+                        got_hello = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if (!got_hello) {
+        on_status(false, "OBS handshake timeout")
+        closed_cleanly = true
+        http.WsConn.abort(move ws)
+        return
+    }
+
+    // 2. Send op=1 Identify
+    let id_json = build_identify_json(1, auth_resp)
+    ws.send_text(id_json.trim(), (std.sys.Clock.now() / 1_000_000u64) + 2000u64) catch {
+        err => {
+            on_status(false, "OBS identify failed: ${err}")
+            closed_cleanly = true
+            http.WsConn.abort(move ws)
+            return
+        }
+    }
+
+    // 3. Request scenes
+    let req_seq: u64 = 1
+    let scenes_req = build_request_json("GetSceneList", "req-${req_seq}", "{}")
+    req_seq += 1
+    ws.send_text(scenes_req.trim(), (std.sys.Clock.now() / 1_000_000u64) + 2000u64) catch { _ => () }
+    on_status(true, "OBS connected (${url})")
+
+    // 4. Event + command loop
+    while (!stop_flag.load(.Relaxed)) {
+        // Drain queued commands
+        for _ in 0..8 {
+            match (cmd_rx.try_recv()) {
+                .Ok(cmd) => {
+                    let dl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                    let rid = "req-${req_seq}"
+                    req_seq += 1
+                    match (cmd) {
+                        .SetScene(sc) => {
+                            let msg = build_set_scene_json(rid, sc)
+                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        }
+                        .SetInputMute { input_name, muted } => {
+                            let msg = build_set_input_mute_json(rid, input_name, muted)
+                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        }
+                        .ToggleRecord => {
+                            let msg = build_toggle_record_json(rid)
+                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        }
+                        .ToggleStream => {
+                            let msg = build_toggle_stream_json(rid)
+                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        }
+                        .RefreshScenes => {
+                            let msg = build_request_json("GetSceneList", rid, "{}")
+                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        }
+                        .Disconnect => {
+                            closed_cleanly = true
+                            http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
+                            on_status(false, "OBS disconnected")
+                            return
+                        }
+                    }
+                }
+                _ => break
+            }
+        }
+        let dl = (std.sys.Clock.now() / 1_000_000u64) + 150u64
+        let ev_opt = ws.next_event(dl) catch {
+            _ => {
+                on_status(false, "OBS disconnected")
+                closed_cleanly = true
+                http.WsConn.abort(move ws)
+                return
+            }
+        }
+        if (ev_opt is .Some(ev)) {
+            match (ev) {
+                .Message(m) => {
+                    if (m is .Text(txt)) {
+                        if (txt.contains("\"scenes\"") && txt.contains("\"sceneName\"")) {
+                            let scenes = extract_scene_names_from_json(txt)
+                            if (scenes.len() > 0) {
+                                on_scenes(scenes)
+                            }
+                        }
+                    }
+                }
+                .Closed(_) => {
+                    on_status(false, "OBS closed connection")
+                    closed_cleanly = true
+                    http.WsConn.abort(move ws)
+                    return
+                }
+                _ => ()
+            }
+        }
+    }
+    closed_cleanly = true
+    http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
+    on_status(false, "OBS disconnected")
+}
+
+test "obs hello auth and scene list extractors" {
+    let hello = "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.3.0\",\"authentication\":{\"challenge\":\"chal\",\"salt\":\"slt\"}}}"
+    let hb = std.bytes.of_str(hello)
+    assert parse_obs_op(hb.view_of()) == 0
+    let .Some((s, c)) = parse_obs_hello_auth(hb.view_of()) else {
+        assert false
+        return
+    }
+    assert s == "slt" && c == "chal"
+
+    let sl = "{\"op\":7,\"d\":{\"responseData\":{\"scenes\":[{\"sceneName\":\"Main\"},{\"sceneName\":\"BRB\"}]}}}"
+    let names = extract_scene_names_from_json(sl)
+    assert names == ["Main", "BRB"]
+}
