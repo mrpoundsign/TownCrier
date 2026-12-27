@@ -451,6 +451,7 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 		_ = pluginConn.Close()
 		_ = hostConn.Close()
 	}()
+	nb.allowHostCalls()
 	go nb.readLoop()
 
 	nativeUnsavedDir := t.TempDir()

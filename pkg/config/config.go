@@ -899,6 +899,7 @@ const (
 type TrustedNativePlugin struct {
 	PackageSHA256 string `json:"package_sha256,omitempty"`
 	SHA256        string `json:"sha256"`
+	DirSHA256     string `json:"dir_sha256,omitempty"`
 	ApprovedAt    string `json:"approved_at,omitempty"`
 	BinaryPath    string `json:"binary_path,omitempty"`
 }

@@ -17,7 +17,25 @@ const (
 	HostAPIMinor uint32 = 7
 	// HostAPIPatch is the plugin protocol patch version supported by this TownCrier build.
 	HostAPIPatch uint32 = 0
+
+	// StreamerBotCompatUUID is the canonical plugin UUID of the Streamer.bot C# sidecar.
+	StreamerBotCompatUUID = "com.mrpoundsign.towncrier.sbcompat"
+	// StreamerBotCompatCapability is the capability identifier declared by the Streamer.bot C# sidecar.
+	StreamerBotCompatCapability = "compat.streamerbot.v1"
 )
+
+// NormalizePlatformActionOp trims and lowercases an ASCII platform action operation name.
+// Returns ("", false) when the trimmed value contains any non-ASCII byte so authorization
+// and dispatch share identical canonicalization rules.
+func NormalizePlatformActionOp(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
 
 // SupportedCapabilities lists the capability identifiers provided by this TownCrier build (v1.7.0).
 var SupportedCapabilities = []string{

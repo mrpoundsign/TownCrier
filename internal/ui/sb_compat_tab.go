@@ -223,12 +223,30 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 	botDataHintLbl := widget.NewLabel(botDataHint)
 	botDataHintLbl.Wrapping = fyne.TextWrapWord
 
+	v.sbAllowOAuthCredsChk = widget.NewCheck("Allow Streamer.bot C# sidecar to read Twitch OAuth token (CPH.TwitchOAuthToken) — high risk", func(checked bool) {
+		if v.initializing || v.session == nil {
+			return
+		}
+		if err := v.session.SetAllowCSharpOAuthCredentials(checked); err != nil {
+			v.initializing = true
+			v.sbAllowOAuthCredsChk.SetChecked(v.readConfig().Bot.StreamerBot.AllowCSharpOAuthCredentials)
+			v.initializing = false
+			v.reportStatus("Failed to update Twitch OAuth token access setting: " + err.Error())
+			return
+		}
+		v.Refresh()
+		if v.onConfigChanged != nil {
+			v.onConfigChanged()
+		}
+	})
+
 	csharpCard := NewSectionCard(
 		"C# Script Sidecar (Optional .NET 8 Runtime)",
 		"Executes imported Streamer.bot Execute C# Code & Method steps via an optional native .NET 8 Roslyn plugin (compat.streamerbot.v1)",
 		container.NewVBox(
 			NewAccentRowCard(newStatusIndicatorRow(v.sbCSharpStatusDot, v.sbCSharpStatusLbl), badgeSky),
 			container.NewThemeOverride(botDataHintLbl, sharedSubtleTextTheme),
+			v.sbAllowOAuthCredsChk,
 			container.NewThemeOverride(v.sbCSharpResultLbl, sharedSubtleTextTheme),
 			v.sbCSharpScriptsBox,
 		),
@@ -270,6 +288,9 @@ func (v *BotTabView) syncStreamerBotFieldsFromConfig(b config.BotAutomationConfi
 	}
 	if v.sbDebugLoggingChk != nil {
 		v.sbDebugLoggingChk.SetChecked(sb.DebugLogging)
+	}
+	if v.sbAllowOAuthCredsChk != nil {
+		v.sbAllowOAuthCredsChk.SetChecked(sb.AllowCSharpOAuthCredentials)
 	}
 	if v.sbServerHostEntry != nil {
 		v.sbServerHostEntry.SetText(sb.ServerHost)

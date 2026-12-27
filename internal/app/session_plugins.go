@@ -14,6 +14,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/youtube"
@@ -306,12 +307,15 @@ func (s *Session) handlePluginListVars(req *pluginv1.ListVarsRequest) (*pluginv1
 	return &pluginv1.ListVarsResponse{Items: items}, nil
 }
 
-func (s *Session) handlePluginPlatformAction(ctx context.Context, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+func (s *Session) handlePluginPlatformAction(ctx context.Context, pluginUUID string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
 	plat := strings.ToLower(strings.TrimSpace(req.GetPlatform()))
 	if plat == "" {
 		plat = "twitch"
 	}
-	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	op, ok := pluginhost.NormalizePlatformActionOp(req.GetOperation())
+	if !ok {
+		return nil, errors.New("platform action operation must be ASCII")
+	}
 	switch op {
 	case "broadcaster_cached":
 		id, login, disp := s.LookupBotBroadcasterInfo(plat)
@@ -389,6 +393,19 @@ func (s *Session) handlePluginPlatformAction(ctx context.Context, req *pluginv1.
 	case "oauth_credentials":
 		if plat != "twitch" {
 			return nil, fmt.Errorf("oauth_credentials not supported on platform %q", plat)
+		}
+		if strings.TrimSpace(pluginUUID) != StreamerBotCSharpDefaultUUID {
+			return nil, errors.New("oauth_credentials is restricted to the Streamer.bot C# sidecar plugin")
+		}
+		cfg := s.ConfigSnapshot()
+		if cfg == nil || !cfg.Bot.StreamerBot.AllowCSharpOAuthCredentials {
+			return nil, errors.New("oauth_credentials is disabled; enable explicit opt-in in Bot → SB Compat settings")
+		}
+		if s.pluginMgr == nil {
+			return nil, errors.New("oauth_credentials requires an active plugin manager")
+		}
+		if err := s.pluginMgr.AuthorizeRunningPluginOAuth(pluginUUID); err != nil {
+			return nil, err
 		}
 		clientID := twitch.DefaultTwitchClientID
 		var token string

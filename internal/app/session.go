@@ -793,8 +793,8 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			OnListVars: func(_ context.Context, _ string, req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error) {
 				return s.handlePluginListVars(req)
 			},
-			OnPlatformAction: func(ctx context.Context, _ string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
-				return s.handlePluginPlatformAction(ctx, req)
+			OnPlatformAction: func(ctx context.Context, pluginUUID string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+				return s.handlePluginPlatformAction(ctx, pluginUUID, req)
 			},
 			OnBotControl: func(_ context.Context, _ string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
 				return s.handlePluginBotControl(req)
@@ -1328,6 +1328,45 @@ func (s *Session) ConfigStore() config.Store {
 }
 
 // UpdateConfig safely mutates the session configuration, reloads subsystems, and persists via ConfigStore.
+// SetAllowCSharpOAuthCredentials atomically persists and applies the high-risk opt-in
+// allowing the Streamer.bot C# sidecar to read the live Twitch OAuth token.
+// Persisting before reloading guarantees a save failure leaves both disk and memory unchanged.
+func (s *Session) SetAllowCSharpOAuthCredentials(allow bool) error {
+	return s.setAllowCSharpOAuthCredentials(allow, s.ReloadConfig)
+}
+
+func (s *Session) setAllowCSharpOAuthCredentials(allow bool, reloadFn func(*config.Config) error) error {
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
+	prev := s.Config()
+	next := prev.Clone()
+	next.Bot.StreamerBot.AllowCSharpOAuthCredentials = allow
+	config.NormalizeBotAutomationConfig(&next.Bot)
+
+	s.mu.RLock()
+	cStore := s.configStore
+	s.mu.RUnlock()
+	if cStore != nil {
+		if err := cStore.Save(next); err != nil {
+			return fmt.Errorf("save config: %w", err)
+		}
+	}
+	if err := reloadFn(next); err != nil {
+		errs := []error{fmt.Errorf("reload config: %w", err)}
+		if cStore != nil {
+			if rbSaveErr := cStore.Save(prev); rbSaveErr != nil {
+				errs = append(errs, fmt.Errorf("rollback saved config: %w", rbSaveErr))
+			}
+		}
+		if rbErr := reloadFn(prev); rbErr != nil {
+			errs = append(errs, fmt.Errorf("rollback in-memory config: %w", rbErr))
+		}
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 func (s *Session) UpdateConfig(fn func(c *config.Config)) error {
 	if fn == nil {
 		return errors.New("mutator function cannot be nil")
