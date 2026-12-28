@@ -1,0 +1,1092 @@
+namespace tc_proto
+
+// Exact wire-compatible Blood codec for proto/plugin/v1/manifest.proto (v1.7.0)
+// plus typed PluginCapability helper and backwards-compatible legacy convenience types.
+
+@derive(Copy, Eq, Show)
+pub enum RuntimeKind {
+    Unspecified
+    Wasm
+    Native
+}
+
+pub fn RuntimeKind.to_i32(k: RuntimeKind) -> i32 {
+    match k {
+        .Unspecified => 0
+        .Wasm => 1
+        .Native => 2
+    }
+}
+
+pub fn RuntimeKind.from_i32(v: i32) -> RuntimeKind {
+    match v {
+        1 => .Wasm
+        2 => .Native
+        _ => .Unspecified
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PluginCapability {
+    CoreV1
+    EventsV1
+    EventlogV1
+    ExportsV1
+    ExportsCustomPathV1
+    SttV1
+    KvV1
+    HttpV1
+    WsV1
+    TtsV1
+    OverlayV1
+    OverlayThemeV1
+    UiV1
+    OverlayRoutesV1
+    OverlayWidgetsV1
+    OverlayWidgetsV2
+    CapabilitiesOptionalV1
+    BotEventsV1
+    BotBeforeTtsV1
+    BotChatV1
+    BotModerateV1
+    BotVariablesV1
+    BotActionsV1
+    CompatStreamerbotV1
+    BotObsV1
+    BotGroupsV1
+    BotSoundV1
+    BotPlatformV1
+    BotControlV1
+    LlmChatV1
+}
+
+pub fn PluginCapability.as_str(c: PluginCapability) -> str {
+    match c {
+        .CoreV1 => "core.v1"
+        .EventsV1 => "events.v1"
+        .EventlogV1 => "eventlog.v1"
+        .ExportsV1 => "exports.v1"
+        .ExportsCustomPathV1 => "exports.custom_path.v1"
+        .SttV1 => "stt.v1"
+        .KvV1 => "kv.v1"
+        .HttpV1 => "http.v1"
+        .WsV1 => "ws.v1"
+        .TtsV1 => "tts.v1"
+        .OverlayV1 => "overlay.v1"
+        .OverlayThemeV1 => "overlay.theme.v1"
+        .UiV1 => "ui.v1"
+        .OverlayRoutesV1 => "overlay.routes.v1"
+        .OverlayWidgetsV1 => "overlay.widgets.v1"
+        .OverlayWidgetsV2 => "overlay.widgets.v2"
+        .CapabilitiesOptionalV1 => "capabilities.optional.v1"
+        .BotEventsV1 => "bot.events.v1"
+        .BotBeforeTtsV1 => "bot.before_tts.v1"
+        .BotChatV1 => "bot.chat.v1"
+        .BotModerateV1 => "bot.moderate.v1"
+        .BotVariablesV1 => "bot.variables.v1"
+        .BotActionsV1 => "bot.actions.v1"
+        .CompatStreamerbotV1 => "compat.streamerbot.v1"
+        .BotObsV1 => "bot.obs.v1"
+        .BotGroupsV1 => "bot.groups.v1"
+        .BotSoundV1 => "bot.sound.v1"
+        .BotPlatformV1 => "bot.platform.v1"
+        .BotControlV1 => "bot.control.v1"
+        .LlmChatV1 => "llm.chat.v1"
+    }
+}
+
+pub fn PluginCapability.parse(s: str) -> Option<PluginCapability> {
+    match (s.trim()) {
+        "core.v1" => .Some(.CoreV1)
+        "events.v1" => .Some(.EventsV1)
+        "eventlog.v1" => .Some(.EventlogV1)
+        "exports.v1" => .Some(.ExportsV1)
+        "exports.custom_path.v1" => .Some(.ExportsCustomPathV1)
+        "stt.v1" => .Some(.SttV1)
+        "kv.v1" => .Some(.KvV1)
+        "http.v1" => .Some(.HttpV1)
+        "ws.v1" => .Some(.WsV1)
+        "tts.v1" => .Some(.TtsV1)
+        "overlay.v1" => .Some(.OverlayV1)
+        "overlay.theme.v1" => .Some(.OverlayThemeV1)
+        "ui.v1" => .Some(.UiV1)
+        "overlay.routes.v1" => .Some(.OverlayRoutesV1)
+        "overlay.widgets.v1" => .Some(.OverlayWidgetsV1)
+        "overlay.widgets.v2" => .Some(.OverlayWidgetsV2)
+        "capabilities.optional.v1" => .Some(.CapabilitiesOptionalV1)
+        "bot.events.v1" => .Some(.BotEventsV1)
+        "bot.before_tts.v1" => .Some(.BotBeforeTtsV1)
+        "bot.chat.v1" => .Some(.BotChatV1)
+        "bot.moderate.v1" => .Some(.BotModerateV1)
+        "bot.variables.v1" => .Some(.BotVariablesV1)
+        "bot.actions.v1" => .Some(.BotActionsV1)
+        "compat.streamerbot.v1" => .Some(.CompatStreamerbotV1)
+        "bot.obs.v1" => .Some(.BotObsV1)
+        "bot.groups.v1" => .Some(.BotGroupsV1)
+        "bot.sound.v1" => .Some(.BotSoundV1)
+        "bot.platform.v1" => .Some(.BotPlatformV1)
+        "bot.control.v1" => .Some(.BotControlV1)
+        "llm.chat.v1" => .Some(.LlmChatV1)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct Permissions {
+    pub allowed_hosts: Vec<str> = []
+    pub speak_tts: bool = false
+    pub read_events: bool = false
+    pub send_chat: bool = false
+    pub moderate: bool = false
+    pub kv_storage: bool = false
+    pub overlay_broadcast: bool = false
+    pub run_actions: bool = false
+    pub ui_views: bool = false
+    pub use_llm: bool = false
+}
+
+pub fn Permissions.encode(p: Permissions) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for h in p.allowed_hosts { w.string(1, h) }
+    w.bool(2, p.speak_tts)
+    w.bool(3, p.read_events)
+    w.bool(4, p.send_chat)
+    w.bool(5, p.moderate)
+    w.bool(6, p.kv_storage)
+    w.bool(7, p.overlay_broadcast)
+    w.bool(8, p.run_actions)
+    w.bool(9, p.ui_views)
+    w.bool(10, p.use_llm)
+    w.finish()
+}
+
+pub fn Permissions.decode(data: [u8]) -> Permissions fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = Permissions {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.allowed_hosts.push(r.string(data, f)?)
+                2 => out.speak_tts = r.bool(data, f)?
+                3 => out.read_events = r.bool(data, f)?
+                4 => out.send_chat = r.bool(data, f)?
+                5 => out.moderate = r.bool(data, f)?
+                6 => out.kv_storage = r.bool(data, f)?
+                7 => out.overlay_broadcast = r.bool(data, f)?
+                8 => out.run_actions = r.bool(data, f)?
+                9 => out.ui_views = r.bool(data, f)?
+                10 => out.use_llm = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingFieldType {
+    Unspecified
+    Text
+    Multiline
+    Password
+    Number
+    Bool
+    Select
+    Color
+    File
+    Hotkey
+    Info
+    Link
+    Button
+}
+
+pub fn SettingFieldType.to_i32(t: SettingFieldType) -> i32 {
+    match t {
+        .Unspecified => 0
+        .Text => 1
+        .Multiline => 2
+        .Password => 3
+        .Number => 4
+        .Bool => 5
+        .Select => 6
+        .Color => 7
+        .File => 8
+        .Hotkey => 9
+        .Info => 10
+        .Link => 11
+        .Button => 12
+    }
+}
+
+pub fn SettingFieldType.from_i32(v: i32) -> SettingFieldType {
+    match v {
+        1 => .Text
+        2 => .Multiline
+        3 => .Password
+        4 => .Number
+        5 => .Bool
+        6 => .Select
+        7 => .Color
+        8 => .File
+        9 => .Hotkey
+        10 => .Info
+        11 => .Link
+        12 => .Button
+        _ => .Unspecified
+    }
+}
+
+@derive(Eq, Show)
+pub struct SelectOption {
+    pub label: str = ""
+    pub value: str = ""
+}
+
+pub fn SelectOption.encode(o: SelectOption) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, o.label)
+    w.string(2, o.value)
+    w.finish()
+}
+
+pub fn SelectOption.decode(data: [u8]) -> SelectOption fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SelectOption {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.label = r.string(data, f)?
+                2 => out.value = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct InfoValue {
+    pub text: str = ""
+    pub copyable: bool = false
+}
+
+pub fn InfoValue.encode(v: InfoValue) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, v.text)
+    w.bool(2, v.copyable)
+    w.finish()
+}
+
+pub fn InfoValue.decode(data: [u8]) -> InfoValue fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = InfoValue {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.text = r.string(data, f)?
+                2 => out.copyable = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct LinkValue {
+    pub url: str = ""
+    pub label: str = ""
+}
+
+pub fn LinkValue.encode(v: LinkValue) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, v.url)
+    w.string(2, v.label)
+    w.finish()
+}
+
+pub fn LinkValue.decode(data: [u8]) -> LinkValue fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = LinkValue {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.url = r.string(data, f)?
+                2 => out.label = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ButtonValue {
+    pub label: str = ""
+    pub disabled: bool = false
+}
+
+pub fn ButtonValue.encode(v: ButtonValue) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, v.label)
+    w.bool(2, v.disabled)
+    w.finish()
+}
+
+pub fn ButtonValue.decode(data: [u8]) -> ButtonValue fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ButtonValue {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.label = r.string(data, f)?
+                2 => out.disabled = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum SettingValueKind {
+    None
+    StringVal(str)
+    NumberVal(f64)
+    BoolVal(bool)
+    InfoVal(InfoValue)
+    LinkVal(LinkValue)
+    ButtonVal(ButtonValue)
+}
+
+@derive(Eq, Show)
+pub struct SettingValue {
+    pub kind: SettingValueKind = .None
+}
+
+pub fn SettingValue.encode(v: SettingValue) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match (v.kind) {
+        .None => ()
+        .StringVal(s) => w.present_string(1, s)
+        .NumberVal(n) => w.present_double(2, n)
+        .BoolVal(b) => w.present_bool(3, b)
+        .InfoVal(iv) => {
+            let sub = InfoValue.encode(iv)
+            w.message(4, sub.view_of())
+        }
+        .LinkVal(lv) => {
+            let sub = LinkValue.encode(lv)
+            w.message(5, sub.view_of())
+        }
+        .ButtonVal(bv) => {
+            let sub = ButtonValue.encode(bv)
+            w.message(6, sub.view_of())
+        }
+    }
+    w.finish()
+}
+
+pub fn SettingValue.decode(data: [u8]) -> SettingValue fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SettingValue {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.kind = .StringVal(r.string(data, f)?)
+                2 => out.kind = .NumberVal(r.double(data, f)?)
+                3 => out.kind = .BoolVal(r.bool(data, f)?)
+                4 => out.kind = .InfoVal(InfoValue.decode(r.bytes_view(data, f)?)?)
+                5 => out.kind = .LinkVal(LinkValue.decode(r.bytes_view(data, f)?)?)
+                6 => out.kind = .ButtonVal(ButtonValue.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SettingsMap {
+    pub values: Map<str, SettingValue> = Map.new()
+}
+
+pub fn SettingsMap.encode(m: SettingsMap) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for k in m.values.keys_view() {
+        if (m.values.get_view(k) is .Some(sv)) {
+            let ew = proto.Writer.new()
+            ew.string(1, k)
+            let vb = SettingValue.encode(sv.clone())
+            ew.message(2, vb.view_of())
+            let eb = ew.finish()
+            w.message(1, eb.view_of())
+        }
+    }
+    w.finish()
+}
+
+pub fn SettingsMap.decode(data: [u8]) -> SettingsMap fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SettingsMap {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => {
+                if (f.number() == 1) {
+                    let entry = r.bytes_view(data, f)?
+                    let er = proto.Reader.new(entry, proto.Options {})?
+                    let k = ""
+                    let v = SettingValue {}
+                    loop {
+                        match (er.next(entry)?) {
+                            .None => break
+                            .Some(ef) => match (ef.number()) {
+                                1 => k = er.string(entry, ef)?
+                                2 => v = SettingValue.decode(er.bytes_view(entry, ef)?)?
+                                _ => ()
+                            }
+                        }
+                    }
+                    out.values.insert(k, v)
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SettingField {
+    pub key: str = ""
+    pub label: str = ""
+    pub field_type: SettingFieldType = .Unspecified
+    pub section: str = ""
+    pub default_value: Option<SettingValue> = .None
+    pub placeholder: str = ""
+    pub help: str = ""
+    pub options: Vec<SelectOption> = []
+    pub file_extensions: Vec<str> = []
+    pub required: bool = false
+    pub min_value: f64 = 0.0
+    pub max_value: f64 = 0.0
+    pub step: f64 = 0.0
+    pub unit: str = ""
+}
+
+pub fn SettingField.encode(sf: SettingField) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, sf.key)
+    w.string(2, sf.label)
+    w.enum_i32(3, sf.field_type.to_i32())
+    w.string(4, sf.section)
+    if (sf.default_value is .Some(dv)) {
+        let sub = SettingValue.encode(dv)
+        w.message(5, sub.view_of())
+    }
+    w.string(6, sf.placeholder)
+    w.string(7, sf.help)
+    for opt in sf.options {
+        let sub = SelectOption.encode(opt)
+        w.message(8, sub.view_of())
+    }
+    for ext in sf.file_extensions { w.string(9, ext) }
+    w.bool(10, sf.required)
+    w.double(11, sf.min_value)
+    w.double(12, sf.max_value)
+    w.double(13, sf.step)
+    w.string(14, sf.unit)
+    w.finish()
+}
+
+pub fn SettingField.decode(data: [u8]) -> SettingField fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SettingField {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.key = r.string(data, f)?
+                2 => out.label = r.string(data, f)?
+                3 => out.field_type = SettingFieldType.from_i32(r.enum_i32(data, f)?)
+                4 => out.section = r.string(data, f)?
+                5 => out.default_value = .Some(SettingValue.decode(r.bytes_view(data, f)?)?)
+                6 => out.placeholder = r.string(data, f)?
+                7 => out.help = r.string(data, f)?
+                8 => out.options.push(SelectOption.decode(r.bytes_view(data, f)?)?)
+                9 => out.file_extensions.push(r.string(data, f)?)
+                10 => out.required = r.bool(data, f)?
+                11 => out.min_value = r.double(data, f)?
+                12 => out.max_value = r.double(data, f)?
+                13 => out.step = r.double(data, f)?
+                14 => out.unit = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ActionDescriptor {
+    pub id: str = ""
+    pub name: str = ""
+    pub category: str = ""
+    pub description: str = ""
+    pub params_schema: Vec<SettingField> = []
+    pub controllers: Vec<str> = []
+    pub default_title: str = ""
+    pub default_color: str = ""
+    pub default_image: str = ""
+    pub hide_title: bool = false
+}
+
+pub fn ActionDescriptor.encode(a: ActionDescriptor) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, a.id)
+    w.string(2, a.name)
+    w.string(3, a.category)
+    w.string(4, a.description)
+    for pf in a.params_schema {
+        let sub = SettingField.encode(pf)
+        w.message(5, sub.view_of())
+    }
+    for c in a.controllers { w.string(6, c) }
+    w.string(7, a.default_title)
+    w.string(8, a.default_color)
+    w.string(9, a.default_image)
+    w.bool(10, a.hide_title)
+    w.finish()
+}
+
+pub fn ActionDescriptor.decode(data: [u8]) -> ActionDescriptor fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ActionDescriptor {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.name = r.string(data, f)?
+                3 => out.category = r.string(data, f)?
+                4 => out.description = r.string(data, f)?
+                5 => out.params_schema.push(SettingField.decode(r.bytes_view(data, f)?)?)
+                6 => out.controllers.push(r.string(data, f)?)
+                7 => out.default_title = r.string(data, f)?
+                8 => out.default_color = r.string(data, f)?
+                9 => out.default_image = r.string(data, f)?
+                10 => out.hide_title = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct TriggerArgDescriptor {
+    pub key: str = ""
+    pub description: str = ""
+    pub sample: str = ""
+}
+
+pub fn TriggerArgDescriptor.encode(a: TriggerArgDescriptor) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, a.key)
+    w.string(2, a.description)
+    w.string(3, a.sample)
+    w.finish()
+}
+
+pub fn TriggerArgDescriptor.decode(data: [u8]) -> TriggerArgDescriptor fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = TriggerArgDescriptor {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.key = r.string(data, f)?
+                2 => out.description = r.string(data, f)?
+                3 => out.sample = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct TriggerDescriptor {
+    pub id: str = ""
+    pub name: str = ""
+    pub category: str = ""
+    pub description: str = ""
+    pub args: Vec<TriggerArgDescriptor> = []
+}
+
+pub fn TriggerDescriptor.encode(t: TriggerDescriptor) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, t.id)
+    w.string(2, t.name)
+    w.string(3, t.category)
+    w.string(4, t.description)
+    for a in t.args {
+        let sub = TriggerArgDescriptor.encode(a)
+        w.message(5, sub.view_of())
+    }
+    w.finish()
+}
+
+pub fn TriggerDescriptor.decode(data: [u8]) -> TriggerDescriptor fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = TriggerDescriptor {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.name = r.string(data, f)?
+                3 => out.category = r.string(data, f)?
+                4 => out.description = r.string(data, f)?
+                5 => out.args.push(TriggerArgDescriptor.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct CommandDescriptor {
+    pub id: str = ""
+    pub command: str = ""
+    pub description: str = ""
+    pub consume_tts: bool = false
+}
+
+pub fn CommandDescriptor.encode(c: CommandDescriptor) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, c.id)
+    w.string(2, c.command)
+    w.string(3, c.description)
+    w.bool(4, c.consume_tts)
+    w.finish()
+}
+
+pub fn CommandDescriptor.decode(data: [u8]) -> CommandDescriptor fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = CommandDescriptor {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.command = r.string(data, f)?
+                3 => out.description = r.string(data, f)?
+                4 => out.consume_tts = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewPlacement {
+    Unspecified
+    MainTab
+    SettingsSubtab
+}
+
+pub fn ViewPlacement.to_i32(p: ViewPlacement) -> i32 {
+    match p {
+        .Unspecified => 0
+        .MainTab => 1
+        .SettingsSubtab => 2
+    }
+}
+
+pub fn ViewPlacement.from_i32(v: i32) -> ViewPlacement {
+    match v {
+        1 => .MainTab
+        2 => .SettingsSubtab
+        _ => .Unspecified
+    }
+}
+
+@derive(Eq, Show)
+pub struct ViewDescriptor {
+    pub id: str = ""
+    pub title: str = ""
+    pub icon_name: str = ""
+    pub placement: ViewPlacement = .Unspecified
+}
+
+pub fn ViewDescriptor.encode(v: ViewDescriptor) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, v.id)
+    w.string(2, v.title)
+    w.string(3, v.icon_name)
+    w.enum_i32(4, v.placement.to_i32())
+    w.finish()
+}
+
+pub fn ViewDescriptor.decode(data: [u8]) -> ViewDescriptor fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ViewDescriptor {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.title = r.string(data, f)?
+                3 => out.icon_name = r.string(data, f)?
+                4 => out.placement = ViewPlacement.from_i32(r.enum_i32(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OverlayWidgetDef {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub icon_name: str = ""
+    pub entry_asset: str = ""
+    pub default_x: f64 = 0.0
+    pub default_y: f64 = 0.0
+    pub default_w: f64 = 0.0
+    pub default_h: f64 = 0.0
+    pub min_w: f64 = 0.0
+    pub min_h: f64 = 0.0
+    pub default_hidden: bool = false
+    pub supports_host_theme: bool = false
+    pub style_schema: Vec<SettingField> = []
+    pub disable_custom_css: bool = false
+}
+
+pub fn OverlayWidgetDef.encode(o: OverlayWidgetDef) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, o.id)
+    w.string(2, o.name)
+    w.string(3, o.description)
+    w.string(4, o.icon_name)
+    w.string(5, o.entry_asset)
+    w.double(6, o.default_x)
+    w.double(7, o.default_y)
+    w.double(8, o.default_w)
+    w.double(9, o.default_h)
+    w.double(10, o.min_w)
+    w.double(11, o.min_h)
+    w.bool(12, o.default_hidden)
+    w.bool(13, o.supports_host_theme)
+    for sf in o.style_schema {
+        let sub = SettingField.encode(sf)
+        w.message(14, sub.view_of())
+    }
+    w.bool(15, o.disable_custom_css)
+    w.finish()
+}
+
+pub fn OverlayWidgetDef.decode(data: [u8]) -> OverlayWidgetDef fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OverlayWidgetDef {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.name = r.string(data, f)?
+                3 => out.description = r.string(data, f)?
+                4 => out.icon_name = r.string(data, f)?
+                5 => out.entry_asset = r.string(data, f)?
+                6 => out.default_x = r.double(data, f)?
+                7 => out.default_y = r.double(data, f)?
+                8 => out.default_w = r.double(data, f)?
+                9 => out.default_h = r.double(data, f)?
+                10 => out.min_w = r.double(data, f)?
+                11 => out.min_h = r.double(data, f)?
+                12 => out.default_hidden = r.bool(data, f)?
+                13 => out.supports_host_theme = r.bool(data, f)?
+                14 => out.style_schema.push(SettingField.decode(r.bytes_view(data, f)?)?)
+                15 => out.disable_custom_css = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Manifest {
+    pub uuid: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub author: str = ""
+    pub description: str = ""
+    pub icon_png: Vec<u8> = []
+    pub icon_svg: str = ""
+    pub api_version: Option<ProtocolVersion> = .None
+    pub required_capabilities: Vec<str> = []
+    pub subscribed_events: Vec<str> = []
+    pub permissions: Option<Permissions> = .None
+    pub max_memory_mb: u32 = 0
+    pub global_settings_schema: Vec<SettingField> = []
+    pub actions: Vec<ActionDescriptor> = []
+    pub triggers: Vec<TriggerDescriptor> = []
+    pub commands: Vec<CommandDescriptor> = []
+    pub views: Vec<ViewDescriptor> = []
+    pub overlay_widgets: Vec<OverlayWidgetDef> = []
+    pub min_towncrier_version: str = ""
+    pub optional_capabilities: Vec<str> = []
+}
+
+pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.uuid)
+    w.string(2, m.name)
+    w.string(3, m.version)
+    w.string(4, m.author)
+    w.string(5, m.description)
+    w.bytes(6, m.icon_png.view_of())
+    w.string(7, m.icon_svg)
+    if (m.api_version is .Some(av)) {
+        let sub = ProtocolVersion.encode(av)
+        w.message(8, sub.view_of())
+    }
+    for cap in m.required_capabilities { w.string(9, cap) }
+    for ev in m.subscribed_events { w.string(10, ev) }
+    if (m.permissions is .Some(perms)) {
+        let sub = Permissions.encode(perms)
+        w.message(11, sub.view_of())
+    }
+    w.uint32(12, m.max_memory_mb)
+    for sf in m.global_settings_schema {
+        let sub = SettingField.encode(sf)
+        w.message(13, sub.view_of())
+    }
+    for act in m.actions {
+        let sub = ActionDescriptor.encode(act)
+        w.message(14, sub.view_of())
+    }
+    for tr in m.triggers {
+        let sub = TriggerDescriptor.encode(tr)
+        w.message(15, sub.view_of())
+    }
+    for cmd in m.commands {
+        let sub = CommandDescriptor.encode(cmd)
+        w.message(16, sub.view_of())
+    }
+    for vw in m.views {
+        let sub = ViewDescriptor.encode(vw)
+        w.message(17, sub.view_of())
+    }
+    for ow in m.overlay_widgets {
+        let sub = OverlayWidgetDef.encode(ow)
+        w.message(18, sub.view_of())
+    }
+    w.string(19, m.min_towncrier_version)
+    for ocap in m.optional_capabilities { w.string(20, ocap) }
+    w.finish()
+}
+
+pub fn Manifest.decode(data: [u8]) -> Manifest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = Manifest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.uuid = r.string(data, f)?
+                2 => out.name = r.string(data, f)?
+                3 => out.version = r.string(data, f)?
+                4 => out.author = r.string(data, f)?
+                5 => out.description = r.string(data, f)?
+                6 => out.icon_png = r.bytes(data, f)?
+                7 => out.icon_svg = r.string(data, f)?
+                8 => out.api_version = .Some(ProtocolVersion.decode(r.bytes_view(data, f)?)?)
+                9 => out.required_capabilities.push(r.string(data, f)?)
+                10 => out.subscribed_events.push(r.string(data, f)?)
+                11 => out.permissions = .Some(Permissions.decode(r.bytes_view(data, f)?)?)
+                12 => out.max_memory_mb = r.uint32(data, f)?
+                13 => out.global_settings_schema.push(SettingField.decode(r.bytes_view(data, f)?)?)
+                14 => out.actions.push(ActionDescriptor.decode(r.bytes_view(data, f)?)?)
+                15 => out.triggers.push(TriggerDescriptor.decode(r.bytes_view(data, f)?)?)
+                16 => out.commands.push(CommandDescriptor.decode(r.bytes_view(data, f)?)?)
+                17 => out.views.push(ViewDescriptor.decode(r.bytes_view(data, f)?)?)
+                18 => out.overlay_widgets.push(OverlayWidgetDef.decode(r.bytes_view(data, f)?)?)
+                19 => out.min_towncrier_version = r.string(data, f)?
+                20 => out.optional_capabilities.push(r.string(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// Backwards-compatible legacy convenience types (for tc-ws / tc-desktop until Wave 3)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum PluginBackend {
+    Wasm
+    Native
+}
+
+@derive(Copy, Eq, Show)
+pub enum PluginStatus {
+    Discovered
+    AwaitingTrust
+    Running
+    Stopped
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct PluginManifest {
+    pub id: str = ""
+    pub name: str = ""
+    pub version: str = "1.0.0"
+    pub abi_version: u32 = PLUGIN_ABI_VERSION
+    pub backend: PluginBackend = .Wasm
+    pub capabilities: Vec<str> = []
+    pub overlay_routes: Vec<str> = []
+    pub v1: Option<Manifest> = .None
+}
+
+pub fn Manifest.to_legacy_plugin_manifest(m: Manifest, backend: PluginBackend) -> PluginManifest {
+    let caps: Vec<str> = []
+    for c in m.required_capabilities { caps.push(c.clone()) }
+    let routes: Vec<str> = []
+    for ow in m.overlay_widgets { routes.push("/${ow.id}") }
+    let maj = if (m.api_version is .Some(av)) { av.major } else { PLUGIN_ABI_VERSION }
+    PluginManifest {
+        id: m.uuid.clone()
+        name: m.name.clone()
+        version: m.version.clone()
+        abi_version: maj
+        backend: backend
+        capabilities: caps
+        overlay_routes: routes
+        v1: .Some(m.clone())
+    }
+}
+
+pub fn PluginManifest.encode(m: PluginManifest) -> Vec<u8> {
+    if (m.v1 is .Some(real_m)) {
+        return Manifest.encode(real_m)
+    }
+    let w = proto.Writer.new()
+    w.string(1, m.id)
+    w.string(2, m.name)
+    w.string(3, m.version)
+    let av = ProtocolVersion.encode(ProtocolVersion { major: m.abi_version, minor: 0, patch: 0, min_host_minor: 0 })
+    w.message(8, av.view_of())
+    for cap in m.capabilities { w.string(9, cap) }
+    for rt in m.overlay_routes {
+        let ow = OverlayWidgetDef.encode(OverlayWidgetDef { id: rt.clone(), entry_asset: rt.clone() })
+        w.message(18, ow.view_of())
+    }
+    w.finish()
+}
+
+pub fn PluginManifest.decode(data: [u8]) -> PluginManifest fails { proto.Error } {
+    let m = Manifest.decode(data)?
+    m.to_legacy_plugin_manifest(.Wasm)
+}
+
+@derive(Eq, Show)
+pub struct PluginEvent {
+    pub event_type: str = ""
+    pub platform: str = ""
+    pub user_name: str = ""
+    pub text: str = ""
+    pub amount: f64 = 0.0
+    pub timestamp_ms: i64 = 0
+}
+
+pub fn PluginEvent.encode(e: PluginEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.event_type)
+    w.string(2, e.platform)
+    w.string(3, e.user_name)
+    w.string(4, e.text)
+    w.double(5, e.amount)
+    w.int64(6, e.timestamp_ms)
+    w.finish()
+}
+
+pub fn PluginEvent.decode(data: [u8]) -> PluginEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PluginEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.event_type = r.string(data, f)?
+                2 => out.platform = r.string(data, f)?
+                3 => out.user_name = r.string(data, f)?
+                4 => out.text = r.string(data, f)?
+                5 => out.amount = r.double(data, f)?
+                6 => out.timestamp_ms = r.int64(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OverlayRoute {
+    pub plugin_id: str = ""
+    pub route: str = ""
+    pub title: str = ""
+    pub width: i32 = 1920
+    pub height: i32 = 1080
+    pub style_schema_json: str = "{}"
+}
+
+@derive(Eq, Show)
+pub struct UIAction {
+    pub plugin_id: str = ""
+    pub key: str = ""
+    pub action: str = "click"
+    pub value: str = ""
+}
+
+pub fn UIAction.encode(a: UIAction) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, a.plugin_id)
+    w.string(2, a.key)
+    w.string(3, a.action)
+    w.string(4, a.value)
+    w.finish()
+}
+
+pub fn UIAction.decode(data: [u8]) -> UIAction fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = UIAction {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.plugin_id = r.string(data, f)?
+                2 => out.key = r.string(data, f)?
+                3 => out.action = r.string(data, f)?
+                4 => out.value = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}

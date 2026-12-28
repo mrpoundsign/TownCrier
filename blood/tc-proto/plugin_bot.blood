@@ -1,0 +1,2813 @@
+namespace tc_proto
+
+// Exact wire-compatible Blood codecs for:
+// - proto/plugin/v1/bot.proto
+// - proto/plugin/v1/eventlog.proto
+// - proto/plugin/v1/export.proto
+// - proto/plugin/v1/llm.proto
+
+@derive(Eq, Show)
+pub struct EmoteSpan {
+    pub start: i32 = 0
+    pub end: i32 = 0
+    pub id: str = ""
+    pub name: str = ""
+    pub url: str = ""
+}
+
+pub fn EmoteSpan.encode(e: EmoteSpan) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.int32(1, e.start)
+    w.int32(2, e.end)
+    w.string(3, e.id)
+    w.string(4, e.name)
+    w.string(5, e.url)
+    w.finish()
+}
+
+pub fn EmoteSpan.decode(data: [u8]) -> EmoteSpan fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = EmoteSpan {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.start = r.int32(data, f)?
+                2 => out.end = r.int32(data, f)?
+                3 => out.id = r.string(data, f)?
+                4 => out.name = r.string(data, f)?
+                5 => out.url = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct StreamEvent {
+    pub id: str = ""
+    pub platform: str = ""
+    pub channel: str = ""
+    pub stream_id: str = ""
+    pub stream_title: str = ""
+    pub stream_orientation: str = ""
+    pub kind: str = ""
+    pub timestamp_unix_ms: i64 = 0
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub display_name: str = ""
+    pub roles: Vec<str> = []
+    pub fan_club_level: i32 = 0
+    pub is_bot_signal: bool = false
+    pub is_reply: bool = false
+    pub reply_to_user: str = ""
+    pub mentions: Vec<str> = []
+    pub text: str = ""
+    pub emote_spans: Vec<EmoteSpan> = []
+    pub translated_text: str = ""
+    pub source_lang: str = ""
+    pub amount: f64 = 0.0
+    pub unit_amount: f64 = 0.0
+    pub currency: str = ""
+    pub item_name: str = ""
+    pub sub_tier: str = ""
+    pub recipient: str = ""
+    pub months: i32 = 0
+    pub count: i32 = 0
+    pub reward_id: str = ""
+    pub reward_title: str = ""
+    pub stream_session_id: i64 = 0
+    pub stream_is_live: bool = false
+    pub avatar_url: str = ""
+    pub live_avatar_url: str = ""
+}
+
+pub fn StreamEvent.encode(e: StreamEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.id)
+    w.string(2, e.platform)
+    w.string(3, e.channel)
+    w.string(4, e.stream_id)
+    w.string(5, e.stream_title)
+    w.string(6, e.stream_orientation)
+    w.string(7, e.kind)
+    w.int64(8, e.timestamp_unix_ms)
+    w.string(9, e.user_id)
+    w.string(10, e.user_name)
+    w.string(11, e.display_name)
+    for r in e.roles { w.string(12, r) }
+    w.int32(13, e.fan_club_level)
+    w.bool(14, e.is_bot_signal)
+    w.bool(15, e.is_reply)
+    w.string(16, e.reply_to_user)
+    for m in e.mentions { w.string(17, m) }
+    w.string(18, e.text)
+    for es in e.emote_spans { let b = EmoteSpan.encode(es); w.message(19, b.view_of()) }
+    w.string(20, e.translated_text)
+    w.string(21, e.source_lang)
+    w.double(22, e.amount)
+    w.double(23, e.unit_amount)
+    w.string(24, e.currency)
+    w.string(25, e.item_name)
+    w.string(26, e.sub_tier)
+    w.string(27, e.recipient)
+    w.int32(28, e.months)
+    w.int32(29, e.count)
+    w.string(30, e.reward_id)
+    w.string(31, e.reward_title)
+    w.int64(32, e.stream_session_id)
+    w.bool(33, e.stream_is_live)
+    w.string(34, e.avatar_url)
+    w.string(35, e.live_avatar_url)
+    w.finish()
+}
+
+pub fn StreamEvent.decode(data: [u8]) -> StreamEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = StreamEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.platform = r.string(data, f)?
+                3 => out.channel = r.string(data, f)?
+                4 => out.stream_id = r.string(data, f)?
+                5 => out.stream_title = r.string(data, f)?
+                6 => out.stream_orientation = r.string(data, f)?
+                7 => out.kind = r.string(data, f)?
+                8 => out.timestamp_unix_ms = r.int64(data, f)?
+                9 => out.user_id = r.string(data, f)?
+                10 => out.user_name = r.string(data, f)?
+                11 => out.display_name = r.string(data, f)?
+                12 => out.roles.push(r.string(data, f)?)
+                13 => out.fan_club_level = r.int32(data, f)?
+                14 => out.is_bot_signal = r.bool(data, f)?
+                15 => out.is_reply = r.bool(data, f)?
+                16 => out.reply_to_user = r.string(data, f)?
+                17 => out.mentions.push(r.string(data, f)?)
+                18 => out.text = r.string(data, f)?
+                19 => out.emote_spans.push(EmoteSpan.decode(r.bytes_view(data, f)?)?)
+                20 => out.translated_text = r.string(data, f)?
+                21 => out.source_lang = r.string(data, f)?
+                22 => out.amount = r.double(data, f)?
+                23 => out.unit_amount = r.double(data, f)?
+                24 => out.currency = r.string(data, f)?
+                25 => out.item_name = r.string(data, f)?
+                26 => out.sub_tier = r.string(data, f)?
+                27 => out.recipient = r.string(data, f)?
+                28 => out.months = r.int32(data, f)?
+                29 => out.count = r.int32(data, f)?
+                30 => out.reward_id = r.string(data, f)?
+                31 => out.reward_title = r.string(data, f)?
+                32 => out.stream_session_id = r.int64(data, f)?
+                33 => out.stream_is_live = r.bool(data, f)?
+                34 => out.avatar_url = r.string(data, f)?
+                35 => out.live_avatar_url = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ModerationEvent {
+    pub platform: str = ""
+    pub channel: str = ""
+    pub action: str = ""
+    pub target_message_id: str = ""
+    pub target_user_id: str = ""
+    pub timestamp_unix_ms: i64 = 0
+}
+
+pub fn ModerationEvent.encode(e: ModerationEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.platform)
+    w.string(2, e.channel)
+    w.string(3, e.action)
+    w.string(4, e.target_message_id)
+    w.string(5, e.target_user_id)
+    w.int64(6, e.timestamp_unix_ms)
+    w.finish()
+}
+
+pub fn ModerationEvent.decode(data: [u8]) -> ModerationEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ModerationEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.platform = r.string(data, f)?
+                2 => out.channel = r.string(data, f)?
+                3 => out.action = r.string(data, f)?
+                4 => out.target_message_id = r.string(data, f)?
+                5 => out.target_user_id = r.string(data, f)?
+                6 => out.timestamp_unix_ms = r.int64(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct TTSSpeechLifecycleEvent {
+    pub id: str = ""
+    pub text: str = ""
+    pub voice_id: str = ""
+    pub username: str = ""
+    pub platform: str = ""
+    pub finished: bool = false
+}
+
+pub fn TTSSpeechLifecycleEvent.encode(e: TTSSpeechLifecycleEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.id)
+    w.string(2, e.text)
+    w.string(3, e.voice_id)
+    w.string(4, e.username)
+    w.string(5, e.platform)
+    w.bool(6, e.finished)
+    w.finish()
+}
+
+pub fn TTSSpeechLifecycleEvent.decode(data: [u8]) -> TTSSpeechLifecycleEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = TTSSpeechLifecycleEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.text = r.string(data, f)?
+                3 => out.voice_id = r.string(data, f)?
+                4 => out.username = r.string(data, f)?
+                5 => out.platform = r.string(data, f)?
+                6 => out.finished = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct MicActivityEvent {
+    pub active: bool = false
+    pub level_db: f32 = 0.0
+    pub timestamp_unix_ms: i64 = 0
+}
+
+pub fn MicActivityEvent.encode(e: MicActivityEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, e.active)
+    w.float(2, e.level_db)
+    w.int64(3, e.timestamp_unix_ms)
+    w.finish()
+}
+
+pub fn MicActivityEvent.decode(data: [u8]) -> MicActivityEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = MicActivityEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.active = r.bool(data, f)?
+                2 => out.level_db = r.float(data, f)?
+                3 => out.timestamp_unix_ms = r.int64(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct VoiceTranscriptEvent {
+    pub id: str = ""
+    pub text: str = ""
+    pub normalized_text: str = ""
+    pub detected_lang: str = ""
+    pub decode_ms: i64 = 0
+    pub timestamp_unix_ms: i64 = 0
+    pub stream_session_id: i64 = 0
+    pub wake_state: str = ""
+    pub fired_commands: Vec<str> = []
+}
+
+pub fn VoiceTranscriptEvent.encode(e: VoiceTranscriptEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.id)
+    w.string(2, e.text)
+    w.string(3, e.normalized_text)
+    w.string(4, e.detected_lang)
+    w.int64(5, e.decode_ms)
+    w.int64(6, e.timestamp_unix_ms)
+    w.int64(7, e.stream_session_id)
+    w.string(8, e.wake_state)
+    for fc in e.fired_commands { w.string(9, fc) }
+    w.finish()
+}
+
+pub fn VoiceTranscriptEvent.decode(data: [u8]) -> VoiceTranscriptEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = VoiceTranscriptEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.text = r.string(data, f)?
+                3 => out.normalized_text = r.string(data, f)?
+                4 => out.detected_lang = r.string(data, f)?
+                5 => out.decode_ms = r.int64(data, f)?
+                6 => out.timestamp_unix_ms = r.int64(data, f)?
+                7 => out.stream_session_id = r.int64(data, f)?
+                8 => out.wake_state = r.string(data, f)?
+                9 => out.fired_commands.push(r.string(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum ActionValueKind {
+    None
+    StringVal(str)
+    IntVal(i64)
+    DoubleVal(f64)
+    BoolVal(bool)
+}
+
+@derive(Eq, Show)
+pub struct ActionValue {
+    pub kind: ActionValueKind = .None
+}
+
+pub fn ActionValue.encode(v: ActionValue) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match (v.kind) {
+        .None => ()
+        .StringVal(s) => w.present_string(1, s)
+        .IntVal(i) => w.present_int64(2, i)
+        .DoubleVal(d) => w.present_double(3, d)
+        .BoolVal(b) => w.present_bool(4, b)
+    }
+    w.finish()
+}
+
+pub fn ActionValue.decode(data: [u8]) -> ActionValue fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ActionValue {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.kind = .StringVal(r.string(data, f)?)
+                2 => out.kind = .IntVal(r.int64(data, f)?)
+                3 => out.kind = .DoubleVal(r.double(data, f)?)
+                4 => out.kind = .BoolVal(r.bool(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ActionArgs {
+    pub args: Map<str, ActionValue> = Map.new()
+}
+
+pub fn ActionArgs.encode(a: ActionArgs) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for k in a.args.keys_view() {
+        if (a.args.get_view(k) is .Some(av)) {
+            let ew = proto.Writer.new()
+            ew.string(1, k)
+            let vb = ActionValue.encode(av.clone())
+            ew.message(2, vb.view_of())
+            let eb = ew.finish()
+            w.message(1, eb.view_of())
+        }
+    }
+    w.finish()
+}
+
+pub fn ActionArgs.decode(data: [u8]) -> ActionArgs fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ActionArgs {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) {
+                let entry = r.bytes_view(data, f)?
+                let er = proto.Reader.new(entry, proto.Options {})?
+                let k = ""
+                let v = ActionValue {}
+                loop {
+                    match (er.next(entry)?) {
+                        .None => break
+                        .Some(ef) => match (ef.number()) {
+                            1 => k = er.string(entry, ef)?
+                            2 => v = ActionValue.decode(er.bytes_view(entry, ef)?)?
+                            _ => ()
+                        }
+                    }
+                }
+                out.args.insert(k, v)
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Unspecified
+    Debug
+    Info
+    Warn
+    Error
+}
+
+pub fn LogLevel.to_i32(l: LogLevel) -> i32 {
+    match l {
+        .Unspecified => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+    }
+}
+
+pub fn LogLevel.from_i32(v: i32) -> LogLevel {
+    match v {
+        1 => .Debug
+        2 => .Info
+        3 => .Warn
+        4 => .Error
+        _ => .Unspecified
+    }
+}
+
+@derive(Eq, Show)
+pub struct LogRequest {
+    pub level: LogLevel = .Unspecified
+    pub message: str = ""
+}
+
+pub fn LogRequest.encode(l: LogRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.enum_i32(1, l.level.to_i32())
+    w.string(2, l.message)
+    w.finish()
+}
+
+pub fn LogRequest.decode(data: [u8]) -> LogRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = LogRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.level = LogLevel.from_i32(r.enum_i32(data, f)?)
+                2 => out.message = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct GetGlobalSettingsRequest {}
+
+@derive(Eq, Show)
+pub struct GetGlobalSettingsResponse {
+    pub settings: Option<SettingsMap> = .None
+}
+
+pub fn GetGlobalSettingsResponse.encode(r: GetGlobalSettingsResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if (r.settings is .Some(s)) { let b = SettingsMap.encode(s); w.message(1, b.view_of()) }
+    w.finish()
+}
+
+pub fn GetGlobalSettingsResponse.decode(data: [u8]) -> GetGlobalSettingsResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GetGlobalSettingsResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.settings = .Some(SettingsMap.decode(r.bytes_view(data, f)?)?) }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SaveGlobalSettingsRequest {
+    pub settings: Option<SettingsMap> = .None
+}
+
+pub fn SaveGlobalSettingsRequest.encode(r: SaveGlobalSettingsRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if (r.settings is .Some(s)) { let b = SettingsMap.encode(s); w.message(1, b.view_of()) }
+    w.finish()
+}
+
+pub fn SaveGlobalSettingsRequest.decode(data: [u8]) -> SaveGlobalSettingsRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SaveGlobalSettingsRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.settings = .Some(SettingsMap.decode(r.bytes_view(data, f)?)?) }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SetTimerRequest {
+    pub timer_id: str = ""
+    pub context: str = ""
+    pub interval_ms: u32 = 0
+}
+
+pub fn SetTimerRequest.encode(t: SetTimerRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, t.timer_id)
+    w.string(2, t.context)
+    w.uint32(3, t.interval_ms)
+    w.finish()
+}
+
+pub fn SetTimerRequest.decode(data: [u8]) -> SetTimerRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SetTimerRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.timer_id = r.string(data, f)?
+                2 => out.context = r.string(data, f)?
+                3 => out.interval_ms = r.uint32(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct HTTPRequest {
+    pub method: str = ""
+    pub url: str = ""
+    pub headers: Map<str, str> = Map.new()
+    pub body: Vec<u8> = []
+    pub timeout_ms: u32 = 0
+    pub is_async: bool = false
+    pub async_id: str = ""
+}
+
+pub fn HTTPRequest.encode(req: HTTPRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, req.method)
+    w.string(2, req.url)
+    encode_string_map(mut w, 3, req.headers)
+    w.bytes(4, req.body.view_of())
+    w.uint32(5, req.timeout_ms)
+    w.bool(6, req.is_async)
+    w.string(7, req.async_id)
+    w.finish()
+}
+
+pub fn HTTPRequest.decode(data: [u8]) -> HTTPRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = HTTPRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.method = r.string(data, f)?
+                2 => out.url = r.string(data, f)?
+                3 => decode_string_map_entry(r.bytes_view(data, f)?, mut out.headers)?
+                4 => out.body = r.bytes(data, f)?
+                5 => out.timeout_ms = r.uint32(data, f)?
+                6 => out.is_async = r.bool(data, f)?
+                7 => out.async_id = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct HTTPResponse {
+    pub status: i32 = 0
+    pub headers: Map<str, str> = Map.new()
+    pub body: Vec<u8> = []
+    pub error: str = ""
+    pub async_id: str = ""
+}
+
+pub fn HTTPResponse.encode(resp: HTTPResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.int32(1, resp.status)
+    encode_string_map(mut w, 2, resp.headers)
+    w.bytes(3, resp.body.view_of())
+    w.string(4, resp.error)
+    w.string(5, resp.async_id)
+    w.finish()
+}
+
+pub fn HTTPResponse.decode(data: [u8]) -> HTTPResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = HTTPResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.status = r.int32(data, f)?
+                2 => decode_string_map_entry(r.bytes_view(data, f)?, mut out.headers)?
+                3 => out.body = r.bytes(data, f)?
+                4 => out.error = r.string(data, f)?
+                5 => out.async_id = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SpeakRequest {
+    pub text: str = ""
+    pub voice_id: str = ""
+    pub speed: f32 = 0.0
+    pub priority: i32 = 0
+    pub username: str = ""
+}
+
+pub fn SpeakRequest.encode(s: SpeakRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, s.text)
+    w.string(2, s.voice_id)
+    w.float(3, s.speed)
+    w.int32(4, s.priority)
+    w.string(5, s.username)
+    w.finish()
+}
+
+pub fn SpeakRequest.decode(data: [u8]) -> SpeakRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SpeakRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.text = r.string(data, f)?
+                2 => out.voice_id = r.string(data, f)?
+                3 => out.speed = r.float(data, f)?
+                4 => out.priority = r.int32(data, f)?
+                5 => out.username = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct KVGetRequest {
+    pub key: str = ""
+}
+
+pub fn KVGetRequest.encode(q: KVGetRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.key)
+    w.finish()
+}
+
+pub fn KVGetRequest.decode(data: [u8]) -> KVGetRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = KVGetRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.key = r.string(data, f)? }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct KVGetResponse {
+    pub found: bool = false
+    pub value: Vec<u8> = []
+}
+
+pub fn KVGetResponse.encode(q: KVGetResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, q.found)
+    w.bytes(2, q.value.view_of())
+    w.finish()
+}
+
+pub fn KVGetResponse.decode(data: [u8]) -> KVGetResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = KVGetResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.found = r.bool(data, f)?
+                2 => out.value = r.bytes(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct KVSetRequest {
+    pub key: str = ""
+    pub value: Vec<u8> = []
+}
+
+pub fn KVSetRequest.encode(q: KVSetRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.key)
+    w.bytes(2, q.value.view_of())
+    w.finish()
+}
+
+pub fn KVSetRequest.decode(data: [u8]) -> KVSetRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = KVSetRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.key = r.string(data, f)?
+                2 => out.value = r.bytes(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct KVDeleteRequest {
+    pub key: str = ""
+}
+
+pub fn KVDeleteRequest.encode(q: KVDeleteRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.key)
+    w.finish()
+}
+
+pub fn KVDeleteRequest.decode(data: [u8]) -> KVDeleteRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = KVDeleteRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.key = r.string(data, f)? }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct KVListRequest {
+    pub prefix: str = ""
+    pub limit: u32 = 0
+}
+
+pub fn KVListRequest.encode(q: KVListRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.prefix)
+    w.uint32(2, q.limit)
+    w.finish()
+}
+
+pub fn KVListRequest.decode(data: [u8]) -> KVListRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = KVListRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.prefix = r.string(data, f)?
+                2 => out.limit = r.uint32(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct KVListResponse {
+    pub keys: Vec<str> = []
+}
+
+pub fn KVListResponse.encode(q: KVListResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for k in q.keys { w.string(1, k) }
+    w.finish()
+}
+
+pub fn KVListResponse.decode(data: [u8]) -> KVListResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = KVListResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.keys.push(r.string(data, f)?) }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OverlayBroadcastRequest {
+    pub event_name: str = ""
+    pub json_payload: str = ""
+}
+
+pub fn OverlayBroadcastRequest.encode(q: OverlayBroadcastRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.event_name)
+    w.string(2, q.json_payload)
+    w.finish()
+}
+
+pub fn OverlayBroadcastRequest.decode(data: [u8]) -> OverlayBroadcastRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OverlayBroadcastRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.event_name = r.string(data, f)?
+                2 => out.json_payload = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct GetOverlayAssetRequest {
+    pub path: str = ""
+}
+
+pub fn GetOverlayAssetRequest.encode(q: GetOverlayAssetRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.path)
+    w.finish()
+}
+
+pub fn GetOverlayAssetRequest.decode(data: [u8]) -> GetOverlayAssetRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GetOverlayAssetRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.path = r.string(data, f)? }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct GetOverlayAssetResponse {
+    pub found: bool = false
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+    pub error: Option<APIError> = .None
+}
+
+pub fn GetOverlayAssetResponse.encode(q: GetOverlayAssetResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, q.found)
+    w.string(2, q.content_type)
+    w.bytes(3, q.body.view_of())
+    if (q.error is .Some(err)) { let b = APIError.encode(err); w.message(4, b.view_of()) }
+    w.finish()
+}
+
+pub fn GetOverlayAssetResponse.decode(data: [u8]) -> GetOverlayAssetResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GetOverlayAssetResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.found = r.bool(data, f)?
+                2 => out.content_type = r.string(data, f)?
+                3 => out.body = r.bytes(data, f)?
+                4 => out.error = .Some(APIError.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct RunActionRequest {
+    pub action_id: str = ""
+    pub args: Option<ActionArgs> = .None
+}
+
+pub fn RunActionRequest.encode(q: RunActionRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.action_id)
+    if (q.args is .Some(a)) { let b = ActionArgs.encode(a); w.message(2, b.view_of()) }
+    w.finish()
+}
+
+pub fn RunActionRequest.decode(data: [u8]) -> RunActionRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = RunActionRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.action_id = r.string(data, f)?
+                2 => out.args = .Some(ActionArgs.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct RunActionResponse {
+    pub continue_chain: bool = false
+    pub updated_args: Option<ActionArgs> = .None
+    pub error: Option<APIError> = .None
+}
+
+pub fn RunActionResponse.encode(q: RunActionResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, q.continue_chain)
+    if (q.updated_args is .Some(a)) { let b = ActionArgs.encode(a); w.message(2, b.view_of()) }
+    if (q.error is .Some(e)) { let b = APIError.encode(e); w.message(3, b.view_of()) }
+    w.finish()
+}
+
+pub fn RunActionResponse.decode(data: [u8]) -> RunActionResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = RunActionResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.continue_chain = r.bool(data, f)?
+                2 => out.updated_args = .Some(ActionArgs.decode(r.bytes_view(data, f)?)?)
+                3 => out.error = .Some(APIError.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct BeforeTTSRequest {
+    pub event: Option<StreamEvent> = .None
+    pub proposed_text: str = ""
+    pub proposed_voice: str = ""
+    pub proposed_speed: f32 = 0.0
+}
+
+pub fn BeforeTTSRequest.encode(q: BeforeTTSRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if (q.event is .Some(ev)) { let b = StreamEvent.encode(ev); w.message(1, b.view_of()) }
+    w.string(2, q.proposed_text)
+    w.string(3, q.proposed_voice)
+    w.float(4, q.proposed_speed)
+    w.finish()
+}
+
+pub fn BeforeTTSRequest.decode(data: [u8]) -> BeforeTTSRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = BeforeTTSRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.event = .Some(StreamEvent.decode(r.bytes_view(data, f)?)?)
+                2 => out.proposed_text = r.string(data, f)?
+                3 => out.proposed_voice = r.string(data, f)?
+                4 => out.proposed_speed = r.float(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct BeforeTTSResponse {
+    pub consume: bool = false
+    pub override_text: str = ""
+    pub override_voice: str = ""
+    pub override_speed: f32 = 0.0
+}
+
+pub fn BeforeTTSResponse.encode(q: BeforeTTSResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, q.consume)
+    w.string(2, q.override_text)
+    w.string(3, q.override_voice)
+    w.float(4, q.override_speed)
+    w.finish()
+}
+
+pub fn BeforeTTSResponse.decode(data: [u8]) -> BeforeTTSResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = BeforeTTSResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.consume = r.bool(data, f)?
+                2 => out.override_text = r.string(data, f)?
+                3 => out.override_voice = r.string(data, f)?
+                4 => out.override_speed = r.float(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum VarScope {
+    Unspecified
+    GlobalPersistent
+    GlobalEphemeral
+    UserPersistent
+}
+
+pub fn VarScope.to_i32(s: VarScope) -> i32 {
+    match s {
+        .Unspecified => 0
+        .GlobalPersistent => 1
+        .GlobalEphemeral => 2
+        .UserPersistent => 3
+    }
+}
+
+pub fn VarScope.from_i32(v: i32) -> VarScope {
+    match v {
+        1 => .GlobalPersistent
+        2 => .GlobalEphemeral
+        3 => .UserPersistent
+        _ => .Unspecified
+    }
+}
+
+@derive(Eq, Show)
+pub struct SendChatRequest {
+    pub platform: str = ""
+    pub channel: str = ""
+    pub text: str = ""
+    pub reply_to_message_id: str = ""
+    pub as_announcement: bool = false
+    pub send_as: str = ""
+}
+
+pub fn SendChatRequest.encode(q: SendChatRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.platform)
+    w.string(2, q.channel)
+    w.string(3, q.text)
+    w.string(4, q.reply_to_message_id)
+    w.bool(5, q.as_announcement)
+    w.string(6, q.send_as)
+    w.finish()
+}
+
+pub fn SendChatRequest.decode(data: [u8]) -> SendChatRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SendChatRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.platform = r.string(data, f)?
+                2 => out.channel = r.string(data, f)?
+                3 => out.text = r.string(data, f)?
+                4 => out.reply_to_message_id = r.string(data, f)?
+                5 => out.as_announcement = r.bool(data, f)?
+                6 => out.send_as = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ModerateRequest {
+    pub platform: str = ""
+    pub action: str = ""
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub message_id: str = ""
+    pub duration_seconds: i32 = 0
+    pub reason: str = ""
+}
+
+pub fn ModerateRequest.encode(q: ModerateRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.platform)
+    w.string(2, q.action)
+    w.string(3, q.user_id)
+    w.string(4, q.user_name)
+    w.string(5, q.message_id)
+    w.int32(6, q.duration_seconds)
+    w.string(7, q.reason)
+    w.finish()
+}
+
+pub fn ModerateRequest.decode(data: [u8]) -> ModerateRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ModerateRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.platform = r.string(data, f)?
+                2 => out.action = r.string(data, f)?
+                3 => out.user_id = r.string(data, f)?
+                4 => out.user_name = r.string(data, f)?
+                5 => out.message_id = r.string(data, f)?
+                6 => out.duration_seconds = r.int32(data, f)?
+                7 => out.reason = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct GetVarRequest {
+    pub scope: VarScope = .Unspecified
+    pub platform: str = ""
+    pub user_id: str = ""
+    pub key: str = ""
+}
+
+pub fn GetVarRequest.encode(q: GetVarRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.enum_i32(1, q.scope.to_i32())
+    w.string(2, q.platform)
+    w.string(3, q.user_id)
+    w.string(4, q.key)
+    w.finish()
+}
+
+pub fn GetVarRequest.decode(data: [u8]) -> GetVarRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GetVarRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.scope = VarScope.from_i32(r.enum_i32(data, f)?)
+                2 => out.platform = r.string(data, f)?
+                3 => out.user_id = r.string(data, f)?
+                4 => out.key = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct GetVarResponse {
+    pub found: bool = false
+    pub value: Option<ActionValue> = .None
+}
+
+pub fn GetVarResponse.encode(q: GetVarResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, q.found)
+    if (q.value is .Some(v)) { let b = ActionValue.encode(v); w.message(2, b.view_of()) }
+    w.finish()
+}
+
+pub fn GetVarResponse.decode(data: [u8]) -> GetVarResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GetVarResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.found = r.bool(data, f)?
+                2 => out.value = .Some(ActionValue.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SetVarRequest {
+    pub scope: VarScope = .Unspecified
+    pub platform: str = ""
+    pub user_id: str = ""
+    pub key: str = ""
+    pub value: Option<ActionValue> = .None
+    pub delete: bool = false
+}
+
+pub fn SetVarRequest.encode(q: SetVarRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.enum_i32(1, q.scope.to_i32())
+    w.string(2, q.platform)
+    w.string(3, q.user_id)
+    w.string(4, q.key)
+    if (q.value is .Some(v)) { let b = ActionValue.encode(v); w.message(5, b.view_of()) }
+    w.bool(6, q.delete)
+    w.finish()
+}
+
+pub fn SetVarRequest.decode(data: [u8]) -> SetVarRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SetVarRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.scope = VarScope.from_i32(r.enum_i32(data, f)?)
+                2 => out.platform = r.string(data, f)?
+                3 => out.user_id = r.string(data, f)?
+                4 => out.key = r.string(data, f)?
+                5 => out.value = .Some(ActionValue.decode(r.bytes_view(data, f)?)?)
+                6 => out.delete = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct EmitTriggerRequest {
+    pub trigger_id: str = ""
+    pub args: Option<ActionArgs> = .None
+}
+
+pub fn EmitTriggerRequest.encode(q: EmitTriggerRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.trigger_id)
+    if (q.args is .Some(a)) { let b = ActionArgs.encode(a); w.message(2, b.view_of()) }
+    w.finish()
+}
+
+pub fn EmitTriggerRequest.decode(data: [u8]) -> EmitTriggerRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = EmitTriggerRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.trigger_id = r.string(data, f)?
+                2 => out.args = .Some(ActionArgs.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct RunBotActionRequest {
+    pub action_id_or_name: str = ""
+    pub args: Option<ActionArgs> = .None
+    pub run_immediately: bool = false
+}
+
+pub fn RunBotActionRequest.encode(q: RunBotActionRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.action_id_or_name)
+    if (q.args is .Some(a)) { let b = ActionArgs.encode(a); w.message(2, b.view_of()) }
+    w.bool(3, q.run_immediately)
+    w.finish()
+}
+
+pub fn RunBotActionRequest.decode(data: [u8]) -> RunBotActionRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = RunBotActionRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.action_id_or_name = r.string(data, f)?
+                2 => out.args = .Some(ActionArgs.decode(r.bytes_view(data, f)?)?)
+                3 => out.run_immediately = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ActionVisualState {
+    pub action_id: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub color: str = ""
+    pub background_color: str = ""
+    pub image_data_uri: str = ""
+    pub state: i32 = 0
+    pub has_progress: bool = false
+    pub progress_percent: i32 = 0
+    pub feedback_value: str = ""
+}
+
+pub fn ActionVisualState.encode(q: ActionVisualState) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.action_id)
+    w.string(2, q.title)
+    w.string(3, q.subtitle)
+    w.string(4, q.color)
+    w.string(5, q.background_color)
+    w.string(6, q.image_data_uri)
+    w.int32(7, q.state)
+    w.bool(8, q.has_progress)
+    w.int32(9, q.progress_percent)
+    w.string(10, q.feedback_value)
+    w.finish()
+}
+
+pub fn ActionVisualState.decode(data: [u8]) -> ActionVisualState fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ActionVisualState {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.action_id = r.string(data, f)?
+                2 => out.title = r.string(data, f)?
+                3 => out.subtitle = r.string(data, f)?
+                4 => out.color = r.string(data, f)?
+                5 => out.background_color = r.string(data, f)?
+                6 => out.image_data_uri = r.string(data, f)?
+                7 => out.state = r.int32(data, f)?
+                8 => out.has_progress = r.bool(data, f)?
+                9 => out.progress_percent = r.int32(data, f)?
+                10 => out.feedback_value = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OnOverlayStyleChangedRequest {
+    pub widget_id: str = ""
+    pub values: Option<SettingsMap> = .None
+    pub custom_css: str = ""
+    pub use_host_theme: bool = false
+}
+
+pub fn OnOverlayStyleChangedRequest.encode(q: OnOverlayStyleChangedRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.widget_id)
+    if (q.values is .Some(v)) { let b = SettingsMap.encode(v); w.message(2, b.view_of()) }
+    w.string(3, q.custom_css)
+    w.bool(4, q.use_host_theme)
+    w.finish()
+}
+
+pub fn OnOverlayStyleChangedRequest.decode(data: [u8]) -> OnOverlayStyleChangedRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OnOverlayStyleChangedRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.widget_id = r.string(data, f)?
+                2 => out.values = .Some(SettingsMap.decode(r.bytes_view(data, f)?)?)
+                3 => out.custom_css = r.string(data, f)?
+                4 => out.use_host_theme = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OBSRequest {
+    pub operation: str = ""
+    pub request_type: str = ""
+    pub request_data_json: str = ""
+    pub connection: i32 = 0
+}
+
+pub fn OBSRequest.encode(q: OBSRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.operation)
+    w.string(2, q.request_type)
+    w.string(3, q.request_data_json)
+    w.int32(4, q.connection)
+    w.finish()
+}
+
+pub fn OBSRequest.decode(data: [u8]) -> OBSRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OBSRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.operation = r.string(data, f)?
+                2 => out.request_type = r.string(data, f)?
+                3 => out.request_data_json = r.string(data, f)?
+                4 => out.connection = r.int32(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OBSResponse {
+    pub connected: bool = false
+    pub current_scene: str = ""
+    pub response_data_json: str = ""
+}
+
+pub fn OBSResponse.encode(q: OBSResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, q.connected)
+    w.string(2, q.current_scene)
+    w.string(3, q.response_data_json)
+    w.finish()
+}
+
+pub fn OBSResponse.decode(data: [u8]) -> OBSResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OBSResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.connected = r.bool(data, f)?
+                2 => out.current_scene = r.string(data, f)?
+                3 => out.response_data_json = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct PlaySoundRequest {
+    pub file_path: str = ""
+    pub volume: f32 = 0.0
+    pub finish_before_continuing: bool = false
+}
+
+pub fn PlaySoundRequest.encode(q: PlaySoundRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.file_path)
+    w.float(2, q.volume)
+    w.bool(3, q.finish_before_continuing)
+    w.finish()
+}
+
+pub fn PlaySoundRequest.decode(data: [u8]) -> PlaySoundRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PlaySoundRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.file_path = r.string(data, f)?
+                2 => out.volume = r.float(data, f)?
+                3 => out.finish_before_continuing = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlaySoundResponse {
+    pub duration_seconds: f64 = 0.0
+}
+
+pub fn PlaySoundResponse.encode(q: PlaySoundResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.double(1, q.duration_seconds)
+    w.finish()
+}
+
+pub fn PlaySoundResponse.decode(data: [u8]) -> PlaySoundResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PlaySoundResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.duration_seconds = r.double(data, f)? }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct GroupMemberInfo {
+    pub group_name: str = ""
+    pub platform: str = ""
+    pub user_id: str = ""
+    pub user_name: str = ""
+}
+
+pub fn GroupMemberInfo.encode(q: GroupMemberInfo) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.group_name)
+    w.string(2, q.platform)
+    w.string(3, q.user_id)
+    w.string(4, q.user_name)
+    w.finish()
+}
+
+pub fn GroupMemberInfo.decode(data: [u8]) -> GroupMemberInfo fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GroupMemberInfo {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.group_name = r.string(data, f)?
+                2 => out.platform = r.string(data, f)?
+                3 => out.user_id = r.string(data, f)?
+                4 => out.user_name = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct GroupRequest {
+    pub operation: str = ""
+    pub group_name: str = ""
+    pub platform: str = ""
+    pub user_id: str = ""
+    pub user_name: str = ""
+}
+
+pub fn GroupRequest.encode(q: GroupRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.operation)
+    w.string(2, q.group_name)
+    w.string(3, q.platform)
+    w.string(4, q.user_id)
+    w.string(5, q.user_name)
+    w.finish()
+}
+
+pub fn GroupRequest.decode(data: [u8]) -> GroupRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GroupRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.operation = r.string(data, f)?
+                2 => out.group_name = r.string(data, f)?
+                3 => out.platform = r.string(data, f)?
+                4 => out.user_id = r.string(data, f)?
+                5 => out.user_name = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct GroupResponse {
+    pub result: bool = false
+    pub groups: Vec<str> = []
+    pub members: Vec<GroupMemberInfo> = []
+}
+
+pub fn GroupResponse.encode(q: GroupResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, q.result)
+    for g in q.groups { w.string(2, g) }
+    for m in q.members { let b = GroupMemberInfo.encode(m); w.message(3, b.view_of()) }
+    w.finish()
+}
+
+pub fn GroupResponse.decode(data: [u8]) -> GroupResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GroupResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.result = r.bool(data, f)?
+                2 => out.groups.push(r.string(data, f)?)
+                3 => out.members.push(GroupMemberInfo.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct VarItem {
+    pub platform: str = ""
+    pub user_id: str = ""
+    pub key: str = ""
+    pub value: Option<ActionValue> = .None
+    pub updated_at_unix: i64 = 0
+}
+
+pub fn VarItem.encode(q: VarItem) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.platform)
+    w.string(2, q.user_id)
+    w.string(3, q.key)
+    if (q.value is .Some(v)) { let b = ActionValue.encode(v); w.message(4, b.view_of()) }
+    w.int64(5, q.updated_at_unix)
+    w.finish()
+}
+
+pub fn VarItem.decode(data: [u8]) -> VarItem fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = VarItem {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.platform = r.string(data, f)?
+                2 => out.user_id = r.string(data, f)?
+                3 => out.key = r.string(data, f)?
+                4 => out.value = .Some(ActionValue.decode(r.bytes_view(data, f)?)?)
+                5 => out.updated_at_unix = r.int64(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ListVarsRequest {
+    pub scope: VarScope = .Unspecified
+    pub platform: str = ""
+    pub key: str = ""
+    pub delete_all: bool = false
+}
+
+pub fn ListVarsRequest.encode(q: ListVarsRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.enum_i32(1, q.scope.to_i32())
+    w.string(2, q.platform)
+    w.string(3, q.key)
+    w.bool(4, q.delete_all)
+    w.finish()
+}
+
+pub fn ListVarsRequest.decode(data: [u8]) -> ListVarsRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ListVarsRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.scope = VarScope.from_i32(r.enum_i32(data, f)?)
+                2 => out.platform = r.string(data, f)?
+                3 => out.key = r.string(data, f)?
+                4 => out.delete_all = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ListVarsResponse {
+    pub items: Vec<VarItem> = []
+}
+
+pub fn ListVarsResponse.encode(q: ListVarsResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for it in q.items { let b = VarItem.encode(it); w.message(1, b.view_of()) }
+    w.finish()
+}
+
+pub fn ListVarsResponse.decode(data: [u8]) -> ListVarsResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ListVarsResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.items.push(VarItem.decode(r.bytes_view(data, f)?)?) }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct PlatformRewardInfo {
+    pub id: str = ""
+    pub title: str = ""
+    pub prompt: str = ""
+    pub cost: i32 = 0
+    pub input_required: bool = false
+    pub background_color: str = ""
+    pub paused: bool = false
+    pub enabled: bool = false
+}
+
+pub fn PlatformRewardInfo.encode(q: PlatformRewardInfo) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.id)
+    w.string(2, q.title)
+    w.string(3, q.prompt)
+    w.int32(4, q.cost)
+    w.bool(5, q.input_required)
+    w.string(6, q.background_color)
+    w.bool(7, q.paused)
+    w.bool(8, q.enabled)
+    w.finish()
+}
+
+pub fn PlatformRewardInfo.decode(data: [u8]) -> PlatformRewardInfo fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PlatformRewardInfo {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.title = r.string(data, f)?
+                3 => out.prompt = r.string(data, f)?
+                4 => out.cost = r.int32(data, f)?
+                5 => out.input_required = r.bool(data, f)?
+                6 => out.background_color = r.string(data, f)?
+                7 => out.paused = r.bool(data, f)?
+                8 => out.enabled = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct PlatformActionRequest {
+    pub platform: str = ""
+    pub operation: str = ""
+    pub mode: str = ""
+    pub target: str = ""
+    pub reward_id: str = ""
+    pub text: str = ""
+    pub description: str = ""
+    pub color: str = ""
+    pub send_as: str = ""
+    pub category: str = ""
+    pub tags: Vec<str> = []
+    pub duration: i32 = 0
+    pub redemption_id: str = ""
+    pub choices: Vec<str> = []
+    pub cost: i32 = 0
+    pub prompt: str = ""
+    pub additive: bool = false
+    pub extra_id: str = ""
+}
+
+pub fn PlatformActionRequest.encode(q: PlatformActionRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.platform)
+    w.string(2, q.operation)
+    w.string(3, q.mode)
+    w.string(4, q.target)
+    w.string(5, q.reward_id)
+    w.string(6, q.text)
+    w.string(7, q.description)
+    w.string(8, q.color)
+    w.string(9, q.send_as)
+    w.string(10, q.category)
+    for t in q.tags { w.string(11, t) }
+    w.int32(12, q.duration)
+    w.string(13, q.redemption_id)
+    for c in q.choices { w.string(14, c) }
+    w.int32(15, q.cost)
+    w.string(16, q.prompt)
+    w.bool(17, q.additive)
+    w.string(18, q.extra_id)
+    w.finish()
+}
+
+pub fn PlatformActionRequest.decode(data: [u8]) -> PlatformActionRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PlatformActionRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.platform = r.string(data, f)?
+                2 => out.operation = r.string(data, f)?
+                3 => out.mode = r.string(data, f)?
+                4 => out.target = r.string(data, f)?
+                5 => out.reward_id = r.string(data, f)?
+                6 => out.text = r.string(data, f)?
+                7 => out.description = r.string(data, f)?
+                8 => out.color = r.string(data, f)?
+                9 => out.send_as = r.string(data, f)?
+                10 => out.category = r.string(data, f)?
+                11 => out.tags.push(r.string(data, f)?)
+                12 => out.duration = r.int32(data, f)?
+                13 => out.redemption_id = r.string(data, f)?
+                14 => out.choices.push(r.string(data, f)?)
+                15 => out.cost = r.int32(data, f)?
+                16 => out.prompt = r.string(data, f)?
+                17 => out.additive = r.bool(data, f)?
+                18 => out.extra_id = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct PlatformActionResponse {
+    pub clip_url: str = ""
+    pub resolved_user: str = ""
+    pub resolved_display: str = ""
+    pub resolved_id: str = ""
+    pub resolved_title: str = ""
+    pub stream_title: str = ""
+    pub category: str = ""
+    pub category_id: str = ""
+    pub tags: Vec<str> = []
+    pub profile_image_url: str = ""
+    pub description: str = ""
+    pub broadcaster_type: str = ""
+    pub created_at: str = ""
+    pub user_exists: bool = false
+    pub is_following: bool = false
+    pub followed_at_unix: i64 = 0
+    pub rewards: Vec<PlatformRewardInfo> = []
+    pub json_result: str = ""
+}
+
+pub fn PlatformActionResponse.encode(q: PlatformActionResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.clip_url)
+    w.string(2, q.resolved_user)
+    w.string(3, q.resolved_display)
+    w.string(4, q.resolved_id)
+    w.string(5, q.resolved_title)
+    w.string(6, q.stream_title)
+    w.string(7, q.category)
+    w.string(8, q.category_id)
+    for t in q.tags { w.string(9, t) }
+    w.string(10, q.profile_image_url)
+    w.string(11, q.description)
+    w.string(12, q.broadcaster_type)
+    w.string(13, q.created_at)
+    w.bool(14, q.user_exists)
+    w.bool(15, q.is_following)
+    w.int64(16, q.followed_at_unix)
+    for rw in q.rewards { let b = PlatformRewardInfo.encode(rw); w.message(17, b.view_of()) }
+    w.string(18, q.json_result)
+    w.finish()
+}
+
+pub fn PlatformActionResponse.decode(data: [u8]) -> PlatformActionResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PlatformActionResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.clip_url = r.string(data, f)?
+                2 => out.resolved_user = r.string(data, f)?
+                3 => out.resolved_display = r.string(data, f)?
+                4 => out.resolved_id = r.string(data, f)?
+                5 => out.resolved_title = r.string(data, f)?
+                6 => out.stream_title = r.string(data, f)?
+                7 => out.category = r.string(data, f)?
+                8 => out.category_id = r.string(data, f)?
+                9 => out.tags.push(r.string(data, f)?)
+                10 => out.profile_image_url = r.string(data, f)?
+                11 => out.description = r.string(data, f)?
+                12 => out.broadcaster_type = r.string(data, f)?
+                13 => out.created_at = r.string(data, f)?
+                14 => out.user_exists = r.bool(data, f)?
+                15 => out.is_following = r.bool(data, f)?
+                16 => out.followed_at_unix = r.int64(data, f)?
+                17 => out.rewards.push(PlatformRewardInfo.decode(r.bytes_view(data, f)?)?)
+                18 => out.json_result = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct BotActionInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub enabled: bool = false
+    pub group: str = ""
+    pub queue_id: str = ""
+}
+
+pub fn BotActionInfo.encode(q: BotActionInfo) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.id)
+    w.string(2, q.name)
+    w.bool(3, q.enabled)
+    w.string(4, q.group)
+    w.string(5, q.queue_id)
+    w.finish()
+}
+
+pub fn BotActionInfo.decode(data: [u8]) -> BotActionInfo fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = BotActionInfo {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.name = r.string(data, f)?
+                3 => out.enabled = r.bool(data, f)?
+                4 => out.group = r.string(data, f)?
+                5 => out.queue_id = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct BotCommandInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub enabled: bool = false
+    pub group: str = ""
+    pub match_mode: str = ""
+    pub triggers: Vec<str> = []
+    pub case_sensitive: bool = false
+}
+
+pub fn BotCommandInfo.encode(q: BotCommandInfo) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.id)
+    w.string(2, q.name)
+    w.bool(3, q.enabled)
+    w.string(4, q.group)
+    w.string(5, q.match_mode)
+    for tr in q.triggers { w.string(6, tr) }
+    w.bool(7, q.case_sensitive)
+    w.finish()
+}
+
+pub fn BotCommandInfo.decode(data: [u8]) -> BotCommandInfo fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = BotCommandInfo {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.name = r.string(data, f)?
+                3 => out.enabled = r.bool(data, f)?
+                4 => out.group = r.string(data, f)?
+                5 => out.match_mode = r.string(data, f)?
+                6 => out.triggers.push(r.string(data, f)?)
+                7 => out.case_sensitive = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct BotControlRequest {
+    pub operation: str = ""
+    pub target: str = ""
+    pub enabled: bool = false
+    pub clear: bool = false
+    pub value: i32 = 0
+    pub platform: str = ""
+    pub user_id: str = ""
+}
+
+pub fn BotControlRequest.encode(q: BotControlRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.operation)
+    w.string(2, q.target)
+    w.bool(3, q.enabled)
+    w.bool(4, q.clear)
+    w.int32(5, q.value)
+    w.string(6, q.platform)
+    w.string(7, q.user_id)
+    w.finish()
+}
+
+pub fn BotControlRequest.decode(data: [u8]) -> BotControlRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = BotControlRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.operation = r.string(data, f)?
+                2 => out.target = r.string(data, f)?
+                3 => out.enabled = r.bool(data, f)?
+                4 => out.clear = r.bool(data, f)?
+                5 => out.value = r.int32(data, f)?
+                6 => out.platform = r.string(data, f)?
+                7 => out.user_id = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct BotControlResponse {
+    pub result: bool = false
+    pub actions: Vec<BotActionInfo> = []
+    pub commands: Vec<BotCommandInfo> = []
+}
+
+pub fn BotControlResponse.encode(q: BotControlResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, q.result)
+    for a in q.actions { let b = BotActionInfo.encode(a); w.message(2, b.view_of()) }
+    for c in q.commands { let b = BotCommandInfo.encode(c); w.message(3, b.view_of()) }
+    w.finish()
+}
+
+pub fn BotControlResponse.decode(data: [u8]) -> BotControlResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = BotControlResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.result = r.bool(data, f)?
+                2 => out.actions.push(BotActionInfo.decode(r.bytes_view(data, f)?)?)
+                3 => out.commands.push(BotCommandInfo.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum WSEventKind {
+    Unspecified
+    Open
+    Message
+    Closed
+    Error
+}
+
+pub fn WSEventKind.to_i32(k: WSEventKind) -> i32 {
+    match k {
+        .Unspecified => 0
+        .Open => 1
+        .Message => 2
+        .Closed => 3
+        .Error => 4
+    }
+}
+
+pub fn WSEventKind.from_i32(v: i32) -> WSEventKind {
+    match v {
+        1 => .Open
+        2 => .Message
+        3 => .Closed
+        4 => .Error
+        _ => .Unspecified
+    }
+}
+
+@derive(Eq, Show)
+pub struct WSConnectRequest {
+    pub conn_id: str = ""
+    pub url: str = ""
+    pub headers: Map<str, str> = Map.new()
+    pub subprotocols: Vec<str> = []
+}
+
+pub fn WSConnectRequest.encode(q: WSConnectRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.conn_id)
+    w.string(2, q.url)
+    encode_string_map(mut w, 3, q.headers)
+    for sp in q.subprotocols { w.string(4, sp) }
+    w.finish()
+}
+
+pub fn WSConnectRequest.decode(data: [u8]) -> WSConnectRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = WSConnectRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.conn_id = r.string(data, f)?
+                2 => out.url = r.string(data, f)?
+                3 => decode_string_map_entry(r.bytes_view(data, f)?, mut out.headers)?
+                4 => out.subprotocols.push(r.string(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct WSSendRequest {
+    pub conn_id: str = ""
+    pub text: str = ""
+    pub binary: Vec<u8> = []
+    pub is_binary: bool = false
+}
+
+pub fn WSSendRequest.encode(q: WSSendRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.conn_id)
+    w.string(2, q.text)
+    w.bytes(3, q.binary.view_of())
+    w.bool(4, q.is_binary)
+    w.finish()
+}
+
+pub fn WSSendRequest.decode(data: [u8]) -> WSSendRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = WSSendRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.conn_id = r.string(data, f)?
+                2 => out.text = r.string(data, f)?
+                3 => out.binary = r.bytes(data, f)?
+                4 => out.is_binary = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct WSCloseRequest {
+    pub conn_id: str = ""
+    pub code: i32 = 0
+    pub reason: str = ""
+}
+
+pub fn WSCloseRequest.encode(q: WSCloseRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.conn_id)
+    w.int32(2, q.code)
+    w.string(3, q.reason)
+    w.finish()
+}
+
+pub fn WSCloseRequest.decode(data: [u8]) -> WSCloseRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = WSCloseRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.conn_id = r.string(data, f)?
+                2 => out.code = r.int32(data, f)?
+                3 => out.reason = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct WSEvent {
+    pub conn_id: str = ""
+    pub kind: WSEventKind = .Unspecified
+    pub text: str = ""
+    pub binary: Vec<u8> = []
+    pub is_binary: bool = false
+    pub close_code: i32 = 0
+    pub error: str = ""
+}
+
+pub fn WSEvent.encode(q: WSEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.conn_id)
+    w.enum_i32(2, q.kind.to_i32())
+    w.string(3, q.text)
+    w.bytes(4, q.binary.view_of())
+    w.bool(5, q.is_binary)
+    w.int32(6, q.close_code)
+    w.string(7, q.error)
+    w.finish()
+}
+
+pub fn WSEvent.decode(data: [u8]) -> WSEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = WSEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.conn_id = r.string(data, f)?
+                2 => out.kind = WSEventKind.from_i32(r.enum_i32(data, f)?)
+                3 => out.text = r.string(data, f)?
+                4 => out.binary = r.bytes(data, f)?
+                5 => out.is_binary = r.bool(data, f)?
+                6 => out.close_code = r.int32(data, f)?
+                7 => out.error = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// eventlog.proto
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct EventLogEntry {
+    pub id: str = ""
+    pub session_id: i64 = 0
+    pub created_at_unix_ms: i64 = 0
+    pub platform: str = ""
+    pub channel: str = ""
+    pub kind: str = ""
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub display_name: str = ""
+    pub raw_text: str = ""
+    pub spoken_text: str = ""
+    pub outcome: str = ""
+    pub spoken: bool = false
+    pub is_paid_or_event: bool = false
+    pub emote_spans: Vec<EmoteSpan> = []
+    pub avatar_url: str = ""
+    pub live_avatar_url: str = ""
+}
+
+pub fn EventLogEntry.encode(e: EventLogEntry) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.id)
+    w.int64(2, e.session_id)
+    w.int64(3, e.created_at_unix_ms)
+    w.string(4, e.platform)
+    w.string(5, e.channel)
+    w.string(6, e.kind)
+    w.string(7, e.user_id)
+    w.string(8, e.user_name)
+    w.string(9, e.display_name)
+    w.string(10, e.raw_text)
+    w.string(11, e.spoken_text)
+    w.string(12, e.outcome)
+    w.bool(13, e.spoken)
+    w.bool(14, e.is_paid_or_event)
+    for es in e.emote_spans { let b = EmoteSpan.encode(es); w.message(15, b.view_of()) }
+    w.string(16, e.avatar_url)
+    w.string(17, e.live_avatar_url)
+    w.finish()
+}
+
+pub fn EventLogEntry.decode(data: [u8]) -> EventLogEntry fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = EventLogEntry {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.session_id = r.int64(data, f)?
+                3 => out.created_at_unix_ms = r.int64(data, f)?
+                4 => out.platform = r.string(data, f)?
+                5 => out.channel = r.string(data, f)?
+                6 => out.kind = r.string(data, f)?
+                7 => out.user_id = r.string(data, f)?
+                8 => out.user_name = r.string(data, f)?
+                9 => out.display_name = r.string(data, f)?
+                10 => out.raw_text = r.string(data, f)?
+                11 => out.spoken_text = r.string(data, f)?
+                12 => out.outcome = r.string(data, f)?
+                13 => out.spoken = r.bool(data, f)?
+                14 => out.is_paid_or_event = r.bool(data, f)?
+                15 => out.emote_spans.push(EmoteSpan.decode(r.bytes_view(data, f)?)?)
+                16 => out.avatar_url = r.string(data, f)?
+                17 => out.live_avatar_url = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct StreamSessionInfo {
+    pub id: i64 = 0
+    pub started_at_unix_ms: i64 = 0
+    pub ended_at_unix_ms: i64 = 0
+    pub platforms: Vec<str> = []
+    pub channels: Vec<str> = []
+}
+
+pub fn StreamSessionInfo.encode(s: StreamSessionInfo) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.int64(1, s.id)
+    w.int64(2, s.started_at_unix_ms)
+    w.int64(3, s.ended_at_unix_ms)
+    for p in s.platforms { w.string(4, p) }
+    for c in s.channels { w.string(5, c) }
+    w.finish()
+}
+
+pub fn StreamSessionInfo.decode(data: [u8]) -> StreamSessionInfo fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = StreamSessionInfo {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.int64(data, f)?
+                2 => out.started_at_unix_ms = r.int64(data, f)?
+                3 => out.ended_at_unix_ms = r.int64(data, f)?
+                4 => out.platforms.push(r.string(data, f)?)
+                5 => out.channels.push(r.string(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct QueryEventLogsRequest {
+    pub session_id: i64 = 0
+    pub from_unix_ms: i64 = 0
+    pub to_unix_ms: i64 = 0
+    pub platform: str = ""
+    pub channel: str = ""
+    pub kind_filter: str = ""
+    pub user_query: str = ""
+    pub text_query: str = ""
+    pub hide_bots: bool = false
+    pub limit: u32 = 0
+    pub offset: u32 = 0
+    pub show_stt: bool = false
+}
+
+pub fn QueryEventLogsRequest.encode(q: QueryEventLogsRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.int64(1, q.session_id)
+    w.int64(2, q.from_unix_ms)
+    w.int64(3, q.to_unix_ms)
+    w.string(4, q.platform)
+    w.string(5, q.channel)
+    w.string(6, q.kind_filter)
+    w.string(7, q.user_query)
+    w.string(8, q.text_query)
+    w.bool(9, q.hide_bots)
+    w.uint32(10, q.limit)
+    w.uint32(11, q.offset)
+    w.bool(12, q.show_stt)
+    w.finish()
+}
+
+pub fn QueryEventLogsRequest.decode(data: [u8]) -> QueryEventLogsRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = QueryEventLogsRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.session_id = r.int64(data, f)?
+                2 => out.from_unix_ms = r.int64(data, f)?
+                3 => out.to_unix_ms = r.int64(data, f)?
+                4 => out.platform = r.string(data, f)?
+                5 => out.channel = r.string(data, f)?
+                6 => out.kind_filter = r.string(data, f)?
+                7 => out.user_query = r.string(data, f)?
+                8 => out.text_query = r.string(data, f)?
+                9 => out.hide_bots = r.bool(data, f)?
+                10 => out.limit = r.uint32(data, f)?
+                11 => out.offset = r.uint32(data, f)?
+                12 => out.show_stt = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct QueryEventLogsResponse {
+    pub entries: Vec<EventLogEntry> = []
+    pub total_count: i32 = 0
+    pub has_more: bool = false
+    pub next_offset: u32 = 0
+}
+
+pub fn QueryEventLogsResponse.encode(q: QueryEventLogsResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for e in q.entries { let b = EventLogEntry.encode(e); w.message(1, b.view_of()) }
+    w.int32(2, q.total_count)
+    w.bool(3, q.has_more)
+    w.uint32(4, q.next_offset)
+    w.finish()
+}
+
+pub fn QueryEventLogsResponse.decode(data: [u8]) -> QueryEventLogsResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = QueryEventLogsResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.entries.push(EventLogEntry.decode(r.bytes_view(data, f)?)?)
+                2 => out.total_count = r.int32(data, f)?
+                3 => out.has_more = r.bool(data, f)?
+                4 => out.next_offset = r.uint32(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct ListSessionsRequest {
+    pub limit: u32 = 0
+}
+
+pub fn ListSessionsRequest.encode(q: ListSessionsRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1, q.limit)
+    w.finish()
+}
+
+pub fn ListSessionsRequest.decode(data: [u8]) -> ListSessionsRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ListSessionsRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.limit = r.uint32(data, f)? }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ListSessionsResponse {
+    pub sessions: Vec<StreamSessionInfo> = []
+}
+
+pub fn ListSessionsResponse.encode(q: ListSessionsResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for s in q.sessions { let b = StreamSessionInfo.encode(s); w.message(1, b.view_of()) }
+    w.finish()
+}
+
+pub fn ListSessionsResponse.decode(data: [u8]) -> ListSessionsResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ListSessionsResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.sessions.push(StreamSessionInfo.decode(r.bytes_view(data, f)?)?) }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct GetChatFilterConfigRequest {}
+
+@derive(Eq, Show)
+pub struct GetChatFilterConfigResponse {
+    pub ignored_prefixes: Vec<str> = []
+    pub bot_command_triggers: Vec<str> = []
+    pub custom_bots: Vec<str> = []
+    pub broadcaster_accounts: Vec<str> = []
+    pub viewer_nicknames: Map<str, str> = Map.new()
+}
+
+pub fn GetChatFilterConfigResponse.encode(q: GetChatFilterConfigResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for p in q.ignored_prefixes { w.string(1, p) }
+    for t in q.bot_command_triggers { w.string(2, t) }
+    for b in q.custom_bots { w.string(3, b) }
+    for a in q.broadcaster_accounts { w.string(4, a) }
+    encode_string_map(mut w, 5, q.viewer_nicknames)
+    w.finish()
+}
+
+pub fn GetChatFilterConfigResponse.decode(data: [u8]) -> GetChatFilterConfigResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GetChatFilterConfigResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.ignored_prefixes.push(r.string(data, f)?)
+                2 => out.bot_command_triggers.push(r.string(data, f)?)
+                3 => out.custom_bots.push(r.string(data, f)?)
+                4 => out.broadcaster_accounts.push(r.string(data, f)?)
+                5 => decode_string_map_entry(r.bytes_view(data, f)?, mut out.viewer_nicknames)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// export.proto
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct SaveExportFileRequest {
+    pub filename: str = ""
+    pub data: Vec<u8> = []
+    pub target_setting_key: str = ""
+}
+
+pub fn SaveExportFileRequest.encode(q: SaveExportFileRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.filename)
+    w.bytes(2, q.data.view_of())
+    w.string(3, q.target_setting_key)
+    w.finish()
+}
+
+pub fn SaveExportFileRequest.decode(data: [u8]) -> SaveExportFileRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SaveExportFileRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.filename = r.string(data, f)?
+                2 => out.data = r.bytes(data, f)?
+                3 => out.target_setting_key = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SaveExportFileResponse {
+    pub saved_path: str = ""
+}
+
+pub fn SaveExportFileResponse.encode(q: SaveExportFileResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.saved_path)
+    w.finish()
+}
+
+pub fn SaveExportFileResponse.decode(data: [u8]) -> SaveExportFileResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SaveExportFileResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.saved_path = r.string(data, f)? }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct GetOverlayThemeRequest {}
+
+@derive(Eq, Show)
+pub struct GetOverlayThemeResponse {
+    pub css_vars: Map<str, str> = Map.new()
+}
+
+pub fn GetOverlayThemeResponse.encode(q: GetOverlayThemeResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    encode_string_map(mut w, 1, q.css_vars)
+    w.finish()
+}
+
+pub fn GetOverlayThemeResponse.decode(data: [u8]) -> GetOverlayThemeResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = GetOverlayThemeResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { decode_string_map_entry(r.bytes_view(data, f)?, mut out.css_vars)? }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// llm.proto
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum LLMPriority {
+    Unspecified
+    Low
+    Normal
+}
+
+pub fn LLMPriority.to_i32(p: LLMPriority) -> i32 {
+    match p {
+        .Unspecified => 0
+        .Low => 1
+        .Normal => 2
+    }
+}
+
+pub fn LLMPriority.from_i32(v: i32) -> LLMPriority {
+    match v {
+        1 => .Low
+        2 => .Normal
+        _ => .Unspecified
+    }
+}
+
+@derive(Eq, Show)
+pub struct LLMChatMessage {
+    pub role: str = ""
+    pub content: str = ""
+}
+
+pub fn LLMChatMessage.encode(m: LLMChatMessage) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.role)
+    w.string(2, m.content)
+    w.finish()
+}
+
+pub fn LLMChatMessage.decode(data: [u8]) -> LLMChatMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = LLMChatMessage {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.role = r.string(data, f)?
+                2 => out.content = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct LLMChatRequest {
+    pub model: str = ""
+    pub messages: Vec<LLMChatMessage> = []
+    pub temperature: f64 = 0.0
+    pub has_temperature: bool = false
+    pub num_ctx: i32 = 0
+    pub think: bool = false
+    pub format_json: bool = false
+    pub format_schema_json: str = ""
+    pub priority: LLMPriority = .Unspecified
+}
+
+pub fn LLMChatRequest.encode(q: LLMChatRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.model)
+    for m in q.messages { let b = LLMChatMessage.encode(m); w.message(2, b.view_of()) }
+    w.double(3, q.temperature)
+    w.bool(4, q.has_temperature)
+    w.int32(5, q.num_ctx)
+    w.bool(6, q.think)
+    w.bool(7, q.format_json)
+    w.string(8, q.format_schema_json)
+    w.enum_i32(9, q.priority.to_i32())
+    w.finish()
+}
+
+pub fn LLMChatRequest.decode(data: [u8]) -> LLMChatRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = LLMChatRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.model = r.string(data, f)?
+                2 => out.messages.push(LLMChatMessage.decode(r.bytes_view(data, f)?)?)
+                3 => out.temperature = r.double(data, f)?
+                4 => out.has_temperature = r.bool(data, f)?
+                5 => out.num_ctx = r.int32(data, f)?
+                6 => out.think = r.bool(data, f)?
+                7 => out.format_json = r.bool(data, f)?
+                8 => out.format_schema_json = r.string(data, f)?
+                9 => out.priority = LLMPriority.from_i32(r.enum_i32(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct LLMChatResponse {
+    pub content: str = ""
+    pub model: str = ""
+    pub provider: str = ""
+    pub prompt_tokens: i32 = 0
+    pub eval_tokens: i32 = 0
+    pub latency_ms: i64 = 0
+}
+
+pub fn LLMChatResponse.encode(q: LLMChatResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.content)
+    w.string(2, q.model)
+    w.string(3, q.provider)
+    w.int32(4, q.prompt_tokens)
+    w.int32(5, q.eval_tokens)
+    w.int64(6, q.latency_ms)
+    w.finish()
+}
+
+pub fn LLMChatResponse.decode(data: [u8]) -> LLMChatResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = LLMChatResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.content = r.string(data, f)?
+                2 => out.model = r.string(data, f)?
+                3 => out.provider = r.string(data, f)?
+                4 => out.prompt_tokens = r.int32(data, f)?
+                5 => out.eval_tokens = r.int32(data, f)?
+                6 => out.latency_ms = r.int64(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}

@@ -1,9 +1,25 @@
 namespace tc_pluginhost
 
-// Shared dual-backend Plugin Host RPC dispatcher & session wrappers:
-// - Native Subprocess (`TCRP` 12-byte preamble + constant-time bearer token + `--towncrier-plugin`)
-// - Sandboxed WASM (`tc_wasm.WasmInstance` with `_initialize`, `tc_abi_version`, `tc_dispatch`, `tc_host_call`)
-// Both backends invoke the exact same `dispatch_host_rpc(...)` surface!
+// Shared dual-backend Plugin Host RPC dispatcher, WASM v1.7 lifecycle/session runner,
+// and Native Subprocess (TCRP) handshake + multiplexed frame-loop helpers.
+// Keeps backwards-compatible legacy `HostRpcState` / `dispatch_host_rpc` / `WasmPluginSession`
+// methods so tc-desktop continues compiling untouched until Wave 3 wires the v1 helpers.
+
+pub const MAX_PLUGIN_LOG_LINES: u64 = 200
+pub const MAX_TIMERS_PER_PLUGIN: u64 = 16
+pub const MIN_TIMER_INTERVAL_MS: u32 = 250
+pub const DEFAULT_WASM_MEMORY_MB: u32 = 32
+pub const MAX_WASM_MEMORY_MB: u32 = 256
+
+pub fn clamp_wasm_memory_mb(req_mb: u32) -> u32 {
+    if (req_mb <= DEFAULT_WASM_MEMORY_MB) {
+        DEFAULT_WASM_MEMORY_MB
+    } else if (req_mb > MAX_WASM_MEMORY_MB) {
+        MAX_WASM_MEMORY_MB
+    } else {
+        req_mb
+    }
+}
 
 pub fn constant_time_eq(a: str, b: str) -> bool {
     let ab = std.bytes.of_str(a)
@@ -38,6 +54,896 @@ pub fn verify_native_preamble(raw: [u8], expected_token: str) -> Result<(u16, u1
     }
     .Ok((maj, min_m))
 }
+
+// =========================================================================
+// Native Subprocess TCRP Handshake & Multiplexed Frame Loop Helpers
+// =========================================================================
+
+/// Validates an incoming 12-byte TCRP binary preamble, checks bearer token in constant time
+/// and ABI compatibility against v1.7.0, and produces the exact 4-byte BE length-prefixed
+/// `HandshakeResponse` wire frame ready to send back over the loopback TCP connection.
+pub fn native_handle_preamble(raw_preamble: [u8], expected_token: str) -> (Vec<u8>, Result<(u16, u16), tc_proto.APIError>) {
+    let dec: Result<(u16, u16, str, u64), str> = try {
+        .Ok(tc_proto.tcrp_decode_preamble(raw_preamble)?)
+    } catch {
+        err => .Err("${err}")
+    }
+    let .Ok((maj, min_host, tok, _cons)) = dec else {
+        let ae = tc_proto.APIError { code: .InvalidArgument, message: "Malformed TCRP binary preamble" }
+        let hs = new_handshake_response(.Some(ae.clone()))
+        let frame = tc_proto.tcrp_encode_len_frame(tc_proto.HandshakeResponse.encode(hs).view_of()) catch { _ => [] }
+        return (frame, .Err(ae))
+    }
+    if (!constant_time_eq(tok, expected_token)) {
+        let ae = tc_proto.APIError { code: .PermissionDenied, message: "Invalid native plugin IPC bearer token" }
+        let hs = new_handshake_response(.Some(ae.clone()))
+        let frame = tc_proto.tcrp_encode_len_frame(tc_proto.HandshakeResponse.encode(hs).view_of()) catch { _ => [] }
+        return (frame, .Err(ae))
+    }
+    if (check_version(maj.to_u32(), min_host.to_u32()) is .Some(ver_err)) {
+        let hs = new_handshake_response(.Some(ver_err.clone()))
+        let frame = tc_proto.tcrp_encode_len_frame(tc_proto.HandshakeResponse.encode(hs).view_of()) catch { _ => [] }
+        return (frame, .Err(ver_err))
+    }
+    let hs = new_handshake_response(.None)
+    let frame = tc_proto.tcrp_encode_len_frame(tc_proto.HandshakeResponse.encode(hs).view_of()) catch { _ => [] }
+    (frame, .Ok((maj, min_host)))
+}
+
+/// Incremental 4-byte BE length-prefixed Protobuf frame reader/writer for TCRP TCP streams.
+pub struct TcrpFrameStream {
+    pub buf: Vec<u8> = []
+}
+
+pub fn TcrpFrameStream.new() -> TcrpFrameStream {
+    TcrpFrameStream {}
+}
+
+pub fn TcrpFrameStream.push(mut s: TcrpFrameStream, chunk: [u8]) {
+    for b in chunk { s.buf.push(b) }
+}
+
+pub fn TcrpFrameStream.pop_raw_frame(mut s: TcrpFrameStream) -> Result<Option<Vec<u8>>, tc_proto.TcrpError> {
+    if (s.buf.len() < 4u64) { return .Ok(.None) }
+    let res: Result<(Vec<u8>, u64), tc_proto.TcrpError> = try {
+        .Ok(tc_proto.tcrp_decode_len_frame(s.buf.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    match (res) {
+        .Ok((payload, consumed)) => {
+            let rem_len = s.buf.len() - consumed
+            let next: Vec<u8> = Vec.with_capacity(rem_len)
+            for i in consumed..s.buf.len() { next.push(s.buf[i]) }
+            s.buf = next
+            .Ok(.Some(payload))
+        }
+        .Err(.Truncated) => .Ok(.None)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn TcrpFrameStream.pop_plugin_envelope(mut s: TcrpFrameStream) -> Result<Option<tc_proto.PluginEnvelope>, str> {
+    let raw_opt = match (s.pop_raw_frame()) {
+        .Ok(o) => o
+        .Err(e) => return .Err("TCRP frame error: ${e}")
+    }
+    let .Some(raw) = raw_opt else { return .Ok(.None) }
+    let env = tc_proto.PluginEnvelope.decode(raw.view_of()) catch {
+        e => return .Err("PluginEnvelope decode error: ${e}")
+    }
+    .Ok(.Some(env))
+}
+
+pub fn tcrp_encode_host_envelope(env: tc_proto.HostEnvelope) -> Result<Vec<u8>, tc_proto.TcrpError> {
+    let wire = tc_proto.HostEnvelope.encode(env)
+    try {
+        .Ok(tc_proto.tcrp_encode_len_frame(wire.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+pub fn tcrp_encode_plugin_envelope(env: tc_proto.PluginEnvelope) -> Result<Vec<u8>, tc_proto.TcrpError> {
+    let wire = tc_proto.PluginEnvelope.encode(env)
+    try {
+        .Ok(tc_proto.tcrp_encode_len_frame(wire.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+/// Returns true for plugin reply payloads correlated to a pending host request_id
+/// (matching internal/pluginhost/native_provider.go:readLoop).
+pub fn is_plugin_response_payload(body: tc_proto.PluginPayload) -> bool {
+    match body {
+        .Ack(_) => true
+        .Manifest(_) => true
+        .UiSnapshot(_) => true
+        .UiPatch(_) => true
+        .RunActionResponse(_) => true
+        .BeforeTtsResponse(_) => true
+        .GetOverlayAssetResponse(_) => true
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub enum NativeInboundAction {
+    DeliverResponse(u64)
+    DispatchHostCall(u64)
+    RejectPreManifestHostCall(u64)
+    IgnoreUnknownResponse(u64)
+}
+
+/// Multiplexed request/response router for a Native Subprocess TCRP session.
+pub struct NativeTcrpRouter {
+    pub next_request_id: u64 = 1
+    pub pending_requests: Set<u64> = Set.new()
+    pub manifest_ready: bool = false
+}
+
+pub fn NativeTcrpRouter.new() -> NativeTcrpRouter {
+    NativeTcrpRouter {}
+}
+
+pub fn NativeTcrpRouter.allocate_request(mut r: NativeTcrpRouter) -> u64 {
+    let id = r.next_request_id
+    r.next_request_id += 1u64
+    let _ = r.pending_requests.insert(id)
+    id
+}
+
+pub fn NativeTcrpRouter.mark_manifest_ready(mut r: NativeTcrpRouter) {
+    r.manifest_ready = true
+}
+
+pub fn NativeTcrpRouter.classify_inbound(mut r: NativeTcrpRouter, env: tc_proto.PluginEnvelope) -> NativeInboundAction {
+    if (is_plugin_response_payload(env.body)) {
+        if (r.pending_requests.remove(env.request_id)) {
+            .DeliverResponse(env.request_id)
+        } else {
+            .IgnoreUnknownResponse(env.request_id)
+        }
+    } else if (!r.manifest_ready) {
+        .RejectPreManifestHostCall(env.request_id)
+    } else {
+        .DispatchHostCall(env.request_id)
+    }
+}
+
+// =========================================================================
+// Real proto/plugin/v1 Host RPC Context, Permission Gate, Timers & Settings
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct PluginTimerEntry {
+    pub plugin_uuid: str = ""
+    pub timer_id: str = ""
+    pub context: str = ""
+    pub interval_ms: u32 = 250
+    pub next_fire_ms: i64 = 0
+}
+
+pub struct PluginLogRing {
+    pub lines: Vec<str> = []
+}
+
+pub fn PluginLogRing.append(mut r: PluginLogRing, line: str) {
+    if (r.lines.len() >= MAX_PLUGIN_LOG_LINES) {
+        let next: Vec<str> = Vec.with_capacity(MAX_PLUGIN_LOG_LINES)
+        for i in 1..r.lines.len() { next.push(r.lines[i].clone()) }
+        r.lines = next
+    }
+    r.lines.push(line.clone())
+}
+
+pub struct PluginHostContext {
+    pub logs: Map<str, PluginLogRing> = Map.new()
+    pub settings: Map<str, tc_proto.SettingsMap> = Map.new()
+    pub secrets: Map<str, str> = Map.new() // key = "plugin:<uuid>:<field>"
+    pub timers: Map<str, Vec<PluginTimerEntry>> = Map.new()
+    pub kv_mem: Map<str, Vec<u8>> = Map.new() // fallback when no SQLite PluginKvStore passed
+    pub bot_vars: Map<str, tc_proto.ActionValue> = Map.new()
+    pub ui_snapshots: Map<str, tc_proto.UISnapshot> = Map.new()
+    pub ui_patches: Map<str, Vec<tc_proto.UIPatchBatch>> = Map.new()
+    pub action_visuals: Map<str, tc_proto.ActionVisualState> = Map.new()
+    pub spoken_requests: Vec<(str, tc_proto.SpeakRequest)> = []
+    pub chat_requests: Vec<(str, tc_proto.SendChatRequest)> = []
+    pub mod_requests: Vec<(str, tc_proto.ModerateRequest)> = []
+    pub emitted_triggers: Vec<(str, tc_proto.EmitTriggerRequest)> = []
+    pub bot_action_runs: Vec<(str, tc_proto.RunBotActionRequest)> = []
+    pub obs_requests: Vec<(str, tc_proto.OBSRequest)> = []
+    pub sound_requests: Vec<(str, tc_proto.PlaySoundRequest)> = []
+    pub overlay_broadcasts: Vec<(str, str, str)> = [] // (plugin_uuid, event_name, json_payload)
+    pub ws_connects: Vec<(str, tc_proto.WSConnectRequest)> = []
+    pub ws_sends: Vec<(str, tc_proto.WSSendRequest)> = []
+    pub ws_closes: Vec<(str, tc_proto.WSCloseRequest)> = []
+    pub overlay_theme: Map<str, str> = Map.new()
+    pub allow_private_http: bool = false
+    pub exports_base_dir: str = ""
+}
+
+pub fn PluginHostContext.new() -> PluginHostContext {
+    PluginHostContext {}
+}
+
+pub fn PluginHostContext.append_log(mut ctx: PluginHostContext, plugin_uuid: str, line: str) {
+    let ring = if (ctx.logs.remove(plugin_uuid) is .Some(existing)) { existing } else { PluginLogRing {} }
+    ring.append(line)
+    ctx.logs.insert(plugin_uuid.clone(), ring)
+}
+
+pub fn PluginHostContext.get_logs(ctx: PluginHostContext, plugin_uuid: str) -> Vec<str> {
+    if (ctx.logs.lookup(plugin_uuid) is .Some(ring)) { ring.lines } else { [] }
+}
+
+fn plugin_secret_key(uuid: str, field_key: str) -> str {
+    "plugin:${uuid.trim()}:${field_key.trim()}"
+}
+
+pub fn PluginHostContext.get_global_settings(ctx: PluginHostContext, uuid: str, schema: [tc_proto.SettingField]) -> tc_proto.SettingsMap {
+    let out = if (ctx.settings.lookup(uuid) is .Some(sm)) { sm } else { tc_proto.SettingsMap {} }
+    for f in schema {
+        if (f.field_type == .Password && !f.key.is_empty()) {
+            if (ctx.secrets.lookup(plugin_secret_key(uuid, f.key)) is .Some(sec)) {
+                if (!sec.is_empty()) {
+                    out.values.insert(f.key.clone(), tc_proto.SettingValue { kind: .StringVal(sec) })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn PluginHostContext.save_global_settings(mut ctx: PluginHostContext, uuid: str, incoming: tc_proto.SettingsMap, schema: [tc_proto.SettingField]) {
+    let pass_keys: Set<str> = Set.new()
+    let file_keys: Set<str> = Set.new()
+    for f in schema {
+        if (f.key.is_empty()) { continue }
+        if (f.field_type == .Password) { let _ = pass_keys.insert(f.key.clone()) }
+        if (f.field_type == .File) { let _ = file_keys.insert(f.key.clone()) }
+    }
+    let existing = if (ctx.settings.lookup(uuid) is .Some(sm)) { sm } else { tc_proto.SettingsMap {} }
+    let persisted = tc_proto.SettingsMap {}
+    for k in incoming.values.keys_view() {
+        let .Some(sv) = incoming.values.lookup(k) else { continue }
+        if (pass_keys.contains(k)) {
+            let sec_val = match (sv.kind) {
+                .StringVal(s) => s.trim()
+                _ => ""
+            }
+            let sk = plugin_secret_key(uuid, k)
+            if (sec_val.is_empty()) {
+                let _ = ctx.secrets.remove(sk)
+            } else {
+                ctx.secrets.insert(sk, sec_val)
+            }
+            continue
+        }
+        if (file_keys.contains(k)) { continue } // File paths only editable from user UI
+        persisted.values.insert(k.clone(), sv)
+    }
+    for fk in file_keys.items_view() {
+        if (existing.values.lookup(fk) is .Some(prev)) {
+            persisted.values.insert(fk.clone(), prev)
+        }
+    }
+    ctx.settings.insert(uuid.clone(), persisted)
+}
+
+pub fn PluginHostContext.set_timer(mut ctx: PluginHostContext, uuid: str, req: tc_proto.SetTimerRequest, now_ms: i64) -> Option<tc_proto.APIError> {
+    let cid = req.timer_id.trim()
+    if (cid.is_empty()) {
+        return .Some(tc_proto.APIError { code: .InvalidArgument, message: "timer_id cannot be empty" })
+    }
+    let list = if (ctx.timers.remove(uuid) is .Some(existing)) { existing } else { [] }
+    let filtered: Vec<PluginTimerEntry> = []
+    for t in list {
+        if (t.timer_id != cid) { filtered.push(t.clone()) }
+    }
+    if (req.interval_ms == 0u32) {
+        ctx.timers.insert(uuid.clone(), filtered)
+        return .None
+    }
+    if (filtered.len() >= MAX_TIMERS_PER_PLUGIN) {
+        ctx.timers.insert(uuid.clone(), filtered)
+        return .Some(tc_proto.APIError { code: .RateLimited, message: "plugin timer limit (${MAX_TIMERS_PER_PLUGIN}) exceeded" })
+    }
+    let eff_ms = if (req.interval_ms < MIN_TIMER_INTERVAL_MS) { MIN_TIMER_INTERVAL_MS } else { req.interval_ms }
+    filtered.push(PluginTimerEntry {
+        plugin_uuid: uuid.clone()
+        timer_id: cid
+        context: req.context.clone()
+        interval_ms: eff_ms
+        next_fire_ms: now_ms + eff_ms.to_i64()
+    })
+    ctx.timers.insert(uuid.clone(), filtered)
+    .None
+}
+
+pub fn PluginHostContext.due_timers(mut ctx: PluginHostContext, now_ms: i64) -> Vec<PluginTimerEntry> {
+    let due: Vec<PluginTimerEntry> = []
+    let uuids: Vec<str> = []
+    for k in ctx.timers.keys_view() { uuids.push(k.clone()) }
+    for uuid in uuids {
+        let .Some(list) = ctx.timers.remove(uuid) else { continue }
+        let updated: Vec<PluginTimerEntry> = []
+        for t in list {
+            if (now_ms >= t.next_fire_ms) {
+                due.push(t.clone())
+                updated.push(PluginTimerEntry {
+                    plugin_uuid: t.plugin_uuid.clone()
+                    timer_id: t.timer_id.clone()
+                    context: t.context.clone()
+                    interval_ms: t.interval_ms
+                    next_fire_ms: now_ms + t.interval_ms.to_i64()
+                })
+            } else {
+                updated.push(t.clone())
+            }
+        }
+        ctx.timers.insert(uuid.clone(), updated)
+    }
+    due
+}
+
+fn mem_kv_key(uuid: str, key: str) -> str { "${uuid}\0${key}" }
+
+fn var_storage_key(scope: tc_proto.VarScope, platform: str, user_id: str, key: str) -> str {
+    let sc = match (scope) {
+        .GlobalPersistent => "gp"
+        .GlobalEphemeral => "ge"
+        .UserPersistent => "up:${platform}:${user_id}"
+        .Unspecified => "gp"
+    }
+    "${sc}:${key}"
+}
+
+fn dispatch_common_host_call(
+    mut ctx: PluginHostContext,
+    manifest: tc_proto.Manifest,
+    runtime: tc_proto.RuntimeKind,
+    now_ms: i64,
+    env: tc_proto.PluginEnvelope,
+    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+) -> Option<tc_proto.HostCallResponse> {
+    let uuid = manifest.uuid.clone()
+    let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
+
+    match (env.body) {
+        .Log(lr) => {
+            let lvl = match (lr.level) {
+                .Debug => "DEBUG"
+                .Info => "INFO"
+                .Warn => "WARN"
+                .Error => "ERROR"
+                .Unspecified => "INFO"
+            }
+            ctx.append_log(uuid, "[${lvl}] ${lr.message}")
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .GetGlobalSettings => {
+            let sm = ctx.get_global_settings(uuid, manifest.global_settings_schema.view_of())
+            .Some(tc_proto.HostCallResponse {
+                ok: true
+                result: .GlobalSettings(tc_proto.GetGlobalSettingsResponse { settings: .Some(sm) })
+            })
+        }
+        .SaveGlobalSettings(sreq) => {
+            let sm = if (sreq.settings is .Some(s)) { s } else { tc_proto.SettingsMap {} }
+            ctx.save_global_settings(uuid, sm, manifest.global_settings_schema.view_of())
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .SetTimer(treq) => {
+            if (ctx.set_timer(uuid, treq, now_ms) is .Some(err)) {
+                .Some(tc_proto.HostCallResponse { ok: false, error: .Some(err.clone()), error_msg: err.message })
+            } else {
+                .Some(tc_proto.HostCallResponse.ok_empty())
+            }
+        }
+        .HttpRequest(hreq) => {
+            let enforce = runtime == .Wasm || perms.allowed_hosts.len() > 0u64
+            if (validate_plugin_http_url(hreq.url, perms.allowed_hosts.view_of(), enforce, ctx.allow_private_http) is .Some(err)) {
+                return .Some(tc_proto.HostCallResponse { ok: false, error: .Some(err.clone()), error_msg: err.message })
+            }
+            let (resp, api_err) = http_exec(hreq)
+            if (api_err is .Some(ae)) {
+                .Some(tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message })
+            } else {
+                .Some(tc_proto.HostCallResponse { ok: true, result: .HttpResponse(resp) })
+            }
+        }
+        .Speak(sreq) => {
+            if (!perms.speak_tts) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare speak_tts permission"))
+            }
+            ctx.spoken_requests.push((uuid, sreq.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .OverlayBroadcast(oreq) => {
+            if (!perms.overlay_broadcast) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare overlay_broadcast permission"))
+            }
+            ctx.overlay_broadcasts.push((uuid, oreq.event_name.clone(), oreq.json_payload.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .PushUiSnapshot(snap) => {
+            if (!perms.ui_views) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare ui_views permission"))
+            }
+            let key = "${uuid}:${snap.view_id}"
+            ctx.ui_snapshots.insert(key, snap.clone())
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .PushUiPatch(patch) => {
+            if (!perms.ui_views) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare ui_views permission"))
+            }
+            let key = "${uuid}:${patch.view_id}"
+            let list = if (ctx.ui_patches.remove(key) is .Some(l)) { l } else { [] }
+            list.push(patch.clone())
+            ctx.ui_patches.insert(key, list)
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .SendChat(creq) => {
+            if (!perms.send_chat) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare send_chat permission"))
+            }
+            ctx.chat_requests.push((uuid, creq.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .Moderate(mreq) => {
+            if (!perms.moderate) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare moderate permission"))
+            }
+            ctx.mod_requests.push((uuid, mreq.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .GetVar(greq) => {
+            if (!perms.kv_storage) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare kv_storage permission"))
+            }
+            let k = var_storage_key(greq.scope, greq.platform, greq.user_id, greq.key)
+            if (ctx.bot_vars.lookup(k) is .Some(val)) {
+                .Some(tc_proto.HostCallResponse {
+                    ok: true
+                    result: .GetVar(tc_proto.GetVarResponse { found: true, value: .Some(val) })
+                })
+            } else {
+                .Some(tc_proto.HostCallResponse {
+                    ok: true
+                    result: .GetVar(tc_proto.GetVarResponse { found: false })
+                })
+            }
+        }
+        .SetVar(sreq) => {
+            if (!perms.kv_storage) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare kv_storage permission"))
+            }
+            let k = var_storage_key(sreq.scope, sreq.platform, sreq.user_id, sreq.key)
+            if (sreq.delete) {
+                let _ = ctx.bot_vars.remove(k)
+            } else if (sreq.value is .Some(v)) {
+                ctx.bot_vars.insert(k, v.clone())
+            }
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .EmitTrigger(et) => {
+            if (!perms.run_actions && !perms.read_events) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare run_actions or read_events permission"))
+            }
+            ctx.emitted_triggers.push((uuid, et.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .RunBotAction(ra) => {
+            if (!perms.run_actions) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare run_actions permission"))
+            }
+            ctx.bot_action_runs.push((uuid, ra.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .UpdateActionVisual(vis) => {
+            if (vis.action_id.trim().is_empty()) {
+                return .Some(tc_proto.HostCallResponse.err(.InvalidArgument, "missing action_id in update_action_visual"))
+            }
+            ctx.action_visuals.insert("${uuid}:${vis.action_id.trim()}", vis.clone())
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .ObsRequest(obs) => {
+            if (!perms.run_actions) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare run_actions permission"))
+            }
+            ctx.obs_requests.push((uuid, obs.clone()))
+            .Some(tc_proto.HostCallResponse { ok: true, result: .ObsResponse(tc_proto.OBSResponse {}) })
+        }
+        .PlaySound(ps) => {
+            if (!perms.speak_tts) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare speak_tts permission"))
+            }
+            ctx.sound_requests.push((uuid, ps.clone()))
+            .Some(tc_proto.HostCallResponse { ok: true, result: .PlaySound(tc_proto.PlaySoundResponse {}) })
+        }
+        .WsConnect(ws) => {
+            if (!manifest_has_granted_capability(manifest, "ws.v1")) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not have ws.v1 capability granted"))
+            }
+            let enforce = runtime == .Wasm || perms.allowed_hosts.len() > 0u64
+            if (enforce && !is_ws_allowed(ws.url, perms.allowed_hosts.view_of())) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "WebSocket URL blocked by plugin allowed_hosts sandbox"))
+            }
+            ctx.ws_connects.push((uuid, ws.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .WsSend(ws) => {
+            if (!manifest_has_granted_capability(manifest, "ws.v1")) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not have ws.v1 capability granted"))
+            }
+            ctx.ws_sends.push((uuid, ws.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .WsClose(ws) => {
+            if (!manifest_has_granted_capability(manifest, "ws.v1")) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not have ws.v1 capability granted"))
+            }
+            ctx.ws_closes.push((uuid, ws.clone()))
+            .Some(tc_proto.HostCallResponse.ok_empty())
+        }
+        .GetOverlayTheme => {
+            if (!manifest_has_granted_capability(manifest, "core.v1") &&
+                !manifest_has_granted_capability(manifest, "overlay.theme.v1") &&
+                !manifest_has_granted_capability(manifest, "overlay.routes.v1") &&
+                !manifest_has_granted_capability(manifest, "overlay.widgets.v1") &&
+                !manifest_has_granted_capability(manifest, "overlay.widgets.v2")) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare a capability permitting overlay theme access"))
+            }
+            .Some(tc_proto.HostCallResponse {
+                ok: true
+                result: .OverlayTheme(tc_proto.GetOverlayThemeResponse { css_vars: ctx.overlay_theme.clone() })
+            })
+        }
+        .LlmChat(lreq) => {
+            if (!perms.use_llm) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare use_llm permission"))
+            }
+            if (lreq.messages.len() == 0u64) {
+                return .Some(tc_proto.HostCallResponse.err(.InvalidArgument, "llm_chat requires at least one message"))
+            }
+            .Some(tc_proto.HostCallResponse.err(.HostNotReady, "llm_chat callback unavailable"))
+        }
+        .KvGet(_) => .None
+        .KvSet(_) => .None
+        .KvDelete(_) => .None
+        .KvList(_) => .None
+        _ => .Some(tc_proto.HostCallResponse.err(.UnsupportedCapability, "unsupported host call '${env.body.kind_name()}'"))
+    }
+}
+
+/// Dispatches a real proto/plugin/v1 host call with full permission enforcement and in-memory KV.
+pub fn dispatch_host_call_v1(
+    mut ctx: PluginHostContext,
+    manifest: tc_proto.Manifest,
+    runtime: tc_proto.RuntimeKind,
+    now_ms: i64,
+    env: tc_proto.PluginEnvelope,
+    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+) -> tc_proto.HostCallResponse {
+    if (dispatch_common_host_call(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec) is .Some(resp)) {
+        return resp
+    }
+    let uuid = manifest.uuid.clone()
+    let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
+    if (!perms.kv_storage) {
+        return tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare kv_storage permission")
+    }
+    match (env.body) {
+        .KvGet(req) => {
+            if (validate_kv_key(uuid, req.key) is .Some(ae)) {
+                return tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
+            }
+            let mk = mem_kv_key(uuid, req.key)
+            if (ctx.kv_mem.lookup(mk) is .Some(val)) {
+                tc_proto.HostCallResponse { ok: true, result: .KvGet(tc_proto.KVGetResponse { found: true, value: val }) }
+            } else {
+                tc_proto.HostCallResponse { ok: true, result: .KvGet(tc_proto.KVGetResponse { found: false }) }
+            }
+        }
+        .KvSet(req) => {
+            if (validate_kv_key(uuid, req.key) is .Some(ae)) {
+                return tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
+            }
+            if (req.value.len() > MAX_KV_VALUE_BYTES) {
+                return tc_proto.HostCallResponse.err(.InvalidArgument, "KV value exceeds 1 MiB limit")
+            }
+            ctx.kv_mem.insert(mem_kv_key(uuid, req.key), req.value.clone())
+            tc_proto.HostCallResponse.ok_empty()
+        }
+        .KvDelete(req) => {
+            if (validate_kv_key(uuid, req.key) is .Some(ae)) {
+                return tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
+            }
+            let _ = ctx.kv_mem.remove(mem_kv_key(uuid, req.key))
+            tc_proto.HostCallResponse.ok_empty()
+        }
+        .KvList(req) => {
+            let pfx = "${uuid}\0${req.prefix}"
+            let strip_n = "${uuid}\0".len()
+            let lim = if (req.limit == 0u32) { DEFAULT_KV_LIST_LIMIT } else if (req.limit > MAX_KV_LIST_LIMIT) { MAX_KV_LIST_LIMIT } else { req.limit }
+            let keys: Vec<str> = []
+            for k in ctx.kv_mem.keys_view() {
+                if (k.starts_with(pfx)) {
+                    keys.push(k[strip_n..k.len()].clone())
+                }
+            }
+            keys.sort_by { a, b => cmp_ascii(a, b) }
+            let capped: Vec<str> = []
+            for k in keys {
+                if (capped.len() >= lim.to_u64()) { break }
+                capped.push(k.clone())
+            }
+            tc_proto.HostCallResponse { ok: true, result: .KvList(tc_proto.KVListResponse { keys: capped }) }
+        }
+        _ => tc_proto.HostCallResponse.err(.Internal, "unexpected KV dispatch state")
+    }
+}
+
+/// Dispatches a real proto/plugin/v1 host call backed by persistent SQLite `PluginKvStore`.
+pub fn dispatch_host_call_v1_with_kv(
+    mut ctx: PluginHostContext,
+    mut kv: PluginKvStore,
+    manifest: tc_proto.Manifest,
+    runtime: tc_proto.RuntimeKind,
+    now_ms: i64,
+    env: tc_proto.PluginEnvelope,
+    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    if (dispatch_common_host_call(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec) is .Some(resp)) {
+        return resp
+    }
+    let uuid = manifest.uuid.clone()
+    let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
+    if (!perms.kv_storage) {
+        return tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare kv_storage permission")
+    }
+    match (env.body) {
+        .KvGet(req) => match (kv.get(uuid, req.key)) {
+            .Ok(.Some(val)) => tc_proto.HostCallResponse { ok: true, result: .KvGet(tc_proto.KVGetResponse { found: true, value: val }) }
+            .Ok(.None) => tc_proto.HostCallResponse { ok: true, result: .KvGet(tc_proto.KVGetResponse { found: false }) }
+            .Err(ae) => tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
+        }
+        .KvSet(req) => {
+            if (kv.set(uuid, req.key, req.value.view_of(), now_ms) is .Some(ae)) {
+                tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
+            } else {
+                tc_proto.HostCallResponse.ok_empty()
+            }
+        }
+        .KvDelete(req) => {
+            if (kv.delete(uuid, req.key) is .Some(ae)) {
+                tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
+            } else {
+                tc_proto.HostCallResponse.ok_empty()
+            }
+        }
+        .KvList(req) => match (kv.list(uuid, req.prefix, req.limit)) {
+            .Ok(keys) => tc_proto.HostCallResponse { ok: true, result: .KvList(tc_proto.KVListResponse { keys: keys }) }
+            .Err(ae) => tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
+        }
+        _ => tc_proto.HostCallResponse.err(.Internal, "unexpected SQLite KV dispatch state")
+    }
+}
+
+// =========================================================================
+// WASM Plugin Session (Real v1 Protobuf Lifecycle + Backwards-Compat Shims)
+// =========================================================================
+
+pub struct WasmPluginSession {
+    pub plugin_id: str
+    pub instance: tc_wasm.WasmInstance
+}
+
+/// Full TownCrier WASM plugin bootstrap matching internal/pluginhost/wasm_provider.go:
+/// loads with 32 MiB initial cap -> verifies tc_abi_version -> dispatches GetManifest ->
+/// validates version, min_towncrier_version, capabilities, manifest -> re-instantiates if
+/// `max_memory_mb > 32` -> dispatches InitRequest with resolved granted_capabilities!
+pub fn WasmPluginSession.start_v1(
+    wasm_bytes: [u8],
+    host_app_version: str,
+    mut ctx: PluginHostContext,
+    now_ms: i64,
+) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys } {
+    let inst = match (tc_wasm.WasmInstance.load(wasm_bytes, DEFAULT_WASM_MEMORY_MB, 200_000_000u64)) {
+        .Ok(i) => i
+        .Err(e) => return .Err(tc_proto.APIError { code: .Internal, message: "load wasm failed: ${e}" })
+    }
+    if (!inst.has_required_exports()) {
+        inst.close()
+        return .Err(tc_proto.APIError {
+            code: .UnsupportedApiVersion
+            message: "Missing required TownCrier WASM exports (tc_abi_version, tc_alloc, tc_dispatch)"
+        })
+    }
+    let (maj, min_host) = inst.abi_version()
+    if (check_version(maj, min_host) is .Some(ver_err)) {
+        inst.close()
+        return .Err(ver_err)
+    }
+
+    let gm_wire = tc_proto.HostEnvelope.encode(tc_proto.HostEnvelope { request_id: 1u64, body: .GetManifest })
+    let gm_raw = match (inst.dispatch(gm_wire.view_of()) { _ =>
+        tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.PermissionDenied, "host calls disallowed during GetManifest"))
+    }) {
+        .Ok(b) => b
+        .Err(e) => { inst.close(); return .Err(tc_proto.APIError { code: .Internal, message: "GetManifest dispatch failed: ${e}" }) }
+    }
+    let gm_penv = tc_proto.PluginEnvelope.decode(gm_raw.view_of()) catch {
+        e => { inst.close(); return .Err(tc_proto.APIError { code: .Internal, message: "GetManifest decode failed: ${e}" }) }
+    }
+    let .Manifest(mresp) = gm_penv.body else {
+        inst.close()
+        return .Err(tc_proto.APIError { code: .InvalidArgument, message: "plugin returned unexpected response to GetManifest" })
+    }
+    if (mresp.error is .Some(ae)) { inst.close(); return .Err(ae.clone()) }
+    let .Some(man_view) = mresp.manifest else {
+        inst.close()
+        return .Err(tc_proto.APIError { code: .InvalidArgument, message: "plugin returned nil manifest" })
+    }
+    let manifest = man_view.clone()
+    if (manifest.api_version is .Some(av)) {
+        if (av.major > 0u32) {
+            if (check_version(av.major, av.min_host_minor) is .Some(ae)) { inst.close(); return .Err(ae) }
+        }
+    }
+    if (check_min_towncrier_version(manifest.min_towncrier_version, host_app_version) is .Some(ae)) {
+        inst.close()
+        return .Err(ae)
+    }
+    if (check_capabilities(manifest.required_capabilities.view_of()) is .Some(ae)) {
+        inst.close()
+        return .Err(ae)
+    }
+    if (validate_manifest(manifest) is .Some(ae)) {
+        inst.close()
+        return .Err(ae)
+    }
+
+    // Re-instantiate with higher memory cap if requested by manifest (32..256 MiB)
+    let want_mb = clamp_wasm_memory_mb(manifest.max_memory_mb)
+    let active_inst = if (want_mb > DEFAULT_WASM_MEMORY_MB) {
+        inst.close()
+        match (tc_wasm.WasmInstance.load(wasm_bytes, want_mb, 200_000_000u64)) {
+            .Ok(i2) => i2
+            .Err(e) => return .Err(tc_proto.APIError { code: .Internal, message: "re-instantiate wasm with ${want_mb}MB failed: ${e}" })
+        }
+    } else {
+        inst
+    }
+
+    let sess = WasmPluginSession { plugin_id: manifest.uuid.clone(), instance: active_inst }
+    let granted = resolve_granted_capabilities(manifest.required_capabilities.view_of(), manifest.optional_capabilities.view_of())
+    let init_settings = ctx.get_global_settings(manifest.uuid, manifest.global_settings_schema.view_of())
+    let init_env = tc_proto.HostEnvelope {
+        request_id: 2u64
+        body: .Init(tc_proto.InitRequest {
+            host_api_version: .Some(tc_proto.ProtocolVersion { major: HOST_API_MAJOR, minor: HOST_API_MINOR, patch: HOST_API_PATCH })
+            host_app_version: host_app_version.clone()
+            supported_capabilities: supported_capabilities()
+            global_settings: .Some(init_settings)
+            granted_capabilities: granted
+        })
+    }
+    match (sess.dispatch_v1(init_env, manifest.clone(), mut ctx, now_ms) { hreq =>
+        (tc_proto.HTTPResponse { status: 0, error: "HTTP disabled during Init", async_id: hreq.async_id.clone() }, .None)
+    }) {
+        .Ok(penv) => {
+            if (penv.body is .Ack(ack)) {
+                if (!ack.ok) {
+                    sess.close()
+                    let ae = if (ack.error is .Some(e)) { e.clone() } else { tc_proto.APIError { code: .Internal, message: "plugin Init returned ok=false" } }
+                    return .Err(ae)
+                }
+            }
+        }
+        .Err(e) => {
+            sess.close()
+            return .Err(tc_proto.APIError { code: .Internal, message: "plugin Init failed: ${e}" })
+        }
+    }
+    .Ok((sess, manifest))
+}
+
+pub fn WasmPluginSession.dispatch_v1(
+    sess: WasmPluginSession,
+    env: tc_proto.HostEnvelope,
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    now_ms: i64,
+    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys } {
+    let wire = tc_proto.HostEnvelope.encode(env)
+    let raw_resp = sess.instance.dispatch(wire.view_of()) { hreq =>
+        let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
+            _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.InvalidArgument, "unmarshal PluginEnvelope failed"))
+        }
+        let hresp = dispatch_host_call_v1(mut ctx, manifest.clone(), .Wasm, now_ms, pen, http_exec)
+        tc_proto.HostCallResponse.encode(hresp)
+    }?
+    let wlogs = sess.instance.drain_logs()
+    if (!wlogs.is_empty()) { ctx.append_log(manifest.uuid, wlogs) }
+    let decoded = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
+        err => return .Err("decode PluginEnvelope failed: ${err}")
+    }
+    .Ok(decoded)
+}
+
+pub fn WasmPluginSession.dispatch_v1_live(
+    sess: WasmPluginSession,
+    env: tc_proto.HostEnvelope,
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    mut kv: PluginKvStore,
+    now_ms: i64,
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
+    let allow_priv = ctx.allow_private_http
+    let wire = tc_proto.HostEnvelope.encode(env)
+    let raw_resp = sess.instance.dispatch(wire.view_of()) { hreq =>
+        let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
+            _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.InvalidArgument, "unmarshal PluginEnvelope failed"))
+        }
+        let hresp = dispatch_host_call_v1_with_kv(mut ctx, mut kv, manifest.clone(), .Wasm, now_ms, pen) { http_req =>
+            execute_plugin_https(http_req, perms.allowed_hosts.view_of(), true, allow_priv)
+        }
+        tc_proto.HostCallResponse.encode(hresp)
+    }?
+    let wlogs = sess.instance.drain_logs()
+    if (!wlogs.is_empty()) { ctx.append_log(manifest.uuid, wlogs) }
+    let decoded = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
+        err => return .Err("decode PluginEnvelope failed: ${err}")
+    }
+    .Ok(decoded)
+}
+
+/// Typed GetOverlayAsset RPC helper (for Wave 3 tc-ws overlay route serving).
+pub fn WasmPluginSession.dispatch_get_overlay_asset(
+    sess: WasmPluginSession,
+    asset_path: str,
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    now_ms: i64,
+) -> Result<tc_proto.GetOverlayAssetResponse, str> needs { tc_wasm.WasmSys } {
+    let env = tc_proto.HostEnvelope {
+        request_id: 10u64
+        body: .GetOverlayAsset(tc_proto.GetOverlayAssetRequest { path: asset_path.clone() })
+    }
+    let penv = sess.dispatch_v1(env, manifest, mut ctx, now_ms) { hreq =>
+        (tc_proto.HTTPResponse { status: 0, error: "HTTP disabled in GetOverlayAsset", async_id: hreq.async_id.clone() }, .None)
+    }?
+    match (penv.body) {
+        .GetOverlayAssetResponse(r) => .Ok(r.clone())
+        _ => .Err("unexpected response to GetOverlayAsset: ${penv.body.kind_name()}")
+    }
+}
+
+pub fn WasmPluginSession.dispatch_shutdown(
+    sess: WasmPluginSession,
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    now_ms: i64,
+) -> Result<tc_proto.AckResponse, str> needs { tc_wasm.WasmSys } {
+    let env = tc_proto.HostEnvelope { request_id: 99u64, body: .Shutdown }
+    let penv = sess.dispatch_v1(env, manifest, mut ctx, now_ms) { hreq =>
+        (tc_proto.HTTPResponse { status: 0, error: "closing", async_id: hreq.async_id.clone() }, .None)
+    }?
+    match (penv.body) {
+        .Ack(a) => .Ok(a.clone())
+        _ => .Ok(tc_proto.AckResponse { ok: true })
+    }
+}
+
+// =========================================================================
+// Backwards-Compatible Legacy RPC Surface (keeps tc-desktop green until Wave 3)
+// =========================================================================
 
 @derive(Eq, Show)
 pub struct HostRpcRequest {
@@ -207,10 +1113,10 @@ pub fn dispatch_host_rpc(mut st: HostRpcState, req: HostRpcRequest) -> HostRpcRe
         let body = jstr(cur, "body")
         let nodes: Vec<tc_proto.UINode> = []
         if (!title.is_empty()) {
-            nodes.push(tc_proto.UINode { key: "title", kind: "text", label: title })
+            nodes.push(tc_proto.UINode { id: "title", key: "title", kind: "text", label: title.clone(), widget: .Text(tc_proto.TextNode { text: title }) })
         }
         if (!body.is_empty()) {
-            nodes.push(tc_proto.UINode { key: "body", kind: "text", label: body })
+            nodes.push(tc_proto.UINode { id: "body", key: "body", kind: "text", label: body.clone(), widget: .Text(tc_proto.TextNode { text: body }) })
         }
         st.ui_patches.insert(req.plugin_id.clone(), tc_proto.UIPatchBatch {
             revision: 1u64
@@ -235,11 +1141,6 @@ pub fn dispatch_host_rpc(mut st: HostRpcState, req: HostRpcRequest) -> HostRpcRe
     HostRpcReply { ok: false, error: "unknown host RPC: ${m}" }
 }
 
-pub struct WasmPluginSession {
-    pub plugin_id: str
-    pub instance: tc_wasm.WasmInstance
-}
-
 pub fn WasmPluginSession.dispatch_proto(
     sess: WasmPluginSession,
     env: tc_proto.HostEnvelope,
@@ -248,16 +1149,34 @@ pub fn WasmPluginSession.dispatch_proto(
     let wire = tc_proto.HostEnvelope.encode(env)
     let raw_resp = sess.instance.dispatch(wire.view_of()) { hreq =>
         let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
-            _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse { ok: false, error_msg: "bad PluginEnvelope" })
+            _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.InvalidArgument, "bad PluginEnvelope"))
         }
-        let reply = dispatch_host_rpc(mut rpc_state, HostRpcRequest {
-            method: pen.kind
-            plugin_id: sess.plugin_id.clone()
-            payload_json: pen.payload
-        })
-        tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse {
-            ok: reply.ok, payload: reply.data_json, error_msg: reply.error
-        })
+        let hresp = match (pen.body) {
+            .Speak(s) => { rpc_state.spoken_queue.push(s.text.clone()); tc_proto.HostCallResponse.ok_empty() }
+            .OverlayBroadcast(ob) => { rpc_state.overlay_events.push((sess.plugin_id.clone(), ob.event_name.clone(), ob.json_payload.clone())); tc_proto.HostCallResponse.ok_empty() }
+            .KvSet(kv) => {
+                let sv = std.text.from_utf8(kv.value.clone()) catch { _ => "" }
+                rpc_state.kv.insert("${sess.plugin_id}:${kv.key}", sv)
+                tc_proto.HostCallResponse.ok_empty()
+            }
+            .KvGet(kv) => {
+                if (rpc_state.kv.lookup("${sess.plugin_id}:${kv.key}") is .Some(v)) {
+                    tc_proto.HostCallResponse { ok: true, result: .KvGet(tc_proto.KVGetResponse { found: true, value: std.bytes.of_str(v) }) }
+                } else {
+                    tc_proto.HostCallResponse { ok: true, result: .KvGet(tc_proto.KVGetResponse { found: false }) }
+                }
+            }
+            .Log(_) => tc_proto.HostCallResponse.ok_empty()
+            _ => {
+                let reply = dispatch_host_rpc(mut rpc_state, HostRpcRequest {
+                    method: pen.kind
+                    plugin_id: sess.plugin_id.clone()
+                    payload_json: pen.payload
+                })
+                if (reply.ok) { tc_proto.HostCallResponse.ok_empty() } else { tc_proto.HostCallResponse.err(.Internal, reply.error) }
+            }
+        }
+        tc_proto.HostCallResponse.encode(hresp)
     }?
     let decoded = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
         err => return .Err("decode PluginEnvelope failed: ${err}")
@@ -272,12 +1191,16 @@ pub fn WasmPluginSession.dispatch_overlay_action(
     values_json: str,
     mut rpc_state: HostRpcState,
 ) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys } {
-    let vals = if (values_json.trim().is_empty()) { "{}" } else { values_json.clone() }
-    let payload = "{\"widget_id\":\"${jescape(widget_id)}\",\"action_key\":\"${jescape(action_key)}\",\"values\":${vals}}"
+    let vals = tc_proto.SettingsMap {}
+    if (!widget_id.is_empty()) {
+        vals.values.insert("widget_id", tc_proto.SettingValue { kind: .StringVal(widget_id.clone()) })
+    }
+    if (!values_json.trim().is_empty()) {
+        vals.values.insert("values_json", tc_proto.SettingValue { kind: .StringVal(values_json.clone()) })
+    }
     sess.dispatch_proto(tc_proto.HostEnvelope {
         request_id: 2u64
-        kind: "overlay.action"
-        payload: payload
+        body: .OnConfigAction(tc_proto.OnConfigActionRequest { action_key: action_key.clone(), settings: .Some(vals) })
     }, mut rpc_state)
 }
 
@@ -287,12 +1210,12 @@ pub fn WasmPluginSession.dispatch_overlay_style_changed(
     style_json: str,
     mut rpc_state: HostRpcState,
 ) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys } {
-    let sj = if (style_json.trim().is_empty()) { "{}" } else { style_json.clone() }
-    let payload = "{\"widget_id\":\"${jescape(widget_id)}\",\"style\":${sj}}"
     sess.dispatch_proto(tc_proto.HostEnvelope {
         request_id: 3u64
-        kind: "overlay.style_changed"
-        payload: payload
+        body: .OnOverlayStyleChanged(tc_proto.OnOverlayStyleChangedRequest {
+            widget_id: widget_id.clone()
+            custom_css: style_json.clone()
+        })
     }, mut rpc_state)
 }
 
@@ -300,16 +1223,161 @@ pub fn WasmPluginSession.close(mut sess: WasmPluginSession) needs { tc_wasm.Wasm
     sess.instance.close()
 }
 
-test "native TCRP preamble verify and shared host RPCs (incl. SSRF, kv prefix, ui.patch)" {
+// =========================================================================
+// Unit Tests: Permission Gate, SQLite KV RPCs, Settings/Secrets, Timers,
+//             TCRP Handshake & Multiplexed Router
+// =========================================================================
+
+test "native TCRP preamble verify, handshake frame, and multiplexed frame stream router" {
     let pre = tc_proto.tcrp_encode_preamble(1u16, 0u16, "tok-xyz")?
     assert verify_native_preamble(pre.view_of(), "tok-xyz") == .Ok((1u16, 0u16))
     assert verify_native_preamble(pre.view_of(), "tok-bad") is .Err(_)
+
+    // Full HandshakeResponse binary frame check (valid token vs bad token vs unsupported major)
+    let (ok_frame, ok_res) = native_handle_preamble(pre.view_of(), "tok-xyz")
+    assert ok_res == .Ok((1u16, 0u16))
+    let (hs_bytes, _) = tc_proto.tcrp_decode_len_frame(ok_frame.view_of())?
+    let hs = tc_proto.HandshakeResponse.decode(hs_bytes.view_of())?
+    assert hs.ok && hs.host_major == HOST_API_MAJOR && hs.host_minor == HOST_API_MINOR
+
+    let (bad_frame, bad_res) = native_handle_preamble(pre.view_of(), "wrong-token")
+    assert bad_res is .Err(_)
+    let (bhs_bytes, _) = tc_proto.tcrp_decode_len_frame(bad_frame.view_of())?
+    assert !tc_proto.HandshakeResponse.decode(bhs_bytes.view_of())?.ok
+
+    // Incremental TcrpFrameStream + NativeTcrpRouter pre-manifest rejection & request correlation
+    let router = NativeTcrpRouter.new()
+    let rid = router.allocate_request()
+    let stream = TcrpFrameStream.new()
+    let f1 = tcrp_encode_plugin_envelope(tc_proto.PluginEnvelope {
+        request_id: 77u64
+        body: .Speak(tc_proto.SpeakRequest { text: "too early" })
+    })?
+    let f2 = tcrp_encode_plugin_envelope(tc_proto.PluginEnvelope {
+        request_id: rid
+        body: .Ack(tc_proto.AckResponse { ok: true })
+    })?
+    // Feed in fragmented chunks (3 bytes then rest)
+    stream.push(f1.view_of()[0..3])
+    assert stream.pop_plugin_envelope() == .Ok(.None)
+    stream.push(f1.view_of()[3..f1.len()])
+    stream.push(f2.view_of())
+
+    let .Ok(.Some(env1)) = stream.pop_plugin_envelope() else { assert false; return }
+    assert router.classify_inbound(env1.clone()) == .RejectPreManifestHostCall(77u64)
+
+    let .Ok(.Some(env2)) = stream.pop_plugin_envelope() else { assert false; return }
+    assert router.classify_inbound(env2) == .DeliverResponse(rid)
+
+    router.mark_manifest_ready()
+    assert router.classify_inbound(env1) == .DispatchHostCall(77u64)
 
     let (args, env) = prepare_native_launch(["--debug"], "127.0.0.1:9999", "tok-xyz")
     assert args == ["--towncrier-plugin", "--debug"]
     assert env[0] == "TOWNCRIER_IPC_ADDR=127.0.0.1:9999"
     assert env[1] == "TOWNCRIER_IPC_TOKEN=tok-xyz"
+}
 
+test "v1 host RPC permission gate, SQLite KV, keyring password settings, timers, and SSRF HTTP" {
+    provide { std.sys.MemFs } {
+        let kv = PluginKvStore.open_memory()?
+        defer { PluginKvStore.close(move kv) }
+        let ctx = PluginHostContext.new()
+
+        let restricted_man = tc_proto.Manifest {
+            uuid: "com.test.restricted"
+            name: "Restricted"
+            version: "1.0.0"
+            required_capabilities: ["core.v1"]
+            permissions: .Some(tc_proto.Permissions {
+                allowed_hosts: ["api.example.com"]
+                kv_storage: true
+            })
+            global_settings_schema: [
+                tc_proto.SettingField { key: "api_key", field_type: .Password }
+                tc_proto.SettingField { key: "export_file", field_type: .File }
+                tc_proto.SettingField { key: "greeting", field_type: .Text }
+            ]
+        }
+
+        // Speak denied without speak_tts permission!
+        let deny_speak = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man.clone(), .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .Speak(tc_proto.SpeakRequest { text: "blocked" }) },
+        ) { _ => (tc_proto.HTTPResponse { status: 200 }, .None) }
+        assert !deny_speak.ok
+        if (deny_speak.error is .Some(ae)) { assert ae.code == .PermissionDenied } else { assert false }
+
+        // SQLite KV round-trip via v1 Protobuf RPCs
+        let set_r = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man.clone(), .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .KvSet(tc_proto.KVSetRequest { key: "k1", value: [0u8, 42u8, 255u8] }) },
+        ) { _ => (tc_proto.HTTPResponse { status: 200 }, .None) }
+        assert set_r.ok
+
+        let get_r = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man.clone(), .Wasm, 1001i64,
+            tc_proto.PluginEnvelope { body: .KvGet(tc_proto.KVGetRequest { key: "k1" }) },
+        ) { _ => (tc_proto.HTTPResponse { status: 200 }, .None) }
+        assert get_r.ok && get_r.result == .KvGet(tc_proto.KVGetResponse { found: true, value: [0u8, 42u8, 255u8] })
+
+        // Settings save routes password to keyring secrets and blocks plugin overwrite of File field!
+        let sm = tc_proto.SettingsMap {}
+        sm.values.insert("api_key", tc_proto.SettingValue { kind: .StringVal("super-secret") })
+        sm.values.insert("export_file", tc_proto.SettingValue { kind: .StringVal("/etc/shadow") })
+        sm.values.insert("greeting", tc_proto.SettingValue { kind: .StringVal("Hi!") })
+        let sv_r = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man.clone(), .Wasm, 1002i64,
+            tc_proto.PluginEnvelope { body: .SaveGlobalSettings(tc_proto.SaveGlobalSettingsRequest { settings: .Some(sm) }) },
+        ) { _ => (tc_proto.HTTPResponse { status: 200 }, .None) }
+        assert sv_r.ok
+        assert ctx.secrets.lookup("plugin:com.test.restricted:api_key") == .Some("super-secret")
+        let gs_r = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man.clone(), .Wasm, 1003i64,
+            tc_proto.PluginEnvelope { body: .GetGlobalSettings },
+        ) { _ => (tc_proto.HTTPResponse { status: 200 }, .None) }
+        if (gs_r.result is .GlobalSettings(gs)) {
+            if (gs.settings is .Some(m)) {
+                assert m.values.get_view("api_key") is .Some(_)
+                assert m.values.get_view("export_file") is .None // file field blocked!
+                assert m.values.get_view("greeting") is .Some(_)
+            } else { assert false }
+        } else { assert false }
+
+        // Timer scheduling clamps min 250ms, fires when due, cancels on interval_ms=0
+        let tm_r = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man.clone(), .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .SetTimer(tc_proto.SetTimerRequest { timer_id: "poll", context: "c1", interval_ms: 50u32 }) },
+        ) { _ => (tc_proto.HTTPResponse { status: 200 }, .None) }
+        assert tm_r.ok
+        assert ctx.due_timers(1200i64).len() == 0u64 // clamped to 250ms (1250ms)
+        let fired = ctx.due_timers(1300i64)
+        assert fired.len() == 1u64 && fired[0].timer_id == "poll"
+        let _ = ctx.set_timer("com.test.restricted", tc_proto.SetTimerRequest { timer_id: "poll", interval_ms: 0u32 }, 1300i64)
+        assert ctx.due_timers(5000i64).len() == 0u64
+
+        // HTTP allows declared host and blocks non-allowlisted + SSRF targets!
+        let http_ok = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man.clone(), .Wasm, 2000i64,
+            tc_proto.PluginEnvelope { body: .HttpRequest(tc_proto.HTTPRequest { method: "GET", url: "https://api.example.com/v1" }) },
+        ) { _ => (tc_proto.HTTPResponse { status: 200, body: std.bytes.of_str("ok") }, .None) }
+        assert http_ok.ok
+
+        let http_blocked_host = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man.clone(), .Wasm, 2001i64,
+            tc_proto.PluginEnvelope { body: .HttpRequest(tc_proto.HTTPRequest { method: "GET", url: "https://evil.example.org/steal" }) },
+        ) { _ => (tc_proto.HTTPResponse { status: 200 }, .None) }
+        assert !http_blocked_host.ok
+
+        let http_ssrf = dispatch_host_call_v1_with_kv(
+            mut ctx, mut kv, restricted_man, .Wasm, 2002i64,
+            tc_proto.PluginEnvelope { body: .HttpRequest(tc_proto.HTTPRequest { method: "GET", url: "http://169.254.169.254/latest/meta-data/" }) },
+        ) { _ => (tc_proto.HTTPResponse { status: 200 }, .None) }
+        assert !http_ssrf.ok
+    }
+}
+
+test "legacy shared host RPCs remain backwards compatible" {
     let st = HostRpcState {}
     assert dispatch_host_rpc(mut st, HostRpcRequest { method: "tts.speak", plugin_id: "p1", payload_json: "{\"text\":\"hi\"}" }).ok
     assert st.spoken_queue == ["hi"]
@@ -319,9 +1387,221 @@ test "native TCRP preamble verify and shared host RPCs (incl. SSRF, kv prefix, u
     assert dispatch_host_rpc(mut st, HostRpcRequest { method: "kv.set", plugin_id: "p1", payload_json: "{\"key\":\"b/1\",\"value\":\"v2\"}" }).ok
     let lp = dispatch_host_rpc(mut st, HostRpcRequest { method: "kv.list_prefix", plugin_id: "p1", payload_json: "{\"prefix\":\"a/\"}" })
     assert lp.data_json.contains("a/1") && !lp.data_json.contains("b/1")
-    // SSRF guard blocks metadata IP
     assert !dispatch_host_rpc(mut st, HostRpcRequest { method: "http.request", plugin_id: "p1", payload_json: "{\"url\":\"http://169.254.169.254/latest/meta-data/\"}" }).ok
-    // UI patch
     assert dispatch_host_rpc(mut st, HostRpcRequest { method: "ui.patch", plugin_id: "p1", payload_json: "{\"title\":\"My Plugin\",\"body\":\"Hello\"}" }).ok
     assert st.ui_patches.contains("p1")
+}
+
+fn push_uleb_rt(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7
+        if (v == 0u64) { b.push_byte(byte); break }
+        b.push_byte(byte | 0x80u8)
+    }
+}
+
+fn push_sleb_pos_rt(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7
+        if (v == 0u64 && (byte & 0x40u8) == 0u8) { b.push_byte(byte); break }
+        b.push_byte(byte | 0x80u8)
+    }
+}
+
+fn push_sec_rt(mut b: std.bytes.Bytes, id: u8, payload: [u8]) {
+    b.push_byte(id)
+    push_uleb_rt(mut b, payload.len())
+    b.push_bytes(payload)
+}
+
+fn push_packed_ptr_len_i64(mut f: std.bytes.Bytes, ptr: u64, len: u64) {
+    f.push_byte(0x42u8); push_sleb_pos_rt(mut f, ptr)
+    f.push_byte(0x42u8); push_sleb_pos_rt(mut f, 32u64)
+    f.push_byte(0x86u8) // i64.shl
+    f.push_byte(0x42u8); push_sleb_pos_rt(mut f, len)
+    f.push_byte(0x84u8) // i64.or
+}
+
+fn push_data_seg_rt(mut ds: std.bytes.Bytes, offset: u64, bytes: [u8]) {
+    ds.push_byte(0u8) // memidx 0 active
+    ds.push_byte(0x41u8); push_sleb_pos_rt(mut ds, offset); ds.push_byte(0x0Bu8)
+    push_uleb_rt(mut ds, bytes.len())
+    ds.push_bytes(bytes)
+}
+
+test "WasmPluginSession end-to-end v1 lifecycle with tc_host_call Speak, SQLite KV, GetOverlayAsset, and Shutdown" {
+    let man_env = tc_proto.PluginEnvelope {
+        request_id: 1u64
+        body: .Manifest(tc_proto.ManifestResponse {
+            manifest: .Some(tc_proto.Manifest {
+                uuid: "com.test.wasm.e2e"
+                name: "WASM E2E"
+                version: "1.2.3"
+                api_version: .Some(tc_proto.ProtocolVersion { major: 1, minor: 7, patch: 0 })
+                required_capabilities: ["core.v1", "overlay.routes.v1"]
+                permissions: .Some(tc_proto.Permissions {
+                    speak_tts: true
+                    kv_storage: true
+                })
+            })
+        })
+    }
+    let man_bytes = tc_proto.PluginEnvelope.encode(man_env)
+    let ack_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 2u64
+        body: .Ack(tc_proto.AckResponse { ok: true })
+    })
+    let speak_call_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        body: .Speak(tc_proto.SpeakRequest { text: "Welcome viewer!", priority: 1 })
+    })
+    let kvset_call_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        body: .KvSet(tc_proto.KVSetRequest { key: "greets", value: std.bytes.of_str("42") })
+    })
+    let asset_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 10u64
+        body: .GetOverlayAssetResponse(tc_proto.GetOverlayAssetResponse {
+            found: true
+            content_type: "text/html"
+            body: std.bytes.of_str("<h1>E2E</h1>")
+        })
+    })
+
+    // Build WASM module with env.tc_host_call import and stateful tc_dispatch
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    push_sec_rt(mut m, 1u8, [
+        6u8,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7E, // 0: (i32, i32) -> i64 (tc_dispatch)
+        0x60, 0, 0,                   // 1: () -> ()
+        0x60, 0, 1, 0x7E,             // 2: () -> i64
+        0x60, 1, 0x7F, 1, 0x7F,       // 3: (i32) -> i32
+        0x60, 1, 0x7F, 0,             // 4: (i32) -> ()
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F, // 5: (i32,i32,i32,i32) -> i32 (tc_host_call)
+    ])
+    // Import section: func 0 = towncrier.tc_host_call (type 5)
+    push_sec_rt(mut m, 2u8, [
+        1u8,
+        9, 't', 'o', 'w', 'n', 'c', 'r', 'i', 'e', 'r',
+        12, 't', 'c', '_', 'h', 'o', 's', 't', '_', 'c', 'a', 'l', 'l',
+        0x00, 0x05,
+    ])
+    // Function section: funcs 1..5 -> types [1, 2, 3, 4, 0]
+    push_sec_rt(mut m, 3u8, [5u8, 1u8, 2u8, 3u8, 4u8, 0u8])
+    // Memory section: 1 page
+    push_sec_rt(mut m, 5u8, [1u8, 0u8, 1u8])
+    // Global section: g0 = mut i32 = 0
+    push_sec_rt(mut m, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 0x00u8, 0x0Bu8])
+    // Export section
+    push_sec_rt(mut m, 7u8, [
+        5u8,
+        11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 1,
+        14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 2,
+        8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 3,
+        7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 4,
+        11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 5,
+    ])
+    // Code section: 5 bodies
+    let code = std.bytes.Bytes.new()
+    code.push_byte(5u8)
+    code.push_bytes([2u8, 0u8, 0x0B]) // _initialize
+    code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B]) // tc_abi_version -> 1.0
+    code.push_bytes([5u8, 0u8, 0x41, 0xC0, 0x00, 0x0B]) // tc_alloc -> 64
+    code.push_bytes([2u8, 0u8, 0x0B]) // tc_free
+    // tc_dispatch (func 5)
+    let f5 = std.bytes.Bytes.new()
+    f5.push_bytes([1u8, 1u8, 0x7Fu8]) // 1 local i32 (local 2 = step)
+    f5.push_bytes([0x23u8, 0u8, 0x22u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 0u8]) // step = g0; g0 = step + 1
+    // step == 0 -> Manifest
+    f5.push_bytes([0x20u8, 2u8, 0x45u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f5, 1024u64, man_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step == 1 -> Ack (Init)
+    f5.push_bytes([0x20u8, 2u8, 0x41u8, 1u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step == 2 -> OnEvent: invoke tc_host_call(Speak) + tc_host_call(KvSet), return Ack
+    f5.push_bytes([0x20u8, 2u8, 0x41u8, 2u8, 0x46u8, 0x04u8, 0x40u8])
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 3072u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, speak_call_bytes.len())
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 6144u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 1024u64)
+    f5.push_bytes([0x10u8, 0u8, 0x1Au8]) // call tc_host_call; drop
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 4096u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, kvset_call_bytes.len())
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 6144u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 1024u64)
+    f5.push_bytes([0x10u8, 0u8, 0x1Au8]) // call tc_host_call; drop
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step == 3 -> GetOverlayAssetResponse
+    f5.push_bytes([0x20u8, 2u8, 0x41u8, 3u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f5, 5120u64, asset_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // default -> Ack (Shutdown)
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_byte(0x0Bu8)
+    let f5v = std.bytes.Bytes.into_vec(move f5)
+    push_uleb_rt(mut code, f5v.len()); code.push_bytes(f5v.view_of())
+    let codev = std.bytes.Bytes.into_vec(move code)
+    push_sec_rt(mut m, 10u8, codev.view_of())
+
+    // Data section: 5 segments
+    let ds = std.bytes.Bytes.new()
+    ds.push_byte(5u8)
+    push_data_seg_rt(mut ds, 1024u64, man_bytes.view_of())
+    push_data_seg_rt(mut ds, 2048u64, ack_bytes.view_of())
+    push_data_seg_rt(mut ds, 3072u64, speak_call_bytes.view_of())
+    push_data_seg_rt(mut ds, 4096u64, kvset_call_bytes.view_of())
+    push_data_seg_rt(mut ds, 5120u64, asset_bytes.view_of())
+    let dsv = std.bytes.Bytes.into_vec(move ds)
+    push_sec_rt(mut m, 11u8, dsv.view_of())
+    let wasm_bytes = std.bytes.Bytes.into_vec(move m)
+
+    provide { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.MemFs } {
+        let kv = PluginKvStore.open_memory()?
+        defer { PluginKvStore.close(move kv) }
+        let ctx = PluginHostContext.new()
+
+        let .Ok((sess, manifest)) = WasmPluginSession.start_v1(wasm_bytes.view_of(), "0.7.0", mut ctx, 1000i64) else {
+            assert false
+            return
+        }
+        assert manifest.uuid == "com.test.wasm.e2e"
+        assert manifest.version == "1.2.3"
+
+        // Dispatch OnEvent -> guest calls Speak + KvSet via tc_host_call!
+        let ev_env = tc_proto.HostEnvelope {
+            request_id: 3u64
+            body: .OnEvent(tc_proto.OnEventRequest {
+                event: .StreamEvent(tc_proto.StreamEvent { id: "e1", platform: "twitch", kind: "follow", display_name: "Alice" })
+            })
+        }
+        let ev_res = sess.dispatch_v1_live(ev_env, manifest.clone(), mut ctx, mut kv, 1001i64)
+        assert ev_res is .Ok(_)
+        assert ctx.spoken_requests.len() == 1u64
+        assert ctx.spoken_requests[0].1.text == "Welcome viewer!"
+        assert kv.get("com.test.wasm.e2e", "greets") == .Ok(.Some(std.bytes.of_str("42")))
+
+        // Dispatch GetOverlayAsset
+        let .Ok(asset) = sess.dispatch_get_overlay_asset("index.html", manifest.clone(), mut ctx, 1002i64) else {
+            assert false
+            sess.close()
+            return
+        }
+        assert asset.found && asset.content_type == "text/html"
+        assert std.text.from_utf8(asset.body)? == "<h1>E2E</h1>"
+
+        // Dispatch Shutdown
+        let .Ok(sd) = sess.dispatch_shutdown(manifest, mut ctx, 1003i64) else {
+            assert false
+            sess.close()
+            return
+        }
+        assert sd.ok
+        sess.close()
+    }
 }

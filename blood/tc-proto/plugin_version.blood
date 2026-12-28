@@ -1,0 +1,339 @@
+namespace tc_proto
+
+// Exact wire-compatible Blood codec for proto/plugin/v1/version.proto (v1.7.0)
+// plus TCRP loopback TCP binary preamble & 4-byte BE length-prefixed framing.
+
+pub const TCRP_MAGIC: u32 = 0x54435250 // "TCRP"
+pub const PLUGIN_ABI_VERSION: u32 = 1
+pub const HOST_API_MAJOR: u32 = 1
+pub const HOST_API_MINOR: u32 = 7
+pub const HOST_API_PATCH: u32 = 0
+pub const TCRP_MAX_FRAME_BYTES: u64 = 16_777_216
+pub const TCRP_MAX_TOKEN_BYTES: u64 = 4096
+
+pub fn pack_abi_version(major: u32, min_host_minor: u32) -> u64 {
+    (major.to_u64() << 32) | min_host_minor.to_u64()
+}
+
+pub fn unpack_abi_version(packed: u64) -> (u32, u32) {
+    ((packed >> 32).to_u32(), (packed & 0xFFFFFFFFu64).to_u32())
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtocolVersion {
+    pub major: u32 = 0
+    pub minor: u32 = 0
+    pub patch: u32 = 0
+    pub min_host_minor: u32 = 0
+}
+
+pub fn ProtocolVersion.encode(v: ProtocolVersion) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1, v.major)
+    w.uint32(2, v.minor)
+    w.uint32(3, v.patch)
+    w.uint32(4, v.min_host_minor)
+    w.finish()
+}
+
+pub fn ProtocolVersion.decode(data: [u8]) -> ProtocolVersion fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ProtocolVersion {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.major = r.uint32(data, f)?
+                2 => out.minor = r.uint32(data, f)?
+                3 => out.patch = r.uint32(data, f)?
+                4 => out.min_host_minor = r.uint32(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    Unspecified
+    UnsupportedApiVersion
+    UnsupportedCapability
+    PermissionDenied
+    InvalidArgument
+    NotFound
+    Timeout
+    RateLimited
+    HostNotReady
+    Internal
+}
+
+pub fn ErrorCode.to_i32(c: ErrorCode) -> i32 {
+    match c {
+        .Unspecified => 0
+        .UnsupportedApiVersion => 1
+        .UnsupportedCapability => 2
+        .PermissionDenied => 3
+        .InvalidArgument => 4
+        .NotFound => 5
+        .Timeout => 6
+        .RateLimited => 7
+        .HostNotReady => 8
+        .Internal => 9
+    }
+}
+
+pub fn ErrorCode.from_i32(v: i32) -> ErrorCode {
+    match v {
+        1 => .UnsupportedApiVersion
+        2 => .UnsupportedCapability
+        3 => .PermissionDenied
+        4 => .InvalidArgument
+        5 => .NotFound
+        6 => .Timeout
+        7 => .RateLimited
+        8 => .HostNotReady
+        9 => .Internal
+        _ => .Unspecified
+    }
+}
+
+@derive(Eq, Show)
+pub struct APIError {
+    pub code: ErrorCode = .Unspecified
+    pub message: str = ""
+    pub detail: str = ""
+    pub required_major: u32 = 0
+    pub required_minor: u32 = 0
+    pub missing_capability: str = ""
+}
+
+pub fn APIError.encode(e: APIError) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.enum_i32(1, e.code.to_i32())
+    w.string(2, e.message)
+    w.string(3, e.detail)
+    w.uint32(4, e.required_major)
+    w.uint32(5, e.required_minor)
+    w.string(6, e.missing_capability)
+    w.finish()
+}
+
+pub fn APIError.decode(data: [u8]) -> APIError fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = APIError {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.code = ErrorCode.from_i32(r.enum_i32(data, f)?)
+                2 => out.message = r.string(data, f)?
+                3 => out.detail = r.string(data, f)?
+                4 => out.required_major = r.uint32(data, f)?
+                5 => out.required_minor = r.uint32(data, f)?
+                6 => out.missing_capability = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct HandshakeResponse {
+    pub ok: bool = false
+    pub error: Option<APIError> = .None
+    pub host_major: u32 = 0
+    pub host_minor: u32 = 0
+    pub host_patch: u32 = 0
+    pub supported_capabilities: Vec<str> = []
+}
+
+pub fn HandshakeResponse.encode(h: HandshakeResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, h.ok)
+    if (h.error is .Some(err)) {
+        let sub = APIError.encode(err)
+        w.message(2, sub.view_of())
+    }
+    w.uint32(3, h.host_major)
+    w.uint32(4, h.host_minor)
+    w.uint32(5, h.host_patch)
+    for cap in h.supported_capabilities {
+        w.string(6, cap)
+    }
+    w.finish()
+}
+
+pub fn HandshakeResponse.decode(data: [u8]) -> HandshakeResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = HandshakeResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.ok = r.bool(data, f)?
+                2 => out.error = .Some(APIError.decode(r.bytes_view(data, f)?)?)
+                3 => out.host_major = r.uint32(data, f)?
+                4 => out.host_minor = r.uint32(data, f)?
+                5 => out.host_patch = r.uint32(data, f)?
+                6 => out.supported_capabilities.push(r.string(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+// TCRP binary framing (pkg/pluginsdk/framing.go)
+@derive(Copy, Eq, Show)
+pub enum TcrpError {
+    Truncated
+    BadMagic
+    PayloadTooLarge
+}
+
+// Exact Go 12-byte TCRP preamble (pkg/pluginsdk/framing.go):
+//   ['T','C','R','P'][u16 BE major][u16 BE min_host_minor][u32 BE token_len][token_bytes]
+pub fn tcrp_encode_preamble(major: u16, min_minor: u16, token: str) -> Vec<u8> fails { TcrpError } {
+    let tb = std.bytes.of_str(token)
+    if (tb.len() > TCRP_MAX_TOKEN_BYTES) {
+        fail .PayloadTooLarge
+    }
+    let b = std.bytes.Bytes.with_capacity(12u64 + tb.len())
+    b.push_u32_be(TCRP_MAGIC)
+    b.push_u16_be(major)
+    b.push_u16_be(min_minor)
+    b.push_u32_be(tb.len().to_u32())
+    b.push_bytes(tb.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Returns (major, min_minor, token, consumed_bytes).
+pub fn tcrp_decode_preamble(raw: [u8]) -> (u16, u16, str, u64) fails { TcrpError } {
+    if (raw.len() < 12u64) {
+        fail .Truncated
+    }
+    let magic = (raw[0].to_u32() << 24) |
+        (raw[1].to_u32() << 16) |
+        (raw[2].to_u32() << 8) |
+        raw[3].to_u32()
+    if (magic != TCRP_MAGIC) {
+        fail .BadMagic
+    }
+    let major = ((raw[4].to_u16() << 8) | raw[5].to_u16())
+    let min_minor = ((raw[6].to_u16() << 8) | raw[7].to_u16())
+    let tlen: u64 = ((raw[8].to_u32() << 24) |
+        (raw[9].to_u32() << 16) |
+        (raw[10].to_u32() << 8) |
+        raw[11].to_u32()).to_u64()
+    if (tlen > TCRP_MAX_TOKEN_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (raw.len() < 12u64 + tlen) {
+        fail .Truncated
+    }
+    let tb = std.bytes.Bytes.with_capacity(tlen)
+    for i in 0..tlen { tb.push_byte(raw[12u64 + i]) }
+    let tok = tb.to_str() catch { _ => "" }
+    (major, min_minor, tok, 12u64 + tlen)
+}
+
+// 4-byte BE length-prefixed Protobuf frame (used after TCRP preamble).
+pub fn tcrp_encode_len_frame(payload: [u8]) -> Vec<u8> fails { TcrpError } {
+    if (payload.len() > TCRP_MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    let b = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Returns (payload, consumed_bytes).
+pub fn tcrp_decode_len_frame(raw: [u8]) -> (Vec<u8>, u64) fails { TcrpError } {
+    if (raw.len() < 4u64) {
+        fail .Truncated
+    }
+    let len: u64 = ((raw[0].to_u32() << 24) |
+        (raw[1].to_u32() << 16) |
+        (raw[2].to_u32() << 8) |
+        raw[3].to_u32()).to_u64()
+    if (len > TCRP_MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (raw.len() < 4u64 + len) {
+        fail .Truncated
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push(raw[4u64 + i]) }
+    (out, 4u64 + len)
+}
+
+pub fn tcrp_encode_frame(payload: [u8]) -> Vec<u8> fails { TcrpError } {
+    if (payload.len() > TCRP_MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    b.push_u32_be(TCRP_MAGIC)
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn tcrp_decode_frame(frame: [u8]) -> Vec<u8> fails { TcrpError } {
+    if (frame.len() < 8) {
+        fail .Truncated
+    }
+    let magic = (frame[0].to_u32() << 24) |
+        (frame[1].to_u32() << 16) |
+        (frame[2].to_u32() << 8) |
+        frame[3].to_u32()
+    if (magic != TCRP_MAGIC) {
+        fail .BadMagic
+    }
+    let len: u64 = ((frame[4].to_u32() << 24) |
+        (frame[5].to_u32() << 16) |
+        (frame[6].to_u32() << 8) |
+        frame[7].to_u32()).to_u64()
+    if (len > TCRP_MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (frame.len() < 8 + len) {
+        fail .Truncated
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(frame[8 + i])
+    }
+    out
+}
+
+// Helper for map<string, string> proto3 wire encoding/decoding.
+pub fn encode_string_map(mut w: proto.Writer, field_num: proto.FieldNumber, m: Map<str, str>) {
+    for k in m.keys_view() {
+        let v = m.lookup(k) ?? ""
+        let ew = proto.Writer.new()
+        ew.string(1, k)
+        ew.string(2, v)
+        let eb = ew.finish()
+        w.message(field_num, eb.view_of())
+    }
+}
+
+pub fn decode_string_map_entry(data: [u8], mut out: Map<str, str>) fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let k = ""
+    let v = ""
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => k = r.string(data, f)?
+                2 => v = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out.insert(k, v)
+}

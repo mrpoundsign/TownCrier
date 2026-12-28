@@ -1,10 +1,11 @@
 namespace tc_pluginhost
 
-// Real disk plugin scanner + SHA-256 hashing (std.crypto.sha256) matching Go's plugin.json schema:
+// Real disk plugin scanner + triple SHA-256 trust pinning (std.crypto.sha256) matching Go's plugin.json schema:
 //   - Parses uuid (fallback id), name, version, min_towncrier_version/min_version, args,
 //     and binaries.<os>/<arch> (rejecting path traversal).
-//   - Also discovers standalone *.wasm files directly inside plugin scan directories.
-//   - Hashes ONLY the actual compiled binary (never plugin.json!).
+//   - Discovers standalone *.wasm files directly inside plugin scan directories.
+//   - Hashes ONLY the compiled binary (never plugin.json!) plus full package & dir SHA-256 digests
+//     matching internal/pluginhost/native_provider.go (`PackageSHA256`, `DirSHA256`, `BinarySHA256`).
 
 @derive(Eq, Show)
 pub struct DiscoveredPlugin {
@@ -22,9 +23,36 @@ pub struct DiscoveredPlugin {
     pub status: str = "Source Only"
     pub overlay_widgets_json: str = ""
     pub overlay_dir: str = ""
+    // Triple SHA-256 trust pinning fields (v1.7 parity with Go TrustedNativePlugin):
+    pub dir_sha256: str = ""
+    pub package_sha256: str = ""
 }
 
-fn hex_encode_bytes(data: [u8]) -> str {
+@derive(Eq, Show)
+pub struct TrustedNativePin {
+    pub sha256: str = ""
+    pub dir_sha256: str = ""
+    pub package_sha256: str = ""
+    pub binary_path: str = ""
+    pub approved_at: str = ""
+}
+
+@derive(Eq, Show)
+pub struct NativePackageDigests {
+    pub bin_sha256: str = ""
+    pub dir_sha256: str = ""
+    pub package_sha256: str = ""
+    pub bin_rel: str = ""
+    pub entry_count: u64 = 0
+    pub total_bytes: u64 = 0
+    pub has_symlinks: bool = false
+}
+
+pub const MAX_NATIVE_STAGE_ENTRIES: u64 = 4096
+pub const MAX_NATIVE_STAGE_DEPTH: u64 = 16
+pub const MAX_NATIVE_STAGE_TOTAL_BYTES: u64 = 1_073_741_824
+
+pub fn hex_encode_bytes(data: [u8]) -> str {
     let hex = "0123456789abcdef"
     let out = std.bytes.Bytes.with_capacity(data.len() * 2)
     for b in data {
@@ -34,17 +62,21 @@ fn hex_encode_bytes(data: [u8]) -> str {
     out.to_str() ?? ""
 }
 
+pub fn sha256_bytes_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_encode_bytes(digest[0..32])
+}
+
 pub fn sha256_file_hex(path: str) -> Option<str> needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read(path) catch { _ => return .None }
-    let digest = std.crypto.sha256(bytes.view_of())
-    .Some(hex_encode_bytes(digest[0..32]))
+    .Some(sha256_bytes_hex(bytes.view_of()))
 }
 
 fn json_str_field(cur: std.json.Cursor, key: str) -> str {
     try { cur.field(key)?.as_str()? } catch { _ => "" }
 }
 
-fn current_platform_key() -> str {
+pub fn current_platform_key() -> str {
     if (std.os.target() == .Windows) {
         "windows/amd64"
     } else if (std.os.target() == .MacOs) {
@@ -60,6 +92,186 @@ pub fn is_safe_relative_bin_path(rel: str) -> bool {
     if (p.starts_with("/") || p.starts_with("\\")) { return false }
     if (p.len() >= 2u64 && p.byte(1) == ':') { return false }
     if (p.contains("..")) { return false }
+    if (p.contains("\0")) { return false }
+    true
+}
+
+fn normalize_slash_rel(rel: str) -> str {
+    let s = rel.trim().replace("\\", "/")
+    while (s.starts_with("./")) {
+        s = s[2..s.len()].clone()
+    }
+    s
+}
+
+fn cmp_ascii(a: str, b: str) -> Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if (ab < bb) { return .Less }
+        if (ab > bb) { return .Greater }
+    }
+    if (a.len() < b.len()) { .Less }
+    else if (a.len() > b.len()) { .Greater }
+    else { .Equal }
+}
+
+fn cmp_walkdir_order(a: str, b: str) -> Ordering {
+    let pa = a.split("/")
+    let pb = b.split("/")
+    let n = std.num.min<u64>(pa.len(), pb.len())
+    for i in 0..n {
+        let c = cmp_ascii(pa[i], pb[i])
+        if (c != .Equal) { return c }
+    }
+    if (pa.len() < pb.len()) { .Less }
+    else if (pa.len() > pb.len()) { .Greater }
+    else { .Equal }
+}
+
+struct WalkAccum {
+    records: Vec<str> = []
+    pkg_files: Vec<(str, str)> = []
+    bin_rel_norm: str = ""
+    bin_sha256: str = ""
+    bin_found: bool = false
+    entry_count: u64 = 0
+    total_bytes: u64 = 0
+    has_symlinks: bool = false
+}
+
+fn walk_native_dir(
+    cur_dir: str,
+    rel_prefix: str,
+    depth: u64,
+    mut acc: WalkAccum,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if (depth > MAX_NATIVE_STAGE_DEPTH) {
+        return .Err("native plugin directory exceeds maximum nesting depth (${MAX_NATIVE_STAGE_DEPTH})")
+    }
+    let entries = std.sys.Fs.list(cur_dir) catch {
+        e => return .Err("failed listing native plugin directory '${cur_dir}': ${e}")
+    }
+    for e in entries {
+        acc.entry_count += 1u64
+        if (acc.entry_count > MAX_NATIVE_STAGE_ENTRIES) {
+            return .Err("native plugin package exceeds entry count limit (${MAX_NATIVE_STAGE_ENTRIES})")
+        }
+        let full = "${cur_dir}/${e.name}"
+        let slash_rel = if (rel_prefix.is_empty()) { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        let st = std.sys.Fs.lstat(full) catch {
+            err => return .Err("lstat failed on '${slash_rel}': ${err}")
+        }
+        match (st.kind) {
+            .Symlink => {
+                acc.has_symlinks = true
+                let target = std.sys.Fs.read_link(full) catch {
+                    err => return .Err("readlink failed on '${slash_rel}': ${err}")
+                }
+                if (target.starts_with("/") || target.starts_with("\\") || target.contains("..")) {
+                    return .Err("native plugin symlink '${slash_rel}' escapes plugin directory")
+                }
+                let norm_t = target.replace("\\", "/")
+                acc.records.push("L:${slash_rel.len()}:${slash_rel}:${norm_t.len()}:${norm_t}")
+            }
+            .Dir => {
+                acc.records.push("D:${slash_rel.len()}:${slash_rel}:0:")
+                let _ = walk_native_dir(full, slash_rel, depth + 1u64, mut acc)?
+            }
+            .File => {
+                let raw = std.sys.Fs.read(full) catch {
+                    err => return .Err("failed reading native plugin file '${slash_rel}': ${err}")
+                }
+                acc.total_bytes += raw.len()
+                if (acc.total_bytes > MAX_NATIVE_STAGE_TOTAL_BYTES) {
+                    return .Err("native plugin package exceeds total size limit")
+                }
+                let sum = sha256_bytes_hex(raw.view_of())
+                if (!acc.bin_rel_norm.is_empty() && slash_rel == acc.bin_rel_norm) {
+                    acc.bin_sha256 = sum.clone()
+                    acc.bin_found = true
+                }
+                acc.records.push("F:${slash_rel.len()}:${slash_rel}:${sum.len()}:${sum}")
+                acc.pkg_files.push((slash_rel, sum))
+            }
+            .Other => return .Err("unsupported non-regular file '${slash_rel}' in native plugin directory")
+        }
+    }
+    .Ok(())
+}
+
+/// Computes Go-compatible triple SHA-256 digests (`bin_sha256`, `dir_sha256`, `package_sha256`)
+/// for a native plugin directory (`internal/pluginhost/native_provider.go:walkNativePackage`).
+pub fn compute_native_package_digests(plugin_dir: str, bin_rel: str) -> Result<NativePackageDigests, str> needs { std.sys.Fs } {
+    let norm_bin = normalize_slash_rel(bin_rel)
+    if (!norm_bin.is_empty()) {
+        if (!is_safe_relative_bin_path(norm_bin)) {
+            return .Err("unsafe native plugin binary path '${bin_rel}'")
+        }
+        if (std.text.ascii_lower_str(norm_bin) == "plugin.json") {
+            return .Err("native plugin binary path must not reference plugin.json")
+        }
+    }
+    let acc = WalkAccum { bin_rel_norm: norm_bin.clone() }
+    let _ = walk_native_dir(plugin_dir, "", 0u64, mut acc)?
+    if (!norm_bin.is_empty() && !acc.bin_found) {
+        return .Err("native plugin binary '${bin_rel}' not found during verification")
+    }
+
+    // Finalize dir_sha256: sorted length-prefixed records ("<len>:<rec>\n")
+    acc.records.sort_by { a, b => cmp_ascii(a, b) }
+    let dh = std.crypto.Sha256.new()
+    for rec in acc.records {
+        let line = "${rec.len()}:${rec}\n"
+        dh.update(std.bytes.of_str(line).view_of())
+    }
+    let dir_digest = dh.finish()
+    let dir_sha = hex_encode_bytes(dir_digest[0..32])
+
+    // Finalize package_sha256 (empty if any symlink exists, matching Go)
+    let pkg_sha = if (acc.has_symlinks) {
+        ""
+    } else {
+        acc.pkg_files.sort_by { a, b => cmp_walkdir_order(a.0, b.0) }
+        let ph = std.crypto.Sha256.new()
+        for entry in acc.pkg_files {
+            let line_b = std.bytes.Bytes.with_capacity(entry.0.len() + entry.1.len() + 2u64)
+            line_b.push_str(entry.0)
+            line_b.push_byte(0u8)
+            line_b.push_str(entry.1)
+            line_b.push_byte('\n')
+            ph.update(line_b.view_of())
+        }
+        let pd = ph.finish()
+        hex_encode_bytes(pd[0..32])
+    }
+
+    .Ok(NativePackageDigests {
+        bin_sha256: acc.bin_sha256
+        dir_sha256: dir_sha
+        package_sha256: pkg_sha
+        bin_rel: norm_bin
+        entry_count: acc.entry_count
+        total_bytes: acc.total_bytes
+        has_symlinks: acc.has_symlinks
+    })
+}
+
+/// Verifies a triple SHA-256 trust pin (`binary` + `dir` + optional `package` digest) fail-closed.
+pub fn verify_triple_trust_pin(pin: TrustedNativePin, got: NativePackageDigests) -> bool {
+    let want_bin = std.text.ascii_lower_str(pin.sha256.trim())
+    if (want_bin.is_empty() || std.text.ascii_lower_str(got.bin_sha256) != want_bin) {
+        return false
+    }
+    let want_dir = std.text.ascii_lower_str(pin.dir_sha256.trim())
+    if (!want_dir.is_empty() && std.text.ascii_lower_str(got.dir_sha256) != want_dir) {
+        return false
+    }
+    let want_pkg = std.text.ascii_lower_str(pin.package_sha256.trim())
+    if (!want_pkg.is_empty() && std.text.ascii_lower_str(got.package_sha256) != want_pkg) {
+        return false
+    }
     true
 }
 
@@ -132,8 +344,27 @@ fn scan_one_plugin_folder(folder: str, entry_name: str, trusted: Map<str, str>) 
             backend = "wasm"
         }
     }
+
     // Hash ONLY the compiled binary — never hash plugin.json!
-    let sha = if (has_bin) { sha256_file_hex(artifact_path) ?? "" } else { "" }
+    let sha = ""
+    let dir_sha = ""
+    let pkg_sha = ""
+    if (has_bin) {
+        if (backend == "native") {
+            match (compute_native_package_digests(folder, rel_bin)) {
+                .Ok(dig) => {
+                    sha = dig.bin_sha256
+                    dir_sha = dig.dir_sha256
+                    pkg_sha = dig.package_sha256
+                }
+                .Err(_) => {
+                    sha = sha256_file_hex(artifact_path) ?? ""
+                }
+            }
+        } else {
+            sha = sha256_file_hex(artifact_path) ?? ""
+        }
+    }
     let pinned = trusted.lookup(id) ?? ""
     let is_trusted = !sha.is_empty() && std.text.ascii_lower_str(pinned) == std.text.ascii_lower_str(sha)
     let status = if (!has_bin) {
@@ -164,6 +395,8 @@ fn scan_one_plugin_folder(folder: str, entry_name: str, trusted: Map<str, str>) 
         status: status
         overlay_widgets_json: if (has_ov_widgets) { raw_manifest_str } else { "" }
         overlay_dir: ov_dir
+        dir_sha256: dir_sha
+        package_sha256: pkg_sha
     })
 }
 
@@ -197,7 +430,7 @@ pub fn scan_plugins_dirs(dirs: [str], trusted: Map<str, str>) -> Vec<DiscoveredP
     out
 }
 
-test "plugin scanner handles uuid, platform binaries, standalone wasm, traversal guard, and real binary hash" {
+test "plugin scanner handles uuid, platform binaries, standalone wasm, traversal guard, and triple SHA-256 digests" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/plugins/demo-echo")?
         std.sys.write_text("/plugins/demo-echo/plugin.json", "{\"uuid\":\"com.demo.echo\",\"name\":\"Demo Echo\",\"version\":\"1.2.3\",\"min_towncrier_version\":\"0.5.0\",\"binaries\":{\"linux/amd64\":\"echo-linux\",\"windows/amd64\":\"echo-win.exe\"},\"args\":[\"--fast\"]}")?
@@ -219,6 +452,23 @@ test "plugin scanner handles uuid, platform binaries, standalone wasm, traversal
         assert echo_p.version == "1.2.3" && echo_p.min_towncrier_version == "0.5.0"
         assert echo_p.args == ["--fast"]
         assert echo_p.has_binary && echo_p.sha256_hex.len() == 64 && !echo_p.trusted
+        assert echo_p.dir_sha256.len() == 64 && echo_p.package_sha256.len() == 64
+
+        // Triple trust pin verification detects tampering of ANY companion file in the plugin directory!
+        let rel_bin = if (std.os.target() == .Windows) { "echo-win.exe" } else { "echo-linux" }
+        let .Ok(d1) = compute_native_package_digests("/plugins/demo-echo", rel_bin) else { assert false; return }
+        let pin = TrustedNativePin {
+            sha256: d1.bin_sha256.clone()
+            dir_sha256: d1.dir_sha256.clone()
+            package_sha256: d1.package_sha256.clone()
+        }
+        assert verify_triple_trust_pin(pin, d1)
+
+        // Adding a rogue sidecar DLL invalidates dir_sha256 and package_sha256 even when binary is unchanged!
+        std.sys.write_text("/plugins/demo-echo/evil.dll", "tampered")?
+        let .Ok(d2) = compute_native_package_digests("/plugins/demo-echo", rel_bin) else { assert false; return }
+        assert d2.bin_sha256 == d1.bin_sha256
+        assert !verify_triple_trust_pin(pin, d2)
 
         let .Some(wasm_p) = wasm_opt else { assert false; return }
         assert wasm_p.backend == "wasm" && wasm_p.status == "WASM Ready" && wasm_p.sha256_hex.len() == 64
