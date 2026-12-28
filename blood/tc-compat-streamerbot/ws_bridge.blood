@@ -1,0 +1,543 @@
+namespace tc_compat_streamerbot
+
+// Outbound Streamer.bot WebSocket Bridge (internal/compat/streamerbot/ws_bridge.go parity):
+//   - ws://host:port/endpoint URL builder
+//   - Hello parsing & SHA-256 Authenticate request framing
+//   - Correlated request builders: GetInfo, GetActions, DoAction, Subscribe, GetGlobals, GetGlobal,
+//     GetBroadcaster, GetCommands, ExecuteCodeTrigger
+//   - Incoming message classifier (Hello / Response / Event) & SbBridgeSession state machine
+//   - Live outbound WebSocket bridge runner over http.WsConn
+
+@derive(Copy, Eq, Show)
+pub enum SbBridgeState {
+    Disconnected
+    Connecting
+    Connected
+    Error
+}
+
+@derive(Eq, Show)
+pub struct SbBridgeConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8080
+    pub endpoint: str = "/"
+    pub password: str = ""
+    pub auto_reconnect: bool = true
+    pub forward_events: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SbRemoteAction {
+    pub id: str
+    pub name: str
+    pub group: str = ""
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SbBridgeHello {
+    pub server_name: str = ""
+    pub server_version: str = ""
+    pub instance_id: str = ""
+    pub salt: str = ""
+    pub challenge: str = ""
+    pub auth_required: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SbBridgeResponse {
+    pub id: str = ""
+    pub status: str = ""
+    pub ok: bool = false
+    pub error: str = ""
+    pub raw_json: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SbBridgeEvent {
+    pub source: str = ""
+    pub event_type: str = ""
+    pub timestamp: str = ""
+    pub data_json: str = "{}"
+}
+
+@derive(Eq, Show)
+pub enum SbBridgeIncoming {
+    Hello(SbBridgeHello)
+    Response(SbBridgeResponse)
+    Event(SbBridgeEvent)
+    Unknown
+}
+
+pub fn build_sb_bridge_url(cfg: SbBridgeConfig) -> str {
+    let h = cfg.host.trim()
+    let eff_h = if (h.is_empty()) { "127.0.0.1" } else { h }
+    let eff_p = if (cfg.port == 0u16) { 8080u16 } else { cfg.port }
+    let ep = cfg.endpoint.trim()
+    let eff_ep = if (ep.is_empty()) { "/" } else if (ep.starts_with("/")) { ep } else { "/${ep}" }
+    "ws://${eff_h}:${eff_p}${eff_ep}"
+}
+
+fn encode_string_map_json(args: Map<str, str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    for k in args.keys_view() {
+        if (args.lookup(k) is .Some(v)) {
+            if (!first) { b.push_byte(',') }
+            first = false
+            std.json.push_str(mut b, k)
+            b.push_byte(':')
+            std.json.push_str(mut b, v)
+        }
+    }
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+pub fn build_sb_auth_req(id: str, password: str, salt: str, challenge: str) -> str {
+    let token = compute_sb_auth_response(password, salt, challenge)
+    "{\"request\":\"Authenticate\",\"id\":${jquote(id)},\"authentication\":${jquote(token)}}"
+}
+
+pub fn build_sb_get_info_req(id: str) -> str {
+    "{\"request\":\"GetInfo\",\"id\":${jquote(id)}}"
+}
+
+pub fn build_sb_get_actions_req(id: str) -> str {
+    "{\"request\":\"GetActions\",\"id\":${jquote(id)}}"
+}
+
+pub fn build_sb_subscribe_all_req(id: str) -> str {
+    "{\"request\":\"Subscribe\",\"id\":${jquote(id)},\"events\":${SB_SUPPORTED_EVENTS_JSON}}"
+}
+
+pub fn build_sb_subscribe_req(id: str, events: Map<str, Vec<str>>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    for src in events.keys_view() {
+        if (events.lookup(src) is .Some(list)) {
+            if (!first) { b.push_byte(',') }
+            first = false
+            std.json.push_str(mut b, src)
+            b.push_byte(':')
+            b.push_str(json_string_array(list.view_of()))
+        }
+    }
+    b.push_byte('}')
+    let evs_j = b.to_str() ?? "{}"
+    "{\"request\":\"Subscribe\",\"id\":${jquote(id)},\"events\":${evs_j}}"
+}
+
+// Builds a DoAction request resolving action ID from cached_actions when matched by ID or name.
+pub fn build_sb_do_action_bridge_req(
+    id: str,
+    target_id_or_name: str,
+    cached_actions: [SbRemoteAction],
+    args: Map<str, str>,
+) -> str {
+    let target = target_id_or_name.trim()
+    let target_l = std.text.ascii_lower_str(target)
+    let matched_id = ""
+    for a in cached_actions {
+        if (std.text.ascii_lower_str(a.id) == target_l || std.text.ascii_lower_str(a.name) == target_l) {
+            matched_id = a.id.clone()
+            break
+        }
+    }
+    let act_obj = if (!matched_id.is_empty()) {
+        "{\"id\":${jquote(matched_id)}}"
+    } else {
+        "{\"name\":${jquote(target)}}"
+    }
+    if (args.len() > 0u64) {
+        "{\"request\":\"DoAction\",\"id\":${jquote(id)},\"action\":${act_obj},\"args\":${encode_string_map_json(args)}}"
+    } else {
+        "{\"request\":\"DoAction\",\"id\":${jquote(id)},\"action\":${act_obj}}"
+    }
+}
+
+pub fn build_sb_get_globals_req(id: str, persisted: bool) -> str {
+    "{\"request\":\"GetGlobals\",\"id\":${jquote(id)},\"persisted\":${jbool(persisted)}}"
+}
+
+pub fn build_sb_get_global_req(id: str, variable: str, persisted: bool) -> str {
+    "{\"request\":\"GetGlobal\",\"id\":${jquote(id)},\"variable\":${jquote(variable)},\"persisted\":${jbool(persisted)}}"
+}
+
+pub fn build_sb_execute_code_trigger_req(id: str, trigger_name: str, args: Map<str, str>) -> str {
+    if (args.len() > 0u64) {
+        "{\"request\":\"ExecuteCodeTrigger\",\"id\":${jquote(id)},\"triggerName\":${jquote(trigger_name)},\"args\":${encode_string_map_json(args)}}"
+    } else {
+        "{\"request\":\"ExecuteCodeTrigger\",\"id\":${jquote(id)},\"triggerName\":${jquote(trigger_name)}}"
+    }
+}
+
+pub fn parse_sb_bridge_hello(raw_json: str) -> Result<SbBridgeHello, str> {
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let req = json_str_sb(cur, "request")
+    let has_info = try { cur.field("info")?.kind()? is .Object } catch { _ => false }
+    let has_auth = try { cur.field("authentication")?.kind()? is .Object } catch { _ => false }
+    if (req != "Hello" && !has_info && !has_auth) {
+        return .Err("not a Streamer.bot Hello frame")
+    }
+    let sname = try { cur.field("info")?.field("name")?.as_str()? } catch { _ => "" }
+    let sver = try { cur.field("info")?.field("version")?.as_str()? } catch { _ => "" }
+    let inst = try { cur.field("info")?.field("instanceId")?.as_str()? } catch { _ => "" }
+    let salt = try { cur.field("authentication")?.field("salt")?.as_str()? } catch { _ => "" }
+    let chal = try { cur.field("authentication")?.field("challenge")?.as_str()? } catch { _ => "" }
+    .Ok(SbBridgeHello {
+        server_name: sname
+        server_version: sver
+        instance_id: inst
+        salt: salt.clone()
+        challenge: chal.clone()
+        auth_required: !salt.is_empty() && !chal.is_empty()
+    })
+}
+
+pub fn parse_sb_bridge_response(raw_json: str) -> Option<SbBridgeResponse> {
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let id = json_str_sb(cur, "id")
+    let status = json_str_sb(cur, "status")
+    if (id.is_empty() && status.is_empty()) { return .None }
+    let err = json_str_sb(cur, "error")
+    let ok = std.text.ascii_lower_str(status.trim()) == "ok"
+    .Some(SbBridgeResponse {
+        id: id
+        status: status
+        ok: ok
+        error: err
+        raw_json: raw_json.clone()
+    })
+}
+
+pub fn parse_sb_remote_actions(raw_json: str) -> Vec<SbRemoteAction> {
+    let out: Vec<SbRemoteAction> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try { .Some(cur.field("actions")?) } catch { _ => .None }
+    let .Some(arr_v) = arr_opt else { return out }
+    let arr = arr_v
+    loop {
+        let eo = arr.next_elem() catch { _ => .None }
+        let .Some(el) = eo else { break }
+        let id = json_str_sb(el, "id")
+        let name = json_str_sb(el, "name")
+        if (id.is_empty() && name.is_empty()) { continue }
+        out.push(SbRemoteAction {
+            id: id
+            name: name
+            group: json_str_sb(el, "group")
+            enabled: json_bool_sb(el, "enabled", true)
+        })
+    }
+    out
+}
+
+pub fn parse_sb_bridge_event(raw_json: str) -> Option<SbBridgeEvent> {
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let ev_cur = cur.field("event") catch { _ => return .None }
+    let src = json_str_sb(ev_cur, "source")
+    let typ = json_str_sb(ev_cur, "type")
+    if (src.is_empty() && typ.is_empty()) { return .None }
+    let ts = json_str_sb(cur, "timeStamp")
+    let data_j = try {
+        let raw = cur.field("data")?.raw()?
+        std.text.from_utf8_slice(raw)?
+    } catch { _ => "{}" }
+    .Some(SbBridgeEvent {
+        source: src
+        event_type: typ
+        timestamp: ts
+        data_json: data_j
+    })
+}
+
+pub fn classify_sb_bridge_frame(raw_json: str) -> SbBridgeIncoming {
+    if (parse_sb_bridge_event(raw_json) is .Some(ev)) {
+        return .Event(ev)
+    }
+    if (parse_sb_bridge_response(raw_json) is .Some(resp)) {
+        return .Response(resp)
+    }
+    if (parse_sb_bridge_hello(raw_json) is .Ok(hello)) {
+        return .Hello(hello)
+    }
+    .Unknown
+}
+
+// Stateful outbound Streamer.bot bridge client helper (framing, correlation, action cache).
+pub struct SbBridgeSession {
+    pub state: SbBridgeState = .Disconnected
+    pub seq: u64 = 0u64
+    pub server_name: str = ""
+    pub server_version: str = ""
+    pub cached_actions: Vec<SbRemoteAction> = []
+    pub pending_requests: Map<str, str> = Map.new() // req_id -> req_type
+    pub last_error: str = ""
+}
+
+pub fn SbBridgeSession.new() -> SbBridgeSession {
+    SbBridgeSession {}
+}
+
+pub fn SbBridgeSession.next_id(mut s: SbBridgeSession) -> str {
+    s.seq += 1u64
+    "tc-sb-${s.seq}"
+}
+
+pub fn SbBridgeSession.prepare_auth(mut s: SbBridgeSession, hello: SbBridgeHello, password: str) -> Result<Option<str>, str> {
+    if (!hello.server_name.is_empty()) { s.server_name = hello.server_name.clone() }
+    if (!hello.server_version.is_empty()) { s.server_version = hello.server_version.clone() }
+    if (!hello.auth_required) {
+        s.state = .Connected
+        return .Ok(.None)
+    }
+    if (password.is_empty()) {
+        s.state = .Error
+        s.last_error = "streamer.bot server requires a WebSocket password"
+        return .Err(s.last_error.clone())
+    }
+    let rid = s.next_id()
+    s.pending_requests.insert(rid.clone(), "Authenticate")
+    .Ok(.Some(build_sb_auth_req(rid, password, hello.salt, hello.challenge)))
+}
+
+pub fn SbBridgeSession.prepare_get_actions(mut s: SbBridgeSession) -> (str, str) {
+    let rid = s.next_id()
+    s.pending_requests.insert(rid.clone(), "GetActions")
+    (rid.clone(), build_sb_get_actions_req(rid))
+}
+
+pub fn SbBridgeSession.prepare_do_action(mut s: SbBridgeSession, target: str, args: Map<str, str>) -> (str, str) {
+    let rid = s.next_id()
+    s.pending_requests.insert(rid.clone(), "DoAction")
+    (rid.clone(), build_sb_do_action_bridge_req(rid, target, s.cached_actions.view_of(), args))
+}
+
+pub fn SbBridgeSession.handle_incoming(mut s: SbBridgeSession, raw_json: str) -> SbBridgeIncoming {
+    let inc = classify_sb_bridge_frame(raw_json)
+    match (inc) {
+        .Hello(h) => {
+            if (!h.server_name.is_empty()) { s.server_name = h.server_name.clone() }
+            if (!h.server_version.is_empty()) { s.server_version = h.server_version.clone() }
+            return .Hello(h)
+        }
+        .Response(resp) => {
+            let req_type = s.pending_requests.remove(resp.id) ?? ""
+            if (req_type == "Authenticate") {
+                if (resp.ok) {
+                    s.state = .Connected
+                    s.last_error = ""
+                } else {
+                    s.state = .Error
+                    s.last_error = if (resp.error.is_empty()) { "authentication rejected" } else { resp.error.clone() }
+                }
+            } else if (req_type == "GetActions" && resp.ok) {
+                s.cached_actions = parse_sb_remote_actions(resp.raw_json)
+            }
+            return .Response(resp)
+        }
+        .Event(ev) => return .Event(ev)
+        .Unknown => return .Unknown
+    }
+}
+
+@derive(Eq, Show)
+pub enum SbBridgeCommand {
+    DoAction { target: str, args: Map<str, str> }
+    RefreshActions
+    ExecuteCodeTrigger { trigger_name: str, args: Map<str, str> }
+    Disconnect
+}
+
+// Live outbound Streamer.bot WebSocket bridge runner using http.WsConn.
+pub fn run_sb_bridge_once(
+    cfg: SbBridgeConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    cmd_rx: std.sync.Channel<SbBridgeCommand>,
+    on_status: |SbBridgeState, str| -> (),
+    on_event: |SbBridgeEvent| -> (),
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let url = build_sb_bridge_url(cfg)
+    on_status(.Connecting, "Connecting to Streamer.bot at ${url}...")
+    let ws = http.WsConn.connect(url, [], .None, http.WsDialConfig {
+        allow_insecure: true
+        allow_private_ips: true
+        connect_timeout_ms: 4000u64
+    }) catch {
+        err => {
+            on_status(.Error, "Streamer.bot bridge connect failed: ${err}")
+            return false
+        }
+    }
+    let closed_cleanly = false
+    errdefer {
+        if (!closed_cleanly) { http.WsConn.abort(move ws) }
+    }
+
+    let sess = SbBridgeSession.new()
+    // 1. Read optional immediate Hello frame & authenticate if challenged
+    let hello_dl = http.read_deadline(std.sys.Clock.now(), 2000u64)
+    let ev0: Option<http.WsEvent> = try {
+        ws.next_event(hello_dl)?
+    } catch { _ => .None }
+    if (ev0 is .Some(ev)) {
+        if (ev is .Message(m)) {
+            if (m is .Text(txt)) {
+                if (parse_sb_bridge_hello(txt) is .Ok(hello)) {
+                    match (sess.prepare_auth(hello, cfg.password)) {
+                        .Ok(.Some(auth_frame)) => {
+                            let dl_a = http.read_deadline(std.sys.Clock.now(), 3000u64)
+                            ws.send_text(auth_frame, dl_a) catch {
+                                err => {
+                                    on_status(.Error, "Streamer.bot auth send failed: ${err}")
+                                    closed_cleanly = true
+                                    http.WsConn.abort(move ws)
+                                    return false
+                                }
+                            }
+                            let resp_ev: Option<http.WsEvent> = try { ws.next_event(dl_a)? } catch { _ => .None }
+                            if (resp_ev is .Some(.Message(.Text(rtxt)))) {
+                                let _ = sess.handle_incoming(rtxt)
+                            }
+                            if (sess.state != .Connected) {
+                                on_status(.Error, "Streamer.bot authentication failed: ${sess.last_error}")
+                                closed_cleanly = true
+                                http.WsConn.abort(move ws)
+                                return false
+                            }
+                        }
+                        .Ok(.None) => ()
+                        .Err(msg) => {
+                            on_status(.Error, msg)
+                            closed_cleanly = true
+                            http.WsConn.abort(move ws)
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. RefreshActions + optional Subscribe
+    let dl_init = http.read_deadline(std.sys.Clock.now(), 2000u64)
+    let (_, ga_frame) = sess.prepare_get_actions()
+    ws.send_text(ga_frame, dl_init) catch { _ => () }
+    if (cfg.forward_events) {
+        let sub_id = sess.next_id()
+        ws.send_text(build_sb_subscribe_all_req(sub_id), dl_init) catch { _ => () }
+    }
+    sess.state = .Connected
+    on_status(.Connected, "Streamer.bot bridge connected (${url})")
+
+    // 3. Command + event loop
+    while (!stop_flag.load(.Relaxed)) {
+        for _ in 0..8 {
+            match (cmd_rx.try_recv()) {
+                .Ok(cmd) => {
+                    let dl = http.read_deadline(std.sys.Clock.now(), 2000u64)
+                    match (cmd) {
+                        .DoAction { target, args } => {
+                            let (_, frame) = sess.prepare_do_action(target, args)
+                            ws.send_text(frame, dl) catch { _ => () }
+                        }
+                        .RefreshActions => {
+                            let (_, frame) = sess.prepare_get_actions()
+                            ws.send_text(frame, dl) catch { _ => () }
+                        }
+                        .ExecuteCodeTrigger { trigger_name, args } => {
+                            let rid = sess.next_id()
+                            ws.send_text(build_sb_execute_code_trigger_req(rid, trigger_name, args), dl) catch { _ => () }
+                        }
+                        .Disconnect => {
+                            closed_cleanly = true
+                            http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
+                            on_status(.Disconnected, "Streamer.bot bridge disconnected")
+                            return true
+                        }
+                    }
+                }
+                _ => break
+            }
+        }
+        let dl = http.read_deadline(std.sys.Clock.now(), 150u64)
+        let ev_opt: Option<http.WsEvent> = try {
+            ws.next_event(dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => .None
+            err => {
+                on_status(.Error, "Streamer.bot bridge dropped: ${err}")
+                closed_cleanly = true
+                http.WsConn.abort(move ws)
+                return false
+            }
+        }
+        if (ev_opt is .Some(ev)) {
+            match (ev) {
+                .Message(.Text(txt)) => {
+                    if (sess.handle_incoming(txt) is .Event(bev)) {
+                        on_event(bev)
+                    }
+                }
+                .Closed(_) => {
+                    on_status(.Disconnected, "Streamer.bot bridge closed")
+                    closed_cleanly = true
+                    http.WsConn.abort(move ws)
+                    return false
+                }
+                _ => ()
+            }
+        }
+    }
+    closed_cleanly = true
+    http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
+    on_status(.Disconnected, "Streamer.bot bridge stopped")
+    true
+}
+
+test "outbound streamerbot bridge handles handshake auth, GetActions cache, DoAction, and event decode" {
+    assert build_sb_bridge_url(SbBridgeConfig { host: "127.0.0.1", port: 8080, endpoint: "" }) == "ws://127.0.0.1:8080/"
+    assert build_sb_bridge_url(SbBridgeConfig { host: "10.0.0.5", port: 9090, endpoint: "sb-ws" }) == "ws://10.0.0.5:9090/sb-ws"
+
+    let sess = SbBridgeSession.new()
+    let hello_json = build_sb_hello_json("remote-1", "0.2.6", "slt", "chl")
+    let .Ok(hello) = parse_sb_bridge_hello(hello_json) else { assert false; return }
+    assert hello.auth_required && hello.server_version == "0.2.6"
+
+    // Missing password rejected
+    assert sess.prepare_auth(hello.clone(), "") is .Err(_)
+    // Valid password produces Authenticate frame with SHA-256 response
+    let .Ok(.Some(auth_req)) = sess.prepare_auth(hello, "pass123") else { assert false; return }
+    assert auth_req.contains("\"request\":\"Authenticate\"")
+    assert auth_req.contains(compute_sb_auth_response("pass123", "slt", "chl"))
+
+    // Authenticate OK transitions to Connected
+    assert sess.handle_incoming("{\"id\":\"tc-sb-1\",\"status\":\"ok\"}") is .Response(_)
+    assert sess.state == .Connected
+
+    // GetActions populates cache, then DoAction resolves action ID by name!
+    let (ga_id, _) = sess.prepare_get_actions()
+    let ga_resp = "{\"id\":${jquote(ga_id)},\"status\":\"ok\",\"actions\":[{\"id\":\"uuid-42\",\"name\":\"Shoutout\",\"group\":\"Chat\",\"enabled\":true}]}"
+    let _ = sess.handle_incoming(ga_resp)
+    assert sess.cached_actions.len() == 1u64
+    let da_args: Map<str, str> = Map.new()
+    da_args.insert("targetUser", "Bob")
+    let (_, da_req) = sess.prepare_do_action("shoutout", da_args)
+    assert da_req.contains("\"id\":\"uuid-42\"") && da_req.contains("\"targetUser\":\"Bob\"")
+
+    // Event decode
+    let ev_json = build_sb_event_envelope("Twitch", "ChatMessage", "2026-12-27T18:00:00Z", "{\"user\":\"Alice\"}")
+    match (sess.handle_incoming(ev_json)) {
+        .Event(bev) => {
+            assert bev.source == "Twitch" && bev.event_type == "ChatMessage" && bev.data_json.contains("Alice")
+        }
+        _ => assert false
+    }
+}

@@ -1,12 +1,19 @@
 namespace tc_bot
 
 // Complete 31-Sub-Action Engine matching internal/bot/subactions.go + internal/bot/csharp_subaction.go:
-//   speak_tts, play_sound, send_chat, moderate, redemption_status, platform_action,
-//   set_var, inc_var, if_else, while, foreach, repeat, break, delay, http_request,
-//   run_action, overlay_broadcast, overlay_visibility, obs (19 ops), voice_subtitles,
-//   plugin_action (incl. C# Roslyn Sidecar __tc_* packing), streamerbot_action,
-//   comment, file_io, bot_control, random_group, deck_visual, quote, input_dialog,
-//   run_program, notification.
+//   1. speak_tts        2. play_sound       3. send_chat         4. moderate
+//   5. redemption_status 6. platform_action 7. set_var           8. inc_var
+//   9. if_else          10. while           11. foreach          12. repeat
+//   13. break           14. delay           15. http_request     16. run_action
+//   17. overlay_broadcast 18. overlay_visibility 19. obs (19+ ops) 20. voice_subtitles
+//   21. plugin_action   22. streamerbot_action 23. comment       24. file_io
+//   25. bot_control     26. random_group    27. deck_visual      28. quote
+//   29. input_dialog    30. run_program     31. notification
+//
+// Also produces rich TestRunResult trees (per-step status, duration ms, hierarchical children,
+// variable before/after diffs with sensitive redaction, and emitted effects) and supports
+// stateful in-memory or SQLite (BotStateStore) execution for groups, quotes, reward counters,
+// and execution queue state transitions.
 
 pub fn all_31_subaction_kinds() -> Vec<str> {
     [
@@ -30,6 +37,9 @@ pub fn all_19_obs_ops() -> Vec<str> {
     ]
 }
 
+pub const MAX_LOOP_ITERS: u64 = 250u64
+pub const MAX_WHILE_ITERS: u64 = 1000u64
+
 @derive(Eq, Show)
 pub struct RichSubAction {
     pub kind: str = "comment"
@@ -41,6 +51,22 @@ pub struct RichSubAction {
     pub params: Map<str, str> = Map.new()
     pub then_steps: Vec<RichSubAction> = []
     pub else_steps: Vec<RichSubAction> = []
+    pub id: str = ""
+    pub enabled: bool = true
+    pub stop_on_error: bool = false
+    pub case_insensitive: bool = true
+    pub weight: f64 = 1.0
+}
+
+@derive(Eq, Show)
+pub struct RichActionDef {
+    pub id: str
+    pub name: str = ""
+    pub group: str = ""
+    pub queue_id: str = "default"
+    pub enabled: bool = true
+    pub stop_on_error: bool = false
+    pub sub_actions: Vec<RichSubAction> = []
 }
 
 @derive(Eq, Show)
@@ -53,13 +79,74 @@ pub struct RichBotEffect {
     pub args: Map<str, str> = Map.new()
 }
 
+// Pure in-memory runtime state used when executing rich sub-actions without a live SQLite handle
+// (or synchronized alongside BotStateStore via run_rich_action_with_store).
+pub struct RichRuntimeState {
+    pub actions: Map<str, RichActionDef> = Map.new()
+    pub queues: BotQueueManager = BotQueueManager.new()
+    pub user_groups: Map<str, Set<str>> = Map.new() // lower(group) -> set("platform:user")
+    pub quotes: Vec<QuoteEntry> = []
+    pub next_quote_id: i64 = 1
+    pub reward_counters: Map<str, i64> = Map.new()  // "reward_id:user_id" -> count
+    pub allow_run_program: bool = false
+    pub bot_data_dir: str = ""
+    pub now_ms: i64 = 0
+}
+
+pub fn RichRuntimeState.new() -> RichRuntimeState {
+    RichRuntimeState {}
+}
+
+pub fn RichRuntimeState.register_action(mut st: RichRuntimeState, act: RichActionDef) {
+    st.actions.insert(act.id.clone(), act.clone())
+}
+
+pub fn RichRuntimeState.add_user_to_group(mut st: RichRuntimeState, group_name: str, platform: str, user_id: str) {
+    let gk = std.text.ascii_lower_str(group_name.trim())
+    let mk = "${std.text.ascii_lower_str(platform.trim())}:${std.text.ascii_lower_str(user_id.trim())}"
+    if (gk.is_empty() || user_id.trim().is_empty()) { return }
+    let members = st.user_groups.lookup(gk) ?? Set.new()
+    let _ = members.insert(mk)
+    st.user_groups.insert(gk, members)
+}
+
+pub fn RichRuntimeState.remove_user_from_group(mut st: RichRuntimeState, group_name: str, platform: str, user_id: str) {
+    let gk = std.text.ascii_lower_str(group_name.trim())
+    let mk = "${std.text.ascii_lower_str(platform.trim())}:${std.text.ascii_lower_str(user_id.trim())}"
+    if (st.user_groups.lookup(gk) is .Some(members)) {
+        let _ = members.remove(mk)
+        st.user_groups.insert(gk, members)
+    }
+}
+
+pub fn RichRuntimeState.is_user_in_group(st: RichRuntimeState, group_name: str, platform: str, user_id: str) -> bool {
+    let gk = std.text.ascii_lower_str(group_name.trim())
+    let mk = "${std.text.ascii_lower_str(platform.trim())}:${std.text.ascii_lower_str(user_id.trim())}"
+    if (st.user_groups.lookup(gk) is .Some(members)) {
+        return members.contains(mk)
+    }
+    false
+}
+
+pub fn RichRuntimeState.clear_group(mut st: RichRuntimeState, group_name: str) {
+    let gk = std.text.ascii_lower_str(group_name.trim())
+    st.user_groups.insert(gk, Set.new())
+}
+
 pub struct RichExecOutput {
     pub trace: Vec<TraceStep> = []
     pub effects: Vec<RichBotEffect> = []
     pub broken: bool = false
     pub loop_break: bool = false
+    pub loop_continue: bool = false
+    pub loop_depth: u64 = 0u64
+    pub stop_on_error: bool = false
     pub had_error: bool = false
     pub last_error: str = ""
+    pub steps: Vec<StepTrace> = []
+    pub step_tree: Vec<StepTrace> = []
+    pub var_changes: Vec<VarChange> = []
+    pub total_delay_ms: i64 = 0
 }
 
 pub fn is_csharp_plugin_action(action_id: str) -> bool {
@@ -86,41 +173,1059 @@ pub fn pack_csharp_sidecar_args(sa: RichSubAction, ctx: TemplateContext) -> Map<
     m.insert("__tc_reply_id", mid)
     m.insert("__tc_event_source", ev_src)
     m.insert("__tc_event_type", ctx.args.lookup("eventType") ?? "CommandTriggered")
+    if (sa.params.lookup("save_result_var") is .Some(sv)) {
+        m.insert("save_result_var", sv)
+    }
     m
 }
 
-fn eval_cond(lhs: str, op: str, rhs: str) -> bool {
-    if (op == "==" || op == "eq" || op.is_empty()) { return lhs == rhs }
-    if (op == "!=" || op == "ne") { return lhs != rhs }
-    if (op == "contains") { return std.text.ascii_lower_str(lhs).contains(std.text.ascii_lower_str(rhs)) }
-    if (op == "starts_with") { return std.text.ascii_lower_str(lhs).starts_with(std.text.ascii_lower_str(rhs)) }
-    let lf = std.num.parse_f64(lhs) ?? 0.0
-    let rf = std.num.parse_f64(rhs) ?? 0.0
-    if (op == ">") { return lf > rf }
-    if (op == ">=") { return lf >= rf }
-    if (op == "<") { return lf < rf }
-    if (op == "<=") { return lf <= rf }
-    lhs == rhs
+// Stream Deck / PoundControl dynamic SVG tile renderer (internal/bot/deck_visual.go parity).
+pub fn render_bot_deck_tile_svg(icon: str, color: str, bg: str, title: str, subtitle: str, state: i64) -> str {
+    let eff_bg = if (bg.trim().is_empty()) { "#0F172A" } else { bg.trim() }
+    let eff_fg = if (color.trim().is_empty()) { "#38BDF8" } else { color.trim() }
+    let esc_title = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let esc_sub = subtitle.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let badge = if (state > 0) { "<circle cx=\"124\" cy=\"20\" r=\"7\" fill=\"${eff_fg}\"/>" } else { "" }
+    let icon_lbl = if (icon.trim().is_empty()) { "bolt" } else { icon.trim() }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"144\" height=\"144\" viewBox=\"0 0 144 144\"><rect width=\"144\" height=\"144\" rx=\"16\" fill=\"${eff_bg}\" stroke=\"${eff_fg}\" stroke-width=\"4\"/>${badge}<text x=\"72\" y=\"52\" text-anchor=\"middle\" fill=\"${eff_fg}\" font-size=\"16\" font-family=\"sans-serif\">${icon_lbl}</text><text x=\"72\" y=\"92\" text-anchor=\"middle\" fill=\"#F8FAFC\" font-size=\"18\" font-weight=\"bold\" font-family=\"sans-serif\">${esc_title}</text><text x=\"72\" y=\"118\" text-anchor=\"middle\" fill=\"#94A3B8\" font-size=\"13\" font-family=\"sans-serif\">${esc_sub}</text></svg>"
+}
+
+// Validates a bot File I/O path against null bytes and directory traversal (internal/bot/subactions.go parity).
+pub fn validate_bot_file_path(template_path: str, resolved_path: str, base_dir: str) -> Result<str, str> {
+    let tpl = template_path.trim()
+    let res = resolved_path.trim()
+    if (tpl.is_empty() || res.is_empty()) { return .Err("empty file path") }
+    for i in 0..res.len() {
+        if (res.byte(i) == 0u8) { return .Err("file path contains null byte") }
+    }
+    let norm = std.path.normalize(res)
+    let tpl_abs = tpl.starts_with("/") || (tpl.len() >= 2u64 && tpl.byte(1u64) == ':')
+    let res_abs = res.starts_with("/") || (res.len() >= 2u64 && res.byte(1u64) == ':')
+    if (!tpl_abs) {
+        if (res_abs) { return .Err("relative file path resolved to absolute path") }
+        if (norm == ".." || norm.starts_with("../") || norm.contains("/../")) {
+            return .Err("file path escapes bot data directory")
+        }
+        if (!base_dir.trim().is_empty()) {
+            return .Ok(std.path.join(base_dir.trim(), norm))
+        }
+        return .Ok(norm)
+    }
+    if (norm.contains("/../") || norm.ends_with("/..")) {
+        return .Err("file path contains parent traversal")
+    }
+    .Ok(norm)
+}
+
+// Guards interpolated HTTP URLs against control chars, unexpected userinfo, and host injection.
+pub fn validate_bot_http_url(template_url: str, resolved_url: str, allow_private: bool) -> Result<str, str> {
+    for i in 0..resolved_url.len() {
+        let b = resolved_url.byte(i)
+        if (b == '\r' || b == '\n' || b == 0u8) {
+            return .Err("URL contains invalid control characters")
+        }
+    }
+    let host = tc_core_utils.validate_outbound_url(resolved_url, allow_private) catch {
+        _ => return .Err("SSRF blocked URL: ${resolved_url}")
+    }
+    // Check that static template authority host was not hijacked by an interpolated variable
+    let tpl = template_url.trim()
+    let scheme_opt: Option<u64> = try { .Some(tpl.find("://")?) } catch { _ => .None }
+    if (scheme_opt is .Some(si)) {
+        let after = tpl[(si + 3u64)..tpl.len()].clone()
+        let cut = after.len()
+        for k in 0..after.len() {
+            let c = after.byte(k)
+            if (c == '/' || c == '?' || c == '#') { cut = k; break }
+        }
+        let tpl_auth = after[0..cut].clone()
+        if (!tpl_auth.contains("%") && !tpl_auth.contains("~") && !tpl_auth.contains("$")) {
+            let tpl_host = tc_core_utils.extract_url_host(tpl) catch { _ => "" }
+            if (!tpl_host.is_empty() && tpl_host != host) {
+                return .Err("interpolated URL changed host from ${tpl_host} to ${host}")
+            }
+        }
+    }
+    .Ok(resolved_url.clone())
+}
+
+fn is_unresolved_single_token(raw_expr: str, interpolated: str) -> bool {
+    let raw = raw_expr.trim()
+    if (raw.len() < 3u64 || !raw.starts_with("%") || !raw.ends_with("%")) { return false }
+    let inner = raw[1..(raw.len() - 1u64)].clone()
+    if (inner.contains("%") || has_ascii_ws(inner)) { return false }
+    interpolated.trim() == raw
+}
+
+fn is_truthy_str(s: str) -> bool {
+    let t = std.text.ascii_lower_str(s.trim())
+    !(t.is_empty() || t == "false" || t == "0" || t == "no" || t == "off" || t == "null")
+}
+
+// Evaluates all condition operators matching Go internal/bot/subactions.go + group checks.
+pub fn eval_rich_condition(
+    raw_lhs: str,
+    lhs_in: str,
+    op_in: str,
+    rhs: str,
+    ci: bool,
+    rt: RichRuntimeState,
+    ctx: TemplateContext,
+) -> bool {
+    let op = std.text.ascii_lower_str(op_in.trim())
+    let lhs = if ((op == "empty" || op == "not_empty") && is_unresolved_single_token(raw_lhs, lhs_in)) {
+        ""
+    } else {
+        lhs_in.clone()
+    }
+    if (op == "==" || op == "eq" || op.is_empty()) {
+        return if (ci) { std.text.ascii_lower_str(lhs) == std.text.ascii_lower_str(rhs) } else { lhs == rhs }
+    }
+    if (op == "!=" || op == "ne" || op == "neq") {
+        return if (ci) { std.text.ascii_lower_str(lhs) != std.text.ascii_lower_str(rhs) } else { lhs != rhs }
+    }
+    if (op == "contains") {
+        return if (ci) { std.text.ascii_lower_str(lhs).contains(std.text.ascii_lower_str(rhs)) } else { lhs.contains(rhs) }
+    }
+    if (op == "not_contains") {
+        return if (ci) { !std.text.ascii_lower_str(lhs).contains(std.text.ascii_lower_str(rhs)) } else { !lhs.contains(rhs) }
+    }
+    if (op == "starts_with") {
+        return if (ci) { std.text.ascii_lower_str(lhs).starts_with(std.text.ascii_lower_str(rhs)) } else { lhs.starts_with(rhs) }
+    }
+    if (op == "ends_with") {
+        return if (ci) { std.text.ascii_lower_str(lhs).ends_with(std.text.ascii_lower_str(rhs)) } else { lhs.ends_with(rhs) }
+    }
+    if (op == "empty" || op == "is_empty") { return lhs.trim().is_empty() }
+    if (op == "not_empty" || op == "is_not_empty") { return !lhs.trim().is_empty() }
+    if (op == "truthy") { return is_truthy_str(lhs) }
+    if (op == "falsy") { return !is_truthy_str(lhs) }
+    if (op == "regex" || op == "matches_regex") {
+        return simple_regex_match(rhs, lhs, ci)
+    }
+    if (op == "not_regex" || op == "does_not_match_regex") {
+        return !simple_regex_match(rhs, lhs, ci)
+    }
+    if (op == "list_contains" || op == "in_list") {
+        let want = rhs.trim()
+        if (want.is_empty()) { return false }
+        for it in parse_bot_list(lhs) {
+            if (ci) {
+                if (std.text.ascii_lower_str(it) == std.text.ascii_lower_str(want)) { return true }
+            } else if (it == want) {
+                return true
+            }
+        }
+        return false
+    }
+    if (op == "list_not_contains" || op == "not_in_list") {
+        return !eval_rich_condition(raw_lhs, lhs, "list_contains", rhs, ci, rt, ctx)
+    }
+    if (op == "in_group" || op == "not_in_group") {
+        let plat = ctx.args.lookup("platform") ?? "twitch"
+        let uid = if (!lhs.trim().is_empty()) { lhs.trim() } else { ctx.args.lookup("userId") ?? ctx.args.lookup("user") ?? "" }
+        let in_g = rt.is_user_in_group(rhs, plat, uid)
+        return if (op == "in_group") { in_g } else { !in_g }
+    }
+    if (op == ">" || op == "gt" || op == ">=" || op == "gte" || op == "<" || op == "lt" || op == "<=" || op == "lte") {
+        let lf = std.num.parse_f64(lhs.trim()) catch { _ => return false }
+        let rf = std.num.parse_f64(rhs.trim()) catch { _ => return false }
+        if (op == ">" || op == "gt") { return lf > rf }
+        if (op == ">=" || op == "gte") { return lf >= rf }
+        if (op == "<" || op == "lt") { return lf < rf }
+        if (op == "<=" || op == "lte") { return lf <= rf }
+    }
+    if (ci) { std.text.ascii_lower_str(lhs) == std.text.ascii_lower_str(rhs) } else { lhs == rhs }
 }
 
 fn store_scoped_var(mut ctx: TemplateContext, scope: str, name: str, val: str) {
-    if (scope == "global") { ctx.global_vars.insert(name.clone(), val.clone()) }
-    else if (scope == "session") { ctx.session_vars.insert(name.clone(), val.clone()) }
-    else if (scope == "user") { ctx.user_vars.insert(name.clone(), val.clone()) }
-    else if (scope == "arg") { ctx.args.insert(name.clone(), val.clone()) }
+    let (sc, _) = resolve_var_scope(scope)
+    if (sc == "global") { ctx.global_vars.insert(name.clone(), val.clone()) }
+    else if (sc == "session") { ctx.session_vars.insert(name.clone(), val.clone()) }
+    else if (sc == "user") { ctx.user_vars.insert(name.clone(), val.clone()) }
+    else if (sc == "arg") { ctx.args.insert(name.clone(), val.clone()) }
     else { ctx.action_vars.insert(name.clone(), val.clone()) }
 }
 
+fn delete_scoped_var(mut ctx: TemplateContext, scope: str, name: str) -> bool {
+    let (sc, _) = resolve_var_scope(scope)
+    if (sc == "global") { return ctx.global_vars.remove(name) is .Some(_) }
+    if (sc == "session") { return ctx.session_vars.remove(name) is .Some(_) }
+    if (sc == "user") { return ctx.user_vars.remove(name) is .Some(_) }
+    if (sc == "arg") { return ctx.args.remove(name) is .Some(_) }
+    ctx.action_vars.remove(name) is .Some(_)
+}
+
 fn load_scoped_var(ctx: TemplateContext, scope: str, name: str) -> str {
-    if (scope == "global") { ctx.global_vars.lookup(name) ?? "" }
-    else if (scope == "session") { ctx.session_vars.lookup(name) ?? "" }
-    else if (scope == "user") { ctx.user_vars.lookup(name) ?? "" }
-    else if (scope == "arg") { ctx.args.lookup(name) ?? "" }
+    let (sc, _) = resolve_var_scope(scope)
+    if (sc == "global") { ctx.global_vars.lookup(name) ?? "" }
+    else if (sc == "session") { ctx.session_vars.lookup(name) ?? "" }
+    else if (sc == "user") { ctx.user_vars.lookup(name) ?? "" }
+    else if (sc == "arg") { ctx.args.lookup(name) ?? "" }
     else { ctx.action_vars.lookup(name) ?? "" }
 }
 
-pub const MAX_LOOP_ITERS: u64 = 250u64
+fn record_var_change(
+    mut out: RichExecOutput,
+    ctx: TemplateContext,
+    scope: str,
+    key: str,
+    kind: str,
+    before: str,
+    after: str,
+    deleted: bool,
+) {
+    let sens = ctx.sensitive_keys.contains(key) || ctx.sensitive_keys.contains("${scope}.${key}")
+    out.var_changes.push(VarChange {
+        scope: scope.clone()
+        key: key.clone()
+        kind: kind.clone()
+        before: mask_sensitive_value(before, sens)
+        after: if (deleted) { "" } else { mask_sensitive_value(after, sens) }
+        deleted: deleted
+        sensitive: sens
+    })
+}
 
+fn record_step_trace(
+    mut out: RichExecOutput,
+    action_id: str,
+    action_name: str,
+    depth: u64,
+    kind: str,
+    summary: str,
+    detail: str,
+    status: StepStatus,
+    children: Vec<StepTrace>,
+) -> StepTrace {
+    if (status == .Error) {
+        out.had_error = true
+        out.last_error = detail.clone()
+    }
+    let idx = out.steps.len() + 1u64
+    let st = StepTrace {
+        index: idx
+        depth: depth
+        action_id: action_id.clone()
+        action_name: action_name.clone()
+        kind: kind.clone()
+        summary: summary.clone()
+        detail: detail.clone()
+        status: status
+        duration_ms: 0
+        children: children.clone()
+    }
+    out.steps.push(st.clone())
+    out.trace.push(TraceStep { action_id: action_id.clone(), kind: kind.clone(), detail: detail.clone() })
+    st
+}
+
+// Builds OBS v5 request JSON for all 19+ OBS operations when parameters are directly available.
+pub fn build_obs_subaction_request_json(op_in: str, target: str, text: str, value: str, params: Map<str, str>) -> str {
+    let op = std.text.ascii_lower_str(op_in.trim())
+    let rid = "bot-obs"
+    let scene = params.lookup("scene") ?? target.clone()
+    let source = params.lookup("source") ?? target.clone()
+    let input = params.lookup("input") ?? target.clone()
+    let filter = params.lookup("filter") ?? value.clone()
+    let mode = std.text.ascii_lower_str((params.lookup("mode") ?? value.clone()).trim())
+
+    if (op == "set_scene") {
+        if (mode == "preview") { return tc_obs.build_set_preview_scene_json(rid, scene) }
+        return tc_obs.build_set_scene_json(rid, scene)
+    }
+    if (op == "set_preview_scene") { return tc_obs.build_set_preview_scene_json(rid, scene) }
+    if (op == "get_current_scene") { return tc_obs.build_get_current_program_scene_json(rid) }
+    if (op == "transition" || op == "set_transition") { return tc_obs.build_set_current_scene_transition_json(rid, target) }
+    if (op == "studio_mode") {
+        if (mode == "enable") { return tc_obs.build_set_studio_mode_enabled_json(rid, true) }
+        if (mode == "disable") { return tc_obs.build_set_studio_mode_enabled_json(rid, false) }
+        return tc_obs.build_trigger_studio_mode_transition_json(rid)
+    }
+    if (op == "set_source_visibility" || op == "set_source_visible") {
+        let item_id = std.num.parse_i64(params.lookup("scene_item_id") ?? "0") ?? 0
+        let vis = mode == "show" || mode == "enable" || mode == "true"
+        return tc_obs.build_set_scene_item_enabled_json(rid, scene, item_id, vis)
+    }
+    if (op == "set_filter_enabled") {
+        let en = mode == "enable" || mode == "show" || mode == "true"
+        return tc_obs.build_set_source_filter_enabled_json(rid, source, filter, en)
+    }
+    if (op == "set_input_mute" || op == "set_mute") {
+        if (mode == "toggle") { return tc_obs.build_toggle_input_mute_json(rid, input) }
+        let muted = mode == "mute" || mode == "true"
+        return tc_obs.build_set_input_mute_json(rid, input, muted)
+    }
+    if (op == "toggle_input_mute") { return tc_obs.build_toggle_input_mute_json(rid, input) }
+    if (op == "set_input_volume" || op == "set_volume") {
+        let pct = std.num.parse_f64(value.trim()) ?? (std.num.parse_f64(params.lookup("volume_pct") ?? "100") ?? 100.0)
+        return tc_obs.build_set_input_volume_pct_json(rid, input, pct)
+    }
+    if (op == "set_text") { return tc_obs.build_set_text_source_json(rid, input, text) }
+    if (op == "set_browser_url") { return tc_obs.build_set_browser_url_json(rid, input, if (!text.is_empty()) { text } else { value }) }
+    if (op == "refresh_browser") { return tc_obs.build_refresh_browser_source_json(rid, input) }
+    if (op == "set_media_state" || op == "media_action") { return tc_obs.build_trigger_media_action_json(rid, input, mode) }
+    if (op == "set_transform" || op == "zoom_source" || op == "reset_transform") {
+        let item_id = std.num.parse_i64(params.lookup("scene_item_id") ?? "0") ?? 0
+        let tr_json = if (op == "reset_transform") { tc_obs.default_reset_transform_json() } else if (!text.trim().is_empty()) { text.clone() } else { "{}" }
+        return tc_obs.build_set_scene_item_transform_json(rid, scene, item_id, tr_json)
+    }
+    if (op == "start_stream") { return tc_obs.build_start_stream_json(rid) }
+    if (op == "stop_stream") { return tc_obs.build_stop_stream_json(rid) }
+    if (op == "toggle_stream") {
+        if (mode == "start") { return tc_obs.build_start_stream_json(rid) }
+        if (mode == "stop") { return tc_obs.build_stop_stream_json(rid) }
+        return tc_obs.build_toggle_stream_json(rid)
+    }
+    if (op == "start_record") { return tc_obs.build_start_record_json(rid) }
+    if (op == "stop_record") { return tc_obs.build_stop_record_json(rid) }
+    if (op == "toggle_record") { return tc_obs.build_toggle_record_json(rid) }
+    if (op == "toggle_record_pause") { return tc_obs.build_toggle_record_pause_json(rid) }
+    if (op == "save_replay" || op == "save_replay_buffer") { return tc_obs.build_save_replay_buffer_json(rid) }
+    if (op == "toggle_virtual_cam") { return tc_obs.build_toggle_virtual_cam_json(rid) }
+    if (op == "trigger_hotkey") { return tc_obs.build_trigger_hotkey_json(rid, target) }
+    if (op == "custom_request") {
+        let rtype = params.lookup("request_type") ?? target.clone()
+        return tc_obs.build_request_json(rtype, rid, if (!text.trim().is_empty()) { text } else { "{}" })
+    }
+    ""
+}
+
+fn interpolate_params_map(params: Map<str, str>, mut ctx: TemplateContext) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in params.keys_view() {
+        if (params.lookup(k) is .Some(v)) {
+            out.insert(k.clone(), render_template(v, mut ctx))
+        }
+    }
+    out
+}
+
+fn exec_steps_tree(
+    action_id: str,
+    action_name: str,
+    steps: [RichSubAction],
+    mut ctx: TemplateContext,
+    mut rt: RichRuntimeState,
+    mut out: RichExecOutput,
+    depth: u64,
+    dry_run: bool,
+) -> Vec<StepTrace> {
+    let tree_nodes: Vec<StepTrace> = []
+    if (depth >= MAX_ACTION_DEPTH) {
+        let st = record_step_trace(mut out, action_id, action_name, depth, "error", "Recursion Limit", "max recursion depth exceeded", .Error, [])
+        tree_nodes.push(st)
+        return tree_nodes
+    }
+
+    for sa in steps {
+        if (out.broken || out.loop_break || out.loop_continue) { break }
+        let k = std.text.ascii_lower_str(sa.kind.trim())
+        if (!sa.enabled) {
+            let sk = record_step_trace(mut out, action_id, action_name, depth, k, "Skipped", "Step is disabled", .Skipped, [])
+            tree_nodes.push(sk)
+            continue
+        }
+
+        let prev_err = out.had_error
+        let step_stop_on_err = out.stop_on_error || sa.stop_on_error
+        let t_target = render_template(sa.target, mut ctx)
+        let t_text = render_template(sa.text, mut ctx)
+        let t_value = render_template(sa.value, mut ctx)
+        let t_op = std.text.ascii_lower_str(render_template(sa.op, mut ctx).trim())
+        let eff_params = interpolate_params_map(sa.params, mut ctx)
+
+        if (k == "comment") {
+            if (t_op == "log") {
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "log", text: t_text.clone(), op: "log", args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "comment", "Log Message", truncate_trace_detail(t_text, 240u64), .Ok, []))
+            } else {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "comment", "Comment", truncate_trace_detail(t_text, 240u64), .Ok, []))
+            }
+        } else if (k == "break") {
+            if (t_op == "loop") {
+                if (out.loop_depth > 0u64) {
+                    out.loop_break = true
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "break", "Break Loop", "Exited enclosing loop", .Break, []))
+                } else {
+                    out.broken = true
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "break", "Break Loop", "Not inside a loop — halted action", .Warning, []))
+                }
+            } else if (t_op == "continue") {
+                if (out.loop_depth > 0u64) {
+                    out.loop_continue = true
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "break", "Continue Loop", "Skipped to next iteration", .Ok, []))
+                } else {
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "break", "Continue Loop", "Not inside a loop — skipped", .Warning, []))
+                }
+            } else {
+                out.broken = true
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "break", "Stop Action", "Halted remaining steps", .Break, []))
+            }
+            break
+        } else if (k == "delay") {
+            let expr = sa.params.lookup("delay_expr") ?? ""
+            let raw_ms = if (!expr.trim().is_empty()) { render_template(expr, mut ctx) } else { t_value.clone() }
+            let ms_f = std.num.parse_f64(raw_ms.trim()) ?? 0.0
+            let ms = if (ms_f > 0.0) { std.f64.round(ms_f).to_i64() } else { 0 }
+            out.total_delay_ms += ms
+            eff_params.insert("ms", "${ms}")
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "delay", value: "${ms}", args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "delay", "Delay", "Waited ${ms} ms", .Ok, []))
+        } else if (k == "set_var") {
+            let (scope_lbl, scope_ok) = resolve_var_scope(sa.scope)
+            let key = t_target.trim()
+            if (!scope_ok || key.is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "set_var", "Set Variable", "Skipped: empty key or invalid scope '${sa.scope}'", .Warning, []))
+            } else {
+                let before = load_scoped_var(ctx, scope_lbl, key)
+                let is_del = t_op == "delete" || t_op == "unset" || (eff_params.lookup("delete") ?? "false") == "true"
+                let vmode = std.text.ascii_lower_str((eff_params.lookup("value_mode") ?? t_op.clone()).trim())
+                if (is_del) {
+                    let _ = delete_scoped_var(mut ctx, scope_lbl, key)
+                    record_var_change(mut out, ctx, scope_lbl, key, "string", before, "", true)
+                    eff_params.insert("deleted", "true")
+                    eff_params.insert("scope", scope_lbl.clone())
+                    if (!dry_run) {
+                        out.effects.push(RichBotEffect { kind: "set_var", target: key.clone(), value: "", op: scope_lbl.clone(), args: eff_params })
+                    }
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "set_var", "Delete Variable", "Deleted ${scope_lbl}.${key}", .Ok, []))
+                } else if (vmode == "list_add_unique" || vmode == "list_append" || vmode == "list_remove" || vmode == "list_clear") {
+                    let next_list = mutate_bot_list(parse_bot_list(before).view_of(), vmode, t_value, sa.case_insensitive)
+                    let formatted = format_bot_list(next_list.view_of())
+                    store_scoped_var(mut ctx, scope_lbl, key, formatted)
+                    record_var_change(mut out, ctx, scope_lbl, key, "list", before, formatted, false)
+                    eff_params.insert("kind", "list")
+                    eff_params.insert("scope", scope_lbl.clone())
+                    if (!dry_run) {
+                        out.effects.push(RichBotEffect { kind: "set_var", target: key.clone(), value: formatted.clone(), op: scope_lbl.clone(), args: eff_params })
+                    }
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "set_var", "Set List Variable", "${scope_lbl}.${key} (${vmode}) -> ${formatted}", .Ok, []))
+                } else {
+                    let eff_val = t_value.clone()
+                    if (eff_val.is_empty()) {
+                        if (eff_params.lookup("default_value") is .Some(dv)) { eff_val = dv }
+                    }
+                    let vkind = normalize_var_kind(eff_params.lookup("kind") ?? "string")
+                    if (vkind == "list") { eff_val = format_bot_list(parse_bot_list(eff_val).view_of()) }
+                    store_scoped_var(mut ctx, scope_lbl, key, eff_val)
+                    record_var_change(mut out, ctx, scope_lbl, key, vkind, before, eff_val, false)
+                    eff_params.insert("kind", vkind)
+                    eff_params.insert("scope", scope_lbl.clone())
+                    if (!dry_run) {
+                        out.effects.push(RichBotEffect { kind: "set_var", target: key.clone(), value: eff_val.clone(), op: scope_lbl.clone(), args: eff_params })
+                    }
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "set_var", "Set Variable", "${scope_lbl}.${key} = ${eff_val}", .Ok, []))
+                }
+            }
+        } else if (k == "inc_var") {
+            let (scope_lbl, scope_ok) = resolve_var_scope(sa.scope)
+            let key = t_target.trim()
+            if (!scope_ok || key.is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "inc_var", "Increment Variable", "Skipped: empty key or invalid scope", .Warning, []))
+            } else {
+                let before = load_scoped_var(ctx, scope_lbl, key)
+                let cur = std.num.parse_f64(before.trim()) ?? 0.0
+                let delta = std.num.parse_f64(t_value.trim()) ?? 1.0
+                let next_val = cur + delta
+                let (nk, next_s) = format_inc_var_number(next_val, eff_params.lookup("kind") ?? "", delta)
+                store_scoped_var(mut ctx, scope_lbl, key, next_s)
+                if (scope_lbl != "arg") { ctx.args.insert(key.clone(), next_s.clone()) }
+                record_var_change(mut out, ctx, scope_lbl, key, nk, before, next_s, false)
+                eff_params.insert("kind", nk)
+                eff_params.insert("scope", scope_lbl.clone())
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "set_var", target: key.clone(), value: next_s.clone(), op: scope_lbl.clone(), args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "inc_var", "Increment Variable", "${scope_lbl}.${key} += ${format_math_result(delta)} (${before} -> ${next_s})", .Ok, []))
+            }
+        } else if (k == "if_else") {
+            let lhs = render_template(sa.target, mut ctx)
+            let rhs = render_template(sa.value, mut ctx)
+            let matched = eval_rich_condition(sa.target, lhs, t_op, rhs, sa.case_insensitive, rt, ctx)
+            let branch_lbl = if (matched) { "Then" } else { "Else" }
+            let detail = "${lhs} ${t_op} ${rhs} -> ${branch_lbl}"
+            let header = record_step_trace(mut out, action_id, action_name, depth, "if_else", "If / Else", detail, .Ok, [])
+            let children = if (matched) {
+                exec_steps_tree(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+            } else {
+                exec_steps_tree(action_id, action_name, sa.else_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+            }
+            header.children = children
+            tree_nodes.push(header)
+        } else if (k == "repeat") {
+            let cnt_f = std.num.parse_f64(t_value.trim()) ?? 0.0
+            let cnt_raw = if (cnt_f > 0.0) { std.f64.trunc(cnt_f).to_u64() } else { 0u64 }
+            let cnt = std.num.min<u64>(cnt_raw, MAX_LOOP_ITERS)
+            let header = record_step_trace(mut out, action_id, action_name, depth, "repeat", "Repeat", "${cnt} iteration(s)", .Ok, [])
+            out.loop_depth += 1u64
+            let all_kids: Vec<StepTrace> = []
+            for ri in 0..cnt {
+                if (out.broken) { break }
+                ctx.args.insert("repeatIndex", "${ri}")
+                ctx.args.insert("loopIndex", "${ri}")
+                ctx.args.insert("loopIteration", "${ri + 1u64}")
+                ctx.args.insert("loopCount", "${cnt}")
+                let iter_kids = exec_steps_tree(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                for c in iter_kids { all_kids.push(c.clone()) }
+                if (out.loop_break) { out.loop_break = false; break }
+                if (out.loop_continue) { out.loop_continue = false }
+            }
+            out.loop_depth -= 1u64
+            header.children = all_kids
+            tree_nodes.push(header)
+        } else if (k == "foreach") {
+            let items = parse_bot_list(t_value)
+            let cap = std.num.min<u64>(items.len(), MAX_LOOP_ITERS)
+            let item_var = (eff_params.lookup("item_var") ?? "item").trim()
+            if (item_var.is_empty() || item_var == "loopIndex" || item_var == "loopIteration" || item_var == "loopCount") {
+                item_var = "item"
+            }
+            let header = record_step_trace(mut out, action_id, action_name, depth, "foreach", "For Each", "${cap} item(s) as %${item_var}%", .Ok, [])
+            out.loop_depth += 1u64
+            let all_kids: Vec<StepTrace> = []
+            for fi in 0..cap {
+                if (out.broken) { break }
+                ctx.args.insert(item_var.clone(), items[fi].clone())
+                ctx.args.insert("itemIndex", "${fi}")
+                ctx.args.insert("loopIndex", "${fi}")
+                ctx.args.insert("loopIteration", "${fi + 1u64}")
+                ctx.args.insert("loopCount", "${cap}")
+                let iter_kids = exec_steps_tree(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                for c in iter_kids { all_kids.push(c.clone()) }
+                if (out.loop_break) { out.loop_break = false; break }
+                if (out.loop_continue) { out.loop_continue = false }
+            }
+            out.loop_depth -= 1u64
+            header.children = all_kids
+            tree_nodes.push(header)
+        } else if (k == "while") {
+            let cap_param = std.num.parse_u64(eff_params.lookup("max_iters") ?? "${MAX_WHILE_ITERS}") ?? MAX_WHILE_ITERS
+            let max_it = std.num.min<u64>(cap_param, MAX_WHILE_ITERS)
+            out.loop_depth += 1u64
+            let all_kids: Vec<StepTrace> = []
+            let ran: u64 = 0u64
+            for wi in 0..max_it {
+                if (out.broken) { break }
+                ctx.args.insert("whileIndex", "${wi}")
+                ctx.args.insert("loopIndex", "${wi}")
+                ctx.args.insert("loopIteration", "${wi + 1u64}")
+                let lhs = render_template(sa.target, mut ctx)
+                let rhs = render_template(sa.value, mut ctx)
+                if (!eval_rich_condition(sa.target, lhs, t_op, rhs, sa.case_insensitive, rt, ctx)) { break }
+                ran += 1u64
+                let iter_kids = exec_steps_tree(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                for c in iter_kids { all_kids.push(c.clone()) }
+                if (out.loop_break) { out.loop_break = false; break }
+                if (out.loop_continue) { out.loop_continue = false }
+            }
+            out.loop_depth -= 1u64
+            let st_status = if (ran >= max_it) { StepStatus.Warning } else { StepStatus.Ok }
+            let header = record_step_trace(mut out, action_id, action_name, depth, "while", "While Loop", "Completed ${ran} iteration(s)", st_status, all_kids)
+            tree_nodes.push(header)
+        } else if (k == "random_group") {
+            let enabled_steps: Vec<RichSubAction> = []
+            let total_w = 0.0
+            for ch in sa.then_steps {
+                if (!ch.enabled) { continue }
+                let w = if (ch.weight > 0.0) { ch.weight } else { 1.0 }
+                enabled_steps.push(ch.clone())
+                total_w = total_w + w
+            }
+            if (enabled_steps.len() == 0u64) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "random_group", "Random Group", "No enabled choices", .Skipped, []))
+            } else {
+                let r_unit = (next_rand(mut ctx) % 10000u64).to_f64() / 10000.0
+                let pick_target = r_unit * total_w
+                let acc = 0.0
+                let idx: u64 = enabled_steps.len() - 1u64
+                for ei in 0..enabled_steps.len() {
+                    let w = if (enabled_steps[ei].weight > 0.0) { enabled_steps[ei].weight } else { 1.0 }
+                    acc = acc + w
+                    if (pick_target < acc) { idx = ei; break }
+                }
+                let header = record_step_trace(mut out, action_id, action_name, depth, "random_group", "Random Group", "Picked #${idx + 1u64} of ${enabled_steps.len()}", .Ok, [])
+                let chosen: [RichSubAction; 1] = [enabled_steps[idx].clone()]
+                header.children = exec_steps_tree(action_id, action_name, chosen, mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                tree_nodes.push(header)
+            }
+        } else if (k == "run_action") {
+            let target_id = t_target.trim()
+            if (target_id.is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "run_action", "Run Action", "Skipped: missing target action ID", .Warning, []))
+            } else {
+                // Lookup by ID or case-insensitive Name in rt.actions
+                let found_opt: Option<RichActionDef> = rt.actions.lookup(target_id)
+                if (found_opt is .None) {
+                    let want_l = std.text.ascii_lower_str(target_id)
+                    for ak in rt.actions.keys_view() {
+                        if (rt.actions.lookup(ak) is .Some(a)) {
+                            if (std.text.ascii_lower_str(a.name.trim()) == want_l) {
+                                found_opt = .Some(a)
+                                break
+                            }
+                        }
+                    }
+                }
+                if (found_opt is .Some(sub_act)) {
+                    if (!sub_act.enabled) {
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "run_action", "Run Action", "Skipped: '${sub_act.name}' disabled", .Skipped, []))
+                    } else {
+                        let header = record_step_trace(mut out, action_id, action_name, depth, "run_action", "Run Action", "Running ${sub_act.name}", .Ok, [])
+                        let prev_soe = out.stop_on_error
+                        out.stop_on_error = sub_act.stop_on_error
+                        header.children = exec_steps_tree(sub_act.id.clone(), sub_act.name.clone(), sub_act.sub_actions.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                        out.stop_on_error = prev_soe
+                        tree_nodes.push(header)
+                    }
+                } else {
+                    if (!dry_run) {
+                        out.effects.push(RichBotEffect { kind: "run_action", target: target_id.clone(), text: t_text, value: t_value, op: t_op, args: eff_params })
+                    }
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "run_action", "Run Action", "Dispatched external action '${target_id}'", .Ok, []))
+                }
+            }
+        } else if (k == "http_request") {
+            let allow_priv = (eff_params.lookup("allow_private") ?? "false") == "true"
+            let method = if (t_op.is_empty()) { "GET" } else { std.text.ascii_upper_str(t_op) }
+            match (validate_bot_http_url(sa.target, t_target, allow_priv)) {
+                .Ok(checked_url) => {
+                    let body = if (!sa.text.trim().is_empty()) {
+                        let ct = std.text.ascii_lower_str(eff_params.lookup("header:Content-Type") ?? eff_params.lookup("content_type") ?? "")
+                        if (!ct.is_empty() && !ct.contains("json")) { t_text.clone() } else { interpolate_json_aware(sa.text, mut ctx) }
+                    } else {
+                        ""
+                    }
+                    eff_params.insert("method", method.clone())
+                    if (!dry_run) {
+                        out.effects.push(RichBotEffect {
+                            kind: "http_request", target: checked_url.clone(), text: body, value: t_value, op: method.clone(), args: eff_params
+                        })
+                    }
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "http_request", "HTTP Request", "${method} ${checked_url}", .Ok, []))
+                }
+                .Err(err_msg) => {
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "http_request", "HTTP Request", err_msg, .Error, []))
+                }
+            }
+        } else if (k == "obs") {
+            let obs_op = if (t_op.is_empty()) { "set_scene" } else { t_op.clone() }
+            if (obs_op == "get_current_scene") {
+                let cur_sc = ctx.obs_vars.lookup("scene") ?? ""
+                ctx.args.insert("currentScene", cur_sc.clone())
+                ctx.args.insert("obs.scene", cur_sc.clone())
+            }
+            let req_json = build_obs_subaction_request_json(obs_op, t_target, t_text, t_value, eff_params)
+            if (!req_json.is_empty()) { eff_params.insert("obs_request_json", req_json) }
+            if (!dry_run) {
+                out.effects.push(RichBotEffect {
+                    kind: "obs", target: t_target.clone(), text: t_text, value: t_value, op: obs_op.clone(), args: eff_params
+                })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "obs", "Control OBS", "${obs_op}: ${t_target}", .Ok, []))
+        } else if (k == "speak_tts") {
+            let txt = t_text.trim()
+            if (txt.is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "speak_tts", "Speak TTS", "Skipped: empty speech text", .Warning, []))
+            } else {
+                let speed = eff_params.lookup("speed") ?? "1.0"
+                let pitch_f = std.num.parse_f64(eff_params.lookup("pitch") ?? "0") ?? 0.0
+                let pitch_c = if (pitch_f < -12.0) { -12.0 } else if (pitch_f > 12.0) { 12.0 } else { pitch_f }
+                eff_params.insert("speed", speed)
+                eff_params.insert("pitch", format_math_result(pitch_c))
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "speak_tts", target: t_target.clone(), text: txt.clone(), value: t_value, op: t_op, args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "speak_tts", "Speak TTS", "[${t_target}] ${truncate_trace_detail(txt, 160u64)}", .Ok, []))
+            }
+        } else if (k == "play_sound") {
+            let preset = eff_params.lookup("preset") ?? ""
+            let path = if (!t_target.trim().is_empty()) { t_target.trim() } else { eff_params.lookup("path") ?? "" }
+            if (preset.trim().is_empty() && path.is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "play_sound", "Play Sound", "Skipped: empty preset and file path", .Warning, []))
+            } else {
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "play_sound", target: path.clone(), text: preset.clone(), value: t_value, op: t_op, args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "play_sound", "Play Sound", if (!preset.is_empty()) { "preset:${preset}" } else { path }, .Ok, []))
+            }
+        } else if (k == "send_chat") {
+            let txt = t_text.trim()
+            if (txt.is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "send_chat", "Send Chat", "Skipped: empty message", .Warning, []))
+            } else {
+                let plat = if (!t_target.trim().is_empty()) { std.text.ascii_lower_str(t_target.trim()) } else { ctx.args.lookup("platform") ?? "twitch" }
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "send_chat", target: plat.clone(), text: txt.clone(), value: t_value, op: t_op, args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "send_chat", "Send Chat", "[${plat}] ${truncate_trace_detail(txt, 160u64)}", .Ok, []))
+            }
+        } else if (k == "moderate") {
+            let plat = eff_params.lookup("platform") ?? (ctx.args.lookup("platform") ?? "twitch")
+            let mod_op = if (t_op.is_empty()) { "timeout" } else { t_op.clone() }
+            eff_params.insert("platform", plat.clone())
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "moderate", target: t_target.clone(), text: t_text, value: t_value, op: mod_op.clone(), args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "moderate", "Moderate", "[${plat}] ${mod_op} ${t_target}", .Ok, []))
+        } else if (k == "redemption_status") {
+            let plat = eff_params.lookup("platform") ?? (ctx.args.lookup("platform") ?? "twitch")
+            let status = if (t_op.contains("cancel") || t_op.contains("refund")) { "CANCELED" } else { "FULFILLED" }
+            let rid = if (!t_target.trim().is_empty()) { t_target.trim() } else { ctx.args.lookup("rewardId") ?? "" }
+            let red_id = if (!t_value.trim().is_empty()) { t_value.trim() } else { ctx.args.lookup("redemptionId") ?? "" }
+            eff_params.insert("platform", plat.clone())
+            eff_params.insert("reward_id", rid)
+            eff_params.insert("redemption_id", red_id)
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "redemption_status", target: plat.clone(), value: status.clone(), op: status.clone(), args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "redemption_status", "Redemption Status", "[${plat}] ${status}", .Ok, []))
+        } else if (k == "platform_action") {
+            let plat = eff_params.lookup("platform") ?? (ctx.args.lookup("platform") ?? "twitch")
+            let clean_target = if (t_target.trim().starts_with("@")) { t_target.trim()[1..t_target.trim().len()].trim() } else { t_target.trim() }
+            eff_params.insert("platform", plat.clone())
+            if (t_op.is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "platform_action", "Platform Action", "Error: missing operation", .Error, []))
+            } else {
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "platform_action", target: clean_target.clone(), text: t_text, value: t_value, op: t_op.clone(), args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "platform_action", "Platform Action", "[${plat}] ${t_op} ${clean_target}", .Ok, []))
+            }
+        } else if (k == "overlay_broadcast") {
+            let payload = interpolate_json_aware(sa.text, mut ctx)
+            let ev_name = if (!t_target.trim().is_empty()) { t_target.trim() } else { eff_params.lookup("event_name") ?? "bot_event" }
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "overlay_broadcast", target: ev_name.clone(), text: payload.clone(), value: t_value, op: t_op, args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "overlay_broadcast", "Overlay Event", "${ev_name}: ${truncate_trace_detail(payload, 120u64)}", .Ok, []))
+        } else if (k == "overlay_visibility") {
+            let target_obj = t_target.trim()
+            let mode = if (t_op.is_empty()) { "toggle" } else { t_op.clone() }
+            if (target_obj.is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "overlay_visibility", "Overlay Visibility", "Error: overlay target is required", .Error, []))
+            } else if (!(mode == "toggle" || mode == "show" || mode == "enable" || mode == "hide" || mode == "disable")) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "overlay_visibility", "Overlay Visibility", "Error: unsupported mode '${mode}'", .Error, []))
+            } else {
+                let cur_vis = (ctx.overlay_vars.lookup(target_obj) ?? "true") == "true"
+                let next_vis = if (mode == "show" || mode == "enable") { true } else if (mode == "hide" || mode == "disable") { false } else { !cur_vis }
+                let next_s = if (next_vis) { "true" } else { "false" }
+                ctx.overlay_vars.insert(target_obj.clone(), next_s.clone())
+                ctx.args.insert("overlayObjectVisible", next_s.clone())
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "overlay_visibility", target: target_obj.clone(), value: next_s.clone(), op: mode.clone(), args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "overlay_visibility", "Overlay Visibility", "${target_obj} (${mode}) -> ${next_s}", .Ok, []))
+            }
+        } else if (k == "voice_subtitles") {
+            let cc_op = if (t_op.is_empty()) { "toggle" } else { t_op.clone() }
+            let cur_p = (ctx.cc_vars.lookup("paused") ?? "false") == "true"
+            let next_p = if (cc_op == "pause") { true } else if (cc_op == "resume") { false } else if (cc_op == "toggle") { !cur_p } else { cur_p }
+            ctx.cc_vars.insert("paused", if (next_p) { "true" } else { "false" })
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "voice_subtitles", op: cc_op.clone(), args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "voice_subtitles", "Voice Subtitles", "Op: ${cc_op}", .Ok, []))
+        } else if (k == "plugin_action") {
+            let p_args = if (is_csharp_plugin_action(t_target)) {
+                pack_csharp_sidecar_args(sa, ctx)
+            } else {
+                let merged: Map<str, str> = Map.new()
+                for ak in ctx.args.keys_view() {
+                    if (ctx.args.lookup(ak) is .Some(av)) { merged.insert(ak.clone(), av) }
+                }
+                for pk in eff_params.keys_view() {
+                    if (eff_params.lookup(pk) is .Some(pv)) { merged.insert(pk.clone(), pv) }
+                }
+                merged
+            }
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "plugin_action", target: t_target.clone(), text: t_text, value: t_value, op: t_op, args: p_args })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "plugin_action", "Plugin Action", t_target, .Ok, []))
+        } else if (k == "streamerbot_action") {
+            let sb_args: Map<str, str> = Map.new()
+            for std_k in ["user", "displayName", "platform", "message", "rawInput"] {
+                if (ctx.args.lookup(std_k) is .Some(sv)) { sb_args.insert(std_k.clone(), sv) }
+            }
+            for pk in eff_params.keys_view() {
+                if (eff_params.lookup(pk) is .Some(pv)) { sb_args.insert(pk.clone(), pv) }
+            }
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "streamerbot_action", target: t_target.clone(), text: t_text, value: t_value, op: t_op, args: sb_args })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "streamerbot_action", "Streamer.bot Action", t_target, .Ok, []))
+        } else if (k == "file_io") {
+            match (validate_bot_file_path(sa.target, t_target, rt.bot_data_dir)) {
+                .Ok(safe_path) => {
+                    let fop = if (t_op.is_empty()) { "read_random_line" } else { t_op.clone() }
+                    eff_params.insert("safe_path", safe_path.clone())
+                    if (!dry_run) {
+                        out.effects.push(RichBotEffect { kind: "file_io", target: safe_path.clone(), text: t_text, value: t_value, op: fop.clone(), args: eff_params })
+                    }
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "file_io", "File I/O", "${fop}: ${safe_path}", .Ok, []))
+                }
+                .Err(err_msg) => {
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "file_io", "File I/O", "Blocked: ${err_msg}", .Error, []))
+                }
+            }
+        } else if (k == "bot_control") {
+            let bc_op = t_op.clone()
+            let plat = eff_params.lookup("platform") ?? (ctx.args.lookup("platform") ?? "twitch")
+            let uid = eff_params.lookup("user_id") ?? eff_params.lookup("key") ?? (ctx.args.lookup("userId") ?? ctx.args.lookup("user") ?? "")
+            if (bc_op == "pause_queue") {
+                let ok = rt.queues.pause_queue(t_target)
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Pause Queue", "${t_target} (ok=${ok})", .Ok, []))
+            } else if (bc_op == "resume_queue") {
+                let clear_q = (eff_params.lookup("mode") ?? t_value.clone()) == "clear"
+                let ok = rt.queues.resume_queue(t_target, clear_q)
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Resume Queue", "${t_target} clear=${clear_q} (ok=${ok})", .Ok, []))
+            } else if (bc_op == "clear_queue") {
+                let ok = rt.queues.clear_queue(t_target)
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Clear Queue", "${t_target} (ok=${ok})", .Ok, []))
+            } else if (bc_op == "pause_all_queues") {
+                rt.queues.pause_all()
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Pause All Queues", "All queues paused", .Ok, []))
+            } else if (bc_op == "resume_all_queues") {
+                let clear_q = (eff_params.lookup("mode") ?? t_value.clone()) == "clear"
+                rt.queues.resume_all(clear_q)
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Resume All Queues", "Resumed all (clear=${clear_q})", .Ok, []))
+            } else if (bc_op == "set_queue_state") {
+                let mode = std.text.ascii_lower_str((eff_params.lookup("mode") ?? t_value.clone()).trim())
+                if (mode == "pause") { let _ = rt.queues.pause_queue(t_target) }
+                else if (mode == "clear") { let _ = rt.queues.clear_queue(t_target) }
+                else if (mode == "resume_clear") { let _ = rt.queues.resume_queue(t_target, true) }
+                else { let _ = rt.queues.resume_queue(t_target, false) }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Set Queue State", "${t_target} -> ${mode}", .Ok, []))
+            } else if (bc_op == "add_user_to_group") {
+                rt.add_user_to_group(t_target, plat, uid)
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Add User To Group", "${uid} -> ${t_target}", .Ok, []))
+            } else if (bc_op == "remove_user_from_group") {
+                rt.remove_user_from_group(t_target, plat, uid)
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Remove User From Group", "${uid} <- ${t_target}", .Ok, []))
+            } else if (bc_op == "user_in_group") {
+                let in_g = rt.is_user_in_group(t_target, plat, uid)
+                ctx.args.insert("inGroup", if (in_g) { "True" } else { "False" })
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "User In Group", "${uid} in ${t_target} -> ${in_g}", .Ok, []))
+            } else if (bc_op == "clear_group") {
+                rt.clear_group(t_target)
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Clear Group", "Cleared ${t_target}", .Ok, []))
+            } else if (bc_op == "inc_reward_counter" || bc_op == "get_reward_counter" || bc_op == "reset_reward_counter") {
+                let rk = "${t_target}:${uid}"
+                if (bc_op == "inc_reward_counter") {
+                    let prev_c = rt.reward_counters.lookup(rk) ?? 0
+                    let next_c = prev_c + 1
+                    rt.reward_counters.insert(rk, next_c)
+                    ctx.args.insert("rewardCount", "${next_c}")
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Inc Reward Counter", "${t_target}/${uid} -> ${next_c}", .Ok, []))
+                } else if (bc_op == "reset_reward_counter") {
+                    rt.reward_counters.insert(rk, 0)
+                    ctx.args.insert("rewardCount", "0")
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Reset Reward Counter", "${t_target}/${uid} -> 0", .Ok, []))
+                } else {
+                    let cur_c = rt.reward_counters.lookup(rk) ?? 0
+                    ctx.args.insert("rewardCount", "${cur_c}")
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Get Reward Counter", "${t_target}/${uid} = ${cur_c}", .Ok, []))
+                }
+            } else {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "bot_control", "Bot Control", "${bc_op}: ${t_target}", .Ok, []))
+            }
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "bot_control", target: t_target, text: t_text, value: t_value, op: bc_op, args: eff_params })
+            }
+        } else if (k == "deck_visual") {
+            let icon = eff_params.lookup("icon") ?? "bolt"
+            let color = eff_params.lookup("color") ?? "#38BDF8"
+            let bg = eff_params.lookup("background_color") ?? "#0F172A"
+            let title = if (!t_text.trim().is_empty()) { t_text.trim() } else { t_target.clone() }
+            let sub = t_value.trim()
+            let st_n = std.num.parse_i64(eff_params.lookup("state") ?? "0") ?? 0
+            let svg = render_bot_deck_tile_svg(icon, color, bg, title, sub, st_n)
+            eff_params.insert("svg", svg)
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "deck_visual", target: t_target.clone(), text: title.clone(), value: sub, op: t_op, args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "deck_visual", "Deck Visual", "${t_target} -> ${title}", .Ok, []))
+        } else if (k == "quote") {
+            let qop = if (t_op.is_empty()) { "get" } else { t_op.clone() }
+            if (qop == "add") {
+                let qtxt = t_text.trim()
+                if (qtxt.is_empty()) {
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "quote", "Add Quote", "Skipped: empty quote text", .Warning, []))
+                } else {
+                    let qid = rt.next_quote_id
+                    rt.next_quote_id += 1
+                    rt.quotes.push(QuoteEntry {
+                        id: qid
+                        platform: ctx.args.lookup("platform") ?? "twitch"
+                        user_id: ctx.args.lookup("userId") ?? ""
+                        user_name: ctx.args.lookup("displayName") ?? ctx.args.lookup("user") ?? ""
+                        game_name: ctx.args.lookup("category") ?? ""
+                        quote: qtxt.clone()
+                        created_at: rt.now_ms
+                    })
+                    ctx.args.insert("quoteId", "${qid}")
+                    ctx.args.insert("quote", qtxt.clone())
+                    ctx.args.insert("quoteCount", "${rt.quotes.len()}")
+                    if (!dry_run) {
+                        out.effects.push(RichBotEffect { kind: "quote", target: "${qid}", text: qtxt.clone(), op: "add", args: eff_params })
+                    }
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "quote", "Add Quote", "Added quote #${qid}", .Ok, []))
+                }
+            } else if (qop == "delete") {
+                let want_id = std.num.parse_i64(t_value.trim()) ?? 0
+                let kept: Vec<QuoteEntry> = []
+                let deleted = false
+                for qe in rt.quotes {
+                    if (qe.id == want_id) { deleted = true } else { kept.push(qe.clone()) }
+                }
+                rt.quotes = kept
+                ctx.args.insert("quoteDeleted", if (deleted) { "True" } else { "False" })
+                ctx.args.insert("quoteCount", "${rt.quotes.len()}")
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "quote", value: "${want_id}", op: "delete", args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "quote", "Delete Quote", "Quote #${want_id} deleted=${deleted}", .Ok, []))
+            } else {
+                let mode = std.text.ascii_lower_str((eff_params.lookup("mode") ?? "").trim())
+                let found_q: Option<QuoteEntry> = .None
+                if (mode == "by_id" || !t_value.trim().is_empty()) {
+                    let want_id = std.num.parse_i64(t_value.trim()) ?? 0
+                    for qe in rt.quotes {
+                        if (qe.id == want_id) { found_q = .Some(qe.clone()); break }
+                    }
+                } else if (rt.quotes.len() > 0u64) {
+                    let qi = next_rand(mut ctx) % rt.quotes.len()
+                    found_q = .Some(rt.quotes[qi].clone())
+                }
+                ctx.args.insert("quoteCount", "${rt.quotes.len()}")
+                if (found_q is .Some(q)) {
+                    ctx.args.insert("quoteFound", "True")
+                    ctx.args.insert("quoteId", "${q.id}")
+                    ctx.args.insert("quote", q.quote.clone())
+                    ctx.args.insert("quoteUser", q.user_name.clone())
+                    ctx.args.insert("quoteGame", q.game_name.clone())
+                    if (!dry_run) {
+                        out.effects.push(RichBotEffect { kind: "quote", target: "${q.id}", text: q.quote.clone(), op: "get", args: eff_params })
+                    }
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "quote", "Get Quote", "Quote #${q.id}: ${truncate_trace_detail(q.quote, 120u64)}", .Ok, []))
+                } else {
+                    ctx.args.insert("quoteFound", "False")
+                    ctx.args.insert("quote", "")
+                    ctx.args.insert("quoteId", "0")
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "quote", "Get Quote", "No quote found", .Warning, []))
+                }
+            }
+        } else if (k == "input_dialog") {
+            let save_var = (eff_params.lookup("save_var") ?? "userInput").trim()
+            let sv = if (save_var.is_empty()) { "userInput" } else { save_var }
+            ctx.args.insert(sv.clone(), t_value.clone())
+            ctx.args.insert("inputCanceled", "False")
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "input_dialog", target: sv.clone(), text: t_text, value: t_value.clone(), args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "input_dialog", "Input Dialog", "%${sv}% = ${t_value}", .Ok, []))
+        } else if (k == "run_program") {
+            let approved = (eff_params.lookup("approved") ?? "false") == "true"
+            if (!rt.allow_run_program || !approved) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "run_program", "Run Program", "Blocked: requires AllowRunProgram opt-in and per-step approval", .Warning, []))
+            } else if (sa.target.contains("%") || sa.target.contains("~")) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "run_program", "Run Program", "Blocked: executable path cannot contain variable placeholders", .Warning, []))
+            } else {
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "run_program", target: t_target.clone(), text: t_text, value: t_value, args: eff_params })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "run_program", "Run Program", t_target, .Ok, []))
+            }
+        } else if (k == "notification") {
+            let title = if (!t_target.trim().is_empty()) { t_target.trim() } else { "TownCrier" }
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "notification", target: title.clone(), text: t_text.clone(), value: t_value, args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "notification", "Notification", "${title}: ${t_text}", .Ok, []))
+        } else {
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: k.clone(), target: t_target.clone(), text: t_text.clone(), value: t_value, op: t_op, args: eff_params })
+            }
+            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, k, "Sub-Action", if (!t_text.is_empty()) { t_text } else { t_target }, .Ok, []))
+        }
+
+        if (!prev_err && out.had_error && step_stop_on_err) {
+            out.broken = true
+            break
+        }
+    }
+    tree_nodes
+}
+
+// Executes rich steps with a full RichRuntimeState (queues, groups, quotes, reward counters, nested actions).
+pub fn run_rich_steps_with_state(
+    action_id: str,
+    action_name: str,
+    steps: [RichSubAction],
+    mut ctx: TemplateContext,
+    mut rt: RichRuntimeState,
+    mut out: RichExecOutput,
+    depth: u64,
+    dry_run: bool,
+) {
+    let nodes = exec_steps_tree(action_id, action_name, steps, mut ctx, mut rt, mut out, depth, dry_run)
+    for n in nodes { out.step_tree.push(n.clone()) }
+}
+
+// Executes a full RichActionDef and returns a rich TestRunResult tree (steps, step_tree, var_changes, effects).
+pub fn run_rich_action_traced(
+    action: RichActionDef,
+    mut ctx: TemplateContext,
+    mut rt: RichRuntimeState,
+    dry_run: bool,
+    started_ms: i64,
+) -> TestRunResult {
+    let input_args = ctx.args.clone()
+    if (!action.enabled) {
+        return TestRunResult {
+            action_id: action.id.clone()
+            action_name: action.name.clone()
+            status: "disabled"
+            started_ms: started_ms
+            input_args: input_args
+            final_action_vars: ctx.action_vars.clone()
+            final_args: ctx.args.clone()
+        }
+    }
+    ctx.args.insert("actionId", action.id.clone())
+    ctx.args.insert("actionName", action.name.clone())
+    let out = RichExecOutput { stop_on_error: action.stop_on_error }
+    run_rich_steps_with_state(action.id, action.name, action.sub_actions.view_of(), mut ctx, mut rt, mut out, 0u64, dry_run)
+    let status = if (out.had_error) {
+        "error"
+    } else if (out.broken) {
+        "stopped"
+    } else {
+        "completed"
+    }
+    TestRunResult {
+        action_id: action.id.clone()
+        action_name: action.name.clone()
+        status: status
+        error: out.last_error
+        started_ms: started_ms
+        duration_ms: out.total_delay_ms
+        input_args: input_args
+        steps: out.steps
+        step_tree: out.step_tree
+        var_changes: out.var_changes
+        effects: out.effects
+        final_action_vars: ctx.action_vars.clone()
+        final_args: ctx.args.clone()
+    }
+}
+
+// Backwards-compatible entry point used by tc-desktop/workers_v4.blood.
 pub fn run_rich_steps(
     action_id: str,
     steps: [RichSubAction],
@@ -129,107 +1234,8 @@ pub fn run_rich_steps(
     depth: u64,
     dry_run: bool,
 ) {
-    if (depth >= MAX_ACTION_DEPTH) {
-        out.had_error = true
-        out.last_error = "max recursion depth exceeded"
-        return
-    }
-    for sa in steps {
-        if (out.broken || out.loop_break) { break }
-        let k = std.text.ascii_lower_str(sa.kind.trim())
-        let t_target = render_template(sa.target, mut ctx)
-        let t_text = render_template(sa.text, mut ctx)
-        let t_value = render_template(sa.value, mut ctx)
-
-        out.trace.push(TraceStep { action_id: action_id.clone(), kind: k.clone(), detail: if (!t_text.is_empty()) { t_text.clone() } else { t_target.clone() } })
-
-        if (k == "comment") {
-            continue
-        } else if (k == "break") {
-            if (sa.op == "loop") { out.loop_break = true } else { out.broken = true }
-            break
-        } else if (k == "set_var") {
-            store_scoped_var(mut ctx, sa.scope, t_target.clone(), t_value.clone())
-            if (!dry_run) { out.effects.push(RichBotEffect { kind: "set_var", target: t_target, value: t_value, op: sa.scope.clone() }) }
-        } else if (k == "inc_var") {
-            let cur = std.num.parse_f64(load_scoped_var(ctx, sa.scope, t_target)) ?? 0.0
-            let delta = std.num.parse_f64(t_value) ?? 1.0
-            let next_s = format_math_result(cur + delta)
-            store_scoped_var(mut ctx, sa.scope, t_target.clone(), next_s.clone())
-            if (!dry_run) { out.effects.push(RichBotEffect { kind: "set_var", target: t_target, value: next_s, op: sa.scope.clone() }) }
-        } else if (k == "if_else") {
-            let lhs = render_template(sa.target, mut ctx)
-            let rhs = render_template(sa.value, mut ctx)
-            if (eval_cond(lhs, sa.op, rhs)) {
-                run_rich_steps(action_id, sa.then_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
-            } else {
-                run_rich_steps(action_id, sa.else_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
-            }
-        } else if (k == "repeat") {
-            let cnt = std.num.min<u64>(std.num.parse_u64(t_value) ?? 0u64, MAX_LOOP_ITERS)
-            for ri in 0..cnt {
-                ctx.args.insert("repeatIndex", "${ri}")
-                run_rich_steps(action_id, sa.then_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
-                if (out.loop_break) { out.loop_break = false; break }
-                if (out.broken) { break }
-            }
-        } else if (k == "foreach") {
-            let items = t_value.split(",")
-            let cap = std.num.min<u64>(items.len(), MAX_LOOP_ITERS)
-            for fi in 0..cap {
-                ctx.args.insert("item", items[fi].trim())
-                ctx.args.insert("itemIndex", "${fi}")
-                run_rich_steps(action_id, sa.then_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
-                if (out.loop_break) { out.loop_break = false; break }
-                if (out.broken) { break }
-            }
-        } else if (k == "while") {
-            for wi in 0..MAX_LOOP_ITERS {
-                let lhs = render_template(sa.target, mut ctx)
-                let rhs = render_template(sa.value, mut ctx)
-                if (!eval_cond(lhs, sa.op, rhs)) { break }
-                ctx.args.insert("whileIndex", "${wi}")
-                run_rich_steps(action_id, sa.then_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
-                if (out.loop_break) { out.loop_break = false; break }
-                if (out.broken) { break }
-            }
-        } else if (k == "random_group") {
-            if (sa.then_steps.len() > 0u64) {
-                let idx = next_rand(mut ctx) % sa.then_steps.len()
-                let chosen: [RichSubAction; 1] = [sa.then_steps[idx].clone()]
-                run_rich_steps(action_id, chosen, mut ctx, mut out, depth + 1u64, dry_run)
-            }
-        } else if (k == "http_request") {
-            let allow_priv = (sa.params.lookup("allow_private") ?? "false") == "true"
-            let checked = tc_core_utils.validate_outbound_url(t_target, allow_priv) catch {
-                _ => {
-                    out.had_error = true
-                    out.last_error = "SSRF blocked URL: ${t_target}"
-                    continue
-                }
-            }
-            if (!dry_run) {
-                out.effects.push(RichBotEffect { kind: "http_request", target: checked, text: t_text, value: t_value, op: if (sa.op.is_empty()) { "GET" } else { sa.op.clone() }, args: sa.params.clone() })
-            }
-        } else if (k == "plugin_action") {
-            let p_args = if (is_csharp_plugin_action(t_target)) {
-                pack_csharp_sidecar_args(sa, ctx)
-            } else {
-                sa.params.clone()
-            }
-            if (!dry_run) {
-                out.effects.push(RichBotEffect { kind: "plugin_action", target: t_target, text: t_text, value: t_value, op: sa.op.clone(), args: p_args })
-            }
-        } else {
-            // Covers: speak_tts, play_sound, send_chat, moderate, redemption_status,
-            // platform_action, delay, run_action, overlay_broadcast, overlay_visibility,
-            // obs (all 19 ops), voice_subtitles, streamerbot_action, file_io, bot_control,
-            // deck_visual, quote, input_dialog, run_program, notification.
-            if (!dry_run) {
-                out.effects.push(RichBotEffect { kind: k, target: t_target, text: t_text, value: t_value, op: sa.op.clone(), args: sa.params.clone() })
-            }
-        }
-    }
+    let rt = RichRuntimeState.new()
+    run_rich_steps_with_state(action_id, action_id, steps, mut ctx, mut rt, mut out, depth, dry_run)
 }
 
 test "all 31 sub-actions, loops, math, SSRF guard, and C# Roslyn __tc_* arg packing" {
@@ -276,4 +1282,96 @@ test "all 31 sub-actions, loops, math, SSRF guard, and C# Roslyn __tc_* arg pack
         }
     }
     assert found_speak && found_cs
+}
+
+test "traced run exercises nested run_action, queue control, groups, quotes, rewards, while/continue, deck_visual, and var diffs" {
+    let rt = RichRuntimeState.new()
+    rt.register_action(RichActionDef {
+        id: "child-act"
+        name: "Child Action"
+        sub_actions: [
+            RichSubAction { kind: "inc_var", scope: "session", target: "hits", value: "1" }
+        ]
+    })
+
+    let ctx = TemplateContext {}
+    ctx.args.insert("platform", "twitch")
+    ctx.args.insert("user", "Alice")
+    ctx.args.insert("userId", "u42")
+    let _ = ctx.sensitive_keys.insert("api_secret")
+
+    let http_p: Map<str, str> = Map.new()
+    http_p.insert("header:Authorization", "Bearer %global.api_secret%")
+    let deck_p: Map<str, str> = Map.new()
+    deck_p.insert("color", "#38BDF8")
+    deck_p.insert("state", "1")
+    let q_get_p: Map<str, str> = Map.new()
+    q_get_p.insert("mode", "by_id")
+
+    let main_act = RichActionDef {
+        id: "main-act"
+        name: "Main Flow"
+        sub_actions: [
+            RichSubAction { kind: "set_var", scope: "global", target: "api_secret", value: "tok_999" }
+            RichSubAction { kind: "bot_control", op: "add_user_to_group", target: "VIPs" }
+            RichSubAction { kind: "bot_control", op: "user_in_group", target: "VIPs" }
+            RichSubAction { kind: "bot_control", op: "set_queue_state", target: "default", value: "pause" }
+            RichSubAction { kind: "bot_control", op: "inc_reward_counter", target: "hydrate" }
+            RichSubAction { kind: "quote", op: "add", text: "Hello world quote!" }
+            RichSubAction { kind: "quote", op: "get", value: "%quoteId%", params: q_get_p }
+            RichSubAction { kind: "run_action", target: "child-act" }
+            RichSubAction { kind: "delay", value: "250" }
+            RichSubAction { kind: "overlay_visibility", target: "alert_box", op: "hide" }
+            RichSubAction { kind: "voice_subtitles", op: "pause" }
+            RichSubAction { kind: "deck_visual", target: "main-act", text: "LIVE", value: "1", params: deck_p }
+            RichSubAction { kind: "http_request", op: "POST", target: "https://api.example.com/hook", text: "{\"u\":\"%user%\"}", params: http_p }
+            RichSubAction { kind: "while", target: "%session.hits%", op: "<", value: "3", then_steps: [
+                RichSubAction { kind: "inc_var", scope: "session", target: "hits", value: "1" }
+                RichSubAction { kind: "break", op: "continue" }
+                RichSubAction { kind: "speak_tts", text: "unreachable" }
+            ] }
+            RichSubAction { kind: "obs", op: "set_text", target: "ScoreText", text: "Hits: %session.hits%" }
+            RichSubAction { kind: "platform_action", op: "shoutout", target: "@Bob" }
+        ]
+    }
+
+    let res = run_rich_action_traced(main_act, mut ctx, mut rt, false, 1000)
+    assert res.status == "completed"
+    assert res.duration_ms == 250
+    assert res.final_args.lookup("inGroup") == .Some("True")
+    assert res.final_args.lookup("rewardCount") == .Some("1")
+    assert res.final_args.lookup("quote") == .Some("Hello world quote!")
+    assert res.final_args.lookup("overlayObjectVisible") == .Some("false")
+    assert ctx.session_vars.lookup("hits") == .Some("3")
+    assert ctx.cc_vars.lookup("paused") == .Some("true")
+    // Queue state mutated!
+    let q_def = rt.queues.defs.lookup("default") ?? BotQueueDef {}
+    assert q_def.paused
+    // Sensitive var masked in var_changes!
+    assert res.var_changes[0].key == "api_secret"
+    assert res.var_changes[0].after == SENSITIVE_VALUE_MASK
+    // Hierarchical step_tree has nested children for run_action and while!
+    let has_nested_children = false
+    for node in res.step_tree {
+        if (node.kind == "run_action" && node.children.len() == 1u64) { has_nested_children = true }
+    }
+    assert has_nested_children
+    // OBS effect includes built request JSON & HTTP includes POST method + JSON body
+    let found_obs_json = false
+    let found_http_post = false
+    let found_svg = false
+    for eff in res.effects {
+        if (eff.kind == "obs" && eff.op == "set_text") {
+            let j = eff.args.lookup("obs_request_json") ?? ""
+            assert j.contains("SetInputSettings") && j.contains("Hits: 3")
+            found_obs_json = true
+        }
+        if (eff.kind == "http_request" && eff.op == "POST" && eff.text == "{\"u\":\"Alice\"}") {
+            found_http_post = true
+        }
+        if (eff.kind == "deck_visual" && (eff.args.lookup("svg") ?? "").contains("<svg")) {
+            found_svg = true
+        }
+    }
+    assert found_obs_json && found_http_post && found_svg
 }

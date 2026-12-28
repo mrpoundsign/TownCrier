@@ -1,7 +1,10 @@
 namespace tc_obs
 
 // OBS WebSocket v5 protocol codec, SHA-256 challenge-response auth,
-// request builders (scene switch, input mute, record, stream, hotkey), and mute-sync state.
+// JSON-escaped request builders for all 19+ OBS v5 bot operations,
+// perceptual fader volume math, scene-item transforms + zoom baseline cache,
+// discovery cache (scenes, sources/items, inputs, filters, transitions),
+// and mute-sync state.
 
 pub const OP_HELLO: i64 = 0
 pub const OP_IDENTIFY: i64 = 1
@@ -37,6 +40,22 @@ pub fn base64_encode(data: [u8]) -> str {
     out.to_str() ?? ""
 }
 
+// Safely quotes and escapes an arbitrary string as an RFC 8259 JSON string literal.
+pub fn json_quote_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn json_bool(v: bool) -> str {
+    if (v) { "true" } else { "false" }
+}
+
+fn json_f64(v: f64) -> str {
+    if (!std.f64.is_finite(v)) { return "0" }
+    "${v}"
+}
+
 // OBS WebSocket v5 auth: base64(sha256(base64(sha256(password + salt)) + challenge))
 pub fn compute_auth_response(password: str, salt: str, challenge: str) -> str {
     let step1 = "${password}${salt}"
@@ -49,41 +68,805 @@ pub fn compute_auth_response(password: str, salt: str, challenge: str) -> str {
 
 pub fn build_identify_json(rpc_version: i64, auth: Option<str>) -> str {
     if (auth is .Some(a)) {
-        """
-{"op":1,"d":{"rpcVersion":${rpc_version},"authentication":"${a}","eventSubscriptions":2047}}
-"""
+        let qa = json_quote_str(a)
+        "{\"op\":1,\"d\":{\"rpcVersion\":${rpc_version},\"authentication\":${qa},\"eventSubscriptions\":2047}}"
     } else {
-        """
-{"op":1,"d":{"rpcVersion":${rpc_version},"eventSubscriptions":2047}}
-"""
+        "{\"op\":1,\"d\":{\"rpcVersion\":${rpc_version},\"eventSubscriptions\":2047}}"
     }
 }
 
 pub fn build_request_json(request_type: str, request_id: str, data_json: str) -> str {
-    """
-{"op":6,"d":{"requestType":"${request_type}","requestId":"${request_id}","requestData":${data_json}}}
-"""
+    let qrt = json_quote_str(request_type)
+    let qid = json_quote_str(request_id)
+    let dj = data_json.trim()
+    let payload = if (dj.is_empty()) { "{}" } else { dj }
+    "{\"op\":6,\"d\":{\"requestType\":${qrt},\"requestId\":${qid},\"requestData\":${payload}}}"
+}
+
+// --- Scene & Studio Mode ---
+
+pub fn build_get_version_json(request_id: str) -> str {
+    build_request_json("GetVersion", request_id, "{}")
+}
+
+pub fn build_get_scene_list_json(request_id: str) -> str {
+    build_request_json("GetSceneList", request_id, "{}")
+}
+
+pub fn build_get_current_program_scene_json(request_id: str) -> str {
+    build_request_json("GetCurrentProgramScene", request_id, "{}")
 }
 
 pub fn build_set_scene_json(request_id: str, scene_name: str) -> str {
-    build_request_json("SetCurrentProgramScene", request_id, "{\"sceneName\":\"${scene_name}\"}")
+    let qs = json_quote_str(scene_name)
+    build_request_json("SetCurrentProgramScene", request_id, "{\"sceneName\":${qs}}")
+}
+
+pub fn build_set_preview_scene_json(request_id: str, scene_name: str) -> str {
+    let qs = json_quote_str(scene_name)
+    build_request_json("SetCurrentPreviewScene", request_id, "{\"sceneName\":${qs}}")
+}
+
+pub fn build_trigger_studio_mode_transition_json(request_id: str) -> str {
+    build_request_json("TriggerStudioModeTransition", request_id, "{}")
+}
+
+pub fn build_get_studio_mode_enabled_json(request_id: str) -> str {
+    build_request_json("GetStudioModeEnabled", request_id, "{}")
+}
+
+pub fn build_set_studio_mode_enabled_json(request_id: str, enabled: bool) -> str {
+    build_request_json("SetStudioModeEnabled", request_id, "{\"studioModeEnabled\":${json_bool(enabled)}}")
+}
+
+// --- Scene Items & Groups ---
+
+pub fn build_get_scene_item_list_json(request_id: str, scene_name: str) -> str {
+    let qs = json_quote_str(scene_name)
+    build_request_json("GetSceneItemList", request_id, "{\"sceneName\":${qs}}")
+}
+
+pub fn build_get_group_scene_item_list_json(request_id: str, group_name: str) -> str {
+    let qg = json_quote_str(group_name)
+    build_request_json("GetGroupSceneItemList", request_id, "{\"sceneName\":${qg}}")
+}
+
+pub fn build_get_scene_item_id_json(request_id: str, scene_name: str, source_name: str) -> str {
+    let qs = json_quote_str(scene_name)
+    let qsrc = json_quote_str(source_name)
+    build_request_json("GetSceneItemId", request_id, "{\"sceneName\":${qs},\"sourceName\":${qsrc}}")
+}
+
+pub fn build_get_scene_item_enabled_json(request_id: str, scene_name: str, scene_item_id: i64) -> str {
+    let qs = json_quote_str(scene_name)
+    build_request_json("GetSceneItemEnabled", request_id, "{\"sceneName\":${qs},\"sceneItemId\":${scene_item_id}}")
+}
+
+pub fn build_set_scene_item_enabled_json(request_id: str, scene_name: str, scene_item_id: i64, enabled: bool) -> str {
+    let qs = json_quote_str(scene_name)
+    build_request_json("SetSceneItemEnabled", request_id, "{\"sceneName\":${qs},\"sceneItemId\":${scene_item_id},\"sceneItemEnabled\":${json_bool(enabled)}}")
+}
+
+// --- Source Filters ---
+
+pub fn build_get_source_filter_list_json(request_id: str, source_name: str) -> str {
+    let qsrc = json_quote_str(source_name)
+    build_request_json("GetSourceFilterList", request_id, "{\"sourceName\":${qsrc}}")
+}
+
+pub fn build_get_source_filter_json(request_id: str, source_name: str, filter_name: str) -> str {
+    let qsrc = json_quote_str(source_name)
+    let qflt = json_quote_str(filter_name)
+    build_request_json("GetSourceFilter", request_id, "{\"sourceName\":${qsrc},\"filterName\":${qflt}}")
+}
+
+pub fn build_set_source_filter_enabled_json(request_id: str, source_name: str, filter_name: str, enabled: bool) -> str {
+    let qsrc = json_quote_str(source_name)
+    let qflt = json_quote_str(filter_name)
+    build_request_json("SetSourceFilterEnabled", request_id, "{\"sourceName\":${qsrc},\"filterName\":${qflt},\"filterEnabled\":${json_bool(enabled)}}")
+}
+
+// --- Inputs: Mute, Volume, Settings (Text / Browser), Media ---
+
+pub fn build_get_input_list_json(request_id: str) -> str {
+    build_request_json("GetInputList", request_id, "{}")
+}
+
+pub fn build_get_input_mute_json(request_id: str, input_name: str) -> str {
+    let qi = json_quote_str(input_name)
+    build_request_json("GetInputMute", request_id, "{\"inputName\":${qi}}")
 }
 
 pub fn build_set_input_mute_json(request_id: str, input_name: str, muted: bool) -> str {
-    let m = if (muted) { "true" } else { "false" }
-    build_request_json("SetInputMute", request_id, "{\"inputName\":\"${input_name}\",\"inputMuted\":${m}}")
+    let qi = json_quote_str(input_name)
+    build_request_json("SetInputMute", request_id, "{\"inputName\":${qi},\"inputMuted\":${json_bool(muted)}}")
+}
+
+pub fn build_toggle_input_mute_json(request_id: str, input_name: str) -> str {
+    let qi = json_quote_str(input_name)
+    build_request_json("ToggleInputMute", request_id, "{\"inputName\":${qi}}")
+}
+
+pub fn build_get_input_volume_json(request_id: str, input_name: str) -> str {
+    let qi = json_quote_str(input_name)
+    build_request_json("GetInputVolume", request_id, "{\"inputName\":${qi}}")
+}
+
+// OBS perceptual cubic fader math matching internal/bot/obs/actions.go.
+pub fn fader_pct_to_mul(pct: f64) -> f64 {
+    if (!std.f64.is_finite(pct) || pct <= 0.0) { return 0.0 }
+    if (pct >= 100.0) { return 1.0 }
+    let def = pct / 100.0
+    def * def * def
+}
+
+pub fn mul_to_fader_pct(mul: f64) -> f64 {
+    if (!std.f64.is_finite(mul) || mul <= 0.0) { return 0.0 }
+    if (mul >= 1.0) { return 100.0 }
+    std.f64.round(std.f64.cbrt(mul) * 100.0 * 2.0) / 2.0
+}
+
+pub fn db_to_fader_pct(db: f64) -> f64 {
+    if (!std.f64.is_finite(db) || db <= -100.0) { return 0.0 }
+    if (db >= 0.0) { return 100.0 }
+    mul_to_fader_pct(std.f64.pow(10.0, db / 20.0))
+}
+
+pub fn build_set_input_volume_mul_json(request_id: str, input_name: str, mul: f64) -> str {
+    let qi = json_quote_str(input_name)
+    let clamped = if (!std.f64.is_finite(mul) || mul < 0.0) { 0.0 } else if (mul > 20.0) { 20.0 } else { mul }
+    build_request_json("SetInputVolume", request_id, "{\"inputName\":${qi},\"inputVolumeMul\":${json_f64(clamped)}}")
+}
+
+pub fn build_set_input_volume_pct_json(request_id: str, input_name: str, pct: f64) -> str {
+    build_set_input_volume_mul_json(request_id, input_name, fader_pct_to_mul(pct))
+}
+
+pub fn build_set_input_settings_json(request_id: str, input_name: str, settings_json: str, overlay: bool) -> str {
+    let qi = json_quote_str(input_name)
+    let sj = settings_json.trim()
+    let payload = if (sj.is_empty()) { "{}" } else { sj }
+    build_request_json("SetInputSettings", request_id, "{\"inputName\":${qi},\"inputSettings\":${payload},\"overlay\":${json_bool(overlay)}}")
+}
+
+pub fn build_set_text_source_json(request_id: str, input_name: str, text: str) -> str {
+    let qt = json_quote_str(text)
+    build_set_input_settings_json(request_id, input_name, "{\"text\":${qt}}", true)
+}
+
+pub fn build_set_browser_url_json(request_id: str, input_name: str, url: str) -> str {
+    let qu = json_quote_str(url)
+    build_set_input_settings_json(request_id, input_name, "{\"url\":${qu}}", true)
+}
+
+pub fn build_refresh_browser_source_json(request_id: str, input_name: str) -> str {
+    let qi = json_quote_str(input_name)
+    build_request_json("PressInputPropertiesButton", request_id, "{\"inputName\":${qi},\"propertyName\":\"refreshnocache\"}")
+}
+
+pub fn normalize_obs_media_action(action: str) -> str {
+    let a = std.text.ascii_lower_str(action.trim())
+    if (a == "pause" || a == "obs_websocket_media_input_action_pause") {
+        "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE"
+    } else if (a == "restart" || a == "obs_websocket_media_input_action_restart") {
+        "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"
+    } else if (a == "stop" || a == "obs_websocket_media_input_action_stop") {
+        "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP"
+    } else {
+        "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY"
+    }
+}
+
+pub fn build_trigger_media_action_json(request_id: str, input_name: str, action: str) -> str {
+    let qi = json_quote_str(input_name)
+    let qa = json_quote_str(normalize_obs_media_action(action))
+    build_request_json("TriggerMediaInputAction", request_id, "{\"inputName\":${qi},\"mediaAction\":${qa}}")
+}
+
+// --- Recording, Streaming, Replay Buffer, Virtual Cam ---
+
+pub fn build_start_record_json(request_id: str) -> str {
+    build_request_json("StartRecord", request_id, "{}")
+}
+
+pub fn build_stop_record_json(request_id: str) -> str {
+    build_request_json("StopRecord", request_id, "{}")
 }
 
 pub fn build_toggle_record_json(request_id: str) -> str {
     build_request_json("ToggleRecord", request_id, "{}")
 }
 
+pub fn build_toggle_record_pause_json(request_id: str) -> str {
+    build_request_json("ToggleRecordPause", request_id, "{}")
+}
+
+pub fn build_start_stream_json(request_id: str) -> str {
+    build_request_json("StartStream", request_id, "{}")
+}
+
+pub fn build_stop_stream_json(request_id: str) -> str {
+    build_request_json("StopStream", request_id, "{}")
+}
+
 pub fn build_toggle_stream_json(request_id: str) -> str {
     build_request_json("ToggleStream", request_id, "{}")
 }
 
+pub fn build_save_replay_buffer_json(request_id: str) -> str {
+    build_request_json("SaveReplayBuffer", request_id, "{}")
+}
+
+pub fn build_toggle_virtual_cam_json(request_id: str) -> str {
+    build_request_json("ToggleVirtualCam", request_id, "{}")
+}
+
+// --- Transitions & Hotkeys ---
+
+pub fn build_get_transition_list_json(request_id: str) -> str {
+    build_request_json("GetSceneTransitionList", request_id, "{}")
+}
+
+pub fn build_set_current_scene_transition_json(request_id: str, transition_name: str) -> str {
+    let qt = json_quote_str(transition_name)
+    build_request_json("SetCurrentSceneTransition", request_id, "{\"transitionName\":${qt}}")
+}
+
+pub fn build_set_transition_duration_json(request_id: str, duration_ms: i64) -> str {
+    build_request_json("SetCurrentSceneTransitionDuration", request_id, "{\"transitionDuration\":${duration_ms}}")
+}
+
 pub fn build_trigger_hotkey_json(request_id: str, hotkey_name: str) -> str {
-    build_request_json("TriggerHotkeyByName", request_id, "{\"hotkeyName\":\"${hotkey_name}\"}")
+    let qh = json_quote_str(hotkey_name)
+    build_request_json("TriggerHotkeyByName", request_id, "{\"hotkeyName\":${qh}}")
+}
+
+// --- Scene Item Transforms (Position, Scale, Rotation, Crop, Zoom) ---
+
+@derive(Eq, Show)
+pub struct ObsSceneItemTransform {
+    pub position_x: f64 = 0.0
+    pub position_y: f64 = 0.0
+    pub rotation: f64 = 0.0
+    pub scale_x: f64 = 1.0
+    pub scale_y: f64 = 1.0
+    pub crop_left: f64 = 0.0
+    pub crop_right: f64 = 0.0
+    pub crop_top: f64 = 0.0
+    pub crop_bottom: f64 = 0.0
+    pub source_width: f64 = 0.0
+    pub source_height: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub alignment: i64 = 5
+    pub bounds_type: str = ""
+    pub bounds_width: f64 = 0.0
+    pub bounds_height: f64 = 0.0
+}
+
+pub fn ObsSceneItemTransform.to_writable_json(tr: ObsSceneItemTransform) -> str {
+    let b = std.bytes.Bytes.with_capacity(224u64)
+    b.push_str("{\"positionX\":${json_f64(tr.position_x)},\"positionY\":${json_f64(tr.position_y)},\"rotation\":${json_f64(tr.rotation)},\"scaleX\":${json_f64(tr.scale_x)},\"scaleY\":${json_f64(tr.scale_y)},\"cropLeft\":${json_f64(tr.crop_left)},\"cropRight\":${json_f64(tr.crop_right)},\"cropTop\":${json_f64(tr.crop_top)},\"cropBottom\":${json_f64(tr.crop_bottom)}")
+    if (!tr.bounds_type.is_empty() && tr.bounds_type != "OBS_BOUNDS_NONE" && tr.bounds_width > 0.0 && tr.bounds_height > 0.0) {
+        b.push_str(",\"boundsWidth\":${json_f64(tr.bounds_width)},\"boundsHeight\":${json_f64(tr.bounds_height)}")
+    }
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+// Computes zoomed scene-item transform fields centered around visual midpoint (matching actions.go ZoomSceneItem).
+pub fn ObsSceneItemTransform.zoomed_fields_json(cur: ObsSceneItemTransform, raw_factor: f64) -> str {
+    let f = if (!std.f64.is_finite(raw_factor) || raw_factor <= 0.0) { 1.25 } else { raw_factor }
+    if (f < 0.1) { f = 0.1 }
+    if (f > 20.0) { f = 20.0 }
+    let delta_w = cur.width * (f - 1.0)
+    let delta_h = cur.height * (f - 1.0)
+    let new_pos_x = cur.position_x
+    if ((cur.alignment & 1) != 0) {
+        new_pos_x = cur.position_x - delta_w / 2.0
+    } else if ((cur.alignment & 2) != 0) {
+        new_pos_x = cur.position_x + delta_w / 2.0
+    }
+    let new_pos_y = cur.position_y
+    if ((cur.alignment & 4) != 0) {
+        new_pos_y = cur.position_y - delta_h / 2.0
+    } else if ((cur.alignment & 8) != 0) {
+        new_pos_y = cur.position_y + delta_h / 2.0
+    }
+    if (!cur.bounds_type.is_empty() && cur.bounds_type != "OBS_BOUNDS_NONE" && cur.bounds_width > 0.0 && cur.bounds_height > 0.0) {
+        "{\"positionX\":${json_f64(new_pos_x)},\"positionY\":${json_f64(new_pos_y)},\"boundsWidth\":${json_f64(cur.bounds_width * f)},\"boundsHeight\":${json_f64(cur.bounds_height * f)}}"
+    } else {
+        "{\"positionX\":${json_f64(new_pos_x)},\"positionY\":${json_f64(new_pos_y)},\"scaleX\":${json_f64(cur.scale_x * f)},\"scaleY\":${json_f64(cur.scale_y * f)}}"
+    }
+}
+
+pub fn default_reset_transform_json() -> str {
+    "{\"scaleX\":1,\"scaleY\":1,\"rotation\":0,\"cropLeft\":0,\"cropRight\":0,\"cropTop\":0,\"cropBottom\":0}"
+}
+
+pub fn build_get_scene_item_transform_json(request_id: str, scene_name: str, scene_item_id: i64) -> str {
+    let qs = json_quote_str(scene_name)
+    build_request_json("GetSceneItemTransform", request_id, "{\"sceneName\":${qs},\"sceneItemId\":${scene_item_id}}")
+}
+
+pub fn build_set_scene_item_transform_json(request_id: str, scene_name: str, scene_item_id: i64, transform_json: str) -> str {
+    let qs = json_quote_str(scene_name)
+    let tj = transform_json.trim()
+    let payload = if (tj.is_empty()) { "{}" } else { tj }
+    build_request_json("SetSceneItemTransform", request_id, "{\"sceneName\":${qs},\"sceneItemId\":${scene_item_id},\"sceneItemTransform\":${payload}}")
+}
+
+fn cur_f64_or(c: std.json.Cursor, k: str, fb: f64) -> f64 {
+    try { c.f64_or(k, fb)? } catch { _ => fb }
+}
+
+fn cur_i64_or(c: std.json.Cursor, k: str, fb: i64) -> i64 {
+    try { c.i64_or(k, fb)? } catch { _ => fb }
+}
+
+fn cur_str_or(c: std.json.Cursor, k: str, fb: str) -> str {
+    try { c.str_or(k, fb)? } catch { _ => fb }
+}
+
+fn cur_bool_or(c: std.json.Cursor, k: str, fb: bool) -> bool {
+    try { c.bool_or(k, fb)? } catch { _ => fb }
+}
+
+pub fn parse_scene_item_transform(raw_json: str) -> Option<ObsSceneItemTransform> {
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let tr_cur: std.json.Cursor = try {
+        root.field("sceneItemTransform")?
+    } catch {
+        _ => try {
+            root.field("d")?.field("responseData")?.field("sceneItemTransform")?
+        } catch {
+            _ => root
+        }
+    }
+    let kind = tr_cur.kind() catch { _ => return .None }
+    if (!(kind is .Object)) { return .None }
+    .Some(ObsSceneItemTransform {
+        position_x: cur_f64_or(tr_cur, "positionX", 0.0)
+        position_y: cur_f64_or(tr_cur, "positionY", 0.0)
+        rotation: cur_f64_or(tr_cur, "rotation", 0.0)
+        scale_x: cur_f64_or(tr_cur, "scaleX", 1.0)
+        scale_y: cur_f64_or(tr_cur, "scaleY", 1.0)
+        crop_left: cur_f64_or(tr_cur, "cropLeft", 0.0)
+        crop_right: cur_f64_or(tr_cur, "cropRight", 0.0)
+        crop_top: cur_f64_or(tr_cur, "cropTop", 0.0)
+        crop_bottom: cur_f64_or(tr_cur, "cropBottom", 0.0)
+        source_width: cur_f64_or(tr_cur, "sourceWidth", 0.0)
+        source_height: cur_f64_or(tr_cur, "sourceHeight", 0.0)
+        width: cur_f64_or(tr_cur, "width", 0.0)
+        height: cur_f64_or(tr_cur, "height", 0.0)
+        alignment: cur_i64_or(tr_cur, "alignment", 5)
+        bounds_type: cur_str_or(tr_cur, "boundsType", "")
+        bounds_width: cur_f64_or(tr_cur, "boundsWidth", 0.0)
+        bounds_height: cur_f64_or(tr_cur, "boundsHeight", 0.0)
+    })
+}
+
+// --- Discovery Metadata Types & Cache ---
+
+@derive(Eq, Show)
+pub struct ObsSceneItemInfo {
+    pub scene_name: str
+    pub source_name: str
+    pub scene_item_id: i64
+    pub enabled: bool = true
+    pub is_group: bool = false
+    pub group_name: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ObsInputInfo {
+    pub name: str
+    pub kind: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ObsFilterInfo {
+    pub name: str
+    pub kind: str = ""
+    pub enabled: bool = false
+}
+
+pub fn parse_scene_item_list_json(raw_json: str, scene_name: str, group_name: str) -> Vec<ObsSceneItemInfo> {
+    let out: Vec<ObsSceneItemInfo> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try {
+        .Some(root.field("sceneItems")?)
+    } catch {
+        _ => try { .Some(root.field("d")?.field("responseData")?.field("sceneItems")?) } catch { _ => .None }
+    }
+    let .Some(arr) = arr_opt else { return out }
+    let items: Vec<ObsSceneItemInfo> = []
+    loop {
+        let elem_opt = arr.next_elem() catch { _ => .None }
+        let .Some(el) = elem_opt else { break }
+        let src = cur_str_or(el, "sourceName", "").trim()
+        if (src.is_empty()) { continue }
+        items.push(ObsSceneItemInfo {
+            scene_name: scene_name.clone()
+            source_name: src
+            scene_item_id: cur_i64_or(el, "sceneItemId", 0)
+            enabled: cur_bool_or(el, "sceneItemEnabled", true)
+            is_group: cur_bool_or(el, "isGroup", false)
+            group_name: group_name.clone()
+        })
+    }
+    // Reverse to match OBS top-to-bottom UI order (just like internal/bot/obs/actions.go).
+    let n = items.len()
+    for i in 0..n {
+        out.push(items[n - 1u64 - i].clone())
+    }
+    out
+}
+
+pub fn parse_input_info_list_json(raw_json: str) -> Vec<ObsInputInfo> {
+    let out: Vec<ObsInputInfo> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try {
+        .Some(root.field("inputs")?)
+    } catch {
+        _ => try { .Some(root.field("d")?.field("responseData")?.field("inputs")?) } catch { _ => .None }
+    }
+    let .Some(arr) = arr_opt else { return out }
+    loop {
+        let elem_opt = arr.next_elem() catch { _ => .None }
+        let .Some(el) = elem_opt else { break }
+        let nm = cur_str_or(el, "inputName", "").trim()
+        if (nm.is_empty()) { continue }
+        out.push(ObsInputInfo {
+            name: nm
+            kind: cur_str_or(el, "inputKind", "").trim()
+        })
+    }
+    out
+}
+
+pub fn parse_filter_list_json(raw_json: str) -> Vec<ObsFilterInfo> {
+    let out: Vec<ObsFilterInfo> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try {
+        .Some(root.field("filters")?)
+    } catch {
+        _ => try { .Some(root.field("d")?.field("responseData")?.field("filters")?) } catch { _ => .None }
+    }
+    let .Some(arr) = arr_opt else { return out }
+    loop {
+        let elem_opt = arr.next_elem() catch { _ => .None }
+        let .Some(el) = elem_opt else { break }
+        let nm = cur_str_or(el, "filterName", "").trim()
+        if (nm.is_empty()) { continue }
+        out.push(ObsFilterInfo {
+            name: nm
+            kind: cur_str_or(el, "filterKind", "").trim()
+            enabled: cur_bool_or(el, "filterEnabled", false)
+        })
+    }
+    out
+}
+
+pub fn parse_transition_names_json(raw_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try {
+        .Some(root.field("transitions")?)
+    } catch {
+        _ => try { .Some(root.field("d")?.field("responseData")?.field("transitions")?) } catch { _ => .None }
+    }
+    let .Some(arr) = arr_opt else { return out }
+    loop {
+        let elem_opt = arr.next_elem() catch { _ => .None }
+        let .Some(el) = elem_opt else { break }
+        let nm = cur_str_or(el, "transitionName", "").trim()
+        if (!nm.is_empty() && !out.contains(nm)) {
+            out.push(nm)
+        }
+    }
+    out
+}
+
+pub fn parse_input_volume_pct_json(raw_json: str) -> Option<f64> {
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rd: std.json.Cursor = try {
+        root.field("d")?.field("responseData")?
+    } catch {
+        _ => root
+    }
+    let mul_opt: Option<f64> = try { .Some(rd.field("inputVolumeMul")?.as_f64()?) } catch { _ => .None }
+    if (mul_opt is .Some(m)) {
+        return .Some(mul_to_fader_pct(m))
+    }
+    let db_opt: Option<f64> = try { .Some(rd.field("inputVolumeDb")?.as_f64()?) } catch { _ => .None }
+    if (db_opt is .Some(db)) {
+        return .Some(db_to_fader_pct(db))
+    }
+    .None
+}
+
+// Unified discovery & state cache matching internal/bot/obs/actions.go clientState.
+pub struct ObsDiscoveryCache {
+    pub connected: bool = false
+    pub obs_version: str = ""
+    pub ws_version: str = ""
+    pub current_program_scene: str = ""
+    pub previous_program_scene: str = ""
+    pub current_preview_scene: str = ""
+    pub scenes: Vec<str> = []
+    pub inputs: Vec<ObsInputInfo> = []
+    pub transitions: Vec<str> = []
+    pub scene_items: Map<str, Vec<ObsSceneItemInfo>> = Map.new()
+    pub source_filters: Map<str, Vec<ObsFilterInfo>> = Map.new()
+    pub zoom_baselines: Map<str, ObsSceneItemTransform> = Map.new()
+    pub input_muted: Map<str, bool> = Map.new()
+    pub stream_active: bool = false
+    pub stream_known: bool = false
+    pub record_active: bool = false
+    pub record_known: bool = false
+    pub virtual_cam_active: bool = false
+}
+
+pub fn ObsDiscoveryCache.new() -> ObsDiscoveryCache {
+    ObsDiscoveryCache {}
+}
+
+pub fn ObsDiscoveryCache.reset(mut c: ObsDiscoveryCache) {
+    c.connected = false
+    c.current_program_scene = ""
+    c.previous_program_scene = ""
+    c.current_preview_scene = ""
+    c.scenes = []
+    c.inputs = []
+    c.transitions = []
+    c.scene_items = Map.new()
+    c.source_filters = Map.new()
+    c.zoom_baselines = Map.new()
+    c.input_muted = Map.new()
+    c.stream_active = false
+    c.stream_known = false
+    c.record_active = false
+    c.record_known = false
+    c.virtual_cam_active = false
+}
+
+pub fn ObsDiscoveryCache.set_program_scene(mut c: ObsDiscoveryCache, scene: str) {
+    let s = scene.trim()
+    if (s.is_empty()) { return }
+    if (!c.current_program_scene.is_empty() && c.current_program_scene != s) {
+        c.previous_program_scene = c.current_program_scene.clone()
+    }
+    c.current_program_scene = s
+}
+
+pub fn ObsDiscoveryCache.set_input_mute(mut c: ObsDiscoveryCache, input_name: str, muted: bool) {
+    let inp = input_name.trim()
+    if (inp.is_empty()) { return }
+    let low = std.text.ascii_lower_str(inp)
+    for k in c.input_muted.keys_view() {
+        if (std.text.ascii_lower_str(k) == low) {
+            c.input_muted.insert(k.clone(), muted)
+            return
+        }
+    }
+    c.input_muted.insert(inp, muted)
+}
+
+pub fn ObsDiscoveryCache.resolve_input_mute(c: ObsDiscoveryCache, input_name: str) -> Option<bool> {
+    let inp = input_name.trim()
+    if (inp.is_empty()) { return .None }
+    if (c.input_muted.lookup(inp) is .Some(v)) { return .Some(v) }
+    let low = std.text.ascii_lower_str(inp)
+    for k in c.input_muted.keys_view() {
+        if (std.text.ascii_lower_str(k) == low) {
+            return c.input_muted.lookup(k)
+        }
+    }
+    .None
+}
+
+pub fn ObsDiscoveryCache.set_scene_items(mut c: ObsDiscoveryCache, scene_name: str, items: Vec<ObsSceneItemInfo>) {
+    let s = scene_name.trim()
+    if (!s.is_empty()) {
+        c.scene_items.insert(s, items.clone())
+    }
+}
+
+pub fn ObsDiscoveryCache.set_source_filters(mut c: ObsDiscoveryCache, source_name: str, filters: Vec<ObsFilterInfo>) {
+    let s = source_name.trim()
+    if (!s.is_empty()) {
+        c.source_filters.insert(s, filters.clone())
+    }
+}
+
+// Resolves (container_scene_or_group, scene_item_id) from cached scene items.
+pub fn ObsDiscoveryCache.resolve_scene_item(c: ObsDiscoveryCache, scene_name: str, source_name: str) -> Option<(str, i64)> {
+    let src = source_name.trim()
+    if (src.is_empty()) { return .None }
+    let sc = if (scene_name.trim().is_empty()) { c.current_program_scene.clone() } else { scene_name.trim() }
+    if (sc.is_empty()) { return .None }
+    let .Some(items) = c.scene_items.get_view(sc) else { return .None }
+    for it in items {
+        if (it.source_name == src && it.scene_item_id > 0) {
+            let cont = if (it.group_name.is_empty()) { sc.clone() } else { it.group_name.clone() }
+            return .Some((cont, it.scene_item_id))
+        }
+    }
+    let low_src = std.text.ascii_lower_str(src)
+    for it in items {
+        if (std.text.ascii_lower_str(it.source_name) == low_src && it.scene_item_id > 0) {
+            let cont = if (it.group_name.is_empty()) { sc.clone() } else { it.group_name.clone() }
+            return .Some((cont, it.scene_item_id))
+        }
+    }
+    .None
+}
+
+pub fn ObsDiscoveryCache.save_zoom_baseline_if_absent(mut c: ObsDiscoveryCache, container: str, item_id: i64, tr: ObsSceneItemTransform) {
+    let key = "${container}|${item_id}"
+    if (!c.zoom_baselines.contains(key)) {
+        c.zoom_baselines.insert(key, tr.clone())
+    }
+}
+
+pub fn ObsDiscoveryCache.take_zoom_baseline(mut c: ObsDiscoveryCache, container: str, item_id: i64) -> Option<ObsSceneItemTransform> {
+    let key = "${container}|${item_id}"
+    c.zoom_baselines.remove(key)
+}
+
+// Applies any raw OBS op=5 event or op=7 request-response JSON frame to keep cache synchronized.
+pub fn ObsDiscoveryCache.apply_raw_message(mut c: ObsDiscoveryCache, raw: str) {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let op = (cur.field("op").as_u64() catch { _ => return }).to_i64()
+    let d = cur.field("d") catch { _ => return }
+
+    if (op == OP_EVENT) {
+        let etype = cur_str_or(d, "eventType", "")
+        let ed = d.field("eventData") catch { _ => return }
+        if (etype == "CurrentProgramSceneChanged") {
+            c.set_program_scene(cur_str_or(ed, "sceneName", ""))
+        } else if (etype == "CurrentPreviewSceneChanged") {
+            let p = cur_str_or(ed, "sceneName", "").trim()
+            if (!p.is_empty()) { c.current_preview_scene = p }
+        } else if (etype == "SceneListChanged") {
+            let arr_opt: Option<std.json.Cursor> = try { .Some(ed.field("scenes")?) } catch { _ => .None }
+            if (arr_opt is .Some(arr_v)) {
+                let arr = arr_v
+                let rev: Vec<str> = []
+                loop {
+                    let eo = arr.next_elem() catch { _ => .None }
+                    let .Some(el) = eo else { break }
+                    let nm = cur_str_or(el, "sceneName", "").trim()
+                    if (!nm.is_empty()) { rev.push(nm) }
+                }
+                let ordered: Vec<str> = []
+                let n = rev.len()
+                for i in 0..n { ordered.push(rev[n - 1u64 - i].clone()) }
+                c.scenes = ordered
+            }
+        } else if (etype == "SceneItemCreated" || etype == "SceneItemRemoved") {
+            let sc = cur_str_or(ed, "sceneName", "").trim()
+            if (!sc.is_empty()) { let _ = c.scene_items.remove(sc) }
+        } else if (etype == "InputMuteStateChanged") {
+            c.set_input_mute(cur_str_or(ed, "inputName", ""), cur_bool_or(ed, "inputMuted", false))
+        } else if (etype == "InputCreated") {
+            c.inputs = []
+        } else if (etype == "InputRemoved") {
+            c.inputs = []
+            let nm = cur_str_or(ed, "inputName", "").trim()
+            let low = std.text.ascii_lower_str(nm)
+            let rem_key = ""
+            for k in c.input_muted.keys_view() {
+                if (std.text.ascii_lower_str(k) == low) { rem_key = k.clone(); break }
+            }
+            if (!rem_key.is_empty()) { let _ = c.input_muted.remove(rem_key) }
+        } else if (etype == "InputNameChanged") {
+            c.inputs = []
+            let old_n = cur_str_or(ed, "oldInputName", "").trim()
+            let new_n = cur_str_or(ed, "inputName", "").trim()
+            if (!old_n.is_empty() && !new_n.is_empty()) {
+                let low_old = std.text.ascii_lower_str(old_n)
+                let found_k = ""
+                let found_v = false
+                for k in c.input_muted.keys_view() {
+                    if (std.text.ascii_lower_str(k) == low_old) {
+                        found_k = k.clone()
+                        found_v = c.input_muted.lookup(k) ?? false
+                        break
+                    }
+                }
+                if (!found_k.is_empty()) {
+                    let _ = c.input_muted.remove(found_k)
+                    c.input_muted.insert(new_n, found_v)
+                }
+            }
+        } else if (etype == "StreamStateChanged") {
+            c.stream_active = cur_bool_or(ed, "outputActive", false)
+            c.stream_known = true
+        } else if (etype == "RecordStateChanged") {
+            c.record_active = cur_bool_or(ed, "outputActive", false)
+            c.record_known = true
+        } else if (etype == "VirtualcamStateChanged") {
+            c.virtual_cam_active = cur_bool_or(ed, "outputActive", false)
+        }
+        return
+    }
+
+    if (op == OP_REQUEST_RESPONSE) {
+        let ok = try { d.field("requestStatus")?.field("result")?.as_bool()? } catch { _ => false }
+        if (!ok) { return }
+        let rtype = cur_str_or(d, "requestType", "")
+        let rd = d.field("responseData") catch { _ => return }
+        if (rtype == "GetVersion") {
+            let ov = cur_str_or(rd, "obsVersion", "")
+            let wv = cur_str_or(rd, "obsWebSocketVersion", "")
+            if (!ov.is_empty()) { c.obs_version = ov }
+            if (!wv.is_empty()) { c.ws_version = wv }
+        } else if (rtype == "GetSceneList") {
+            let arr_opt: Option<std.json.Cursor> = try { .Some(rd.field("scenes")?) } catch { _ => .None }
+            if (arr_opt is .Some(arr_v)) {
+                let arr = arr_v
+                let rev: Vec<str> = []
+                loop {
+                    let eo = arr.next_elem() catch { _ => .None }
+                    let .Some(el) = eo else { break }
+                    let nm = cur_str_or(el, "sceneName", "").trim()
+                    if (!nm.is_empty()) { rev.push(nm) }
+                }
+                let ordered: Vec<str> = []
+                let n = rev.len()
+                for i in 0..n { ordered.push(rev[n - 1u64 - i].clone()) }
+                c.scenes = ordered
+            }
+            let cur_p = cur_str_or(rd, "currentProgramSceneName", "").trim()
+            if (!cur_p.is_empty()) { c.set_program_scene(cur_p) }
+            let cur_pv = cur_str_or(rd, "currentPreviewSceneName", "").trim()
+            if (!cur_pv.is_empty()) { c.current_preview_scene = cur_pv }
+        } else if (rtype == "GetCurrentProgramScene") {
+            let sc = cur_str_or(rd, "currentProgramSceneName", "").trim()
+            let sc2 = if (sc.is_empty()) { cur_str_or(rd, "sceneName", "").trim() } else { sc }
+            if (!sc2.is_empty()) { c.set_program_scene(sc2) }
+        } else if (rtype == "GetInputList") {
+            c.inputs = parse_input_info_list_json(raw)
+        } else if (rtype == "GetSceneTransitionList") {
+            c.transitions = parse_transition_names_json(raw)
+        } else if (rtype == "GetStreamStatus" || rtype == "ToggleStream") {
+            c.stream_active = cur_bool_or(rd, "outputActive", c.stream_active)
+            c.stream_known = true
+        } else if (rtype == "GetRecordStatus" || rtype == "ToggleRecord") {
+            c.record_active = cur_bool_or(rd, "outputActive", c.record_active)
+            c.record_known = true
+        } else if (rtype == "ToggleVirtualCam") {
+            c.virtual_cam_active = cur_bool_or(rd, "outputActive", c.virtual_cam_active)
+        }
+    }
+}
+
+// Exports cached OBS state as TemplateContext.obs_vars keys for bot template hydration.
+pub fn ObsDiscoveryCache.to_template_vars(c: ObsDiscoveryCache) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("connected", json_bool(c.connected))
+    m.insert("streaming", json_bool(c.stream_active))
+    m.insert("recording", json_bool(c.record_active))
+    m.insert("virtual_cam", json_bool(c.virtual_cam_active))
+    m.insert("scene", c.current_program_scene.clone())
+    m.insert("previous_scene", c.previous_program_scene.clone())
+    m.insert("preview_scene", c.current_preview_scene.clone())
+    for k in c.input_muted.keys_view() {
+        if (c.input_muted.lookup(k) is .Some(muted)) {
+            m.insert("muted:${k}", json_bool(muted))
+            m.insert("muted:${std.text.ascii_lower_str(k)}", json_bool(muted))
+        }
+    }
+    m
 }
 
 @derive(Copy, Eq, Show)
@@ -122,14 +905,38 @@ test "obs v5 auth challenge response matches deterministic sha256 base64" {
     assert r1.ends_with("=")
 }
 
-test "obs v5 request builders and mute sync" {
-    let j1 = build_set_scene_json("req-1", "Main Scene")
-    assert j1.contains("\"op\":6")
-    assert j1.contains("SetCurrentProgramScene")
-    assert j1.contains("Main Scene")
+test "obs v5 request builders escape json properly and cover all 19+ ops" {
+    // Escapes embedded quotes and backslashes cleanly
+    let esc_scene = build_set_scene_json("req-esc", "Boss \"Fight\" \\ 1")
+    let cur = std.json.Cursor.new(std.bytes.of_str(esc_scene).view_of())
+    assert cur.field("d").field("requestData").field("sceneName").as_str()? == "Boss \"Fight\" \\ 1"
 
-    let j2 = build_set_input_mute_json("req-2", "TownCrier TTS", true)
-    assert j2.contains("\"inputMuted\":true")
+    assert build_set_preview_scene_json("r2", "BRB").contains("SetCurrentPreviewScene")
+    assert build_trigger_studio_mode_transition_json("r3").contains("TriggerStudioModeTransition")
+    assert build_set_scene_item_enabled_json("r4", "Main", 7, false).contains("\"sceneItemId\":7,\"sceneItemEnabled\":false")
+    assert build_set_source_filter_enabled_json("r5", "Cam", "Blur", true).contains("\"filterEnabled\":true")
+    assert build_set_input_mute_json("r6", "TownCrier TTS", true).contains("\"inputMuted\":true")
+    assert build_toggle_input_mute_json("r7", "Mic").contains("ToggleInputMute")
+    assert build_set_input_volume_pct_json("r8", "Music", 50.0).contains("SetInputVolume")
+    assert build_start_record_json("r9").contains("StartRecord")
+    assert build_stop_record_json("r10").contains("StopRecord")
+    assert build_toggle_record_json("r11").contains("ToggleRecord")
+    assert build_toggle_record_pause_json("r12").contains("ToggleRecordPause")
+    assert build_start_stream_json("r13").contains("StartStream")
+    assert build_stop_stream_json("r14").contains("StopStream")
+    assert build_toggle_stream_json("r15").contains("ToggleStream")
+    assert build_save_replay_buffer_json("r16").contains("SaveReplayBuffer")
+    assert build_set_text_source_json("r17", "AlertText", "Hello \"chat\"").contains("SetInputSettings")
+    assert build_set_browser_url_json("r18", "Overlay", "http://127.0.0.1:8080/a").contains("\"url\":")
+    assert build_refresh_browser_source_json("r19", "Overlay").contains("refreshnocache")
+    assert build_trigger_media_action_json("r20", "Intro", "restart").contains("OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART")
+    assert build_toggle_virtual_cam_json("r21").contains("ToggleVirtualCam")
+    assert build_trigger_hotkey_json("r22", "OBSBasic.Screenshot").contains("TriggerHotkeyByName")
+
+    // Fader curve roundtrip: 50% -> 0.125 -> 50%
+    let mul50 = fader_pct_to_mul(50.0)
+    assert mul50 > 0.124 && mul50 < 0.126
+    assert mul_to_fader_pct(mul50) == 50.0
 
     let id_json = build_identify_json(1, .Some("abc"))
     assert id_json.contains("\"authentication\":\"abc\"")
@@ -139,4 +946,39 @@ test "obs v5 request builders and mute sync" {
     assert ms.tts_input_muted
     assert ms.apply_input_mute_event("USB Mic", true, "TownCrier TTS")
     assert ms.mic_muted
+}
+
+test "obs discovery cache, transforms, zoom baselines, and template vars" {
+    let cache = ObsDiscoveryCache.new()
+    cache.connected = true
+    cache.apply_raw_message("{\"op\":7,\"d\":{\"requestType\":\"GetSceneList\",\"requestStatus\":{\"result\":true,\"code\":100},\"responseData\":{\"currentProgramSceneName\":\"Main\",\"currentPreviewSceneName\":\"BRB\",\"scenes\":[{\"sceneName\":\"BRB\"},{\"sceneName\":\"Main\"}]}}}")
+    assert cache.scenes == ["Main", "BRB"]
+    assert cache.current_program_scene == "Main"
+    assert cache.current_preview_scene == "BRB"
+
+    cache.apply_raw_message("{\"op\":5,\"d\":{\"eventType\":\"CurrentProgramSceneChanged\",\"eventData\":{\"sceneName\":\"Gaming\"}}}")
+    assert cache.current_program_scene == "Gaming"
+    assert cache.previous_program_scene == "Main"
+
+    cache.apply_raw_message("{\"op\":5,\"d\":{\"eventType\":\"InputMuteStateChanged\",\"eventData\":{\"inputName\":\"GoXLR Mic\",\"inputMuted\":true}}}")
+    assert cache.resolve_input_mute("goxlr mic") == .Some(true)
+
+    let items = parse_scene_item_list_json("{\"sceneItems\":[{\"sourceName\":\"BG\",\"sceneItemId\":1,\"sceneItemEnabled\":true},{\"sourceName\":\"Cam\",\"sceneItemId\":2,\"sceneItemEnabled\":true}]}", "Gaming", "")
+    cache.set_scene_items("Gaming", items)
+    assert cache.resolve_scene_item("", "cam") == .Some(("Gaming", 2))
+
+    let tr_raw = "{\"sceneItemTransform\":{\"positionX\":100,\"positionY\":50,\"scaleX\":1.0,\"scaleY\":1.0,\"width\":640,\"height\":360,\"alignment\":5}}"
+    let .Some(tr) = parse_scene_item_transform(tr_raw) else { assert false; return }
+    assert tr.width == 640.0
+    cache.save_zoom_baseline_if_absent("Gaming", 2, tr.clone())
+    let zoomed = tr.zoomed_fields_json(1.5)
+    assert zoomed.contains("\"scaleX\":1.5")
+    assert zoomed.contains("\"positionX\":-60")
+    assert cache.take_zoom_baseline("Gaming", 2) is .Some(_)
+    assert cache.take_zoom_baseline("Gaming", 2) is .None
+
+    let tvars = cache.to_template_vars()
+    assert tvars.lookup("scene") == .Some("Gaming")
+    assert tvars.lookup("previous_scene") == .Some("Main")
+    assert tvars.lookup("muted:goxlr mic") == .Some("true")
 }

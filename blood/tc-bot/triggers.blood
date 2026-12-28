@@ -1,11 +1,14 @@
 namespace tc_bot
 
 // All 8 Bot Automation Trigger Classes matching internal/bot/triggers.go & voice_match.go:
-//   1. ChatCommand (prefix/exact/wildcard, aliases, roles, groups, dual global+user cooldown, ConsumeTTS)
-//   2. FirstWords (once per session per unique chatter)
-//   3. PlatformEvent (min/max threshold, reward/item filter)
-//   4. VoiceCommand (contains/exact/phonetic/choice-group, wake-word arming window, trailing args)
-//   5. IntervalTimer (live-only, min chat lines, initial delay, global min-gap pacing)
+//   1. ChatCommandTrigger (aliases, prefix/exact/regex, reply-mention strip, roles, groups,
+//      dual global+user cooldown, ConsumeTTS, %arg0%/%input0% + full build_event_args)
+//   2. FirstWordsTracker (once per session per unique chatter)
+//   3. PlatformEventTrigger (min/max threshold, any_paid, reward/item filter modes)
+//   4. VoiceCommandTrigger (contains/exact/phonetic/choice/regex, phonetic_key + Levenshtein,
+//      (a, b) & (a|b) choice groups, wake-word arming window, VoiceTranscriptEvent diagnostics)
+//   5. IntervalTimerDef + IntervalTimerManager (live_only, min_chat_lines, initial_delay_sec,
+//      global_min_gap_sec, manual-run timer reset)
 //   6. ObsEvent
 //   7. PluginTrigger
 //   8. ManualApi
@@ -20,6 +23,423 @@ pub enum TriggerClass {
     ObsEvent
     PluginTrigger
     ManualApi
+}
+
+// =========================================================================
+// Lightweight Pattern / Regex Matching (prefix/exact/anchored/wildcards/classes)
+// =========================================================================
+
+pub fn translate_dotnet_regex(pat: str) -> str {
+    // Normalize (?I) -> (?i) and (?<name> -> (?P<name>
+    let s = pat.replace("(?I)", "(?i)")
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        if (i + 2u64 < n && s.byte(i) == '(' && s.byte(i + 1u64) == '?' && s.byte(i + 2u64) == '<') {
+            out.push_str("(?P<")
+            i += 3u64
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? s
+}
+
+fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_ascii_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+fn is_ascii_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+fn ascii_eq_ci(a: u8, b: u8, ci: bool) -> bool {
+    if (a == b) { return true }
+    if (!ci) { return false }
+    let la = if (a >= 'A' && a <= 'Z') { a + 32u8 } else { a }
+    let lb = if (b >= 'A' && b <= 'Z') { b + 32u8 } else { b }
+    la == lb
+}
+
+// Atom matching for simple regex patterns (^, $, ., *, +, ?, \d, \w, \s, [a-z], | alternation).
+fn match_char_class(pat: str, start: u64, ch: u8, ci: bool) -> (bool, u64) {
+    let n = pat.len()
+    let i = start + 1u64
+    let negate = false
+    if (i < n && pat.byte(i) == '^') {
+        negate = true
+        i += 1u64
+    }
+    let matched = false
+    while (i < n && pat.byte(i) != ']') {
+        let c = pat.byte(i)
+        if (i + 2u64 < n && pat.byte(i + 1u64) == '-' && pat.byte(i + 2u64) != ']') {
+            let hi = pat.byte(i + 2u64)
+            let target = if (ci && ch >= 'A' && ch <= 'Z') { ch + 32u8 } else { ch }
+            let lo_c = if (ci && c >= 'A' && c <= 'Z') { c + 32u8 } else { c }
+            let hi_c = if (ci && hi >= 'A' && hi <= 'Z') { hi + 32u8 } else { hi }
+            if (target >= lo_c && target <= hi_c) { matched = true }
+            i += 3u64
+        } else {
+            if (ascii_eq_ci(c, ch, ci)) { matched = true }
+            i += 1u64
+        }
+    }
+    let next_p = if (i < n && pat.byte(i) == ']') { i + 1u64 } else { n }
+    let res = if (negate) { !matched } else { matched }
+    (res, next_p)
+}
+
+fn match_single_atom(pat: str, pi: u64, ch: u8, ci: bool) -> (bool, u64) {
+    let b = pat.byte(pi)
+    if (b == '.') { return (true, pi + 1u64) }
+    if (b == '\\' && pi + 1u64 < pat.len()) {
+        let nx = pat.byte(pi + 1u64)
+        if (nx == 'd') { return (is_ascii_digit(ch), pi + 2u64) }
+        if (nx == 'D') { return (!is_ascii_digit(ch), pi + 2u64) }
+        if (nx == 'w') { return (is_ascii_word(ch), pi + 2u64) }
+        if (nx == 'W') { return (!is_ascii_word(ch), pi + 2u64) }
+        if (nx == 's') { return (is_ascii_space(ch), pi + 2u64) }
+        if (nx == 'S') { return (!is_ascii_space(ch), pi + 2u64) }
+        return (ascii_eq_ci(nx, ch, ci), pi + 2u64)
+    }
+    if (b == '[') {
+        return match_char_class(pat, pi, ch, ci)
+    }
+    (ascii_eq_ci(b, ch, ci), pi + 1u64)
+}
+
+fn atom_end(pat: str, pi: u64) -> u64 {
+    let n = pat.len()
+    if (pi >= n) { return n }
+    let b = pat.byte(pi)
+    if (b == '\\' && pi + 1u64 < n) { return pi + 2u64 }
+    if (b == '[') {
+        let j = pi + 1u64
+        while (j < n && pat.byte(j) != ']') { j += 1u64 }
+        return if (j < n) { j + 1u64 } else { n }
+    }
+    pi + 1u64
+}
+
+fn regex_match_here(pat: str, pi: u64, text: str, ti: u64, ci: bool, depth: u64) -> Option<u64> {
+    if (depth > 128u64) { return .None }
+    let pn = pat.len()
+    let tn = text.len()
+    if (pi >= pn) { return .Some(ti) }
+    if (pat.byte(pi) == '$' && pi + 1u64 == pn) {
+        return if (ti == tn) { .Some(ti) } else { .None }
+    }
+    // Strip inline group parens for flat matching
+    if (pat.byte(pi) == '(') {
+        let next_pi = pi + 1u64
+        if (next_pi + 1u64 < pn && pat.byte(next_pi) == '?') {
+            if (pat.byte(next_pi + 1u64) == ':') { next_pi += 2u64 }
+            else if (pat.byte(next_pi + 1u64) == 'P' && next_pi + 2u64 < pn && pat.byte(next_pi + 2u64) == '<') {
+                let k = next_pi + 3u64
+                while (k < pn && pat.byte(k) != '>') { k += 1u64 }
+                if (k < pn) { next_pi = k + 1u64 }
+            }
+        }
+        return regex_match_here(pat, next_pi, text, ti, ci, depth + 1u64)
+    }
+    if (pat.byte(pi) == ')') {
+        return regex_match_here(pat, pi + 1u64, text, ti, ci, depth + 1u64)
+    }
+    let ae = atom_end(pat, pi)
+    let quant: u8 = if (ae < pn) { pat.byte(ae) } else { 0u8 }
+    if (quant == '*' || quant == '+' || quant == '?') {
+        let after_q = ae + 1u64
+        if (after_q < pn && pat.byte(after_q) == '?') { after_q += 1u64 }
+        if (quant == '?') {
+            if (ti < tn) {
+                let (ok, _) = match_single_atom(pat, pi, text.byte(ti), ci)
+                if (ok) {
+                    if (regex_match_here(pat, after_q, text, ti + 1u64, ci, depth + 1u64) is .Some(end_i)) {
+                        return .Some(end_i)
+                    }
+                }
+            }
+            return regex_match_here(pat, after_q, text, ti, ci, depth + 1u64)
+        }
+        let min_rep: u64 = if (quant == '+') { 1u64 } else { 0u64 }
+        let cur = ti
+        let count: u64 = 0u64
+        while (cur < tn) {
+            let (ok, _) = match_single_atom(pat, pi, text.byte(cur), ci)
+            if (!ok) { break }
+            cur += 1u64
+            count += 1u64
+        }
+        while (count >= min_rep) {
+            if (regex_match_here(pat, after_q, text, ti + count, ci, depth + 1u64) is .Some(end_i)) {
+                return .Some(end_i)
+            }
+            if (count == 0u64) { break }
+            count -= 1u64
+        }
+        return .None
+    }
+    if (ti < tn) {
+        let (ok, next_pi) = match_single_atom(pat, pi, text.byte(ti), ci)
+        if (ok) {
+            return regex_match_here(pat, next_pi, text, ti + 1u64, ci, depth + 1u64)
+        }
+    }
+    .None
+}
+
+// Matches a pattern against text, returning (matched, start_byte, end_byte).
+pub fn simple_regex_find(raw_pat: str, text: str, default_ci: bool) -> Option<(u64, u64)> {
+    let pat = translate_dotnet_regex(raw_pat.trim())
+    if (pat.is_empty()) { return .None }
+    let ci = default_ci
+    if (pat.starts_with("(?i)")) {
+        ci = true
+        pat = pat[4..pat.len()].clone()
+    } else if (pat.starts_with("(?-i)")) {
+        ci = false
+        pat = pat[5..pat.len()].clone()
+    }
+    // Support top-level alternation `a|b|c`
+    let branches = split_top_level(pat, '|')
+    for br in branches {
+        let b = br.trim()
+        if (b.is_empty()) { continue }
+        if (b.starts_with("^")) {
+            let rest = b[1..b.len()].clone()
+            if (regex_match_here(rest, 0u64, text, 0u64, ci, 0u64) is .Some(end_i)) {
+                return .Some((0u64, end_i))
+            }
+        } else {
+            let tn = text.len()
+            for start in 0u64..(tn + 1u64) {
+                if (regex_match_here(b, 0u64, text, start, ci, 0u64) is .Some(end_i)) {
+                    return .Some((start, end_i))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn simple_regex_match(raw_pat: str, text: str, default_ci: bool) -> bool {
+    simple_regex_find(raw_pat, text, default_ci) is .Some(_)
+}
+
+// =========================================================================
+// 1. ChatCommandTrigger + Reply-Mention Stripping + build_event_args
+// =========================================================================
+
+pub fn strip_reply_mention(text: str, is_reply: bool, reply_to_user: str) -> str {
+    let trimmed = text.trim()
+    if (!is_reply || !trimmed.starts_with("@")) { return trimmed }
+    let sp: u64 = trimmed.len()
+    for i in 0..trimmed.len() {
+        if (is_ascii_space(trimmed.byte(i))) { sp = i; break }
+    }
+    if (sp >= trimmed.len()) { return trimmed }
+    let mention = trimmed[1..sp].trim()
+    while (mention.ends_with(",") || mention.ends_with(":")) {
+        mention = mention[0..(mention.len() - 1u64)].clone()
+    }
+    let ru = reply_to_user.trim()
+    if (ru.is_empty() || std.text.ascii_lower_str(mention) == std.text.ascii_lower_str(ru)) {
+        return trimmed[(sp + 1u64)..trimmed.len()].trim()
+    }
+    trimmed
+}
+
+fn split_whitespace_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        while (i < n && is_ascii_space(s.byte(i))) { i += 1u64 }
+        if (i >= n) { break }
+        let start = i
+        while (i < n && !is_ascii_space(s.byte(i))) { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+fn url_encode_query(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~') {
+            out.push_byte(b)
+        } else if (b == ' ') {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((b >> 4) & 0x0Fu8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn escape_sb_arg_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == '\\') { out.push_str("\\\\") }
+        else if (b == '"') { out.push_str("\\\"") }
+        else if (b == '\r') { out.push_str("\\r") }
+        else if (b == '\n') { out.push_str("\\n") }
+        else if (b == '\t') { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+@derive(Eq, Show)
+pub struct ChatTriggerInput {
+    pub id: str = ""
+    pub platform: str = "twitch"
+    pub channel: str = ""
+    pub kind: str = "message"
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub display_name: str = ""
+    pub user_color: str = ""
+    pub text: str = ""
+    pub roles: Vec<str> = []
+    pub groups: Vec<str> = []
+    pub is_reply: bool = false
+    pub reply_to_user: str = ""
+    pub reply_to_text: str = ""
+    pub amount: f64 = 0.0
+    pub currency: str = ""
+    pub count: i64 = 0
+    pub months: i64 = 0
+    pub sub_tier: str = ""
+    pub recipient: str = ""
+    pub reward_id: str = ""
+    pub reward_title: str = ""
+    pub item_name: str = ""
+}
+
+// Builds full Streamer.bot-compatible %arg0%/%input0% + event args matching Go buildEventArgs().
+pub fn build_event_args(ev: ChatTriggerInput, raw_input: str, positional: [str]) -> Map<str, str> {
+    let user = ev.user_name.trim()
+    let disp = ev.display_name.trim()
+    if (disp.is_empty()) { disp = user.clone() }
+    if (user.is_empty()) { user = disp.clone() }
+
+    let target_user = ""
+    if (positional.len() > 0u64) {
+        let p0 = positional[0].trim()
+        target_user = if (p0.starts_with("@")) { p0[1..p0.len()].trim() } else { p0 }
+    } else if (!ev.recipient.trim().is_empty()) {
+        let rc = ev.recipient.trim()
+        target_user = if (rc.starts_with("@")) { rc[1..rc.len()].trim() } else { rc }
+    } else if (std.text.ascii_lower_str(ev.kind) == "raid") {
+        target_user = user.clone()
+    }
+
+    let is_broadcaster = false
+    let is_mod = false
+    let is_vip = false
+    let is_sub = false
+    let is_founder = false
+    for r in ev.roles {
+        let rl = std.text.ascii_lower_str(r.trim())
+        if (rl == "broadcaster" || rl == "streamer" || rl == "owner") { is_broadcaster = true }
+        else if (rl == "mod" || rl == "moderator") { is_mod = true }
+        else if (rl == "vip") { is_vip = true }
+        else if (rl == "subscriber" || rl == "sub") { is_sub = true }
+        else if (rl == "founder") { is_founder = true; is_sub = true }
+    }
+    let role_rank = if (is_broadcaster) { "4" } else if (is_mod) { "3" } else if (is_vip) { "2" } else if (is_sub) { "1" } else { "0" }
+    let amt_s = if (ev.amount > 0.0) { format_math_result(ev.amount) } else if (ev.count > 0) { "${ev.count}" } else if (ev.months > 0) { "${ev.months}" } else { "" }
+    let cnt_s = if (ev.count > 0) { "${ev.count}" } else { "" }
+    let mo_s = if (ev.months > 0) { "${ev.months}" } else { "" }
+    let reward = ev.reward_title.trim()
+    let item = ev.item_name.trim()
+    if (item.is_empty()) { item = reward.clone() }
+    if (reward.is_empty()) { reward = item.clone() }
+    let plat_l = std.text.ascii_lower_str(ev.platform.trim())
+
+    let args: Map<str, str> = Map.new()
+    args.insert("user", user.clone())
+    args.insert("userName", std.text.ascii_lower_str(user))
+    args.insert("userId", ev.user_id.clone())
+    args.insert("userType", plat_l.clone())
+    args.insert("displayName", disp)
+    args.insert("platform", ev.platform.clone())
+    args.insert("channel", ev.channel.clone())
+    args.insert("kind", ev.kind.clone())
+    args.insert("message", ev.text.clone())
+    args.insert("messageId", ev.id.clone())
+    args.insert("msgId", ev.id.clone())
+    args.insert("color", ev.user_color.clone())
+    args.insert("rawInput", raw_input.clone())
+    args.insert("rawInputEscaped", escape_sb_arg_str(raw_input))
+    args.insert("rawInputUrlEncoded", url_encode_query(raw_input))
+    args.insert("targetUser", target_user)
+    args.insert("amount", amt_s.clone())
+    args.insert("currency", ev.currency.clone())
+    args.insert("item", item)
+    args.insert("count", cnt_s.clone())
+    args.insert("months", mo_s.clone())
+    args.insert("subTier", ev.sub_tier.clone())
+    args.insert("reward", reward.clone())
+    args.insert("rewardId", ev.reward_id.clone())
+    args.insert("redemptionId", if (std.text.ascii_lower_str(ev.kind) == "redemption") { ev.id.clone() } else { "" })
+    args.insert("roles", std.text.join(ev.roles.clone(), ","))
+    args.insert("role", role_rank)
+    args.insert("isBroadcaster", if (is_broadcaster) { "true" } else { "false" })
+    args.insert("isModerator", if (is_mod) { "true" } else { "false" })
+    args.insert("isVip", if (is_vip) { "true" } else { "false" })
+    args.insert("isSubscribed", if (is_sub) { "true" } else { "false" })
+    args.insert("isSubscriber", if (is_sub) { "true" } else { "false" })
+    args.insert("isFounder", if (is_founder) { "true" } else { "false" })
+    args.insert("isReply", if (ev.is_reply) { "true" } else { "false" })
+    args.insert("replyUser", ev.reply_to_user.clone())
+    args.insert("reply.userName", if (ev.is_reply) { ev.reply_to_user.clone() } else { "" })
+    args.insert("reply.msgBody", if (ev.is_reply) { ev.reply_to_text.trim() } else { "" })
+    args.insert("userGroups", std.text.join(ev.groups.clone(), ","))
+
+    let kl = std.text.ascii_lower_str(ev.kind)
+    if (kl == "cheer") {
+        args.insert("bits", "${ev.amount.to_i64()}")
+    } else if (kl == "sub" || kl == "resub" || kl == "gift_sub" || kl == "giftsub") {
+        args.insert("tier", ev.sub_tier.clone())
+        args.insert("cumulative", mo_s.clone())
+        args.insert("cumulativeMonths", mo_s.clone())
+        args.insert("monthsSubscribed", mo_s.clone())
+        args.insert("streakMonths", mo_s)
+        args.insert("recipientUser", ev.recipient.clone())
+        args.insert("recipientUserName", std.text.ascii_lower_str(ev.recipient.trim()))
+        args.insert("gifts", cnt_s.clone())
+    } else if (kl == "raid" || kl == "outgoing_raid") {
+        args.insert("viewers", cnt_s)
+    } else if (kl == "redemption") {
+        args.insert("rewardName", reward.clone())
+        args.insert("rewardTitle", reward)
+        args.insert("rewardCost", amt_s)
+        args.insert("input", ev.text.clone())
+    }
+    for i in 0..positional.len() {
+        let p = positional[i].clone()
+        args.insert("arg${i}", p.clone())
+        args.insert("input${i}", p.clone())
+        args.insert("inputUrlEncoded${i}", url_encode_query(p))
+    }
+    args
+}
+
+@derive(Eq, Show)
+pub struct ChatCommandMatch {
+    pub command_id: str
+    pub action_id: str
+    pub matched_trigger: str
+    pub consume_tts: bool
+    pub raw_input: str
+    pub positional: Vec<str>
+    pub args: Map<str, str>
 }
 
 @derive(Eq, Show)
@@ -37,6 +457,134 @@ pub struct ChatCommandTrigger {
     pub last_global_ms: i64 = -999999
     pub last_user_ms: Map<str, i64> = Map.new()
     pub enabled: bool = true
+    pub case_sensitive: bool = false
+    pub platforms: Vec<str> = []
+    pub name: str = ""
+    pub group: str = ""
+}
+
+fn role_matches(allowed: str, user_role: str) -> bool {
+    let a = std.text.ascii_lower_str(allowed.trim())
+    let u = std.text.ascii_lower_str(user_role.trim())
+    if (a == "everyone") { return true }
+    if (a == u) { return true }
+    if ((a == "mod" && u == "moderator") || (a == "moderator" && u == "mod")) { return true }
+    if ((a == "broadcaster" || a == "streamer" || a == "owner") && (u == "broadcaster" || u == "streamer" || u == "owner")) { return true }
+    false
+}
+
+pub fn ChatCommandTrigger.is_authorized(cmd: ChatCommandTrigger, platform: str, user_roles: [str], user_groups: [str]) -> bool {
+    if (cmd.platforms.len() > 0u64 && !platform.trim().is_empty()) {
+        let pl = std.text.ascii_lower_str(platform.trim())
+        let ok_p = false
+        for p in cmd.platforms {
+            if (std.text.ascii_lower_str(p.trim()) == pl) { ok_p = true; break }
+        }
+        if (!ok_p) { return false }
+    }
+    if (cmd.allowed_roles.len() == 0u64 && cmd.allowed_groups.len() == 0u64) {
+        return true
+    }
+    if (cmd.allowed_roles.len() > 0u64) {
+        for ar in cmd.allowed_roles {
+            if (std.text.ascii_lower_str(ar.trim()) == "everyone") { return true }
+            for ur in user_roles {
+                if (role_matches(ar, ur)) { return true }
+            }
+        }
+    }
+    if (cmd.allowed_groups.len() > 0u64) {
+        for ag in cmd.allowed_groups {
+            let agl = std.text.ascii_lower_str(ag.trim())
+            for ug in user_groups {
+                if (std.text.ascii_lower_str(ug.trim()) == agl) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn ChatCommandTrigger.reset_global_cooldown(mut cmd: ChatCommandTrigger) {
+    cmd.last_global_ms = -999999
+}
+
+pub fn ChatCommandTrigger.reset_user_cooldown(mut cmd: ChatCommandTrigger, user_key: str) {
+    let _ = cmd.last_user_ms.remove(std.text.ascii_lower_str(user_key.trim()))
+}
+
+pub fn ChatCommandTrigger.reset_all_user_cooldowns(mut cmd: ChatCommandTrigger) {
+    cmd.last_user_ms = Map.new()
+}
+
+pub fn ChatCommandTrigger.try_match_rich(mut cmd: ChatCommandTrigger, ev: ChatTriggerInput, now_ms: i64) -> Option<ChatCommandMatch> {
+    if (!cmd.enabled) { return .None }
+    let text = strip_reply_mention(ev.text, ev.is_reply, ev.reply_to_user)
+    if (text.is_empty()) { return .None }
+    let mode = std.text.ascii_lower_str(cmd.match_mode.trim())
+
+    let cands: Vec<str> = []
+    if (!cmd.trigger.trim().is_empty()) { cands.push(cmd.trigger.trim()) }
+    for a in cmd.aliases {
+        if (!a.trim().is_empty()) { cands.push(a.trim()) }
+    }
+    let matched_trig = ""
+    let raw_input = ""
+    let positional: Vec<str> = []
+    let hit = false
+
+    for c in cands {
+        if (mode == "regex") {
+            if (simple_regex_find(c, text, !cmd.case_sensitive) is .Some((ms, me))) {
+                matched_trig = text[ms..me].clone()
+                raw_input = if (me < text.len()) { text[me..text.len()].trim() } else { "" }
+                positional = split_whitespace_fields(raw_input)
+                hit = true
+                break
+            }
+        } else if (mode == "exact") {
+            let ok = if (cmd.case_sensitive) { text == c } else { std.text.ascii_lower_str(text) == std.text.ascii_lower_str(c) }
+            if (ok) {
+                matched_trig = c.clone()
+                hit = true
+                break
+            }
+        } else {
+            let fields = split_whitespace_fields(text)
+            if (fields.len() == 0u64) { continue }
+            let head = fields[0].clone()
+            let ok = if (cmd.case_sensitive) { head == c } else { std.text.ascii_lower_str(head) == std.text.ascii_lower_str(c) }
+            if (ok) {
+                matched_trig = c.clone()
+                raw_input = if (text.len() > head.len()) { text[head.len()..text.len()].trim() } else { "" }
+                for fi in 1u64..fields.len() { positional.push(fields[fi].clone()) }
+                hit = true
+                break
+            }
+        }
+    }
+    if (!hit) { return .None }
+    if (!cmd.is_authorized(ev.platform, ev.roles.view_of(), ev.groups.view_of())) { return .None }
+
+    if (now_ms - cmd.last_global_ms < cmd.global_cooldown_ms) { return .None }
+    let ukey_raw = if (!ev.user_id.trim().is_empty()) { ev.user_id.trim() } else { ev.user_name.trim() }
+    let uk = std.text.ascii_lower_str(ukey_raw)
+    let prev_u = cmd.last_user_ms.lookup(uk) ?? -999999
+    if (now_ms - prev_u < cmd.user_cooldown_ms) { return .None }
+
+    cmd.last_global_ms = now_ms
+    cmd.last_user_ms.insert(uk, now_ms)
+    let args = build_event_args(ev, raw_input, positional.view_of())
+    args.insert("command", matched_trig.clone())
+    args.insert("commandId", cmd.id.clone())
+    .Some(ChatCommandMatch {
+        command_id: cmd.id.clone()
+        action_id: cmd.action_id.clone()
+        matched_trigger: matched_trig
+        consume_tts: cmd.consume_tts
+        raw_input: raw_input
+        positional: positional
+        args: args
+    })
 }
 
 pub fn ChatCommandTrigger.try_match(
@@ -47,55 +595,26 @@ pub fn ChatCommandTrigger.try_match(
     text: str,
     now_ms: i64,
 ) -> Option<str> {
-    if (!cmd.enabled) { return .None }
-    let trimmed = text.trim()
-    let low = std.text.ascii_lower_str(trimmed)
-
-    let matched_trig = ""
-    let cands: Vec<str> = [cmd.trigger.clone()]
-    for a in cmd.aliases { cands.push(a.clone()) }
-    for c in cands {
-        let tc = std.text.ascii_lower_str(c.trim())
-        if (tc.is_empty()) { continue }
-        let hit = if (cmd.match_mode == "exact") {
-            low == tc
-        } else if (cmd.match_mode == "regex") {
-            low.contains(tc)
-        } else {
-            low == tc || low.starts_with("${tc} ")
-        }
-        if (hit) { matched_trig = tc; break }
+    let roles_v: Vec<str> = []
+    for r in user_roles { roles_v.push(r.clone()) }
+    let groups_v: Vec<str> = []
+    for g in user_groups { groups_v.push(g.clone()) }
+    let ev = ChatTriggerInput {
+        user_id: user_key.clone()
+        user_name: user_key.clone()
+        text: text.clone()
+        roles: roles_v
+        groups: groups_v
     }
-    if (matched_trig.is_empty()) { return .None }
-
-    if (cmd.allowed_roles.len() > 0u64) {
-        let ok_r = false
-        for rl in user_roles {
-            if (cmd.allowed_roles.contains(std.text.ascii_lower_str(rl))) { ok_r = true; break }
-        }
-        if (!ok_r) { return .None }
+    if (cmd.try_match_rich(ev, now_ms) is .Some(m)) {
+        return .Some(m.raw_input)
     }
-    if (cmd.allowed_groups.len() > 0u64) {
-        let ok_g = false
-        for gr in user_groups {
-            if (cmd.allowed_groups.contains(std.text.ascii_lower_str(gr))) { ok_g = true; break }
-        }
-        if (!ok_g) { return .None }
-    }
-    if (now_ms - cmd.last_global_ms < cmd.global_cooldown_ms) { return .None }
-    let uk = std.text.ascii_lower_str(user_key)
-    let prev_u = cmd.last_user_ms.lookup(uk) ?? -999999
-    if (now_ms - prev_u < cmd.user_cooldown_ms) { return .None }
-
-    cmd.last_global_ms = now_ms
-    cmd.last_user_ms.insert(uk, now_ms)
-    let args_s = if (cmd.match_mode == "prefix" && trimmed.len() > matched_trig.len()) {
-        trimmed[matched_trig.len()..trimmed.len()].trim()
-    } else {
-        ""
-    }
-    .Some(args_s)
+    .None
 }
+
+// =========================================================================
+// 2. FirstWordsTracker
+// =========================================================================
 
 pub struct FirstWordsTracker {
     pub seen: Set<str> = Set.new()
@@ -108,21 +627,56 @@ pub fn FirstWordsTracker.check_and_mark(mut ft: FirstWordsTracker, platform: str
     true
 }
 
+pub fn FirstWordsTracker.has_seen(ft: FirstWordsTracker, platform: str, user_key: str) -> bool {
+    let k = "${std.text.ascii_lower_str(platform)}:${std.text.ascii_lower_str(user_key)}"
+    ft.seen.contains(k)
+}
+
+pub fn FirstWordsTracker.count(ft: FirstWordsTracker) -> u64 {
+    ft.seen.len()
+}
+
 pub fn FirstWordsTracker.reset(mut ft: FirstWordsTracker) {
     ft.seen = Set.new()
+}
+
+// =========================================================================
+// 3. PlatformEventTrigger
+// =========================================================================
+
+pub fn is_any_paid_event_kind(kind: str) -> bool {
+    let k = std.text.ascii_lower_str(kind.trim())
+    k == "cheer" || k == "super_chat" || k == "superchat" || k == "super_sticker"
+        || k == "supersticker" || k == "gift" || k == "charity_donation" || k == "donation"
+}
+
+fn match_item_filter(filter: str, candidate: str, mode: str) -> bool {
+    let f = filter.trim()
+    let c = candidate.trim()
+    if (f.is_empty() || c.is_empty()) { return false }
+    let m = std.text.ascii_lower_str(mode.trim())
+    if (m == "exact") {
+        return std.text.ascii_lower_str(c) == std.text.ascii_lower_str(f)
+    }
+    if (m == "regex") {
+        return simple_regex_match(f, c, true)
+    }
+    std.text.ascii_lower_str(c).contains(std.text.ascii_lower_str(f))
 }
 
 @derive(Eq, Show)
 pub struct PlatformEventTrigger {
     pub id: str
     pub platform: str = "" // empty = any
-    pub event_kind: str    // sub, resub, giftsub, cheer, raid, redemption, superchat, gift, follow
+    pub event_kind: str    // sub, resub, gift_sub, cheer, raid, redemption, super_chat, gift, follow, any_paid
     pub min_amount: f64 = 0.0
     pub max_amount: f64 = 0.0 // 0 = no upper cap
     pub reward_filter: str = ""
     pub item_filter: str = ""
     pub action_id: str
     pub enabled: bool = true
+    pub item_filter_mode: str = "contains" // contains, exact, regex
+    pub name: str = ""
 }
 
 pub fn PlatformEventTrigger.matches(
@@ -134,20 +688,321 @@ pub fn PlatformEventTrigger.matches(
     item_name: str,
 ) -> bool {
     if (!t.enabled) { return false }
-    if (!t.platform.is_empty() && std.text.ascii_lower_str(t.platform) != std.text.ascii_lower_str(platform)) { return false }
-    if (std.text.ascii_lower_str(t.event_kind) != std.text.ascii_lower_str(event_kind)) { return false }
+    if (!t.platform.trim().is_empty() && std.text.ascii_lower_str(t.platform.trim()) != std.text.ascii_lower_str(platform.trim())) {
+        return false
+    }
+    let want_k = std.text.ascii_lower_str(t.event_kind.trim())
+    let got_k = std.text.ascii_lower_str(event_kind.trim())
+    if (!want_k.is_empty()) {
+        if (want_k == "first_words") { return false }
+        if (want_k == "any_paid") {
+            if (!is_any_paid_event_kind(got_k)) { return false }
+        } else if (want_k != got_k) {
+            return false
+        }
+    }
     if (t.min_amount > 0.0 && amount < t.min_amount) { return false }
     if (t.max_amount > 0.0 && amount > t.max_amount) { return false }
-    if (!t.reward_filter.is_empty() && !std.text.ascii_lower_str(reward_title).contains(std.text.ascii_lower_str(t.reward_filter))) { return false }
-    if (!t.item_filter.is_empty() && !std.text.ascii_lower_str(item_name).contains(std.text.ascii_lower_str(t.item_filter))) { return false }
+    if (!t.reward_filter.trim().is_empty()) {
+        let hit = match_item_filter(t.reward_filter, reward_title, t.item_filter_mode)
+            || match_item_filter(t.reward_filter, item_name, t.item_filter_mode)
+        if (!hit) { return false }
+    }
+    if (!t.item_filter.trim().is_empty()) {
+        let hit = match_item_filter(t.item_filter, item_name, t.item_filter_mode)
+            || match_item_filter(t.item_filter, reward_title, t.item_filter_mode)
+        if (!hit) { return false }
+    }
     true
+}
+
+// =========================================================================
+// 4. VoiceCommandTrigger (Full internal/bot/voice_match.go parity)
+// =========================================================================
+
+pub fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i32 = 0
+    let start: u64 = 0u64
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if (b == '(') { depth += 1 }
+        else if (b == ')' && depth > 0) { depth -= 1 }
+        else if (b == sep && depth == 0) {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+// Expands "(a, b)" AND "(a|b)" choice groups (including multiple groups in one phrase),
+// matching pkg/phrase.Expand.
+pub fn expand_phrase_choices(phrase: str) -> Vec<str> {
+    let clean = phrase.trim()
+    if (clean.is_empty()) { return [] }
+    let lo_opt: Option<u64> = try { .Some(clean.find("(")?) } catch { _ => .None }
+    let .Some(lo) = lo_opt else { return [clean] }
+    let depth: i32 = 1
+    let hi: u64 = clean.len()
+    let j = lo + 1u64
+    while (j < clean.len()) {
+        let b = clean.byte(j)
+        if (b == '(') { depth += 1 }
+        else if (b == ')') {
+            depth -= 1
+            if (depth == 0) { hi = j; break }
+        }
+        j += 1u64
+    }
+    if (hi >= clean.len() || hi <= lo) { return [clean] }
+    let pre = clean[0..lo].clone()
+    let mid = clean[(lo + 1u64)..hi].clone()
+    let suf = if (hi + 1u64 < clean.len()) { clean[(hi + 1u64)..clean.len()].clone() } else { "" }
+    let sep: u8 = if (mid.contains("|")) { '|' } else { ',' }
+    let opts = split_top_level(mid, sep)
+    let suf_exp: Vec<str> = if (suf.contains("(")) { expand_phrase_choices(suf) } else { [suf] }
+    let out: Vec<str> = []
+    for o in opts {
+        let ot = o.trim()
+        for se in suf_exp {
+            let joined = "${pre}${ot}${se}".trim()
+            if (!joined.is_empty() && !out.contains(joined)) {
+                out.push(joined)
+            }
+        }
+    }
+    if (out.len() == 0u64) { [clean] } else { out }
+}
+
+pub fn voice_tokens(raw: str) -> Vec<str> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let low = std.text.ascii_lower_str(raw)
+    let n = low.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        let ch = low.byte(i)
+        if (ch == '\'') {
+            // Join contractions ("don't" -> "dont")
+            i += 1u64
+            continue
+        }
+        // UTF-8 right single quotation mark U+2019 (E2 80 99)
+        if (i + 2u64 < n && ch == 0xE2u8 && low.byte(i + 1u64) == 0x80u8 && low.byte(i + 2u64) == 0x99u8) {
+            i += 3u64
+            continue
+        }
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            b.push_byte(ch)
+        } else {
+            b.push_byte(' ')
+        }
+        i += 1u64
+    }
+    split_whitespace_fields(b.to_str() ?? "")
+}
+
+pub fn normalize_voice_text(raw: str) -> str {
+    std.text.join(voice_tokens(raw), " ")
+}
+
+fn is_ascii_short_vowel(c: u8) -> bool {
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y'
+}
+
+// Compact consonant/vowel-initial phonetic signature matching Go internal/bot/voice_match.go phoneticKey().
+pub fn phonetic_key(word: str) -> str {
+    let w = std.text.ascii_lower_str(word.trim())
+    if (w.is_empty()) { return "" }
+    let out = std.bytes.Bytes.with_capacity(w.len())
+    let last: u8 = 0u8
+    let i: u64 = 0u64
+    let n = w.len()
+    if (is_ascii_short_vowel(w.byte(0u64))) {
+        out.push_byte('A')
+        last = 'A'
+        while (i < n && is_ascii_short_vowel(w.byte(i))) { i += 1u64 }
+    }
+    while (i < n) {
+        let rest = w[i..n]
+        let emit_ch: u8 = 0u8
+        if (i == 0u64 && (rest.starts_with("kn") || rest.starts_with("gn"))) {
+            emit_ch = 'n'; i += 2u64
+        } else if (i == 0u64 && rest.starts_with("wr")) {
+            emit_ch = 'r'; i += 2u64
+        } else if (rest.starts_with("tch")) {
+            emit_ch = 'x'; i += 3u64
+        } else if (rest.starts_with("sh") || rest.starts_with("ch")) {
+            emit_ch = 'x'; i += 2u64
+        } else if (rest.starts_with("ph")) {
+            emit_ch = 'f'; i += 2u64
+        } else if (rest.starts_with("th")) {
+            emit_ch = 't'; i += 2u64
+        } else if (rest.starts_with("wh")) {
+            emit_ch = 'w'; i += 2u64
+        } else if (rest.starts_with("ck")) {
+            emit_ch = 'k'; i += 2u64
+        } else {
+            let c = w.byte(i)
+            if (is_ascii_short_vowel(c)) {
+                emit_ch = 0u8
+            } else if (c == 'c') {
+                if (i + 1u64 < n && (w.byte(i + 1u64) == 'e' || w.byte(i + 1u64) == 'i' || w.byte(i + 1u64) == 'y')) {
+                    emit_ch = 's'
+                } else {
+                    emit_ch = 'k'
+                }
+            } else if (c == 'q') {
+                emit_ch = 'k'
+            } else if (c == 'z') {
+                emit_ch = 's'
+            } else if (c == 'v') {
+                emit_ch = 'f'
+            } else {
+                emit_ch = c
+            }
+            i += 1u64
+        }
+        if (emit_ch != 0u8 && emit_ch != last) {
+            out.push_byte(emit_ch)
+            last = emit_ch
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    if (la == 0u64) { return lb }
+    if (lb == 0u64) { return la }
+    let prev: Vec<u64> = Vec.with_capacity(lb + 1u64)
+    let curr: Vec<u64> = Vec.with_capacity(lb + 1u64)
+    for j in 0u64..(lb + 1u64) {
+        prev.push(j)
+        curr.push(0u64)
+    }
+    for i in 1u64..(la + 1u64) {
+        curr[0] = i
+        let ca = a.byte(i - 1u64)
+        for j in 1u64..(lb + 1u64) {
+            let cost: u64 = if (ca == b.byte(j - 1u64)) { 0u64 } else { 1u64 }
+            let del = prev[j] + 1u64
+            let ins = curr[j - 1u64] + 1u64
+            let sub = prev[j - 1u64] + cost
+            let m1 = if (del < ins) { del } else { ins }
+            curr[j] = if (m1 < sub) { m1 } else { sub }
+        }
+        for j in 0u64..(lb + 1u64) { prev[j] = curr[j] }
+    }
+    prev[lb]
+}
+
+pub fn tokens_match_phonetic(spoken: str, target: str) -> bool {
+    if (spoken.is_empty() || target.is_empty()) { return false }
+    if (spoken == target) { return true }
+    let key_t = phonetic_key(target)
+    let key_s = phonetic_key(spoken)
+    if (key_t.len() >= 2u64 && key_s == key_t) { return true }
+    let raw_dist = levenshtein(spoken, target)
+    if (target.len() >= 4u64 && raw_dist <= 1u64) { return true }
+    if (target.len() >= 7u64 && raw_dist <= 2u64) { return true }
+    if (target.len() >= 4u64 && spoken.len() >= 3u64 && key_t.len() >= 2u64 && key_s.len() >= 2u64
+        && key_t.byte(0u64) == key_s.byte(0u64) && levenshtein(key_s, key_t) <= 1u64 && raw_dist <= 2u64) {
+        return true
+    }
+    false
+}
+
+pub fn match_tokens_contains(spoken: [str], target: [str]) -> Option<(u64, u64)> {
+    if (spoken.len() == 0u64 || target.len() == 0u64 || spoken.len() < target.len()) { return .None }
+    let last_start = spoken.len() - target.len()
+    for i in 0u64..(last_start + 1u64) {
+        let all_ok = true
+        for k in 0u64..target.len() {
+            if (spoken[i + k] != target[k]) { all_ok = false; break }
+        }
+        if (all_ok) { return .Some((i, i + target.len())) }
+    }
+    .None
+}
+
+fn match_tokens_phonetic_rec(spoken: [str], si: u64, target: [str], ti: u64) -> Option<u64> {
+    if (ti == target.len()) { return .Some(si) }
+    if (si >= spoken.len()) { return .None }
+    let want = target[ti].clone()
+    if (tokens_match_phonetic(spoken[si], want)) {
+        if (match_tokens_phonetic_rec(spoken, si + 1u64, target, ti + 1u64) is .Some(end_i)) {
+            return .Some(end_i)
+        }
+    }
+    if (si + 1u64 < spoken.len() && tokens_match_phonetic("${spoken[si]}${spoken[si + 1u64]}", want)) {
+        if (match_tokens_phonetic_rec(spoken, si + 2u64, target, ti + 1u64) is .Some(end_i)) {
+            return .Some(end_i)
+        }
+    }
+    .None
+}
+
+pub fn match_tokens_phonetic(spoken: [str], target: [str]) -> Option<(u64, u64)> {
+    if (spoken.len() == 0u64 || target.len() == 0u64) { return .None }
+    for i in 0u64..spoken.len() {
+        if (match_tokens_phonetic_rec(spoken, i, target, 0u64) is .Some(end_i)) {
+            return .Some((i, end_i))
+        }
+    }
+    .None
+}
+
+// Strips a wake word (supports comma-separated aliases, "(a, b)" choice groups, and phonetic matching).
+pub fn strip_wake_word(transcript: str, wake_word: str) -> (bool, str) {
+    let spoken = voice_tokens(transcript)
+    if (spoken.len() == 0u64) { return (false, "") }
+    let aliases = split_top_level(wake_word, ',')
+    for alias in aliases {
+        for trigger in expand_phrase_choices(alias) {
+            let target = voice_tokens(trigger)
+            if (target.len() == 0u64) { continue }
+            if (match_tokens_phonetic(spoken.view_of(), target.view_of()) is .Some((_, end_i))) {
+                let rem_v: Vec<str> = []
+                for k in end_i..spoken.len() { rem_v.push(spoken[k].clone()) }
+                return (true, std.text.join(rem_v, " "))
+            }
+        }
+    }
+    (false, "")
+}
+
+@derive(Eq, Show)
+pub struct VoiceCommandMatch {
+    pub command_id: str
+    pub phrase: str
+    pub match_mode: str
+    pub action_id: str
+    pub matched_text: str = ""
+    pub trailing_args: str = ""
+    pub fired: bool = false
+    pub skip_reason: str = ""
+}
+
+@derive(Eq, Show)
+pub struct VoiceTranscriptEvent {
+    pub timestamp_ms: i64 = 0
+    pub raw_text: str = ""
+    pub normalized: str = ""
+    pub wake_word: str = ""
+    pub wake_state: str = "" // "", "armed", "same_utterance", "armed_window", "waiting"
+    pub effective: str = ""
+    pub matches: Vec<VoiceCommandMatch> = []
 }
 
 @derive(Eq, Show)
 pub struct VoiceCommandTrigger {
     pub id: str
-    pub phrase: str         // supports "(clip|highlight) that" choice groups
-    pub match_mode: str = "contains" // contains, exact, phonetic, choice
+    pub phrase: str         // supports "(clip|highlight) that" AND "(clip, highlight) that" choice groups
+    pub match_mode: str = "contains" // contains, exact, phonetic, choice, regex
     pub wake_word: str = ""
     pub arm_window_ms: i64 = 5000
     pub armed_until_ms: i64 = -1
@@ -157,52 +1012,125 @@ pub struct VoiceCommandTrigger {
     pub enabled: bool = true
 }
 
-fn expand_choice_group(phrase: str) -> Vec<str> {
-    let low = std.text.ascii_lower_str(phrase.trim())
-    let lo_opt: Option<u64> = try { .Some(low.find("(")?) } catch { _ => .None }
-    let hi_opt: Option<u64> = try { .Some(low.find(")")?) } catch { _ => .None }
-    let (.Some(lo), .Some(hi)) = (lo_opt, hi_opt) else { return [low] }
-    if (hi <= lo) { return [low] }
-    let pre = low[0..lo].clone()
-    let suf = if (hi + 1u64 < low.len()) { low[(hi + 1u64)..low.len()].clone() } else { "" }
-    let mid = low[(lo + 1u64)..hi].clone()
-    let opts = mid.split("|")
-    let out: Vec<str> = []
-    for o in opts {
-        out.push("${pre}${o.trim()}${suf}")
-    }
-    out
-}
-
 pub fn VoiceCommandTrigger.try_match(mut vt: VoiceCommandTrigger, transcript: str, now_ms: i64) -> Option<str> {
     if (!vt.enabled) { return .None }
     if (now_ms - vt.last_used_ms < vt.cooldown_ms) { return .None }
-    let low = std.text.ascii_lower_str(transcript.trim())
+    let trimmed = transcript.trim()
+    if (trimmed.is_empty()) { return .None }
+
+    let effective = trimmed.clone()
     if (!vt.wake_word.trim().is_empty()) {
-        let ww = std.text.ascii_lower_str(vt.wake_word.trim())
-        if (low.contains(ww)) {
+        let (ww_hit, remainder) = strip_wake_word(trimmed, vt.wake_word)
+        if (ww_hit) {
             vt.armed_until_ms = now_ms + vt.arm_window_ms
-            if (low == ww) { return .None }
+            if (remainder.trim().is_empty()) { return .None }
+            effective = remainder
         } else if (now_ms > vt.armed_until_ms) {
             return .None
         }
     }
-    for cand in expand_choice_group(vt.phrase) {
-        if (cand.is_empty()) { continue }
-        if (vt.match_mode == "exact") {
-            if (low == cand) { vt.last_used_ms = now_ms; return .Some("") }
-        } else {
-            let pos_opt: Option<u64> = try { .Some(low.find(cand)?) } catch { _ => .None }
-            if (pos_opt is .Some(pi)) {
+
+    let mode = std.text.ascii_lower_str(vt.match_mode.trim())
+    if (mode == "regex") {
+        if (simple_regex_find(vt.phrase, effective, true) is .Some((_, me))) {
+            vt.last_used_ms = now_ms
+            let args = if (me < effective.len()) { effective[me..effective.len()].trim() } else { "" }
+            return .Some(args)
+        }
+        return .None
+    }
+
+    let spoken = voice_tokens(effective)
+    let norm_eff = std.text.join(spoken.clone(), " ")
+    for cand in expand_phrase_choices(vt.phrase) {
+        if (cand.trim().is_empty()) { continue }
+        let target = voice_tokens(cand)
+        if (mode == "exact") {
+            let norm_p = std.text.join(target, " ")
+            if (!norm_p.is_empty() && norm_eff == norm_p) {
                 vt.last_used_ms = now_ms
-                let after = pi + cand.len()
-                let args = if (after < low.len()) { low[after..low.len()].trim() } else { "" }
-                return .Some(args)
+                return .Some("")
+            }
+        } else if (mode == "phonetic") {
+            if (match_tokens_phonetic(spoken.view_of(), target.view_of()) is .Some((_, end_i))) {
+                vt.last_used_ms = now_ms
+                let rem: Vec<str> = []
+                for k in end_i..spoken.len() { rem.push(spoken[k].clone()) }
+                return .Some(std.text.join(rem, " "))
+            }
+        } else {
+            if (match_tokens_contains(spoken.view_of(), target.view_of()) is .Some((_, end_i))) {
+                vt.last_used_ms = now_ms
+                let rem: Vec<str> = []
+                for k in end_i..spoken.len() { rem.push(spoken[k].clone()) }
+                return .Some(std.text.join(rem, " "))
             }
         }
     }
     .None
 }
+
+// Evaluates a Whisper transcript against a list of VoiceCommandTriggers with shared wake-word arming
+// and returns a structured VoiceTranscriptEvent for diagnostics & dispatch.
+pub fn evaluate_voice_transcript(
+    mut triggers: Vec<VoiceCommandTrigger>,
+    transcript: str,
+    global_wake_word: str,
+    arm_window_ms: i64,
+    mut armed_until_ms: i64,
+    now_ms: i64,
+) -> VoiceTranscriptEvent {
+    let ev = VoiceTranscriptEvent {
+        timestamp_ms: now_ms
+        raw_text: transcript.clone()
+        normalized: normalize_voice_text(transcript)
+        wake_word: global_wake_word.clone()
+    }
+    let effective = transcript.trim()
+    if (!global_wake_word.trim().is_empty()) {
+        let (ww_hit, rem) = strip_wake_word(transcript, global_wake_word)
+        if (ww_hit) {
+            armed_until_ms = now_ms + arm_window_ms
+            if (rem.trim().is_empty()) {
+                ev.wake_state = "armed"
+                return ev
+            }
+            ev.wake_state = "same_utterance"
+            effective = rem
+        } else if (now_ms <= armed_until_ms) {
+            ev.wake_state = "armed_window"
+        } else {
+            ev.wake_state = "waiting"
+            return ev
+        }
+    }
+    ev.effective = effective.clone()
+    for i in 0..triggers.len() {
+        let t = triggers[i].clone()
+        let saved_ww = t.wake_word.clone()
+        // Global wake-word already evaluated above
+        if (!global_wake_word.trim().is_empty()) { t.wake_word = "" }
+        let matched = t.try_match(effective, now_ms)
+        t.wake_word = saved_ww
+        triggers[i] = t.clone()
+        if (matched is .Some(trailing)) {
+            ev.matches.push(VoiceCommandMatch {
+                command_id: t.id
+                phrase: t.phrase
+                match_mode: t.match_mode
+                action_id: t.action_id
+                matched_text: effective.clone()
+                trailing_args: trailing
+                fired: true
+            })
+        }
+    }
+    ev
+}
+
+// =========================================================================
+// 5. IntervalTimerDef & IntervalTimerManager
+// =========================================================================
 
 @derive(Eq, Show)
 pub struct IntervalTimerDef {
@@ -229,38 +1157,112 @@ pub fn IntervalTimerDef.should_fire(
     if (t.live_only && !is_live) { return false }
     if (t.chat_lines_since_fire < t.min_chat_lines) { return false }
     if (t.last_fired_ms == 0 && t.initial_delay_sec > 0 && now_ms < t.initial_delay_sec * 1000) { return false }
-    if (t.global_min_gap_sec > 0 && now_ms - last_any_timer_ms < t.global_min_gap_sec * 1000) { return false }
+    if (t.global_min_gap_sec > 0 && last_any_timer_ms > 0 && now_ms - last_any_timer_ms < t.global_min_gap_sec * 1000) { return false }
     now_ms - t.last_fired_ms >= t.interval_sec * 1000
 }
 
-test "all 8 trigger classes honor cooldowns, first-words, choice-groups, wake-word, and live_only timers" {
-    // 1. ChatCommand dual cooldown
-    let cmd = ChatCommandTrigger { id: "c1", trigger: "!so", aliases: ["!shoutout"], action_id: "a1", global_cooldown_ms: 1000, user_cooldown_ms: 5000 }
-    assert cmd.try_match("alice", [], [], "!shoutout bob", 10000) == .Some("bob")
-    assert cmd.try_match("alice", [], [], "!so carol", 12000) is .None // user cd
-    assert cmd.try_match("bob", [], [], "!so carol", 12000) == .Some("carol") // other user ok!
+pub fn IntervalTimerDef.record_chat_line(mut t: IntervalTimerDef) {
+    t.chat_lines_since_fire += 1
+}
+
+pub fn IntervalTimerDef.mark_fired(mut t: IntervalTimerDef, now_ms: i64) {
+    t.last_fired_ms = now_ms
+    t.chat_lines_since_fire = 0
+}
+
+pub fn reset_timers_for_manual_action(mut timers: Vec<IntervalTimerDef>, action_id: str, now_ms: i64) {
+    for i in 0..timers.len() {
+        if (timers[i].action_id == action_id) {
+            timers[i].last_fired_ms = now_ms
+            timers[i].chat_lines_since_fire = 0
+        }
+    }
+}
+
+pub struct IntervalTimerManager {
+    pub timers: Vec<IntervalTimerDef> = []
+    pub last_any_timer_ms: i64 = 0
+}
+
+pub fn IntervalTimerManager.record_chat_line(mut m: IntervalTimerManager) {
+    for i in 0..m.timers.len() {
+        m.timers[i].chat_lines_since_fire += 1
+    }
+}
+
+pub fn IntervalTimerManager.tick(mut m: IntervalTimerManager, now_ms: i64, is_live: bool) -> Vec<str> {
+    let fired_actions: Vec<str> = []
+    for i in 0..m.timers.len() {
+        if (m.timers[i].should_fire(now_ms, is_live, m.last_any_timer_ms)) {
+            m.timers[i].mark_fired(now_ms)
+            m.last_any_timer_ms = now_ms
+            fired_actions.push(m.timers[i].action_id.clone())
+        }
+    }
+    fired_actions
+}
+
+test "all 8 trigger classes honor roles, regex, reply-strip, args, phonetic voice, wake-word, and timers" {
+    // 1. ChatCommand dual cooldown, aliases, reply-mention strip, %arg0%/%input0%, roles
+    let cmd = ChatCommandTrigger {
+        id: "c1", trigger: "!so", aliases: ["!shoutout"], action_id: "a1"
+        allowed_roles: ["mod"], global_cooldown_ms: 1000, user_cooldown_ms: 5000, consume_tts: true
+    }
+    let ev_no_role = ChatTriggerInput { user_id: "u1", user_name: "alice", text: "@streamer !shoutout @Bob extra", is_reply: true, reply_to_user: "streamer", roles: ["viewer"] }
+    assert cmd.try_match_rich(ev_no_role, 10000) is .None
+    let ev_mod = ChatTriggerInput { user_id: "u1", user_name: "alice", text: "@streamer !shoutout @Bob extra", is_reply: true, reply_to_user: "streamer", roles: ["moderator"] }
+    let .Some(m1) = cmd.try_match_rich(ev_mod, 10000) else { assert false; return }
+    assert m1.consume_tts && m1.raw_input == "@Bob extra"
+    assert m1.args.lookup("arg0") == .Some("@Bob")
+    assert m1.args.lookup("input0") == .Some("@Bob")
+    assert m1.args.lookup("targetUser") == .Some("Bob")
+    assert cmd.try_match("u1", ["mod"], [], "!so carol", 12000) is .None // user cd
+    assert cmd.try_match("u2", ["mod"], [], "!so carol", 12000) == .Some("carol") // other user ok!
+
+    // Regex chat command
+    let rcmd = ChatCommandTrigger { id: "c2", trigger: "^!roll\\s+\\d+", match_mode: "regex", action_id: "roll" }
+    assert rcmd.try_match("u1", [], [], "!roll 20", 10000) is .Some(_)
+    assert rcmd.try_match("u1", [], [], "!roll abc", 20000) is .None
 
     // 2. FirstWords
     let fw = FirstWordsTracker {}
     assert fw.check_and_mark("twitch", "Alice")
     assert !fw.check_and_mark("twitch", "alice")
+    assert fw.count() == 1u64
     fw.reset()
     assert fw.check_and_mark("twitch", "alice")
 
-    // 3. PlatformEvent
+    // 3. PlatformEvent (thresholds + any_paid + item_filter_mode)
     let pe = PlatformEventTrigger { id: "p1", event_kind: "cheer", min_amount: 100.0, action_id: "a2" }
     assert !pe.matches("twitch", "cheer", 50.0, "", "")
     assert pe.matches("twitch", "cheer", 200.0, "", "")
+    let paid = PlatformEventTrigger { id: "p2", event_kind: "any_paid", min_amount: 5.0, action_id: "a_paid" }
+    assert paid.matches("youtube", "super_chat", 10.0, "", "")
+    assert !paid.matches("twitch", "follow", 10.0, "", "")
 
-    // 4. VoiceCommand choice group + wake-word arming
-    let vc = VoiceCommandTrigger { id: "v1", phrase: "(clip|highlight) that", wake_word: "computer", arm_window_ms: 5000, action_id: "a3" }
+    // 4. VoiceCommand choice group (comma & pipe), phonetic STT drift, wake-word arming
+    assert phonetic_key("auto") == phonetic_key("otto")
+    assert tokens_match_phonetic("otto", "octo")
+    assert tokens_match_phonetic("auto", "octo")
+    let choices = expand_phrase_choices("(hey, ok) (clip, highlight) that")
+    assert choices.len() == 4u64
+    let vc = VoiceCommandTrigger { id: "v1", phrase: "(clip, highlight) that", match_mode: "phonetic", wake_word: "octo", arm_window_ms: 5000, action_id: "a3" }
     assert vc.try_match("clip that", 1000) is .None // not armed
-    assert vc.try_match("computer", 2000) is .None  // arms window
+    assert vc.try_match("auto", 2000) is .None       // phonetic wake-word arms window!
     assert vc.try_match("highlight that right now", 3000) == .Some("right now")
 
-    // 5. IntervalTimer
-    let tm = IntervalTimerDef { id: "t1", name: "Promo", action_id: "a4", interval_sec: 60, live_only: true, min_chat_lines: 5 }
-    assert !tm.should_fire(70000, false, 0)
-    tm.chat_lines_since_fire = 5
-    assert tm.should_fire(70000, true, 0)
+    // 5. IntervalTimerManager (live_only, min_chat_lines, initial_delay_sec, global_min_gap_sec)
+    let tmgr = IntervalTimerManager {
+        timers: [
+            IntervalTimerDef { id: "t1", name: "Promo", action_id: "a4", interval_sec: 60, live_only: true, min_chat_lines: 2, initial_delay_sec: 30, global_min_gap_sec: 20 }
+            IntervalTimerDef { id: "t2", name: "Discord", action_id: "a5", interval_sec: 60, live_only: true, min_chat_lines: 1, global_min_gap_sec: 20 }
+        ]
+    }
+    assert tmgr.tick(70000, false).len() == 0u64 // offline
+    tmgr.record_chat_line()
+    tmgr.record_chat_line()
+    let fired = tmgr.tick(70000, true)
+    assert fired == ["a4"] // global_min_gap_sec=20 paces t2 so both don't spam simultaneously!
+    let fired2 = tmgr.tick(95000, true)
+    assert fired2 == ["a5"] // 25s later, gap satisfied!
 }

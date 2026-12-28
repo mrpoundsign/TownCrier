@@ -1,13 +1,33 @@
 namespace tc_compat_streamerbot
 
-// Full Streamer.bot (.sb / SBAE / SBE1 / NS4E / H4sI / zlib / JSON) decoder & mapper:
+// Full Streamer.bot (.sb / SBAE / SBE1 / NS4E / H4sI / zlib / JSON) decoder & mapper
+// matching Go internal/compat/streamerbot/{decode.go, mapper.go}:
 //   - Base64 encode/decode + Gzip (std.compress.gzip) + zlib (std.compress.deflate)
-//   - Parses real camelCase Streamer.bot ExportPackage (meta + data.{actions,commands,timers,queues}
-//     plus flat top-level fallback) with FlexType (int OR string sub-action types)
-//   - Maps sub-actions to tc_bot.RichSubAction and extracts C# Execute Code (99998/99999)
-//   - Keeps legacy SBExport / compress_sb_zlib / decompress_sb_zlib / import_sb_json intact!
+//   - Accurate Streamer.bot 1.0.x numeric AND string sub-action type IDs across 75+ types:
+//       1=PlaySound, 3=FileWrite/Append, 4=RunAction, 5=FileReadRandomLine, 6=RunProgram,
+//       8=SetTimerState, 9=SetCommandState, 10=TwitchSendMessage, 12/13/14/28=ChatModes,
+//       16=SetGame, 17=StreamMarker, 19=Commercial, 20=TimeoutUser, 21=BroadcasterInfo,
+//       22=RandomUsers, 23=Announcement, 24=ViewerCount, 29=Shoutout, 30=ObsSourceVisibility,
+//       33=ObsStreamingState, 34=ObsSetActiveScene, 38=ObsBrowserUrl, 39=ObsGdiText,
+//       43=ObsGetCurrentScene, 46=ObsRaw, 50=TargetInfo, 51=FollowAge, 52=TeamInfo,
+//       120=IfElse (w/ 99901 Then & 99902 Else containers), 121=GlobalGet, 122=GlobalSet,
+//       123=SetArgument, 124=Break, 128=While, 211=RewardGroupSetEnabled, 500=StartRaid,
+//       506=FollowerCount, 550=PresentUser, 553=AddUserToGroup, 558=UserInGroup,
+//       560=ReplyToMessage, 601=SpeakerBotSpeak, 1000=GetQuote, 1002=CoreDelay,
+//       1004=SetActionState, 1006=ReadLines, 1007=FetchURL, 1009=Comment, 1013=GetCommands,
+//       1020=SystemLog, 1021=ReadSpecificLine, 1023=InputDialog, 1024=ToastNotification,
+//       1036=DeleteQuote, 1037=AddQuote, 1039=FileExists, 1040=FolderExists,
+//       7001=DiscordWebhook, 11001/11002/11008=DeckVisual, 99900=Group/RandomGroup,
+//       99998=ExecuteCSharpMethod, 99999=ExecuteCSharpCode (w/ base64 byteCode decode).
+//   - Accurate numeric & string Trigger type IDs (Twitch 101..196, YouTube 4003..4017,
+//     Kick 35009..35025, Donations 201/1201/7001, OBS 14001..14008, Timer 701, Test 702,
+//     Command 401/402, Custom 1/18001/18002) plus exported commands, timers, and queues.
+//   - Template normalization (%userName% -> %user%, %bits% -> %amount%, %input0% -> %arg0%, etc.)
+//     and C# script SHA-256 deduplication fingerprinting.
+//   - Preserves legacy SBExport / compress_sb_zlib / decompress_sb_zlib / import_sb_json!
 
 pub const SB_MAX_DECOMPRESSED: u64 = 16_777_216u64
+pub const SB_NIL_GUID: str = "00000000-0000-0000-0000-000000000000"
 
 @derive(std.Json, Eq, Show)
 pub struct SBSubAction {
@@ -42,6 +62,25 @@ pub struct ImportedCSharpScript {
 }
 
 @derive(Eq, Show)
+pub struct SbObsTrigger {
+    pub id: str = ""
+    pub name: str = ""
+    pub action_id: str = ""
+    pub event_kind: str = ""
+    pub input_filter: str = ""
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SbCustomTrigger {
+    pub id: str = ""
+    pub name: str = ""
+    pub action_id: str = ""
+    pub event_name: str = ""
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show)
 pub struct MappedRichAction {
     pub source_id: str = ""
     pub name: str = ""
@@ -50,6 +89,14 @@ pub struct MappedRichAction {
     pub steps: Vec<tc_bot.RichSubAction> = []
     pub csharp_scripts: Vec<ImportedCSharpScript> = []
     pub skipped_steps: u64 = 0
+    // Extended Go mapper parity fields (defaulted for backwards compatibility)
+    pub queue_id: str = "default"
+    pub triggers: Vec<tc_bot.PlatformEventTrigger> = []
+    pub commands: Vec<tc_bot.ChatCommandTrigger> = []
+    pub timers: Vec<tc_bot.IntervalTimerDef> = []
+    pub obs_triggers: Vec<SbObsTrigger> = []
+    pub custom_triggers: Vec<SbCustomTrigger> = []
+    pub test_args: Map<str, str> = Map.new()
 }
 
 @derive(Eq, Show)
@@ -60,6 +107,14 @@ pub struct ImportReport {
     pub csharp_scripts: u64 = 0
     pub warnings: Vec<str> = []
     pub actions: Vec<MappedRichAction> = []
+    // Extended Go mapper parity fields (defaulted for backwards compatibility)
+    pub mapped_triggers: u64 = 0
+    pub mapped_commands: u64 = 0
+    pub mapped_timers: u64 = 0
+    pub mapped_queues: u64 = 0
+    pub standalone_commands: Vec<tc_bot.ChatCommandTrigger> = []
+    pub standalone_timers: Vec<tc_bot.IntervalTimerDef> = []
+    pub queues: Vec<tc_bot.BotQueueDef> = []
 }
 
 pub fn sb_base64_encode(data: [u8]) -> str {
@@ -102,6 +157,15 @@ pub fn sb_base64_decode(raw: str) -> Result<Vec<u8>, str> {
             pad = 0u64
         }
     }
+    // Handle unpadded RawStd/RawURL tail (2 or 3 trailing base64 chars)
+    if (cnt == 2u64) {
+        let triple = ((buf[0] << 18) | (buf[1] << 12)).to_u32()
+        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+    } else if (cnt == 3u64) {
+        let triple = ((buf[0] << 18) | (buf[1] << 12) | (buf[2] << 6)).to_u32()
+        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+        out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
+    }
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
@@ -132,7 +196,6 @@ pub fn encode_sb_ns4e(json_text: str) -> str {
 }
 
 pub fn decode_sb_payload(raw: [u8]) -> Result<str, str> {
-    // Strip UTF-8 BOM if present
     let start: u64 = 0u64
     if (raw.len() >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8) {
         start = 3u64
@@ -178,11 +241,15 @@ pub fn decode_sb_payload(raw: [u8]) -> Result<str, str> {
     } else {
         decoded.view_of()
     }
-    if (gz_slice.len() >= 2u64 && gz_slice[0] == 0x1Fu8 && gz_slice[1] == 0x8Bu8) {
-        let out = std.compress.gzip.decompress(gz_slice, SB_MAX_DECOMPRESSED) catch {
-            e => return .Err("sb gzip decompress failed: ${e}")
+    // Scan up to 16 bytes after SBAE/SBE1/NS4E for gzip header (0x1F 0x8B)
+    let win = if (gz_slice.len() < 16u64) { gz_slice.len() } else { 16u64 }
+    for idx in 0..win {
+        if (idx + 1u64 < gz_slice.len() && gz_slice[idx] == 0x1Fu8 && gz_slice[idx + 1u64] == 0x8Bu8) {
+            let out = std.compress.gzip.decompress(gz_slice[idx..gz_slice.len()], SB_MAX_DECOMPRESSED) catch {
+                e => return .Err("sb gzip decompress failed: ${e}")
+            }
+            return bytes_to_str_utf8(out)
         }
-        return bytes_to_str_utf8(out)
     }
     if (gz_slice.len() >= 2u64 && gz_slice[0] == 0x78u8) {
         let out = std.compress.deflate.inflate_zlib(gz_slice, std.compress.deflate.Options.default()) catch {
@@ -195,16 +262,203 @@ pub fn decode_sb_payload(raw: [u8]) -> Result<str, str> {
     bytes_to_str_utf8(out_v)
 }
 
+// =========================================================================
+// Template Normalization & C# Script Fingerprinting (Go mapper.go parity)
+// =========================================================================
+
+fn map_sb_token(tok: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(tok.trim())
+    if (low.is_empty()) { return .None }
+    if (low == "username") { return .Some("user") }
+    if (low == "rawinput") { return .Some("rawInput") }
+    if (low == "userid") { return .Some("userId") }
+    if (low == "targetusername" || low == "targetuserdisplayname") { return .Some("targetUser") }
+    if (low == "targetuserid") { return .Some("targetUserId") }
+    if (low == "broadcastuser" || low == "broadcastusername") { return .Some("broadcaster") }
+    if (low == "broadcastuserid") { return .Some("broadcasterId") }
+    if (low == "msgid") { return .Some("messageId") }
+    if (low == "bits" || low == "tipamount") { return .Some("amount") }
+    if (low == "viewers") { return .Some("count") }
+    if (low == "rewardname") { return .Some("reward") }
+    if (low == "rewardprompt" || low == "cheermessage") { return .Some("message") }
+    if (low == "game" || low == "gamename") { return .Some("category") }
+    if (low == "cumulative" || low == "monthssubscribed") { return .Some("months") }
+    if (low == "currentscene") { return .Some("obs.scene") }
+    if (low == "previousscene") { return .Some("obs.previousScene") }
+    if (low.starts_with("input") && low.len() > 5u64) {
+        let num_s = low[5..low.len()].clone()
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch { _ => .None }
+        if (parsed is .Some(n)) { return .Some("arg${n}") }
+    }
+    .None
+}
+
+// Single-pass rewrite of common Streamer.bot %variable% tokens into TownCrier token names.
+pub fn normalize_sb_template(s: str) -> str {
+    if (s.is_empty() || !s.contains("%")) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let n = s.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        if (s.byte(i) == '%') {
+            let end_opt: Option<u64> = try { .Some(s.find_from("%", i + 1u64)?) } catch { _ => .None }
+            if (end_opt is .Some(ei)) {
+                let tok = s[(i + 1u64)..ei].clone()
+                if (map_sb_token(tok) is .Some(mapped)) {
+                    out.push_byte('%')
+                    out.push_str(mapped)
+                    out.push_byte('%')
+                    i = ei + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn csharp_script_fingerprint(code: str, refs: [str]) -> str {
+    let clean_refs: Vec<str> = []
+    for r in refs {
+        let rt = r.trim()
+        if (!rt.is_empty() && !clean_refs.contains(rt)) { clean_refs.push(rt) }
+    }
+    clean_refs.sort()
+    let b = std.bytes.Bytes.with_capacity(code.len() + 64u64)
+    b.push_str("${code.len()}:")
+    b.push_str(code)
+    b.push_str("|${clean_refs.len()}:")
+    for r in clean_refs {
+        b.push_str("${r.len()}:")
+        b.push_str(r)
+    }
+    let h = std.crypto.sha256(b.view_of())
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32u64 {
+        let byte = h[i]
+        out.push_byte(hex.byte(((byte >> 4) & 0x0Fu8).to_u64()))
+        out.push_byte(hex.byte((byte & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+// =========================================================================
+// JSON Cursor Field Helpers (checks top-level AND nested `data` object!)
+// =========================================================================
+
+fn c_field(cur: std.json.Cursor, k: str) -> Option<std.json.Cursor> {
+    let direct: Option<std.json.Cursor> = try { .Some(cur.field(k)?) } catch { _ => .None }
+    if (direct is .Some(v)) { return .Some(v) }
+    try { .Some(cur.field("data")?.field(k)?) } catch { _ => .None }
+}
+
 fn c_str(cur: std.json.Cursor, k: str) -> str {
-    try { cur.field(k)?.as_str()? } catch { _ => "" }
+    let .Some(fc) = c_field(cur, k) else { return "" }
+    try {
+        fc.as_str()?
+    } catch {
+        _ => try {
+            let r = std.text.from_utf8_slice(fc.raw()?)?
+            if (r == "null") { "" } else { r }
+        } catch { _ => "" }
+    }
+}
+
+fn c_str_any(cur: std.json.Cursor, keys: [str]) -> str {
+    for k in keys {
+        let v = c_str(cur, k)
+        if (!v.is_empty()) { return v }
+    }
+    ""
+}
+
+fn c_int_any(cur: std.json.Cursor, keys: [str]) -> Option<i64> {
+    for k in keys {
+        if (c_field(cur, k) is .Some(fc)) {
+            let i_opt: Option<i64> = try { .Some(fc.as_i64()?) } catch { _ => .None }
+            if (i_opt is .Some(n)) { return .Some(n) }
+            let f_opt: Option<f64> = try { .Some(fc.as_f64()?) } catch { _ => .None }
+            if (f_opt is .Some(f)) { return .Some(f.to_i64()) }
+            let s_opt: Option<str> = try { .Some(fc.as_str()?) } catch { _ => .None }
+            if (s_opt is .Some(s)) {
+                let p_opt: Option<i64> = try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None }
+                if (p_opt is .Some(n)) { return .Some(n) }
+            }
+        }
+    }
+    .None
+}
+
+fn c_f64_any(cur: std.json.Cursor, keys: [str]) -> Option<f64> {
+    for k in keys {
+        if (c_field(cur, k) is .Some(fc)) {
+            let f_opt: Option<f64> = try { .Some(fc.as_f64()?) } catch { _ => .None }
+            if (f_opt is .Some(f)) { return .Some(f) }
+            let s_opt: Option<str> = try { .Some(fc.as_str()?) } catch { _ => .None }
+            if (s_opt is .Some(s)) {
+                let p_opt: Option<f64> = try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+                if (p_opt is .Some(f)) { return .Some(f) }
+            }
+        }
+    }
+    .None
+}
+
+fn c_bool_any(cur: std.json.Cursor, keys: [str]) -> Option<bool> {
+    for k in keys {
+        if (c_field(cur, k) is .Some(fc)) {
+            let b_opt: Option<bool> = try { .Some(fc.as_bool()?) } catch { _ => .None }
+            if (b_opt is .Some(b)) { return .Some(b) }
+            let i_opt: Option<i64> = try { .Some(fc.as_i64()?) } catch { _ => .None }
+            if (i_opt is .Some(n)) { return .Some(n != 0) }
+            let s_opt: Option<str> = try { .Some(fc.as_str()?) } catch { _ => .None }
+            if (s_opt is .Some(s)) {
+                let sl = std.text.ascii_lower_str(s.trim())
+                if (sl == "true" || sl == "1") { return .Some(true) }
+                if (sl == "false" || sl == "0") { return .Some(false) }
+            }
+        }
+    }
+    .None
+}
+
+fn c_str_list(cur: std.json.Cursor, keys: [str]) -> Vec<str> {
+    for k in keys {
+        if (c_field(cur, k) is .Some(fc_v)) {
+            let fc = fc_v
+            let is_arr = try { fc.kind()? is .Array } catch { _ => false }
+            if (is_arr) {
+                let out: Vec<str> = []
+                loop {
+                    let eo = fc.next_elem() catch { _ => .None }
+                    let .Some(el) = eo else { break }
+                    let sv = try { el.as_str()? } catch { _ => "" }
+                    if (!sv.trim().is_empty()) { out.push(sv.trim()) }
+                }
+                return out
+            }
+            let sv = try { fc.as_str()? } catch { _ => "" }
+            if (!sv.trim().is_empty()) {
+                let out: Vec<str> = []
+                for p in sv.split(",") {
+                    if (!p.trim().is_empty()) { out.push(p.trim()) }
+                }
+                return out
+            }
+        }
+    }
+    []
 }
 
 fn c_type_id(cur: std.json.Cursor) -> (i64, str) {
     let n_opt: Option<u64> = try { .Some(cur.field("type")?.as_u64()?) } catch { _ => .None }
     if (n_opt is .Some(n)) { return (n.to_i64(), "${n}") }
-    let s = c_str(cur, "type")
+    let s = c_str_any(cur, ["type", "actionType", "subActionType", "eventName", "triggerType", "typeName", "kind"])
     if (!s.is_empty()) {
-        let parsed_opt: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+        let parsed_opt: Option<i64> = try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None }
         if (parsed_opt is .Some(parsed)) {
             return (parsed, s)
         }
@@ -214,103 +468,1091 @@ fn c_type_id(cur: std.json.Cursor) -> (i64, str) {
     if (t2 is .Some(n)) { (n.to_i64(), "${n}") } else { (-1, "") }
 }
 
-// Decodes real camelCase Streamer.bot JSON (data.actions or top-level actions) with C# 99998/99999 extraction.
+fn norm_sb_ident(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    s = s.replace(" ", "")
+    s = s.replace("_", "")
+    s = s.replace("-", "")
+    s
+}
+
+fn detect_platform(norm_type: str, cur: std.json.Cursor) -> str {
+    let p = std.text.ascii_lower_str(c_str(cur, "platform").trim())
+    if (!p.is_empty()) { return p }
+    if (norm_type.contains("youtube")) { return "youtube" }
+    if (norm_type.contains("kick")) { return "kick" }
+    if (norm_type.contains("tiktok")) { return "tiktok" }
+    "twitch"
+}
+
+fn map_sb_op(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if (s == "1" || s == "neq" || s == "notequals" || s == "not_equals" || s == "!=") { return "neq" }
+    if (s == "2" || s == "contains") { return "contains" }
+    if (s == "3" || s == "regex" || s == "regexmatch" || s == "matches_regex") { return "regex" }
+    if (s == "notregex" || s == "not_regex" || s == "does_not_match_regex") { return "not_regex" }
+    if (s == "5" || s == "gt" || s == "greaterthan" || s == ">") { return "gt" }
+    if (s == "gte" || s == "greaterthanorequal" || s == ">=") { return "gte" }
+    if (s == "4" || s == "lt" || s == "lessthan" || s == "<") { return "lt" }
+    if (s == "lte" || s == "lessthanorequal" || s == "<=") { return "lte" }
+    if (s == "6" || s == "9" || s == "empty" || s == "isempty") { return "empty" }
+    if (s == "7") { return "eq" }
+    if (s == "8") { return "neq" }
+    if (s == "notempty" || s == "not_empty" || s == "isnotempty") { return "not_empty" }
+    "eq"
+}
+
+fn map_sb_while_op(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if (s == "4") { return "gt" }
+    if (s == "5") { return "lt" }
+    map_sb_op(raw)
+}
+
+fn resolve_sb_enable_state(cur: std.json.Cursor) -> str {
+    if (c_int_any(cur, ["state"]) is .Some(n)) {
+        if (n == 0) { return "enable" }
+        if (n == 1) { return "disable" }
+        return "toggle"
+    }
+    if (c_bool_any(cur, ["enabled"]) is .Some(b)) {
+        return if (b) { "enable" } else { "disable" }
+    }
+    "toggle"
+}
+
+fn resolve_sb_chat_mode_on(cur: std.json.Cursor) -> bool {
+    if (c_int_any(cur, ["status"]) is .Some(n)) { return n == 0 }
+    if (c_bool_any(cur, ["enabled"]) is .Some(b)) { return b }
+    true
+}
+
+fn is_valid_action_ref(id: str) -> bool {
+    let t = id.trim()
+    !t.is_empty() && t != SB_NIL_GUID
+}
+
+fn get_child_subactions_cursor(cur: std.json.Cursor) -> Option<std.json.Cursor> {
+    let s1: Option<std.json.Cursor> = try { .Some(cur.field("subActions")?) } catch { _ => .None }
+    if (s1 is .Some(v)) { return .Some(v) }
+    let s2: Option<std.json.Cursor> = try { .Some(cur.field("sub_actions")?) } catch { _ => .None }
+    if (s2 is .Some(v)) { return .Some(v) }
+    try { .Some(cur.field("actions")?) } catch { _ => .None }
+}
+
+// Recursively maps a Streamer.bot subActions array into tc_bot.RichSubAction steps.
+fn map_sb_subactions_array(
+    arr_in: std.json.Cursor,
+    act_id: str,
+    act_name: str,
+    ancestor_enabled: bool,
+    mut mapped: MappedRichAction,
+    mut report: ImportReport,
+    depth: u64,
+) -> Vec<tc_bot.RichSubAction> {
+    let out: Vec<tc_bot.RichSubAction> = []
+    if (depth >= 8u64) { return out }
+    let arr = arr_in
+    let si: u64 = 0u64
+    loop {
+        let s_opt = arr.next_elem() catch { _ => .None }
+        let .Some(sc) = s_opt else { break }
+        si += 1u64
+        let (tid, tstr) = c_type_id(sc)
+        let nt = norm_sb_ident(tstr)
+        let nm = c_str_any(sc, ["name"])
+        let sa_enabled = ancestor_enabled && (c_bool_any(sc, ["enabled"]) ?? true)
+        let weight = c_f64_any(sc, ["weight"]) ?? 1.0
+
+        // 0. Group container (99900 or Core.Group)
+        if (tid == 99900 || nt == "core.group" || nt == "subactiongroup" || nt == "group") {
+            let is_rand = c_bool_any(sc, ["random"]) ?? false
+            if (get_child_subactions_cursor(sc) is .Some(ch_arr)) {
+                let kids = map_sb_subactions_array(ch_arr, act_id, act_name, sa_enabled, mut mapped, mut report, depth + 1u64)
+                if (is_rand && kids.len() > 0u64) {
+                    out.push(tc_bot.RichSubAction { kind: "random_group", enabled: sa_enabled, weight: weight, then_steps: kids })
+                    report.mapped_sub_actions += 1u64
+                } else {
+                    for kid in kids { out.push(kid.clone()) }
+                }
+            }
+            continue
+        }
+
+        // 1. Execute C# Method (99998)
+        if (tid == 99998 || nt == "core.csharp.executemethod" || nt == "executemethod" || nt == "executecsharpmethod") {
+            let method = c_str_any(sc, ["method", "methodName"]).trim()
+            let code_id = c_str_any(sc, ["executeCodeId", "codeId"]).trim()
+            let p: Map<str, str> = Map.new()
+            p.insert("script_id", code_id.clone())
+            p.insert("method", method.clone())
+            if (c_bool_any(sc, ["saveResultToVariable"]) ?? false) {
+                let sv = c_str_any(sc, ["saveToVariable", "variableName"]).trim()
+                if (!sv.is_empty()) { p.insert("save_result_var", sv) }
+            }
+            mapped.csharp_scripts.push(ImportedCSharpScript {
+                id: code_id, action_id: act_id.clone(), action_name: act_name.clone()
+                sub_action_name: if (method.is_empty()) { "Execute C# Method" } else { "Execute C# Method: ${method}" }
+            })
+            out.push(tc_bot.RichSubAction { kind: "plugin_action", target: "run_csharp_method", enabled: sa_enabled && !p.lookup("script_id").unwrap_or("").is_empty(), params: p, weight: weight })
+            report.csharp_scripts += 1u64
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 2. Execute C# Code (99999)
+        if (tid == 99999 || nt == "core.csharp.executecode" || nt == "executecode" || nt == "executecsharp" || nt == "csharp" || nt == "csharpcode") {
+            let code = c_str_any(sc, ["code", "source", "script"])
+            if (code.trim().is_empty()) {
+                let b64 = c_str_any(sc, ["byteCode", "bytecode"]).trim()
+                if (!b64.is_empty()) {
+                    if (sb_base64_decode(b64) is .Ok(raw_bytes)) {
+                        if (bytes_to_str_utf8(raw_bytes) is .Ok(decoded_code)) {
+                            code = decoded_code
+                        }
+                    }
+                }
+            }
+            let refs = c_str_list(sc, ["references", "assemblies"])
+            let raw_id = c_str_any(sc, ["id"]).trim()
+            let sid = if (!raw_id.is_empty()) { raw_id } else { "${act_id}-cs-${si}" }
+            mapped.csharp_scripts.push(ImportedCSharpScript {
+                id: sid.clone(), action_id: act_id.clone(), action_name: act_name.clone()
+                sub_action_name: if (nm.is_empty()) { "Execute C# Code" } else { nm.clone() }
+                code: code.clone(), references: refs
+            })
+            let p: Map<str, str> = Map.new()
+            p.insert("script_id", sid)
+            p.insert("script_name", if (nm.is_empty()) { "Execute C# Code" } else { nm.clone() })
+            p.insert("code", code)
+            if (c_bool_any(sc, ["saveResultToVariable"]) ?? false) {
+                let sv = c_str_any(sc, ["saveToVariable", "variableName"]).trim()
+                if (!sv.is_empty()) { p.insert("save_result_var", sv) }
+            }
+            out.push(tc_bot.RichSubAction { kind: "plugin_action", target: "run_csharp_script", enabled: sa_enabled, params: p, weight: weight })
+            report.csharp_scripts += 1u64
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 3. Play Sound (1)
+        if (tid == 1 || nt == "core.sounds.playsound" || nt == "playsound" || nt == "sound.play" || nt == "core.sounds.playsoundfromfolder") {
+            let path = c_str_any(sc, ["soundFile", "fileName", "path", "file", "folder"])
+            let p: Map<str, str> = Map.new()
+            if (c_f64_any(sc, ["volume"]) is .Some(vol)) {
+                let v = if (vol > 2.0) { vol / 100.0 } else { vol }
+                p.insert("volume", "${v}")
+            }
+            out.push(tc_bot.RichSubAction { kind: "play_sound", target: path, enabled: sa_enabled, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 4. Send Chat / Reply (10, 560)
+        if (tid == 10 || tid == 560
+            || nt == "twitch.chat.sendmessage" || nt == "twitch.chat.sendannouncement"
+            || nt == "twitch.chat.replytomessage" || nt == "replytomessage"
+            || nt == "youtube.chat.sendmessage" || nt == "kick.chat.sendmessage"
+            || nt == "core.chat.sendmessage" || nt == "sendmessage" || nt == "sendchat") {
+            let plat = detect_platform(nt, sc)
+            let msg = normalize_sb_template(c_str_any(sc, ["message", "text"]))
+            let p: Map<str, str> = Map.new()
+            if (nt.contains("announcement") || (c_bool_any(sc, ["asAnnouncement", "announcement"]) ?? false)) {
+                p.insert("as_announcement", "true")
+            }
+            if (c_bool_any(sc, ["useBot", "bot"]) is .Some(ub)) {
+                p.insert("send_as", if (ub) { "bot" } else { "broadcaster" })
+            }
+            let reply_id = normalize_sb_template(c_str_any(sc, ["replyId", "replyToMessageId"]))
+            if (!reply_id.is_empty()) { p.insert("reply_to", reply_id) }
+            out.push(tc_bot.RichSubAction { kind: "send_chat", target: plat, text: msg, enabled: sa_enabled, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 5. Speaker.bot / TTS Speak (601)
+        if (tid == 601 || nt == "speakerbot.speak" || nt == "core.tts" || nt == "core.tts.speak" || nt == "tts.speak" || nt == "speak" || nt == "texttospeech") {
+            let msg = normalize_sb_template(c_str_any(sc, ["message", "text", "speak", "tts"]))
+            let voice = c_str_any(sc, ["alias", "voiceId", "voiceAlias", "voice"])
+            let p: Map<str, str> = Map.new()
+            if (c_f64_any(sc, ["speed", "rate"]) is .Some(sp)) { p.insert("speed", "${sp}") }
+            out.push(tc_bot.RichSubAction { kind: "speak_tts", target: voice, text: msg, enabled: sa_enabled, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 6. Core.Delay (1002!)
+        if (tid == 1002 || nt == "core.delay" || nt == "delay" || nt == "wait") {
+            let raw_v = c_str_any(sc, ["delayMs", "ms", "value", "delay"]).trim()
+            let p: Map<str, str> = Map.new()
+            let val_s = if (!raw_v.is_empty() && (raw_v.contains("%") || std.text.ascii_lower_str(raw_v).contains("$$math("))) {
+                let norm_e = normalize_sb_template(raw_v)
+                p.insert("delay_expr", norm_e.clone())
+                norm_e
+            } else if (c_int_any(sc, ["minValue", "minDelay", "min"]) is .Some(mn)) {
+                "${if (mn > 0) { mn } else { 0 }}"
+            } else if (c_int_any(sc, ["delayMs", "ms", "value", "delay"]) is .Some(ms)) {
+                "${if (ms > 0) { ms } else { 0 }}"
+            } else if (c_f64_any(sc, ["seconds", "delaySeconds"]) is .Some(sec)) {
+                "${(sec * 1000.0).to_i64()}"
+            } else {
+                "1000"
+            }
+            out.push(tc_bot.RichSubAction { kind: "delay", value: val_s, enabled: sa_enabled, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 7. Run Action (4!)
+        if (tid == 4 || nt == "core.actions.runaction" || nt == "runaction") {
+            let target = c_str_any(sc, ["actionId", "targetActionId", "actionName"])
+            out.push(tc_bot.RichSubAction { kind: "run_action", target: target, enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 8. GlobalGet (121!)
+        if (tid == 121 || nt == "core.globals.globalget" || nt == "globalget" || nt == "getglobal"
+            || nt == "core.globals.userglobalget" || nt == "userglobalget" || nt == "getuserglobal") {
+            let src_raw = normalize_sb_template(c_str_any(sc, ["variableName", "globalName", "sourceVariable", "name", "key"])).trim()
+            let src_var = src_raw.replace("%", "")
+            let dst_var = normalize_sb_template(c_str_any(sc, ["destinationVariable", "outputVariable", "argumentName", "targetVariable"])).trim()
+            let is_user = nt.contains("user")
+            if (dst_var.is_empty() && !src_var.is_empty()) {
+                dst_var = if (is_user) { "user_${src_var}" } else { "global_${src_var}" }
+            }
+            let prefix = if (is_user) { "user" } else if (!(c_bool_any(sc, ["persisted", "persistent"]) ?? true)) { "session" } else { "global" }
+            let p: Map<str, str> = Map.new()
+            let def_v = normalize_sb_template(c_str_any(sc, ["defaultValue"]))
+            if (!def_v.is_empty()) { p.insert("default_value", def_v) }
+            out.push(tc_bot.RichSubAction {
+                kind: "set_var", scope: "arg", target: dst_var
+                value: if (src_var.is_empty()) { "" } else { "%${prefix}.${src_var}%" }
+                enabled: sa_enabled, params: p, weight: weight
+            })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 9. GlobalSet (122) & SetArgument (123)
+        if (tid == 122 || tid == 123
+            || nt == "core.arguments.setargument" || nt == "setargument"
+            || nt == "core.globals.globalset" || nt == "globalset" || nt == "setglobal"
+            || nt == "core.globals.userglobalset" || nt == "userglobalset" || nt == "setuserglobal") {
+            let dest = c_int_any(sc, ["destination"]) ?? 0
+            let scope = if (nt.contains("user") || (tid == 122 && dest == 1)) {
+                "user"
+            } else if (tid == 122 || nt.contains("global")) {
+                if (c_bool_any(sc, ["persisted", "persistent"]) ?? true) { "global" } else { "session" }
+            } else {
+                "arg"
+            }
+            let key = normalize_sb_template(c_str_any(sc, ["variableName", "name", "key", "varName"]))
+            let val = normalize_sb_template(c_str_any(sc, ["value", "val"]))
+            let is_del = c_bool_any(sc, ["delete", "unset"]) ?? false
+            out.push(tc_bot.RichSubAction {
+                kind: "set_var", scope: scope, target: key, value: val
+                op: if (is_del) { "delete" } else { "" }, enabled: sa_enabled, weight: weight
+            })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 10. GlobalIncrement / Arguments Math / RandomNumber / Remove
+        if (nt == "core.globals.globalincrement" || nt == "globalincrement"
+            || nt == "core.globals.userglobalincrement" || nt == "userglobalincrement") {
+            let scope = if (nt.contains("user")) { "user" } else if (c_bool_any(sc, ["persisted", "persistent"]) ?? true) { "global" } else { "session" }
+            let delta = c_f64_any(sc, ["value", "delta", "increment", "amount"]) ?? 1.0
+            let key = normalize_sb_template(c_str_any(sc, ["variableName", "name", "key", "varName"]))
+            out.push(tc_bot.RichSubAction { kind: "inc_var", scope: scope, target: key, value: "${delta}", enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (nt == "core.arguments.math" || nt == "math") {
+            let dst = normalize_sb_template(c_str_any(sc, ["destinationVariable", "outputVariable", "variableName", "key"]))
+            let expr = normalize_sb_template(c_str_any(sc, ["expression", "equation", "formula", "value", "input"]))
+            let wrapped = if (!expr.is_empty() && !std.text.ascii_lower_str(expr).contains("$$math(")) { "$$math(${expr})$$" } else { expr }
+            out.push(tc_bot.RichSubAction { kind: "set_var", scope: "arg", target: dst, value: wrapped, enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (nt == "core.arguments.randomnumber" || nt == "randomnumber" || nt == "core.randomnumber") {
+            let dst = normalize_sb_template(c_str_any(sc, ["destinationVariable", "outputVariable", "variableName", "key"]))
+            let eff_dst = if (dst.is_empty()) { "randomNumber" } else { dst }
+            let mn = c_int_any(sc, ["min", "minValue"]) ?? 1
+            let mx = c_int_any(sc, ["max", "maxValue"]) ?? 100
+            out.push(tc_bot.RichSubAction { kind: "set_var", scope: "arg", target: eff_dst, value: "%random(${mn},${mx})%", enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (nt == "core.arguments.remove" || nt == "core.arguments.unset" || nt == "removeargument" || nt == "unsetargument") {
+            let key = normalize_sb_template(c_str_any(sc, ["variableName", "name", "key"]))
+            out.push(tc_bot.RichSubAction { kind: "set_var", scope: "arg", target: key, op: "delete", enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 11. Comment (1009!) & System Log (1020)
+        if (tid == 1009 || nt == "core.logic.comment" || nt == "comment") {
+            let txt = c_str_any(sc, ["comment", "text", "value", "message"])
+            out.push(tc_bot.RichSubAction { kind: "comment", text: txt, enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (tid == 1020 || nt == "core.system.log" || nt == "core.log" || nt == "log") {
+            let txt = normalize_sb_template(c_str_any(sc, ["message", "text", "log", "value"]))
+            out.push(tc_bot.RichSubAction { kind: "comment", op: "log", text: txt, enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 12. Toast Notification (1024)
+        if (tid == 1024 || nt == "core.system.toastnotification" || nt == "toastnotification" || nt == "toast") {
+            let title = normalize_sb_template(c_str_any(sc, ["title", "heading"]))
+            let body = normalize_sb_template(c_str_any(sc, ["text", "message", "body"]))
+            out.push(tc_bot.RichSubAction { kind: "notification", target: title, text: body, enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 13. Logic If/Else (120) with nested 99901/99902 containers & true/falseActionId
+        if (tid == 120 || nt == "core.logic.ifelse" || nt == "ifelse" || nt == "logic.ifelse" || nt == "logicifelse") {
+            let lhs = normalize_sb_template(c_str_any(sc, ["input", "lhs", "variableName", "variable", "left"]))
+            if (!lhs.is_empty() && !lhs.contains("%")) { lhs = "%${lhs}%" }
+            let rhs = normalize_sb_template(c_str_any(sc, ["value", "rhs", "compareValue", "right"]))
+            let op = map_sb_op(c_str_any(sc, ["operation", "operator", "condition"]))
+            let ci = !(c_bool_any(sc, ["caseSensitive"]) ?? false)
+            let then_v: Vec<tc_bot.RichSubAction> = []
+            let else_v: Vec<tc_bot.RichSubAction> = []
+            if (get_child_subactions_cursor(sc) is .Some(ch_arr)) {
+                let ccur = ch_arr
+                loop {
+                    let eo = ccur.next_elem() catch { _ => .None }
+                    let .Some(ch) = eo else { break }
+                    let (ctid, _) = c_type_id(ch)
+                    if (ctid == 99901) {
+                        if (get_child_subactions_cursor(ch) is .Some(tarr)) {
+                            for st in map_sb_subactions_array(tarr, act_id, act_name, sa_enabled, mut mapped, mut report, depth + 1u64) {
+                                then_v.push(st.clone())
+                            }
+                        }
+                    } else if (ctid == 99902) {
+                        if (get_child_subactions_cursor(ch) is .Some(earr)) {
+                            for st in map_sb_subactions_array(earr, act_id, act_name, sa_enabled, mut mapped, mut report, depth + 1u64) {
+                                else_v.push(st.clone())
+                            }
+                        }
+                    } else {
+                        // Direct child (no 99901/99902 wrapper)
+                        let single_json = try { std.text.from_utf8_slice(ch.raw()?)? } catch { _ => "" }
+                        if (!single_json.is_empty()) {
+                            let wrap_arr = std.json.Cursor.new(std.bytes.of_str("[${single_json}]").view_of())
+                            for st in map_sb_subactions_array(wrap_arr, act_id, act_name, sa_enabled, mut mapped, mut report, depth + 1u64) {
+                                then_v.push(st.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            let true_act = c_str_any(sc, ["trueActionId", "doActionId", "actionId"])
+            if (is_valid_action_ref(true_act)) {
+                then_v.push(tc_bot.RichSubAction { kind: "run_action", target: true_act.trim() })
+            }
+            if (c_int_any(sc, ["afterAction"]) == .Some(0)) {
+                then_v.push(tc_bot.RichSubAction { kind: "break" })
+            }
+            let false_act = c_str_any(sc, ["falseActionId", "elseActionId"])
+            if (is_valid_action_ref(false_act)) {
+                else_v.push(tc_bot.RichSubAction { kind: "run_action", target: false_act.trim() })
+            }
+            if (c_int_any(sc, ["falseAfterAction"]) == .Some(0)) {
+                else_v.push(tc_bot.RichSubAction { kind: "break" })
+            }
+            out.push(tc_bot.RichSubAction {
+                kind: "if_else", target: lhs, op: op, value: rhs
+                case_insensitive: ci, enabled: sa_enabled, weight: weight
+                then_steps: then_v, else_steps: else_v
+            })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 14. Logic While (128) & Break (124)
+        if (tid == 128 || nt == "core.logic.while" || nt == "while" || nt == "logic.while") {
+            let lhs = normalize_sb_template(c_str_any(sc, ["input", "lhs", "variableName", "variable", "left"]))
+            if (!lhs.is_empty() && !lhs.contains("%")) { lhs = "%${lhs}%" }
+            let rhs = normalize_sb_template(c_str_any(sc, ["value", "rhs", "compareValue", "right"]))
+            let op = map_sb_while_op(c_str_any(sc, ["operation", "operator", "condition"]))
+            let body: Vec<tc_bot.RichSubAction> = if (get_child_subactions_cursor(sc) is .Some(ch_arr)) {
+                map_sb_subactions_array(ch_arr, act_id, act_name, sa_enabled, mut mapped, mut report, depth + 1u64)
+            } else { [] }
+            out.push(tc_bot.RichSubAction { kind: "while", target: lhs, op: op, value: rhs, enabled: sa_enabled, weight: weight, then_steps: body })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (tid == 124 || nt == "core.logic.break" || nt == "break" || nt == "logic.break") {
+            out.push(tc_bot.RichSubAction { kind: "break", enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 15. OBS Sub-Actions (30=Visibility, 33=Stream, 34=SetActiveScene, 38=BrowserURL, 39=GDIText, 43=GetCurrentScene, 46=Raw, plus obs.*)
+        if (tid == 30 || tid == 33 || tid == 34 || tid == 38 || tid == 39 || tid == 43 || tid == 46
+            || nt.starts_with("obs.") || nt.contains(".obs.")) {
+            let scene = normalize_sb_template(c_str_any(sc, ["sceneName", "scene"]))
+            let source = normalize_sb_template(c_str_any(sc, ["sourceName", "source"]))
+            let filter = normalize_sb_template(c_str_any(sc, ["filterName", "filter"]))
+            let input = normalize_sb_template(c_str_any(sc, ["inputName", "input", "sourceName", "source"]))
+            let p: Map<str, str> = Map.new()
+            if (!scene.is_empty()) { p.insert("scene", scene.clone()) }
+            if (!source.is_empty()) { p.insert("source", source.clone()) }
+            if (!input.is_empty()) { p.insert("input", input.clone()) }
+            if (!filter.is_empty()) { p.insert("filter", filter.clone()) }
+
+            if (tid == 30 || nt.contains("sourcevisibility") || nt.contains("sceneitemenabled")) {
+                let vis_mode = if (tid == 30) {
+                    let stv = c_int_any(sc, ["state"]) ?? 2
+                    if (stv == 0) { "show" } else if (stv == 1) { "hide" } else { "toggle" }
+                } else if (c_bool_any(sc, ["visible"]) is .Some(v)) {
+                    if (v) { "show" } else { "hide" }
+                } else { "toggle" }
+                p.insert("mode", vis_mode.clone())
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "set_source_visibility", target: source, value: vis_mode, enabled: sa_enabled, params: p, weight: weight })
+            } else if (tid == 33 || nt.contains("togglestream") || nt.contains("stream")) {
+                let smode = if (c_int_any(sc, ["state"]) is .Some(stv)) {
+                    if (stv == 0) { "stop" } else if (stv == 1) { "start" } else { "toggle" }
+                } else { "toggle" }
+                p.insert("mode", smode.clone())
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "toggle_stream", value: smode, enabled: sa_enabled, params: p, weight: weight })
+            } else if (tid == 34 || nt.contains("setactivescene") || nt.contains("setscene")) {
+                let op_nm = if (nt.contains("preview")) { "set_preview_scene" } else { "set_scene" }
+                out.push(tc_bot.RichSubAction { kind: "obs", op: op_nm, target: scene, enabled: sa_enabled, params: p, weight: weight })
+            } else if (tid == 38 || nt.contains("browserurl") || nt.contains("setbrowsersourceurl")) {
+                let url = normalize_sb_template(c_str_any(sc, ["url", "browserUrl", "text", "value"]))
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "set_browser_url", target: input, text: url, enabled: sa_enabled, params: p, weight: weight })
+            } else if (tid == 39 || nt.contains("gditext") || nt.contains("freetypetext") || nt.contains("settext")) {
+                let txt = normalize_sb_template(c_str_any(sc, ["text", "message"]))
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "set_text", target: input, text: txt, enabled: sa_enabled, params: p, weight: weight })
+            } else if (tid == 43) {
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "get_current_scene", enabled: sa_enabled, params: p, weight: weight })
+            } else if (tid == 46 || nt.contains("raw") || nt.contains("custom")) {
+                let rtype = c_str_any(sc, ["requestType", "request"])
+                let rdata = normalize_sb_template(c_str_any(sc, ["requestData", "raw", "data", "payload"]))
+                p.insert("request_type", rtype.clone())
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "custom_request", target: rtype, text: rdata, enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("filter")) {
+                let fm = resolve_sb_enable_state(sc)
+                p.insert("mode", fm.clone())
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "set_filter_enabled", target: source, value: filter, enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("mute")) {
+                let mm = if (c_bool_any(sc, ["muted"]) is .Some(m)) { if (m) { "mute" } else { "unmute" } } else { "toggle" }
+                p.insert("mode", mm.clone())
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "set_input_mute", target: input, value: mm, enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("volume")) {
+                let pct = c_f64_any(sc, ["volume", "volumePct", "percent"]) ?? 100.0
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "set_input_volume", target: input, value: "${pct}", enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("refreshbrowser")) {
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "refresh_browser", target: input, enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("mediacontrol")) {
+                let ma = c_str_any(sc, ["action", "mediaAction", "state"])
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "set_media_state", target: input, value: ma, enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("record")) {
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "toggle_record", enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("replay")) {
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "save_replay", enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("studiomode")) {
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "studio_mode", value: "transition", enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("transition")) {
+                let tr_nm = normalize_sb_template(c_str_any(sc, ["transitionName", "transition", "name"]))
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "transition", target: tr_nm, enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("resettransform")) {
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "reset_transform", target: source, enabled: sa_enabled, params: p, weight: weight })
+            } else if (nt.contains("transform") || nt.contains("position") || nt.contains("scale") || nt.contains("rotation")) {
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "set_transform", target: source, enabled: sa_enabled, params: p, weight: weight })
+            } else {
+                out.push(tc_bot.RichSubAction { kind: "obs", op: "custom_request", target: tstr, enabled: sa_enabled, params: p, weight: weight })
+            }
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 16. Moderate (20 = Twitch.Moderation.TimeoutUser!)
+        if (tid == 20 || nt.contains("moderation.timeout") || nt.contains("moderation.ban")
+            || nt.contains("moderation.unban") || nt.contains("moderation.delete")) {
+            let plat = detect_platform(nt, sc)
+            let mop = if (tid == 20 || nt.contains("timeout")) { "timeout" }
+                else if (nt.contains("unban")) { "unban" }
+                else if (nt.contains("ban")) { "ban" }
+                else { "delete" }
+            let target = normalize_sb_template(c_str_any(sc, ["displayName", "userName", "specificId", "user", "target", "messageId"]))
+            let reason = normalize_sb_template(c_str_any(sc, ["reason"]))
+            let dur = c_int_any(sc, ["duration", "durationSeconds"]) ?? 600
+            let p: Map<str, str> = Map.new()
+            p.insert("platform", plat)
+            p.insert("duration", "${dur}")
+            out.push(tc_bot.RichSubAction { kind: "moderate", op: mop, target: target, text: reason, value: "${dur}", enabled: sa_enabled, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 17. Platform Actions (21=BroadcasterInfo, 23=Announcement, 50=TargetInfo, 51=FollowAge, 12/13/14/16/17/19/22/24/28/29/52/211/500/506/550)
+        if (tid == 21 || tid == 23 || tid == 50 || tid == 51 || tid == 12 || tid == 13 || tid == 14
+            || tid == 16 || tid == 17 || tid == 19 || tid == 22 || tid == 24 || tid == 28 || tid == 29
+            || tid == 52 || tid == 211 || tid == 500 || tid == 506 || tid == 550
+            || nt.starts_with("twitch.user.") || nt.starts_with("twitch.channel.")
+            || nt.starts_with("twitch.polls.") || nt.starts_with("twitch.predictions.")
+            || nt.starts_with("twitch.rewards.") || nt.contains("shieldmode") || nt.contains("clearchat")
+            || nt.contains("slowmode") || nt.contains("emoteonly") || nt.contains("followeronly") || nt.contains("subonly")) {
+            let plat = detect_platform(nt, sc)
+            let p: Map<str, str> = Map.new()
+            p.insert("platform", plat)
+            let pop = if (tid == 21 || nt.contains("broadcasterinfo")) { "broadcaster_info" }
+                else if (tid == 23) { "announcement" }
+                else if (tid == 50 || nt.contains("addtargetinfo") || nt.contains("getuserinfo")) { "lookup_user" }
+                else if (tid == 51 || nt.contains("followage")) { "follow_age" }
+                else if (tid == 52 || nt.contains("teaminfo")) { "team_info" }
+                else if (tid == 12 || tid == 13 || tid == 14 || tid == 28 || nt.contains("mode") || nt.contains("emoteonly") || nt.contains("subonly") || nt.contains("followeronly")) { "chat_mode" }
+                else if (tid == 16 || nt.contains("settitle") || nt.contains("setgame") || nt.contains("setcategory")) { "update_channel_info" }
+                else if (tid == 17 || nt.contains("marker")) { "stream_marker" }
+                else if (tid == 19 || nt.contains("commercial")) { "commercial" }
+                else if (tid == 22 || nt.contains("randomusers")) { "random_users" }
+                else if (tid == 24 || nt.contains("viewercount")) { "viewer_count" }
+                else if (tid == 29 || nt.contains("shoutout")) { "shoutout" }
+                else if (tid == 211 || nt.contains("groupsetenabled")) { "toggle_reward_group" }
+                else if (tid == 500 || nt.contains("raid")) { "raid" }
+                else if (tid == 506 || nt.contains("followercount")) { "follower_count" }
+                else if (tid == 550 || nt.contains("presentuser")) { "present_user" }
+                else if (nt.contains("clip")) { "create_clip" }
+                else if (nt.contains("clearchat")) { "clear_chat" }
+                else if (nt.contains("shieldmode")) { "shield_mode" }
+                else if (nt.contains("reward")) { "toggle_reward" }
+                else { "update_channel_info" }
+            if (tid == 12) { p.insert("mode", if (resolve_sb_chat_mode_on(sc)) { "sub_on" } else { "sub_off" }) }
+            else if (tid == 13) { p.insert("mode", if (resolve_sb_chat_mode_on(sc)) { "emote_on" } else { "emote_off" }) }
+            else if (tid == 14) { p.insert("mode", if (resolve_sb_chat_mode_on(sc)) { "slow_on" } else { "slow_off" }) }
+            else if (tid == 28) { p.insert("mode", if (resolve_sb_chat_mode_on(sc)) { "follower_on" } else { "follower_off" }) }
+            let target = normalize_sb_template(c_str_any(sc, ["userLogin", "userName", "targetUser", "groupName", "rewardId", "user", "target"]))
+            let txt = normalize_sb_template(c_str_any(sc, ["text", "message", "description", "title", "game", "category"]))
+            out.push(tc_bot.RichSubAction { kind: "platform_action", op: pop, target: target, text: txt, enabled: sa_enabled, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 18. HTTP Request (1007 FetchURL, 7001 Discord Webhook) — quarantined (disabled) for review!
+        if (tid == 1007 || nt == "core.network.fetchurl" || nt == "fetchurl" || nt == "httprequest" || nt == "core.network.httprequest") {
+            let method = c_str_any(sc, ["method"]).trim()
+            let eff_m = if (method.is_empty()) { "GET" } else { std.text.ascii_upper_str(method) }
+            let url = normalize_sb_template(c_str_any(sc, ["url", "uri"]))
+            let body = normalize_sb_template(c_str_any(sc, ["body", "content", "payload"]))
+            let p: Map<str, str> = Map.new()
+            let sv = c_str_any(sc, ["variableName", "parseVar", "saveVar"])
+            if (!sv.is_empty()) { p.insert("save_var", sv) }
+            p.insert("quarantined", "true")
+            out.push(tc_bot.RichSubAction { kind: "http_request", op: eff_m, target: url, text: body, enabled: false, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (tid == 7001 || nt == "discord.sendwebhook" || nt == "discord.basicwebhook" || nt == "senddiscordwebhook" || nt == "discordwebhook") {
+            let url = normalize_sb_template(c_str_any(sc, ["webhookUrl", "url", "webhook"]))
+            let content = normalize_sb_template(c_str_any(sc, ["content", "message", "text"]))
+            let p: Map<str, str> = Map.new()
+            p.insert("header:Content-Type", "application/json")
+            p.insert("quarantined", "true")
+            out.push(tc_bot.RichSubAction { kind: "http_request", op: "POST", target: url, text: "{\"content\":${jquote(content)}}", enabled: false, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 19. File I/O (3, 5, 1006, 1021, 1039, 1040) — quarantined (disabled) for review!
+        if (tid == 3 || tid == 5 || tid == 1006 || tid == 1021 || tid == 1039 || tid == 1040 || nt.contains("fileio") || nt.contains("fileexists") || nt.contains("folderexists")) {
+            let fpath = normalize_sb_template(c_str_any(sc, ["file", "filePath", "path", "fileName", "folder", "folderPath"]))
+            let fop = if (tid == 1039 || nt.contains("fileexists")) { "file_exists" }
+                else if (tid == 1040 || nt.contains("folderexists")) { "folder_exists" }
+                else if (tid == 5 || nt.contains("readrandomline")) { "read_random_line" }
+                else if (tid == 1021 || nt.contains("readspecificline")) { "read_line" }
+                else if (tid == 1006 || nt.contains("readlines") || nt.contains("readfromfile")) { "read_lines" }
+                else if ((c_bool_any(sc, ["append"]) ?? false) || nt.contains("append")) { "append_line" }
+                else { "write_line" }
+            let txt = normalize_sb_template(c_str_any(sc, ["value", "text", "content", "line", "message"]))
+            let p: Map<str, str> = Map.new()
+            p.insert("quarantined", "true")
+            out.push(tc_bot.RichSubAction { kind: "file_io", op: fop, target: fpath, text: txt, enabled: false, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 20. Bot Control (8, 9, 553, 558, 1004, 1013 + groups/queues)
+        if (tid == 8 || tid == 9 || tid == 553 || tid == 558 || tid == 1004 || tid == 1013
+            || nt.contains("setactionstate") || nt.contains("setcommandstate") || nt.contains("settimerstate")
+            || nt.contains("addusertogroup") || nt.contains("removeuserfromgroup") || nt.contains("useringroup")
+            || nt.contains("cleargroup") || nt.contains("pausequeue") || nt.contains("resumequeue")
+            || nt.contains("clearqueue") || nt.contains("pauseallqueues") || nt.contains("resumeallqueues")
+            || nt.contains("getcommands")) {
+            let bcop = if (tid == 8 || nt.contains("timer")) { "set_timer_enabled" }
+                else if (tid == 9 || nt.contains("commandstate")) { "set_command_enabled" }
+                else if (tid == 1004 || nt.contains("actionstate")) { "set_action_enabled" }
+                else if (tid == 553 || nt.contains("addusertogroup")) { "add_user_to_group" }
+                else if (tid == 558 || nt.contains("useringroup")) { "user_in_group" }
+                else if (nt.contains("removeuserfromgroup")) { "remove_user_from_group" }
+                else if (nt.contains("cleargroup")) { "clear_group" }
+                else if (tid == 1013 || nt.contains("getcommands")) { "get_commands" }
+                else if (nt.contains("pauseallqueues")) { "pause_all_queues" }
+                else if (nt.contains("resumeallqueues")) { "resume_all_queues" }
+                else if (nt.contains("pausequeue")) { "pause_queue" }
+                else if (nt.contains("clearqueue")) { "clear_queue" }
+                else { "resume_queue" }
+            let target = normalize_sb_template(c_str_any(sc, ["groupName", "group", "queueId", "queueName", "queue", "actionId", "commandId", "timerId", "name", "target"]))
+            let p: Map<str, str> = Map.new()
+            p.insert("mode", resolve_sb_enable_state(sc))
+            let uname = normalize_sb_template(c_str_any(sc, ["userLogin", "userName", "user", "targetUser"]))
+            if (!uname.is_empty()) { p.insert("user_id", uname) }
+            out.push(tc_bot.RichSubAction { kind: "bot_control", op: bcop, target: target, enabled: sa_enabled, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 21. Quotes (1000=Get, 1036=Delete, 1037=Add)
+        if (tid == 1000 || tid == 1036 || tid == 1037 || nt.contains("quote")) {
+            let qop = if (tid == 1036 || nt.contains("deletequote")) { "delete" }
+                else if (tid == 1037 || nt.contains("addquote")) { "add" }
+                else { "get" }
+            let qtxt = normalize_sb_template(c_str_any(sc, ["quote", "text", "message"]))
+            let qid = normalize_sb_template(c_str_any(sc, ["quoteId", "id", "value"]))
+            let p: Map<str, str> = Map.new()
+            if (qop == "get") {
+                let qt = c_int_any(sc, ["quoteType"]) ?? 0
+                p.insert("mode", if (qt == 1 || (!qid.is_empty() && qid != "0")) { "by_id" } else { "random" })
+            }
+            out.push(tc_bot.RichSubAction { kind: "quote", op: qop, text: qtxt, value: qid, enabled: sa_enabled, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // 22. Input Dialog (1023), Run Program (6), Deck Visual (11001/11002/11008), WebSocket Broadcast
+        if (tid == 1023 || nt == "core.system.inputdialog" || nt == "inputdialog") {
+            let p: Map<str, str> = Map.new()
+            p.insert("save_var", normalize_sb_template(c_str_any(sc, ["variableName", "destinationVariable", "saveVar"])))
+            out.push(tc_bot.RichSubAction {
+                kind: "input_dialog", target: normalize_sb_template(c_str_any(sc, ["title", "heading"]))
+                text: normalize_sb_template(c_str_any(sc, ["prompt", "text", "message"]))
+                value: normalize_sb_template(c_str_any(sc, ["originalText", "defaultValue", "value"]))
+                enabled: sa_enabled, params: p, weight: weight
+            })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (tid == 6 || nt == "core.system.runaprogram" || nt == "runaprogram" || nt == "runprogram") {
+            let prog = normalize_sb_template(c_str_any(sc, ["program", "file", "fileName", "path", "target"]))
+            let pargs = normalize_sb_template(c_str_any(sc, ["arguments", "args"]))
+            let p: Map<str, str> = Map.new()
+            p.insert("approved", "false")
+            out.push(tc_bot.RichSubAction { kind: "run_program", target: prog, text: pargs, enabled: false, params: p, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (tid == 11001 || tid == 11002 || tid == 11008 || nt.starts_with("streamdeck.")) {
+            let target = c_str_any(sc, ["buttonId", "actionId", "target"])
+            let p: Map<str, str> = Map.new()
+            if (tid == 11002 || nt.contains("background")) {
+                p.insert("background_color", normalize_sb_template(c_str_any(sc, ["color", "backgroundColor"])))
+            }
+            out.push(tc_bot.RichSubAction {
+                kind: "deck_visual", target: target
+                text: normalize_sb_template(c_str_any(sc, ["title", "text"]))
+                value: normalize_sb_template(c_str_any(sc, ["value"]))
+                enabled: sa_enabled, params: p, weight: weight
+            })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+        if (nt == "core.websocket.broadcast" || nt == "websocketbroadcast" || nt == "websocket.broadcast" || nt == "customevent") {
+            let ev_nm = c_str_any(sc, ["eventName", "event", "name"])
+            let payload = normalize_sb_template(c_str_any(sc, ["data", "payload", "json", "message"]))
+            out.push(tc_bot.RichSubAction { kind: "overlay_broadcast", target: if (ev_nm.is_empty()) { "streamerbot_broadcast" } else { ev_nm }, text: payload, enabled: sa_enabled, weight: weight })
+            report.mapped_sub_actions += 1u64
+            continue
+        }
+
+        // Unsupported
+        mapped.skipped_steps += 1u64
+        report.skipped_sub_actions += 1u64
+        report.warnings.push("unsupported sub-action type ${tstr} in '${act_name}'")
+    }
+    out
+}
+
+// Maps numeric Streamer.bot 1.0.x EventType trigger IDs (matching Go sbNumericPlatformTriggers).
+pub fn map_sb_numeric_platform_trigger(tid: i64) -> Option<(str, str)> {
+    // Twitch
+    if (tid == 101) { return .Some(("twitch", "follow")) }
+    if (tid == 102) { return .Some(("twitch", "cheer")) }
+    if (tid == 103) { return .Some(("twitch", "sub")) }
+    if (tid == 104) { return .Some(("twitch", "resub")) }
+    if (tid == 105 || tid == 106) { return .Some(("twitch", "gift_sub")) }
+    if (tid == 107) { return .Some(("twitch", "raid")) }
+    if (tid == 108) { return .Some(("twitch", "hype_train_start")) }
+    if (tid == 111) { return .Some(("twitch", "hype_train_end")) }
+    if (tid == 112 || tid == 194 || tid == 196) { return .Some(("twitch", "redemption")) }
+    if (tid == 118) { return .Some(("twitch", "stream_update")) }
+    if (tid == 120) { return .Some(("twitch", "first_words")) }
+    if (tid == 124) { return .Some(("twitch", "present_viewers")) }
+    if (tid == 133) { return .Some(("twitch", "message")) }
+    if (tid == 136) { return .Some(("twitch", "user_timed_out")) }
+    if (tid == 138) { return .Some(("twitch", "announcement")) }
+    if (tid == 139) { return .Some(("twitch", "ad_run")) }
+    if (tid == 141) { return .Some(("twitch", "charity_donation")) }
+    if (tid == 145) { return .Some(("twitch", "user_unbanned")) }
+    if (tid == 154) { return .Some(("twitch", "stream_online")) }
+    if (tid == 155) { return .Some(("twitch", "stream_offline")) }
+    if (tid == 159) { return .Some(("twitch", "outgoing_raid")) }
+    if (tid == 173) { return .Some(("twitch", "broadcaster_authenticated")) }
+    // YouTube
+    if (tid == 4003) { return .Some(("youtube", "message")) }
+    if (tid == 4006) { return .Some(("youtube", "super_chat")) }
+    if (tid == 4007) { return .Some(("youtube", "super_sticker")) }
+    if (tid == 4008) { return .Some(("youtube", "sub")) }
+    if (tid == 4009) { return .Some(("youtube", "resub")) }
+    if (tid == 4014 || tid == 4015) { return .Some(("youtube", "gift_sub")) }
+    if (tid == 4017) { return .Some(("youtube", "present_viewers")) }
+    // Kick
+    if (tid == 35009) { return .Some(("kick", "present_viewers")) }
+    if (tid == 35010) { return .Some(("kick", "message")) }
+    if (tid == 35011) { return .Some(("kick", "follow")) }
+    if (tid == 35014) { return .Some(("kick", "sub")) }
+    if (tid == 35015) { return .Some(("kick", "resub")) }
+    if (tid == 35016 || tid == 35017) { return .Some(("kick", "gift_sub")) }
+    if (tid == 35024) { return .Some(("kick", "redemption")) }
+    if (tid == 35025) { return .Some(("kick", "cheer")) }
+    // Donations
+    if (tid == 201) { return .Some(("streamlabs", "donation")) }
+    if (tid == 1201) { return .Some(("streamelements", "donation")) }
+    if (tid == 7001) { return .Some(("kofi", "donation")) }
+    .None
+}
+
+fn map_sb_string_platform_trigger(nt: str) -> Option<(str, str)> {
+    let plat = if (nt.starts_with("twitch.")) { "twitch" }
+        else if (nt.starts_with("youtube.")) { "youtube" }
+        else if (nt.starts_with("kick.")) { "kick" }
+        else { return .None }
+    if (nt.contains("chatmessage") || nt.contains("message")) { return .Some((plat, "message")) }
+    if (nt.contains("announcement")) { return .Some((plat, "announcement")) }
+    if (nt.contains("follow")) { return .Some((plat, "follow")) }
+    if (nt.contains("resub")) { return .Some((plat, "resub")) }
+    if (nt.contains("giftsub") || nt.contains("giftbomb") || nt.contains("giftmembership")) { return .Some((plat, "gift_sub")) }
+    if (nt.contains("sub") || nt.contains("member")) { return .Some((plat, "sub")) }
+    if (nt.contains("cheer") || nt.contains("bits")) { return .Some((plat, "cheer")) }
+    if (nt.contains("raid")) { return .Some((plat, "raid")) }
+    if (nt.contains("reward") || nt.contains("redemption")) { return .Some((plat, "redemption")) }
+    if (nt.contains("superchat")) { return .Some((plat, "super_chat")) }
+    if (nt.contains("supersticker")) { return .Some((plat, "super_sticker")) }
+    .None
+}
+
+fn parse_sb_command_cursor(cc: std.json.Cursor, idx: u64, action_id: str) -> Option<tc_bot.ChatCommandTrigger> {
+    let triggers: Vec<str> = []
+    let raw_cmd = c_str_any(cc, ["command"]).trim()
+    if (!raw_cmd.is_empty()) {
+        for line in raw_cmd.lines() {
+            let cl = line.trim()
+            if (!cl.is_empty() && !triggers.contains(cl)) { triggers.push(cl) }
+        }
+    }
+    for extra in c_str_list(cc, ["commands"]) {
+        if (!triggers.contains(extra)) { triggers.push(extra.clone()) }
+    }
+    if (triggers.len() == 0u64) { return .None }
+    let aliases: Vec<str> = []
+    for i in 1u64..triggers.len() { aliases.push(triggers[i].clone()) }
+    let mode_n = c_int_any(cc, ["mode"]) ?? 0
+    let loc_n = c_int_any(cc, ["location"]) ?? 0
+    let match_mode = if (mode_n == 1) { "regex" } else if (loc_n == 1) { "exact" } else { "prefix" }
+    let id = c_str_any(cc, ["id"]).trim()
+    let gcd = c_int_any(cc, ["globalCooldown"]) ?? 0
+    let ucd = c_int_any(cc, ["userCooldown"]) ?? 0
+    .Some(tc_bot.ChatCommandTrigger {
+        id: if (id.is_empty()) { "sb-cmd-${idx}" } else { id }
+        trigger: triggers[0].clone()
+        aliases: aliases
+        match_mode: match_mode
+        action_id: action_id.clone()
+        global_cooldown_ms: if (gcd > 0) { gcd * 1000 } else { 0 }
+        user_cooldown_ms: if (ucd > 0) { ucd * 1000 } else { 0 }
+        enabled: c_bool_any(cc, ["enabled"]) ?? true
+        case_sensitive: c_bool_any(cc, ["caseSensitive"]) ?? false
+        name: c_str_any(cc, ["name"])
+        group: c_str_any(cc, ["group"])
+    })
+}
+
+fn parse_sb_timer_cursor(tc: std.json.Cursor, idx: u64, action_id: str) -> tc_bot.IntervalTimerDef {
+    let id = c_str_any(tc, ["id"]).trim()
+    let nm = c_str_any(tc, ["name"]).trim()
+    let iv = c_int_any(tc, ["interval", "seconds", "intervalSeconds"]) ?? 300
+    let lines = c_int_any(tc, ["lines", "minLines", "minChatLines"]) ?? 0
+    let live_only = (c_bool_any(tc, ["liveOnly", "onlineOnly"]) ?? false)
+    tc_bot.IntervalTimerDef {
+        id: if (id.is_empty()) { "sb-tmr-${idx}" } else { id }
+        name: if (nm.is_empty()) { "Imported Timer ${idx}" } else { nm }
+        action_id: if (!action_id.is_empty()) { action_id.clone() } else { c_str_any(tc, ["actionId"]) }
+        interval_sec: if (iv > 0) { iv } else { 300 }
+        live_only: live_only
+        min_chat_lines: if (lines > 0) { lines } else { 0 }
+        enabled: c_bool_any(tc, ["enabled"]) ?? true
+    }
+}
+
+// Decodes real camelCase Streamer.bot JSON (data.{actions,commands,timers,queues} or top-level fallback)
+// with accurate Go mapper.go sub-action & trigger type IDs and C# 99998/99999 extraction.
 pub fn parse_sb_package(raw_json: str) -> Result<ImportReport, str> {
-    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
     let acts_cur_opt: Option<std.json.Cursor> = try {
         .Some(cur.field("data")?.field("actions")?)
     } catch {
         _ => try { .Some(cur.field("actions")?) } catch { _ => .None }
     }
-    let .Some(acts_cur) = acts_cur_opt else {
-        return .Err("no Streamer.bot actions array found")
+    let cmds_cur_opt: Option<std.json.Cursor> = try {
+        .Some(cur.field("data")?.field("commands")?)
+    } catch {
+        _ => try { .Some(cur.field("commands")?) } catch { _ => .None }
     }
+    let tmrs_cur_opt: Option<std.json.Cursor> = try {
+        .Some(cur.field("data")?.field("timers")?)
+    } catch {
+        _ => try { .Some(cur.field("timers")?) } catch { _ => .None }
+    }
+    let qs_cur_opt: Option<std.json.Cursor> = try {
+        .Some(cur.field("data")?.field("queues")?)
+    } catch {
+        _ => try { .Some(cur.field("queues")?) } catch { _ => .None }
+    }
+    if (acts_cur_opt is .None && cmds_cur_opt is .None && tmrs_cur_opt is .None && qs_cur_opt is .None) {
+        return .Err("no Streamer.bot actions, commands, timers, or queues found")
+    }
+
     let report = ImportReport {}
-    for ai in 0..512u64 {
-        let a_opt: Option<std.json.Cursor> = try { .Some(acts_cur.index(ai)?) } catch { _ => .None }
-        let .Some(ac) = a_opt else { break }
-        let aid = c_str(ac, "id")
-        let aname = c_str(ac, "name")
-        let agroup = c_str(ac, "group")
-        let enabled = try { ac.field("enabled")?.as_bool()? } catch { _ => true }
-        let mapped = MappedRichAction {
-            source_id: if (aid.is_empty()) { "sb-${ai}" } else { aid.clone() }
-            name: if (aname.is_empty()) { "Action ${ai}" } else { aname.clone() }
-            group: if (agroup.is_empty()) { "Streamer.bot Import" } else { agroup }
-            enabled: enabled
-        }
-        let subs_opt: Option<std.json.Cursor> = try {
-            .Some(ac.field("subActions")?)
-        } catch {
-            _ => try { .Some(ac.field("sub_actions")?) } catch { _ => .None }
-        }
-        if (subs_opt is .Some(subs)) {
-            for si in 0..256u64 {
-                let s_opt: Option<std.json.Cursor> = try { .Some(subs.index(si)?) } catch { _ => .None }
-                let .Some(sc) = s_opt else { break }
-                let (tid, tstr) = c_type_id(sc)
-                let txt = c_str(sc, "text")
-                let nm = c_str(sc, "name")
-                let val = c_str(sc, "value")
-                if (tid == 99998 || tid == 99999) {
-                    let code = c_str(sc, "byteCode")
-                    if (code.is_empty()) { code = c_str(sc, "code") }
-                    let refs: Vec<str> = []
-                    let refs_cur_opt: Option<std.json.Cursor> = try { .Some(sc.field("references")?) } catch { _ => .None }
-                    if (refs_cur_opt is .Some(rc)) {
-                        for ri in 0..32u64 {
-                            let ro: Option<str> = try { .Some(rc.index(ri)?.as_str()?) } catch { _ => .None }
-                            if (ro is .Some(rs)) { refs.push(rs) } else { break }
-                        }
-                    }
-                    let sid = "${mapped.source_id}-cs-${si}"
-                    mapped.csharp_scripts.push(ImportedCSharpScript {
-                        id: sid.clone(), action_id: mapped.source_id.clone(), action_name: mapped.name.clone()
-                        sub_action_name: if (nm.is_empty()) { "Execute C# Code" } else { nm.clone() }
-                        code: code.clone(), references: refs
-                    })
-                    let p: Map<str, str> = Map.new()
-                    p.insert("script_id", sid)
-                    p.insert("script_name", nm)
-                    p.insert("code", code)
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "plugin_action", target: "run_csharp_script", params: p })
-                    report.csharp_scripts += 1u64
-                    report.mapped_sub_actions += 1u64
-                } else if (tid == 10) {
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "send_chat", target: "twitch", text: txt })
-                    report.mapped_sub_actions += 1u64
-                } else if (tid == 121 || tid == 122) {
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "set_var", scope: "global", target: nm, value: val })
-                    report.mapped_sub_actions += 1u64
-                } else if (tid == 1001) {
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "comment", text: txt })
-                    report.mapped_sub_actions += 1u64
-                } else if (tid == 1002) {
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "speak_tts", target: "af_heart", text: txt })
-                    report.mapped_sub_actions += 1u64
-                } else if (tid == 101 || tid == 102) {
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "delay", value: val })
-                    report.mapped_sub_actions += 1u64
-                } else if (tid == 20 || tid == 21) {
-                    let sname = c_str(sc, "sceneName")
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "obs", op: "set_scene", target: sname })
-                    report.mapped_sub_actions += 1u64
-                } else if (tid == 30) {
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "play_sound", target: c_str(sc, "soundFile") })
-                    report.mapped_sub_actions += 1u64
-                } else if (tid == 100) {
-                    mapped.steps.push(tc_bot.RichSubAction { kind: "run_action", target: c_str(sc, "actionId") })
-                    report.mapped_sub_actions += 1u64
-                } else {
-                    mapped.skipped_steps += 1u64
-                    report.skipped_sub_actions += 1u64
-                    report.warnings.push("unsupported sub-action type ${tstr} in '${mapped.name}'")
-                }
+
+    // 1. Parse exported queues
+    let queue_names: Map<str, str> = Map.new()
+    if (qs_cur_opt is .Some(q_v)) {
+        let qc = q_v
+        loop {
+            let eo = qc.next_elem() catch { _ => .None }
+            let .Some(q) = eo else { break }
+            let qid = c_str_any(q, ["id"]).trim()
+            let qnm = c_str_any(q, ["name"]).trim()
+            let blocking = c_bool_any(q, ["blocking"]) ?? true
+            if (!qid.is_empty()) { queue_names.insert(qid.clone(), qnm.clone()) }
+            let low_id = std.text.ascii_lower_str(qid)
+            let low_nm = std.text.ascii_lower_str(qnm)
+            if (!low_id.is_empty() && low_id != "default" && low_id != "concurrent" && low_nm != "default" && low_nm != "concurrent") {
+                report.queues.push(tc_bot.BotQueueDef { id: qid, name: if (qnm.is_empty()) { "Queue" } else { qnm }, blocking: blocking })
+                report.mapped_queues += 1u64
             }
         }
-        report.actions.push(mapped)
-        report.mapped_actions += 1u64
     }
+
+    // 2. Index exported commands & timers by ID for trigger linkage
+    let cmd_by_id: Map<str, tc_bot.ChatCommandTrigger> = Map.new()
+    let linked_cmds: Set<str> = Set.new()
+    let all_cmds: Vec<tc_bot.ChatCommandTrigger> = []
+    if (cmds_cur_opt is .Some(c_v)) {
+        let cc = c_v
+        let ci: u64 = 0u64
+        loop {
+            let eo = cc.next_elem() catch { _ => .None }
+            let .Some(el) = eo else { break }
+            ci += 1u64
+            if (parse_sb_command_cursor(el, ci, c_str_any(el, ["actionId", "action_id"])) is .Some(mc)) {
+                cmd_by_id.insert(mc.id.clone(), mc.clone())
+                all_cmds.push(mc)
+            }
+        }
+    }
+
+    let tmr_by_id: Map<str, tc_bot.IntervalTimerDef> = Map.new()
+    let linked_tmrs: Set<str> = Set.new()
+    let all_tmrs: Vec<tc_bot.IntervalTimerDef> = []
+    if (tmrs_cur_opt is .Some(t_v)) {
+        let tc = t_v
+        let ti: u64 = 0u64
+        loop {
+            let eo = tc.next_elem() catch { _ => .None }
+            let .Some(el) = eo else { break }
+            ti += 1u64
+            let mt = parse_sb_timer_cursor(el, ti, c_str_any(el, ["actionId"]))
+            tmr_by_id.insert(mt.id.clone(), mt.clone())
+            all_tmrs.push(mt)
+        }
+    }
+
+    // 3. Parse exported actions, nested subActions, and triggers
+    if (acts_cur_opt is .Some(a_v)) {
+        let acts_cur = a_v
+        let ai: u64 = 0u64
+        loop {
+            let a_opt = acts_cur.next_elem() catch { _ => .None }
+            let .Some(ac) = a_opt else { break }
+            ai += 1u64
+            let aid = c_str_any(ac, ["id"]).trim()
+            let aname = c_str_any(ac, ["name"]).trim()
+            let agroup = c_str_any(ac, ["group"]).trim()
+            let enabled = c_bool_any(ac, ["enabled"]) ?? true
+            let concurrent = c_bool_any(ac, ["concurrent"]) ?? false
+            let qid = if (concurrent) { "concurrent" } else {
+                let raw_q = c_str_any(ac, ["queueId", "queue"]).trim()
+                if (std.text.ascii_lower_str(raw_q) == "concurrent") { "concurrent" }
+                else if (queue_names.lookup(raw_q) is .Some(qn)) {
+                    if (std.text.ascii_lower_str(qn) == "concurrent") { "concurrent" } else { "default" }
+                } else { "default" }
+            }
+            let eff_id = if (aid.is_empty()) { "sb-${ai}" } else { aid }
+            let eff_name = if (aname.is_empty()) { "Action ${ai}" } else { aname }
+            let mapped = MappedRichAction {
+                source_id: eff_id.clone()
+                name: eff_name.clone()
+                group: if (agroup.is_empty()) { "Streamer.bot Import" } else { agroup }
+                enabled: enabled
+                queue_id: qid
+            }
+
+            if (get_child_subactions_cursor(ac) is .Some(subs)) {
+                mapped.steps = map_sb_subactions_array(subs, eff_id, eff_name, enabled, mut mapped, mut report, 0u64)
+            }
+
+            // Parse triggers attached to this action
+            let trigs_opt: Option<std.json.Cursor> = try { .Some(ac.field("triggers")?) } catch { _ => .None }
+            if (trigs_opt is .Some(tr_v)) {
+                let tcur = tr_v
+                let t_idx: u64 = 0u64
+                loop {
+                    let topt = tcur.next_elem() catch { _ => .None }
+                    let .Some(tr) = topt else { break }
+                    t_idx += 1u64
+                    let (ttid, ttstr) = c_type_id(tr)
+                    let tnt = norm_sb_ident(ttstr)
+                    let tname = c_str_any(tr, ["name"])
+                    let ten = c_bool_any(tr, ["enabled"]) ?? true
+
+                    // Test Trigger (702) -> test_args
+                    if (ttid == 702) {
+                        let vars_opt: Option<std.json.Cursor> = try { .Some(tr.field("variables")?) } catch { _ => try { .Some(tr.field("args")?) } catch { _ => .None } }
+                        let parsed_v = parse_flat_args_object(vars_opt)
+                        for vk in parsed_v.keys_view() {
+                            if (parsed_v.lookup(vk) is .Some(vv)) {
+                                mapped.test_args.insert(vk.replace("%", "").trim(), vv)
+                            }
+                        }
+                        report.mapped_triggers += 1u64
+                        continue
+                    }
+
+                    // Linked commandId (not 402 Command Cooldown)
+                    let cmd_id = c_str_any(tr, ["commandId", "command_id"]).trim()
+                    if (!cmd_id.is_empty() && ttid != 402) {
+                        if (cmd_by_id.lookup(cmd_id) is .Some(cmd_def)) {
+                            let _ = linked_cmds.insert(cmd_id)
+                            let c2 = cmd_def.clone()
+                            c2.action_id = eff_id.clone()
+                            mapped.commands.push(c2)
+                            report.mapped_commands += 1u64
+                            report.mapped_triggers += 1u64
+                            continue
+                        }
+                    }
+
+                    // Timer trigger (701 or Core.Timer)
+                    if (ttid == 701 || tnt == "core.timedaction" || tnt == "core.timer" || tnt == "timedaction" || tnt == "timer") {
+                        let timer_id = c_str_any(tr, ["timerId", "timer_id"]).trim()
+                        if (!timer_id.is_empty() && tmr_by_id.lookup(timer_id) is .Some(td)) {
+                            let _ = linked_tmrs.insert(timer_id)
+                            let t2 = td.clone()
+                            t2.action_id = eff_id.clone()
+                            mapped.timers.push(t2)
+                        } else {
+                            mapped.timers.push(parse_sb_timer_cursor(tr, t_idx, eff_id))
+                        }
+                        report.mapped_timers += 1u64
+                        report.mapped_triggers += 1u64
+                        continue
+                    }
+
+                    // OBS Triggers (14001..14008 or obs.*)
+                    if ((ttid >= 14001 && ttid <= 14008) || tnt.starts_with("obs.")) {
+                        let obs_k = if (ttid == 14001) { "ObsConnected" }
+                            else if (ttid == 14002) { "ObsDisconnected" }
+                            else if (ttid == 14004 || tnt.contains("scenechanged")) { "CurrentProgramSceneChanged" }
+                            else if (ttid == 14005 || ttid == 14006 || tnt.contains("stream")) { "StreamStateChanged" }
+                            else if (ttid == 14007 || ttid == 14008 || tnt.contains("record")) { "RecordStateChanged" }
+                            else if (tnt.contains("mute")) { "InputMuteStateChanged" }
+                            else { "ObsEvent" }
+                        mapped.obs_triggers.push(SbObsTrigger {
+                            id: "${eff_id}-obs-${t_idx}", name: tname, action_id: eff_id.clone()
+                            event_kind: obs_k, input_filter: c_str_any(tr, ["sceneName", "inputName", "sourceName"]), enabled: ten
+                        })
+                        report.mapped_triggers += 1u64
+                        continue
+                    }
+
+                    // Custom / Code triggers (1, 402, 504, 602, 803..805, 18001, 18002)
+                    if (ttid == 1 || ttid == 402 || ttid == 504 || ttid == 602 || ttid == 803 || ttid == 804 || ttid == 805 || ttid == 18001 || ttid == 18002
+                        || tnt == "core.custom" || tnt == "general.custom" || tnt == "customevent" || tnt == "customcodeevent") {
+                        let ev_n = if (ttid == 402) { "command_cooldown" }
+                            else if (ttid == 504) { "file_watcher" }
+                            else if (ttid == 602) { "quote_show" }
+                            else if (ttid == 803) { "ws_client_opened" }
+                            else if (ttid == 804) { "ws_client_closed" }
+                            else if (ttid == 805) { "ws_client_message" }
+                            else {
+                                let raw_e = c_str_any(tr, ["eventName", "customEvent", "triggerName", "name"])
+                                if (raw_e.is_empty()) { "custom" } else { raw_e }
+                            }
+                        mapped.custom_triggers.push(SbCustomTrigger {
+                            id: "${eff_id}-cust-${t_idx}", name: tname, action_id: eff_id.clone(), event_name: ev_n, enabled: ten
+                        })
+                        report.mapped_triggers += 1u64
+                        continue
+                    }
+
+                    // Numeric or String Platform Event triggers
+                    let plat_ev = if (ttid >= 0) { map_sb_numeric_platform_trigger(ttid) } else { map_sb_string_platform_trigger(tnt) }
+                    if (plat_ev is .Some((plat, evk))) {
+                        mapped.triggers.push(tc_bot.PlatformEventTrigger {
+                            id: "${eff_id}-trg-${t_idx}"
+                            platform: plat
+                            event_kind: evk
+                            min_amount: c_f64_any(tr, ["min", "minAmount", "minBits", "minViewers"]) ?? 0.0
+                            max_amount: c_f64_any(tr, ["max", "maxAmount", "maxBits", "maxViewers"]) ?? 0.0
+                            reward_filter: c_str_any(tr, ["rewardId", "rewardName", "rewardTitle"])
+                            action_id: eff_id.clone()
+                            enabled: ten
+                            name: tname
+                        })
+                        report.mapped_triggers += 1u64
+                    }
+                }
+            }
+
+            report.actions.push(mapped)
+            report.mapped_actions += 1u64
+        }
+    }
+
+    // 4. Attach unlinked commands & timers as standalone
+    for c in all_cmds {
+        if (!linked_cmds.contains(c.id)) {
+            report.standalone_commands.push(c.clone())
+            report.mapped_commands += 1u64
+        }
+    }
+    for t in all_tmrs {
+        if (!linked_tmrs.contains(t.id)) {
+            report.standalone_timers.push(t.clone())
+            report.mapped_timers += 1u64
+        }
+    }
+
     .Ok(report)
 }
 
@@ -334,8 +1576,20 @@ pub fn import_sb_json(raw_json: str, mut eng: tc_bot.BotEngine) -> ImportReport 
                     mapped.push(.SendChat { platform: "twitch", text: sub.text.clone() })
                     report.mapped_sub_actions += 1
                 }
+                34 => {
+                    mapped.push(.ObsSetScene { scene_name: sub.name.clone() })
+                    report.mapped_sub_actions += 1
+                }
                 121 => {
                     mapped.push(.SetVar { scope: "global", name: sub.name.clone(), value: sub.value.clone() })
+                    report.mapped_sub_actions += 1
+                }
+                122 => {
+                    mapped.push(.SetVar { scope: "global", name: sub.name.clone(), value: sub.value.clone() })
+                    report.mapped_sub_actions += 1
+                }
+                601 => {
+                    mapped.push(.SpeakTTS { text: sub.text.clone(), voice_id: "af_heart" })
                     report.mapped_sub_actions += 1
                 }
                 1001 => {
@@ -344,6 +1598,10 @@ pub fn import_sb_json(raw_json: str, mut eng: tc_bot.BotEngine) -> ImportReport 
                 }
                 1002 => {
                     mapped.push(.SpeakTTS { text: sub.text.clone(), voice_id: "af_heart" })
+                    report.mapped_sub_actions += 1
+                }
+                1009 => {
+                    mapped.push(.Log { message: sub.text.clone() })
                     report.mapped_sub_actions += 1
                 }
                 _ => {
@@ -363,8 +1621,12 @@ pub fn import_sb_json(raw_json: str, mut eng: tc_bot.BotEngine) -> ImportReport 
     report
 }
 
-test "streamerbot SBAE/SBE1/NS4E gzip decode and C# 99998 extraction" {
-    let camel = "{\"meta\":{\"name\":\"Pack\"},\"data\":{\"actions\":[{\"id\":\"a1\",\"name\":\"Welcome\",\"enabled\":true,\"subActions\":[{\"type\":10,\"text\":\"Hi!\"},{\"type\":99999,\"name\":\"GreetCS\",\"code\":\"CPH.SendMessage(\\\"yo\\\");\",\"references\":[\"System.dll\"]},{\"type\":12345}]}]}}"
+test "streamerbot .sb mapper uses accurate Go numeric/string sub-action & trigger IDs, nested IfElse, and C# 99998/99999" {
+    let camel = """
+{"meta":{"name":"RealSB"},"data":{"queues":[{"id":"q1","name":"Alerts","blocking":true}],"commands":[{"id":"cmd-1","name":"Hello","command":"!hello\\n!hi","globalCooldown":5,"userCooldown":10}],"timers":[{"id":"tmr-1","name":"Promo","interval":120,"lines":3,"onlineOnly":true}],"actions":[{"id":"a1","name":"Welcome","enabled":true,"triggers":[{"type":102,"min":100},{"type":14004,"sceneName":"Gaming"},{"type":401,"commandId":"cmd-1"},{"type":701,"timerId":"tmr-1"},{"type":702,"variables":{"user":"Tester"}}],"subActions":[{"type":10,"message":"Hi %userName% (%bits%)!"},{"type":20,"userName":"badguy","duration":300},{"type":21},{"type":30,"sceneName":"Main","sourceName":"Cam","state":1},{"type":34,"sceneName":"Gaming"},{"type":601,"message":"Speak this","alias":"af_heart"},{"type":1002,"value":1500},{"type":1009,"comment":"a note"},{"type":121,"variableName":"deaths","destinationVariable":"d"},{"type":122,"variableName":"deaths","value":"5","persisted":true},{"type":4,"actionId":"a2"},{"type":1,"soundFile":"ding.wav"},{"type":120,"input":"d","operation":0,"value":"5","subActions":[{"type":99901,"subActions":[{"type":"Core.Delay","ms":250}]},{"type":99902,"subActions":[{"type":124}]}]},{"type":99999,"name":"GreetCS","code":"CPH.SendMessage(\\\"yo\\\");","references":["System.dll"]},{"type":12345}]}]}}
+"""
+    let camel = camel.trim()
+
     let sbe1 = encode_sb_sbe1(camel)
     let dec1 = decode_sb_payload(std.bytes.of_str(sbe1).view_of())
     assert dec1 == .Ok(camel.clone())
@@ -374,12 +1636,40 @@ test "streamerbot SBAE/SBE1/NS4E gzip decode and C# 99998 extraction" {
 
     let .Ok(rep) = parse_sb_package(camel) else { assert false; return }
     assert rep.mapped_actions == 1u64
-    assert rep.mapped_sub_actions == 2u64
+    assert rep.mapped_queues == 1u64
     assert rep.csharp_scripts == 1u64
     assert rep.skipped_sub_actions == 1u64
-    assert rep.actions[0].csharp_scripts[0].sub_action_name == "GreetCS"
-    assert rep.actions[0].steps[1].kind == "plugin_action"
-    assert rep.actions[0].steps[1].target == "run_csharp_script"
+
+    let act = rep.actions[0]
+    // Verify EVERY fixed numeric type ID!
+    assert act.steps[0].kind == "send_chat" && act.steps[0].text == "Hi %user% (%amount%)!" // 10 + template normalization
+    assert act.steps[1].kind == "moderate" && act.steps[1].op == "timeout"                 // 20 = TimeoutUser (NOT obs!)
+    assert act.steps[2].kind == "platform_action" && act.steps[2].op == "broadcaster_info" // 21 = BroadcasterInfo (NOT obs!)
+    assert act.steps[3].kind == "obs" && act.steps[3].op == "set_source_visibility" && act.steps[3].value == "hide" // 30 = OBS Source Visibility (state 1=hide)
+    assert act.steps[4].kind == "obs" && act.steps[4].op == "set_scene" && act.steps[4].target == "Gaming" // 34 = OBS Set Active Scene
+    assert act.steps[5].kind == "speak_tts" && act.steps[5].text == "Speak this"           // 601 = Speaker.bot Speak
+    assert act.steps[6].kind == "delay" && act.steps[6].value == "1500"                    // 1002 = Core.Delay (NOT TTS!)
+    assert act.steps[7].kind == "comment" && act.steps[7].text == "a note"                 // 1009 = Comment
+    assert act.steps[8].kind == "set_var" && act.steps[8].scope == "arg" && act.steps[8].value == "%global.deaths%" // 121 = GlobalGet
+    assert act.steps[9].kind == "set_var" && act.steps[9].scope == "global" && act.steps[9].value == "5"            // 122 = GlobalSet
+    assert act.steps[10].kind == "run_action" && act.steps[10].target == "a2"              // 4 = RunAction
+    assert act.steps[11].kind == "play_sound" && act.steps[11].target == "ding.wav"        // 1 = PlaySound
+    assert act.steps[12].kind == "if_else" && act.steps[12].then_steps.len() == 1u64 && act.steps[12].else_steps.len() == 1u64
+    assert act.steps[12].then_steps[0].kind == "delay" && act.steps[12].then_steps[0].value == "250" // String type Core.Delay inside Then!
+    assert act.steps[12].else_steps[0].kind == "break"                                     // 124 = Break inside Else!
+    assert act.steps[13].kind == "plugin_action" && act.steps[13].target == "run_csharp_script"
+
+    // Verify triggers, commands, timers, test args
+    assert act.triggers.len() == 1u64 && act.triggers[0].platform == "twitch" && act.triggers[0].event_kind == "cheer"
+    assert act.obs_triggers.len() == 1u64 && act.obs_triggers[0].event_kind == "CurrentProgramSceneChanged"
+    assert act.commands.len() == 1u64 && act.commands[0].trigger == "!hello" && act.commands[0].aliases == ["!hi"]
+    assert act.timers.len() == 1u64 && act.timers[0].interval_sec == 120 && act.timers[0].live_only
+    assert act.test_args.lookup("user") == .Some("Tester")
+
+    // Verify C# fingerprint determinism & ref-order invariance
+    let fp1 = csharp_script_fingerprint("return true;", ["B.dll", "A.dll"])
+    let fp2 = csharp_script_fingerprint("return true;", ["A.dll", "B.dll", "A.dll"])
+    assert fp1 == fp2 && fp1.len() == 64u64
 
     // Legacy zlib path still works
     let z = compress_sb_zlib("{\"version\":1,\"actions\":[{\"id\":\"sb-1\",\"name\":\"W\",\"enabled\":true,\"sub_actions\":[{\"type_id\":1002,\"text\":\"Hi!\"}]}]}")

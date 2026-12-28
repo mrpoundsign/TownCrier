@@ -1,0 +1,145 @@
+namespace tc_bot
+
+// Structured execution trace & TestRunResult tree matching internal/bot/trace.go.
+// Tracks per-step status, duration (ms), hierarchical nested children (If/Else, Loops, RunAction),
+// variable before/after diffs with sensitive-value masking, and emitted effects.
+
+pub const SENSITIVE_VALUE_MASK: str = "••••••••"
+
+@derive(Copy, Eq, Show)
+pub enum StepStatus {
+    Ok
+    Skipped
+    Warning
+    Error
+    Break
+}
+
+pub fn StepStatus.as_str(s: StepStatus) -> str {
+    match (s) {
+        .Ok => "ok"
+        .Skipped => "skipped"
+        .Warning => "warning"
+        .Error => "error"
+        .Break => "break"
+    }
+}
+
+@derive(Eq, Show)
+pub struct StepTrace {
+    pub index: u64 = 0u64
+    pub depth: u64 = 0u64
+    pub action_id: str = ""
+    pub action_name: str = ""
+    pub kind: str = ""
+    pub summary: str = ""
+    pub detail: str = ""
+    pub status: StepStatus = .Ok
+    pub duration_ms: i64 = 0
+    pub children: Vec<StepTrace> = []
+}
+
+@derive(Eq, Show)
+pub struct VarChange {
+    pub scope: str = "global"
+    pub key: str = ""
+    pub kind: str = "string"
+    pub before: str = ""
+    pub after: str = ""
+    pub deleted: bool = false
+    pub sensitive: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TestRunResult {
+    pub action_id: str = ""
+    pub action_name: str = ""
+    pub status: str = "completed" // completed, stopped, disabled, error, canceled
+    pub error: str = ""
+    pub started_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub input_args: Map<str, str> = Map.new()
+    pub steps: Vec<StepTrace> = []
+    pub step_tree: Vec<StepTrace> = []
+    pub var_changes: Vec<VarChange> = []
+    pub effects: Vec<RichBotEffect> = []
+    pub final_action_vars: Map<str, str> = Map.new()
+    pub final_args: Map<str, str> = Map.new()
+}
+
+pub fn mask_sensitive_value(val: str, sensitive: bool) -> str {
+    if (!sensitive) { return val.clone() }
+    if (val.trim().is_empty()) { return "" }
+    SENSITIVE_VALUE_MASK.clone()
+}
+
+pub fn truncate_trace_detail(s: str, max_bytes: u64) -> str {
+    let clean = s.trim()
+    if (max_bytes == 0u64 || clean.len() <= max_bytes) {
+        return clean
+    }
+    let cut = clean.floor_char_boundary(max_bytes)
+    "${clean[0..cut]}…"
+}
+
+pub fn resolve_var_scope(scope: str) -> (str, bool) {
+    let s = std.text.ascii_lower_str(scope.trim())
+    if (s.is_empty() || s == "global" || s == "global_persistent" || s == "persistent") {
+        return ("global", true)
+    }
+    if (s == "arg" || s == "argument" || s == "temp") {
+        return ("arg", true)
+    }
+    if (s == "action" || s == "local" || s == "per_action") {
+        return ("action", true)
+    }
+    if (s == "user" || s == "user_persistent") {
+        return ("user", true)
+    }
+    if (s == "session" || s == "global_ephemeral" || s == "ephemeral") {
+        return ("session", true)
+    }
+    (s, false)
+}
+
+pub fn trace_scope_label(scope: str) -> str {
+    let (lbl, ok) = resolve_var_scope(scope)
+    if (ok) { lbl } else { "global" }
+}
+
+pub fn TestRunResult.format_lines(r: TestRunResult) -> Vec<str> {
+    let lines: Vec<str> = []
+    for st in r.steps {
+        let indent = std.bytes.Bytes.new()
+        for _ in 0..st.depth { indent.push_str("  ") }
+        let pad = indent.to_str() ?? ""
+        lines.push("${pad}[${st.status.as_str()}] ${st.kind}: ${st.detail}")
+    }
+    lines
+}
+
+test "trace helpers mask sensitive values, resolve scopes, and format indented lines" {
+    assert mask_sensitive_value("secret_key", true) == SENSITIVE_VALUE_MASK
+    assert mask_sensitive_value("   ", true) == ""
+    assert mask_sensitive_value("public", false) == "public"
+
+    assert resolve_var_scope("global_persistent") == ("global", true)
+    assert resolve_var_scope("global_ephemeral") == ("session", true)
+    assert resolve_var_scope("temp") == ("arg", true)
+    assert resolve_var_scope("local") == ("action", true)
+    assert resolve_var_scope("user_persistent") == ("user", true)
+    assert resolve_var_scope("bogus") == ("bogus", false)
+
+    let tr = TestRunResult {
+        action_id: "a1"
+        action_name: "Demo"
+        steps: [
+            StepTrace { index: 1u64, depth: 0u64, kind: "if_else", detail: "matched", status: .Ok }
+            StepTrace { index: 2u64, depth: 1u64, kind: "speak_tts", detail: "hi", status: .Ok }
+        ]
+    }
+    let lines = tr.format_lines()
+    assert lines.len() == 2u64
+    assert lines[0] == "[ok] if_else: matched"
+    assert lines[1] == "  [ok] speak_tts: hi"
+}
