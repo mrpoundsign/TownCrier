@@ -84,6 +84,17 @@ pub struct PersistedTrustPin {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct PersistedTrigger {
+    pub id: str = ""
+    pub kind: str = "platform_event"
+    pub platform: str = "all"
+    pub event_type: str = ""
+    pub pattern: str = ""
+    pub action_id: str = ""
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
 pub struct DesktopPersistedConfig {
     pub volume: f32 = 0.85
     pub tts_mode_idx: u64 = 0
@@ -144,7 +155,7 @@ pub struct DesktopPersistedConfig {
     pub obs_mic_input: str = ""
     pub obs_mic_sync_enabled: bool = true
     pub server_port: u16 = 8765
-    pub overlay_token: str = "tc-blood-overlay"
+    pub overlay_token: str = ""
     pub overlay_chat_x: f32 = 0.05
     pub overlay_chat_y: f32 = 0.12
     pub overlay_chat_w: f32 = 0.38
@@ -198,6 +209,13 @@ pub struct DesktopPersistedConfig {
     pub hotkey_panic: str = "Ctrl+Shift+M"
     pub hotkey_mode: str = "Ctrl+Shift+T"
     pub csharp_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> = []
+    pub log_enabled: bool = true
+    pub log_stt: bool = true
+    pub log_stt_when_offline: bool = false
+    pub coalesce_stt: bool = true
+    pub bot_triggers: Vec<PersistedTrigger> = []
+    pub subtitle_target_langs: Vec<str> = ["en", "es", "ja"]
+    pub hardware_preset: str = "fast_lean"
 }
 
 pub fn blood_config_path(home: str) -> str {
@@ -254,6 +272,14 @@ pub fn blood_events_db_path_env() -> str needs { std.sys.Env } {
 
 pub fn blood_bot_state_db_path_env() -> str needs { std.sys.Env } {
     "${data_base_dir()}/com.github.mrpoundsign.towncrier/bot_state.db"
+}
+
+pub fn blood_plugin_kv_db_path_env() -> str needs { std.sys.Env } {
+    "${data_base_dir()}/com.github.mrpoundsign.towncrier/plugin_kv.db"
+}
+
+pub fn wall_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
 }
 
 pub fn blood_backups_dir_env() -> str needs { std.sys.Env } {
@@ -365,22 +391,146 @@ pub fn PersistentDb.open(db_path: str, now_ms: i64) -> Result<PersistentDb, str>
 }
 
 pub fn PersistentDb.append_event(mut pdb: PersistentDb, args: EventInsertArgs) -> bool needs { std.sys.Fs } {
-    let spk = if (args.spoken_text.is_empty()) { args.text.clone() } else { args.spoken_text.clone() }
+    let eff_kind = if (!args.kind.trim().is_empty()) {
+        args.kind.trim()
+    } else if (args.is_paid) {
+        "paid"
+    } else {
+        "message"
+    }
+    let spk = if (eff_kind == "stt") {
+        args.spoken_text.clone()
+    } else if (args.spoken_text.is_empty()) {
+        args.text.clone()
+    } else {
+        args.spoken_text.clone()
+    }
     tc_eventlog.insert_event(mut pdb.db, tc_eventlog.EventRecord {
         id: args.id.clone()
         session_id: pdb.session_id
         created_at: args.now_ms
+        updated_at: args.now_ms
         platform: args.platform.clone()
-        kind: if (args.is_paid) { "paid" } else { "message" }
+        channel: args.channel.clone()
+        kind: eff_kind
         is_paid_event: args.is_paid
+        user_id: args.user_id.clone()
         user_name: args.user.clone()
+        display_name: args.display_name.clone()
         raw_text: args.text.clone()
+        translated_text: args.translated_text.clone()
+        source_lang: args.source_lang.clone()
         spoken_text: spk
         voice_id: args.voice.clone()
         outcome: args.status.clone()
+        outcome_detail: args.outcome_detail.clone()
     }) catch { _ => return false }
-    let _ = tc_eventlog.index_event_trigrams(mut pdb.db, args.id, "${args.user} ${args.text}") catch { _ => () }
+    let _ = tc_eventlog.index_event_trigrams(mut pdb.db, args.id, "${args.user} ${args.text} ${args.translated_text}") catch { _ => () }
     true
+}
+
+pub fn PersistentDb.update_event_content(
+    mut pdb: PersistentDb,
+    id: str,
+    raw_text: str,
+    translated_text: str,
+    source_lang: str,
+    outcome_detail: str,
+    updated_at: i64,
+) -> bool needs { std.sys.Fs } {
+    tc_eventlog.update_event_content(mut pdb.db, id, raw_text, translated_text, source_lang, outcome_detail, updated_at) catch { _ => false }
+}
+
+pub fn PersistentDb.compact_historical_stt(mut pdb: PersistentDb, dry_run: bool) -> tc_eventlog.SttCompactResult needs { std.sys.Fs } {
+    tc_eventlog.compact_historical_stt(mut pdb.db, dry_run) catch { _ => tc_eventlog.SttCompactResult {} }
+}
+
+pub fn event_record_to_feed_entry(rec: tc_eventlog.EventRecord) -> FeedEntry {
+    let plat_low = std.text.ascii_lower_str(rec.platform.trim())
+    let kind_low = std.text.ascii_lower_str(rec.kind.trim())
+    let is_stt = plat_low == "stt" || kind_low == "stt" || std.text.ascii_lower_str(rec.outcome.trim()) == "stt"
+    let plat = if (is_stt) {
+        "stt"
+    } else if (rec.platform.trim().is_empty()) {
+        "twitch"
+    } else {
+        rec.platform.clone()
+    }
+    let usr = if (is_stt && rec.user_name.trim().is_empty() && rec.display_name.trim().is_empty()) {
+        "Streamer"
+    } else if (!rec.display_name.trim().is_empty()) {
+        rec.display_name.clone()
+    } else {
+        rec.user_name.clone()
+    }
+    let bdg = if (is_stt) {
+        "STT"
+    } else if (kind_low == "gift_sub") {
+        "GIFT SUB"
+    } else if (kind_low == "super_chat") {
+        "SUPER CHAT"
+    } else if (kind_low == "super_sticker") {
+        "STICKER"
+    } else if (kind_low == "sub" || kind_low == "resub") {
+        "SUB"
+    } else if (kind_low == "cheer") {
+        "BITS"
+    } else if (kind_low == "raid") {
+        "RAID"
+    } else if (kind_low == "follow") {
+        "FOLLOW"
+    } else if (kind_low == "redemption") {
+        "REDEEM"
+    } else if (kind_low == "gift") {
+        "GIFT"
+    } else if (kind_low == "like") {
+        "LIKE"
+    } else {
+        ""
+    }
+    let st_disp = if (is_stt) {
+        "STT"
+    } else if (rec.outcome.trim().is_empty()) {
+        "Spoken"
+    } else {
+        rec.outcome.clone()
+    }
+    let vc = if (is_stt) {
+        "-"
+    } else if (rec.voice_id.is_empty()) {
+        "af_heart"
+    } else {
+        rec.voice_id.clone()
+    }
+    FeedEntry {
+        id: rec.id.clone()
+        time_str: format_epoch_ms_hms(rec.created_at)
+        platform: plat
+        user: usr
+        user_id: rec.user_id.clone()
+        text: rec.raw_text.clone()
+        badge: bdg
+        voice: vc
+        is_paid: rec.is_paid_event
+        status: st_disp
+        avatar_url: rec.avatar_url.clone()
+        user_color: rec.user_color.clone()
+        held_for_review: std.text.ascii_lower_str(rec.outcome.trim()) == tc_eventlog.OUTCOME_HELD_FOR_REVIEW
+        moderated: tc_eventlog.is_moderated_outcome(rec.outcome)
+        ts_ms: rec.created_at
+        kind: if (is_stt) { "stt" } else { rec.kind.clone() }
+        outcome_detail: rec.outcome_detail.clone()
+        translated_text: rec.translated_text.clone()
+    }
+}
+
+pub fn PersistentDb.query_logs_filtered(mut pdb: PersistentDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64) needs { std.sys.Fs } {
+    let qr = tc_eventlog.query_events(mut pdb.db, f) catch { _ => return ([], 0) }
+    let out: Vec<FeedEntry> = []
+    for rec in qr.entries {
+        out.push(event_record_to_feed_entry(rec))
+    }
+    (out, qr.total_count)
 }
 
 fn db_cell_str(v: Option<view bsqlite.OwnedVal>) -> str {
@@ -423,7 +573,7 @@ pub fn PersistentDb.query_logs_page(
     }
     let plat_low = std.text.ascii_lower_str(platform.trim())
     let rs = pdb.db.query(
-        "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome FROM event_logs ORDER BY created_at DESC",
+        "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome, kind, outcome_detail, translated_text FROM event_logs ORDER BY created_at DESC",
     ) catch { _ => return ([], 0) }
     let matched: Vec<FeedEntry> = []
     let ql = std.text.ascii_lower_str(q)
@@ -435,23 +585,32 @@ pub fn PersistentDb.query_logs_page(
         if (!plat_low.is_empty() && plat_low != "all" && std.text.ascii_lower_str(plat) != plat_low) { continue }
         let usr = db_cell_str(rs.cell(i, 3))
         let txt = db_cell_str(rs.cell(i, 4))
-        if (!ql.is_empty() && !use_trigrams) {
-            let hay = std.text.ascii_lower_str("${plat} ${usr} ${txt}")
-            if (!hay.contains(ql)) { continue }
-        }
         let vc = db_cell_str(rs.cell(i, 5))
         let paid_i = db_cell_i64(rs.cell(i, 6))
         if (paid_only && paid_i == 0) { continue }
         let status = db_cell_str(rs.cell(i, 7))
+        let kind_s = db_cell_str(rs.cell(i, 8))
+        let detail_s = db_cell_str(rs.cell(i, 9))
+        let trans_s = db_cell_str(rs.cell(i, 10))
+        if (!ql.is_empty() && !use_trigrams) {
+            let hay = std.text.ascii_lower_str("${plat} ${usr} ${txt} ${trans_s}")
+            if (!hay.contains(ql)) { continue }
+        }
+        let is_stt = std.text.ascii_lower_str(plat.trim()) == "stt" || std.text.ascii_lower_str(kind_s.trim()) == "stt" || std.text.ascii_lower_str(status.trim()) == "stt"
         matched.push(FeedEntry {
             id: id
             time_str: format_epoch_ms_hms(ts)
-            platform: if (plat.is_empty()) { "twitch" } else { plat }
-            user: usr
+            platform: if (is_stt) { "stt" } else if (plat.is_empty()) { "twitch" } else { plat }
+            user: if (is_stt && usr.trim().is_empty()) { "Streamer" } else { usr }
             text: txt
-            voice: if (vc.is_empty()) { "af_heart" } else { vc }
+            badge: if (is_stt) { "STT" } else { "" }
+            voice: if (is_stt) { "-" } else if (vc.is_empty()) { "af_heart" } else { vc }
             is_paid: paid_i != 0
-            status: if (status.is_empty()) { "Spoken" } else { status }
+            status: if (is_stt) { "STT" } else if (status.is_empty()) { "Spoken" } else { status }
+            ts_ms: ts
+            kind: if (is_stt) { "stt" } else { kind_s }
+            outcome_detail: detail_s
+            translated_text: trans_s
         })
     }
     let total = matched.len().to_i64()
@@ -554,6 +713,13 @@ pub struct EventInsertArgs {
     pub status: str
     pub is_paid: bool
     pub now_ms: i64
+    pub kind: str = ""
+    pub outcome_detail: str = ""
+    pub translated_text: str = ""
+    pub source_lang: str = ""
+    pub display_name: str = ""
+    pub user_id: str = ""
+    pub channel: str = ""
 }
 
 pub fn append_event_to_db(db_path: str, args: EventInsertArgs) -> bool needs { std.sys.Fs } {
@@ -561,19 +727,39 @@ pub fn append_event_to_db(db_path: str, args: EventInsertArgs) -> bool needs { s
     let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
     defer { bsqlite.Database.close(move db) }
     init_all_tables(mut db) catch { _ => return false }
-    let spk = if (args.spoken_text.is_empty()) { args.text.clone() } else { args.spoken_text.clone() }
+    let eff_kind = if (!args.kind.trim().is_empty()) {
+        args.kind.trim()
+    } else if (args.is_paid) {
+        "paid"
+    } else {
+        "message"
+    }
+    let spk = if (eff_kind == "stt") {
+        args.spoken_text.clone()
+    } else if (args.spoken_text.is_empty()) {
+        args.text.clone()
+    } else {
+        args.spoken_text.clone()
+    }
     tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
         id: args.id.clone()
         session_id: 1
         created_at: args.now_ms
+        updated_at: args.now_ms
         platform: args.platform.clone()
-        kind: if (args.is_paid) { "paid" } else { "message" }
+        channel: args.channel.clone()
+        kind: eff_kind
         is_paid_event: args.is_paid
+        user_id: args.user_id.clone()
         user_name: args.user.clone()
+        display_name: args.display_name.clone()
         raw_text: args.text.clone()
+        translated_text: args.translated_text.clone()
+        source_lang: args.source_lang.clone()
         spoken_text: spk
         voice_id: args.voice.clone()
         outcome: args.status.clone()
+        outcome_detail: args.outcome_detail.clone()
     }) catch { _ => return false }
     true
 }
@@ -600,7 +786,7 @@ pub fn load_recent_events_from_db(db_path: str, limit: i64) -> Vec<FeedEntry> ne
     init_all_tables(mut db) catch { _ => return out }
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
     let rs = db.query_params(
-        "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome FROM event_logs ORDER BY created_at DESC LIMIT ?",
+        "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome, kind, outcome_detail, translated_text FROM event_logs ORDER BY created_at DESC LIMIT ?",
         params.view_of(),
     ) catch { _ => return out }
     for i in 0..rs.len() {
@@ -612,15 +798,24 @@ pub fn load_recent_events_from_db(db_path: str, limit: i64) -> Vec<FeedEntry> ne
         let vc = db_cell_str(rs.cell(i, 5))
         let paid_i = db_cell_i64(rs.cell(i, 6))
         let status = db_cell_str(rs.cell(i, 7))
+        let kind_s = db_cell_str(rs.cell(i, 8))
+        let detail_s = db_cell_str(rs.cell(i, 9))
+        let trans_s = db_cell_str(rs.cell(i, 10))
+        let is_stt = std.text.ascii_lower_str(plat.trim()) == "stt" || std.text.ascii_lower_str(kind_s.trim()) == "stt" || std.text.ascii_lower_str(status.trim()) == "stt"
         out.push(FeedEntry {
             id: id
             time_str: format_epoch_ms_hms(ts)
-            platform: if (plat.is_empty()) { "twitch" } else { plat }
-            user: usr
+            platform: if (is_stt) { "stt" } else if (plat.is_empty()) { "twitch" } else { plat }
+            user: if (is_stt && usr.trim().is_empty()) { "Streamer" } else { usr }
             text: txt
-            voice: if (vc.is_empty()) { "af_heart" } else { vc }
+            badge: if (is_stt) { "STT" } else { "" }
+            voice: if (is_stt) { "-" } else if (vc.is_empty()) { "af_heart" } else { vc }
             is_paid: paid_i != 0
-            status: if (status.is_empty()) { "Spoken" } else { status }
+            status: if (is_stt) { "STT" } else if (status.is_empty()) { "Spoken" } else { status }
+            ts_ms: ts
+            kind: if (is_stt) { "stt" } else { kind_s }
+            outcome_detail: detail_s
+            translated_text: trans_s
         })
     }
     out
@@ -883,5 +1078,66 @@ test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export
             }
             .None => assert false
         }
+    }
+}
+
+test "wave 3a persistence: STT event insert/update/reload, compaction, and filtered queries" {
+    provide { std.sys.MemFs } {
+        let .Ok(pdb) = PersistentDb.open("/data/stt_persist.db", 1_700_000_000_000) else {
+            assert false
+            return
+        }
+        assert pdb.append_event(EventInsertArgs {
+            id: "stt-1"
+            platform: "stt"
+            user: ""
+            text: "Testing speech"
+            voice: ""
+            status: tc_eventlog.OUTCOME_STT
+            is_paid: false
+            now_ms: 1_700_000_001_000
+            kind: "stt"
+            outcome_detail: "en • 120ms"
+            translated_text: "[ES] Probando voz"
+            source_lang: "en"
+        })
+        assert pdb.update_event_content(
+            "stt-1",
+            "Testing speech recognition.",
+            "[ES] Probando reconocimiento de voz.",
+            "en",
+            "en • 250ms • 2 parts",
+            1_700_000_003_000,
+        )
+        // Reload via query_logs_filtered with show_stt=false (hidden) vs show_stt=true (visible!)
+        let (hidden_rows, hidden_tot) = pdb.query_logs_filtered(tc_eventlog.QueryFilter { show_stt: false, limit: 50, offset: 0 })
+        assert hidden_tot == 0 && hidden_rows.len() == 0u64
+        let (shown_rows, shown_tot) = pdb.query_logs_filtered(tc_eventlog.QueryFilter { show_stt: true, limit: 50, offset: 0 })
+        assert shown_tot == 1 && shown_rows.len() == 1u64
+        assert shown_rows[0].platform == "stt"
+        assert shown_rows[0].kind == "stt"
+        assert shown_rows[0].badge == "STT"
+        assert shown_rows[0].text == "Testing speech recognition."
+        assert shown_rows[0].outcome_detail == "en • 250ms • 2 parts"
+        assert shown_rows[0].translated_text == "[ES] Probando reconocimiento de voz."
+
+        // Historical compaction merges two uncoalesced fragments cleanly
+        assert pdb.append_event(EventInsertArgs {
+            id: "stt-c1", platform: "stt", user: "", text: "I want to", voice: "", status: tc_eventlog.OUTCOME_STT
+            is_paid: false, now_ms: 1_700_000_020_000, kind: "stt", outcome_detail: "en • 100ms", source_lang: "en"
+        })
+        assert pdb.append_event(EventInsertArgs {
+            id: "stt-c2", platform: "stt", user: "", text: "compact this.", voice: "", status: tc_eventlog.OUTCOME_STT
+            is_paid: false, now_ms: 1_700_000_022_000, kind: "stt", outcome_detail: "en • 110ms", source_lang: "en"
+        })
+        let cres = pdb.compact_historical_stt(false)
+        assert cres.merged_groups == 1 && cres.rows_removed == 1
+
+        pdb.close(1_700_000_030_000)
+
+        // Reload via load_recent_events_from_db preserves kind, outcome_detail, translated_text, and STT badge
+        let recent = load_recent_events_from_db("/data/stt_persist.db", 10)
+        assert recent.len() == 2u64
+        assert recent[0].platform == "stt" && recent[0].kind == "stt" && recent[0].badge == "STT"
     }
 }

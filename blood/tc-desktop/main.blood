@@ -153,10 +153,16 @@ fn sync_server_state(
             || st.live_log_presets != s.live_log_presets
             || st.control_api_enabled != s.control_api_enabled
             || st.overlay_token != s.overlay_token
-        let tok_rotated = st.overlay_token != s.overlay_token || st.api_token != s.api_bearer_token
+        let tok_rotated = st.overlay_token != s.overlay_token || st.api_token != s.api_bearer_token || st.cookie_key.len() == 0u64
         if (tok_rotated) {
             tc_ws.rotate_auth_epoch(mut st, tc_ws.generate_overlay_cookie_key())
         }
+        let eff_bind = if (s.server_bind_host.trim().is_empty()) { "127.0.0.1" } else { s.server_bind_host.trim() }
+        let eff_port = normalize_server_port_u16(s.server_port)
+        st.bind_host = eff_bind.clone()
+        st.bind_port = eff_port
+        st.loopback_bound = tc_core_utils.is_loopback_host(eff_bind)
+        st.overlay_designer_enabled = s.overlay_designer_enabled
         st.api.tts_enabled = s.tts_mode != .AlwaysOff
         st.api.output_mode = mode_str
         st.api.paused = s.session.queue.paused
@@ -362,7 +368,12 @@ struct ChatSnapshotResp {
 }
 
 fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, preset: tc_ws.LiveLogPreset) -> (Vec<tc_ws.OverlayFeedItem>, str) needs { http.Client, std.sys.Fs } {
-    let url = "http://127.0.0.1:${port}/api/overlay/chat?preset_id=${preset_id}&token=${token}"
+    let eff_port = normalize_server_port_u16(port)
+    let q: Map<str, str> = Map.new()
+    if (!preset_id.trim().is_empty()) {
+        q.insert("preset_id", preset_id.trim())
+    }
+    let url = tc_ws.build_overlay_url("127.0.0.1", eff_port, token, "/api/overlay/chat", q)
     let http_res: Option<Vec<tc_ws.OverlayFeedItem>> = try {
         let resp = http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?
         let snap = resp.json<ChatSnapshotResp>()?
@@ -382,17 +393,25 @@ fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, pre
     (out, "SQLite")
 }
 
-fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig, db_path: str) -> u8 needs {
+fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig, auth_token: str, db_path: str) -> u8 needs {
     ui.WindowHost, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys,
 } {
     let presets = if (persisted.live_log_presets.len() == 0u64) { tc_ws.default_live_log_presets() } else { persisted.live_log_presets.clone() }
     let preset = tc_ws.resolve_active_preset(presets.view_of(), preset_id)
-    let (init_entries, init_st) = fetch_popout_entries(persisted.server_port, preset.id, persisted.overlay_token, db_path, preset)
+    let eff_port = normalize_server_port_u16(persisted.server_port)
+    let eff_tok = if (!auth_token.trim().is_empty()) {
+        auth_token.trim()
+    } else if (is_legacy_placeholder_overlay_token(persisted.overlay_token)) {
+        ""
+    } else {
+        persisted.overlay_token.trim()
+    }
+    let (init_entries, init_st) = fetch_popout_entries(eff_port, preset.id, eff_tok, db_path, preset)
     let s = PopoutState {
         preset: preset.clone()
         entries: init_entries
-        server_port: persisted.server_port
-        overlay_token: persisted.overlay_token.clone()
+        server_port: eff_port
+        overlay_token: eff_tok.clone()
         status: init_st
     }
     let _ = tc_sherpa.prefer_x11_on_wsl()
@@ -405,8 +424,8 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
     let stop_pop = std.sync.Atomic.new(false)
     let upd_ch = std.sync.Channel.new<(Vec<tc_ws.OverlayFeedItem>, str)>(8)
     let upd_tx = upd_ch.sink()
-    let p_port = persisted.server_port
-    let p_tok = persisted.overlay_token.clone()
+    let p_port = eff_port
+    let p_tok = eff_tok.clone()
     let p_db = db_path.clone()
     let p_preset = preset.clone()
 
@@ -796,6 +815,64 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
     }
 }
 
+pub fn save_shot_png(
+    mut sh: ui.Window,
+    s: DesktopState,
+    out_dir: str,
+    name: str,
+    width: u64,
+    height: u64,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let w = ui.Scene.open<DesktopMsg>(2048, width.to_f32(), height.to_f32())
+    defer w.close()
+    let k1 = w.step_host_with(s, mut sh, draw_desktop)
+    let _ = k1
+    let us = sh.flush_sync(w.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+    let nbytes = width * height * 4u64
+    let px: buf<u8> = std.buf.filled<u8>(nbytes, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+        sh.read_pixels(mut dst)
+    }
+    smoke_print("SCREENSHOT_DIAG: ${name} quads=${sh.core.fb.quads.len()} runs=${sh.core.fb.runs.len()} strokes=${sh.core.fb.strokes.len()} us=${us} got=${got}")
+    if (got != nbytes) {
+        smoke_print("SCREENSHOT_READ_FAIL: ${name} got=${got} expected=${nbytes}")
+        return false
+    }
+    let total_px = width * height
+    let rgba: Vec<u8> = Vec.with_capacity(nbytes)
+    for i: u64 in 0..total_px {
+        let off = i * 4u64
+        // BGRA -> RGBA (opaque alpha for clean screenshot PNGs)
+        rgba.push(px[off + 2u64])
+        rgba.push(px[off + 1u64])
+        rgba.push(px[off + 0u64])
+        rgba.push(255u8)
+    }
+    let img = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: rgba }
+    let png_bytes = image.png_encode(img) catch {
+        _ => {
+            smoke_print("SCREENSHOT_ENCODE_FAIL: ${name}")
+            return false
+        }
+    }
+    let path = "${out_dir}/${name}.png"
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path, png_bytes)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match (wr) {
+        .Ok(()) => {
+            smoke_print("SCREENSHOT_OK: ${path} (${px[2u64]},${px[1u64]},${px[0u64]})")
+            true
+        }
+        .Err(_) => {
+            smoke_print("SCREENSHOT_WRITE_FAIL: ${path}")
+            false
+        }
+    }
+}
+
 fn save_shot_ppm(
     mut sh: ui.Window,
     s: DesktopState,
@@ -919,9 +996,9 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     let ok = true
     let demo = DesktopState.demo()
     demo.active_tab = .Dashboard
-    ok = save_shot_ppm(mut sh, demo, out_dir, "dashboard", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "dashboard", width, height) && ok
     demo.active_tab = .Bot
-    ok = save_shot_ppm(mut sh, demo, out_dir, "bot", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "bot", width, height) && ok
     demo.bot_sub = .ObsStudio
     demo.obs_connected = true
     demo.obs_status = "OBS connected (ws://127.0.0.1:4455)"
@@ -930,40 +1007,40 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     demo.obs_inputs = ["GoXLR Mic", "TownCrier TTS", "Desktop Audio"]
     demo.obs_mic_input = "GoXLR Mic"
     demo.obs_tts_input = "TownCrier TTS"
-    ok = save_shot_ppm(mut sh, demo, out_dir, "bot_obs", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "bot_obs", width, height) && ok
     demo.bot_sub = .ActionsSteps
     demo.active_tab = .Viewers
-    ok = save_shot_ppm(mut sh, demo, out_dir, "viewers", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "viewers", width, height) && ok
     demo.active_tab = .Logs
-    ok = save_shot_ppm(mut sh, demo, out_dir, "logs", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "logs", width, height) && ok
     demo.active_tab = .Settings
     demo.settings_sec = .TtsBlender
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_tts", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "settings_tts", width, height) && ok
     demo.settings_sec = .AudioSpatial
     demo.mic_muted = false
     demo.mic_level = 0.72
     demo.mic_db = -15.0
     demo.mic_vad_speaking = true
     demo.mic_status = "Mic: listening — NVIDIA Broadcast (16 kHz)"
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_audio", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "settings_audio", width, height) && ok
     demo.settings_sec = .SpeechSubtitles
     demo.stt_status_state = "ready"
     demo.stt_status_detail = "Ready • 312 ms"
     demo.stt_history = [
         SttHistoryRow { time_str: "16:45:12", text: "Testing TownCrier speech recognition with Mic Gate Off!", decode_ms: 312 }
     ]
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_stt", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "settings_stt", width, height) && ok
     demo.settings_sec = .Platforms
     demo.platforms[0].oauth_token = "oauth:masked-example"
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_platforms", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "settings_platforms", width, height) && ok
     demo.settings_sec = .Translation
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_translation", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "settings_translation", width, height) && ok
     demo.settings_sec = .SafetyBots
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_safety", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "settings_safety", width, height) && ok
     demo.settings_sec = .Platforms
     demo.toast_msg = "twitch: Room active (#imperial)"
     demo.toast_is_err = false
-    ok = save_shot_ppm(mut sh, demo, out_dir, "toast_overlay", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "toast_overlay", width, height) && ok
 
     demo.toast_msg = ""
     demo.settings_sec = .ObsOverlays
@@ -996,15 +1073,15 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
         }
     ]
     demo.unified_layout = tc_ws.default_unified_layout(demo.plugin_overlay_widgets.view_of())
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_overlays", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "settings_overlays", width, height) && ok
     let _ = demo.overlay_expanded_sections.insert("global_theme")
     let _ = demo.overlay_expanded_sections.insert("style:chat")
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_overlays_style", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "settings_overlays_style", width, height) && ok
 
     demo.active_tab = .Logs
     demo.logs_sub_tab = 0u64
     demo.overlay_expanded_sections.clear()
-    ok = save_shot_ppm(mut sh, demo, out_dir, "logs_presets", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "logs_presets", width, height) && ok
 
     demo.active_tab = .Settings
     demo.settings_sec = .ObsOverlays
@@ -1016,11 +1093,11 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     demo.color_picker_h = 198.0
     demo.color_picker_s = 77.0
     demo.color_picker_v = 97.0
-    ok = save_shot_ppm(mut sh, demo, out_dir, "color_picker_modal", width, height) && ok
+    ok = save_shot_png(mut sh, demo, out_dir, "color_picker_modal", width, height) && ok
     demo.color_picker_open = false
 
     let empty_state = DesktopState.live_init(persisted, [], [], [], [])
-    ok = save_shot_ppm(mut sh, empty_state, out_dir, "dashboard_empty", width, height) && ok
+    ok = save_shot_png(mut sh, empty_state, out_dir, "dashboard_empty", width, height) && ok
 
     if (ok) { 0u8 } else { 1u8 }
 }
@@ -1042,12 +1119,17 @@ pub fn main() -> u8 {
         let cfg_path = blood_config_path_env()
         let db_path = blood_events_db_path_env()
         let bot_state_db_path = blood_bot_state_db_path_env()
+        let plugin_kv_db_path = blood_plugin_kv_db_path_env()
+        let plugins_base_dir = blood_plugins_dir_env()
         let persisted = load_persisted_config_from(cfg_path)
         let saved_bearer = tc_secrets.get_secret(tc_secrets.KEY_REMOTE_BEARER) ?? ""
+        let saved_ws_auth = tc_secrets.get_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) ?? ""
 
+        let cli_minimized = false
         let args = std.os.args()
         for i in 0..args.len() {
             let arg = args[i]
+            if (arg == "--minimized") { cli_minimized = true }
             if (arg == "--smoke") { return run_live_smoke(persisted.remote_url.clone()) }
             if (arg == "--smoke-runtime") { return run_runtime_smoke(persisted.remote_url.clone()) }
             if (arg == "--smoke-stt") { return run_stt_smoke(persisted.remote_url.clone(), saved_bearer.clone()) }
@@ -1061,15 +1143,16 @@ pub fn main() -> u8 {
             }
             if (arg == "--live-log") {
                 let pid = if (i + 1 < args.len()) { args[i + 1].clone() } else { "default-latest-session" }
-                return run_live_log_popout_window(pid, persisted, db_path)
+                return run_live_log_popout_window(pid, persisted, saved_ws_auth, db_path)
             }
         }
 
-        // Single-instance lock (skip for CLI smoke/screenshot runs above)
+        // Single-instance lock scoped per config directory (skip for CLI smoke/screenshot runs above)
         let is_win = tc_sherpa.win_audio_available()
+        let cfg_dir = "${config_base_dir()}/com.github.mrpoundsign.towncrier"
         let lock_path = "${data_base_dir()}/com.github.mrpoundsign.towncrier/towncrier-blood.lock"
         if (is_win) {
-            if (!tc_sherpa.win_single_instance_acquire("Local\\TownCrier-Blood-SingleInstance")) {
+            if (!tc_sherpa.win_single_instance_acquire_for_dir(cfg_dir)) {
                 return 0u8
             }
         } else {
@@ -1084,8 +1167,28 @@ pub fn main() -> u8 {
             }
         }
 
-        // Migrate any legacy plaintext secrets out of blood-config.json into OS keyring (tc-secrets).
+        // Migrate any legacy plaintext secrets & legacy placeholder overlay tokens out of blood-config.json into OS keyring (tc-secrets).
         let legacy_migrated = false
+        if (is_legacy_placeholder_overlay_token(persisted.overlay_token)) {
+            persisted.overlay_token = ""
+            legacy_migrated = true
+        }
+        let ws_auth_tok = saved_ws_auth.clone()
+        if (ws_auth_tok.is_empty()) {
+            let legacy_api_tok = tc_secrets.get_secret(tc_secrets.KEY_API_BEARER) ?? ""
+            if (!legacy_api_tok.trim().is_empty()) {
+                ws_auth_tok = legacy_api_tok.trim()
+                let _ = tc_secrets.set_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, ws_auth_tok)
+            } else if (!persisted.overlay_token.trim().is_empty()) {
+                ws_auth_tok = persisted.overlay_token.trim()
+                let _ = tc_secrets.set_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, ws_auth_tok)
+                persisted.overlay_token = ""
+                legacy_migrated = true
+            }
+        } else if (!persisted.overlay_token.is_empty()) {
+            persisted.overlay_token = ""
+            legacy_migrated = true
+        }
         let tw_oauth = tc_secrets.get_secret(tc_secrets.KEY_TWITCH_OAUTH) ?? ""
         if (tw_oauth.is_empty() && !persisted.twitch_oauth.is_empty()) {
             tw_oauth = persisted.twitch_oauth.clone()
@@ -1127,7 +1230,6 @@ pub fn main() -> u8 {
         let deepl_k = tc_secrets.get_secret(tc_secrets.KEY_DEEPL_API_KEY) ?? ""
         let google_k = tc_secrets.get_secret(tc_secrets.KEY_GOOGLE_API_KEY) ?? ""
         let libre_k = tc_secrets.get_secret(tc_secrets.KEY_LIBRE_API_KEY) ?? ""
-        let api_tok = tc_secrets.get_secret(tc_secrets.KEY_API_BEARER) ?? ""
         let sb_pw = tc_secrets.get_secret(tc_secrets.KEY_SB_WS_PASSWORD) ?? ""
         let mroot = tc_models.default_models_root()
         let whisper_helper_bin = tc_stt.resolve_whisper_helper_path() ?? ""
@@ -1169,9 +1271,10 @@ pub fn main() -> u8 {
         s.deepl_api_key = deepl_k
         s.google_api_key = google_k
         s.libre_api_key = libre_k
-        s.api_bearer_token = api_tok
+        s.overlay_token = ws_auth_tok.clone()
+        s.api_bearer_token = ws_auth_tok
         s.sb_ws_password = sb_pw
-        s.now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        s.now_ms = wall_now_ms()
         let is_win_lan = tc_sherpa.win_audio_available()
         s.lan_ips = discover_lan_ipv4s(is_win_lan)
 
@@ -1183,7 +1286,9 @@ pub fn main() -> u8 {
         defer { sh.close() }
         if (is_win) {
             let _ = tc_sherpa.win_shell_start(true, persisted.hotkey_panic, persisted.hotkey_mode)
-            if (persisted.start_minimized) {
+            let _ = tc_sherpa.win_shell_set_keep_in_tray(s.keep_in_tray_on_close)
+            let _ = tc_sherpa.win_shell_set_panicked(s.session.queue.panicked)
+            if (persisted.start_minimized || cli_minimized) {
                 let _ = tc_sherpa.win_shell_set_visible(false)
             } else if (persisted.win_maximized) {
                 let _ = tc_sherpa.win_shell_maximize()
@@ -1406,7 +1511,7 @@ pub fn main() -> u8 {
             }
             let bp_task = fork {
                 let bp_ev = std.sync.Sink.share(ev_tx)
-                run_bot_plugin_worker(bp_ch, bp_ev, panic_flag, stop_flag)
+                run_bot_plugin_worker(plugins_base_dir.clone(), plugin_kv_db_path.clone(), bp_ch, bp_ev, panic_flag, stop_flag)
                 std.sync.Sink.release(move bp_ev)
             }
             let tts_task = fork {
@@ -1635,8 +1740,9 @@ pub fn main() -> u8 {
                 let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut host_evs, 0u64, 32u64)
                 loop_alive = ui.Window.poll_inputs_with(mut sh, 16u64, mut ev_slice, mut scene, mut s, outline_text, draw_desktop) { mut state, move msg, move cmds =>
                 let was_tick = msg is .Tick
+                let is_quit_msg = msg is .QuitApp
                 if (was_tick) {
-                    state.now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+                    state.now_ms = wall_now_ms()
                     if (use_win && (state.tick_count % 15) == 0) {
                         state.os_idle_ms = tc_sherpa.win_idle_ms()
                     }
@@ -1652,6 +1758,7 @@ pub fn main() -> u8 {
                             let _ = tc_sherpa.win_shell_set_visible(true)
                         }
                         if ((shev & 16) != 0) {
+                            let _ = tc_sherpa.win_shell_allow_close(true)
                             apply_msg(mut state, .QuitApp, mut cmds)
                         }
                         if ((state.tick_count % 120) == 0) {
@@ -1671,11 +1778,21 @@ pub fn main() -> u8 {
                     }
                 }
                 let prev_panic = state.session.queue.panicked
+                let prev_keep_tray = state.keep_in_tray_on_close
                 let prev_tw_tok = if (state.platforms.len() > 0) { state.platforms[0].oauth_token.clone() } else { "" }
+                if (is_quit_msg && is_win) {
+                    let _ = tc_sherpa.win_shell_allow_close(true)
+                }
                 apply_msg(mut state, move msg, mut cmds)
 
+                if (is_win && state.keep_in_tray_on_close != prev_keep_tray) {
+                    let _ = tc_sherpa.win_shell_set_keep_in_tray(state.keep_in_tray_on_close)
+                }
                 let cur_panic = state.session.queue.panicked
                 panic_flag.store(cur_panic, .Release)
+                if (is_win && cur_panic != prev_panic) {
+                    let _ = tc_sherpa.win_shell_set_panicked(cur_panic)
+                }
                 if (cur_panic && !prev_panic) {
                     let _ = skip_epoch.fetch_add(1u64, .AcqRel)
                     if (use_win) { tc_sherpa.win_flush() }
@@ -1726,6 +1843,7 @@ pub fn main() -> u8 {
                             .ObsSetMute { input_name, muted } => { let _ = obs_cmd_tx.try_send(.SetInputMute { input_name: input_name.clone(), muted: muted }) }
                             .ObsToggleRecord => { let _ = obs_cmd_tx.try_send(.ToggleRecord) }
                             .ObsToggleStream => { let _ = obs_cmd_tx.try_send(.ToggleStream) }
+                            .ObsCmd(oc) => { let _ = obs_cmd_tx.try_send(oc.clone()) }
                             .UpdateVadConfig { mode_idx, threshold_db, duck_level, hangover_ms } => {
                                 vad_mode_atom.store(mode_idx, .Release)
                                 vad_thresh_db_bits.store(std.f32.to_bits(threshold_db), .Release)
@@ -1927,8 +2045,38 @@ pub fn main() -> u8 {
                                 if (is_win) {
                                     tc_sherpa.win_shell_stop()
                                     let _ = tc_sherpa.win_shell_start(enable_tray, panic_spec, mode_spec)
+                                    let _ = tc_sherpa.win_shell_set_keep_in_tray(state.keep_in_tray_on_close)
+                                    let _ = tc_sherpa.win_shell_set_panicked(state.session.queue.panicked)
                                 }
                             }
+                            .GenerateOverlayAuthToken => {
+                                let tok = tc_ws.generate_auth_token(32u64)
+                                let _ = tc_secrets.set_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, tok)
+                                let _ = tc_secrets.set_secret(tc_secrets.KEY_API_BEARER, tok)
+                                apply_backend_event(mut state, .OverlayAuthTokenGenerated(tok))
+                            }
+                            .AppendSttEvent(args) => { let _ = db_tx.try_send(.AppendEvent(args.clone())) }
+                            .UpdateSttEvent { id, raw_text, translated_text, source_lang, outcome_detail, updated_at, fallback_args } => {
+                                let _ = db_tx.try_send(.UpdateEventContent {
+                                    id: id.clone()
+                                    raw_text: raw_text.clone()
+                                    translated_text: translated_text.clone()
+                                    source_lang: source_lang.clone()
+                                    outcome_detail: outcome_detail.clone()
+                                    updated_at: updated_at
+                                    fallback_args: .Some(fallback_args.clone())
+                                })
+                            }
+                            .CompactHistoricalStt => { let _ = db_tx.try_send(.CompactHistoricalStt) }
+                            .QueryLogsFiltered(f) => { let _ = db_tx.try_send(.QueryLogsFiltered(f.clone())) }
+                            .FetchCuratedCatalog => { let _ = bp_tx.try_send(.FetchCuratedCatalog) }
+                            .InstallCuratedPlugin(rel) => { let _ = bp_tx.try_send(.InstallCuratedPlugin(rel.clone())) }
+                            .UninstallCuratedPlugin { uuid, is_wasm } => { let _ = bp_tx.try_send(.UninstallCuratedPlugin { uuid: uuid.clone(), is_wasm: is_wasm }) }
+                            .RenderPluginView { plugin_id, view_id } => { let _ = bp_tx.try_send(.RenderPluginView { plugin_id: plugin_id.clone(), view_id: view_id.clone() }) }
+                            .TriggerPluginAction { plugin_uuid, action_id, args_json } => { let _ = bp_tx.try_send(.TriggerPluginAction { plugin_uuid: plugin_uuid.clone(), action_id: action_id.clone(), args_json: args_json.clone() }) }
+                            .BotPauseQueue(q) => { let _ = bp_tx.try_send(.PauseBotQueue(q.clone())) }
+                            .BotResumeQueue(q) => { let _ = bp_tx.try_send(.ResumeBotQueue(q.clone())) }
+                            .BotClearQueue(q) => { let _ = bp_tx.try_send(.ClearBotQueue(q.clone())) }
                             .CopyToClipboard(txt) => copy_text_to_clipboard(is_win, txt)
                             .OpenExternalUrl(url) => open_external_url(is_win, url)
                             .LaunchLiveLogPopout(pid) => launch_live_log_popout(is_win, pid)
@@ -1986,6 +2134,12 @@ pub fn main() -> u8 {
                             })
                             got_inbound = true
                         }
+                        .Ok(.TriggerPluginAction { plugin_uuid, action_id, args_json }) => {
+                            let _ = bp_tx.try_send(.TriggerPluginAction {
+                                plugin_uuid: plugin_uuid, action_id: action_id, args_json: args_json
+                            })
+                            got_inbound = true
+                        }
                         _ => break
                     }
                 }
@@ -2021,6 +2175,15 @@ pub fn main() -> u8 {
                                         std.sync.Shared.with_mutex(server_state) { mut st =>
                                             st.now_speaking_active = false
                                             st.overlay_rev += 1u64
+                                        }
+                                    } else if (other is .PluginOverlayAssetLoaded { plugin_uuid, asset_path, content_type, body }) {
+                                        let akey = "${plugin_uuid}:${asset_path}"
+                                        let ct = content_type.clone()
+                                        let bd = body.clone()
+                                        std.sync.Shared.with_mutex(server_state) { mut st =>
+                                            st.plugin_assets_mem.insert(akey, tc_ws.PluginOverlayAsset {
+                                                content_type: ct, body: bd
+                                            })
                                         }
                                     } else if (other is .PluginOverlayBroadcast { plugin_uuid, event_name, payload_json }) {
                                         let pu = plugin_uuid.clone()
@@ -2061,6 +2224,9 @@ pub fn main() -> u8 {
                     std.sync.Shared.with_mutex(twitch_token_shared) { mut t => t = cur_tw_tok.clone() }
                 }
                 // Immediately flush audio if a voice trigger flipped panic active during ev_ch drain.
+                if (state.session.queue.panicked != pre_ev_panic && is_win) {
+                    let _ = tc_sherpa.win_shell_set_panicked(state.session.queue.panicked)
+                }
                 if (state.session.queue.panicked && !pre_ev_panic) {
                     panic_flag.store(true, .Release)
                     let _ = skip_epoch.fetch_add(1u64, .AcqRel)

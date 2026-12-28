@@ -93,15 +93,13 @@ pub fn run_avatar_worker(
                 }
                 if (target_url.is_empty() && plat == "twitch") {
                     let tw_tok = std.sync.Shared.with_mutex(twitch_token_shared) { mut t => t.clone() }
-                    if (!tw_tok.trim().is_empty()) {
-                        if (tc_platforms.helix_resolve_user_profile("", tw_tok, usr) is .Ok((_id, img_u))) {
-                            target_url = img_u
-                        }
+                    let img_u = tc_platforms.resolve_twitch_avatar_url(tc_platforms.TWITCH_CLIENT_ID, tw_tok, usr)
+                    if (!img_u.is_empty()) {
+                        target_url = img_u
                     }
                 } else if (target_url.is_empty() && plat == "kick") {
-                    let ch_slug = if (!channel.trim().is_empty()) { channel.trim() } else { usr.clone() }
-                    let img_u = tc_platforms.resolve_kick_user_avatar("https://kick.com", ch_slug)
-                    if (!img_u.is_empty() && ch_slug == usr) {
+                    let img_u = tc_platforms.resolve_kick_viewer_avatar("https://kick.com", channel.trim(), usr)
+                    if (!img_u.is_empty()) {
                         target_url = img_u
                     }
                 }
