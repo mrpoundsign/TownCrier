@@ -22,8 +22,34 @@ CREATE TABLE IF NOT EXISTS plugin_kv_v2 (
 CREATE INDEX IF NOT EXISTS idx_plugin_kv_v2_prefix ON plugin_kv_v2(plugin_uuid, key);
 """
 
+pub enum EventLogBridgeReq {
+    QueryEvents {
+        filter: tc_eventlog.QueryFilter
+        reply: std.sync.Sink<Result<tc_eventlog.QueryResult, str>>
+    }
+    ListSessions {
+        limit: i64
+        reply: std.sync.Sink<Result<Vec<tc_eventlog.FullStreamSessionRow>, str>>
+    }
+}
+
+pub fn release_eventlog_bridge_req(move req: EventLogBridgeReq) {
+    match (move req) {
+        .QueryEvents { reply, .. } => std.sync.Sink.release(move reply)
+        .ListSessions { reply, .. } => std.sync.Sink.release(move reply)
+    }
+}
+
+fn release_eventlog_rpc_tx_opt(move o: Option<std.sync.Sink<EventLogBridgeReq>>) {
+    match (move o) {
+        .Some(tx) => std.sync.Sink.release(move tx)
+        .None => ()
+    }
+}
+
 pub linear struct PluginKvStore {
     pub db: bsqlite.Database
+    pub eventlog_rpc_tx: Option<std.sync.Sink<EventLogBridgeReq>> = .None
 }
 
 fn validate_kv_key(plugin_uuid: str, key: str) -> Option<tc_proto.APIError> {
@@ -52,18 +78,24 @@ pub fn PluginKvStore.open_memory() -> PluginKvStore needs { std.sys.Fs } fails {
     let db = bsqlite.Database.open_memory_rw()?
     errdefer bsqlite.Database.close(move db)
     let _ = db.exec(KV_V2_SCHEMA_SQL)?
-    PluginKvStore { db: move db }
+    PluginKvStore { db: move db, eventlog_rpc_tx: .None }
 }
 
 pub fn PluginKvStore.open_file(path: str) -> PluginKvStore needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     let _ = db.exec(KV_V2_SCHEMA_SQL)?
-    PluginKvStore { db: move db }
+    PluginKvStore { db: move db, eventlog_rpc_tx: .None }
+}
+
+pub fn PluginKvStore.set_eventlog_rpc_tx(mut kv: PluginKvStore, move tx: std.sync.Sink<EventLogBridgeReq>) {
+    let prev = std.mem.replace(mut kv.eventlog_rpc_tx, .Some(move tx))
+    release_eventlog_rpc_tx_opt(move prev)
 }
 
 pub fn PluginKvStore.close(move s: PluginKvStore) needs { std.sys.Fs } {
-    let PluginKvStore { db } = move s
+    let PluginKvStore { db, eventlog_rpc_tx } = move s
+    release_eventlog_rpc_tx_opt(move eventlog_rpc_tx)
     bsqlite.Database.close(move db)
 }
 

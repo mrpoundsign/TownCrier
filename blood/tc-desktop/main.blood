@@ -1270,6 +1270,8 @@ pub fn main() -> u8 {
         let cmd_tx = cmd_ch.sink()
         let db_ch = std.sync.Channel.new<DbCmd>(256)
         let db_tx = db_ch.sink()
+        let evlog_rpc_ch = std.sync.Channel.new<tc_pluginhost.EventLogBridgeReq>(32u64)
+        let evlog_rpc_tx = evlog_rpc_ch.sink()
         let bp_ch = std.sync.Channel.new<BotPluginCmd>(64)
         let bp_tx = bp_ch.sink()
         let save_dlg_ch = std.sync.Channel.new<Option<SaveFileDialogJob>>(16)
@@ -1482,13 +1484,14 @@ pub fn main() -> u8 {
             }
             let db_task = fork {
                 let d_ev = std.sync.Sink.share(ev_tx)
-                run_db_worker(init_cfg.events_db_path.clone(), bot_state_db_path.clone(), db_ch, d_ev, stop_flag)
+                run_db_worker(init_cfg.events_db_path.clone(), bot_state_db_path.clone(), db_ch, evlog_rpc_ch, d_ev, stop_flag)
                 std.sync.Sink.release(move d_ev)
             }
             let bp_task = fork {
                 let bp_ev = std.sync.Sink.share(ev_tx)
                 let bp_meta = std.sync.Sink.share(plugin_meta_tx)
                 let bp_srv = server_state.share()
+                let bp_evlog_tx = std.sync.Sink.share(evlog_rpc_tx)
                 let plugin_exports_dir = "${plugins_base_dir}/exports"
                 let plugin_settings_dir = "${plugins_base_dir}/settings"
                 run_bot_plugin_worker(
@@ -1500,6 +1503,7 @@ pub fn main() -> u8 {
                     init_plugin_host_cfg.clone(),
                     bp_srv,
                     bp_ch,
+                    move bp_evlog_tx,
                     bp_ev,
                     bp_meta,
                     panic_flag,
@@ -2361,6 +2365,7 @@ pub fn main() -> u8 {
         s.pending_plugin_image_releases.clear()
         std.sync.Sink.release(move cmd_tx)
         std.sync.Sink.release(move db_tx)
+        std.sync.Sink.release(move evlog_rpc_tx)
         std.sync.Sink.release(move bp_tx)
         std.sync.Sink.release(move save_dlg_tx)
         std.sync.Sink.release(move plugin_meta_tx)
@@ -2382,6 +2387,7 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move obs_ctrl_tx)
         std.sync.Channel.release(move cmd_ch)
         std.sync.Channel.release(move db_ch)
+        std.sync.Channel.close_drain(move evlog_rpc_ch) { move req => fail_eventlog_bridge_req(move req, "event log db closed") }
         std.sync.Channel.release(move bp_ch)
         std.sync.Channel.release(move save_dlg_ch)
         std.sync.Channel.release(move plugin_meta_ch)
