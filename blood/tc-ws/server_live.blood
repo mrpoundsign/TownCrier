@@ -41,6 +41,8 @@ pub struct LiveServerState {
     pub sb_ws_password: str = ""
     pub active_subtitle: str = ""
     pub subtitle_visible: bool = false
+    pub subtitle_is_partial: bool = false
+    pub subtitle_speaking: bool = false
     pub now_speaking_user: str = ""
     pub now_speaking_text: str = ""
     pub now_speaking_voice: str = ""
@@ -127,6 +129,8 @@ struct PluginActionReqBody {
 struct SubtitleResp {
     pub text: str
     pub visible: bool
+    pub is_partial: bool = false
+    pub speaking: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -923,7 +927,12 @@ fn build_chat_overlay_snapshot_json(st: LiveServerState, preset_id_override: str
 
 fn build_overlay_sse_state_json(st: LiveServerState) -> str {
     let chat_j = build_chat_overlay_snapshot_json(st, "")
-    let sub_j = std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
+    let sub_j = std.json.encode(SubtitleResp {
+        text: st.active_subtitle.clone()
+        visible: st.subtitle_visible
+        is_partial: st.subtitle_is_partial
+        speaking: st.subtitle_speaking
+    })
     let tts_j = std.json.encode(NowSpeakingResp {
         active: st.now_speaking_active
         user: st.now_speaking_user.clone()
@@ -1263,7 +1272,16 @@ fn accept_http_client(
             if (!ok) {
                 (false, "", 0u64, 0u64, 0u64, ep)
             } else if (is_sub) {
-                (true, std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }), st.subtitle_rev, st.style_rev, st.plugin_rev, ep)
+                (
+                    true,
+                    std.json.encode(SubtitleResp {
+                        text: st.active_subtitle.clone()
+                        visible: st.subtitle_visible
+                        is_partial: st.subtitle_is_partial
+                        speaking: st.subtitle_speaking
+                    }),
+                    st.subtitle_rev, st.style_rev, st.plugin_rev, ep,
+                )
             } else {
                 (true, build_overlay_sse_state_json(st), st.overlay_rev, st.style_rev, st.plugin_rev, ep)
             }
@@ -2098,7 +2116,14 @@ fn accept_http_client(
     } else if (req.method == "GET" && (req.path == "/api/overlay/subtitle" || req.path == "/api/overlay/subtitles")) {
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
             let (ok, _vq, _mb, _ep) = check_overlay_read_auth_state(st, req, now_unix)
-            let j = if (ok) { std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }) } else { "" }
+            let j = if (ok) {
+                std.json.encode(SubtitleResp {
+                    text: st.active_subtitle.clone()
+                    visible: st.subtitle_visible
+                    is_partial: st.subtitle_is_partial
+                    speaking: st.subtitle_speaking
+                })
+            } else { "" }
             (ok, j)
         }
         if (!allowed) {
@@ -2138,7 +2163,12 @@ fn pump_sse_clients(
 ) needs { std.sys.Net } {
     if (sse_clients.len() == 0u64) { return }
     let (ov_rev, sub_rev, s_rev, p_rev, cur_epoch, ov_json, sub_json) = std.sync.Shared.with_mutex(shared) { mut st =>
-        let sj = std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
+        let sj = std.json.encode(SubtitleResp {
+            text: st.active_subtitle.clone()
+            visible: st.subtitle_visible
+            is_partial: st.subtitle_is_partial
+            speaking: st.subtitle_speaking
+        })
         (st.overlay_rev, st.subtitle_rev, st.style_rev, st.plugin_rev, st.auth_epoch, build_overlay_sse_state_json(st), sj)
     }
     let old = std.mem.take(mut sse_clients)
@@ -2493,6 +2523,22 @@ test "live control server: tokenless default, #277 split tokens, origin/CSP/sand
             assert s_open_ov.contains("200 OK") && s_open_ov.contains("TownCrier Unified Overlay")
             let s_open_api = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
             assert s_open_api.contains("200 OK")
+            let s_open_sub = http_roundtrip(addr, "GET /api/overlay/subtitle HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert s_open_sub.contains("200 OK") && s_open_sub.contains("\"is_partial\":false") && s_open_sub.contains("\"speaking\":false")
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.active_subtitle = "Live partial..."
+                st.subtitle_visible = true
+                st.subtitle_is_partial = true
+                st.subtitle_speaking = true
+                st.subtitle_rev += 1u64
+            }
+            let s_part_sub = http_roundtrip(addr, "GET /api/overlay/subtitle HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert s_part_sub.contains("200 OK") && s_part_sub.contains("\"is_partial\":true") && s_part_sub.contains("\"speaking\":true")
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.active_subtitle = "Hello OBS"
+                st.subtitle_is_partial = false
+                st.subtitle_speaking = false
+            }
             // Even in tokenless mode, Origin: null is rejected on /api/* and on plugin GET without capability token!
             let s_null_api = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\n\r\n")
             assert s_null_api.contains("403 Forbidden")

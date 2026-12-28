@@ -237,6 +237,7 @@ pub struct SttUtterance {
     pub samples: Vec<f32> = []
     pub sample_rate: u32 = 16000u32
     pub captured_at_ms: i64 = 0
+    pub is_partial: bool = false
 }
 
 @derive(Eq, Show)
@@ -602,10 +603,69 @@ fn translate_via_configured_providers(
     .Err(last_err)
 }
 
+fn silero_min_silence_s(pause_ms_raw: u64) -> f32 {
+    let base = if (pause_ms_raw == 0u64) { 450u64 } else { pause_ms_raw }
+    let clamped = std.num.clamp<u64>(base, 150u64, 5000u64)
+    clamped.to_f32() / 1000.0f32
+}
+
+fn try_init_silero_vad(vad_model_path: str, pause_ms: u64) -> bool needs { tc_sherpa.SherpaSys, tc_proc.ProcSys } {
+    if (vad_model_path.is_empty() || !tc_proc.file_exists(vad_model_path)) {
+        return false
+    }
+    let min_sil_s = silero_min_silence_s(pause_ms)
+    tc_sherpa.vad_init(vad_model_path, 0.5, min_sil_s, 0.15, 12.0, 16000, 1)
+}
+
+fn reset_mic_stt_state(
+    mut endpoint: tc_stt.SttEndpointState,
+    mut vad_preroll: tc_stt.VadPreRollRing,
+    mut partial_acc: tc_stt.PartialAccumulator,
+    silero_active: bool,
+) needs { tc_sherpa.SherpaSys } {
+    endpoint.reset()
+    vad_preroll.reset()
+    partial_acc.reset(true)
+    if (silero_active) { tc_sherpa.vad_reset() }
+}
+
+fn sync_silero_vad_state(
+    vad_model_path: str,
+    stt_pause_ms_atom: std.sync.Atomic<u64>,
+    mut active_pause_ms: u64,
+    mut silero_active: bool,
+    mut last_vad_probe_ms: i64,
+    mut endpoint: tc_stt.SttEndpointState,
+    mut vad_preroll: tc_stt.VadPreRollRing,
+    mut partial_acc: tc_stt.PartialAccumulator,
+    now_ms: i64,
+) needs { tc_sherpa.SherpaSys, tc_proc.ProcSys } {
+    if (vad_model_path.is_empty()) { return }
+    let want_pause_ms = stt_pause_ms_atom.load(.Relaxed)
+    if (silero_active) {
+        if (want_pause_ms != active_pause_ms) {
+            active_pause_ms = want_pause_ms
+            silero_active = try_init_silero_vad(vad_model_path, active_pause_ms)
+            reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+        }
+    } else if (now_ms - last_vad_probe_ms >= 2000) {
+        last_vad_probe_ms = now_ms
+        if (tc_proc.file_exists(vad_model_path)) {
+            active_pause_ms = want_pause_ms
+            silero_active = try_init_silero_vad(vad_model_path, active_pause_ms)
+            if (silero_active) {
+                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+            }
+        }
+    }
+}
+
 fn process_mic_chunk(
     chunk: [f32],
     mut gate: tc_stt.MicGateState,
     mut endpoint: tc_stt.SttEndpointState,
+    mut vad_preroll: tc_stt.VadPreRollRing,
+    mut partial_acc: tc_stt.PartialAccumulator,
     duck_bits: std.sync.Atomic<u32>,
     vad_pause_flag: std.sync.Atomic<bool>,
     vad_mode_atom: std.sync.Atomic<u64>,
@@ -636,9 +696,43 @@ fn process_mic_chunk(
 
     // Independent STT endpoint detector: NEVER disabled by MicGate mode == .Off!
     let stt_on = stt_enabled_atom.load(.Relaxed)
-    let utt_opt: Option<Vec<f32>> = if (silero_active && stt_on) {
+    let stt_speaking = false
+    if (silero_active && stt_on) {
+        // Append to offset-indexed pre-roll history BEFORE vad_accept (matching Go SherpaSegmenter).
+        vad_preroll.append(chunk)
         let _ = tc_sherpa.vad_accept(chunk)
-        tc_sherpa.vad_pop_segment()
+        let cur_speech = tc_sherpa.vad_is_speech()
+        partial_acc.append_chunk(chunk, cur_speech)
+
+        // Drain ALL ready finalized segments with exact 300ms pre-roll prepended.
+        let emitted_final = false
+        while (tc_sherpa.vad_pop_segment_with_start() is .Some((seg_start, seg))) {
+            if (seg.len() > 0u64) {
+                let with_pre = vad_preroll.prepend_to_segment(seg_start, seg.view_of())
+                if (with_pre.len() > 0u64) {
+                    emitted_final = true
+                    let _ = stt_tx.try_send(SttUtterance {
+                        samples: with_pre
+                        sample_rate: 16000u32
+                        captured_at_ms: now_ms
+                        is_partial: false
+                    })
+                }
+            }
+        }
+
+        let after_speech = tc_sherpa.vad_is_speech()
+        stt_speaking = after_speech
+        if (partial_acc.finish_step(emitted_final, after_speech) is .Some(snap)) {
+            if (snap.len() > 0u64) {
+                let _ = stt_tx.try_send(SttUtterance {
+                    samples: snap
+                    sample_rate: 16000u32
+                    captured_at_ms: now_ms
+                    is_partial: true
+                })
+            }
+        }
     } else {
         let stt_cfg = tc_stt.SttEndpointConfig {
             enabled: stt_on
@@ -646,22 +740,36 @@ fn process_mic_chunk(
             phrase_pause_ms: stt_pause_ms_atom.load(.Relaxed).to_i64()
             preroll_ms: 300
             max_utterance_ms: 12000
-            min_speech_ms: 250
+            min_speech_ms: 150
         }
-        endpoint.push_chunk(stt_cfg, chunk, 16000u32, now_ms)
+        let utt_opt = endpoint.push_chunk(stt_cfg, chunk, 16000u32, now_ms)
+        stt_speaking = endpoint.in_speech
+        if (stt_on) {
+            let emitted_final = utt_opt is .Some(_)
+            partial_acc.append_chunk(chunk, stt_speaking || emitted_final)
+            if (utt_opt is .Some(samples)) {
+                let _ = stt_tx.try_send(SttUtterance {
+                    samples: samples
+                    sample_rate: 16000u32
+                    captured_at_ms: now_ms
+                    is_partial: false
+                })
+            }
+            if (partial_acc.finish_step(emitted_final, stt_speaking) is .Some(snap)) {
+                if (snap.len() > 0u64) {
+                    let _ = stt_tx.try_send(SttUtterance {
+                        samples: snap
+                        sample_rate: 16000u32
+                        captured_at_ms: now_ms
+                        is_partial: true
+                    })
+                }
+            }
+        }
     }
-    let stt_speaking = if (silero_active && stt_on) { tc_sherpa.vad_is_speech() } else { endpoint.in_speech }
+
     let any_speaking = gate_speaking || stt_speaking
     push_ev(ev_tx, .MicLevel { rms: rms, peak: peak, speaking: any_speaking })
-
-    if (utt_opt is .Some(samples)) {
-        // Non-blocking send so HTTP transcription never stalls mic capture, VU, or ducking!
-        let _ = stt_tx.try_send(SttUtterance {
-            samples: samples
-            sample_rate: 16000u32
-            captured_at_ms: now_ms
-        })
-    }
 }
 
 pub fn run_mic_worker(
@@ -684,20 +792,37 @@ pub fn run_mic_worker(
     let use_win = tc_sherpa.win_audio_available()
     let win_mic_active = false
     let rec_opt: Option<tc_audio.PulseRecorder> = .None
-    let chunk: Vec<f32> = Vec.with_capacity(1024)
+    let chunk: Vec<f32> = Vec.with_capacity(2048)
+    let win_scratch: Vec<f32> = Vec.filled(2048, 0.0f32)
     let gate = tc_stt.MicGateState {}
     let endpoint = tc_stt.SttEndpointState.new(16000u32, 300)
-    let silero_active = !vad_model_path.is_empty() && tc_proc.file_exists(vad_model_path) && tc_sherpa.vad_init(vad_model_path, 0.5, 0.45, 0.25, 12.0, 16000, 1)
+    let vad_preroll = tc_stt.VadPreRollRing.new(16000u32, tc_stt.DEFAULT_VAD_PREROLL_MS, tc_stt.DEFAULT_MAX_SPEECH_SEC)
+    let partial_acc = tc_stt.PartialAccumulator.new(16000u32, 150, tc_stt.DEFAULT_PARTIAL_STEP_MS, tc_stt.DEFAULT_MAX_SPEECH_SEC)
+    let active_pause_ms = stt_pause_ms_atom.load(.Relaxed)
+    let silero_active = try_init_silero_vad(vad_model_path, active_pause_ms)
+    let last_vad_probe_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    let prev_stt_on = stt_enabled_atom.load(.Relaxed)
 
     while (!stop_flag.load(.Relaxed)) {
+        let loop_now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        let cur_stt_on = stt_enabled_atom.load(.Relaxed)
+        if (prev_stt_on && !cur_stt_on) {
+            reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
+        }
+        prev_stt_on = cur_stt_on
+        sync_silero_vad_state(
+            vad_model_path, stt_pause_ms_atom,
+            mut active_pause_ms, mut silero_active, mut last_vad_probe_ms,
+            mut endpoint, mut vad_preroll, mut partial_acc, loop_now_ms,
+        )
+
         if (use_win) {
             match (win_mic_rx.try_recv()) {
                 .Ok(.Some(src_name)) => {
                     let dev_lbl = if (src_name.is_empty()) { "default" } else { src_name.clone() }
                     if (tc_sherpa.win_mic_open(src_name, 16000u32)) {
                         win_mic_active = true
-                        endpoint.reset()
-                        if (silero_active) { tc_sherpa.vad_reset() }
+                        reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
                         push_ev(ev_tx, .MicStatus { detail: "Mic: listening — ${dev_lbl} (16 kHz)" })
                     } else {
                         win_mic_active = false
@@ -707,8 +832,7 @@ pub fn run_mic_worker(
                 .Ok(.None) => {
                     tc_sherpa.win_mic_close()
                     win_mic_active = false
-                    endpoint.reset()
-                    if (silero_active) { tc_sherpa.vad_reset() }
+                    reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
                     duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                     vad_pause_flag.store(false, .Release)
                     push_ev(ev_tx, .MicLevel { rms: 0.0, peak: 0.0, speaking: false })
@@ -721,34 +845,35 @@ pub fn run_mic_worker(
                 std.sys.Clock.sleep(std.time.millis(50))
                 continue
             }
-            if (!tc_sherpa.win_mic_read(mut chunk)) {
+            if (!tc_sherpa.win_mic_read_into(mut chunk, mut win_scratch)) {
                 win_mic_active = false
-                endpoint.reset()
-                if (silero_active) { tc_sherpa.vad_reset() }
+                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
                 duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                 vad_pause_flag.store(false, .Release)
                 push_ev(ev_tx, .MicStatus { detail: "Mic: disconnected" })
                 continue
             }
             if (chunk.len() == 0) {
-                std.sys.Clock.sleep(std.time.millis(15))
+                // win_mic_read_into already waited on Win32 CALLBACK_EVENT (up to 20ms) — zero extra polling sleep!
                 continue
             }
             let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-            process_mic_chunk(chunk.view_of(), mut gate, mut endpoint, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, silero_active, now_ms)
+            process_mic_chunk(
+                chunk.view_of(), mut gate, mut endpoint, mut vad_preroll, mut partial_acc,
+                duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom,
+                stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, silero_active, now_ms,
+            )
             continue
         }
 
         match (rec_rx.try_recv()) {
             .Ok(.Some(next_r)) => {
-                endpoint.reset()
-                if (silero_active) { tc_sherpa.vad_reset() }
+                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
                 close_rec_opt(std.mem.replace(mut rec_opt, .Some(move next_r)))
                 push_ev(ev_tx, .MicStatus { detail: "Mic: listening (16 kHz)" })
             }
             .Ok(.None) => {
-                endpoint.reset()
-                if (silero_active) { tc_sherpa.vad_reset() }
+                reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
                 close_rec_opt(std.mem.replace(mut rec_opt, .None))
                 duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                 vad_pause_flag.store(false, .Release)
@@ -765,8 +890,7 @@ pub fn run_mic_worker(
                 let ok = r.read_chunk(mut chunk)
                 if (!ok) {
                     tc_audio.PulseRecorder.close(move r)
-                    endpoint.reset()
-                    if (silero_active) { tc_sherpa.vad_reset() }
+                    reset_mic_stt_state(mut endpoint, mut vad_preroll, mut partial_acc, silero_active)
                     push_ev(ev_tx, .MicStatus { detail: "Mic: disconnected" })
                     duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                     vad_pause_flag.store(false, .Release)
@@ -778,7 +902,11 @@ pub fn run_mic_worker(
                     continue
                 }
                 let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-                process_mic_chunk(chunk.view_of(), mut gate, mut endpoint, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, silero_active, now_ms)
+                process_mic_chunk(
+                    chunk.view_of(), mut gate, mut endpoint, mut vad_preroll, mut partial_acc,
+                    duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom,
+                    stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, silero_active, now_ms,
+                )
             }
             .None => std.sys.Clock.sleep(std.time.millis(50))
         }
@@ -788,6 +916,39 @@ pub fn run_mic_worker(
         tc_sherpa.win_mic_close()
     }
     close_rec_opt(move rec_opt)
+}
+
+// Prioritizes finalized utterances (FIFO) over live partials (latest-wins), dropping superseded partials.
+struct SttBatchQueue {
+    finals: Vec<SttUtterance> = []
+    latest_partial: Option<SttUtterance> = .None
+}
+
+fn SttBatchQueue.push(mut q: SttBatchQueue, move utt: SttUtterance) {
+    if (!utt.is_partial) {
+        q.finals.push(move utt)
+        q.latest_partial = .None
+    } else {
+        q.latest_partial = .Some(move utt)
+    }
+}
+
+fn SttBatchQueue.pop_next(mut q: SttBatchQueue) -> Option<SttUtterance> {
+    if (q.finals.len() > 0u64) {
+        let old = std.mem.take(mut q.finals)
+        let first_opt: Option<SttUtterance> = .None
+        let rest: Vec<SttUtterance> = Vec.with_capacity(old.len() - 1u64)
+        for item in move old {
+            if (first_opt is .None) {
+                first_opt = .Some(move item)
+            } else {
+                rest.push(move item)
+            }
+        }
+        q.finals = rest
+        return first_opt
+    }
+    std.mem.replace(mut q.latest_partial, .None)
 }
 
 // Dedicated async Whisper STT worker with automatic LAN <-> Local failover
@@ -806,10 +967,23 @@ pub fn run_stt_worker(
     let active_whisper_model = ""
     let onnx_stt_ready = false
     let prev_remote_enabled = std.sync.Shared.with_mutex(cfg.local_cfg_shared) { mut lc => lc.remote_enabled }
+    let batch_q = SttBatchQueue {}
 
     while (!stop_flag.load(.Relaxed)) {
-        match (stt_rx.try_recv()) {
-            .Ok(utt) => {
+        // Drain all queued STT items and prioritize finalized utterances over partials.
+        let ch_closed = false
+        while (true) {
+            match (stt_rx.try_recv()) {
+                .Ok(item) => batch_q.push(item.clone())
+                .Err(.Empty) => break
+                .Err(.Closed) => { ch_closed = true; break }
+            }
+        }
+        match (batch_q.pop_next()) {
+            .Some(utt) => {
+                if (utt.is_partial && !subtitles_enabled.load(.Relaxed)) {
+                    continue
+                }
                 let rurl = std.sync.Shared.with_mutex(cfg.remote_url_shared) { mut u => u.clone() }
                 let bearer = std.sync.Shared.with_mutex(cfg.remote_bearer_shared) { mut b => b.clone() }
                 let langs = std.sync.Shared.with_mutex(cfg.spoken_langs_shared) { mut l => l.clone() }
@@ -834,14 +1008,18 @@ pub fn run_stt_worker(
                     ""
                 }
                 let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-                push_ev(ev_tx, .SttStatus { state: "transcribing", detail: "Transcribing...", decode_ms: 0, is_err: false })
+                if (!utt.is_partial) {
+                    push_ev(ev_tx, .SttStatus { state: "transcribing", detail: "Transcribing...", decode_ms: 0, is_err: false })
+                }
                 let t0_ns = std.sys.Clock.now()
                 let got_text = ""
                 let prov_lbl = ""
                 let last_err = ""
+                let skip_local_for_partial = false
 
                 // 1. Prefer LAN GPU when enabled and circuit breaker allows
                 if (lcfg.remote_enabled && !rurl.trim().is_empty() && lan_cb.allow(now_ms)) {
+                    let max_retries = if (utt.is_partial) { 0u64 } else { 12u64 }
                     let stt_res = tc_remote.transcribe_remote_with_retry(
                         tc_remote.RemoteSttCall {
                             base_url: rurl
@@ -852,7 +1030,7 @@ pub fn run_stt_worker(
                             prompt_b64: prompt_b64
                         },
                         stop_flag,
-                        12u64,
+                        max_retries,
                     ) { attempt =>
                         push_ev(ev_tx, .SttStatus {
                             state: "warming"
@@ -876,14 +1054,18 @@ pub fn run_stt_worker(
                             }
                         }
                         .Err(err) => {
-                            lan_cb.record_failure(now_ms)
                             last_err = err
+                            if (utt.is_partial && last_err.contains("503")) {
+                                skip_local_for_partial = true
+                            } else {
+                                lan_cb.record_failure(now_ms)
+                            }
                         }
                     }
                 }
 
                 // 2. Local failover: towncrier-whisper (Vulkan/CPU GGML)
-                if (prov_lbl.is_empty() && lcfg.local_fallback) {
+                if (prov_lbl.is_empty() && lcfg.local_fallback && !skip_local_for_partial) {
                     let mroot = lcfg.models_root.clone()
                     let ggml = if (mroot.is_empty()) { "" } else { tc_models.whisper_ggml_path(mroot, lcfg.family) }
                     if (!ggml.is_empty() && tc_proc.file_exists(ggml)) {
@@ -912,7 +1094,7 @@ pub fn run_stt_worker(
                 }
 
                 // 3. Secondary local fallback: sherpa-onnx OfflineWhisper INT8 CPU
-                if (prov_lbl.is_empty() && lcfg.local_fallback) {
+                if (prov_lbl.is_empty() && lcfg.local_fallback && !skip_local_for_partial) {
                     let mroot = lcfg.models_root.clone()
                     if (!onnx_stt_ready && !mroot.is_empty()) {
                         if (tc_models.whisper_onnx_paths(mroot, lcfg.family) is .Some((enc, dec, tok))) {
@@ -931,44 +1113,74 @@ pub fn run_stt_worker(
                 let decode_ms = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
                 if (!prov_lbl.is_empty()) {
                     let cleaned = tc_stt.clean_transcript(got_text)
-                    push_ev(ev_tx, .SttStatus {
-                        state: "ready"
-                        detail: "${prov_lbl} • ${decode_ms} ms"
-                        decode_ms: decode_ms
-                        is_err: false
-                    })
-                    if (!cleaned.is_empty()) {
-                        let audio_dur_ms = if (utt.sample_rate > 0u32) {
-                            ((utt.samples.len() * 1000u64) / utt.sample_rate.to_u64()).to_i64()
-                        } else {
-                            0
-                        }
-                        push_ev(ev_tx, .SttTranscriptLogged {
-                            text: cleaned.clone()
+                    if (utt.is_partial) {
+                        push_ev(ev_tx, .SttStatus {
+                            state: "ready"
+                            detail: "${prov_lbl} (live) • ${decode_ms} ms"
                             decode_ms: decode_ms
-                            time_str: format_wall_hms()
-                            captured_at_ms: wall_now_ms()
-                            audio_dur_ms: audio_dur_ms
-                            source_lang: langs.clone()
+                            is_err: false
                         })
-                        if (subtitles_enabled.load(.Relaxed)) {
+                        if (!cleaned.is_empty() && subtitles_enabled.load(.Relaxed)) {
                             std.sync.Shared.with_mutex(cfg.server_state) { mut st =>
                                 st.active_subtitle = cleaned.clone()
                                 st.subtitle_visible = true
+                                st.subtitle_is_partial = true
+                                st.subtitle_speaking = true
                                 st.subtitle_rev += 1u64
                             }
                             push_ev(ev_tx, .SubtitleUpdate { text: cleaned.clone() })
                         }
-                        if (voice_cmds_enabled.load(.Relaxed)) {
-                            push_ev(ev_tx, .VoiceTranscript { text: cleaned, now_ms: utt.captured_at_ms })
+                    } else {
+                        push_ev(ev_tx, .SttStatus {
+                            state: "ready"
+                            detail: "${prov_lbl} • ${decode_ms} ms"
+                            decode_ms: decode_ms
+                            is_err: false
+                        })
+                        if (!cleaned.is_empty()) {
+                            let audio_dur_ms = if (utt.sample_rate > 0u32) {
+                                ((utt.samples.len() * 1000u64) / utt.sample_rate.to_u64()).to_i64()
+                            } else {
+                                0
+                            }
+                            push_ev(ev_tx, .SttTranscriptLogged {
+                                text: cleaned.clone()
+                                decode_ms: decode_ms
+                                time_str: format_wall_hms()
+                                captured_at_ms: wall_now_ms()
+                                audio_dur_ms: audio_dur_ms
+                                source_lang: langs.clone()
+                            })
+                            if (subtitles_enabled.load(.Relaxed)) {
+                                std.sync.Shared.with_mutex(cfg.server_state) { mut st =>
+                                    st.active_subtitle = cleaned.clone()
+                                    st.subtitle_visible = true
+                                    st.subtitle_is_partial = false
+                                    st.subtitle_speaking = false
+                                    st.subtitle_rev += 1u64
+                                }
+                                push_ev(ev_tx, .SubtitleUpdate { text: cleaned.clone() })
+                            }
+                            if (voice_cmds_enabled.load(.Relaxed)) {
+                                push_ev(ev_tx, .VoiceTranscript { text: cleaned, now_ms: utt.captured_at_ms })
+                            }
+                        } else if (subtitles_enabled.load(.Relaxed)) {
+                            std.sync.Shared.with_mutex(cfg.server_state) { mut st =>
+                                if (st.subtitle_is_partial || st.subtitle_speaking) {
+                                    st.subtitle_is_partial = false
+                                    st.subtitle_speaking = false
+                                    st.subtitle_rev += 1u64
+                                }
+                            }
                         }
                     }
-                } else {
+                } else if (!utt.is_partial) {
                     let detail = if (last_err.is_empty()) { "No STT backend ready (configure LAN or download Whisper)" } else { "STT error (${last_err})" }
                     push_ev(ev_tx, .SttStatus { state: "error", detail: detail, decode_ms: decode_ms, is_err: true })
                 }
             }
-            .Err(.Empty) => {
+            .None => {
+                if (ch_closed) { break }
                 let cur_lcfg = std.sync.Shared.with_mutex(cfg.local_cfg_shared) { mut lc => (lc.remote_enabled, lc.local_fallback) }
                 let (cur_rem, cur_fb) = cur_lcfg
                 if (stt_unload_local_flag.load(.Acquire) || (cur_rem && !prev_remote_enabled) || !cur_fb) {
@@ -984,9 +1196,8 @@ pub fn run_stt_worker(
                     }
                 }
                 prev_remote_enabled = cur_rem
-                std.sys.Clock.sleep(std.time.millis(20))
+                std.sys.Clock.sleep(std.time.millis(5))
             }
-            .Err(.Closed) => break
         }
     }
     whisper_cli.stop()
@@ -1296,6 +1507,7 @@ pub fn run_tts_worker(
                             std.sync.Shared.with_mutex(server_state) { mut st =>
                                 st.active_subtitle = "${user}: ${spoken_text}"
                                 st.subtitle_visible = true
+                                st.subtitle_is_partial = false
                                 st.subtitle_rev += 1u64
                                 st.now_speaking_active = true
                                 st.now_speaking_user = user.clone()
@@ -1813,4 +2025,44 @@ pub fn run_tts_worker(
     if (sherpa_ready_flag.load(.Acquire)) {
         tc_sherpa.shutdown_local()
     }
+}
+
+test "SttBatchQueue prioritizes finalized utterances over partials and collapses superseded partials" {
+    let q = SttBatchQueue {}
+    q.push(SttUtterance { samples: [1.0], captured_at_ms: 100, is_partial: true })
+    q.push(SttUtterance { samples: [2.0], captured_at_ms: 200, is_partial: true })
+    // Latest-wins when only partials are queued
+    let .Some(p1) = q.pop_next() else { assert false; return }
+    assert p1.is_partial && p1.captured_at_ms == 200
+    assert q.pop_next() is .None
+
+    // A finalized utterance supersedes any earlier queued partials
+    q.push(SttUtterance { samples: [3.0], captured_at_ms: 300, is_partial: true })
+    q.push(SttUtterance { samples: [4.0], captured_at_ms: 400, is_partial: false })
+    let .Some(f1) = q.pop_next() else { assert false; return }
+    assert !f1.is_partial && f1.captured_at_ms == 400
+    assert q.pop_next() is .None
+
+    // Finals always drain FIFO before any subsequent partial
+    q.push(SttUtterance { samples: [5.0], captured_at_ms: 500, is_partial: false })
+    q.push(SttUtterance { samples: [6.0], captured_at_ms: 600, is_partial: false })
+    q.push(SttUtterance { samples: [7.0], captured_at_ms: 700, is_partial: true })
+    q.push(SttUtterance { samples: [8.0], captured_at_ms: 800, is_partial: true })
+    let .Some(f2) = q.pop_next() else { assert false; return }
+    assert !f2.is_partial && f2.captured_at_ms == 500
+    let .Some(f3) = q.pop_next() else { assert false; return }
+    assert !f3.is_partial && f3.captured_at_ms == 600
+    let .Some(p2) = q.pop_next() else { assert false; return }
+    assert p2.is_partial && p2.captured_at_ms == 800
+    assert q.pop_next() is .None
+}
+
+test "silero_min_silence_s maps pause_ms atom with safe bounds" {
+    assert silero_min_silence_s(0u64) == 0.45f32
+    assert silero_min_silence_s(300u64) == 0.30f32
+    assert silero_min_silence_s(450u64) == 0.45f32
+    assert silero_min_silence_s(650u64) == 0.65f32
+    assert silero_min_silence_s(900u64) == 0.90f32
+    assert silero_min_silence_s(50u64) == 0.15f32
+    assert silero_min_silence_s(9000u64) == 5.0f32
 }

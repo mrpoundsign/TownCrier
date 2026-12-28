@@ -27,6 +27,7 @@ Package {
             "tc_sherpa_vad_accept"
             "tc_sherpa_vad_is_speech"
             "tc_sherpa_vad_pop_len"
+            "tc_sherpa_vad_last_start"
             "tc_sherpa_vad_take"
             "tc_sherpa_vad_flush"
             "tc_sherpa_vad_reset"
