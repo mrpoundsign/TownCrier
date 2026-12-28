@@ -85,16 +85,24 @@ func TestSessionOverlayURLAndLocalOverlayURL(t *testing.T) {
 	u, err := url.Parse(overlayRaw)
 	require.NoError(t, err)
 	require.Equal(t, fmt.Sprintf("gaming-pc.local:%d", port), u.Host)
-	require.Equal(t, "tok123", u.Query().Get("token"))
+	require.Equal(t, ws.DeriveOverlayToken("tok123"), u.Query().Get("token"))
+	require.NotEqual(t, "tok123", u.Query().Get("token"))
 	require.Equal(t, "all", u.Query().Get("preset"))
 
 	// LocalOverlayURL must stay on 127.0.0.1 even when OverlayHost is a LAN hostname.
+	// /overlay/designer keeps the master token; read-only /overlay/preview gets the derived overlay token.
 	localRaw := sess.LocalOverlayURL("/overlay/designer", map[string]string{"tab": "layout"})
 	lu, err := url.Parse(localRaw)
 	require.NoError(t, err)
 	require.Equal(t, fmt.Sprintf("127.0.0.1:%d", port), lu.Host)
 	require.Equal(t, "tok123", lu.Query().Get("token"))
 	require.Equal(t, "layout", lu.Query().Get("tab"))
+
+	previewRaw := sess.LocalOverlayURL("/overlay/preview", nil)
+	pu, err := url.Parse(previewRaw)
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("127.0.0.1:%d", port), pu.Host)
+	require.Equal(t, ws.DeriveOverlayToken("tok123"), pu.Query().Get("token"))
 
 	// Switching bind host to 127.0.0.1 clamps OverlayURL back to 127.0.0.1 even with OverlayHost set.
 	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
@@ -141,7 +149,8 @@ func TestSessionWebSocketAuthTokenKeyringAndMigration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "legacy123", stored)
 	require.Equal(t, "legacy123", sess.WebSocketAuthToken())
-	require.Contains(t, sess.OverlayURL("/overlay", nil), "token=legacy123")
+	require.Contains(t, sess.OverlayURL("/overlay", nil), "token="+ws.DeriveOverlayToken("legacy123"))
+	require.NotContains(t, sess.OverlayURL("/overlay", nil), "token=legacy123")
 
 	// Updating token persists to keyring, updates OverlayURL, and enforces auth on the live server.
 	require.NoError(t, sess.SetWebSocketAuthToken("NewAlphaNumToken99"))
@@ -150,7 +159,8 @@ func TestSessionWebSocketAuthTokenKeyringAndMigration(t *testing.T) {
 	require.Equal(t, "NewAlphaNumToken99", stored)
 	require.Equal(t, "NewAlphaNumToken99", sess.WebSocketAuthToken())
 	require.Equal(t, "", sess.Config().WebSocket.AuthToken)
-	require.Contains(t, sess.OverlayURL("/overlay", nil), "token=NewAlphaNumToken99")
+	require.Contains(t, sess.OverlayURL("/overlay", nil), "token="+ws.DeriveOverlayToken("NewAlphaNumToken99"))
+	require.NotContains(t, sess.OverlayURL("/overlay", nil), "token=NewAlphaNumToken99")
 
 	port := sess.WSServer().Port()
 	client := &http.Client{Timeout: 3 * time.Second}

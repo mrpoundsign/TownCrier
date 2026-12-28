@@ -2,7 +2,12 @@
   'use strict';
 
   function parsePluginUUID(pathname) {
-    const m = /^\/plugins\/([^/]+)(?:\/|$)/.exec(String(pathname || ''));
+    const m = /^\/plugins\/([^/]+)(?:\/t\/[^/]+)?(?:\/|$)/.exec(String(pathname || ''));
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  function parsePathPluginToken(pathname) {
+    const m = /^\/plugins\/[^/]+\/t\/([^/]+)(?:\/|$)/.exec(String(pathname || ''));
     return m ? decodeURIComponent(m[1]) : '';
   }
 
@@ -73,8 +78,17 @@
     const params = new URLSearchParams(window.location.search);
     const pluginUUID = String(opts.pluginUUID || parsePluginUUID(window.location.pathname) || '').trim();
     const widgetId = String(opts.widgetId || params.get('widget') || '').trim();
+    const pathPluginToken = parsePathPluginToken(window.location.pathname);
+    const queryPluginToken = String(params.get('plugin_token') || '').trim();
+    const optPluginToken = String(opts.pluginToken || '').trim();
+    const authParamName = 'plugin_token';
+    const pluginToken = pathPluginToken || queryPluginToken || optPluginToken;
     const embedded = params.get('embedded') === '1';
     const preview = params.get('preview') === '1';
+    let expectedParentOrigin = window.location.origin;
+    try {
+      expectedParentOrigin = new URL(window.location.href).origin;
+    } catch (_) {}
 
     if (document.documentElement) {
       document.documentElement.classList.toggle('tc-embedded', embedded);
@@ -83,6 +97,7 @@
 
     const q = new URLSearchParams();
     if (widgetId) q.set('widget', widgetId);
+    if (pluginToken) q.set(authParamName, pluginToken);
     const qStr = q.toString();
     const qSuffix = qStr ? ('?' + qStr) : '';
 
@@ -100,10 +115,27 @@
     let liveStyleSeq = 0;
     const liveEventRevisions = Object.create(null);
 
+    function attachMediaToken(valuesObj) {
+      if (!pluginToken || !pluginUUID || !valuesObj || typeof valuesObj !== 'object') {
+        return valuesObj || {};
+      }
+      const prefix = '/plugins/' + encodeURIComponent(pluginUUID) + '/media/';
+      const out = {};
+      Object.keys(valuesObj).forEach(function(k) {
+        const v = valuesObj[k];
+        if (typeof v === 'string' && v.indexOf(prefix) === 0 && v.indexOf('plugin_token=') < 0 && v.indexOf('token=') < 0) {
+          out[k] = v + (v.indexOf('?') >= 0 ? '&' : '?') + authParamName + '=' + encodeURIComponent(pluginToken);
+        } else {
+          out[k] = v;
+        }
+      });
+      return out;
+    }
+
     function emitStyle(styleObj, hostTheme) {
       if (styleObj && typeof styleObj === 'object') {
         lastStyle = {
-          values: Object.assign({}, styleObj.values || {}),
+          values: attachMediaToken(Object.assign({}, styleObj.values || {})),
           custom_css: String(styleObj.custom_css || ''),
           use_host_theme: !!styleObj.use_host_theme,
           hide_card_borders: !!styleObj.hide_card_borders
@@ -296,7 +328,7 @@
     window.addEventListener('beforeunload', closeConnection);
     window.addEventListener('pagehide', closeConnection);
     window.addEventListener('message', function(ev) {
-      if (ev.origin !== window.location.origin || !ev.data) {
+      if (ev.source !== window.parent || ev.origin !== expectedParentOrigin || !ev.data) {
         return;
       }
       if (ev.data.type === 'tc:overlay:close') {

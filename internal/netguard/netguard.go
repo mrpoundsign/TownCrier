@@ -65,12 +65,15 @@ func IsLoopbackAddr(addr string) bool {
 }
 
 // IsAllowedLocalOrigin reports whether an HTTP/WebSocket Origin header is permitted when
-// no authentication token/password is configured (empty, "null", file://, loopback, or
-// matching a non-wildcard serverHost).
+// no authentication token/password is configured (empty, loopback http/https, or matching
+// a non-wildcard serverHost over http/https). Opaque "null" and "file://" origins are rejected.
 func IsAllowedLocalOrigin(origin, serverHost string) bool {
 	trimmed := strings.TrimSpace(origin)
-	if trimmed == "" || strings.EqualFold(trimmed, "null") || strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+	if trimmed == "" {
 		return true
+	}
+	if strings.EqualFold(trimmed, "null") {
+		return false
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {

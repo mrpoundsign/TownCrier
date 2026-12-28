@@ -3,7 +3,6 @@ package ws
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 )
@@ -124,12 +123,20 @@ func (s *Server) handleHTTPRunBotAction(w http.ResponseWriter, r *http.Request) 
 		writeJSONResponse(w, http.StatusMethodNotAllowed, actionAPIResponse{Ok: false, Error: "method not allowed"})
 		return
 	}
+	if !hasMediaType(r, "application/json") {
+		writeJSONResponse(w, http.StatusUnsupportedMediaType, actionAPIResponse{Ok: false, Error: "Content-Type must be application/json"})
+		return
+	}
 	prov, ok := s.ctrl.(ActionProvider)
 	if !ok || prov == nil {
 		writeJSONResponse(w, http.StatusServiceUnavailable, actionAPIResponse{Ok: false, Error: "action provider unavailable"})
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 32*1024))
+	body, errStatus, err := readLimitedBody(w, r, 32*1024)
+	if err != nil {
+		writeJSONResponse(w, errStatus, actionAPIResponse{Ok: false, Error: err.Error()})
+		return
+	}
 	var req struct {
 		ActionID       string            `json:"action_id"`
 		ActionIDOrName string            `json:"action_id_or_name"`
@@ -162,12 +169,20 @@ func (s *Server) handleHTTPRunPluginAction(w http.ResponseWriter, r *http.Reques
 		writeJSONResponse(w, http.StatusMethodNotAllowed, actionAPIResponse{Ok: false, Error: "method not allowed"})
 		return
 	}
+	if !hasMediaType(r, "application/json") {
+		writeJSONResponse(w, http.StatusUnsupportedMediaType, actionAPIResponse{Ok: false, Error: "Content-Type must be application/json"})
+		return
+	}
 	prov, ok := s.ctrl.(ActionProvider)
 	if !ok || prov == nil {
 		writeJSONResponse(w, http.StatusServiceUnavailable, actionAPIResponse{Ok: false, Error: "action provider unavailable"})
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 32*1024))
+	body, errStatus, err := readLimitedBody(w, r, 32*1024)
+	if err != nil {
+		writeJSONResponse(w, errStatus, actionAPIResponse{Ok: false, Error: err.Error()})
+		return
+	}
 	var req struct {
 		PluginUUID string            `json:"plugin_uuid"`
 		ActionID   string            `json:"action_id"`

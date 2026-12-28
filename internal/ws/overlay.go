@@ -287,7 +287,7 @@ func (s *Server) resolvedHostTheme() map[string]string {
 	return ResolveHostThemeVars(styleJSON)
 }
 
-func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
+func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig, snap authSnapshot) {
 	if cfg == nil {
 		return
 	}
@@ -312,29 +312,35 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 		cfg.SubtitlesCustomCSS = subStyle.GenerateCSSWithTheme(globalStyle)
 	}
 	if subProv, ok := s.ctrl.(SubtitlesOverlayProvider); ok && subProv != nil {
-		snap := subProv.SnapshotOverlaySubtitles()
-		if len(snap.TargetLanguages) > 0 {
-			cfg.TargetLanguages = snap.TargetLanguages
+		subSnap := subProv.SnapshotOverlaySubtitles()
+		if len(subSnap.TargetLanguages) > 0 {
+			cfg.TargetLanguages = subSnap.TargetLanguages
 		}
-		if snap.PartialMode != "" {
-			cfg.SubtitlesPartialMode = snap.PartialMode
+		if subSnap.PartialMode != "" {
+			cfg.SubtitlesPartialMode = subSnap.PartialMode
 		}
-		if snap.MaxLines != 0 {
-			cfg.SubtitlesMaxLines = snap.MaxLines
+		if subSnap.MaxLines != 0 {
+			cfg.SubtitlesMaxLines = subSnap.MaxLines
 		}
 	}
 	cfg.HostTheme = ResolveHostThemeVars(cfg.StyleJSON)
 	cfg.OverlayRev = OverlayRevision()
 	if pwProv, ok := s.ctrl.(PluginOverlayWidgetProvider); ok && pwProv != nil {
 		cfg.PluginWidgets = pwProv.ListPluginOverlayWidgets()
+		for i := range cfg.PluginWidgets {
+			cfg.PluginWidgets[i].PluginToken = deriveEffectivePluginToken(snap.masterToken, snap.cookieKey, cfg.PluginWidgets[i].PluginUUID)
+		}
 	}
 }
+
+const maxOverlayStyleBodyBytes = 1 << 20 // 1 MiB
 
 func (s *Server) handleAPIOverlayStyle(w http.ResponseWriter, r *http.Request) {
 	if !s.hasAnyOverlayEnabled() {
 		http.Error(w, "OBS Overlays are disabled in TownCrier Settings", http.StatusNotFound)
 		return
 	}
+	snap := s.requestAuthSnapshot(r)
 	styleProv, hasProv := s.ctrl.(OverlayStyleProvider)
 	subStyleProv, hasSubProv := s.ctrl.(SubtitlesStyleProvider)
 	layoutProv, hasLayoutProv := s.ctrl.(UnifiedLayoutProvider)
@@ -345,14 +351,34 @@ func (s *Server) handleAPIOverlayStyle(w http.ResponseWriter, r *http.Request) {
 		if hasProv && styleProv != nil {
 			cfg = styleProv.GetOverlayStyle()
 		}
-		s.populateOverlayStyleMeta(&cfg)
+		s.populateOverlayStyleMeta(&cfg, snap)
+		if isAuthEpochInvalidated(snap.epochCh) {
+			http.Error(w, "unauthorized: auth token changed", http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(cfg)
 	case http.MethodPost:
+		if !s.canMutateOverlay() {
+			http.Error(w, "overlay mutations require Web Overlay Designer or Control API to be enabled", http.StatusForbidden)
+			return
+		}
+		if !hasMediaType(r, "application/json") {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
 		var req OverlayStyleConfig
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		if status, err := decodeLimitedJSON(w, r, maxOverlayStyleBodyBytes, &req); err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		if isAuthEpochInvalidated(snap.epochCh) {
+			http.Error(w, "unauthorized: auth token changed", http.StatusUnauthorized)
+			return
+		}
+		if !s.canMutateOverlay() {
+			http.Error(w, "overlay mutations require Web Overlay Designer or Control API to be enabled", http.StatusForbidden)
 			return
 		}
 		target := strings.ToLower(strings.TrimSpace(req.Target))
@@ -405,7 +431,12 @@ func (s *Server) handleAPIOverlayStyle(w http.ResponseWriter, r *http.Request) {
 		} else {
 			out = req
 		}
-		s.populateOverlayStyleMeta(&out)
+		s.populateOverlayStyleMeta(&out, snap)
+		if isAuthEpochInvalidated(snap.epochCh) {
+			for i := range out.PluginWidgets {
+				out.PluginWidgets[i].PluginToken = ""
+			}
+		}
 		if target == "plugin_widget" && req.PluginStyle != nil {
 			s.BroadcastPluginStyle(req.PluginUUID, req.WidgetID, *req.PluginStyle, out.HostTheme)
 		} else {

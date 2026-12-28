@@ -4,14 +4,19 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
@@ -67,6 +72,7 @@ type PluginOverlayWidget struct {
 	AllowCustomCSS    bool                       `json:"allow_custom_css"`
 	StyleSchema       []PluginOverlayWidgetField `json:"style_schema,omitempty"`
 	Style             config.PluginOverlayStyle  `json:"style"`
+	PluginToken       string                     `json:"plugin_token,omitempty"`
 }
 
 // PluginOverlayStyleEvent delivers widget style settings and resolved TownCrier host CSS variables to overlays.
@@ -99,7 +105,107 @@ type PluginOverlayMediaProvider interface {
 	DeletePluginOverlayMedia(pluginUUID, widgetID, fieldKey string) error
 }
 
-const maxPluginOverlayMediaUploadBytes = 6 << 20 // 6 MiB HTTP request body limit (accommodates 4 MiB media + multipart/base64 overhead)
+const (
+	maxPluginOverlayMediaUploadBytes = 6 << 20 // 6 MiB HTTP request body limit (accommodates 4 MiB media + multipart/base64 overhead)
+	pluginOverlaySVGCSP              = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+)
+
+func isSafeCSPHost(raw string) bool {
+	if raw == "" || len(raw) > 255 {
+		return false
+	}
+	host := raw
+	if h, p, err := net.SplitHostPort(raw); err == nil {
+		portNum, pErr := strconv.Atoi(p)
+		if pErr != nil || portNum < 1 || portNum > 65535 {
+			return false
+		}
+		host = h
+	}
+	if host == "" {
+		return false
+	}
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+		return true
+	}
+	if strings.HasPrefix(host, "[") || strings.HasSuffix(host, "]") || strings.Contains(host, ":") {
+		return false
+	}
+	for i := range len(host) {
+		ch := host[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) isAllowedCSPHost(raw string, isTLS bool) bool {
+	if !isSafeCSPHost(raw) {
+		return false
+	}
+	host := raw
+	port := 80
+	if isTLS {
+		port = 443
+	}
+	if h, p, err := net.SplitHostPort(raw); err == nil {
+		host = h
+		port, _ = strconv.Atoi(p)
+	}
+	normHost := strings.Trim(host, "[]")
+	s.mu.RLock()
+	bindHost := s.host
+	bindPort := s.port
+	loopbackBound := s.loopbackBound
+	s.mu.RUnlock()
+
+	if bindPort > 0 && port != bindPort {
+		return false
+	}
+	if netguard.IsLoopbackHost(normHost) {
+		return loopbackBound || IsLoopbackHost(bindHost) || IsWildcardHost(bindHost)
+	}
+	if strings.EqualFold(normHost, bindHost) {
+		return true
+	}
+	if IsWildcardHost(bindHost) {
+		if ip := net.ParseIP(normHost); ip != nil {
+			if ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+				return true
+			}
+			if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// buildPluginOverlayHTMLCSP builds the CSP header for sandboxed plugin HTML overlays.
+// Because `sandbox allow-scripts` (without `allow-same-origin`) gives the iframe an opaque
+// origin, `'self'` alone would block subresource/SSE fetches back to TownCrier; when r.Host
+// matches the server's bound host/port (or loopback/private LAN when wildcard-bound), include
+// that single validated request origin alongside `'self'`.
+func (s *Server) buildPluginOverlayHTMLCSP(r *http.Request) string {
+	src := "'self'"
+	if r != nil {
+		isTLS := r.TLS != nil
+		scheme := "http"
+		if isTLS {
+			scheme = "https"
+		}
+		rawHost := strings.TrimSpace(r.Host)
+		if s.isAllowedCSPHost(rawHost, isTLS) {
+			src = "'self' " + scheme + "://" + rawHost
+		}
+	}
+	return fmt.Sprintf(
+		"sandbox allow-scripts; default-src %s data: blob:; script-src %s 'unsafe-inline'; style-src %s 'unsafe-inline'; img-src %s data: blob:; media-src %s data: blob:; font-src %s data: blob:; connect-src %s; object-src 'none'; frame-src 'none'; child-src 'none'; base-uri 'none'; form-action 'none'",
+		src, src, src, src, src, src, src,
+	)
+}
 
 // PluginOverlayStyleStorageKey returns the canonical config map key for a plugin widget's saved style.
 func PluginOverlayStyleStorageKey(pluginUUID, widgetID string) string {
@@ -163,44 +269,75 @@ func (s *Server) handlePluginRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if sub == "action" {
-		s.handlePluginOverlayAction(w, r, pluginUUID)
-		return
-	}
-	if sub == "media" {
-		s.handlePluginOverlayMediaUpload(w, r, pluginUUID)
-		return
-	}
-	if after, ok := strings.CutPrefix(sub, "media/"); ok {
-		s.handlePluginOverlayMediaItem(w, r, pluginUUID, after)
-		return
-	}
-
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+	var pathToken string
+	if tokRest, ok := strings.CutPrefix(sub, "t/"); ok {
+		tokSlash := strings.IndexByte(tokRest, '/')
+		if tokSlash <= 0 {
+			http.NotFound(w, r)
+			return
+		}
+		pathToken = strings.TrimSpace(tokRest[:tokSlash])
+		sub = tokRest[tokSlash+1:]
+		if pathToken == "" || (sub != "overlay" && !strings.HasPrefix(sub, "overlay/")) {
+			http.NotFound(w, r)
+			return
+		}
 	}
 
+	isReadRoute := false
 	switch {
-	case sub == "events":
-		s.handlePluginOverlayEvents(w, r, pluginUUID)
-	case sub == "state":
-		s.handlePluginOverlayState(w, r, pluginUUID)
-	case sub == "widget-style":
-		s.handlePluginOverlayWidgetStyle(w, r, pluginUUID)
-	case sub == "overlay":
-		s.servePluginOverlayAsset(w, r, pluginUUID, "index.html")
-	case strings.HasPrefix(sub, "overlay/"):
-		asset := strings.TrimPrefix(sub, "overlay/")
-		s.servePluginOverlayAsset(w, r, pluginUUID, asset)
+	case sub == "action", sub == "media":
+		isReadRoute = false
+	case strings.HasPrefix(sub, "media/"):
+		isReadRoute = r.Method == http.MethodGet || (r.Method == http.MethodOptions && isReadOnlyPreflight(r))
 	default:
-		http.NotFound(w, r)
+		isReadRoute = r.Method == http.MethodGet || r.Method == http.MethodOptions
 	}
+
+	wrap := s.withDesignerAuth
+	if isReadRoute {
+		wrap = func(h http.Handler) http.Handler {
+			return s.withPluginOverlayReadAuth(pluginUUID, pathToken, h)
+		}
+	}
+
+	wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case sub == "action":
+			s.handlePluginOverlayAction(w, r, pluginUUID)
+		case sub == "media":
+			s.handlePluginOverlayMediaUpload(w, r, pluginUUID)
+		case strings.HasPrefix(sub, "media/"):
+			s.handlePluginOverlayMediaItem(w, r, pluginUUID, strings.TrimPrefix(sub, "media/"))
+		case r.Method != http.MethodGet:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		case sub == "events":
+			s.handlePluginOverlayEvents(w, r, pluginUUID)
+		case sub == "state":
+			s.handlePluginOverlayState(w, r, pluginUUID)
+		case sub == "widget-style":
+			s.handlePluginOverlayWidgetStyle(w, r, pluginUUID)
+		case sub == "overlay":
+			s.servePluginOverlayAsset(w, r, pluginUUID, "index.html", pathToken)
+		case strings.HasPrefix(sub, "overlay/"):
+			s.servePluginOverlayAsset(w, r, pluginUUID, strings.TrimPrefix(sub, "overlay/"), pathToken)
+		default:
+			http.NotFound(w, r)
+		}
+	})).ServeHTTP(w, r)
 }
 
 func (s *Server) handlePluginOverlayAction(w http.ResponseWriter, r *http.Request, pluginUUID string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.canMutateOverlay() {
+		http.Error(w, "plugin overlay actions require Web Overlay Designer or Control API to be enabled", http.StatusForbidden)
+		return
+	}
+	if !hasMediaType(r, "application/json") {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 		return
 	}
 	prov, ok := s.ctrl.(PluginOverlayActionProvider)
@@ -213,9 +350,8 @@ func (s *Server) handlePluginOverlayAction(w http.ResponseWriter, r *http.Reques
 		ActionKey string         `json:"action_key"`
 		Values    map[string]any `json:"values"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+	if status, err := decodeLimitedJSON(w, r, 1<<20, &req); err != nil {
+		http.Error(w, err.Error(), status)
 		return
 	}
 	widgetID := strings.TrimSpace(req.WidgetID)
@@ -226,6 +362,15 @@ func (s *Server) handlePluginOverlayAction(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	snap := s.requestAuthSnapshot(r)
+	if isAuthEpochInvalidated(snap.epochCh) {
+		http.Error(w, "unauthorized: auth token changed", http.StatusUnauthorized)
+		return
+	}
+	if !s.canMutateOverlay() {
+		http.Error(w, "plugin overlay actions require Web Overlay Designer or Control API to be enabled", http.StatusForbidden)
+		return
+	}
 	if err := prov.InvokePluginOverlayAction(ctx, pluginUUID, widgetID, actionKey, req.Values); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -240,19 +385,48 @@ func (s *Server) handlePluginOverlayMediaUpload(w http.ResponseWriter, r *http.R
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.canMutateOverlay() {
+		http.Error(w, "plugin overlay media uploads require Web Overlay Designer or Control API to be enabled", http.StatusForbidden)
+		return
+	}
+	isMultipart := hasMediaType(r, "multipart/form-data")
+	isJSON := hasMediaType(r, "application/json")
+	if !isMultipart && !isJSON {
+		http.Error(w, "Content-Type must be multipart/form-data or application/json", http.StatusUnsupportedMediaType)
+		return
+	}
 	prov, ok := s.ctrl.(PluginOverlayMediaProvider)
 	if !ok || prov == nil {
 		http.Error(w, "plugin overlay media provider unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxPluginOverlayMediaUploadBytes)
-
 	var widgetID, fieldKey, filename string
 	var data []byte
-	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	if strings.HasPrefix(ct, "multipart/form-data") {
+	if isMultipart {
+		if r.ContentLength > maxPluginOverlayMediaUploadBytes {
+			http.Error(w, "upload exceeds maximum size", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxPluginOverlayMediaUploadBytes)
 		if err := r.ParseMultipartForm(maxPluginOverlayMediaUploadBytes); err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				http.Error(w, "upload exceeds maximum size", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "invalid multipart upload: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				http.Error(w, "upload exceeds maximum size", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "failed reading upload", http.StatusBadRequest)
 			return
 		}
 		widgetID = strings.TrimSpace(r.FormValue("widget_id"))
@@ -276,8 +450,8 @@ func (s *Server) handlePluginOverlayMediaUpload(w http.ResponseWriter, r *http.R
 			Filename   string `json:"filename"`
 			DataBase64 string `json:"data_base64"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		if status, err := decodeLimitedJSON(w, r, maxPluginOverlayMediaUploadBytes, &req); err != nil {
+			http.Error(w, err.Error(), status)
 			return
 		}
 		widgetID = strings.TrimSpace(req.WidgetID)
@@ -297,6 +471,15 @@ func (s *Server) handlePluginOverlayMediaUpload(w http.ResponseWriter, r *http.R
 
 	if widgetID == "" || fieldKey == "" || len(data) == 0 {
 		http.Error(w, "widget_id, field_key, and file data are required", http.StatusBadRequest)
+		return
+	}
+	snap := s.requestAuthSnapshot(r)
+	if isAuthEpochInvalidated(snap.epochCh) {
+		http.Error(w, "unauthorized: auth token changed", http.StatusUnauthorized)
+		return
+	}
+	if !s.canMutateOverlay() {
+		http.Error(w, "plugin overlay media uploads require Web Overlay Designer or Control API to be enabled", http.StatusForbidden)
 		return
 	}
 	mediaURL, err := prov.SavePluginOverlayMedia(pluginUUID, widgetID, fieldKey, filename, data)
@@ -339,11 +522,15 @@ func (s *Server) handlePluginOverlayMediaItem(w http.ResponseWriter, r *http.Req
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if strings.HasPrefix(strings.ToLower(ct), "image/svg+xml") {
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'")
+			w.Header().Set("Content-Security-Policy", pluginOverlaySVGCSP)
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 	case http.MethodDelete:
+		if !s.canMutateOverlay() {
+			http.Error(w, "plugin overlay media deletion requires Web Overlay Designer or Control API to be enabled", http.StatusForbidden)
+			return
+		}
 		if err := prov.DeletePluginOverlayMedia(pluginUUID, widgetID, fieldKey); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -356,7 +543,7 @@ func (s *Server) handlePluginOverlayMediaItem(w http.ResponseWriter, r *http.Req
 	}
 }
 
-func (s *Server) servePluginOverlayAsset(w http.ResponseWriter, r *http.Request, pluginUUID, rawAsset string) {
+func (s *Server) servePluginOverlayAsset(w http.ResponseWriter, r *http.Request, pluginUUID, rawAsset, pathToken string) {
 	cleanAsset, ok := sanitizeOverlayAssetPath(rawAsset)
 	if !ok {
 		http.Error(w, "invalid overlay asset path", http.StatusBadRequest)
@@ -391,9 +578,48 @@ func (s *Server) servePluginOverlayAsset(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	baseMIME := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+	// Redirect direct HTML navigations (including legacy ?token=<master> URLs, unauthenticated
+	// standalone URLs, and already-tokenized URLs carrying extra token=/plugin_token= query params)
+	// to the clean plugin-scoped /t/<tok>/overlay/<asset> path so sandboxed opaque-origin iframes
+	// always run with only their scoped capability and never see a master token.
+	hasAuthQuery := r.URL.Query().Has("token") || r.URL.Query().Has("plugin_token")
+	if baseMIME == "text/html" && r.Method == http.MethodGet && (pathToken == "" || hasAuthQuery) {
+		snap := s.requestAuthSnapshot(r)
+		if isAuthEpochInvalidated(snap.epochCh) {
+			http.Error(w, "unauthorized: auth token changed", http.StatusUnauthorized)
+			return
+		}
+		effTok := deriveEffectivePluginToken(snap.masterToken, snap.cookieKey, pluginUUID)
+		if effTok != "" {
+			cleanQuery := url.Values{}
+			for k, vs := range r.URL.Query() {
+				if k == "token" || k == "plugin_token" {
+					continue
+				}
+				cleanQuery[k] = vs
+			}
+			target := BuildPluginOverlayPath(pluginUUID, cleanAsset, effTok)
+			if q := cleanQuery.Encode(); q != "" {
+				target += "?" + q
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			http.Redirect(w, r, target, http.StatusFound)
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	switch baseMIME {
+	case "text/html":
+		w.Header().Set("Content-Security-Policy", s.buildPluginOverlayHTMLCSP(r))
+	case "image/svg+xml":
+		w.Header().Set("Content-Security-Policy", pluginOverlaySVGCSP)
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }

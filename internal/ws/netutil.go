@@ -323,28 +323,37 @@ func FormatMaskedURL(rawURL string, hostAlias string, revealIP bool) string {
 		return rawURL
 	}
 
-	// Preserve non-token query params while redacting token values without exposing raw secrets.
+	// Preserve non-token query params while redacting all token/plugin_token values without exposing raw secrets.
 	var querySuffix string
 	if u.RawQuery != "" {
 		vals, qErr := url.ParseQuery(u.RawQuery)
 		if qErr == nil {
-			hasToken := false
-			if _, ok := vals["token"]; ok && vals.Get("token") != "" {
-				hasToken = true
-				vals.Del("token")
+			var redacted []string
+			for _, key := range []string{"token", "plugin_token"} {
+				if vals.Has(key) {
+					vals.Del(key)
+					redacted = append(redacted, key+"=••••")
+				}
 			}
 			encoded := vals.Encode()
 			switch {
-			case hasToken && encoded != "":
-				querySuffix = "?" + encoded + "&token=••••"
-			case hasToken:
-				querySuffix = "?token=••••"
+			case len(redacted) > 0 && encoded != "":
+				querySuffix = "?" + encoded + "&" + strings.Join(redacted, "&")
+			case len(redacted) > 0:
+				querySuffix = "?" + strings.Join(redacted, "&")
 			case encoded != "":
 				querySuffix = "?" + encoded
 			}
 		} else {
-			querySuffix = "?" + u.RawQuery
+			querySuffix = "?••••"
 		}
+	}
+
+	maskedPath := u.EscapedPath()
+	segs := strings.Split(maskedPath, "/")
+	if len(segs) >= 5 && segs[0] == "" && segs[1] == "plugins" && segs[3] == "t" && segs[4] != "" {
+		segs[4] = "••••"
+		maskedPath = strings.Join(segs, "/")
 	}
 
 	hostname := u.Hostname()
@@ -362,10 +371,72 @@ func FormatMaskedURL(rawURL string, hostAlias string, revealIP bool) string {
 		if p := u.Port(); p != "" {
 			portSuffix = ":" + p
 		}
-		return u.Scheme + "://[" + alias + "]" + portSuffix + u.EscapedPath() + querySuffix
+		return u.Scheme + "://[" + alias + "]" + portSuffix + maskedPath + querySuffix
 	}
 
-	return u.Scheme + "://" + u.Host + u.EscapedPath() + querySuffix
+	return u.Scheme + "://" + u.Host + maskedPath + querySuffix
+}
+
+// BuildOverlayURL constructs an HTTP overlay URL with route-specific least-privilege token selection:
+// - /overlay/designer* receives masterToken only when host is loopback
+// - /plugins/<uuid>/overlay* receives only the per-plugin token embedded in /t/<tok>/overlay*
+// - other /plugins/<uuid>/* routes receive ?plugin_token=<tok>
+// - all other overlay routes receive the derived read-only overlay token (?token=<tok>)
+func BuildOverlayURL(host string, port int, masterToken, routePath string, query map[string]string) string {
+	outPath := routePath
+	if !strings.HasPrefix(outPath, "/") {
+		outPath = "/" + outPath
+	}
+	vals := url.Values{}
+	for k, v := range query {
+		if k == "token" || k == "plugin_token" {
+			continue
+		}
+		if strings.TrimSpace(v) != "" {
+			vals.Set(k, v)
+		}
+	}
+	if trimmedMaster := strings.TrimSpace(masterToken); trimmedMaster != "" {
+		switch {
+		case outPath == "/overlay/designer" || strings.HasPrefix(outPath, "/overlay/designer/"):
+			if IsLoopbackHost(host) {
+				vals.Set("token", trimmedMaster)
+			}
+		case strings.HasPrefix(outPath, "/plugins/"):
+			rest := strings.TrimPrefix(outPath, "/plugins/")
+			if slash := strings.IndexByte(rest, '/'); slash > 0 {
+				rawUUID := rest[:slash]
+				pluginUUID, err := url.PathUnescape(rawUUID)
+				if err != nil {
+					pluginUUID = rawUUID
+				}
+				sub := rest[slash+1:]
+				pluginTok := DerivePluginOverlayToken(trimmedMaster, pluginUUID)
+				if sub == "overlay" || strings.HasPrefix(sub, "overlay/") {
+					asset := strings.TrimPrefix(strings.TrimPrefix(sub, "overlay"), "/")
+					if asset != "" {
+						segs := strings.Split(asset, "/")
+						for i, seg := range segs {
+							if unesc, err := url.PathUnescape(seg); err == nil {
+								segs[i] = unesc
+							}
+						}
+						asset = strings.Join(segs, "/")
+					}
+					outPath = BuildPluginOverlayPath(pluginUUID, asset, pluginTok)
+				} else if pluginTok != "" {
+					vals.Set("plugin_token", pluginTok)
+				}
+			}
+		default:
+			vals.Set("token", DeriveOverlayToken(trimmedMaster))
+		}
+	}
+	rawURL := "http://" + JoinHostPort(host, port) + outPath
+	if encoded := vals.Encode(); encoded != "" {
+		rawURL += "?" + encoded
+	}
+	return rawURL
 }
 
 // DefaultAuthTokenLength is the default character length for generated OBS-style alphanumeric API tokens.
