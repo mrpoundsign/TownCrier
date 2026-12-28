@@ -2,9 +2,11 @@ namespace tc_obs
 
 // Live OBS WebSocket v5 client using http.WsConn.
 // Performs Hello (op=0) -> SHA-256 Auth -> Identify (op=1, eventSubscriptions=2047)
-//   -> VERIFY Identified (op=2) -> GetSceneList / GetInputList / GetStreamStatus / GetRecordStatus.
-// Parses op=5 events for scenes, streaming, recording, input mute, rename, and removal.
-// Includes exponential backoff auto-reconnect (1s -> 15s, instant cancel).
+//   -> VERIFY Identified (op=2) -> GetVersion / GetSceneList / GetInputList / GetTransitionList /
+//      GetStreamStatus / GetRecordStatus.
+// Supports correlated Call() RPC request-ID tracking & response matching (op=6 <-> op=7) via
+// ObsRpcTracker / ObsRpcBroker, all 19+ OBS v5 bot operations, discovery cache tracking, and
+// exponential backoff auto-reconnect.
 
 @derive(Eq, Show)
 pub struct ObsLiveConfig {
@@ -13,17 +15,204 @@ pub struct ObsLiveConfig {
     pub password: str = ""
 }
 
+// Parsed OBS WebSocket v5 op=7 RequestResponse frame.
+@derive(Eq, Show)
+pub struct ObsRpcResponse {
+    pub request_id: str = ""
+    pub request_type: str = ""
+    pub ok: bool = false
+    pub status_code: i64 = 0
+    pub comment: str = ""
+    pub response_data_json: str = "{}"
+}
+
+// Pure request-ID tracker for correlated Call() RPC matching & timeout expiration.
+@derive(Eq, Show)
+pub struct ObsPendingRpc {
+    pub request_id: str
+    pub request_type: str
+    pub deadline_ms: i64
+}
+
+pub struct ObsRpcTracker {
+    pub seq: u64 = 0u64
+    pub pending: Map<str, ObsPendingRpc> = Map.new()
+    pub completed: Map<str, ObsRpcResponse> = Map.new()
+}
+
+pub fn ObsRpcTracker.new() -> ObsRpcTracker {
+    ObsRpcTracker {}
+}
+
+pub fn ObsRpcTracker.next_id(mut t: ObsRpcTracker) -> str {
+    t.seq += 1u64
+    "req-${t.seq}"
+}
+
+pub fn ObsRpcTracker.register(mut t: ObsRpcTracker, request_type: str, now_ms: i64, timeout_ms: i64) -> str {
+    let rid = t.next_id()
+    let dl = if (timeout_ms > 0) { now_ms + timeout_ms } else { now_ms + 5000 }
+    t.pending.insert(rid.clone(), ObsPendingRpc {
+        request_id: rid.clone()
+        request_type: request_type.clone()
+        deadline_ms: dl
+    })
+    rid
+}
+
+pub fn ObsRpcTracker.register_id(mut t: ObsRpcTracker, request_id: str, request_type: str, now_ms: i64, timeout_ms: i64) {
+    let dl = if (timeout_ms > 0) { now_ms + timeout_ms } else { now_ms + 5000 }
+    t.pending.insert(request_id.clone(), ObsPendingRpc {
+        request_id: request_id.clone()
+        request_type: request_type.clone()
+        deadline_ms: dl
+    })
+}
+
+pub fn ObsRpcTracker.complete(mut t: ObsRpcTracker, resp: ObsRpcResponse) -> Option<ObsRpcResponse> {
+    if (resp.request_id.is_empty()) { return .None }
+    if (t.pending.remove(resp.request_id) is .Some(_)) {
+        t.completed.insert(resp.request_id.clone(), resp.clone())
+        return .Some(resp.clone())
+    }
+    .None
+}
+
+pub fn ObsRpcTracker.take_completed(mut t: ObsRpcTracker, request_id: str) -> Option<ObsRpcResponse> {
+    t.completed.remove(request_id)
+}
+
+pub fn ObsRpcTracker.expire_stale(mut t: ObsRpcTracker, now_ms: i64) -> Vec<ObsRpcResponse> {
+    let expired_ids: Vec<str> = []
+    for rid in t.pending.keys_view() {
+        if (t.pending.lookup(rid) is .Some(p)) {
+            if (now_ms >= p.deadline_ms) {
+                expired_ids.push(rid.clone())
+            }
+        }
+    }
+    let out: Vec<ObsRpcResponse> = []
+    for rid in expired_ids {
+        if (t.pending.remove(rid) is .Some(p)) {
+            let resp = ObsRpcResponse {
+                request_id: p.request_id.clone()
+                request_type: p.request_type
+                ok: false
+                status_code: 408
+                comment: "OBS RPC request timed out"
+                response_data_json: "{}"
+            }
+            t.completed.insert(p.request_id, resp.clone())
+            out.push(resp)
+        }
+    }
+    out
+}
+
+pub fn ObsRpcTracker.fail_all(mut t: ObsRpcTracker, reason: str) -> Vec<ObsRpcResponse> {
+    let ids: Vec<str> = []
+    for rid in t.pending.keys_view() { ids.push(rid.clone()) }
+    let out: Vec<ObsRpcResponse> = []
+    for rid in ids {
+        if (t.pending.remove(rid) is .Some(p)) {
+            let resp = ObsRpcResponse {
+                request_id: p.request_id.clone()
+                request_type: p.request_type
+                ok: false
+                status_code: 0
+                comment: reason.clone()
+                response_data_json: "{}"
+            }
+            t.completed.insert(p.request_id, resp.clone())
+            out.push(resp)
+        }
+    }
+    out
+}
+
+// Shared state bundle combining ObsDiscoveryCache and ObsRpcTracker for Wave 3 tc-desktop wiring.
+pub struct ObsRpcBroker {
+    pub tracker: ObsRpcTracker = ObsRpcTracker.new()
+    pub cache: ObsDiscoveryCache = ObsDiscoveryCache.new()
+}
+
+pub fn ObsRpcBroker.new() -> ObsRpcBroker {
+    ObsRpcBroker {}
+}
+
+pub fn parse_obs_rpc_response(raw: str) -> Option<ObsRpcResponse> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let op = (cur.field("op").as_u64() catch { _ => return .None }).to_i64()
+    if (op != OP_REQUEST_RESPONSE) { return .None }
+    let d = cur.field("d") catch { _ => return .None }
+    let rid = cur_str_or(d, "requestId", "")
+    let rtype = cur_str_or(d, "requestType", "")
+    let st_cur_opt: Option<std.json.Cursor> = try { .Some(d.field("requestStatus")?) } catch { _ => .None }
+    let ok = false
+    let code: i64 = 0
+    let comment = ""
+    if (st_cur_opt is .Some(st)) {
+        ok = cur_bool_or(st, "result", false)
+        code = cur_i64_or(st, "code", 0)
+        comment = cur_str_or(st, "comment", "")
+    }
+    let rd_json = try {
+        let rd_raw = d.field("responseData")?.raw()?
+        std.text.from_utf8_slice(rd_raw)?
+    } catch {
+        _ => "{}"
+    }
+    .Some(ObsRpcResponse {
+        request_id: rid
+        request_type: rtype
+        ok: ok
+        status_code: code
+        comment: comment
+        response_data_json: rd_json
+    })
+}
+
 @derive(Eq, Show)
 pub enum ObsCommand {
     SetScene(str)
+    SetPreviewScene(str)
+    SwitchToPreviousScene
+    TriggerStudioModeTransition
+    SetStudioModeEnabled(bool)
+    SetSceneItemEnabled { scene_name: str, source_name: str, mode: str }
+    SetSourceFilterEnabled { source_name: str, filter_name: str, mode: str }
     SetInputMute { input_name: str, muted: bool }
+    ToggleInputMute(str)
+    SetInputVolume { input_name: str, volume_pct: f64, relative: bool }
+    StartRecord
+    StopRecord
     ToggleRecord
+    ToggleRecordPause
+    StartStream
+    StopStream
     ToggleStream
+    SaveReplayBuffer
+    SetTextSource { input_name: str, text: str }
+    SetBrowserUrl { input_name: str, url: str }
+    RefreshBrowserSource(str)
+    TriggerMediaAction { input_name: str, action: str }
+    SetSceneItemTransform { scene_name: str, source_name: str, transform_json: str }
+    ZoomSceneItem { scene_name: str, source_name: str, factor: f64 }
+    ResetSceneItemTransform { scene_name: str, source_name: str }
+    SetSceneTransition { transition_name: str, duration_ms: i64 }
+    ToggleVirtualCam
+    TriggerHotkey(str)
     RefreshScenes
     RefreshInputs
+    RefreshTransitions
+    RefreshSceneItems(str)
+    RefreshSourceFilters(str)
+    Call { request_id: str, request_type: str, request_data_json: str }
     Disconnect
 }
 
+// Keep ObsEvent variants strictly unchanged for downstream exhaustive match compatibility in tc-desktop.
 @derive(Eq, Show)
 pub enum ObsEvent {
     SceneList { scenes: Vec<str>, current_scene: str }
@@ -55,38 +244,48 @@ pub fn parse_obs_op(raw: [u8]) -> i64 {
 
 pub fn extract_scene_names_from_json(raw: str) -> Vec<str> {
     let out: Vec<str> = []
-    let needle = "\"sceneName\":\""
-    let pos: u64 = 0
-    while (pos < raw.len()) {
-        let hit: Option<u64> = try { .Some(raw.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
-        let .Some(idx) = hit else { break }
-        let start = idx + needle.len()
-        let end_opt: Option<u64> = try { .Some(raw.find_from("\"", start)?) } catch { NotFound { .. } => .None }
-        let .Some(end_idx) = end_opt else { break }
-        let name = raw[start..end_idx].clone()
-        if (!name.is_empty() && !out.contains(name)) {
-            out.push(name)
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try {
+        .Some(root.field("d")?.field("responseData")?.field("scenes")?)
+    } catch {
+        _ => try { .Some(root.field("scenes")?) } catch { _ => .None }
+    }
+    if (arr_opt is .Some(arr_v)) {
+        let arr = arr_v
+        loop {
+            let eo = arr.next_elem() catch { _ => .None }
+            let .Some(el) = eo else { break }
+            let nm = cur_str_or(el, "sceneName", "")
+            if (!nm.is_empty() && !out.contains(nm)) {
+                out.push(nm)
+            }
         }
-        pos = end_idx + 1
+        return out
     }
     out
 }
 
 pub fn extract_input_names_from_json(raw: str) -> Vec<str> {
     let out: Vec<str> = []
-    let needle = "\"inputName\":\""
-    let pos: u64 = 0
-    while (pos < raw.len()) {
-        let hit: Option<u64> = try { .Some(raw.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
-        let .Some(idx) = hit else { break }
-        let start = idx + needle.len()
-        let end_opt: Option<u64> = try { .Some(raw.find_from("\"", start)?) } catch { NotFound { .. } => .None }
-        let .Some(end_idx) = end_opt else { break }
-        let name = raw[start..end_idx].clone()
-        if (!name.is_empty() && !out.contains(name)) {
-            out.push(name)
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try {
+        .Some(root.field("d")?.field("responseData")?.field("inputs")?)
+    } catch {
+        _ => try { .Some(root.field("inputs")?) } catch { _ => .None }
+    }
+    if (arr_opt is .Some(arr_v)) {
+        let arr = arr_v
+        loop {
+            let eo = arr.next_elem() catch { _ => .None }
+            let .Some(el) = eo else { break }
+            let nm = cur_str_or(el, "inputName", "")
+            if (!nm.is_empty() && !out.contains(nm)) {
+                out.push(nm)
+            }
         }
-        pos = end_idx + 1
+        return out
     }
     out
 }
@@ -143,16 +342,77 @@ pub fn parse_obs_message(raw: str) -> Option<ObsEvent> {
                 return .Some(.InputList(inputs))
             }
         }
-        if (rtype == "GetStreamStatus") {
+        if (rtype == "GetStreamStatus" || rtype == "ToggleStream") {
             let act = rd.field("outputActive").as_bool() catch { _ => return .None }
             return .Some(.StreamStateChanged(act))
         }
-        if (rtype == "GetRecordStatus") {
+        if (rtype == "GetRecordStatus" || rtype == "ToggleRecord") {
             let act = rd.field("outputActive").as_bool() catch { _ => return .None }
             return .Some(.RecordStateChanged(act))
         }
     }
     .None
+}
+
+// Synchronous helper to execute a correlated OBS v5 RPC Call() using a shared ObsRpcBroker.
+pub fn obs_call_sync(
+    cmd_tx: std.sync.Channel<ObsCommand>,
+    broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
+    request_type: str,
+    request_data_json: str,
+    timeout_ms: u64,
+) -> Result<ObsRpcResponse, str> needs { std.sys.Clock } {
+    let eff_timeout = if (timeout_ms == 0u64) { 5000u64 } else { timeout_ms }
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let (is_conn, rid) = std.sync.Shared.with_mutex(broker) { mut b =>
+        if (!b.cache.connected) {
+            (false, "")
+        } else {
+            let id = b.tracker.register(request_type, now_ms, eff_timeout.to_i64())
+            (true, id)
+        }
+    }
+    if (!is_conn) {
+        return .Err("OBS is not connected")
+    }
+    let send_ok = match (cmd_tx.try_send(.Call {
+        request_id: rid.clone()
+        request_type: request_type.clone()
+        request_data_json: request_data_json.clone()
+    })) {
+        .Ok(_) => true
+        _ => false
+    }
+    if (!send_ok) {
+        std.sync.Shared.with_mutex(broker) { mut b =>
+            let _ = b.tracker.pending.remove(rid)
+        }
+        return .Err("OBS command channel unavailable or full")
+    }
+    let rem = eff_timeout
+    while (rem > 0u64) {
+        let done_opt = std.sync.Shared.with_mutex(broker) { mut b =>
+            b.tracker.take_completed(rid)
+        }
+        if (done_opt is .Some(resp)) {
+            if (resp.ok) {
+                return .Ok(resp)
+            }
+            let msg = if (resp.comment.is_empty()) {
+                "OBS request ${resp.request_type} failed (code ${resp.status_code})"
+            } else {
+                "OBS request ${resp.request_type} error (${resp.status_code}): ${resp.comment}"
+            }
+            return .Err(msg)
+        }
+        let step = if (rem < 15u64) { rem } else { 15u64 }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        rem -= step
+    }
+    std.sync.Shared.with_mutex(broker) { mut b =>
+        let _ = b.tracker.pending.remove(rid)
+    }
+    .Err("OBS RPC ${request_type} timed out")
 }
 
 fn sleep_obs_cancel(delay_ms: u64, stop_a: std.sync.Atomic<bool>, stop_b: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
@@ -166,11 +426,143 @@ fn sleep_obs_cancel(delay_ms: u64, stop_a: std.sync.Atomic<bool>, stop_b: std.sy
     !(stop_a.load(.Relaxed) || stop_b.load(.Relaxed))
 }
 
+fn handle_incoming_obs_text(
+    txt: str,
+    mut broker: ObsRpcBroker,
+    on_event: |ObsEvent| -> (),
+) -> Option<ObsRpcResponse> {
+    broker.cache.apply_raw_message(txt)
+    if (parse_obs_message(txt) is .Some(obs_ev)) {
+        on_event(obs_ev)
+    }
+    if (parse_obs_rpc_response(txt) is .Some(rpc)) {
+        let _ = broker.tracker.complete(rpc.clone())
+        return .Some(rpc)
+    }
+    .None
+}
+
+fn handle_incoming_obs_shared(
+    txt: str,
+    broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
+    on_event: |ObsEvent| -> (),
+) -> Option<ObsRpcResponse> {
+    let rpc_opt = parse_obs_rpc_response(txt)
+    std.sync.Shared.with_mutex(broker) { mut b =>
+        b.cache.apply_raw_message(txt)
+        if (rpc_opt is .Some(rpc)) {
+            let _ = b.tracker.complete(rpc.clone())
+        }
+    }
+    if (parse_obs_message(txt) is .Some(obs_ev)) {
+        on_event(obs_ev)
+    }
+    rpc_opt
+}
+
+// Performs an inline correlated RPC on the live WebSocket while still routing interleaved events/replies.
+fn ws_call_inline(
+    mut ws: http.WsConn,
+    mut req_seq: u64,
+    broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
+    request_type: str,
+    data_json: str,
+    on_event: |ObsEvent| -> (),
+    timeout_ms: u64,
+) -> Option<ObsRpcResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    req_seq += 1u64
+    let rid = "int-${req_seq}"
+    let payload = build_request_json(request_type, rid, data_json)
+    let send_dl = http.read_deadline(std.sys.Clock.now(), 2000u64)
+    ws.send_text(payload, send_dl) catch { _ => return .None }
+    let wait_dl = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    for _ in 0..32 {
+        let ev_opt: Option<http.WsEvent> = try {
+            ws.next_event(wait_dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => return .None
+            _ => return .None
+        }
+        if (ev_opt is .Some(ev)) {
+            if (ev is .Message(m)) {
+                if (m is .Text(txt)) {
+                    if (handle_incoming_obs_shared(txt, broker, on_event) is .Some(rpc)) {
+                        if (rpc.request_id == rid) {
+                            return .Some(rpc)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn ws_resolve_scene_item_inline(
+    mut ws: http.WsConn,
+    mut req_seq: u64,
+    broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
+    scene_name: str,
+    source_name: str,
+    on_event: |ObsEvent| -> (),
+) -> Option<(str, i64)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let src = source_name.trim()
+    if (src.is_empty()) { return .None }
+    let sc = if (scene_name.trim().is_empty()) {
+        std.sync.Shared.with_mutex(broker) { mut b => b.cache.current_program_scene.clone() }
+    } else {
+        scene_name.trim()
+    }
+    if (sc.is_empty()) {
+        if (ws_call_inline(mut ws, mut req_seq, broker, "GetCurrentProgramScene", "{}", on_event, 2000u64) is .Some(_)) {
+            sc = std.sync.Shared.with_mutex(broker) { mut b => b.cache.current_program_scene.clone() }
+        }
+    }
+    if (sc.is_empty()) { return .None }
+    let cached_hit = std.sync.Shared.with_mutex(broker) { mut b => b.cache.resolve_scene_item(sc, src) }
+    if (cached_hit is .Some(hit)) {
+        return .Some(hit)
+    }
+    let id_data = "{\"sceneName\":${json_quote_str(sc)},\"sourceName\":${json_quote_str(src)}}"
+    if (ws_call_inline(mut ws, mut req_seq, broker, "GetSceneItemId", id_data, on_event, 2000u64) is .Some(resp)) {
+        if (resp.ok) {
+            let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+            let id = cur_i64_or(cur, "sceneItemId", 0)
+            if (id > 0) { return .Some((sc, id)) }
+        }
+    }
+    let list_data = "{\"sceneName\":${json_quote_str(sc)}}"
+    if (ws_call_inline(mut ws, mut req_seq, broker, "GetSceneItemList", list_data, on_event, 2000u64) is .Some(lresp)) {
+        if (lresp.ok) {
+            let items = parse_scene_item_list_json(lresp.response_data_json, sc, "")
+            let expanded: Vec<ObsSceneItemInfo> = []
+            for it in items {
+                expanded.push(it.clone())
+                if (it.is_group && !it.source_name.is_empty()) {
+                    let gdata = "{\"sceneName\":${json_quote_str(it.source_name)}}"
+                    if (ws_call_inline(mut ws, mut req_seq, broker, "GetGroupSceneItemList", gdata, on_event, 2000u64) is .Some(gresp)) {
+                        if (gresp.ok) {
+                            let children = parse_scene_item_list_json(gresp.response_data_json, sc, it.source_name)
+                            for ch in children { expanded.push(ch.clone()) }
+                        }
+                    }
+                }
+            }
+            return std.sync.Shared.with_mutex(broker) { mut b =>
+                b.cache.set_scene_items(sc, expanded.clone())
+                b.cache.resolve_scene_item(sc, src)
+            }
+        }
+    }
+    .None
+}
+
 fn run_obs_session_once(
     cfg: ObsLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
     cmd_rx: std.sync.Channel<ObsCommand>,
+    broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
     on_status: |bool, str| -> (),
     on_event: |ObsEvent| -> (),
 ) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
@@ -189,6 +581,10 @@ fn run_obs_session_once(
     }
     let closed_cleanly = false
     errdefer {
+        std.sync.Shared.with_mutex(broker) { mut b =>
+            let _ = b.tracker.fail_all("OBS connection closed")
+            b.cache.reset()
+        }
         if (!closed_cleanly) {
             http.WsConn.abort(move ws)
         }
@@ -280,12 +676,16 @@ fn run_obs_session_once(
         return (false, false)
     }
 
-    // 4. Hydrate scenes, inputs, stream status, and record status
-    let req_seq: u64 = 1
+    // 4. Hydrate version, scenes, inputs, transitions, stream status, and record status
+    std.sync.Shared.with_mutex(broker) { mut b =>
+        b.cache.reset()
+        b.cache.connected = true
+    }
+    let req_seq: u64 = 1u64
     let dl_init = http.read_deadline(std.sys.Clock.now(), 2000u64)
-    for rt in ["GetSceneList", "GetInputList", "GetStreamStatus", "GetRecordStatus"] {
-        let msg = build_request_json(rt, "req-${req_seq}", "{}")
-        req_seq += 1
+    for rt in ["GetVersion", "GetSceneList", "GetInputList", "GetSceneTransitionList", "GetStreamStatus", "GetRecordStatus"] {
+        let msg = build_request_json(rt, "init-${req_seq}", "{}")
+        req_seq += 1u64
         ws.send_text(msg.trim(), dl_init) catch { _ => () }
     }
     on_status(true, "OBS connected (${url})")
@@ -296,34 +696,199 @@ fn run_obs_session_once(
             match (cmd_rx.try_recv()) {
                 .Ok(cmd) => {
                     let dl = http.read_deadline(std.sys.Clock.now(), 2000u64)
-                    let rid = "req-${req_seq}"
-                    req_seq += 1
+                    req_seq += 1u64
+                    let rid = "cmd-${req_seq}"
                     match (cmd) {
                         .SetScene(sc) => {
-                            let msg = build_set_scene_json(rid, sc)
-                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                            std.sync.Shared.with_mutex(broker) { mut b => b.cache.set_program_scene(sc) }
+                            ws.send_text(build_set_scene_json(rid, sc), dl) catch { _ => () }
+                        }
+                        .SetPreviewScene(sc) => {
+                            std.sync.Shared.with_mutex(broker) { mut b => b.cache.current_preview_scene = sc.clone() }
+                            ws.send_text(build_set_preview_scene_json(rid, sc), dl) catch { _ => () }
+                        }
+                        .SwitchToPreviousScene => {
+                            let prev = std.sync.Shared.with_mutex(broker) { mut b => b.cache.previous_program_scene.clone() }
+                            if (!prev.is_empty()) {
+                                std.sync.Shared.with_mutex(broker) { mut b => b.cache.set_program_scene(prev) }
+                                ws.send_text(build_set_scene_json(rid, prev), dl) catch { _ => () }
+                            }
+                        }
+                        .TriggerStudioModeTransition => {
+                            ws.send_text(build_trigger_studio_mode_transition_json(rid), dl) catch { _ => () }
+                        }
+                        .SetStudioModeEnabled(en) => {
+                            ws.send_text(build_set_studio_mode_enabled_json(rid, en), dl) catch { _ => () }
+                        }
+                        .SetSceneItemEnabled { scene_name, source_name, mode } => {
+                            if (ws_resolve_scene_item_inline(mut ws, mut req_seq, broker, scene_name, source_name, on_event) is .Some((cont, item_id))) {
+                                let ml = std.text.ascii_lower_str(mode.trim())
+                                let desired = if (ml == "show" || ml == "enable" || ml == "true") {
+                                    true
+                                } else if (ml == "hide" || ml == "disable" || ml == "false") {
+                                    false
+                                } else {
+                                    let get_d = "{\"sceneName\":${json_quote_str(cont)},\"sceneItemId\":${item_id}}"
+                                    let cur_en = if (ws_call_inline(mut ws, mut req_seq, broker, "GetSceneItemEnabled", get_d, on_event, 2000u64) is .Some(gr)) {
+                                        let gc = std.json.Cursor.new(std.bytes.of_str(gr.response_data_json).view_of())
+                                        cur_bool_or(gc, "sceneItemEnabled", false)
+                                    } else {
+                                        false
+                                    }
+                                    !cur_en
+                                }
+                                ws.send_text(build_set_scene_item_enabled_json(rid, cont, item_id, desired), dl) catch { _ => () }
+                            }
+                        }
+                        .SetSourceFilterEnabled { source_name, filter_name, mode } => {
+                            let ml = std.text.ascii_lower_str(mode.trim())
+                            let desired = if (ml == "enable" || ml == "show" || ml == "true") {
+                                true
+                            } else if (ml == "disable" || ml == "hide" || ml == "false") {
+                                false
+                            } else {
+                                let gd = "{\"sourceName\":${json_quote_str(source_name)},\"filterName\":${json_quote_str(filter_name)}}"
+                                let cur_en = if (ws_call_inline(mut ws, mut req_seq, broker, "GetSourceFilter", gd, on_event, 2000u64) is .Some(gr)) {
+                                    let gc = std.json.Cursor.new(std.bytes.of_str(gr.response_data_json).view_of())
+                                    cur_bool_or(gc, "filterEnabled", false)
+                                } else {
+                                    false
+                                }
+                                !cur_en
+                            }
+                            ws.send_text(build_set_source_filter_enabled_json(rid, source_name, filter_name, desired), dl) catch { _ => () }
                         }
                         .SetInputMute { input_name, muted } => {
-                            let msg = build_set_input_mute_json(rid, input_name, muted)
-                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                            std.sync.Shared.with_mutex(broker) { mut b => b.cache.set_input_mute(input_name, muted) }
+                            ws.send_text(build_set_input_mute_json(rid, input_name, muted), dl) catch { _ => () }
                         }
-                        .ToggleRecord => {
-                            let msg = build_toggle_record_json(rid)
-                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        .ToggleInputMute(input_name) => {
+                            ws.send_text(build_toggle_input_mute_json(rid, input_name), dl) catch { _ => () }
                         }
-                        .ToggleStream => {
-                            let msg = build_toggle_stream_json(rid)
-                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        .SetInputVolume { input_name, volume_pct, relative } => {
+                            let target_pct = volume_pct
+                            if (relative) {
+                                let gd = "{\"inputName\":${json_quote_str(input_name)}}"
+                                if (ws_call_inline(mut ws, mut req_seq, broker, "GetInputVolume", gd, on_event, 2000u64) is .Some(gr)) {
+                                    let cur_pct = parse_input_volume_pct_json(gr.response_data_json) ?? 0.0
+                                    target_pct = cur_pct + volume_pct
+                                }
+                            }
+                            if (target_pct < 0.0) { target_pct = 0.0 }
+                            if (target_pct > 100.0) { target_pct = 100.0 }
+                            ws.send_text(build_set_input_volume_pct_json(rid, input_name, target_pct), dl) catch { _ => () }
                         }
-                        .RefreshScenes => {
-                            let msg = build_request_json("GetSceneList", rid, "{}")
-                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        .StartRecord => ws.send_text(build_start_record_json(rid), dl) catch { _ => () }
+                        .StopRecord => ws.send_text(build_stop_record_json(rid), dl) catch { _ => () }
+                        .ToggleRecord => ws.send_text(build_toggle_record_json(rid), dl) catch { _ => () }
+                        .ToggleRecordPause => ws.send_text(build_toggle_record_pause_json(rid), dl) catch { _ => () }
+                        .StartStream => ws.send_text(build_start_stream_json(rid), dl) catch { _ => () }
+                        .StopStream => ws.send_text(build_stop_stream_json(rid), dl) catch { _ => () }
+                        .ToggleStream => ws.send_text(build_toggle_stream_json(rid), dl) catch { _ => () }
+                        .SaveReplayBuffer => ws.send_text(build_save_replay_buffer_json(rid), dl) catch { _ => () }
+                        .SetTextSource { input_name, text } => {
+                            ws.send_text(build_set_text_source_json(rid, input_name, text), dl) catch { _ => () }
                         }
-                        .RefreshInputs => {
-                            let msg = build_request_json("GetInputList", rid, "{}")
-                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        .SetBrowserUrl { input_name, url } => {
+                            ws.send_text(build_set_browser_url_json(rid, input_name, url), dl) catch { _ => () }
+                        }
+                        .RefreshBrowserSource(input_name) => {
+                            ws.send_text(build_refresh_browser_source_json(rid, input_name), dl) catch { _ => () }
+                        }
+                        .TriggerMediaAction { input_name, action } => {
+                            ws.send_text(build_trigger_media_action_json(rid, input_name, action), dl) catch { _ => () }
+                        }
+                        .SetSceneItemTransform { scene_name, source_name, transform_json } => {
+                            if (ws_resolve_scene_item_inline(mut ws, mut req_seq, broker, scene_name, source_name, on_event) is .Some((cont, item_id))) {
+                                ws.send_text(build_set_scene_item_transform_json(rid, cont, item_id, transform_json), dl) catch { _ => () }
+                            }
+                        }
+                        .ZoomSceneItem { scene_name, source_name, factor } => {
+                            if (ws_resolve_scene_item_inline(mut ws, mut req_seq, broker, scene_name, source_name, on_event) is .Some((cont, item_id))) {
+                                let gd = "{\"sceneName\":${json_quote_str(cont)},\"sceneItemId\":${item_id}}"
+                                if (ws_call_inline(mut ws, mut req_seq, broker, "GetSceneItemTransform", gd, on_event, 2000u64) is .Some(gr)) {
+                                    if (parse_scene_item_transform(gr.response_data_json) is .Some(cur_tr)) {
+                                        std.sync.Shared.with_mutex(broker) { mut b =>
+                                            b.cache.save_zoom_baseline_if_absent(cont, item_id, cur_tr.clone())
+                                        }
+                                        let fields = cur_tr.zoomed_fields_json(factor)
+                                        ws.send_text(build_set_scene_item_transform_json(rid, cont, item_id, fields), dl) catch { _ => () }
+                                    }
+                                }
+                            }
+                        }
+                        .ResetSceneItemTransform { scene_name, source_name } => {
+                            if (ws_resolve_scene_item_inline(mut ws, mut req_seq, broker, scene_name, source_name, on_event) is .Some((cont, item_id))) {
+                                let base_opt = std.sync.Shared.with_mutex(broker) { mut b =>
+                                    b.cache.take_zoom_baseline(cont, item_id)
+                                }
+                                let fields = if (base_opt is .Some(base)) {
+                                    base.to_writable_json()
+                                } else {
+                                    default_reset_transform_json()
+                                }
+                                ws.send_text(build_set_scene_item_transform_json(rid, cont, item_id, fields), dl) catch { _ => () }
+                            }
+                        }
+                        .SetSceneTransition { transition_name, duration_ms } => {
+                            ws.send_text(build_set_current_scene_transition_json(rid, transition_name), dl) catch { _ => () }
+                            if (duration_ms > 0) {
+                                req_seq += 1u64
+                                ws.send_text(build_set_transition_duration_json("cmd-${req_seq}", duration_ms), dl) catch { _ => () }
+                            }
+                        }
+                        .ToggleVirtualCam => ws.send_text(build_toggle_virtual_cam_json(rid), dl) catch { _ => () }
+                        .TriggerHotkey(hk) => ws.send_text(build_trigger_hotkey_json(rid, hk), dl) catch { _ => () }
+                        .RefreshScenes => ws.send_text(build_get_scene_list_json(rid), dl) catch { _ => () }
+                        .RefreshInputs => ws.send_text(build_get_input_list_json(rid), dl) catch { _ => () }
+                        .RefreshTransitions => ws.send_text(build_get_transition_list_json(rid), dl) catch { _ => () }
+                        .RefreshSceneItems(sc) => {
+                            let target_sc = if (sc.trim().is_empty()) {
+                                std.sync.Shared.with_mutex(broker) { mut b => b.cache.current_program_scene.clone() }
+                            } else {
+                                sc.trim()
+                            }
+                            if (!target_sc.is_empty()) {
+                                let gd = "{\"sceneName\":${json_quote_str(target_sc)}}"
+                                if (ws_call_inline(mut ws, mut req_seq, broker, "GetSceneItemList", gd, on_event, 2000u64) is .Some(lresp)) {
+                                    if (lresp.ok) {
+                                        let parsed = parse_scene_item_list_json(lresp.response_data_json, target_sc, "")
+                                        std.sync.Shared.with_mutex(broker) { mut b => b.cache.set_scene_items(target_sc, parsed.clone()) }
+                                    }
+                                }
+                            }
+                        }
+                        .RefreshSourceFilters(src) => {
+                            let gd = "{\"sourceName\":${json_quote_str(src)}}"
+                            if (ws_call_inline(mut ws, mut req_seq, broker, "GetSourceFilterList", gd, on_event, 2000u64) is .Some(fresp)) {
+                                if (fresp.ok) {
+                                    let parsed = parse_filter_list_json(fresp.response_data_json)
+                                    std.sync.Shared.with_mutex(broker) { mut b => b.cache.set_source_filters(src, parsed.clone()) }
+                                }
+                            }
+                        }
+                        .Call { request_id, request_type, request_data_json } => {
+                            let eff_id = if (request_id.is_empty()) { rid } else { request_id }
+                            let msg = build_request_json(request_type, eff_id, request_data_json)
+                            ws.send_text(msg, dl) catch {
+                                err => {
+                                    std.sync.Shared.with_mutex(broker) { mut b =>
+                                        let _ = b.tracker.complete(ObsRpcResponse {
+                                            request_id: eff_id.clone()
+                                            request_type: request_type.clone()
+                                            ok: false
+                                            comment: "send failed: ${err}"
+                                            response_data_json: "{}"
+                                        })
+                                    }
+                                }
+                            }
                         }
                         .Disconnect => {
+                            std.sync.Shared.with_mutex(broker) { mut b =>
+                                let _ = b.tracker.fail_all("OBS disconnected")
+                                b.cache.reset()
+                            }
                             closed_cleanly = true
                             http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
                             on_status(false, "OBS disconnected")
@@ -340,6 +905,10 @@ fn run_obs_session_once(
         } catch {
             http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
             err => {
+                std.sync.Shared.with_mutex(broker) { mut b =>
+                    let _ = b.tracker.fail_all("OBS disconnected: ${err}")
+                    b.cache.reset()
+                }
                 on_status(false, "OBS disconnected: ${err}")
                 closed_cleanly = true
                 http.WsConn.abort(move ws)
@@ -350,12 +919,14 @@ fn run_obs_session_once(
             match (ev) {
                 .Message(m) => {
                     if (m is .Text(txt)) {
-                        if (parse_obs_message(txt) is .Some(obs_ev)) {
-                            on_event(obs_ev)
-                        }
+                        let _ = handle_incoming_obs_shared(txt, broker, on_event)
                     }
                 }
                 .Closed(_) => {
+                    std.sync.Shared.with_mutex(broker) { mut b =>
+                        let _ = b.tracker.fail_all("OBS closed connection")
+                        b.cache.reset()
+                    }
                     on_status(false, "OBS closed connection")
                     closed_cleanly = true
                     http.WsConn.abort(move ws)
@@ -365,23 +936,29 @@ fn run_obs_session_once(
             }
         }
     }
+    std.sync.Shared.with_mutex(broker) { mut b =>
+        let _ = b.tracker.fail_all("OBS disconnected")
+        b.cache.reset()
+    }
     closed_cleanly = true
     http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
     on_status(false, "OBS disconnected")
     (true, true)
 }
 
-pub fn run_obs_live(
+// Live OBS WebSocket v5 runner with shared ObsRpcBroker (correlated Call() + discovery cache).
+pub fn run_obs_live_with_broker(
     cfg: ObsLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
     cmd_rx: std.sync.Channel<ObsCommand>,
+    broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
     on_status: |bool, str| -> (),
     on_event: |ObsEvent| -> (),
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
     let delay_ms: u64 = 1000u64
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
-        let (had_session, manual) = run_obs_session_once(cfg, stop_flag, global_stop, cmd_rx, on_status, on_event)
+        let (had_session, manual) = run_obs_session_once(cfg, stop_flag, global_stop, cmd_rx, broker, on_status, on_event)
         if (manual || stop_flag.load(.Relaxed) || global_stop.load(.Relaxed)) {
             break
         }
@@ -394,6 +971,20 @@ pub fn run_obs_live(
         }
         delay_ms = if (delay_ms * 2u64 > 15000u64) { 15000u64 } else { delay_ms * 2u64 }
     }
+}
+
+// Backwards-compatible entry point used by tc-desktop/main.blood.
+pub fn run_obs_live(
+    cfg: ObsLiveConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    cmd_rx: std.sync.Channel<ObsCommand>,
+    on_status: |bool, str| -> (),
+    on_event: |ObsEvent| -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let broker = std.sync.Shared.new_mutex(ObsRpcBroker.new())
+    defer { std.sync.Shared.release_mutex(move broker) }
+    run_obs_live_with_broker(cfg, stop_flag, global_stop, cmd_rx, broker, on_status, on_event)
 }
 
 test "obs identify uses 2047 and parses op=5 events and op=7 responses" {
@@ -418,4 +1009,39 @@ test "obs identify uses 2047 and parses op=5 events and op=7 responses" {
     assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"InputMuteStateChanged\",\"eventData\":{\"inputName\":\"GoXLR Mic\",\"inputMuted\":true}}}") == .Some(.InputMuteStateChanged { input_name: "GoXLR Mic", muted: true })
     assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"InputNameChanged\",\"eventData\":{\"oldInputName\":\"Mic\",\"inputName\":\"Desk Mic\"}}}") == .Some(.InputNameChanged { old_name: "Mic", new_name: "Desk Mic" })
     assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"InputRemoved\",\"eventData\":{\"inputName\":\"Old Mic\"}}}") == .Some(.InputRemoved("Old Mic"))
+}
+
+test "obs rpc tracker correlates request ids, handles errors, timeouts, and disconnect fail-all" {
+    let tr = ObsRpcTracker.new()
+    let id1 = tr.register("GetVersion", 1000, 3000)
+    let id2 = tr.register("SetCurrentProgramScene", 1000, 2000)
+    let id3 = tr.register("GetSceneList", 1000, 5000)
+    assert id1 == "req-1" && id2 == "req-2" && id3 == "req-3"
+
+    let ok_frame = "{\"op\":7,\"d\":{\"requestType\":\"GetVersion\",\"requestId\":\"req-1\",\"requestStatus\":{\"result\":true,\"code\":100},\"responseData\":{\"obsVersion\":\"31.0.0\"}}}"
+    let .Some(parsed1) = parse_obs_rpc_response(ok_frame) else { assert false; return }
+    assert parsed1.ok && parsed1.status_code == 100 && parsed1.response_data_json.contains("31.0.0")
+    assert tr.complete(parsed1.clone()) is .Some(_)
+    assert tr.take_completed("req-1") is .Some(_)
+    // Duplicate response ignored once matched
+    assert tr.complete(parsed1) is .None
+
+    // Timeout expires req-2 at t=3500 but leaves req-3 active
+    let expired = tr.expire_stale(3500)
+    assert expired.len() == 1u64
+    assert expired[0].request_id == "req-2" && !expired[0].ok && expired[0].status_code == 408
+
+    // Fail-all cleans up remaining req-3 on disconnect
+    let failed = tr.fail_all("OBS disconnected")
+    assert failed.len() == 1u64
+    assert failed[0].request_id == "req-3" && failed[0].comment == "OBS disconnected"
+    assert tr.pending.len() == 0u64
+
+    // Broker correlation via handle_incoming_obs_text
+    let broker = ObsRpcBroker.new()
+    broker.tracker.register_id("req-99", "SetCurrentProgramScene", 0, 5000)
+    let err_frame = "{\"op\":7,\"d\":{\"requestType\":\"SetCurrentProgramScene\",\"requestId\":\"req-99\",\"requestStatus\":{\"result\":false,\"code\":600,\"comment\":\"No source found\"}}}"
+    let _ = handle_incoming_obs_text(err_frame, mut broker, { _ => () })
+    let .Some(r) = broker.tracker.take_completed("req-99") else { assert false; return }
+    assert !r.ok && r.status_code == 600 && r.comment == "No source found"
 }

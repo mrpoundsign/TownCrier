@@ -1,30 +1,148 @@
 namespace tc_compat_streamerbot
 
-// Streamer.bot WebSocket protocol compatibility (internal/compat/streamerbot/ws_server.go + ws_bridge.go):
-//   - Inbound `@streamerbot/client`-compatible `/sb-ws` JSON handler
-//     (Hello, SHA-256 Authenticate, Subscribe, UnSubscribe, GetActions, DoAction,
-//      GetEvents, GetInfo, GetGlobals, GetGlobal, GetCommands, GetBroadcaster, GetActiveViewers)
-//   - Outbound remote DoAction builder & bridge helpers.
+// Streamer.bot WebSocket protocol compatibility (internal/compat/streamerbot/ws_server.go):
+//   - Inbound `@streamerbot/client`-compatible `/sb-ws` JSON handler:
+//     Hello, SHA-256 Authenticate, Subscribe, UnSubscribe, GetInfo, GetActions, DoAction (with args),
+//     GetEvents, GetBroadcaster, GetCredits, GetGlobals, GetGlobal,
+//     GetUserGlobals / TwitchGetUserGlobals / YouTubeGetUserGlobals / KickGetUserGlobals,
+//     GetCommands, GetCodeTriggers, ExecuteCodeTrigger, GetActiveViewers.
+//   - Per-client (source -> event_type) subscription filtering + event fanout envelope builders
+//     for Twitch/YouTube/Kick chat & stream events, OBS events, commands, global vars, actions, custom events.
+
+fn jquote(s: str) -> str {
+    tc_obs.json_quote_str(s)
+}
+
+fn jbool(v: bool) -> str {
+    if (v) { "true" } else { "false" }
+}
 
 pub fn compute_sb_auth_response(password: str, salt: str, challenge: str) -> str {
     tc_obs.compute_auth_response(password, salt, challenge)
 }
 
 pub fn build_sb_hello_json(instance_id: str, version: str, salt: str, challenge: str) -> str {
+    let qid = jquote(instance_id)
+    let qv = jquote(version)
     if (!salt.is_empty() && !challenge.is_empty()) {
-        "{\"request\":\"Hello\",\"info\":{\"instanceId\":\"${instance_id}\",\"name\":\"TownCrier\",\"os\":\"blood\",\"version\":\"${version}\"},\"authentication\":{\"challenge\":\"${challenge}\",\"salt\":\"${salt}\"}}"
+        let qs = jquote(salt)
+        let qc = jquote(challenge)
+        "{\"request\":\"Hello\",\"info\":{\"instanceId\":${qid},\"name\":\"TownCrier\",\"os\":\"blood\",\"version\":${qv},\"source\":\"websocketServer\",\"mode\":\"normal\"},\"authentication\":{\"challenge\":${qc},\"salt\":${qs}}}"
     } else {
-        "{\"request\":\"Hello\",\"info\":{\"instanceId\":\"${instance_id}\",\"name\":\"TownCrier\",\"os\":\"blood\",\"version\":\"${version}\"}}"
+        "{\"request\":\"Hello\",\"info\":{\"instanceId\":${qid},\"name\":\"TownCrier\",\"os\":\"blood\",\"version\":${qv},\"source\":\"websocketServer\",\"mode\":\"normal\"}}"
     }
 }
 
 pub fn build_sb_event_json(source: str, event_type: str, data_json: str) -> str {
-    "{\"event\":{\"source\":\"${source}\",\"type\":\"${event_type}\"},\"data\":${data_json}}"
+    let qs = jquote(source)
+    let qt = jquote(event_type)
+    let dj = if (data_json.trim().is_empty()) { "{}" } else { data_json.trim() }
+    "{\"event\":{\"source\":${qs},\"type\":${qt}},\"data\":${dj}}"
+}
+
+pub fn build_sb_event_envelope(source: str, event_type: str, timestamp: str, data_json: str) -> str {
+    let qs = jquote(source)
+    let qt = jquote(event_type)
+    let qts = jquote(timestamp)
+    let dj = if (data_json.trim().is_empty()) { "{}" } else { data_json.trim() }
+    "{\"timeStamp\":${qts},\"event\":{\"source\":${qs},\"type\":${qt}},\"data\":${dj}}"
 }
 
 pub fn build_sb_do_action_req(id: str, action_id: str, action_name: str, args_json: str) -> str {
     let aj = if (args_json.trim().is_empty()) { "{}" } else { args_json.trim() }
-    "{\"request\":\"DoAction\",\"id\":\"${id}\",\"action\":{\"id\":\"${action_id}\",\"name\":\"${action_name}\"},\"args\":${aj}}"
+    "{\"request\":\"DoAction\",\"id\":${jquote(id)},\"action\":{\"id\":${jquote(action_id)},\"name\":${jquote(action_name)}},\"args\":${aj}}"
+}
+
+pub const SB_SUPPORTED_EVENTS_JSON: str = """
+{"Twitch":["ChatMessage","Announcement","Follow","Sub","ReSub","GiftSub","GiftBomb","Cheer","Raid","RewardRedemption","ChatMessageDeleted","ChatCleared","UserBanned"],"YouTube":["Message","MessageDeleted","SuperChat","SuperSticker","NewSponsor","MemberMileStone","GiftMembershipReceived","UserBanned"],"Kick":["ChatMessage","ChatMessageDeleted","ChatCleared","Follow","Subscription","Resubscription","GiftedSubscriptions","RewardRedemption","UserBanned"],"General":["Custom"],"Command":["Triggered"],"Misc":["GlobalVariableUpdated"],"Obs":["Connected","Disconnected","SceneChanged","InputMuteStateChanged","StreamStateChanged","RecordStateChanged"],"Raw":["Action","ActionCompleted"]}
+"""
+
+@derive(Eq, Show)
+pub struct SbDoActionCall {
+    pub action_id: str = ""
+    pub action_name: str = ""
+    pub args: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct SbCodeTriggerCall {
+    pub trigger_name: str = ""
+    pub args: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct SbBroadcasterPlatform {
+    pub user_id: str = ""
+    pub user_login: str = ""
+    pub user_name: str = ""
+    pub bot_user_id: str = ""
+    pub bot_user_login: str = ""
+    pub bot_user_name: str = ""
+    pub connected: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SbBroadcasterInfo {
+    pub platforms: Map<str, SbBroadcasterPlatform> = Map.new()
+    pub connected: Vec<str> = []
+    pub disconnected: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SbCreditsData {
+    pub follows: Vec<str> = []
+    pub cheers: Vec<str> = []
+    pub subs: Vec<str> = []
+    pub resubs: Vec<str> = []
+    pub gift_subs: Vec<str> = []
+    pub gift_bombs: Vec<str> = []
+    pub raided: Vec<str> = []
+    pub reward_redemptions: Vec<str> = []
+    pub moderators: Vec<str> = []
+    pub subscribers: Vec<str> = []
+    pub vips: Vec<str> = []
+    pub users: Vec<str> = []
+    pub custom_groups: Map<str, Vec<str>> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct SbCommandInfo {
+    pub id: str
+    pub name: str
+    pub enabled: bool = true
+    pub group: str = ""
+    pub commands: Vec<str> = []
+    pub case_sensitive: bool = false
+    pub sources: i64 = 1
+}
+
+@derive(Eq, Show)
+pub struct SbCodeTriggerInfo {
+    pub name: str
+    pub event_name: str
+    pub category: str = "Custom"
+}
+
+@derive(Eq, Show)
+pub struct SbUserGlobalVar {
+    pub platform: str
+    pub user_id: str
+    pub user_login: str = ""
+    pub user_name: str = ""
+    pub name: str
+    pub value: str = ""
+    pub last_write: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SbActiveViewer {
+    pub id: str
+    pub login: str
+    pub display: str
+    pub platform: str = "twitch"
+    pub role: i64 = 0
+    pub subscribed: bool = false
+    pub last_active: str = ""
 }
 
 pub struct SbWsSession {
@@ -37,38 +155,258 @@ pub struct SbWsSession {
     pub subscriptions: Set<str> = Set.new()
     pub actions: Vec<(str, str, bool)> = [] // (id, name, enabled)
     pub dispatched_actions: Vec<str> = []
+    // Extended parity state (all defaulted for 100% backwards-compatibility with tc-ws)
+    pub sub_map: Map<str, Set<str>> = Map.new()
+    pub dispatched_action_calls: Vec<SbDoActionCall> = []
+    pub dispatched_code_triggers: Vec<SbCodeTriggerCall> = []
+    pub globals: Map<str, str> = Map.new()
+    pub session_globals: Map<str, str> = Map.new()
+    pub user_globals: Vec<SbUserGlobalVar> = []
+    pub broadcaster: SbBroadcasterInfo = SbBroadcasterInfo {}
+    pub credits: SbCreditsData = SbCreditsData {}
+    pub commands: Vec<SbCommandInfo> = []
+    pub code_triggers: Vec<SbCodeTriggerInfo> = []
+    pub active_viewers: Vec<SbActiveViewer> = []
 }
 
 fn json_str_sb(cur: std.json.Cursor, k: str) -> str {
     try { cur.field(k)?.as_str()? } catch { _ => "" }
 }
 
+fn json_bool_sb(cur: std.json.Cursor, k: str, fb: bool) -> bool {
+    try { cur.field(k)?.as_bool()? } catch { _ => fb }
+}
+
+fn json_string_array(items: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0..items.len() {
+        if (i > 0u64) { b.push_byte(',') }
+        std.json.push_str(mut b, items[i])
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+fn parse_flat_args_object(cur_opt: Option<std.json.Cursor>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(c_val) = cur_opt else { return out }
+    let c = c_val
+    loop {
+        let f_opt = c.next_field() catch { _ => .None }
+        let .Some(f) = f_opt else { break }
+        let k = f.key_str() catch { _ => continue }
+        let val_s = try {
+            f.value.as_str()?
+        } catch {
+            _ => try {
+                let raw = f.value.raw()?
+                let s = std.text.from_utf8_slice(raw)?
+                if (s == "null") { "" } else { s }
+            } catch { _ => "" }
+        }
+        out.insert(k, val_s)
+    }
+    out
+}
+
+fn parse_sub_events_map(cur_opt: Option<std.json.Cursor>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let .Some(c_val) = cur_opt else { return out }
+    let c = c_val
+    loop {
+        let f_opt = c.next_field() catch { _ => .None }
+        let .Some(f) = f_opt else { break }
+        let src = f.key_str() catch { _ => continue }
+        let types: Vec<str> = []
+        let arr = f.value
+        let is_arr = try { arr.kind()? is .Array } catch { _ => false }
+        if (is_arr) {
+            loop {
+                let eo = arr.next_elem() catch { _ => .None }
+                let .Some(el) = eo else { break }
+                let ts = try { el.as_str()? } catch { _ => "" }
+                if (!ts.trim().is_empty()) { types.push(ts.trim()) }
+            }
+        }
+        out.insert(src, types)
+    }
+    out
+}
+
+pub fn SbWsSession.subscribe_events(mut sess: SbWsSession, events: Map<str, Vec<str>>) {
+    if (events.len() == 0u64) {
+        let _ = sess.subscriptions.insert("all")
+        let star = Set.new<str>()
+        let _ = star.insert("*")
+        sess.sub_map.insert("*", star)
+        return
+    }
+    for src in events.keys_view() {
+        let ls = std.text.ascii_lower_str(src.trim())
+        if (ls.is_empty()) { continue }
+        let set = sess.sub_map.lookup(ls) ?? Set.new()
+        let types = events.lookup(src) ?? []
+        if (types.len() == 0u64) {
+            let _ = set.insert("*")
+            let _ = sess.subscriptions.insert("${ls}:*")
+        } else {
+            for t in types {
+                let lt = std.text.ascii_lower_str(t.trim())
+                if (!lt.is_empty()) {
+                    let _ = set.insert(lt.clone())
+                    let _ = sess.subscriptions.insert("${ls}:${lt}")
+                }
+            }
+        }
+        sess.sub_map.insert(ls, set)
+    }
+}
+
+pub fn SbWsSession.unsubscribe_events(mut sess: SbWsSession, events: Map<str, Vec<str>>) {
+    if (events.len() == 0u64) {
+        let _ = sess.subscriptions.remove("all")
+        let _ = sess.sub_map.remove("*")
+        return
+    }
+    for src in events.keys_view() {
+        let ls = std.text.ascii_lower_str(src.trim())
+        if (ls.is_empty()) { continue }
+        let types = events.lookup(src) ?? []
+        if (types.len() == 0u64) {
+            let _ = sess.sub_map.remove(ls)
+            let _ = sess.subscriptions.remove("${ls}:*")
+            continue
+        }
+        if (sess.sub_map.lookup(ls) is .Some(set)) {
+            for t in types {
+                let lt = std.text.ascii_lower_str(t.trim())
+                let _ = set.remove(lt.clone())
+                let _ = sess.subscriptions.remove("${ls}:${lt}")
+            }
+            if (set.len() == 0u64) {
+                let _ = sess.sub_map.remove(ls)
+            } else {
+                sess.sub_map.insert(ls, set)
+            }
+        }
+    }
+}
+
+pub fn SbWsSession.is_subscribed(sess: SbWsSession, source: str, event_type: str) -> bool {
+    let ls = std.text.ascii_lower_str(source.trim())
+    let lt = std.text.ascii_lower_str(event_type.trim())
+    if (sess.sub_map.lookup("*") is .Some(star)) {
+        if (star.contains("*") || star.contains(lt)) { return true }
+    }
+    if (sess.sub_map.lookup(ls) is .Some(set)) {
+        if (set.contains("*") || set.contains(lt)) { return true }
+    }
+    sess.subscriptions.contains("all")
+}
+
+pub fn SbWsSession.should_receive_event(sess: SbWsSession, source: str, event_type: str) -> bool {
+    let authed = sess.password.is_empty() || sess.authenticated
+    authed && sess.is_subscribed(source, event_type)
+}
+
+fn SbWsSession.snapshot_subs_json(sess: SbWsSession) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    for src in sess.sub_map.keys_view() {
+        if (sess.sub_map.lookup(src) is .Some(set)) {
+            if (!first) { b.push_byte(',') }
+            first = false
+            std.json.push_str(mut b, src)
+            b.push_str(":[")
+            let tf = true
+            for t in set.items_view() {
+                if (!tf) { b.push_byte(',') }
+                tf = false
+                std.json.push_str(mut b, t)
+            }
+            b.push_byte(']')
+        }
+    }
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+fn SbWsSession.build_broadcaster_json(sess: SbWsSession, id: str) -> str {
+    let pb = std.bytes.Bytes.new()
+    pb.push_byte('{')
+    let first = true
+    if (sess.broadcaster.platforms.lookup("twitch") is .Some(tw)) {
+        first = false
+        pb.push_str("\"twitch\":{\"broadcastUser\":${jquote(tw.user_name)},\"broadcastUserName\":${jquote(tw.user_login)},\"broadcastUserId\":${jquote(tw.user_id)},\"botUser\":${jquote(tw.bot_user_name)},\"botUserName\":${jquote(tw.bot_user_login)},\"botUserId\":${jquote(tw.bot_user_id)}}")
+    }
+    if (sess.broadcaster.platforms.lookup("youtube") is .Some(yt)) {
+        if (!first) { pb.push_byte(',') }
+        first = false
+        pb.push_str("\"youtube\":{\"broadcastUserName\":${jquote(yt.user_name)},\"broadcastUserId\":${jquote(yt.user_id)}}")
+    }
+    if (sess.broadcaster.platforms.lookup("kick") is .Some(kk)) {
+        if (!first) { pb.push_byte(',') }
+        pb.push_str("\"kick\":{\"broadcasterLogin\":${jquote(kk.user_login)},\"broadcasterUserName\":${jquote(kk.user_name)},\"broadcasterUserId\":${jquote(kk.user_id)}}")
+    }
+    pb.push_byte('}')
+    let plats_s = pb.to_str() ?? "{}"
+    let conn_s = json_string_array(sess.broadcaster.connected.view_of())
+    let disc_s = json_string_array(sess.broadcaster.disconnected.view_of())
+    "{\"id\":${jquote(id)},\"status\":\"ok\",\"platforms\":${plats_s},\"connected\":${conn_s},\"disconnected\":${disc_s}}"
+}
+
+fn SbWsSession.build_credits_json(sess: SbWsSession, id: str) -> str {
+    let cr = sess.credits
+    let gb = std.bytes.Bytes.new()
+    gb.push_byte('{')
+    let first = true
+    for gk in cr.custom_groups.keys_view() {
+        if (cr.custom_groups.lookup(gk) is .Some(vals)) {
+            if (!first) { gb.push_byte(',') }
+            first = false
+            std.json.push_str(mut gb, gk)
+            gb.push_byte(':')
+            gb.push_str(json_string_array(vals.view_of()))
+        }
+    }
+    gb.push_byte('}')
+    let groups_s = gb.to_str() ?? "{}"
+    "{\"id\":${jquote(id)},\"status\":\"ok\",\"events\":{\"follows\":${json_string_array(cr.follows.view_of())},\"cheers\":${json_string_array(cr.cheers.view_of())},\"subs\":${json_string_array(cr.subs.view_of())},\"resubs\":${json_string_array(cr.resubs.view_of())},\"giftsubs\":${json_string_array(cr.gift_subs.view_of())},\"giftbombs\":${json_string_array(cr.gift_bombs.view_of())},\"raided\":${json_string_array(cr.raided.view_of())},\"rewardredemptions\":${json_string_array(cr.reward_redemptions.view_of())}},\"users\":{\"editors\":[],\"moderators\":${json_string_array(cr.moderators.view_of())},\"subscribers\":${json_string_array(cr.subscribers.view_of())},\"vips\":${json_string_array(cr.vips.view_of())},\"users\":${json_string_array(cr.users.view_of())}},\"groups\":${groups_s},\"hypeTrain\":{\"conductors\":[],\"contributors\":[]},\"top\":{\"allBits\":[],\"monthBits\":[],\"weekBits\":[],\"channelRewards\":[]}}"
+}
+
 pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
     let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
     let req = json_str_sb(cur, "request")
+    let req_l = std.text.ascii_lower_str(req.trim())
     let id = json_str_sb(cur, "id")
-    if (req == "Authenticate") {
+
+    if (req_l == "authenticate") {
         let got = json_str_sb(cur, "authentication")
         let expected = compute_sb_auth_response(sess.password, sess.salt, sess.challenge)
         if (sess.password.is_empty() || got == expected) {
             sess.authenticated = true
-            return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+            return "{\"id\":${jquote(id)},\"status\":\"ok\"}"
         }
-        return "{\"id\":\"${id}\",\"status\":\"error\",\"error\":\"authentication failed\"}"
+        return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":\"authentication failed\"}"
     }
     if (!sess.password.is_empty() && !sess.authenticated) {
-        return "{\"id\":\"${id}\",\"status\":\"error\",\"error\":\"not authenticated\"}"
+        return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":\"not authenticated\"}"
     }
+
     if (req == "GetInfo") {
-        return "{\"id\":\"${id}\",\"status\":\"ok\",\"info\":{\"instanceId\":\"${sess.instance_id}\",\"name\":\"TownCrier\",\"version\":\"${sess.version}\"}}"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"info\":{\"instanceId\":${jquote(sess.instance_id)},\"name\":\"TownCrier\",\"os\":\"blood\",\"version\":${jquote(sess.version)},\"source\":\"websocketServer\",\"mode\":\"normal\"}}"
     }
-    if (req == "Subscribe") {
-        let _ = sess.subscriptions.insert("all")
-        return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+    if (req_l == "subscribe") {
+        let ev_cur: Option<std.json.Cursor> = try { .Some(cur.field("events")?) } catch { _ => .None }
+        sess.subscribe_events(parse_sub_events_map(ev_cur))
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"events\":${sess.snapshot_subs_json()}}"
     }
-    if (req == "UnSubscribe") {
-        let _ = sess.subscriptions.remove("all")
-        return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+    if (req_l == "unsubscribe") {
+        let ev_cur: Option<std.json.Cursor> = try { .Some(cur.field("events")?) } catch { _ => .None }
+        sess.unsubscribe_events(parse_sub_events_map(ev_cur))
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"events\":${sess.snapshot_subs_json()}}"
     }
     if (req == "GetActions") {
         let b = std.bytes.Bytes.new()
@@ -76,48 +414,357 @@ pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
         for i in 0..sess.actions.len() {
             if (i > 0u64) { b.push_byte(',') }
             let (aid, nm, en) = sess.actions[i]
-            let ens = if (en) { "true" } else { "false" }
-            b.push_str("{\"id\":\"${aid}\",\"name\":\"${nm}\",\"enabled\":${ens}}")
+            b.push_str("{\"id\":${jquote(aid)},\"name\":${jquote(nm)},\"enabled\":${jbool(en)},\"group\":\"\",\"subaction_count\":0,\"trigger_count\":0}")
         }
         b.push_byte(']')
         let arr_s = b.to_str() ?? "[]"
-        return "{\"id\":\"${id}\",\"status\":\"ok\",\"actions\":${arr_s}}"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${sess.actions.len()},\"actions\":${arr_s}}"
     }
     if (req == "DoAction") {
         let aid = try { cur.field("action")?.field("id")?.as_str()? } catch { _ => "" }
         let aname = try { cur.field("action")?.field("name")?.as_str()? } catch { _ => "" }
-        let key = if (!aid.is_empty()) { aid } else { aname }
-        if (key.is_empty()) {
-            return "{\"id\":\"${id}\",\"status\":\"error\",\"error\":\"missing action id/name\"}"
+        if (aid.is_empty() && aname.is_empty()) {
+            aname = json_str_sb(cur, "action")
         }
+        let key = if (!aid.trim().is_empty()) { aid.trim() } else { aname.trim() }
+        if (key.is_empty()) {
+            return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":\"missing action id/name\"}"
+        }
+        let args_cur: Option<std.json.Cursor> = try { .Some(cur.field("args")?) } catch { _ => .None }
+        let parsed_args = parse_flat_args_object(args_cur)
         sess.dispatched_actions.push(key)
-        return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+        sess.dispatched_action_calls.push(SbDoActionCall {
+            action_id: aid.trim()
+            action_name: aname.trim()
+            args: parsed_args
+        })
+        return "{\"id\":${jquote(id)},\"status\":\"ok\"}"
     }
     if (req == "GetEvents") {
-        return "{\"id\":\"${id}\",\"status\":\"ok\",\"events\":{\"Twitch\":[\"ChatMessage\",\"Follow\",\"Sub\",\"Cheer\",\"Raid\"]}}"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"events\":${SB_SUPPORTED_EVENTS_JSON.trim()}}"
     }
-    if (req == "GetGlobals" || req == "GetGlobal" || req == "GetCommands" || req == "GetBroadcaster" || req == "GetActiveViewers") {
-        return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+    if (req == "GetBroadcaster") {
+        return sess.build_broadcaster_json(id)
     }
-    "{\"id\":\"${id}\",\"status\":\"error\",\"error\":\"unknown request: ${req}\"}"
+    if (req == "GetCredits") {
+        return sess.build_credits_json(id)
+    }
+    if (req == "GetGlobals") {
+        let persisted = json_bool_sb(cur, "persisted", true)
+        let src_map = if (persisted) { sess.globals } else { sess.session_globals }
+        let b = std.bytes.Bytes.new()
+        b.push_byte('{')
+        let first = true
+        for k in src_map.keys_view() {
+            if (src_map.lookup(k) is .Some(v)) {
+                if (!first) { b.push_byte(',') }
+                first = false
+                std.json.push_str(mut b, k)
+                b.push_str(":{\"name\":${jquote(k)},\"value\":${jquote(v)},\"lastWrite\":\"\"}")
+            }
+        }
+        b.push_byte('}')
+        let vm = b.to_str() ?? "{}"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${src_map.len()},\"variables\":${vm}}"
+    }
+    if (req == "GetGlobal") {
+        let var_name = json_str_sb(cur, "variable").trim()
+        if (var_name.is_empty()) { var_name = json_str_sb(cur, "name").trim() }
+        let persisted = json_bool_sb(cur, "persisted", true)
+        let src_map = if (persisted) { sess.globals } else { sess.session_globals }
+        if (var_name.is_empty()) {
+            return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":\"variable not found\"}"
+        }
+        if (src_map.lookup(var_name) is .Some(val)) {
+            return "{\"id\":${jquote(id)},\"status\":\"ok\",\"variable\":${jquote(var_name)},\"value\":${jquote(val)},\"variables\":{${jquote(var_name)}:{\"name\":${jquote(var_name)},\"value\":${jquote(val)},\"lastWrite\":\"\"}}}"
+        }
+        return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":\"variable not found\"}"
+    }
+    if (req == "GetUserGlobals" || req == "TwitchGetUserGlobals" || req == "YouTubeGetUserGlobals" || req == "KickGetUserGlobals") {
+        let plat = if (req == "TwitchGetUserGlobals") { "twitch" }
+            else if (req == "YouTubeGetUserGlobals") { "youtube" }
+            else if (req == "KickGetUserGlobals") { "kick" }
+            else { std.text.ascii_lower_str(json_str_sb(cur, "platform").trim()) }
+        let var_f = json_str_sb(cur, "variable").trim()
+        if (var_f.is_empty()) { var_f = json_str_sb(cur, "name").trim() }
+        let b = std.bytes.Bytes.new()
+        b.push_byte('[')
+        let cnt: u64 = 0u64
+        for u in sess.user_globals {
+            if (!plat.is_empty() && std.text.ascii_lower_str(u.platform) != plat) { continue }
+            if (!var_f.is_empty() && u.name != var_f) { continue }
+            if (cnt > 0u64) { b.push_byte(',') }
+            cnt += 1u64
+            b.push_str("{\"id\":${jquote(u.user_id)},\"login\":${jquote(u.user_login)},\"name\":${jquote(u.user_name)},\"type\":${jquote(u.platform)},\"variableName\":${jquote(u.name)},\"value\":${jquote(u.value)},\"lastWrite\":${jquote(u.last_write)}}")
+        }
+        b.push_byte(']')
+        let arr_s = b.to_str() ?? "[]"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${cnt},\"variables\":${arr_s}}"
+    }
+    if (req == "GetCommands") {
+        let b = std.bytes.Bytes.new()
+        b.push_byte('[')
+        for i in 0..sess.commands.len() {
+            if (i > 0u64) { b.push_byte(',') }
+            let cm = sess.commands[i]
+            b.push_str("{\"id\":${jquote(cm.id)},\"name\":${jquote(cm.name)},\"enabled\":${jbool(cm.enabled)},\"group\":${jquote(cm.group)},\"commands\":${json_string_array(cm.commands.view_of())},\"caseSensitive\":${jbool(cm.case_sensitive)},\"sources\":${cm.sources}}")
+        }
+        b.push_byte(']')
+        let arr_s = b.to_str() ?? "[]"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${sess.commands.len()},\"commands\":${arr_s}}"
+    }
+    if (req == "GetCodeTriggers") {
+        let b = std.bytes.Bytes.new()
+        b.push_byte('[')
+        for i in 0..sess.code_triggers.len() {
+            if (i > 0u64) { b.push_byte(',') }
+            let ct = sess.code_triggers[i]
+            b.push_str("{\"name\":${jquote(ct.name)},\"eventName\":${jquote(ct.event_name)},\"category\":${jquote(ct.category)}}")
+        }
+        b.push_byte(']')
+        let arr_s = b.to_str() ?? "[]"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${sess.code_triggers.len()},\"triggers\":${arr_s}}"
+    }
+    if (req == "ExecuteCodeTrigger") {
+        let tname = json_str_sb(cur, "triggerName").trim()
+        if (tname.is_empty()) { tname = json_str_sb(cur, "eventName").trim() }
+        if (tname.is_empty()) { tname = json_str_sb(cur, "trigger").trim() }
+        if (tname.is_empty()) {
+            return "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":\"missing triggerName\"}"
+        }
+        let args_cur: Option<std.json.Cursor> = try { .Some(cur.field("args")?) } catch { _ => .None }
+        sess.dispatched_code_triggers.push(SbCodeTriggerCall {
+            trigger_name: tname
+            args: parse_flat_args_object(args_cur)
+        })
+        return "{\"id\":${jquote(id)},\"status\":\"ok\"}"
+    }
+    if (req == "GetActiveViewers") {
+        let b = std.bytes.Bytes.new()
+        b.push_byte('[')
+        for i in 0..sess.active_viewers.len() {
+            if (i > 0u64) { b.push_byte(',') }
+            let v = sess.active_viewers[i]
+            b.push_str("{\"id\":${jquote(v.id)},\"login\":${jquote(v.login)},\"display\":${jquote(v.display)},\"type\":${jquote(v.platform)},\"role\":${v.role},\"subscribed\":${jbool(v.subscribed)},\"lastActive\":${jquote(v.last_active)}}")
+        }
+        b.push_byte(']')
+        let arr_s = b.to_str() ?? "[]"
+        return "{\"id\":${jquote(id)},\"status\":\"ok\",\"count\":${sess.active_viewers.len()},\"viewers\":${arr_s}}"
+    }
+    "{\"id\":${jquote(id)},\"status\":\"error\",\"error\":${jquote("unknown request: ${req}")}}"
 }
 
-test "streamerbot ws server handles hello, sha256 auth, subscribe, getactions, and doaction" {
+// =========================================================================
+// Event Fanout Envelope Builders (matching Go internal/compat/streamerbot/ws_server.go)
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct SbChatEventInput {
+    pub id: str = ""
+    pub platform: str = "twitch"
+    pub channel: str = ""
+    pub kind: str = "message" // message, announcement, follow, sub, resub, gift_sub, cheer, raid, redemption, super_chat, super_sticker
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub display_name: str = ""
+    pub user_color: str = ""
+    pub text: str = ""
+    pub roles: Vec<str> = []
+    pub amount: f64 = 0.0
+    pub currency: str = ""
+    pub count: i64 = 0
+    pub months: i64 = 0
+    pub sub_tier: str = ""
+    pub recipient: str = ""
+    pub reward_id: str = ""
+    pub reward_title: str = ""
+}
+
+// Translates a normalized chat/stream event into (source, event_type, full_json_envelope).
+pub fn build_sb_chat_event_envelope(ev: SbChatEventInput, timestamp: str) -> Option<(str, str, str)> {
+    let plat = std.text.ascii_lower_str(ev.platform.trim())
+    let kind = std.text.ascii_lower_str(ev.kind.trim())
+    let (source, ev_type) = if (plat == "twitch") {
+        let et = if (kind == "message") { "ChatMessage" }
+            else if (kind == "announcement") { "Announcement" }
+            else if (kind == "follow") { "Follow" }
+            else if (kind == "sub") { "Sub" }
+            else if (kind == "resub") { "ReSub" }
+            else if (kind == "gift_sub" || kind == "giftsub") { "GiftSub" }
+            else if (kind == "cheer") { "Cheer" }
+            else if (kind == "raid") { "Raid" }
+            else if (kind == "redemption") { "RewardRedemption" }
+            else { "" }
+        ("Twitch", et)
+    } else if (plat == "youtube") {
+        let et = if (kind == "message") { "Message" }
+            else if (kind == "super_chat" || kind == "superchat") { "SuperChat" }
+            else if (kind == "super_sticker" || kind == "supersticker") { "SuperSticker" }
+            else if (kind == "sub") { "NewSponsor" }
+            else if (kind == "resub") { if (ev.months > 1) { "MemberMileStone" } else { "NewSponsor" } }
+            else if (kind == "gift_sub" || kind == "giftsub") { "GiftMembershipReceived" }
+            else { "" }
+        ("YouTube", et)
+    } else if (plat == "kick") {
+        let et = if (kind == "message") { "ChatMessage" }
+            else if (kind == "follow") { "Follow" }
+            else if (kind == "sub") { "Subscription" }
+            else if (kind == "resub") { "Resubscription" }
+            else if (kind == "gift_sub" || kind == "giftsub") { "GiftedSubscriptions" }
+            else if (kind == "redemption") { "RewardRedemption" }
+            else { "" }
+        ("Kick", et)
+    } else {
+        ("", "")
+    }
+    if (source.is_empty() || ev_type.is_empty()) { return .None }
+
+    let disp = if (ev.display_name.trim().is_empty()) { ev.user_name.trim() } else { ev.display_name.trim() }
+    let login = std.text.ascii_lower_str(ev.user_name.trim())
+    let is_b = false
+    let is_m = false
+    let is_v = false
+    let is_s = false
+    for r in ev.roles {
+        let rl = std.text.ascii_lower_str(r.trim())
+        if (rl == "broadcaster" || rl == "streamer") { is_b = true }
+        else if (rl == "mod" || rl == "moderator") { is_m = true }
+        else if (rl == "vip") { is_v = true }
+        else if (rl == "subscriber" || rl == "sub") { is_s = true }
+    }
+    let role_rank: i64 = if (is_b) { 4 } else if (is_m) { 3 } else if (is_v) { 2 } else if (is_s) { 1 } else { 0 }
+    let user_j = "{\"id\":${jquote(ev.user_id)},\"login\":${jquote(login)},\"name\":${jquote(disp)},\"displayName\":${jquote(disp)},\"color\":${jquote(ev.user_color)},\"role\":${role_rank},\"subscribed\":${jbool(is_s)},\"isModerator\":${jbool(is_m)},\"isVip\":${jbool(is_v)},\"isBroadcaster\":${jbool(is_b)},\"type\":${jquote(plat)}}"
+
+    let extra = if (kind == "message" || kind == "announcement") {
+        if (plat == "youtube") {
+            ",\"messageId\":${jquote(ev.id)},\"text\":${jquote(ev.text)},\"message\":${jquote(ev.text)}"
+        } else {
+            ",\"messageId\":${jquote(ev.id)},\"text\":${jquote(ev.text)},\"message\":{\"msgId\":${jquote(ev.id)},\"userId\":${jquote(ev.user_id)},\"username\":${jquote(ev.user_name)},\"displayName\":${jquote(disp)},\"color\":${jquote(ev.user_color)},\"message\":${jquote(ev.text)},\"channel\":${jquote(ev.channel)},\"role\":${role_rank}}"
+        }
+    } else if (kind == "cheer") {
+        ",\"bits\":${ev.amount.to_i64()},\"message\":${jquote(ev.text)},\"text\":${jquote(ev.text)}"
+    } else if (kind == "raid") {
+        ",\"viewers\":${ev.count},\"from\":${user_j}"
+    } else if (kind == "redemption") {
+        ",\"id\":${jquote(ev.id)},\"redemptionId\":${jquote(ev.id)},\"status\":\"unfulfilled\",\"reward\":{\"id\":${jquote(ev.reward_id)},\"title\":${jquote(ev.reward_title)},\"cost\":${ev.amount.to_i64()}},\"userInput\":${jquote(ev.text)}"
+    } else if (kind == "super_chat" || kind == "superchat" || kind == "super_sticker" || kind == "supersticker") {
+        ",\"amount\":${ev.amount},\"currency\":${jquote(ev.currency)},\"message\":${jquote(ev.text)}"
+    } else if (kind == "sub" || kind == "resub" || kind == "gift_sub" || kind == "giftsub") {
+        ",\"tier\":${jquote(ev.sub_tier)},\"months\":${ev.months},\"gifts\":${ev.count},\"recipient\":${jquote(ev.recipient)},\"message\":${jquote(ev.text)}"
+    } else {
+        ""
+    }
+    let data_j = "{\"user\":${user_j},\"userId\":${jquote(ev.user_id)},\"userName\":${jquote(disp)},\"channel\":${jquote(ev.channel)},\"platform\":${jquote(plat)},\"role\":${role_rank}${extra}}"
+    let env = build_sb_event_envelope(source, ev_type, timestamp, data_j)
+    .Some((source, ev_type, env))
+}
+
+pub fn build_sb_obs_event_envelope(obs_event_type: str, data_json: str, timestamp: str) -> Option<(str, str, str)> {
+    let sb_type = if (obs_event_type == "CurrentProgramSceneChanged") { "SceneChanged" }
+        else if (obs_event_type == "InputMuteStateChanged") { "InputMuteStateChanged" }
+        else if (obs_event_type == "StreamStateChanged") { "StreamStateChanged" }
+        else if (obs_event_type == "RecordStateChanged") { "RecordStateChanged" }
+        else if (obs_event_type == "Connected") { "Connected" }
+        else if (obs_event_type == "Disconnected") { "Disconnected" }
+        else { "" }
+    if (sb_type.is_empty()) { return .None }
+    .Some(("Obs", sb_type.clone(), build_sb_event_envelope("Obs", sb_type, timestamp, data_json)))
+}
+
+pub fn build_sb_command_triggered_envelope(
+    cmd_id: str,
+    cmd_name: str,
+    trigger: str,
+    platform: str,
+    user_id: str,
+    user_name: str,
+    display_name: str,
+    raw_input: str,
+    timestamp: str,
+) -> (str, str, str) {
+    let disp = if (display_name.trim().is_empty()) { user_name.clone() } else { display_name.clone() }
+    let data_j = "{\"commandId\":${jquote(cmd_id)},\"commandName\":${jquote(cmd_name)},\"command\":${jquote(trigger)},\"source\":${jquote(platform)},\"userId\":${jquote(user_id)},\"userName\":${jquote(user_name)},\"displayName\":${jquote(disp)},\"rawInput\":${jquote(raw_input)}}"
+    ("Command", "Triggered", build_sb_event_envelope("Command", "Triggered", timestamp, data_j))
+}
+
+pub fn build_sb_global_var_updated_envelope(name: str, old_val: str, new_val: str, persisted: bool, timestamp: str) -> (str, str, str) {
+    let data_j = "{\"name\":${jquote(name)},\"oldValue\":${jquote(old_val)},\"newValue\":${jquote(new_val)},\"persisted\":${jbool(persisted)}}"
+    ("Misc", "GlobalVariableUpdated", build_sb_event_envelope("Misc", "GlobalVariableUpdated", timestamp, data_j))
+}
+
+pub fn build_sb_action_lifecycle_envelope(action_id: str, action_name: str, completed: bool, timestamp: str) -> (str, str, str) {
+    let et = if (completed) { "ActionCompleted" } else { "Action" }
+    let data_j = "{\"id\":${jquote(action_id)},\"name\":${jquote(action_name)}}"
+    ("Raw", et.clone(), build_sb_event_envelope("Raw", et, timestamp, data_j))
+}
+
+pub fn build_sb_custom_event_envelope(event_name: str, payload_json: str, timestamp: str) -> (str, str, str) {
+    let pj = payload_json.trim()
+    let data_j = if (pj.starts_with("{") || pj.starts_with("[")) {
+        "{\"eventName\":${jquote(event_name)},\"data\":${pj}}"
+    } else {
+        "{\"eventName\":${jquote(event_name)},\"data\":${jquote(pj)}}"
+    }
+    ("General", "Custom", build_sb_event_envelope("General", "Custom", timestamp, data_j))
+}
+
+test "streamerbot ws server handles auth, subscribe filtering, actions/args, broadcaster, credits, globals, and fanout envelopes" {
+    let plats: Map<str, SbBroadcasterPlatform> = Map.new()
+    plats.insert("twitch", SbBroadcasterPlatform { user_id: "123", user_login: "mrp", user_name: "MrP", connected: true })
     let sess = SbWsSession {
         password: "secret"
         salt: "s1"
         challenge: "c1"
         actions: [("a1", "Shoutout", true)]
+        broadcaster: SbBroadcasterInfo { platforms: plats, connected: ["twitch"], disconnected: ["youtube"] }
+        credits: SbCreditsData { follows: ["Alice", "Bob"], subs: ["Carol"], moderators: ["Mod1"] }
+        commands: [SbCommandInfo { id: "c1", name: "SO", commands: ["!so", "!shoutout"] }]
+        code_triggers: [SbCodeTriggerInfo { name: "TriggerA", event_name: "custom_a" }]
     }
-    // Unauthenticated call rejected
+    sess.globals.insert("deaths", "12")
+    sess.session_globals.insert("round", "3")
+    sess.user_globals.push(SbUserGlobalVar { platform: "twitch", user_id: "u1", user_login: "alice", user_name: "Alice", name: "points", value: "500" })
+
+    // Unauthenticated rejected
     assert sess.handle_message("{\"request\":\"GetActions\",\"id\":\"1\"}").contains("not authenticated")
-    // Bad auth rejected
     assert sess.handle_message("{\"request\":\"Authenticate\",\"id\":\"2\",\"authentication\":\"wrong\"}").contains("error")
-    // Good SHA-256 auth accepted
     let good = compute_sb_auth_response("secret", "s1", "c1")
-    assert sess.handle_message("{\"request\":\"Authenticate\",\"id\":\"3\",\"authentication\":\"${good}\"}").contains("\"ok\"")
-    assert sess.handle_message("{\"request\":\"Subscribe\",\"id\":\"4\",\"events\":{}}").contains("\"ok\"")
-    assert sess.handle_message("{\"request\":\"GetActions\",\"id\":\"5\"}").contains("Shoutout")
-    assert sess.handle_message(build_sb_do_action_req("6", "a1", "Shoutout", "{}")).contains("\"ok\"")
+    assert sess.handle_message("{\"request\":\"Authenticate\",\"id\":\"3\",\"authentication\":${jquote(good)}}").contains("\"ok\"")
+
+    // Per-source Subscribe & Unsubscribe filtering
+    let sub_r = sess.handle_message("{\"request\":\"Subscribe\",\"id\":\"4\",\"events\":{\"Twitch\":[\"ChatMessage\"],\"Obs\":[]}}")
+    assert sub_r.contains("\"ok\"")
+    assert sess.should_receive_event("Twitch", "ChatMessage")
+    assert !sess.should_receive_event("Twitch", "Raid")
+    assert sess.should_receive_event("Obs", "SceneChanged") // empty array = wildcard
+    assert sess.handle_message("{\"request\":\"Unsubscribe\",\"id\":\"4b\",\"events\":{\"Twitch\":[\"ChatMessage\"]}}").contains("\"ok\"")
+    assert !sess.should_receive_event("Twitch", "ChatMessage")
+
+    // GetActions, DoAction with args
+    assert sess.handle_message("{\"request\":\"GetActions\",\"id\":\"5\"}").contains("\"count\":1")
+    assert sess.handle_message(build_sb_do_action_req("6", "a1", "Shoutout", "{\"target\":\"Bob\"}")).contains("\"ok\"")
     assert sess.dispatched_actions == ["a1"]
+    assert sess.dispatched_action_calls.len() == 1u64
+    assert sess.dispatched_action_calls[0].args.lookup("target") == .Some("Bob")
+
+    // GetBroadcaster, GetCredits, GetEvents, GetGlobals, GetGlobal, TwitchGetUserGlobals, ExecuteCodeTrigger
+    let bc = sess.handle_message("{\"request\":\"GetBroadcaster\",\"id\":\"7\"}")
+    assert bc.contains("\"broadcastUserId\":\"123\"") && bc.contains("\"connected\":[\"twitch\"]")
+    let cr = sess.handle_message("{\"request\":\"GetCredits\",\"id\":\"8\"}")
+    assert cr.contains("\"follows\":[\"Alice\",\"Bob\"]") && cr.contains("\"subs\":[\"Carol\"]")
+    let evs = sess.handle_message("{\"request\":\"GetEvents\",\"id\":\"9\"}")
+    assert evs.contains("\"RewardRedemption\"") && evs.contains("\"SceneChanged\"")
+    assert sess.handle_message("{\"request\":\"GetGlobal\",\"id\":\"10\",\"variable\":\"deaths\"}").contains("\"value\":\"12\"")
+    assert sess.handle_message("{\"request\":\"GetGlobals\",\"id\":\"11\",\"persisted\":false}").contains("\"round\"")
+    assert sess.handle_message("{\"request\":\"TwitchGetUserGlobals\",\"id\":\"12\",\"variable\":\"points\"}").contains("\"value\":\"500\"")
+    assert sess.handle_message("{\"request\":\"ExecuteCodeTrigger\",\"id\":\"13\",\"triggerName\":\"custom_a\",\"args\":{\"k\":\"v\"}}").contains("\"ok\"")
+    assert sess.dispatched_code_triggers.len() == 1u64
+
+    // Event fanout envelope builders
+    let .Some((src, et, env)) = build_sb_chat_event_envelope(SbChatEventInput {
+        id: "m1", platform: "twitch", channel: "mrp", kind: "cheer", user_id: "u1", user_name: "alice", amount: 500.0, text: "gg!"
+    }, "2026-12-27T18:00:00Z") else { assert false; return }
+    assert src == "Twitch" && et == "Cheer" && env.contains("\"bits\":500")
+    let .Some((osrc, oet, oenv)) = build_sb_obs_event_envelope("CurrentProgramSceneChanged", "{\"sceneName\":\"Gaming\"}", "2026-12-27T18:00:00Z") else { assert false; return }
+    assert osrc == "Obs" && oet == "SceneChanged" && oenv.contains("\"Gaming\"")
 }

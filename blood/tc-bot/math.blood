@@ -1,12 +1,17 @@
 namespace tc_bot
 
 // Recursive-descent $math(...)$ evaluator matching internal/bot/math.go:
-// Supports +, -, *, /, %, ^, unary -, parentheses, floats/ints,
-// and functions abs, round, floor, ceil, min, max, sqrt, clamp, pow.
+// Supports +, -, *, /, %, #, ^, unary +/-, parentheses, floats/ints,
+// nesting depth guard (MAX_MATH_DEPTH = 32), case-insensitive $math(...)$,
+// and functions abs, round(x [, decimals]), floor, ceil, min, max, sqrt, clamp, pow, pi.
+
+pub const MAX_MATH_DEPTH: u64 = 32u64
+pub const MAX_ROUND_DECIMALS: i64 = 12
 
 struct MathParser {
     src: str
     pos: u64 = 0u64
+    depth: u64 = 0u64
 }
 
 fn MathParser.skip_ws(mut p: MathParser) {
@@ -25,15 +30,45 @@ fn MathParser.peek(mut p: MathParser) -> Option<u8> {
     if (p.pos < p.src.len()) { .Some(p.src.byte(p.pos)) } else { .None }
 }
 
+fn MathParser.enter(mut p: MathParser) -> Result<(), str> {
+    p.depth += 1u64
+    if (p.depth > MAX_MATH_DEPTH) {
+        return .Err("expression nesting too deep")
+    }
+    .Ok(())
+}
+
+fn MathParser.leave(mut p: MathParser) {
+    if (p.depth > 0u64) { p.depth -= 1u64 }
+}
+
 fn MathParser.parse_expr(mut p: MathParser) -> Result<f64, str> {
-    let left = p.parse_term()?
+    p.enter()?
+    let left_res = p.parse_term()
+    let left = match (left_res) {
+        .Ok(v) => v
+        .Err(e) => { p.leave(); return .Err(e) }
+    }
     loop {
         match (p.peek()) {
-            .Some('+') => { p.pos += 1u64; left = left + p.parse_term()? }
-            .Some('-') => { p.pos += 1u64; left = left - p.parse_term()? }
+            .Some('+') => {
+                p.pos += 1u64
+                match (p.parse_term()) {
+                    .Ok(r) => left = left + r
+                    .Err(e) => { p.leave(); return .Err(e) }
+                }
+            }
+            .Some('-') => {
+                p.pos += 1u64
+                match (p.parse_term()) {
+                    .Ok(r) => left = left - r
+                    .Err(e) => { p.leave(); return .Err(e) }
+                }
+            }
             _ => break
         }
     }
+    p.leave()
     .Ok(left)
 }
 
@@ -52,7 +87,14 @@ fn MathParser.parse_term(mut p: MathParser) -> Result<f64, str> {
                 p.pos += 1u64
                 let d = p.parse_power()?
                 if (d == 0.0) { return .Err("modulo by zero") }
-                let q = std.f64.floor(left / d)
+                let q = std.f64.trunc(left / d)
+                left = left - q * d
+            }
+            .Some('#') => {
+                p.pos += 1u64
+                let d = p.parse_power()?
+                if (d == 0.0) { return .Err("modulo by zero") }
+                let q = std.f64.trunc(left / d)
                 left = left - q * d
             }
             _ => break
@@ -72,11 +114,20 @@ fn MathParser.parse_power(mut p: MathParser) -> Result<f64, str> {
 }
 
 fn MathParser.parse_unary(mut p: MathParser) -> Result<f64, str> {
-    match (p.peek()) {
-        .Some('-') => { p.pos += 1u64; .Ok(-p.parse_unary()?) }
+    p.enter()?
+    let res: Result<f64, str> = match (p.peek()) {
+        .Some('-') => {
+            p.pos += 1u64
+            match (p.parse_unary()) {
+                .Ok(v) => .Ok(-v)
+                .Err(e) => .Err(e)
+            }
+        }
         .Some('+') => { p.pos += 1u64; p.parse_unary() }
         _ => p.parse_primary()
     }
+    p.leave()
+    res
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -126,19 +177,29 @@ fn MathParser.parse_primary(mut p: MathParser) -> Result<f64, str> {
         }
         p.pos += 1u64
         if (name == "abs" && args.len() == 1u64) { return .Ok(if (args[0] < 0.0) { -args[0] } else { args[0] }) }
-        if (name == "round" && args.len() == 1u64) { return .Ok(std.f64.round(args[0])) }
+        if (name == "round" && (args.len() == 1u64 || args.len() == 2u64)) {
+            let dec: i64 = if (args.len() == 2u64) {
+                let d = std.f64.trunc(args[1]).to_i64()
+                if (d < 0) { 0 } else if (d > MAX_ROUND_DECIMALS) { MAX_ROUND_DECIMALS } else { d }
+            } else {
+                0
+            }
+            if (dec == 0) { return .Ok(std.f64.round(args[0])) }
+            let scale = std.f64.pow(10.0, dec.to_f64())
+            return .Ok(std.f64.round(args[0] * scale) / scale)
+        }
         if (name == "floor" && args.len() == 1u64) { return .Ok(std.f64.floor(args[0])) }
         if (name == "ceil" && args.len() == 1u64) { return .Ok(std.f64.ceil(args[0])) }
         if (name == "sqrt" && args.len() == 1u64) {
             if (args[0] < 0.0) { return .Err("sqrt of negative number") }
             return .Ok(std.f64.sqrt(args[0]))
         }
-        if (name == "min" && args.len() >= 2u64) {
+        if (name == "min" && args.len() >= 1u64) {
             let m = args[0]
             for i in 1u64..args.len() { if (args[i] < m) { m = args[i] } }
             return .Ok(m)
         }
-        if (name == "max" && args.len() >= 2u64) {
+        if (name == "max" && args.len() >= 1u64) {
             let m = args[0]
             for i in 1u64..args.len() { if (args[i] > m) { m = args[i] } }
             return .Ok(m)
@@ -151,15 +212,21 @@ fn MathParser.parse_primary(mut p: MathParser) -> Result<f64, str> {
         return .Err("unsupported function or arg count: ${name}")
     }
     let start = p.pos
+    let has_digit = false
+    let has_dot = false
     while (p.pos < p.src.len()) {
         let b = p.src.byte(p.pos)
-        if ((b >= '0' && b <= '9') || b == '.') {
+        if (b >= '0' && b <= '9') {
+            has_digit = true
+            p.pos += 1u64
+        } else if (b == '.' && !has_dot) {
+            has_dot = true
             p.pos += 1u64
         } else {
             break
         }
     }
-    if (p.pos == start) {
+    if (!has_digit) {
         return .Err("unexpected token in math expression")
     }
     let num_s = p.src[start..p.pos].clone()
@@ -181,7 +248,7 @@ pub fn eval_math_expr(expr: str) -> Result<f64, str> {
 }
 
 pub fn format_math_result(v: f64) -> str {
-    if (!std.f64.is_finite(v)) { return "0" }
+    if (!std.f64.is_finite(v) || v == 0.0) { return "0" }
     let rounded = std.f64.round(v)
     let diff = if (v > rounded) { v - rounded } else { rounded - v }
     if (diff < 0.0000001 && v >= -9007199254740991.0 && v <= 9007199254740991.0) {
@@ -190,28 +257,71 @@ pub fn format_math_result(v: f64) -> str {
     "${v}"
 }
 
+pub fn has_math_prefix_at(s: str, pos: u64) -> bool {
+    if (pos + 6u64 > s.len()) { return false }
+    if (s.byte(pos) != '$') { return false }
+    let b1 = s.byte(pos + 1u64)
+    let b2 = s.byte(pos + 2u64)
+    let b3 = s.byte(pos + 3u64)
+    let b4 = s.byte(pos + 4u64)
+    let b5 = s.byte(pos + 5u64)
+    (b1 == 'm' || b1 == 'M')
+        && (b2 == 'a' || b2 == 'A')
+        && (b3 == 't' || b3 == 'T')
+        && (b4 == 'h' || b4 == 'H')
+        && b5 == '('
+}
+
+pub fn find_closing_math_token(s: str, expr_start: u64) -> Option<u64> {
+    let n = s.len()
+    let depth: i32 = 1
+    let j = expr_start
+    while (j < n) {
+        let b = s.byte(j)
+        if (b == '(') {
+            depth += 1
+        } else if (b == ')') {
+            depth -= 1
+            if (depth == 0) {
+                if (j + 1u64 < n && s.byte(j + 1u64) == '$') {
+                    return .Some(j)
+                }
+                return .None
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+// Strict numeric literal validation for values substituted inside $math(...)$ (prevents injection).
+pub fn parse_finite_math_operand(raw: str) -> Result<f64, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) { return .Err("empty math operand") }
+    let v = std.num.parse_f64(trimmed) catch { _ => return .Err("non-numeric math operand") }
+    if (!std.f64.is_finite(v)) { return .Err("non-finite math operand") }
+    .Ok(v)
+}
+
+pub fn format_safe_math_operand(v: f64) -> str {
+    let s = format_math_result(v)
+    if (v < 0.0) { "(${s})" } else { s }
+}
+
 pub fn eval_math_tokens(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
     let n = text.len()
     let i: u64 = 0u64
     while (i < n) {
-        if (text[i..n].starts_with("$$math(")) {
+        if (has_math_prefix_at(text, i)) {
             let start = i + 6u64
-            let depth: i32 = 1
-            let j = start
-            while (j < n && depth > 0) {
-                let b = text.byte(j)
-                if (b == '(') { depth += 1 }
-                else if (b == ')') { depth -= 1 }
-                if (depth > 0) { j += 1u64 }
-            }
-            if (depth == 0 && j + 1u64 < n && text.byte(j + 1u64) == '$') {
-                let expr = text[start..j].clone()
+            if (find_closing_math_token(text, start) is .Some(end_paren)) {
+                let expr = text[start..end_paren].clone()
                 match (eval_math_expr(expr)) {
                     .Ok(val) => out.push_str(format_math_result(val))
-                    .Err(_) => out.push_str(text[i..(j + 2u64)])
+                    .Err(_) => out.push_str(text[i..(end_paren + 2u64)])
                 }
-                i = j + 2u64
+                i = end_paren + 2u64
                 continue
             }
         }
@@ -221,12 +331,19 @@ pub fn eval_math_tokens(text: str) -> str {
     out.to_str() ?? text.clone()
 }
 
-test "math evaluator handles precedence, functions, div0, and $math(...)$ tokens" {
+test "math evaluator handles precedence, #, round(x,d), depth guard, and $math(...)$ tokens" {
     assert eval_math_expr("2 + 3 * 4") == .Ok(14.0)
     assert eval_math_expr("(2 + 3) * 4") == .Ok(20.0)
     assert eval_math_expr("2 ^ 10") == .Ok(1024.0)
+    assert eval_math_expr("17 # 5") == .Ok(2.0)
+    assert eval_math_expr("17 % 5") == .Ok(2.0)
     assert eval_math_expr("clamp(max(10, 25), 0, 20)") == .Ok(20.0)
     assert eval_math_expr("round(sqrt(2) * 10)") == .Ok(14.0)
+    assert eval_math_expr("round(3.14159, 2)") == .Ok(3.14)
+    assert eval_math_expr("min(7)") == .Ok(7.0)
     assert eval_math_expr("10 / 0") is .Err(_)
-    assert eval_math_tokens("Score: $$math(5 + 3 * 2)$$ HP, Next: $$math(abs(-7))$$") == "Score: 11 HP, Next: 7"
+    assert eval_math_tokens("Score: $$MATH(5 + 3 * 2)$$ HP, Next: $$math(abs(-7))$$") == "Score: 11 HP, Next: 7"
+    assert parse_finite_math_operand("1 + 100") is .Err(_)
+    assert parse_finite_math_operand("-42.5") == .Ok(-42.5)
+    assert format_safe_math_operand(-42.5) == "(-42.5)"
 }

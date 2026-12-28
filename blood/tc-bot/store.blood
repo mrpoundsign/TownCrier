@@ -1,8 +1,11 @@
 namespace tc_bot
 
-// Dedicated 8-table SQLite bot_state.db schema matching internal/bot/store.go:
+// Unified 8-table SQLite bot_state.db persistence layer matching internal/bot/store.go:
 //   global_vars, session_vars, bot_meta, user_vars, user_groups,
 //   bot_groups, bot_quotes, reward_user_counters.
+// Provides both low-level `store_*` helpers and the unified `BotStateStore` handle
+// (with TemplateContext hydration, GlobalVarChange log, and legacy bot_vars migration)
+// so tc-desktop can eliminate the split-brain bot_vars table cleanly.
 
 pub const BOT_STATE_SCHEMA_SQL: str = """
 CREATE TABLE IF NOT EXISTS global_vars (
@@ -60,6 +63,65 @@ CREATE TABLE IF NOT EXISTS reward_user_counters (
 );
 """
 
+@derive(Eq, Show)
+pub struct VarEntry {
+    pub key: str
+    pub kind: str = "string"
+    pub value: str = ""
+    pub updated_at: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct UserVarEntry {
+    pub platform: str
+    pub user_id: str
+    pub key: str
+    pub kind: str = "string"
+    pub value: str = ""
+    pub updated_at: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct GroupMember {
+    pub group_name: str
+    pub platform: str
+    pub user_id: str
+    pub user_name: str = ""
+}
+
+@derive(Eq, Show)
+pub struct QuoteEntry {
+    pub id: i64
+    pub platform: str = "twitch"
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub game_name: str = ""
+    pub quote: str = ""
+    pub created_at: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct RewardUserCounter {
+    pub reward_id: str
+    pub user_id: str
+    pub user_login: str = ""
+    pub user_name: str = ""
+    pub count: i64 = 0
+    pub last_redeemed: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct GlobalVarChange {
+    pub key: str
+    pub old_kind: str = ""
+    pub old_value: str = ""
+    pub has_old: bool = false
+    pub new_kind: str = ""
+    pub new_value: str = ""
+    pub deleted: bool = false
+    pub ephemeral: bool = false
+}
+
 pub fn init_bot_state_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec(BOT_STATE_SCHEMA_SQL)?
 }
@@ -78,21 +140,93 @@ fn cell_i64(v: Option<view bsqlite.OwnedVal>) -> i64 {
     0
 }
 
+pub fn normalize_var_kind(kind: str) -> str {
+    let k = std.text.ascii_lower_str(kind.trim())
+    if (k == "int" || k == "integer") { return "int" }
+    if (k == "float" || k == "double" || k == "number") { return "float" }
+    if (k == "bool" || k == "boolean") { return "bool" }
+    if (k == "list" || k == "array") { return "list" }
+    "string"
+}
+
+fn format_inc_var_number(val: f64, prev_kind: str, delta: f64) -> (str, str) {
+    let d_trunc = std.f64.trunc(delta)
+    let v_trunc = std.f64.trunc(val)
+    if ((prev_kind.is_empty() || prev_kind == "int") && delta == d_trunc && val == v_trunc) {
+        return ("int", "${v_trunc.to_i64()}")
+    }
+    ("float", format_math_result(val))
+}
+
+// --- Global & Session Variables ---
+
 pub fn store_set_global_var(mut db: bsqlite.Database, key: str, kind: str, val: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    if (clean.is_empty()) { return }
+    let nk = normalize_var_kind(kind)
+    let eff_val = if (nk == "list") { format_bot_list(parse_bot_list(val).view_of()) } else { val.clone() }
     let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(key)
-        bsqlite.OwnedVal.text(kind)
-        bsqlite.OwnedVal.text(val)
+        bsqlite.OwnedVal.text(clean)
+        bsqlite.OwnedVal.text(nk)
+        bsqlite.OwnedVal.text(eff_val)
         bsqlite.OwnedVal.Int(now_ms)
     ]
     let _ = db.exec_params("INSERT OR REPLACE INTO global_vars(key, kind, value, updated_at) VALUES(?, ?, ?, ?)", params.view_of())?
 }
 
+pub fn store_set_global_var_if_absent(mut db: bsqlite.Database, key: str, kind: str, val: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    if (clean.is_empty()) { return false }
+    if (store_get_global_var(mut db, clean)? is .Some(_)) { return false }
+    store_set_global_var(mut db, clean, kind, val, now_ms)?
+    true
+}
+
 pub fn store_get_global_var(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key.trim())]
     let rs = db.query_params("SELECT value FROM global_vars WHERE key = ?", params.view_of())?
     if (rs.len() == 0) { return .None }
     .Some(cell_str(rs.cell(0, 0)))
+}
+
+pub fn store_get_global_var_entry(mut db: bsqlite.Database, key: str) -> Option<VarEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key.trim())]
+    let rs = db.query_params("SELECT key, kind, value, updated_at FROM global_vars WHERE key = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(VarEntry {
+        key: cell_str(rs.cell(0, 0))
+        kind: cell_str(rs.cell(0, 1))
+        value: cell_str(rs.cell(0, 2))
+        updated_at: cell_i64(rs.cell(0, 3))
+    })
+}
+
+pub fn store_delete_global_var(mut db: bsqlite.Database, key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    if (clean.is_empty()) { return false }
+    let had = store_get_global_var(mut db, clean)? is .Some(_)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(clean)]
+    let _ = db.exec_params("DELETE FROM global_vars WHERE key = ?", params.view_of())?
+    had
+}
+
+pub fn store_increment_global_var(mut db: bsqlite.Database, key: str, delta: f64, now_ms: i64) -> f64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    let prev = store_get_global_var_entry(mut db, clean)?
+    let cur_val = if (prev is .Some(e)) { std.num.parse_f64(e.value.trim()) ?? 0.0 } else { 0.0 }
+    let prev_kind = if (prev is .Some(e)) { e.kind.clone() } else { "" }
+    let next_val = cur_val + delta
+    let (nk, formatted) = format_inc_var_number(next_val, prev_kind, delta)
+    store_set_global_var(mut db, clean, nk, formatted, now_ms)?
+    next_val
+}
+
+pub fn store_mutate_global_list_var(mut db: bsqlite.Database, key: str, op: str, item: str, case_insensitive: bool, now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    let cur_raw = store_get_global_var(mut db, clean)? ?? ""
+    let next = mutate_bot_list(parse_bot_list(cur_raw).view_of(), op, item, case_insensitive)
+    store_set_global_var(mut db, clean, "list", format_bot_list(next.view_of()), now_ms)?
+    next
 }
 
 pub fn store_list_global_vars(mut db: bsqlite.Database) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -104,46 +238,443 @@ pub fn store_list_global_vars(mut db: bsqlite.Database) -> Vec<(str, str)> needs
     out
 }
 
+pub fn store_list_global_var_entries(mut db: bsqlite.Database) -> Vec<VarEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT key, kind, value, updated_at FROM global_vars ORDER BY key")?
+    let out: Vec<VarEntry> = []
+    for i in 0..rs.len() {
+        out.push(VarEntry {
+            key: cell_str(rs.cell(i, 0))
+            kind: cell_str(rs.cell(i, 1))
+            value: cell_str(rs.cell(i, 2))
+            updated_at: cell_i64(rs.cell(i, 3))
+        })
+    }
+    out
+}
+
 pub fn store_set_session_var(mut db: bsqlite.Database, key: str, kind: str, val: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    if (clean.is_empty()) { return }
+    let nk = normalize_var_kind(kind)
+    let eff_val = if (nk == "list") { format_bot_list(parse_bot_list(val).view_of()) } else { val.clone() }
     let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(val), bsqlite.OwnedVal.Int(now_ms)
+        bsqlite.OwnedVal.text(clean), bsqlite.OwnedVal.text(nk), bsqlite.OwnedVal.text(eff_val), bsqlite.OwnedVal.Int(now_ms)
     ]
     let _ = db.exec_params("INSERT OR REPLACE INTO session_vars(key, kind, value, updated_at) VALUES(?, ?, ?, ?)", params.view_of())?
+    store_set_meta(mut db, "session_last_active_at", "${now_ms}")?
+}
+
+pub fn store_set_session_var_if_absent(mut db: bsqlite.Database, key: str, kind: str, val: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    if (clean.is_empty()) { return false }
+    if (store_get_session_var(mut db, clean)? is .Some(_)) { return false }
+    store_set_session_var(mut db, clean, kind, val, now_ms)?
+    true
+}
+
+pub fn store_get_session_var(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key.trim())]
+    let rs = db.query_params("SELECT value FROM session_vars WHERE key = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(cell_str(rs.cell(0, 0)))
+}
+
+pub fn store_get_session_var_entry(mut db: bsqlite.Database, key: str) -> Option<VarEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key.trim())]
+    let rs = db.query_params("SELECT key, kind, value, updated_at FROM session_vars WHERE key = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(VarEntry {
+        key: cell_str(rs.cell(0, 0))
+        kind: cell_str(rs.cell(0, 1))
+        value: cell_str(rs.cell(0, 2))
+        updated_at: cell_i64(rs.cell(0, 3))
+    })
+}
+
+pub fn store_delete_session_var(mut db: bsqlite.Database, key: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    if (clean.is_empty()) { return false }
+    let had = store_get_session_var(mut db, clean)? is .Some(_)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(clean)]
+    let _ = db.exec_params("DELETE FROM session_vars WHERE key = ?", params.view_of())?
+    if (had) { store_set_meta(mut db, "session_last_active_at", "${now_ms}")? }
+    had
+}
+
+pub fn store_increment_session_var(mut db: bsqlite.Database, key: str, delta: f64, now_ms: i64) -> f64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    let prev = store_get_session_var_entry(mut db, clean)?
+    let cur_val = if (prev is .Some(e)) { std.num.parse_f64(e.value.trim()) ?? 0.0 } else { 0.0 }
+    let prev_kind = if (prev is .Some(e)) { e.kind.clone() } else { "" }
+    let next_val = cur_val + delta
+    let (nk, formatted) = format_inc_var_number(next_val, prev_kind, delta)
+    store_set_session_var(mut db, clean, nk, formatted, now_ms)?
+    next_val
+}
+
+pub fn store_mutate_session_list_var(mut db: bsqlite.Database, key: str, op: str, item: str, case_insensitive: bool, now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = key.trim()
+    let cur_raw = store_get_session_var(mut db, clean)? ?? ""
+    let next = mutate_bot_list(parse_bot_list(cur_raw).view_of(), op, item, case_insensitive)
+    store_set_session_var(mut db, clean, "list", format_bot_list(next.view_of()), now_ms)?
+    next
+}
+
+pub fn store_list_session_vars(mut db: bsqlite.Database) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT key, value FROM session_vars ORDER BY key")?
+    let out: Vec<(str, str)> = []
+    for i in 0..rs.len() {
+        out.push((cell_str(rs.cell(i, 0)), cell_str(rs.cell(i, 1))))
+    }
+    out
+}
+
+pub fn store_list_session_var_entries(mut db: bsqlite.Database) -> Vec<VarEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT key, kind, value, updated_at FROM session_vars ORDER BY key")?
+    let out: Vec<VarEntry> = []
+    for i in 0..rs.len() {
+        out.push(VarEntry {
+            key: cell_str(rs.cell(i, 0))
+            kind: cell_str(rs.cell(i, 1))
+            value: cell_str(rs.cell(i, 2))
+            updated_at: cell_i64(rs.cell(i, 3))
+        })
+    }
+    out
 }
 
 pub fn store_clear_session_vars(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("DELETE FROM session_vars")?
 }
 
+// Clears session_vars, seeds default session entries, and updates session_id/stream_identity metadata.
+pub fn store_reset_session_state(
+    mut db: bsqlite.Database,
+    defaults: [VarEntry],
+    session_id: i64,
+    stream_identity: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    store_clear_session_vars(mut db)?
+    for def in defaults {
+        if (!def.key.trim().is_empty()) {
+            store_set_session_var(mut db, def.key, def.kind, def.value, now_ms)?
+        }
+    }
+    if (session_id > 0) {
+        store_set_meta(mut db, "session_id", "${session_id}")?
+    } else {
+        store_set_meta(mut db, "session_id", "")?
+    }
+    store_set_meta(mut db, "session_started_at", "${now_ms}")?
+    store_set_meta(mut db, "session_last_active_at", "${now_ms}")?
+    if (!stream_identity.trim().is_empty()) {
+        store_set_meta(mut db, "stream_identity", std.text.ascii_lower_str(stream_identity.trim()))?
+    }
+}
+
+// Reconciles persisted session variables on startup or stream transition:
+// returns true if a reset occurred (new session_id or different stream_identity).
+pub fn store_reconcile_session_vars(
+    mut db: bsqlite.Database,
+    session_id: i64,
+    stream_identity: str,
+    defaults: [VarEntry],
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prev_sid = std.num.parse_i64(store_get_meta(mut db, "session_id")? ?? "0") ?? 0
+    let prev_ident = std.text.ascii_lower_str((store_get_meta(mut db, "stream_identity")? ?? "").trim())
+    let cur_ident = std.text.ascii_lower_str(stream_identity.trim())
+    let need_reset = (session_id > 0 && prev_sid != 0 && prev_sid != session_id)
+        || (!cur_ident.is_empty() && !prev_ident.is_empty() && prev_ident != cur_ident)
+    if (need_reset) {
+        store_reset_session_state(mut db, defaults, session_id, cur_ident, now_ms)?
+        return true
+    }
+    // Same session or first bind: seed any missing defaults without wiping existing values.
+    for def in defaults {
+        let _ = store_set_session_var_if_absent(mut db, def.key, def.kind, def.value, now_ms)?
+    }
+    if (session_id > 0 && prev_sid == 0) {
+        store_set_meta(mut db, "session_id", "${session_id}")?
+    }
+    if (!cur_ident.is_empty() && prev_ident.is_empty()) {
+        store_set_meta(mut db, "stream_identity", cur_ident)?
+    }
+    false
+}
+
+// --- User Variables ---
+
 pub fn store_set_user_var(mut db: bsqlite.Database, platform: str, user_id: str, key: str, kind: str, val: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = std.text.ascii_lower_str(platform.trim())
+    let uid = user_id.trim()
+    let k = key.trim()
+    if (p.is_empty() || uid.is_empty() || k.is_empty()) { return }
+    let nk = normalize_var_kind(kind)
+    let eff_val = if (nk == "list") { format_bot_list(parse_bot_list(val).view_of()) } else { val.clone() }
     let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(key)
-        bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(val), bsqlite.OwnedVal.Int(now_ms)
+        bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(uid), bsqlite.OwnedVal.text(k)
+        bsqlite.OwnedVal.text(nk), bsqlite.OwnedVal.text(eff_val), bsqlite.OwnedVal.Int(now_ms)
     ]
     let _ = db.exec_params("INSERT OR REPLACE INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES(?, ?, ?, ?, ?, ?)", params.view_of())?
 }
 
 pub fn store_get_user_var(mut db: bsqlite.Database, platform: str, user_id: str, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(key)]
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(std.text.ascii_lower_str(platform.trim()))
+        bsqlite.OwnedVal.text(user_id.trim())
+        bsqlite.OwnedVal.text(key.trim())
+    ]
     let rs = db.query_params("SELECT value FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?", params.view_of())?
     if (rs.len() == 0) { return .None }
     .Some(cell_str(rs.cell(0, 0)))
 }
 
-pub fn store_add_group_member(mut db: bsqlite.Database, group_name: str, platform: str, user_id: str, user_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let gparams: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(group_name)]
-    let _ = db.exec_params("INSERT OR IGNORE INTO bot_groups(name) VALUES(?)", gparams.view_of())?
+pub fn store_get_user_var_entry(mut db: bsqlite.Database, platform: str, user_id: str, key: str) -> Option<UserVarEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(group_name), bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(user_name)
+        bsqlite.OwnedVal.text(std.text.ascii_lower_str(platform.trim()))
+        bsqlite.OwnedVal.text(user_id.trim())
+        bsqlite.OwnedVal.text(key.trim())
+    ]
+    let rs = db.query_params("SELECT platform, user_id, key, kind, value, updated_at FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(UserVarEntry {
+        platform: cell_str(rs.cell(0, 0))
+        user_id: cell_str(rs.cell(0, 1))
+        key: cell_str(rs.cell(0, 2))
+        kind: cell_str(rs.cell(0, 3))
+        value: cell_str(rs.cell(0, 4))
+        updated_at: cell_i64(rs.cell(0, 5))
+    })
+}
+
+pub fn store_delete_user_var(mut db: bsqlite.Database, platform: str, user_id: str, key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = std.text.ascii_lower_str(platform.trim())
+    let uid = user_id.trim()
+    let k = key.trim()
+    if (p.is_empty() || uid.is_empty() || k.is_empty()) { return false }
+    let had = store_get_user_var(mut db, p, uid, k)? is .Some(_)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(uid), bsqlite.OwnedVal.text(k)]
+    let _ = db.exec_params("DELETE FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?", params.view_of())?
+    had
+}
+
+pub fn store_increment_user_var(mut db: bsqlite.Database, platform: str, user_id: str, key: str, delta: f64, now_ms: i64) -> f64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prev = store_get_user_var_entry(mut db, platform, user_id, key)?
+    let cur_val = if (prev is .Some(e)) { std.num.parse_f64(e.value.trim()) ?? 0.0 } else { 0.0 }
+    let prev_kind = if (prev is .Some(e)) { e.kind.clone() } else { "" }
+    let next_val = cur_val + delta
+    let (nk, formatted) = format_inc_var_number(next_val, prev_kind, delta)
+    store_set_user_var(mut db, platform, user_id, key, nk, formatted, now_ms)?
+    next_val
+}
+
+pub fn store_mutate_user_list_var(mut db: bsqlite.Database, platform: str, user_id: str, key: str, op: str, item: str, case_insensitive: bool, now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur_raw = store_get_user_var(mut db, platform, user_id, key)? ?? ""
+    let next = mutate_bot_list(parse_bot_list(cur_raw).view_of(), op, item, case_insensitive)
+    store_set_user_var(mut db, platform, user_id, key, "list", format_bot_list(next.view_of()), now_ms)?
+    next
+}
+
+pub fn store_list_user_vars(mut db: bsqlite.Database, platform: str, user_id: str) -> Vec<UserVarEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = std.text.ascii_lower_str(platform.trim())
+    let uid = user_id.trim()
+    let rs = if (!p.is_empty() && !uid.is_empty()) {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(uid)]
+        db.query_params("SELECT platform, user_id, key, kind, value, updated_at FROM user_vars WHERE platform = ? AND user_id = ? ORDER BY key", params.view_of())?
+    } else if (!p.is_empty()) {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(p)]
+        db.query_params("SELECT platform, user_id, key, kind, value, updated_at FROM user_vars WHERE platform = ? ORDER BY user_id, key", params.view_of())?
+    } else {
+        db.query("SELECT platform, user_id, key, kind, value, updated_at FROM user_vars ORDER BY platform, user_id, key")?
+    }
+    let out: Vec<UserVarEntry> = []
+    for i in 0..rs.len() {
+        out.push(UserVarEntry {
+            platform: cell_str(rs.cell(i, 0))
+            user_id: cell_str(rs.cell(i, 1))
+            key: cell_str(rs.cell(i, 2))
+            kind: cell_str(rs.cell(i, 3))
+            value: cell_str(rs.cell(i, 4))
+            updated_at: cell_i64(rs.cell(i, 5))
+        })
+    }
+    out
+}
+
+pub fn store_list_user_vars_by_key(mut db: bsqlite.Database, platform: str, key: str) -> Vec<UserVarEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = std.text.ascii_lower_str(platform.trim())
+    let k = key.trim()
+    let rs = if (!p.is_empty() && !k.is_empty()) {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(k)]
+        db.query_params("SELECT platform, user_id, key, kind, value, updated_at FROM user_vars WHERE platform = ? AND key = ? ORDER BY user_id", params.view_of())?
+    } else if (!k.is_empty()) {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(k)]
+        db.query_params("SELECT platform, user_id, key, kind, value, updated_at FROM user_vars WHERE key = ? ORDER BY platform, user_id", params.view_of())?
+    } else {
+        return store_list_user_vars(mut db, p, "")?
+    }
+    let out: Vec<UserVarEntry> = []
+    for i in 0..rs.len() {
+        out.push(UserVarEntry {
+            platform: cell_str(rs.cell(i, 0))
+            user_id: cell_str(rs.cell(i, 1))
+            key: cell_str(rs.cell(i, 2))
+            kind: cell_str(rs.cell(i, 3))
+            value: cell_str(rs.cell(i, 4))
+            updated_at: cell_i64(rs.cell(i, 5))
+        })
+    }
+    out
+}
+
+// --- User Groups ---
+
+pub fn store_add_group(mut db: bsqlite.Database, group_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let g = group_name.trim()
+    if (g.is_empty()) { return }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(g)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO bot_groups(name) VALUES(?)", params.view_of())?
+}
+
+pub fn store_delete_group(mut db: bsqlite.Database, group_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let g = group_name.trim()
+    if (g.is_empty()) { return }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(g)]
+    let _ = db.exec_params("DELETE FROM user_groups WHERE LOWER(group_name) = LOWER(?)", params.view_of())?
+    let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(g)]
+    let _ = db.exec_params("DELETE FROM bot_groups WHERE LOWER(name) = LOWER(?)", p2.view_of())?
+}
+
+pub fn store_clear_group(mut db: bsqlite.Database, group_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let g = group_name.trim()
+    if (g.is_empty()) { return }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(g)]
+    let _ = db.exec_params("DELETE FROM user_groups WHERE LOWER(group_name) = LOWER(?)", params.view_of())?
+}
+
+pub fn store_group_exists(mut db: bsqlite.Database, group_name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let g = group_name.trim()
+    if (g.is_empty()) { return false }
+    let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(g)]
+    let rs1 = db.query_params("SELECT 1 FROM bot_groups WHERE LOWER(name) = LOWER(?)", p1.view_of())?
+    if (rs1.len() > 0) { return true }
+    let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(g)]
+    let rs2 = db.query_params("SELECT 1 FROM user_groups WHERE LOWER(group_name) = LOWER(?)", p2.view_of())?
+    rs2.len() > 0
+}
+
+pub fn store_add_group_member(mut db: bsqlite.Database, group_name: str, platform: str, user_id: str, user_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let g = group_name.trim()
+    let p = std.text.ascii_lower_str(platform.trim())
+    let uid = user_id.trim()
+    if (g.is_empty() || p.is_empty() || uid.is_empty()) { return }
+    store_add_group(mut db, g)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(g), bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(uid), bsqlite.OwnedVal.text(user_name.trim())
     ]
     let _ = db.exec_params("INSERT OR REPLACE INTO user_groups(group_name, platform, user_id, user_name) VALUES(?, ?, ?, ?)", params.view_of())?
 }
 
+pub fn store_remove_group_member(mut db: bsqlite.Database, group_name: str, platform: str, user_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(group_name.trim())
+        bsqlite.OwnedVal.text(std.text.ascii_lower_str(platform.trim()))
+        bsqlite.OwnedVal.text(user_id.trim())
+    ]
+    let _ = db.exec_params("DELETE FROM user_groups WHERE LOWER(group_name) = LOWER(?) AND platform = ? AND user_id = ?", params.view_of())?
+}
+
+pub fn store_remove_group_member_by_name(mut db: bsqlite.Database, group_name: str, platform: str, user_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let u = user_name.trim()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(group_name.trim())
+        bsqlite.OwnedVal.text(std.text.ascii_lower_str(platform.trim()))
+        bsqlite.OwnedVal.text(u)
+        bsqlite.OwnedVal.text(u)
+    ]
+    let _ = db.exec_params("DELETE FROM user_groups WHERE LOWER(group_name) = LOWER(?) AND platform = ? AND (LOWER(user_name) = LOWER(?) OR LOWER(user_id) = LOWER(?))", params.view_of())?
+}
+
 pub fn store_user_in_group(mut db: bsqlite.Database, group_name: str, platform: str, user_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(group_name), bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id)]
-    let rs = db.query_params("SELECT 1 FROM user_groups WHERE group_name = ? AND platform = ? AND user_id = ?", params.view_of())?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(group_name.trim())
+        bsqlite.OwnedVal.text(std.text.ascii_lower_str(platform.trim()))
+        bsqlite.OwnedVal.text(user_id.trim())
+    ]
+    let rs = db.query_params("SELECT 1 FROM user_groups WHERE LOWER(group_name) = LOWER(?) AND platform = ? AND user_id = ?", params.view_of())?
     rs.len() > 0
 }
+
+pub fn store_user_in_group_by_name(mut db: bsqlite.Database, group_name: str, platform: str, user_name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let u = user_name.trim()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(group_name.trim())
+        bsqlite.OwnedVal.text(std.text.ascii_lower_str(platform.trim()))
+        bsqlite.OwnedVal.text(u)
+        bsqlite.OwnedVal.text(u)
+    ]
+    let rs = db.query_params("SELECT 1 FROM user_groups WHERE LOWER(group_name) = LOWER(?) AND platform = ? AND (LOWER(user_name) = LOWER(?) OR LOWER(user_id) = LOWER(?))", params.view_of())?
+    rs.len() > 0
+}
+
+pub fn store_user_groups(mut db: bsqlite.Database, platform: str, user_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(std.text.ascii_lower_str(platform.trim()))
+        bsqlite.OwnedVal.text(user_id.trim())
+    ]
+    let rs = db.query_params("SELECT group_name FROM user_groups WHERE platform = ? AND user_id = ? ORDER BY group_name", params.view_of())?
+    let out: Vec<str> = []
+    for i in 0..rs.len() { out.push(cell_str(rs.cell(i, 0))) }
+    out
+}
+
+pub fn store_list_group_members(mut db: bsqlite.Database, group_name: str) -> Vec<GroupMember> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let g = group_name.trim()
+    let rs = if (!g.is_empty()) {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(g)]
+        db.query_params("SELECT group_name, platform, user_id, user_name FROM user_groups WHERE LOWER(group_name) = LOWER(?) ORDER BY user_name", params.view_of())?
+    } else {
+        db.query("SELECT group_name, platform, user_id, user_name FROM user_groups ORDER BY group_name, user_name")?
+    }
+    let out: Vec<GroupMember> = []
+    for i in 0..rs.len() {
+        out.push(GroupMember {
+            group_name: cell_str(rs.cell(i, 0))
+            platform: cell_str(rs.cell(i, 1))
+            user_id: cell_str(rs.cell(i, 2))
+            user_name: cell_str(rs.cell(i, 3))
+        })
+    }
+    out
+}
+
+pub fn store_list_groups(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let rs1 = db.query("SELECT name FROM bot_groups ORDER BY name")?
+    for i in 0..rs1.len() {
+        let g = cell_str(rs1.cell(i, 0)).trim()
+        let low = std.text.ascii_lower_str(g)
+        if (!low.is_empty() && !seen.contains(low)) {
+            let _ = seen.insert(low)
+            out.push(g)
+        }
+    }
+    let rs2 = db.query("SELECT group_name FROM user_groups ORDER BY group_name")?
+    for i in 0..rs2.len() {
+        let g = cell_str(rs2.cell(i, 0)).trim()
+        let low = std.text.ascii_lower_str(g)
+        if (!low.is_empty() && !seen.contains(low)) {
+            let _ = seen.insert(low)
+            out.push(g)
+        }
+    }
+    out
+}
+
+// --- Quotes ---
 
 pub fn store_add_quote(mut db: bsqlite.Database, platform: str, user_id: str, user_name: str, game_name: str, quote: str, now_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
@@ -162,6 +693,45 @@ pub fn store_get_quote(mut db: bsqlite.Database, id: i64) -> Option<str> needs {
     .Some(cell_str(rs.cell(0, 0)))
 }
 
+pub fn store_get_quote_entry(mut db: bsqlite.Database, id: i64) -> Option<QuoteEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rs = db.query_params("SELECT id, platform, user_id, user_name, game_name, quote, created_at FROM bot_quotes WHERE id = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(QuoteEntry {
+        id: cell_i64(rs.cell(0, 0))
+        platform: cell_str(rs.cell(0, 1))
+        user_id: cell_str(rs.cell(0, 2))
+        user_name: cell_str(rs.cell(0, 3))
+        game_name: cell_str(rs.cell(0, 4))
+        quote: cell_str(rs.cell(0, 5))
+        created_at: cell_i64(rs.cell(0, 6))
+    })
+}
+
+pub fn store_list_quotes(mut db: bsqlite.Database) -> Vec<QuoteEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT id, platform, user_id, user_name, game_name, quote, created_at FROM bot_quotes ORDER BY id")?
+    let out: Vec<QuoteEntry> = []
+    for i in 0..rs.len() {
+        out.push(QuoteEntry {
+            id: cell_i64(rs.cell(i, 0))
+            platform: cell_str(rs.cell(i, 1))
+            user_id: cell_str(rs.cell(i, 2))
+            user_name: cell_str(rs.cell(i, 3))
+            game_name: cell_str(rs.cell(i, 4))
+            quote: cell_str(rs.cell(i, 5))
+            created_at: cell_i64(rs.cell(i, 6))
+        })
+    }
+    out
+}
+
+pub fn store_get_random_quote(mut db: bsqlite.Database, seed: u64) -> Option<QuoteEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all = store_list_quotes(mut db)?
+    if (all.len() == 0u64) { return .None }
+    let idx = seed % all.len()
+    .Some(all[idx].clone())
+}
+
 pub fn store_count_quotes(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query("SELECT COUNT(*) FROM bot_quotes")?
     if (rs.len() == 0) { 0 } else { cell_i64(rs.cell(0, 0)) }
@@ -171,6 +741,8 @@ pub fn store_delete_quote(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs 
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
     let _ = db.exec_params("DELETE FROM bot_quotes WHERE id = ?", params.view_of())?
 }
+
+// --- Reward Counters ---
 
 pub fn store_inc_reward_counter(mut db: bsqlite.Database, reward_id: str, user_id: str, user_login: str, user_name: str, now_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let prev = store_get_reward_counter(mut db, reward_id, user_id)?
@@ -189,7 +761,42 @@ pub fn store_get_reward_counter(mut db: bsqlite.Database, reward_id: str, user_i
     if (rs.len() == 0) { 0 } else { cell_i64(rs.cell(0, 0)) }
 }
 
+pub fn store_reset_reward_counter(mut db: bsqlite.Database, reward_id: str, user_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let uid = user_id.trim()
+    if (uid.is_empty()) {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(reward_id.trim())]
+        let _ = db.exec_params("DELETE FROM reward_user_counters WHERE reward_id = ?", params.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(reward_id.trim()), bsqlite.OwnedVal.text(uid)]
+        let _ = db.exec_params("DELETE FROM reward_user_counters WHERE reward_id = ? AND user_id = ?", params.view_of())?
+    }
+}
+
+pub fn store_list_reward_counters(mut db: bsqlite.Database, reward_id: str) -> Vec<RewardUserCounter> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(reward_id.trim())]
+    let rs = db.query_params("SELECT reward_id, user_id, user_login, user_name, count, last_redeemed FROM reward_user_counters WHERE reward_id = ? ORDER BY count DESC, user_id ASC", params.view_of())?
+    let out: Vec<RewardUserCounter> = []
+    for i in 0..rs.len() {
+        out.push(RewardUserCounter {
+            reward_id: cell_str(rs.cell(i, 0))
+            user_id: cell_str(rs.cell(i, 1))
+            user_login: cell_str(rs.cell(i, 2))
+            user_name: cell_str(rs.cell(i, 3))
+            count: cell_i64(rs.cell(i, 4))
+            last_redeemed: cell_i64(rs.cell(i, 5))
+        })
+    }
+    out
+}
+
+// --- Metadata, Context Hydration & Legacy Migration ---
+
 pub fn store_set_meta(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (value.is_empty()) {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+        let _ = db.exec_params("DELETE FROM bot_meta WHERE key = ?", params.view_of())?
+        return
+    }
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)]
     let _ = db.exec_params("INSERT OR REPLACE INTO bot_meta(key, value) VALUES(?, ?)", params.view_of())?
 }
@@ -201,37 +808,239 @@ pub fn store_get_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs {
     .Some(cell_str(rs.cell(0, 0)))
 }
 
-test "bot_state.db initializes and exercises all 8 tables" {
+// Hydrates global_vars, session_vars, and (platform, user_id) user_vars directly into TemplateContext.
+pub fn store_hydrate_template_context(
+    mut db: bsqlite.Database,
+    mut ctx: TemplateContext,
+    platform: str,
+    user_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for (k, v) in store_list_global_vars(mut db)? {
+        ctx.global_vars.insert(k.clone(), v.clone())
+    }
+    for (k, v) in store_list_session_vars(mut db)? {
+        ctx.session_vars.insert(k.clone(), v.clone())
+    }
+    if (!platform.trim().is_empty() && !user_id.trim().is_empty()) {
+        for uv in store_list_user_vars(mut db, platform, user_id)? {
+            ctx.user_vars.insert(uv.key.clone(), uv.value.clone())
+        }
+    }
+}
+
+// Migrates legacy split-brain `bot_vars(scope, name, value)` rows into unified `bot_state.db`
+// without overwriting keys already present in `global_vars` / `session_vars`.
+pub fn store_migrate_legacy_bot_vars(
+    mut legacy_db: bsqlite.Database,
+    mut state_db: bsqlite.Database,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = legacy_db.query("SELECT scope, name, value FROM bot_vars") catch { _ => return 0u64 }
+    let migrated: u64 = 0u64
+    for i in 0..rs.len() {
+        let sc = std.text.ascii_lower_str(cell_str(rs.cell(i, 0)).trim())
+        let nm = cell_str(rs.cell(i, 1)).trim()
+        let val = cell_str(rs.cell(i, 2))
+        if (nm.is_empty()) { continue }
+        if (sc == "session") {
+            if (store_set_session_var_if_absent(mut state_db, nm, "string", val, now_ms)?) {
+                migrated += 1u64
+            }
+        } else {
+            if (store_set_global_var_if_absent(mut state_db, nm, "string", val, now_ms)?) {
+                migrated += 1u64
+            }
+        }
+    }
+    migrated
+}
+
+// Unified linear BotStateStore handle wrapping the 8-table bot_state.db connection
+// and tracking GlobalVarChange events for live sync / SB-WS GlobalVariableUpdated fanout.
+pub linear struct BotStateStore {
+    pub db: bsqlite.Database
+    pub pending_changes: Vec<GlobalVarChange> = []
+}
+
+pub fn BotStateStore.open(path: str) -> BotStateStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    init_bot_state_db(mut db) catch {
+        err => {
+            bsqlite.Database.close(move db)
+            fail err
+        }
+    }
+    BotStateStore { db: move db }
+}
+
+pub fn BotStateStore.open_memory() -> BotStateStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    init_bot_state_db(mut db) catch {
+        err => {
+            bsqlite.Database.close(move db)
+            fail err
+        }
+    }
+    BotStateStore { db: move db }
+}
+
+pub fn BotStateStore.close(move s: BotStateStore) needs { std.sys.Fs } {
+    let BotStateStore { db, .. } = move s
+    bsqlite.Database.close(move db)
+}
+
+pub fn BotStateStore.drain_global_var_changes(mut s: BotStateStore) -> Vec<GlobalVarChange> {
+    let out = s.pending_changes.clone()
+    s.pending_changes.clear()
+    out
+}
+
+pub fn BotStateStore.set_var(mut s: BotStateStore, scope: str, key: str, kind: str, val: str, platform: str, user_id: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sc, _) = resolve_var_scope(scope)
+    if (sc == "user") {
+        store_set_user_var(mut s.db, platform, user_id, key, kind, val, now_ms)?
+        return
+    }
+    let eph = sc == "session"
+    let prev = if (eph) { store_get_session_var_entry(mut s.db, key)? } else { store_get_global_var_entry(mut s.db, key)? }
+    let nk = normalize_var_kind(kind)
+    let eff_val = if (nk == "list") { format_bot_list(parse_bot_list(val).view_of()) } else { val.clone() }
+    if (eph) {
+        store_set_session_var(mut s.db, key, nk, eff_val, now_ms)?
+    } else {
+        store_set_global_var(mut s.db, key, nk, eff_val, now_ms)?
+    }
+    s.pending_changes.push(GlobalVarChange {
+        key: key.trim()
+        old_kind: if (prev is .Some(e)) { e.kind.clone() } else { "" }
+        old_value: if (prev is .Some(e)) { e.value.clone() } else { "" }
+        has_old: prev is .Some(_)
+        new_kind: nk
+        new_value: eff_val
+        deleted: false
+        ephemeral: eph
+    })
+}
+
+pub fn BotStateStore.delete_var(mut s: BotStateStore, scope: str, key: str, platform: str, user_id: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sc, _) = resolve_var_scope(scope)
+    if (sc == "user") {
+        return store_delete_user_var(mut s.db, platform, user_id, key)?
+    }
+    let eph = sc == "session"
+    let prev = if (eph) { store_get_session_var_entry(mut s.db, key)? } else { store_get_global_var_entry(mut s.db, key)? }
+    let del = if (eph) { store_delete_session_var(mut s.db, key, now_ms)? } else { store_delete_global_var(mut s.db, key)? }
+    if (del) {
+        s.pending_changes.push(GlobalVarChange {
+            key: key.trim()
+            old_kind: if (prev is .Some(e)) { e.kind.clone() } else { "" }
+            old_value: if (prev is .Some(e)) { e.value.clone() } else { "" }
+            has_old: prev is .Some(_)
+            deleted: true
+            ephemeral: eph
+        })
+    }
+    del
+}
+
+pub fn BotStateStore.inc_var(mut s: BotStateStore, scope: str, key: str, delta: f64, platform: str, user_id: str, now_ms: i64) -> f64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sc, _) = resolve_var_scope(scope)
+    if (sc == "user") {
+        return store_increment_user_var(mut s.db, platform, user_id, key, delta, now_ms)?
+    }
+    let eph = sc == "session"
+    let prev = if (eph) { store_get_session_var_entry(mut s.db, key)? } else { store_get_global_var_entry(mut s.db, key)? }
+    let next = if (eph) { store_increment_session_var(mut s.db, key, delta, now_ms)? } else { store_increment_global_var(mut s.db, key, delta, now_ms)? }
+    let after = if (eph) { store_get_session_var_entry(mut s.db, key)? } else { store_get_global_var_entry(mut s.db, key)? }
+    s.pending_changes.push(GlobalVarChange {
+        key: key.trim()
+        old_kind: if (prev is .Some(e)) { e.kind.clone() } else { "" }
+        old_value: if (prev is .Some(e)) { e.value.clone() } else { "" }
+        has_old: prev is .Some(_)
+        new_kind: if (after is .Some(a)) { a.kind.clone() } else { "int" }
+        new_value: if (after is .Some(a)) { a.value.clone() } else { format_math_result(next) }
+        deleted: false
+        ephemeral: eph
+    })
+    next
+}
+
+pub fn BotStateStore.hydrate_context(mut s: BotStateStore, mut ctx: TemplateContext, platform: str, user_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    store_hydrate_template_context(mut s.db, mut ctx, platform, user_id)?
+}
+
+test "bot_state.db initializes and exercises all 8 tables, BotStateStore, lists, reconciliation, and legacy migration" {
     provide { std.sys.MemFs } {
-        let db = bsqlite.Database.open_rw("/bot/bot_state.db")?
-        defer { bsqlite.Database.close(move db) }
-        init_bot_state_db(mut db)?
+        let st = BotStateStore.open("/bot/bot_state.db")?
+        defer { BotStateStore.close(move st) }
 
-        store_set_global_var(mut db, "deaths", "int", "7", 100)?
-        assert store_get_global_var(mut db, "deaths")? == .Some("7")
-        assert store_list_global_vars(mut db)?.len() == 1u64
+        st.set_var("global", "deaths", "int", "7", "", "", 100)?
+        assert store_get_global_var(mut st.db, "deaths")? == .Some("7")
+        assert st.inc_var("global", "deaths", 3.0, "", "", 110)? == 10.0
+        assert store_get_global_var(mut st.db, "deaths")? == .Some("10")
+        assert !store_set_global_var_if_absent(mut st.db, "deaths", "int", "99", 120)?
+        assert store_set_global_var_if_absent(mut st.db, "wins", "int", "1", 120)?
+        assert store_list_global_vars(mut st.db)?.len() == 2u64
 
-        store_set_session_var(mut db, "round", "int", "1", 100)?
-        store_clear_session_vars(mut db)?
+        // List mutations
+        let l1 = store_mutate_global_list_var(mut st.db, "queue", "list_add_unique", "Alice", true, 130)?
+        let l2 = store_mutate_global_list_var(mut st.db, "queue", "list_add_unique", "alice", true, 131)?
+        let l3 = store_mutate_global_list_var(mut st.db, "queue", "list_append", "Bob", true, 132)?
+        assert l1.len() == 1u64 && l2.len() == 1u64 && l3.len() == 2u64
+        let l4 = store_mutate_global_list_var(mut st.db, "queue", "list_remove", "alice", true, 133)?
+        assert l4 == ["Bob"]
 
-        store_set_meta(mut db, "session_id", "42")?
-        assert store_get_meta(mut db, "session_id")? == .Some("42")
+        // Session reconciliation
+        let defs: Vec<VarEntry> = [VarEntry { key: "round", kind: "int", value: "1" }]
+        assert !store_reconcile_session_vars(mut st.db, 10, "twitch:mrp", defs.view_of(), 200)?
+        assert store_get_session_var(mut st.db, "round")? == .Some("1")
+        st.set_var("session", "round", "int", "5", "", "", 210)?
+        assert store_reconcile_session_vars(mut st.db, 11, "twitch:mrp", defs.view_of(), 220)?
+        assert store_get_session_var(mut st.db, "round")? == .Some("1")
 
-        store_set_user_var(mut db, "twitch", "u1", "points", "int", "250", 100)?
-        assert store_get_user_var(mut db, "twitch", "u1", "points")? == .Some("250")
+        // User vars + hydration
+        st.set_var("user", "points", "int", "250", "twitch", "u1", 300)?
+        assert st.inc_var("user", "points", 50.0, "twitch", "u1", 310)? == 300.0
+        let ctx = TemplateContext {}
+        st.hydrate_context(mut ctx, "twitch", "u1")?
+        assert ctx.global_vars.lookup("deaths") == .Some("10")
+        assert ctx.session_vars.lookup("round") == .Some("1")
+        assert ctx.user_vars.lookup("points") == .Some("300")
 
-        store_add_group_member(mut db, "Regulars", "twitch", "u1", "Alice")?
-        assert store_user_in_group(mut db, "Regulars", "twitch", "u1")?
-        assert !store_user_in_group(mut db, "Regulars", "twitch", "u2")?
+        // Groups
+        store_add_group_member(mut st.db, "Regulars", "twitch", "u1", "Alice")?
+        assert store_user_in_group(mut st.db, "regulars", "twitch", "u1")?
+        assert store_user_in_group_by_name(mut st.db, "Regulars", "twitch", "alice")?
+        assert store_list_groups(mut st.db)?.len() == 1u64
+        store_remove_group_member(mut st.db, "Regulars", "twitch", "u1")?
+        assert !store_user_in_group(mut st.db, "Regulars", "twitch", "u1")?
 
-        let qid = store_add_quote(mut db, "twitch", "u1", "Alice", "Minecraft", "Never dig straight down!", 200)?
-        assert store_count_quotes(mut db)? == 1
-        assert store_get_quote(mut db, qid)? == .Some("Never dig straight down!")
-        store_delete_quote(mut db, qid)?
-        assert store_count_quotes(mut db)? == 0
+        // Quotes (add, get, random, delete)
+        let qid = store_add_quote(mut st.db, "twitch", "u1", "Alice", "Minecraft", "Never dig straight down!", 400)?
+        assert store_count_quotes(mut st.db)? == 1
+        assert store_get_quote(mut st.db, qid)? == .Some("Never dig straight down!")
+        assert store_get_random_quote(mut st.db, 7u64)? is .Some(_)
+        store_delete_quote(mut st.db, qid)?
+        assert store_count_quotes(mut st.db)? == 0
 
-        assert store_inc_reward_counter(mut db, "hydrate", "u1", "alice", "Alice", 300)? == 1
-        assert store_inc_reward_counter(mut db, "hydrate", "u1", "alice", "Alice", 400)? == 2
-        assert store_get_reward_counter(mut db, "hydrate", "u1")? == 2
+        // Reward counters (inc, get, reset)
+        assert store_inc_reward_counter(mut st.db, "hydrate", "u1", "alice", "Alice", 500)? == 1
+        assert store_inc_reward_counter(mut st.db, "hydrate", "u1", "alice", "Alice", 510)? == 2
+        assert store_get_reward_counter(mut st.db, "hydrate", "u1")? == 2
+        store_reset_reward_counter(mut st.db, "hydrate", "u1")?
+        assert store_get_reward_counter(mut st.db, "hydrate", "u1")? == 0
+
+        // Global var change log populated
+        assert st.drain_global_var_changes().len() >= 3u64
+
+        // Legacy bot_vars migration eliminates split-brain DB cleanly
+        let legacy = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move legacy) }
+        let _ = legacy.exec(VARS_SCHEMA_SQL)?
+        let p_mig: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("global"), bsqlite.OwnedVal.text("legacy_key"), bsqlite.OwnedVal.text("hello")]
+        let _ = legacy.exec_params("INSERT INTO bot_vars(scope, name, value) VALUES(?, ?, ?)", p_mig.view_of())?
+        let migrated = store_migrate_legacy_bot_vars(mut legacy, mut st.db, 600)?
+        assert migrated == 1u64
+        assert store_get_global_var(mut st.db, "legacy_key")? == .Some("hello")
     }
 }

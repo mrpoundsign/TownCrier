@@ -1,6 +1,9 @@
 namespace tc_bot
 
-// Named Blocking (FIFO) & Concurrent execution queues matching internal/bot/queues.go.
+// Named Blocking (FIFO) & Concurrent execution queues matching internal/bot/queues.go:
+//   - Custom user-defined queues via sync_queues() alongside built-in "default" & "concurrent"
+//   - Per-queue and global pause/resume/clear + live QueueStat reporting
+//   - Panic-abort generation counters so in-flight runs detect cancellation immediately
 
 @derive(Eq, Show)
 pub struct BotQueueDef {
@@ -9,6 +12,7 @@ pub struct BotQueueDef {
     pub blocking: bool = true
     pub paused: bool = false
     pub max_pending: u64 = 64u64
+    pub gen: u64 = 0u64
 }
 
 @derive(Eq, Show)
@@ -17,12 +21,29 @@ pub struct QueuedRun {
     pub action_id: str
     pub user: str
     pub enqueued_ms: i64
+    pub run_id: u64 = 0u64
+    pub gen: u64 = 0u64
+    pub platform: str = ""
+    pub args: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct QueueStat {
+    pub id: str
+    pub name: str
+    pub blocking: bool
+    pub paused: bool
+    pub pending: u64
+    pub running: u64
+    pub max_pending: u64
 }
 
 pub struct BotQueueManager {
     pub defs: Map<str, BotQueueDef> = Map.new()
     pub pending: Map<str, Vec<QueuedRun>> = Map.new()
     pub active_count: Map<str, u64> = Map.new()
+    pub next_run_id: u64 = 1u64
+    pub panic_aborted: bool = false
 }
 
 pub fn BotQueueManager.new() -> BotQueueManager {
@@ -33,15 +54,79 @@ pub fn BotQueueManager.new() -> BotQueueManager {
 }
 
 pub fn BotQueueManager.register_queue(mut m: BotQueueManager, q: BotQueueDef) {
-    let qid = q.id.clone()
-    m.defs.insert(qid.clone(), q.clone())
+    let qid = std.text.ascii_lower_str(q.id.trim())
+    if (qid.is_empty()) { return }
+    let norm = q.clone()
+    norm.id = qid.clone()
+    if (norm.max_pending == 0u64) { norm.max_pending = 64u64 }
+    m.defs.insert(qid.clone(), norm)
     if (!m.pending.contains(qid)) {
         m.pending.insert(qid, [])
     }
 }
 
+// Aligns queue definitions with user config while always ensuring "default" and "concurrent" exist.
+pub fn BotQueueManager.sync_queues(mut m: BotQueueManager, defs: [BotQueueDef]) {
+    let desired: Map<str, BotQueueDef> = Map.new()
+    for d in defs {
+        let id = std.text.ascii_lower_str(d.id.trim())
+        let eff_id = if (id.is_empty()) { std.text.ascii_lower_str(d.name.trim()) } else { id }
+        if (eff_id.is_empty()) { continue }
+        let nd = d.clone()
+        nd.id = eff_id.clone()
+        if (nd.max_pending == 0u64) { nd.max_pending = 64u64 }
+        desired.insert(eff_id, nd)
+    }
+    if (!desired.contains("default")) {
+        desired.insert("default", BotQueueDef { id: "default", name: "Default (Blocking FIFO)", blocking: true, max_pending: 64u64 })
+    }
+    if (!desired.contains("concurrent")) {
+        desired.insert("concurrent", BotQueueDef { id: "concurrent", name: "Concurrent", blocking: false, max_pending: 128u64 })
+    }
+    // Remove deleted queues
+    let old_keys: Vec<str> = []
+    for k in m.defs.keys_view() { old_keys.push(k.clone()) }
+    for k in old_keys {
+        if (!desired.contains(k)) {
+            let _ = m.defs.remove(k)
+            let _ = m.pending.remove(k)
+            let _ = m.active_count.remove(k)
+        }
+    }
+    // Upsert desired queues preserving paused & gen state when mode unchanged
+    for k in desired.keys_view() {
+        if (desired.lookup(k) is .Some(want)) {
+            if (m.defs.lookup(k) is .Some(existing)) {
+                if (existing.blocking == want.blocking) {
+                    let upd = existing.clone()
+                    upd.name = want.name
+                    upd.max_pending = want.max_pending
+                    m.defs.insert(k.clone(), upd)
+                    continue
+                }
+            }
+            m.register_queue(want)
+        }
+    }
+}
+
+fn BotQueueManager.resolve_queue_id(m: BotQueueManager, name_or_id: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(name_or_id.trim())
+    let eff = if (target.is_empty()) { "default" } else { target }
+    if (m.defs.contains(eff)) { return .Some(eff) }
+    for k in m.defs.keys_view() {
+        if (m.defs.lookup(k) is .Some(d)) {
+            if (std.text.ascii_lower_str(d.name.trim()) == eff) {
+                return .Some(k.clone())
+            }
+        }
+    }
+    .None
+}
+
 pub fn BotQueueManager.enqueue(mut m: BotQueueManager, run: QueuedRun) -> bool {
-    let qid = if (m.defs.contains(run.queue_id)) { run.queue_id.clone() } else { "default" }
+    if (m.panic_aborted) { return false }
+    let qid = m.resolve_queue_id(run.queue_id) ?? "default"
     let def = m.defs.lookup(qid) ?? BotQueueDef {}
     let list = m.pending.lookup(qid) ?? []
     if (list.len() >= def.max_pending) {
@@ -49,6 +134,9 @@ pub fn BotQueueManager.enqueue(mut m: BotQueueManager, run: QueuedRun) -> bool {
     }
     let next_r = run.clone()
     next_r.queue_id = qid.clone()
+    next_r.run_id = m.next_run_id
+    next_r.gen = def.gen
+    m.next_run_id += 1u64
     list.push(next_r)
     m.pending.insert(qid, list)
     true
@@ -56,52 +144,160 @@ pub fn BotQueueManager.enqueue(mut m: BotQueueManager, run: QueuedRun) -> bool {
 
 // Pops the next eligible run honoring blocking (FIFO: max 1 active) vs concurrent & pause state.
 pub fn BotQueueManager.pop_ready(mut m: BotQueueManager, queue_id: str) -> Option<QueuedRun> {
-    let def = m.defs.lookup(queue_id) ?? return .None
+    if (m.panic_aborted) { return .None }
+    let qid = m.resolve_queue_id(queue_id) ?? return .None
+    let def = m.defs.lookup(qid) ?? return .None
     if (def.paused) { return .None }
-    let act = m.active_count.lookup(queue_id) ?? 0u64
+    let act = m.active_count.lookup(qid) ?? 0u64
     if (def.blocking && act >= 1u64) { return .None }
-    let list = m.pending.lookup(queue_id) ?? return .None
+    let list = m.pending.lookup(qid) ?? return .None
     if (list.len() == 0u64) { return .None }
     let first = list[0].clone()
     let rest: Vec<QueuedRun> = []
     for i in 1u64..list.len() { rest.push(list[i].clone()) }
-    m.pending.insert(queue_id.clone(), rest)
-    m.active_count.insert(queue_id.clone(), act + 1u64)
+    m.pending.insert(qid.clone(), rest)
+    m.active_count.insert(qid.clone(), act + 1u64)
     .Some(first)
 }
 
+// Pops the next eligible run from any non-paused queue.
+pub fn BotQueueManager.pop_any_ready(mut m: BotQueueManager) -> Option<QueuedRun> {
+    if (m.panic_aborted) { return .None }
+    let keys: Vec<str> = []
+    for k in m.defs.keys_view() { keys.push(k.clone()) }
+    for qid in keys {
+        if (m.pop_ready(qid) is .Some(r)) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
 pub fn BotQueueManager.mark_done(mut m: BotQueueManager, queue_id: str) {
-    let act = m.active_count.lookup(queue_id) ?? 0u64
+    let qid = m.resolve_queue_id(queue_id) ?? queue_id.clone()
+    let act = m.active_count.lookup(qid) ?? 0u64
     if (act > 0u64) {
-        m.active_count.insert(queue_id.clone(), act - 1u64)
+        m.active_count.insert(qid, act - 1u64)
     }
 }
 
 pub fn BotQueueManager.set_paused(mut m: BotQueueManager, queue_id: str, paused: bool) {
-    if (m.defs.lookup(queue_id) is .Some(d)) {
+    let qid = m.resolve_queue_id(queue_id) ?? return
+    if (m.defs.lookup(qid) is .Some(d)) {
         d.paused = paused
-        m.defs.insert(queue_id.clone(), d)
+        m.defs.insert(qid, d)
+    }
+}
+
+pub fn BotQueueManager.pause_queue(mut m: BotQueueManager, name_or_id: str) -> bool {
+    let qid = m.resolve_queue_id(name_or_id) ?? return false
+    m.set_paused(qid, true)
+    true
+}
+
+pub fn BotQueueManager.clear_queue(mut m: BotQueueManager, name_or_id: str) -> bool {
+    let qid = m.resolve_queue_id(name_or_id) ?? return false
+    if (m.defs.lookup(qid) is .Some(d)) {
+        d.gen += 1u64
+        m.defs.insert(qid.clone(), d)
+    }
+    m.pending.insert(qid.clone(), [])
+    m.active_count.insert(qid, 0u64)
+    true
+}
+
+pub fn BotQueueManager.resume_queue(mut m: BotQueueManager, name_or_id: str, clear_first: bool) -> bool {
+    let qid = m.resolve_queue_id(name_or_id) ?? return false
+    if (clear_first) {
+        let _ = m.clear_queue(qid)
+    }
+    m.set_paused(qid, false)
+    true
+}
+
+pub fn BotQueueManager.pause_all(mut m: BotQueueManager) {
+    let keys: Vec<str> = []
+    for k in m.defs.keys_view() { keys.push(k.clone()) }
+    for qid in keys { m.set_paused(qid, true) }
+}
+
+pub fn BotQueueManager.resume_all(mut m: BotQueueManager, clear_first: bool) {
+    let keys: Vec<str> = []
+    for k in m.defs.keys_view() { keys.push(k.clone()) }
+    for qid in keys {
+        if (clear_first) { let _ = m.clear_queue(qid) }
+        m.set_paused(qid, false)
     }
 }
 
 pub fn BotQueueManager.clear_all(mut m: BotQueueManager) {
-    for qid in m.defs.keys_view() {
-        m.pending.insert(qid.clone(), [])
-        m.active_count.insert(qid.clone(), 0u64)
+    let keys: Vec<str> = []
+    for k in m.defs.keys_view() { keys.push(k.clone()) }
+    for qid in keys {
+        let _ = m.clear_queue(qid)
     }
 }
 
-test "bot queue manager enforces FIFO blocking, concurrent, pause, max_pending, and clear_all" {
+// Panic-abort cancels all in-flight runs (via generation bump), drains all queues,
+// and rejects new enqueues until clear_panic() is called.
+pub fn BotQueueManager.panic_abort(mut m: BotQueueManager) {
+    m.panic_aborted = true
+    m.clear_all()
+}
+
+pub fn BotQueueManager.clear_panic(mut m: BotQueueManager) {
+    m.panic_aborted = false
+}
+
+pub fn BotQueueManager.is_run_cancelled(m: BotQueueManager, queue_id: str, run_gen: u64) -> bool {
+    if (m.panic_aborted) { return true }
+    let qid = m.resolve_queue_id(queue_id) ?? return true
+    let def = m.defs.lookup(qid) ?? return true
+    def.gen != run_gen
+}
+
+pub fn BotQueueManager.stats(m: BotQueueManager) -> Vec<QueueStat> {
+    let out: Vec<QueueStat> = []
+    for k in m.defs.keys_view() {
+        if (m.defs.lookup(k) is .Some(d)) {
+            let pend = if (m.pending.lookup(k) is .Some(l)) { l.len() } else { 0u64 }
+            let act = m.active_count.lookup(k) ?? 0u64
+            out.push(QueueStat {
+                id: d.id
+                name: d.name
+                blocking: d.blocking
+                paused: d.paused
+                pending: pend
+                running: act
+                max_pending: d.max_pending
+            })
+        }
+    }
+    out
+}
+
+test "bot queue manager enforces FIFO blocking, concurrent, pause/resume, custom sync, stats, and panic_abort" {
     let qm = BotQueueManager.new()
     assert qm.enqueue(QueuedRun { queue_id: "default", action_id: "a1", user: "u1", enqueued_ms: 1 })
     assert qm.enqueue(QueuedRun { queue_id: "default", action_id: "a2", user: "u2", enqueued_ms: 2 })
     let .Some(r1) = qm.pop_ready("default") else { assert false; return }
     assert r1.action_id == "a1"
+    assert !qm.is_run_cancelled("default", r1.gen)
     // Blocking FIFO refuses second run while a1 is active!
     assert qm.pop_ready("default") is .None
     qm.mark_done("default")
     let .Some(r2) = qm.pop_ready("default") else { assert false; return }
     assert r2.action_id == "a2"
+    qm.mark_done("default")
+
+    // Custom queue sync + lookup by display name + pause/resume
+    qm.sync_queues([BotQueueDef { id: "alerts", name: "Stream Alerts", blocking: true, max_pending: 4u64 }])
+    assert qm.enqueue(QueuedRun { queue_id: "Stream Alerts", action_id: "al1", user: "u1", enqueued_ms: 10 })
+    assert qm.pause_queue("Stream Alerts")
+    assert qm.pop_ready("alerts") is .None
+    assert qm.resume_queue("alerts", false)
+    let .Some(al) = qm.pop_ready("alerts") else { assert false; return }
+    assert al.action_id == "al1"
 
     // Concurrent allows multiple active runs
     assert qm.enqueue(QueuedRun { queue_id: "concurrent", action_id: "c1", user: "u1", enqueued_ms: 1 })
@@ -109,8 +305,14 @@ test "bot queue manager enforces FIFO blocking, concurrent, pause, max_pending, 
     assert qm.pop_ready("concurrent") is .Some(_)
     assert qm.pop_ready("concurrent") is .Some(_)
 
-    // Panic clear_all drops everything
-    assert qm.enqueue(QueuedRun { queue_id: "default", action_id: "a3", user: "u1", enqueued_ms: 3 })
-    qm.clear_all()
-    assert qm.pop_ready("default") is .None
+    // Stats report all 3 queues
+    assert qm.stats().len() == 3u64
+
+    // Panic abort cancels active runs via generation counter & blocks enqueues until cleared
+    qm.panic_abort()
+    assert qm.is_run_cancelled("alerts", al.gen)
+    assert !qm.enqueue(QueuedRun { queue_id: "default", action_id: "a3", user: "u1", enqueued_ms: 3 })
+    qm.clear_panic()
+    assert qm.enqueue(QueuedRun { queue_id: "default", action_id: "a4", user: "u1", enqueued_ms: 4 })
+    assert qm.pop_any_ready() is .Some(_)
 }
