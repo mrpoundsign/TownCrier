@@ -385,6 +385,7 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
     }
     let smoke_db_ch = std.sync.Channel.new<DbCmd>(8)
     let smoke_db_tx = smoke_db_ch.sink()
+    let smoke_stt_unload_flag = std.sync.Atomic.new(false)
     scope {
         let audio_task = fork {
             let a_ev = std.sync.Sink.share(ev_tx)
@@ -398,7 +399,7 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
             let t_rurl = remote_url_shared.share()
             let t_rbr = remote_bearer_shared.share()
             let t_db = std.sync.Sink.share(smoke_db_tx)
-            run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_rbr, t_srv, t_db)
+            run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, smoke_stt_unload_flag, t_rurl, t_rbr, t_srv, t_db)
             std.sync.Sink.release(move t_db)
             std.sync.Sink.release(move t_job)
             std.sync.Sink.release(move t_ev)
@@ -961,6 +962,7 @@ pub fn main() -> u8 {
         let tt_stop = std.sync.Atomic.new(false)
         let obs_stop = std.sync.Atomic.new(false)
         let sherpa_ready_flag = std.sync.Atomic.new(false)
+        let stt_unload_local_flag = std.sync.Atomic.new(false)
 
         // Open mic immediately if persisted as enabled
         if (!s.mic_muted) {
@@ -1010,7 +1012,7 @@ pub fn main() -> u8 {
                     local_cfg_shared: s_lcfg
                     server_state: s_srv
                 }
-                run_stt_worker(stt_ch, stt_wcfg, stt_subtitles_atom, stt_voice_cmds_atom, s_ev, stop_flag)
+                run_stt_worker(stt_ch, stt_wcfg, stt_subtitles_atom, stt_voice_cmds_atom, s_ev, stt_unload_local_flag, stop_flag)
                 std.sync.Sink.release(move s_ev)
                 std.sync.Shared.release_mutex(move stt_wcfg.remote_url_shared)
                 std.sync.Shared.release_mutex(move stt_wcfg.remote_bearer_shared)
@@ -1036,7 +1038,7 @@ pub fn main() -> u8 {
                 let t_rurl = remote_url_shared.share()
                 let t_rbr = remote_bearer_shared.share()
                 let t_db = std.sync.Sink.share(db_tx)
-                run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_rbr, t_srv, t_db)
+                run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, stt_unload_local_flag, t_rurl, t_rbr, t_srv, t_db)
                 std.sync.Sink.release(move t_db)
                 std.sync.Sink.release(move t_job)
                 std.sync.Sink.release(move t_ev)
@@ -1301,12 +1303,23 @@ pub fn main() -> u8 {
                                 std.sync.Shared.with_mutex(spoken_langs_shared) { mut l => l = spoken_langs.clone() }
                                 std.sync.Shared.with_mutex(vocab_terms_shared) { mut v => v = vocab_terms.clone() }
                             }
+                            .UpdateRemoteConfig { enabled, url, bearer, local_enabled } => {
+                                std.sync.Shared.with_mutex(stt_local_shared) { mut lc =>
+                                    lc.remote_enabled = enabled
+                                }
+                                let _ = cmd_tx.try_send(.UpdateRemoteConfig {
+                                    enabled: enabled, url: url.clone(), bearer: bearer.clone(), local_enabled: local_enabled
+                                })
+                            }
                             .UpdateSttLocalConfig { family, compute_device, cpu_threads, local_fallback } => {
                                 std.sync.Shared.with_mutex(stt_local_shared) { mut lc =>
                                     lc.family = family.clone()
                                     lc.compute_device = compute_device.clone()
                                     lc.cpu_threads = cpu_threads
                                     lc.local_fallback = local_fallback
+                                }
+                                if (!local_fallback) {
+                                    stt_unload_local_flag.store(true, .Release)
                                 }
                             }
                             .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, .. } => {

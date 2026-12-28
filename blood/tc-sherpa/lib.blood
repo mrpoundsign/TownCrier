@@ -473,3 +473,14 @@ test "kokoro speaker id mapping matches Go KnownKokoroV10Voices" {
     assert kokoro_speaker_id("kokoro_intl:ff_siwis") == 30
     assert kokoro_speaker_id("unknown_voice") == 3
 }
+
+test "shutdown_local and stt_close are safe and idempotent when called repeatedly" {
+    provide { SherpaSys } {
+        shutdown_local()
+        shutdown_local()
+        assert SherpaSys.is_ready() == 0
+        stt_close()
+        stt_close()
+        assert SherpaSys.stt_is_ready() == 0
+    }
+}

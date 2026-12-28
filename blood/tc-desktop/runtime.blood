@@ -739,12 +739,14 @@ pub fn run_stt_worker(
     subtitles_enabled: std.sync.Atomic<bool>,
     voice_cmds_enabled: std.sync.Atomic<bool>,
     ev_tx: std.sync.Sink<BackendEvent>,
+    stt_unload_local_flag: std.sync.Atomic<bool>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { http.Client, std.sys.Clock, std.sys.Fs, tc_proc.ProcSys, tc_sherpa.SherpaSys } {
     let lan_cb = tc_remote.CircuitBreaker {}
     let whisper_cli = tc_stt.WhisperCppClient {}
     let active_whisper_model = ""
     let onnx_stt_ready = false
+    let prev_remote_enabled = std.sync.Shared.with_mutex(cfg.local_cfg_shared) { mut lc => lc.remote_enabled }
 
     while (!stop_flag.load(.Relaxed)) {
         match (stt_rx.try_recv()) {
@@ -754,6 +756,19 @@ pub fn run_stt_worker(
                 let langs = std.sync.Shared.with_mutex(cfg.spoken_langs_shared) { mut l => l.clone() }
                 let vocab = std.sync.Shared.with_mutex(cfg.vocab_terms_shared) { mut v => v.clone() }
                 let lcfg = std.sync.Shared.with_mutex(cfg.local_cfg_shared) { mut lc => lc.clone() }
+                if (stt_unload_local_flag.load(.Acquire) || (lcfg.remote_enabled && !prev_remote_enabled) || !lcfg.local_fallback) {
+                    stt_unload_local_flag.store(false, .Release)
+                    if (lcfg.remote_enabled) { lan_cb.record_success() }
+                    if (whisper_cli.child is .Some(_)) {
+                        whisper_cli.stop()
+                        active_whisper_model = ""
+                    }
+                    if (onnx_stt_ready) {
+                        tc_sherpa.stt_close()
+                        onnx_stt_ready = false
+                    }
+                }
+                prev_remote_enabled = lcfg.remote_enabled
                 let prompt_b64 = if (!vocab.trim().is_empty()) {
                     tc_remote.encode_base64_str(vocab.trim())
                 } else {
@@ -792,6 +807,14 @@ pub fn run_stt_worker(
                             lan_cb.record_success()
                             got_text = resp.text
                             prov_lbl = "LAN GPU"
+                            if (whisper_cli.child is .Some(_)) {
+                                whisper_cli.stop()
+                                active_whisper_model = ""
+                            }
+                            if (onnx_stt_ready) {
+                                tc_sherpa.stt_close()
+                                onnx_stt_ready = false
+                            }
                         }
                         .Err(err) => {
                             lan_cb.record_failure(now_ms)
@@ -877,7 +900,24 @@ pub fn run_stt_worker(
                     push_ev(ev_tx, .SttStatus { state: "error", detail: detail, decode_ms: decode_ms, is_err: true })
                 }
             }
-            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(.Empty) => {
+                let cur_lcfg = std.sync.Shared.with_mutex(cfg.local_cfg_shared) { mut lc => (lc.remote_enabled, lc.local_fallback) }
+                let (cur_rem, cur_fb) = cur_lcfg
+                if (stt_unload_local_flag.load(.Acquire) || (cur_rem && !prev_remote_enabled) || !cur_fb) {
+                    stt_unload_local_flag.store(false, .Release)
+                    if (cur_rem) { lan_cb.record_success() }
+                    if (whisper_cli.child is .Some(_)) {
+                        whisper_cli.stop()
+                        active_whisper_model = ""
+                    }
+                    if (onnx_stt_ready) {
+                        tc_sherpa.stt_close()
+                        onnx_stt_ready = false
+                    }
+                }
+                prev_remote_enabled = cur_rem
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
             .Err(.Closed) => break
         }
     }
@@ -906,6 +946,20 @@ pub struct RuntimeInitConfig {
     pub plugins_dirs: Vec<str> = []
 }
 
+fn unload_local_tts_if_loaded(
+    sherpa_ready_flag: std.sync.Atomic<bool>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    detail: str,
+) -> bool needs { tc_sherpa.SherpaSys } {
+    if (sherpa_ready_flag.load(.Acquire)) {
+        tc_sherpa.shutdown_local()
+        sherpa_ready_flag.store(false, .Release)
+        push_ev(ev_tx, .LocalSherpaStatus { ready: false, detail: detail.clone() })
+        return true
+    }
+    false
+}
+
 fn synth_clause_pcm(
     clause: str,
     voice: str,
@@ -918,6 +972,8 @@ fn synth_clause_pcm(
     mut lan_cb: tc_remote.CircuitBreaker,
     now_ms: i64,
     sherpa_ready_flag: std.sync.Atomic<bool>,
+    stt_unload_local_flag: std.sync.Atomic<bool>,
+    ev_tx: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) -> (u32, Vec<f32>, str) needs { http.Client, std.sys.Clock, tc_sherpa.SherpaSys } {
     if (remote_enabled && !remote_url.trim().is_empty() && lan_cb.allow(now_ms)) {
@@ -929,9 +985,8 @@ fn synth_clause_pcm(
             .Ok(pcm) => {
                 lan_cb.record_success()
                 if (pcm.samples.len() > 0) {
-                    if (sherpa_ready_flag.load(.Acquire)) {
-                        tc_sherpa.shutdown_local()
-                        sherpa_ready_flag.store(false, .Release)
+                    if (unload_local_tts_if_loaded(sherpa_ready_flag, ev_tx, "Local ONNX: standby (unloaded — LAN GPU active)")) {
+                        stt_unload_local_flag.store(true, .Release)
                     }
                     return (pcm.sample_rate, pcm.samples, "LAN GPU (${voice})")
                 }
@@ -945,6 +1000,7 @@ fn synth_clause_pcm(
         if (!sherpa_ready_flag.load(.Acquire)) {
             if (tc_sherpa.try_init_local_family(fam, 4)) {
                 sherpa_ready_flag.store(true, .Release)
+                push_ev(ev_tx, .LocalSherpaStatus { ready: true, detail: "Local ${fam} ONNX ready (${tc_sherpa.local_provider()})" })
             }
         }
         if (sherpa_ready_flag.load(.Acquire)) {
@@ -971,19 +1027,21 @@ fn synth_speech_pcm(
     mut lan_cb: tc_remote.CircuitBreaker,
     now_ms: i64,
     sherpa_ready_flag: std.sync.Atomic<bool>,
+    stt_unload_local_flag: std.sync.Atomic<bool>,
+    ev_tx: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) -> (u32, Vec<f32>, str) needs { http.Client, std.sys.Clock, tc_sherpa.SherpaSys } {
     let cleaned = tc_tts.clean_espeak_stray_dots(text)
     let clauses = tc_tts.chunk_clauses(cleaned, 12u64)
     if (clauses.len() <= 1) {
-        return synth_clause_pcm(cleaned, voice, speed, blend, remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stop_flag)
+        return synth_clause_pcm(cleaned, voice, speed, blend, remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stt_unload_local_flag, ev_tx, stop_flag)
     }
     let out_sr: u32 = 24000u32
     let out_pcm: Vec<f32> = []
     let out_backend = ""
     for ci in 0..clauses.len() {
         if (stop_flag.load(.Relaxed)) { break }
-        let (sr, pcm, bk) = synth_clause_pcm(clauses[ci], voice, speed, blend.clone(), remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stop_flag)
+        let (sr, pcm, bk) = synth_clause_pcm(clauses[ci], voice, speed, blend.clone(), remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stt_unload_local_flag, ev_tx, stop_flag)
         if (out_backend.is_empty()) { out_sr = sr; out_backend = bk }
         for s in pcm { out_pcm.push(s) }
         if (ci + 1 < clauses.len()) {
@@ -1036,6 +1094,7 @@ pub fn run_tts_worker(
     skip_epoch: std.sync.Atomic<u64>,
     stop_flag: std.sync.Atomic<bool>,
     sherpa_ready_flag: std.sync.Atomic<bool>,
+    stt_unload_local_flag: std.sync.Atomic<bool>,
     remote_url_shared: std.sync.Shared<std.sync.Mutex<str>>,
     remote_bearer_shared: std.sync.Shared<std.sync.Mutex<str>>,
     server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
@@ -1152,7 +1211,7 @@ pub fn run_tts_worker(
                                 gain: 0.85, pan: pan, epoch: epoch, is_speech: false
                             })
                         }
-                        let (sr, pcm, backend) = synth_speech_pcm(spoken_text, voice, speed, blend, remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stop_flag)
+                        let (sr, pcm, backend) = synth_speech_pcm(spoken_text, voice, speed, blend, remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stt_unload_local_flag, ev_tx, stop_flag)
                         let final_pcm = if (pitch_st != 0 && pcm.len() > 256) {
                             tc_audio.pitch_shift_demo(pcm.view_of(), pitch_st.to_f32())
                         } else {
@@ -1285,13 +1344,24 @@ pub fn run_tts_worker(
                         }
                         match (p_res) {
                             .Ok(info) => {
+                                lan_cb.record_success()
                                 let gpu = if (!info.gpu_name.is_empty()) { info.gpu_name } else { "LAN GPU" }
                                 push_ev(ev_tx, .RemoteStatus {
                                     ok: true, detail: "LAN Ready: ${gpu} (${info.vram_used_mb}/${info.vram_total_mb} MB, ${info.voices.len()} voices)"
                                     gpu_name: gpu.clone(), provider: info.provider
                                     voices: info.voices, families: info.loaded_families
                                 })
-                                push_toast(ev_tx, "Connected to ${gpu}!", false)
+                                if (remote_enabled) {
+                                    let unloaded = unload_local_tts_if_loaded(sherpa_ready_flag, ev_tx, "Local ONNX: standby (unloaded — LAN GPU active)")
+                                    stt_unload_local_flag.store(true, .Release)
+                                    if (unloaded) {
+                                        push_toast(ev_tx, "Connected to ${gpu} — unloaded local models.", false)
+                                    } else {
+                                        push_toast(ev_tx, "Connected to ${gpu}!", false)
+                                    }
+                                } else {
+                                    push_toast(ev_tx, "Connected to ${gpu}!", false)
+                                }
                             }
                             .Err(err) => {
                                 push_ev(ev_tx, .RemoteStatus { ok: false, detail: "LAN probe failed: ${err}", gpu_name: "", provider: "", voices: [], families: [] })
@@ -1299,14 +1369,55 @@ pub fn run_tts_worker(
                             }
                         }
                     }
-                    .UpdateRemoteConfig { enabled, url, bearer, local_enabled } => {
+                    .UpdateRemoteConfig { enabled, url, bearer, local_enabled: le } => {
                         remote_enabled = enabled
+                        local_enabled = le
                         remote_url = url.clone()
                         remote_bearer = bearer.clone()
                         std.sync.Shared.with_mutex(remote_url_shared) { mut u => u = url.clone() }
                         std.sync.Shared.with_mutex(remote_bearer_shared) { mut b => b = bearer.clone() }
-                        if (local_enabled && !sherpa_ready_flag.load(.Acquire)) {
-                            push_ev(ev_tx, .LocalSherpaStatus { ready: false, detail: "Local ONNX: standby" })
+                        if (!local_enabled) {
+                            let unloaded_dis = unload_local_tts_if_loaded(sherpa_ready_flag, ev_tx, "Local ONNX: disabled")
+                            if (!unloaded_dis) {
+                                push_ev(ev_tx, .LocalSherpaStatus { ready: false, detail: "Local ONNX: disabled" })
+                            }
+                        }
+                        if (remote_enabled && !remote_url.trim().is_empty()) {
+                            let p_res: Result<tc_remote.WorkerInfo, str> = try {
+                                .Ok(tc_remote.fetch_worker_info(remote_url, remote_bearer)?)
+                            } catch {
+                                http.ClientError.Request { .. } => .Err("http request failed")
+                                http.ClientError.Response { status, .. } => .Err("http status ${status}")
+                                _ => .Err("invalid header")
+                            }
+                            match (p_res) {
+                                .Ok(info) => {
+                                    lan_cb.record_success()
+                                    let gpu = if (!info.gpu_name.is_empty()) { info.gpu_name } else { "LAN GPU" }
+                                    push_ev(ev_tx, .RemoteStatus {
+                                        ok: true, detail: "LAN Ready: ${gpu} (${info.vram_used_mb}/${info.vram_total_mb} MB, ${info.voices.len()} voices)"
+                                        gpu_name: gpu.clone(), provider: info.provider
+                                        voices: info.voices, families: info.loaded_families
+                                    })
+                                    let unloaded = unload_local_tts_if_loaded(sherpa_ready_flag, ev_tx, "Local ONNX: standby (unloaded — LAN GPU active)")
+                                    stt_unload_local_flag.store(true, .Release)
+                                    push_toast(ev_tx, if (unloaded) { "LAN GPU active (${gpu}) — unloaded local models." } else { "LAN GPU active (${gpu})." }, false)
+                                }
+                                .Err(err) => {
+                                    push_ev(ev_tx, .RemoteStatus {
+                                        ok: false, detail: "LAN offline (${remote_url}): ${err}"
+                                        gpu_name: "", provider: "", voices: [], families: []
+                                    })
+                                }
+                            }
+                        } else if (!remote_enabled) {
+                            push_ev(ev_tx, .RemoteStatus {
+                                ok: false, detail: "LAN offload disabled (local mode)"
+                                gpu_name: "", provider: "", voices: [], families: []
+                            })
+                            if (local_enabled && !sherpa_ready_flag.load(.Acquire)) {
+                                push_ev(ev_tx, .LocalSherpaStatus { ready: false, detail: "Local ONNX: standby (loads on speech or Load button)" })
+                            }
                         }
                     }
                     .InitLocalSherpa => {
