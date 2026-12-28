@@ -19,11 +19,113 @@ fn feed_status_pill(mut v: ui.View<DesktopMsg>, key: str, status: str) {
     }
 }
 
+priv fn is_stt_feed_row(r: FeedEntry) -> bool {
+    let pl = std.text.ascii_lower_str(r.platform.trim())
+    let kd = std.text.ascii_lower_str(r.kind.trim())
+    pl == "stt" || kd == "stt"
+}
+
+priv fn filter_dashboard_feed(feed: [FeedEntry], max_rows: u64) -> Vec<FeedEntry> {
+    let out: Vec<FeedEntry> = []
+    for row in feed {
+        if (is_stt_feed_row(row)) { continue }
+        out.push(row.clone())
+        if (out.len() >= max_rows) { break }
+    }
+    out
+}
+
+priv fn active_speaking_platform(s: DesktopState) -> str {
+    for row in s.feed {
+        if (is_stt_feed_row(row)) { continue }
+        if (row.status == "Speaking") {
+            return row.platform.clone()
+        }
+    }
+    let cu = std.text.ascii_lower_str(s.current_user.trim())
+    if (!cu.is_empty() && cu != "idle") {
+        for row in s.feed {
+            if (is_stt_feed_row(row)) { continue }
+            if (std.text.ascii_lower_str(row.user.trim()) == cu) {
+                return row.platform.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn draw_held_review_banner(held_msgs: [tc_app.HeldMessage], mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let user_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(tc_kit.amber())
+    })
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(tc_kit.amber_bg())
+        border_w: 1.0
+        border: .Some(tc_kit.amber_border())
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(tc_kit.surface())
+        border_w: 1.0
+        border: .Some(tc_kit.amber_border().with_alpha(0.55))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let max_show = std.num.min<u64>(held_msgs.len(), 4u64)
+    v.col("held_banner", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_style(wrap_st)) { mut v =>
+        v.row("hb_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.draw_icon(mut v, "hb_ic", .Shield, 14.0, tc_kit.amber())
+            tc_kit.badge(mut v, "hb_tag", "HELD FOR REVIEW (${held_msgs.len()})", tc_kit.inset(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+            v.text("hb_sub", "Oldest first (FIFO) · Twitch AutoMod", muted_st)
+        }
+        for i in 0..max_show {
+            let h = held_msgs[i]
+            let disp_u = if (!h.user_name.trim().is_empty()) {
+                h.user_name.trim()
+            } else if (!h.user_login.trim().is_empty()) {
+                h.user_login.trim()
+            } else {
+                "unknown"
+            }
+            let rsn = if (!h.reason.trim().is_empty()) { h.reason.trim() } else { "AutoMod" }
+            v.row("hb_row_${i}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
+                tc_kit.platform_icon(mut v, "pl", "twitch", 13.5, tc_kit.platform_color("twitch"))
+                v.text("usr", "@${disp_u}", user_st)
+                tc_kit.badge(mut v, "rsn", rsn, tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), false)
+                v.col("tx_w", ui.Box.col(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.text("tx", h.text, body_st)
+                }
+                tc_kit.btn(mut v, "app", "Approve", .Primary, .Some(.Check), false, .ResolveHeldMessage(h.message_id.clone(), "allow"))
+                tc_kit.btn(mut v, "den", "Deny", .Danger, .Some(.X), false, .ResolveHeldMessage(h.message_id.clone(), "deny"))
+            }
+        }
+        if (held_msgs.len() > max_show) {
+            let rem = held_msgs.len() - max_show
+            v.text("hb_more", "+${rem} more held message(s) waiting in FIFO queue", muted_st)
+        }
+    }
+}
+
 pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
     let sec_st = tc_kit.st_secondary(mut v)
     let muted_st = tc_kit.st_muted(mut v)
     let accent_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(tc_kit.sky()) })
+    let trans_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 11.5 / 13.0
+            face: ui.FACE_REGULAR
+            size_pt: 11.5
+            explicit_face: true
+            line_height: 16.5
+            trim_line_height: false
+        }
+        color: .Some(tc_kit.text_secondary())
+    })
     let mono_st = tc_kit.st_mono_muted(mut v)
     let tbl_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(tc_kit.muted()) })
 
@@ -35,6 +137,8 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.card_header(mut v, "sp_hdr", "Currently Speaking", "Active neural TTS output") { mut v =>
                 tc_kit.badge(mut v, "sp_voice", sp_voice_lbl, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
             }
+            let sp_plat = active_speaking_platform(s)
+            let sp_ic_col = if (sp_plat.is_empty()) { tc_kit.muted() } else { tc_kit.platform_color(sp_plat) }
             v.row("sp_who", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                 if (s.session.queue.panicked) {
                     tc_kit.badge(mut v, "live_b", "PANIC MUTED", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red()), true)
@@ -45,6 +149,7 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 } else {
                     tc_kit.badge(mut v, "live_b", "IDLE", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
                 }
+                tc_kit.platform_icon(mut v, "sp_plat", sp_plat, 15.0, sp_ic_col)
                 v.text("sp_user", s.current_user, accent_st)
                 v.space()
                 let vu_anim = v.spring("vu_s", s.vu_level, motion.REFLOW)
@@ -150,6 +255,11 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
 
+        let held_msgs = s.session.moderation.list_held_messages()
+        if (held_msgs.len() > 0u64) {
+            draw_held_review_banner(held_msgs.view_of(), mut v)
+        }
+
         let feed_cols: [ui.GridTrack; 5] = [
             ui.GridTrack.fixed(72.0)
             ui.GridTrack.fixed(82.0)
@@ -158,11 +268,15 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             ui.GridTrack.fixed(104.0)
         ]
 
-        if (s.feed.len() == 0) {
-            tc_kit.well(mut v, "feed_empty", .Fill, 4.0) { mut v =>
-                v.text("fe_h", "No activity yet.", body_st)
-                v.text("fe_s", "Connect Twitch, YouTube, Kick, or TikTok in Settings -> Platforms, or type a message above and click Speak.", muted_st)
-            }
+        let visible_feed = filter_dashboard_feed(s.feed.view_of(), 150u64)
+        if (visible_feed.len() == 0u64) {
+            tc_kit.empty_state(
+                mut v,
+                "feed_empty",
+                .Broadcast,
+                "No activity yet",
+                "Connect Twitch, YouTube, Kick, or TikTok in Settings -> Platforms, or type a message above and click Speak.",
+            )
         } else {
             v.grid("feed_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(10.0, 4.0) }, feed_cols) { mut v =>
                 v.text("h_tm", "Time", tbl_hdr_st)
@@ -189,10 +303,9 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 radius: 6.0
                 pad: ui.Insets.xy(10.0, 6.0)
             })
-            let max_rows = std.num.min<u64>(s.feed.len(), 150u64)
             v.scroll("dash_feed", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill)) { mut v =>
-                for i in 0..max_rows {
-                    let row = s.feed[i]
+                for i in 0..visible_feed.len() {
+                    let row = visible_feed[i]
                     let rst = if (row.is_paid) { paid_st } else { norm_st }
                     v.grid("fr_${i}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: rst }, feed_cols) { mut v =>
                         v.text("tm", row.time_str, mono_st)
@@ -206,16 +319,25 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             }
                             tc_kit.link(mut v, "usr", row.user, .OpenModViewerModal { event_id: row.id.clone(), platform: row.platform.clone(), user: row.user.clone(), user_id: row.user_id.clone() })
                         }
-                        v.row("msg_c", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            if (!row.badge.is_empty()) {
-                                let (bbg, bfg, bbd) = if (row.is_paid) {
-                                    (tc_kit.green_bg(), tc_kit.green_bright(), Option.Some(tc_kit.paid_border()))
-                                } else {
-                                    (tc_kit.inset(), tc_kit.sky(), Option.Some(tc_kit.border_strong()))
+                        v.col("msg_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            v.row("msg_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                if (!row.badge.is_empty()) {
+                                    let (bbg, bfg, bbd) = if (row.is_paid) {
+                                        (tc_kit.green_bg(), tc_kit.green_bright(), Option.Some(tc_kit.paid_border()))
+                                    } else {
+                                        (tc_kit.inset(), tc_kit.sky(), Option.Some(tc_kit.border_strong()))
+                                    }
+                                    tc_kit.badge(mut v, "bd", row.badge, bbg, bfg, bbd, false)
                                 }
-                                tc_kit.badge(mut v, "bd", row.badge, bbg, bfg, bbd, false)
+                                v.text("msg", row.text, body_st)
                             }
-                            v.text("msg", row.text, body_st)
+                            let tr = row.translated_text.trim()
+                            if (!tr.is_empty()) {
+                                v.row("tr_r", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    tc_kit.draw_icon(mut v, "tr_ic", .Globe, 11.0, tc_kit.sky())
+                                    v.text("tr_tx", tr, trans_st)
+                                }
+                            }
                         }
                         v.row("st_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
                             feed_status_pill(mut v, "st", row.status)
@@ -225,10 +347,82 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         tc_kit.divider(mut v, "send_div")
+        let send_plats: [str; 5] = ["All", "Twitch", "YouTube", "Kick", "TikTok"]
+        let send_keys: [str; 5] = ["all", "twitch", "youtube", "kick", "tiktok"]
+        let send_idx = if (s.chat_send_platform_idx < 5u64) { s.chat_send_platform_idx } else { 0u64 }
+        let send_key = send_keys[send_idx]
+        let send_lbl = send_plats[send_idx]
+        let send_ph = if (send_idx == 0u64) {
+            "Send outbound chat message to all connected platforms..."
+        } else {
+            "Send outbound chat message to ${send_lbl}..."
+        }
         v.row("send_chat_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.badge(mut v, "sc_pl", "TWITCH", tc_kit.platform_color("twitch"), tc_kit.white(), .None, false)
-            tc_kit.text_input_submit(mut v, "sc_in", "Send outbound chat message (requires Twitch OAuth)...", s.chat_send_input, .Fill, { move t => DesktopMsg.SetChatSendInput(t) }, .SendChatMessage, .None)
+            tc_kit.platform_icon(mut v, "sc_ic", send_key, 14.0, if (send_idx == 0u64) { tc_kit.sky() } else { tc_kit.platform_color(send_key) })
+            tc_kit.segments(mut v, "sc_pl", send_plats, send_idx) { idx => DesktopMsg.SetChatSendPlatform(idx) }
+            tc_kit.text_input_submit(mut v, "sc_in", send_ph, s.chat_send_input, .Fill, { move t => DesktopMsg.SetChatSendInput(t) }, .SendChatMessage, .None)
             tc_kit.btn(mut v, "sc_btn", "Send Chat", .Secondary, .Some(.Plug), false, .SendChatMessage)
         }
     }
+}
+
+priv fn on_dash_test_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+    let out = cmds
+    apply_msg(mut s, move msg, mut out)
+    move out
+}
+
+priv fn draw_dash_test_root(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    v.col("root", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill).with_pad_all(10.0)) { mut v =>
+        draw_dashboard(s, mut v)
+    }
+}
+
+test "dashboard filters stt rows, resolves speaking platform, and dispatches chat platform and automod actions" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.feed = [
+        FeedEntry { id: "stt-1", time_str: "12:00:01", platform: "stt", user: "Streamer", text: "Mic test", kind: "stt", status: "STT" }
+        FeedEntry { id: "tw-1", time_str: "12:00:02", platform: "twitch", user: "Alice", text: "Bonjour!", translated_text: "Hello!", status: "Speaking" }
+        FeedEntry { id: "yt-1", time_str: "12:00:03", platform: "youtube", user: "Bob", text: "Great play", kind: "stt", status: "STT" }
+    ]
+    let vis = filter_dashboard_feed(s.feed.view_of(), 150u64)
+    assert vis.len() == 1u64
+    assert vis[0].id == "tw-1"
+    assert active_speaking_platform(s) == "twitch"
+
+    // Add two held AutoMod messages (FIFO)
+    let _ = s.session.moderation.handle_automod_hold(tc_app.HeldMessage {
+        message_id: "am-10", user_name: "ChatterOne", text: "first held", reason: "profanity"
+    }, 1000)
+    let _ = s.session.moderation.handle_automod_hold(tc_app.HeldMessage {
+        message_id: "am-11", user_name: "ChatterTwo", text: "second held", reason: "blocked_term"
+    }, 2000)
+
+    let w = ui.Scene.open<DesktopMsg>(2048, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dash_test_root)
+
+    // Outbound chat platform selector dispatches SetChatSendPlatform
+    let root = ui.key("root")
+    let feed_card = root.child("feed_card")
+    w.input_with(mut s, .Activate { id: feed_card.child("send_chat_row").child("sc_pl").index(2u64) }, draw_dash_test_root, on_dash_test_msg)
+    assert s.chat_send_platform_idx == 2u64
+
+    // Held for Review FIFO banner Approve (oldest = am-10) then Deny (next = am-11)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dash_test_root)
+    w.input_with(mut s, .Activate { id: feed_card.child("held_banner").child("hb_row_0").child("app") }, draw_dash_test_root, on_dash_test_msg)
+    let after_app = s.session.moderation.list_held_messages()
+    assert after_app.len() == 1u64 && after_app[0].message_id == "am-11"
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dash_test_root)
+    w.input_with(mut s, .Activate { id: feed_card.child("held_banner").child("hb_row_0").child("den") }, draw_dash_test_root, on_dash_test_msg)
+    assert s.session.moderation.list_held_messages().len() == 0u64
+
+    // STT-only feed renders empty state cleanly
+    s.feed = [
+        FeedEntry { id: "stt-only", time_str: "12:00:04", platform: "stt", user: "Streamer", text: "Just mic", kind: "stt", status: "STT" }
+    ]
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dash_test_root)
+    assert filter_dashboard_feed(s.feed.view_of(), 150u64).len() == 0u64
+    w.close()
 }
