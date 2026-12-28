@@ -156,6 +156,7 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
         let bits_str = tags.lookup("bits") ?? ""
         let bits_val = std.num.parse_i64(bits_str) ?? 0
         let kind: tc_chat.EventKind = if (bits_val > 0) { .Cheer } else { .Message }
+        let ucol = tags.lookup("color") ?? ""
         return .Some(tc_chat.Event {
             id: id
             platform: "twitch"
@@ -168,6 +169,7 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
             emote_spans: emote_spans
             amount: bits_val.to_f64()
             currency: if (bits_val > 0) { "bits" } else { "" }
+            user_color: ucol
         })
     }
     let cmd_un: Option<u64> = try { .Some(rest.find("USERNOTICE ")?) } catch { NotFound { .. } => .None }
@@ -200,6 +202,7 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
         let recipient = tags.lookup("msg-param-recipient-display-name") ?? ""
         let txt = if (!user_msg.trim().is_empty()) { user_msg.trim() } else { cleaned_sys }
         let emote_spans = parse_twitch_irc_emotes(tags.lookup("emotes") ?? "", txt)
+        let ucol = tags.lookup("color") ?? ""
         return .Some(tc_chat.Event {
             id: id
             platform: "twitch"
@@ -213,7 +216,52 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
             months: months
             count: count
             recipient: recipient
+            user_color: ucol
         })
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum TwitchModNotice {
+    DeleteMsg { msg_id: str }
+    BanOrTimeout { user_id: str, user_name: str }
+    ClearChat
+}
+
+pub fn parse_twitch_irc_moderation(line: str) -> Option<TwitchModNotice> {
+    let rest = line.trim()
+    let tags: Map<str, str> = Map.new()
+    if (rest.starts_with("@")) {
+        let sp = rest.find(" ") catch { NotFound { .. } => return .None }
+        let raw_tags = rest[1..sp].clone()
+        for kv in raw_tags.split(";") {
+            let eq_opt: Option<u64> = try { .Some(kv.find("=")?) } catch { NotFound { .. } => .None }
+            if (eq_opt is .Some(eq_idx)) {
+                tags.insert(kv[0..eq_idx].clone(), kv[eq_idx + 1..kv.len()].clone())
+            }
+        }
+        rest = rest[sp + 1..rest.len()].trim()
+    }
+    if (rest.starts_with(":")) {
+        let sp = rest.find(" ") catch { NotFound { .. } => return .None }
+        rest = rest[sp + 1..rest.len()].trim()
+    }
+    if (rest.starts_with("CLEARMSG ")) {
+        let mid = tags.lookup("target-msg-id") ?? ""
+        if (!mid.is_empty()) {
+            return .Some(.DeleteMsg { msg_id: mid })
+        }
+        return .None
+    }
+    if (rest.starts_with("CLEARCHAT ")) {
+        let tuid = tags.lookup("target-user-id") ?? ""
+        let sep_opt: Option<u64> = try { .Some(rest.find(" :")?) } catch { NotFound { .. } => .None }
+        let tname = if (sep_opt is .Some(si)) { rest[(si + 2u64)..rest.len()].trim() } else { "" }
+        if (!tuid.is_empty() || !tname.is_empty()) {
+            return .Some(.BanOrTimeout { user_id: tuid, user_name: tname })
+        }
+        return .Some(.ClearChat)
     }
     .None
 }

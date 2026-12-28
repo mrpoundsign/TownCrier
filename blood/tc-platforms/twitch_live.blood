@@ -119,6 +119,24 @@ fn run_twitch_session_once(
                     } else if (line.contains(" ROOMSTATE #${ch}")) {
                         on_status(true, "Room active (#${ch})")
                     }
+                    if (parse_twitch_irc_moderation(line) is .Some(mod_n)) {
+                        match (mod_n) {
+                            .DeleteMsg { msg_id } => on_event(tc_chat.Event {
+                                id: msg_id, platform: "twitch", kind: .Message
+                                reward_title: "delete_message", moderated: true
+                            })
+                            .BanOrTimeout { user_id, user_name } => on_event(tc_chat.Event {
+                                id: "mod-ban-${user_id}", platform: "twitch", kind: .Message
+                                user_id: user_id, user_name: user_name
+                                reward_title: "ban_user", moderated: true
+                            })
+                            .ClearChat => on_event(tc_chat.Event {
+                                id: "mod-clear", platform: "twitch", kind: .Message
+                                reward_title: "clear_chat", moderated: true
+                            })
+                        }
+                        continue
+                    }
                     if (parse_twitch_irc_line(line) is .Some(chat_ev)) {
                         on_event(chat_ev)
                     }

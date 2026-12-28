@@ -943,6 +943,15 @@ pub fn avatar<Msg>(mut v: ui.View<Msg>, key: str, name: str, size_pt: f32, bg: u
     }
 }
 
+/// Renders a GPU-uploaded circular avatar image when available, falling back to UTF-8 safe initials.
+pub fn avatar_or_image<Msg>(mut v: ui.View<Msg>, key: str, name: str, size_pt: f32, bg: ui.Color, img_id: ui.ImageId) {
+    if (!img_id.is_none()) {
+        v.image(key, ui.Size { w: size_pt, h: size_pt }, img_id)
+    } else {
+        avatar(mut v, key, name, size_pt, bg)
+    }
+}
+
 /// Full-window Obsidian Slate modal dialog with translucent scrim & crisp header close button.
 pub fn modal<Msg: std.Clone>(
     mut v: ui.View<Msg>,

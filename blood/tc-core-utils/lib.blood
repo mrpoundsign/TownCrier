@@ -280,11 +280,33 @@ pub fn validate_outbound_url(url: str, allow_private: bool) -> str fails { Netgu
         fail .InvalidUrl
     }
     if (!allow_private) {
-        if (host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host == "metadata.google.internal") {
+        if (host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+            || host == "metadata.google.internal") {
             fail .BlockedHost
         }
-        if (host == "::1" || host == "::" || host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe80:")) {
+        if (host == "::1"
+            || host == "::"
+            || host.starts_with("fc")
+            || host.starts_with("fd")
+            || host.starts_with("fe80:")
+            || host.starts_with("fe8")
+            || host.starts_with("fe9")
+            || host.starts_with("fea")
+            || host.starts_with("feb")) {
             fail .PrivateAddress
+        }
+        if (host.starts_with("::ffff:")) {
+            let mapped = host[7..host.len()].clone()
+            if (parse_ipv4(mapped) is .Some((a, b, c, d))) {
+                if (is_blocked_ipv4(a, b, c, d)) {
+                    fail .PrivateAddress
+                }
+            } else {
+                fail .PrivateAddress
+            }
         }
         if (parse_ipv4(host) is .Some((a, b, c, d))) {
             if (is_blocked_ipv4(a, b, c, d)) {
@@ -293,6 +315,15 @@ pub fn validate_outbound_url(url: str, allow_private: bool) -> str fails { Netgu
         }
     }
     host
+}
+
+pub fn is_safe_public_http_url(raw_url: str) -> bool {
+    try {
+        let _ = validate_outbound_url(raw_url, false)?
+        true
+    } catch {
+        _ => false
+    }
 }
 
 // =========================================================================
@@ -385,8 +416,13 @@ test "netguard blocks ssrf targets and allows public https" {
         "http://localhost/admin"
         "http://169.254.169.254/latest/meta-data/"
         "http://10.0.0.5/internal"
+        "http://100.64.0.1/cgnat"
+        "http://0.0.0.0/"
         "http://192.168.1.1/"
         "http://[::1]:8080/"
+        "http://[::ffff:127.0.0.1]/"
+        "https://service.corp.internal/avatar.png"
+        "https://metadata.google.internal/"
         "file:///etc/passwd"
     ]
     for u in blocked {
@@ -400,7 +436,9 @@ test "netguard blocks ssrf targets and allows public https" {
             _ => ?
         }
         assert !ok
+        assert !is_safe_public_http_url(u)
     }
+    assert is_safe_public_http_url("https://static-cdn.jtvnw.net/jtv_user_pictures/demo-profile_image-300x300.png")
     assert validate_outbound_url("http://127.0.0.1:18080/test", true)? == "127.0.0.1"
 }
 

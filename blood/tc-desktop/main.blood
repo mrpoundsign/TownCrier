@@ -106,7 +106,7 @@ pub fn on_desktop(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<
 fn sync_server_state(
     shared: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
     s: DesktopState,
-) {
+) needs { std.sys.Random } {
     let mode_str = match (s.tts_mode) {
         .AlwaysOn => "always_on"
         .AutoIdle => "auto_idle"
@@ -153,6 +153,10 @@ fn sync_server_state(
             || st.live_log_presets != s.live_log_presets
             || st.control_api_enabled != s.control_api_enabled
             || st.overlay_token != s.overlay_token
+        let tok_rotated = st.overlay_token != s.overlay_token || st.api_token != s.api_bearer_token
+        if (tok_rotated) {
+            tc_ws.rotate_auth_epoch(mut st, tc_ws.generate_overlay_cookie_key())
+        }
         st.api.tts_enabled = s.tts_mode != .AlwaysOff
         st.api.output_mode = mode_str
         st.api.paused = s.session.queue.paused
@@ -1285,11 +1289,16 @@ pub fn main() -> u8 {
 
         let server_state = std.sync.Shared.new_mutex(tc_ws.LiveServerState {
             overlay_token: s.overlay_token.clone()
+            cookie_key: tc_ws.generate_overlay_cookie_key()
             overlay_chat_x: s.overlay_chat_x
             overlay_chat_y: s.overlay_chat_y
             overlay_chat_w: s.overlay_chat_w
         })
         sync_server_state(server_state, s)
+        let avatar_store = std.sync.Shared.new_mutex(tc_ws.AvatarStore.new("${data_base_dir()}/com.github.mrpoundsign.towncrier/cache/avatars"))
+        let twitch_token_shared = std.sync.Shared.new_mutex(if (s.platforms.len() > 0) { s.platforms[0].oauth_token.clone() } else { "" })
+        let avatar_cmd_ch = std.sync.Channel.new<AvatarWorkerCmd>(128)
+        let avatar_cmd_tx = avatar_cmd_ch.sink()
         let remote_url_shared = std.sync.Shared.new_mutex(s.remote_url.clone())
         let remote_bearer_shared = std.sync.Shared.new_mutex(s.remote_bearer.clone())
         let spoken_langs_shared = std.sync.Shared.new_mutex(s.stt_spoken_langs.clone())
@@ -1415,11 +1424,21 @@ pub fn main() -> u8 {
                 std.sync.Shared.release_mutex(move t_rurl)
                 std.sync.Shared.release_mutex(move t_rbr)
             }
+            let avatar_task = fork {
+                let av_s = avatar_store.share()
+                let av_ev = std.sync.Sink.share(ev_tx)
+                let tw_s = twitch_token_shared.share()
+                run_avatar_worker(avatar_cmd_ch, av_s, av_ev, tw_s, stop_flag)
+                std.sync.Shared.release_mutex(move tw_s)
+                std.sync.Sink.release(move av_ev)
+                std.sync.Shared.release_mutex(move av_s)
+            }
             let srv_cfg_shared = std.sync.Shared.new_mutex((s.server_bind_host.clone(), s.server_port))
             let srv_stop_cur = std.sync.Atomic.new(false)
             let srv_restart_flag = std.sync.Atomic.new(false)
             let http_task = fork {
                 let h_srv = server_state.share()
+                let h_av = avatar_store.share()
                 let h_ev = std.sync.Sink.share(ev_tx)
                 let h_cmd = std.sync.Sink.share(srv_cmd_tx)
                 let h_cfg = srv_cfg_shared.share()
@@ -1427,7 +1446,7 @@ pub fn main() -> u8 {
                     srv_stop_cur.store(false, .Release)
                     srv_restart_flag.store(false, .Release)
                     let (bh, bp) = std.sync.Shared.with_mutex(h_cfg) { mut c => (c.0.clone(), c.1) }
-                    tc_ws.run_control_server_bound(bh, bp, h_srv, h_cmd, srv_stop_cur) { ok, port, url =>
+                    tc_ws.run_control_server_bound_with_avatars(bh, bp, h_srv, h_av, h_cmd, srv_stop_cur) { ok, port, url =>
                         let _ = h_ev.try_send(.ServerStatus { ok: ok, port: port, url: url.clone() })
                     }
                     if (!srv_restart_flag.load(.Acquire)) {
@@ -1436,6 +1455,7 @@ pub fn main() -> u8 {
                     }
                 }
                 std.sync.Shared.release_mutex(move h_cfg)
+                std.sync.Shared.release_mutex(move h_av)
                 std.sync.Shared.release_mutex(move h_srv)
                 std.sync.Sink.release(move h_ev)
                 std.sync.Sink.release(move h_cmd)
@@ -1579,7 +1599,41 @@ pub fn main() -> u8 {
                 move cmds
             }
 
-            ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw_desktop) { mut state, move msg, move cmds =>
+            let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+            let host_evs: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+            let outline_text = ui.OutlineText {}
+            let loop_alive = true
+            while (loop_alive && sh.is_open()) {
+                if (s.pending_avatar_clear) {
+                    s.avatar_textures.for_each { _k, id =>
+                        ui.Window.release_image(mut sh, id)
+                    }
+                    s.avatar_textures.clear()
+                    s.pending_avatar_clear = false
+                    scene.invalidate()
+                }
+                if (s.pending_avatar_uploads.len() > 0u64) {
+                    let uploads = std.mem.take(mut s.pending_avatar_uploads)
+                    let sz = tc_ws.AVATAR_UI_SIZE.to_u64()
+                    for pair in uploads {
+                        let ak = pair.0.clone()
+                        let rgba48 = pair.1
+                        let next_id = match (s.avatar_textures.lookup(ak)) {
+                            .Some(prev_id) => ui.Window.replace_image(mut sh, prev_id, rgba48.view_of(), sz, sz)
+                            .None => ui.Window.upload_image(mut sh, rgba48.view_of(), sz, sz)
+                        }
+                        s.avatar_textures.insert(ak, next_id)
+                    }
+                    scene.invalidate()
+                }
+                ui.engine.sync_field_clipboard_out(mut scene, sh.host_handle())
+                let fk = scene.step_host_with(s, mut sh, draw_desktop)
+                let active = scene.wants_frame()
+                if (!(fk is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || active) {
+                    let _ = sh.present(mut scene, fk, active)
+                }
+                let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut host_evs, 0u64, 32u64)
+                loop_alive = ui.Window.poll_inputs_with(mut sh, 16u64, mut ev_slice, mut scene, mut s, outline_text, draw_desktop) { mut state, move msg, move cmds =>
                 let was_tick = msg is .Tick
                 if (was_tick) {
                     state.now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
@@ -1617,6 +1671,7 @@ pub fn main() -> u8 {
                     }
                 }
                 let prev_panic = state.session.queue.panicked
+                let prev_tw_tok = if (state.platforms.len() > 0) { state.platforms[0].oauth_token.clone() } else { "" }
                 apply_msg(mut state, move msg, mut cmds)
 
                 let cur_panic = state.session.queue.panicked
@@ -1878,6 +1933,12 @@ pub fn main() -> u8 {
                             .OpenExternalUrl(url) => open_external_url(is_win, url)
                             .LaunchLiveLogPopout(pid) => launch_live_log_popout(is_win, pid)
                             .RefreshLanIps => apply_backend_event(mut state, .LanIpsLoaded(discover_lan_ipv4s(is_win)))
+                            .WarmAvatar { platform, channel, user, live_url } => {
+                                let _ = avatar_cmd_tx.try_send(.Warm { platform: platform.clone(), channel: channel.clone(), user: user.clone(), live_url: live_url.clone() })
+                            }
+                            .ClearAvatarCache => { let _ = avatar_cmd_tx.try_send(.Clear) }
+                            .PruneAvatarCache => { let _ = avatar_cmd_tx.try_send(.Prune) }
+                            .RefreshAvatarStats => { let _ = avatar_cmd_tx.try_send(.Stats) }
                             .RestartControlServer { bind_host, port } => {
                                 std.sync.Shared.with_mutex(srv_cfg_shared) { mut c => c = (bind_host.clone(), port) }
                                 srv_restart_flag.store(true, .Release)
@@ -1948,6 +2009,13 @@ pub fn main() -> u8 {
                                         .Err(err) => apply_backend_event(mut state, .AudioStatus { ok: false, detail: err.message })
                                     }
                                 }
+                                .AvatarReady { key, rgba48, .. } => {
+                                    state.pending_avatar_uploads.push((key, rgba48))
+                                }
+                                .AvatarTexturesClearAll => {
+                                    state.pending_avatar_uploads.clear()
+                                    state.pending_avatar_clear = true
+                                }
                                 other => {
                                     if (other is .SpeechFinished { .. }) {
                                         std.sync.Shared.with_mutex(server_state) { mut st =>
@@ -1987,6 +2055,11 @@ pub fn main() -> u8 {
                         _ => break
                     }
                 }
+                // Keep Twitch Helix token shared with avatar worker in sync.
+                let cur_tw_tok = if (state.platforms.len() > 0) { state.platforms[0].oauth_token.clone() } else { "" }
+                if (cur_tw_tok != prev_tw_tok) {
+                    std.sync.Shared.with_mutex(twitch_token_shared) { mut t => t = cur_tw_tok.clone() }
+                }
                 // Immediately flush audio if a voice trigger flipped panic active during ev_ch drain.
                 if (state.session.queue.panicked && !pre_ev_panic) {
                     panic_flag.store(true, .Release)
@@ -1996,6 +2069,7 @@ pub fn main() -> u8 {
                 if (!was_tick || had_cmds || got_inbound) { sync_server_state(server_state, state) }
                 if (was_tick) { cmds.after(std.time.millis(33), .Tick) }
                 move cmds
+            }
             }
 
             stop_flag.store(true, .Release)
@@ -2011,6 +2085,7 @@ pub fn main() -> u8 {
             let _ = cmd_tx.try_send(.Shutdown)
             let _ = db_tx.try_send(.Shutdown)
             let _ = bp_tx.try_send(.Shutdown)
+            let _ = avatar_cmd_tx.try_send(.Shutdown)
 
             let _ = std.tasks.Task.join_ok(move audio_task)
             let _ = std.tasks.Task.join_ok(move mic_task)
@@ -2018,6 +2093,7 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move db_task)
             let _ = std.tasks.Task.join_ok(move bp_task)
             let _ = std.tasks.Task.join_ok(move tts_task)
+            let _ = std.tasks.Task.join_ok(move avatar_task)
             let _ = std.tasks.Task.join_ok(move http_task)
             std.sync.Shared.release_mutex(move srv_cfg_shared)
             let _ = std.tasks.Task.join_ok(move tw_task)
@@ -2028,9 +2104,14 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move ob_task)
         }
 
+        s.avatar_textures.for_each { _k, id =>
+            ui.Window.release_image(mut sh, id)
+        }
+        s.avatar_textures.clear()
         std.sync.Sink.release(move cmd_tx)
         std.sync.Sink.release(move db_tx)
         std.sync.Sink.release(move bp_tx)
+        std.sync.Sink.release(move avatar_cmd_tx)
         std.sync.Sink.release(move job_tx)
         std.sync.Sink.release(move player_tx)
         std.sync.Sink.release(move rec_tx)
@@ -2049,6 +2130,7 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move cmd_ch)
         std.sync.Channel.release(move db_ch)
         std.sync.Channel.release(move bp_ch)
+        std.sync.Channel.release(move avatar_cmd_ch)
         std.sync.Channel.release(move job_ch)
         std.sync.Channel.close_drain(move player_ch) { move p => tc_audio.PulsePlayer.close(move p) }
         std.sync.Channel.close_drain(move rec_ch) { move opt => match (move opt) { .Some(r) => tc_audio.PulseRecorder.close(move r), .None => () } }
@@ -2065,6 +2147,8 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move tt_ctrl_ch)
         std.sync.Channel.release(move obs_ctrl_ch)
         std.sync.Shared.release_mutex(move server_state)
+        std.sync.Shared.release_mutex(move avatar_store)
+        std.sync.Shared.release_mutex(move twitch_token_shared)
         std.sync.Shared.release_mutex(move remote_url_shared)
         std.sync.Shared.release_mutex(move remote_bearer_shared)
         std.sync.Shared.release_mutex(move spoken_langs_shared)

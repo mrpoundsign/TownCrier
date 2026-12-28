@@ -77,7 +77,8 @@ pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     let vw = s.viewers[i]
                     v.grid("vr_${i}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, vw_cols) { mut v =>
                         v.row("vn_c", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.avatar(mut v, "av", vw.user, 28.0, tc_kit.platform_color(vw.platform))
+                            let av_id = s.avatar_textures.lookup(viewer_key(vw.platform, vw.user)) ?? ui.ImageId.none()
+                            tc_kit.avatar_or_image(mut v, "av", vw.user, 28.0, tc_kit.platform_color(vw.platform), av_id)
                             v.text("vn", if (vw.spoken_nickname.is_empty()) { vw.user } else { "${vw.user} (${vw.spoken_nickname})" }, body_st)
                             if (vw.muted) { tc_kit.badge(mut v, "mb", "MUTED", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true) }
                             if (vw.always_allow) { tc_kit.badge(mut v, "aa", "ALLOW", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true) }
@@ -179,9 +180,16 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         })
                         v.row("lm_${idx}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(rst)) { mut v =>
                             if (!grouped) {
+                                let av_id = s.avatar_textures.lookup(viewer_key(r.platform, r.user)) ?? ui.ImageId.none()
+                                tc_kit.avatar_or_image(mut v, "av", r.user, 20.0, tc_kit.platform_color(r.platform), av_id)
                                 v.text("tm", r.time_str, mono_st)
                                 tc_kit.badge(mut v, "pl", tc_kit.platform_label(r.platform), tc_kit.platform_color(r.platform), tc_kit.white(), .None, false)
                                 v.text("us", r.user, tc_kit.st_accent(mut v))
+                            }
+                            if (r.moderated || r.status == "Moderated") {
+                                tc_kit.badge(mut v, "modb", "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
+                            } else if (r.held_for_review || r.status == "Held") {
+                                tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
                             }
                             v.text("tx", r.text, body_st)
                         }
@@ -300,6 +308,13 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.text_input(mut v, "l_rst_p", "Restore DB path...", s.db_restore_path, .Fill) { move t => DesktopMsg.SetDbRestorePath(t) }
             tc_kit.btn(mut v, "l_rst", "Restore", .Secondary, .None, false, .RestoreEventsDb)
         }
+        v.row("lb_av", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            let mb_s = tc_ws.fmt_f64_1dp(s.avatar_cache_bytes.to_f64() / 1048576.0)
+            v.text("av_st", "Avatar Cache: ${s.avatar_cache_files} file(s) (${mb_s} MB)", muted_st)
+            v.space()
+            tc_kit.btn(mut v, "av_pr", "Prune Stale", .Secondary, .Some(.Refresh), false, .PruneAvatarCache)
+            tc_kit.btn(mut v, "av_cl", "Clear Avatar Cache", .Danger, .Some(.Trash), false, .ClearAvatarCache)
+        }
     }
 
     let log_cols: [ui.GridTrack; 6] = [
@@ -360,8 +375,14 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         }
                         tc_kit.link(mut v, "usr", r.user, .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
                         v.text("msg", r.text, body_st)
-                        v.row("st_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            v.text("st", r.status, muted_st)
+                        v.row("st_c", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            if (r.moderated || r.status == "Moderated") {
+                                tc_kit.badge(mut v, "modb", "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
+                            } else if (r.held_for_review || r.status == "Held") {
+                                tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
+                            } else {
+                                v.text("st", r.status, muted_st)
+                            }
                         }
                         v.row("rd_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
                             tc_kit.btn(mut v, "red", "Redact", .Ghost, .None, false, .RedactLogRow(orig_idx))

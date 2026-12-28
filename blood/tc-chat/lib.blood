@@ -75,6 +75,10 @@ pub struct Event {
     pub is_bot_signal: bool = false
     pub voice_override: str = ""
     pub pitch_override: f32 = 0.0
+    pub avatar_url: str = ""
+    pub user_color: str = ""
+    pub held_for_review: bool = false
+    pub moderated: bool = false
 }
 
 pub fn Event.is_paid_or_event(e: Event) -> bool {

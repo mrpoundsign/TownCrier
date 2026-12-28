@@ -130,6 +130,31 @@ fn extract_runs_text_and_emotes(cur: std.json.Cursor, key: str) -> (str, Vec<tc_
     (out.to_str() ?? "", spans)
 }
 
+/// Picks the largest-width thumbnail URL from a YouTube `field.thumbnails[]` array (falls back to last URL).
+pub fn pick_largest_yt_thumbnail(r: std.json.Cursor, field_name: str) -> str {
+    let thumbs_opt: Option<std.json.Cursor> = try {
+        .Some(r.field(field_name)?.field("thumbnails")?)
+    } catch { _ => .None }
+    let .Some(thumbs) = thumbs_opt else { return "" }
+    let best_url = ""
+    let best_w: u64 = 0u64
+    let last_url = ""
+    for i in 0..16u64 {
+        let item_opt: Option<std.json.Cursor> = try { .Some(thumbs.index(i)?) } catch { _ => .None }
+        let .Some(item) = item_opt else { break }
+        let u = try { item.field("url")?.as_str()? } catch { _ => "" }
+        if (u.is_empty()) { continue }
+        let full_u = if (u.starts_with("//")) { "https:${u}" } else { u }
+        let w = try { item.field("width")?.as_u64()? } catch { _ => 0u64 }
+        last_url = full_u.clone()
+        if (w > best_w) {
+            best_w = w
+            best_url = full_u
+        }
+    }
+    if (!best_url.is_empty()) { best_url } else { last_url }
+}
+
 // Parses YouTube InnerTube get_live_chat JSON -> (events, next_continuation).
 pub fn parse_youtube_chat_response(raw_json: [u8]) -> (Vec<tc_chat.Event>, str) {
     let events: Vec<tc_chat.Event> = []
@@ -166,33 +191,38 @@ pub fn parse_youtube_chat_response(raw_json: [u8]) -> (Vec<tc_chat.Event>, str) 
                 let paid_r: Option<std.json.Cursor> = try { .Some(item.field("liveChatPaidMessageRenderer")?) } catch { _ => .None }
                 let stick_r: Option<std.json.Cursor> = try { .Some(item.field("liveChatPaidStickerRenderer")?) } catch { _ => .None }
                 let mem_r: Option<std.json.Cursor> = try { .Some(item.field("liveChatMembershipItemRenderer")?) } catch { _ => .None }
+                let gift_r: Option<std.json.Cursor> = try { .Some(item.field("giftMessageViewModel")?) } catch { _ => .None }
                 if (txt_r is .Some(r)) {
                     let id = try { r.field("id")?.as_str()? } catch { _ => "" }
                     let author = try { r.field("authorName")?.field("simpleText")?.as_str()? } catch { _ => "yt_user" }
                     let uid = try { r.field("authorExternalChannelId")?.as_str()? } catch { _ => "" }
+                    let av = pick_largest_yt_thumbnail(r, "authorPhoto")
                     let (text, spans) = extract_runs_text_and_emotes(r, "message")
                     if (!text.is_empty()) {
                         events.push(tc_chat.Event {
                             id: id, platform: "youtube", kind: .Message
                             user_id: uid, user_name: author.clone(), display_name: author
-                            text: text, emote_spans: spans
+                            text: text, emote_spans: spans, avatar_url: av
                         })
                     }
                 } else if (paid_r is .Some(r)) {
                     let id = try { r.field("id")?.as_str()? } catch { _ => "" }
                     let author = try { r.field("authorName")?.field("simpleText")?.as_str()? } catch { _ => "yt_supporter" }
                     let uid = try { r.field("authorExternalChannelId")?.as_str()? } catch { _ => "" }
+                    let av = pick_largest_yt_thumbnail(r, "authorPhoto")
                     let amt_s = try { r.field("purchaseAmountText")?.field("simpleText")?.as_str()? } catch { _ => "" }
                     let (amt_val, amt_cur) = parse_youtube_purchase_amount(amt_s)
                     let (text, spans) = extract_runs_text_and_emotes(r, "message")
                     let ev = make_youtube_superchat(id, author, text, amt_val, amt_cur)
                     ev.user_id = uid
                     ev.emote_spans = spans
+                    ev.avatar_url = av
                     events.push(ev)
                 } else if (stick_r is .Some(r)) {
                     let id = try { r.field("id")?.as_str()? } catch { _ => "" }
                     let author = try { r.field("authorName")?.field("simpleText")?.as_str()? } catch { _ => "yt_supporter" }
                     let uid = try { r.field("authorExternalChannelId")?.as_str()? } catch { _ => "" }
+                    let av = pick_largest_yt_thumbnail(r, "authorPhoto")
                     let amt_s = try { r.field("purchaseAmountText")?.field("simpleText")?.as_str()? } catch { _ => "" }
                     let (amt_val, amt_cur) = parse_youtube_purchase_amount(amt_s)
                     let sticker_lbl = try { r.field("sticker")?.field("accessibility")?.field("accessibilityData")?.field("label")?.as_str()? } catch { _ => "Super Sticker" }
@@ -200,18 +230,28 @@ pub fn parse_youtube_chat_response(raw_json: [u8]) -> (Vec<tc_chat.Event>, str) 
                         id: id, platform: "youtube", kind: .SuperSticker
                         user_id: uid, user_name: author.clone(), display_name: author
                         text: sticker_lbl.clone(), item_name: sticker_lbl
-                        amount: amt_val, currency: amt_cur
+                        amount: amt_val, currency: amt_cur, avatar_url: av
                     })
                 } else if (mem_r is .Some(r)) {
                     let id = try { r.field("id")?.as_str()? } catch { _ => "" }
                     let author = try { r.field("authorName")?.field("simpleText")?.as_str()? } catch { _ => "yt_member" }
                     let uid = try { r.field("authorExternalChannelId")?.as_str()? } catch { _ => "" }
+                    let av = pick_largest_yt_thumbnail(r, "authorPhoto")
                     let (hdr_txt, _) = extract_runs_text_and_emotes(r, "headerPrimaryText")
                     let (sub_txt, _) = extract_runs_text_and_emotes(r, "headerSubtext")
                     let msg_txt = if (!hdr_txt.is_empty()) { hdr_txt } else if (!sub_txt.is_empty()) { sub_txt } else { "New channel member!" }
                     events.push(tc_chat.Event {
                         id: id, platform: "youtube", kind: .Sub
-                        user_id: uid, user_name: author.clone(), display_name: author, text: msg_txt
+                        user_id: uid, user_name: author.clone(), display_name: author, text: msg_txt, avatar_url: av
+                    })
+                } else if (gift_r is .Some(r)) {
+                    let author = try { r.field("authorName")?.field("content")?.as_str()? } catch { _ => "yt_gifter" }
+                    let av1 = pick_largest_yt_thumbnail(r, "authorPhoto")
+                    let av = if (!av1.is_empty()) { av1 } else { pick_largest_yt_thumbnail(r, "avatar") }
+                    let txt = try { r.field("text")?.field("content")?.as_str()? } catch { _ => "Sent a gift!" }
+                    events.push(tc_chat.Event {
+                        id: "ytg-${idx}", platform: "youtube", kind: .Gift
+                        user_name: author.clone(), display_name: author, text: txt, avatar_url: av
                     })
                 }
             }

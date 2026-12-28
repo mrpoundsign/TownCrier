@@ -199,7 +199,11 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         v.row("svc", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                             tc_kit.badge(mut v, "pl", tc_kit.platform_label(row.platform), tc_kit.platform_color(row.platform), tc_kit.white(), .None, false)
                         }
-                        v.row("usr_c", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.row("usr_c", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            if (s.overlay_chat_tts_style.show_user_avatars) {
+                                let av_id = s.avatar_textures.lookup(viewer_key(row.platform, row.user)) ?? ui.ImageId.none()
+                                tc_kit.avatar_or_image(mut v, "av", row.user, 20.0, tc_kit.platform_color(row.platform), av_id)
+                            }
                             tc_kit.link(mut v, "usr", row.user, .OpenModViewerModal { event_id: row.id.clone(), platform: row.platform.clone(), user: row.user.clone(), user_id: row.user_id.clone() })
                         }
                         v.row("msg_c", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>

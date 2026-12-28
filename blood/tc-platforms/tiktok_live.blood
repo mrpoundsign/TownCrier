@@ -17,6 +17,17 @@ pub struct TikTokParsedEvent {
     pub is_gift: bool = false
 }
 
+fn extract_tiktok_avatar_url(d: std.json.Cursor) -> str {
+    let u1 = try { d.field("profilePictureUrl")?.as_str()? } catch { _ => "" }
+    if (!u1.is_empty()) { return u1 }
+    let u2 = try { d.field("user")?.field("profilePicture")?.field("url")?.index(0)?.as_str()? } catch { _ => "" }
+    if (!u2.is_empty()) { return u2 }
+    let u3 = try { d.field("user")?.field("avatarThumb")?.field("urlList")?.index(0)?.as_str()? } catch { _ => "" }
+    if (!u3.is_empty()) { return u3 }
+    let u4 = try { d.field("userDetails")?.field("profilePictureUrls")?.index(0)?.as_str()? } catch { _ => "" }
+    u4
+}
+
 pub fn parse_tiktok_bridge_detailed(raw_json: str) -> Option<TikTokParsedEvent> {
     let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
     let ev_type = std.text.ascii_lower_str(try { cur.field("event")?.as_str()? } catch { _ => return .None })
@@ -28,12 +39,13 @@ pub fn parse_tiktok_bridge_detailed(raw_json: str) -> Option<TikTokParsedEvent> 
     let uid = try { d.field("uniqueId")?.as_str()? } catch { _ => user.clone() }
     let user_id = try { d.field("userId")?.as_str()? } catch { _ => uid.clone() }
     let id = try { d.field("msgId")?.as_str()? } catch { _ => "tt-${ev_type}" }
+    let av_url = extract_tiktok_avatar_url(d)
     if (ev_type == "chat" || ev_type == "comment") {
         let comment = try { d.field("comment")?.as_str()? } catch { _ => return .None }
         return .Some(TikTokParsedEvent {
             ev: tc_chat.Event {
                 id: id, platform: "tiktok", kind: .Message
-                user_id: user_id, user_name: uid, display_name: user, text: comment
+                user_id: user_id, user_name: uid, display_name: user, text: comment, avatar_url: av_url
             }
         })
     }
@@ -56,6 +68,7 @@ pub fn parse_tiktok_bridge_detailed(raw_json: str) -> Option<TikTokParsedEvent> 
                 text: "Sent ${cnt}x ${gname}!"
                 amount: (diamonds.to_i64() * cnt).to_f64()
                 currency: "diamonds"
+                avatar_url: av_url
             }
             gift_id: gid
             repeat_count: cnt
@@ -71,6 +84,7 @@ pub fn parse_tiktok_bridge_detailed(raw_json: str) -> Option<TikTokParsedEvent> 
                 user_id: user_id, user_name: uid, display_name: user
                 item_name: "like", count: likes
                 text: "sent ${likes} likes"
+                avatar_url: av_url
             }
         })
     }
@@ -78,7 +92,7 @@ pub fn parse_tiktok_bridge_detailed(raw_json: str) -> Option<TikTokParsedEvent> 
         return .Some(TikTokParsedEvent {
             ev: tc_chat.Event {
                 id: id, platform: "tiktok", kind: .Follow
-                user_id: user_id, user_name: uid, display_name: user, text: "followed the stream!"
+                user_id: user_id, user_name: uid, display_name: user, text: "followed the stream!", avatar_url: av_url
             }
         })
     }
@@ -86,7 +100,7 @@ pub fn parse_tiktok_bridge_detailed(raw_json: str) -> Option<TikTokParsedEvent> 
         return .Some(TikTokParsedEvent {
             ev: tc_chat.Event {
                 id: id, platform: "tiktok", kind: .Sub
-                user_id: user_id, user_name: uid, display_name: user, text: "subscribed on TikTok!"
+                user_id: user_id, user_name: uid, display_name: user, text: "subscribed on TikTok!", avatar_url: av_url
             }
         })
     }

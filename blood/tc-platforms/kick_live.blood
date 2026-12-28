@@ -73,6 +73,29 @@ pub fn resolve_kick_chatroom_id(api_base: str, slug: str) -> i64 needs { http.Cl
     if (id_opt is .Some(n)) { n.to_i64() } else { 0 }
 }
 
+pub fn resolve_kick_user_avatar(api_base: str, slug: str) -> str needs { http.Client, tc_tls.TlsSys } {
+    let url = "${api_base}/api/v2/channels/${slug}"
+    let raw_bytes: Vec<u8> = if (url.starts_with("https://")) {
+        match (tc_tls.https_request("GET", url, "", "", 8000)) {
+            .Ok(resp) => {
+                if (resp.status >= 200 && resp.status < 300) {
+                    std.bytes.of_str(resp.body)
+                } else { return "" }
+            }
+            .Err(_) => return ""
+        }
+    } else {
+        let resp = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return "" }
+        let ok = resp.filter_status_ok() catch { _ => return "" }
+        let b = ok.bytes()
+        let out: Vec<u8> = Vec.with_capacity(b.len())
+        for x in b { out.push(x) }
+        out
+    }
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    try { cur.field("user")?.field("profile_pic")?.as_str()? } catch { _ => "" }
+}
+
 pub fn parse_kick_pusher_frame(raw_json: str) -> Option<tc_chat.Event> {
     let outer = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
     let ev_name = try { outer.field("event")?.as_str()? } catch { _ => return .None }
@@ -86,8 +109,13 @@ pub fn parse_kick_pusher_frame(raw_json: str) -> Option<tc_chat.Event> {
             let n = inner.field("sender")?.field("id")?.as_u64()?
             "${n}"
         } catch { _ => "" }
+        let pic1 = try { inner.field("sender")?.field("profile_pic")?.as_str()? } catch { _ => "" }
+        let av = if (!pic1.is_empty()) { pic1 } else { try { inner.field("sender")?.field("identity")?.field("profile_pic")?.as_str()? } catch { _ => "" } }
+        let ucol = try { inner.field("sender")?.field("identity")?.field("color")?.as_str()? } catch { _ => "" }
         let ev = parse_kick_message(id, sender, content)
         ev.user_id = sender_id
+        ev.avatar_url = av
+        ev.user_color = ucol
         return .Some(ev)
     }
     if (ev_name.contains("SubscriptionEvent")) {

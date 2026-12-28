@@ -43,11 +43,32 @@ pub fn build_helix_ban_body(target_user_id: str, duration_sec: i64, reason: str)
     }
 }
 
-pub fn parse_helix_user_id(raw_json: str) -> Result<str, str> {
+pub fn parse_helix_user_profile(raw_json: str) -> Result<(str, str), str> {
     let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
-    let id = cur.field("data").index(0).field("id").as_str() catch { _ => return .Err("user not found") }
+    let u = cur.field("data").index(0) catch { _ => return .Err("user not found") }
+    let id = u.field("id").as_str() catch { _ => return .Err("user not found") }
     if (id.is_empty()) { return .Err("empty user id") }
+    let img = u.field("profile_image_url").as_str() catch { _ => "" }
+    .Ok((id, img))
+}
+
+pub fn parse_helix_user_id(raw_json: str) -> Result<str, str> {
+    let (id, _img) = parse_helix_user_profile(raw_json)?
     .Ok(id)
+}
+
+pub fn helix_resolve_user_profile(client_id: str, token: str, login: str) -> Result<(str, str), str> needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let clean = std.text.ascii_lower_str(login.trim())
+    if (clean.starts_with("#")) { clean = clean[1..clean.len()].trim() }
+    if (clean.starts_with("@")) { clean = clean[1..clean.len()].trim() }
+    let url = "${TWITCH_HELIX_BASE}/users?login=${clean}"
+    let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\n"
+    let resp = tc_tls.https_request("GET", url, hdrs, "", 8000)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("Helix users HTTP ${resp.status}")
+    }
+    parse_helix_user_profile(resp.body)
 }
 
 pub fn helix_resolve_user_id(client_id: str, token: str, login: str) -> Result<str, str> needs { tc_tls.TlsSys } {
@@ -114,4 +135,5 @@ test "twitch helix builders and user parser" {
     let bb = build_helix_ban_body("99", 0, "")
     assert bb == "{\"data\":{\"user_id\":\"99\"}}"
     assert parse_helix_user_id("{\"data\":[{\"id\":\"42\",\"login\":\"alice\"}]}") == .Ok("42")
+    assert parse_helix_user_profile("{\"data\":[{\"id\":\"42\",\"login\":\"alice\",\"profile_image_url\":\"https://static-cdn.jtvnw.net/a.png\"}]}") == .Ok(("42", "https://static-cdn.jtvnw.net/a.png"))
 }
