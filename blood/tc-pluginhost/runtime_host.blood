@@ -10,6 +10,9 @@ pub const MAX_TIMERS_PER_PLUGIN: u64 = 16
 pub const MIN_TIMER_INTERVAL_MS: u32 = 250
 pub const DEFAULT_WASM_MEMORY_MB: u32 = 32
 pub const MAX_WASM_MEMORY_MB: u32 = 256
+pub const MAX_EXPORT_BYTES: u64 = 16_777_216
+
+const HOST_GLOBAL_SETTINGS_KV_UUID: str = "__tc_host_global_settings__"
 
 pub fn clamp_wasm_memory_mb(req_mb: u32) -> u32 {
     if (req_mb <= DEFAULT_WASM_MEMORY_MB) {
@@ -262,6 +265,17 @@ pub struct PluginHostContext {
     pub overlay_theme: Map<str, str> = Map.new()
     pub allow_private_http: bool = false
     pub exports_base_dir: str = ""
+    pub events_db_path: str = ""
+    pub global_settings_dir: str = ""
+    pub chat_filter_ignored_prefixes: Vec<str> = []
+    pub chat_filter_bot_command_triggers: Vec<str> = []
+    pub chat_filter_custom_bots: Vec<str> = []
+    pub chat_filter_broadcaster_accounts: Vec<str> = []
+    pub chat_filter_viewer_nicknames: Map<str, str> = Map.new()
+    pub chat_filter_blocked_words: Vec<str> = []
+    pub chat_filter_ignored_bots: Vec<str> = []
+    pub chat_filter_skip_commands: bool = false
+    pub chat_filter_ignore_bots: bool = true
 }
 
 pub fn PluginHostContext.new() -> PluginHostContext {
@@ -330,6 +344,337 @@ pub fn PluginHostContext.save_global_settings(mut ctx: PluginHostContext, uuid: 
         }
     }
     ctx.settings.insert(uuid.clone(), persisted)
+}
+
+pub fn sanitize_export_segment(s: str, fallback: str) -> str {
+    let trimmed = s.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+        if (ok) { out.push_byte(b) } else { out.push_byte('_') }
+    }
+    let cleaned = out.to_str() ?? ""
+    if (cleaned.is_empty() || cleaned == "." || cleaned == "..") {
+        fallback.clone()
+    } else {
+        cleaned
+    }
+}
+
+fn validate_export_filename(raw: str) -> Result<str, tc_proto.APIError> {
+    for i in 0..raw.len() {
+        if (raw.byte(i) == 0u8) {
+            return .Err(tc_proto.APIError {
+                code: .InvalidArgument
+                message: "export filename contains invalid NUL byte"
+            })
+        }
+    }
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Ok("export.bin")
+    }
+    if (trimmed == "." || trimmed == ".." || trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\")) {
+        return .Err(tc_proto.APIError {
+            code: .InvalidArgument
+            message: "export filename must not contain path traversal or directory separators"
+        })
+    }
+    .Ok(sanitize_export_segment(trimmed, "export.bin"))
+}
+
+fn dedup_ci_push(mut dst: Vec<str>, mut seen: Set<str>, items: [str]) {
+    for raw in items {
+        let val = raw.trim()
+        if (val.is_empty()) { continue }
+        let low = std.text.ascii_lower_str(val)
+        if (!seen.contains(low)) {
+            let _ = seen.insert(low)
+            dst.push(val)
+        }
+    }
+}
+
+fn url_encode_query_part(s: str) -> str {
+    let tbl = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if (safe) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(tbl.byte(((b >> 4) & 0x0Fu8).to_u64()))
+            out.push_byte(tbl.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn resolve_event_local_avatar_url(platform: str, channel: str, username: str, live_url: str) -> str {
+    let plat = std.text.ascii_lower_str(platform.trim())
+    let user = username.trim()
+    while (user.starts_with("@")) { user = user[1..user.len()].trim() }
+    if (plat.is_empty() || user.is_empty()) {
+        return ""
+    }
+    let has_source = !live_url.trim().is_empty() || plat == "twitch" || plat == "kick"
+    if (!has_source) {
+        return ""
+    }
+    let ch = channel.trim()
+    if (ch.is_empty()) {
+        "/api/overlay/avatar?platform=${url_encode_query_part(plat)}&user=${url_encode_query_part(user)}&size=thumb"
+    } else {
+        "/api/overlay/avatar?platform=${url_encode_query_part(plat)}&user=${url_encode_query_part(user)}&channel=${url_encode_query_part(ch)}&size=thumb"
+    }
+}
+
+fn parse_bool_text(raw: str) -> Option<bool> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if (low == "true" || low == "1" || low == "t") { .Some(true) }
+    else if (low == "false" || low == "0" || low == "f") { .Some(false) }
+    else { .None }
+}
+
+fn cursor_to_setting_value(vcur: std.json.Cursor, ft: tc_proto.SettingFieldType) -> Option<tc_proto.SettingValue> {
+    let kind = vcur.kind() catch { _ => return .None }
+    match (kind) {
+        .Null => .None
+        .Bool => {
+            let b = vcur.as_bool() catch { _ => return .None }
+            .Some(tc_proto.SettingValue { kind: .BoolVal(b) })
+        }
+        .Number => {
+            let n = vcur.as_f64() catch { _ => return .None }
+            .Some(tc_proto.SettingValue { kind: .NumberVal(n) })
+        }
+        .Str => {
+            let s = vcur.as_str() catch { _ => return .None }
+            match (ft) {
+                .Info => .Some(tc_proto.SettingValue { kind: .InfoVal(tc_proto.InfoValue { text: s }) })
+                .Link => .Some(tc_proto.SettingValue { kind: .LinkVal(tc_proto.LinkValue { url: s }) })
+                .Button => .Some(tc_proto.SettingValue { kind: .ButtonVal(tc_proto.ButtonValue { label: s }) })
+                .Number => {
+                    let parsed: Option<f64> = try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+                    if (parsed is .Some(n)) {
+                        .Some(tc_proto.SettingValue { kind: .NumberVal(n) })
+                    } else {
+                        .Some(tc_proto.SettingValue { kind: .StringVal(s) })
+                    }
+                }
+                .Bool => {
+                    if (parse_bool_text(s) is .Some(b)) {
+                        .Some(tc_proto.SettingValue { kind: .BoolVal(b) })
+                    } else {
+                        .Some(tc_proto.SettingValue { kind: .StringVal(s) })
+                    }
+                }
+                _ => .Some(tc_proto.SettingValue { kind: .StringVal(s) })
+            }
+        }
+        .Object => {
+            match (ft) {
+                .Info => {
+                    let txt = vcur.str_or("text", "") catch { _ => "" }
+                    let cp = vcur.bool_or("copyable", false) catch { _ => false }
+                    .Some(tc_proto.SettingValue { kind: .InfoVal(tc_proto.InfoValue { text: txt, copyable: cp }) })
+                }
+                .Link => {
+                    let u = vcur.str_or("url", "") catch { _ => "" }
+                    let lbl = vcur.str_or("label", "") catch { _ => "" }
+                    .Some(tc_proto.SettingValue { kind: .LinkVal(tc_proto.LinkValue { url: u, label: lbl }) })
+                }
+                .Button => {
+                    let lbl = vcur.str_or("label", "") catch { _ => "" }
+                    let dis = vcur.bool_or("disabled", false) catch { _ => false }
+                    .Some(tc_proto.SettingValue { kind: .ButtonVal(tc_proto.ButtonValue { label: lbl, disabled: dis }) })
+                }
+                _ => {
+                    let has_text = (vcur.opt_field("text") catch { _ => .None }) is .Some(_)
+                    let has_copy = (vcur.opt_field("copyable") catch { _ => .None }) is .Some(_)
+                    let has_url = (vcur.opt_field("url") catch { _ => .None }) is .Some(_)
+                    let has_label = (vcur.opt_field("label") catch { _ => .None }) is .Some(_)
+                    let has_dis = (vcur.opt_field("disabled") catch { _ => .None }) is .Some(_)
+                    if (has_text && has_copy) {
+                        let txt = vcur.str_or("text", "") catch { _ => "" }
+                        let cp = vcur.bool_or("copyable", false) catch { _ => false }
+                        .Some(tc_proto.SettingValue { kind: .InfoVal(tc_proto.InfoValue { text: txt, copyable: cp }) })
+                    } else if (has_url && has_label) {
+                        let u = vcur.str_or("url", "") catch { _ => "" }
+                        let lbl = vcur.str_or("label", "") catch { _ => "" }
+                        .Some(tc_proto.SettingValue { kind: .LinkVal(tc_proto.LinkValue { url: u, label: lbl }) })
+                    } else if (has_label && has_dis) {
+                        let lbl = vcur.str_or("label", "") catch { _ => "" }
+                        let dis = vcur.bool_or("disabled", false) catch { _ => false }
+                        .Some(tc_proto.SettingValue { kind: .ButtonVal(tc_proto.ButtonValue { label: lbl, disabled: dis }) })
+                    } else {
+                        let raw_sl = vcur.raw() catch { _ => return .None }
+                        let raw_s = std.text.from_utf8_slice(raw_sl) catch { _ => "" }
+                        .Some(tc_proto.SettingValue { kind: .StringVal(raw_s) })
+                    }
+                }
+            }
+        }
+        .Array => {
+            let raw_sl = vcur.raw() catch { _ => return .None }
+            let raw_s = std.text.from_utf8_slice(raw_sl) catch { _ => "" }
+            .Some(tc_proto.SettingValue { kind: .StringVal(raw_s) })
+        }
+    }
+}
+
+/// Parses a JSON object string into a schema-typed `tc_proto.SettingsMap`
+/// (matching Go `mapToSettingsProto` in `internal/pluginhost/settings.go`).
+pub fn parse_values_json_to_settings_map(values_json: str, schema: [tc_proto.SettingField]) -> tc_proto.SettingsMap {
+    let out = tc_proto.SettingsMap {}
+    let trimmed = values_json.trim()
+    if (trimmed.is_empty()) { return out }
+    let types: Map<str, tc_proto.SettingFieldType> = Map.new()
+    for f in schema {
+        if (!f.key.is_empty()) {
+            types.insert(f.key.clone(), f.field_type)
+        }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let root_kind = cur.kind() catch { _ => return out }
+    if (root_kind != .Object) { return out }
+    loop {
+        let fld_opt = cur.next_field() catch { _ => return out }
+        let .Some(fld) = fld_opt else { break }
+        let key = fld.key_str() catch { _ => continue }
+        let ft = types.lookup(key) ?? .Unspecified
+        if (cursor_to_setting_value(fld.value, ft) is .Some(sv)) {
+            out.values.insert(key, sv)
+        }
+    }
+    out
+}
+
+/// Unpacks a serialized `PluginOverlayStyle` JSON object (`{"values":{...},"custom_css":"...","use_host_theme":bool}`)
+/// into `(SettingsMap, custom_css, use_host_theme)`. Falls back to treating a flat JSON object as `values`.
+pub fn parse_overlay_style_json(style_json: str, schema: [tc_proto.SettingField]) -> (tc_proto.SettingsMap, str, bool) {
+    let trimmed = style_json.trim()
+    if (trimmed.is_empty()) {
+        return (tc_proto.SettingsMap {}, "", false)
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let has_vals = (cur.opt_field("values") catch { _ => .None }) is .Some(_)
+    let has_css = (cur.opt_field("custom_css") catch { _ => .None }) is .Some(_)
+    let has_theme = (cur.opt_field("use_host_theme") catch { _ => .None }) is .Some(_)
+    if (has_vals || has_css || has_theme) {
+        let custom_css = cur.str_or("custom_css", "") catch { _ => "" }
+        let use_host_theme = cur.bool_or("use_host_theme", false) catch { _ => false }
+        let vals_json = match (cur.opt_field("values") catch { _ => .None }) {
+            .Some(vc) => {
+                let raw_sl = vc.raw() catch { _ => [] }
+                std.text.from_utf8_slice(raw_sl) catch { _ => "{}" }
+            }
+            .None => "{}"
+        }
+        return (parse_values_json_to_settings_map(vals_json, schema), custom_css, use_host_theme)
+    }
+    (parse_values_json_to_settings_map(trimmed, schema), "", false)
+}
+
+/// Encodes a `tc_proto.SettingsMap` as a JSON object suitable for disk or KV persistence.
+pub fn encode_settings_map_json(sm: tc_proto.SettingsMap) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let count: u64 = 0u64
+    for k in sm.values.keys_view() {
+        let .Some(sv) = sm.values.get_view(k) else { continue }
+        let val_json = match (sv.kind) {
+            .None => continue
+            .StringVal(s) => std.json.encode(s)
+            .NumberVal(n) => if (n != n) { "0" } else { std.json.encode(n) }
+            .BoolVal(b) => if (b) { "true" } else { "false" }
+            .InfoVal(iv) => "{\"text\":${std.json.encode(iv.text)},\"copyable\":${if (iv.copyable) { "true" } else { "false" }}}"
+            .LinkVal(lv) => "{\"url\":${std.json.encode(lv.url)},\"label\":${std.json.encode(lv.label)}}"
+            .ButtonVal(bv) => "{\"label\":${std.json.encode(bv.label)},\"disabled\":${if (bv.disabled) { "true" } else { "false" }}}"
+        }
+        if (count > 0u64) { out.push_byte(',') }
+        out.push_str(std.json.encode(k))
+        out.push_byte(':')
+        out.push_str(val_json)
+        count += 1u64
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+fn global_settings_file_path(dir: str, uuid: str) -> str {
+    std.path.join(dir.trim(), "${sanitize_export_segment(uuid, "plugin")}.json")
+}
+
+/// Hydrates in-memory plugin global settings from `<global_settings_dir>/<sanitized_plugin_id>.json`
+/// if not yet loaded in memory.
+pub fn PluginHostContext.hydrate_global_settings(
+    mut ctx: PluginHostContext,
+    uuid: str,
+    schema: [tc_proto.SettingField],
+) needs { std.sys.Fs } {
+    if (ctx.settings.contains(uuid)) { return }
+    let dir = ctx.global_settings_dir.trim()
+    if (dir.is_empty()) { return }
+    let fpath = global_settings_file_path(dir, uuid)
+    let exists = std.sys.Fs.exists(fpath) catch { _ => false }
+    if (!exists) { return }
+    let raw = std.sys.Fs.read_text(fpath) catch { _ => return }
+    let parsed = parse_values_json_to_settings_map(raw, schema)
+    ctx.settings.insert(uuid.clone(), parsed)
+}
+
+/// Atomically persists a plugin's non-secret global settings to `<global_settings_dir>/<sanitized_plugin_id>.json`
+/// when `ctx.global_settings_dir` is non-empty.
+pub fn PluginHostContext.persist_global_settings(
+    ctx: PluginHostContext,
+    uuid: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = ctx.global_settings_dir.trim()
+    if (dir.is_empty()) { return .Ok(()) }
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => return .Err("failed creating global settings dir: ${e}")
+    }
+    let sm = ctx.settings.lookup(uuid) ?? tc_proto.SettingsMap {}
+    let encoded = encode_settings_map_json(sm)
+    let fpath = global_settings_file_path(dir, uuid)
+    std.sys.Fs.write_atomic(fpath, std.bytes.of_str(encoded).view_of()) catch {
+        e => return .Err("failed writing global settings file: ${e}")
+    }
+    .Ok(())
+}
+
+fn hydrate_global_settings_from_kv(
+    mut ctx: PluginHostContext,
+    mut kv: PluginKvStore,
+    uuid: str,
+    schema: [tc_proto.SettingField],
+) needs { std.sys.Fs } {
+    if (ctx.settings.contains(uuid) || !ctx.global_settings_dir.trim().is_empty()) { return }
+    if (kv.get(HOST_GLOBAL_SETTINGS_KV_UUID, uuid) is .Ok(.Some(raw_bytes))) {
+        let raw = std.text.from_utf8(raw_bytes) catch { _ => return }
+        let parsed = parse_values_json_to_settings_map(raw, schema)
+        ctx.settings.insert(uuid.clone(), parsed)
+    }
+}
+
+fn persist_global_settings_to_kv(
+    ctx: PluginHostContext,
+    mut kv: PluginKvStore,
+    uuid: str,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    if (!ctx.global_settings_dir.trim().is_empty()) { return }
+    let sm = ctx.settings.lookup(uuid) ?? tc_proto.SettingsMap {}
+    let encoded = encode_settings_map_json(sm)
+    let _ = kv.set(HOST_GLOBAL_SETTINGS_KV_UUID, uuid, std.bytes.of_str(encoded).view_of(), now_ms)
 }
 
 pub fn PluginHostContext.set_timer(mut ctx: PluginHostContext, uuid: str, req: tc_proto.SetTimerRequest, now_ms: i64) -> Option<tc_proto.APIError> {
@@ -407,7 +752,7 @@ fn dispatch_common_host_call(
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
     http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
-) -> Option<tc_proto.HostCallResponse> {
+) -> Option<tc_proto.HostCallResponse> needs { std.sys.Fs } {
     let uuid = manifest.uuid.clone()
     let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
 
@@ -424,6 +769,7 @@ fn dispatch_common_host_call(
             .Some(tc_proto.HostCallResponse.ok_empty())
         }
         .GetGlobalSettings => {
+            ctx.hydrate_global_settings(uuid, manifest.global_settings_schema.view_of())
             let sm = ctx.get_global_settings(uuid, manifest.global_settings_schema.view_of())
             .Some(tc_proto.HostCallResponse {
                 ok: true
@@ -433,6 +779,9 @@ fn dispatch_common_host_call(
         .SaveGlobalSettings(sreq) => {
             let sm = if (sreq.settings is .Some(s)) { s } else { tc_proto.SettingsMap {} }
             ctx.save_global_settings(uuid, sm, manifest.global_settings_schema.view_of())
+            if (ctx.persist_global_settings(uuid) is .Err(e)) {
+                return .Some(tc_proto.HostCallResponse.err(.Internal, e))
+            }
             .Some(tc_proto.HostCallResponse.ok_empty())
         }
         .SetTimer(treq) => {
@@ -589,8 +938,209 @@ fn dispatch_common_host_call(
             ctx.ws_closes.push((uuid, ws.clone()))
             .Some(tc_proto.HostCallResponse.ok_empty())
         }
+        .QueryEventLogs(qreq) => {
+            if (!perms.read_events) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare read_events permission"))
+            }
+            let db_path = ctx.events_db_path.trim()
+            if (db_path.is_empty()) {
+                return .Some(tc_proto.HostCallResponse.err(.HostNotReady, "event log unavailable"))
+            }
+            let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+            if (!exists) {
+                return .Some(tc_proto.HostCallResponse {
+                    ok: true
+                    result: .QueryEventLogs(tc_proto.QueryEventLogsResponse {})
+                })
+            }
+            let db = tc_eventlog.open_database(db_path) catch {
+                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "failed opening event log: ${e}"))
+            }
+            defer { bsqlite.Database.close(move db) }
+
+            let eff_limit: u32 = if (qreq.limit == 0u32) {
+                1000u32
+            } else if (qreq.limit > 10000u32) {
+                10000u32
+            } else {
+                qreq.limit
+            }
+            let excluded_bots: Vec<str> = []
+            if (qreq.hide_bots) {
+                let seen_b: Set<str> = Set.new()
+                dedup_ci_push(mut excluded_bots, mut seen_b, ctx.chat_filter_custom_bots.view_of())
+                dedup_ci_push(mut excluded_bots, mut seen_b, ctx.chat_filter_ignored_bots.view_of())
+            }
+            let filter = tc_eventlog.QueryFilter {
+                session_id: qreq.session_id
+                from_ms: qreq.from_unix_ms
+                to_ms: qreq.to_unix_ms
+                platform: qreq.platform.trim()
+                channel: qreq.channel.trim()
+                event_type: qreq.kind_filter.trim()
+                user_query: qreq.user_query.trim()
+                search: qreq.text_query.trim()
+                hide_bots: qreq.hide_bots
+                excluded_users: excluded_bots
+                show_stt: qreq.show_stt
+                limit: eff_limit.to_i64()
+                offset: qreq.offset.to_i64()
+            }
+            let qres = tc_eventlog.query_events(mut db, filter) catch {
+                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "event log query failed: ${e}"))
+            }
+            let entries: Vec<tc_proto.EventLogEntry> = Vec.with_capacity(qres.entries.len())
+            for rec in qres.entries {
+                let live_url = rec.avatar_url.trim()
+                let local_url = resolve_event_local_avatar_url(rec.platform, rec.channel, rec.user_name, live_url)
+                entries.push(tc_proto.EventLogEntry {
+                    id: rec.id.clone()
+                    session_id: rec.session_id
+                    created_at_unix_ms: rec.created_at
+                    platform: rec.platform.clone()
+                    channel: rec.channel.clone()
+                    kind: rec.kind.clone()
+                    user_id: rec.user_id.clone()
+                    user_name: rec.user_name.clone()
+                    display_name: rec.display_name.clone()
+                    raw_text: rec.raw_text.clone()
+                    spoken_text: rec.spoken_text.clone()
+                    outcome: rec.outcome.clone()
+                    spoken: rec.spoken
+                    is_paid_or_event: rec.is_paid_event
+                    emote_spans: []
+                    avatar_url: local_url
+                    live_avatar_url: live_url
+                })
+            }
+            let next_off = qreq.offset + entries.len().to_u32()
+            let has_more = entries.len() > 0u64 && next_off.to_i64() < qres.total_count
+            .Some(tc_proto.HostCallResponse {
+                ok: true
+                result: .QueryEventLogs(tc_proto.QueryEventLogsResponse {
+                    entries: entries
+                    total_count: qres.total_count.to_i32()
+                    has_more: has_more
+                    next_offset: next_off
+                })
+            })
+        }
+        .ListSessions(lreq) => {
+            if (!perms.read_events) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare read_events permission"))
+            }
+            let db_path = ctx.events_db_path.trim()
+            if (db_path.is_empty()) {
+                return .Some(tc_proto.HostCallResponse.err(.HostNotReady, "event log unavailable"))
+            }
+            let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+            if (!exists) {
+                return .Some(tc_proto.HostCallResponse {
+                    ok: true
+                    result: .ListSessions(tc_proto.ListSessionsResponse {})
+                })
+            }
+            let db = tc_eventlog.open_database(db_path) catch {
+                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "failed opening event log: ${e}"))
+            }
+            defer { bsqlite.Database.close(move db) }
+
+            let eff_limit: i64 = if (lreq.limit == 0u32) {
+                50
+            } else if (lreq.limit > 500u32) {
+                500
+            } else {
+                lreq.limit.to_i64()
+            }
+            let rows = tc_eventlog.list_sessions_full(mut db, eff_limit) catch {
+                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "list sessions failed: ${e}"))
+            }
+            let sessions: Vec<tc_proto.StreamSessionInfo> = Vec.with_capacity(rows.len())
+            for r in rows {
+                let plats: Vec<str> = std.json.decode<Vec<str>>(r.platforms_json) catch { _ => [] }
+                let chans: Vec<str> = std.json.decode<Vec<str>>(r.channels_json) catch { _ => [] }
+                sessions.push(tc_proto.StreamSessionInfo {
+                    id: r.id
+                    started_at_unix_ms: r.started_at
+                    ended_at_unix_ms: r.ended_at
+                    platforms: plats
+                    channels: chans
+                })
+            }
+            .Some(tc_proto.HostCallResponse {
+                ok: true
+                result: .ListSessions(tc_proto.ListSessionsResponse { sessions: sessions })
+            })
+        }
+        .SaveExportFile(ereq) => {
+            if (!manifest_has_granted_capability(manifest, "exports.v1")) {
+                let ae = tc_proto.APIError {
+                    code: .PermissionDenied
+                    message: "plugin does not have exports.v1 capability granted"
+                    missing_capability: "exports.v1"
+                }
+                return .Some(tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message })
+            }
+            if (ereq.data.len() == 0u64 || ereq.data.len() > MAX_EXPORT_BYTES) {
+                return .Some(tc_proto.HostCallResponse.err(.InvalidArgument, "export file data must be 1 byte to 16 MiB"))
+            }
+            let safe_name = match (validate_export_filename(ereq.filename)) {
+                .Ok(n) => n
+                .Err(ae) => return .Some(tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message })
+            }
+            let base = ctx.exports_base_dir.trim()
+            if (base.is_empty()) {
+                return .Some(tc_proto.HostCallResponse.err(.HostNotReady, "plugin exports directory unavailable"))
+            }
+            let safe_uuid = sanitize_export_segment(uuid, "plugin")
+            let export_dir = std.path.join(base, safe_uuid)
+            std.sys.Fs.make_dir_all(export_dir) catch {
+                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "failed creating export directory: ${e}"))
+            }
+            let full_path = std.path.join(export_dir, safe_name)
+            std.sys.Fs.write_atomic(full_path, ereq.data.view_of()) catch {
+                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "failed writing export file: ${e}"))
+            }
+            .Some(tc_proto.HostCallResponse {
+                ok: true
+                result: .SaveExportFile(tc_proto.SaveExportFileResponse { saved_path: full_path })
+            })
+        }
+        .GetChatFilterConfig => {
+            if (!perms.read_events) {
+                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare read_events permission"))
+            }
+            let prefixes: Vec<str> = []
+            let seen_p: Set<str> = Set.new()
+            dedup_ci_push(mut prefixes, mut seen_p, ctx.chat_filter_ignored_prefixes.view_of())
+
+            let triggers: Vec<str> = []
+            let seen_t: Set<str> = Set.new()
+            dedup_ci_push(mut triggers, mut seen_t, ctx.chat_filter_bot_command_triggers.view_of())
+
+            let bots: Vec<str> = []
+            let seen_b: Set<str> = Set.new()
+            dedup_ci_push(mut bots, mut seen_b, ctx.chat_filter_custom_bots.view_of())
+            dedup_ci_push(mut bots, mut seen_b, ctx.chat_filter_ignored_bots.view_of())
+
+            let broadcasters: Vec<str> = []
+            let seen_br: Set<str> = Set.new()
+            dedup_ci_push(mut broadcasters, mut seen_br, ctx.chat_filter_broadcaster_accounts.view_of())
+
+            .Some(tc_proto.HostCallResponse {
+                ok: true
+                result: .ChatFilterConfig(tc_proto.GetChatFilterConfigResponse {
+                    ignored_prefixes: prefixes
+                    bot_command_triggers: triggers
+                    custom_bots: bots
+                    broadcaster_accounts: broadcasters
+                    viewer_nicknames: ctx.chat_filter_viewer_nicknames.clone()
+                })
+            })
+        }
         .GetOverlayTheme => {
             if (!manifest_has_granted_capability(manifest, "core.v1") &&
+                !manifest_has_granted_capability(manifest, "exports.v1") &&
                 !manifest_has_granted_capability(manifest, "overlay.theme.v1") &&
                 !manifest_has_granted_capability(manifest, "overlay.routes.v1") &&
                 !manifest_has_granted_capability(manifest, "overlay.widgets.v1") &&
@@ -627,7 +1177,7 @@ pub fn dispatch_host_call_v1(
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
     http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
-) -> tc_proto.HostCallResponse {
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
     if (dispatch_common_host_call(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec) is .Some(resp)) {
         return resp
     }
@@ -697,7 +1247,13 @@ pub fn dispatch_host_call_v1_with_kv(
     env: tc_proto.PluginEnvelope,
     http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
 ) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    if (env.body is .GetGlobalSettings) {
+        hydrate_global_settings_from_kv(mut ctx, mut kv, manifest.uuid, manifest.global_settings_schema.view_of())
+    }
     if (dispatch_common_host_call(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec) is .Some(resp)) {
+        if (resp.ok && env.body is .SaveGlobalSettings(_)) {
+            persist_global_settings_to_kv(ctx, mut kv, manifest.uuid, now_ms)
+        }
         return resp
     }
     let uuid = manifest.uuid.clone()
@@ -742,16 +1298,44 @@ pub struct WasmPluginSession {
     pub instance: tc_wasm.WasmInstance
 }
 
+fn close_kv_opt_host(move o: Option<PluginKvStore>) needs { std.sys.Fs } {
+    match (move o) {
+        .Some(kv) => PluginKvStore.close(move kv)
+        .None => ()
+    }
+}
+
+fn put_kv_opt_host(mut slot: Option<PluginKvStore>, move next: Option<PluginKvStore>) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut slot, move next)
+    close_kv_opt_host(move old)
+}
+
+fn resolve_widget_schema(manifest: tc_proto.Manifest, widget_id: str, explicit: [tc_proto.SettingField]) -> Vec<tc_proto.SettingField> {
+    if (explicit.len() > 0u64) {
+        let out: Vec<tc_proto.SettingField> = Vec.with_capacity(explicit.len())
+        for sf in explicit { out.push(sf.clone()) }
+        return out
+    }
+    for ow in manifest.overlay_widgets {
+        if (ow.id == widget_id) {
+            return ow.style_schema.clone()
+        }
+    }
+    []
+}
+
 /// Full TownCrier WASM plugin bootstrap matching internal/pluginhost/wasm_provider.go:
 /// loads with 32 MiB initial cap -> verifies tc_abi_version -> dispatches GetManifest ->
 /// validates version, min_towncrier_version, capabilities, manifest -> re-instantiates if
-/// `max_memory_mb > 32` -> dispatches InitRequest with resolved granted_capabilities!
-pub fn WasmPluginSession.start_v1(
+/// `max_memory_mb > 32` -> hydrates persisted global settings -> dispatches InitRequest
+/// with live SQLite KV (when provided), eventlog, filter config, and resolved granted_capabilities!
+pub fn WasmPluginSession.start_v1_with_kv(
     wasm_bytes: [u8],
     host_app_version: str,
     mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
-) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys } {
+) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
     let inst = match (tc_wasm.WasmInstance.load(wasm_bytes, DEFAULT_WASM_MEMORY_MB, 200_000_000u64)) {
         .Ok(i) => i
         .Err(e) => return .Err(tc_proto.APIError { code: .Internal, message: "load wasm failed: ${e}" })
@@ -821,6 +1405,15 @@ pub fn WasmPluginSession.start_v1(
 
     let sess = WasmPluginSession { plugin_id: manifest.uuid.clone(), instance: active_inst }
     let granted = resolve_granted_capabilities(manifest.required_capabilities.view_of(), manifest.optional_capabilities.view_of())
+    ctx.hydrate_global_settings(manifest.uuid, manifest.global_settings_schema.view_of())
+    let cur_kv_hyd = std.mem.replace(mut kv_opt, .None)
+    match (move cur_kv_hyd) {
+        .Some(kv) => {
+            hydrate_global_settings_from_kv(mut ctx, mut kv, manifest.uuid, manifest.global_settings_schema.view_of())
+            put_kv_opt_host(mut kv_opt, .Some(move kv))
+        }
+        .None => ()
+    }
     let init_settings = ctx.get_global_settings(manifest.uuid, manifest.global_settings_schema.view_of())
     let init_env = tc_proto.HostEnvelope {
         request_id: 2u64
@@ -832,9 +1425,7 @@ pub fn WasmPluginSession.start_v1(
             granted_capabilities: granted
         })
     }
-    match (sess.dispatch_v1(init_env, manifest.clone(), mut ctx, now_ms) { hreq =>
-        (tc_proto.HTTPResponse { status: 0, error: "HTTP disabled during Init", async_id: hreq.async_id.clone() }, .None)
-    }) {
+    match (sess.dispatch_v1_with_kv(init_env, manifest, mut ctx, mut kv_opt, now_ms)) {
         .Ok(penv) => {
             if (penv.body is .Ack(ack)) {
                 if (!ack.ok) {
@@ -852,6 +1443,18 @@ pub fn WasmPluginSession.start_v1(
     .Ok((sess, manifest))
 }
 
+pub fn WasmPluginSession.start_v1(
+    wasm_bytes: [u8],
+    host_app_version: str,
+    mut ctx: PluginHostContext,
+    now_ms: i64,
+) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    let no_kv: Option<PluginKvStore> = .None
+    let res = WasmPluginSession.start_v1_with_kv(wasm_bytes, host_app_version, mut ctx, mut no_kv, now_ms)
+    close_kv_opt_host(move no_kv)
+    res
+}
+
 pub fn WasmPluginSession.dispatch_v1(
     sess: WasmPluginSession,
     env: tc_proto.HostEnvelope,
@@ -859,7 +1462,7 @@ pub fn WasmPluginSession.dispatch_v1(
     mut ctx: PluginHostContext,
     now_ms: i64,
     http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
-) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys } {
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, std.sys.Fs } {
     let wire = tc_proto.HostEnvelope.encode(env)
     let raw_resp = sess.instance.dispatch(wire.view_of()) { hreq =>
         let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
@@ -904,6 +1507,125 @@ pub fn WasmPluginSession.dispatch_v1_live(
     .Ok(decoded)
 }
 
+pub fn WasmPluginSession.dispatch_v1_with_kv(
+    sess: WasmPluginSession,
+    env: tc_proto.HostEnvelope,
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
+    now_ms: i64,
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    let cur_kv = std.mem.replace(mut kv_opt, .None)
+    match (move cur_kv) {
+        .Some(kv) => {
+            let rr = sess.dispatch_v1_live(env, manifest, mut ctx, mut kv, now_ms)
+            put_kv_opt_host(mut kv_opt, .Some(move kv))
+            rr
+        }
+        .None => {
+            let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
+            let allow_priv = ctx.allow_private_http
+            sess.dispatch_v1(env, manifest, mut ctx, now_ms) { http_req =>
+                execute_plugin_https(http_req, perms.allowed_hosts.view_of(), true, allow_priv)
+            }
+        }
+    }
+}
+
+/// Dispatches an overlay widget config action (`OnConfigActionRequest`) over live v1 Protobuf + SQLite KV,
+/// mapping `values_json` into schema-typed `tc_proto.SettingsMap` matching Go `InvokeOverlayWidgetAction`.
+pub fn WasmPluginSession.dispatch_overlay_action_v1(
+    sess: WasmPluginSession,
+    widget_id: str,
+    action_key: str,
+    values_json: str,
+    schema: [tc_proto.SettingField],
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
+    now_ms: i64,
+) -> Result<str, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    let eff_schema = resolve_widget_schema(manifest, widget_id, schema)
+    let smap = parse_values_json_to_settings_map(values_json, eff_schema.view_of())
+    let env = tc_proto.HostEnvelope {
+        request_id: 20u64
+        body: .OnConfigAction(tc_proto.OnConfigActionRequest {
+            action_key: action_key.clone()
+            settings: .Some(smap)
+        })
+    }
+    let penv = sess.dispatch_v1_with_kv(env, manifest, mut ctx, mut kv_opt, now_ms)?
+    match (penv.body) {
+        .Ack(ack) => {
+            if (!ack.ok) {
+                if (ack.error is .Some(ae)) {
+                    if (!ae.message.trim().is_empty()) { return .Err(ae.message.clone()) }
+                }
+                return .Err("overlay widget action failed")
+            }
+            .Ok("ok")
+        }
+        _ => .Ok(penv.body.kind_name())
+    }
+}
+
+/// Dispatches an overlay widget style update (`OnOverlayStyleChangedRequest`) over live v1 Protobuf + SQLite KV,
+/// mapping `values_json` into schema-typed `tc_proto.SettingsMap` matching Go `NotifyOverlayStyleChanged`.
+pub fn WasmPluginSession.dispatch_overlay_style_v1(
+    sess: WasmPluginSession,
+    widget_id: str,
+    values_json: str,
+    custom_css: str,
+    use_host_theme: bool,
+    schema: [tc_proto.SettingField],
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
+    now_ms: i64,
+) -> Result<(), str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    let eff_schema = resolve_widget_schema(manifest, widget_id, schema)
+    let smap = parse_values_json_to_settings_map(values_json, eff_schema.view_of())
+    let env = tc_proto.HostEnvelope {
+        request_id: 21u64
+        body: .OnOverlayStyleChanged(tc_proto.OnOverlayStyleChangedRequest {
+            widget_id: widget_id.clone()
+            values: .Some(smap)
+            custom_css: custom_css.clone()
+            use_host_theme: use_host_theme
+        })
+    }
+    let penv = sess.dispatch_v1_with_kv(env, manifest, mut ctx, mut kv_opt, now_ms)?
+    if (penv.body is .Ack(ack)) {
+        if (!ack.ok) {
+            if (ack.error is .Some(ae)) {
+                if (!ae.message.trim().is_empty()) { return .Err(ae.message.clone()) }
+            }
+            return .Err("plugin rejected overlay style change")
+        }
+    }
+    .Ok(())
+}
+
+/// Typed GetOverlayAsset RPC helper with live SQLite KV support.
+pub fn WasmPluginSession.dispatch_get_overlay_asset_with_kv(
+    sess: WasmPluginSession,
+    asset_path: str,
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
+    now_ms: i64,
+) -> Result<tc_proto.GetOverlayAssetResponse, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    let env = tc_proto.HostEnvelope {
+        request_id: 10u64
+        body: .GetOverlayAsset(tc_proto.GetOverlayAssetRequest { path: asset_path.clone() })
+    }
+    let penv = sess.dispatch_v1_with_kv(env, manifest, mut ctx, mut kv_opt, now_ms)?
+    match (penv.body) {
+        .GetOverlayAssetResponse(r) => .Ok(r.clone())
+        _ => .Err("unexpected response to GetOverlayAsset: ${penv.body.kind_name()}")
+    }
+}
+
 /// Typed GetOverlayAsset RPC helper (for Wave 3 tc-ws overlay route serving).
 pub fn WasmPluginSession.dispatch_get_overlay_asset(
     sess: WasmPluginSession,
@@ -911,7 +1633,7 @@ pub fn WasmPluginSession.dispatch_get_overlay_asset(
     manifest: tc_proto.Manifest,
     mut ctx: PluginHostContext,
     now_ms: i64,
-) -> Result<tc_proto.GetOverlayAssetResponse, str> needs { tc_wasm.WasmSys } {
+) -> Result<tc_proto.GetOverlayAssetResponse, str> needs { tc_wasm.WasmSys, std.sys.Fs } {
     let env = tc_proto.HostEnvelope {
         request_id: 10u64
         body: .GetOverlayAsset(tc_proto.GetOverlayAssetRequest { path: asset_path.clone() })
@@ -925,12 +1647,27 @@ pub fn WasmPluginSession.dispatch_get_overlay_asset(
     }
 }
 
+pub fn WasmPluginSession.dispatch_shutdown_with_kv(
+    sess: WasmPluginSession,
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
+    now_ms: i64,
+) -> Result<tc_proto.AckResponse, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    let env = tc_proto.HostEnvelope { request_id: 99u64, body: .Shutdown }
+    let penv = sess.dispatch_v1_with_kv(env, manifest, mut ctx, mut kv_opt, now_ms)?
+    match (penv.body) {
+        .Ack(a) => .Ok(a.clone())
+        _ => .Ok(tc_proto.AckResponse { ok: true })
+    }
+}
+
 pub fn WasmPluginSession.dispatch_shutdown(
     sess: WasmPluginSession,
     manifest: tc_proto.Manifest,
     mut ctx: PluginHostContext,
     now_ms: i64,
-) -> Result<tc_proto.AckResponse, str> needs { tc_wasm.WasmSys } {
+) -> Result<tc_proto.AckResponse, str> needs { tc_wasm.WasmSys, std.sys.Fs } {
     let env = tc_proto.HostEnvelope { request_id: 99u64, body: .Shutdown }
     let penv = sess.dispatch_v1(env, manifest, mut ctx, now_ms) { hreq =>
         (tc_proto.HTTPResponse { status: 0, error: "closing", async_id: hreq.async_id.clone() }, .None)
@@ -1603,5 +2340,473 @@ test "WasmPluginSession end-to-end v1 lifecycle with tc_host_call Speak, SQLite 
         }
         assert sd.ok
         sess.close()
+    }
+}
+
+test "v1 host RPCs query_event_logs, list_sessions, get_chat_filter_config, get_overlay_theme" {
+    provide { std.sys.MemFs } {
+        let db_path = "/virtual/events.db"
+        let s1: i64 = 0
+        let s2: i64 = 0
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            tc_eventlog.init_schema(mut db)?
+            s1 = tc_eventlog.start_session(mut db, 1700000100000, "[\"twitch\"]")?
+            tc_eventlog.add_session_platform(mut db, s1, "youtube", "mrpoundsign")?
+            tc_eventlog.end_session(mut db, s1, 1700000200000)?
+            s2 = tc_eventlog.start_session(mut db, 1700000500000, "[\"kick\"]")?
+            tc_eventlog.add_session_platform(mut db, s2, "kick", "kicklive")?
+
+            tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
+                id: "ev-1", session_id: s1, created_at: 1700000101000, platform: "twitch", channel: "mrpoundsign"
+                kind: "message", is_paid_event: false, user_id: "u1", user_name: "alice", display_name: "Alice"
+                avatar_url: "https://cdn.example.com/alice.png"
+                raw_text: "hello word cloud", spoken_text: "hello word cloud", voice_id: "af_heart"
+                outcome: tc_eventlog.OUTCOME_SPOKEN, spoken: true
+            })?
+            tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
+                id: "ev-2", session_id: s1, created_at: 1700000102000, platform: "twitch", channel: "mrpoundsign"
+                kind: "message", is_paid_event: false, user_id: "u2", user_name: "nightbot", display_name: "Nightbot"
+                raw_text: "bot spam message", spoken_text: "", voice_id: ""
+                outcome: tc_eventlog.OUTCOME_DROPPED_BOT, spoken: false
+            })?
+            tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
+                id: "ev-3", session_id: s2, created_at: 1700000501000, platform: "kick", channel: "kicklive"
+                kind: "super_chat", is_paid_event: true, user_id: "u3", user_name: "bob", display_name: "Bob"
+                raw_text: "great stream!", spoken_text: "great stream!", voice_id: "bm_george"
+                outcome: tc_eventlog.OUTCOME_SPOKEN, spoken: true
+            })?
+        }
+
+        let ctx = PluginHostContext.new()
+        ctx.events_db_path = db_path
+        ctx.chat_filter_ignored_prefixes = ["!", "!tts", "!"]
+        ctx.chat_filter_bot_command_triggers = ["!so", "!lurk", "!SO"]
+        ctx.chat_filter_custom_bots = ["OctoBot"]
+        ctx.chat_filter_ignored_bots = ["octobot", "StreamElements"]
+        ctx.chat_filter_broadcaster_accounts = ["mrpoundsign"]
+        ctx.chat_filter_viewer_nicknames.insert("twitch:alice", "Ali")
+        ctx.overlay_theme.insert("--tc-bg", "#0F172A")
+        ctx.overlay_theme.insert("--tc-accent", "#38BDF8")
+
+        let no_perm_man = tc_proto.Manifest {
+            uuid: "com.test.noperm"
+            name: "NoPerm"
+            required_capabilities: []
+            permissions: .Some(tc_proto.Permissions { read_events: false })
+        }
+        // Permission denied for query_event_logs, list_sessions, get_chat_filter_config, get_overlay_theme
+        let q_deny = dispatch_host_call_v1(mut ctx, no_perm_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .QueryEventLogs(tc_proto.QueryEventLogsRequest {}) }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert !q_deny.ok && (q_deny.error is .Some(ae) && ae.code == .PermissionDenied)
+
+        let ls_deny = dispatch_host_call_v1(mut ctx, no_perm_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .ListSessions(tc_proto.ListSessionsRequest {}) }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert !ls_deny.ok && (ls_deny.error is .Some(ae) && ae.code == .PermissionDenied)
+
+        let cf_deny = dispatch_host_call_v1(mut ctx, no_perm_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .GetChatFilterConfig }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert !cf_deny.ok && (cf_deny.error is .Some(ae) && ae.code == .PermissionDenied)
+
+        let th_deny = dispatch_host_call_v1(mut ctx, no_perm_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .GetOverlayTheme }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert !th_deny.ok && (th_deny.error is .Some(ae) && ae.code == .PermissionDenied)
+
+        // Authorized reader plugin
+        let reader_man = tc_proto.Manifest {
+            uuid: "com.test.reader"
+            name: "Reader"
+            required_capabilities: ["exports.v1"]
+            permissions: .Some(tc_proto.Permissions { read_events: true })
+        }
+
+        // #38 query_event_logs with hide_bots + pagination + avatar URLs
+        let q_ok = dispatch_host_call_v1(mut ctx, reader_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope {
+                body: .QueryEventLogs(tc_proto.QueryEventLogsRequest { hide_bots: true, limit: 1u32, offset: 0u32 })
+            }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert q_ok.ok
+        if (q_ok.result is .QueryEventLogs(qr)) {
+            assert qr.total_count == 2
+            assert qr.entries.len() == 1u64
+            assert qr.entries[0].id == "ev-3"
+            assert qr.has_more && qr.next_offset == 1u32
+        } else { assert false }
+
+        let q_p2 = dispatch_host_call_v1(mut ctx, reader_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope {
+                body: .QueryEventLogs(tc_proto.QueryEventLogsRequest { session_id: s1, hide_bots: true })
+            }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert q_p2.ok
+        if (q_p2.result is .QueryEventLogs(qr)) {
+            assert qr.total_count == 1 && qr.entries.len() == 1u64
+            assert qr.entries[0].id == "ev-1"
+            assert qr.entries[0].raw_text == "hello word cloud"
+            assert qr.entries[0].live_avatar_url == "https://cdn.example.com/alice.png"
+            assert qr.entries[0].avatar_url.starts_with("/api/overlay/avatar?platform=twitch&user=alice")
+            assert !qr.has_more
+        } else { assert false }
+
+        // #39 list_sessions parses platforms_json & channels_json ordered newest-first
+        let ls_ok = dispatch_host_call_v1(mut ctx, reader_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .ListSessions(tc_proto.ListSessionsRequest { limit: 0u32 }) }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert ls_ok.ok
+        if (ls_ok.result is .ListSessions(lr)) {
+            assert lr.sessions.len() == 2u64
+            assert lr.sessions[0].id == s2
+            assert lr.sessions[0].platforms == ["kick"]
+            assert lr.sessions[0].channels == ["kicklive"]
+            assert lr.sessions[1].id == s1
+            assert lr.sessions[1].ended_at_unix_ms == 1700000200000
+            assert lr.sessions[1].platforms == ["twitch", "youtube"]
+            assert lr.sessions[1].channels == ["mrpoundsign"]
+        } else { assert false }
+
+        // #41 get_chat_filter_config returns deduplicated lists + merged custom_bots/ignored_bots + nicknames
+        let cf_ok = dispatch_host_call_v1(mut ctx, reader_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .GetChatFilterConfig }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert cf_ok.ok
+        if (cf_ok.result is .ChatFilterConfig(cfg)) {
+            assert cfg.ignored_prefixes == ["!", "!tts"]
+            assert cfg.bot_command_triggers == ["!so", "!lurk"]
+            assert cfg.custom_bots == ["OctoBot", "StreamElements"]
+            assert cfg.broadcaster_accounts == ["mrpoundsign"]
+            assert cfg.viewer_nicknames.lookup("twitch:alice") == .Some("Ali")
+        } else { assert false }
+
+        // #43 get_overlay_theme works with exports.v1 AND with overlay.theme.v1
+        let th_exp = dispatch_host_call_v1(mut ctx, reader_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .GetOverlayTheme }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert th_exp.ok
+        if (th_exp.result is .OverlayTheme(ot)) {
+            assert ot.css_vars.lookup("--tc-bg") == .Some("#0F172A")
+            assert ot.css_vars.lookup("--tc-accent") == .Some("#38BDF8")
+        } else { assert false }
+
+        let theme_only_man = tc_proto.Manifest {
+            uuid: "com.test.themeonly"
+            name: "ThemeOnly"
+            optional_capabilities: ["overlay.theme.v1"]
+        }
+        let th_opt = dispatch_host_call_v1(mut ctx, theme_only_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .GetOverlayTheme }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert th_opt.ok
+    }
+}
+
+test "v1 host RPC save_export_file enforces exports.v1, rejects path traversal and >16MiB, writes atomically" {
+    provide { std.sys.MemFs } {
+        let ctx = PluginHostContext.new()
+        ctx.exports_base_dir = "/virtual/exports"
+
+        let no_cap = tc_proto.Manifest {
+            uuid: "com.test.noexp"
+            name: "NoExp"
+            required_capabilities: ["core.v1"]
+        }
+        let deny = dispatch_host_call_v1(mut ctx, no_cap, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope {
+                body: .SaveExportFile(tc_proto.SaveExportFileRequest { filename: "cloud.svg", data: std.bytes.of_str("<svg/>") })
+            }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert !deny.ok
+        if (deny.error is .Some(ae)) {
+            assert ae.code == .PermissionDenied && ae.missing_capability == "exports.v1"
+        } else { assert false }
+
+        let exp_man = tc_proto.Manifest {
+            uuid: "com.test.wordcloud"
+            name: "WordCloud"
+            required_capabilities: ["core.v1", "exports.v1"]
+        }
+
+        // Path traversal & directory separator rejections
+        for bad_name in ["../evil.svg", "../../etc/passwd", "sub/cloud.svg", "sub\\cloud.svg", "..", "."] {
+            let rej = dispatch_host_call_v1(mut ctx, exp_man, .Wasm, 1000i64,
+                tc_proto.PluginEnvelope {
+                    body: .SaveExportFile(tc_proto.SaveExportFileRequest { filename: bad_name.clone(), data: std.bytes.of_str("<svg/>") })
+                }) { _ => (tc_proto.HTTPResponse {}, .None) }
+            assert !rej.ok && (rej.error is .Some(ae) && ae.code == .InvalidArgument)
+        }
+
+        // Empty payload rejected
+        let empty_r = dispatch_host_call_v1(mut ctx, exp_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope {
+                body: .SaveExportFile(tc_proto.SaveExportFileRequest { filename: "empty.svg", data: [] })
+            }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert !empty_r.ok && (empty_r.error is .Some(ae) && ae.code == .InvalidArgument)
+
+        // > 16 MiB payload rejected
+        let too_big: Vec<u8> = Vec.filled(MAX_EXPORT_BYTES + 1u64, 0x41u8)
+        let big_r = dispatch_host_call_v1(mut ctx, exp_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope {
+                body: .SaveExportFile(tc_proto.SaveExportFileRequest { filename: "huge.png", data: move too_big })
+            }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert !big_r.ok && (big_r.error is .Some(ae) && ae.code == .InvalidArgument)
+
+        // Valid write sanitizes spaces and writes atomically under <exports_base_dir>/<uuid>/
+        let ok_r = dispatch_host_call_v1(mut ctx, exp_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope {
+                body: .SaveExportFile(tc_proto.SaveExportFileRequest {
+                    filename: "my cloud.svg"
+                    data: std.bytes.of_str("<svg>hello</svg>")
+                })
+            }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert ok_r.ok
+        if (ok_r.result is .SaveExportFile(sr)) {
+            assert sr.saved_path == "/virtual/exports/com.test.wordcloud/my_cloud.svg"
+            let saved = std.sys.Fs.read_text(sr.saved_path)?
+            assert saved == "<svg>hello</svg>"
+        } else { assert false }
+    }
+}
+
+test "global settings disk persistence and restart hydration keep secrets out of plaintext JSON" {
+    provide { std.sys.MemFs } {
+        let schema: Vec<tc_proto.SettingField> = [
+            tc_proto.SettingField { key: "theme", field_type: .Text }
+            tc_proto.SettingField { key: "max_words", field_type: .Number }
+            tc_proto.SettingField { key: "enabled", field_type: .Bool }
+            tc_proto.SettingField { key: "api_key", field_type: .Password }
+        ]
+        let man = tc_proto.Manifest {
+            uuid: "com.test.persist"
+            name: "Persist"
+            global_settings_schema: schema
+        }
+
+        // First session: save settings to disk
+        let ctx1 = PluginHostContext.new()
+        ctx1.global_settings_dir = "/virtual/plugin_settings"
+        let sm = tc_proto.SettingsMap {}
+        sm.values.insert("theme", tc_proto.SettingValue { kind: .StringVal("neon") })
+        sm.values.insert("max_words", tc_proto.SettingValue { kind: .NumberVal(120.0) })
+        sm.values.insert("enabled", tc_proto.SettingValue { kind: .BoolVal(true) })
+        sm.values.insert("api_key", tc_proto.SettingValue { kind: .StringVal("top-secret") })
+        let sv = dispatch_host_call_v1(mut ctx1, man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .SaveGlobalSettings(tc_proto.SaveGlobalSettingsRequest { settings: .Some(sm) }) }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert sv.ok
+
+        // Verify disk JSON contains non-secret fields and NOT the password
+        let disk_raw = std.sys.Fs.read_text("/virtual/plugin_settings/com.test.persist.json")?
+        assert disk_raw.contains("neon") && disk_raw.contains("120") && !disk_raw.contains("top-secret")
+
+        // Second session (fresh PluginHostContext): GetGlobalSettings hydrates from disk
+        let ctx2 = PluginHostContext.new()
+        ctx2.global_settings_dir = "/virtual/plugin_settings"
+        let gs = dispatch_host_call_v1(mut ctx2, man, .Wasm, 2000i64,
+            tc_proto.PluginEnvelope { body: .GetGlobalSettings }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert gs.ok
+        if (gs.result is .GlobalSettings(g)) {
+            if (g.settings is .Some(m)) {
+                assert m.values.lookup("theme") == .Some(tc_proto.SettingValue { kind: .StringVal("neon") })
+                assert m.values.lookup("max_words") == .Some(tc_proto.SettingValue { kind: .NumberVal(120.0) })
+                assert m.values.lookup("enabled") == .Some(tc_proto.SettingValue { kind: .BoolVal(true) })
+                assert m.values.lookup("api_key") is .None
+            } else { assert false }
+        } else { assert false }
+    }
+}
+
+test "parse_values_json_to_settings_map and parse_overlay_style_json coerce schema types accurately" {
+    let schema: Vec<tc_proto.SettingField> = [
+        tc_proto.SettingField { key: "gravity", field_type: .Number }
+        tc_proto.SettingField { key: "show_labels", field_type: .Bool }
+        tc_proto.SettingField { key: "cup_style", field_type: .Select }
+        tc_proto.SettingField { key: "scale", field_type: .Number }
+        tc_proto.SettingField { key: "muted", field_type: .Bool }
+        tc_proto.SettingField { key: "hint", field_type: .Info }
+        tc_proto.SettingField { key: "docs", field_type: .Link }
+        tc_proto.SettingField { key: "drop_btn", field_type: .Button }
+    ]
+    let raw = "{\"gravity\":\"1.75\",\"show_labels\":\"true\",\"cup_style\":\"pint\",\"scale\":2,\"muted\":false,\"hint\":{\"text\":\"Drag\",\"copyable\":true},\"docs\":{\"url\":\"https://example.com\",\"label\":\"Docs\"},\"drop_btn\":{\"label\":\"Drop\",\"disabled\":true},\"skip_me\":null}"
+    let sm = parse_values_json_to_settings_map(raw, schema.view_of())
+    assert sm.values.lookup("gravity") == .Some(tc_proto.SettingValue { kind: .NumberVal(1.75) })
+    assert sm.values.lookup("show_labels") == .Some(tc_proto.SettingValue { kind: .BoolVal(true) })
+    assert sm.values.lookup("cup_style") == .Some(tc_proto.SettingValue { kind: .StringVal("pint") })
+    assert sm.values.lookup("scale") == .Some(tc_proto.SettingValue { kind: .NumberVal(2.0) })
+    assert sm.values.lookup("muted") == .Some(tc_proto.SettingValue { kind: .BoolVal(false) })
+    assert sm.values.lookup("hint") == .Some(tc_proto.SettingValue { kind: .InfoVal(tc_proto.InfoValue { text: "Drag", copyable: true }) })
+    assert sm.values.lookup("docs") == .Some(tc_proto.SettingValue { kind: .LinkVal(tc_proto.LinkValue { url: "https://example.com", label: "Docs" }) })
+    assert sm.values.lookup("drop_btn") == .Some(tc_proto.SettingValue { kind: .ButtonVal(tc_proto.ButtonValue { label: "Drop", disabled: true }) })
+    assert sm.values.lookup("skip_me") is .None
+
+    let wrapped = "{\"values\":{\"gravity\":\"0.5\",\"show_labels\":\"false\"},\"custom_css\":\".jar{opacity:0.9}\",\"use_host_theme\":true}"
+    let (wmap, css, use_theme) = parse_overlay_style_json(wrapped, schema.view_of())
+    assert wmap.values.lookup("gravity") == .Some(tc_proto.SettingValue { kind: .NumberVal(0.5) })
+    assert wmap.values.lookup("show_labels") == .Some(tc_proto.SettingValue { kind: .BoolVal(false) })
+    assert css == ".jar{opacity:0.9}"
+    assert use_theme
+}
+
+test "WasmPluginSession start_v1_with_kv uses SQLite KV during Init and supports dispatch_overlay_action_v1 and dispatch_overlay_style_v1" {
+    let man_env = tc_proto.PluginEnvelope {
+        request_id: 1u64
+        body: .Manifest(tc_proto.ManifestResponse {
+            manifest: .Some(tc_proto.Manifest {
+                uuid: "com.test.streamjar.kv"
+                name: "StreamJar KV"
+                version: "1.0.0"
+                api_version: .Some(tc_proto.ProtocolVersion { major: 1, minor: 7, patch: 0 })
+                required_capabilities: ["core.v1", "kv.v1", "overlay.widgets.v2"]
+                permissions: .Some(tc_proto.Permissions {
+                    kv_storage: true
+                    overlay_broadcast: true
+                })
+                overlay_widgets: [
+                    tc_proto.OverlayWidgetDef {
+                        id: "jar"
+                        name: "Stream Jar"
+                        entry_asset: "index.html"
+                        style_schema: [
+                            tc_proto.SettingField { key: "gravity", field_type: .Number }
+                            tc_proto.SettingField { key: "btn_drop", field_type: .Button }
+                        ]
+                    }
+                ]
+            })
+        })
+    }
+    let man_bytes = tc_proto.PluginEnvelope.encode(man_env)
+    let ack_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 2u64
+        body: .Ack(tc_proto.AckResponse { ok: true })
+    })
+    let init_kvset_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        body: .KvSet(tc_proto.KVSetRequest { key: "boot_state", value: std.bytes.of_str("initialized") })
+    })
+    let act_bcast_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        body: .OverlayBroadcast(tc_proto.OverlayBroadcastRequest { event_name: "drop", json_payload: "{\"amount\":100}" })
+    })
+    let style_bcast_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        body: .OverlayBroadcast(tc_proto.OverlayBroadcastRequest { event_name: "config", json_payload: "{\"gravity\":1.5}" })
+    })
+
+    // Build WASM module: step 0 = Manifest, step 1 = Init (calls KvSet!), step 2 = OnConfigAction (broadcasts drop), step 3 = OnOverlayStyleChanged (broadcasts config)
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    push_sec_rt(mut m, 1u8, [
+        6u8,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7E,
+        0x60, 0, 0,
+        0x60, 0, 1, 0x7E,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7F, 0,
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+    ])
+    push_sec_rt(mut m, 2u8, [
+        1u8,
+        9, 't', 'o', 'w', 'n', 'c', 'r', 'i', 'e', 'r',
+        12, 't', 'c', '_', 'h', 'o', 's', 't', '_', 'c', 'a', 'l', 'l',
+        0x00, 0x05,
+    ])
+    push_sec_rt(mut m, 3u8, [5u8, 1u8, 2u8, 3u8, 4u8, 0u8])
+    push_sec_rt(mut m, 5u8, [1u8, 0u8, 1u8])
+    push_sec_rt(mut m, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 0x00u8, 0x0Bu8])
+    push_sec_rt(mut m, 7u8, [
+        5u8,
+        11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 1,
+        14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 2,
+        8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 3,
+        7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 4,
+        11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 5,
+    ])
+    let code = std.bytes.Bytes.new()
+    code.push_byte(5u8)
+    code.push_bytes([2u8, 0u8, 0x0B])
+    code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B])
+    code.push_bytes([5u8, 0u8, 0x41, 0xC0, 0x00, 0x0B])
+    code.push_bytes([2u8, 0u8, 0x0B])
+    let f5 = std.bytes.Bytes.new()
+    f5.push_bytes([1u8, 1u8, 0x7Fu8])
+    f5.push_bytes([0x23u8, 0u8, 0x22u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 0u8])
+    // step 0 -> Manifest
+    f5.push_bytes([0x20u8, 2u8, 0x45u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f5, 1024u64, man_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 1 -> Init: KvSet("boot_state", "initialized"), return Ack
+    f5.push_bytes([0x20u8, 2u8, 0x41u8, 1u8, 0x46u8, 0x04u8, 0x40u8])
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 3072u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, init_kvset_bytes.len())
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 6144u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 1024u64)
+    f5.push_bytes([0x10u8, 0u8, 0x1Au8])
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 2 -> OnConfigAction: broadcast drop, return Ack
+    f5.push_bytes([0x20u8, 2u8, 0x41u8, 2u8, 0x46u8, 0x04u8, 0x40u8])
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 4096u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, act_bcast_bytes.len())
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 6144u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 1024u64)
+    f5.push_bytes([0x10u8, 0u8, 0x1Au8])
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 3 -> OnOverlayStyleChanged: broadcast config, return Ack
+    f5.push_bytes([0x20u8, 2u8, 0x41u8, 3u8, 0x46u8, 0x04u8, 0x40u8])
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 5120u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, style_bcast_bytes.len())
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 6144u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 1024u64)
+    f5.push_bytes([0x10u8, 0u8, 0x1Au8])
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // default -> Ack
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_byte(0x0Bu8)
+    let f5v = std.bytes.Bytes.into_vec(move f5)
+    push_uleb_rt(mut code, f5v.len()); code.push_bytes(f5v.view_of())
+    let codev = std.bytes.Bytes.into_vec(move code)
+    push_sec_rt(mut m, 10u8, codev.view_of())
+
+    let ds = std.bytes.Bytes.new()
+    ds.push_byte(5u8)
+    push_data_seg_rt(mut ds, 1024u64, man_bytes.view_of())
+    push_data_seg_rt(mut ds, 2048u64, ack_bytes.view_of())
+    push_data_seg_rt(mut ds, 3072u64, init_kvset_bytes.view_of())
+    push_data_seg_rt(mut ds, 4096u64, act_bcast_bytes.view_of())
+    push_data_seg_rt(mut ds, 5120u64, style_bcast_bytes.view_of())
+    let dsv = std.bytes.Bytes.into_vec(move ds)
+    push_sec_rt(mut m, 11u8, dsv.view_of())
+    let wasm_bytes = std.bytes.Bytes.into_vec(move m)
+
+    provide { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.MemFs } {
+        let kv_opt: Option<PluginKvStore> = .Some(PluginKvStore.open_memory()?)
+        let ctx = PluginHostContext.new()
+        let .Ok((sess, manifest)) = WasmPluginSession.start_v1_with_kv(wasm_bytes.view_of(), "0.7.0", mut ctx, mut kv_opt, 1000i64) else {
+            close_kv_opt_host(move kv_opt)
+            assert false
+            return
+        }
+
+        // Verify Init wrote directly into SQLite PluginKvStore (not throwaway kv_mem)!
+        let cur_kv = std.mem.replace(mut kv_opt, .None)
+        match (move cur_kv) {
+            .Some(kv) => {
+                assert kv.get("com.test.streamjar.kv", "boot_state") == .Ok(.Some(std.bytes.of_str("initialized")))
+                put_kv_opt_host(mut kv_opt, .Some(move kv))
+            }
+            .None => assert false
+        }
+
+        // Dispatch overlay action via v1-live helper
+        let act_res = sess.dispatch_overlay_action_v1(
+            "jar", "btn_drop", "{\"gravity\":\"1.5\"}", [], manifest, mut ctx, mut kv_opt, 1001i64,
+        )
+        assert act_res == .Ok("ok")
+        assert ctx.overlay_broadcasts.len() == 1u64
+        assert ctx.overlay_broadcasts[0].1 == "drop"
+
+        // Dispatch overlay style via v1-live helper
+        let sty_res = sess.dispatch_overlay_style_v1(
+            "jar", "{\"gravity\":\"1.5\"}", ".jar{}", true, [], manifest, mut ctx, mut kv_opt, 1002i64,
+        )
+        assert sty_res == .Ok(())
+        assert ctx.overlay_broadcasts.len() == 2u64
+        assert ctx.overlay_broadcasts[1].1 == "config"
+
+        let _ = sess.dispatch_shutdown_with_kv(manifest, mut ctx, mut kv_opt, 1003i64)
+        sess.close()
+        close_kv_opt_host(move kv_opt)
     }
 }

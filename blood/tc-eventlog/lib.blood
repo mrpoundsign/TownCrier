@@ -653,6 +653,45 @@ pub fn list_sessions(mut db: bsqlite.Database, limit: i64) -> Vec<(i64, i64, i64
     out
 }
 
+@derive(Eq, Show)
+pub struct FullStreamSessionRow {
+    pub id: i64 = 0
+    pub started_at: i64 = 0
+    pub ended_at: i64 = 0
+    pub platforms_json: str = "[]"
+    pub channels_json: str = "[]"
+}
+
+pub fn open_database(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    bsqlite.Database.open(path)?
+}
+
+pub fn list_sessions_full(mut db: bsqlite.Database, limit: i64) -> Vec<FullStreamSessionRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let eff_limit = if (limit <= 0) {
+        50
+    } else if (limit > 500) {
+        500
+    } else {
+        limit
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(eff_limit)]
+    let rs = db.query_params(
+        "SELECT id, started_at, ended_at, platforms_json, channels_json FROM stream_sessions ORDER BY started_at DESC, id DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<FullStreamSessionRow> = []
+    for i in 0..rs.len() {
+        out.push(FullStreamSessionRow {
+            id: cell_i64(rs.cell(i, 0))
+            started_at: cell_i64(rs.cell(i, 1))
+            ended_at: cell_i64(rs.cell(i, 2))
+            platforms_json: cell_str(rs.cell(i, 3))
+            channels_json: cell_str(rs.cell(i, 4))
+        })
+    }
+    out
+}
+
 pub fn cell_str(v: Option<view bsqlite.OwnedVal>) -> str {
     if (v is .Some(ov)) {
         if (ov.as_str() is .Some(s)) { return s.clone() }
@@ -835,5 +874,47 @@ test "probe whether bsqlite v0.0.25 supports FTS5 virtual tables" {
         }
         // Record whether FTS5 is supported (expected false in pure-Blood bsqlite v0.0.25).
         assert !fts_ok
+    }
+}
+
+test "list_sessions_full returns platforms_json, channels_json, DESC ordering, and limit clamping" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        init_schema(mut db)?
+
+        let s1 = start_session(mut db, 1700000100000, "[\"twitch\"]")?
+        add_session_platform(mut db, s1, "youtube", "mychan")?
+        end_session(mut db, s1, 1700000200000)?
+
+        let s2 = start_session(mut db, 1700000500000, "[\"kick\"]")?
+        add_session_platform(mut db, s2, "kick", "kickchan")?
+
+        let s3 = start_session(mut db, 1700000300000, "[\"tiktok\"]")?
+
+        // Default limit (<= 0 -> 50) returns all 3 ordered by started_at DESC
+        let all = list_sessions_full(mut db, 0)?
+        assert all.len() == 3u64
+        assert all[0].id == s2
+        assert all[0].started_at == 1700000500000
+        assert all[0].ended_at == 0
+        assert all[0].platforms_json.contains("kick")
+        assert all[0].channels_json.contains("kickchan")
+        assert all[1].id == s3
+        assert all[2].id == s1
+        assert all[2].ended_at == 1700000200000
+        assert all[2].platforms_json.contains("twitch")
+        assert all[2].platforms_json.contains("youtube")
+        assert all[2].channels_json.contains("mychan")
+
+        // Explicit smaller limit truncates cleanly
+        let top2 = list_sessions_full(mut db, 2)?
+        assert top2.len() == 2u64
+        assert top2[0].id == s2 && top2[1].id == s3
+
+        // Existing list_sessions signature continues working
+        let legacy = list_sessions(mut db, 2)?
+        assert legacy.len() == 2u64
+        assert legacy[0].0 == s2
     }
 }

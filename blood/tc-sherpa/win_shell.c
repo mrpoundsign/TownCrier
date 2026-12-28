@@ -58,6 +58,7 @@ int32_t tc_win_single_instance_mutex_name(const char *config_dir, uint8_t *dst, 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <commdlg.h>
 
 #define TC_TRAY_UID 1001
 #define TC_TRAY_MSG (WM_APP + 41)
@@ -496,6 +497,110 @@ int32_t tc_win_launch_self(const char *args_utf8, int32_t len) {
     return 1;
 }
 
+static int tc_ascii_icontains(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (size_t i = 0; hay[i]; i++) {
+        size_t j = 0;
+        while (j < nlen && hay[i + j]) {
+            unsigned char a = (unsigned char)hay[i + j];
+            unsigned char b = (unsigned char)needle[j];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            if (a != b) break;
+            j++;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int tc_ascii_ends_with_ci(const char *s, const char *suffix) {
+    if (!s || !suffix) return 0;
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) return 0;
+    const char *p = s + (slen - suflen);
+    for (size_t i = 0; i < suflen; i++) {
+        unsigned char a = (unsigned char)p[i];
+        unsigned char b = (unsigned char)suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+int32_t tc_win_save_file_dialog(const char *default_name, const char *mime_type, uint8_t *out_path, int32_t out_cap) {
+    if (!out_path || out_cap <= 1) return -1;
+    out_path[0] = 0;
+
+    WCHAR file_buf[4096];
+    memset(file_buf, 0, sizeof(file_buf));
+    if (default_name && default_name[0]) {
+        // Use basename only so GetSaveFileNameW never fails on embedded slashes.
+        const char *base = default_name;
+        for (const char *p = default_name; *p; p++) {
+            if (*p == '/' || *p == '\\') base = p + 1;
+        }
+        if (base[0]) {
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, base, -1, file_buf, (int)(sizeof(file_buf) / sizeof(WCHAR)) - 1);
+            if (wlen <= 0) {
+                file_buf[0] = L'\0';
+            }
+            file_buf[(sizeof(file_buf) / sizeof(WCHAR)) - 1] = L'\0';
+        }
+    }
+
+    const WCHAR *filter = L"All Files (*.*)\0*.*\0";
+    const WCHAR *def_ext = NULL;
+    if ((mime_type && tc_ascii_icontains(mime_type, "svg")) || tc_ascii_ends_with_ci(default_name, ".svg")) {
+        filter = L"SVG Image (*.svg)\0*.svg\0All Files (*.*)\0*.*\0";
+        def_ext = L"svg";
+    } else if ((mime_type && tc_ascii_icontains(mime_type, "png")) || tc_ascii_ends_with_ci(default_name, ".png")) {
+        filter = L"PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0";
+        def_ext = L"png";
+    } else if ((mime_type && (tc_ascii_icontains(mime_type, "jpeg") || tc_ascii_icontains(mime_type, "jpg"))) ||
+               tc_ascii_ends_with_ci(default_name, ".jpg") || tc_ascii_ends_with_ci(default_name, ".jpeg")) {
+        filter = L"JPEG Image (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0All Files (*.*)\0*.*\0";
+        def_ext = L"jpg";
+    } else if ((mime_type && tc_ascii_icontains(mime_type, "json")) || tc_ascii_ends_with_ci(default_name, ".json")) {
+        filter = L"JSON File (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+        def_ext = L"json";
+    } else if ((mime_type && tc_ascii_icontains(mime_type, "html")) ||
+               tc_ascii_ends_with_ci(default_name, ".html") || tc_ascii_ends_with_ci(default_name, ".htm")) {
+        filter = L"HTML Document (*.html;*.htm)\0*.html;*.htm\0All Files (*.*)\0*.*\0";
+        def_ext = L"html";
+    } else if ((mime_type && tc_ascii_icontains(mime_type, "text/plain")) || tc_ascii_ends_with_ci(default_name, ".txt")) {
+        filter = L"Text File (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+        def_ext = L"txt";
+    }
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = find_tc_window();
+    ofn.lpstrFilter = filter;
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = (DWORD)(sizeof(file_buf) / sizeof(WCHAR));
+    ofn.lpstrDefExt = def_ext;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!GetSaveFileNameW(&ofn)) {
+        DWORD err = CommDlgExtendedError();
+        return (err == 0) ? 0 : -1;
+    }
+
+    int written = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, (char *)out_path, out_cap, NULL, NULL);
+    if (written <= 0) {
+        out_path[0] = 0;
+        return -1;
+    }
+    out_path[out_cap - 1] = 0;
+    return 1;
+}
+
 #else
 static int32_t g_stub_keep_in_tray = 0;
 static int32_t g_stub_allow_close = 0;
@@ -524,4 +629,8 @@ int32_t tc_win_shell_stop(void) { return 1; }
 int32_t tc_win_clipboard_set(const char *utf8, int32_t len) { (void)utf8; (void)len; return 0; }
 int32_t tc_win_open_url(const char *utf8, int32_t len) { (void)utf8; (void)len; return 0; }
 int32_t tc_win_launch_self(const char *args_utf8, int32_t len) { (void)args_utf8; (void)len; return 0; }
+int32_t tc_win_save_file_dialog(const char *default_name, const char *mime_type, uint8_t *out_path, int32_t out_cap) {
+    (void)default_name; (void)mime_type; (void)out_path; (void)out_cap;
+    return -2;
+}
 #endif
