@@ -5,6 +5,16 @@
 //   exports: _initialize, tc_abi_version() -> u64, tc_alloc(u32) -> u32,
 //            tc_free(u32), tc_dispatch(req_ptr, req_len) -> u64
 //
+// Performance architecture:
+//   - Lazy per-function pre-decoding on first call into a compact 16-byte flat IR
+//     (zero per-op LEB128 decoding, zero runtime label stack, pre-resolved branch
+//     targets & unwind counts, pre-validated local/global/stack bounds).
+//   - Direct-threaded computed-goto dispatch under GCC/Clang with switch fallback.
+//   - Register-cached pc, sp, locals, mem_base, mem_size, and fuel counters.
+//   - Loop back-edge & call fuel/wall-clock metering (single compare on hot path).
+//   - Instance poisoning on any trap, fuel exhaustion, timeout, or proc_exit so a
+//     corrupted guest stack can never be re-entered.
+//
 // Cooperative host calls: when guest invokes towncrier.tc_host_call,
 // tc_wasm_dispatch_step returns 1 (HOST_CALL_PENDING) so the host language
 // reads guest memory, executes the RPC, supplies the i32 reply via
@@ -27,13 +37,30 @@
 #include <bcrypt.h>
 #endif
 
-#define TC_WASM_PAGE_SIZE    65536u
-#define TC_WASM_MAX_HANDLES  64
-#define TC_WASM_STACK_CAP    65536u
-#define TC_WASM_LOCALS_CAP   131072u
-#define TC_WASM_LABELS_CAP   16384u
-#define TC_WASM_FRAMES_CAP   4096u
-#define TC_WASM_LOG_CAP      16384u
+#if defined(__GNUC__) || defined(__clang__)
+#ifndef TC_USE_COMPUTED_GOTO
+#define TC_USE_COMPUTED_GOTO 1
+#endif
+#define TC_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define TC_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#ifndef TC_USE_COMPUTED_GOTO
+#define TC_USE_COMPUTED_GOTO 0
+#endif
+#define TC_LIKELY(x)   (x)
+#define TC_UNLIKELY(x) (x)
+#endif
+
+#define TC_WASM_PAGE_SIZE     65536u
+#define TC_WASM_MAX_HANDLES   64
+#define TC_WASM_STACK_CAP     65536u
+#define TC_WASM_LOCALS_CAP    131072u
+#define TC_WASM_FRAMES_CAP    4096u
+#define TC_WASM_LOG_CAP       16384u
+#define TC_WASM_DEFAULT_FUEL  10000000000ULL
+#define TC_WASM_DEADLINE_STEP 65536ULL
+
+static const char *const TC_ERR_POISONED = "wasm instance poisoned after prior trap/timeout";
 
 typedef struct {
     uint64_t bits;
@@ -52,9 +79,11 @@ static inline uint64_t as_u64(WVal v) { return v.bits; }
 static inline float as_f32(WVal v) { uint32_t u = (uint32_t)v.bits; float f = 0; memcpy(&f, &u, 4); return f; }
 static inline double as_f64(WVal v) { double d = 0; memcpy(&d, &v.bits, 8); return d; }
 
-// Portable bit ops (zero compiler-builtin assumptions)
 static inline uint32_t tc_clz32(uint32_t x) {
     if (x == 0u) return 32u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_clz(x);
+#else
     uint32_t n = 0u;
     if ((x & 0xFFFF0000u) == 0u) { n += 16u; x <<= 16u; }
     if ((x & 0xFF000000u) == 0u) { n += 8u;  x <<= 8u; }
@@ -62,10 +91,14 @@ static inline uint32_t tc_clz32(uint32_t x) {
     if ((x & 0xC0000000u) == 0u) { n += 2u;  x <<= 2u; }
     if ((x & 0x80000000u) == 0u) { n += 1u; }
     return n;
+#endif
 }
 
 static inline uint32_t tc_ctz32(uint32_t x) {
     if (x == 0u) return 32u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctz(x);
+#else
     uint32_t n = 0u;
     if ((x & 0x0000FFFFu) == 0u) { n += 16u; x >>= 16u; }
     if ((x & 0x000000FFu) == 0u) { n += 8u;  x >>= 8u; }
@@ -73,30 +106,47 @@ static inline uint32_t tc_ctz32(uint32_t x) {
     if ((x & 0x00000003u) == 0u) { n += 2u;  x >>= 2u; }
     if ((x & 0x00000001u) == 0u) { n += 1u; }
     return n;
+#endif
 }
 
 static inline uint32_t tc_popcnt32(uint32_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_popcount(x);
+#else
     x = x - ((x >> 1) & 0x55555555u);
     x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
     return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;
+#endif
 }
 
 static inline uint64_t tc_clz64(uint64_t x) {
     if (x == 0ULL) return 64ULL;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint64_t)__builtin_clzll(x);
+#else
     uint32_t hi = (uint32_t)(x >> 32);
     if (hi != 0u) return (uint64_t)tc_clz32(hi);
     return 32ULL + (uint64_t)tc_clz32((uint32_t)x);
+#endif
 }
 
 static inline uint64_t tc_ctz64(uint64_t x) {
     if (x == 0ULL) return 64ULL;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint64_t)__builtin_ctzll(x);
+#else
     uint32_t lo = (uint32_t)x;
     if (lo != 0u) return (uint64_t)tc_ctz32(lo);
     return 32ULL + (uint64_t)tc_ctz32((uint32_t)(x >> 32));
+#endif
 }
 
 static inline uint64_t tc_popcnt64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint64_t)__builtin_popcountll(x);
+#else
     return (uint64_t)tc_popcnt32((uint32_t)x) + (uint64_t)tc_popcnt32((uint32_t)(x >> 32));
+#endif
 }
 
 // IEEE-754 round-to-nearest ties-to-even (independent of host rounding mode)
@@ -106,7 +156,6 @@ static inline float wasm_nearest_f32(float x) {
     float diff = fabsf(x - t);
     if (diff > 0.5f) return x > 0.0f ? t + 1.0f : t - 1.0f;
     if (diff < 0.5f) return t;
-    // Exact half tie -> round to even
     float half_t = t * 0.5f;
     if (truncf(half_t) == half_t) return t;
     return x > 0.0f ? t + 1.0f : t - 1.0f;
@@ -150,6 +199,227 @@ static inline WVal wasm_f64_max(WVal va, WVal vb) {
     if (a == 0.0 && b == 0.0) return ((va.bits & vb.bits) & 0x8000000000000000ULL) ? w_u64(0x8000000000000000ULL) : w_u64(0ULL);
     return a > b ? va : vb;
 }
+
+// Unified X-macro opcode list guarantees enum, computed-goto table, and handlers stay in sync.
+#define TC_WASM_OP_LIST(X) \
+    X(UNREACHABLE) \
+    X(JMP) \
+    X(JMP_BACK) \
+    X(BR_IF_ZERO) \
+    X(BR_IF) \
+    X(BR_IF_BACK) \
+    X(BR_UNWIND) \
+    X(BR_IF_UNWIND) \
+    X(BR_TABLE) \
+    X(RETURN) \
+    X(RET_IF) \
+    X(CALL) \
+    X(CALL_INDIRECT) \
+    X(DROP) \
+    X(SELECT) \
+    X(LOCAL_GET) \
+    X(LOCAL_SET) \
+    X(LOCAL_TEE) \
+    X(GLOBAL_GET) \
+    X(GLOBAL_SET) \
+    X(TABLE_GET) \
+    X(TABLE_SET) \
+    X(LOAD_U32) \
+    X(LOAD_U64) \
+    X(LOAD_I8_32) \
+    X(LOAD_U8_32) \
+    X(LOAD_I16_32) \
+    X(LOAD_U16_32) \
+    X(LOAD_I8_64) \
+    X(LOAD_U8_64) \
+    X(LOAD_I16_64) \
+    X(LOAD_U16_64) \
+    X(LOAD_I32_64) \
+    X(LOAD_U32_64) \
+    X(STORE_1) \
+    X(STORE_2) \
+    X(STORE_4) \
+    X(STORE_8) \
+    X(MEMORY_SIZE) \
+    X(MEMORY_GROW) \
+    X(CONST_U64) \
+    X(I32_EQZ) \
+    X(I32_EQ) \
+    X(I32_NE) \
+    X(I32_LT_S) \
+    X(I32_LT_U) \
+    X(I32_GT_S) \
+    X(I32_GT_U) \
+    X(I32_LE_S) \
+    X(I32_LE_U) \
+    X(I32_GE_S) \
+    X(I32_GE_U) \
+    X(I64_EQZ) \
+    X(I64_EQ) \
+    X(I64_NE) \
+    X(I64_LT_S) \
+    X(I64_LT_U) \
+    X(I64_GT_S) \
+    X(I64_GT_U) \
+    X(I64_LE_S) \
+    X(I64_LE_U) \
+    X(I64_GE_S) \
+    X(I64_GE_U) \
+    X(F32_EQ) \
+    X(F32_NE) \
+    X(F32_LT) \
+    X(F32_GT) \
+    X(F32_LE) \
+    X(F32_GE) \
+    X(F64_EQ) \
+    X(F64_NE) \
+    X(F64_LT) \
+    X(F64_GT) \
+    X(F64_LE) \
+    X(F64_GE) \
+    X(I32_CLZ) \
+    X(I32_CTZ) \
+    X(I32_POPCNT) \
+    X(I32_ADD) \
+    X(I32_SUB) \
+    X(I32_MUL) \
+    X(I32_DIV_S) \
+    X(I32_DIV_U) \
+    X(I32_REM_S) \
+    X(I32_REM_U) \
+    X(I32_AND) \
+    X(I32_OR) \
+    X(I32_XOR) \
+    X(I32_SHL) \
+    X(I32_SHR_S) \
+    X(I32_SHR_U) \
+    X(I32_ROTL) \
+    X(I32_ROTR) \
+    X(I64_CLZ) \
+    X(I64_CTZ) \
+    X(I64_POPCNT) \
+    X(I64_ADD) \
+    X(I64_SUB) \
+    X(I64_MUL) \
+    X(I64_DIV_S) \
+    X(I64_DIV_U) \
+    X(I64_REM_S) \
+    X(I64_REM_U) \
+    X(I64_AND) \
+    X(I64_OR) \
+    X(I64_XOR) \
+    X(I64_SHL) \
+    X(I64_SHR_S) \
+    X(I64_SHR_U) \
+    X(I64_ROTL) \
+    X(I64_ROTR) \
+    X(F32_ABS) \
+    X(F32_NEG) \
+    X(F32_CEIL) \
+    X(F32_FLOOR) \
+    X(F32_TRUNC) \
+    X(F32_NEAREST) \
+    X(F32_SQRT) \
+    X(F32_ADD) \
+    X(F32_SUB) \
+    X(F32_MUL) \
+    X(F32_DIV) \
+    X(F32_MIN) \
+    X(F32_MAX) \
+    X(F32_COPYSIGN) \
+    X(F64_ABS) \
+    X(F64_NEG) \
+    X(F64_CEIL) \
+    X(F64_FLOOR) \
+    X(F64_TRUNC) \
+    X(F64_NEAREST) \
+    X(F64_SQRT) \
+    X(F64_ADD) \
+    X(F64_SUB) \
+    X(F64_MUL) \
+    X(F64_DIV) \
+    X(F64_MIN) \
+    X(F64_MAX) \
+    X(F64_COPYSIGN) \
+    X(I32_WRAP_I64) \
+    X(I32_TRUNC_F32_S) \
+    X(I32_TRUNC_F32_U) \
+    X(I32_TRUNC_F64_S) \
+    X(I32_TRUNC_F64_U) \
+    X(I64_EXTEND_I32_S) \
+    X(I64_EXTEND_I32_U) \
+    X(I64_TRUNC_F32_S) \
+    X(I64_TRUNC_F32_U) \
+    X(I64_TRUNC_F64_S) \
+    X(I64_TRUNC_F64_U) \
+    X(F32_CONVERT_I32_S) \
+    X(F32_CONVERT_I32_U) \
+    X(F32_CONVERT_I64_S) \
+    X(F32_CONVERT_I64_U) \
+    X(F32_DEMOTE_F64) \
+    X(F64_CONVERT_I32_S) \
+    X(F64_CONVERT_I32_U) \
+    X(F64_CONVERT_I64_S) \
+    X(F64_CONVERT_I64_U) \
+    X(F64_PROMOTE_F32) \
+    X(I32_EXTEND8_S) \
+    X(I32_EXTEND16_S) \
+    X(I64_EXTEND8_S) \
+    X(I64_EXTEND16_S) \
+    X(I64_EXTEND32_S) \
+    X(REF_IS_NULL) \
+    X(I32_TRUNC_SAT_F32_S) \
+    X(I32_TRUNC_SAT_F32_U) \
+    X(I32_TRUNC_SAT_F64_S) \
+    X(I32_TRUNC_SAT_F64_U) \
+    X(I64_TRUNC_SAT_F32_S) \
+    X(I64_TRUNC_SAT_F32_U) \
+    X(I64_TRUNC_SAT_F64_S) \
+    X(I64_TRUNC_SAT_F64_U) \
+    X(MEMORY_INIT) \
+    X(DATA_DROP) \
+    X(MEMORY_COPY) \
+    X(MEMORY_FILL) \
+    X(TABLE_INIT) \
+    X(ELEM_DROP) \
+    X(TABLE_COPY) \
+    X(TABLE_GROW) \
+    X(TABLE_SIZE) \
+    X(TABLE_FILL)
+
+typedef enum {
+#define TC_DEF_OP_ENUM(name) OP_##name,
+    TC_WASM_OP_LIST(TC_DEF_OP_ENUM)
+#undef TC_DEF_OP_ENUM
+    OP_COUNT
+} WOp;
+
+typedef struct {
+#if TC_USE_COMPUTED_GOTO
+    const void *handler;
+#else
+    uint16_t op;
+#endif
+    union {
+        uint64_t u64;
+        uint32_t u32;
+        struct {
+            uint32_t a;
+            uint32_t b;
+        } p;
+    } imm;
+} WInsn;
+
+#define TC_BR_FLAG_BACK   1u
+#define TC_BR_FLAG_RETURN 2u
+
+typedef struct {
+    uint32_t target_pc;
+    uint32_t drop;
+    uint32_t fuel_cost;
+    uint16_t ar;
+    uint16_t flags;
+} WBrTarget;
 
 typedef struct {
     uint32_t nparams;
@@ -205,22 +475,24 @@ typedef enum {
 } ImportKind;
 
 typedef struct {
-    uint32_t pc;      // offset immediately after blocktype LEB
-    uint32_t else_pc; // offset immediately after matching 0x05, or 0 if none
-    uint32_t end_pc;  // offset immediately after matching 0x0B
-} WBranchEntry;
-
-typedef struct {
     uint32_t type_idx;
+    uint32_t nparams;
+    uint32_t nresults;
+    uint32_t nlocals;
+    uint32_t nlocals_total;
+    uint32_t body_off;
+    uint32_t code_len;
+    const uint8_t *code;
     int is_import;
     ImportKind imp_kind;
-    const uint8_t *code;
-    uint32_t code_len;
-    uint32_t nlocals;
-    uint32_t body_off;
-    WBranchEntry *branches;
-    uint32_t nbranches;
-    int branches_built;
+
+    // Lazily pre-decoded flat instruction stream & auxiliary branch targets
+    WInsn *insns;
+    uint32_t ninsns;
+    WBrTarget *br_targets;
+    uint32_t nbr_targets;
+    uint32_t max_stack;
+    int decoded;
 } WFunc;
 
 typedef struct {
@@ -242,27 +514,16 @@ typedef struct {
 } WElemSeg;
 
 typedef struct {
-    uint32_t pc;
-    uint32_t end_pc;
-    uint32_t cont_pc;
-    uint32_t sp_base;
-    uint32_t br_arity;
-    uint8_t kind; // 0=block, 1=loop, 2=if
-} WLabel;
-
-typedef struct {
     uint32_t func_idx;
     uint32_t pc;
     uint32_t sp_base;
     uint32_t lp_base;
-    uint32_t lb_base;
-    uint32_t nparams;
     uint32_t nresults;
-    uint32_t nlocals_total;
 } WFrame;
 
 typedef struct {
     int in_use;
+    int poisoned;
     uint8_t *wasm_copy;
     uint32_t wasm_len;
 
@@ -303,8 +564,6 @@ typedef struct {
     uint32_t sp;
     WVal *locals;
     uint32_t lp;
-    WLabel *labels;
-    uint32_t lbp;
     WFrame *frames;
     uint32_t fp;
 
@@ -416,129 +675,1131 @@ static void block_param_result_arity(const WasmInst *inst, int64_t bt, uint32_t 
     }
 }
 
-// Single-pass lazy branch-target table builder for O(log N) block/loop/if dispatch.
-static int build_func_branches(WFunc *fn) {
-    if (fn->branches_built) return 1;
-    fn->branches_built = 1;
+#if TC_USE_COMPUTED_GOTO
+static int run_loop_impl(WasmInst *inst, const void *const **table_out);
+static const void *const *g_dispatch_table = NULL;
+
+static const void *const *get_dispatch_table(void) {
+    if (TC_UNLIKELY(!g_dispatch_table)) {
+        (void)run_loop_impl(NULL, &g_dispatch_table);
+    }
+    return g_dispatch_table;
+}
+#else
+static int run_loop_impl(WasmInst *inst, const void *const **table_out);
+#endif
+
+// =========================================================================
+// Lazy Single-Pass Function Pre-Decoder (Bytecode -> Flat 16-Byte Direct IR)
+// =========================================================================
+
+enum {
+    CTRL_FUNC = 0,
+    CTRL_BLOCK = 1,
+    CTRL_LOOP = 2,
+    CTRL_IF = 3
+};
+
+typedef struct {
+    uint32_t sp_base;
+    uint32_t np;
+    uint32_t nr;
+    uint32_t br_arity;
+    uint32_t start_pc;
+    uint32_t false_jmp_idx;
+    uint32_t fixup_head;
+    uint8_t kind;
+    uint8_t has_else;
+    uint8_t parent_unreachable;
+} DecCtrl;
+
+typedef struct {
+    uint32_t target_idx;
+    uint32_t next;
+    uint8_t is_br_target;
+} DecFixup;
+
+typedef struct {
+    WInsn *insns;
+    uint32_t ninsns;
+    uint32_t insns_cap;
+
+    WBrTarget *brs;
+    uint32_t nbrs;
+    uint32_t brs_cap;
+
+    DecCtrl *ctrl;
+    uint32_t nctrl;
+    uint32_t ctrl_cap;
+
+    DecFixup *fixups;
+    uint32_t nfixups;
+    uint32_t fixups_cap;
+
+#if TC_USE_COMPUTED_GOTO
+    const void *const *dt;
+#endif
+    int oom;
+} DecBuf;
+
+static uint32_t dec_emit_u64(DecBuf *d, WOp op, uint64_t u64) {
+    if (d->oom) return 0;
+    if (d->ninsns >= d->insns_cap) {
+        uint32_t nc = d->insns_cap ? d->insns_cap * 2u : 32u;
+        WInsn *na = (WInsn *)realloc(d->insns, (size_t)nc * sizeof(WInsn));
+        if (!na) { d->oom = 1; return 0; }
+        d->insns = na;
+        d->insns_cap = nc;
+    }
+    uint32_t idx = d->ninsns++;
+    WInsn *in = &d->insns[idx];
+#if TC_USE_COMPUTED_GOTO
+    in->handler = d->dt[op];
+#else
+    in->op = (uint16_t)op;
+#endif
+    in->imm.u64 = u64;
+    return idx;
+}
+
+static uint32_t dec_emit_u32(DecBuf *d, WOp op, uint32_t u32) {
+    return dec_emit_u64(d, op, (uint64_t)u32);
+}
+
+static uint32_t dec_emit_pair(DecBuf *d, WOp op, uint32_t a, uint32_t b) {
+    if (d->oom) return 0;
+    if (d->ninsns >= d->insns_cap) {
+        uint32_t nc = d->insns_cap ? d->insns_cap * 2u : 32u;
+        WInsn *na = (WInsn *)realloc(d->insns, (size_t)nc * sizeof(WInsn));
+        if (!na) { d->oom = 1; return 0; }
+        d->insns = na;
+        d->insns_cap = nc;
+    }
+    uint32_t idx = d->ninsns++;
+    WInsn *in = &d->insns[idx];
+#if TC_USE_COMPUTED_GOTO
+    in->handler = d->dt[op];
+#else
+    in->op = (uint16_t)op;
+#endif
+    in->imm.p.a = a;
+    in->imm.p.b = b;
+    return idx;
+}
+
+static uint32_t dec_alloc_brs(DecBuf *d, uint32_t count) {
+    if (d->oom) return 0;
+    if (d->nbrs + count > d->brs_cap) {
+        uint32_t nc = d->brs_cap ? d->brs_cap * 2u : 16u;
+        while (nc < d->nbrs + count) nc *= 2u;
+        WBrTarget *na = (WBrTarget *)realloc(d->brs, (size_t)nc * sizeof(WBrTarget));
+        if (!na) { d->oom = 1; return 0; }
+        d->brs = na;
+        d->brs_cap = nc;
+    }
+    uint32_t off = d->nbrs;
+    d->nbrs += count;
+    return off;
+}
+
+static int dec_push_ctrl(DecBuf *d, DecCtrl cf) {
+    if (d->oom) return 0;
+    if (d->nctrl >= d->ctrl_cap) {
+        uint32_t nc = d->ctrl_cap ? d->ctrl_cap * 2u : 64u;
+        DecCtrl *na = (DecCtrl *)realloc(d->ctrl, (size_t)nc * sizeof(DecCtrl));
+        if (!na) { d->oom = 1; return 0; }
+        d->ctrl = na;
+        d->ctrl_cap = nc;
+    }
+    d->ctrl[d->nctrl++] = cf;
+    return 1;
+}
+
+static void dec_add_fixup(DecBuf *d, uint32_t ctrl_idx, uint32_t target_idx, uint8_t is_br_target) {
+    if (d->oom) return;
+    if (d->nfixups >= d->fixups_cap) {
+        uint32_t nc = d->fixups_cap ? d->fixups_cap * 2u : 64u;
+        DecFixup *na = (DecFixup *)realloc(d->fixups, (size_t)nc * sizeof(DecFixup));
+        if (!na) { d->oom = 1; return; }
+        d->fixups = na;
+        d->fixups_cap = nc;
+    }
+    uint32_t fidx = d->nfixups++;
+    d->fixups[fidx].target_idx = target_idx;
+    d->fixups[fidx].is_br_target = is_br_target;
+    d->fixups[fidx].next = d->ctrl[ctrl_idx].fixup_head;
+    d->ctrl[ctrl_idx].fixup_head = fidx;
+}
+
+static void dec_patch_fixups(DecBuf *d, uint32_t head, uint32_t dest_pc) {
+    uint32_t cur = head;
+    while (cur != 0xFFFFFFFFu) {
+        DecFixup fx = d->fixups[cur];
+        if (fx.is_br_target) {
+            d->brs[fx.target_idx].target_pc = dest_pc;
+        } else {
+            d->insns[fx.target_idx].imm.p.a = dest_pc;
+        }
+        cur = fx.next;
+    }
+}
+
+static int decode_func(WasmInst *inst, uint32_t func_idx) {
+    WFunc *fn = &inst->funcs[func_idx];
+    if (fn->decoded) return 1;
+
+    DecBuf d;
+    memset(&d, 0, sizeof(d));
+#if TC_USE_COMPUTED_GOTO
+    d.dt = get_dispatch_table();
+#endif
+    uint32_t init_cap = (fn->code_len >> 1) + 16u;
+    d.insns = (WInsn *)malloc((size_t)init_cap * sizeof(WInsn));
+    d.insns_cap = init_cap;
+    d.ctrl = (DecCtrl *)malloc(64u * sizeof(DecCtrl));
+    d.ctrl_cap = 64u;
+    d.fixups = (DecFixup *)malloc(64u * sizeof(DecFixup));
+    d.fixups_cap = 64u;
+    if (!d.insns || !d.ctrl || !d.fixups) {
+        free(d.insns); free(d.brs); free(d.ctrl); free(d.fixups);
+        set_err("oom decoding wasm function");
+        return 0;
+    }
+
+    DecCtrl root;
+    memset(&root, 0, sizeof(root));
+    root.kind = CTRL_FUNC;
+    root.nr = fn->nresults;
+    root.br_arity = fn->nresults;
+    root.fixup_head = 0xFFFFFFFFu;
+    dec_push_ctrl(&d, root);
+
     const uint8_t *code = fn->code;
-    uint32_t len = fn->code_len;
+    uint32_t clen = fn->code_len;
     uint32_t pc = fn->body_off;
-
-    uint32_t cap = 16;
-    uint32_t cnt = 0;
-    WBranchEntry *arr = (WBranchEntry *)malloc(cap * sizeof(WBranchEntry));
-    if (!arr) return 0;
-
-    uint32_t stk_cap = 64;
-    uint32_t stk_len = 0;
-    uint32_t *stk = (uint32_t *)malloc(stk_cap * sizeof(uint32_t));
-    if (!stk) { free(arr); return 0; }
-
+    uint32_t cur_sp = 0;
+    uint32_t max_stack = fn->nresults;
+    uint32_t block_ops = 0;
+    int unreachable = 0;
     int ok = 1;
-    while (pc < len && ok) {
+
+#define CHECK_SP(n) do { if (cur_sp < (uint32_t)(n)) { ok = 0; set_err("wasm stack underflow in decode"); break; } } while (0)
+#define TRACK_MAX() do { if (cur_sp > max_stack) max_stack = cur_sp; } while (0)
+
+    while (pc < clen && ok && !d.oom && d.nctrl > 0) {
         uint8_t op = code[pc++];
         switch (op) {
-            case 0x02: case 0x03: case 0x04: { // block, loop, if
-                (void)read_leb_i64(code, len, &pc, &ok);
-                if (cnt >= cap) {
-                    cap *= 2;
-                    WBranchEntry *na = (WBranchEntry *)realloc(arr, cap * sizeof(WBranchEntry));
-                    if (!na) { free(arr); free(stk); return 0; }
-                    arr = na;
+            case 0x00: // unreachable
+                if (!unreachable) {
+                    dec_emit_u32(&d, OP_UNREACHABLE, 0u);
+                    unreachable = 1;
+                    block_ops = 0;
                 }
-                if (stk_len >= stk_cap) {
-                    stk_cap *= 2;
-                    uint32_t *ns = (uint32_t *)realloc(stk, stk_cap * sizeof(uint32_t));
-                    if (!ns) { free(arr); free(stk); return 0; }
-                    stk = ns;
+                break;
+            case 0x01: // nop
+                break;
+            case 0x02: { // block
+                int64_t bt = read_leb_i64(code, clen, &pc, &ok);
+                if (!ok) break;
+                uint32_t np = 0, nr = 0;
+                block_param_result_arity(inst, bt, &np, &nr);
+                DecCtrl cf;
+                memset(&cf, 0, sizeof(cf));
+                cf.kind = CTRL_BLOCK;
+                cf.np = np;
+                cf.nr = nr;
+                cf.br_arity = nr;
+                cf.parent_unreachable = (uint8_t)unreachable;
+                cf.fixup_head = 0xFFFFFFFFu;
+                if (!unreachable) {
+                    CHECK_SP(np);
+                    if (!ok) break;
+                    cf.sp_base = cur_sp - np;
                 }
-                arr[cnt].pc = pc;
-                arr[cnt].else_pc = 0;
-                arr[cnt].end_pc = len;
-                stk[stk_len++] = cnt;
-                cnt++;
+                dec_push_ctrl(&d, cf);
+                break;
+            }
+            case 0x03: { // loop
+                int64_t bt = read_leb_i64(code, clen, &pc, &ok);
+                if (!ok) break;
+                uint32_t np = 0, nr = 0;
+                block_param_result_arity(inst, bt, &np, &nr);
+                DecCtrl cf;
+                memset(&cf, 0, sizeof(cf));
+                cf.kind = CTRL_LOOP;
+                cf.np = np;
+                cf.nr = nr;
+                cf.br_arity = np;
+                cf.start_pc = d.ninsns;
+                cf.parent_unreachable = (uint8_t)unreachable;
+                cf.fixup_head = 0xFFFFFFFFu;
+                if (!unreachable) {
+                    CHECK_SP(np);
+                    if (!ok) break;
+                    cf.sp_base = cur_sp - np;
+                    block_ops = 0;
+                }
+                dec_push_ctrl(&d, cf);
+                break;
+            }
+            case 0x04: { // if
+                int64_t bt = read_leb_i64(code, clen, &pc, &ok);
+                if (!ok) break;
+                uint32_t np = 0, nr = 0;
+                block_param_result_arity(inst, bt, &np, &nr);
+                DecCtrl cf;
+                memset(&cf, 0, sizeof(cf));
+                cf.kind = CTRL_IF;
+                cf.np = np;
+                cf.nr = nr;
+                cf.br_arity = nr;
+                cf.parent_unreachable = (uint8_t)unreachable;
+                cf.fixup_head = 0xFFFFFFFFu;
+                if (!unreachable) {
+                    CHECK_SP(1u + np);
+                    if (!ok) break;
+                    cur_sp -= 1u; // pop condition
+                    cf.sp_base = cur_sp - np;
+                    cf.false_jmp_idx = dec_emit_pair(&d, OP_BR_IF_ZERO, 0u, 0u);
+                    block_ops++;
+                }
+                dec_push_ctrl(&d, cf);
                 break;
             }
             case 0x05: { // else
-                if (stk_len > 0) {
-                    arr[stk[stk_len - 1]].else_pc = pc;
+                if (d.nctrl <= 1u || d.ctrl[d.nctrl - 1u].kind != CTRL_IF || d.ctrl[d.nctrl - 1u].has_else) {
+                    ok = 0;
+                    set_err("misplaced else");
+                    break;
+                }
+                uint32_t cidx = d.nctrl - 1u;
+                d.ctrl[cidx].has_else = 1;
+                if (!d.ctrl[cidx].parent_unreachable) {
+                    if (!unreachable) {
+                        uint32_t j = dec_emit_pair(&d, OP_JMP, 0u, 0u);
+                        dec_add_fixup(&d, cidx, j, 0);
+                    }
+                    d.insns[d.ctrl[cidx].false_jmp_idx].imm.p.a = d.ninsns;
+                    cur_sp = d.ctrl[cidx].sp_base + d.ctrl[cidx].np;
+                    unreachable = 0;
+                    block_ops = 0;
                 }
                 break;
             }
             case 0x0B: { // end
-                if (stk_len > 0) {
-                    arr[stk[--stk_len]].end_pc = pc;
+                DecCtrl cf = d.ctrl[--d.nctrl];
+                if (d.nctrl == 0u) {
+                    dec_patch_fixups(&d, cf.fixup_head, d.ninsns);
+                    dec_emit_u32(&d, OP_RETURN, 0u);
+                } else if (!cf.parent_unreachable) {
+                    dec_patch_fixups(&d, cf.fixup_head, d.ninsns);
+                    if (cf.kind == CTRL_IF && !cf.has_else) {
+                        d.insns[cf.false_jmp_idx].imm.p.a = d.ninsns;
+                    }
+                    cur_sp = cf.sp_base + cf.nr;
+                    TRACK_MAX();
+                    unreachable = 0;
+                    block_ops = 0;
+                } else {
+                    unreachable = 1;
                 }
                 break;
             }
-            case 0x0C: case 0x0D: case 0x10:
-            case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:
-            case 0x25: case 0x26:
-            case 0x3F: case 0x40: case 0x41:
-            case 0xD0: case 0xD2:
-                (void)read_leb_i32(code, len, &pc, &ok);
-                break;
-            case 0x1C: { // select t*
-                uint32_t n = read_leb_u32(code, len, &pc, &ok);
-                pc += n;
+            case 0x0C: { // br
+                uint32_t depth = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    if (depth >= d.nctrl) { ok = 0; set_err("bad br depth"); break; }
+                    uint32_t target_cidx = d.nctrl - 1u - depth;
+                    if (target_cidx == 0u) {
+                        CHECK_SP(fn->nresults);
+                        if (!ok) break;
+                        dec_emit_u32(&d, OP_RETURN, 0u);
+                    } else {
+                        DecCtrl *tcf = &d.ctrl[target_cidx];
+                        uint32_t ar = tcf->br_arity;
+                        if (cur_sp < tcf->sp_base + ar) { ok = 0; set_err("br arity mismatch"); break; }
+                        uint32_t drop = cur_sp - (tcf->sp_base + ar);
+                        uint32_t cost = block_ops + 1u;
+                        if (drop == 0u) {
+                            if (tcf->kind == CTRL_LOOP) {
+                                dec_emit_pair(&d, OP_JMP_BACK, tcf->start_pc, cost);
+                            } else {
+                                uint32_t j = dec_emit_pair(&d, OP_JMP, 0u, 0u);
+                                dec_add_fixup(&d, target_cidx, j, 0);
+                            }
+                        } else {
+                            uint32_t bt_idx = dec_alloc_brs(&d, 1u);
+                            if (d.oom) break;
+                            WBrTarget *bt = &d.brs[bt_idx];
+                            bt->drop = drop;
+                            bt->ar = (uint16_t)ar;
+                            if (tcf->kind == CTRL_LOOP) {
+                                bt->target_pc = tcf->start_pc;
+                                bt->flags = TC_BR_FLAG_BACK;
+                                bt->fuel_cost = cost;
+                            } else {
+                                bt->target_pc = 0u;
+                                bt->flags = 0u;
+                                bt->fuel_cost = 0u;
+                                dec_add_fixup(&d, target_cidx, bt_idx, 1);
+                            }
+                            dec_emit_pair(&d, OP_BR_UNWIND, bt_idx, 0u);
+                        }
+                    }
+                    unreachable = 1;
+                    block_ops = 0;
+                }
                 break;
             }
-            case 0x42:
-                (void)read_leb_i64(code, len, &pc, &ok);
+            case 0x0D: { // br_if
+                uint32_t depth = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    cur_sp -= 1u;
+                    if (depth >= d.nctrl) { ok = 0; set_err("bad br_if depth"); break; }
+                    uint32_t target_cidx = d.nctrl - 1u - depth;
+                    uint32_t cost = block_ops + 1u;
+                    if (target_cidx == 0u) {
+                        CHECK_SP(fn->nresults);
+                        if (!ok) break;
+                        dec_emit_u32(&d, OP_RET_IF, 0u);
+                        block_ops++;
+                    } else {
+                        DecCtrl *tcf = &d.ctrl[target_cidx];
+                        uint32_t ar = tcf->br_arity;
+                        if (cur_sp < tcf->sp_base + ar) { ok = 0; set_err("br_if arity mismatch"); break; }
+                        uint32_t drop = cur_sp - (tcf->sp_base + ar);
+                        if (drop == 0u) {
+                            if (tcf->kind == CTRL_LOOP) {
+                                dec_emit_pair(&d, OP_BR_IF_BACK, tcf->start_pc, cost);
+                                block_ops = 0;
+                            } else {
+                                uint32_t j = dec_emit_pair(&d, OP_BR_IF, 0u, 0u);
+                                dec_add_fixup(&d, target_cidx, j, 0);
+                                block_ops++;
+                            }
+                        } else {
+                            uint32_t bt_idx = dec_alloc_brs(&d, 1u);
+                            if (d.oom) break;
+                            WBrTarget *bt = &d.brs[bt_idx];
+                            bt->drop = drop;
+                            bt->ar = (uint16_t)ar;
+                            if (tcf->kind == CTRL_LOOP) {
+                                bt->target_pc = tcf->start_pc;
+                                bt->flags = TC_BR_FLAG_BACK;
+                                bt->fuel_cost = cost;
+                                block_ops = 0;
+                            } else {
+                                bt->target_pc = 0u;
+                                bt->flags = 0u;
+                                bt->fuel_cost = 0u;
+                                dec_add_fixup(&d, target_cidx, bt_idx, 1);
+                                block_ops++;
+                            }
+                            dec_emit_pair(&d, OP_BR_IF_UNWIND, bt_idx, 0u);
+                        }
+                    }
+                }
                 break;
-            case 0x43: pc += 4; break;
-            case 0x44: pc += 8; break;
+            }
             case 0x0E: { // br_table
-                uint32_t n = read_leb_u32(code, len, &pc, &ok);
-                for (uint32_t i = 0; i <= n && ok; i++) (void)read_leb_u32(code, len, &pc, &ok);
-                break;
-            }
-            case 0x11: // call_indirect
-                (void)read_leb_u32(code, len, &pc, &ok);
-                (void)read_leb_u32(code, len, &pc, &ok);
-                break;
-            case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
-            case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
-            case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E:
-                (void)read_leb_u32(code, len, &pc, &ok);
-                (void)read_leb_u32(code, len, &pc, &ok);
-                break;
-            case 0xFC: {
-                uint32_t sub = read_leb_u32(code, len, &pc, &ok);
-                if (sub == 8 || sub == 10 || sub == 12 || sub == 14) {
-                    (void)read_leb_u32(code, len, &pc, &ok);
-                    (void)read_leb_u32(code, len, &pc, &ok);
-                } else if (sub == 9 || sub == 11 || sub == 13 || sub == 15 || sub == 16 || sub == 17) {
-                    (void)read_leb_u32(code, len, &pc, &ok);
+                uint32_t cnt = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (unreachable) {
+                    for (uint32_t i = 0; i <= cnt && ok; i++) (void)read_leb_u32(code, clen, &pc, &ok);
+                } else {
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    cur_sp -= 1u;
+                    uint32_t off = dec_alloc_brs(&d, cnt + 1u);
+                    if (d.oom) break;
+                    uint32_t cost = block_ops + 1u;
+                    for (uint32_t i = 0; i <= cnt && ok && !d.oom; i++) {
+                        uint32_t depth = read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (depth >= d.nctrl) { ok = 0; set_err("bad br_table depth"); break; }
+                        uint32_t target_cidx = d.nctrl - 1u - depth;
+                        WBrTarget *bt = &d.brs[off + i];
+                        if (target_cidx == 0u) {
+                            bt->target_pc = 0u;
+                            bt->drop = 0u;
+                            bt->ar = 0u;
+                            bt->flags = TC_BR_FLAG_RETURN;
+                            bt->fuel_cost = cost;
+                        } else {
+                            DecCtrl *tcf = &d.ctrl[target_cidx];
+                            uint32_t ar = tcf->br_arity;
+                            if (cur_sp < tcf->sp_base + ar) { ok = 0; set_err("br_table arity mismatch"); break; }
+                            bt->drop = cur_sp - (tcf->sp_base + ar);
+                            bt->ar = (uint16_t)ar;
+                            if (tcf->kind == CTRL_LOOP) {
+                                bt->target_pc = tcf->start_pc;
+                                bt->flags = TC_BR_FLAG_BACK;
+                                bt->fuel_cost = cost;
+                            } else {
+                                bt->target_pc = 0u;
+                                bt->flags = 0u;
+                                bt->fuel_cost = 0u;
+                                dec_add_fixup(&d, target_cidx, off + i, 1);
+                            }
+                        }
+                    }
+                    if (!ok || d.oom) break;
+                    dec_emit_pair(&d, OP_BR_TABLE, off, cnt);
+                    unreachable = 1;
+                    block_ops = 0;
                 }
                 break;
             }
-            default:
+            case 0x0F: // return
+                if (!unreachable) {
+                    CHECK_SP(fn->nresults);
+                    if (!ok) break;
+                    dec_emit_u32(&d, OP_RETURN, 0u);
+                    unreachable = 1;
+                    block_ops = 0;
+                }
                 break;
+            case 0x10: { // call
+                uint32_t fidx = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    if (fidx >= inst->nfuncs) { ok = 0; set_err("bad call target"); break; }
+                    WFunc *cf = &inst->funcs[fidx];
+                    CHECK_SP(cf->nparams);
+                    if (!ok) break;
+                    cur_sp = cur_sp - cf->nparams + cf->nresults;
+                    TRACK_MAX();
+                    dec_emit_pair(&d, OP_CALL, fidx, block_ops + 1u);
+                    block_ops = 0;
+                }
+                break;
+            }
+            case 0x11: { // call_indirect
+                uint32_t expect_ty = read_leb_u32(code, clen, &pc, &ok);
+                (void)read_leb_u32(code, clen, &pc, &ok); // table_idx
+                if (!ok) break;
+                if (!unreachable) {
+                    if (expect_ty >= inst->ntypes) { ok = 0; set_err("bad call_indirect type"); break; }
+                    WType *cty = &inst->types[expect_ty];
+                    CHECK_SP(1u + cty->nparams);
+                    if (!ok) break;
+                    cur_sp = cur_sp - 1u - cty->nparams + cty->nresults;
+                    TRACK_MAX();
+                    dec_emit_pair(&d, OP_CALL_INDIRECT, expect_ty, block_ops + 1u);
+                    block_ops = 0;
+                }
+                break;
+            }
+            case 0x1A: // drop
+                if (!unreachable) {
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    cur_sp -= 1u;
+                    dec_emit_u32(&d, OP_DROP, 0u);
+                    block_ops++;
+                }
+                break;
+            case 0x1B: // select
+            case 0x1C: { // select t*
+                if (op == 0x1C) {
+                    uint32_t n = read_leb_u32(code, clen, &pc, &ok);
+                    if (!ok || pc + n > clen) { ok = 0; break; }
+                    pc += n;
+                }
+                if (!unreachable) {
+                    CHECK_SP(3u);
+                    if (!ok) break;
+                    cur_sp -= 2u;
+                    dec_emit_u32(&d, OP_SELECT, 0u);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x20: { // local.get
+                uint32_t idx = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    if (idx >= fn->nlocals_total) { ok = 0; set_err("local.get oob"); break; }
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u32(&d, OP_LOCAL_GET, idx);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x21: { // local.set
+                uint32_t idx = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    if (idx >= fn->nlocals_total) { ok = 0; set_err("local.set oob"); break; }
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    cur_sp--;
+                    dec_emit_u32(&d, OP_LOCAL_SET, idx);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x22: { // local.tee
+                uint32_t idx = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    if (idx >= fn->nlocals_total) { ok = 0; set_err("local.tee oob"); break; }
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    dec_emit_u32(&d, OP_LOCAL_TEE, idx);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x23: { // global.get
+                uint32_t idx = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    if (idx >= inst->nglobals) { ok = 0; set_err("global.get oob"); break; }
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u32(&d, OP_GLOBAL_GET, idx);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x24: { // global.set
+                uint32_t idx = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    if (idx >= inst->nglobals) { ok = 0; set_err("global.set oob"); break; }
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    cur_sp--;
+                    dec_emit_u32(&d, OP_GLOBAL_SET, idx);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x25: { // table.get
+                (void)read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    dec_emit_u32(&d, OP_TABLE_GET, 0u);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x26: { // table.set
+                (void)read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    CHECK_SP(2u);
+                    if (!ok) break;
+                    cur_sp -= 2u;
+                    dec_emit_u32(&d, OP_TABLE_SET, 0u);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+            case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: {
+                (void)read_leb_u32(code, clen, &pc, &ok); // align
+                uint32_t off = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    WOp lop = OP_LOAD_U32;
+                    switch (op) {
+                        case 0x28: case 0x2A: lop = OP_LOAD_U32; break;
+                        case 0x29: case 0x2B: lop = OP_LOAD_U64; break;
+                        case 0x2C: lop = OP_LOAD_I8_32; break;
+                        case 0x2D: lop = OP_LOAD_U8_32; break;
+                        case 0x2E: lop = OP_LOAD_I16_32; break;
+                        case 0x2F: lop = OP_LOAD_U16_32; break;
+                        case 0x30: lop = OP_LOAD_I8_64; break;
+                        case 0x31: lop = OP_LOAD_U8_64; break;
+                        case 0x32: lop = OP_LOAD_I16_64; break;
+                        case 0x33: lop = OP_LOAD_U16_64; break;
+                        case 0x34: lop = OP_LOAD_I32_64; break;
+                        case 0x35: lop = OP_LOAD_U32_64; break;
+                    }
+                    dec_emit_u32(&d, lop, off);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: {
+                (void)read_leb_u32(code, clen, &pc, &ok); // align
+                uint32_t off = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    CHECK_SP(2u);
+                    if (!ok) break;
+                    cur_sp -= 2u;
+                    WOp sop = OP_STORE_4;
+                    if (op == 0x37 || op == 0x39) sop = OP_STORE_8;
+                    else if (op == 0x3A || op == 0x3C) sop = OP_STORE_1;
+                    else if (op == 0x3B || op == 0x3D) sop = OP_STORE_2;
+                    dec_emit_u32(&d, sop, off);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x3F: { // memory.size
+                (void)read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u32(&d, OP_MEMORY_SIZE, 0u);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x40: { // memory.grow
+                (void)read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    dec_emit_u32(&d, OP_MEMORY_GROW, 0u);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x41: { // i32.const
+                int32_t v = read_leb_i32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u64(&d, OP_CONST_U64, (uint32_t)v);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x42: { // i64.const
+                int64_t v = read_leb_i64(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u64(&d, OP_CONST_U64, (uint64_t)v);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x43: { // f32.const
+                if (pc + 4u > clen) { ok = 0; break; }
+                uint32_t u = 0;
+                memcpy(&u, code + pc, 4);
+                pc += 4u;
+                if (!unreachable) {
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u64(&d, OP_CONST_U64, (uint64_t)u);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0x44: { // f64.const
+                if (pc + 8u > clen) { ok = 0; break; }
+                uint64_t u = 0;
+                memcpy(&u, code + pc, 8);
+                pc += 8u;
+                if (!unreachable) {
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u64(&d, OP_CONST_U64, u);
+                    block_ops++;
+                }
+                break;
+            }
+
+            // Unary 1->1 ops (delta 0)
+            case 0x45: case 0x50:
+            case 0x67: case 0x68: case 0x69:
+            case 0x79: case 0x7A: case 0x7B:
+            case 0x8B: case 0x8C: case 0x8D: case 0x8E: case 0x8F: case 0x90: case 0x91:
+            case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E: case 0x9F:
+            case 0xA7: case 0xA8: case 0xA9: case 0xAA: case 0xAB: case 0xAC: case 0xAD:
+            case 0xAE: case 0xAF: case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4:
+            case 0xB5: case 0xB6: case 0xB7: case 0xB8: case 0xB9: case 0xBA: case 0xBB:
+            case 0xC0: case 0xC1: case 0xC2: case 0xC3: case 0xC4:
+            case 0xD1: {
+                if (!unreachable) {
+                    CHECK_SP(1u);
+                    if (!ok) break;
+                    WOp uop = OP_I32_EQZ;
+                    switch (op) {
+                        case 0x45: uop = OP_I32_EQZ; break;
+                        case 0x50: uop = OP_I64_EQZ; break;
+                        case 0x67: uop = OP_I32_CLZ; break;
+                        case 0x68: uop = OP_I32_CTZ; break;
+                        case 0x69: uop = OP_I32_POPCNT; break;
+                        case 0x79: uop = OP_I64_CLZ; break;
+                        case 0x7A: uop = OP_I64_CTZ; break;
+                        case 0x7B: uop = OP_I64_POPCNT; break;
+                        case 0x8B: uop = OP_F32_ABS; break;
+                        case 0x8C: uop = OP_F32_NEG; break;
+                        case 0x8D: uop = OP_F32_CEIL; break;
+                        case 0x8E: uop = OP_F32_FLOOR; break;
+                        case 0x8F: uop = OP_F32_TRUNC; break;
+                        case 0x90: uop = OP_F32_NEAREST; break;
+                        case 0x91: uop = OP_F32_SQRT; break;
+                        case 0x99: uop = OP_F64_ABS; break;
+                        case 0x9A: uop = OP_F64_NEG; break;
+                        case 0x9B: uop = OP_F64_CEIL; break;
+                        case 0x9C: uop = OP_F64_FLOOR; break;
+                        case 0x9D: uop = OP_F64_TRUNC; break;
+                        case 0x9E: uop = OP_F64_NEAREST; break;
+                        case 0x9F: uop = OP_F64_SQRT; break;
+                        case 0xA7: uop = OP_I32_WRAP_I64; break;
+                        case 0xA8: uop = OP_I32_TRUNC_F32_S; break;
+                        case 0xA9: uop = OP_I32_TRUNC_F32_U; break;
+                        case 0xAA: uop = OP_I32_TRUNC_F64_S; break;
+                        case 0xAB: uop = OP_I32_TRUNC_F64_U; break;
+                        case 0xAC: uop = OP_I64_EXTEND_I32_S; break;
+                        case 0xAD: uop = OP_I64_EXTEND_I32_U; break;
+                        case 0xAE: uop = OP_I64_TRUNC_F32_S; break;
+                        case 0xAF: uop = OP_I64_TRUNC_F32_U; break;
+                        case 0xB0: uop = OP_I64_TRUNC_F64_S; break;
+                        case 0xB1: uop = OP_I64_TRUNC_F64_U; break;
+                        case 0xB2: uop = OP_F32_CONVERT_I32_S; break;
+                        case 0xB3: uop = OP_F32_CONVERT_I32_U; break;
+                        case 0xB4: uop = OP_F32_CONVERT_I64_S; break;
+                        case 0xB5: uop = OP_F32_CONVERT_I64_U; break;
+                        case 0xB6: uop = OP_F32_DEMOTE_F64; break;
+                        case 0xB7: uop = OP_F64_CONVERT_I32_S; break;
+                        case 0xB8: uop = OP_F64_CONVERT_I32_U; break;
+                        case 0xB9: uop = OP_F64_CONVERT_I64_S; break;
+                        case 0xBA: uop = OP_F64_CONVERT_I64_U; break;
+                        case 0xBB: uop = OP_F64_PROMOTE_F32; break;
+                        case 0xC0: uop = OP_I32_EXTEND8_S; break;
+                        case 0xC1: uop = OP_I32_EXTEND16_S; break;
+                        case 0xC2: uop = OP_I64_EXTEND8_S; break;
+                        case 0xC3: uop = OP_I64_EXTEND16_S; break;
+                        case 0xC4: uop = OP_I64_EXTEND32_S; break;
+                        case 0xD1: uop = OP_REF_IS_NULL; break;
+                    }
+                    dec_emit_u32(&d, uop, 0u);
+                    block_ops++;
+                }
+                break;
+            }
+
+            // Reinterprets are bit-preserving no-ops on WVal (32-bit values are always zero-extended)
+            case 0xBC: case 0xBD: case 0xBE: case 0xBF:
+                if (!unreachable) {
+                    CHECK_SP(1u);
+                }
+                break;
+
+            // Binary 2->1 ops (delta -1)
+            case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
+            case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5A:
+            case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: case 0x60:
+            case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66:
+            case 0x6A: case 0x6B: case 0x6C: case 0x6D: case 0x6E: case 0x6F: case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: case 0x78:
+            case 0x7C: case 0x7D: case 0x7E: case 0x7F: case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87: case 0x88: case 0x89: case 0x8A:
+            case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: case 0x98:
+            case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: case 0xA5: case 0xA6: {
+                if (!unreachable) {
+                    CHECK_SP(2u);
+                    if (!ok) break;
+                    cur_sp--;
+                    WOp bop = OP_I32_ADD;
+                    switch (op) {
+                        case 0x46: bop = OP_I32_EQ; break;
+                        case 0x47: bop = OP_I32_NE; break;
+                        case 0x48: bop = OP_I32_LT_S; break;
+                        case 0x49: bop = OP_I32_LT_U; break;
+                        case 0x4A: bop = OP_I32_GT_S; break;
+                        case 0x4B: bop = OP_I32_GT_U; break;
+                        case 0x4C: bop = OP_I32_LE_S; break;
+                        case 0x4D: bop = OP_I32_LE_U; break;
+                        case 0x4E: bop = OP_I32_GE_S; break;
+                        case 0x4F: bop = OP_I32_GE_U; break;
+                        case 0x51: bop = OP_I64_EQ; break;
+                        case 0x52: bop = OP_I64_NE; break;
+                        case 0x53: bop = OP_I64_LT_S; break;
+                        case 0x54: bop = OP_I64_LT_U; break;
+                        case 0x55: bop = OP_I64_GT_S; break;
+                        case 0x56: bop = OP_I64_GT_U; break;
+                        case 0x57: bop = OP_I64_LE_S; break;
+                        case 0x58: bop = OP_I64_LE_U; break;
+                        case 0x59: bop = OP_I64_GE_S; break;
+                        case 0x5A: bop = OP_I64_GE_U; break;
+                        case 0x5B: bop = OP_F32_EQ; break;
+                        case 0x5C: bop = OP_F32_NE; break;
+                        case 0x5D: bop = OP_F32_LT; break;
+                        case 0x5E: bop = OP_F32_GT; break;
+                        case 0x5F: bop = OP_F32_LE; break;
+                        case 0x60: bop = OP_F32_GE; break;
+                        case 0x61: bop = OP_F64_EQ; break;
+                        case 0x62: bop = OP_F64_NE; break;
+                        case 0x63: bop = OP_F64_LT; break;
+                        case 0x64: bop = OP_F64_GT; break;
+                        case 0x65: bop = OP_F64_LE; break;
+                        case 0x66: bop = OP_F64_GE; break;
+                        case 0x6A: bop = OP_I32_ADD; break;
+                        case 0x6B: bop = OP_I32_SUB; break;
+                        case 0x6C: bop = OP_I32_MUL; break;
+                        case 0x6D: bop = OP_I32_DIV_S; break;
+                        case 0x6E: bop = OP_I32_DIV_U; break;
+                        case 0x6F: bop = OP_I32_REM_S; break;
+                        case 0x70: bop = OP_I32_REM_U; break;
+                        case 0x71: bop = OP_I32_AND; break;
+                        case 0x72: bop = OP_I32_OR; break;
+                        case 0x73: bop = OP_I32_XOR; break;
+                        case 0x74: bop = OP_I32_SHL; break;
+                        case 0x75: bop = OP_I32_SHR_S; break;
+                        case 0x76: bop = OP_I32_SHR_U; break;
+                        case 0x77: bop = OP_I32_ROTL; break;
+                        case 0x78: bop = OP_I32_ROTR; break;
+                        case 0x7C: bop = OP_I64_ADD; break;
+                        case 0x7D: bop = OP_I64_SUB; break;
+                        case 0x7E: bop = OP_I64_MUL; break;
+                        case 0x7F: bop = OP_I64_DIV_S; break;
+                        case 0x80: bop = OP_I64_DIV_U; break;
+                        case 0x81: bop = OP_I64_REM_S; break;
+                        case 0x82: bop = OP_I64_REM_U; break;
+                        case 0x83: bop = OP_I64_AND; break;
+                        case 0x84: bop = OP_I64_OR; break;
+                        case 0x85: bop = OP_I64_XOR; break;
+                        case 0x86: bop = OP_I64_SHL; break;
+                        case 0x87: bop = OP_I64_SHR_S; break;
+                        case 0x88: bop = OP_I64_SHR_U; break;
+                        case 0x89: bop = OP_I64_ROTL; break;
+                        case 0x8A: bop = OP_I64_ROTR; break;
+                        case 0x92: bop = OP_F32_ADD; break;
+                        case 0x93: bop = OP_F32_SUB; break;
+                        case 0x94: bop = OP_F32_MUL; break;
+                        case 0x95: bop = OP_F32_DIV; break;
+                        case 0x96: bop = OP_F32_MIN; break;
+                        case 0x97: bop = OP_F32_MAX; break;
+                        case 0x98: bop = OP_F32_COPYSIGN; break;
+                        case 0xA0: bop = OP_F64_ADD; break;
+                        case 0xA1: bop = OP_F64_SUB; break;
+                        case 0xA2: bop = OP_F64_MUL; break;
+                        case 0xA3: bop = OP_F64_DIV; break;
+                        case 0xA4: bop = OP_F64_MIN; break;
+                        case 0xA5: bop = OP_F64_MAX; break;
+                        case 0xA6: bop = OP_F64_COPYSIGN; break;
+                    }
+                    dec_emit_u32(&d, bop, 0u);
+                    block_ops++;
+                }
+                break;
+            }
+
+            case 0xD0: { // ref.null
+                (void)read_leb_i32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u64(&d, OP_CONST_U64, 0xFFFFFFFFu);
+                    block_ops++;
+                }
+                break;
+            }
+            case 0xD2: { // ref.func
+                uint32_t fi = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                if (!unreachable) {
+                    cur_sp++;
+                    TRACK_MAX();
+                    dec_emit_u64(&d, OP_CONST_U64, (uint64_t)fi);
+                    block_ops++;
+                }
+                break;
+            }
+
+            case 0xFC: {
+                uint32_t sub = read_leb_u32(code, clen, &pc, &ok);
+                if (!ok) break;
+                switch (sub) {
+                    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+                        if (!unreachable) {
+                            CHECK_SP(1u);
+                            if (!ok) break;
+                            dec_emit_u32(&d, (WOp)(OP_I32_TRUNC_SAT_F32_S + sub), 0u);
+                            block_ops++;
+                        }
+                        break;
+                    case 8: { // memory.init
+                        uint32_t di = read_leb_u32(code, clen, &pc, &ok);
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            CHECK_SP(3u);
+                            if (!ok) break;
+                            cur_sp -= 3u;
+                            dec_emit_u32(&d, OP_MEMORY_INIT, di);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 9: { // data.drop
+                        uint32_t di = read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            dec_emit_u32(&d, OP_DATA_DROP, di);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 10: { // memory.copy
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            CHECK_SP(3u);
+                            if (!ok) break;
+                            cur_sp -= 3u;
+                            dec_emit_u32(&d, OP_MEMORY_COPY, 0u);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 11: { // memory.fill
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            CHECK_SP(3u);
+                            if (!ok) break;
+                            cur_sp -= 3u;
+                            dec_emit_u32(&d, OP_MEMORY_FILL, 0u);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 12: { // table.init
+                        uint32_t ei = read_leb_u32(code, clen, &pc, &ok);
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            CHECK_SP(3u);
+                            if (!ok) break;
+                            cur_sp -= 3u;
+                            dec_emit_u32(&d, OP_TABLE_INIT, ei);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 13: { // elem.drop
+                        uint32_t ei = read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            dec_emit_u32(&d, OP_ELEM_DROP, ei);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 14: { // table.copy
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            CHECK_SP(3u);
+                            if (!ok) break;
+                            cur_sp -= 3u;
+                            dec_emit_u32(&d, OP_TABLE_COPY, 0u);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 15: { // table.grow
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            CHECK_SP(2u);
+                            if (!ok) break;
+                            cur_sp -= 1u;
+                            dec_emit_u32(&d, OP_TABLE_GROW, 0u);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 16: { // table.size
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            cur_sp++;
+                            TRACK_MAX();
+                            dec_emit_u32(&d, OP_TABLE_SIZE, 0u);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    case 17: { // table.fill
+                        (void)read_leb_u32(code, clen, &pc, &ok);
+                        if (!ok) break;
+                        if (!unreachable) {
+                            CHECK_SP(3u);
+                            if (!ok) break;
+                            cur_sp -= 3u;
+                            dec_emit_u32(&d, OP_TABLE_FILL, 0u);
+                            block_ops++;
+                        }
+                        break;
+                    }
+                    default: {
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "unsupported 0xFC wasm opcode %u", sub);
+                        set_err(msg);
+                        ok = 0;
+                        break;
+                    }
+                }
+                break;
+            }
+            default: {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "unsupported wasm opcode 0x%02X", op);
+                set_err(msg);
+                ok = 0;
+                break;
+            }
         }
     }
-    free(stk);
-    if (cnt == 0) {
-        free(arr);
-        fn->branches = NULL;
-        fn->nbranches = 0;
-    } else {
-        fn->branches = arr;
-        fn->nbranches = cnt;
-    }
-    return 1;
-}
 
-static const WBranchEntry *lookup_branch(const WFunc *fn, uint32_t pc) {
-    uint32_t lo = 0, hi = fn->nbranches;
-    while (lo < hi) {
-        uint32_t mid = lo + ((hi - lo) >> 1);
-        uint32_t mpc = fn->branches[mid].pc;
-        if (mpc == pc) return &fn->branches[mid];
-        if (mpc < pc) lo = mid + 1;
-        else hi = mid;
+#undef CHECK_SP
+#undef TRACK_MAX
+
+    free(d.ctrl);
+    free(d.fixups);
+
+    if (!ok || d.oom || d.nctrl != 0u) {
+        free(d.insns);
+        free(d.brs);
+        if (d.oom) set_err("oom decoding wasm function");
+        else if (g_last_err[0] == '\0') set_err("malformed wasm function body");
+        return 0;
     }
-    return NULL;
+
+    // Shrink to exact decoded sizes to minimize RAM on large modules
+    if (d.ninsns > 0 && d.ninsns < d.insns_cap) {
+        WInsn *shrunk = (WInsn *)realloc(d.insns, (size_t)d.ninsns * sizeof(WInsn));
+        if (shrunk) d.insns = shrunk;
+    }
+    if (d.nbrs > 0 && d.nbrs < d.brs_cap) {
+        WBrTarget *shrunk_b = (WBrTarget *)realloc(d.brs, (size_t)d.nbrs * sizeof(WBrTarget));
+        if (shrunk_b) d.brs = shrunk_b;
+    }
+
+    fn->insns = d.insns;
+    fn->ninsns = d.ninsns;
+    fn->br_targets = d.brs;
+    fn->nbr_targets = d.nbrs;
+    fn->max_stack = max_stack;
+    fn->decoded = 1;
+    return 1;
 }
 
 static int str_eq(const char *s, uint32_t slen, const char *lit) {
@@ -599,7 +1860,8 @@ static void free_inst(WasmInst *inst) {
     }
     if (inst->funcs) {
         for (uint32_t i = 0; i < inst->nfuncs; i++) {
-            free(inst->funcs[i].branches);
+            free(inst->funcs[i].insns);
+            free(inst->funcs[i].br_targets);
         }
         free(inst->funcs);
     }
@@ -616,7 +1878,6 @@ static void free_inst(WasmInst *inst) {
     }
     free(inst->stack);
     free(inst->locals);
-    free(inst->labels);
     free(inst->frames);
     free(inst->log_buf);
     free(inst->wasm_copy);
@@ -723,7 +1984,7 @@ static int exec_wasi(WasmInst *inst, ImportKind kind, uint32_t nparams, const WV
         case IMP_WASI_FD_FDSTAT_GET: {
             if (nparams >= 2) {
                 uint32_t fd = as_u32(args[0]);
-                if (fd > 2u) { *ret_out = w_i32(8); return 1; } // EBADF
+                if (fd > 2u) { *ret_out = w_i32(8); return 1; }
                 if (mem_bounds_ok(inst, as_u32(args[1]), 24u)) {
                     memset(inst->mem + as_u32(args[1]), 0, 24u);
                     inst->mem[as_u32(args[1])] = 2; // character device
@@ -756,7 +2017,7 @@ static int exec_wasi(WasmInst *inst, ImportKind kind, uint32_t nparams, const WV
         case IMP_WASI_FD_PWRITE:
         case IMP_WASI_FD_READDIR:
         case IMP_WASI_FD_RENUMBER:
-            *ret_out = w_i32(8); // EBADF (sandboxed: no host filesystem!)
+            *ret_out = w_i32(8); // EBADF
             return 1;
         case IMP_WASI_FD_SEEK:
         case IMP_WASI_FD_TELL:
@@ -768,7 +2029,7 @@ static int exec_wasi(WasmInst *inst, ImportKind kind, uint32_t nparams, const WV
             *ret_out = w_i32(52); // ENOSYS
             return 1;
         case IMP_WASI_PATH_DENIED:
-            *ret_out = w_i32(44); // ENOENT (sandboxed: no host FS)
+            *ret_out = w_i32(44); // ENOENT
             return 1;
         case IMP_WASI_CLOCK_TIME_GET: {
             if (nparams >= 3 && mem_bounds_ok(inst, as_u32(args[2]), 8u)) {
@@ -810,8 +2071,6 @@ static int exec_wasi(WasmInst *inst, ImportKind kind, uint32_t nparams, const WV
             *ret_out = w_i32(0);
             return 1;
         case IMP_WASI_POLL_ONEOFF: {
-            // WASI poll_oneoff(in_ptr, out_ptr, nsubscriptions, nevents_ptr) -> errno
-            // Each subscription is 48 bytes (userdata: u64, u.tag: u8, ...); each event is 32 bytes.
             if (nparams >= 4) {
                 uint32_t in_ptr = as_u32(args[0]);
                 uint32_t out_ptr = as_u32(args[1]);
@@ -838,12 +2097,17 @@ static int exec_wasi(WasmInst *inst, ImportKind kind, uint32_t nparams, const WV
             *ret_out = w_i32(0);
             return 1;
         }
-        case IMP_WASI_PROC_EXIT:
+        case IMP_WASI_PROC_EXIT: {
             inst->exited = 1;
             inst->exit_code = nparams >= 1 ? as_i32(args[0]) : 0;
+            inst->poisoned = 1;
             inst->running = 0;
             *has_ret = 0;
+            char msg[96];
+            snprintf(msg, sizeof(msg), "wasm guest called proc_exit(%d)", (int)inst->exit_code);
+            set_err(msg);
             return 1;
+        }
         default:
             set_err("unsupported imported function called");
             return 0;
@@ -853,54 +2117,26 @@ static int exec_wasi(WasmInst *inst, ImportKind kind, uint32_t nparams, const WV
 static int push_frame(WasmInst *inst, uint32_t func_idx, const WVal *args) {
     if (func_idx >= inst->nfuncs) { set_err("invalid function index"); return 0; }
     WFunc *fn = &inst->funcs[func_idx];
-    if (fn->type_idx >= inst->ntypes) { set_err("invalid type index"); return 0; }
-    WType *ty = &inst->types[fn->type_idx];
-    if (inst->fp >= TC_WASM_FRAMES_CAP) { set_err("wasm call stack overflow"); return 0; }
-    uint32_t ntot = ty->nparams + fn->nlocals;
-    if (inst->lp + ntot > TC_WASM_LOCALS_CAP) { set_err("wasm locals overflow"); return 0; }
-    if (!fn->branches_built) {
-        if (!build_func_branches(fn)) { set_err("oom building branch table"); return 0; }
+    if (fn->is_import) { set_err("cannot enter imported function directly"); return 0; }
+    if (!fn->decoded) {
+        if (!decode_func(inst, func_idx)) return 0;
     }
+    if (inst->fp >= TC_WASM_FRAMES_CAP) { set_err("wasm call stack overflow"); return 0; }
+    uint32_t ntot = fn->nlocals_total;
+    if (inst->lp + ntot > TC_WASM_LOCALS_CAP) { set_err("wasm locals overflow"); return 0; }
+    if (inst->sp + fn->max_stack + 8u >= TC_WASM_STACK_CAP) { set_err("wasm operand stack overflow"); return 0; }
 
     WFrame *fr = &inst->frames[inst->fp++];
     fr->func_idx = func_idx;
-    fr->pc = fn->body_off;
+    fr->pc = 0u;
     fr->sp_base = inst->sp;
     fr->lp_base = inst->lp;
-    fr->lb_base = inst->lbp;
-    fr->nparams = ty->nparams;
-    fr->nresults = ty->nresults;
-    fr->nlocals_total = ntot;
+    fr->nresults = fn->nresults;
 
-    for (uint32_t i = 0; i < ty->nparams; i++) inst->locals[inst->lp + i] = args[i];
-    for (uint32_t i = ty->nparams; i < ntot; i++) inst->locals[inst->lp + i].bits = 0;
+    WVal *loc = inst->locals + inst->lp;
+    for (uint32_t i = 0; i < fn->nparams; i++) loc[i] = args[i];
+    if (fn->nlocals > 0) memset(loc + fn->nparams, 0, (size_t)fn->nlocals * sizeof(WVal));
     inst->lp += ntot;
-    return 1;
-}
-
-static int do_branch(WasmInst *inst, WFrame *fr, uint32_t depth) {
-    if (depth >= (inst->lbp - fr->lb_base)) {
-        uint32_t nr = fr->nresults;
-        WVal res_tmp[64];
-        if (nr > 64 || inst->sp < nr) { set_err("br return mismatch"); return 0; }
-        for (uint32_t i = 0; i < nr; i++) res_tmp[nr - 1 - i] = inst->stack[--inst->sp];
-        inst->sp = fr->sp_base;
-        inst->lp = fr->lp_base;
-        inst->lbp = fr->lb_base;
-        inst->fp--;
-        for (uint32_t i = 0; i < nr; i++) inst->stack[inst->sp++] = res_tmp[i];
-    } else {
-        uint32_t target_idx = inst->lbp - 1 - depth;
-        WLabel lb = inst->labels[target_idx];
-        uint32_t ar = lb.br_arity;
-        WVal tmp[64];
-        if (ar > 64 || inst->sp < ar) { set_err("br arity mismatch"); return 0; }
-        for (uint32_t i = 0; i < ar; i++) tmp[ar - 1 - i] = inst->stack[--inst->sp];
-        inst->sp = lb.sp_base;
-        inst->lbp = (lb.kind == 1) ? (target_idx + 1) : target_idx;
-        for (uint32_t i = 0; i < ar; i++) inst->stack[inst->sp++] = tmp[i];
-        fr->pc = (lb.kind == 1) ? lb.cont_pc : lb.end_pc;
-    }
     return 1;
 }
 
@@ -927,633 +2163,1090 @@ static int64_t eval_const_expr(WasmInst *inst, const uint8_t *buf, uint32_t len,
     return 0;
 }
 
-// Execute current call stack until completion (0), cooperative host call (1), or trap/error (-1).
+// =========================================================================
+// Hot Execution Loop: Direct-Threaded Computed Goto (with Switch Fallback)
+// =========================================================================
+
+static int run_loop_impl(WasmInst *inst, const void *const **table_out) {
+#if TC_USE_COMPUTED_GOTO
+    __extension__ static const void *const dispatch_table[OP_COUNT] = {
+#define TC_DEF_OP_TBL(name) [OP_##name] = &&L_##name,
+        TC_WASM_OP_LIST(TC_DEF_OP_TBL)
+#undef TC_DEF_OP_TBL
+    };
+    if (TC_UNLIKELY(table_out != NULL)) {
+        *table_out = dispatch_table;
+        return 0;
+    }
+#else
+    (void)table_out;
+#endif
+
+    if (TC_UNLIKELY(!inst || !inst->running || inst->fp == 0)) {
+        return 0;
+    }
+
+    uint64_t fuel_used = inst->fuel_used;
+    uint64_t fuel_limit = inst->fuel_limit;
+    uint64_t deadline_ns = inst->deadline_ns;
+    uint64_t lim_stop = (fuel_limit == UINT64_MAX) ? UINT64_MAX : (fuel_limit + 1ULL);
+    uint64_t fuel_stop = lim_stop;
+    if (deadline_ns != 0) {
+        if (TC_UNLIKELY(host_monotonic_or_wall_ns(1) >= deadline_ns)) {
+            inst->running = 0;
+            inst->poisoned = 1;
+            set_err("wasm wall-clock timeout exceeded");
+            return -1;
+        }
+        uint64_t next_stop = (fuel_used <= UINT64_MAX - TC_WASM_DEADLINE_STEP)
+            ? (fuel_used + TC_WASM_DEADLINE_STEP) : UINT64_MAX;
+        if (next_stop < fuel_stop) fuel_stop = next_stop;
+    }
+
+    WFrame *fr = &inst->frames[inst->fp - 1u];
+    WFunc *fn = &inst->funcs[fr->func_idx];
+    const WInsn *code_base = fn->insns;
+    const WInsn *pc = code_base + fr->pc;
+    WVal *sp = inst->stack + inst->sp;
+    WVal *locals = inst->locals + fr->lp_base;
+    WGlobal *globals = inst->globals;
+    uint8_t *mem_base = inst->mem;
+    uint64_t mem_size = (uint64_t)inst->mem_pages * TC_WASM_PAGE_SIZE;
+    WInsn ins;
+
+#define METER_FUEL(cost_expr) do { \
+    fuel_used += (uint64_t)(cost_expr); \
+    if (TC_UNLIKELY(fuel_used >= fuel_stop)) { \
+        if (fuel_used > fuel_limit) { \
+            set_err("wasm fuel limit exceeded"); \
+            goto trap_poison; \
+        } \
+        if (deadline_ns != 0) { \
+            if (host_monotonic_or_wall_ns(1) >= deadline_ns) { \
+                set_err("wasm wall-clock timeout exceeded"); \
+                goto trap_poison; \
+            } \
+            uint64_t next_s = (fuel_used <= UINT64_MAX - TC_WASM_DEADLINE_STEP) \
+                ? (fuel_used + TC_WASM_DEADLINE_STEP) : UINT64_MAX; \
+            fuel_stop = (next_s < lim_stop) ? next_s : lim_stop; \
+        } else { \
+            fuel_stop = lim_stop; \
+        } \
+    } \
+} while (0)
+
+#if TC_USE_COMPUTED_GOTO
+#define NEXT() do { ins = *pc++; goto *ins.handler; } while (0)
+#define OP_CASE(name) L_##name:
+    NEXT();
+#else
+#define NEXT() goto next_insn
+#define OP_CASE(name) case OP_##name:
+next_insn:
+    ins = *pc++;
+    switch ((WOp)ins.op) {
+#endif
+
+    OP_CASE(UNREACHABLE) {
+        set_err("wasm trap: unreachable");
+        goto trap_poison;
+    }
+
+    OP_CASE(JMP) {
+        pc = code_base + ins.imm.p.a;
+        NEXT();
+    }
+
+    OP_CASE(JMP_BACK) {
+        METER_FUEL(ins.imm.p.b);
+        pc = code_base + ins.imm.p.a;
+        NEXT();
+    }
+
+    OP_CASE(BR_IF_ZERO) {
+        uint32_t cond = (uint32_t)(--sp)->bits;
+        if (!cond) pc = code_base + ins.imm.p.a;
+        NEXT();
+    }
+
+    OP_CASE(BR_IF) {
+        uint32_t cond = (uint32_t)(--sp)->bits;
+        if (cond) pc = code_base + ins.imm.p.a;
+        NEXT();
+    }
+
+    OP_CASE(BR_IF_BACK) {
+        uint32_t cond = (uint32_t)(--sp)->bits;
+        if (cond) {
+            METER_FUEL(ins.imm.p.b);
+            pc = code_base + ins.imm.p.a;
+        }
+        NEXT();
+    }
+
+    OP_CASE(BR_UNWIND) {
+        const WBrTarget *t = &fn->br_targets[ins.imm.p.a];
+        uint32_t ar = t->ar;
+        if (ar == 0u) {
+            sp -= t->drop;
+        } else if (ar == 1u) {
+            WVal v = sp[-1];
+            sp -= t->drop;
+            sp[-1] = v;
+        } else {
+            memmove(sp - t->drop - ar, sp - ar, (size_t)ar * sizeof(WVal));
+            sp -= t->drop;
+        }
+        if (t->flags & TC_BR_FLAG_BACK) {
+            METER_FUEL(t->fuel_cost);
+        }
+        pc = code_base + t->target_pc;
+        NEXT();
+    }
+
+    OP_CASE(BR_IF_UNWIND) {
+        uint32_t cond = (uint32_t)(--sp)->bits;
+        if (cond) {
+            const WBrTarget *t = &fn->br_targets[ins.imm.p.a];
+            uint32_t ar = t->ar;
+            if (ar == 0u) {
+                sp -= t->drop;
+            } else if (ar == 1u) {
+                WVal v = sp[-1];
+                sp -= t->drop;
+                sp[-1] = v;
+            } else {
+                memmove(sp - t->drop - ar, sp - ar, (size_t)ar * sizeof(WVal));
+                sp -= t->drop;
+            }
+            if (t->flags & TC_BR_FLAG_BACK) {
+                METER_FUEL(t->fuel_cost);
+            }
+            pc = code_base + t->target_pc;
+        }
+        NEXT();
+    }
+
+    OP_CASE(BR_TABLE) {
+        uint32_t idx = (uint32_t)(--sp)->bits;
+        uint32_t off = ins.imm.p.a;
+        uint32_t cnt = ins.imm.p.b;
+        const WBrTarget *t = &fn->br_targets[off + (idx < cnt ? idx : cnt)];
+        if (TC_UNLIKELY((t->flags | t->drop) != 0u)) {
+            if (t->flags & TC_BR_FLAG_RETURN) goto do_return;
+            if (t->drop) {
+                uint32_t ar = t->ar;
+                if (ar == 0u) {
+                    sp -= t->drop;
+                } else if (ar == 1u) {
+                    WVal v = sp[-1];
+                    sp -= t->drop;
+                    sp[-1] = v;
+                } else {
+                    memmove(sp - t->drop - ar, sp - ar, (size_t)ar * sizeof(WVal));
+                    sp -= t->drop;
+                }
+            }
+            if (t->flags & TC_BR_FLAG_BACK) {
+                METER_FUEL(t->fuel_cost);
+            }
+        }
+        pc = code_base + t->target_pc;
+        NEXT();
+    }
+
+    OP_CASE(RET_IF) {
+        uint32_t cond = (uint32_t)(--sp)->bits;
+        if (cond) goto do_return;
+        NEXT();
+    }
+
+    OP_CASE(RETURN) {
+    do_return:;
+        uint32_t nr = fr->nresults;
+        WVal *dst = inst->stack + fr->sp_base;
+        if (nr == 0u) {
+            sp = dst;
+        } else if (nr == 1u) {
+            WVal r0 = sp[-1];
+            sp = dst;
+            *sp++ = r0;
+        } else {
+            memmove(dst, sp - nr, (size_t)nr * sizeof(WVal));
+            sp = dst + nr;
+        }
+        inst->lp = fr->lp_base;
+        inst->fp--;
+        if (TC_UNLIKELY(inst->fp == 0u)) {
+            inst->sp = (uint32_t)(sp - inst->stack);
+            inst->fuel_used = fuel_used;
+            inst->running = 0;
+            if (inst->sp > 0u) {
+                inst->last_result_u64 = inst->stack[--inst->sp].bits;
+            }
+            return 0;
+        }
+        fr = &inst->frames[inst->fp - 1u];
+        fn = &inst->funcs[fr->func_idx];
+        code_base = fn->insns;
+        pc = code_base + fr->pc;
+        locals = inst->locals + fr->lp_base;
+        NEXT();
+    }
+
+    OP_CASE(CALL) {
+        METER_FUEL(ins.imm.p.b);
+        uint32_t fidx = ins.imm.p.a;
+        WFunc *cf = &inst->funcs[fidx];
+        if (TC_LIKELY(!cf->is_import)) {
+            if (TC_UNLIKELY(!cf->decoded)) {
+                if (!decode_func(inst, fidx)) goto trap_poison;
+            }
+            if (TC_UNLIKELY(inst->fp >= TC_WASM_FRAMES_CAP)) {
+                set_err("wasm call stack overflow");
+                goto trap_poison;
+            }
+            uint32_t np = cf->nparams;
+            uint32_t ntot = cf->nlocals_total;
+            if (TC_UNLIKELY(inst->lp + ntot > TC_WASM_LOCALS_CAP)) {
+                set_err("wasm locals overflow");
+                goto trap_poison;
+            }
+            sp -= np;
+            uint32_t new_sp_base = (uint32_t)(sp - inst->stack);
+            if (TC_UNLIKELY(new_sp_base + cf->max_stack + 8u >= TC_WASM_STACK_CAP)) {
+                set_err("wasm operand stack overflow");
+                goto trap_poison;
+            }
+            fr->pc = (uint32_t)(pc - code_base);
+            WVal *new_locals = inst->locals + inst->lp;
+            for (uint32_t i = 0; i < np; i++) new_locals[i] = sp[i];
+            if (cf->nlocals > 0u) memset(new_locals + np, 0, (size_t)cf->nlocals * sizeof(WVal));
+            fr = &inst->frames[inst->fp++];
+            fr->func_idx = fidx;
+            fr->pc = 0u;
+            fr->sp_base = new_sp_base;
+            fr->lp_base = inst->lp;
+            fr->nresults = cf->nresults;
+            inst->lp += ntot;
+            fn = cf;
+            code_base = cf->insns;
+            pc = code_base;
+            locals = new_locals;
+            NEXT();
+        }
+        // Imported function (host call or WASI)
+        uint32_t np = cf->nparams;
+        sp -= np;
+        if (cf->imp_kind == IMP_HOST_CALL) {
+            if (np < 4u) {
+                set_err("tc_host_call needs 4 args");
+                goto trap_poison;
+            }
+            inst->pending_req_ptr = as_i32(sp[0]);
+            inst->pending_req_len = as_i32(sp[1]);
+            inst->pending_resp_ptr = as_i32(sp[2]);
+            inst->pending_resp_cap = as_i32(sp[3]);
+            fr->pc = (uint32_t)(pc - code_base);
+            inst->sp = (uint32_t)(sp - inst->stack);
+            inst->fuel_used = fuel_used;
+            inst->yielded_host = 1;
+            return 1;
+        }
+        {
+            WVal rv = {0};
+            int has_rv = 0;
+            if (!exec_wasi(inst, cf->imp_kind, np, sp, &rv, &has_rv)) {
+                goto trap_poison;
+            }
+            if (inst->exited || !inst->running) {
+                goto trap_poison;
+            }
+            if (has_rv && cf->nresults > 0u) *sp++ = rv;
+        }
+        NEXT();
+    }
+
+    OP_CASE(CALL_INDIRECT) {
+        METER_FUEL(ins.imm.p.b);
+        uint32_t expect_ty = ins.imm.p.a;
+        uint32_t elem = (uint32_t)(--sp)->bits;
+        if (TC_UNLIKELY(elem >= inst->table_len)) {
+            set_err("wasm trap: invalid indirect call index");
+            goto trap_poison;
+        }
+        uint32_t fidx = inst->table[elem];
+        if (TC_UNLIKELY(fidx >= inst->nfuncs)) {
+            set_err("wasm trap: invalid indirect call index");
+            goto trap_poison;
+        }
+        WFunc *cf = &inst->funcs[fidx];
+        if (TC_UNLIKELY(cf->type_idx != expect_ty &&
+                        !types_equal(&inst->types[expect_ty], &inst->types[cf->type_idx]))) {
+            set_err("wasm trap: indirect call type mismatch");
+            goto trap_poison;
+        }
+        if (TC_LIKELY(!cf->is_import)) {
+            if (TC_UNLIKELY(!cf->decoded)) {
+                if (!decode_func(inst, fidx)) goto trap_poison;
+            }
+            if (TC_UNLIKELY(inst->fp >= TC_WASM_FRAMES_CAP)) {
+                set_err("wasm call stack overflow");
+                goto trap_poison;
+            }
+            uint32_t np = cf->nparams;
+            uint32_t ntot = cf->nlocals_total;
+            if (TC_UNLIKELY(inst->lp + ntot > TC_WASM_LOCALS_CAP)) {
+                set_err("wasm locals overflow");
+                goto trap_poison;
+            }
+            sp -= np;
+            uint32_t new_sp_base = (uint32_t)(sp - inst->stack);
+            if (TC_UNLIKELY(new_sp_base + cf->max_stack + 8u >= TC_WASM_STACK_CAP)) {
+                set_err("wasm operand stack overflow");
+                goto trap_poison;
+            }
+            fr->pc = (uint32_t)(pc - code_base);
+            WVal *new_locals = inst->locals + inst->lp;
+            for (uint32_t i = 0; i < np; i++) new_locals[i] = sp[i];
+            if (cf->nlocals > 0u) memset(new_locals + np, 0, (size_t)cf->nlocals * sizeof(WVal));
+            fr = &inst->frames[inst->fp++];
+            fr->func_idx = fidx;
+            fr->pc = 0u;
+            fr->sp_base = new_sp_base;
+            fr->lp_base = inst->lp;
+            fr->nresults = cf->nresults;
+            inst->lp += ntot;
+            fn = cf;
+            code_base = cf->insns;
+            pc = code_base;
+            locals = new_locals;
+            NEXT();
+        }
+        uint32_t np = cf->nparams;
+        sp -= np;
+        if (cf->imp_kind == IMP_HOST_CALL) {
+            if (np < 4u) {
+                set_err("tc_host_call needs 4 args");
+                goto trap_poison;
+            }
+            inst->pending_req_ptr = as_i32(sp[0]);
+            inst->pending_req_len = as_i32(sp[1]);
+            inst->pending_resp_ptr = as_i32(sp[2]);
+            inst->pending_resp_cap = as_i32(sp[3]);
+            fr->pc = (uint32_t)(pc - code_base);
+            inst->sp = (uint32_t)(sp - inst->stack);
+            inst->fuel_used = fuel_used;
+            inst->yielded_host = 1;
+            return 1;
+        }
+        {
+            WVal rv = {0};
+            int has_rv = 0;
+            if (!exec_wasi(inst, cf->imp_kind, np, sp, &rv, &has_rv)) {
+                goto trap_poison;
+            }
+            if (inst->exited || !inst->running) {
+                goto trap_poison;
+            }
+            if (has_rv && cf->nresults > 0u) *sp++ = rv;
+        }
+        NEXT();
+    }
+
+    OP_CASE(DROP) {
+        sp--;
+        NEXT();
+    }
+
+    OP_CASE(SELECT) {
+        if ((uint32_t)sp[-1].bits == 0u) sp[-3] = sp[-2];
+        sp -= 2;
+        NEXT();
+    }
+
+    OP_CASE(LOCAL_GET) {
+        *sp++ = locals[ins.imm.u32];
+        NEXT();
+    }
+
+    OP_CASE(LOCAL_SET) {
+        locals[ins.imm.u32] = *--sp;
+        NEXT();
+    }
+
+    OP_CASE(LOCAL_TEE) {
+        locals[ins.imm.u32] = sp[-1];
+        NEXT();
+    }
+
+    OP_CASE(GLOBAL_GET) {
+        *sp++ = globals[ins.imm.u32].val;
+        NEXT();
+    }
+
+    OP_CASE(GLOBAL_SET) {
+        globals[ins.imm.u32].val = *--sp;
+        NEXT();
+    }
+
+    OP_CASE(TABLE_GET) {
+        uint32_t idx = (uint32_t)sp[-1].bits;
+        if (TC_UNLIKELY(idx >= inst->table_len)) {
+            set_err("table.get oob");
+            goto trap_poison;
+        }
+        sp[-1].bits = inst->table[idx];
+        NEXT();
+    }
+
+    OP_CASE(TABLE_SET) {
+        uint32_t val = (uint32_t)sp[-1].bits;
+        uint32_t idx = (uint32_t)sp[-2].bits;
+        sp -= 2;
+        if (TC_UNLIKELY(idx >= inst->table_len)) {
+            set_err("table.set oob");
+            goto trap_poison;
+        }
+        inst->table[idx] = val;
+        NEXT();
+    }
+
+    // Memory loads
+    OP_CASE(LOAD_U32) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 4u > mem_size)) goto trap_oob_load;
+        uint32_t u;
+        memcpy(&u, mem_base + addr, 4);
+        sp[-1].bits = u;
+        NEXT();
+    }
+
+    OP_CASE(LOAD_U64) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 8u > mem_size)) goto trap_oob_load;
+        uint64_t u;
+        memcpy(&u, mem_base + addr, 8);
+        sp[-1].bits = u;
+        NEXT();
+    }
+
+    OP_CASE(LOAD_I8_32) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 1u > mem_size)) goto trap_oob_load;
+        sp[-1].bits = (uint32_t)(int32_t)(int8_t)mem_base[addr];
+        NEXT();
+    }
+
+    OP_CASE(LOAD_U8_32) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 1u > mem_size)) goto trap_oob_load;
+        sp[-1].bits = (uint32_t)mem_base[addr];
+        NEXT();
+    }
+
+    OP_CASE(LOAD_I16_32) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 2u > mem_size)) goto trap_oob_load;
+        int16_t s;
+        memcpy(&s, mem_base + addr, 2);
+        sp[-1].bits = (uint32_t)(int32_t)s;
+        NEXT();
+    }
+
+    OP_CASE(LOAD_U16_32) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 2u > mem_size)) goto trap_oob_load;
+        uint16_t u;
+        memcpy(&u, mem_base + addr, 2);
+        sp[-1].bits = (uint32_t)u;
+        NEXT();
+    }
+
+    OP_CASE(LOAD_I8_64) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 1u > mem_size)) goto trap_oob_load;
+        sp[-1].bits = (uint64_t)(int64_t)(int8_t)mem_base[addr];
+        NEXT();
+    }
+
+    OP_CASE(LOAD_U8_64) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 1u > mem_size)) goto trap_oob_load;
+        sp[-1].bits = (uint64_t)mem_base[addr];
+        NEXT();
+    }
+
+    OP_CASE(LOAD_I16_64) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 2u > mem_size)) goto trap_oob_load;
+        int16_t s;
+        memcpy(&s, mem_base + addr, 2);
+        sp[-1].bits = (uint64_t)(int64_t)s;
+        NEXT();
+    }
+
+    OP_CASE(LOAD_U16_64) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 2u > mem_size)) goto trap_oob_load;
+        uint16_t u;
+        memcpy(&u, mem_base + addr, 2);
+        sp[-1].bits = (uint64_t)u;
+        NEXT();
+    }
+
+    OP_CASE(LOAD_I32_64) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 4u > mem_size)) goto trap_oob_load;
+        int32_t s;
+        memcpy(&s, mem_base + addr, 4);
+        sp[-1].bits = (uint64_t)(int64_t)s;
+        NEXT();
+    }
+
+    OP_CASE(LOAD_U32_64) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-1].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 4u > mem_size)) goto trap_oob_load;
+        uint32_t u;
+        memcpy(&u, mem_base + addr, 4);
+        sp[-1].bits = (uint64_t)u;
+        NEXT();
+    }
+
+    // Memory stores
+    OP_CASE(STORE_1) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-2].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 1u > mem_size)) goto trap_oob_store;
+        mem_base[addr] = (uint8_t)sp[-1].bits;
+        sp -= 2;
+        NEXT();
+    }
+
+    OP_CASE(STORE_2) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-2].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 2u > mem_size)) goto trap_oob_store;
+        uint16_t v = (uint16_t)sp[-1].bits;
+        memcpy(mem_base + addr, &v, 2);
+        sp -= 2;
+        NEXT();
+    }
+
+    OP_CASE(STORE_4) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-2].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 4u > mem_size)) goto trap_oob_store;
+        uint32_t v = (uint32_t)sp[-1].bits;
+        memcpy(mem_base + addr, &v, 4);
+        sp -= 2;
+        NEXT();
+    }
+
+    OP_CASE(STORE_8) {
+        uint64_t addr = (uint64_t)(uint32_t)sp[-2].bits + (uint64_t)ins.imm.u32;
+        if (TC_UNLIKELY(addr + 8u > mem_size)) goto trap_oob_store;
+        uint64_t v = sp[-1].bits;
+        memcpy(mem_base + addr, &v, 8);
+        sp -= 2;
+        NEXT();
+    }
+
+    OP_CASE(MEMORY_SIZE) {
+        (*sp++).bits = inst->mem_pages;
+        NEXT();
+    }
+
+    OP_CASE(MEMORY_GROW) {
+        uint32_t d = (uint32_t)sp[-1].bits;
+        int32_t oldp = -1;
+        mem_grow(inst, d, &oldp);
+        mem_base = inst->mem;
+        mem_size = (uint64_t)inst->mem_pages * TC_WASM_PAGE_SIZE;
+        sp[-1].bits = (uint32_t)oldp;
+        NEXT();
+    }
+
+    OP_CASE(CONST_U64) {
+        (*sp++).bits = ins.imm.u64;
+        NEXT();
+    }
+
+    // i32 comparisons
+    OP_CASE(I32_EQZ)  { sp[-1].bits = ((uint32_t)sp[-1].bits == 0u); NEXT(); }
+    OP_CASE(I32_EQ)   { sp[-2].bits = ((uint32_t)sp[-2].bits == (uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_NE)   { sp[-2].bits = ((uint32_t)sp[-2].bits != (uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_LT_S) { sp[-2].bits = ((int32_t)(uint32_t)sp[-2].bits <  (int32_t)(uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_LT_U) { sp[-2].bits = ((uint32_t)sp[-2].bits <  (uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_GT_S) { sp[-2].bits = ((int32_t)(uint32_t)sp[-2].bits >  (int32_t)(uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_GT_U) { sp[-2].bits = ((uint32_t)sp[-2].bits >  (uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_LE_S) { sp[-2].bits = ((int32_t)(uint32_t)sp[-2].bits <= (int32_t)(uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_LE_U) { sp[-2].bits = ((uint32_t)sp[-2].bits <= (uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_GE_S) { sp[-2].bits = ((int32_t)(uint32_t)sp[-2].bits >= (int32_t)(uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_GE_U) { sp[-2].bits = ((uint32_t)sp[-2].bits >= (uint32_t)sp[-1].bits); sp--; NEXT(); }
+
+    // i64 comparisons
+    OP_CASE(I64_EQZ)  { sp[-1].bits = (sp[-1].bits == 0ULL); NEXT(); }
+    OP_CASE(I64_EQ)   { sp[-2].bits = (sp[-2].bits == sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_NE)   { sp[-2].bits = (sp[-2].bits != sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_LT_S) { sp[-2].bits = ((int64_t)sp[-2].bits <  (int64_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_LT_U) { sp[-2].bits = (sp[-2].bits <  sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_GT_S) { sp[-2].bits = ((int64_t)sp[-2].bits >  (int64_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_GT_U) { sp[-2].bits = (sp[-2].bits >  sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_LE_S) { sp[-2].bits = ((int64_t)sp[-2].bits <= (int64_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_LE_U) { sp[-2].bits = (sp[-2].bits <= sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_GE_S) { sp[-2].bits = ((int64_t)sp[-2].bits >= (int64_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I64_GE_U) { sp[-2].bits = (sp[-2].bits >= sp[-1].bits); sp--; NEXT(); }
+
+    // f32 comparisons
+    OP_CASE(F32_EQ) { sp[-2].bits = (as_f32(sp[-2]) == as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_NE) { sp[-2].bits = (as_f32(sp[-2]) != as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_LT) { sp[-2].bits = (as_f32(sp[-2]) <  as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_GT) { sp[-2].bits = (as_f32(sp[-2]) >  as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_LE) { sp[-2].bits = (as_f32(sp[-2]) <= as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_GE) { sp[-2].bits = (as_f32(sp[-2]) >= as_f32(sp[-1])); sp--; NEXT(); }
+
+    // f64 comparisons
+    OP_CASE(F64_EQ) { sp[-2].bits = (as_f64(sp[-2]) == as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_NE) { sp[-2].bits = (as_f64(sp[-2]) != as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_LT) { sp[-2].bits = (as_f64(sp[-2]) <  as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_GT) { sp[-2].bits = (as_f64(sp[-2]) >  as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_LE) { sp[-2].bits = (as_f64(sp[-2]) <= as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_GE) { sp[-2].bits = (as_f64(sp[-2]) >= as_f64(sp[-1])); sp--; NEXT(); }
+
+    // i32 arithmetic & bitwise
+    OP_CASE(I32_CLZ)    { sp[-1].bits = tc_clz32((uint32_t)sp[-1].bits); NEXT(); }
+    OP_CASE(I32_CTZ)    { sp[-1].bits = tc_ctz32((uint32_t)sp[-1].bits); NEXT(); }
+    OP_CASE(I32_POPCNT) { sp[-1].bits = tc_popcnt32((uint32_t)sp[-1].bits); NEXT(); }
+    OP_CASE(I32_ADD)    { sp[-2].bits = (uint32_t)((uint32_t)sp[-2].bits + (uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_SUB)    { sp[-2].bits = (uint32_t)((uint32_t)sp[-2].bits - (uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_MUL)    { sp[-2].bits = (uint32_t)((uint32_t)sp[-2].bits * (uint32_t)sp[-1].bits); sp--; NEXT(); }
+    OP_CASE(I32_DIV_S)  {
+        int32_t b = (int32_t)(uint32_t)sp[-1].bits;
+        int32_t a = (int32_t)(uint32_t)sp[-2].bits;
+        if (TC_UNLIKELY(b == 0 || (a == INT32_MIN && b == -1))) { set_err("wasm trap: i32.div_s"); goto trap_poison; }
+        sp[-2].bits = (uint32_t)(a / b);
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I32_DIV_U)  {
+        uint32_t b = (uint32_t)sp[-1].bits;
+        uint32_t a = (uint32_t)sp[-2].bits;
+        if (TC_UNLIKELY(b == 0u)) { set_err("wasm trap: i32.div_u"); goto trap_poison; }
+        sp[-2].bits = a / b;
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I32_REM_S)  {
+        int32_t b = (int32_t)(uint32_t)sp[-1].bits;
+        int32_t a = (int32_t)(uint32_t)sp[-2].bits;
+        if (TC_UNLIKELY(b == 0)) { set_err("wasm trap: i32.rem_s"); goto trap_poison; }
+        sp[-2].bits = (uint32_t)((a == INT32_MIN && b == -1) ? 0 : (a % b));
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I32_REM_U)  {
+        uint32_t b = (uint32_t)sp[-1].bits;
+        uint32_t a = (uint32_t)sp[-2].bits;
+        if (TC_UNLIKELY(b == 0u)) { set_err("wasm trap: i32.rem_u"); goto trap_poison; }
+        sp[-2].bits = a % b;
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I32_AND)    { sp[-2].bits = (uint32_t)sp[-2].bits & (uint32_t)sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I32_OR)     { sp[-2].bits = (uint32_t)sp[-2].bits | (uint32_t)sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I32_XOR)    { sp[-2].bits = (uint32_t)sp[-2].bits ^ (uint32_t)sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I32_SHL)    { sp[-2].bits = (uint32_t)((uint32_t)sp[-2].bits << ((uint32_t)sp[-1].bits & 31u)); sp--; NEXT(); }
+    OP_CASE(I32_SHR_S)  { sp[-2].bits = (uint32_t)((int32_t)(uint32_t)sp[-2].bits >> ((uint32_t)sp[-1].bits & 31u)); sp--; NEXT(); }
+    OP_CASE(I32_SHR_U)  { sp[-2].bits = (uint32_t)sp[-2].bits >> ((uint32_t)sp[-1].bits & 31u); sp--; NEXT(); }
+    OP_CASE(I32_ROTL)   {
+        uint32_t b = (uint32_t)sp[-1].bits & 31u;
+        uint32_t a = (uint32_t)sp[-2].bits;
+        sp[-2].bits = b ? ((a << b) | (a >> (32u - b))) : a;
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I32_ROTR)   {
+        uint32_t b = (uint32_t)sp[-1].bits & 31u;
+        uint32_t a = (uint32_t)sp[-2].bits;
+        sp[-2].bits = b ? ((a >> b) | (a << (32u - b))) : a;
+        sp--;
+        NEXT();
+    }
+
+    // i64 arithmetic & bitwise
+    OP_CASE(I64_CLZ)    { sp[-1].bits = tc_clz64(sp[-1].bits); NEXT(); }
+    OP_CASE(I64_CTZ)    { sp[-1].bits = tc_ctz64(sp[-1].bits); NEXT(); }
+    OP_CASE(I64_POPCNT) { sp[-1].bits = tc_popcnt64(sp[-1].bits); NEXT(); }
+    OP_CASE(I64_ADD)    { sp[-2].bits = sp[-2].bits + sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I64_SUB)    { sp[-2].bits = sp[-2].bits - sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I64_MUL)    { sp[-2].bits = sp[-2].bits * sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I64_DIV_S)  {
+        int64_t b = (int64_t)sp[-1].bits;
+        int64_t a = (int64_t)sp[-2].bits;
+        if (TC_UNLIKELY(b == 0 || (a == INT64_MIN && b == -1))) { set_err("wasm trap: i64.div_s"); goto trap_poison; }
+        sp[-2].bits = (uint64_t)(a / b);
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I64_DIV_U)  {
+        uint64_t b = sp[-1].bits;
+        uint64_t a = sp[-2].bits;
+        if (TC_UNLIKELY(b == 0ULL)) { set_err("wasm trap: i64.div_u"); goto trap_poison; }
+        sp[-2].bits = a / b;
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I64_REM_S)  {
+        int64_t b = (int64_t)sp[-1].bits;
+        int64_t a = (int64_t)sp[-2].bits;
+        if (TC_UNLIKELY(b == 0)) { set_err("wasm trap: i64.rem_s"); goto trap_poison; }
+        sp[-2].bits = (uint64_t)((a == INT64_MIN && b == -1) ? 0 : (a % b));
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I64_REM_U)  {
+        uint64_t b = sp[-1].bits;
+        uint64_t a = sp[-2].bits;
+        if (TC_UNLIKELY(b == 0ULL)) { set_err("wasm trap: i64.rem_u"); goto trap_poison; }
+        sp[-2].bits = a % b;
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I64_AND)    { sp[-2].bits = sp[-2].bits & sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I64_OR)     { sp[-2].bits = sp[-2].bits | sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I64_XOR)    { sp[-2].bits = sp[-2].bits ^ sp[-1].bits; sp--; NEXT(); }
+    OP_CASE(I64_SHL)    { sp[-2].bits = sp[-2].bits << (sp[-1].bits & 63u); sp--; NEXT(); }
+    OP_CASE(I64_SHR_S)  { sp[-2].bits = (uint64_t)((int64_t)sp[-2].bits >> (sp[-1].bits & 63u)); sp--; NEXT(); }
+    OP_CASE(I64_SHR_U)  { sp[-2].bits = sp[-2].bits >> (sp[-1].bits & 63u); sp--; NEXT(); }
+    OP_CASE(I64_ROTL)   {
+        uint64_t b = sp[-1].bits & 63u;
+        uint64_t a = sp[-2].bits;
+        sp[-2].bits = b ? ((a << b) | (a >> (64u - b))) : a;
+        sp--;
+        NEXT();
+    }
+    OP_CASE(I64_ROTR)   {
+        uint64_t b = sp[-1].bits & 63u;
+        uint64_t a = sp[-2].bits;
+        sp[-2].bits = b ? ((a >> b) | (a << (64u - b))) : a;
+        sp--;
+        NEXT();
+    }
+
+    // f32 unary & binary
+    OP_CASE(F32_ABS)      { sp[-1].bits = (uint32_t)sp[-1].bits & 0x7FFFFFFFu; NEXT(); }
+    OP_CASE(F32_NEG)      { sp[-1].bits = (uint32_t)sp[-1].bits ^ 0x80000000u; NEXT(); }
+    OP_CASE(F32_CEIL)     { sp[-1] = w_f32(ceilf(as_f32(sp[-1]))); NEXT(); }
+    OP_CASE(F32_FLOOR)    { sp[-1] = w_f32(floorf(as_f32(sp[-1]))); NEXT(); }
+    OP_CASE(F32_TRUNC)    { sp[-1] = w_f32(truncf(as_f32(sp[-1]))); NEXT(); }
+    OP_CASE(F32_NEAREST)  { sp[-1] = w_f32(wasm_nearest_f32(as_f32(sp[-1]))); NEXT(); }
+    OP_CASE(F32_SQRT)     { sp[-1] = w_f32(sqrtf(as_f32(sp[-1]))); NEXT(); }
+    OP_CASE(F32_ADD)      { sp[-2] = w_f32(as_f32(sp[-2]) + as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_SUB)      { sp[-2] = w_f32(as_f32(sp[-2]) - as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_MUL)      { sp[-2] = w_f32(as_f32(sp[-2]) * as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_DIV)      { sp[-2] = w_f32(as_f32(sp[-2]) / as_f32(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F32_MIN)      { sp[-2] = wasm_f32_min(sp[-2], sp[-1]); sp--; NEXT(); }
+    OP_CASE(F32_MAX)      { sp[-2] = wasm_f32_max(sp[-2], sp[-1]); sp--; NEXT(); }
+    OP_CASE(F32_COPYSIGN) { sp[-2].bits = ((uint32_t)sp[-2].bits & 0x7FFFFFFFu) | ((uint32_t)sp[-1].bits & 0x80000000u); sp--; NEXT(); }
+
+    // f64 unary & binary
+    OP_CASE(F64_ABS)      { sp[-1].bits = sp[-1].bits & 0x7FFFFFFFFFFFFFFFULL; NEXT(); }
+    OP_CASE(F64_NEG)      { sp[-1].bits = sp[-1].bits ^ 0x8000000000000000ULL; NEXT(); }
+    OP_CASE(F64_CEIL)     { sp[-1] = w_f64(ceil(as_f64(sp[-1]))); NEXT(); }
+    OP_CASE(F64_FLOOR)    { sp[-1] = w_f64(floor(as_f64(sp[-1]))); NEXT(); }
+    OP_CASE(F64_TRUNC)    { sp[-1] = w_f64(trunc(as_f64(sp[-1]))); NEXT(); }
+    OP_CASE(F64_NEAREST)  { sp[-1] = w_f64(wasm_nearest_f64(as_f64(sp[-1]))); NEXT(); }
+    OP_CASE(F64_SQRT)     { sp[-1] = w_f64(sqrt(as_f64(sp[-1]))); NEXT(); }
+    OP_CASE(F64_ADD)      { sp[-2] = w_f64(as_f64(sp[-2]) + as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_SUB)      { sp[-2] = w_f64(as_f64(sp[-2]) - as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_MUL)      { sp[-2] = w_f64(as_f64(sp[-2]) * as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_DIV)      { sp[-2] = w_f64(as_f64(sp[-2]) / as_f64(sp[-1])); sp--; NEXT(); }
+    OP_CASE(F64_MIN)      { sp[-2] = wasm_f64_min(sp[-2], sp[-1]); sp--; NEXT(); }
+    OP_CASE(F64_MAX)      { sp[-2] = wasm_f64_max(sp[-2], sp[-1]); sp--; NEXT(); }
+    OP_CASE(F64_COPYSIGN) { sp[-2].bits = (sp[-2].bits & 0x7FFFFFFFFFFFFFFFULL) | (sp[-1].bits & 0x8000000000000000ULL); sp--; NEXT(); }
+
+    // Conversions, truncations & sign extensions
+    OP_CASE(I32_WRAP_I64) { sp[-1].bits = (uint32_t)sp[-1].bits; NEXT(); }
+    OP_CASE(I32_TRUNC_F32_S) {
+        float a = as_f32(sp[-1]);
+        if (TC_UNLIKELY(isnan(a) || a >= 2147483648.0f || a < -2147483648.0f)) { set_err("wasm trap: i32.trunc_f32_s"); goto trap_poison; }
+        sp[-1].bits = (uint32_t)(int32_t)a;
+        NEXT();
+    }
+    OP_CASE(I32_TRUNC_F32_U) {
+        float a = as_f32(sp[-1]);
+        if (TC_UNLIKELY(isnan(a) || a >= 4294967296.0f || a <= -1.0f)) { set_err("wasm trap: i32.trunc_f32_u"); goto trap_poison; }
+        sp[-1].bits = (uint32_t)a;
+        NEXT();
+    }
+    OP_CASE(I32_TRUNC_F64_S) {
+        double a = as_f64(sp[-1]);
+        if (TC_UNLIKELY(isnan(a) || a >= 2147483648.0 || a <= -2147483649.0)) { set_err("wasm trap: i32.trunc_f64_s"); goto trap_poison; }
+        sp[-1].bits = (uint32_t)(int32_t)a;
+        NEXT();
+    }
+    OP_CASE(I32_TRUNC_F64_U) {
+        double a = as_f64(sp[-1]);
+        if (TC_UNLIKELY(isnan(a) || a >= 4294967296.0 || a <= -1.0)) { set_err("wasm trap: i32.trunc_f64_u"); goto trap_poison; }
+        sp[-1].bits = (uint32_t)a;
+        NEXT();
+    }
+    OP_CASE(I64_EXTEND_I32_S) { sp[-1].bits = (uint64_t)(int64_t)(int32_t)(uint32_t)sp[-1].bits; NEXT(); }
+    OP_CASE(I64_EXTEND_I32_U) { sp[-1].bits = (uint64_t)(uint32_t)sp[-1].bits; NEXT(); }
+    OP_CASE(I64_TRUNC_F32_S) {
+        float a = as_f32(sp[-1]);
+        if (TC_UNLIKELY(isnan(a) || a >= 9223372036854775808.0f || a < -9223372036854775808.0f)) { set_err("wasm trap: i64.trunc_f32_s"); goto trap_poison; }
+        sp[-1].bits = (uint64_t)(int64_t)a;
+        NEXT();
+    }
+    OP_CASE(I64_TRUNC_F32_U) {
+        float a = as_f32(sp[-1]);
+        if (TC_UNLIKELY(isnan(a) || a >= 18446744073709551616.0f || a <= -1.0f)) { set_err("wasm trap: i64.trunc_f32_u"); goto trap_poison; }
+        sp[-1].bits = (uint64_t)a;
+        NEXT();
+    }
+    OP_CASE(I64_TRUNC_F64_S) {
+        double a = as_f64(sp[-1]);
+        if (TC_UNLIKELY(isnan(a) || a >= 9223372036854775808.0 || a < -9223372036854775808.0)) { set_err("wasm trap: i64.trunc_f64_s"); goto trap_poison; }
+        sp[-1].bits = (uint64_t)(int64_t)a;
+        NEXT();
+    }
+    OP_CASE(I64_TRUNC_F64_U) {
+        double a = as_f64(sp[-1]);
+        if (TC_UNLIKELY(isnan(a) || a >= 18446744073709551616.0 || a <= -1.0)) { set_err("wasm trap: i64.trunc_f64_u"); goto trap_poison; }
+        sp[-1].bits = (uint64_t)a;
+        NEXT();
+    }
+    OP_CASE(F32_CONVERT_I32_S) { sp[-1] = w_f32((float)(int32_t)(uint32_t)sp[-1].bits); NEXT(); }
+    OP_CASE(F32_CONVERT_I32_U) { sp[-1] = w_f32((float)(uint32_t)sp[-1].bits); NEXT(); }
+    OP_CASE(F32_CONVERT_I64_S) { sp[-1] = w_f32((float)(int64_t)sp[-1].bits); NEXT(); }
+    OP_CASE(F32_CONVERT_I64_U) { sp[-1] = w_f32((float)sp[-1].bits); NEXT(); }
+    OP_CASE(F32_DEMOTE_F64)    { sp[-1] = w_f32((float)as_f64(sp[-1])); NEXT(); }
+    OP_CASE(F64_CONVERT_I32_S) { sp[-1] = w_f64((double)(int32_t)(uint32_t)sp[-1].bits); NEXT(); }
+    OP_CASE(F64_CONVERT_I32_U) { sp[-1] = w_f64((double)(uint32_t)sp[-1].bits); NEXT(); }
+    OP_CASE(F64_CONVERT_I64_S) { sp[-1] = w_f64((double)(int64_t)sp[-1].bits); NEXT(); }
+    OP_CASE(F64_CONVERT_I64_U) { sp[-1] = w_f64((double)sp[-1].bits); NEXT(); }
+    OP_CASE(F64_PROMOTE_F32)   { sp[-1] = w_f64((double)as_f32(sp[-1])); NEXT(); }
+    OP_CASE(I32_EXTEND8_S)     { sp[-1].bits = (uint32_t)(int32_t)(int8_t)sp[-1].bits; NEXT(); }
+    OP_CASE(I32_EXTEND16_S)    { sp[-1].bits = (uint32_t)(int32_t)(int16_t)sp[-1].bits; NEXT(); }
+    OP_CASE(I64_EXTEND8_S)     { sp[-1].bits = (uint64_t)(int64_t)(int8_t)sp[-1].bits; NEXT(); }
+    OP_CASE(I64_EXTEND16_S)    { sp[-1].bits = (uint64_t)(int64_t)(int16_t)sp[-1].bits; NEXT(); }
+    OP_CASE(I64_EXTEND32_S)    { sp[-1].bits = (uint64_t)(int64_t)(int32_t)sp[-1].bits; NEXT(); }
+
+    OP_CASE(REF_IS_NULL) {
+        sp[-1].bits = ((uint32_t)sp[-1].bits == 0xFFFFFFFFu);
+        NEXT();
+    }
+
+    // 0xFC saturating truncations
+    OP_CASE(I32_TRUNC_SAT_F32_S) {
+        float a = as_f32(sp[-1]);
+        int32_t r = isnan(a) ? 0 : (a >= 2147483648.0f ? INT32_MAX : (a <= -2147483648.0f ? INT32_MIN : (int32_t)a));
+        sp[-1].bits = (uint32_t)r;
+        NEXT();
+    }
+    OP_CASE(I32_TRUNC_SAT_F32_U) {
+        float a = as_f32(sp[-1]);
+        uint32_t r = (isnan(a) || a <= 0.0f) ? 0u : (a >= 4294967296.0f ? UINT32_MAX : (uint32_t)a);
+        sp[-1].bits = r;
+        NEXT();
+    }
+    OP_CASE(I32_TRUNC_SAT_F64_S) {
+        double a = as_f64(sp[-1]);
+        int32_t r = isnan(a) ? 0 : (a >= 2147483648.0 ? INT32_MAX : (a <= -2147483648.0 ? INT32_MIN : (int32_t)a));
+        sp[-1].bits = (uint32_t)r;
+        NEXT();
+    }
+    OP_CASE(I32_TRUNC_SAT_F64_U) {
+        double a = as_f64(sp[-1]);
+        uint32_t r = (isnan(a) || a <= 0.0) ? 0u : (a >= 4294967296.0 ? UINT32_MAX : (uint32_t)a);
+        sp[-1].bits = r;
+        NEXT();
+    }
+    OP_CASE(I64_TRUNC_SAT_F32_S) {
+        float a = as_f32(sp[-1]);
+        int64_t r = isnan(a) ? 0 : (a >= 9223372036854775808.0f ? INT64_MAX : (a <= -9223372036854775808.0f ? INT64_MIN : (int64_t)a));
+        sp[-1].bits = (uint64_t)r;
+        NEXT();
+    }
+    OP_CASE(I64_TRUNC_SAT_F32_U) {
+        float a = as_f32(sp[-1]);
+        uint64_t r = (isnan(a) || a <= 0.0f) ? 0ULL : (a >= 18446744073709551616.0f ? UINT64_MAX : (uint64_t)a);
+        sp[-1].bits = r;
+        NEXT();
+    }
+    OP_CASE(I64_TRUNC_SAT_F64_S) {
+        double a = as_f64(sp[-1]);
+        int64_t r = isnan(a) ? 0 : (a >= 9223372036854775808.0 ? INT64_MAX : (a <= -9223372036854775808.0 ? INT64_MIN : (int64_t)a));
+        sp[-1].bits = (uint64_t)r;
+        NEXT();
+    }
+    OP_CASE(I64_TRUNC_SAT_F64_U) {
+        double a = as_f64(sp[-1]);
+        uint64_t r = (isnan(a) || a <= 0.0) ? 0ULL : (a >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)a);
+        sp[-1].bits = r;
+        NEXT();
+    }
+
+    // 0xFC bulk memory & table operations
+    OP_CASE(MEMORY_INIT) {
+        uint32_t di = ins.imm.u32;
+        uint32_t n = (uint32_t)sp[-1].bits;
+        uint32_t s = (uint32_t)sp[-2].bits;
+        uint32_t d = (uint32_t)sp[-3].bits;
+        sp -= 3;
+        if (TC_UNLIKELY(di >= inst->ndata)) { set_err("memory.init bad seg"); goto trap_poison; }
+        uint32_t slen = inst->data_segs[di].dropped ? 0u : inst->data_segs[di].len;
+        if (TC_UNLIKELY(s > slen || n > slen - s || (uint64_t)d + (uint64_t)n > mem_size)) {
+            set_err("memory.init oob");
+            goto trap_poison;
+        }
+        if (n > 0u) memcpy(mem_base + d, inst->data_segs[di].bytes + s, n);
+        NEXT();
+    }
+    OP_CASE(DATA_DROP) {
+        if (ins.imm.u32 < inst->ndata) inst->data_segs[ins.imm.u32].dropped = 1;
+        NEXT();
+    }
+    OP_CASE(MEMORY_COPY) {
+        uint32_t n = (uint32_t)sp[-1].bits;
+        uint32_t s = (uint32_t)sp[-2].bits;
+        uint32_t d = (uint32_t)sp[-3].bits;
+        sp -= 3;
+        if (TC_UNLIKELY((uint64_t)s + (uint64_t)n > mem_size || (uint64_t)d + (uint64_t)n > mem_size)) {
+            set_err("memory.copy oob");
+            goto trap_poison;
+        }
+        if (n > 0u) memmove(mem_base + d, mem_base + s, n);
+        NEXT();
+    }
+    OP_CASE(MEMORY_FILL) {
+        uint32_t n = (uint32_t)sp[-1].bits;
+        uint8_t val = (uint8_t)sp[-2].bits;
+        uint32_t d = (uint32_t)sp[-3].bits;
+        sp -= 3;
+        if (TC_UNLIKELY((uint64_t)d + (uint64_t)n > mem_size)) {
+            set_err("memory.fill oob");
+            goto trap_poison;
+        }
+        if (n > 0u) memset(mem_base + d, val, n);
+        NEXT();
+    }
+    OP_CASE(TABLE_INIT) {
+        uint32_t ei = ins.imm.u32;
+        uint32_t n = (uint32_t)sp[-1].bits;
+        uint32_t s = (uint32_t)sp[-2].bits;
+        uint32_t d = (uint32_t)sp[-3].bits;
+        sp -= 3;
+        if (TC_UNLIKELY(ei >= inst->nelems)) { set_err("table.init bad elem"); goto trap_poison; }
+        uint32_t elen = inst->elem_segs[ei].dropped ? 0u : inst->elem_segs[ei].len;
+        if (TC_UNLIKELY(s > elen || n > elen - s || d > inst->table_len || n > inst->table_len - d)) {
+            set_err("table.init oob");
+            goto trap_poison;
+        }
+        if (n > 0u) memcpy(inst->table + d, inst->elem_segs[ei].funcs + s, (size_t)n * sizeof(uint32_t));
+        NEXT();
+    }
+    OP_CASE(ELEM_DROP) {
+        if (ins.imm.u32 < inst->nelems) inst->elem_segs[ins.imm.u32].dropped = 1;
+        NEXT();
+    }
+    OP_CASE(TABLE_COPY) {
+        uint32_t n = (uint32_t)sp[-1].bits;
+        uint32_t s = (uint32_t)sp[-2].bits;
+        uint32_t d = (uint32_t)sp[-3].bits;
+        sp -= 3;
+        if (TC_UNLIKELY(s > inst->table_len || n > inst->table_len - s || d > inst->table_len || n > inst->table_len - d)) {
+            set_err("table.copy oob");
+            goto trap_poison;
+        }
+        if (n > 0u) memmove(inst->table + d, inst->table + s, (size_t)n * sizeof(uint32_t));
+        NEXT();
+    }
+    OP_CASE(TABLE_GROW) {
+        uint32_t n = (uint32_t)sp[-1].bits;
+        uint32_t init_v = (uint32_t)sp[-2].bits;
+        sp -= 1;
+        uint32_t old_l = inst->table_len;
+        uint64_t new_l = (uint64_t)old_l + (uint64_t)n;
+        if (new_l > inst->table_max || new_l > 1048576u) {
+            sp[-1].bits = (uint32_t)-1;
+        } else {
+            uint32_t *nt = (uint32_t *)realloc(inst->table, (size_t)(new_l ? new_l : 1u) * sizeof(uint32_t));
+            if (!nt) {
+                sp[-1].bits = (uint32_t)-1;
+            } else {
+                for (uint32_t i = old_l; i < (uint32_t)new_l; i++) nt[i] = init_v;
+                inst->table = nt;
+                inst->table_len = (uint32_t)new_l;
+                sp[-1].bits = old_l;
+            }
+        }
+        NEXT();
+    }
+    OP_CASE(TABLE_SIZE) {
+        (*sp++).bits = inst->table_len;
+        NEXT();
+    }
+    OP_CASE(TABLE_FILL) {
+        uint32_t n = (uint32_t)sp[-1].bits;
+        uint32_t val = (uint32_t)sp[-2].bits;
+        uint32_t d = (uint32_t)sp[-3].bits;
+        sp -= 3;
+        if (TC_UNLIKELY(d > inst->table_len || n > inst->table_len - d)) {
+            set_err("table.fill oob");
+            goto trap_poison;
+        }
+        for (uint32_t i = 0; i < n; i++) inst->table[d + i] = val;
+        NEXT();
+    }
+
+#if !TC_USE_COMPUTED_GOTO
+    default:
+        set_err("internal wasm dispatch error");
+        goto trap_poison;
+    }
+#endif
+
+trap_oob_load:
+    set_err("wasm trap: oob load");
+    goto trap_poison;
+
+trap_oob_store:
+    set_err("wasm trap: oob store");
+
+trap_poison:
+    inst->sp = (uint32_t)(sp - inst->stack);
+    inst->fuel_used = fuel_used;
+    inst->running = 0;
+    inst->poisoned = 1;
+    return -1;
+
+#undef METER_FUEL
+#undef NEXT
+#undef OP_CASE
+}
+
 static int run_loop(WasmInst *inst) {
-    while (inst->running && inst->fp > 0) {
-        if (++inst->fuel_used > inst->fuel_limit) {
-            inst->running = 0;
-            set_err("wasm fuel limit exceeded");
-            return -1;
-        }
-        if (inst->deadline_ns != 0 && (inst->fuel_used & 4095ULL) == 0ULL) {
-            if (host_monotonic_or_wall_ns(1) >= inst->deadline_ns) {
-                inst->running = 0;
-                set_err("wasm wall-clock timeout exceeded");
-                return -1;
-            }
-        }
-        WFrame *fr = &inst->frames[inst->fp - 1];
-        WFunc *fn = &inst->funcs[fr->func_idx];
-        const uint8_t *code = fn->code;
-        uint32_t clen = fn->code_len;
-        if (fr->pc >= clen) {
-            inst->running = 0;
-            set_err("unexpected end of wasm code");
-            return -1;
-        }
-        if (inst->sp + 2u >= TC_WASM_STACK_CAP) {
-            inst->running = 0;
-            set_err("wasm operand stack overflow");
-            return -1;
-        }
-        uint8_t op = code[fr->pc++];
-        int ok = 1;
-        switch (op) {
-            case 0x00: // unreachable
-                inst->running = 0; set_err("wasm trap: unreachable"); return -1;
-            case 0x01: // nop
-                break;
-            case 0x02: { // block
-                int64_t bt = read_leb_i64(code, clen, &fr->pc, &ok);
-                if (!ok || inst->lbp >= TC_WASM_LABELS_CAP) { set_err("label overflow"); return -1; }
-                const WBranchEntry *be = lookup_branch(fn, fr->pc);
-                uint32_t end_pc = be ? be->end_pc : clen;
-                uint32_t np = 0, nr = 0;
-                block_param_result_arity(inst, bt, &np, &nr);
-                WLabel *lb = &inst->labels[inst->lbp++];
-                lb->pc = fr->pc; lb->end_pc = end_pc; lb->cont_pc = end_pc;
-                lb->sp_base = inst->sp >= np ? (inst->sp - np) : 0;
-                lb->br_arity = nr; lb->kind = 0;
-                break;
-            }
-            case 0x03: { // loop
-                int64_t bt = read_leb_i64(code, clen, &fr->pc, &ok);
-                if (!ok || inst->lbp >= TC_WASM_LABELS_CAP) { set_err("label overflow"); return -1; }
-                const WBranchEntry *be = lookup_branch(fn, fr->pc);
-                uint32_t end_pc = be ? be->end_pc : clen;
-                uint32_t np = 0, nr = 0;
-                block_param_result_arity(inst, bt, &np, &nr);
-                WLabel *lb = &inst->labels[inst->lbp++];
-                lb->pc = fr->pc; lb->end_pc = end_pc; lb->cont_pc = fr->pc;
-                lb->sp_base = inst->sp >= np ? (inst->sp - np) : 0;
-                lb->br_arity = np; lb->kind = 1;
-                break;
-            }
-            case 0x04: { // if
-                int64_t bt = read_leb_i64(code, clen, &fr->pc, &ok);
-                if (!ok || inst->sp == 0 || inst->lbp >= TC_WASM_LABELS_CAP) { set_err("if underflow"); return -1; }
-                int32_t cond = as_i32(inst->stack[--inst->sp]);
-                const WBranchEntry *be = lookup_branch(fn, fr->pc);
-                uint32_t end_pc = be ? be->end_pc : clen;
-                uint32_t else_pc = be ? be->else_pc : 0;
-                uint32_t np = 0, nr = 0;
-                block_param_result_arity(inst, bt, &np, &nr);
-                if (cond) {
-                    WLabel *lb = &inst->labels[inst->lbp++];
-                    lb->pc = fr->pc; lb->end_pc = end_pc; lb->cont_pc = end_pc;
-                    lb->sp_base = inst->sp >= np ? (inst->sp - np) : 0;
-                    lb->br_arity = nr; lb->kind = 2;
-                } else if (else_pc > 0 && else_pc < end_pc) {
-                    fr->pc = else_pc;
-                    WLabel *lb = &inst->labels[inst->lbp++];
-                    lb->pc = else_pc; lb->end_pc = end_pc; lb->cont_pc = end_pc;
-                    lb->sp_base = inst->sp >= np ? (inst->sp - np) : 0;
-                    lb->br_arity = nr; lb->kind = 2;
-                } else {
-                    fr->pc = end_pc;
-                }
-                break;
-            }
-            case 0x05: { // else
-                if (inst->lbp <= fr->lb_base) { set_err("misplaced else"); return -1; }
-                WLabel lb = inst->labels[--inst->lbp];
-                fr->pc = lb.end_pc;
-                break;
-            }
-            case 0x0B: { // end
-                if (inst->lbp > fr->lb_base) {
-                    inst->lbp--;
-                } else {
-                    uint32_t nr = fr->nresults;
-                    WVal res_tmp[64];
-                    if (nr > 64 || inst->sp < nr) { set_err("return stack mismatch"); return -1; }
-                    for (uint32_t i = 0; i < nr; i++) res_tmp[nr - 1 - i] = inst->stack[--inst->sp];
-                    inst->sp = fr->sp_base;
-                    inst->lp = fr->lp_base;
-                    inst->lbp = fr->lb_base;
-                    inst->fp--;
-                    for (uint32_t i = 0; i < nr; i++) inst->stack[inst->sp++] = res_tmp[i];
-                }
-                break;
-            }
-            case 0x0C: // br
-            case 0x0D: { // br_if
-                uint32_t depth = read_leb_u32(code, clen, &fr->pc, &ok);
-                if (!ok) { set_err("bad br depth"); return -1; }
-                int do_br = 1;
-                if (op == 0x0D) {
-                    if (inst->sp == 0) { set_err("br_if underflow"); return -1; }
-                    do_br = (as_i32(inst->stack[--inst->sp]) != 0);
-                }
-                if (do_br) {
-                    if (!do_branch(inst, fr, depth)) { inst->running = 0; return -1; }
-                }
-                break;
-            }
-            case 0x0E: { // br_table
-                uint32_t cnt = read_leb_u32(code, clen, &fr->pc, &ok);
-                if (!ok || inst->sp == 0) { set_err("bad br_table"); return -1; }
-                uint32_t idx = as_u32(inst->stack[--inst->sp]);
-                uint32_t depth = 0;
-                for (uint32_t i = 0; i <= cnt && ok; i++) {
-                    uint32_t d = read_leb_u32(code, clen, &fr->pc, &ok);
-                    if (i == idx || (idx >= cnt && i == cnt)) depth = d;
-                }
-                if (!ok) { set_err("bad br_table targets"); return -1; }
-                if (!do_branch(inst, fr, depth)) { inst->running = 0; return -1; }
-                break;
-            }
-            case 0x0F: { // return
-                uint32_t nr = fr->nresults;
-                WVal res_tmp[64];
-                if (nr > 64 || inst->sp < nr) { set_err("return underflow"); return -1; }
-                for (uint32_t i = 0; i < nr; i++) res_tmp[nr - 1 - i] = inst->stack[--inst->sp];
-                inst->sp = fr->sp_base; inst->lp = fr->lp_base; inst->lbp = fr->lb_base; inst->fp--;
-                for (uint32_t i = 0; i < nr; i++) inst->stack[inst->sp++] = res_tmp[i];
-                break;
-            }
-            case 0x10: // call
-            case 0x11: { // call_indirect
-                uint32_t fidx = 0;
-                if (op == 0x10) {
-                    fidx = read_leb_u32(code, clen, &fr->pc, &ok);
-                } else {
-                    uint32_t expect_ty = read_leb_u32(code, clen, &fr->pc, &ok);
-                    (void)read_leb_u32(code, clen, &fr->pc, &ok); // table_idx
-                    if (!ok || inst->sp == 0) { set_err("call_indirect underflow"); return -1; }
-                    uint32_t elem = as_u32(inst->stack[--inst->sp]);
-                    if (elem >= inst->table_len || inst->table[elem] == 0xFFFFFFFFu) {
-                        inst->running = 0; set_err("wasm trap: invalid indirect call index"); return -1;
-                    }
-                    fidx = inst->table[elem];
-                    if (fidx >= inst->nfuncs || expect_ty >= inst->ntypes ||
-                        !types_equal(&inst->types[expect_ty], &inst->types[inst->funcs[fidx].type_idx])) {
-                        inst->running = 0; set_err("wasm trap: indirect call type mismatch"); return -1;
-                    }
-                }
-                if (!ok || fidx >= inst->nfuncs) { inst->running = 0; set_err("bad call target"); return -1; }
-                WFunc *cf = &inst->funcs[fidx];
-                WType *cty = &inst->types[cf->type_idx];
-                if (inst->sp < cty->nparams) { inst->running = 0; set_err("call arg underflow"); return -1; }
-                WVal args[64];
-                if (cty->nparams > 64) { inst->running = 0; set_err("too many call args"); return -1; }
-                for (uint32_t i = 0; i < cty->nparams; i++) args[cty->nparams - 1 - i] = inst->stack[--inst->sp];
-                if (cf->is_import) {
-                    if (cf->imp_kind == IMP_HOST_CALL) {
-                        if (cty->nparams < 4) { inst->running = 0; set_err("tc_host_call needs 4 args"); return -1; }
-                        inst->pending_req_ptr = as_i32(args[0]);
-                        inst->pending_req_len = as_i32(args[1]);
-                        inst->pending_resp_ptr = as_i32(args[2]);
-                        inst->pending_resp_cap = as_i32(args[3]);
-                        inst->yielded_host = 1;
-                        return 1;
-                    }
-                    WVal rv = {0}; int has_rv = 0;
-                    if (!exec_wasi(inst, cf->imp_kind, cty->nparams, args, &rv, &has_rv)) {
-                        inst->running = 0;
-                        return -1;
-                    }
-                    if (!inst->running) return 0; // proc_exit
-                    if (has_rv && cty->nresults > 0) inst->stack[inst->sp++] = rv;
-                } else {
-                    if (!push_frame(inst, fidx, args)) { inst->running = 0; return -1; }
-                }
-                break;
-            }
-            case 0x1A: // drop
-                if (inst->sp > 0) inst->sp--;
-                break;
-            case 0x1B: // select
-            case 0x1C: { // select t*
-                if (op == 0x1C) {
-                    uint32_t n = read_leb_u32(code, clen, &fr->pc, &ok);
-                    fr->pc += n;
-                }
-                if (inst->sp < 3) { set_err("select underflow"); return -1; }
-                int32_t c = as_i32(inst->stack[--inst->sp]);
-                WVal b = inst->stack[--inst->sp];
-                WVal a = inst->stack[--inst->sp];
-                inst->stack[inst->sp++] = c ? a : b;
-                break;
-            }
-            case 0x20: { uint32_t i = read_leb_u32(code, clen, &fr->pc, &ok); inst->stack[inst->sp++] = inst->locals[fr->lp_base + i]; break; }
-            case 0x21: { uint32_t i = read_leb_u32(code, clen, &fr->pc, &ok); inst->locals[fr->lp_base + i] = inst->stack[--inst->sp]; break; }
-            case 0x22: { uint32_t i = read_leb_u32(code, clen, &fr->pc, &ok); inst->locals[fr->lp_base + i] = inst->stack[inst->sp - 1]; break; }
-            case 0x23: { uint32_t i = read_leb_u32(code, clen, &fr->pc, &ok); if (i < inst->nglobals) inst->stack[inst->sp++] = inst->globals[i].val; break; }
-            case 0x24: { uint32_t i = read_leb_u32(code, clen, &fr->pc, &ok); if (i < inst->nglobals) inst->globals[i].val = inst->stack[--inst->sp]; break; }
-            case 0x25: { // table.get
-                (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                uint32_t idx = as_u32(inst->stack[--inst->sp]);
-                if (idx >= inst->table_len) { inst->running = 0; set_err("table.get oob"); return -1; }
-                inst->stack[inst->sp++] = w_u32(inst->table[idx]);
-                break;
-            }
-            case 0x26: { // table.set
-                (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                uint32_t val = as_u32(inst->stack[--inst->sp]);
-                uint32_t idx = as_u32(inst->stack[--inst->sp]);
-                if (idx >= inst->table_len) { inst->running = 0; set_err("table.set oob"); return -1; }
-                inst->table[idx] = val;
-                break;
-            }
-            case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
-            case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: {
-                (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                uint32_t off = read_leb_u32(code, clen, &fr->pc, &ok);
-                uint64_t addr = (uint64_t)as_u32(inst->stack[--inst->sp]) + (uint64_t)off;
-                uint32_t sz = (op == 0x29 || op == 0x2B) ? 8 : (op == 0x28 || op == 0x2A || op == 0x34 || op == 0x35) ? 4 : (op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31) ? 1 : 2;
-                if (!mem_bounds_ok(inst, addr, sz)) { inst->running = 0; set_err("wasm trap: oob load"); return -1; }
-                const uint8_t *p = inst->mem + addr;
-                switch (op) {
-                    case 0x28: case 0x2A: { uint32_t u; memcpy(&u, p, 4); inst->stack[inst->sp++] = w_u32(u); break; }
-                    case 0x29: case 0x2B: { uint64_t u; memcpy(&u, p, 8); inst->stack[inst->sp++] = w_u64(u); break; }
-                    case 0x2C: inst->stack[inst->sp++] = w_i32((int8_t)p[0]); break;
-                    case 0x2D: inst->stack[inst->sp++] = w_u32(p[0]); break;
-                    case 0x2E: { int16_t s; memcpy(&s, p, 2); inst->stack[inst->sp++] = w_i32(s); break; }
-                    case 0x2F: { uint16_t u; memcpy(&u, p, 2); inst->stack[inst->sp++] = w_u32(u); break; }
-                    case 0x30: inst->stack[inst->sp++] = w_i64((int8_t)p[0]); break;
-                    case 0x31: inst->stack[inst->sp++] = w_u64(p[0]); break;
-                    case 0x32: { int16_t s; memcpy(&s, p, 2); inst->stack[inst->sp++] = w_i64(s); break; }
-                    case 0x33: { uint16_t u; memcpy(&u, p, 2); inst->stack[inst->sp++] = w_u64(u); break; }
-                    case 0x34: { int32_t s; memcpy(&s, p, 4); inst->stack[inst->sp++] = w_i64(s); break; }
-                    case 0x35: { uint32_t u; memcpy(&u, p, 4); inst->stack[inst->sp++] = w_u64(u); break; }
-                }
-                break;
-            }
-            case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: {
-                (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                uint32_t off = read_leb_u32(code, clen, &fr->pc, &ok);
-                WVal v = inst->stack[--inst->sp];
-                uint64_t addr = (uint64_t)as_u32(inst->stack[--inst->sp]) + (uint64_t)off;
-                uint32_t sz = (op == 0x37 || op == 0x39) ? 8 : (op == 0x36 || op == 0x38 || op == 0x3E) ? 4 : (op == 0x3A || op == 0x3C) ? 1 : 2;
-                if (!mem_bounds_ok(inst, addr, sz)) { inst->running = 0; set_err("wasm trap: oob store"); return -1; }
-                memcpy(inst->mem + addr, &v.bits, sz);
-                break;
-            }
-            case 0x3F: (void)read_leb_u32(code, clen, &fr->pc, &ok); inst->stack[inst->sp++] = w_u32(inst->mem_pages); break;
-            case 0x40: {
-                (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                uint32_t d = as_u32(inst->stack[--inst->sp]);
-                int32_t oldp = -1;
-                mem_grow(inst, d, &oldp);
-                inst->stack[inst->sp++] = w_i32(oldp);
-                break;
-            }
-            case 0x41: inst->stack[inst->sp++] = w_i32(read_leb_i32(code, clen, &fr->pc, &ok)); break;
-            case 0x42: inst->stack[inst->sp++] = w_i64(read_leb_i64(code, clen, &fr->pc, &ok)); break;
-            case 0x43: { uint32_t u; memcpy(&u, code + fr->pc, 4); fr->pc += 4; inst->stack[inst->sp++] = w_u32(u); break; }
-            case 0x44: { uint64_t u; memcpy(&u, code + fr->pc, 8); fr->pc += 8; inst->stack[inst->sp++] = w_u64(u); break; }
-
-            // i32 comparisons
-            case 0x45: { int32_t a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a == 0); break; }
-            case 0x46: { int32_t b = as_i32(inst->stack[--inst->sp]), a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a == b); break; }
-            case 0x47: { int32_t b = as_i32(inst->stack[--inst->sp]), a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a != b); break; }
-            case 0x48: { int32_t b = as_i32(inst->stack[--inst->sp]), a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a < b); break; }
-            case 0x49: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a < b); break; }
-            case 0x4A: { int32_t b = as_i32(inst->stack[--inst->sp]), a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a > b); break; }
-            case 0x4B: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a > b); break; }
-            case 0x4C: { int32_t b = as_i32(inst->stack[--inst->sp]), a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a <= b); break; }
-            case 0x4D: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a <= b); break; }
-            case 0x4E: { int32_t b = as_i32(inst->stack[--inst->sp]), a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a >= b); break; }
-            case 0x4F: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a >= b); break; }
-
-            // i64 comparisons
-            case 0x50: { int64_t a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a == 0); break; }
-            case 0x51: { int64_t b = as_i64(inst->stack[--inst->sp]), a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a == b); break; }
-            case 0x52: { int64_t b = as_i64(inst->stack[--inst->sp]), a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a != b); break; }
-            case 0x53: { int64_t b = as_i64(inst->stack[--inst->sp]), a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a < b); break; }
-            case 0x54: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a < b); break; }
-            case 0x55: { int64_t b = as_i64(inst->stack[--inst->sp]), a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a > b); break; }
-            case 0x56: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a > b); break; }
-            case 0x57: { int64_t b = as_i64(inst->stack[--inst->sp]), a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a <= b); break; }
-            case 0x58: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a <= b); break; }
-            case 0x59: { int64_t b = as_i64(inst->stack[--inst->sp]), a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a >= b); break; }
-            case 0x5A: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a >= b); break; }
-
-            // f32 comparisons
-            case 0x5B: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a == b); break; }
-            case 0x5C: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a != b); break; }
-            case 0x5D: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a < b); break; }
-            case 0x5E: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a > b); break; }
-            case 0x5F: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a <= b); break; }
-            case 0x60: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a >= b); break; }
-
-            // f64 comparisons
-            case 0x61: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a == b); break; }
-            case 0x62: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a != b); break; }
-            case 0x63: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a < b); break; }
-            case 0x64: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a > b); break; }
-            case 0x65: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a <= b); break; }
-            case 0x66: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a >= b); break; }
-
-            // i32 unary & arithmetic/bitwise
-            case 0x67: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(tc_clz32(a)); break; }
-            case 0x68: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(tc_ctz32(a)); break; }
-            case 0x69: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(tc_popcnt32(a)); break; }
-            case 0x6A: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a + b); break; }
-            case 0x6B: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a - b); break; }
-            case 0x6C: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a * b); break; }
-            case 0x6D: { int32_t b = as_i32(inst->stack[--inst->sp]), a = as_i32(inst->stack[--inst->sp]); if (b == 0 || (a == INT32_MIN && b == -1)) { inst->running = 0; set_err("wasm trap: i32.div_s"); return -1; } inst->stack[inst->sp++] = w_i32(a / b); break; }
-            case 0x6E: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); if (b == 0) { inst->running = 0; set_err("wasm trap: i32.div_u"); return -1; } inst->stack[inst->sp++] = w_u32(a / b); break; }
-            case 0x6F: { int32_t b = as_i32(inst->stack[--inst->sp]), a = as_i32(inst->stack[--inst->sp]); if (b == 0) { inst->running = 0; set_err("wasm trap: i32.rem_s"); return -1; } inst->stack[inst->sp++] = w_i32((a == INT32_MIN && b == -1) ? 0 : a % b); break; }
-            case 0x70: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); if (b == 0) { inst->running = 0; set_err("wasm trap: i32.rem_u"); return -1; } inst->stack[inst->sp++] = w_u32(a % b); break; }
-            case 0x71: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a & b); break; }
-            case 0x72: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a | b); break; }
-            case 0x73: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a ^ b); break; }
-            case 0x74: { uint32_t b = as_u32(inst->stack[--inst->sp]) & 31u, a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a << b); break; }
-            case 0x75: { uint32_t b = as_u32(inst->stack[--inst->sp]) & 31u; int32_t a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a >> b); break; }
-            case 0x76: { uint32_t b = as_u32(inst->stack[--inst->sp]) & 31u, a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a >> b); break; }
-            case 0x77: { uint32_t b = as_u32(inst->stack[--inst->sp]) & 31u, a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(b ? (a << b) | (a >> (32u - b)) : a); break; }
-            case 0x78: { uint32_t b = as_u32(inst->stack[--inst->sp]) & 31u, a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(b ? (a >> b) | (a << (32u - b)) : a); break; }
-
-            // i64 unary & arithmetic/bitwise
-            case 0x79: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(tc_clz64(a)); break; }
-            case 0x7A: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(tc_ctz64(a)); break; }
-            case 0x7B: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(tc_popcnt64(a)); break; }
-            case 0x7C: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a + b); break; }
-            case 0x7D: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a - b); break; }
-            case 0x7E: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a * b); break; }
-            case 0x7F: { int64_t b = as_i64(inst->stack[--inst->sp]), a = as_i64(inst->stack[--inst->sp]); if (b == 0 || (a == INT64_MIN && b == -1)) { inst->running = 0; set_err("wasm trap: i64.div_s"); return -1; } inst->stack[inst->sp++] = w_i64(a / b); break; }
-            case 0x80: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); if (b == 0) { inst->running = 0; set_err("wasm trap: i64.div_u"); return -1; } inst->stack[inst->sp++] = w_u64(a / b); break; }
-            case 0x81: { int64_t b = as_i64(inst->stack[--inst->sp]), a = as_i64(inst->stack[--inst->sp]); if (b == 0) { inst->running = 0; set_err("wasm trap: i64.rem_s"); return -1; } inst->stack[inst->sp++] = w_i64((a == INT64_MIN && b == -1) ? 0 : a % b); break; }
-            case 0x82: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); if (b == 0) { inst->running = 0; set_err("wasm trap: i64.rem_u"); return -1; } inst->stack[inst->sp++] = w_u64(a % b); break; }
-            case 0x83: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a & b); break; }
-            case 0x84: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a | b); break; }
-            case 0x85: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a ^ b); break; }
-            case 0x86: { uint64_t b = as_u64(inst->stack[--inst->sp]) & 63u, a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a << b); break; }
-            case 0x87: { uint64_t b = as_u64(inst->stack[--inst->sp]) & 63u; int64_t a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i64(a >> b); break; }
-            case 0x88: { uint64_t b = as_u64(inst->stack[--inst->sp]) & 63u, a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a >> b); break; }
-            case 0x89: { uint64_t b = as_u64(inst->stack[--inst->sp]) & 63u, a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(b ? (a << b) | (a >> (64u - b)) : a); break; }
-            case 0x8A: { uint64_t b = as_u64(inst->stack[--inst->sp]) & 63u, a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(b ? (a >> b) | (a << (64u - b)) : a); break; }
-
-            // f32 unary & binary
-            case 0x8B: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a & 0x7FFFFFFFu); break; }
-            case 0x8C: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a ^ 0x80000000u); break; }
-            case 0x8D: { float a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(ceilf(a)); break; }
-            case 0x8E: { float a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(floorf(a)); break; }
-            case 0x8F: { float a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(truncf(a)); break; }
-            case 0x90: { float a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(wasm_nearest_f32(a)); break; }
-            case 0x91: { float a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(sqrtf(a)); break; }
-            case 0x92: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(a + b); break; }
-            case 0x93: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(a - b); break; }
-            case 0x94: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(a * b); break; }
-            case 0x95: { float b = as_f32(inst->stack[--inst->sp]), a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32(a / b); break; }
-            case 0x96: { WVal b = inst->stack[--inst->sp], a = inst->stack[--inst->sp]; inst->stack[inst->sp++] = wasm_f32_min(a, b); break; }
-            case 0x97: { WVal b = inst->stack[--inst->sp], a = inst->stack[--inst->sp]; inst->stack[inst->sp++] = wasm_f32_max(a, b); break; }
-            case 0x98: { uint32_t b = as_u32(inst->stack[--inst->sp]), a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32((a & 0x7FFFFFFFu) | (b & 0x80000000u)); break; }
-
-            // f64 unary & binary
-            case 0x99: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a & 0x7FFFFFFFFFFFFFFFULL); break; }
-            case 0x9A: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a ^ 0x8000000000000000ULL); break; }
-            case 0x9B: { double a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(ceil(a)); break; }
-            case 0x9C: { double a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(floor(a)); break; }
-            case 0x9D: { double a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(trunc(a)); break; }
-            case 0x9E: { double a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(wasm_nearest_f64(a)); break; }
-            case 0x9F: { double a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(sqrt(a)); break; }
-            case 0xA0: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(a + b); break; }
-            case 0xA1: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(a - b); break; }
-            case 0xA2: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(a * b); break; }
-            case 0xA3: { double b = as_f64(inst->stack[--inst->sp]), a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64(a / b); break; }
-            case 0xA4: { WVal b = inst->stack[--inst->sp], a = inst->stack[--inst->sp]; inst->stack[inst->sp++] = wasm_f64_min(a, b); break; }
-            case 0xA5: { WVal b = inst->stack[--inst->sp], a = inst->stack[--inst->sp]; inst->stack[inst->sp++] = wasm_f64_max(a, b); break; }
-            case 0xA6: { uint64_t b = as_u64(inst->stack[--inst->sp]), a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64((a & 0x7FFFFFFFFFFFFFFFULL) | (b & 0x8000000000000000ULL)); break; }
-
-            // Conversions, truncations, reinterprets & sign extensions
-            case 0xA7: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32((uint32_t)a); break; }
-            case 0xA8: { float a = as_f32(inst->stack[--inst->sp]); if (isnan(a) || a >= 2147483648.0f || a < -2147483648.0f) { inst->running = 0; set_err("wasm trap: i32.trunc_f32_s"); return -1; } inst->stack[inst->sp++] = w_i32((int32_t)a); break; }
-            case 0xA9: { float a = as_f32(inst->stack[--inst->sp]); if (isnan(a) || a >= 4294967296.0f || a <= -1.0f) { inst->running = 0; set_err("wasm trap: i32.trunc_f32_u"); return -1; } inst->stack[inst->sp++] = w_u32((uint32_t)a); break; }
-            case 0xAA: { double a = as_f64(inst->stack[--inst->sp]); if (isnan(a) || a >= 2147483648.0 || a <= -2147483649.0) { inst->running = 0; set_err("wasm trap: i32.trunc_f64_s"); return -1; } inst->stack[inst->sp++] = w_i32((int32_t)a); break; }
-            case 0xAB: { double a = as_f64(inst->stack[--inst->sp]); if (isnan(a) || a >= 4294967296.0 || a <= -1.0) { inst->running = 0; set_err("wasm trap: i32.trunc_f64_u"); return -1; } inst->stack[inst->sp++] = w_u32((uint32_t)a); break; }
-            case 0xAC: { int32_t a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i64((int64_t)a); break; }
-            case 0xAD: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64((uint64_t)a); break; }
-            case 0xAE: { float a = as_f32(inst->stack[--inst->sp]); if (isnan(a) || a >= 9223372036854775808.0f || a < -9223372036854775808.0f) { inst->running = 0; set_err("wasm trap: i64.trunc_f32_s"); return -1; } inst->stack[inst->sp++] = w_i64((int64_t)a); break; }
-            case 0xAF: { float a = as_f32(inst->stack[--inst->sp]); if (isnan(a) || a >= 18446744073709551616.0f || a <= -1.0f) { inst->running = 0; set_err("wasm trap: i64.trunc_f32_u"); return -1; } inst->stack[inst->sp++] = w_u64((uint64_t)a); break; }
-            case 0xB0: { double a = as_f64(inst->stack[--inst->sp]); if (isnan(a) || a >= 9223372036854775808.0 || a < -9223372036854775808.0) { inst->running = 0; set_err("wasm trap: i64.trunc_f64_s"); return -1; } inst->stack[inst->sp++] = w_i64((int64_t)a); break; }
-            case 0xB1: { double a = as_f64(inst->stack[--inst->sp]); if (isnan(a) || a >= 18446744073709551616.0 || a <= -1.0) { inst->running = 0; set_err("wasm trap: i64.trunc_f64_u"); return -1; } inst->stack[inst->sp++] = w_u64((uint64_t)a); break; }
-            case 0xB2: { int32_t a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32((float)a); break; }
-            case 0xB3: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32((float)a); break; }
-            case 0xB4: { int64_t a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32((float)a); break; }
-            case 0xB5: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32((float)a); break; }
-            case 0xB6: { double a = as_f64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f32((float)a); break; }
-            case 0xB7: { int32_t a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64((double)a); break; }
-            case 0xB8: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64((double)a); break; }
-            case 0xB9: { int64_t a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64((double)a); break; }
-            case 0xBA: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64((double)a); break; }
-            case 0xBB: { float a = as_f32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_f64((double)a); break; }
-            case 0xBC: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a); break; }
-            case 0xBD: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a); break; }
-            case 0xBE: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u32(a); break; }
-            case 0xBF: { uint64_t a = as_u64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_u64(a); break; }
-            case 0xC0: { int32_t a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32((int8_t)a); break; }
-            case 0xC1: { int32_t a = as_i32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32((int16_t)a); break; }
-            case 0xC2: { int64_t a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i64((int8_t)a); break; }
-            case 0xC3: { int64_t a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i64((int16_t)a); break; }
-            case 0xC4: { int64_t a = as_i64(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i64((int32_t)a); break; }
-
-            // Reference ops (minimal for funcref tables)
-            case 0xD0: (void)read_leb_i32(code, clen, &fr->pc, &ok); inst->stack[inst->sp++] = w_u32(0xFFFFFFFFu); break;
-            case 0xD1: { uint32_t a = as_u32(inst->stack[--inst->sp]); inst->stack[inst->sp++] = w_i32(a == 0xFFFFFFFFu); break; }
-            case 0xD2: { uint32_t fi = read_leb_u32(code, clen, &fr->pc, &ok); inst->stack[inst->sp++] = w_u32(fi); break; }
-
-            // 0xFC prefix: saturating truncs (0..7), bulk memory (8..11), table ops (12..17)
-            case 0xFC: {
-                uint32_t sub = read_leb_u32(code, clen, &fr->pc, &ok);
-                switch (sub) {
-                    case 0: { // i32.trunc_sat_f32_s
-                        float a = as_f32(inst->stack[--inst->sp]);
-                        int32_t r = isnan(a) ? 0 : (a >= 2147483648.0f ? INT32_MAX : (a <= -2147483648.0f ? INT32_MIN : (int32_t)a));
-                        inst->stack[inst->sp++] = w_i32(r);
-                        break;
-                    }
-                    case 1: { // i32.trunc_sat_f32_u
-                        float a = as_f32(inst->stack[--inst->sp]);
-                        uint32_t r = (isnan(a) || a <= 0.0f) ? 0u : (a >= 4294967296.0f ? UINT32_MAX : (uint32_t)a);
-                        inst->stack[inst->sp++] = w_u32(r);
-                        break;
-                    }
-                    case 2: { // i32.trunc_sat_f64_s
-                        double a = as_f64(inst->stack[--inst->sp]);
-                        int32_t r = isnan(a) ? 0 : (a >= 2147483648.0 ? INT32_MAX : (a <= -2147483648.0 ? INT32_MIN : (int32_t)a));
-                        inst->stack[inst->sp++] = w_i32(r);
-                        break;
-                    }
-                    case 3: { // i32.trunc_sat_f64_u
-                        double a = as_f64(inst->stack[--inst->sp]);
-                        uint32_t r = (isnan(a) || a <= 0.0) ? 0u : (a >= 4294967296.0 ? UINT32_MAX : (uint32_t)a);
-                        inst->stack[inst->sp++] = w_u32(r);
-                        break;
-                    }
-                    case 4: { // i64.trunc_sat_f32_s
-                        float a = as_f32(inst->stack[--inst->sp]);
-                        int64_t r = isnan(a) ? 0 : (a >= 9223372036854775808.0f ? INT64_MAX : (a <= -9223372036854775808.0f ? INT64_MIN : (int64_t)a));
-                        inst->stack[inst->sp++] = w_i64(r);
-                        break;
-                    }
-                    case 5: { // i64.trunc_sat_f32_u
-                        float a = as_f32(inst->stack[--inst->sp]);
-                        uint64_t r = (isnan(a) || a <= 0.0f) ? 0ULL : (a >= 18446744073709551616.0f ? UINT64_MAX : (uint64_t)a);
-                        inst->stack[inst->sp++] = w_u64(r);
-                        break;
-                    }
-                    case 6: { // i64.trunc_sat_f64_s
-                        double a = as_f64(inst->stack[--inst->sp]);
-                        int64_t r = isnan(a) ? 0 : (a >= 9223372036854775808.0 ? INT64_MAX : (a <= -9223372036854775808.0 ? INT64_MIN : (int64_t)a));
-                        inst->stack[inst->sp++] = w_i64(r);
-                        break;
-                    }
-                    case 7: { // i64.trunc_sat_f64_u
-                        double a = as_f64(inst->stack[--inst->sp]);
-                        uint64_t r = (isnan(a) || a <= 0.0) ? 0ULL : (a >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)a);
-                        inst->stack[inst->sp++] = w_u64(r);
-                        break;
-                    }
-                    case 8: { // memory.init
-                        uint32_t di = read_leb_u32(code, clen, &fr->pc, &ok);
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        uint32_t n = as_u32(inst->stack[--inst->sp]);
-                        uint32_t s = as_u32(inst->stack[--inst->sp]);
-                        uint32_t d = as_u32(inst->stack[--inst->sp]);
-                        if (di >= inst->ndata) { inst->running = 0; set_err("memory.init bad seg"); return -1; }
-                        uint32_t slen = inst->data_segs[di].dropped ? 0u : inst->data_segs[di].len;
-                        if (s > slen || n > slen - s || !mem_bounds_ok(inst, d, n)) {
-                            inst->running = 0; set_err("memory.init oob"); return -1;
-                        }
-                        if (n > 0) memcpy(inst->mem + d, inst->data_segs[di].bytes + s, n);
-                        break;
-                    }
-                    case 9: { // data.drop
-                        uint32_t di = read_leb_u32(code, clen, &fr->pc, &ok);
-                        if (di < inst->ndata) inst->data_segs[di].dropped = 1;
-                        break;
-                    }
-                    case 10: { // memory.copy
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        uint32_t n = as_u32(inst->stack[--inst->sp]);
-                        uint32_t s = as_u32(inst->stack[--inst->sp]);
-                        uint32_t d = as_u32(inst->stack[--inst->sp]);
-                        if (!mem_bounds_ok(inst, s, n) || !mem_bounds_ok(inst, d, n)) {
-                            inst->running = 0; set_err("memory.copy oob"); return -1;
-                        }
-                        if (n > 0) memmove(inst->mem + d, inst->mem + s, n);
-                        break;
-                    }
-                    case 11: { // memory.fill
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        uint32_t n = as_u32(inst->stack[--inst->sp]);
-                        uint8_t val = (uint8_t)as_u32(inst->stack[--inst->sp]);
-                        uint32_t d = as_u32(inst->stack[--inst->sp]);
-                        if (!mem_bounds_ok(inst, d, n)) {
-                            inst->running = 0; set_err("memory.fill oob"); return -1;
-                        }
-                        if (n > 0) memset(inst->mem + d, val, n);
-                        break;
-                    }
-                    case 12: { // table.init
-                        uint32_t ei = read_leb_u32(code, clen, &fr->pc, &ok);
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        uint32_t n = as_u32(inst->stack[--inst->sp]);
-                        uint32_t s = as_u32(inst->stack[--inst->sp]);
-                        uint32_t d = as_u32(inst->stack[--inst->sp]);
-                        if (ei >= inst->nelems) { inst->running = 0; set_err("table.init bad elem"); return -1; }
-                        uint32_t elen = inst->elem_segs[ei].dropped ? 0u : inst->elem_segs[ei].len;
-                        if (s > elen || n > elen - s || d > inst->table_len || n > inst->table_len - d) {
-                            inst->running = 0; set_err("table.init oob"); return -1;
-                        }
-                        if (n > 0) memcpy(inst->table + d, inst->elem_segs[ei].funcs + s, (size_t)n * sizeof(uint32_t));
-                        break;
-                    }
-                    case 13: { // elem.drop
-                        uint32_t ei = read_leb_u32(code, clen, &fr->pc, &ok);
-                        if (ei < inst->nelems) inst->elem_segs[ei].dropped = 1;
-                        break;
-                    }
-                    case 14: { // table.copy
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        uint32_t n = as_u32(inst->stack[--inst->sp]);
-                        uint32_t s = as_u32(inst->stack[--inst->sp]);
-                        uint32_t d = as_u32(inst->stack[--inst->sp]);
-                        if (s > inst->table_len || n > inst->table_len - s || d > inst->table_len || n > inst->table_len - d) {
-                            inst->running = 0; set_err("table.copy oob"); return -1;
-                        }
-                        if (n > 0) memmove(inst->table + d, inst->table + s, (size_t)n * sizeof(uint32_t));
-                        break;
-                    }
-                    case 15: { // table.grow
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        uint32_t n = as_u32(inst->stack[--inst->sp]);
-                        uint32_t init_v = as_u32(inst->stack[--inst->sp]);
-                        uint32_t old_l = inst->table_len;
-                        uint64_t new_l = (uint64_t)old_l + (uint64_t)n;
-                        if (new_l > inst->table_max || new_l > 1048576u) {
-                            inst->stack[inst->sp++] = w_i32(-1);
-                        } else {
-                            uint32_t *nt = (uint32_t *)realloc(inst->table, (size_t)(new_l ? new_l : 1) * sizeof(uint32_t));
-                            if (!nt) {
-                                inst->stack[inst->sp++] = w_i32(-1);
-                            } else {
-                                for (uint32_t i = old_l; i < (uint32_t)new_l; i++) nt[i] = init_v;
-                                inst->table = nt;
-                                inst->table_len = (uint32_t)new_l;
-                                inst->stack[inst->sp++] = w_u32(old_l);
-                            }
-                        }
-                        break;
-                    }
-                    case 16: { // table.size
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        inst->stack[inst->sp++] = w_u32(inst->table_len);
-                        break;
-                    }
-                    case 17: { // table.fill
-                        (void)read_leb_u32(code, clen, &fr->pc, &ok);
-                        uint32_t n = as_u32(inst->stack[--inst->sp]);
-                        uint32_t val = as_u32(inst->stack[--inst->sp]);
-                        uint32_t d = as_u32(inst->stack[--inst->sp]);
-                        if (d > inst->table_len || n > inst->table_len - d) {
-                            inst->running = 0; set_err("table.fill oob"); return -1;
-                        }
-                        for (uint32_t i = 0; i < n; i++) inst->table[d + i] = val;
-                        break;
-                    }
-                    default: {
-                        char msg[96];
-                        snprintf(msg, sizeof(msg), "unsupported 0xFC wasm opcode %u", sub);
-                        inst->running = 0;
-                        set_err(msg);
-                        return -1;
-                    }
-                }
-                break;
-            }
-            default: {
-                char msg[96];
-                snprintf(msg, sizeof(msg), "unsupported wasm opcode 0x%02X", op);
-                inst->running = 0;
-                set_err(msg);
-                return -1;
-            }
-        }
-    }
-    if (inst->fp == 0 && inst->running) {
-        inst->running = 0;
-        if (inst->sp > 0) {
-            inst->last_result_u64 = inst->stack[--inst->sp].bits;
-        }
-    }
-    return 0;
+    return run_loop_impl(inst, NULL);
 }
 
 static int run_sync_call(WasmInst *inst, int32_t fidx, uint32_t nargs, const WVal *args, uint64_t *res_out) {
     (void)nargs;
+    if (inst->poisoned) { set_err(TC_ERR_POISONED); return 0; }
     if (fidx < 0 || (uint32_t)fidx >= inst->nfuncs) { set_err("missing export"); return 0; }
-    inst->sp = 0; inst->lp = 0; inst->lbp = 0; inst->fp = 0;
+    inst->sp = 0; inst->lp = 0; inst->fp = 0;
     inst->fuel_used = 0;
     inst->running = 1; inst->yielded_host = 0; inst->exited = 0;
-    if (!push_frame(inst, (uint32_t)fidx, args)) return 0;
+    if (!push_frame(inst, (uint32_t)fidx, args)) { inst->poisoned = 1; return 0; }
     int rc = run_loop(inst);
-    if (rc != 0) return 0;
+    if (rc < 0 || inst->exited) {
+        inst->poisoned = 1;
+        return 0;
+    }
+    if (rc != 0) {
+        inst->poisoned = 1;
+        set_err("unexpected host call during sync wasm call");
+        return 0;
+    }
     if (res_out) *res_out = inst->last_result_u64;
     return 1;
 }
@@ -1577,15 +3270,14 @@ int32_t tc_wasm_load(const uint8_t *wasm_bytes, int32_t wasm_len, uint32_t max_m
     if (max_memory_mb > 256u) max_memory_mb = 256u;
     inst->sandbox_max_pages = max_memory_mb * 16u;
     inst->mem_max_pages = inst->sandbox_max_pages;
-    inst->fuel_limit = fuel_limit > 0 ? fuel_limit : 200000000ULL;
+    inst->fuel_limit = fuel_limit > 0 ? fuel_limit : TC_WASM_DEFAULT_FUEL;
 
     inst->stack = (WVal *)calloc(TC_WASM_STACK_CAP, sizeof(WVal));
     inst->locals = (WVal *)calloc(TC_WASM_LOCALS_CAP, sizeof(WVal));
-    inst->labels = (WLabel *)calloc(TC_WASM_LABELS_CAP, sizeof(WLabel));
     inst->frames = (WFrame *)calloc(TC_WASM_FRAMES_CAP, sizeof(WFrame));
     inst->log_buf = (uint8_t *)malloc(TC_WASM_LOG_CAP);
     inst->wasm_copy = (uint8_t *)malloc((size_t)wasm_len);
-    if (!inst->stack || !inst->locals || !inst->labels || !inst->frames || !inst->log_buf || !inst->wasm_copy) {
+    if (!inst->stack || !inst->locals || !inst->frames || !inst->log_buf || !inst->wasm_copy) {
         free_inst(inst); set_err("oom"); return -1;
     }
     memcpy(inst->wasm_copy, wasm_bytes, (size_t)wasm_len);
@@ -1658,6 +3350,7 @@ int32_t tc_wasm_load(const uint8_t *wasm_bytes, int32_t wasm_len, uint32_t max_m
                 }
             }
             inst->n_imp_funcs = imp_funcs;
+            inst->nfuncs = imp_funcs;
         } else if (sec_id == 3) { // Function
             n_decl_funcs = read_leb_u32(buf, sec_end, &pos, &ok);
             decl_types = n_decl_funcs ? (uint32_t *)malloc(n_decl_funcs * sizeof(uint32_t)) : NULL;
@@ -1747,7 +3440,7 @@ int32_t tc_wasm_load(const uint8_t *wasm_bytes, int32_t wasm_len, uint32_t max_m
                 if (!active) {
                     inst->elem_segs[i].funcs = fvec;
                     inst->elem_segs[i].len = cnt;
-                    inst->elem_segs[i].dropped = ((flags & 3u) == 3u) ? 1 : 0; // declarative
+                    inst->elem_segs[i].dropped = ((flags & 3u) == 3u) ? 1 : 0;
                 } else {
                     inst->elem_segs[i].dropped = 1;
                 }
@@ -1802,6 +3495,21 @@ int32_t tc_wasm_load(const uint8_t *wasm_bytes, int32_t wasm_len, uint32_t max_m
         pos = sec_end;
     }
     free(decl_types);
+
+    if (ok) {
+        for (uint32_t i = 0; i < inst->nfuncs; i++) {
+            WFunc *f = &inst->funcs[i];
+            if (f->type_idx >= inst->ntypes) {
+                ok = 0;
+                set_err("invalid function type index");
+                break;
+            }
+            f->nparams = inst->types[f->type_idx].nparams;
+            f->nresults = inst->types[f->type_idx].nresults;
+            f->nlocals_total = f->nparams + f->nlocals;
+        }
+    }
+
     if (!ok) {
         if (g_last_err[0] == '\0') set_err("failed to parse wasm module");
         free_inst(inst);
@@ -1825,26 +3533,37 @@ void tc_wasm_free(int32_t handle) {
     if (handle >= 0 && handle < TC_WASM_MAX_HANDLES) free_inst(&g_inst[handle]);
 }
 
+int32_t tc_wasm_is_poisoned(int32_t handle) {
+    if (handle < 0 || handle >= TC_WASM_MAX_HANDLES || !g_inst[handle].in_use) return 0;
+    return g_inst[handle].poisoned ? 1 : 0;
+}
+
 uint64_t tc_wasm_abi_version(int32_t handle) {
     if (handle < 0 || handle >= TC_WASM_MAX_HANDLES || !g_inst[handle].in_use) return 0;
+    WasmInst *inst = &g_inst[handle];
+    if (inst->poisoned) { set_err(TC_ERR_POISONED); return 0; }
     uint64_t res = 0;
-    if (!run_sync_call(&g_inst[handle], g_inst[handle].fn_abi_version, 0, NULL, &res)) return 0;
+    if (!run_sync_call(inst, inst->fn_abi_version, 0, NULL, &res)) return 0;
     return res;
 }
 
 int32_t tc_wasm_alloc(int32_t handle, uint32_t size) {
     if (handle < 0 || handle >= TC_WASM_MAX_HANDLES || !g_inst[handle].in_use) return -1;
+    WasmInst *inst = &g_inst[handle];
+    if (inst->poisoned) { set_err(TC_ERR_POISONED); return -1; }
     WVal a = w_u32(size);
     uint64_t res = 0;
-    if (!run_sync_call(&g_inst[handle], g_inst[handle].fn_alloc, 1, &a, &res)) return -1;
+    if (!run_sync_call(inst, inst->fn_alloc, 1, &a, &res)) return -1;
     return (int32_t)(uint32_t)res;
 }
 
 void tc_wasm_guest_free(int32_t handle, uint32_t ptr) {
     if (handle < 0 || handle >= TC_WASM_MAX_HANDLES || !g_inst[handle].in_use) return;
-    if (g_inst[handle].fn_free < 0) return;
+    WasmInst *inst = &g_inst[handle];
+    if (inst->poisoned) { set_err(TC_ERR_POISONED); return; }
+    if (inst->fn_free < 0) return;
     WVal a = w_u32(ptr);
-    (void)run_sync_call(&g_inst[handle], g_inst[handle].fn_free, 1, &a, NULL);
+    (void)run_sync_call(inst, inst->fn_free, 1, &a, NULL);
 }
 
 int32_t tc_wasm_mem_write(int32_t handle, uint32_t ptr, const uint8_t *src, uint32_t len) {
@@ -1880,7 +3599,7 @@ void tc_wasm_set_deadline_ms(int32_t handle, uint32_t timeout_ms) {
 
 void tc_wasm_set_fuel(int32_t handle, uint64_t fuel_limit) {
     if (handle < 0 || handle >= TC_WASM_MAX_HANDLES || !g_inst[handle].in_use) return;
-    g_inst[handle].fuel_limit = fuel_limit > 0 ? fuel_limit : 200000000ULL;
+    g_inst[handle].fuel_limit = fuel_limit > 0 ? fuel_limit : TC_WASM_DEFAULT_FUEL;
 }
 
 int32_t tc_wasm_read_logs(int32_t handle, uint8_t *dst, int32_t cap) {
@@ -1908,22 +3627,29 @@ int32_t tc_wasm_has_required_exports(int32_t handle) {
 int32_t tc_wasm_dispatch_begin(int32_t handle, uint32_t req_ptr, uint32_t req_len) {
     if (handle < 0 || handle >= TC_WASM_MAX_HANDLES || !g_inst[handle].in_use) return -1;
     WasmInst *inst = &g_inst[handle];
+    if (inst->poisoned) { set_err(TC_ERR_POISONED); return -1; }
     if (inst->fn_dispatch < 0) { set_err("missing tc_dispatch export"); return -1; }
     WVal args[2] = { w_u32(req_ptr), w_u32(req_len) };
-    inst->sp = 0; inst->lp = 0; inst->lbp = 0; inst->fp = 0;
+    inst->sp = 0; inst->lp = 0; inst->fp = 0;
     inst->fuel_used = 0;
     inst->running = 1; inst->yielded_host = 0; inst->exited = 0;
     inst->last_result_u64 = 0;
-    return push_frame(inst, (uint32_t)inst->fn_dispatch, args) ? 0 : -1;
+    if (!push_frame(inst, (uint32_t)inst->fn_dispatch, args)) {
+        inst->running = 0;
+        inst->poisoned = 1;
+        return -1;
+    }
+    return 0;
 }
 
 // Returns:
 //   0 = finished (out_vals[0] = packed u64 result)
 //   1 = cooperative tc_host_call pending (out_vals[0..3] = req_ptr, req_len, resp_ptr, resp_cap)
-//  -1 = trap/error
+//  -1 = trap/error (instance is poisoned)
 int32_t tc_wasm_dispatch_step(int32_t handle, uint64_t *out_vals, int32_t out_cap) {
     if (handle < 0 || handle >= TC_WASM_MAX_HANDLES || !g_inst[handle].in_use) return -1;
     WasmInst *inst = &g_inst[handle];
+    if (inst->poisoned) { set_err(TC_ERR_POISONED); return -1; }
     int rc = run_loop(inst);
     if (rc == 1 && inst->yielded_host) {
         if (out_vals && out_cap >= 4) {
@@ -1934,16 +3660,18 @@ int32_t tc_wasm_dispatch_step(int32_t handle, uint64_t *out_vals, int32_t out_ca
         }
         return 1;
     }
-    if (rc == 0) {
+    if (rc == 0 && !inst->exited) {
         if (out_vals && out_cap >= 1) out_vals[0] = inst->last_result_u64;
         return 0;
     }
+    inst->poisoned = 1;
     return -1;
 }
 
 void tc_wasm_dispatch_host_reply(int32_t handle, int32_t ret_val) {
     if (handle < 0 || handle >= TC_WASM_MAX_HANDLES || !g_inst[handle].in_use) return;
     WasmInst *inst = &g_inst[handle];
+    if (inst->poisoned) return;
     if (inst->yielded_host) {
         inst->yielded_host = 0;
         inst->stack[inst->sp++] = w_i32(ret_val);

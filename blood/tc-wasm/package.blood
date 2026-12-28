@@ -18,17 +18,18 @@ Package {
             "tc_wasm_dispatch_begin"
             "tc_wasm_dispatch_step"
             "tc_wasm_dispatch_host_reply"
+            "tc_wasm_is_poisoned"
             "tc_wasm_last_error"
         ]
         linux: Link {
             c_sources: ["wasm_vm.c"]
             libs: ["m"]
-            c_flags: ["-O2", "-Wall", "-std=c99"]
+            c_flags: ["-O3", "-Wall", "-std=c99"]
         }
         windows: Link {
             c_sources: ["wasm_vm.c"]
             libs: []
-            c_flags: ["-O2", "-Wall", "-std=c99"]
+            c_flags: ["-O3", "-Wall", "-std=c99"]
         }
     }
 }
