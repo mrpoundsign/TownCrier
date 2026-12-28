@@ -81,10 +81,13 @@ pub fn run_tiktok_live(
     }
     on_status(true, "Connected TikTok bridge")
     while (!stop_flag.load(.Relaxed)) {
-        let dl = (std.sys.Clock.now() / 1_000_000u64) + 250u64
-        let ev_opt = ws.next_event(dl) catch {
-            _ => {
-                on_status(false, "TikTok bridge disconnected")
+        let dl = http.read_deadline(std.sys.Clock.now(), 250u64)
+        let ev_opt: Option<http.WsEvent> = try {
+            ws.next_event(dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            err => {
+                on_status(false, "TikTok bridge disconnected: ${err}")
                 closed_cleanly = true
                 http.WsConn.abort(move ws)
                 return
@@ -100,7 +103,7 @@ pub fn run_tiktok_live(
                     }
                 }
                 .Ping(data) => {
-                    let pdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                    let pdl = http.read_deadline(std.sys.Clock.now(), 2000u64)
                     ws.send_pong(data.view_of(), pdl) catch { _ => () }
                 }
                 .Closed(_) => {

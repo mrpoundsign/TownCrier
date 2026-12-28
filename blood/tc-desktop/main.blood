@@ -10,34 +10,31 @@ namespace tc_desktop
 //   - Real local HTTP REST & OBS Browser Overlay server (127.0.0.1:8765)
 //   - Real disk config (blood-config.json), SQLite (event_logs, viewers, bot_vars, plugin_kv), plugin SHA-256 scanner
 
+fn primary_tab_icon(t: PrimaryTab) -> tc_kit.IconKind {
+    match (t) {
+        .Dashboard => .Home
+        .Bot => .Bot
+        .Viewers => .Users
+        .Logs => .FileText
+        .Settings => .Settings
+    }
+}
+
 pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
-    let root_st = v.style(ui.Style { bg: .Some(c_canvas()) })
+    let root_st = v.style(ui.Style { bg: .Some(tc_kit.canvas()) })
     let nav_st = v.style(ui.Style {
-        bg: .Some(c_surface())
+        bg: .Some(tc_kit.surface())
         border_w: 1.0
-        border: .Some(c_border())
-        pad: ui.Insets.xy(10.0, 6.0)
+        border: .Some(tc_kit.border_subtle())
+        pad: ui.Insets.xy(12.0, 8.0)
     })
     let foot_st = v.style(ui.Style {
-        bg: .Some(c_surface())
+        bg: .Some(tc_kit.footer_bg())
         border_w: 1.0
-        border: .Some(c_border())
-        pad: ui.Insets.xy(12.0, 6.0)
+        border: .Some(tc_kit.border_subtle())
+        pad: ui.Insets.xy(14.0, 7.0)
     })
-    let pill_sky = st_pill_sky(mut v)
-    let pill_idle = st_pill_idle(mut v)
-    let panic_st = st_pill_danger(mut v, s.session.queue.panicked)
-    let text = st_text(mut v)
-    let muted = st_muted(mut v)
-    let close_st = v.style(ui.Style {
-        bg: .Some(c_red_dark())
-        border_w: 1.0
-        border: .Some(c_red())
-        color: .Some(c_white())
-        radius: 6.0
-        pad: ui.Insets.xy(9.0, 4.0)
-        hover_bg: .Some(c_red())
-    })
+    let vol_lbl_st = tc_kit.st_label(mut v)
 
     v.key(.Escape, ui.Mods {}, .TogglePanic)
     v.key(.F { n: 11 }, ui.Mods {}, .ToggleFullscreen)
@@ -45,59 +42,49 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     v.key(.Char { ch: 0x6Bu32 }, ui.Mods { cmd: true }, .ToggleQuickJump)
     v.key(.Char { ch: 0x71u32 }, ui.Mods { cmd: true }, .QuitApp)
 
-    v.col("shell", ui.Box.fill().with_style(root_st)) { mut v =>
-        v.row("topbar", ui.Box.row(6.0).with_w(.Fill).with_align(.Center).with_style(nav_st)) { mut v =>
-            for p in s.platforms {
-                let short = match (p.id) {
-                    "twitch" => "T"
-                    "youtube" => "Y"
-                    "kick" => "K"
-                    _ => "d"
+    v.stack("root", ui.Box.fill().with_style(root_st)) { mut v =>
+        v.col("shell", ui.Box.fill()) { mut v =>
+            v.row("topbar", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(nav_st)) { mut v =>
+                v.row("ptiles", ui.Box.row(4.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                    for p in s.platforms {
+                        tc_kit.platform_tile(mut v, "pt_${p.id}", p.id, p.connected)
+                    }
                 }
-                let bg = if (p.connected) { platform_color(p.id) } else { c_inset() }
-                let fg = if (p.connected) { c_white() } else { c_muted() }
-                chip(mut v, "dot_${p.id}", short, bg, fg)
+                let sep_st = v.style(ui.Style { bg: .Some(tc_kit.border()) })
+                v.rect("tsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep_st })
+                let tabs: Vec<PrimaryTab> = [.Dashboard, .Bot, .Viewers, .Logs, .Settings]
+                for t in tabs {
+                    tc_kit.btn(mut v, t.key(), t.label(), .NavTab, .Some(primary_tab_icon(t)), t == s.active_tab, .SelectTab(t))
+                }
+                v.space()
+                let mic_lbl = if (s.mic_muted) { "Mic Off" } else { "Mic ON" }
+                let mic_ic: tc_kit.IconKind = if (s.mic_muted) { .MicOff } else { .Mic }
+                tc_kit.btn(mut v, "mic_btn", mic_lbl, if (s.mic_muted) { .Ghost } else { .SubTab }, .Some(mic_ic), !s.mic_muted, .ToggleMicMute)
+                v.text("vol_lbl", "Vol: ${(s.volume * 100.0).to_i32()}%", vol_lbl_st)
+                tc_kit.slider(mut v, "vol_sl", "", s.volume, 0.0, 1.0, 0.05, 104.0) { val => DesktopMsg.SetVolumeFloat(val) }
+                tc_kit.btn(mut v, "qj_btn", "Jump", .Ghost, .Some(.Search), false, .ToggleQuickJump)
+                tc_kit.btn(mut v, "ab_btn", "About", .Secondary, .Some(.Info), false, .ToggleAbout)
             }
-            let tabs: Vec<PrimaryTab> = [.Dashboard, .Bot, .Viewers, .Logs, .Settings]
-            for t in tabs {
-                let st = if (t == s.active_tab) { pill_sky } else { pill_idle }
-                v.button_styled(t.key(), t.label(), st, .SelectTab(t))
-            }
-            v.space()
-            let mic_lbl = if (s.mic_muted) { "Mic Off" } else { "Mic ON" }
-            v.button_styled("mic_btn", mic_lbl, if (s.mic_muted) { pill_idle } else { pill_sky }, .ToggleMicMute)
-            v.text("vol_lbl", "Vol: ${(s.volume * 100.0).to_i32()}%", text)
-            ui.kit.slider(mut v, "vol_sl", "", s.volume, ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 90.0 }, .Dark, { val => DesktopMsg.SetVolumeFloat(val) })
-            v.button_styled("qj_btn", "Jump", pill_idle, .ToggleQuickJump)
-            v.button_styled("ab_btn", "About", pill_idle, .ToggleAbout)
-            v.button_styled("fs_btn", "[ ]", pill_idle, .ToggleFullscreen)
-            v.button_styled("close_btn", "X", close_st, .QuitApp)
-        }
 
-        v.col("body", ui.Box.fill().with_pad_all(12.0).with_gap(10.0)) { mut v =>
-            match (s.active_tab) {
-                .Dashboard => draw_dashboard(s, mut v)
-                .Bot => draw_bot_studio(s, mut v)
-                .Viewers => draw_viewers(s, mut v)
-                .Logs => draw_logs(s, mut v)
-                .Settings => draw_settings(s, mut v)
-            }
-        }
-
-        v.row("footer", ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(foot_st)) { mut v =>
-            let dot_col = if (s.session.queue.panicked) { c_red() } else if (s.audio_ok) { c_green() } else { c_amber() }
-            chip(mut v, "fdot", " ", dot_col, dot_col)
-            if (s.server_ok) { chip(mut v, "fhttp", ":${s.server_port}", c_sky_dark(), c_white()) }
-            for p in s.platforms {
-                if (p.connected) {
-                    chip(mut v, "fp_${p.id}", "${platform_label(p.id)} LIVE", platform_color(p.id), c_white())
+            v.col("body", ui.Box.fill().with_pad_all(14.0).with_gap(12.0)) { mut v =>
+                match (s.active_tab) {
+                    .Dashboard => draw_dashboard(s, mut v)
+                    .Bot => draw_bot_studio(s, mut v)
+                    .Viewers => draw_viewers(s, mut v)
+                    .Logs => draw_logs(s, mut v)
+                    .Settings => draw_settings(s, mut v)
                 }
             }
-            if (s.obs_connected) { chip(mut v, "fobs", "OBS LIVE", c_green(), c_canvas()) }
-            v.text("fstat", s.status_text, muted)
-            v.space()
-            let panic_lbl = if (s.session.queue.panicked) { "PANIC ACTIVE (Click / Esc to Clear)" } else { "PANIC MUTE (Esc)" }
-            v.button_styled("panic_btn", panic_lbl, panic_st, .TogglePanic)
+
+            v.row("footer", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(foot_st)) { mut v =>
+                let dot_col = if (s.session.queue.panicked) { tc_kit.red() } else if (s.audio_ok) { tc_kit.green_bright() } else { tc_kit.amber() }
+                tc_kit.status_dot_label(mut v, "fstat", dot_col, s.status_text, tc_kit.muted())
+                if (s.server_ok) { tc_kit.badge(mut v, "fhttp", ":${s.server_port}", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true) }
+                if (s.obs_connected) { tc_kit.badge(mut v, "fobs", "OBS LIVE", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true) }
+                v.space()
+                let panic_lbl = if (s.session.queue.panicked) { "PANIC ACTIVE (Click / Esc to Clear)" } else { "PANIC MUTE (Esc)" }
+                tc_kit.btn(mut v, "panic_btn", panic_lbl, .Danger, .Some(.StopSquare), s.session.queue.panicked, .TogglePanic)
+            }
         }
 
         draw_modals(s, mut v)
@@ -413,6 +400,150 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
     }
 }
 
+fn save_shot_ppm(
+    mut sh: ui.Window,
+    s: DesktopState,
+    out_dir: str,
+    name: str,
+    width: u64,
+    height: u64,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let w = ui.Scene.open<DesktopMsg>(2048, width.to_f32(), height.to_f32())
+    defer w.close()
+    let k1 = w.step_host_with(s, mut sh, draw_desktop)
+    let _ = k1
+    let us = sh.flush_sync(w.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+    let nbytes = width * height * 4u64
+    let px: buf<u8> = std.buf.filled<u8>(nbytes, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+        sh.read_pixels(mut dst)
+    }
+    smoke_print("SCREENSHOT_DIAG: ${name} quads=${sh.core.fb.quads.len()} runs=${sh.core.fb.runs.len()} strokes=${sh.core.fb.strokes.len()} us=${us} got=${got}")
+    if (got != nbytes) {
+        smoke_print("SCREENSHOT_READ_FAIL: ${name} got=${got} expected=${nbytes}")
+        return false
+    }
+    let rgb = std.bytes.Bytes.with_capacity(width * height * 3u64 + 32u64)
+    rgb.push_str("P6\n${width} ${height}\n255\n")
+    let total_px = width * height
+    for i: u64 in 0..total_px {
+        let off = i * 4u64
+        //BGRA -> RGB
+        rgb.push_byte(px[off + 2u64])
+        rgb.push_byte(px[off + 1u64])
+        rgb.push_byte(px[off + 0u64])
+    }
+    let path = "${out_dir}/${name}.ppm"
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move rgb))?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match (wr) {
+        .Ok(()) => {
+            smoke_print("SCREENSHOT_OK: ${path} (${px[2u64]},${px[1u64]},${px[0u64]})")
+            true
+        }
+        .Err(err) => {
+            smoke_print("SCREENSHOT_WRITE_FAIL: ${path}")
+            false
+        }
+    }
+}
+
+fn run_twitch_smoke(channel: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, tc_tls.TlsSys,
+} {
+    smoke_print("TWITCH_SMOKE_START: channel=#${channel}")
+    let stop_flag = std.sync.Atomic.new(false)
+    let connected = std.sync.Atomic.new(false)
+    let joined = std.sync.Atomic.new(false)
+    let msg_count = std.sync.Atomic.new(0u64)
+    let out_ch = std.sync.Channel.new<str>(8)
+    let out_tx = out_ch.sink()
+    let ch_copy = channel.clone()
+
+    scope {
+        let tw_task = fork {
+            let cfg = tc_platforms.TwitchLiveConfig { channel: ch_copy.clone() }
+            tc_platforms.run_twitch_live(
+                cfg, stop_flag, out_ch,
+                { ok, detail =>
+                    smoke_print("TWITCH_STATUS: ok=${ok} ${detail}")
+                    if (ok) { connected.store(true, .Release) }
+                    if (detail.contains("Joined #") || detail.contains("Room active") || detail.contains("IRC welcome")) {
+                        joined.store(true, .Release)
+                    }
+                },
+                { chat_ev =>
+                    let n = msg_count.fetch_add(1u64, .AcqRel) + 1u64
+                    let usr = if (chat_ev.display_name.is_empty()) { chat_ev.user_name.clone() } else { chat_ev.display_name.clone() }
+                    smoke_print("TWITCH_MSG #${n}: [${usr}] ${chat_ev.text}")
+                },
+            )
+        }
+        // Wait up to 12s (stop early once joined AND >= 2 chat messages received)
+        for _ in 0..120 {
+            if (joined.load(.Acquire) && msg_count.load(.Acquire) >= 2u64) { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        stop_flag.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move tw_task)
+    }
+    std.sync.Sink.release(move out_tx)
+    std.sync.Channel.release(move out_ch)
+
+    let ok_conn = connected.load(.Acquire)
+    let ok_join = joined.load(.Acquire)
+    let msgs = msg_count.load(.Acquire)
+    smoke_print("TWITCH_SUMMARY: connected=${ok_conn} joined=${ok_join} msgs=${msgs}")
+    if (ok_conn && ok_join) {
+        smoke_print("SMOKE_TWITCH: PASS")
+        0u8
+    } else {
+        smoke_print("SMOKE_TWITCH: FAIL")
+        1u8
+    }
+}
+
+fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Stdio,
+} {
+    let _ = std.sys.Fs.make_dir_all(out_dir) catch { _ => () }
+    let w_pt: f32 = 1280.0
+    let h_pt: f32 = 820.0
+    let width: u64 = 1280u64
+    let height: u64 = 820u64
+    let sh = ui.Window.open(w_pt, h_pt, "TownCrier-shot", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if (!sh.is_open()) {
+        smoke_print("SCREENSHOT_FAIL: headless window failed to open")
+        return 2u8
+    }
+    defer sh.close()
+    let ok = true
+    let demo = DesktopState.demo()
+    demo.active_tab = .Dashboard
+    ok = save_shot_ppm(mut sh, demo, out_dir, "dashboard", width, height) && ok
+    demo.active_tab = .Bot
+    ok = save_shot_ppm(mut sh, demo, out_dir, "bot", width, height) && ok
+    demo.active_tab = .Viewers
+    ok = save_shot_ppm(mut sh, demo, out_dir, "viewers", width, height) && ok
+    demo.active_tab = .Logs
+    ok = save_shot_ppm(mut sh, demo, out_dir, "logs", width, height) && ok
+    demo.active_tab = .Settings
+    demo.settings_sec = .TtsBlender
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings", width, height) && ok
+    demo.settings_sec = .Platforms
+    demo.toast_msg = "twitch: Room active (#imperial)"
+    demo.toast_is_err = false
+    ok = save_shot_ppm(mut sh, demo, out_dir, "toast_overlay", width, height) && ok
+
+    let empty_state = DesktopState.live_init(persisted, [], [], [], [])
+    ok = save_shot_ppm(mut sh, empty_state, out_dir, "dashboard_empty", width, height) && ok
+
+    if (ok) { 0u8 } else { 1u8 }
+}
+
 pub fn main() -> u8 {
     provide {
         ui.WindowHost,
@@ -422,14 +553,25 @@ pub fn main() -> u8 {
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
         tc_sherpa.SherpaSys,
         tc_sherpa.WinAudioSys,
+        tc_tls.TlsSys,
     } {
         let cfg_path = blood_config_path_env()
         let db_path = blood_events_db_path_env()
         let persisted = load_persisted_config_from(cfg_path)
 
-        for arg in std.os.args() {
+        let args = std.os.args()
+        for i in 0..args.len() {
+            let arg = args[i]
             if (arg == "--smoke") { return run_live_smoke(persisted.remote_url.clone()) }
             if (arg == "--smoke-runtime") { return run_runtime_smoke(persisted.remote_url.clone()) }
+            if (arg == "--smoke-twitch") {
+                let ch = if (i + 1 < args.len() && !args[i + 1].starts_with("--")) { args[i + 1].clone() } else { "steven_poole68" }
+                return run_twitch_smoke(ch)
+            }
+            if (arg == "--screenshot") {
+                let out_dir = if (i + 1 < args.len()) { args[i + 1].clone() } else { "build/screenshots" }
+                return run_screenshots(out_dir, persisted)
+            }
         }
 
         let plugins_dirs: Vec<str> = [blood_plugins_dir_env(), "./examples/plugins"]
@@ -1054,29 +1196,29 @@ test "full desktop app navigates all tabs, bot sub-tabs, settings sections, and 
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
 
-    w.input_with(mut s, .Activate { id: ui.key("shell").child("topbar").child("nav_bot") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_bot") }, draw_desktop, on_desktop)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("act_split").child("act_detail").child("ad_top").child("dryrun") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("ad_top").child("dryrun") }, draw_desktop, on_desktop)
     assert s.bot_trace.len() > 0
 
     for bt in [BotSubTab.CommandsVoice, .TriggersTimers, .QueuesVars, .ObsStudio, .StreamerBot, .ActionsSteps] {
-        w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("bot_subnav").child(bt.key()) }, draw_desktop, on_desktop)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("bot_subnav").child(bt.key()) }, draw_desktop, on_desktop)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
         assert s.bot_sub == bt
     }
 
-    w.input_with(mut s, .Activate { id: ui.key("shell").child("topbar").child("nav_settings") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_settings") }, draw_desktop, on_desktop)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     for sec in [
         SettingsSection.Platforms, .SafetyBots, .TtsBlender, .AudioSpatial,
         .SpeechSubtitles, .Translation, .ObsOverlays, .Plugins, .RemoteBackups, .GeneralRules
     ] {
-        w.input_with(mut s, .Activate { id: ui.key("shell").child("body").child("set_split").child("set_nav").child(sec.key()) }, draw_desktop, on_desktop)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("set_split").child("set_nav").child("sn_sc").child(sec.key()) }, draw_desktop, on_desktop)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
         assert s.settings_sec == sec
     }
 
-    w.input_with(mut s, .Activate { id: ui.key("shell").child("footer").child("panic_btn") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("footer").child("panic_btn") }, draw_desktop, on_desktop)
     assert s.session.queue.panicked
 
     let cmds = ui.Cmds.new<DesktopMsg>()

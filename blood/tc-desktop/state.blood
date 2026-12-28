@@ -341,6 +341,18 @@ pub enum DesktopMsg {
     SaveConfigToDisk
     ExportBackupZip
     ExportStreamDeckZip
+    // Dropdown state messages
+    ToggleTtsModeDd
+    ToggleVoiceDd
+    PickDefaultVoice(u64)
+    ToggleSinkDd
+    PickAudioSink(u64)
+    ToggleMicDd
+    PickMicSource(u64)
+    TogglePresetDd
+    PickPreset(u64)
+    ToggleLangDd
+    PickTargetLang(u64)
     // Live runtime integration messages
     BackendBatch(Vec<BackendEvent>)
     PlayPresetNow
@@ -496,8 +508,15 @@ pub struct DesktopState {
     pub show_quick_jump: bool = false
     pub show_about: bool = false
     pub show_template_help: bool = false
+    pub open_tts_mode_dd: bool = false
+    pub open_voice_dd: bool = false
+    pub open_sink_dd: bool = false
+    pub open_mic_dd: bool = false
+    pub open_preset_dd: bool = false
+    pub open_lang_dd: bool = false
     pub toast_msg: str = ""
     pub toast_is_err: bool = false
+    pub toast_ttl_ticks: u64 = 0
     pub status_text: str = "Ready."
 }
 
@@ -746,25 +765,75 @@ pub fn DesktopState.live_init(
     s
 }
 
-// Offline unit-test fixture ONLY (never used in live runtime!).
+// Offline unit-test & screenshot fixture ONLY (never used in live runtime!).
 pub fn DesktopState.demo() -> DesktopState {
     let s = DesktopState {}
     s.available_voices = voice_list()
+    s.audio_ok = true
+    s.audio_status = "Audio: TC-HELICON GoXLR Mini"
+    s.audio_sinks = ["TC-HELICON GoXLR Mini", "VB-Cable Input", "Default Speakers"]
+    s.selected_sink = "TC-HELICON GoXLR Mini"
+    s.remote_ok = true
+    s.remote_status = "LAN GPU: RTX 2070 SUPER (89 voices)"
+    s.is_speaking = true
+    s.speak_progress = 0.62
+    s.vu_level = 0.58
+    s.current_user = "TheRealPixelKnight_TTV"
+    s.current_text = "\"That boss fight comeback was unreal!\""
+    s.current_voice = "af_bella"
+    s.total_bits = 500
+    s.total_diamonds = 5
+    s.total_usd = 10
+    s.total_subs = 1
+    s.total_follows = 1
+    s.status_text = "Monitoring Twitch (#pixelstreamer), YouTube, and Kick · Ready."
     s.platforms = default_platforms_from_cfg(DesktopPersistedConfig {})
+    s.platforms[0].connected = true
+    s.platforms[0].status_text = "Connected (#pixelstreamer)"
+    s.platforms[1].connected = true
+    s.platforms[1].status_text = "Polling live chat"
+    s.platforms[2].connected = true
+    s.platforms[2].status_text = "Connected"
+    s.platforms[3].connected = true
+    s.platforms[3].status_text = "Bridge connected"
     s.actions = [
         ActionItem {
             id: "shoutout", name: "Shoutout", group: "Community", enabled: true
             steps: [
                 PersistedActionStep { kind: "speak", target: "bm_george", text: "Shoutout from %user%!" }
                 PersistedActionStep { kind: "sound", target: "gentle_chime" }
+                PersistedActionStep { kind: "chat", target: "twitch", text: "Check out %target%!" }
+            ]
+        }
+        ActionItem {
+            id: "raid_alert", name: "Raid Welcome", group: "Alerts", enabled: true
+            steps: [
+                PersistedActionStep { kind: "obs_scene", target: "Live Fullscreen" }
+                PersistedActionStep { kind: "speak", target: "af_heart", text: "Welcome raiders!" }
             ]
         }
     ]
     sync_bot_engine_from_state(mut s)
     s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-so", trigger: "!so", action_id: "shoutout", cooldown_ms: 1000 })
-    s.timers = [TimerItem { name: "Hydration", action_id: "shoutout", interval_sec: 1800, enabled: false }]
-    s.viewers = [ViewerRow { user: "Alice", platform: "Twitch", voice: "af_heart", pitch_st: 0, muted: false, messages: 1 }]
-    s.feed = [FeedEntry { id: "f1", time_str: "test", platform: "twitch", user: "Alice", text: "Hello test!", voice: "af_heart", is_paid: false, status: "Spoken" }]
+    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-hi", trigger: "!tts", action_id: "shoutout", cooldown_ms: 500 })
+    s.timers = [TimerItem { name: "Hydration Check", action_id: "shoutout", interval_sec: 1800, enabled: true }]
+    s.session.bot_engine.global_vars.insert("last_raider", "PixelKnight")
+    s.session.bot_engine.global_vars.insert("sub_count", "42")
+    s.viewers = [
+        ViewerRow { user: "TheRealPixelKnight_TTV", platform: "TWITCH", voice: "af_bella", pitch_st: 0, muted: false, messages: 24 }
+        ViewerRow { user: "CyberpunkSynthwaveDev", platform: "YOUTUBE", voice: "bm_george", pitch_st: -2, muted: false, messages: 11 }
+        ViewerRow { user: "YukiPixel", platform: "TIKTOK", voice: "af_heart", pitch_st: 2, muted: false, messages: 8 }
+        ViewerRow { user: "CountessVonStreamington", platform: "TWITCH", voice: "bf_emma", pitch_st: 0, muted: false, messages: 19 }
+    ]
+    s.feed = [
+        FeedEntry { id: "f1", time_str: "14:41:50", platform: "twitch", user: "TheRealPixelKnight_TTV", text: "That boss fight comeback was unreal!", voice: "af_bella", is_paid: false, status: "Speaking" }
+        FeedEntry { id: "f2", time_str: "14:41:25", platform: "youtube", user: "CyberpunkSynthwaveDev", text: "Voice zoom command timed right on the finisher was comedy gold.", voice: "bm_george", is_paid: false, status: "Spoken" }
+        FeedEntry { id: "f3", time_str: "14:41:00", platform: "tiktok", user: "YukiPixel", text: "Sent 5x Galaxy Rose!", badge: "GIFT", voice: "af_heart", is_paid: true, status: "Spoken" }
+        FeedEntry { id: "f4", time_str: "14:40:30", platform: "kick", user: "CommandCenterModerator", text: "Remember to hydrate! Sound mix is super crisp today.", voice: "am_adam", is_paid: false, status: "Spoken" }
+        FeedEntry { id: "f5", time_str: "14:39:45", platform: "twitch", user: "CountessVonStreamington", text: "Subscribed at Tier 1!", badge: "SUB", voice: "bf_emma", is_paid: true, status: "Spoken" }
+        FeedEntry { id: "f6", time_str: "14:39:00", platform: "twitch", user: "MateoGG", text: "What an incredible play!", badge: "ES->EN", voice: "bm_george", is_paid: false, status: "Spoken" }
+        FeedEntry { id: "f7", time_str: "14:38:30", platform: "youtube", user: "SorenDev", text: "Cleanest boss rush run all week, keep pushing!", badge: "SUPER CHAT", voice: "am_adam", is_paid: true, status: "Spoken" }
+    ]
     s
 }
 
@@ -947,6 +1016,7 @@ fn find_platform_idx(s: DesktopState, plat_id: str) -> Option<u64> {
 fn toast(mut s: DesktopState, msg: str, is_err: bool) {
     s.toast_msg = msg.clone()
     s.toast_is_err = is_err
+    s.toast_ttl_ticks = 120
     s.status_text = msg.clone()
 }
 
@@ -1231,17 +1301,71 @@ fn cycle_from(opts: [str], cur: str, step: i64) -> str {
     opts[0].clone()
 }
 
+pub fn close_all_dds(mut s: DesktopState) {
+    s.open_tts_mode_dd = false
+    s.open_voice_dd = false
+    s.open_sink_dd = false
+    s.open_mic_dd = false
+    s.open_preset_dd = false
+    s.open_lang_dd = false
+}
+
 pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>) {
     match (move msg) {
-        .SelectTab(t) => s.active_tab = t
-        .SelectBotSub(bt) => s.bot_sub = bt
-        .SelectSettings(ss) => s.settings_sec = ss
+        .SelectTab(t) => { close_all_dds(mut s); s.active_tab = t }
+        .SelectBotSub(bt) => { close_all_dds(mut s); s.bot_sub = bt }
+        .SelectSettings(ss) => { close_all_dds(mut s); s.settings_sec = ss }
         .ToggleFullscreen => cmds.fullscreen()
         .QuitApp => cmds.quit()
+        .ToggleTtsModeDd => { let next = !s.open_tts_mode_dd; close_all_dds(mut s); s.open_tts_mode_dd = next }
+        .ToggleVoiceDd => { let next = !s.open_voice_dd; close_all_dds(mut s); s.open_voice_dd = next }
+        .PickDefaultVoice(i) => {
+            let fvs = filtered_voices(s)
+            if (i < fvs.len()) {
+                s.session.config.base.global_chat_rules.default_voice = fvs[i].clone()
+                s.default_voice_idx = i
+                s.current_voice = fvs[i].clone()
+                emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
+            }
+            s.open_voice_dd = false
+        }
+        .ToggleSinkDd => { let next = !s.open_sink_dd; close_all_dds(mut s); s.open_sink_dd = next }
+        .PickAudioSink(i) => {
+            if (i < s.audio_sinks.len()) {
+                s.selected_sink_idx = i
+                s.selected_sink = s.audio_sinks[i].clone()
+                emit_cmd(mut s, .SelectAudioSink(s.selected_sink.clone()))
+            }
+            s.open_sink_dd = false
+        }
+        .ToggleMicDd => { let next = !s.open_mic_dd; close_all_dds(mut s); s.open_mic_dd = next }
+        .PickMicSource(i) => {
+            if (i < s.mic_sources.len()) {
+                s.selected_mic_idx = i
+                s.selected_mic = s.mic_sources[i].clone()
+                if (!s.mic_muted) { emit_cmd(mut s, .SetMicEnabled(true, s.selected_mic.clone())) }
+            }
+            s.open_mic_dd = false
+        }
+        .TogglePresetDd => { let next = !s.open_preset_dd; close_all_dds(mut s); s.open_preset_dd = next }
+        .PickPreset(i) => {
+            s.preset_idx = i % preset_list().len()
+            s.open_preset_dd = false
+        }
+        .ToggleLangDd => { let next = !s.open_lang_dd; close_all_dds(mut s); s.open_lang_dd = next }
+        .PickTargetLang(i) => {
+            let ls = lang_list()
+            s.target_lang_idx = i % ls.len()
+            s.open_lang_dd = false
+            emit_cmd(mut s, .UpdateTranslateConfig { enabled: s.trans_enabled, target_lang: ls[s.target_lang_idx].clone() })
+        }
         .ToggleQuickJump => s.show_quick_jump = !s.show_quick_jump
         .ToggleAbout => s.show_about = !s.show_about
         .ToggleTemplateHelp => s.show_template_help = !s.show_template_help
-        .DismissToast => s.toast_msg = ""
+        .DismissToast => {
+            s.toast_msg = ""
+            s.toast_ttl_ticks = 0
+        }
         .PickTTSMode(i) => {
             s.tts_mode = TTSMode.from_index(i)
             s.session.tts_enabled = s.tts_mode != .AlwaysOff
@@ -1285,6 +1409,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .Tick => {
             s.tick_count += 1
+            if (s.toast_ttl_ticks > 0) {
+                s.toast_ttl_ticks -= 1
+                if (s.toast_ttl_ticks == 0) {
+                    s.toast_msg = ""
+                }
+            }
             // Check real Bot Timers once every ~30 ticks (~1s)
             if (s.is_live && (s.tick_count % 30) == 0) {
                 s.now_ms += 1000

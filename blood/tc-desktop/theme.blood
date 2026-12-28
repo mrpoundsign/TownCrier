@@ -1,173 +1,22 @@
 namespace tc_desktop
 
-// Exact TownCrier Obsidian Slate design system matching docs/screenshots/dashboard.png
-// and internal/ui/theme.go hex-for-hex.
+// Thin delegation layer forwarding TownCrier Obsidian Slate tokens & helpers to tc_kit.
 
-pub fn c_canvas() -> ui.Color { ui.Color.from_rgb(0x0F172A, 1.0) }
-pub fn c_surface() -> ui.Color { ui.Color.from_rgb(0x151F32, 1.0) }
-pub fn c_card() -> ui.Color { ui.Color.from_rgb(0x1E293B, 1.0) }
-pub fn c_inset() -> ui.Color { ui.Color.from_rgb(0x0B1220, 1.0) }
-pub fn c_border() -> ui.Color { ui.Color.from_rgb(0x334155, 1.0) }
-pub fn c_white() -> ui.Color { ui.Color.from_rgb(0xF8FAFC, 1.0) }
-pub fn c_muted() -> ui.Color { ui.Color.from_rgb(0x94A3B8, 1.0) }
-pub fn c_sky() -> ui.Color { ui.Color.from_rgb(0x38BDF8, 1.0) }
-pub fn c_sky_dark() -> ui.Color { ui.Color.from_rgb(0x0284C7, 1.0) }
-pub fn c_red() -> ui.Color { ui.Color.from_rgb(0xEF4444, 1.0) }
-pub fn c_red_dark() -> ui.Color { ui.Color.from_rgb(0x991B1B, 1.0) }
-pub fn c_green() -> ui.Color { ui.Color.from_rgb(0x22C55E, 1.0) }
-pub fn c_amber() -> ui.Color { ui.Color.from_rgb(0xF59E0B, 1.0) }
-pub fn c_paid_row() -> ui.Color { ui.Color.from_rgb(0x0D3B3E, 1.0) }
-pub fn c_paid_border() -> ui.Color { ui.Color.from_rgb(0x14B8A6, 1.0) }
+pub fn c_canvas() -> ui.Color { tc_kit.canvas() }
+pub fn c_surface() -> ui.Color { tc_kit.surface() }
+pub fn c_card() -> ui.Color { tc_kit.card_bg() }
+pub fn c_inset() -> ui.Color { tc_kit.inset() }
+pub fn c_border() -> ui.Color { tc_kit.border() }
+pub fn c_white() -> ui.Color { tc_kit.white() }
+pub fn c_muted() -> ui.Color { tc_kit.muted() }
+pub fn c_sky() -> ui.Color { tc_kit.sky() }
+pub fn c_sky_dark() -> ui.Color { tc_kit.sky_deep() }
+pub fn c_red() -> ui.Color { tc_kit.red() }
+pub fn c_red_dark() -> ui.Color { tc_kit.red_deep() }
+pub fn c_green() -> ui.Color { tc_kit.green() }
+pub fn c_amber() -> ui.Color { tc_kit.amber() }
+pub fn c_paid_row() -> ui.Color { tc_kit.paid_row() }
+pub fn c_paid_border() -> ui.Color { tc_kit.paid_border() }
 
-// Platform brand colors
-pub fn platform_color(platform: str) -> ui.Color {
-    let p = std.text.ascii_lower_str(platform)
-    if (p == "twitch") { ui.Color.from_rgb(0x9146FF, 1.0) }
-    else if (p == "youtube") { ui.Color.from_rgb(0xDC2626, 1.0) }
-    else if (p == "tiktok") { ui.Color.from_rgb(0x06B6D4, 1.0) }
-    else if (p == "kick") { ui.Color.from_rgb(0x16A34A, 1.0) }
-    else { ui.Color.from_rgb(0x475569, 1.0) }
-}
-
-pub fn platform_label(platform: str) -> str {
-    let p = std.text.ascii_lower_str(platform)
-    if (p == "twitch") { "TWITCH" }
-    else if (p == "youtube") { "YOUTUBE" }
-    else if (p == "tiktok") { "TIKTOK" }
-    else if (p == "kick") { "KICK" }
-    else { std.text.ascii_lower_str(platform) }
-}
-
-pub fn st_card(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(c_card())
-        border_w: 1.0
-        border: .Some(c_border())
-        radius: 10.0
-        corners: .Squircle
-        pad: ui.Insets.all(12.0)
-    })
-}
-
-pub fn st_surface(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(c_surface())
-        border_w: 1.0
-        border: .Some(c_border())
-        radius: 10.0
-        corners: .Squircle
-        pad: ui.Insets.all(10.0)
-    })
-}
-
-pub fn st_inset(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(c_inset())
-        border_w: 1.0
-        border: .Some(c_border())
-        radius: 8.0
-        pad: ui.Insets.xy(12.0, 10.0)
-    })
-}
-
-pub fn st_paid_row(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(c_paid_row())
-        border_w: 1.0
-        border: .Some(c_paid_border())
-        radius: 6.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
-}
-
-pub fn st_row_card(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(c_surface())
-        border_w: 1.0
-        border: .Some(c_border())
-        radius: 6.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
-}
-
-pub fn st_h1(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c_white()) })
-}
-
-pub fn st_h2(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c_white()) })
-}
-
-pub fn st_text(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(c_white()) })
-}
-
-pub fn st_muted(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()) })
-}
-
-pub fn st_accent(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(c_sky()) })
-}
-
-pub fn st_green(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(c_green()) })
-}
-
-pub fn st_pill_sky(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(c_sky_dark())
-        color: .Some(c_white())
-        radius: 6.0
-        pad: ui.Insets.xy(10.0, 5.0)
-        hover_bg: .Some(c_sky())
-    })
-}
-
-pub fn st_pill_idle(mut v: ui.View<DesktopMsg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(c_card())
-        border_w: 1.0
-        border: .Some(c_border())
-        color: .Some(c_white())
-        radius: 6.0
-        pad: ui.Insets.xy(10.0, 5.0)
-        hover_bg: .Some(c_border())
-    })
-}
-
-pub fn st_pill_danger(mut v: ui.View<DesktopMsg>, active: bool) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(if (active) { c_red() } else { c_red_dark() })
-        border_w: 1.0
-        border: .Some(c_red())
-        color: .Some(c_white())
-        radius: 6.0
-        pad: ui.Insets.xy(12.0, 5.0)
-        hover_bg: .Some(c_red())
-    })
-}
-
-pub fn chip(mut v: ui.View<DesktopMsg>, key: str, label: str, bg: ui.Color, fg: ui.Color) {
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
-        color: .Some(fg)
-        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
-        radius: 5.0
-        pad: ui.Insets.xy(7.0, 3.0)
-    })
-    v.text(key, label, st)
-}
-
-pub fn stat_pill(mut v: ui.View<DesktopMsg>, key: str, label: str, tint: ui.Color) {
-    let st = v.style(ui.Style {
-        bg: .Some(c_inset())
-        border_w: 1.0
-        border: .Some(tint)
-        color: .Some(tint)
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
-        radius: 6.0
-        pad: ui.Insets.xy(9.0, 4.0)
-    })
-    v.text(key, label, st)
-}
+pub fn platform_color(platform: str) -> ui.Color { tc_kit.platform_color(platform) }
+pub fn platform_label(platform: str) -> str { tc_kit.platform_label(platform) }

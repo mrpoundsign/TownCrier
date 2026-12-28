@@ -1,12 +1,16 @@
 namespace tc_platforms
 
-// Live Twitch IRC-over-WebSocket client using http.WsConn (TLS 1.3 to wss://irc-ws.chat.twitch.tv:443).
-// Supports anonymous read-only (justinfan) and authenticated OAuth chat read.
+// Live Twitch IRC-over-TLS client using OS-native tc_tls (TLS 1.2 + 1.3):
+// - Linux: OpenSSL 3 (libssl.so.3) with CA + hostname verification
+// - Windows: Schannel (secur32 + crypt32 + ws2_32) with Windows CertStore verification
+// Supports anonymous read-only (justinfan) and authenticated OAuth chat read/write.
 
 pub struct TwitchLiveConfig {
     pub channel: str
     pub username: str = ""
     pub oauth_token: str = ""
+    pub host: str = "irc.chat.twitch.tv"
+    pub port: u16 = 6697u16
     pub ws_url: str = "wss://irc-ws.chat.twitch.tv:443"
 }
 
@@ -40,52 +44,41 @@ pub fn build_twitch_login_lines(cfg: TwitchLiveConfig) -> Vec<str> {
     ]
 }
 
-// Runs a live Twitch IRC WebSocket session until stop_flag becomes true or connection closes.
-// Reads optional outbound chat lines from `out_rx` (sent as `PRIVMSG #<channel> :<text>`).
+// Runs a live Twitch IRC-over-TLS session until stop_flag becomes true or connection closes.
+// Reads optional outbound chat lines from `out_rx` (sent as `PRIVMSG #<channel> :<text>\r\n`).
 pub fn run_twitch_live(
     cfg: TwitchLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     out_rx: std.sync.Channel<str>,
     on_status: |bool, str| -> (),
     on_event: |tc_chat.Event| -> (),
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+) needs { tc_tls.TlsSys } {
     let ch = normalize_twitch_channel(cfg.channel)
     if (ch.is_empty()) {
         on_status(false, "Twitch channel is empty")
         return
     }
-    on_status(false, "Connecting to #${ch}...")
-    let dial_cfg = http.WsDialConfig {
-        allow_insecure: cfg.ws_url.starts_with("ws://")
-        allow_private_ips: cfg.ws_url.contains("127.0.0.1") || cfg.ws_url.contains("localhost")
-        connect_timeout_ms: 8000u64
-    }
-    let ws = http.WsConn.connect(cfg.ws_url, [], .None, dial_cfg) catch {
-        err => {
-            on_status(false, "Twitch connect failed: ${err}")
+    on_status(false, "Connecting TLS ${cfg.host}:${cfg.port} (#${ch})...")
+    let stream_res = tc_tls.TlsStream.connect(cfg.host, cfg.port, 8000)
+    let stream = match (stream_res) {
+        .Ok(s) => s
+        .Err(err) => {
+            on_status(false, "Twitch TLS connect failed: ${err}")
             return
         }
     }
-    let closed_cleanly = false
-    errdefer {
-        if (!closed_cleanly) {
-            http.WsConn.abort(move ws)
-        }
-    }
-    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    defer stream.close()
+
     let login_lines = build_twitch_login_lines(cfg)
     for line in login_lines {
-        ws.send_text(line, now_ms + 3000u64) catch {
-            err => {
-                on_status(false, "Twitch login failed: ${err}")
-                closed_cleanly = true
-                http.WsConn.abort(move ws)
-                return
-            }
+        if (!stream.write_str("${line}\r\n")) {
+            on_status(false, "Twitch login write failed: ${tc_tls.last_error_str()}")
+            return
         }
     }
-    on_status(true, "Connected to #${ch}")
+    on_status(true, "Connected TLS to #${ch}")
 
+    let pending: str = ""
     while (!stop_flag.load(.Relaxed)) {
         // Send any queued outbound chat messages (PRIVMSG)
         for _ in 0..8 {
@@ -93,57 +86,46 @@ pub fn run_twitch_live(
                 .Ok(msg_text) => {
                     let trimmed = msg_text.trim()
                     if (!trimmed.is_empty() && !cfg.oauth_token.trim().is_empty()) {
-                        let sdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
-                        ws.send_text("PRIVMSG #${ch} :${trimmed}", sdl) catch { _ => () }
+                        let _ = stream.write_str("PRIVMSG #${ch} :${trimmed}\r\n")
                     }
                 }
                 _ => break
             }
         }
-        let dl = (std.sys.Clock.now() / 1_000_000u64) + 250u64
-        let ev_opt = ws.next_event(dl) catch {
-            _ => {
-                on_status(false, "Twitch disconnected (#${ch})")
-                closed_cleanly = true
-                http.WsConn.abort(move ws)
+        match (stream.read_some(250)) {
+            .Timeout => continue
+            .Closed(err) => {
+                on_status(false, "Twitch disconnected (#${ch}): ${err}")
                 return
             }
-        }
-        if (ev_opt is .Some(ev)) {
-            match (ev) {
-                .Message(msg) => {
-                    if (msg is .Text(raw)) {
-                        for part in raw.split("\n") {
-                            let line = part.trim()
-                            if (line.is_empty()) { continue }
-                            if (line.starts_with("PING ")) {
-                                let pong = "PONG ${line[5..line.len()].clone()}"
-                                let pdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
-                                ws.send_text(pong, pdl) catch { _ => () }
-                                continue
-                            }
-                            if (parse_twitch_irc_line(line) is .Some(chat_ev)) {
-                                on_event(chat_ev)
-                            }
-                        }
+            .Data(chunk) => {
+                pending.push(chunk)
+                loop {
+                    let nl_opt: Option<u64> = try { .Some(pending.find("\n")?) } catch { _ => .None }
+                    let .Some(nl) = nl_opt else { break }
+                    let raw_line = pending[0..nl].clone()
+                    pending = if (nl + 1 < pending.len()) { pending[nl + 1..pending.len()].clone() } else { "" }
+                    let line = raw_line.trim()
+                    if (line.is_empty()) { continue }
+                    if (line.starts_with("PING ")) {
+                        let rest = line[5..line.len()].clone()
+                        let _ = stream.write_str("PONG ${rest}\r\n")
+                        continue
+                    }
+                    if (line.contains(" 001 ")) {
+                        on_status(true, "IRC welcome (#${ch})")
+                    } else if (line.contains(" JOIN #${ch}")) {
+                        on_status(true, "Joined #${ch}")
+                    } else if (line.contains(" ROOMSTATE #${ch}")) {
+                        on_status(true, "Room active (#${ch})")
+                    }
+                    if (parse_twitch_irc_line(line) is .Some(chat_ev)) {
+                        on_event(chat_ev)
                     }
                 }
-                .Ping(data) => {
-                    let pdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
-                    ws.send_pong(data.view_of(), pdl) catch { _ => () }
-                }
-                .Closed(_) => {
-                    on_status(false, "Twitch closed (#${ch})")
-                    closed_cleanly = true
-                    http.WsConn.abort(move ws)
-                    return
-                }
-                _ => ()
             }
         }
     }
-    closed_cleanly = true
-    http.WsConn.close(move ws, http.WsClose.normal(), 1500u64)
     on_status(false, "Disconnected from #${ch}")
 }
 
