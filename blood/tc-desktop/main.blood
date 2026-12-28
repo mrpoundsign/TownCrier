@@ -117,6 +117,10 @@ fn sync_server_state(
         acts.push((a.id.clone(), a.name.clone()))
     }
     std.sync.Shared.with_mutex(shared) { mut st =>
+        let geom_changed = st.overlay_chat_x != s.overlay_chat_x
+            || st.overlay_chat_y != s.overlay_chat_y
+            || st.overlay_chat_w != s.overlay_chat_w
+            || st.overlay_custom_css != s.overlay_custom_css
         st.api.tts_enabled = s.tts_mode != .AlwaysOff
         st.api.output_mode = mode_str
         st.api.paused = s.session.queue.paused
@@ -124,10 +128,14 @@ fn sync_server_state(
         st.api.queue_depth = s.session.queue.depth().to_i64()
         st.api.volume = s.volume
         st.api.current_voice = active_default_voice(s)
+        st.api_token = s.api_bearer_token.clone()
+        st.sb_ws_password = s.sb_ws_password.clone()
         st.overlay_token = s.overlay_token.clone()
         st.overlay_chat_x = s.overlay_chat_x
         st.overlay_chat_y = s.overlay_chat_y
         st.overlay_chat_w = s.overlay_chat_w
+        st.overlay_custom_css = s.overlay_custom_css.clone()
+        if (geom_changed) { st.overlay_rev += 1u64 }
         st.actions_summary = acts
         st.tiktok_likes_mode = s.likes_mode_idx
     }
@@ -375,6 +383,8 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
     let init_cfg = RuntimeInitConfig {
         remote_enabled: true, remote_url: remote_url.clone(), local_sherpa_enabled: false
     }
+    let smoke_db_ch = std.sync.Channel.new<DbCmd>(8)
+    let smoke_db_tx = smoke_db_ch.sink()
     scope {
         let audio_task = fork {
             let a_ev = std.sync.Sink.share(ev_tx)
@@ -387,7 +397,9 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
             let t_srv = server_state.share()
             let t_rurl = remote_url_shared.share()
             let t_rbr = remote_bearer_shared.share()
-            run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_rbr, t_srv)
+            let t_db = std.sync.Sink.share(smoke_db_tx)
+            run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_rbr, t_srv, t_db)
+            std.sync.Sink.release(move t_db)
             std.sync.Sink.release(move t_job)
             std.sync.Sink.release(move t_ev)
             std.sync.Shared.release_mutex(move t_srv)
@@ -447,10 +459,12 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
         let _ = std.tasks.Task.join_ok(move tts_task)
     }
     std.sync.Sink.release(move cmd_tx)
+    std.sync.Sink.release(move smoke_db_tx)
     std.sync.Sink.release(move job_tx)
     std.sync.Sink.release(move player_tx)
     std.sync.Sink.release(move ev_tx)
     std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.release(move smoke_db_ch)
     std.sync.Channel.release(move job_ch)
     std.sync.Channel.close_drain(move player_ch) { move p => tc_audio.PulsePlayer.close(move p) }
     std.sync.Channel.release(move ev_ch)
@@ -656,9 +670,11 @@ pub fn main() -> u8 {
         tc_tls.TlsSys,
         tc_secrets.SecretsSys,
         tc_proc.ProcSys,
+        tc_wasm.WasmSys,
     } {
         let cfg_path = blood_config_path_env()
         let db_path = blood_events_db_path_env()
+        let bot_state_db_path = blood_bot_state_db_path_env()
         let persisted = load_persisted_config_from(cfg_path)
         let saved_bearer = tc_secrets.get_secret(tc_secrets.KEY_REMOTE_BEARER) ?? ""
 
@@ -675,6 +691,25 @@ pub fn main() -> u8 {
             if (arg == "--screenshot") {
                 let out_dir = if (i + 1 < args.len()) { args[i + 1].clone() } else { "build/screenshots" }
                 return run_screenshots(out_dir, persisted)
+            }
+        }
+
+        // Single-instance lock (skip for CLI smoke/screenshot runs above)
+        let is_win = tc_sherpa.win_audio_available()
+        let lock_path = "${data_base_dir()}/com.github.mrpoundsign.towncrier/towncrier-blood.lock"
+        if (is_win) {
+            if (!tc_sherpa.win_single_instance_acquire("Local\\TownCrier-Blood-SingleInstance")) {
+                return 0u8
+            }
+        } else {
+            ensure_parent_dir(lock_path)
+            tc_core_utils.acquire_instance_lock(lock_path, 1u64) catch { _ => () }
+        }
+        defer {
+            if (is_win) {
+                tc_sherpa.win_single_instance_release()
+            } else {
+                tc_core_utils.release_instance_lock(lock_path) catch { _ => () }
             }
         }
 
@@ -721,6 +756,8 @@ pub fn main() -> u8 {
         let deepl_k = tc_secrets.get_secret(tc_secrets.KEY_DEEPL_API_KEY) ?? ""
         let google_k = tc_secrets.get_secret(tc_secrets.KEY_GOOGLE_API_KEY) ?? ""
         let libre_k = tc_secrets.get_secret(tc_secrets.KEY_LIBRE_API_KEY) ?? ""
+        let api_tok = tc_secrets.get_secret(tc_secrets.KEY_API_BEARER) ?? ""
+        let sb_pw = tc_secrets.get_secret(tc_secrets.KEY_SB_WS_PASSWORD) ?? ""
         let mroot = tc_models.default_models_root()
         let whisper_helper_bin = tc_stt.resolve_whisper_helper_path() ?? ""
         let init_cfg = RuntimeInitConfig {
@@ -761,16 +798,33 @@ pub fn main() -> u8 {
         s.deepl_api_key = deepl_k
         s.google_api_key = google_k
         s.libre_api_key = libre_k
+        s.api_bearer_token = api_tok
+        s.sb_ws_password = sb_pw
         s.now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
 
         let _ = tc_sherpa.prefer_x11_on_wsl()
-        let sh = ui.Window.open(1280.0, 820.0, "TownCrier (Blood)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        let init_w = std.num.clamp<f32>(persisted.win_width, 900.0, 3840.0)
+        let init_h = std.num.clamp<f32>(persisted.win_height, 600.0, 2160.0)
+        let sh = ui.Window.open(init_w, init_h, "TownCrier (Blood)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
         if (!sh.is_open()) { return 2u8 }
         defer { sh.close() }
-        let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+        if (is_win) {
+            let _ = tc_sherpa.win_shell_start(true, persisted.hotkey_panic, persisted.hotkey_mode)
+            if (persisted.start_minimized) {
+                let _ = tc_sherpa.win_shell_set_visible(false)
+            } else if (persisted.win_maximized) {
+                let _ = tc_sherpa.win_shell_maximize()
+            }
+        }
+        defer { if (is_win) { tc_sherpa.win_shell_stop() } }
+        let scene = ui.Scene.new<DesktopMsg>(init_w, init_h)
 
         let cmd_ch = std.sync.Channel.new<RuntimeCmd>(128)
         let cmd_tx = cmd_ch.sink()
+        let db_ch = std.sync.Channel.new<DbCmd>(256)
+        let db_tx = db_ch.sink()
+        let bp_ch = std.sync.Channel.new<BotPluginCmd>(64)
+        let bp_tx = bp_ch.sink()
         let job_ch = std.sync.Channel.new<AudioJob>(64)
         let job_tx = job_ch.sink()
         let player_ch = std.sync.Channel.new<tc_audio.PulsePlayer>(4)
@@ -965,13 +1019,25 @@ pub fn main() -> u8 {
                 std.sync.Shared.release_mutex(move stt_wcfg.local_cfg_shared)
                 std.sync.Shared.release_mutex(move stt_wcfg.server_state)
             }
+            let db_task = fork {
+                let d_ev = std.sync.Sink.share(ev_tx)
+                run_db_worker(init_cfg.events_db_path.clone(), bot_state_db_path.clone(), db_ch, d_ev, stop_flag)
+                std.sync.Sink.release(move d_ev)
+            }
+            let bp_task = fork {
+                let bp_ev = std.sync.Sink.share(ev_tx)
+                run_bot_plugin_worker(bp_ch, bp_ev, panic_flag, stop_flag)
+                std.sync.Sink.release(move bp_ev)
+            }
             let tts_task = fork {
                 let t_job = std.sync.Sink.share(job_tx)
                 let t_ev = std.sync.Sink.share(ev_tx)
                 let t_srv = server_state.share()
                 let t_rurl = remote_url_shared.share()
                 let t_rbr = remote_bearer_shared.share()
-                run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_rbr, t_srv)
+                let t_db = std.sync.Sink.share(db_tx)
+                run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_rbr, t_srv, t_db)
+                std.sync.Sink.release(move t_db)
                 std.sync.Sink.release(move t_job)
                 std.sync.Sink.release(move t_ev)
                 std.sync.Shared.release_mutex(move t_srv)
@@ -1135,6 +1201,35 @@ pub fn main() -> u8 {
                     state.now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
                     if (use_win && (state.tick_count % 15) == 0) {
                         state.os_idle_ms = tc_sherpa.win_idle_ms()
+                    }
+                    if (is_win) {
+                        let shev = tc_sherpa.win_shell_poll_events()
+                        if ((shev & 1) != 0 || (shev & 8) != 0) {
+                            apply_msg(mut state, .TogglePanic, mut cmds)
+                        }
+                        if ((shev & 2) != 0) {
+                            apply_backend_event(mut state, .ServerApiCycleMode)
+                        }
+                        if ((shev & 4) != 0) {
+                            let _ = tc_sherpa.win_shell_set_visible(true)
+                        }
+                        if ((shev & 16) != 0) {
+                            apply_msg(mut state, .QuitApp, mut cmds)
+                        }
+                        if ((state.tick_count % 120) == 0) {
+                            if (tc_sherpa.win_shell_get_geometry() is .Some((gw, gh, gmax))) {
+                                let fw = gw.to_f32()
+                                let fh = gh.to_f32()
+                                if (fw >= 600.0 && fh >= 400.0) {
+                                    if (fw != state.win_width || fh != state.win_height || gmax != state.win_maximized) {
+                                        state.win_width = fw
+                                        state.win_height = fh
+                                        state.win_maximized = gmax
+                                        mark_dirty(mut state)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let prev_panic = state.session.queue.panicked
@@ -1336,6 +1431,47 @@ pub fn main() -> u8 {
                                 if (use_win) { tc_sherpa.win_flush() }
                                 let _ = cmd_tx.try_send(.ClearAudioQueue)
                             }
+                            .UpsertViewer(vw) => { let _ = db_tx.try_send(.UpsertViewer(vw.clone())) }
+                            .DeleteViewer { platform, user } => { let _ = db_tx.try_send(.DeleteViewer { platform: platform.clone(), user: user.clone() }) }
+                            .RedactEvent(eid) => { let _ = db_tx.try_send(.RedactEvent(eid.clone())) }
+                            .PruneOldLogs(_) => { let _ = db_tx.try_send(.PruneRetentionDays { days: state.log_retention_days, now_ms: state.now_ms }) }
+                            .PruneLogsDays(days) => { let _ = db_tx.try_send(.PruneRetentionDays { days: days, now_ms: state.now_ms }) }
+                            .ExportLogsJsonl => { let _ = db_tx.try_send(.ExportLogsJsonl("${init_cfg.exports_dir}/blood-events.jsonl")) }
+                            .QueryLogsPage { search, platform, paid_only, limit, offset } => {
+                                let _ = db_tx.try_send(.QueryLogsPage { search: search.clone(), platform: platform.clone(), paid_only: paid_only, limit: limit, offset: offset })
+                            }
+                            .BackupEventsDb => { let _ = db_tx.try_send(.BackupDb("${init_cfg.backups_dir}/blood-events-backup.db")) }
+                            .RestoreEventsDb(p) => { let _ = db_tx.try_send(.RestoreDb(p.clone())) }
+                            .SaveBotVar { name, value } => {
+                                let _ = db_tx.try_send(.BotSetVar { key: name.clone(), kind: "string", value: value.clone(), now_ms: state.now_ms })
+                                let _ = cmd_tx.try_send(.SaveBotVar { name: name.clone(), value: value.clone() })
+                            }
+                            .BotAddQuote { platform, user_name, game_name, quote } => {
+                                let _ = db_tx.try_send(.BotAddQuote { platform: platform.clone(), user_id: user_name.clone(), user_name: user_name.clone(), game_name: game_name.clone(), quote: quote.clone(), now_ms: state.now_ms })
+                            }
+                            .SavePluginKv { plugin_id, key, value } => {
+                                let _ = db_tx.try_send(.PluginKvSet { plugin_id: plugin_id.clone(), key: key.clone(), value: value.clone() })
+                            }
+                            .LoadPluginKv { plugin_id, key } => {
+                                let _ = db_tx.try_send(.PluginKvGet { plugin_id: plugin_id.clone(), key: key.clone() })
+                            }
+                            .RunRichBotAction { action_id, queue_id, steps, user, platform, raw_input, dry_run } => {
+                                let _ = bp_tx.try_send(.EnqueueBotRun { action_id: action_id.clone(), queue_id: queue_id.clone(), steps: steps.clone(), user: user.clone(), platform: platform.clone(), raw_input: raw_input.clone(), dry_run: dry_run })
+                            }
+                            .StartPlugin(dp) => { let _ = bp_tx.try_send(.StartPlugin(dp.clone())) }
+                            .StopPlugin(pid) => { let _ = bp_tx.try_send(.StopPlugin(pid.clone())) }
+                            .DispatchPluginUiAction { plugin_id, action_id, payload_json } => {
+                                let _ = bp_tx.try_send(.DispatchPluginUiAction { plugin_id: plugin_id.clone(), action_id: action_id.clone(), payload_json: payload_json.clone() })
+                            }
+                            .RunCSharpScript { script_id, name, code, compile_only } => {
+                                let _ = bp_tx.try_send(.RunCSharpScript { script_id: script_id.clone(), name: name.clone(), code: code.clone(), compile_only: compile_only })
+                            }
+                            .ApplyWindowsShellConfig { enable_tray, panic_spec, mode_spec } => {
+                                if (is_win) {
+                                    tc_sherpa.win_shell_stop()
+                                    let _ = tc_sherpa.win_shell_start(enable_tray, panic_spec, mode_spec)
+                                }
+                            }
                             other => { let _ = cmd_tx.try_send(other.clone()) }
                         }
                     }
@@ -1396,7 +1532,15 @@ pub fn main() -> u8 {
                                         .Err(err) => apply_backend_event(mut state, .AudioStatus { ok: false, detail: err.message })
                                     }
                                 }
-                                other => apply_backend_event(mut state, move other)
+                                other => {
+                                    if (other is .SpeechFinished { .. }) {
+                                        std.sync.Shared.with_mutex(server_state) { mut st =>
+                                            st.now_speaking_active = false
+                                            st.overlay_rev += 1u64
+                                        }
+                                    }
+                                    apply_backend_event(mut state, move other)
+                                }
                             }
                             got_inbound = true
                         }
@@ -1424,10 +1568,14 @@ pub fn main() -> u8 {
             let _ = skip_epoch.fetch_add(1u64, .AcqRel)
             let _ = save_persisted_config_to(cfg_path, build_persisted_cfg(s))
             let _ = cmd_tx.try_send(.Shutdown)
+            let _ = db_tx.try_send(.Shutdown)
+            let _ = bp_tx.try_send(.Shutdown)
 
             let _ = std.tasks.Task.join_ok(move audio_task)
             let _ = std.tasks.Task.join_ok(move mic_task)
             let _ = std.tasks.Task.join_ok(move stt_task)
+            let _ = std.tasks.Task.join_ok(move db_task)
+            let _ = std.tasks.Task.join_ok(move bp_task)
             let _ = std.tasks.Task.join_ok(move tts_task)
             let _ = std.tasks.Task.join_ok(move http_task)
             let _ = std.tasks.Task.join_ok(move tw_task)
@@ -1439,6 +1587,8 @@ pub fn main() -> u8 {
         }
 
         std.sync.Sink.release(move cmd_tx)
+        std.sync.Sink.release(move db_tx)
+        std.sync.Sink.release(move bp_tx)
         std.sync.Sink.release(move job_tx)
         std.sync.Sink.release(move player_tx)
         std.sync.Sink.release(move rec_tx)
@@ -1455,6 +1605,8 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move tt_ctrl_tx)
         std.sync.Sink.release(move obs_ctrl_tx)
         std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move db_ch)
+        std.sync.Channel.release(move bp_ch)
         std.sync.Channel.release(move job_ch)
         std.sync.Channel.close_drain(move player_ch) { move p => tc_audio.PulsePlayer.close(move p) }
         std.sync.Channel.close_drain(move rec_ch) { move opt => match (move opt) { .Some(r) => tc_audio.PulseRecorder.close(move r), .None => () } }

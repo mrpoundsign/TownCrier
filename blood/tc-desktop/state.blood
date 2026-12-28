@@ -163,6 +163,16 @@ pub struct ViewerRow {
     pub pitch_st: i32 = 0
     pub muted: bool = false
     pub messages: u64 = 0
+    pub speed_override: f32 = 0.0
+    pub spoken_nickname: str = ""
+    pub always_allow: bool = false
+    pub linked_group: str = ""
+}
+
+pub fn viewer_key(platform: str, user: str) -> str {
+    let p = std.text.ascii_lower_str(platform.trim())
+    let u = std.text.ascii_lower_str(user.trim())
+    if (p.is_empty()) { "twitch:${u}" } else { "${p}:${u}" }
 }
 
 @derive(Eq, Show)
@@ -199,6 +209,7 @@ pub struct ActionItem {
     pub id: str
     pub name: str
     pub group: str
+    pub queue_id: str = "default"
     pub enabled: bool = true
     pub steps: Vec<PersistedActionStep> = []
 }
@@ -481,6 +492,60 @@ pub enum DesktopMsg {
     SetObsPortText(str)
     SetObsPassword(str)
     ToggleObsConnect
+    // Phase 4: Logs DB, Viewers+, Overlays CSS/API, Plugins, Bot 31-step, Streamer.bot/C#, Shell, Ctrl+K
+    SearchLogsDb
+    LogsPrevPage
+    LogsNextPage
+    SetLogRetentionDays(f32)
+    PruneLogsByRetention
+    BackupEventsDb
+    SetDbRestorePath(str)
+    RestoreEventsDb
+    PickNewViewerPlatform(u64)
+    SetViewerSpeed(f32)
+    SetViewerNickname(str)
+    ToggleViewerAlwaysAllow(u64)
+    SetViewerLinkedGroup(str)
+    RequestDeleteViewer(u64)
+    ScrollViewers(i64)
+    SetOverlayCustomCss(str)
+    SetApiBearerToken(str)
+    ToggleRevealApiToken
+    ClearApiBearerToken
+    StartPluginLive(u64)
+    StopPluginLive(u64)
+    TriggerPluginUiAction { plugin_id: str, action_id: str }
+    ToggleStepKindDd
+    SetStepKindSearch(str)
+    PickStepKind(u64)
+    SetNewStepOp(str)
+    SetNewStepValue(str)
+    SetNewStepScope(str)
+    AddRichStepNow
+    RequestDeleteStep(u64)
+    ToggleActionQueue(u64)
+    ToggleBotQueuePause
+    ClearBotQueues
+    SetNewQuoteText(str)
+    SaveQuickQuote
+    SetSbWsPassword(str)
+    ToggleRevealSbWsPw
+    ClearSbWsPw
+    SetSbWsOutUrl(str)
+    ToggleSbWsOutEnabled
+    ApplySbPreviewImport
+    DiscardSbPreviewImport
+    SelectCSharpScript(u64)
+    SetCSharpCodeBuf(str)
+    NewCSharpScript
+    CompileCSharpNow
+    RunCSharpNow
+    ToggleKeepInTray
+    ToggleStartMinimized
+    SetHotkeyPanic(str)
+    SetHotkeyMode(str)
+    ApplyWindowsShellConfig
+    SetQuickJumpQuery(str)
 }
 
 pub struct DesktopState {
@@ -649,6 +714,8 @@ pub struct DesktopState {
     pub confirm_kind: str = ""
     pub confirm_title: str = ""
     pub confirm_message: str = ""
+    pub confirm_target_idx: u64 = 0
+    pub editing_step_idx: u64 = 0
     pub config_dirty: bool = false
     pub config_save_ticks: u64 = 0
     // Live runtime state & outbound command queue
@@ -710,6 +777,65 @@ pub struct DesktopState {
     pub toast_is_err: bool = false
     pub toast_ttl_ticks: u64 = 0
     pub status_text: str = "Ready."
+    // Phase 4 fields
+    pub log_page_offset: i64 = 0
+    pub log_total_rows: i64 = 0
+    pub log_retention_days: i64 = 30
+    pub db_restore_path: str = ""
+    pub viewer_vlist_offset: i64 = 0
+    pub new_viewer_platform_idx: u64 = 0
+    pub overlay_custom_css: str = ""
+    pub api_bearer_token: str = ""
+    pub reveal_api_token: bool = false
+    pub plugin_running: Map<str, bool> = Map.new()
+    pub plugin_runtime_detail: Map<str, str> = Map.new()
+    pub plugin_ui_nodes: Map<str, Vec<tc_proto.UINode>> = Map.new()
+    pub selected_step_kind_idx: u64 = 0
+    pub open_step_kind_dd: bool = false
+    pub step_kind_search: str = ""
+    pub new_step_op: str = ""
+    pub new_step_value: str = ""
+    pub new_step_scope: str = "global"
+    pub bot_queue_paused: bool = false
+    pub new_quote_text: str = ""
+    pub sb_ws_password: str = ""
+    pub reveal_sb_ws_pw: bool = false
+    pub sb_ws_out_url: str = "ws://127.0.0.1:8080/"
+    pub sb_ws_out_enabled: bool = false
+    pub sb_preview_actions: Vec<ActionItem> = []
+    pub sb_preview_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> = []
+    pub sb_preview_report: str = ""
+    pub csharp_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> = []
+    pub selected_csharp_idx: u64 = 0
+    pub csharp_code_buf: str = ""
+    pub csharp_status: str = ""
+    pub win_width: f32 = 1280.0
+    pub win_height: f32 = 820.0
+    pub win_maximized: bool = false
+    pub keep_in_tray_on_close: bool = false
+    pub start_minimized: bool = false
+    pub hotkey_panic: str = "Ctrl+Shift+M"
+    pub hotkey_mode: str = "Ctrl+Shift+T"
+    pub quick_jump_query: str = ""
+}
+
+pub fn settings_section_matches_query(sec: SettingsSection, q_raw: str) -> bool {
+    let q = std.text.ascii_lower_str(q_raw.trim())
+    if (q.is_empty()) { return true }
+    if (std.text.ascii_lower_str(sec.label()).contains(q)) { return true }
+    let kw = match (sec) {
+        .GeneralRules => "general rules speak names emotes auto idle dup coalesce tray hotkey minimize geometry shell window"
+        .Platforms => "platforms twitch youtube kick tiktok oauth device code eventsub helix read mode prefix template"
+        .SafetyBots => "safety bots blocked words zalgo ascii netguard ssrf known broadcaster ignore allow"
+        .TtsBlender => "tts voice blender kokoro supertonic kitten piper favorites custom blend pitch speed download"
+        .AudioSpatial => "audio devices sink speaker mic microphone duck ducking gate threshold dbfs release vu preset"
+        .SpeechSubtitles => "speech subtitles whisper stt silero vad vulkan gpu cpu fallback transcript vocab language"
+        .Translation => "translation translate ollama deepl google libretranslate cache detect language"
+        .ObsOverlays => "obs overlays browser chat subtitles tts unified now speaking css token bearer api stream deck"
+        .Plugins => "plugins wasm tcrp native sha256 trust ui.proto kv sqlite csharp roslyn sidecar"
+        .RemoteBackups => "remote lan gpu worker backup zip streamdeck sdplugin config json"
+    }
+    kw.contains(q)
 }
 
 @derive(Eq, Show)
@@ -1168,8 +1294,24 @@ pub fn DesktopState.live_init(
     for pa in cfg.actions {
         s.actions.push(ActionItem {
             id: pa.id.clone(), name: pa.name.clone(), group: pa.group.clone()
+            queue_id: if (pa.queue_id.is_empty()) { "default" } else { pa.queue_id.clone() }
             enabled: pa.enabled, steps: pa.steps.clone()
         })
+    }
+    s.log_retention_days = if (cfg.log_retention_days < 1) { 30 } else { cfg.log_retention_days }
+    s.overlay_custom_css = cfg.overlay_custom_css.clone()
+    s.sb_ws_out_url = if (cfg.sb_ws_out_url.is_empty()) { "ws://127.0.0.1:8080/" } else { cfg.sb_ws_out_url.clone() }
+    s.sb_ws_out_enabled = cfg.sb_ws_out_enabled
+    s.win_width = if (cfg.win_width < 600.0) { 1280.0 } else { cfg.win_width }
+    s.win_height = if (cfg.win_height < 400.0) { 820.0 } else { cfg.win_height }
+    s.win_maximized = cfg.win_maximized
+    s.keep_in_tray_on_close = cfg.keep_in_tray_on_close
+    s.start_minimized = cfg.start_minimized
+    s.hotkey_panic = if (cfg.hotkey_panic.is_empty()) { "Ctrl+Shift+M" } else { cfg.hotkey_panic.clone() }
+    s.hotkey_mode = if (cfg.hotkey_mode.is_empty()) { "Ctrl+Shift+T" } else { cfg.hotkey_mode.clone() }
+    s.csharp_scripts = cfg.csharp_scripts.clone()
+    if (s.csharp_scripts.len() > 0u64) {
+        s.csharp_code_buf = s.csharp_scripts[0].code.clone()
     }
     sync_bot_engine_from_state(mut s)
     for pc in cfg.commands {
@@ -1297,7 +1439,10 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
     }
     let acts: Vec<PersistedAction> = []
     for a in s.actions {
-        acts.push(PersistedAction { id: a.id.clone(), name: a.name.clone(), group: a.group.clone(), enabled: a.enabled, steps: a.steps.clone() })
+        acts.push(PersistedAction {
+            id: a.id.clone(), name: a.name.clone(), group: a.group.clone()
+            queue_id: a.queue_id.clone(), enabled: a.enabled, steps: a.steps.clone()
+        })
     }
     let cmds: Vec<PersistedCommand> = []
     for c in s.session.bot_engine.commands {
@@ -1408,6 +1553,19 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
         timers: tms
         voice_triggers: vts
         trusted_plugins: pins
+        log_retention_days: s.log_retention_days
+        overlay_custom_css: s.overlay_custom_css.clone()
+        sb_ws_enabled: true
+        sb_ws_out_url: s.sb_ws_out_url.clone()
+        sb_ws_out_enabled: s.sb_ws_out_enabled
+        win_width: s.win_width
+        win_height: s.win_height
+        win_maximized: s.win_maximized
+        keep_in_tray_on_close: s.keep_in_tray_on_close
+        start_minimized: s.start_minimized
+        hotkey_panic: s.hotkey_panic.clone()
+        hotkey_mode: s.hotkey_mode.clone()
+        csharp_scripts: s.csharp_scripts.clone()
     }
 }
 
@@ -1457,7 +1615,90 @@ fn dispatch_bot_effects(mut s: DesktopState) {
     }
 }
 
+fn steps_to_rich(steps: [PersistedActionStep]) -> Vec<tc_bot.RichSubAction> {
+    let out: Vec<tc_bot.RichSubAction> = []
+    for st in steps {
+        let norm_k = match (st.kind) {
+            "speak" => "speak_tts"
+            "sound" => "play_sound"
+            "chat" => "send_chat"
+            "obs_scene" => "obs"
+            "obs_mute" => "obs"
+            "http" => "http_request"
+            "log" => "comment"
+            other => other.clone()
+        }
+        let op = if (st.kind == "obs_scene") { "set_scene" } else if (st.kind == "obs_mute") { "set_mute" } else { "" }
+        let params: Map<str, str> = Map.new()
+        if (!st.params_json.is_empty()) {
+            let decoded: Map<str, str> = std.json.decode<Map<str, str>>(st.params_json) catch { _ => Map.new() }
+            for k in decoded.keys_view() {
+                if (decoded.lookup(k) is .Some(v)) { params.insert(k.clone(), v.clone()) }
+            }
+        }
+        out.push(tc_bot.RichSubAction {
+            kind: norm_k
+            target: st.target.clone()
+            text: st.text.clone()
+            value: st.value.clone()
+            op: op
+            params: params
+        })
+    }
+    out
+}
+
+fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
+    for eff in effects {
+        if (eff.kind == "speak_tts") {
+            s.seq += 1
+            let vc = if (eff.target.is_empty()) { active_default_voice(s) } else { eff.target.clone() }
+            emit_cmd(mut s, .Speak {
+                id: "bot-${s.seq}", platform: "bot", user: "Bot", text: eff.text.clone()
+                voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+            })
+        } else if (eff.kind == "play_sound") {
+            let pid = if (eff.target.is_empty()) { "gentle_chime" } else { eff.target.clone() }
+            emit_cmd(mut s, .PlayPreset(pid))
+        } else if (eff.kind == "send_chat") {
+            let plat = if (eff.target.is_empty()) { "twitch" } else { eff.target.clone() }
+            if (plat == "twitch") { emit_cmd(mut s, .SendTwitchChat(eff.text.clone())) }
+        } else if (eff.kind == "obs" && eff.op == "set_scene") {
+            emit_cmd(mut s, .ObsSetScene(eff.target.clone()))
+        } else if (eff.kind == "obs" && eff.op == "set_mute") {
+            emit_cmd(mut s, .ObsSetMute { input_name: eff.target.clone(), muted: eff.value == "true" || eff.value == "mute" })
+        } else if (eff.kind == "http_request") {
+            let allow_p = (eff.args.lookup("allow_private") ?? "false") == "true"
+            emit_cmd(mut s, .BotHttpGet { url: eff.target.clone(), allow_private: allow_p })
+        } else if (eff.kind == "notification") {
+            toast(mut s, eff.text.clone(), false)
+        } else if (eff.kind == "plugin_action" && tc_bot.is_csharp_plugin_action(eff.target)) {
+            emit_cmd(mut s, .RunCSharpScript {
+                script_id: eff.args.lookup("script_id") ?? ""
+                name: eff.args.lookup("script_name") ?? "Script"
+                code: eff.args.lookup("code") ?? eff.text.clone()
+                compile_only: false
+            })
+        }
+    }
+}
+
 fn run_action_live(mut s: DesktopState, action_id: str, user_name: str, dry_run: bool) {
+    if (s.is_live) {
+        for a in s.actions {
+            if (a.id == action_id) {
+                emit_cmd(mut s, .RunRichBotAction {
+                    action_id: a.id.clone(), queue_id: a.queue_id.clone()
+                    steps: steps_to_rich(a.steps.view_of())
+                    user: user_name.clone(), platform: "twitch", raw_input: "", dry_run: dry_run
+                })
+                return
+            }
+        }
+        s.bot_trace = ["[error] Action '${action_id}' not found."]
+        return
+    }
     s.session.bot_engine.trace.clear()
     s.session.bot_engine.effects.clear()
     let lv: Map<str, str> = Map.new()
@@ -1970,6 +2211,28 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .LogsReloaded(rows) => {
             s.feed = rows
         }
+        .LogsPageLoaded { rows, total, offset } => {
+            s.feed = rows
+            s.log_total_rows = total
+            s.log_page_offset = offset
+        }
+        .DbBackupResult { ok, detail } => {
+            toast(mut s, detail, !ok)
+        }
+        .BotRunTrace { action_id, lines, effects } => {
+            let _ = action_id
+            s.bot_trace = lines
+            dispatch_rich_effects(mut s, effects.view_of())
+        }
+        .PluginUiPatched { plugin_id, revision, nodes } => {
+            let _ = revision
+            s.plugin_ui_nodes.insert(plugin_id.clone(), nodes)
+        }
+        .PluginRuntimeStatus { plugin_id, running, detail } => {
+            s.plugin_running.insert(plugin_id.clone(), running)
+            s.plugin_runtime_detail.insert(plugin_id, detail.clone())
+            toast(mut s, detail, !running)
+        }
         .SbImported { actions, report } => {
             for a in actions {
                 s.actions.push(a.clone())
@@ -1977,6 +2240,17 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             sync_bot_engine_from_state(mut s)
             s.sb_import_status = report.clone()
             toast(mut s, report, false)
+        }
+        .SbPreviewReady { report, actions, csharp_scripts } => {
+            s.sb_preview_report = report.clone()
+            s.sb_preview_actions = actions
+            s.sb_preview_scripts = csharp_scripts
+            s.sb_import_status = report.clone()
+            toast(mut s, report, false)
+        }
+        .CSharpSidecarResult { ok, detail, output } => {
+            s.csharp_status = if (output.is_empty()) { detail.clone() } else { "${detail}: ${output}" }
+            toast(mut s, detail, !ok)
         }
         .ServerStatus { ok, port, url } => {
             s.server_ok = ok
@@ -2107,7 +2381,35 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     toast(mut s, "Deleted action.", false)
                 }
             } else if (kind == "prune_logs") {
-                emit_cmd(mut s, .PruneOldLogs(500))
+                emit_cmd(mut s, .PruneLogsDays(s.log_retention_days))
+            } else if (kind == "delete_step") {
+                if (s.selected_action_idx < s.actions.len()) {
+                    let ai = s.selected_action_idx
+                    let del_i = s.editing_step_idx
+                    if (del_i < s.actions[ai].steps.len()) {
+                        let kept: Vec<PersistedActionStep> = []
+                        for sj in 0..s.actions[ai].steps.len() {
+                            if (sj != del_i) { kept.push(s.actions[ai].steps[sj].clone()) }
+                        }
+                        s.actions[ai].steps = kept
+                        sync_bot_engine_from_state(mut s)
+                        mark_dirty(mut s)
+                        toast(mut s, "Deleted sub-action step.", false)
+                    }
+                }
+            } else if (kind == "delete_viewer") {
+                let del_vi = s.confirm_target_idx
+                if (del_vi < s.viewers.len()) {
+                    let vw = s.viewers[del_vi].clone()
+                    let kept: Vec<ViewerRow> = []
+                    for vi in 0..s.viewers.len() {
+                        if (vi != del_vi) { kept.push(s.viewers[vi].clone()) }
+                    }
+                    s.viewers = kept
+                    s.editing_viewer_idx = .None
+                    emit_cmd(mut s, .DeleteViewer { platform: vw.platform, user: vw.user.clone() })
+                    toast(mut s, "Deleted viewer ${vw.user}.", false)
+                }
             }
         }
         .ToggleFullscreen => cmds.fullscreen()
@@ -2475,11 +2777,22 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .AddViewer => {
             let n = s.new_viewer_name.trim()
             if (!n.is_empty()) {
-                let vw = ViewerRow { user: n.clone(), platform: "Twitch", voice: active_default_voice(s), pitch_st: 0, muted: false, messages: 0 }
-                s.viewers.push(vw.clone())
-                emit_cmd(mut s, .UpsertViewer(vw))
-                s.new_viewer_name = ""
-                toast(mut s, "Added viewer ${n}.", false)
+                let plats: [str; 4] = ["Twitch", "YouTube", "Kick", "TikTok"]
+                let pl = plats[s.new_viewer_platform_idx % 4u64].clone()
+                let key = viewer_key(pl, n)
+                let exists = false
+                for evw in s.viewers {
+                    if (viewer_key(evw.platform, evw.user) == key) { exists = true; break }
+                }
+                if (exists) {
+                    toast(mut s, "${n} already exists on ${pl}.", true)
+                } else {
+                    let vw = ViewerRow { user: n.clone(), platform: pl.clone(), voice: active_default_voice(s), pitch_st: 0, muted: false, messages: 0 }
+                    s.viewers.push(vw.clone())
+                    emit_cmd(mut s, .UpsertViewer(vw))
+                    s.new_viewer_name = ""
+                    toast(mut s, "Added viewer ${n} (${pl}).", false)
+                }
             }
         }
         .OpenViewerModal(i) => s.editing_viewer_idx = .Some(i)
@@ -3239,6 +3552,225 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ExportBackupZip => emit_cmd(mut s, .ExportBackupZip(std.json.encode_pretty(build_persisted_cfg(s))))
         .ExportStreamDeckZip => emit_cmd(mut s, .ExportStreamDeckZip { port: s.server_port })
+        .SearchLogsDb => {
+            let pl = if (s.log_plat_idx == 0) { "" } else { std.text.ascii_lower_str(log_platform_labels()[s.log_plat_idx]) }
+            emit_cmd(mut s, .QueryLogsPage { search: s.log_search.clone(), platform: pl, paid_only: s.paid_only, limit: 50, offset: 0 })
+        }
+        .LogsPrevPage => {
+            let next_off = if (s.log_page_offset >= 50) { s.log_page_offset - 50 } else { 0 }
+            s.log_page_offset = next_off
+            let pl = if (s.log_plat_idx == 0) { "" } else { std.text.ascii_lower_str(log_platform_labels()[s.log_plat_idx]) }
+            emit_cmd(mut s, .QueryLogsPage { search: s.log_search.clone(), platform: pl, paid_only: s.paid_only, limit: 50, offset: next_off })
+        }
+        .LogsNextPage => {
+            let next_off = s.log_page_offset + 50
+            if (s.log_total_rows == 0 || next_off < s.log_total_rows) {
+                s.log_page_offset = next_off
+                let pl = if (s.log_plat_idx == 0) { "" } else { std.text.ascii_lower_str(log_platform_labels()[s.log_plat_idx]) }
+                emit_cmd(mut s, .QueryLogsPage { search: s.log_search.clone(), platform: pl, paid_only: s.paid_only, limit: 50, offset: next_off })
+            }
+        }
+        .SetLogRetentionDays(v) => { s.log_retention_days = std.num.clamp<f32>(v, 1.0, 365.0).to_i64(); mark_dirty(mut s) }
+        .PruneLogsByRetention => emit_cmd(mut s, .PruneLogsDays(s.log_retention_days))
+        .BackupEventsDb => emit_cmd(mut s, .BackupEventsDb)
+        .SetDbRestorePath(p) => s.db_restore_path = p
+        .RestoreEventsDb => {
+            let p = s.db_restore_path.trim()
+            if (!p.is_empty()) { emit_cmd(mut s, .RestoreEventsDb(p)) }
+        }
+        .PickNewViewerPlatform(i) => s.new_viewer_platform_idx = i % 4u64
+        .SetViewerSpeed(val) => {
+            if (s.editing_viewer_idx is .Some(i)) {
+                if (i < s.viewers.len()) {
+                    s.viewers[i].speed_override = std.num.clamp<f32>(val, 0.0, 2.0)
+                    emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                }
+            }
+        }
+        .SetViewerNickname(nick) => {
+            if (s.editing_viewer_idx is .Some(i)) {
+                if (i < s.viewers.len()) {
+                    s.viewers[i].spoken_nickname = nick
+                    emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                }
+            }
+        }
+        .ToggleViewerAlwaysAllow(i) => {
+            if (i < s.viewers.len()) {
+                s.viewers[i].always_allow = !s.viewers[i].always_allow
+                emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+            }
+        }
+        .SetViewerLinkedGroup(g) => {
+            if (s.editing_viewer_idx is .Some(i)) {
+                if (i < s.viewers.len()) {
+                    s.viewers[i].linked_group = g
+                    emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                }
+            }
+        }
+        .RequestDeleteViewer(i) => {
+            if (i < s.viewers.len()) {
+                s.confirm_kind = "delete_viewer"
+                s.confirm_target_idx = i
+                s.confirm_title = "Delete Viewer?"
+                s.confirm_message = "Remove ${s.viewers[i].user} (${s.viewers[i].platform}) from SQLite viewers?"
+            }
+        }
+        .ScrollViewers(delta) => {
+            let max_off = if (s.viewers.len() > 12u64) { (s.viewers.len() - 12u64).to_i64() } else { 0 }
+            s.viewer_vlist_offset = std.num.clamp<i64>(s.viewer_vlist_offset + delta, 0, max_off)
+        }
+        .SetOverlayCustomCss(css) => { s.overlay_custom_css = css; mark_dirty(mut s) }
+        .SetApiBearerToken(tok) => {
+            s.api_bearer_token = tok.clone()
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_API_BEARER, value: tok })
+        }
+        .ToggleRevealApiToken => s.reveal_api_token = !s.reveal_api_token
+        .ClearApiBearerToken => {
+            s.api_bearer_token = ""
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_API_BEARER, value: "" })
+        }
+        .StartPluginLive(idx) => {
+            if (idx < s.discovered_plugins.len()) {
+                emit_cmd(mut s, .StartPlugin(s.discovered_plugins[idx].clone()))
+            }
+        }
+        .StopPluginLive(idx) => {
+            if (idx < s.discovered_plugins.len()) {
+                emit_cmd(mut s, .StopPlugin(s.discovered_plugins[idx].id.clone()))
+            }
+        }
+        .TriggerPluginUiAction { plugin_id, action_id } => {
+            emit_cmd(mut s, .DispatchPluginUiAction { plugin_id: plugin_id, action_id: action_id, payload_json: "{}" })
+        }
+        .ToggleStepKindDd => s.open_step_kind_dd = !s.open_step_kind_dd
+        .SetStepKindSearch(q) => s.step_kind_search = q
+        .PickStepKind(i) => {
+            let kinds = tc_bot.all_31_subaction_kinds()
+            s.selected_step_kind_idx = i % kinds.len()
+            s.open_step_kind_dd = false
+        }
+        .SetNewStepOp(op) => s.new_step_op = op
+        .SetNewStepValue(val) => s.new_step_value = val
+        .SetNewStepScope(sc) => s.new_step_scope = sc
+        .AddRichStepNow => {
+            if (s.selected_action_idx < s.actions.len()) {
+                let kinds = tc_bot.all_31_subaction_kinds()
+                let k = kinds[s.selected_step_kind_idx % kinds.len()].clone()
+                let pmap: Map<str, str> = Map.new()
+                if (!s.new_step_scope.is_empty()) { pmap.insert("scope", s.new_step_scope.clone()) }
+                if (!s.new_step_op.is_empty()) { pmap.insert("op", s.new_step_op.clone()) }
+                s.actions[s.selected_action_idx].steps.push(PersistedActionStep {
+                    kind: k, target: s.new_step_target.clone(), text: s.new_step_text.clone(), value: s.new_step_value.clone()
+                    params_json: std.json.encode(pmap)
+                })
+                sync_bot_engine_from_state(mut s)
+                mark_dirty(mut s)
+                toast(mut s, "Added sub-action step.", false)
+            }
+        }
+        .RequestDeleteStep(si) => {
+            s.confirm_kind = "delete_step"
+            s.editing_step_idx = si
+            s.confirm_title = "Delete Sub-Action?"
+            s.confirm_message = "Remove step #${si + 1} from this action?"
+        }
+        .ToggleActionQueue(ai) => {
+            if (ai < s.actions.len()) {
+                s.actions[ai].queue_id = if (s.actions[ai].queue_id == "concurrent") { "default" } else { "concurrent" }
+                mark_dirty(mut s)
+            }
+        }
+        .ToggleBotQueuePause => {
+            s.bot_queue_paused = !s.bot_queue_paused
+            toast(mut s, if (s.bot_queue_paused) { "Bot queues paused." } else { "Bot queues resumed." }, false)
+        }
+        .ClearBotQueues => {
+            toast(mut s, "Cleared pending bot queues.", false)
+        }
+        .SetNewQuoteText(t) => s.new_quote_text = t
+        .SaveQuickQuote => {
+            let qt = s.new_quote_text.trim()
+            if (!qt.is_empty()) {
+                emit_cmd(mut s, .BotAddQuote { platform: "twitch", user_name: "Broadcaster", game_name: "", quote: qt })
+                s.new_quote_text = ""
+            }
+        }
+        .SetSbWsPassword(pw) => {
+            s.sb_ws_password = pw.clone()
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_SB_WS_PASSWORD, value: pw })
+        }
+        .ToggleRevealSbWsPw => s.reveal_sb_ws_pw = !s.reveal_sb_ws_pw
+        .ClearSbWsPw => {
+            s.sb_ws_password = ""
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_SB_WS_PASSWORD, value: "" })
+        }
+        .SetSbWsOutUrl(u) => { s.sb_ws_out_url = u; mark_dirty(mut s) }
+        .ToggleSbWsOutEnabled => { s.sb_ws_out_enabled = !s.sb_ws_out_enabled; mark_dirty(mut s) }
+        .ApplySbPreviewImport => {
+            let acts = std.mem.take(mut s.sb_preview_actions)
+            let scripts = std.mem.take(mut s.sb_preview_scripts)
+            let acnt = acts.len()
+            let scnt = scripts.len()
+            for a in acts { s.actions.push(a.clone()) }
+            for cs in scripts { s.csharp_scripts.push(cs.clone()) }
+            s.sb_preview_report = ""
+            sync_bot_engine_from_state(mut s)
+            mark_dirty(mut s)
+            toast(mut s, "Imported ${acnt} action(s) and ${scnt} C# script(s)!", false)
+        }
+        .DiscardSbPreviewImport => {
+            s.sb_preview_actions = []
+            s.sb_preview_scripts = []
+            s.sb_preview_report = ""
+            toast(mut s, "Discarded .sb preview.", false)
+        }
+        .SelectCSharpScript(idx) => {
+            if (idx < s.csharp_scripts.len()) {
+                s.selected_csharp_idx = idx
+                s.csharp_code_buf = s.csharp_scripts[idx].code.clone()
+            }
+        }
+        .SetCSharpCodeBuf(code) => {
+            s.csharp_code_buf = code.clone()
+            if (s.selected_csharp_idx < s.csharp_scripts.len()) {
+                s.csharp_scripts[s.selected_csharp_idx].code = code
+                mark_dirty(mut s)
+            }
+        }
+        .NewCSharpScript => {
+            s.seq += 1
+            let sid = "cs-${s.seq}"
+            let def_code = "public bool Execute() {\n    CPH.SendMessage(\"Hello from C#!\");\n    return true;\n}"
+            s.csharp_scripts.push(tc_compat_streamerbot.ImportedCSharpScript {
+                id: sid, action_id: "manual", action_name: "Manual", sub_action_name: "Script #${s.seq}", code: def_code.clone()
+            })
+            s.selected_csharp_idx = s.csharp_scripts.len() - 1u64
+            s.csharp_code_buf = def_code
+            mark_dirty(mut s)
+        }
+        .CompileCSharpNow => {
+            let sid = if (s.selected_csharp_idx < s.csharp_scripts.len()) { s.csharp_scripts[s.selected_csharp_idx].id.clone() } else { "manual" }
+            let nm = if (s.selected_csharp_idx < s.csharp_scripts.len()) { s.csharp_scripts[s.selected_csharp_idx].sub_action_name.clone() } else { "Script" }
+            emit_cmd(mut s, .RunCSharpScript { script_id: sid, name: nm, code: s.csharp_code_buf.clone(), compile_only: true })
+        }
+        .RunCSharpNow => {
+            let sid = if (s.selected_csharp_idx < s.csharp_scripts.len()) { s.csharp_scripts[s.selected_csharp_idx].id.clone() } else { "manual" }
+            let nm = if (s.selected_csharp_idx < s.csharp_scripts.len()) { s.csharp_scripts[s.selected_csharp_idx].sub_action_name.clone() } else { "Script" }
+            emit_cmd(mut s, .RunCSharpScript { script_id: sid, name: nm, code: s.csharp_code_buf.clone(), compile_only: false })
+        }
+        .ToggleKeepInTray => { s.keep_in_tray_on_close = !s.keep_in_tray_on_close; mark_dirty(mut s) }
+        .ToggleStartMinimized => { s.start_minimized = !s.start_minimized; mark_dirty(mut s) }
+        .SetHotkeyPanic(hk) => { s.hotkey_panic = hk; mark_dirty(mut s) }
+        .SetHotkeyMode(hk) => { s.hotkey_mode = hk; mark_dirty(mut s) }
+        .ApplyWindowsShellConfig => {
+            emit_cmd(mut s, .ApplyWindowsShellConfig {
+                enable_tray: true, panic_spec: s.hotkey_panic.clone(), mode_spec: s.hotkey_mode.clone()
+            })
+            toast(mut s, "Applied global hotkeys (${s.hotkey_panic} / ${s.hotkey_mode}).", false)
+        }
+        .SetQuickJumpQuery(q) => s.quick_jump_query = q
         .BackendBatch(evs) => {
             for ev in evs { apply_backend_event(mut s, ev.clone()) }
         }

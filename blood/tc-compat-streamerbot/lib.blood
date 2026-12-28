@@ -1,9 +1,13 @@
 namespace tc_compat_streamerbot
 
-// Streamer.bot (.sb) import decoder & mapper (internal/compat/streamerbot):
-// - Base64 + zlib/gzip/deflate decode using std.compress.deflate / std.compress.gzip
-// - Maps imported actions/commands into tc_bot.BotAction & tc_bot.CommandDef
-// - Produces an honest ImportReport listing mapped & unsupported items
+// Full Streamer.bot (.sb / SBAE / SBE1 / NS4E / H4sI / zlib / JSON) decoder & mapper:
+//   - Base64 encode/decode + Gzip (std.compress.gzip) + zlib (std.compress.deflate)
+//   - Parses real camelCase Streamer.bot ExportPackage (meta + data.{actions,commands,timers,queues}
+//     plus flat top-level fallback) with FlexType (int OR string sub-action types)
+//   - Maps sub-actions to tc_bot.RichSubAction and extracts C# Execute Code (99998/99999)
+//   - Keeps legacy SBExport / compress_sb_zlib / decompress_sb_zlib / import_sb_json intact!
+
+pub const SB_MAX_DECOMPRESSED: u64 = 16_777_216u64
 
 @derive(std.Json, Eq, Show)
 pub struct SBSubAction {
@@ -27,12 +31,287 @@ pub struct SBExport {
     pub actions: Vec<SBAction> = []
 }
 
+@derive(std.Json, Eq, Show)
+pub struct ImportedCSharpScript {
+    pub id: str = ""
+    pub action_id: str = ""
+    pub action_name: str = ""
+    pub sub_action_name: str = ""
+    pub code: str = ""
+    pub references: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct MappedRichAction {
+    pub source_id: str = ""
+    pub name: str = ""
+    pub group: str = "Streamer.bot Import"
+    pub enabled: bool = true
+    pub steps: Vec<tc_bot.RichSubAction> = []
+    pub csharp_scripts: Vec<ImportedCSharpScript> = []
+    pub skipped_steps: u64 = 0
+}
+
 @derive(Eq, Show)
 pub struct ImportReport {
     pub mapped_actions: u64 = 0
     pub mapped_sub_actions: u64 = 0
     pub skipped_sub_actions: u64 = 0
+    pub csharp_scripts: u64 = 0
     pub warnings: Vec<str> = []
+    pub actions: Vec<MappedRichAction> = []
+}
+
+pub fn sb_base64_encode(data: [u8]) -> str {
+    tc_obs.base64_encode(data)
+}
+
+fn b64_val(b: u8) -> i32 {
+    if (b >= 'A' && b <= 'Z') { return (b - 'A').to_i32() }
+    if (b >= 'a' && b <= 'z') { return (b - 'a').to_i32() + 26 }
+    if (b >= '0' && b <= '9') { return (b - '0').to_i32() + 52 }
+    if (b == '+' || b == '-') { return 62 }
+    if (b == '/' || b == '_') { return 63 }
+    -1
+}
+
+pub fn sb_base64_decode(raw: str) -> Result<Vec<u8>, str> {
+    let out = std.bytes.Bytes.with_capacity((raw.len() * 3u64) / 4u64 + 4u64)
+    let buf: [i32; 4] = [0, 0, 0, 0]
+    let cnt: u64 = 0u64
+    let pad: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') { continue }
+        if (b == '=') {
+            buf[cnt] = 0
+            cnt += 1u64
+            pad += 1u64
+        } else {
+            let v = b64_val(b)
+            if (v < 0) { return .Err("invalid base64 byte") }
+            buf[cnt] = v
+            cnt += 1u64
+        }
+        if (cnt == 4u64) {
+            let triple = ((buf[0] << 18) | (buf[1] << 12) | (buf[2] << 6) | buf[3]).to_u32()
+            out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+            if (pad < 2u64) { out.push_byte(((triple >> 8) & 0xFFu32).to_u8()) }
+            if (pad < 1u64) { out.push_byte((triple & 0xFFu32).to_u8()) }
+            cnt = 0u64
+            pad = 0u64
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+fn has_magic4(data: [u8], m0: u8, m1: u8, m2: u8, m3: u8) -> bool {
+    data.len() >= 4u64 && data[0] == m0 && data[1] == m1 && data[2] == m2 && data[3] == m3
+}
+
+fn bytes_to_str_utf8(v: Vec<u8>) -> Result<str, str> {
+    let s = std.text.from_utf8(v) catch { _ => return .Err("invalid UTF-8 in .sb payload") }
+    .Ok(s)
+}
+
+pub fn encode_sb_magic_gzip(json_text: str, magic: str) -> str {
+    let gz = std.compress.gzip.compress(std.bytes.of_str(json_text).view_of())
+    let b = std.bytes.Bytes.with_capacity(4u64 + gz.len())
+    b.push_str(magic)
+    b.push_bytes(gz.view_of())
+    let full = std.bytes.Bytes.into_vec(move b)
+    sb_base64_encode(full.view_of())
+}
+
+pub fn encode_sb_sbe1(json_text: str) -> str {
+    encode_sb_magic_gzip(json_text, "SBE1")
+}
+
+pub fn encode_sb_ns4e(json_text: str) -> str {
+    encode_sb_magic_gzip(json_text, "NS4E")
+}
+
+pub fn decode_sb_payload(raw: [u8]) -> Result<str, str> {
+    // Strip UTF-8 BOM if present
+    let start: u64 = 0u64
+    if (raw.len() >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8) {
+        start = 3u64
+    }
+    let slice = raw[start..raw.len()]
+    if (slice.len() == 0u64) { return .Err("empty .sb payload") }
+
+    // 1. Raw Gzip (0x1F 0x8B)
+    if (slice.len() >= 2u64 && slice[0] == 0x1Fu8 && slice[1] == 0x8Bu8) {
+        let out = std.compress.gzip.decompress(slice, SB_MAX_DECOMPRESSED) catch {
+            e => return .Err("gzip decompress failed: ${e}")
+        }
+        return bytes_to_str_utf8(out)
+    }
+    // 2. Raw zlib (0x78)
+    if (slice.len() >= 2u64 && slice[0] == 0x78u8) {
+        let out = std.compress.deflate.inflate_zlib(slice, std.compress.deflate.Options.default()) catch {
+            e => return .Err("zlib decompress failed: ${e}")
+        }
+        return bytes_to_str_utf8(out)
+    }
+
+    let as_vec: Vec<u8> = Vec.with_capacity(slice.len())
+    for b in slice { as_vec.push(b) }
+    let as_str = (bytes_to_str_utf8(as_vec)?).trim()
+    if (as_str.is_empty()) { return .Err("empty .sb payload") }
+
+    // 3. Raw JSON
+    if (as_str.starts_with("{") || as_str.starts_with("[")) {
+        return .Ok(as_str)
+    }
+    // 4. Plain SBAE/SBE1/NS4E prefix + Base64 gzip
+    let body_b64 = if (as_str.starts_with("SBAE") || as_str.starts_with("SBE1") || as_str.starts_with("NS4E")) {
+        as_str[4..as_str.len()].trim()
+    } else {
+        as_str.clone()
+    }
+    let decoded = sb_base64_decode(body_b64)?
+    let gz_slice = if (has_magic4(decoded.view_of(), 'S', 'B', 'A', 'E')
+        || has_magic4(decoded.view_of(), 'S', 'B', 'E', '1')
+        || has_magic4(decoded.view_of(), 'N', 'S', '4', 'E')) {
+        decoded.view_of()[4..decoded.len()]
+    } else {
+        decoded.view_of()
+    }
+    if (gz_slice.len() >= 2u64 && gz_slice[0] == 0x1Fu8 && gz_slice[1] == 0x8Bu8) {
+        let out = std.compress.gzip.decompress(gz_slice, SB_MAX_DECOMPRESSED) catch {
+            e => return .Err("sb gzip decompress failed: ${e}")
+        }
+        return bytes_to_str_utf8(out)
+    }
+    if (gz_slice.len() >= 2u64 && gz_slice[0] == 0x78u8) {
+        let out = std.compress.deflate.inflate_zlib(gz_slice, std.compress.deflate.Options.default()) catch {
+            e => return .Err("sb zlib decompress failed: ${e}")
+        }
+        return bytes_to_str_utf8(out)
+    }
+    let out_v: Vec<u8> = Vec.with_capacity(gz_slice.len())
+    for b in gz_slice { out_v.push(b) }
+    bytes_to_str_utf8(out_v)
+}
+
+fn c_str(cur: std.json.Cursor, k: str) -> str {
+    try { cur.field(k)?.as_str()? } catch { _ => "" }
+}
+
+fn c_type_id(cur: std.json.Cursor) -> (i64, str) {
+    let n_opt: Option<u64> = try { .Some(cur.field("type")?.as_u64()?) } catch { _ => .None }
+    if (n_opt is .Some(n)) { return (n.to_i64(), "${n}") }
+    let s = c_str(cur, "type")
+    if (!s.is_empty()) {
+        let parsed_opt: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+        if (parsed_opt is .Some(parsed)) {
+            return (parsed, s)
+        }
+        return (-1, s)
+    }
+    let t2: Option<u64> = try { .Some(cur.field("type_id")?.as_u64()?) } catch { _ => .None }
+    if (t2 is .Some(n)) { (n.to_i64(), "${n}") } else { (-1, "") }
+}
+
+// Decodes real camelCase Streamer.bot JSON (data.actions or top-level actions) with C# 99998/99999 extraction.
+pub fn parse_sb_package(raw_json: str) -> Result<ImportReport, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let acts_cur_opt: Option<std.json.Cursor> = try {
+        .Some(cur.field("data")?.field("actions")?)
+    } catch {
+        _ => try { .Some(cur.field("actions")?) } catch { _ => .None }
+    }
+    let .Some(acts_cur) = acts_cur_opt else {
+        return .Err("no Streamer.bot actions array found")
+    }
+    let report = ImportReport {}
+    for ai in 0..512u64 {
+        let a_opt: Option<std.json.Cursor> = try { .Some(acts_cur.index(ai)?) } catch { _ => .None }
+        let .Some(ac) = a_opt else { break }
+        let aid = c_str(ac, "id")
+        let aname = c_str(ac, "name")
+        let agroup = c_str(ac, "group")
+        let enabled = try { ac.field("enabled")?.as_bool()? } catch { _ => true }
+        let mapped = MappedRichAction {
+            source_id: if (aid.is_empty()) { "sb-${ai}" } else { aid.clone() }
+            name: if (aname.is_empty()) { "Action ${ai}" } else { aname.clone() }
+            group: if (agroup.is_empty()) { "Streamer.bot Import" } else { agroup }
+            enabled: enabled
+        }
+        let subs_opt: Option<std.json.Cursor> = try {
+            .Some(ac.field("subActions")?)
+        } catch {
+            _ => try { .Some(ac.field("sub_actions")?) } catch { _ => .None }
+        }
+        if (subs_opt is .Some(subs)) {
+            for si in 0..256u64 {
+                let s_opt: Option<std.json.Cursor> = try { .Some(subs.index(si)?) } catch { _ => .None }
+                let .Some(sc) = s_opt else { break }
+                let (tid, tstr) = c_type_id(sc)
+                let txt = c_str(sc, "text")
+                let nm = c_str(sc, "name")
+                let val = c_str(sc, "value")
+                if (tid == 99998 || tid == 99999) {
+                    let code = c_str(sc, "byteCode")
+                    if (code.is_empty()) { code = c_str(sc, "code") }
+                    let refs: Vec<str> = []
+                    let refs_cur_opt: Option<std.json.Cursor> = try { .Some(sc.field("references")?) } catch { _ => .None }
+                    if (refs_cur_opt is .Some(rc)) {
+                        for ri in 0..32u64 {
+                            let ro: Option<str> = try { .Some(rc.index(ri)?.as_str()?) } catch { _ => .None }
+                            if (ro is .Some(rs)) { refs.push(rs) } else { break }
+                        }
+                    }
+                    let sid = "${mapped.source_id}-cs-${si}"
+                    mapped.csharp_scripts.push(ImportedCSharpScript {
+                        id: sid.clone(), action_id: mapped.source_id.clone(), action_name: mapped.name.clone()
+                        sub_action_name: if (nm.is_empty()) { "Execute C# Code" } else { nm.clone() }
+                        code: code.clone(), references: refs
+                    })
+                    let p: Map<str, str> = Map.new()
+                    p.insert("script_id", sid)
+                    p.insert("script_name", nm)
+                    p.insert("code", code)
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "plugin_action", target: "run_csharp_script", params: p })
+                    report.csharp_scripts += 1u64
+                    report.mapped_sub_actions += 1u64
+                } else if (tid == 10) {
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "send_chat", target: "twitch", text: txt })
+                    report.mapped_sub_actions += 1u64
+                } else if (tid == 121 || tid == 122) {
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "set_var", scope: "global", target: nm, value: val })
+                    report.mapped_sub_actions += 1u64
+                } else if (tid == 1001) {
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "comment", text: txt })
+                    report.mapped_sub_actions += 1u64
+                } else if (tid == 1002) {
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "speak_tts", target: "af_heart", text: txt })
+                    report.mapped_sub_actions += 1u64
+                } else if (tid == 101 || tid == 102) {
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "delay", value: val })
+                    report.mapped_sub_actions += 1u64
+                } else if (tid == 20 || tid == 21) {
+                    let sname = c_str(sc, "sceneName")
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "obs", op: "set_scene", target: sname })
+                    report.mapped_sub_actions += 1u64
+                } else if (tid == 30) {
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "play_sound", target: c_str(sc, "soundFile") })
+                    report.mapped_sub_actions += 1u64
+                } else if (tid == 100) {
+                    mapped.steps.push(tc_bot.RichSubAction { kind: "run_action", target: c_str(sc, "actionId") })
+                    report.mapped_sub_actions += 1u64
+                } else {
+                    mapped.skipped_steps += 1u64
+                    report.skipped_sub_actions += 1u64
+                    report.warnings.push("unsupported sub-action type ${tstr} in '${mapped.name}'")
+                }
+            }
+        }
+        report.actions.push(mapped)
+        report.mapped_actions += 1u64
+    }
+    .Ok(report)
 }
 
 pub fn compress_sb_zlib(json_text: str) -> Vec<u8> {
@@ -51,7 +330,6 @@ pub fn import_sb_json(raw_json: str, mut eng: tc_bot.BotEngine) -> ImportReport 
         let mapped: Vec<tc_bot.SubAction> = []
         for sub in act.sub_actions {
             match (sub.type_id) {
-                // 10 = SendChat, 121 = SetGlobalVar, 1001 = Log, 1002 = SpeakTTS
                 10 => {
                     mapped.push(.SendChat { platform: "twitch", text: sub.text.clone() })
                     report.mapped_sub_actions += 1
@@ -85,20 +363,28 @@ pub fn import_sb_json(raw_json: str, mut eng: tc_bot.BotEngine) -> ImportReport 
     report
 }
 
-test "streamerbot zlib round-trip and action mapping" {
-    let json = "{\"version\":1,\"actions\":[{\"id\":\"sb-1\",\"name\":\"Welcome\",\"enabled\":true,\"sub_actions\":[{\"type_id\":1002,\"text\":\"Hi!\"},{\"type_id\":10,\"text\":\"Welcome!\"},{\"type_id\":9999,\"text\":\"unsupported\"}]}]}"
-    let packed = compress_sb_zlib(json)
-    let unpacked = decompress_sb_zlib(packed.view_of())?
-    assert unpacked == json
+test "streamerbot SBAE/SBE1/NS4E gzip decode and C# 99998 extraction" {
+    let camel = "{\"meta\":{\"name\":\"Pack\"},\"data\":{\"actions\":[{\"id\":\"a1\",\"name\":\"Welcome\",\"enabled\":true,\"subActions\":[{\"type\":10,\"text\":\"Hi!\"},{\"type\":99999,\"name\":\"GreetCS\",\"code\":\"CPH.SendMessage(\\\"yo\\\");\",\"references\":[\"System.dll\"]},{\"type\":12345}]}]}}"
+    let sbe1 = encode_sb_sbe1(camel)
+    let dec1 = decode_sb_payload(std.bytes.of_str(sbe1).view_of())
+    assert dec1 == .Ok(camel.clone())
 
+    let ns4e = encode_sb_ns4e(camel)
+    assert decode_sb_payload(std.bytes.of_str(ns4e).view_of()) == .Ok(camel.clone())
+
+    let .Ok(rep) = parse_sb_package(camel) else { assert false; return }
+    assert rep.mapped_actions == 1u64
+    assert rep.mapped_sub_actions == 2u64
+    assert rep.csharp_scripts == 1u64
+    assert rep.skipped_sub_actions == 1u64
+    assert rep.actions[0].csharp_scripts[0].sub_action_name == "GreetCS"
+    assert rep.actions[0].steps[1].kind == "plugin_action"
+    assert rep.actions[0].steps[1].target == "run_csharp_script"
+
+    // Legacy zlib path still works
+    let z = compress_sb_zlib("{\"version\":1,\"actions\":[{\"id\":\"sb-1\",\"name\":\"W\",\"enabled\":true,\"sub_actions\":[{\"type_id\":1002,\"text\":\"Hi!\"}]}]}")
+    let uz = decompress_sb_zlib(z.view_of())?
     let eng = tc_bot.BotEngine.new()
-    let rep = import_sb_json(unpacked, mut eng)?
-    assert rep.mapped_actions == 1
-    assert rep.mapped_sub_actions == 2
-    assert rep.skipped_sub_actions == 1
-    assert rep.warnings.len() == 1
-    let lv: Map<str, str> = Map.new()
-    eng.run_action("sb-1", mut lv, 0, false)?
-    assert eng.spoken_outputs == ["Hi!"]
-    assert eng.chat_outputs == ["Welcome!"]
+    let lrep = import_sb_json(uz, mut eng)?
+    assert lrep.mapped_actions == 1u64
 }

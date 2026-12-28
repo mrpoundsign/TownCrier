@@ -24,18 +24,256 @@ pub struct ApiResponse {
     pub state: ApiState = ApiState {}
 }
 
+pub fn constant_time_token_eq(a: str, b: str) -> bool {
+    let max_len = if (a.len() > b.len()) { a.len() } else { b.len() }
+    let diff: u8 = if (a.len() == b.len()) { 0u8 } else { 1u8 }
+    for i in 0..max_len {
+        let ba = if (i < a.len()) { a.byte(i) } else { 0u8 }
+        let bb = if (i < b.len()) { b.byte(i) } else { 0u8 }
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0u8
+}
+
 pub fn build_overlay_cookie_header(token: str) -> str {
-    "tc_overlay_token=${token}; HttpOnly; SameSite=Strict; Path=/overlay/"
+    "tc_overlay_token=${token}; HttpOnly; SameSite=Strict; Path=/"
 }
 
 pub fn check_overlay_auth(expected_token: str, cookie_header: str, query_token: str) -> bool {
     if (expected_token.is_empty()) {
         return true
     }
-    if (!query_token.is_empty() && query_token == expected_token) {
+    if (!query_token.is_empty() && constant_time_token_eq(query_token, expected_token)) {
         return true
     }
-    cookie_header.contains("tc_overlay_token=${expected_token}")
+    for part in cookie_header.split(";") {
+        let p = part.trim()
+        if (p.starts_with("tc_overlay_token=")) {
+            let val = p[17..p.len()].trim()
+            if (constant_time_token_eq(val, expected_token)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn check_api_auth(expected_token: str, auth_header: str, query_token: str) -> bool {
+    if (expected_token.is_empty()) {
+        return true
+    }
+    let ah = auth_header.trim()
+    let ah_low = std.text.ascii_lower_str(ah)
+    if (ah_low.starts_with("bearer ")) {
+        let tok = ah[7..ah.len()].trim()
+        if (constant_time_token_eq(tok, expected_token)) {
+            return true
+        }
+    }
+    if (!query_token.is_empty() && constant_time_token_eq(query_token, expected_token)) {
+        return true
+    }
+    false
+}
+
+pub fn is_allowed_local_origin(origin: str, sec_fetch_site: str) -> bool {
+    let sfs = std.text.ascii_lower_str(sec_fetch_site.trim())
+    if (sfs == "cross-site") {
+        return false
+    }
+    let o = std.text.ascii_lower_str(origin.trim())
+    if (o.is_empty() || o == "null") {
+        return true
+    }
+    o.starts_with("http://127.0.0.1")
+        || o.starts_with("http://localhost")
+        || o.starts_with("https://127.0.0.1")
+        || o.starts_with("https://localhost")
+        || o.starts_with("http://[::1]")
+        || o.starts_with("capacitor://")
+        || o.starts_with("app://")
+}
+
+@overflow(wrap)
+fn ws_rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+fn ws_add32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+fn ws_sha1(data: [u8]) -> [u8; 20] {
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+
+    let bit_len: u64 = data.len() * 8u64
+    let pad = std.bytes.Bytes.with_capacity(data.len() + 72u64)
+    pad.push_bytes(data)
+    pad.push_byte(0x80u8)
+    while ((pad.len() % 64u64) != 56u64) {
+        pad.push_byte(0u8)
+    }
+    pad.push_u64_be(bit_len)
+
+    let pv = pad.view_of()
+    let blocks = pv.len() / 64u64
+    let w: Vec<u32> = Vec.filled(80u64, 0u32)
+
+    for bi in 0..blocks {
+        let base = bi * 64u64
+        for i in 0..16u64 {
+            let o = base + i * 4u64
+            w[i] = (pv[o].to_u32() << 24)
+                | (pv[o + 1].to_u32() << 16)
+                | (pv[o + 2].to_u32() << 8)
+                | pv[o + 3].to_u32()
+        }
+        for i in 16u64..80u64 {
+            w[i] = ws_rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for i in 0..80u64 {
+            let (f, k) = if (i < 20u64) {
+                ((b & c) | ((b ^ 0xFFFFFFFFu32) & d), 0x5A827999u32)
+            } else if (i < 40u64) {
+                (b ^ c ^ d, 0x6ED9EBA1u32)
+            } else if (i < 60u64) {
+                ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62C1D6u32)
+            }
+            let tmp = ws_add32(ws_add32(ws_add32(ws_rotl32(a, 5u32), f), ws_add32(e, k)), w[i])
+            e = d
+            d = c
+            c = ws_rotl32(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = ws_add32(h0, a)
+        h1 = ws_add32(h1, b)
+        h2 = ws_add32(h2, c)
+        h3 = ws_add32(h3, d)
+        h4 = ws_add32(h4, e)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_u32_be(h0)
+    out.push_u32_be(h1)
+    out.push_u32_be(h2)
+    out.push_u32_be(h3)
+    out.push_u32_be(h4)
+    let ov = out.view_of()
+    [
+        ov[0], ov[1], ov[2], ov[3], ov[4], ov[5], ov[6], ov[7], ov[8], ov[9],
+        ov[10], ov[11], ov[12], ov[13], ov[14], ov[15], ov[16], ov[17], ov[18], ov[19],
+    ]
+}
+
+fn ws_b64_encode(data: [u8]) -> str {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    let n = data.len()
+    while (i < n) {
+        let b0 = data[i].to_u32()
+        let b1 = if (i + 1u64 < n) { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if (i + 2u64 < n) { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(tbl.byte(((triple >> 18) & 0x3Fu32).to_u64()))
+        out.push_byte(tbl.byte(((triple >> 12) & 0x3Fu32).to_u64()))
+        if (i + 1u64 < n) {
+            out.push_byte(tbl.byte(((triple >> 6) & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if (i + 2u64 < n) {
+            out.push_byte(tbl.byte((triple & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ws_server_accept_key(sec_ws_key: str) -> str {
+    let combined = "${sec_ws_key.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let digest = ws_sha1(std.bytes.of_str(combined).view_of())
+    ws_b64_encode(digest)
+}
+
+pub fn render_tts_overlay_html(custom_css: str) -> str {
+    """
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>TownCrier Now Speaking</title>
+<style>
+body{margin:0;padding:18px;background:transparent;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;}
+#pill{display:none;max-width:520px;padding:12px 18px;border-radius:12px;background:rgba(15,23,42,0.92);border:1px solid #38BDF8;box-shadow:0 8px 24px rgba(0,0,0,0.4);}
+.who{font-size:13px;font-weight:700;color:#38BDF8;text-transform:uppercase;letter-spacing:0.04em;}
+.txt{font-size:20px;font-weight:600;margin-top:4px;}
+${custom_css}
+</style>
+</head>
+<body>
+<div id="pill"><div class="who" id="who"></div><div class="txt" id="txt"></div></div>
+<script>
+function applyTts(d){const p=document.getElementById('pill');if(d&&d.active&&d.text){document.getElementById('who').textContent=(d.user||'TTS')+(d.voice?' · '+d.voice:'');document.getElementById('txt').textContent=d.text;p.style.display='block';}else{p.style.display='none';}}
+async function poll(){try{const r=await fetch('/api/overlay/tts');if(r.ok)applyTts(await r.json());}catch(e){}}
+try{const es=new EventSource('/api/overlay/stream');es.addEventListener('state',e=>{try{const p=JSON.parse(e.data);if(p.tts)applyTts(p.tts);}catch(_){}});es.onerror=()=>poll();}catch(e){}
+poll();setInterval(poll,2500);
+</script>
+</body>
+</html>
+"""
+}
+
+pub fn render_unified_overlay_html(x_frac: f32, y_frac: f32, w_frac: f32, custom_css: str) -> str {
+    let left_pct = (x_frac * 100.0).to_i32()
+    let top_pct = (y_frac * 100.0).to_i32()
+    let width_pct = (w_frac * 100.0).to_i32()
+    """
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>TownCrier Unified Overlay</title>
+<style>
+body{margin:0;padding:0;background:transparent;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;position:relative;width:100vw;height:100vh;}
+#feed{position:fixed;left:${left_pct}%;top:${top_pct}%;width:${width_pct}%;display:flex;flex-direction:column;gap:6px;}
+.msg{padding:8px 12px;border-radius:8px;background:rgba(15,23,42,0.82);border-left:3px solid #38BDF8;font-size:18px;}
+.paid{background:rgba(13,59,62,0.92);border-left-color:#22C55E;}
+.user{font-weight:700;color:#38BDF8;margin-right:8px;}
+#pill{position:fixed;right:24px;top:24px;display:none;max-width:400px;padding:10px 14px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid #38BDF8;}
+.who{font-size:12px;font-weight:700;color:#38BDF8;}
+.txt{font-size:16px;font-weight:600;}
+#sub{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);display:none;padding:12px 22px;border-radius:10px;background:rgba(15,23,42,0.9);font-size:26px;font-weight:600;max-width:85vw;text-align:center;}
+${custom_css}
+</style>
+</head>
+<body>
+<div id="feed"></div>
+<div id="pill"><div class="who" id="who"></div><div class="txt" id="txt"></div></div>
+<div id="sub"></div>
+<script>
+function applyFeed(list){const el=document.getElementById('feed');if(!Array.isArray(list))return;el.innerHTML='';for(const m of list){const row=document.createElement('div');row.className='msg'+(m.is_paid?' paid':'');const u=document.createElement('span');u.className='user';u.textContent=m.user;row.appendChild(u);row.appendChild(document.createTextNode(m.text));el.appendChild(row);}}
+function applyTts(d){const p=document.getElementById('pill');if(d&&d.active&&d.text){document.getElementById('who').textContent=d.user||'TTS';document.getElementById('txt').textContent=d.text;p.style.display='block';}else{p.style.display='none';}}
+function applySub(d){const s=document.getElementById('sub');if(d&&d.visible&&d.text){s.textContent=d.text;s.style.display='block';}else{s.style.display='none';}}
+async function pollAll(){try{const [f,t,s]=await Promise.all([fetch('/api/overlay/feed'),fetch('/api/overlay/tts'),fetch('/api/overlay/subtitle')]);if(f.ok)applyFeed(await f.json());if(t.ok)applyTts(await t.json());if(s.ok)applySub(await s.json());}catch(e){}}
+try{const es=new EventSource('/api/overlay/stream');es.addEventListener('state',e=>{try{const d=JSON.parse(e.data);applyFeed(d.feed);applyTts(d.tts);applySub(d.subtitle);}catch(_){}});}catch(e){}
+pollAll();setInterval(pollAll,3000);
+</script>
+</body>
+</html>
+"""
 }
 
 pub fn render_chat_overlay_html(title: str) -> str {
@@ -147,15 +385,31 @@ pub fn dispatch_control_proto(raw: [u8], mut st: ApiState) -> Vec<u8> fails { pr
     tc_proto.ServerEnvelope.encode(resp)
 }
 
-test "overlay cookie auth enforces HttpOnly SameSite=Strict token" {
+test "overlay cookie auth enforces HttpOnly SameSite=Strict Path=/ token" {
     let hdr = build_overlay_cookie_header("tok-xyz")
     assert hdr.contains("HttpOnly")
     assert hdr.contains("SameSite=Strict")
+    assert hdr.contains("Path=/")
+    assert !hdr.contains("Path=/overlay/")
     assert check_overlay_auth("tok-xyz", hdr, "")
     assert check_overlay_auth("tok-xyz", "", "tok-xyz")
     assert !check_overlay_auth("tok-xyz", "tc_overlay_token=wrong", "")
+    assert !check_overlay_auth("tok-xyz", "tc_overlay_token=tok-xyz-extra", "")
+    assert constant_time_token_eq("abc123", "abc123")
+    assert !constant_time_token_eq("abc123", "abc124")
+    assert !constant_time_token_eq("abc", "abcd")
+    assert check_api_auth("s3cr3t", "Bearer s3cr3t", "")
+    assert check_api_auth("s3cr3t", "", "s3cr3t")
+    assert !check_api_auth("s3cr3t", "Bearer nope", "")
+    assert is_allowed_local_origin("http://127.0.0.1:8765", "same-origin")
+    assert is_allowed_local_origin("http://localhost:5173", "")
+    assert !is_allowed_local_origin("https://evil.example", "")
+    assert !is_allowed_local_origin("http://127.0.0.1:8765", "cross-site")
+    assert ws_server_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     assert render_chat_overlay_html("TownCrier Chat").contains("TownCrier Chat")
     assert render_subtitle_overlay_html("hello", true).contains("display:block")
+    assert render_tts_overlay_html(".pill{color:red}").contains(".pill{color:red}")
+    assert render_unified_overlay_html(0.05, 0.1, 0.4, "").contains("TownCrier Unified Overlay")
 }
 
 test "control.v1 protobuf dispatcher handles mode, speak, volume, and panic" {

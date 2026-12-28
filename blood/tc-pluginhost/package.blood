@@ -4,6 +4,9 @@ Package {
     deps: [
         Dep { name: "tc-proto", source: .Path { path: "../tc-proto" } }
         Dep { name: "tc-config", source: .Path { path: "../tc-config" } }
+        Dep { name: "tc-core-utils", source: .Path { path: "../tc-core-utils" }, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "tc-proc", source: .Path { path: "../tc-proc" }, allow_ffi: true }
+        Dep { name: "tc-wasm", source: .Path { path: "../tc-wasm" }, allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

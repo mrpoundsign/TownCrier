@@ -45,7 +45,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             let q = std.text.ascii_lower_str(s.settings_search.trim())
             v.scroll("sn_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill)) { mut v =>
                 for sec in sections {
-                    if (!q.is_empty() && !std.text.ascii_lower_str(sec.label()).contains(q)) { continue }
+                    if (!settings_section_matches_query(sec, q)) { continue }
                     tc_kit.sidebar_item(mut v, sec.key(), sec.label(), settings_icon(sec), sec == s.settings_sec, .SelectSettings(sec))
                 }
             }
@@ -64,6 +64,19 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         tc_kit.slider(mut v, "gmd", "Max Duplicate Words: ${s.max_dup_words.to_i32()}", s.max_dup_words, 0.0, 5.0, 1.0, 290.0) { val => DesktopMsg.SetMaxDupWords(val) }
                         tc_kit.slider(mut v, "gcs", "Coalesce Same Speaker: ${s.coalesce_sec.to_i32()}s", s.coalesce_sec, 0.0, 60.0, 5.0, 290.0) { val => DesktopMsg.SetCoalesceSec(val) }
                         tc_kit.slider(mut v, "aid", "Auto-Idle Timeout: ${s.auto_idle_sec}s", s.auto_idle_sec.to_f32(), 15.0, 600.0, 15.0, 290.0) { val => DesktopMsg.SetAutoIdleSec(val) }
+                    }
+                    tc_kit.card(mut v, "shell_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                        tc_kit.card_header(mut v, "sh_h", "Desktop Shell, System Tray & Global Hotkeys", "Window geometry: ${s.win_width.to_i32()}×${s.win_height.to_i32()} · Single-instance lock active") { mut v =>
+                            tc_kit.btn(mut v, "sh_app", "Apply Hotkeys", .Primary, .Some(.Check), false, .ApplyWindowsShellConfig)
+                        }
+                        v.row("sh_togs", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            tc_kit.toggle(mut v, "sh_tray", "Keep in Tray on Close", s.keep_in_tray_on_close, .ToggleKeepInTray)
+                            tc_kit.toggle(mut v, "sh_min", "Start Minimized", s.start_minimized, .ToggleStartMinimized)
+                        }
+                        v.row("sh_hks", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            tc_kit.text_input(mut v, "hk_p", "Panic Mute Hotkey (e.g. Ctrl+Shift+M)", s.hotkey_panic, .Fill) { move t => DesktopMsg.SetHotkeyPanic(t) }
+                            tc_kit.text_input(mut v, "hk_m", "Cycle TTS Mode Hotkey (e.g. Ctrl+Shift+T)", s.hotkey_mode, .Fill) { move t => DesktopMsg.SetHotkeyMode(t) }
+                        }
                     }
                 }
                 .Platforms => {
@@ -509,7 +522,11 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         tc_kit.well(mut v, "ov_urls", .Fill, 3.0) { mut v =>
                             v.text("ovu", "${s.server_url}/overlay/chat?token=${s.overlay_token}", accent_st)
                             v.text("ovs", "${s.server_url}/overlay/subtitles?token=${s.overlay_token}", muted_st)
+                            v.text("ovt", "${s.server_url}/overlay/tts?token=${s.overlay_token}", muted_st)
+                            v.text("ovun", "${s.server_url}/overlay/unified?token=${s.overlay_token}", muted_st)
                         }
+                        tc_kit.secret_input(mut v, "api_tok", "Control API Bearer Token (OS Keyring, blank = open localhost)", s.api_bearer_token, s.reveal_api_token, .Fill, { move t => DesktopMsg.SetApiBearerToken(t) }, .ToggleRevealApiToken, .ClearApiBearerToken)
+                        tc_kit.text_input(mut v, "ov_css", "Custom Overlay CSS (applied to chat/subtitles/tts/unified)", s.overlay_custom_css, .Fill) { move t => DesktopMsg.SetOverlayCustomCss(t) }
                         let likes_opts: [str; 3] = ["Likes: Off", "Ticker", "Feed"]
                         tc_kit.segments(mut v, "likes", likes_opts, s.likes_mode_idx) { idx => DesktopMsg.PickLikesMode(idx) }
                         v.row("ov_sl", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug)) { mut v =>
@@ -588,14 +605,45 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     }
                                     tc_kit.badge(mut v, "pst", dp.status, bcol, bfg, .Some(bbd), true)
                                     tc_kit.badge(mut v, "pk", dp.backend, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                                    let is_run = s.plugin_running.lookup(dp.id) ?? false
+                                    if (is_run) {
+                                        tc_kit.badge(mut v, "prun", "RUNNING", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                                    }
                                     v.space()
+                                    if (is_run) {
+                                        tc_kit.btn(mut v, "pstop", "Stop", .Secondary, .Some(.StopSquare), false, .StopPluginLive(i))
+                                    } else if (dp.backend == "wasm" || dp.trusted) {
+                                        tc_kit.btn(mut v, "pstart", "Start", .Primary, .Some(.Play), false, .StartPluginLive(i))
+                                    }
                                     tc_kit.btn(mut v, "psel", "KV", .SubTab, .None, i == s.selected_plugin_idx, .SelectPluginForKv(i))
                                     if (!dp.trusted && !dp.sha256_hex.is_empty()) {
                                         tc_kit.btn(mut v, "papp", "Approve SHA-256", .Primary, .Some(.Shield), false, .ApprovePlugin(i))
                                     }
                                 }
+                                let rt_det = s.plugin_runtime_detail.lookup(dp.id) ?? ""
                                 let short_sha = if (dp.sha256_hex.len() >= 16) { dp.sha256_hex[0..16].clone() } else { dp.sha256_hex.clone() }
-                                v.text("psha", "SHA-256: ${short_sha}... · ${dp.dir_path}", muted_st)
+                                v.text("psha", "SHA-256: ${short_sha}... · ${dp.dir_path}${if (rt_det.is_empty()) { "" } else { " · ${rt_det}" }}", muted_st)
+                            }
+                        }
+                        if (s.selected_plugin_idx < s.discovered_plugins.len()) {
+                            let spid = s.discovered_plugins[s.selected_plugin_idx].id.clone()
+                            if (s.plugin_ui_nodes.get_view(spid) is .Some(nodes)) {
+                                if (nodes.len() > 0u64) {
+                                    tc_kit.divider(mut v, "pui_div")
+                                    v.text("pui_h", "Plugin Declarative UI (ui.proto — ${spid})", h2_st)
+                                    for ni in 0..nodes.len() {
+                                        let nd = nodes[ni]
+                                        if (nd.kind == "button") {
+                                            tc_kit.btn(mut v, "pui_b_${ni}", nd.label, .Primary, .None, false, .TriggerPluginUiAction { plugin_id: spid.clone(), action_id: nd.key.clone() })
+                                        } else if (nd.kind == "badge") {
+                                            tc_kit.badge(mut v, "pui_g_${ni}", nd.label, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                                        } else if (nd.kind == "divider") {
+                                            tc_kit.divider(mut v, "pui_d_${ni}")
+                                        } else {
+                                            v.text("pui_t_${ni}", nd.label, body_st)
+                                        }
+                                    }
+                                }
                             }
                         }
                         tc_kit.divider(mut v, "pkv_div")

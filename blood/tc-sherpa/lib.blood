@@ -43,6 +43,14 @@ shareable extern service WinAudioSys {
     fn mic_read_f32(@ptr mut dst: [f32], cap: i32) -> i32 = "tc_winaudio_mic_read_f32"
     fn mic_close() -> i32 = "tc_winaudio_mic_close"
     fn idle_ms() -> i64 = "tc_win_idle_ms"
+    fn single_instance_acquire(name: std.ffi.CStr) -> i32 = "tc_win_single_instance_acquire"
+    fn single_instance_release() -> i32 = "tc_win_single_instance_release"
+    fn shell_start(enable_tray: i32, panic_mods: i32, panic_vk: i32, mode_mods: i32, mode_vk: i32) -> i32 = "tc_win_shell_start"
+    fn shell_poll_events() -> i32 = "tc_win_shell_poll_events"
+    fn shell_set_visible(visible: i32) -> i32 = "tc_win_shell_set_visible"
+    fn shell_maximize() -> i32 = "tc_win_shell_maximize"
+    fn shell_get_geometry(@ptr mut out_w: [i32], @ptr mut out_h: [i32], @ptr mut out_max: [i32]) -> i32 = "tc_win_shell_get_geometry"
+    fn shell_stop() -> i32 = "tc_win_shell_stop"
 }
 
 pub fn kokoro_speaker_id(voice_id: str) -> i32 {
@@ -377,6 +385,82 @@ pub fn win_mic_read(mut out: Vec<f32>) -> bool needs { WinAudioSys } {
 
 pub fn win_mic_close() needs { WinAudioSys } {
     let _ = WinAudioSys.mic_close()
+}
+
+pub fn win_single_instance_acquire(name: str) -> bool needs { WinAudioSys } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) catch { _ => return true }
+        WinAudioSys.single_instance_acquire(cname) != 0
+    }
+}
+
+pub fn win_single_instance_release() needs { WinAudioSys } {
+    let _ = WinAudioSys.single_instance_release()
+}
+
+pub fn win_shell_start(enable_tray: bool, panic_spec: str, mode_spec: str) -> bool needs { WinAudioSys } {
+    let (pm, pv) = parse_hotkey_spec(panic_spec)
+    let (mm, mv) = parse_hotkey_spec(mode_spec)
+    WinAudioSys.shell_start(if (enable_tray) { 1 } else { 0 }, pm, pv, mm, mv) != 0
+}
+
+pub fn win_shell_poll_events() -> i32 needs { WinAudioSys } {
+    WinAudioSys.shell_poll_events()
+}
+
+pub fn win_shell_set_visible(visible: bool) -> bool needs { WinAudioSys } {
+    WinAudioSys.shell_set_visible(if (visible) { 1 } else { 0 }) != 0
+}
+
+pub fn win_shell_maximize() -> bool needs { WinAudioSys } {
+    WinAudioSys.shell_maximize() != 0
+}
+
+pub fn win_shell_get_geometry() -> Option<(i32, i32, bool)> needs { WinAudioSys } {
+    let wb: [i32; 1] = [0]
+    let hb: [i32; 1] = [0]
+    let mb: [i32; 1] = [0]
+    let ok = WinAudioSys.shell_get_geometry(mut wb, mut hb, mut mb)
+    if (ok == 0 || wb[0] <= 0 || hb[0] <= 0) {
+        return .None
+    }
+    .Some((wb[0], hb[0], mb[0] != 0))
+}
+
+pub fn win_shell_stop() needs { WinAudioSys } {
+    let _ = WinAudioSys.shell_stop()
+}
+
+// Parses hotkey strings like "Ctrl+Shift+M" into Win32 (mods, vk).
+// MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4.
+pub fn parse_hotkey_spec(spec: str) -> (i32, i32) {
+    let mods: i32 = 0
+    let vk: i32 = 0
+    for part in spec.split("+") {
+        let p = std.text.ascii_lower_str(part.trim())
+        if (p == "ctrl" || p == "control") { mods = mods | 2 }
+        else if (p == "shift") { mods = mods | 4 }
+        else if (p == "alt") { mods = mods | 1 }
+        else if (p == "win" || p == "super") { mods = mods | 8 }
+        else if (p == "esc" || p == "escape") { vk = 0x1B }
+        else if (p == "space") { vk = 0x20 }
+        else if (p == "f9") { vk = 0x78 }
+        else if (p == "f10") { vk = 0x79 }
+        else if (p == "f11") { vk = 0x7A }
+        else if (p == "f12") { vk = 0x7B }
+        else if (p.len() == 1u64) {
+            let b = p.byte(0)
+            if (b >= 'a' && b <= 'z') { vk = (b - 'a' + 'A').to_i32() }
+            else if (b >= '0' && b <= '9') { vk = b.to_i32() }
+        }
+    }
+    (mods, vk)
+}
+
+test "parse_hotkey_spec converts Ctrl+Shift+M and Alt+F10" {
+    assert parse_hotkey_spec("Ctrl+Shift+M") == (6, 77)
+    assert parse_hotkey_spec("Alt+F10") == (1, 0x79)
+    assert parse_hotkey_spec("") == (0, 0)
 }
 
 test "kokoro speaker id mapping matches Go KnownKokoroV10Voices" {

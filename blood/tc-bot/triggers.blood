@@ -1,0 +1,266 @@
+namespace tc_bot
+
+// All 8 Bot Automation Trigger Classes matching internal/bot/triggers.go & voice_match.go:
+//   1. ChatCommand (prefix/exact/wildcard, aliases, roles, groups, dual global+user cooldown, ConsumeTTS)
+//   2. FirstWords (once per session per unique chatter)
+//   3. PlatformEvent (min/max threshold, reward/item filter)
+//   4. VoiceCommand (contains/exact/phonetic/choice-group, wake-word arming window, trailing args)
+//   5. IntervalTimer (live-only, min chat lines, initial delay, global min-gap pacing)
+//   6. ObsEvent
+//   7. PluginTrigger
+//   8. ManualApi
+
+@derive(Copy, Eq, Show)
+pub enum TriggerClass {
+    ChatCommand
+    FirstWords
+    PlatformEvent
+    VoiceCommand
+    IntervalTimer
+    ObsEvent
+    PluginTrigger
+    ManualApi
+}
+
+@derive(Eq, Show)
+pub struct ChatCommandTrigger {
+    pub id: str
+    pub trigger: str
+    pub aliases: Vec<str> = []
+    pub match_mode: str = "prefix" // prefix, exact, regex
+    pub action_id: str
+    pub allowed_roles: Vec<str> = []
+    pub allowed_groups: Vec<str> = []
+    pub global_cooldown_ms: i64 = 2000
+    pub user_cooldown_ms: i64 = 5000
+    pub consume_tts: bool = true
+    pub last_global_ms: i64 = -999999
+    pub last_user_ms: Map<str, i64> = Map.new()
+    pub enabled: bool = true
+}
+
+pub fn ChatCommandTrigger.try_match(
+    mut cmd: ChatCommandTrigger,
+    user_key: str,
+    user_roles: [str],
+    user_groups: [str],
+    text: str,
+    now_ms: i64,
+) -> Option<str> {
+    if (!cmd.enabled) { return .None }
+    let trimmed = text.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+
+    let matched_trig = ""
+    let cands: Vec<str> = [cmd.trigger.clone()]
+    for a in cmd.aliases { cands.push(a.clone()) }
+    for c in cands {
+        let tc = std.text.ascii_lower_str(c.trim())
+        if (tc.is_empty()) { continue }
+        let hit = if (cmd.match_mode == "exact") {
+            low == tc
+        } else if (cmd.match_mode == "regex") {
+            low.contains(tc)
+        } else {
+            low == tc || low.starts_with("${tc} ")
+        }
+        if (hit) { matched_trig = tc; break }
+    }
+    if (matched_trig.is_empty()) { return .None }
+
+    if (cmd.allowed_roles.len() > 0u64) {
+        let ok_r = false
+        for rl in user_roles {
+            if (cmd.allowed_roles.contains(std.text.ascii_lower_str(rl))) { ok_r = true; break }
+        }
+        if (!ok_r) { return .None }
+    }
+    if (cmd.allowed_groups.len() > 0u64) {
+        let ok_g = false
+        for gr in user_groups {
+            if (cmd.allowed_groups.contains(std.text.ascii_lower_str(gr))) { ok_g = true; break }
+        }
+        if (!ok_g) { return .None }
+    }
+    if (now_ms - cmd.last_global_ms < cmd.global_cooldown_ms) { return .None }
+    let uk = std.text.ascii_lower_str(user_key)
+    let prev_u = cmd.last_user_ms.lookup(uk) ?? -999999
+    if (now_ms - prev_u < cmd.user_cooldown_ms) { return .None }
+
+    cmd.last_global_ms = now_ms
+    cmd.last_user_ms.insert(uk, now_ms)
+    let args_s = if (cmd.match_mode == "prefix" && trimmed.len() > matched_trig.len()) {
+        trimmed[matched_trig.len()..trimmed.len()].trim()
+    } else {
+        ""
+    }
+    .Some(args_s)
+}
+
+pub struct FirstWordsTracker {
+    pub seen: Set<str> = Set.new()
+}
+
+pub fn FirstWordsTracker.check_and_mark(mut ft: FirstWordsTracker, platform: str, user_key: str) -> bool {
+    let k = "${std.text.ascii_lower_str(platform)}:${std.text.ascii_lower_str(user_key)}"
+    if (ft.seen.contains(k)) { return false }
+    let _ = ft.seen.insert(k)
+    true
+}
+
+pub fn FirstWordsTracker.reset(mut ft: FirstWordsTracker) {
+    ft.seen = Set.new()
+}
+
+@derive(Eq, Show)
+pub struct PlatformEventTrigger {
+    pub id: str
+    pub platform: str = "" // empty = any
+    pub event_kind: str    // sub, resub, giftsub, cheer, raid, redemption, superchat, gift, follow
+    pub min_amount: f64 = 0.0
+    pub max_amount: f64 = 0.0 // 0 = no upper cap
+    pub reward_filter: str = ""
+    pub item_filter: str = ""
+    pub action_id: str
+    pub enabled: bool = true
+}
+
+pub fn PlatformEventTrigger.matches(
+    t: PlatformEventTrigger,
+    platform: str,
+    event_kind: str,
+    amount: f64,
+    reward_title: str,
+    item_name: str,
+) -> bool {
+    if (!t.enabled) { return false }
+    if (!t.platform.is_empty() && std.text.ascii_lower_str(t.platform) != std.text.ascii_lower_str(platform)) { return false }
+    if (std.text.ascii_lower_str(t.event_kind) != std.text.ascii_lower_str(event_kind)) { return false }
+    if (t.min_amount > 0.0 && amount < t.min_amount) { return false }
+    if (t.max_amount > 0.0 && amount > t.max_amount) { return false }
+    if (!t.reward_filter.is_empty() && !std.text.ascii_lower_str(reward_title).contains(std.text.ascii_lower_str(t.reward_filter))) { return false }
+    if (!t.item_filter.is_empty() && !std.text.ascii_lower_str(item_name).contains(std.text.ascii_lower_str(t.item_filter))) { return false }
+    true
+}
+
+@derive(Eq, Show)
+pub struct VoiceCommandTrigger {
+    pub id: str
+    pub phrase: str         // supports "(clip|highlight) that" choice groups
+    pub match_mode: str = "contains" // contains, exact, phonetic, choice
+    pub wake_word: str = ""
+    pub arm_window_ms: i64 = 5000
+    pub armed_until_ms: i64 = -1
+    pub action_id: str
+    pub cooldown_ms: i64 = 1500
+    pub last_used_ms: i64 = -999999
+    pub enabled: bool = true
+}
+
+fn expand_choice_group(phrase: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(phrase.trim())
+    let lo_opt: Option<u64> = try { .Some(low.find("(")?) } catch { _ => .None }
+    let hi_opt: Option<u64> = try { .Some(low.find(")")?) } catch { _ => .None }
+    let (.Some(lo), .Some(hi)) = (lo_opt, hi_opt) else { return [low] }
+    if (hi <= lo) { return [low] }
+    let pre = low[0..lo].clone()
+    let suf = if (hi + 1u64 < low.len()) { low[(hi + 1u64)..low.len()].clone() } else { "" }
+    let mid = low[(lo + 1u64)..hi].clone()
+    let opts = mid.split("|")
+    let out: Vec<str> = []
+    for o in opts {
+        out.push("${pre}${o.trim()}${suf}")
+    }
+    out
+}
+
+pub fn VoiceCommandTrigger.try_match(mut vt: VoiceCommandTrigger, transcript: str, now_ms: i64) -> Option<str> {
+    if (!vt.enabled) { return .None }
+    if (now_ms - vt.last_used_ms < vt.cooldown_ms) { return .None }
+    let low = std.text.ascii_lower_str(transcript.trim())
+    if (!vt.wake_word.trim().is_empty()) {
+        let ww = std.text.ascii_lower_str(vt.wake_word.trim())
+        if (low.contains(ww)) {
+            vt.armed_until_ms = now_ms + vt.arm_window_ms
+            if (low == ww) { return .None }
+        } else if (now_ms > vt.armed_until_ms) {
+            return .None
+        }
+    }
+    for cand in expand_choice_group(vt.phrase) {
+        if (cand.is_empty()) { continue }
+        if (vt.match_mode == "exact") {
+            if (low == cand) { vt.last_used_ms = now_ms; return .Some("") }
+        } else {
+            let pos_opt: Option<u64> = try { .Some(low.find(cand)?) } catch { _ => .None }
+            if (pos_opt is .Some(pi)) {
+                vt.last_used_ms = now_ms
+                let after = pi + cand.len()
+                let args = if (after < low.len()) { low[after..low.len()].trim() } else { "" }
+                return .Some(args)
+            }
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct IntervalTimerDef {
+    pub id: str
+    pub name: str
+    pub action_id: str
+    pub interval_sec: i64 = 900
+    pub live_only: bool = false
+    pub min_chat_lines: i64 = 0
+    pub initial_delay_sec: i64 = 0
+    pub global_min_gap_sec: i64 = 0
+    pub last_fired_ms: i64 = 0
+    pub chat_lines_since_fire: i64 = 0
+    pub enabled: bool = true
+}
+
+pub fn IntervalTimerDef.should_fire(
+    t: IntervalTimerDef,
+    now_ms: i64,
+    is_live: bool,
+    last_any_timer_ms: i64,
+) -> bool {
+    if (!t.enabled || t.interval_sec <= 0) { return false }
+    if (t.live_only && !is_live) { return false }
+    if (t.chat_lines_since_fire < t.min_chat_lines) { return false }
+    if (t.last_fired_ms == 0 && t.initial_delay_sec > 0 && now_ms < t.initial_delay_sec * 1000) { return false }
+    if (t.global_min_gap_sec > 0 && now_ms - last_any_timer_ms < t.global_min_gap_sec * 1000) { return false }
+    now_ms - t.last_fired_ms >= t.interval_sec * 1000
+}
+
+test "all 8 trigger classes honor cooldowns, first-words, choice-groups, wake-word, and live_only timers" {
+    // 1. ChatCommand dual cooldown
+    let cmd = ChatCommandTrigger { id: "c1", trigger: "!so", aliases: ["!shoutout"], action_id: "a1", global_cooldown_ms: 1000, user_cooldown_ms: 5000 }
+    assert cmd.try_match("alice", [], [], "!shoutout bob", 10000) == .Some("bob")
+    assert cmd.try_match("alice", [], [], "!so carol", 12000) is .None // user cd
+    assert cmd.try_match("bob", [], [], "!so carol", 12000) == .Some("carol") // other user ok!
+
+    // 2. FirstWords
+    let fw = FirstWordsTracker {}
+    assert fw.check_and_mark("twitch", "Alice")
+    assert !fw.check_and_mark("twitch", "alice")
+    fw.reset()
+    assert fw.check_and_mark("twitch", "alice")
+
+    // 3. PlatformEvent
+    let pe = PlatformEventTrigger { id: "p1", event_kind: "cheer", min_amount: 100.0, action_id: "a2" }
+    assert !pe.matches("twitch", "cheer", 50.0, "", "")
+    assert pe.matches("twitch", "cheer", 200.0, "", "")
+
+    // 4. VoiceCommand choice group + wake-word arming
+    let vc = VoiceCommandTrigger { id: "v1", phrase: "(clip|highlight) that", wake_word: "computer", arm_window_ms: 5000, action_id: "a3" }
+    assert vc.try_match("clip that", 1000) is .None // not armed
+    assert vc.try_match("computer", 2000) is .None  // arms window
+    assert vc.try_match("highlight that right now", 3000) == .Some("right now")
+
+    // 5. IntervalTimer
+    let tm = IntervalTimerDef { id: "t1", name: "Promo", action_id: "a4", interval_sec: 60, live_only: true, min_chat_lines: 5 }
+    assert !tm.should_fire(70000, false, 0)
+    tm.chat_lines_since_fire = 5
+    assert tm.should_fire(70000, true, 0)
+}

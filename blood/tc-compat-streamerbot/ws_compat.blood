@@ -1,0 +1,123 @@
+namespace tc_compat_streamerbot
+
+// Streamer.bot WebSocket protocol compatibility (internal/compat/streamerbot/ws_server.go + ws_bridge.go):
+//   - Inbound `@streamerbot/client`-compatible `/sb-ws` JSON handler
+//     (Hello, SHA-256 Authenticate, Subscribe, UnSubscribe, GetActions, DoAction,
+//      GetEvents, GetInfo, GetGlobals, GetGlobal, GetCommands, GetBroadcaster, GetActiveViewers)
+//   - Outbound remote DoAction builder & bridge helpers.
+
+pub fn compute_sb_auth_response(password: str, salt: str, challenge: str) -> str {
+    tc_obs.compute_auth_response(password, salt, challenge)
+}
+
+pub fn build_sb_hello_json(instance_id: str, version: str, salt: str, challenge: str) -> str {
+    if (!salt.is_empty() && !challenge.is_empty()) {
+        "{\"request\":\"Hello\",\"info\":{\"instanceId\":\"${instance_id}\",\"name\":\"TownCrier\",\"os\":\"blood\",\"version\":\"${version}\"},\"authentication\":{\"challenge\":\"${challenge}\",\"salt\":\"${salt}\"}}"
+    } else {
+        "{\"request\":\"Hello\",\"info\":{\"instanceId\":\"${instance_id}\",\"name\":\"TownCrier\",\"os\":\"blood\",\"version\":\"${version}\"}}"
+    }
+}
+
+pub fn build_sb_event_json(source: str, event_type: str, data_json: str) -> str {
+    "{\"event\":{\"source\":\"${source}\",\"type\":\"${event_type}\"},\"data\":${data_json}}"
+}
+
+pub fn build_sb_do_action_req(id: str, action_id: str, action_name: str, args_json: str) -> str {
+    let aj = if (args_json.trim().is_empty()) { "{}" } else { args_json.trim() }
+    "{\"request\":\"DoAction\",\"id\":\"${id}\",\"action\":{\"id\":\"${action_id}\",\"name\":\"${action_name}\"},\"args\":${aj}}"
+}
+
+pub struct SbWsSession {
+    pub instance_id: str = "towncrier-blood"
+    pub version: str = "1.0.0"
+    pub password: str = ""
+    pub salt: str = "tc-salt"
+    pub challenge: str = "tc-chal"
+    pub authenticated: bool = false
+    pub subscriptions: Set<str> = Set.new()
+    pub actions: Vec<(str, str, bool)> = [] // (id, name, enabled)
+    pub dispatched_actions: Vec<str> = []
+}
+
+fn json_str_sb(cur: std.json.Cursor, k: str) -> str {
+    try { cur.field(k)?.as_str()? } catch { _ => "" }
+}
+
+pub fn SbWsSession.handle_message(mut sess: SbWsSession, raw_json: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let req = json_str_sb(cur, "request")
+    let id = json_str_sb(cur, "id")
+    if (req == "Authenticate") {
+        let got = json_str_sb(cur, "authentication")
+        let expected = compute_sb_auth_response(sess.password, sess.salt, sess.challenge)
+        if (sess.password.is_empty() || got == expected) {
+            sess.authenticated = true
+            return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+        }
+        return "{\"id\":\"${id}\",\"status\":\"error\",\"error\":\"authentication failed\"}"
+    }
+    if (!sess.password.is_empty() && !sess.authenticated) {
+        return "{\"id\":\"${id}\",\"status\":\"error\",\"error\":\"not authenticated\"}"
+    }
+    if (req == "GetInfo") {
+        return "{\"id\":\"${id}\",\"status\":\"ok\",\"info\":{\"instanceId\":\"${sess.instance_id}\",\"name\":\"TownCrier\",\"version\":\"${sess.version}\"}}"
+    }
+    if (req == "Subscribe") {
+        let _ = sess.subscriptions.insert("all")
+        return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+    }
+    if (req == "UnSubscribe") {
+        let _ = sess.subscriptions.remove("all")
+        return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+    }
+    if (req == "GetActions") {
+        let b = std.bytes.Bytes.new()
+        b.push_byte('[')
+        for i in 0..sess.actions.len() {
+            if (i > 0u64) { b.push_byte(',') }
+            let (aid, nm, en) = sess.actions[i]
+            let ens = if (en) { "true" } else { "false" }
+            b.push_str("{\"id\":\"${aid}\",\"name\":\"${nm}\",\"enabled\":${ens}}")
+        }
+        b.push_byte(']')
+        let arr_s = b.to_str() ?? "[]"
+        return "{\"id\":\"${id}\",\"status\":\"ok\",\"actions\":${arr_s}}"
+    }
+    if (req == "DoAction") {
+        let aid = try { cur.field("action")?.field("id")?.as_str()? } catch { _ => "" }
+        let aname = try { cur.field("action")?.field("name")?.as_str()? } catch { _ => "" }
+        let key = if (!aid.is_empty()) { aid } else { aname }
+        if (key.is_empty()) {
+            return "{\"id\":\"${id}\",\"status\":\"error\",\"error\":\"missing action id/name\"}"
+        }
+        sess.dispatched_actions.push(key)
+        return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+    }
+    if (req == "GetEvents") {
+        return "{\"id\":\"${id}\",\"status\":\"ok\",\"events\":{\"Twitch\":[\"ChatMessage\",\"Follow\",\"Sub\",\"Cheer\",\"Raid\"]}}"
+    }
+    if (req == "GetGlobals" || req == "GetGlobal" || req == "GetCommands" || req == "GetBroadcaster" || req == "GetActiveViewers") {
+        return "{\"id\":\"${id}\",\"status\":\"ok\"}"
+    }
+    "{\"id\":\"${id}\",\"status\":\"error\",\"error\":\"unknown request: ${req}\"}"
+}
+
+test "streamerbot ws server handles hello, sha256 auth, subscribe, getactions, and doaction" {
+    let sess = SbWsSession {
+        password: "secret"
+        salt: "s1"
+        challenge: "c1"
+        actions: [("a1", "Shoutout", true)]
+    }
+    // Unauthenticated call rejected
+    assert sess.handle_message("{\"request\":\"GetActions\",\"id\":\"1\"}").contains("not authenticated")
+    // Bad auth rejected
+    assert sess.handle_message("{\"request\":\"Authenticate\",\"id\":\"2\",\"authentication\":\"wrong\"}").contains("error")
+    // Good SHA-256 auth accepted
+    let good = compute_sb_auth_response("secret", "s1", "c1")
+    assert sess.handle_message("{\"request\":\"Authenticate\",\"id\":\"3\",\"authentication\":\"${good}\"}").contains("\"ok\"")
+    assert sess.handle_message("{\"request\":\"Subscribe\",\"id\":\"4\",\"events\":{}}").contains("\"ok\"")
+    assert sess.handle_message("{\"request\":\"GetActions\",\"id\":\"5\"}").contains("Shoutout")
+    assert sess.handle_message(build_sb_do_action_req("6", "a1", "Shoutout", "{}")).contains("\"ok\"")
+    assert sess.dispatched_actions == ["a1"]
+}
