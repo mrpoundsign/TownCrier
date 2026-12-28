@@ -1,6 +1,6 @@
 namespace tc_kit
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 enum KitMsg {
     Clicked
     ToggleDd
@@ -9,6 +9,15 @@ enum KitMsg {
     Slide(f32)
     Seg(u64)
     CloseModal
+    EmptyAction
+    SearchChanged(str)
+    ToggleGroup
+    TokenChanged(str)
+    TokenToggleReveal
+    TokenGenerate
+    TokenCopy
+    TokenClear
+    SttTileClick
 }
 
 struct KitState {
@@ -19,6 +28,15 @@ struct KitState {
     slider_val: f32 = 0.5
     seg_idx: u64 = 0
     modal_open: bool = false
+    empty_clicks: u64 = 0
+    search_q: str = ""
+    group_open: bool = false
+    token: str = ""
+    token_revealed: bool = false
+    token_gens: u64 = 0
+    token_copies: u64 = 0
+    token_clears: u64 = 0
+    stt_clicks: u64 = 0
 }
 
 fn draw_kit_demo(s: KitState, mut v: ui.View<KitMsg>) {
@@ -48,8 +66,69 @@ fn on_kit_demo(mut s: KitState, move msg: KitMsg, move cmds: ui.Cmds<KitMsg>) ->
         .Slide(val) => s.slider_val = val
         .Seg(i) => s.seg_idx = i
         .CloseModal => s.modal_open = false
+        .EmptyAction => s.empty_clicks += 1
+        .SearchChanged(q) => s.search_q = q
+        .ToggleGroup => s.group_open = !s.group_open
+        .TokenChanged(t) => s.token = t
+        .TokenToggleReveal => s.token_revealed = !s.token_revealed
+        .TokenGenerate => { s.token = "deadbeef01234567"; s.token_gens += 1 }
+        .TokenCopy => s.token_copies += 1
+        .TokenClear => { s.token = ""; s.token_revealed = false; s.token_clears += 1 }
+        .SttTileClick => s.stt_clicks += 1
     }
     move cmds
+}
+
+fn draw_descender_audit(_s: KitState, mut v: ui.View<KitMsg>) {
+    v.col("root", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug).with_pad_all(12.0)) { mut v =>
+        segments(mut v, "seg_logs", ["Live Logs", "Search & History", "Log Style"], 0u64) { i => .Seg(i) }
+        segments(mut v, "seg_fam", ["All", "Kokoro", "Supertonic", "Kitten", "Piper"], 2u64) { i => .Seg(i) }
+        segments(mut v, "seg_bind", ["127.0.0.1 (Local Only)", "0.0.0.0 (LAN)"], 0u64) { i => .Seg(i) }
+        v.row("badges", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            badge(mut v, "bd_sum", "Summary", inset(), muted(), .None, false)
+            badge(mut v, "bd_desc", "gpyqj", inset(), text_secondary(), .Some(border()), false)
+            badge(mut v, "bd_stt", platform_label("stt"), platform_color("stt"), white(), .None, false)
+            badge(mut v, "bd_cap", "OBS Chat Overlay", sky_tint(), sky(), .Some(sky_deep()), true)
+            stat_pill(mut v, "sp_gift", "12 Gift Subs", purple())
+        }
+    }
+}
+
+fn find_node_ix<Msg>(w: ui.Scene<Msg>, target: ui.Id) -> Option<u64> {
+    let d = w.slab.v.decl
+    for i in 0..d.len() {
+        if (d.id[i] == target) { return .Some(i) }
+    }
+    .None
+}
+
+fn draw_parity_widgets(s: KitState, mut v: ui.View<KitMsg>) {
+    v.col("p", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug).with_pad_all(12.0)) { mut v =>
+        v.row("tiles", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            stat_tile(mut v, "st1", "Configured Overrides", "12", sky())
+            stat_tile(mut v, "st2", "Database Size", "4.2 MB", green(), "SQLite WAL")
+        }
+        search_bar_with_count(mut v, "sb", "Search events...", s.search_q, "3 / 15") { move q => .SearchChanged(q) }
+        progress_bar(mut v, "pb3", 0.35)
+        progress_bar(mut v, "pb5", 0.72, "Downloading Kokoro-82M", sky())
+        progress_bar(mut v, "pb0", -0.2, "Empty", amber())
+        progress_bar(mut v, "pb1", 1.4, "Complete", green())
+        meter_bar(mut v, "mb1", 0.62, "VRAM Impact", amber())
+        meter_bar(mut v, "mb0", 0.0, "", sky())
+        meter_bar(mut v, "mb2", 1.0, "CPU", red())
+        collapsible_group_header(mut v, "cg", "Stream Alerts", 4u64, s.group_open, .ToggleGroup)
+        secret_input_with_actions(
+            mut v, "tok", "Optional Auth Token (blank = tokenless)", s.token, s.token_revealed, .Fill,
+            { move t => .TokenChanged(t) }, .TokenToggleReveal, .TokenGenerate, .TokenCopy, .TokenClear,
+        )
+        empty_state(mut v, "es1", .Search, "No Matching Events", "Adjust your filters or search terms.")
+        empty_state_action(mut v, "es2", .Plug, "No Plugins Installed", "Browse curated plugins to get started.", "Browse Plugins", .EmptyAction)
+        v.row("stt_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            platform_icon(mut v, "stt_ic", "stt", 14.0, sky())
+            platform_tile(mut v, "stt_t", "stt", true)
+            platform_tile_btn(mut v, "stt_tb", "stt", 2u8, .SttTileClick)
+        }
+    }
 }
 
 test "tc_kit widgets render and dispatch cleanly" {
@@ -69,6 +148,183 @@ test "tc_kit widgets render and dispatch cleanly" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
     w.input_with(mut s, .Activate { id: ui.key("c").child("dd").child("menu").child("sc").child("opt_2") }, draw_kit_demo, on_kit_demo)
     assert s.dd_idx == 2 && !s.dd_open
+    w.close()
+}
+
+test "tc_kit segments and badges reserve descender-safe height, padding, and line_height" {
+    let s = KitState {}
+    let w = ui.Scene.open<KitMsg>(512, 960.0, 480.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_descender_audit)
+
+    let d = w.slab.v.decl
+    let shw = w.slab.shown
+    let root_id = ui.key("root")
+
+    // Verify all 3 segment bars (including Log Style, Search & History, Supertonic, Piper, 127.0.0.1 (Local Only))
+    let seg_keys: [str; 3] = ["seg_logs", "seg_fam", "seg_bind"]
+    let seg_counts: [u64; 3] = [3u64, 5u64, 2u64]
+    for si in 0..3u64 {
+        let bar_id = root_id.child(seg_keys[si])
+        let .Some(bar_ix) = find_node_ix(w, bar_id) else { assert false; return }
+        assert !shw.style[bar_ix].clip_children
+        assert shw.style[bar_ix].pad.top >= 3.0 && shw.style[bar_ix].pad.bottom >= 3.0
+
+        for i in 0..seg_counts[si] {
+            let item_id = bar_id.index(i)
+            let .Some(item_ix) = find_node_ix(w, item_id) else { assert false; return }
+            let txt_id = item_id.child("t")
+            let .Some(txt_ix) = find_node_ix(w, txt_id) else { assert false; return }
+
+            let item_r = shw.presented[item_ix]
+            let item_st = shw.style[item_ix]
+            let txt_r = shw.presented[txt_ix]
+            let font = d.font[txt_ix]
+
+            // Vertical padding, explicit row/item height, and single-line descender-safe line height
+            assert !item_st.clip_children
+            assert item_st.pad.top >= 5.0 && item_st.pad.bottom >= 5.0
+            assert item_r.h >= 28.0
+            assert font.effective_pt() >= 12.0
+            assert font.line_height >= 18.0 && !font.trim_line_height
+            assert txt_r.h >= 18.0
+            assert txt_r.h <= font.effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO
+            // Text sits strictly inside the segment pill with >= 4.5pt clearance above and below
+            assert txt_r.y >= item_r.y + 4.5
+            assert (item_r.y + item_r.h) - (txt_r.y + txt_r.h) >= 4.5
+        }
+    }
+
+    // Verify non-capsule badges ("Summary", "gpyqj", "STT") and capsule badge ("OBS Chat Overlay")
+    let badges_id = root_id.child("badges")
+    let noncap_keys: [str; 3] = ["bd_sum", "bd_desc", "bd_stt"]
+    for bi in 0..3u64 {
+        let b_id = badges_id.child(noncap_keys[bi])
+        let .Some(b_ix) = find_node_ix(w, b_id) else { assert false; return }
+        let .Some(t_ix) = find_node_ix(w, b_id.child("t")) else { assert false; return }
+        let br = shw.presented[b_ix]
+        let bst = shw.style[b_ix]
+        let tr = shw.presented[t_ix]
+        let font = d.font[t_ix]
+
+        assert !bst.clip_children
+        assert bst.pad.top >= 3.5 && bst.pad.bottom >= 3.5
+        assert br.h >= 22.0
+        assert font.effective_pt() >= 10.5
+        assert font.line_height >= 15.0 && !font.trim_line_height
+        assert tr.h >= 15.0
+        assert tr.h <= font.effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO
+        assert tr.y >= br.y + 3.0
+        assert (br.y + br.h) - (tr.y + tr.h) >= 3.0
+    }
+
+    let cap_id = badges_id.child("bd_cap")
+    let .Some(cap_ix) = find_node_ix(w, cap_id) else { assert false; return }
+    assert shw.presented[cap_ix].h >= 23.0
+    assert shw.style[cap_ix].pad.top >= 4.0 && shw.style[cap_ix].pad.bottom >= 4.0
+
+    // Run Blood's layout caliper linter to confirm zero clip-slice or content-overflow defects
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+    for f in findings {
+        assert !(f.rule is .ClipSlice)
+        assert !(f.rule is .ContentOverflow)
+    }
+
+    // Verify clicking segment index 2 ("Log Style") dispatches cleanly
+    w.input_with(mut s, .Activate { id: root_id.child("seg_logs").index(2u64) }, draw_descender_audit, on_kit_demo)
+    assert s.seg_idx == 2u64
+
+    w.close()
+}
+
+test "tc_kit STT platform color, label, and icon parity" {
+    assert platform_label("stt") == "STT"
+    assert platform_label("STT") == "STT"
+    assert platform_label(" stt ") == "STT"
+    assert platform_label("twitch") == "TWITCH"
+    assert platform_label("youtube") == "YOUTUBE"
+    assert platform_label("kick") == "KICK"
+    assert platform_label("tiktok") == "TIKTOK"
+
+    let stt_col = platform_color("stt")
+    assert stt_col == ui.Color.from_rgb(0x0284C7u32, 1.0)
+    assert stt_col == platform_color("STT")
+    assert stt_col != platform_color("twitch")
+    assert stt_col != platform_color("youtube")
+    assert stt_col != platform_color("tiktok")
+    assert stt_col != platform_color("kick")
+    assert stt_col != platform_color("unknown")
+
+    assert platform_icon_kind("stt") == .Mic
+    assert platform_icon_kind("STT") == .Mic
+    assert platform_icon_kind("twitch") == .Twitch
+    assert platform_icon_kind("youtube") == .YouTube
+    assert platform_icon_kind("tiktok") == .TikTok
+    assert platform_icon_kind("kick") == .Kick
+    assert platform_icon_kind("custom") == .Broadcast
+}
+
+test "tc_kit Go-parity widgets render and dispatch interactions cleanly" {
+    let s = KitState { search_q: "hello" }
+    let w = ui.Scene.open<KitMsg>(1024, 960.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_parity_widgets)
+
+    let p = ui.key("p")
+
+    // StatTile (5-arg & 6-arg) rendered with non-zero bounds
+    let .Some(st1_ix) = find_node_ix(w, p.child("tiles").child("st1")) else { assert false; return }
+    let .Some(st2_ix) = find_node_ix(w, p.child("tiles").child("st2")) else { assert false; return }
+    assert w.slab.shown.presented[st1_ix].h >= 40.0
+    assert w.slab.shown.presented[st2_ix].h > w.slab.shown.presented[st1_ix].h
+
+    // Progress bar (3-arg backwards-compat & 5-arg labeled) and meter_bar rendered cleanly
+    let .Some(pb3_ix) = find_node_ix(w, p.child("pb3")) else { assert false; return }
+    let .Some(pb5_ix) = find_node_ix(w, p.child("pb5")) else { assert false; return }
+    let .Some(mb1_ix) = find_node_ix(w, p.child("mb1")) else { assert false; return }
+    assert w.slab.shown.presented[pb3_ix].h >= 4.0
+    assert w.slab.shown.presented[pb5_ix].h > w.slab.shown.presented[pb3_ix].h
+    assert w.slab.shown.presented[mb1_ix].h >= 14.0
+
+    // SearchBar clear button clears query
+    w.input_with(mut s, .Activate { id: p.child("sb").child("box").child("clr") }, draw_parity_widgets, on_kit_demo)
+    assert s.search_q == ""
+
+    // Collapsible group header toggles expanded state
+    w.input_with(mut s, .Activate { id: p.child("cg") }, draw_parity_widgets, on_kit_demo)
+    assert s.group_open
+
+    // EmptyState action button dispatches
+    w.input_with(mut s, .Activate { id: p.child("es2").child("act") }, draw_parity_widgets, on_kit_demo)
+    assert s.empty_clicks == 1u64
+
+    // STT platform_tile_btn click dispatches
+    w.input_with(mut s, .Activate { id: p.child("stt_row").child("stt_tb") }, draw_parity_widgets, on_kit_demo)
+    assert s.stt_clicks == 1u64
+
+    // secret_input_with_actions: empty -> Generate -> masked (Reveal/Copy/Rotate/Clear) -> revealed (Hide) -> Clear
+    let tok_id = p.child("tok")
+    assert find_node_ix(w, tok_id.child("cpy")) is .None
+    assert find_node_ix(w, tok_id.child("clr")) is .None
+    w.input_with(mut s, .Activate { id: tok_id.child("gen") }, draw_parity_widgets, on_kit_demo)
+    assert s.token == "deadbeef01234567" && s.token_gens == 1u64
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_parity_widgets)
+    assert find_node_ix(w, tok_id.child("inp").child("msk")) is .Some(_)
+    w.input_with(mut s, .Activate { id: tok_id.child("cpy") }, draw_parity_widgets, on_kit_demo)
+    assert s.token_copies == 1u64
+
+    w.input_with(mut s, .Activate { id: tok_id.child("inp").child("rev") }, draw_parity_widgets, on_kit_demo)
+    assert s.token_revealed
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_parity_widgets)
+    w.input_with(mut s, .Activate { id: tok_id.child("inp").child("hid") }, draw_parity_widgets, on_kit_demo)
+    assert !s.token_revealed
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_parity_widgets)
+    w.input_with(mut s, .Activate { id: tok_id.child("clr") }, draw_parity_widgets, on_kit_demo)
+    assert s.token == "" && s.token_clears == 1u64
+
     w.close()
 }
 
