@@ -376,7 +376,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         let matched: Vec<u64> = []
         for i in 0..s.curated_plugins.len() {
             let rel = s.curated_plugins[i]
-            if (curated_matches_category(rel, s.curated_category) && curated_matches_query(rel, q_low)) {
+            if (rel.matches_current_platform() && curated_matches_category(rel, s.curated_category) && curated_matches_query(rel, q_low)) {
                 matched.push(i)
             }
         }
@@ -415,13 +415,13 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 if (s.curated_plugins.len() == 0u64) {
                     tc_kit.empty_state_action(
                         mut v, "cur_empty", .Plug, "No Curated Plugins Available",
-                        "Click Refresh to fetch the Ed25519-signed catalog of verified WASM and native plugins.",
+                        "No compatible plugins found for ${tc_pluginhost.current_platform_key()} (or WASM). Click Refresh to fetch the Ed25519-signed catalog.",
                         "Refresh Catalog", .RefreshCuratedCatalog,
                     )
                 } else {
                     tc_kit.empty_state(
                         mut v, "cur_nomatch", .Search, "No Matching Plugins",
-                        "Try another search term or switch back to the All category.",
+                        "No curated plugins for ${tc_pluginhost.current_platform_key()} match your search or category filter.",
                     )
                 }
             } else {

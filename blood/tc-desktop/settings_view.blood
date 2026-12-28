@@ -784,6 +784,75 @@ pub fn draw_plugin_ui_nodes(plugin_id: str, nodes: [tc_proto.UINode], mut v: ui.
     }
 }
 
+pub fn draw_plugin_main_tab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let tab_id = s.active_plugin_tab_id.clone()
+    let col_opt: Option<u64> = try { .Some(tab_id.find(":")?) } catch { NotFound { .. } => .None }
+    let (pid, vid) = match (col_opt) {
+        .Some(ci) => (tab_id[0u64..ci].clone(), tab_id[(ci + 1u64)..tab_id.len()].clone())
+        .None => (tab_id.clone(), "")
+    }
+    let title = ""
+    for (tid, ttl) in s.plugin_main_tabs {
+        if (tid == tab_id && !ttl.trim().is_empty()) {
+            title = ttl.trim()
+            break
+        }
+    }
+    let sub = pid.clone()
+    for dp in s.discovered_plugins {
+        if (dp.id == pid) {
+            if (title.is_empty()) { title = dp.name.clone() }
+            sub = "${dp.name} v${dp.version} · ${dp.backend}"
+            break
+        }
+    }
+    if (title.is_empty()) { title = pid.clone() }
+    let is_run = s.plugin_running.lookup(pid) ?? false
+
+    tc_kit.card(mut v, "pmt_hdr", .Fill, .Hug, 8.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "pmt_ch", title, sub) { mut v =>
+            if (is_run) {
+                tc_kit.badge(mut v, "pmt_run", "RUNNING", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+            }
+            tc_kit.btn(mut v, "pmt_ref", "Refresh", .Secondary, .Some(.Refresh), false, .SelectPluginMainTab(tab_id.clone()))
+            tc_kit.btn(mut v, "pmt_set", "Settings", .Secondary, .Some(.Settings), false, .SelectSettings(.Plugins))
+        }
+    }
+
+    let nodes_opt: Option<Vec<tc_proto.UINode>> = match (s.plugin_ui_nodes.get_view(tab_id)) {
+        .Some(ns) => if (ns.len() > 0u64) { .Some(ns.to_owned()) } else { .None }
+        .None => .None
+    }
+    let eff_nodes = match (nodes_opt) {
+        .Some(ns) => ns
+        .None => match (s.plugin_ui_nodes.get_view(pid)) {
+            .Some(ns) => ns.to_owned()
+            .None => []
+        }
+    }
+
+    v.scroll("pmt_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+        if (eff_nodes.len() > 0u64) {
+            draw_plugin_ui_nodes(pid, eff_nodes.view_of(), mut v)
+        } else {
+            let wait_msg = if (vid.is_empty()) {
+                "Waiting for plugin view snapshot from ${pid}."
+            } else {
+                "Waiting for plugin view '${vid}' snapshot from ${pid}."
+            }
+            tc_kit.empty_state_action(
+                mut v,
+                "pmt_empty",
+                .Plug,
+                "Loading ${title}...",
+                wait_msg,
+                "Refresh View",
+                .SelectPluginMainTab(tab_id.clone()),
+            )
+        }
+    }
+}
+
 pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
     let h2_st = tc_kit.st_h2(mut v)
@@ -1327,7 +1396,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     v.space()
                                     if (is_run) {
                                         tc_kit.btn(mut v, "pstop", "Stop", .Secondary, .Some(.StopSquare), false, .StopPluginLive(i))
-                                    } else if (dp.backend == "wasm" || dp.trusted) {
+                                    } else if (dp.has_binary && (dp.backend == "wasm" || dp.trusted)) {
                                         tc_kit.btn(mut v, "pstart", "Start", .Primary, .Some(.Play), false, .StartPluginLive(i))
                                     }
                                     tc_kit.btn(mut v, "psel", "KV", .SubTab, .None, i == s.selected_plugin_idx, .SelectPluginForKv(i))

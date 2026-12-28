@@ -55,7 +55,14 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 v.rect("tsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep_st })
                 let tabs: Vec<PrimaryTab> = [.Dashboard, .Bot, .Viewers, .Logs, .Settings]
                 for t in tabs {
-                    tc_kit.btn(mut v, t.key(), t.label(), .NavTab, .Some(primary_tab_icon(t)), t == s.active_tab, .SelectTab(t))
+                    let tab_active = s.active_plugin_tab_id.is_empty() && t == s.active_tab
+                    tc_kit.btn(mut v, t.key(), t.label(), .NavTab, .Some(primary_tab_icon(t)), tab_active, .SelectTab(t))
+                }
+                let inline_plugin_tabs = std.num.min<u64>(s.plugin_main_tabs.len(), 3u64)
+                for pti in 0..inline_plugin_tabs {
+                    let (tab_id, tab_title) = s.plugin_main_tabs[pti]
+                    let lbl = if (tab_title.trim().is_empty()) { tab_id.clone() } else { tab_title.trim() }
+                    tc_kit.btn(mut v, "ptab_${pti}", lbl, .NavTab, .Some(.Plug), s.active_plugin_tab_id == tab_id, .SelectPluginMainTab(tab_id.clone()))
                 }
                 v.space()
                 let mic_lbl = if (s.mic_muted) {
@@ -74,12 +81,16 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
 
             v.col("body", ui.Box.fill().with_pad_all(14.0).with_gap(12.0)) { mut v =>
-                match (s.active_tab) {
-                    .Dashboard => draw_dashboard(s, mut v)
-                    .Bot => draw_bot_studio(s, mut v)
-                    .Viewers => draw_viewers(s, mut v)
-                    .Logs => draw_logs(s, mut v)
-                    .Settings => draw_settings(s, mut v)
+                if (!s.active_plugin_tab_id.is_empty()) {
+                    draw_plugin_main_tab(s, mut v)
+                } else {
+                    match (s.active_tab) {
+                        .Dashboard => draw_dashboard(s, mut v)
+                        .Bot => draw_bot_studio(s, mut v)
+                        .Viewers => draw_viewers(s, mut v)
+                        .Logs => draw_logs(s, mut v)
+                        .Settings => draw_settings(s, mut v)
+                    }
                 }
             }
 
@@ -1186,6 +1197,8 @@ pub fn main() -> u8 {
         let db_tx = db_ch.sink()
         let bp_ch = std.sync.Channel.new<BotPluginCmd>(64)
         let bp_tx = bp_ch.sink()
+        let plugin_meta_ch = std.sync.Channel.new<PluginManifestLoaded>(32)
+        let plugin_meta_tx = plugin_meta_ch.sink()
         let job_ch = std.sync.Channel.new<AudioJob>(64)
         let job_tx = job_ch.sink()
         let player_ch = std.sync.Channel.new<tc_audio.PulsePlayer>(4)
@@ -1394,7 +1407,9 @@ pub fn main() -> u8 {
             }
             let bp_task = fork {
                 let bp_ev = std.sync.Sink.share(ev_tx)
-                run_bot_plugin_worker(plugins_base_dir.clone(), plugin_kv_db_path.clone(), bp_ch, bp_ev, panic_flag, stop_flag)
+                let bp_meta = std.sync.Sink.share(plugin_meta_tx)
+                run_bot_plugin_worker(plugins_base_dir.clone(), plugin_kv_db_path.clone(), bp_ch, bp_ev, bp_meta, panic_flag, stop_flag)
+                std.sync.Sink.release(move bp_meta)
                 std.sync.Sink.release(move bp_ev)
             }
             let tts_task = fork {
@@ -1913,7 +1928,18 @@ pub fn main() -> u8 {
                             .StartPlugin(dp) => { let _ = bp_tx.try_send(.StartPlugin(dp.clone())) }
                             .StopPlugin(pid) => { let _ = bp_tx.try_send(.StopPlugin(pid.clone())) }
                             .DispatchPluginUiAction { plugin_id, action_id, payload_json } => {
-                                let _ = bp_tx.try_send(.DispatchPluginUiAction { plugin_id: plugin_id.clone(), action_id: action_id.clone(), payload_json: payload_json.clone() })
+                                let pfx = "${plugin_id}:"
+                                let active_vid = if (state.active_plugin_tab_id.starts_with(pfx)) {
+                                    state.active_plugin_tab_id[pfx.len()..state.active_plugin_tab_id.len()].clone()
+                                } else {
+                                    ""
+                                }
+                                let _ = bp_tx.try_send(.DispatchPluginUiAction {
+                                    plugin_id: plugin_id.clone()
+                                    view_id: active_vid
+                                    action_id: action_id.clone()
+                                    payload_json: payload_json.clone()
+                                })
                             }
                             .InvokePluginOverlayAction { plugin_uuid, widget_id, action_key, values_json } => {
                                 let _ = bp_tx.try_send(.InvokePluginOverlayAction { plugin_uuid: plugin_uuid.clone(), widget_id: widget_id.clone(), action_key: action_key.clone(), values_json: values_json.clone() })
@@ -2026,6 +2052,15 @@ pub fn main() -> u8 {
                         _ => break
                     }
                 }
+                for _ in 0..32 {
+                    match (plugin_meta_ch.try_recv()) {
+                        .Ok(meta) => {
+                            apply_plugin_manifest_loaded(mut state, meta)
+                            got_inbound = true
+                        }
+                        _ => break
+                    }
+                }
                 for _ in 0..64 {
                     match (ev_ch.try_recv()) {
                         .Ok(ev) => {
@@ -2054,7 +2089,21 @@ pub fn main() -> u8 {
                                     state.pending_avatar_clear = true
                                 }
                                 other => {
-                                    if (other is .SpeechFinished { .. }) {
+                                    if (other is .IncomingChat { ev: chat_ev, .. }) {
+                                        if (!chat_ev.moderated) {
+                                            let ch_name = if (find_platform_idx(state, chat_ev.platform) is .Some(pi)) {
+                                                state.platforms[pi].channel.clone()
+                                            } else {
+                                                ""
+                                            }
+                                            let _ = bp_tx.try_send(.ForwardChatEvent {
+                                                ev: chat_ev.clone()
+                                                channel: ch_name
+                                                stream_is_live: any_platform_connected(state)
+                                                stream_session_id: state.session.stream_sessions.active_session_id()
+                                            })
+                                        }
+                                    } else if (other is .SpeechFinished { .. }) {
                                         std.sync.Shared.with_mutex(server_state) { mut st =>
                                             st.now_speaking_active = false
                                             st.overlay_rev += 1u64
@@ -2160,6 +2209,7 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move cmd_tx)
         std.sync.Sink.release(move db_tx)
         std.sync.Sink.release(move bp_tx)
+        std.sync.Sink.release(move plugin_meta_tx)
         std.sync.Sink.release(move avatar_cmd_tx)
         std.sync.Sink.release(move job_tx)
         std.sync.Sink.release(move player_tx)
@@ -2179,6 +2229,7 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move cmd_ch)
         std.sync.Channel.release(move db_ch)
         std.sync.Channel.release(move bp_ch)
+        std.sync.Channel.release(move plugin_meta_ch)
         std.sync.Channel.release(move avatar_cmd_ch)
         std.sync.Channel.release(move job_ch)
         std.sync.Channel.close_drain(move player_ch) { move p => tc_audio.PulsePlayer.close(move p) }
@@ -2242,5 +2293,82 @@ test "full desktop app navigates all tabs, bot sub-tabs, settings sections, and 
     let cmds = ui.Cmds.new<DesktopMsg>()
     apply_msg(mut s, .QuitApp, mut cmds)
     assert cmds.len() == 1
+    w.close()
+}
+
+test "plugin main tabs render in topbar (up to 3 inline), switch body view, and clear on built-in navigation" {
+    let s = DesktopState.demo()
+    s.is_live = true
+    s.discovered_plugins = [
+        tc_pluginhost.DiscoveredPlugin {
+            id: "com.github.mrpoundsign.wordcloud"
+            name: "Chat Word Cloud"
+            version: "0.4.0"
+            backend: "wasm"
+            has_binary: true
+            trusted: true
+            status: "WASM Ready"
+        }
+    ]
+    s.plugin_running.insert("com.github.mrpoundsign.wordcloud", true)
+    apply_backend_event(mut s, .PluginMainTabsUpdated {
+        plugin_id: "com.github.mrpoundsign.wordcloud"
+        tabs: [
+            ("com.github.mrpoundsign.wordcloud:main", "Word Cloud")
+            ("com.github.mrpoundsign.wordcloud:stats", "Stats")
+            ("com.github.mrpoundsign.wordcloud:hist", "History")
+            ("com.github.mrpoundsign.wordcloud:extra", "Overflow")
+        ]
+    })
+    assert s.plugin_main_tabs.len() == 4u64
+
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Clicking the first plugin main tab selects it, emits RenderPluginView, and renders loading state
+    s.pending_cmds.clear()
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("ptab_0") }, draw_desktop, on_desktop)
+    assert s.active_plugin_tab_id == "com.github.mrpoundsign.wordcloud:main"
+    assert s.pending_cmds.len() == 1u64
+    if (s.pending_cmds[0] is .RenderPluginView { plugin_id, view_id }) {
+        assert plugin_id == "com.github.mrpoundsign.wordcloud" && view_id == "main"
+    } else {
+        assert false
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Receiving snapshot updates body nodes and renders plugin UI cleanly
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 1u64
+        nodes: [
+            tc_proto.UINode.vbox("wc_root", [
+                tc_proto.UINode { id: "wc_hdr", widget: .Text(tc_proto.TextNode { text: "Live Words: 42", bold: true }) }
+                tc_proto.UINode { id: "wc_clear", widget: .Button(tc_proto.ButtonNode { label: "Clear Cloud", importance: .High }) }
+            ])
+        ]
+    })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Clicking a built-in primary tab clears active_plugin_tab_id and switches back
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_dashboard") }, draw_desktop, on_desktop)
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Dashboard
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Also verify SelectSettings, OpenPlatformSettings, and OpenLiveLogView clear active_plugin_tab_id
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
+    assert !s.active_plugin_tab_id.is_empty()
+    apply_msg(mut s, .SelectSettings(.Plugins), mut cmds)
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Plugins
+
+    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
+    apply_msg(mut s, .OpenPlatformSettings(0u64), mut cmds)
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Platforms
+
+    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
+    apply_msg(mut s, .OpenLiveLogView("default-latest-session"), mut cmds)
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Logs
     w.close()
 }

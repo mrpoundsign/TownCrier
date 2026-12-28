@@ -1025,6 +1025,10 @@ pub struct DesktopState {
     pub plugin_ui_revisions: Map<str, u64> = Map.new()
     pub plugin_main_tabs: Vec<(str, str)> = []
     pub active_plugin_tab_id: str = ""
+    pub user_stopped_plugins: Set<str> = Set.new()
+    pub plugin_starting: Set<str> = Set.new()
+    pub plugin_running_sha: Map<str, str> = Map.new()
+    pub plugin_manifest_meta: Map<str, PluginManifestLoaded> = Map.new()
     // Wave 3A: Bot Triggers CRUD, Step Editor Modal, Action Sidebar & Test Results
     pub bot_triggers: Vec<PersistedTrigger> = []
     pub new_trigger_kind: str = "platform_event"
@@ -1748,6 +1752,7 @@ pub fn DesktopState.live_init(
     s.discovered_plugins = plugins.clone()
     rebuild_plugin_overlay_widgets(mut s)
     s.unified_layout = tc_ws.parse_unified_layout_json(cfg.unified_layout_json, s.plugin_overlay_widgets.view_of())
+    auto_start_eligible_plugins(mut s)
     s.status_text = "Starting live services (PulseAudio + LAN GPU + HTTP :${norm_port})..."
     s
 }
@@ -2955,8 +2960,11 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             toast(mut s, detail, !ok)
         }
         .PluginsScanned(list) => {
-            s.discovered_plugins = list
+            let merged = list
+            apply_cached_manifest_meta_to_discovered(s, mut merged)
+            s.discovered_plugins = merged
             rebuild_plugin_overlay_widgets(mut s)
+            auto_start_eligible_plugins(mut s)
         }
         .PluginKvLoaded { value } => {
             s.plugin_kv_saved = value
@@ -2985,13 +2993,18 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         }
         .PluginUiPatched { plugin_id, revision, nodes } => {
             let prev_rev = s.plugin_ui_revisions.lookup(plugin_id) ?? 0u64
-            if (prev_rev > 0u64 && revision > 0u64 && revision <= prev_rev) {
+            if (prev_rev > 0u64 && revision > 0u64 && revision < prev_rev) {
                 return
             }
             if (revision > 0u64) {
                 s.plugin_ui_revisions.insert(plugin_id.clone(), revision)
             }
-            s.plugin_ui_nodes.insert(plugin_id, nodes)
+            s.plugin_ui_nodes.insert(plugin_id.clone(), nodes.clone())
+            let col_opt: Option<u64> = try { .Some(plugin_id.find(":")?) } catch { NotFound { .. } => .None }
+            if (col_opt is .Some(ci)) {
+                let base_pid = plugin_id[0u64..ci].clone()
+                s.plugin_ui_nodes.insert(base_pid, nodes)
+            }
         }
         .PluginOverlayBroadcast { plugin_uuid, event_name, payload_json } => {
             let _ = plugin_uuid
@@ -3022,9 +3035,15 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .CuratedCatalogLoaded { ok, entries, error } => {
             s.curated_loading = false
             if (ok) {
-                s.curated_plugins = entries
+                let compat: Vec<tc_pluginhost.CuratedRelease> = []
+                for rel in entries {
+                    if (rel.matches_current_platform()) {
+                        compat.push(rel.clone())
+                    }
+                }
+                s.curated_plugins = compat
                 s.curated_error = ""
-                s.curated_status = "Loaded ${s.curated_plugins.len()} curated plugin(s)."
+                s.curated_status = "Loaded ${s.curated_plugins.len()} curated plugin(s) for ${tc_pluginhost.current_platform_key()}."
             } else {
                 s.curated_error = error.clone()
                 s.curated_status = "Catalog load failed: ${error}"
@@ -3035,12 +3054,15 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             s.curated_installing_id = ""
             s.curated_status = detail.clone()
             if (ok) {
+                let _ = s.user_stopped_plugins.remove(uuid)
+                let _ = s.plugin_starting.remove(uuid)
                 if (native_pin is .Some(pin)) {
                     if (!pin.sha256.is_empty()) {
                         s.trusted_plugins.insert(uuid.clone(), pin.sha256.clone())
-                        mark_dirty(mut s)
                     }
                 }
+                // Flush config synchronously BEFORE RescanPlugins so native trust pins aren't raced on disk
+                emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
                 emit_cmd(mut s, .RescanPlugins)
             }
             toast(mut s, detail, !ok)
@@ -3049,16 +3071,35 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             s.curated_status = detail.clone()
             if (ok) {
                 let _ = s.plugin_running.remove(uuid)
-                let _ = s.plugin_ui_nodes.remove(uuid)
-                let _ = s.plugin_ui_revisions.remove(uuid)
+                let _ = s.plugin_running_sha.remove(uuid)
+                let _ = s.plugin_starting.remove(uuid)
+                let _ = s.user_stopped_plugins.remove(uuid)
+                let _ = s.plugin_manifest_meta.remove(uuid)
+                clear_plugin_ui_state_for(mut s, uuid)
+                let pfx = "${uuid}:"
+                let kept_tabs: Vec<(str, str)> = []
+                for (tid, ttl) in s.plugin_main_tabs {
+                    if (!tid.starts_with(pfx)) {
+                        kept_tabs.push((tid.clone(), ttl.clone()))
+                    }
+                }
+                s.plugin_main_tabs = kept_tabs
+                if (s.active_plugin_tab_id.starts_with(pfx)) {
+                    s.active_plugin_tab_id = ""
+                }
                 emit_cmd(mut s, .RescanPlugins)
             }
             toast(mut s, detail, !ok)
         }
         .PluginRuntimeStatus { plugin_id, running, detail } => {
+            let _ = s.plugin_starting.remove(plugin_id)
             s.plugin_running.insert(plugin_id.clone(), running)
-            s.plugin_runtime_detail.insert(plugin_id, detail.clone())
-            toast(mut s, detail, !running)
+            s.plugin_runtime_detail.insert(plugin_id.clone(), detail.clone())
+            if (!running) {
+                let _ = s.plugin_running_sha.remove(plugin_id)
+                reset_plugin_ui_revisions_for(mut s, plugin_id)
+            }
+            toast(mut s, detail, !running && detail != "Stopped")
         }
         .SbImported { actions, report } => {
             for a in actions {
@@ -3163,9 +3204,9 @@ pub fn close_all_dds(mut s: DesktopState) {
 
 pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>) {
     match (move msg) {
-        .SelectTab(t) => { close_all_dds(mut s); s.show_quick_jump = false; s.active_tab = t }
+        .SelectTab(t) => { close_all_dds(mut s); s.show_quick_jump = false; s.active_plugin_tab_id = ""; s.active_tab = t }
         .SelectBotSub(bt) => { close_all_dds(mut s); s.bot_sub = bt }
-        .SelectSettings(ss) => { close_all_dds(mut s); s.show_quick_jump = false; s.active_tab = .Settings; s.settings_sec = ss }
+        .SelectSettings(ss) => { close_all_dds(mut s); s.show_quick_jump = false; s.active_plugin_tab_id = ""; s.active_tab = .Settings; s.settings_sec = ss }
         .CloseAllDropdowns => close_all_dds(mut s)
         .HandleEscape => {
             if (!s.confirm_kind.is_empty()) {
@@ -3526,6 +3567,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (pi < s.platforms.len()) {
                 s.selected_platform_idx = pi
             }
+            s.active_plugin_tab_id = ""
             s.active_tab = .Settings
             s.settings_sec = .Platforms
             s.show_quick_jump = false
@@ -4769,12 +4811,22 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .StartPluginLive(idx) => {
             if (idx < s.discovered_plugins.len()) {
-                emit_cmd(mut s, .StartPlugin(s.discovered_plugins[idx].clone()))
+                let dp = s.discovered_plugins[idx].clone()
+                let _ = s.user_stopped_plugins.remove(dp.id)
+                let _ = s.plugin_starting.insert(dp.id.clone())
+                s.plugin_running_sha.insert(dp.id.clone(), dp.sha256_hex.clone())
+                reset_plugin_ui_revisions_for(mut s, dp.id)
+                emit_cmd(mut s, .StartPlugin(dp))
             }
         }
         .StopPluginLive(idx) => {
             if (idx < s.discovered_plugins.len()) {
-                emit_cmd(mut s, .StopPlugin(s.discovered_plugins[idx].id.clone()))
+                let pid = s.discovered_plugins[idx].id.clone()
+                let _ = s.user_stopped_plugins.insert(pid.clone())
+                let _ = s.plugin_starting.remove(pid)
+                let _ = s.plugin_running_sha.remove(pid)
+                reset_plugin_ui_revisions_for(mut s, pid)
+                emit_cmd(mut s, .StopPlugin(pid))
             }
         }
         .TriggerPluginUiAction { plugin_id, action_id } => {
@@ -5069,6 +5121,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (s.logs_sub_tab != 0u64) { s.active_live_log_id = "" }
         }
         .OpenLiveLogView(pid) => {
+            s.active_plugin_tab_id = ""
             s.active_tab = .Logs
             s.logs_sub_tab = 0u64
             s.active_live_log_id = pid
@@ -5439,6 +5492,8 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
         }
         .SelectPluginMainTab(tab_id) => {
+            close_all_dds(mut s)
+            s.show_quick_jump = false
             s.active_plugin_tab_id = tab_id.clone()
             let col_opt: Option<u64> = try { .Some(tab_id.find(":")?) } catch { NotFound { .. } => .None }
             if (col_opt is .Some(ci)) {
@@ -5833,18 +5888,133 @@ test "obs bidirectional mic-mute sync, manual override, and fail-open disconnect
     assert s.obs_mic_input == "Desk Mic"
 }
 
+fn is_plugin_auto_start_eligible(dp: tc_pluginhost.DiscoveredPlugin) -> bool {
+    if (!dp.has_binary || dp.artifact_path.trim().is_empty()) { return false }
+    dp.backend == "wasm" || dp.trusted
+}
+
+pub fn auto_start_eligible_plugins(mut s: DesktopState) {
+    for dp in s.discovered_plugins {
+        if (!is_plugin_auto_start_eligible(dp)) { continue }
+        if (s.user_stopped_plugins.contains(dp.id)) { continue }
+        let already_running = s.plugin_running.lookup(dp.id) ?? false
+        let running_sha = s.plugin_running_sha.lookup(dp.id) ?? ""
+        let sha_changed = already_running && !running_sha.is_empty() && !dp.sha256_hex.is_empty() && running_sha != dp.sha256_hex
+        if (already_running && !sha_changed) { continue }
+        if (s.plugin_starting.contains(dp.id) && !sha_changed) { continue }
+        let _ = s.plugin_starting.insert(dp.id.clone())
+        s.plugin_running_sha.insert(dp.id.clone(), dp.sha256_hex.clone())
+        emit_cmd(mut s, .StartPlugin(dp.clone()))
+    }
+}
+
+fn reset_plugin_ui_revisions_for(mut s: DesktopState, plugin_id: str) {
+    let pfx = "${plugin_id}:"
+    let rm_keys: Vec<str> = []
+    for k in s.plugin_ui_revisions.keys_view() {
+        if (k == plugin_id || k.starts_with(pfx)) { rm_keys.push(k.clone()) }
+    }
+    for k in rm_keys { let _ = s.plugin_ui_revisions.remove(k) }
+}
+
+fn clear_plugin_ui_state_for(mut s: DesktopState, plugin_id: str) {
+    reset_plugin_ui_revisions_for(mut s, plugin_id)
+    let pfx = "${plugin_id}:"
+    let rm_nodes: Vec<str> = []
+    for k in s.plugin_ui_nodes.keys_view() {
+        if (k == plugin_id || k.starts_with(pfx)) { rm_nodes.push(k.clone()) }
+    }
+    for k in rm_nodes { let _ = s.plugin_ui_nodes.remove(k) }
+}
+
+pub fn apply_plugin_manifest_loaded(mut s: DesktopState, meta: PluginManifestLoaded) {
+    let canon_id = if (!meta.uuid.trim().is_empty()) { meta.uuid.trim() } else { meta.discovered_id.clone() }
+    if (canon_id.is_empty()) { return }
+    s.plugin_manifest_meta.insert(canon_id.clone(), meta.clone())
+    if (!meta.discovered_id.is_empty() && meta.discovered_id != canon_id) {
+        if (s.plugin_running.remove(meta.discovered_id) is .Some(r)) {
+            s.plugin_running.insert(canon_id.clone(), r)
+        }
+        if (s.plugin_runtime_detail.remove(meta.discovered_id) is .Some(d)) {
+            s.plugin_runtime_detail.insert(canon_id.clone(), d)
+        }
+        if (s.plugin_running_sha.remove(meta.discovered_id) is .Some(sh)) {
+            s.plugin_running_sha.insert(canon_id.clone(), sh)
+        }
+        if (s.plugin_starting.remove(meta.discovered_id)) {
+            let _ = s.plugin_starting.insert(canon_id.clone())
+        }
+    }
+    for i in 0..s.discovered_plugins.len() {
+        let matched = s.discovered_plugins[i].id == meta.discovered_id
+            || s.discovered_plugins[i].id == canon_id
+            || (!meta.artifact_path.is_empty() && s.discovered_plugins[i].artifact_path == meta.artifact_path)
+        if (matched) {
+            s.discovered_plugins[i].id = canon_id.clone()
+            if (!meta.name.trim().is_empty()) {
+                s.discovered_plugins[i].name = meta.name.trim()
+            }
+            if (!meta.version.trim().is_empty()) {
+                s.discovered_plugins[i].version = meta.version.trim()
+            }
+            break
+        }
+    }
+    rebuild_plugin_overlay_widgets(mut s)
+}
+
+fn apply_cached_manifest_meta_to_discovered(s: DesktopState, mut list: Vec<tc_pluginhost.DiscoveredPlugin>) {
+    for i in 0..list.len() {
+        let dp = list[i]
+        let found_meta: Option<PluginManifestLoaded> = s.plugin_manifest_meta.lookup(dp.id)
+        if (found_meta is .None && !dp.artifact_path.is_empty()) {
+            for k in s.plugin_manifest_meta.keys_view() {
+                if (s.plugin_manifest_meta.get_view(k) is .Some(m)) {
+                    if (m.artifact_path == dp.artifact_path) {
+                        found_meta = .Some(m.to_owned())
+                        break
+                    }
+                }
+            }
+        }
+        if (found_meta is .Some(meta)) {
+            let same_bin = meta.sha256_hex.is_empty() || dp.sha256_hex.is_empty() || meta.sha256_hex == dp.sha256_hex
+            if (same_bin) {
+                if (!meta.uuid.trim().is_empty()) { list[i].id = meta.uuid.trim() }
+                if (!meta.name.trim().is_empty()) { list[i].name = meta.name.trim() }
+                if (!meta.version.trim().is_empty()) { list[i].version = meta.version.trim() }
+            }
+        }
+    }
+}
+
 fn rebuild_plugin_overlay_widgets(mut s: DesktopState) {
     let out: Vec<tc_ws.PluginOverlayWidget> = []
     for dp in s.discovered_plugins {
-        if (dp.overlay_widgets_json.trim().is_empty()) { continue }
-        let ws = tc_ws.parse_plugin_overlay_widgets_from_manifest_json(dp.id, dp.name, dp.overlay_widgets_json)
-        for w in ws {
-            let owned_w = w.clone()
-            let skey = tc_ws.plugin_style_storage_key(owned_w.plugin_uuid, owned_w.widget_id)
-            if (s.plugin_overlay_styles.get_view(skey) is .Some(saved)) {
-                owned_w.style = saved.to_owned()
+        let used_manifest_widgets = false
+        if (s.plugin_manifest_meta.get_view(dp.id) is .Some(meta)) {
+            if (meta.overlay_widgets.len() > 0u64) {
+                used_manifest_widgets = true
+                for w in meta.overlay_widgets {
+                    let owned_w = w.clone()
+                    let skey = tc_ws.plugin_style_storage_key(owned_w.plugin_uuid, owned_w.widget_id)
+                    if (s.plugin_overlay_styles.get_view(skey) is .Some(saved)) {
+                        owned_w.style = saved.to_owned()
+                    }
+                    out.push(owned_w)
+                }
             }
-            out.push(owned_w)
+        }
+        if (!used_manifest_widgets && !dp.overlay_widgets_json.trim().is_empty()) {
+            let ws = tc_ws.parse_plugin_overlay_widgets_from_manifest_json(dp.id, dp.name, dp.overlay_widgets_json)
+            for w in ws {
+                let owned_w = w.clone()
+                let skey = tc_ws.plugin_style_storage_key(owned_w.plugin_uuid, owned_w.widget_id)
+                if (s.plugin_overlay_styles.get_view(skey) is .Some(saved)) {
+                    owned_w.style = saved.to_owned()
+                }
+                out.push(owned_w)
+            }
         }
     }
     s.plugin_overlay_widgets = out
@@ -6396,4 +6566,163 @@ test "wave 3a: STT logging, offline gating, live coalescing, overlay STT classif
     assert s.session.moderation.list_held_messages().len() == 1u64
     apply_msg(mut s, .ResolveHeldMessage("am-1", "DENY"), mut cmds)
     assert s.session.moderation.list_held_messages().len() == 0u64
+}
+
+test "plugin platform filtering, auto-start, user_stopped guard, manifest metadata sync, save-before-rescan, and strict < UI rev" {
+    let cur_plat = tc_pluginhost.current_platform_key()
+    let other_plat = if (cur_plat == "windows/amd64") { "darwin/arm64" } else { "windows/amd64" }
+
+    // 1. live_init auto-starts discovered WASM & trusted native plugins, NOT untrusted native
+    let wasm_dp = tc_pluginhost.DiscoveredPlugin {
+        id: "com.github.mrpoundsign.wordcloud"
+        name: "com.github.mrpoundsign.wordcloud"
+        version: "1.0.0"
+        backend: "wasm"
+        artifact_path: "/local/plugins/wasm/com.github.mrpoundsign.wordcloud.wasm"
+        has_binary: true
+        sha256_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        trusted: true
+        status: "WASM Ready"
+    }
+    let trusted_nat = tc_pluginhost.DiscoveredPlugin {
+        id: "com.demo.trusted"
+        name: "Trusted Native"
+        version: "0.2.0"
+        backend: "native"
+        artifact_path: "/local/plugins/native/com.demo.trusted/bin"
+        has_binary: true
+        sha256_hex: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        trusted: true
+        status: "Trusted (SHA-256 pinned)"
+    }
+    let untrusted_nat = tc_pluginhost.DiscoveredPlugin {
+        id: "com.demo.untrusted"
+        name: "Untrusted Native"
+        version: "0.2.0"
+        backend: "native"
+        artifact_path: "/local/plugins/native/com.demo.untrusted/bin"
+        has_binary: true
+        sha256_hex: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        trusted: false
+        status: "Awaiting Trust"
+    }
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [wasm_dp.clone(), trusted_nat.clone(), untrusted_nat.clone()])
+    let started_ids: Vec<str> = []
+    for c in s.pending_cmds {
+        if (c is .StartPlugin(dp)) { started_ids.push(dp.id.clone()) }
+    }
+    assert started_ids.len() == 2u64
+    assert started_ids.contains("com.github.mrpoundsign.wordcloud")
+    assert started_ids.contains("com.demo.trusted")
+    assert !started_ids.contains("com.demo.untrusted")
+
+    // 2. Simulate WASM start success + manifest metadata update -> updates name, version, overlay_widgets
+    apply_plugin_manifest_loaded(mut s, PluginManifestLoaded {
+        discovered_id: "com.github.mrpoundsign.wordcloud"
+        uuid: "com.github.mrpoundsign.wordcloud"
+        name: "Chat Word Cloud"
+        version: "0.4.0"
+        artifact_path: wasm_dp.artifact_path.clone()
+        sha256_hex: wasm_dp.sha256_hex.clone()
+        overlay_widgets: [
+            tc_ws.PluginOverlayWidget {
+                key: "plugin:com.github.mrpoundsign.wordcloud:cloud"
+                plugin_uuid: "com.github.mrpoundsign.wordcloud"
+                plugin_name: "Chat Word Cloud"
+                widget_id: "cloud"
+                name: "Word Cloud"
+                entry_asset: "index.html"
+            }
+        ]
+    })
+    apply_backend_event(mut s, .PluginRuntimeStatus {
+        plugin_id: "com.github.mrpoundsign.wordcloud"
+        running: true
+        detail: "WASM v1 running (Chat Word Cloud v0.4.0)"
+    })
+    apply_backend_event(mut s, .PluginRuntimeStatus {
+        plugin_id: "com.demo.trusted"
+        running: true
+        detail: "Trusted Native TCRP ready"
+    })
+    assert s.discovered_plugins[0].name == "Chat Word Cloud"
+    assert s.discovered_plugins[0].version == "0.4.0"
+    assert s.plugin_overlay_widgets.len() == 1u64 && s.plugin_overlay_widgets[0].widget_id == "cloud"
+
+    // 3. CuratedCatalogLoaded filters out non-current-platform entries and aligns InstallCuratedPlugin(idx)
+    let rel_wasm = tc_pluginhost.CuratedRelease { uuid: "com.github.mrpoundsign.wordcloud", name: "Chat Word Cloud", version: "0.4.0", platform: "wasm" }
+    let rel_other = tc_pluginhost.CuratedRelease { uuid: "com.demo.otheros", name: "Other OS Only", version: "1.0.0", platform: other_plat }
+    let rel_cur = tc_pluginhost.CuratedRelease { uuid: "com.demo.curplat", name: "Current Platform Plugin", version: "1.0.0", platform: cur_plat }
+    apply_backend_event(mut s, .CuratedCatalogLoaded {
+        ok: true
+        entries: [rel_wasm, rel_other, rel_cur]
+        error: ""
+    })
+    assert s.curated_plugins.len() == 2u64
+    assert s.curated_plugins[0].uuid == "com.github.mrpoundsign.wordcloud"
+    assert s.curated_plugins[1].uuid == "com.demo.curplat"
+    // Real version 0.4.0 matches catalog 0.4.0 -> Installed (NOT false Update Available!)
+    assert tc_pluginhost.curated_action_state(s.curated_plugins[0], .Some(s.discovered_plugins[0].version.clone())) == .Installed
+
+    // 4. Manual Stop records user_stopped_plugins -> PluginsScanned does NOT auto-restart it, AND preserves real manifest metadata!
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.pending_cmds.clear()
+    apply_msg(mut s, .StopPluginLive(0u64), mut cmds)
+    assert s.user_stopped_plugins.contains("com.github.mrpoundsign.wordcloud")
+    apply_backend_event(mut s, .PluginRuntimeStatus { plugin_id: "com.github.mrpoundsign.wordcloud", running: false, detail: "Stopped" })
+
+    s.pending_cmds.clear()
+    // Rescan returns fresh raw standalone WASM ("1.0.0") with same sha256 -> metadata preserved & no auto-start!
+    apply_backend_event(mut s, .PluginsScanned([wasm_dp.clone(), trusted_nat.clone(), untrusted_nat.clone()]))
+    assert s.discovered_plugins[0].name == "Chat Word Cloud" && s.discovered_plugins[0].version == "0.4.0"
+    let restarted_on_scan = false
+    for c in s.pending_cmds {
+        if (c is .StartPlugin(_)) { restarted_on_scan = true }
+    }
+    assert !restarted_on_scan
+
+    // Explicit Start clears user_stopped_plugins and emits StartPlugin
+    s.pending_cmds.clear()
+    apply_msg(mut s, .StartPluginLive(0u64), mut cmds)
+    assert !s.user_stopped_plugins.contains("com.github.mrpoundsign.wordcloud")
+    assert s.pending_cmds.len() == 1u64 && s.pending_cmds[0] is .StartPlugin(_)
+
+    // 5. CuratedPluginInstalled emits SaveConfig BEFORE RescanPlugins and clears user_stopped_plugins
+    let _ = s.user_stopped_plugins.insert("com.demo.curplat")
+    s.pending_cmds.clear()
+    apply_backend_event(mut s, .CuratedPluginInstalled {
+        ok: true
+        uuid: "com.demo.curplat"
+        version: "1.0.0"
+        detail: "Installed"
+        native_pin: .Some(tc_pluginhost.TrustedNativePin { sha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" })
+    })
+    assert !s.user_stopped_plugins.contains("com.demo.curplat")
+    assert s.trusted_plugins.lookup("com.demo.curplat") == .Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+    assert s.pending_cmds.len() == 2u64
+    assert s.pending_cmds[0] is .SaveConfig(_)
+    assert s.pending_cmds[1] is .RescanPlugins
+
+    // 6. Strict < revision guard on PluginUiPatched accepts same-rev refresh (5 == 5) and rejects stale (4 < 5)
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 5u64
+        nodes: [tc_proto.UINode { id: "n1", key: "n1", kind: "text", label: "rev5-a" }]
+    })
+    assert s.plugin_ui_nodes.lookup("com.github.mrpoundsign.wordcloud:main") is .Some(va) && va[0].label == "rev5-a"
+    assert s.plugin_ui_nodes.lookup("com.github.mrpoundsign.wordcloud") is .Some(vm) && vm[0].label == "rev5-a"
+    // Same revision 5 MUST be accepted (e.g. clicking tab triggers RenderPluginView at current rev)
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 5u64
+        nodes: [tc_proto.UINode { id: "n1", key: "n1", kind: "text", label: "rev5-refresh" }]
+    })
+    assert s.plugin_ui_nodes.lookup("com.github.mrpoundsign.wordcloud:main") is .Some(vb) && vb[0].label == "rev5-refresh"
+    // Strictly older revision 4 MUST still be rejected
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 4u64
+        nodes: [tc_proto.UINode { id: "n1", key: "n1", kind: "text", label: "rev4-stale" }]
+    })
+    assert s.plugin_ui_nodes.lookup("com.github.mrpoundsign.wordcloud:main") is .Some(vc) && vc[0].label == "rev5-refresh"
 }
