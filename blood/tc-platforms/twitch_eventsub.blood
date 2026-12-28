@@ -1,0 +1,329 @@
+namespace tc_platforms
+
+// Twitch EventSub WebSocket client over OS-native tc_tls (TLS 1.2 + 1.3):
+//   wss://eventsub.wss.twitch.tv/ws
+// Handles session_welcome, keepalive timeout, session_reconnect, revocations,
+// and subscriptions for follows, subs, resubs, giftsubs, cheers, raids,
+// Channel Points redemptions, and chat notifications.
+
+pub const DEFAULT_EVENTSUB_WS_URL: str = "wss://eventsub.wss.twitch.tv/ws"
+
+@derive(Eq, Show)
+pub struct TwitchEventSubConfig {
+    pub channel: str
+    pub oauth_token: str
+    pub client_id: str = "7i52sdpwfxk26fdt672bsoxcoaenno"
+    pub ws_url: str = "wss://eventsub.wss.twitch.tv/ws"
+}
+
+@derive(Eq, Show)
+pub enum EventSubFrame {
+    Welcome { session_id: str, keepalive_sec: i64 }
+    Keepalive
+    Reconnect(str)
+    Notification(tc_chat.Event)
+    Revocation(str)
+    Ignored
+}
+
+pub fn parse_eventsub_envelope(raw_json: str, fallback_channel: str) -> EventSubFrame {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let msg_type = cur.field("metadata").field("message_type").as_str() catch { _ => return .Ignored }
+    if (msg_type == "session_keepalive") {
+        return .Keepalive
+    }
+    if (msg_type == "session_welcome") {
+        let sess = cur.field("payload").field("session") catch { _ => return .Ignored }
+        let sid = sess.field("id").as_str() catch { _ => return .Ignored }
+        let ka = (sess.field("keepalive_timeout_seconds").as_u64() catch { _ => 10u64 }).to_i64()
+        return .Welcome { session_id: sid, keepalive_sec: if (ka <= 0) { 10 } else { ka } }
+    }
+    if (msg_type == "session_reconnect") {
+        let rurl = cur.field("payload").field("session").field("reconnect_url").as_str() catch { _ => return .Ignored }
+        return .Reconnect(rurl)
+    }
+    if (msg_type == "revocation") {
+        let st = cur.field("payload").field("subscription").field("type").as_str() catch { _ => "unknown" }
+        return .Revocation(st)
+    }
+    if (msg_type != "notification") {
+        return .Ignored
+    }
+    let msg_id = cur.field("metadata").field("message_id").as_str() catch { _ => "" }
+    let sub_type = cur.field("payload").field("subscription").field("type").as_str() catch {
+        _ => cur.field("metadata").field("subscription_type").as_str() catch { _ => return .Ignored }
+    }
+    let ev_c = cur.field("payload").field("event") catch { _ => return .Ignored }
+    let _ = fallback_channel
+
+    if (sub_type == "channel.follow") {
+        let uid = ev_c.field("user_id").as_str() catch { _ => "" }
+        let login = ev_c.field("user_login").as_str() catch { _ => "" }
+        let name = ev_c.field("user_name").as_str() catch { _ => login.clone() }
+        return .Notification(tc_chat.Event {
+            id: msg_id, platform: "twitch", kind: .Follow
+            user_id: uid, user_name: login, display_name: name, text: "followed the stream!"
+        })
+    }
+    if (sub_type == "channel.subscribe") {
+        let uid = ev_c.field("user_id").as_str() catch { _ => "" }
+        let login = ev_c.field("user_login").as_str() catch { _ => "" }
+        let name = ev_c.field("user_name").as_str() catch { _ => login.clone() }
+        let is_gift = ev_c.field("is_gift").as_bool() catch { _ => false }
+        return .Notification(tc_chat.Event {
+            id: msg_id, platform: "twitch", kind: if (is_gift) { .GiftSub } else { .Sub }
+            user_id: uid, user_name: login, display_name: name, months: 1
+            text: if (is_gift) { "received a gift subscription!" } else { "subscribed!" }
+        })
+    }
+    if (sub_type == "channel.subscription.message") {
+        let uid = ev_c.field("user_id").as_str() catch { _ => "" }
+        let login = ev_c.field("user_login").as_str() catch { _ => "" }
+        let name = ev_c.field("user_name").as_str() catch { _ => login.clone() }
+        let months = (ev_c.field("cumulative_months").as_u64() catch { _ => 1u64 }).to_i64()
+        let txt = ev_c.field("message").field("text").as_str() catch { _ => "" }
+        return .Notification(tc_chat.Event {
+            id: msg_id, platform: "twitch", kind: .Resub
+            user_id: uid, user_name: login, display_name: name, months: months, text: txt
+        })
+    }
+    if (sub_type == "channel.subscription.gift") {
+        let uid = ev_c.field("user_id").as_str() catch { _ => "" }
+        let login = ev_c.field("user_login").as_str() catch { _ => "anonymous" }
+        let name = ev_c.field("user_name").as_str() catch { _ => login.clone() }
+        let total = (ev_c.field("total").as_u64() catch { _ => 1u64 }).to_i64()
+        return .Notification(tc_chat.Event {
+            id: msg_id, platform: "twitch", kind: .GiftSub
+            user_id: uid, user_name: login, display_name: name, count: total
+            text: "gifted ${total} subscriptions!"
+        })
+    }
+    if (sub_type == "channel.cheer") {
+        let uid = ev_c.field("user_id").as_str() catch { _ => "" }
+        let login = ev_c.field("user_login").as_str() catch { _ => "anonymous" }
+        let name = ev_c.field("user_name").as_str() catch { _ => login.clone() }
+        let bits = (ev_c.field("bits").as_u64() catch { _ => 0u64 }).to_i64()
+        let txt = ev_c.field("message").as_str() catch { _ => "" }
+        return .Notification(tc_chat.Event {
+            id: msg_id, platform: "twitch", kind: .Cheer
+            user_id: uid, user_name: login, display_name: name
+            amount: bits.to_f64(), currency: "bits", count: bits, text: txt
+        })
+    }
+    if (sub_type == "channel.raid") {
+        let uid = ev_c.field("from_broadcaster_user_id").as_str() catch { _ => "" }
+        let login = ev_c.field("from_broadcaster_user_login").as_str() catch { _ => "" }
+        let name = ev_c.field("from_broadcaster_user_name").as_str() catch { _ => login.clone() }
+        let viewers = (ev_c.field("viewers").as_u64() catch { _ => 1u64 }).to_i64()
+        return .Notification(tc_chat.Event {
+            id: msg_id, platform: "twitch", kind: .Raid
+            user_id: uid, user_name: login, display_name: name
+            count: viewers, text: "raided with ${viewers} viewers!"
+        })
+    }
+    if (sub_type == "channel.channel_points_custom_reward_redemption.add") {
+        let rid = ev_c.field("id").as_str() catch { _ => msg_id.clone() }
+        let uid = ev_c.field("user_id").as_str() catch { _ => "" }
+        let login = ev_c.field("user_login").as_str() catch { _ => "" }
+        let name = ev_c.field("user_name").as_str() catch { _ => login.clone() }
+        let uin = ev_c.field("user_input").as_str() catch { _ => "" }
+        let rtitle = ev_c.field("reward").field("title").as_str() catch { _ => "Channel Points" }
+        let cost = (ev_c.field("reward").field("cost").as_u64() catch { _ => 0u64 }).to_i64()
+        return .Notification(tc_chat.Event {
+            id: rid, platform: "twitch", kind: .Redemption
+            user_id: uid, user_name: login, display_name: name
+            text: uin, reward_title: rtitle.clone(), item_name: rtitle
+            amount: cost.to_f64(), currency: "points"
+        })
+    }
+    if (sub_type == "channel.chat.notification") {
+        let notice = ev_c.field("notice_type").as_str() catch { _ => "" }
+        let uid = ev_c.field("chatter_user_id").as_str() catch { _ => "" }
+        let login = ev_c.field("chatter_user_login").as_str() catch { _ => "" }
+        let name = ev_c.field("chatter_user_name").as_str() catch { _ => login.clone() }
+        let msg_txt = ev_c.field("message").field("text").as_str() catch { _ => "" }
+        let sys_txt = ev_c.field("system_message").as_str() catch { _ => "" }
+        let body = if (!msg_txt.trim().is_empty()) { msg_txt.trim() } else { sys_txt.trim() }
+        let kind: tc_chat.EventKind = if (notice == "sub") {
+            .Sub
+        } else if (notice == "resub") {
+            .Resub
+        } else if (notice == "sub_gift" || notice == "community_sub_gift") {
+            .GiftSub
+        } else if (notice == "raid") {
+            .Raid
+        } else if (notice == "announcement") {
+            .Announcement
+        } else if (notice == "watch_streak") {
+            .WatchStreak
+        } else if (notice == "charity_donation") {
+            .CharityDonation
+        } else {
+            return .Ignored
+        }
+        return .Notification(tc_chat.Event {
+            id: msg_id, platform: "twitch", kind: kind
+            user_id: uid, user_name: login, display_name: name, text: body
+        })
+    }
+    .Ignored
+}
+
+fn create_eventsub_sub(
+    client_id: str,
+    token: str,
+    session_id: str,
+    sub_type: str,
+    version: str,
+    cond_json: str,
+) -> bool needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let body = "{\"type\":\"${sub_type}\",\"version\":\"${version}\",\"condition\":${cond_json},\"transport\":{\"method\":\"websocket\",\"session_id\":\"${session_id}\"}}"
+    let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
+    match (tc_tls.https_request("POST", "${TWITCH_HELIX_BASE}/eventsub/subscriptions", hdrs, body, 8000)) {
+        .Ok(r) => r.status >= 200 && r.status < 300
+        .Err(_) => false
+    }
+}
+
+fn run_eventsub_session_once(
+    cfg: TwitchEventSubConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    on_status: |bool, str| -> (),
+    on_event: |tc_chat.Event| -> (),
+) -> bool needs { tc_tls.TlsSys, std.sys.Clock } {
+    if (cfg.oauth_token.trim().is_empty()) {
+        return false
+    }
+    let ch = normalize_twitch_channel(cfg.channel)
+    if (ch.is_empty()) {
+        return false
+    }
+    let me = match (validate_oauth_token(cfg.oauth_token)) {
+        .Ok(u) => u
+        .Err(err) => {
+            on_status(false, "EventSub token check failed: ${err}")
+            return false
+        }
+    }
+    let broadcaster_id = match (helix_resolve_user_id(cfg.client_id, cfg.oauth_token, ch)) {
+        .Ok(bid) => bid
+        .Err(_) => me.user_id.clone()
+    }
+    let dial_url = cfg.ws_url.clone()
+    let connected_once = false
+
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        let ws = match (tc_tls.TlsWsClient.connect(dial_url, [], 8000)) {
+            .Ok(c) => c
+            .Err(err) => {
+                on_status(false, "EventSub connect failed: ${err}")
+                return connected_once
+            }
+        }
+        connected_once = true
+        let keepalive_ms: u64 = 25000u64
+        let last_frame_ns = std.sys.Clock.now()
+        let subscribed = false
+        let next_url = ""
+
+        while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+            let now_ns = std.sys.Clock.now()
+            let elapsed_ms = (now_ns - last_frame_ns) / 1_000_000u64
+            if (elapsed_ms > keepalive_ms) {
+                ws.close()
+                on_status(false, "EventSub keepalive timeout")
+                return true
+            }
+            match (ws.recv(250)) {
+                .Timeout => continue
+                .Ping(_) => { last_frame_ns = std.sys.Clock.now() }
+                .Pong(_) => { last_frame_ns = std.sys.Clock.now() }
+                .Binary(_) => { last_frame_ns = std.sys.Clock.now() }
+                .Text(raw) => {
+                    last_frame_ns = std.sys.Clock.now()
+                    match (parse_eventsub_envelope(raw, ch)) {
+                        .Welcome { session_id, keepalive_sec } => {
+                            keepalive_ms = (keepalive_sec + 15).to_u64() * 1000u64
+                            if (!subscribed) {
+                                subscribed = true
+                                let bc = "{\"broadcaster_user_id\":\"${broadcaster_id}\"}"
+                                let bcm = "{\"broadcaster_user_id\":\"${broadcaster_id}\",\"moderator_user_id\":\"${me.user_id}\"}"
+                                let br = "{\"to_broadcaster_user_id\":\"${broadcaster_id}\"}"
+                                let bcu = "{\"broadcaster_user_id\":\"${broadcaster_id}\",\"user_id\":\"${me.user_id}\"}"
+                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.follow", "2", bcm)
+                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscribe", "1", bc)
+                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscription.message", "1", bc)
+                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscription.gift", "1", bc)
+                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.cheer", "1", bc)
+                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.raid", "1", br)
+                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.channel_points_custom_reward_redemption.add", "1", bc)
+                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.chat.notification", "1", bcu)
+                                on_status(true, "EventSub active (#${ch})")
+                            }
+                        }
+                        .Keepalive => ()
+                        .Reconnect(rurl) => {
+                            next_url = rurl
+                            break
+                        }
+                        .Notification(ev) => on_event(ev)
+                        .Revocation(st) => on_status(false, "EventSub revoked: ${st}")
+                        .Ignored => ()
+                    }
+                }
+                .Closed(_) => { ws.close(); return true }
+                .Error(_) => { ws.close(); return true }
+            }
+        }
+        ws.close()
+        if (!next_url.is_empty()) {
+            dial_url = next_url
+            continue
+        }
+        break
+    }
+    true
+}
+
+pub fn run_twitch_eventsub_live(
+    cfg: TwitchEventSubConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    on_status: |bool, str| -> (),
+    on_event: |tc_chat.Event| -> (),
+) needs { tc_tls.TlsSys, std.sys.Clock } {
+    run_supervised(2000u64, 30000u64, stop_flag, global_stop, { _a, _d => () }) {
+        run_eventsub_session_once(cfg, stop_flag, global_stop, on_status, on_event)
+    }
+}
+
+test "twitch eventsub parser handles welcome, keepalive, reconnect, and all 7 event types" {
+    let w = "{\"metadata\":{\"message_type\":\"session_welcome\"},\"payload\":{\"session\":{\"id\":\"s1\",\"keepalive_timeout_seconds\":10}}}"
+    assert parse_eventsub_envelope(w, "ch") == .Welcome { session_id: "s1", keepalive_sec: 10 }
+
+    let k = "{\"metadata\":{\"message_type\":\"session_keepalive\"},\"payload\":{}}"
+    assert parse_eventsub_envelope(k, "ch") == .Keepalive
+
+    let rc = "{\"metadata\":{\"message_type\":\"session_reconnect\"},\"payload\":{\"session\":{\"reconnect_url\":\"wss://alt.example/ws\"}}}"
+    assert parse_eventsub_envelope(rc, "ch") == .Reconnect("wss://alt.example/ws")
+
+    let fl = "{\"metadata\":{\"message_id\":\"m1\",\"message_type\":\"notification\",\"subscription_type\":\"channel.follow\"},\"payload\":{\"subscription\":{\"type\":\"channel.follow\"},\"event\":{\"user_id\":\"1\",\"user_login\":\"alice\",\"user_name\":\"Alice\"}}}"
+    assert (parse_eventsub_envelope(fl, "ch") is .Notification(evf)) && evf.kind == .Follow && evf.display_name == "Alice"
+
+    let ch = "{\"metadata\":{\"message_id\":\"m2\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.cheer\"},\"event\":{\"user_login\":\"bob\",\"user_name\":\"Bob\",\"bits\":250,\"message\":\"Cheer250 gg\"}}}"
+    assert (parse_eventsub_envelope(ch, "ch") is .Notification(evc)) && evc.kind == .Cheer && evc.amount == 250.0
+
+    let rd = "{\"metadata\":{\"message_id\":\"m3\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.raid\"},\"event\":{\"from_broadcaster_user_login\":\"carol\",\"from_broadcaster_user_name\":\"Carol\",\"viewers\":88}}}"
+    assert (parse_eventsub_envelope(rd, "ch") is .Notification(evr)) && evr.kind == .Raid && evr.count == 88
+
+    let cp = "{\"metadata\":{\"message_id\":\"m4\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.channel_points_custom_reward_redemption.add\"},\"event\":{\"id\":\"r1\",\"user_login\":\"dan\",\"user_name\":\"Dan\",\"user_input\":\"hydrate\",\"reward\":{\"title\":\"Water Break\",\"cost\":500}}}}"
+    assert (parse_eventsub_envelope(cp, "ch") is .Notification(evp)) && evp.kind == .Redemption && evp.reward_title == "Water Break" && evp.amount == 500.0
+
+    let gf = "{\"metadata\":{\"message_id\":\"m5\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.subscription.gift\"},\"event\":{\"user_login\":\"eve\",\"user_name\":\"Eve\",\"total\":5}}}"
+    assert (parse_eventsub_envelope(gf, "ch") is .Notification(evg)) && evg.kind == .GiftSub && evg.count == 5
+
+    let rs = "{\"metadata\":{\"message_id\":\"m6\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.subscription.message\"},\"event\":{\"user_login\":\"zoe\",\"user_name\":\"Zoe\",\"cumulative_months\":24,\"message\":{\"text\":\"2 years!\"}}}}"
+    assert (parse_eventsub_envelope(rs, "ch") is .Notification(evs)) && evs.kind == .Resub && evs.months == 24
+}

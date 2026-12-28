@@ -1,0 +1,166 @@
+namespace tc_platforms
+
+// Twitch OAuth 2.0 Device Code flow over OS-native tc_tls (TLS 1.2 + 1.3).
+// Matches Go pkg/platform/twitch/oauth.go endpoints and default Client ID.
+
+pub const TWITCH_CLIENT_ID: str = "7i52sdpwfxk26fdt672bsoxcoaenno"
+pub const TWITCH_DEVICE_URL: str = "https://id.twitch.tv/oauth2/device"
+pub const TWITCH_TOKEN_URL: str = "https://id.twitch.tv/oauth2/token"
+pub const TWITCH_VALIDATE_URL: str = "https://id.twitch.tv/oauth2/validate"
+
+pub const TWITCH_DEFAULT_SCOPES: str = "user:read:chat user:write:chat bits:read channel:read:subscriptions channel:read:redemptions moderator:read:followers moderator:manage:chat_messages moderator:manage:banned_users"
+pub const TWITCH_BOT_SCOPES: str = "user:read:chat user:write:chat moderator:manage:chat_messages moderator:manage:banned_users"
+
+@derive(Eq, Show)
+pub struct DeviceCodeInfo {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub expires_in: i64 = 1800
+    pub interval: i64 = 5
+}
+
+@derive(Eq, Show)
+pub struct TwitchOAuthTokens {
+    pub access_token: str
+    pub refresh_token: str = ""
+    pub expires_in: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ValidatedTwitchUser {
+    pub user_id: str
+    pub login: str
+    pub client_id: str
+}
+
+@derive(Eq, Show)
+pub enum DevicePollResult {
+    Pending
+    SlowDown
+    Authorized(TwitchOAuthTokens)
+    Denied(str)
+    Expired
+}
+
+fn form_encode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let hex = "0123456789ABCDEF"
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if (unreserved) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_device_code_json(raw: str) -> Result<DeviceCodeInfo, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let dc = cur.field("device_code").as_str() catch { _ => return .Err("missing device_code") }
+    let uc = cur.field("user_code").as_str() catch { _ => return .Err("missing user_code") }
+    let vu = cur.field("verification_uri").as_str() catch { _ => "https://www.twitch.tv/activate" }
+    let exp = (cur.field("expires_in").as_u64() catch { _ => 1800u64 }).to_i64()
+    let iv = (cur.field("interval").as_u64() catch { _ => 5u64 }).to_i64()
+    .Ok(DeviceCodeInfo {
+        device_code: dc
+        user_code: uc
+        verification_uri: vu
+        expires_in: exp
+        interval: if (iv <= 0) { 5 } else { iv }
+    })
+}
+
+pub fn parse_token_json(raw: str) -> Result<TwitchOAuthTokens, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let at = cur.field("access_token").as_str() catch { _ => return .Err("missing access_token") }
+    let rt = cur.field("refresh_token").as_str() catch { _ => "" }
+    let exp = (cur.field("expires_in").as_u64() catch { _ => 0u64 }).to_i64()
+    .Ok(TwitchOAuthTokens { access_token: at, refresh_token: rt, expires_in: exp })
+}
+
+pub fn parse_validate_json(raw: str) -> Result<ValidatedTwitchUser, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let uid = cur.field("user_id").as_str() catch { _ => return .Err("missing user_id") }
+    let login = cur.field("login").as_str() catch { _ => return .Err("missing login") }
+    let cid = cur.field("client_id").as_str() catch { _ => "" }
+    .Ok(ValidatedTwitchUser { user_id: uid, login: login, client_id: cid })
+}
+
+pub fn start_device_code_flow(client_id: str, scopes: str) -> Result<DeviceCodeInfo, str> needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let body = "client_id=${form_encode(cid)}&scopes=${form_encode(scopes)}"
+    let resp = tc_tls.https_request("POST", TWITCH_DEVICE_URL, "Content-Type: application/x-www-form-urlencoded\r\n", body, 8000)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("Twitch device endpoint HTTP ${resp.status}: ${resp.body}")
+    }
+    parse_device_code_json(resp.body)
+}
+
+pub fn poll_device_token(client_id: str, device_code: str) -> DevicePollResult needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let body = "client_id=${form_encode(cid)}&device_code=${form_encode(device_code)}&grant_type=${form_encode("urn:ietf:params:oauth:grant-type:device_code")}"
+    let resp = match (tc_tls.https_request("POST", TWITCH_TOKEN_URL, "Content-Type: application/x-www-form-urlencoded\r\n", body, 8000)) {
+        .Ok(r) => r
+        .Err(e) => return .Denied(e)
+    }
+    if (resp.status >= 200 && resp.status < 300) {
+        return match (parse_token_json(resp.body)) {
+            .Ok(toks) => .Authorized(toks)
+            .Err(e) => .Denied(e)
+        }
+    }
+    let low = std.text.ascii_lower_str(resp.body)
+    if (low.contains("authorization_pending")) {
+        return .Pending
+    }
+    if (low.contains("slow_down")) {
+        return .SlowDown
+    }
+    if (low.contains("expired_token") || low.contains("invalid device code")) {
+        return .Expired
+    }
+    .Denied("HTTP ${resp.status}: ${resp.body}")
+}
+
+pub fn refresh_oauth_token(client_id: str, refresh_token: str) -> Result<TwitchOAuthTokens, str> needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let body = "client_id=${form_encode(cid)}&grant_type=refresh_token&refresh_token=${form_encode(refresh_token)}"
+    let resp = tc_tls.https_request("POST", TWITCH_TOKEN_URL, "Content-Type: application/x-www-form-urlencoded\r\n", body, 8000)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("Twitch refresh HTTP ${resp.status}")
+    }
+    parse_token_json(resp.body)
+}
+
+pub fn validate_oauth_token(access_token: str) -> Result<ValidatedTwitchUser, str> needs { tc_tls.TlsSys } {
+    let tok = access_token.trim()
+    let clean = if (tok.starts_with("oauth:")) { tok[6..tok.len()].clone() } else { tok }
+    let resp = tc_tls.https_request("GET", TWITCH_VALIDATE_URL, "Authorization: OAuth ${clean}\r\n", "", 8000)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("Twitch validate HTTP ${resp.status}")
+    }
+    parse_validate_json(resp.body)
+}
+
+test "twitch oauth json parsers" {
+    let d_json = "{\"device_code\":\"dc123\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://www.twitch.tv/activate\",\"expires_in\":1800,\"interval\":5}"
+    let .Ok(dc) = parse_device_code_json(d_json) else { assert false; return }
+    assert dc.device_code == "dc123" && dc.user_code == "ABCD-EFGH" && dc.interval == 5
+
+    let t_json = "{\"access_token\":\"tok_abc\",\"refresh_token\":\"ref_xyz\",\"expires_in\":14400}"
+    let .Ok(tok) = parse_token_json(t_json) else { assert false; return }
+    assert tok.access_token == "tok_abc" && tok.refresh_token == "ref_xyz" && tok.expires_in == 14400
+
+    let v_json = "{\"user_id\":\"12345\",\"login\":\"mrpoundsign\",\"client_id\":\"cid\"}"
+    let .Ok(vu) = parse_validate_json(v_json) else { assert false; return }
+    assert vu.user_id == "12345" && vu.login == "mrpoundsign"
+}

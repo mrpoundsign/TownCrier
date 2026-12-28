@@ -53,6 +53,72 @@ pub fn build_oauth_authorize_url(p: OAuthAuthorizeParams) -> str {
 // Twitch IRC v3 PRIVMSG parser
 // =========================================================================
 
+// Parses Twitch IRC `emotes=` tag ("id:start-end,start-end/id2:start-end") into sorted EmoteSpans.
+pub fn parse_twitch_irc_emotes(emotes_tag: str, msg_text: str) -> Vec<tc_chat.EmoteSpan> {
+    let out: Vec<tc_chat.EmoteSpan> = []
+    let trimmed = emotes_tag.trim()
+    if (trimmed.is_empty()) { return out }
+    let tlen = msg_text.len().to_i64()
+    for group in trimmed.split("/") {
+        let colon_opt: Option<u64> = try { .Some(group.find(":")?) } catch { _ => .None }
+        let .Some(ci) = colon_opt else { continue }
+        let eid = group[0..ci].trim()
+        let ranges_s = group[ci + 1..group.len()].trim()
+        if (eid.is_empty() || ranges_s.is_empty()) { continue }
+        for rng in ranges_s.split(",") {
+            let dash_opt: Option<u64> = try { .Some(rng.find("-")?) } catch { _ => .None }
+            let .Some(di) = dash_opt else { continue }
+            let s_val = (std.num.parse_u64(rng[0..di].trim()) ?? 0u64).to_i64()
+            let e_val = (std.num.parse_u64(rng[di + 1..rng.len()].trim()) ?? 0u64).to_i64()
+            if (s_val < 0 || e_val < s_val) { continue }
+            let e_excl = e_val + 1
+            let name = if (s_val < tlen && e_excl <= tlen && msg_text.is_char_boundary(s_val.to_u64()) && msg_text.is_char_boundary(e_excl.to_u64())) {
+                msg_text[s_val.to_u64()..e_excl.to_u64()].clone()
+            } else {
+                ""
+            }
+            out.push(tc_chat.EmoteSpan {
+                start: s_val
+                end: e_excl
+                id: eid.clone()
+                name: name
+                url: "https://static-cdn.jtvnw.net/emoticons/v2/${eid}/default/dark/1.0"
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if (a.start < b.start) { .Less } else if (a.start > b.start) { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn parse_twitch_badges_to_roles(badges_tag: str) -> Vec<str> {
+    let roles: Vec<str> = []
+    let t = badges_tag.trim()
+    if (t.is_empty()) { return roles }
+    for b in t.split(",") {
+        let name = try {
+            let si = b.find("/")?
+            std.text.ascii_lower_str(b[0..si].trim())
+        } catch { _ => std.text.ascii_lower_str(b.trim()) }
+        let mapped = if (name == "broadcaster") {
+            "broadcaster"
+        } else if (name == "moderator") {
+            "mod"
+        } else if (name == "vip") {
+            "vip"
+        } else if (name == "subscriber" || name == "founder") {
+            "subscriber"
+        } else {
+            ""
+        }
+        if (!mapped.is_empty() && !roles.contains(mapped)) {
+            roles.push(mapped)
+        }
+    }
+    roles
+}
+
 pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
     let rest = line.trim()
     let tags: Map<str, str> = Map.new()
@@ -76,12 +142,15 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
         let sp = rest.find(" ") catch { NotFound { .. } => return .None }
         rest = rest[sp + 1..rest.len()].trim()
     }
+    let uid = tags.lookup("user-id") ?? ""
+    let roles = parse_twitch_badges_to_roles(tags.lookup("badges") ?? "")
     let cmd_priv: Option<u64> = try { .Some(rest.find("PRIVMSG ")?) } catch { NotFound { .. } => .None }
     if (cmd_priv is .Some(cmd_idx)) {
         let after_priv = rest[cmd_idx + 8..rest.len()].clone()
         let msg_sep = after_priv.find(" :") catch { NotFound { .. } => return .None }
         let raw_msg = after_priv[msg_sep + 2..after_priv.len()].clone()
         let (cleaned, _is_act, _pref) = tc_chat.strip_ctcp_action(raw_msg)
+        let emote_spans = parse_twitch_irc_emotes(tags.lookup("emotes") ?? "", cleaned)
         let display = tags.lookup("display-name") ?? user_name.clone()
         let id = tags.lookup("id") ?? ""
         let bits_str = tags.lookup("bits") ?? ""
@@ -91,10 +160,14 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
             id: id
             platform: "twitch"
             kind: kind
+            user_id: uid
             user_name: user_name
             display_name: if (display.is_empty()) { user_name.clone() } else { display }
+            roles: roles
             text: cleaned
+            emote_spans: emote_spans
             amount: bits_val.to_f64()
+            currency: if (bits_val > 0) { "bits" } else { "" }
         })
     }
     let cmd_un: Option<u64> = try { .Some(rest.find("USERNOTICE ")?) } catch { NotFound { .. } => .None }
@@ -105,24 +178,41 @@ pub fn parse_twitch_irc_line(line: str) -> Option<tc_chat.Event> {
         let sys_msg = tags.lookup("system-msg") ?? ""
         let cleaned_sys = std.text.replace(sys_msg, "\\s", " ")
         let msg_id = std.text.ascii_lower_str(tags.lookup("msg-id") ?? "")
-        let kind: tc_chat.EventKind = if (msg_id == "sub" || msg_id == "resub" || msg_id == "subgift" || msg_id == "submysterygift") {
+        let kind: tc_chat.EventKind = if (msg_id == "sub") {
             .Sub
+        } else if (msg_id == "resub") {
+            .Resub
+        } else if (msg_id == "subgift" || msg_id == "submysterygift") {
+            .GiftSub
         } else if (msg_id == "raid") {
             .Raid
+        } else if (msg_id == "announcement") {
+            .Announcement
         } else {
             .Message
         }
         let login = tags.lookup("login") ?? user_name.clone()
         let display = tags.lookup("display-name") ?? login.clone()
         let id = tags.lookup("id") ?? ""
+        let months = std.num.parse_i64(tags.lookup("msg-param-cumulative-months") ?? "") ?? 0
+        let count_s = tags.lookup("msg-param-viewerCount") ?? (tags.lookup("msg-param-mass-gift-count") ?? "")
+        let count = std.num.parse_i64(count_s) ?? 0
+        let recipient = tags.lookup("msg-param-recipient-display-name") ?? ""
         let txt = if (!user_msg.trim().is_empty()) { user_msg.trim() } else { cleaned_sys }
+        let emote_spans = parse_twitch_irc_emotes(tags.lookup("emotes") ?? "", txt)
         return .Some(tc_chat.Event {
             id: id
             platform: "twitch"
             kind: kind
+            user_id: uid
             user_name: login
             display_name: if (display.is_empty()) { user_name.clone() } else { display }
+            roles: roles
             text: txt
+            emote_spans: emote_spans
+            months: months
+            count: count
+            recipient: recipient
         })
     }
     .None
@@ -181,7 +271,6 @@ pub fn parse_kick_message(id: str, user_name: str, raw_text: str) -> tc_chat.Eve
 // =========================================================================
 
 pub fn make_youtube_superchat(id: str, author: str, text: str, amount: f64, currency: str) -> tc_chat.Event {
-    let _ = currency
     tc_chat.Event {
         id: id.clone()
         platform: "youtube"
@@ -190,6 +279,7 @@ pub fn make_youtube_superchat(id: str, author: str, text: str, amount: f64, curr
         display_name: author.clone()
         text: text.clone()
         amount: amount
+        currency: currency.clone()
     }
 }
 
@@ -246,9 +336,26 @@ test "twitch irc v3 parser decodes tags, bits, usernotice, and ctcp action" {
     let .Some(cev) = parse_twitch_irc_line(cheer_line) else { assert false; return }
     assert cev.kind == .Cheer && cev.amount == 500.0 && cev.is_paid_or_event()
 
-    let sub_line = "@display-name=Carol;login=carol;msg-id=resub;system-msg=Carol\\ssubscribed! :tmi.twitch.tv USERNOTICE #channel :Hyped!"
+    let sub_line = "@display-name=Carol;login=carol;msg-id=resub;msg-param-cumulative-months=12;system-msg=Carol\\ssubscribed! :tmi.twitch.tv USERNOTICE #channel :Hyped!"
     let .Some(sev) = parse_twitch_irc_line(sub_line) else { assert false; return }
-    assert sev.kind == .Sub && sev.display_name == "Carol" && sev.text == "Hyped!"
+    assert sev.kind == .Resub && sev.display_name == "Carol" && sev.months == 12 && sev.text == "Hyped!"
+
+    let emote_line = "@badges=moderator/1,subscriber/12;emotes=25:0-4,12-16/1902:6-10;user-id=42;display-name=Mod :mod!mod@mod.tmi.twitch.tv PRIVMSG #channel :Kappa Keepo Kappa"
+    let .Some(eev) = parse_twitch_irc_line(emote_line) else { assert false; return }
+    assert eev.user_id == "42"
+    assert eev.roles.contains("mod") && eev.roles.contains("subscriber")
+    assert eev.emote_spans.len() == 3
+    assert eev.emote_spans[0].id == "25" && eev.emote_spans[0].name == "Kappa"
+    assert eev.emote_spans[1].id == "1902" && eev.emote_spans[1].name == "Keepo"
+    assert eev.emote_spans[2].id == "25" && eev.emote_spans[2].start == 12
+
+    let gift_line = "@display-name=Gifter;login=gifter;msg-id=subgift;msg-param-recipient-display-name=Lucky :tmi.twitch.tv USERNOTICE #channel :"
+    let .Some(gev) = parse_twitch_irc_line(gift_line) else { assert false; return }
+    assert gev.kind == .GiftSub && gev.recipient == "Lucky"
+
+    let raid_line = "@display-name=Raider;login=raider;msg-id=raid;msg-param-viewerCount=77 :tmi.twitch.tv USERNOTICE #channel :"
+    let .Some(rev) = parse_twitch_irc_line(raid_line) else { assert false; return }
+    assert rev.kind == .Raid && rev.count == 77
 }
 
 test "kick emote parser extracts emote spans" {

@@ -165,7 +165,7 @@ pub fn draw_logs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         v.row("pl_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                             tc_kit.badge(mut v, "pl", tc_kit.platform_label(r.platform), tc_kit.platform_color(r.platform), tc_kit.white(), .None, false)
                         }
-                        v.text("usr", r.user, body_st)
+                        tc_kit.link(mut v, "usr", r.user, .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
                         v.text("msg", r.text, body_st)
                         v.row("st_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                             v.text("st", r.status, muted_st)

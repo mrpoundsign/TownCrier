@@ -50,11 +50,11 @@ pub fn compute_auth_response(password: str, salt: str, challenge: str) -> str {
 pub fn build_identify_json(rpc_version: i64, auth: Option<str>) -> str {
     if (auth is .Some(a)) {
         """
-{"op":1,"d":{"rpcVersion":${rpc_version},"authentication":"${a}","eventSubscriptions":33}}
+{"op":1,"d":{"rpcVersion":${rpc_version},"authentication":"${a}","eventSubscriptions":2047}}
 """
     } else {
         """
-{"op":1,"d":{"rpcVersion":${rpc_version},"eventSubscriptions":33}}
+{"op":1,"d":{"rpcVersion":${rpc_version},"eventSubscriptions":2047}}
 """
     }
 }

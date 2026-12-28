@@ -28,7 +28,16 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
                 tc_kit.slider(mut v, "vp", "Pitch Offset: ${vw.pitch_st} semitones", vw.pitch_st.to_f32(), -12.0, 12.0, 1.0, 320.0) { p => DesktopMsg.SetViewerPitch(p) }
                 tc_kit.toggle(mut v, "vm", "Mute Viewer TTS", vw.muted, .ToggleViewerMute(idx))
+                tc_kit.divider(mut v, "vmod_div")
+                v.text("vmod_lbl", "Live Moderation & Bot Filter:", muted_st)
+                v.row("vmod_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    tc_kit.btn(mut v, "m_del", "Delete Msg", .Secondary, .Some(.Trash), false, .ModDeleteMsg)
+                    tc_kit.btn(mut v, "m_t60", "Timeout 60s", .Secondary, .None, false, .ModTimeout(60))
+                    tc_kit.btn(mut v, "m_t10", "10m", .Secondary, .None, false, .ModTimeout(600))
+                    tc_kit.btn(mut v, "m_ban", "Ban", .Danger, .None, false, .ModBan)
+                }
                 v.row("vf", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    tc_kit.btn(mut v, "vbot", "Add to Ignored Bots", .Ghost, .Some(.Bot), false, .AddModUserAsBot)
                     v.space()
                     tc_kit.btn(mut v, "vclose", "Done", .Primary, .Some(.Check), false, .CloseViewerModal)
                 }

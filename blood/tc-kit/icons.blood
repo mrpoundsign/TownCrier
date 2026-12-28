@@ -344,3 +344,50 @@ pub fn platform_tile<Msg>(mut v: ui.View<Msg>, key: str, platform: str, connecte
         v.rect("dt", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot_st })
     }
 }
+
+/// Clickable multi-state topbar platform status badge:
+/// status_code: 0=Disconnected (gray), 1=Connecting/Reconnecting (amber), 2=Connected (green), 3=Error (red).
+pub fn platform_tile_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    platform: str,
+    status_code: u8,
+    move on_click: Msg,
+) {
+    let brand = platform_color(platform)
+    let tile_bg = if (status_code == 2u8) { brand } else { inset() }
+    let hover_bg = if (status_code == 2u8) { brand } else { card_hover() }
+    let border_col = if (status_code == 2u8) {
+        brand
+    } else if (status_code == 1u8) {
+        amber_border()
+    } else if (status_code == 3u8) {
+        red_dark()
+    } else {
+        border()
+    }
+    let icon_col = if (status_code == 2u8) { white() } else { brand }
+    let tile_st = v.style(ui.Style {
+        bg: .Some(tile_bg)
+        hover_bg: .Some(hover_bg)
+        border_w: 1.0
+        border: .Some(border_col)
+        radius: 6.0
+        pad: ui.Insets.all(4.0)
+    })
+    let dot_col = if (status_code == 2u8) {
+        green_bright()
+    } else if (status_code == 1u8) {
+        amber()
+    } else if (status_code == 3u8) {
+        red()
+    } else {
+        faint()
+    }
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+    v.row(key, ui.Box.row(2.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(tile_st)) { mut v =>
+        draw_icon(mut v, "ic", platform_icon_kind(platform), 13.0, icon_col)
+        v.rect("dt", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot_st })
+    }
+    v.on_click(move on_click)
+}

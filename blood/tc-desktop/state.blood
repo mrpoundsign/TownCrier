@@ -147,6 +147,7 @@ pub struct FeedEntry {
     pub time_str: str
     pub platform: str
     pub user: str
+    pub user_id: str = ""
     pub text: str
     pub badge: str = ""
     pub voice: str = "af_heart"
@@ -180,6 +181,17 @@ pub struct PlatformRow {
     pub speak_names_mode: str = "global"
     pub speak_emotes_mode: str = "global"
     pub speak_platform_mode: str = "global"
+    pub conn_state: u8 = 0
+    pub read_mode: str = "all"
+    pub read_prefix: str = "!tts"
+    pub read_roles: str = "broadcaster,mod,vip,subscriber"
+    pub speed_override: f32 = 0.0
+    pub pitch_override: f32 = 0.0
+    pub min_alert_amount: f64 = 0.0
+    pub tpl_sub: str = ""
+    pub tpl_cheer: str = ""
+    pub tpl_raid: str = ""
+    pub tpl_follow: str = ""
 }
 
 @derive(Eq, Show)
@@ -232,6 +244,34 @@ pub enum DesktopMsg {
     SetTestInput(str)
     SpeakTestInput
     OpenViewerByName(str)
+    OpenModViewerModal { event_id: str, platform: str, user: str, user_id: str }
+    OpenPlatformSettings(u64)
+    PickPlatformSubpage(u64)
+    SetPlatformReadMode(u64, u64)
+    SetPlatformReadPrefix(u64, str)
+    SetPlatformSpeedOverride(u64, f32)
+    SetPlatformPitchOverride(u64, f32)
+    SetPlatformMinAlert(u64, str)
+    SetPlatformVoiceOverride(u64, str)
+    SetPlatformTplSub(u64, str)
+    SetPlatformTplCheer(u64, str)
+    SetPlatformTplRaid(u64, str)
+    SetPlatformTplFollow(u64, str)
+    StartTwitchOAuth(bool)
+    SetTwitchBotUsername(str)
+    SetChatSendPlatform(u64)
+    SetChatSendInput(str)
+    SendChatMessage
+    ModDeleteMsg
+    ModTimeout(i64)
+    ModBan
+    AddModUserAsBot
+    ToggleObsMicSync
+    ToggleObsTtsInputDd
+    PickObsTtsInput(u64)
+    ToggleObsMicInputDd
+    PickObsMicInput(u64)
+    RefreshObsInputs
     // Logs (real SQLite actions)
     SetLogSearch(str)
     PickLogPlatform(u64)
@@ -634,6 +674,27 @@ pub struct DesktopState {
     pub obs_connected: bool = false
     pub obs_status: str = "OBS: disconnected"
     pub obs_scenes: Vec<str> = []
+    pub obs_inputs: Vec<str> = []
+    pub obs_tts_input: str = ""
+    pub obs_mic_input: str = ""
+    pub obs_mic_sync_enabled: bool = true
+    pub obs_mic_manual_override: bool = false
+    pub mic_muted_by_obs: bool = false
+    pub open_obs_tts_dd: bool = false
+    pub open_obs_mic_dd: bool = false
+    // Phase 3 platform sub-pages, OAuth, send chat & moderation
+    pub selected_platform_idx: u64 = 0
+    pub twitch_bot_username: str = ""
+    pub twitch_bot_oauth: str = ""
+    pub twitch_user_code: str = ""
+    pub twitch_verify_uri: str = ""
+    pub twitch_oauth_status: str = ""
+    pub chat_send_platform_idx: u64 = 0
+    pub chat_send_input: str = ""
+    pub mod_target_event_id: str = ""
+    pub mod_target_user_id: str = ""
+    pub mod_target_platform: str = ""
+    pub mod_target_user: str = ""
     pub trans_result: str = ""
     // Modals & toast
     pub show_quick_jump: bool = false
@@ -706,7 +767,7 @@ pub fn any_modal_open(s: DesktopState) -> bool {
 }
 
 pub fn any_dropdown_open(s: DesktopState) -> bool {
-    s.open_tts_mode_dd || s.open_voice_dd || s.open_sink_dd || s.open_mic_dd || s.open_preset_dd || s.open_lang_dd
+    s.open_tts_mode_dd || s.open_voice_dd || s.open_sink_dd || s.open_mic_dd || s.open_preset_dd || s.open_lang_dd || s.open_obs_tts_dd || s.open_obs_mic_dd
 }
 
 pub fn voice_list() -> Vec<str> {
@@ -810,7 +871,7 @@ pub fn sync_platform_rules_to_session(mut s: DesktopState) {
                 speak_platform_name_mode: tc_config.normalize_bool_override(p.speak_platform_mode)
                 speak_platform_name: p.speak_platform
                 voice: p.default_voice.clone()
-                speed: 0.0
+                speed: p.speed_override
             }
         })
     }
@@ -981,6 +1042,16 @@ fn default_platforms_from_cfg(cfg: DesktopPersistedConfig) -> Vec<PlatformRow> {
                 speak_names_mode: tc_config.normalize_bool_override(p.speak_names_mode)
                 speak_emotes_mode: tc_config.normalize_bool_override(p.speak_emotes_mode)
                 speak_platform_mode: tc_config.normalize_bool_override(p.speak_platform_mode)
+                read_mode: if (p.read_mode.is_empty()) { "all" } else { p.read_mode.clone() }
+                read_prefix: if (p.read_prefix.is_empty()) { "!tts" } else { p.read_prefix.clone() }
+                read_roles: if (p.read_roles.is_empty()) { "broadcaster,mod,vip,subscriber" } else { p.read_roles.clone() }
+                speed_override: p.speed_override
+                pitch_override: p.pitch_override
+                min_alert_amount: p.min_alert_amount
+                tpl_sub: p.tpl_sub.clone()
+                tpl_cheer: p.tpl_cheer.clone()
+                tpl_raid: p.tpl_raid.clone()
+                tpl_follow: p.tpl_follow.clone()
             })
         }
         return out
@@ -1055,6 +1126,10 @@ pub fn DesktopState.live_init(
     s.obs_port = cfg.obs_port
     s.obs_port_text = "${cfg.obs_port}"
     s.obs_password = cfg.obs_password.clone()
+    s.obs_tts_input = cfg.obs_tts_input.clone()
+    s.obs_mic_input = cfg.obs_mic_input.clone()
+    s.obs_mic_sync_enabled = cfg.obs_mic_sync_enabled
+    s.twitch_bot_username = cfg.twitch_bot_username.clone()
     s.server_port = cfg.server_port
     s.overlay_token = cfg.overlay_token.clone()
     s.overlay_chat_x = std.num.clamp(cfg.overlay_chat_x, 0.0, 0.70)
@@ -1208,6 +1283,16 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
             speak_names_mode: tc_config.normalize_bool_override(p.speak_names_mode)
             speak_emotes_mode: tc_config.normalize_bool_override(p.speak_emotes_mode)
             speak_platform_mode: tc_config.normalize_bool_override(p.speak_platform_mode)
+            read_mode: p.read_mode.clone()
+            read_prefix: p.read_prefix.clone()
+            read_roles: p.read_roles.clone()
+            speed_override: p.speed_override
+            pitch_override: p.pitch_override
+            min_alert_amount: p.min_alert_amount
+            tpl_sub: p.tpl_sub.clone()
+            tpl_cheer: p.tpl_cheer.clone()
+            tpl_raid: p.tpl_raid.clone()
+            tpl_follow: p.tpl_follow.clone()
         })
     }
     let acts: Vec<PersistedAction> = []
@@ -1287,12 +1372,16 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
         twitch_channel: tw_ch
         twitch_username: tw_u
         twitch_oauth: ""
+        twitch_bot_username: s.twitch_bot_username.clone()
         youtube_channel: yt_ch
         kick_channel: kk_ch
         tiktok_ws_url: tt_ch
         obs_host: s.obs_host.clone()
         obs_port: s.obs_port
         obs_password: ""
+        obs_tts_input: s.obs_tts_input.clone()
+        obs_mic_input: s.obs_mic_input.clone()
+        obs_mic_sync_enabled: s.obs_mic_sync_enabled
         server_port: s.server_port
         overlay_token: s.overlay_token.clone()
         overlay_chat_x: s.overlay_chat_x
@@ -1412,9 +1501,25 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     let now_ms = s.now_ms
     let plat = ev.platform.clone()
     let user = if (ev.display_name.is_empty()) { ev.user_name.clone() } else { ev.display_name.clone() }
+    let uid = ev.user_id.clone()
     let txt = ev.text.clone()
     let eid = if (ev.id.is_empty()) { "ev-${s.seq}" } else { ev.id.clone() }
     let paid = ev.is_paid_or_event()
+
+    // TikTok Likes mode: 0=Off (drop completely), 1=Ticker (total only), 2=Feed (display without speaking)
+    if (ev.kind == .Like) {
+        if (s.likes_mode_idx == 0u64) { return }
+        if (s.likes_mode_idx == 1u64) { return }
+        let next_feed: Vec<FeedEntry> = [
+            FeedEntry {
+                id: eid, time_str: time_str.clone(), platform: plat
+                user: user, user_id: uid, text: txt, badge: "LIKE", voice: "-", is_paid: false, status: "Feed"
+            }
+        ]
+        for row in s.feed { next_feed.push(row.clone()) }
+        s.feed = next_feed
+        return
+    }
 
     // Update REAL session totals from REAL platform events
     match (ev.kind) {
@@ -1449,14 +1554,60 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         }
     }
 
-    // Resolve voice preview for feed row (Viewer Override -> Platform Override -> Global Default)
+    // Resolve voice preview & enforce per-platform read rules / min threshold / custom alert templates
     let voice_disp = active_default_voice(s)
     let broadcaster = ""
+    let skip_by_rule = false
     if (find_platform_idx(s, plat) is .Some(pi)) {
-        if (!s.platforms[pi].default_voice.is_empty()) {
-            voice_disp = s.platforms[pi].default_voice.clone()
+        let pr = s.platforms[pi]
+        if (!pr.default_voice.is_empty()) {
+            voice_disp = pr.default_voice.clone()
         }
-        broadcaster = s.platforms[pi].channel.clone()
+        broadcaster = pr.channel.clone()
+        if (paid && pr.min_alert_amount > 0.0 && ev.amount > 0.0 && ev.amount < pr.min_alert_amount) {
+            skip_by_rule = true
+        }
+        if (ev.kind == .Message && !paid) {
+            if (pr.read_mode == "paid") {
+                skip_by_rule = true
+            } else if (pr.read_mode == "prefix" && !pr.read_prefix.trim().is_empty()) {
+                let pfx = pr.read_prefix.trim()
+                if (!txt.trim().starts_with(pfx)) {
+                    skip_by_rule = true
+                } else {
+                    ev.text = txt.trim()[pfx.len()..txt.trim().len()].trim()
+                }
+            } else if (pr.read_mode == "roles" && !pr.read_roles.trim().is_empty()) {
+                let allowed = false
+                for rl in ev.roles {
+                    if (std.text.ascii_lower_str(pr.read_roles).contains(std.text.ascii_lower_str(rl))) {
+                        allowed = true
+                        break
+                    }
+                }
+                if (!allowed) { skip_by_rule = true }
+            }
+        }
+        if (ev.pitch_override == 0.0 && pr.pitch_override != 0.0) {
+            ev.pitch_override = pr.pitch_override
+        }
+        // Apply per-platform custom alert templates when set
+        let tpl = match (ev.kind) {
+            .Sub => pr.tpl_sub.clone()
+            .Resub => pr.tpl_sub.clone()
+            .GiftSub => pr.tpl_sub.clone()
+            .Cheer => pr.tpl_cheer.clone()
+            .SuperChat => pr.tpl_cheer.clone()
+            .Gift => pr.tpl_cheer.clone()
+            .Raid => pr.tpl_raid.clone()
+            .Follow => pr.tpl_follow.clone()
+            .Redemption => pr.tpl_follow.clone()
+            _ => ""
+        }
+        if (!tpl.trim().is_empty()) {
+            let rendered = tpl.replace("{user}", user).replace("{message}", txt).replace("{amount}", "${ev.amount.to_i64()}").replace("{count}", "${ev.count}").replace("{months}", "${ev.months}")
+            ev.text = rendered
+        }
     }
 
     // Auto-upsert viewer into SQLite WITHOUT auto-pinning first-time viewers (voice = "")!
@@ -1496,7 +1647,11 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
 
     // Single live pipeline: SpeechRouter (sanitize + 19+ templates + D42) -> SpeechQueue -> drain_speech_queue!
     sync_platform_rules_to_session(mut s)
-    let accepted = s.session.handle_event_opts(move ev, now_ms, true, broadcaster, s.ignore_broadcaster)
+    let accepted = if (skip_by_rule) {
+        false
+    } else {
+        s.session.handle_event_opts(move ev, now_ms, true, broadcaster, s.ignore_broadcaster)
+    }
     let st = if (accepted) {
         "Queued"
     } else if (s.session.queue.panicked) {
@@ -1507,7 +1662,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     let next_feed: Vec<FeedEntry> = [
         FeedEntry {
             id: eid, time_str: time_str.clone(), platform: plat
-            user: user, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: st
+            user: user, user_id: uid, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: st
         }
     ]
     for row in s.feed { next_feed.push(row.clone()) }
@@ -1647,8 +1802,19 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             if (find_platform_idx(s, platform) is .Some(pi)) {
                 s.platforms[pi].connected = connected
                 s.platforms[pi].status_text = detail.clone()
+                let low = std.text.ascii_lower_str(detail)
+                s.platforms[pi].conn_state = if (connected) {
+                    2u8
+                } else if (low.contains("connect") || low.contains("reconnect") || low.contains("discover") || low.contains("resolv")) {
+                    1u8
+                } else if (low.contains("fail") || low.contains("error") || low.contains("reject")) {
+                    3u8
+                } else {
+                    0u8
+                }
             }
-            toast(mut s, "${platform}: ${detail}", !connected && detail.contains("fail"))
+            let dl = std.text.ascii_lower_str(detail)
+            toast(mut s, "${platform}: ${detail}", !connected && (dl.contains("fail") || dl.contains("error")))
         }
         .IncomingChat { ev, badge, time_str } => {
             ingest_ev(mut s, move ev, badge, time_str)
@@ -1667,12 +1833,133 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             s.obs_connected = connected
             s.session.obs_mute.connected = connected
             s.obs_status = detail
-        }
-        .ObsScenes(scenes) => {
-            s.obs_scenes = scenes.clone()
-            if (scenes.len() > 0 && s.obs_scene.is_empty()) {
-                s.obs_scene = scenes[0].clone()
+            if (!connected) {
+                // Fail-open on OBS disconnect: never leave mic stuck muted!
+                s.session.obs_mute.mic_muted = false
+                s.obs_mic_manual_override = false
+                if (s.mic_muted_by_obs) {
+                    s.mic_muted_by_obs = false
+                    s.mic_muted = false
+                    emit_cmd(mut s, .SetMicEnabled(true, s.selected_mic.clone()))
+                }
             }
+        }
+        .ObsEvent(oev) => {
+            match (oev) {
+                .SceneList { scenes, current_scene } => {
+                    s.obs_scenes = scenes.clone()
+                    if (!current_scene.is_empty()) {
+                        s.obs_scene = current_scene
+                    } else if (scenes.len() > 0 && s.obs_scene.is_empty()) {
+                        s.obs_scene = scenes[0].clone()
+                    }
+                }
+                .InputList(inputs) => {
+                    s.obs_inputs = inputs.clone()
+                    if (s.obs_tts_input.is_empty()) {
+                        for nm in inputs {
+                            if (std.text.ascii_lower_str(nm).contains("tts") || std.text.ascii_lower_str(nm).contains("towncrier")) {
+                                s.obs_tts_input = nm.clone(); break
+                            }
+                        }
+                    }
+                    if (s.obs_mic_input.is_empty()) {
+                        for nm in inputs {
+                            if (std.text.ascii_lower_str(nm).contains("mic")) {
+                                s.obs_mic_input = nm.clone(); break
+                            }
+                        }
+                    }
+                }
+                .CurrentProgramSceneChanged(sc) => {
+                    s.obs_scene = sc.clone()
+                    s.session.bot_engine.session_vars.insert("obs_scene", sc)
+                }
+                .StreamStateChanged(active) => s.obs_streaming = active
+                .RecordStateChanged(active) => s.obs_recording = active
+                .InputMuteStateChanged { input_name, muted } => {
+                    let prev_mic_m = s.session.obs_mute.mic_muted
+                    let tracked_tts = if (s.obs_tts_input.is_empty()) { "TownCrier TTS" } else { s.obs_tts_input.clone() }
+                    let _ = s.session.obs_mute.apply_input_mute_event(input_name, muted, tracked_tts)
+                    let is_tracked_mic = if (!s.obs_mic_input.is_empty()) {
+                        std.text.ascii_lower_str(input_name) == std.text.ascii_lower_str(s.obs_mic_input)
+                    } else {
+                        std.text.ascii_lower_str(input_name).contains("mic")
+                    }
+                    if (is_tracked_mic) {
+                        let was_override = s.obs_mic_manual_override
+                        s.session.obs_mute.mic_muted = muted
+                        s.obs_mic_manual_override = false
+                        if (s.obs_mic_sync_enabled && (muted != prev_mic_m || was_override)) {
+                            if (muted && !s.mic_muted) {
+                                s.mic_muted = true
+                                s.mic_muted_by_obs = true
+                                emit_cmd(mut s, .SetMicEnabled(false, s.selected_mic.clone()))
+                            } else if (!muted && s.mic_muted_by_obs) {
+                                s.mic_muted = false
+                                s.mic_muted_by_obs = false
+                                emit_cmd(mut s, .SetMicEnabled(true, s.selected_mic.clone()))
+                            }
+                        }
+                    }
+                }
+                .InputNameChanged { old_name, new_name } => {
+                    if (s.obs_tts_input == old_name) { s.obs_tts_input = new_name.clone() }
+                    if (s.obs_mic_input == old_name) { s.obs_mic_input = new_name.clone() }
+                    for ii in 0..s.obs_inputs.len() {
+                        if (s.obs_inputs[ii] == old_name) { s.obs_inputs[ii] = new_name.clone() }
+                    }
+                }
+                .InputRemoved(nm) => {
+                    let kept: Vec<str> = []
+                    for existing in s.obs_inputs {
+                        if (existing != nm) { kept.push(existing.clone()) }
+                    }
+                    s.obs_inputs = kept
+                    if (s.obs_tts_input == nm) { s.obs_tts_input = "" }
+                    if (s.obs_mic_input == nm) {
+                        s.obs_mic_input = ""
+                        s.session.obs_mute.mic_muted = false
+                        s.obs_mic_manual_override = false
+                        if (s.mic_muted_by_obs) {
+                            s.mic_muted_by_obs = false
+                            s.mic_muted = false
+                            emit_cmd(mut s, .SetMicEnabled(true, s.selected_mic.clone()))
+                        }
+                    }
+                }
+            }
+        }
+        .TwitchDeviceCodeReady { user_code, verify_uri, is_bot } => {
+            s.twitch_user_code = user_code.clone()
+            s.twitch_verify_uri = verify_uri.clone()
+            let acct = if (is_bot) { "Bot" } else { "Broadcaster" }
+            s.twitch_oauth_status = "Open ${verify_uri} and enter code: ${user_code} (${acct})"
+            toast(mut s, "Twitch ${acct} code: ${user_code}", false)
+        }
+        .TwitchOAuthComplete { ok, login, user_id, access_token, is_bot, detail } => {
+            let _ = user_id
+            s.twitch_oauth_status = detail.clone()
+            s.twitch_user_code = ""
+            if (ok) {
+                if (is_bot) {
+                    s.twitch_bot_username = login
+                    s.twitch_bot_oauth = access_token
+                } else if (s.platforms.len() > 0) {
+                    s.platforms[0].oauth_token = access_token
+                    if (!login.is_empty()) {
+                        s.platforms[0].username = login.clone()
+                        if (s.platforms[0].channel.trim().is_empty()) {
+                            s.platforms[0].channel = login
+                        }
+                    }
+                }
+                mark_dirty(mut s)
+            }
+            toast(mut s, detail, !ok)
+        }
+        .ModerationResult { ok, detail } => {
+            toast(mut s, detail, !ok)
         }
         .PluginsScanned(list) => {
             s.discovered_plugins = list
@@ -1752,6 +2039,8 @@ pub fn close_all_dds(mut s: DesktopState) {
     s.open_mic_dd = false
     s.open_preset_dd = false
     s.open_lang_dd = false
+    s.open_obs_tts_dd = false
+    s.open_obs_mic_dd = false
 }
 
 pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>) {
@@ -1895,9 +2184,23 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ToggleMicMute => {
             s.mic_muted = !s.mic_muted
+            if (s.obs_connected && s.obs_mic_sync_enabled && s.session.obs_mute.mic_muted && !s.mic_muted) {
+                s.obs_mic_manual_override = true
+                s.mic_muted_by_obs = false
+            } else {
+                s.obs_mic_manual_override = false
+                s.mic_muted_by_obs = false
+            }
             emit_cmd(mut s, .SetMicEnabled(!s.mic_muted, s.selected_mic.clone()))
             mark_dirty(mut s)
-            toast(mut s, if (s.mic_muted) { "Microphone off" } else { "Microphone active (Mic Gate + STT)" }, false)
+            let msg = if (s.mic_muted) {
+                "Microphone off"
+            } else if (s.obs_mic_manual_override) {
+                "Microphone ON (manual OBS override)"
+            } else {
+                "Microphone active (Mic Gate + STT)"
+            }
+            toast(mut s, msg, false)
         }
         .TogglePaused => {
             let next_p = !s.session.queue.paused
@@ -2004,16 +2307,154 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
         }
         .OpenViewerByName(uname) => {
+            s.mod_target_event_id = ""
+            s.mod_target_user_id = ""
+            s.mod_target_platform = ""
+            s.mod_target_user = uname.clone()
             for i in 0..s.viewers.len() {
                 if (std.text.ascii_lower_str(s.viewers[i].user) == std.text.ascii_lower_str(uname)) {
                     s.editing_viewer_idx = .Some(i)
                     return
                 }
             }
-            let vw = ViewerRow { user: uname.clone(), platform: "Twitch", voice: active_default_voice(s), pitch_st: 0, muted: false, messages: 0 }
+            let vw = ViewerRow { user: uname.clone(), platform: "Twitch", voice: "", pitch_st: 0, muted: false, messages: 0 }
             s.viewers.push(vw.clone())
             emit_cmd(mut s, .UpsertViewer(vw))
             s.editing_viewer_idx = .Some(s.viewers.len() - 1)
+        }
+        .OpenModViewerModal { event_id, platform, user, user_id } => {
+            s.mod_target_event_id = event_id
+            s.mod_target_platform = platform.clone()
+            s.mod_target_user = user.clone()
+            s.mod_target_user_id = user_id
+            for i in 0..s.viewers.len() {
+                if (std.text.ascii_lower_str(s.viewers[i].user) == std.text.ascii_lower_str(user)) {
+                    s.editing_viewer_idx = .Some(i)
+                    return
+                }
+            }
+            let vw = ViewerRow { user: user.clone(), platform: platform_label(platform), voice: "", pitch_st: 0, muted: false, messages: 0 }
+            s.viewers.push(vw.clone())
+            emit_cmd(mut s, .UpsertViewer(vw))
+            s.editing_viewer_idx = .Some(s.viewers.len() - 1)
+        }
+        .OpenPlatformSettings(pi) => {
+            if (pi < s.platforms.len()) {
+                s.selected_platform_idx = pi
+            }
+            s.active_tab = .Settings
+            s.settings_sec = .Platforms
+            s.show_quick_jump = false
+        }
+        .PickPlatformSubpage(pi) => {
+            if (pi < s.platforms.len()) { s.selected_platform_idx = pi }
+        }
+        .SetPlatformReadMode(pi, mode_idx) => {
+            if (pi < s.platforms.len()) {
+                s.platforms[pi].read_mode = match (mode_idx) { 1u64 => "prefix", 2u64 => "roles", 3u64 => "paid", _ => "all" }
+                mark_dirty(mut s)
+            }
+        }
+        .SetPlatformReadPrefix(pi, pfx) => { if (pi < s.platforms.len()) { s.platforms[pi].read_prefix = pfx; mark_dirty(mut s) } }
+        .SetPlatformSpeedOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].speed_override = std.num.clamp<f32>(val, 0.0, 2.0); sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
+        .SetPlatformPitchOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].pitch_override = std.num.clamp<f32>(val, -12.0, 12.0); mark_dirty(mut s) } }
+        .SetPlatformMinAlert(pi, raw) => {
+            if (pi < s.platforms.len()) {
+                s.platforms[pi].min_alert_amount = std.num.parse_f64(raw.trim()) ?? 0.0
+                mark_dirty(mut s)
+            }
+        }
+        .SetPlatformVoiceOverride(pi, v) => { if (pi < s.platforms.len()) { s.platforms[pi].default_voice = v; sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
+        .SetPlatformTplSub(pi, t) => { if (pi < s.platforms.len()) { s.platforms[pi].tpl_sub = t; mark_dirty(mut s) } }
+        .SetPlatformTplCheer(pi, t) => { if (pi < s.platforms.len()) { s.platforms[pi].tpl_cheer = t; mark_dirty(mut s) } }
+        .SetPlatformTplRaid(pi, t) => { if (pi < s.platforms.len()) { s.platforms[pi].tpl_raid = t; mark_dirty(mut s) } }
+        .SetPlatformTplFollow(pi, t) => { if (pi < s.platforms.len()) { s.platforms[pi].tpl_follow = t; mark_dirty(mut s) } }
+        .StartTwitchOAuth(is_bot) => {
+            s.twitch_oauth_status = "Requesting Twitch device code..."
+            emit_cmd(mut s, .StartTwitchDeviceOAuth { is_bot: is_bot })
+        }
+        .SetTwitchBotUsername(u) => { s.twitch_bot_username = u; mark_dirty(mut s) }
+        .SetChatSendPlatform(idx) => s.chat_send_platform_idx = idx
+        .SetChatSendInput(t) => s.chat_send_input = t
+        .SendChatMessage => {
+            let txt = s.chat_send_input.trim()
+            if (!txt.is_empty() && s.platforms.len() > 0) {
+                s.chat_send_input = ""
+                let tw = s.platforms[0].clone()
+                if (!tw.oauth_token.trim().is_empty()) {
+                    emit_cmd(mut s, .SendTwitchChat(txt.clone()))
+                    emit_cmd(mut s, .SendPlatformChat { platform: "twitch", channel: tw.channel.clone(), text: txt.clone(), oauth_token: tw.oauth_token.clone() })
+                    toast(mut s, "Sent to #${tw.channel}: ${txt}", false)
+                } else {
+                    toast(mut s, "Sign in with Twitch OAuth to send chat.", true)
+                }
+            }
+        }
+        .ModDeleteMsg => {
+            if (!s.mod_target_event_id.is_empty() && s.platforms.len() > 0) {
+                let tw = s.platforms[0].clone()
+                emit_cmd(mut s, .ModerateUser {
+                    platform: if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                    action: "delete", event_id: s.mod_target_event_id.clone(), user_id: s.mod_target_user_id.clone()
+                    user: s.mod_target_user.clone(), duration_sec: 0, reason: ""
+                    channel: tw.channel.clone(), oauth_token: tw.oauth_token.clone()
+                })
+            }
+        }
+        .ModTimeout(dur) => {
+            if (!s.mod_target_user.is_empty() && s.platforms.len() > 0) {
+                let tw = s.platforms[0].clone()
+                emit_cmd(mut s, .ModerateUser {
+                    platform: if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                    action: "timeout", event_id: s.mod_target_event_id.clone(), user_id: s.mod_target_user_id.clone()
+                    user: s.mod_target_user.clone(), duration_sec: dur, reason: "Moderated via TownCrier"
+                    channel: tw.channel.clone(), oauth_token: tw.oauth_token.clone()
+                })
+            }
+        }
+        .ModBan => {
+            if (!s.mod_target_user.is_empty() && s.platforms.len() > 0) {
+                let tw = s.platforms[0].clone()
+                emit_cmd(mut s, .ModerateUser {
+                    platform: if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                    action: "ban", event_id: s.mod_target_event_id.clone(), user_id: s.mod_target_user_id.clone()
+                    user: s.mod_target_user.clone(), duration_sec: 0, reason: "Banned via TownCrier"
+                    channel: tw.channel.clone(), oauth_token: tw.oauth_token.clone()
+                })
+            }
+        }
+        .AddModUserAsBot => {
+            let nm = s.mod_target_user.trim()
+            if (!nm.is_empty() && !s.session.config.bots.custom_bots.contains(nm)) {
+                s.session.config.bots.custom_bots.push(nm.clone())
+                sync_bot_matcher(mut s)
+                mark_dirty(mut s)
+                toast(mut s, "Added ${nm} to ignored bots.", false)
+            }
+        }
+        .ToggleObsMicSync => {
+            s.obs_mic_sync_enabled = !s.obs_mic_sync_enabled
+            if (!s.obs_mic_sync_enabled && s.mic_muted_by_obs) {
+                s.mic_muted_by_obs = false
+                s.mic_muted = false
+                emit_cmd(mut s, .SetMicEnabled(true, s.selected_mic.clone()))
+            }
+            mark_dirty(mut s)
+        }
+        .ToggleObsTtsInputDd => { let next = !s.open_obs_tts_dd; close_all_dds(mut s); s.open_obs_tts_dd = next }
+        .PickObsTtsInput(i) => {
+            if (i < s.obs_inputs.len()) { s.obs_tts_input = s.obs_inputs[i].clone(); mark_dirty(mut s) }
+            s.open_obs_tts_dd = false
+        }
+        .ToggleObsMicInputDd => { let next = !s.open_obs_mic_dd; close_all_dds(mut s); s.open_obs_mic_dd = next }
+        .PickObsMicInput(i) => {
+            if (i < s.obs_inputs.len()) { s.obs_mic_input = s.obs_inputs[i].clone(); mark_dirty(mut s) }
+            s.open_obs_mic_dd = false
+        }
+        .RefreshObsInputs => {
+            if (s.obs_connected) {
+                emit_cmd(mut s, .ObsSetScene(s.obs_scene.clone()))
+            }
         }
         .SetLogSearch(q) => s.log_search = q
         .PickLogPlatform(i) => s.log_plat_idx = i
@@ -2264,22 +2705,20 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             toast(mut s, "OBS Scene -> ${sc}", false)
         }
         .ToggleObsRecord => {
-            s.obs_recording = !s.obs_recording
             emit_cmd(mut s, .ObsToggleRecord)
         }
         .ToggleObsStream => {
-            s.obs_streaming = !s.obs_streaming
             emit_cmd(mut s, .ObsToggleStream)
         }
         .ToggleObsTtsMute => {
             let next_m = !s.session.obs_mute.tts_input_muted
-            s.session.obs_mute.tts_input_muted = next_m
-            emit_cmd(mut s, .ObsSetMute { input_name: "TownCrier TTS", muted: next_m })
+            let inp = if (s.obs_tts_input.is_empty()) { "TownCrier TTS" } else { s.obs_tts_input.clone() }
+            emit_cmd(mut s, .ObsSetMute { input_name: inp, muted: next_m })
         }
         .ToggleObsMicMute => {
             let next_m = !s.session.obs_mute.mic_muted
-            s.session.obs_mute.mic_muted = next_m
-            emit_cmd(mut s, .ObsSetMute { input_name: "Mic/Aux", muted: next_m })
+            let inp = if (s.obs_mic_input.is_empty()) { "Mic/Aux" } else { s.obs_mic_input.clone() }
+            emit_cmd(mut s, .ObsSetMute { input_name: inp, muted: next_m })
         }
         .SetSbFilePath(p) => s.sb_file_path = p
         .ImportSbFile => {
@@ -3035,4 +3474,35 @@ test "phase 2 live speech pipeline: priority, auto-idle, no viewer auto-pin, D42
     } else {
         assert false
     }
+}
+
+test "obs bidirectional mic-mute sync, manual override, and fail-open disconnect" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.mic_muted = false
+    s.obs_mic_input = "GoXLR Mic"
+    s.obs_mic_sync_enabled = true
+    apply_backend_event(mut s, .ObsStatus { connected: true, detail: "OBS connected" })
+    assert s.obs_connected && s.session.obs_mute.connected
+
+    // OBS mutes tracked mic -> TownCrier mic mutes automatically
+    apply_backend_event(mut s, .ObsEvent(.InputMuteStateChanged { input_name: "GoXLR Mic", muted: true }))
+    assert s.session.obs_mute.mic_muted && s.mic_muted && s.mic_muted_by_obs && !s.obs_mic_manual_override
+
+    // Manual header toggle overrides OBS mute
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .ToggleMicMute, mut cmds)
+    assert !s.mic_muted && s.obs_mic_manual_override && !s.mic_muted_by_obs
+
+    // OBS mutes again -> clears override and re-mutes
+    apply_backend_event(mut s, .ObsEvent(.InputMuteStateChanged { input_name: "GoXLR Mic", muted: true }))
+    assert s.mic_muted && s.mic_muted_by_obs && !s.obs_mic_manual_override
+
+    // OBS disconnect fails open (unmutes mic automatically!)
+    apply_backend_event(mut s, .ObsStatus { connected: false, detail: "OBS closed" })
+    assert !s.obs_connected && !s.session.obs_mute.mic_muted && !s.mic_muted && !s.mic_muted_by_obs
+
+    // Rename propagates cleanly
+    s.obs_mic_input = "Mic1"
+    apply_backend_event(mut s, .ObsEvent(.InputNameChanged { old_name: "Mic1", new_name: "Desk Mic" }))
+    assert s.obs_mic_input == "Desk Mic"
 }

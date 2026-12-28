@@ -200,7 +200,7 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.badge(mut v, "pl", tc_kit.platform_label(row.platform), tc_kit.platform_color(row.platform), tc_kit.white(), .None, false)
                         }
                         v.row("usr_c", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.link(mut v, "usr", row.user, .OpenViewerByName(row.user.clone()))
+                            tc_kit.link(mut v, "usr", row.user, .OpenModViewerModal { event_id: row.id.clone(), platform: row.platform.clone(), user: row.user.clone(), user_id: row.user_id.clone() })
                         }
                         v.row("msg_c", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                             if (!row.badge.is_empty()) {
@@ -219,6 +219,12 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     }
                 }
             }
+        }
+        tc_kit.divider(mut v, "send_div")
+        v.row("send_chat_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.badge(mut v, "sc_pl", "TWITCH", tc_kit.platform_color("twitch"), tc_kit.white(), .None, false)
+            tc_kit.text_input_submit(mut v, "sc_in", "Send outbound chat message (requires Twitch OAuth)...", s.chat_send_input, .Fill, { move t => DesktopMsg.SetChatSendInput(t) }, .SendChatMessage, .None)
+            tc_kit.btn(mut v, "sc_btn", "Send Chat", .Secondary, .Some(.Plug), false, .SendChatMessage)
         }
     }
 }

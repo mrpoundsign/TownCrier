@@ -278,6 +278,26 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     tc_kit.toggle(mut v, "otts", "TownCrier TTS Muted", s.session.obs_mute.tts_input_muted, .ToggleObsTtsMute)
                     tc_kit.toggle(mut v, "omic", "Mic Input Muted", s.session.obs_mute.mic_muted, .ToggleObsMicMute)
                 }
+                tc_kit.divider(mut v, "obs_sync_div")
+                v.row("obs_inps", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    let inp_opts: Vec<str> = if (s.obs_inputs.len() > 0) { s.obs_inputs.clone() } else { ["(connect OBS to list inputs)"] }
+                    let tts_idx: u64 = 0u64
+                    let mic_idx: u64 = 0u64
+                    for ii in 0..s.obs_inputs.len() {
+                        if (s.obs_inputs[ii] == s.obs_tts_input) { tts_idx = ii }
+                        if (s.obs_inputs[ii] == s.obs_mic_input) { mic_idx = ii }
+                    }
+                    v.text("ot_l", "TTS Input:", muted_st)
+                    tc_kit.dropdown(mut v, "ot_dd", inp_opts.view_of(), tts_idx, s.open_obs_tts_dd, 190.0, .ToggleObsTtsInputDd) { idx => DesktopMsg.PickObsTtsInput(idx) }
+                    v.text("om_l", "Mic Input:", muted_st)
+                    tc_kit.dropdown(mut v, "om_dd", inp_opts.view_of(), mic_idx, s.open_obs_mic_dd, 190.0, .ToggleObsMicInputDd) { idx => DesktopMsg.PickObsMicInput(idx) }
+                }
+                v.row("obs_sync_r", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.toggle(mut v, "oms", "Bidirectional Mic-Mute Sync (fail-open on disconnect)", s.obs_mic_sync_enabled, .ToggleObsMicSync)
+                    if (s.obs_mic_manual_override) {
+                        tc_kit.badge(mut v, "omo", "Manual Override Active", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                    }
+                }
             }
         }
         .StreamerBot => {

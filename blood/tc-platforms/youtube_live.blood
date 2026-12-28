@@ -3,6 +3,8 @@ namespace tc_platforms
 // Live YouTube Live Chat InnerTube polling connector.
 // Fetches the live watch page (e.g. https://www.youtube.com/@handle/live or video ID/URL),
 // extracts INNERTUBE_API_KEY + initial live chat continuation, and polls youtubei/v1/live_chat/get_live_chat.
+// Supports SuperChat amount/currency parsing, SuperStickers, Memberships, custom emoji spans,
+// TLS 1.2/1.3 via tc_tls.https_request, and exponential backoff auto-reconnect.
 
 @derive(Eq, Show)
 pub struct YouTubeLiveConfig {
@@ -44,19 +46,88 @@ pub fn extract_innertube_params(html: str) -> (str, str) {
     (api_key, cont)
 }
 
-fn extract_runs_text(cur: std.json.Cursor, key: str) -> str {
+// Parses YouTube purchase strings like "$10.00", "€25.50", "£5", "¥1000", "CA$12.50" -> (amount, currency).
+pub fn parse_youtube_purchase_amount(raw: str) -> (f64, str) {
+    let s = raw.trim()
+    if (s.is_empty()) { return (1.0, "USD") }
+    let n = s.len()
+    let start: u64 = 0
+    let found_num = false
+    for i in 0..n {
+        let b = s.byte(i)
+        if (b >= '0' && b <= '9') {
+            start = i
+            found_num = true
+            break
+        }
+    }
+    if (!found_num) { return (1.0, s) }
+    let end_pos = start
+    while (end_pos < n) {
+        let b = s.byte(end_pos)
+        if ((b >= '0' && b <= '9') || b == '.' || b == ',') {
+            end_pos += 1
+        } else {
+            break
+        }
+    }
+    let num_raw = s[start..end_pos].clone().replace(",", "")
+    let val = std.num.parse_f64(num_raw) ?? 1.0
+    if (val <= 0.0) { val = 1.0 }
+    let prefix = s[0..start].trim()
+    let suffix = if (end_pos < n) { s[end_pos..n].trim() } else { "" }
+    let raw_cur = if (!prefix.is_empty()) { prefix } else { suffix }
+    let currency = if (raw_cur == "$" || raw_cur == "US$") {
+        "dollars"
+    } else if (raw_cur == "€") {
+        "euros"
+    } else if (raw_cur == "£") {
+        "pounds"
+    } else if (raw_cur == "¥") {
+        "yen"
+    } else if (raw_cur.is_empty()) {
+        "USD"
+    } else {
+        raw_cur
+    }
+    (val, currency)
+}
+
+fn extract_runs_text_and_emotes(cur: std.json.Cursor, key: str) -> (str, Vec<tc_chat.EmoteSpan>) {
+    let spans: Vec<tc_chat.EmoteSpan> = []
     let runs_opt: Option<std.json.Cursor> = try { .Some(cur.field(key)?.field("runs")?) } catch { _ => .None }
-    let .Some(runs) = runs_opt else { return "" }
+    let .Some(runs) = runs_opt else { return ("", spans) }
     let out = std.bytes.Bytes.with_capacity(64)
+    let rune_pos: i64 = 0
     let idx: u64 = 0
     while (idx < 64) {
         let item_opt: Option<std.json.Cursor> = try { .Some(runs.index(idx)?) } catch { _ => .None }
         let .Some(item) = item_opt else { break }
+        let emoji_opt: Option<std.json.Cursor> = try { .Some(item.field("emoji")?) } catch { _ => .None }
+        if (emoji_opt is .Some(em)) {
+            let eid = try { em.field("emojiId")?.as_str()? } catch { _ => "" }
+            let sc0 = try { em.field("shortcuts")?.index(0)?.as_str()? } catch { _ => "" }
+            let tok = if (!sc0.is_empty()) { sc0 } else if (!eid.is_empty()) { eid.clone() } else { ":emoji:" }
+            let tlen = tok.len().to_i64()
+            out.push_str(tok)
+            spans.push(tc_chat.EmoteSpan {
+                start: rune_pos
+                end: rune_pos + tlen
+                id: eid
+                name: tok
+            })
+            rune_pos += tlen
+            idx += 1
+            continue
+        }
         let txt_opt: Option<str> = try { .Some(item.field("text")?.as_str()?) } catch { _ => .None }
-        if (txt_opt is .Some(t)) { out.push_str(t) }
+        if (txt_opt is .Some(t)) {
+            out.push_str(t)
+            rune_pos += t.len().to_i64()
+        }
         idx += 1
     }
-    out.to_str() ?? ""
+    (out.to_str() ?? "", spans)
 }
 
 // Parses YouTube InnerTube get_live_chat JSON -> (events, next_continuation).
@@ -93,30 +164,54 @@ pub fn parse_youtube_chat_response(raw_json: [u8]) -> (Vec<tc_chat.Event>, str) 
             if (item_opt is .Some(item)) {
                 let txt_r: Option<std.json.Cursor> = try { .Some(item.field("liveChatTextMessageRenderer")?) } catch { _ => .None }
                 let paid_r: Option<std.json.Cursor> = try { .Some(item.field("liveChatPaidMessageRenderer")?) } catch { _ => .None }
+                let stick_r: Option<std.json.Cursor> = try { .Some(item.field("liveChatPaidStickerRenderer")?) } catch { _ => .None }
                 let mem_r: Option<std.json.Cursor> = try { .Some(item.field("liveChatMembershipItemRenderer")?) } catch { _ => .None }
                 if (txt_r is .Some(r)) {
                     let id = try { r.field("id")?.as_str()? } catch { _ => "" }
                     let author = try { r.field("authorName")?.field("simpleText")?.as_str()? } catch { _ => "yt_user" }
-                    let text = extract_runs_text(r, "message")
+                    let uid = try { r.field("authorExternalChannelId")?.as_str()? } catch { _ => "" }
+                    let (text, spans) = extract_runs_text_and_emotes(r, "message")
                     if (!text.is_empty()) {
                         events.push(tc_chat.Event {
                             id: id, platform: "youtube", kind: .Message
-                            user_name: author.clone(), display_name: author, text: text
+                            user_id: uid, user_name: author.clone(), display_name: author
+                            text: text, emote_spans: spans
                         })
                     }
                 } else if (paid_r is .Some(r)) {
                     let id = try { r.field("id")?.as_str()? } catch { _ => "" }
                     let author = try { r.field("authorName")?.field("simpleText")?.as_str()? } catch { _ => "yt_supporter" }
+                    let uid = try { r.field("authorExternalChannelId")?.as_str()? } catch { _ => "" }
                     let amt_s = try { r.field("purchaseAmountText")?.field("simpleText")?.as_str()? } catch { _ => "" }
-                    let text = extract_runs_text(r, "message")
-                    let full = if (amt_s.is_empty()) { text } else { "${amt_s}: ${text}" }
-                    events.push(make_youtube_superchat(id, author, full, 1.0, "USD"))
+                    let (amt_val, amt_cur) = parse_youtube_purchase_amount(amt_s)
+                    let (text, spans) = extract_runs_text_and_emotes(r, "message")
+                    let ev = make_youtube_superchat(id, author, text, amt_val, amt_cur)
+                    ev.user_id = uid
+                    ev.emote_spans = spans
+                    events.push(ev)
+                } else if (stick_r is .Some(r)) {
+                    let id = try { r.field("id")?.as_str()? } catch { _ => "" }
+                    let author = try { r.field("authorName")?.field("simpleText")?.as_str()? } catch { _ => "yt_supporter" }
+                    let uid = try { r.field("authorExternalChannelId")?.as_str()? } catch { _ => "" }
+                    let amt_s = try { r.field("purchaseAmountText")?.field("simpleText")?.as_str()? } catch { _ => "" }
+                    let (amt_val, amt_cur) = parse_youtube_purchase_amount(amt_s)
+                    let sticker_lbl = try { r.field("sticker")?.field("accessibility")?.field("accessibilityData")?.field("label")?.as_str()? } catch { _ => "Super Sticker" }
+                    events.push(tc_chat.Event {
+                        id: id, platform: "youtube", kind: .SuperSticker
+                        user_id: uid, user_name: author.clone(), display_name: author
+                        text: sticker_lbl.clone(), item_name: sticker_lbl
+                        amount: amt_val, currency: amt_cur
+                    })
                 } else if (mem_r is .Some(r)) {
                     let id = try { r.field("id")?.as_str()? } catch { _ => "" }
                     let author = try { r.field("authorName")?.field("simpleText")?.as_str()? } catch { _ => "yt_member" }
+                    let uid = try { r.field("authorExternalChannelId")?.as_str()? } catch { _ => "" }
+                    let (hdr_txt, _) = extract_runs_text_and_emotes(r, "headerPrimaryText")
+                    let (sub_txt, _) = extract_runs_text_and_emotes(r, "headerSubtext")
+                    let msg_txt = if (!hdr_txt.is_empty()) { hdr_txt } else if (!sub_txt.is_empty()) { sub_txt } else { "New channel member!" }
                     events.push(tc_chat.Event {
                         id: id, platform: "youtube", kind: .Sub
-                        user_name: author.clone(), display_name: author, text: "New channel member!"
+                        user_id: uid, user_name: author.clone(), display_name: author, text: msg_txt
                     })
                 }
             }
@@ -126,75 +221,136 @@ pub fn parse_youtube_chat_response(raw_json: [u8]) -> (Vec<tc_chat.Event>, str) 
     (events, next_cont)
 }
 
-pub fn run_youtube_live(
+fn fetch_yt_text(url: str) -> Result<str, str> needs { http.Client, tc_tls.TlsSys } {
+    if (url.starts_with("https://")) {
+        let resp = tc_tls.https_request("GET", url, "", "", 8000)?
+        if (resp.status >= 200 && resp.status < 300) {
+            return .Ok(resp.body)
+        }
+        return .Err("HTTP ${resp.status}")
+    }
+    let html_resp = http.Client.execute(http.ClientRequest.get(url)) catch {
+        err => return .Err("${err}")
+    }
+    let html_ok = html_resp.filter_status_ok() catch {
+        err => return .Err("${err}")
+    }
+    let txt = html_ok.text() catch {
+        err => return .Err("${err}")
+    }
+    .Ok(txt)
+}
+
+fn post_yt_json(url: str, body: str) -> Result<Vec<u8>, str> needs { http.Client, tc_tls.TlsSys } {
+    if (url.starts_with("https://")) {
+        let resp = tc_tls.https_request("POST", url, "Content-Type: application/json\r\n", body, 8000)?
+        if (resp.status >= 200 && resp.status < 300) {
+            return .Ok(std.bytes.of_str(resp.body))
+        }
+        return .Err("HTTP ${resp.status}")
+    }
+    let req = http.ClientRequest.post(url).with_text_body(body)
+    let pr = http.Client.execute(req) catch { err => return .Err("${err}") }
+    let ok = pr.filter_status_ok() catch { err => return .Err("${err}") }
+    let raw = ok.bytes()
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { out.push(b) }
+    .Ok(out)
+}
+
+fn run_youtube_session_once(
     cfg: YouTubeLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
     on_status: |bool, str| -> (),
     on_event: |tc_chat.Event| -> (),
-) needs { http.Client, std.sys.Clock } {
+) -> bool needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
     let url = normalize_youtube_live_url(cfg.base_url, cfg.channel_or_url)
     if (url.is_empty()) {
         on_status(false, "YouTube channel/URL is empty")
-        return
+        return false
     }
     on_status(false, "Discovering YouTube live chat...")
-    let html_resp = http.Client.execute(http.ClientRequest.get(url)) catch {
-        err => {
+    let html = match (fetch_yt_text(url)) {
+        .Ok(h) => h
+        .Err(err) => {
             on_status(false, "YouTube fetch failed: ${err}")
-            return
-        }
-    }
-    let html_ok = html_resp.filter_status_ok() catch {
-        err => {
-            on_status(false, "YouTube HTTP error: ${err}")
-            return
-        }
-    }
-    let html = html_ok.text() catch {
-        err => {
-            on_status(false, "YouTube body decode failed: ${err}")
-            return
+            return false
         }
     }
     let (api_key, cont) = extract_innertube_params(html)
     if (api_key.is_empty() || cont.is_empty()) {
         on_status(false, "No active YouTube live chat found at ${cfg.channel_or_url}")
-        return
+        return false
     }
     on_status(true, "Connected YouTube Live (${cfg.channel_or_url})")
     let first_poll = true
-    while (!stop_flag.load(.Relaxed) && !cont.is_empty()) {
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed) && !cont.is_empty()) {
         let ep = "${cfg.base_url}/youtubei/v1/live_chat/get_live_chat?key=${api_key}"
         let body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\"}},\"continuation\":\"${cont}\"}"
-        let req = http.ClientRequest.post(ep).with_text_body(body)
-        let pr = http.Client.execute(req) catch { _ => break }
-        let ok = pr.filter_status_ok() catch { _ => break }
-        let raw = ok.bytes()
-        let (evs, next_c) = parse_youtube_chat_response(raw)
+        let raw = match (post_yt_json(ep, body)) {
+            .Ok(b) => b
+            .Err(err) => {
+                on_status(false, "YouTube poll error: ${err}")
+                return true
+            }
+        }
+        let (evs, next_c) = parse_youtube_chat_response(raw.view_of())
         if (!first_poll) {
             for ev in evs { on_event(ev) }
         }
         first_poll = false
         if (!next_c.is_empty()) { cont = next_c }
-        for _ in 0..25 {
-            if (stop_flag.load(.Relaxed)) { break }
-            std.sys.Clock.sleep(std.time.millis(100))
+        if (!sleep_cancelable(2500u64, stop_flag, global_stop)) {
+            break
         }
     }
     on_status(false, "Disconnected YouTube Live")
+    true
 }
 
-test "youtube innertube param extractor and live chat parser" {
+pub fn run_youtube_live(
+    cfg: YouTubeLiveConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    on_status: |bool, str| -> (),
+    on_event: |tc_chat.Event| -> (),
+) needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
+    let sup = BackoffSupervisor.new(1000u64, 30000u64)
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        let had = run_youtube_session_once(cfg, stop_flag, global_stop, on_status, on_event)
+        if (stop_flag.load(.Relaxed) || global_stop.load(.Relaxed)) { break }
+        if (had) { sup.reset() }
+        let delay = sup.next_delay_ms()
+        on_status(false, "YouTube reconnecting in ${delay / 1000u64}s (attempt ${sup.attempts})...")
+        if (!sleep_cancelable(delay, stop_flag, global_stop)) { break }
+    }
+}
+
+test "youtube purchase amount parser, stickers, memberships, and emoji spans" {
+    let (a1, c1) = parse_youtube_purchase_amount("$10.00")
+    assert a1 == 10.0 && c1 == "dollars"
+    let (a2, c2) = parse_youtube_purchase_amount("€25.50")
+    assert a2 == 25.5 && c2 == "euros"
+    let (a3, c3) = parse_youtube_purchase_amount("£5")
+    assert a3 == 5.0 && c3 == "pounds"
+    let (a4, c4) = parse_youtube_purchase_amount("¥1,000")
+    assert a4 == 1000.0 && c4 == "yen"
+    let (a5, c5) = parse_youtube_purchase_amount("CA$12.50")
+    assert a5 == 12.5 && c5 == "CA$"
+
     let html = "...\"INNERTUBE_API_KEY\":\"AIzaTestKey123\"...\"reloadContinuationData\":{\"continuation\":\"CONT_ABC\"}..."
     let (k, c) = extract_innertube_params(html)
     assert k == "AIzaTestKey123" && c == "CONT_ABC"
 
     let sample = """
-{"continuationContents":{"liveChatContinuation":{"continuations":[{"timedContinuationData":{"continuation":"NEXT_123"}}],"actions":[{"addChatItemAction":{"item":{"liveChatTextMessageRenderer":{"id":"yt-1","authorName":{"simpleText":"Alice"},"message":{"runs":[{"text":"Hello YT!"}]}}}}},{"addChatItemAction":{"item":{"liveChatPaidMessageRenderer":{"id":"yt-2","authorName":{"simpleText":"Bob"},"purchaseAmountText":{"simpleText":"$10.00"},"message":{"runs":[{"text":"Keep going!"}]}}}}}]}}}
+{"continuationContents":{"liveChatContinuation":{"continuations":[{"timedContinuationData":{"continuation":"NEXT_123"}}],"actions":[{"addChatItemAction":{"item":{"liveChatTextMessageRenderer":{"id":"yt-1","authorName":{"simpleText":"Alice"},"message":{"runs":[{"text":"Hi "},{"emoji":{"emojiId":"em1","shortcuts":[":wave:"]}}]}}}}},{"addChatItemAction":{"item":{"liveChatPaidMessageRenderer":{"id":"yt-2","authorName":{"simpleText":"Bob"},"purchaseAmountText":{"simpleText":"€20.00"},"message":{"runs":[{"text":"Keep going!"}]}}}}},{"addChatItemAction":{"item":{"liveChatPaidStickerRenderer":{"id":"yt-3","authorName":{"simpleText":"Carol"},"purchaseAmountText":{"simpleText":"$5.00"},"sticker":{"accessibility":{"accessibilityData":{"label":"Cool Cat"}}}}}}},{"addChatItemAction":{"item":{"liveChatMembershipItemRenderer":{"id":"yt-4","authorName":{"simpleText":"Dan"},"headerPrimaryText":{"runs":[{"text":"Member for 6 months"}]}}}}}]}}}
 """
     let (evs, next_c) = parse_youtube_chat_response(std.bytes.of_str(sample).view_of())
     assert next_c == "NEXT_123"
-    assert evs.len() == 2
-    assert evs[0].user_name == "Alice" && evs[0].text == "Hello YT!"
-    assert evs[1].kind == .SuperChat && evs[1].text == "$10.00: Keep going!"
+    assert evs.len() == 4
+    assert evs[0].text == "Hi :wave:" && evs[0].emote_spans.len() == 1 && evs[0].emote_spans[0].name == ":wave:"
+    assert evs[1].kind == .SuperChat && evs[1].amount == 20.0 && evs[1].currency == "euros"
+    assert evs[2].kind == .SuperSticker && evs[2].amount == 5.0 && evs[2].currency == "dollars" && evs[2].item_name == "Cool Cat"
+    assert evs[3].kind == .Sub && evs[3].text == "Member for 6 months"
 }

@@ -1,7 +1,9 @@
 namespace tc_platforms
 
-// Live Kick Pusher WebSocket connector (wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9).
+// Live Kick Pusher WebSocket connector using OS-native tc_tls (TLS 1.2 + 1.3):
+//   wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=8.4.0-rc2&flash=false
 // Supports slug, https://kick.com/<slug>, slug#chatroom_id, or numeric chatroom ID.
+// Includes exponential backoff auto-reconnect (1s -> 30s) and emote/sub/gift/raid parsing.
 
 pub const DEFAULT_KICK_PUSHER_WS: str = "wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=8.4.0-rc2&flash=false"
 
@@ -45,12 +47,28 @@ pub fn normalize_kick_channel(raw: str) -> (str, i64) {
     (std.text.ascii_lower_str(s), 0)
 }
 
-pub fn resolve_kick_chatroom_id(api_base: str, slug: str) -> i64 needs { http.Client } {
+pub fn resolve_kick_chatroom_id(api_base: str, slug: str) -> i64 needs { http.Client, tc_tls.TlsSys } {
     let url = "${api_base}/api/v2/channels/${slug}"
-    let resp = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return 0 }
-    let ok = resp.filter_status_ok() catch { _ => return 0 }
-    let raw = ok.bytes()
-    let cur = std.json.Cursor.new(raw)
+    let raw_bytes: Vec<u8> = if (url.starts_with("https://")) {
+        match (tc_tls.https_request("GET", url, "", "", 8000)) {
+            .Ok(resp) => {
+                if (resp.status >= 200 && resp.status < 300) {
+                    std.bytes.of_str(resp.body)
+                } else {
+                    return 0
+                }
+            }
+            .Err(_) => return 0
+        }
+    } else {
+        let resp = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return 0 }
+        let ok = resp.filter_status_ok() catch { _ => return 0 }
+        let b = ok.bytes()
+        let out: Vec<u8> = Vec.with_capacity(b.len())
+        for x in b { out.push(x) }
+        out
+    }
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
     let id_opt: Option<u64> = try { .Some(cur.field("chatroom")?.field("id")?.as_u64()?) } catch { _ => .None }
     if (id_opt is .Some(n)) { n.to_i64() } else { 0 }
 }
@@ -64,34 +82,82 @@ pub fn parse_kick_pusher_frame(raw_json: str) -> Option<tc_chat.Event> {
         let id = try { inner.field("id")?.as_str()? } catch { _ => "" }
         let content = try { inner.field("content")?.as_str()? } catch { _ => return .None }
         let sender = try { inner.field("sender")?.field("username")?.as_str()? } catch { _ => "kick_user" }
-        return .Some(parse_kick_message(id, sender, content))
+        let sender_id = try {
+            let n = inner.field("sender")?.field("id")?.as_u64()?
+            "${n}"
+        } catch { _ => "" }
+        let ev = parse_kick_message(id, sender, content)
+        ev.user_id = sender_id
+        return .Some(ev)
+    }
+    if (ev_name.contains("SubscriptionEvent")) {
+        let user = try { inner.field("username")?.as_str()? } catch { _ => "kick_sub" }
+        let months = (try { inner.field("months")?.as_u64()? } catch { _ => 1u64 }).to_i64()
+        let txt = if (months > 1) { "${user} resubscribed for ${months} months!" } else { "${user} subscribed on Kick!" }
+        return .Some(tc_chat.Event {
+            id: "ks-${user}-${months}"
+            platform: "kick"
+            kind: if (months > 1) { .Resub } else { .Sub }
+            user_name: user.clone()
+            display_name: user
+            months: months
+            text: txt
+        })
     }
     if (ev_name.contains("GiftedSubscriptionsEvent")) {
         let gifter = try { inner.field("gifter_username")?.as_str()? } catch { _ => "kick_gifter" }
-        let cnt = try { inner.field("gifted_usernames")?.index(0)?.as_str()? } catch { _ => "" }
-        let txt = if (cnt.is_empty()) { "${gifter} gifted subscriptions!" } else { "${gifter} gifted a sub to ${cnt}!" }
+        let recip = try { inner.field("gifted_usernames")?.index(0)?.as_str()? } catch { _ => "" }
+        let cnt: i64 = 0
+        for gi in 0..100u64 {
+            let has_item: Option<str> = try { .Some(inner.field("gifted_usernames")?.index(gi)?.as_str()?) } catch { _ => .None }
+            if (has_item is .Some(_)) { cnt += 1 } else { break }
+        }
+        if (cnt <= 0) { cnt = 1 }
+        let txt = if (cnt > 1) {
+            "${gifter} gifted ${cnt} subscriptions!"
+        } else if (!recip.is_empty()) {
+            "${gifter} gifted a sub to ${recip}!"
+        } else {
+            "${gifter} gifted a subscription!"
+        }
         return .Some(tc_chat.Event {
-            id: "kg-${gifter}"
+            id: "kg-${gifter}-${cnt}"
             platform: "kick"
-            kind: .Sub
+            kind: .GiftSub
             user_name: gifter.clone()
             display_name: gifter
+            recipient: recip
+            count: cnt
             text: txt
+        })
+    }
+    if (ev_name.contains("StreamHostEvent")) {
+        let host = try { inner.field("host_username")?.as_str()? } catch { _ => "kick_host" }
+        let viewers = (try { inner.field("number_viewers")?.as_u64()? } catch { _ => 1u64 }).to_i64()
+        return .Some(tc_chat.Event {
+            id: "kh-${host}-${viewers}"
+            platform: "kick"
+            kind: .Raid
+            user_name: host.clone()
+            display_name: host
+            count: viewers
+            text: "${host} hosted with ${viewers} viewers!"
         })
     }
     .None
 }
 
-pub fn run_kick_live(
+fn run_kick_session_once(
     cfg: KickLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
     on_status: |bool, str| -> (),
     on_event: |tc_chat.Event| -> (),
-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+) -> bool needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
     let (slug, chatroom_id) = normalize_kick_channel(cfg.channel)
     if (slug.is_empty()) {
         on_status(false, "Kick channel is empty")
-        return
+        return false
     }
     if (chatroom_id <= 0) {
         on_status(false, "Resolving Kick chatroom for ${slug}...")
@@ -99,85 +165,73 @@ pub fn run_kick_live(
     }
     if (chatroom_id <= 0) {
         on_status(false, "Could not resolve Kick chatroom_id for ${slug} (try slug#chatroom_id)")
-        return
+        return false
     }
-    on_status(false, "Connecting Kick #${slug} (${chatroom_id})...")
-    let dial_cfg = http.WsDialConfig {
-        allow_insecure: cfg.pusher_ws_url.starts_with("ws://")
-        allow_private_ips: cfg.pusher_ws_url.contains("127.0.0.1") || cfg.pusher_ws_url.contains("localhost")
-        connect_timeout_ms: 8000u64
-    }
-    let ws = http.WsConn.connect(cfg.pusher_ws_url, [], .None, dial_cfg) catch {
-        err => {
-            on_status(false, "Kick WS connect failed: ${err}")
-            return
+    on_status(false, "Connecting Kick TLS #${slug} (${chatroom_id})...")
+    let ws = match (tc_tls.TlsWsClient.connect(cfg.pusher_ws_url, [], 8000)) {
+        .Ok(c) => c
+        .Err(err) => {
+            on_status(false, "Kick TLS WS connect failed: ${err}")
+            return false
         }
     }
-    let closed_cleanly = false
-    errdefer {
-        if (!closed_cleanly) {
-            http.WsConn.abort(move ws)
-        }
-    }
+    defer ws.close()
+
     let sub_msg = "{\"event\":\"pusher:subscribe\",\"data\":{\"auth\":\"\",\"channel\":\"chatrooms.${chatroom_id}.v2\"}}"
-    let dl0 = http.read_deadline(std.sys.Clock.now(), 3000u64)
-    ws.send_text(sub_msg, dl0) catch {
-        err => {
-            on_status(false, "Kick subscribe failed: ${err}")
-            closed_cleanly = true
-            http.WsConn.abort(move ws)
-            return
-        }
+    if (!ws.send_text(sub_msg)) {
+        on_status(false, "Kick subscribe failed")
+        return false
     }
     on_status(true, "Connected Kick #${slug} (room ${chatroom_id})")
 
-    while (!stop_flag.load(.Relaxed)) {
-        let dl = http.read_deadline(std.sys.Clock.now(), 250u64)
-        let ev_opt: Option<http.WsEvent> = try {
-            ws.next_event(dl)?
-        } catch {
-            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
-            err => {
-                on_status(false, "Kick disconnected (#${slug}): ${err}")
-                closed_cleanly = true
-                http.WsConn.abort(move ws)
-                return
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        match (ws.recv(250)) {
+            .Timeout => continue
+            .Text(raw) => {
+                if (raw.contains("pusher:ping")) {
+                    let _ = ws.send_text("{\"event\":\"pusher:pong\",\"data\":{}}")
+                    continue
+                }
+                if (parse_kick_pusher_frame(raw) is .Some(chat_ev)) {
+                    on_event(chat_ev)
+                }
             }
-        }
-        if (ev_opt is .Some(ev)) {
-            match (ev) {
-                .Message(msg) => {
-                    if (msg is .Text(raw)) {
-                        if (raw.contains("pusher:ping")) {
-                            let pdl = http.read_deadline(std.sys.Clock.now(), 2000u64)
-                            ws.send_text("{\"event\":\"pusher:pong\",\"data\":{}}", pdl) catch { _ => () }
-                            continue
-                        }
-                        if (parse_kick_pusher_frame(raw) is .Some(chat_ev)) {
-                            on_event(chat_ev)
-                        }
-                    }
-                }
-                .Ping(data) => {
-                    let pdl = http.read_deadline(std.sys.Clock.now(), 2000u64)
-                    ws.send_pong(data.view_of(), pdl) catch { _ => () }
-                }
-                .Closed(_) => {
-                    on_status(false, "Kick closed (#${slug})")
-                    closed_cleanly = true
-                    http.WsConn.abort(move ws)
-                    return
-                }
-                _ => ()
+            .Ping(_) => continue
+            .Pong(_) => continue
+            .Binary(_) => continue
+            .Closed(reason) => {
+                on_status(false, "Kick closed (#${slug}): ${reason}")
+                return true
+            }
+            .Error(err) => {
+                on_status(false, "Kick error (#${slug}): ${err}")
+                return true
             }
         }
     }
-    closed_cleanly = true
-    http.WsConn.close(move ws, http.WsClose.normal(), 1500u64)
     on_status(false, "Disconnected Kick #${slug}")
+    true
 }
 
-test "kick channel normalizer and pusher frame parser" {
+pub fn run_kick_live(
+    cfg: KickLiveConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    on_status: |bool, str| -> (),
+    on_event: |tc_chat.Event| -> (),
+) needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
+    let sup = BackoffSupervisor.new(1000u64, 30000u64)
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        let had = run_kick_session_once(cfg, stop_flag, global_stop, on_status, on_event)
+        if (stop_flag.load(.Relaxed) || global_stop.load(.Relaxed)) { break }
+        if (had) { sup.reset() }
+        let delay = sup.next_delay_ms()
+        on_status(false, "Kick reconnecting in ${delay / 1000u64}s (attempt ${sup.attempts})...")
+        if (!sleep_cancelable(delay, stop_flag, global_stop)) { break }
+    }
+}
+
+test "kick channel normalizer and pusher frame parser (emotes, sub, gift, raid)" {
     let (s1, id1) = normalize_kick_channel("https://kick.com/MyStreamer")
     assert s1 == "mystreamer" && id1 == 0
     let (s2, id2) = normalize_kick_channel("mystreamer#123456")
@@ -185,7 +239,19 @@ test "kick channel normalizer and pusher frame parser" {
     let (s3, id3) = normalize_kick_channel("987654")
     assert s3 == "987654" && id3 == 987654
 
-    let frame = "{\"event\":\"App\\\\Events\\\\ChatMessageEvent\",\"data\":\"{\\\"id\\\":\\\"m1\\\",\\\"content\\\":\\\"hi [emote:77:KEKW]\\\",\\\"sender\\\":{\\\"username\\\":\\\"Alice\\\"}}\"}"
+    let frame = "{\"event\":\"App\\\\Events\\\\ChatMessageEvent\",\"data\":\"{\\\"id\\\":\\\"m1\\\",\\\"content\\\":\\\"hi [emote:77:KEKW]\\\",\\\"sender\\\":{\\\"id\\\":99,\\\"username\\\":\\\"Alice\\\"}}\"}"
     let .Some(ev) = parse_kick_pusher_frame(frame) else { assert false; return }
-    assert ev.platform == "kick" && ev.user_name == "Alice" && ev.text == "hi KEKW"
+    assert ev.platform == "kick" && ev.user_name == "Alice" && ev.text == "hi KEKW" && ev.emote_spans.len() == 1 && ev.user_id == "99"
+
+    let sub_fr = "{\"event\":\"App\\\\Events\\\\SubscriptionEvent\",\"data\":\"{\\\"username\\\":\\\"Bob\\\",\\\"months\\\":3}\"}"
+    let .Some(sev) = parse_kick_pusher_frame(sub_fr) else { assert false; return }
+    assert sev.kind == .Resub && sev.months == 3
+
+    let gift_fr = "{\"event\":\"App\\\\Events\\\\GiftedSubscriptionsEvent\",\"data\":\"{\\\"gifter_username\\\":\\\"Carol\\\",\\\"gifted_usernames\\\":[\\\"Dan\\\",\\\"Eve\\\"]}\"}"
+    let .Some(gev) = parse_kick_pusher_frame(gift_fr) else { assert false; return }
+    assert gev.kind == .GiftSub && gev.count == 2 && gev.recipient == "Dan"
+
+    let host_fr = "{\"event\":\"App\\\\Events\\\\StreamHostEvent\",\"data\":\"{\\\"host_username\\\":\\\"Zed\\\",\\\"number_viewers\\\":42}\"}"
+    let .Some(hev) = parse_kick_pusher_frame(host_fr) else { assert false; return }
+    assert hev.kind == .Raid && hev.count == 42
 }

@@ -45,11 +45,12 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     v.stack("root", ui.Box.fill().with_style(root_st)) { mut v =>
         v.col("shell", ui.Box.fill()) { mut v =>
             v.row("topbar", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(nav_st)) { mut v =>
-                v.row("ptiles", ui.Box.row(4.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
-                    for p in s.platforms {
-                        tc_kit.platform_tile(mut v, "pt_${p.id}", p.id, p.connected)
-                    }
+            v.row("ptiles", ui.Box.row(4.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                for pi in 0..s.platforms.len() {
+                    let p = s.platforms[pi]
+                    tc_kit.platform_tile_btn(mut v, "pt_${p.id}", p.id, p.conn_state, .OpenPlatformSettings(pi))
                 }
+            }
                 let sep_st = v.style(ui.Style { bg: .Some(tc_kit.border()) })
                 v.rect("tsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep_st })
                 let tabs: Vec<PrimaryTab> = [.Dashboard, .Bot, .Viewers, .Logs, .Settings]
@@ -57,7 +58,13 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     tc_kit.btn(mut v, t.key(), t.label(), .NavTab, .Some(primary_tab_icon(t)), t == s.active_tab, .SelectTab(t))
                 }
                 v.space()
-                let mic_lbl = if (s.mic_muted) { "Mic Off" } else { "Mic ON" }
+                let mic_lbl = if (s.mic_muted) {
+                    "Mic Off"
+                } else if (s.obs_mic_manual_override) {
+                    "Mic ON (OBS Override)"
+                } else {
+                    "Mic ON"
+                }
                 let mic_ic: tc_kit.IconKind = if (s.mic_muted) { .MicOff } else { .Mic }
                 tc_kit.btn(mut v, "mic_btn", mic_lbl, if (s.mic_muted) { .Ghost } else { .SubTab }, .Some(mic_ic), !s.mic_muted, .ToggleMicMute)
                 v.text("vol_lbl", "Vol: ${(s.volume * 100.0).to_i32()}%", vol_lbl_st)
@@ -122,6 +129,7 @@ fn sync_server_state(
         st.overlay_chat_y = s.overlay_chat_y
         st.overlay_chat_w = s.overlay_chat_w
         st.actions_summary = acts
+        st.tiktok_likes_mode = s.likes_mode_idx
     }
 }
 
@@ -587,6 +595,16 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     ok = save_shot_ppm(mut sh, demo, out_dir, "dashboard", width, height) && ok
     demo.active_tab = .Bot
     ok = save_shot_ppm(mut sh, demo, out_dir, "bot", width, height) && ok
+    demo.bot_sub = .ObsStudio
+    demo.obs_connected = true
+    demo.obs_status = "OBS connected (ws://127.0.0.1:4455)"
+    demo.obs_scenes = ["Main", "Gaming", "BRB"]
+    demo.obs_scene = "Main"
+    demo.obs_inputs = ["GoXLR Mic", "TownCrier TTS", "Desktop Audio"]
+    demo.obs_mic_input = "GoXLR Mic"
+    demo.obs_tts_input = "TownCrier TTS"
+    ok = save_shot_ppm(mut sh, demo, out_dir, "bot_obs", width, height) && ok
+    demo.bot_sub = .ActionsSteps
     demo.active_tab = .Viewers
     ok = save_shot_ppm(mut sh, demo, out_dir, "viewers", width, height) && ok
     demo.active_tab = .Logs
@@ -699,6 +717,7 @@ pub fn main() -> u8 {
         let saved_vars = load_bot_vars_from_db(db_path)
 
         let ls = lang_list()
+        let tw_bot_oauth = tc_secrets.get_secret(tc_secrets.KEY_TWITCH_BOT_OAUTH) ?? ""
         let deepl_k = tc_secrets.get_secret(tc_secrets.KEY_DEEPL_API_KEY) ?? ""
         let google_k = tc_secrets.get_secret(tc_secrets.KEY_GOOGLE_API_KEY) ?? ""
         let libre_k = tc_secrets.get_secret(tc_secrets.KEY_LIBRE_API_KEY) ?? ""
@@ -736,6 +755,7 @@ pub fn main() -> u8 {
         let s = DesktopState.live_init(persisted, saved_feed, saved_viewers, saved_vars, discovered_plugins)
         // Hydrate secrets strictly in memory from OS keyring (never from plaintext JSON).
         if (s.platforms.len() > 0) { s.platforms[0].oauth_token = tw_oauth }
+        s.twitch_bot_oauth = tw_bot_oauth
         s.obs_password = obs_pw
         s.remote_bearer = saved_bearer
         s.deepl_api_key = deepl_k
@@ -769,6 +789,8 @@ pub fn main() -> u8 {
         let obs_cmd_tx = obs_cmd_ch.sink()
         let tw_ctrl_ch = std.sync.Channel.new<Option<tc_platforms.TwitchLiveConfig>>(8)
         let tw_ctrl_tx = tw_ctrl_ch.sink()
+        let tw_es_ctrl_ch = std.sync.Channel.new<Option<tc_platforms.TwitchEventSubConfig>>(8)
+        let tw_es_ctrl_tx = tw_es_ctrl_ch.sink()
         let tw_out_ch = std.sync.Channel.new<str>(32)
         let tw_out_tx = tw_out_ch.sink()
         let yt_ctrl_ch = std.sync.Channel.new<Option<tc_platforms.YouTubeLiveConfig>>(8)
@@ -974,11 +996,11 @@ pub fn main() -> u8 {
                     match (tw_ctrl_ch.try_recv()) {
                         .Ok(.Some(cfg)) => {
                             tw_stop.store(false, .Release)
-                            tc_platforms.run_twitch_live(
-                                cfg, tw_stop, tw_out_ch,
+                            tc_platforms.run_twitch_live_supervised(
+                                cfg, tw_stop, stop_flag, tw_out_ch,
                                 { ok, detail => let _ = tw_ev.try_send(.PlatformStatus { platform: "twitch", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
-                                    let bdg = if (chat_ev.kind == .Cheer) { "${chat_ev.amount.to_i64()} BITS" } else if (chat_ev.kind == .Sub) { "SUB" } else { "" }
+                                    let bdg = if (chat_ev.kind == .Cheer) { "${chat_ev.amount.to_i64()} BITS" } else if (chat_ev.kind == .Sub || chat_ev.kind == .Resub) { "SUB" } else if (chat_ev.kind == .GiftSub) { "GIFT SUB" } else { "" }
                                     let _ = tw_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
@@ -990,6 +1012,28 @@ pub fn main() -> u8 {
                 }
                 std.sync.Sink.release(move tw_ev)
             }
+            let tw_es_task = fork {
+                let es_ev = std.sync.Sink.share(ev_tx)
+                while (!stop_flag.load(.Relaxed)) {
+                    match (tw_es_ctrl_ch.try_recv()) {
+                        .Ok(.Some(cfg)) => {
+                            tw_stop.store(false, .Release)
+                            tc_platforms.run_twitch_eventsub_live(
+                                cfg, tw_stop, stop_flag,
+                                { ok, detail => let _ = es_ev.try_send(.PlatformStatus { platform: "twitch", connected: ok, detail: detail.clone() }) },
+                                { chat_ev =>
+                                    let bdg = if (chat_ev.kind == .Cheer) { "${chat_ev.amount.to_i64()} BITS" } else if (chat_ev.kind == .Redemption) { "REDEEM" } else if (chat_ev.kind == .Follow) { "FOLLOW" } else if (chat_ev.kind == .Raid) { "RAID" } else if (chat_ev.kind == .GiftSub) { "GIFT SUB" } else { "SUB" }
+                                    let _ = es_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
+                                },
+                            )
+                        }
+                        .Ok(.None) => tw_stop.store(true, .Release)
+                        .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(50))
+                        .Err(.Closed) => break
+                    }
+                }
+                std.sync.Sink.release(move es_ev)
+            }
             let yt_task = fork {
                 let yt_ev = std.sync.Sink.share(ev_tx)
                 while (!stop_flag.load(.Relaxed)) {
@@ -997,10 +1041,10 @@ pub fn main() -> u8 {
                         .Ok(.Some(cfg)) => {
                             yt_stop.store(false, .Release)
                             tc_platforms.run_youtube_live(
-                                cfg, yt_stop,
+                                cfg, yt_stop, stop_flag,
                                 { ok, detail => let _ = yt_ev.try_send(.PlatformStatus { platform: "youtube", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
-                                    let bdg = if (chat_ev.kind == .SuperChat) { "SUPER CHAT" } else if (chat_ev.kind == .Sub) { "MEMBER" } else { "" }
+                                    let bdg = if (chat_ev.kind == .SuperChat) { "SUPER CHAT" } else if (chat_ev.kind == .SuperSticker) { "STICKER" } else if (chat_ev.kind == .Sub) { "MEMBER" } else { "" }
                                     let _ = yt_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
@@ -1019,10 +1063,10 @@ pub fn main() -> u8 {
                         .Ok(.Some(cfg)) => {
                             kk_stop.store(false, .Release)
                             tc_platforms.run_kick_live(
-                                cfg, kk_stop,
+                                cfg, kk_stop, stop_flag,
                                 { ok, detail => let _ = kk_ev.try_send(.PlatformStatus { platform: "kick", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
-                                    let bdg = if (chat_ev.kind == .Sub) { "GIFT SUB" } else { "" }
+                                    let bdg = if (chat_ev.kind == .GiftSub) { "GIFT SUB" } else if (chat_ev.kind == .Sub || chat_ev.kind == .Resub) { "SUB" } else if (chat_ev.kind == .Raid) { "HOST" } else { "" }
                                     let _ = kk_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
@@ -1041,10 +1085,10 @@ pub fn main() -> u8 {
                         .Ok(.Some(cfg)) => {
                             tt_stop.store(false, .Release)
                             tc_platforms.run_tiktok_live(
-                                cfg, tt_stop,
+                                cfg, tt_stop, stop_flag,
                                 { ok, detail => let _ = tt_ev.try_send(.PlatformStatus { platform: "tiktok", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
-                                    let bdg = if (chat_ev.kind == .Gift) { "GIFT" } else if (chat_ev.kind == .Follow) { "FOLLOW" } else { "" }
+                                    let bdg = if (chat_ev.kind == .Gift) { "GIFT" } else if (chat_ev.kind == .Follow) { "FOLLOW" } else if (chat_ev.kind == .Like) { "LIKE" } else { "" }
                                     let _ = tt_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
@@ -1063,9 +1107,9 @@ pub fn main() -> u8 {
                         .Ok(.Some(cfg)) => {
                             obs_stop.store(false, .Release)
                             tc_obs.run_obs_live(
-                                cfg, obs_stop, obs_cmd_ch,
+                                cfg, obs_stop, stop_flag, obs_cmd_ch,
                                 { ok, detail => let _ = ob_ev.try_send(.ObsStatus { connected: ok, detail: detail.clone() }) },
-                                { scenes => let _ = ob_ev.try_send(.ObsScenes(scenes.clone())) },
+                                { oev => let _ = ob_ev.try_send(.ObsEvent(oev.clone())) },
                             )
                         }
                         .Ok(.None) => obs_stop.store(true, .Release)
@@ -1113,8 +1157,15 @@ pub fn main() -> u8 {
                             .ConnectTwitch { channel, username, oauth_token } => {
                                 tw_stop.store(true, .Release)
                                 let _ = tw_ctrl_tx.try_send(.Some(tc_platforms.TwitchLiveConfig { channel: channel.clone(), username: username.clone(), oauth_token: oauth_token.clone() }))
+                                if (!oauth_token.trim().is_empty()) {
+                                    let _ = tw_es_ctrl_tx.try_send(.Some(tc_platforms.TwitchEventSubConfig { channel: channel.clone(), oauth_token: oauth_token.clone() }))
+                                }
                             }
-                            .DisconnectTwitch => { tw_stop.store(true, .Release); let _ = tw_ctrl_tx.try_send(.None) }
+                            .DisconnectTwitch => {
+                                tw_stop.store(true, .Release)
+                                let _ = tw_ctrl_tx.try_send(.None)
+                                let _ = tw_es_ctrl_tx.try_send(.None)
+                            }
                             .SendTwitchChat(txt) => { let _ = tw_out_tx.try_send(txt.clone()) }
                             .ConnectYouTube { channel_or_url } => {
                                 yt_stop.store(true, .Release)
@@ -1380,6 +1431,7 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move tts_task)
             let _ = std.tasks.Task.join_ok(move http_task)
             let _ = std.tasks.Task.join_ok(move tw_task)
+            let _ = std.tasks.Task.join_ok(move tw_es_task)
             let _ = std.tasks.Task.join_ok(move yt_task)
             let _ = std.tasks.Task.join_ok(move kk_task)
             let _ = std.tasks.Task.join_ok(move tt_task)
@@ -1396,6 +1448,7 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move srv_cmd_tx)
         std.sync.Sink.release(move obs_cmd_tx)
         std.sync.Sink.release(move tw_ctrl_tx)
+        std.sync.Sink.release(move tw_es_ctrl_tx)
         std.sync.Sink.release(move tw_out_tx)
         std.sync.Sink.release(move yt_ctrl_tx)
         std.sync.Sink.release(move kk_ctrl_tx)
@@ -1411,6 +1464,7 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move srv_cmd_ch)
         std.sync.Channel.release(move obs_cmd_ch)
         std.sync.Channel.release(move tw_ctrl_ch)
+        std.sync.Channel.release(move tw_es_ctrl_ch)
         std.sync.Channel.release(move tw_out_ch)
         std.sync.Channel.release(move yt_ctrl_ch)
         std.sync.Channel.release(move kk_ctrl_ch)
