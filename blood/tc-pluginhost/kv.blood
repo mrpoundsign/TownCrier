@@ -1,0 +1,246 @@
+namespace tc_pluginhost
+
+// Persistent binary-safe plugin SQLite KV store matching internal/pluginhost/kvstore.go:
+// - Dedicated schema with BLOB values & updated_at timestamps
+// - Strict limits: max 256-byte key, max 1 MiB value, max 10,000 keys per plugin
+// - Sorted prefix listing (default limit 256, max 2000)
+
+pub const MAX_KV_KEY_BYTES: u64 = 256
+pub const MAX_KV_VALUE_BYTES: u64 = 1_048_576
+pub const MAX_KV_KEYS_PER_PLUGIN: u64 = 10_000
+pub const DEFAULT_KV_LIST_LIMIT: u32 = 256
+pub const MAX_KV_LIST_LIMIT: u32 = 2000
+
+pub const KV_V2_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS plugin_kv_v2 (
+    plugin_uuid TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value       BLOB NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (plugin_uuid, key)
+);
+CREATE INDEX IF NOT EXISTS idx_plugin_kv_v2_prefix ON plugin_kv_v2(plugin_uuid, key);
+"""
+
+pub linear struct PluginKvStore {
+    pub db: bsqlite.Database
+}
+
+fn validate_kv_key(plugin_uuid: str, key: str) -> Option<tc_proto.APIError> {
+    if (plugin_uuid.trim().is_empty()) {
+        return .Some(tc_proto.APIError {
+            code: .InvalidArgument
+            message: "plugin UUID is required for KV access"
+        })
+    }
+    if (key.is_empty()) {
+        return .Some(tc_proto.APIError {
+            code: .InvalidArgument
+            message: "KV key cannot be empty"
+        })
+    }
+    if (key.len() > MAX_KV_KEY_BYTES) {
+        return .Some(tc_proto.APIError {
+            code: .InvalidArgument
+            message: "KV key exceeds maximum length (${key.len()} > ${MAX_KV_KEY_BYTES} bytes)"
+        })
+    }
+    .None
+}
+
+pub fn PluginKvStore.open_memory() -> PluginKvStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(KV_V2_SCHEMA_SQL)?
+    PluginKvStore { db: move db }
+}
+
+pub fn PluginKvStore.open_file(path: str) -> PluginKvStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(KV_V2_SCHEMA_SQL)?
+    PluginKvStore { db: move db }
+}
+
+pub fn PluginKvStore.close(move s: PluginKvStore) needs { std.sys.Fs } {
+    let PluginKvStore { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+pub fn PluginKvStore.get(
+    mut s: PluginKvStore,
+    plugin_uuid: str,
+    key: str,
+) -> Result<Option<Vec<u8>>, tc_proto.APIError> needs { std.sys.Fs } {
+    if (validate_kv_key(plugin_uuid, key) is .Some(err)) {
+        return .Err(err)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(plugin_uuid)
+        bsqlite.OwnedVal.text(key)
+    ]
+    let rs = s.db.query_params(
+        "SELECT value FROM plugin_kv_v2 WHERE plugin_uuid = ? AND key = ?",
+        params.view_of(),
+    ) catch {
+        e => return .Err(tc_proto.APIError { code: .Internal, message: "failed reading plugin KV key", detail: "${e}" })
+    }
+    if (rs.len() == 0u64) {
+        return .Ok(.None)
+    }
+    if (rs.cell(0u64, 0u64) is .Some(v)) {
+        if (v.as_blob() is .Some(b)) {
+            let out: Vec<u8> = Vec.with_capacity(b.len())
+            for x in b { out.push(x) }
+            return .Ok(.Some(out))
+        }
+        if (v.as_str() is .Some(st)) {
+            return .Ok(.Some(std.bytes.of_str(st)))
+        }
+    }
+    .Ok(.Some([]))
+}
+
+pub fn PluginKvStore.set(
+    mut s: PluginKvStore,
+    plugin_uuid: str,
+    key: str,
+    value: [u8],
+    now_unix_ms: i64,
+) -> Option<tc_proto.APIError> needs { std.sys.Fs } {
+    if (validate_kv_key(plugin_uuid, key) is .Some(err)) {
+        return .Some(err)
+    }
+    if (value.len() > MAX_KV_VALUE_BYTES) {
+        return .Some(tc_proto.APIError {
+            code: .InvalidArgument
+            message: "KV value exceeds maximum size (${value.len()} > ${MAX_KV_VALUE_BYTES} bytes)"
+        })
+    }
+    // Check if key exists; if not, enforce per-plugin key cap.
+    let chk_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(plugin_uuid)
+        bsqlite.OwnedVal.text(key)
+    ]
+    let exists_rs = s.db.query_params(
+        "SELECT 1 FROM plugin_kv_v2 WHERE plugin_uuid = ? AND key = ?",
+        chk_params.view_of(),
+    ) catch {
+        e => return .Some(tc_proto.APIError { code: .Internal, message: "failed checking KV key", detail: "${e}" })
+    }
+    if (exists_rs.len() == 0u64) {
+        let cnt_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(plugin_uuid)]
+        let cnt_rs = s.db.query_params(
+            "SELECT COUNT(*) FROM plugin_kv_v2 WHERE plugin_uuid = ?",
+            cnt_params.view_of(),
+        ) catch {
+            e => return .Some(tc_proto.APIError { code: .Internal, message: "failed counting KV keys", detail: "${e}" })
+        }
+        let cnt: i64 = if (cnt_rs.len() > 0u64) {
+            if (cnt_rs.cell(0u64, 0u64) is .Some(v)) { v.as_i64() ?? 0i64 } else { 0i64 }
+        } else { 0i64 }
+        if (cnt >= MAX_KV_KEYS_PER_PLUGIN.to_i64()) {
+            return .Some(tc_proto.APIError {
+                code: .RateLimited
+                message: "plugin KV key limit (${MAX_KV_KEYS_PER_PLUGIN}) reached"
+            })
+        }
+    }
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(plugin_uuid)
+        bsqlite.OwnedVal.text(key)
+        bsqlite.OwnedVal.blob(value)
+        bsqlite.OwnedVal.Int(now_unix_ms)
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO plugin_kv_v2(plugin_uuid, key, value, updated_at) VALUES(?, ?, ?, ?)",
+        ins_params.view_of(),
+    ) catch {
+        e => return .Some(tc_proto.APIError { code: .Internal, message: "failed writing plugin KV key", detail: "${e}" })
+    }
+    .None
+}
+
+pub fn PluginKvStore.delete(
+    mut s: PluginKvStore,
+    plugin_uuid: str,
+    key: str,
+) -> Option<tc_proto.APIError> needs { std.sys.Fs } {
+    if (validate_kv_key(plugin_uuid, key) is .Some(err)) {
+        return .Some(err)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(plugin_uuid)
+        bsqlite.OwnedVal.text(key)
+    ]
+    let _ = s.db.exec_params(
+        "DELETE FROM plugin_kv_v2 WHERE plugin_uuid = ? AND key = ?",
+        params.view_of(),
+    ) catch {
+        e => return .Some(tc_proto.APIError { code: .Internal, message: "failed deleting plugin KV key", detail: "${e}" })
+    }
+    .None
+}
+
+pub fn PluginKvStore.list(
+    mut s: PluginKvStore,
+    plugin_uuid: str,
+    prefix: str,
+    limit: u32,
+) -> Result<Vec<str>, tc_proto.APIError> needs { std.sys.Fs } {
+    if (plugin_uuid.trim().is_empty()) {
+        return .Err(tc_proto.APIError { code: .InvalidArgument, message: "plugin UUID is required for KV access" })
+    }
+    let lim = if (limit == 0u32) {
+        DEFAULT_KV_LIST_LIMIT
+    } else if (limit > MAX_KV_LIST_LIMIT) {
+        MAX_KV_LIST_LIMIT
+    } else {
+        limit
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(plugin_uuid)]
+    let rs = s.db.query_params(
+        "SELECT key FROM plugin_kv_v2 WHERE plugin_uuid = ? ORDER BY key ASC",
+        params.view_of(),
+    ) catch {
+        e => return .Err(tc_proto.APIError { code: .Internal, message: "failed listing plugin KV keys", detail: "${e}" })
+    }
+    let out: Vec<str> = []
+    for i in 0..rs.len() {
+        if (out.len() >= lim.to_u64()) { break }
+        if (rs.cell(i, 0u64) is .Some(v)) {
+            if (v.as_str() is .Some(k)) {
+                if (prefix.is_empty() || k.starts_with(prefix)) {
+                    out.push(k.clone())
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+test "PluginKvStore stores binary BLOBs, enforces key/value limits, and lists sorted prefixes" {
+    provide { std.sys.MemFs } {
+        let store = PluginKvStore.open_memory()?
+        defer { PluginKvStore.close(move store) }
+
+        let bin: Vec<u8> = [0x00u8, 0xFFu8, 0x42u8, 0x01u8]
+        assert store.set("p1", "seen:s1:alice", bin.view_of(), 1000i64) is .None
+        assert store.set("p1", "seen:s1:bob", [1u8], 1001i64) is .None
+        assert store.set("p1", "other:k", [2u8], 1002i64) is .None
+        assert store.set("p2", "seen:s1:alice", [9u8], 1003i64) is .None
+
+        assert store.get("p1", "seen:s1:alice") == .Ok(.Some(bin))
+        assert store.get("p2", "seen:s1:alice") == .Ok(.Some([9u8]))
+        assert store.get("p1", "missing") == .Ok(.None)
+
+        let keys = store.list("p1", "seen:", 100u32)
+        assert keys == .Ok(["seen:s1:alice", "seen:s1:bob"])
+
+        assert store.delete("p1", "seen:s1:bob") is .None
+        assert store.list("p1", "seen:", 100u32) == .Ok(["seen:s1:alice"])
+
+        // Reject empty key
+        assert store.set("p1", "", [1u8], 0i64) is .Some(_)
+    }
+}

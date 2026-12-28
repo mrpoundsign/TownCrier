@@ -1,273 +1,35 @@
 namespace tc_proto
 
-// Plugin Platform protocol (proto/plugin/v1) & TCRP loopback TCP framing.
-// Supports both WASM and Native Subprocess backends with a single versioned wire contract.
-
-pub const TCRP_MAGIC: u32 = 0x54435250 // "TCRP"
-pub const PLUGIN_ABI_VERSION: u32 = 1
-
-@derive(Copy, Eq, Show)
-pub enum PluginBackend {
-    Wasm
-    Native
-}
+// Exact wire-compatible Blood codec for proto/plugin/v1/envelope.proto (v1.7.0).
+// Supports both WASM and Native Subprocess (TCRP) backends with a single versioned Protobuf contract.
+// Keeps legacy `kind` / `payload` / `error_msg` convenience fields on envelopes so tc-desktop
+// continues compiling untouched until Wave 3 wires the typed v1 payloads directly.
 
 @derive(Copy, Eq, Show)
-pub enum PluginStatus {
-    Discovered
-    AwaitingTrust
-    Running
-    Stopped
-    Failed
-}
+pub struct GetManifestRequest {}
 
 @derive(Eq, Show)
-pub struct PluginManifest {
-    pub id: str = ""
-    pub name: str = ""
-    pub version: str = "1.0.0"
-    pub abi_version: u32 = PLUGIN_ABI_VERSION
-    pub backend: PluginBackend = .Wasm
-    pub capabilities: Vec<str> = []
-    pub overlay_routes: Vec<str> = []
+pub struct ManifestResponse {
+    pub manifest: Option<Manifest> = .None
+    pub error: Option<APIError> = .None
 }
 
-@derive(Eq, Show)
-pub struct PluginEvent {
-    pub event_type: str = ""
-    pub platform: str = ""
-    pub user_name: str = ""
-    pub text: str = ""
-    pub amount: f64 = 0.0
-    pub timestamp_ms: i64 = 0
-}
-
-@derive(Eq, Show)
-pub struct UINode {
-    pub key: str = ""
-    pub kind: str = "text" // text, button, toggle, input, row, col, card, badge
-    pub label: str = ""
-    pub value: str = ""
-    pub children: Vec<UINode> = []
-}
-
-@derive(Eq, Show)
-pub struct UIPatchBatch {
-    pub revision: u64 = 0
-    pub plugin_id: str = ""
-    pub nodes: Vec<UINode> = []
-}
-
-@derive(Eq, Show)
-pub struct UIAction {
-    pub plugin_id: str = ""
-    pub key: str = ""
-    pub action: str = "click"
-    pub value: str = ""
-}
-
-@derive(Eq, Show)
-pub struct OverlayRoute {
-    pub plugin_id: str = ""
-    pub route: str = ""
-    pub title: str = ""
-    pub width: i32 = 1920
-    pub height: i32 = 1080
-    pub style_schema_json: str = "{}"
-}
-
-pub fn PluginManifest.encode(m: PluginManifest) -> Vec<u8> {
+pub fn ManifestResponse.encode(r: ManifestResponse) -> Vec<u8> {
     let w = proto.Writer.new()
-    w.string(1, m.id)
-    w.string(2, m.name)
-    w.string(3, m.version)
-    w.uint32(4, m.abi_version)
-    let bk: i32 = match (m.backend) {
-        .Wasm => 0
-        .Native => 1
-    }
-    w.enum_i32(5, bk)
-    for cap in m.capabilities {
-        w.string(6, cap)
-    }
-    for rt in m.overlay_routes {
-        w.string(7, rt)
-    }
+    if (r.manifest is .Some(m)) { let b = Manifest.encode(m); w.message(1, b.view_of()) }
+    if (r.error is .Some(e)) { let b = APIError.encode(e); w.message(2, b.view_of()) }
     w.finish()
 }
 
-pub fn PluginManifest.decode(data: [u8]) -> PluginManifest fails { proto.Error } {
+pub fn ManifestResponse.decode(data: [u8]) -> ManifestResponse fails { proto.Error } {
     let r = proto.Reader.new(data, proto.Options {})?
-    let out = PluginManifest {}
-    loop {
-        match (r.next(data)?) {
-            .None => break
-            .Some(f) => {
-                match (f.number()) {
-                    1 => out.id = r.string(data, f)?
-                    2 => out.name = r.string(data, f)?
-                    3 => out.version = r.string(data, f)?
-                    4 => out.abi_version = r.uint32(data, f)?
-                    5 => {
-                        let v = r.enum_i32(data, f)?
-                        out.backend = if (v == 1) { .Native } else { .Wasm }
-                    }
-                    6 => out.capabilities.push(r.string(data, f)?)
-                    7 => out.overlay_routes.push(r.string(data, f)?)
-                    _ => ()
-                }
-            }
-        }
-    }
-    out
-}
-
-pub fn PluginEvent.encode(e: PluginEvent) -> Vec<u8> {
-    let w = proto.Writer.new()
-    w.string(1, e.event_type)
-    w.string(2, e.platform)
-    w.string(3, e.user_name)
-    w.string(4, e.text)
-    w.double(5, e.amount)
-    w.int64(6, e.timestamp_ms)
-    w.finish()
-}
-
-pub fn PluginEvent.decode(data: [u8]) -> PluginEvent fails { proto.Error } {
-    let r = proto.Reader.new(data, proto.Options {})?
-    let out = PluginEvent {}
-    loop {
-        match (r.next(data)?) {
-            .None => break
-            .Some(f) => {
-                match (f.number()) {
-                    1 => out.event_type = r.string(data, f)?
-                    2 => out.platform = r.string(data, f)?
-                    3 => out.user_name = r.string(data, f)?
-                    4 => out.text = r.string(data, f)?
-                    5 => out.amount = r.double(data, f)?
-                    6 => out.timestamp_ms = r.int64(data, f)?
-                    _ => ()
-                }
-            }
-        }
-    }
-    out
-}
-
-// TCRP frame format: [4-byte BE magic "TCRP"][4-byte BE length][payload bytes]
-@derive(Copy, Eq, Show)
-pub enum TcrpError {
-    Truncated
-    BadMagic
-    PayloadTooLarge
-}
-
-pub const TCRP_MAX_FRAME_BYTES: u64 = 16_777_216
-pub const TCRP_MAX_TOKEN_BYTES: u64 = 4096
-
-// Exact Go 12-byte TCRP preamble (pkg/pluginsdk/framing.go):
-//   ['T','C','R','P'][u16 BE major][u16 BE min_host_minor][u32 BE token_len][token_bytes]
-pub fn tcrp_encode_preamble(major: u16, min_minor: u16, token: str) -> Vec<u8> fails { TcrpError } {
-    let tb = std.bytes.of_str(token)
-    if (tb.len() > TCRP_MAX_TOKEN_BYTES) {
-        fail .PayloadTooLarge
-    }
-    let b = std.bytes.Bytes.with_capacity(12u64 + tb.len())
-    b.push_u32_be(TCRP_MAGIC)
-    b.push_u16_be(major)
-    b.push_u16_be(min_minor)
-    b.push_u32_be(tb.len().to_u32())
-    b.push_bytes(tb.view_of())
-    std.bytes.Bytes.into_vec(move b)
-}
-
-// Returns (major, min_minor, token, consumed_bytes).
-pub fn tcrp_decode_preamble(raw: [u8]) -> (u16, u16, str, u64) fails { TcrpError } {
-    if (raw.len() < 12u64) {
-        fail .Truncated
-    }
-    let magic = (raw[0].to_u32() << 24) |
-        (raw[1].to_u32() << 16) |
-        (raw[2].to_u32() << 8) |
-        raw[3].to_u32()
-    if (magic != TCRP_MAGIC) {
-        fail .BadMagic
-    }
-    let major = ((raw[4].to_u16() << 8) | raw[5].to_u16())
-    let min_minor = ((raw[6].to_u16() << 8) | raw[7].to_u16())
-    let tlen: u64 = ((raw[8].to_u32() << 24) |
-        (raw[9].to_u32() << 16) |
-        (raw[10].to_u32() << 8) |
-        raw[11].to_u32()).to_u64()
-    if (tlen > TCRP_MAX_TOKEN_BYTES) {
-        fail .PayloadTooLarge
-    }
-    if (raw.len() < 12u64 + tlen) {
-        fail .Truncated
-    }
-    let tb = std.bytes.Bytes.with_capacity(tlen)
-    for i in 0..tlen { tb.push_byte(raw[12u64 + i]) }
-    let tok = tb.to_str() catch { _ => "" }
-    (major, min_minor, tok, 12u64 + tlen)
-}
-
-// 4-byte BE length-prefixed Protobuf frame (used after TCRP preamble).
-pub fn tcrp_encode_len_frame(payload: [u8]) -> Vec<u8> fails { TcrpError } {
-    if (payload.len() > TCRP_MAX_FRAME_BYTES) {
-        fail .PayloadTooLarge
-    }
-    let b = std.bytes.Bytes.with_capacity(4u64 + payload.len())
-    b.push_u32_be(payload.len().to_u32())
-    b.push_bytes(payload)
-    std.bytes.Bytes.into_vec(move b)
-}
-
-// Returns (payload, consumed_bytes).
-pub fn tcrp_decode_len_frame(raw: [u8]) -> (Vec<u8>, u64) fails { TcrpError } {
-    if (raw.len() < 4u64) {
-        fail .Truncated
-    }
-    let len: u64 = ((raw[0].to_u32() << 24) |
-        (raw[1].to_u32() << 16) |
-        (raw[2].to_u32() << 8) |
-        raw[3].to_u32()).to_u64()
-    if (len > TCRP_MAX_FRAME_BYTES) {
-        fail .PayloadTooLarge
-    }
-    if (raw.len() < 4u64 + len) {
-        fail .Truncated
-    }
-    let out: Vec<u8> = Vec.with_capacity(len)
-    for i in 0..len { out.push(raw[4u64 + i]) }
-    (out, 4u64 + len)
-}
-
-@derive(Eq, Show)
-pub struct HostEnvelope {
-    pub request_id: u64 = 0
-    pub kind: str = ""
-    pub payload: str = ""
-}
-
-pub fn HostEnvelope.encode(h: HostEnvelope) -> Vec<u8> {
-    let w = proto.Writer.new()
-    w.uint64(1, h.request_id)
-    w.string(2, h.kind)
-    w.string(3, h.payload)
-    w.finish()
-}
-
-pub fn HostEnvelope.decode(data: [u8]) -> HostEnvelope fails { proto.Error } {
-    let r = proto.Reader.new(data, proto.Options {})?
-    let out = HostEnvelope {}
+    let out = ManifestResponse {}
     loop {
         match (r.next(data)?) {
             .None => break
             .Some(f) => match (f.number()) {
-                1 => out.request_id = r.uint64(data, f)?
-                2 => out.kind = r.string(data, f)?
-                3 => out.payload = r.string(data, f)?
+                1 => out.manifest = .Some(Manifest.decode(r.bytes_view(data, f)?)?)
+                2 => out.error = .Some(APIError.decode(r.bytes_view(data, f)?)?)
                 _ => ()
             }
         }
@@ -276,52 +38,337 @@ pub fn HostEnvelope.decode(data: [u8]) -> HostEnvelope fails { proto.Error } {
 }
 
 @derive(Eq, Show)
-pub struct PluginEnvelope {
-    pub request_id: u64 = 0
-    pub kind: str = ""
-    pub payload: str = ""
-    pub error_msg: str = ""
+pub struct InitRequest {
+    pub host_api_version: Option<ProtocolVersion> = .None
+    pub host_app_version: str = ""
+    pub supported_capabilities: Vec<str> = []
+    pub global_settings: Option<SettingsMap> = .None
+    pub host_utc_offset_seconds: i32 = 0
+    pub host_tz_name: str = ""
+    pub granted_capabilities: Vec<str> = []
 }
 
-pub fn PluginEnvelope.encode(p: PluginEnvelope) -> Vec<u8> {
+pub fn InitRequest.encode(req: InitRequest) -> Vec<u8> {
     let w = proto.Writer.new()
-    w.uint64(1, p.request_id)
-    w.string(2, p.kind)
-    w.string(3, p.payload)
-    w.string(4, p.error_msg)
+    if (req.host_api_version is .Some(v)) { let b = ProtocolVersion.encode(v); w.message(1, b.view_of()) }
+    w.string(2, req.host_app_version)
+    for c in req.supported_capabilities { w.string(3, c) }
+    if (req.global_settings is .Some(gs)) { let b = SettingsMap.encode(gs); w.message(4, b.view_of()) }
+    w.int32(5, req.host_utc_offset_seconds)
+    w.string(6, req.host_tz_name)
+    for g in req.granted_capabilities { w.string(7, g) }
     w.finish()
 }
 
-pub fn PluginEnvelope.decode(data: [u8]) -> PluginEnvelope fails { proto.Error } {
+pub fn InitRequest.decode(data: [u8]) -> InitRequest fails { proto.Error } {
     let r = proto.Reader.new(data, proto.Options {})?
-    let out = PluginEnvelope {}
+    let out = InitRequest {}
     loop {
         match (r.next(data)?) {
             .None => break
             .Some(f) => match (f.number()) {
-                1 => out.request_id = r.uint64(data, f)?
-                2 => out.kind = r.string(data, f)?
-                3 => out.payload = r.string(data, f)?
-                4 => out.error_msg = r.string(data, f)?
+                1 => out.host_api_version = .Some(ProtocolVersion.decode(r.bytes_view(data, f)?)?)
+                2 => out.host_app_version = r.string(data, f)?
+                3 => out.supported_capabilities.push(r.string(data, f)?)
+                4 => out.global_settings = .Some(SettingsMap.decode(r.bytes_view(data, f)?)?)
+                5 => out.host_utc_offset_seconds = r.int32(data, f)?
+                6 => out.host_tz_name = r.string(data, f)?
+                7 => out.granted_capabilities.push(r.string(data, f)?)
                 _ => ()
             }
         }
     }
     out
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShutdownRequest {}
+
+@derive(Eq, Show)
+pub struct AckResponse {
+    pub ok: bool = false
+    pub error: Option<APIError> = .None
+}
+
+pub fn AckResponse.encode(a: AckResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, a.ok)
+    if (a.error is .Some(e)) { let b = APIError.encode(e); w.message(2, b.view_of()) }
+    w.finish()
+}
+
+pub fn AckResponse.decode(data: [u8]) -> AckResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = AckResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.ok = r.bool(data, f)?
+                2 => out.error = .Some(APIError.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum OnEventKind {
+    None
+    StreamEvent(StreamEvent)
+    ModerationEvent(ModerationEvent)
+    TtsLifecycle(TTSSpeechLifecycleEvent)
+    MicActivity(MicActivityEvent)
+    VoiceTranscript(VoiceTranscriptEvent)
+}
+
+@derive(Eq, Show)
+pub struct OnEventRequest {
+    pub event: OnEventKind = .None
+}
+
+pub fn OnEventRequest.encode(q: OnEventRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match (q.event) {
+        .None => ()
+        .StreamEvent(v) => { let b = StreamEvent.encode(v); w.message(1, b.view_of()) }
+        .ModerationEvent(v) => { let b = ModerationEvent.encode(v); w.message(2, b.view_of()) }
+        .TtsLifecycle(v) => { let b = TTSSpeechLifecycleEvent.encode(v); w.message(3, b.view_of()) }
+        .MicActivity(v) => { let b = MicActivityEvent.encode(v); w.message(4, b.view_of()) }
+        .VoiceTranscript(v) => { let b = VoiceTranscriptEvent.encode(v); w.message(5, b.view_of()) }
+    }
+    w.finish()
+}
+
+pub fn OnEventRequest.decode(data: [u8]) -> OnEventRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OnEventRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.event = .StreamEvent(StreamEvent.decode(r.bytes_view(data, f)?)?)
+                2 => out.event = .ModerationEvent(ModerationEvent.decode(r.bytes_view(data, f)?)?)
+                3 => out.event = .TtsLifecycle(TTSSpeechLifecycleEvent.decode(r.bytes_view(data, f)?)?)
+                4 => out.event = .MicActivity(MicActivityEvent.decode(r.bytes_view(data, f)?)?)
+                5 => out.event = .VoiceTranscript(VoiceTranscriptEvent.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OnTimerRequest {
+    pub timer_id: str = ""
+    pub context: str = ""
+}
+
+pub fn OnTimerRequest.encode(q: OnTimerRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.timer_id)
+    w.string(2, q.context)
+    w.finish()
+}
+
+pub fn OnTimerRequest.decode(data: [u8]) -> OnTimerRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OnTimerRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.timer_id = r.string(data, f)?
+                2 => out.context = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OnGlobalSettingsRequest {
+    pub settings: Option<SettingsMap> = .None
+}
+
+pub fn OnGlobalSettingsRequest.encode(q: OnGlobalSettingsRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if (q.settings is .Some(s)) { let b = SettingsMap.encode(s); w.message(1, b.view_of()) }
+    w.finish()
+}
+
+pub fn OnGlobalSettingsRequest.decode(data: [u8]) -> OnGlobalSettingsRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OnGlobalSettingsRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.settings = .Some(SettingsMap.decode(r.bytes_view(data, f)?)?) }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OnConfigActionRequest {
+    pub action_key: str = ""
+    pub settings: Option<SettingsMap> = .None
+}
+
+pub fn OnConfigActionRequest.encode(q: OnConfigActionRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.action_key)
+    if (q.settings is .Some(s)) { let b = SettingsMap.encode(s); w.message(2, b.view_of()) }
+    w.finish()
+}
+
+pub fn OnConfigActionRequest.decode(data: [u8]) -> OnConfigActionRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OnConfigActionRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.action_key = r.string(data, f)?
+                2 => out.settings = .Some(SettingsMap.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OnHTTPResultRequest {
+    pub async_id: str = ""
+    pub response: Option<HTTPResponse> = .None
+}
+
+pub fn OnHTTPResultRequest.encode(q: OnHTTPResultRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, q.async_id)
+    if (q.response is .Some(rp)) { let b = HTTPResponse.encode(rp); w.message(2, b.view_of()) }
+    w.finish()
+}
+
+pub fn OnHTTPResultRequest.decode(data: [u8]) -> OnHTTPResultRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OnHTTPResultRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.async_id = r.string(data, f)?
+                2 => out.response = .Some(HTTPResponse.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct OnWSEventRequest {
+    pub event: Option<WSEvent> = .None
+}
+
+pub fn OnWSEventRequest.encode(q: OnWSEventRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if (q.event is .Some(ev)) { let b = WSEvent.encode(ev); w.message(1, b.view_of()) }
+    w.finish()
+}
+
+pub fn OnWSEventRequest.decode(data: [u8]) -> OnWSEventRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = OnWSEventRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.event = .Some(WSEvent.decode(r.bytes_view(data, f)?)?) }
+        }
+    }
+    out
+}
+
+// --- HostCallResponse (fields 1..19) ---
+
+@derive(Eq, Show)
+pub enum HostCallResult {
+    None
+    GlobalSettings(GetGlobalSettingsResponse)
+    HttpResponse(HTTPResponse)
+    KvGet(KVGetResponse)
+    KvList(KVListResponse)
+    GetVar(GetVarResponse)
+    ObsResponse(OBSResponse)
+    PlaySound(PlaySoundResponse)
+    GroupResponse(GroupResponse)
+    ListVars(ListVarsResponse)
+    PlatformAction(PlatformActionResponse)
+    BotControl(BotControlResponse)
+    QueryEventLogs(QueryEventLogsResponse)
+    ListSessions(ListSessionsResponse)
+    SaveExportFile(SaveExportFileResponse)
+    ChatFilterConfig(GetChatFilterConfigResponse)
+    LlmChat(LLMChatResponse)
+    OverlayTheme(GetOverlayThemeResponse)
 }
 
 @derive(Eq, Show)
 pub struct HostCallResponse {
-    pub ok: bool = true
+    pub ok: bool = false
+    pub error: Option<APIError> = .None
+    pub result: HostCallResult = .None
+    // Legacy compatibility fields (not emitted on wire when using v1 error/result):
     pub payload: str = ""
     pub error_msg: str = ""
+}
+
+pub fn HostCallResponse.ok_empty() -> HostCallResponse {
+    HostCallResponse { ok: true }
+}
+
+pub fn HostCallResponse.err(code: ErrorCode, msg: str) -> HostCallResponse {
+    HostCallResponse {
+        ok: false
+        error: .Some(APIError { code: code, message: msg.clone() })
+        error_msg: msg.clone()
+    }
 }
 
 pub fn HostCallResponse.encode(hr: HostCallResponse) -> Vec<u8> {
     let w = proto.Writer.new()
     w.bool(1, hr.ok)
-    w.string(2, hr.payload)
-    w.string(3, hr.error_msg)
+    if (hr.error is .Some(err)) {
+        let b = APIError.encode(err)
+        w.message(2, b.view_of())
+    } else if (!hr.ok && !hr.error_msg.is_empty()) {
+        let b = APIError.encode(APIError { code: .Internal, message: hr.error_msg.clone() })
+        w.message(2, b.view_of())
+    }
+    match (hr.result) {
+        .None => ()
+        .GlobalSettings(v) => { let b = GetGlobalSettingsResponse.encode(v); w.message(3, b.view_of()) }
+        .HttpResponse(v) => { let b = HTTPResponse.encode(v); w.message(4, b.view_of()) }
+        .KvGet(v) => { let b = KVGetResponse.encode(v); w.message(5, b.view_of()) }
+        .KvList(v) => { let b = KVListResponse.encode(v); w.message(6, b.view_of()) }
+        .GetVar(v) => { let b = GetVarResponse.encode(v); w.message(7, b.view_of()) }
+        .ObsResponse(v) => { let b = OBSResponse.encode(v); w.message(8, b.view_of()) }
+        .PlaySound(v) => { let b = PlaySoundResponse.encode(v); w.message(9, b.view_of()) }
+        .GroupResponse(v) => { let b = GroupResponse.encode(v); w.message(10, b.view_of()) }
+        .ListVars(v) => { let b = ListVarsResponse.encode(v); w.message(11, b.view_of()) }
+        .PlatformAction(v) => { let b = PlatformActionResponse.encode(v); w.message(12, b.view_of()) }
+        .BotControl(v) => { let b = BotControlResponse.encode(v); w.message(13, b.view_of()) }
+        .QueryEventLogs(v) => { let b = QueryEventLogsResponse.encode(v); w.message(14, b.view_of()) }
+        .ListSessions(v) => { let b = ListSessionsResponse.encode(v); w.message(15, b.view_of()) }
+        .SaveExportFile(v) => { let b = SaveExportFileResponse.encode(v); w.message(16, b.view_of()) }
+        .ChatFilterConfig(v) => { let b = GetChatFilterConfigResponse.encode(v); w.message(17, b.view_of()) }
+        .LlmChat(v) => { let b = LLMChatResponse.encode(v); w.message(18, b.view_of()) }
+        .OverlayTheme(v) => { let b = GetOverlayThemeResponse.encode(v); w.message(19, b.view_of()) }
+    }
     w.finish()
 }
 
@@ -333,8 +380,28 @@ pub fn HostCallResponse.decode(data: [u8]) -> HostCallResponse fails { proto.Err
             .None => break
             .Some(f) => match (f.number()) {
                 1 => out.ok = r.bool(data, f)?
-                2 => out.payload = r.string(data, f)?
-                3 => out.error_msg = r.string(data, f)?
+                2 => {
+                    let ae = APIError.decode(r.bytes_view(data, f)?)?
+                    out.error_msg = ae.message.clone()
+                    out.error = .Some(ae)
+                }
+                3 => out.result = .GlobalSettings(GetGlobalSettingsResponse.decode(r.bytes_view(data, f)?)?)
+                4 => out.result = .HttpResponse(HTTPResponse.decode(r.bytes_view(data, f)?)?)
+                5 => out.result = .KvGet(KVGetResponse.decode(r.bytes_view(data, f)?)?)
+                6 => out.result = .KvList(KVListResponse.decode(r.bytes_view(data, f)?)?)
+                7 => out.result = .GetVar(GetVarResponse.decode(r.bytes_view(data, f)?)?)
+                8 => out.result = .ObsResponse(OBSResponse.decode(r.bytes_view(data, f)?)?)
+                9 => out.result = .PlaySound(PlaySoundResponse.decode(r.bytes_view(data, f)?)?)
+                10 => out.result = .GroupResponse(GroupResponse.decode(r.bytes_view(data, f)?)?)
+                11 => out.result = .ListVars(ListVarsResponse.decode(r.bytes_view(data, f)?)?)
+                12 => out.result = .PlatformAction(PlatformActionResponse.decode(r.bytes_view(data, f)?)?)
+                13 => out.result = .BotControl(BotControlResponse.decode(r.bytes_view(data, f)?)?)
+                14 => out.result = .QueryEventLogs(QueryEventLogsResponse.decode(r.bytes_view(data, f)?)?)
+                15 => out.result = .ListSessions(ListSessionsResponse.decode(r.bytes_view(data, f)?)?)
+                16 => out.result = .SaveExportFile(SaveExportFileResponse.decode(r.bytes_view(data, f)?)?)
+                17 => out.result = .ChatFilterConfig(GetChatFilterConfigResponse.decode(r.bytes_view(data, f)?)?)
+                18 => out.result = .LlmChat(LLMChatResponse.decode(r.bytes_view(data, f)?)?)
+                19 => out.result = .OverlayTheme(GetOverlayThemeResponse.decode(r.bytes_view(data, f)?)?)
                 _ => ()
             }
         }
@@ -342,125 +409,715 @@ pub fn HostCallResponse.decode(data: [u8]) -> HostCallResponse fails { proto.Err
     out
 }
 
-pub fn UIAction.encode(a: UIAction) -> Vec<u8> {
+// --- HostEnvelope (fields 1..17) ---
+
+@derive(Eq, Show)
+pub enum HostPayload {
+    None
+    GetManifest
+    Init(InitRequest)
+    Shutdown
+    OnEvent(OnEventRequest)
+    OnTimer(OnTimerRequest)
+    OnGlobalSettings(OnGlobalSettingsRequest)
+    OnConfigAction(OnConfigActionRequest)
+    OnHttpResult(OnHTTPResultRequest)
+    HostCallResponse(HostCallResponse)
+    RenderView(RenderViewRequest)
+    OnUiEvent(UIEvent)
+    RunAction(RunActionRequest)
+    BeforeTts(BeforeTTSRequest)
+    GetOverlayAsset(GetOverlayAssetRequest)
+    OnOverlayStyleChanged(OnOverlayStyleChangedRequest)
+    OnWsEvent(OnWSEventRequest)
+}
+
+pub fn HostPayload.kind_name(p: HostPayload) -> str {
+    match p {
+        .None => ""
+        .GetManifest => "get_manifest"
+        .Init(_) => "init"
+        .Shutdown => "shutdown"
+        .OnEvent(_) => "on_event"
+        .OnTimer(_) => "on_timer"
+        .OnGlobalSettings(_) => "on_global_settings"
+        .OnConfigAction(_) => "on_config_action"
+        .OnHttpResult(_) => "on_http_result"
+        .HostCallResponse(_) => "host_call_response"
+        .RenderView(_) => "render_view"
+        .OnUiEvent(_) => "on_ui_event"
+        .RunAction(_) => "run_action"
+        .BeforeTts(_) => "before_tts"
+        .GetOverlayAsset(_) => "get_overlay_asset"
+        .OnOverlayStyleChanged(_) => "on_overlay_style_changed"
+        .OnWsEvent(_) => "on_ws_event"
+    }
+}
+
+@derive(Eq, Show)
+pub struct HostEnvelope {
+    pub request_id: u64 = 0
+    pub body: HostPayload = .None
+    // Legacy compatibility shims (for tc-desktop until Wave 3 migrates to `body`):
+    pub kind: str = ""
+    pub payload: str = ""
+}
+
+pub fn HostEnvelope.encode(h: HostEnvelope) -> Vec<u8> {
     let w = proto.Writer.new()
-    w.string(1, a.plugin_id)
-    w.string(2, a.key)
-    w.string(3, a.action)
-    w.string(4, a.value)
+    w.uint64(1, h.request_id)
+    match (h.body) {
+        .None => {
+            // Translate legacy shim strings into real proto/plugin/v1 wire tags if provided:
+            if (h.kind == "get_manifest") {
+                w.message(2, [])
+            } else if (h.kind == "shutdown") {
+                w.message(4, [])
+            } else if (h.kind == "ui.action") {
+                let b = UIEvent.encode(UIEvent { node_id: h.payload.clone(), kind: .Click })
+                w.message(12, b.view_of())
+            } else if (h.kind == "overlay.action") {
+                let b = OnConfigActionRequest.encode(OnConfigActionRequest { action_key: h.payload.clone() })
+                w.message(8, b.view_of())
+            } else if (h.kind == "overlay.style_changed") {
+                let b = OnOverlayStyleChangedRequest.encode(OnOverlayStyleChangedRequest { custom_css: h.payload.clone() })
+                w.message(16, b.view_of())
+            }
+        }
+        .GetManifest => w.message(2, [])
+        .Init(v) => { let b = InitRequest.encode(v); w.message(3, b.view_of()) }
+        .Shutdown => w.message(4, [])
+        .OnEvent(v) => { let b = OnEventRequest.encode(v); w.message(5, b.view_of()) }
+        .OnTimer(v) => { let b = OnTimerRequest.encode(v); w.message(6, b.view_of()) }
+        .OnGlobalSettings(v) => { let b = OnGlobalSettingsRequest.encode(v); w.message(7, b.view_of()) }
+        .OnConfigAction(v) => { let b = OnConfigActionRequest.encode(v); w.message(8, b.view_of()) }
+        .OnHttpResult(v) => { let b = OnHTTPResultRequest.encode(v); w.message(9, b.view_of()) }
+        .HostCallResponse(v) => { let b = HostCallResponse.encode(v); w.message(10, b.view_of()) }
+        .RenderView(v) => { let b = RenderViewRequest.encode(v); w.message(11, b.view_of()) }
+        .OnUiEvent(v) => { let b = UIEvent.encode(v); w.message(12, b.view_of()) }
+        .RunAction(v) => { let b = RunActionRequest.encode(v); w.message(13, b.view_of()) }
+        .BeforeTts(v) => { let b = BeforeTTSRequest.encode(v); w.message(14, b.view_of()) }
+        .GetOverlayAsset(v) => { let b = GetOverlayAssetRequest.encode(v); w.message(15, b.view_of()) }
+        .OnOverlayStyleChanged(v) => { let b = OnOverlayStyleChangedRequest.encode(v); w.message(16, b.view_of()) }
+        .OnWsEvent(v) => { let b = OnWSEventRequest.encode(v); w.message(17, b.view_of()) }
+    }
     w.finish()
 }
 
-pub fn UIAction.decode(data: [u8]) -> UIAction fails { proto.Error } {
+pub fn HostEnvelope.decode(data: [u8]) -> HostEnvelope fails { proto.Error } {
     let r = proto.Reader.new(data, proto.Options {})?
-    let out = UIAction {}
+    let out = HostEnvelope {}
     loop {
         match (r.next(data)?) {
             .None => break
             .Some(f) => match (f.number()) {
-                1 => out.plugin_id = r.string(data, f)?
-                2 => out.key = r.string(data, f)?
-                3 => out.action = r.string(data, f)?
-                4 => out.value = r.string(data, f)?
+                1 => out.request_id = r.uint64(data, f)?
+                2 => { let _ = r.child(data, f)?; out.body = .GetManifest }
+                3 => out.body = .Init(InitRequest.decode(r.bytes_view(data, f)?)?)
+                4 => { let _ = r.child(data, f)?; out.body = .Shutdown }
+                5 => out.body = .OnEvent(OnEventRequest.decode(r.bytes_view(data, f)?)?)
+                6 => out.body = .OnTimer(OnTimerRequest.decode(r.bytes_view(data, f)?)?)
+                7 => out.body = .OnGlobalSettings(OnGlobalSettingsRequest.decode(r.bytes_view(data, f)?)?)
+                8 => out.body = .OnConfigAction(OnConfigActionRequest.decode(r.bytes_view(data, f)?)?)
+                9 => out.body = .OnHttpResult(OnHTTPResultRequest.decode(r.bytes_view(data, f)?)?)
+                10 => out.body = .HostCallResponse(HostCallResponse.decode(r.bytes_view(data, f)?)?)
+                11 => out.body = .RenderView(RenderViewRequest.decode(r.bytes_view(data, f)?)?)
+                12 => out.body = .OnUiEvent(UIEvent.decode(r.bytes_view(data, f)?)?)
+                13 => out.body = .RunAction(RunActionRequest.decode(r.bytes_view(data, f)?)?)
+                14 => out.body = .BeforeTts(BeforeTTSRequest.decode(r.bytes_view(data, f)?)?)
+                15 => out.body = .GetOverlayAsset(GetOverlayAssetRequest.decode(r.bytes_view(data, f)?)?)
+                16 => out.body = .OnOverlayStyleChanged(OnOverlayStyleChangedRequest.decode(r.bytes_view(data, f)?)?)
+                17 => out.body = .OnWsEvent(OnWSEventRequest.decode(r.bytes_view(data, f)?)?)
                 _ => ()
             }
         }
     }
+    out.kind = out.body.kind_name()
     out
 }
 
-pub fn tcrp_encode_frame(payload: [u8]) -> Vec<u8> fails { TcrpError } {
-    if (payload.len() > TCRP_MAX_FRAME_BYTES) {
-        fail .PayloadTooLarge
-    }
-    let b = std.bytes.Bytes.with_capacity(payload.len() + 8)
-    b.push_u32_be(TCRP_MAGIC)
-    b.push_u32_be(payload.len().to_u32())
-    b.push_bytes(payload)
-    std.bytes.Bytes.into_vec(move b)
+// --- PluginEnvelope (fields 1..43) ---
+
+@derive(Eq, Show)
+pub enum PluginPayload {
+    None
+    Ack(AckResponse)
+    Manifest(ManifestResponse)
+    Log(LogRequest)
+    GetGlobalSettings
+    SaveGlobalSettings(SaveGlobalSettingsRequest)
+    SetTimer(SetTimerRequest)
+    HttpRequest(HTTPRequest)
+    Speak(SpeakRequest)
+    KvGet(KVGetRequest)
+    KvSet(KVSetRequest)
+    KvDelete(KVDeleteRequest)
+    KvList(KVListRequest)
+    OverlayBroadcast(OverlayBroadcastRequest)
+    UiSnapshot(UISnapshot)
+    UiPatch(UIPatchBatch)
+    RunActionResponse(RunActionResponse)
+    BeforeTtsResponse(BeforeTTSResponse)
+    GetOverlayAssetResponse(GetOverlayAssetResponse)
+    PushUiSnapshot(UISnapshot)
+    PushUiPatch(UIPatchBatch)
+    SendChat(SendChatRequest)
+    Moderate(ModerateRequest)
+    GetVar(GetVarRequest)
+    SetVar(SetVarRequest)
+    EmitTrigger(EmitTriggerRequest)
+    RunBotAction(RunBotActionRequest)
+    UpdateActionVisual(ActionVisualState)
+    ObsRequest(OBSRequest)
+    PlaySound(PlaySoundRequest)
+    GroupRequest(GroupRequest)
+    ListVars(ListVarsRequest)
+    PlatformAction(PlatformActionRequest)
+    BotControl(BotControlRequest)
+    WsConnect(WSConnectRequest)
+    WsSend(WSSendRequest)
+    WsClose(WSCloseRequest)
+    QueryEventLogs(QueryEventLogsRequest)
+    ListSessions(ListSessionsRequest)
+    SaveExportFile(SaveExportFileRequest)
+    GetChatFilterConfig
+    LlmChat(LLMChatRequest)
+    GetOverlayTheme
 }
 
-pub fn tcrp_decode_frame(frame: [u8]) -> Vec<u8> fails { TcrpError } {
-    if (frame.len() < 8) {
-        fail .Truncated
+pub fn PluginPayload.kind_name(p: PluginPayload) -> str {
+    match p {
+        .None => ""
+        .Ack(_) => "ack"
+        .Manifest(_) => "manifest"
+        .Log(_) => "log"
+        .GetGlobalSettings => "get_global_settings"
+        .SaveGlobalSettings(_) => "save_global_settings"
+        .SetTimer(_) => "set_timer"
+        .HttpRequest(_) => "http_request"
+        .Speak(_) => "speak"
+        .KvGet(_) => "kv_get"
+        .KvSet(_) => "kv_set"
+        .KvDelete(_) => "kv_delete"
+        .KvList(_) => "kv_list"
+        .OverlayBroadcast(_) => "overlay_broadcast"
+        .UiSnapshot(_) => "ui_snapshot"
+        .UiPatch(_) => "ui_patch"
+        .RunActionResponse(_) => "run_action_response"
+        .BeforeTtsResponse(_) => "before_tts_response"
+        .GetOverlayAssetResponse(_) => "get_overlay_asset_response"
+        .PushUiSnapshot(_) => "push_ui_snapshot"
+        .PushUiPatch(_) => "push_ui_patch"
+        .SendChat(_) => "send_chat"
+        .Moderate(_) => "moderate"
+        .GetVar(_) => "get_var"
+        .SetVar(_) => "set_var"
+        .EmitTrigger(_) => "emit_trigger"
+        .RunBotAction(_) => "run_bot_action"
+        .UpdateActionVisual(_) => "update_action_visual"
+        .ObsRequest(_) => "obs_request"
+        .PlaySound(_) => "play_sound"
+        .GroupRequest(_) => "group_request"
+        .ListVars(_) => "list_vars"
+        .PlatformAction(_) => "platform_action"
+        .BotControl(_) => "bot_control"
+        .WsConnect(_) => "ws_connect"
+        .WsSend(_) => "ws_send"
+        .WsClose(_) => "ws_close"
+        .QueryEventLogs(_) => "query_event_logs"
+        .ListSessions(_) => "list_sessions"
+        .SaveExportFile(_) => "save_export_file"
+        .GetChatFilterConfig => "get_chat_filter_config"
+        .LlmChat(_) => "llm_chat"
+        .GetOverlayTheme => "get_overlay_theme"
     }
-    let magic = (frame[0].to_u32() << 24) |
-        (frame[1].to_u32() << 16) |
-        (frame[2].to_u32() << 8) |
-        frame[3].to_u32()
-    if (magic != TCRP_MAGIC) {
-        fail .BadMagic
+}
+
+@derive(Eq, Show)
+pub struct PluginEnvelope {
+    pub request_id: u64 = 0
+    pub body: PluginPayload = .None
+    // Legacy compatibility shims (for tc-desktop until Wave 3 migrates to `body`):
+    pub kind: str = ""
+    pub payload: str = ""
+    pub error_msg: str = ""
+}
+
+pub fn PluginEnvelope.encode(p: PluginEnvelope) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1, p.request_id)
+    match (p.body) {
+        .None => ()
+        .Ack(v) => { let b = AckResponse.encode(v); w.message(2, b.view_of()) }
+        .Manifest(v) => { let b = ManifestResponse.encode(v); w.message(3, b.view_of()) }
+        .Log(v) => { let b = LogRequest.encode(v); w.message(4, b.view_of()) }
+        .GetGlobalSettings => w.message(5, [])
+        .SaveGlobalSettings(v) => { let b = SaveGlobalSettingsRequest.encode(v); w.message(6, b.view_of()) }
+        .SetTimer(v) => { let b = SetTimerRequest.encode(v); w.message(7, b.view_of()) }
+        .HttpRequest(v) => { let b = HTTPRequest.encode(v); w.message(8, b.view_of()) }
+        .Speak(v) => { let b = SpeakRequest.encode(v); w.message(9, b.view_of()) }
+        .KvGet(v) => { let b = KVGetRequest.encode(v); w.message(10, b.view_of()) }
+        .KvSet(v) => { let b = KVSetRequest.encode(v); w.message(11, b.view_of()) }
+        .KvDelete(v) => { let b = KVDeleteRequest.encode(v); w.message(12, b.view_of()) }
+        .KvList(v) => { let b = KVListRequest.encode(v); w.message(13, b.view_of()) }
+        .OverlayBroadcast(v) => { let b = OverlayBroadcastRequest.encode(v); w.message(14, b.view_of()) }
+        .UiSnapshot(v) => { let b = UISnapshot.encode(v); w.message(15, b.view_of()) }
+        .UiPatch(v) => { let b = UIPatchBatch.encode(v); w.message(16, b.view_of()) }
+        .RunActionResponse(v) => { let b = RunActionResponse.encode(v); w.message(17, b.view_of()) }
+        .BeforeTtsResponse(v) => { let b = BeforeTTSResponse.encode(v); w.message(18, b.view_of()) }
+        .GetOverlayAssetResponse(v) => { let b = GetOverlayAssetResponse.encode(v); w.message(19, b.view_of()) }
+        .PushUiSnapshot(v) => { let b = UISnapshot.encode(v); w.message(20, b.view_of()) }
+        .PushUiPatch(v) => { let b = UIPatchBatch.encode(v); w.message(21, b.view_of()) }
+        .SendChat(v) => { let b = SendChatRequest.encode(v); w.message(22, b.view_of()) }
+        .Moderate(v) => { let b = ModerateRequest.encode(v); w.message(23, b.view_of()) }
+        .GetVar(v) => { let b = GetVarRequest.encode(v); w.message(24, b.view_of()) }
+        .SetVar(v) => { let b = SetVarRequest.encode(v); w.message(25, b.view_of()) }
+        .EmitTrigger(v) => { let b = EmitTriggerRequest.encode(v); w.message(26, b.view_of()) }
+        .RunBotAction(v) => { let b = RunBotActionRequest.encode(v); w.message(27, b.view_of()) }
+        .UpdateActionVisual(v) => { let b = ActionVisualState.encode(v); w.message(28, b.view_of()) }
+        .ObsRequest(v) => { let b = OBSRequest.encode(v); w.message(29, b.view_of()) }
+        .PlaySound(v) => { let b = PlaySoundRequest.encode(v); w.message(30, b.view_of()) }
+        .GroupRequest(v) => { let b = GroupRequest.encode(v); w.message(31, b.view_of()) }
+        .ListVars(v) => { let b = ListVarsRequest.encode(v); w.message(32, b.view_of()) }
+        .PlatformAction(v) => { let b = PlatformActionRequest.encode(v); w.message(33, b.view_of()) }
+        .BotControl(v) => { let b = BotControlRequest.encode(v); w.message(34, b.view_of()) }
+        .WsConnect(v) => { let b = WSConnectRequest.encode(v); w.message(35, b.view_of()) }
+        .WsSend(v) => { let b = WSSendRequest.encode(v); w.message(36, b.view_of()) }
+        .WsClose(v) => { let b = WSCloseRequest.encode(v); w.message(37, b.view_of()) }
+        .QueryEventLogs(v) => { let b = QueryEventLogsRequest.encode(v); w.message(38, b.view_of()) }
+        .ListSessions(v) => { let b = ListSessionsRequest.encode(v); w.message(39, b.view_of()) }
+        .SaveExportFile(v) => { let b = SaveExportFileRequest.encode(v); w.message(40, b.view_of()) }
+        .GetChatFilterConfig => w.message(41, [])
+        .LlmChat(v) => { let b = LLMChatRequest.encode(v); w.message(42, b.view_of()) }
+        .GetOverlayTheme => w.message(43, [])
     }
-    let len: u64 = ((frame[4].to_u32() << 24) |
-        (frame[5].to_u32() << 16) |
-        (frame[6].to_u32() << 8) |
-        frame[7].to_u32()).to_u64()
-    if (len > TCRP_MAX_FRAME_BYTES) {
-        fail .PayloadTooLarge
+    w.finish()
+}
+
+pub fn PluginEnvelope.decode(data: [u8]) -> PluginEnvelope fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PluginEnvelope {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.request_id = r.uint64(data, f)?
+                2 => {
+                    let ack = AckResponse.decode(r.bytes_view(data, f)?)?
+                    if (ack.error is .Some(ae)) { out.error_msg = ae.message.clone() }
+                    out.body = .Ack(ack)
+                }
+                3 => {
+                    let mr = ManifestResponse.decode(r.bytes_view(data, f)?)?
+                    if (mr.error is .Some(ae)) { out.error_msg = ae.message.clone() }
+                    out.body = .Manifest(mr)
+                }
+                4 => out.body = .Log(LogRequest.decode(r.bytes_view(data, f)?)?)
+                5 => { let _ = r.child(data, f)?; out.body = .GetGlobalSettings }
+                6 => out.body = .SaveGlobalSettings(SaveGlobalSettingsRequest.decode(r.bytes_view(data, f)?)?)
+                7 => out.body = .SetTimer(SetTimerRequest.decode(r.bytes_view(data, f)?)?)
+                8 => out.body = .HttpRequest(HTTPRequest.decode(r.bytes_view(data, f)?)?)
+                9 => out.body = .Speak(SpeakRequest.decode(r.bytes_view(data, f)?)?)
+                10 => out.body = .KvGet(KVGetRequest.decode(r.bytes_view(data, f)?)?)
+                11 => out.body = .KvSet(KVSetRequest.decode(r.bytes_view(data, f)?)?)
+                12 => out.body = .KvDelete(KVDeleteRequest.decode(r.bytes_view(data, f)?)?)
+                13 => out.body = .KvList(KVListRequest.decode(r.bytes_view(data, f)?)?)
+                14 => out.body = .OverlayBroadcast(OverlayBroadcastRequest.decode(r.bytes_view(data, f)?)?)
+                15 => out.body = .UiSnapshot(UISnapshot.decode(r.bytes_view(data, f)?)?)
+                16 => out.body = .UiPatch(UIPatchBatch.decode(r.bytes_view(data, f)?)?)
+                17 => {
+                    let rr = RunActionResponse.decode(r.bytes_view(data, f)?)?
+                    if (rr.error is .Some(ae)) { out.error_msg = ae.message.clone() }
+                    out.body = .RunActionResponse(rr)
+                }
+                18 => out.body = .BeforeTtsResponse(BeforeTTSResponse.decode(r.bytes_view(data, f)?)?)
+                19 => {
+                    let gr = GetOverlayAssetResponse.decode(r.bytes_view(data, f)?)?
+                    if (gr.error is .Some(ae)) { out.error_msg = ae.message.clone() }
+                    out.body = .GetOverlayAssetResponse(gr)
+                }
+                20 => out.body = .PushUiSnapshot(UISnapshot.decode(r.bytes_view(data, f)?)?)
+                21 => out.body = .PushUiPatch(UIPatchBatch.decode(r.bytes_view(data, f)?)?)
+                22 => out.body = .SendChat(SendChatRequest.decode(r.bytes_view(data, f)?)?)
+                23 => out.body = .Moderate(ModerateRequest.decode(r.bytes_view(data, f)?)?)
+                24 => out.body = .GetVar(GetVarRequest.decode(r.bytes_view(data, f)?)?)
+                25 => out.body = .SetVar(SetVarRequest.decode(r.bytes_view(data, f)?)?)
+                26 => out.body = .EmitTrigger(EmitTriggerRequest.decode(r.bytes_view(data, f)?)?)
+                27 => out.body = .RunBotAction(RunBotActionRequest.decode(r.bytes_view(data, f)?)?)
+                28 => out.body = .UpdateActionVisual(ActionVisualState.decode(r.bytes_view(data, f)?)?)
+                29 => out.body = .ObsRequest(OBSRequest.decode(r.bytes_view(data, f)?)?)
+                30 => out.body = .PlaySound(PlaySoundRequest.decode(r.bytes_view(data, f)?)?)
+                31 => out.body = .GroupRequest(GroupRequest.decode(r.bytes_view(data, f)?)?)
+                32 => out.body = .ListVars(ListVarsRequest.decode(r.bytes_view(data, f)?)?)
+                33 => out.body = .PlatformAction(PlatformActionRequest.decode(r.bytes_view(data, f)?)?)
+                34 => out.body = .BotControl(BotControlRequest.decode(r.bytes_view(data, f)?)?)
+                35 => out.body = .WsConnect(WSConnectRequest.decode(r.bytes_view(data, f)?)?)
+                36 => out.body = .WsSend(WSSendRequest.decode(r.bytes_view(data, f)?)?)
+                37 => out.body = .WsClose(WSCloseRequest.decode(r.bytes_view(data, f)?)?)
+                38 => out.body = .QueryEventLogs(QueryEventLogsRequest.decode(r.bytes_view(data, f)?)?)
+                39 => out.body = .ListSessions(ListSessionsRequest.decode(r.bytes_view(data, f)?)?)
+                40 => out.body = .SaveExportFile(SaveExportFileRequest.decode(r.bytes_view(data, f)?)?)
+                41 => { let _ = r.child(data, f)?; out.body = .GetChatFilterConfig }
+                42 => out.body = .LlmChat(LLMChatRequest.decode(r.bytes_view(data, f)?)?)
+                43 => { let _ = r.child(data, f)?; out.body = .GetOverlayTheme }
+                _ => ()
+            }
+        }
     }
-    if (frame.len() < 8 + len) {
-        fail .Truncated
-    }
-    let out: Vec<u8> = Vec.with_capacity(len)
-    for i in 0..len {
-        out.push(frame[8 + i])
-    }
+    out.kind = out.body.kind_name()
     out
 }
 
-test "plugin manifest and event proto round-trip" {
-    let m = PluginManifest {
-        id: "com.example.greeter"
-        name: "Greeter"
-        version: "1.2.0"
-        backend: .Native
-        capabilities: ["chat.read", "ui.tab"]
-        overlay_routes: ["/greeter"]
+// =========================================================================
+// Comprehensive Wire Parity Unit Tests (proto/plugin/v1 v1.7.0)
+// =========================================================================
+
+test "proto/plugin/v1 Manifest, SettingsMap, and OverlayWidgetDef round-trip" {
+    let m = Manifest {
+        uuid: "com.github.mrpoundsign.towncrier.examples.wasm-greeter"
+        name: "WASM Greeter"
+        version: "1.0.0"
+        author: "TownCrier"
+        description: "Greets chatters"
+        icon_svg: "<svg/>"
+        api_version: .Some(ProtocolVersion { major: 1, minor: 7, patch: 0, min_host_minor: 0 })
+        required_capabilities: ["core.v1", "events.v1", "kv.v1", "tts.v1"]
+        optional_capabilities: ["overlay.theme.v1"]
+        subscribed_events: ["follow", "message"]
+        permissions: .Some(Permissions {
+            allowed_hosts: ["api.example.com", "*.twitch.tv"]
+            speak_tts: true
+            read_events: true
+            kv_storage: true
+            ui_views: true
+            overlay_broadcast: true
+        })
+        max_memory_mb: 64
+        global_settings_schema: [
+            SettingField {
+                key: "greet_follows"
+                label: "Greet New Followers"
+                field_type: .Bool
+                section: "General"
+                default_value: .Some(SettingValue { kind: .BoolVal(false) }) // explicit false in oneof!
+                required: true
+            }
+            SettingField {
+                key: "mode"
+                label: "Mode"
+                field_type: .Select
+                options: [SelectOption { label: "Fast", value: "fast" }]
+            }
+        ]
+        actions: [
+            ActionDescriptor {
+                id: "greet"
+                name: "Greet"
+                category: "Chat"
+                controllers: ["button"]
+                default_title: "Greet"
+                default_color: "#38BDF8"
+            }
+        ]
+        triggers: [
+            TriggerDescriptor {
+                id: "on_greet"
+                name: "On Greet"
+                args: [TriggerArgDescriptor { key: "user", description: "User", sample: "Alice" }]
+            }
+        ]
+        commands: [
+            CommandDescriptor { id: "cmd1", command: "!greet", consume_tts: true }
+        ]
+        views: [
+            ViewDescriptor { id: "main", title: "Greeter", placement: .MainTab }
+        ]
+        overlay_widgets: [
+            OverlayWidgetDef {
+                id: "banner"
+                name: "Banner"
+                entry_asset: "index.html"
+                default_w: 400.0
+                default_h: 120.0
+                supports_host_theme: true
+            }
+        ]
+        min_towncrier_version: "0.7.0"
     }
-    let wire = PluginManifest.encode(m)
-    let got = PluginManifest.decode(wire.view_of())?
+    let wire = Manifest.encode(m)
+    let got = Manifest.decode(wire.view_of())?
     assert got == m
 
-    let ev = PluginEvent {
-        event_type: "chat.message"
-        platform: "twitch"
-        user_name: "alice"
-        text: "hi!"
-        amount: 4.99
-        timestamp_ms: 1700000000
-    }
-    let ev_wire = PluginEvent.encode(ev)
-    let ev_got = PluginEvent.decode(ev_wire.view_of())?
-    assert ev_got == ev
+    // Verify proto3 oneof presence for zero/false/empty scalars inside SettingValue!
+    let sm = SettingsMap {}
+    sm.values.insert("flag_false", SettingValue { kind: .BoolVal(false) })
+    sm.values.insert("zero_num", SettingValue { kind: .NumberVal(0.0) })
+    sm.values.insert("empty_str", SettingValue { kind: .StringVal("") })
+    sm.values.insert("info", SettingValue { kind: .InfoVal(InfoValue { text: "OK", copyable: true }) })
+    sm.values.insert("link", SettingValue { kind: .LinkVal(LinkValue { url: "https://example.com", label: "Docs" }) })
+    sm.values.insert("btn", SettingValue { kind: .ButtonVal(ButtonValue { label: "Go", disabled: true }) })
+    let sm_got = SettingsMap.decode(SettingsMap.encode(sm).view_of())?
+    assert sm_got == sm
+    assert PluginCapability.parse("bot.before_tts.v1") == .Some(.BotBeforeTtsV1)
+    assert PluginCapability.LlmChatV1.as_str() == "llm.chat.v1"
 }
 
-test "tcrp exact 12-byte preamble, len frame, and envelopes round-trip" {
+test "proto/plugin/v1 HostEnvelope, PluginEnvelope, and HostCallResponse round-trip across all RPCs" {
+    // GetManifest exact wire check: tag 1 (request_id=1) = 0x08 0x01, tag 2 (len-delimited empty) = 0x12 0x00
+    let gm = HostEnvelope { request_id: 1, body: .GetManifest }
+    let gm_wire = HostEnvelope.encode(gm)
+    assert gm_wire == [0x08u8, 0x01u8, 0x12u8, 0x00u8]
+    let gm_dec = HostEnvelope.decode(gm_wire.view_of())?
+    assert gm_dec.request_id == 1 && gm_dec.body == .GetManifest && gm_dec.kind == "get_manifest"
+
+    // InitRequest
+    let init_env = HostEnvelope {
+        request_id: 2
+        body: .Init(InitRequest {
+            host_api_version: .Some(ProtocolVersion { major: 1, minor: 7, patch: 0 })
+            host_app_version: "0.7.0"
+            supported_capabilities: ["core.v1", "kv.v1"]
+            host_utc_offset_seconds: -18000
+            host_tz_name: "EST"
+            granted_capabilities: ["core.v1"]
+        })
+    }
+    let init_dec = HostEnvelope.decode(HostEnvelope.encode(init_env).view_of())?
+    assert init_dec.body == init_env.body
+
+    // OnEvent (StreamEvent + VoiceTranscript)
+    let ev_env = HostEnvelope {
+        request_id: 3
+        body: .OnEvent(OnEventRequest {
+            event: .StreamEvent(StreamEvent {
+                id: "msg-1"
+                platform: "twitch"
+                kind: "follow"
+                user_name: "alice"
+                display_name: "Alice"
+                roles: ["subscriber"]
+                emote_spans: [EmoteSpan { start: 0, end: 5, id: "e1", name: "Kappa" }]
+                text: "Kappa hi"
+                amount: 5.0
+                stream_is_live: true
+                stream_session_id: 42
+            })
+        })
+    }
+    assert HostEnvelope.decode(HostEnvelope.encode(ev_env).view_of())?.body == ev_env.body
+
+    let vt_env = HostEnvelope {
+        request_id: 4
+        body: .OnEvent(OnEventRequest {
+            event: .VoiceTranscript(VoiceTranscriptEvent {
+                id: "vt-1"
+                text: "computer mute"
+                normalized_text: "computer mute"
+                detected_lang: "en"
+                decode_ms: 120
+                wake_state: "armed"
+                fired_commands: ["mute"]
+            })
+        })
+    }
+    assert HostEnvelope.decode(HostEnvelope.encode(vt_env).view_of())?.body == vt_env.body
+
+    // BeforeTTS, RunAction, GetOverlayAsset, OnUIAction, OnConfigAction, Shutdown
+    let btts = HostEnvelope {
+        request_id: 5
+        body: .BeforeTts(BeforeTTSRequest { proposed_text: "hello", proposed_voice: "af_heart", proposed_speed: 1.1 })
+    }
+    assert HostEnvelope.decode(HostEnvelope.encode(btts).view_of())?.body == btts.body
+
+    let args = ActionArgs {}
+    args.args.insert("count", ActionValue { kind: .IntVal(0) }) // zero in oneof preserved!
+    args.args.insert("flag", ActionValue { kind: .BoolVal(false) })
+    let ra = HostEnvelope { request_id: 6, body: .RunAction(RunActionRequest { action_id: "act1", args: .Some(args) }) }
+    assert HostEnvelope.decode(HostEnvelope.encode(ra).view_of())?.body == ra.body
+
+    let goa = HostEnvelope { request_id: 7, body: .GetOverlayAsset(GetOverlayAssetRequest { path: "index.html" }) }
+    assert HostEnvelope.decode(HostEnvelope.encode(goa).view_of())?.body == goa.body
+
+    let uie = HostEnvelope { request_id: 8, body: .OnUiEvent(UIEvent { view_id: "main", node_id: "btn1", kind: .Click, string_value: "go" }) }
+    assert HostEnvelope.decode(HostEnvelope.encode(uie).view_of())?.body == uie.body
+
+    let cfg_act = HostEnvelope { request_id: 9, body: .OnConfigAction(OnConfigActionRequest { action_key: "testGreet" }) }
+    assert HostEnvelope.decode(HostEnvelope.encode(cfg_act).view_of())?.body == cfg_act.body
+
+    let shut = HostEnvelope { request_id: 10, body: .Shutdown }
+    assert HostEnvelope.decode(HostEnvelope.encode(shut).view_of())?.body == .Shutdown
+
+    // PluginEnvelope host calls: HTTP, KV, Settings, Timer, WS, Speak, Chat, Log, OverlayBroadcast, LLM
+    let http_hdrs: Map<str, str> = Map.new()
+    http_hdrs.insert("Accept", "application/json")
+    let pe_http = PluginEnvelope {
+        request_id: 11
+        body: .HttpRequest(HTTPRequest {
+            method: "POST"
+            url: "https://api.example.com/v1"
+            headers: http_hdrs
+            body: [123u8, 125u8]
+            timeout_ms: 5000
+        })
+    }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe_http).view_of())?.body == pe_http.body
+
+    let pe_kv = PluginEnvelope { request_id: 12, body: .KvSet(KVSetRequest { key: "k1", value: [0u8, 1u8, 255u8] }) }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe_kv).view_of())?.body == pe_kv.body
+
+    let pe_timer = PluginEnvelope { request_id: 13, body: .SetTimer(SetTimerRequest { timer_id: "tick", context: "ctx", interval_ms: 1000 }) }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe_timer).view_of())?.body == pe_timer.body
+
+    let pe_ws = PluginEnvelope { request_id: 14, body: .WsConnect(WSConnectRequest { conn_id: "c1", url: "wss://ws.example.com", subprotocols: ["v1"] }) }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe_ws).view_of())?.body == pe_ws.body
+
+    let pe_speak = PluginEnvelope { request_id: 15, body: .Speak(SpeakRequest { text: "Welcome!", voice_id: "af_heart", speed: 1.0, username: "Greeter" }) }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe_speak).view_of())?.body == pe_speak.body
+
+    let pe_chat = PluginEnvelope { request_id: 16, body: .SendChat(SendChatRequest { platform: "twitch", text: "Hi!", as_announcement: true }) }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe_chat).view_of())?.body == pe_chat.body
+
+    let pe_log = PluginEnvelope { request_id: 17, body: .Log(LogRequest { level: .Info, message: "started" }) }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe_log).view_of())?.body == pe_log.body
+
+    let pe_ov = PluginEnvelope { request_id: 18, body: .OverlayBroadcast(OverlayBroadcastRequest { event_name: "alert", json_payload: "{\"n\":1}" }) }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe_ov).view_of())?.body == pe_ov.body
+
+    // HostCallResponse with typed result & error
+    let hcr = HostCallResponse {
+        ok: true
+        result: .KvGet(KVGetResponse { found: true, value: [42u8, 43u8] })
+    }
+    let hcr_dec = HostCallResponse.decode(HostCallResponse.encode(hcr).view_of())?
+    assert hcr_dec.ok && hcr_dec.result == hcr.result
+
+    let hcr_err = HostCallResponse.err(.PermissionDenied, "missing speak_tts")
+    let hcr_err_dec = HostCallResponse.decode(HostCallResponse.encode(hcr_err).view_of())?
+    assert !hcr_err_dec.ok && hcr_err_dec.error_msg == "missing speak_tts"
+    if (hcr_err_dec.error is .Some(ae)) {
+        assert ae.code == .PermissionDenied
+    } else {
+        assert false
+    }
+}
+
+test "proto/plugin/v1 all 24 UINode variants and all 7 UIPatchOp ops round-trip" {
+    let leaf_text = UINode { id: "t1", widget: .Text(TextNode { text: "Hello", size: 14.0, bold: true, align: .Center, tone: .Accent }) }
+    let all_24: Vec<UINode> = [
+        UINode.vbox("n1", [leaf_text.clone()])
+        UINode.hbox("n2", [leaf_text.clone()])
+        UINode.border("n3", .Some(leaf_text.clone()), .None, .None, .None, .Some(leaf_text.clone()))
+        UINode.split("n4", .Vertical, 0.35, .Some(leaf_text.clone()), .Some(leaf_text.clone()))
+        UINode {
+            id: "n5"
+            widget: .Tabs(TabsNode { tabs: [TabItem { id: "tab1", title: "Tab 1", content_idx: 0 }], selected_id: "tab1" })
+            children: [leaf_text.clone()]
+        }
+        UINode { id: "n6", widget: .Scroll(ScrollNode { horizontal: true, min_width: 200.0, min_height: 150.0 }), children: [leaf_text.clone()] }
+        UINode { id: "n7", widget: .Grid(GridNode { columns: 3 }), children: [leaf_text.clone()] }
+        UINode.card("n8", "Card", "Sub", .Some(leaf_text.clone()))
+        UINode { id: "n9", widget: .Padded, children: [leaf_text.clone()] }
+        UINode { id: "n10", widget: .Spacer }
+        UINode { id: "n11", widget: .Separator }
+        leaf_text.clone()
+        UINode { id: "n13", widget: .Badge(BadgeNode { text: "LIVE", tone: .Success }) }
+        UINode { id: "n14", widget: .Image(ImageNode { url: "https://example.com/a.png", data: [1u8, 2u8], width: 64.0, height: 64.0, fill_mode: .Cover }) }
+        UINode { id: "n15", widget: .Progress(ProgressNode { value: 0.75, indeterminate: false }) }
+        UINode { id: "n16", widget: .Meter(MeterNode { value: 0.6, peak: 0.9, label: "Mic", tone: .Warning }) }
+        UINode { id: "n17", widget: .Markdown(MarkdownNode { markdown: "# Title" }) }
+        UINode { id: "n18", widget: .EmptyState(EmptyStateNode { title: "Empty", subtitle: "None", icon_name: "info", action_id: "add", action_label: "Add" }) }
+        UINode { id: "n19", widget: .Button(ButtonNode { label: "Save", icon_name: "check", importance: .High, tooltip: "Save now", disabled: false }) }
+        UINode { id: "n20", widget: .TextInput(TextInputNode { placeholder: "Name", value: "Alice", multiline: false, password: false, debounce_ms: 250, force_value: true }) }
+        UINode { id: "n21", widget: .Checkbox(CheckboxNode { label: "Enable", checked: true, disabled: false }) }
+        UINode { id: "n22", widget: .Select(SelectNode { options: ["A", "B"], selected: "B", placeholder: "Pick" }) }
+        UINode { id: "n23", widget: .Slider(SliderNode { min: 0.0, max: 100.0, step: 5.0, value: 50.0 }) }
+        UINode {
+            id: "n24"
+            widget: .VirtualList(VirtualListNode { rows: [VirtualListRowMeta { key: "r1", content_idx: 0 }], min_height: 300.0 })
+            children: [leaf_text.clone()]
+        }
+    ]
+    assert all_24.len() == 24
+    let root = UINode.vbox("root", all_24)
+    let snap = UISnapshot { view_id: "main", revision: 7, root: .Some(root) }
+    let snap_dec = UISnapshot.decode(UISnapshot.encode(snap).view_of())?
+    assert snap_dec.view_id == "main" && snap_dec.revision == 7
+    if (snap_dec.root is .Some(rnode)) {
+        assert rnode.widget == .VBox
+        assert rnode.children.len() == 24
+        assert rnode.children[18].kind == "button" && rnode.children[18].label == "Save"
+        assert rnode.children[10].kind == "divider"
+        if (rnode.children[2].widget is .Border(bs)) {
+            assert bs.top == 0 && bs.center == 1 && rnode.children[2].children.len() == 2
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // All 7 UIPatchOp ops + optional proto3 presence on SetPropsOp (explicit false / 0.0 / "")
+    let batch = UIPatchBatch {
+        view_id: "main"
+        base_revision: 7
+        revision: 8
+        ops: [
+            UIPatchOp {
+                op: .SetProps(SetPropsOp {
+                    target_id: "n20"
+                    hidden: .Some(false)
+                    value: .Some("")
+                    force_value: true
+                    number_value: .Some(0.0)
+                    bool_value: .Some(false)
+                    disabled: .Some(false)
+                    tone: .Some(.Default)
+                    importance: .Some(.Danger)
+                    options: ["X", "Y"]
+                    replace_options: true
+                })
+            }
+            UIPatchOp { op: .ReplaceSubtree(ReplaceSubtreeOp { target_id: "n12", node: .Some(leaf_text.clone()) }) }
+            UIPatchOp { op: .InsertChild(InsertChildOp { parent_id: "root", index: 1, node: .Some(leaf_text) }) }
+            UIPatchOp { op: .RemoveChild(RemoveChildOp { target_id: "n10" }) }
+            UIPatchOp { op: .ShowToast(ShowToastOp { message: "Saved!", tone: .Success }) }
+            UIPatchOp { op: .ShowDialog(ShowDialogOp { dialog_id: "d1", title: "Confirm", body: "Sure?", confirm_label: "Yes", cancel_label: "No" }) }
+            UIPatchOp { op: .SaveFile(SaveFileOp { default_filename: "out.json", data: [123u8, 125u8], mime_type: "application/json" }) }
+        ]
+    }
+    let batch_dec = UIPatchBatch.decode(UIPatchBatch.encode(batch).view_of())?
+    assert batch_dec.view_id == "main" && batch_dec.base_revision == 7 && batch_dec.revision == 8
+    assert batch_dec.ops.len() == 7
+    if (batch_dec.ops[0].op is .SetProps(sp)) {
+        assert sp.hidden == .Some(false)
+        assert sp.value == .Some("")
+        assert sp.number_value == .Some(0.0)
+        assert sp.bool_value == .Some(false)
+        assert sp.tone == .Some(.Default)
+        assert sp.importance == .Some(.Danger)
+    } else {
+        assert false
+    }
+}
+
+test "tcrp exact 12-byte preamble, len frame, and handshake response round-trip" {
     let pre = tcrp_encode_preamble(1u16, 0u16, "secret-token-abc")?
     assert pre.len() == 12u64 + 16u64
     assert pre[0] == 0x54u8 && pre[1] == 0x43u8 && pre[2] == 0x52u8 && pre[3] == 0x50u8
-    assert pre[4] == 0u8 && pre[5] == 1u8 && pre[6] == 0u8 && pre[7] == 0u8
     let (maj, min_m, tok, cons) = tcrp_decode_preamble(pre.view_of())?
     assert maj == 1u16 && min_m == 0u16 && tok == "secret-token-abc" && cons == pre.len()
 
-    let he = HostEnvelope { request_id: 7u64, kind: "get_manifest", payload: "{}" }
-    let hf = tcrp_encode_len_frame(HostEnvelope.encode(he).view_of())?
-    let (hp, hcons) = tcrp_decode_len_frame(hf.view_of())?
-    assert hcons == hf.len()
-    assert HostEnvelope.decode(hp.view_of())? == he
-
-    let pe = PluginEnvelope { request_id: 7u64, kind: "host_call", payload: "{\"method\":\"kv.get\"}", error_msg: "" }
-    assert PluginEnvelope.decode(PluginEnvelope.encode(pe).view_of())? == pe
-
-    let hr = HostCallResponse { ok: true, payload: "{\"val\":\"hi\"}", error_msg: "" }
-    assert HostCallResponse.decode(HostCallResponse.encode(hr).view_of())? == hr
-
-    let ua = UIAction { plugin_id: "p1", key: "btn1", action: "click", value: "1" }
-    assert UIAction.decode(UIAction.encode(ua).view_of())? == ua
-
-    let payload: Vec<u8> = [1, 2, 3, 4, 5]
-    let frame = tcrp_encode_frame(payload.view_of())?
-    let decoded = tcrp_decode_frame(frame.view_of())?
-    assert decoded == payload
+    let hs = HandshakeResponse {
+        ok: true
+        host_major: HOST_API_MAJOR
+        host_minor: HOST_API_MINOR
+        host_patch: HOST_API_PATCH
+        supported_capabilities: ["core.v1", "kv.v1"]
+    }
+    let hsf = tcrp_encode_len_frame(HandshakeResponse.encode(hs).view_of())?
+    let (hsp, hcons) = tcrp_decode_len_frame(hsf.view_of())?
+    assert hcons == hsf.len()
+    assert HandshakeResponse.decode(hsp.view_of())? == hs
 
     let bad: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
     let rejected = try {

@@ -1,0 +1,383 @@
+namespace tc_pluginhost
+
+// Exact port of internal/pluginhost/version.go (Plugin API v1.7.0, 30 capabilities):
+// - Version negotiation & minimum TownCrier SemVer validation
+// - Required/optional capability validation & resolution
+// - Manifest permission & overlay widget ID validation
+// - HandshakeResponse builder for TCRP native plugins
+
+pub const HOST_API_MAJOR: u32 = tc_proto.HOST_API_MAJOR
+pub const HOST_API_MINOR: u32 = tc_proto.HOST_API_MINOR
+pub const HOST_API_PATCH: u32 = tc_proto.HOST_API_PATCH
+
+pub const STREAMERBOT_COMPAT_UUID: str = "com.mrpoundsign.towncrier.sbcompat"
+pub const STREAMERBOT_COMPAT_CAPABILITY: str = "compat.streamerbot.v1"
+
+pub fn host_version_string() -> str {
+    "${HOST_API_MAJOR}.${HOST_API_MINOR}.${HOST_API_PATCH}"
+}
+
+pub fn format_protocol_version(v: Option<tc_proto.ProtocolVersion>) -> str {
+    let .Some(pv) = v else { return "unspecified" }
+    if (pv.major == 0u32) { return "unspecified" }
+    "v${pv.major}.${pv.minor}.${pv.patch}"
+}
+
+pub fn supported_capabilities() -> Vec<str> {
+    [
+        "core.v1"
+        "events.v1"
+        "eventlog.v1"
+        "exports.v1"
+        "exports.custom_path.v1"
+        "stt.v1"
+        "kv.v1"
+        "http.v1"
+        "ws.v1"
+        "tts.v1"
+        "overlay.v1"
+        "overlay.theme.v1"
+        "ui.v1"
+        "overlay.routes.v1"
+        "overlay.widgets.v1"
+        "overlay.widgets.v2"
+        "capabilities.optional.v1"
+        "bot.events.v1"
+        "bot.before_tts.v1"
+        "bot.chat.v1"
+        "bot.moderate.v1"
+        "bot.variables.v1"
+        "bot.actions.v1"
+        "compat.streamerbot.v1"
+        "bot.obs.v1"
+        "bot.groups.v1"
+        "bot.sound.v1"
+        "bot.platform.v1"
+        "bot.control.v1"
+        "llm.chat.v1"
+    ]
+}
+
+fn vec_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if (x == target) { return true }
+    }
+    false
+}
+
+pub fn normalize_platform_action_op(raw: str) -> Option<str> {
+    let s = raw.trim()
+    for i in 0..s.len() {
+        if (s.byte(i) >= 0x80u8) { return .None }
+    }
+    .Some(std.text.ascii_lower_str(s))
+}
+
+pub fn check_version(plugin_major: u32, min_host_minor: u32) -> Option<tc_proto.APIError> {
+    if (plugin_major == 0u32) {
+        return .Some(tc_proto.APIError {
+            code: .UnsupportedApiVersion
+            message: "Plugin reported invalid API major version 0; TownCrier requires API v${HOST_API_MAJOR}.x"
+            required_major: HOST_API_MAJOR
+            required_minor: HOST_API_MINOR
+        })
+    }
+    if (plugin_major < HOST_API_MAJOR) {
+        return .Some(tc_proto.APIError {
+            code: .UnsupportedApiVersion
+            message: "Plugin targets legacy API v${plugin_major} (current host is v${host_version_string()}) — please update the plugin"
+            required_major: HOST_API_MAJOR
+            required_minor: HOST_API_MINOR
+        })
+    }
+    if (plugin_major > HOST_API_MAJOR) {
+        return .Some(tc_proto.APIError {
+            code: .UnsupportedApiVersion
+            message: "Plugin requires newer TownCrier API v${plugin_major} (current host is v${host_version_string()}) — please update TownCrier"
+            required_major: plugin_major
+            required_minor: min_host_minor
+        })
+    }
+    if (min_host_minor > HOST_API_MINOR) {
+        return .Some(tc_proto.APIError {
+            code: .UnsupportedApiVersion
+            message: "Plugin requires TownCrier API v${plugin_major}.${min_host_minor}+ (current host is v${host_version_string()}) — please update TownCrier"
+            required_major: plugin_major
+            required_minor: min_host_minor
+        })
+    }
+    .None
+}
+
+struct ParsedSemVer {
+    major: u64 = 0
+    minor: u64 = 0
+    patch: u64 = 0
+    pre: Vec<str> = []
+}
+
+fn is_all_digits(s: str) -> bool {
+    if (s.is_empty()) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < '0' || b > '9') { return false }
+    }
+    true
+}
+
+fn parse_semver(raw: str) -> Option<ParsedSemVer> {
+    let s = raw.trim()
+    if (s.starts_with("v") || s.starts_with("V")) {
+        s = s[1..s.len()].clone()
+    }
+    if (s.is_empty()) { return .None }
+    let plus_opt: Option<u64> = try { .Some(s.find("+")?) } catch { _ => .None }
+    if (plus_opt is .Some(pi)) {
+        s = s[0..pi].clone()
+    }
+    let pre_part = ""
+    let dash_opt: Option<u64> = try { .Some(s.find("-")?) } catch { _ => .None }
+    if (dash_opt is .Some(di)) {
+        pre_part = s[di + 1..s.len()].clone()
+        s = s[0..di].clone()
+        if (pre_part.is_empty()) { return .None }
+    }
+    let parts = s.split(".")
+    if (parts.len() < 2u64 || parts.len() > 3u64) { return .None }
+    if (!is_all_digits(parts[0]) || !is_all_digits(parts[1])) { return .None }
+    let maj = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    let min_v = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    let pat: u64 = 0u64
+    if (parts.len() == 3u64) {
+        if (!is_all_digits(parts[2])) { return .None }
+        pat = std.num.parse_u64(parts[2]) catch { _ => return .None }
+    }
+    let pre: Vec<str> = []
+    if (!pre_part.is_empty()) {
+        for seg in pre_part.split(".") {
+            if (seg.is_empty()) { return .None }
+            pre.push(seg.clone())
+        }
+    }
+    .Some(ParsedSemVer { major: maj, minor: min_v, patch: pat, pre: pre })
+}
+
+fn cmp_u64(a: u64, b: u64) -> i32 {
+    if (a < b) { -1 } else if (a > b) { 1 } else { 0 }
+}
+
+fn cmp_str(a: str, b: str) -> i32 {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if (ab < bb) { return -1 }
+        if (ab > bb) { return 1 }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+fn compare_semver(a: ParsedSemVer, b: ParsedSemVer) -> i32 {
+    let c1 = cmp_u64(a.major, b.major)
+    if (c1 != 0) { return c1 }
+    let c2 = cmp_u64(a.minor, b.minor)
+    if (c2 != 0) { return c2 }
+    let c3 = cmp_u64(a.patch, b.patch)
+    if (c3 != 0) { return c3 }
+    if (a.pre.len() == 0 && b.pre.len() == 0) { return 0 }
+    if (a.pre.len() == 0) { return 1 }
+    if (b.pre.len() == 0) { return -1 }
+    let n = std.num.min<u64>(a.pre.len(), b.pre.len())
+    for i in 0..n {
+        let ai = a.pre[i]
+        let bi = b.pre[i]
+        let an = is_all_digits(ai)
+        let bn = is_all_digits(bi)
+        if (an && bn) {
+            let av = std.num.parse_u64(ai) ?? 0u64
+            let bv = std.num.parse_u64(bi) ?? 0u64
+            let cc = cmp_u64(av, bv)
+            if (cc != 0) { return cc }
+        } else if (an != bn) {
+            return if (an) { -1 } else { 1 }
+        } else {
+            let cc = cmp_str(ai, bi)
+            if (cc != 0) { return cc }
+        }
+    }
+    cmp_u64(a.pre.len(), b.pre.len())
+}
+
+pub fn check_min_towncrier_version(min_required: str, host_app_version: str) -> Option<tc_proto.APIError> {
+    let req_trimmed = min_required.trim()
+    if (req_trimmed.is_empty()) { return .None }
+    let .Some(req_ver) = parse_semver(req_trimmed) else {
+        return .Some(tc_proto.APIError {
+            code: .InvalidArgument
+            message: "Plugin declared invalid min_towncrier_version '${req_trimmed}'"
+        })
+    }
+    let host_trimmed = host_app_version.trim()
+    if (host_trimmed.is_empty() || std.text.ascii_lower_str(host_trimmed) == "dev") {
+        return .None
+    }
+    let .Some(host_ver) = parse_semver(host_trimmed) else { return .None }
+    if (compare_semver(host_ver, req_ver) < 0) {
+        return .Some(tc_proto.APIError {
+            code: .UnsupportedApiVersion
+            message: "Plugin requires TownCrier ${req_trimmed} or newer (installed: ${host_trimmed}) — please update TownCrier"
+        })
+    }
+    .None
+}
+
+pub fn check_capabilities(required: [str]) -> Option<tc_proto.APIError> {
+    let supported = supported_capabilities()
+    for raw_cap in required {
+        let cap_name = raw_cap.trim()
+        if (cap_name.is_empty()) { continue }
+        if (!vec_contains_str(supported.view_of(), cap_name)) {
+            return .Some(tc_proto.APIError {
+                code: .UnsupportedCapability
+                message: "Plugin requires capability '${cap_name}' which is not supported by TownCrier API v${host_version_string()}"
+                detail: "Supported capabilities: ${std.text.join(supported, ", ")}"
+                required_major: HOST_API_MAJOR
+                required_minor: HOST_API_MINOR
+                missing_capability: cap_name
+            })
+        }
+    }
+    .None
+}
+
+pub fn resolve_granted_capabilities(required: [str], optional: [str]) -> Vec<str> {
+    let supported = supported_capabilities()
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for raw in required {
+        let c = raw.trim()
+        if (!c.is_empty() && !seen.contains(c) && vec_contains_str(supported.view_of(), c)) {
+            let _ = seen.insert(c.clone())
+            out.push(c)
+        }
+    }
+    for raw in optional {
+        let c = raw.trim()
+        if (!c.is_empty() && !seen.contains(c) && vec_contains_str(supported.view_of(), c)) {
+            let _ = seen.insert(c.clone())
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn manifest_has_granted_capability(m: tc_proto.Manifest, cap: str) -> bool {
+    let granted = resolve_granted_capabilities(m.required_capabilities.view_of(), m.optional_capabilities.view_of())
+    vec_contains_str(granted.view_of(), cap)
+}
+
+pub fn is_valid_overlay_widget_id(id: str) -> bool {
+    if (id.is_empty() || id.len() > 64u64) { return false }
+    for i in 0..id.len() {
+        let ch = id.byte(i)
+        let is_let = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+        let is_dig = ch >= '0' && ch <= '9'
+        if (!is_let && !is_dig && ch != '-' && ch != '_') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_manifest(m: tc_proto.Manifest) -> Option<tc_proto.APIError> {
+    if (m.uuid.trim().is_empty() || m.name.trim().is_empty()) {
+        return .Some(tc_proto.APIError {
+            code: .InvalidArgument
+            message: "Plugin manifest must declare non-empty uuid and name"
+        })
+    }
+    let has_ui_perm = if (m.permissions is .Some(p)) { p.ui_views } else { false }
+    if (m.views.len() > 0u64 && !has_ui_perm) {
+        return .Some(tc_proto.APIError {
+            code: .PermissionDenied
+            message: "Plugin declares declarative UI views without permissions.ui_views"
+            missing_capability: "ui.v1"
+        })
+    }
+    if (m.overlay_widgets.len() > 0u64) {
+        let has_ov_perm = (if (m.permissions is .Some(p)) { p.overlay_broadcast } else { false }) ||
+            vec_contains_str(m.required_capabilities.view_of(), "overlay.routes.v1") ||
+            vec_contains_str(m.required_capabilities.view_of(), "overlay.widgets.v1")
+        if (!has_ov_perm) {
+            return .Some(tc_proto.APIError {
+                code: .PermissionDenied
+                message: "Plugin declares overlay_widgets without overlay_broadcast permission or overlay.widgets.v1/overlay.routes.v1 capability"
+                missing_capability: "overlay.widgets.v1"
+            })
+        }
+        let seen: Set<str> = Set.new()
+        for w in m.overlay_widgets {
+            let trimmed = w.id.trim()
+            if (!is_valid_overlay_widget_id(trimmed) || trimmed != w.id) {
+                return .Some(tc_proto.APIError {
+                    code: .InvalidArgument
+                    message: "Plugin declares invalid overlay widget id '${w.id}'"
+                })
+            }
+            if (seen.contains(trimmed)) {
+                return .Some(tc_proto.APIError {
+                    code: .InvalidArgument
+                    message: "Plugin declares duplicate overlay widget id '${trimmed}'"
+                })
+            }
+            let _ = seen.insert(trimmed)
+        }
+    }
+    .None
+}
+
+pub fn new_handshake_response(api_err: Option<tc_proto.APIError>) -> tc_proto.HandshakeResponse {
+    let ok = api_err is .None
+    tc_proto.HandshakeResponse {
+        ok: ok
+        error: api_err.clone()
+        host_major: HOST_API_MAJOR
+        host_minor: HOST_API_MINOR
+        host_patch: HOST_API_PATCH
+        supported_capabilities: supported_capabilities()
+    }
+}
+
+test "version negotiation, semver check, capabilities, and manifest validation" {
+    assert check_version(1u32, 0u32) is .None
+    assert check_version(1u32, 7u32) is .None
+    assert check_version(1u32, 8u32) is .Some(_)
+    assert check_version(2u32, 0u32) is .Some(_)
+    assert check_version(0u32, 0u32) is .Some(_)
+
+    assert check_min_towncrier_version("0.7.0", "0.7.0") is .None
+    assert check_min_towncrier_version("0.7.0-beta.1", "0.7.0") is .None
+    assert check_min_towncrier_version("0.8.0", "0.7.0") is .Some(_)
+    assert check_min_towncrier_version("0.8.0", "dev") is .None
+    assert check_min_towncrier_version("bad-ver", "0.7.0") is .Some(_)
+
+    assert check_capabilities(["core.v1", "kv.v1", "llm.chat.v1"]) is .None
+    assert check_capabilities(["nonexistent.v9"]) is .Some(_)
+    let granted = resolve_granted_capabilities(["core.v1", "kv.v1"], ["overlay.theme.v1", "future.v99", "core.v1"])
+    assert granted == ["core.v1", "kv.v1", "overlay.theme.v1"]
+
+    let bad_ui = tc_proto.Manifest {
+        uuid: "com.test.ui"
+        name: "UI"
+        views: [tc_proto.ViewDescriptor { id: "v1", title: "V1", placement: .MainTab }]
+    }
+    assert validate_manifest(bad_ui) is .Some(_)
+
+    let ok_ui = tc_proto.Manifest {
+        uuid: "com.test.ui"
+        name: "UI"
+        permissions: .Some(tc_proto.Permissions { ui_views: true })
+        views: [tc_proto.ViewDescriptor { id: "v1", title: "V1", placement: .MainTab }]
+    }
+    assert validate_manifest(ok_ui) is .None
+}

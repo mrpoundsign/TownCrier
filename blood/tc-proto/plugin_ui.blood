@@ -1,0 +1,1578 @@
+namespace tc_proto
+
+// Exact wire-compatible Blood codec for proto/plugin/v1/ui.proto (v1.7.0):
+// - All 6 enums (SemanticTone, TextAlign, ButtonImportance, Orientation, ImageFillMode, UIEventKind)
+// - All 24 UINode variants (tags 10..33) with exact recursive Protobuf wire encoding/decoding
+// - RenderViewRequest, UISnapshot, UIEvent
+// - All 7 UIPatchOp ops (SetProps, ReplaceSubtree, InsertChild, RemoveChild, ShowToast, ShowDialog, SaveFile)
+// - UIPatchBatch
+// Preserves legacy flat fields (`key`, `kind`, `label`, `value`, `children` on UINode and
+// `plugin_id`, `nodes` on UIPatchBatch) so tc-desktop continues compiling untouched until Wave 3.
+
+@derive(Copy, Eq, Show)
+pub enum SemanticTone {
+    Default
+    Muted
+    Accent
+    Success
+    Warning
+    Danger
+}
+
+pub fn SemanticTone.to_i32(t: SemanticTone) -> i32 {
+    match t {
+        .Default => 0
+        .Muted => 1
+        .Accent => 2
+        .Success => 3
+        .Warning => 4
+        .Danger => 5
+    }
+}
+
+pub fn SemanticTone.from_i32(v: i32) -> SemanticTone {
+    match v {
+        1 => .Muted
+        2 => .Accent
+        3 => .Success
+        4 => .Warning
+        5 => .Danger
+        _ => .Default
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Leading
+    Center
+    Trailing
+}
+
+pub fn TextAlign.to_i32(a: TextAlign) -> i32 {
+    match a {
+        .Leading => 0
+        .Center => 1
+        .Trailing => 2
+    }
+}
+
+pub fn TextAlign.from_i32(v: i32) -> TextAlign {
+    match v {
+        1 => .Center
+        2 => .Trailing
+        _ => .Leading
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ButtonImportance {
+    Medium
+    High
+    Low
+    Warning
+    Danger
+}
+
+pub fn ButtonImportance.to_i32(b: ButtonImportance) -> i32 {
+    match b {
+        .Medium => 0
+        .High => 1
+        .Low => 2
+        .Warning => 3
+        .Danger => 4
+    }
+}
+
+pub fn ButtonImportance.from_i32(v: i32) -> ButtonImportance {
+    match v {
+        1 => .High
+        2 => .Low
+        3 => .Warning
+        4 => .Danger
+        _ => .Medium
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Horizontal
+    Vertical
+}
+
+pub fn Orientation.to_i32(o: Orientation) -> i32 {
+    match o {
+        .Horizontal => 0
+        .Vertical => 1
+    }
+}
+
+pub fn Orientation.from_i32(v: i32) -> Orientation {
+    match v {
+        1 => .Vertical
+        _ => .Horizontal
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageFillMode {
+    Contain
+    Cover
+    Original
+}
+
+pub fn ImageFillMode.to_i32(m: ImageFillMode) -> i32 {
+    match m {
+        .Contain => 0
+        .Cover => 1
+        .Original => 2
+    }
+}
+
+pub fn ImageFillMode.from_i32(v: i32) -> ImageFillMode {
+    match v {
+        1 => .Cover
+        2 => .Original
+        _ => .Contain
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UIEventKind {
+    Unspecified
+    Click
+    Change
+    ChangeEnded
+    Submit
+    TabSelected
+    DialogConfirmed
+    DialogCancelled
+}
+
+pub fn UIEventKind.to_i32(k: UIEventKind) -> i32 {
+    match k {
+        .Unspecified => 0
+        .Click => 1
+        .Change => 2
+        .ChangeEnded => 3
+        .Submit => 4
+        .TabSelected => 5
+        .DialogConfirmed => 6
+        .DialogCancelled => 7
+    }
+}
+
+pub fn UIEventKind.from_i32(v: i32) -> UIEventKind {
+    match v {
+        1 => .Click
+        2 => .Change
+        3 => .ChangeEnded
+        4 => .Submit
+        5 => .TabSelected
+        6 => .DialogConfirmed
+        7 => .DialogCancelled
+        _ => .Unspecified
+    }
+}
+
+// --- Non-recursive variant payload structs for all 24 UINode types ---
+// Child UINodes live in UINode.children so UINode self-recurses cleanly without struct<->enum cycles.
+
+@derive(Copy, Eq, Show)
+pub struct BorderSlots {
+    pub top: i32 = -1
+    pub bottom: i32 = -1
+    pub left: i32 = -1
+    pub right: i32 = -1
+    pub center: i32 = -1
+}
+
+@derive(Copy, Eq, Show)
+pub struct SplitNode {
+    pub orientation: Orientation = .Horizontal
+    pub offset: f64 = 0.0
+    pub leading_idx: i32 = -1
+    pub trailing_idx: i32 = -1
+}
+
+@derive(Eq, Show)
+pub struct TabItem {
+    pub id: str = ""
+    pub title: str = ""
+    pub icon: str = ""
+    pub content_idx: i32 = -1
+}
+
+@derive(Eq, Show)
+pub struct TabsNode {
+    pub tabs: Vec<TabItem> = []
+    pub selected_id: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollNode {
+    pub horizontal: bool = false
+    pub min_width: f32 = 0.0
+    pub min_height: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct GridNode {
+    pub columns: i32 = 0
+}
+
+@derive(Eq, Show)
+pub struct CardNode {
+    pub title: str = ""
+    pub subtitle: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TextNode {
+    pub text: str = ""
+    pub size: f32 = 0.0
+    pub bold: bool = false
+    pub italic: bool = false
+    pub monospace: bool = false
+    pub align: TextAlign = .Leading
+    pub wrap: bool = false
+    pub tone: SemanticTone = .Default
+    pub truncate: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BadgeNode {
+    pub text: str = ""
+    pub tone: SemanticTone = .Default
+}
+
+@derive(Eq, Show)
+pub struct ImageNode {
+    pub url: str = ""
+    pub data: Vec<u8> = []
+    pub icon_name: str = ""
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub fill_mode: ImageFillMode = .Contain
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProgressNode {
+    pub value: f64 = 0.0
+    pub indeterminate: bool = false
+}
+
+@derive(Eq, Show)
+pub struct MeterNode {
+    pub value: f64 = 0.0
+    pub peak: f64 = 0.0
+    pub label: str = ""
+    pub tone: SemanticTone = .Default
+}
+
+@derive(Eq, Show)
+pub struct MarkdownNode {
+    pub markdown: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EmptyStateNode {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub icon_name: str = ""
+    pub action_id: str = ""
+    pub action_label: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ButtonNode {
+    pub label: str = ""
+    pub icon_name: str = ""
+    pub importance: ButtonImportance = .Medium
+    pub tooltip: str = ""
+    pub disabled: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TextInputNode {
+    pub placeholder: str = ""
+    pub value: str = ""
+    pub multiline: bool = false
+    pub password: bool = false
+    pub debounce_ms: u32 = 0
+    pub disabled: bool = false
+    pub force_value: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CheckboxNode {
+    pub label: str = ""
+    pub checked: bool = false
+    pub disabled: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SelectNode {
+    pub options: Vec<str> = []
+    pub selected: str = ""
+    pub placeholder: str = ""
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct SliderNode {
+    pub min: f64 = 0.0
+    pub max: f64 = 0.0
+    pub step: f64 = 0.0
+    pub value: f64 = 0.0
+    pub disabled: bool = false
+}
+
+@derive(Eq, Show)
+pub struct VirtualListRowMeta {
+    pub key: str = ""
+    pub content_idx: i32 = -1
+}
+
+@derive(Eq, Show)
+pub struct VirtualListNode {
+    pub rows: Vec<VirtualListRowMeta> = []
+    pub min_height: f32 = 0.0
+}
+
+@derive(Eq, Show)
+pub enum UINodeKind {
+    None
+    VBox
+    HBox
+    Border(BorderSlots)
+    Split(SplitNode)
+    Tabs(TabsNode)
+    Scroll(ScrollNode)
+    Grid(GridNode)
+    Card(CardNode)
+    Padded
+    Spacer
+    Separator
+    Text(TextNode)
+    Badge(BadgeNode)
+    Image(ImageNode)
+    Progress(ProgressNode)
+    Meter(MeterNode)
+    Markdown(MarkdownNode)
+    EmptyState(EmptyStateNode)
+    Button(ButtonNode)
+    TextInput(TextInputNode)
+    Checkbox(CheckboxNode)
+    Select(SelectNode)
+    Slider(SliderNode)
+    VirtualList(VirtualListNode)
+}
+
+@derive(Eq, Show)
+pub struct UINode {
+    // Real proto/plugin/v1/ui.proto fields:
+    pub id: str = ""
+    pub hidden: bool = false
+    pub widget: UINodeKind = .None
+    // Children (shared across VBox, HBox, Border, Split, Tabs, Scroll, Grid, Card, Padded, VirtualList)
+    pub children: Vec<UINode> = []
+    // Legacy compatibility fields (for tc-desktop until Wave 3 wires full reconciler):
+    pub key: str = ""
+    pub kind: str = "text"
+    pub label: str = ""
+    pub value: str = ""
+}
+
+fn sync_legacy_ui_fields(mut n: UINode) {
+    if (n.key.is_empty() && !n.id.is_empty()) { n.key = n.id.clone() }
+    match (n.widget) {
+        .Button(b) => { n.kind = "button"; n.label = b.label.clone() }
+        .Badge(b) => { n.kind = "badge"; n.label = b.text.clone() }
+        .Separator => { n.kind = "divider"; n.label = "" }
+        .Text(t) => { n.kind = "text"; n.label = t.text.clone() }
+        .Markdown(m) => { n.kind = "text"; n.label = m.markdown.clone() }
+        .Checkbox(c) => { n.kind = "toggle"; n.label = c.label.clone(); n.value = if (c.checked) { "true" } else { "false" } }
+        .TextInput(ti) => { n.kind = "input"; n.label = ti.placeholder.clone(); n.value = ti.value.clone() }
+        .Card(c) => { n.kind = "card"; n.label = c.title.clone() }
+        .HBox => { n.kind = "row" }
+        .VBox => { n.kind = "col" }
+        _ => ()
+    }
+}
+
+// Ergonomic container builders for Wave 3 & tests
+pub fn UINode.vbox(id: str, children: Vec<UINode>) -> UINode {
+    UINode { id: id.clone(), key: id.clone(), kind: "col", widget: .VBox, children: children.clone() }
+}
+
+pub fn UINode.hbox(id: str, children: Vec<UINode>) -> UINode {
+    UINode { id: id.clone(), key: id.clone(), kind: "row", widget: .HBox, children: children.clone() }
+}
+
+pub fn UINode.border(
+    id: str,
+    top: Option<UINode>,
+    bottom: Option<UINode>,
+    left: Option<UINode>,
+    right: Option<UINode>,
+    center: Option<UINode>,
+) -> UINode {
+    let ch: Vec<UINode> = []
+    let slots = BorderSlots {}
+    if (top is .Some(n)) { slots.top = ch.len().to_i32(); ch.push(n.clone()) }
+    if (bottom is .Some(n)) { slots.bottom = ch.len().to_i32(); ch.push(n.clone()) }
+    if (left is .Some(n)) { slots.left = ch.len().to_i32(); ch.push(n.clone()) }
+    if (right is .Some(n)) { slots.right = ch.len().to_i32(); ch.push(n.clone()) }
+    if (center is .Some(n)) { slots.center = ch.len().to_i32(); ch.push(n.clone()) }
+    UINode { id: id.clone(), key: id.clone(), widget: .Border(slots), children: ch }
+}
+
+pub fn UINode.split(id: str, orientation: Orientation, offset: f64, leading: Option<UINode>, trailing: Option<UINode>) -> UINode {
+    let ch: Vec<UINode> = []
+    let l_idx = -1
+    let t_idx = -1
+    if (leading is .Some(n)) { l_idx = ch.len().to_i32(); ch.push(n.clone()) }
+    if (trailing is .Some(n)) { t_idx = ch.len().to_i32(); ch.push(n.clone()) }
+    UINode {
+        id: id.clone()
+        key: id.clone()
+        widget: .Split(SplitNode { orientation: orientation, offset: offset, leading_idx: l_idx, trailing_idx: t_idx })
+        children: ch
+    }
+}
+
+pub fn UINode.card(id: str, title: str, subtitle: str, content: Option<UINode>) -> UINode {
+    let ch: Vec<UINode> = []
+    if (content is .Some(n)) { ch.push(n.clone()) }
+    UINode { id: id.clone(), key: id.clone(), kind: "card", label: title.clone(), widget: .Card(CardNode { title: title.clone(), subtitle: subtitle.clone() }), children: ch }
+}
+
+pub fn TextNode.encode(t: TextNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, t.text)
+    w.float(2, t.size)
+    w.bool(3, t.bold)
+    w.bool(4, t.italic)
+    w.bool(5, t.monospace)
+    w.enum_i32(6, t.align.to_i32())
+    w.bool(7, t.wrap)
+    w.enum_i32(8, t.tone.to_i32())
+    w.bool(9, t.truncate)
+    w.finish()
+}
+
+pub fn TextNode.decode(data: [u8]) -> TextNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = TextNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.text = r.string(data, f)?
+                2 => out.size = r.float(data, f)?
+                3 => out.bold = r.bool(data, f)?
+                4 => out.italic = r.bool(data, f)?
+                5 => out.monospace = r.bool(data, f)?
+                6 => out.align = TextAlign.from_i32(r.enum_i32(data, f)?)
+                7 => out.wrap = r.bool(data, f)?
+                8 => out.tone = SemanticTone.from_i32(r.enum_i32(data, f)?)
+                9 => out.truncate = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn BadgeNode.encode(b: BadgeNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, b.text)
+    w.enum_i32(2, b.tone.to_i32())
+    w.finish()
+}
+
+pub fn BadgeNode.decode(data: [u8]) -> BadgeNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = BadgeNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.text = r.string(data, f)?
+                2 => out.tone = SemanticTone.from_i32(r.enum_i32(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn ImageNode.encode(img: ImageNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, img.url)
+    w.bytes(2, img.data.view_of())
+    w.string(3, img.icon_name)
+    w.float(4, img.width)
+    w.float(5, img.height)
+    w.enum_i32(6, img.fill_mode.to_i32())
+    w.finish()
+}
+
+pub fn ImageNode.decode(data: [u8]) -> ImageNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ImageNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.url = r.string(data, f)?
+                2 => out.data = r.bytes(data, f)?
+                3 => out.icon_name = r.string(data, f)?
+                4 => out.width = r.float(data, f)?
+                5 => out.height = r.float(data, f)?
+                6 => out.fill_mode = ImageFillMode.from_i32(r.enum_i32(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn ProgressNode.encode(p: ProgressNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.double(1, p.value)
+    w.bool(2, p.indeterminate)
+    w.finish()
+}
+
+pub fn ProgressNode.decode(data: [u8]) -> ProgressNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ProgressNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.value = r.double(data, f)?
+                2 => out.indeterminate = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn MeterNode.encode(m: MeterNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.double(1, m.value)
+    w.double(2, m.peak)
+    w.string(3, m.label)
+    w.enum_i32(4, m.tone.to_i32())
+    w.finish()
+}
+
+pub fn MeterNode.decode(data: [u8]) -> MeterNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = MeterNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.value = r.double(data, f)?
+                2 => out.peak = r.double(data, f)?
+                3 => out.label = r.string(data, f)?
+                4 => out.tone = SemanticTone.from_i32(r.enum_i32(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn MarkdownNode.encode(m: MarkdownNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.markdown)
+    w.finish()
+}
+
+pub fn MarkdownNode.decode(data: [u8]) -> MarkdownNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = MarkdownNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.markdown = r.string(data, f)? }
+        }
+    }
+    out
+}
+
+pub fn EmptyStateNode.encode(e: EmptyStateNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.title)
+    w.string(2, e.subtitle)
+    w.string(3, e.icon_name)
+    w.string(4, e.action_id)
+    w.string(5, e.action_label)
+    w.finish()
+}
+
+pub fn EmptyStateNode.decode(data: [u8]) -> EmptyStateNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = EmptyStateNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.title = r.string(data, f)?
+                2 => out.subtitle = r.string(data, f)?
+                3 => out.icon_name = r.string(data, f)?
+                4 => out.action_id = r.string(data, f)?
+                5 => out.action_label = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn ButtonNode.encode(b: ButtonNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, b.label)
+    w.string(2, b.icon_name)
+    w.enum_i32(3, b.importance.to_i32())
+    w.string(4, b.tooltip)
+    w.bool(5, b.disabled)
+    w.finish()
+}
+
+pub fn ButtonNode.decode(data: [u8]) -> ButtonNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ButtonNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.label = r.string(data, f)?
+                2 => out.icon_name = r.string(data, f)?
+                3 => out.importance = ButtonImportance.from_i32(r.enum_i32(data, f)?)
+                4 => out.tooltip = r.string(data, f)?
+                5 => out.disabled = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn TextInputNode.encode(ti: TextInputNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, ti.placeholder)
+    w.string(2, ti.value)
+    w.bool(3, ti.multiline)
+    w.bool(4, ti.password)
+    w.uint32(5, ti.debounce_ms)
+    w.bool(6, ti.disabled)
+    w.bool(7, ti.force_value)
+    w.finish()
+}
+
+pub fn TextInputNode.decode(data: [u8]) -> TextInputNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = TextInputNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.placeholder = r.string(data, f)?
+                2 => out.value = r.string(data, f)?
+                3 => out.multiline = r.bool(data, f)?
+                4 => out.password = r.bool(data, f)?
+                5 => out.debounce_ms = r.uint32(data, f)?
+                6 => out.disabled = r.bool(data, f)?
+                7 => out.force_value = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn CheckboxNode.encode(c: CheckboxNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, c.label)
+    w.bool(2, c.checked)
+    w.bool(3, c.disabled)
+    w.finish()
+}
+
+pub fn CheckboxNode.decode(data: [u8]) -> CheckboxNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = CheckboxNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.label = r.string(data, f)?
+                2 => out.checked = r.bool(data, f)?
+                3 => out.disabled = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn SelectNode.encode(s: SelectNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for o in s.options { w.string(1, o) }
+    w.string(2, s.selected)
+    w.string(3, s.placeholder)
+    w.bool(4, s.disabled)
+    w.finish()
+}
+
+pub fn SelectNode.decode(data: [u8]) -> SelectNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SelectNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.options.push(r.string(data, f)?)
+                2 => out.selected = r.string(data, f)?
+                3 => out.placeholder = r.string(data, f)?
+                4 => out.disabled = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn SliderNode.encode(s: SliderNode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.double(1, s.min)
+    w.double(2, s.max)
+    w.double(3, s.step)
+    w.double(4, s.value)
+    w.bool(5, s.disabled)
+    w.finish()
+}
+
+pub fn SliderNode.decode(data: [u8]) -> SliderNode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SliderNode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.min = r.double(data, f)?
+                2 => out.max = r.double(data, f)?
+                3 => out.step = r.double(data, f)?
+                4 => out.value = r.double(data, f)?
+                5 => out.disabled = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+fn encode_child_at(mut w: proto.Writer, field_num: proto.FieldNumber, children: [UINode], idx: i32) {
+    if (idx >= 0 && idx.to_u64() < children.len()) {
+        let sub = UINode.encode(children[idx.to_u64()].clone())
+        w.message(field_num, sub.view_of())
+    }
+}
+
+pub fn UINode.encode(n: UINode) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let eff_id = if (!n.id.is_empty()) { n.id.clone() } else { n.key.clone() }
+    w.string(1, eff_id)
+    w.bool(2, n.hidden)
+    match (n.widget) {
+        .None => ()
+        .VBox => {
+            let sw = proto.Writer.new()
+            for c in n.children { let b = UINode.encode(c); sw.message(1, b.view_of()) }
+            let sub = sw.finish()
+            w.message(10, sub.view_of())
+        }
+        .HBox => {
+            let sw = proto.Writer.new()
+            for c in n.children { let b = UINode.encode(c); sw.message(1, b.view_of()) }
+            let sub = sw.finish()
+            w.message(11, sub.view_of())
+        }
+        .Border(bs) => {
+            let sw = proto.Writer.new()
+            encode_child_at(mut sw, 1, n.children.view_of(), bs.top)
+            encode_child_at(mut sw, 2, n.children.view_of(), bs.bottom)
+            encode_child_at(mut sw, 3, n.children.view_of(), bs.left)
+            encode_child_at(mut sw, 4, n.children.view_of(), bs.right)
+            encode_child_at(mut sw, 5, n.children.view_of(), bs.center)
+            let sub = sw.finish()
+            w.message(12, sub.view_of())
+        }
+        .Split(sp) => {
+            let sw = proto.Writer.new()
+            sw.enum_i32(1, sp.orientation.to_i32())
+            sw.double(2, sp.offset)
+            encode_child_at(mut sw, 3, n.children.view_of(), sp.leading_idx)
+            encode_child_at(mut sw, 4, n.children.view_of(), sp.trailing_idx)
+            let sub = sw.finish()
+            w.message(13, sub.view_of())
+        }
+        .Tabs(tb) => {
+            let sw = proto.Writer.new()
+            for item in tb.tabs {
+                let tw = proto.Writer.new()
+                tw.string(1, item.id)
+                tw.string(2, item.title)
+                tw.string(3, item.icon)
+                encode_child_at(mut tw, 4, n.children.view_of(), item.content_idx)
+                let tib = tw.finish()
+                sw.message(1, tib.view_of())
+            }
+            sw.string(2, tb.selected_id)
+            let sub = sw.finish()
+            w.message(14, sub.view_of())
+        }
+        .Scroll(sc) => {
+            let sw = proto.Writer.new()
+            encode_child_at(mut sw, 1, n.children.view_of(), 0)
+            sw.bool(2, sc.horizontal)
+            sw.float(3, sc.min_width)
+            sw.float(4, sc.min_height)
+            let sub = sw.finish()
+            w.message(15, sub.view_of())
+        }
+        .Grid(gr) => {
+            let sw = proto.Writer.new()
+            sw.int32(1, gr.columns)
+            for c in n.children { let b = UINode.encode(c); sw.message(2, b.view_of()) }
+            let sub = sw.finish()
+            w.message(16, sub.view_of())
+        }
+        .Card(cd) => {
+            let sw = proto.Writer.new()
+            sw.string(1, cd.title)
+            sw.string(2, cd.subtitle)
+            encode_child_at(mut sw, 3, n.children.view_of(), 0)
+            let sub = sw.finish()
+            w.message(17, sub.view_of())
+        }
+        .Padded => {
+            let sw = proto.Writer.new()
+            encode_child_at(mut sw, 1, n.children.view_of(), 0)
+            let sub = sw.finish()
+            w.message(18, sub.view_of())
+        }
+        .Spacer => w.message(19, [])
+        .Separator => w.message(20, [])
+        .Text(v) => { let b = TextNode.encode(v); w.message(21, b.view_of()) }
+        .Badge(v) => { let b = BadgeNode.encode(v); w.message(22, b.view_of()) }
+        .Image(v) => { let b = ImageNode.encode(v); w.message(23, b.view_of()) }
+        .Progress(v) => { let b = ProgressNode.encode(v); w.message(24, b.view_of()) }
+        .Meter(v) => { let b = MeterNode.encode(v); w.message(25, b.view_of()) }
+        .Markdown(v) => { let b = MarkdownNode.encode(v); w.message(26, b.view_of()) }
+        .EmptyState(v) => { let b = EmptyStateNode.encode(v); w.message(27, b.view_of()) }
+        .Button(v) => { let b = ButtonNode.encode(v); w.message(28, b.view_of()) }
+        .TextInput(v) => { let b = TextInputNode.encode(v); w.message(29, b.view_of()) }
+        .Checkbox(v) => { let b = CheckboxNode.encode(v); w.message(30, b.view_of()) }
+        .Select(v) => { let b = SelectNode.encode(v); w.message(31, b.view_of()) }
+        .Slider(v) => { let b = SliderNode.encode(v); w.message(32, b.view_of()) }
+        .VirtualList(vl) => {
+            let sw = proto.Writer.new()
+            for row in vl.rows {
+                let rw = proto.Writer.new()
+                rw.string(1, row.key)
+                encode_child_at(mut rw, 2, n.children.view_of(), row.content_idx)
+                let rb = rw.finish()
+                sw.message(1, rb.view_of())
+            }
+            sw.float(2, vl.min_height)
+            let sub = sw.finish()
+            w.message(33, sub.view_of())
+        }
+    }
+    w.finish()
+}
+
+pub fn UINode.decode(data: [u8]) -> UINode fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = UINode {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.id = r.string(data, f)?
+                2 => out.hidden = r.bool(data, f)?
+                10 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => if (sf.number() == 1) { out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                        }
+                    }
+                    out.widget = .VBox
+                }
+                11 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => if (sf.number() == 1) { out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                        }
+                    }
+                    out.widget = .HBox
+                }
+                12 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    let bs = BorderSlots {}
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => match (sf.number()) {
+                                1 => { bs.top = out.children.len().to_i32(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                2 => { bs.bottom = out.children.len().to_i32(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                3 => { bs.left = out.children.len().to_i32(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                4 => { bs.right = out.children.len().to_i32(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                5 => { bs.center = out.children.len().to_i32(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                _ => ()
+                            }
+                        }
+                    }
+                    out.widget = .Border(bs)
+                }
+                13 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    let sp = SplitNode {}
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => match (sf.number()) {
+                                1 => sp.orientation = Orientation.from_i32(sr.enum_i32(sub, sf)?)
+                                2 => sp.offset = sr.double(sub, sf)?
+                                3 => { sp.leading_idx = out.children.len().to_i32(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                4 => { sp.trailing_idx = out.children.len().to_i32(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                _ => ()
+                            }
+                        }
+                    }
+                    out.widget = .Split(sp)
+                }
+                14 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    let tb = TabsNode {}
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => match (sf.number()) {
+                                1 => {
+                                    let tib = sr.bytes_view(sub, sf)?
+                                    let tr = proto.Reader.new(tib, proto.Options {})?
+                                    let ti = TabItem {}
+                                    loop {
+                                        match (tr.next(tib)?) {
+                                            .None => break
+                                            .Some(tf) => match (tf.number()) {
+                                                1 => ti.id = tr.string(tib, tf)?
+                                                2 => ti.title = tr.string(tib, tf)?
+                                                3 => ti.icon = tr.string(tib, tf)?
+                                                4 => { ti.content_idx = out.children.len().to_i32(); out.children.push(UINode.decode(tr.bytes_view(tib, tf)?)?) }
+                                                _ => ()
+                                            }
+                                        }
+                                    }
+                                    tb.tabs.push(ti)
+                                }
+                                2 => tb.selected_id = sr.string(sub, sf)?
+                                _ => ()
+                            }
+                        }
+                    }
+                    out.widget = .Tabs(tb)
+                }
+                15 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    let sc = ScrollNode {}
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => match (sf.number()) {
+                                1 => { out.children.clear(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                2 => sc.horizontal = sr.bool(sub, sf)?
+                                3 => sc.min_width = sr.float(sub, sf)?
+                                4 => sc.min_height = sr.float(sub, sf)?
+                                _ => ()
+                            }
+                        }
+                    }
+                    out.widget = .Scroll(sc)
+                }
+                16 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    let gr = GridNode {}
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => match (sf.number()) {
+                                1 => gr.columns = sr.int32(sub, sf)?
+                                2 => out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?)
+                                _ => ()
+                            }
+                        }
+                    }
+                    out.widget = .Grid(gr)
+                }
+                17 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    let cd = CardNode {}
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => match (sf.number()) {
+                                1 => cd.title = sr.string(sub, sf)?
+                                2 => cd.subtitle = sr.string(sub, sf)?
+                                3 => { out.children.clear(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                                _ => ()
+                            }
+                        }
+                    }
+                    out.widget = .Card(cd)
+                }
+                18 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => if (sf.number() == 1) { out.children.clear(); out.children.push(UINode.decode(sr.bytes_view(sub, sf)?)?) }
+                        }
+                    }
+                    out.widget = .Padded
+                }
+                19 => { let _ = r.child(data, f)?; out.widget = .Spacer }
+                20 => { let _ = r.child(data, f)?; out.widget = .Separator }
+                21 => out.widget = .Text(TextNode.decode(r.bytes_view(data, f)?)?)
+                22 => out.widget = .Badge(BadgeNode.decode(r.bytes_view(data, f)?)?)
+                23 => out.widget = .Image(ImageNode.decode(r.bytes_view(data, f)?)?)
+                24 => out.widget = .Progress(ProgressNode.decode(r.bytes_view(data, f)?)?)
+                25 => out.widget = .Meter(MeterNode.decode(r.bytes_view(data, f)?)?)
+                26 => out.widget = .Markdown(MarkdownNode.decode(r.bytes_view(data, f)?)?)
+                27 => out.widget = .EmptyState(EmptyStateNode.decode(r.bytes_view(data, f)?)?)
+                28 => out.widget = .Button(ButtonNode.decode(r.bytes_view(data, f)?)?)
+                29 => out.widget = .TextInput(TextInputNode.decode(r.bytes_view(data, f)?)?)
+                30 => out.widget = .Checkbox(CheckboxNode.decode(r.bytes_view(data, f)?)?)
+                31 => out.widget = .Select(SelectNode.decode(r.bytes_view(data, f)?)?)
+                32 => out.widget = .Slider(SliderNode.decode(r.bytes_view(data, f)?)?)
+                33 => {
+                    let sub = r.bytes_view(data, f)?
+                    let sr = proto.Reader.new(sub, proto.Options {})?
+                    out.children.clear()
+                    let vl = VirtualListNode {}
+                    loop {
+                        match (sr.next(sub)?) {
+                            .None => break
+                            .Some(sf) => match (sf.number()) {
+                                1 => {
+                                    let rb = sr.bytes_view(sub, sf)?
+                                    let rr = proto.Reader.new(rb, proto.Options {})?
+                                    let rm = VirtualListRowMeta {}
+                                    loop {
+                                        match (rr.next(rb)?) {
+                                            .None => break
+                                            .Some(rf) => match (rf.number()) {
+                                                1 => rm.key = rr.string(rb, rf)?
+                                                2 => { rm.content_idx = out.children.len().to_i32(); out.children.push(UINode.decode(rr.bytes_view(rb, rf)?)?) }
+                                                _ => ()
+                                            }
+                                        }
+                                    }
+                                    vl.rows.push(rm)
+                                }
+                                2 => vl.min_height = sr.float(sub, sf)?
+                                _ => ()
+                            }
+                        }
+                    }
+                    out.widget = .VirtualList(vl)
+                }
+                _ => ()
+            }
+        }
+    }
+    sync_legacy_ui_fields(mut out)
+    out
+}
+
+@derive(Eq, Show)
+pub struct RenderViewRequest {
+    pub view_id: str = ""
+}
+
+pub fn RenderViewRequest.encode(req: RenderViewRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, req.view_id)
+    w.finish()
+}
+
+pub fn RenderViewRequest.decode(data: [u8]) -> RenderViewRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = RenderViewRequest {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.view_id = r.string(data, f)? }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct UISnapshot {
+    pub view_id: str = ""
+    pub revision: u64 = 0
+    pub root: Option<UINode> = .None
+}
+
+pub fn UISnapshot.encode(s: UISnapshot) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, s.view_id)
+    w.uint64(2, s.revision)
+    if (s.root is .Some(rt)) {
+        let sub = UINode.encode(rt)
+        w.message(3, sub.view_of())
+    }
+    w.finish()
+}
+
+pub fn UISnapshot.decode(data: [u8]) -> UISnapshot fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = UISnapshot {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.view_id = r.string(data, f)?
+                2 => out.revision = r.uint64(data, f)?
+                3 => out.root = .Some(UINode.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+// --- All 7 UIPatchOp operations ---
+
+@derive(Eq, Show)
+pub struct SetPropsOp {
+    pub target_id: str = ""
+    pub hidden: Option<bool> = .None
+    pub text: Option<str> = .None
+    pub label: Option<str> = .None
+    pub value: Option<str> = .None
+    pub force_value: bool = false
+    pub number_value: Option<f64> = .None
+    pub bool_value: Option<bool> = .None
+    pub disabled: Option<bool> = .None
+    pub tone: Option<SemanticTone> = .None
+    pub importance: Option<ButtonImportance> = .None
+    pub icon_name: Option<str> = .None
+    pub image_url: Option<str> = .None
+    pub tooltip: Option<str> = .None
+    pub selected_tab_id: Option<str> = .None
+    pub options: Vec<str> = []
+    pub replace_options: bool = false
+}
+
+pub fn SetPropsOp.encode(op: SetPropsOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, op.target_id)
+    if (op.hidden is .Some(v)) { w.present_bool(2, v) }
+    if (op.text is .Some(v)) { w.present_string(3, v) }
+    if (op.label is .Some(v)) { w.present_string(4, v) }
+    if (op.value is .Some(v)) { w.present_string(5, v) }
+    w.bool(6, op.force_value)
+    if (op.number_value is .Some(v)) { w.present_double(7, v) }
+    if (op.bool_value is .Some(v)) { w.present_bool(8, v) }
+    if (op.disabled is .Some(v)) { w.present_bool(9, v) }
+    if (op.tone is .Some(v)) { w.present_enum_i32(10, v.to_i32()) }
+    if (op.importance is .Some(v)) { w.present_enum_i32(11, v.to_i32()) }
+    if (op.icon_name is .Some(v)) { w.present_string(12, v) }
+    if (op.image_url is .Some(v)) { w.present_string(13, v) }
+    if (op.tooltip is .Some(v)) { w.present_string(14, v) }
+    if (op.selected_tab_id is .Some(v)) { w.present_string(15, v) }
+    for o in op.options { w.string(16, o) }
+    w.bool(17, op.replace_options)
+    w.finish()
+}
+
+pub fn SetPropsOp.decode(data: [u8]) -> SetPropsOp fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SetPropsOp {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.target_id = r.string(data, f)?
+                2 => out.hidden = .Some(r.bool(data, f)?)
+                3 => out.text = .Some(r.string(data, f)?)
+                4 => out.label = .Some(r.string(data, f)?)
+                5 => out.value = .Some(r.string(data, f)?)
+                6 => out.force_value = r.bool(data, f)?
+                7 => out.number_value = .Some(r.double(data, f)?)
+                8 => out.bool_value = .Some(r.bool(data, f)?)
+                9 => out.disabled = .Some(r.bool(data, f)?)
+                10 => out.tone = .Some(SemanticTone.from_i32(r.enum_i32(data, f)?))
+                11 => out.importance = .Some(ButtonImportance.from_i32(r.enum_i32(data, f)?))
+                12 => out.icon_name = .Some(r.string(data, f)?)
+                13 => out.image_url = .Some(r.string(data, f)?)
+                14 => out.tooltip = .Some(r.string(data, f)?)
+                15 => out.selected_tab_id = .Some(r.string(data, f)?)
+                16 => out.options.push(r.string(data, f)?)
+                17 => out.replace_options = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ReplaceSubtreeOp {
+    pub target_id: str = ""
+    pub node: Option<UINode> = .None
+}
+
+pub fn ReplaceSubtreeOp.encode(op: ReplaceSubtreeOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, op.target_id)
+    if (op.node is .Some(nd)) { let b = UINode.encode(nd); w.message(2, b.view_of()) }
+    w.finish()
+}
+
+pub fn ReplaceSubtreeOp.decode(data: [u8]) -> ReplaceSubtreeOp fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ReplaceSubtreeOp {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.target_id = r.string(data, f)?
+                2 => out.node = .Some(UINode.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct InsertChildOp {
+    pub parent_id: str = ""
+    pub index: i32 = 0
+    pub node: Option<UINode> = .None
+}
+
+pub fn InsertChildOp.encode(op: InsertChildOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, op.parent_id)
+    w.int32(2, op.index)
+    if (op.node is .Some(nd)) { let b = UINode.encode(nd); w.message(3, b.view_of()) }
+    w.finish()
+}
+
+pub fn InsertChildOp.decode(data: [u8]) -> InsertChildOp fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = InsertChildOp {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.parent_id = r.string(data, f)?
+                2 => out.index = r.int32(data, f)?
+                3 => out.node = .Some(UINode.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct RemoveChildOp {
+    pub target_id: str = ""
+}
+
+pub fn RemoveChildOp.encode(op: RemoveChildOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, op.target_id)
+    w.finish()
+}
+
+pub fn RemoveChildOp.decode(data: [u8]) -> RemoveChildOp fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = RemoveChildOp {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => if (f.number() == 1) { out.target_id = r.string(data, f)? }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ShowToastOp {
+    pub message: str = ""
+    pub tone: SemanticTone = .Default
+}
+
+pub fn ShowToastOp.encode(op: ShowToastOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, op.message)
+    w.enum_i32(2, op.tone.to_i32())
+    w.finish()
+}
+
+pub fn ShowToastOp.decode(data: [u8]) -> ShowToastOp fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ShowToastOp {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.message = r.string(data, f)?
+                2 => out.tone = SemanticTone.from_i32(r.enum_i32(data, f)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ShowDialogOp {
+    pub dialog_id: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    pub confirm_label: str = ""
+    pub cancel_label: str = ""
+}
+
+pub fn ShowDialogOp.encode(op: ShowDialogOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, op.dialog_id)
+    w.string(2, op.title)
+    w.string(3, op.body)
+    w.string(4, op.confirm_label)
+    w.string(5, op.cancel_label)
+    w.finish()
+}
+
+pub fn ShowDialogOp.decode(data: [u8]) -> ShowDialogOp fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = ShowDialogOp {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.dialog_id = r.string(data, f)?
+                2 => out.title = r.string(data, f)?
+                3 => out.body = r.string(data, f)?
+                4 => out.confirm_label = r.string(data, f)?
+                5 => out.cancel_label = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SaveFileOp {
+    pub default_filename: str = ""
+    pub data: Vec<u8> = []
+    pub mime_type: str = ""
+}
+
+pub fn SaveFileOp.encode(op: SaveFileOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, op.default_filename)
+    w.bytes(2, op.data.view_of())
+    w.string(3, op.mime_type)
+    w.finish()
+}
+
+pub fn SaveFileOp.decode(data: [u8]) -> SaveFileOp fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = SaveFileOp {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.default_filename = r.string(data, f)?
+                2 => out.data = r.bytes(data, f)?
+                3 => out.mime_type = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum UIPatchOpKind {
+    None
+    SetProps(SetPropsOp)
+    ReplaceSubtree(ReplaceSubtreeOp)
+    InsertChild(InsertChildOp)
+    RemoveChild(RemoveChildOp)
+    ShowToast(ShowToastOp)
+    ShowDialog(ShowDialogOp)
+    SaveFile(SaveFileOp)
+}
+
+@derive(Eq, Show)
+pub struct UIPatchOp {
+    pub op: UIPatchOpKind = .None
+}
+
+pub fn UIPatchOp.encode(p: UIPatchOp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match (p.op) {
+        .None => ()
+        .SetProps(v) => { let b = SetPropsOp.encode(v); w.message(1, b.view_of()) }
+        .ReplaceSubtree(v) => { let b = ReplaceSubtreeOp.encode(v); w.message(2, b.view_of()) }
+        .InsertChild(v) => { let b = InsertChildOp.encode(v); w.message(3, b.view_of()) }
+        .RemoveChild(v) => { let b = RemoveChildOp.encode(v); w.message(4, b.view_of()) }
+        .ShowToast(v) => { let b = ShowToastOp.encode(v); w.message(5, b.view_of()) }
+        .ShowDialog(v) => { let b = ShowDialogOp.encode(v); w.message(6, b.view_of()) }
+        .SaveFile(v) => { let b = SaveFileOp.encode(v); w.message(7, b.view_of()) }
+    }
+    w.finish()
+}
+
+pub fn UIPatchOp.decode(data: [u8]) -> UIPatchOp fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = UIPatchOp {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.op = .SetProps(SetPropsOp.decode(r.bytes_view(data, f)?)?)
+                2 => out.op = .ReplaceSubtree(ReplaceSubtreeOp.decode(r.bytes_view(data, f)?)?)
+                3 => out.op = .InsertChild(InsertChildOp.decode(r.bytes_view(data, f)?)?)
+                4 => out.op = .RemoveChild(RemoveChildOp.decode(r.bytes_view(data, f)?)?)
+                5 => out.op = .ShowToast(ShowToastOp.decode(r.bytes_view(data, f)?)?)
+                6 => out.op = .ShowDialog(ShowDialogOp.decode(r.bytes_view(data, f)?)?)
+                7 => out.op = .SaveFile(SaveFileOp.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct UIPatchBatch {
+    pub view_id: str = ""
+    pub base_revision: u64 = 0
+    pub revision: u64 = 0
+    pub ops: Vec<UIPatchOp> = []
+    // Legacy compatibility fields (for tc-pluginhost / tc-desktop until Wave 3):
+    pub plugin_id: str = ""
+    pub nodes: Vec<UINode> = []
+}
+
+pub fn UIPatchBatch.encode(b: UIPatchBatch) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, b.view_id)
+    w.uint64(2, b.base_revision)
+    w.uint64(3, b.revision)
+    for op in b.ops {
+        let sub = UIPatchOp.encode(op)
+        w.message(4, sub.view_of())
+    }
+    w.finish()
+}
+
+pub fn UIPatchBatch.decode(data: [u8]) -> UIPatchBatch fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = UIPatchBatch {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.view_id = r.string(data, f)?
+                2 => out.base_revision = r.uint64(data, f)?
+                3 => out.revision = r.uint64(data, f)?
+                4 => out.ops.push(UIPatchOp.decode(r.bytes_view(data, f)?)?)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct UIEvent {
+    pub view_id: str = ""
+    pub node_id: str = ""
+    pub kind: UIEventKind = .Unspecified
+    pub string_value: str = ""
+    pub number_value: f64 = 0.0
+    pub bool_value: bool = false
+}
+
+pub fn UIEvent.encode(e: UIEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, e.view_id)
+    w.string(2, e.node_id)
+    w.enum_i32(3, e.kind.to_i32())
+    w.string(4, e.string_value)
+    w.double(5, e.number_value)
+    w.bool(6, e.bool_value)
+    w.finish()
+}
+
+pub fn UIEvent.decode(data: [u8]) -> UIEvent fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = UIEvent {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.view_id = r.string(data, f)?
+                2 => out.node_id = r.string(data, f)?
+                3 => out.kind = UIEventKind.from_i32(r.enum_i32(data, f)?)
+                4 => out.string_value = r.string(data, f)?
+                5 => out.number_value = r.double(data, f)?
+                6 => out.bool_value = r.bool(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}

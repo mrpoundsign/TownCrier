@@ -1,0 +1,982 @@
+namespace tc_pluginhost
+
+// Signed Remote Curated Plugin Catalog (Milestone 2) — exact port of internal/pluginhost/curated.go:
+// - Embedded Ed25519 verifying key from internal/pluginhost/catalog/public.key
+// - HTTPS-only SSRF-guarded catalog fetch (1 MiB cap) + Ed25519 signature verification
+// - Strict catalog entry metadata validation (local UUID, https URLs, 64-hex SHA-256)
+// - Streaming/bounded SHA-256 verification (64 MiB WASM / 256 MiB native ZIP)
+// - Hardened ZIP validation (EOCD + ZIP64 + central-directory header scan, max 4096 entries,
+//   16 MiB central directory, 512 MiB cumulative unpacked cap, zip-slip & symlink rejection)
+// - WASM manifest probe via tc_wasm + UUID/version match check
+// - Atomic install / upgrade / rollback / uninstall lifecycle
+
+pub const CURATED_PLATFORM_WASM: str = "wasm"
+pub const CURATED_CATALOG_URL: str = "https://github.com/mrpoundsign/TownCrier-Plugins/releases/latest/download/catalog.json"
+
+// Embedded from internal/pluginhost/catalog/public.key (RawURL base64, 32-byte Ed25519 public key)
+pub const CURATED_CATALOG_PUBLIC_KEY_B64URL: str = "60bHwwsLyQYN7YgQ_AbHt_iCrisVECM-8LAu2V6xipM"
+
+pub const MAX_CATALOG_BYTES: u64 = 1_048_576
+pub const MAX_CURATED_WASM_BYTES: u64 = 67_108_864
+pub const MAX_CURATED_NATIVE_BYTES: u64 = 268_435_456
+pub const MAX_CURATED_UNPACKED_BYTES: u64 = 536_870_912
+pub const MAX_CURATED_ARCHIVE_ENTRIES: u64 = 4096
+pub const MAX_CURATED_CENTRAL_DIR_BYTES: u64 = 16_777_216
+
+@derive(std.Json, Eq, Show)
+pub struct CuratedRelease {
+    pub uuid: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub platform: str = ""
+    pub url: str = ""
+    pub sha256: str = ""
+    pub description: str = ""
+    pub author: str = ""
+    pub icon_url: str = ""
+    pub homepage: str = ""
+}
+
+pub fn CuratedRelease.is_wasm(e: CuratedRelease) -> bool {
+    std.text.ascii_lower_str(e.platform.trim()) == CURATED_PLATFORM_WASM
+}
+
+pub fn CuratedRelease.matches_current_platform(e: CuratedRelease) -> bool {
+    e.is_wasm() || std.text.ascii_lower_str(e.platform.trim()) == current_platform_key()
+}
+
+@derive(Copy, Eq, Show)
+pub enum CuratedActionState {
+    Install
+    Update
+    Installed
+    Reinstall
+}
+
+pub fn curated_action_state(release: CuratedRelease, installed_version: Option<str>) -> CuratedActionState {
+    let .Some(cur_ver) = installed_version else { return .Install }
+    let clean = cur_ver.trim()
+    if (clean.is_empty()) { return .Install }
+    if (clean == release.version.trim()) { return .Installed }
+    .Update
+}
+
+pub fn is_valid_curated_uuid(uuid: str) -> bool {
+    if (uuid.is_empty() || uuid == "." || uuid == "..") { return false }
+    if (uuid.trim() != uuid) { return false }
+    for i in 0..uuid.len() {
+        let ch = uuid.byte(i)
+        if (ch == '/' || ch == '\\' || ch == ':' || ch == 0u8) { return false }
+    }
+    if (uuid.contains("..")) { return false }
+    true
+}
+
+pub fn is_valid_hex_sha256(s: str) -> bool {
+    if (s.len() != 64u64) { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if (!ok) { return false }
+    }
+    true
+}
+
+fn valid_https_url_no_creds(raw: str) -> bool {
+    let t = raw.trim()
+    let low = std.text.ascii_lower_str(t)
+    if (!low.starts_with("https://")) { return false }
+    let .Some((scheme, host, _port)) = parse_scheme_host_port(t) else { return false }
+    if (scheme != "https" || host.is_empty()) { return false }
+    tc_core_utils.is_safe_public_http_url(t)
+}
+
+fn valid_optional_https_url(raw: str) -> bool {
+    let t = raw.trim()
+    if (t.is_empty()) { return true }
+    valid_https_url_no_creds(t)
+}
+
+fn decode_pubkey_32(pubkey_b64url: str) -> Option<[u8; 32]> {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(pubkey_b64url.trim()).view_of(), .UrlNoPad) catch {
+        _ => return .None
+    }
+    if (raw.len() != 32u64) { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    .Some(out)
+}
+
+fn cursor_str_any(cur: std.json.Cursor, k1: str, k2: str) -> Option<str> {
+    let v1: Option<str> = try { .Some(cur.field(k1)?.as_str()?) } catch { _ => .None }
+    if (v1 is .Some(_)) { return v1 }
+    try { .Some(cur.field(k2)?.as_str()?) } catch { _ => .None }
+}
+
+fn parse_curated_entries_json(payload: [u8]) -> Result<Vec<CuratedRelease>, str> {
+    let cur = std.json.Cursor.new(payload)
+    let out: Vec<CuratedRelease> = []
+    for i in 0..10000u64 {
+        let item_opt: Option<std.json.Cursor> = try { .Some(cur.index(i)?) } catch { _ => .None }
+        let .Some(item) = item_opt else { break }
+        let rel = CuratedRelease {
+            uuid: json_str_field(item, "uuid")
+            name: json_str_field(item, "name")
+            version: json_str_field(item, "version")
+            platform: json_str_field(item, "platform")
+            url: json_str_field(item, "url")
+            sha256: json_str_field(item, "sha256")
+            description: json_str_field(item, "description")
+            author: json_str_field(item, "author")
+            icon_url: json_str_field(item, "icon_url")
+            homepage: json_str_field(item, "homepage")
+        }
+        out.push(rel)
+    }
+    // Validate that payload was actually a JSON array (empty array is valid, malformed JSON is not)
+    let trimmed = (std.text.from_utf8_slice(payload) catch { _ => return .Err("invalid catalog payload UTF-8") }).trim()
+    if (!trimmed.starts_with("[") || !trimmed.ends_with("]")) {
+        return .Err("invalid catalog payload JSON array")
+    }
+    .Ok(out)
+}
+
+/// Verifies a signed remote curated plugin catalog JSON against an explicit RawURL-base64 Ed25519 key.
+pub fn verify_catalog_with_key(raw: [u8], pubkey_b64url: str) -> Result<Vec<CuratedRelease>, str> {
+    if (raw.len() == 0u64 || raw.len() > MAX_CATALOG_BYTES) {
+        return .Err("catalog size invalid or too large")
+    }
+    let cur = std.json.Cursor.new(raw)
+    let .Some(payload_b64) = cursor_str_any(cur, "payload", "Payload") else {
+        return .Err("missing catalog payload")
+    }
+    let .Some(sig_b64) = cursor_str_any(cur, "signature", "Signature") else {
+        return .Err("missing catalog signature")
+    }
+    let .Some(pubkey) = decode_pubkey_32(pubkey_b64url) else {
+        return .Err("invalid catalog public key")
+    }
+    let payload = std.enc.base64_decode_vec(std.bytes.of_str(payload_b64).view_of(), .Standard) catch {
+        _ => return .Err("invalid catalog payload base64")
+    }
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(sig_b64).view_of(), .Standard) catch {
+        _ => return .Err("invalid catalog signature base64")
+    }
+    if (sig.len() != 64u64) {
+        return .Err("invalid catalog signature")
+    }
+    if (std.crypto.ed25519_verify_bytes(pubkey, payload.view_of(), sig.view_of()) != .Valid) {
+        return .Err("invalid catalog signature")
+    }
+    let entries = parse_curated_entries_json(payload.view_of())?
+    for e in entries {
+        if (!is_valid_curated_uuid(e.uuid) || e.name.is_empty() || e.version.is_empty() || !valid_https_url_no_creds(e.url)) {
+            return .Err("invalid catalog entry")
+        }
+        if (!valid_optional_https_url(e.icon_url) || !valid_optional_https_url(e.homepage)) {
+            return .Err("invalid catalog entry")
+        }
+        if (!is_valid_hex_sha256(e.sha256)) {
+            return .Err("invalid catalog digest")
+        }
+    }
+    .Ok(entries)
+}
+
+/// Verifies a signed remote curated catalog JSON using the embedded TownCrier Ed25519 public key.
+pub fn verify_catalog(raw: [u8]) -> Result<Vec<CuratedRelease>, str> {
+    verify_catalog_with_key(raw, CURATED_CATALOG_PUBLIC_KEY_B64URL)
+}
+
+/// Fetches and Ed25519-verifies the remote curated plugin catalog over HTTPS with per-hop SSRF validation.
+pub fn fetch_curated_catalog() -> Result<Vec<CuratedRelease>, str> needs { tc_tls.TlsSys } {
+    fetch_curated_catalog_from(CURATED_CATALOG_URL, CURATED_CATALOG_PUBLIC_KEY_B64URL)
+}
+
+pub fn fetch_curated_catalog_from(url: str, pubkey_b64url: str) -> Result<Vec<CuratedRelease>, str> needs { tc_tls.TlsSys } {
+    let resp = tc_tls.https_get_bytes_checked(url, MAX_CATALOG_BYTES, 15000) { hop =>
+        valid_https_url_no_creds(hop)
+    }?
+    if (resp.status != 200) {
+        return .Err("fetch curated plugin catalog: unexpected HTTP status ${resp.status}")
+    }
+    verify_catalog_with_key(resp.body.view_of(), pubkey_b64url)
+}
+
+pub fn verify_bytes_sha256(data: [u8], want_hex: str) -> bool {
+    let want = std.text.ascii_lower_str(want_hex.trim())
+    if (!is_valid_hex_sha256(want)) { return false }
+    constant_time_eq(sha256_bytes_hex(data), want)
+}
+
+// =========================================================================
+// Hardened ZIP validation & extraction (zip-slip, symlink, bomb, EOCD/CD scan)
+// =========================================================================
+
+fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8)
+}
+
+fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+        (b[off + 1u64].to_u32() << 8) |
+        (b[off + 2u64].to_u32() << 16) |
+        (b[off + 3u64].to_u32() << 24)
+}
+
+fn read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32)
+}
+
+/// Validates EOCD, ZIP64 locator/EOCD, central directory bounds, and exact CD header count
+/// matching Go's `openValidatedCuratedZip` before any inflation occurs.
+pub fn validate_curated_zip_bytes(data: [u8], max_entries: u64) -> Result<u64, str> {
+    let size = data.len()
+    if (size < 22u64) { return .Err("invalid zip archive: too small") }
+    let tail_len = std.num.min<u64>(size, 22u64 + 65535u64)
+    let tail_off = size - tail_len
+    let eocd_off_opt: Option<u64> = .None
+    let scan_i = tail_len - 22u64
+    loop {
+        let p = tail_off + scan_i
+        if (data[p] == 0x50u8 && data[p + 1u64] == 0x4Bu8 && data[p + 2u64] == 0x05u8 && data[p + 3u64] == 0x06u8) {
+            let comment_len = read_u16_le(data, p + 20u64).to_u64()
+            if (p + 22u64 + comment_len == size) {
+                eocd_off_opt = .Some(p)
+                break
+            }
+        }
+        if (scan_i == 0u64) { break }
+        scan_i -= 1u64
+    }
+    let .Some(eocd_off) = eocd_off_opt else {
+        return .Err("invalid zip archive: missing EOCD")
+    }
+    let cd_expected_end = eocd_off
+    let declared_entries = read_u16_le(data, eocd_off + 10u64).to_u64()
+    let cd_size = read_u32_le(data, eocd_off + 12u64).to_u64()
+    let cd_offset = read_u32_le(data, eocd_off + 16u64).to_u64()
+
+    let has_sentinel = declared_entries == 0xFFFFu64 || cd_size == 0xFFFFFFFFu64 || cd_offset == 0xFFFFFFFFu64
+    let std_ok = !has_sentinel && cd_offset <= eocd_off && cd_size == eocd_off - cd_offset
+    let z64_valid = false
+    if (!std_ok && eocd_off >= 20u64) {
+        let loc_off = eocd_off - 20u64
+        if (data[loc_off] == 0x50u8 && data[loc_off + 1u64] == 0x4Bu8 && data[loc_off + 2u64] == 0x06u8 && data[loc_off + 3u64] == 0x07u8) {
+            let z64_off = read_u64_le(data, loc_off + 8u64)
+            if (loc_off >= 56u64 && z64_off <= loc_off - 56u64) {
+                if (data[z64_off] == 0x50u8 && data[z64_off + 1u64] == 0x4Bu8 && data[z64_off + 2u64] == 0x06u8 && data[z64_off + 3u64] == 0x06u8) {
+                    declared_entries = read_u64_le(data, z64_off + 32u64)
+                    cd_size = read_u64_le(data, z64_off + 40u64)
+                    cd_offset = read_u64_le(data, z64_off + 48u64)
+                    cd_expected_end = z64_off
+                    z64_valid = true
+                }
+            }
+        }
+    }
+    if (has_sentinel && !z64_valid) {
+        return .Err("invalid zip64 archive")
+    }
+    if (declared_entries > max_entries) {
+        return .Err("archive exceeds maximum entry count")
+    }
+    if (cd_size > MAX_CURATED_CENTRAL_DIR_BYTES || cd_offset > cd_expected_end || cd_size != cd_expected_end - cd_offset) {
+        return .Err("invalid zip central directory bounds")
+    }
+
+    let actual_entries: u64 = 0u64
+    let off = cd_offset
+    while (off < cd_expected_end) {
+        if (cd_expected_end - off < 46u64) { return .Err("truncated central directory header") }
+        if (data[off] != 0x50u8 || data[off + 1u64] != 0x4Bu8 || data[off + 2u64] != 0x01u8 || data[off + 3u64] != 0x02u8) {
+            return .Err("invalid central directory signature")
+        }
+        actual_entries += 1u64
+        if (actual_entries > max_entries) {
+            return .Err("archive exceeds maximum entry count")
+        }
+        let step = 46u64 +
+            read_u16_le(data, off + 28u64).to_u64() +
+            read_u16_le(data, off + 30u64).to_u64() +
+            read_u16_le(data, off + 32u64).to_u64()
+        if (step > cd_expected_end - off) {
+            return .Err("central directory entry overflows archive")
+        }
+        off += step
+    }
+    if (actual_entries != declared_entries) {
+        return .Err("zip central directory entry count mismatch")
+    }
+    .Ok(actual_entries)
+}
+
+pub fn is_safe_archive_entry_path(raw_name: str) -> bool {
+    let name = if (raw_name.ends_with("/")) { raw_name[0..raw_name.len() - 1].clone() } else { raw_name.clone() }
+    if (name.is_empty()) { return false }
+    if (name.starts_with("/") || name.starts_with("\\")) { return false }
+    if (name.contains("\\") || name.contains(":") || name.contains("\0")) { return false }
+    for seg in name.split("/") {
+        if (seg.is_empty() || seg == "." || seg == "..") {
+            return false
+        }
+    }
+    true
+}
+
+fn parent_dir_of(path: str) -> str {
+    let i = path.len()
+    while (i > 0u64) {
+        i -= 1u64
+        if (path.byte(i) == '/') {
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// Hardened ZIP extractor enforcing EOCD/CD bounds, zip-slip rejection, symlink rejection,
+/// and cumulative unpacked byte budget (`max_unpacked_bytes`).
+pub fn unpack_curated_zip(
+    archive_bytes: [u8],
+    dest_dir: str,
+    max_unpacked_bytes: u64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let _ = validate_curated_zip_bytes(archive_bytes, MAX_CURATED_ARCHIVE_ENTRIES)?
+    let opts = zip.Options {
+        max_entries: MAX_CURATED_ARCHIVE_ENTRIES
+        max_archive_bytes: MAX_CURATED_NATIVE_BYTES
+        max_entry_bytes: max_unpacked_bytes
+        max_inflated_bytes: max_unpacked_bytes
+        max_inflate_bytes: max_unpacked_bytes
+    }
+    let arch = zip.Archive.from_bytes_with(archive_bytes, opts) catch {
+        e => return .Err("failed reading zip archive: ${e}")
+    }
+    let entries = arch.entries()
+    if (entries.len() > MAX_CURATED_ARCHIVE_ENTRIES) {
+        return .Err("archive exceeds maximum entry count")
+    }
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        e => return .Err("mkdir failed for '${dest_dir}': ${e}")
+    }
+    let remaining = max_unpacked_bytes
+    let written_total: u64 = 0u64
+
+    for idx in 0..entries.len() {
+        let ent = entries[idx]
+        if (!is_safe_archive_entry_path(ent.path)) {
+            return .Err("invalid archive path: ${ent.path}")
+        }
+        // Reject symlinks and special device/FIFO entries encoded in Unix external_attrs
+        let unix_mode = (ent.external_attrs >> 16) & 0xF000u32
+        if (unix_mode == 0xA000u32) {
+            return .Err("invalid archive entry: symlink rejected (${ent.path})")
+        }
+        if (unix_mode != 0u32 && unix_mode != 0x8000u32 && unix_mode != 0x4000u32) {
+            return .Err("invalid archive entry: non-regular file rejected (${ent.path})")
+        }
+        let is_dir = ent.path.ends_with("/") || unix_mode == 0x4000u32
+        let rel = if (ent.path.ends_with("/")) { ent.path[0..ent.path.len() - 1].clone() } else { ent.path.clone() }
+        let full = "${dest_dir}/${rel}"
+        if (is_dir) {
+            std.sys.Fs.make_dir_all(full) catch {
+                e => return .Err("mkdir failed for '${full}': ${e}")
+            }
+            continue
+        }
+        if (ent.uncompressed_size > remaining) {
+            return .Err("archive exceeds maximum unpacked size")
+        }
+        let content = arch.bytes_at(idx, opts) catch {
+            e => return .Err("failed inflating archive entry '${ent.path}': ${e}")
+        }
+        if (content.len() > remaining) {
+            return .Err("archive exceeds maximum unpacked size")
+        }
+        let par = parent_dir_of(full)
+        if (!par.is_empty()) {
+            std.sys.Fs.make_dir_all(par) catch {
+                e => return .Err("mkdir failed for '${par}': ${e}")
+            }
+        }
+        std.sys.Fs.write(full, content) catch {
+            e => return .Err("write failed for '${full}': ${e}")
+        }
+        remaining -= content.len()
+        written_total += content.len()
+    }
+    .Ok(written_total)
+}
+
+// =========================================================================
+// WASM manifest probe & atomic install / upgrade / rollback / uninstall
+// =========================================================================
+
+pub fn probe_wasm_manifest(wasm_bytes: [u8]) -> Result<tc_proto.Manifest, str> needs { tc_wasm.WasmSys } {
+    let inst = tc_wasm.WasmInstance.load(wasm_bytes, 32u32, 50_000_000u64)?
+    defer inst.close()
+    if (!inst.has_required_exports()) {
+        return .Err("missing required TownCrier WASM exports (tc_abi_version, tc_alloc, tc_dispatch)")
+    }
+    let (maj, min_host) = inst.abi_version()
+    if (check_version(maj, min_host) is .Some(ver_err)) {
+        return .Err(ver_err.message)
+    }
+    let req = tc_proto.HostEnvelope.encode(tc_proto.HostEnvelope { request_id: 1u64, body: .GetManifest })
+    let raw_resp = inst.dispatch(req.view_of()) { _ =>
+        tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.PermissionDenied, "host calls disabled during manifest probe"))
+    }?
+    let penv = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
+        e => return .Err("decode GetManifest response failed: ${e}")
+    }
+    let .Manifest(mresp) = penv.body else {
+        return .Err("plugin returned unexpected response to GetManifest")
+    }
+    if (mresp.error is .Some(err)) {
+        return .Err(err.message)
+    }
+    let .Some(manifest) = mresp.manifest else {
+        return .Err("plugin returned empty manifest")
+    }
+    if (check_capabilities(manifest.required_capabilities.view_of()) is .Some(cap_err)) {
+        return .Err(cap_err.message)
+    }
+    if (validate_manifest(manifest) is .Some(val_err)) {
+        return .Err(val_err.message)
+    }
+    .Ok(manifest)
+}
+
+pub fn verify_wasm_manifest_match(manifest: tc_proto.Manifest, want_uuid: str, want_version: str) -> Result<(), str> {
+    if (manifest.uuid != want_uuid || manifest.version != want_version) {
+        return .Err("release manifest differs from catalog (got uuid='${manifest.uuid}' version='${manifest.version}', want uuid='${want_uuid}' version='${want_version}')")
+    }
+    .Ok(())
+}
+
+/// Recursively removes a file or directory without following symlinks (works in SystemFs and MemFs).
+pub fn remove_tree(path: str) needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return }
+    if (st.kind == .Dir) {
+        let entries = std.sys.Fs.list(path) catch { _ => [] }
+        for e in entries {
+            remove_tree("${path}/${e.name}")
+        }
+    }
+    std.sys.Fs.remove(path) catch { _ => () }
+}
+
+@derive(Eq, Show)
+pub struct CuratedInstallResult {
+    pub uuid: str = ""
+    pub version: str = ""
+    pub is_wasm: bool = true
+    pub installed_path: str = ""
+    pub backup_path: str = ""
+    pub sha256_hex: str = ""
+}
+
+/// Verifies SHA-256 + WASM manifest (UUID & version) and atomically installs/upgrades
+/// a curated WASM plugin into `<base_dir>/wasm/<uuid>.wasm` with rollback on failure.
+pub fn install_curated_wasm_bytes(
+    base_dir: str,
+    release: CuratedRelease,
+    wasm_bytes: [u8],
+    approved_manual_path: str,
+) -> Result<CuratedInstallResult, str> needs { std.sys.Fs, tc_wasm.WasmSys } {
+    if (!release.is_wasm()) {
+        return .Err("release is not a WASM plugin")
+    }
+    if (!is_valid_curated_uuid(release.uuid)) {
+        return .Err("invalid plugin UUID")
+    }
+    if (wasm_bytes.len() == 0u64 || wasm_bytes.len() > MAX_CURATED_WASM_BYTES) {
+        return .Err("WASM artifact size invalid")
+    }
+    if (!verify_bytes_sha256(wasm_bytes, release.sha256)) {
+        return .Err("archive SHA-256 verification failed")
+    }
+    let manifest = probe_wasm_manifest(wasm_bytes)?
+    let _ = verify_wasm_manifest_match(manifest, release.uuid, release.version)?
+
+    let wasm_dir = "${base_dir}/wasm"
+    std.sys.Fs.make_dir_all(wasm_dir) catch { e => return .Err("mkdir wasm dir failed: ${e}") }
+    let stage = "${wasm_dir}/.${release.uuid}.stage.wasm"
+    let dest = "${wasm_dir}/${release.uuid}.wasm"
+    let stage_vec: Vec<u8> = Vec.with_capacity(wasm_bytes.len())
+    for b in wasm_bytes { stage_vec.push(b) }
+    std.sys.Fs.write(stage, stage_vec) catch { e => return .Err("stage write failed: ${e}") }
+
+    let source = if (!approved_manual_path.trim().is_empty()) { approved_manual_path.trim() } else { dest.clone() }
+    let backup = ""
+    let retained_backup = ""
+    let has_prev = std.sys.Fs.exists(source) catch { _ => false }
+    if (has_prev) {
+        if (!approved_manual_path.trim().is_empty()) {
+            let bdir = "${base_dir}/manual-backups"
+            std.sys.Fs.make_dir_all(bdir) catch {
+                e => { remove_tree(stage); return .Err("mkdir manual-backups failed: ${e}") }
+            }
+            backup = "${bdir}/${release.uuid}.wasm.bak"
+            retained_backup = backup.clone()
+        } else {
+            backup = "${wasm_dir}/.${release.uuid}.prev.wasm"
+        }
+        remove_tree(backup)
+        std.sys.Fs.rename(source, backup) catch {
+            e => { remove_tree(stage); return .Err("backup rename failed: ${e}") }
+        }
+    }
+
+    let swap_ok = try {
+        std.sys.Fs.rename(stage, dest)?
+        true
+    } catch {
+        _ => false
+    }
+    if (!swap_ok) {
+        remove_tree(stage)
+        if (!backup.is_empty()) {
+            std.sys.Fs.rename(backup, source) catch { _ => () }
+        }
+        return .Err("atomic install swap failed (previous installation restored)")
+    }
+    if (!backup.is_empty() && retained_backup.is_empty()) {
+        remove_tree(backup)
+    }
+
+    .Ok(CuratedInstallResult {
+        uuid: release.uuid.clone()
+        version: release.version.clone()
+        is_wasm: true
+        installed_path: dest
+        backup_path: retained_backup
+        sha256_hex: std.text.ascii_lower_str(release.sha256)
+    })
+}
+
+/// Verifies SHA-256, unpacks hardened ZIP, validates `plugin.json` UUID/version, computes
+/// triple SHA-256 trust pin, and atomically installs/upgrades into `<base_dir>/native/<uuid>`
+/// with rollback if `on_pin_commit` fails.
+pub fn install_curated_native_zip_bytes(
+    base_dir: str,
+    release: CuratedRelease,
+    zip_bytes: [u8],
+    on_pin_commit: |TrustedNativePin| -> Result<(), str>,
+) -> Result<(CuratedInstallResult, TrustedNativePin), str> needs { std.sys.Fs } {
+    if (release.is_wasm()) {
+        return .Err("release is WASM, not native ZIP")
+    }
+    if (!is_valid_curated_uuid(release.uuid)) {
+        return .Err("invalid plugin UUID")
+    }
+    if (zip_bytes.len() == 0u64 || zip_bytes.len() > MAX_CURATED_NATIVE_BYTES) {
+        return .Err("native archive size invalid")
+    }
+    if (!verify_bytes_sha256(zip_bytes, release.sha256)) {
+        return .Err("archive SHA-256 verification failed")
+    }
+    let native_dir = "${base_dir}/native"
+    std.sys.Fs.make_dir_all(native_dir) catch { e => return .Err("mkdir native dir failed: ${e}") }
+    let stage = "${native_dir}/.${release.uuid}.stage"
+    remove_tree(stage)
+
+    if (unpack_curated_zip(zip_bytes, stage, MAX_CURATED_UNPACKED_BYTES) is .Err(e)) {
+        remove_tree(stage)
+        return .Err(e)
+    }
+
+    let raw_pj = std.sys.Fs.read("${stage}/plugin.json") catch {
+        _ => { remove_tree(stage); return .Err("curated native plugin missing plugin.json") }
+    }
+    let cur = std.json.Cursor.new(raw_pj.view_of())
+    let got_uuid = json_str_field(cur, "uuid")
+    let got_ver = json_str_field(cur, "version")
+    if (got_uuid != release.uuid || got_ver != release.version) {
+        remove_tree(stage)
+        return .Err("release manifest differs from catalog")
+    }
+    let plat_key = release.platform.trim()
+    let rel_bin = try { cur.field("binaries")?.field(plat_key)?.as_str()? } catch { _ => "" }
+    if (rel_bin.is_empty() || !is_safe_relative_bin_path(rel_bin)) {
+        remove_tree(stage)
+        return .Err("curated native plugin missing valid binary for ${plat_key}")
+    }
+    let digests = match (compute_native_package_digests(stage, rel_bin)) {
+        .Ok(d) => d
+        .Err(e) => { remove_tree(stage); return .Err(e) }
+    }
+    if (digests.has_symlinks || digests.package_sha256.is_empty()) {
+        remove_tree(stage)
+        return .Err("curated native plugin package must not contain symlinks")
+    }
+
+    let dest = "${native_dir}/${release.uuid}"
+    let backup = "${native_dir}/.${release.uuid}.prev"
+    let has_prev = std.sys.Fs.exists(dest) catch { _ => false }
+    if (has_prev) {
+        remove_tree(backup)
+        std.sys.Fs.rename(dest, backup) catch {
+            e => { remove_tree(stage); return .Err("backup rename failed: ${e}") }
+        }
+    }
+    let swap_ok = try {
+        std.sys.Fs.rename(stage, dest)?
+        true
+    } catch {
+        _ => false
+    }
+    if (!swap_ok) {
+        remove_tree(stage)
+        if (has_prev) { std.sys.Fs.rename(backup, dest) catch { _ => () } }
+        return .Err("atomic install swap failed")
+    }
+
+    let pin = TrustedNativePin {
+        sha256: digests.bin_sha256.clone()
+        dir_sha256: digests.dir_sha256.clone()
+        package_sha256: digests.package_sha256.clone()
+        binary_path: "${dest}/${digests.bin_rel}"
+    }
+    if (on_pin_commit(pin.clone()) is .Err(e)) {
+        // Rollback swapped directory and restore previous installation!
+        std.sys.Fs.rename(dest, stage) catch { _ => remove_tree(dest) }
+        remove_tree(stage)
+        if (has_prev) { std.sys.Fs.rename(backup, dest) catch { _ => () } }
+        return .Err("trust pin commit failed (rolled back): ${e}")
+    }
+    if (has_prev) { remove_tree(backup) }
+
+    .Ok((
+        CuratedInstallResult {
+            uuid: release.uuid.clone()
+            version: release.version.clone()
+            is_wasm: false
+            installed_path: dest
+            sha256_hex: std.text.ascii_lower_str(release.sha256)
+        },
+        pin,
+    ))
+}
+
+/// End-to-end live curated plugin installer: re-verifies remote signed catalog, downloads artifact
+/// with per-hop SSRF + byte-cap guard, verifies SHA-256 & manifest, and atomically installs.
+pub fn install_curated_live(
+    base_dir: str,
+    release: CuratedRelease,
+    approved_manual_path: str,
+    on_pin_commit: |TrustedNativePin| -> Result<(), str>,
+) -> Result<(CuratedInstallResult, Option<TrustedNativePin>), str> needs { tc_tls.TlsSys, tc_wasm.WasmSys, std.sys.Fs } {
+    if (!release.matches_current_platform()) {
+        return .Err("unsupported platform: ${release.platform}")
+    }
+    let live_entries = fetch_curated_catalog()?
+    let still_present = false
+    for ent in live_entries {
+        if (ent == release) {
+            still_present = true
+            break
+        }
+    }
+    if (!still_present) {
+        return .Err("selected release has changed; reopen the catalog")
+    }
+    let max_dl = if (release.is_wasm()) { MAX_CURATED_WASM_BYTES } else { MAX_CURATED_NATIVE_BYTES }
+    let resp = tc_tls.https_get_bytes_checked(release.url, max_dl, 60000) { hop =>
+        valid_https_url_no_creds(hop)
+    }?
+    if (resp.status != 200) {
+        return .Err("download failed: HTTP ${resp.status}")
+    }
+    if (release.is_wasm()) {
+        let res = install_curated_wasm_bytes(base_dir, release, resp.body.view_of(), approved_manual_path)?
+        .Ok((res, .None))
+    } else {
+        let (res, pin) = install_curated_native_zip_bytes(base_dir, release, resp.body.view_of(), on_pin_commit)?
+        .Ok((res, .Some(pin)))
+    }
+}
+
+/// Cleanly uninstalls a curated WASM or native plugin by UUID.
+pub fn uninstall_curated(base_dir: str, uuid: str, is_wasm: bool) -> Result<bool, str> needs { std.sys.Fs } {
+    if (!is_valid_curated_uuid(uuid)) {
+        return .Err("invalid plugin UUID")
+    }
+    let target = if (is_wasm) { "${base_dir}/wasm/${uuid}.wasm" } else { "${base_dir}/native/${uuid}" }
+    let exists = std.sys.Fs.exists(target) catch { _ => false }
+    if (!exists) { return .Ok(false) }
+    remove_tree(target)
+    let still_there = std.sys.Fs.exists(target) catch { _ => false }
+    if (still_there) { return .Err("failed removing plugin at '${target}'") }
+    .Ok(true)
+}
+
+// --- Test helpers & unit tests ---
+
+fn build_signed_catalog_json(seed: [u8; 32], payload_json: str) -> (str, Vec<u8>) {
+    let pub_arr = std.crypto.ed25519_public(seed)
+    let pub_b64 = std.enc.base64_str(pub_arr[0..32], .UrlNoPad)
+    let payload_bytes = std.bytes.of_str(payload_json)
+    let sig_arr = std.crypto.ed25519_sign_bytes(seed, payload_bytes.view_of())
+    let p_b64 = std.enc.base64_str(payload_bytes.view_of(), .Standard)
+    let s_b64 = std.enc.base64_str(sig_arr[0..64], .Standard)
+    let raw = "{\"payload\":\"${p_b64}\",\"signature\":\"${s_b64}\"}"
+    (pub_b64, std.bytes.of_str(raw))
+}
+
+fn push_uleb_test(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7
+        if (v == 0u64) { b.push_byte(byte); break }
+        b.push_byte(byte | 0x80u8)
+    }
+}
+
+fn push_sleb_pos_test(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7
+        if (v == 0u64 && (byte & 0x40u8) == 0u8) { b.push_byte(byte); break }
+        b.push_byte(byte | 0x80u8)
+    }
+}
+
+fn push_sec_test(mut b: std.bytes.Bytes, id: u8, payload: [u8]) {
+    b.push_byte(id)
+    push_uleb_test(mut b, payload.len())
+    b.push_bytes(payload)
+}
+
+/// Builds a tiny valid TownCrier WASM reactor module that responds to GetManifest with `uuid` and `version`.
+fn build_probeable_wasm(uuid: str, name: str, version: str) -> Vec<u8> {
+    let resp_env = tc_proto.PluginEnvelope {
+        request_id: 1u64
+        body: .Manifest(tc_proto.ManifestResponse {
+            manifest: .Some(tc_proto.Manifest {
+                uuid: uuid.clone()
+                name: name.clone()
+                version: version.clone()
+                api_version: .Some(tc_proto.ProtocolVersion { major: 1, minor: 7, patch: 0 })
+                required_capabilities: ["core.v1"]
+            })
+        })
+    }
+    let resp_bytes = tc_proto.PluginEnvelope.encode(resp_env)
+    let rlen = resp_bytes.len()
+
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    push_sec_test(mut m, 1u8, [
+        5u8,
+        0x60, 0, 0,             // 0: _initialize
+        0x60, 0, 1, 0x7E,       // 1: tc_abi_version
+        0x60, 1, 0x7F, 1, 0x7F, // 2: tc_alloc
+        0x60, 1, 0x7F, 0,       // 3: tc_free
+        0x60, 2, 0x7F, 0x7F, 1, 0x7E, // 4: tc_dispatch
+    ])
+    push_sec_test(mut m, 3u8, [5u8, 0u8, 1u8, 2u8, 3u8, 4u8])
+    push_sec_test(mut m, 5u8, [1u8, 0u8, 1u8])
+    push_sec_test(mut m, 7u8, [
+        5u8,
+        11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 0,
+        14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 1,
+        8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 2,
+        7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 3,
+        11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 4,
+    ])
+    // tc_dispatch returns (1024 << 32) | rlen; active data segment writes resp_bytes at offset 1024
+    let code = std.bytes.Bytes.new()
+    code.push_byte(5u8)
+    // f0: _initialize
+    code.push_bytes([2u8, 0u8, 0x0B])
+    // f1: tc_abi_version -> (1 << 32) | 0
+    code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B])
+    // f2: tc_alloc -> 64
+    code.push_bytes([5u8, 0u8, 0x41, 0xC0, 0x00, 0x0B])
+    // f3: tc_free
+    code.push_bytes([2u8, 0u8, 0x0B])
+    // f4: tc_dispatch -> (1024 << 32) | rlen
+    let f4 = std.bytes.Bytes.new()
+    f4.push_byte(0u8) // 0 locals
+    f4.push_byte(0x42u8); f4.push_bytes([0x80u8, 0x08u8]) // i64.const 1024
+    f4.push_byte(0x42u8); f4.push_byte(32u8)              // i64.const 32
+    f4.push_byte(0x86u8)                                  // i64.shl
+    f4.push_byte(0x42u8); push_sleb_pos_test(mut f4, rlen) // i64.const rlen (signed LEB128)
+    f4.push_byte(0x84u8)                                  // i64.or
+    f4.push_byte(0x0Bu8)
+    let f4v = std.bytes.Bytes.into_vec(move f4)
+    push_uleb_test(mut code, f4v.len()); code.push_bytes(f4v.view_of())
+    let codev = std.bytes.Bytes.into_vec(move code)
+    push_sec_test(mut m, 10u8, codev.view_of())
+
+    // Data segment: active at offset 1024
+    let data_sec = std.bytes.Bytes.new()
+    data_sec.push_bytes([1u8, 0u8, 0x41u8, 0x80u8, 0x08u8, 0x0Bu8])
+    push_uleb_test(mut data_sec, rlen)
+    data_sec.push_bytes(resp_bytes.view_of())
+    let dsv = std.bytes.Bytes.into_vec(move data_sec)
+    push_sec_test(mut m, 11u8, dsv.view_of())
+
+    std.bytes.Bytes.into_vec(move m)
+}
+
+test "curated catalog Ed25519 signature verifies valid catalog and fails closed on tampering" {
+    let seed: [u8; 32] = [7u8; 32]
+    let valid_sha = "abababababababababababababababababababababababababababababababab"
+    let payload = "[{\"uuid\":\"com.example.demo\",\"name\":\"Demo\",\"version\":\"1.0.0\",\"platform\":\"wasm\",\"url\":\"https://github.com/mrpoundsign/Demo/releases/download/v1.0.0/demo.wasm\",\"sha256\":\"${valid_sha}\",\"description\":\"Great plugin\",\"author\":\"mrpoundsign\",\"icon_url\":\"https://example.com/icon.svg\",\"homepage\":\"https://example.com\"}]"
+    let (pub_b64, signed) = build_signed_catalog_json(seed, payload)
+
+    // Embedded production key decodes to 32 bytes cleanly
+    assert decode_pubkey_32(CURATED_CATALOG_PUBLIC_KEY_B64URL) is .Some(_)
+
+    // Valid signed catalog verifies
+    let .Ok(entries) = verify_catalog_with_key(signed.view_of(), pub_b64) else {
+        assert false
+        return
+    }
+    assert entries.len() == 1u64
+    assert entries[0].uuid == "com.example.demo" && entries[0].is_wasm()
+    assert entries[0].author == "mrpoundsign" && entries[0].icon_url == "https://example.com/icon.svg"
+
+    // Wrong key fails closed
+    assert verify_catalog(signed.view_of()) is .Err(_)
+
+    // Tampered payload fails closed
+    let tampered_payload = "${payload} "
+    let p_b64 = std.enc.base64_str(std.bytes.of_str(tampered_payload).view_of(), .Standard)
+    let sig_arr = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(payload).view_of())
+    let s_b64 = std.enc.base64_str(sig_arr[0..64], .Standard)
+    let bad_raw = std.bytes.of_str("{\"payload\":\"${p_b64}\",\"signature\":\"${s_b64}\"}")
+    assert verify_catalog_with_key(bad_raw.view_of(), pub_b64) is .Err(_)
+
+    // Tampered signature fails closed
+    let bad_sig = sig_arr
+    bad_sig[0] = bad_sig[0] ^ 0xFFu8
+    let bs_b64 = std.enc.base64_str(bad_sig[0..64], .Standard)
+    let orig_p_b64 = std.enc.base64_str(std.bytes.of_str(payload).view_of(), .Standard)
+    let bad_sig_raw = std.bytes.of_str("{\"payload\":\"${orig_p_b64}\",\"signature\":\"${bs_b64}\"}")
+    assert verify_catalog_with_key(bad_sig_raw.view_of(), pub_b64) is .Err(_)
+
+    // Invalid entry metadata (http:// URL, traversal UUID, private IP) fails closed even if validly signed!
+    let bad_entries = [
+        "[{\"uuid\":\"../escape\",\"name\":\"Bad\",\"version\":\"1.0.0\",\"platform\":\"wasm\",\"url\":\"https://example.com/a.wasm\",\"sha256\":\"${valid_sha}\"}]"
+        "[{\"uuid\":\"com.bad.http\",\"name\":\"Bad\",\"version\":\"1.0.0\",\"platform\":\"wasm\",\"url\":\"http://example.com/a.wasm\",\"sha256\":\"${valid_sha}\"}]"
+        "[{\"uuid\":\"com.bad.ssrf\",\"name\":\"Bad\",\"version\":\"1.0.0\",\"platform\":\"wasm\",\"url\":\"https://127.0.0.1/a.wasm\",\"sha256\":\"${valid_sha}\"}]"
+        "[{\"uuid\":\"com.bad.sha\",\"name\":\"Bad\",\"version\":\"1.0.0\",\"platform\":\"wasm\",\"url\":\"https://example.com/a.wasm\",\"sha256\":\"short\"}]"
+    ]
+    for bp in bad_entries {
+        let (k, sraw) = build_signed_catalog_json(seed, bp)
+        assert verify_catalog_with_key(sraw.view_of(), k) is .Err(_)
+    }
+}
+
+test "curated zip unpacker rejects zip-slip, symlinks, and unpacked size bombs, and handles atomic native install/rollback/uninstall" {
+    provide { std.sys.MemFs } {
+        // 1. Zip-slip archive MUST be rejected!
+        let evil_zip = zip.Archive.new()
+        evil_zip.put("../escape.txt", std.bytes.of_str("pwn").view_of(), .Stored)?
+        let evil_bytes = evil_zip.to_bytes()
+        assert unpack_curated_zip(evil_bytes.view_of(), "/tmp/evil-out", 1_000_000u64) is .Err(_)
+        assert !(std.sys.Fs.exists("/tmp/escape.txt") catch { _ => false })
+
+        // 2. Symlink archive entry MUST be rejected!
+        let sym_zip = zip.Archive.new()
+        sym_zip.put_entry(zip.Entry {
+            path: "link.bin"
+            method: .Stored
+            crc32: 0u32
+            uncompressed_size: 4u64
+            raw_compressed: [1u8, 2u8, 3u8, 4u8]
+            version_made_by: (3u16 << 8) | 20u16
+            external_attrs: (0xA1FFu32 << 16)
+        })?
+        let sym_bytes = sym_zip.to_bytes()
+        assert unpack_curated_zip(sym_bytes.view_of(), "/tmp/sym-out", 1_000_000u64) is .Err(_)
+
+        // 3. Valid native plugin ZIP installs atomically, upgrades, rolls back on pin failure, and uninstalls!
+        let plat = current_platform_key()
+        let bin_name = if (std.os.target() == .Windows) { "demo.exe" } else { "demo" }
+        let pj = "{\"uuid\":\"com.example.nat\",\"name\":\"Nat\",\"version\":\"1.0.0\",\"binaries\":{\"${plat}\":\"${bin_name}\"}}"
+        let ok_zip = zip.Archive.new()
+        ok_zip.put("plugin.json", std.bytes.of_str(pj).view_of(), .Stored)?
+        ok_zip.put(bin_name, std.bytes.of_str("ELF-DEMO-V1").view_of(), .Stored)?
+        let zip_bytes = ok_zip.to_bytes()
+        let sha = sha256_bytes_hex(zip_bytes.view_of())
+
+        let rel_v1 = CuratedRelease {
+            uuid: "com.example.nat"
+            name: "Nat"
+            version: "1.0.0"
+            platform: plat.clone()
+            url: "https://example.com/nat.zip"
+            sha256: sha.clone()
+        }
+
+        // Tampered SHA-256 fails closed
+        let bad_rel = CuratedRelease {
+            uuid: "com.example.nat", name: "Nat", version: "1.0.0", platform: plat.clone(),
+            url: "https://example.com/nat.zip", sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+        assert install_curated_native_zip_bytes("/base", bad_rel, zip_bytes.view_of()) { _ => .Ok(()) } is .Err(_)
+
+        // Valid install succeeds and produces triple SHA-256 pin
+        let .Ok((res1, pin1)) = install_curated_native_zip_bytes("/base", rel_v1, zip_bytes.view_of()) { _ => .Ok(()) } else {
+            assert false; return
+        }
+        assert res1.installed_path == "/base/native/com.example.nat"
+        assert pin1.sha256.len() == 64 && pin1.dir_sha256.len() == 64 && pin1.package_sha256.len() == 64
+        assert std.sys.Fs.read_text("/base/native/com.example.nat/${bin_name}")? == "ELF-DEMO-V1"
+
+        // Upgrade whose pin commit fails MUST roll back to v1!
+        let pj2 = "{\"uuid\":\"com.example.nat\",\"name\":\"Nat\",\"version\":\"2.0.0\",\"binaries\":{\"${plat}\":\"${bin_name}\"}}"
+        let v2_zip = zip.Archive.new()
+        v2_zip.put("plugin.json", std.bytes.of_str(pj2).view_of(), .Stored)?
+        v2_zip.put(bin_name, std.bytes.of_str("ELF-DEMO-V2").view_of(), .Stored)?
+        let v2_bytes = v2_zip.to_bytes()
+        let rel_v2 = CuratedRelease {
+            uuid: "com.example.nat", name: "Nat", version: "2.0.0", platform: plat.clone(),
+            url: "https://example.com/nat2.zip", sha256: sha256_bytes_hex(v2_bytes.view_of())
+        }
+        assert install_curated_native_zip_bytes("/base", rel_v2, v2_bytes.view_of()) { _ => .Err("disk full") } is .Err(_)
+        assert std.sys.Fs.read_text("/base/native/com.example.nat/${bin_name}")? == "ELF-DEMO-V1"
+
+        // Uninstall removes cleanly
+        assert uninstall_curated("/base", "com.example.nat", false) == .Ok(true)
+        assert !(std.sys.Fs.exists("/base/native/com.example.nat") catch { _ => false })
+    }
+}
+
+test "curated WASM install probes manifest, rejects mismatched version, and installs/uninstalls cleanly" {
+    provide { std.sys.MemFs, tc_wasm.WasmSys } {
+        let wasm_bytes = build_probeable_wasm("com.ex.hi", "Hi", "1.0.0")
+        let sha = sha256_bytes_hex(wasm_bytes.view_of())
+
+        // Catalog version mismatch fails closed!
+        let wrong_ver = CuratedRelease {
+            uuid: "com.ex.hi", name: "Hi", version: "9.9.9", platform: "wasm",
+            url: "https://example.com/hi.wasm", sha256: sha.clone()
+        }
+        assert install_curated_wasm_bytes("/base", wrong_ver, wasm_bytes.view_of(), "") is .Err(_)
+
+        // Matching catalog release probes manifest and installs atomically!
+        let ok_rel = CuratedRelease {
+            uuid: "com.ex.hi", name: "Hi", version: "1.0.0", platform: "wasm",
+            url: "https://example.com/hi.wasm", sha256: sha
+        }
+        let .Ok(res) = install_curated_wasm_bytes("/base", ok_rel, wasm_bytes.view_of(), "") else {
+            assert false; return
+        }
+        assert res.installed_path == "/base/wasm/com.ex.hi.wasm"
+        assert std.sys.Fs.exists("/base/wasm/com.ex.hi.wasm")?
+        assert curated_action_state(ok_rel, .Some("1.0.0")) == .Installed
+        assert curated_action_state(ok_rel, .Some("0.9.0")) == .Update
+        assert curated_action_state(ok_rel, .None) == .Install
+
+        assert uninstall_curated("/base", "com.ex.hi", true) == .Ok(true)
+        assert !(std.sys.Fs.exists("/base/wasm/com.ex.hi.wasm") catch { _ => false })
+    }
+}

@@ -1,0 +1,418 @@
+namespace tc_pluginhost
+
+// Sandboxed outbound HTTP/HTTPS + WS host allowlist & SSRF guard matching internal/pluginhost/http.go:
+// - Host allowlist patterns: exact host, host:port, host:*, *.example.com wildcard subdomains
+// - Rejects embedded URL credentials (user:pass@host) and non-allowed schemes
+// - Enforces netguard SSRF validation on initial URL AND every redirect hop
+// - Bounded timeout [100ms..15000ms] (default 10000ms), max 10 redirects, 512 KiB response cap
+// - Live HTTPS execution over tc_tls.TlsStream (TLS 1.2/1.3, zero extra Blood network caps)
+
+pub const DEFAULT_HTTP_TIMEOUT_MS: u32 = 10_000
+pub const MAX_HTTP_TIMEOUT_MS: u32 = 15_000
+pub const MIN_HTTP_TIMEOUT_MS: u32 = 100
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 524_288
+pub const MAX_HTTP_REDIRECTS: u64 = 10
+
+fn parse_scheme_host_port(raw_url: str) -> Option<(str, str, str)> {
+    let trimmed = raw_url.trim()
+    let sep = trimmed.find("://") catch { _ => return .None }
+    let scheme = std.text.ascii_lower_str(trimmed[0..sep].clone())
+    let after = trimmed[sep + 3..trimmed.len()].clone()
+    let cut = after.len()
+    for i in 0..after.len() {
+        let ch = after.byte(i)
+        if (ch == '/' || ch == '?' || ch == '#') {
+            cut = i
+            break
+        }
+    }
+    let authority = after[0..cut].clone()
+    if (authority.is_empty() || authority.contains("@")) {
+        return .None
+    }
+    if (authority.starts_with("[")) {
+        let rb = authority.find("]") catch { _ => return .None }
+        let host = std.text.ascii_lower_str(authority[1..rb].clone())
+        let port = if (rb + 1 < authority.len() && authority.byte(rb + 1) == ':') {
+            authority[rb + 2..authority.len()].clone()
+        } else {
+            ""
+        }
+        return .Some((scheme, host, port))
+    }
+    let col_opt: Option<u64> = try { .Some(authority.find(":")?) } catch { _ => .None }
+    if (col_opt is .Some(ci)) {
+        let host = std.text.ascii_lower_str(authority[0..ci].clone())
+        let port = authority[ci + 1..authority.len()].clone()
+        if (host.is_empty()) { return .None }
+        .Some((scheme, host, port))
+    } else {
+        .Some((scheme, std.text.ascii_lower_str(authority), ""))
+    }
+}
+
+fn canonical_host(raw: str) -> str {
+    let h = std.text.ascii_lower_str(raw.trim())
+    while (h.ends_with(".")) {
+        h = h[0..h.len() - 1].clone()
+    }
+    h
+}
+
+fn is_host_allowed_for_schemes(raw_url: str, allowed_hosts: [str], s1: str, s2: str) -> bool {
+    if (allowed_hosts.len() == 0u64) { return false }
+    let .Some((scheme, parsed_host_raw, parsed_port)) = parse_scheme_host_port(raw_url) else {
+        return false
+    }
+    if (scheme != s1 && scheme != s2) { return false }
+    let parsed_host = canonical_host(parsed_host_raw)
+    if (parsed_host.is_empty()) { return false }
+
+    for raw_pat in allowed_hosts {
+        let pat = std.text.ascii_lower_str(raw_pat.trim())
+        if (pat.is_empty()) { continue }
+        let host_pat = pat.clone()
+        let port_pat = ""
+        if (pat.ends_with(":*")) {
+            host_pat = pat[0..pat.len() - 2].clone()
+            port_pat = "*"
+        } else if (pat.starts_with("[")) {
+            let rb_opt: Option<u64> = try { .Some(pat.find("]")?) } catch { _ => .None }
+            if (rb_opt is .Some(rb)) {
+                host_pat = pat[1..rb].clone()
+                if (rb + 1 < pat.len() && pat.byte(rb + 1) == ':') {
+                    port_pat = pat[rb + 2..pat.len()].clone()
+                }
+            }
+        } else {
+            let col_opt: Option<u64> = try { .Some(pat.find(":")?) } catch { _ => .None }
+            if (col_opt is .Some(ci)) {
+                host_pat = pat[0..ci].clone()
+                port_pat = pat[ci + 1..pat.len()].clone()
+            }
+        }
+        if (!port_pat.is_empty() && port_pat != "*" && parsed_port != port_pat) {
+            continue
+        }
+        if (host_pat.starts_with("*.")) {
+            let base = canonical_host(host_pat[2..host_pat.len()].clone())
+            let suffix = ".${base}"
+            if (!base.is_empty() && parsed_host.len() > suffix.len() && parsed_host.ends_with(suffix)) {
+                return true
+            }
+            continue
+        }
+        let want_host = canonical_host(host_pat)
+        if (!want_host.is_empty() && parsed_host == want_host) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_host_allowed(raw_url: str, allowed_hosts: [str]) -> bool {
+    is_host_allowed_for_schemes(raw_url, allowed_hosts, "http", "https")
+}
+
+pub fn is_ws_allowed(raw_url: str, allowed_hosts: [str]) -> bool {
+    is_host_allowed_for_schemes(raw_url, allowed_hosts, "ws", "wss")
+}
+
+pub fn validate_plugin_http_url(
+    raw_url: str,
+    allowed_hosts: [str],
+    enforce_allowlist: bool,
+    allow_private: bool,
+) -> Option<tc_proto.APIError> {
+    let u = raw_url.trim()
+    if (u.is_empty()) {
+        return .Some(tc_proto.APIError {
+            code: .InvalidArgument
+            message: "HTTPRequest requires a non-empty URL"
+        })
+    }
+    // Reject embedded credentials (user:pass@host)
+    if (parse_scheme_host_port(u) is .None) {
+        return .Some(tc_proto.APIError {
+            code: .PermissionDenied
+            message: "HTTP request blocked by SSRF network guard: invalid URL or embedded credentials"
+        })
+    }
+    if (enforce_allowlist && !is_host_allowed(u, allowed_hosts)) {
+        return .Some(tc_proto.APIError {
+            code: .PermissionDenied
+            message: "HTTP request blocked by plugin permissions.allowed_hosts sandbox"
+            detail: "Declare matching hosts in manifest.permissions.allowed_hosts"
+        })
+    }
+    let _ = tc_core_utils.validate_outbound_url(u, allow_private) catch {
+        _ => return .Some(tc_proto.APIError {
+            code: .PermissionDenied
+            message: "HTTP request blocked by SSRF network guard"
+            detail: "Only public http:// and https:// URLs without embedded credentials are permitted"
+        })
+    }
+    .None
+}
+
+fn find_hdr_end(buf: [u8]) -> Option<u64> {
+    if (buf.len() < 4u64) { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if (buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8) {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+fn parse_resp_headers(hdr_str: str) -> (i32, i64, bool, str, Map<str, str>) {
+    let status: i32 = 0
+    let content_len: i64 = -1
+    let chunked = false
+    let location = ""
+    let headers: Map<str, str> = Map.new()
+    let lines = hdr_str.split("\r\n")
+    for idx in 0..lines.len() {
+        let ln = lines[idx].trim()
+        if (idx == 0u64) {
+            let sp = ln.split(" ")
+            if (sp.len() >= 2u64) {
+                status = (std.num.parse_u64(sp[1].trim()) ?? 0u64).to_i32()
+            }
+            continue
+        }
+        let colon = ln.find(":") catch { _ => continue }
+        let raw_k = ln[0..colon].trim()
+        let k = std.text.ascii_lower_str(raw_k)
+        let v = ln[colon + 1..ln.len()].trim()
+        if (!raw_k.is_empty() && !headers.contains(raw_k)) {
+            headers.insert(raw_k.clone(), v.clone())
+        }
+        if (k == "content-length") {
+            content_len = (std.num.parse_u64(v) ?? 0u64).to_i64()
+        } else if (k == "transfer-encoding" && std.text.ascii_lower_str(v).contains("chunked")) {
+            chunked = true
+        } else if (k == "location") {
+            location = v.clone()
+        }
+    }
+    (status, content_len, chunked, location, headers)
+}
+
+fn resolve_redirect_url(base: tc_tls.ParsedUrl, loc: str) -> str {
+    let t = loc.trim()
+    if (t.starts_with("https://") || t.starts_with("http://")) {
+        return t
+    }
+    let scheme = if (base.is_tls) { "https" } else { "http" }
+    let port_part = if ((base.is_tls && base.port == 443u16) || (!base.is_tls && base.port == 80u16)) {
+        ""
+    } else {
+        ":${base.port}"
+    }
+    let p = if (t.starts_with("/")) { t } else { "/${t}" }
+    "${scheme}://${base.host}${port_part}${p}"
+}
+
+fn bytes_slice_to_str(sl: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(sl.len())
+    for i in 0..sl.len() { b.push_byte(sl[i]) }
+    b.to_str() ?? ""
+}
+
+fn is_safe_header_token(s: str) -> bool {
+    !s.contains("\r") && !s.contains("\n")
+}
+
+/// Executes an outbound plugin HTTPS request with per-hop allowlist + SSRF validation,
+/// clamped timeout [100ms..15000ms], max 10 redirects, and 512 KiB response body cap.
+pub fn execute_plugin_https(
+    req: tc_proto.HTTPRequest,
+    allowed_hosts: [str],
+    enforce_allowlist: bool,
+    allow_private: bool,
+) -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>) needs { tc_tls.TlsSys } {
+    if (validate_plugin_http_url(req.url, allowed_hosts, enforce_allowlist, allow_private) is .Some(err)) {
+        return (
+            tc_proto.HTTPResponse { status: 403, error: err.message.clone(), async_id: req.async_id.clone() },
+            .Some(err),
+        )
+    }
+
+    let method = std.text.ascii_upper_str(req.method.trim())
+    if (method.is_empty()) { method = "GET" }
+    let timeout_ms = if (req.timeout_ms == 0u32) {
+        DEFAULT_HTTP_TIMEOUT_MS
+    } else if (req.timeout_ms < MIN_HTTP_TIMEOUT_MS) {
+        MIN_HTTP_TIMEOUT_MS
+    } else if (req.timeout_ms > MAX_HTTP_TIMEOUT_MS) {
+        MAX_HTTP_TIMEOUT_MS
+    } else {
+        req.timeout_ms
+    }
+
+    let cur_url = req.url.trim()
+    let cur_method = method.clone()
+    let cur_body = req.body.clone()
+
+    for _hop in 0..MAX_HTTP_REDIRECTS {
+        if (validate_plugin_http_url(cur_url, allowed_hosts, enforce_allowlist, allow_private) is .Some(err)) {
+            return (
+                tc_proto.HTTPResponse { status: 403, error: err.message.clone(), async_id: req.async_id.clone() },
+                .Some(err),
+            )
+        }
+        let .Some(u) = tc_tls.parse_url(cur_url) else {
+            return (
+                tc_proto.HTTPResponse { status: 0, error: "invalid URL", async_id: req.async_id.clone() },
+                .None,
+            )
+        }
+        if (!u.is_tls) {
+            return (
+                tc_proto.HTTPResponse { status: 0, error: "live plugin HTTP sandbox requires https:// URL", async_id: req.async_id.clone() },
+                .None,
+            )
+        }
+        let stream = match (tc_tls.TlsStream.connect(u.host, u.port, timeout_ms.to_i32())) {
+            .Ok(st) => st
+            .Err(e) => return (
+                tc_proto.HTTPResponse { status: 0, error: "HTTPS connect failed: ${e}", async_id: req.async_id.clone() },
+                .None,
+            )
+        }
+
+        let port_part = if (u.port == 443u16) { "" } else { ":${u.port}" }
+        let wire_req = std.bytes.Bytes.with_capacity(512u64 + cur_body.len())
+        wire_req.push_str("${cur_method} ${u.path} HTTP/1.1\r\n")
+        wire_req.push_str("Host: ${u.host}${port_part}\r\n")
+        wire_req.push_str("User-Agent: TownCrier-Plugin/1.7\r\n")
+        wire_req.push_str("Connection: close\r\n")
+        for hk in req.headers.keys_view() {
+            let lk = std.text.ascii_lower_str(hk)
+            if (lk == "host" || lk == "connection" || lk == "content-length") { continue }
+            let hv = req.headers.lookup(hk) ?? ""
+            if (is_safe_header_token(hk) && is_safe_header_token(hv)) {
+                wire_req.push_str("${hk}: ${hv}\r\n")
+            }
+        }
+        if (cur_body.len() > 0u64 || (cur_method != "GET" && cur_method != "HEAD")) {
+            wire_req.push_str("Content-Length: ${cur_body.len()}\r\n")
+        }
+        wire_req.push_str("\r\n")
+        if (cur_body.len() > 0u64) {
+            wire_req.push_bytes(cur_body.view_of())
+        }
+        let req_bytes = std.bytes.Bytes.into_vec(move wire_req)
+        if (!stream.write_bytes(req_bytes.view_of())) {
+            stream.close()
+            return (
+                tc_proto.HTTPResponse { status: 0, error: "TLS write failed", async_id: req.async_id.clone() },
+                .None,
+            )
+        }
+
+        let raw = std.bytes.Bytes.with_capacity(8192u64)
+        let scratch: Vec<u8> = Vec.filled(8192u64, 0u8)
+        let hdr_end_opt: Option<u64> = .None
+        let status: i32 = 0
+        let content_len: i64 = -1
+        let chunked = false
+        let location = ""
+        let resp_headers: Map<str, str> = Map.new()
+        let raw_cap = MAX_HTTP_RESPONSE_BYTES + 65536u64
+
+        for _loop in 0..4000u64 {
+            let n = stream.read_bytes_into(mut scratch, timeout_ms.to_i32())
+            if (n < 0) { break }
+            if (n == 0) { continue }
+            for i in 0..n.to_u64() { raw.push_byte(scratch[i]) }
+            if (hdr_end_opt is .None) {
+                let sl = raw.view_of()
+                if (find_hdr_end(sl) is .Some(he)) {
+                    hdr_end_opt = .Some(he)
+                    let (st, cl, ch, loc, hdrs) = parse_resp_headers(bytes_slice_to_str(sl[0..he]))
+                    status = st; content_len = cl; chunked = ch; location = loc; resp_headers = hdrs
+                    if (content_len >= 0i64 && raw.len() >= he + content_len.to_u64()) { break }
+                } else if (raw.len() > 65536u64) {
+                    break
+                }
+            } else if (hdr_end_opt is .Some(he)) {
+                if (raw.len() > he && raw.len() - he > raw_cap) { break }
+                if (content_len >= 0i64 && raw.len() >= he + content_len.to_u64()) { break }
+            }
+        }
+        stream.close()
+
+        let .Some(he) = hdr_end_opt else {
+            return (
+                tc_proto.HTTPResponse { status: 0, error: "truncated HTTP response", async_id: req.async_id.clone() },
+                .None,
+            )
+        }
+        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
+            cur_url = resolve_redirect_url(u, location)
+            if (status == 303 || ((status == 301 || status == 302) && cur_method == "POST")) {
+                cur_method = "GET"
+                cur_body = []
+            }
+            continue
+        }
+        let all_bytes = std.bytes.Bytes.into_vec(move raw)
+        let body_sl = all_bytes.view_of()[he..all_bytes.len()]
+        let decoded = if (chunked) {
+            tc_tls.decode_chunked_body(body_sl)
+        } else if (content_len >= 0i64 && he + content_len.to_u64() <= all_bytes.len()) {
+            let v: Vec<u8> = Vec.with_capacity(content_len.to_u64())
+            for i in 0..content_len.to_u64() { v.push(body_sl[i]) }
+            v
+        } else {
+            let v: Vec<u8> = Vec.with_capacity(body_sl.len())
+            for i in 0..body_sl.len() { v.push(body_sl[i]) }
+            v
+        }
+        let capped = if (decoded.len() > MAX_HTTP_RESPONSE_BYTES) {
+            let v: Vec<u8> = Vec.with_capacity(MAX_HTTP_RESPONSE_BYTES)
+            for i in 0..MAX_HTTP_RESPONSE_BYTES { v.push(decoded[i]) }
+            v
+        } else {
+            decoded
+        }
+        return (
+            tc_proto.HTTPResponse {
+                status: status
+                headers: resp_headers
+                body: capped
+                async_id: req.async_id.clone()
+            },
+            .None,
+        )
+    }
+
+    (
+        tc_proto.HTTPResponse { status: 0, error: "too many HTTP redirects", async_id: req.async_id.clone() },
+        .None,
+    )
+}
+
+test "plugin HTTP/WS host allowlist and SSRF guard enforce exact, port, wildcard, and public IP rules" {
+    let allowed: Vec<str> = ["api.example.com", "*.twitch.tv", "hooks.service.org:8443", "cdn.test.net:*"]
+    assert is_host_allowed("https://api.example.com/v1/data", allowed.view_of())
+    assert is_host_allowed("https://sub.twitch.tv/helix", allowed.view_of())
+    assert !is_host_allowed("https://twitch.tv/helix", allowed.view_of()) // wildcard requires subdomain
+    assert is_host_allowed("https://hooks.service.org:8443/in", allowed.view_of())
+    assert !is_host_allowed("https://hooks.service.org:9000/in", allowed.view_of())
+    assert is_host_allowed("https://cdn.test.net:9999/asset", allowed.view_of())
+    assert !is_host_allowed("https://user:pass@api.example.com/v1", allowed.view_of())
+    assert !is_host_allowed("file:///etc/passwd", allowed.view_of())
+
+    assert is_ws_allowed("wss://events.twitch.tv/ws", allowed.view_of())
+    assert !is_ws_allowed("https://events.twitch.tv/ws", allowed.view_of())
+
+    // SSRF guard blocks metadata & loopback even if listed in allowed_hosts!
+    let evil_allowed: Vec<str> = ["169.254.169.254", "127.0.0.1:8080", "api.example.com"]
+    assert validate_plugin_http_url("http://169.254.169.254/latest/meta-data/", evil_allowed.view_of(), true, false) is .Some(_)
+    assert validate_plugin_http_url("http://127.0.0.1:8080/admin", evil_allowed.view_of(), true, false) is .Some(_)
+    assert validate_plugin_http_url("https://api.example.com/ok", evil_allowed.view_of(), true, false) is .None
+    assert validate_plugin_http_url("https://other.example.com/no", evil_allowed.view_of(), true, false) is .Some(_)
+}
