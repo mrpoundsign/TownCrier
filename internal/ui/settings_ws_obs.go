@@ -139,37 +139,19 @@ func (v *SettingsView) resolvedOverlayHost() ws.OverlayHostOption {
 	return ws.ResolveOverlayHost(bindHost, prefOverlayHost, loopbackBound, v.listLANInterfaces(false))
 }
 
-func (v *SettingsView) buildURLWithHost(host string, port int, token, path string, query map[string]string) string {
-	u := &url.URL{
-		Scheme: "http",
-		Host:   ws.JoinHostPort(host, port),
-		Path:   path,
-	}
-	vals := url.Values{}
-	for k, val := range query {
-		if strings.TrimSpace(val) != "" {
-			vals.Set(k, val)
-		}
-	}
-	if token != "" {
-		vals.Set("token", token)
-	}
-	u.RawQuery = vals.Encode()
-	return u.String()
-}
-
 func (v *SettingsView) overlayURL(path string, query map[string]string) string {
-	_, _, port, token, _ := v.wsBindConfigState()
+	_, _, port, masterToken, _ := v.wsBindConfigState()
 	opt := v.resolvedOverlayHost()
-	return v.buildURLWithHost(opt.Host, port, token, path, query)
+	return ws.BuildOverlayURL(opt.Host, port, masterToken, path, query)
 }
 
 func (v *SettingsView) localOverlayURL(path string, query map[string]string) string {
-	_, _, port, token, loopbackBound := v.wsBindConfigState()
+	_, _, port, masterToken, loopbackBound := v.wsBindConfigState()
 	if loopbackBound {
-		return v.buildURLWithHost("127.0.0.1", port, token, path, query)
+		return ws.BuildOverlayURL("127.0.0.1", port, masterToken, path, query)
 	}
-	return v.overlayURL(path, query)
+	opt := v.resolvedOverlayHost()
+	return ws.BuildOverlayURL(opt.Host, port, masterToken, path, query)
 }
 
 func (v *SettingsView) displayOverlayURL(rawURL string) string {
@@ -913,30 +895,31 @@ func (v *SettingsView) refreshWSStatusLabel() {
 		}
 	}
 
-	updateOverlayLink := func(link *widget.Hyperlink, path string) {
+	setLinkURL := func(link *widget.Hyperlink, raw string) {
 		if link == nil {
 			return
 		}
-		raw := v.overlayURL(path, nil)
 		link.SetText(v.displayOverlayURL(raw))
 		if parsed, err := url.Parse(raw); err == nil {
 			link.SetURL(parsed)
 		}
 	}
+	updateOverlayLink := func(link *widget.Hyperlink, path string) {
+		if link == nil {
+			return
+		}
+		setLinkURL(link, v.overlayURL(path, nil))
+	}
 	updateOverlayLink(v.wsUnifiedLink, "/overlay")
 	updateOverlayLink(v.wsTTSOverlayLink, "/overlay/tts")
 	updateOverlayLink(v.wsChatOverlayLink, "/overlay/chat")
 	updateOverlayLink(v.wsSubtitlesOverlayLink, "/overlay/subtitles")
-	updateOverlayLink(v.wsOverlayDesignerLink, "/overlay/designer")
+	setLinkURL(v.wsOverlayDesignerLink, v.localOverlayURL("/overlay/designer", nil))
 	for _, ref := range v.wsPluginOverlayLinks {
 		if ref.link == nil {
 			continue
 		}
-		raw := v.overlayURL(ref.pathRoute, map[string]string{"widget": ref.widgetID})
-		ref.link.SetText(v.displayOverlayURL(raw))
-		if parsed, err := url.Parse(raw); err == nil {
-			ref.link.SetURL(parsed)
-		}
+		setLinkURL(ref.link, v.overlayURL(ref.pathRoute, map[string]string{"widget": ref.widgetID}))
 	}
 
 	if v.wsOverlayHostBar != nil {

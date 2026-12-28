@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"math"
@@ -14,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -219,41 +220,31 @@ func (s *Session) ResolveOverlayHost() ws.OverlayHostOption {
 	return s.ResolveOverlayHostWith(ws.ListLANInterfaces())
 }
 
-func buildOverlayURL(host string, port int, token, path string, query map[string]string) string {
-	u := &url.URL{
-		Scheme: "http",
-		Host:   ws.JoinHostPort(host, port),
-		Path:   path,
-	}
-	vals := url.Values{}
-	for k, v := range query {
-		if strings.TrimSpace(v) != "" {
-			vals.Set(k, v)
-		}
-	}
-	if token != "" {
-		vals.Set("token", token)
-	}
-	u.RawQuery = vals.Encode()
-	return u.String()
+// OverlayAuthToken returns the read-only OBS overlay token derived from WebSocketAuthToken,
+// or "" when no auth token is configured.
+func (s *Session) OverlayAuthToken() string {
+	return ws.DeriveOverlayToken(s.WebSocketAuthToken())
 }
 
 // OverlayURL constructs an HTTP URL pointing to the local WebSocket/Overlay server for OBS Browser Sources,
-// automatically appending any configured AuthToken and optional query parameters.
+// automatically appending the least-privilege derived token (per-plugin for /plugins/<uuid>/...,
+// read-only overlay token otherwise; never the master Control API token).
 func (s *Session) OverlayURL(path string, query map[string]string) string {
-	_, _, port, token, _ := s.wsBindState()
+	_, _, port, masterToken, _ := s.wsBindState()
 	opt := s.ResolveOverlayHost()
-	return buildOverlayURL(opt.Host, port, token, path, query)
+	return ws.BuildOverlayURL(opt.Host, port, masterToken, path, query)
 }
 
-// LocalOverlayURL constructs an HTTP URL preferring 127.0.0.1 for local browser tools (e.g. Style Designer),
-// falling back to OverlayURL if loopback is not bound.
+// LocalOverlayURL constructs an HTTP URL preferring 127.0.0.1 for local browser tools.
+// Only /overlay/designer receives the master Control API token; read-only preview/overlay
+// routes receive the derived read-only or per-plugin token.
 func (s *Session) LocalOverlayURL(path string, query map[string]string) string {
-	_, _, port, token, loopbackBound := s.wsBindState()
+	_, _, port, masterToken, loopbackBound := s.wsBindState()
 	if loopbackBound {
-		return buildOverlayURL("127.0.0.1", port, token, path, query)
+		return ws.BuildOverlayURL("127.0.0.1", port, masterToken, path, query)
 	}
-	return s.OverlayURL(path, query)
+	opt := s.ResolveOverlayHost()
+	return ws.BuildOverlayURL(opt.Host, port, masterToken, path, query)
 }
 
 func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID string, limit int) (config.LiveLogPreset, bool, eventlog.QueryFilter) {
@@ -480,9 +471,224 @@ var (
 		".ttf":   "font/ttf",
 		".otf":   "font/otf",
 	}
-	reSVGForbiddenTag = regexp.MustCompile(`(?is)<\s*(script|foreignObject)\b[^>]*>.*?<\s*/\s*(script|foreignObject)\s*>|<\s*(script|foreignObject)\b[^>]*/?\s*>`)
-	reSVGEventAttr    = regexp.MustCompile(`(?is)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
-	reSVGScriptURI    = regexp.MustCompile(`(?is)(href|xlink:href|src)\s*=\s*(?:"\s*(?:javascript|vbscript):[^"]*"|'\s*(?:javascript|vbscript):[^']*'|(?:javascript|vbscript):[^\s>]+)`)
+
+	svgNamespaceURI = "http://www.w3.org/2000/svg"
+
+	svgAllowedElements = map[string]string{
+		"svg":            "svg",
+		"g":              "g",
+		"defs":           "defs",
+		"symbol":         "symbol",
+		"title":          "title",
+		"desc":           "desc",
+		"path":           "path",
+		"circle":         "circle",
+		"ellipse":        "ellipse",
+		"rect":           "rect",
+		"line":           "line",
+		"polyline":       "polyline",
+		"polygon":        "polygon",
+		"text":           "text",
+		"tspan":          "tspan",
+		"lineargradient": "linearGradient",
+		"radialgradient": "radialGradient",
+		"stop":           "stop",
+		"clippath":       "clipPath",
+		"mask":           "mask",
+		"pattern":        "pattern",
+		"marker":         "marker",
+		"filter":         "filter",
+		"fegaussianblur": "feGaussianBlur",
+		"fedropshadow":   "feDropShadow",
+		"feoffset":       "feOffset",
+		"feblend":        "feBlend",
+		"fecolormatrix":  "feColorMatrix",
+		"femerge":        "feMerge",
+		"femergenode":    "feMergeNode",
+		"feflood":        "feFlood",
+		"fecomposite":    "feComposite",
+	}
+
+	svgDangerousElements = map[string]bool{
+		"script":           true,
+		"foreignobject":    true,
+		"style":            true,
+		"animate":          true,
+		"animatetransform": true,
+		"animatemotion":    true,
+		"animatecolor":     true,
+		"set":              true,
+		"use":              true,
+		"image":            true,
+		"feimage":          true,
+		"iframe":           true,
+		"embed":            true,
+		"object":           true,
+		"handler":          true,
+		"listener":         true,
+		"metadata":         true,
+		"audio":            true,
+		"video":            true,
+		"canvas":           true,
+		"applet":           true,
+		"base":             true,
+		"link":             true,
+		"meta":             true,
+		"form":             true,
+		"input":            true,
+		"button":           true,
+		"textarea":         true,
+		"select":           true,
+		"switch":           true,
+	}
+
+	svgAllowedAttrs = map[string]string{
+		"viewbox":             "viewBox",
+		"width":               "width",
+		"height":              "height",
+		"preserveaspectratio": "preserveAspectRatio",
+		"id":                  "id",
+		"class":               "class",
+		"x":                   "x",
+		"y":                   "y",
+		"x1":                  "x1",
+		"y1":                  "y1",
+		"x2":                  "x2",
+		"y2":                  "y2",
+		"cx":                  "cx",
+		"cy":                  "cy",
+		"r":                   "r",
+		"rx":                  "rx",
+		"ry":                  "ry",
+		"dx":                  "dx",
+		"dy":                  "dy",
+		"d":                   "d",
+		"points":              "points",
+		"fill":                "fill",
+		"fill-opacity":        "fill-opacity",
+		"fill-rule":           "fill-rule",
+		"stroke":              "stroke",
+		"stroke-width":        "stroke-width",
+		"stroke-linecap":      "stroke-linecap",
+		"stroke-linejoin":     "stroke-linejoin",
+		"stroke-miterlimit":   "stroke-miterlimit",
+		"stroke-dasharray":    "stroke-dasharray",
+		"stroke-dashoffset":   "stroke-dashoffset",
+		"stroke-opacity":      "stroke-opacity",
+		"opacity":             "opacity",
+		"color":               "color",
+		"stop-color":          "stop-color",
+		"stop-opacity":        "stop-opacity",
+		"offset":              "offset",
+		"gradientunits":       "gradientUnits",
+		"gradienttransform":   "gradientTransform",
+		"spreadmethod":        "spreadMethod",
+		"fx":                  "fx",
+		"fy":                  "fy",
+		"fr":                  "fr",
+		"transform":           "transform",
+		"clip-path":           "clip-path",
+		"clip-rule":           "clip-rule",
+		"mask":                "mask",
+		"filter":              "filter",
+		"font-family":         "font-family",
+		"font-size":           "font-size",
+		"font-weight":         "font-weight",
+		"font-style":          "font-style",
+		"text-anchor":         "text-anchor",
+		"dominant-baseline":   "dominant-baseline",
+		"letter-spacing":      "letter-spacing",
+		"vector-effect":       "vector-effect",
+		"shape-rendering":     "shape-rendering",
+		"paint-order":         "paint-order",
+		"display":             "display",
+		"visibility":          "visibility",
+		"stddeviation":        "stdDeviation",
+		"flood-color":         "flood-color",
+		"flood-opacity":       "flood-opacity",
+		"in":                  "in",
+		"in2":                 "in2",
+		"mode":                "mode",
+		"result":              "result",
+		"operator":            "operator",
+		"values":              "values",
+		"type":                "type",
+		"marker-start":        "marker-start",
+		"marker-mid":          "marker-mid",
+		"marker-end":          "marker-end",
+		"refx":                "refX",
+		"refy":                "refY",
+		"markerwidth":         "markerWidth",
+		"markerheight":        "markerHeight",
+		"orient":              "orient",
+		"patternunits":        "patternUnits",
+		"patterntransform":    "patternTransform",
+		"clippathunits":       "clipPathUnits",
+		"maskunits":           "maskUnits",
+		"filterunits":         "filterUnits",
+		"style":               "style",
+	}
+
+	svgURLCheckedAttrs = map[string]bool{
+		"fill":         true,
+		"stroke":       true,
+		"clip-path":    true,
+		"mask":         true,
+		"filter":       true,
+		"marker-start": true,
+		"marker-mid":   true,
+		"marker-end":   true,
+	}
+
+	svgGeometryAttrs = map[string]bool{
+		"x": true, "y": true, "x1": true, "y1": true, "x2": true, "y2": true,
+		"cx": true, "cy": true, "r": true, "rx": true, "ry": true,
+		"dx": true, "dy": true, "width": true, "height": true,
+		"d": true, "points": true, "viewbox": true,
+	}
+
+	svgSafeStyleProps = map[string]bool{
+		"fill":              true,
+		"fill-opacity":      true,
+		"fill-rule":         true,
+		"stroke":            true,
+		"stroke-width":      true,
+		"stroke-linecap":    true,
+		"stroke-linejoin":   true,
+		"stroke-miterlimit": true,
+		"stroke-dasharray":  true,
+		"stroke-dashoffset": true,
+		"stroke-opacity":    true,
+		"opacity":           true,
+		"color":             true,
+		"stop-color":        true,
+		"stop-opacity":      true,
+		"font-family":       true,
+		"font-size":         true,
+		"font-weight":       true,
+		"font-style":        true,
+		"text-anchor":       true,
+		"dominant-baseline": true,
+		"letter-spacing":    true,
+		"vector-effect":     true,
+		"shape-rendering":   true,
+		"paint-order":       true,
+		"display":           true,
+		"visibility":        true,
+		"clip-path":         true,
+		"clip-rule":         true,
+		"mask":              true,
+		"filter":            true,
+		"transform":         true,
+	}
+)
+
+const (
+	maxSVGDepth        = 64
+	maxSVGElements     = 20000
+	maxSVGAttrsPerElem = 64
+	maxSVGStyleBytes   = 4096
+	maxSVGStyleDecls   = 64
 )
 
 func isSafeOverlayMediaID(id string) bool {
@@ -507,15 +713,308 @@ func normalizeMediaExt(raw string) string {
 	return ext
 }
 
+func isSafeSVGFragmentID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for i := range len(id) {
+		ch := id[i]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isRest := isLetter || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.'
+		if (i == 0 && !isLetter) || (i > 0 && !isRest) {
+			return false
+		}
+	}
+	return true
+}
+
+// indexASCIIFold returns the byte offset of the first ASCII case-insensitive occurrence
+// of lowercase ASCII needle in s, without changing UTF-8 byte lengths.
+func indexASCIIFold(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if len(s) < n {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := range n {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasOnlyLocalFragmentURLs(val string) bool {
+	search := 0
+	for {
+		idx := indexASCIIFold(val[search:], "url(")
+		if idx < 0 {
+			return true
+		}
+		start := search + idx + 4
+		endRel := strings.IndexByte(val[start:], ')')
+		if endRel < 0 {
+			return false
+		}
+		rawArg := strings.TrimSpace(val[start : start+endRel])
+		if len(rawArg) >= 2 && ((rawArg[0] == '\'' && rawArg[len(rawArg)-1] == '\'') || (rawArg[0] == '"' && rawArg[len(rawArg)-1] == '"')) {
+			rawArg = strings.TrimSpace(rawArg[1 : len(rawArg)-1])
+		}
+		if !strings.HasPrefix(rawArg, "#") || !isSafeSVGFragmentID(rawArg[1:]) {
+			return false
+		}
+		search = start + endRel + 1
+	}
+}
+
+func isSafeSVGAttrValue(val string) bool {
+	if strings.ContainsRune(val, '\\') {
+		return false
+	}
+	var compact strings.Builder
+	compact.Grow(len(val))
+	for i := range len(val) {
+		ch := val[i]
+		if ch <= 0x20 || ch == 0x7f {
+			continue
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		compact.WriteByte(ch)
+	}
+	norm := compact.String()
+	for _, forbidden := range []string{
+		"javascript:", "vbscript:", "data:", "http:", "https:", "//",
+		"/*", "expression(", "@import", "behavior:",
+		"image-set(", "cross-fade(", "element(", "src(",
+	} {
+		if strings.Contains(norm, forbidden) {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeSVGStyleAttr(val string) (string, bool) {
+	if len(val) > maxSVGStyleBytes || !isSafeSVGAttrValue(val) || !hasOnlyLocalFragmentURLs(val) {
+		return "", false
+	}
+	var safe []string
+	count := 0
+	for part := range strings.SplitSeq(val, ";") {
+		count++
+		if count > maxSVGStyleDecls {
+			return "", false
+		}
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		prop, propVal, ok := strings.Cut(part, ":")
+		if !ok {
+			continue
+		}
+		prop = strings.ToLower(strings.TrimSpace(prop))
+		propVal = strings.TrimSpace(propVal)
+		if !svgSafeStyleProps[prop] || propVal == "" {
+			continue
+		}
+		if !isSafeSVGAttrValue(propVal) || !hasOnlyLocalFragmentURLs(propVal) {
+			continue
+		}
+		safe = append(safe, prop+": "+propVal)
+	}
+	if len(safe) == 0 {
+		return "", false
+	}
+	return strings.Join(safe, "; "), true
+}
+
 func sanitizeOverlaySVG(data []byte) ([]byte, error) {
 	trimmed := bytes.TrimSpace(data)
-	if !bytes.Contains(bytes.ToLower(trimmed), []byte("<svg")) {
+	if len(trimmed) == 0 {
 		return nil, errors.New("SVG file must contain a root <svg> element")
 	}
-	clean := reSVGForbiddenTag.ReplaceAll(trimmed, nil)
-	clean = reSVGEventAttr.ReplaceAll(clean, nil)
-	clean = reSVGScriptURI.ReplaceAll(clean, nil)
-	return clean, nil
+
+	dec := xml.NewDecoder(bytes.NewReader(trimmed))
+	dec.Strict = true
+	dec.Entity = map[string]string{}
+
+	var out bytes.Buffer
+	enc := xml.NewEncoder(&out)
+
+	type stackEntry struct {
+		emitted   bool
+		canonical string
+	}
+	var stack []stackEntry
+	skipDepth := 0
+	totalElems := 0
+	rootSeen := false
+	rootClosed := false
+
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid SVG XML: %w", err)
+		}
+
+		switch t := tok.(type) {
+		case xml.Directive:
+			return nil, errors.New("SVG XML directives (DOCTYPE/ENTITY) are not allowed")
+		case xml.Comment, xml.ProcInst:
+			continue
+		case xml.StartElement:
+			if rootClosed {
+				return nil, errors.New("SVG must contain exactly one root <svg> element")
+			}
+			totalElems++
+			if totalElems > maxSVGElements {
+				return nil, errors.New("SVG exceeds maximum element count")
+			}
+			if len(stack)+skipDepth >= maxSVGDepth {
+				return nil, errors.New("SVG exceeds maximum nesting depth")
+			}
+
+			localLower := strings.ToLower(strings.TrimSpace(t.Name.Local))
+			if !rootSeen {
+				if localLower != "svg" || (t.Name.Space != "" && t.Name.Space != svgNamespaceURI) {
+					return nil, errors.New("SVG file must contain a root <svg> element")
+				}
+				rootSeen = true
+			} else if skipDepth > 0 || svgDangerousElements[localLower] {
+				skipDepth++
+				continue
+			}
+
+			validNS := t.Name.Space == "" || t.Name.Space == svgNamespaceURI
+			canonicalName, allowed := svgAllowedElements[localLower]
+			if !allowed || !validNS {
+				// Unwrap non-dangerous disallowed containers (e.g. <a>) without emitting their tag or attributes.
+				stack = append(stack, stackEntry{emitted: false})
+				continue
+			}
+
+			if len(t.Attr) > maxSVGAttrsPerElem {
+				return nil, errors.New("SVG element exceeds maximum attribute count")
+			}
+			isRoot := len(stack) == 0 && canonicalName == "svg"
+			attrCap := min(len(t.Attr)+1, len(svgAllowedAttrs)+1)
+			cleanAttrs := make([]xml.Attr, 0, attrCap)
+			seenAttrs := make(map[string]bool, attrCap)
+			if isRoot {
+				cleanAttrs = append(cleanAttrs, xml.Attr{
+					Name:  xml.Name{Local: "xmlns"},
+					Value: svgNamespaceURI,
+				})
+				seenAttrs["xmlns"] = true
+			}
+
+			for _, attr := range t.Attr {
+				attrLocalLower := strings.ToLower(strings.TrimSpace(attr.Name.Local))
+				attrSpace := strings.TrimSpace(attr.Name.Space)
+				if attrSpace != "" || strings.HasPrefix(attrLocalLower, "on") {
+					continue
+				}
+				if attrLocalLower == "xmlns" || attrLocalLower == "href" || attrLocalLower == "src" || attrLocalLower == "action" || attrLocalLower == "formaction" {
+					continue
+				}
+				canonicalAttr, ok := svgAllowedAttrs[attrLocalLower]
+				if !ok || seenAttrs[canonicalAttr] {
+					continue
+				}
+				val := attr.Value
+				if canonicalAttr == "style" {
+					cleanStyle, styleOK := sanitizeSVGStyleAttr(val)
+					if !styleOK {
+						continue
+					}
+					val = cleanStyle
+				} else if !svgGeometryAttrs[attrLocalLower] {
+					if !isSafeSVGAttrValue(val) {
+						continue
+					}
+					if svgURLCheckedAttrs[attrLocalLower] && !hasOnlyLocalFragmentURLs(val) {
+						continue
+					}
+				}
+				seenAttrs[canonicalAttr] = true
+				cleanAttrs = append(cleanAttrs, xml.Attr{
+					Name:  xml.Name{Local: canonicalAttr},
+					Value: val,
+				})
+			}
+
+			if err := enc.EncodeToken(xml.StartElement{
+				Name: xml.Name{Local: canonicalName},
+				Attr: cleanAttrs,
+			}); err != nil {
+				return nil, fmt.Errorf("encode sanitized SVG: %w", err)
+			}
+			stack = append(stack, stackEntry{emitted: true, canonical: canonicalName})
+
+		case xml.EndElement:
+			if skipDepth > 0 {
+				skipDepth--
+				continue
+			}
+			if len(stack) == 0 {
+				continue
+			}
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if top.emitted {
+				if err := enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: top.canonical}}); err != nil {
+					return nil, fmt.Errorf("encode sanitized SVG: %w", err)
+				}
+			}
+			if rootSeen && len(stack) == 0 {
+				rootClosed = true
+			}
+
+		case xml.CharData:
+			if rootClosed || !rootSeen {
+				if len(bytes.TrimSpace(t)) > 0 {
+					return nil, errors.New("SVG must not contain text outside the root <svg> element")
+				}
+				continue
+			}
+			if skipDepth > 0 || len(stack) == 0 {
+				continue
+			}
+			if !stack[len(stack)-1].emitted {
+				continue
+			}
+			if err := enc.EncodeToken(t); err != nil {
+				return nil, fmt.Errorf("encode sanitized SVG text: %w", err)
+			}
+		}
+	}
+
+	if !rootSeen || !rootClosed {
+		return nil, errors.New("SVG file must contain a root <svg> element")
+	}
+	if err := enc.Flush(); err != nil {
+		return nil, fmt.Errorf("flush sanitized SVG: %w", err)
+	}
+	return out.Bytes(), nil
 }
 
 // ListPluginOverlayWidgets implements ws.PluginOverlayWidgetProvider, enumerating active plugin widgets for /overlay and /overlay/designer.

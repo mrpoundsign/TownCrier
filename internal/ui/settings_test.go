@@ -1532,13 +1532,14 @@ func TestSettingsView_LANBindingAndStreamSafeMasking(t *testing.T) {
 		}
 	}
 
-	// 3. Copy Unified Overlay URL puts real IP + real token on clipboard, while status toast stays masked.
+	// 3. Copy Unified Overlay URL puts real IP + derived read-only overlay token (NOT master token) on clipboard, while status toast stays masked.
 	view.wsCopyUnifiedBtn.Tapped(nil)
 	copied := appObj.Clipboard().Content()
-	if !strings.Contains(copied, "192.168.1.42") || !strings.Contains(copied, "token=secret123") {
-		t.Fatalf("expected real LAN IP and token on clipboard, got %q", copied)
+	wantOverlayTok := ws.DeriveOverlayToken("secret123")
+	if !strings.Contains(copied, "192.168.1.42") || !strings.Contains(copied, "token="+wantOverlayTok) || strings.Contains(copied, "token=secret123") {
+		t.Fatalf("expected real LAN IP and derived overlay token (not master token) on clipboard, got %q", copied)
 	}
-	if strings.Contains(lastStatus, "192.168.1.42") || strings.Contains(lastStatus, "secret123") {
+	if strings.Contains(lastStatus, "192.168.1.42") || strings.Contains(lastStatus, "secret123") || strings.Contains(lastStatus, wantOverlayTok) {
 		t.Fatalf("expected status toast to remain masked, got %q", lastStatus)
 	}
 
@@ -1997,36 +1998,42 @@ func TestSettingsView_PluginOverlayURLsRefreshOnAuthTokenChange(t *testing.T) {
 	link := widget.NewHyperlink(view.displayOverlayURL(initialURL), nil)
 	view.wsPluginOverlayLinks = []pluginOverlayLinkRef{{pathRoute: route, widgetID: widgetID, link: link}}
 
-	// Generate token -> plugin overlay link updates in-place with masked display and raw target URL.
+	// Generate token -> plugin overlay link updates in-place with masked /t/••••/ path capability and per-plugin token.
 	view.wsGenerateTokenBtn.Tapped(nil)
 	tok := view.wsTokenEntry.Text
 	if tok == "" {
 		t.Fatal("expected generated token")
 	}
-	if !strings.Contains(link.Text, "token=••••") || strings.Contains(link.Text, tok) {
-		t.Fatalf("plugin link text should mask token, got %q", link.Text)
+	overlayTok := ws.DeriveOverlayToken(tok)
+	pluginTok := ws.DerivePluginOverlayToken(tok, "com.example.jar")
+	wantPath := "/plugins/com.example.jar/t/" + pluginTok + "/overlay/index.html"
+	if !strings.Contains(link.Text, "/t/••••/overlay/index.html") || strings.Contains(link.Text, tok) || strings.Contains(link.Text, overlayTok) || strings.Contains(link.Text, pluginTok) {
+		t.Fatalf("plugin link text should mask path capability token, got %q", link.Text)
 	}
-	if link.URL == nil || !strings.Contains(link.URL.String(), "token="+tok) {
-		t.Fatalf("plugin link URL should include new token, got %v", link.URL)
+	if link.URL == nil || !strings.Contains(link.URL.String(), wantPath) || strings.Contains(link.URL.String(), tok) || strings.Contains(link.URL.String(), overlayTok) {
+		t.Fatalf("plugin link URL should include per-plugin /t/<tok>/overlay path (not master or global overlay token), got %v", link.URL)
 	}
 
 	// Applying a custom token via Apply Network Settings updates the link immediately.
 	view.wsTokenEntry.SetText("custom-live-token")
 	view.wsApplyNetBtn.Tapped(nil)
-	if !strings.Contains(link.Text, "token=••••") || strings.Contains(link.Text, "custom-live-token") {
-		t.Fatalf("plugin link text should mask custom token, got %q", link.Text)
+	customOverlayTok := ws.DeriveOverlayToken("custom-live-token")
+	customPluginTok := ws.DerivePluginOverlayToken("custom-live-token", "com.example.jar")
+	wantCustomPath := "/plugins/com.example.jar/t/" + customPluginTok + "/overlay/index.html"
+	if !strings.Contains(link.Text, "/t/••••/overlay/index.html") || strings.Contains(link.Text, "custom-live-token") || strings.Contains(link.Text, customOverlayTok) || strings.Contains(link.Text, customPluginTok) {
+		t.Fatalf("plugin link text should mask custom path capability token, got %q", link.Text)
 	}
-	if link.URL == nil || !strings.Contains(link.URL.String(), "token=custom-live-token") {
-		t.Fatalf("plugin link URL should include custom token, got %v", link.URL)
+	if link.URL == nil || !strings.Contains(link.URL.String(), wantCustomPath) || strings.Contains(link.URL.String(), "custom-live-token") || strings.Contains(link.URL.String(), customOverlayTok) {
+		t.Fatalf("plugin link URL should include custom per-plugin /t/<tok>/overlay path (not master or global overlay token), got %v", link.URL)
 	}
 
-	// Clearing token via Apply Network Settings strips token from the link immediately.
+	// Clearing token via Apply Network Settings strips /t/ capability from the link immediately.
 	view.wsTokenEntry.SetText("")
 	view.wsApplyNetBtn.Tapped(nil)
-	if strings.Contains(link.Text, "token=") {
+	if strings.Contains(link.Text, "/t/") || strings.Contains(link.Text, "token=") {
 		t.Fatalf("plugin link text should omit token after clear, got %q", link.Text)
 	}
-	if link.URL == nil || strings.Contains(link.URL.String(), "token=") {
+	if link.URL == nil || strings.Contains(link.URL.String(), "/t/") || strings.Contains(link.URL.String(), "token=") {
 		t.Fatalf("plugin link URL should omit token after clear, got %v", link.URL)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -962,7 +964,7 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	mux.Handle("/api/overlay/events", s.withOverlayAuth(http.HandlerFunc(s.handleAPIOverlayEvents)))
 	mux.Handle("/api/overlay/style", s.withOverlayReadDesignerWriteAuth(http.HandlerFunc(s.handleAPIOverlayStyle)))
 	mux.Handle("/api/overlay/avatar", s.withOverlayAuth(http.HandlerFunc(s.handleAPIOverlayAvatar)))
-	mux.Handle("/plugins/", s.withOverlayReadDesignerWriteAuth(http.HandlerFunc(s.handlePluginRoutes)))
+	mux.Handle("/plugins/", http.HandlerFunc(s.handlePluginRoutes))
 
 	// Local pprof diagnostic endpoints (http://127.0.0.1:8765/debug/pprof/)
 	mux.Handle("/debug/pprof/", s.withLoopbackOnly(s.withAuthNoCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1164,6 +1166,158 @@ func (s *Server) broadcastEnvelope(env *controlv1.ServerEnvelope) {
 	}
 }
 
+func constantTimeTokenEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// DeriveOverlayToken returns a deterministic, one-way read-only overlay token derived from masterToken.
+// Returns "" when masterToken is empty/whitespace.
+func DeriveOverlayToken(masterToken string) string {
+	trimmed := strings.TrimSpace(masterToken)
+	if trimmed == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(trimmed))
+	_, _ = mac.Write([]byte("towncrier-overlay-readonly-token-v1"))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// DerivePluginOverlayToken returns a deterministic, one-way read-only token scoped to a single plugin UUID.
+// Returns "" when either masterToken or pluginUUID is empty/whitespace.
+func DerivePluginOverlayToken(masterToken, pluginUUID string) string {
+	trimmed := strings.TrimSpace(masterToken)
+	uuid := strings.TrimSpace(pluginUUID)
+	if trimmed == "" || uuid == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(trimmed))
+	_, _ = mac.Write([]byte("towncrier-plugin-overlay-token-v1:" + uuid))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// deriveEffectivePluginToken returns a plugin-scoped read-only token using masterToken when set,
+// or an ephemeral per-server token derived from cookieKey when no master token is configured.
+// This ensures sandboxed opaque-origin (Origin: null) plugin iframes always carry a capability token.
+func deriveEffectivePluginToken(masterToken string, cookieKey [32]byte, pluginUUID string) string {
+	uuid := strings.TrimSpace(pluginUUID)
+	if uuid == "" {
+		return ""
+	}
+	if strings.TrimSpace(masterToken) != "" {
+		return DerivePluginOverlayToken(masterToken, uuid)
+	}
+	mac := hmac.New(sha256.New, cookieKey[:])
+	_, _ = mac.Write([]byte("towncrier-ephemeral-plugin-token-v1:" + uuid))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// BuildPluginOverlayPath builds the canonical plugin overlay route path.
+// When pluginToken is non-empty, it embeds the plugin-scoped token under /t/<token>/overlay/...
+// so relative CSS/JS/image subresources in sandboxed opaque-origin iframes inherit it without cookies.
+func BuildPluginOverlayPath(pluginUUID, assetPath, pluginToken string) string {
+	uuid := url.PathEscape(strings.TrimSpace(pluginUUID))
+	asset := strings.TrimPrefix(strings.TrimSpace(assetPath), "/")
+	if asset == "" {
+		asset = "index.html"
+	} else {
+		segs := strings.Split(asset, "/")
+		for i, seg := range segs {
+			segs[i] = url.PathEscape(seg)
+		}
+		asset = strings.Join(segs, "/")
+	}
+	if tok := strings.TrimSpace(pluginToken); tok != "" {
+		return "/plugins/" + uuid + "/t/" + url.PathEscape(tok) + "/overlay/" + asset
+	}
+	return "/plugins/" + uuid + "/overlay/" + asset
+}
+
+// OverlayToken returns the derived read-only overlay token for the active server auth token,
+// or "" when no auth token is configured.
+func (s *Server) OverlayToken() string {
+	s.mu.RLock()
+	tok := s.authToken
+	s.mu.RUnlock()
+	return DeriveOverlayToken(tok)
+}
+
+func (s *Server) canMutateOverlay() bool {
+	return s.IsOverlayDesignerEnabled() || s.isControlEnabled()
+}
+
+func hasMediaType(r *http.Request, allowed ...string) bool {
+	raw := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if raw == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return false
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	return slices.Contains(allowed, mt)
+}
+
+func readLimitedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, int, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("request body exceeds maximum size of %d bytes", maxBytes)
+		}
+		return nil, http.StatusBadRequest, err
+	}
+	return body, 0, nil
+}
+
+// decodeLimitedJSON reads the entire request body up to maxBytes and unmarshals it strictly,
+// rejecting trailing garbage and oversized payloads after the first JSON value.
+func decodeLimitedJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) (int, error) {
+	body, status, err := readLimitedBody(w, r, maxBytes)
+	if err != nil {
+		return status, err
+	}
+	if len(body) == 0 {
+		return http.StatusBadRequest, errors.New("invalid JSON payload")
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return http.StatusBadRequest, errors.New("invalid JSON payload")
+	}
+	return 0, nil
+}
+
+func isReadOnlyPreflight(r *http.Request) bool {
+	m := strings.ToUpper(strings.TrimSpace(r.Header.Get("Access-Control-Request-Method")))
+	return m == "" || m == http.MethodGet || m == http.MethodHead
+}
+
+type authCandidate struct {
+	token    string
+	viaQuery bool
+}
+
+func requestTokenCandidates(r *http.Request) []authCandidate {
+	if r == nil {
+		return nil
+	}
+	var out []authCandidate
+	if qToken := strings.TrimSpace(r.URL.Query().Get("token")); qToken != "" {
+		out = append(out, authCandidate{token: qToken, viaQuery: true})
+	}
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if rest, ok := strings.CutPrefix(authHeader, "Bearer "); ok {
+		if tok := strings.TrimSpace(rest); tok != "" {
+			out = append(out, authCandidate{token: tok, viaQuery: false})
+		}
+	} else if authHeader != "" {
+		out = append(out, authCandidate{token: authHeader, viaQuery: false})
+	}
+	return out
+}
+
 func (s *Server) checkTokenAuth(r *http.Request) (ok bool, viaQuery bool) {
 	s.mu.RLock()
 	expected := s.authToken
@@ -1175,33 +1329,129 @@ func checkTokenAuthWithExpected(r *http.Request, expected string) (ok bool, viaQ
 	if expected == "" {
 		return true, false
 	}
-	if r == nil {
-		return false, false
-	}
-
-	// Check ?token= query parameter
-	if qToken := strings.TrimSpace(r.URL.Query().Get("token")); qToken != "" {
-		if subtle.ConstantTimeCompare([]byte(qToken), []byte(expected)) == 1 {
-			return true, true
+	for _, c := range requestTokenCandidates(r) {
+		if constantTimeTokenEqual(c.token, expected) {
+			return true, c.viaQuery
 		}
 	}
-
-	// Check Authorization: Bearer <token>
-	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-	if rest, ok := strings.CutPrefix(authHeader, "Bearer "); ok {
-		token := strings.TrimSpace(rest)
-		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
-			return true, false
-		}
-	}
-	if subtle.ConstantTimeCompare([]byte(authHeader), []byte(expected)) == 1 {
-		return true, false
-	}
-
 	return false, false
 }
 
+func checkOverlayTokenAuthWithExpected(r *http.Request, expected string) (ok bool, viaQuery bool, isMaster bool) {
+	if expected == "" {
+		return true, false, true
+	}
+	candidates := requestTokenCandidates(r)
+	if len(candidates) == 0 {
+		return false, false, false
+	}
+	var overlayTok string
+	var matchedOverlay bool
+	var overlayViaQuery bool
+	for _, c := range candidates {
+		if constantTimeTokenEqual(c.token, expected) {
+			return true, c.viaQuery, true
+		}
+		if overlayTok == "" {
+			overlayTok = DeriveOverlayToken(expected)
+		}
+		if !matchedOverlay && constantTimeTokenEqual(c.token, overlayTok) {
+			matchedOverlay = true
+			overlayViaQuery = c.viaQuery
+		}
+	}
+	if matchedOverlay {
+		return true, overlayViaQuery, false
+	}
+	return false, false, false
+}
+
+func checkPluginOverlayTokenAuth(r *http.Request, expected string, cookieKey [32]byte, pluginUUID, pathToken, queryPluginToken string) (ok bool, viaQuery bool, isPluginScoped bool, matchedToken bool) {
+	if pathToken != "" {
+		pluginTok := deriveEffectivePluginToken(expected, cookieKey, pluginUUID)
+		if constantTimeTokenEqual(pathToken, pluginTok) {
+			return true, false, true, true
+		}
+		return false, false, true, false
+	}
+	if queryPluginToken != "" {
+		pluginTok := deriveEffectivePluginToken(expected, cookieKey, pluginUUID)
+		if constantTimeTokenEqual(queryPluginToken, pluginTok) {
+			return true, true, true, true
+		}
+		return false, true, true, false
+	}
+	if expected == "" {
+		// Without a master token, non-opaque same-origin/local callers remain frictionless;
+		// callers with Origin: null must match the ephemeral plugin token above (matchedToken == true).
+		return true, false, false, false
+	}
+	candidates := requestTokenCandidates(r)
+	if len(candidates) == 0 {
+		return false, false, false, false
+	}
+	overlayTok := DeriveOverlayToken(expected)
+	pluginTok := deriveEffectivePluginToken(expected, cookieKey, pluginUUID)
+	var matchedOverlay, matchedPlugin bool
+	var overlayViaQuery, pluginViaQuery bool
+	for _, c := range candidates {
+		if constantTimeTokenEqual(c.token, expected) {
+			return true, c.viaQuery, false, true
+		}
+		if !matchedOverlay && constantTimeTokenEqual(c.token, overlayTok) {
+			matchedOverlay = true
+			overlayViaQuery = c.viaQuery
+		}
+		if !matchedPlugin && constantTimeTokenEqual(c.token, pluginTok) {
+			matchedPlugin = true
+			pluginViaQuery = c.viaQuery
+		}
+	}
+	if matchedOverlay {
+		return true, overlayViaQuery, false, true
+	}
+	if matchedPlugin {
+		return true, pluginViaQuery, true, true
+	}
+	return false, false, false, false
+}
+
 type authEpochContextKey struct{}
+type authSnapshotContextKey struct{}
+
+type authSnapshot struct {
+	masterToken string
+	cookieKey   [32]byte
+	epochCh     <-chan struct{}
+}
+
+func (s *Server) requestAuthSnapshot(r *http.Request) authSnapshot {
+	if r != nil {
+		if snap, ok := r.Context().Value(authSnapshotContextKey{}).(authSnapshot); ok {
+			return snap
+		}
+	}
+	s.mu.RLock()
+	snap := authSnapshot{
+		masterToken: s.authToken,
+		cookieKey:   s.cookieKey,
+		epochCh:     s.authEpochCh,
+	}
+	s.mu.RUnlock()
+	return snap
+}
+
+func isAuthEpochInvalidated(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
 
 func (s *Server) requestAuthEpochChan(r *http.Request) <-chan struct{} {
 	if r != nil {
@@ -1331,16 +1581,41 @@ func (s *Server) withCORSAndAuth(next http.Handler) http.Handler {
 	return s.withControlAuth(next)
 }
 
+func (s *Server) finishAuthorizedRequest(w http.ResponseWriter, r *http.Request, snap authSnapshot, hasCookie bool, existingCookie overlayCookiePayload, mintScope cookieAuthScope, shouldMint bool, next http.Handler) {
+	if shouldMint && snap.masterToken != "" && mintScope != cookieScopeNone {
+		if !hasCookie || !cookieScopeAllows(existingCookie.Scope, mintScope) {
+			if val, err := s.sealOverlayCookie(snap.cookieKey, snap.masterToken, mintScope); err == nil {
+				http.SetCookie(w, &http.Cookie{
+					Name:     overlayAuthCookieName,
+					Value:    val,
+					Path:     "/",
+					MaxAge:   int(cookieMaxAgeForScope(mintScope).Seconds()),
+					HttpOnly: true,
+					SameSite: http.SameSiteStrictMode,
+					Secure:   r.TLS != nil,
+				})
+			}
+		}
+	}
+	ctx := context.WithValue(r.Context(), authSnapshotContextKey{}, snap)
+	if snap.epochCh != nil {
+		ctx = context.WithValue(ctx, authEpochContextKey{}, snap.epochCh)
+	}
+	next.ServeHTTP(w, r.WithContext(ctx))
+}
+
 func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.Request) cookieAuthScope, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
-		expected := s.authToken
+		snap := authSnapshot{
+			masterToken: s.authToken,
+			cookieKey:   s.cookieKey,
+			epochCh:     s.authEpochCh,
+		}
 		host := s.host
-		cookieKey := s.cookieKey
-		var authEpochCh <-chan struct{} = s.authEpochCh
 		s.mu.RUnlock()
 
-		if expected != "" {
+		if snap.masterToken != "" {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		} else if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 			if !netguard.IsAllowedLocalOrigin(origin, host) {
@@ -1361,8 +1636,13 @@ func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.R
 		}
 		reqScope := requiredScopeFn(r)
 		mintScope := mintScopeFn(r)
-		ok, viaQuery := checkTokenAuthWithExpected(r, expected)
-		existingCookie, hasCookie := s.parseCookieAuthWithState(r, expected, host, cookieKey)
+		var ok, viaQuery bool
+		if reqScope == cookieScopeOverlay {
+			ok, viaQuery, _ = checkOverlayTokenAuthWithExpected(r, snap.masterToken)
+		} else {
+			ok, viaQuery = checkTokenAuthWithExpected(r, snap.masterToken)
+		}
+		existingCookie, hasCookie := s.parseCookieAuthWithState(r, snap.masterToken, host, snap.cookieKey)
 		if !ok {
 			if !hasCookie {
 				s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
@@ -1381,25 +1661,91 @@ func (s *Server) withCORSAndScopedAuth(requiredScopeFn, mintScopeFn func(*http.R
 		}
 		// Mint a per-client AES-256-GCM encrypted cookie on initial ?token= authentication,
 		// without downgrading an existing higher-scoped (e.g. designer) cookie.
-		if expected != "" && viaQuery && mintScope != cookieScopeNone {
-			if !hasCookie || !cookieScopeAllows(existingCookie.Scope, mintScope) {
-				if val, err := s.sealOverlayCookie(cookieKey, expected, mintScope); err == nil {
-					http.SetCookie(w, &http.Cookie{
-						Name:     overlayAuthCookieName,
-						Value:    val,
-						Path:     "/",
-						MaxAge:   int(cookieMaxAgeForScope(mintScope).Seconds()),
-						HttpOnly: true,
-						SameSite: http.SameSiteStrictMode,
-						Secure:   r.TLS != nil,
-					})
-				}
+		s.finishAuthorizedRequest(w, r, snap, hasCookie, existingCookie, mintScope, viaQuery, next)
+	})
+}
+
+func (s *Server) withPluginOverlayReadAuth(pluginUUID, pathToken string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		snap := authSnapshot{
+			masterToken: s.authToken,
+			cookieKey:   s.cookieKey,
+			epochCh:     s.authEpochCh,
+		}
+		host := s.host
+		s.mu.RUnlock()
+
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		isOpaque := strings.EqualFold(origin, "null")
+		switch {
+		case isOpaque:
+			// Sandboxed plugin iframes (sandbox="allow-scripts" without allow-same-origin) send Origin: null.
+			// Require a valid plugin/overlay/master capability token before allowing ACAO: * (never credentials).
+		case snap.masterToken != "":
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		case origin != "":
+			if !netguard.IsAllowedLocalOrigin(origin, host) {
+				s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
+					Ok:    false,
+					Error: "cross-origin request blocked: configure an auth token for cross-origin access",
+				})
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		if r.Method == http.MethodOptions {
+			if isOpaque {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		var queryPluginToken string
+		if r != nil {
+			queryPluginToken = strings.TrimSpace(r.URL.Query().Get("plugin_token"))
+		}
+		ok, viaQuery, isPluginScoped, matchedToken := checkPluginOverlayTokenAuth(r, snap.masterToken, snap.cookieKey, pluginUUID, pathToken, queryPluginToken)
+		if (pathToken != "" || queryPluginToken != "") && !matchedToken {
+			s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
+				Ok:    false,
+				Error: "unauthorized: invalid plugin overlay token",
+			})
+			return
+		}
+		if isOpaque && !matchedToken {
+			s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
+				Ok:    false,
+				Error: "unauthorized: opaque-origin plugin requests require a valid plugin_token",
+			})
+			return
+		}
+		existingCookie, hasCookie := s.parseCookieAuthWithState(r, snap.masterToken, host, snap.cookieKey)
+		if !ok {
+			if !hasCookie {
+				s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
+					Ok:    false,
+					Error: "unauthorized: invalid or missing auth token",
+				})
+				return
+			}
+			if !cookieScopeAllows(existingCookie.Scope, cookieScopeOverlay) {
+				s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
+					Ok:    false,
+					Error: "forbidden: insufficient cookie scope",
+				})
+				return
 			}
 		}
-		if authEpochCh != nil {
-			r = r.WithContext(context.WithValue(r.Context(), authEpochContextKey{}, authEpochCh))
+		if isOpaque {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
 		}
-		next.ServeHTTP(w, r)
+		// Never mint a general overlay cookie from a plugin-scoped token.
+		s.finishAuthorizedRequest(w, r, snap, hasCookie, existingCookie, cookieScopeOverlay, viaQuery && !isPluginScoped, next)
 	})
 }
 
@@ -1454,17 +1800,26 @@ func (s *Server) handleWebSocket(conn *websocket.Conn) {
 
 	// Re-verify auth under s.mu.Lock() before registering so a concurrent SetAuthToken
 	// cannot leave an unauthenticated/stale-cookie connection registered after rotation.
+	// Pre-compute auth check inputs outside the lock to minimize exclusive critical section time.
+	s.mu.RLock()
+	preAuthToken := s.authToken
+	preHost := s.host
+	preCookieKey := s.cookieKey
+	s.mu.RUnlock()
+	preHasOverlayTok, _, preIsMaster := checkOverlayTokenAuthWithExpected(req, preAuthToken)
+	preCookie, preHasCookie := s.parseCookieAuthWithState(req, preAuthToken, preHost, preCookieKey)
+
 	readOnly := false
 	s.mu.Lock()
+	if s.authToken != preAuthToken || s.host != preHost || s.cookieKey != preCookieKey {
+		s.mu.Unlock()
+		return
+	}
 	if s.authToken != "" {
-		hasToken, _ := checkTokenAuthWithExpected(req, s.authToken)
-		readOnly = !hasToken
-		if !hasToken {
-			cookie, hasCookie := s.parseCookieAuthWithState(req, s.authToken, s.host, s.cookieKey)
-			if !hasCookie || !cookieScopeAllows(cookie.Scope, cookieScopeOverlay) {
-				s.mu.Unlock()
-				return
-			}
+		readOnly = !preIsMaster
+		if !preHasOverlayTok && (!preHasCookie || !cookieScopeAllows(preCookie.Scope, cookieScopeOverlay)) {
+			s.mu.Unlock()
+			return
 		}
 	}
 	s.clients[client] = struct{}{}
@@ -1768,14 +2123,18 @@ func (s *Server) handleHTTPSpeak(w http.ResponseWriter, r *http.Request) {
 		s.writeHTTPEnvelope(w, r, http.StatusMethodNotAllowed, &controlv1.ServerEnvelope{Ok: false, Error: "method not allowed"})
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	if !hasMediaType(r, "application/json", "application/x-protobuf") {
+		s.writeHTTPEnvelope(w, r, http.StatusUnsupportedMediaType, &controlv1.ServerEnvelope{Ok: false, Error: "Content-Type must be application/json or application/x-protobuf"})
+		return
+	}
+	body, errStatus, err := readLimitedBody(w, r, 64*1024)
 	if err != nil {
-		s.writeHTTPEnvelope(w, r, http.StatusBadRequest, &controlv1.ServerEnvelope{Ok: false, Error: err.Error()})
+		s.writeHTTPEnvelope(w, r, errStatus, &controlv1.ServerEnvelope{Ok: false, Error: err.Error()})
 		return
 	}
 
 	var speakCmd controlv1.SpeakCommand
-	if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/x-protobuf") {
+	if hasMediaType(r, "application/x-protobuf") {
 		err = proto.Unmarshal(body, &speakCmd)
 	} else if len(body) > 0 {
 		err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(body, &speakCmd)
@@ -1806,13 +2165,24 @@ func (s *Server) handleHTTPMode(w http.ResponseWriter, r *http.Request) {
 		s.writeHTTPEnvelope(w, r, http.StatusMethodNotAllowed, &controlv1.ServerEnvelope{Ok: false, Error: "method not allowed"})
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if !hasMediaType(r, "application/json") {
+		s.writeHTTPEnvelope(w, r, http.StatusUnsupportedMediaType, &controlv1.ServerEnvelope{Ok: false, Error: "Content-Type must be application/json"})
+		return
+	}
+	body, errStatus, err := readLimitedBody(w, r, 16*1024)
+	if err != nil {
+		s.writeHTTPEnvelope(w, r, errStatus, &controlv1.ServerEnvelope{Ok: false, Error: err.Error()})
+		return
+	}
 	var payload struct {
 		Mode               string `json:"mode"`
 		IdleTimeoutSeconds *int32 `json:"idle_timeout_seconds"`
 	}
 	if len(body) > 0 {
-		_ = json.Unmarshal(body, &payload)
+		if err := json.Unmarshal(body, &payload); err != nil {
+			s.writeHTTPEnvelope(w, r, http.StatusBadRequest, &controlv1.ServerEnvelope{Ok: false, Error: "invalid JSON payload"})
+			return
+		}
 	}
 	if payload.Mode == "" {
 		payload.Mode = r.URL.Query().Get("mode")
@@ -1842,12 +2212,23 @@ func (s *Server) handleHTTPPanic(w http.ResponseWriter, r *http.Request) {
 		s.writeHTTPEnvelope(w, r, http.StatusMethodNotAllowed, &controlv1.ServerEnvelope{Ok: false, Error: "method not allowed"})
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if !hasMediaType(r, "application/json") {
+		s.writeHTTPEnvelope(w, r, http.StatusUnsupportedMediaType, &controlv1.ServerEnvelope{Ok: false, Error: "Content-Type must be application/json"})
+		return
+	}
+	body, errStatus, err := readLimitedBody(w, r, 16*1024)
+	if err != nil {
+		s.writeHTTPEnvelope(w, r, errStatus, &controlv1.ServerEnvelope{Ok: false, Error: err.Error()})
+		return
+	}
 	var payload struct {
 		Action string `json:"action"`
 	}
 	if len(body) > 0 {
-		_ = json.Unmarshal(body, &payload)
+		if err := json.Unmarshal(body, &payload); err != nil {
+			s.writeHTTPEnvelope(w, r, http.StatusBadRequest, &controlv1.ServerEnvelope{Ok: false, Error: "invalid JSON payload"})
+			return
+		}
 	}
 	if payload.Action == "" {
 		payload.Action = r.URL.Query().Get("action")
@@ -1877,12 +2258,23 @@ func (s *Server) handleHTTPQueue(w http.ResponseWriter, r *http.Request) {
 		s.writeHTTPEnvelope(w, r, http.StatusMethodNotAllowed, &controlv1.ServerEnvelope{Ok: false, Error: "method not allowed"})
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if !hasMediaType(r, "application/json") {
+		s.writeHTTPEnvelope(w, r, http.StatusUnsupportedMediaType, &controlv1.ServerEnvelope{Ok: false, Error: "Content-Type must be application/json"})
+		return
+	}
+	body, errStatus, err := readLimitedBody(w, r, 16*1024)
+	if err != nil {
+		s.writeHTTPEnvelope(w, r, errStatus, &controlv1.ServerEnvelope{Ok: false, Error: err.Error()})
+		return
+	}
 	var payload struct {
 		Action string `json:"action"`
 	}
 	if len(body) > 0 {
-		_ = json.Unmarshal(body, &payload)
+		if err := json.Unmarshal(body, &payload); err != nil {
+			s.writeHTTPEnvelope(w, r, http.StatusBadRequest, &controlv1.ServerEnvelope{Ok: false, Error: "invalid JSON payload"})
+			return
+		}
 	}
 	if payload.Action == "" {
 		payload.Action = r.URL.Query().Get("action")
@@ -1920,13 +2312,24 @@ func (s *Server) handleHTTPVolume(w http.ResponseWriter, r *http.Request) {
 		s.writeHTTPEnvelope(w, r, http.StatusMethodNotAllowed, &controlv1.ServerEnvelope{Ok: false, Error: "method not allowed"})
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if !hasMediaType(r, "application/json") {
+		s.writeHTTPEnvelope(w, r, http.StatusUnsupportedMediaType, &controlv1.ServerEnvelope{Ok: false, Error: "Content-Type must be application/json"})
+		return
+	}
+	body, errStatus, err := readLimitedBody(w, r, 16*1024)
+	if err != nil {
+		s.writeHTTPEnvelope(w, r, errStatus, &controlv1.ServerEnvelope{Ok: false, Error: err.Error()})
+		return
+	}
 	var payload struct {
 		Volume *float32 `json:"volume"`
 		Delta  *float32 `json:"delta"`
 	}
 	if len(body) > 0 {
-		_ = json.Unmarshal(body, &payload)
+		if err := json.Unmarshal(body, &payload); err != nil {
+			s.writeHTTPEnvelope(w, r, http.StatusBadRequest, &controlv1.ServerEnvelope{Ok: false, Error: "invalid JSON payload"})
+			return
+		}
 	}
 
 	resp, mutated := s.executeCommand(&controlv1.ClientEnvelope{

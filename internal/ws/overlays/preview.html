@@ -239,7 +239,8 @@
   function teardownPreviewFrame() {
     try {
       if (unifiedPreviewFrame && unifiedPreviewFrame.contentWindow) {
-        unifiedPreviewFrame.contentWindow.postMessage({ type: 'tc:overlay:close' }, window.location.origin);
+        const targetOrigin = unifiedPreviewFrame.hasAttribute('sandbox') ? '*' : window.location.origin;
+        unifiedPreviewFrame.contentWindow.postMessage({ type: 'tc:overlay:close' }, targetOrigin);
       }
     } catch (_) {}
     try {
@@ -250,6 +251,46 @@
   }
   window.addEventListener('beforeunload', teardownPreviewFrame);
   window.addEventListener('pagehide', teardownPreviewFrame);
+
+  function validatePluginOverlayRoute(raw) {
+    if (!raw || raw.includes('\\') || raw.includes('?') || raw.includes('#') || raw.includes('//')) {
+      return null;
+    }
+    const m = /^\/plugins\/([^/]+)\/overlay(?:\/(.+))?$/.exec(raw);
+    if (!m) {
+      return null;
+    }
+    let decodedUUID;
+    try {
+      decodedUUID = decodeURIComponent(m[1]);
+    } catch (_) {
+      return null;
+    }
+    if (!decodedUUID || decodedUUID === '.' || decodedUUID === '..' || decodedUUID.includes('/') || decodedUUID.includes('\\') || !/^[A-Za-z0-9._ -]+$/.test(decodedUUID)) {
+      return null;
+    }
+    const encodedUUID = encodeURIComponent(decodedUUID);
+    const encodedAssetSegs = [];
+    if (m[2]) {
+      const segs = m[2].split('/');
+      for (let i = 0; i < segs.length; i++) {
+        let dec;
+        try {
+          dec = decodeURIComponent(segs[i]);
+        } catch (_) {
+          return null;
+        }
+        if (!dec || dec === '.' || dec === '..' || dec.includes('/') || dec.includes('\\') || !/^[A-Za-z0-9._ -]+$/.test(dec)) {
+          return null;
+        }
+        encodedAssetSegs.push(encodeURIComponent(dec));
+      }
+    }
+    return {
+      path: '/plugins/' + encodedUUID + '/overlay' + (encodedAssetSegs.length ? '/' + encodedAssetSegs.join('/') : ''),
+      pluginUUID: decodedUUID
+    };
+  }
 
   const target = (params.get('target') || 'unified').trim().toLowerCase();
   const routeParam = (params.get('route') || '').trim();
@@ -262,6 +303,7 @@
   q.set('preview', '1');
 
   let frameSrc = '/overlay?' + q.toString();
+  let isPluginTarget = false;
   switch (target) {
     case 'tts':
       canvasW = wParam > 0 ? wParam : 800;
@@ -282,16 +324,58 @@
       frameSrc = '/overlay/subtitles?' + q.toString();
       break;
     default:
-      if (target.startsWith('plugin:') && routeParam.startsWith('/plugins/')) {
+      if (target.startsWith('plugin:')) {
+        isPluginTarget = true;
         canvasW = wParam > 0 ? wParam : 640;
         canvasH = hParam > 0 ? hParam : 360;
         if (headerTitle) headerTitle.textContent = 'TownCrier — Live Preview: ' + (titleParam || 'Plugin Overlay');
-        const widgetParam = (params.get('widget') || '').trim();
-        if (widgetParam) q.set('widget', widgetParam);
-        const sep = routeParam.indexOf('?') >= 0 ? '&' : '?';
-        frameSrc = routeParam + sep + q.toString();
+        const validated = validatePluginOverlayRoute(routeParam);
+        if (!validated) {
+          syncStatus.textContent = '⚠ Invalid plugin route';
+          frameSrc = 'about:blank';
+          break;
+        }
+        unifiedPreviewFrame.setAttribute('sandbox', 'allow-scripts');
+        unifiedPreviewFrame.setAttribute('referrerpolicy', 'no-referrer');
+        const basePluginQ = new URLSearchParams();
+        basePluginQ.set('preview', '1');
+        const rawWidget = (params.get('widget') || '').trim();
+        if (rawWidget && !/^[A-Za-z0-9._-]+$/.test(rawWidget)) {
+          syncStatus.textContent = '⚠ Invalid plugin widget';
+          frameSrc = 'about:blank';
+          break;
+        }
+        const widgetParam = rawWidget;
+        if (widgetParam) basePluginQ.set('widget', widgetParam);
+        unifiedResLabel.textContent = canvasW + ' × ' + canvasH;
+        fitFrame();
+        fetch('/api/overlay/style', { cache: 'no-store' })
+          .then(function(r) { return r.ok ? r.json() : null; })
+          .then(function(data) {
+            const list = (data && Array.isArray(data.plugin_widgets)) ? data.plugin_widgets : [];
+            const match = list.find(function(w) {
+              return w && w.plugin_uuid === validated.pluginUUID && (!widgetParam || w.widget_id === widgetParam);
+            });
+            if (!match || !match.plugin_token) {
+              syncStatus.textContent = '⚠ Plugin widget not found';
+              unifiedPreviewFrame.src = 'about:blank';
+              return;
+            }
+            const assetRest = validated.path.replace(/^\/plugins\/[^/]+\/overlay/, '');
+            const srcPath = '/plugins/' + encodeURIComponent(validated.pluginUUID) + '/t/' + encodeURIComponent(match.plugin_token) + '/overlay' + (assetRest || '/index.html');
+            unifiedPreviewFrame.src = srcPath + '?' + basePluginQ.toString();
+          })
+          .catch(function() {
+            syncStatus.textContent = '⚠ Failed to load plugin preview';
+            unifiedPreviewFrame.src = 'about:blank';
+          });
+        return;
       }
       break;
+  }
+  if (!isPluginTarget) {
+    unifiedPreviewFrame.removeAttribute('sandbox');
+    unifiedPreviewFrame.removeAttribute('referrerpolicy');
   }
   unifiedResLabel.textContent = canvasW + ' × ' + canvasH;
   fitFrame();

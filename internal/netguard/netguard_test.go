@@ -37,13 +37,15 @@ func TestNormalizeAndHostHelpers(t *testing.T) {
 func TestIsAllowedLocalOrigin(t *testing.T) {
 	t.Parallel()
 	require.True(t, IsAllowedLocalOrigin("", "127.0.0.1"))
-	require.True(t, IsAllowedLocalOrigin("null", "127.0.0.1"))
-	require.True(t, IsAllowedLocalOrigin("file:///C:/overlay.html", "127.0.0.1"))
 	require.True(t, IsAllowedLocalOrigin("http://localhost:3000", "127.0.0.1"))
 	require.True(t, IsAllowedLocalOrigin("https://127.0.0.1:8765", "127.0.0.1"))
 	require.True(t, IsAllowedLocalOrigin("http://[::1]:8765", "127.0.0.1"))
 	require.True(t, IsAllowedLocalOrigin("http://192.168.1.42:8765", "192.168.1.42"))
 
+	require.False(t, IsAllowedLocalOrigin("null", "127.0.0.1"))
+	require.False(t, IsAllowedLocalOrigin("NULL", "127.0.0.1"))
+	require.False(t, IsAllowedLocalOrigin("file:///C:/overlay.html", "127.0.0.1"))
+	require.False(t, IsAllowedLocalOrigin("file://localhost/overlay.html", "127.0.0.1"))
 	require.False(t, IsAllowedLocalOrigin("https://evil.example.com", "127.0.0.1"))
 	require.False(t, IsAllowedLocalOrigin("https://0.0.0.0:8765", "0.0.0.0"))
 	require.False(t, IsAllowedLocalOrigin("javascript:alert(1)", "127.0.0.1"))

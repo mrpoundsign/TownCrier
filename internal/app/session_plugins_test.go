@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -980,4 +982,130 @@ func TestHandlePluginQueryEventLogs_AvatarURL(t *testing.T) {
 	require.Equal(t, "https://p16-common-sign.tiktokcdn-us.com/alice.webp", byID["gift-avatar-1"].GetLiveAvatarUrl())
 	require.Empty(t, byID["msg-no-avatar-1"].GetAvatarUrl())
 	require.Empty(t, byID["msg-no-avatar-1"].GetLiveAvatarUrl())
+}
+
+func TestSanitizeOverlaySVGAllowlistBlocksBypassVectors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("strips dangerous tags, animations, use, image, style, and entity-encoded URIs", func(t *testing.T) {
+		raw := []byte(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:svg="http://www.w3.org/2000/svg" onload="alert(1)" viewBox="0 0 100 100">
+			<defs>
+				<linearGradient id="grad1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#0F172A"/></linearGradient>
+			</defs>
+			<style>@import url(https://evil.example/x.css);</style>
+			<svg:script>alert(1)</svg:script>
+			<animate attributeName="href" values="javascript:alert(1)"/>
+			<set attributeName="onmouseover" to="alert(1)"/>
+			<use xlink:href="https://evil.example/x.svg#payload"/>
+			<image href="data:image/svg+xml,&lt;svg onload=alert(1)&gt;&lt;/svg&gt;"/>
+			<a href="&#106;avascript:alert(1)"><circle cx="50" cy="50" r="20" fill="url(#grad1)" stroke="url(javascript:alert(1))"/></a>
+			<path d="M0 0 L10 10" style="fill: #fff; background: url(https://evil.example/bg.png); opacity: 0.5"/>
+			<line x1="0" y1="0" x2="10" y2="10" style="fill: \75rl(https://evil.example/css-escape)"/>
+			<rect x="1" y="1" width="10" height="10" fill="url(https://evil.example/p)" style="fill: #fff; opacity: 0.5"/>
+		</svg>`)
+
+		clean, err := sanitizeOverlaySVG(raw)
+		require.NoError(t, err)
+		s := string(clean)
+
+		// Safe static structure, local gradient reference, and clean style attribute preserved.
+		require.Contains(t, s, `<svg xmlns="http://www.w3.org/2000/svg"`)
+		require.Contains(t, s, `<linearGradient id="grad1">`)
+		require.Contains(t, s, `<circle cx="50" cy="50" r="20" fill="url(#grad1)">`)
+		// Tainted style attributes (including CSS backslash escapes) are dropped completely (fail-closed); clean style attribute is kept.
+		require.Contains(t, s, `<path d="M0 0 L10 10"></path>`)
+		require.Contains(t, s, `<line x1="0" y1="0" x2="10" y2="10"></line>`)
+		require.Contains(t, s, `<rect x="1" y="1" width="10" height="10" style="fill: #fff; opacity: 0.5"></rect>`)
+
+		// Dangerous elements, namespaces, external/non-local URLs, and scripts removed.
+		for _, forbidden := range []string{
+			"script", "foreignObject", "<style", "<animate", "<set", "<use", "<image",
+			"<a ", "href=", "xlink:", "onload", "onmouseover", "javascript:", "data:",
+			"evil.example", "@import", "background:",
+		} {
+			require.NotContains(t, s, forbidden)
+		}
+	})
+
+	t.Run("rejects DOCTYPE and ENTITY directives", func(t *testing.T) {
+		for _, raw := range [][]byte{
+			[]byte(`<!DOCTYPE svg [<!ENTITY xxe "evil">]><svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>`),
+			[]byte(`<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg"/>`),
+		} {
+			_, err := sanitizeOverlaySVG(raw)
+			require.Error(t, err)
+		}
+	})
+
+	t.Run("blocks unicode expansion, css bypasses, duplicate attrs, multiple roots, and depth/decl limits", func(t *testing.T) {
+		// Unicode case-folding expansion (U+023A expands in UTF-8 when lowercased) must not panic and must preserve url(#grad1).
+		unicodeStyle := strings.Repeat("\u023a", 64) + "; fill: url(#grad1)"
+		rawUnicode := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="grad1"><stop offset="0%" stop-color="#000"/></linearGradient></defs><rect width="10" height="10" style="` + unicodeStyle + `"/></svg>`)
+		cleanUnicode, err := sanitizeOverlaySVG(rawUnicode)
+		require.NoError(t, err)
+		require.Contains(t, string(cleanUnicode), "url(#grad1)")
+
+		// Presentation attributes with CSS escapes/comments/functions must be dropped.
+		rawPres := []byte(`<svg xmlns="http://www.w3.org/2000/svg">` +
+			`<rect width="10" height="10" fill="\75rl(https://evil.example/a)" filter="url/*c*/(https://evil.example/b)" mask="image-set(url(x) 1x)" stroke="cross-fade(a, b)"/>` +
+			`<circle cx="5" cy="5" r="2" fill="src('https://evil.example/c')"/>` +
+			`</svg>`)
+		cleanPres, err := sanitizeOverlaySVG(rawPres)
+		require.NoError(t, err)
+		ps := string(cleanPres)
+		require.Contains(t, ps, `<rect width="10" height="10"></rect>`)
+		require.Contains(t, ps, `<circle cx="5" cy="5" r="2"></circle>`)
+		for _, bad := range []string{"evil.example", "image-set", "cross-fade", "src(", "url/*c*/", `\75rl`} {
+			require.NotContains(t, ps, bad)
+		}
+
+		// Differently-cased duplicate attributes must be deduplicated so strict XML parsing succeeds.
+		rawDup := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" viewbox="0 0 99 99"><rect fill="#fff" FILL="#000" width="5" height="5"/></svg>`)
+		cleanDup, err := sanitizeOverlaySVG(rawDup)
+		require.NoError(t, err)
+		dec := xml.NewDecoder(strings.NewReader(string(cleanDup)))
+		for {
+			_, tokErr := dec.Token()
+			if tokErr == io.EOF {
+				break
+			}
+			require.NoError(t, tokErr, "sanitized SVG must be well-formed XML: %s", string(cleanDup))
+		}
+		require.Equal(t, 1, strings.Count(strings.ToLower(string(cleanDup)), "viewbox="))
+		require.Equal(t, 1, strings.Count(strings.ToLower(string(cleanDup)), "fill="))
+
+		// Leading disallowed elements, multiple roots, and trailing non-whitespace text must be rejected.
+		for _, badRoot := range [][]byte{
+			[]byte(`<style/><svg xmlns="http://www.w3.org/2000/svg"></svg>`),
+			[]byte(`<script>x()</script><svg xmlns="http://www.w3.org/2000/svg"></svg>`),
+			[]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg><rect/>`),
+			[]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg><svg xmlns="http://www.w3.org/2000/svg"></svg>`),
+			[]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>extra`),
+		} {
+			_, err := sanitizeOverlaySVG(badRoot)
+			require.Error(t, err, "expected error for %s", string(badRoot))
+		}
+
+		// Exceeding maxSVGStyleDecls (>64) drops the style attribute fail-closed.
+		manyDecls := strings.Repeat("opacity: 1; ", 70)
+		rawManyDecls := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="` + manyDecls + `"/></svg>`)
+		cleanDecls, err := sanitizeOverlaySVG(rawManyDecls)
+		require.NoError(t, err)
+		require.NotContains(t, string(cleanDecls), "style=")
+
+		// Exceeding maxSVGDepth (>64) returns an error.
+		deep := `<svg xmlns="http://www.w3.org/2000/svg">` + strings.Repeat("<g>", 70) + strings.Repeat("</g>", 70) + `</svg>`
+		_, err = sanitizeOverlaySVG([]byte(deep))
+		require.Error(t, err)
+
+		// Exceeding maxSVGAttrsPerElem (>64) returns an error.
+		var manyAttrs strings.Builder
+		manyAttrs.WriteString(`<svg xmlns="http://www.w3.org/2000/svg"><rect`)
+		for i := range 70 {
+			fmt.Fprintf(&manyAttrs, ` data-a%d="x"`, i)
+		}
+		manyAttrs.WriteString(`/></svg>`)
+		_, err = sanitizeOverlaySVG([]byte(manyAttrs.String()))
+		require.Error(t, err)
+	})
 }

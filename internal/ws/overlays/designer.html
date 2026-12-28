@@ -1378,7 +1378,7 @@
 
       <!-- Plugin Widget Live Preview View -->
       <div id="previewPluginWidgetView" class="hidden">
-        <iframe id="pluginPreviewFrame" allowtransparency="true" frameborder="0" scrolling="no" title="Plugin Overlay Preview"></iframe>
+        <iframe id="pluginPreviewFrame" sandbox="allow-scripts" referrerpolicy="no-referrer" allowtransparency="true" frameborder="0" scrolling="no" title="Plugin Overlay Preview"></iframe>
       </div>
     </div>
   </div>
@@ -1587,6 +1587,9 @@
     q.set('preview', '1');
     q.set('embedded', '1');
     if (w.widget_id) q.set('widget', w.widget_id);
+    if (w.plugin_token) {
+      return '/plugins/' + encodeURIComponent(w.plugin_uuid) + '/t/' + encodeURIComponent(w.plugin_token) + '/overlay/' + asset + '?' + q.toString();
+    }
     return '/plugins/' + encodeURIComponent(w.plugin_uuid) + '/overlay/' + asset + '?' + q.toString();
   }
 
@@ -1620,7 +1623,7 @@
         widget_id: w.widget_id,
         style: st,
         host_theme: hostThemeVars || {}
-      }, window.location.origin);
+      }, '*');
     } catch (_) {}
   }
 

@@ -470,6 +470,7 @@ func TestPluginOverlayActionMediaClearReloadAndTargetedStyle(t *testing.T) {
 	}
 	srv := NewServer(ctrl)
 	srv.SetFeatures(false, true, false)
+	srv.SetOverlayDesignerEnabled(true)
 	require.NoError(t, srv.Start("127.0.0.1", 0, ""))
 	defer func() { _ = srv.Stop() }()
 
@@ -715,6 +716,7 @@ func TestPluginOverlayCookieAuthAndFullQueueReload(t *testing.T) {
 
 	desWriteReq, err := http.NewRequest(http.MethodPost, base+"/api/overlay/style", strings.NewReader(`{"style_json":"{}"}`))
 	require.NoError(t, err)
+	desWriteReq.Header.Set("Content-Type", "application/json")
 	desWriteReq.AddCookie(designerCookie)
 	desWriteResp, err := http.DefaultClient.Do(desWriteReq)
 	require.NoError(t, err)
@@ -729,14 +731,26 @@ func TestPluginOverlayCookieAuthAndFullQueueReload(t *testing.T) {
 	_ = desCtrlResp.Body.Close()
 	require.Equal(t, http.StatusForbidden, desCtrlResp.StatusCode)
 
-	// 2d. Built-in overlay assets must not append token= to sub-requests.
-	for _, name := range []string{"emotes.js", "sdk.js", "chat.html", "tts.html", "unified.html", "subtitles.html", "preview.html", "designer.html"} {
+	// 2d. First-party overlay assets must not append token= to sub-requests.
+	// unified.html, designer.html, and preview.html pass only per-plugin plugin_token to sandboxed plugin iframes.
+	for _, name := range []string{"emotes.js", "chat.html", "tts.html", "subtitles.html"} {
 		data, err := overlayAssetsFS.ReadFile("overlays/" + name)
 		require.NoError(t, err, "read embedded %s", name)
 		content := string(data)
 		require.NotContains(t, content, "token=", "overlay %s should rely on HttpOnly cookie instead of token=", name)
 		require.NotContains(t, content, "q.set('token'", "overlay %s should rely on HttpOnly cookie instead of q.set('token')", name)
 	}
+	for _, name := range []string{"unified.html", "designer.html", "preview.html"} {
+		data, err := overlayAssetsFS.ReadFile("overlays/" + name)
+		require.NoError(t, err, "read embedded %s", name)
+		content := string(data)
+		require.NotContains(t, content, "params.get('token')", "overlay %s should rely on HttpOnly cookie instead of reading token", name)
+		require.NotContains(t, content, "q.set('token'", "overlay %s should not forward master token to sub-requests", name)
+	}
+	sdkData, err := overlayAssetsFS.ReadFile("overlays/sdk.js")
+	require.NoError(t, err)
+	require.NotContains(t, string(sdkData), "params.get('token')", "sdk.js must never read or forward general token=")
+	require.NotContains(t, string(sdkData), "q.set('token'", "sdk.js should use plugin_token instead of token")
 
 	// 3. Subsequent media fetch with cookie only (no ?token=) -> 200.
 	cookieReq, err := http.NewRequest(http.MethodGet, mediaURL, nil)
