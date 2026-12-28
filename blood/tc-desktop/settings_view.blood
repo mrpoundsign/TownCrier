@@ -344,8 +344,56 @@ fn plugin_node_action_id(nd: tc_proto.UINode, fallback: str) -> str {
     }
 }
 
-fn draw_plugin_ui_child_at(
+pub fn fit_plugin_image_size(
+    tex_w: u32,
+    tex_h: u32,
+    req_w: f32,
+    req_h: f32,
+    fill_mode: tc_proto.ImageFillMode,
+) -> (f32, f32) {
+    let max_w: f32 = if (req_w > 0.0) { req_w } else { 760.0 }
+    let max_h: f32 = if (req_h > 0.0) { req_h } else { 420.0 }
+    if (tex_w == 0u32 || tex_h == 0u32) {
+        return (max_w, max_h)
+    }
+    let src_w = tex_w.to_f32()
+    let src_h = tex_h.to_f32()
+    let raw_scale = std.num.min<f32>(max_w / src_w, max_h / src_h)
+    let scale = match (fill_mode) {
+        .Original => std.num.min<f32>(raw_scale, 1.0)
+        _ => if (req_w <= 0.0 && req_h <= 0.0) { std.num.min<f32>(raw_scale, 1.0) } else { raw_scale }
+    }
+    (std.num.max<f32>(1.0, src_w * scale), std.num.max<f32>(1.0, src_h * scale))
+}
+
+fn lookup_plugin_image_texture(
+    s: DesktopState,
     plugin_id: str,
+    view_id: str,
+    node_id: str,
+) -> Option<(ui.ImageId, u32, u32)> {
+    let exact = plugin_image_texture_key(plugin_id, view_id, node_id)
+    if (s.plugin_image_textures.get_view(exact) is .Some(entry)) {
+        return .Some((entry.0, entry.1, entry.2))
+    }
+    if (view_id.is_empty()) {
+        let pfx = "${plugin_id}:"
+        let sfx = ":${node_id}"
+        for k in s.plugin_image_textures.keys_view() {
+            if (k.starts_with(pfx) && k.ends_with(sfx)) {
+                if (s.plugin_image_textures.get_view(k) is .Some(entry)) {
+                    return .Some((entry.0, entry.1, entry.2))
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn draw_plugin_ui_child_at(
+    s: DesktopState,
+    plugin_id: str,
+    view_id: str,
     children: [tc_proto.UINode],
     slot_idx: i32,
     tag: str,
@@ -354,12 +402,14 @@ fn draw_plugin_ui_child_at(
 ) {
     if (slot_idx >= 0 && slot_idx.to_u64() < children.len()) {
         let ci = slot_idx.to_u64()
-        draw_plugin_ui_node(plugin_id, children[ci], ci, tag, depth, mut v)
+        draw_plugin_ui_node(s, plugin_id, view_id, children[ci], ci, tag, depth, mut v)
     }
 }
 
 fn draw_plugin_ui_node(
+    s: DesktopState,
     plugin_id: str,
+    view_id: str,
     nd: tc_proto.UINode,
     idx: u64,
     prefix: str,
@@ -376,14 +426,14 @@ fn draw_plugin_ui_node(
         .VBox => {
             v.col(k, ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                 for ci in 0..nd.children.len() {
-                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_v", depth + 1u64, mut v)
+                    draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_v", depth + 1u64, mut v)
                 }
             }
         }
         .HBox => {
             v.row(k, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                 for ci in 0..nd.children.len() {
-                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_h", depth + 1u64, mut v)
+                    draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_h", depth + 1u64, mut v)
                 }
             }
         }
@@ -391,25 +441,25 @@ fn draw_plugin_ui_node(
             let has_mid = bs.left >= 0 || bs.center >= 0 || bs.right >= 0
             v.col(k, ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                 if (bs.top >= 0) {
-                    draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.top, "${k}_top", depth + 1u64, mut v)
+                    draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), bs.top, "${k}_top", depth + 1u64, mut v)
                 }
                 if (has_mid) {
                     v.row("mid", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                         if (bs.left >= 0) {
-                            draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.left, "${k}_l", depth + 1u64, mut v)
+                            draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), bs.left, "${k}_l", depth + 1u64, mut v)
                         }
                         if (bs.center >= 0) {
                             v.col("ctr", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                                draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.center, "${k}_c", depth + 1u64, mut v)
+                                draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), bs.center, "${k}_c", depth + 1u64, mut v)
                             }
                         }
                         if (bs.right >= 0) {
-                            draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.right, "${k}_r", depth + 1u64, mut v)
+                            draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), bs.right, "${k}_r", depth + 1u64, mut v)
                         }
                     }
                 }
                 if (bs.bottom >= 0) {
-                    draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.bottom, "${k}_bot", depth + 1u64, mut v)
+                    draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), bs.bottom, "${k}_bot", depth + 1u64, mut v)
                 }
             }
         }
@@ -417,18 +467,18 @@ fn draw_plugin_ui_node(
             let ratio: f32 = if (sp.offset > 0.05 && sp.offset < 0.95) { sp.offset.to_f32() } else { 0.5 }
             if (sp.orientation == .Vertical) {
                 v.col(k, ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                    draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), sp.leading_idx, "${k}_sl", depth + 1u64, mut v)
+                    draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), sp.leading_idx, "${k}_sl", depth + 1u64, mut v)
                     tc_kit.divider(mut v, "sdiv")
-                    draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), sp.trailing_idx, "${k}_st", depth + 1u64, mut v)
+                    draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), sp.trailing_idx, "${k}_st", depth + 1u64, mut v)
                 }
             } else {
                 let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: ratio }, ui.GridTrack.Fr { n: 1.0 - ratio }]
                 v.grid(k, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, cols) { mut v =>
                     v.col("lead", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                        draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), sp.leading_idx, "${k}_sl", depth + 1u64, mut v)
+                        draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), sp.leading_idx, "${k}_sl", depth + 1u64, mut v)
                     }
                     v.col("trail", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                        draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), sp.trailing_idx, "${k}_st", depth + 1u64, mut v)
+                        draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), sp.trailing_idx, "${k}_st", depth + 1u64, mut v)
                     }
                 }
             }
@@ -460,7 +510,7 @@ fn draw_plugin_ui_node(
                 if (sel_i < tb.tabs.len()) {
                     let cur_tab = tb.tabs[sel_i]
                     tc_kit.well(mut v, "tbd", .Fill, 6.0) { mut v =>
-                        draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), cur_tab.content_idx, "${k}_tc", depth + 1u64, mut v)
+                        draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), cur_tab.content_idx, "${k}_tc", depth + 1u64, mut v)
                     }
                 }
             }
@@ -469,7 +519,7 @@ fn draw_plugin_ui_node(
             let h_pt: f32 = if (sc.min_height > 0.0) { std.num.clamp<f32>(sc.min_height, 60.0, 560.0) } else { 200.0 }
             v.scroll(k, ui.Box.col(6.0).with_w(.Fill).with_h(.Fixed { pt: h_pt })) { mut v =>
                 for ci in 0..nd.children.len() {
-                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_sc", depth + 1u64, mut v)
+                    draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_sc", depth + 1u64, mut v)
                 }
             }
         }
@@ -479,7 +529,7 @@ fn draw_plugin_ui_node(
             for _ in 0..cols_n { tracks.push(ui.GridTrack.fr(1.0)) }
             v.grid(k, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, tracks.view_of()) { mut v =>
                 for ci in 0..nd.children.len() {
-                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_g", depth + 1u64, mut v)
+                    draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_g", depth + 1u64, mut v)
                 }
             }
         }
@@ -489,14 +539,14 @@ fn draw_plugin_ui_node(
                     tc_kit.card_header(mut v, "ch", cd.title, cd.subtitle) { mut _v => () }
                 }
                 for ci in 0..nd.children.len() {
-                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_cd", depth + 1u64, mut v)
+                    draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_cd", depth + 1u64, mut v)
                 }
             }
         }
         .Padded => {
             v.col(k, ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_pad_all(10.0)) { mut v =>
                 for ci in 0..nd.children.len() {
-                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_pd", depth + 1u64, mut v)
+                    draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_pd", depth + 1u64, mut v)
                 }
             }
         }
@@ -533,11 +583,29 @@ fn draw_plugin_ui_node(
             tc_kit.badge(mut v, k, b.text, bg, fg, .Some(bd), true)
         }
         .Image(img) => {
-            let iw: f32 = if (img.width > 0.0) { std.num.clamp<f32>(img.width, 16.0, 320.0) } else { 36.0 }
-            let ih: f32 = if (img.height > 0.0) { std.num.clamp<f32>(img.height, 16.0, 240.0) } else { 36.0 }
-            if (!img.icon_name.is_empty()) {
+            if (!img.icon_name.is_empty() && img.data.len() == 0u64) {
+                let iw: f32 = if (img.width > 0.0) { std.num.clamp<f32>(img.width, 12.0, 128.0) } else { 24.0 }
+                let ih: f32 = if (img.height > 0.0) { std.num.clamp<f32>(img.height, 12.0, 128.0) } else { 24.0 }
                 let sz = std.num.min<f32>(iw, ih)
                 tc_kit.draw_icon(mut v, k, plugin_icon_from_name(img.icon_name) ?? .Layers, sz, tc_kit.sky())
+            } else if (lookup_plugin_image_texture(s, plugin_id, view_id, base_id) is .Some((img_id, tw, th))) {
+                if (!img_id.is_none() && tw > 0u32 && th > 0u32) {
+                    let (fit_w, fit_h) = fit_plugin_image_size(tw, th, img.width, img.height, img.fill_mode)
+                    v.image(k, ui.Size { w: fit_w, h: fit_h }, img_id)
+                } else {
+                    let frame_st = v.style(ui.Style {
+                        bg: .Some(tc_kit.inset())
+                        border_w: 1.0
+                        border: .Some(tc_kit.border())
+                        radius: 6.0
+                        pad: ui.Insets.xy(8.0, 6.0)
+                    })
+                    let desc = if (img.data.len() > 0u64) { "Image (${img.data.len()} B)" } else if (!img.url.is_empty()) { img.url.clone() } else { "Image" }
+                    v.row(k, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(frame_st)) { mut v =>
+                        tc_kit.draw_icon(mut v, "ic", .Layers, 14.0, tc_kit.muted())
+                        v.text("lb", desc, muted_st)
+                    }
+                }
             } else {
                 let frame_st = v.style(ui.Style {
                     bg: .Some(tc_kit.inset())
@@ -727,7 +795,7 @@ fn draw_plugin_ui_node(
                     for ri in 0..cap {
                         let row = vl.rows[ri]
                         tc_kit.well(mut v, "vlr_${ri}_${row.key}", .Fill, 4.0) { mut v =>
-                            draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), row.content_idx, "${k}_vl_${ri}", depth + 1u64, mut v)
+                            draw_plugin_ui_child_at(s, plugin_id, view_id, nd.children.view_of(), row.content_idx, "${k}_vl_${ri}", depth + 1u64, mut v)
                         }
                     }
                 }
@@ -754,19 +822,19 @@ fn draw_plugin_ui_node(
                 tc_kit.card(mut v, k, .Fill, .Hug, 8.0, 12.0) { mut v =>
                     if (!nd.label.is_empty()) { tc_kit.card_header(mut v, "ch", nd.label, "") { mut _v => () } }
                     for ci in 0..nd.children.len() {
-                        draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_lc", depth + 1u64, mut v)
+                        draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_lc", depth + 1u64, mut v)
                     }
                 }
             } else if (nd.kind == "row") {
                 v.row(k, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                     for ci in 0..nd.children.len() {
-                        draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_lr", depth + 1u64, mut v)
+                        draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_lr", depth + 1u64, mut v)
                     }
                 }
             } else if (nd.kind == "col") {
                 v.col(k, ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                     for ci in 0..nd.children.len() {
-                        draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_lk", depth + 1u64, mut v)
+                        draw_plugin_ui_node(s, plugin_id, view_id, nd.children[ci], ci, "${k}_lk", depth + 1u64, mut v)
                     }
                 }
             } else {
@@ -776,10 +844,16 @@ fn draw_plugin_ui_node(
     }
 }
 
-pub fn draw_plugin_ui_nodes(plugin_id: str, nodes: [tc_proto.UINode], mut v: ui.View<DesktopMsg>) {
+pub fn draw_plugin_ui_nodes(
+    s: DesktopState,
+    plugin_id: str,
+    view_id: str,
+    nodes: [tc_proto.UINode],
+    mut v: ui.View<DesktopMsg>,
+) {
     v.col("pui_root", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
         for ni in 0..nodes.len() {
-            draw_plugin_ui_node(plugin_id, nodes[ni], ni, "pui", 0u64, mut v)
+            draw_plugin_ui_node(s, plugin_id, view_id, nodes[ni], ni, "pui", 0u64, mut v)
         }
     }
 }
@@ -833,7 +907,7 @@ pub fn draw_plugin_main_tab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 
     v.scroll("pmt_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill)) { mut v =>
         if (eff_nodes.len() > 0u64) {
-            draw_plugin_ui_nodes(pid, eff_nodes.view_of(), mut v)
+            draw_plugin_ui_nodes(s, pid, vid, eff_nodes.view_of(), mut v)
         } else {
             let wait_msg = if (vid.is_empty()) {
                 "Waiting for plugin view snapshot from ${pid}."
@@ -1418,7 +1492,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                 if (nodes.len() > 0u64) {
                                     tc_kit.divider(mut v, "pui_div")
                                     v.text("pui_h", "Plugin Declarative UI (ui.proto — ${spid})", h2_st)
-                                    draw_plugin_ui_nodes(spid, nodes.view_of(), mut v)
+                                    draw_plugin_ui_nodes(s, spid, "", nodes.view_of(), mut v)
                                 }
                             }
                         }
@@ -1583,6 +1657,20 @@ test "settings view renders hardware presets, multi-lang subtitles, event logs r
     apply_msg(mut s, .ApplyHardwarePreset("beefy"), mut cmds)
     assert s.hardware_preset_id == "beefy"
     s.settings_sec = .TtsBlender
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Verify Word Cloud full-size aspect-preserving image fitting (no 320x240 clamp) + GPU texture render
+    let (fw1, fh1) = fit_plugin_image_size(760u32, 400u32, 760.0, 400.0, .Contain)
+    assert fw1 == 760.0 && fh1 == 400.0
+    let (fw2, fh2) = fit_plugin_image_size(1520u32, 800u32, 760.0, 400.0, .Contain)
+    assert fw2 == 760.0 && fh2 == 400.0
+    let (fw3, fh3) = fit_plugin_image_size(1520u32, 840u32, 0.0, 0.0, .Contain)
+    assert fw3 == 760.0 && fh3 == 420.0
+    let (fw4, fh4) = fit_plugin_image_size(400u32, 400u32, 760.0, 400.0, .Contain)
+    assert fw4 == 400.0 && fh4 == 400.0
+
+    s.plugin_image_textures.insert("com.demo.ui::im2", (ui.ImageId { raw: 9u32 }, 760u32, 400u32, "hash"))
+    s.settings_sec = .Plugins
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     w.close()
 }

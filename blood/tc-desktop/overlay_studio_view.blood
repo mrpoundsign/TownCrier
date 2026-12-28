@@ -551,8 +551,22 @@ fn draw_plugin_widget_style_fields(s: DesktopState, widget_key: str, mut v: ui.V
                 }
             }
         } else if (ft == "button") {
-            tc_kit.btn(mut v, "pbt_${fi}", f.label, .Secondary, .Some(.Play), f.disabled,
-                .InvokePluginWidgetAction { plugin_uuid: pw.plugin_uuid.clone(), widget_id: pw.widget_id.clone(), action_key: f.key.clone() })
+            if (f.disabled) {
+                let dis_st = v.style(ui.Style {
+                    bg: .Some(tc_kit.inset())
+                    border_w: 1.0
+                    border: .Some(tc_kit.border_subtle())
+                    radius: 6.0
+                    pad: ui.Insets.xy(11.0, 6.0)
+                })
+                v.row("pbt_${fi}", ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(dis_st)) { mut v =>
+                    tc_kit.draw_icon(mut v, "ic", .Play, 13.5, tc_kit.faint())
+                    v.text("lb", f.label, tc_kit.st_faint(mut v))
+                }
+            } else {
+                tc_kit.btn(mut v, "pbt_${fi}", f.label, .Secondary, .Some(.Play), false,
+                    .InvokePluginWidgetAction { plugin_uuid: pw.plugin_uuid.clone(), widget_id: pw.widget_id.clone(), action_key: f.key.clone() })
+            }
         } else if (ft == "info" || ft == "link") {
             v.text("pi_${fi}", "${f.label}: ${cur_v}", muted_st)
         } else {
