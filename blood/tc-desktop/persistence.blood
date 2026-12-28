@@ -20,6 +20,16 @@ pub struct PersistedPlatform {
     pub speak_names_mode: str = "global"
     pub speak_emotes_mode: str = "global"
     pub speak_platform_mode: str = "global"
+    pub read_mode: str = "all"
+    pub read_prefix: str = "!tts"
+    pub read_roles: str = "broadcaster,mod,vip,subscriber"
+    pub speed_override: f32 = 0.0
+    pub pitch_override: f32 = 0.0
+    pub min_alert_amount: f64 = 0.0
+    pub tpl_sub: str = ""
+    pub tpl_cheer: str = ""
+    pub tpl_raid: str = ""
+    pub tpl_follow: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -120,12 +130,16 @@ pub struct DesktopPersistedConfig {
     pub twitch_channel: str = ""
     pub twitch_username: str = ""
     pub twitch_oauth: str = ""
+    pub twitch_bot_username: str = ""
     pub youtube_channel: str = ""
     pub kick_channel: str = ""
     pub tiktok_ws_url: str = "ws://127.0.0.1:21213"
     pub obs_host: str = "127.0.0.1"
     pub obs_port: u16 = 4455
     pub obs_password: str = ""
+    pub obs_tts_input: str = ""
+    pub obs_mic_input: str = ""
+    pub obs_mic_sync_enabled: bool = true
     pub server_port: u16 = 8765
     pub overlay_token: str = "tc-blood-overlay"
     pub overlay_chat_x: f32 = 0.05

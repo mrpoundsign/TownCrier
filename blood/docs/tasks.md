@@ -153,28 +153,28 @@
 *Goal: Rock-solid live platform ingestion with TLS 1.2/1.3, EventSub/OAuth, auto-reconnect, per-platform settings, moderation, and real OBS v5 bidirectional sync.*
 
 ### P3.1 — Auto-Reconnect Supervisor & RFC 6455 WebSocket over `tc_tls`
-- [ ] Add reusable exponential backoff supervisor (`1s → 30s`, instant cancel on disconnect/quit) shared by Twitch, YouTube, Kick, TikTok, and OBS.
-- [ ] Add RFC 6455 WebSocket client framing (handshake, masking, ping/pong, close, fragmented frames) directly over `tc_tls.TlsStream` so TLS 1.2 endpoints work on both Linux OpenSSL 3 and Windows Schannel.
+- [x] Add reusable exponential backoff supervisor (`1s → 30s`, instant cancel on disconnect/quit) shared by Twitch, YouTube, Kick, TikTok, and OBS.
+- [x] Add RFC 6455 WebSocket client framing (handshake, masking, ping/pong, close, fragmented frames) directly over `tc_tls.TlsStream` so TLS 1.2 endpoints work on both Linux OpenSSL 3 and Windows Schannel.
 
 ### P3.2 — Kick, YouTube & TikTok Live Parity
-- [ ] Migrate `blood/tc-platforms/kick_live.blood:96` off `http.WsConn` onto `tc_tls` WebSocket; preserve `emote_spans` and parse raids/subs cleanly.
-- [ ] Fix `blood/tc-platforms/youtube_live.blood` to parse real SuperChat `amount` + `currency` (remove hardcoded `1.0 USD`), SuperStickers, memberships, and custom emoji spans.
-- [ ] Wire `TikTokGiftDedup` + `"like"` event parsing into `blood/tc-platforms/tiktok_live.blood` and sync `likes_mode_idx` (`Off / Ticker / Feed`) to `LiveServerState`.
+- [x] Migrate `blood/tc-platforms/kick_live.blood:96` off `http.WsConn` onto `tc_tls` WebSocket; preserve `emote_spans` and parse raids/subs cleanly.
+- [x] Fix `blood/tc-platforms/youtube_live.blood` to parse real SuperChat `amount` + `currency` (remove hardcoded `1.0 USD`), SuperStickers, memberships, and custom emoji spans.
+- [x] Wire `TikTokGiftDedup` + `"like"` event parsing into `blood/tc-platforms/tiktok_live.blood` and sync `likes_mode_idx` (`Off / Ticker / Feed`) to `LiveServerState`.
 
 ### P3.3 — Twitch EventSub WebSocket & OAuth Device Code
-- [ ] Implement Twitch OAuth Device Code browser login storing tokens in `tc-secrets` (dual broadcaster + bot accounts optional).
-- [ ] Implement Twitch EventSub WebSocket (`wss://eventsub.wss.twitch.tv/ws` over `tc_tls`): follows, subs, resubs, giftsubs, cheers, raids, Channel Points redemptions, keepalive timeout, and `session_reconnect`.
-- [ ] Parse IRC `emotes=` tag in `blood/tc-platforms/lib.blood` and add basic Helix outbound chat + moderation (delete/timeout/ban).
+- [x] Implement Twitch OAuth Device Code browser login storing tokens in `tc-secrets` (dual broadcaster + bot accounts optional).
+- [x] Implement Twitch EventSub WebSocket (`wss://eventsub.wss.twitch.tv/ws` over `tc_tls`): follows, subs, resubs, giftsubs, cheers, raids, Channel Points redemptions, keepalive timeout, and `session_reconnect`.
+- [x] Parse IRC `emotes=` tag in `blood/tc-platforms/lib.blood` and add basic Helix outbound chat + moderation (delete/timeout/ban).
 
 ### P3.4 — Per-Platform Settings Pages, Header Badges & Outbound Chat / Moderation
-- [ ] Make header platform tiles clickable multi-state status indicators (green/amber/red/gray) with hover tooltips, jumping straight to `Settings → Platforms → <Platform>`.
-- [ ] Split Settings Platforms card into 4 dedicated platform sub-pages with D42 tri-state inheritance, Read Rules (All/Prefix/Role/Paid), Alert Templates + min thresholds, and per-platform Voice/Speed/Pitch override.
-- [ ] Add inline multi-platform **Send Chat** bar and click-username **Moderation Menu** (Delete/Timeout/Ban/Add Bot/Assign Voice) in Dashboard & Logs.
+- [x] Make header platform tiles clickable multi-state status indicators (green/amber/red/gray) with hover tooltips, jumping straight to `Settings → Platforms → <Platform>`.
+- [x] Split Settings Platforms card into 4 dedicated platform sub-pages with D42 tri-state inheritance, Read Rules (All/Prefix/Role/Paid), Alert Templates + min thresholds, and per-platform Voice/Speed/Pitch override.
+- [x] Add inline multi-platform **Send Chat** bar and click-username **Moderation Menu** (Delete/Timeout/Ban/Add Bot/Assign Voice) in Dashboard & Logs.
 
 ### P3.5 — OBS WebSocket v5 Handshake, Events & Bidirectional Mic-Mute Sync
-- [ ] Fix `blood/tc-obs/live.blood`: wait for and verify `op=2` Identified before reporting connected; change `eventSubscriptions` from `33` to `2047` (`Inputs=8` included).
-- [ ] Parse `op=5` events (`CurrentProgramSceneChanged`, `StreamStateChanged`, `RecordStateChanged`, `InputMuteStateChanged`, `InputNameChanged`, `InputRemoved`) and sync live OBS state to UI (replacing optimistic booleans and hardcoded `"TownCrier TTS"` / `"Mic/Aux"` names).
-- [ ] Wire `MuteSyncState` live into the mic & subtitles pipeline (fail-open on OBS disconnect, temporary manual override indicator in header `Mic` button) + auto-reconnect; pass Phase 3 Linux/Windows gate.
+- [x] Fix `blood/tc-obs/live.blood`: wait for and verify `op=2` Identified before reporting connected; change `eventSubscriptions` from `33` to `2047` (`Inputs=8` included).
+- [x] Parse `op=5` events (`CurrentProgramSceneChanged`, `StreamStateChanged`, `RecordStateChanged`, `InputMuteStateChanged`, `InputNameChanged`, `InputRemoved`) and sync live OBS state to UI (replacing optimistic booleans and hardcoded `"TownCrier TTS"` / `"Mic/Aux"` names).
+- [x] Wire `MuteSyncState` live into the mic & subtitles pipeline (fail-open on OBS disconnect, temporary manual override indicator in header `Mic` button) + auto-reconnect; pass Phase 3 Linux/Windows gate.
 
 ---
 

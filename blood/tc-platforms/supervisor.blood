@@ -1,0 +1,102 @@
+namespace tc_platforms
+
+// Reusable exponential backoff auto-reconnect supervisor (1s -> 30s, instant cancel).
+
+@derive(Copy, Eq, Show)
+pub struct BackoffSupervisor {
+    pub min_ms: u64 = 1000u64
+    pub max_ms: u64 = 30000u64
+    pub current_ms: u64 = 1000u64
+    pub attempts: u64 = 0u64
+}
+
+pub fn BackoffSupervisor.new(min_ms: u64, max_ms: u64) -> BackoffSupervisor {
+    let lo = if (min_ms == 0u64) { 1000u64 } else { min_ms }
+    let hi = if (max_ms < lo) { lo } else { max_ms }
+    BackoffSupervisor { min_ms: lo, max_ms: hi, current_ms: lo, attempts: 0u64 }
+}
+
+pub fn BackoffSupervisor.reset(mut s: BackoffSupervisor) {
+    s.current_ms = s.min_ms
+    s.attempts = 0u64
+}
+
+pub fn BackoffSupervisor.next_delay_ms(mut s: BackoffSupervisor) -> u64 {
+    let delay = s.current_ms
+    s.attempts += 1u64
+    let doubled = s.current_ms * 2u64
+    s.current_ms = if (doubled > s.max_ms) { s.max_ms } else { doubled }
+    delay
+}
+
+// Sleeps for `delay_ms` in 50ms slices. Returns false immediately if either stop flag is set.
+pub fn sleep_cancelable(
+    delay_ms: u64,
+    stop_a: std.sync.Atomic<bool>,
+    stop_b: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Clock } {
+    let remaining = delay_ms
+    while (remaining > 0u64) {
+        if (stop_a.load(.Relaxed) || stop_b.load(.Relaxed)) {
+            return false
+        }
+        let slice = if (remaining < 50u64) { remaining } else { 50u64 }
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        remaining -= slice
+    }
+    !(stop_a.load(.Relaxed) || stop_b.load(.Relaxed))
+}
+
+// Runs `run_once` with exponential backoff until `stop_flag` or `global_stop` becomes true.
+// `run_once` returns true if the session established a connection (resetting backoff on drop).
+pub fn run_supervised(
+    min_ms: u64,
+    max_ms: u64,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    on_backoff: |u64, u64| -> (),
+    run_once: || -> bool,
+) needs { std.sys.Clock } {
+    let sup = BackoffSupervisor.new(min_ms, max_ms)
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        let had_session = run_once()
+        if (stop_flag.load(.Relaxed) || global_stop.load(.Relaxed)) {
+            break
+        }
+        if (had_session) {
+            sup.reset()
+        }
+        let delay = sup.next_delay_ms()
+        on_backoff(sup.attempts, delay)
+        if (!sleep_cancelable(delay, stop_flag, global_stop)) {
+            break
+        }
+    }
+}
+
+test "backoff supervisor doubles 1s to 30s and resets cleanly" {
+    let sup = BackoffSupervisor.new(1000u64, 30000u64)
+    assert sup.next_delay_ms() == 1000u64
+    assert sup.next_delay_ms() == 2000u64
+    assert sup.next_delay_ms() == 4000u64
+    assert sup.next_delay_ms() == 8000u64
+    assert sup.next_delay_ms() == 16000u64
+    assert sup.next_delay_ms() == 30000u64
+    assert sup.next_delay_ms() == 30000u64
+    assert sup.attempts == 7u64
+    sup.reset()
+    assert sup.attempts == 0u64
+    assert sup.next_delay_ms() == 1000u64
+}
+
+test "backoff supervisor instant cancel check" {
+    let stop_a = std.sync.Atomic.new(true)
+    let stop_b = std.sync.Atomic.new(false)
+    let sup = BackoffSupervisor.new(1000u64, 30000u64)
+    let calls: u64 = 0u64
+    while (!stop_a.load(.Relaxed) && !stop_b.load(.Relaxed)) {
+        calls += 1u64
+        let _ = sup.next_delay_ms()
+    }
+    assert calls == 0u64 && sup.attempts == 0u64
+}

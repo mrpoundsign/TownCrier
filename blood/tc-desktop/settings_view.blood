@@ -67,36 +67,87 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     }
                 }
                 .Platforms => {
-                    tc_kit.card(mut v, "pl_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                        tc_kit.card_header(mut v, "ph_h", "Live Streaming Platforms", "Twitch IRC/OAuth, YouTube InnerTube, Kick Pusher, TikTok Bridge") { mut _v => () }
-                        for i in 0..s.platforms.len() {
-                            let pl = s.platforms[i]
-                            let hint = match (pl.id) {
-                                "twitch" => "Twitch channel (e.g. mrpoundsign)"
-                                "youtube" => "YouTube @handle, live URL, or 11-char video ID"
-                                "kick" => "Kick slug, URL, or slug#chatroom_id"
-                                _ => "TikTok WS bridge URL (e.g. ws://127.0.0.1:21213)"
+                    let sel_pi = if (s.selected_platform_idx < s.platforms.len()) { s.selected_platform_idx } else { 0u64 }
+                    let plat_tabs: [str; 4] = ["Twitch", "YouTube", "Kick", "TikTok"]
+                    tc_kit.card(mut v, "pl_nav_card", .Fill, .Hug, 8.0, 12.0) { mut v =>
+                        v.row("pn_r", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            tc_kit.segments(mut v, "ptabs", plat_tabs, sel_pi) { idx => DesktopMsg.PickPlatformSubpage(idx) }
+                            v.space()
+                            if (sel_pi < s.platforms.len()) {
+                                let p0 = s.platforms[sel_pi]
+                                let st_bg = if (p0.conn_state == 2u8) { tc_kit.green_bg() } else if (p0.conn_state == 1u8) { tc_kit.amber_bg() } else if (p0.conn_state == 3u8) { tc_kit.red_bg() } else { tc_kit.inset() }
+                                let st_fg = if (p0.conn_state == 2u8) { tc_kit.green_bright() } else if (p0.conn_state == 1u8) { tc_kit.amber() } else if (p0.conn_state == 3u8) { tc_kit.red() } else { tc_kit.muted() }
+                                let st_bd = if (p0.conn_state == 2u8) { tc_kit.green_border() } else if (p0.conn_state == 1u8) { tc_kit.amber_border() } else if (p0.conn_state == 3u8) { tc_kit.red_dark() } else { tc_kit.border() }
+                                tc_kit.badge(mut v, "p_st_b", p0.status_text, st_bg, st_fg, .Some(st_bd), true)
                             }
-                            tc_kit.well(mut v, "pl_${i}", .Fill, 8.0) { mut v =>
-                                v.row("pt", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                    tc_kit.badge(mut v, "pb", tc_kit.platform_label(pl.id), if (pl.connected) { tc_kit.platform_color(pl.id) } else { tc_kit.card_bg() }, tc_kit.white(), if (pl.connected) { .None } else { .Some(tc_kit.border()) }, false)
-                                    v.text("pst", pl.status_text, if (pl.connected) { accent_st } else { muted_st })
-                                    v.space()
-                                    tc_kit.btn(mut v, "pconn", if (pl.connected) { "Disconnect" } else { "Connect Live" }, if (pl.connected) { .Secondary } else { .Primary }, .Some(.Plug), false, .TogglePlatformConnect(i))
+                        }
+                    }
+                    if (sel_pi < s.platforms.len()) {
+                        let pl = s.platforms[sel_pi]
+                        let hint = match (pl.id) {
+                            "twitch" => "Twitch channel (e.g. mrpoundsign)"
+                            "youtube" => "YouTube @handle, live URL, or 11-char video ID"
+                            "kick" => "Kick slug, URL, or slug#chatroom_id"
+                            _ => "TikTok WS bridge URL (e.g. ws://127.0.0.1:21213)"
+                        }
+                        tc_kit.card(mut v, "pl_conn_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                            tc_kit.card_header(mut v, "ph_c", "${pl.label} Connection & Account", "Auto-reconnect enabled (1s -> 30s backoff) · Secrets in OS keyring") { mut v =>
+                                tc_kit.btn(mut v, "pconn", if (pl.connected) { "Disconnect" } else { "Connect Live" }, if (pl.connected) { .Secondary } else { .Primary }, .Some(.Plug), false, .TogglePlatformConnect(sel_pi))
+                            }
+                            tc_kit.text_input(mut v, "pch", hint, pl.channel, .Fill) { move t => DesktopMsg.SetPlatformChannel(sel_pi, t) }
+                            if (pl.id == "twitch") {
+                                v.row("tw_oauth_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    tc_kit.btn(mut v, "tw_dev", "Sign in with Twitch (Device Code)", .Primary, .Some(.Plug), false, .StartTwitchOAuth(false))
+                                    tc_kit.btn(mut v, "tw_bdev", "Sign in Bot Account", .Secondary, .Some(.Bot), false, .StartTwitchOAuth(true))
                                 }
-                                tc_kit.text_input(mut v, "pch", hint, pl.channel, .Fill) { move t => DesktopMsg.SetPlatformChannel(i, t) }
-                                if (pl.id == "twitch") {
-                                    v.row("tw_auth", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                        tc_kit.text_input(mut v, "tw_u", "Bot username (optional, outbound chat)", pl.username, .Fill) { move t => DesktopMsg.SetPlatformUsername(i, t) }
-                                        tc_kit.secret_input(mut v, "tw_o", "OAuth token (optional, chat:edit)", pl.oauth_token, s.reveal_twitch_oauth, .Fill, { move t => DesktopMsg.SetPlatformOauth(i, t) }, .ToggleRevealTwitchOauth, .ClearTwitchOauth)
+                                if (!s.twitch_oauth_status.is_empty()) {
+                                    tc_kit.well(mut v, "tw_oa_w", .Fill, 4.0) { mut v =>
+                                        v.text("tw_oa_st", s.twitch_oauth_status, accent_st)
                                     }
                                 }
-                                v.row("po", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                    tc_kit.btn(mut v, "psn", "Names: ${d42_mode_label(pl.speak_names_mode)}", if (pl.speak_names_mode == "global") { .Secondary } else { .Primary }, .None, false, .CyclePlatformNamesMode(i))
-                                    tc_kit.btn(mut v, "pse", "Emotes: ${d42_mode_label(pl.speak_emotes_mode)}", if (pl.speak_emotes_mode == "global") { .Secondary } else { .Primary }, .None, false, .CyclePlatformEmotesMode(i))
-                                    tc_kit.btn(mut v, "psp", "Platform Tag: ${d42_mode_label(pl.speak_platform_mode)}", if (pl.speak_platform_mode == "global") { .Secondary } else { .Primary }, .None, false, .CyclePlatformTagMode(i))
+                                v.row("tw_auth", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    tc_kit.text_input(mut v, "tw_u", "Username (auto-filled on sign-in)", pl.username, .Fill) { move t => DesktopMsg.SetPlatformUsername(sel_pi, t) }
+                                    tc_kit.secret_input(mut v, "tw_o", "OAuth token (optional, chat:edit)", pl.oauth_token, s.reveal_twitch_oauth, .Fill, { move t => DesktopMsg.SetPlatformOauth(sel_pi, t) }, .ToggleRevealTwitchOauth, .ClearTwitchOauth)
                                 }
                             }
+                            if (pl.id == "tiktok") {
+                                let lk_opts: [str; 3] = ["Off", "Ticker Only", "Show in Feed"]
+                                v.row("tt_lk", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    v.text("tt_lkl", "Like Events:", body_st)
+                                    tc_kit.segments(mut v, "tt_lks", lk_opts, s.likes_mode_idx) { idx => DesktopMsg.PickLikesMode(idx) }
+                                }
+                            }
+                        }
+                        tc_kit.card(mut v, "pl_rules_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                            tc_kit.card_header(mut v, "pr_h", "${pl.label} Rules & Voice Override (D42)", "Override global chat rules, read gating, or voice per platform") { mut _v => () }
+                            v.row("po", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                tc_kit.btn(mut v, "psn", "Names: ${d42_mode_label(pl.speak_names_mode)}", if (pl.speak_names_mode == "global") { .Secondary } else { .Primary }, .None, false, .CyclePlatformNamesMode(sel_pi))
+                                tc_kit.btn(mut v, "pse", "Emotes: ${d42_mode_label(pl.speak_emotes_mode)}", if (pl.speak_emotes_mode == "global") { .Secondary } else { .Primary }, .None, false, .CyclePlatformEmotesMode(sel_pi))
+                                tc_kit.btn(mut v, "psp", "Platform Tag: ${d42_mode_label(pl.speak_platform_mode)}", if (pl.speak_platform_mode == "global") { .Secondary } else { .Primary }, .None, false, .CyclePlatformTagMode(sel_pi))
+                            }
+                            let rm_opts: [str; 4] = ["All Chat", "Prefix Only", "Roles Only", "Paid Only"]
+                            let rm_idx: u64 = if (pl.read_mode == "prefix") { 1u64 } else if (pl.read_mode == "roles") { 2u64 } else if (pl.read_mode == "paid") { 3u64 } else { 0u64 }
+                            v.row("rm_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                v.text("rm_l", "Read Rule:", body_st)
+                                tc_kit.segments(mut v, "rm_seg", rm_opts, rm_idx) { idx => DesktopMsg.SetPlatformReadMode(sel_pi, idx) }
+                                if (pl.read_mode == "prefix") {
+                                    tc_kit.text_input(mut v, "rm_pfx", "!tts", pl.read_prefix, .Fixed { pt: 140.0 }) { move t => DesktopMsg.SetPlatformReadPrefix(sel_pi, t) }
+                                }
+                            }
+                            tc_kit.text_input(mut v, "pv_o", "Voice override (empty = global default)", pl.default_voice, .Fill) { move t => DesktopMsg.SetPlatformVoiceOverride(sel_pi, t) }
+                            v.row("pv_sp", ui.Box.row(20.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                                let spd_lbl = if (pl.speed_override <= 0.0) { "Speed: Global" } else { "Speed: ${pl.speed_override}x" }
+                                tc_kit.slider(mut v, "pspd", spd_lbl, pl.speed_override, 0.0, 2.0, 0.05, 250.0) { val => DesktopMsg.SetPlatformSpeedOverride(sel_pi, val) }
+                                tc_kit.slider(mut v, "ppch", "Pitch Offset: ${pl.pitch_override.to_i32()} st", pl.pitch_override, -12.0, 12.0, 1.0, 250.0) { val => DesktopMsg.SetPlatformPitchOverride(sel_pi, val) }
+                            }
+                        }
+                        tc_kit.card(mut v, "pl_tpl_card", .Fill, .Hug, 8.0, 14.0) { mut v =>
+                            tc_kit.card_header(mut v, "pt_h", "${pl.label} Alert Templates & Thresholds", "Vars: {user} {amount} {count} {months} {message} (empty = default)") { mut _v => () }
+                            tc_kit.text_input(mut v, "pmin", "Min alert amount (0 = all)", "${pl.min_alert_amount.to_i64()}", .Fixed { pt: 220.0 }) { move t => DesktopMsg.SetPlatformMinAlert(sel_pi, t) }
+                            tc_kit.text_input(mut v, "tsub", "Sub / Resub / GiftSub template...", pl.tpl_sub, .Fill) { move t => DesktopMsg.SetPlatformTplSub(sel_pi, t) }
+                            tc_kit.text_input(mut v, "tchr", "Cheer / SuperChat / Gift template...", pl.tpl_cheer, .Fill) { move t => DesktopMsg.SetPlatformTplCheer(sel_pi, t) }
+                            tc_kit.text_input(mut v, "trd", "Raid / Host template...", pl.tpl_raid, .Fill) { move t => DesktopMsg.SetPlatformTplRaid(sel_pi, t) }
+                            tc_kit.text_input(mut v, "tfl", "Follow / Redemption template...", pl.tpl_follow, .Fill) { move t => DesktopMsg.SetPlatformTplFollow(sel_pi, t) }
                         }
                     }
                 }

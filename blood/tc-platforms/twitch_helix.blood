@@ -1,0 +1,117 @@
+namespace tc_platforms
+
+// Twitch Helix REST helpers for outbound chat, user resolution, and moderation (delete/timeout/ban).
+
+pub const TWITCH_HELIX_BASE: str = "https://api.twitch.tv/helix"
+
+fn clean_bearer(tok: str) -> str {
+    let t = tok.trim()
+    if (t.starts_with("oauth:")) { t[6..t.len()].clone() } else { t }
+}
+
+fn json_escape_helix(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b == '"') { out.push_str("\\\"") }
+        else if (b == '\\') { out.push_str("\\\\") }
+        else if (b == '\n') { out.push_str("\\n") }
+        else if (b == '\r') { out.push_str("\\r") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_helix_chat_body(broadcaster_id: str, sender_id: str, message: str) -> str {
+    let bid = json_escape_helix(broadcaster_id)
+    let sid = json_escape_helix(sender_id)
+    let msg = json_escape_helix(message)
+    "{\"broadcaster_id\":\"${bid}\",\"sender_id\":\"${sid}\",\"message\":\"${msg}\"}"
+}
+
+pub fn build_helix_ban_body(target_user_id: str, duration_sec: i64, reason: str) -> str {
+    let uid = json_escape_helix(target_user_id)
+    let r = json_escape_helix(reason.trim())
+    if (duration_sec > 0 && !r.is_empty()) {
+        "{\"data\":{\"user_id\":\"${uid}\",\"duration\":${duration_sec},\"reason\":\"${r}\"}}"
+    } else if (duration_sec > 0) {
+        "{\"data\":{\"user_id\":\"${uid}\",\"duration\":${duration_sec}}}"
+    } else if (!r.is_empty()) {
+        "{\"data\":{\"user_id\":\"${uid}\",\"reason\":\"${r}\"}}"
+    } else {
+        "{\"data\":{\"user_id\":\"${uid}\"}}"
+    }
+}
+
+pub fn parse_helix_user_id(raw_json: str) -> Result<str, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let id = cur.field("data").index(0).field("id").as_str() catch { _ => return .Err("user not found") }
+    if (id.is_empty()) { return .Err("empty user id") }
+    .Ok(id)
+}
+
+pub fn helix_resolve_user_id(client_id: str, token: str, login: str) -> Result<str, str> needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let clean = std.text.ascii_lower_str(login.trim())
+    if (clean.starts_with("#")) { clean = clean[1..clean.len()].trim() }
+    if (clean.starts_with("@")) { clean = clean[1..clean.len()].trim() }
+    let url = "${TWITCH_HELIX_BASE}/users?login=${clean}"
+    let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\n"
+    let resp = tc_tls.https_request("GET", url, hdrs, "", 8000)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("Helix users HTTP ${resp.status}")
+    }
+    parse_helix_user_id(resp.body)
+}
+
+pub fn helix_send_chat(client_id: str, token: str, broadcaster_id: str, sender_id: str, message: str) -> Result<(), str> needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let body = build_helix_chat_body(broadcaster_id, sender_id, message)
+    let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
+    let resp = tc_tls.https_request("POST", "${TWITCH_HELIX_BASE}/chat/messages", hdrs, body, 8000)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("Helix send chat HTTP ${resp.status}: ${resp.body}")
+    }
+    .Ok(())
+}
+
+pub fn helix_delete_message(client_id: str, token: str, broadcaster_id: str, moderator_id: str, message_id: str) -> Result<(), str> needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let url = "${TWITCH_HELIX_BASE}/moderation/chat?broadcaster_id=${broadcaster_id}&moderator_id=${moderator_id}&message_id=${message_id}"
+    let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\n"
+    let resp = tc_tls.https_request("DELETE", url, hdrs, "", 8000)?
+    if (resp.status != 204 && resp.status != 200) {
+        return .Err("Helix delete HTTP ${resp.status}: ${resp.body}")
+    }
+    .Ok(())
+}
+
+pub fn helix_ban_or_timeout(
+    client_id: str,
+    token: str,
+    broadcaster_id: str,
+    moderator_id: str,
+    target_user_id: str,
+    duration_sec: i64,
+    reason: str,
+) -> Result<(), str> needs { tc_tls.TlsSys } {
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let url = "${TWITCH_HELIX_BASE}/moderation/bans?broadcaster_id=${broadcaster_id}&moderator_id=${moderator_id}"
+    let body = build_helix_ban_body(target_user_id, duration_sec, reason)
+    let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
+    let resp = tc_tls.https_request("POST", url, hdrs, body, 8000)?
+    if (resp.status != 200 && resp.status != 204) {
+        return .Err("Helix ban HTTP ${resp.status}: ${resp.body}")
+    }
+    .Ok(())
+}
+
+test "twitch helix builders and user parser" {
+    let cb = build_helix_chat_body("1", "2", "hello \"chat\"")
+    assert cb.contains("\"broadcaster_id\":\"1\"") && cb.contains("hello \\\"chat\\\"")
+    let tb = build_helix_ban_body("99", 60, "spam")
+    assert tb.contains("\"duration\":60") && tb.contains("\"reason\":\"spam\"")
+    let bb = build_helix_ban_body("99", 0, "")
+    assert bb == "{\"data\":{\"user_id\":\"99\"}}"
+    assert parse_helix_user_id("{\"data\":[{\"id\":\"42\",\"login\":\"alice\"}]}") == .Ok("42")
+}

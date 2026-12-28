@@ -1,7 +1,10 @@
 namespace tc_obs
 
 // Live OBS WebSocket v5 client using http.WsConn.
-// Performs Hello -> SHA-256 Auth -> Identify -> GetSceneList, and executes scene/mute commands.
+// Performs Hello (op=0) -> SHA-256 Auth -> Identify (op=1, eventSubscriptions=2047)
+//   -> VERIFY Identified (op=2) -> GetSceneList / GetInputList / GetStreamStatus / GetRecordStatus.
+// Parses op=5 events for scenes, streaming, recording, input mute, rename, and removal.
+// Includes exponential backoff auto-reconnect (1s -> 15s, instant cancel).
 
 @derive(Eq, Show)
 pub struct ObsLiveConfig {
@@ -17,7 +20,20 @@ pub enum ObsCommand {
     ToggleRecord
     ToggleStream
     RefreshScenes
+    RefreshInputs
     Disconnect
+}
+
+@derive(Eq, Show)
+pub enum ObsEvent {
+    SceneList { scenes: Vec<str>, current_scene: str }
+    InputList(Vec<str>)
+    CurrentProgramSceneChanged(str)
+    StreamStateChanged(bool)
+    RecordStateChanged(bool)
+    InputMuteStateChanged { input_name: str, muted: bool }
+    InputNameChanged { old_name: str, new_name: str }
+    InputRemoved(str)
 }
 
 pub fn parse_obs_hello_auth(raw: [u8]) -> Option<(str, str)> {
@@ -56,13 +72,109 @@ pub fn extract_scene_names_from_json(raw: str) -> Vec<str> {
     out
 }
 
-pub fn run_obs_live(
+pub fn extract_input_names_from_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let needle = "\"inputName\":\""
+    let pos: u64 = 0
+    while (pos < raw.len()) {
+        let hit: Option<u64> = try { .Some(raw.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = hit else { break }
+        let start = idx + needle.len()
+        let end_opt: Option<u64> = try { .Some(raw.find_from("\"", start)?) } catch { NotFound { .. } => .None }
+        let .Some(end_idx) = end_opt else { break }
+        let name = raw[start..end_idx].clone()
+        if (!name.is_empty() && !out.contains(name)) {
+            out.push(name)
+        }
+        pos = end_idx + 1
+    }
+    out
+}
+
+pub fn parse_obs_message(raw: str) -> Option<ObsEvent> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let op = (cur.field("op").as_u64() catch { _ => return .None }).to_i64()
+    if (op == OP_EVENT) {
+        let d = cur.field("d") catch { _ => return .None }
+        let etype = d.field("eventType").as_str() catch { _ => return .None }
+        let ed = d.field("eventData") catch { _ => return .None }
+        if (etype == "CurrentProgramSceneChanged") {
+            let sc = ed.field("sceneName").as_str() catch { _ => return .None }
+            return .Some(.CurrentProgramSceneChanged(sc))
+        }
+        if (etype == "StreamStateChanged") {
+            let act = ed.field("outputActive").as_bool() catch { _ => return .None }
+            return .Some(.StreamStateChanged(act))
+        }
+        if (etype == "RecordStateChanged") {
+            let act = ed.field("outputActive").as_bool() catch { _ => return .None }
+            return .Some(.RecordStateChanged(act))
+        }
+        if (etype == "InputMuteStateChanged") {
+            let nm = ed.field("inputName").as_str() catch { _ => return .None }
+            let mu = ed.field("inputMuted").as_bool() catch { _ => return .None }
+            return .Some(.InputMuteStateChanged { input_name: nm, muted: mu })
+        }
+        if (etype == "InputNameChanged") {
+            let old_n = ed.field("oldInputName").as_str() catch { _ => return .None }
+            let new_n = ed.field("inputName").as_str() catch { _ => return .None }
+            return .Some(.InputNameChanged { old_name: old_n, new_name: new_n })
+        }
+        if (etype == "InputRemoved") {
+            let nm = ed.field("inputName").as_str() catch { _ => return .None }
+            return .Some(.InputRemoved(nm))
+        }
+        return .None
+    }
+    if (op == OP_REQUEST_RESPONSE) {
+        let d = cur.field("d") catch { _ => return .None }
+        let rtype = d.field("requestType").as_str() catch { _ => "" }
+        let rd = d.field("responseData") catch { _ => return .None }
+        if (rtype == "GetSceneList" || raw.contains("\"scenes\"")) {
+            let scenes = extract_scene_names_from_json(raw)
+            let cur_sc = rd.field("currentProgramSceneName").as_str() catch { _ => "" }
+            if (scenes.len() > 0) {
+                return .Some(.SceneList { scenes: scenes, current_scene: cur_sc })
+            }
+        }
+        if (rtype == "GetInputList" || raw.contains("\"inputs\"")) {
+            let inputs = extract_input_names_from_json(raw)
+            if (inputs.len() > 0) {
+                return .Some(.InputList(inputs))
+            }
+        }
+        if (rtype == "GetStreamStatus") {
+            let act = rd.field("outputActive").as_bool() catch { _ => return .None }
+            return .Some(.StreamStateChanged(act))
+        }
+        if (rtype == "GetRecordStatus") {
+            let act = rd.field("outputActive").as_bool() catch { _ => return .None }
+            return .Some(.RecordStateChanged(act))
+        }
+    }
+    .None
+}
+
+fn sleep_obs_cancel(delay_ms: u64, stop_a: std.sync.Atomic<bool>, stop_b: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+    let rem = delay_ms
+    while (rem > 0u64) {
+        if (stop_a.load(.Relaxed) || stop_b.load(.Relaxed)) { return false }
+        let sl = if (rem < 50u64) { rem } else { 50u64 }
+        std.sys.Clock.sleep(std.time.millis(sl.to_i64()))
+        rem -= sl
+    }
+    !(stop_a.load(.Relaxed) || stop_b.load(.Relaxed))
+}
+
+fn run_obs_session_once(
     cfg: ObsLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
     cmd_rx: std.sync.Channel<ObsCommand>,
     on_status: |bool, str| -> (),
-    on_scenes: |Vec<str>| -> (),
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    on_event: |ObsEvent| -> (),
+) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    // Returns (had_session, manual_disconnect).
     let url = "ws://${cfg.host.trim()}:${cfg.port}"
     on_status(false, "Connecting to OBS at ${url}...")
     let ws = http.WsConn.connect(url, [], .None, http.WsDialConfig {
@@ -72,7 +184,7 @@ pub fn run_obs_live(
     }) catch {
         err => {
             on_status(false, "OBS offline (${url}): ${err}")
-            return
+            return (false, false)
         }
     }
     let closed_cleanly = false
@@ -112,30 +224,74 @@ pub fn run_obs_live(
         on_status(false, "OBS handshake timeout")
         closed_cleanly = true
         http.WsConn.abort(move ws)
-        return
+        return (false, false)
     }
 
-    // 2. Send op=1 Identify
+    // 2. Send op=1 Identify (eventSubscriptions = 2047 including Inputs=8)
     let id_json = build_identify_json(1, auth_resp)
     ws.send_text(id_json.trim(), http.read_deadline(std.sys.Clock.now(), 2000u64)) catch {
         err => {
             on_status(false, "OBS identify failed: ${err}")
             closed_cleanly = true
             http.WsConn.abort(move ws)
-            return
+            return (false, false)
         }
     }
 
-    // 3. Request scenes
+    // 3. WAIT FOR AND VERIFY op=2 Identified before reporting connected!
+    let ident_dl = http.read_deadline(std.sys.Clock.now(), 4000u64)
+    let got_identified = false
+    for _ in 0..10 {
+        let ev_opt: Option<http.WsEvent> = try {
+            ws.next_event(ident_dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            err => {
+                on_status(false, "OBS auth rejected: ${err}")
+                closed_cleanly = true
+                http.WsConn.abort(move ws)
+                return (false, false)
+            }
+        }
+        if (ev_opt is .Some(ev)) {
+            match (ev) {
+                .Message(m) => {
+                    if (m is .Text(txt)) {
+                        if (parse_obs_op(std.bytes.of_str(txt).view_of()) == OP_IDENTIFIED) {
+                            got_identified = true
+                            break
+                        }
+                    }
+                }
+                .Closed(_) => {
+                    on_status(false, "OBS authentication failed (closed)")
+                    closed_cleanly = true
+                    http.WsConn.abort(move ws)
+                    return (false, false)
+                }
+                _ => ()
+            }
+        }
+    }
+    if (!got_identified) {
+        on_status(false, "OBS did not confirm Identified (op=2)")
+        closed_cleanly = true
+        http.WsConn.abort(move ws)
+        return (false, false)
+    }
+
+    // 4. Hydrate scenes, inputs, stream status, and record status
     let req_seq: u64 = 1
-    let scenes_req = build_request_json("GetSceneList", "req-${req_seq}", "{}")
-    req_seq += 1
-    ws.send_text(scenes_req.trim(), http.read_deadline(std.sys.Clock.now(), 2000u64)) catch { _ => () }
+    let dl_init = http.read_deadline(std.sys.Clock.now(), 2000u64)
+    for rt in ["GetSceneList", "GetInputList", "GetStreamStatus", "GetRecordStatus"] {
+        let msg = build_request_json(rt, "req-${req_seq}", "{}")
+        req_seq += 1
+        ws.send_text(msg.trim(), dl_init) catch { _ => () }
+    }
     on_status(true, "OBS connected (${url})")
 
-    // 4. Event + command loop
-    while (!stop_flag.load(.Relaxed)) {
-        // Drain queued commands
+    // 5. Event + command loop
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
         for _ in 0..8 {
             match (cmd_rx.try_recv()) {
                 .Ok(cmd) => {
@@ -163,11 +319,15 @@ pub fn run_obs_live(
                             let msg = build_request_json("GetSceneList", rid, "{}")
                             ws.send_text(msg.trim(), dl) catch { _ => () }
                         }
+                        .RefreshInputs => {
+                            let msg = build_request_json("GetInputList", rid, "{}")
+                            ws.send_text(msg.trim(), dl) catch { _ => () }
+                        }
                         .Disconnect => {
                             closed_cleanly = true
                             http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
                             on_status(false, "OBS disconnected")
-                            return
+                            return (true, true)
                         }
                     }
                 }
@@ -183,18 +343,15 @@ pub fn run_obs_live(
                 on_status(false, "OBS disconnected: ${err}")
                 closed_cleanly = true
                 http.WsConn.abort(move ws)
-                return
+                return (true, false)
             }
         }
         if (ev_opt is .Some(ev)) {
             match (ev) {
                 .Message(m) => {
                     if (m is .Text(txt)) {
-                        if (txt.contains("\"scenes\"") && txt.contains("\"sceneName\"")) {
-                            let scenes = extract_scene_names_from_json(txt)
-                            if (scenes.len() > 0) {
-                                on_scenes(scenes)
-                            }
+                        if (parse_obs_message(txt) is .Some(obs_ev)) {
+                            on_event(obs_ev)
                         }
                     }
                 }
@@ -202,7 +359,7 @@ pub fn run_obs_live(
                     on_status(false, "OBS closed connection")
                     closed_cleanly = true
                     http.WsConn.abort(move ws)
-                    return
+                    return (true, false)
                 }
                 _ => ()
             }
@@ -211,19 +368,54 @@ pub fn run_obs_live(
     closed_cleanly = true
     http.WsConn.close(move ws, http.WsClose.normal(), 1000u64)
     on_status(false, "OBS disconnected")
+    (true, true)
 }
 
-test "obs hello auth and scene list extractors" {
+pub fn run_obs_live(
+    cfg: ObsLiveConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    global_stop: std.sync.Atomic<bool>,
+    cmd_rx: std.sync.Channel<ObsCommand>,
+    on_status: |bool, str| -> (),
+    on_event: |ObsEvent| -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let delay_ms: u64 = 1000u64
+    while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
+        let (had_session, manual) = run_obs_session_once(cfg, stop_flag, global_stop, cmd_rx, on_status, on_event)
+        if (manual || stop_flag.load(.Relaxed) || global_stop.load(.Relaxed)) {
+            break
+        }
+        if (had_session) {
+            delay_ms = 1000u64
+        }
+        on_status(false, "OBS reconnecting in ${delay_ms / 1000u64}s...")
+        if (!sleep_obs_cancel(delay_ms, stop_flag, global_stop)) {
+            break
+        }
+        delay_ms = if (delay_ms * 2u64 > 15000u64) { 15000u64 } else { delay_ms * 2u64 }
+    }
+}
+
+test "obs identify uses 2047 and parses op=5 events and op=7 responses" {
+    let idj = build_identify_json(1, .None)
+    assert idj.contains("\"eventSubscriptions\":2047")
+
     let hello = "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.3.0\",\"authentication\":{\"challenge\":\"chal\",\"salt\":\"slt\"}}}"
     let hb = std.bytes.of_str(hello)
     assert parse_obs_op(hb.view_of()) == 0
-    let .Some((s, c)) = parse_obs_hello_auth(hb.view_of()) else {
-        assert false
-        return
-    }
+    let .Some((s, c)) = parse_obs_hello_auth(hb.view_of()) else { assert false; return }
     assert s == "slt" && c == "chal"
 
-    let sl = "{\"op\":7,\"d\":{\"responseData\":{\"scenes\":[{\"sceneName\":\"Main\"},{\"sceneName\":\"BRB\"}]}}}"
-    let names = extract_scene_names_from_json(sl)
-    assert names == ["Main", "BRB"]
+    let sl = "{\"op\":7,\"d\":{\"requestType\":\"GetSceneList\",\"responseData\":{\"currentProgramSceneName\":\"BRB\",\"scenes\":[{\"sceneName\":\"Main\"},{\"sceneName\":\"BRB\"}]}}}"
+    assert parse_obs_message(sl) == .Some(.SceneList { scenes: ["Main", "BRB"], current_scene: "BRB" })
+
+    let il = "{\"op\":7,\"d\":{\"requestType\":\"GetInputList\",\"responseData\":{\"inputs\":[{\"inputName\":\"GoXLR Mic\"},{\"inputName\":\"TownCrier TTS\"}]}}}"
+    assert parse_obs_message(il) == .Some(.InputList(["GoXLR Mic", "TownCrier TTS"]))
+
+    assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"CurrentProgramSceneChanged\",\"eventData\":{\"sceneName\":\"Gaming\"}}}") == .Some(.CurrentProgramSceneChanged("Gaming"))
+    assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"StreamStateChanged\",\"eventData\":{\"outputActive\":true}}}") == .Some(.StreamStateChanged(true))
+    assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"RecordStateChanged\",\"eventData\":{\"outputActive\":false}}}") == .Some(.RecordStateChanged(false))
+    assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"InputMuteStateChanged\",\"eventData\":{\"inputName\":\"GoXLR Mic\",\"inputMuted\":true}}}") == .Some(.InputMuteStateChanged { input_name: "GoXLR Mic", muted: true })
+    assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"InputNameChanged\",\"eventData\":{\"oldInputName\":\"Mic\",\"inputName\":\"Desk Mic\"}}}") == .Some(.InputNameChanged { old_name: "Mic", new_name: "Desk Mic" })
+    assert parse_obs_message("{\"op\":5,\"d\":{\"eventType\":\"InputRemoved\",\"eventData\":{\"inputName\":\"Old Mic\"}}}") == .Some(.InputRemoved("Old Mic"))
 }

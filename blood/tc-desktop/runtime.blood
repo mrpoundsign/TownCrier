@@ -64,6 +64,9 @@ pub enum RuntimeCmd {
     ConnectTwitch { channel: str, username: str, oauth_token: str }
     DisconnectTwitch
     SendTwitchChat(str)
+    StartTwitchDeviceOAuth { is_bot: bool }
+    ModerateUser { platform: str, action: str, event_id: str, user_id: str, user: str, duration_sec: i64, reason: str, channel: str, oauth_token: str }
+    SendPlatformChat { platform: str, channel: str, text: str, oauth_token: str }
     ConnectYouTube { channel_or_url: str }
     DisconnectYouTube
     ConnectKick { channel: str }
@@ -126,7 +129,10 @@ pub enum BackendEvent {
     ModelDownloadProgress { id: str, status: str, done: bool, ok: bool }
     LocalModelsStatus { vad_ok: bool, stt_installed: Vec<str>, tts_installed: Vec<str>, gpus: Vec<str> }
     ObsStatus { connected: bool, detail: str }
-    ObsScenes(Vec<str>)
+    ObsEvent(tc_obs.ObsEvent)
+    TwitchDeviceCodeReady { user_code: str, verify_uri: str, is_bot: bool }
+    TwitchOAuthComplete { ok: bool, login: str, user_id: str, access_token: str, is_bot: bool, detail: str }
+    ModerationResult { ok: bool, detail: str }
     PluginsScanned(Vec<tc_pluginhost.DiscoveredPlugin>)
     PluginKvLoaded { value: str }
     LogsReloaded(Vec<FeedEntry>)
@@ -1410,6 +1416,142 @@ pub fn run_tts_worker(
                         if (!init_cfg.events_db_path.is_empty()) {
                             let v = load_plugin_kv_in_db(init_cfg.events_db_path, plugin_id, key) ?? "(none)"
                             push_ev(ev_tx, .PluginKvLoaded { value: v })
+                        }
+                    }
+                    .StartTwitchDeviceOAuth { is_bot } => {
+                        let scopes = if (is_bot) { tc_platforms.TWITCH_BOT_SCOPES } else { tc_platforms.TWITCH_DEFAULT_SCOPES }
+                        match (tc_platforms.start_device_code_flow(tc_platforms.TWITCH_CLIENT_ID, scopes)) {
+                            .Ok(dc) => {
+                                push_ev(ev_tx, .TwitchDeviceCodeReady {
+                                    user_code: dc.user_code.clone()
+                                    verify_uri: dc.verification_uri.clone()
+                                    is_bot: is_bot
+                                })
+                                if (dc.verification_uri.starts_with("https://")) {
+                                    if (std.os.target() == .Windows) {
+                                        let args: [str; 4] = ["/C", "start", "", dc.verification_uri.clone()]
+                                        let _ = tc_proc.run_capture("cmd.exe", args, 256u64, 3000)
+                                    } else {
+                                        let args: [str; 1] = [dc.verification_uri.clone()]
+                                        if (tc_proc.run_capture("wslview", args, 256u64, 3000) is .None) {
+                                            let _ = tc_proc.run_capture("xdg-open", args, 256u64, 3000)
+                                        }
+                                    }
+                                }
+                                let poll_s = if (dc.interval < 3) { 3u64 } else { dc.interval.to_u64() }
+                                let max_polls: u64 = 60u64
+                                for _pi in 0..max_polls {
+                                    if (stop_flag.load(.Relaxed)) { break }
+                                    std.sys.Clock.sleep(std.time.millis((poll_s * 1000u64).to_i64()))
+                                    match (tc_platforms.poll_device_token(tc_platforms.TWITCH_CLIENT_ID, dc.device_code)) {
+                                        .Pending => continue
+                                        .SlowDown => { poll_s += 2u64; continue }
+                                        .Authorized(toks) => {
+                                            let key_tok = if (is_bot) { tc_secrets.KEY_TWITCH_BOT_OAUTH } else { tc_secrets.KEY_TWITCH_OAUTH }
+                                            let key_ref = if (is_bot) { tc_secrets.KEY_TWITCH_BOT_REFRESH } else { tc_secrets.KEY_TWITCH_REFRESH }
+                                            let _ = tc_secrets.set_secret(key_tok, toks.access_token)
+                                            if (!toks.refresh_token.is_empty()) {
+                                                let _ = tc_secrets.set_secret(key_ref, toks.refresh_token)
+                                            }
+                                            let v_res = tc_platforms.validate_oauth_token(toks.access_token)
+                                            let (uid, login) = match (v_res) {
+                                                .Ok(u) => (u.user_id, u.login)
+                                                .Err(_) => ("", "")
+                                            }
+                                            if (is_bot) {
+                                                if (!login.is_empty()) { let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_BOT_LOGIN, login) }
+                                            } else {
+                                                if (!uid.is_empty()) { let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_USER_ID, uid) }
+                                                if (!login.is_empty()) { let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_USER_LOGIN, login) }
+                                            }
+                                            push_ev(ev_tx, .TwitchOAuthComplete {
+                                                ok: true, login: login.clone(), user_id: uid
+                                                access_token: toks.access_token, is_bot: is_bot
+                                                detail: "Signed in as @${login}"
+                                            })
+                                            break
+                                        }
+                                        .Denied(e) => {
+                                            push_ev(ev_tx, .TwitchOAuthComplete {
+                                                ok: false, login: "", user_id: "", access_token: "", is_bot: is_bot
+                                                detail: "OAuth denied: ${e}"
+                                            })
+                                            break
+                                        }
+                                        .Expired => {
+                                            push_ev(ev_tx, .TwitchOAuthComplete {
+                                                ok: false, login: "", user_id: "", access_token: "", is_bot: is_bot
+                                                detail: "Device code expired"
+                                            })
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            .Err(err) => {
+                                push_ev(ev_tx, .TwitchOAuthComplete {
+                                    ok: false, login: "", user_id: "", access_token: "", is_bot: is_bot
+                                    detail: "Device flow start failed: ${err}"
+                                })
+                            }
+                        }
+                    }
+                    .ModerateUser { platform, action, event_id, user_id, user, duration_sec, reason, channel, oauth_token } => {
+                        if (platform != "twitch") {
+                            push_ev(ev_tx, .ModerationResult { ok: false, detail: "Helix moderation currently supports Twitch (${platform})" })
+                        } else if (oauth_token.trim().is_empty()) {
+                            push_ev(ev_tx, .ModerationResult { ok: false, detail: "Sign in with Twitch OAuth first to moderate." })
+                        } else {
+                            let me_res = tc_platforms.validate_oauth_token(oauth_token)
+                            match (me_res) {
+                                .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: "Token invalid: ${e}" })
+                                .Ok(me) => {
+                                    let bid = match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, oauth_token, channel)) {
+                                        .Ok(id) => id
+                                        .Err(_) => me.user_id.clone()
+                                    }
+                                    if (action == "delete") {
+                                        match (tc_platforms.helix_delete_message(tc_platforms.TWITCH_CLIENT_ID, oauth_token, bid, me.user_id, event_id)) {
+                                            .Ok(()) => push_ev(ev_tx, .ModerationResult { ok: true, detail: "Deleted message from ${user}." })
+                                            .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: e })
+                                        }
+                                    } else {
+                                        let tid = if (!user_id.is_empty()) {
+                                            user_id.clone()
+                                        } else {
+                                            match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, oauth_token, user)) {
+                                                .Ok(id) => id
+                                                .Err(_) => ""
+                                            }
+                                        }
+                                        if (tid.is_empty()) {
+                                            push_ev(ev_tx, .ModerationResult { ok: false, detail: "Could not resolve user ID for ${user}" })
+                                        } else {
+                                            match (tc_platforms.helix_ban_or_timeout(tc_platforms.TWITCH_CLIENT_ID, oauth_token, bid, me.user_id, tid, duration_sec, reason)) {
+                                                .Ok(()) => {
+                                                    let lbl = if (duration_sec > 0) { "Timed out ${user} (${duration_sec}s)" } else { "Banned ${user}" }
+                                                    push_ev(ev_tx, .ModerationResult { ok: true, detail: lbl })
+                                                }
+                                                .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: e })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .SendPlatformChat { platform, channel, text, oauth_token } => {
+                        if (platform == "twitch" && !oauth_token.trim().is_empty() && !text.trim().is_empty()) {
+                            if (tc_platforms.validate_oauth_token(oauth_token) is .Ok(me)) {
+                                let bid = match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, oauth_token, channel)) {
+                                    .Ok(id) => id
+                                    .Err(_) => me.user_id.clone()
+                                }
+                                match (tc_platforms.helix_send_chat(tc_platforms.TWITCH_CLIENT_ID, oauth_token, bid, me.user_id, text.trim())) {
+                                    .Ok(()) => push_toast(ev_tx, "Sent chat to #${channel}", false)
+                                    .Err(e) => push_toast(ev_tx, "Chat send failed: ${e}", true)
+                                }
+                            }
                         }
                     }
                     .ClearAudioQueue => {

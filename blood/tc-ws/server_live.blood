@@ -22,6 +22,8 @@ pub struct LiveServerState {
     pub overlay_chat_w: f32 = 0.38
     pub actions_summary: Vec<(str, str)> = []
     pub recent_feed: Vec<OverlayFeedItem> = []
+    pub tiktok_likes_mode: u64 = 0
+    pub tiktok_total_likes: u64 = 0
 }
 
 @derive(Eq, Show)

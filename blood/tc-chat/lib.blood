@@ -62,6 +62,7 @@ pub struct Event {
     pub user_id: str = ""
     pub user_name: str = ""
     pub display_name: str = ""
+    pub roles: Vec<str> = []
     pub text: str = ""
     pub emote_spans: Vec<EmoteSpan> = []
     pub amount: f64 = 0.0
