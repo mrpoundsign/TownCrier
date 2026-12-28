@@ -202,10 +202,21 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.btn(mut v, "mic_tog", if (s.mic_muted) { "Enable Mic" } else { "Mute Mic" }, if (s.mic_muted) { .Primary } else { .Secondary }, .Some(if (s.mic_muted) { .MicOff } else { .Mic }), false, .ToggleMicMute)
                         }
                         let mic_opts: Vec<str> = if (s.mic_sources.len() > 0) { s.mic_sources.clone() } else { ["default"] }
-                        v.row("mic_top", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.dropdown(mut v, "mic_dd", mic_opts.view_of(), s.selected_mic_idx, s.open_mic_dd, 280.0, .ToggleMicDd) { idx => DesktopMsg.PickMicSource(idx) }
-                            v.text("mm_lbl", "Live Mic Level:", muted_st)
+                        v.row("mic_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            tc_kit.dropdown(mut v, "mic_dd", mic_opts.view_of(), s.selected_mic_idx, s.open_mic_dd, 250.0, .ToggleMicDd) { idx => DesktopMsg.PickMicSource(idx) }
+                            tc_kit.btn(mut v, "mic_ref", "", .Secondary, .Some(.Refresh), false, .RefreshAudioSinks)
+                            v.space()
+                            tc_kit.badge(
+                                mut v, "vad_b",
+                                if (s.mic_vad_speaking) { "SPEAKING" } else { "IDLE" },
+                                if (s.mic_vad_speaking) { tc_kit.green_bg() } else { tc_kit.inset() },
+                                if (s.mic_vad_speaking) { tc_kit.green_bright() } else { tc_kit.muted() },
+                                .Some(if (s.mic_vad_speaking) { tc_kit.green_border() } else { tc_kit.border() }),
+                                true,
+                            )
                             tc_kit.vu_meter(mut v, "mic_meter", s.mic_level, 190.0, 14.0)
+                            let db_lbl = if (s.mic_db <= -59.5) { "-∞ dB" } else { "${s.mic_db.to_i32()} dB" }
+                            v.text("mic_db", db_lbl, tc_kit.st_mono_muted(mut v))
                         }
                         let vad_labels: [str; 3] = ["Off", "Duck Audio (25%)", "Pause Speech"]
                         tc_kit.segments(mut v, "vadm", vad_labels, s.vad_mode_idx) { idx => DesktopMsg.PickVadMode(idx) }
