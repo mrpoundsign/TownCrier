@@ -49,6 +49,50 @@ pub fn build_oauth_authorize_url(p: OAuthAuthorizeParams) -> str {
     "${p.base_url}?response_type=code&client_id=${p.client_id}&redirect_uri=${p.redirect_uri}&scope=${p.scope}&state=${p.state}&code_challenge=${p.challenge}&code_challenge_method=S256"
 }
 
+fn is_valid_tiktok_handle(s: str) -> bool {
+    if (s.is_empty()) { return false }
+    let has_non_digit = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.') {
+            has_non_digit = true
+        } else if (c >= '0' && c <= '9') {
+            ()
+        } else {
+            return false
+        }
+    }
+    has_non_digit
+}
+
+/// Returns the canonical web profile URL for a platform user (mirrors Go pkg/platform/profile.go).
+pub fn platform_profile_url(platform: str, username: str, user_id: str) -> str {
+    let plat = std.text.ascii_lower_str(platform.trim())
+    let clean_u = username.trim()
+    while (clean_u.starts_with("@")) {
+        clean_u = clean_u[1..clean_u.len()].trim()
+    }
+    let uid = user_id.trim()
+    if (plat == "twitch") {
+        if (!clean_u.is_empty()) { return "https://www.twitch.tv/${form_encode(clean_u)}" }
+        if (!uid.is_empty()) { return "https://www.twitch.tv/${form_encode(uid)}" }
+    } else if (plat == "kick") {
+        if (!clean_u.is_empty()) { return "https://kick.com/${form_encode(clean_u)}" }
+        if (!uid.is_empty()) { return "https://kick.com/${form_encode(uid)}" }
+    } else if (plat == "tiktok") {
+        if (is_valid_tiktok_handle(clean_u)) {
+            return "https://www.tiktok.com/@${form_encode(clean_u)}"
+        }
+    } else if (plat == "youtube") {
+        if (uid.starts_with("UC") && uid.len() >= 20u64) {
+            return "https://www.youtube.com/channel/${form_encode(uid)}"
+        }
+        if (!clean_u.is_empty()) { return "https://www.youtube.com/@${form_encode(clean_u)}" }
+        if (!uid.is_empty()) { return "https://www.youtube.com/channel/${form_encode(uid)}" }
+    }
+    ""
+}
+
 // =========================================================================
 // Twitch IRC v3 PRIVMSG parser
 // =========================================================================
@@ -427,4 +471,14 @@ test "tiktok gift dedup suppresses duplicate streak frames" {
 test "youtube superchat is classified as paid event" {
     let ev = make_youtube_superchat("yt1", "Carol", "Love the stream!", 10.0, "USD")
     assert ev.is_paid_or_event()
+}
+
+test "platform_profile_url builds canonical links and guards tiktok handles" {
+    assert platform_profile_url("twitch", "@alice", "123") == "https://www.twitch.tv/alice"
+    assert platform_profile_url("kick", "bob", "") == "https://kick.com/bob"
+    assert platform_profile_url("tiktok", "@cool_user.1", "") == "https://www.tiktok.com/@cool_user.1"
+    assert platform_profile_url("tiktok", "123456789", "") == ""
+    assert platform_profile_url("tiktok", "Display Name", "") == ""
+    assert platform_profile_url("youtube", "Carol", "UC1234567890123456789012") == "https://www.youtube.com/channel/UC1234567890123456789012"
+    assert platform_profile_url("youtube", "@Carol", "short") == "https://www.youtube.com/@Carol"
 }

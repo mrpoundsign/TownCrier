@@ -27,10 +27,53 @@ pub struct BotConfig {
 
 @derive(std.Json, Eq, Show)
 pub struct LoggingConfig {
+    pub enabled: bool = true
+    pub log_stt: bool = true
+    pub log_stt_when_offline: bool = false
+    pub coalesce_stt: bool = true
+    pub backend: str = "sqlite"
+    pub db_path: str = ""
+    pub chat_retention_days: i64 = 30
+    pub event_retention_days: i64 = 90
+    pub session_resume_window_minutes: i64 = DEFAULT_SESSION_RESUME_WINDOW_MINUTES
+    pub chat_scale: i64 = 100
+    pub chat_scroll_direction: str = "down"
+    pub summary_position: str = "top"
+    pub animate_emotes: bool = true
+    pub show_chat_input: bool = false
+    pub group_consecutive_messages: bool = false
+    pub use_chat_overlay_style: bool = true
+    pub log_style_json: str = ""
     pub level: str = "info"
-    pub log_stt_transcripts: bool = false
+    pub log_stt_transcripts: bool = true
     pub max_file_mb: i64 = 10
-    pub max_backups: i64 = 3
+    pub max_backups: i64 = 5
+}
+
+pub fn LoggingConfig.should_log_stt(l: LoggingConfig, stream_is_live: bool) -> bool {
+    l.enabled && l.log_stt && (stream_is_live || l.log_stt_when_offline)
+}
+
+pub fn normalize_logging_config(mut l: LoggingConfig) {
+    if (l.backend.trim().is_empty()) {
+        l.backend = "sqlite"
+    }
+    if (l.chat_retention_days < 0) {
+        l.chat_retention_days = 0
+    }
+    if (l.event_retention_days < 0) {
+        l.event_retention_days = 0
+    }
+    if (l.session_resume_window_minutes <= 0) {
+        l.session_resume_window_minutes = DEFAULT_SESSION_RESUME_WINDOW_MINUTES
+    }
+    if (l.chat_scale < 50 || l.chat_scale > 300) {
+        l.chat_scale = 100
+    }
+    let dir = std.text.ascii_lower_str(l.chat_scroll_direction.trim())
+    l.chat_scroll_direction = if (dir == "up") { "up" } else { "down" }
+    let spos = std.text.ascii_lower_str(l.summary_position.trim())
+    l.summary_position = if (spos == "bottom") { "bottom" } else { "top" }
 }
 
 @derive(std.Json, Eq, Show)
@@ -83,11 +126,19 @@ pub struct FullConfig {
     pub spatial: SpatialAudioConfig = SpatialAudioConfig {}
     pub plugins: PluginsConfig = PluginsConfig {}
     pub subtitles: VoiceSubtitlesConfig = VoiceSubtitlesConfig {}
+    pub voice_detection: VoiceDetectionConfig = VoiceDetectionConfig {}
     pub backup: BackupConfig = BackupConfig {}
 }
 
 pub fn default_full_config() -> FullConfig {
     FullConfig {}
+}
+
+pub fn normalize_full_config(mut cfg: FullConfig) {
+    normalize_config(mut cfg.base)
+    normalize_logging_config(mut cfg.logging)
+    normalize_voice_detection_config(mut cfg.voice_detection)
+    cfg.remote.tts_models = normalize_remote_tts_models(cfg.remote.tts_models.view_of())
 }
 
 pub fn normalize_remote_tts_models(models: [str]) -> Vec<str> {
@@ -182,4 +233,34 @@ test "plugins sha256 trust pinning" {
     pc.pin_native("crowddj", "ABC123")
     assert pc.is_native_trusted("crowddj", "abc123")
     assert !pc.is_native_trusted("crowddj", "def456")
+}
+
+test "logging config defaults and stt logging gate" {
+    let full = default_full_config()
+    assert full.logging.enabled
+    assert full.logging.log_stt
+    assert !full.logging.log_stt_when_offline
+    assert full.logging.coalesce_stt
+    assert full.logging.chat_retention_days == 30
+    assert full.logging.event_retention_days == 90
+    assert full.logging.session_resume_window_minutes == 60
+    assert full.base.websocket.port == 8765
+    assert full.base.websocket.auth_token == ""
+
+    assert full.logging.should_log_stt(true)
+    assert !full.logging.should_log_stt(false)
+
+    full.logging.log_stt_when_offline = true
+    assert full.logging.should_log_stt(false)
+
+    full.logging.log_stt = false
+    assert !full.logging.should_log_stt(true)
+
+    full.logging.chat_retention_days = -5
+    full.logging.session_resume_window_minutes = 0
+    full.base.websocket.port = 0
+    normalize_full_config(mut full)
+    assert full.logging.chat_retention_days == 0
+    assert full.logging.session_resume_window_minutes == 60
+    assert full.base.websocket.port == 8765
 }

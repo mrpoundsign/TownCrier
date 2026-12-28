@@ -19,6 +19,9 @@ pub struct Session {
     pub obs_mute: tc_obs.MuteSyncState = tc_obs.MuteSyncState {}
     pub ws_state: tc_ws.ApiState = tc_ws.ApiState {}
     pub moderation: ModerationTracker = ModerationTracker {}
+    pub stt_coalescer: SttLogCoalescer = SttLogCoalescer.new()
+    pub tiktok_likes: TikTokLikeTracker = TikTokLikeTracker.new()
+    pub stream_sessions: StreamSessionManager = StreamSessionManager.new(tc_config.DEFAULT_SESSION_RESUME_WINDOW_MINUTES)
     pub tiktok_dedup: tc_platforms.TikTokGiftDedup = tc_platforms.TikTokGiftDedup {}
     pub processed_events: u64 = 0
     pub ignored_bot_events: u64 = 0

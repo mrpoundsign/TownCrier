@@ -6,6 +6,30 @@ namespace tc_config
 pub const CURRENT_VERSION: i64 = 2
 pub const MIN_PITCH_SEMITONES: f32 = -12.0
 pub const MAX_PITCH_SEMITONES: f32 = 12.0
+pub const DEFAULT_WEBSOCKET_HOST: str = "127.0.0.1"
+pub const DEFAULT_WEBSOCKET_PORT: i64 = 8765
+pub const DEFAULT_AUTH_TOKEN: str = ""
+pub const DEFAULT_VOICE_WAKE_WINDOW_SEC: i64 = 6
+pub const DEFAULT_SESSION_RESUME_WINDOW_MINUTES: i64 = 60
+
+pub fn normalize_websocket_port(port: i64) -> i64 {
+    if (port <= 0 || port > 65535) {
+        DEFAULT_WEBSOCKET_PORT
+    } else {
+        port
+    }
+}
+
+pub fn normalize_tiktok_likes_mode(mode: str) -> str {
+    let m = std.text.ascii_lower_str(mode.trim())
+    if (m == "feed") {
+        "feed"
+    } else if (m == "ticker") {
+        "ticker"
+    } else {
+        "off"
+    }
+}
 
 pub fn clamp_pitch_semitones(st: f32) -> f32 {
     if (st != st) {
@@ -26,11 +50,134 @@ pub fn clamp_pitch_semitones(st: f32) -> f32 {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct AudioOutputConfig {
+    pub id: str = ""
+    pub name: str = ""
+    pub device_id: str = ""
+    pub device_name: str = ""
+    pub volume: f32 = 1.0
+}
+
+@derive(std.Json, Eq, Show)
 pub struct AudioConfig {
     pub volume: f32 = 1.0
     pub output_device_id: str = ""
+    pub outputs: Vec<AudioOutputConfig> = []
     pub spatial_enabled: bool = false
     pub spatial_ambience: f32 = 0.25
+}
+
+pub fn normalize_audio_outputs(outputs: [AudioOutputConfig]) -> Vec<AudioOutputConfig> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<AudioOutputConfig> = []
+    let idx: u64 = 0u64
+    for raw in outputs {
+        idx += 1u64
+        let id = raw.id.trim()
+        let name = raw.name.trim()
+        let dev_id = raw.device_id.trim()
+        let dev_name = raw.device_name.trim()
+        if (id.is_empty() && name.is_empty()) {
+            continue
+        }
+        if (id.is_empty()) {
+            let cand = "out-${idx}"
+            let n: u64 = 1u64
+            while (seen.contains(std.text.ascii_lower_str(cand))) {
+                cand = "out-${idx}-${n}"
+                n += 1u64
+            }
+            id = cand
+        }
+        let low_id = std.text.ascii_lower_str(id)
+        if (seen.contains(low_id)) {
+            continue
+        }
+        let _ = seen.insert(low_id)
+        if (name.is_empty()) {
+            name = if (!dev_name.is_empty()) { dev_name.clone() } else { id.clone() }
+        }
+        let vol = if (raw.volume != raw.volume) {
+            1.0f32
+        } else if (raw.volume < 0.0f32) {
+            0.0f32
+        } else if (raw.volume > 1.0f32) {
+            1.0f32
+        } else {
+            raw.volume
+        }
+        out.push(AudioOutputConfig {
+            id: id
+            name: name
+            device_id: dev_id
+            device_name: dev_name
+            volume: vol
+        })
+    }
+    out
+}
+
+pub fn AudioConfig.find_audio_output(a: AudioConfig, id_or_name: str) -> Option<AudioOutputConfig> {
+    let clean = std.text.ascii_lower_str(id_or_name.trim())
+    if (clean.is_empty()) {
+        return .None
+    }
+    for o in a.outputs {
+        if (std.text.ascii_lower_str(o.id.trim()) == clean) {
+            return .Some(o.clone())
+        }
+    }
+    for o in a.outputs {
+        if (std.text.ascii_lower_str(o.name.trim()) == clean) {
+            return .Some(o.clone())
+        }
+    }
+    .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VoiceDetectionConfig {
+    pub enabled: Option<bool> = .None
+    pub wake_word: str = ""
+    pub wake_window_sec: i64 = DEFAULT_VOICE_WAKE_WINDOW_SEC
+    pub wake_sound_enabled: Option<bool> = .None
+    pub response_voice_id: str = ""
+    pub response_speed: f32 = 0.0
+    pub response_pitch: f32 = 0.0
+    pub response_output_id: str = ""
+}
+
+pub fn VoiceDetectionConfig.effective_wake_sound_enabled(vd: VoiceDetectionConfig) -> bool {
+    if (vd.wake_sound_enabled is .Some(v)) { v } else { true }
+}
+
+pub fn VoiceDetectionConfig.effective_wake_window_sec(vd: VoiceDetectionConfig) -> i64 {
+    if (vd.wake_window_sec <= 0) {
+        DEFAULT_VOICE_WAKE_WINDOW_SEC
+    } else if (vd.wake_window_sec < 2) {
+        2
+    } else if (vd.wake_window_sec > 30) {
+        30
+    } else {
+        vd.wake_window_sec
+    }
+}
+
+pub fn normalize_voice_detection_config(mut vd: VoiceDetectionConfig) {
+    vd.wake_word = vd.wake_word.trim()
+    if (vd.wake_window_sec != 0) {
+        vd.wake_window_sec = vd.effective_wake_window_sec()
+    }
+    vd.response_voice_id = vd.response_voice_id.trim()
+    vd.response_output_id = vd.response_output_id.trim()
+    if (vd.response_speed != vd.response_speed || vd.response_speed < 0.0f32) {
+        vd.response_speed = 0.0f32
+    } else if (vd.response_speed > 0.0f32 && vd.response_speed < 0.5f32) {
+        vd.response_speed = 0.5f32
+    } else if (vd.response_speed > 2.0f32) {
+        vd.response_speed = 2.0f32
+    }
+    vd.response_pitch = clamp_pitch_semitones(vd.response_pitch)
 }
 
 @derive(Copy, std.Json, Eq, Show)
@@ -53,10 +200,19 @@ pub struct TranslationConfig {
     pub min_confidence: f32 = 0.65
 }
 
-@derive(Copy, std.Json, Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct WebSocketConfig {
     pub enabled: bool = false
-    pub port: i64 = 18080
+    pub host: str = DEFAULT_WEBSOCKET_HOST
+    pub port: i64 = DEFAULT_WEBSOCKET_PORT
+    pub auth_token: str = DEFAULT_AUTH_TOKEN
+}
+
+pub fn normalize_websocket_config(mut ws: WebSocketConfig) {
+    let h = ws.host.trim()
+    ws.host = if (h.is_empty()) { DEFAULT_WEBSOCKET_HOST.clone() } else { h }
+    ws.port = normalize_websocket_port(ws.port)
+    ws.auth_token = ws.auth_token.trim()
 }
 
 @derive(std.Json, Eq, Show)
@@ -214,6 +370,13 @@ pub fn effective_chat_rules(cfg: Config, platform: str) -> EffectiveChatRules {
     res
 }
 
+pub fn normalize_config(mut cfg: Config) {
+    normalize_websocket_config(mut cfg.websocket)
+    cfg.audio.outputs = normalize_audio_outputs(cfg.audio.outputs.view_of())
+    cfg.tts.default_pitch = clamp_pitch_semitones(cfg.tts.default_pitch)
+    cfg.global_chat_rules.default_pitch = clamp_pitch_semitones(cfg.global_chat_rules.default_pitch)
+}
+
 pub fn save_config(path: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
     let encoded = std.json.encode(cfg)
     let tmp = "${path}.tmp"
@@ -226,7 +389,9 @@ pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoE
         return default_config()
     }
     let raw = std.sys.Fs.read_text(path)?
-    std.json.decode<Config>(raw)?
+    let cfg = std.json.decode<Config>(raw)?
+    normalize_config(mut cfg)
+    cfg
 }
 
 test "d42 platform overrides inherit and override global rules" {
@@ -287,4 +452,58 @@ test "atomic save and load isolated in MemFs" {
         assert loaded.audio.volume == 0.85
         assert loaded.websocket.port == 18080
     }
+}
+
+test "websocket defaults to port 8765 and empty auth token, normalizing 0 to 8765" {
+    let cfg = default_config()
+    assert cfg.websocket.port == 8765
+    assert cfg.websocket.host == "127.0.0.1"
+    assert cfg.websocket.auth_token == ""
+    assert normalize_websocket_port(0) == 8765
+    assert normalize_websocket_port(-10) == 8765
+    assert normalize_websocket_port(70000) == 8765
+    assert normalize_websocket_port(9001) == 9001
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/norm")?
+        let zero_cfg = default_config()
+        zero_cfg.websocket.port = 0
+        zero_cfg.websocket.host = "   "
+        save_config("/norm/config.json", zero_cfg)?
+        let loaded = load_config("/norm/config.json")?
+        assert loaded.websocket.port == 8765
+        assert loaded.websocket.host == "127.0.0.1"
+        assert loaded.websocket.auth_token == ""
+    }
+}
+
+test "audio outputs and voice detection normalization" {
+    let raw_outs: Vec<AudioOutputConfig> = [
+        AudioOutputConfig { id: "", name: "", device_id: "d0" }
+        AudioOutputConfig { id: "", name: "Headphones", device_id: "d1", volume: 1.5 }
+        AudioOutputConfig { id: "hp", name: "", device_id: "d2", device_name: "USB DAC", volume: -0.2 }
+        AudioOutputConfig { id: "HP", name: "Duplicate", device_id: "d3", volume: 0.5 }
+    ]
+    let norm = normalize_audio_outputs(raw_outs.view_of())
+    assert norm.len() == 2u64
+    assert norm[0].id == "out-2" && norm[0].name == "Headphones" && norm[0].volume == 1.0
+    assert norm[1].id == "hp" && norm[1].name == "USB DAC" && norm[1].volume == 0.0
+
+    let audio = AudioConfig { outputs: norm }
+    assert audio.find_audio_output("HP") is .Some(found) && found.device_id == "d2"
+    assert audio.find_audio_output("headphones") is .Some(found2) && found2.device_id == "d1"
+    assert audio.find_audio_output("missing") is .None
+
+    let vd = VoiceDetectionConfig {
+        wake_word: "  hey crier  "
+        wake_window_sec: 1
+        response_speed: 0.2
+        response_pitch: 25.0
+    }
+    assert vd.effective_wake_sound_enabled()
+    normalize_voice_detection_config(mut vd)
+    assert vd.wake_word == "hey crier"
+    assert vd.wake_window_sec == 2
+    assert vd.response_speed == 0.5
+    assert vd.response_pitch == 12.0
 }

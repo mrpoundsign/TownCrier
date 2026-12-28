@@ -1,10 +1,9 @@
 namespace tc_eventlog
 
 // Extended EventLog v4 features on pure-Blood bsqlite:
-// - Pure-Blood trigram inverted index (event_logs_trigrams) replacing C FTS5
+// - UTF-8 / CJK-safe pure-Blood trigram inverted index (event_logs_trigrams) replacing C FTS5
 // - Session end + list
-// - Filtered query (platform, kind, paid_only, limit)
-// - Moderation redaction (delete_message / ban_user)
+// - Moderation redaction (delete_message -> dropped_moderation)
 
 pub const TRIGRAM_SCHEMA_SQL: str = """
 CREATE TABLE IF NOT EXISTS event_logs_trigrams (
@@ -15,22 +14,33 @@ CREATE TABLE IF NOT EXISTS event_logs_trigrams (
 CREATE INDEX IF NOT EXISTS idx_trigrams_tg ON event_logs_trigrams(trigram);
 """
 
+fn lower_ascii_scalar(c: u32) -> u32 {
+    if (c >= 65u32 && c <= 90u32) { c + 32u32 } else { c }
+}
+
+/// Extracts unique 3-codepoint trigrams safely across ASCII, UTF-8 accented characters, CJK, and emoji.
 pub fn extract_trigrams(text: str) -> Vec<str> {
-    let norm = std.text.ascii_lower_str(text.trim())
+    let trimmed = text.trim()
+    let chars: Vec<u32> = []
+    for c in trimmed.chars() {
+        chars.push(lower_ascii_scalar(c))
+    }
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
-    if (norm.len() < 3) {
+    if (chars.len() < 3u64) {
         return out
     }
-    let i: u64 = 0
-    while (i + 3 <= norm.len()) {
-        // Slice safely on ASCII-safe boundaries; skip multi-byte mid-codepoint if invalid UTF-8
-        let tg = norm[i..i + 3].clone()
+    let i: u64 = 0u64
+    while (i + 3u64 <= chars.len()) {
+        let tg = ""
+        std.text.push_scalar(mut tg, chars[i])
+        std.text.push_scalar(mut tg, chars[i + 1u64])
+        std.text.push_scalar(mut tg, chars[i + 2u64])
         if (!seen.contains(tg)) {
             let _ = seen.insert(tg.clone())
             out.push(tg)
         }
-        i += 1
+        i += 1u64
     }
     out
 }
@@ -52,9 +62,15 @@ pub fn index_event_trigrams(mut db: bsqlite.Database, event_id: str, text: str) 
     }
 }
 
+pub fn reindex_event_trigrams(mut db: bsqlite.Database, event_id: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
+    let _ = db.exec_params("DELETE FROM event_logs_trigrams WHERE event_id = ?", del_p.view_of())?
+    index_event_trigrams(mut db, event_id, text)?
+}
+
 pub fn search_trigrams(mut db: bsqlite.Database, query: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let tgs = extract_trigrams(query)
-    if (tgs.len() == 0) {
+    if (tgs.len() == 0u64) {
         return search_events(mut db, query)?
     }
     // Intersect posting lists in Blood for exact trigram match.
@@ -65,8 +81,8 @@ pub fn search_trigrams(mut db: bsqlite.Database, query: str) -> Vec<str> needs {
         for i in 0..rs.len() {
             if (rs.cell(i, 0) is .Some(v)) {
                 if (v.as_str() is .Some(eid)) {
-                    let prev = counts.lookup(eid) ?? 0
-                    counts.insert(eid.clone(), prev + 1)
+                    let prev = counts.lookup(eid) ?? 0u64
+                    counts.insert(eid.clone(), prev + 1u64)
                 }
             }
         }
@@ -74,7 +90,7 @@ pub fn search_trigrams(mut db: bsqlite.Database, query: str) -> Vec<str> needs {
     let out: Vec<str> = []
     let need = tgs.len()
     for eid in counts.keys_view() {
-        if ((counts.lookup(eid) ?? 0) >= need) {
+        if ((counts.lookup(eid) ?? 0u64) >= need) {
             out.push(eid.clone())
         }
     }
@@ -82,9 +98,17 @@ pub fn search_trigrams(mut db: bsqlite.Database, query: str) -> Vec<str> needs {
 }
 
 pub fn redact_event_message(mut db: bsqlite.Database, event_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
-    let _ = db.exec_params("UPDATE event_logs SET raw_text = '[deleted]', spoken_text = '', outcome = 'moderated' WHERE id = ?", params.view_of())?
-    let _ = db.exec_params("DELETE FROM event_logs_trigrams WHERE event_id = ?", params.view_of())?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(OUTCOME_DROPPED_MODERATION)
+        bsqlite.OwnedVal.text("Deleted by moderator")
+        bsqlite.OwnedVal.text(event_id)
+    ]
+    let _ = db.exec_params(
+        "UPDATE event_logs SET raw_text = '[deleted]', spoken_text = '', spoken = 0, outcome = ?, outcome_detail = ? WHERE id = ?",
+        params.view_of(),
+    )?
+    let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
+    let _ = db.exec_params("DELETE FROM event_logs_trigrams WHERE event_id = ?", del_p.view_of()) catch { _ => 0 }
 }
 
 pub fn end_session(mut db: bsqlite.Database, session_id: i64, ended_at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -95,7 +119,7 @@ pub fn end_session(mut db: bsqlite.Database, session_id: i64, ended_at: i64) nee
     let _ = db.exec_params("UPDATE stream_sessions SET ended_at = ? WHERE id = ?", params.view_of())?
 }
 
-test "pure-blood trigram index replaces fts5 for substring search and redaction" {
+test "pure-blood trigram index replaces fts5 for substring search, CJK UTF-8 safety, and redaction" {
     provide { std.sys.MemFs } {
         let db = bsqlite.Database.open_memory_rw()?
         defer { bsqlite.Database.close(move db) }
@@ -112,16 +136,18 @@ test "pure-blood trigram index replaces fts5 for substring search and redaction"
 
         insert_event(mut db, EventRecord {
             id: "t2", session_id: sid, created_at: 1002, platform: "youtube", kind: "super_chat"
-            is_paid_event: true, user_name: "bob", raw_text: "great audio setup"
+            is_paid_event: true, user_name: "bob", raw_text: "great audio setup こんにちは世界"
             spoken_text: "bob says great audio setup", voice_id: "bm_george", outcome: "spoken"
         })?
-        index_event_trigrams(mut db, "t2", "bob great audio setup")?
+        index_event_trigrams(mut db, "t2", "bob great audio setup こんにちは世界")?
 
         assert search_trigrams(mut db, "fragil")? == ["t1"]
         assert search_trigrams(mut db, "audio")? == ["t2"]
+        assert search_trigrams(mut db, "こんにちは")? == ["t2"]
 
         redact_event_message(mut db, "t1")?
-        assert search_trigrams(mut db, "fragil")?.len() == 0
+        assert search_trigrams(mut db, "fragil")?.len() == 0u64
+        assert is_event_moderated(mut db, ["t1"])?
         end_session(mut db, sid, 5000)?
     }
 }

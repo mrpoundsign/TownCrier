@@ -1,0 +1,512 @@
+namespace tc_eventlog
+
+// Structured EventLog QueryFilter, EntryMatchesFilter (with show_stt platform-filter bypass),
+// AlertSummary monetization aggregation, and paginated SQLite querying mirroring Go internal/eventlog/model.go.
+
+@derive(Eq, Show)
+pub struct QueryFilter {
+    pub search: str = ""
+    pub user_query: str = ""
+    pub platform: str = ""
+    pub channel: str = ""
+    pub event_type: str = ""
+    pub outcome: str = ""
+    pub outcome_mode: str = ""
+    pub show_stt: bool = false
+    pub paid_only: bool = false
+    pub hide_bots: bool = false
+    pub exclude_moderated: bool = false
+    pub excluded_users: Vec<str> = []
+    pub session_id: i64 = 0
+    pub session_ids: Vec<i64> = []
+    pub from_ms: i64 = 0
+    pub to_ms: i64 = 0
+    pub limit: i64 = 100
+    pub offset: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct AlertSummary {
+    pub total_subs: i64 = 0
+    pub total_gift_subs: i64 = 0
+    pub total_bits: f64 = 0.0
+    pub total_diamonds: f64 = 0.0
+    pub total_jewels: f64 = 0.0
+    pub total_kicks: f64 = 0.0
+    pub super_chat_by_curr: Map<str, f64> = Map.new()
+    pub total_raids: i64 = 0
+    pub total_raid_viewers: i64 = 0
+    pub total_follows: i64 = 0
+    pub total_redemptions: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub entries: Vec<EventRecord> = []
+    pub total_count: i64 = 0
+    pub summary: AlertSummary = AlertSummary {}
+}
+
+pub fn AlertSummary.accumulate_row(
+    mut s: AlertSummary,
+    kind: str,
+    platform: str,
+    currency: str,
+    row_count: i64,
+    sum_amount: f64,
+    sum_count: i64,
+) {
+    let k = std.text.ascii_lower_str(kind.trim())
+    let plat = std.text.ascii_lower_str(platform.trim())
+    let curr = std.text.ascii_upper_str(currency.trim())
+    if (k == "sub" || k == "resub" || k == "sub_upgrade" || k == "membership") {
+        s.total_subs += row_count
+    } else if (k == "gift_sub" || k == "gift_membership") {
+        s.total_gift_subs += sum_count
+    } else if (k == "cheer") {
+        s.total_bits += sum_amount
+    } else if (k == "gift") {
+        let val = if (sum_amount > 0.0) { sum_amount } else { sum_count.to_f64() }
+        if (plat == "kick" || curr == "KICKS") {
+            s.total_kicks += val
+        } else if (plat == "youtube" || curr == "JEWELS" || curr == "JEWEL") {
+            s.total_jewels += val
+        } else if (plat == "tiktok" || curr == "DIAMONDS" || curr == "DIAMOND") {
+            s.total_diamonds += val
+        }
+    } else if (k == "super_chat" || k == "super_sticker" || k == "superchat" || k == "supersticker" || k == "charity_donation") {
+        let ckey = if (curr.is_empty()) { "USD" } else { curr }
+        let prev = s.super_chat_by_curr.lookup(ckey) ?? 0.0
+        s.super_chat_by_curr.insert(ckey, prev + sum_amount)
+    } else if (k == "raid") {
+        s.total_raids += row_count
+        s.total_raid_viewers += sum_count
+    } else if (k == "follow") {
+        s.total_follows += row_count
+    } else if (k == "redemption") {
+        s.total_redemptions += row_count
+    }
+}
+
+pub fn AlertSummary.add_record(mut s: AlertSummary, rec: EventRecord) {
+    let k = std.text.ascii_lower_str(rec.kind.trim())
+    if (k.is_empty() || k == "message" || k == "moderation" || k == "stt") {
+        return
+    }
+    let cnt = if (rec.count > 0) { rec.count } else { 1 }
+    s.accumulate_row(k, rec.platform, rec.currency, 1, rec.amount, cnt)
+}
+
+pub fn normalize_event_type_filter(event_type: str) -> str {
+    let et = std.text.ascii_lower_str(event_type.trim())
+    if (et.is_empty() || et == "all" || et == "all types") {
+        ""
+    } else if (et == "chat only" || et == "chat messages only" || et == "chat" || et == "message") {
+        "chat"
+    } else if (et == "alerts only" || et == "stream alerts & paid only" || et == "alerts") {
+        "alerts"
+    } else if (et == "follows" || et == "follow") {
+        "follow"
+    } else if (et == "subscriptions" || et == "subs & giftsubs" || et == "sub") {
+        "sub"
+    } else if (et == "cheers / gifts" || et == "cheers / super chats / gifts" || et == "cheer") {
+        "cheer"
+    } else if (et == "raids / hosts" || et == "raids" || et == "raid") {
+        "raid"
+    } else if (et == "redemptions" || et == "channel point redemptions" || et == "redemption") {
+        "redemption"
+    } else if (et == "moderation" || et == "moderation actions") {
+        "moderation"
+    } else if (et == "voice (stt)" || et == "stt" || et == "voice") {
+        "stt"
+    } else {
+        et
+    }
+}
+
+pub fn normalize_outcome_mode(outcome: str) -> str {
+    let o = std.text.ascii_lower_str(outcome.trim())
+    if (o.is_empty() || o == "all" || o == "all statuses" || o == "all events") {
+        "all"
+    } else if (o == "spoken only" || o == "spoken_only") {
+        "spoken_only"
+    } else if (o == "passed filters (spoken + queue-dropped)" || o == "passed filters (spoken + queued)" || o == "passed_filters") {
+        "passed_filters"
+    } else if (o == "dropped in queue (stale / panic / mod / skip)" || o == "dropped in queue (stale / panic / skipped)" || o == "dropped_queue") {
+        "dropped_queue"
+    } else if (o == "filtered out (bot / read rules / blocked)" || o == "filtered out (bots / rules / thresholds)" || o == "filtered_out") {
+        "filtered_out"
+    } else if (o == "moderation actions" || o == "moderation") {
+        "moderation"
+    } else {
+        ""
+    }
+}
+
+fn roles_contains_bot(roles_json: str) -> bool {
+    let roles: Vec<str> = std.json.decode<Vec<str>>(roles_json) catch { _ => [] }
+    for r in roles {
+        if (std.text.ascii_lower_str(r.trim()) == "bot") {
+            return true
+        }
+    }
+    false
+}
+
+fn is_user_excluded(rec: EventRecord, excluded_users: [str]) -> bool {
+    let e_plat = std.text.ascii_lower_str(rec.platform.trim())
+    let u_name = std.text.ascii_lower_str(strip_leading_at(rec.user_name))
+    let u_id = std.text.ascii_lower_str(strip_leading_at(rec.user_id))
+    for ex in excluded_users {
+        let ex_raw = std.text.ascii_lower_str(ex.trim())
+        if (ex_raw.is_empty()) { continue }
+        let colon_opt: Option<u64> = try { .Some(ex_raw.find(":")?) } catch { _ => .None }
+        if (colon_opt is .Some(ci)) {
+            let ex_plat = ex_raw[0..ci].trim()
+            let ex_user = strip_leading_at(ex_raw[(ci + 1u64)..ex_raw.len()].clone())
+            if (ex_user.is_empty()) { continue }
+            if (!ex_plat.is_empty() && ex_plat != "all" && ex_plat != "*" && ex_plat != e_plat) {
+                continue
+            }
+            if (ex_user == u_name || (!u_id.is_empty() && ex_user == u_id)) {
+                return true
+            }
+        } else {
+            let ex_clean = strip_leading_at(ex_raw)
+            if (!ex_clean.is_empty() && (ex_clean == u_name || (!u_id.is_empty() && ex_clean == u_id))) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates whether an EventRecord matches a QueryFilter.
+/// Mirrors Go internal/eventlog/model.go EntryMatchesFilter, including show_stt bypassing the platform filter.
+pub fn entry_matches_filter(rec: EventRecord, f: QueryFilter) -> bool {
+    if (f.session_ids.len() > 0u64) {
+        let hit = false
+        for sid in f.session_ids {
+            if (sid == rec.session_id) {
+                hit = true
+                break
+            }
+        }
+        if (!hit) { return false }
+    } else if (f.session_id > 0 && rec.session_id != f.session_id) {
+        return false
+    }
+
+    if (f.from_ms > 0 && rec.created_at < f.from_ms) {
+        return false
+    }
+    if (f.to_ms > 0 && rec.created_at > f.to_ms) {
+        return false
+    }
+
+    let kind_low = std.text.ascii_lower_str(rec.kind.trim())
+    let outcome_low = std.text.ascii_lower_str(rec.outcome.trim())
+
+    if (f.exclude_moderated) {
+        if (is_moderated_outcome(outcome_low) || kind_low == "moderation") {
+            return false
+        }
+    }
+
+    if (f.paid_only && !rec.is_paid_event) {
+        return false
+    }
+
+    let kf = normalize_event_type_filter(f.event_type)
+    let allow_stt = f.show_stt || kf == "stt"
+
+    let f_plat = std.text.ascii_lower_str(f.platform.trim())
+    if (!f_plat.is_empty() && f_plat != "all" && f_plat != "all platforms") {
+        let rec_plat = std.text.ascii_lower_str(rec.platform.trim())
+        if (rec_plat != f_plat) {
+            if (kind_low != "stt" || !allow_stt) {
+                return false
+            }
+        }
+    }
+
+    let f_chan = std.text.ascii_lower_str(f.channel.trim())
+    if (!f_chan.is_empty() && f_chan != "all") {
+        if (std.text.ascii_lower_str(rec.channel.trim()) != f_chan) {
+            return false
+        }
+    }
+
+    if (kf.is_empty()) {
+        if (kind_low == "stt" && !f.show_stt) {
+            return false
+        }
+    } else if (kf == "chat" || kf == "message") {
+        if (kind_low != "message" && (!f.show_stt || kind_low != "stt")) {
+            return false
+        }
+    } else if (kf == "alerts") {
+        if (kind_low == "message" || kind_low == "moderation" || kind_low == "stt" || kind_low.is_empty()) {
+            return false
+        }
+    } else if (kf == "follow") {
+        if (kind_low != "follow") { return false }
+    } else if (kf == "sub") {
+        let is_sub = kind_low == "sub" || kind_low == "resub" || kind_low == "gift_sub" ||
+            kind_low == "gift_redemption" || kind_low == "sub_upgrade" ||
+            kind_low == "membership" || kind_low == "gift_membership"
+        if (!is_sub) { return false }
+    } else if (kf == "cheer") {
+        let is_ch = kind_low == "cheer" || kind_low == "bits_badge_tier" || kind_low == "gift" ||
+            kind_low == "superchat" || kind_low == "supersticker" ||
+            kind_low == "super_chat" || kind_low == "super_sticker" || kind_low == "charity_donation"
+        if (!is_ch) { return false }
+    } else if (kf == "raid") {
+        if (kind_low != "raid") { return false }
+    } else if (kf == "redemption") {
+        if (kind_low != "redemption") { return false }
+    } else if (kf == "moderation") {
+        if (kind_low != "moderation") { return false }
+    } else if (kf == "stt") {
+        if (kind_low != "stt") { return false }
+    } else {
+        if (kind_low != kf) { return false }
+    }
+
+    let exact_outcome = std.text.ascii_lower_str(f.outcome.trim())
+    let mode_from_outcome = normalize_outcome_mode(f.outcome)
+    let eff_mode = if (!f.outcome_mode.trim().is_empty()) {
+        normalize_outcome_mode(f.outcome_mode)
+    } else {
+        mode_from_outcome
+    }
+
+    if (f.hide_bots && exact_outcome != OUTCOME_DROPPED_BOT) {
+        if (outcome_low == OUTCOME_DROPPED_BOT) { return false }
+        if (roles_contains_bot(rec.roles_json)) { return false }
+        if (is_user_excluded(rec, f.excluded_users.view_of())) { return false }
+    }
+
+    let uq = std.text.ascii_lower_str(f.user_query.trim())
+    if (!uq.is_empty()) {
+        let hit_u = std.text.ascii_lower_str(rec.user_id).contains(uq) ||
+            std.text.ascii_lower_str(rec.user_name).contains(uq) ||
+            std.text.ascii_lower_str(rec.display_name).contains(uq)
+        if (!hit_u) { return false }
+    }
+
+    let sq = std.text.ascii_lower_str(f.search.trim())
+    if (!sq.is_empty()) {
+        let hit_s = std.text.ascii_lower_str(rec.raw_text).contains(sq) ||
+            std.text.ascii_lower_str(rec.translated_text).contains(sq) ||
+            std.text.ascii_lower_str(rec.spoken_text).contains(sq) ||
+            std.text.ascii_lower_str(rec.item_name).contains(sq) ||
+            std.text.ascii_lower_str(rec.reward_title).contains(sq) ||
+            std.text.ascii_lower_str(rec.recipient).contains(sq) ||
+            (uq.is_empty() && (
+                std.text.ascii_lower_str(rec.user_name).contains(sq) ||
+                std.text.ascii_lower_str(rec.display_name).contains(sq)
+            ))
+        if (!hit_s) { return false }
+    }
+
+    if (!exact_outcome.is_empty() && mode_from_outcome.is_empty()) {
+        if (outcome_low != exact_outcome) {
+            return false
+        }
+    }
+
+    let eff_spoken = rec.spoken || outcome_low == OUTCOME_SPOKEN
+    let eff_passed = rec.passed_filters || eff_spoken || outcome_implies_passed_filters(outcome_low)
+    if (eff_mode == "spoken_only") {
+        return eff_spoken
+    } else if (eff_mode == "passed_filters") {
+        return eff_passed
+    } else if (eff_mode == "dropped_queue") {
+        return eff_passed && !eff_spoken && outcome_low != OUTCOME_QUEUED
+    } else if (eff_mode == "filtered_out") {
+        return !eff_passed && outcome_low != OUTCOME_MODERATION_EVENT && outcome_low != OUTCOME_STT
+    } else if (eff_mode == "moderation") {
+        return outcome_low == OUTCOME_MODERATION_EVENT || outcome_low == OUTCOME_DROPPED_MODERATION || outcome_low == "moderated"
+    }
+    true
+}
+
+fn scan_event_row(rs: bsqlite.RowSet, i: u64) -> EventRecord {
+    EventRecord {
+        id: cell_str(rs.cell(i, 0))
+        session_id: cell_i64(rs.cell(i, 1))
+        created_at: cell_i64(rs.cell(i, 2))
+        updated_at: cell_i64(rs.cell(i, 3))
+        platform: cell_str(rs.cell(i, 4))
+        channel: cell_str(rs.cell(i, 5))
+        kind: cell_str(rs.cell(i, 6))
+        is_paid_event: cell_i64(rs.cell(i, 7)) != 0
+        user_id: cell_str(rs.cell(i, 8))
+        user_name: cell_str(rs.cell(i, 9))
+        display_name: cell_str(rs.cell(i, 10))
+        avatar_url: cell_str(rs.cell(i, 11))
+        user_color: cell_str(rs.cell(i, 12))
+        roles_json: cell_str(rs.cell(i, 13))
+        raw_text: cell_str(rs.cell(i, 14))
+        translated_text: cell_str(rs.cell(i, 15))
+        source_lang: cell_str(rs.cell(i, 16))
+        spoken_text: cell_str(rs.cell(i, 17))
+        voice_id: cell_str(rs.cell(i, 18))
+        speed: cell_f64(rs.cell(i, 19))
+        amount: cell_f64(rs.cell(i, 20))
+        unit_amount: cell_f64(rs.cell(i, 21))
+        currency: cell_str(rs.cell(i, 22))
+        item_name: cell_str(rs.cell(i, 23))
+        reward_title: cell_str(rs.cell(i, 24))
+        recipient: cell_str(rs.cell(i, 25))
+        months: cell_i64(rs.cell(i, 26))
+        count: cell_i64(rs.cell(i, 27))
+        passed_filters: cell_i64(rs.cell(i, 28)) != 0
+        spoken: cell_i64(rs.cell(i, 29)) != 0
+        outcome: cell_str(rs.cell(i, 30))
+        outcome_detail: cell_str(rs.cell(i, 31))
+    }
+}
+
+pub fn query_events(mut db: bsqlite.Database, f: QueryFilter) -> QueryResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = """
+SELECT
+        id, session_id, created_at, updated_at, platform, channel, kind, is_paid_event,
+        user_id, user_name, display_name, avatar_url, user_color, roles_json,
+        raw_text, translated_text, source_lang, spoken_text, voice_id, speed,
+        amount, unit_amount, currency, item_name, reward_title, recipient,
+        months, count, passed_filters, spoken, outcome, outcome_detail
+    FROM event_logs WHERE 1=1
+"""
+    let params: Vec<bsqlite.OwnedVal> = []
+
+    if (f.session_ids.len() == 0u64 && f.session_id > 0) {
+        sql.push(" AND session_id = ?")
+        params.push(bsqlite.OwnedVal.Int(f.session_id))
+    }
+    if (f.from_ms > 0) {
+        sql.push(" AND created_at >= ?")
+        params.push(bsqlite.OwnedVal.Int(f.from_ms))
+    }
+    if (f.to_ms > 0) {
+        sql.push(" AND created_at <= ?")
+        params.push(bsqlite.OwnedVal.Int(f.to_ms))
+    }
+    if (f.paid_only) {
+        sql.push(" AND is_paid_event != 0")
+    }
+    sql.push(" ORDER BY created_at DESC, id DESC")
+
+    let rs = db.query_params(sql, params.view_of())?
+    let matched: Vec<EventRecord> = []
+    let summary = AlertSummary {}
+    for i in 0..rs.len() {
+        let rec = scan_event_row(rs, i)
+        if (entry_matches_filter(rec, f)) {
+            summary.add_record(rec)
+            matched.push(rec)
+        }
+    }
+
+    let total = matched.len().to_i64()
+    let start_u = if (f.offset < 0) { 0u64 } else { f.offset.to_u64() }
+    let lim_u = if (f.limit <= 0) { matched.len() } else { f.limit.to_u64() }
+    let end_u = std.num.min<u64>(start_u + lim_u, matched.len())
+    let page: Vec<EventRecord> = []
+    if (start_u < matched.len()) {
+        for idx in start_u..end_u {
+            page.push(matched[idx].clone())
+        }
+    }
+
+    QueryResult {
+        entries: page
+        total_count: total
+        summary: summary
+    }
+}
+
+pub fn summarize_events(mut db: bsqlite.Database, f: QueryFilter) -> AlertSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let res = query_events(mut db, f)?
+    res.summary
+}
+
+test "query filter show_stt bypasses platform filter and alert summary aggregates monetization" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        init_schema(mut db)?
+
+        insert_event(mut db, EventRecord {
+            id: "tw-chat", session_id: 1, created_at: 1000, platform: "twitch", channel: "main", kind: "message"
+            is_paid_event: false, user_id: "u1", user_name: "alice", display_name: "Alice"
+            raw_text: "hello world", spoken_text: "hello world", voice_id: "af_heart", outcome: OUTCOME_SPOKEN, spoken: true
+        })?
+        insert_event(mut db, EventRecord {
+            id: "yt-sc", session_id: 1, created_at: 2000, platform: "youtube", channel: "main", kind: "super_chat"
+            is_paid_event: true, user_id: "u2", user_name: "bob", display_name: "Bob"
+            raw_text: "nice stream", spoken_text: "nice stream", voice_id: "bm_george", outcome: OUTCOME_SPOKEN, spoken: true
+            amount: 25.0, currency: "USD"
+        })?
+        insert_event(mut db, EventRecord {
+            id: "tw-cheer", session_id: 1, created_at: 2500, platform: "twitch", channel: "main", kind: "cheer"
+            is_paid_event: true, user_id: "u3", user_name: "carol", display_name: "Carol"
+            raw_text: "Cheer500", spoken_text: "Cheer500", voice_id: "af_heart", outcome: OUTCOME_SPOKEN, spoken: true
+            amount: 500.0, currency: "bits"
+        })?
+        insert_event(mut db, EventRecord {
+            id: "tw-raid", session_id: 1, created_at: 2600, platform: "twitch", channel: "main", kind: "raid"
+            is_paid_event: true, user_id: "u4", user_name: "raider", display_name: "Raider"
+            raw_text: "raid!", spoken_text: "raid!", voice_id: "af_heart", outcome: OUTCOME_SPOKEN, spoken: true
+            count: 42
+        })?
+        insert_event(mut db, EventRecord {
+            id: "tt-gift", session_id: 1, created_at: 2700, platform: "tiktok", channel: "main", kind: "gift"
+            is_paid_event: true, user_id: "u5", user_name: "fan", display_name: "Fan"
+            raw_text: "Rose", spoken_text: "Rose", voice_id: "af_heart", outcome: OUTCOME_SPOKEN, spoken: true
+            amount: 50.0, currency: "diamonds", item_name: "Rose"
+        })?
+        insert_stt_event(mut db, "stt-1", 1, 3000, "testing microphone", "[ES] probando microfono", "en", "en • 100ms")?
+
+        // Platform=twitch with show_stt=false excludes STT and YouTube
+        let tw_only = query_events(mut db, QueryFilter { platform: "twitch", show_stt: false })?
+        assert tw_only.total_count == 3
+        assert tw_only.summary.total_bits == 500.0
+        assert tw_only.summary.total_raids == 1 && tw_only.summary.total_raid_viewers == 42
+
+        // Platform=twitch with show_stt=true MUST include STT entry (bypasses platform filter!)
+        let tw_with_stt = query_events(mut db, QueryFilter { platform: "twitch", show_stt: true })?
+        assert tw_with_stt.total_count == 4
+        assert tw_with_stt.entries[0].id == "stt-1"
+
+        // Chat Only with show_stt=true includes message + stt, excludes cheer/raid
+        let chat_stt = query_events(mut db, QueryFilter { platform: "twitch", event_type: "Chat Only", show_stt: true })?
+        assert chat_stt.total_count == 2
+        assert chat_stt.entries[0].id == "stt-1"
+        assert chat_stt.entries[1].id == "tw-chat"
+
+        // Voice (STT) event_type matches STT even when show_stt=false and platform=twitch
+        let stt_only = query_events(mut db, QueryFilter { platform: "twitch", event_type: "Voice (STT)", show_stt: false })?
+        assert stt_only.total_count == 1
+        assert stt_only.entries[0].id == "stt-1"
+
+        // Paid-only + AlertSummary across all platforms
+        let paid = query_events(mut db, QueryFilter { paid_only: true })?
+        assert paid.total_count == 4
+        assert paid.summary.total_bits == 500.0
+        assert paid.summary.total_diamonds == 50.0
+        assert (paid.summary.super_chat_by_curr.lookup("USD") ?? 0.0) == 25.0
+        assert paid.summary.total_raids == 1 && paid.summary.total_raid_viewers == 42
+
+        // Time range + pagination + user_query
+        let paged = query_events(mut db, QueryFilter { from_ms: 2000, to_ms: 2700, limit: 2, offset: 1 })?
+        assert paged.total_count == 4
+        assert paged.entries.len() == 2u64
+        assert paged.entries[0].id == "tw-raid"
+        assert paged.entries[1].id == "tw-cheer"
+
+        let by_user = query_events(mut db, QueryFilter { user_query: "carol" })?
+        assert by_user.total_count == 1 && by_user.entries[0].id == "tw-cheer"
+    }
+}
