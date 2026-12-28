@@ -18,6 +18,772 @@ fn settings_icon(sec: SettingsSection) -> tc_kit.IconKind {
     }
 }
 
+fn hardware_preset_ram_hint(p: tc_tts.HardwarePreset) -> str {
+    match (p.id) {
+        "ultra_low" => "~545 MB RAM · CPU (2 thr)"
+        "fast_lean" => "~600 MB RAM · 0% GPU (4 thr)"
+        "balanced" => "~710 MB RAM · CPU (4 thr)"
+        "beefy" => "~1.7 GB RAM/VRAM · DirectML GPU"
+        _ => "Manual · ${p.num_threads} CPU thr"
+    }
+}
+
+fn draw_hardware_presets_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = tc_kit.st_muted(mut v)
+    let presets = tc_tts.hardware_presets()
+    let active_p = tc_tts.preset_by_id(s.hardware_preset_id)
+    tc_kit.card(mut v, "hw_presets_card", .Fill, .Hug, 8.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "hw_h", "Hardware Presets", "One-click CPU / DirectML GPU profiles tuned for RAM footprint and speech latency") { mut v =>
+            tc_kit.badge(mut v, "hw_cur", "Active: ${active_p.id}", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+        }
+        for p in presets {
+            let is_active = p.id == s.hardware_preset_id
+            let card_st = v.style(ui.Style {
+                bg: .Some(if (is_active) { tc_kit.sky_tint() } else { tc_kit.inset() })
+                hover_bg: .Some(if (is_active) { tc_kit.sky_tint() } else { tc_kit.card_hover() })
+                border_w: if (is_active) { 1.5 } else { 1.0 }
+                border: .Some(if (is_active) { tc_kit.sky() } else { tc_kit.border_subtle() })
+                radius: 8.0
+                pad: ui.Insets.xy(12.0, 9.0)
+            })
+            let ttl_st = v.style(ui.Style {
+                font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                color: .Some(if (is_active) { tc_kit.sky() } else { tc_kit.white() })
+            })
+            let ram_hint = hardware_preset_ram_hint(p)
+            let gpu_str = if (p.use_gpu) { "DirectML GPU" } else { "CPU" }
+            let meta_txt = "Voice: ${p.default_voice} · ${gpu_str} · ${p.num_threads} threads · Max clause: ${p.max_clause_words} words"
+            v.col("hwp_${p.id}", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug).with_style(card_st)) { mut v =>
+                v.on_click(.ApplyHardwarePreset(p.id.clone()))
+                v.row("top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    if (is_active) {
+                        tc_kit.draw_icon(mut v, "ck", .Check, 13.0, tc_kit.sky())
+                    }
+                    v.text("nm", p.label, ttl_st)
+                    v.space()
+                    tc_kit.badge(
+                        mut v,
+                        "ram",
+                        ram_hint,
+                        if (is_active) { tc_kit.surface() } else { tc_kit.card_bg() },
+                        if (is_active) { tc_kit.white() } else { tc_kit.text_secondary() },
+                        .Some(if (is_active) { tc_kit.sky_deep() } else { tc_kit.border() }),
+                        true,
+                    )
+                    if (is_active) {
+                        tc_kit.badge(mut v, "act", "ACTIVE", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                    }
+                }
+                v.text("desc", p.description, muted_st)
+                v.text("meta", meta_txt, tc_kit.st_faint(mut v))
+            }
+        }
+    }
+}
+
+fn subtitle_lang_is_active(langs: [str], code: str) -> bool {
+    let want = std.text.ascii_lower_str(code.trim())
+    for l in langs {
+        if (std.text.ascii_lower_str(l.trim()) == want) { return true }
+    }
+    false
+}
+
+fn subtitle_lang_sample(code: str) -> str {
+    match (std.text.ascii_lower_str(code.trim())) {
+        "en" => "Welcome to the stream everyone! Thanks for hanging out."
+        "es" => "Bienvenidos al stream a todos! Gracias por acompanarnos."
+        "fr" => "Bienvenue sur le stream tout le monde! Merci d'etre la."
+        "de" => "Willkommen im Stream alle zusammen! Danke fuers Zuschauen."
+        "ja" => "Minna sutorimu e youkoso! Mite kurete arigatou."
+        "ko" => "Modu seuteurime oseyo! Hamkkehae jwoseo gamsahamnida."
+        "zh" => "Huan ying lai dao zhi bo jian! Gan xie da jia de zhi chi."
+        "tl" => "Maligayang pagdating sa stream! Salamat sa panonood."
+        "pt" => "Bem-vindos a transmissao pessoal! Obrigado por acompanhar."
+        _ => "Live multi-language caption preview."
+    }
+}
+
+fn draw_multi_lang_subtitles_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let accent_st = tc_kit.st_accent(mut v)
+    let row1: [(str, str); 5] = [
+        ("en", "EN · English")
+        ("es", "ES · Spanish")
+        ("fr", "FR · French")
+        ("de", "DE · German")
+        ("ja", "JA · Japanese")
+    ]
+    let row2: [(str, str); 4] = [
+        ("ko", "KO · Korean")
+        ("zh", "ZH · Chinese")
+        ("tl", "TL · Tagalog")
+        ("pt", "PT · Portuguese")
+    ]
+    tc_kit.card(mut v, "sub_langs_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "sub_lh", "Multi-Language Subtitles", "Toggle target caption languages pushed to /overlay/subtitles") { mut v =>
+            tc_kit.badge(mut v, "sub_cnt", "${s.subtitle_target_langs.len()} active", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+            tc_kit.btn(mut v, "sub_sty", "Style Overlay ->", .Ghost, .Some(.Layers), false, .SelectSettings(.ObsOverlays))
+        }
+        v.row("sub_r1", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            for (code, lbl) in row1 {
+                let on = subtitle_lang_is_active(s.subtitle_target_langs.view_of(), code)
+                tc_kit.btn(
+                    mut v,
+                    "sl_${code}",
+                    lbl,
+                    if (on) { .Primary } else { .Secondary },
+                    if (on) { .Some(.Check) } else { .None },
+                    on,
+                    .ToggleSubtitleTargetLang(code.clone()),
+                )
+            }
+        }
+        v.row("sub_r2", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            for (code, lbl) in row2 {
+                let on = subtitle_lang_is_active(s.subtitle_target_langs.view_of(), code)
+                tc_kit.btn(
+                    mut v,
+                    "sl_${code}",
+                    lbl,
+                    if (on) { .Primary } else { .Secondary },
+                    if (on) { .Some(.Check) } else { .None },
+                    on,
+                    .ToggleSubtitleTargetLang(code.clone()),
+                )
+            }
+        }
+        tc_kit.divider(mut v, "sub_pv_div")
+        let live_txt = s.active_subtitle.trim()
+        let is_live_sub = !live_txt.is_empty()
+        tc_kit.well(mut v, "sub_prev_well", .Fill, 6.0) { mut v =>
+            v.row("sp_h", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.badge(
+                    mut v,
+                    "sp_tag",
+                    if (is_live_sub) { "LIVE CAPTIONS" } else { "SAMPLE PREVIEW" },
+                    if (is_live_sub) { tc_kit.green_bg() } else { tc_kit.sky_tint() },
+                    if (is_live_sub) { tc_kit.green_bright() } else { tc_kit.sky() },
+                    .Some(if (is_live_sub) { tc_kit.green_border() } else { tc_kit.sky_deep() }),
+                    true,
+                )
+                v.text("sp_sub", "OBS /overlay/subtitles preview", muted_st)
+            }
+            if (is_live_sub) {
+                v.text("sp_live_main", live_txt, accent_st)
+                for li in 0..s.subtitle_target_langs.len() {
+                    let lc = s.subtitle_target_langs[li]
+                    let up = std.text.ascii_upper_str(lc.trim())
+                    v.row("spl_${li}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.badge(mut v, "lb", up, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                        v.text("tx", live_txt, body_st)
+                    }
+                }
+            } else if (s.subtitle_target_langs.len() == 0u64) {
+                tc_kit.empty_state(mut v, "sp_none", .Globe, "No subtitle languages selected", "Toggle one or more language pills above to preview multi-language captions.")
+            } else {
+                for li in 0..s.subtitle_target_langs.len() {
+                    let lc = s.subtitle_target_langs[li]
+                    let up = std.text.ascii_upper_str(lc.trim())
+                    v.row("sps_${li}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.badge(mut v, "lb", up, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                        v.text("tx", subtitle_lang_sample(lc), body_st)
+                    }
+                }
+                v.text("sp_tip", "Enable your microphone in Audio & Devices and speak to see live Whisper transcripts here.", muted_st)
+            }
+        }
+    }
+}
+
+fn draw_event_logs_retention_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = tc_kit.st_muted(mut v)
+    let tot_rows = if (s.log_total_rows > 0) { s.log_total_rows } else { s.feed.len().to_i64() }
+    let av_mb = tc_ws.fmt_f64_1dp(s.avatar_cache_bytes.to_f64() / 1048576.0)
+    tc_kit.card(mut v, "evl_ret_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "evl_h", "Event Logs & STT Retention", "SQLite event recording, Whisper transcript coalescing, retention TTL, and viewer avatar cache") { mut v =>
+            tc_kit.badge(
+                mut v,
+                "evl_st",
+                if (s.log_enabled) { "Logging Active" } else { "Logging Paused" },
+                if (s.log_enabled) { tc_kit.green_bg() } else { tc_kit.inset() },
+                if (s.log_enabled) { tc_kit.green_bright() } else { tc_kit.muted() },
+                .Some(if (s.log_enabled) { tc_kit.green_border() } else { tc_kit.border() }),
+                true,
+            )
+            tc_kit.btn(mut v, "evl_go", "Open Logs ->", .Ghost, .Some(.FileText), false, .SelectTab(.Logs))
+        }
+        v.row("evl_t1", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.toggle(mut v, "evl_en", "Enable Event Logging", s.log_enabled, .ToggleLogEnabled)
+            tc_kit.toggle(mut v, "evl_stt", "Log STT Transcripts", s.log_stt, .ToggleLogStt)
+        }
+        v.row("evl_t2", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.toggle(mut v, "evl_sttoff", "Log STT When Offline", s.log_stt_when_offline, .ToggleLogSttWhenOffline)
+            tc_kit.toggle(mut v, "evl_coal", "Coalesce STT", s.coalesce_stt, .ToggleCoalesceStt)
+            v.space()
+            tc_kit.btn(mut v, "evl_cmp", "Compact STT", .Secondary, .Some(.Refresh), false, .CompactHistoricalStt)
+        }
+        tc_kit.divider(mut v, "evl_d1")
+        v.row("evl_ret_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.slider(mut v, "evl_ret", "Retention: ${s.log_retention_days} days", s.log_retention_days.to_f32(), 1.0, 180.0, 1.0, 220.0) { val => DesktopMsg.SetLogRetentionDays(val) }
+            v.text("evl_cnt", "${tot_rows} logged row(s)", muted_st)
+            v.space()
+            tc_kit.btn(mut v, "evl_bk", "Backup DB", .Secondary, .None, false, .BackupEventsDb)
+            tc_kit.btn(mut v, "evl_pr", "Prune Logs", .Secondary, .Some(.Trash), false, .RequestPruneLogs)
+        }
+        tc_kit.divider(mut v, "evl_d2")
+        v.row("evl_av", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("av_st", "Avatar Cache: ${s.avatar_cache_files} file(s) (${av_mb} MB)", muted_st)
+            v.space()
+            tc_kit.btn(mut v, "av_rf", "Refresh", .Ghost, .Some(.Refresh), false, .RefreshAvatarCacheStats)
+            tc_kit.btn(mut v, "av_pr", "Prune Stale", .Secondary, .Some(.Refresh), false, .PruneAvatarCache)
+            tc_kit.btn(mut v, "av_cl", "Clear Avatar Cache", .Danger, .Some(.Trash), false, .ClearAvatarCache)
+        }
+    }
+}
+
+fn plugin_tone_colors(tone: tc_proto.SemanticTone) -> (ui.Color, ui.Color, ui.Color) {
+    match (tone) {
+        .Muted => (tc_kit.inset(), tc_kit.muted(), tc_kit.border_subtle())
+        .Accent => (tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+        .Success => (tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
+        .Warning => (tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+        .Danger => (tc_kit.red_bg(), tc_kit.red(), tc_kit.red_dark())
+        .Default => (tc_kit.inset(), tc_kit.white(), tc_kit.border())
+    }
+}
+
+fn plugin_tone_fill(tone: tc_proto.SemanticTone) -> ui.Color {
+    match (tone) {
+        .Muted => tc_kit.muted()
+        .Accent => tc_kit.sky()
+        .Success => tc_kit.green()
+        .Warning => tc_kit.amber()
+        .Danger => tc_kit.red()
+        .Default => tc_kit.sky()
+    }
+}
+
+fn plugin_tone_text_color(tone: tc_proto.SemanticTone) -> ui.Color {
+    match (tone) {
+        .Muted => tc_kit.muted()
+        .Accent => tc_kit.sky()
+        .Success => tc_kit.green_bright()
+        .Warning => tc_kit.amber()
+        .Danger => tc_kit.red()
+        .Default => tc_kit.white()
+    }
+}
+
+fn plugin_btn_kind(imp: tc_proto.ButtonImportance) -> tc_kit.BtnKind {
+    match (imp) {
+        .High => .Primary
+        .Low => .Ghost
+        .Danger => .Danger
+        .Warning => .Secondary
+        .Medium => .Secondary
+    }
+}
+
+fn plugin_icon_from_name(name: str) -> Option<tc_kit.IconKind> {
+    let k = std.text.ascii_lower_str(name.trim())
+    match (k) {
+        "home" => .Some(.Home)
+        "bot" => .Some(.Bot)
+        "users" => .Some(.Users)
+        "user" => .Some(.Users)
+        "file" => .Some(.FileText)
+        "doc" => .Some(.FileText)
+        "log" => .Some(.FileText)
+        "settings" => .Some(.Settings)
+        "gear" => .Some(.Settings)
+        "mic" => .Some(.Mic)
+        "mic_off" => .Some(.MicOff)
+        "volume" => .Some(.Volume)
+        "speaker" => .Some(.Speaker)
+        "pause" => .Some(.Pause)
+        "play" => .Some(.Play)
+        "skip" => .Some(.Skip)
+        "trash" => .Some(.Trash)
+        "delete" => .Some(.Trash)
+        "info" => .Some(.Info)
+        "search" => .Some(.Search)
+        "alert" => .Some(.Alert)
+        "warning" => .Some(.Alert)
+        "bolt" => .Some(.Bolt)
+        "zap" => .Some(.Bolt)
+        "check" => .Some(.Check)
+        "plus" => .Some(.Plus)
+        "add" => .Some(.Plus)
+        "x" => .Some(.X)
+        "close" => .Some(.X)
+        "refresh" => .Some(.Refresh)
+        "reload" => .Some(.Refresh)
+        "broadcast" => .Some(.Broadcast)
+        "sliders" => .Some(.Sliders)
+        "globe" => .Some(.Globe)
+        "plug" => .Some(.Plug)
+        "shield" => .Some(.Shield)
+        "layers" => .Some(.Layers)
+        "server" => .Some(.Server)
+        "terminal" => .Some(.Terminal)
+        "stop" => .Some(.StopSquare)
+        "copy" => .Some(.Copy)
+        _ => .None
+    }
+}
+
+fn plugin_node_action_id(nd: tc_proto.UINode, fallback: str) -> str {
+    if (!nd.id.is_empty()) {
+        nd.id.clone()
+    } else if (!nd.key.is_empty()) {
+        nd.key.clone()
+    } else {
+        fallback
+    }
+}
+
+fn draw_plugin_ui_child_at(
+    plugin_id: str,
+    children: [tc_proto.UINode],
+    slot_idx: i32,
+    tag: str,
+    depth: u64,
+    mut v: ui.View<DesktopMsg>,
+) {
+    if (slot_idx >= 0 && slot_idx.to_u64() < children.len()) {
+        let ci = slot_idx.to_u64()
+        draw_plugin_ui_node(plugin_id, children[ci], ci, tag, depth, mut v)
+    }
+}
+
+fn draw_plugin_ui_node(
+    plugin_id: str,
+    nd: tc_proto.UINode,
+    idx: u64,
+    prefix: str,
+    depth: u64,
+    mut v: ui.View<DesktopMsg>,
+) {
+    if (nd.hidden || depth >= 16u64) { return }
+    let base_id = plugin_node_action_id(nd, "n${idx}")
+    let k = "${prefix}_${idx}_${base_id}"
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+
+    match (nd.widget) {
+        .VBox => {
+            v.col(k, ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                for ci in 0..nd.children.len() {
+                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_v", depth + 1u64, mut v)
+                }
+            }
+        }
+        .HBox => {
+            v.row(k, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                for ci in 0..nd.children.len() {
+                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_h", depth + 1u64, mut v)
+                }
+            }
+        }
+        .Border(bs) => {
+            let has_mid = bs.left >= 0 || bs.center >= 0 || bs.right >= 0
+            v.col(k, ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                if (bs.top >= 0) {
+                    draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.top, "${k}_top", depth + 1u64, mut v)
+                }
+                if (has_mid) {
+                    v.row("mid", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        if (bs.left >= 0) {
+                            draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.left, "${k}_l", depth + 1u64, mut v)
+                        }
+                        if (bs.center >= 0) {
+                            v.col("ctr", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                                draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.center, "${k}_c", depth + 1u64, mut v)
+                            }
+                        }
+                        if (bs.right >= 0) {
+                            draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.right, "${k}_r", depth + 1u64, mut v)
+                        }
+                    }
+                }
+                if (bs.bottom >= 0) {
+                    draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), bs.bottom, "${k}_bot", depth + 1u64, mut v)
+                }
+            }
+        }
+        .Split(sp) => {
+            let ratio: f32 = if (sp.offset > 0.05 && sp.offset < 0.95) { sp.offset.to_f32() } else { 0.5 }
+            if (sp.orientation == .Vertical) {
+                v.col(k, ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), sp.leading_idx, "${k}_sl", depth + 1u64, mut v)
+                    tc_kit.divider(mut v, "sdiv")
+                    draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), sp.trailing_idx, "${k}_st", depth + 1u64, mut v)
+                }
+            } else {
+                let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: ratio }, ui.GridTrack.Fr { n: 1.0 - ratio }]
+                v.grid(k, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, cols) { mut v =>
+                    v.col("lead", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), sp.leading_idx, "${k}_sl", depth + 1u64, mut v)
+                    }
+                    v.col("trail", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), sp.trailing_idx, "${k}_st", depth + 1u64, mut v)
+                    }
+                }
+            }
+        }
+        .Tabs(tb) => {
+            let sel_i: u64 = 0u64
+            for ti in 0..tb.tabs.len() {
+                if (!tb.selected_id.is_empty() && tb.tabs[ti].id == tb.selected_id) {
+                    sel_i = ti
+                    break
+                }
+            }
+            v.col(k, ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.row("tbar", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    for ti in 0..tb.tabs.len() {
+                        let tab = tb.tabs[ti]
+                        let tlbl = if (tab.title.is_empty()) { tab.id.clone() } else { tab.title.clone() }
+                        tc_kit.btn(
+                            mut v,
+                            "tb_${ti}",
+                            tlbl,
+                            .SubTab,
+                            plugin_icon_from_name(tab.icon),
+                            ti == sel_i,
+                            .TriggerPluginUiAction { plugin_id: plugin_id.clone(), action_id: "${base_id}:tab:${tab.id}" },
+                        )
+                    }
+                }
+                if (sel_i < tb.tabs.len()) {
+                    let cur_tab = tb.tabs[sel_i]
+                    tc_kit.well(mut v, "tbd", .Fill, 6.0) { mut v =>
+                        draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), cur_tab.content_idx, "${k}_tc", depth + 1u64, mut v)
+                    }
+                }
+            }
+        }
+        .Scroll(sc) => {
+            let h_pt: f32 = if (sc.min_height > 0.0) { std.num.clamp<f32>(sc.min_height, 60.0, 560.0) } else { 200.0 }
+            v.scroll(k, ui.Box.col(6.0).with_w(.Fill).with_h(.Fixed { pt: h_pt })) { mut v =>
+                for ci in 0..nd.children.len() {
+                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_sc", depth + 1u64, mut v)
+                }
+            }
+        }
+        .Grid(gr) => {
+            let cols_n = std.num.clamp<i32>(if (gr.columns <= 0) { 2 } else { gr.columns }, 1, 6).to_u64()
+            let tracks: Vec<ui.GridTrack> = []
+            for _ in 0..cols_n { tracks.push(ui.GridTrack.fr(1.0)) }
+            v.grid(k, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, tracks.view_of()) { mut v =>
+                for ci in 0..nd.children.len() {
+                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_g", depth + 1u64, mut v)
+                }
+            }
+        }
+        .Card(cd) => {
+            tc_kit.card(mut v, k, .Fill, .Hug, 8.0, 12.0) { mut v =>
+                if (!cd.title.is_empty() || !cd.subtitle.is_empty()) {
+                    tc_kit.card_header(mut v, "ch", cd.title, cd.subtitle) { mut _v => () }
+                }
+                for ci in 0..nd.children.len() {
+                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_cd", depth + 1u64, mut v)
+                }
+            }
+        }
+        .Padded => {
+            v.col(k, ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_pad_all(10.0)) { mut v =>
+                for ci in 0..nd.children.len() {
+                    draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_pd", depth + 1u64, mut v)
+                }
+            }
+        }
+        .Spacer => {
+            v.spacer(k, .Fixed { pt: 8.0 }, .Fixed { pt: 8.0 })
+        }
+        .Separator => {
+            tc_kit.divider(mut v, k)
+        }
+        .Text(t) => {
+            let sz: f32 = if (t.size > 0.0) { std.num.clamp<f32>(t.size, 9.0, 32.0) } else { 13.0 }
+            let face: u8 = if (t.monospace) { ui.FACE_MONO } else if (t.bold) { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+            let al: ui.TextAlign = match (t.align) {
+                .Center => .Center
+                .Trailing => .Right
+                .Leading => .Left
+            }
+            let t_st = v.style(ui.Style {
+                font: ui.Font {
+                    scale: sz / 13.0
+                    face: face
+                    size_pt: sz
+                    align: al
+                    explicit_face: true
+                    line_height: sz + 5.0
+                    trim_line_height: false
+                }
+                color: .Some(plugin_tone_text_color(t.tone))
+            })
+            v.text(k, t.text, t_st)
+        }
+        .Badge(b) => {
+            let (bg, fg, bd) = plugin_tone_colors(b.tone)
+            tc_kit.badge(mut v, k, b.text, bg, fg, .Some(bd), true)
+        }
+        .Image(img) => {
+            let iw: f32 = if (img.width > 0.0) { std.num.clamp<f32>(img.width, 16.0, 320.0) } else { 36.0 }
+            let ih: f32 = if (img.height > 0.0) { std.num.clamp<f32>(img.height, 16.0, 240.0) } else { 36.0 }
+            if (!img.icon_name.is_empty()) {
+                let sz = std.num.min<f32>(iw, ih)
+                tc_kit.draw_icon(mut v, k, plugin_icon_from_name(img.icon_name) ?? .Layers, sz, tc_kit.sky())
+            } else {
+                let frame_st = v.style(ui.Style {
+                    bg: .Some(tc_kit.inset())
+                    border_w: 1.0
+                    border: .Some(tc_kit.border())
+                    radius: 6.0
+                    pad: ui.Insets.xy(8.0, 6.0)
+                })
+                let desc = if (img.data.len() > 0u64) {
+                    "Image (${img.data.len()} B)"
+                } else if (!img.url.is_empty()) {
+                    img.url.clone()
+                } else {
+                    "Image"
+                }
+                v.row(k, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(frame_st)) { mut v =>
+                    tc_kit.draw_icon(mut v, "ic", .Layers, 14.0, tc_kit.muted())
+                    v.text("lb", desc, muted_st)
+                }
+            }
+        }
+        .Progress(p) => {
+            let frac: f32 = if (p.indeterminate) { 0.5 } else { ui.clamp01(p.value.to_f32()) }
+            let lbl = if (p.indeterminate) { "Working..." } else { "" }
+            tc_kit.progress_bar(mut v, k, frac, lbl, tc_kit.sky())
+        }
+        .Meter(m) => {
+            tc_kit.meter_bar(mut v, k, ui.clamp01(m.value.to_f32()), m.label, plugin_tone_fill(m.tone))
+        }
+        .Markdown(m) => {
+            let lines = m.markdown.lines()
+            v.col(k, ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                for li in 0..lines.len() {
+                    let ln = lines[li].trim()
+                    if (ln.is_empty()) { continue }
+                    if (ln == "---" || ln == "***") {
+                        tc_kit.divider(mut v, "md_d_${li}")
+                    } else if (ln.starts_with("### ")) {
+                        v.text("md_${li}", ln[4u64..ln.len()].clone(), tc_kit.st_h2(mut v))
+                    } else if (ln.starts_with("## ")) {
+                        v.text("md_${li}", ln[3u64..ln.len()].clone(), tc_kit.st_h2(mut v))
+                    } else if (ln.starts_with("# ")) {
+                        v.text("md_${li}", ln[2u64..ln.len()].clone(), tc_kit.st_h1(mut v))
+                    } else if (ln.starts_with("- ") || ln.starts_with("* ")) {
+                        v.text("md_${li}", "• ${ln[2u64..ln.len()]}", tc_kit.st_secondary(mut v))
+                    } else {
+                        v.text("md_${li}", ln, body_st)
+                    }
+                }
+            }
+        }
+        .EmptyState(es) => {
+            let ic = plugin_icon_from_name(es.icon_name) ?? .Info
+            if (!es.action_label.is_empty()) {
+                let aid = if (!es.action_id.is_empty()) { es.action_id.clone() } else { base_id.clone() }
+                tc_kit.empty_state_action(
+                    mut v,
+                    k,
+                    ic,
+                    es.title,
+                    es.subtitle,
+                    es.action_label,
+                    .TriggerPluginUiAction { plugin_id: plugin_id.clone(), action_id: aid },
+                )
+            } else {
+                tc_kit.empty_state(mut v, k, ic, es.title, es.subtitle)
+            }
+        }
+        .Button(b) => {
+            let ic = plugin_icon_from_name(b.icon_name)
+            if (b.disabled) {
+                let dis_st = v.style(ui.Style {
+                    bg: .Some(tc_kit.inset())
+                    border_w: 1.0
+                    border: .Some(tc_kit.border_subtle())
+                    radius: 6.0
+                    pad: ui.Insets.xy(11.0, 6.0)
+                })
+                v.row(k, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(dis_st)) { mut v =>
+                    if (ic is .Some(ik)) { tc_kit.draw_icon(mut v, "ic", ik, 13.5, tc_kit.faint()) }
+                    v.text("lb", b.label, tc_kit.st_faint(mut v))
+                }
+            } else {
+                tc_kit.btn(
+                    mut v,
+                    k,
+                    b.label,
+                    plugin_btn_kind(b.importance),
+                    ic,
+                    false,
+                    .TriggerPluginUiAction { plugin_id: plugin_id.clone(), action_id: base_id.clone() },
+                )
+            }
+        }
+        .TextInput(ti) => {
+            let disp_v = if (ti.password && !ti.value.is_empty()) { "••••••••" } else { ti.value.clone() }
+            if (ti.disabled) {
+                let ro_txt = if (disp_v.is_empty()) { ti.placeholder.clone() } else { disp_v }
+                tc_kit.well(mut v, k, .Fill, 2.0) { mut v =>
+                    v.text("ro", ro_txt, muted_st)
+                }
+            } else {
+                let pid = plugin_id.clone()
+                let aid = base_id.clone()
+                tc_kit.text_input(mut v, k, ti.placeholder, disp_v, .Fill) { move txt =>
+                    DesktopMsg.TriggerPluginUiAction { plugin_id: pid.clone(), action_id: "${aid}:change:${txt}" }
+                }
+            }
+        }
+        .Checkbox(cb) => {
+            if (cb.disabled) {
+                v.row(k, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.badge(mut v, "chk", if (cb.checked) { "ON" } else { "OFF" }, tc_kit.inset(), tc_kit.faint(), .Some(tc_kit.border_subtle()), true)
+                    v.text("lb", cb.label, tc_kit.st_faint(mut v))
+                }
+            } else {
+                let next_s = if (cb.checked) { "false" } else { "true" }
+                tc_kit.toggle(
+                    mut v,
+                    k,
+                    cb.label,
+                    cb.checked,
+                    .TriggerPluginUiAction { plugin_id: plugin_id.clone(), action_id: "${base_id}:toggle:${next_s}" },
+                )
+            }
+        }
+        .Select(sel) => {
+            if (sel.options.len() == 0u64) {
+                let ph = if (sel.placeholder.is_empty()) { "(no options)" } else { sel.placeholder.clone() }
+                v.text(k, ph, muted_st)
+            } else if (sel.disabled) {
+                let cur = if (sel.selected.is_empty()) { sel.options[0].clone() } else { sel.selected.clone() }
+                tc_kit.badge(mut v, k, cur, tc_kit.inset(), tc_kit.faint(), .Some(tc_kit.border_subtle()), false)
+            } else if (sel.options.len() <= 5u64) {
+                let sel_i: u64 = 0u64
+                for oi in 0..sel.options.len() {
+                    if (sel.options[oi] == sel.selected) { sel_i = oi; break }
+                }
+                let pid = plugin_id.clone()
+                let aid = base_id.clone()
+                let opts = sel.options.clone()
+                tc_kit.segments(mut v, k, sel.options.view_of(), sel_i) { oi =>
+                    DesktopMsg.TriggerPluginUiAction { plugin_id: pid.clone(), action_id: "${aid}:select:${opts[oi]}" }
+                }
+            } else {
+                v.row(k, ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    let cap = std.num.min<u64>(sel.options.len(), 12u64)
+                    for oi in 0..cap {
+                        let opt = sel.options[oi]
+                        tc_kit.btn(
+                            mut v,
+                            "o_${oi}",
+                            opt,
+                            .SubTab,
+                            .None,
+                            opt == sel.selected,
+                            .TriggerPluginUiAction { plugin_id: plugin_id.clone(), action_id: "${base_id}:select:${opt}" },
+                        )
+                    }
+                }
+            }
+        }
+        .Slider(sl) => {
+            let lo = sl.min.to_f32()
+            let hi = if (sl.max > sl.min) { sl.max.to_f32() } else { lo + 100.0 }
+            let st = if (sl.step > 0.0) { sl.step.to_f32() } else { 1.0 }
+            let val = std.num.clamp<f32>(sl.value.to_f32(), lo, hi)
+            if (sl.disabled) {
+                let span = hi - lo
+                let frac = if (span > 0.0) { (val - lo) / span } else { 0.0 }
+                tc_kit.progress_bar(mut v, k, frac, tc_ws.fmt_f64_1dp(val.to_f64()), tc_kit.muted())
+            } else {
+                let pid = plugin_id.clone()
+                let aid = base_id.clone()
+                tc_kit.slider(mut v, k, tc_ws.fmt_f64_1dp(val.to_f64()), val, lo, hi, st, 220.0) { nv =>
+                    DesktopMsg.TriggerPluginUiAction { plugin_id: pid.clone(), action_id: "${aid}:slider:${nv}" }
+                }
+            }
+        }
+        .VirtualList(vl) => {
+            let h_pt: f32 = if (vl.min_height > 0.0) { std.num.clamp<f32>(vl.min_height, 80.0, 520.0) } else { 180.0 }
+            if (vl.rows.len() == 0u64) {
+                tc_kit.empty_state(mut v, k, .FileText, "No items", "")
+            } else {
+                v.scroll(k, ui.Box.col(4.0).with_w(.Fill).with_h(.Fixed { pt: h_pt })) { mut v =>
+                    let cap = std.num.min<u64>(vl.rows.len(), 100u64)
+                    for ri in 0..cap {
+                        let row = vl.rows[ri]
+                        tc_kit.well(mut v, "vlr_${ri}_${row.key}", .Fill, 4.0) { mut v =>
+                            draw_plugin_ui_child_at(plugin_id, nd.children.view_of(), row.content_idx, "${k}_vl_${ri}", depth + 1u64, mut v)
+                        }
+                    }
+                }
+            }
+        }
+        .None => {
+            // Legacy flat UINode compatibility fallback
+            if (nd.kind == "button") {
+                tc_kit.btn(mut v, k, nd.label, .Primary, .None, false, .TriggerPluginUiAction { plugin_id: plugin_id.clone(), action_id: base_id.clone() })
+            } else if (nd.kind == "badge") {
+                tc_kit.badge(mut v, k, nd.label, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+            } else if (nd.kind == "divider") {
+                tc_kit.divider(mut v, k)
+            } else if (nd.kind == "toggle") {
+                let on = nd.value == "true" || nd.value == "1"
+                tc_kit.toggle(mut v, k, nd.label, on, .TriggerPluginUiAction { plugin_id: plugin_id.clone(), action_id: base_id.clone() })
+            } else if (nd.kind == "input") {
+                let pid = plugin_id.clone()
+                let aid = base_id.clone()
+                tc_kit.text_input(mut v, k, nd.label, nd.value, .Fill) { move txt =>
+                    DesktopMsg.TriggerPluginUiAction { plugin_id: pid.clone(), action_id: "${aid}:change:${txt}" }
+                }
+            } else if (nd.kind == "card") {
+                tc_kit.card(mut v, k, .Fill, .Hug, 8.0, 12.0) { mut v =>
+                    if (!nd.label.is_empty()) { tc_kit.card_header(mut v, "ch", nd.label, "") { mut _v => () } }
+                    for ci in 0..nd.children.len() {
+                        draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_lc", depth + 1u64, mut v)
+                    }
+                }
+            } else if (nd.kind == "row") {
+                v.row(k, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    for ci in 0..nd.children.len() {
+                        draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_lr", depth + 1u64, mut v)
+                    }
+                }
+            } else if (nd.kind == "col") {
+                v.col(k, ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    for ci in 0..nd.children.len() {
+                        draw_plugin_ui_node(plugin_id, nd.children[ci], ci, "${k}_lk", depth + 1u64, mut v)
+                    }
+                }
+            } else {
+                v.text(k, nd.label, body_st)
+            }
+        }
+    }
+}
+
+pub fn draw_plugin_ui_nodes(plugin_id: str, nodes: [tc_proto.UINode], mut v: ui.View<DesktopMsg>) {
+    v.col("pui_root", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        for ni in 0..nodes.len() {
+            draw_plugin_ui_node(plugin_id, nodes[ni], ni, "pui", 0u64, mut v)
+        }
+    }
+}
+
 pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
     let h2_st = tc_kit.st_h2(mut v)
@@ -78,6 +844,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.text_input(mut v, "hk_m", "Cycle TTS Mode Hotkey (e.g. Ctrl+Shift+T)", s.hotkey_mode, .Fill) { move t => DesktopMsg.SetHotkeyMode(t) }
                         }
                     }
+                    draw_event_logs_retention_card(s, mut v)
                 }
                 .Platforms => {
                     let sel_pi = if (s.selected_platform_idx < s.platforms.len()) { s.selected_platform_idx } else { 0u64 }
@@ -232,6 +999,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.slider(mut v, "pch", "Default Pitch: ${s.default_pitch.to_i32()} st (TD-PSOLA)", s.default_pitch, -12.0, 12.0, 1.0, 250.0) { val => DesktopMsg.SetDefaultPitch(val) }
                         }
                     }
+                    draw_hardware_presets_card(s, mut v)
                     tc_kit.card(mut v, "vb_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
                         let va = if (s.blend_a_voice.is_empty()) { "af_heart" } else { s.blend_a_voice.clone() }
                         let vb = if (s.blend_b_voice.is_empty()) { "bm_george" } else { s.blend_b_voice.clone() }
@@ -409,6 +1177,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             }
                         }
                     }
+                    draw_multi_lang_subtitles_card(s, mut v)
                     tc_kit.card(mut v, "st_loc", .Fill, .Hug, 10.0, 14.0) { mut v =>
                         tc_kit.card_header(mut v, "sl_h", "Local Offline Whisper & Silero VAD", "Automatic LAN <-> Local failover via towncrier-whisper (Vulkan/CPU) or sherpa-onnx ONNX CPU") { mut v =>
                             tc_kit.badge(
@@ -519,11 +1288,23 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
                 .Plugins => {
                     tc_kit.card(mut v, "pg_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                        tc_kit.card_header(mut v, "pl_h", "Discovered Plugins (${s.discovered_plugins.len()})", "Real disk scanner with SHA-256 trust pinning") { mut v =>
-                            tc_kit.btn(mut v, "pl_scan", "Rescan Disk", .Primary, .Some(.Refresh), false, .RescanPlugins)
+                        tc_kit.card_header(mut v, "pl_h", "Discovered Plugins (${s.discovered_plugins.len()})", "Sandboxed WASM & native TCRP plugins with triple SHA-256 trust pinning") { mut v =>
+                            tc_kit.btn(mut v, "pl_browse", "Browse Curated Plugins", .Primary, .Some(.Globe), false, .OpenCuratedBrowser)
+                            tc_kit.btn(mut v, "pl_scan", "Rescan Disk", .Secondary, .Some(.Refresh), false, .RescanPlugins)
+                        }
+                        if (!s.curated_status.is_empty()) {
+                            tc_kit.callout(mut v, "pl_cur_st", false, s.curated_status)
                         }
                         if (s.discovered_plugins.len() == 0) {
-                            v.text("pl_empty", "No plugins discovered on disk.", muted_st)
+                            tc_kit.empty_state_action(
+                                mut v,
+                                "pl_empty",
+                                .Plug,
+                                "No plugins discovered on disk",
+                                "Browse the signed curated catalog or drop WASM / native plugins into your plugins folder.",
+                                "Browse Curated Plugins",
+                                .OpenCuratedBrowser,
+                            )
                         }
                         for i in 0..s.discovered_plugins.len() {
                             let dp = s.discovered_plugins[i]
@@ -553,6 +1334,9 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     if (!dp.trusted && !dp.sha256_hex.is_empty()) {
                                         tc_kit.btn(mut v, "papp", "Approve SHA-256", .Primary, .Some(.Shield), false, .ApprovePlugin(i))
                                     }
+                                    if (!dp.id.is_empty()) {
+                                        tc_kit.btn(mut v, "puninst", "Uninstall", .Danger, .Some(.Trash), false, .UninstallPlugin(dp.id.clone()))
+                                    }
                                 }
                                 let rt_det = s.plugin_runtime_detail.lookup(dp.id) ?? ""
                                 let short_sha = if (dp.sha256_hex.len() >= 16) { dp.sha256_hex[0..16].clone() } else { dp.sha256_hex.clone() }
@@ -565,18 +1349,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                 if (nodes.len() > 0u64) {
                                     tc_kit.divider(mut v, "pui_div")
                                     v.text("pui_h", "Plugin Declarative UI (ui.proto — ${spid})", h2_st)
-                                    for ni in 0..nodes.len() {
-                                        let nd = nodes[ni]
-                                        if (nd.kind == "button") {
-                                            tc_kit.btn(mut v, "pui_b_${ni}", nd.label, .Primary, .None, false, .TriggerPluginUiAction { plugin_id: spid.clone(), action_id: nd.key.clone() })
-                                        } else if (nd.kind == "badge") {
-                                            tc_kit.badge(mut v, "pui_g_${ni}", nd.label, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
-                                        } else if (nd.kind == "divider") {
-                                            tc_kit.divider(mut v, "pui_d_${ni}")
-                                        } else {
-                                            v.text("pui_t_${ni}", nd.label, body_st)
-                                        }
-                                    }
+                                    draw_plugin_ui_nodes(spid, nodes.view_of(), mut v)
                                 }
                             }
                         }
@@ -616,8 +1389,131 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.btn(mut v, "exp_sd", "Stream Deck .sdPlugin", .Secondary, .None, false, .ExportStreamDeckZip)
                         }
                     }
+                    draw_event_logs_retention_card(s, mut v)
                 }
             }
         }
     }
+}
+
+test "settings view renders hardware presets, multi-lang subtitles, event logs retention, and all 24 plugin UINode kinds" {
+    let s = DesktopState.demo()
+    s.active_tab = .Settings
+    s.discovered_plugins = [
+        tc_pluginhost.DiscoveredPlugin {
+            id: "com.demo.ui"
+            name: "UI Demo Plugin"
+            version: "1.2.0"
+            backend: "wasm"
+            dir_path: "/tmp/plugins/ui-demo"
+            has_binary: true
+            sha256_hex: "0123456789abcdef0123456789abcdef"
+            trusted: true
+            status: "Trusted"
+        }
+    ]
+    // Build a declarative tree exercising ALL 24 UINodeKind variants + .None legacy + hidden node
+    let all_nodes: Vec<tc_proto.UINode> = [
+        tc_proto.UINode.vbox("vb", [
+            tc_proto.UINode.hbox("hb", [
+                tc_proto.UINode { id: "tx", widget: .Text(tc_proto.TextNode { text: "Hello", size: 14.0, bold: true, tone: .Accent, align: .Center }) }
+                tc_proto.UINode { id: "bg", widget: .Badge(tc_proto.BadgeNode { text: "OK", tone: .Success }) }
+                tc_proto.UINode { id: "sp", widget: .Spacer }
+                tc_proto.UINode { id: "bt", widget: .Button(tc_proto.ButtonNode { label: "Go", icon_name: "play", importance: .High }) }
+                tc_proto.UINode { id: "btd", widget: .Button(tc_proto.ButtonNode { label: "Disabled", disabled: true }) }
+            ])
+            tc_proto.UINode { id: "sep", widget: .Separator }
+            tc_proto.UINode { id: "hid", hidden: true, widget: .Text(tc_proto.TextNode { text: "Hidden" }) }
+            tc_proto.UINode.border(
+                "brd",
+                .Some(tc_proto.UINode { id: "bt1", widget: .Text(tc_proto.TextNode { text: "Top" }) }),
+                .Some(tc_proto.UINode { id: "bb1", widget: .Text(tc_proto.TextNode { text: "Bot" }) }),
+                .Some(tc_proto.UINode { id: "bl1", widget: .Text(tc_proto.TextNode { text: "Left" }) }),
+                .Some(tc_proto.UINode { id: "br1", widget: .Text(tc_proto.TextNode { text: "Right" }) }),
+                .Some(tc_proto.UINode { id: "bc1", widget: .Text(tc_proto.TextNode { text: "Center" }) }),
+            )
+            tc_proto.UINode.split(
+                "spl",
+                .Horizontal,
+                0.4,
+                .Some(tc_proto.UINode { id: "sl", widget: .Progress(tc_proto.ProgressNode { value: 0.65, indeterminate: false }) }),
+                .Some(tc_proto.UINode { id: "sr", widget: .Meter(tc_proto.MeterNode { value: 0.72, peak: 0.9, label: "VU", tone: .Warning }) }),
+            )
+            tc_proto.UINode {
+                id: "tbs"
+                widget: .Tabs(tc_proto.TabsNode {
+                    tabs: [
+                        tc_proto.TabItem { id: "t1", title: "Tab 1", icon: "info", content_idx: 0 }
+                        tc_proto.TabItem { id: "t2", title: "Tab 2", icon: "settings", content_idx: 1 }
+                    ]
+                    selected_id: "t1"
+                })
+                children: [
+                    tc_proto.UINode { id: "md", widget: .Markdown(tc_proto.MarkdownNode { markdown: "# Heading\n- Bullet one\n---\nBody text" }) }
+                    tc_proto.UINode { id: "t2c", widget: .Text(tc_proto.TextNode { text: "Tab 2 body" }) }
+                ]
+            }
+            tc_proto.UINode {
+                id: "scr"
+                widget: .Scroll(tc_proto.ScrollNode { min_height: 120.0 })
+                children: [
+                    tc_proto.UINode {
+                        id: "grd"
+                        widget: .Grid(tc_proto.GridNode { columns: 2 })
+                        children: [
+                            tc_proto.UINode { id: "ti", widget: .TextInput(tc_proto.TextInputNode { placeholder: "Enter...", value: "abc" }) }
+                            tc_proto.UINode { id: "cb", widget: .Checkbox(tc_proto.CheckboxNode { label: "Enable", checked: true }) }
+                            tc_proto.UINode { id: "sel", widget: .Select(tc_proto.SelectNode { options: ["Low", "Med", "High"], selected: "Med" }) }
+                            tc_proto.UINode { id: "sld", widget: .Slider(tc_proto.SliderNode { min: 0.0, max: 100.0, step: 5.0, value: 45.0 }) }
+                        ]
+                    }
+                ]
+            }
+            tc_proto.UINode.card(
+                "crd",
+                "Plugin Card",
+                "Card subtitle",
+                .Some(tc_proto.UINode {
+                    id: "pad"
+                    widget: .Padded
+                    children: [
+                        tc_proto.UINode { id: "im1", widget: .Image(tc_proto.ImageNode { icon_name: "shield", width: 24.0, height: 24.0 }) }
+                        tc_proto.UINode { id: "im2", widget: .Image(tc_proto.ImageNode { url: "https://example.com/a.png", width: 48.0, height: 48.0 }) }
+                        tc_proto.UINode { id: "emp", widget: .EmptyState(tc_proto.EmptyStateNode { title: "Empty", subtitle: "Nothing yet", icon_name: "plug", action_id: "act1", action_label: "Reload" }) }
+                        tc_proto.UINode {
+                            id: "vl"
+                            widget: .VirtualList(tc_proto.VirtualListNode {
+                                rows: [tc_proto.VirtualListRowMeta { key: "r0", content_idx: 0 }]
+                                min_height: 90.0
+                            })
+                            children: [
+                                tc_proto.UINode { id: "vr0", widget: .Text(tc_proto.TextNode { text: "Row 0" }) }
+                            ]
+                        }
+                        tc_proto.UINode { key: "leg", kind: "badge", label: "Legacy" }
+                    ]
+                }),
+            )
+        ])
+    ]
+    s.plugin_ui_nodes.insert("com.demo.ui", all_nodes)
+
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 880.0)
+    let sh = ui.FakeShell {}
+    for sec in [SettingsSection.GeneralRules, .TtsBlender, .SpeechSubtitles, .Plugins, .RemoteBackups] {
+        s.settings_sec = sec
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    }
+
+    // Also exercise live subtitle text & applying a hardware preset
+    s.settings_sec = .SpeechSubtitles
+    s.active_subtitle = "Testing live multi-language captions!"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .ApplyHardwarePreset("beefy"), mut cmds)
+    assert s.hardware_preset_id == "beefy"
+    s.settings_sec = .TtsBlender
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.close()
 }

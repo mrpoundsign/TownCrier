@@ -154,9 +154,46 @@ fn draw_url_row(
             v.text("lb", label, lbl_st)
             v.text("ur", disp_url, url_st)
         }
-        tc_kit.btn(mut v, "cp", "Copy URL", .Secondary, .Some(.FileText), false, .CopyUrlToClipboard(real_url.clone()))
+        tc_kit.btn(mut v, "cp", "Copy URL", .Secondary, .Some(.Copy), false, .CopyUrlToClipboard(real_url.clone()))
         tc_kit.btn(mut v, "pv", "Open Live Preview", .Primary, .Some(.Play), false, .OpenUrlExternal(preview_url.clone()))
     }
+}
+
+fn overlay_effective_master_token(s: DesktopState) -> str {
+    if (!s.overlay_token.trim().is_empty()) {
+        s.overlay_token.trim()
+    } else {
+        s.api_bearer_token.trim()
+    }
+}
+
+pub fn overlay_preview_url_for_state(s: DesktopState, target: str) -> str {
+    let q: Map<str, str> = Map.new()
+    if (!target.trim().is_empty()) {
+        q.insert("target", target.trim())
+    }
+    let host = if (tc_core_utils.is_loopback_host(s.server_bind_host) || tc_core_utils.is_wildcard_host(s.server_bind_host)) {
+        "127.0.0.1"
+    } else if (!s.overlay_url_host.trim().is_empty()) {
+        s.overlay_url_host.trim()
+    } else {
+        "127.0.0.1"
+    }
+    tc_ws.build_overlay_url(host, normalize_server_port_u16(s.server_port), overlay_effective_master_token(s), "/overlay/preview", q)
+}
+
+pub fn overlay_plugin_urls_for_state(s: DesktopState, pw: tc_ws.PluginOverlayWidget) -> (str, str) {
+    let master = overlay_effective_master_token(s)
+    let base_ptok = if (master.is_empty()) { pw.plugin_token.clone() } else { "" }
+    let ppath = tc_ws.build_plugin_overlay_path(pw.plugin_uuid, pw.entry_asset, base_ptok)
+    let pq: Map<str, str> = Map.new()
+    if (!pw.widget_id.trim().is_empty()) {
+        pq.insert("widget", pw.widget_id.trim())
+    }
+    (
+        format_masked_overlay_url_for_state(s, ppath, pq),
+        format_overlay_url_for_state(s, ppath, pq),
+    )
 }
 
 struct StageLayerItem {
@@ -662,58 +699,105 @@ fn draw_network_binding_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             v.space()
             tc_kit.toggle(mut v, "on_api", "Enable Control API (/api/*)", s.control_api_enabled, .ToggleControlApiEnabled)
         }
-        tc_kit.secret_input(mut v, "api_tok", "Control API Bearer Token (OS Keyring, blank = open localhost)", s.api_bearer_token, s.reveal_api_token, .Fill, { move t => DesktopMsg.SetApiBearerToken(t) }, .ToggleRevealApiToken, .ClearApiBearerToken)
-        v.text("on_st", "Active server: ${if (s.server_ok) { format_overlay_display_url(s.server_bind_host, s.server_port, "", "", s.reveal_lan_ips) } else { "offline" }} · API: ${if (s.control_api_enabled) { "enabled" } else { "disabled" }}", muted_st)
+        let eff_tok = overlay_effective_master_token(s)
+        v.col("auth_col", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("auth_lbl", "Auth Token (OS Keyring — shared by Control API & derived least-privilege overlay URLs)", lbl_st)
+            tc_kit.secret_input_with_actions(
+                mut v,
+                "ov_auth_tok",
+                "Optional Auth Token (leave blank for tokenless localhost)",
+                eff_tok,
+                s.reveal_overlay_token,
+                .Fill,
+                { move t => DesktopMsg.SetOverlayAuthToken(t) },
+                .ToggleRevealOverlayToken,
+                .GenerateOverlayAuthToken,
+                .CopyOverlayAuthToken,
+                .ClearOverlayAuthToken,
+            )
+        }
+        if (s.server_bind_host == "0.0.0.0" && s.overlay_token.trim().is_empty()) {
+            tc_kit.callout(
+                mut v,
+                "lan_no_auth_warn",
+                true,
+                "Warning: Listening on LAN (0.0.0.0) without an Auth Token — set or generate an Auth Token above so other devices on your network cannot control TTS or bot actions.",
+            )
+        }
+        let eff_port = normalize_server_port_u16(s.server_port)
+        let srv_disp = if (s.server_ok) {
+            format_overlay_display_url(s.server_bind_host, eff_port, "", "", s.reveal_lan_ips)
+        } else {
+            "offline"
+        }
+        let auth_disp = if (eff_tok.is_empty()) { "open (tokenless)" } else { "protected" }
+        v.text("on_st", "Active server: ${srv_disp} · API: ${if (s.control_api_enabled) { "enabled" } else { "disabled" }} · Auth: ${auth_disp}", muted_st)
     }
 }
 
 pub fn draw_overlay_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let muted_st = tc_kit.st_muted(mut v)
     let is_unified = s.overlay_mode != "individual"
-    let tok_q = "token=${s.overlay_token}"
-    let uh = if (s.overlay_url_host.trim().is_empty()) { "127.0.0.1" } else { s.overlay_url_host.trim() }
+    let has_auth = !overlay_effective_master_token(s).is_empty()
+    let empty_q: Map<str, str> = Map.new()
 
     // 1. Mode & OBS Browser Source URLs (Copy URL + Open Live Preview)
     tc_kit.card(mut v, "ov_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
         tc_kit.card_header(mut v, "ov_h", "OBS Browser Overlays", "Unified interactive canvas or individual browser sources (SSE live reload)") { mut v =>
-            tc_kit.btn(mut v, "rot", "Rotate Token", .Secondary, .Some(.Refresh), false, .RegenOverlayToken)
+            tc_kit.badge(
+                mut v,
+                "ov_auth_b",
+                if (has_auth) { "Token Protected" } else { "Tokenless Localhost" },
+                if (has_auth) { tc_kit.green_bg() } else { tc_kit.sky_tint() },
+                if (has_auth) { tc_kit.green_bright() } else { tc_kit.sky() },
+                .Some(if (has_auth) { tc_kit.green_border() } else { tc_kit.sky_deep() }),
+                true,
+            )
         }
         let mode_opts: [str; 2] = ["Unified Canvas", "Individual Sources"]
         tc_kit.segments(mut v, "ov_mode", mode_opts, if (is_unified) { 0u64 } else { 1u64 }) { idx => DesktopMsg.SetOverlayMode(idx) }
         if (is_unified) {
-            let d_u = format_overlay_display_url(uh, s.server_port, "/overlay", tok_q, s.reveal_lan_ips)
-            let r_u = format_overlay_real_url(uh, s.server_port, "/overlay", tok_q)
-            let p_u = format_overlay_real_url("127.0.0.1", s.server_port, "/overlay/preview", "target=unified&${tok_q}")
+            let d_u = format_masked_overlay_url_for_state(s, "/overlay", empty_q)
+            let r_u = format_overlay_url_for_state(s, "/overlay", empty_q)
+            let p_u = overlay_preview_url_for_state(s, "unified")
             draw_url_row(mut v, "ov_u", "Unified Canvas (${s.unified_overlay_width}x${s.unified_overlay_height})", d_u, r_u, p_u)
             v.text("ov_un", "Individual source URLs are gated off while Unified Canvas mode is active.", muted_st)
         } else {
             if (s.chat_overlay_enabled) {
-                let d_c = format_overlay_display_url(uh, s.server_port, "/overlay/chat", tok_q, s.reveal_lan_ips)
-                let r_c = format_overlay_real_url(uh, s.server_port, "/overlay/chat", tok_q)
-                let p_c = format_overlay_real_url("127.0.0.1", s.server_port, "/overlay/preview", "target=chat&${tok_q}")
+                let d_c = format_masked_overlay_url_for_state(s, "/overlay/chat", empty_q)
+                let r_c = format_overlay_url_for_state(s, "/overlay/chat", empty_q)
+                let p_c = overlay_preview_url_for_state(s, "chat")
                 draw_url_row(mut v, "ovu", "Live Chat Overlay", d_c, r_c, p_c)
             }
             if (s.tts_overlay_enabled) {
-                let d_t = format_overlay_display_url(uh, s.server_port, "/overlay/tts", tok_q, s.reveal_lan_ips)
-                let r_t = format_overlay_real_url(uh, s.server_port, "/overlay/tts", tok_q)
-                let p_t = format_overlay_real_url("127.0.0.1", s.server_port, "/overlay/preview", "target=tts&${tok_q}")
+                let d_t = format_masked_overlay_url_for_state(s, "/overlay/tts", empty_q)
+                let r_t = format_overlay_url_for_state(s, "/overlay/tts", empty_q)
+                let p_t = overlay_preview_url_for_state(s, "tts")
                 draw_url_row(mut v, "ovt", "Now Speaking (TTS) Overlay", d_t, r_t, p_t)
             }
             if (s.subtitles_overlay_enabled) {
-                let d_s = format_overlay_display_url(uh, s.server_port, "/overlay/subtitles", tok_q, s.reveal_lan_ips)
-                let r_s = format_overlay_real_url(uh, s.server_port, "/overlay/subtitles", tok_q)
-                let p_s = format_overlay_real_url("127.0.0.1", s.server_port, "/overlay/preview", "target=subtitles&${tok_q}")
+                let d_s = format_masked_overlay_url_for_state(s, "/overlay/subtitles", empty_q)
+                let r_s = format_overlay_url_for_state(s, "/overlay/subtitles", empty_q)
+                let p_s = overlay_preview_url_for_state(s, "subtitles")
                 draw_url_row(mut v, "ovs", "Voice Subtitles Overlay", d_s, r_s, p_s)
             }
             for pw in s.plugin_overlay_widgets {
-                let ppath = "/plugins/${pw.plugin_uuid}/overlay/${pw.entry_asset}"
-                let pq = "widget=${pw.widget_id}&${tok_q}"
-                let d_p = format_overlay_display_url(uh, s.server_port, ppath, pq, s.reveal_lan_ips)
-                let r_p = format_overlay_real_url(uh, s.server_port, ppath, pq)
+                let (d_p, r_p) = overlay_plugin_urls_for_state(s, pw)
                 draw_url_row(mut v, "ovp_${pw.widget_id}", "Plugin: ${pw.name}", d_p, r_p, r_p)
             }
         }
         tc_kit.text_input(mut v, "ov_css", "Global Custom Overlay CSS", s.overlay_custom_css, .Fill) { move t => DesktopMsg.SetOverlayCustomCss(t) }
+        tc_kit.divider(mut v, "ov_des_div")
+        v.col("ov_des_col", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.toggle(mut v, "ov_des_tog", "Legacy Web Style Designer (/overlay/designer)", s.overlay_designer_enabled, .ToggleOverlayDesigner)
+            if (s.overlay_designer_enabled) {
+                let d_des = format_masked_overlay_url_for_state(s, "/overlay/designer", empty_q)
+                let r_des = format_overlay_url_for_state(s, "/overlay/designer", empty_q)
+                draw_url_row(mut v, "ov_des_u", "Legacy Web Style Designer (loopback browser fallback)", d_des, r_des, r_des)
+            } else {
+                v.text("ov_des_hint", "Optional browser-based fallback for tweaking overlay styles over loopback. Native controls below edit the exact same settings.", muted_st)
+            }
+        }
     }
 
     // 2. Network Binding, LAN Host & Control API
@@ -889,4 +973,61 @@ pub fn draw_overlay_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             v.text("pw_none", "Plugin overlay widgets declared in plugin.json overlay_widgets automatically appear on the canvas and layer list.", muted_st)
         }
     }
+}
+
+test "overlay studio tokenless default, #277 URL masking, LAN no-auth warning, and designer toggle render cleanly" {
+    let s = DesktopState.demo()
+    s.active_tab = .Settings
+    s.settings_sec = .ObsOverlays
+    s.overlay_token = ""
+    s.api_bearer_token = ""
+    s.server_port = 8765u16
+    s.server_bind_host = "127.0.0.1"
+    s.overlay_url_host = "127.0.0.1"
+
+    // 1. Tokenless default: zero ?token= on overlay and preview URLs
+    assert format_overlay_url_for_state(s, "/overlay", Map.new()) == "http://127.0.0.1:8765/overlay"
+    assert format_masked_overlay_url_for_state(s, "/overlay", Map.new()) == "http://127.0.0.1:8765/overlay"
+    assert overlay_preview_url_for_state(s, "unified") == "http://127.0.0.1:8765/overlay/preview?target=unified"
+
+    let pw = tc_ws.PluginOverlayWidget {
+        key: "plugin:com.demo.bar:meter"
+        plugin_uuid: "com.demo.bar"
+        plugin_name: "Demo Bar"
+        widget_id: "meter"
+        name: "Hype Meter"
+        entry_asset: "meter.html"
+    }
+    let (dp0, rp0) = overlay_plugin_urls_for_state(s, pw)
+    assert rp0 == "http://127.0.0.1:8765/plugins/com.demo.bar/overlay/meter.html?widget=meter"
+    assert dp0 == rp0
+
+    // 2. With master token set: derived read-only tokens + masked display
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .SetOverlayAuthToken("super-secret-master"), mut cmds)
+    let ov_r = format_overlay_url_for_state(s, "/overlay", Map.new())
+    let ov_d = format_masked_overlay_url_for_state(s, "/overlay", Map.new())
+    assert ov_r.contains("?token=") && !ov_r.contains("super-secret-master")
+    assert ov_d == "http://127.0.0.1:8765/overlay?token=••••"
+    let pv_r = overlay_preview_url_for_state(s, "unified")
+    assert pv_r.starts_with("http://127.0.0.1:8765/overlay/preview?target=unified&token=")
+    assert !pv_r.contains("super-secret-master")
+    let (dp1, rp1) = overlay_plugin_urls_for_state(s, pw)
+    assert rp1.contains("/plugins/com.demo.bar/t/") && rp1.ends_with("/overlay/meter.html?widget=meter")
+    assert dp1 == "http://127.0.0.1:8765/plugins/com.demo.bar/t/••••/overlay/meter.html?widget=meter"
+
+    // 3. Headless scene render across Unified, Individual, LAN no-auth warning, and Legacy Web Style Designer
+    s.plugin_overlay_widgets = [pw]
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 880.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Clear token + switch to 0.0.0.0 + enable designer + switch to individual mode
+    apply_msg(mut s, .ClearOverlayAuthToken, mut cmds)
+    apply_msg(mut s, .SetServerBindMode(1u64), mut cmds)
+    apply_msg(mut s, .ToggleOverlayDesigner, mut cmds)
+    apply_msg(mut s, .SetOverlayMode(1u64), mut cmds)
+    assert s.server_bind_host == "0.0.0.0" && s.overlay_token.is_empty() && s.overlay_designer_enabled
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.close()
 }
