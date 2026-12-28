@@ -69,6 +69,7 @@ shareable extern service WinAudioSys {
     fn clipboard_set(@ptr utf8: [u8], len: i32) -> i32 = "tc_win_clipboard_set"
     fn open_url(@ptr utf8: [u8], len: i32) -> i32 = "tc_win_open_url"
     fn launch_self(@ptr args_utf8: [u8], len: i32) -> i32 = "tc_win_launch_self"
+    fn save_file_dialog(default_name: std.ffi.CStr, mime_type: std.ffi.CStr, @ptr mut out_path: [u8], out_cap: i32) -> i32 = "tc_win_save_file_dialog"
 }
 
 pub fn kokoro_speaker_id(voice_id: str) -> i32 {
@@ -609,6 +610,38 @@ pub fn win_launch_self(args: str) -> bool needs { WinAudioSys } {
     WinAudioSys.launch_self(bs.view_of(), bs.len().to_i32()) != 0
 }
 
+@derive(Eq, Show)
+pub enum SaveDialogResult {
+    Chosen(str)
+    Cancelled
+    Unavailable
+}
+
+pub fn win_save_file_dialog(default_name: str, mime_type: str) -> SaveDialogResult needs { WinAudioSys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let dst = buf.items.slice_mut(0, 4096)
+    let rc = provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(default_name) catch { _ => return .Unavailable }
+        let cmime = std.ffi.CStr.from_str(mime_type) catch { _ => return .Unavailable }
+        WinAudioSys.save_file_dialog(cname, cmime, mut dst, 4096)
+    }
+    if (rc == 1) {
+        let nul_idx: u64 = 0u64
+        while (nul_idx < 4096u64 && buf[nul_idx] != 0u8) {
+            nul_idx += 1u64
+        }
+        if (nul_idx == 0u64) { return .Unavailable }
+        match (slice_to_str(buf.items.slice(0, nul_idx))) {
+            .Some(p) => .Chosen(p)
+            .None => .Unavailable
+        }
+    } else if (rc == 0) {
+        .Cancelled
+    } else {
+        .Unavailable
+    }
+}
+
 // Parses hotkey strings like "Ctrl+Shift+M" into Win32 (mods, vk).
 // MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4.
 pub fn parse_hotkey_spec(spec: str) -> (i32, i32) {
@@ -691,5 +724,6 @@ test "per-config-dir single-instance mutex naming and tray helpers" {
         assert win_shell_set_panicked(true)
         assert win_shell_set_panicked(false)
         assert win_shell_allow_close(true)
+        assert win_save_file_dialog("wordcloud.svg", "image/svg+xml") == .Unavailable
     }
 }
