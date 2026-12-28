@@ -153,6 +153,11 @@ pub struct FeedEntry {
     pub voice: str = "af_heart"
     pub is_paid: bool = false
     pub status: str = "Queued"
+    pub avatar_url: str = ""
+    pub user_color: str = ""
+    pub held_for_review: bool = false
+    pub moderated: bool = false
+    pub ts_ms: i64 = 0
 }
 
 @derive(Eq, Show)
@@ -167,6 +172,7 @@ pub struct ViewerRow {
     pub spoken_nickname: str = ""
     pub always_allow: bool = false
     pub linked_group: str = ""
+    pub avatar_url: str = ""
 }
 
 pub fn viewer_key(platform: str, user: str) -> str {
@@ -612,6 +618,9 @@ pub enum DesktopMsg {
     ApplyServerNetworkConfig
     SetLayerCoordInput { key: str, field: str, val: str }
     ApplyLayerCoords(str)
+    ClearAvatarCache
+    PruneAvatarCache
+    RefreshAvatarCacheStats
 }
 
 pub struct DesktopState {
@@ -937,6 +946,11 @@ pub struct DesktopState {
     pub tiktok_total_likes: u64 = 0u64
     pub last_like_user: str = ""
     pub last_like_count: i64 = 0
+    pub avatar_textures: Map<str, ui.ImageId> = Map.new()
+    pub pending_avatar_uploads: Vec<(str, Vec<u8>)> = []
+    pub pending_avatar_clear: bool = false
+    pub avatar_cache_files: u64 = 0u64
+    pub avatar_cache_bytes: u64 = 0u64
 }
 
 pub fn settings_section_matches_query(sec: SettingsSection, q_raw: str) -> bool {
@@ -1031,6 +1045,11 @@ pub fn feed_entry_to_overlay_item(r: FeedEntry) -> tc_ws.OverlayFeedItem {
         else if (st_low.contains("mod") || bdg.contains("mod")) { "moderation" }
         else { "chat" }
     let is_bot = st_low.contains("bot") || bdg == "bot"
+    let av_u = if (tc_ws.is_supported_avatar_platform(r.platform) && !r.user.trim().is_empty()) {
+        tc_ws.build_local_avatar_url(r.platform, "", r.user, "thumb")
+    } else {
+        r.avatar_url.clone()
+    }
     tc_ws.OverlayFeedItem {
         id: r.id.clone()
         time_str: r.time_str.clone()
@@ -1041,6 +1060,10 @@ pub fn feed_entry_to_overlay_item(r: FeedEntry) -> tc_ws.OverlayFeedItem {
         event_kind: ek
         status: r.status.clone()
         is_bot: is_bot
+        avatar_url: av_u
+        user_color: r.user_color.clone()
+        held_for_review: r.held_for_review || st_low == "held"
+        moderated: r.moderated || st_low == "moderated"
     }
 }
 
@@ -1964,6 +1987,60 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     let txt = ev.text.clone()
     let eid = if (ev.id.is_empty()) { "ev-${s.seq}" } else { ev.id.clone() }
     let paid = ev.is_paid_or_event()
+    let av_url = ev.avatar_url.clone()
+    let ucol = ev.user_color.clone()
+    let is_held = ev.held_for_review
+
+    // Handle synthetic moderation events emitted from Twitch CLEARMSG/CLEARCHAT
+    if (ev.moderated) {
+        let act = ev.reward_title.clone()
+        if (act == "delete_message") {
+            s.session.moderation.record_deleted_message(plat, eid)
+            for fi in 0..s.feed.len() {
+                if (s.feed[fi].id == eid) {
+                    s.feed[fi].moderated = true
+                    s.feed[fi].status = "Moderated"
+                }
+            }
+        } else if (act == "ban_user") {
+            s.session.moderation.record_banned_user(plat, uid, user, now_ms)
+            let low_u = std.text.ascii_lower_str(user)
+            for fi in 0..s.feed.len() {
+                if (s.feed[fi].platform == plat && ((!uid.is_empty() && s.feed[fi].user_id == uid) || (uid.is_empty() && std.text.ascii_lower_str(s.feed[fi].user) == low_u))) {
+                    s.feed[fi].moderated = true
+                    s.feed[fi].status = "Moderated"
+                }
+            }
+        } else if (act == "clear_chat") {
+            s.session.moderation.record_cleared_chat(plat, now_ms)
+            for fi in 0..s.feed.len() {
+                if (s.feed[fi].platform == plat) {
+                    s.feed[fi].moderated = true
+                    s.feed[fi].status = "Moderated"
+                }
+            }
+        }
+        return
+    }
+
+    if (s.session.moderation.is_blocked(plat, eid, uid, user, now_ms)) {
+        let next_feed: Vec<FeedEntry> = [
+            FeedEntry {
+                id: eid, time_str: time_str.clone(), platform: plat
+                user: user, user_id: uid, text: txt, badge: badge.clone(), voice: "-", is_paid: paid
+                status: "Moderated", avatar_url: av_url, user_color: ucol, moderated: true, ts_ms: now_ms
+            }
+        ]
+        for row in s.feed { next_feed.push(row.clone()) }
+        s.feed = next_feed
+        return
+    }
+
+    // Queue non-blocking local avatar cache warm for supported platforms.
+    if (s.is_live && tc_ws.is_supported_avatar_platform(plat) && !user.trim().is_empty()) {
+        let ch_hint = if (find_platform_idx(s, plat) is .Some(pi)) { s.platforms[pi].channel.clone() } else { "" }
+        emit_cmd(mut s, .WarmAvatar { platform: plat.clone(), channel: ch_hint, user: user.clone(), live_url: av_url.clone() })
+    }
 
     // TikTok Likes mode: always track live counter/ticker, then 0=Off / 1=Ticker / 2=Feed
     if (ev.kind == .Like) {
@@ -1976,6 +2053,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
             FeedEntry {
                 id: eid, time_str: time_str.clone(), platform: plat
                 user: user, user_id: uid, text: txt, badge: "LIKE", voice: "-", is_paid: false, status: "Feed"
+                avatar_url: av_url, user_color: ucol, ts_ms: now_ms
             }
         ]
         for row in s.feed { next_feed.push(row.clone()) }
@@ -2084,12 +2162,13 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     if (found_idx is .Some(vi)) {
         s.viewers[vi].messages += 1
         is_muted = s.viewers[vi].muted
+        if (!av_url.is_empty()) { s.viewers[vi].avatar_url = av_url.clone() }
         if (!s.viewers[vi].voice.is_empty()) { voice_disp = s.viewers[vi].voice.clone() }
         emit_cmd(mut s, .UpsertViewer(s.viewers[vi].clone()))
     } else {
         let new_vw = ViewerRow {
             user: user.clone(), platform: platform_label(plat), voice: ""
-            pitch_st: 0, muted: false, messages: 1
+            pitch_st: 0, muted: false, messages: 1, avatar_url: av_url.clone()
         }
         s.viewers.push(new_vw.clone())
         emit_cmd(mut s, .UpsertViewer(new_vw))
@@ -2100,6 +2179,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
             FeedEntry {
                 id: eid, time_str: time_str.clone(), platform: plat
                 user: user, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: "Muted"
+                avatar_url: av_url, user_color: ucol, held_for_review: is_held, ts_ms: now_ms
             }
         ]
         for row in s.feed { next_feed.push(row.clone()) }
@@ -2109,12 +2189,14 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
 
     // Single live pipeline: SpeechRouter (sanitize + 19+ templates + D42) -> SpeechQueue -> drain_speech_queue!
     sync_platform_rules_to_session(mut s)
-    let accepted = if (skip_by_rule) {
+    let accepted = if (skip_by_rule || is_held) {
         false
     } else {
         s.session.handle_event_opts(move ev, now_ms, true, broadcaster, s.ignore_broadcaster)
     }
-    let st = if (accepted) {
+    let st = if (is_held) {
+        "Held"
+    } else if (accepted) {
         "Queued"
     } else if (s.session.queue.panicked) {
         "Muted"
@@ -2125,6 +2207,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         FeedEntry {
             id: eid, time_str: time_str.clone(), platform: plat
             user: user, user_id: uid, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: st
+            avatar_url: av_url, user_color: ucol, held_for_review: is_held, ts_ms: now_ms
         }
     ]
     for row in s.feed { next_feed.push(row.clone()) }
@@ -2490,6 +2573,15 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
                 s.lan_ips = ips
             } else {
                 s.lan_ips = ["127.0.0.1"]
+            }
+        }
+        .AvatarReady { .. } => ()
+        .AvatarTexturesClearAll => s.avatar_textures.clear()
+        .AvatarCacheStatsUpdated { files, bytes, cleared_notice } => {
+            s.avatar_cache_files = files
+            s.avatar_cache_bytes = bytes
+            if (!cleared_notice.is_empty()) {
+                toast(mut s, cleared_notice, false)
             }
         }
         .ServerApiSpeak { text, voice } => {
@@ -2934,9 +3026,17 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ModDeleteMsg => {
             if (!s.mod_target_event_id.is_empty() && s.platforms.len() > 0) {
+                let mp = if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                s.session.moderation.record_deleted_message(mp, s.mod_target_event_id)
+                for fi in 0..s.feed.len() {
+                    if (s.feed[fi].id == s.mod_target_event_id) {
+                        s.feed[fi].moderated = true
+                        s.feed[fi].status = "Moderated"
+                    }
+                }
                 let tw = s.platforms[0].clone()
                 emit_cmd(mut s, .ModerateUser {
-                    platform: if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                    platform: mp
                     action: "delete", event_id: s.mod_target_event_id.clone(), user_id: s.mod_target_user_id.clone()
                     user: s.mod_target_user.clone(), duration_sec: 0, reason: ""
                     channel: tw.channel.clone(), oauth_token: tw.oauth_token.clone()
@@ -2945,9 +3045,18 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ModTimeout(dur) => {
             if (!s.mod_target_user.is_empty() && s.platforms.len() > 0) {
+                let mp = if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                s.session.moderation.record_banned_user(mp, s.mod_target_user_id, s.mod_target_user, s.now_ms)
+                let low_u = std.text.ascii_lower_str(s.mod_target_user)
+                for fi in 0..s.feed.len() {
+                    if (s.feed[fi].platform == mp && std.text.ascii_lower_str(s.feed[fi].user) == low_u) {
+                        s.feed[fi].moderated = true
+                        s.feed[fi].status = "Moderated"
+                    }
+                }
                 let tw = s.platforms[0].clone()
                 emit_cmd(mut s, .ModerateUser {
-                    platform: if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                    platform: mp
                     action: "timeout", event_id: s.mod_target_event_id.clone(), user_id: s.mod_target_user_id.clone()
                     user: s.mod_target_user.clone(), duration_sec: dur, reason: "Moderated via TownCrier"
                     channel: tw.channel.clone(), oauth_token: tw.oauth_token.clone()
@@ -2956,9 +3065,18 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ModBan => {
             if (!s.mod_target_user.is_empty() && s.platforms.len() > 0) {
+                let mp = if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                s.session.moderation.record_banned_user(mp, s.mod_target_user_id, s.mod_target_user, s.now_ms)
+                let low_u = std.text.ascii_lower_str(s.mod_target_user)
+                for fi in 0..s.feed.len() {
+                    if (s.feed[fi].platform == mp && std.text.ascii_lower_str(s.feed[fi].user) == low_u) {
+                        s.feed[fi].moderated = true
+                        s.feed[fi].status = "Moderated"
+                    }
+                }
                 let tw = s.platforms[0].clone()
                 emit_cmd(mut s, .ModerateUser {
-                    platform: if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                    platform: mp
                     action: "ban", event_id: s.mod_target_event_id.clone(), user_id: s.mod_target_user_id.clone()
                     user: s.mod_target_user.clone(), duration_sec: 0, reason: "Banned via TownCrier"
                     channel: tw.channel.clone(), oauth_token: tw.oauth_token.clone()
@@ -3006,7 +3124,10 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .RedactLogRow(idx) => {
             if (idx < s.feed.len()) {
                 let eid = s.feed[idx].id.clone()
+                let pl = s.feed[idx].platform.clone()
+                s.session.moderation.record_deleted_message(pl, eid)
                 s.feed[idx].text = "[redacted]"
+                s.feed[idx].moderated = true
                 s.feed[idx].status = "Moderated"
                 emit_cmd(mut s, .RedactEvent(eid))
                 toast(mut s, "Redacted event in SQLite.", false)
@@ -4579,6 +4700,16 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 mark_dirty(mut s)
             }
         }
+        .ClearAvatarCache => {
+            emit_cmd(mut s, .ClearAvatarCache)
+            toast(mut s, "Clearing viewer avatar cache...", false)
+        }
+        .PruneAvatarCache => {
+            emit_cmd(mut s, .PruneAvatarCache)
+        }
+        .RefreshAvatarCacheStats => {
+            emit_cmd(mut s, .RefreshAvatarStats)
+        }
     }
 }
 
@@ -5179,4 +5310,37 @@ test "milestone 1b: live log presets CRUD, color picker HSV/RGB, numeric layer c
     ingest_ev(mut s, tc_chat.Event { id: "lk2", platform: "tiktok", kind: .Like, user_name: "mia", display_name: "Mia", text: "liked again", count: 5 }, "LIKE", "12:00:02")
     assert s.tiktok_total_likes == 10u64
     assert s.feed.len() == 1u64
+}
+
+test "milestone 1c: moderation tombstones, WarmAvatar emission, local avatar URL, and ClearAvatarCache" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.now_ms = 5000
+    s.pending_cmds.clear()
+    ingest_ev(mut s, tc_chat.Event {
+        id: "tw-m1", platform: "twitch", kind: .Message, user_id: "u1", user_name: "alice", display_name: "Alice"
+        text: "hello world", avatar_url: "https://static-cdn.jtvnw.net/alice.png", user_color: "#38bdf8"
+    }, "", "12:00:00")
+    assert s.feed.len() == 1u64 && !s.feed[0].moderated
+    let ov_it = feed_entry_to_overlay_item(s.feed[0])
+    assert ov_it.avatar_url.starts_with("/api/overlay/avatar?platform=twitch&user=Alice")
+    assert ov_it.user_color == "#38bdf8"
+    let saw_warm = false
+    for c in s.pending_cmds {
+        if (c is .WarmAvatar { platform: "twitch", .. }) { saw_warm = true }
+    }
+    assert saw_warm
+
+    // Inbound Twitch CLEARMSG marks feed item moderated & excluded from overlay
+    ingest_ev(mut s, tc_chat.Event {
+        id: "tw-m1", platform: "twitch", kind: .Message, reward_title: "delete_message", moderated: true
+    }, "", "12:00:05")
+    assert s.feed[0].moderated && s.feed[0].status == "Moderated"
+    let ov_after = feed_entry_to_overlay_item(s.feed[0])
+    assert ov_after.moderated
+
+    // ClearAvatarCache emits command
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.pending_cmds.clear()
+    apply_msg(mut s, .ClearAvatarCache, mut cmds)
+    assert s.pending_cmds.len() == 1u64 && s.pending_cmds[0] is .ClearAvatarCache
 }

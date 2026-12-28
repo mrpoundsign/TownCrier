@@ -1,0 +1,158 @@
+namespace tc_app
+
+// Bounded moderation tombstone tracker mirroring Go internal/app/moderation.go.
+// Prevents deleted, banned, or clear-chat messages from leaking back onto OBS Chat Overlays.
+
+pub const MAX_DELETED_MSG_TOMBSTONES: u64 = 2048u64
+pub const MAX_BANNED_USER_CUTOFFS: u64 = 512u64
+
+@derive(Eq, Show)
+pub struct UserModCutoff {
+    pub cutoff_ms: i64 = 0
+    pub name_only_cutoff_ms: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ModerationTracker {
+    pub deleted_msg_ids: Set<str> = Set.new()
+    pub deleted_ring: Vec<str> = []
+    pub deleted_pos: u64 = 0u64
+    pub banned_cutoffs: Map<str, UserModCutoff> = Map.new()
+    pub banned_ring: Vec<str> = []
+    pub banned_pos: u64 = 0u64
+    pub cleared_platform_cutoffs: Map<str, i64> = Map.new()
+}
+
+fn mod_del_key(platform: str, msg_id: str) -> str {
+    let mid = msg_id.trim()
+    if (mid.is_empty()) { return "" }
+    "${std.text.ascii_lower_str(platform.trim())}:${mid}"
+}
+
+fn mod_norm_user(user_id: str, user_name: str) -> (str, str) {
+    let cid = user_id.trim()
+    let cname = std.text.ascii_lower_str(user_name.trim())
+    if (cname.starts_with("@")) { cname = cname[1..cname.len()].trim() }
+    (cid, cname)
+}
+
+fn mod_ban_keys(platform: str, user_id: str, user_name: str) -> (str, str) {
+    let plat = std.text.ascii_lower_str(platform.trim())
+    if (plat.is_empty()) { return ("", "") }
+    let (cid, cname) = mod_norm_user(user_id, user_name)
+    let id_k = if (!cid.is_empty()) { "${plat}:id:${cid}" } else { "" }
+    let nm_k = if (!cname.is_empty()) { "${plat}:name:${cname}" } else { "" }
+    (id_k, nm_k)
+}
+
+pub fn ModerationTracker.record_deleted_message(mut t: ModerationTracker, platform: str, msg_id: str) {
+    let key = mod_del_key(platform, msg_id)
+    if (key.is_empty() || t.deleted_msg_ids.contains(key)) { return }
+    if (t.deleted_ring.len() < MAX_DELETED_MSG_TOMBSTONES) {
+        t.deleted_ring.push(key.clone())
+    } else {
+        let idx = t.deleted_pos % MAX_DELETED_MSG_TOMBSTONES
+        let old = t.deleted_ring[idx].clone()
+        if (!old.is_empty()) { let _ = t.deleted_msg_ids.remove(old) }
+        t.deleted_ring[idx] = key.clone()
+        t.deleted_pos = (idx + 1u64) % MAX_DELETED_MSG_TOMBSTONES
+    }
+    let _ = t.deleted_msg_ids.insert(key)
+}
+
+fn ModerationTracker.upsert_ban_cutoff(mut t: ModerationTracker, key: str, cutoff_ms: i64, name_only: bool) {
+    if (key.is_empty() || cutoff_ms <= 0) { return }
+    if (t.banned_cutoffs.get_view(key) is .Some(prev)) {
+        let upd = prev.to_owned()
+        if (name_only) {
+            if (cutoff_ms > upd.name_only_cutoff_ms) { upd.name_only_cutoff_ms = cutoff_ms }
+        } else if (cutoff_ms > upd.cutoff_ms) {
+            upd.cutoff_ms = cutoff_ms
+        }
+        t.banned_cutoffs.insert(key.clone(), upd)
+        return
+    }
+    if (t.banned_ring.len() < MAX_BANNED_USER_CUTOFFS) {
+        t.banned_ring.push(key.clone())
+    } else {
+        let idx = t.banned_pos % MAX_BANNED_USER_CUTOFFS
+        let old = t.banned_ring[idx].clone()
+        if (!old.is_empty()) { let _ = t.banned_cutoffs.remove(old) }
+        t.banned_ring[idx] = key.clone()
+        t.banned_pos = (idx + 1u64) % MAX_BANNED_USER_CUTOFFS
+    }
+    let entry = if (name_only) {
+        UserModCutoff { name_only_cutoff_ms: cutoff_ms }
+    } else {
+        UserModCutoff { cutoff_ms: cutoff_ms }
+    }
+    t.banned_cutoffs.insert(key.clone(), entry)
+}
+
+pub fn ModerationTracker.record_banned_user(mut t: ModerationTracker, platform: str, user_id: str, user_name: str, cutoff_ms: i64) {
+    let (id_k, nm_k) = mod_ban_keys(platform, user_id, user_name)
+    if (cutoff_ms <= 0 || (id_k.is_empty() && nm_k.is_empty())) { return }
+    t.upsert_ban_cutoff(id_k, cutoff_ms, false)
+    t.upsert_ban_cutoff(nm_k, cutoff_ms, id_k.is_empty())
+}
+
+pub fn ModerationTracker.record_cleared_chat(mut t: ModerationTracker, platform: str, cutoff_ms: i64) {
+    let plat = std.text.ascii_lower_str(platform.trim())
+    if (plat.is_empty() || cutoff_ms <= 0) { return }
+    let prev = t.cleared_platform_cutoffs.lookup(plat) ?? 0
+    if (cutoff_ms > prev) {
+        t.cleared_platform_cutoffs.insert(plat, cutoff_ms)
+    }
+}
+
+pub fn ModerationTracker.is_blocked(t: ModerationTracker, platform: str, msg_id: str, user_id: str, user_name: str, ts_ms: i64) -> bool {
+    let dkey = mod_del_key(platform, msg_id)
+    if (!dkey.is_empty() && t.deleted_msg_ids.contains(dkey)) {
+        return true
+    }
+    let plat = std.text.ascii_lower_str(platform.trim())
+    if (!plat.is_empty() && ts_ms > 0) {
+        let cleared = t.cleared_platform_cutoffs.lookup(plat) ?? 0
+        if (cleared > 0 && ts_ms <= cleared) { return true }
+    }
+    let (id_k, nm_k) = mod_ban_keys(platform, user_id, user_name)
+    if (!id_k.is_empty()) {
+        if (t.banned_cutoffs.get_view(id_k) is .Some(c)) {
+            if (c.cutoff_ms > 0 && (ts_ms <= 0 || ts_ms <= c.cutoff_ms)) {
+                return true
+            }
+        }
+    }
+    if (!nm_k.is_empty()) {
+        if (t.banned_cutoffs.get_view(nm_k) is .Some(c)) {
+            if (c.name_only_cutoff_ms > 0 && (ts_ms <= 0 || ts_ms <= c.name_only_cutoff_ms)) {
+                return true
+            }
+            if (id_k.is_empty() && c.cutoff_ms > 0 && (ts_ms <= 0 || ts_ms <= c.cutoff_ms)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "moderation tracker tombstones, user ban cutoffs, clear-chat, and ring bounds" {
+    let mt = ModerationTracker {}
+    mt.record_deleted_message("twitch", "msg-1")
+    assert mt.is_blocked("twitch", "msg-1", "u1", "alice", 5000)
+    assert !mt.is_blocked("twitch", "msg-2", "u1", "alice", 5000)
+
+    mt.record_banned_user("twitch", "u42", "Spammer", 10000)
+    assert mt.is_blocked("twitch", "m1", "u42", "Spammer", 9000)
+    assert !mt.is_blocked("twitch", "m2", "u42", "Spammer", 12000)
+    // Different ID with same name is NOT blocked by ID-qualified ban
+    assert !mt.is_blocked("twitch", "m3", "u99", "Spammer", 9000)
+
+    // Name-only ban blocks regardless of incoming user ID
+    mt.record_banned_user("kick", "", "BadUser", 20000)
+    assert mt.is_blocked("kick", "m4", "u77", "baduser", 19000)
+
+    mt.record_cleared_chat("youtube", 30000)
+    assert mt.is_blocked("youtube", "m5", "u1", "ok", 29000)
+    assert !mt.is_blocked("youtube", "m6", "u1", "ok", 31000)
+}

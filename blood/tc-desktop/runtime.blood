@@ -120,6 +120,10 @@ pub enum RuntimeCmd {
     LaunchLiveLogPopout(str)
     RefreshLanIps
     RestartControlServer { bind_host: str, port: u16 }
+    WarmAvatar { platform: str, channel: str, user: str, live_url: str }
+    ClearAvatarCache
+    PruneAvatarCache
+    RefreshAvatarStats
     SavePluginKv { plugin_id: str, key: str, value: str }
     LoadPluginKv { plugin_id: str, key: str }
     InitLocalSherpa
@@ -174,6 +178,9 @@ pub enum BackendEvent {
     CSharpSidecarResult { ok: bool, detail: str, output: str }
     ServerStatus { ok: bool, port: u16, url: str }
     LanIpsLoaded(Vec<str>)
+    AvatarReady { key: str, rgba48: Vec<u8>, etag: str }
+    AvatarCacheStatsUpdated { files: u64, bytes: u64, cleared_notice: str }
+    AvatarTexturesClearAll
     ServerApiSpeak { text: str, voice: str }
     ServerApiPanicToggle
     ServerApiCycleMode

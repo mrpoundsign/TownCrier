@@ -18,6 +18,7 @@ pub struct Session {
     pub plugins: tc_pluginhost.PluginRegistry = tc_pluginhost.PluginRegistry.new()
     pub obs_mute: tc_obs.MuteSyncState = tc_obs.MuteSyncState {}
     pub ws_state: tc_ws.ApiState = tc_ws.ApiState {}
+    pub moderation: ModerationTracker = ModerationTracker {}
     pub tiktok_dedup: tc_platforms.TikTokGiftDedup = tc_platforms.TikTokGiftDedup {}
     pub processed_events: u64 = 0
     pub ignored_bot_events: u64 = 0

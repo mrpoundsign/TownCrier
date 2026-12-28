@@ -14,7 +14,8 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             if (idx < s.viewers.len()) {
                 let vw = s.viewers[idx]
                 v.row("vu_hdr", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.avatar(mut v, "av", vw.user, 34.0, tc_kit.platform_color(vw.platform))
+                    let av_id = s.avatar_textures.lookup(viewer_key(vw.platform, vw.user)) ?? ui.ImageId.none()
+                    tc_kit.avatar_or_image(mut v, "av", vw.user, 34.0, tc_kit.platform_color(vw.platform), av_id)
                     v.col("vi", ui.Box.col(2.0).with_w(.Hug).with_h(.Hug)) { mut v =>
                         v.text("vu", vw.user, accent_st)
                         v.text("vp_lbl", "${vw.platform} · ${vw.messages} messages", muted_st)

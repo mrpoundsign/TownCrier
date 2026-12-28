@@ -18,6 +18,9 @@ pub struct OverlayFeedItem {
     pub time_str: str = ""
     pub status: str = ""
     pub is_bot: bool = false
+    pub held_for_review: bool = false
+    pub moderated: bool = false
+    pub channel: str = ""
 }
 
 @derive(Eq, Show)
@@ -25,6 +28,8 @@ pub struct LiveServerState {
     pub api: ApiState = ApiState {}
     pub api_token: str = ""
     pub overlay_token: str = "tc-local-dev"
+    pub cookie_key: Vec<u8> = []
+    pub auth_epoch: u64 = 1u64
     pub sb_ws_password: str = ""
     pub active_subtitle: str = ""
     pub subtitle_visible: bool = false
@@ -118,6 +123,7 @@ struct ParsedHttpReq {
     query: str
     cookie: str
     authorization: str
+    if_none_match: str
     origin: str
     sec_fetch_site: str
     upgrade: str
@@ -133,6 +139,7 @@ struct SseClient {
     last_rev: u64
     last_style_rev: u64
     last_plugin_rev: u64
+    auth_epoch: u64
 }
 
 struct WsServerClient {
@@ -140,6 +147,22 @@ struct WsServerClient {
     kind: u8 // 0 = /ws (TownCrier Protobuf/JSON), 1 = /sb-ws (Streamer.bot JSON)
     rx_buf: std.bytes.Bytes
     sb_sess: tc_compat_streamerbot.SbWsSession
+    auth_epoch: u64
+}
+
+pub fn rotate_auth_epoch(mut st: LiveServerState, move new_cookie_key: Vec<u8>) {
+    st.cookie_key = new_cookie_key
+    st.auth_epoch += 1u64
+}
+
+fn is_item_hidden_from_overlay(it: OverlayFeedItem) -> bool {
+    if (it.held_for_review || it.moderated) { return true }
+    let st_l = std.text.ascii_lower_str(it.status.trim())
+    st_l == "moderated" || st_l == "held"
+}
+
+fn wall_unix_sec() -> i64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1_000_000_000)
 }
 
 fn json_escape_simple(s: str) -> str {
@@ -394,6 +417,7 @@ fn parse_http_request(raw: str) -> ParsedHttpReq {
     let query = if (q_idx is .Some(qi)) { target[qi + 1..target.len()].clone() } else { "" }
     let cookie = ""
     let auth = ""
+    let inm = ""
     let origin = ""
     let sfs = ""
     let upgrade = ""
@@ -404,6 +428,8 @@ fn parse_http_request(raw: str) -> ParsedHttpReq {
             cookie = line[7..line.len()].trim()
         } else if (ll.starts_with("authorization:")) {
             auth = line[14..line.len()].trim()
+        } else if (ll.starts_with("if-none-match:")) {
+            inm = line[14..line.len()].trim()
         } else if (ll.starts_with("origin:")) {
             origin = line[7..line.len()].trim()
         } else if (ll.starts_with("sec-fetch-site:")) {
@@ -416,19 +442,22 @@ fn parse_http_request(raw: str) -> ParsedHttpReq {
     }
     ParsedHttpReq {
         method: method, path: path, query: query, cookie: cookie, authorization: auth
-        origin: origin, sec_fetch_site: sfs, upgrade: upgrade, sec_ws_key: ws_key, body: body
+        if_none_match: inm, origin: origin, sec_fetch_site: sfs, upgrade: upgrade, sec_ws_key: ws_key, body: body
     }
 }
 
 fn feed_to_json(items: [OverlayFeedItem]) -> str {
     let out = std.bytes.Bytes.with_capacity(items.len() * 180 + 4)
     out.push_byte('[')
+    let emitted: u64 = 0u64
     for i in 0..items.len() {
-        if (i > 0) { out.push_byte(',') }
         let it = items[i]
+        if (is_item_hidden_from_overlay(it)) { continue }
+        if (emitted > 0u64) { out.push_byte(',') }
+        emitted += 1u64
         let paid = if (it.is_paid) { "true" } else { "false" }
         let isb = if (it.is_bot) { "true" } else { "false" }
-        out.push_str("{\"id\":\"${json_escape_simple(it.id)}\",\"time_str\":\"${json_escape_simple(it.time_str)}\",\"status\":\"${json_escape_simple(it.status)}\",\"is_bot\":${isb},\"platform\":\"${json_escape_simple(it.platform)}\",\"user\":\"${json_escape_simple(it.user)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid},\"event_kind\":\"${json_escape_simple(it.event_kind)}\",\"translated_text\":\"${json_escape_simple(it.translated_text)}\",\"user_color\":\"${json_escape_simple(it.user_color)}\",\"avatar_url\":\"${json_escape_simple(it.avatar_url)}\"}")
+        out.push_str("{\"id\":\"${json_escape_simple(it.id)}\",\"time_str\":\"${json_escape_simple(it.time_str)}\",\"status\":\"${json_escape_simple(it.status)}\",\"is_bot\":${isb},\"platform\":\"${json_escape_simple(it.platform)}\",\"channel\":\"${json_escape_simple(it.channel)}\",\"user\":\"${json_escape_simple(it.user)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid},\"event_kind\":\"${json_escape_simple(it.event_kind)}\",\"translated_text\":\"${json_escape_simple(it.translated_text)}\",\"user_color\":\"${json_escape_simple(it.user_color)}\",\"avatar_url\":\"${json_escape_simple(it.avatar_url)}\"}")
     }
     out.push_byte(']')
     out.to_str() ?? "[]"
@@ -461,6 +490,7 @@ fn build_chat_overlay_snapshot_json(st: LiveServerState, preset_id_override: str
     let sub_cnt: i64 = 0
     let cheer_cnt: i64 = 0
     for it in st.recent_feed {
+        if (is_item_hidden_from_overlay(it)) { continue }
         if (!feed_item_matches_preset(it, preset)) { continue }
         let ek = std.text.ascii_lower_str(it.event_kind.trim())
         if (ek == "like" && likes_mode != "feed") { continue }
@@ -601,10 +631,12 @@ fn dispatch_ws_proto_and_cmd(
 fn accept_http_client(
     move client: std.os.Fd,
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    avatar_store: std.sync.Shared<std.sync.Mutex<AvatarStore>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
     mut sse_clients: Vec<SseClient>,
     mut ws_clients: Vec<WsServerClient>,
-) needs { std.sys.Net, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now_unix = wall_unix_sec()
     let buf = std.bytes.Bytes.with_capacity(8192)
     let _ = std.sys.Net.recv_upto(client, mut buf, 8192) catch {
         _ => { std.sys.Net.close_quiet(move client); return }
@@ -626,8 +658,8 @@ fn accept_http_client(
     // WebSocket Upgrade: /ws (TownCrier Protobuf + JSON)
     if (req.method == "GET" && req.path == "/ws" && req.upgrade == "websocket" && !req.sec_ws_key.is_empty()) {
         let qtok = parse_query_param(req.query, "token")
-        let api_ok = std.sync.Shared.with_mutex(shared) { mut st =>
-            check_api_auth(st.api_token, req.authorization, qtok)
+        let (api_ok, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
+            (check_api_auth(st.api_token, req.authorization, qtok), st.auth_epoch)
         }
         if (!api_ok) {
             let resp = format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
@@ -643,17 +675,17 @@ fn accept_http_client(
         std.sys.Net.set_nonblocking(client, true) catch { _ => () }
         ws_clients.push(WsServerClient {
             fd: move client, kind: 0u8, rx_buf: std.bytes.Bytes.new()
-            sb_sess: tc_compat_streamerbot.SbWsSession {}
+            sb_sess: tc_compat_streamerbot.SbWsSession {}, auth_epoch: cur_epoch
         })
         return
     }
 
     // WebSocket Upgrade: /sb-ws (@streamerbot/client compatible)
     if (req.method == "GET" && req.path == "/sb-ws" && req.upgrade == "websocket" && !req.sec_ws_key.is_empty()) {
-        let (pw, acts) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let (pw, acts, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
             let list: Vec<(str, str, bool)> = []
             for (aid, anm) in st.actions_summary { list.push((aid.clone(), anm.clone(), true)) }
-            (st.sb_ws_password.clone(), list)
+            (st.sb_ws_password.clone(), list, st.auth_epoch)
         }
         let accept = ws_server_accept_key(req.sec_ws_key)
         let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
@@ -673,7 +705,7 @@ fn accept_http_client(
         }
         std.sys.Net.set_nonblocking(client, true) catch { _ => () }
         ws_clients.push(WsServerClient {
-            fd: move client, kind: 1u8, rx_buf: std.bytes.Bytes.new(), sb_sess: sess
+            fd: move client, kind: 1u8, rx_buf: std.bytes.Bytes.new(), sb_sess: sess, auth_epoch: cur_epoch
         })
         return
     }
@@ -682,14 +714,14 @@ fn accept_http_client(
     if (req.method == "GET" && (req.path == "/api/overlay/stream" || req.path == "/api/overlay/subtitles/stream")) {
         let qtok = parse_query_param(req.query, "token")
         let is_sub = req.path == "/api/overlay/subtitles/stream"
-        let (allowed, init_payload, rev, s_rev, p_rev) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+        let (allowed, init_payload, rev, s_rev, p_rev, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             if (!ok) {
-                (false, "", 0u64, 0u64, 0u64)
+                (false, "", 0u64, 0u64, 0u64, st.auth_epoch)
             } else if (is_sub) {
-                (true, std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }), st.subtitle_rev, st.style_rev, st.plugin_rev)
+                (true, std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }), st.subtitle_rev, st.style_rev, st.plugin_rev, st.auth_epoch)
             } else {
-                (true, build_overlay_sse_state_json(st), st.overlay_rev, st.style_rev, st.plugin_rev)
+                (true, build_overlay_sse_state_json(st), st.overlay_rev, st.style_rev, st.plugin_rev, st.auth_epoch)
             }
         }
         if (!allowed) {
@@ -712,6 +744,7 @@ fn accept_http_client(
             last_rev: rev
             last_style_rev: s_rev
             last_plugin_rev: p_rev
+            auth_epoch: cur_epoch
         })
         return
     }
@@ -726,10 +759,10 @@ fn accept_http_client(
             if (sub_p == "events" && validate_plugin_uuid_segment(puuid)) {
                 let qtok = parse_query_param(req.query, "token")
                 let wfilter = parse_query_param(req.query, "widget")
-                let (allowed, replay_buf, s_rev, p_rev) = std.sync.Shared.with_mutex(shared) { mut st =>
-                    let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+                let (allowed, replay_buf, s_rev, p_rev, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
+                    let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
                     if (!ok) {
-                        (false, "", 0u64, 0u64)
+                        (false, "", 0u64, 0u64, st.auth_epoch)
                     } else {
                         let rb = std.bytes.Bytes.new()
                         rb.push_str(": connected\n\n")
@@ -746,7 +779,7 @@ fn accept_http_client(
                         if (!wfilter.is_empty()) {
                             rb.push_str("event: style\ndata: ${build_plugin_widget_style_json(st, puuid, wfilter)}\n\n")
                         }
-                        (true, rb.to_str() ?? ": connected\n\n", st.style_rev, st.plugin_rev)
+                        (true, rb.to_str() ?? ": connected\n\n", st.style_rev, st.plugin_rev, st.auth_epoch)
                     }
                 }
                 if (!allowed) {
@@ -768,6 +801,7 @@ fn accept_http_client(
                     last_rev: 0u64
                     last_style_rev: s_rev
                     last_plugin_rev: p_rev
+                    auth_epoch: cur_epoch
                 })
                 return
             }
@@ -853,12 +887,17 @@ fn accept_http_client(
         let qtok = parse_query_param(req.query, "token")
         let tgt = parse_query_param(req.query, "target")
         let (allowed, set_cookie, html_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             if (!ok) {
                 (false, "", "Invalid or missing overlay token")
             } else {
                 let hdr = if (!qtok.is_empty() && constant_time_token_eq(qtok, st.overlay_token)) {
-                    "Set-Cookie: ${build_overlay_cookie_header(st.overlay_token)}"
+                    let val = if (st.cookie_key.len() >= 16u64) {
+                        seal_overlay_cookie(st.cookie_key.view_of(), st.overlay_token, "overlay", now_unix) ?? st.overlay_token.clone()
+                    } else {
+                        st.overlay_token.clone()
+                    }
+                    "Set-Cookie: ${build_overlay_cookie_header(val)}"
                 } else { "" }
                 (true, hdr, render_overlay_preview_html(st, tgt, qtok))
             }
@@ -868,11 +907,42 @@ fn accept_http_client(
         } else {
             format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, html_body)
         }
+    } else if (req.method == "GET" && req.path == "/api/overlay/avatar") {
+        let qtok = parse_query_param(req.query, "token")
+        let allowed = std.sync.Shared.with_mutex(shared) { mut st =>
+            check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+        }
+        if (!allowed) {
+            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+        } else {
+            let plat = parse_query_param(req.query, "platform")
+            let usr = parse_query_param(req.query, "user")
+            let sz = parse_query_param(req.query, "size")
+            if (!is_supported_avatar_platform(plat) || usr.trim().is_empty()) {
+                format_http_response("404 Not Found", "text/plain; charset=utf-8", "Cache-Control: private, max-age=30", "avatar not found")
+            } else {
+                let hit_opt: Option<CachedAvatar> = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                    let (found, _need_ref) = avs.peek_cached(plat, usr, sz, now_unix)
+                    found
+                }
+                match (hit_opt) {
+                    .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "Cache-Control: private, max-age=30", "avatar not found")
+                    .Some(entry) => {
+                        if (!entry.etag.is_empty() && etag_matches(req.if_none_match, entry.etag)) {
+                            format_http_response("304 Not Modified", entry.content_type, "ETag: ${entry.etag}\r\nCache-Control: private, max-age=300", "")
+                        } else {
+                            let eh = if (!entry.etag.is_empty()) { "ETag: ${entry.etag}\r\nCache-Control: private, max-age=300" } else { "Cache-Control: private, max-age=300" }
+                            format_http_response_bytes("200 OK", entry.content_type, eh, entry.data.view_of())
+                        }
+                    }
+                }
+            }
+        }
     } else if (req.method == "GET" && req.path == "/api/overlay/chat") {
         let qtok = parse_query_param(req.query, "token")
         let pid = parse_query_param(req.query, "preset_id")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             (ok, if (ok) { build_chat_overlay_snapshot_json(st, pid) } else { "{}" })
         }
         if (!allowed) {
@@ -883,7 +953,7 @@ fn accept_http_client(
     } else if (req.method == "GET" && req.path == "/api/overlay/style") {
         let qtok = parse_query_param(req.query, "token")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             (ok, if (ok) { build_overlay_style_api_json(st) } else { "" })
         }
         if (!allowed) {
@@ -895,12 +965,17 @@ fn accept_http_client(
         let qtok = parse_query_param(req.query, "token")
         let embedded = parse_query_param(req.query, "embedded") == "1"
         let (allowed, set_cookie, status_override, html_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             if (!ok) {
                 (false, "", "403 Forbidden", "Invalid or missing overlay token")
             } else {
                 let hdr = if (!qtok.is_empty() && constant_time_token_eq(qtok, st.overlay_token)) {
-                    "Set-Cookie: ${build_overlay_cookie_header(st.overlay_token)}"
+                    let val = if (st.cookie_key.len() >= 16u64) {
+                        seal_overlay_cookie(st.cookie_key.view_of(), st.overlay_token, "overlay", now_unix) ?? st.overlay_token.clone()
+                    } else {
+                        st.overlay_token.clone()
+                    }
+                    "Set-Cookie: ${build_overlay_cookie_header(val)}"
                 } else {
                     ""
                 }
@@ -957,7 +1032,7 @@ fn accept_http_client(
         } else {
             let qtok = parse_query_param(req.query, "token")
             let auth_ok = std.sync.Shared.with_mutex(shared) { mut st =>
-                check_overlay_auth(st.overlay_token, req.cookie, qtok)
+                check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             }
             if (!auth_ok) {
                 format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
@@ -1122,7 +1197,7 @@ fn accept_http_client(
     } else if (req.method == "GET" && req.path == "/api/overlay/feed") {
         let qtok = parse_query_param(req.query, "token")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             (ok, if (ok) { feed_to_json(st.recent_feed.view_of()) } else { "[]" })
         }
         if (!allowed) {
@@ -1133,7 +1208,7 @@ fn accept_http_client(
     } else if (req.method == "GET" && req.path == "/api/overlay/subtitle") {
         let qtok = parse_query_param(req.query, "token")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             let j = if (ok) { std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }) } else { "" }
             (ok, j)
         }
@@ -1145,7 +1220,7 @@ fn accept_http_client(
     } else if (req.method == "GET" && req.path == "/api/overlay/tts") {
         let qtok = parse_query_param(req.query, "token")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
             let j = if (ok) {
                 std.json.encode(NowSpeakingResp {
                     active: st.now_speaking_active
@@ -1174,12 +1249,16 @@ fn pump_sse_clients(
     send_keepalive: bool,
 ) needs { std.sys.Net } {
     if (sse_clients.len() == 0u64) { return }
-    let (ov_rev, sub_rev, s_rev, p_rev, ov_json, sub_json) = std.sync.Shared.with_mutex(shared) { mut st =>
+    let (ov_rev, sub_rev, s_rev, p_rev, cur_epoch, ov_json, sub_json) = std.sync.Shared.with_mutex(shared) { mut st =>
         let sj = std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
-        (st.overlay_rev, st.subtitle_rev, st.style_rev, st.plugin_rev, build_overlay_sse_state_json(st), sj)
+        (st.overlay_rev, st.subtitle_rev, st.style_rev, st.plugin_rev, st.auth_epoch, build_overlay_sse_state_json(st), sj)
     }
     let old = std.mem.take(mut sse_clients)
     for cli in move old {
+        if (cli.auth_epoch != cur_epoch) {
+            std.sys.Net.close_quiet(move cli.fd)
+            continue
+        }
         let keep = true
         if (cli.kind == 2u8) {
             if (p_rev != cli.last_plugin_rev) {
@@ -1248,8 +1327,13 @@ fn pump_ws_clients(
     cmd_tx: std.sync.Sink<ServerCmd>,
 ) needs { std.sys.Net } {
     if (ws_clients.len() == 0u64) { return }
+    let cur_epoch = std.sync.Shared.with_mutex(shared) { mut st => st.auth_epoch }
     let old = std.mem.take(mut ws_clients)
     for cli in move old {
+        if (cli.auth_epoch != cur_epoch) {
+            std.sys.Net.close_quiet(move cli.fd)
+            continue
+        }
         let keep = true
         let tmp = std.bytes.Bytes.with_capacity(4096)
         let n_opt: Option<u64> = try {
@@ -1310,15 +1394,16 @@ fn pump_ws_clients(
     }
 }
 
-// Binds <bind_host>:<port> (port 0 picks ephemeral) and serves HTTP REST, SSE, /ws, /sb-ws & OBS overlays.
-pub fn run_control_server_bound(
+// Binds <bind_host>:<port> (port 0 picks ephemeral) and serves HTTP REST, SSE, /ws, /sb-ws, /api/overlay/avatar & OBS overlays.
+pub fn run_control_server_bound_with_avatars(
     bind_host: str,
     port: u16,
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    avatar_store: std.sync.Shared<std.sync.Mutex<AvatarStore>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
     stop_flag: std.sync.Atomic<bool>,
     on_status: |bool, u16, str| -> (),
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let trimmed = bind_host.trim()
     let ip = if (trimmed == "0.0.0.0" || trimmed == "*") {
         std.sys.Ipv4Addr.UNSPECIFIED
@@ -1353,7 +1438,7 @@ pub fn run_control_server_bound(
         match (move accepted) {
             .Some(cli) => {
                 std.sys.Net.set_nonblocking(cli, false) catch { _ => () }
-                accept_http_client(move cli, shared, cmd_tx, mut sse_clients, mut ws_clients)
+                accept_http_client(move cli, shared, avatar_store, cmd_tx, mut sse_clients, mut ws_clients)
             }
             .None => {
                 loop_ticks += 1u64
@@ -1368,14 +1453,55 @@ pub fn run_control_server_bound(
     on_status(false, bound_port, "Server stopped")
 }
 
+pub fn run_control_server_bound(
+    bind_host: str,
+    port: u16,
+    shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    cmd_tx: std.sync.Sink<ServerCmd>,
+    stop_flag: std.sync.Atomic<bool>,
+    on_status: |bool, u16, str| -> (),
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let tmp_av = std.sync.Shared.new_mutex(AvatarStore {})
+    run_control_server_bound_with_avatars(bind_host, port, shared, tmp_av, cmd_tx, stop_flag, on_status)
+    std.sync.Shared.release_mutex(move tmp_av)
+}
+
 pub fn run_control_server(
     port: u16,
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
     stop_flag: std.sync.Atomic<bool>,
     on_status: |bool, u16, str| -> (),
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     run_control_server_bound("127.0.0.1", port, shared, cmd_tx, stop_flag, on_status)
+}
+
+fn http_roundtrip_head(addr: std.sys.SocketAddr, raw_req: str) -> (str, u64) needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(addr, .None) catch { _ => return ("", 0u64) }
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, std.bytes.of_str(raw_req).view_of()) catch { _ => return ("", 0u64) }
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..8 {
+        tmp.clear()
+        let n = std.sys.Net.recv_upto(fd, mut tmp, 4096) catch { _ => 0u64 }
+        if (n == 0u64) { break }
+        buf.push_bytes(tmp.view_of())
+        if (buf.len() >= 65536u64) { break }
+    }
+    let raw = buf.view_of()
+    let split = raw.len()
+    if (raw.len() >= 4u64) {
+        for i in 0..(raw.len() - 3u64) {
+            if (raw[i] == '\r' && raw[i + 1u64] == '\n' && raw[i + 2u64] == '\r' && raw[i + 3u64] == '\n') {
+                split = i
+                break
+            }
+        }
+    }
+    let head = std.text.from_utf8_slice(raw[0..split]) catch { _ => "" }
+    let body_len = if (split + 4u64 <= raw.len()) { raw.len() - (split + 4u64) } else { 0u64 }
+    (head, body_len)
 }
 
 fn http_roundtrip(addr: std.sys.SocketAddr, raw_req: str) -> str needs { std.sys.Net } {
@@ -1493,18 +1619,22 @@ test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run,
             let s_style_api = http_roundtrip(addr, "GET /api/overlay/style?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             assert s_style_api.contains("200 OK") && s_style_api.contains("--tc-accent")
 
-            // 4a. /overlay/preview & /api/overlay/chat preset filtering + likes mode + control_api_enabled gate
+            // 4a. /overlay/preview & /api/overlay/chat preset filtering + likes mode + moderation exclusion + control_api_enabled gate
             let s_prev = http_roundtrip(addr, "GET /overlay/preview?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_prev.contains("200 OK") && s_prev.contains("Live Overlay Preview")
+            assert s_prev.contains("200 OK") && s_prev.contains("Live Overlay Preview") && !s_prev.contains("iframe src=\"/overlay?preview=1&embedded=1&token=")
             std.sync.Shared.with_mutex(shared) { mut st =>
                 st.recent_feed.push(OverlayFeedItem { platform: "tiktok", user: "mia", text: "liked x5", event_kind: "like" })
+                st.recent_feed.push(OverlayFeedItem { platform: "twitch", user: "badguy", text: "secret-mod-msg", moderated: true })
+                st.recent_feed.push(OverlayFeedItem { platform: "twitch", user: "heldguy", text: "secret-held-msg", held_for_review: true })
                 st.chat_behavior.tiktok_likes_mode = "ticker"
                 st.tiktok_total_likes = 77u64
                 st.last_like_user = "mia"
                 st.last_like_count = 5
             }
             let s_chat_api = http_roundtrip(addr, "GET /api/overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_chat_api.contains("200 OK") && s_chat_api.contains("alice") && !s_chat_api.contains("liked x5") && s_chat_api.contains("\"tiktok_likes_total\":77")
+            assert s_chat_api.contains("200 OK") && s_chat_api.contains("alice") && !s_chat_api.contains("liked x5") && !s_chat_api.contains("secret-mod-msg") && !s_chat_api.contains("secret-held-msg") && s_chat_api.contains("\"tiktok_likes_total\":77")
+            let s_feed_mod = http_roundtrip(addr, "GET /api/overlay/feed?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert !s_feed_mod.contains("secret-mod-msg") && !s_feed_mod.contains("secret-held-msg")
             std.sync.Shared.with_mutex(shared) { mut st => st.control_api_enabled = false }
             let s_dis = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer api-secret\r\n\r\n")
             assert s_dis.contains("404 Not Found")
@@ -1609,6 +1739,92 @@ test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run,
         }
         std.sync.Sink.release(move sink)
         std.sync.Channel.release(move ch)
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "live control server: encrypted overlay cookie, /api/overlay/avatar ETag/304, and auth rotation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let key0 = generate_overlay_cookie_key()
+        let shared = std.sync.Shared.new_mutex(LiveServerState {
+            overlay_token: "tok-enc-1"
+            cookie_key: key0
+            recent_feed: [OverlayFeedItem { platform: "twitch", user: "alice", text: "hi" }]
+        })
+        let av_st = AvatarStore {}
+        let png = make_test_png(64u32, 64u32, 56u8, 189u8, 248u8)
+        let .Some((_p, _u, stem)) = normalize_avatar_platform_user("twitch", "alice") else { assert false; return }
+        let .Some((_fe, th_e, _r48)) = av_st.store_validated_bytes("twitch", "alice", "https://static-cdn.jtvnw.net/a.png", png.view_of(), av_st.current_gen(stem), 1000) else {
+            assert false; return
+        }
+        let av_shared = std.sync.Shared.new_mutex(av_st)
+        let ch = std.sync.Channel.new<ServerCmd>(8)
+        let sink = ch.sink()
+        let stop = std.sync.Atomic.new(false)
+        let ready_port = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                let ss = shared.share()
+                let avs = av_shared.share()
+                let sk = std.sync.Sink.share(sink)
+                run_control_server_bound_with_avatars("127.0.0.1", 0u16, ss, avs, sk, stop) { ok, p, _msg =>
+                    if (ok) { ready_port.store(p.to_u64(), .Release) }
+                }
+                std.sync.Shared.release_mutex(move ss)
+                std.sync.Shared.release_mutex(move avs)
+                std.sync.Sink.release(move sk)
+            }
+            let port: u16 = 0u16
+            for _ in 0..80 {
+                let p = ready_port.load(.Acquire)
+                if (p > 0u64) { port = p.to_u16(); break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert port > 0u16
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+
+            // 1. /overlay?token=... sets encrypted cookie (must NOT contain raw token)
+            let ov = http_roundtrip(addr, "GET /overlay?token=tok-enc-1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert ov.contains("200 OK") && ov.contains("Set-Cookie: tc_overlay_token=") && !ov.contains("tc_overlay_token=tok-enc-1")
+            let cookie_val = ""
+            for ln in ov.split("\r\n") {
+                if (ln.starts_with("Set-Cookie: tc_overlay_token=")) {
+                    let rest = ln[29..ln.len()].clone()
+                    let sc = rest.find(";") catch { _ => rest.len() }
+                    cookie_val = rest[0..sc].trim()
+                    break
+                }
+            }
+            assert !cookie_val.is_empty()
+
+            // 2. Encrypted cookie authenticates /api/overlay/avatar (200 OK + ETag + 304 Not Modified)
+            let (av_ok, av_body_len) = http_roundtrip_head(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
+            assert av_ok.contains("200 OK") && av_ok.contains("image/png") && av_ok.contains("ETag: ${th_e.etag}") && av_body_len > 0u64
+            let av_304 = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=${cookie_val}\r\nIf-None-Match: ${th_e.etag}\r\n\r\n")
+            assert av_304.contains("304 Not Modified")
+            let av_404 = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=nobody&size=thumb HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
+            assert av_404.contains("404 Not Found")
+
+            // 3. Raw plaintext token cookie is rejected when cookie_key is active
+            let raw_bad = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=tok-enc-1\r\n\r\n")
+            assert raw_bad.contains("403 Forbidden")
+
+            // 4. Token/key rotation invalidates old encrypted cookie immediately
+            let key1 = generate_overlay_cookie_key()
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.overlay_token = "tok-enc-2"
+                rotate_auth_epoch(mut st, key1)
+            }
+            let after_rot = http_roundtrip(addr, "GET /api/overlay/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
+            assert after_rot.contains("403 Forbidden")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        std.sync.Shared.release_mutex(move av_shared)
         std.sync.Shared.release_mutex(move shared)
     }
 }

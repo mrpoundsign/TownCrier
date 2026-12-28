@@ -39,6 +39,135 @@ pub fn build_overlay_cookie_header(token: str) -> str {
     "tc_overlay_token=${token}; HttpOnly; SameSite=Strict; Path=/"
 }
 
+pub const OVERLAY_COOKIE_MAX_AGE_SEC: i64 = 30 * 86400
+pub const DESIGNER_COOKIE_MAX_AGE_SEC: i64 = 7 * 86400
+pub const OVERLAY_COOKIE_MAX_SKEW_SEC: i64 = 300
+
+@derive(std.Json, Eq, Show)
+struct OverlayCookiePayload {
+    pub cid: str = ""
+    pub scope: str = ""
+    pub iat: i64 = 0
+}
+
+pub fn generate_overlay_cookie_key() -> Vec<u8> needs { std.sys.Random } {
+    std.sys.Random.bytes(32u64) catch {
+        _ => Vec.filled(32u64, 0x5Au8)
+    }
+}
+
+pub fn derive_overlay_cookie_key(cookie_key: [u8], expected_token: str) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(cookie_key.len() + expected_token.len() + 32u64)
+    b.push_bytes(cookie_key)
+    b.push_byte(':')
+    b.push_str(expected_token)
+    b.push_str(":towncrier-overlay-auth-v2")
+    std.crypto.sha256(b.view_of())
+}
+
+fn cookie_scope_allows(have: str, required: str) -> bool {
+    if (required.is_empty()) { return false }
+    if (have == "designer") { return required == "overlay" || required == "designer" }
+    have == "overlay" && required == "overlay"
+}
+
+fn cookie_max_age_for_scope(scope: str) -> i64 {
+    if (scope == "designer") { DESIGNER_COOKIE_MAX_AGE_SEC } else { OVERLAY_COOKIE_MAX_AGE_SEC }
+}
+
+pub fn seal_overlay_cookie(cookie_key: [u8], expected_token: str, scope: str, now_unix: i64) -> Option<str> needs { std.sys.Random } {
+    if (cookie_key.len() < 16u64 || expected_token.is_empty()) { return .None }
+    if (scope != "overlay" && scope != "designer") { return .None }
+    let cid_bytes = std.sys.Random.bytes(16u64) catch { _ => return .None }
+    let nonce = std.sys.Random.bytes(12u64) catch { _ => return .None }
+    let cid_hex = hex_encode_slice(cid_bytes.view_of())
+    let payload_s = std.json.encode(OverlayCookiePayload { cid: cid_hex, scope: scope.clone(), iat: now_unix })
+    let key = derive_overlay_cookie_key(cookie_key, expected_token)
+    let out = std.bytes.Bytes.with_capacity(12u64 + payload_s.len() + 16u64)
+    out.push_bytes(nonce.view_of())
+    let sealed_ct = std.bytes.Bytes.with_capacity(payload_s.len() + 16u64)
+    let ok = try {
+        std.crypto.aes_gcm_seal(key[0..32], nonce.view_of(), [], std.bytes.of_str(payload_s).view_of(), mut sealed_ct)?
+        true
+    } catch { _ => false }
+    if (!ok) { return .None }
+    out.push_bytes(sealed_ct.view_of())
+    .Some(std.enc.base64_str(out.view_of(), std.enc.Base64.UrlNoPad))
+}
+
+pub fn open_overlay_cookie(cookie_key: [u8], expected_token: str, raw_cookie: str, required_scope: str, now_unix: i64) -> bool {
+    if (cookie_key.len() < 16u64 || expected_token.is_empty() || raw_cookie.trim().is_empty()) {
+        return false
+    }
+    let sealed_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(raw_cookie.trim()).view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch { _ => .None }
+    let .Some(sealed) = sealed_opt else { return false }
+    if (sealed.len() < 28u64) { return false }
+    let key = derive_overlay_cookie_key(cookie_key, expected_token)
+    let plain = std.bytes.Bytes.with_capacity(sealed.len())
+    let ok = try {
+        std.crypto.aes_gcm_open(key[0..32], sealed.view_of()[0..12], [], sealed.view_of()[12..sealed.len()], mut plain)?
+        true
+    } catch { _ => false }
+    if (!ok) { return false }
+    let p_str = plain.to_str() catch { _ => return false }
+    let payload = std.json.decode<OverlayCookiePayload>(p_str) catch { _ => return false }
+    if (payload.cid.is_empty() || !cookie_scope_allows(payload.scope, required_scope)) {
+        return false
+    }
+    if (payload.iat <= 0 || payload.iat > now_unix + OVERLAY_COOKIE_MAX_SKEW_SEC) {
+        return false
+    }
+    if ((now_unix - payload.iat) > cookie_max_age_for_scope(payload.scope)) {
+        return false
+    }
+    true
+}
+
+pub fn check_overlay_auth_v2(
+    cookie_key: [u8],
+    expected_token: str,
+    cookie_header: str,
+    query_token: str,
+    required_scope: str,
+    now_unix: i64,
+) -> bool {
+    if (expected_token.is_empty()) {
+        return true
+    }
+    if (!query_token.is_empty() && constant_time_token_eq(query_token, expected_token)) {
+        return true
+    }
+    for part in cookie_header.split(";") {
+        let p = part.trim()
+        if (p.starts_with("tc_overlay_token=")) {
+            let val = p[17..p.len()].trim()
+            if (cookie_key.len() >= 16u64) {
+                if (open_overlay_cookie(cookie_key, expected_token, val, required_scope, now_unix)) {
+                    return true
+                }
+            } else if (constant_time_token_eq(val, expected_token)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn etag_matches(if_none_match: str, etag: str) -> bool {
+    let want = etag.trim()
+    if (want.starts_with("W/")) { want = want[2..want.len()].trim() }
+    if (want.is_empty()) { return false }
+    for raw in if_none_match.split(",") {
+        let cand = raw.trim()
+        if (cand == "*") { return true }
+        if (cand.starts_with("W/")) { cand = cand[2..cand.len()].trim() }
+        if (cand == want) { return true }
+    }
+    false
+}
+
 pub fn check_overlay_auth(expected_token: str, cookie_header: str, query_token: str) -> bool {
     if (expected_token.is_empty()) {
         return true
@@ -410,6 +539,28 @@ test "overlay cookie auth enforces HttpOnly SameSite=Strict Path=/ token" {
     assert render_subtitle_overlay_html("hello", true).contains("display:block")
     assert render_tts_overlay_html(".pill{color:red}").contains(".pill{color:red}")
     assert render_unified_overlay_html(0.05, 0.1, 0.4, "").contains("TownCrier Unified Overlay")
+
+    assert etag_matches("\"abc123\"", "\"abc123\"")
+    assert etag_matches("W/\"abc123\"", "\"abc123\"")
+    assert etag_matches("*", "\"abc123\"")
+    assert etag_matches("\"other\", \"abc123\"", "\"abc123\"")
+    assert !etag_matches("\"nope\"", "\"abc123\"")
+
+    provide { std.sys.Random.Live } {
+        let key = generate_overlay_cookie_key()
+        assert key.len() == 32u64
+        let .Some(sealed) = seal_overlay_cookie(key.view_of(), "tok-1", "overlay", 100000) else {
+            assert false; return
+        }
+        assert !sealed.contains("tok-1")
+        assert open_overlay_cookie(key.view_of(), "tok-1", sealed, "overlay", 100010)
+        assert !open_overlay_cookie(key.view_of(), "tok-2", sealed, "overlay", 100010)
+        assert !open_overlay_cookie(key.view_of(), "tok-1", sealed, "designer", 100010)
+        assert !open_overlay_cookie(key.view_of(), "tok-1", sealed, "overlay", 100000 + OVERLAY_COOKIE_MAX_AGE_SEC + 10)
+        assert !open_overlay_cookie(key.view_of(), "tok-1", sealed, "overlay", 99000)
+        assert check_overlay_auth_v2(key.view_of(), "tok-1", "tc_overlay_token=${sealed}", "", "overlay", 100010)
+        assert !check_overlay_auth_v2(key.view_of(), "tok-1", "tc_overlay_token=tok-1", "", "overlay", 100010)
+    }
 }
 
 test "control.v1 protobuf dispatcher handles mode, speak, volume, and panic" {

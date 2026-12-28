@@ -134,7 +134,13 @@ function applyChatSnapshot(snap){
     if(!sameAuthor){
       const st=document.createElement('span');st.className='status';st.textContent=ek==='like'?'♥':(m.is_paid?'★':'•');row.appendChild(st);
       const b=document.createElement('span');b.className='plat '+plat;b.textContent=plat.toUpperCase()||'CHAT';row.appendChild(b);row.appendChild(makePlatIcon(plat));
-      if(m.avatar_url){const im=document.createElement('img');im.className='avatar';im.src=m.avatar_url;row.appendChild(im);}
+      let imgSrc='';
+      const direct=String(m.avatar_url||'').trim();
+      const isSupPlat=plat==='twitch'||plat==='youtube'||plat==='kick'||plat==='tiktok';
+      if(direct.startsWith('/api/overlay/avatar')){imgSrc=direct;}
+      else if(isSupPlat&&m.user){const q=new URLSearchParams();q.set('platform',plat);q.set('user',m.user);q.set('size','thumb');if(m.channel)q.set('channel',m.channel);imgSrc='/api/overlay/avatar?'+q.toString();}
+      else if(/^https?:\\/\\//i.test(direct)){imgSrc=direct;}
+      if(imgSrc){const im=document.createElement('img');im.className='avatar';im.src=imgSrc;im.alt='';im.referrerPolicy='no-referrer';im.onerror=()=>{const fb=document.createElement('span');fb.className='avatar';fb.textContent=((m.user||'?')[0]||'?').toUpperCase();im.replaceWith(fb);};row.appendChild(im);}
       else{const av=document.createElement('span');av.className='avatar';av.textContent=((m.user||'?')[0]||'?').toUpperCase();row.appendChild(av);}
       const u=document.createElement('span');u.className='user '+plat+(m.user_color?' has-user-color':'');if(m.user_color)u.style.setProperty('--user-color',m.user_color);u.textContent=m.user||'viewer';row.appendChild(u);
     }
@@ -380,18 +386,17 @@ pollAll();setInterval(pollAll,3000);
 """
 }
 
-pub fn render_overlay_preview_html(st: LiveServerState, target: str, token: str) -> str {
+pub fn render_overlay_preview_html(st: LiveServerState, target: str, _token: str) -> str {
     let (cw, ch) = normalize_unified_overlay_size(st.unified_width, st.unified_height)
     let tgt = std.text.ascii_lower_str(target.trim())
-    let tok_q = if (token.is_empty()) { "" } else { "&token=${html_escape_attr(token)}" }
     let frame_src = if (tgt == "chat") {
-        "/overlay/chat?preview=1&embedded=1${tok_q}"
+        "/overlay/chat?preview=1&embedded=1"
     } else if (tgt == "tts") {
-        "/overlay/tts?preview=1&embedded=1${tok_q}"
+        "/overlay/tts?preview=1&embedded=1"
     } else if (tgt == "subtitles") {
-        "/overlay/subtitles?preview=1&embedded=1${tok_q}"
+        "/overlay/subtitles?preview=1&embedded=1"
     } else {
-        "/overlay?preview=1&embedded=1${tok_q}"
+        "/overlay?preview=1&embedded=1"
     }
     """
 <!DOCTYPE html>

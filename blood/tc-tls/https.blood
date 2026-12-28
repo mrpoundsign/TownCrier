@@ -50,6 +50,14 @@ pub struct HttpsResponse {
     pub location: str = ""
 }
 
+@derive(Eq, Show)
+pub struct HttpsBytesResponse {
+    pub status: i32
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+    pub location: str = ""
+}
+
 fn find_header_end(buf: [u8]) -> Option<u64> {
     if (buf.len() < 4) { return .None }
     for i in 0..(buf.len() - 3) {
@@ -60,11 +68,12 @@ fn find_header_end(buf: [u8]) -> Option<u64> {
     .None
 }
 
-fn parse_status_and_headers(hdr_str: str) -> (i32, i64, bool, str) {
+pub fn parse_status_headers_ct(hdr_str: str) -> (i32, i64, bool, str, str) {
     let status: i32 = 0
     let content_len: i64 = -1
     let chunked = false
     let location = ""
+    let content_type = ""
     let lines = hdr_str.split("\r\n")
     for idx in 0..lines.len() {
         let ln = lines[idx].trim()
@@ -84,8 +93,15 @@ fn parse_status_and_headers(hdr_str: str) -> (i32, i64, bool, str) {
             chunked = true
         } else if (k == "location") {
             location = v.clone()
+        } else if (k == "content-type") {
+            content_type = v.clone()
         }
     }
+    (status, content_len, chunked, location, content_type)
+}
+
+fn parse_status_and_headers(hdr_str: str) -> (i32, i64, bool, str) {
+    let (status, content_len, chunked, location, _ct) = parse_status_headers_ct(hdr_str)
     (status, content_len, chunked, location)
 }
 
@@ -372,6 +388,104 @@ pub fn https_download_to_file(
     .Err("too many redirects")
 }
 
+/// Performs an HTTPS GET returning raw bytes, validating the initial URL and every redirect hop
+/// before dialing, and enforcing a strict `max_bytes` body cap.
+pub fn https_get_bytes_checked(
+    url_in: str,
+    max_bytes: u64,
+    timeout_ms: i32,
+    validate_hop: |str| -> bool,
+) -> Result<HttpsBytesResponse, str> needs { TlsSys } {
+    let url = url_in.clone()
+    let max_hops: u64 = 5u64
+    let raw_cap = max_bytes + 65536u64
+    for _hop in 0..max_hops {
+        if (!validate_hop(url)) {
+            return .Err("blocked URL hop")
+        }
+        let .Some(u) = parse_url(url) else {
+            return .Err("invalid URL: ${url}")
+        }
+        if (!u.is_tls) {
+            return .Err("https_get_bytes_checked requires https:// URL")
+        }
+        let s = match (TlsStream.connect(u.host, u.port, timeout_ms)) {
+            .Ok(st) => st
+            .Err(e) => return .Err(e)
+        }
+        let req = build_http_req("GET", u, "Accept: image/*,*/*;q=0.5\r\n", "")
+        if (!s.write_str(req)) {
+            s.close()
+            return .Err("TLS write failed")
+        }
+        let raw = std.bytes.Bytes.with_capacity(8192u64)
+        let scratch: Vec<u8> = Vec.filled(8192u64, 0u8)
+        let hdr_end_opt: Option<u64> = .None
+        let status: i32 = 0
+        let content_len: i64 = -1
+        let chunked = false
+        let location = ""
+        let content_type = ""
+        let loops: u64 = 0u64
+        while (loops < 4000u64) {
+            loops += 1u64
+            let n = s.read_bytes_into(mut scratch, timeout_ms)
+            if (n < 0) { break }
+            if (n == 0) { continue }
+            for i in 0..n.to_u64() { raw.push_byte(scratch[i]) }
+            if (hdr_end_opt is .None) {
+                let slice = raw.view_of()
+                if (find_header_end(slice) is .Some(he)) {
+                    hdr_end_opt = .Some(he)
+                    let hdr_s = slice_to_str(slice[0..he]) ?? ""
+                    let (st, cl, ch, loc, ct) = parse_status_headers_ct(hdr_s)
+                    status = st; content_len = cl; chunked = ch; location = loc; content_type = ct
+                    if (content_len >= 0 && content_len.to_u64() > max_bytes) {
+                        s.close()
+                        return .Err("response exceeds max bytes")
+                    }
+                    if (content_len >= 0 && raw.len() >= he + content_len.to_u64()) { break }
+                } else if (raw.len() > 65536u64) {
+                    s.close()
+                    return .Err("response headers too large")
+                }
+            } else if (hdr_end_opt is .Some(he)) {
+                if (raw.len() > he && raw.len() - he > raw_cap) {
+                    s.close()
+                    return .Err("response exceeds max bytes")
+                }
+                if (content_len >= 0 && raw.len() >= he + content_len.to_u64()) { break }
+            }
+        }
+        s.close()
+        let .Some(he) = hdr_end_opt else {
+            return .Err("empty or truncated HTTP response")
+        }
+        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
+            url = resolve_redirect(u, location)
+            continue
+        }
+        let all_bytes = std.bytes.Bytes.into_vec(move raw)
+        let body_slice = all_bytes.view_of()[he..all_bytes.len()]
+        let final_body = if (chunked) {
+            decode_chunked_body(body_slice)
+        } else if (content_len >= 0 && he + content_len.to_u64() <= all_bytes.len()) {
+            let v: Vec<u8> = Vec.with_capacity(content_len.to_u64())
+            for i in 0..content_len.to_u64() { v.push(body_slice[i]) }
+            v
+        } else {
+            let v: Vec<u8> = Vec.with_capacity(body_slice.len())
+            for i in 0..body_slice.len() { v.push(body_slice[i]) }
+            v
+        }
+        if (final_body.len() > max_bytes) {
+            return .Err("response exceeds max bytes")
+        }
+        return .Ok(HttpsBytesResponse { status: status, content_type: content_type, body: final_body, location: location })
+    }
+    .Err("too many redirects")
+}
+
 test "parse_url and decode_chunked_body" {
     let .Some(u) = parse_url("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin") else {
         assert false
@@ -382,4 +496,11 @@ test "parse_url and decode_chunked_body" {
     let raw = std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
     let dec = decode_chunked_body(raw.view_of())
     assert (slice_to_str(dec.view_of()) ?? "") == "hello world"
+
+    let (st, cl, ch, loc, ct) = parse_status_headers_ct("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 42\r\nLocation: https://cdn.example/a.png\r\n\r\n")
+    assert st == 200 && cl == 42 && !ch && loc == "https://cdn.example/a.png" && ct == "image/png"
+    provide { TlsSys } {
+        let rej = https_get_bytes_checked("https://127.0.0.1/secret.png", 1024u64, 500) { _u => false }
+        assert rej is .Err(_)
+    }
 }

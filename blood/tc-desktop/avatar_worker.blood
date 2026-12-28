@@ -1,0 +1,152 @@
+namespace tc_desktop
+
+// Background async AvatarStore worker mirroring Go internal/app/avatar_store.go + internal/ui/avatar_cache.go.
+// - Resolves missing Twitch/Kick profile picture URLs on demand
+// - Downloads strictly over HTTPS with per-hop SSRF validation (tc_core_utils.is_safe_public_http_url)
+//   and 2 MiB body cap (tc_tls.https_get_bytes_checked)
+// - Validates & caches full + <=96px PNG thumb + circular 48x48 RGBA GPU texture buffer
+
+@derive(Eq, Show)
+pub enum AvatarWorkerCmd {
+    Warm { platform: str, channel: str, user: str, live_url: str }
+    Clear
+    Prune
+    Stats
+    Shutdown
+}
+
+pub fn run_avatar_worker(
+    cmd_rx: std.sync.Channel<AvatarWorkerCmd>,
+    avatar_store: std.sync.Shared<std.sync.Mutex<tc_ws.AvatarStore>>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    twitch_token_shared: std.sync.Shared<std.sync.Mutex<str>>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, http.Client, tc_tls.TlsSys } {
+    let init_now = (std.time.wall_ns() / 1_000_000_000)
+    let init_stats = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+        let _ = avs.prune(init_now)
+        avs.stats()
+    }
+    push_ev(ev_tx, .AvatarCacheStatsUpdated { files: init_stats.file_count, bytes: init_stats.total_bytes, cleared_notice: "" })
+
+    let emitted_etag: Map<str, str> = Map.new()
+
+    while (!stop_flag.load(.Relaxed)) {
+        match (cmd_rx.try_recv()) {
+            .Ok(.Shutdown) => break
+            .Ok(.Stats) => {
+                let st = std.sync.Shared.with_mutex(avatar_store) { mut avs => avs.stats() }
+                push_ev(ev_tx, .AvatarCacheStatsUpdated { files: st.file_count, bytes: st.total_bytes, cleared_notice: "" })
+            }
+            .Ok(.Prune) => {
+                let now_s = (std.time.wall_ns() / 1_000_000_000)
+                let (removed, freed, st) = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                    let (rm, fr) = avs.prune(now_s)
+                    (rm, fr, avs.stats())
+                }
+                let mb_s = tc_ws.fmt_f64_1dp(freed.to_f64() / 1048576.0)
+                let note = if (removed > 0) { "Pruned ${removed} stale avatar(s) (${mb_s} MB freed)." } else { "No stale avatars to prune." }
+                push_ev(ev_tx, .AvatarCacheStatsUpdated { files: st.file_count, bytes: st.total_bytes, cleared_notice: note })
+            }
+            .Ok(.Clear) => {
+                emitted_etag.clear()
+                let removed = std.sync.Shared.with_mutex(avatar_store) { mut avs => avs.clear() }
+                push_ev(ev_tx, .AvatarTexturesClearAll)
+                let note = if (removed > 0) { "Cleared ${removed} cached viewer avatar files." } else { "Viewer avatar cache cleared." }
+                push_ev(ev_tx, .AvatarCacheStatsUpdated { files: 0u64, bytes: 0u64, cleared_notice: note })
+            }
+            .Ok(.Warm { platform, channel, user, live_url }) => {
+                let now_s = (std.time.wall_ns() / 1_000_000_000)
+                let .Some((plat, usr, stem)) = tc_ws.normalize_avatar_platform_user(platform, user) else { continue }
+                let vkey = viewer_key(plat, usr)
+
+                // Check local cache first & push circular RGBA48 if we haven't uploaded this ETag yet.
+                let (cached_opt, need_fetch, gen) = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                    let nf_url = if (!live_url.trim().is_empty()) {
+                        avs.remember(plat, usr, live_url, now_s)
+                    } else {
+                        false
+                    }
+                    let (hit, need_ref) = avs.peek_cached(plat, usr, "thumb", now_s)
+                    let missing = hit is .None
+                    let nf = nf_url || need_ref || missing
+                    let g = avs.current_gen(stem)
+                    (hit, nf, g)
+                }
+                if (cached_opt is .Some(entry)) {
+                    let prev_et = emitted_etag.lookup(vkey) ?? ""
+                    if (prev_et != entry.etag || prev_et.is_empty()) {
+                        if (tc_ws.decode_avatar_to_circular_rgba(entry.data.view_of(), tc_ws.AVATAR_UI_SIZE) is .Some(rgba)) {
+                            emitted_etag.insert(vkey.clone(), entry.etag.clone())
+                            push_ev(ev_tx, .AvatarReady { key: vkey.clone(), rgba48: rgba, etag: entry.etag })
+                        }
+                    }
+                }
+                if (!need_fetch) { continue }
+
+                // Determine fetch URL (direct URL -> remembered -> Twitch Helix / Kick resolver).
+                let target_url = live_url.trim()
+                if (target_url.is_empty()) {
+                    target_url = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                        avs.live_url_for(plat, usr) ?? ""
+                    }
+                }
+                if (target_url.is_empty() && plat == "twitch") {
+                    let tw_tok = std.sync.Shared.with_mutex(twitch_token_shared) { mut t => t.clone() }
+                    if (!tw_tok.trim().is_empty()) {
+                        if (tc_platforms.helix_resolve_user_profile("", tw_tok, usr) is .Ok((_id, img_u))) {
+                            target_url = img_u
+                        }
+                    }
+                } else if (target_url.is_empty() && plat == "kick") {
+                    let ch_slug = if (!channel.trim().is_empty()) { channel.trim() } else { usr.clone() }
+                    let img_u = tc_platforms.resolve_kick_user_avatar("https://kick.com", ch_slug)
+                    if (!img_u.is_empty() && ch_slug == usr) {
+                        target_url = img_u
+                    }
+                }
+                let norm_u = tc_ws.normalize_avatar_source_url(target_url)
+                if (target_url.is_empty() || !tc_core_utils.is_safe_public_http_url(target_url)) {
+                    continue
+                }
+                let in_cd = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                    avs.is_in_cooldown(plat, usr, norm_u, now_s)
+                }
+                if (in_cd) { continue }
+
+                let dl_res = tc_tls.https_get_bytes_checked(target_url, tc_ws.AVATAR_MAX_BYTES, 8000, tc_core_utils.is_safe_public_http_url)
+                match (dl_res) {
+                    .Ok(resp) => {
+                        if (resp.status >= 200 && resp.status < 300 && resp.body.len() > 0u64) {
+                            let stored = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                                let res = avs.store_validated_bytes(plat, usr, target_url, resp.body.view_of(), gen, now_s)
+                                (res, avs.stats())
+                            }
+                            let (opt_tup, st) = stored
+                            if (opt_tup is .Some((_fe, th_e, rgba48))) {
+                                emitted_etag.insert(vkey.clone(), th_e.etag.clone())
+                                push_ev(ev_tx, .AvatarReady { key: vkey, rgba48: rgba48, etag: th_e.etag })
+                                push_ev(ev_tx, .AvatarCacheStatsUpdated { files: st.file_count, bytes: st.total_bytes, cleared_notice: "" })
+                            } else {
+                                std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                                    avs.record_failure(plat, usr, norm_u, now_s)
+                                }
+                            }
+                        } else {
+                            std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                                avs.record_failure(plat, usr, norm_u, now_s)
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        std.sync.Shared.with_mutex(avatar_store) { mut avs =>
+                            avs.record_failure(plat, usr, norm_u, now_s)
+                        }
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(50))
+            .Err(.Closed) => break
+        }
+    }
+}
