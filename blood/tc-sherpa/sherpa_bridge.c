@@ -700,11 +700,19 @@ const char *tc_sherpa_last_error(void) {
 }
 
 void tc_sherpa_shutdown(void) {
+    mu_lock();
     if (g_tts && g_destroy) {
         g_destroy(g_tts);
         g_tts = NULL;
-        g_active_family[0] = '\0';
     }
+    if (g_last_samples) {
+        free(g_last_samples);
+        g_last_samples = NULL;
+        g_last_len = 0;
+    }
+    g_active_family[0] = '\0';
+    g_provider[0] = '\0';
+    mu_unlock();
 }
 
 // =========================================================================
