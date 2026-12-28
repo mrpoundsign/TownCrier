@@ -36,7 +36,7 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     })
     let vol_lbl_st = tc_kit.st_label(mut v)
 
-    v.key(.Escape, ui.Mods {}, .TogglePanic)
+    v.key(.Escape, ui.Mods {}, .HandleEscape)
     v.key(.F { n: 11 }, ui.Mods {}, .ToggleFullscreen)
     v.key(.F { n: 12 }, ui.Mods {}, .Tick)
     v.key(.Char { ch: 0x6Bu32 }, ui.Mods { cmd: true }, .ToggleQuickJump)
@@ -136,6 +136,7 @@ fn run_live_smoke(remote_url: str) -> u8 needs {
     let failed = false
     let panic_flag = std.sync.Atomic.new(false)
     let paused_flag = std.sync.Atomic.new(false)
+    let vad_pause_flag = std.sync.Atomic.new(false)
     let skip_epoch = std.sync.Atomic.new(0u64)
     let volume_bits = std.sync.Atomic.new(std.f32.to_bits(0.75f32))
     let duck_bits = std.sync.Atomic.new(std.f32.to_bits(1.0f32))
@@ -148,7 +149,7 @@ fn run_live_smoke(remote_url: str) -> u8 needs {
             let ok = play_mono_win(
                 chime.view_of(),
                 tc_audio.PlaybackRequest { sample_rate: tc_audio.ALERT_SAMPLE_RATE, gain: 0.85, pan: 0.0, epoch: 0u64 },
-                panic_flag, paused_flag, skip_epoch, volume_bits, duck_bits,
+                panic_flag, paused_flag, vad_pause_flag, skip_epoch, volume_bits, duck_bits,
             ) { _vu => () }
             if (ok) {
                 smoke_print("SMOKE_AUDIO: OK (backend=winmm, sink=${sink_label}, samples=${chime.len()})")
@@ -175,7 +176,7 @@ fn run_live_smoke(remote_url: str) -> u8 needs {
                             let spoken = play_mono_win(
                                 pcm.samples.view_of(),
                                 tc_audio.PlaybackRequest { sample_rate: pcm.sample_rate, gain: 0.9, pan: 0.0, epoch: 0u64 },
-                                panic_flag, paused_flag, skip_epoch, volume_bits, duck_bits,
+                                panic_flag, paused_flag, vad_pause_flag, skip_epoch, volume_bits, duck_bits,
                             ) { _vu => () }
                             "tts=${pcm.samples.len()}@${pcm.sample_rate}Hz played=${spoken} voices=${info.voices.len()}"
                         }
@@ -209,7 +210,7 @@ fn run_live_smoke(remote_url: str) -> u8 needs {
             let ok = p.play_mono_pcm(
                 chime.view_of(),
                 tc_audio.PlaybackRequest { sample_rate: tc_audio.ALERT_SAMPLE_RATE, gain: 0.85, pan: 0.0, epoch: 0u64 },
-                panic_flag, paused_flag, skip_epoch, volume_bits, duck_bits,
+                panic_flag, paused_flag, vad_pause_flag, skip_epoch, volume_bits, duck_bits,
             ) { _vu => () }
             if (ok) {
                 smoke_print("SMOKE_AUDIO: OK (sink=${sink_label}, samples=${chime.len()})")
@@ -236,7 +237,7 @@ fn run_live_smoke(remote_url: str) -> u8 needs {
                             let spoken = p.play_mono_pcm(
                                 pcm.samples.view_of(),
                                 tc_audio.PlaybackRequest { sample_rate: pcm.sample_rate, gain: 0.9, pan: 0.0, epoch: 0u64 },
-                                panic_flag, paused_flag, skip_epoch, volume_bits, duck_bits,
+                                panic_flag, paused_flag, vad_pause_flag, skip_epoch, volume_bits, duck_bits,
                             ) { _vu => () }
                             "tts=${pcm.samples.len()}@${pcm.sample_rate}Hz played=${spoken} voices=${info.voices.len()}"
                         }
@@ -253,9 +254,63 @@ fn run_live_smoke(remote_url: str) -> u8 needs {
     if (failed) { 1u8 } else { 0u8 }
 }
 
+fn run_stt_smoke(remote_url: str, remote_bearer: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Clock, http.Client,
+} {
+    smoke_print("SMOKE_STT_START: url=${remote_url}")
+    let tts_res: Result<tc_remote.SynthesizedPcm, str> = try {
+        .Ok(tc_remote.synthesize_remote(tc_remote.RemoteTtsCall {
+            base_url: remote_url.clone(), bearer_token: remote_bearer.clone()
+            text: "Testing TownCrier speech recognition.", voice_id: "af_heart", speed: 1.0
+        })?)
+    } catch {
+        http.ClientError.Response { status, .. } => .Err("TTS HTTP ${status}")
+        _ => .Err("TTS request failed")
+    }
+    let pcm = match (tts_res) {
+        .Ok(p) => p
+        .Err(e) => {
+            smoke_print("SMOKE_STT: FAIL (${e})")
+            return 1u8
+        }
+    }
+    let pcm16 = if (pcm.sample_rate != 16000u32 && pcm.sample_rate > 0u32) {
+        tc_audio.resample_pcm(pcm.samples.view_of(), pcm.sample_rate, 16000u32)
+    } else {
+        pcm.samples
+    }
+    let stop_flag = std.sync.Atomic.new(false)
+    let t0_ns = std.sys.Clock.now()
+    let stt_res = tc_remote.transcribe_remote_with_retry(
+        tc_remote.RemoteSttCall {
+            base_url: remote_url.clone()
+            bearer_token: remote_bearer.clone()
+            sample_rate: 16000u32
+            samples: pcm16
+            spoken_langs: "en"
+        },
+        stop_flag,
+        20u64,
+    ) { attempt =>
+        smoke_print("SMOKE_STT_WARMING: retry=${attempt}")
+    }
+    let decode_ms = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+    match (stt_res) {
+        .Ok(resp) => {
+            let cleaned = tc_stt.clean_transcript(resp.text)
+            smoke_print("SMOKE_STT: OK (text=\"${cleaned}\", decode_ms=${decode_ms}, provider=${resp.provider})")
+            if (!cleaned.is_empty()) { 0u8 } else { 1u8 }
+        }
+        .Err(e) => {
+            smoke_print("SMOKE_STT: FAIL (${e})")
+            1u8
+        }
+    }
+}
+
 fn run_runtime_smoke(remote_url: str) -> u8 needs {
     std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs,
-    std.sys.Clock, std.tasks.Tasks, http.Client, tc_sherpa.SherpaSys, tc_sherpa.WinAudioSys,
+    std.sys.Clock, std.tasks.Tasks, http.Client, tc_sherpa.SherpaSys, tc_sherpa.WinAudioSys, tc_secrets.SecretsSys,
 } {
     let cmd_ch = std.sync.Channel.new<RuntimeCmd>(32)
     let cmd_tx = cmd_ch.sink()
@@ -267,9 +322,11 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
     let ev_tx = ev_ch.sink()
     let server_state = std.sync.Shared.new_mutex(tc_ws.LiveServerState {})
     let remote_url_shared = std.sync.Shared.new_mutex(remote_url.clone())
+    let remote_bearer_shared = std.sync.Shared.new_mutex("")
 
     let panic_flag = std.sync.Atomic.new(false)
     let paused_flag = std.sync.Atomic.new(false)
+    let vad_pause_flag = std.sync.Atomic.new(false)
     let skip_epoch = std.sync.Atomic.new(0u64)
     let volume_bits = std.sync.Atomic.new(std.f32.to_bits(0.85f32))
     let duck_bits = std.sync.Atomic.new(std.f32.to_bits(1.0f32))
@@ -312,7 +369,7 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
     scope {
         let audio_task = fork {
             let a_ev = std.sync.Sink.share(ev_tx)
-            run_audio_worker(job_ch, player_ch, a_ev, panic_flag, paused_flag, skip_epoch, volume_bits, duck_bits, stop_flag)
+            run_audio_worker(job_ch, player_ch, a_ev, panic_flag, paused_flag, vad_pause_flag, skip_epoch, volume_bits, duck_bits, stop_flag)
             std.sync.Sink.release(move a_ev)
         }
         let tts_task = fork {
@@ -320,11 +377,13 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
             let t_ev = std.sync.Sink.share(ev_tx)
             let t_srv = server_state.share()
             let t_rurl = remote_url_shared.share()
-            run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_srv)
+            let t_rbr = remote_bearer_shared.share()
+            run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_rbr, t_srv)
             std.sync.Sink.release(move t_job)
             std.sync.Sink.release(move t_ev)
             std.sync.Shared.release_mutex(move t_srv)
             std.sync.Shared.release_mutex(move t_rurl)
+            std.sync.Shared.release_mutex(move t_rbr)
         }
         let _ = job_tx.try_send(AudioJob {
             id: "rt-chime", user: "Alert", text: "Chime", voice: "dsp", backend: "tc_audio"
@@ -388,6 +447,7 @@ fn run_runtime_smoke(remote_url: str) -> u8 needs {
     std.sync.Channel.release(move ev_ch)
     std.sync.Shared.release_mutex(move server_state)
     std.sync.Shared.release_mutex(move remote_url_shared)
+    std.sync.Shared.release_mutex(move remote_bearer_shared)
     if (use_win) { tc_sherpa.win_close() }
 
     smoke_print("RT_SUMMARY: audio_ok=${audio_ok} remote_ok=${remote_ok} voices=${voice_count} speech_vu=${speech_vu_count} peak=${speech_peak_rms} finished_ok=${finished_ok}")
@@ -532,8 +592,24 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     ok = save_shot_ppm(mut sh, demo, out_dir, "logs", width, height) && ok
     demo.active_tab = .Settings
     demo.settings_sec = .TtsBlender
-    ok = save_shot_ppm(mut sh, demo, out_dir, "settings", width, height) && ok
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_tts", width, height) && ok
+    demo.settings_sec = .AudioSpatial
+    demo.mic_muted = false
+    demo.mic_level = 0.72
+    demo.mic_db = -15.0
+    demo.mic_vad_speaking = true
+    demo.mic_status = "Mic: listening — NVIDIA Broadcast (16 kHz)"
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_audio", width, height) && ok
+    demo.settings_sec = .SpeechSubtitles
+    demo.stt_status_state = "ready"
+    demo.stt_status_detail = "Ready • 312 ms"
+    demo.stt_history = [
+        SttHistoryRow { time_str: "16:45:12", text: "Testing TownCrier speech recognition with Mic Gate Off!", decode_ms: 312 }
+    ]
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_stt", width, height) && ok
     demo.settings_sec = .Platforms
+    demo.platforms[0].oauth_token = "oauth:masked-example"
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_platforms", width, height) && ok
     demo.toast_msg = "twitch: Room active (#imperial)"
     demo.toast_is_err = false
     ok = save_shot_ppm(mut sh, demo, out_dir, "toast_overlay", width, height) && ok
@@ -554,16 +630,19 @@ pub fn main() -> u8 {
         tc_sherpa.SherpaSys,
         tc_sherpa.WinAudioSys,
         tc_tls.TlsSys,
+        tc_secrets.SecretsSys,
     } {
         let cfg_path = blood_config_path_env()
         let db_path = blood_events_db_path_env()
         let persisted = load_persisted_config_from(cfg_path)
+        let saved_bearer = tc_secrets.get_secret(tc_secrets.KEY_REMOTE_BEARER) ?? ""
 
         let args = std.os.args()
         for i in 0..args.len() {
             let arg = args[i]
             if (arg == "--smoke") { return run_live_smoke(persisted.remote_url.clone()) }
             if (arg == "--smoke-runtime") { return run_runtime_smoke(persisted.remote_url.clone()) }
+            if (arg == "--smoke-stt") { return run_stt_smoke(persisted.remote_url.clone(), saved_bearer.clone()) }
             if (arg == "--smoke-twitch") {
                 let ch = if (i + 1 < args.len() && !args[i + 1].starts_with("--")) { args[i + 1].clone() } else { "steven_poole68" }
                 return run_twitch_smoke(ch)
@@ -572,6 +651,34 @@ pub fn main() -> u8 {
                 let out_dir = if (i + 1 < args.len()) { args[i + 1].clone() } else { "build/screenshots" }
                 return run_screenshots(out_dir, persisted)
             }
+        }
+
+        // Migrate any legacy plaintext secrets out of blood-config.json into OS keyring (tc-secrets).
+        let legacy_migrated = false
+        let tw_oauth = tc_secrets.get_secret(tc_secrets.KEY_TWITCH_OAUTH) ?? ""
+        if (tw_oauth.is_empty() && !persisted.twitch_oauth.is_empty()) {
+            tw_oauth = persisted.twitch_oauth.clone()
+            let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_OAUTH, tw_oauth)
+            persisted.twitch_oauth = ""
+            legacy_migrated = true
+        }
+        if (persisted.platforms.len() > 0 && !persisted.platforms[0].oauth_token.is_empty()) {
+            if (tw_oauth.is_empty()) {
+                tw_oauth = persisted.platforms[0].oauth_token.clone()
+                let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_OAUTH, tw_oauth)
+            }
+            persisted.platforms[0].oauth_token = ""
+            legacy_migrated = true
+        }
+        let obs_pw = tc_secrets.get_secret(tc_secrets.KEY_OBS_PASSWORD) ?? ""
+        if (obs_pw.is_empty() && !persisted.obs_password.is_empty()) {
+            obs_pw = persisted.obs_password.clone()
+            let _ = tc_secrets.set_secret(tc_secrets.KEY_OBS_PASSWORD, obs_pw)
+            persisted.obs_password = ""
+            legacy_migrated = true
+        }
+        if (legacy_migrated) {
+            let _ = save_persisted_config_to(cfg_path, persisted.clone())
         }
 
         let plugins_dirs: Vec<str> = [blood_plugins_dir_env(), "./examples/plugins"]
@@ -598,6 +705,10 @@ pub fn main() -> u8 {
             plugins_dirs: plugins_dirs
         }
         let s = DesktopState.live_init(persisted, saved_feed, saved_viewers, saved_vars, discovered_plugins)
+        // Hydrate secrets strictly in memory from OS keyring (never from plaintext JSON).
+        if (s.platforms.len() > 0) { s.platforms[0].oauth_token = tw_oauth }
+        s.obs_password = obs_pw
+        s.remote_bearer = saved_bearer
 
         let _ = tc_sherpa.prefer_x11_on_wsl()
         let sh = ui.Window.open(1280.0, 820.0, "TownCrier (Blood)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
@@ -615,6 +726,8 @@ pub fn main() -> u8 {
         let rec_tx = rec_ch.sink()
         let win_mic_ch = std.sync.Channel.new<Option<str>>(4)
         let win_mic_tx = win_mic_ch.sink()
+        let stt_ch = std.sync.Channel.new<SttUtterance>(4)
+        let stt_tx = stt_ch.sink()
         let ev_ch = std.sync.Channel.new<BackendEvent>(256)
         let ev_tx = ev_ch.sink()
         let srv_cmd_ch = std.sync.Channel.new<tc_ws.ServerCmd>(32)
@@ -699,6 +812,13 @@ pub fn main() -> u8 {
             overlay_chat_w: s.overlay_chat_w
         })
         let remote_url_shared = std.sync.Shared.new_mutex(s.remote_url.clone())
+        let remote_bearer_shared = std.sync.Shared.new_mutex(s.remote_bearer.clone())
+        let spoken_langs_shared = std.sync.Shared.new_mutex(s.stt_spoken_langs.clone())
+        let vocab_terms_shared = std.sync.Shared.new_mutex(s.stt_vocab_terms.clone())
+
+        // Sync dropdown indices from persisted device names right after initial enumeration
+        s.selected_sink_idx = sync_idx_by_name(s.audio_sinks.view_of(), s.selected_sink)
+        s.selected_mic_idx = sync_idx_by_name(s.mic_sources.view_of(), s.selected_mic)
 
         let panic_flag = std.sync.Atomic.new(false)
         let paused_flag = std.sync.Atomic.new(false)
@@ -707,8 +827,14 @@ pub fn main() -> u8 {
         let volume_bits = std.sync.Atomic.new(std.f32.to_bits(s.volume))
         let duck_bits = std.sync.Atomic.new(std.f32.to_bits(1.0f32))
         let vad_mode_atom = std.sync.Atomic.new(s.vad_mode_idx)
-        let vad_thresh_bits = std.sync.Atomic.new(std.f32.to_bits(s.vad_threshold))
+        let vad_thresh_db_bits = std.sync.Atomic.new(std.f32.to_bits(s.vad_threshold_db))
+        let vad_duck_level_bits = std.sync.Atomic.new(std.f32.to_bits(s.vad_duck_level))
         let vad_hangover_atom = std.sync.Atomic.new(s.vad_hangover_ms.to_u64())
+        let stt_enabled_atom = std.sync.Atomic.new(s.stt_enabled)
+        let stt_thresh_db_bits = std.sync.Atomic.new(std.f32.to_bits(s.stt_threshold_db))
+        let stt_pause_ms_atom = std.sync.Atomic.new(stt_pause_ms_for_idx(s.stt_pause_idx).to_u64())
+        let stt_subtitles_atom = std.sync.Atomic.new(s.stt_subtitles_enabled)
+        let stt_voice_cmds_atom = std.sync.Atomic.new(s.stt_voice_commands_enabled)
         let stop_flag = std.sync.Atomic.new(false)
         let tw_stop = std.sync.Atomic.new(false)
         let yt_stop = std.sync.Atomic.new(false)
@@ -739,28 +865,50 @@ pub fn main() -> u8 {
         scope {
             let audio_task = fork {
                 let a_ev = std.sync.Sink.share(ev_tx)
-                run_audio_worker(job_ch, player_ch, a_ev, panic_flag, paused_flag, skip_epoch, volume_bits, duck_bits, stop_flag)
+                run_audio_worker(job_ch, player_ch, a_ev, panic_flag, paused_flag, vad_pause_flag, skip_epoch, volume_bits, duck_bits, stop_flag)
                 std.sync.Sink.release(move a_ev)
             }
             let mic_task = fork {
                 let m_ev = std.sync.Sink.share(ev_tx)
-                let m_rurl = remote_url_shared.share()
-                let m_srv = server_state.share()
-                run_mic_worker(rec_ch, win_mic_ch, m_ev, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_bits, vad_hangover_atom, m_rurl, m_srv, stop_flag)
+                let m_stt = std.sync.Sink.share(stt_tx)
+                run_mic_worker(rec_ch, win_mic_ch, m_stt, m_ev, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stop_flag)
                 std.sync.Sink.release(move m_ev)
-                std.sync.Shared.release_mutex(move m_rurl)
-                std.sync.Shared.release_mutex(move m_srv)
+                std.sync.Sink.release(move m_stt)
+            }
+            let stt_task = fork {
+                let s_ev = std.sync.Sink.share(ev_tx)
+                let s_rurl = remote_url_shared.share()
+                let s_rbr = remote_bearer_shared.share()
+                let s_langs = spoken_langs_shared.share()
+                let s_vocab = vocab_terms_shared.share()
+                let s_srv = server_state.share()
+                let stt_wcfg = SttWorkerConfig {
+                    remote_url_shared: s_rurl
+                    remote_bearer_shared: s_rbr
+                    spoken_langs_shared: s_langs
+                    vocab_terms_shared: s_vocab
+                    server_state: s_srv
+                }
+                run_stt_worker(stt_ch, stt_wcfg, stt_subtitles_atom, stt_voice_cmds_atom, s_ev, stop_flag)
+                std.sync.Sink.release(move s_ev)
+                std.sync.Shared.release_mutex(move stt_wcfg.remote_url_shared)
+                std.sync.Shared.release_mutex(move stt_wcfg.remote_bearer_shared)
+                std.sync.Shared.release_mutex(move stt_wcfg.spoken_langs_shared)
+                std.sync.Shared.release_mutex(move stt_wcfg.vocab_terms_shared)
+                std.sync.Shared.release_mutex(move stt_wcfg.server_state)
             }
             let tts_task = fork {
                 let t_job = std.sync.Sink.share(job_tx)
                 let t_ev = std.sync.Sink.share(ev_tx)
                 let t_srv = server_state.share()
                 let t_rurl = remote_url_shared.share()
-                run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_srv)
+                let t_rbr = remote_bearer_shared.share()
+                run_tts_worker(init_cfg, cmd_ch, t_job, t_ev, panic_flag, skip_epoch, stop_flag, sherpa_ready_flag, t_rurl, t_rbr, t_srv)
                 std.sync.Sink.release(move t_job)
                 std.sync.Sink.release(move t_ev)
                 std.sync.Shared.release_mutex(move t_srv)
                 std.sync.Shared.release_mutex(move t_rurl)
+                std.sync.Shared.release_mutex(move t_rbr)
             }
             let srv_port = s.server_port
             let http_task = fork {
@@ -916,7 +1064,8 @@ pub fn main() -> u8 {
                     let _ = skip_epoch.fetch_add(1u64, .AcqRel)
                     if (use_win) { tc_sherpa.win_flush() }
                 }
-                paused_flag.store(state.session.queue.paused || vad_pause_flag.load(.Relaxed), .Release)
+                // Manual pause only; vad_pause_flag is read directly by run_audio_worker (zero UI-tick lag).
+                paused_flag.store(state.session.queue.paused, .Release)
                 volume_bits.store(std.f32.to_bits(state.volume), .Release)
 
                 if (state.pending_cmds.len() > 0) {
@@ -953,10 +1102,28 @@ pub fn main() -> u8 {
                             .ObsSetMute { input_name, muted } => { let _ = obs_cmd_tx.try_send(.SetInputMute { input_name: input_name.clone(), muted: muted }) }
                             .ObsToggleRecord => { let _ = obs_cmd_tx.try_send(.ToggleRecord) }
                             .ObsToggleStream => { let _ = obs_cmd_tx.try_send(.ToggleStream) }
-                            .UpdateVadConfig { mode_idx, threshold, hangover_ms } => {
+                            .UpdateVadConfig { mode_idx, threshold_db, duck_level, hangover_ms } => {
                                 vad_mode_atom.store(mode_idx, .Release)
-                                vad_thresh_bits.store(std.f32.to_bits(threshold), .Release)
+                                vad_thresh_db_bits.store(std.f32.to_bits(threshold_db), .Release)
+                                vad_duck_level_bits.store(std.f32.to_bits(duck_level), .Release)
                                 vad_hangover_atom.store(hangover_ms.to_u64(), .Release)
+                            }
+                            .UpdateSttConfig { enabled, subtitles_enabled, voice_commands_enabled, threshold_db, phrase_pause_ms, spoken_langs, vocab_terms } => {
+                                stt_enabled_atom.store(enabled, .Release)
+                                stt_subtitles_atom.store(subtitles_enabled, .Release)
+                                stt_voice_cmds_atom.store(voice_commands_enabled, .Release)
+                                stt_thresh_db_bits.store(std.f32.to_bits(threshold_db), .Release)
+                                stt_pause_ms_atom.store(phrase_pause_ms.to_u64(), .Release)
+                                std.sync.Shared.with_mutex(spoken_langs_shared) { mut l => l = spoken_langs.clone() }
+                                std.sync.Shared.with_mutex(vocab_terms_shared) { mut v => v = vocab_terms.clone() }
+                            }
+                            .Speak { id, platform, user, text, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, .. } => {
+                                let stamped_epoch = skip_epoch.load(.Relaxed)
+                                let _ = cmd_tx.try_send(.Speak {
+                                    id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone(), voice: voice.clone()
+                                    speed: speed, pitch_st: pitch_st, gain: gain, pan: pan
+                                    is_paid: is_paid, auto_translate: auto_translate, epoch: stamped_epoch
+                                })
                             }
                             .SetMicEnabled(en, src_name) => {
                                 if (use_win) {
@@ -1067,6 +1234,7 @@ pub fn main() -> u8 {
                             }
                             .ClearAudioQueue => {
                                 let _ = skip_epoch.fetch_add(1u64, .AcqRel)
+                                if (use_win) { tc_sherpa.win_flush() }
                                 let _ = cmd_tx.try_send(.ClearAudioQueue)
                             }
                             other => { let _ = cmd_tx.try_send(other.clone()) }
@@ -1076,6 +1244,7 @@ pub fn main() -> u8 {
                 }
 
                 let got_inbound = false
+                let pre_ev_panic = state.session.queue.panicked
                 for _ in 0..16 {
                     match (srv_cmd_ch.try_recv()) {
                         .Ok(.Speak { text, voice }) => { apply_backend_event(mut state, .ServerApiSpeak { text: text, voice: voice }); got_inbound = true }
@@ -1083,10 +1252,17 @@ pub fn main() -> u8 {
                             apply_backend_event(mut state, .ServerApiPanicToggle)
                             let pnow = state.session.queue.panicked
                             panic_flag.store(pnow, .Release)
-                            if (pnow) { let _ = skip_epoch.fetch_add(1u64, .AcqRel) }
+                            if (pnow) {
+                                let _ = skip_epoch.fetch_add(1u64, .AcqRel)
+                                if (use_win) { tc_sherpa.win_flush() }
+                            }
                             got_inbound = true
                         }
-                        .Ok(.SkipCurrent) => { let _ = skip_epoch.fetch_add(1u64, .AcqRel); got_inbound = true }
+                        .Ok(.SkipCurrent) => {
+                            let _ = skip_epoch.fetch_add(1u64, .AcqRel)
+                            if (use_win) { tc_sherpa.win_flush() }
+                            got_inbound = true
+                        }
                         .Ok(.TogglePause) => {
                             state.session.queue.set_paused(!state.session.queue.paused)
                             got_inbound = true
@@ -1128,6 +1304,12 @@ pub fn main() -> u8 {
                         _ => break
                     }
                 }
+                // Immediately flush audio if a voice trigger flipped panic active during ev_ch drain.
+                if (state.session.queue.panicked && !pre_ev_panic) {
+                    panic_flag.store(true, .Release)
+                    let _ = skip_epoch.fetch_add(1u64, .AcqRel)
+                    if (use_win) { tc_sherpa.win_flush() }
+                }
                 if (got_inbound) { sync_server_state(server_state, state) }
                 if (was_tick) { cmds.after(std.time.millis(33), .Tick) }
                 move cmds
@@ -1146,6 +1328,7 @@ pub fn main() -> u8 {
 
             let _ = std.tasks.Task.join_ok(move audio_task)
             let _ = std.tasks.Task.join_ok(move mic_task)
+            let _ = std.tasks.Task.join_ok(move stt_task)
             let _ = std.tasks.Task.join_ok(move tts_task)
             let _ = std.tasks.Task.join_ok(move http_task)
             let _ = std.tasks.Task.join_ok(move tw_task)
@@ -1160,6 +1343,7 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move player_tx)
         std.sync.Sink.release(move rec_tx)
         std.sync.Sink.release(move win_mic_tx)
+        std.sync.Sink.release(move stt_tx)
         std.sync.Sink.release(move ev_tx)
         std.sync.Sink.release(move srv_cmd_tx)
         std.sync.Sink.release(move obs_cmd_tx)
@@ -1174,6 +1358,7 @@ pub fn main() -> u8 {
         std.sync.Channel.close_drain(move player_ch) { move p => tc_audio.PulsePlayer.close(move p) }
         std.sync.Channel.close_drain(move rec_ch) { move opt => match (move opt) { .Some(r) => tc_audio.PulseRecorder.close(move r), .None => () } }
         std.sync.Channel.release(move win_mic_ch)
+        std.sync.Channel.release(move stt_ch)
         std.sync.Channel.release(move ev_ch)
         std.sync.Channel.release(move srv_cmd_ch)
         std.sync.Channel.release(move obs_cmd_ch)
@@ -1185,6 +1370,9 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move obs_ctrl_ch)
         std.sync.Shared.release_mutex(move server_state)
         std.sync.Shared.release_mutex(move remote_url_shared)
+        std.sync.Shared.release_mutex(move remote_bearer_shared)
+        std.sync.Shared.release_mutex(move spoken_langs_shared)
+        std.sync.Shared.release_mutex(move vocab_terms_shared)
         if (use_win) { tc_sherpa.win_close() }
         0u8
     }

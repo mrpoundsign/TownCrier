@@ -23,6 +23,7 @@ pub enum RuntimeCmd {
         pan: f32
         is_paid: bool
         auto_translate: bool
+        epoch: u64 = 0u64
     }
     PlayPreset(str)
     PlayChime
@@ -31,11 +32,12 @@ pub enum RuntimeCmd {
     TestTranslate { text: str, source_lang: str, target_lang: str }
     UpdateTranslateConfig { enabled: bool, target_lang: str }
     ProbeRemote { url: str, bearer: str }
-    UpdateRemoteConfig { enabled: bool, url: str, local_enabled: bool }
+    UpdateRemoteConfig { enabled: bool, url: str, bearer: str, local_enabled: bool }
     RefreshAudioSinks
     SelectAudioSink(str)
     SetMicEnabled(bool, str)
-    UpdateVadConfig { mode_idx: u64, threshold: f32, hangover_ms: f32 }
+    UpdateVadConfig { mode_idx: u64, threshold_db: f32, duck_level: f32, hangover_ms: f32 }
+    UpdateSttConfig { enabled: bool, subtitles_enabled: bool, voice_commands_enabled: bool, threshold_db: f32, phrase_pause_ms: i64, spoken_langs: str, vocab_terms: str }
     ConnectTwitch { channel: str, username: str, oauth_token: str }
     DisconnectTwitch
     SendTwitchChat(str)
@@ -53,6 +55,8 @@ pub enum RuntimeCmd {
     ObsToggleStream
     BotHttpGet { url: str, allow_private: bool }
     SaveConfig(DesktopPersistedConfig)
+    SaveConfigSilent(DesktopPersistedConfig)
+    SaveSecret { key: str, value: str }
     ExportBackupZip(str)
     ExportStreamDeckZip { port: u16 }
     ExportLogsJsonl
@@ -79,8 +83,10 @@ pub enum BackendEvent {
     MicSources(Vec<str>)
     MicStatus { detail: str }
     MicLevel { rms: f32, peak: f32, speaking: bool }
+    SttStatus { state: str, detail: str, decode_ms: i64, is_err: bool }
     SubtitleUpdate { text: str }
     VoiceTranscript { text: str, now_ms: i64 }
+    SttTranscriptLogged { text: str, decode_ms: i64, time_str: str }
     VuUpdate { rms_l: f32, rms_r: f32, progress: f32 }
     SpeechStarted { id: str, user: str, text: str, voice: str, backend: str }
     SpeechFinished { id: str, interrupted: bool }
@@ -111,6 +117,13 @@ pub enum BackendEvent {
     ServerApiSetVolume(f32)
     ServerApiTriggerAction(str)
     Toast { msg: str, is_err: bool }
+}
+
+@derive(Eq, Show)
+pub struct SttUtterance {
+    pub samples: Vec<f32> = []
+    pub sample_rate: u32 = 16000u32
+    pub captured_at_ms: i64 = 0
 }
 
 @derive(Eq, Show)
@@ -159,6 +172,7 @@ pub fn play_mono_win(
     req: tc_audio.PlaybackRequest,
     panic_flag: std.sync.Atomic<bool>,
     paused_flag: std.sync.Atomic<bool>,
+    vad_pause_flag: std.sync.Atomic<bool>,
     skip_epoch: std.sync.Atomic<u64>,
     volume_bits: std.sync.Atomic<u32>,
     duck_bits: std.sync.Atomic<u32>,
@@ -184,9 +198,9 @@ pub fn play_mono_win(
             on_progress(tc_audio.PlaybackVu { rms_l: 0.0, rms_r: 0.0, progress: 0.0 })
             return false
         }
-        if (paused_flag.load(.Relaxed)) {
+        if (paused_flag.load(.Relaxed) || vad_pause_flag.load(.Relaxed)) {
             tc_sherpa.win_flush()
-            while (paused_flag.load(.Relaxed)) {
+            while (paused_flag.load(.Relaxed) || vad_pause_flag.load(.Relaxed)) {
                 if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != req.epoch) {
                     on_progress(tc_audio.PlaybackVu { rms_l: 0.0, rms_r: 0.0, progress: 0.0 })
                     return false
@@ -196,6 +210,9 @@ pub fn play_mono_win(
                 })
                 std.sys.Clock.sleep(std.time.millis(20))
             }
+            // Rewind past WinMM ring buffer (~120ms = 2880 frames @ 24kHz) so resuming doesn't clip speech.
+            let rewind = std.num.min<u64>(offset, 2880u64)
+            offset -= rewind
             tc_sherpa.win_clear_abort()
         }
         let count = std.num.min(chunk_frames, total_frames - offset)
@@ -235,6 +252,7 @@ pub fn run_audio_worker(
     ev_tx: std.sync.Sink<BackendEvent>,
     panic_flag: std.sync.Atomic<bool>,
     paused_flag: std.sync.Atomic<bool>,
+    vad_pause_flag: std.sync.Atomic<bool>,
     skip_epoch: std.sync.Atomic<u64>,
     volume_bits: std.sync.Atomic<u32>,
     duck_bits: std.sync.Atomic<u32>,
@@ -279,7 +297,7 @@ pub fn run_audio_worker(
                         sample_rate: job.sample_rate, gain: job.gain, pan: job.pan, epoch: job.epoch
                     }
                     let ok = play_mono_win(
-                        job.samples.view_of(), req, panic_flag, paused_flag, skip_epoch, volume_bits, duck_bits,
+                        job.samples.view_of(), req, panic_flag, paused_flag, vad_pause_flag, skip_epoch, volume_bits, duck_bits,
                     ) { vu =>
                         let peak = std.num.max(vu.rms_l, vu.rms_r)
                         push_ev(ev_tx, .VuUpdate { rms_l: peak, rms_r: vu.rms_r, progress: vu.progress })
@@ -310,7 +328,7 @@ pub fn run_audio_worker(
                             sample_rate: job.sample_rate, gain: job.gain, pan: job.pan, epoch: job.epoch
                         }
                         let ok = p.play_mono_pcm(
-                            job.samples.view_of(), req, panic_flag, paused_flag, skip_epoch, volume_bits, duck_bits,
+                            job.samples.view_of(), req, panic_flag, paused_flag, vad_pause_flag, skip_epoch, volume_bits, duck_bits,
                         ) { vu =>
                             let peak = std.num.max(vu.rms_l, vu.rms_r)
                             push_ev(ev_tx, .VuUpdate { rms_l: peak, rms_r: vu.rms_r, progress: vu.progress })
@@ -360,38 +378,93 @@ pub fn run_audio_worker(
 }
 
 // =========================================================================
-// 2. Live Microphone + Mic-Gate VAD (Duck/Pause) + LAN Whisper STT Worker
+// 2. Live Microphone + Decoupled TTS Mic-Gate (dBFS Duck/Pause) + STT Endpointing
 // =========================================================================
 
-fn chunk_peak(samples: [f32]) -> f32 {
-    let peak: f32 = 0.0
-    for s in samples {
-        let a = std.f32.abs(s)
-        if (a > peak) { peak = a }
+pub struct SttWorkerConfig {
+    pub remote_url_shared: std.sync.Shared<std.sync.Mutex<str>>
+    pub remote_bearer_shared: std.sync.Shared<std.sync.Mutex<str>>
+    pub spoken_langs_shared: std.sync.Shared<std.sync.Mutex<str>>
+    pub vocab_terms_shared: std.sync.Shared<std.sync.Mutex<str>>
+    pub server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>
+}
+
+fn process_mic_chunk(
+    chunk: [f32],
+    mut gate: tc_stt.MicGateState,
+    mut endpoint: tc_stt.SttEndpointState,
+    duck_bits: std.sync.Atomic<u32>,
+    vad_pause_flag: std.sync.Atomic<bool>,
+    vad_mode_atom: std.sync.Atomic<u64>,
+    vad_thresh_db_bits: std.sync.Atomic<u32>,
+    vad_duck_level_bits: std.sync.Atomic<u32>,
+    vad_hangover_atom: std.sync.Atomic<u64>,
+    stt_enabled_atom: std.sync.Atomic<bool>,
+    stt_thresh_db_bits: std.sync.Atomic<u32>,
+    stt_pause_ms_atom: std.sync.Atomic<u64>,
+    stt_tx: std.sync.Sink<SttUtterance>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    now_ms: i64,
+) {
+    let rms = tc_stt.frame_rms(chunk)
+    let peak = tc_stt.frame_peak(chunk)
+    let mode_idx = vad_mode_atom.load(.Relaxed)
+    let mode: tc_stt.VadMode = match (mode_idx) { 0 => .Off, 1 => .Duck, _ => .Pause }
+    let gate_cfg = tc_stt.MicGateConfig {
+        mode: mode
+        threshold_db: std.f32.from_bits(vad_thresh_db_bits.load(.Relaxed))
+        hangover_ms: vad_hangover_atom.load(.Relaxed).to_i64()
+        duck_multiplier: std.f32.from_bits(vad_duck_level_bits.load(.Relaxed))
     }
-    peak
+    let gate_speaking = gate.update(gate_cfg, chunk, now_ms)
+    duck_bits.store(std.f32.to_bits(gate.effective_duck(gate_cfg)), .Release)
+    vad_pause_flag.store(gate_speaking && mode == .Pause, .Release)
+
+    // Independent STT endpoint detector: NEVER disabled by MicGate mode == .Off!
+    let stt_cfg = tc_stt.SttEndpointConfig {
+        enabled: stt_enabled_atom.load(.Relaxed)
+        threshold_db: std.f32.from_bits(stt_thresh_db_bits.load(.Relaxed))
+        phrase_pause_ms: stt_pause_ms_atom.load(.Relaxed).to_i64()
+        preroll_ms: 300
+        max_utterance_ms: 12000
+        min_speech_ms: 250
+    }
+    let utt_opt = endpoint.push_chunk(stt_cfg, chunk, 16000u32, now_ms)
+    let any_speaking = gate_speaking || endpoint.in_speech
+    push_ev(ev_tx, .MicLevel { rms: rms, peak: peak, speaking: any_speaking })
+
+    if (utt_opt is .Some(samples)) {
+        // Non-blocking send so HTTP transcription never stalls mic capture, VU, or ducking!
+        let _ = stt_tx.try_send(SttUtterance {
+            samples: samples
+            sample_rate: 16000u32
+            captured_at_ms: now_ms
+        })
+    }
 }
 
 pub fn run_mic_worker(
     rec_rx: std.sync.Channel<Option<tc_audio.PulseRecorder>>,
     win_mic_rx: std.sync.Channel<Option<str>>,
+    stt_tx: std.sync.Sink<SttUtterance>,
     ev_tx: std.sync.Sink<BackendEvent>,
     duck_bits: std.sync.Atomic<u32>,
     vad_pause_flag: std.sync.Atomic<bool>,
     vad_mode_atom: std.sync.Atomic<u64>,
-    vad_thresh_bits: std.sync.Atomic<u32>,
+    vad_thresh_db_bits: std.sync.Atomic<u32>,
+    vad_duck_level_bits: std.sync.Atomic<u32>,
     vad_hangover_atom: std.sync.Atomic<u64>,
-    remote_url_shared: std.sync.Shared<std.sync.Mutex<str>>,
-    server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
+    stt_enabled_atom: std.sync.Atomic<bool>,
+    stt_thresh_db_bits: std.sync.Atomic<u32>,
+    stt_pause_ms_atom: std.sync.Atomic<u64>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Clock, http.Client, tc_sherpa.WinAudioSys } {
+) needs { std.sys.Net, std.sys.Clock, tc_sherpa.WinAudioSys } {
     let use_win = tc_sherpa.win_audio_available()
     let win_mic_active = false
     let rec_opt: Option<tc_audio.PulseRecorder> = .None
     let chunk: Vec<f32> = Vec.with_capacity(1024)
-    let utt_buf: Vec<f32> = Vec.with_capacity(16000 * 6)
     let gate = tc_stt.MicGateState {}
-    let was_speaking = false
+    let endpoint = tc_stt.SttEndpointState.new(16000u32, 300)
 
     while (!stop_flag.load(.Relaxed)) {
         if (use_win) {
@@ -400,6 +473,7 @@ pub fn run_mic_worker(
                     let dev_lbl = if (src_name.is_empty()) { "default" } else { src_name.clone() }
                     if (tc_sherpa.win_mic_open(src_name, 16000u32)) {
                         win_mic_active = true
+                        endpoint.reset()
                         push_ev(ev_tx, .MicStatus { detail: "Mic: listening — ${dev_lbl} (16 kHz)" })
                     } else {
                         win_mic_active = false
@@ -409,6 +483,7 @@ pub fn run_mic_worker(
                 .Ok(.None) => {
                     tc_sherpa.win_mic_close()
                     win_mic_active = false
+                    endpoint.reset()
                     duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                     vad_pause_flag.store(false, .Release)
                     push_ev(ev_tx, .MicLevel { rms: 0.0, peak: 0.0, speaking: false })
@@ -423,6 +498,9 @@ pub fn run_mic_worker(
             }
             if (!tc_sherpa.win_mic_read(mut chunk)) {
                 win_mic_active = false
+                endpoint.reset()
+                duck_bits.store(std.f32.to_bits(1.0f32), .Release)
+                vad_pause_flag.store(false, .Release)
                 push_ev(ev_tx, .MicStatus { detail: "Mic: disconnected" })
                 continue
             }
@@ -430,65 +508,19 @@ pub fn run_mic_worker(
                 std.sys.Clock.sleep(std.time.millis(15))
                 continue
             }
-            let rms = tc_stt.frame_rms(chunk.view_of())
-            let peak = chunk_peak(chunk.view_of())
-            let mode_idx = vad_mode_atom.load(.Relaxed)
-            let mode: tc_stt.VadMode = match (mode_idx) { 0 => .Off, 1 => .Duck, _ => .Pause }
-            let cfg = tc_stt.MicGateConfig {
-                mode: mode
-                threshold_rms: std.f32.from_bits(vad_thresh_bits.load(.Relaxed))
-                hangover_ms: vad_hangover_atom.load(.Relaxed).to_i64()
-                duck_multiplier: 0.25
-            }
             let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-            let speaking = gate.update(cfg, chunk.view_of(), now_ms)
-            push_ev(ev_tx, .MicLevel { rms: rms, peak: peak, speaking: speaking })
-            duck_bits.store(std.f32.to_bits(gate.effective_duck(cfg)), .Release)
-            vad_pause_flag.store(speaking && mode == .Pause, .Release)
-            if (speaking) {
-                if (utt_buf.len() < 16000 * 10) {
-                    for s in chunk { utt_buf.push(s) }
-                }
-                was_speaking = true
-            } else if (was_speaking) {
-                was_speaking = false
-                if (utt_buf.len() >= 6400) {
-                    let rurl = std.sync.Shared.with_mutex(remote_url_shared) { mut u => u.clone() }
-                    if (!rurl.is_empty()) {
-                        let stt_res: Result<tc_remote.RemoteSttResp, str> = try {
-                            .Ok(tc_remote.transcribe_remote(tc_remote.RemoteSttCall {
-                                base_url: rurl, sample_rate: 16000u32, samples: utt_buf.clone()
-                            })?)
-                        } catch {
-                            http.ClientError.Response { status, .. } => .Err("HTTP ${status}")
-                            _ => .Err("request failed")
-                        }
-                        match (stt_res) {
-                            .Ok(resp) => {
-                                let t = resp.text.trim()
-                                if (!t.is_empty()) {
-                                    std.sync.Shared.with_mutex(server_state) { mut st =>
-                                        st.active_subtitle = t.clone()
-                                        st.subtitle_visible = true
-                                    }
-                                    push_ev(ev_tx, .VoiceTranscript { text: t, now_ms: now_ms })
-                                }
-                            }
-                            .Err(err) => push_ev(ev_tx, .MicStatus { detail: "STT error (${err})" })
-                        }
-                    }
-                }
-                utt_buf.clear()
-            }
+            process_mic_chunk(chunk.view_of(), mut gate, mut endpoint, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, now_ms)
             continue
         }
 
         match (rec_rx.try_recv()) {
             .Ok(.Some(next_r)) => {
+                endpoint.reset()
                 close_rec_opt(std.mem.replace(mut rec_opt, .Some(move next_r)))
                 push_ev(ev_tx, .MicStatus { detail: "Mic: listening (16 kHz)" })
             }
             .Ok(.None) => {
+                endpoint.reset()
                 close_rec_opt(std.mem.replace(mut rec_opt, .None))
                 duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                 vad_pause_flag.store(false, .Release)
@@ -505,6 +537,7 @@ pub fn run_mic_worker(
                 let ok = r.read_chunk(mut chunk)
                 if (!ok) {
                     tc_audio.PulseRecorder.close(move r)
+                    endpoint.reset()
                     push_ev(ev_tx, .MicStatus { detail: "Mic: disconnected" })
                     duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                     vad_pause_flag.store(false, .Release)
@@ -515,57 +548,8 @@ pub fn run_mic_worker(
                     std.sys.Clock.sleep(std.time.millis(15))
                     continue
                 }
-                let rms = tc_stt.frame_rms(chunk.view_of())
-                let peak = chunk_peak(chunk.view_of())
-                let mode_idx = vad_mode_atom.load(.Relaxed)
-                let mode: tc_stt.VadMode = match (mode_idx) { 0 => .Off, 1 => .Duck, _ => .Pause }
-                let cfg = tc_stt.MicGateConfig {
-                    mode: mode
-                    threshold_rms: std.f32.from_bits(vad_thresh_bits.load(.Relaxed))
-                    hangover_ms: vad_hangover_atom.load(.Relaxed).to_i64()
-                    duck_multiplier: 0.25
-                }
                 let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-                let speaking = gate.update(cfg, chunk.view_of(), now_ms)
-                push_ev(ev_tx, .MicLevel { rms: rms, peak: peak, speaking: speaking })
-                duck_bits.store(std.f32.to_bits(gate.effective_duck(cfg)), .Release)
-                vad_pause_flag.store(speaking && mode == .Pause, .Release)
-
-                if (speaking) {
-                    if (utt_buf.len() < 16000 * 10) {
-                        for s in chunk { utt_buf.push(s) }
-                    }
-                    was_speaking = true
-                } else if (was_speaking) {
-                    was_speaking = false
-                    if (utt_buf.len() >= 6400) { // >= 0.4s voiced audio
-                        let rurl = std.sync.Shared.with_mutex(remote_url_shared) { mut u => u.clone() }
-                        if (!rurl.is_empty()) {
-                            let stt_res: Result<tc_remote.RemoteSttResp, str> = try {
-                                .Ok(tc_remote.transcribe_remote(tc_remote.RemoteSttCall {
-                                    base_url: rurl, sample_rate: 16000u32, samples: utt_buf.clone()
-                                })?)
-                            } catch {
-                                http.ClientError.Response { status, .. } => .Err("HTTP ${status}")
-                                _ => .Err("request failed")
-                            }
-                            match (stt_res) {
-                                .Ok(resp) => {
-                                    let t = resp.text.trim()
-                                    if (!t.is_empty()) {
-                                        std.sync.Shared.with_mutex(server_state) { mut st =>
-                                            st.active_subtitle = t.clone()
-                                            st.subtitle_visible = true
-                                        }
-                                        push_ev(ev_tx, .VoiceTranscript { text: t, now_ms: now_ms })
-                                    }
-                                }
-                                .Err(err) => push_ev(ev_tx, .MicStatus { detail: "STT error (${err})" })
-                            }
-                        }
-                    }
-                    utt_buf.clear()
-                }
+                process_mic_chunk(chunk.view_of(), mut gate, mut endpoint, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, now_ms)
             }
             .None => std.sys.Clock.sleep(std.time.millis(50))
         }
@@ -574,6 +558,97 @@ pub fn run_mic_worker(
         tc_sherpa.win_mic_close()
     }
     close_rec_opt(move rec_opt)
+}
+
+// Dedicated async Whisper STT HTTP worker so transcription never blocks mic capture,
+// VU metering, or TTS ducking/pausing.
+pub fn run_stt_worker(
+    stt_rx: std.sync.Channel<SttUtterance>,
+    cfg: SttWorkerConfig,
+    subtitles_enabled: std.sync.Atomic<bool>,
+    voice_cmds_enabled: std.sync.Atomic<bool>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { http.Client, std.sys.Clock } {
+    while (!stop_flag.load(.Relaxed)) {
+        match (stt_rx.try_recv()) {
+            .Ok(utt) => {
+                let rurl = std.sync.Shared.with_mutex(cfg.remote_url_shared) { mut u => u.clone() }
+                if (rurl.trim().is_empty()) {
+                    push_ev(ev_tx, .SttStatus { state: "idle", detail: "No LAN STT URL configured", decode_ms: 0, is_err: true })
+                    continue
+                }
+                let bearer = std.sync.Shared.with_mutex(cfg.remote_bearer_shared) { mut b => b.clone() }
+                let langs = std.sync.Shared.with_mutex(cfg.spoken_langs_shared) { mut l => l.clone() }
+                let vocab = std.sync.Shared.with_mutex(cfg.vocab_terms_shared) { mut v => v.clone() }
+                let prompt_b64 = if (!vocab.trim().is_empty()) {
+                    tc_remote.encode_base64_str(vocab.trim())
+                } else {
+                    ""
+                }
+                push_ev(ev_tx, .SttStatus { state: "transcribing", detail: "Transcribing...", decode_ms: 0, is_err: false })
+                let t0_ns = std.sys.Clock.now()
+                let stt_res = tc_remote.transcribe_remote_with_retry(
+                    tc_remote.RemoteSttCall {
+                        base_url: rurl
+                        bearer_token: bearer
+                        sample_rate: utt.sample_rate
+                        samples: utt.samples.clone()
+                        spoken_langs: langs
+                        prompt_b64: prompt_b64
+                    },
+                    stop_flag,
+                    20u64,
+                ) { attempt =>
+                    push_ev(ev_tx, .SttStatus {
+                        state: "warming"
+                        detail: "Warming up Whisper on LAN GPU (retry ${attempt})..."
+                        decode_ms: 0
+                        is_err: false
+                    })
+                }
+                let decode_ms = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+                match (stt_res) {
+                    .Ok(resp) => {
+                        let cleaned = tc_stt.clean_transcript(resp.text)
+                        push_ev(ev_tx, .SttStatus {
+                            state: "ready"
+                            detail: "Ready • ${decode_ms} ms"
+                            decode_ms: decode_ms
+                            is_err: false
+                        })
+                        if (!cleaned.is_empty()) {
+                            push_ev(ev_tx, .SttTranscriptLogged {
+                                text: cleaned.clone()
+                                decode_ms: decode_ms
+                                time_str: format_wall_hms()
+                            })
+                            if (subtitles_enabled.load(.Relaxed)) {
+                                std.sync.Shared.with_mutex(cfg.server_state) { mut st =>
+                                    st.active_subtitle = cleaned.clone()
+                                    st.subtitle_visible = true
+                                }
+                                push_ev(ev_tx, .SubtitleUpdate { text: cleaned.clone() })
+                            }
+                            if (voice_cmds_enabled.load(.Relaxed)) {
+                                push_ev(ev_tx, .VoiceTranscript { text: cleaned, now_ms: utt.captured_at_ms })
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        push_ev(ev_tx, .SttStatus {
+                            state: "error"
+                            detail: "STT error (${err})"
+                            decode_ms: decode_ms
+                            is_err: true
+                        })
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(.Closed) => break
+        }
+    }
 }
 
 // =========================================================================
@@ -599,12 +674,14 @@ fn synth_speech_pcm(
     speed: f32,
     remote_enabled: bool,
     remote_url: str,
+    remote_bearer: str,
     sherpa_ready: bool,
 ) -> (u32, Vec<f32>, str) needs { http.Client, tc_sherpa.SherpaSys } {
     if (remote_enabled && !remote_url.trim().is_empty()) {
         let res: Option<tc_remote.SynthesizedPcm> = try {
             .Some(tc_remote.synthesize_remote(tc_remote.RemoteTtsCall {
-                base_url: remote_url.clone(), text: text.clone(), voice_id: voice.clone(), speed: speed
+                base_url: remote_url.clone(), bearer_token: remote_bearer.clone()
+                text: text.clone(), voice_id: voice.clone(), speed: speed
             })?)
         } catch { _ => .None }
         if (res is .Some(pcm)) {
@@ -633,10 +710,12 @@ pub fn run_tts_worker(
     stop_flag: std.sync.Atomic<bool>,
     sherpa_ready_flag: std.sync.Atomic<bool>,
     remote_url_shared: std.sync.Shared<std.sync.Mutex<str>>,
+    remote_bearer_shared: std.sync.Shared<std.sync.Mutex<str>>,
     server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
-) needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock, tc_sherpa.SherpaSys } {
+) needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock, tc_sherpa.SherpaSys, tc_secrets.SecretsSys } {
     let remote_enabled = init_cfg.remote_enabled
     let remote_url: str = init_cfg.remote_url.clone()
+    let remote_bearer: str = std.sync.Shared.with_mutex(remote_bearer_shared) { mut b => b.clone() }
     let trans_enabled = init_cfg.trans_enabled
     let target_lang = "${init_cfg.target_lang}"
 
@@ -651,7 +730,7 @@ pub fn run_tts_worker(
     let lan_online = false
     if (remote_enabled && !remote_url.trim().is_empty()) {
         let info_res: Result<tc_remote.WorkerInfo, str> = try {
-            .Ok(tc_remote.fetch_worker_info(remote_url, "")?)
+            .Ok(tc_remote.fetch_worker_info(remote_url, remote_bearer)?)
         } catch {
             http.ClientError.Request { .. } => .Err("http request failed")
             http.ClientError.Response { status, .. } => .Err("http status ${status}")
@@ -696,9 +775,8 @@ pub fn run_tts_worker(
             .Ok(cmd) => {
                 match (cmd) {
                     .Shutdown => break
-                    .Speak { id, platform, user, text, voice, speed, pitch_st, gain, pan, is_paid, auto_translate } => {
-                        if (panic_flag.load(.Relaxed)) { continue }
-                        let epoch = skip_epoch.load(.Relaxed)
+                    .Speak { id, platform, user, text, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, epoch } => {
+                        if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != epoch) { continue }
                         let spoken_text = text.clone()
 
                         // Real auto-translation when enabled and detected language != target_lang
@@ -707,7 +785,7 @@ pub fn run_tts_worker(
                             if (det.confidence >= 0.4 && det.lang != "unknown" && det.lang != target_lang) {
                                 let tr_opt: Option<tc_remote.RemoteTranslateResp> = try {
                                     .Some(tc_remote.translate_remote(tc_remote.RemoteTranslateCall {
-                                        base_url: remote_url.clone(), text: text.clone()
+                                        base_url: remote_url.clone(), bearer_token: remote_bearer.clone(), text: text.clone()
                                         source_lang: det.lang.clone(), target_lang: target_lang.clone(), force_translate: true
                                     })?)
                                 } catch { _ => .None }
@@ -738,7 +816,7 @@ pub fn run_tts_worker(
                                 gain: 0.85, pan: pan, epoch: epoch, is_speech: false
                             })
                         }
-                        let (sr, pcm, backend) = synth_speech_pcm(spoken_text, voice, speed, remote_enabled, remote_url, sherpa_ready_flag.load(.Acquire))
+                        let (sr, pcm, backend) = synth_speech_pcm(spoken_text, voice, speed, remote_enabled, remote_url, remote_bearer, sherpa_ready_flag.load(.Acquire))
                         let final_pcm = if (pitch_st != 0 && pcm.len() > 256) {
                             tc_audio.pitch_shift_demo(pcm.view_of(), pitch_st.to_f32())
                         } else {
@@ -778,7 +856,7 @@ pub fn run_tts_worker(
                     .TestTranslate { text, source_lang, target_lang: tl } => {
                         let tr_res: Result<tc_remote.RemoteTranslateResp, str> = try {
                             .Ok(tc_remote.translate_remote(tc_remote.RemoteTranslateCall {
-                                base_url: remote_url.clone(), text: text.clone()
+                                base_url: remote_url.clone(), bearer_token: remote_bearer.clone(), text: text.clone()
                                 source_lang: source_lang.clone(), target_lang: tl.clone(), force_translate: true
                             })?)
                         } catch {
@@ -793,7 +871,9 @@ pub fn run_tts_worker(
                     }
                     .ProbeRemote { url, bearer } => {
                         remote_url = url.clone()
+                        remote_bearer = bearer.clone()
                         std.sync.Shared.with_mutex(remote_url_shared) { mut u => u = url.clone() }
+                        std.sync.Shared.with_mutex(remote_bearer_shared) { mut b => b = bearer.clone() }
                         let p_res: Result<tc_remote.WorkerInfo, str> = try {
                             .Ok(tc_remote.fetch_worker_info(url, bearer)?)
                         } catch {
@@ -817,10 +897,12 @@ pub fn run_tts_worker(
                             }
                         }
                     }
-                    .UpdateRemoteConfig { enabled, url, local_enabled } => {
+                    .UpdateRemoteConfig { enabled, url, bearer, local_enabled } => {
                         remote_enabled = enabled
                         remote_url = url.clone()
+                        remote_bearer = bearer.clone()
                         std.sync.Shared.with_mutex(remote_url_shared) { mut u => u = url.clone() }
+                        std.sync.Shared.with_mutex(remote_bearer_shared) { mut b => b = bearer.clone() }
                         if (local_enabled && !sherpa_ready_flag.load(.Acquire)) {
                             push_ev(ev_tx, .LocalSherpaStatus { ready: false, detail: "Local ONNX: standby" })
                         }
@@ -849,6 +931,14 @@ pub fn run_tts_worker(
                             let ok = save_persisted_config_to(init_cfg.config_path, cfg)
                             push_toast(ev_tx, if (ok) { "Saved -> ${init_cfg.config_path}" } else { "Failed to save config!" }, !ok)
                         }
+                    }
+                    .SaveConfigSilent(cfg) => {
+                        if (!init_cfg.config_path.is_empty()) {
+                            let _ = save_persisted_config_to(init_cfg.config_path, cfg)
+                        }
+                    }
+                    .SaveSecret { key, value } => {
+                        let _ = tc_secrets.set_secret(key, value)
                     }
                     .ExportBackupZip(cfg_json) => {
                         let entries: Vec<tc_core_utils.BackupEntry> = [

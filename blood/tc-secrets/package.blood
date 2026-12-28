@@ -1,0 +1,22 @@
+Package {
+    name: "tc_secrets"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "tc_secret_set"
+            "tc_secret_get"
+            "tc_secret_delete"
+            "tc_secret_backend"
+        ]
+        linux: Link {
+            c_sources: ["secrets_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["secrets_bridge.c"]
+            libs: ["advapi32"]
+            c_flags: ["-O2", "-Wall"]
+        }
+    }
+}

@@ -1,0 +1,80 @@
+namespace tc_secrets
+
+// OS-native credential storage (Windows Credential Manager via advapi32,
+// Linux libsecret via dlopen with headless memory fallback).
+
+pub const KEY_TWITCH_OAUTH: str = "twitch_oauth"
+pub const KEY_OBS_PASSWORD: str = "obs_password"
+pub const KEY_REMOTE_BEARER: str = "remote_bearer"
+
+shareable extern service SecretsSys {
+    fn set_raw(@ptr key: [u8], key_len: i32, @ptr value: [u8], val_len: i32) -> i32 = "tc_secret_set"
+    fn get_raw(@ptr key: [u8], key_len: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "tc_secret_get"
+    fn del_raw(@ptr key: [u8], key_len: i32) -> i32 = "tc_secret_delete"
+    fn backend_raw(@ptr mut dst: [u8], cap: i32) -> i32 = "tc_secret_backend"
+}
+
+pub fn set_secret(key: str, value: str) -> bool needs { SecretsSys } {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    if (value.is_empty()) {
+        return delete_secret(k)
+    }
+    let kb = std.bytes.of_str(k)
+    let vb = std.bytes.of_str(value)
+    SecretsSys.set_raw(kb.view_of(), kb.len().to_i32(), vb.view_of(), vb.len().to_i32()) != 0
+}
+
+pub fn get_secret(key: str) -> Option<str> needs { SecretsSys } {
+    let k = key.trim()
+    if (k.is_empty()) { return .None }
+    let kb = std.bytes.of_str(k)
+    let out: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 2048u64)
+    let n = SecretsSys.get_raw(kb.view_of(), kb.len().to_i32(), mut dst, 2048)
+    if (n < 0) {
+        return .None
+    }
+    if (n == 0) {
+        return .Some("")
+    }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        bytes.push_byte(out[i])
+    }
+    try { .Some(bytes.to_str()?) } catch { _ => .None }
+}
+
+pub fn delete_secret(key: str) -> bool needs { SecretsSys } {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    let kb = std.bytes.of_str(k)
+    SecretsSys.del_raw(kb.view_of(), kb.len().to_i32()) != 0
+}
+
+pub fn backend_name() -> str needs { SecretsSys } {
+    let out: Vec<u8> = Vec.filled(64u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 64u64)
+    let n = SecretsSys.backend_raw(mut dst, 64)
+    if (n <= 0) { return "unknown" }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        bytes.push_byte(out[i])
+    }
+    bytes.to_str() ?? "unknown"
+}
+
+test "tc_secrets set get delete round-trip" {
+    provide { SecretsSys } {
+        let key = "tc_unit_test_secret"
+        let _ = delete_secret(key)
+        assert get_secret(key) is .None
+        assert set_secret(key, "s3cr3t-value!")
+        assert get_secret(key) == .Some("s3cr3t-value!")
+        assert set_secret(key, "updated-value")
+        assert get_secret(key) == .Some("updated-value")
+        assert delete_secret(key)
+        assert get_secret(key) is .None
+        assert !backend_name().is_empty()
+    }
+}

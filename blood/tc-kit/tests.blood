@@ -67,7 +67,15 @@ test "tc_kit widgets render and dispatch cleanly" {
     w.input_with(mut s, .Activate { id: ui.key("c").child("dd").child("trig") }, draw_kit_demo, on_kit_demo)
     assert s.dd_open
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
-    w.input_with(mut s, .Activate { id: ui.key("c").child("dd").child("menu").child("opt_2") }, draw_kit_demo, on_kit_demo)
+    w.input_with(mut s, .Activate { id: ui.key("c").child("dd").child("menu").child("sc").child("opt_2") }, draw_kit_demo, on_kit_demo)
     assert s.dd_idx == 2 && !s.dd_open
     w.close()
+}
+
+test "tc_kit safe_initials handles ASCII, emoji, CJK, and short strings without panic" {
+    assert safe_initials("Alice", 2u64) == "Al"
+    assert safe_initials("X", 2u64) == "X"
+    assert safe_initials("", 2u64) == ""
+    assert safe_initials("🎮Pixel", 2u64) == "🎮P"
+    assert safe_initials("日本語", 2u64) == "日本"
 }

@@ -85,9 +85,9 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                 }
                                 tc_kit.text_input(mut v, "pch", hint, pl.channel, .Fill) { move t => DesktopMsg.SetPlatformChannel(i, t) }
                                 if (pl.id == "twitch") {
-                                    v.row("tw_auth", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                                    v.row("tw_auth", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                                         tc_kit.text_input(mut v, "tw_u", "Bot username (optional, outbound chat)", pl.username, .Fill) { move t => DesktopMsg.SetPlatformUsername(i, t) }
-                                        tc_kit.text_input(mut v, "tw_o", "OAuth token (optional, chat:edit)", pl.oauth_token, .Fill) { move t => DesktopMsg.SetPlatformOauth(i, t) }
+                                        tc_kit.secret_input(mut v, "tw_o", "OAuth token (optional, chat:edit)", pl.oauth_token, s.reveal_twitch_oauth, .Fill, { move t => DesktopMsg.SetPlatformOauth(i, t) }, .ToggleRevealTwitchOauth, .ClearTwitchOauth)
                                     }
                                 }
                                 v.row("po", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
@@ -106,13 +106,13 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         tc_kit.toggle(mut v, "sb_z", "Strip Zalgo Combining Towers", s.session.config.safety.filter_zalgo, .ToggleStripZalgo)
                         tc_kit.toggle(mut v, "sb_a", "Strip Braille & ASCII Art Floods", s.session.config.safety.filter_ascii_art, .ToggleStripAscii)
                         v.row("bw_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.text_input(mut v, "bw_in", "Add blocked word...", s.new_blocked_word, .Fill) { move t => DesktopMsg.SetNewBlockedWord(t) }
+                            tc_kit.text_input_submit(mut v, "bw_in", "Add blocked word...", s.new_blocked_word, .Fill, { move t => DesktopMsg.SetNewBlockedWord(t) }, .AddBlockedWord, .None)
                             tc_kit.btn(mut v, "bw_add", "Block Word", .Primary, .Some(.Plus), false, .AddBlockedWord)
                         }
                         let bw_joined = std.text.join(s.session.config.base.global_chat_rules.blocked_words, ", ")
                         v.text("bw_list", "Blocked (${s.session.config.base.global_chat_rules.blocked_words.len()}): ${bw_joined}", muted_st)
                         v.row("cb_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.text_input(mut v, "cb_in", "Add custom bot username...", s.new_custom_bot, .Fill) { move t => DesktopMsg.SetNewCustomBot(t) }
+                            tc_kit.text_input_submit(mut v, "cb_in", "Add custom bot username...", s.new_custom_bot, .Fill, { move t => DesktopMsg.SetNewCustomBot(t) }, .AddCustomBot, .None)
                             tc_kit.btn(mut v, "cb_add", "Ignore Bot", .Secondary, .Some(.Plus), false, .AddCustomBot)
                         }
                         tc_kit.divider(mut v, "ng_div")
@@ -135,13 +135,13 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         tc_kit.card_header(mut v, "th_h", "TTS Voices (${s.available_voices.len()} available)", "Live neural voice catalog from LAN GPU worker / local sherpa-onnx") { mut _v => () }
                         tc_kit.segments(mut v, "vf", voice_family_labels().view_of(), s.voice_family_filter_idx) { idx => DesktopMsg.PickVoiceFamilyFilter(idx) }
                         v.row("tv_pick", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.dropdown(mut v, "voice_dd", fvs.view_of(), cur_idx, s.open_voice_dd, 240.0, .ToggleVoiceDd) { idx => DesktopMsg.PickDefaultVoice(idx) }
+                            tc_kit.dropdown_search(mut v, "voice_dd", fvs.view_of(), cur_idx, s.open_voice_dd, s.voice_dd_filter, 260.0, .ToggleVoiceDd, { move q => DesktopMsg.SetVoiceDdFilter(q) }) { idx => DesktopMsg.PickDefaultVoice(idx) }
                             tc_kit.btn(mut v, "tv_prev", "<", .Secondary, .None, false, .PrevDefaultVoice)
                             tc_kit.btn(mut v, "tv_next", ">", .Secondary, .None, false, .NextDefaultVoice)
                             v.text("tv_cnt", "${fvs.len()} in filter", muted_st)
                         }
                         v.row("tv_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.text_input(mut v, "tv_in", "Type test speech text...", s.tts_test_text, .Fill) { move t => DesktopMsg.SetTtsTestText(t) }
+                            tc_kit.text_input_submit(mut v, "tv_in", "Type test speech text...", s.tts_test_text, .Fill, { move t => DesktopMsg.SetTtsTestText(t) }, .TestDefaultVoiceNow, .None)
                             tc_kit.btn(mut v, "tv_go", "Test Voice", .Primary, .Some(.Volume), false, .TestDefaultVoiceNow)
                         }
                         v.row("sp_row", ui.Box.row(24.0).with_w(.Fill).with_h(.Hug)) { mut v =>
@@ -150,8 +150,8 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         }
                     }
                     tc_kit.card(mut v, "vb_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                        let va = fvs[s.blend_a_idx % fvs.len()]
-                        let vb = fvs[s.blend_b_idx % fvs.len()]
+                        let va = if (s.blend_a_voice.is_empty()) { "af_heart" } else { s.blend_a_voice.clone() }
+                        let vb = if (s.blend_b_voice.is_empty()) { "bm_george" } else { s.blend_b_voice.clone() }
                         let bid = tc_tts.blend_voice_id([
                             tc_tts.BlendPart { voice_id: va.clone(), weight: 1.0 - s.blend_ratio }
                             tc_tts.BlendPart { voice_id: vb.clone(), weight: s.blend_ratio }
@@ -169,7 +169,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
                 .AudioSpatial => {
                     tc_kit.card(mut v, "au_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                        tc_kit.card_header(mut v, "ah_h", "Audio Output & Spatial Panning", "${s.audio_status} · ${s.audio_sinks.len()} device(s)") { mut v =>
+                        tc_kit.card_header(mut v, "ah_h", "Audio Output Device", "${s.audio_status} · ${s.audio_sinks.len()} device(s)") { mut v =>
                             tc_kit.btn(mut v, "pa_ref", "Refresh", .Secondary, .Some(.Refresh), false, .RefreshAudioSinks)
                         }
                         let sink_opts: Vec<str> = if (s.audio_sinks.len() > 0) { s.audio_sinks.clone() } else { ["default"] }
@@ -191,14 +191,10 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.btn(mut v, "ap_go", "Play Preset", .Primary, .Some(.Play), false, .SynthPresetPreview)
                         }
                         v.text("ap_info", s.preset_preview_info, accent_st)
-                        tc_kit.divider(mut v, "sp_div")
-                        tc_kit.toggle(mut v, "sp_en", "Spatial Viewer Panning (stable stereo pan per viewer)", s.session.config.spatial.enabled, .ToggleSpatial)
-                        tc_kit.slider(mut v, "sp_amb", "Room Ambience: ${(s.session.config.spatial.room_ambience * 100.0).to_i32()}%", s.session.config.spatial.room_ambience, 0.0, 1.0, 0.05, 290.0) { val => DesktopMsg.SetSpatialAmbience(val) }
                     }
-                }
-                .SpeechSubtitles => {
-                    tc_kit.card(mut v, "st_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                        tc_kit.card_header(mut v, "st_h", "Microphone, VAD & Whisper STT", s.mic_status) { mut v =>
+
+                    tc_kit.card(mut v, "mic_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                        tc_kit.card_header(mut v, "mc_h", "Microphone Input", "Single shared 16 kHz capture feeding TTS Ducking Gate, Whisper STT, Subtitles, and Voice Commands") { mut v =>
                             tc_kit.btn(mut v, "mic_tog", if (s.mic_muted) { "Enable Mic" } else { "Mute Mic" }, if (s.mic_muted) { .Primary } else { .Secondary }, .Some(if (s.mic_muted) { .MicOff } else { .Mic }), false, .ToggleMicMute)
                         }
                         let mic_opts: Vec<str> = if (s.mic_sources.len() > 0) { s.mic_sources.clone() } else { ["default"] }
@@ -208,7 +204,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             v.space()
                             tc_kit.badge(
                                 mut v, "vad_b",
-                                if (s.mic_vad_speaking) { "SPEAKING" } else { "IDLE" },
+                                if (s.mic_vad_speaking) { "VOICE" } else { "IDLE" },
                                 if (s.mic_vad_speaking) { tc_kit.green_bg() } else { tc_kit.inset() },
                                 if (s.mic_vad_speaking) { tc_kit.green_bright() } else { tc_kit.muted() },
                                 .Some(if (s.mic_vad_speaking) { tc_kit.green_border() } else { tc_kit.border() }),
@@ -218,15 +214,95 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             let db_lbl = if (s.mic_db <= -59.5) { "-∞ dB" } else { "${s.mic_db.to_i32()} dB" }
                             v.text("mic_db", db_lbl, tc_kit.st_mono_muted(mut v))
                         }
-                        let vad_labels: [str; 3] = ["Off", "Duck Audio (25%)", "Pause Speech"]
-                        tc_kit.segments(mut v, "vadm", vad_labels, s.vad_mode_idx) { idx => DesktopMsg.PickVadMode(idx) }
-                        v.row("vad_sl", ui.Box.row(24.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                            tc_kit.slider(mut v, "vadt", "RMS Threshold: ${s.vad_threshold}", s.vad_threshold, 0.01, 0.30, 0.01, 250.0) { val => DesktopMsg.SetVadThreshold(val) }
-                            tc_kit.slider(mut v, "vadh", "Hangover: ${s.vad_hangover_ms.to_i32()} ms", s.vad_hangover_ms, 50.0, 1000.0, 25.0, 250.0) { val => DesktopMsg.SetVadHangover(val) }
+                        v.row("cons_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("cons_l", "Active Consumers:", muted_st)
+                            let gate_on = !s.mic_muted && s.vad_mode_idx != 0u64
+                            let stt_on = !s.mic_muted && s.stt_enabled
+                            let sub_on = stt_on && s.stt_subtitles_enabled
+                            let vc_on = stt_on && s.stt_voice_commands_enabled
+                            tc_kit.badge(mut v, "c_gate", "TTS Ducking Gate", if (gate_on) { tc_kit.green_bg() } else { tc_kit.inset() }, if (gate_on) { tc_kit.green_bright() } else { tc_kit.muted() }, .Some(if (gate_on) { tc_kit.green_border() } else { tc_kit.border() }), true)
+                            tc_kit.badge(mut v, "c_stt", "Whisper STT", if (stt_on) { tc_kit.green_bg() } else { tc_kit.inset() }, if (stt_on) { tc_kit.green_bright() } else { tc_kit.muted() }, .Some(if (stt_on) { tc_kit.green_border() } else { tc_kit.border() }), true)
+                            tc_kit.badge(mut v, "c_sub", "Live Subtitles", if (sub_on) { tc_kit.green_bg() } else { tc_kit.inset() }, if (sub_on) { tc_kit.green_bright() } else { tc_kit.muted() }, .Some(if (sub_on) { tc_kit.green_border() } else { tc_kit.border() }), true)
+                            tc_kit.badge(mut v, "c_vc", "Voice Commands", if (vc_on) { tc_kit.green_bg() } else { tc_kit.inset() }, if (vc_on) { tc_kit.green_bright() } else { tc_kit.muted() }, .Some(if (vc_on) { tc_kit.green_border() } else { tc_kit.border() }), true)
                         }
-                        if (!s.active_subtitle.is_empty()) {
-                            tc_kit.well(mut v, "st_lw", .Fill, 2.0) { mut v =>
-                                v.text("st_last", "Last STT Transcript: ${s.active_subtitle}", accent_st)
+                        v.text("mic_st_txt", s.mic_status, muted_st)
+                    }
+
+                    tc_kit.card(mut v, "mg_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                        tc_kit.card_header(mut v, "mg_h", "TTS Mic Ducking Gate", "Automatically ducks or pauses TTS playback while you speak into your microphone") { mut v =>
+                            tc_kit.btn(mut v, "to_stt", "Configure Speech & Subtitles ->", .Ghost, .Some(.Mic), false, .SelectSettings(.SpeechSubtitles))
+                        }
+                        tc_kit.callout(mut v, "mg_note", false, "Controls ONLY what happens to TTS playback while you speak. Setting this to Off does NOT stop Whisper speech recognition.")
+                        let vad_labels: [str; 3] = ["Off (No Ducking)", "Duck TTS", "Pause TTS"]
+                        tc_kit.segments(mut v, "vadm", vad_labels, s.vad_mode_idx) { idx => DesktopMsg.PickVadMode(idx) }
+                        v.row("vad_sl", ui.Box.row(20.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            tc_kit.slider(mut v, "vadt", "Gate Threshold: ${s.vad_threshold_db.to_i32()} dB", s.vad_threshold_db, -55.0, -10.0, 1.0, 210.0) { val => DesktopMsg.SetVadThresholdDb(val) }
+                            tc_kit.slider(mut v, "vadd", "Ducked TTS Volume: ${(s.vad_duck_level * 100.0).to_i32()}%", s.vad_duck_level, 0.05, 0.80, 0.05, 210.0) { val => DesktopMsg.SetVadDuckLevel(val) }
+                            tc_kit.slider(mut v, "vadh", "Release Hold: ${s.vad_hangover_ms.to_i32()} ms", s.vad_hangover_ms, 100.0, 2000.0, 50.0, 210.0) { val => DesktopMsg.SetVadHangover(val) }
+                        }
+                    }
+                }
+                .SpeechSubtitles => {
+                    tc_kit.card(mut v, "st_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                        let stt_bg = if (s.stt_status_is_err) { tc_kit.red_bg() } else if (s.stt_status_state == "transcribing" || s.stt_status_state == "warming") { tc_kit.amber_bg() } else if (s.stt_enabled && !s.mic_muted) { tc_kit.green_bg() } else { tc_kit.inset() }
+                        let stt_fg = if (s.stt_status_is_err) { tc_kit.red() } else if (s.stt_status_state == "transcribing" || s.stt_status_state == "warming") { tc_kit.amber() } else if (s.stt_enabled && !s.mic_muted) { tc_kit.green_bright() } else { tc_kit.muted() }
+                        let stt_bd = if (s.stt_status_is_err) { tc_kit.red_dark() } else if (s.stt_status_state == "transcribing" || s.stt_status_state == "warming") { tc_kit.amber_border() } else if (s.stt_enabled && !s.mic_muted) { tc_kit.green_border() } else { tc_kit.border() }
+                        tc_kit.card_header(mut v, "st_h", "Whisper Speech Recognition", "Runs independently of TTS Mic Ducking Gate via async worker with 300ms pre-roll & hallucination filter") { mut v =>
+                            tc_kit.badge(mut v, "st_badge", s.stt_status_detail, stt_bg, stt_fg, .Some(stt_bd), true)
+                        }
+                        v.row("st_src", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("st_mic_l", "Shared Mic: ${s.mic_status}", muted_st)
+                            v.space()
+                            tc_kit.btn(mut v, "to_aud", "Configure Mic & Ducking ->", .Ghost, .Some(.Speaker), false, .SelectSettings(.AudioSpatial))
+                        }
+                        tc_kit.divider(mut v, "st_d1")
+                        tc_kit.form_row(mut v, "fr_stt", "Enable Whisper Speech Recognition", "Buffers speech phrases (with 300ms pre-roll) and transcribes asynchronously on LAN GPU", { mut v =>
+                            tc_kit.toggle(mut v, "stt_en", "", s.stt_enabled, .ToggleSttEnabled)
+                        })
+                        tc_kit.form_row(mut v, "fr_sub", "Live Subtitles (OBS CC)", "Publishes cleaned transcripts to /overlay/subtitles and Dashboard preview", { mut v =>
+                            tc_kit.toggle(mut v, "sub_en", "", s.stt_subtitles_enabled, .ToggleSttSubtitles)
+                        })
+                        tc_kit.form_row(mut v, "fr_vc", "Bot Voice Commands", "Matches cleaned transcripts against wake-word triggers in Bot Studio", { mut v =>
+                            tc_kit.toggle(mut v, "vc_en", "", s.stt_voice_commands_enabled, .ToggleSttVoiceCmds)
+                        })
+                        tc_kit.divider(mut v, "st_d2")
+                        v.row("st_ep", ui.Box.row(20.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.col("pp_col", ui.Box.col(4.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+                                v.text("pp_lbl", "Phrase Pause (end of sentence)", tc_kit.st_label(mut v))
+                                let pause_opts: [str; 4] = ["300 ms", "450 ms", "650 ms", "900 ms"]
+                                tc_kit.segments(mut v, "st_pp", pause_opts, s.stt_pause_idx) { idx => DesktopMsg.PickSttPauseMs(idx) }
+                            }
+                            tc_kit.slider(mut v, "st_thr", "Speech Threshold: ${s.stt_threshold_db.to_i32()} dB", s.stt_threshold_db, -55.0, -15.0, 1.0, 230.0) { val => DesktopMsg.SetSttThresholdDb(val) }
+                        }
+                        v.row("st_prm", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            v.col("sl_c", ui.Box.col(3.0).with_w(.Fixed { pt: 180.0 }).with_h(.Hug)) { mut v =>
+                                v.text("sl_l", "Spoken Languages (ISO)", tc_kit.st_label(mut v))
+                                tc_kit.text_input(mut v, "st_lang", "en, tl, ja", s.stt_spoken_langs, .Fill) { move t => DesktopMsg.SetSttSpokenLangs(t) }
+                            }
+                            v.col("vb_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                                v.text("vb_l", "Custom Vocabulary Terms (Whisper prompt)", tc_kit.st_label(mut v))
+                                tc_kit.text_input(mut v, "st_vocab", "TownCrier, OBS, Streamer.bot, ...", s.stt_vocab_terms, .Fill) { move t => DesktopMsg.SetSttVocabTerms(t) }
+                            }
+                        }
+                    }
+                    tc_kit.card(mut v, "st_hist", .Fill, .Hug, 8.0, 14.0) { mut v =>
+                        tc_kit.card_header(mut v, "sh_hdr", "Recent Transcripts (${s.stt_history.len()})", "Cleaned output after hallucination filtering") { mut v =>
+                            tc_kit.btn(mut v, "sh_clr", "Clear", .Ghost, .Some(.Trash), false, .ClearSttHistory)
+                        }
+                        if (s.stt_history.len() == 0) {
+                            v.text("sh_empty", "No transcripts yet. Enable the microphone in Audio & Devices and speak a phrase.", muted_st)
+                        } else {
+                            let show_n = std.num.min<u64>(s.stt_history.len(), 10u64)
+                            for hi in 0..show_n {
+                                let row = s.stt_history[hi]
+                                tc_kit.well(mut v, "sh_${hi}", .Fill, 2.0) { mut v =>
+                                    v.row("sr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        v.text("tm", row.time_str, tc_kit.st_mono_muted(mut v))
+                                        v.text("tx", row.text, body_st)
+                                        v.space()
+                                        tc_kit.badge(mut v, "ms", "${row.decode_ms} ms", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                                    }
+                                }
                             }
                         }
                     }
@@ -372,6 +448,10 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         v.row("rem_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                             tc_kit.text_input(mut v, "rem_url", "Worker URL", s.remote_url, .Fill) { move t => DesktopMsg.SetRemoteUrl(t) }
                             tc_kit.btn(mut v, "rem_probe", "Probe Worker", .Primary, .Some(.Server), false, .ProbeRemoteNow)
+                        }
+                        v.row("rem_tok", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("rt_l", "Bearer Token (OS Keyring):", muted_st)
+                            tc_kit.secret_input(mut v, "rem_br", "Optional LAN bearer token", s.remote_bearer, s.reveal_remote_bearer, .Fill, { move t => DesktopMsg.SetRemoteBearer(t) }, .ToggleRevealRemoteBearer, .ClearRemoteBearer)
                         }
                         v.text("rem_st", s.remote_status, if (s.remote_ok) { accent_st } else { muted_st })
                         tc_kit.toggle(mut v, "sh_en", "Local Offline sherpa-onnx Kokoro Fallback", s.local_sherpa_enabled, .ToggleLocalSherpa)

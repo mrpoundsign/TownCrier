@@ -63,7 +63,7 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
             }
             v.row("quick_speak", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                tc_kit.text_input(mut v, "test_input", "Type message to speak aloud...", s.test_input, .Fill) { move t => DesktopMsg.SetTestInput(t) }
+                tc_kit.text_input_submit(mut v, "test_input", "Type message to speak aloud...", s.test_input, .Fill, { move t => DesktopMsg.SetTestInput(t) }, .SpeakTestInput, .None)
                 tc_kit.btn(mut v, "speak_btn", "Speak", .Primary, .Some(.Volume), false, .SpeakTestInput)
             }
             if (!s.active_subtitle.is_empty()) {

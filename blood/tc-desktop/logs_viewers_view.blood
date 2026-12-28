@@ -12,7 +12,7 @@ pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     tc_kit.card(mut v, "vw_bar", .Fill, .Hug, 0.0, 10.0) { mut v =>
         v.row("vw_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.text_input(mut v, "vw_search", "Search viewers...", s.viewer_search, .Fill) { move t => DesktopMsg.SetViewerSearch(t) }
-            tc_kit.text_input(mut v, "vw_new", "Add viewer name...", s.new_viewer_name, .Fixed { pt: 240.0 }) { move t => DesktopMsg.SetNewViewerName(t) }
+            tc_kit.text_input_submit(mut v, "vw_new", "Add viewer name...", s.new_viewer_name, .Fixed { pt: 240.0 }, { move t => DesktopMsg.SetNewViewerName(t) }, .AddViewer, .None)
             tc_kit.btn(mut v, "vw_add", "Add Viewer", .Primary, .Some(.Plus), false, .AddViewer)
         }
     }
@@ -111,7 +111,7 @@ pub fn draw_logs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx) { idx => DesktopMsg.PickLogPlatform(idx) }
             tc_kit.toggle(mut v, "lpaid", "Paid Only", s.paid_only, .TogglePaidOnly)
             tc_kit.btn(mut v, "lexp", "Export JSONL", .Secondary, .Some(.FileText), false, .ExportLogsJsonl)
-            tc_kit.btn(mut v, "lprune", "Prune", .Secondary, .Some(.Trash), false, .PruneOldLogs)
+            tc_kit.btn(mut v, "lprune", "Prune", .Secondary, .Some(.Trash), false, .RequestPruneLogs)
         }
     }
 

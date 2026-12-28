@@ -1,0 +1,229 @@
+namespace tc_stt
+
+// Whisper hallucination & non-speech annotation filter (port of Go pkg/stt/filter.go).
+
+fn is_annotation_tag(inner: str) -> bool {
+    let low = std.text.ascii_lower_str(inner.trim())
+    if (low.is_empty()) { return true }
+    let keywords: [str; 17] = [
+        "music", "applause", "laughter", "laughing", "sigh", "cough",
+        "clears throat", "blank_audio", "silence", "noise", "inaudible",
+        "speaking ", "foreign", "singing", "cheering", "static", "buzzing",
+    ]
+    for kw in keywords {
+        if (low.contains(kw)) { return true }
+    }
+    false
+}
+
+fn strip_audio_annotations(s: str) -> str {
+    let chars: Vec<u32> = []
+    let at: u64 = 0
+    while (at < s.len()) {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        chars.push(cp)
+        at += std.num.max<u64>(d.len, 1u64)
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = chars.len()
+    while (i < n) {
+        let ch = chars[i]
+        // [...]
+        if (ch == 0x5Bu32) {
+            let end_idx: Option<u64> = .None
+            for j in (i + 1)..n {
+                if (chars[j] == 0x5Du32) { end_idx = .Some(j); break }
+            }
+            if (end_idx is .Some(ei)) {
+                i = ei + 1
+                out.push_byte(' ')
+                continue
+            }
+        }
+        // (...) annotation tags
+        if (ch == 0x28u32) {
+            let end_idx: Option<u64> = .None
+            for j in (i + 1)..n {
+                if (chars[j] == 0x29u32) { end_idx = .Some(j); break }
+            }
+            if (end_idx is .Some(ei)) {
+                let inner_b = std.bytes.Bytes.with_capacity(ei - i)
+                for k in (i + 1)..ei {
+                    push_utf8_char(mut inner_b, chars[k])
+                }
+                let inner_s = inner_b.to_str() catch { _ => "" }
+                if (is_annotation_tag(inner_s)) {
+                    i = ei + 1
+                    out.push_byte(' ')
+                    continue
+                }
+            }
+        }
+        // *...* short stage cues (<= 24 chars)
+        if (ch == 0x2Au32) {
+            let end_idx: Option<u64> = .None
+            for j in (i + 1)..n {
+                if (chars[j] == 0x2Au32) { end_idx = .Some(j); break }
+            }
+            if (end_idx is .Some(ei)) {
+                if (ei > i + 1 && ei - i <= 24) {
+                    i = ei + 1
+                    out.push_byte(' ')
+                    continue
+                }
+            }
+        }
+        // Musical notes ♪ (0x266A) / ♫ (0x266B)
+        if (ch == 0x266Au32 || ch == 0x266Bu32) {
+            i += 1
+            let end_idx: Option<u64> = .None
+            for j in i..n {
+                if (chars[j] == 0x266Au32 || chars[j] == 0x266Bu32) { end_idx = .Some(j); break }
+            }
+            if (end_idx is .Some(ei)) { i = ei + 1 }
+            out.push_byte(' ')
+            continue
+        }
+        push_utf8_char(mut out, ch)
+        i += 1
+    }
+    let raw = out.to_str() catch { _ => return "" }
+    collapse_ws(raw)
+}
+
+fn push_utf8_char(mut b: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        b.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0x10FFFFu32) {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn collapse_ws(s: str) -> str {
+    let parts = s.trim().split(" ")
+    let kept: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if (!t.is_empty()) { kept.push(t) }
+    }
+    std.text.join(kept, " ")
+}
+
+fn normalize_hallucination_key(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    let last_space = true
+    let at: u64 = 0
+    while (at < low.len()) {
+        let d = std.text.decode_char(low, at)
+        let c: u32 = d.c
+        at += std.num.max<u64>(d.len, 1u64)
+        let is_ascii_alnum = (c >= 0x30u32 && c <= 0x39u32) || (c >= 0x61u32 && c <= 0x7Au32)
+        let is_unicode_word = c > 0x7Fu32 && c != 0x200Bu32 && c != 0x3002u32 && c != 0xFF0Cu32 && c != 0x3001u32
+        let is_ws = c == 0x20u32 || c == 0x09u32 || c == 0x0Au32 || c == 0x0Du32
+        if (is_ascii_alnum || is_unicode_word) {
+            push_utf8_char(mut out, c)
+            last_space = false
+        } else if (is_ws && !last_space) {
+            out.push_byte(' ')
+            last_space = true
+        }
+    }
+    let res = out.to_str() catch { _ => "" }
+    res.trim()
+}
+
+fn is_exact_hallucination(norm: str) -> bool {
+    match (norm) {
+        "" => true
+        "thank you" => true
+        "thank you very much" => true
+        "thank you for watching" => true
+        "thanks for watching" => true
+        "thank you so much for watching" => true
+        "thank you very much for watching" => true
+        "please subscribe" => true
+        "like and subscribe" => true
+        "dont forget to subscribe" => true
+        "bye" => true
+        "bye bye" => true
+        "you" => true
+        "the" => true
+        "amaraorg" => true
+        "salamat sa panonood" => true
+        "maraming salamat sa panonood" => true
+        "ご視聴ありがとうございました" => true
+        "ご視聴ありがとうございます" => true
+        "チャンネル登録お願いします" => true
+        "チャンネル登録よろしくお願いします" => true
+        "おやすみなさい" => true
+        "字幕" => true
+        "gracias por ver" => true
+        "gracias por ver el video" => true
+        "merci davoir regarde" => true
+        "untertitel im auftrag des zdf" => true
+        _ => false
+    }
+}
+
+fn is_prefix_hallucination(low: str) -> bool {
+    let prefixes: [str; 7] = [
+        "subtitles by ", "captions by ", "transcribed by ", "translated by ",
+        "amara.org", "www.", "http://",
+    ]
+    for p in prefixes {
+        if (low.starts_with(p)) { return true }
+    }
+    low.starts_with("https://")
+}
+
+fn is_degenerate_repetition(norm: str) -> bool {
+    let words = norm.split(" ")
+    if (words.len() < 5) { return false }
+    let consec: u64 = 1
+    for i in 1..words.len() {
+        if (words[i] == words[i - 1]) {
+            consec += 1
+            if (consec >= 5) { return true }
+        } else {
+            consec = 1
+        }
+    }
+    false
+}
+
+/// Cleans raw Whisper transcript output, returning "" for non-speech tags, silence
+/// hallucinations, and degenerate repetition loops.
+pub fn clean_transcript(raw: str) -> str {
+    let stripped = strip_audio_annotations(raw)
+    if (stripped.is_empty()) { return "" }
+    let low = std.text.ascii_lower_str(stripped)
+    if (is_prefix_hallucination(low)) { return "" }
+    let norm = normalize_hallucination_key(stripped)
+    if (is_exact_hallucination(norm)) { return "" }
+    if (is_degenerate_repetition(norm)) { return "" }
+    stripped
+}
+
+test "clean_transcript strips annotations, rejects hallucinations, preserves speech" {
+    assert clean_transcript("[BLANK_AUDIO]") == ""
+    assert clean_transcript("   [Music] (laughing) *sigh*  ") == ""
+    assert clean_transcript("Thank you for watching!") == ""
+    assert clean_transcript("Subtitles by Amara.org") == ""
+    assert clean_transcript("♪ la la la ♪ hello chat") == "hello chat"
+    assert clean_transcript("po po po po po") == ""
+    assert clean_transcript("Hello chat (really) how are you?") == "Hello chat (really) how are you?"
+    assert clean_transcript("Thank you for the raid Alice!") == "Thank you for the raid Alice!"
+}

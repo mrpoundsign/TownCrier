@@ -35,7 +35,7 @@ pub fn card<Msg>(
         shadow_blur: 14.0
         shadow_dy: 4.0
         shadow_alpha: 0.24
-        clip_children: true
+        clip_children: false
     })
     v.col(key, ui.Box { w, h, gap, style: st }) { mut v =>
         body(mut v)
@@ -433,6 +433,185 @@ pub fn toggle<Msg>(
     }
 }
 
+/// Descriptive settings row: title + muted helper subtitle on the left, control on the right.
+pub fn form_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    description: str,
+    right: |mut ui.View<Msg>| -> (),
+) {
+    let t_st = st_body(mut v)
+    let d_st = st_muted(mut v)
+    v.row(key, ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.col("meta", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("t", title, t_st)
+            if (!description.is_empty()) {
+                v.text("d", description, d_st)
+            }
+        }
+        right(mut v)
+    }
+}
+
+/// Subtle left-accented info or warning callout banner.
+pub fn callout<Msg>(mut v: ui.View<Msg>, key: str, is_warn: bool, text: str) {
+    let accent = if (is_warn) { amber() } else { sky() }
+    let bg = if (is_warn) { amber_bg() } else { sky_tint() }
+    let bd = if (is_warn) { amber_border() } else { sky_deep() }
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(bd)
+        radius: 7.0
+        pad: ui.Insets.xy(11.0, 7.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(if (is_warn) { amber() } else { text_secondary() })
+    })
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(box_st)) { mut v =>
+        draw_icon(mut v, "ic", if (is_warn) { .Alert } else { .Info }, 13.5, accent)
+        v.text("tx", text, txt_st)
+    }
+}
+
+/// Styled text input with Enter-key submit and optional clear (X) button.
+pub fn text_input_submit<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    w: ui.Sizing,
+    on_change: |move str| -> Msg,
+    move on_submit: Msg,
+    clear_msg: Option<Msg>,
+) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.5)
+        color: .Some(white())
+    })
+    let show_clear = !value.is_empty() && clear_msg is .Some(_)
+    v.row(key, ui.Box.row(4.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        v.key(.Enter, ui.Mods {}, on_submit.clone())
+        v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+        if (show_clear) {
+            if (clear_msg is .Some(cm)) {
+                btn(mut v, "clr", "", .Ghost, .Some(.X), false, cm.clone())
+            }
+        }
+    }
+}
+
+/// Masked secret input: hides stored secrets behind dots by default with Reveal/Hide/Clear controls.
+pub fn secret_input<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    revealed: bool,
+    w: ui.Sizing,
+    on_change: |move str| -> Msg,
+    move on_toggle_reveal: Msg,
+    move on_clear: Msg,
+) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.5)
+        color: .Some(white())
+    })
+    let mask_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(text_secondary())
+    })
+    v.row(key, ui.Box.row(6.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        if (!value.is_empty() && !revealed) {
+            v.text("msk", "••••••••••••  (Stored securely)", mask_st)
+            v.space()
+            btn(mut v, "rev", "Reveal", .Ghost, .None, false, on_toggle_reveal.clone())
+            btn(mut v, "clr", "", .Ghost, .Some(.Trash), false, on_clear.clone())
+        } else {
+            v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+            if (!value.is_empty()) {
+                btn(mut v, "hid", "Hide", .Ghost, .None, false, on_toggle_reveal.clone())
+            }
+        }
+    }
+}
+
+/// Confirmation dialog for destructive actions (Delete Action, Prune Logs, etc.).
+@inline
+pub fn confirm_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    message: str,
+    confirm_label: str,
+    move on_cancel: Msg,
+    move on_confirm: Msg,
+) {
+    if (!open) { return }
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim())
+    })
+    v.stack(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("back", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(on_cancel.clone())
+        v.decorative()
+        v.col("ctr", ui.Box.fill()) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("mid", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.spacer("l", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(card_bg())
+                    border_w: 1.0
+                    border: .Some(border_strong())
+                    radius: 12.0
+                    corners: .Squircle
+                    pad: ui.Insets.all(20.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 10.0
+                    shadow_alpha: 0.50
+                })
+                v.col("panel", ui.Box.col(12.0).with_w(.Fixed { pt: 420.0 }).with_h(.Hug).with_style(panel_st)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_cancel.clone())
+                    v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let bar_st = v.style(ui.Style { bg: .Some(red()), radius: 2.0 })
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                        let t_st = st_h1(mut v)
+                        v.text("ttl", title, t_st)
+                        v.space()
+                        btn(mut v, "cls", "", .Ghost, .Some(.X), false, on_cancel.clone())
+                    }
+                    divider(mut v, "div")
+                    v.text("msg", message, st_body(mut v))
+                    v.row("btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.space()
+                        btn(mut v, "cancel", "Cancel", .Secondary, .None, false, on_cancel.clone())
+                        btn(mut v, "confirm", confirm_label, .Danger, .Some(.Trash), false, on_confirm.clone())
+                    }
+                }
+                v.spacer("r", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
 priv fn slider_ctrl_inner<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     value: f32,
@@ -454,8 +633,10 @@ priv fn slider_ctrl_inner<Msg: std.Clone>(
     let dec_val = std.num.max<f32>(value - inc_step, min_v)
 
     v.stack("ctrl", ui.Box { w: .Fixed { pt: width_pt }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        // Pure hit rect with on_drag (no click-increment button_box) so DragKind.Start
+        // immediately seeks directly to the clicked X position.
         let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
-        v.button_box("act", "", .Fill, .Fill, clear_st, on_change(inc_val))
+        v.rect("hit", ui.Box { w: .Fill, h: .Fill, style: clear_st })
         v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
             if (ev.kind is .Cancel) { return .None }
             let usable = ev.rect.w - thumb_sz
@@ -602,25 +783,28 @@ pub fn dropdown<Msg>(
                 shadow_dy: 6.0
                 shadow_alpha: 0.42
                 overlay: true
-                blocks_input: false
+                blocks_input: true
             })
-            let max_show = std.num.min<u64>(options.len(), 12u64)
+            let est_h = options.len().to_f32() * 28.0 + 4.0
+            let menu_h = std.num.min<f32>(est_h, 260.0)
             v.col("menu", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug).with_style(menu_st)) { mut v =>
-                for i in 0..max_show {
-                    let is_sel = i == selected_idx
-                    let item_st = v.style(ui.Style {
-                        bg: .Some(if (is_sel) { sky_tint() } else { ui.Color.clear() })
-                        hover_bg: .Some(if (is_sel) { sky_tint() } else { card_hover() })
-                        radius: 5.0
-                        pad: ui.Insets.xy(8.0, 5.0)
-                    })
-                    let it_txt = v.style(ui.Style {
-                        font: ui.Font.sized(12.5, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
-                        color: .Some(if (is_sel) { sky() } else { white() })
-                    })
-                    v.row("opt_${i}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
-                        v.on_click(on_pick(i))
-                        v.text("it", options[i], it_txt)
+                v.scroll("sc", ui.Box.col(2.0).with_w(.Fill).with_h(.Fixed { pt: menu_h })) { mut v =>
+                    for i in 0..options.len() {
+                        let is_sel = i == selected_idx
+                        let item_st = v.style(ui.Style {
+                            bg: .Some(if (is_sel) { sky_tint() } else { ui.Color.clear() })
+                            hover_bg: .Some(if (is_sel) { sky_tint() } else { card_hover() })
+                            radius: 5.0
+                            pad: ui.Insets.xy(8.0, 5.0)
+                        })
+                        let it_txt = v.style(ui.Style {
+                            font: ui.Font.sized(12.5, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                            color: .Some(if (is_sel) { sky() } else { white() })
+                        })
+                        v.row("opt_${i}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
+                            v.on_click(on_pick(i))
+                            v.text("it", options[i], it_txt)
+                        }
                     }
                 }
             }
@@ -628,9 +812,124 @@ pub fn dropdown<Msg>(
     }
 }
 
-/// Circular brand-colored viewer avatar with crisp initials.
+/// Scrollable, searchable Obsidian Slate dropdown (unlocks all 89+ LAN voices).
+pub fn dropdown_search<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    open: bool,
+    filter_text: str,
+    width_pt: f32,
+    move on_toggle: Msg,
+    on_filter: |move str| -> Msg,
+    on_pick: |u64| -> Msg,
+) {
+    let cur_label = if (selected_idx < options.len()) { options[selected_idx] } else if (options.len() > 0) { options[0] } else { "(none)" }
+    let trig_st = v.style(ui.Style {
+        bg: .Some(inset())
+        hover_bg: .Some(card_hover())
+        border_w: 1.0
+        border: .Some(if (open) { sky() } else { border_strong() })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.5)
+    })
+    let txt_st = st_body(mut v)
+    v.col(key, ui.Box.col(3.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug)) { mut v =>
+        v.row("trig", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(trig_st)) { mut v =>
+            v.on_click(move on_toggle)
+            v.text("lbl", cur_label, txt_st)
+            v.space()
+            draw_icon(mut v, "chv", if (open) { .ChevronUp } else { .ChevronDown }, 12.0, muted())
+        }
+        if (open && options.len() > 0) {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(surface())
+                border_w: 1.0
+                border: .Some(border_strong())
+                radius: 7.0
+                pad: ui.Insets.all(6.0)
+                shadow_blur: 16.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.42
+                overlay: true
+                blocks_input: true
+            })
+            let q = std.text.ascii_lower_str(filter_text.trim())
+            let matched: Vec<u64> = []
+            for i in 0..options.len() {
+                if (q.is_empty() || std.text.ascii_lower_str(options[i]).contains(q)) {
+                    matched.push(i)
+                }
+            }
+            let est_h = matched.len().to_f32() * 28.0 + 4.0
+            let menu_h = std.num.clamp<f32>(est_h, 36.0, 260.0)
+            v.col("menu", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug).with_style(menu_st)) { mut v =>
+                text_input(mut v, "q", "Search voices...", filter_text, .Fill, on_filter)
+                if (matched.len() == 0) {
+                    v.text("empty", "No matches", st_muted(mut v))
+                } else {
+                    v.scroll("sc", ui.Box.col(2.0).with_w(.Fill).with_h(.Fixed { pt: menu_h })) { mut v =>
+                        for mi in matched {
+                            let is_sel = mi == selected_idx
+                            let item_st = v.style(ui.Style {
+                                bg: .Some(if (is_sel) { sky_tint() } else { ui.Color.clear() })
+                                hover_bg: .Some(if (is_sel) { sky_tint() } else { card_hover() })
+                                radius: 5.0
+                                pad: ui.Insets.xy(8.0, 5.0)
+                            })
+                            let it_txt = v.style(ui.Style {
+                                font: ui.Font.sized(12.5, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                                color: .Some(if (is_sel) { sky() } else { white() })
+                            })
+                            v.row("opt_${mi}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
+                                v.on_click(on_pick(mi))
+                                v.text("it", options[mi], it_txt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        b.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0x10FFFFu32) {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Returns up to `max_chars` Unicode scalar characters safely without raw UTF-8 byte slicing.
+pub fn safe_initials(name: str, max_chars: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    let count: u64 = 0
+    let at: u64 = 0
+    while (at < name.len() && count < max_chars) {
+        let d = std.text.decode_char(name, at)
+        let cp: u32 = d.c
+        push_utf8_cp(mut b, cp)
+        at += std.num.max<u64>(d.len, 1u64)
+        count += 1
+    }
+    b.to_str() catch { _ => "?" }
+}
+
+/// Circular brand-colored viewer avatar with UTF-8 safe initials.
 pub fn avatar<Msg>(mut v: ui.View<Msg>, key: str, name: str, size_pt: f32, bg: ui.Color) {
-    let init = if (name.len() >= 2) { name[0..2].clone() } else { name.clone() }
+    let init = safe_initials(name, 2u64)
     let st = v.style(ui.Style {
         bg: .Some(bg)
         corners: .Circle

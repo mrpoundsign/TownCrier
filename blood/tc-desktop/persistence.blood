@@ -87,7 +87,16 @@ pub struct DesktopPersistedConfig {
     pub mic_enabled: bool = false
     pub vad_mode_idx: u64 = 1
     pub vad_threshold: f32 = 0.03
-    pub vad_hangover_ms: f32 = 350.0
+    pub vad_threshold_db: f32 = -36.0
+    pub vad_duck_level: f32 = 0.20
+    pub vad_hangover_ms: f32 = 400.0
+    pub stt_enabled: bool = true
+    pub stt_subtitles_enabled: bool = true
+    pub stt_voice_commands_enabled: bool = true
+    pub stt_threshold_db: f32 = -38.0
+    pub stt_phrase_pause_ms: i64 = 450
+    pub stt_spoken_langs: str = "en"
+    pub stt_vocab_terms: str = ""
     pub twitch_channel: str = ""
     pub twitch_username: str = ""
     pub twitch_oauth: str = ""
@@ -217,9 +226,8 @@ pub fn save_persisted_config_to(path: str, cfg: DesktopPersistedConfig) -> bool 
         std.sys.write_text("${path}.bak.1", prev) catch { _ => () }
     }
     let encoded = std.json.encode_pretty(cfg)
-    let tmp = "${path}.tmp"
+    // std.sys.write_text delegates to std.os.save_atomic (temp file + fsync + atomic rename).
     try {
-        std.sys.write_text(tmp, encoded)?
         std.sys.write_text(path, encoded)?
         true
     } catch {

@@ -311,8 +311,69 @@ fn pa_read_cstr_at(body: [u8], off: u64) -> Option<(str, u64)> {
     .Some((s, end + 1))
 }
 
-// Extracts sinks from a PA_COMMAND_GET_SINK_INFO_LIST reply body.
-// In PA proto 16, each sink entry starts with: index('L'+4), name('t'...\0), description('t'...\0).
+// Advances past one PulseAudio tagstruct item starting at `pos`.
+fn pa_skip_tag(body: [u8], pos: u64) -> Option<u64> {
+    if (pos >= body.len()) { return .None }
+    let tag = body[pos]
+    if (tag == '0' || tag == '1' || tag == 'N') {
+        return .Some(pos + 1)
+    }
+    if (tag == 'B') {
+        return if (pos + 2 <= body.len()) { .Some(pos + 2) } else { .None }
+    }
+    if (tag == 'L' || tag == 'V') {
+        return if (pos + 5 <= body.len()) { .Some(pos + 5) } else { .None }
+    }
+    if (tag == 'U' || tag == 'R') {
+        return if (pos + 9 <= body.len()) { .Some(pos + 9) } else { .None }
+    }
+    if (tag == 'a') {
+        // sample_spec: 'a' + format(1) + channels(1) + rate(4)
+        return if (pos + 7 <= body.len()) { .Some(pos + 7) } else { .None }
+    }
+    if (tag == 'm') {
+        if (pos + 2 > body.len()) { return .None }
+        let n = body[pos + 1].to_u64()
+        return if (pos + 2 + n <= body.len()) { .Some(pos + 2 + n) } else { .None }
+    }
+    if (tag == 'v') {
+        if (pos + 2 > body.len()) { return .None }
+        let n = body[pos + 1].to_u64()
+        return if (pos + 2 + n * 4 <= body.len()) { .Some(pos + 2 + n * 4) } else { .None }
+    }
+    if (tag == 't') {
+        let end = pos + 1
+        while (end < body.len() && body[end] != 0u8) { end += 1 }
+        return if (end < body.len()) { .Some(end + 1) } else { .None }
+    }
+    if (tag == 'x') {
+        if (pos + 5 > body.len()) { return .None }
+        let n = read_u32_be(body, pos + 1).to_u64()
+        return if (pos + 5 + n <= body.len()) { .Some(pos + 5 + n) } else { .None }
+    }
+    if (tag == 'P') {
+        let cur = pos + 1
+        while (cur < body.len()) {
+            if (body[cur] == 'N') { return .Some(cur + 1) }
+            // Each PA proplist entry is: key('t' cstr) + length('L' u32) + value('x' len+bytes)
+            let .Some(after_key) = pa_skip_tag(body, cur) else { return .None }
+            let .Some(after_len) = pa_skip_tag(body, after_key) else { return .None }
+            let .Some(after_val) = pa_skip_tag(body, after_len) else { return .None }
+            cur = after_val
+        }
+        return .None
+    }
+    if (tag == 'f') {
+        // format_info: 'f' + encoding('B'+1) + proplist('P'...)
+        if (pos + 2 > body.len()) { return .None }
+        let .Some(after_enc) = pa_skip_tag(body, pos + 1) else { return .None }
+        return pa_skip_tag(body, after_enc)
+    }
+    .None
+}
+
+// Extracts all sinks/sources from a PA_COMMAND_GET_{SINK,SOURCE}_INFO_LIST reply body.
+// Uses tagstruct-aware skipping so multi-device replies parse cleanly in full.
 pub fn pa_parse_sink_list(body: [u8]) -> Vec<PulseSink> {
     let sinks: Vec<PulseSink> = []
     if (body.len() < 16) {
@@ -333,25 +394,34 @@ pub fn pa_parse_sink_list(body: [u8]) -> Vec<PulseSink> {
         if (!name.is_empty()) {
             sinks.push(PulseSink { name: name, description: desc })
         }
-        // Skip forward to the next sink's sample_spec ('a'), channel_map ('m'), etc.
-        // We locate the next sink entry conservatively by stopping if only 1 sink or scanning
-        // past the proplist end marker 'N' after module name if present.
-        let found_next = false
+        // Scan tagstruct fields until the next sink's record boundary:
+        // PA sink/source info records contain fixed tags ending with a proplist ('P'...'N'),
+        // optionally followed by formats ('L' count + 'f' format_info...) in proto >= 21.
+        // We walk tag-by-tag tracking the most reliable boundary: after proplist ('P'), the
+        // next entry starts at 'L' (index) followed by 't' (name) and 't' (description).
         let scan = p2
-        while (scan + 16 < body.len()) {
-            // Proplist of a sink always ends with 'N' followed by latency/flags or next 'L'
-            if (body[scan] == 't' && body[scan + 1] == 'd' && scan > p2) {
-                // Skip past device.* proplist keys
-                scan += 1
-                continue
+        let saw_proplist = false
+        let found_next = false
+        while (scan < body.len()) {
+            let cur_tag = body[scan]
+            // After seeing the record's proplist, the next sink/source starts with L + t + t.
+            if (saw_proplist && cur_tag == 'L' && scan + 7 < body.len() && body[scan + 5] == 't') {
+                let .Some((_n, q1)) = pa_read_cstr_at(body, scan + 5) else {
+                    break
+                }
+                if (q1 < body.len() && body[q1] == 't') {
+                    pos = scan
+                    found_next = true
+                    break
+                }
             }
-            if (body[scan] == 'N' && body[scan + 1] == 'L') {
-                // Heuristic: check if skipping latency(U), configured(U), base_vol(V), state(L), n_vol(L), mute(0/1), ...
-                // Safer to advance past the known tail after 'tmodule-' string if found.
-                scan += 1
-                continue
+            if (cur_tag == 'P') {
+                saw_proplist = true
             }
-            scan += 1
+            let .Some(next_pos) = pa_skip_tag(body, scan) else {
+                break
+            }
+            scan = next_pos
         }
         if (!found_next) {
             break
@@ -663,7 +733,7 @@ pub fn PulsePlayer.flush(mut p: PulsePlayer) needs { std.sys.Net } {
 }
 
 // Streams mono PCM to PulseAudio on a fresh playback stream per clip in 20ms (480-frame) chunks
-// with real-time panic/skip/pause/volume.
+// with real-time panic/skip/pause/vad-pause/volume and rewind-on-resume.
 // Returns true if playback completed normally, false if interrupted by panic/skip or send error.
 pub fn PulsePlayer.play_mono_pcm(
     mut p: PulsePlayer,
@@ -671,6 +741,7 @@ pub fn PulsePlayer.play_mono_pcm(
     req: PlaybackRequest,
     panic_flag: std.sync.Atomic<bool>,
     paused_flag: std.sync.Atomic<bool>,
+    vad_pause_flag: std.sync.Atomic<bool>,
     skip_epoch: std.sync.Atomic<u64>,
     volume_bits: std.sync.Atomic<u32>,
     duck_bits: std.sync.Atomic<u32>,
@@ -711,9 +782,9 @@ pub fn PulsePlayer.play_mono_pcm(
             on_progress(PlaybackVu { rms_l: 0.0, rms_r: 0.0, progress: 0.0 })
             return false
         }
-        if (paused_flag.load(.Relaxed)) {
+        if (paused_flag.load(.Relaxed) || vad_pause_flag.load(.Relaxed)) {
             p.flush()
-            while (paused_flag.load(.Relaxed)) {
+            while (paused_flag.load(.Relaxed) || vad_pause_flag.load(.Relaxed)) {
                 if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != req.epoch) {
                     p.flush()
                     p.delete_stream(schan)
@@ -727,6 +798,9 @@ pub fn PulsePlayer.play_mono_pcm(
                 })
                 std.sys.Clock.sleep(std.time.millis(20))
             }
+            // Rewind past the prefill cushion flushed on pause so resuming doesn't clip speech.
+            let rewind = std.num.min<u64>(offset, prefill_chunks * chunk_frames)
+            offset -= rewind
             // Reset seek anchor and wall-clock pacing after pause
             seek_on_read = true
             paced_chunks = 0
@@ -849,18 +923,33 @@ test "pulse frame and tagstruct encoding" {
 }
 
 test "pulse sink parser extracts sink name and description" {
-    let b = std.bytes.Bytes.with_capacity(64)
+    let b = std.bytes.Bytes.with_capacity(128)
     pa_put_u32(mut b, PA_CMD_REPLY)
     pa_put_u32(mut b, 3u32)
+    // Entry 0
     pa_put_u32(mut b, 0u32)
     pa_put_str(mut b, "RDPSink")
     pa_put_str(mut b, "RDP Sink")
     b.push_byte('a')
     b.push_byte(3u8)
+    b.push_byte(2u8)
+    b.push_u32_be(24000u32)
+    pa_put_proplist(mut b, [("device.description", "RDP Sink")])
+    // Entry 1
+    pa_put_u32(mut b, 1u32)
+    pa_put_str(mut b, "Headphones")
+    pa_put_str(mut b, "USB Headphones")
+    b.push_byte('a')
+    b.push_byte(3u8)
+    b.push_byte(2u8)
+    b.push_u32_be(48000u32)
+    pa_put_proplist(mut b, [("device.description", "USB Headphones")])
     let sinks = pa_parse_sink_list(b.view_of())
-    assert sinks.len() == 1
+    assert sinks.len() == 2
     assert sinks[0].name == "RDPSink"
     assert sinks[0].description == "RDP Sink"
+    assert sinks[1].name == "Headphones"
+    assert sinks[1].description == "USB Headphones"
 }
 
 test "encode_f32_le_into clamps and packs ieee754" {

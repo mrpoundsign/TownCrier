@@ -1,7 +1,9 @@
 namespace tc_stt
 
 // Speech-to-Text subsystem (pkg/stt):
-// - Silero-compatible mic-gate VAD with hangover & duck/pause signaling
+// - Decoupled TTS Mic Ducking Gate (dBFS threshold, release hold, duck % / pause)
+//   NOTE: VadMode.Off ONLY disables TTS ducking/pausing — it NEVER disables STT!
+// - Independent STT Speech Endpoint Detector with 300ms pre-roll ring buffer & max-utterance auto-flush
 // - Wake-word voice trigger matcher with cooldown & argument extraction
 // - STT transcript compaction (internal/eventlog/stt_compact.go)
 
@@ -14,16 +16,38 @@ pub enum VadMode {
 
 @derive(Copy, Eq, Show)
 pub struct MicGateConfig {
-    pub mode: VadMode = .Pause
+    pub mode: VadMode = .Duck
+    pub threshold_db: f32 = -36.0
     pub threshold_rms: f32 = 0.03
-    pub hangover_ms: i64 = 350
-    pub duck_multiplier: f32 = 0.25
+    pub hangover_ms: i64 = 400
+    pub duck_multiplier: f32 = 0.20
 }
 
 @derive(Copy, Eq, Show)
 pub struct MicGateState {
     pub speaking: bool = false
     pub last_voice_ms: i64 = 0
+}
+
+pub fn linear_to_dbfs(amp: f32) -> f32 {
+    if (!std.f32.is_finite(amp) || amp <= 0.00001) { return -60.0 }
+    let db = (20.0 * std.f64.log10(amp.to_f64())).to_f32()
+    std.num.clamp<f32>(db, -60.0, 0.0)
+}
+
+pub fn dbfs_to_linear(db: f32) -> f32 {
+    if (!std.f32.is_finite(db) || db <= -60.0) { return 0.0 }
+    let clamped = std.num.clamp<f32>(db, -60.0, 0.0)
+    std.f64.pow(10.0, clamped.to_f64() / 20.0).to_f32()
+}
+
+pub fn frame_peak(samples: [f32]) -> f32 {
+    let peak: f32 = 0.0
+    for s in samples {
+        let a = std.f32.abs(s)
+        if (a > peak) { peak = a }
+    }
+    peak
 }
 
 pub fn frame_rms(samples: [f32]) -> f32 {
@@ -38,13 +62,15 @@ pub fn frame_rms(samples: [f32]) -> f32 {
     std.f64.sqrt(sum / samples.len().to_f64()).to_f32()
 }
 
+// Updates TTS Mic Ducking Gate state using peak dBFS against cfg.threshold_db.
+// When cfg.mode == .Off, always returns false (duck=1.0, pause=false) — STT is unaffected!
 pub fn MicGateState.update(mut st: MicGateState, cfg: MicGateConfig, samples: [f32], now_ms: i64) -> bool {
     if (cfg.mode == .Off) {
         st.speaking = false
         return false
     }
-    let rms = frame_rms(samples)
-    if (rms >= cfg.threshold_rms) {
+    let peak_db = linear_to_dbfs(frame_peak(samples))
+    if (peak_db >= cfg.threshold_db) {
         st.speaking = true
         st.last_voice_ms = now_ms
         return true
@@ -58,10 +84,152 @@ pub fn MicGateState.update(mut st: MicGateState, cfg: MicGateConfig, samples: [f
 
 pub fn MicGateState.effective_duck(st: MicGateState, cfg: MicGateConfig) -> f32 {
     if (st.speaking && cfg.mode == .Duck) {
-        cfg.duck_multiplier
+        std.num.clamp<f32>(cfg.duck_multiplier, 0.05, 0.95)
     } else {
         1.0
     }
+}
+
+// =========================================================================
+// Independent STT Endpoint Detector (300ms pre-roll + max-utterance flush)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SttEndpointConfig {
+    pub enabled: bool = true
+    pub threshold_db: f32 = -38.0
+    pub phrase_pause_ms: i64 = 450
+    pub preroll_ms: i64 = 300
+    pub max_utterance_ms: i64 = 12000
+    pub min_speech_ms: i64 = 250
+}
+
+pub struct SttEndpointState {
+    pub preroll: Vec<f32> = []
+    pub preroll_cap: u64 = 4800 // 300ms @ 16kHz
+    pub preroll_write: u64 = 0
+    pub preroll_filled: bool = false
+    pub utt_buf: Vec<f32> = []
+    pub in_speech: bool = false
+    pub speech_start_ms: i64 = 0
+    pub last_voice_ms: i64 = 0
+}
+
+pub fn SttEndpointState.new(sample_rate: u32, preroll_ms: i64) -> SttEndpointState {
+    let cap = if (preroll_ms > 0) {
+        (sample_rate.to_u64() * preroll_ms.to_u64()) / 1000u64
+    } else {
+        0u64
+    }
+    SttEndpointState {
+        preroll: Vec.filled(cap, 0.0f32)
+        preroll_cap: cap
+        utt_buf: Vec.with_capacity(sample_rate.to_u64() * 6)
+    }
+}
+
+pub fn SttEndpointState.reset(mut st: SttEndpointState) {
+    st.in_speech = false
+    st.speech_start_ms = 0
+    st.last_voice_ms = 0
+    st.utt_buf.clear()
+    st.preroll_write = 0
+    st.preroll_filled = false
+}
+
+fn push_preroll_sample(mut st: SttEndpointState, s: f32) {
+    if (st.preroll_cap == 0) { return }
+    if (st.preroll.len() != st.preroll_cap) {
+        st.preroll = Vec.filled(st.preroll_cap, 0.0f32)
+        st.preroll_write = 0
+        st.preroll_filled = false
+    }
+    st.preroll[st.preroll_write] = s
+    st.preroll_write += 1
+    if (st.preroll_write >= st.preroll_cap) {
+        st.preroll_write = 0
+        st.preroll_filled = true
+    }
+}
+
+fn flush_preroll_into_utt(mut st: SttEndpointState) {
+    if (st.preroll_cap == 0 || st.preroll.len() != st.preroll_cap) { return }
+    if (st.preroll_filled) {
+        for i in st.preroll_write..st.preroll_cap {
+            st.utt_buf.push(st.preroll[i])
+        }
+        for i in 0..st.preroll_write {
+            st.utt_buf.push(st.preroll[i])
+        }
+    } else {
+        for i in 0..st.preroll_write {
+            st.utt_buf.push(st.preroll[i])
+        }
+    }
+    st.preroll_write = 0
+    st.preroll_filled = false
+}
+
+// Feeds a 16kHz mono chunk into the independent STT endpoint detector.
+// Returns Some(utterance_pcm) when a phrase finishes (pause elapsed) or hits max_utterance_ms.
+pub fn SttEndpointState.push_chunk(
+    mut st: SttEndpointState,
+    cfg: SttEndpointConfig,
+    samples: [f32],
+    sample_rate: u32,
+    now_ms: i64,
+) -> Option<Vec<f32>> {
+    if (!cfg.enabled) {
+        st.reset()
+        return .None
+    }
+    if (samples.len() == 0) { return .None }
+    let sr = if (sample_rate > 0) { sample_rate.to_u64() } else { 16000u64 }
+    let peak_db = linear_to_dbfs(frame_peak(samples))
+    let voiced = peak_db >= cfg.threshold_db
+    let max_samples = (sr * std.num.max<i64>(cfg.max_utterance_ms, 1000).to_u64()) / 1000u64
+    let min_samples = (sr * std.num.max<i64>(cfg.min_speech_ms, 100).to_u64()) / 1000u64
+
+    if (!st.in_speech) {
+        if (voiced) {
+            st.in_speech = true
+            st.speech_start_ms = now_ms
+            st.last_voice_ms = now_ms
+            st.utt_buf.clear()
+            flush_preroll_into_utt(mut st)
+            for s in samples { st.utt_buf.push(s) }
+        } else {
+            for s in samples { push_preroll_sample(mut st, s) }
+        }
+        return .None
+    }
+
+    // Currently inside an utterance
+    for s in samples { st.utt_buf.push(s) }
+    if (voiced) {
+        st.last_voice_ms = now_ms
+    }
+
+    // Auto-flush if utterance exceeds max_utterance_ms (never silently drop audio)
+    if (st.utt_buf.len() >= max_samples) {
+        let out = std.mem.take(mut st.utt_buf)
+        st.utt_buf = Vec.with_capacity(sr * 6)
+        st.speech_start_ms = now_ms
+        st.last_voice_ms = now_ms
+        st.in_speech = voiced
+        return .Some(out)
+    }
+
+    // Silence pause elapsed -> emit completed utterance
+    if (!voiced && now_ms - st.last_voice_ms >= cfg.phrase_pause_ms) {
+        st.in_speech = false
+        let out = std.mem.take(mut st.utt_buf)
+        st.utt_buf = Vec.with_capacity(sr * 6)
+        if (out.len() >= min_samples) {
+            return .Some(out)
+        }
+    }
+    .None
 }
 
 // =========================================================================
@@ -149,11 +317,11 @@ pub fn compact_transcripts(segments: [TranscriptSegment], max_gap_ms: i64) -> Ve
     out
 }
 
-test "mic gate vad detects speech and honors hangover" {
-    let cfg = MicGateConfig { mode: .Duck, threshold_rms: 0.05, hangover_ms: 300, duck_multiplier: 0.2 }
+test "mic gate vad detects speech in dbfs and honors hangover" {
+    let cfg = MicGateConfig { mode: .Duck, threshold_db: -26.0, hangover_ms: 300, duck_multiplier: 0.2 }
     let st = MicGateState {}
-    let loud: Vec<f32> = Vec.filled(64, 0.2)
-    let quiet: Vec<f32> = Vec.filled(64, 0.001)
+    let loud: Vec<f32> = Vec.filled(64, 0.2) // ~ -14 dBFS
+    let quiet: Vec<f32> = Vec.filled(64, 0.001) // -60 dBFS
 
     assert !st.update(cfg, quiet.view_of(), 0)
     assert st.effective_duck(cfg) == 1.0
@@ -164,6 +332,48 @@ test "mic gate vad detects speech and honors hangover" {
     // Released past hangover window
     assert !st.update(cfg, quiet.view_of(), 450)
     assert st.effective_duck(cfg) == 1.0
+}
+
+test "mic gate Off never stops independent STT endpoint detector and preserves preroll" {
+    let gate_cfg = MicGateConfig { mode: .Off, threshold_db: -36.0, hangover_ms: 300, duck_multiplier: 0.2 }
+    let gate = MicGateState {}
+    let stt_cfg = SttEndpointConfig {
+        enabled: true, threshold_db: -36.0, phrase_pause_ms: 400, preroll_ms: 100, max_utterance_ms: 1000, min_speech_ms: 150
+    }
+    let ep = SttEndpointState.new(1000u32, 100) // 100-sample preroll @ 1kHz for fast test
+    let quiet: Vec<f32> = Vec.filled(80, 0.0005)
+    let voice: Vec<f32> = Vec.filled(200, 0.15) // ~ -16.5 dBFS
+
+    // Mic Gate Off returns false / duck 1.0
+    assert !gate.update(gate_cfg, voice.view_of(), 100)
+    assert gate.effective_duck(gate_cfg) == 1.0
+
+    // Independent STT detector still captures preroll + voice and emits after pause
+    assert ep.push_chunk(stt_cfg, quiet.view_of(), 1000u32, 0) is .None
+    assert ep.push_chunk(stt_cfg, voice.view_of(), 1000u32, 100) is .None
+    assert ep.in_speech
+    assert ep.utt_buf.len() == 280 // 80 preroll + 200 voice
+    assert ep.push_chunk(stt_cfg, quiet.view_of(), 1000u32, 300) is .None
+    let .Some(utt) = ep.push_chunk(stt_cfg, quiet.view_of(), 1000u32, 600) else {
+        assert false
+        return
+    }
+    assert utt.len() == 440
+    assert !ep.in_speech
+}
+
+test "stt endpoint detector auto-flushes at max_utterance_ms" {
+    let cfg = SttEndpointConfig {
+        enabled: true, threshold_db: -36.0, phrase_pause_ms: 500, preroll_ms: 0, max_utterance_ms: 1000, min_speech_ms: 100
+    }
+    let ep = SttEndpointState.new(1000u32, 0)
+    let voice: Vec<f32> = Vec.filled(600, 0.2)
+    assert ep.push_chunk(cfg, voice.view_of(), 1000u32, 0) is .None
+    let .Some(utt) = ep.push_chunk(cfg, voice.view_of(), 1000u32, 600) else {
+        assert false
+        return
+    }
+    assert utt.len() == 1200
 }
 
 test "voice trigger matches phrase, extracts args, and enforces cooldown" {
