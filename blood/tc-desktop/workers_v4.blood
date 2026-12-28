@@ -373,6 +373,19 @@ fn put_kv(mut slot: Option<tc_pluginhost.PluginKvStore>, move next: Option<tc_pl
     close_kv_opt(move old)
 }
 
+pub const HOST_APP_VERSION: str = "v0.5.0-beta2"
+
+@derive(Eq, Show)
+pub struct PluginManifestLoaded {
+    pub discovered_id: str = ""
+    pub uuid: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub artifact_path: str = ""
+    pub sha256_hex: str = ""
+    pub overlay_widgets: Vec<tc_ws.PluginOverlayWidget> = []
+}
+
 fn extract_nodes_from_snapshot(snap: tc_proto.UISnapshot) -> Vec<tc_proto.UINode> {
     if (snap.root is .Some(root)) {
         [root.clone()]
@@ -381,7 +394,300 @@ fn extract_nodes_from_snapshot(snap: tc_proto.UISnapshot) -> Vec<tc_proto.UINode
     }
 }
 
-fn flush_host_ctx_effects(mut host_ctx: tc_pluginhost.PluginHostContext, ev_tx: std.sync.Sink<BackendEvent>) {
+fn plugin_view_key(plugin_id: str, snap_view_id: str, fallback_view_id: str) -> str {
+    let vid = if (!snap_view_id.trim().is_empty()) { snap_view_id.trim() } else { fallback_view_id.trim() }
+    if (vid.is_empty()) { plugin_id.clone() } else { "${plugin_id}:${vid}" }
+}
+
+pub fn wasm_start_error_lacks_v1_exports(api_err: tc_proto.APIError) -> bool {
+    api_err.message.starts_with("Missing required TownCrier WASM exports")
+}
+
+pub fn chat_event_kind_str(k: tc_chat.EventKind) -> str {
+    match (k) {
+        .Message => "message"
+        .Follow => "follow"
+        .Sub => "sub"
+        .Resub => "resub"
+        .GiftSub => "gift_sub"
+        .GiftRedemption => "gift_redemption"
+        .SubUpgrade => "sub_upgrade"
+        .Cheer => "cheer"
+        .BitsBadgeTier => "bits_badge_tier"
+        .Raid => "raid"
+        .OutgoingRaid => "outgoing_raid"
+        .Redemption => "redemption"
+        .WatchStreak => "watch_streak"
+        .SuperChat => "super_chat"
+        .SuperSticker => "super_sticker"
+        .Gift => "gift"
+        .CharityDonation => "charity_donation"
+        .Announcement => "announcement"
+        .Share => "share"
+        .Like => "like"
+    }
+}
+
+pub fn chat_event_to_proto_stream_event(
+    ev: tc_chat.Event,
+    channel: str,
+    now_ms: i64,
+    stream_session_id: i64,
+    stream_is_live: bool,
+) -> tc_proto.StreamEvent {
+    let spans: Vec<tc_proto.EmoteSpan> = []
+    for sp in ev.emote_spans {
+        spans.push(tc_proto.EmoteSpan {
+            start: sp.start.to_i32()
+            end: sp.end.to_i32()
+            id: sp.id.clone()
+            name: sp.name.clone()
+            url: sp.url.clone()
+        })
+    }
+    tc_proto.StreamEvent {
+        id: ev.id.clone()
+        platform: ev.platform.clone()
+        channel: channel.clone()
+        kind: chat_event_kind_str(ev.kind)
+        timestamp_unix_ms: now_ms
+        user_id: ev.user_id.clone()
+        user_name: ev.user_name.clone()
+        display_name: ev.display_name.clone()
+        roles: ev.roles.clone()
+        fan_club_level: ev.fan_club_level.to_i32()
+        is_bot_signal: ev.is_bot_signal
+        is_reply: ev.is_reply
+        reply_to_user: ev.reply_to_user.clone()
+        mentions: ev.mentions.clone()
+        text: ev.text.clone()
+        emote_spans: spans
+        amount: ev.amount
+        currency: ev.currency.clone()
+        item_name: ev.item_name.clone()
+        recipient: ev.recipient.clone()
+        months: ev.months.to_i32()
+        count: ev.count.to_i32()
+        reward_title: ev.reward_title.clone()
+        stream_session_id: stream_session_id
+        stream_is_live: stream_is_live
+        avatar_url: ev.avatar_url.clone()
+    }
+}
+
+pub fn plugin_subscribes_event(man: tc_proto.Manifest, event_kind: str) -> bool {
+    let perms = if (man.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
+    if (!perms.read_events) { return false }
+    if (man.subscribed_events.len() == 0u64) { return true }
+    let target = std.text.ascii_lower_str(event_kind.trim())
+    for sub in man.subscribed_events {
+        let s = std.text.ascii_lower_str(sub.trim())
+        if (s == "*" || s == target) { return true }
+    }
+    false
+}
+
+pub fn parse_plugin_ui_event(view_id: str, action_id: str, payload_json: str) -> tc_proto.UIEvent {
+    let chg_opt: Option<u64> = try { .Some(action_id.find(":change:")?) } catch { NotFound { .. } => .None }
+    if (chg_opt is .Some(ci)) {
+        return tc_proto.UIEvent {
+            view_id: view_id.clone()
+            node_id: action_id[0u64..ci].clone()
+            kind: .Change
+            string_value: action_id[(ci + 8u64)..action_id.len()].clone()
+        }
+    }
+    let tog_opt: Option<u64> = try { .Some(action_id.find(":toggle:")?) } catch { NotFound { .. } => .None }
+    if (tog_opt is .Some(ti)) {
+        let raw_b = action_id[(ti + 8u64)..action_id.len()].clone()
+        return tc_proto.UIEvent {
+            view_id: view_id.clone()
+            node_id: action_id[0u64..ti].clone()
+            kind: .Change
+            string_value: raw_b.clone()
+            bool_value: raw_b == "true" || raw_b == "1"
+        }
+    }
+    let sel_opt: Option<u64> = try { .Some(action_id.find(":select:")?) } catch { NotFound { .. } => .None }
+    if (sel_opt is .Some(si)) {
+        return tc_proto.UIEvent {
+            view_id: view_id.clone()
+            node_id: action_id[0u64..si].clone()
+            kind: .Change
+            string_value: action_id[(si + 8u64)..action_id.len()].clone()
+        }
+    }
+    let sld_opt: Option<u64> = try { .Some(action_id.find(":slider:")?) } catch { NotFound { .. } => .None }
+    if (sld_opt is .Some(li)) {
+        let raw_n = action_id[(li + 8u64)..action_id.len()].clone()
+        let num = std.num.parse_f64(raw_n.trim()) ?? 0.0
+        return tc_proto.UIEvent {
+            view_id: view_id.clone()
+            node_id: action_id[0u64..li].clone()
+            kind: .Change
+            string_value: raw_n
+            number_value: num
+        }
+    }
+    let tab_opt: Option<u64> = try { .Some(action_id.find(":tab:")?) } catch { NotFound { .. } => .None }
+    if (tab_opt is .Some(bi)) {
+        return tc_proto.UIEvent {
+            view_id: view_id.clone()
+            node_id: action_id[0u64..bi].clone()
+            kind: .TabSelected
+            string_value: action_id[(bi + 5u64)..action_id.len()].clone()
+        }
+    }
+    tc_proto.UIEvent {
+        view_id: view_id.clone()
+        node_id: action_id.clone()
+        kind: .Click
+        string_value: if (payload_json == "{}") { "" } else { payload_json.clone() }
+    }
+}
+
+fn setting_field_to_overlay_widget_field(sf: tc_proto.SettingField) -> tc_ws.PluginOverlayWidgetField {
+    let ftype = match (sf.field_type) {
+        .Text => "text"
+        .Multiline => "multiline"
+        .Number => "number"
+        .Bool => "bool"
+        .Select => "select"
+        .Color => "color"
+        .File => "file"
+        .Info => "info"
+        .Link => "link"
+        .Button => "button"
+        _ => "text"
+    }
+    let def_val = ""
+    let copyable = false
+    let link_label = ""
+    let disabled = false
+    if (sf.default_value is .Some(dv)) {
+        match (dv.kind) {
+            .StringVal(s) => def_val = s.clone()
+            .NumberVal(n) => def_val = "${n}"
+            .BoolVal(b) => def_val = if (b) { "true" } else { "false" }
+            .InfoVal(iv) => { def_val = iv.text.clone(); copyable = iv.copyable }
+            .LinkVal(lv) => { def_val = lv.url.clone(); link_label = lv.label.clone() }
+            .ButtonVal(bv) => { def_val = bv.label.clone(); disabled = bv.disabled }
+            .None => ()
+        }
+    }
+    let opts: Vec<tc_ws.PluginOverlaySelectOption> = []
+    for o in sf.options {
+        opts.push(tc_ws.PluginOverlaySelectOption { label: o.label.clone(), value: o.value.clone() })
+    }
+    let has_bounds = sf.max_value > sf.min_value
+    tc_ws.PluginOverlayWidgetField {
+        key: sf.key.clone()
+        label: if (sf.label.is_empty()) { sf.key.clone() } else { sf.label.clone() }
+        field_type: ftype
+        section: sf.section.clone()
+        default_val: def_val
+        placeholder: sf.placeholder.clone()
+        help: sf.help.clone()
+        options: opts
+        has_min: has_bounds
+        min_val: sf.min_value
+        has_max: has_bounds
+        max_val: if (has_bounds) { sf.max_value } else { 100.0 }
+        step_val: if (sf.step > 0.0) { sf.step } else { 1.0 }
+        unit: sf.unit.clone()
+        copyable: copyable
+        link_label: link_label
+        disabled: disabled
+        file_extensions: sf.file_extensions.clone()
+    }
+}
+
+pub fn manifest_overlay_widgets_to_ws(
+    plugin_uuid: str,
+    plugin_name: str,
+    defs: [tc_proto.OverlayWidgetDef],
+) -> Vec<tc_ws.PluginOverlayWidget> {
+    let out: Vec<tc_ws.PluginOverlayWidget> = []
+    for ow in defs {
+        let wid = ow.id.trim()
+        if (wid.is_empty()) { continue }
+        let schema: Vec<tc_ws.PluginOverlayWidgetField> = []
+        let defaults: Map<str, str> = Map.new()
+        for sf in ow.style_schema {
+            let wf = setting_field_to_overlay_widget_field(sf)
+            if (!wf.key.is_empty() && !wf.default_val.is_empty()) {
+                defaults.insert(wf.key.clone(), wf.default_val.clone())
+            }
+            schema.push(wf)
+        }
+        let entry = if (ow.entry_asset.trim().is_empty()) { "index.html" } else { ow.entry_asset.trim() }
+        out.push(tc_ws.PluginOverlayWidget {
+            key: tc_ws.plugin_widget_layout_key(plugin_uuid, wid)
+            plugin_uuid: plugin_uuid.clone()
+            plugin_name: if (plugin_name.is_empty()) { plugin_uuid.clone() } else { plugin_name.clone() }
+            widget_id: wid.clone()
+            name: if (ow.name.is_empty()) { wid.clone() } else { ow.name.clone() }
+            description: ow.description.clone()
+            icon_name: ow.icon_name.clone()
+            entry_asset: entry
+            default_x: ow.default_x
+            default_y: ow.default_y
+            default_w: if (ow.default_w <= 0.0) { 30.0 } else { ow.default_w }
+            default_h: if (ow.default_h <= 0.0) { 20.0 } else { ow.default_h }
+            min_w: if (ow.min_w <= 0.0) { 10.0 } else { ow.min_w }
+            min_h: if (ow.min_h <= 0.0) { 8.0 } else { ow.min_h }
+            default_visible: !ow.default_hidden
+            supports_host_theme: ow.supports_host_theme
+            allow_custom_css: !ow.disable_custom_css
+            style_schema: schema
+            style: tc_ws.PluginOverlayStyle { values: defaults }
+        })
+    }
+    out
+}
+
+fn handle_ui_patch_batch(
+    pid: str,
+    fallback_vid: str,
+    patch: tc_proto.UIPatchBatch,
+    ev_tx: std.sync.Sink<BackendEvent>,
+) -> Option<str> {
+    let needs_resync = false
+    for op in patch.ops {
+        match (op.op) {
+            .ShowToast(st) => {
+                if (!st.message.trim().is_empty()) {
+                    let is_err = st.tone == .Danger || st.tone == .Warning
+                    push_toast(ev_tx, st.message, is_err)
+                }
+            }
+            .SetProps(_) => needs_resync = true
+            .ReplaceSubtree(_) => needs_resync = true
+            .InsertChild(_) => needs_resync = true
+            .RemoveChild(_) => needs_resync = true
+            _ => ()
+        }
+    }
+    if (patch.nodes.len() > 0u64) {
+        push_ev(ev_tx, .PluginUiPatched {
+            plugin_id: plugin_view_key(pid, patch.view_id, fallback_vid)
+            revision: patch.revision
+            nodes: patch.nodes.clone()
+        })
+        return .None
+    }
+    if (needs_resync) {
+        let vid = if (!patch.view_id.trim().is_empty()) { patch.view_id.trim() } else { fallback_vid.trim() }
+        return .Some(vid)
+    }
+    .None
+}
+
+fn flush_host_ctx_effects(
+    mut host_ctx: tc_pluginhost.PluginHostContext,
+    ev_tx: std.sync.Sink<BackendEvent>,
+) -> Vec<(str, str)> {
+    let resync_views: Vec<(str, str)> = []
     if (host_ctx.overlay_broadcasts.len() > 0u64) {
         let bcasts = std.mem.take(mut host_ctx.overlay_broadcasts)
         for (pu, en, pj) in bcasts {
@@ -403,17 +709,105 @@ fn flush_host_ctx_effects(mut host_ctx: tc_pluginhost.PluginHostContext, ev_tx: 
         for k in host_ctx.ui_snapshots.keys_view() { keys.push(k.clone()) }
         for k in keys {
             if (host_ctx.ui_snapshots.remove(k) is .Some(snap)) {
-                let col_opt: Option<u64> = try { .Some(k.find(":")?) } catch { NotFound { .. } => .None }
-                let pid = match (col_opt) {
-                    .Some(ci) => k[0u64..ci].clone()
-                    .None => k.clone()
-                }
                 push_ev(ev_tx, .PluginUiPatched {
-                    plugin_id: pid
+                    plugin_id: k.clone()
                     revision: snap.revision
                     nodes: extract_nodes_from_snapshot(snap)
                 })
             }
+        }
+    }
+    if (host_ctx.ui_patches.len() > 0u64) {
+        let pkeys: Vec<str> = []
+        for k in host_ctx.ui_patches.keys_view() { pkeys.push(k.clone()) }
+        for k in pkeys {
+            if (host_ctx.ui_patches.remove(k) is .Some(batches)) {
+                let col_opt: Option<u64> = try { .Some(k.find(":")?) } catch { NotFound { .. } => .None }
+                let (pid, vid) = match (col_opt) {
+                    .Some(ci) => (k[0u64..ci].clone(), k[(ci + 1u64)..k.len()].clone())
+                    .None => (k.clone(), "")
+                }
+                let want_vid = ""
+                for batch in batches {
+                    if (handle_ui_patch_batch(pid, vid, batch, ev_tx) is .Some(rv)) {
+                        want_vid = rv
+                    }
+                }
+                if (!want_vid.is_empty()) {
+                    resync_views.push((pid, want_vid))
+                }
+            }
+        }
+    }
+    resync_views
+}
+
+fn dispatch_v1_with_kv(
+    sess: tc_pluginhost.WasmPluginSession,
+    env: tc_proto.HostEnvelope,
+    man: tc_proto.Manifest,
+    mut host_ctx: tc_pluginhost.PluginHostContext,
+    mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
+    now_w: i64,
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    let cur_kv = std.mem.replace(mut kv_opt, .None)
+    match (move cur_kv) {
+        .Some(kv) => {
+            let rr = sess.dispatch_v1_live(env, man, mut host_ctx, mut kv, now_w)
+            put_kv(mut kv_opt, .Some(move kv))
+            rr
+        }
+        .None => sess.dispatch_v1(env, man, mut host_ctx, now_w) { hreq =>
+            (tc_proto.HTTPResponse { status: 0, error: "kv unavailable", async_id: hreq.async_id.clone() }, .None)
+        }
+    }
+}
+
+fn render_plugin_view_live(
+    sess: tc_pluginhost.WasmPluginSession,
+    pid: str,
+    view_id: str,
+    man: tc_proto.Manifest,
+    mut rpc_req_seq: u64,
+    mut host_ctx: tc_pluginhost.PluginHostContext,
+    mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    now_w: i64,
+) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    rpc_req_seq += 1u64
+    let r_env = tc_proto.HostEnvelope {
+        request_id: rpc_req_seq
+        body: .RenderView(tc_proto.RenderViewRequest { view_id: view_id.clone() })
+    }
+    if (dispatch_v1_with_kv(sess, r_env, man, mut host_ctx, mut kv_opt, now_w) is .Ok(penv)) {
+        if (penv.body is .UiSnapshot(snap)) {
+            push_ev(ev_tx, .PluginUiPatched {
+                plugin_id: plugin_view_key(pid, snap.view_id, view_id)
+                revision: snap.revision
+                nodes: extract_nodes_from_snapshot(snap)
+            })
+        } else if (penv.body is .UiPatch(patch)) {
+            let _ = handle_ui_patch_batch(pid, view_id, patch, ev_tx)
+        }
+    }
+}
+
+fn resync_patched_views(
+    pairs: [(str, str)],
+    mut wasm_sessions: Map<str, tc_pluginhost.WasmPluginSession>,
+    wasm_manifests: Map<str, tc_proto.Manifest>,
+    mut rpc_req_seq: u64,
+    mut host_ctx: tc_pluginhost.PluginHostContext,
+    mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    now_w: i64,
+) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+    for (pid, vid) in pairs {
+        if (wasm_sessions.remove(pid) is .Some(sess)) {
+            if (wasm_manifests.lookup(pid) is .Some(man)) {
+                render_plugin_view_live(sess, pid, vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+            }
+            wasm_sessions.insert(pid.clone(), sess)
         }
     }
 }
@@ -437,8 +831,9 @@ pub enum BotPluginCmd {
     UninstallCuratedPlugin { uuid: str, is_wasm: bool }
     StartPlugin(tc_pluginhost.DiscoveredPlugin)
     StopPlugin(str)
-    DispatchPluginUiAction { plugin_id: str, action_id: str, payload_json: str }
+    DispatchPluginUiAction { plugin_id: str, view_id: str = "", action_id: str, payload_json: str }
     RenderPluginView { plugin_id: str, view_id: str }
+    ForwardChatEvent { ev: tc_chat.Event, channel: str, stream_is_live: bool, stream_session_id: i64 }
     TriggerPluginAction { plugin_uuid: str, action_id: str, args_json: str }
     InvokePluginOverlayAction { plugin_uuid: str, widget_id: str, action_key: str, values_json: str }
     NotifyPluginOverlayStyle { plugin_uuid: str, widget_id: str, style_json: str }
@@ -451,6 +846,7 @@ pub fn run_bot_plugin_worker(
     plugin_kv_db_path: str,
     bp_rx: std.sync.Channel<BotPluginCmd>,
     ev_tx: std.sync.Sink<BackendEvent>,
+    plugin_meta_tx: std.sync.Sink<PluginManifestLoaded>,
     panic_flag: std.sync.Atomic<bool>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs, std.sys.Clock } {
@@ -613,9 +1009,34 @@ pub fn run_bot_plugin_worker(
                         match (raw_res) {
                             .Ok(wasm_bytes) => {
                                 let now_w = wall_now_ms()
-                                match (tc_pluginhost.WasmPluginSession.start_v1(wasm_bytes.view_of(), "0.1.0", mut host_ctx, now_w)) {
+                                match (tc_pluginhost.WasmPluginSession.start_v1(wasm_bytes.view_of(), HOST_APP_VERSION, mut host_ctx, now_w)) {
                                     .Ok((sess, manifest)) => {
-                                        let pid = dp.id.clone()
+                                        let pid = if (!manifest.uuid.trim().is_empty()) { manifest.uuid.trim() } else { dp.id.clone() }
+                                        // Cleanly close any prior session before replacing (e.g. upgrade or restart)
+                                        if (wasm_sessions.remove(pid) is .Some(old_sess)) {
+                                            if (wasm_manifests.remove(pid) is .Some(old_man)) {
+                                                let _ = old_sess.dispatch_shutdown(old_man, mut host_ctx, now_w)
+                                            }
+                                            old_sess.close()
+                                        }
+                                        if (pid != dp.id) {
+                                            if (wasm_sessions.remove(dp.id) is .Some(old_sess2)) {
+                                                if (wasm_manifests.remove(dp.id) is .Some(old_man2)) {
+                                                    let _ = old_sess2.dispatch_shutdown(old_man2, mut host_ctx, now_w)
+                                                }
+                                                old_sess2.close()
+                                            }
+                                        }
+                                        let ov_widgets = manifest_overlay_widgets_to_ws(pid, manifest.name, manifest.overlay_widgets.view_of())
+                                        let _ = plugin_meta_tx.try_send(PluginManifestLoaded {
+                                            discovered_id: dp.id.clone()
+                                            uuid: pid.clone()
+                                            name: manifest.name.clone()
+                                            version: manifest.version.clone()
+                                            artifact_path: dp.artifact_path.clone()
+                                            sha256_hex: dp.sha256_hex.clone()
+                                            overlay_widgets: ov_widgets
+                                        })
                                         let main_tabs: Vec<(str, str)> = []
                                         for vw in manifest.views {
                                             if (vw.placement == .MainTab) {
@@ -626,7 +1047,7 @@ pub fn run_bot_plugin_worker(
                                         // Pre-fetch any declared overlay widget assets via GetOverlayAsset RPC
                                         for ow in manifest.overlay_widgets {
                                             if (!ow.entry_asset.trim().is_empty()) {
-                                                if (sess.dispatch_get_overlay_asset(ow.entry_asset, manifest.clone(), mut host_ctx, now_w) is .Ok(aresp)) {
+                                                if (sess.dispatch_get_overlay_asset(ow.entry_asset, manifest, mut host_ctx, now_w) is .Ok(aresp)) {
                                                     if (aresp.found) {
                                                         push_ev(ev_tx, .PluginOverlayAssetLoaded {
                                                             plugin_uuid: pid.clone()
@@ -638,58 +1059,50 @@ pub fn run_bot_plugin_worker(
                                                 }
                                             }
                                         }
-                                        // Render initial plugin view if present
-                                        if (manifest.views.len() > 0u64) {
-                                            rpc_req_seq += 1u64
-                                            let r_env = tc_proto.HostEnvelope {
-                                                request_id: rpc_req_seq
-                                                body: .RenderView(tc_proto.RenderViewRequest { view_id: manifest.views[0].id.clone() })
-                                            }
-                                            let cur_kv = std.mem.replace(mut kv_opt, .None)
-                                            let r_res = match (move cur_kv) {
-                                                .Some(kv) => {
-                                                    let rr = sess.dispatch_v1_live(r_env, manifest.clone(), mut host_ctx, mut kv, now_w)
-                                                    put_kv(mut kv_opt, .Some(move kv))
-                                                    rr
-                                                }
-                                                .None => sess.dispatch_v1(r_env, manifest.clone(), mut host_ctx, now_w) { hreq =>
-                                                    (tc_proto.HTTPResponse { status: 0, error: "kv unavailable", async_id: hreq.async_id.clone() }, .None)
-                                                }
-                                            }
-                                            if (r_res is .Ok(penv)) {
-                                                if (penv.body is .UiSnapshot(snap)) {
-                                                    push_ev(ev_tx, .PluginUiPatched {
-                                                        plugin_id: pid.clone()
-                                                        revision: snap.revision
-                                                        nodes: extract_nodes_from_snapshot(snap)
-                                                    })
-                                                }
-                                            }
+                                        // Render initial view snapshots for all declared plugin views
+                                        for vw in manifest.views {
+                                            render_plugin_view_live(
+                                                sess, pid, vw.id, manifest,
+                                                mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w,
+                                            )
                                         }
-                                        flush_host_ctx_effects(mut host_ctx, ev_tx)
+                                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
                                         let label = if (!manifest.name.is_empty()) { "${manifest.name} v${manifest.version}" } else { pid.clone() }
                                         wasm_sessions.insert(pid.clone(), sess)
                                         wasm_manifests.insert(pid.clone(), manifest)
+                                        if (resyncs.len() > 0u64) {
+                                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                                        }
                                         push_ev(ev_tx, .PluginRuntimeStatus {
                                             plugin_id: pid
                                             running: true
                                             detail: "WASM v1 running (${label})"
                                         })
                                     }
-                                    .Err(_) => {
-                                        // Fallback for legacy mock WASM binaries lacking v1 GetManifest
-                                        match (tc_wasm.WasmInstance.load(wasm_bytes.view_of(), 32u32, 50_000_000u64)) {
-                                            .Ok(inst) => {
-                                                let (maj, min_v) = inst.abi_version()
-                                                let sess = tc_pluginhost.WasmPluginSession { plugin_id: dp.id.clone(), instance: inst }
-                                                wasm_sessions.insert(dp.id.clone(), sess)
-                                                push_ev(ev_tx, .PluginRuntimeStatus {
-                                                    plugin_id: dp.id.clone()
-                                                    running: true
-                                                    detail: "WASM running (ABI v${maj}.${min_v})"
-                                                })
+                                    .Err(api_err) => {
+                                        if (wasm_start_error_lacks_v1_exports(api_err)) {
+                                            // Fallback ONLY for legacy mock WASM binaries lacking v1 exports
+                                            match (tc_wasm.WasmInstance.load(wasm_bytes.view_of(), 32u32, 50_000_000u64)) {
+                                                .Ok(inst) => {
+                                                    if (wasm_sessions.remove(dp.id) is .Some(old_sess)) { old_sess.close() }
+                                                    let (maj, min_v) = inst.abi_version()
+                                                    let sess = tc_pluginhost.WasmPluginSession { plugin_id: dp.id.clone(), instance: inst }
+                                                    wasm_sessions.insert(dp.id.clone(), sess)
+                                                    push_ev(ev_tx, .PluginRuntimeStatus {
+                                                        plugin_id: dp.id.clone()
+                                                        running: true
+                                                        detail: "WASM running (ABI v${maj}.${min_v})"
+                                                    })
+                                                }
+                                                .Err(e) => push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: dp.id.clone(), running: false, detail: "WASM load failed: ${e}" })
                                             }
-                                            .Err(e) => push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: dp.id.clone(), running: false, detail: "WASM load failed: ${e}" })
+                                        } else {
+                                            let msg = if (!api_err.message.trim().is_empty()) { api_err.message.clone() } else { "WASM v1 start error (${api_err.code})" }
+                                            push_ev(ev_tx, .PluginRuntimeStatus {
+                                                plugin_id: dp.id.clone()
+                                                running: false
+                                                detail: "WASM start failed: ${msg}"
+                                            })
                                         }
                                     }
                                 }
@@ -723,43 +1136,49 @@ pub fn run_bot_plugin_worker(
                 .RenderPluginView { plugin_id, view_id } => {
                     let pid = plugin_id.clone()
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
+                        let now_w = wall_now_ms()
                         if (wasm_manifests.lookup(pid) is .Some(man)) {
-                            rpc_req_seq += 1u64
-                            let env = tc_proto.HostEnvelope {
-                                request_id: rpc_req_seq
-                                body: .RenderView(tc_proto.RenderViewRequest { view_id: view_id.clone() })
-                            }
-                            let now_w = wall_now_ms()
-                            let cur_kv = std.mem.replace(mut kv_opt, .None)
-                            let res = match (move cur_kv) {
-                                .Some(kv) => {
-                                    let rr = sess.dispatch_v1_live(env, man, mut host_ctx, mut kv, now_w)
-                                    put_kv(mut kv_opt, .Some(move kv))
-                                    rr
-                                }
-                                .None => sess.dispatch_v1(env, man, mut host_ctx, now_w) { hreq =>
-                                    (tc_proto.HTTPResponse { status: 0, error: "kv unavailable", async_id: hreq.async_id.clone() }, .None)
-                                }
-                            }
-                            if (res is .Ok(penv)) {
-                                if (penv.body is .UiSnapshot(snap)) {
-                                    push_ev(ev_tx, .PluginUiPatched {
-                                        plugin_id: pid.clone(), revision: snap.revision, nodes: extract_nodes_from_snapshot(snap)
-                                    })
-                                } else if (penv.body is .UiPatch(patch)) {
-                                    push_ev(ev_tx, .PluginUiPatched {
-                                        plugin_id: pid.clone(), revision: patch.revision, nodes: patch.nodes
-                                    })
-                                }
-                            }
-                            flush_host_ctx_effects(mut host_ctx, ev_tx)
+                            render_plugin_view_live(sess, pid, view_id, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
                         }
+                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
                         wasm_sessions.insert(pid, sess)
+                        if (resyncs.len() > 0u64) {
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                        }
+                    }
+                }
+                .ForwardChatEvent { ev, channel, stream_is_live, stream_session_id } => {
+                    if (wasm_sessions.len() > 0u64) {
+                        let now_w = wall_now_ms()
+                        let kind_str = chat_event_kind_str(ev.kind)
+                        let pb_ev = chat_event_to_proto_stream_event(ev, channel, now_w, stream_session_id, stream_is_live)
+                        let keys: Vec<str> = []
+                        for k in wasm_sessions.keys_view() { keys.push(k.clone()) }
+                        for pid in keys {
+                            if (wasm_sessions.remove(pid) is .Some(sess)) {
+                                if (wasm_manifests.lookup(pid) is .Some(man)) {
+                                    if (plugin_subscribes_event(man, kind_str)) {
+                                        rpc_req_seq += 1u64
+                                        let env = tc_proto.HostEnvelope {
+                                            request_id: rpc_req_seq
+                                            body: .OnEvent(tc_proto.OnEventRequest { event: .StreamEvent(pb_ev.clone()) })
+                                        }
+                                        let _ = dispatch_v1_with_kv(sess, env, man, mut host_ctx, mut kv_opt, now_w)
+                                    }
+                                }
+                                wasm_sessions.insert(pid.clone(), sess)
+                            }
+                        }
+                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                        if (resyncs.len() > 0u64) {
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                        }
                     }
                 }
                 .TriggerPluginAction { plugin_uuid, action_id, args_json } => {
                     let pid = plugin_uuid.clone()
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
+                        let now_w = wall_now_ms()
                         if (wasm_manifests.lookup(pid) is .Some(man)) {
                             rpc_req_seq += 1u64
                             let a_args = tc_proto.ActionArgs {}
@@ -770,71 +1189,86 @@ pub fn run_bot_plugin_worker(
                                 request_id: rpc_req_seq
                                 body: .RunAction(tc_proto.RunActionRequest { action_id: action_id.clone(), args: .Some(a_args) })
                             }
-                            let now_w = wall_now_ms()
-                            let cur_kv = std.mem.replace(mut kv_opt, .None)
-                            let res = match (move cur_kv) {
-                                .Some(kv) => {
-                                    let rr = sess.dispatch_v1_live(env, man, mut host_ctx, mut kv, now_w)
-                                    put_kv(mut kv_opt, .Some(move kv))
-                                    rr
-                                }
-                                .None => sess.dispatch_v1(env, man, mut host_ctx, now_w) { hreq =>
-                                    (tc_proto.HTTPResponse { status: 0, error: "kv unavailable", async_id: hreq.async_id.clone() }, .None)
-                                }
-                            }
+                            let res = dispatch_v1_with_kv(sess, env, man, mut host_ctx, mut kv_opt, now_w)
                             match (res) {
                                 .Ok(_) => push_toast(ev_tx, "Ran plugin action '${action_id}' on ${plugin_uuid}.", false)
                                 .Err(e) => push_toast(ev_tx, "Plugin action error: ${e}", true)
                             }
-                            flush_host_ctx_effects(mut host_ctx, ev_tx)
                         } else {
                             push_toast(ev_tx, "Plugin '${plugin_uuid}' has no v1 manifest.", true)
                         }
+                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
                         wasm_sessions.insert(pid, sess)
+                        if (resyncs.len() > 0u64) {
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                        }
                     } else {
                         push_toast(ev_tx, "Plugin '${plugin_uuid}' is not running.", true)
                     }
                 }
-                .DispatchPluginUiAction { plugin_id, action_id, payload_json } => {
+                .DispatchPluginUiAction { plugin_id, view_id, action_id, payload_json } => {
                     let pid = plugin_id.clone()
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
+                        let now_w = wall_now_ms()
                         if (wasm_manifests.lookup(pid) is .Some(man)) {
                             rpc_req_seq += 1u64
-                            let vid = if (man.views.len() > 0u64) { man.views[0].id.clone() } else { "" }
+                            let vid = if (!view_id.trim().is_empty()) {
+                                view_id.trim()
+                            } else if (man.views.len() > 0u64) {
+                                man.views[0].id.clone()
+                            } else {
+                                ""
+                            }
                             let env = tc_proto.HostEnvelope {
                                 request_id: rpc_req_seq
-                                body: .OnUiEvent(tc_proto.UIEvent {
-                                    view_id: vid
-                                    node_id: action_id.clone()
-                                    kind: .Click
-                                    string_value: payload_json.clone()
-                                })
+                                body: .OnUiEvent(parse_plugin_ui_event(vid, action_id, payload_json))
                             }
-                            let now_w = wall_now_ms()
-                            let cur_kv = std.mem.replace(mut kv_opt, .None)
-                            let res = match (move cur_kv) {
-                                .Some(kv) => {
-                                    let rr = sess.dispatch_v1_live(env, man, mut host_ctx, mut kv, now_w)
-                                    put_kv(mut kv_opt, .Some(move kv))
-                                    rr
-                                }
-                                .None => sess.dispatch_v1(env, man, mut host_ctx, now_w) { hreq =>
-                                    (tc_proto.HTTPResponse { status: 0, error: "kv unavailable", async_id: hreq.async_id.clone() }, .None)
-                                }
-                            }
+                            let res = dispatch_v1_with_kv(sess, env, man, mut host_ctx, mut kv_opt, now_w)
+                            let vkey = plugin_view_key(pid, vid, "")
+                            let had_pushed_snap = host_ctx.ui_snapshots.contains(vkey)
+                            let resync_vid = ""
+                            let got_direct_snap = false
                             match (res) {
                                 .Ok(penv) => match (penv.body) {
-                                    .UiSnapshot(snap) => push_ev(ev_tx, .PluginUiPatched {
-                                        plugin_id: pid.clone(), revision: snap.revision, nodes: extract_nodes_from_snapshot(snap)
-                                    })
-                                    .UiPatch(patch) => push_ev(ev_tx, .PluginUiPatched {
-                                        plugin_id: pid.clone(), revision: patch.revision, nodes: patch.nodes
-                                    })
+                                    .UiSnapshot(snap) => {
+                                        got_direct_snap = true
+                                        push_ev(ev_tx, .PluginUiPatched {
+                                            plugin_id: plugin_view_key(pid, snap.view_id, vid)
+                                            revision: snap.revision
+                                            nodes: extract_nodes_from_snapshot(snap)
+                                        })
+                                    }
+                                    .UiPatch(patch) => {
+                                        if (handle_ui_patch_batch(pid, vid, patch, ev_tx) is .Some(rv)) {
+                                            resync_vid = rv
+                                        }
+                                    }
+                                    .Ack(_) => {
+                                        if (!had_pushed_snap && !vid.is_empty()) {
+                                            resync_vid = vid.clone()
+                                        }
+                                    }
                                     _ => ()
                                 }
                                 .Err(e) => push_toast(ev_tx, "Plugin UI RPC error: ${e}", true)
                             }
-                            flush_host_ctx_effects(mut host_ctx, ev_tx)
+                            let ctx_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                            if (!got_direct_snap && !had_pushed_snap && !resync_vid.is_empty()) {
+                                render_plugin_view_live(sess, pid, resync_vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                                let _ = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                            }
+                            wasm_sessions.insert(pid.clone(), sess)
+                            if (ctx_resyncs.len() > 0u64) {
+                                let remaining: Vec<(str, str)> = []
+                                for (rp, rv) in ctx_resyncs {
+                                    if (!(rp == pid && rv == resync_vid)) {
+                                        remaining.push((rp.clone(), rv.clone()))
+                                    }
+                                }
+                                if (remaining.len() > 0u64) {
+                                    resync_patched_views(remaining.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                                }
+                            }
                         } else {
                             let env = tc_proto.HostEnvelope { request_id: 1u64, kind: "ui.action", payload: payload_json.clone() }
                             let _ = action_id
@@ -859,8 +1293,8 @@ pub fn run_bot_plugin_worker(
                                     })
                                 }
                             }
+                            wasm_sessions.insert(pid, sess)
                         }
-                        wasm_sessions.insert(pid, sess)
                     }
                 }
                 .InvokePluginOverlayAction { plugin_uuid, widget_id, action_key, values_json } => {
@@ -915,7 +1349,35 @@ pub fn run_bot_plugin_worker(
                     }
                 }
             }
-            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(.Empty) => {
+                if (host_ctx.timers.len() > 0u64 && wasm_sessions.len() > 0u64) {
+                    let now_w = wall_now_ms()
+                    let due = host_ctx.due_timers(now_w)
+                    if (due.len() > 0u64) {
+                        for t in due {
+                            if (wasm_sessions.remove(t.plugin_uuid) is .Some(sess)) {
+                                if (wasm_manifests.lookup(t.plugin_uuid) is .Some(man)) {
+                                    rpc_req_seq += 1u64
+                                    let t_env = tc_proto.HostEnvelope {
+                                        request_id: rpc_req_seq
+                                        body: .OnTimer(tc_proto.OnTimerRequest {
+                                            timer_id: t.timer_id.clone()
+                                            context: t.context.clone()
+                                        })
+                                    }
+                                    let _ = dispatch_v1_with_kv(sess, t_env, man, mut host_ctx, mut kv_opt, now_w)
+                                }
+                                wasm_sessions.insert(t.plugin_uuid.clone(), sess)
+                            }
+                        }
+                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                        if (resyncs.len() > 0u64) {
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                        }
+                    }
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
             .Err(.Closed) => break
         }
     }
@@ -931,4 +1393,60 @@ pub fn run_bot_plugin_worker(
         }
     }
     close_kv_opt(move kv_opt)
+}
+
+test "workers_v4 host version accepts 0.5.0-beta2, distinguishes v1 errors, parses UI events, and maps stream events" {
+    // 1. HOST_APP_VERSION accepts min_towncrier_version: "0.5.0-beta2" (Chat WordCloud)
+    assert HOST_APP_VERSION == "v0.5.0-beta2"
+    assert tc_pluginhost.check_min_towncrier_version("0.5.0-beta2", HOST_APP_VERSION) is .None
+    assert tc_pluginhost.check_min_towncrier_version("0.4.0", HOST_APP_VERSION) is .None
+    assert tc_pluginhost.check_min_towncrier_version("0.5.0-beta2", "0.1.0") is .Some(_)
+
+    // 2. Only missing v1 exports triggers legacy fallback; real v1 errors must NOT be swallowed
+    assert wasm_start_error_lacks_v1_exports(tc_proto.APIError {
+        code: .UnsupportedApiVersion
+        message: "Missing required TownCrier WASM exports (tc_abi_version, tc_alloc, tc_dispatch)"
+    })
+    assert !wasm_start_error_lacks_v1_exports(tc_proto.APIError {
+        code: .UnsupportedApiVersion
+        message: "Plugin requires TownCrier 0.5.0-beta2 or newer (installed: 0.1.0)"
+    })
+    assert !wasm_start_error_lacks_v1_exports(tc_proto.APIError {
+        code: .UnsupportedCapability
+        message: "Plugin requires capability 'unknown.v9'"
+    })
+
+    // 3. UIEvent decoding for button, text input, toggle, select, slider, tab
+    let ev_click = parse_plugin_ui_event("main", "clear_btn", "{}")
+    assert ev_click.view_id == "main" && ev_click.node_id == "clear_btn" && ev_click.kind == .Click && ev_click.string_value.is_empty()
+    let ev_chg = parse_plugin_ui_event("main", "filter_in:change:pog", "{}")
+    assert ev_chg.node_id == "filter_in" && ev_chg.kind == .Change && ev_chg.string_value == "pog"
+    let ev_tog = parse_plugin_ui_event("main", "pause_chk:toggle:true", "{}")
+    assert ev_tog.node_id == "pause_chk" && ev_tog.kind == .Change && ev_tog.bool_value
+    let ev_sld = parse_plugin_ui_event("main", "max_words:slider:75.5", "{}")
+    assert ev_sld.node_id == "max_words" && ev_sld.kind == .Change && ev_sld.number_value == 75.5
+    let ev_tab = parse_plugin_ui_event("main", "tabs1:tab:settings", "{}")
+    assert ev_tab.node_id == "tabs1" && ev_tab.kind == .TabSelected && ev_tab.string_value == "settings"
+
+    // 4. StreamEvent conversion & event subscription matching
+    let pb_ev = chat_event_to_proto_stream_event(
+        tc_chat.Event { id: "m1", platform: "twitch", kind: .Message, user_name: "alice", display_name: "Alice", text: "hello cloud" },
+        "mrpoundsign", 12345, 7, true,
+    )
+    assert pb_ev.kind == "message" && pb_ev.channel == "mrpoundsign" && pb_ev.text == "hello cloud" && pb_ev.stream_is_live && pb_ev.stream_session_id == 7
+
+    let wc_man = tc_proto.Manifest {
+        uuid: "com.github.mrpoundsign.wordcloud"
+        name: "Chat Word Cloud"
+        version: "0.4.0"
+        subscribed_events: ["message"]
+        permissions: .Some(tc_proto.Permissions { read_events: true, ui_views: true, overlay_broadcast: true })
+        overlay_widgets: [
+            tc_proto.OverlayWidgetDef { id: "cloud", name: "Word Cloud", entry_asset: "cloud.html", default_w: 40.0, default_h: 30.0 }
+        ]
+    }
+    assert plugin_subscribes_event(wc_man, "message")
+    assert !plugin_subscribes_event(wc_man, "follow")
+    let ws_widgets = manifest_overlay_widgets_to_ws(wc_man.uuid, wc_man.name, wc_man.overlay_widgets.view_of())
+    assert ws_widgets.len() == 1u64 && ws_widgets[0].widget_id == "cloud" && ws_widgets[0].entry_asset == "cloud.html"
 }

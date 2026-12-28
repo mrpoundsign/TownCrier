@@ -400,32 +400,99 @@ fn scan_one_plugin_folder(folder: str, entry_name: str, trusted: Map<str, str>) 
     })
 }
 
+fn is_wasm_filename(name: str) -> bool {
+    !name.starts_with(".") && name.len() > 5u64 && std.text.ascii_lower_str(name).ends_with(".wasm")
+}
+
+fn is_dir_entry(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+fn push_unique_plugin(mut out: Vec<DiscoveredPlugin>, mut seen: Set<str>, dp: DiscoveredPlugin) {
+    if (!dp.id.is_empty() && !seen.contains(dp.id)) {
+        let _ = seen.insert(dp.id.clone())
+        out.push(dp.clone())
+    }
+}
+
+fn scan_wasm_subdir(
+    wasm_dir: str,
+    trusted: Map<str, str>,
+    mut seen: Set<str>,
+    mut out: Vec<DiscoveredPlugin>,
+) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(wasm_dir) catch { std.sys.IoError { .. } => false }
+    if (!exists) { return }
+    let entries = std.sys.Fs.list(wasm_dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if (e.name.starts_with(".")) { continue }
+        let full = "${wasm_dir}/${e.name}"
+        if (is_dir_entry(full)) {
+            let sub_entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
+            for se in sub_entries {
+                if (se.name.starts_with(".")) { continue }
+                let se_full = "${full}/${se.name}"
+                if (!is_dir_entry(se_full) && is_wasm_filename(se.name)) {
+                    if (scan_one_standalone_wasm(full, se.name, trusted) is .Some(dp)) {
+                        push_unique_plugin(mut out, mut seen, dp)
+                    }
+                }
+            }
+            continue
+        }
+        if (is_wasm_filename(e.name)) {
+            if (scan_one_standalone_wasm(wasm_dir, e.name, trusted) is .Some(dp)) {
+                push_unique_plugin(mut out, mut seen, dp)
+            }
+        }
+    }
+}
+
+fn scan_native_subdir(
+    native_dir: str,
+    trusted: Map<str, str>,
+    mut seen: Set<str>,
+    mut out: Vec<DiscoveredPlugin>,
+) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(native_dir) catch { std.sys.IoError { .. } => false }
+    if (!exists) { return }
+    let entries = std.sys.Fs.list(native_dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if (e.name.starts_with(".")) { continue }
+        let folder = "${native_dir}/${e.name}"
+        if (scan_one_plugin_folder(folder, e.name, trusted) is .Some(dp)) {
+            push_unique_plugin(mut out, mut seen, dp)
+        }
+    }
+}
+
 pub fn scan_plugins_dirs(dirs: [str], trusted: Map<str, str>) -> Vec<DiscoveredPlugin> needs { std.sys.Fs } {
     let out: Vec<DiscoveredPlugin> = []
     let seen: Set<str> = Set.new()
     for base in dirs {
         if (base.trim().is_empty()) { continue }
-        let exists = std.sys.Fs.exists(base) catch { _ => false }
+        let exists = std.sys.Fs.exists(base) catch { std.sys.IoError { .. } => false }
         if (!exists) { continue }
-        let entries = std.sys.Fs.list(base) catch { _ => continue }
+        // a) Scan base directly (flat *.wasm and <entry>/plugin.json)
+        let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => [] }
         for e in entries {
-            if (e.name.ends_with(".wasm") && e.name.len() > 5u64) {
+            if (e.name.starts_with(".")) { continue }
+            let full = "${base}/${e.name}"
+            if (!is_dir_entry(full) && is_wasm_filename(e.name)) {
                 if (scan_one_standalone_wasm(base, e.name, trusted) is .Some(dp)) {
-                    if (!seen.contains(dp.id)) {
-                        let _ = seen.insert(dp.id.clone())
-                        out.push(dp)
-                    }
+                    push_unique_plugin(mut out, mut seen, dp)
                 }
                 continue
             }
-            let folder = "${base}/${e.name}"
-            if (scan_one_plugin_folder(folder, e.name, trusted) is .Some(dp)) {
-                if (!seen.contains(dp.id)) {
-                    let _ = seen.insert(dp.id.clone())
-                    out.push(dp)
-                }
+            if (scan_one_plugin_folder(full, e.name, trusted) is .Some(dp)) {
+                push_unique_plugin(mut out, mut seen, dp)
             }
         }
+        // b) Scan <base>/wasm (standalone *.wasm and 1-level <subDir>/*.wasm)
+        scan_wasm_subdir("${base}/wasm", trusted, mut seen, mut out)
+        // c) Scan <base>/native (subdirs with plugin.json)
+        scan_native_subdir("${base}/native", trusted, mut seen, mut out)
     }
     out
 }
@@ -485,5 +552,61 @@ test "plugin scanner handles uuid, platform binaries, standalone wasm, traversal
         assert !is_safe_relative_bin_path("../evil")
         assert !is_safe_relative_bin_path("/etc/passwd")
         assert is_safe_relative_bin_path("bin/plugin.exe")
+    }
+}
+
+test "plugin scanner discovers curated wasm/ (flat & 1-level nested) and native/ layouts with deduplication" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/local/plugins/wasm/pack-sub")?
+        std.sys.Fs.make_dir_all("/local/plugins/native/com.mrpoundsign.towncrier.sbcompat")?
+        std.sys.Fs.make_dir_all("/examples/plugins/wasm")?
+
+        // Curated WASM plugin at <base>/wasm/<uuid>.wasm
+        std.sys.write_text("/local/plugins/wasm/com.github.mrpoundsign.wordcloud.wasm", "wordcloud-wasm-bytes")?
+        // Hidden staging temp artifact must be ignored
+        std.sys.write_text("/local/plugins/wasm/.com.github.mrpoundsign.wordcloud.stage.wasm", "staging-temp")?
+        // 1-level nested WASM plugin at <base>/wasm/<subDir>/*.wasm
+        std.sys.write_text("/local/plugins/wasm/pack-sub/com.demo.nested.wasm", "nested-wasm-bytes")?
+        // Curated Native plugin at <base>/native/<uuid>/plugin.json
+        std.sys.write_text(
+            "/local/plugins/native/com.mrpoundsign.towncrier.sbcompat/plugin.json",
+            "{\"uuid\":\"com.mrpoundsign.towncrier.sbcompat\",\"name\":\"Streamer.bot Compat\",\"version\":\"0.3.0\",\"binaries\":{\"linux/amd64\":\"sbcompat-linux\",\"windows/amd64\":\"sbcompat.exe\",\"darwin/arm64\":\"sbcompat-darwin\"}}",
+        )?
+        let plat_bin = if (std.os.target() == .Windows) {
+            "/local/plugins/native/com.mrpoundsign.towncrier.sbcompat/sbcompat.exe"
+        } else if (std.os.target() == .MacOs) {
+            "/local/plugins/native/com.mrpoundsign.towncrier.sbcompat/sbcompat-darwin"
+        } else {
+            "/local/plugins/native/com.mrpoundsign.towncrier.sbcompat/sbcompat-linux"
+        }
+        std.sys.write_text(plat_bin, "native-bin-bytes")?
+
+        // Duplicate plugin ID in a second scan directory must be deduped
+        std.sys.write_text("/examples/plugins/wasm/com.github.mrpoundsign.wordcloud.wasm", "older-duplicate")?
+
+        let trusted: Map<str, str> = Map.new()
+        let found = scan_plugins_dirs(["/local/plugins", "/examples/plugins"], trusted)
+        assert found.len() == 3u64
+
+        let wc_opt: Option<DiscoveredPlugin> = .None
+        let nested_opt: Option<DiscoveredPlugin> = .None
+        let native_opt: Option<DiscoveredPlugin> = .None
+        for dp in found {
+            if (dp.id == "com.github.mrpoundsign.wordcloud") { wc_opt = .Some(dp.clone()) }
+            if (dp.id == "com.demo.nested") { nested_opt = .Some(dp.clone()) }
+            if (dp.id == "com.mrpoundsign.towncrier.sbcompat") { native_opt = .Some(dp.clone()) }
+        }
+
+        let .Some(wc) = wc_opt else { assert false; return }
+        assert wc.backend == "wasm" && wc.has_binary && wc.trusted
+        assert wc.artifact_path == "/local/plugins/wasm/com.github.mrpoundsign.wordcloud.wasm"
+
+        let .Some(np) = nested_opt else { assert false; return }
+        assert np.backend == "wasm" && np.has_binary
+        assert np.artifact_path == "/local/plugins/wasm/pack-sub/com.demo.nested.wasm"
+
+        let .Some(nat) = native_opt else { assert false; return }
+        assert nat.backend == "native" && nat.name == "Streamer.bot Compat" && nat.version == "0.3.0"
+        assert nat.has_binary && !nat.trusted && nat.sha256_hex.len() == 64u64
     }
 }
