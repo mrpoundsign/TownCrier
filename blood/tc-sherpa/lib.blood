@@ -25,6 +25,7 @@ shareable extern service SherpaSys {
     fn vad_accept(@ptr samples: [f32], n: i32) -> i32 = "tc_sherpa_vad_accept"
     fn vad_is_speech() -> i32 = "tc_sherpa_vad_is_speech"
     fn vad_pop_len() -> i32 = "tc_sherpa_vad_pop_len"
+    fn vad_last_start() -> i32 = "tc_sherpa_vad_last_start"
     fn vad_take(@ptr mut dst: [f32], cap: i32) -> i32 = "tc_sherpa_vad_take"
     fn vad_flush() -> i32 = "tc_sherpa_vad_flush"
     fn vad_reset() -> i32 = "tc_sherpa_vad_reset"
@@ -291,15 +292,23 @@ pub fn vad_is_speech() -> bool needs { SherpaSys } {
     SherpaSys.vad_is_speech() != 0
 }
 
-pub fn vad_pop_segment() -> Option<Vec<f32>> needs { SherpaSys } {
+pub fn vad_pop_segment_with_start() -> Option<(i64, Vec<f32>)> needs { SherpaSys } {
     let len = SherpaSys.vad_pop_len()
     if (len <= 0) { return .None }
+    let start = SherpaSys.vad_last_start().to_i64()
     let n = len.to_u64()
     let out: Vec<f32> = Vec.filled(n, 0.0)
     let dst = out.items.slice_mut(0, n)
     let got = SherpaSys.vad_take(mut dst, len)
     if (got <= 0) { return .None }
-    .Some(out)
+    .Some((start, out))
+}
+
+pub fn vad_pop_segment() -> Option<Vec<f32>> needs { SherpaSys } {
+    match (vad_pop_segment_with_start()) {
+        .Some((_start, seg)) => .Some(seg)
+        .None => .None
+    }
 }
 
 pub fn vad_flush() needs { SherpaSys } { let _ = SherpaSys.vad_flush() }
@@ -478,18 +487,26 @@ pub fn win_mic_open(source_name: str, sample_rate: u32) -> bool needs { WinAudio
     }
 }
 
-pub fn win_mic_read(mut out: Vec<f32>) -> bool needs { WinAudioSys } {
+pub fn win_mic_read_into(mut out: Vec<f32>, mut scratch: Vec<f32>) -> bool needs { WinAudioSys } {
     out.clear()
-    let tmp: Vec<f32> = Vec.filled(1024, 0.0)
-    let slice = tmp.items.slice_mut(0, 1024)
-    let got = WinAudioSys.mic_read_f32(mut slice, 1024)
+    if (scratch.len() == 0u64) {
+        scratch = Vec.filled(2048, 0.0)
+    }
+    let cap = scratch.len()
+    let slice = scratch.items.slice_mut(0, cap)
+    let got = WinAudioSys.mic_read_f32(mut slice, cap.to_i32())
     if (got < 0) {
         return false
     }
     for i in 0..got.to_u64() {
-        out.push(tmp[i])
+        out.push(scratch[i])
     }
     true
+}
+
+pub fn win_mic_read(mut out: Vec<f32>) -> bool needs { WinAudioSys } {
+    let tmp: Vec<f32> = Vec.filled(1024, 0.0)
+    win_mic_read_into(mut out, mut tmp)
 }
 
 pub fn win_mic_close() needs { WinAudioSys } {
@@ -654,6 +671,10 @@ test "shutdown_local and stt_close are safe and idempotent when called repeatedl
         stt_close()
         stt_close()
         assert SherpaSys.stt_is_ready() == 0
+        vad_reset()
+        assert SherpaSys.vad_last_start() == 0
+        assert vad_pop_segment_with_start() is .None
+        assert vad_pop_segment() is .None
     }
 }
 

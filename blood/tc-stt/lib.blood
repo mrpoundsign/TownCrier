@@ -62,15 +62,16 @@ pub fn frame_rms(samples: [f32]) -> f32 {
     std.f64.sqrt(sum / samples.len().to_f64()).to_f32()
 }
 
-// Updates TTS Mic Ducking Gate state using peak dBFS against cfg.threshold_db.
+// Updates TTS Mic Ducking Gate state using RMS dBFS against cfg.threshold_db
+// (matching Go pkg/audio/capture.go ComputeRMSdBFS).
 // When cfg.mode == .Off, always returns false (duck=1.0, pause=false) — STT is unaffected!
 pub fn MicGateState.update(mut st: MicGateState, cfg: MicGateConfig, samples: [f32], now_ms: i64) -> bool {
     if (cfg.mode == .Off) {
         st.speaking = false
         return false
     }
-    let peak_db = linear_to_dbfs(frame_peak(samples))
-    if (peak_db >= cfg.threshold_db) {
+    let rms_db = linear_to_dbfs(frame_rms(samples))
+    if (rms_db >= cfg.threshold_db) {
         st.speaking = true
         st.last_voice_ms = now_ms
         return true
@@ -101,7 +102,7 @@ pub struct SttEndpointConfig {
     pub phrase_pause_ms: i64 = 450
     pub preroll_ms: i64 = 300
     pub max_utterance_ms: i64 = 12000
-    pub min_speech_ms: i64 = 250
+    pub min_speech_ms: i64 = 150
 }
 
 pub struct SttEndpointState {
@@ -113,6 +114,7 @@ pub struct SttEndpointState {
     pub in_speech: bool = false
     pub speech_start_ms: i64 = 0
     pub last_voice_ms: i64 = 0
+    pub voiced_samples: u64 = 0
 }
 
 pub fn SttEndpointState.new(sample_rate: u32, preroll_ms: i64) -> SttEndpointState {
@@ -132,6 +134,7 @@ pub fn SttEndpointState.reset(mut st: SttEndpointState) {
     st.in_speech = false
     st.speech_start_ms = 0
     st.last_voice_ms = 0
+    st.voiced_samples = 0u64
     st.utt_buf.clear()
     st.preroll_write = 0
     st.preroll_filled = false
@@ -149,6 +152,36 @@ fn push_preroll_sample(mut st: SttEndpointState, s: f32) {
     if (st.preroll_write >= st.preroll_cap) {
         st.preroll_write = 0
         st.preroll_filled = true
+    }
+}
+
+fn resize_preroll_if_needed(mut st: SttEndpointState, want_cap: u64) {
+    if (st.preroll_cap == want_cap && st.preroll.len() == want_cap) {
+        return
+    }
+    if (want_cap == 0u64) {
+        st.preroll = []
+        st.preroll_cap = 0u64
+        st.preroll_write = 0u64
+        st.preroll_filled = false
+        return
+    }
+    let old: Vec<f32> = []
+    if (st.preroll_cap > 0u64 && st.preroll.len() == st.preroll_cap) {
+        if (st.preroll_filled) {
+            for i in st.preroll_write..st.preroll_cap { old.push(st.preroll[i]) }
+            for i in 0..st.preroll_write { old.push(st.preroll[i]) }
+        } else {
+            for i in 0..st.preroll_write { old.push(st.preroll[i]) }
+        }
+    }
+    st.preroll = Vec.filled(want_cap, 0.0f32)
+    st.preroll_cap = want_cap
+    st.preroll_write = 0u64
+    st.preroll_filled = false
+    let start = if (old.len() > want_cap) { old.len() - want_cap } else { 0u64 }
+    for i in start..old.len() {
+        push_preroll_sample(mut st, old[i])
     }
 }
 
@@ -170,8 +203,10 @@ fn flush_preroll_into_utt(mut st: SttEndpointState) {
     st.preroll_filled = false
 }
 
-// Feeds a 16kHz mono chunk into the independent STT endpoint detector.
+// Feeds a 16kHz mono chunk into the independent STT endpoint detector (RMS dBFS).
 // Returns Some(utterance_pcm) when a phrase finishes (pause elapsed) or hits max_utterance_ms.
+// Tracks voiced-only duration for min_speech_ms and keeps rolling trailing silence into preroll
+// so back-to-back utterances never lose pre-roll.
 pub fn SttEndpointState.push_chunk(
     mut st: SttEndpointState,
     cfg: SttEndpointConfig,
@@ -185,16 +220,24 @@ pub fn SttEndpointState.push_chunk(
     }
     if (samples.len() == 0) { return .None }
     let sr = if (sample_rate > 0) { sample_rate.to_u64() } else { 16000u64 }
-    let peak_db = linear_to_dbfs(frame_peak(samples))
-    let voiced = peak_db >= cfg.threshold_db
+    let want_preroll_cap = if (cfg.preroll_ms > 0) {
+        (sr * cfg.preroll_ms.to_u64()) / 1000u64
+    } else {
+        0u64
+    }
+    resize_preroll_if_needed(mut st, want_preroll_cap)
+
+    let rms_db = linear_to_dbfs(frame_rms(samples))
+    let voiced = rms_db >= cfg.threshold_db
     let max_samples = (sr * std.num.max<i64>(cfg.max_utterance_ms, 1000).to_u64()) / 1000u64
-    let min_samples = (sr * std.num.max<i64>(cfg.min_speech_ms, 100).to_u64()) / 1000u64
+    let min_samples = (sr * std.num.max<i64>(cfg.min_speech_ms, 50).to_u64()) / 1000u64
 
     if (!st.in_speech) {
         if (voiced) {
             st.in_speech = true
             st.speech_start_ms = now_ms
             st.last_voice_ms = now_ms
+            st.voiced_samples = samples.len()
             st.utt_buf.clear()
             flush_preroll_into_utt(mut st)
             for s in samples { st.utt_buf.push(s) }
@@ -208,24 +251,37 @@ pub fn SttEndpointState.push_chunk(
     for s in samples { st.utt_buf.push(s) }
     if (voiced) {
         st.last_voice_ms = now_ms
+        st.voiced_samples += samples.len()
+        st.preroll_write = 0u64
+        st.preroll_filled = false
+    } else {
+        // Keep rolling trailing silence into preroll so immediate back-to-back speech has pre-roll.
+        for s in samples { push_preroll_sample(mut st, s) }
     }
 
     // Auto-flush if utterance exceeds max_utterance_ms (never silently drop audio)
     if (st.utt_buf.len() >= max_samples) {
+        let voiced_n = st.voiced_samples
         let out = std.mem.take(mut st.utt_buf)
         st.utt_buf = Vec.with_capacity(sr * 6)
         st.speech_start_ms = now_ms
         st.last_voice_ms = now_ms
+        st.voiced_samples = 0u64
         st.in_speech = voiced
-        return .Some(out)
+        if (voiced_n >= min_samples) {
+            return .Some(out)
+        }
+        return .None
     }
 
-    // Silence pause elapsed -> emit completed utterance
+    // Silence pause elapsed -> emit completed utterance only if voiced-only duration >= min_speech_ms
     if (!voiced && now_ms - st.last_voice_ms >= cfg.phrase_pause_ms) {
         st.in_speech = false
+        let voiced_n = st.voiced_samples
+        st.voiced_samples = 0u64
         let out = std.mem.take(mut st.utt_buf)
         st.utt_buf = Vec.with_capacity(sr * 6)
-        if (out.len() >= min_samples) {
+        if (voiced_n >= min_samples) {
             return .Some(out)
         }
     }
@@ -233,81 +289,258 @@ pub fn SttEndpointState.push_chunk(
 }
 
 // =========================================================================
-// Silero VAD 300ms Pre-Roll Ring Buffer (pkg/stt/sherpa_whisper.go)
+// Silero VAD Offset-Indexed Pre-Roll Ring & Live Partial Accumulator
+// (matching Go pkg/stt/partial.go:6-179)
 // =========================================================================
 
 pub const DEFAULT_VAD_PREROLL_MS: i64 = 300
+pub const DEFAULT_MAX_SPEECH_SEC: i64 = 12
+pub const DEFAULT_PARTIAL_MIN_MS: i64 = 500
+pub const DEFAULT_PARTIAL_STEP_MS: i64 = 750
 
-/// Circular ring buffer capturing trailing non-speech audio (default 300ms @ 16 kHz = 4800 samples)
-/// so Silero VAD speech segment onsets are never clipped.
+/// Offset-indexed circular PCM history retaining max(max_speech_s + 4, 20)s of stream samples
+/// so finalized Silero VAD segments prepend exact 300ms before seg_start without duplicating
+/// samples before last_emitted_end.
 pub struct VadPreRollRing {
     pub buf: Vec<f32> = []
-    pub cap: u64 = 4800
+    pub cap: u64 = 320000 // 20s @ 16kHz
+    pub preroll_samples: u64 = 4800 // 300ms @ 16kHz
     pub write_pos: u64 = 0
-    pub filled: bool = false
+    pub total_samples: i64 = 0
+    pub last_emitted_end: i64 = 0
     pub sample_rate: u32 = 16000
 }
 
-pub fn VadPreRollRing.new(sample_rate_in: u32, preroll_ms_in: i64) -> VadPreRollRing {
-    let sr = if (sample_rate_in == 0) { 16000u32 } else { sample_rate_in }
+pub fn VadPreRollRing.new(sample_rate_in: u32, preroll_ms_in: i64, max_speech_s_in: i64) -> VadPreRollRing {
+    let sr = if (sample_rate_in == 0u32) { 16000u32 } else { sample_rate_in }
     let ms = if (preroll_ms_in <= 0) { DEFAULT_VAD_PREROLL_MS } else { preroll_ms_in }
-    let cap = (sr.to_u64() * ms.to_u64()) / 1000u64
+    let max_sec = if (max_speech_s_in <= 0) { DEFAULT_MAX_SPEECH_SEC } else { max_speech_s_in }
+    let sr_u = sr.to_u64()
+    let preroll = std.num.max<u64>(1u64, (sr_u * ms.to_u64()) / 1000u64)
+    let cap_sec = std.num.max<i64>(max_sec + 4, 20).to_u64()
+    let cap = std.num.max<u64>(cap_sec * sr_u, preroll * 2u64)
     VadPreRollRing {
         buf: Vec.filled(cap, 0.0f32)
         cap: cap
-        write_pos: 0
-        filled: false
+        preroll_samples: preroll
+        write_pos: 0u64
+        total_samples: 0
+        last_emitted_end: 0
         sample_rate: sr
     }
 }
 
-pub fn VadPreRollRing.clear(mut r: VadPreRollRing) {
-    r.write_pos = 0
-    r.filled = false
+pub fn VadPreRollRing.reset(mut r: VadPreRollRing) {
+    r.write_pos = 0u64
+    r.total_samples = 0
+    r.last_emitted_end = 0
 }
 
-pub fn VadPreRollRing.len(r: VadPreRollRing) -> u64 {
-    if (r.filled) { r.cap } else { r.write_pos }
-}
-
-pub fn VadPreRollRing.push(mut r: VadPreRollRing, samples: [f32]) {
-    if (r.cap == 0) { return }
+pub fn VadPreRollRing.append(mut r: VadPreRollRing, samples: [f32]) {
+    let n = samples.len()
+    if (n == 0u64 || r.cap == 0u64) { return }
     if (r.buf.len() != r.cap) {
         r.buf = Vec.filled(r.cap, 0.0f32)
-        r.write_pos = 0
-        r.filled = false
+        r.write_pos = 0u64
+        r.total_samples = 0
+        r.last_emitted_end = 0
+    }
+    if (n >= r.cap) {
+        let start = n - r.cap
+        for i in 0..r.cap {
+            r.buf[i] = samples[start + i]
+        }
+        r.write_pos = 0u64
+        r.total_samples += n.to_i64()
+        return
+    }
+    let first = std.num.min<u64>(n, r.cap - r.write_pos)
+    for i in 0..first {
+        r.buf[r.write_pos + i] = samples[i]
+    }
+    if (first < n) {
+        let rem = n - first
+        for i in 0..rem {
+            r.buf[i] = samples[first + i]
+        }
+    }
+    r.write_pos = (r.write_pos + n) % r.cap
+    r.total_samples += n.to_i64()
+}
+
+fn clone_f32_slice(seg: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(seg.len())
+    for s in seg { out.push(s) }
+    out
+}
+
+/// Prepends up to `preroll_samples` immediately before `seg_start`, clamped to the oldest
+/// retained sample and `last_emitted_end` so consecutive utterances never duplicate audio.
+pub fn VadPreRollRing.prepend_to_segment(mut r: VadPreRollRing, seg_start: i64, seg: [f32]) -> Vec<f32> {
+    if (seg.len() == 0u64) { return [] }
+    let seg_end = seg_start + seg.len().to_i64()
+    if (r.cap == 0u64 || r.buf.len() != r.cap) {
+        r.last_emitted_end = std.num.max<i64>(r.last_emitted_end, seg_end)
+        return clone_f32_slice(seg)
+    }
+    let oldest = std.num.max<i64>(0, r.total_samples - r.cap.to_i64())
+    if (seg_start <= oldest || seg_start > r.total_samples) {
+        r.last_emitted_end = std.num.max<i64>(r.last_emitted_end, seg_end)
+        return clone_f32_slice(seg)
+    }
+    let pre_want = seg_start - r.preroll_samples.to_i64()
+    let want_start = std.num.max<i64>(std.num.max<i64>(pre_want, oldest), r.last_emitted_end)
+    r.last_emitted_end = std.num.max<i64>(r.last_emitted_end, seg_end)
+    if (want_start >= seg_start) {
+        return clone_f32_slice(seg)
+    }
+
+    let pre_len = (seg_start - want_start).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(pre_len + seg.len())
+    let dist = (r.total_samples - want_start).to_u64()
+    let dist_mod = dist % r.cap
+    let ring_idx = (r.write_pos + r.cap - dist_mod) % r.cap
+    let first = std.num.min<u64>(pre_len, r.cap - ring_idx)
+    for i in 0..first {
+        out.push(r.buf[ring_idx + i])
+    }
+    if (first < pre_len) {
+        let rem = pre_len - first
+        for i in 0..rem {
+            out.push(r.buf[i])
+        }
+    }
+    for s in seg {
+        out.push(s)
+    }
+    out
+}
+
+/// Buffers in-progress speech PCM frames (with a 300ms pre-roll ring) so interim Whisper
+/// snapshots can be emitted while the user is still speaking (min 500ms, step 750ms).
+pub struct PartialAccumulator {
+    pub sample_rate: u32 = 16000
+    pub preroll_cap: u64 = 4800
+    pub min_partial_samples: u64 = 8000
+    pub step_samples: u64 = 12000
+    pub max_buf_samples: u64 = 192000
+    pub preroll_buf: Vec<f32> = []
+    pub preroll_write: u64 = 0
+    pub preroll_filled: bool = false
+    pub active_buf: Vec<f32> = []
+    pub samples_since_partial: u64 = 0
+    pub in_speech: bool = false
+}
+
+pub fn PartialAccumulator.new(
+    sample_rate_in: u32,
+    min_speech_ms_in: i64,
+    partial_interval_ms_in: i64,
+    max_speech_s_in: i64,
+) -> PartialAccumulator {
+    let sr = if (sample_rate_in == 0u32) { 16000u32 } else { sample_rate_in }
+    let interval_ms = if (partial_interval_ms_in <= 0) { DEFAULT_PARTIAL_STEP_MS } else { partial_interval_ms_in }
+    let max_sec = if (max_speech_s_in <= 0) { DEFAULT_MAX_SPEECH_SEC } else { max_speech_s_in }
+    let min_ms = std.num.max<i64>(min_speech_ms_in, DEFAULT_PARTIAL_MIN_MS)
+    let sr_u = sr.to_u64()
+    let pre_cap = std.num.max<u64>(1u64, (sr_u * DEFAULT_VAD_PREROLL_MS.to_u64()) / 1000u64)
+    PartialAccumulator {
+        sample_rate: sr
+        preroll_cap: pre_cap
+        min_partial_samples: (sr_u * min_ms.to_u64()) / 1000u64
+        step_samples: std.num.max<u64>(1u64, (sr_u * interval_ms.to_u64()) / 1000u64)
+        max_buf_samples: std.num.max<u64>(sr_u, sr_u * max_sec.to_u64())
+        preroll_buf: Vec.filled(pre_cap, 0.0f32)
+        preroll_write: 0u64
+        preroll_filled: false
+        active_buf: Vec.with_capacity(sr_u * 4u64)
+        samples_since_partial: 0u64
+        in_speech: false
+    }
+}
+
+fn partial_push_preroll(mut a: PartialAccumulator, samples: [f32]) {
+    if (a.preroll_cap == 0u64) { return }
+    if (a.preroll_buf.len() != a.preroll_cap) {
+        a.preroll_buf = Vec.filled(a.preroll_cap, 0.0f32)
+        a.preroll_write = 0u64
+        a.preroll_filled = false
     }
     for s in samples {
-        r.buf[r.write_pos] = s
-        r.write_pos += 1
-        if (r.write_pos >= r.cap) {
-            r.write_pos = 0
-            r.filled = true
+        a.preroll_buf[a.preroll_write] = s
+        a.preroll_write += 1u64
+        if (a.preroll_write >= a.preroll_cap) {
+            a.preroll_write = 0u64
+            a.preroll_filled = true
         }
     }
 }
 
-pub fn VadPreRollRing.snapshot(r: VadPreRollRing) -> Vec<f32> {
-    if (r.cap == 0 || r.buf.len() != r.cap) { return [] }
-    let n = r.len()
-    let out: Vec<f32> = Vec.with_capacity(n)
-    if (r.filled) {
-        for i in r.write_pos..r.cap { out.push(r.buf[i]) }
-        for i in 0..r.write_pos { out.push(r.buf[i]) }
+fn partial_flush_preroll(mut a: PartialAccumulator) {
+    if (a.preroll_cap == 0u64 || a.preroll_buf.len() != a.preroll_cap) { return }
+    if (a.preroll_filled) {
+        for i in a.preroll_write..a.preroll_cap {
+            a.active_buf.push(a.preroll_buf[i])
+        }
+        for i in 0..a.preroll_write {
+            a.active_buf.push(a.preroll_buf[i])
+        }
     } else {
-        for i in 0..r.write_pos { out.push(r.buf[i]) }
+        for i in 0..a.preroll_write {
+            a.active_buf.push(a.preroll_buf[i])
+        }
     }
-    out
+    a.preroll_write = 0u64
+    a.preroll_filled = false
 }
 
-/// Prepends the captured pre-roll audio to a Silero VAD speech segment and resets the ring.
-pub fn VadPreRollRing.prepend_to_segment(mut r: VadPreRollRing, segment: [f32]) -> Vec<f32> {
-    let pre = r.snapshot()
-    r.clear()
-    let out: Vec<f32> = Vec.with_capacity(pre.len() + segment.len())
-    for s in pre { out.push(s) }
-    for s in segment { out.push(s) }
-    out
+pub fn PartialAccumulator.append_chunk(mut a: PartialAccumulator, samples: [f32], speech_active: bool) {
+    if (samples.len() == 0u64) { return }
+    if (!speech_active) {
+        a.active_buf.clear()
+        a.samples_since_partial = 0u64
+        a.in_speech = false
+        partial_push_preroll(mut a, samples)
+        return
+    }
+    if (!a.in_speech) {
+        a.active_buf.clear()
+        partial_flush_preroll(mut a)
+        a.samples_since_partial = 0u64
+        a.in_speech = true
+    }
+    for s in samples {
+        a.active_buf.push(s)
+    }
+    if (a.active_buf.len() > a.max_buf_samples) {
+        let excess = a.active_buf.len() - a.max_buf_samples
+        a.active_buf = a.active_buf.slice(excess, a.active_buf.len())
+    }
+    a.samples_since_partial += samples.len()
+}
+
+pub fn PartialAccumulator.finish_step(mut a: PartialAccumulator, emitted_final: bool, after_speech: bool) -> Option<Vec<f32>> {
+    if (emitted_final || !after_speech) {
+        a.active_buf.clear()
+        a.samples_since_partial = 0u64
+        a.in_speech = after_speech
+        return .None
+    }
+    if (!a.in_speech || a.active_buf.len() < a.min_partial_samples || a.samples_since_partial < a.step_samples) {
+        return .None
+    }
+    a.samples_since_partial = 0u64
+    .Some(a.active_buf.clone())
+}
+
+pub fn PartialAccumulator.reset(mut a: PartialAccumulator, clear_preroll: bool) {
+    a.active_buf.clear()
+    a.samples_since_partial = 0u64
+    a.in_speech = false
+    if (clear_preroll) {
+        a.preroll_write = 0u64
+        a.preroll_filled = false
+    }
 }
 
 // =========================================================================
@@ -483,16 +716,164 @@ test "compact transcripts merges nearby segments" {
     assert out[1].text == "later"
 }
 
-test "Silero VAD 300ms pre-roll ring preserves wrap-around chronological order" {
-    let ring = VadPreRollRing.new(16000u32, 300)
-    assert ring.cap == 4800
+test "VadPreRollRing prepends exact 300ms before seg_start, handles wrap-around and back-to-back segments" {
+    let full = VadPreRollRing.new(16000u32, 300, 12)
+    assert full.cap == 320000u64 // max(12 + 4, 20) * 16000
+    assert full.preroll_samples == 4800u64
 
-    let small = VadPreRollRing.new(1000u32, 4) // 4 samples
-    small.push([1.0, 2.0, 3.0])
-    assert small.len() == 3
-    small.push([4.0, 5.0, 6.0])
-    assert small.len() == 4
-    let merged = small.prepend_to_segment([7.0, 8.0])
-    assert merged == [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
-    assert small.len() == 0
+    // Use 100 Hz sample rate: cap = 20s * 100 = 2000 samples, preroll = 300ms * 100 / 1000 = 30 samples
+    let ring = VadPreRollRing.new(100u32, 300, 12)
+    assert ring.cap == 2000u64
+    assert ring.preroll_samples == 30u64
+
+    // Feed 500 samples [0.0, 1.0, ..., 499.0]
+    let s0: Vec<f32> = Vec.with_capacity(500)
+    for i in 0..500 { s0.push(i.to_f32()) }
+    ring.append(s0.view_of())
+    assert ring.total_samples == 500
+
+    // Segment starts at offset 200 (after 500 total samples fed, simulating 300 samples of speech + silence)
+    let seg1: Vec<f32> = [200.0, 201.0, 202.0, 203.0, 204.0]
+    let out1 = ring.prepend_to_segment(200, seg1.view_of())
+    assert out1.len() == 35u64 // 30 pre-roll + 5 seg
+    assert out1[0] == 170.0
+    assert out1[29] == 199.0
+    assert out1[30] == 200.0
+    assert out1[34] == 204.0
+    assert ring.last_emitted_end == 205
+
+    // Back-to-back segment starting at 215 (only 10 samples after last_emitted_end = 205):
+    // must NOT duplicate samples < 205, so only 10 pre-roll samples [205..215) are prepended!
+    let seg2: Vec<f32> = [215.0, 216.0]
+    let out2 = ring.prepend_to_segment(215, seg2.view_of())
+    assert out2.len() == 12u64
+    assert out2[0] == 205.0
+    assert out2[9] == 214.0
+    assert out2[10] == 215.0
+    assert out2[11] == 216.0
+    assert ring.last_emitted_end == 217
+
+    // Adjacent segment starting right at last_emitted_end = 217: 0 pre-roll duplicated
+    let seg3: Vec<f32> = [217.0, 218.0]
+    let out3 = ring.prepend_to_segment(217, seg3.view_of())
+    assert out3 == [217.0, 218.0]
+
+    // Wrap-around past ring capacity (2000): push 2100 more samples (total = 2600, oldest = 600)
+    let s1: Vec<f32> = Vec.with_capacity(2100)
+    for i in 500..2600 { s1.push(i.to_f32()) }
+    ring.append(s1.view_of())
+    assert ring.total_samples == 2600
+
+    // Segment starting at 2010 spans physical wrap boundary (buf[1980..2000] + buf[0..10])
+    let seg4: Vec<f32> = [2010.0, 2011.0]
+    let out4 = ring.prepend_to_segment(2010, seg4.view_of())
+    assert out4.len() == 32u64
+    assert out4[0] == 1980.0
+    assert out4[19] == 1999.0
+    assert out4[20] == 2000.0
+    assert out4[29] == 2009.0
+    assert out4[30] == 2010.0
+    assert out4[31] == 2011.0
+
+    // Reset clears offset history
+    ring.reset()
+    assert ring.total_samples == 0
+    assert ring.last_emitted_end == 0
+}
+
+test "PartialAccumulator buffers 300ms pre-roll and emits interim snapshots on step interval" {
+    // 1000 Hz for compact arithmetic: preroll = 300, min_partial = 500, step = 750, max_buf = 2000
+    let acc = PartialAccumulator.new(1000u32, 150, 750, 2)
+    assert acc.preroll_cap == 300u64
+    assert acc.min_partial_samples == 500u64
+    assert acc.step_samples == 750u64
+    assert acc.max_buf_samples == 2000u64
+
+    // Feed 400 silence samples -> retains last 300 [100..400)
+    let sil: Vec<f32> = Vec.with_capacity(400)
+    for i in 0..400 { sil.push(i.to_f32()) }
+    acc.append_chunk(sil.view_of(), false)
+    assert acc.finish_step(false, false) is .None
+
+    // Speech begins: 400 samples [400..800) -> active_buf = 300 pre + 400 = 700 (>= 500), but step < 750
+    let sp1: Vec<f32> = Vec.with_capacity(400)
+    for i in 400..800 { sp1.push(i.to_f32()) }
+    acc.append_chunk(sp1.view_of(), true)
+    assert acc.finish_step(false, true) is .None
+
+    // Another 350 speech samples [800..1150) -> samples_since_partial == 750 -> emits snapshot!
+    let sp2: Vec<f32> = Vec.with_capacity(350)
+    for i in 800..1150 { sp2.push(i.to_f32()) }
+    acc.append_chunk(sp2.view_of(), true)
+    let .Some(snap1) = acc.finish_step(false, true) else {
+        assert false
+        return
+    }
+    assert snap1.len() == 1050u64 // 300 pre-roll + 750 speech
+    assert snap1[0] == 100.0
+    assert snap1[299] == 399.0
+    assert snap1[300] == 400.0
+    assert snap1[1049] == 1149.0
+
+    // Final utterance emitted -> resets active buffer and returns None
+    let sp3: Vec<f32> = Vec.filled(800, 1.0)
+    acc.append_chunk(sp3.view_of(), true)
+    assert acc.finish_step(true, false) is .None
+    assert acc.active_buf.len() == 0u64
+    assert !acc.in_speech
+}
+
+test "RMS energy rejects single-sample click, enforces voiced-only min_speech_ms, and preserves back-to-back preroll" {
+    // Single-sample click (0.20 in 256 samples): peak = -14 dBFS, RMS = 0.0125 (~ -38.1 dBFS < -36 dB)
+    let click: Vec<f32> = Vec.filled(256, 0.0f32)
+    click[10] = 0.20f32
+    let gate_cfg = MicGateConfig { mode: .Duck, threshold_db: -36.0, hangover_ms: 200, duck_multiplier: 0.2 }
+    let gate = MicGateState {}
+    assert !gate.update(gate_cfg, click.view_of(), 100)
+
+    // Brief 60ms voiced blip inside 100ms preroll + 400ms trailing silence must be rejected when min_speech_ms = 150
+    let stt_cfg = SttEndpointConfig {
+        enabled: true, threshold_db: -36.0, phrase_pause_ms: 300, preroll_ms: 100, max_utterance_ms: 2000, min_speech_ms: 150
+    }
+    let ep = SttEndpointState.new(1000u32, 100)
+    let quiet100: Vec<f32> = Vec.filled(100, 0.0005f32)
+    let blip60: Vec<f32> = Vec.filled(60, 0.15f32)
+    assert ep.push_chunk(stt_cfg, quiet100.view_of(), 1000u32, 0) is .None
+    assert ep.push_chunk(stt_cfg, blip60.view_of(), 1000u32, 100) is .None
+    assert ep.in_speech
+    // Pause elapses after 350ms -> utt_buf len is 100+60+100 = 260 >= 150, but voiced_samples = 60 < 150 -> rejected!
+    assert ep.push_chunk(stt_cfg, quiet100.view_of(), 1000u32, 450) is .None
+    assert !ep.in_speech
+
+    // Immediate back-to-back real utterance MUST still receive full 100-sample pre-roll from the trailing silence!
+    let voice200: Vec<f32> = Vec.filled(200, 0.18f32)
+    assert ep.push_chunk(stt_cfg, voice200.view_of(), 1000u32, 500) is .None
+    assert ep.in_speech
+    assert ep.utt_buf.len() == 300u64 // 100 trailing-silence preroll + 200 voice!
+
+    // Emit first real utterance after trailing silence carrying sentinel value 0.0007
+    let trail_sil: Vec<f32> = Vec.filled(100, 0.0007f32)
+    let .Some(utt1) = ep.push_chunk(stt_cfg, trail_sil.view_of(), 1000u32, 850) else {
+        assert false
+        return
+    }
+    assert utt1.len() == 400u64
+
+    // Immediately speak a second utterance -> its preroll must contain the 100 trailing silence samples (0.0007)!
+    assert ep.push_chunk(stt_cfg, voice200.view_of(), 1000u32, 900) is .None
+    assert ep.utt_buf.len() == 300u64
+    assert ep.utt_buf[0] == 0.0007f32
+    assert ep.utt_buf[99] == 0.0007f32
+    assert ep.utt_buf[100] == 0.18f32
+
+    // Dynamic cfg.preroll_ms update resizes preroll buffer cleanly while preserving tail
+    let ep2 = SttEndpointState.new(1000u32, 100)
+    let cfg50 = SttEndpointConfig {
+        enabled: true, threshold_db: -36.0, phrase_pause_ms: 300, preroll_ms: 50, max_utterance_ms: 2000, min_speech_ms: 150
+    }
+    assert ep2.push_chunk(stt_cfg, quiet100.view_of(), 1000u32, 0) is .None
+    assert ep2.preroll_cap == 100u64
+    assert ep2.push_chunk(cfg50, voice200.view_of(), 1000u32, 100) is .None
+    assert ep2.preroll_cap == 50u64
+    assert ep2.utt_buf.len() == 250u64 // 50 resized preroll + 200 voice
 }

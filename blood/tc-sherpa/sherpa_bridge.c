@@ -238,6 +238,7 @@ typedef int32_t (*fn_vad_empty_t)(const void *);
 typedef int32_t (*fn_vad_detected_t)(const void *);
 typedef const SherpaSpeechSeg *(*fn_vad_front_t)(const void *);
 typedef void (*fn_vad_pop_t)(const void *);
+typedef void (*fn_vad_clear_t)(const void *);
 typedef void (*fn_vad_flush_t)(const void *);
 typedef void (*fn_vad_reset_t)(const void *);
 typedef void (*fn_vad_free_seg_t)(const SherpaSpeechSeg *);
@@ -254,6 +255,7 @@ typedef void (*fn_rec_free_result_t)(const void *);
 static const void *g_vad = NULL;
 static float *g_last_vad_seg = NULL;
 static int32_t g_last_vad_len = 0;
+static int32_t g_last_vad_start = 0;
 static fn_vad_create_t g_vad_create = NULL;
 static fn_vad_destroy_t g_vad_destroy = NULL;
 static fn_vad_accept_t g_vad_accept = NULL;
@@ -261,6 +263,7 @@ static fn_vad_empty_t g_vad_empty = NULL;
 static fn_vad_detected_t g_vad_detected = NULL;
 static fn_vad_front_t g_vad_front = NULL;
 static fn_vad_pop_t g_vad_pop = NULL;
+static fn_vad_clear_t g_vad_clear = NULL;
 static fn_vad_flush_t g_vad_flush = NULL;
 static fn_vad_reset_t g_vad_reset = NULL;
 static fn_vad_free_seg_t g_vad_free_seg = NULL;
@@ -418,6 +421,7 @@ static int try_load_libs(const char *dir) {
     g_vad_detected = (fn_vad_detected_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorDetected");
     g_vad_front = (fn_vad_front_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorFront");
     g_vad_pop = (fn_vad_pop_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorPop");
+    g_vad_clear = (fn_vad_clear_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorClear");
     g_vad_flush = (fn_vad_flush_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorFlush");
     g_vad_reset = (fn_vad_reset_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorReset");
     g_vad_free_seg = (fn_vad_free_seg_t)tc_sym(g_sherpa_dl, "SherpaOnnxDestroySpeechSegment");
@@ -908,6 +912,8 @@ int32_t tc_sherpa_vad_init(
         mu_unlock();
         return 0;
     }
+    if (g_last_vad_seg) { free(g_last_vad_seg); g_last_vad_seg = NULL; g_last_vad_len = 0; }
+    g_last_vad_start = 0;
     if (g_vad) { g_vad_destroy(g_vad); g_vad = NULL; }
     SherpaVadModelCfg cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -941,6 +947,7 @@ int32_t tc_sherpa_vad_is_speech(void) {
 
 int32_t tc_sherpa_vad_pop_len(void) {
     if (g_last_vad_seg) { free(g_last_vad_seg); g_last_vad_seg = NULL; g_last_vad_len = 0; }
+    g_last_vad_start = 0;
     if (!g_vad || !g_vad_empty || !g_vad_front || !g_vad_pop || !g_vad_free_seg) return 0;
     if (g_vad_empty(g_vad)) return 0;
     const SherpaSpeechSeg *seg = g_vad_front(g_vad);
@@ -958,9 +965,14 @@ int32_t tc_sherpa_vad_pop_len(void) {
     memcpy(copy, seg->samples, (size_t)seg->n * sizeof(float));
     g_last_vad_seg = copy;
     g_last_vad_len = seg->n;
+    g_last_vad_start = seg->start;
     g_vad_free_seg(seg);
     g_vad_pop(g_vad);
     return g_last_vad_len;
+}
+
+int32_t tc_sherpa_vad_last_start(void) {
+    return g_last_vad_start;
 }
 
 int32_t tc_sherpa_vad_take(float *dst, int32_t cap) {
@@ -980,13 +992,17 @@ int32_t tc_sherpa_vad_flush(void) {
 
 int32_t tc_sherpa_vad_reset(void) {
     if (g_last_vad_seg) { free(g_last_vad_seg); g_last_vad_seg = NULL; g_last_vad_len = 0; }
-    if (g_vad && g_vad_reset) { g_vad_reset(g_vad); return 1; }
+    g_last_vad_start = 0;
+    if (!g_vad) return 0;
+    if (g_vad_clear) g_vad_clear(g_vad);
+    if (g_vad_reset) { g_vad_reset(g_vad); return 1; }
     return 0;
 }
 
 void tc_sherpa_vad_close(void) {
     mu_lock();
     if (g_last_vad_seg) { free(g_last_vad_seg); g_last_vad_seg = NULL; g_last_vad_len = 0; }
+    g_last_vad_start = 0;
     if (g_vad && g_vad_destroy) { g_vad_destroy(g_vad); g_vad = NULL; }
     mu_unlock();
 }

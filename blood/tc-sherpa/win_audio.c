@@ -16,9 +16,10 @@
 #endif
 
 #define WIN_RING_SLOTS 6
-#define WIN_MIC_SLOTS 4
-#define WIN_MIC_CHUNK_SAMPLES 640
+#define WIN_MIC_SLOTS 8
+#define WIN_MIC_CHUNK_SAMPLES 256
 #define WIN_MIC_RING_CAP 32768
+#define WIN_MIC_WAIT_MS 20
 
 static SRWLOCK g_out_mu = SRWLOCK_INIT;
 static HWAVEOUT g_hwo = NULL;
@@ -30,12 +31,15 @@ static volatile LONG g_out_abort = 0;
 
 static SRWLOCK g_mic_mu = SRWLOCK_INIT;
 static HWAVEIN g_hwi = NULL;
+static HANDLE g_mic_evt = NULL;
 static WAVEHDR g_mic_hdrs[WIN_MIC_SLOTS];
 static int16_t *g_mic_bufs[WIN_MIC_SLOTS];
 static float g_mic_ring[WIN_MIC_RING_CAP];
+static int g_mic_next = 0;
 static int32_t g_mic_rpos = 0;
 static int32_t g_mic_wpos = 0;
 static int32_t g_mic_count = 0;
+static int32_t g_mic_err = 0;
 static volatile LONG g_mic_closing = 0;
 
 static int str_contains_ci(const char *hay, const char *needle) {
@@ -246,53 +250,80 @@ int32_t tc_winaudio_close(void) {
     return 1;
 }
 
-static void CALLBACK mic_cb(HWAVEIN hwi, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2) {
-    (void)inst;
-    (void)p2;
-    if (msg != WIM_DATA) return;
-    if (InterlockedCompareExchange(&g_mic_closing, 0, 0) != 0) return;
-    WAVEHDR *hdr = (WAVEHDR *)p1;
-    if (!hdr || !hdr->lpData || hdr->dwBytesRecorded == 0) return;
-
-    int32_t n = (int32_t)(hdr->dwBytesRecorded / sizeof(int16_t));
-    const int16_t *pcm = (const int16_t *)hdr->lpData;
-
-    AcquireSRWLockExclusive(&g_mic_mu);
-    for (int32_t i = 0; i < n; i++) {
-        float f = (float)pcm[i] / 32768.0f;
-        g_mic_ring[g_mic_wpos] = f;
-        g_mic_wpos = (g_mic_wpos + 1) % WIN_MIC_RING_CAP;
-        if (g_mic_count < WIN_MIC_RING_CAP) {
-            g_mic_count++;
-        } else {
-            g_mic_rpos = (g_mic_rpos + 1) % WIN_MIC_RING_CAP;
+// Drains completed WinMM capture headers in FIFO order and re-queues them outside any OS callback.
+// Caller must hold g_mic_mu.
+static void drain_mic_headers_locked(void) {
+    if (!g_hwi) return;
+    for (int step = 0; step < WIN_MIC_SLOTS; step++) {
+        int idx = g_mic_next;
+        WAVEHDR *hdr = &g_mic_hdrs[idx];
+        if (!(hdr->dwFlags & WHDR_DONE)) {
+            break;
         }
-    }
-    ReleaseSRWLockExclusive(&g_mic_mu);
-
-    if (InterlockedCompareExchange(&g_mic_closing, 0, 0) == 0) {
-        waveInAddBuffer(hwi, hdr, sizeof(WAVEHDR));
+        if (hdr->lpData && hdr->dwBytesRecorded > 0) {
+            int32_t n = (int32_t)(hdr->dwBytesRecorded / sizeof(int16_t));
+            const int16_t *pcm = (const int16_t *)hdr->lpData;
+            for (int32_t i = 0; i < n; i++) {
+                float f = (float)pcm[i] / 32768.0f;
+                g_mic_ring[g_mic_wpos] = f;
+                g_mic_wpos = (g_mic_wpos + 1) % WIN_MIC_RING_CAP;
+                if (g_mic_count < WIN_MIC_RING_CAP) {
+                    g_mic_count++;
+                } else {
+                    g_mic_rpos = (g_mic_rpos + 1) % WIN_MIC_RING_CAP;
+                }
+            }
+        }
+        hdr->dwBytesRecorded = 0;
+        hdr->dwFlags &= ~(DWORD)WHDR_DONE;
+        if (InterlockedCompareExchange(&g_mic_closing, 0, 0) == 0) {
+            MMRESULT rc = waveInAddBuffer(g_hwi, hdr, sizeof(WAVEHDR));
+            if (rc != MMSYSERR_NOERROR) {
+                g_mic_err = 1;
+                break;
+            }
+        }
+        g_mic_next = (idx + 1) % WIN_MIC_SLOTS;
     }
 }
 
 static void close_mic_locked(void) {
-    if (!g_hwi) return;
-    waveInReset(g_hwi);
-    for (int i = 0; i < WIN_MIC_SLOTS; i++) {
-        if (g_mic_hdrs[i].dwFlags & WHDR_PREPARED) {
-            waveInUnprepareHeader(g_hwi, &g_mic_hdrs[i], sizeof(WAVEHDR));
-        }
-        if (g_mic_bufs[i]) {
-            free(g_mic_bufs[i]);
-            g_mic_bufs[i] = NULL;
-        }
-        memset(&g_mic_hdrs[i], 0, sizeof(WAVEHDR));
+    if (g_mic_evt) {
+        // Wake any blocked reader before resetting the device.
+        SetEvent(g_mic_evt);
     }
-    waveInClose(g_hwi);
-    g_hwi = NULL;
+    if (g_hwi) {
+        waveInReset(g_hwi);
+        for (int i = 0; i < WIN_MIC_SLOTS; i++) {
+            if (g_mic_hdrs[i].dwFlags & WHDR_PREPARED) {
+                waveInUnprepareHeader(g_hwi, &g_mic_hdrs[i], sizeof(WAVEHDR));
+            }
+            if (g_mic_bufs[i]) {
+                free(g_mic_bufs[i]);
+                g_mic_bufs[i] = NULL;
+            }
+            memset(&g_mic_hdrs[i], 0, sizeof(WAVEHDR));
+        }
+        waveInClose(g_hwi);
+        g_hwi = NULL;
+    } else {
+        for (int i = 0; i < WIN_MIC_SLOTS; i++) {
+            if (g_mic_bufs[i]) {
+                free(g_mic_bufs[i]);
+                g_mic_bufs[i] = NULL;
+            }
+            memset(&g_mic_hdrs[i], 0, sizeof(WAVEHDR));
+        }
+    }
+    if (g_mic_evt) {
+        CloseHandle(g_mic_evt);
+        g_mic_evt = NULL;
+    }
+    g_mic_next = 0;
     g_mic_rpos = 0;
     g_mic_wpos = 0;
     g_mic_count = 0;
+    g_mic_err = 0;
 }
 
 int32_t tc_winaudio_mic_open(const char *source_name, int32_t sample_rate) {
@@ -325,21 +356,47 @@ int32_t tc_winaudio_mic_open(const char *source_name, int32_t sample_rate) {
     AcquireSRWLockExclusive(&g_mic_mu);
     close_mic_locked();
     InterlockedExchange(&g_mic_closing, 0);
-    MMRESULT rc = waveInOpen(&g_hwi, dev_id, &wfx, (DWORD_PTR)mic_cb, 0, CALLBACK_FUNCTION);
+
+    g_mic_evt = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_mic_evt) {
+        ReleaseSRWLockExclusive(&g_mic_mu);
+        return 0;
+    }
+    MMRESULT rc = waveInOpen(&g_hwi, dev_id, &wfx, (DWORD_PTR)g_mic_evt, 0, CALLBACK_EVENT);
     if (rc != MMSYSERR_NOERROR) {
         g_hwi = NULL;
+        close_mic_locked();
         ReleaseSRWLockExclusive(&g_mic_mu);
         return 0;
     }
     for (int i = 0; i < WIN_MIC_SLOTS; i++) {
         g_mic_bufs[i] = (int16_t *)calloc(WIN_MIC_CHUNK_SAMPLES, sizeof(int16_t));
         memset(&g_mic_hdrs[i], 0, sizeof(WAVEHDR));
+        if (!g_mic_bufs[i]) {
+            close_mic_locked();
+            ReleaseSRWLockExclusive(&g_mic_mu);
+            return 0;
+        }
         g_mic_hdrs[i].lpData = (LPSTR)g_mic_bufs[i];
         g_mic_hdrs[i].dwBufferLength = (DWORD)(WIN_MIC_CHUNK_SAMPLES * sizeof(int16_t));
-        waveInPrepareHeader(g_hwi, &g_mic_hdrs[i], sizeof(WAVEHDR));
-        waveInAddBuffer(g_hwi, &g_mic_hdrs[i], sizeof(WAVEHDR));
+        if (waveInPrepareHeader(g_hwi, &g_mic_hdrs[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR ||
+            waveInAddBuffer(g_hwi, &g_mic_hdrs[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            close_mic_locked();
+            ReleaseSRWLockExclusive(&g_mic_mu);
+            return 0;
+        }
     }
-    waveInStart(g_hwi);
+    g_mic_next = 0;
+    g_mic_rpos = 0;
+    g_mic_wpos = 0;
+    g_mic_count = 0;
+    g_mic_err = 0;
+    ResetEvent(g_mic_evt);
+    if (waveInStart(g_hwi) != MMSYSERR_NOERROR) {
+        close_mic_locked();
+        ReleaseSRWLockExclusive(&g_mic_mu);
+        return 0;
+    }
     ReleaseSRWLockExclusive(&g_mic_mu);
     return 1;
 }
@@ -347,9 +404,24 @@ int32_t tc_winaudio_mic_open(const char *source_name, int32_t sample_rate) {
 int32_t tc_winaudio_mic_read_f32(float *dst, int32_t cap) {
     if (!dst || cap <= 0) return 0;
     AcquireSRWLockExclusive(&g_mic_mu);
-    if (!g_hwi) {
+    if (!g_hwi || InterlockedCompareExchange(&g_mic_closing, 0, 0) != 0) {
         ReleaseSRWLockExclusive(&g_mic_mu);
         return -1;
+    }
+    drain_mic_headers_locked();
+    if (g_mic_count == 0 && !g_mic_err && g_mic_evt != NULL) {
+        HANDLE wait_evt = NULL;
+        if (DuplicateHandle(GetCurrentProcess(), g_mic_evt, GetCurrentProcess(), &wait_evt, SYNCHRONIZE, FALSE, 0)) {
+            ReleaseSRWLockExclusive(&g_mic_mu);
+            WaitForSingleObject(wait_evt, WIN_MIC_WAIT_MS);
+            CloseHandle(wait_evt);
+            AcquireSRWLockExclusive(&g_mic_mu);
+            if (!g_hwi || InterlockedCompareExchange(&g_mic_closing, 0, 0) != 0) {
+                ReleaseSRWLockExclusive(&g_mic_mu);
+                return -1;
+            }
+            drain_mic_headers_locked();
+        }
     }
     int32_t n = g_mic_count < cap ? g_mic_count : cap;
     for (int32_t i = 0; i < n; i++) {
@@ -357,8 +429,9 @@ int32_t tc_winaudio_mic_read_f32(float *dst, int32_t cap) {
         g_mic_rpos = (g_mic_rpos + 1) % WIN_MIC_RING_CAP;
     }
     g_mic_count -= n;
+    int32_t failed = (n == 0 && g_mic_err) ? 1 : 0;
     ReleaseSRWLockExclusive(&g_mic_mu);
-    return n;
+    return failed ? -1 : n;
 }
 
 int32_t tc_winaudio_mic_close(void) {
