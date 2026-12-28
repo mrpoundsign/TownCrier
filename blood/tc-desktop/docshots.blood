@@ -1,0 +1,1165 @@
+namespace tc_desktop
+
+// Deterministic headless documentation screenshot suite (Wave 3C).
+// Captures all 33 canonical Go docshot names + settings-plugins-curated.png
+// (34 total PNGs) at 1280x880 (and 860x514 for live-popout.png) via image.png_encode.
+
+pub fn docshot_canonical_names() -> Vec<str> {
+    [
+        "dashboard"
+        "viewers"
+        "viewer-mod-modal"
+        "logs-live"
+        "logs-search"
+        "live-popout"
+        "bot-actions"
+        "bot-action-edit"
+        "bot-commands-voice"
+        "bot-triggers-timers"
+        "bot-queues-vars"
+        "bot-obs"
+        "bot-test-results"
+        "bot-var-edit"
+        "bot-vars-helper"
+        "settings-general"
+        "settings-search"
+        "settings-platform-twitch"
+        "settings-rules-safety"
+        "settings-tts-audio"
+        "settings-tts-hardware"
+        "settings-tts-voice-blender"
+        "settings-audio-input"
+        "settings-audio-output"
+        "settings-audio-sounds"
+        "settings-speech-recognition"
+        "settings-voice-subtitles"
+        "settings-translation"
+        "settings-obs-overlays"
+        "settings-event-logs"
+        "settings-backups"
+        "settings-plugins"
+        "settings-plugins-curated"
+        "template-help-modal"
+    ]
+}
+
+priv fn docshots_plugin_overlay_widgets() -> Vec<tc_ws.PluginOverlayWidget> {
+    [
+        tc_ws.PluginOverlayWidget {
+            key: "plugin:com.github.mrpoundsign.hypebar:meter"
+            plugin_uuid: "com.github.mrpoundsign.hypebar"
+            plugin_name: "Hype Bar Overlay"
+            widget_id: "meter"
+            name: "Hype Meter"
+            description: "Live community hype progress bar"
+            entry_asset: "meter.html"
+            default_x: 68.0
+            default_y: 8.0
+            default_w: 28.0
+            default_h: 22.0
+            min_w: 15.0
+            min_h: 10.0
+            default_visible: true
+            supports_host_theme: true
+            style_schema: [
+                tc_ws.PluginOverlayWidgetField { key: "bar_color", label: "Bar Color", field_type: "color", default_val: "#38bdf8" }
+                tc_ws.PluginOverlayWidgetField { key: "show_pct", label: "Show Percentage", field_type: "bool", default_val: "true" }
+                tc_ws.PluginOverlayWidgetField {
+                    key: "mode"
+                    label: "Fill Style"
+                    field_type: "select"
+                    default_val: "fill"
+                    options: [
+                        tc_ws.PluginOverlaySelectOption { label: "Fill", value: "fill" }
+                        tc_ws.PluginOverlaySelectOption { label: "Pulse", value: "pulse" }
+                    ]
+                }
+                tc_ws.PluginOverlayWidgetField { key: "reset_btn", label: "Reset Meter", field_type: "button" }
+            ]
+        }
+    ]
+}
+
+priv fn docshots_curated_catalog() -> Vec<tc_pluginhost.CuratedRelease> {
+    [
+        tc_pluginhost.CuratedRelease {
+            uuid: "com.github.mrpoundsign.crowddj"
+            name: "CrowdDJ Companion"
+            version: "1.3.0"
+            platform: "windows-amd64"
+            url: "https://github.com/mrpoundsign/TownCrier-Plugins/releases/download/v1.3.0/crowddj-windows-amd64.zip"
+            sha256: "8f4b2c1d9e0a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c"
+            description: "Viewer song request queue, Spotify/YouTube playback bridge, and OBS Now-Playing widget."
+            author: "mrpoundsign"
+            homepage: "https://github.com/mrpoundsign/CrowdDJ"
+        }
+        tc_pluginhost.CuratedRelease {
+            uuid: "com.github.mrpoundsign.hypebar"
+            name: "Hype Bar Overlay"
+            version: "1.1.0"
+            platform: "wasm"
+            url: "https://github.com/mrpoundsign/TownCrier-Plugins/releases/download/v1.1.0/hypebar.wasm"
+            sha256: "3a9f8c7d6e5b4a3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c"
+            description: "Sandboxed WASM community hype meter and sub-goal progress bar overlay for OBS."
+            author: "mrpoundsign"
+            homepage: "https://github.com/mrpoundsign/TownCrier-Plugins"
+        }
+        tc_pluginhost.CuratedRelease {
+            uuid: "com.github.mrpoundsign.streampoll"
+            name: "Stream Poll & Predictions"
+            version: "1.0.4"
+            platform: "wasm"
+            url: "https://github.com/mrpoundsign/TownCrier-Plugins/releases/download/v1.0.4/streampoll.wasm"
+            sha256: "5c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d"
+            description: "Run multi-platform chat polls across Twitch, YouTube, Kick, and TikTok with live tally overlays."
+            author: "mrpoundsign"
+            homepage: "https://github.com/mrpoundsign/TownCrier-Plugins"
+        }
+        tc_pluginhost.CuratedRelease {
+            uuid: "com.github.mrpoundsign.discordbridge"
+            name: "Discord Webhook Alerts"
+            version: "2.1.0"
+            platform: "wasm"
+            url: "https://github.com/mrpoundsign/TownCrier-Plugins/releases/download/v2.1.0/discordbridge.wasm"
+            sha256: "7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f"
+            description: "Post go-live announcements, stream milestones, and clip summaries to Discord webhooks."
+            author: "mrpoundsign"
+            homepage: "https://github.com/mrpoundsign/TownCrier-Plugins"
+        }
+    ]
+}
+
+priv fn docshots_rich_test_run() -> tc_bot.TestRunResult {
+    let args: Map<str, str> = Map.new()
+    args.insert("platform", "twitch")
+    args.insert("user", "Mod_Alex")
+    args.insert("displayName", "Mod_Alex")
+    args.insert("arg0", "@SorenDev")
+    args.insert("targetUser", "SorenDev")
+
+    let st1_child = tc_bot.StepTrace {
+        index: 2u64
+        depth: 1u64
+        action_id: "act-add-streamer"
+        action_name: "Add Verified Streamer"
+        kind: "obs_source_visibility"
+        summary: "OBS Source Visibility"
+        detail: "[Gaming] \"VIP Shoutout Banner\" -> show"
+        status: .Ok
+        duration_ms: 2
+    }
+    let st1 = tc_bot.StepTrace {
+        index: 1u64
+        depth: 0u64
+        action_id: "act-add-streamer"
+        action_name: "Add Verified Streamer"
+        kind: "if_else"
+        summary: "If / Else Condition (%lookupExists% == true)"
+        detail: "\"true\" == \"true\" -> true (Then: 1 step)"
+        status: .Ok
+        duration_ms: 11
+        children: [st1_child.clone()]
+    }
+    let st2 = tc_bot.StepTrace {
+        index: 3u64
+        depth: 0u64
+        action_id: "act-add-streamer"
+        action_name: "Add Verified Streamer"
+        kind: "set_var"
+        summary: "Set Variable (global.vip_streamers)"
+        detail: "list_add_unique \"SorenDev\" -> [\"PixelKnight\",\"MiraK\",\"SorenDev\"]"
+        status: .Ok
+        duration_ms: 5
+    }
+
+    tc_bot.TestRunResult {
+        action_id: "act-add-streamer"
+        action_name: "Add Verified Streamer"
+        status: "completed"
+        duration_ms: 18
+        input_args: args
+        steps: [st1.clone(), st1_child.clone(), st2.clone()]
+        step_tree: [st1, st2]
+        var_changes: [
+            tc_bot.VarChange {
+                scope: "global"
+                key: "vip_streamers"
+                kind: "list"
+                before: "[\"PixelKnight\",\"MiraK\"]"
+                after: "[\"PixelKnight\",\"MiraK\",\"SorenDev\"]"
+                deleted: false
+                sensitive: false
+            }
+            tc_bot.VarChange {
+                scope: "session"
+                key: "webhook_secret"
+                kind: "string"
+                before: "whsec_old_1234"
+                after: "whsec_new_5678"
+                deleted: false
+                sensitive: true
+            }
+        ]
+    }
+}
+
+pub fn new_docshots_state() -> DesktopState {
+    let s = DesktopState {}
+    s.win_width = 1280.0
+    s.win_height = 880.0
+    s.available_voices = voice_list()
+    s.session.config.base.global_chat_rules.default_voice = "supertonic:f1"
+    s.default_speed = 1.0
+    s.default_pitch = 0.0
+    s.tts_mode = .AlwaysOn
+    s.session.tts_enabled = true
+    s.volume = 0.85
+
+    // Audio Output & Microphone Input
+    s.audio_ok = true
+    s.audio_status = "Audio: VB-Cable Input (VB-Audio Virtual Cable)"
+    s.audio_sinks = [
+        "VB-Cable Input (VB-Audio Virtual Cable)"
+        "Speakers (Realtek High Definition Audio)"
+    ]
+    s.selected_sink_idx = 0u64
+    s.selected_sink = "VB-Cable Input (VB-Audio Virtual Cable)"
+    s.preset_idx = 2u64
+    s.preset_preview_info = "Synthesized gentle_chime (44.1 kHz · 340 ms) -> VB-Cable Input"
+
+    s.mic_muted = false
+    s.mic_sources = [
+        "Shure MV7 USB Microphone"
+        "SteelSeries Arctis Mic"
+    ]
+    s.selected_mic_idx = 0u64
+    s.selected_mic = "Shure MV7 USB Microphone"
+    s.mic_level = 0.68
+    s.mic_db = -18.0
+    s.mic_vad_speaking = true
+    s.mic_status = "Mic: listening — Shure MV7 USB Microphone (16 kHz)"
+    s.vad_mode_idx = 1u64
+    s.vad_threshold_db = -34.0
+    s.vad_duck_level = 0.20
+    s.vad_hangover_ms = 600.0
+
+    // TTS Hardware Presets, Voice Blender & Offline Models
+    s.hardware_preset_id = tc_tts.PRESET_FAST_LEAN
+    s.tts_installed_models = ["supertonic", "kokoro"]
+    s.favorite_voices = ["af_bella", "supertonic:f1"]
+    s.blend_a_voice = "af_bella"
+    s.blend_b_voice = "am_adam"
+    s.blend_ratio = 0.30
+    s.custom_blends = [
+        tc_remote.CustomVoiceBlend {
+            id: "kokoro_blend:warm_narrator"
+            name: "Warm Narrator"
+            family: "kokoro"
+            voice_a: "af_bella"
+            voice_b: "am_adam"
+            weight_b: 0.30
+            gender: "f"
+        }
+        tc_remote.CustomVoiceBlend {
+            id: "supertonic_blend:calm_co_host"
+            name: "Calm Co-Host"
+            family: "supertonic"
+            voice_a: "supertonic:f1"
+            voice_b: "supertonic:m2"
+            weight_b: 0.35
+            gender: "n"
+        }
+    ]
+
+    // LAN GPU Worker & Local ONNX
+    s.session.config.remote.enabled = true
+    s.remote_ok = true
+    s.remote_url = "http://192.168.86.125:8770"
+    s.remote_status = "LAN GPU: NVIDIA RTX 4070 (89 voices · 14 ms RTT)"
+    s.local_sherpa_enabled = true
+    s.local_sherpa_ready = true
+    s.local_sherpa_status = "Local ONNX: Supertonic INT8 + Kokoro FP32 ready"
+
+    // Local Overlay / Control HTTP Server — TOKENLESS localhost default (#277)
+    s.server_ok = true
+    s.server_port = 8765u16
+    s.server_port_input = "8765"
+    s.server_bind_host = "127.0.0.1"
+    s.overlay_url_host = "127.0.0.1"
+    s.server_url = "http://127.0.0.1:8765"
+    s.lan_ips = ["127.0.0.1", "192.168.86.42"]
+    s.reveal_lan_ips = false
+    s.control_api_enabled = true
+    s.overlay_token = ""
+    s.api_bearer_token = ""
+    s.overlay_mode = "unified"
+    s.tts_overlay_enabled = true
+    s.chat_overlay_enabled = true
+    s.subtitles_overlay_enabled = true
+    s.unified_overlay_width = 1920
+    s.unified_overlay_height = 1080
+    s.unified_w_input = "1920"
+    s.unified_h_input = "1080"
+    s.plugin_overlay_widgets = docshots_plugin_overlay_widgets()
+    s.unified_layout = tc_ws.default_unified_layout(s.plugin_overlay_widgets.view_of())
+
+    // Currently Speaking & Speech Queue
+    s.is_speaking = true
+    s.speak_progress = 0.62
+    s.vu_level = 0.58
+    s.current_user = "TheRealPixelKnight_TTV"
+    s.current_text = "\"That boss fight comeback was unreal!\""
+    s.current_voice = "af_bella"
+    let _ = s.session.queue.enqueue(tc_queue.SpeechItem {
+        id: "q-ev-1"
+        platform: "youtube"
+        user: "SorenDev"
+        text: "Super Chat ($10 USD): Cleanest boss rush run all week, keep pushing!"
+        voice_id: "supertonic:m2"
+        speed: 0.95
+        priority: 0
+        is_paid_event: true
+    })
+    let _ = s.session.queue.enqueue(tc_queue.SpeechItem {
+        id: "q-ev-2"
+        platform: "twitch"
+        user: "MiraK"
+        text: "Wait did that parry actually frame-cancel the laser?!"
+        voice_id: "supertonic:f2"
+        speed: 1.10
+        priority: 1
+        is_paid_event: false
+    })
+
+    // Session Totals & Footer Status
+    s.total_bits = 500
+    s.total_diamonds = 5
+    s.total_usd = 10
+    s.total_subs = 1
+    s.total_follows = 1
+    s.status_text = "Monitoring Twitch (#pixelstreamer), YouTube, and Kick · Ready."
+
+    // Platforms (Twitch, YouTube, Kick, TikTok)
+    s.platforms = default_platforms_from_cfg(DesktopPersistedConfig {})
+    s.platforms[0].channel = "pixelstreamer"
+    s.platforms[0].username = "PixelStreamer"
+    s.platforms[0].connected = true
+    s.platforms[0].conn_state = 2u8
+    s.platforms[0].status_text = "Connected (#pixelstreamer)"
+    s.platforms[0].tpl_sub = "{user} just resubscribed for {months} months! {message}"
+    s.platforms[0].tpl_cheer = "{user} cheered {amount} bits! {message}"
+    s.platforms[0].tpl_raid = "{user} raided with {count} viewers!"
+    s.platforms[0].tpl_follow = "Thanks for following, {user}!"
+
+    s.platforms[1].channel = "@PixelStreamer"
+    s.platforms[1].connected = true
+    s.platforms[1].conn_state = 2u8
+    s.platforms[1].status_text = "Connected (@PixelStreamer)"
+
+    s.platforms[2].channel = "pixelstreamer"
+    s.platforms[2].connected = true
+    s.platforms[2].conn_state = 2u8
+    s.platforms[2].status_text = "Connected (pixelstreamer)"
+
+    s.platforms[3].channel = "@pixelstreamer"
+    s.platforms[3].connected = false
+    s.platforms[3].conn_state = 1u8
+    s.platforms[3].status_text = "Waiting for live"
+
+    // Safety & Bots
+    s.ignore_broadcaster = true
+    s.allow_bot_overrides = ["CommandCenterModerator"]
+    s.session.config.base.global_chat_rules.blocked_words = ["free followers", "buy viewers", "promo link"]
+    s.netguard_url = "http://169.254.169.254/latest/meta-data/"
+    s.netguard_result = "Blocked: link-local metadata IPv4 (169.254.169.254) rejected by SSRF Netguard"
+
+    // Speech Recognition & Multi-Language Subtitles
+    s.stt_enabled = true
+    s.stt_subtitles_enabled = true
+    s.stt_voice_commands_enabled = true
+    s.stt_model_family = "whisper_small"
+    s.stt_compute_device = "igpu"
+    s.stt_cpu_threads = 4
+    s.stt_local_fallback = true
+    s.stt_threshold_db = -36.0
+    s.stt_pause_idx = 1u64
+    s.stt_spoken_langs = "en"
+    s.stt_vocab_terms = "TownCrier, OBS, PixelKnight, Supertonic, CrowdDJ"
+    s.vad_installed = true
+    s.stt_installed_models = ["whisper_small"]
+    s.detected_gpus = ["AMD Radeon(TM) Graphics (iGPU)", "NVIDIA GeForce RTX 4070 (dGPU)"]
+    s.stt_status_state = "ready"
+    s.stt_status_detail = "Ready · 142 ms"
+    s.stt_history = [
+        SttHistoryRow { time_str: "14:41:45", text: "Hey Crier, zoom in!", decode_ms: 142 }
+        SttHistoryRow { time_str: "14:41:12", text: "Let's try that boss phase one more time!", decode_ms: 118 }
+    ]
+    s.subtitle_target_langs = ["en", "es", "ja"]
+    s.active_subtitle = ""
+
+    // Auto-Translation
+    s.trans_enabled = true
+    s.target_lang_idx = 0u64
+    s.trans_routing_idx = 0u64
+    s.trans_use_lan = true
+    s.trans_use_deepl = true
+    s.trans_use_ollama = false
+    s.trans_use_google = false
+    s.trans_use_libre = false
+    s.detect_sample = "¡Qué jugada tan increíble!"
+    s.trans_result = "What an incredible play! (es -> en · LAN gemma4:12b · 84 ms)"
+
+    // Event Logs, STT Logging & Live Log Presets
+    s.log_enabled = true
+    s.log_stt = true
+    s.log_stt_when_offline = false
+    s.coalesce_stt = true
+    s.log_show_stt = false
+    s.log_retention_days = 30
+    s.log_total_rows = 128
+    s.avatar_cache_files = 14u64
+    s.avatar_cache_bytes = 2_411_724u64
+    s.live_log_presets = [
+        tc_ws.LiveLogPreset {
+            id: "default-latest-session"
+            name: "Latest Session"
+            session_mode: "latest"
+            hide_bots: true
+            show_summary: true
+            show_chat_input: true
+            show_stt: true
+            platform: ""
+            event_type: "All Types"
+            outcome: "All Statuses"
+            chat_scale: 100
+        }
+        tc_ws.LiveLogPreset {
+            id: "default-all-events"
+            name: "All Events"
+            session_mode: "all"
+            hide_bots: true
+            show_summary: true
+            platform: ""
+            event_type: "All Types"
+            outcome: "All Statuses"
+            chat_scale: 100
+        }
+        tc_ws.LiveLogPreset {
+            id: "preset-alerts-paid"
+            name: "Alerts & Paid Only"
+            session_mode: "latest"
+            hide_bots: true
+            show_summary: true
+            platform: ""
+            event_type: "Alerts Only"
+            outcome: "All Statuses"
+            chat_scale: 115
+        }
+    ]
+    s.chat_overlay_behavior.preset_id = "default-latest-session"
+    s.chat_overlay_behavior.show_summary = true
+    s.chat_overlay_behavior.fade_seconds = 30
+
+    // Viewers Directory (5 representative profiles)
+    s.viewers = [
+        ViewerRow {
+            user: "TheRealPixelKnight_TTV"
+            platform: "twitch"
+            voice: "af_bella"
+            pitch_st: 0
+            muted: false
+            messages: 24
+            speed_override: 1.05
+            spoken_nickname: "PixelKnight"
+            linked_group: "pixelknight"
+        }
+        ViewerRow {
+            user: "SorenDev"
+            platform: "youtube"
+            voice: "supertonic:m2"
+            pitch_st: -1
+            muted: false
+            messages: 15
+            speed_override: 0.95
+        }
+        ViewerRow {
+            user: "CommandCenterModerator"
+            platform: "kick"
+            voice: "am_adam"
+            pitch_st: 0
+            muted: false
+            messages: 31
+            speed_override: 1.0
+            always_allow: true
+        }
+        ViewerRow {
+            user: "MiraK"
+            platform: "twitch"
+            voice: "supertonic:f2"
+            pitch_st: 1
+            muted: false
+            messages: 19
+            speed_override: 1.10
+            spoken_nickname: "Mira"
+        }
+        ViewerRow {
+            user: "spam_troll_99"
+            platform: "twitch"
+            voice: "supertonic:m1"
+            pitch_st: 0
+            muted: true
+            messages: 3
+            speed_override: 1.0
+        }
+    ]
+
+    // Deterministic Activity Feed (includes STT transcript row filtered out on Dashboard, visible in Logs Search)
+    s.feed = [
+        FeedEntry {
+            id: "doc-ev-8"
+            time_str: "14:41:50"
+            platform: "twitch"
+            user: "TheRealPixelKnight_TTV"
+            user_id: "u-alex"
+            text: "That boss fight comeback was unreal!"
+            voice: "af_bella"
+            is_paid: false
+            status: "Speaking"
+            kind: "message"
+        }
+        FeedEntry {
+            id: "doc-stt-1"
+            time_str: "14:41:38"
+            platform: "stt"
+            user: ""
+            text: "Let's try that boss phase one more time!"
+            translated_text: "[ES] ¡Intentemos esa fase del jefe una vez más!  ·  [FR] Essayons encore cette phase du boss !"
+            voice: ""
+            is_paid: false
+            status: "STT"
+            kind: "stt"
+            outcome_detail: "en · 142ms"
+        }
+        FeedEntry {
+            id: "doc-ev-7"
+            time_str: "14:41:25"
+            platform: "youtube"
+            user: "CyberpunkSynthwaveDev"
+            user_id: "u-devon"
+            text: "Voice zoom command timed right on the finisher was comedy gold."
+            voice: "supertonic:m3"
+            is_paid: false
+            status: "Spoken"
+            kind: "message"
+        }
+        FeedEntry {
+            id: "doc-ev-6"
+            time_str: "14:41:00"
+            platform: "tiktok"
+            user: "YukiPixel"
+            user_id: "u-yuki"
+            text: "Sent 5x Galaxy Rose!"
+            badge: "GIFT"
+            voice: "supertonic:f3"
+            is_paid: true
+            status: "Spoken"
+            kind: "gift"
+        }
+        FeedEntry {
+            id: "doc-ev-5"
+            time_str: "14:40:30"
+            platform: "kick"
+            user: "CommandCenterModerator"
+            user_id: "u-neon"
+            text: "Remember to hydrate! Sound mix is super crisp today."
+            voice: "am_adam"
+            is_paid: false
+            status: "Spoken"
+            kind: "message"
+        }
+        FeedEntry {
+            id: "doc-ev-4"
+            time_str: "14:39:45"
+            platform: "twitch"
+            user: "CountessVonStreamington"
+            user_id: "u-kaia"
+            text: "Subscribed at Tier 1 (6 months)!"
+            badge: "SUB"
+            voice: "af_bella"
+            is_paid: true
+            status: "Spoken"
+            kind: "sub"
+        }
+        FeedEntry {
+            id: "doc-ev-3"
+            time_str: "14:39:00"
+            platform: "twitch"
+            user: "MateoGG"
+            user_id: "u-mateo"
+            text: "¡Qué jugada tan increíble!"
+            translated_text: "What an incredible play!"
+            badge: "ES->EN"
+            voice: "supertonic:m1"
+            is_paid: false
+            status: "Spoken"
+            kind: "message"
+        }
+        FeedEntry {
+            id: "doc-ev-2"
+            time_str: "14:38:30"
+            platform: "youtube"
+            user: "SorenDev"
+            user_id: "u-soren"
+            text: "Cleanest boss rush run all week, keep pushing!"
+            badge: "SUPER CHAT"
+            voice: "supertonic:m2"
+            is_paid: true
+            status: "Spoken"
+            kind: "super_chat"
+        }
+        FeedEntry {
+            id: "doc-ev-1"
+            time_str: "14:38:00"
+            platform: "twitch"
+            user: "MiraK"
+            user_id: "u-mira"
+            text: "Wait did that parry actually frame-cancel the laser?!"
+            voice: "supertonic:f2"
+            is_paid: false
+            status: "Spoken"
+            kind: "message"
+        }
+        FeedEntry {
+            id: "doc-ev-13"
+            time_str: "14:37:30"
+            platform: "twitch"
+            user: "KairoVFX"
+            user_id: "u-kairo"
+            text: "Check out my promo link for free followers!"
+            voice: ""
+            is_paid: false
+            status: "Muted"
+            kind: "message"
+        }
+        FeedEntry {
+            id: "doc-ev-9"
+            time_str: "14:35:30"
+            platform: "twitch"
+            user: "HaruSynth"
+            user_id: "u-haru"
+            text: "Cheer500 Hype for the final stage attempt!"
+            badge: "500 BITS"
+            voice: "supertonic:m1"
+            is_paid: true
+            status: "Spoken"
+            kind: "cheer"
+        }
+    ]
+
+    // Bot Studio: Grouped Actions, Commands, Voice Triggers, Event Triggers, Timers, Vars & OBS
+    s.actions = [
+        ActionItem {
+            id: "act-add-streamer"
+            name: "Add Verified Streamer"
+            group: "Community & Shoutouts"
+            queue_id: "default"
+            enabled: true
+            steps: [
+                PersistedActionStep { kind: "plugin_action", target: "twitch:lookup_user", text: "%targetUser%", value: "3000" }
+                PersistedActionStep { kind: "if_condition", target: "%lookupExists%", text: "==", value: "true" }
+                PersistedActionStep { kind: "set_var", target: "vip_streamers", text: "global", value: "%lookupUser%" }
+                PersistedActionStep { kind: "send_chat", target: "twitch", text: "Added @%lookupDisplayName% to VIP shoutouts!" }
+            ]
+        }
+        ActionItem {
+            id: "act-sub-celebration"
+            name: "New Sub Celebration"
+            group: "Community & Shoutouts"
+            queue_id: "default"
+            enabled: true
+            steps: [
+                PersistedActionStep { kind: "inc_var", target: "session_subs", value: "1" }
+                PersistedActionStep { kind: "obs_source_visibility", target: "Confetti Overlay", text: "Gaming", value: "show" }
+                PersistedActionStep { kind: "send_chat", target: "twitch", text: "Welcome %user% to the Pixel Crew! Sub #%session_subs%" }
+            ]
+        }
+        ActionItem {
+            id: "act-zoom-drama"
+            name: "Zoom Dramatic Camera"
+            group: "OBS & Scenes"
+            queue_id: "default"
+            enabled: true
+            steps: [
+                PersistedActionStep { kind: "obs_zoom", target: "Webcam", text: "Gaming", value: "1.6" }
+                PersistedActionStep { kind: "delay", target: "Hold dramatic zoom", value: "2500" }
+                PersistedActionStep { kind: "obs_zoom", target: "Webcam", text: "Gaming", value: "1.0" }
+                PersistedActionStep { kind: "speak_tts", target: "supertonic:m4", text: "Zooming in for maximum drama!", value: "1.0" }
+            ]
+        }
+        ActionItem {
+            id: "act-brb-switch"
+            name: "BRB Scene Switch"
+            group: "OBS & Scenes"
+            queue_id: "concurrent"
+            enabled: true
+            steps: [
+                PersistedActionStep { kind: "obs_scene", target: "Be Right Back" }
+                PersistedActionStep { kind: "obs_mute", target: "Shure MV7", value: "true" }
+                PersistedActionStep { kind: "speak_tts", target: "supertonic:f1", text: "Stepping away for two minutes!", value: "1.0" }
+            ]
+        }
+    ]
+    s.selected_action_idx = 0u64
+    sync_bot_engine_from_state(mut s)
+    s.bot_trace = [
+        "[ok] platform_action: [twitch] \"SorenDev\" -> exists=true (11ms)"
+        "[ok] if_else: \"true\" == \"true\" -> Then branch (1ms)"
+        "[ok] set_var: global.vip_streamers += \"SorenDev\" (2ms)"
+        "[ok] send_chat: [twitch] \"Added @SorenDev to VIP shoutouts!\" (4ms)"
+    ]
+    s.bot_test_result = .Some(docshots_rich_test_run())
+
+    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-lurk", trigger: "!lurk", action_id: "act-sub-celebration", cooldown_ms: 5000 })
+    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-so", trigger: "!so", action_id: "act-add-streamer", cooldown_ms: 10000 })
+    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-discord", trigger: "!discord", action_id: "act-brb-switch", cooldown_ms: 15000 })
+
+    s.session.voice_triggers = [
+        tc_stt.VoiceTrigger { id: "vc-zoom", phrase: "zoom in", action_id: "act-zoom-drama", cooldown_ms: 5000 }
+        tc_stt.VoiceTrigger { id: "vc-brb", phrase: "be right back", action_id: "act-brb-switch", cooldown_ms: 10000 }
+        tc_stt.VoiceTrigger { id: "vc-mute", phrase: "mute my mic", action_id: "act-brb-switch", cooldown_ms: 3000 }
+    ]
+    s.voice_test_input = "Hey Crier, zoom in!"
+    s.voice_test_result = "Matched 'zoom in' -> Zoom Dramatic Camera (142 ms)"
+
+    s.bot_triggers = [
+        PersistedTrigger {
+            id: "trig-sub"
+            kind: "platform_event"
+            platform: "twitch"
+            event_type: "sub"
+            pattern: ""
+            action_id: "act-sub-celebration"
+            enabled: true
+        }
+        PersistedTrigger {
+            id: "trig-superchat"
+            kind: "platform_event"
+            platform: "youtube"
+            event_type: "super_chat"
+            pattern: ">= $5"
+            action_id: "act-zoom-drama"
+            enabled: true
+        }
+        PersistedTrigger {
+            id: "trig-obs-scene"
+            kind: "obs_event"
+            platform: "all"
+            event_type: "scene_changed"
+            pattern: "Just Chatting"
+            action_id: "act-brb-switch"
+            enabled: true
+        }
+    ]
+    s.new_trigger_kind = "platform_event"
+    s.new_trigger_platform = "twitch"
+    s.new_trigger_event = "cheer"
+    s.new_trigger_pattern = ">= 500"
+
+    s.timers = [
+        TimerItem { name: "Discord & Community Reminder", action_id: "act-sub-celebration", interval_sec: 900, enabled: true, ticks: 3u64 }
+        TimerItem { name: "Hydration Check", action_id: "act-zoom-drama", interval_sec: 1800, enabled: true, ticks: 2u64 }
+    ]
+
+    s.session.bot_engine.global_vars.insert("session_subs", "14")
+    s.session.bot_engine.global_vars.insert("shoutout_count", "42")
+    s.session.bot_engine.global_vars.insert("current_goal", "Boss Rush No-Hit")
+    s.session.bot_engine.global_vars.insert("hype_streak", "3")
+    s.session.bot_engine.global_vars.insert("vip_streamers", "[\"PixelKnight\",\"MiraK\"]")
+
+    s.obs_connected = true
+    s.obs_host = "127.0.0.1"
+    s.obs_port = 4455u16
+    s.obs_port_text = "4455"
+    s.obs_status = "Connected · OBS 31.0.2 (127.0.0.1:4455)"
+    s.obs_scenes = ["Gaming", "Just Chatting", "Be Right Back", "Starting Soon", "Ending"]
+    s.obs_scene = "Gaming"
+    s.obs_inputs = ["Shure MV7", "TownCrier TTS", "Desktop Audio", "Game Capture"]
+    s.obs_mic_input = "Shure MV7"
+    s.obs_tts_input = "TownCrier TTS"
+    s.obs_streaming = true
+    s.obs_recording = false
+    s.obs_mic_sync_enabled = true
+
+    // Plugins (Discovered + Curated Catalog)
+    s.discovered_plugins = [
+        tc_pluginhost.DiscoveredPlugin {
+            id: "com.github.mrpoundsign.crowddj"
+            name: "CrowdDJ Companion"
+            version: "1.2.0"
+            backend: "native"
+            dir_path: "plugins/native/crowddj"
+            has_binary: true
+            sha256_hex: "8f4b2c1d9e0a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c"
+            trusted: false
+            status: "Awaiting Approval"
+        }
+        tc_pluginhost.DiscoveredPlugin {
+            id: "com.github.mrpoundsign.hypebar"
+            name: "Hype Bar Overlay"
+            version: "1.1.0"
+            backend: "wasm"
+            dir_path: "plugins/wasm/hypebar.wasm"
+            has_binary: true
+            sha256_hex: "3a9f8c7d6e5b4a3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c"
+            trusted: true
+            status: "Trusted"
+        }
+    ]
+    s.plugin_running.insert("com.github.mrpoundsign.hypebar", true)
+    s.plugin_runtime_detail.insert("com.github.mrpoundsign.hypebar", "WASM sandbox active · 1 overlay widget")
+    s.plugin_kv_key = "hype_goal"
+    s.plugin_kv_val = "500"
+    s.plugin_kv_saved = "500"
+    s.curated_plugins = docshots_curated_catalog()
+    s.curated_status = "Verified Ed25519 signature · 4 curated plugins available"
+
+    s
+}
+
+pub fn new_docshots_popout_state(s: DesktopState) -> PopoutState {
+    let preset = tc_ws.resolve_active_preset(s.live_log_presets.view_of(), "default-latest-session")
+    let entries: Vec<tc_ws.OverlayFeedItem> = []
+    for r in s.feed {
+        if (std.text.ascii_lower_str(r.platform.trim()) == "stt") { continue }
+        entries.push(feed_entry_to_overlay_item(r))
+    }
+    PopoutState {
+        preset: preset
+        entries: entries
+        server_port: 8765u16
+        overlay_token: ""
+        status: "Live · 127.0.0.1:8765"
+    }
+}
+
+priv fn write_window_png_from_fb(
+    mut sh: ui.Window,
+    out_dir: str,
+    name: str,
+    width: u64,
+    height: u64,
+    us: u64,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let nbytes = width * height * 4u64
+    let px: buf<u8> = std.buf.filled<u8>(nbytes, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+        sh.read_pixels(mut dst)
+    }
+    smoke_print("SCREENSHOT_DIAG: ${name} (${width}x${height}) quads=${sh.core.fb.quads.len()} runs=${sh.core.fb.runs.len()} strokes=${sh.core.fb.strokes.len()} us=${us} got=${got}")
+    if (got != nbytes) {
+        smoke_print("SCREENSHOT_READ_FAIL: ${name} got=${got} expected=${nbytes}")
+        return false
+    }
+    let total_px = width * height
+    let rgba: Vec<u8> = Vec.with_capacity(nbytes)
+    for i: u64 in 0..total_px {
+        let off = i * 4u64
+        // BGRA -> RGBA (opaque alpha for clean screenshot PNGs)
+        rgba.push(px[off + 2u64])
+        rgba.push(px[off + 1u64])
+        rgba.push(px[off + 0u64])
+        rgba.push(255u8)
+    }
+    let img = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: rgba }
+    let png_bytes = image.png_encode(img) catch {
+        _ => {
+            smoke_print("SCREENSHOT_ENCODE_FAIL: ${name}")
+            return false
+        }
+    }
+    let path = "${out_dir}/${name}.png"
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path, png_bytes)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match (wr) {
+        .Ok(()) => {
+            smoke_print("SCREENSHOT_OK: ${path} (${px[2u64]},${px[1u64]},${px[0u64]})")
+            true
+        }
+        .Err(_) => {
+            smoke_print("SCREENSHOT_WRITE_FAIL: ${path}")
+            false
+        }
+    }
+}
+
+priv fn save_settings_scrolled_png(
+    mut sh: ui.Window,
+    mut s: DesktopState,
+    out_dir: str,
+    name: str,
+    width: u64,
+    height: u64,
+    card_key: str,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let w = ui.Scene.open<DesktopMsg>(4096, width.to_f32(), height.to_f32())
+    defer w.close()
+    let _ = w.step_host_with(s, mut sh, draw_desktop)
+    let scroll_id = ui.key("root").child("shell").child("body").child("set_split").child("set_scroll")
+    let card_id = scroll_id.child(card_key)
+    if (w.rect_of(scroll_id) is .Some(sr)) {
+        if (w.rect_of(card_id) is .Some(cr)) {
+            let dy = cr.y - sr.y
+            if (dy > 1.0) {
+                w.input_with(
+                    mut s,
+                    .Wheel { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5, dy: dy, precise: true },
+                    draw_desktop,
+                ) { mut _st, move _msg, move cmds => move cmds }
+                let _ = w.step_host_with(s, mut sh, draw_desktop)
+            }
+            smoke_print("SCREENSHOT_SCROLL: ${name} card=${card_key} dy=${dy.to_i32()} scroll_y=${w.scroll_of(scroll_id).to_i32()}")
+        }
+    }
+    let us = sh.flush_sync(w.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+    write_window_png_from_fb(mut sh, out_dir, name, width, height, us)
+}
+
+priv fn save_popout_shot_png(
+    s: PopoutState,
+    out_dir: str,
+    name: str,
+    width: u64,
+    height: u64,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let sh = ui.Window.open(
+        width.to_f32(),
+        height.to_f32(),
+        "TownCrier-popout-shot",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+    )
+    if (!sh.is_open()) {
+        smoke_print("SCREENSHOT_FAIL: popout headless window failed to open")
+        return false
+    }
+    defer sh.close()
+    let w = ui.Scene.open<PopoutMsg>(2048, width.to_f32(), height.to_f32())
+    defer w.close()
+    let _ = w.step_host_with(s, mut sh, draw_popout_window)
+    let us = sh.flush_sync(w.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+    write_window_png_from_fb(mut sh, out_dir, name, width, height, us)
+}
+
+pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Stdio,
+} {
+    let _ = persisted
+    let _ = std.sys.Fs.make_dir_all(out_dir) catch { _ => () }
+    let width: u64 = 1280u64
+    let height: u64 = 880u64
+    let sh = ui.Window.open(
+        width.to_f32(),
+        height.to_f32(),
+        "TownCrier-docshots",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+    )
+    if (!sh.is_open()) {
+        smoke_print("SCREENSHOT_FAIL: headless window failed to open")
+        return 2u8
+    }
+    defer sh.close()
+
+    let ok = true
+    let s = new_docshots_state()
+
+    // 1-3. Dashboard, Viewers & Viewer Moderation Modal
+    s.active_tab = .Dashboard
+    ok = save_shot_png(mut sh, s, out_dir, "dashboard", width, height) && ok
+
+    s.editing_viewer_idx = .Some(0u64)
+    ok = save_shot_png(mut sh, s, out_dir, "viewer-mod-modal", width, height) && ok
+    s.editing_viewer_idx = .None
+
+    s.active_tab = .Viewers
+    ok = save_shot_png(mut sh, s, out_dir, "viewers", width, height) && ok
+
+    // 4-6. Logs (Live Logs, Search & History with STT row + toggles, and 860x514 Pop-Out)
+    s.active_tab = .Logs
+    s.logs_sub_tab = 0u64
+    s.active_live_log_id = ""
+    ok = save_shot_png(mut sh, s, out_dir, "logs-live", width, height) && ok
+
+    s.logs_sub_tab = 1u64
+    s.log_show_stt = true
+    ok = save_shot_png(mut sh, s, out_dir, "logs-search", width, height) && ok
+    s.log_show_stt = false
+
+    let pop = new_docshots_popout_state(s)
+    ok = save_popout_shot_png(pop, out_dir, "live-popout", 860u64, 514u64) && ok
+
+    // 7-15. Bot Automation Studio (all sub-tabs + modals)
+    s.active_tab = .Bot
+    s.bot_sub = .CommandsVoice
+    ok = save_shot_png(mut sh, s, out_dir, "bot-commands-voice", width, height) && ok
+
+    s.bot_sub = .ActionsSteps
+    s.selected_action_idx = 0u64
+    ok = save_shot_png(mut sh, s, out_dir, "bot-actions", width, height) && ok
+
+    s.step_editor_open = true
+    s.step_editor_idx = .Some(0u64)
+    s.step_editor_kind = "obs_zoom"
+    s.step_editor_target = "Webcam"
+    s.step_editor_text = "Gaming"
+    s.step_editor_value = "1.6"
+    ok = save_shot_png(mut sh, s, out_dir, "bot-action-edit", width, height) && ok
+    s.step_editor_open = false
+    s.step_editor_idx = .None
+
+    s.show_template_help = true
+    ok = save_shot_png(mut sh, s, out_dir, "bot-vars-helper", width, height) && ok
+    s.show_template_help = false
+
+    s.bot_test_modal_open = true
+    ok = save_shot_png(mut sh, s, out_dir, "bot-test-results", width, height) && ok
+    s.bot_test_modal_open = false
+
+    s.bot_sub = .TriggersTimers
+    ok = save_shot_png(mut sh, s, out_dir, "bot-triggers-timers", width, height) && ok
+
+    s.bot_sub = .QueuesVars
+    s.new_var_name = ""
+    s.new_var_value = ""
+    ok = save_shot_png(mut sh, s, out_dir, "bot-queues-vars", width, height) && ok
+
+    s.new_var_name = "vip_streamers"
+    s.new_var_value = "[\"PixelKnight\",\"MiraK\",\"SorenDev\"]"
+    ok = save_shot_png(mut sh, s, out_dir, "bot-var-edit", width, height) && ok
+    s.new_var_name = ""
+    s.new_var_value = ""
+
+    s.bot_sub = .ObsStudio
+    ok = save_shot_png(mut sh, s, out_dir, "bot-obs", width, height) && ok
+
+    // 16-34. Settings Sub-Tabs & Modals
+    s.active_tab = .Settings
+    s.settings_search = ""
+
+    s.settings_sec = .GeneralRules
+    ok = save_shot_png(mut sh, s, out_dir, "settings-general", width, height) && ok
+
+    s.settings_search = "broadcaster"
+    s.settings_sec = .SafetyBots
+    ok = save_shot_png(mut sh, s, out_dir, "settings-search", width, height) && ok
+    s.settings_search = ""
+
+    s.settings_sec = .Platforms
+    s.selected_platform_idx = 0u64
+    ok = save_shot_png(mut sh, s, out_dir, "settings-platform-twitch", width, height) && ok
+
+    s.show_template_help = true
+    ok = save_shot_png(mut sh, s, out_dir, "template-help-modal", width, height) && ok
+    s.show_template_help = false
+
+    s.settings_sec = .SafetyBots
+    ok = save_shot_png(mut sh, s, out_dir, "settings-rules-safety", width, height) && ok
+
+    s.settings_sec = .TtsBlender
+    ok = save_shot_png(mut sh, s, out_dir, "settings-tts-audio", width, height) && ok
+    ok = save_settings_scrolled_png(mut sh, mut s, out_dir, "settings-tts-hardware", width, height, "hw_presets_card") && ok
+    ok = save_settings_scrolled_png(mut sh, mut s, out_dir, "settings-tts-voice-blender", width, height, "vb_card") && ok
+
+    s.settings_sec = .AudioSpatial
+    s.open_sink_dd = true
+    s.open_mic_dd = false
+    s.open_preset_dd = false
+    ok = save_shot_png(mut sh, s, out_dir, "settings-audio-output", width, height) && ok
+    s.open_sink_dd = false
+    s.open_mic_dd = true
+    ok = save_shot_png(mut sh, s, out_dir, "settings-audio-input", width, height) && ok
+    s.open_mic_dd = false
+    s.open_preset_dd = true
+    ok = save_shot_png(mut sh, s, out_dir, "settings-audio-sounds", width, height) && ok
+    s.open_preset_dd = false
+
+    s.settings_sec = .SpeechSubtitles
+    ok = save_shot_png(mut sh, s, out_dir, "settings-speech-recognition", width, height) && ok
+    ok = save_settings_scrolled_png(mut sh, mut s, out_dir, "settings-voice-subtitles", width, height, "sub_langs_card") && ok
+
+    s.settings_sec = .Translation
+    ok = save_shot_png(mut sh, s, out_dir, "settings-translation", width, height) && ok
+
+    s.settings_sec = .ObsOverlays
+    s.overlay_token = ""
+    s.api_bearer_token = ""
+    s.server_port = 8765u16
+    s.overlay_url_host = "127.0.0.1"
+    s.overlay_expanded_sections.clear()
+    ok = save_shot_png(mut sh, s, out_dir, "settings-obs-overlays", width, height) && ok
+
+    s.settings_sec = .RemoteBackups
+    s.log_stt_when_offline = true
+    ok = save_shot_png(mut sh, s, out_dir, "settings-event-logs", width, height) && ok
+    s.log_stt_when_offline = false
+    ok = save_shot_png(mut sh, s, out_dir, "settings-backups", width, height) && ok
+
+    s.settings_sec = .Plugins
+    s.curated_browser_open = false
+    ok = save_shot_png(mut sh, s, out_dir, "settings-plugins", width, height) && ok
+
+    s.curated_browser_open = true
+    s.curated_category = "all"
+    s.curated_search = ""
+    ok = save_shot_png(mut sh, s, out_dir, "settings-plugins-curated", width, height) && ok
+    s.curated_browser_open = false
+
+    smoke_print("DOCSHOTS_COMPLETE: total=${docshot_canonical_names().len()} ok=${ok}")
+    if (ok) { 0u8 } else { 1u8 }
+}
+
+test "docshots suite covers all 34 canonical names and renders desktop + popout states cleanly" {
+    let names = docshot_canonical_names()
+    assert names.len() == 34u64
+    assert names.contains("dashboard")
+    assert names.contains("live-popout")
+    assert names.contains("logs-search")
+    assert names.contains("settings-obs-overlays")
+    assert names.contains("settings-plugins-curated")
+    assert names.contains("bot-triggers-timers")
+    assert names.contains("bot-test-results")
+
+    let s = new_docshots_state()
+    assert s.overlay_token.is_empty()
+    assert s.server_port == 8765u16
+    assert s.bot_triggers.len() >= 3u64
+    assert s.curated_plugins.len() >= 4u64
+    assert s.bot_test_result is .Some(_)
+
+    let empty_q: Map<str, str> = Map.new()
+    assert format_overlay_url_for_state(s, "/overlay", empty_q) == "http://127.0.0.1:8765/overlay"
+
+    let w = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let sh = ui.FakeShell {}
+    s.active_tab = .Dashboard
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    s.active_tab = .Logs
+    s.logs_sub_tab = 1u64
+    s.log_show_stt = true
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    s.active_tab = .Settings
+    s.settings_sec = .Plugins
+    s.curated_browser_open = true
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.close()
+
+    let pop = new_docshots_popout_state(s)
+    assert pop.entries.len() > 0u64
+    let pw = ui.Scene.open<PopoutMsg>(2048, 860.0, 514.0)
+    let psh = ui.FakeShell {}
+    let _ = pw.step_with(pop, mut psh, ui.OutlineText {}, draw_popout_window)
+    pw.close()
+}
