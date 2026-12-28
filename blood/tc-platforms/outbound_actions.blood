@@ -1,0 +1,398 @@
+namespace tc_platforms
+
+// Unified outbound chat and moderation HTTP request builders across Twitch Helix,
+// YouTube Data API v3, and Kick Public API v1.
+// Pure request builders allow 100% deterministic offline unit testing while
+// `execute_platform_request` runs them over OS-native TLS via tc_tls.
+
+@derive(Eq, Show)
+pub struct PlatformHttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: str
+    pub body: str = ""
+}
+
+fn require_bearer(token: str) -> Result<str, str> {
+    let clean = clean_bearer(token)
+    if (clean.is_empty()) {
+        return .Err("missing OAuth access token")
+    }
+    .Ok(clean)
+}
+
+// =========================================================================
+// Twitch Helix outbound chat & moderation request builders
+// =========================================================================
+
+pub fn build_twitch_send_chat_req(
+    client_id: str,
+    token: str,
+    broadcaster_id: str,
+    sender_id: str,
+    message: str,
+    reply_parent_id: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let bid = broadcaster_id.trim()
+    let sid = sender_id.trim()
+    let msg = message.trim()
+    if (bid.is_empty() || sid.is_empty() || msg.is_empty()) {
+        return .Err("broadcaster_id, sender_id, and message are required")
+    }
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let reply = reply_parent_id.trim()
+    let body = if (!reply.is_empty()) {
+        "{\"broadcaster_id\":\"${json_escape_helix(bid)}\",\"sender_id\":\"${json_escape_helix(sid)}\",\"message\":\"${json_escape_helix(msg)}\",\"reply_parent_message_id\":\"${json_escape_helix(reply)}\"}"
+    } else {
+        build_helix_chat_body(bid, sid, msg)
+    }
+    .Ok(PlatformHttpRequest {
+        method: "POST"
+        url: "${TWITCH_HELIX_BASE}/chat/messages"
+        headers: "Authorization: Bearer ${tok}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
+        body: body
+    })
+}
+
+pub fn build_twitch_delete_message_req(
+    client_id: str,
+    token: str,
+    broadcaster_id: str,
+    moderator_id: str,
+    message_id: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let bid = broadcaster_id.trim()
+    let mid = moderator_id.trim()
+    let msg_id = message_id.trim()
+    if (bid.is_empty() || mid.is_empty() || msg_id.is_empty()) {
+        return .Err("broadcaster_id, moderator_id, and message_id are required")
+    }
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    .Ok(PlatformHttpRequest {
+        method: "DELETE"
+        url: "${TWITCH_HELIX_BASE}/moderation/chat?broadcaster_id=${form_encode(bid)}&moderator_id=${form_encode(mid)}&message_id=${form_encode(msg_id)}"
+        headers: "Authorization: Bearer ${tok}\r\nClient-Id: ${cid}\r\n"
+        body: ""
+    })
+}
+
+pub fn build_twitch_ban_or_timeout_req(
+    client_id: str,
+    token: str,
+    broadcaster_id: str,
+    moderator_id: str,
+    target_user_id: str,
+    duration_sec: i64,
+    reason: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let bid = broadcaster_id.trim()
+    let mid = moderator_id.trim()
+    let tid = target_user_id.trim()
+    if (bid.is_empty() || mid.is_empty() || tid.is_empty()) {
+        return .Err("broadcaster_id, moderator_id, and target_user_id are required")
+    }
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    .Ok(PlatformHttpRequest {
+        method: "POST"
+        url: "${TWITCH_HELIX_BASE}/moderation/bans?broadcaster_id=${form_encode(bid)}&moderator_id=${form_encode(mid)}"
+        headers: "Authorization: Bearer ${tok}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
+        body: build_helix_ban_body(tid, duration_sec, reason)
+    })
+}
+
+pub fn build_twitch_unban_req(
+    client_id: str,
+    token: str,
+    broadcaster_id: str,
+    moderator_id: str,
+    target_user_id: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let bid = broadcaster_id.trim()
+    let mid = moderator_id.trim()
+    let tid = target_user_id.trim()
+    if (bid.is_empty() || mid.is_empty() || tid.is_empty()) {
+        return .Err("broadcaster_id, moderator_id, and target_user_id are required")
+    }
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    .Ok(PlatformHttpRequest {
+        method: "DELETE"
+        url: "${TWITCH_HELIX_BASE}/moderation/bans?broadcaster_id=${form_encode(bid)}&moderator_id=${form_encode(mid)}&user_id=${form_encode(tid)}"
+        headers: "Authorization: Bearer ${tok}\r\nClient-Id: ${cid}\r\n"
+        body: ""
+    })
+}
+
+pub fn build_twitch_announcement_req(
+    client_id: str,
+    token: str,
+    broadcaster_id: str,
+    moderator_id: str,
+    message: str,
+    color: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let bid = broadcaster_id.trim()
+    let mid = moderator_id.trim()
+    let msg = message.trim()
+    if (bid.is_empty() || mid.is_empty() || msg.is_empty()) {
+        return .Err("broadcaster_id, moderator_id, and announcement message are required")
+    }
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    .Ok(PlatformHttpRequest {
+        method: "POST"
+        url: "${TWITCH_HELIX_BASE}/chat/announcements?broadcaster_id=${form_encode(bid)}&moderator_id=${form_encode(mid)}"
+        headers: "Authorization: Bearer ${tok}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
+        body: build_helix_announcement_body(msg, color)
+    })
+}
+
+pub fn build_twitch_automod_resolve_req(
+    client_id: str,
+    token: str,
+    user_id: str,
+    msg_id: str,
+    action: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let uid = user_id.trim()
+    let mid = msg_id.trim()
+    let act = std.text.ascii_upper_str(action.trim())
+    if (uid.is_empty() || mid.is_empty()) {
+        return .Err("user_id and msg_id are required")
+    }
+    if (act != "ALLOW" && act != "DENY") {
+        return .Err("invalid AutoMod action (expected ALLOW or DENY)")
+    }
+    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
+    let body = "{\"user_id\":\"${json_escape_helix(uid)}\",\"msg_id\":\"${json_escape_helix(mid)}\",\"action\":\"${act}\"}"
+    .Ok(PlatformHttpRequest {
+        method: "POST"
+        url: "${TWITCH_HELIX_BASE}/moderation/automod/message"
+        headers: "Authorization: Bearer ${tok}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
+        body: body
+    })
+}
+
+// =========================================================================
+// YouTube Data API v3 liveChatMessages insert/delete & liveChatBans insert
+// =========================================================================
+
+pub fn build_youtube_insert_chat_message_req(
+    token: str,
+    live_chat_id: str,
+    message_text: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let cid = live_chat_id.trim()
+    let msg = message_text.trim()
+    if (cid.is_empty() || msg.is_empty()) {
+        return .Err("live_chat_id and message_text are required")
+    }
+    let body = "{\"snippet\":{\"liveChatId\":\"${json_escape_helix(cid)}\",\"type\":\"textMessageEvent\",\"textMessageDetails\":{\"messageText\":\"${json_escape_helix(msg)}\"}}}"
+    .Ok(PlatformHttpRequest {
+        method: "POST"
+        url: "${YOUTUBE_API_BASE}/liveChat/messages?part=snippet"
+        headers: "Authorization: Bearer ${tok}\r\nContent-Type: application/json\r\n"
+        body: body
+    })
+}
+
+pub fn build_youtube_delete_chat_message_req(
+    token: str,
+    message_id: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let mid = message_id.trim()
+    if (mid.is_empty()) {
+        return .Err("empty YouTube message ID")
+    }
+    .Ok(PlatformHttpRequest {
+        method: "DELETE"
+        url: "${YOUTUBE_API_BASE}/liveChat/messages?id=${form_encode(mid)}"
+        headers: "Authorization: Bearer ${tok}\r\n"
+        body: ""
+    })
+}
+
+pub fn build_youtube_ban_or_timeout_req(
+    token: str,
+    live_chat_id: str,
+    target_channel_id: str,
+    duration_sec: i64,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let cid = live_chat_id.trim()
+    let target = target_channel_id.trim()
+    if (cid.is_empty() || target.is_empty()) {
+        return .Err("live_chat_id and target_channel_id are required")
+    }
+    let body = if (duration_sec > 0) {
+        "{\"snippet\":{\"liveChatId\":\"${json_escape_helix(cid)}\",\"type\":\"temporary\",\"banDurationSeconds\":${duration_sec},\"bannedUserDetails\":{\"channelId\":\"${json_escape_helix(target)}\"}}}"
+    } else {
+        "{\"snippet\":{\"liveChatId\":\"${json_escape_helix(cid)}\",\"type\":\"permanent\",\"bannedUserDetails\":{\"channelId\":\"${json_escape_helix(target)}\"}}}"
+    }
+    .Ok(PlatformHttpRequest {
+        method: "POST"
+        url: "${YOUTUBE_API_BASE}/liveChat/bans?part=snippet"
+        headers: "Authorization: Bearer ${tok}\r\nContent-Type: application/json\r\n"
+        body: body
+    })
+}
+
+// =========================================================================
+// Kick Public API v1 chat & moderation request builders
+// =========================================================================
+
+pub fn build_kick_send_chat_req(
+    token: str,
+    broadcaster_user_id: i64,
+    content: str,
+    reply_to_message_id: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let msg = content.trim()
+    if (broadcaster_user_id <= 0 || msg.is_empty()) {
+        return .Err("broadcaster_user_id and content are required")
+    }
+    let reply = reply_to_message_id.trim()
+    let body = if (!reply.is_empty()) {
+        "{\"broadcaster_user_id\":${broadcaster_user_id},\"content\":\"${json_escape_helix(msg)}\",\"reply_to_message_id\":\"${json_escape_helix(reply)}\",\"type\":\"user\"}"
+    } else {
+        "{\"broadcaster_user_id\":${broadcaster_user_id},\"content\":\"${json_escape_helix(msg)}\",\"type\":\"user\"}"
+    }
+    .Ok(PlatformHttpRequest {
+        method: "POST"
+        url: "${KICK_PUBLIC_API_BASE}/chat"
+        headers: "Authorization: Bearer ${tok}\r\nContent-Type: application/json\r\nAccept: application/json\r\n"
+        body: body
+    })
+}
+
+pub fn build_kick_delete_message_req(
+    token: str,
+    message_id: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    let mid = message_id.trim()
+    if (mid.is_empty()) {
+        return .Err("empty Kick message ID")
+    }
+    .Ok(PlatformHttpRequest {
+        method: "DELETE"
+        url: "${KICK_PUBLIC_API_BASE}/chat/${form_encode(mid)}"
+        headers: "Authorization: Bearer ${tok}\r\nAccept: application/json\r\n"
+        body: ""
+    })
+}
+
+/// Builds a Kick Public API v1 ban (duration_sec <= 0) or timeout (duration_sec > 0, rounded up to 1..10080 minutes).
+pub fn build_kick_ban_or_timeout_req(
+    token: str,
+    broadcaster_user_id: i64,
+    target_user_id: i64,
+    duration_sec: i64,
+    reason: str,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    if (broadcaster_user_id <= 0 || target_user_id <= 0) {
+        return .Err("broadcaster_user_id and target_user_id must be positive")
+    }
+    let dur_min: i64 = if (duration_sec > 0) {
+        let m = (duration_sec + 59) / 60
+        if (m < 1) { 1 } else if (m > 10080) { 10080 } else { m }
+    } else {
+        0
+    }
+    let r = reason.trim()
+    let body = "{\"broadcaster_user_id\":${broadcaster_user_id},\"user_id\":${target_user_id}"
+    if (dur_min > 0) {
+        body.push(",\"duration\":${dur_min}")
+    }
+    if (!r.is_empty()) {
+        body.push(",\"reason\":\"${json_escape_helix(r)}\"")
+    }
+    body.push("}")
+    .Ok(PlatformHttpRequest {
+        method: "POST"
+        url: "${KICK_PUBLIC_API_BASE}/moderation/bans"
+        headers: "Authorization: Bearer ${tok}\r\nContent-Type: application/json\r\nAccept: application/json\r\n"
+        body: body
+    })
+}
+
+pub fn build_kick_unban_req(
+    token: str,
+    broadcaster_user_id: i64,
+    target_user_id: i64,
+) -> Result<PlatformHttpRequest, str> {
+    let tok = require_bearer(token)?
+    if (broadcaster_user_id <= 0 || target_user_id <= 0) {
+        return .Err("broadcaster_user_id and target_user_id must be positive")
+    }
+    let body = "{\"broadcaster_user_id\":${broadcaster_user_id},\"user_id\":${target_user_id}}"
+    .Ok(PlatformHttpRequest {
+        method: "DELETE"
+        url: "${KICK_PUBLIC_API_BASE}/moderation/bans"
+        headers: "Authorization: Bearer ${tok}\r\nContent-Type: application/json\r\nAccept: application/json\r\n"
+        body: body
+    })
+}
+
+pub fn execute_platform_request(req: PlatformHttpRequest, timeout_ms: i32) -> Result<tc_tls.HttpsResponse, str> needs { tc_tls.TlsSys } {
+    let to = if (timeout_ms <= 0) { 10000 } else { timeout_ms }
+    tc_tls.https_request(req.method, req.url, req.headers, req.body, to)
+}
+
+test "unified outbound chat and moderation builders for twitch, youtube, and kick" {
+    // Twitch
+    let .Ok(tw_del) = build_twitch_delete_message_req("", "oauth:tok1", "100", "200", "msg-1") else { assert false; return }
+    assert tw_del.method == "DELETE"
+    assert tw_del.url == "https://api.twitch.tv/helix/moderation/chat?broadcaster_id=100&moderator_id=200&message_id=msg-1"
+    assert tw_del.headers.contains("Authorization: Bearer tok1")
+
+    let .Ok(tw_ann) = build_twitch_announcement_req("", "tok1", "100", "200", "Stream starting!", "PURPLE") else { assert false; return }
+    assert tw_ann.method == "POST"
+    assert tw_ann.url.contains("/chat/announcements?broadcaster_id=100&moderator_id=200")
+    assert tw_ann.body == "{\"message\":\"Stream starting!\",\"color\":\"purple\"}"
+
+    let .Ok(tw_am) = build_twitch_automod_resolve_req("", "tok1", "200", "m-9", "allow") else { assert false; return }
+    assert tw_am.body == "{\"user_id\":\"200\",\"msg_id\":\"m-9\",\"action\":\"ALLOW\"}"
+    assert build_twitch_automod_resolve_req("", "tok1", "200", "m-9", "nope").is_err()
+
+    // YouTube
+    let .Ok(yt_ins) = build_youtube_insert_chat_message_req("yt-tok", "chat-1", "Hello YouTube!") else { assert false; return }
+    assert yt_ins.method == "POST"
+    assert yt_ins.url == "https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet"
+    assert yt_ins.body.contains("\"liveChatId\":\"chat-1\"") && yt_ins.body.contains("\"messageText\":\"Hello YouTube!\"")
+
+    let .Ok(yt_del) = build_youtube_delete_chat_message_req("yt-tok", "LCC.abc/123") else { assert false; return }
+    assert yt_del.method == "DELETE"
+    assert yt_del.url == "https://www.googleapis.com/youtube/v3/liveChat/messages?id=LCC.abc%2F123"
+
+    let .Ok(yt_to) = build_youtube_ban_or_timeout_req("yt-tok", "chat-1", "UC123", 300) else { assert false; return }
+    assert yt_to.body.contains("\"type\":\"temporary\"") && yt_to.body.contains("\"banDurationSeconds\":300")
+    let .Ok(yt_ban) = build_youtube_ban_or_timeout_req("yt-tok", "chat-1", "UC123", 0) else { assert false; return }
+    assert yt_ban.body.contains("\"type\":\"permanent\"") && !yt_ban.body.contains("banDurationSeconds")
+
+    // Kick
+    let .Ok(kk_chat) = build_kick_send_chat_req("kk-tok", 555, "Yo Kick", "parent-1") else { assert false; return }
+    assert kk_chat.method == "POST" && kk_chat.url == "https://api.kick.com/public/v1/chat"
+    assert kk_chat.body.contains("\"broadcaster_user_id\":555") && kk_chat.body.contains("\"reply_to_message_id\":\"parent-1\"")
+
+    let .Ok(kk_del) = build_kick_delete_message_req("kk-tok", "msg-77") else { assert false; return }
+    assert kk_del.method == "DELETE" && kk_del.url == "https://api.kick.com/public/v1/chat/msg-77"
+
+    // Kick timeout rounds 90s -> 2 minutes, clamps 9999999s -> 10080 minutes, and omits duration for permanent ban
+    let .Ok(kk_to) = build_kick_ban_or_timeout_req("kk-tok", 555, 888, 90, "spam") else { assert false; return }
+    assert kk_to.body == "{\"broadcaster_user_id\":555,\"user_id\":888,\"duration\":2,\"reason\":\"spam\"}"
+    let .Ok(kk_max) = build_kick_ban_or_timeout_req("kk-tok", 555, 888, 9999999, "") else { assert false; return }
+    assert kk_max.body == "{\"broadcaster_user_id\":555,\"user_id\":888,\"duration\":10080}"
+    let .Ok(kk_ban) = build_kick_ban_or_timeout_req("kk-tok", 555, 888, 0, "") else { assert false; return }
+    assert kk_ban.body == "{\"broadcaster_user_id\":555,\"user_id\":888}"
+    let .Ok(kk_unban) = build_kick_unban_req("kk-tok", 555, 888) else { assert false; return }
+    assert kk_unban.method == "DELETE" && kk_unban.body == "{\"broadcaster_user_id\":555,\"user_id\":888}"
+}

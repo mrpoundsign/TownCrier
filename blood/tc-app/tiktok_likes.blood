@@ -1,0 +1,454 @@
+namespace tc_app
+
+// Live TikTok like tracker mirroring Go internal/app/tiktok_likes.go.
+// Maintains the stream total like count and emits either:
+// - "feed" mode: per-user 4s sliding burst debouncer with 8s max-hold flush
+// - "ticker" mode: 500ms throttled single-slot bottom ticker with 5s same-user session accumulator
+// - "off" mode: updates live room total only without emitting feed/ticker rows
+
+pub const DEFAULT_TIKTOK_LIKE_DEBOUNCE_MS: i64 = 4000
+pub const DEFAULT_TIKTOK_LIKE_MAX_HOLD_MS: i64 = 8000
+pub const DEFAULT_TIKTOK_LIKE_TICKER_THROTTLE_MS: i64 = 500
+pub const DEFAULT_TIKTOK_LIKE_TICKER_SESSION_MS: i64 = 5000
+
+pub fn format_tiktok_like_text(count: i64) -> str {
+    if (count <= 1) {
+        "Liked the stream"
+    } else {
+        "Liked the stream (×${count})"
+    }
+}
+
+pub fn format_tiktok_like_ticker_text(count: i64) -> str {
+    if (count <= 1) {
+        "liked the stream"
+    } else {
+        "liked the stream (×${count})"
+    }
+}
+
+fn clean_tiktok_channel(raw: str) -> str {
+    let s = raw.trim()
+    while (s.starts_with("@")) {
+        s = s[1..s.len()].trim()
+    }
+    s
+}
+
+@derive(Eq, Show)
+pub struct TikTokLikeInput {
+    pub channel: str = ""
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub display_name: str = ""
+    pub avatar_url: str = ""
+    pub user_color: str = ""
+    pub roles: Vec<str> = []
+    pub count: i64 = 1
+    pub total_likes_hint: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct PendingLikeBurst {
+    pub user_key: str
+    pub channel: str = ""
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub display_name: str = ""
+    pub avatar_url: str = ""
+    pub user_color: str = ""
+    pub roles: Vec<str> = []
+    pub count: i64 = 0
+    pub total_likes: i64 = 0
+    pub first_at_ms: i64 = 0
+    pub due_at_ms: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct TikTokLikeEmission {
+    pub total_changed: bool = false
+    pub channel: str = ""
+    pub total_likes: i64 = 0
+    pub feed_entries: Vec<tc_eventlog.EventRecord> = []
+    pub ticker_entries: Vec<tc_eventlog.EventRecord> = []
+}
+
+@derive(Eq, Show)
+pub struct TikTokLikeTracker {
+    pub debounce_ms: i64 = DEFAULT_TIKTOK_LIKE_DEBOUNCE_MS
+    pub max_hold_ms: i64 = DEFAULT_TIKTOK_LIKE_MAX_HOLD_MS
+    pub ticker_throttle_ms: i64 = DEFAULT_TIKTOK_LIKE_TICKER_THROTTLE_MS
+    pub ticker_session_ms: i64 = DEFAULT_TIKTOK_LIKE_TICKER_SESSION_MS
+    pub channel: str = ""
+    pub total_likes: i64 = 0
+    pub pending: Map<str, PendingLikeBurst> = Map.new()
+    pub ticker_last_emit_ms: i64 = 0
+    pub ticker_due_ms: i64 = 0
+    pub ticker_pending: Option<PendingLikeBurst> = .None
+    pub ticker_active_user_key: str = ""
+    pub ticker_active_count: i64 = 0
+    pub ticker_active_avatar_url: str = ""
+    pub ticker_active_user_color: str = ""
+    pub ticker_active_roles: Vec<str> = []
+    pub ticker_active_at_ms: i64 = 0
+    pub seq: u64 = 0u64
+}
+
+pub fn TikTokLikeTracker.new() -> TikTokLikeTracker {
+    TikTokLikeTracker {}
+}
+
+pub fn TikTokLikeTracker.with_windows(
+    debounce_ms: i64,
+    max_hold_ms: i64,
+    ticker_throttle_ms: i64,
+    ticker_session_ms: i64,
+) -> TikTokLikeTracker {
+    let deb = if (debounce_ms > 0) { debounce_ms } else { DEFAULT_TIKTOK_LIKE_DEBOUNCE_MS }
+    let mh_base = if (max_hold_ms > 0) { max_hold_ms } else { DEFAULT_TIKTOK_LIKE_MAX_HOLD_MS }
+    let mh = if (mh_base < deb) { deb } else { mh_base }
+    let th = if (ticker_throttle_ms > 0) { ticker_throttle_ms } else { DEFAULT_TIKTOK_LIKE_TICKER_THROTTLE_MS }
+    let ts = if (ticker_session_ms > 0) { ticker_session_ms } else { DEFAULT_TIKTOK_LIKE_TICKER_SESSION_MS }
+    TikTokLikeTracker {
+        debounce_ms: deb
+        max_hold_ms: mh
+        ticker_throttle_ms: th
+        ticker_session_ms: ts
+    }
+}
+
+fn TikTokLikeTracker.clear_pending(mut t: TikTokLikeTracker) {
+    t.pending = Map.new()
+    t.ticker_pending = .None
+    t.ticker_last_emit_ms = 0
+    t.ticker_due_ms = 0
+    t.ticker_active_user_key = ""
+    t.ticker_active_count = 0
+    t.ticker_active_avatar_url = ""
+    t.ticker_active_user_color = ""
+    t.ticker_active_roles = []
+    t.ticker_active_at_ms = 0
+}
+
+/// Initializes or refreshes the live room total like count on TikTok WebCast handshake.
+pub fn TikTokLikeTracker.seed_room_likes(mut t: TikTokLikeTracker, channel: str, total_likes: i64) -> (str, i64) {
+    let clean_chan = clean_tiktok_channel(channel)
+    let clean_total = if (total_likes > 0) { total_likes } else { 0 }
+    let same_chan = std.text.ascii_lower_str(t.channel) == std.text.ascii_lower_str(clean_chan)
+    if (!same_chan || clean_total < t.total_likes) {
+        t.clear_pending()
+        t.channel = clean_chan
+        t.total_likes = clean_total
+    } else if (clean_total > t.total_likes) {
+        t.total_likes = clean_total
+    }
+    (t.channel.clone(), t.total_likes)
+}
+
+/// Clears live TikTok like state when the stream disconnects or goes offline.
+/// Returns true if any non-empty state was cleared.
+pub fn TikTokLikeTracker.reset(mut t: TikTokLikeTracker) -> bool {
+    let had_state = !t.channel.is_empty() || t.total_likes != 0 || t.pending.len() > 0u64 || (t.ticker_pending is .Some(_))
+    t.clear_pending()
+    t.channel = ""
+    t.total_likes = 0
+    had_state
+}
+
+pub fn TikTokLikeTracker.snapshot(t: TikTokLikeTracker) -> (str, i64) {
+    (t.channel.clone(), t.total_likes)
+}
+
+fn TikTokLikeTracker.build_record(mut t: TikTokLikeTracker, b: PendingLikeBurst, is_ticker: bool, now_ms: i64) -> tc_eventlog.EventRecord {
+    t.seq += 1u64
+    let prefix = if (is_ticker) { "tt-like-ticker" } else { "tt-like-feed" }
+    let raw_txt = if (is_ticker) { format_tiktok_like_ticker_text(b.count) } else { format_tiktok_like_text(b.count) }
+    tc_eventlog.EventRecord {
+        id: "${prefix}-${now_ms}-${t.seq}"
+        session_id: 0
+        created_at: now_ms
+        updated_at: now_ms
+        platform: "tiktok"
+        channel: b.channel.clone()
+        kind: "like"
+        is_paid_event: false
+        user_id: b.user_id.clone()
+        user_name: b.user_name.clone()
+        display_name: b.display_name.clone()
+        avatar_url: b.avatar_url.clone()
+        user_color: b.user_color.clone()
+        roles_json: std.json.encode(b.roles)
+        raw_text: raw_txt
+        spoken_text: ""
+        voice_id: ""
+        amount: b.count.to_f64()
+        unit_amount: b.total_likes.to_f64()
+        currency: "likes"
+        count: b.count
+        outcome: ""
+    }
+}
+
+/// Records an inbound TikTok like event at `now_ms`, updating live room totals and returning any
+/// immediately emitted feed/ticker entries (due pending bursts are flushed via `poll_due(now_ms)`).
+pub fn TikTokLikeTracker.record_like(
+    mut t: TikTokLikeTracker,
+    inp: TikTokLikeInput,
+    mode: str,
+    now_ms: i64,
+) -> TikTokLikeEmission {
+    let norm_mode = tc_config.normalize_tiktok_likes_mode(mode)
+    let res = TikTokLikeEmission {}
+
+    let prev_chan = t.channel.clone()
+    let prev_total = t.total_likes
+    let ch = clean_tiktok_channel(inp.channel)
+    if (!ch.is_empty() && t.channel.is_empty()) {
+        t.channel = ch.clone()
+    }
+    if (inp.total_likes_hint > t.total_likes) {
+        t.total_likes = inp.total_likes_hint
+    } else if (inp.count > 0) {
+        t.total_likes += inp.count
+    }
+
+    if (t.total_likes > prev_total || (t.channel != prev_chan && t.total_likes > 0)) {
+        res.total_changed = true
+    }
+    res.channel = t.channel.clone()
+    res.total_likes = t.total_likes
+
+    if (inp.count <= 0 || (norm_mode != "feed" && norm_mode != "ticker")) {
+        return res
+    }
+
+    let user_key = std.text.ascii_lower_str(inp.user_id.trim())
+    if (user_key.is_empty()) { user_key = std.text.ascii_lower_str(inp.user_name.trim()) }
+    if (user_key.is_empty()) { user_key = std.text.ascii_lower_str(inp.display_name.trim()) }
+    if (user_key.is_empty()) { user_key = "viewer" }
+
+    let display_name = inp.display_name.trim()
+    if (display_name.is_empty()) { display_name = inp.user_name.trim() }
+    if (display_name.is_empty()) { display_name = "Viewer" }
+    let user_name = inp.user_name.trim()
+    if (user_name.is_empty()) { user_name = display_name.clone() }
+    let eff_chan = if (!ch.is_empty()) { ch } else { t.channel.clone() }
+
+    if (norm_mode == "feed") {
+        let deb = if (t.debounce_ms > 0) { t.debounce_ms } else { DEFAULT_TIKTOK_LIKE_DEBOUNCE_MS }
+        let mh = if (t.max_hold_ms >= deb) { t.max_hold_ms } else { deb }
+        if (t.pending.get_view(user_key) is .Some(ex_v)) {
+            let ex = ex_v.to_owned()
+            ex.count += inp.count
+            ex.total_likes = t.total_likes
+            if (!eff_chan.is_empty()) { ex.channel = eff_chan }
+            if (!user_name.is_empty()) { ex.user_name = user_name }
+            if (!display_name.is_empty()) { ex.display_name = display_name }
+            if (!inp.avatar_url.trim().is_empty()) { ex.avatar_url = inp.avatar_url.trim() }
+            if (!inp.user_color.trim().is_empty()) { ex.user_color = inp.user_color.trim() }
+            if (inp.roles.len() > 0u64) { ex.roles = inp.roles.clone() }
+
+            let max_due = ex.first_at_ms + mh
+            if (now_ms >= max_due) {
+                let _ = t.pending.remove(user_key)
+                res.feed_entries.push(t.build_record(ex, false, now_ms))
+            } else {
+                let next_due = now_ms + deb
+                ex.due_at_ms = if (next_due < max_due) { next_due } else { max_due }
+                t.pending.insert(user_key, ex)
+            }
+        } else {
+            let delay = if (deb < mh) { deb } else { mh }
+            let burst = PendingLikeBurst {
+                user_key: user_key.clone()
+                channel: eff_chan
+                user_id: inp.user_id.trim()
+                user_name: user_name
+                display_name: display_name
+                avatar_url: inp.avatar_url.trim()
+                user_color: inp.user_color.trim()
+                roles: inp.roles.clone()
+                count: inp.count
+                total_likes: t.total_likes
+                first_at_ms: now_ms
+                due_at_ms: now_ms + delay
+            }
+            t.pending.insert(user_key, burst)
+        }
+        return res
+    }
+
+    // "ticker" mode
+    let sess_win = if (t.ticker_session_ms > 0) { t.ticker_session_ms } else { DEFAULT_TIKTOK_LIKE_TICKER_SESSION_MS }
+    let throttle_win = if (t.ticker_throttle_ms > 0) { t.ticker_throttle_ms } else { DEFAULT_TIKTOK_LIKE_TICKER_THROTTLE_MS }
+    let same_user = t.ticker_active_user_key == user_key &&
+        t.ticker_active_at_ms > 0 &&
+        (now_ms - t.ticker_active_at_ms) <= sess_win
+    if (same_user) {
+        t.ticker_active_count += inp.count
+    } else {
+        t.ticker_active_user_key = user_key.clone()
+        t.ticker_active_count = inp.count
+        t.ticker_active_avatar_url = ""
+        t.ticker_active_user_color = ""
+        t.ticker_active_roles = []
+    }
+    t.ticker_active_at_ms = now_ms
+    if (!inp.avatar_url.trim().is_empty()) { t.ticker_active_avatar_url = inp.avatar_url.trim() }
+    if (!inp.user_color.trim().is_empty()) { t.ticker_active_user_color = inp.user_color.trim() }
+    if (inp.roles.len() > 0u64) { t.ticker_active_roles = inp.roles.clone() }
+
+    let burst = PendingLikeBurst {
+        user_key: user_key
+        channel: eff_chan
+        user_id: inp.user_id.trim()
+        user_name: user_name
+        display_name: display_name
+        avatar_url: t.ticker_active_avatar_url.clone()
+        user_color: t.ticker_active_user_color.clone()
+        roles: t.ticker_active_roles.clone()
+        count: t.ticker_active_count
+        total_likes: t.total_likes
+        first_at_ms: now_ms
+        due_at_ms: now_ms
+    }
+
+    if (t.ticker_last_emit_ms <= 0 || (now_ms - t.ticker_last_emit_ms) >= throttle_win) {
+        t.ticker_pending = .None
+        t.ticker_due_ms = 0
+        t.ticker_last_emit_ms = now_ms
+        res.ticker_entries.push(t.build_record(burst, true, now_ms))
+    } else {
+        t.ticker_pending = .Some(burst)
+        if (t.ticker_due_ms <= 0) {
+            t.ticker_due_ms = t.ticker_last_emit_ms + throttle_win
+        }
+    }
+    res
+}
+
+/// Flushes any due debounced feed bursts and throttled ticker updates whose deadline <= `now_ms`.
+pub fn TikTokLikeTracker.poll_due(mut t: TikTokLikeTracker, now_ms: i64) -> TikTokLikeEmission {
+    let res = TikTokLikeEmission {
+        channel: t.channel.clone()
+        total_likes: t.total_likes
+    }
+    let due_keys: Vec<str> = []
+    for k in t.pending.keys_view() {
+        if (t.pending.get_view(k) is .Some(b)) {
+            if (b.due_at_ms <= now_ms) {
+                due_keys.push(k.clone())
+            }
+        }
+    }
+    for k in due_keys {
+        if (t.pending.remove(k) is .Some(b)) {
+            res.feed_entries.push(t.build_record(b, false, now_ms))
+        }
+    }
+    let should_flush_ticker = (t.ticker_pending is .Some(_)) && t.ticker_due_ms <= now_ms
+    if (should_flush_ticker) {
+        let taken = std.mem.replace(mut t.ticker_pending, .None)
+        if (taken is .Some(tb)) {
+            t.ticker_due_ms = 0
+            t.ticker_last_emit_ms = now_ms
+            res.ticker_entries.push(t.build_record(tb, true, now_ms))
+        }
+    }
+    res
+}
+
+/// Returns the earliest timestamp in ms when a pending feed burst or ticker update is due.
+pub fn TikTokLikeTracker.next_due_ms(t: TikTokLikeTracker) -> Option<i64> {
+    let best: Option<i64> = .None
+    for k in t.pending.keys_view() {
+        if (t.pending.get_view(k) is .Some(b)) {
+            best = match (best) {
+                .None => .Some(b.due_at_ms)
+                .Some(prev) => .Some(if (b.due_at_ms < prev) { b.due_at_ms } else { prev })
+            }
+        }
+    }
+    if (t.ticker_pending is .Some(_)) {
+        best = match (best) {
+            .None => .Some(t.ticker_due_ms)
+            .Some(prev) => .Some(if (t.ticker_due_ms < prev) { t.ticker_due_ms } else { prev })
+        }
+    }
+    best
+}
+
+test "tiktok like tracker feed mode 4s debounce, 8s max-hold, room seeding, and reset" {
+    let tr = TikTokLikeTracker.new()
+    let (ch, tot) = tr.seed_room_likes("@Creator", 100)
+    assert ch == "Creator" && tot == 100
+
+    // Like burst in feed mode buffers for 4s
+    let e1 = tr.record_like(TikTokLikeInput {
+        user_id: "u1", user_name: "alice", display_name: "Alice", count: 5, total_likes_hint: 105
+    }, "feed", 1000)
+    assert e1.total_changed && e1.total_likes == 105 && e1.feed_entries.len() == 0u64
+
+    // Another tap at +3s extends debounce to 8000ms (clamped by 1000 + 8000 = 9000ms)
+    let e2 = tr.record_like(TikTokLikeInput {
+        user_id: "u1", user_name: "alice", display_name: "Alice", count: 10, total_likes_hint: 115
+    }, "feed", 4000)
+    assert e2.feed_entries.len() == 0u64
+    assert tr.poll_due(7999).feed_entries.len() == 0u64
+
+    // At 8000ms debounce expires and flushes accumulated 15 likes
+    let fl = tr.poll_due(8000)
+    assert fl.feed_entries.len() == 1u64
+    assert fl.feed_entries[0].count == 15
+    assert fl.feed_entries[0].raw_text == "Liked the stream (×15)"
+    assert fl.feed_entries[0].unit_amount == 115.0
+
+    // Sustained tapping hitting 8s max-hold flushes immediately
+    let _ = tr.record_like(TikTokLikeInput { user_id: "u2", user_name: "bob", count: 3 }, "feed", 10000)
+    let _ = tr.record_like(TikTokLikeInput { user_id: "u2", user_name: "bob", count: 4 }, "feed", 13000)
+    let _ = tr.record_like(TikTokLikeInput { user_id: "u2", user_name: "bob", count: 5 }, "feed", 16000)
+    let forced = tr.record_like(TikTokLikeInput { user_id: "u2", user_name: "bob", count: 6 }, "feed", 18000)
+    assert forced.feed_entries.len() == 1u64 && forced.feed_entries[0].count == 18
+
+    // Disconnect reset clears total & channel
+    assert tr.reset()
+    assert tr.snapshot() == ("", 0)
+    assert !tr.reset()
+}
+
+test "tiktok like tracker ticker mode 500ms throttle and 5s same-user session accumulator" {
+    let tr = TikTokLikeTracker.new()
+
+    // First ticker event emits immediately
+    let t1 = tr.record_like(TikTokLikeInput {
+        channel: "Creator", user_id: "u1", user_name: "alice", display_name: "Alice", count: 5
+    }, "ticker", 1000)
+    assert t1.ticker_entries.len() == 1u64
+    assert t1.ticker_entries[0].raw_text == "liked the stream (×5)"
+
+    // Second tap within 500ms is throttled and accumulated
+    let t2 = tr.record_like(TikTokLikeInput {
+        channel: "Creator", user_id: "u1", user_name: "alice", display_name: "Alice", count: 7
+    }, "ticker", 1200)
+    assert t2.ticker_entries.len() == 0u64
+    assert tr.next_due_ms() == .Some(1500)
+
+    // Poll at 1500ms flushes combined count (5 + 7 = 12)
+    let p1 = tr.poll_due(1500)
+    assert p1.ticker_entries.len() == 1u64
+    assert p1.ticker_entries[0].count == 12
+    assert p1.ticker_entries[0].raw_text == "liked the stream (×12)"
+
+    // After >5s silence (7000ms), same user starts fresh session count
+    let t3 = tr.record_like(TikTokLikeInput {
+        channel: "Creator", user_id: "u1", user_name: "alice", display_name: "Alice", count: 1
+    }, "ticker", 7000)
+    assert t3.ticker_entries.len() == 1u64
+    assert t3.ticker_entries[0].count == 1
+    assert t3.ticker_entries[0].raw_text == "liked the stream"
+
+    // Off mode updates live total without emitting feed or ticker rows
+    let off = tr.record_like(TikTokLikeInput { user_id: "u9", user_name: "zoe", count: 10 }, "off", 7500)
+    assert off.total_changed && off.total_likes == 23
+    assert off.feed_entries.len() == 0u64 && off.ticker_entries.len() == 0u64
+}

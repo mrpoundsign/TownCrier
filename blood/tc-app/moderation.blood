@@ -13,6 +13,28 @@ pub struct UserModCutoff {
 }
 
 @derive(Eq, Show)
+pub struct HeldMessage {
+    pub message_id: str
+    pub channel: str = ""
+    pub user_id: str = ""
+    pub user_login: str = ""
+    pub user_name: str = ""
+    pub text: str = ""
+    pub reason: str = ""
+    pub status: str = "PENDING"
+    pub held_at_ms: i64 = 0
+}
+
+@derive(Eq, Show)
+pub enum AutoModResolution {
+    Queued(HeldMessage)
+    Approved(HeldMessage)
+    Denied(HeldMessage)
+    SkippedModerated(str)
+    NotFound(str)
+}
+
+@derive(Eq, Show)
 pub struct ModerationTracker {
     pub deleted_msg_ids: Set<str> = Set.new()
     pub deleted_ring: Vec<str> = []
@@ -21,6 +43,7 @@ pub struct ModerationTracker {
     pub banned_ring: Vec<str> = []
     pub banned_pos: u64 = 0u64
     pub cleared_platform_cutoffs: Map<str, i64> = Map.new()
+    pub held_messages: Vec<HeldMessage> = []
 }
 
 fn mod_del_key(platform: str, msg_id: str) -> str {
@@ -32,8 +55,20 @@ fn mod_del_key(platform: str, msg_id: str) -> str {
 fn mod_norm_user(user_id: str, user_name: str) -> (str, str) {
     let cid = user_id.trim()
     let cname = std.text.ascii_lower_str(user_name.trim())
-    if (cname.starts_with("@")) { cname = cname[1..cname.len()].trim() }
+    while (cname.starts_with("@")) { cname = cname[1..cname.len()].trim() }
     (cid, cname)
+}
+
+pub fn matches_moderated_user(target_id: str, target_name: str, cand_id: str, cand_name: str) -> bool {
+    let (tid, tname) = mod_norm_user(target_id, target_name)
+    let (cid, cname) = mod_norm_user(cand_id, cand_name)
+    if (!tid.is_empty() && !tname.is_empty()) {
+        return (!cid.is_empty() && cid == tid) || (cid.is_empty() && cname == tname)
+    }
+    if (!tid.is_empty()) {
+        return cid == tid
+    }
+    !tname.is_empty() && cname == tname
 }
 
 fn mod_ban_keys(platform: str, user_id: str, user_name: str) -> (str, str) {
@@ -136,6 +171,158 @@ pub fn ModerationTracker.is_blocked(t: ModerationTracker, platform: str, msg_id:
     false
 }
 
+/// Returns a FIFO snapshot of currently pending AutoMod/Blocked-Term held messages (oldest at index 0).
+pub fn ModerationTracker.list_held_messages(t: ModerationTracker) -> Vec<HeldMessage> {
+    let out: Vec<HeldMessage> = []
+    for h in t.held_messages {
+        out.push(h.clone())
+    }
+    out
+}
+
+fn ModerationTracker.remove_held_by_id(mut t: ModerationTracker, msg_id: str) -> Option<HeldMessage> {
+    let clean = msg_id.trim()
+    if (clean.is_empty()) { return .None }
+    let removed: Option<HeldMessage> = .None
+    let kept: Vec<HeldMessage> = []
+    for h in t.held_messages {
+        if (removed is .None && h.message_id == clean) {
+            removed = .Some(h.clone())
+        } else {
+            kept.push(h.clone())
+        }
+    }
+    if (removed is .Some(_)) {
+        t.held_messages = kept
+    }
+    removed
+}
+
+/// Processes an inbound AutoMod hold/update event (PENDING, APPROVED/ALLOW, DENIED, EXPIRED).
+/// Mirrors Go Session.HandleAutoModHold including fail-closed moderation blocking on approved holds.
+pub fn ModerationTracker.handle_automod_hold(mut t: ModerationTracker, msg: HeldMessage, now_ms: i64) -> AutoModResolution {
+    let mid = msg.message_id.trim()
+    if (mid.is_empty()) {
+        return .NotFound("")
+    }
+    let status = std.text.ascii_upper_str(msg.status.trim())
+    if (status.is_empty() || status == "PENDING") {
+        let held = msg.clone()
+        held.message_id = mid.clone()
+        held.status = "PENDING"
+        if (held.held_at_ms <= 0 || (now_ms > 0 && held.held_at_ms > now_ms)) {
+            held.held_at_ms = now_ms
+        }
+        let updated = false
+        for i in 0..t.held_messages.len() {
+            if (t.held_messages[i].message_id == mid) {
+                t.held_messages[i] = held.clone()
+                updated = true
+                break
+            }
+        }
+        if (!updated) {
+            t.held_messages.push(held.clone())
+        }
+        return .Queued(held)
+    }
+
+    let removed = t.remove_held_by_id(mid)
+    let target = msg.clone()
+    target.message_id = mid.clone()
+    target.status = status.clone()
+    if (removed is .Some(rem)) {
+        if (target.text.trim().is_empty()) { target.text = rem.text.clone() }
+        if (target.channel.trim().is_empty()) { target.channel = rem.channel.clone() }
+        if (target.user_id.trim().is_empty()) { target.user_id = rem.user_id.clone() }
+        if (target.user_login.trim().is_empty()) { target.user_login = rem.user_login.clone() }
+        if (target.user_name.trim().is_empty()) { target.user_name = rem.user_name.clone() }
+        if (rem.held_at_ms > 0 && (target.held_at_ms <= 0 || rem.held_at_ms < target.held_at_ms)) {
+            target.held_at_ms = rem.held_at_ms
+        }
+    }
+    let held_ts = if (now_ms > 0 && target.held_at_ms > now_ms) { 0 } else { target.held_at_ms }
+    let is_approved = status == "APPROVED" || status == "ALLOW"
+    if (is_approved) {
+        if (t.is_blocked("twitch", mid, target.user_id, target.user_login, held_ts)) {
+            return .SkippedModerated(mid)
+        }
+        return .Approved(target)
+    }
+    t.record_deleted_message("twitch", mid)
+    .Denied(target)
+}
+
+/// Resolves a held message locally via "ALLOW" or "DENY", pre-checking tombstones/ban cutoffs
+/// so already-moderated messages are never released into chat.
+pub fn ModerationTracker.resolve_held_message(mut t: ModerationTracker, msg_id: str, action: str) -> Result<AutoModResolution, str> {
+    let clean_id = msg_id.trim()
+    if (clean_id.is_empty()) {
+        return .Err("empty held message ID")
+    }
+    let clean_act = std.text.ascii_upper_str(action.trim())
+    if (clean_act != "ALLOW" && clean_act != "DENY") {
+        return .Err("invalid AutoMod action (expected ALLOW or DENY)")
+    }
+    let removed = t.remove_held_by_id(clean_id)
+    if (clean_act == "ALLOW") {
+        let .Some(h) = removed else {
+            if (t.is_blocked("twitch", clean_id, "", "", 0)) {
+                return .Ok(.SkippedModerated(clean_id))
+            }
+            return .Ok(.NotFound(clean_id))
+        }
+        if (t.is_blocked("twitch", clean_id, h.user_id, h.user_login, h.held_at_ms)) {
+            return .Ok(.SkippedModerated(clean_id))
+        }
+        let approved = h
+        approved.status = "APPROVED"
+        return .Ok(.Approved(approved))
+    }
+    t.record_deleted_message("twitch", clean_id)
+    if (removed is .Some(h)) {
+        let denied = h
+        denied.status = "DENIED"
+        return .Ok(.Denied(denied))
+    }
+    .Ok(.NotFound(clean_id))
+}
+
+/// Removes all held messages matching `pred`, records deleted-message tombstones for each,
+/// and returns the removed message IDs.
+pub fn ModerationTracker.terminate_held_messages(mut t: ModerationTracker, pred: |HeldMessage| -> bool) -> Vec<str> {
+    let removed_ids: Vec<str> = []
+    let kept: Vec<HeldMessage> = []
+    for h in t.held_messages {
+        if (pred(h)) {
+            removed_ids.push(h.message_id.clone())
+            t.record_deleted_message("twitch", h.message_id)
+        } else {
+            kept.push(h.clone())
+        }
+    }
+    if (removed_ids.len() > 0u64) {
+        t.held_messages = kept
+    }
+    removed_ids
+}
+
+pub fn ModerationTracker.terminate_held_for_user(mut t: ModerationTracker, user_id: str, user_name: str, until_ms: i64) -> Vec<str> {
+    t.terminate_held_messages { h =>
+        if (until_ms > 0 && h.held_at_ms > 0 && h.held_at_ms > until_ms) {
+            false
+        } else {
+            matches_moderated_user(user_id, user_name, h.user_id, h.user_login)
+        }
+    }
+}
+
+pub fn ModerationTracker.terminate_held_for_clear(mut t: ModerationTracker, until_ms: i64) -> Vec<str> {
+    t.terminate_held_messages { h =>
+        until_ms <= 0 || h.held_at_ms <= 0 || h.held_at_ms <= until_ms
+    }
+}
+
 test "moderation tracker tombstones, user ban cutoffs, clear-chat, and ring bounds" {
     let mt = ModerationTracker {}
     mt.record_deleted_message("twitch", "msg-1")
@@ -155,4 +342,47 @@ test "moderation tracker tombstones, user ban cutoffs, clear-chat, and ring boun
     mt.record_cleared_chat("youtube", 30000)
     assert mt.is_blocked("youtube", "m5", "u1", "ok", 29000)
     assert !mt.is_blocked("youtube", "m6", "u1", "ok", 31000)
+}
+
+test "automod hold queue FIFO, resolve allow/deny, moderation guard, and terminate_held_messages" {
+    let mt = ModerationTracker {}
+
+    // Enqueue 3 held messages in FIFO order
+    let r1 = mt.handle_automod_hold(HeldMessage {
+        message_id: "h1", channel: "main", user_id: "u1", user_login: "alice", user_name: "Alice"
+        text: "maybe spicy", reason: "profanity", held_at_ms: 1000
+    }, 1000)
+    assert r1 is .Queued(_)
+    let _ = mt.handle_automod_hold(HeldMessage {
+        message_id: "h2", channel: "main", user_id: "u2", user_login: "troll", user_name: "Troll"
+        text: "spam link", reason: "links", held_at_ms: 1100
+    }, 1100)
+    let _ = mt.handle_automod_hold(HeldMessage {
+        message_id: "h3", channel: "main", user_id: "u2", user_login: "troll", user_name: "Troll"
+        text: "more spam", reason: "links", held_at_ms: 1200
+    }, 1200)
+
+    let list = mt.list_held_messages()
+    assert list.len() == 3u64
+    assert list[0].message_id == "h1" && list[1].message_id == "h2" && list[2].message_id == "h3"
+
+    // Approve h1 cleanly
+    let .Ok(res_allow) = mt.resolve_held_message("h1", "ALLOW") else { assert false; return }
+    assert res_allow is .Approved(ah) && ah.text == "maybe spicy"
+    assert mt.list_held_messages().len() == 2u64
+
+    // Ban u2 and terminate their held messages -> both h2 and h3 removed & tombstoned
+    mt.record_banned_user("twitch", "u2", "troll", 1500)
+    let term = mt.terminate_held_for_user("u2", "troll", 1500)
+    assert term == ["h2", "h3"]
+    assert mt.list_held_messages().len() == 0u64
+
+    // Late EventSub APPROVED update for terminated/banned h2 MUST be skipped!
+    let late = mt.handle_automod_hold(HeldMessage {
+        message_id: "h2", user_id: "u2", user_login: "troll", status: "APPROVED", held_at_ms: 1100
+    }, 2000)
+    assert late is .SkippedModerated(sid) && sid == "h2"
+
+    // Invalid action returns error
+    assert mt.resolve_held_message("h9", "MAYBE").is_err()
 }

@@ -73,27 +73,195 @@ pub fn resolve_kick_chatroom_id(api_base: str, slug: str) -> i64 needs { http.Cl
     if (id_opt is .Some(n)) { n.to_i64() } else { 0 }
 }
 
-pub fn resolve_kick_user_avatar(api_base: str, slug: str) -> str needs { http.Client, tc_tls.TlsSys } {
-    let url = "${api_base}/api/v2/channels/${slug}"
-    let raw_bytes: Vec<u8> = if (url.starts_with("https://")) {
-        match (tc_tls.https_request("GET", url, "", "", 8000)) {
+fn trim_trailing_slash(s: str) -> str {
+    let out = s.trim()
+    while (out.ends_with("/") && out.len() > 1u64) {
+        out = out[0..(out.len() - 1u64)].clone()
+    }
+    out
+}
+
+fn clean_http_url(raw: str) -> str {
+    let t = raw.trim()
+    if (t.starts_with("https://") || t.starts_with("http://")) {
+        t
+    } else {
+        ""
+    }
+}
+
+fn kick_cursor_avatar(cur: std.json.Cursor) -> str {
+    let p1 = clean_http_url(try { cur.field("profile_pic")?.as_str()? } catch { _ => "" })
+    if (!p1.is_empty()) { return p1 }
+    let p2 = clean_http_url(try { cur.field("profile_picture")?.as_str()? } catch { _ => "" })
+    if (!p2.is_empty()) { return p2 }
+    let p3 = clean_http_url(try { cur.field("avatar")?.as_str()? } catch { _ => "" })
+    if (!p3.is_empty()) { return p3 }
+    ""
+}
+
+/// Extracts a Kick user's avatar URL from either v2 channel/channel-user JSON or Public API v1 /users JSON.
+pub fn extract_kick_avatar_from_json(raw_json: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let direct = kick_cursor_avatar(cur)
+    if (!direct.is_empty()) { return direct }
+    let u_opt: Option<std.json.Cursor> = try { .Some(cur.field("user")?) } catch { _ => .None }
+    if (u_opt is .Some(u)) {
+        let uav = kick_cursor_avatar(u)
+        if (!uav.is_empty()) { return uav }
+    }
+    let d0_opt: Option<std.json.Cursor> = try { .Some(cur.field("data")?.index(0)?) } catch { _ => .None }
+    if (d0_opt is .Some(d0)) {
+        let d0av = kick_cursor_avatar(d0)
+        if (!d0av.is_empty()) { return d0av }
+    }
+    let d_opt: Option<std.json.Cursor> = try { .Some(cur.field("data")?) } catch { _ => .None }
+    if (d_opt is .Some(d)) {
+        let dav = kick_cursor_avatar(d)
+        if (!dav.is_empty()) { return dav }
+    }
+    ""
+}
+
+/// Builds Kick's channel-viewer user lookup URL: `<api_base>/api/v2/channels/<slug>/users/<username>`.
+pub fn build_kick_channel_user_url(api_base: str, channel_slug: str, username: str) -> str {
+    let base = trim_trailing_slash(api_base)
+    if (base.is_empty()) { base = "https://kick.com" }
+    let (slug, _) = normalize_kick_channel(channel_slug)
+    let clean_u = std.text.ascii_lower_str(username.trim())
+    while (clean_u.starts_with("@")) {
+        clean_u = clean_u[1..clean_u.len()].trim()
+    }
+    if (slug.is_empty() || clean_u.is_empty()) {
+        return ""
+    }
+    "${base}/api/v2/channels/${form_encode(slug)}/users/${form_encode(clean_u)}"
+}
+
+fn kick_http_get_body(url: str, extra_headers: str) -> str needs { http.Client, tc_tls.TlsSys } {
+    if (url.is_empty()) { return "" }
+    if (url.starts_with("https://")) {
+        match (tc_tls.https_request("GET", url, extra_headers, "", 8000)) {
             .Ok(resp) => {
                 if (resp.status >= 200 && resp.status < 300) {
-                    std.bytes.of_str(resp.body)
-                } else { return "" }
+                    resp.body
+                } else { "" }
             }
-            .Err(_) => return ""
+            .Err(_) => ""
         }
     } else {
         let resp = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return "" }
         let ok = resp.filter_status_ok() catch { _ => return "" }
-        let b = ok.bytes()
-        let out: Vec<u8> = Vec.with_capacity(b.len())
-        for x in b { out.push(x) }
-        out
+        ok.text() catch { _ => "" }
     }
-    let cur = std.json.Cursor.new(raw_bytes.view_of())
-    try { cur.field("user")?.field("profile_pic")?.as_str()? } catch { _ => "" }
+}
+
+pub fn resolve_kick_user_avatar(api_base: str, slug: str) -> str needs { http.Client, tc_tls.TlsSys } {
+    let base = trim_trailing_slash(api_base)
+    if (base.is_empty()) { base = "https://kick.com" }
+    let (clean_slug, _) = normalize_kick_channel(slug)
+    if (clean_slug.is_empty()) { return "" }
+    let url = "${base}/api/v2/channels/${form_encode(clean_slug)}"
+    let body = kick_http_get_body(url, "Accept: application/json, text/plain, */*\r\nReferer: https://kick.com/\r\n")
+    if (body.is_empty()) { return "" }
+    extract_kick_avatar_from_json(body)
+}
+
+/// Resolves any Kick viewer's avatar URL via `/api/v2/channels/<channel_slug>/users/<username>`,
+/// falling back to the broadcaster channel endpoint only when `username == channel_slug`.
+pub fn resolve_kick_viewer_avatar(api_base: str, channel_slug: str, username: str) -> str needs { http.Client, tc_tls.TlsSys } {
+    let (clean_slug, _) = normalize_kick_channel(channel_slug)
+    let clean_u = std.text.ascii_lower_str(username.trim())
+    while (clean_u.starts_with("@")) {
+        clean_u = clean_u[1..clean_u.len()].trim()
+    }
+    if (clean_u.is_empty()) { return "" }
+    if (!clean_slug.is_empty()) {
+        let ep = build_kick_channel_user_url(api_base, clean_slug, clean_u)
+        let body = kick_http_get_body(ep, "Accept: application/json, text/plain, */*\r\nReferer: https://kick.com/\r\n")
+        if (!body.is_empty()) {
+            let av = extract_kick_avatar_from_json(body)
+            if (!av.is_empty()) { return av }
+        }
+        if (clean_u == clean_slug) {
+            return resolve_kick_user_avatar(api_base, clean_slug)
+        }
+    }
+    resolve_kick_user_avatar(api_base, clean_u)
+}
+
+/// Resolves a Kick chatter's avatar via Kick Public API v1 (`GET /public/v1/users?id=...`)
+/// when OAuth is configured, falling back to `resolve_kick_viewer_avatar`.
+pub fn resolve_kick_avatar_by_user_id(
+    public_api_base: str,
+    oauth_token: str,
+    user_id: str,
+    api_base: str,
+    channel_slug: str,
+    username: str,
+) -> str needs { http.Client, tc_tls.TlsSys } {
+    let cid = user_id.trim()
+    let tok = clean_bearer(oauth_token)
+    if (!cid.is_empty() && !tok.is_empty()) {
+        let pub_base = trim_trailing_slash(public_api_base)
+        if (pub_base.is_empty()) { pub_base = KICK_PUBLIC_API_BASE }
+        let ep = "${pub_base}/users?id=${form_encode(cid)}"
+        let hdrs = "Authorization: Bearer ${tok}\r\nAccept: application/json\r\n"
+        let body = kick_http_get_body(ep, hdrs)
+        if (!body.is_empty()) {
+            let av = extract_kick_avatar_from_json(body)
+            if (!av.is_empty()) { return av }
+        }
+    }
+    resolve_kick_viewer_avatar(api_base, channel_slug, username)
+}
+
+fn parse_kick_sender_badges(sender: std.json.Cursor) -> (Vec<str>, bool) {
+    let roles: Vec<str> = []
+    let is_bot = false
+    let badges_opt: Option<std.json.Cursor> = try { .Some(sender.field("identity")?.field("badges")?) } catch { _ => .None }
+    let .Some(badges) = badges_opt else { return (roles, false) }
+    for i in 0..32u64 {
+        let item_opt: Option<std.json.Cursor> = try { .Some(badges.index(i)?) } catch { _ => .None }
+        let .Some(item) = item_opt else { break }
+        let btype = std.text.ascii_lower_str(try { item.field("type")?.as_str()? } catch { _ => "" })
+        let mapped = if (btype == "broadcaster") {
+            "broadcaster"
+        } else if (btype == "moderator" || btype == "mod") {
+            "mod"
+        } else if (btype == "vip") {
+            "vip"
+        } else if (btype == "subscriber" || btype == "sub_gifter" || btype == "founder") {
+            "subscriber"
+        } else if (btype == "bot") {
+            is_bot = true
+            "bot"
+        } else if (btype == "og" || btype == "verified") {
+            btype.clone()
+        } else {
+            ""
+        }
+        if (!mapped.is_empty() && !roles.contains(mapped)) {
+            roles.push(mapped)
+        }
+    }
+    (roles, is_bot)
+}
+
+fn extract_kick_sender_avatar(sender: std.json.Cursor) -> str {
+    let av = kick_cursor_avatar(sender)
+    if (!av.is_empty()) { return av }
+    let ident_opt: Option<std.json.Cursor> = try { .Some(sender.field("identity")?) } catch { _ => .None }
+    if (ident_opt is .Some(ident)) {
+        let iav = kick_cursor_avatar(ident)
+        if (!iav.is_empty()) { return iav }
+    }
+    let u_opt: Option<std.json.Cursor> = try { .Some(sender.field("user")?) } catch { _ => .None }
+    if (u_opt is .Some(u)) {
+        let uav = kick_cursor_avatar(u)
+        if (!uav.is_empty()) { return uav }
+    }
+    ""
 }
 
 pub fn parse_kick_pusher_frame(raw_json: str) -> Option<tc_chat.Event> {
@@ -101,21 +269,30 @@ pub fn parse_kick_pusher_frame(raw_json: str) -> Option<tc_chat.Event> {
     let ev_name = try { outer.field("event")?.as_str()? } catch { _ => return .None }
     let data_str = try { outer.field("data")?.as_str()? } catch { _ => return .None }
     let inner = std.json.Cursor.new(std.bytes.of_str(data_str).view_of())
-    if (ev_name.contains("ChatMessageEvent")) {
-        let id = try { inner.field("id")?.as_str()? } catch { _ => "" }
-        let content = try { inner.field("content")?.as_str()? } catch { _ => return .None }
-        let sender = try { inner.field("sender")?.field("username")?.as_str()? } catch { _ => "kick_user" }
+    if (ev_name.contains("ChatMessageEvent") || ev_name.contains("ChatMessageSentEvent")) {
+        let msg_cur = try { inner.field("message")? } catch { _ => inner }
+        let id = try { msg_cur.field("id")?.as_str()? } catch { _ => "" }
+        let content = try { msg_cur.field("content")?.as_str()? } catch { _ => return .None }
+        let sender_cur = try { inner.field("sender")? } catch {
+            _ => try { msg_cur.field("sender")? } catch {
+                _ => try { inner.field("user")? } catch { _ => inner }
+            }
+        }
+        let sender = try { sender_cur.field("username")?.as_str()? } catch { _ => "kick_user" }
         let sender_id = try {
-            let n = inner.field("sender")?.field("id")?.as_u64()?
+            let n = sender_cur.field("id")?.as_u64()?
             "${n}"
-        } catch { _ => "" }
-        let pic1 = try { inner.field("sender")?.field("profile_pic")?.as_str()? } catch { _ => "" }
-        let av = if (!pic1.is_empty()) { pic1 } else { try { inner.field("sender")?.field("identity")?.field("profile_pic")?.as_str()? } catch { _ => "" } }
-        let ucol = try { inner.field("sender")?.field("identity")?.field("color")?.as_str()? } catch { _ => "" }
+        } catch { _ => try { sender_cur.field("id")?.as_str()? } catch { _ => "" } }
+        let av = extract_kick_sender_avatar(sender_cur)
+        let ucol1 = try { sender_cur.field("identity")?.field("color")?.as_str()? } catch { _ => "" }
+        let ucol = if (!ucol1.is_empty()) { ucol1 } else { try { sender_cur.field("color")?.as_str()? } catch { _ => "" } }
+        let (roles, is_bot) = parse_kick_sender_badges(sender_cur)
         let ev = parse_kick_message(id, sender, content)
         ev.user_id = sender_id
         ev.avatar_url = av
         ev.user_color = ucol
+        ev.roles = roles
+        ev.is_bot_signal = is_bot
         return .Some(ev)
     }
     if (ev_name.contains("SubscriptionEvent")) {
@@ -282,4 +459,27 @@ test "kick channel normalizer and pusher frame parser (emotes, sub, gift, raid)"
     let host_fr = "{\"event\":\"App\\\\Events\\\\StreamHostEvent\",\"data\":\"{\\\"host_username\\\":\\\"Zed\\\",\\\"number_viewers\\\":42}\"}"
     let .Some(hev) = parse_kick_pusher_frame(host_fr) else { assert false; return }
     assert hev.kind == .Raid && hev.count == 42
+}
+
+test "kick viewer avatar resolution supports non-broadcaster API, Public API v1, and Pusher nested payloads" {
+    assert build_kick_channel_user_url("https://kick.com/", "https://kick.com/MyStreamer", "@ViewerOne") ==
+        "https://kick.com/api/v2/channels/mystreamer/users/viewerone"
+
+    // Non-broadcaster viewer JSON from /api/v2/channels/<slug>/users/<username>
+    assert extract_kick_avatar_from_json("{\"id\":123,\"username\":\"viewerone\",\"profile_pic\":\"https://files.kick.com/images/user/123/pic.webp\"}") ==
+        "https://files.kick.com/images/user/123/pic.webp"
+    assert extract_kick_avatar_from_json("{\"user\":{\"profile_picture\":\"https://files.kick.com/u.png\"}}") ==
+        "https://files.kick.com/u.png"
+    // Public API v1 /users?id=...
+    assert extract_kick_avatar_from_json("{\"data\":[{\"user_id\":55,\"profile_picture\":\"https://files.kick.com/pub55.jpg\"}]}") ==
+        "https://files.kick.com/pub55.jpg"
+    // Rejects non-HTTP(S) avatar strings
+    assert extract_kick_avatar_from_json("{\"profile_pic\":\"javascript:alert(1)\"}") == ""
+
+    // Pusher ChatMessageEvent with nested sender.user.profile_picture and badges
+    let nested_frame = "{\"event\":\"App\\\\Events\\\\ChatMessageSentEvent\",\"data\":\"{\\\"id\\\":\\\"m2\\\",\\\"content\\\":\\\"hey\\\",\\\"sender\\\":{\\\"id\\\":77,\\\"username\\\":\\\"ViewerTwo\\\",\\\"user\\\":{\\\"profile_picture\\\":\\\"https://files.kick.com/v2.png\\\"},\\\"identity\\\":{\\\"color\\\":\\\"#00FF00\\\",\\\"badges\\\":[{\\\"type\\\":\\\"moderator\\\"},{\\\"type\\\":\\\"subscriber\\\"}]}}}\"}"
+    let .Some(ev2) = parse_kick_pusher_frame(nested_frame) else { assert false; return }
+    assert ev2.avatar_url == "https://files.kick.com/v2.png"
+    assert ev2.user_color == "#00FF00"
+    assert ev2.roles.contains("mod") && ev2.roles.contains("subscriber")
 }

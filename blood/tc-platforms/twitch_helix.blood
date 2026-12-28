@@ -3,6 +3,8 @@ namespace tc_platforms
 // Twitch Helix REST helpers for outbound chat, user resolution, and moderation (delete/timeout/ban).
 
 pub const TWITCH_HELIX_BASE: str = "https://api.twitch.tv/helix"
+pub const TWITCH_GQL_URL: str = "https://gql.twitch.tv/gql"
+pub const TWITCH_PUBLIC_CLIENT_ID: str = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 
 fn clean_bearer(tok: str) -> str {
     let t = tok.trim()
@@ -127,6 +129,102 @@ pub fn helix_ban_or_timeout(
     .Ok(())
 }
 
+pub fn build_helix_announcement_body(message: str, color: str) -> str {
+    let msg = json_escape_helix(message.trim())
+    let clr = std.text.ascii_lower_str(color.trim())
+    if (!clr.is_empty()) {
+        "{\"message\":\"${msg}\",\"color\":\"${json_escape_helix(clr)}\"}"
+    } else {
+        "{\"message\":\"${msg}\"}"
+    }
+}
+
+pub fn build_twitch_gql_avatar_body(login: str) -> str {
+    let clean = std.text.ascii_lower_str(login.trim())
+    while (clean.starts_with("@") || clean.starts_with("#")) {
+        clean = clean[1..clean.len()].trim()
+    }
+    let esc = json_escape_helix(clean)
+    "{\"query\":\"query($login:String!){user(login:$login){id,login,displayName,profileImageURL(width:70)}}\",\"variables\":{\"login\":\"${esc}\"}}"
+}
+
+pub fn parse_twitch_gql_avatar_profile(raw_json: str) -> Result<(str, str), str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let u = cur.field("data").field("user") catch { _ => return .Err("twitch gql user not found") }
+    let img = (u.field("profileImageURL").as_str() catch { _ => "" }).trim()
+    if (img.is_empty()) {
+        return .Err("twitch gql empty profileImageURL")
+    }
+    let id = (u.field("id").as_str() catch { _ => "" }).trim()
+    .Ok((id, img))
+}
+
+/// Resolves a Twitch user's `(id, profile_image_url)` anonymously via Twitch's public GQL endpoint
+/// (`https://gql.twitch.tv/gql`) when no Twitch OAuth token is configured.
+pub fn twitch_gql_resolve_avatar(login: str) -> Result<(str, str), str> needs { tc_tls.TlsSys } {
+    let clean = std.text.ascii_lower_str(login.trim())
+    while (clean.starts_with("@") || clean.starts_with("#")) {
+        clean = clean[1..clean.len()].trim()
+    }
+    if (clean.is_empty()) {
+        return .Err("empty twitch login")
+    }
+    let body = build_twitch_gql_avatar_body(clean)
+    let hdrs = "Client-ID: ${TWITCH_PUBLIC_CLIENT_ID}\r\nContent-Type: application/json\r\n"
+    let resp = tc_tls.https_request("POST", TWITCH_GQL_URL, hdrs, body, 6000)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("Twitch GQL HTTP ${resp.status}")
+    }
+    parse_twitch_gql_avatar_profile(resp.body)
+}
+
+/// Resolves a Twitch user's avatar URL via Helix when `oauth_token` is present,
+/// automatically falling back to anonymous GQL lookup when no token is configured (or Helix fails).
+pub fn resolve_twitch_avatar_url(client_id: str, oauth_token: str, login: str) -> str needs { tc_tls.TlsSys } {
+    if (!oauth_token.trim().is_empty()) {
+        if (helix_resolve_user_profile(client_id, oauth_token, login) is .Ok((_id, img))) {
+            if (!img.trim().is_empty()) {
+                return img.trim()
+            }
+        }
+    }
+    if (twitch_gql_resolve_avatar(login) is .Ok((_id, img))) {
+        return img.trim()
+    }
+    ""
+}
+
+pub fn helix_send_announcement(
+    client_id: str,
+    token: str,
+    broadcaster_id: str,
+    moderator_id: str,
+    message: str,
+    color: str,
+) -> Result<(), str> needs { tc_tls.TlsSys } {
+    let req = build_twitch_announcement_req(client_id, token, broadcaster_id, moderator_id, message, color)?
+    let resp = execute_platform_request(req, 8000)?
+    if (resp.status != 204 && resp.status != 200) {
+        return .Err("Helix announcement HTTP ${resp.status}: ${resp.body}")
+    }
+    .Ok(())
+}
+
+pub fn helix_resolve_automod_message(
+    client_id: str,
+    token: str,
+    user_id: str,
+    msg_id: str,
+    action: str,
+) -> Result<(), str> needs { tc_tls.TlsSys } {
+    let req = build_twitch_automod_resolve_req(client_id, token, user_id, msg_id, action)?
+    let resp = execute_platform_request(req, 8000)?
+    if (resp.status != 204 && resp.status != 200) {
+        return .Err("Helix automod resolve HTTP ${resp.status}: ${resp.body}")
+    }
+    .Ok(())
+}
+
 test "twitch helix builders and user parser" {
     let cb = build_helix_chat_body("1", "2", "hello \"chat\"")
     assert cb.contains("\"broadcaster_id\":\"1\"") && cb.contains("hello \\\"chat\\\"")
@@ -136,4 +234,11 @@ test "twitch helix builders and user parser" {
     assert bb == "{\"data\":{\"user_id\":\"99\"}}"
     assert parse_helix_user_id("{\"data\":[{\"id\":\"42\",\"login\":\"alice\"}]}") == .Ok("42")
     assert parse_helix_user_profile("{\"data\":[{\"id\":\"42\",\"login\":\"alice\",\"profile_image_url\":\"https://static-cdn.jtvnw.net/a.png\"}]}") == .Ok(("42", "https://static-cdn.jtvnw.net/a.png"))
+
+    let gql_body = build_twitch_gql_avatar_body("@MrPoundsign")
+    assert gql_body.contains("\"login\":\"mrpoundsign\"")
+    assert gql_body.contains("profileImageURL(width:70)")
+    let gql_ok = "{\"data\":{\"user\":{\"id\":\"9001\",\"login\":\"mrpoundsign\",\"displayName\":\"MrPoundsign\",\"profileImageURL\":\"https://static-cdn.jtvnw.net/jtv_user_pictures/9001-70x70.png\"}}}"
+    assert parse_twitch_gql_avatar_profile(gql_ok) == .Ok(("9001", "https://static-cdn.jtvnw.net/jtv_user_pictures/9001-70x70.png"))
+    assert parse_twitch_gql_avatar_profile("{\"data\":{\"user\":null}}").is_err()
 }

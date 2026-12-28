@@ -2,32 +2,83 @@ namespace tc_eventlog
 
 // Pure-Blood SQLite 3 event log & session store backed by pkg/bsqlite.
 // Runs 100% in-memory via bsqlite.Database.open_memory_rw() in tests (zero disk I/O).
+// Mirrors Go internal/eventlog (schema v4, safe ALTER TABLE migrations, STT logging,
+// in-place content updates, historical STT compaction, guarded moderation updates,
+// QueryFilter + AlertSummary).
+
+pub const OUTCOME_QUEUED: str = "queued"
+pub const OUTCOME_SPOKEN: str = "spoken"
+pub const OUTCOME_DROPPED_STALE: str = "dropped_stale"
+pub const OUTCOME_DROPPED_PANIC: str = "dropped_panic"
+pub const OUTCOME_DROPPED_MODERATION: str = "dropped_moderation"
+pub const OUTCOME_SKIPPED: str = "skipped"
+pub const OUTCOME_ERROR_TTS: str = "error_tts"
+pub const OUTCOME_TTS_DISABLED: str = "tts_disabled"
+pub const OUTCOME_DROPPED_BOT: str = "dropped_bot"
+pub const OUTCOME_DROPPED_BOT_COMMAND: str = "dropped_bot_command"
+pub const OUTCOME_DROPPED_READ_RULES: str = "dropped_read_rules"
+pub const OUTCOME_DROPPED_DISABLED: str = "dropped_disabled"
+pub const OUTCOME_DROPPED_THRESHOLD: str = "dropped_threshold"
+pub const OUTCOME_DROPPED_SANITIZED: str = "dropped_sanitized"
+pub const OUTCOME_MODERATION_EVENT: str = "moderation_event"
+pub const OUTCOME_HELD_FOR_REVIEW: str = "held_for_review"
+pub const OUTCOME_STT: str = "stt"
 
 pub const SCHEMA_SQL: str = """
 CREATE TABLE IF NOT EXISTS stream_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at INTEGER NOT NULL,
     ended_at INTEGER NOT NULL DEFAULT 0,
-    platforms_json TEXT NOT NULL DEFAULT '[]'
+    platforms_json TEXT NOT NULL DEFAULT '[]',
+    channels_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS event_logs (
     id TEXT PRIMARY KEY,
     session_id INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
     platform TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL,
     is_paid_event INTEGER NOT NULL DEFAULT 0,
+    user_id TEXT NOT NULL DEFAULT '',
     user_name TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    user_color TEXT NOT NULL DEFAULT '',
+    roles_json TEXT NOT NULL DEFAULT '[]',
     raw_text TEXT NOT NULL DEFAULT '',
+    translated_text TEXT NOT NULL DEFAULT '',
+    source_lang TEXT NOT NULL DEFAULT '',
     spoken_text TEXT NOT NULL DEFAULT '',
     voice_id TEXT NOT NULL DEFAULT '',
-    outcome TEXT NOT NULL
+    speed REAL NOT NULL DEFAULT 0.0,
+    amount REAL NOT NULL DEFAULT 0.0,
+    unit_amount REAL NOT NULL DEFAULT 0.0,
+    currency TEXT NOT NULL DEFAULT '',
+    item_name TEXT NOT NULL DEFAULT '',
+    reward_title TEXT NOT NULL DEFAULT '',
+    recipient TEXT NOT NULL DEFAULT '',
+    months INTEGER NOT NULL DEFAULT 0,
+    count INTEGER NOT NULL DEFAULT 0,
+    passed_filters INTEGER NOT NULL DEFAULT 0,
+    spoken INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL,
+    outcome_detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS eventlog_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_event_logs_created_at ON event_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_event_logs_platform ON event_logs(platform, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_event_logs_session ON event_logs(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_logs_session_id ON event_logs(session_id);
+CREATE INDEX IF NOT EXISTS idx_event_logs_kind_created ON event_logs(kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_logs_outcome_created ON event_logs(outcome, created_at DESC);
 """
 
 @derive(Eq, Show)
@@ -43,10 +94,134 @@ pub struct EventRecord {
     pub spoken_text: str
     pub voice_id: str
     pub outcome: str
+    pub updated_at: i64 = 0
+    pub channel: str = ""
+    pub user_id: str = ""
+    pub display_name: str = ""
+    pub avatar_url: str = ""
+    pub user_color: str = ""
+    pub roles_json: str = "[]"
+    pub translated_text: str = ""
+    pub source_lang: str = ""
+    pub speed: f64 = 0.0
+    pub amount: f64 = 0.0
+    pub unit_amount: f64 = 0.0
+    pub currency: str = ""
+    pub item_name: str = ""
+    pub reward_title: str = ""
+    pub recipient: str = ""
+    pub months: i64 = 0
+    pub count: i64 = 0
+    pub passed_filters: bool = false
+    pub spoken: bool = false
+    pub outcome_detail: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SessionSnapshot {
+    pub id: i64
+    pub started_at: i64
+    pub ended_at: i64
+    pub platforms_json: str = "[]"
+    pub channels_json: str = "[]"
+    pub last_active_at: i64 = 0
+}
+
+pub fn is_moderated_outcome(outcome: str) -> bool {
+    let o = std.text.ascii_lower_str(outcome.trim())
+    o == OUTCOME_HELD_FOR_REVIEW ||
+        o == OUTCOME_DROPPED_MODERATION ||
+        o == OUTCOME_MODERATION_EVENT ||
+        o == "moderated"
+}
+
+fn outcome_implies_passed_filters(outcome: str) -> bool {
+    let o = std.text.ascii_lower_str(outcome.trim())
+    o == OUTCOME_SPOKEN ||
+        o == OUTCOME_QUEUED ||
+        o == OUTCOME_DROPPED_STALE ||
+        o == OUTCOME_DROPPED_PANIC ||
+        o == OUTCOME_SKIPPED ||
+        o == OUTCOME_ERROR_TTS ||
+        o == OUTCOME_TTS_DISABLED
+}
+
+fn try_add_column(mut db: bsqlite.Database, alter_sql: str) needs { std.sys.Fs } {
+    let _ = db.exec(alter_sql) catch { _ => return }
+}
+
+/// Applies idempotent ALTER TABLE migrations for existing databases created with the legacy 11-column schema.
+pub fn migrate_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    try_add_column(mut db, "ALTER TABLE stream_sessions ADD COLUMN channels_json TEXT NOT NULL DEFAULT '[]'")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN channel TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN user_color TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN roles_json TEXT NOT NULL DEFAULT '[]'")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN translated_text TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN source_lang TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN speed REAL NOT NULL DEFAULT 0.0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN amount REAL NOT NULL DEFAULT 0.0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN unit_amount REAL NOT NULL DEFAULT 0.0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN currency TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN item_name TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN reward_title TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN recipient TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN months INTEGER NOT NULL DEFAULT 0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN count INTEGER NOT NULL DEFAULT 0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN passed_filters INTEGER NOT NULL DEFAULT 0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN spoken INTEGER NOT NULL DEFAULT 0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN outcome_detail TEXT NOT NULL DEFAULT ''")
+
+    let _ = db.exec("""
+CREATE TABLE IF NOT EXISTS eventlog_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_logs_created_at ON event_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_logs_platform ON event_logs(platform, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_logs_session ON event_logs(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_logs_session_id ON event_logs(session_id);
+CREATE INDEX IF NOT EXISTS idx_event_logs_kind_created ON event_logs(kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_logs_outcome_created ON event_logs(outcome, created_at DESC);
+""")?
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec(SCHEMA_SQL)?
+    migrate_schema(mut db)?
+}
+
+pub fn make_stt_record(
+    id: str,
+    session_id: i64,
+    created_at: i64,
+    raw_text: str,
+    translated_text: str,
+    source_lang: str,
+    outcome_detail: str,
+) -> EventRecord {
+    EventRecord {
+        id: id.clone()
+        session_id: session_id
+        created_at: created_at
+        updated_at: created_at
+        platform: "stt"
+        kind: "stt"
+        is_paid_event: false
+        user_name: ""
+        raw_text: raw_text.clone()
+        translated_text: translated_text.clone()
+        source_lang: source_lang.clone()
+        spoken_text: ""
+        voice_id: ""
+        passed_filters: false
+        spoken: false
+        outcome: OUTCOME_STT
+        outcome_detail: outcome_detail.clone()
+    }
 }
 
 pub fn start_session(mut db: bsqlite.Database, started_at: i64, platforms_json: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -61,25 +236,348 @@ pub fn start_session(mut db: bsqlite.Database, started_at: i64, platforms_json: 
     db.last_insert_rowid()
 }
 
+fn json_string_array_add(raw_json: str, item: str) -> str {
+    let clean = item.trim()
+    if (clean.is_empty()) {
+        return if (raw_json.trim().is_empty()) { "[]" } else { raw_json.clone() }
+    }
+    let items: Vec<str> = std.json.decode<Vec<str>>(raw_json) catch { _ => [] }
+    let low = std.text.ascii_lower_str(clean)
+    for ex in items {
+        if (std.text.ascii_lower_str(ex.trim()) == low) {
+            return std.json.encode(items)
+        }
+    }
+    items.push(clean)
+    std.json.encode(items)
+}
+
+pub fn add_session_platform(mut db: bsqlite.Database, session_id: i64, platform: str, channel: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (session_id <= 0) { return }
+    let sel_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(session_id)]
+    let rs = db.query_params("SELECT platforms_json, channels_json FROM stream_sessions WHERE id = ?", sel_p.view_of())?
+    if (rs.len() == 0u64) { return }
+    let cur_p = cell_str(rs.cell(0, 0))
+    let cur_c = cell_str(rs.cell(0, 1))
+    let next_p = json_string_array_add(cur_p, std.text.ascii_lower_str(platform.trim()))
+    let next_c = json_string_array_add(cur_c, channel.trim())
+    let upd_p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(next_p)
+        bsqlite.OwnedVal.text(next_c)
+        bsqlite.OwnedVal.Int(session_id)
+    ]
+    let _ = db.exec_params("UPDATE stream_sessions SET platforms_json = ?, channels_json = ? WHERE id = ?", upd_p.view_of())?
+}
+
+pub fn resume_session(mut db: bsqlite.Database, session_id: i64, platform: str, channel: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (session_id <= 0) { return }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(session_id)]
+    let _ = db.exec_params("UPDATE stream_sessions SET ended_at = 0 WHERE id = ?", p.view_of())?
+    add_session_platform(mut db, session_id, platform, channel)?
+}
+
+pub fn latest_session_last_active(mut db: bsqlite.Database) -> Option<SessionSnapshot> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT id, started_at, ended_at, platforms_json, channels_json FROM stream_sessions ORDER BY id DESC LIMIT 1")?
+    if (rs.len() == 0u64) {
+        return .None
+    }
+    let sid = cell_i64(rs.cell(0, 0))
+    let started = cell_i64(rs.cell(0, 1))
+    let ended = cell_i64(rs.cell(0, 2))
+    let plats = cell_str(rs.cell(0, 3))
+    let chans = cell_str(rs.cell(0, 4))
+    let ev_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(sid)]
+    let ev_rs = db.query_params("SELECT MAX(created_at) FROM event_logs WHERE session_id = ?", ev_p.view_of())?
+    let max_ev = if (ev_rs.len() > 0u64) { cell_i64(ev_rs.cell(0, 0)) } else { 0 }
+    let last_act = started
+    if (ended > last_act) { last_act = ended }
+    if (max_ev > last_act) { last_act = max_ev }
+    .Some(SessionSnapshot {
+        id: sid
+        started_at: started
+        ended_at: ended
+        platforms_json: plats
+        channels_json: chans
+        last_active_at: last_act
+    })
+}
+
 pub fn insert_event(mut db: bsqlite.Database, rec: EventRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
     let paid: i64 = if (rec.is_paid_event) { 1 } else { 0 }
+    let upd_at = if (rec.updated_at > 0) { rec.updated_at } else { rec.created_at }
+    let eff_spoken = rec.spoken || std.text.ascii_lower_str(rec.outcome.trim()) == OUTCOME_SPOKEN
+    let eff_passed = rec.passed_filters || eff_spoken || outcome_implies_passed_filters(rec.outcome)
+    let roles_j = if (rec.roles_json.trim().is_empty()) { "[]" } else { rec.roles_json.clone() }
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(rec.id)
         bsqlite.OwnedVal.Int(rec.session_id)
         bsqlite.OwnedVal.Int(rec.created_at)
+        bsqlite.OwnedVal.Int(upd_at)
         bsqlite.OwnedVal.text(rec.platform)
+        bsqlite.OwnedVal.text(rec.channel)
         bsqlite.OwnedVal.text(rec.kind)
         bsqlite.OwnedVal.Int(paid)
+        bsqlite.OwnedVal.text(rec.user_id)
         bsqlite.OwnedVal.text(rec.user_name)
+        bsqlite.OwnedVal.text(rec.display_name)
+        bsqlite.OwnedVal.text(rec.avatar_url)
+        bsqlite.OwnedVal.text(rec.user_color)
+        bsqlite.OwnedVal.text(roles_j)
         bsqlite.OwnedVal.text(rec.raw_text)
+        bsqlite.OwnedVal.text(rec.translated_text)
+        bsqlite.OwnedVal.text(rec.source_lang)
         bsqlite.OwnedVal.text(rec.spoken_text)
         bsqlite.OwnedVal.text(rec.voice_id)
+        bsqlite.OwnedVal.Real(rec.speed)
+        bsqlite.OwnedVal.Real(rec.amount)
+        bsqlite.OwnedVal.Real(rec.unit_amount)
+        bsqlite.OwnedVal.text(rec.currency)
+        bsqlite.OwnedVal.text(rec.item_name)
+        bsqlite.OwnedVal.text(rec.reward_title)
+        bsqlite.OwnedVal.text(rec.recipient)
+        bsqlite.OwnedVal.Int(rec.months)
+        bsqlite.OwnedVal.Int(rec.count)
+        bsqlite.OwnedVal.Int(if (eff_passed) { 1 } else { 0 })
+        bsqlite.OwnedVal.Int(if (eff_spoken) { 1 } else { 0 })
         bsqlite.OwnedVal.text(rec.outcome)
+        bsqlite.OwnedVal.text(rec.outcome_detail)
     ]
     let _ = db.exec_params(
-        "INSERT INTO event_logs(id, session_id, created_at, platform, kind, is_paid_event, user_name, raw_text, spoken_text, voice_id, outcome) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        """
+INSERT INTO event_logs(
+            id, session_id, created_at, updated_at, platform, channel, kind, is_paid_event,
+            user_id, user_name, display_name, avatar_url, user_color, roles_json,
+            raw_text, translated_text, source_lang, spoken_text, voice_id, speed,
+            amount, unit_amount, currency, item_name, reward_title, recipient,
+            months, count, passed_filters, spoken, outcome, outcome_detail
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
         params.view_of(),
     )?
+}
+
+pub fn insert_stt_event(
+    mut db: bsqlite.Database,
+    id: str,
+    session_id: i64,
+    created_at: i64,
+    raw_text: str,
+    translated_text: str,
+    source_lang: str,
+    outcome_detail: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rec = make_stt_record(id, session_id, created_at, raw_text, translated_text, source_lang, outcome_detail)
+    insert_event(mut db, rec)?
+    let _ = reindex_event_trigrams(mut db, id, "${raw_text} ${translated_text}") catch { _ => () }
+}
+
+/// Updates raw_text, translated_text, source_lang, outcome_detail, and updated_at in place
+/// (used for live STT coalescing and Whisper refinement). Returns true if the row existed.
+pub fn update_event_content(
+    mut db: bsqlite.Database,
+    id: str,
+    raw_text: str,
+    translated_text: str,
+    source_lang: str,
+    outcome_detail: str,
+    updated_at: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean_id = id.trim()
+    if (clean_id.is_empty()) {
+        return false
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(raw_text)
+        bsqlite.OwnedVal.text(translated_text)
+        bsqlite.OwnedVal.text(source_lang)
+        bsqlite.OwnedVal.text(outcome_detail)
+        bsqlite.OwnedVal.Int(updated_at)
+        bsqlite.OwnedVal.text(clean_id)
+    ]
+    let affected = db.exec_params(
+        "UPDATE event_logs SET raw_text = ?, translated_text = ?, source_lang = ?, outcome_detail = ?, updated_at = ? WHERE id = ?",
+        params.view_of(),
+    )?
+    if (affected > 0) {
+        let _ = reindex_event_trigrams(mut db, clean_id, "${raw_text} ${translated_text}") catch { _ => () }
+        return true
+    }
+    false
+}
+
+/// Guarded outcome update matching Go UpdateOutcome: refuses to overwrite a row whose
+/// outcome is already 'dropped_moderation' (or legacy 'moderated') so late TTS callbacks
+/// cannot un-moderate a deleted/banned message. Returns true if the row was updated.
+pub fn update_event_outcome(
+    mut db: bsqlite.Database,
+    id: str,
+    spoken: bool,
+    outcome: str,
+    outcome_detail: str,
+    speed: f64,
+    updated_at: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean_id = id.trim()
+    if (clean_id.is_empty()) {
+        return false
+    }
+    let spk_i: i64 = if (spoken) { 1 } else { 0 }
+    let affected = if (speed > 0.0) {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(spk_i)
+            bsqlite.OwnedVal.text(outcome)
+            bsqlite.OwnedVal.text(outcome_detail)
+            bsqlite.OwnedVal.Int(updated_at)
+            bsqlite.OwnedVal.Real(speed)
+            bsqlite.OwnedVal.text(clean_id)
+            bsqlite.OwnedVal.text(OUTCOME_DROPPED_MODERATION)
+        ]
+        db.exec_params(
+            "UPDATE event_logs SET spoken = ?, outcome = ?, outcome_detail = ?, updated_at = ?, speed = ? WHERE id = ? AND outcome != ? AND outcome != 'moderated'",
+            params.view_of(),
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(spk_i)
+            bsqlite.OwnedVal.text(outcome)
+            bsqlite.OwnedVal.text(outcome_detail)
+            bsqlite.OwnedVal.Int(updated_at)
+            bsqlite.OwnedVal.text(clean_id)
+            bsqlite.OwnedVal.text(OUTCOME_DROPPED_MODERATION)
+        ]
+        db.exec_params(
+            "UPDATE event_logs SET spoken = ?, outcome = ?, outcome_detail = ?, updated_at = ? WHERE id = ? AND outcome != ? AND outcome != 'moderated'",
+            params.view_of(),
+        )?
+    }
+    affected > 0
+}
+
+/// Reports whether any of the given event IDs is durably stored as moderated.
+pub fn is_event_moderated(mut db: bsqlite.Database, ids: [str]) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for raw_id in ids {
+        let clean = raw_id.trim()
+        if (clean.is_empty()) { continue }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(clean)
+            bsqlite.OwnedVal.text(OUTCOME_DROPPED_MODERATION)
+        ]
+        let rs = db.query_params(
+            "SELECT 1 FROM event_logs WHERE id = ? AND (outcome = ? OR outcome = 'moderated') LIMIT 1",
+            params.view_of(),
+        )?
+        if (rs.len() > 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+fn mark_moderated_scoped(
+    mut db: bsqlite.Database,
+    session_id: i64,
+    since_ms: i64,
+    until_ms: i64,
+    platform: str,
+    detail: str,
+    extra_where: str,
+    extra_args: [bsqlite.OwnedVal],
+    updated_at: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plat = std.text.ascii_lower_str(platform.trim())
+    if (plat.is_empty()) { return 0 }
+    if (session_id <= 0 && since_ms <= 0) {
+        return 0
+    }
+    let scopes: Vec<(str, i64)> = []
+    if (session_id > 0 && since_ms > 0) {
+        scopes.push((" AND session_id = ?", session_id))
+        scopes.push((" AND session_id = 0 AND created_at >= ?", since_ms))
+    } else if (session_id > 0) {
+        scopes.push((" AND session_id = ?", session_id))
+    } else {
+        scopes.push((" AND session_id = 0 AND created_at >= ?", since_ms))
+    }
+
+    let total: i64 = 0
+    for (sc_sql, sc_val) in scopes {
+        let q = "UPDATE event_logs SET spoken = 0, outcome = ?, outcome_detail = ?, updated_at = ? WHERE LOWER(TRIM(platform)) = ? AND LOWER(TRIM(kind)) = 'message' AND outcome NOT IN (?, ?)${extra_where}${sc_sql}"
+        let args: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(OUTCOME_DROPPED_MODERATION)
+            bsqlite.OwnedVal.text(detail)
+            bsqlite.OwnedVal.Int(updated_at)
+            bsqlite.OwnedVal.text(plat)
+            bsqlite.OwnedVal.text(OUTCOME_DROPPED_MODERATION)
+            bsqlite.OwnedVal.text(OUTCOME_MODERATION_EVENT)
+        ]
+        for ea in extra_args {
+            args.push(ea.clone())
+        }
+        args.push(bsqlite.OwnedVal.Int(sc_val))
+        if (until_ms > 0) {
+            q.push(" AND created_at <= ?")
+            args.push(bsqlite.OwnedVal.Int(until_ms))
+        }
+        total += db.exec_params(q, args.view_of())?
+    }
+    total
+}
+
+fn strip_leading_at(raw: str) -> str {
+    let s = raw.trim()
+    while (s.starts_with("@")) {
+        s = s[1..s.len()].trim()
+    }
+    s
+}
+
+/// Marks chat messages from a user on a platform (scoped to session_id / since_ms and optional until_ms)
+/// as dropped_moderation. Refuses unscoped updates when both session_id <= 0 and since_ms <= 0.
+pub fn mark_user_moderated(
+    mut db: bsqlite.Database,
+    session_id: i64,
+    since_ms: i64,
+    until_ms: i64,
+    platform: str,
+    user_id: str,
+    user_name: str,
+    detail: str,
+    updated_at: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cid = user_id.trim()
+    let cname = std.text.ascii_lower_str(strip_leading_at(user_name))
+    if (cid.is_empty() && cname.is_empty()) {
+        return 0
+    }
+    let extra_where = ""
+    let extra_args: Vec<bsqlite.OwnedVal> = []
+    if (!cid.is_empty() && !cname.is_empty()) {
+        extra_where = " AND ((TRIM(user_id) != '' AND TRIM(user_id) = ?) OR (TRIM(user_id) = '' AND LOWER(LTRIM(TRIM(user_name), '@')) = ?))"
+        extra_args.push(bsqlite.OwnedVal.text(cid))
+        extra_args.push(bsqlite.OwnedVal.text(cname))
+    } else if (!cid.is_empty()) {
+        extra_where = " AND TRIM(user_id) = ?"
+        extra_args.push(bsqlite.OwnedVal.text(cid))
+    } else {
+        extra_where = " AND LOWER(LTRIM(TRIM(user_name), '@')) = ?"
+        extra_args.push(bsqlite.OwnedVal.text(cname))
+    }
+    mark_moderated_scoped(mut db, session_id, since_ms, until_ms, platform, detail, extra_where, extra_args.view_of(), updated_at)?
+}
+
+/// Marks all chat messages on a platform (scoped to session_id / since_ms and optional until_ms)
+/// as dropped_moderation. Refuses unscoped updates when both session_id <= 0 and since_ms <= 0.
+pub fn mark_platform_moderated(
+    mut db: bsqlite.Database,
+    session_id: i64,
+    since_ms: i64,
+    until_ms: i64,
+    platform: str,
+    detail: str,
+    updated_at: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let empty_args: Vec<bsqlite.OwnedVal> = []
+    mark_moderated_scoped(mut db, session_id, since_ms, until_ms, platform, detail, "", empty_args.view_of(), updated_at)?
 }
 
 pub fn search_events(mut db: bsqlite.Database, needle: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -87,9 +585,10 @@ pub fn search_events(mut db: bsqlite.Database, needle: str) -> Vec<str> needs { 
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(pattern)
         bsqlite.OwnedVal.text(pattern)
+        bsqlite.OwnedVal.text(pattern)
     ]
     let rs = db.query_params(
-        "SELECT id FROM event_logs WHERE raw_text LIKE ? OR user_name LIKE ? ORDER BY created_at DESC",
+        "SELECT id FROM event_logs WHERE raw_text LIKE ? OR user_name LIKE ? OR translated_text LIKE ? ORDER BY created_at DESC",
         params.view_of(),
     )?
     let ids: Vec<str> = []
@@ -106,16 +605,35 @@ pub fn search_events(mut db: bsqlite.Database, needle: str) -> Vec<str> needs { 
 pub fn prune_events_older_than(mut db: bsqlite.Database, cutoff_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff_ms)]
     let cnt_rs = db.query_params("SELECT COUNT(*) FROM event_logs WHERE created_at < ?", params.view_of())?
-    let removed: i64 = if (cnt_rs.len() > 0) {
-        if (cnt_rs.cell(0, 0) is .Some(v)) {
-            if (v.as_i64() is .Some(n)) { n } else { 0 }
-        } else { 0 }
-    } else { 0 }
+    let removed: i64 = if (cnt_rs.len() > 0) { cell_i64(cnt_rs.cell(0, 0)) } else { 0 }
     let _ = db.exec_params(
         "DELETE FROM event_logs_trigrams WHERE event_id IN (SELECT id FROM event_logs WHERE created_at < ?)",
         params.view_of(),
     ) catch { _ => 0 }
     let _ = db.exec_params("DELETE FROM event_logs WHERE created_at < ?", params.view_of())?
+    removed
+}
+
+/// Separate retention pruning for regular chat (is_paid_event = 0) vs paid/stream events (is_paid_event != 0).
+/// Passing <= 0 for either cutoff retains that category forever.
+pub fn prune_events_with_retention(mut db: bsqlite.Database, chat_cutoff_ms: i64, event_cutoff_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let removed: i64 = 0
+    if (chat_cutoff_ms > 0) {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(chat_cutoff_ms)]
+        let _ = db.exec_params(
+            "DELETE FROM event_logs_trigrams WHERE event_id IN (SELECT id FROM event_logs WHERE is_paid_event = 0 AND created_at < ?)",
+            p.view_of(),
+        ) catch { _ => 0 }
+        removed += db.exec_params("DELETE FROM event_logs WHERE is_paid_event = 0 AND created_at < ?", p.view_of())?
+    }
+    if (event_cutoff_ms > 0) {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(event_cutoff_ms)]
+        let _ = db.exec_params(
+            "DELETE FROM event_logs_trigrams WHERE event_id IN (SELECT id FROM event_logs WHERE is_paid_event != 0 AND created_at < ?)",
+            p.view_of(),
+        ) catch { _ => 0 }
+        removed += db.exec_params("DELETE FROM event_logs WHERE is_paid_event != 0 AND created_at < ?", p.view_of())?
+    }
     removed
 }
 
@@ -127,12 +645,34 @@ pub fn list_sessions(mut db: bsqlite.Database, limit: i64) -> Vec<(i64, i64, i64
     )?
     let out: Vec<(i64, i64, i64)> = []
     for i in 0..rs.len() {
-        let id = if (rs.cell(i, 0) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
-        let s_at = if (rs.cell(i, 1) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
-        let e_at = if (rs.cell(i, 2) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        let id = cell_i64(rs.cell(i, 0))
+        let s_at = cell_i64(rs.cell(i, 1))
+        let e_at = cell_i64(rs.cell(i, 2))
         out.push((id, s_at, e_at))
     }
     out
+}
+
+pub fn cell_str(v: Option<view bsqlite.OwnedVal>) -> str {
+    if (v is .Some(ov)) {
+        if (ov.as_str() is .Some(s)) { return s.clone() }
+    }
+    ""
+}
+
+pub fn cell_i64(v: Option<view bsqlite.OwnedVal>) -> i64 {
+    if (v is .Some(ov)) {
+        if (ov.as_i64() is .Some(n)) { return n }
+    }
+    0
+}
+
+pub fn cell_f64(v: Option<view bsqlite.OwnedVal>) -> f64 {
+    if (v is .Some(ov)) {
+        if (ov.as_f64() is .Some(x)) { return x }
+        if (ov.as_i64() is .Some(n)) { return n.to_f64() }
+    }
+    0.0
 }
 
 test "in-memory bsqlite session, insert, and LIKE search" {
@@ -174,6 +714,109 @@ test "in-memory bsqlite session, insert, and LIKE search" {
         assert hits == ["ev-1"]
         let all_hits = search_events(mut db, "bob")?
         assert all_hits == ["ev-2"]
+    }
+}
+
+test "safe alter table migration upgrades legacy 11-column database" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        let _ = db.exec("""
+CREATE TABLE stream_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL DEFAULT 0,
+    platforms_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE event_logs (
+    id TEXT PRIMARY KEY,
+    session_id INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    platform TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    is_paid_event INTEGER NOT NULL DEFAULT 0,
+    user_name TEXT NOT NULL,
+    raw_text TEXT NOT NULL DEFAULT '',
+    spoken_text TEXT NOT NULL DEFAULT '',
+    voice_id TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL
+);
+INSERT INTO event_logs(id, session_id, created_at, platform, kind, is_paid_event, user_name, raw_text, spoken_text, voice_id, outcome)
+VALUES('legacy-1', 1, 1000, 'twitch', 'message', 0, 'alice', 'old row', 'old row', 'af_heart', 'spoken');
+""")?
+
+        // Upgrading twice must be completely idempotent.
+        init_schema(mut db)?
+        init_schema(mut db)?
+
+        // Insert an STT row using extended columns and update it in place.
+        insert_stt_event(mut db, "stt-1", 1, 2000, "hello mic", "[JA] こんにちは", "en", "en • 120ms")?
+        assert update_event_content(mut db, "stt-1", "hello mic refined", "[JA] こんにちは更新", "en", "en • 240ms • 2 parts", 2500)?
+        assert !update_event_content(mut db, "missing-id", "x", "", "en", "", 3000)?
+
+        let res = query_events(mut db, QueryFilter { session_id: 1, show_stt: true })?
+        assert res.total_count == 2
+        assert res.entries[0].id == "stt-1"
+        assert res.entries[0].raw_text == "hello mic refined"
+        assert res.entries[0].translated_text == "[JA] こんにちは更新"
+        assert res.entries[0].outcome_detail == "en • 240ms • 2 parts"
+        assert res.entries[0].updated_at == 2500
+        assert res.entries[1].id == "legacy-1"
+    }
+}
+
+test "guarded moderation outcome updates prevent late playback callbacks from un-moderating" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        init_schema(mut db)?
+
+        insert_event(mut db, EventRecord {
+            id: "m1"
+            session_id: 5
+            created_at: 1000
+            platform: "twitch"
+            kind: "message"
+            is_paid_event: false
+            user_id: "u1"
+            user_name: "troll"
+            raw_text: "bad words"
+            spoken_text: "bad words"
+            voice_id: "af_heart"
+            outcome: OUTCOME_QUEUED
+            passed_filters: true
+        })?
+        assert !is_event_moderated(mut db, ["m1"])?
+
+        // Moderate the row
+        assert update_event_outcome(mut db, "m1", false, OUTCOME_DROPPED_MODERATION, "Deleted by mod", 0.0, 1200)?
+        assert is_event_moderated(mut db, ["m1"])?
+
+        // Late playback completion callback MUST be rejected by guard!
+        assert !update_event_outcome(mut db, "m1", true, OUTCOME_SPOKEN, "Finished", 1.0, 1500)?
+
+        let res = query_events(mut db, QueryFilter { session_id: 5 })?
+        assert res.entries.len() == 1u64
+        assert res.entries[0].outcome == OUTCOME_DROPPED_MODERATION
+        assert !res.entries[0].spoken
+
+        // Scoped user moderation marks only target user's chat messages
+        insert_event(mut db, EventRecord {
+            id: "m2", session_id: 5, created_at: 2000, platform: "twitch", kind: "message"
+            is_paid_event: false, user_id: "u2", user_name: "spammer", raw_text: "spam", spoken_text: "spam"
+            voice_id: "af_heart", outcome: OUTCOME_SPOKEN, spoken: true
+        })?
+        insert_event(mut db, EventRecord {
+            id: "m3", session_id: 5, created_at: 2100, platform: "twitch", kind: "message"
+            is_paid_event: false, user_id: "u3", user_name: "innocent", raw_text: "hi", spoken_text: "hi"
+            voice_id: "af_heart", outcome: OUTCOME_SPOKEN, spoken: true
+        })?
+        assert mark_user_moderated(mut db, 0, 0, 0, "twitch", "u2", "spammer", "Banned", 2500)? == 0 // unscoped refused
+        assert mark_user_moderated(mut db, 5, 0, 2200, "twitch", "u2", "spammer", "Banned", 2500)? == 1
+        assert is_event_moderated(mut db, ["m2"])?
+        assert !is_event_moderated(mut db, ["m3"])?
+        assert mark_platform_moderated(mut db, 5, 0, 2200, "twitch", "Chat cleared", 2600)? == 1
+        assert is_event_moderated(mut db, ["m3"])?
     }
 }
 

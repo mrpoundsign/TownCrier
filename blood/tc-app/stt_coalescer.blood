@@ -1,0 +1,548 @@
+namespace tc_app
+
+// Live STT utterance coalescing state machine mirroring Go internal/app/stt_log_coalescer.go.
+// Combines adjacent Whisper VAD fragments belonging to the same spoken thought:
+// - 2500ms silence gap after terminal punctuation
+// - 4500ms silence gap mid-thought (no terminal punctuation, abbreviations, ellipses)
+// - Max 600 Unicode characters and 28s total audio per coalesced entry
+// - Multi-language translation line merging ([JA] ... • [ES] ...)
+
+pub const STT_LOG_MERGE_GAP_COMPLETE_MS: i64 = 2500
+pub const STT_LOG_MERGE_GAP_INCOMPLETE_MS: i64 = 4500
+pub const STT_LOG_MAX_AUDIO_MS: i64 = 28000
+pub const STT_LOG_MAX_TEXT_RUNES: u64 = 600u64
+
+fn stt_scalar_u32(c: u32) -> u32 {
+    c
+}
+
+fn stt_is_cjk_scalar(r: u32) -> bool {
+    (r >= 0x1100u32 && r <= 0x11FFu32) ||
+        (r >= 0x3040u32 && r <= 0x30FFu32) ||
+        (r >= 0x31F0u32 && r <= 0x31FFu32) ||
+        (r >= 0x3400u32 && r <= 0x4DBFu32) ||
+        (r >= 0x4E00u32 && r <= 0x9FFFu32) ||
+        (r >= 0xAC00u32 && r <= 0xD7AFu32) ||
+        (r >= 0xF900u32 && r <= 0xFAFFu32) ||
+        (r >= 0xFF66u32 && r <= 0xFF9Du32) ||
+        (r >= 0x20000u32 && r <= 0x323AFu32)
+}
+
+fn stt_is_ws_scalar(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 0x3000u32
+}
+
+fn stt_split_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        let cu = stt_scalar_u32(c)
+        if (stt_is_ws_scalar(cu)) {
+            if (!cur.is_empty()) {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_scalar(mut cur, cu)
+        }
+    }
+    if (!cur.is_empty()) {
+        out.push(cur)
+    }
+    out
+}
+
+fn stt_rune_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() { n += 1u64 }
+    n
+}
+
+fn stt_first_scalar(s: str) -> u32 {
+    for c in s.chars() { return stt_scalar_u32(c) }
+    0u32
+}
+
+fn stt_last_scalar(s: str) -> u32 {
+    let last: u32 = 0u32
+    for c in s.chars() { last = stt_scalar_u32(c) }
+    last
+}
+
+fn stt_is_closer(c: u32) -> bool {
+    c == 0x22u32 || c == 0x27u32 || c == 0x201Du32 || c == 0x2019u32 ||
+        c == 0x29u32 || c == 0x5Du32 || c == 0x7Du32 ||
+        c == 0x300Du32 || c == 0x300Fu32 || c == 0xFF09u32
+}
+
+fn stt_is_opener(c: u32) -> bool {
+    c == 0x22u32 || c == 0x27u32 || c == 0x201Cu32 || c == 0x2018u32 ||
+        c == 0x28u32 || c == 0x5Bu32 || c == 0x7Bu32
+}
+
+fn stt_trim_right_closers(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() { chars.push(stt_scalar_u32(c)) }
+    let end = chars.len()
+    while (end > 0u64 && stt_is_closer(chars[end - 1u64])) {
+        end -= 1u64
+    }
+    let out = ""
+    for i in 0..end { std.text.push_scalar(mut out, chars[i]) }
+    out
+}
+
+fn stt_trim_left_openers(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() { chars.push(stt_scalar_u32(c)) }
+    let start: u64 = 0u64
+    while (start < chars.len() && stt_is_opener(chars[start])) {
+        start += 1u64
+    }
+    let out = ""
+    for i in start..chars.len() { std.text.push_scalar(mut out, chars[i]) }
+    out
+}
+
+fn is_sentence_abbreviation(lower_word: str) -> bool {
+    lower_word == "mr." || lower_word == "mrs." || lower_word == "ms." ||
+        lower_word == "dr." || lower_word == "st." || lower_word == "jr." ||
+        lower_word == "sr." || lower_word == "vs." || lower_word == "etc." ||
+        lower_word == "e.g." || lower_word == "i.e." || lower_word == "u.s." ||
+        lower_word == "a.m." || lower_word == "p.m."
+}
+
+/// Reports whether an STT utterance ends with sentence-terminating punctuation
+/// (excluding ellipses, single-letter initials, and common abbreviations).
+pub fn stt_text_looks_complete(text: str) -> bool {
+    let trimmed = text.trim()
+    if (trimmed.is_empty()) { return false }
+    let fields = stt_split_fields(trimmed)
+    if (fields.len() == 0u64) { return false }
+    let last_tok = stt_trim_right_closers(fields[fields.len() - 1u64])
+    if (last_tok.is_empty()) { return false }
+    if (last_tok.ends_with("..") || last_tok.ends_with("…")) { return false }
+    let lr = stt_last_scalar(last_tok)
+    let is_term = lr == 0x2Eu32 || lr == 0x21u32 || lr == 0x3Fu32 ||
+        lr == 0x3002u32 || lr == 0xFF01u32 || lr == 0xFF1Fu32
+    if (!is_term) { return false }
+    if (lr == 0x2Eu32) {
+        let clean = stt_trim_left_openers(std.text.ascii_lower_str(last_tok))
+        if (clean.len() <= 2u64 || is_sentence_abbreviation(clean)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Joins two consecutive STT transcript fragments, deduplicating trailing/leading ellipses
+/// and omitting the separating space between adjacent CJK characters.
+pub fn join_stt_text(prev: str, next: str) -> str {
+    let p = prev.trim()
+    let n = next.trim()
+    if (p.is_empty()) { return n }
+    if (n.is_empty()) { return p }
+    if (p.ends_with("...") || p.ends_with("…")) {
+        if (n.starts_with("...")) {
+            n = n[3..n.len()].trim()
+        } else if (n.starts_with("…")) {
+            n = n["…".len()..n.len()].trim()
+        }
+        if (n.is_empty()) { return p }
+    }
+    let lr = stt_last_scalar(p)
+    let fr = stt_first_scalar(n)
+    if (stt_is_cjk_scalar(lr) && stt_is_cjk_scalar(fr)) {
+        "${p}${n}"
+    } else {
+        "${p} ${n}"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SttTransLine {
+    pub lang: str = ""
+    pub text: str = ""
+}
+
+pub fn merge_stt_trans_lines(existing: [SttTransLine], added: [SttTransLine]) -> Vec<SttTransLine> {
+    let out: Vec<SttTransLine> = []
+    for ex in existing {
+        out.push(SttTransLine {
+            lang: std.text.ascii_upper_str(ex.lang.trim())
+            text: ex.text.trim()
+        })
+    }
+    for raw_add in added {
+        let add_txt = raw_add.text.trim()
+        if (add_txt.is_empty()) { continue }
+        let add_lang = std.text.ascii_upper_str(raw_add.lang.trim())
+        let merged = false
+        for i in 0..out.len() {
+            if (out[i].lang == add_lang) {
+                out[i].text = join_stt_text(out[i].text, add_txt)
+                merged = true
+                break
+            }
+        }
+        if (!merged) {
+            out.push(SttTransLine { lang: add_lang, text: add_txt })
+        }
+    }
+    out
+}
+
+pub fn format_stt_trans_lines(lines: [SttTransLine]) -> str {
+    if (lines.len() == 0u64) {
+        return ""
+    }
+    if (lines.len() == 1u64) {
+        return lines[0].text.clone()
+    }
+    let parts: Vec<str> = []
+    for tl in lines {
+        if (!tl.lang.is_empty()) {
+            parts.push("[${tl.lang}] ${tl.text}")
+        } else {
+            parts.push(tl.text.clone())
+        }
+    }
+    std.text.join(parts, " • ")
+}
+
+pub fn format_stt_outcome_detail(
+    source_lang: str,
+    decode_ms: i64,
+    fired_names: [str],
+    fragment_count: i64,
+    refined: bool,
+) -> str {
+    let parts: Vec<str> = []
+    let clean_lang = std.text.ascii_lower_str(source_lang.trim())
+    if (!clean_lang.is_empty()) {
+        parts.push(clean_lang)
+    }
+    if (decode_ms > 0) {
+        parts.push("${decode_ms}ms")
+    }
+    if (fragment_count > 1) {
+        parts.push("${fragment_count} parts")
+    }
+    if (refined) {
+        parts.push("refined")
+    }
+    if (fired_names.len() > 0u64) {
+        let joined_names: Vec<str> = []
+        for fnm in fired_names { joined_names.push(fnm.clone()) }
+        parts.push("Fired: ${std.text.join(joined_names, ", ")}")
+    }
+    std.text.join(parts, " • ")
+}
+
+@derive(Eq, Show)
+pub struct SttFragmentInput {
+    pub event_id: str
+    pub session_id: i64 = 0
+    pub raw_text: str
+    pub trans_lines: Vec<SttTransLine> = []
+    pub source_lang: str = ""
+    pub decode_ms: i64 = 0
+    pub audio_dur_ms: i64 = 0
+    pub captured_at_ms: i64 = 0
+    pub fired_names: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SttActiveEntry {
+    pub entry_id: str
+    pub session_id: i64 = 0
+    pub created_at_ms: i64 = 0
+    pub last_segment_end_ms: i64 = 0
+    pub raw_text: str = ""
+    pub trans_lines: Vec<SttTransLine> = []
+    pub source_lang: str = ""
+    pub total_decode_ms: i64 = 0
+    pub fragment_count: i64 = 1
+    pub total_audio_ms: i64 = 0
+    pub generation: u64 = 1u64
+    pub settle_due_ms: i64 = 0
+}
+
+@derive(Eq, Show)
+pub enum SttCoalesceAction {
+    Ignore
+    InsertNew { record: tc_eventlog.EventRecord }
+    UpdateExisting {
+        id: str
+        raw_text: str
+        translated_text: str
+        source_lang: str
+        outcome_detail: str
+        updated_at: i64
+        fragment_count: i64
+        fallback_record: tc_eventlog.EventRecord
+    }
+}
+
+@derive(Eq, Show)
+pub struct SttLogCoalescer {
+    pub active: Option<SttActiveEntry> = .None
+    pub complete_gap_ms: i64 = STT_LOG_MERGE_GAP_COMPLETE_MS
+    pub incomplete_gap_ms: i64 = STT_LOG_MERGE_GAP_INCOMPLETE_MS
+    pub max_audio_ms: i64 = STT_LOG_MAX_AUDIO_MS
+    pub max_text_runes: u64 = STT_LOG_MAX_TEXT_RUNES
+    pub db_epoch: u64 = 0u64
+}
+
+pub fn SttLogCoalescer.new() -> SttLogCoalescer {
+    SttLogCoalescer {}
+}
+
+pub fn SttLogCoalescer.merge_gap_for(c: SttLogCoalescer, prev_text: str) -> i64 {
+    if (stt_text_looks_complete(prev_text)) {
+        if (c.complete_gap_ms > 0) { c.complete_gap_ms } else { STT_LOG_MERGE_GAP_COMPLETE_MS }
+    } else {
+        if (c.incomplete_gap_ms > 0) { c.incomplete_gap_ms } else { STT_LOG_MERGE_GAP_INCOMPLETE_MS }
+    }
+}
+
+/// Closes the currently active coalesced thought (if any) and returns it for optional refinement.
+pub fn SttLogCoalescer.seal(mut c: SttLogCoalescer) -> Option<SttActiveEntry> {
+    let prev = c.active.clone()
+    c.active = .None
+    prev
+}
+
+/// Seals any active entry and advances the DB epoch (used around historical compaction or DB restore).
+pub fn SttLogCoalescer.bump_epoch(mut c: SttLogCoalescer) -> u64 {
+    let _ = c.seal()
+    c.db_epoch += 1u64
+    c.db_epoch
+}
+
+/// Checks if the active thought has settled past its merge gap while the user is not speaking.
+pub fn SttLogCoalescer.poll_settled(mut c: SttLogCoalescer, now_ms: i64, is_speaking: bool) -> Option<SttActiveEntry> {
+    if (is_speaking) {
+        return .None
+    }
+    let should_seal = if (c.active is .Some(act)) {
+        act.settle_due_ms > 0 && now_ms >= act.settle_due_ms
+    } else {
+        false
+    }
+    if (should_seal) {
+        return c.seal()
+    }
+    .None
+}
+
+fn clean_trans_lines(raw_text: str, lines: [SttTransLine]) -> Vec<SttTransLine> {
+    let out: Vec<SttTransLine> = []
+    let raw_low = std.text.ascii_lower_str(raw_text.trim())
+    for l in lines {
+        let t = l.text.trim()
+        if (t.is_empty() || std.text.ascii_lower_str(t) == raw_low) {
+            continue
+        }
+        out.push(SttTransLine {
+            lang: std.text.ascii_upper_str(l.lang.trim())
+            text: t
+        })
+    }
+    out
+}
+
+/// Processes a newly finalized Whisper transcript fragment and returns whether to insert a new
+/// EventLog STT row or update the active coalesced STT row in place.
+pub fn SttLogCoalescer.record(mut c: SttLogCoalescer, inp: SttFragmentInput) -> SttCoalesceAction {
+    let raw_text = inp.raw_text.trim()
+    if (raw_text.is_empty()) {
+        return .Ignore
+    }
+    let source_lang = std.text.ascii_lower_str(inp.source_lang.trim())
+    let trans_lines = clean_trans_lines(raw_text, inp.trans_lines.view_of())
+    let empty_fired: Vec<str> = []
+
+    // Fired bot voice commands always seal any prior thought and log as standalone entries.
+    if (inp.fired_names.len() > 0u64) {
+        let _ = c.seal()
+        let detail = format_stt_outcome_detail(source_lang, inp.decode_ms, inp.fired_names.view_of(), 1, false)
+        let rec = tc_eventlog.make_stt_record(
+            inp.event_id,
+            inp.session_id,
+            inp.captured_at_ms,
+            raw_text,
+            format_stt_trans_lines(trans_lines.view_of()),
+            source_lang,
+            detail,
+        )
+        return .InsertNew { record: rec }
+    }
+
+    let dur_ms = if (inp.audio_dur_ms > 0) { inp.audio_dur_ms } else { 0 }
+    let seg_start_ms = inp.captured_at_ms - dur_ms
+    let max_audio = if (c.max_audio_ms > 0) { c.max_audio_ms } else { STT_LOG_MAX_AUDIO_MS }
+    let max_runes = if (c.max_text_runes > 0u64) { c.max_text_runes } else { STT_LOG_MAX_TEXT_RUNES }
+
+    let fallback_detail = format_stt_outcome_detail(source_lang, inp.decode_ms, empty_fired.view_of(), 1, false)
+    let fallback_rec = tc_eventlog.make_stt_record(
+        inp.event_id,
+        inp.session_id,
+        inp.captured_at_ms,
+        raw_text,
+        format_stt_trans_lines(trans_lines.view_of()),
+        source_lang,
+        fallback_detail,
+    )
+
+    let prev_act = std.mem.replace(mut c.active, .None)
+    if (prev_act is .Some(act)) {
+        if (act.session_id == inp.session_id) {
+            let raw_gap = seg_start_ms - act.last_segment_end_ms
+            let silence_gap = if (raw_gap > 0) { raw_gap } else { 0 }
+            let merged_text = join_stt_text(act.raw_text, raw_text)
+            if (silence_gap <= c.merge_gap_for(act.raw_text) &&
+                stt_rune_count(merged_text) <= max_runes &&
+                act.total_audio_ms + dur_ms <= max_audio) {
+                let merged_trans = merge_stt_trans_lines(act.trans_lines.view_of(), trans_lines.view_of())
+                let next_lang = if (!source_lang.is_empty()) { source_lang.clone() } else { act.source_lang.clone() }
+                let next_decode = act.total_decode_ms + (if (inp.decode_ms > 0) { inp.decode_ms } else { 0 })
+                let next_count = act.fragment_count + 1
+                let next_audio = act.total_audio_ms + dur_ms
+                let next_gen = act.generation + 1u64
+                let settle_due = inp.captured_at_ms + c.merge_gap_for(merged_text)
+                let formatted_trans = format_stt_trans_lines(merged_trans.view_of())
+                let detail = format_stt_outcome_detail(next_lang, next_decode, empty_fired.view_of(), next_count, false)
+
+                let entry_id = act.entry_id.clone()
+                c.active = .Some(SttActiveEntry {
+                    entry_id: entry_id.clone()
+                    session_id: act.session_id
+                    created_at_ms: act.created_at_ms
+                    last_segment_end_ms: inp.captured_at_ms
+                    raw_text: merged_text.clone()
+                    trans_lines: merged_trans
+                    source_lang: next_lang.clone()
+                    total_decode_ms: next_decode
+                    fragment_count: next_count
+                    total_audio_ms: next_audio
+                    generation: next_gen
+                    settle_due_ms: settle_due
+                })
+                return .UpdateExisting {
+                    id: entry_id
+                    raw_text: merged_text
+                    translated_text: formatted_trans
+                    source_lang: next_lang
+                    outcome_detail: detail
+                    updated_at: inp.captured_at_ms
+                    fragment_count: next_count
+                    fallback_record: fallback_rec
+                }
+            }
+        }
+    }
+
+    // Start a fresh active thought
+    let settle_due = inp.captured_at_ms + c.merge_gap_for(raw_text)
+    c.active = .Some(SttActiveEntry {
+        entry_id: inp.event_id.clone()
+        session_id: inp.session_id
+        created_at_ms: inp.captured_at_ms
+        last_segment_end_ms: inp.captured_at_ms
+        raw_text: raw_text
+        trans_lines: trans_lines
+        source_lang: source_lang
+        total_decode_ms: if (inp.decode_ms > 0) { inp.decode_ms } else { 0 }
+        fragment_count: 1
+        total_audio_ms: dur_ms
+        generation: 1u64
+        settle_due_ms: settle_due
+    })
+    .InsertNew { record: fallback_rec }
+}
+
+test "stt coalescer merges mid-thought fragments, enforces 2.5s/4.5s gaps, 600-rune cap, and translation merging" {
+    assert stt_text_looks_complete("Done!")
+    assert stt_text_looks_complete("Really?\"")
+    assert stt_text_looks_complete("終わり。")
+    assert !stt_text_looks_complete("Hello Dr.")
+    assert !stt_text_looks_complete("Wait...")
+    assert !stt_text_looks_complete("Still talking")
+    assert join_stt_text("Wait...", "...now finish") == "Wait... now finish"
+    assert join_stt_text("おはよう", "ございます") == "おはようございます"
+
+    let c = SttLogCoalescer.new()
+
+    // 1. Incomplete thought starts a new STT entry
+    let a1 = c.record(SttFragmentInput {
+        event_id: "stt-1"
+        session_id: 7
+        raw_text: "I think we should"
+        trans_lines: [SttTransLine { lang: "ja", text: "私たちは" }, SttTransLine { lang: "es", text: "Creo que debemos" }]
+        source_lang: "en"
+        decode_ms: 120
+        audio_dur_ms: 1500
+        captured_at_ms: 10000
+    })
+    assert a1 is .InsertNew { record: r1 } && r1.id == "stt-1" && r1.platform == "stt" && r1.kind == "stt" && r1.outcome == "stt"
+
+    // 2. 4000ms silence gap (<= 4500ms incomplete gap) merges in place!
+    // seg_start = 15000 - 1000 = 14000; silence_gap = 14000 - 10000 = 4000ms
+    let a2 = c.record(SttFragmentInput {
+        event_id: "stt-2"
+        session_id: 7
+        raw_text: "ship this feature today."
+        trans_lines: [SttTransLine { lang: "ja", text: "今日出荷すべきだ。" }, SttTransLine { lang: "es", text: "lanzar esto hoy." }]
+        source_lang: "en"
+        decode_ms: 140
+        audio_dur_ms: 1000
+        captured_at_ms: 15000
+    })
+    let .UpdateExisting { id, raw_text, translated_text, outcome_detail, fragment_count, .. } = a2 else {
+        assert false
+        return
+    }
+    assert id == "stt-1"
+    assert raw_text == "I think we should ship this feature today."
+    assert translated_text == "[JA] 私たちは今日出荷すべきだ。 • [ES] Creo que debemos lanzar esto hoy."
+    assert outcome_detail == "en • 260ms • 2 parts"
+    assert fragment_count == 2
+
+    // 3. Complete sentence with 3000ms silence gap (> 2500ms complete gap) starts a fresh row
+    // seg_start = 19000 - 1000 = 18000; silence_gap = 18000 - 15000 = 3000ms
+    let a3 = c.record(SttFragmentInput {
+        event_id: "stt-3"
+        session_id: 7
+        raw_text: "Next topic"
+        source_lang: "en"
+        decode_ms: 90
+        audio_dur_ms: 1000
+        captured_at_ms: 19000
+    })
+    assert a3 is .InsertNew { record: r3 } && r3.id == "stt-3"
+
+    // 4. Fired voice command seals active thought and emits standalone entry
+    let a4 = c.record(SttFragmentInput {
+        event_id: "stt-4"
+        session_id: 7
+        raw_text: "computer mute"
+        source_lang: "en"
+        decode_ms: 80
+        audio_dur_ms: 800
+        captured_at_ms: 20500
+        fired_names: ["Panic Mute"]
+    })
+    assert a4 is .InsertNew { record: r4 } && r4.id == "stt-4" && r4.outcome_detail.contains("Fired: Panic Mute")
+    assert c.active is .None
+
+    // 5. Max 600-rune cap prevents overlong merge
+    let long_seg = std.text.repeat("a", 400u64)
+    let _ = c.record(SttFragmentInput {
+        event_id: "stt-long-1", session_id: 7, raw_text: long_seg.clone(), audio_dur_ms: 1000, captured_at_ms: 30000
+    })
+    let over = c.record(SttFragmentInput {
+        event_id: "stt-long-2", session_id: 7, raw_text: long_seg, audio_dur_ms: 1000, captured_at_ms: 31500
+    })
+    assert over is .InsertNew { record: rl } && rl.id == "stt-long-2"
+}

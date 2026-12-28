@@ -1,0 +1,361 @@
+namespace tc_platforms
+
+// YouTube (Google Desktop OAuth 2.0) and Kick (OAuth 2.1) Authorization Code + PKCE S256
+// URL builders, callback validators, token exchange/refresh body builders, and live HTTPS helpers.
+// Mirrors Go pkg/platform/youtube/oauth.go and pkg/platform/kick/oauth.go.
+
+pub const YOUTUBE_OAUTH_AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+pub const YOUTUBE_OAUTH_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const YOUTUBE_DEFAULT_SCOPE: str = "https://www.googleapis.com/auth/youtube.force-ssl"
+pub const YOUTUBE_API_BASE: str = "https://www.googleapis.com/youtube/v3"
+
+pub const KICK_OAUTH_AUTH_URL: str = "https://id.kick.com/oauth/authorize"
+pub const KICK_OAUTH_TOKEN_URL: str = "https://id.kick.com/oauth/token"
+pub const KICK_OAUTH_REVOKE_URL: str = "https://id.kick.com/oauth/revoke"
+pub const KICK_DEFAULT_SCOPES: str = "user:read channel:read channel:write moderation:ban moderation:chat_message:manage chat:write channel:rewards:read channel:rewards:write ads:write"
+pub const KICK_PUBLIC_API_BASE: str = "https://api.kick.com/public/v1"
+pub const KICK_DEFAULT_REDIRECT_PORT: i64 = 54321
+
+@derive(Eq, Show)
+pub struct OAuthTokenBundle {
+    pub access_token: str
+    pub refresh_token: str = ""
+    pub token_type: str = ""
+    pub scope: str = ""
+    pub expires_in: i64 = 3600
+}
+
+fn form_decode_component(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while (i < n) {
+        let b = raw.byte(i)
+        if (b == '+') {
+            out.push_byte(' ')
+            i += 1u64
+        } else if (b == '%' && i + 2u64 < n) {
+            let hi = hex_nibble(raw.byte(i + 1u64))
+            let lo = hex_nibble(raw.byte(i + 2u64))
+            if (hi >= 0 && lo >= 0) {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+fn hex_nibble(b: u8) -> i32 {
+    if (b >= '0' && b <= '9') {
+        (b - '0').to_i32()
+    } else if (b >= 'a' && b <= 'f') {
+        (b - 'a').to_i32() + 10
+    } else if (b >= 'A' && b <= 'F') {
+        (b - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+/// Parses an OAuth callback query string (e.g. `code=abc&state=xyz` or `?error=access_denied`)
+/// and verifies the returned `state` against `expected_state`, returning the authorization code.
+pub fn parse_oauth_callback_query(raw_query: str, expected_state: str) -> Result<str, str> {
+    let q = raw_query.trim()
+    if (q.starts_with("?")) {
+        q = q[1..q.len()].clone()
+    }
+    let code = ""
+    let state = ""
+    let err_code = ""
+    let err_desc = ""
+    for pair in q.split("&") {
+        if (pair.is_empty()) { continue }
+        let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { _ => .None }
+        let (k, v) = if (eq_opt is .Some(ei)) {
+            (form_decode_component(pair[0..ei].clone()), form_decode_component(pair[(ei + 1u64)..pair.len()].clone()))
+        } else {
+            (form_decode_component(pair.clone()), "")
+        }
+        if (k == "code") { code = v.trim() }
+        else if (k == "state") { state = v.trim() }
+        else if (k == "error") { err_code = v.trim() }
+        else if (k == "error_description") { err_desc = v.trim() }
+    }
+    if (!err_code.is_empty()) {
+        if (!err_desc.is_empty()) {
+            return .Err("oauth authorization error: ${err_code} (${err_desc})")
+        }
+        return .Err("oauth authorization error: ${err_code}")
+    }
+    if (!expected_state.trim().is_empty() && state != expected_state.trim()) {
+        return .Err("oauth state mismatch")
+    }
+    if (code.is_empty()) {
+        return .Err("missing authorization code")
+    }
+    .Ok(code)
+}
+
+/// Parses a standard OAuth 2.0 / 2.1 token JSON response (Google / Kick) into OAuthTokenBundle.
+pub fn parse_oauth_token_response(raw_json: str) -> Result<OAuthTokenBundle, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let err_code = (cur.field("error").as_str() catch { _ => "" }).trim()
+    let err_desc = (cur.field("error_description").as_str() catch { _ => "" }).trim()
+    let access = (cur.field("access_token").as_str() catch { _ => "" }).trim()
+    if (!err_code.is_empty() || access.is_empty()) {
+        if (!err_code.is_empty() && !err_desc.is_empty()) {
+            return .Err("${err_code} (${err_desc})")
+        }
+        if (!err_code.is_empty()) {
+            return .Err(err_code)
+        }
+        return .Err("missing access_token in oauth response")
+    }
+    let refresh = (cur.field("refresh_token").as_str() catch { _ => "" }).trim()
+    let ttype = (cur.field("token_type").as_str() catch { _ => "" }).trim()
+    let scope = (cur.field("scope").as_str() catch { _ => "" }).trim()
+    let exp = (cur.field("expires_in").as_u64() catch { _ => 3600u64 }).to_i64()
+    .Ok(OAuthTokenBundle {
+        access_token: access
+        refresh_token: refresh
+        token_type: ttype
+        scope: scope
+        expires_in: if (exp <= 0) { 3600 } else { exp }
+    })
+}
+
+// =========================================================================
+// YouTube (Google Desktop OAuth 2.0 + PKCE S256)
+// =========================================================================
+
+pub fn build_youtube_pkce_authorize_url(
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    code_verifier: str,
+    scope: str,
+) -> str {
+    let eff_scope = if (scope.trim().is_empty()) { YOUTUBE_DEFAULT_SCOPE } else { scope.trim() }
+    let challenge = pkce_s256_challenge(code_verifier)
+    "${YOUTUBE_OAUTH_AUTH_URL}?client_id=${form_encode(client_id.trim())}&redirect_uri=${form_encode(redirect_uri.trim())}&response_type=code&scope=${form_encode(eff_scope)}&code_challenge=${form_encode(challenge)}&code_challenge_method=S256&state=${form_encode(state.trim())}&access_type=offline&prompt=${form_encode("select_account consent")}"
+}
+
+pub fn build_youtube_token_exchange_body(
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> str {
+    let body = "client_id=${form_encode(client_id.trim())}"
+    if (!client_secret.trim().is_empty()) {
+        body.push("&client_secret=${form_encode(client_secret.trim())}")
+    }
+    body.push("&code=${form_encode(code.trim())}")
+    body.push("&code_verifier=${form_encode(code_verifier.trim())}")
+    body.push("&grant_type=authorization_code")
+    body.push("&redirect_uri=${form_encode(redirect_uri.trim())}")
+    body
+}
+
+pub fn build_youtube_refresh_token_body(
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+) -> str {
+    let body = "client_id=${form_encode(client_id.trim())}"
+    if (!client_secret.trim().is_empty()) {
+        body.push("&client_secret=${form_encode(client_secret.trim())}")
+    }
+    body.push("&refresh_token=${form_encode(refresh_token.trim())}")
+    body.push("&grant_type=refresh_token")
+    body
+}
+
+pub fn exchange_youtube_pkce_code(
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> Result<OAuthTokenBundle, str> needs { tc_tls.TlsSys } {
+    let body = build_youtube_token_exchange_body(client_id, client_secret, code, redirect_uri, code_verifier)
+    let resp = tc_tls.https_request(
+        "POST",
+        YOUTUBE_OAUTH_TOKEN_URL,
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        body,
+        15000,
+    )?
+    if (resp.status < 200 || resp.status >= 300) {
+        return match (parse_oauth_token_response(resp.body)) {
+            .Err(e) => .Err("youtube token exchange HTTP ${resp.status}: ${e}")
+            .Ok(_) => .Err("youtube token exchange HTTP ${resp.status}")
+        }
+    }
+    parse_oauth_token_response(resp.body)
+}
+
+pub fn refresh_youtube_oauth_token(
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+) -> Result<OAuthTokenBundle, str> needs { tc_tls.TlsSys } {
+    let body = build_youtube_refresh_token_body(client_id, client_secret, refresh_token)
+    let resp = tc_tls.https_request(
+        "POST",
+        YOUTUBE_OAUTH_TOKEN_URL,
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        body,
+        15000,
+    )?
+    if (resp.status < 200 || resp.status >= 300) {
+        return match (parse_oauth_token_response(resp.body)) {
+            .Err(e) => .Err("youtube token refresh HTTP ${resp.status}: ${e}")
+            .Ok(_) => .Err("youtube token refresh HTTP ${resp.status}")
+        }
+    }
+    parse_oauth_token_response(resp.body)
+}
+
+// =========================================================================
+// Kick (OAuth 2.1 + PKCE S256)
+// =========================================================================
+
+pub fn build_kick_pkce_authorize_url(
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    code_verifier: str,
+    scope: str,
+) -> str {
+    let eff_redirect = if (redirect_uri.trim().is_empty()) {
+        "http://localhost:${KICK_DEFAULT_REDIRECT_PORT}/kick/callback"
+    } else {
+        redirect_uri.trim()
+    }
+    let eff_scope = if (scope.trim().is_empty()) { KICK_DEFAULT_SCOPES } else { scope.trim() }
+    let challenge = pkce_s256_challenge(code_verifier)
+    "${KICK_OAUTH_AUTH_URL}?client_id=${form_encode(client_id.trim())}&redirect_uri=${form_encode(eff_redirect)}&response_type=code&scope=${form_encode(eff_scope)}&code_challenge=${form_encode(challenge)}&code_challenge_method=S256&state=${form_encode(state.trim())}"
+}
+
+pub fn build_kick_token_exchange_body(
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> str {
+    let body = "client_id=${form_encode(client_id.trim())}"
+    if (!client_secret.trim().is_empty()) {
+        body.push("&client_secret=${form_encode(client_secret.trim())}")
+    }
+    body.push("&code=${form_encode(code.trim())}")
+    body.push("&code_verifier=${form_encode(code_verifier.trim())}")
+    body.push("&grant_type=authorization_code")
+    body.push("&redirect_uri=${form_encode(redirect_uri.trim())}")
+    body
+}
+
+pub fn build_kick_refresh_token_body(
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+) -> str {
+    let body = "client_id=${form_encode(client_id.trim())}"
+    if (!client_secret.trim().is_empty()) {
+        body.push("&client_secret=${form_encode(client_secret.trim())}")
+    }
+    body.push("&refresh_token=${form_encode(refresh_token.trim())}")
+    body.push("&grant_type=refresh_token")
+    body
+}
+
+pub fn exchange_kick_pkce_code(
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> Result<OAuthTokenBundle, str> needs { tc_tls.TlsSys } {
+    let body = build_kick_token_exchange_body(client_id, client_secret, code, redirect_uri, code_verifier)
+    let resp = tc_tls.https_request(
+        "POST",
+        KICK_OAUTH_TOKEN_URL,
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        body,
+        15000,
+    )?
+    if (resp.status < 200 || resp.status >= 300) {
+        return match (parse_oauth_token_response(resp.body)) {
+            .Err(e) => .Err("kick token exchange HTTP ${resp.status}: ${e}")
+            .Ok(_) => .Err("kick token exchange HTTP ${resp.status}")
+        }
+    }
+    parse_oauth_token_response(resp.body)
+}
+
+pub fn refresh_kick_oauth_token(
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+) -> Result<OAuthTokenBundle, str> needs { tc_tls.TlsSys } {
+    let body = build_kick_refresh_token_body(client_id, client_secret, refresh_token)
+    let resp = tc_tls.https_request(
+        "POST",
+        KICK_OAUTH_TOKEN_URL,
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        body,
+        15000,
+    )?
+    if (resp.status < 200 || resp.status >= 300) {
+        return match (parse_oauth_token_response(resp.body)) {
+            .Err(e) => .Err("kick token refresh HTTP ${resp.status}: ${e}")
+            .Ok(_) => .Err("kick token refresh HTTP ${resp.status}")
+        }
+    }
+    parse_oauth_token_response(resp.body)
+}
+
+test "youtube and kick oauth pkce authorize urls, callback parsing, and token payloads" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let expected_ch = pkce_s256_challenge(verifier)
+
+    let yt_url = build_youtube_pkce_authorize_url("yt-cid", "http://127.0.0.1:41234/callback", "st-1", verifier, "")
+    assert yt_url.starts_with(YOUTUBE_OAUTH_AUTH_URL)
+    assert yt_url.contains("code_challenge=${expected_ch}")
+    assert yt_url.contains("code_challenge_method=S256")
+    assert yt_url.contains("access_type=offline")
+    assert yt_url.contains("youtube.force-ssl")
+
+    let yt_body = build_youtube_token_exchange_body("yt-cid", "yt-sec", "code-99", "http://127.0.0.1:41234/callback", verifier)
+    assert yt_body.contains("grant_type=authorization_code")
+    assert yt_body.contains("code_verifier=${verifier}")
+    assert yt_body.contains("client_secret=yt-sec")
+
+    let kk_url = build_kick_pkce_authorize_url("kk-cid", "", "st-2", verifier, "")
+    assert kk_url.starts_with(KICK_OAUTH_AUTH_URL)
+    assert kk_url.contains("54321")
+    assert kk_url.contains("code_challenge=${expected_ch}")
+    assert kk_url.contains("moderation%3Aban")
+
+    let kk_ref = build_kick_refresh_token_body("kk-cid", "", "ref-tok")
+    assert kk_ref.contains("grant_type=refresh_token")
+    assert !kk_ref.contains("client_secret=")
+
+    assert parse_oauth_callback_query("?code=abc123&state=st-2", "st-2") == .Ok("abc123")
+    assert parse_oauth_callback_query("code=abc123&state=wrong", "st-2").is_err()
+    assert parse_oauth_callback_query("error=access_denied&error_description=User+cancelled", "st-2").is_err()
+
+    let tok_ok = "{\"access_token\":\"at1\",\"refresh_token\":\"rt1\",\"token_type\":\"Bearer\",\"scope\":\"chat:write\",\"expires_in\":7200}"
+    let .Ok(b) = parse_oauth_token_response(tok_ok) else { assert false; return }
+    assert b.access_token == "at1" && b.refresh_token == "rt1" && b.expires_in == 7200 && b.scope == "chat:write"
+    assert parse_oauth_token_response("{\"error\":\"invalid_grant\",\"error_description\":\"expired\"}").is_err()
+}

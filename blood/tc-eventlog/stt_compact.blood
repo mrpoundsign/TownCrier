@@ -1,0 +1,582 @@
+namespace tc_eventlog
+
+// Historical STT event log coalescing/compaction mirroring Go internal/eventlog/stt_compact.go.
+// Scans STT rows chronologically and merges adjacent fragments belonging to the same thought
+// (2500ms after terminal punctuation, 4500ms mid-thought, capped at 28s estimated audio / 600 runes).
+
+pub const STT_COMPACT_COMPLETE_GAP_MS: i64 = 2500
+pub const STT_COMPACT_INCOMPLETE_GAP_MS: i64 = 4500
+pub const STT_COMPACT_MAX_AUDIO_MS: i64 = 28000
+pub const STT_COMPACT_MAX_RUNES: u64 = 600u64
+pub const STT_COMPACT_MAX_DECODE_ADJ_MS: i64 = 1000
+pub const STT_COMPACT_META_KEY: str = "stt_compacted"
+
+@derive(Eq, Show)
+pub struct SttCompactResult {
+    pub scanned_rows: i64 = 0
+    pub merged_groups: i64 = 0
+    pub rows_removed: i64 = 0
+    pub after_rows: i64 = 0
+    pub max_created_at_ms: i64 = 0
+}
+
+fn is_cjk_scalar(r: u32) -> bool {
+    (r >= 0x1100u32 && r <= 0x11FFu32) ||
+        (r >= 0x3040u32 && r <= 0x30FFu32) ||
+        (r >= 0x31F0u32 && r <= 0x31FFu32) ||
+        (r >= 0x3400u32 && r <= 0x4DBFu32) ||
+        (r >= 0x4E00u32 && r <= 0x9FFFu32) ||
+        (r >= 0xAC00u32 && r <= 0xD7AFu32) ||
+        (r >= 0xF900u32 && r <= 0xFAFFu32) ||
+        (r >= 0xFF66u32 && r <= 0xFF9Du32) ||
+        (r >= 0x20000u32 && r <= 0x323AFu32)
+}
+
+fn is_ws_scalar(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 0x3000u32
+}
+
+fn split_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if (is_ws_scalar(c)) {
+            if (!cur.is_empty()) {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_scalar(mut cur, c)
+        }
+    }
+    if (!cur.is_empty()) {
+        out.push(cur)
+    }
+    out
+}
+
+fn rune_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+fn scalar_u32(c: u32) -> u32 {
+    c
+}
+
+fn first_scalar(s: str) -> u32 {
+    for c in s.chars() {
+        return scalar_u32(c)
+    }
+    0u32
+}
+
+fn last_scalar(s: str) -> u32 {
+    let last: u32 = 0u32
+    for c in s.chars() {
+        last = scalar_u32(c)
+    }
+    last
+}
+
+fn is_closing_quote_or_bracket(c: u32) -> bool {
+    c == 0x22u32 || c == 0x27u32 || c == 0x201Du32 || c == 0x2019u32 ||
+        c == 0x29u32 || c == 0x5Du32 || c == 0x7Du32 ||
+        c == 0x300Du32 || c == 0x300Fu32 || c == 0xFF09u32
+}
+
+fn is_opening_quote_or_bracket(c: u32) -> bool {
+    c == 0x22u32 || c == 0x27u32 || c == 0x201Cu32 || c == 0x2018u32 ||
+        c == 0x28u32 || c == 0x5Bu32 || c == 0x7Bu32
+}
+
+fn trim_right_closers(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() { chars.push(scalar_u32(c)) }
+    let end = chars.len()
+    while (end > 0u64 && is_closing_quote_or_bracket(chars[end - 1u64])) {
+        end -= 1u64
+    }
+    let out = ""
+    for i in 0..end {
+        std.text.push_scalar(mut out, chars[i])
+    }
+    out
+}
+
+fn trim_left_openers(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() { chars.push(scalar_u32(c)) }
+    let start: u64 = 0u64
+    while (start < chars.len() && is_opening_quote_or_bracket(chars[start])) {
+        start += 1u64
+    }
+    let out = ""
+    for i in start..chars.len() {
+        std.text.push_scalar(mut out, chars[i])
+    }
+    out
+}
+
+fn is_compact_sentence_abbreviation(lower_word: str) -> bool {
+    lower_word == "mr." || lower_word == "mrs." || lower_word == "ms." ||
+        lower_word == "dr." || lower_word == "st." || lower_word == "jr." ||
+        lower_word == "sr." || lower_word == "vs." || lower_word == "etc." ||
+        lower_word == "e.g." || lower_word == "i.e." || lower_word == "u.s." ||
+        lower_word == "a.m." || lower_word == "p.m."
+}
+
+pub fn stt_compact_text_looks_complete(text: str) -> bool {
+    let trimmed = text.trim()
+    if (trimmed.is_empty()) { return false }
+    let fields = split_fields(trimmed)
+    if (fields.len() == 0u64) { return false }
+    let last_tok = trim_right_closers(fields[fields.len() - 1u64])
+    if (last_tok.is_empty()) { return false }
+    if (last_tok.ends_with("..") || last_tok.ends_with("…")) { return false }
+    let lr = last_scalar(last_tok)
+    let is_term = lr == 0x2Eu32 || lr == 0x21u32 || lr == 0x3Fu32 ||
+        lr == 0x3002u32 || lr == 0xFF01u32 || lr == 0xFF1Fu32
+    if (!is_term) { return false }
+    if (lr == 0x2Eu32) {
+        let clean = trim_left_openers(std.text.ascii_lower_str(last_tok))
+        if (clean.len() <= 2u64 || is_compact_sentence_abbreviation(clean)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn join_compact_stt_text(prev: str, next: str) -> str {
+    let p = prev.trim()
+    let n = next.trim()
+    if (p.is_empty()) { return n }
+    if (n.is_empty()) { return p }
+    if (p.ends_with("...") || p.ends_with("…")) {
+        if (n.starts_with("...")) {
+            n = n[3..n.len()].trim()
+        } else if (n.starts_with("…")) {
+            n = n["…".len()..n.len()].trim()
+        }
+        if (n.is_empty()) { return p }
+    }
+    let lr = last_scalar(p)
+    let fr = first_scalar(n)
+    if (is_cjk_scalar(lr) && is_cjk_scalar(fr)) {
+        "${p}${n}"
+    } else {
+        "${p} ${n}"
+    }
+}
+
+pub fn parse_compact_decode_ms(detail: str) -> i64 {
+    for part in detail.split("•") {
+        let trimmed = part.trim()
+        if (trimmed.ends_with("ms") && trimmed.len() > 2u64) {
+            let num_s = trimmed[0..(trimmed.len() - 2u64)].trim()
+            let v_opt: Option<i64> = try { .Some(std.num.parse_i64(num_s)?) } catch { _ => .None }
+            if (v_opt is .Some(v)) {
+                if (v >= 0) { return v }
+            }
+        }
+    }
+    0
+}
+
+pub fn estimate_compact_audio_ms(text: str) -> i64 {
+    let words = split_fields(text).len().to_i64()
+    let cjk: i64 = 0
+    for c in text.chars() {
+        if (is_cjk_scalar(c)) { cjk += 1 }
+    }
+    let cjk_units = (cjk + 2) / 3
+    let units = if (words > cjk_units) { words } else { cjk_units }
+    let est = units * 385 + 550
+    if (est < 600) { 600 } else if (est > 12000) { 12000 } else { est }
+}
+
+struct CompactTransLine {
+    lang: str
+    text: str
+}
+
+fn parse_compact_translated_lines(raw: str) -> Vec<CompactTransLine> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) { return [] }
+    let parts = trimmed.split(" • ")
+    let out: Vec<CompactTransLine> = []
+    let all_tagged = true
+    for p in parts {
+        let pt = p.trim()
+        if (pt.starts_with("[")) {
+            let close_opt: Option<u64> = try { .Some(pt.find("]")?) } catch { _ => .None }
+            if (close_opt is .Some(ci)) {
+                if (ci > 1u64) {
+                    let lang = std.text.ascii_upper_str(pt[1..ci].trim())
+                    let txt = pt[(ci + 1u64)..pt.len()].trim()
+                    if (!lang.is_empty() && !txt.is_empty()) {
+                        out.push(CompactTransLine { lang: lang, text: txt })
+                        continue
+                    }
+                }
+            }
+        }
+        all_tagged = false
+        break
+    }
+    if (all_tagged && out.len() > 0u64) {
+        return out
+    }
+    [CompactTransLine { lang: "", text: trimmed }]
+}
+
+pub fn merge_compact_translated_text(prev: str, next: str) -> str {
+    let prev_lines = parse_compact_translated_lines(prev)
+    let next_lines = parse_compact_translated_lines(next)
+    if (prev_lines.len() == 0u64) { return next.trim() }
+    if (next_lines.len() == 0u64) { return prev.trim() }
+    if (prev_lines.len() == 1u64 && next_lines.len() == 1u64 && prev_lines[0].lang.is_empty() && next_lines[0].lang.is_empty()) {
+        return join_compact_stt_text(prev_lines[0].text, next_lines[0].text)
+    }
+    let out: Vec<CompactTransLine> = []
+    for pl in prev_lines {
+        out.push(CompactTransLine { lang: pl.lang.clone(), text: pl.text.clone() })
+    }
+    for add in next_lines {
+        let merged = false
+        for i in 0..out.len() {
+            if (out[i].lang == add.lang) {
+                out[i].text = join_compact_stt_text(out[i].text, add.text)
+                merged = true
+                break
+            }
+        }
+        if (!merged) {
+            out.push(CompactTransLine { lang: add.lang.clone(), text: add.text.clone() })
+        }
+    }
+    if (out.len() == 1u64 && out[0].lang.is_empty()) {
+        return out[0].text.clone()
+    }
+    let formatted: Vec<str> = []
+    for tl in out {
+        if (!tl.lang.is_empty()) {
+            formatted.push("[${tl.lang}] ${tl.text}")
+        } else {
+            formatted.push(tl.text.clone())
+        }
+    }
+    std.text.join(formatted, " • ")
+}
+
+pub fn format_compact_outcome_detail(source_lang: str, total_decode_ms: i64, part_count: i64) -> str {
+    let parts: Vec<str> = []
+    let clean_lang = source_lang.trim()
+    if (!clean_lang.is_empty()) {
+        parts.push(clean_lang)
+    }
+    if (total_decode_ms > 0) {
+        parts.push("${total_decode_ms}ms")
+    }
+    if (part_count > 1) {
+        parts.push("${part_count} parts")
+        parts.push("coalesced")
+    }
+    std.text.join(parts, " • ")
+}
+
+pub fn is_already_coalesced_or_command_detail(detail: str) -> bool {
+    detail.contains("Fired:") ||
+        detail.contains("parts") ||
+        detail.contains("refined") ||
+        detail.contains("coalesced")
+}
+
+pub fn is_stt_compacted(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(STT_COMPACT_META_KEY)]
+    let rs = db.query_params("SELECT value FROM eventlog_meta WHERE key = ?", p.view_of()) catch { _ => return false }
+    if (rs.len() == 0u64) { return false }
+    cell_str(rs.cell(0, 0)).trim() == "1"
+}
+
+pub fn mark_stt_compacted(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(STT_COMPACT_META_KEY)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO eventlog_meta(key, value) VALUES(?, '1')", p.view_of())?
+}
+
+struct SttCompactRow {
+    id: str
+    session_id: i64
+    created_at_ms: i64
+    updated_at_ms: i64
+    raw_text: str
+    translated_text: str
+    source_lang: str
+    outcome_detail: str
+}
+
+struct SttMergeGroup {
+    keep_id: str
+    session_id: i64
+    raw_text: str
+    translated_text: str
+    source_lang: str
+    total_decode_ms: i64
+    part_count: i64
+    est_audio_ms: i64
+    last_captured_ms: i64
+    updated_at_ms: i64
+    absorbed_ids: Vec<str>
+}
+
+/// Scans historical STT rows in chronological order and merges adjacent fragments belonging to
+/// the same thought. Mirrors Go internal/eventlog/stt_compact.go CompactHistoricalSTT.
+pub fn compact_historical_stt(mut db: bsqlite.Database, dry_run: bool) -> SttCompactResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    compact_historical_stt_up_to(mut db, dry_run, 0)?
+}
+
+/// Like compact_historical_stt, optionally bounding inspected rows to created_at <= max_created_at_ms.
+pub fn compact_historical_stt_up_to(
+    mut db: bsqlite.Database,
+    dry_run: bool,
+    max_created_at_ms: i64,
+) -> SttCompactResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if (max_created_at_ms > 0) {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(max_created_at_ms)]
+        db.query_params(
+            """
+SELECT id, session_id, created_at, updated_at, raw_text, translated_text, source_lang, outcome_detail
+               FROM event_logs
+               WHERE (LOWER(TRIM(kind)) = 'stt' OR LOWER(TRIM(outcome)) = 'stt')
+                 AND created_at <= ?
+               ORDER BY created_at ASC, id ASC
+""",
+            p.view_of(),
+        )?
+    } else {
+        db.query(
+            """
+SELECT id, session_id, created_at, updated_at, raw_text, translated_text, source_lang, outcome_detail
+               FROM event_logs
+               WHERE LOWER(TRIM(kind)) = 'stt' OR LOWER(TRIM(outcome)) = 'stt'
+               ORDER BY created_at ASC, id ASC
+""",
+        )?
+    }
+
+    let rows: Vec<SttCompactRow> = []
+    let max_seen: i64 = 0
+    for i in 0..rs.len() {
+        let c_ms = cell_i64(rs.cell(i, 2))
+        if (c_ms > max_seen) { max_seen = c_ms }
+        rows.push(SttCompactRow {
+            id: cell_str(rs.cell(i, 0))
+            session_id: cell_i64(rs.cell(i, 1))
+            created_at_ms: c_ms
+            updated_at_ms: cell_i64(rs.cell(i, 3))
+            raw_text: cell_str(rs.cell(i, 4))
+            translated_text: cell_str(rs.cell(i, 5))
+            source_lang: cell_str(rs.cell(i, 6))
+            outcome_detail: cell_str(rs.cell(i, 7))
+        })
+    }
+
+    let res = SttCompactResult {
+        scanned_rows: rows.len().to_i64()
+        after_rows: rows.len().to_i64()
+        max_created_at_ms: max_seen
+    }
+    if (rows.len() < 2u64) {
+        if (!dry_run) {
+            mark_stt_compacted(mut db)?
+        }
+        return res
+    }
+
+    let groups: Vec<SttMergeGroup> = []
+    let active: Option<SttMergeGroup> = .None
+
+    for r in rows {
+        let raw_text = r.raw_text.trim()
+        if (raw_text.is_empty() || is_already_coalesced_or_command_detail(r.outcome_detail)) {
+            let prev = std.mem.replace(mut active, .None)
+            if (prev is .Some(g)) {
+                if (g.absorbed_ids.len() > 0u64) {
+                    groups.push(g.clone())
+                }
+            }
+            continue
+        }
+
+        let decode_ms = parse_compact_decode_ms(r.outcome_detail)
+        let adj_decode_ms = if (decode_ms > STT_COMPACT_MAX_DECODE_ADJ_MS) { STT_COMPACT_MAX_DECODE_ADJ_MS } else { decode_ms }
+        let est_audio_ms = estimate_compact_audio_ms(raw_text)
+        let captured_ms = r.created_at_ms - adj_decode_ms
+        let seg_start_ms = captured_ms - est_audio_ms
+
+        let merged = false
+        let prev = std.mem.replace(mut active, .None)
+        if (prev is .Some(act)) {
+            if (act.session_id == r.session_id) {
+                let raw_gap = seg_start_ms - act.last_captured_ms
+                let silence_gap_ms = if (raw_gap > 0) { raw_gap } else { 0 }
+                let gap_limit_ms = if (stt_compact_text_looks_complete(act.raw_text)) {
+                    STT_COMPACT_COMPLETE_GAP_MS
+                } else {
+                    STT_COMPACT_INCOMPLETE_GAP_MS
+                }
+                let combined_text = join_compact_stt_text(act.raw_text, raw_text)
+                if (silence_gap_ms <= gap_limit_ms &&
+                    rune_count(combined_text) <= STT_COMPACT_MAX_RUNES &&
+                    act.est_audio_ms + est_audio_ms <= STT_COMPACT_MAX_AUDIO_MS) {
+                    merged = true
+                    let next_lang = if (!r.source_lang.trim().is_empty()) { r.source_lang.trim() } else { act.source_lang.clone() }
+                    let next_upd = act.updated_at_ms
+                    if (r.updated_at_ms > next_upd) { next_upd = r.updated_at_ms }
+                    if (r.created_at_ms > next_upd) { next_upd = r.created_at_ms }
+                    let abs = act.absorbed_ids.clone()
+                    abs.push(r.id.clone())
+                    active = .Some(SttMergeGroup {
+                        keep_id: act.keep_id.clone()
+                        session_id: act.session_id
+                        raw_text: combined_text
+                        translated_text: merge_compact_translated_text(act.translated_text, r.translated_text)
+                        source_lang: next_lang
+                        total_decode_ms: act.total_decode_ms + decode_ms
+                        part_count: act.part_count + 1
+                        est_audio_ms: act.est_audio_ms + est_audio_ms
+                        last_captured_ms: captured_ms
+                        updated_at_ms: next_upd
+                        absorbed_ids: abs
+                    })
+                }
+            }
+            if (!merged) {
+                if (act.absorbed_ids.len() > 0u64) {
+                    groups.push(act.clone())
+                }
+            }
+        }
+
+        if (!merged) {
+            let upd_ms = if (r.updated_at_ms > r.created_at_ms) { r.updated_at_ms } else { r.created_at_ms }
+            active = .Some(SttMergeGroup {
+                keep_id: r.id.clone()
+                session_id: r.session_id
+                raw_text: raw_text
+                translated_text: r.translated_text.trim()
+                source_lang: r.source_lang.trim()
+                total_decode_ms: decode_ms
+                part_count: 1
+                est_audio_ms: est_audio_ms
+                last_captured_ms: captured_ms
+                updated_at_ms: upd_ms
+                absorbed_ids: []
+            })
+        }
+    }
+    let last_act = std.mem.replace(mut active, .None)
+    if (last_act is .Some(g)) {
+        if (g.absorbed_ids.len() > 0u64) {
+            groups.push(g.clone())
+        }
+    }
+
+    for g in groups {
+        res.rows_removed += g.absorbed_ids.len().to_i64()
+    }
+    res.merged_groups = groups.len().to_i64()
+    res.after_rows = res.scanned_rows - res.rows_removed
+
+    if (dry_run) {
+        return res
+    }
+    if (res.rows_removed == 0) {
+        mark_stt_compacted(mut db)?
+        return res
+    }
+
+    db.transaction { mut tx_db =>
+        for g in groups {
+            let detail = format_compact_outcome_detail(g.source_lang, g.total_decode_ms, g.part_count)
+            let upd_p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(g.raw_text)
+                bsqlite.OwnedVal.text(g.translated_text)
+                bsqlite.OwnedVal.text(g.source_lang)
+                bsqlite.OwnedVal.text(detail)
+                bsqlite.OwnedVal.Int(g.updated_at_ms)
+                bsqlite.OwnedVal.text(g.keep_id)
+            ]
+            let _ = tx_db.exec_params(
+                "UPDATE event_logs SET raw_text = ?, translated_text = ?, source_lang = ?, outcome_detail = ?, updated_at = ? WHERE id = ?",
+                upd_p.view_of(),
+            )?
+            let _ = reindex_event_trigrams(mut tx_db, g.keep_id, "${g.raw_text} ${g.translated_text}") catch { _ => () }
+            for del_id in g.absorbed_ids {
+                let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(del_id)]
+                let _ = tx_db.exec_params("DELETE FROM event_logs WHERE id = ?", dp.view_of())?
+                let _ = tx_db.exec_params("DELETE FROM event_logs_trigrams WHERE event_id = ?", dp.view_of()) catch { _ => 0 }
+            }
+        }
+        mark_stt_compacted(mut tx_db)?
+    }?
+
+    res
+}
+
+test "compact_historical_stt merges mid-thought fragments, respects sessions and gaps, and merges translations" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        init_schema(mut db)?
+
+        assert !is_stt_compacted(mut db)?
+        assert stt_compact_text_looks_complete("Hello world.")
+        assert !stt_compact_text_looks_complete("Hello Dr.")
+        assert !stt_compact_text_looks_complete("Wait...")
+        assert join_compact_stt_text("Wait...", "...still going") == "Wait... still going"
+        assert join_compact_stt_text("今日は", "晴れです") == "今日は晴れです"
+
+        // Group 1 (session 1): two mid-thought fragments 1.5s apart -> merged
+        insert_stt_event(mut db, "s1", 1, 10000, "I was thinking about", "[JA] 考えていた • [ES] estaba pensando", "en", "en • 120ms")?
+        insert_stt_event(mut db, "s2", 1, 12500, "fixing the audio bug.", "[JA] 音声バグを直すこと。 • [ES] en arreglar el audio.", "en", "en • 180ms")?
+        // Gap > 2.5s after complete sentence -> separate row (not merged into Group 1)
+        insert_stt_event(mut db, "s3", 1, 22000, "Brand new thought.", "[JA] 新しい考え。", "en", "en • 100ms")?
+        // Different session -> never merged
+        insert_stt_event(mut db, "s4", 2, 23000, "Next stream session.", "", "en", "en • 90ms")?
+        // Fired command -> barrier, never merged
+        insert_stt_event(mut db, "s5", 2, 24000, "computer mute", "", "en", "en • 80ms • Fired: Panic Mute")?
+
+        // Dry run reports preview without modifying DB or setting compacted flag
+        let preview = compact_historical_stt(mut db, true)?
+        assert preview.scanned_rows == 5
+        assert preview.merged_groups == 1
+        assert preview.rows_removed == 1
+        assert preview.after_rows == 4
+        assert !is_stt_compacted(mut db)?
+
+        // Real run merges atomically and marks eventlog_meta
+        let applied = compact_historical_stt(mut db, false)?
+        assert applied.merged_groups == 1
+        assert applied.rows_removed == 1
+        assert applied.after_rows == 4
+        assert is_stt_compacted(mut db)?
+
+        let rows = query_events(mut db, QueryFilter { show_stt: true, event_type: "stt" })?
+        assert rows.total_count == 4
+        // Verify merged row s1
+        let found_s1 = false
+        for rec in rows.entries {
+            if (rec.id == "s1") {
+                found_s1 = true
+                assert rec.raw_text == "I was thinking about fixing the audio bug."
+                assert rec.translated_text == "[JA] 考えていた音声バグを直すこと。 • [ES] estaba pensando en arreglar el audio."
+                assert rec.outcome_detail == "en • 300ms • 2 parts • coalesced"
+            }
+        }
+        assert found_s1
+    }
+}
