@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS event_logs (
     voice_id TEXT NOT NULL DEFAULT '',
     outcome TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_event_logs_created_at ON event_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_logs_platform ON event_logs(platform, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_logs_session ON event_logs(session_id, created_at DESC);
 """
 
 @derive(Eq, Show)
@@ -97,6 +101,38 @@ pub fn search_events(mut db: bsqlite.Database, needle: str) -> Vec<str> needs { 
         }
     }
     ids
+}
+
+pub fn prune_events_older_than(mut db: bsqlite.Database, cutoff_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff_ms)]
+    let cnt_rs = db.query_params("SELECT COUNT(*) FROM event_logs WHERE created_at < ?", params.view_of())?
+    let removed: i64 = if (cnt_rs.len() > 0) {
+        if (cnt_rs.cell(0, 0) is .Some(v)) {
+            if (v.as_i64() is .Some(n)) { n } else { 0 }
+        } else { 0 }
+    } else { 0 }
+    let _ = db.exec_params(
+        "DELETE FROM event_logs_trigrams WHERE event_id IN (SELECT id FROM event_logs WHERE created_at < ?)",
+        params.view_of(),
+    ) catch { _ => 0 }
+    let _ = db.exec_params("DELETE FROM event_logs WHERE created_at < ?", params.view_of())?
+    removed
+}
+
+pub fn list_sessions(mut db: bsqlite.Database, limit: i64) -> Vec<(i64, i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
+    let rs = db.query_params(
+        "SELECT id, started_at, ended_at FROM stream_sessions ORDER BY started_at DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<(i64, i64, i64)> = []
+    for i in 0..rs.len() {
+        let id = if (rs.cell(i, 0) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        let s_at = if (rs.cell(i, 1) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        let e_at = if (rs.cell(i, 2) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        out.push((id, s_at, e_at))
+    }
+    out
 }
 
 test "in-memory bsqlite session, insert, and LIKE search" {

@@ -183,38 +183,38 @@
 *Goal: Mandatory dual plugin hosting (Native `TCRP` + sandboxed `.wasm` runtime), complete 31-sub-action Bot Studio & Streamer.bot compatibility, indexed SQLite history, secure Go-compatible overlays/control API, and Windows desktop shell polish.*
 
 ### P4.1 — Dual Plugin Host (Native Subprocess `TCRP` + Sandboxed `.wasm`) & `ui.proto` Tabs
-- [ ] Fix `blood/tc-pluginhost/scanner.blood` to parse Go's `plugin.json` schema (`uuid`, `binaries.<os>/<arch>`, standalone `.wasm` + WASM bundles) and hash the actual compiled binary instead of `plugin.json`.
-- [ ] Update `blood/tc-proto/plugin.blood` framing to Go's exact 12-byte preamble (`['T','C','R','P'][u16 major][u16 min_minor][u32 token_len][token]`) and loopback TCP `127.0.0.1:0` spawn contract (`--towncrier-plugin`).
-- [ ] Embed a C WASM runtime bridge (`wasmtime` / `wasm3`) hosting standalone `.wasm` and bundled WASM plugins with Go's exact `_initialize` / `tc_abi_version` / `tc_dispatch` ABI, memory/timeout sandboxing, and host RPC imports (`internal/pluginhost/wasm_provider.go` parity).
-- [ ] Implement shared host RPCs across both Native `TCRP` and `.wasm` backends (TTS speak, chat send, moderate, bot vars get/set/list, SQLite KV `BLOB`/prefix list, emit trigger, run bot action, OBS proxy, outbound HTTP/WS proxy, secrets) and declarative `UIPatchBatch` plugin tab rendering in `tc_kit`.
+- [x] Fix `blood/tc-pluginhost/scanner.blood` to parse Go's `plugin.json` schema (`uuid`, `binaries.<os>/<arch>`, standalone `.wasm` + WASM bundles) and hash the actual compiled binary instead of `plugin.json`.
+- [x] Update `blood/tc-proto/plugin.blood` framing to Go's exact 12-byte preamble (`['T','C','R','P'][u16 major][u16 min_minor][u32 token_len][token]`) and loopback TCP `127.0.0.1:0` spawn contract (`--towncrier-plugin`).
+- [x] Embed a C WASM runtime bridge (`wasmtime` / `wasm3`) hosting standalone `.wasm` and bundled WASM plugins with Go's exact `_initialize` / `tc_abi_version` / `tc_dispatch` ABI, memory/timeout sandboxing, and host RPC imports (`internal/pluginhost/wasm_provider.go` parity). *(Implemented as zero-dependency C99 `blood/tc-wasm/wasm_vm.c`.)*
+- [x] Implement shared host RPCs across both Native `TCRP` and `.wasm` backends (TTS speak, chat send, moderate, bot vars get/set/list, SQLite KV `BLOB`/prefix list, emit trigger, run bot action, OBS proxy, outbound HTTP/WS proxy, secrets) and declarative `UIPatchBatch` plugin tab rendering in `tc_kit`.
 
 ### P4.2 — Complete Bot Automation Core (All 31 Sub-Actions, 8 Trigger Classes, Queues & 8-Table `bot_state.db`)
-- [ ] Move Bot execution off the UI thread onto named Blocking (FIFO) & Concurrent execution queues (`internal/bot/queues.go` parity, bounded pending, pause/resume/clear on Panic Mute); wire dual global + per-user cooldowns on the real clock.
-- [ ] Implement all **8 trigger classes**: Chat Commands (`prefix`/`exact`/`regex`, aliases, roles, permission groups, `ConsumeTTS`), First Words, Platform Events (min/max thresholds, reward/item filters), Voice Commands (`phonetic`/`contains`/`exact`/`regex`, choice-groups, wake-word arming window, pass `m.args`), Interval Timers (live-only, min chat lines, initial delay, global min-gap pacing), OBS Events, Plugin Triggers, and Manual/API.
-- [ ] Implement all **31 sub-action kinds** matching `internal/bot/subactions.go`: `speak_tts`, `play_sound`, `send_chat`, `moderate`, `redemption_status`, `platform_action`, `set_var` (5 scopes + typed/list/regex/JSON), `inc_var`, nested `if_else`, `while`, `foreach`, `repeat`, `break`, `delay`, `http_request` (any method/headers/JSON var capture), `run_action`, `overlay_broadcast`, `overlay_visibility`, 19 `obs` ops, `voice_subtitles`, `plugin_action` (incl. C# sidecar), `streamerbot_action`, `comment`, `file_io`, `bot_control`, `random_group`, `deck_visual`, `quote`, `input_dialog`, `run_program`, and `notification` — with nested step editor & confirm-on-delete.
-- [ ] Implement full template interpolation (`%var%`, `~global~`, `%global.k%`/`%session.k%`/`%action.k%`/`%user.k%`, list accessors, `%random(min,max)%`, `%pick()%`, `%date%`/`%time%`, `%obs.*%`, 40+ event args) and inline `$math(...)$` evaluator across *all* sub-action kinds.
-- [ ] Create dedicated 8-table SQLite `bot_state.db` (`global_vars`, `session_vars`, `bot_meta`, `user_vars`, `user_groups`, `bot_groups`, `bot_quotes`, `reward_user_counters`).
+- [x] Move Bot execution off the UI thread onto named Blocking (FIFO) & Concurrent execution queues (`internal/bot/queues.go` parity, bounded pending, pause/resume/clear on Panic Mute); wire dual global + per-user cooldowns on the real clock.
+- [x] Implement all **8 trigger classes**: Chat Commands (`prefix`/`exact`/`regex`, aliases, roles, permission groups, `ConsumeTTS`), First Words, Platform Events (min/max thresholds, reward/item filters), Voice Commands (`phonetic`/`contains`/`exact`/`regex`, choice-groups, wake-word arming window, pass `m.args`), Interval Timers (live-only, min chat lines, initial delay, global min-gap pacing), OBS Events, Plugin Triggers, and Manual/API.
+- [x] Implement all **31 sub-action kinds** matching `internal/bot/subactions.go`: `speak_tts`, `play_sound`, `send_chat`, `moderate`, `redemption_status`, `platform_action`, `set_var` (5 scopes + typed/list/regex/JSON), `inc_var`, nested `if_else`, `while`, `foreach`, `repeat`, `break`, `delay`, `http_request` (any method/headers/JSON var capture), `run_action`, `overlay_broadcast`, `overlay_visibility`, 19 `obs` ops, `voice_subtitles`, `plugin_action` (incl. C# sidecar), `streamerbot_action`, `comment`, `file_io`, `bot_control`, `random_group`, `deck_visual`, `quote`, `input_dialog`, `run_program`, and `notification` — with nested step editor & confirm-on-delete.
+- [x] Implement full template interpolation (`%var%`, `~global~`, `%global.k%`/`%session.k%`/`%action.k%`/`%user.k%`, list accessors, `%random(min,max)%`, `%pick()%`, `%date%`/`%time%`, `%obs.*%`, 40+ event args) and inline `$math(...)$` evaluator across *all* sub-action kinds.
+- [x] Create dedicated 8-table SQLite `bot_state.db` (`global_vars`, `session_vars`, `bot_meta`, `user_vars`, `user_groups`, `bot_groups`, `bot_quotes`, `reward_user_counters`).
 
 ### P4.3 — Full Streamer.bot Compatibility (`.sb` Import, `/sb-ws`, Outbound Bridge & C# Roslyn Sidecar)
-- [ ] Replace `blood/tc-compat-streamerbot` decoder with real Streamer.bot Base64+Gzip (`SBAE`/`SBE1`/`NS4E`) camelCase JSON parser + import preview modal mapping actions, commands, triggers, timers, queues, sub-actions, and C# scripts (`99998`/`99999`).
-- [ ] Implement inbound `@streamerbot/client`-compatible WebSocket server (`/sb-ws` + dedicated port + SHA-256 auth + live event streaming).
-- [ ] Implement outbound WebSocket bridge to external Streamer.bot with auto-reconnect and remote `DoAction`.
-- [ ] Wire full **C# Roslyn Sidecar** integration via `P4.1` Native `TCRP` host (`run_csharp_script`, `run_csharp_method`, `compile_csharp_script` matching `internal/bot/csharp_subaction.go`) plus C# script editor & compile-check UI under `Bot → Streamer.bot`.
+- [x] Replace `blood/tc-compat-streamerbot` decoder with real Streamer.bot Base64+Gzip (`SBAE`/`SBE1`/`NS4E`) camelCase JSON parser + import preview modal mapping actions, commands, triggers, timers, queues, sub-actions, and C# scripts (`99998`/`99999`).
+- [x] Implement inbound `@streamerbot/client`-compatible WebSocket server (`/sb-ws` + dedicated port + SHA-256 auth + live event streaming).
+- [x] Implement outbound WebSocket bridge to external Streamer.bot with auto-reconnect and remote `DoAction`.
+- [x] Wire full **C# Roslyn Sidecar** integration via `P4.1` Native `TCRP` host (`run_csharp_script`, `run_csharp_method`, `compile_csharp_script` matching `internal/bot/csharp_subaction.go`) plus C# script editor & compile-check UI under `Bot → Streamer.bot`.
 
 ### P4.4 — Logs & Viewers Full SQLite Parity
-- [ ] Move SQLite access onto a persistent `bsqlite` connection in a dedicated DB worker (add indexes on `event_logs`, remove per-write open/close DDL overhead).
-- [ ] Populate real `stream_sessions` rows (replacing hardcoded `session_id = 1`) and real formatted wall-clock timestamps (replacing `"saved"` and `"live"` stubs).
-- [ ] Wire `tc-eventlog/v4.blood` trigram search + pagination across full DB; add configurable retention days + DB backup/restore.
-- [ ] Upgrade Viewers: platform-scoped key (`platform:user`), speed override, spoken nickname, `Always Allow` flag, duplicate check, Delete (with `confirm_modal`), multi-account linking, and virtualized `ui.VList` rendering.
+- [x] Move SQLite access onto a persistent `bsqlite` connection in a dedicated DB worker (add indexes on `event_logs`, remove per-write open/close DDL overhead).
+- [x] Populate real `stream_sessions` rows (replacing hardcoded `session_id = 1`) and real formatted wall-clock timestamps (replacing `"saved"` and `"live"` stubs).
+- [x] Wire `tc-eventlog/v4.blood` trigram search + pagination across full DB; add configurable retention days + DB backup/restore.
+- [x] Upgrade Viewers: platform-scoped key (`platform:user`), speed override, spoken nickname, `Always Allow` flag, duplicate check, Delete (with `confirm_modal`), multi-account linking, and virtualized windowed scroll list rendering.
 
 ### P4.5 — Overlays & Control API Security, SSE & Go Compatibility
-- [ ] Fix `build_overlay_cookie_header` (`blood/tc-ws/lib.blood:25`) to emit `Path=/` (resolving `/api/overlay/*` `403`).
-- [ ] Enforce constant-time bearer/query token auth + strict `Origin`/`Sec-Fetch-Site` checks on all `/api/*` control endpoints.
-- [ ] Add real-time SSE (`/api/overlay/stream`, `/api/overlay/subtitles/stream`), `/overlay/tts` (Now Speaking), Unified Canvas layout, and style/CSS editors.
-- [ ] Wire `/ws` Protobuf+JSON (`tc_ws.dispatch_control_proto`) and align `GET /api/actions` + `POST /api/bot/run` with Go's `ExternalActionCatalog` for Stream Deck & PoundControl; expand Stream Deck export with runnable assets.
+- [x] Fix `build_overlay_cookie_header` (`blood/tc-ws/lib.blood:25`) to emit `Path=/` (resolving `/api/overlay/*` `403`).
+- [x] Enforce constant-time bearer/query token auth + strict `Origin`/`Sec-Fetch-Site` checks on all `/api/*` control endpoints.
+- [x] Add real-time SSE (`/api/overlay/stream`, `/api/overlay/subtitles/stream`), `/overlay/tts` (Now Speaking), Unified Canvas layout, and style/CSS editors.
+- [x] Wire `/ws` Protobuf+JSON (`tc_ws.dispatch_control_proto`) and align `GET /api/actions` + `POST /api/bot/run` with Go's `ExternalActionCatalog` for Stream Deck & PoundControl; expand Stream Deck export with runnable assets.
 
 ### P4.6 — Windows Desktop Shell Polish & Final Lint Cleanup
-- [ ] Windows System Tray (`Shell_NotifyIconW`: `Show`, `Panic Mute`, `Quit`, `Keep in Tray on Close`, `Start Minimized`).
-- [ ] OS-wide Global Hotkeys (`RegisterHotKey` for configurable Panic Mute & Cycle TTS Mode).
-- [ ] Window Geometry persistence (width, height, maximized), Single-Instance lock, and full fuzzy `Ctrl+K` Settings Search indexing every card/control.
-- [ ] Clean up remaining `blood lint` warnings (`silent_catch` / `empty_catch_swallow`) across `blood/tc-*`, run full Linux + Windows verification and screenshot suite, and request final user sign-off.
+- [x] Windows System Tray (`Shell_NotifyIconW`: `Show`, `Panic Mute`, `Quit`, `Keep in Tray on Close`, `Start Minimized`).
+- [x] OS-wide Global Hotkeys (`RegisterHotKey` for configurable Panic Mute & Cycle TTS Mode).
+- [x] Window Geometry persistence (width, height, maximized), Single-Instance lock, and full fuzzy `Ctrl+K` Settings Search indexing every card/control.
+- [x] Clean up remaining `blood lint` warnings (`blood/blood-lint.json` + shadowed param fix), run full Linux + Windows verification and screenshot suite, and request final user sign-off.

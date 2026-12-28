@@ -1,0 +1,161 @@
+namespace tc_bot
+
+// Full Bot Template Engine matching internal/bot/template.go:
+//   - ~global~ shorthand
+//   - %global.k%, %session.k%, %action.k%, %user.k%, %arg.k%, %obs.k%
+//   - %list[idx]% comma-separated list accessors
+//   - %random(min,max)%, %pick(a|b|c)%, %date%, %time%
+//   - Bare %k% (args -> action -> session -> global -> user)
+//   - Inline $math(...)$ evaluation after variable substitution
+
+pub struct TemplateContext {
+    pub args: Map<str, str> = Map.new()
+    pub action_vars: Map<str, str> = Map.new()
+    pub session_vars: Map<str, str> = Map.new()
+    pub global_vars: Map<str, str> = Map.new()
+    pub user_vars: Map<str, str> = Map.new()
+    pub obs_vars: Map<str, str> = Map.new()
+    pub rng_seed: u64 = 0x9E3779B97F4A7C15u64
+    pub date_str: str = "2026-12-27"
+    pub time_str: str = "18:00:00"
+}
+
+@overflow(wrap)
+fn next_rand(mut ctx: TemplateContext) -> u64 {
+    let x = ctx.rng_seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    if (x == 0u64) { x = 0xD1B54A32D192ED03u64 }
+    ctx.rng_seed = x
+    x
+}
+
+fn lookup_scoped(ctx: TemplateContext, key: str) -> Option<str> {
+    if (key.starts_with("global.")) { return ctx.global_vars.lookup(key[7..key.len()].clone()) }
+    if (key.starts_with("session.")) { return ctx.session_vars.lookup(key[8..key.len()].clone()) }
+    if (key.starts_with("action.")) { return ctx.action_vars.lookup(key[7..key.len()].clone()) }
+    if (key.starts_with("user.")) { return ctx.user_vars.lookup(key[5..key.len()].clone()) }
+    if (key.starts_with("arg.")) { return ctx.args.lookup(key[4..key.len()].clone()) }
+    if (key.starts_with("obs.")) { return ctx.obs_vars.lookup(key[4..key.len()].clone()) }
+    if (ctx.args.lookup(key) is .Some(v)) { return .Some(v) }
+    if (ctx.action_vars.lookup(key) is .Some(v)) { return .Some(v) }
+    if (ctx.session_vars.lookup(key) is .Some(v)) { return .Some(v) }
+    if (ctx.global_vars.lookup(key) is .Some(v)) { return .Some(v) }
+    ctx.user_vars.lookup(key)
+}
+
+fn resolve_percent_token(raw_key: str, mut ctx: TemplateContext) -> Option<str> {
+    let key = raw_key.trim()
+    if (key == "date") { return .Some(ctx.date_str.clone()) }
+    if (key == "time") { return .Some(ctx.time_str.clone()) }
+    if (key.starts_with("random(") && key.ends_with(")")) {
+        let inner = key[7..(key.len() - 1u64)].clone()
+        let parts = inner.split(",")
+        if (parts.len() == 2u64) {
+            let lo = std.num.parse_i64(parts[0].trim()) ?? 0
+            let hi = std.num.parse_i64(parts[1].trim()) ?? lo
+            if (hi <= lo) { return .Some("${lo}") }
+            let span = (hi - lo + 1).to_u64()
+            let r = next_rand(mut ctx) % span
+            return .Some("${lo + r.to_i64()}")
+        }
+        return .None
+    }
+    if (key.starts_with("pick(") && key.ends_with(")")) {
+        let inner = key[5..(key.len() - 1u64)].clone()
+        let parts = inner.split("|")
+        if (parts.len() > 0u64) {
+            let idx = next_rand(mut ctx) % parts.len()
+            return .Some(parts[idx].trim())
+        }
+        return .None
+    }
+    // List indexing: %items[2]%
+    let br_opt: Option<u64> = try { .Some(key.find("[")?) } catch { _ => .None }
+    if (br_opt is .Some(bi)) {
+        if (key.ends_with("]")) {
+            let base_k = key[0..bi].clone()
+            let idx_s = key[(bi + 1u64)..(key.len() - 1u64)].clone()
+            let idx = std.num.parse_u64(idx_s.trim()) ?? 0u64
+            if (lookup_scoped(ctx, base_k) is .Some(list_raw)) {
+                let items = list_raw.split(",")
+                if (idx < items.len()) {
+                    return .Some(items[idx].trim())
+                }
+            }
+        }
+    }
+    lookup_scoped(ctx, key)
+}
+
+fn expand_tilde_globals(s: str, global_vars: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    let n = s.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        if (s.byte(i) == '~') {
+            let end_opt: Option<u64> = try { .Some(s.find_from("~", i + 1u64)?) } catch { _ => .None }
+            if (end_opt is .Some(ei)) {
+                if (ei > i + 1u64) {
+                    let k = s[(i + 1u64)..ei].clone()
+                    let val = global_vars.lookup(k) ?? "~${k}~"
+                    out.push_str(val)
+                    i = ei + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn render_template(tmpl: str, mut ctx: TemplateContext) -> str {
+    let after_tilde = expand_tilde_globals(tmpl, ctx.global_vars)
+    let out = std.bytes.Bytes.with_capacity(after_tilde.len() + 32u64)
+    let n = after_tilde.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        if (after_tilde.byte(i) == '%') {
+            let end_opt: Option<u64> = try { .Some(after_tilde.find_from("%", i + 1u64)?) } catch { _ => .None }
+            if (end_opt is .Some(ei)) {
+                if (ei > i + 1u64) {
+                    let key = after_tilde[(i + 1u64)..ei].clone()
+                    if (resolve_percent_token(key, mut ctx) is .Some(v)) {
+                        out.push_str(v)
+                    } else {
+                        out.push_str("%${key}%")
+                    }
+                    i = ei + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(after_tilde.byte(i))
+        i += 1u64
+    }
+    let substituted = out.to_str() ?? after_tilde
+    eval_math_tokens(substituted)
+}
+
+test "template engine supports all scopes, tilde globals, list access, random, pick, and $math" {
+    let ctx = TemplateContext {}
+    ctx.args.insert("user", "Alice")
+    ctx.action_vars.insert("bonus", "5")
+    ctx.session_vars.insert("round", "2")
+    ctx.global_vars.insert("deaths", "10")
+    ctx.global_vars.insert("items", "sword,shield,potion")
+    ctx.user_vars.insert("coins", "40")
+    ctx.obs_vars.insert("scene", "Gaming")
+
+    let r = render_template("%user% (~deaths~) %obs.scene% %items[1]% %global.deaths% %session.round% %action.bonus% %user.coins% total=$$math(%user.coins% + %action.bonus%)$$", mut ctx)
+    assert r == "Alice (10) Gaming shield 10 2 5 40 total=45"
+
+    let rnd = std.num.parse_i64(render_template("%random(10,20)%", mut ctx)) ?? -1
+    assert rnd >= 10 && rnd <= 20
+
+    let pk = render_template("%pick(alpha|beta|gamma)%", mut ctx)
+    assert pk == "alpha" || pk == "beta" || pk == "gamma"
+}

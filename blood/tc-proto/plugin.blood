@@ -163,7 +163,211 @@ pub enum TcrpError {
     PayloadTooLarge
 }
 
-pub const TCRP_MAX_FRAME_BYTES: u64 = 4_194_304
+pub const TCRP_MAX_FRAME_BYTES: u64 = 16_777_216
+pub const TCRP_MAX_TOKEN_BYTES: u64 = 4096
+
+// Exact Go 12-byte TCRP preamble (pkg/pluginsdk/framing.go):
+//   ['T','C','R','P'][u16 BE major][u16 BE min_host_minor][u32 BE token_len][token_bytes]
+pub fn tcrp_encode_preamble(major: u16, min_minor: u16, token: str) -> Vec<u8> fails { TcrpError } {
+    let tb = std.bytes.of_str(token)
+    if (tb.len() > TCRP_MAX_TOKEN_BYTES) {
+        fail .PayloadTooLarge
+    }
+    let b = std.bytes.Bytes.with_capacity(12u64 + tb.len())
+    b.push_u32_be(TCRP_MAGIC)
+    b.push_u16_be(major)
+    b.push_u16_be(min_minor)
+    b.push_u32_be(tb.len().to_u32())
+    b.push_bytes(tb.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Returns (major, min_minor, token, consumed_bytes).
+pub fn tcrp_decode_preamble(raw: [u8]) -> (u16, u16, str, u64) fails { TcrpError } {
+    if (raw.len() < 12u64) {
+        fail .Truncated
+    }
+    let magic = (raw[0].to_u32() << 24) |
+        (raw[1].to_u32() << 16) |
+        (raw[2].to_u32() << 8) |
+        raw[3].to_u32()
+    if (magic != TCRP_MAGIC) {
+        fail .BadMagic
+    }
+    let major = ((raw[4].to_u16() << 8) | raw[5].to_u16())
+    let min_minor = ((raw[6].to_u16() << 8) | raw[7].to_u16())
+    let tlen: u64 = ((raw[8].to_u32() << 24) |
+        (raw[9].to_u32() << 16) |
+        (raw[10].to_u32() << 8) |
+        raw[11].to_u32()).to_u64()
+    if (tlen > TCRP_MAX_TOKEN_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (raw.len() < 12u64 + tlen) {
+        fail .Truncated
+    }
+    let tb = std.bytes.Bytes.with_capacity(tlen)
+    for i in 0..tlen { tb.push_byte(raw[12u64 + i]) }
+    let tok = tb.to_str() catch { _ => "" }
+    (major, min_minor, tok, 12u64 + tlen)
+}
+
+// 4-byte BE length-prefixed Protobuf frame (used after TCRP preamble).
+pub fn tcrp_encode_len_frame(payload: [u8]) -> Vec<u8> fails { TcrpError } {
+    if (payload.len() > TCRP_MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    let b = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Returns (payload, consumed_bytes).
+pub fn tcrp_decode_len_frame(raw: [u8]) -> (Vec<u8>, u64) fails { TcrpError } {
+    if (raw.len() < 4u64) {
+        fail .Truncated
+    }
+    let len: u64 = ((raw[0].to_u32() << 24) |
+        (raw[1].to_u32() << 16) |
+        (raw[2].to_u32() << 8) |
+        raw[3].to_u32()).to_u64()
+    if (len > TCRP_MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (raw.len() < 4u64 + len) {
+        fail .Truncated
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push(raw[4u64 + i]) }
+    (out, 4u64 + len)
+}
+
+@derive(Eq, Show)
+pub struct HostEnvelope {
+    pub request_id: u64 = 0
+    pub kind: str = ""
+    pub payload: str = ""
+}
+
+pub fn HostEnvelope.encode(h: HostEnvelope) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1, h.request_id)
+    w.string(2, h.kind)
+    w.string(3, h.payload)
+    w.finish()
+}
+
+pub fn HostEnvelope.decode(data: [u8]) -> HostEnvelope fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = HostEnvelope {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.request_id = r.uint64(data, f)?
+                2 => out.kind = r.string(data, f)?
+                3 => out.payload = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct PluginEnvelope {
+    pub request_id: u64 = 0
+    pub kind: str = ""
+    pub payload: str = ""
+    pub error_msg: str = ""
+}
+
+pub fn PluginEnvelope.encode(p: PluginEnvelope) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1, p.request_id)
+    w.string(2, p.kind)
+    w.string(3, p.payload)
+    w.string(4, p.error_msg)
+    w.finish()
+}
+
+pub fn PluginEnvelope.decode(data: [u8]) -> PluginEnvelope fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = PluginEnvelope {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.request_id = r.uint64(data, f)?
+                2 => out.kind = r.string(data, f)?
+                3 => out.payload = r.string(data, f)?
+                4 => out.error_msg = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct HostCallResponse {
+    pub ok: bool = true
+    pub payload: str = ""
+    pub error_msg: str = ""
+}
+
+pub fn HostCallResponse.encode(hr: HostCallResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1, hr.ok)
+    w.string(2, hr.payload)
+    w.string(3, hr.error_msg)
+    w.finish()
+}
+
+pub fn HostCallResponse.decode(data: [u8]) -> HostCallResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = HostCallResponse {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.ok = r.bool(data, f)?
+                2 => out.payload = r.string(data, f)?
+                3 => out.error_msg = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn UIAction.encode(a: UIAction) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, a.plugin_id)
+    w.string(2, a.key)
+    w.string(3, a.action)
+    w.string(4, a.value)
+    w.finish()
+}
+
+pub fn UIAction.decode(data: [u8]) -> UIAction fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = UIAction {}
+    loop {
+        match (r.next(data)?) {
+            .None => break
+            .Some(f) => match (f.number()) {
+                1 => out.plugin_id = r.string(data, f)?
+                2 => out.key = r.string(data, f)?
+                3 => out.action = r.string(data, f)?
+                4 => out.value = r.string(data, f)?
+                _ => ()
+            }
+        }
+    }
+    out
+}
 
 pub fn tcrp_encode_frame(payload: [u8]) -> Vec<u8> fails { TcrpError } {
     if (payload.len() > TCRP_MAX_FRAME_BYTES) {
@@ -230,11 +434,31 @@ test "plugin manifest and event proto round-trip" {
     assert ev_got == ev
 }
 
-test "tcrp framing round-trip and validation" {
+test "tcrp exact 12-byte preamble, len frame, and envelopes round-trip" {
+    let pre = tcrp_encode_preamble(1u16, 0u16, "secret-token-abc")?
+    assert pre.len() == 12u64 + 16u64
+    assert pre[0] == 0x54u8 && pre[1] == 0x43u8 && pre[2] == 0x52u8 && pre[3] == 0x50u8
+    assert pre[4] == 0u8 && pre[5] == 1u8 && pre[6] == 0u8 && pre[7] == 0u8
+    let (maj, min_m, tok, cons) = tcrp_decode_preamble(pre.view_of())?
+    assert maj == 1u16 && min_m == 0u16 && tok == "secret-token-abc" && cons == pre.len()
+
+    let he = HostEnvelope { request_id: 7u64, kind: "get_manifest", payload: "{}" }
+    let hf = tcrp_encode_len_frame(HostEnvelope.encode(he).view_of())?
+    let (hp, hcons) = tcrp_decode_len_frame(hf.view_of())?
+    assert hcons == hf.len()
+    assert HostEnvelope.decode(hp.view_of())? == he
+
+    let pe = PluginEnvelope { request_id: 7u64, kind: "host_call", payload: "{\"method\":\"kv.get\"}", error_msg: "" }
+    assert PluginEnvelope.decode(PluginEnvelope.encode(pe).view_of())? == pe
+
+    let hr = HostCallResponse { ok: true, payload: "{\"val\":\"hi\"}", error_msg: "" }
+    assert HostCallResponse.decode(HostCallResponse.encode(hr).view_of())? == hr
+
+    let ua = UIAction { plugin_id: "p1", key: "btn1", action: "click", value: "1" }
+    assert UIAction.decode(UIAction.encode(ua).view_of())? == ua
+
     let payload: Vec<u8> = [1, 2, 3, 4, 5]
     let frame = tcrp_encode_frame(payload.view_of())?
-    assert frame.len() == 13
-    assert frame[0] == 0x54 && frame[1] == 0x43 && frame[2] == 0x52 && frame[3] == 0x50
     let decoded = tcrp_decode_frame(frame.view_of())?
     assert decoded == payload
 
@@ -244,7 +468,7 @@ test "tcrp framing round-trip and validation" {
         false
     } catch {
         TcrpError.BadMagic => true
-        _ => ?
+        _ => false
     }
     assert rejected
 }

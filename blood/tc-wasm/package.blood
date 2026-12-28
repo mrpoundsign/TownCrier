@@ -1,0 +1,30 @@
+Package {
+    name: "tc_wasm"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "tc_wasm_load"
+            "tc_wasm_free"
+            "tc_wasm_abi_version"
+            "tc_wasm_alloc"
+            "tc_wasm_guest_free"
+            "tc_wasm_mem_write"
+            "tc_wasm_mem_read"
+            "tc_wasm_mem_size"
+            "tc_wasm_dispatch_begin"
+            "tc_wasm_dispatch_step"
+            "tc_wasm_dispatch_host_reply"
+            "tc_wasm_last_error"
+        ]
+        linux: Link {
+            c_sources: ["wasm_vm.c"]
+            libs: ["m"]
+            c_flags: ["-O2", "-Wall", "-std=c99"]
+        }
+        windows: Link {
+            c_sources: ["wasm_vm.c"]
+            libs: []
+            c_flags: ["-O2", "-Wall", "-std=c99"]
+        }
+    }
+}

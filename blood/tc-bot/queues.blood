@@ -1,0 +1,116 @@
+namespace tc_bot
+
+// Named Blocking (FIFO) & Concurrent execution queues matching internal/bot/queues.go.
+
+@derive(Eq, Show)
+pub struct BotQueueDef {
+    pub id: str = "default"
+    pub name: str = "Default"
+    pub blocking: bool = true
+    pub paused: bool = false
+    pub max_pending: u64 = 64u64
+}
+
+@derive(Eq, Show)
+pub struct QueuedRun {
+    pub queue_id: str
+    pub action_id: str
+    pub user: str
+    pub enqueued_ms: i64
+}
+
+pub struct BotQueueManager {
+    pub defs: Map<str, BotQueueDef> = Map.new()
+    pub pending: Map<str, Vec<QueuedRun>> = Map.new()
+    pub active_count: Map<str, u64> = Map.new()
+}
+
+pub fn BotQueueManager.new() -> BotQueueManager {
+    let m = BotQueueManager {}
+    m.register_queue(BotQueueDef { id: "default", name: "Default (Blocking FIFO)", blocking: true, max_pending: 64u64 })
+    m.register_queue(BotQueueDef { id: "concurrent", name: "Concurrent", blocking: false, max_pending: 128u64 })
+    m
+}
+
+pub fn BotQueueManager.register_queue(mut m: BotQueueManager, q: BotQueueDef) {
+    let qid = q.id.clone()
+    m.defs.insert(qid.clone(), q.clone())
+    if (!m.pending.contains(qid)) {
+        m.pending.insert(qid, [])
+    }
+}
+
+pub fn BotQueueManager.enqueue(mut m: BotQueueManager, run: QueuedRun) -> bool {
+    let qid = if (m.defs.contains(run.queue_id)) { run.queue_id.clone() } else { "default" }
+    let def = m.defs.lookup(qid) ?? BotQueueDef {}
+    let list = m.pending.lookup(qid) ?? []
+    if (list.len() >= def.max_pending) {
+        return false
+    }
+    let next_r = run.clone()
+    next_r.queue_id = qid.clone()
+    list.push(next_r)
+    m.pending.insert(qid, list)
+    true
+}
+
+// Pops the next eligible run honoring blocking (FIFO: max 1 active) vs concurrent & pause state.
+pub fn BotQueueManager.pop_ready(mut m: BotQueueManager, queue_id: str) -> Option<QueuedRun> {
+    let def = m.defs.lookup(queue_id) ?? return .None
+    if (def.paused) { return .None }
+    let act = m.active_count.lookup(queue_id) ?? 0u64
+    if (def.blocking && act >= 1u64) { return .None }
+    let list = m.pending.lookup(queue_id) ?? return .None
+    if (list.len() == 0u64) { return .None }
+    let first = list[0].clone()
+    let rest: Vec<QueuedRun> = []
+    for i in 1u64..list.len() { rest.push(list[i].clone()) }
+    m.pending.insert(queue_id.clone(), rest)
+    m.active_count.insert(queue_id.clone(), act + 1u64)
+    .Some(first)
+}
+
+pub fn BotQueueManager.mark_done(mut m: BotQueueManager, queue_id: str) {
+    let act = m.active_count.lookup(queue_id) ?? 0u64
+    if (act > 0u64) {
+        m.active_count.insert(queue_id.clone(), act - 1u64)
+    }
+}
+
+pub fn BotQueueManager.set_paused(mut m: BotQueueManager, queue_id: str, paused: bool) {
+    if (m.defs.lookup(queue_id) is .Some(d)) {
+        d.paused = paused
+        m.defs.insert(queue_id.clone(), d)
+    }
+}
+
+pub fn BotQueueManager.clear_all(mut m: BotQueueManager) {
+    for qid in m.defs.keys_view() {
+        m.pending.insert(qid.clone(), [])
+        m.active_count.insert(qid.clone(), 0u64)
+    }
+}
+
+test "bot queue manager enforces FIFO blocking, concurrent, pause, max_pending, and clear_all" {
+    let qm = BotQueueManager.new()
+    assert qm.enqueue(QueuedRun { queue_id: "default", action_id: "a1", user: "u1", enqueued_ms: 1 })
+    assert qm.enqueue(QueuedRun { queue_id: "default", action_id: "a2", user: "u2", enqueued_ms: 2 })
+    let .Some(r1) = qm.pop_ready("default") else { assert false; return }
+    assert r1.action_id == "a1"
+    // Blocking FIFO refuses second run while a1 is active!
+    assert qm.pop_ready("default") is .None
+    qm.mark_done("default")
+    let .Some(r2) = qm.pop_ready("default") else { assert false; return }
+    assert r2.action_id == "a2"
+
+    // Concurrent allows multiple active runs
+    assert qm.enqueue(QueuedRun { queue_id: "concurrent", action_id: "c1", user: "u1", enqueued_ms: 1 })
+    assert qm.enqueue(QueuedRun { queue_id: "concurrent", action_id: "c2", user: "u2", enqueued_ms: 2 })
+    assert qm.pop_ready("concurrent") is .Some(_)
+    assert qm.pop_ready("concurrent") is .Some(_)
+
+    // Panic clear_all drops everything
+    assert qm.enqueue(QueuedRun { queue_id: "default", action_id: "a3", user: "u1", enqueued_ms: 3 })
+    qm.clear_all()
+    assert qm.pop_ready("default") is .None
+}

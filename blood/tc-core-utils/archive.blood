@@ -32,14 +32,69 @@ pub fn read_backup_zip(raw: [u8]) -> Vec<BackupEntry> fails { zip.Error } {
 pub fn build_streamdeck_manifest(version: str, ws_port: i64) -> str {
     let port_str = "${ws_port}"
     """
-{"Actions":[{"Icon":"imgs/icon","Name":"Panic Mute","States":[{"Image":"imgs/mute"}],"Tooltip":"Toggle TownCrier Panic Mute","UUID":"com.github.mrpoundsign.towncrier.panic"},{"Icon":"imgs/icon","Name":"Cycle TTS Mode","States":[{"Image":"imgs/mode"}],"Tooltip":"Cycle Always On / Auto Idle / Off","UUID":"com.github.mrpoundsign.towncrier.mode"}],"Author":"MrPoundsign","Name":"TownCrier","UUID":"com.github.mrpoundsign.towncrier","Version":"${version}","DefaultPort":${port_str}}
+{"SDKVersion":2,"Author":"MrPoundsign","CodePath":"plugin.html","PropertyInspectorPath":"pi.html","Description":"Control TownCrier TTS and Bot Studio","Icon":"imgs/icon","Name":"TownCrier","UUID":"com.github.mrpoundsign.towncrier","Version":"${version}","DefaultPort":${port_str},"Actions":[{"Icon":"imgs/icon","Name":"Panic Mute","States":[{"Image":"imgs/icon"}],"Tooltip":"Toggle TownCrier Panic Mute","UUID":"com.github.mrpoundsign.towncrier.panic"},{"Icon":"imgs/icon","Name":"Cycle TTS Mode","States":[{"Image":"imgs/icon"}],"Tooltip":"Cycle Always On / Auto Idle / Off","UUID":"com.github.mrpoundsign.towncrier.mode"},{"Icon":"imgs/icon","Name":"Skip Current","States":[{"Image":"imgs/icon"}],"Tooltip":"Skip current TTS utterance","UUID":"com.github.mrpoundsign.towncrier.skip"},{"Icon":"imgs/icon","Name":"Pause / Resume","States":[{"Image":"imgs/icon"}],"Tooltip":"Toggle speech queue pause","UUID":"com.github.mrpoundsign.towncrier.pause"},{"Icon":"imgs/icon","Name":"Run Bot Action","States":[{"Image":"imgs/icon"}],"Tooltip":"Trigger a TownCrier Bot Studio action","UUID":"com.github.mrpoundsign.towncrier.run_action"}]}
 """
+}
+
+pub fn build_streamdeck_plugin_html(ws_port: i64) -> str {
+    """
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>TownCrier Stream Deck</title></head>
+<body><script>
+const DEFAULT_PORT=${ws_port};
+function endpoint(s,path){const p=(s&&s.port)||DEFAULT_PORT;return 'http://127.0.0.1:'+p+path;}
+async function post(s,path,body){const h={'Content-Type':'application/json'};if(s&&s.token)h['Authorization']='Bearer '+s.token;await fetch(endpoint(s,path),{method:'POST',headers:h,body:body?JSON.stringify(body):'{}'});}
+function connectElgatoStreamDeckSocket(port,uuid,regEvent){
+  const ws=new WebSocket('ws://127.0.0.1:'+port);
+  ws.onopen=()=>ws.send(JSON.stringify({event:regEvent,uuid}));
+  ws.onmessage=ev=>{
+    const m=JSON.parse(ev.data||'{}');
+    if(m.event!=='keyDown')return;
+    const s=(m.payload&&m.payload.settings)||{};
+    if(m.action.endsWith('.panic'))post(s,'/api/panic');
+    else if(m.action.endsWith('.mode'))post(s,'/api/mode');
+    else if(m.action.endsWith('.skip'))post(s,'/api/skip');
+    else if(m.action.endsWith('.pause'))post(s,'/api/pause');
+    else if(m.action.endsWith('.run_action'))post(s,'/api/bot/run',{action_id:s.action_id||''});
+  };
+}
+</script></body></html>
+"""
+}
+
+pub fn build_streamdeck_pi_html(ws_port: i64) -> str {
+    """
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>TownCrier PI</title>
+<style>body{background:#0F172A;color:#F8FAFC;font-family:system-ui,sans-serif;padding:12px;font-size:13px;}input,select{width:100%;margin:4px 0 10px;padding:6px;background:#1E293B;color:#F8FAFC;border:1px solid #334155;border-radius:6px;}</style>
+</head><body>
+<label>TownCrier Port</label><input id="port" type="number" value="${ws_port}">
+<label>API Bearer Token (optional)</label><input id="token" type="password" placeholder="Leave blank if unset">
+<label>Bot Action</label><select id="act"></select>
+<script>
+let ws,uuid,settings={port:${ws_port},token:'',action_id:''};
+function save(){settings={port:Number(port.value)||${ws_port},token:token.value,action_id:act.value};if(ws)ws.send(JSON.stringify({event:'setSettings',context:uuid,payload:settings}));}
+async function loadActions(){try{const h=settings.token?{'Authorization':'Bearer '+settings.token}:{};const r=await fetch('http://127.0.0.1:'+settings.port+'/api/actions',{headers:h});const d=await r.json();act.innerHTML='';for(const a of (d.actions||[])){const o=document.createElement('option');o.value=a.id;o.textContent=a.name;act.appendChild(o);}act.value=settings.action_id||'';}catch(e){}}
+port.onchange=()=>{save();loadActions();};token.onchange=()=>{save();loadActions();};act.onchange=save;
+function connectElgatoStreamDeckSocket(p,u,reg,info,actInfo){uuid=u;ws=new WebSocket('ws://127.0.0.1:'+p);ws.onopen=()=>{ws.send(JSON.stringify({event:reg,uuid:u}));settings=Object.assign(settings,(JSON.parse(actInfo||'{}').payload||{}).settings||{});port.value=settings.port;token.value=settings.token||'';loadActions();};}
+</script></body></html>
+"""
+}
+
+pub fn build_streamdeck_icon_svg() -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 144 144\"><rect width=\"144\" height=\"144\" rx=\"24\" fill=\"#0F172A\"/><circle cx=\"72\" cy=\"72\" r=\"42\" fill=\"none\" stroke=\"#38BDF8\" stroke-width=\"10\"/><circle cx=\"72\" cy=\"72\" r=\"16\" fill=\"#38BDF8\"/></svg>"
 }
 
 pub fn build_streamdeck_plugin_zip(version: str, ws_port: i64) -> Vec<u8> fails { zip.Error } {
     let manifest = build_streamdeck_manifest(version, ws_port)
+    let plugin_html = build_streamdeck_plugin_html(ws_port)
+    let pi_html = build_streamdeck_pi_html(ws_port)
+    let icon_svg = build_streamdeck_icon_svg()
     let out = zip.Archive.new()
     out.put("com.github.mrpoundsign.towncrier.sdPlugin/manifest.json", std.bytes.of_str(manifest).view_of(), .Deflated)?
+    out.put("com.github.mrpoundsign.towncrier.sdPlugin/plugin.html", std.bytes.of_str(plugin_html).view_of(), .Deflated)?
+    out.put("com.github.mrpoundsign.towncrier.sdPlugin/pi.html", std.bytes.of_str(pi_html).view_of(), .Deflated)?
+    out.put("com.github.mrpoundsign.towncrier.sdPlugin/imgs/icon.svg", std.bytes.of_str(icon_svg).view_of(), .Deflated)?
     out.put("com.github.mrpoundsign.towncrier.sdPlugin/README.txt", std.bytes.of_str("TownCrier Stream Deck plugin bundle generated by Blood.").view_of(), .Stored)?
     zip.Archive.to_bytes(out)
 }
@@ -58,12 +113,16 @@ test "backup zip round-trip preserves entries" {
     assert back[1].name == "meta.txt"
 }
 
-test "streamdeck plugin bundle zip contains manifest.json" {
+test "streamdeck plugin bundle zip contains runnable manifest, plugin, pi, and icon" {
     let bundle = build_streamdeck_plugin_zip("1.0.0", 18080)?
     let entries = read_backup_zip(bundle.view_of())?
-    assert entries.len() == 2
+    assert entries.len() == 5
     assert entries[0].name == "com.github.mrpoundsign.towncrier.sdPlugin/manifest.json"
+    assert entries[1].name == "com.github.mrpoundsign.towncrier.sdPlugin/plugin.html"
+    assert entries[2].name == "com.github.mrpoundsign.towncrier.sdPlugin/pi.html"
+    assert entries[3].name == "com.github.mrpoundsign.towncrier.sdPlugin/imgs/icon.svg"
     let json_txt = std.text.from_utf8(entries[0].content.clone())?
     assert json_txt.contains("com.github.mrpoundsign.towncrier.panic")
+    assert json_txt.contains("com.github.mrpoundsign.towncrier.run_action")
     assert json_txt.contains("18080")
 }

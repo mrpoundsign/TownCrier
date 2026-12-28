@@ -87,12 +87,32 @@ pub enum RuntimeCmd {
     ExportStreamDeckZip { port: u16 }
     ExportLogsJsonl
     PruneOldLogs(i64)
+    PruneLogsDays(i64)
+    QueryLogsPage { search: str, platform: str, paid_only: bool, limit: i64, offset: i64 }
+    BackupEventsDb
+    RestoreEventsDb(str)
     RedactEvent(str)
     UpsertViewer(ViewerRow)
+    DeleteViewer { platform: str, user: str }
     SaveBotVar { name: str, value: str }
     DeleteBotVar(str)
+    BotAddQuote { platform: str, user_name: str, game_name: str, quote: str }
+    RunRichBotAction {
+        action_id: str
+        queue_id: str
+        steps: Vec<tc_bot.RichSubAction>
+        user: str
+        platform: str
+        raw_input: str
+        dry_run: bool
+    }
     ImportSbFile(str)
     RescanPlugins
+    StartPlugin(tc_pluginhost.DiscoveredPlugin)
+    StopPlugin(str)
+    DispatchPluginUiAction { plugin_id: str, action_id: str, payload_json: str }
+    RunCSharpScript { script_id: str, name: str, code: str, compile_only: bool }
+    ApplyWindowsShellConfig { enable_tray: bool, panic_spec: str, mode_spec: str }
     SavePluginKv { plugin_id: str, key: str, value: str }
     LoadPluginKv { plugin_id: str, key: str }
     InitLocalSherpa
@@ -136,7 +156,14 @@ pub enum BackendEvent {
     PluginsScanned(Vec<tc_pluginhost.DiscoveredPlugin>)
     PluginKvLoaded { value: str }
     LogsReloaded(Vec<FeedEntry>)
+    LogsPageLoaded { rows: Vec<FeedEntry>, total: i64, offset: i64 }
+    DbBackupResult { ok: bool, detail: str }
+    BotRunTrace { action_id: str, lines: Vec<str>, effects: Vec<tc_bot.RichBotEffect> }
+    PluginUiPatched { plugin_id: str, revision: u64, nodes: Vec<tc_proto.UINode> }
+    PluginRuntimeStatus { plugin_id: str, running: bool, detail: str }
     SbImported { actions: Vec<ActionItem>, report: str }
+    SbPreviewReady { report: str, actions: Vec<ActionItem>, csharp_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> }
+    CSharpSidecarResult { ok: bool, detail: str, output: str }
     ServerStatus { ok: bool, port: u16, url: str }
     ServerApiSpeak { text: str, voice: str }
     ServerApiPanicToggle
@@ -1012,6 +1039,7 @@ pub fn run_tts_worker(
     remote_url_shared: std.sync.Shared<std.sync.Mutex<str>>,
     remote_bearer_shared: std.sync.Shared<std.sync.Mutex<str>>,
     server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
+    db_tx: std.sync.Sink<DbCmd>,
 ) needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock, tc_sherpa.SherpaSys, tc_secrets.SecretsSys, tc_tls.TlsSys, tc_proc.ProcSys } {
     let remote_enabled = init_cfg.remote_enabled
     let local_enabled = init_cfg.local_sherpa_enabled
@@ -1134,6 +1162,11 @@ pub fn run_tts_worker(
                             std.sync.Shared.with_mutex(server_state) { mut st =>
                                 st.active_subtitle = "${user}: ${spoken_text}"
                                 st.subtitle_visible = true
+                                st.subtitle_rev += 1u64
+                                st.now_speaking_active = true
+                                st.now_speaking_user = user.clone()
+                                st.now_speaking_text = spoken_text.clone()
+                                st.now_speaking_voice = voice.clone()
                                 if (st.recent_feed.len() >= 30) {
                                     let trimmed: Vec<tc_ws.OverlayFeedItem> = []
                                     for i in 1..st.recent_feed.len() { trimmed.push(st.recent_feed[i].clone()) }
@@ -1142,6 +1175,7 @@ pub fn run_tts_worker(
                                 st.recent_feed.push(tc_ws.OverlayFeedItem {
                                     platform: platform.clone(), user: user.clone(), text: spoken_text.clone(), is_paid: is_paid
                                 })
+                                st.overlay_rev += 1u64
                             }
                             let _ = job_tx.try_send(AudioJob {
                                 id: id.clone(), user: user.clone(), text: spoken_text.clone(), voice: voice.clone()
@@ -1149,14 +1183,14 @@ pub fn run_tts_worker(
                                 gain: gain, pan: pan, epoch: epoch, is_speech: true
                             })
                         }
-                        // Atomic insert with BOTH raw_text and translated spoken_text (fixes 0-row update race!)
+                        // Atomic insert routed to persistent dedicated DB worker (zero per-write open/close!)
                         if (!init_cfg.events_db_path.is_empty()) {
                             let ts = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-                            let _ = append_event_to_db(init_cfg.events_db_path, EventInsertArgs {
+                            let _ = db_tx.try_send(.AppendEvent(EventInsertArgs {
                                 id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone()
                                 spoken_text: spoken_text.clone(), voice: voice.clone()
                                 status: "Spoken", is_paid: is_paid, now_ms: ts
-                            })
+                            }))
                         }
                     }
                     .UpdateTranslateConfig { enabled, target_lang: tl } => {
@@ -1362,39 +1396,36 @@ pub fn run_tts_worker(
                                 continue
                             }
                         }
-                        let json_txt = tc_compat_streamerbot.decompress_sb_zlib(raw_res.view_of()) catch {
-                            _ => std.text.from_utf8(raw_res) catch { _ => "" }
+                        let json_txt = match (tc_compat_streamerbot.decode_sb_payload(raw_res.view_of())) {
+                            .Ok(s) => s
+                            .Err(err) => {
+                                push_toast(ev_tx, "Could not decode .sb file: ${err}", true)
+                                continue
+                            }
                         }
-                        if (json_txt.is_empty()) {
-                            push_toast(ev_tx, "Could not decode .sb file (not zlib or UTF-8 JSON).", true)
-                            continue
-                        }
-                        let parsed = std.json.decode<tc_compat_streamerbot.SBExport>(json_txt) catch {
-                            err => {
+                        let parsed = match (tc_compat_streamerbot.parse_sb_package(json_txt)) {
+                            .Ok(p) => p
+                            .Err(err) => {
                                 push_toast(ev_tx, "Invalid .sb JSON: ${err}", true)
                                 continue
                             }
                         }
                         let imported: Vec<ActionItem> = []
-                        let mapped_subs: u64 = 0
-                        let skipped_subs: u64 = 0
+                        let scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> = []
                         for a in parsed.actions {
                             let steps: Vec<PersistedActionStep> = []
-                            for sa in a.sub_actions {
-                                match (sa.type_id) {
-                                    10 => { steps.push(PersistedActionStep { kind: "chat", target: "twitch", text: sa.text.clone() }); mapped_subs += 1 }
-                                    121 => { steps.push(PersistedActionStep { kind: "set_var", target: sa.name.clone(), value: sa.value.clone() }); mapped_subs += 1 }
-                                    1001 => { steps.push(PersistedActionStep { kind: "log", text: sa.text.clone() }); mapped_subs += 1 }
-                                    1002 => { steps.push(PersistedActionStep { kind: "speak", target: "af_heart", text: sa.text.clone() }); mapped_subs += 1 }
-                                    _ => skipped_subs += 1
-                                }
+                            for sa in a.steps {
+                                steps.push(PersistedActionStep {
+                                    kind: sa.kind.clone(), target: sa.target.clone(), text: sa.text.clone(), value: sa.value.clone()
+                                })
                             }
+                            for cs in a.csharp_scripts { scripts.push(cs.clone()) }
                             imported.push(ActionItem {
-                                id: a.id.clone(), name: a.name.clone(), group: "Streamer.bot Import", enabled: a.enabled, steps: steps
+                                id: a.source_id.clone(), name: a.name.clone(), group: a.group.clone(), enabled: a.enabled, steps: steps
                             })
                         }
-                        let rep = "Imported ${imported.len()} action(s), ${mapped_subs} step(s), skipped ${skipped_subs}."
-                        push_ev(ev_tx, .SbImported { actions: imported, report: rep })
+                        let rep = "Preview ready: ${imported.len()} action(s), ${parsed.mapped_sub_actions} step(s), ${parsed.csharp_scripts} C# script(s), skipped ${parsed.skipped_sub_actions}."
+                        push_ev(ev_tx, .SbPreviewReady { report: rep, actions: imported, csharp_scripts: scripts })
                     }
                     .RescanPlugins => {
                         let trusted: Map<str, str> = Map.new()

@@ -81,6 +81,8 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         v.row("ad_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                             v.text("aname", a.name, tc_kit.st_h1(mut v))
                             tc_kit.badge(mut v, "agrp", a.group, tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                            let q_lbl = if (a.queue_id == "concurrent") { "Queue: Concurrent" } else { "Queue: FIFO" }
+                            tc_kit.btn(mut v, "aq", q_lbl, .Ghost, .Some(.Layers), false, .ToggleActionQueue(ai))
                             v.space()
                             tc_kit.toggle(mut v, "aen", "Enabled", a.enabled, .ToggleActionEnabled(ai))
                             tc_kit.btn(mut v, "dryrun", "Dry Run", .Secondary, .Some(.Play), false, .RunBotDryRun)
@@ -88,9 +90,13 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.btn(mut v, "delact", "", .Ghost, .Some(.Trash), false, .RequestDeleteAction)
                         }
                         tc_kit.divider(mut v, "ad_div")
+                        let all_kinds = tc_bot.all_31_subaction_kinds()
                         v.row("step_inputs", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.text_input(mut v, "step_tgt", "Target (voice/preset/var/scene/URL)", s.new_step_target, .Fill) { move t => DesktopMsg.SetNewStepTarget(t) }
-                            tc_kit.text_input(mut v, "step_txt", "Text / value...", s.new_step_text, .Fill) { move t => DesktopMsg.SetNewStepText(t) }
+                            tc_kit.dropdown_search(mut v, "sk_dd", all_kinds.view_of(), s.selected_step_kind_idx % all_kinds.len(), s.open_step_kind_dd, s.step_kind_search, 185.0, .ToggleStepKindDd, { move q => DesktopMsg.SetStepKindSearch(q) }) { idx => DesktopMsg.PickStepKind(idx) }
+                            tc_kit.text_input(mut v, "step_tgt", "Target (voice/var/scene/URL)", s.new_step_target, .Fill) { move t => DesktopMsg.SetNewStepTarget(t) }
+                            tc_kit.text_input(mut v, "step_txt", "Text / message...", s.new_step_text, .Fill) { move t => DesktopMsg.SetNewStepText(t) }
+                            tc_kit.text_input(mut v, "step_val", "Value / op...", s.new_step_value, .Fixed { pt: 130.0 }) { move t => DesktopMsg.SetNewStepValue(t) }
+                            tc_kit.btn(mut v, "as_rich", "Add Step", .Primary, .Some(.Plus), false, .AddRichStepNow)
                         }
                         v.row("add_step_row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                             tc_kit.btn(mut v, "as_tts", "+ Speak", .Secondary, .None, false, .AddStepKind("speak"))
@@ -118,7 +124,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     v.space()
                                     tc_kit.btn(mut v, "up", "", .Ghost, .Some(.ChevronUp), false, .MoveStepUp(si))
                                     tc_kit.btn(mut v, "dn", "", .Ghost, .Some(.ChevronDown), false, .MoveStepDown(si))
-                                    tc_kit.btn(mut v, "dl", "", .Ghost, .Some(.Trash), false, .DeleteStep(si))
+                                    tc_kit.btn(mut v, "dl", "", .Ghost, .Some(.Trash), false, .RequestDeleteStep(si))
                                 }
                             }
                             tc_kit.well(mut v, "trace_box", .Fill, 3.0) { mut v =>
@@ -188,6 +194,21 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         .TriggersTimers => {
+            tc_kit.card(mut v, "trig_cls", .Fill, .Hug, 8.0, 14.0) { mut v =>
+                tc_kit.card_header(mut v, "tc_h", "8 Supported Trigger Classes", "Live engine supports dual cooldowns, wake-word arming, thresholds & live-only gating") { mut _v => () }
+                v.row("tc_r1", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    tc_kit.badge(mut v, "tr1", "Chat Command", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                    tc_kit.badge(mut v, "tr2", "First Words", tc_kit.purple_bg(), tc_kit.purple(), .Some(tc_kit.purple()), false)
+                    tc_kit.badge(mut v, "tr3", "Platform Event", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), false)
+                    tc_kit.badge(mut v, "tr4", "Voice Command", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), false)
+                }
+                v.row("tc_r2", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    tc_kit.badge(mut v, "tr5", "Interval Timer", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), false)
+                    tc_kit.badge(mut v, "tr6", "OBS Event", tc_kit.paid_row(), tc_kit.paid_border(), .Some(tc_kit.paid_border()), false)
+                    tc_kit.badge(mut v, "tr7", "Plugin Trigger", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                    tc_kit.badge(mut v, "tr8", "Manual / API", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), false)
+                }
+            }
             tc_kit.card(mut v, "timers_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
                 tc_kit.card_header(mut v, "tm_h", "Automated Timers (${s.timers.len()})", "Fires the currently selected Action on interval using the live runtime clock") { mut _v => () }
                 v.row("tm_add", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -214,6 +235,16 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         .QueuesVars => {
+            tc_kit.card(mut v, "q_ctrl", .Fill, .Hug, 8.0, 14.0) { mut v =>
+                tc_kit.card_header(mut v, "qc_h", "Execution Queues & Quotes (bot_state.db)", "Blocking FIFO and Concurrent queues run off the UI thread and clear on Panic Mute") { mut v =>
+                    tc_kit.btn(mut v, "qp", if (s.bot_queue_paused) { "Resume Queues" } else { "Pause Queues" }, .Secondary, .None, false, .ToggleBotQueuePause)
+                    tc_kit.btn(mut v, "qc", "Clear Pending", .Danger, .Some(.Trash), false, .ClearBotQueues)
+                }
+                v.row("qt_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.text_input_submit(mut v, "qt_in", "Save a stream quote to bot_quotes...", s.new_quote_text, .Fill, { move t => DesktopMsg.SetNewQuoteText(t) }, .SaveQuickQuote, .None)
+                    tc_kit.btn(mut v, "qt_sv", "Save Quote", .Primary, .Some(.Plus), false, .SaveQuickQuote)
+                }
+            }
             tc_kit.card(mut v, "vars_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
                 tc_kit.card_header(mut v, "vw_h", "Persistent Global Variables", "Stored in SQLite bot_vars and expanded inside %var% templates") { mut v =>
                     tc_kit.btn(mut v, "vhelp", "Template Help", .Secondary, .Some(.Info), false, .ToggleTemplateHelp)
@@ -301,14 +332,53 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         .StreamerBot => {
-            tc_kit.card(mut v, "sb_card", .Fill, .Fill, 12.0, 14.0) { mut v =>
-                tc_kit.card_header(mut v, "sb_h", "Streamer.bot (.sb) Importer", "Reads zlib or UTF-8 JSON exports from disk into BotEngine") { mut _v => () }
-                v.row("sb_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input(mut v, "sb_path", "/path/to/export.sb", s.sb_file_path, .Fill) { move t => DesktopMsg.SetSbFilePath(t) }
-                    tc_kit.btn(mut v, "sb_go", "Import .sb File", .Primary, .Some(.Plus), false, .ImportSbFile)
+            v.scroll("sb_sc", ui.Box.col(12.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                tc_kit.card(mut v, "sb_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                    tc_kit.card_header(mut v, "sb_h", "Streamer.bot (.sb) Importer", "Supports SBAE / SBE1 / NS4E Base64+Gzip, raw Gzip/zlib, and camelCase JSON incl. C# 99998/99999") { mut _v => () }
+                    v.row("sb_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.text_input(mut v, "sb_path", "/path/to/export.sb", s.sb_file_path, .Fill) { move t => DesktopMsg.SetSbFilePath(t) }
+                        tc_kit.btn(mut v, "sb_go", "Preview .sb File", .Primary, .Some(.Plus), false, .ImportSbFile)
+                    }
+                    tc_kit.well(mut v, "sb_res", .Fill, 4.0) { mut v =>
+                        v.text("sb_st", s.sb_import_status, accent_st)
+                    }
+                    if (!s.sb_preview_report.is_empty()) {
+                        v.row("sb_prev_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("sb_pr_t", "${s.sb_preview_actions.len()} action(s) · ${s.sb_preview_scripts.len()} C# script(s) staged", body_st)
+                            v.space()
+                            tc_kit.btn(mut v, "sb_disc", "Discard", .Secondary, .None, false, .DiscardSbPreviewImport)
+                            tc_kit.btn(mut v, "sb_app", "Apply Import", .Primary, .Some(.Check), false, .ApplySbPreviewImport)
+                        }
+                    }
                 }
-                tc_kit.well(mut v, "sb_res", .Fill, 4.0) { mut v =>
-                    v.text("sb_st", s.sb_import_status, accent_st)
+                tc_kit.card(mut v, "sb_ws_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                    tc_kit.card_header(mut v, "sbw_h", "Streamer.bot WebSocket Compatibility (/sb-ws)", "Inbound @streamerbot/client server + optional outbound WS bridge") { mut _v => () }
+                    v.text("sbw_u", "Inbound URL: ws://127.0.0.1:${s.server_port}/sb-ws (SHA-256 auth)", accent_st)
+                    tc_kit.secret_input(mut v, "sbw_pw", "Inbound /sb-ws password (OS Keyring, blank = open)", s.sb_ws_password, s.reveal_sb_ws_pw, .Fill, { move t => DesktopMsg.SetSbWsPassword(t) }, .ToggleRevealSbWsPw, .ClearSbWsPw)
+                    v.row("sbw_out", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.toggle(mut v, "sbw_oe", "Outbound Bridge", s.sb_ws_out_enabled, .ToggleSbWsOutEnabled)
+                        tc_kit.text_input(mut v, "sbw_ou", "ws://127.0.0.1:8080/", s.sb_ws_out_url, .Fill) { move t => DesktopMsg.SetSbWsOutUrl(t) }
+                    }
+                }
+                tc_kit.card(mut v, "cs_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                    tc_kit.card_header(mut v, "cs_h", "C# Roslyn Sidecar Scripts (${s.csharp_scripts.len()})", "Dispatches __tc_* args to the C# Roslyn Sidecar native TCRP plugin") { mut v =>
+                        tc_kit.btn(mut v, "cs_new", "New Script", .Secondary, .Some(.Plus), false, .NewCSharpScript)
+                        tc_kit.btn(mut v, "cs_chk", "Compile Check", .Secondary, .Some(.Shield), false, .CompileCSharpNow)
+                        tc_kit.btn(mut v, "cs_run", "Run Script", .Primary, .Some(.Play), false, .RunCSharpNow)
+                    }
+                    if (s.csharp_scripts.len() > 0u64) {
+                        v.row("cs_list", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            let show_cs = std.num.min<u64>(s.csharp_scripts.len(), 6u64)
+                            for ci in 0..show_cs {
+                                let sc = s.csharp_scripts[ci]
+                                tc_kit.btn(mut v, "cs_${ci}", sc.sub_action_name, .SubTab, .None, ci == s.selected_csharp_idx, .SelectCSharpScript(ci))
+                            }
+                        }
+                    }
+                    tc_kit.text_input(mut v, "cs_ed", "C# Execute() code...", s.csharp_code_buf, .Fill) { move t => DesktopMsg.SetCSharpCodeBuf(t) }
+                    if (!s.csharp_status.is_empty()) {
+                        v.text("cs_st", s.csharp_status, muted_st)
+                    }
                 }
             }
         }

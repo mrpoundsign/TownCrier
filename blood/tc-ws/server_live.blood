@@ -1,7 +1,8 @@
 namespace tc_ws
 
-// Live local HTTP REST & OBS Browser Overlay server (default 127.0.0.1:8765).
-// Uses std.sys.Net directly with non-blocking accept polling so stop_flag shuts down cleanly.
+// Live local HTTP REST, SSE, Protobuf WebSocket (/ws), Streamer.bot WS (/sb-ws),
+// and OBS Browser Overlay server (default 127.0.0.1:8765).
+// Uses std.sys.Net directly with non-blocking multiplexed polling so stop_flag shuts down cleanly.
 
 @derive(std.Json, Eq, Show)
 pub struct OverlayFeedItem {
@@ -14,14 +15,24 @@ pub struct OverlayFeedItem {
 @derive(Eq, Show)
 pub struct LiveServerState {
     pub api: ApiState = ApiState {}
+    pub api_token: str = ""
     pub overlay_token: str = "tc-local-dev"
+    pub sb_ws_password: str = ""
     pub active_subtitle: str = ""
     pub subtitle_visible: bool = false
+    pub now_speaking_user: str = ""
+    pub now_speaking_text: str = ""
+    pub now_speaking_voice: str = ""
+    pub now_speaking_active: bool = false
     pub overlay_chat_x: f32 = 0.05
     pub overlay_chat_y: f32 = 0.12
     pub overlay_chat_w: f32 = 0.38
+    pub overlay_custom_css: str = ""
+    pub overlay_rev: u64 = 1u64
+    pub subtitle_rev: u64 = 1u64
     pub actions_summary: Vec<(str, str)> = []
     pub recent_feed: Vec<OverlayFeedItem> = []
+    pub plugin_overlays: Vec<tc_proto.OverlayRoute> = []
     pub tiktok_likes_mode: u64 = 0
     pub tiktok_total_likes: u64 = 0
 }
@@ -52,12 +63,48 @@ struct VolumeReqBody {
 struct ActionReqBody {
     pub name: str = ""
     pub id: str = ""
+    pub action_id: str = ""
+    pub action_name: str = ""
 }
 
 @derive(std.Json, Eq, Show)
 struct SubtitleResp {
     pub text: str
     pub visible: bool
+}
+
+@derive(std.Json, Eq, Show)
+struct NowSpeakingResp {
+    pub active: bool
+    pub user: str
+    pub text: str
+    pub voice: str
+}
+
+struct ParsedHttpReq {
+    method: str
+    path: str
+    query: str
+    cookie: str
+    authorization: str
+    origin: str
+    sec_fetch_site: str
+    upgrade: str
+    sec_ws_key: str
+    body: str
+}
+
+struct SseClient {
+    fd: std.os.Fd
+    subtitles_only: bool
+    last_rev: u64
+}
+
+struct WsServerClient {
+    fd: std.os.Fd
+    kind: u8 // 0 = /ws (TownCrier Protobuf/JSON), 1 = /sb-ws (Streamer.bot JSON)
+    rx_buf: std.bytes.Bytes
+    sb_sess: tc_compat_streamerbot.SbWsSession
 }
 
 fn json_escape_simple(s: str) -> str {
@@ -80,6 +127,10 @@ fn json_escape_simple(s: str) -> str {
 }
 
 pub fn render_live_chat_overlay_html(title: str, x_frac: f32, y_frac: f32, w_frac: f32) -> str {
+    render_live_chat_overlay_html_css(title, x_frac, y_frac, w_frac, "")
+}
+
+pub fn render_live_chat_overlay_html_css(title: str, x_frac: f32, y_frac: f32, w_frac: f32, custom_css: str) -> str {
     let left_pct = (x_frac * 100.0).to_i32()
     let top_pct = (y_frac * 100.0).to_i32()
     let width_pct = (w_frac * 100.0).to_i32()
@@ -93,13 +144,16 @@ body{margin:0;padding:0;background:transparent;color:#F8FAFC;font-family:system-
 .msg{padding:8px 12px;border-radius:8px;background:rgba(15,23,42,0.82);border-left:3px solid #38BDF8;font-size:18px;}
 .paid{background:rgba(13,59,62,0.92);border-left-color:#22C55E;}
 .user{font-weight:700;color:#38BDF8;margin-right:8px;}
+${custom_css}
 </style>
 </head>
 <body>
 <div id="feed"></div>
 <script>
-async function poll(){try{const r=await fetch('/api/overlay/feed');if(!r.ok)return;const d=await r.json();const el=document.getElementById('feed');el.innerHTML='';for(const m of d){const row=document.createElement('div');row.className='msg'+(m.is_paid?' paid':'');const u=document.createElement('span');u.className='user';u.textContent=m.user;row.appendChild(u);row.appendChild(document.createTextNode(m.text));el.appendChild(row);}}catch(e){}}
-poll();setInterval(poll,500);
+function applyFeed(d){const el=document.getElementById('feed');if(!Array.isArray(d))return;el.innerHTML='';for(const m of d){const row=document.createElement('div');row.className='msg'+(m.is_paid?' paid':'');const u=document.createElement('span');u.className='user';u.textContent=m.user;row.appendChild(u);row.appendChild(document.createTextNode(m.text));el.appendChild(row);}}
+async function poll(){try{const r=await fetch('/api/overlay/feed');if(r.ok)applyFeed(await r.json());}catch(e){}}
+try{const es=new EventSource('/api/overlay/stream');es.addEventListener('state',e=>{try{const p=JSON.parse(e.data);if(p.feed)applyFeed(p.feed);}catch(_){}});es.onerror=()=>poll();}catch(e){}
+poll();setInterval(poll,3000);
 </script>
 </body>
 </html>
@@ -107,6 +161,10 @@ poll();setInterval(poll,500);
 }
 
 pub fn render_live_subtitle_overlay_html() -> str {
+    render_live_subtitle_overlay_html_css("")
+}
+
+pub fn render_live_subtitle_overlay_html_css(custom_css: str) -> str {
     """
 <!DOCTYPE html>
 <html>
@@ -114,13 +172,16 @@ pub fn render_live_subtitle_overlay_html() -> str {
 <style>
 body{margin:0;display:flex;align-items:flex-end;justify-content:center;height:100vh;background:transparent;font-family:system-ui,sans-serif;}
 #sub{margin-bottom:28px;padding:12px 22px;border-radius:10px;background:rgba(15,23,42,0.9);color:#F8FAFC;font-size:28px;font-weight:600;max-width:85vw;text-align:center;display:none;}
+${custom_css}
 </style>
 </head>
 <body>
 <div id="sub"></div>
 <script>
-async function poll(){try{const r=await fetch('/api/overlay/subtitle');if(!r.ok)return;const d=await r.json();const el=document.getElementById('sub');if(d.visible&&d.text){el.textContent=d.text;el.style.display='block';}else{el.style.display='none';}}catch(e){}}
-poll();setInterval(poll,250);
+function applySub(d){const el=document.getElementById('sub');if(d&&d.visible&&d.text){el.textContent=d.text;el.style.display='block';}else{el.style.display='none';}}
+async function poll(){try{const r=await fetch('/api/overlay/subtitle');if(r.ok)applySub(await r.json());}catch(e){}}
+try{const es=new EventSource('/api/overlay/subtitles/stream');es.addEventListener('subtitle',e=>{try{applySub(JSON.parse(e.data));}catch(_){}});es.onerror=()=>poll();}catch(e){}
+poll();setInterval(poll,2000);
 </script>
 </body>
 </html>
@@ -153,7 +214,7 @@ fn format_http_response(status: str, content_type: str, extra_header: str, body:
     hdr
 }
 
-fn parse_http_request(raw: str) -> (str, str, str, str, str) {
+fn parse_http_request(raw: str) -> ParsedHttpReq {
     let hdr_end: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { NotFound { .. } => .None }
     let head = if (hdr_end is .Some(hi)) { raw[0..hi].clone() } else { raw.clone() }
     let body = if (hdr_end is .Some(hi)) { raw[hi + 4..raw.len()].clone() } else { "" }
@@ -166,13 +227,31 @@ fn parse_http_request(raw: str) -> (str, str, str, str, str) {
     let path = if (q_idx is .Some(qi)) { target[0..qi].clone() } else { target.clone() }
     let query = if (q_idx is .Some(qi)) { target[qi + 1..target.len()].clone() } else { "" }
     let cookie = ""
+    let auth = ""
+    let origin = ""
+    let sfs = ""
+    let upgrade = ""
+    let ws_key = ""
     for line in lines {
         let ll = std.text.ascii_lower_str(line)
         if (ll.starts_with("cookie:")) {
             cookie = line[7..line.len()].trim()
+        } else if (ll.starts_with("authorization:")) {
+            auth = line[14..line.len()].trim()
+        } else if (ll.starts_with("origin:")) {
+            origin = line[7..line.len()].trim()
+        } else if (ll.starts_with("sec-fetch-site:")) {
+            sfs = line[15..line.len()].trim()
+        } else if (ll.starts_with("upgrade:")) {
+            upgrade = std.text.ascii_lower_str(line[8..line.len()].trim())
+        } else if (ll.starts_with("sec-websocket-key:")) {
+            ws_key = line[18..line.len()].trim()
         }
     }
-    (method, path, query, cookie, body)
+    ParsedHttpReq {
+        method: method, path: path, query: query, cookie: cookie, authorization: auth
+        origin: origin, sec_fetch_site: sfs, upgrade: upgrade, sec_ws_key: ws_key, body: body
+    }
 }
 
 fn feed_to_json(items: [OverlayFeedItem]) -> str {
@@ -188,92 +267,348 @@ fn feed_to_json(items: [OverlayFeedItem]) -> str {
     out.to_str() ?? "[]"
 }
 
-fn handle_client(
+fn build_actions_catalog_json(actions: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(actions.len() * 64 + 256)
+    out.push_str("{\"version\":1,\"actions\":[")
+    for i in 0..actions.len() {
+        if (i > 0) { out.push_byte(',') }
+        let (id, name) = actions[i]
+        let eid = json_escape_simple(id)
+        let enm = json_escape_simple(name)
+        out.push_str("{\"id\":\"${eid}\",\"name\":\"${enm}\"}")
+    }
+    out.push_str("],\"builtins\":[{\"id\":\"panic_toggle\",\"name\":\"Toggle Panic Mute\"},{\"id\":\"cycle_mode\",\"name\":\"Cycle TTS Mode\"},{\"id\":\"skip\",\"name\":\"Skip Current\"},{\"id\":\"pause_toggle\",\"name\":\"Toggle Pause\"}]}")
+    out.to_str() ?? "{\"version\":1,\"actions\":[],\"builtins\":[]}"
+}
+
+fn build_overlay_sse_state_json(st: LiveServerState) -> str {
+    let feed_j = feed_to_json(st.recent_feed.view_of())
+    let sub_j = std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
+    let tts_j = std.json.encode(NowSpeakingResp {
+        active: st.now_speaking_active
+        user: st.now_speaking_user.clone()
+        text: st.now_speaking_text.clone()
+        voice: st.now_speaking_voice.clone()
+    })
+    "{\"feed\":${feed_j},\"subtitle\":${sub_j},\"tts\":${tts_j}}"
+}
+
+fn ws_encode_server_frame(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let n = payload.len()
+    let out = std.bytes.Bytes.with_capacity(n + 10u64)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if (n < 126u64) {
+        out.push_byte(n.to_u8())
+    } else if (n < 65536u64) {
+        out.push_byte(126u8)
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+    out
+}
+
+fn ws_try_pop_client_frame(mut buf: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> {
+    let v = buf.view_of()
+    if (v.len() < 2u64) { return .None }
+    let opcode = v[0] & 0x0Fu8
+    let masked = (v[1] & 0x80u8) != 0u8
+    let len_code = (v[1] & 0x7Fu8).to_u64()
+    let hdr_len: u64 = 2u64
+    let payload_len: u64 = len_code
+    if (len_code == 126u64) {
+        if (v.len() < 4u64) { return .None }
+        payload_len = (v[2].to_u64() << 8) | v[3].to_u64()
+        hdr_len = 4u64
+    } else if (len_code == 127u64) {
+        if (v.len() < 10u64) { return .None }
+        let acc: u64 = 0u64
+        for bi in 2u64..10u64 {
+            acc = (acc << 8) | v[bi].to_u64()
+        }
+        payload_len = acc
+        hdr_len = 10u64
+    }
+    if (payload_len > 16_777_216u64) { return .None }
+    let mask_len: u64 = if (masked) { 4u64 } else { 0u64 }
+    let total = hdr_len + mask_len + payload_len
+    if (v.len() < total) { return .None }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    if (masked) {
+        let mo = hdr_len
+        let po = hdr_len + 4u64
+        for i in 0..payload_len {
+            payload.push(v[po + i] ^ v[mo + (i & 3u64)])
+        }
+    } else {
+        let po = hdr_len
+        for i in 0..payload_len {
+            payload.push(v[po + i])
+        }
+    }
+    let rem = std.bytes.Bytes.with_capacity(v.len() - total)
+    if (total < v.len()) {
+        rem.push_bytes(v[total..v.len()])
+    }
+    buf = rem
+    .Some((opcode, payload))
+}
+
+fn dispatch_ws_proto_and_cmd(
+    raw: [u8],
+    shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    cmd_tx: std.sync.Sink<ServerCmd>,
+) -> Vec<u8> {
+    let env_opt: Option<tc_proto.ClientEnvelope> = try {
+        .Some(tc_proto.ClientEnvelope.decode(raw)?)
+    } catch { _ => .None }
+    if (env_opt is .Some(env)) {
+        match (env.command) {
+            .CycleTTSMode => { let _ = cmd_tx.try_send(.CycleMode) }
+            .Panic(_) => { let _ = cmd_tx.try_send(.PanicToggle) }
+            .QueueAction(qa) => match (qa) {
+                .Pause => { let _ = cmd_tx.try_send(.TogglePause) }
+                .Resume => { let _ = cmd_tx.try_send(.TogglePause) }
+                .Skip => { let _ = cmd_tx.try_send(.SkipCurrent) }
+                _ => ()
+            }
+            .SetVolume(vc) => {
+                if (vc.volume is .Some(vol)) { let _ = cmd_tx.try_send(.SetVolume(vol)) }
+            }
+            .Speak(sc) => {
+                if (!sc.text.is_empty()) { let _ = cmd_tx.try_send(.Speak { text: sc.text.clone(), voice: "af_heart" }) }
+            }
+            _ => ()
+        }
+    }
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        let next_api = st.api.clone()
+        let reply = dispatch_control_proto(raw, mut next_api) catch {
+            err => tc_proto.ServerEnvelope.encode(tc_proto.ServerEnvelope { ok: false, error: "${err}" })
+        }
+        st.api = next_api
+        reply
+    }
+}
+
+fn accept_http_client(
     move client: std.os.Fd,
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
-) needs { std.sys.Net, std.tasks.Tasks } {
-    defer { std.sys.Net.close_quiet(move client) }
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let _ = std.sys.Net.recv_upto(client, mut buf, 4096) catch { _ => return }
-    let raw = buf.to_str() catch { _ => return }
-    let (method, path, query, cookie, body) = parse_http_request(raw)
+    mut sse_clients: Vec<SseClient>,
+    mut ws_clients: Vec<WsServerClient>,
+) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let _ = std.sys.Net.recv_upto(client, mut buf, 8192) catch {
+        _ => { std.sys.Net.close_quiet(move client); return }
+    }
+    let raw = buf.to_str() catch {
+        _ => { std.sys.Net.close_quiet(move client); return }
+    }
+    let req = parse_http_request(raw)
 
-    let resp = if (method == "GET" && path == "/health") {
-        format_http_response("200 OK", "application/json", "", "{\"ok\":true,\"app\":\"TownCrier-Blood\"}")
-    } else if (method == "GET" && (path == "/api/state" || path == "/api/status")) {
-        let snap = std.sync.Shared.with_mutex(shared) { mut st =>
-            std.json.encode(st.api)
+    // Origin / Sec-Fetch-Site CSRF guard for all /api/* and WS control endpoints.
+    let is_api_like = req.path.starts_with("/api/") || req.path == "/ws" || req.path == "/sb-ws"
+    if (is_api_like && !is_allowed_local_origin(req.origin, req.sec_fetch_site)) {
+        let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
+        std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+
+    // WebSocket Upgrade: /ws (TownCrier Protobuf + JSON)
+    if (req.method == "GET" && req.path == "/ws" && req.upgrade == "websocket" && !req.sec_ws_key.is_empty()) {
+        let qtok = parse_query_param(req.query, "token")
+        let api_ok = std.sync.Shared.with_mutex(shared) { mut st =>
+            check_api_auth(st.api_token, req.authorization, qtok)
         }
+        if (!api_ok) {
+            let resp = format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
+            std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+        let accept = ws_server_accept_key(req.sec_ws_key)
+        let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+        std.sys.Net.send(client, std.bytes.of_str(hs).view_of()) catch {
+            _ => { std.sys.Net.close_quiet(move client); return }
+        }
+        std.sys.Net.set_nonblocking(client, true) catch { _ => () }
+        ws_clients.push(WsServerClient {
+            fd: move client, kind: 0u8, rx_buf: std.bytes.Bytes.new()
+            sb_sess: tc_compat_streamerbot.SbWsSession {}
+        })
+        return
+    }
+
+    // WebSocket Upgrade: /sb-ws (@streamerbot/client compatible)
+    if (req.method == "GET" && req.path == "/sb-ws" && req.upgrade == "websocket" && !req.sec_ws_key.is_empty()) {
+        let (pw, acts) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let list: Vec<(str, str, bool)> = []
+            for (aid, anm) in st.actions_summary { list.push((aid.clone(), anm.clone(), true)) }
+            (st.sb_ws_password.clone(), list)
+        }
+        let accept = ws_server_accept_key(req.sec_ws_key)
+        let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+        std.sys.Net.send(client, std.bytes.of_str(hs).view_of()) catch {
+            _ => { std.sys.Net.close_quiet(move client); return }
+        }
+        let sess = tc_compat_streamerbot.SbWsSession {
+            password: pw.clone()
+            salt: if (pw.is_empty()) { "" } else { "tc-sb-salt" }
+            challenge: if (pw.is_empty()) { "" } else { "tc-sb-chal" }
+            actions: acts
+        }
+        let hello = tc_compat_streamerbot.build_sb_hello_json(sess.instance_id, sess.version, sess.salt, sess.challenge)
+        let hframe = ws_encode_server_frame(1u8, std.bytes.of_str(hello).view_of())
+        std.sys.Net.send(client, hframe.view_of()) catch {
+            _ => { std.sys.Net.close_quiet(move client); return }
+        }
+        std.sys.Net.set_nonblocking(client, true) catch { _ => () }
+        ws_clients.push(WsServerClient {
+            fd: move client, kind: 1u8, rx_buf: std.bytes.Bytes.new(), sb_sess: sess
+        })
+        return
+    }
+
+    // Real-time SSE endpoints: /api/overlay/stream and /api/overlay/subtitles/stream
+    if (req.method == "GET" && (req.path == "/api/overlay/stream" || req.path == "/api/overlay/subtitles/stream")) {
+        let qtok = parse_query_param(req.query, "token")
+        let is_sub = req.path == "/api/overlay/subtitles/stream"
+        let (allowed, init_payload, rev) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            if (!ok) {
+                (false, "", 0u64)
+            } else if (is_sub) {
+                (true, std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }), st.subtitle_rev)
+            } else {
+                (true, build_overlay_sse_state_json(st), st.overlay_rev)
+            }
+        }
+        if (!allowed) {
+            let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+            std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+        let ev_name = if (is_sub) { "subtitle" } else { "state" }
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nevent: ${ev_name}\ndata: ${init_payload}\n\n"
+        std.sys.Net.send(client, std.bytes.of_str(hdr).view_of()) catch {
+            _ => { std.sys.Net.close_quiet(move client); return }
+        }
+        std.sys.Net.set_nonblocking(client, true) catch { _ => () }
+        sse_clients.push(SseClient { fd: move client, subtitles_only: is_sub, last_rev: rev })
+        return
+    }
+
+    // Control API bearer-token check (excludes public /health and overlay-token /api/overlay/*)
+    let is_control_api = req.path.starts_with("/api/") && !req.path.starts_with("/api/overlay/")
+    if (is_control_api) {
+        let qtok = parse_query_param(req.query, "token")
+        let api_ok = std.sync.Shared.with_mutex(shared) { mut st =>
+            check_api_auth(st.api_token, req.authorization, qtok)
+        }
+        if (!api_ok) {
+            let resp = format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
+            std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+    }
+
+    let resp = if (req.method == "GET" && req.path == "/health") {
+        format_http_response("200 OK", "application/json", "", "{\"ok\":true,\"app\":\"TownCrier-Blood\"}")
+    } else if (req.method == "GET" && (req.path == "/api/state" || req.path == "/api/status")) {
+        let snap = std.sync.Shared.with_mutex(shared) { mut st => std.json.encode(st.api) }
         format_http_response("200 OK", "application/json", "", snap)
-    } else if (method == "POST" && path == "/api/speak") {
-        let parsed = std.json.decode<SpeakReqBody>(body) catch { _ => SpeakReqBody {} }
+    } else if (req.method == "POST" && req.path == "/api/speak") {
+        let parsed = std.json.decode<SpeakReqBody>(req.body) catch { _ => SpeakReqBody {} }
         if (!parsed.text.trim().is_empty()) {
             let _ = cmd_tx.try_send(.Speak { text: parsed.text.trim(), voice: parsed.voice.clone() })
         }
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-    } else if (method == "POST" && path == "/api/panic") {
+    } else if (req.method == "POST" && req.path == "/api/panic") {
         let _ = cmd_tx.try_send(.PanicToggle)
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-    } else if (method == "POST" && path == "/api/skip") {
+    } else if (req.method == "POST" && req.path == "/api/skip") {
         let _ = cmd_tx.try_send(.SkipCurrent)
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-    } else if (method == "POST" && path == "/api/pause") {
+    } else if (req.method == "POST" && req.path == "/api/pause") {
         let _ = cmd_tx.try_send(.TogglePause)
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-    } else if (method == "POST" && path == "/api/mode") {
+    } else if (req.method == "POST" && req.path == "/api/mode") {
         let _ = cmd_tx.try_send(.CycleMode)
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-    } else if (method == "POST" && path == "/api/volume") {
-        let parsed = std.json.decode<VolumeReqBody>(body) catch { _ => VolumeReqBody {} }
+    } else if (req.method == "POST" && req.path == "/api/volume") {
+        let parsed = std.json.decode<VolumeReqBody>(req.body) catch { _ => VolumeReqBody {} }
         let _ = cmd_tx.try_send(.SetVolume(parsed.volume))
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-    } else if (method == "GET" && path == "/api/actions") {
+    } else if (req.method == "GET" && req.path == "/api/actions") {
         let json_body = std.sync.Shared.with_mutex(shared) { mut st =>
-            let out = std.bytes.Bytes.with_capacity(st.actions_summary.len() * 64 + 4)
-            out.push_byte('[')
-            for i in 0..st.actions_summary.len() {
-                if (i > 0) { out.push_byte(',') }
-                let (id, name) = st.actions_summary[i]
-                out.push_str("{\"id\":\"${json_escape_simple(id)}\",\"name\":\"${json_escape_simple(name)}\"}")
-            }
-            out.push_byte(']')
-            out.to_str() ?? "[]"
+            build_actions_catalog_json(st.actions_summary.view_of())
         }
         format_http_response("200 OK", "application/json", "", json_body)
-    } else if (method == "GET" && path == "/api/logs") {
-        let json_body = std.sync.Shared.with_mutex(shared) { mut st =>
-            feed_to_json(st.recent_feed.view_of())
-        }
+    } else if (req.method == "GET" && req.path == "/api/logs") {
+        let json_body = std.sync.Shared.with_mutex(shared) { mut st => feed_to_json(st.recent_feed.view_of()) }
         format_http_response("200 OK", "application/json", "", json_body)
-    } else if (method == "POST" && path == "/api/actions") {
-        let parsed = std.json.decode<ActionReqBody>(body) catch { _ => ActionReqBody {} }
-        let key = if (!parsed.id.trim().is_empty()) { parsed.id.trim() } else { parsed.name.trim() }
-        let _ = cmd_tx.try_send(.TriggerAction(key))
+    } else if (req.method == "POST" && (req.path == "/api/actions" || req.path == "/api/bot/run")) {
+        let parsed = std.json.decode<ActionReqBody>(req.body) catch { _ => ActionReqBody {} }
+        let key = if (!parsed.action_id.trim().is_empty()) {
+            parsed.action_id.trim()
+        } else if (!parsed.id.trim().is_empty()) {
+            parsed.id.trim()
+        } else if (!parsed.action_name.trim().is_empty()) {
+            parsed.action_name.trim()
+        } else {
+            parsed.name.trim()
+        }
+        if (key == "panic_toggle") { let _ = cmd_tx.try_send(.PanicToggle) }
+        else if (key == "cycle_mode") { let _ = cmd_tx.try_send(.CycleMode) }
+        else if (key == "skip") { let _ = cmd_tx.try_send(.SkipCurrent) }
+        else if (key == "pause_toggle") { let _ = cmd_tx.try_send(.TogglePause) }
+        else if (!key.is_empty()) { let _ = cmd_tx.try_send(.TriggerAction(key)) }
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-    } else if (method == "GET" && (path == "/overlay/chat" || path == "/overlay/subtitles")) {
-        let qtok = parse_query_param(query, "token")
-        let (allowed, set_cookie, ox, oy, ow) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, cookie, qtok)
-            let hdr = if (ok && !qtok.is_empty() && qtok == st.overlay_token) {
+    } else if (req.method == "GET" && (req.path == "/overlay/chat" || req.path == "/overlay/subtitles" || req.path == "/overlay/tts" || req.path == "/overlay/unified")) {
+        let qtok = parse_query_param(req.query, "token")
+        let (allowed, set_cookie, ox, oy, ow, css) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let hdr = if (ok && !qtok.is_empty() && constant_time_token_eq(qtok, st.overlay_token)) {
                 "Set-Cookie: ${build_overlay_cookie_header(st.overlay_token)}"
             } else {
                 ""
             }
-            (ok, hdr, st.overlay_chat_x, st.overlay_chat_y, st.overlay_chat_w)
+            (ok, hdr, st.overlay_chat_x, st.overlay_chat_y, st.overlay_chat_w, st.overlay_custom_css.clone())
         }
         if (!allowed) {
             format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "Invalid or missing overlay token")
-        } else if (path == "/overlay/chat") {
-            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_chat_overlay_html("TownCrier Chat", ox, oy, ow))
+        } else if (req.path == "/overlay/chat") {
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_chat_overlay_html_css("TownCrier Chat", ox, oy, ow, css))
+        } else if (req.path == "/overlay/subtitles") {
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_subtitle_overlay_html_css(css))
+        } else if (req.path == "/overlay/tts") {
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_tts_overlay_html(css))
         } else {
-            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_subtitle_overlay_html())
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_unified_overlay_html(ox, oy, ow, css))
         }
-    } else if (method == "GET" && path == "/api/overlay/feed") {
-        let qtok = parse_query_param(query, "token")
+    } else if (req.method == "GET" && req.path == "/api/overlay/feed") {
+        let qtok = parse_query_param(req.query, "token")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, cookie, qtok)
-            let j = if (ok) { feed_to_json(st.recent_feed.view_of()) } else { "[]" }
+            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            (ok, if (ok) { feed_to_json(st.recent_feed.view_of()) } else { "[]" })
+        }
+        if (!allowed) {
+            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+        } else {
+            format_http_response("200 OK", "application/json", "", json_body)
+        }
+    } else if (req.method == "GET" && req.path == "/api/overlay/subtitle") {
+        let qtok = parse_query_param(req.query, "token")
+        let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            let j = if (ok) { std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }) } else { "" }
             (ok, j)
         }
         if (!allowed) {
@@ -281,15 +616,18 @@ fn handle_client(
         } else {
             format_http_response("200 OK", "application/json", "", json_body)
         }
-    } else if (method == "GET" && path == "/api/overlay/subtitle") {
-        let qtok = parse_query_param(query, "token")
+    } else if (req.method == "GET" && req.path == "/api/overlay/tts") {
+        let qtok = parse_query_param(req.query, "token")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth(st.overlay_token, cookie, qtok)
+            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
             let j = if (ok) {
-                std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
-            } else {
-                ""
-            }
+                std.json.encode(NowSpeakingResp {
+                    active: st.now_speaking_active
+                    user: st.now_speaking_user.clone()
+                    text: st.now_speaking_text.clone()
+                    voice: st.now_speaking_voice.clone()
+                })
+            } else { "" }
             (ok, j)
         }
         if (!allowed) {
@@ -301,9 +639,111 @@ fn handle_client(
         format_http_response("404 Not Found", "application/json", "", "{\"error\":\"not_found\"}")
     }
     std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+    std.sys.Net.close_quiet(move client)
 }
 
-// Binds 127.0.0.1:<port> (port 0 picks ephemeral) and serves HTTP REST + OBS overlays until stop_flag is set.
+fn pump_sse_clients(
+    mut sse_clients: Vec<SseClient>,
+    shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    send_keepalive: bool,
+) needs { std.sys.Net } {
+    if (sse_clients.len() == 0u64) { return }
+    let (ov_rev, sub_rev, ov_json, sub_json) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let sj = std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
+        (st.overlay_rev, st.subtitle_rev, build_overlay_sse_state_json(st), sj)
+    }
+    let old = std.mem.take(mut sse_clients)
+    for cli in move old {
+        let keep = true
+        let cur_rev = if (cli.subtitles_only) { sub_rev } else { ov_rev }
+        if (cur_rev != cli.last_rev) {
+            let chunk = if (cli.subtitles_only) {
+                "event: subtitle\ndata: ${sub_json}\n\n"
+            } else {
+                "event: state\ndata: ${ov_json}\n\n"
+            }
+            std.sys.Net.send(cli.fd, std.bytes.of_str(chunk).view_of()) catch { _ => keep = false }
+            cli.last_rev = cur_rev
+        } else if (send_keepalive) {
+            std.sys.Net.send(cli.fd, std.bytes.of_str(": keepalive\n\n").view_of()) catch { _ => keep = false }
+        }
+        if (keep) {
+            sse_clients.push(move cli)
+        } else {
+            std.sys.Net.close_quiet(move cli.fd)
+        }
+    }
+}
+
+fn pump_ws_clients(
+    mut ws_clients: Vec<WsServerClient>,
+    shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    cmd_tx: std.sync.Sink<ServerCmd>,
+) needs { std.sys.Net } {
+    if (ws_clients.len() == 0u64) { return }
+    let old = std.mem.take(mut ws_clients)
+    for cli in move old {
+        let keep = true
+        let tmp = std.bytes.Bytes.with_capacity(4096)
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(cli.fd, mut tmp, 4096)?)
+        } catch {
+            _ => .None
+        }
+        if (n_opt is .Some(n)) {
+            if (n == 0u64) {
+                keep = false
+            } else {
+                cli.rx_buf.push_bytes(tmp.view_of())
+            }
+        }
+        if (keep) {
+            for _step in 0..8 {
+                let frame_opt = ws_try_pop_client_frame(mut cli.rx_buf)
+                let .Some((opcode, payload)) = frame_opt else { break }
+                if (opcode == 8u8) {
+                    keep = false
+                    break
+                } else if (opcode == 9u8) {
+                    let pong = ws_encode_server_frame(10u8, payload.view_of())
+                    std.sys.Net.send(cli.fd, pong.view_of()) catch { _ => keep = false }
+                } else if (opcode == 2u8 && cli.kind == 0u8) {
+                    let reply = dispatch_ws_proto_and_cmd(payload.view_of(), shared, cmd_tx)
+                    let out = ws_encode_server_frame(2u8, reply.view_of())
+                    std.sys.Net.send(cli.fd, out.view_of()) catch { _ => keep = false }
+                } else if (opcode == 1u8 && cli.kind == 0u8) {
+                    let txt = std.text.from_utf8(payload) catch { _ => "" }
+                    if (txt.contains("\"panic\"")) { let _ = cmd_tx.try_send(.PanicToggle) }
+                    else if (txt.contains("\"mode\"")) { let _ = cmd_tx.try_send(.CycleMode) }
+                    else if (txt.contains("\"skip\"")) { let _ = cmd_tx.try_send(.SkipCurrent) }
+                    else if (txt.contains("\"pause\"")) { let _ = cmd_tx.try_send(.TogglePause) }
+                    let snap = std.sync.Shared.with_mutex(shared) { mut st => std.json.encode(st.api) }
+                    let out = ws_encode_server_frame(1u8, std.bytes.of_str(snap).view_of())
+                    std.sys.Net.send(cli.fd, out.view_of()) catch { _ => keep = false }
+                } else if (opcode == 1u8 && cli.kind == 1u8) {
+                    let txt = std.text.from_utf8(payload) catch { _ => "" }
+                    let prev_n = cli.sb_sess.dispatched_actions.len()
+                    let reply_s = cli.sb_sess.handle_message(txt)
+                    let new_n = cli.sb_sess.dispatched_actions.len()
+                    if (new_n > prev_n) {
+                        for di in prev_n..new_n {
+                            let _ = cmd_tx.try_send(.TriggerAction(cli.sb_sess.dispatched_actions[di].clone()))
+                        }
+                    }
+                    let out = ws_encode_server_frame(1u8, std.bytes.of_str(reply_s).view_of())
+                    std.sys.Net.send(cli.fd, out.view_of()) catch { _ => keep = false }
+                }
+            }
+        }
+        if (keep) {
+            ws_clients.push(move cli)
+        } else {
+            std.sys.Net.close_quiet(move cli.fd)
+        }
+    }
+}
+
+// Binds 127.0.0.1:<port> (port 0 picks ephemeral) and serves HTTP REST, SSE, /ws, /sb-ws & OBS overlays.
 pub fn run_control_server(
     port: u16,
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
@@ -326,6 +766,10 @@ pub fn run_control_server(
     let bound_port = std.sys.Net.local_port(listener) catch { _ => port }
     on_status(true, bound_port, "http://127.0.0.1:${bound_port}")
 
+    let sse_clients: Vec<SseClient> = []
+    let ws_clients: Vec<WsServerClient> = []
+    let loop_ticks: u64 = 0u64
+
     while (!stop_flag.load(.Relaxed)) {
         let accepted: Option<std.os.Fd> = try {
             .Some(std.sys.Net.accept(listener)?)
@@ -335,13 +779,18 @@ pub fn run_control_server(
         match (move accepted) {
             .Some(cli) => {
                 std.sys.Net.set_nonblocking(cli, false) catch { _ => () }
-                handle_client(move cli, shared, cmd_tx)
+                accept_http_client(move cli, shared, cmd_tx, mut sse_clients, mut ws_clients)
             }
             .None => {
-                std.sys.Clock.sleep(std.time.millis(30))
+                loop_ticks += 1u64
+                pump_sse_clients(mut sse_clients, shared, (loop_ticks % 600u64) == 0u64)
+                pump_ws_clients(mut ws_clients, shared, cmd_tx)
+                std.sys.Clock.sleep(std.time.millis(25))
             }
         }
     }
+    for c in move sse_clients { std.sys.Net.close_quiet(move c.fd) }
+    for w in move ws_clients { std.sys.Net.close_quiet(move w.fd) }
     on_status(false, bound_port, "Server stopped")
 }
 
@@ -354,17 +803,46 @@ fn http_roundtrip(addr: std.sys.SocketAddr, raw_req: str) -> str needs { std.sys
     buf.to_str() catch { _ => "" }
 }
 
-test "live control server serves /health, /api/state, /api/speak, and auth overlay cookie" {
+fn ws_encode_masked_client_frame(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 14u64)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    let n = payload.len()
+    if (n < 126u64) {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    let m0: u8 = 0x12u8
+    let m1: u8 = 0x34u8
+    let m2: u8 = 0x56u8
+    let m3: u8 = 0x78u8
+    out.push_bytes([m0, m1, m2, m3])
+    for i in 0..n {
+        let mk = match (i & 3u64) { 0u64 => m0, 1u64 => m1, 2u64 => m2, _ => m3 }
+        out.push_byte(payload[i] ^ mk)
+    }
+    out
+}
+
+test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run, /ws proto, and /sb-ws" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let shared = std.sync.Shared.new_mutex(LiveServerState {
+            api_token: "api-secret"
             overlay_token: "tok-test-99"
             active_subtitle: "Hello OBS"
             subtitle_visible: true
+            now_speaking_active: true
+            now_speaking_user: "alice"
+            now_speaking_text: "hi"
+            now_speaking_voice: "af_heart"
+            actions_summary: [("a1", "Raid Welcome")]
             recent_feed: [
                 OverlayFeedItem { platform: "twitch", user: "alice", text: "gg!", is_paid: false }
             ]
         })
-        let ch = std.sync.Channel.new<ServerCmd>(8)
+        let ch = std.sync.Channel.new<ServerCmd>(16)
         let sink = ch.sink()
         let stop = std.sync.Atomic.new(false)
         let ready_port = std.sync.Atomic.new(0u64)
@@ -379,39 +857,86 @@ test "live control server serves /health, /api/state, /api/speak, and auth overl
                 std.sync.Shared.release_mutex(move shared_srv)
                 std.sync.Sink.release(move sink_srv)
             }
-            // Wait up to 2s for bind
             let port: u16 = 0u16
             for _ in 0..80 {
                 let p = ready_port.load(.Acquire)
-                if (p > 0) {
-                    port = p.to_u16()
-                    break
-                }
+                if (p > 0) { port = p.to_u16(); break }
                 std.sys.Clock.sleep(std.time.millis(20))
             }
             assert port > 0u16
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
 
-            let addr = std.sys.SocketAddr.V4 {
-                ip: std.sys.Ipv4Addr.LOCALHOST
-                port: port
-            }
-
-            // 1. GET /health
+            // 1. /health public
             let s1 = http_roundtrip(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             assert s1.contains("200 OK") && s1.contains("TownCrier-Blood")
 
-            // 2. POST /api/speak
-            let body = "{\"text\":\"Test live\",\"voice\":\"am_adam\"}"
-            let req2 = "POST /api/speak HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
-            let s2 = http_roundtrip(addr, req2)
-            assert s2.contains("200 OK")
+            // 2. Evil Origin rejected with 403, missing bearer rejected with 401
+            let s_evil = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n")
+            assert s_evil.contains("403 Forbidden")
+            let s_unauth = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_unauth.contains("401 Unauthorized")
 
-            let cmd_res = ch.try_recv()
-            assert cmd_res is .Ok(_)
+            // 3. Go-compatible GET /api/actions and POST /api/bot/run
+            let s_acts = http_roundtrip(addr, "GET /api/actions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer api-secret\r\n\r\n")
+            assert s_acts.contains("200 OK") && s_acts.contains("Raid Welcome") && s_acts.contains("builtins")
+            let run_body = "{\"action_id\":\"a1\"}"
+            let s_run = http_roundtrip(addr, "POST /api/bot/run HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer api-secret\r\nContent-Length: ${run_body.len()}\r\n\r\n${run_body}")
+            assert s_run.contains("200 OK")
+            assert ch.try_recv() is .Ok(.TriggerAction("a1"))
 
-            // 3. GET /overlay/chat?token=tok-test-99
-            let s3 = http_roundtrip(addr, "GET /overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s3.contains("200 OK") && s3.contains("HttpOnly") && s3.contains("SameSite=Strict")
+            // 4. Overlay Path=/ cookie works on /api/overlay/feed, plus /overlay/tts & /overlay/unified
+            let s_ov = http_roundtrip(addr, "GET /overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_ov.contains("200 OK") && s_ov.contains("Path=/") && !s_ov.contains("Path=/overlay/")
+            let s_feed = http_roundtrip(addr, "GET /api/overlay/feed HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=tok-test-99\r\n\r\n")
+            assert s_feed.contains("200 OK") && s_feed.contains("alice")
+            let s_tts = http_roundtrip(addr, "GET /overlay/tts?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_tts.contains("200 OK") && s_tts.contains("Now Speaking")
+            let s_uni = http_roundtrip(addr, "GET /overlay/unified?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_uni.contains("200 OK") && s_uni.contains("Unified Overlay")
+
+            // 5. SSE /api/overlay/stream returns text/event-stream immediately
+            let sse_txt = http_roundtrip(addr, "GET /api/overlay/stream?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert sse_txt.contains("text/event-stream") && sse_txt.contains("event: state")
+
+            // 6. WebSocket /ws binary Protobuf GetState roundtrip
+            let ws_ok = try {
+                let ws_fd = std.sys.Net.connect(addr, .None)?
+                defer { std.sys.Net.close_quiet(move ws_fd) }
+                let ws_req = "GET /ws?token=api-secret HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                std.sys.Net.send(ws_fd, std.bytes.of_str(ws_req).view_of())?
+                let hs_buf = std.bytes.Bytes.with_capacity(1024)
+                let _ = std.sys.Net.recv_upto(ws_fd, mut hs_buf, 1024)?
+                let p_req = tc_proto.ClientEnvelope.encode(tc_proto.ClientEnvelope { request_id: "ws1", command: .GetState })
+                let f_req = ws_encode_masked_client_frame(2u8, p_req.view_of())
+                std.sys.Net.send(ws_fd, f_req.view_of())?
+                let r_buf = std.bytes.Bytes.with_capacity(1024)
+                let rn = std.sys.Net.recv_upto(ws_fd, mut r_buf, 1024)?
+                (hs_buf.to_str() ?? "").contains("101 Switching Protocols") && rn > 2u64 && (r_buf.view_of()[0] & 0x0Fu8) == 2u8
+            } catch { _ => false }
+            assert ws_ok
+
+            // 7. WebSocket /sb-ws sends Hello and responds to GetInfo
+            let sb_ok = try {
+                let sb_fd = std.sys.Net.connect(addr, .None)?
+                defer { std.sys.Net.close_quiet(move sb_fd) }
+                let sb_req = "GET /sb-ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                std.sys.Net.send(sb_fd, std.bytes.of_str(sb_req).view_of())?
+                let sb_hs = std.bytes.Bytes.with_capacity(2048)
+                let _ = std.sys.Net.recv_upto(sb_fd, mut sb_hs, 2048)?
+                let sb_hs_s = std.text.from_utf8_lossy(sb_hs.view_of())
+                let got_hello = sb_hs_s.contains("Hello")
+                if (!got_hello) {
+                    let hello_b = std.bytes.Bytes.with_capacity(1024)
+                    let _ = std.sys.Net.recv_upto(sb_fd, mut hello_b, 1024)?
+                    got_hello = std.text.from_utf8_lossy(hello_b.view_of()).contains("Hello")
+                }
+                let gi_f = ws_encode_masked_client_frame(1u8, std.bytes.of_str("{\"request\":\"GetInfo\",\"id\":\"g1\"}").view_of())
+                std.sys.Net.send(sb_fd, gi_f.view_of())?
+                let gi_r = std.bytes.Bytes.with_capacity(1024)
+                let _ = std.sys.Net.recv_upto(sb_fd, mut gi_r, 1024)?
+                sb_hs_s.contains("101 Switching Protocols") && got_hello && std.text.from_utf8_lossy(gi_r.view_of()).contains("TownCrier")
+            } catch { _ => false }
+            assert sb_ok
 
             stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move srv)

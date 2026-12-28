@@ -42,15 +42,23 @@ Package {
             "tc_winaudio_mic_read_f32"
             "tc_winaudio_mic_close"
             "tc_win_idle_ms"
+            "tc_win_single_instance_acquire"
+            "tc_win_single_instance_release"
+            "tc_win_shell_start"
+            "tc_win_shell_poll_events"
+            "tc_win_shell_set_visible"
+            "tc_win_shell_maximize"
+            "tc_win_shell_get_geometry"
+            "tc_win_shell_stop"
         ]
         linux: Link {
-            c_sources: ["sherpa_bridge.c", "win_audio.c"]
+            c_sources: ["sherpa_bridge.c", "win_audio.c", "win_shell.c"]
             libs: ["dl"]
             c_flags: ["-O2", "-Wall"]
         }
         windows: Link {
-            c_sources: ["sherpa_bridge.c", "win_audio.c"]
-            libs: ["winmm", "user32"]
+            c_sources: ["sherpa_bridge.c", "win_audio.c", "win_shell.c"]
+            libs: ["winmm", "user32", "shell32"]
             c_flags: ["-O2", "-Wall"]
         }
     }

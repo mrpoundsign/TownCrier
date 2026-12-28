@@ -34,10 +34,12 @@ pub struct PersistedPlatform {
 
 @derive(std.Json, Eq, Show)
 pub struct PersistedActionStep {
-    pub kind: str = "speak" // speak, sound, chat, set_var, obs_scene, obs_mute, http, log
+    pub kind: str = "speak" // all 31 rich kinds supported
     pub target: str = ""
     pub text: str = ""
     pub value: str = ""
+    pub params_json: str = ""
+    pub children_json: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -45,6 +47,7 @@ pub struct PersistedAction {
     pub id: str = ""
     pub name: str = ""
     pub group: str = "Custom"
+    pub queue_id: str = "default"
     pub enabled: bool = true
     pub steps: Vec<PersistedActionStep> = []
 }
@@ -166,6 +169,19 @@ pub struct DesktopPersistedConfig {
     pub timers: Vec<PersistedTimer> = []
     pub voice_triggers: Vec<PersistedVoiceTrigger> = []
     pub trusted_plugins: Vec<PersistedTrustPin> = []
+    pub log_retention_days: i64 = 30
+    pub overlay_custom_css: str = ""
+    pub sb_ws_enabled: bool = true
+    pub sb_ws_out_url: str = "ws://127.0.0.1:8080/"
+    pub sb_ws_out_enabled: bool = false
+    pub win_width: f32 = 1280.0
+    pub win_height: f32 = 820.0
+    pub win_maximized: bool = false
+    pub keep_in_tray_on_close: bool = false
+    pub start_minimized: bool = false
+    pub hotkey_panic: str = "Ctrl+Shift+M"
+    pub hotkey_mode: str = "Ctrl+Shift+T"
+    pub csharp_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> = []
 }
 
 pub fn blood_config_path(home: str) -> str {
@@ -218,6 +234,10 @@ pub fn blood_config_path_env() -> str needs { std.sys.Env } {
 
 pub fn blood_events_db_path_env() -> str needs { std.sys.Env } {
     "${data_base_dir()}/com.github.mrpoundsign.towncrier/blood-events.db"
+}
+
+pub fn blood_bot_state_db_path_env() -> str needs { std.sys.Env } {
+    "${data_base_dir()}/com.github.mrpoundsign.towncrier/bot_state.db"
 }
 
 pub fn blood_backups_dir_env() -> str needs { std.sys.Env } {
@@ -277,17 +297,237 @@ CREATE TABLE IF NOT EXISTS viewers (
     voice_id TEXT NOT NULL,
     pitch_st INTEGER NOT NULL DEFAULT 0,
     muted INTEGER NOT NULL DEFAULT 0,
-    messages INTEGER NOT NULL DEFAULT 0
+    messages INTEGER NOT NULL DEFAULT 0,
+    speed_override REAL NOT NULL DEFAULT 0.0,
+    spoken_nickname TEXT NOT NULL DEFAULT '',
+    always_allow INTEGER NOT NULL DEFAULT 0,
+    linked_group TEXT NOT NULL DEFAULT ''
 );
 """
 
 fn init_all_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     tc_eventlog.init_schema(mut db)?
+    tc_eventlog.init_trigram_index(mut db)?
     let _ = db.exec(VIEWERS_SCHEMA_SQL)?
+    try { let _ = db.exec("ALTER TABLE viewers ADD COLUMN speed_override REAL NOT NULL DEFAULT 0.0")? } catch { _ => () }
+    try { let _ = db.exec("ALTER TABLE viewers ADD COLUMN spoken_nickname TEXT NOT NULL DEFAULT ''")? } catch { _ => () }
+    try { let _ = db.exec("ALTER TABLE viewers ADD COLUMN always_allow INTEGER NOT NULL DEFAULT 0")? } catch { _ => () }
+    try { let _ = db.exec("ALTER TABLE viewers ADD COLUMN linked_group TEXT NOT NULL DEFAULT ''")? } catch { _ => () }
     let _ = db.exec(tc_bot.VARS_SCHEMA_SQL)?
     tc_pluginhost.kv_init(mut db)?
 }
 
+pub fn format_epoch_ms_hms(epoch_ms: i64) -> str {
+    let total_sec = if (epoch_ms >= 0) { epoch_ms / 1000 } else { 0 }
+    let day_sec = total_sec % 86400
+    let h = day_sec / 3600
+    let m = (day_sec % 3600) / 60
+    let s = day_sec % 60
+    let hh = if (h < 10) { "0${h}" } else { "${h}" }
+    let mm = if (m < 10) { "0${m}" } else { "${m}" }
+    let ss = if (s < 10) { "0${s}" } else { "${s}" }
+    "${hh}:${mm}:${ss}"
+}
+
+pub struct PersistentDb {
+    pub db: bsqlite.Database
+    pub db_path: str
+    pub session_id: i64
+}
+
+pub fn PersistentDb.open(db_path: str, now_ms: i64) -> Result<PersistentDb, str> needs { std.sys.Fs } {
+    ensure_parent_dir(db_path)
+    let db = bsqlite.Database.open_rw(db_path) catch { err => return .Err("open db failed: ${err}") }
+    init_all_tables(mut db) catch {
+        err => {
+            bsqlite.Database.close(move db)
+            return .Err("init db failed: ${err}")
+        }
+    }
+    let sid = tc_eventlog.start_session(mut db, now_ms, "[]") catch { _ => 1 }
+    .Ok(PersistentDb { db: move db, db_path: db_path.clone(), session_id: sid })
+}
+
+pub fn PersistentDb.append_event(mut pdb: PersistentDb, args: EventInsertArgs) -> bool needs { std.sys.Fs } {
+    let spk = if (args.spoken_text.is_empty()) { args.text.clone() } else { args.spoken_text.clone() }
+    tc_eventlog.insert_event(mut pdb.db, tc_eventlog.EventRecord {
+        id: args.id.clone()
+        session_id: pdb.session_id
+        created_at: args.now_ms
+        platform: args.platform.clone()
+        kind: if (args.is_paid) { "paid" } else { "message" }
+        is_paid_event: args.is_paid
+        user_name: args.user.clone()
+        raw_text: args.text.clone()
+        spoken_text: spk
+        voice_id: args.voice.clone()
+        outcome: args.status.clone()
+    }) catch { _ => return false }
+    let _ = tc_eventlog.index_event_trigrams(mut pdb.db, args.id, "${args.user} ${args.text}") catch { _ => () }
+    true
+}
+
+fn db_cell_str(v: Option<view bsqlite.OwnedVal>) -> str {
+    if (v is .Some(ov)) {
+        if (ov.as_str() is .Some(s)) { return s.clone() }
+    }
+    ""
+}
+
+fn db_cell_i64(v: Option<view bsqlite.OwnedVal>) -> i64 {
+    if (v is .Some(ov)) {
+        if (ov.as_i64() is .Some(n)) { return n }
+    }
+    0
+}
+
+fn db_cell_f64(v: Option<view bsqlite.OwnedVal>) -> f64 {
+    if (v is .Some(ov)) {
+        if (ov.as_f64() is .Some(x)) { return x }
+        if (ov.as_i64() is .Some(n)) { return n.to_f64() }
+    }
+    0.0
+}
+
+pub fn PersistentDb.query_logs_page(
+    mut pdb: PersistentDb,
+    search: str,
+    platform: str,
+    paid_only: bool,
+    limit: i64,
+    offset: i64,
+) -> (Vec<FeedEntry>, i64) needs { std.sys.Fs } {
+    let q = search.trim()
+    let tg_set: Set<str> = Set.new()
+    let use_trigrams = q.len() >= 3u64
+    if (use_trigrams) {
+        let hits = tc_eventlog.search_trigrams(mut pdb.db, q) catch { _ => [] }
+        for h in hits { let _ = tg_set.insert(h.clone()) }
+        if (tg_set.len() == 0u64) { return ([], 0) }
+    }
+    let plat_low = std.text.ascii_lower_str(platform.trim())
+    let rs = pdb.db.query(
+        "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome FROM event_logs ORDER BY created_at DESC",
+    ) catch { _ => return ([], 0) }
+    let matched: Vec<FeedEntry> = []
+    let ql = std.text.ascii_lower_str(q)
+    for i in 0..rs.len() {
+        let id = db_cell_str(rs.cell(i, 0))
+        if (use_trigrams && !tg_set.contains(id)) { continue }
+        let ts = db_cell_i64(rs.cell(i, 1))
+        let plat = db_cell_str(rs.cell(i, 2))
+        if (!plat_low.is_empty() && plat_low != "all" && std.text.ascii_lower_str(plat) != plat_low) { continue }
+        let usr = db_cell_str(rs.cell(i, 3))
+        let txt = db_cell_str(rs.cell(i, 4))
+        if (!ql.is_empty() && !use_trigrams) {
+            let hay = std.text.ascii_lower_str("${plat} ${usr} ${txt}")
+            if (!hay.contains(ql)) { continue }
+        }
+        let vc = db_cell_str(rs.cell(i, 5))
+        let paid_i = db_cell_i64(rs.cell(i, 6))
+        if (paid_only && paid_i == 0) { continue }
+        let status = db_cell_str(rs.cell(i, 7))
+        matched.push(FeedEntry {
+            id: id
+            time_str: format_epoch_ms_hms(ts)
+            platform: if (plat.is_empty()) { "twitch" } else { plat }
+            user: usr
+            text: txt
+            voice: if (vc.is_empty()) { "af_heart" } else { vc }
+            is_paid: paid_i != 0
+            status: if (status.is_empty()) { "Spoken" } else { status }
+        })
+    }
+    let total = matched.len().to_i64()
+    let start_u = if (offset < 0) { 0u64 } else { offset.to_u64() }
+    let lim_u = if (limit <= 0) { 100u64 } else { limit.to_u64() }
+    let end_u = std.num.min<u64>(start_u + lim_u, matched.len())
+    let page: Vec<FeedEntry> = []
+    if (start_u < matched.len()) {
+        for idx in start_u..end_u {
+            page.push(matched[idx].clone())
+        }
+    }
+    (page, total)
+}
+
+pub fn PersistentDb.redact_event(mut pdb: PersistentDb, event_id: str) -> bool needs { std.sys.Fs } {
+    tc_eventlog.redact_event_message(mut pdb.db, event_id) catch { _ => return false }
+    true
+}
+
+pub fn PersistentDb.prune_older_than_days(mut pdb: PersistentDb, days: i64, now_ms: i64) -> i64 needs { std.sys.Fs } {
+    let d = if (days < 1) { 1 } else { days }
+    let cutoff = now_ms - (d * 86_400_000)
+    tc_eventlog.prune_events_older_than(mut pdb.db, cutoff) catch { _ => 0 }
+}
+
+pub fn PersistentDb.upsert_viewer(mut pdb: PersistentDb, vw: ViewerRow) -> bool needs { std.sys.Fs } {
+    let key = viewer_key(vw.platform, vw.user)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key)
+        bsqlite.OwnedVal.text(vw.user)
+        bsqlite.OwnedVal.text(vw.platform)
+        bsqlite.OwnedVal.text(vw.voice)
+        bsqlite.OwnedVal.Int(vw.pitch_st.to_i64())
+        bsqlite.OwnedVal.Int(if (vw.muted) { 1 } else { 0 })
+        bsqlite.OwnedVal.Int(vw.messages.to_i64())
+        bsqlite.OwnedVal.Real(vw.speed_override.to_f64())
+        bsqlite.OwnedVal.text(vw.spoken_nickname)
+        bsqlite.OwnedVal.Int(if (vw.always_allow) { 1 } else { 0 })
+        bsqlite.OwnedVal.text(vw.linked_group)
+    ]
+    let _ = pdb.db.exec_params(
+        "INSERT OR REPLACE INTO viewers(user_key, user_name, platform, voice_id, pitch_st, muted, messages, speed_override, spoken_nickname, always_allow, linked_group) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch { _ => return false }
+    true
+}
+
+pub fn PersistentDb.delete_viewer(mut pdb: PersistentDb, platform: str, user: str) -> bool needs { std.sys.Fs } {
+    let key = viewer_key(platform, user)
+    let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let _ = pdb.db.exec_params("DELETE FROM viewers WHERE user_key = ?", p1.view_of()) catch { _ => return false }
+    let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(std.text.ascii_lower_str(user.trim()))]
+    let _ = pdb.db.exec_params("DELETE FROM viewers WHERE user_key = ?", p2.view_of()) catch { _ => 0 }
+    true
+}
+
+pub fn PersistentDb.load_viewers(mut pdb: PersistentDb) -> Vec<ViewerRow> needs { std.sys.Fs } {
+    let out: Vec<ViewerRow> = []
+    let rs = pdb.db.query("SELECT user_name, platform, voice_id, pitch_st, muted, messages, speed_override, spoken_nickname, always_allow, linked_group FROM viewers ORDER BY messages DESC") catch { _ => return out }
+    for i in 0..rs.len() {
+        let user = db_cell_str(rs.cell(i, 0))
+        if (user.is_empty()) { continue }
+        let plat = db_cell_str(rs.cell(i, 1))
+        let voice = db_cell_str(rs.cell(i, 2))
+        out.push(ViewerRow {
+            user: user
+            platform: if (plat.is_empty()) { "Twitch" } else { plat }
+            voice: voice
+            pitch_st: db_cell_i64(rs.cell(i, 3)).to_i32()
+            muted: db_cell_i64(rs.cell(i, 4)) != 0
+            messages: db_cell_i64(rs.cell(i, 5)).to_u64()
+            speed_override: db_cell_f64(rs.cell(i, 6)).to_f32()
+            spoken_nickname: db_cell_str(rs.cell(i, 7))
+            always_allow: db_cell_i64(rs.cell(i, 8)) != 0
+            linked_group: db_cell_str(rs.cell(i, 9))
+        })
+    }
+    out
+}
+
+pub fn PersistentDb.backup_to(pdb: PersistentDb, dst_path: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(pdb.db_path) catch { _ => return false }
+    write_bytes_to_disk(dst_path, raw.view_of())
+}
+
+pub fn PersistentDb.close(move pdb: PersistentDb, now_ms: i64) needs { std.sys.Fs } {
+    let _ = tc_eventlog.end_session(mut pdb.db, pdb.session_id, now_ms) catch { _ => () }
+    bsqlite.Database.close(move pdb.db)
+}
+
+@derive(Eq, Show)
 pub struct EventInsertArgs {
     pub id: str
     pub platform: str
@@ -344,20 +584,21 @@ pub fn load_recent_events_from_db(db_path: str, limit: i64) -> Vec<FeedEntry> ne
     init_all_tables(mut db) catch { _ => return out }
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
     let rs = db.query_params(
-        "SELECT id, platform, user_name, raw_text, voice_id, is_paid_event, outcome FROM event_logs ORDER BY created_at DESC LIMIT ?",
+        "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome FROM event_logs ORDER BY created_at DESC LIMIT ?",
         params.view_of(),
     ) catch { _ => return out }
     for i in 0..rs.len() {
-        let id = if (rs.cell(i, 0) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-        let plat = if (rs.cell(i, 1) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-        let usr = if (rs.cell(i, 2) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-        let txt = if (rs.cell(i, 3) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-        let vc = if (rs.cell(i, 4) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-        let paid_i: i64 = if (rs.cell(i, 5) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
-        let status = if (rs.cell(i, 6) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+        let id = db_cell_str(rs.cell(i, 0))
+        let ts = db_cell_i64(rs.cell(i, 1))
+        let plat = db_cell_str(rs.cell(i, 2))
+        let usr = db_cell_str(rs.cell(i, 3))
+        let txt = db_cell_str(rs.cell(i, 4))
+        let vc = db_cell_str(rs.cell(i, 5))
+        let paid_i = db_cell_i64(rs.cell(i, 6))
+        let status = db_cell_str(rs.cell(i, 7))
         out.push(FeedEntry {
             id: id
-            time_str: "saved"
+            time_str: format_epoch_ms_hms(ts)
             platform: if (plat.is_empty()) { "twitch" } else { plat }
             user: usr
             text: txt
@@ -411,7 +652,7 @@ pub fn upsert_viewer_in_db(db_path: str, vw: ViewerRow) -> bool needs { std.sys.
     let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
     defer { bsqlite.Database.close(move db) }
     init_all_tables(mut db) catch { _ => return false }
-    let key = std.text.ascii_lower_str(vw.user.trim())
+    let key = viewer_key(vw.platform, vw.user)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(key)
         bsqlite.OwnedVal.text(vw.user)
@@ -420,11 +661,27 @@ pub fn upsert_viewer_in_db(db_path: str, vw: ViewerRow) -> bool needs { std.sys.
         bsqlite.OwnedVal.Int(vw.pitch_st.to_i64())
         bsqlite.OwnedVal.Int(if (vw.muted) { 1 } else { 0 })
         bsqlite.OwnedVal.Int(vw.messages.to_i64())
+        bsqlite.OwnedVal.Real(vw.speed_override.to_f64())
+        bsqlite.OwnedVal.text(vw.spoken_nickname)
+        bsqlite.OwnedVal.Int(if (vw.always_allow) { 1 } else { 0 })
+        bsqlite.OwnedVal.text(vw.linked_group)
     ]
     let _ = db.exec_params(
-        "INSERT OR REPLACE INTO viewers(user_key, user_name, platform, voice_id, pitch_st, muted, messages) VALUES(?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO viewers(user_key, user_name, platform, voice_id, pitch_st, muted, messages, speed_override, spoken_nickname, always_allow, linked_group) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     ) catch { _ => return false }
+    true
+}
+
+pub fn delete_viewer_in_db(db_path: str, platform: str, user: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) { return true }
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+    init_all_tables(mut db) catch { _ => return false }
+    let key = viewer_key(platform, user)
+    let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let _ = db.exec_params("DELETE FROM viewers WHERE user_key = ?", p1.view_of()) catch { _ => return false }
     true
 }
 
@@ -435,22 +692,22 @@ pub fn load_viewers_from_db(db_path: str) -> Vec<ViewerRow> needs { std.sys.Fs }
     let db = bsqlite.Database.open_rw(db_path) catch { _ => return out }
     defer { bsqlite.Database.close(move db) }
     init_all_tables(mut db) catch { _ => return out }
-    let rs = db.query("SELECT user_name, platform, voice_id, pitch_st, muted, messages FROM viewers ORDER BY messages DESC") catch { _ => return out }
+    let rs = db.query("SELECT user_name, platform, voice_id, pitch_st, muted, messages, speed_override, spoken_nickname, always_allow, linked_group FROM viewers ORDER BY messages DESC") catch { _ => return out }
     for i in 0..rs.len() {
-        let user = if (rs.cell(i, 0) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-        let plat = if (rs.cell(i, 1) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-        let voice = if (rs.cell(i, 2) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-        let pitch_i: i64 = if (rs.cell(i, 3) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
-        let muted_i: i64 = if (rs.cell(i, 4) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
-        let msgs_i: i64 = if (rs.cell(i, 5) is .Some(v)) { if (v.as_i64() is .Some(n)) { n } else { 0 } } else { 0 }
+        let user = db_cell_str(rs.cell(i, 0))
         if (!user.is_empty()) {
+            let plat = db_cell_str(rs.cell(i, 1))
             out.push(ViewerRow {
                 user: user
                 platform: if (plat.is_empty()) { "Twitch" } else { plat }
-                voice: if (voice.is_empty()) { "af_heart" } else { voice }
-                pitch_st: pitch_i.to_i32()
-                muted: muted_i != 0
-                messages: msgs_i.to_u64()
+                voice: db_cell_str(rs.cell(i, 2))
+                pitch_st: db_cell_i64(rs.cell(i, 3)).to_i32()
+                muted: db_cell_i64(rs.cell(i, 4)) != 0
+                messages: db_cell_i64(rs.cell(i, 5)).to_u64()
+                speed_override: db_cell_f64(rs.cell(i, 6)).to_f32()
+                spoken_nickname: db_cell_str(rs.cell(i, 7))
+                always_allow: db_cell_i64(rs.cell(i, 8)) != 0
+                linked_group: db_cell_str(rs.cell(i, 9))
             })
         }
     }
@@ -554,6 +811,38 @@ test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export
         assert redact_event_in_db(db_p, "ev1")
         let rows = load_recent_events_from_db(db_p, 10)
         assert rows.len() == 1 && rows[0].text == "[redacted]"
+        assert format_epoch_ms_hms(3_661_000) == "01:01:01"
+
+        // PersistentDb: real session_id, trigram search, pagination, retention, backup, platform-scoped viewers
+        let .Ok(pdb) = PersistentDb.open("/data/persist.db", 100_000_000) else {
+            assert false
+            return
+        }
+        assert pdb.session_id >= 1
+        assert pdb.append_event(EventInsertArgs {
+            id: "p1", platform: "twitch", user: "alice", text: "supercalifragilistic hello", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 100_001_000
+        })
+        assert pdb.append_event(EventInsertArgs {
+            id: "p2", platform: "youtube", user: "bob", text: "old event", voice: "bm_george", status: "Spoken", is_paid: true, now_ms: 1_000_000
+        })
+        let (pg, tot) = pdb.query_logs_page("fragil", "", false, 10, 0)
+        assert tot == 1 && pg.len() == 1 && pg[0].id == "p1"
+        assert pdb.prune_older_than_days(1, 100_001_000) == 1
+        let (_, tot_after) = pdb.query_logs_page("", "", false, 10, 0)
+        assert tot_after == 1
+        assert pdb.upsert_viewer(ViewerRow {
+            user: "Alice", platform: "Twitch", voice: "af_heart", pitch_st: 1, muted: false, messages: 3
+            speed_override: 1.25, spoken_nickname: "Ali", always_allow: true, linked_group: "team-a"
+        })
+        assert pdb.upsert_viewer(ViewerRow {
+            user: "Alice", platform: "YouTube", voice: "bm_george", pitch_st: -1, muted: false, messages: 1
+        })
+        let pvws = pdb.load_viewers()
+        assert pvws.len() == 2
+        assert pdb.delete_viewer("YouTube", "Alice")
+        assert pdb.load_viewers().len() == 1
+        assert pdb.backup_to("/backups/persist.db")
+        pdb.close(100_002_000)
 
         // Verify spoken_text is persisted atomically alongside raw_text
         assert append_event_to_db(db_p, EventInsertArgs {

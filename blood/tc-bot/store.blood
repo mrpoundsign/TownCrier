@@ -1,0 +1,237 @@
+namespace tc_bot
+
+// Dedicated 8-table SQLite bot_state.db schema matching internal/bot/store.go:
+//   global_vars, session_vars, bot_meta, user_vars, user_groups,
+//   bot_groups, bot_quotes, reward_user_counters.
+
+pub const BOT_STATE_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS global_vars (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'string',
+    value TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS session_vars (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'string',
+    value TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS bot_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS user_vars (
+    platform TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'string',
+    value TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform, user_id, key)
+);
+CREATE TABLE IF NOT EXISTS user_groups (
+    group_name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    user_name TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (group_name, platform, user_id)
+);
+CREATE TABLE IF NOT EXISTS bot_groups (
+    name TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS bot_quotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL DEFAULT 'twitch',
+    user_id TEXT NOT NULL DEFAULT '',
+    user_name TEXT NOT NULL DEFAULT '',
+    game_name TEXT NOT NULL DEFAULT '',
+    quote TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reward_user_counters (
+    reward_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    user_login TEXT NOT NULL DEFAULT '',
+    user_name TEXT NOT NULL DEFAULT '',
+    count INTEGER NOT NULL DEFAULT 0,
+    last_redeemed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (reward_id, user_id)
+);
+"""
+
+pub fn init_bot_state_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(BOT_STATE_SCHEMA_SQL)?
+}
+
+fn cell_str(v: Option<view bsqlite.OwnedVal>) -> str {
+    if (v is .Some(ov)) {
+        if (ov.as_str() is .Some(s)) { return s.clone() }
+    }
+    ""
+}
+
+fn cell_i64(v: Option<view bsqlite.OwnedVal>) -> i64 {
+    if (v is .Some(ov)) {
+        if (ov.as_i64() is .Some(n)) { return n }
+    }
+    0
+}
+
+pub fn store_set_global_var(mut db: bsqlite.Database, key: str, kind: str, val: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key)
+        bsqlite.OwnedVal.text(kind)
+        bsqlite.OwnedVal.text(val)
+        bsqlite.OwnedVal.Int(now_ms)
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO global_vars(key, kind, value, updated_at) VALUES(?, ?, ?, ?)", params.view_of())?
+}
+
+pub fn store_get_global_var(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rs = db.query_params("SELECT value FROM global_vars WHERE key = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(cell_str(rs.cell(0, 0)))
+}
+
+pub fn store_list_global_vars(mut db: bsqlite.Database) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT key, value FROM global_vars ORDER BY key")?
+    let out: Vec<(str, str)> = []
+    for i in 0..rs.len() {
+        out.push((cell_str(rs.cell(i, 0)), cell_str(rs.cell(i, 1))))
+    }
+    out
+}
+
+pub fn store_set_session_var(mut db: bsqlite.Database, key: str, kind: str, val: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(val), bsqlite.OwnedVal.Int(now_ms)
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO session_vars(key, kind, value, updated_at) VALUES(?, ?, ?, ?)", params.view_of())?
+}
+
+pub fn store_clear_session_vars(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DELETE FROM session_vars")?
+}
+
+pub fn store_set_user_var(mut db: bsqlite.Database, platform: str, user_id: str, key: str, kind: str, val: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(key)
+        bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(val), bsqlite.OwnedVal.Int(now_ms)
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES(?, ?, ?, ?, ?, ?)", params.view_of())?
+}
+
+pub fn store_get_user_var(mut db: bsqlite.Database, platform: str, user_id: str, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(key)]
+    let rs = db.query_params("SELECT value FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(cell_str(rs.cell(0, 0)))
+}
+
+pub fn store_add_group_member(mut db: bsqlite.Database, group_name: str, platform: str, user_id: str, user_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let gparams: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(group_name)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO bot_groups(name) VALUES(?)", gparams.view_of())?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(group_name), bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(user_name)
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO user_groups(group_name, platform, user_id, user_name) VALUES(?, ?, ?, ?)", params.view_of())?
+}
+
+pub fn store_user_in_group(mut db: bsqlite.Database, group_name: str, platform: str, user_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(group_name), bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id)]
+    let rs = db.query_params("SELECT 1 FROM user_groups WHERE group_name = ? AND platform = ? AND user_id = ?", params.view_of())?
+    rs.len() > 0
+}
+
+pub fn store_add_quote(mut db: bsqlite.Database, platform: str, user_id: str, user_name: str, game_name: str, quote: str, now_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(user_name)
+        bsqlite.OwnedVal.text(game_name), bsqlite.OwnedVal.text(quote), bsqlite.OwnedVal.Int(now_ms)
+    ]
+    let _ = db.exec_params("INSERT INTO bot_quotes(platform, user_id, user_name, game_name, quote, created_at) VALUES(?, ?, ?, ?, ?, ?)", params.view_of())?
+    let rs = db.query("SELECT MAX(id) FROM bot_quotes")?
+    if (rs.len() == 0) { 0 } else { cell_i64(rs.cell(0, 0)) }
+}
+
+pub fn store_get_quote(mut db: bsqlite.Database, id: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rs = db.query_params("SELECT quote FROM bot_quotes WHERE id = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(cell_str(rs.cell(0, 0)))
+}
+
+pub fn store_count_quotes(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT COUNT(*) FROM bot_quotes")?
+    if (rs.len() == 0) { 0 } else { cell_i64(rs.cell(0, 0)) }
+}
+
+pub fn store_delete_quote(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let _ = db.exec_params("DELETE FROM bot_quotes WHERE id = ?", params.view_of())?
+}
+
+pub fn store_inc_reward_counter(mut db: bsqlite.Database, reward_id: str, user_id: str, user_login: str, user_name: str, now_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prev = store_get_reward_counter(mut db, reward_id, user_id)?
+    let next = prev + 1
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(reward_id), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(user_login)
+        bsqlite.OwnedVal.text(user_name), bsqlite.OwnedVal.Int(next), bsqlite.OwnedVal.Int(now_ms)
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO reward_user_counters(reward_id, user_id, user_login, user_name, count, last_redeemed) VALUES(?, ?, ?, ?, ?, ?)", params.view_of())?
+    next
+}
+
+pub fn store_get_reward_counter(mut db: bsqlite.Database, reward_id: str, user_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(reward_id), bsqlite.OwnedVal.text(user_id)]
+    let rs = db.query_params("SELECT count FROM reward_user_counters WHERE reward_id = ? AND user_id = ?", params.view_of())?
+    if (rs.len() == 0) { 0 } else { cell_i64(rs.cell(0, 0)) }
+}
+
+pub fn store_set_meta(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bot_meta(key, value) VALUES(?, ?)", params.view_of())?
+}
+
+pub fn store_get_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rs = db.query_params("SELECT value FROM bot_meta WHERE key = ?", params.view_of())?
+    if (rs.len() == 0) { return .None }
+    .Some(cell_str(rs.cell(0, 0)))
+}
+
+test "bot_state.db initializes and exercises all 8 tables" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/bot/bot_state.db")?
+        defer { bsqlite.Database.close(move db) }
+        init_bot_state_db(mut db)?
+
+        store_set_global_var(mut db, "deaths", "int", "7", 100)?
+        assert store_get_global_var(mut db, "deaths")? == .Some("7")
+        assert store_list_global_vars(mut db)?.len() == 1u64
+
+        store_set_session_var(mut db, "round", "int", "1", 100)?
+        store_clear_session_vars(mut db)?
+
+        store_set_meta(mut db, "session_id", "42")?
+        assert store_get_meta(mut db, "session_id")? == .Some("42")
+
+        store_set_user_var(mut db, "twitch", "u1", "points", "int", "250", 100)?
+        assert store_get_user_var(mut db, "twitch", "u1", "points")? == .Some("250")
+
+        store_add_group_member(mut db, "Regulars", "twitch", "u1", "Alice")?
+        assert store_user_in_group(mut db, "Regulars", "twitch", "u1")?
+        assert !store_user_in_group(mut db, "Regulars", "twitch", "u2")?
+
+        let qid = store_add_quote(mut db, "twitch", "u1", "Alice", "Minecraft", "Never dig straight down!", 200)?
+        assert store_count_quotes(mut db)? == 1
+        assert store_get_quote(mut db, qid)? == .Some("Never dig straight down!")
+        store_delete_quote(mut db, qid)?
+        assert store_count_quotes(mut db)? == 0
+
+        assert store_inc_reward_counter(mut db, "hydrate", "u1", "alice", "Alice", 300)? == 1
+        assert store_inc_reward_counter(mut db, "hydrate", "u1", "alice", "Alice", 400)? == 2
+        assert store_get_reward_counter(mut db, "hydrate", "u1")? == 2
+    }
+}

@@ -1,0 +1,279 @@
+namespace tc_bot
+
+// Complete 31-Sub-Action Engine matching internal/bot/subactions.go + internal/bot/csharp_subaction.go:
+//   speak_tts, play_sound, send_chat, moderate, redemption_status, platform_action,
+//   set_var, inc_var, if_else, while, foreach, repeat, break, delay, http_request,
+//   run_action, overlay_broadcast, overlay_visibility, obs (19 ops), voice_subtitles,
+//   plugin_action (incl. C# Roslyn Sidecar __tc_* packing), streamerbot_action,
+//   comment, file_io, bot_control, random_group, deck_visual, quote, input_dialog,
+//   run_program, notification.
+
+pub fn all_31_subaction_kinds() -> Vec<str> {
+    [
+        "speak_tts", "play_sound", "send_chat", "moderate", "redemption_status",
+        "platform_action", "set_var", "inc_var", "if_else", "while", "foreach",
+        "repeat", "break", "delay", "http_request", "run_action",
+        "overlay_broadcast", "overlay_visibility", "obs", "voice_subtitles",
+        "plugin_action", "streamerbot_action", "comment", "file_io",
+        "bot_control", "random_group", "deck_visual", "quote", "input_dialog",
+        "run_program", "notification",
+    ]
+}
+
+pub fn all_19_obs_ops() -> Vec<str> {
+    [
+        "set_scene", "set_preview_scene", "transition", "set_source_visibility",
+        "set_filter_enabled", "set_input_mute", "toggle_input_mute", "set_input_volume",
+        "set_text", "set_browser_url", "refresh_browser", "set_media_state",
+        "start_stream", "stop_stream", "toggle_stream", "start_record",
+        "stop_record", "toggle_record", "trigger_hotkey",
+    ]
+}
+
+@derive(Eq, Show)
+pub struct RichSubAction {
+    pub kind: str = "comment"
+    pub target: str = ""
+    pub text: str = ""
+    pub value: str = ""
+    pub op: str = ""
+    pub scope: str = "global"
+    pub params: Map<str, str> = Map.new()
+    pub then_steps: Vec<RichSubAction> = []
+    pub else_steps: Vec<RichSubAction> = []
+}
+
+@derive(Eq, Show)
+pub struct RichBotEffect {
+    pub kind: str
+    pub target: str = ""
+    pub text: str = ""
+    pub value: str = ""
+    pub op: str = ""
+    pub args: Map<str, str> = Map.new()
+}
+
+pub struct RichExecOutput {
+    pub trace: Vec<TraceStep> = []
+    pub effects: Vec<RichBotEffect> = []
+    pub broken: bool = false
+    pub loop_break: bool = false
+    pub had_error: bool = false
+    pub last_error: str = ""
+}
+
+pub fn is_csharp_plugin_action(action_id: str) -> bool {
+    let a = action_id.trim()
+    a == "run_csharp_script" || a == "run_csharp_method" || a == "compile_csharp_script"
+}
+
+pub fn pack_csharp_sidecar_args(sa: RichSubAction, ctx: TemplateContext) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    let plat = ctx.args.lookup("platform") ?? "twitch"
+    let ch = ctx.args.lookup("channel") ?? ""
+    let uid = ctx.args.lookup("userId") ?? ""
+    let mid = ctx.args.lookup("messageId") ?? ""
+    let method = sa.params.lookup("method") ?? (if (sa.target == "run_csharp_script") { "Execute" } else { "" })
+    let ev_src = if (plat == "twitch") { "Twitch" } else if (plat == "youtube") { "YouTube" } else if (plat == "kick") { "Kick" } else if (plat == "tiktok") { "TikTok" } else if (plat == "obs") { "Obs" } else { "General" }
+    m.insert("__tc_script_id", sa.params.lookup("script_id") ?? "")
+    m.insert("__tc_script_name", sa.params.lookup("script_name") ?? sa.target.clone())
+    m.insert("__tc_script_code", sa.params.lookup("code") ?? sa.text.clone())
+    m.insert("__tc_script_refs", sa.params.lookup("references") ?? "[]")
+    m.insert("__tc_method", method)
+    m.insert("__tc_platform", plat)
+    m.insert("__tc_channel", ch)
+    m.insert("__tc_user_id", uid)
+    m.insert("__tc_reply_id", mid)
+    m.insert("__tc_event_source", ev_src)
+    m.insert("__tc_event_type", ctx.args.lookup("eventType") ?? "CommandTriggered")
+    m
+}
+
+fn eval_cond(lhs: str, op: str, rhs: str) -> bool {
+    if (op == "==" || op == "eq" || op.is_empty()) { return lhs == rhs }
+    if (op == "!=" || op == "ne") { return lhs != rhs }
+    if (op == "contains") { return std.text.ascii_lower_str(lhs).contains(std.text.ascii_lower_str(rhs)) }
+    if (op == "starts_with") { return std.text.ascii_lower_str(lhs).starts_with(std.text.ascii_lower_str(rhs)) }
+    let lf = std.num.parse_f64(lhs) ?? 0.0
+    let rf = std.num.parse_f64(rhs) ?? 0.0
+    if (op == ">") { return lf > rf }
+    if (op == ">=") { return lf >= rf }
+    if (op == "<") { return lf < rf }
+    if (op == "<=") { return lf <= rf }
+    lhs == rhs
+}
+
+fn store_scoped_var(mut ctx: TemplateContext, scope: str, name: str, val: str) {
+    if (scope == "global") { ctx.global_vars.insert(name.clone(), val.clone()) }
+    else if (scope == "session") { ctx.session_vars.insert(name.clone(), val.clone()) }
+    else if (scope == "user") { ctx.user_vars.insert(name.clone(), val.clone()) }
+    else if (scope == "arg") { ctx.args.insert(name.clone(), val.clone()) }
+    else { ctx.action_vars.insert(name.clone(), val.clone()) }
+}
+
+fn load_scoped_var(ctx: TemplateContext, scope: str, name: str) -> str {
+    if (scope == "global") { ctx.global_vars.lookup(name) ?? "" }
+    else if (scope == "session") { ctx.session_vars.lookup(name) ?? "" }
+    else if (scope == "user") { ctx.user_vars.lookup(name) ?? "" }
+    else if (scope == "arg") { ctx.args.lookup(name) ?? "" }
+    else { ctx.action_vars.lookup(name) ?? "" }
+}
+
+pub const MAX_LOOP_ITERS: u64 = 250u64
+
+pub fn run_rich_steps(
+    action_id: str,
+    steps: [RichSubAction],
+    mut ctx: TemplateContext,
+    mut out: RichExecOutput,
+    depth: u64,
+    dry_run: bool,
+) {
+    if (depth >= MAX_ACTION_DEPTH) {
+        out.had_error = true
+        out.last_error = "max recursion depth exceeded"
+        return
+    }
+    for sa in steps {
+        if (out.broken || out.loop_break) { break }
+        let k = std.text.ascii_lower_str(sa.kind.trim())
+        let t_target = render_template(sa.target, mut ctx)
+        let t_text = render_template(sa.text, mut ctx)
+        let t_value = render_template(sa.value, mut ctx)
+
+        out.trace.push(TraceStep { action_id: action_id.clone(), kind: k.clone(), detail: if (!t_text.is_empty()) { t_text.clone() } else { t_target.clone() } })
+
+        if (k == "comment") {
+            continue
+        } else if (k == "break") {
+            if (sa.op == "loop") { out.loop_break = true } else { out.broken = true }
+            break
+        } else if (k == "set_var") {
+            store_scoped_var(mut ctx, sa.scope, t_target.clone(), t_value.clone())
+            if (!dry_run) { out.effects.push(RichBotEffect { kind: "set_var", target: t_target, value: t_value, op: sa.scope.clone() }) }
+        } else if (k == "inc_var") {
+            let cur = std.num.parse_f64(load_scoped_var(ctx, sa.scope, t_target)) ?? 0.0
+            let delta = std.num.parse_f64(t_value) ?? 1.0
+            let next_s = format_math_result(cur + delta)
+            store_scoped_var(mut ctx, sa.scope, t_target.clone(), next_s.clone())
+            if (!dry_run) { out.effects.push(RichBotEffect { kind: "set_var", target: t_target, value: next_s, op: sa.scope.clone() }) }
+        } else if (k == "if_else") {
+            let lhs = render_template(sa.target, mut ctx)
+            let rhs = render_template(sa.value, mut ctx)
+            if (eval_cond(lhs, sa.op, rhs)) {
+                run_rich_steps(action_id, sa.then_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
+            } else {
+                run_rich_steps(action_id, sa.else_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
+            }
+        } else if (k == "repeat") {
+            let cnt = std.num.min<u64>(std.num.parse_u64(t_value) ?? 0u64, MAX_LOOP_ITERS)
+            for ri in 0..cnt {
+                ctx.args.insert("repeatIndex", "${ri}")
+                run_rich_steps(action_id, sa.then_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
+                if (out.loop_break) { out.loop_break = false; break }
+                if (out.broken) { break }
+            }
+        } else if (k == "foreach") {
+            let items = t_value.split(",")
+            let cap = std.num.min<u64>(items.len(), MAX_LOOP_ITERS)
+            for fi in 0..cap {
+                ctx.args.insert("item", items[fi].trim())
+                ctx.args.insert("itemIndex", "${fi}")
+                run_rich_steps(action_id, sa.then_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
+                if (out.loop_break) { out.loop_break = false; break }
+                if (out.broken) { break }
+            }
+        } else if (k == "while") {
+            for wi in 0..MAX_LOOP_ITERS {
+                let lhs = render_template(sa.target, mut ctx)
+                let rhs = render_template(sa.value, mut ctx)
+                if (!eval_cond(lhs, sa.op, rhs)) { break }
+                ctx.args.insert("whileIndex", "${wi}")
+                run_rich_steps(action_id, sa.then_steps.view_of(), mut ctx, mut out, depth + 1u64, dry_run)
+                if (out.loop_break) { out.loop_break = false; break }
+                if (out.broken) { break }
+            }
+        } else if (k == "random_group") {
+            if (sa.then_steps.len() > 0u64) {
+                let idx = next_rand(mut ctx) % sa.then_steps.len()
+                let chosen: [RichSubAction; 1] = [sa.then_steps[idx].clone()]
+                run_rich_steps(action_id, chosen, mut ctx, mut out, depth + 1u64, dry_run)
+            }
+        } else if (k == "http_request") {
+            let allow_priv = (sa.params.lookup("allow_private") ?? "false") == "true"
+            let checked = tc_core_utils.validate_outbound_url(t_target, allow_priv) catch {
+                _ => {
+                    out.had_error = true
+                    out.last_error = "SSRF blocked URL: ${t_target}"
+                    continue
+                }
+            }
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "http_request", target: checked, text: t_text, value: t_value, op: if (sa.op.is_empty()) { "GET" } else { sa.op.clone() }, args: sa.params.clone() })
+            }
+        } else if (k == "plugin_action") {
+            let p_args = if (is_csharp_plugin_action(t_target)) {
+                pack_csharp_sidecar_args(sa, ctx)
+            } else {
+                sa.params.clone()
+            }
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: "plugin_action", target: t_target, text: t_text, value: t_value, op: sa.op.clone(), args: p_args })
+            }
+        } else {
+            // Covers: speak_tts, play_sound, send_chat, moderate, redemption_status,
+            // platform_action, delay, run_action, overlay_broadcast, overlay_visibility,
+            // obs (all 19 ops), voice_subtitles, streamerbot_action, file_io, bot_control,
+            // deck_visual, quote, input_dialog, run_program, notification.
+            if (!dry_run) {
+                out.effects.push(RichBotEffect { kind: k, target: t_target, text: t_text, value: t_value, op: sa.op.clone(), args: sa.params.clone() })
+            }
+        }
+    }
+}
+
+test "all 31 sub-actions, loops, math, SSRF guard, and C# Roslyn __tc_* arg packing" {
+    assert all_31_subaction_kinds().len() == 31u64
+    assert all_19_obs_ops().len() == 19u64
+
+    let ctx = TemplateContext {}
+    ctx.args.insert("platform", "twitch")
+    ctx.args.insert("channel", "mrpoundsign")
+    ctx.args.insert("user", "Alice")
+    ctx.args.insert("userId", "42")
+
+    let steps: Vec<RichSubAction> = [
+        RichSubAction { kind: "comment", text: "init" }
+        RichSubAction { kind: "set_var", scope: "global", target: "cnt", value: "1" }
+        RichSubAction { kind: "inc_var", scope: "global", target: "cnt", value: "$$math(2 + 2)$$" }
+        RichSubAction { kind: "if_else", target: "%global.cnt%", op: "==", value: "5", then_steps: [
+            RichSubAction { kind: "speak_tts", target: "af_heart", text: "Count is %global.cnt%!" }
+        ], else_steps: [] }
+        RichSubAction { kind: "repeat", value: "3", then_steps: [
+            RichSubAction { kind: "send_chat", target: "twitch", text: "Tick %repeatIndex%" }
+        ] }
+        RichSubAction { kind: "foreach", value: "a,b", then_steps: [
+            RichSubAction { kind: "notification", text: "Item %item%" }
+        ] }
+        RichSubAction { kind: "obs", op: "set_scene", target: "Gaming" }
+        RichSubAction { kind: "plugin_action", target: "run_csharp_script", text: "return true;", params: Map.new() }
+        RichSubAction { kind: "http_request", target: "http://169.254.169.254/latest/meta-data/" }
+    ]
+    let out = RichExecOutput {}
+    run_rich_steps("test-act", steps.view_of(), mut ctx, mut out, 0u64, false)
+    assert ctx.global_vars.lookup("cnt") == .Some("5")
+    assert out.had_error // SSRF blocked metadata IP!
+
+    let found_cs = false
+    let found_speak = false
+    for eff in out.effects {
+        if (eff.kind == "speak_tts" && eff.text == "Count is 5!") { found_speak = true }
+        if (eff.kind == "plugin_action" && eff.target == "run_csharp_script") {
+            assert eff.args.lookup("__tc_method") == .Some("Execute")
+            assert eff.args.lookup("__tc_platform") == .Some("twitch")
+            assert eff.args.lookup("__tc_event_source") == .Some("Twitch")
+            found_cs = true
+        }
+    }
+    assert found_speak && found_cs
+}

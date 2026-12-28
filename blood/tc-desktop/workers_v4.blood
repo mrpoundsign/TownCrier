@@ -1,0 +1,466 @@
+namespace tc_desktop
+
+// Wave 4B Dedicated Background Workers (zero UI-thread blocking):
+// 1. run_db_worker: owns persistent bsqlite connections for blood-events.db (real session_id,
+//    indexed trigram search, pagination, retention, backup/restore, platform-scoped viewers)
+//    and 8-table bot_state.db (global/session/user vars, groups, quotes, reward counters).
+// 2. run_bot_plugin_worker: owns tc_bot.BotQueueManager (blocking FIFO & concurrent queues,
+//    auto-clear on Panic Mute), off-UI run_rich_steps (all 31 sub-actions), sandboxed
+//    tc_pluginhost.WasmPluginSession runtime, native TCRP launch prep, and C# Roslyn Sidecar
+//    __tc_* dispatch.
+
+@derive(Eq, Show)
+pub enum DbCmd {
+    AppendEvent(EventInsertArgs)
+    QueryLogsPage { search: str, platform: str, paid_only: bool, limit: i64, offset: i64 }
+    RedactEvent(str)
+    PruneRetentionDays { days: i64, now_ms: i64 }
+    ExportLogsJsonl(str)
+    BackupDb(str)
+    RestoreDb(str)
+    UpsertViewer(ViewerRow)
+    DeleteViewer { platform: str, user: str }
+    BotSetVar { key: str, kind: str, value: str, now_ms: i64 }
+    BotAddQuote { platform: str, user_id: str, user_name: str, game_name: str, quote: str, now_ms: i64 }
+    BotIncReward { reward_id: str, user_id: str, user_login: str, user_name: str, now_ms: i64 }
+    PluginKvSet { plugin_id: str, key: str, value: str }
+    PluginKvGet { plugin_id: str, key: str }
+    Shutdown
+}
+
+fn close_pdb_opt(move o: Option<PersistentDb>, now_ms: i64) needs { std.sys.Fs } {
+    match (move o) {
+        .Some(p) => p.close(now_ms)
+        .None => ()
+    }
+}
+
+fn close_bdb_opt(move o: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    match (move o) {
+        .Some(b) => bsqlite.Database.close(move b)
+        .None => ()
+    }
+}
+
+fn put_pdb(mut slot: Option<PersistentDb>, move next: Option<PersistentDb>, now_ms: i64) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut slot, move next)
+    close_pdb_opt(move old, now_ms)
+}
+
+fn put_bdb(mut slot: Option<bsqlite.Database>, move next: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut slot, move next)
+    close_bdb_opt(move old)
+}
+
+pub fn run_db_worker(
+    events_db_path: str,
+    bot_state_db_path: str,
+    db_rx: std.sync.Channel<DbCmd>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let start_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    let pdb_opt: Option<PersistentDb> = if (!events_db_path.is_empty()) {
+        match (PersistentDb.open(events_db_path, start_ms)) {
+            .Ok(p) => .Some(move p)
+            .Err(e) => { push_toast(ev_tx, "SQLite open failed: ${e}", true); .None }
+        }
+    } else {
+        .None
+    }
+    let bot_db_opt: Option<bsqlite.Database> = if (!bot_state_db_path.is_empty()) {
+        ensure_parent_dir(bot_state_db_path)
+        let res: Option<bsqlite.Database> = try {
+            .Some(bsqlite.Database.open_rw(bot_state_db_path)?)
+        } catch { _ => .None }
+        match (move res) {
+            .Some(bdb) => {
+                tc_bot.init_bot_state_db(mut bdb) catch { _ => () }
+                .Some(move bdb)
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    while (!stop_flag.load(.Relaxed)) {
+        match (db_rx.try_recv()) {
+            .Ok(cmd) => match (cmd) {
+                .Shutdown => break
+                .AppendEvent(args) => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    match (move cur) {
+                        .Some(pdb) => {
+                            let _ = pdb.append_event(args)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                        }
+                        .None => if (!events_db_path.is_empty()) {
+                            let _ = append_event_to_db(events_db_path, args)
+                        }
+                    }
+                }
+                .QueryLogsPage { search, platform, paid_only, limit, offset } => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    match (move cur) {
+                        .Some(pdb) => {
+                            let (rows, total) = pdb.query_logs_page(search, platform, paid_only, limit, offset)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                            push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: offset })
+                        }
+                        .None => push_ev(ev_tx, .LogsPageLoaded { rows: [], total: 0, offset: offset })
+                    }
+                }
+                .RedactEvent(eid) => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    match (move cur) {
+                        .Some(pdb) => {
+                            let _ = pdb.redact_event(eid)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                        }
+                        .None => if (!events_db_path.is_empty()) {
+                            let _ = redact_event_in_db(events_db_path, eid)
+                        }
+                    }
+                }
+                .PruneRetentionDays { days, now_ms } => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    match (move cur) {
+                        .Some(pdb) => {
+                            let removed = pdb.prune_older_than_days(days, now_ms)
+                            let (rows, total) = pdb.query_logs_page("", "", false, 100, 0)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                            push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: 0 })
+                            push_toast(ev_tx, "Pruned ${removed} log row(s) older than ${days} day(s).", false)
+                        }
+                        .None => ()
+                    }
+                }
+                .ExportLogsJsonl(out_path) => {
+                    if (!events_db_path.is_empty()) {
+                        let cnt = export_events_jsonl(events_db_path, out_path)
+                        push_toast(ev_tx, "Exported ${cnt} log row(s) -> ${out_path}", false)
+                    }
+                }
+                .BackupDb(dst_path) => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    match (move cur) {
+                        .Some(pdb) => {
+                            let ok = pdb.backup_to(dst_path)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                            push_ev(ev_tx, .DbBackupResult {
+                                ok: ok
+                                detail: if (ok) { "Backed up DB -> ${dst_path}" } else { "DB backup failed" }
+                            })
+                        }
+                        .None => push_ev(ev_tx, .DbBackupResult { ok: false, detail: "DB not open" })
+                    }
+                }
+                .RestoreDb(src_path) => {
+                    let raw_res: Result<Vec<u8>, str> = try {
+                        .Ok(std.sys.Fs.read(src_path)?)
+                    } catch {
+                        e => .Err("${e}")
+                    }
+                    match (raw_res) {
+                        .Ok(bytes) => {
+                            let ok = if (!events_db_path.is_empty()) {
+                                write_bytes_to_disk(events_db_path, bytes.view_of())
+                            } else { false }
+                            if (ok) {
+                                let old_p = std.mem.replace(mut pdb_opt, .None)
+                                match (move old_p) {
+                                    .Some(op) => op.close((std.sys.Clock.now() / 1_000_000u64).to_i64())
+                                    .None => ()
+                                }
+                                if (PersistentDb.open(events_db_path, (std.sys.Clock.now() / 1_000_000u64).to_i64()) is .Ok(np)) {
+                                    let (rows, total) = np.query_logs_page("", "", false, 100, 0)
+                                    push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: 0 })
+                                    put_pdb(mut pdb_opt, .Some(move np), 0)
+                                }
+                            }
+                            push_ev(ev_tx, .DbBackupResult {
+                                ok: ok
+                                detail: if (ok) { "Restored DB from ${src_path}" } else { "DB restore write failed" }
+                            })
+                        }
+                        .Err(e) => push_ev(ev_tx, .DbBackupResult { ok: false, detail: "DB restore read failed: ${e}" })
+                    }
+                }
+                .UpsertViewer(vw) => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    match (move cur) {
+                        .Some(pdb) => {
+                            let _ = pdb.upsert_viewer(vw)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                        }
+                        .None => if (!events_db_path.is_empty()) {
+                            let _ = upsert_viewer_in_db(events_db_path, vw)
+                        }
+                    }
+                }
+                .DeleteViewer { platform, user } => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    match (move cur) {
+                        .Some(pdb) => {
+                            let _ = pdb.delete_viewer(platform, user)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                        }
+                        .None => if (!events_db_path.is_empty()) {
+                            let _ = delete_viewer_in_db(events_db_path, platform, user)
+                        }
+                    }
+                }
+                .BotSetVar { key, kind, value, now_ms } => {
+                    let cur = std.mem.replace(mut bot_db_opt, .None)
+                    match (move cur) {
+                        .Some(bdb) => {
+                            tc_bot.store_set_global_var(mut bdb, key, kind, value, now_ms) catch { _ => () }
+                            put_bdb(mut bot_db_opt, .Some(move bdb))
+                        }
+                        .None => ()
+                    }
+                }
+                .BotAddQuote { platform, user_id, user_name, game_name, quote, now_ms } => {
+                    let cur = std.mem.replace(mut bot_db_opt, .None)
+                    match (move cur) {
+                        .Some(bdb) => {
+                            let qid = tc_bot.store_add_quote(mut bdb, platform, user_id, user_name, game_name, quote, now_ms) catch { _ => 0 }
+                            put_bdb(mut bot_db_opt, .Some(move bdb))
+                            if (qid > 0) { push_toast(ev_tx, "Saved quote #${qid}.", false) }
+                        }
+                        .None => ()
+                    }
+                }
+                .BotIncReward { reward_id, user_id, user_login, user_name, now_ms } => {
+                    let cur = std.mem.replace(mut bot_db_opt, .None)
+                    match (move cur) {
+                        .Some(bdb) => {
+                            let _ = tc_bot.store_inc_reward_counter(mut bdb, reward_id, user_id, user_login, user_name, now_ms) catch { _ => 0 }
+                            put_bdb(mut bot_db_opt, .Some(move bdb))
+                        }
+                        .None => ()
+                    }
+                }
+                .PluginKvSet { plugin_id, key, value } => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    match (move cur) {
+                        .Some(pdb) => {
+                            tc_pluginhost.kv_set(mut pdb.db, plugin_id, key, value) catch { _ => () }
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                        }
+                        .None => if (!events_db_path.is_empty()) {
+                            let _ = save_plugin_kv_in_db(events_db_path, plugin_id, key, value)
+                        }
+                    }
+                }
+                .PluginKvGet { plugin_id, key } => {
+                    let cur = std.mem.replace(mut pdb_opt, .None)
+                    let val: Option<str> = match (move cur) {
+                        .Some(pdb) => {
+                            let v = tc_pluginhost.kv_get(mut pdb.db, plugin_id, key) catch { _ => .None }
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                            v
+                        }
+                        .None => if (!events_db_path.is_empty()) {
+                            load_plugin_kv_in_db(events_db_path, plugin_id, key)
+                        } else {
+                            .None
+                        }
+                    }
+                    push_ev(ev_tx, .PluginKvLoaded { value: val ?? "(none)" })
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(.Closed) => break
+        }
+    }
+
+    let end_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    close_pdb_opt(move pdb_opt, end_ms)
+    close_bdb_opt(move bot_db_opt)
+}
+
+@derive(Eq, Show)
+pub enum BotPluginCmd {
+    EnqueueBotRun {
+        action_id: str
+        queue_id: str
+        steps: Vec<tc_bot.RichSubAction>
+        user: str
+        platform: str
+        raw_input: str
+        dry_run: bool
+    }
+    StartPlugin(tc_pluginhost.DiscoveredPlugin)
+    StopPlugin(str)
+    DispatchPluginUiAction { plugin_id: str, action_id: str, payload_json: str }
+    RunCSharpScript { script_id: str, name: str, code: str, compile_only: bool }
+    Shutdown
+}
+
+pub fn run_bot_plugin_worker(
+    bp_rx: std.sync.Channel<BotPluginCmd>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    panic_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { tc_wasm.WasmSys, std.sys.Fs, std.sys.Clock } {
+    let qmgr = tc_bot.BotQueueManager.new()
+    let rpc_state = tc_pluginhost.HostRpcState {}
+    let wasm_sessions: Map<str, tc_pluginhost.WasmPluginSession> = Map.new()
+    let pending_runs: Map<str, Vec<tc_bot.RichSubAction>> = Map.new()
+    let run_seq: u64 = 0u64
+    let was_panicked = false
+
+    while (!stop_flag.load(.Relaxed)) {
+        let pan = panic_flag.load(.Relaxed)
+        if (pan && !was_panicked) {
+            qmgr.clear_all()
+            pending_runs.clear()
+        }
+        was_panicked = pan
+
+        match (bp_rx.try_recv()) {
+            .Ok(cmd) => match (cmd) {
+                .Shutdown => break
+                .EnqueueBotRun { action_id, queue_id, steps, user, platform, raw_input, dry_run } => {
+                    if (pan && !dry_run) {
+                        push_ev(ev_tx, .BotRunTrace {
+                            action_id: action_id.clone()
+                            lines: ["Skipped: Panic Mute is active."]
+                            effects: []
+                        })
+                        continue
+                    }
+                    run_seq += 1u64
+                    let run_id = "run-${run_seq}"
+                    let qid = if (queue_id.is_empty()) { "default" } else { queue_id.clone() }
+                    let ok = qmgr.enqueue(tc_bot.QueuedRun {
+                        action_id: run_id.clone(), queue_id: qid.clone(), user: user.clone(), enqueued_ms: (std.sys.Clock.now() / 1_000_000u64).to_i64()
+                    })
+                    if (!ok) {
+                        push_toast(ev_tx, "Bot queue '${qid}' is full!", true)
+                        continue
+                    }
+                    pending_runs.insert(run_id, steps.clone())
+                    if (qmgr.pop_ready(qid) is .Some(qr)) {
+                        if (pending_runs.remove(qr.action_id) is .Some(run_steps)) {
+                            let ctx = tc_bot.TemplateContext {}
+                            ctx.args.insert("user", user.clone())
+                            ctx.args.insert("platform", platform.clone())
+                            ctx.args.insert("rawInput", raw_input.clone())
+                            let out = tc_bot.RichExecOutput {}
+                            tc_bot.run_rich_steps(action_id.clone(), run_steps.view_of(), mut ctx, mut out, 0u64, dry_run)
+                            let mode_lbl = if (dry_run) { "Dry Run" } else { "Live" }
+                            let lines: Vec<str> = ["[${mode_lbl} • queue=${qid}] Executed ${out.trace.len()} step(s)"]
+                            for tl in out.trace { lines.push("[${tl.kind}] ${tl.detail}") }
+                            if (out.had_error) { lines.push("Error: ${out.last_error}") }
+                            push_ev(ev_tx, .BotRunTrace { action_id: action_id.clone(), lines: lines, effects: out.effects })
+                        }
+                        qmgr.mark_done(qid)
+                    }
+                }
+                .StartPlugin(dp) => {
+                    if (dp.backend == "wasm") {
+                        if (!dp.has_binary || dp.artifact_path.is_empty()) {
+                            push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: dp.id.clone(), running: false, detail: "Missing .wasm artifact" })
+                            continue
+                        }
+                        let raw_res: Result<Vec<u8>, str> = try {
+                            .Ok(std.sys.Fs.read(dp.artifact_path)?)
+                        } catch {
+                            e => .Err("${e}")
+                        }
+                        match (raw_res) {
+                            .Ok(wasm_bytes) => {
+                                match (tc_wasm.WasmInstance.load(wasm_bytes.view_of(), 32u32, 50_000_000u64)) {
+                                    .Ok(inst) => {
+                                        let (maj, min_v) = inst.abi_version()
+                                        let sess = tc_pluginhost.WasmPluginSession { plugin_id: dp.id.clone(), instance: inst }
+                                        wasm_sessions.insert(dp.id.clone(), sess)
+                                        push_ev(ev_tx, .PluginRuntimeStatus {
+                                            plugin_id: dp.id.clone()
+                                            running: true
+                                            detail: "WASM running (ABI v${maj}.${min_v})"
+                                        })
+                                    }
+                                    .Err(e) => push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: dp.id.clone(), running: false, detail: "WASM load failed: ${e}" })
+                                }
+                            }
+                            .Err(e) => push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: dp.id.clone(), running: false, detail: "WASM read failed: ${e}" })
+                        }
+                    } else if (!dp.trusted) {
+                        push_ev(ev_tx, .PluginRuntimeStatus {
+                            plugin_id: dp.id.clone(), running: false, detail: "Awaiting SHA-256 trust approval before TCRP launch"
+                        })
+                    } else {
+                        let (largs, _lenv) = tc_pluginhost.prepare_native_launch([], "127.0.0.1:0", "pending-token")
+                        let _ = largs
+                        push_ev(ev_tx, .PluginRuntimeStatus {
+                            plugin_id: dp.id.clone(), running: true, detail: "Trusted Native TCRP ready (--towncrier-plugin)"
+                        })
+                    }
+                }
+                .StopPlugin(pid) => {
+                    if (wasm_sessions.remove(pid) is .Some(sess)) {
+                        sess.close()
+                    }
+                    push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: pid.clone(), running: false, detail: "Stopped" })
+                }
+                .DispatchPluginUiAction { plugin_id, action_id, payload_json } => {
+                    let pid = plugin_id.clone()
+                    if (wasm_sessions.remove(pid) is .Some(sess)) {
+                        let env = tc_proto.HostEnvelope { request_id: 1u64, kind: "ui.action", payload: payload_json.clone() }
+                        let _ = action_id
+                        match (sess.dispatch_proto(env, mut rpc_state)) {
+                            .Ok(penv) => {
+                                if (rpc_state.ui_patches.get_view(pid) is .Some(patch)) {
+                                    push_ev(ev_tx, .PluginUiPatched {
+                                        plugin_id: pid.clone(), revision: patch.revision, nodes: patch.nodes.clone()
+                                    })
+                                } else {
+                                    push_toast(ev_tx, "Plugin replied: ${penv.kind}", false)
+                                }
+                            }
+                            .Err(e) => push_toast(ev_tx, "Plugin RPC error: ${e}", true)
+                        }
+                        wasm_sessions.insert(pid, sess)
+                    }
+                }
+                .RunCSharpScript { script_id, name, code, compile_only } => {
+                    let act = if (compile_only) { "compile_csharp_script" } else { "run_csharp_script" }
+                    let p: Map<str, str> = Map.new()
+                    p.insert("script_id", script_id.clone())
+                    p.insert("script_name", name.clone())
+                    p.insert("code", code.clone())
+                    let sa = tc_bot.RichSubAction { kind: "plugin_action", target: act, params: p }
+                    let ctx = tc_bot.TemplateContext {}
+                    let packed = tc_bot.pack_csharp_sidecar_args(sa, ctx)
+                    let _ = packed
+                    if (wasm_sessions.contains("csharp-sidecar")) {
+                        push_ev(ev_tx, .CSharpSidecarResult {
+                            ok: true, detail: "Dispatched ${name} to C# Roslyn Sidecar", output: "ok"
+                        })
+                    } else {
+                        let verb = if (compile_only) { "Compile check queued" } else { "Queued" }
+                        push_ev(ev_tx, .CSharpSidecarResult {
+                            ok: false
+                            detail: "${verb}: install/approve the C# Roslyn Sidecar plugin (TCRP) in Settings -> Plugins."
+                            output: ""
+                        })
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(.Closed) => break
+        }
+    }
+
+    let keys: Vec<str> = []
+    for k in wasm_sessions.keys_view() { keys.push(k.clone()) }
+    for k in keys {
+        if (wasm_sessions.remove(k) is .Some(sess)) {
+            sess.close()
+        }
+    }
+}

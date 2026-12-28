@@ -1,0 +1,281 @@
+namespace tc_pluginhost
+
+// Shared dual-backend Plugin Host RPC dispatcher & session wrappers:
+// - Native Subprocess (`TCRP` 12-byte preamble + constant-time bearer token + `--towncrier-plugin`)
+// - Sandboxed WASM (`tc_wasm.WasmInstance` with `_initialize`, `tc_abi_version`, `tc_dispatch`, `tc_host_call`)
+// Both backends invoke the exact same `dispatch_host_rpc(...)` surface!
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if (ab.len() != bb.len()) { return false }
+    let diff: u8 = 0u8
+    for i in 0..ab.len() {
+        diff = diff | (ab[i] ^ bb[i])
+    }
+    diff == 0u8
+}
+
+pub fn prepare_native_launch(extra_args: [str], ipc_addr: str, token: str) -> (Vec<str>, Vec<str>) {
+    let args: Vec<str> = ["--towncrier-plugin"]
+    for a in extra_args { args.push(a.clone()) }
+    let env: Vec<str> = [
+        "TOWNCRIER_IPC_ADDR=${ipc_addr}"
+        "TOWNCRIER_IPC_TOKEN=${token}"
+    ]
+    (args, env)
+}
+
+pub fn verify_native_preamble(raw: [u8], expected_token: str) -> Result<(u16, u16), str> {
+    let (maj, min_m, tok, _cons) = tc_proto.tcrp_decode_preamble(raw) catch {
+        err => return .Err("bad TCRP preamble: ${err}")
+    }
+    if (!constant_time_eq(tok, expected_token)) {
+        return .Err("TCRP bearer token mismatch")
+    }
+    if (maj != tc_proto.PLUGIN_ABI_VERSION.to_u16()) {
+        return .Err("unsupported plugin ABI major version ${maj}")
+    }
+    .Ok((maj, min_m))
+}
+
+@derive(Eq, Show)
+pub struct HostRpcRequest {
+    pub method: str = ""
+    pub plugin_id: str = ""
+    pub payload_json: str = "{}"
+}
+
+@derive(Eq, Show)
+pub struct HostRpcReply {
+    pub ok: bool = true
+    pub data_json: str = "{}"
+    pub error: str = ""
+}
+
+pub struct HostRpcState {
+    pub bot_vars: Map<str, str> = Map.new()
+    pub kv: Map<str, str> = Map.new()
+    pub secrets: Map<str, str> = Map.new()
+    pub ui_patches: Map<str, tc_proto.UIPatchBatch> = Map.new()
+    pub spoken_queue: Vec<str> = []
+    pub chat_outbox: Vec<(str, str)> = []
+    pub mod_actions: Vec<str> = []
+    pub emitted_triggers: Vec<str> = []
+    pub run_actions: Vec<str> = []
+    pub obs_requests: Vec<str> = []
+    pub http_checked_urls: Vec<str> = []
+    pub allow_private_http: bool = false
+}
+
+fn jstr(cur: std.json.Cursor, k: str) -> str {
+    try { cur.field(k)?.as_str()? } catch { _ => "" }
+}
+
+fn jescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == '"') { out.push_str("\\\"") }
+        else if (b == '\\') { out.push_str("\\\\") }
+        else if (b == '\n') { out.push_str("\\n") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn dispatch_host_rpc(mut st: HostRpcState, req: HostRpcRequest) -> HostRpcReply {
+    let cur = std.json.Cursor.new(std.bytes.of_str(req.payload_json).view_of())
+    let m = req.method
+    if (m == "tts.speak") {
+        let txt = jstr(cur, "text")
+        st.spoken_queue.push(txt)
+        return HostRpcReply { ok: true, data_json: "{\"queued\":true}" }
+    }
+    if (m == "chat.send") {
+        let plat = jstr(cur, "platform")
+        let txt = jstr(cur, "text")
+        st.chat_outbox.push((plat, txt))
+        return HostRpcReply { ok: true, data_json: "{\"sent\":true}" }
+    }
+    if (m == "chat.moderate") {
+        st.mod_actions.push(req.payload_json.clone())
+        return HostRpcReply { ok: true, data_json: "{\"ok\":true}" }
+    }
+    if (m == "bot.var_get") {
+        let k = jstr(cur, "name")
+        let v = st.bot_vars.lookup(k) ?? ""
+        return HostRpcReply { ok: true, data_json: "{\"value\":\"${jescape(v)}\"}" }
+    }
+    if (m == "bot.var_set") {
+        let k = jstr(cur, "name")
+        let v = jstr(cur, "value")
+        st.bot_vars.insert(k, v)
+        return HostRpcReply { ok: true, data_json: "{\"ok\":true}" }
+    }
+    if (m == "bot.var_list") {
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        let keys = st.bot_vars.keys_view()
+        for i in 0..keys.len() {
+            if (i > 0) { out.push_byte(',') }
+            out.push_byte('"')
+            out.push_str(jescape(keys[i]))
+            out.push_byte('"')
+        }
+        out.push_byte(']')
+        let keys_json = out.to_str() ?? "[]"
+        return HostRpcReply { ok: true, data_json: "{\"keys\":${keys_json}}" }
+    }
+    if (m == "kv.get") {
+        let rk = jstr(cur, "key")
+        let k = "${req.plugin_id}:${rk}"
+        let v = st.kv.lookup(k) ?? ""
+        return HostRpcReply { ok: true, data_json: "{\"value\":\"${jescape(v)}\"}" }
+    }
+    if (m == "kv.set") {
+        let rk = jstr(cur, "key")
+        let k = "${req.plugin_id}:${rk}"
+        let v = jstr(cur, "value")
+        st.kv.insert(k, v)
+        return HostRpcReply { ok: true, data_json: "{\"ok\":true}" }
+    }
+    if (m == "kv.delete") {
+        let rk = jstr(cur, "key")
+        let k = "${req.plugin_id}:${rk}"
+        let _ = st.kv.remove(k)
+        return HostRpcReply { ok: true, data_json: "{\"ok\":true}" }
+    }
+    if (m == "kv.list_prefix") {
+        let rp = jstr(cur, "prefix")
+        let pfx = "${req.plugin_id}:${rp}"
+        let strip_len = "${req.plugin_id}:".len()
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        let cnt: u64 = 0u64
+        for full_k in st.kv.keys_view() {
+            if (full_k.starts_with(pfx)) {
+                if (cnt > 0u64) { out.push_byte(',') }
+                let short_k = full_k[strip_len..full_k.len()].clone()
+                out.push_byte('"')
+                out.push_str(jescape(short_k))
+                out.push_byte('"')
+                cnt += 1u64
+            }
+        }
+        out.push_byte(']')
+        let ks_json = out.to_str() ?? "[]"
+        return HostRpcReply { ok: true, data_json: "{\"keys\":${ks_json}}" }
+    }
+    if (m == "bot.emit_trigger") {
+        st.emitted_triggers.push(jstr(cur, "event"))
+        return HostRpcReply { ok: true, data_json: "{\"emitted\":true}" }
+    }
+    if (m == "bot.run_action") {
+        st.run_actions.push(jstr(cur, "action_id"))
+        return HostRpcReply { ok: true, data_json: "{\"queued\":true}" }
+    }
+    if (m == "obs.request") {
+        st.obs_requests.push(jstr(cur, "request_type"))
+        return HostRpcReply { ok: true, data_json: "{\"ok\":true}" }
+    }
+    if (m == "http.request") {
+        let url = jstr(cur, "url")
+        let check = tc_core_utils.validate_outbound_url(url, st.allow_private_http) catch {
+            _ => return HostRpcReply { ok: false, error: "SSRF blocked URL: ${url}" }
+        }
+        st.http_checked_urls.push(check)
+        return HostRpcReply { ok: true, data_json: "{\"allowed\":true}" }
+    }
+    if (m == "secrets.get") {
+        let rk = jstr(cur, "key")
+        let k = "${req.plugin_id}:${rk}"
+        let v = st.secrets.lookup(k) ?? ""
+        return HostRpcReply { ok: true, data_json: "{\"value\":\"${jescape(v)}\"}" }
+    }
+    if (m == "secrets.set") {
+        let rk = jstr(cur, "key")
+        let k = "${req.plugin_id}:${rk}"
+        let v = jstr(cur, "value")
+        st.secrets.insert(k, v)
+        return HostRpcReply { ok: true, data_json: "{\"ok\":true}" }
+    }
+    if (m == "ui.patch") {
+        let title = jstr(cur, "title")
+        let body = jstr(cur, "body")
+        let nodes: Vec<tc_proto.UINode> = []
+        if (!title.is_empty()) {
+            nodes.push(tc_proto.UINode { key: "title", kind: "text", label: title })
+        }
+        if (!body.is_empty()) {
+            nodes.push(tc_proto.UINode { key: "body", kind: "text", label: body })
+        }
+        st.ui_patches.insert(req.plugin_id.clone(), tc_proto.UIPatchBatch {
+            revision: 1u64
+            plugin_id: req.plugin_id.clone()
+            nodes: nodes
+        })
+        return HostRpcReply { ok: true, data_json: "{\"patched\":true}" }
+    }
+    HostRpcReply { ok: false, error: "unknown host RPC: ${m}" }
+}
+
+pub struct WasmPluginSession {
+    pub plugin_id: str
+    pub instance: tc_wasm.WasmInstance
+}
+
+pub fn WasmPluginSession.dispatch_proto(
+    sess: WasmPluginSession,
+    env: tc_proto.HostEnvelope,
+    mut rpc_state: HostRpcState,
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys } {
+    let wire = tc_proto.HostEnvelope.encode(env)
+    let raw_resp = sess.instance.dispatch(wire.view_of()) { hreq =>
+        let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
+            _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse { ok: false, error_msg: "bad PluginEnvelope" })
+        }
+        let reply = dispatch_host_rpc(mut rpc_state, HostRpcRequest {
+            method: pen.kind
+            plugin_id: sess.plugin_id.clone()
+            payload_json: pen.payload
+        })
+        tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse {
+            ok: reply.ok, payload: reply.data_json, error_msg: reply.error
+        })
+    }?
+    let decoded = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
+        err => return .Err("decode PluginEnvelope failed: ${err}")
+    }
+    .Ok(decoded)
+}
+
+pub fn WasmPluginSession.close(mut sess: WasmPluginSession) needs { tc_wasm.WasmSys } {
+    sess.instance.close()
+}
+
+test "native TCRP preamble verify and shared host RPCs (incl. SSRF, kv prefix, ui.patch)" {
+    let pre = tc_proto.tcrp_encode_preamble(1u16, 0u16, "tok-xyz")?
+    assert verify_native_preamble(pre.view_of(), "tok-xyz") == .Ok((1u16, 0u16))
+    assert verify_native_preamble(pre.view_of(), "tok-bad") is .Err(_)
+
+    let (args, env) = prepare_native_launch(["--debug"], "127.0.0.1:9999", "tok-xyz")
+    assert args == ["--towncrier-plugin", "--debug"]
+    assert env[0] == "TOWNCRIER_IPC_ADDR=127.0.0.1:9999"
+    assert env[1] == "TOWNCRIER_IPC_TOKEN=tok-xyz"
+
+    let st = HostRpcState {}
+    assert dispatch_host_rpc(mut st, HostRpcRequest { method: "tts.speak", plugin_id: "p1", payload_json: "{\"text\":\"hi\"}" }).ok
+    assert st.spoken_queue == ["hi"]
+    assert dispatch_host_rpc(mut st, HostRpcRequest { method: "bot.var_set", plugin_id: "p1", payload_json: "{\"name\":\"cnt\",\"value\":\"5\"}" }).ok
+    assert dispatch_host_rpc(mut st, HostRpcRequest { method: "bot.var_get", plugin_id: "p1", payload_json: "{\"name\":\"cnt\"}" }).data_json.contains("\"5\"")
+    assert dispatch_host_rpc(mut st, HostRpcRequest { method: "kv.set", plugin_id: "p1", payload_json: "{\"key\":\"a/1\",\"value\":\"v1\"}" }).ok
+    assert dispatch_host_rpc(mut st, HostRpcRequest { method: "kv.set", plugin_id: "p1", payload_json: "{\"key\":\"b/1\",\"value\":\"v2\"}" }).ok
+    let lp = dispatch_host_rpc(mut st, HostRpcRequest { method: "kv.list_prefix", plugin_id: "p1", payload_json: "{\"prefix\":\"a/\"}" })
+    assert lp.data_json.contains("a/1") && !lp.data_json.contains("b/1")
+    // SSRF guard blocks metadata IP
+    assert !dispatch_host_rpc(mut st, HostRpcRequest { method: "http.request", plugin_id: "p1", payload_json: "{\"url\":\"http://169.254.169.254/latest/meta-data/\"}" }).ok
+    // UI patch
+    assert dispatch_host_rpc(mut st, HostRpcRequest { method: "ui.patch", plugin_id: "p1", payload_json: "{\"title\":\"My Plugin\",\"body\":\"Hello\"}" }).ok
+    assert st.ui_patches.contains("p1")
+}

@@ -26,6 +26,7 @@ Workspace {
         "tc-secrets"
         "tc-proc"
         "tc-models"
+        "tc-wasm"
         "tc-desktop"
         "tc-parity"
     ]
