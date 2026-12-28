@@ -50,6 +50,9 @@ Package {
             "tc_win_shell_maximize"
             "tc_win_shell_get_geometry"
             "tc_win_shell_stop"
+            "tc_win_clipboard_set"
+            "tc_win_open_url"
+            "tc_win_launch_self"
         ]
         linux: Link {
             c_sources: ["sherpa_bridge.c", "win_audio.c", "win_shell.c"]

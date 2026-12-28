@@ -66,6 +66,8 @@ pub struct HostRpcState {
     pub obs_requests: Vec<str> = []
     pub http_checked_urls: Vec<str> = []
     pub allow_private_http: bool = false
+    pub overlay_events: Vec<(str, str, str)> = []
+    pub host_theme_json: str = "{}"
 }
 
 fn jstr(cur: std.json.Cursor, k: str) -> str {
@@ -217,6 +219,19 @@ pub fn dispatch_host_rpc(mut st: HostRpcState, req: HostRpcRequest) -> HostRpcRe
         })
         return HostRpcReply { ok: true, data_json: "{\"patched\":true}" }
     }
+    if (m == "overlay.broadcast") {
+        let ev_name = jstr(cur, "event_name")
+        if (ev_name.is_empty()) { ev_name = jstr(cur, "event") }
+        let payload = jstr(cur, "json_payload")
+        if (payload.is_empty()) { payload = jstr(cur, "payload") }
+        if (payload.is_empty()) { payload = "{}" }
+        st.overlay_events.push((req.plugin_id.clone(), ev_name, payload))
+        return HostRpcReply { ok: true, data_json: "{\"broadcast\":true}" }
+    }
+    if (m == "overlay.get_theme") {
+        let theme = if (st.host_theme_json.is_empty()) { "{}" } else { st.host_theme_json.clone() }
+        return HostRpcReply { ok: true, data_json: theme }
+    }
     HostRpcReply { ok: false, error: "unknown host RPC: ${m}" }
 }
 
@@ -248,6 +263,37 @@ pub fn WasmPluginSession.dispatch_proto(
         err => return .Err("decode PluginEnvelope failed: ${err}")
     }
     .Ok(decoded)
+}
+
+pub fn WasmPluginSession.dispatch_overlay_action(
+    sess: WasmPluginSession,
+    widget_id: str,
+    action_key: str,
+    values_json: str,
+    mut rpc_state: HostRpcState,
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys } {
+    let vals = if (values_json.trim().is_empty()) { "{}" } else { values_json.clone() }
+    let payload = "{\"widget_id\":\"${jescape(widget_id)}\",\"action_key\":\"${jescape(action_key)}\",\"values\":${vals}}"
+    sess.dispatch_proto(tc_proto.HostEnvelope {
+        request_id: 2u64
+        kind: "overlay.action"
+        payload: payload
+    }, mut rpc_state)
+}
+
+pub fn WasmPluginSession.dispatch_overlay_style_changed(
+    sess: WasmPluginSession,
+    widget_id: str,
+    style_json: str,
+    mut rpc_state: HostRpcState,
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys } {
+    let sj = if (style_json.trim().is_empty()) { "{}" } else { style_json.clone() }
+    let payload = "{\"widget_id\":\"${jescape(widget_id)}\",\"style\":${sj}}"
+    sess.dispatch_proto(tc_proto.HostEnvelope {
+        request_id: 3u64
+        kind: "overlay.style_changed"
+        payload: payload
+    }, mut rpc_state)
 }
 
 pub fn WasmPluginSession.close(mut sess: WasmPluginSession) needs { tc_wasm.WasmSys } {

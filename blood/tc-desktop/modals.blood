@@ -103,6 +103,130 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         .CancelConfirm, .ConfirmPending,
     )
 
+    // Interactive HSV/RGB + Alpha Color Picker Modal
+    tc_kit.modal(mut v, "dlg_color_picker", s.color_picker_open, "Color Picker — ${s.color_picker_label}", 460.0, .CloseColorPicker) { mut v =>
+        let (cr, cg, cb) = tc_kit.hsv_to_rgb(s.color_picker_h, s.color_picker_s, s.color_picker_v)
+        let eff_alpha = if (s.color_picker_with_opacity) { ui.clamp01(s.color_picker_opacity / 100.0) } else { 1.0 }
+        let prev_col = ui.Color.srgb(cr, cg, cb, eff_alpha)
+        let prev_st = v.style(ui.Style {
+            bg: .Some(prev_col)
+            border_w: 1.5
+            border: .Some(tc_kit.border_strong())
+            radius: 8.0
+        })
+        v.row("cp_top", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.rect("cp_pv", ui.Box { w: .Fixed { pt: 88.0 }, h: .Fixed { pt: 52.0 }, style: prev_st })
+            v.col("cp_hx", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("hl", "Hex Color (#rrggbb):", muted_st)
+                tc_kit.text_input(mut v, "cp_hex", "#38bdf8", s.color_picker_hex, .Fill) { move t => DesktopMsg.SetColorPickerHex(t) }
+            }
+        }
+        v.text("cp_q_lbl", "Quick Palette:", muted_st)
+        let pal_r1: [str; 8] = ["#0f172a", "#1e293b", "#334155", "#f8fafc", "#38bdf8", "#0ea5e9", "#34d399", "#22c55e"]
+        let pal_r2: [str; 8] = ["#9146ff", "#ff0033", "#53fc18", "#00f2fe", "#f59e0b", "#ef4444", "#bae6fd", "#000000"]
+        v.row("cp_p1", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            for pi in 0..8u64 {
+                let hx = pal_r1[pi].clone()
+                let ps = v.style(ui.Style { bg: .Some(tc_kit.parse_hex_color(hx, tc_kit.sky())), border_w: 1.0, border: .Some(tc_kit.border_strong()), radius: 5.0 })
+                v.row("s1_${pi}", ui.Box.row(0.0).with_w(.Fixed { pt: 44.0 }).with_h(.Fixed { pt: 24.0 }).with_style(ps)) { mut v =>
+                    v.on_click(.SetColorPickerHex(hx))
+                }
+            }
+        }
+        v.row("cp_p2", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            for pi in 0..8u64 {
+                let hx = pal_r2[pi].clone()
+                let ps = v.style(ui.Style { bg: .Some(tc_kit.parse_hex_color(hx, tc_kit.sky())), border_w: 1.0, border: .Some(tc_kit.border_strong()), radius: 5.0 })
+                v.row("s2_${pi}", ui.Box.row(0.0).with_w(.Fixed { pt: 44.0 }).with_h(.Fixed { pt: 24.0 }).with_style(ps)) { mut v =>
+                    v.on_click(.SetColorPickerHex(hx))
+                }
+            }
+        }
+        tc_kit.slider(mut v, "cp_h", "Hue: ${s.color_picker_h.to_i32()} deg", s.color_picker_h, 0.0, 359.0, 1.0, 390.0) { val => DesktopMsg.SetColorPickerHsv { ch: "h", val: val } }
+        tc_kit.slider(mut v, "cp_s", "Saturation: ${s.color_picker_s.to_i32()}%", s.color_picker_s, 0.0, 100.0, 1.0, 390.0) { val => DesktopMsg.SetColorPickerHsv { ch: "s", val: val } }
+        tc_kit.slider(mut v, "cp_v", "Brightness: ${s.color_picker_v.to_i32()}%", s.color_picker_v, 0.0, 100.0, 1.0, 390.0) { val => DesktopMsg.SetColorPickerHsv { ch: "v", val: val } }
+        v.row("cp_rgb", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.slider(mut v, "cp_r", "R: ${cr}", cr.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => DesktopMsg.SetColorPickerRgb { ch: "r", val: val } }
+            tc_kit.slider(mut v, "cp_g", "G: ${cg}", cg.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => DesktopMsg.SetColorPickerRgb { ch: "g", val: val } }
+            tc_kit.slider(mut v, "cp_b", "B: ${cb}", cb.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => DesktopMsg.SetColorPickerRgb { ch: "b", val: val } }
+        }
+        if (s.color_picker_with_opacity) {
+            tc_kit.slider(mut v, "cp_op", "Opacity: ${s.color_picker_opacity.to_i32()}%", s.color_picker_opacity, 0.0, 100.0, 1.0, 390.0) { val => DesktopMsg.SetColorPickerOpacity(val) }
+        }
+        v.row("cp_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "cp_ok", "Done", .Primary, .Some(.Check), false, .CloseColorPicker)
+        }
+    }
+
+    // Live Log Preset Editor Modal (+ Add Live Log / Edit)
+    tc_kit.modal(mut v, "dlg_llp", s.llp_modal_open, if (s.llp_edit_id.is_empty()) { "Create Live Log View" } else { "Edit Live Log View" }, 520.0, .CloseLiveLogPresetModal) { mut v =>
+        let ed = s.llp_draft
+        tc_kit.text_input(mut v, "llp_nm", "View name (e.g. Twitch Subs Only)", ed.name, .Fill) { move t => DesktopMsg.SetLlpField { field: "name", val: t } }
+        v.row("llp_sess", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("sl", "Session:", body_st)
+            let s_opts: [str; 2] = ["Latest Session", "All Sessions"]
+            tc_kit.segments(mut v, "llp_sm", s_opts, if (ed.session_mode == "all") { 1u64 } else { 0u64 }) { idx =>
+                DesktopMsg.SetLlpField { field: "session_mode", val: if (idx == 1u64) { "all" } else { "latest" } }
+            }
+        }
+        v.row("llp_pl", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("pl", "Platform:", body_st)
+            let p_opts: [str; 5] = ["All", "Twitch", "YouTube", "Kick", "TikTok"]
+            let p_idx: u64 = if (ed.platform == "twitch") { 1u64 } else if (ed.platform == "youtube") { 2u64 } else if (ed.platform == "kick") { 3u64 } else if (ed.platform == "tiktok") { 4u64 } else { 0u64 }
+            tc_kit.segments(mut v, "llp_pm", p_opts, p_idx) { idx =>
+                let pv = if (idx == 1u64) { "twitch" } else if (idx == 2u64) { "youtube" } else if (idx == 3u64) { "kick" } else if (idx == 4u64) { "tiktok" } else { "" }
+                DesktopMsg.SetLlpField { field: "platform", val: pv }
+            }
+        }
+        let ev_types: [str; 10] = ["All Types", "Chat Only", "Alerts Only", "Follows", "Subscriptions", "Cheers / Gifts", "Raids / Hosts", "Redemptions", "Moderation", "Voice (STT)"]
+        let ev_idx: u64 = 0u64
+        for i in 0..10u64 { if (ev_types[i] == ed.event_type) { ev_idx = i } }
+        v.row("llp_et", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("el", "Event Type:", body_st)
+            tc_kit.dropdown(mut v, "llp_etd", ev_types, ev_idx, s.llp_dd_open == "ev", 200.0, .ToggleLlpDd("ev")) { idx =>
+                DesktopMsg.SetLlpField { field: "event_type", val: ev_types[idx].clone() }
+            }
+        }
+        let oc_types: [str; 6] = ["All Statuses", "Spoken Only", "Passed Filters", "Dropped in Queue", "Filtered Out", "Moderation Actions"]
+        let oc_idx: u64 = 0u64
+        for i in 0..6u64 { if (oc_types[i] == ed.outcome) { oc_idx = i } }
+        v.row("llp_oc", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("ol", "Outcome:", body_st)
+            tc_kit.dropdown(mut v, "llp_ocd", oc_types, oc_idx, s.llp_dd_open == "oc", 200.0, .ToggleLlpDd("oc")) { idx =>
+                DesktopMsg.SetLlpField { field: "outcome", val: oc_types[idx].clone() }
+            }
+        }
+        v.row("llp_qs", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.text_input(mut v, "llp_uq", "Filter user...", ed.user_query, .Fill) { move t => DesktopMsg.SetLlpField { field: "user_query", val: t } }
+            tc_kit.text_input(mut v, "llp_tq", "Filter text...", ed.text_query, .Fill) { move t => DesktopMsg.SetLlpField { field: "text_query", val: t } }
+        }
+        v.row("llp_tgs", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.toggle(mut v, "lhb", "Hide Bots", ed.hide_bots, .ToggleLlpBool("hide_bots"))
+            tc_kit.toggle(mut v, "lss", "Summary Bar", ed.show_summary, .ToggleLlpBool("show_summary"))
+            tc_kit.toggle(mut v, "lci", "Send Chat", ed.show_chat_input, .ToggleLlpBool("show_chat_input"))
+            tc_kit.toggle(mut v, "lst", "Show STT", ed.show_stt, .ToggleLlpBool("show_stt"))
+        }
+        tc_kit.slider(mut v, "llp_sc", if (ed.chat_scale <= 0) { "Zoom: Inherit" } else { "Zoom: ${ed.chat_scale}%" }, ed.chat_scale.to_f32(), 0.0, 300.0, 10.0, 220.0) { val => DesktopMsg.SetLlpScale(val) }
+        v.row("llp_ov", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            let sd_opts: [str; 3] = ["Dir: Inherit", "Up", "Down"]
+            let sd_i: u64 = if (ed.scroll_direction == "up") { 1u64 } else if (ed.scroll_direction == "down") { 2u64 } else { 0u64 }
+            tc_kit.segments(mut v, "llp_sd", sd_opts, sd_i) { idx =>
+                DesktopMsg.SetLlpField { field: "scroll_direction", val: if (idx == 1u64) { "up" } else if (idx == 2u64) { "down" } else { "" } }
+            }
+            let gm_opts: [str; 3] = ["Group: Inherit", "On", "Off"]
+            let gm_i: u64 = if (ed.group_messages == "on") { 1u64 } else if (ed.group_messages == "off") { 2u64 } else { 0u64 }
+            tc_kit.segments(mut v, "llp_gm", gm_opts, gm_i) { idx =>
+                DesktopMsg.SetLlpField { field: "group_messages", val: if (idx == 1u64) { "on" } else if (idx == 2u64) { "off" } else { "" } }
+            }
+        }
+        v.row("llp_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "llp_c", "Cancel", .Secondary, .None, false, .CloseLiveLogPresetModal)
+            tc_kit.btn(mut v, "llp_ok", "Save Live Log", .Primary, .Some(.Check), false, .SaveLiveLogPreset)
+        }
+    }
+
     if (!s.toast_msg.is_empty()) {
         tc_kit.toast(mut v, "app_toast", s.toast_msg, s.toast_is_err, .DismissToast)
     }

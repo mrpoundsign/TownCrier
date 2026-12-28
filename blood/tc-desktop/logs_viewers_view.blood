@@ -105,6 +105,163 @@ pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 }
 
 pub fn draw_logs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let sub_labels: [str; 3] = ["Live Logs", "Search & History", "Log Style"]
+    tc_kit.segments(mut v, "log_sub", sub_labels, s.logs_sub_tab) { idx => DesktopMsg.SelectLogsSubTab(idx) }
+    if (s.logs_sub_tab == 0u64) {
+        draw_live_logs_subtab(s, mut v)
+    } else if (s.logs_sub_tab == 2u64) {
+        draw_log_style_subtab(s, mut v)
+    } else {
+        draw_logs_search_history(s, mut v)
+    }
+}
+
+fn draw_live_log_summary_bar(items: [FeedEntry], mut v: ui.View<DesktopMsg>) {
+    let paid_cnt: i64 = 0
+    let sub_cnt: i64 = 0
+    for r in items {
+        if (r.is_paid) { paid_cnt += 1 }
+        if (std.text.ascii_lower_str(r.text).contains("sub")) { sub_cnt += 1 }
+    }
+    tc_kit.well(mut v, "ll_sum", .Fill, 6.0) { mut v =>
+        v.row("sr", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("st", "Events: ${items.len()}  ·  Paid: ${paid_cnt}  ·  Subs: ${sub_cnt}", tc_kit.st_body(mut v))
+        }
+    }
+}
+
+fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let mono_st = tc_kit.st_mono_muted(mut v)
+
+    if (!s.active_live_log_id.is_empty()) {
+        let p = tc_ws.resolve_active_preset(s.live_log_presets.view_of(), s.active_live_log_id)
+        let matched: Vec<FeedEntry> = []
+        for r in s.feed {
+            let item = feed_entry_to_overlay_item(r)
+            if (tc_ws.feed_item_matches_preset(item, p)) {
+                matched.push(r.clone())
+            }
+        }
+        let sum_pos = if (!p.summary_position.is_empty()) { p.summary_position.clone() } else { s.chat_overlay_behavior.summary_position.clone() }
+        let zoom_pct = if (p.chat_scale > 0) { p.chat_scale } else { 100 }
+        let scroll_dn = if (!p.scroll_direction.is_empty()) { p.scroll_direction == "down" } else { s.chat_overlay_behavior.scroll_direction == "down" }
+        let grp_on = if (p.group_messages == "on") { true } else if (p.group_messages == "off") { false } else { s.chat_overlay_behavior.group_messages }
+
+        tc_kit.card(mut v, "ll_active", .Fill, .Fill, 8.0, 12.0) { mut v =>
+            v.row("ll_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.btn(mut v, "ll_bk", "Back", .Secondary, .Some(.ChevronRight), false, .CloseLiveLogView)
+                v.text("ll_t", "${p.name} (${matched.len()})", tc_kit.st_h2(mut v))
+                tc_kit.badge(mut v, "ll_z", "${zoom_pct}%", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                v.space()
+                tc_kit.btn(mut v, "ll_pop", "Pop-Out Window", .Primary, .Some(.Layers), false, .LaunchLiveLogPopout(p.id.clone()))
+            }
+            if (p.show_summary && sum_pos == "top") { draw_live_log_summary_bar(matched.view_of(), mut v) }
+            v.scroll("ll_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                if (matched.len() == 0u64) {
+                    v.text("ll_em", "No events match '${p.name}' yet.", muted_st)
+                } else {
+                    let prev_key = ""
+                    let total = matched.len()
+                    for idx in 0..total {
+                        let ri = if (scroll_dn) { total - 1u64 - idx } else { idx }
+                        let r = matched[ri]
+                        let cur_key = "${r.platform}:${r.user}"
+                        let grouped = grp_on && !r.is_paid && prev_key == cur_key
+                        prev_key = if (r.is_paid) { "" } else { cur_key }
+                        let rst = v.style(ui.Style {
+                            bg: .Some(if (r.is_paid) { tc_kit.paid_row() } else { tc_kit.surface() })
+                            border_w: 1.0
+                            border: .Some(if (r.is_paid) { tc_kit.paid_border().with_alpha(0.55) } else { tc_kit.border_subtle() })
+                            radius: 6.0
+                            pad: ui.Insets.xy(10.0, if (grouped) { 3.0 } else { 5.0 })
+                        })
+                        v.row("lm_${idx}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(rst)) { mut v =>
+                            if (!grouped) {
+                                v.text("tm", r.time_str, mono_st)
+                                tc_kit.badge(mut v, "pl", tc_kit.platform_label(r.platform), tc_kit.platform_color(r.platform), tc_kit.white(), .None, false)
+                                v.text("us", r.user, tc_kit.st_accent(mut v))
+                            }
+                            v.text("tx", r.text, body_st)
+                        }
+                    }
+                }
+            }
+            if (p.show_summary && sum_pos != "top") { draw_live_log_summary_bar(matched.view_of(), mut v) }
+            if (p.show_chat_input) {
+                v.row("ll_in", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.text_input_submit(mut v, "ll_ci", "Send chat message...", s.chat_send_input, .Fill, { move t => DesktopMsg.SetChatSendInput(t) }, .SendChatMessage, .None)
+                    tc_kit.btn(mut v, "ll_sd", "Send", .Primary, .Some(.Play), false, .SendChatMessage)
+                }
+            }
+        }
+        return
+    }
+
+    tc_kit.card(mut v, "ll_list_c", .Fill, .Fill, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "ll_lh", "Saved Live Log Views (${s.live_log_presets.len()})", "Reusable filter presets driving both detached pop-out windows and /overlay/chat") { mut v =>
+            tc_kit.btn(mut v, "ll_add", "Add Live Log", .Primary, .Some(.Plus), false, .OpenNewLiveLogPreset)
+        }
+        v.scroll("ll_cards", ui.Box.col(8.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+            for i in 0..s.live_log_presets.len() {
+                let p = s.live_log_presets[i]
+                let is_obs = s.chat_overlay_behavior.preset_id == p.id
+                let card_st = v.style(ui.Style {
+                    bg: .Some(tc_kit.surface())
+                    border_w: if (is_obs) { 1.5 } else { 1.0 }
+                    border: .Some(if (is_obs) { tc_kit.sky() } else { tc_kit.border_subtle() })
+                    radius: 8.0
+                    pad: ui.Insets.all(12.0)
+                })
+                v.col("llc_${i}", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_style(card_st)) { mut v =>
+                    v.row("top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.text("nm", p.name, tc_kit.st_h2(mut v))
+                        if (is_obs) {
+                            tc_kit.badge(mut v, "obsb", "OBS Chat Overlay", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                        }
+                        v.space()
+                        tc_kit.btn(mut v, "op", "Open View", .Primary, .Some(.Play), false, .OpenLiveLogView(p.id.clone()))
+                        tc_kit.btn(mut v, "po", "Pop-Out", .Secondary, .Some(.Layers), false, .LaunchLiveLogPopout(p.id.clone()))
+                        if (!is_obs) {
+                            tc_kit.btn(mut v, "use", "Use for OBS Chat", .Secondary, .Some(.Check), false, .AssignOverlayChatPreset(p.id.clone()))
+                        }
+                        tc_kit.btn(mut v, "ed", "Edit", .Secondary, .Some(.Sliders), false, .OpenEditLiveLogPreset(i))
+                        if (s.live_log_presets.len() > 1u64) {
+                            tc_kit.btn(mut v, "dl", "", .Danger, .Some(.Trash), false, .DeleteLiveLogPreset(i))
+                        }
+                    }
+                    v.row("pills", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.badge(mut v, "sm", if (p.session_mode == "latest") { "Latest Session" } else { "All Sessions" }, tc_kit.sky_tint(), tc_kit.sky(), .None, false)
+                        let plbl = if (p.platform.is_empty()) { "All Platforms" } else { tc_kit.platform_label(p.platform) }
+                        tc_kit.badge(mut v, "pl", plbl, tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
+                        if (!p.event_type.is_empty() && p.event_type != "All Types") {
+                            tc_kit.badge(mut v, "et", p.event_type, tc_kit.amber_bg(), tc_kit.amber(), .None, false)
+                        }
+                        if (p.hide_bots) { tc_kit.badge(mut v, "hb", "Hide Bots", tc_kit.green_bg(), tc_kit.green_bright(), .None, false) }
+                        if (p.show_summary) { tc_kit.badge(mut v, "ss", "Summary", tc_kit.inset(), tc_kit.muted(), .None, false) }
+                        if (p.show_chat_input) { tc_kit.badge(mut v, "ci", "Send Chat", tc_kit.sky_tint(), tc_kit.sky(), .None, false) }
+                        if (p.show_stt) { tc_kit.badge(mut v, "st", "STT", tc_kit.sky_tint(), tc_kit.sky(), .None, false) }
+                        if (p.chat_scale > 0) { tc_kit.badge(mut v, "sc", "${p.chat_scale}%", tc_kit.inset(), tc_kit.muted(), .None, false) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_log_style_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    tc_kit.card(mut v, "ls_c", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "ls_h", "Desktop Log Appearance", "Mirror the Live Chat OBS Overlay theme inside TownCrier log views") { mut _v => () }
+        tc_kit.toggle(mut v, "ls_mir", "Mirror OBS Live Chat Overlay Style", s.log_use_chat_overlay_style, .ToggleLogUseChatOverlayStyle)
+        v.text("ls_d", "Customize colors, platform badges, row backgrounds, and event highlights inside Settings -> OBS Overlays.", tc_kit.st_muted(mut v))
+        v.row("ls_br", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.btn(mut v, "ls_go", "Open OBS Overlays Studio", .Primary, .Some(.Layers), false, .SelectSettings(.ObsOverlays))
+        }
+    }
+}
+
+fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
     let muted_st = tc_kit.st_muted(mut v)
     let mono_st = tc_kit.st_mono_muted(mut v)

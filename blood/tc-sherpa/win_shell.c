@@ -221,6 +221,79 @@ int32_t tc_win_shell_stop(void) {
     return 1;
 }
 
+int32_t tc_win_clipboard_set(const char *utf8, int32_t len) {
+    if (!utf8 || len < 0) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, len, NULL, 0);
+    if (wlen < 0) return 0;
+    SIZE_T bytes = (SIZE_T)(wlen + 1) * sizeof(WCHAR);
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hmem) return 0;
+    WCHAR *dst = (WCHAR *)GlobalLock(hmem);
+    if (!dst) { GlobalFree(hmem); return 0; }
+    if (wlen > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, utf8, len, dst, wlen);
+    }
+    dst[wlen] = L'\0';
+    GlobalUnlock(hmem);
+    if (!OpenClipboard(NULL)) { GlobalFree(hmem); return 0; }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return 0;
+    }
+    CloseClipboard();
+    return 1;
+}
+
+int32_t tc_win_open_url(const char *utf8, int32_t len) {
+    if (!utf8 || len <= 0) return 0;
+    int is_http = (len > 7 && strncmp(utf8, "http://", 7) == 0);
+    int is_https = (len > 8 && strncmp(utf8, "https://", 8) == 0);
+    if (!is_http && !is_https) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, len, NULL, 0);
+    if (wlen <= 0 || wlen > 4096) return 0;
+    WCHAR *wurl = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(wlen + 1) * sizeof(WCHAR));
+    if (!wurl) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, utf8, len, wurl, wlen);
+    wurl[wlen] = L'\0';
+    HINSTANCE r = ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+    HeapFree(GetProcessHeap(), 0, wurl);
+    return ((intptr_t)r > 32) ? 1 : 0;
+}
+
+int32_t tc_win_launch_self(const char *args_utf8, int32_t len) {
+    WCHAR exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return 0;
+    int awlen = (args_utf8 && len > 0) ? MultiByteToWideChar(CP_UTF8, 0, args_utf8, len, NULL, 0) : 0;
+    if (awlen < 0 || awlen > 2048) return 0;
+    SIZE_T cap = (SIZE_T)n + (SIZE_T)awlen + 16;
+    WCHAR *cmd = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, cap * sizeof(WCHAR));
+    if (!cmd) return 0;
+    cmd[0] = L'"';
+    memcpy(cmd + 1, exe, (SIZE_T)n * sizeof(WCHAR));
+    cmd[1 + n] = L'"';
+    DWORD pos = 2 + n;
+    if (awlen > 0) {
+        cmd[pos++] = L' ';
+        MultiByteToWideChar(CP_UTF8, 0, args_utf8, len, cmd + pos, awlen);
+        pos += (DWORD)awlen;
+    }
+    cmd[pos] = L'\0';
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi);
+    HeapFree(GetProcessHeap(), 0, cmd);
+    if (!ok) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
 #else
 int32_t tc_win_single_instance_acquire(const char *name) { (void)name; return 1; }
 int32_t tc_win_single_instance_release(void) { return 1; }
@@ -238,4 +311,7 @@ int32_t tc_win_shell_get_geometry(int32_t *out_w, int32_t *out_h, int32_t *out_m
     return 0;
 }
 int32_t tc_win_shell_stop(void) { return 1; }
+int32_t tc_win_clipboard_set(const char *utf8, int32_t len) { (void)utf8; (void)len; return 0; }
+int32_t tc_win_open_url(const char *utf8, int32_t len) { (void)utf8; (void)len; return 0; }
+int32_t tc_win_launch_self(const char *args_utf8, int32_t len) { (void)args_utf8; (void)len; return 0; }
 #endif

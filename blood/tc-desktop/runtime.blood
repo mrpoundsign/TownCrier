@@ -111,8 +111,15 @@ pub enum RuntimeCmd {
     StartPlugin(tc_pluginhost.DiscoveredPlugin)
     StopPlugin(str)
     DispatchPluginUiAction { plugin_id: str, action_id: str, payload_json: str }
+    InvokePluginOverlayAction { plugin_uuid: str, widget_id: str, action_key: str, values_json: str }
+    NotifyPluginOverlayStyle { plugin_uuid: str, widget_id: str, style_json: str }
     RunCSharpScript { script_id: str, name: str, code: str, compile_only: bool }
     ApplyWindowsShellConfig { enable_tray: bool, panic_spec: str, mode_spec: str }
+    CopyToClipboard(str)
+    OpenExternalUrl(str)
+    LaunchLiveLogPopout(str)
+    RefreshLanIps
+    RestartControlServer { bind_host: str, port: u16 }
     SavePluginKv { plugin_id: str, key: str, value: str }
     LoadPluginKv { plugin_id: str, key: str }
     InitLocalSherpa
@@ -160,11 +167,13 @@ pub enum BackendEvent {
     DbBackupResult { ok: bool, detail: str }
     BotRunTrace { action_id: str, lines: Vec<str>, effects: Vec<tc_bot.RichBotEffect> }
     PluginUiPatched { plugin_id: str, revision: u64, nodes: Vec<tc_proto.UINode> }
+    PluginOverlayBroadcast { plugin_uuid: str, event_name: str, payload_json: str }
     PluginRuntimeStatus { plugin_id: str, running: bool, detail: str }
     SbImported { actions: Vec<ActionItem>, report: str }
     SbPreviewReady { report: str, actions: Vec<ActionItem>, csharp_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> }
     CSharpSidecarResult { ok: bool, detail: str, output: str }
     ServerStatus { ok: bool, port: u16, url: str }
+    LanIpsLoaded(Vec<str>)
     ServerApiSpeak { text: str, voice: str }
     ServerApiPanicToggle
     ServerApiCycleMode

@@ -116,11 +116,43 @@ fn sync_server_state(
     for a in s.actions {
         acts.push((a.id.clone(), a.name.clone()))
     }
+    let asset_dirs: Map<str, str> = Map.new()
+    for dp in s.discovered_plugins {
+        if (!dp.overlay_dir.is_empty()) {
+            asset_dirs.insert(dp.id.clone(), dp.overlay_dir.clone())
+        }
+    }
+    let ov_feed: Vec<tc_ws.OverlayFeedItem> = []
+    let max_feed = std.num.min<u64>(s.feed.len(), 60u64)
+    for fi in 0..max_feed {
+        let rev_i = max_feed - 1u64 - fi
+        ov_feed.push(feed_entry_to_overlay_item(s.feed[rev_i]))
+    }
     std.sync.Shared.with_mutex(shared) { mut st =>
         let geom_changed = st.overlay_chat_x != s.overlay_chat_x
             || st.overlay_chat_y != s.overlay_chat_y
             || st.overlay_chat_w != s.overlay_chat_w
             || st.overlay_custom_css != s.overlay_custom_css
+        let likes_changed = st.tiktok_total_likes != s.tiktok_total_likes
+            || st.last_like_user != s.last_like_user
+            || st.last_like_count != s.last_like_count
+        let feed_changed = st.recent_feed.len() != ov_feed.len() || likes_changed
+        let style_changed = geom_changed
+            || st.overlay_mode != s.overlay_mode
+            || st.tts_overlay_enabled != s.tts_overlay_enabled
+            || st.chat_overlay_enabled != s.chat_overlay_enabled
+            || st.subtitles_overlay_enabled != s.subtitles_overlay_enabled
+            || st.unified_width != s.unified_overlay_width
+            || st.unified_height != s.unified_overlay_height
+            || st.unified_layout != s.unified_layout
+            || st.chat_tts_style != s.overlay_chat_tts_style
+            || st.subtitles_style != s.overlay_subtitles_style
+            || st.plugin_styles != s.plugin_overlay_styles
+            || st.plugin_widgets != s.plugin_overlay_widgets
+            || st.chat_behavior != s.chat_overlay_behavior
+            || st.live_log_presets != s.live_log_presets
+            || st.control_api_enabled != s.control_api_enabled
+            || st.overlay_token != s.overlay_token
         st.api.tts_enabled = s.tts_mode != .AlwaysOff
         st.api.output_mode = mode_str
         st.api.paused = s.session.queue.paused
@@ -129,16 +161,292 @@ fn sync_server_state(
         st.api.volume = s.volume
         st.api.current_voice = active_default_voice(s)
         st.api_token = s.api_bearer_token.clone()
+        st.control_api_enabled = s.control_api_enabled
         st.sb_ws_password = s.sb_ws_password.clone()
         st.overlay_token = s.overlay_token.clone()
+        st.overlay_mode = s.overlay_mode.clone()
+        st.tts_overlay_enabled = s.tts_overlay_enabled
+        st.chat_overlay_enabled = s.chat_overlay_enabled
+        st.subtitles_overlay_enabled = s.subtitles_overlay_enabled
+        st.unified_width = s.unified_overlay_width
+        st.unified_height = s.unified_overlay_height
+        st.unified_layout = s.unified_layout.clone()
+        st.chat_tts_style = s.overlay_chat_tts_style.clone()
+        st.subtitles_style = s.overlay_subtitles_style.clone()
+        st.plugin_widgets = s.plugin_overlay_widgets.clone()
+        st.plugin_styles = s.plugin_overlay_styles.clone()
+        st.plugin_asset_dirs = asset_dirs
         st.overlay_chat_x = s.overlay_chat_x
         st.overlay_chat_y = s.overlay_chat_y
         st.overlay_chat_w = s.overlay_chat_w
         st.overlay_custom_css = s.overlay_custom_css.clone()
-        if (geom_changed) { st.overlay_rev += 1u64 }
+        st.chat_behavior = s.chat_overlay_behavior.clone()
+        st.live_log_presets = s.live_log_presets.clone()
+        st.recent_feed = ov_feed
+        if (geom_changed || feed_changed || style_changed) { st.overlay_rev += 1u64 }
+        if (style_changed) { st.style_rev += 1u64 }
         st.actions_summary = acts
         st.tiktok_likes_mode = s.likes_mode_idx
+        st.tiktok_total_likes = s.tiktok_total_likes
+        st.last_like_user = s.last_like_user.clone()
+        st.last_like_count = s.last_like_count
     }
+}
+
+fn discover_lan_ipv4s(is_win: bool) -> Vec<str> needs { tc_proc.ProcSys } {
+    let out: Vec<str> = ["127.0.0.1"]
+    let raw = if (is_win) {
+        tc_proc.run_capture("ipconfig", [], 32768u64, 2500) ?? ""
+    } else {
+        tc_proc.run_capture("hostname", ["-I"], 4096u64, 2000) ?? ""
+    }
+    if (is_win) {
+        for line in raw.split("\n") {
+            let low = std.text.ascii_lower_str(line)
+            if (low.contains("ipv4")) {
+                let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+                if (col_opt is .Some(ci)) {
+                    let cand = line[(ci + 1u64)..line.len()].trim()
+                    if (is_ipv4_like(cand) && !cand.starts_with("127.") && !cand.starts_with("169.254.") && !out.contains(cand)) {
+                        out.push(cand)
+                    }
+                }
+            }
+        }
+    } else {
+        for tok in raw.split(" ") {
+            let cand = tok.trim()
+            if (is_ipv4_like(cand) && !cand.starts_with("127.") && !cand.starts_with("169.254.") && !out.contains(cand)) {
+                out.push(cand)
+            }
+        }
+    }
+    out
+}
+
+fn is_ipv4_like(s: str) -> bool {
+    let parts = s.split(".")
+    if (parts.len() != 4u64) { return false }
+    for p in parts {
+        let n_opt: Option<u64> = try { .Some(std.num.parse_u64(p.trim())?) } catch { _ => .None }
+        let .Some(n) = n_opt else { return false }
+        if (n > 255u64) { return false }
+    }
+    true
+}
+
+fn copy_text_to_clipboard(is_win: bool, txt: str) needs { tc_sherpa.WinAudioSys, tc_proc.ProcSys } {
+    if (is_win) {
+        let _ = tc_sherpa.win_clipboard_set(txt)
+        return
+    }
+    let bs = std.bytes.of_str(txt)
+    if (tc_proc.spawn("wl-copy", [], []) is .Some(cp)) {
+        let _ = cp.write_all(bs.view_of())
+        return
+    }
+    if (tc_proc.spawn("xclip", ["-selection", "clipboard"], []) is .Some(cp)) {
+        let _ = cp.write_all(bs.view_of())
+        return
+    }
+    if (tc_proc.spawn("xsel", ["--clipboard", "--input"], []) is .Some(cp)) {
+        let _ = cp.write_all(bs.view_of())
+    }
+}
+
+fn open_external_url(is_win: bool, url: str) needs { tc_sherpa.WinAudioSys, tc_proc.ProcSys } {
+    if (is_win) {
+        let _ = tc_sherpa.win_open_url(url)
+        return
+    }
+    let _ = tc_proc.spawn("xdg-open", [url.clone()], [])
+}
+
+fn launch_live_log_popout(is_win: bool, preset_id: str) needs { tc_sherpa.WinAudioSys, tc_proc.ProcSys, std.sys.Env } {
+    if (is_win) {
+        let _ = tc_sherpa.win_launch_self("--live-log ${preset_id}")
+        return
+    }
+    let exe = std.os.args()[0].clone()
+    let _ = tc_proc.spawn(exe, ["--live-log", preset_id.clone()], [])
+}
+
+@derive(Eq, Show)
+struct PopoutState {
+    preset: tc_ws.LiveLogPreset
+    entries: Vec<tc_ws.OverlayFeedItem> = []
+    server_port: u16 = 8765u16
+    overlay_token: str = ""
+    tick: u64 = 0u64
+    status: str = "Connecting..."
+    chat_input: str = ""
+}
+
+@derive(Eq, Show)
+enum PopoutMsg {
+    Tick
+    SetChatInput(str)
+    SendChat
+    Close
+}
+
+fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(tc_kit.canvas()) })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(tc_kit.surface())
+        border_w: 1.0
+        border: .Some(tc_kit.border_subtle())
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let muted_st = tc_kit.st_muted(mut v)
+    let body_st = tc_kit.st_body(mut v)
+    let mono_st = tc_kit.st_mono_muted(mut v)
+    v.key(.F { n: 12 }, ui.Mods {}, .Tick)
+    v.key(.Escape, ui.Mods {}, .Close)
+    v.col("proot", ui.Box.fill().with_style(root_st)) { mut v =>
+        v.row("phdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
+            v.text("pt", s.preset.name, tc_kit.st_h2(mut v))
+            tc_kit.badge(mut v, "pc", "${s.entries.len()}", tc_kit.sky_tint(), tc_kit.sky(), .None, false)
+            v.space()
+            v.text("ps", s.status, muted_st)
+        }
+        v.scroll("psc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill).with_pad_all(8.0)) { mut v =>
+            if (s.entries.len() == 0u64) {
+                v.text("pem", "No matching events yet.", muted_st)
+            } else {
+                let scroll_dn = s.preset.scroll_direction == "down"
+                let grp_on = s.preset.group_messages == "on"
+                let prev_key = ""
+                let total = s.entries.len()
+                for idx in 0..total {
+                    let ri = if (scroll_dn) { total - 1u64 - idx } else { idx }
+                    let it = s.entries[ri]
+                    let cur_key = "${it.platform}:${it.user}"
+                    let grouped = grp_on && !it.is_paid && prev_key == cur_key
+                    prev_key = if (it.is_paid) { "" } else { cur_key }
+                    let rst = v.style(ui.Style {
+                        bg: .Some(if (it.is_paid) { tc_kit.paid_row() } else { tc_kit.surface() })
+                        border_w: 1.0
+                        border: .Some(if (it.is_paid) { tc_kit.paid_border().with_alpha(0.55) } else { tc_kit.border_subtle() })
+                        radius: 6.0
+                        pad: ui.Insets.xy(8.0, if (grouped) { 2.0 } else { 4.0 })
+                    })
+                    v.row("pm_${idx}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(rst)) { mut v =>
+                        if (!grouped) {
+                            if (!it.time_str.is_empty()) { v.text("tm", it.time_str, mono_st) }
+                            tc_kit.badge(mut v, "pl", tc_kit.platform_label(it.platform), tc_kit.platform_color(it.platform), tc_kit.white(), .None, false)
+                            v.text("us", it.user, tc_kit.st_accent(mut v))
+                        }
+                        v.text("tx", it.text, body_st)
+                    }
+                }
+            }
+        }
+        if (s.preset.show_summary) {
+            let paid_c: i64 = 0
+            for it in s.entries { if (it.is_paid) { paid_c += 1 } }
+            v.row("psum", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_style(hdr_st)) { mut v =>
+                v.text("st", "Events: ${s.entries.len()} · Paid: ${paid_c}", muted_st)
+            }
+        }
+    }
+}
+
+@derive(std.Json, Eq, Show)
+struct ChatSnapshotResp {
+    pub entries: Vec<tc_ws.OverlayFeedItem> = []
+}
+
+fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, preset: tc_ws.LiveLogPreset) -> (Vec<tc_ws.OverlayFeedItem>, str) needs { http.Client, std.sys.Fs } {
+    let url = "http://127.0.0.1:${port}/api/overlay/chat?preset_id=${preset_id}&token=${token}"
+    let http_res: Option<Vec<tc_ws.OverlayFeedItem>> = try {
+        let resp = http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?
+        let snap = resp.json<ChatSnapshotResp>()?
+        .Some(snap.entries)
+    } catch { _ => .None }
+    if (http_res is .Some(list)) {
+        return (list, "Live")
+    }
+    let fb_rows = load_recent_events_from_db(db_path, 80)
+    let out: Vec<tc_ws.OverlayFeedItem> = []
+    for r in fb_rows {
+        let it = feed_entry_to_overlay_item(r)
+        if (tc_ws.feed_item_matches_preset(it, preset)) {
+            out.push(it)
+        }
+    }
+    (out, "SQLite")
+}
+
+fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig, db_path: str) -> u8 needs {
+    ui.WindowHost, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys,
+} {
+    let presets = if (persisted.live_log_presets.len() == 0u64) { tc_ws.default_live_log_presets() } else { persisted.live_log_presets.clone() }
+    let preset = tc_ws.resolve_active_preset(presets.view_of(), preset_id)
+    let (init_entries, init_st) = fetch_popout_entries(persisted.server_port, preset.id, persisted.overlay_token, db_path, preset)
+    let s = PopoutState {
+        preset: preset.clone()
+        entries: init_entries
+        server_port: persisted.server_port
+        overlay_token: persisted.overlay_token.clone()
+        status: init_st
+    }
+    let _ = tc_sherpa.prefer_x11_on_wsl()
+    let sh = ui.Window.open(480.0, 720.0, "TownCrier — ${preset.name}", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if (!sh.is_open()) { return 2u8 }
+    defer { sh.close() }
+    let scene = ui.Scene.new<PopoutMsg>(480.0, 720.0)
+    let _ = scene.step_host_with(s, mut sh, draw_popout_window)
+
+    let stop_pop = std.sync.Atomic.new(false)
+    let upd_ch = std.sync.Channel.new<(Vec<tc_ws.OverlayFeedItem>, str)>(8)
+    let upd_tx = upd_ch.sink()
+    let p_port = persisted.server_port
+    let p_tok = persisted.overlay_token.clone()
+    let p_db = db_path.clone()
+    let p_preset = preset.clone()
+
+    scope {
+        let poll_task = fork {
+            while (!stop_pop.load(.Relaxed)) {
+                std.sys.Clock.sleep(std.time.millis(1000))
+                if (stop_pop.load(.Relaxed)) { break }
+                let pair = fetch_popout_entries(p_port, p_preset.id, p_tok, p_db, p_preset)
+                let _ = upd_tx.try_send(pair)
+            }
+        }
+        scene.input_with(mut s, .Key { key: .F { n: 12 } }, draw_popout_window) { mut st, move msg, move cmds =>
+            let _ = st
+            if (msg is .Tick) { cmds.after(std.time.millis(100), .Tick) }
+            move cmds
+        }
+        ui.Window.run_with(mut sh, mut scene, mut s, 100u64, draw_popout_window) { mut st, move msg, move cmds =>
+            match (move msg) {
+                .Tick => {
+                    st.tick += 1u64
+                    for _ in 0..4 {
+                        match (upd_ch.try_recv()) {
+                            .Ok((rows, lbl)) => {
+                                st.entries = rows
+                                st.status = lbl
+                            }
+                            _ => break
+                        }
+                    }
+                    cmds.after(std.time.millis(100), .Tick)
+                }
+                .SetChatInput(t) => st.chat_input = t
+                .SendChat => st.chat_input = ""
+                .Close => cmds.quit()
+            }
+            move cmds
+        }
+        stop_pop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move poll_task)
+    }
+    std.sync.Sink.release(move upd_tx)
+    std.sync.Channel.release(move upd_ch)
+    0u8
 }
 
 fn smoke_print(line: str) needs { std.sys.Stdio } {
@@ -653,6 +961,60 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     demo.toast_is_err = false
     ok = save_shot_ppm(mut sh, demo, out_dir, "toast_overlay", width, height) && ok
 
+    demo.toast_msg = ""
+    demo.settings_sec = .ObsOverlays
+    demo.plugin_overlay_widgets = [
+        tc_ws.PluginOverlayWidget {
+            key: "plugin:com.demo.bar:meter"
+            plugin_uuid: "com.demo.bar"
+            plugin_name: "Hype Bar"
+            widget_id: "meter"
+            name: "Hype Meter"
+            description: "Live community hype progress bar"
+            entry_asset: "meter.html"
+            default_x: 68.0
+            default_y: 8.0
+            default_w: 28.0
+            default_h: 22.0
+            min_w: 15.0
+            min_h: 10.0
+            default_visible: true
+            supports_host_theme: true
+            style_schema: [
+                tc_ws.PluginOverlayWidgetField { key: "bar_color", label: "Bar Color", field_type: "color", default_val: "#38bdf8" }
+                tc_ws.PluginOverlayWidgetField { key: "show_pct", label: "Show Percentage", field_type: "bool", default_val: "true" }
+                tc_ws.PluginOverlayWidgetField { key: "mode", label: "Fill Style", field_type: "select", default_val: "fill", options: [
+                    tc_ws.PluginOverlaySelectOption { label: "Fill", value: "fill" }
+                    tc_ws.PluginOverlaySelectOption { label: "Pulse", value: "pulse" }
+                ] }
+                tc_ws.PluginOverlayWidgetField { key: "reset_btn", label: "Reset Meter", field_type: "button" }
+            ]
+        }
+    ]
+    demo.unified_layout = tc_ws.default_unified_layout(demo.plugin_overlay_widgets.view_of())
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_overlays", width, height) && ok
+    let _ = demo.overlay_expanded_sections.insert("global_theme")
+    let _ = demo.overlay_expanded_sections.insert("style:chat")
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_overlays_style", width, height) && ok
+
+    demo.active_tab = .Logs
+    demo.logs_sub_tab = 0u64
+    demo.overlay_expanded_sections.clear()
+    ok = save_shot_ppm(mut sh, demo, out_dir, "logs_presets", width, height) && ok
+
+    demo.active_tab = .Settings
+    demo.settings_sec = .ObsOverlays
+    demo.color_picker_open = true
+    demo.color_picker_label = "Card Background"
+    demo.color_picker_hex = "#38bdf8"
+    demo.color_picker_with_opacity = true
+    demo.color_picker_opacity = 86.0
+    demo.color_picker_h = 198.0
+    demo.color_picker_s = 77.0
+    demo.color_picker_v = 97.0
+    ok = save_shot_ppm(mut sh, demo, out_dir, "color_picker_modal", width, height) && ok
+    demo.color_picker_open = false
+
     let empty_state = DesktopState.live_init(persisted, [], [], [], [])
     ok = save_shot_ppm(mut sh, empty_state, out_dir, "dashboard_empty", width, height) && ok
 
@@ -692,6 +1054,10 @@ pub fn main() -> u8 {
             if (arg == "--screenshot") {
                 let out_dir = if (i + 1 < args.len()) { args[i + 1].clone() } else { "build/screenshots" }
                 return run_screenshots(out_dir, persisted)
+            }
+            if (arg == "--live-log") {
+                let pid = if (i + 1 < args.len()) { args[i + 1].clone() } else { "default-latest-session" }
+                return run_live_log_popout_window(pid, persisted, db_path)
             }
         }
 
@@ -802,6 +1168,8 @@ pub fn main() -> u8 {
         s.api_bearer_token = api_tok
         s.sb_ws_password = sb_pw
         s.now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        let is_win_lan = tc_sherpa.win_audio_available()
+        s.lan_ips = discover_lan_ipv4s(is_win_lan)
 
         let _ = tc_sherpa.prefer_x11_on_wsl()
         let init_w = std.num.clamp<f32>(persisted.win_width, 900.0, 3840.0)
@@ -921,6 +1289,7 @@ pub fn main() -> u8 {
             overlay_chat_y: s.overlay_chat_y
             overlay_chat_w: s.overlay_chat_w
         })
+        sync_server_state(server_state, s)
         let remote_url_shared = std.sync.Shared.new_mutex(s.remote_url.clone())
         let remote_bearer_shared = std.sync.Shared.new_mutex(s.remote_bearer.clone())
         let spoken_langs_shared = std.sync.Shared.new_mutex(s.stt_spoken_langs.clone())
@@ -1046,14 +1415,27 @@ pub fn main() -> u8 {
                 std.sync.Shared.release_mutex(move t_rurl)
                 std.sync.Shared.release_mutex(move t_rbr)
             }
-            let srv_port = s.server_port
+            let srv_cfg_shared = std.sync.Shared.new_mutex((s.server_bind_host.clone(), s.server_port))
+            let srv_stop_cur = std.sync.Atomic.new(false)
+            let srv_restart_flag = std.sync.Atomic.new(false)
             let http_task = fork {
                 let h_srv = server_state.share()
                 let h_ev = std.sync.Sink.share(ev_tx)
                 let h_cmd = std.sync.Sink.share(srv_cmd_tx)
-                tc_ws.run_control_server(srv_port, h_srv, h_cmd, stop_flag) { ok, port, url =>
-                    let _ = h_ev.try_send(.ServerStatus { ok: ok, port: port, url: url.clone() })
+                let h_cfg = srv_cfg_shared.share()
+                while (!stop_flag.load(.Relaxed)) {
+                    srv_stop_cur.store(false, .Release)
+                    srv_restart_flag.store(false, .Release)
+                    let (bh, bp) = std.sync.Shared.with_mutex(h_cfg) { mut c => (c.0.clone(), c.1) }
+                    tc_ws.run_control_server_bound(bh, bp, h_srv, h_cmd, srv_stop_cur) { ok, port, url =>
+                        let _ = h_ev.try_send(.ServerStatus { ok: ok, port: port, url: url.clone() })
+                    }
+                    if (!srv_restart_flag.load(.Acquire)) {
+                        if (stop_flag.load(.Relaxed)) { break }
+                        std.sys.Clock.sleep(std.time.millis(500))
+                    }
                 }
+                std.sync.Shared.release_mutex(move h_cfg)
                 std.sync.Shared.release_mutex(move h_srv)
                 std.sync.Sink.release(move h_ev)
                 std.sync.Sink.release(move h_cmd)
@@ -1247,7 +1629,8 @@ pub fn main() -> u8 {
                 paused_flag.store(state.session.queue.paused, .Release)
                 volume_bits.store(std.f32.to_bits(state.volume), .Release)
 
-                if (state.pending_cmds.len() > 0) {
+                let had_cmds = state.pending_cmds.len() > 0
+                if (had_cmds) {
                     let drained = std.mem.take(mut state.pending_cmds)
                     for cmd in drained {
                         match (cmd) {
@@ -1476,6 +1859,12 @@ pub fn main() -> u8 {
                             .DispatchPluginUiAction { plugin_id, action_id, payload_json } => {
                                 let _ = bp_tx.try_send(.DispatchPluginUiAction { plugin_id: plugin_id.clone(), action_id: action_id.clone(), payload_json: payload_json.clone() })
                             }
+                            .InvokePluginOverlayAction { plugin_uuid, widget_id, action_key, values_json } => {
+                                let _ = bp_tx.try_send(.InvokePluginOverlayAction { plugin_uuid: plugin_uuid.clone(), widget_id: widget_id.clone(), action_key: action_key.clone(), values_json: values_json.clone() })
+                            }
+                            .NotifyPluginOverlayStyle { plugin_uuid, widget_id, style_json } => {
+                                let _ = bp_tx.try_send(.NotifyPluginOverlayStyle { plugin_uuid: plugin_uuid.clone(), widget_id: widget_id.clone(), style_json: style_json.clone() })
+                            }
                             .RunCSharpScript { script_id, name, code, compile_only } => {
                                 let _ = bp_tx.try_send(.RunCSharpScript { script_id: script_id.clone(), name: name.clone(), code: code.clone(), compile_only: compile_only })
                             }
@@ -1485,10 +1874,18 @@ pub fn main() -> u8 {
                                     let _ = tc_sherpa.win_shell_start(enable_tray, panic_spec, mode_spec)
                                 }
                             }
+                            .CopyToClipboard(txt) => copy_text_to_clipboard(is_win, txt)
+                            .OpenExternalUrl(url) => open_external_url(is_win, url)
+                            .LaunchLiveLogPopout(pid) => launch_live_log_popout(is_win, pid)
+                            .RefreshLanIps => apply_backend_event(mut state, .LanIpsLoaded(discover_lan_ipv4s(is_win)))
+                            .RestartControlServer { bind_host, port } => {
+                                std.sync.Shared.with_mutex(srv_cfg_shared) { mut c => c = (bind_host.clone(), port) }
+                                srv_restart_flag.store(true, .Release)
+                                srv_stop_cur.store(true, .Release)
+                            }
                             other => { let _ = cmd_tx.try_send(other.clone()) }
                         }
                     }
-                    sync_server_state(server_state, state)
                 }
 
                 let got_inbound = false
@@ -1522,6 +1919,12 @@ pub fn main() -> u8 {
                             got_inbound = true
                         }
                         .Ok(.TriggerAction(k)) => { apply_backend_event(mut state, .ServerApiTriggerAction(k)); got_inbound = true }
+                        .Ok(.PluginOverlayAction { plugin_uuid, widget_id, action_key, values_json }) => {
+                            let _ = bp_tx.try_send(.InvokePluginOverlayAction {
+                                plugin_uuid: plugin_uuid, widget_id: widget_id, action_key: action_key, values_json: values_json
+                            })
+                            got_inbound = true
+                        }
                         _ => break
                     }
                 }
@@ -1551,6 +1954,30 @@ pub fn main() -> u8 {
                                             st.now_speaking_active = false
                                             st.overlay_rev += 1u64
                                         }
+                                    } else if (other is .PluginOverlayBroadcast { plugin_uuid, event_name, payload_json }) {
+                                        let pu = plugin_uuid.clone()
+                                        let en = event_name.clone()
+                                        let pj = payload_json.clone()
+                                        std.sync.Shared.with_mutex(server_state) { mut st =>
+                                            st.plugin_rev += 1u64
+                                            let next_seq = st.plugin_rev
+                                            let item = tc_ws.PluginOverlayEventItem {
+                                                plugin_uuid: pu.clone()
+                                                event_name: en.clone()
+                                                payload_json: pj
+                                                seq: next_seq
+                                            }
+                                            let list: Vec<tc_ws.PluginOverlayEventItem> = []
+                                            if (st.plugin_events_cache.get_view(pu) is .Some(prev)) {
+                                                for old_it in prev {
+                                                    if (old_it.event_name != en) {
+                                                        list.push(old_it.clone())
+                                                    }
+                                                }
+                                            }
+                                            list.push(item)
+                                            st.plugin_events_cache.insert(pu, list)
+                                        }
                                     }
                                     apply_backend_event(mut state, move other)
                                 }
@@ -1566,12 +1993,13 @@ pub fn main() -> u8 {
                     let _ = skip_epoch.fetch_add(1u64, .AcqRel)
                     if (use_win) { tc_sherpa.win_flush() }
                 }
-                if (got_inbound) { sync_server_state(server_state, state) }
+                if (!was_tick || had_cmds || got_inbound) { sync_server_state(server_state, state) }
                 if (was_tick) { cmds.after(std.time.millis(33), .Tick) }
                 move cmds
             }
 
             stop_flag.store(true, .Release)
+            srv_stop_cur.store(true, .Release)
             tw_stop.store(true, .Release)
             yt_stop.store(true, .Release)
             kk_stop.store(true, .Release)
@@ -1591,6 +2019,7 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move bp_task)
             let _ = std.tasks.Task.join_ok(move tts_task)
             let _ = std.tasks.Task.join_ok(move http_task)
+            std.sync.Shared.release_mutex(move srv_cfg_shared)
             let _ = std.tasks.Task.join_ok(move tw_task)
             let _ = std.tasks.Task.join_ok(move tw_es_task)
             let _ = std.tasks.Task.join_ok(move yt_task)
