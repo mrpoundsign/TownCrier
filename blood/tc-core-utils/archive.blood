@@ -2,11 +2,55 @@ namespace tc_core_utils
 
 // ZIP backup/restore (internal/backup) and Elgato Stream Deck bundle builder (internal/streamdeck)
 // built on Blood's pure-Blood pkg/zip (caps: []).
+// Enforces Go internal/backup zip-bomb bounds:
+//   - MAX_BACKUP_CONFIG_BYTES = 16 MiB
+//   - MAX_BACKUP_DB_BYTES = 512 MiB
+//   - MAX_BACKUP_ARCHIVE_ENTRIES = 128
+//   - MAX_BACKUP_TOTAL_BYTES = 512 MiB + 2 * 16 MiB
+//   - Duplicate entry rejection
+
+pub const MAX_BACKUP_CONFIG_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_BACKUP_DB_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const MAX_BACKUP_ARCHIVE_ENTRIES: u64 = 128u64
+pub const MAX_BACKUP_TOTAL_BYTES: u64 = MAX_BACKUP_DB_BYTES + 2u64 * MAX_BACKUP_CONFIG_BYTES
 
 @derive(Eq, Show)
 pub struct BackupEntry {
     pub name: str
     pub content: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum BackupArchiveError {
+    Empty
+    InvalidZip(str)
+    TooManyEntries
+    EntryTooLarge(str)
+    TotalSizeExceeded
+    DuplicateEntry(str)
+    MissingContent
+    InvalidJson
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SupportManifest {
+    pub app_version: str = ""
+    pub created_at: str = ""
+    pub os: str = ""
+    pub arch: str = ""
+    pub config_schema_version: i64 = 0
+    pub db_schema_version: i64 = 0
+    pub included_files: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct ParsedBackupArchive {
+    pub manifest: Option<SupportManifest> = .None
+    pub config_bytes: Vec<u8> = []
+    pub database_bytes: Vec<u8> = []
+    pub notes: str = ""
+    pub has_log_file: bool = false
 }
 
 pub fn create_backup_zip(entries: [BackupEntry]) -> Vec<u8> fails { zip.Error } {
@@ -18,15 +62,273 @@ pub fn create_backup_zip(entries: [BackupEntry]) -> Vec<u8> fails { zip.Error } 
 }
 
 pub fn read_backup_zip(raw: [u8]) -> Vec<BackupEntry> fails { zip.Error } {
-    let opts = zip.Options.default()
+    let opts = zip.Options {
+        max_entries: MAX_BACKUP_ARCHIVE_ENTRIES
+        max_archive_bytes: MAX_BACKUP_TOTAL_BYTES
+        max_entry_bytes: MAX_BACKUP_DB_BYTES
+        max_inflated_bytes: MAX_BACKUP_TOTAL_BYTES
+        max_inflate_bytes: MAX_BACKUP_DB_BYTES
+    }
     let arch = zip.Archive.from_bytes_with(raw, opts)?
-    let out: Vec<BackupEntry> = []
     let metas = arch.entries()
-    for m in metas {
-        let bytes = arch.bytes(m.path, opts)?
+    if (metas.len() > MAX_BACKUP_ARCHIVE_ENTRIES) {
+        fail zip.Error.TooManyEntries { count: metas.len(), limit: MAX_BACKUP_ARCHIVE_ENTRIES }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<BackupEntry> = []
+    let total_read: u64 = 0u64
+    for idx in 0..metas.len() {
+        let m = metas[idx]
+        let norm_key = std.text.ascii_lower_str(m.path.replace("\\", "/").trim())
+        if (seen.contains(norm_key)) {
+            fail zip.Error.DuplicateEntry
+        }
+        let _ = seen.insert(norm_key)
+        let rem = if (total_read <= MAX_BACKUP_TOTAL_BYTES) { MAX_BACKUP_TOTAL_BYTES - total_read } else { 0u64 }
+        let entry_opts = zip.Options {
+            max_entries: MAX_BACKUP_ARCHIVE_ENTRIES
+            max_archive_bytes: MAX_BACKUP_TOTAL_BYTES
+            max_entry_bytes: std.num.min<u64>(MAX_BACKUP_DB_BYTES, rem)
+            max_inflated_bytes: MAX_BACKUP_TOTAL_BYTES
+            max_inflate_bytes: std.num.min<u64>(MAX_BACKUP_DB_BYTES, rem)
+        }
+        let bytes = arch.bytes_at(idx, entry_opts)?
+        total_read += bytes.len()
         out.push(BackupEntry { name: m.path.clone(), content: bytes })
     }
     out
+}
+
+fn path_base_lower(raw_path: str) -> str {
+    let p = raw_path.replace("\\", "/")
+    let last_slash: Option<u64> = .None
+    for i in 0..p.len() {
+        if (p.byte(i) == '/') { last_slash = .Some(i) }
+    }
+    let base = match (last_slash) {
+        .Some(si) => p[(si + 1u64)..p.len()].clone()
+        .None => p
+    }
+    std.text.ascii_lower_str(base.trim())
+}
+
+fn read_bounded_zip_entry(
+    arch: zip.Archive,
+    idx: u64,
+    entry_name: str,
+    entry_cap: u64,
+    total_remaining: u64,
+) -> Vec<u8> fails { BackupArchiveError } {
+    let limit = std.num.min<u64>(entry_cap, total_remaining)
+    let opts = zip.Options {
+        max_entries: MAX_BACKUP_ARCHIVE_ENTRIES
+        max_archive_bytes: MAX_BACKUP_TOTAL_BYTES
+        max_entry_bytes: limit
+        max_inflated_bytes: MAX_BACKUP_TOTAL_BYTES
+        max_inflate_bytes: limit
+    }
+    let bytes = arch.bytes_at(idx, opts) catch {
+        zip.Error.EntryTooLarge { .. } => {
+            if (limit < entry_cap) { fail .TotalSizeExceeded }
+            fail .EntryTooLarge(entry_name.clone())
+        }
+        zip.Error.InflatedTooLarge { .. } => {
+            if (limit < entry_cap) { fail .TotalSizeExceeded }
+            fail .EntryTooLarge(entry_name.clone())
+        }
+        zip.Error.AggregateTooLarge { .. } => fail .TotalSizeExceeded
+        err => fail .InvalidZip("${err}")
+    }
+    if (bytes.len() > entry_cap) {
+        fail .EntryTooLarge(entry_name.clone())
+    }
+    if (bytes.len() > total_remaining) {
+        fail .TotalSizeExceeded
+    }
+    bytes
+}
+
+/// Parses either a TownCrier `.zip` backup archive or a standalone `.json` backup file
+/// enforcing zip-bomb limits and duplicate-entry rejection.
+pub fn parse_backup_archive_bytes(raw: [u8]) -> ParsedBackupArchive fails { BackupArchiveError } {
+    parse_backup_archive_bytes_with_limits(
+        raw,
+        MAX_BACKUP_CONFIG_BYTES,
+        MAX_BACKUP_DB_BYTES,
+        MAX_BACKUP_TOTAL_BYTES,
+        MAX_BACKUP_ARCHIVE_ENTRIES,
+    )?
+}
+
+pub fn parse_backup_archive_bytes_with_limits(
+    raw: [u8],
+    max_config_bytes: u64,
+    max_db_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: u64,
+) -> ParsedBackupArchive fails { BackupArchiveError } {
+    if (raw.len() == 0u64) {
+        fail .Empty
+    }
+    let is_zip = raw.len() >= 4u64 && raw[0] == 0x50u8 && raw[1] == 0x4Bu8 && raw[2] == 0x03u8 && raw[3] == 0x04u8
+    if (is_zip) {
+        let dir_opts = zip.Options {
+            max_entries: max_entries
+            max_archive_bytes: std.num.max<u64>(max_total_bytes, raw.len())
+            max_entry_bytes: std.num.max<u64>(max_config_bytes, max_db_bytes)
+            max_inflated_bytes: max_total_bytes
+            max_inflate_bytes: std.num.max<u64>(max_config_bytes, max_db_bytes)
+        }
+        let arch = zip.Archive.from_bytes_with(raw, dir_opts) catch {
+            zip.Error.TooManyEntries { .. } => fail .TooManyEntries
+            zip.Error.DuplicateEntry => fail .DuplicateEntry("duplicate entry in zip")
+            zip.Error.EntryTooLarge { .. } => fail .EntryTooLarge("zip entry exceeds limit")
+            zip.Error.AggregateTooLarge { .. } => fail .TotalSizeExceeded
+            err => fail .InvalidZip("${err}")
+        }
+        let metas = arch.entries()
+        if (metas.len() > max_entries) {
+            fail .TooManyEntries
+        }
+        let parsed = ParsedBackupArchive {}
+        let seen_paths: Set<str> = Set.new()
+        let seen_config = false
+        let seen_db = false
+        let seen_manifest = false
+        let seen_notes = false
+        let total_read: u64 = 0u64
+
+        for idx in 0..metas.len() {
+            let m = metas[idx]
+            let slash_path = m.path.replace("\\", "/")
+            let lower_path = std.text.ascii_lower_str(slash_path.trim())
+            if (seen_paths.contains(lower_path)) {
+                fail .DuplicateEntry(m.path.clone())
+            }
+            let _ = seen_paths.insert(lower_path.clone())
+            let base = path_base_lower(m.path)
+            if (base == "config-backup.json" || base == "config.json" || base == "blood-config.json") {
+                if (seen_config) { fail .DuplicateEntry(m.path.clone()) }
+                seen_config = true
+                let rem = if (total_read <= max_total_bytes) { max_total_bytes - total_read } else { 0u64 }
+                let bytes = read_bounded_zip_entry(arch, idx, m.path, max_config_bytes, rem)?
+                total_read += bytes.len()
+                parsed.config_bytes = bytes
+            } else if (base == "events.db") {
+                if (seen_db) { fail .DuplicateEntry(m.path.clone()) }
+                seen_db = true
+                let rem = if (total_read <= max_total_bytes) { max_total_bytes - total_read } else { 0u64 }
+                let bytes = read_bounded_zip_entry(arch, idx, m.path, max_db_bytes, rem)?
+                total_read += bytes.len()
+                parsed.database_bytes = bytes
+            } else if (base == "support-manifest.json" || base == "manifest.json") {
+                if (seen_manifest) { fail .DuplicateEntry(m.path.clone()) }
+                seen_manifest = true
+                let rem = if (total_read <= max_total_bytes) { max_total_bytes - total_read } else { 0u64 }
+                let bytes = read_bounded_zip_entry(arch, idx, m.path, max_config_bytes, rem)?
+                total_read += bytes.len()
+                let ms = std.text.from_utf8(bytes) catch { _ => "" }
+                if (!ms.trim().is_empty()) {
+                    let dec_opt: Option<SupportManifest> = try {
+                        .Some(std.json.decode<SupportManifest>(ms)?)
+                    } catch { _ => .None }
+                    parsed.manifest = dec_opt
+                }
+            } else if (base == "support-notes.txt") {
+                if (seen_notes) { fail .DuplicateEntry(m.path.clone()) }
+                seen_notes = true
+                let rem = if (total_read <= max_total_bytes) { max_total_bytes - total_read } else { 0u64 }
+                let bytes = read_bounded_zip_entry(arch, idx, m.path, max_config_bytes, rem)?
+                total_read += bytes.len()
+                parsed.notes = std.text.from_utf8_lossy(bytes.view_of())
+            } else if (base == "towncrier.log" || lower_path.starts_with("logs/")) {
+                parsed.has_log_file = true
+            }
+        }
+        if (parsed.config_bytes.len() == 0u64 && parsed.database_bytes.len() == 0u64) {
+            fail .MissingContent
+        }
+        return parsed
+    }
+
+    // Standalone JSON fallback
+    if (raw.len() > max_config_bytes) {
+        fail .EntryTooLarge("backup.json")
+    }
+    let s = std.text.from_utf8_slice(raw) catch { _ => fail .InvalidJson }
+    let trimmed = s.trim()
+    if (!trimmed.starts_with("{") || !trimmed.ends_with("}")) {
+        fail .InvalidJson
+    }
+    let out_bytes: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() { out_bytes.push(raw[i]) }
+    ParsedBackupArchive { config_bytes: out_bytes }
+}
+
+pub fn build_support_manifest_json(m: SupportManifest) -> str {
+    let raw = std.json.encode(m)
+    std.json.format_pretty(raw) catch { _ => raw }
+}
+
+/// Packages config, optional SQLite DB snapshot, optional active + rotated logs,
+/// optional user notes, and `support-manifest.json` into a TownCrier backup ZIP.
+/// Returns `(zip_bytes, included_filenames)`.
+pub fn build_support_backup_zip(
+    config_json: str,
+    db_bytes: [u8],
+    active_log_bytes: [u8],
+    rotated_logs: [BackupEntry],
+    user_notes: str,
+    manifest: SupportManifest,
+) -> (Vec<u8>, Vec<str>) fails { zip.Error } {
+    let arch = zip.Archive.new()
+    let included: Vec<str> = []
+    if (!user_notes.trim().is_empty()) {
+        let note_str = "${user_notes.trim()}\n"
+        arch.put("support-notes.txt", std.bytes.of_str(note_str).view_of(), .Deflated)?
+        included.push("support-notes.txt")
+    }
+    if (!config_json.trim().is_empty()) {
+        arch.put("config-backup.json", std.bytes.of_str(config_json).view_of(), .Deflated)?
+        included.push("config-backup.json")
+    }
+    if (active_log_bytes.len() > 0u64) {
+        arch.put("towncrier.log", active_log_bytes, .Deflated)?
+        included.push("towncrier.log")
+    }
+    for rl in rotated_logs {
+        let base = rl.name.replace("\\", "/")
+        let slash: Option<u64> = .None
+        for i in 0..base.len() { if (base.byte(i) == '/') { slash = .Some(i) } }
+        let leaf = match (slash) {
+            .Some(si) => base[(si + 1u64)..base.len()].clone()
+            .None => base
+        }
+        if (leaf.is_empty()) { continue }
+        let entry_name = "logs/${leaf}"
+        let method = if (std.text.ascii_lower_str(leaf).ends_with(".zip")) { zip.Method.Stored } else { zip.Method.Deflated }
+        arch.put(entry_name, rl.content.view_of(), method)?
+        included.push(entry_name)
+    }
+    if (db_bytes.len() > 0u64) {
+        arch.put("events.db", db_bytes, .Deflated)?
+        included.push("events.db")
+    }
+    included.push("support-manifest.json")
+    let final_manifest = manifest.clone()
+    final_manifest.included_files = included.clone()
+    let manifest_json = build_support_manifest_json(final_manifest)
+    arch.put("support-manifest.json", std.bytes.of_str(manifest_json).view_of(), .Deflated)?
+    (zip.Archive.to_bytes(arch), included)
+}
+
+pub fn default_backup_zip_filename(timestamp_slug: str, app_version: str) -> str {
+    let ver = app_version.trim()
+    if (ver.starts_with("v")) { ver = ver[1..ver.len()].clone() }
+    if (ver.is_empty()) { ver = "0.1.0-dev" }
+    let ts = timestamp_slug.trim()
+    if (ts.is_empty()) { ts = "backup" }
+    "towncrier-backup-${ts}-v${ver}.zip"
 }
 
 pub fn build_streamdeck_manifest(version: str, ws_port: i64) -> str {
@@ -111,6 +413,77 @@ test "backup zip round-trip preserves entries" {
     assert back.len() == 2
     assert back[0].name == "config.json"
     assert back[1].name == "meta.txt"
+}
+
+test "support backup zip and bounded archive parser enforce limits and duplicate rejection" {
+    let manifest = SupportManifest {
+        app_version: "1.2.3"
+        created_at: "2026-12-28T00:00:00Z"
+        os: "linux"
+        arch: "amd64"
+        config_schema_version: 2
+        db_schema_version: 4
+    }
+    let (wire, inc) = build_support_backup_zip(
+        "{\"version\":2}",
+        std.bytes.of_str("SQLite format 3\0").view_of(),
+        std.bytes.of_str("log line 1\n").view_of(),
+        [BackupEntry { name: "old.zip", content: std.bytes.of_str("PK") }],
+        "Bug repro notes",
+        manifest,
+    )?
+    assert inc.contains("support-manifest.json")
+    assert inc.contains("config-backup.json")
+    assert inc.contains("events.db")
+    assert inc.contains("towncrier.log")
+    assert inc.contains("logs/old.zip")
+    assert default_backup_zip_filename("2026-12-28-120000", "v1.2.3") == "towncrier-backup-2026-12-28-120000-v1.2.3.zip"
+
+    let parsed = parse_backup_archive_bytes(wire.view_of())?
+    assert parsed.has_log_file
+    assert parsed.notes == "Bug repro notes\n"
+    assert parsed.config_bytes.len() > 0u64
+    assert parsed.database_bytes.len() > 0u64
+    let .Some(m) = parsed.manifest else { assert false; return }
+    assert m.app_version == "1.2.3" && m.db_schema_version == 4
+
+    // Entry count bound (max_entries = 2)
+    let too_many = try {
+        let _ = parse_backup_archive_bytes_with_limits(wire.view_of(), 1024u64, 1024u64, 4096u64, 2u64)?
+        false
+    } catch {
+        BackupArchiveError.TooManyEntries => true
+        _ => false
+    }
+    assert too_many
+
+    // Entry size bound (max_config_bytes = 5)
+    let too_big = try {
+        let _ = parse_backup_archive_bytes_with_limits(wire.view_of(), 5u64, 1024u64, 4096u64, 128u64)?
+        false
+    } catch {
+        BackupArchiveError.EntryTooLarge(_) => true
+        _ => false
+    }
+    assert too_big
+
+    // Duplicate config entry rejected (config.json + config-backup.json)
+    let dup_wire = create_backup_zip([
+        BackupEntry { name: "config.json", content: std.bytes.of_str("{}") }
+        BackupEntry { name: "config-backup.json", content: std.bytes.of_str("{}") }
+    ])?
+    let dup_rej = try {
+        let _ = parse_backup_archive_bytes(dup_wire.view_of())?
+        false
+    } catch {
+        BackupArchiveError.DuplicateEntry(_) => true
+        _ => false
+    }
+    assert dup_rej
+
+    // Standalone JSON fallback
+    let json_only = parse_backup_archive_bytes(std.bytes.of_str("{\"ok\":true}").view_of())?
+    assert json_only.config_bytes.len() == 11u64
 }
 
 test "streamdeck plugin bundle zip contains runnable manifest, plugin, pi, and icon" {

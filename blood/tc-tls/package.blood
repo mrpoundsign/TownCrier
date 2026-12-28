@@ -4,6 +4,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "tc_tls_connect"
+            "tc_tls_connect_checked"
             "tc_tls_write"
             "tc_tls_read"
             "tc_tls_close"

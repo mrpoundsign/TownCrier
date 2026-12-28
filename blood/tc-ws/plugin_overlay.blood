@@ -61,6 +61,7 @@ pub struct PluginOverlayWidget {
     pub allow_custom_css: bool = true
     pub style_schema: Vec<PluginOverlayWidgetField> = []
     pub style: PluginOverlayStyle = PluginOverlayStyle {}
+    pub plugin_token: str = ""
 }
 
 @derive(Eq, Show)
@@ -85,6 +86,97 @@ pub struct PluginMediaItem {
 }
 
 pub const MAX_PLUGIN_MEDIA_BYTES: u64 = 4_194_304u64
+pub const MAX_PLUGIN_MEDIA_UPLOAD_BYTES: u64 = 6_291_456u64
+pub const MAX_OVERLAY_STYLE_BODY_BYTES: u64 = 1_048_576u64
+pub const PLUGIN_OVERLAY_SVG_CSP: str = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+
+fn split_host_port_csp(raw: str) -> Option<(str, u16)> {
+    let t = raw.trim()
+    if (t.is_empty()) { return .None }
+    if (t.starts_with("[")) {
+        let rb = t.find("]") catch { _ => return .None }
+        if (rb + 1u64 >= t.len() || t.byte(rb + 1u64) != ':') { return .None }
+        let p = std.num.parse_u64(t[(rb + 2u64)..t.len()].clone()) catch { _ => return .None }
+        if (p < 1u64 || p > 65535u64) { return .None }
+        return .Some((t[1u64..rb].clone(), p.to_u16()))
+    }
+    let colons: u64 = 0u64
+    let last_c: u64 = 0u64
+    for i in 0..t.len() {
+        if (t.byte(i) == ':') { colons += 1u64; last_c = i }
+    }
+    if (colons != 1u64) { return .None }
+    let p = std.num.parse_u64(t[(last_c + 1u64)..t.len()].clone()) catch { _ => return .None }
+    if (p < 1u64 || p > 65535u64) { return .None }
+    .Some((t[0u64..last_c].clone(), p.to_u16()))
+}
+
+pub fn is_safe_csp_host(raw: str) -> bool {
+    if (raw.is_empty() || raw.len() > 255u64) { return false }
+    let host = match (split_host_port_csp(raw)) {
+        .Some((h, _p)) => h
+        .None => raw.clone()
+    }
+    if (host.is_empty()) { return false }
+    let norm = tc_core_utils.normalize_host(host)
+    let is_v4 = try { let _ = std.sys.Ipv4Addr.parse(norm)?; true } catch { _ => false }
+    if (is_v4) { return true }
+    let is_v6 = try { let _ = std.sys.Ipv6Addr.parse(norm)?; true } catch { _ => false }
+    if (is_v6) { return true }
+    if (host.starts_with("[") || host.ends_with("]") || host.contains(":")) { return false }
+    for i in 0..host.len() {
+        let ch = host.byte(i)
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'
+        if (!ok) { return false }
+    }
+    true
+}
+
+pub fn is_allowed_csp_host(raw: str, is_tls: bool, bind_host: str, bind_port: u16, loopback_bound: bool) -> bool {
+    if (!is_safe_csp_host(raw)) { return false }
+    let host = raw.clone()
+    let port: u16 = if (is_tls) { 443u16 } else { 80u16 }
+    if (split_host_port_csp(raw) is .Some((h, p))) {
+        host = h
+        port = p
+    }
+    let norm_host = tc_core_utils.normalize_host(host)
+    if (bind_port > 0u16 && port != bind_port) {
+        return false
+    }
+    if (tc_core_utils.is_loopback_host(norm_host)) {
+        return loopback_bound || tc_core_utils.is_loopback_host(bind_host) || tc_core_utils.is_wildcard_host(bind_host)
+    }
+    if (std.text.ascii_lower_str(norm_host) == std.text.ascii_lower_str(tc_core_utils.normalize_host(bind_host))) {
+        return true
+    }
+    if (tc_core_utils.is_wildcard_host(bind_host)) {
+        let v4_opt: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(norm_host)?) } catch { _ => .None }
+        if (v4_opt is .Some(ip4)) {
+            let o = ip4.octets()
+            if (o[0] == 10u8 || (o[0] == 172u8 && o[1] >= 16u8 && o[1] <= 31u8) || (o[0] == 192u8 && o[1] == 168u8)) { return true }
+            if (o[0] == 169u8 && o[1] == 254u8) { return true }
+            if (o[0] == 100u8 && o[1] >= 64u8 && o[1] <= 127u8) { return true }
+        }
+        let v6_opt: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(norm_host)?) } catch { _ => .None }
+        if (v6_opt is .Some(ip6)) {
+            let o = ip6.octets()
+            if ((o[0] & 0xFEu8) == 0xFCu8 || (o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0x80u8)) { return true }
+        }
+    }
+    false
+}
+
+pub fn build_plugin_overlay_html_csp(req_host: str, is_tls: bool, bind_host: str, bind_port: u16, loopback_bound: bool) -> str {
+    let scheme = if (is_tls) { "https" } else { "http" }
+    let raw_host = req_host.trim()
+    let src = if (!raw_host.is_empty() && is_allowed_csp_host(raw_host, is_tls, bind_host, bind_port, loopback_bound)) {
+        "'self' ${scheme}://${raw_host}"
+    } else {
+        "'self'"
+    }
+    "sandbox allow-scripts; default-src ${src} data: blob:; script-src ${src} 'unsafe-inline'; style-src ${src} 'unsafe-inline'; img-src ${src} data: blob:; media-src ${src} data: blob:; font-src ${src} data: blob:; connect-src ${src}; object-src 'none'; frame-src 'none'; child-src 'none'; base-uri 'none'; form-action 'none'"
+}
 
 pub fn plugin_widget_layout_key(plugin_uuid: str, widget_id: str) -> str {
     "plugin:${plugin_uuid.trim()}:${widget_id.trim()}"
@@ -368,7 +460,11 @@ pub fn render_overlay_sdk_js() -> str {
 (function(global) {
   'use strict';
   function parsePluginUUID(pathname) {
-    const m = /^\\/plugins\\/([^/]+)(?:\\/|$$)/.exec(String(pathname || ''));
+    const m = /^\\/plugins\\/([^/]+)(?:\\/t\\/[^/]+)?(?:\\/|$$)/.exec(String(pathname || ''));
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+  function parsePathPluginToken(pathname) {
+    const m = /^\\/plugins\\/[^/]+\\/t\\/([^/]+)(?:\\/|$$)/.exec(String(pathname || ''));
     return m ? decodeURIComponent(m[1]) : '';
   }
   function ensureStyleTag(id) {
@@ -402,75 +498,145 @@ pub fn render_overlay_sdk_js() -> str {
     }
     const borderTag = ensureStyleTag('tc-plugin-border-override');
     borderTag.textContent = style.hide_card_borders
-      ? ':root{--tc-border:transparent!important;--tc-border-width:0px!important;--tc-shadow:none!important;}.card,.msg,.panel,.widget{border-color:transparent!important;box-shadow:none!important;}'
+      ? ':root{--tc-border:transparent!important;--tc-border-width:0px!important;--tc-shadow:none!important;}.card,.msg,.panel,.widget,[class*="card"]{border-color:transparent!important;box-shadow:none!important;}'
       : '';
     const customTag = ensureStyleTag('tc-plugin-custom-css');
     customTag.textContent = (typeof style.custom_css === 'string') ? style.custom_css : '';
+  }
+  function cacheBust(url) {
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_ts=' + Date.now();
   }
   function connect(userOptions) {
     const opts = userOptions || {};
     const params = new URLSearchParams(window.location.search);
     const pluginUUID = String(opts.pluginUUID || parsePluginUUID(window.location.pathname) || '').trim();
     const widgetId = String(opts.widgetId || params.get('widget') || '').trim();
-    const token = String(opts.token || params.get('token') || '').trim();
+    const pathPluginToken = parsePathPluginToken(window.location.pathname);
+    const queryPluginToken = String(params.get('plugin_token') || '').trim();
+    const optPluginToken = String(opts.pluginToken || '').trim();
+    const authParamName = 'plugin_token';
+    const pluginToken = pathPluginToken || queryPluginToken || optPluginToken;
+    const embedded = params.get('embedded') === '1';
+    const preview = params.get('preview') === '1';
+    let expectedParentOrigin = window.location.origin;
+    try { expectedParentOrigin = new URL(window.location.href).origin; } catch (_) {}
+    if (document.documentElement) {
+      document.documentElement.classList.toggle('tc-embedded', embedded);
+      document.documentElement.classList.toggle('tc-preview', preview);
+    }
     const q = new URLSearchParams();
     if (widgetId) q.set('widget', widgetId);
-    if (token) q.set('token', token);
+    if (pluginToken) q.set(authParamName, pluginToken);
     const qStr = q.toString();
     const qSuffix = qStr ? ('?' + qStr) : '';
     const styleListeners = typeof opts.onStyle === 'function' ? [opts.onStyle] : [];
     const eventListeners = typeof opts.onEvent === 'function' ? [opts.onEvent] : [];
+    const reloadListeners = typeof opts.onReload === 'function' ? [opts.onReload] : [];
+    let lastStyle = { values: {}, custom_css: '', use_host_theme: false, hide_card_borders: false };
+    let lastHostTheme = {};
+    let es = null;
+    let closedByCaller = false;
+    function attachMediaToken(valuesObj) {
+      if (!pluginToken || !pluginUUID || !valuesObj || typeof valuesObj !== 'object') return valuesObj || {};
+      const prefix = '/plugins/' + encodeURIComponent(pluginUUID) + '/media/';
+      const out = {};
+      Object.keys(valuesObj).forEach(function(k) {
+        const v = valuesObj[k];
+        if (typeof v === 'string' && v.indexOf(prefix) === 0 && v.indexOf('plugin_token=') < 0 && v.indexOf('token=') < 0) {
+          out[k] = v + (v.indexOf('?') >= 0 ? '&' : '?') + authParamName + '=' + encodeURIComponent(pluginToken);
+        } else {
+          out[k] = v;
+        }
+      });
+      return out;
+    }
     function emitStyle(st, ht) {
-      applyStyleAndTheme(st || {}, ht || {});
-      styleListeners.forEach(function(fn) { try { fn(st || {}, ht || {}); } catch (_) {} });
+      if (st && typeof st === 'object') {
+        lastStyle = {
+          values: attachMediaToken(Object.assign({}, st.values || {})),
+          custom_css: String(st.custom_css || ''),
+          use_host_theme: !!st.use_host_theme,
+          hide_card_borders: !!st.hide_card_borders
+        };
+      }
+      if (ht && typeof ht === 'object') lastHostTheme = Object.assign({}, ht);
+      applyStyleAndTheme(lastStyle, lastHostTheme);
+      styleListeners.forEach(function(fn) { try { fn(lastStyle, lastHostTheme); } catch (_) {} });
     }
     function emitEvent(name, payload) {
       eventListeners.forEach(function(fn) { try { fn(name, payload); } catch (_) {} });
     }
-    if (pluginUUID) {
-      fetch('/plugins/' + encodeURIComponent(pluginUUID) + '/widget-style' + qSuffix, { cache: 'no-store' })
+    function fetchWidgetStyle() {
+      if (!pluginUUID) return;
+      fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/widget-style' + qSuffix), { cache: 'no-store' })
         .then(function(r) { return r.ok ? r.json() : null; })
         .then(function(d) { if (d) emitStyle(d.style, d.host_theme); })
         .catch(function() {});
-      fetch('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix, { cache: 'no-store' })
+    }
+    function fetchState() {
+      if (!pluginUUID) return;
+      fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix), { cache: 'no-store' })
         .then(function(r) { return r.ok ? r.json() : null; })
         .then(function(d) {
           if (!d) return;
-          if (widgetId && d.styles && d.styles[widgetId]) emitStyle(d.styles[widgetId], d.host_theme);
+          if (widgetId && d.styles && d.styles[widgetId]) emitStyle(d.styles[widgetId], d.host_theme || lastHostTheme);
+          else if (d.host_theme) emitStyle(null, d.host_theme);
           if (d.events && typeof d.events === 'object') {
             Object.keys(d.events).forEach(function(k) { emitEvent(k, d.events[k]); });
           }
         })
         .catch(function() {});
-      try {
-        const es = new EventSource('/plugins/' + encodeURIComponent(pluginUUID) + '/events' + qSuffix);
-        es.addEventListener('style', function(ev) {
-          try { const p = JSON.parse(ev.data); emitStyle(p.style, p.host_theme); } catch (_) {}
-        });
-        es.addEventListener('reload', function() {
-          fetch('/plugins/' + encodeURIComponent(pluginUUID) + '/widget-style' + qSuffix, { cache: 'no-store' })
-            .then(function(r) { return r.ok ? r.json() : null; })
-            .then(function(d) { if (d) emitStyle(d.style, d.host_theme); })
-            .catch(function() {});
-        });
-        if (Array.isArray(opts.events)) {
-          opts.events.forEach(function(name) {
-            es.addEventListener(name, function(ev) {
-              try { emitEvent(name, JSON.parse(ev.data)); } catch (_) {}
-            });
-          });
-        }
-        es.onmessage = function(ev) {
-          try { const p = JSON.parse(ev.data); emitEvent((p && p.event_name) || '', p && p.payload !== undefined ? p.payload : p); } catch (_) {}
-        };
-      } catch (_) {}
     }
+    function closeConnection() {
+      closedByCaller = true;
+      if (es) { try { es.close(); } catch (_) {} es = null; }
+    }
+    if (pluginUUID) {
+      fetchWidgetStyle();
+      if (!preview || opts.connectInPreview) {
+        fetchState();
+        try {
+          es = new EventSource('/plugins/' + encodeURIComponent(pluginUUID) + '/events' + qSuffix);
+          es.addEventListener('style', function(ev) {
+            try { const p = JSON.parse(ev.data); emitStyle(p.style, p.host_theme || lastHostTheme); } catch (_) {}
+          });
+          es.addEventListener('reload', function() { fetchWidgetStyle(); });
+          es.addEventListener('plugin_reloaded', function(ev) {
+            let p = {}; try { p = JSON.parse(ev.data || '{}'); } catch (_) {}
+            reloadListeners.forEach(function(fn) { try { fn(p); } catch (_) {} });
+            fetchWidgetStyle(); fetchState();
+          });
+          if (Array.isArray(opts.events)) {
+            opts.events.forEach(function(name) {
+              es.addEventListener(name, function(ev) {
+                try { emitEvent(name, JSON.parse(ev.data)); } catch (_) {}
+              });
+            });
+          }
+          es.onmessage = function(ev) {
+            try { const p = JSON.parse(ev.data); emitEvent((p && p.event_name) || '', p && p.payload !== undefined ? p.payload : p); } catch (_) {}
+          };
+        } catch (_) {}
+      }
+    }
+    window.addEventListener('beforeunload', closeConnection);
+    window.addEventListener('pagehide', closeConnection);
+    window.addEventListener('message', function(ev) {
+      if (ev.source !== window.parent || ev.origin !== expectedParentOrigin || !ev.data) return;
+      if (ev.data.type === 'tc:overlay:close') { closeConnection(); return; }
+      if (ev.data.type !== 'tc:overlay:style') return;
+      if (widgetId && ev.data.widget_id && ev.data.widget_id !== widgetId) return;
+      emitStyle(ev.data.style || {}, ev.data.host_theme || lastHostTheme);
+    });
     return {
-      onStyle: function(fn) { if (typeof fn === 'function') styleListeners.push(fn); },
-      onEvent: function(fn) { if (typeof fn === 'function') eventListeners.push(fn); }
+      pluginUUID: pluginUUID, widgetId: widgetId, embedded: embedded, preview: preview,
+      onStyle: function(fn) { if (typeof fn === 'function') { styleListeners.push(fn); fn(lastStyle, lastHostTheme); } },
+      onEvent: function(fn) { if (typeof fn === 'function') eventListeners.push(fn); },
+      onReload: function(fn) { if (typeof fn === 'function') reloadListeners.push(fn); },
+      close: closeConnection
     };
   }
-  global.TownCrierOverlay = { connect: connect };
+  global.TownCrierOverlay = { connect: connect, parsePluginUUID: parsePluginUUID };
 })(window);
 """
 }

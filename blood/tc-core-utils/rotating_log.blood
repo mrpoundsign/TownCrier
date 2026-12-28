@@ -1,0 +1,504 @@
+namespace tc_core_utils
+
+// Rotating file logger mirroring Go pkg/logging/rotating.go:
+// - Active log file rotation when exceeding max_size_bytes (default 10 MB)
+// - Timestamped .zip archive compression (staged via .zip.tmp, stale temp cleanup)
+// - Pruning by max_backups (default 5) and max_age_secs (default 30 days)
+// - Bounded tail reader (read_tail / read_tail_file) and --log-cwd CLI flag parser
+
+pub const DEFAULT_LOG_MAX_SIZE_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+pub const DEFAULT_LOG_MAX_BACKUPS: u64 = 5u64
+pub const DEFAULT_LOG_MAX_AGE_SECS: i64 = 30 * 86400
+pub const DEFAULT_TAIL_MAX_BYTES: u64 = 64u64 * 1024u64
+
+@derive(Eq, Show)
+pub struct RotatingLogOptions {
+    pub path: str
+    pub max_size_bytes: u64 = DEFAULT_LOG_MAX_SIZE_BYTES
+    pub max_backups: u64 = DEFAULT_LOG_MAX_BACKUPS
+    pub max_age_secs: i64 = DEFAULT_LOG_MAX_AGE_SECS
+    pub compress: bool = true
+}
+
+@derive(Eq, Show)
+pub struct RotatingLog {
+    pub path: str
+    pub dir: str
+    pub stem: str
+    pub ext: str
+    pub max_size_bytes: u64
+    pub max_backups: u64
+    pub max_age_secs: i64
+    pub compress: bool
+    pub current_size: u64
+}
+
+@derive(Eq, Show)
+struct RotatedBackupEntry {
+    path: str
+    name: str
+    ts_ms: i64
+    seq: u64
+    compressed: bool
+}
+
+fn split_dir_stem_ext(raw_path: str) -> (str, str, str) {
+    let p = raw_path.replace("\\", "/")
+    let last_slash: Option<u64> = .None
+    for i in 0..p.len() {
+        if (p.byte(i) == '/') { last_slash = .Some(i) }
+    }
+    let (dir, base) = match (last_slash) {
+        .Some(si) => (if (si == 0u64) { "/" } else { p[0..si].clone() }, p[(si + 1u64)..p.len()].clone())
+        .None => (".", p)
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0..base.len() {
+        if (base.byte(i) == '.') { last_dot = .Some(i) }
+    }
+    match (last_dot) {
+        .Some(di) => {
+            if (di == 0u64) { (dir, base, "") }
+            else { (dir, base[0..di].clone(), base[di..base.len()].clone()) }
+        }
+        .None => (dir, base, "")
+    }
+}
+
+fn join_log_path(dir: str, name: str) -> str {
+    if (dir == "." || dir.is_empty()) { return name.clone() }
+    if (dir == "/") { return "/${name}" }
+    if (dir.ends_with("/")) { return "${dir}${name}" }
+    "${dir}/${name}"
+}
+
+fn pad2(v: i64) -> str {
+    if (v < 10) { "0${v}" } else { "${v}" }
+}
+
+fn pad3(v: i64) -> str {
+    if (v < 10) { "00${v}" }
+    else if (v < 100) { "0${v}" }
+    else { "${v}" }
+}
+
+fn pad4(v: i64) -> str {
+    if (v < 10) { "000${v}" }
+    else if (v < 100) { "00${v}" }
+    else if (v < 1000) { "0${v}" }
+    else { "${v}" }
+}
+
+fn format_backup_ts_ms(unix_ms: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: unix_ms * 1_000_000 })
+    let ms = (dt.time.nano.to_i64() / 1_000_000)
+    "${pad4(dt.date.year.to_i64())}-${pad2(dt.date.month.to_i64())}-${pad2(dt.date.day.to_i64())}T${pad2(dt.time.hour.to_i64())}-${pad2(dt.time.minute.to_i64())}-${pad2(dt.time.second.to_i64())}.${pad3(ms)}"
+}
+
+fn parse_digits_range(s: str, start: u64, count: u64) -> Option<i64> {
+    if (start + count > s.len()) { return .None }
+    let acc: i64 = 0
+    for i in start..(start + count) {
+        let ch = s.byte(i)
+        if (ch < '0' || ch > '9') { return .None }
+        acc = acc * 10 + (ch - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+fn parse_backup_ts_ms(ts_part: str) -> Option<i64> {
+    // Format: YYYY-MM-DDTHH-MM-SS.mmm (23 bytes)
+    if (ts_part.len() != 23u64) { return .None }
+    if (ts_part.byte(4u64) != '-' || ts_part.byte(7u64) != '-' || ts_part.byte(10u64) != 'T'
+        || ts_part.byte(13u64) != '-' || ts_part.byte(16u64) != '-' || ts_part.byte(19u64) != '.') {
+        return .None
+    }
+    let .Some(yr) = parse_digits_range(ts_part, 0u64, 4u64) else { return .None }
+    let .Some(mo) = parse_digits_range(ts_part, 5u64, 2u64) else { return .None }
+    let .Some(dy) = parse_digits_range(ts_part, 8u64, 2u64) else { return .None }
+    let .Some(hr) = parse_digits_range(ts_part, 11u64, 2u64) else { return .None }
+    let .Some(mi) = parse_digits_range(ts_part, 14u64, 2u64) else { return .None }
+    let .Some(sc) = parse_digits_range(ts_part, 17u64, 2u64) else { return .None }
+    let .Some(ms) = parse_digits_range(ts_part, 20u64, 3u64) else { return .None }
+    if (mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || sc > 59) { return .None }
+    let .Some(m_val) = std.time.Month.check(mo.to_u8()) else { return .None }
+    let .Some(d_val) = std.time.Day.check(dy.to_u8()) else { return .None }
+    let d_opt: Option<std.time.Date> = try {
+        .Some(std.time.date(yr.to_i32(), m_val, d_val)?)
+    } catch { _ => .None }
+    let .Some(date) = d_opt else { return .None }
+    let days = std.time.days_from_civil(date)
+    let secs = days * 86400 + hr * 3600 + mi * 60 + sc
+    .Some(secs * 1000 + ms)
+}
+
+fn parse_backup_filename(name: str, stem: str, ext: str) -> Option<RotatedBackupEntry> {
+    let prefix = "${stem}-"
+    if (!name.starts_with(prefix)) { return .None }
+    let rest = name[prefix.len()..name.len()].clone()
+    let compressed = false
+    if (rest.ends_with(".zip")) {
+        compressed = true
+        rest = rest[0..(rest.len() - 4u64)].clone()
+    } else if (!ext.is_empty() && rest.ends_with(ext)) {
+        rest = rest[0..(rest.len() - ext.len())].clone()
+    } else if (ext.is_empty() && !rest.contains(".zip.tmp")) {
+        // No extension on active log file
+    } else {
+        return .None
+    }
+    if (rest.len() < 23u64) { return .None }
+    let .Some(ts_ms) = parse_backup_ts_ms(rest[0..23u64].clone()) else { return .None }
+    let seq: u64 = 0u64
+    if (rest.len() > 23u64) {
+        if (rest.byte(23u64) != '-') { return .None }
+        let seq_s = rest[24u64..rest.len()].clone()
+        if (seq_s.is_empty()) { return .None }
+        let parsed = std.num.parse_u64(seq_s) catch { _ => return .None }
+        if (parsed < 1u64) { return .None }
+        seq = parsed
+    }
+    .Some(RotatedBackupEntry { path: "", name: name.clone(), ts_ms: ts_ms, seq: seq, compressed: compressed })
+}
+
+fn entry_comes_before(a: RotatedBackupEntry, b: RotatedBackupEntry) -> bool {
+    if (a.ts_ms != b.ts_ms) { return a.ts_ms > b.ts_ms }
+    if (a.seq != b.seq) { return a.seq > b.seq }
+    if (a.compressed != b.compressed) { return a.compressed }
+    a.name > b.name
+}
+
+fn list_rotated_backup_entries(dir: str, stem: str, ext: str) -> Vec<RotatedBackupEntry> needs { std.sys.Fs } {
+    let listed = std.sys.Fs.list(dir) catch { _ => return [] }
+    let entries: Vec<RotatedBackupEntry> = []
+    for de in listed {
+        if (de.kind == .Dir) { continue }
+        if (parse_backup_filename(de.name, stem, ext) is .Some(parsed)) {
+            parsed.path = join_log_path(dir, de.name)
+            entries.push(parsed)
+        }
+    }
+    // Insertion sort newest-first (small N, typically <= max_backups + 2)
+    let n = entries.len()
+    for i in 1..n {
+        let j = i
+        while (j > 0u64 && entry_comes_before(entries[j], entries[j - 1u64])) {
+            let tmp = entries[j].clone()
+            entries[j] = entries[j - 1u64].clone()
+            entries[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+    entries
+}
+
+fn clean_stale_log_temp_files(dir: str, stem: str, ext: str) needs { std.sys.Fs } {
+    let listed = std.sys.Fs.list(dir) catch { _ => return }
+    let prefix = "${stem}-"
+    for de in listed {
+        if (de.kind == .Dir) { continue }
+        if (!de.name.starts_with(prefix) || !de.name.ends_with(".zip.tmp")) { continue }
+        let trimmed = de.name[0..(de.name.len() - 4u64)].clone()
+        if (parse_backup_filename(trimmed, stem, ext) is .Some(_)) {
+            std.sys.Fs.remove(join_log_path(dir, de.name)) catch { _ => () }
+        }
+    }
+}
+
+fn backup_base_exists(dir: str, base_name: str, ext: str) -> bool needs { std.sys.Fs } {
+    let p1 = join_log_path(dir, "${base_name}${ext}")
+    let p2 = join_log_path(dir, "${base_name}.zip")
+    let e1 = std.sys.Fs.exists(p1) catch { _ => false }
+    if (e1) { return true }
+    std.sys.Fs.exists(p2) catch { _ => false }
+}
+
+fn next_rotated_log_path(dir: str, stem: str, ext: str, now_ms: i64) -> str needs { std.sys.Fs } {
+    let ts_str = format_backup_ts_ms(now_ms)
+    let target_ms = parse_backup_ts_ms(ts_str) ?? now_ms
+    let entries = list_rotated_backup_entries(dir, stem, ext)
+    let has_match = false
+    let max_seq: u64 = 0u64
+    for e in entries {
+        if (e.ts_ms == target_ms) {
+            if (!has_match || e.seq > max_seq) {
+                has_match = true
+                max_seq = e.seq
+            }
+        }
+    }
+    if (!has_match) {
+        let base = "${stem}-${ts_str}"
+        if (!backup_base_exists(dir, base, ext)) {
+            return join_log_path(dir, "${base}${ext}")
+        }
+    }
+    let seq = max_seq + 1u64
+    while (true) {
+        let cand = "${stem}-${ts_str}-${seq}"
+        if (!backup_base_exists(dir, cand, ext)) {
+            return join_log_path(dir, "${cand}${ext}")
+        }
+        seq += 1u64
+    }
+    join_log_path(dir, "${stem}-${ts_str}-1${ext}")
+}
+
+fn compress_log_file_to_zip(src_path: str, dst_zip_path: str, entry_name: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(src_path) catch { _ => return false }
+    let arch = zip.Archive.new()
+    arch.put(entry_name, raw.view_of(), .Deflated) catch { _ => return false }
+    let zbytes = zip.Archive.to_bytes(arch)
+    let tmp_path = "${dst_zip_path}.tmp"
+    std.sys.Fs.write(tmp_path, zbytes) catch { _ => return false }
+    let renamed = try {
+        std.sys.Fs.rename(tmp_path, dst_zip_path)?
+        true
+    } catch { _ => false }
+    if (!renamed) {
+        std.sys.Fs.remove(tmp_path) catch { _ => () }
+        return false
+    }
+    true
+}
+
+fn run_log_maintenance(r: RotatingLog, now_ms: i64) needs { std.sys.Fs } {
+    let entries = list_rotated_backup_entries(r.dir, r.stem, r.ext)
+    if (r.compress) {
+        for e in entries {
+            if (e.compressed) { continue }
+            let zip_name = if (!r.ext.is_empty() && e.name.ends_with(r.ext)) {
+                "${e.name[0..(e.name.len() - r.ext.len())]}.zip"
+            } else {
+                "${e.name}.zip"
+            }
+            let zip_path = join_log_path(r.dir, zip_name)
+            let already = std.sys.Fs.exists(zip_path) catch { _ => false }
+            if (already) {
+                std.sys.Fs.remove(e.path) catch { _ => () }
+                continue
+            }
+            if (compress_log_file_to_zip(e.path, zip_path, e.name)) {
+                std.sys.Fs.remove(e.path) catch { _ => () }
+            }
+        }
+        entries = list_rotated_backup_entries(r.dir, r.stem, r.ext)
+    }
+    let kept: u64 = 0u64
+    let max_age_ms = r.max_age_secs * 1000
+    for e in entries {
+        let too_old = r.max_age_secs > 0 && (now_ms - e.ts_ms) > max_age_ms
+        let too_many = r.max_backups > 0u64 && kept >= r.max_backups
+        if (too_old || too_many) {
+            std.sys.Fs.remove(e.path) catch { _ => () }
+            continue
+        }
+        kept += 1u64
+    }
+}
+
+pub fn RotatingLog.open_at(opts: RotatingLogOptions, now_ms: i64) -> RotatingLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = opts.path.trim()
+    let (dir, stem, ext) = split_dir_stem_ext(clean)
+    if (!dir.is_empty() && dir != ".") {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let r = RotatingLog {
+        path: clean
+        dir: dir
+        stem: stem
+        ext: ext
+        max_size_bytes: opts.max_size_bytes
+        max_backups: opts.max_backups
+        max_age_secs: opts.max_age_secs
+        compress: opts.compress
+        current_size: 0u64
+    }
+    clean_stale_log_temp_files(r.dir, r.stem, r.ext)
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(r.path)?) } catch { _ => .None }
+    if (st_opt is .Some(st)) {
+        if (r.max_size_bytes > 0u64 && st.len >= r.max_size_bytes) {
+            let rot_path = next_rotated_log_path(r.dir, r.stem, r.ext, now_ms)
+            std.sys.Fs.rename(r.path, rot_path) catch { _ => () }
+        }
+    }
+    let fd = std.sys.Fs.open(r.path, .Append)?
+    let final_len = try { std.sys.Fs.stat_fd(fd)?.len } catch { _ => 0u64 }
+    std.sys.Fs.close_quiet(move fd)
+    r.current_size = final_len
+    run_log_maintenance(r, now_ms)
+    r
+}
+
+pub fn RotatingLog.open(opts: RotatingLogOptions) -> RotatingLog needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now_ms = std.time.wall_ns() / 1_000_000
+    RotatingLog.open_at(opts, now_ms)?
+}
+
+pub fn RotatingLog.write_bytes_at(mut r: RotatingLog, data: [u8], now_ms: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (r.max_size_bytes > 0u64 && r.current_size > 0u64 && r.current_size + data.len() > r.max_size_bytes) {
+        let rot_path = next_rotated_log_path(r.dir, r.stem, r.ext, now_ms)
+        let rotated = try {
+            std.sys.Fs.rename(r.path, rot_path)?
+            true
+        } catch { _ => false }
+        if (rotated) {
+            r.current_size = 0u64
+            run_log_maintenance(r, now_ms)
+        }
+    }
+    let fd = std.sys.Fs.open(r.path, .Append)?
+    let w_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if (w_err is .Some(e)) { fail e }
+    r.current_size += data.len()
+    data.len()
+}
+
+pub fn RotatingLog.write_bytes(mut r: RotatingLog, data: [u8]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now_ms = std.time.wall_ns() / 1_000_000
+    r.write_bytes_at(data, now_ms)?
+}
+
+pub fn RotatingLog.write_line_at(mut r: RotatingLog, line: str, now_ms: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    buf.push_str(line)
+    if (!line.ends_with("\n")) {
+        buf.push_byte('\n')
+    }
+    r.write_bytes_at(buf.view_of(), now_ms)?
+}
+
+pub fn RotatingLog.write_line(mut r: RotatingLog, line: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now_ms = std.time.wall_ns() / 1_000_000
+    r.write_line_at(line, now_ms)?
+}
+
+pub fn RotatingLog.read_tail(r: RotatingLog, max_bytes: u64) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_tail_file(r.path, max_bytes)?
+}
+
+/// Reads up to the trailing `max_bytes` of `path` (defaults to 64 KiB when 0).
+/// When truncated, discards any leading partial line and returns `truncated = true`.
+pub fn read_tail_file(path: str, max_bytes: u64) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let limit = if (max_bytes == 0u64) { DEFAULT_TAIL_MAX_BYTES } else { max_bytes }
+    let raw = std.sys.Fs.read(path)?
+    let truncated = false
+    let start: u64 = 0u64
+    if (raw.len() > limit) {
+        truncated = true
+        start = raw.len() - limit
+        // Discard partial leading line if a newline appears before the end.
+        let nl: Option<u64> = .None
+        for i in start..raw.len() {
+            if (raw[i] == '\n') {
+                nl = .Some(i)
+                break
+            }
+        }
+        if (nl is .Some(ni)) {
+            if (ni + 1u64 < raw.len()) {
+                start = ni + 1u64
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() - start)
+    for i in start..raw.len() {
+        let ch = raw[i]
+        if (ch == '\r' && i + 1u64 < raw.len() && raw[i + 1u64] == '\n') {
+            continue
+        }
+        out.push_byte(ch)
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    (text, truncated)
+}
+
+/// Returns rotated backup log file paths (both .zip archives and uncompressed logs) newest-first.
+pub fn list_backup_log_files(active_log_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let clean = active_log_path.trim()
+    if (clean.is_empty()) { return [] }
+    let (dir, stem, ext) = split_dir_stem_ext(clean)
+    let entries = list_rotated_backup_entries(dir, stem, ext)
+    let out: Vec<str> = []
+    for e in entries {
+        out.push(e.path.clone())
+    }
+    out
+}
+
+/// Parses `-log-cwd` / `--log-cwd` (including `=true`/`=false`) from CLI args.
+pub fn parse_log_cwd_flag(args: [str]) -> bool {
+    let enabled = false
+    for arg in args {
+        if (arg == "-log-cwd" || arg == "--log-cwd") {
+            enabled = true
+        } else if (arg.starts_with("-log-cwd=") || arg.starts_with("--log-cwd=")) {
+            let eq = arg.find("=") catch { _ => continue }
+            let v = std.text.ascii_lower_str(arg[(eq + 1u64)..arg.len()].trim())
+            if (v == "1" || v == "true" || v == "t") { enabled = true }
+            else if (v == "0" || v == "false" || v == "f") { enabled = false }
+        }
+    }
+    enabled
+}
+
+test "rotating log rotates, compresses to zip, prunes max_backups and max_age, cleans tmp, and reads tail" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/logs")?
+        // Plant a stale .zip.tmp file that should be cleaned on open
+        std.sys.write_text("/logs/towncrier-2026-01-01T00-00-00.000.zip.tmp", "stale")?
+
+        let opts = RotatingLogOptions {
+            path: "/logs/towncrier.log"
+            max_size_bytes: 40u64
+            max_backups: 2u64
+            max_age_secs: 3600
+            compress: true
+        }
+        let t0: i64 = 1_700_000_000_000
+        let rl = RotatingLog.open_at(opts, t0)?
+        assert !(std.sys.Fs.exists("/logs/towncrier-2026-01-01T00-00-00.000.zip.tmp")?)
+
+        // Write lines that trigger 3 rotations over 3 seconds
+        let _ = rl.write_line_at("line-1-aaaaaaaaaaaaaaaaaaaaaaaa", t0)?
+        let _ = rl.write_line_at("line-2-bbbbbbbbbbbbbbbbbbbbbbbb", t0 + 1000)?
+        let _ = rl.write_line_at("line-3-cccccccccccccccccccccccc", t0 + 2000)?
+        let _ = rl.write_line_at("line-4-dddddddddddddddddddddddd", t0 + 3000)?
+
+        // max_backups = 2 -> only 2 newest .zip backups remain
+        let backups = list_backup_log_files("/logs/towncrier.log")
+        assert backups.len() == 2u64
+        assert backups[0].ends_with(".zip")
+        assert backups[1].ends_with(".zip")
+
+        // Verify zip contents are readable
+        let raw_z = std.sys.Fs.read(backups[0])?
+        let z_entries = read_backup_zip(raw_z.view_of())?
+        assert z_entries.len() == 1u64
+        let txt = std.text.from_utf8(z_entries[0].content.clone())?
+        assert txt.contains("line-3-")
+
+        // Age pruning removes backups older than max_age_secs (3600s)
+        let _ = rl.write_line_at("line-5-eeeeeeeeeeeeeeeeeeeeeeee", t0 + 10_000_000)?
+        let after_age = list_backup_log_files("/logs/towncrier.log")
+        assert after_age.len() == 1u64
+
+        // read_tail truncates and drops partial leading line
+        std.sys.write_text("/logs/tail.log", "first line\r\nsecond line\r\nthird line\r\n")?
+        let (tail_s, trunc) = read_tail_file("/logs/tail.log", 20u64)?
+        assert trunc
+        assert tail_s == "third line\n"
+        let (full_s, trunc2) = read_tail_file("/logs/tail.log", 1024u64)?
+        assert !trunc2 && full_s.contains("first line\nsecond line\nthird line\n")
+
+        assert parse_log_cwd_flag(["--log-cwd"])
+        assert !parse_log_cwd_flag(["--log-cwd", "--log-cwd=false"])
+        assert parse_log_cwd_flag(["-log-cwd=true"])
+    }
+}

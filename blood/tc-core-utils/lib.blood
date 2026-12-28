@@ -11,6 +11,9 @@ namespace tc_core_utils
 // pkg/phrase
 // =========================================================================
 
+pub const MAX_EXPANDED_PER_PATTERN: u64 = 256u64
+pub const MAX_EXPANDED_TOTAL: u64 = 2048u64
+
 pub fn expand_template(tmpl: str, vars: Map<str, str>) -> str {
     let out = std.bytes.Bytes.with_capacity(tmpl.len() + 32)
     let n = tmpl.len()
@@ -47,6 +50,160 @@ pub fn expand_template(tmpl: str, vars: Map<str, str>) -> str {
         i += 1
     }
     out.to_str() ?? tmpl.clone()
+}
+
+fn phrase_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+fn phrase_normalize_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_space = true
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (phrase_is_space(ch)) {
+            if (!in_space) {
+                out.push_byte(' ')
+                in_space = true
+            }
+        } else {
+            out.push_byte(ch)
+            in_space = false
+        }
+    }
+    let res = out.to_str() ?? ""
+    res.trim()
+}
+
+fn phrase_cartesian_append(prefixes: [str], suffixes: [str], cap_limit: u64) -> Vec<str> {
+    if (prefixes.len() == 0u64 || suffixes.len() == 0u64) {
+        return []
+    }
+    let out: Vec<str> = []
+    for p in prefixes {
+        for sf in suffixes {
+            out.push("${p}${sf}")
+            if (out.len() >= cap_limit) {
+                return out
+            }
+        }
+    }
+    out
+}
+
+fn phrase_parse_seq(s: str, start_pos: u64, in_group: bool) -> (Vec<str>, u64) {
+    let cur: Vec<str> = [""]
+    let pos = start_pos
+    let n = s.len()
+    while (pos < n) {
+        let ch = s.byte(pos)
+        if (in_group && (ch == ',' || ch == ')')) {
+            return (cur, pos)
+        }
+        if (ch == '(') {
+            let (choices, end_pos, ok) = phrase_parse_group(s, pos + 1u64)
+            if (ok) {
+                cur = phrase_cartesian_append(cur.view_of(), choices.view_of(), MAX_EXPANDED_PER_PATTERN)
+                pos = end_pos + 1u64
+                continue
+            }
+        }
+        let dec = std.text.decode_char(s, pos)
+        let width: u64 = if (dec.len == 0u64) { 1u64 } else { dec.len }
+        let end_c = std.num.min<u64>(pos + width, n)
+        let piece = s[pos..end_c].clone()
+        for i in 0..cur.len() {
+            let next = "${cur[i]}${piece}"
+            cur[i] = next
+        }
+        pos = end_c
+    }
+    (cur, pos)
+}
+
+fn phrase_parse_group(s: str, start_pos: u64) -> (Vec<str>, u64, bool) {
+    let choices: Vec<str> = []
+    let pos = start_pos
+    let n = s.len()
+    while (true) {
+        let (branch, next_pos) = phrase_parse_seq(s, pos, true)
+        for item in branch {
+            if (choices.len() >= MAX_EXPANDED_PER_PATTERN) { break }
+            choices.push(item.clone())
+        }
+        if (next_pos >= n) {
+            return ([], start_pos, false)
+        }
+        let sep = s.byte(next_pos)
+        if (sep == ')') {
+            return (choices, next_pos, true)
+        }
+        if (sep == ',') {
+            pos = next_pos + 1u64
+            continue
+        }
+        return ([], start_pos, false)
+    }
+    ([], start_pos, false)
+}
+
+/// Expands parenthesized comma-separated choice groups, e.g. "(hi, hey) nana" -> ["hi nana", "hey nana"].
+/// Supports nested groups, empty choices "(, hi, hey) nana", whitespace normalization,
+/// case-insensitive deduplication, and caps output at MAX_EXPANDED_PER_PATTERN (256).
+pub fn expand_phrase_choices(pattern: str) -> Vec<str> {
+    let trimmed = pattern.trim()
+    if (trimmed.is_empty()) { return [] }
+    let (raw, _end) = phrase_parse_seq(trimmed, 0u64, false)
+    if (raw.len() == 0u64) { return [] }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for cand in raw {
+        let norm = phrase_normalize_ws(cand)
+        if (norm.is_empty()) { continue }
+        let key = std.text.ascii_lower_str(norm)
+        if (seen.contains(key)) { continue }
+        let _ = seen.insert(key)
+        out.push(norm)
+        if (out.len() >= MAX_EXPANDED_PER_PATTERN) { break }
+    }
+    out
+}
+
+/// Expands and deduplicates a list of choice-group patterns in order, capped at MAX_EXPANDED_TOTAL (2048).
+pub fn expand_phrase_choice_list(patterns: [str]) -> Vec<str> {
+    if (patterns.len() == 0u64) { return [] }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for pat in patterns {
+        for exp in expand_phrase_choices(pat) {
+            let key = std.text.ascii_lower_str(exp)
+            if (seen.contains(key)) { continue }
+            let _ = seen.insert(key)
+            out.push(exp.clone())
+            if (out.len() >= MAX_EXPANDED_TOTAL) { return out }
+        }
+    }
+    out
+}
+
+/// Splits `s` on `sep` bytes occurring outside any parenthesized choice group.
+pub fn split_phrase_top_level(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch == '(') {
+            depth += 1u64
+        } else if (ch == ')') {
+            if (depth > 0u64) { depth -= 1u64 }
+        } else if (ch == sep && depth == 0u64) {
+            parts.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    parts.push(s[start..s.len()].clone())
+    parts
 }
 
 // =========================================================================
@@ -184,7 +341,7 @@ pub fn BotMatcher.is_bot_for_platform(
 }
 
 // =========================================================================
-// internal/netguard (SSRF validator)
+// internal/netguard (host/origin/path helpers + full SSRF IP/URL validator)
 // =========================================================================
 
 @derive(Copy, Eq, Show)
@@ -196,29 +353,286 @@ pub enum NetguardError {
 }
 
 fn parse_ipv4(host: str) -> Option<(u8, u8, u8, u8)> {
-    let parts = host.split(".")
-    if (parts.len() != 4) {
-        return .None
+    let ip_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(host)?)
+    } catch { _ => .None }
+    let .Some(ip) = ip_opt else { return .None }
+    let o = ip.octets()
+    .Some((o[0], o[1], o[2], o[3]))
+}
+
+fn strip_ip_zone(host: str) -> str {
+    let pct: Option<u64> = try { .Some(host.find("%")?) } catch { NotFound { .. } => .None }
+    match (pct) {
+        .Some(pi) => host[0..pi].clone()
+        .None => host.clone()
     }
-    let a = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    let b = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    let c = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    let d = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    if (a > 255 || b > 255 || c > 255 || d > 255) {
-        return .None
+}
+
+fn parse_ipv6_octets(host: str) -> Option<[u8; 16]> {
+    let clean = strip_ip_zone(host)
+    let ip_opt: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(clean)?)
+    } catch { _ => .None }
+    let .Some(ip) = ip_opt else { return .None }
+    .Some(ip.octets())
+}
+
+/// Trims whitespace and strips surrounding brackets on IPv6 literals.
+pub fn normalize_host(host: str) -> str {
+    let h = host.trim()
+    if (h.len() >= 2u64 && h.starts_with("[") && h.ends_with("]")) {
+        let inner = h[1u64..(h.len() - 1u64)].trim()
+        if (parse_ipv6_octets(inner) is .Some(_) || parse_ipv4(inner) is .Some(_)) {
+            return inner
+        }
     }
-    .Some((a.to_u8(), b.to_u8(), c.to_u8(), d.to_u8()))
+    h
+}
+
+/// Reports whether `host` refers to the local loopback interface.
+/// Empty host is treated as loopback (matching Go netguard.IsLoopbackHost).
+pub fn is_loopback_host(host: str) -> bool {
+    let h = normalize_host(host)
+    if (h.is_empty() || std.text.ascii_lower_str(h) == "localhost") {
+        return true
+    }
+    if (parse_ipv4(h) is .Some((a, _b, _c, _d))) {
+        return a == 127u8
+    }
+    if (parse_ipv6_octets(h) is .Some(o)) {
+        // ::1
+        let is_v6_lo = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+            && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+            && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8
+            && o[12] == 0u8 && o[13] == 0u8 && o[14] == 0u8 && o[15] == 1u8
+        if (is_v6_lo) { return true }
+        // ::ffff:127.x.x.x
+        let is_v4_mapped = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+            && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+            && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0xFFu8 && o[11] == 0xFFu8
+        if (is_v4_mapped) { return o[12] == 127u8 }
+    }
+    false
+}
+
+/// Reports whether `host` is an unspecified/all-interfaces bind address.
+pub fn is_wildcard_host(host: str) -> bool {
+    let h = normalize_host(host)
+    if (h == "0.0.0.0" || h == "::" || h == "*") {
+        return true
+    }
+    if (parse_ipv4(h) is .Some((a, b, c, d))) {
+        return a == 0u8 && b == 0u8 && c == 0u8 && d == 0u8
+    }
+    if (parse_ipv6_octets(h) is .Some(o)) {
+        for i in 0..16u64 {
+            if (o[i] != 0u8) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Reports whether a host or host:port network address refers to loopback.
+/// Unlike `is_loopback_host`, an empty address returns false.
+pub fn is_loopback_addr(addr: str) -> bool {
+    let raw = addr.trim()
+    if (raw.is_empty()) { return false }
+    let host = if (raw.starts_with("[")) {
+        let rb = raw.find("]") catch { _ => return false }
+        raw[1u64..rb].trim()
+    } else {
+        // Count colons: if exactly 1, split host:port; if >1, bare IPv6 literal
+        let colons: u64 = 0u64
+        let last_c: u64 = 0u64
+        for i in 0..raw.len() {
+            if (raw.byte(i) == ':') {
+                colons += 1u64
+                last_c = i
+            }
+        }
+        if (colons == 1u64) { raw[0u64..last_c].trim() } else { raw.clone() }
+    }
+    let norm = normalize_host(host)
+    if (norm.is_empty()) { return false }
+    is_loopback_host(norm)
+}
+
+fn validate_port_digits(port_s: str) -> bool {
+    if (port_s.is_empty()) { return false }
+    let p = std.num.parse_u64(port_s) catch { _ => return false }
+    p >= 1u64 && p <= 65535u64
+}
+
+/// Reports whether an HTTP/WebSocket Origin header is permitted when unauthenticated
+/// (empty, loopback http/https, or matching a non-wildcard `server_host` over http/https).
+/// Opaque `"null"`, `"file://"`, `"capacitor://"`, `"app://"`, and prefix-spoofed hosts
+/// (e.g. `"http://localhost.evil.com"`) are strictly rejected.
+pub fn is_allowed_local_origin(origin: str, server_host: str) -> bool {
+    let trimmed = origin.trim()
+    if (trimmed.is_empty()) { return true }
+    let low = std.text.ascii_lower_str(trimmed)
+    if (low == "null") { return false }
+    let after = if (low.starts_with("https://")) {
+        trimmed[8u64..trimmed.len()].clone()
+    } else if (low.starts_with("http://")) {
+        trimmed[7u64..trimmed.len()].clone()
+    } else {
+        return false
+    }
+    // Origins must not contain userinfo, whitespace, or control chars; stop authority at /, ?, #
+    let cut = after.len()
+    for i in 0..after.len() {
+        let ch = after.byte(i)
+        if (ch <= 0x20u8 || ch == 0x7Fu8) { return false }
+        if (ch == '/' || ch == '?' || ch == '#') {
+            cut = i
+            break
+        }
+    }
+    let auth = after[0u64..cut].clone()
+    if (auth.is_empty() || auth.contains("@")) { return false }
+    let h = if (auth.starts_with("[")) {
+        let rb = auth.find("]") catch { _ => return false }
+        let inner = auth[1u64..rb].clone()
+        if (rb + 1u64 < auth.len()) {
+            if (auth.byte(rb + 1u64) != ':') { return false }
+            if (!validate_port_digits(auth[(rb + 2u64)..auth.len()].clone())) { return false }
+        }
+        normalize_host(inner)
+    } else {
+        let col_opt: Option<u64> = try { .Some(auth.find(":")?) } catch { NotFound { .. } => .None }
+        if (col_opt is .Some(ci)) {
+            let port_s = auth[(ci + 1u64)..auth.len()].clone()
+            if (!validate_port_digits(port_s)) { return false }
+            normalize_host(auth[0u64..ci].clone())
+        } else {
+            normalize_host(auth)
+        }
+    }
+    if (h.is_empty()) { return false }
+    if (is_loopback_host(h)) { return true }
+    let clean_srv = normalize_host(server_host)
+    if (!clean_srv.is_empty() && !is_wildcard_host(clean_srv)) {
+        if (std.text.ascii_lower_str(h) == std.text.ascii_lower_str(clean_srv)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reports whether `target` resolves strictly inside `base_dir` (excluding `base_dir` itself).
+pub fn is_subpath(base_dir: str, target: str) -> bool {
+    let b_raw = base_dir.replace("\\", "/").trim()
+    let t_raw = target.replace("\\", "/").trim()
+    if (b_raw.is_empty() || t_raw.is_empty()) { return false }
+    let b = std.path.normalize(b_raw)
+    let t = std.path.normalize(t_raw)
+    if (b == t) { return false }
+    if (b == "/") {
+        return t.starts_with("/") && t.len() > 1u64 && !t.starts_with("/../") && t != "/.."
+    }
+    let prefix = if (b.ends_with("/")) { b.clone() } else { "${b}/" }
+    if (!t.starts_with(prefix)) { return false }
+    let rel = t[prefix.len()..t.len()].clone()
+    if (rel.is_empty() || rel == "." || rel == ".." || rel.starts_with("../")) {
+        return false
+    }
+    true
 }
 
 pub fn is_blocked_ipv4(a: u8, b: u8, c: u8, _d: u8) -> bool {
-    if (a == 0 || a == 127 || a == 10) { return true }
-    if (a == 172 && b >= 16 && b <= 31) { return true }
-    if (a == 192 && b == 168) { return true }
-    if (a == 169 && b == 254) { return true } // Link-local + cloud metadata 169.254.169.254
-    if (a == 100 && b >= 64 && b <= 127) { return true } // CGNAT
-    if (a == 198 && (b == 18 || b == 19)) { return true }
-    if (a == 192 && b == 0 && c == 0) { return true }
-    if (a >= 224) { return true } // Multicast / reserved
+    if (a == 0u8 || a == 10u8 || a == 127u8) { return true }
+    if (a == 100u8 && b >= 64u8 && b <= 127u8) { return true } // CGNAT 100.64.0.0/10
+    if (a == 169u8 && b == 254u8) { return true } // Link-local + cloud metadata 169.254.0.0/16
+    if (a == 172u8 && b >= 16u8 && b <= 31u8) { return true } // RFC1918 172.16.0.0/12
+    if (a == 192u8 && b == 0u8 && c == 0u8) { return true } // IETF 192.0.0.0/24
+    if (a == 192u8 && b == 0u8 && c == 2u8) { return true } // TEST-NET-1 192.0.2.0/24
+    if (a == 192u8 && b == 31u8 && c == 196u8) { return true } // AS112-v4 192.31.196.0/24
+    if (a == 192u8 && b == 52u8 && c == 193u8) { return true } // AMT 192.52.193.0/24
+    if (a == 192u8 && b == 88u8 && c == 99u8) { return true } // 6to4 Relay Anycast 192.88.99.0/24
+    if (a == 192u8 && b == 168u8) { return true } // RFC1918 192.168.0.0/16
+    if (a == 192u8 && b == 175u8 && c == 48u8) { return true } // Direct Delegation AS112 192.175.48.0/24
+    if (a == 198u8 && (b == 18u8 || b == 19u8)) { return true } // Benchmarking 198.18.0.0/15
+    if (a == 198u8 && b == 51u8 && c == 100u8) { return true } // TEST-NET-2 198.51.100.0/24
+    if (a == 203u8 && b == 0u8 && c == 113u8) { return true } // TEST-NET-3 203.0.113.0/24
+    if (a >= 224u8) { return true } // Multicast (224.0.0.0/4) + Reserved/Broadcast (240.0.0.0/4)
+    false
+}
+
+pub fn is_blocked_ipv6_octets(o: [u8; 16]) -> bool {
+    // IPv4-mapped ::ffff:a.b.c.d -> unmap and check IPv4 rules
+    let is_v4_mapped = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+        && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0xFFu8 && o[11] == 0xFFu8
+    if (is_v4_mapped) {
+        return is_blocked_ipv4(o[12], o[13], o[14], o[15])
+    }
+    // ::/96 (covers ::, ::1, and deprecated IPv4-compatible IPv6)
+    let top96_zero = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+        && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8
+    if (top96_zero) { return true }
+    // SIIT ::ffff:0:0:0/96 (0:0:0:0:ffff:0:0:0/96)
+    let is_siit = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+        && o[8] == 0xFFu8 && o[9] == 0xFFu8 && o[10] == 0u8 && o[11] == 0u8
+    if (is_siit) { return true }
+    // NAT64 well-known 64:ff9b::/96
+    if (o[0] == 0u8 && o[1] == 0x64u8 && o[2] == 0xFFu8 && o[3] == 0x9Bu8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+        && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8) { return true }
+    // NAT64 local-use 64:ff9b:1::/48
+    if (o[0] == 0u8 && o[1] == 0x64u8 && o[2] == 0xFFu8 && o[3] == 0x9Bu8
+        && o[4] == 0u8 && o[5] == 0x01u8) { return true }
+    // Discard-Only 100::/64
+    if (o[0] == 0x01u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8) { return true }
+    // 2001:... special-use prefixes
+    if (o[0] == 0x20u8 && o[1] == 0x01u8) {
+        // Teredo 2001::/32
+        if (o[2] == 0u8 && o[3] == 0u8) { return true }
+        // PCP / TURN Anycast 2001:1::1/128, 2001:1::2/128
+        if (o[2] == 0u8 && o[3] == 1u8 && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+            && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8
+            && o[12] == 0u8 && o[13] == 0u8 && o[14] == 0u8 && (o[15] == 1u8 || o[15] == 2u8)) { return true }
+        // Benchmarking 2001:2::/48
+        if (o[2] == 0u8 && o[3] == 2u8 && o[4] == 0u8 && o[5] == 0u8) { return true }
+        // AMT 2001:3::/32
+        if (o[2] == 0u8 && o[3] == 3u8) { return true }
+        // AS112-v6 2001:4:112::/48
+        if (o[2] == 0u8 && o[3] == 4u8 && o[4] == 0x01u8 && o[5] == 0x12u8) { return true }
+        // ORCHID 2001:10::/28 and ORCHIDv2 2001:20::/28
+        if (o[2] == 0u8 && ((o[3] & 0xF0u8) == 0x10u8 || (o[3] & 0xF0u8) == 0x20u8)) { return true }
+        // Documentation 2001:db8::/32
+        if (o[2] == 0x0Du8 && o[3] == 0xB8u8) { return true }
+    }
+    // 6to4 2002::/16
+    if (o[0] == 0x20u8 && o[1] == 0x02u8) { return true }
+    // Documentation 3fff::/20
+    if (o[0] == 0x3Fu8 && o[1] == 0xFFu8 && (o[2] & 0xF0u8) == 0x00u8) { return true }
+    // Segment Routing SIDs 5f00::/16
+    if (o[0] == 0x5Fu8 && o[1] == 0x00u8) { return true }
+    // ULA fc00::/7
+    if ((o[0] & 0xFEu8) == 0xFCu8) { return true }
+    // Link-local fe80::/10
+    if (o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0x80u8) { return true }
+    // Deprecated site-local fec0::/10
+    if (o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0xC0u8) { return true }
+    // Multicast ff00::/8
+    if (o[0] == 0xFFu8) { return true }
+    false
+}
+
+pub fn is_blocked_ip_str(host: str) -> bool {
+    let norm = normalize_host(host)
+    if (parse_ipv4(norm) is .Some((a, b, c, d))) {
+        return is_blocked_ipv4(a, b, c, d)
+    }
+    if (parse_ipv6_octets(norm) is .Some(o)) {
+        return is_blocked_ipv6_octets(o)
+    }
     false
 }
 
@@ -234,10 +648,13 @@ pub fn extract_url_host(url: str) -> str fails { NetguardError } {
     } else {
         fail .InvalidUrl
     }
-    // Strip path/query/fragment
+    // Strip path/query/fragment; reject whitespace/control characters in authority
     let cut = after.len()
     for i in 0..after.len() {
         let ch = after.byte(i)
+        if (ch <= 0x20u8 || ch == 0x7Fu8) {
+            fail .InvalidUrl
+        }
         if (ch == '/' || ch == '?' || ch == '#') {
             cut = i
             break
@@ -247,30 +664,32 @@ pub fn extract_url_host(url: str) -> str fails { NetguardError } {
     if (authority.is_empty()) {
         fail .InvalidUrl
     }
-    // Strip userinfo@
-    let at_opt: Option<u64> = try {
-        .Some(authority.find("@")?)
-    } catch {
-        NotFound { .. } => .None
+    // Reject embedded userinfo@ credentials (Go netguard.ErrInvalidOutboundURL parity)
+    if (authority.contains("@")) {
+        fail .InvalidUrl
     }
-    let hostport = if (at_opt is .Some(at_idx)) {
-        authority[at_idx + 1..authority.len()].clone()
-    } else {
-        authority
-    }
-    if (hostport.starts_with("[")) {
-        let end_idx = hostport.find("]") catch { NotFound { .. } => fail .InvalidUrl }
-        return std.text.ascii_lower_str(hostport[1..end_idx].clone())
+    if (authority.starts_with("[")) {
+        let end_idx = authority.find("]") catch { NotFound { .. } => fail .InvalidUrl }
+        if (end_idx + 1u64 < authority.len()) {
+            if (authority.byte(end_idx + 1u64) != ':') { fail .InvalidUrl }
+            let port_s = authority[(end_idx + 2u64)..authority.len()].clone()
+            if (!validate_port_digits(port_s)) { fail .InvalidUrl }
+        }
+        let inner = authority[1u64..end_idx].clone()
+        if (inner.is_empty()) { fail .InvalidUrl }
+        return std.text.ascii_lower_str(inner)
     }
     let col_opt: Option<u64> = try {
-        .Some(hostport.find(":")?)
+        .Some(authority.find(":")?)
     } catch {
         NotFound { .. } => .None
     }
     if (col_opt is .Some(col_idx)) {
-        std.text.ascii_lower_str(hostport[0..col_idx].clone())
+        let port_s = authority[(col_idx + 1u64)..authority.len()].clone()
+        if (!validate_port_digits(port_s)) { fail .InvalidUrl }
+        std.text.ascii_lower_str(authority[0..col_idx].clone())
     } else {
-        std.text.ascii_lower_str(hostport)
+        std.text.ascii_lower_str(authority)
     }
 }
 
@@ -280,38 +699,33 @@ pub fn validate_outbound_url(url: str, allow_private: bool) -> str fails { Netgu
         fail .InvalidUrl
     }
     if (!allow_private) {
-        if (host == "localhost"
-            || host.ends_with(".localhost")
-            || host.ends_with(".local")
-            || host.ends_with(".internal")
-            || host == "metadata.google.internal") {
+        let check_h = host.clone()
+        while (check_h.ends_with(".")) {
+            check_h = check_h[0..(check_h.len() - 1u64)].clone()
+        }
+        if (check_h.is_empty()
+            || check_h == "localhost"
+            || check_h.ends_with(".localhost")
+            || check_h.ends_with(".local")
+            || check_h.ends_with(".internal")
+            || check_h == "metadata.google.internal") {
             fail .BlockedHost
-        }
-        if (host == "::1"
-            || host == "::"
-            || host.starts_with("fc")
-            || host.starts_with("fd")
-            || host.starts_with("fe80:")
-            || host.starts_with("fe8")
-            || host.starts_with("fe9")
-            || host.starts_with("fea")
-            || host.starts_with("feb")) {
-            fail .PrivateAddress
-        }
-        if (host.starts_with("::ffff:")) {
-            let mapped = host[7..host.len()].clone()
-            if (parse_ipv4(mapped) is .Some((a, b, c, d))) {
-                if (is_blocked_ipv4(a, b, c, d)) {
-                    fail .PrivateAddress
-                }
-            } else {
-                fail .PrivateAddress
-            }
         }
         if (parse_ipv4(host) is .Some((a, b, c, d))) {
             if (is_blocked_ipv4(a, b, c, d)) {
                 fail .PrivateAddress
             }
+            return host
+        }
+        if (parse_ipv6_octets(host) is .Some(o)) {
+            if (is_blocked_ipv6_octets(o)) {
+                fail .PrivateAddress
+            }
+            return host
+        }
+        // Fail closed on unparsed colon-containing literals (e.g. malformed IPv6)
+        if (host.contains(":")) {
+            fail .InvalidUrl
         }
     }
     host
@@ -450,6 +864,115 @@ test "secrets store and redaction" {
     assert redact_message("auth=supersecret1234 ok", ["supersecret1234"]) == "auth=[REDACTED] ok"
     s.delete("twitch_token")
     assert s.get("twitch_token") is .None
+}
+
+test "phrase choice-group expansion supports nested groups, empty choices, unbalanced parens, and split" {
+    let e1 = expand_phrase_choices("(hi, hey) nana")
+    assert e1 == ["hi nana", "hey nana"]
+    let e2 = expand_phrase_choices("(, hi, hey) nana")
+    assert e2 == ["nana", "hi nana", "hey nana"]
+    let e3 = expand_phrase_choices("(activate, (switch, swap) to) desktop")
+    assert e3 == ["activate desktop", "switch to desktop", "swap to desktop"]
+    // Case-insensitive dedup + whitespace normalization
+    let e4 = expand_phrase_choices("  (Hi, hi,  HEY)   nana  ")
+    assert e4 == ["Hi nana", "HEY nana"]
+    // Unbalanced parens degrade safely to literal
+    let e5 = expand_phrase_choices("(unclosed phrase")
+    assert e5 == ["(unclosed phrase"]
+    // List expansion deduplicates across patterns
+    let el = expand_phrase_choice_list(["(hi, hey) nana", "HI nana", "yo"])
+    assert el == ["hi nana", "hey nana", "yo"]
+    // Top-level split ignores commas inside parens
+    let sp = split_phrase_top_level("(hi, hey) nana, (bye, cya) chat, solo", ',')
+    assert sp.len() == 3u64
+    assert sp[0].trim() == "(hi, hey) nana"
+    assert sp[1].trim() == "(bye, cya) chat"
+    assert sp[2].trim() == "solo"
+}
+
+test "netguard host, origin, subpath, userinfo, and full IPv4/IPv6 special-use CIDR checks" {
+    assert normalize_host(" [::1] ") == "::1"
+    assert normalize_host(" 127.0.0.1 ") == "127.0.0.1"
+    assert is_loopback_host("")
+    assert is_loopback_host("localhost")
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("127.255.0.1")
+    assert is_loopback_host("[::1]")
+    assert is_loopback_host("::ffff:127.0.0.1")
+    assert !is_loopback_host("192.168.1.5")
+    assert !is_loopback_host("localhost.evil.com")
+
+    assert is_wildcard_host("0.0.0.0")
+    assert is_wildcard_host("::")
+    assert is_wildcard_host("[::]")
+    assert is_wildcard_host("*")
+    assert !is_wildcard_host("127.0.0.1")
+
+    assert !is_loopback_addr("")
+    assert is_loopback_addr("127.0.0.1:8765")
+    assert is_loopback_addr("[::1]:8765")
+    assert !is_loopback_addr("192.168.1.10:8765")
+
+    // Origin hardening (#277)
+    assert is_allowed_local_origin("", "")
+    assert is_allowed_local_origin("http://127.0.0.1:8765", "")
+    assert is_allowed_local_origin("https://localhost:5173", "")
+    assert is_allowed_local_origin("http://[::1]:8765", "")
+    assert is_allowed_local_origin("http://192.168.1.42:8765", "192.168.1.42")
+    assert !is_allowed_local_origin("http://192.168.1.42:8765", "0.0.0.0")
+    assert !is_allowed_local_origin("null", "")
+    assert !is_allowed_local_origin("NULL", "127.0.0.1")
+    assert !is_allowed_local_origin("file:///index.html", "")
+    assert !is_allowed_local_origin("capacitor://localhost", "")
+    assert !is_allowed_local_origin("app://localhost", "")
+    assert !is_allowed_local_origin("http://localhost.evil.com", "")
+    assert !is_allowed_local_origin("http://127.0.0.1.evil.com", "")
+    assert !is_allowed_local_origin("http://user@127.0.0.1:8765", "")
+
+    // Subpath containment
+    assert is_subpath("/var/data", "/var/data/a/b.txt")
+    assert !is_subpath("/var/data", "/var/data")
+    assert !is_subpath("/var/data", "/var/data/../etc/passwd")
+    assert !is_subpath("/var/data", "/var/data2/file.txt")
+
+    // Userinfo rejected even when allow_private=true
+    let uinfo_rej = try {
+        let _ = validate_outbound_url("https://user:pass@api.example.com/hook", true)?
+        false
+    } catch {
+        NetguardError.InvalidUrl => true
+        _ => false
+    }
+    assert uinfo_rej
+
+    // Full IPv4 & IPv6 special-use CIDRs blocked; public IPv4/IPv6 allowed
+    let blocked_cidrs = [
+        "http://192.0.2.1/"
+        "http://198.51.100.5/"
+        "http://203.0.113.9/"
+        "http://192.31.196.1/"
+        "http://192.52.193.1/"
+        "http://192.88.99.1/"
+        "http://192.175.48.1/"
+        "http://[::ffff:0:0:1]/"
+        "http://[64:ff9b::1.2.3.4]/"
+        "http://[64:ff9b:1::1]/"
+        "http://[100::1]/"
+        "http://[2001::1]/"
+        "http://[2001:db8::1]/"
+        "http://[2002::1]/"
+        "http://[3fff::1]/"
+        "http://[5f00::1]/"
+        "http://[fec0::1]/"
+        "http://[ff02::1]/"
+        "http://[::1.2.3.4]/"
+        "http://localhost./"
+    ]
+    for u in blocked_cidrs {
+        assert !is_safe_public_http_url(u)
+    }
+    assert is_safe_public_http_url("https://[2606:4700:4700::1111]/")
+    assert is_safe_public_http_url("https://1.1.1.1/")
 }
 
 test "single instance lock prevents duplicate launch in MemFs" {
