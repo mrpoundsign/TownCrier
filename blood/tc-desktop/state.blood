@@ -554,6 +554,7 @@ pub enum DesktopMsg {
     StartPluginLive(u64)
     StopPluginLive(u64)
     TriggerPluginUiAction { plugin_id: str, action_id: str }
+    TogglePluginUiDd(str)
     ToggleStepKindDd
     SetStepKindSearch(str)
     PickStepKind(u64)
@@ -943,6 +944,7 @@ pub struct DesktopState {
     pub plugin_running: Map<str, bool> = Map.new()
     pub plugin_runtime_detail: Map<str, str> = Map.new()
     pub plugin_ui_nodes: Map<str, Vec<tc_proto.UINode>> = Map.new()
+    pub plugin_ui_dd_open: str = ""
     pub selected_step_kind_idx: u64 = 0
     pub open_step_kind_dd: bool = false
     pub step_kind_search: str = ""
@@ -1228,7 +1230,7 @@ pub fn format_overlay_real_url(host: str, port: u16, path: str, query: str) -> s
 }
 
 pub fn any_dropdown_open(s: DesktopState) -> bool {
-    s.open_tts_mode_dd || s.open_voice_dd || s.open_sink_dd || s.open_mic_dd || s.open_preset_dd || s.open_lang_dd || s.open_obs_tts_dd || s.open_obs_mic_dd
+    s.open_tts_mode_dd || s.open_voice_dd || s.open_sink_dd || s.open_mic_dd || s.open_preset_dd || s.open_lang_dd || s.open_obs_tts_dd || s.open_obs_mic_dd || !s.plugin_ui_dd_open.is_empty()
 }
 
 pub fn voice_list() -> Vec<str> {
@@ -3104,6 +3106,10 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
                 let _ = s.plugin_running_sha.remove(plugin_id)
                 reset_plugin_ui_revisions_for(mut s, plugin_id)
                 release_plugin_image_textures_for(mut s, plugin_id)
+                let pfx = "${plugin_id}:"
+                if (s.plugin_ui_dd_open == plugin_id || s.plugin_ui_dd_open.starts_with(pfx)) {
+                    s.plugin_ui_dd_open = ""
+                }
             }
             toast(mut s, detail, !running && detail != "Stopped")
         }
@@ -3206,6 +3212,7 @@ pub fn close_all_dds(mut s: DesktopState) {
     s.open_lang_dd = false
     s.open_obs_tts_dd = false
     s.open_obs_mic_dd = false
+    s.plugin_ui_dd_open = ""
 }
 
 pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>) {
@@ -4832,7 +4839,13 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
         }
         .TriggerPluginUiAction { plugin_id, action_id } => {
+            s.plugin_ui_dd_open = ""
             emit_cmd(mut s, .DispatchPluginUiAction { plugin_id: plugin_id, action_id: action_id, payload_json: "{}" })
+        }
+        .TogglePluginUiDd(dk) => {
+            let next = if (s.plugin_ui_dd_open == dk) { "" } else { dk }
+            close_all_dds(mut s)
+            s.plugin_ui_dd_open = next
         }
         .ToggleStepKindDd => s.open_step_kind_dd = !s.open_step_kind_dd
         .SetStepKindSearch(q) => s.step_kind_search = q
@@ -6161,6 +6174,9 @@ fn clear_plugin_ui_state_for(mut s: DesktopState, plugin_id: str) {
     reset_plugin_ui_revisions_for(mut s, plugin_id)
     release_plugin_image_textures_for(mut s, plugin_id)
     let pfx = "${plugin_id}:"
+    if (s.plugin_ui_dd_open == plugin_id || s.plugin_ui_dd_open.starts_with(pfx)) {
+        s.plugin_ui_dd_open = ""
+    }
     let rm_nodes: Vec<str> = []
     for k in s.plugin_ui_nodes.keys_view() {
         if (k == plugin_id || k.starts_with(pfx)) { rm_nodes.push(k.clone()) }
@@ -7140,4 +7156,50 @@ test "phase 5b plugin host config, widget style notifications, and GPU image dec
     assert s.plugin_image_textures.len() == 0u64
     assert s.pending_plugin_image_uploads.len() == 0u64
     assert s.pending_plugin_image_releases.len() == 1u64 && s.pending_plugin_image_releases[0].raw == 42u32
+}
+
+test "plugin UI dropdown state toggles, reports open, and clears across all dismissal paths" {
+    let s = DesktopState.demo()
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    assert s.plugin_ui_dd_open.is_empty()
+    assert !any_dropdown_open(s)
+
+    // Toggle open
+    let key1 = "com.github.mrpoundsign.wordcloud:main:session_select"
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    assert s.plugin_ui_dd_open == key1
+    assert any_dropdown_open(s)
+
+    // Escape closes dropdown without triggering panic mute
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert s.plugin_ui_dd_open.is_empty()
+    assert !any_dropdown_open(s)
+    assert !s.session.queue.panicked
+
+    // Toggle open then toggle same key closes it
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    assert s.plugin_ui_dd_open == key1
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    assert s.plugin_ui_dd_open.is_empty()
+
+    // TriggerPluginUiAction clears open dropdown
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    assert s.plugin_ui_dd_open == key1
+    apply_msg(mut s, .TriggerPluginUiAction { plugin_id: "com.github.mrpoundsign.wordcloud", action_id: "session_select:select:All Sessions" }, mut cmds)
+    assert s.plugin_ui_dd_open.is_empty()
+
+    // SelectPluginMainTab clears open dropdown
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
+    assert s.plugin_ui_dd_open.is_empty()
+
+    // clear_plugin_ui_state_for clears open dropdown for that plugin
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    clear_plugin_ui_state_for(mut s, "com.github.mrpoundsign.wordcloud")
+    assert s.plugin_ui_dd_open.is_empty()
+
+    // close_all_dds clears open dropdown
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    close_all_dds(mut s)
+    assert s.plugin_ui_dd_open.is_empty()
 }

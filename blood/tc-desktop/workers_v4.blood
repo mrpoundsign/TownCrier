@@ -858,6 +858,52 @@ fn flush_host_ctx_effects(
     resync_views
 }
 
+/// Returns true when a WASM dispatch error indicates a trapped, exhausted, exited,
+/// or poisoned guest instance whose linear memory / goroutine runtime cannot safely be re-entered.
+pub fn is_fatal_wasm_dispatch_err(err: str) -> bool {
+    let low = std.text.ascii_lower_str(err)
+    low.contains("wasm trap")
+        || low.contains("poisoned")
+        || low.contains("fuel")
+        || low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("exited")
+        || low.contains("unreachable")
+}
+
+fn evict_poisoned_wasm_session(
+    pid: str,
+    mut sess: tc_pluginhost.WasmPluginSession,
+    err: str,
+    mut wasm_manifests: Map<str, tc_proto.Manifest>,
+    mut last_ui_patch_revs: Map<str, u64>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+) needs { tc_wasm.WasmSys } {
+    sess.close()
+    let _ = wasm_manifests.remove(pid)
+    clear_patch_revs_for(mut last_ui_patch_revs, pid)
+    push_ev(ev_tx, .PluginRuntimeStatus {
+        plugin_id: pid.clone()
+        running: false
+        detail: "WASM errored (evicted): ${err}"
+    })
+}
+
+fn reinsert_or_evict_wasm_session(
+    pid: str,
+    move sess: tc_pluginhost.WasmPluginSession,
+    fatal_err: Option<str>,
+    mut wasm_sessions: Map<str, tc_pluginhost.WasmPluginSession>,
+    mut wasm_manifests: Map<str, tc_proto.Manifest>,
+    mut last_ui_patch_revs: Map<str, u64>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+) needs { tc_wasm.WasmSys } {
+    match (fatal_err) {
+        .Some(e) => evict_poisoned_wasm_session(pid, mut sess, e, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
+        .None => wasm_sessions.insert(pid.clone(), move sess)
+    }
+}
+
 fn dispatch_v1_with_kv(
     sess: tc_pluginhost.WasmPluginSession,
     env: tc_proto.HostEnvelope,
@@ -880,29 +926,33 @@ fn render_plugin_view_live(
     ev_tx: std.sync.Sink<BackendEvent>,
     mut last_ui_patch_revs: Map<str, u64>,
     now_w: i64,
-) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<(), str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
     rpc_req_seq += 1u64
     let r_env = tc_proto.HostEnvelope {
         request_id: rpc_req_seq
         body: .RenderView(tc_proto.RenderViewRequest { view_id: view_id.clone() })
     }
-    if (dispatch_v1_with_kv(sess, r_env, man, mut host_ctx, mut kv_opt, now_w) is .Ok(penv)) {
-        if (penv.body is .UiSnapshot(snap)) {
-            push_ev(ev_tx, .PluginUiPatched {
-                plugin_id: plugin_view_key(pid, snap.view_id, view_id)
-                revision: snap.revision
-                nodes: extract_nodes_from_snapshot(snap)
-            })
-        } else if (penv.body is .UiPatch(patch)) {
-            let _ = handle_ui_patch_batch(pid, view_id, patch, ev_tx, mut last_ui_patch_revs)
+    match (dispatch_v1_with_kv(sess, r_env, man, mut host_ctx, mut kv_opt, now_w)) {
+        .Ok(penv) => {
+            if (penv.body is .UiSnapshot(snap)) {
+                push_ev(ev_tx, .PluginUiPatched {
+                    plugin_id: plugin_view_key(pid, snap.view_id, view_id)
+                    revision: snap.revision
+                    nodes: extract_nodes_from_snapshot(snap)
+                })
+            } else if (penv.body is .UiPatch(patch)) {
+                let _ = handle_ui_patch_batch(pid, view_id, patch, ev_tx, mut last_ui_patch_revs)
+            }
+            .Ok(())
         }
+        .Err(e) => .Err(e)
     }
 }
 
 fn resync_patched_views(
     pairs: [(str, str)],
     mut wasm_sessions: Map<str, tc_pluginhost.WasmPluginSession>,
-    wasm_manifests: Map<str, tc_proto.Manifest>,
+    mut wasm_manifests: Map<str, tc_proto.Manifest>,
     mut rpc_req_seq: u64,
     mut host_ctx: tc_pluginhost.PluginHostContext,
     mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
@@ -912,10 +962,15 @@ fn resync_patched_views(
 ) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
     for (pid, vid) in pairs {
         if (wasm_sessions.remove(pid) is .Some(sess)) {
-            if (wasm_manifests.lookup(pid) is .Some(man)) {
-                render_plugin_view_live(sess, pid, vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+            let fatal_err: Option<str> = if (wasm_manifests.lookup(pid) is .Some(man)) {
+                match (render_plugin_view_live(sess, pid, vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)) {
+                    .Ok(_) => .None
+                    .Err(e) => if (is_fatal_wasm_dispatch_err(e)) { .Some(e) } else { .None }
+                }
+            } else {
+                .None
             }
-            wasm_sessions.insert(pid.clone(), sess)
+            reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
         }
     }
 }
@@ -1075,6 +1130,7 @@ pub fn run_bot_plugin_worker(
             for areq in asset_reqs {
                 let pu = areq.plugin_uuid.clone()
                 let aresp = if (wasm_sessions.remove(pu) is .Some(sess)) {
+                    let fatal_err: Option<str> = .None
                     let built = if (wasm_manifests.lookup(pu) is .Some(man)) {
                         match (sess.dispatch_get_overlay_asset_with_kv(areq.asset_path, man, mut host_ctx, mut kv_opt, now_a)) {
                             .Ok(r) => tc_ws.PluginAssetResp {
@@ -1082,12 +1138,17 @@ pub fn run_bot_plugin_worker(
                                 content_type: r.content_type
                                 body: r.body
                             }
-                            .Err(_) => tc_ws.PluginAssetResp { found: false }
+                            .Err(e) => {
+                                if (is_fatal_wasm_dispatch_err(e)) {
+                                    fatal_err = .Some(e)
+                                }
+                                tc_ws.PluginAssetResp { found: false }
+                            }
                         }
                     } else {
                         tc_ws.PluginAssetResp { found: false }
                     }
-                    wasm_sessions.insert(pu, sess)
+                    reinsert_or_evict_wasm_session(pu, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                     built
                 } else {
                     tc_ws.PluginAssetResp { found: false }
@@ -1097,7 +1158,7 @@ pub fn run_bot_plugin_worker(
                 }
                 let a_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                 if (a_resyncs.len() > 0u64) {
-                    resync_patched_views(a_resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_a)
+                    resync_patched_views(a_resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_a)
                 }
             }
         }
@@ -1277,42 +1338,65 @@ pub fn run_bot_plugin_worker(
                                         }
                                         push_ev(ev_tx, .PluginMainTabsUpdated { plugin_id: pid.clone(), tabs: main_tabs })
                                         // Pre-fetch any declared overlay widget assets via GetOverlayAsset RPC with live KV
+                                        let start_fatal_err: Option<str> = .None
                                         for ow in manifest.overlay_widgets {
+                                            if (start_fatal_err is .Some(_)) { break }
                                             if (!ow.entry_asset.trim().is_empty()) {
-                                                if (sess.dispatch_get_overlay_asset_with_kv(ow.entry_asset, manifest, mut host_ctx, mut kv_opt, now_w) is .Ok(aresp)) {
-                                                    if (aresp.found) {
-                                                        push_ev(ev_tx, .PluginOverlayAssetLoaded {
-                                                            plugin_uuid: pid.clone()
-                                                            asset_path: ow.entry_asset.clone()
-                                                            content_type: if (aresp.content_type.is_empty()) { "text/html; charset=utf-8" } else { aresp.content_type }
-                                                            body: aresp.body
-                                                        })
+                                                match (sess.dispatch_get_overlay_asset_with_kv(ow.entry_asset, manifest, mut host_ctx, mut kv_opt, now_w)) {
+                                                    .Ok(aresp) => {
+                                                        if (aresp.found) {
+                                                            push_ev(ev_tx, .PluginOverlayAssetLoaded {
+                                                                plugin_uuid: pid.clone()
+                                                                asset_path: ow.entry_asset.clone()
+                                                                content_type: if (aresp.content_type.is_empty()) { "text/html; charset=utf-8" } else { aresp.content_type }
+                                                                body: aresp.body
+                                                            })
+                                                        }
+                                                    }
+                                                    .Err(e) => {
+                                                        if (is_fatal_wasm_dispatch_err(e)) {
+                                                            start_fatal_err = .Some(e)
+                                                            break
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                         // Render initial view snapshots for all declared plugin views
                                         for vw in manifest.views {
-                                            render_plugin_view_live(
+                                            if (start_fatal_err is .Some(_)) { break }
+                                            if (render_plugin_view_live(
                                                 sess, pid, vw.id, manifest,
                                                 mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w,
-                                            )
+                                            ) is .Err(e)) {
+                                                if (is_fatal_wasm_dispatch_err(e)) {
+                                                    start_fatal_err = .Some(e)
+                                                    break
+                                                }
+                                            }
                                         }
                                         let post_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                                         for pr in post_resyncs {
                                             all_resyncs.push(pr.clone())
                                         }
-                                        let label = if (!manifest.name.is_empty()) { "${manifest.name} v${manifest.version}" } else { pid.clone() }
-                                        wasm_sessions.insert(pid.clone(), sess)
-                                        wasm_manifests.insert(pid.clone(), manifest)
-                                        if (all_resyncs.len() > 0u64) {
-                                            resync_patched_views(all_resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                                        match (start_fatal_err) {
+                                            .Some(fe) => {
+                                                evict_poisoned_wasm_session(pid, mut sess, fe, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
+                                            }
+                                            .None => {
+                                                let label = if (!manifest.name.is_empty()) { "${manifest.name} v${manifest.version}" } else { pid.clone() }
+                                                wasm_sessions.insert(pid.clone(), sess)
+                                                wasm_manifests.insert(pid.clone(), manifest)
+                                                if (all_resyncs.len() > 0u64) {
+                                                    resync_patched_views(all_resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                                                }
+                                                push_ev(ev_tx, .PluginRuntimeStatus {
+                                                    plugin_id: pid
+                                                    running: true
+                                                    detail: "WASM v1 running (${label})"
+                                                })
+                                            }
                                         }
-                                        push_ev(ev_tx, .PluginRuntimeStatus {
-                                            plugin_id: pid
-                                            running: true
-                                            detail: "WASM v1 running (${label})"
-                                        })
                                     }
                                     .Err(api_err) => {
                                         if (wasm_start_error_lacks_v1_exports(api_err)) {
@@ -1374,13 +1458,18 @@ pub fn run_bot_plugin_worker(
                     let pid = plugin_id.clone()
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
                         let now_w = wall_now_ms()
-                        if (wasm_manifests.lookup(pid) is .Some(man)) {
-                            render_plugin_view_live(sess, pid, view_id, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                        let fatal_err: Option<str> = if (wasm_manifests.lookup(pid) is .Some(man)) {
+                            match (render_plugin_view_live(sess, pid, view_id, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)) {
+                                .Ok(_) => .None
+                                .Err(e) => if (is_fatal_wasm_dispatch_err(e)) { .Some(e) } else { .None }
+                            }
+                        } else {
+                            .None
                         }
                         let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
-                        wasm_sessions.insert(pid, sess)
+                        reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                         if (resyncs.len() > 0u64) {
-                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
                     }
                 }
@@ -1393,6 +1482,7 @@ pub fn run_bot_plugin_worker(
                         for k in wasm_sessions.keys_view() { keys.push(k.clone()) }
                         for pid in keys {
                             if (wasm_sessions.remove(pid) is .Some(sess)) {
+                                let fatal_err: Option<str> = .None
                                 if (wasm_manifests.lookup(pid) is .Some(man)) {
                                     if (plugin_subscribes_event(man, kind_str)) {
                                         rpc_req_seq += 1u64
@@ -1400,15 +1490,19 @@ pub fn run_bot_plugin_worker(
                                             request_id: rpc_req_seq
                                             body: .OnEvent(tc_proto.OnEventRequest { event: .StreamEvent(pb_ev.clone()) })
                                         }
-                                        let _ = dispatch_v1_with_kv(sess, env, man, mut host_ctx, mut kv_opt, now_w)
+                                        if (dispatch_v1_with_kv(sess, env, man, mut host_ctx, mut kv_opt, now_w) is .Err(e)) {
+                                            if (is_fatal_wasm_dispatch_err(e)) {
+                                                fatal_err = .Some(e)
+                                            }
+                                        }
                                     }
                                 }
-                                wasm_sessions.insert(pid.clone(), sess)
+                                reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                             }
                         }
                         let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                         if (resyncs.len() > 0u64) {
-                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
                     }
                 }
@@ -1416,6 +1510,7 @@ pub fn run_bot_plugin_worker(
                     let pid = plugin_uuid.clone()
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
                         let now_w = wall_now_ms()
+                        let fatal_err: Option<str> = .None
                         if (wasm_manifests.lookup(pid) is .Some(man)) {
                             rpc_req_seq += 1u64
                             let a_args = tc_proto.ActionArgs {}
@@ -1429,15 +1524,21 @@ pub fn run_bot_plugin_worker(
                             let res = dispatch_v1_with_kv(sess, env, man, mut host_ctx, mut kv_opt, now_w)
                             match (res) {
                                 .Ok(_) => push_toast(ev_tx, "Ran plugin action '${action_id}' on ${plugin_uuid}.", false)
-                                .Err(e) => push_toast(ev_tx, "Plugin action error: ${e}", true)
+                                .Err(e) => {
+                                    if (is_fatal_wasm_dispatch_err(e)) {
+                                        fatal_err = .Some(e)
+                                    } else {
+                                        push_toast(ev_tx, "Plugin action error: ${e}", true)
+                                    }
+                                }
                             }
                         } else {
                             push_toast(ev_tx, "Plugin '${plugin_uuid}' has no v1 manifest.", true)
                         }
                         let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
-                        wasm_sessions.insert(pid, sess)
+                        reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                         if (resyncs.len() > 0u64) {
-                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
                     } else {
                         push_toast(ev_tx, "Plugin '${plugin_uuid}' is not running.", true)
@@ -1465,6 +1566,7 @@ pub fn run_bot_plugin_worker(
                             let had_pushed_snap = host_ctx.ui_snapshots.contains(vkey)
                             let resync_vid = ""
                             let got_direct_snap = false
+                            let fatal_err: Option<str> = .None
                             match (res) {
                                 .Ok(penv) => match (penv.body) {
                                     .UiSnapshot(snap) => {
@@ -1487,14 +1589,24 @@ pub fn run_bot_plugin_worker(
                                     }
                                     _ => ()
                                 }
-                                .Err(e) => push_toast(ev_tx, "Plugin UI RPC error: ${e}", true)
+                                .Err(e) => {
+                                    if (is_fatal_wasm_dispatch_err(e)) {
+                                        fatal_err = .Some(e)
+                                    } else {
+                                        push_toast(ev_tx, "Plugin UI RPC error: ${e}", true)
+                                    }
+                                }
                             }
                             let ctx_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
-                            if (!got_direct_snap && !had_pushed_snap && !resync_vid.is_empty()) {
-                                render_plugin_view_live(sess, pid, resync_vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                            if (fatal_err is .None && !got_direct_snap && !had_pushed_snap && !resync_vid.is_empty()) {
+                                if (render_plugin_view_live(sess, pid, resync_vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w) is .Err(re)) {
+                                    if (is_fatal_wasm_dispatch_err(re)) {
+                                        fatal_err = .Some(re)
+                                    }
+                                }
                                 let _ = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                             }
-                            wasm_sessions.insert(pid.clone(), sess)
+                            reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                             if (ctx_resyncs.len() > 0u64) {
                                 let remaining: Vec<(str, str)> = []
                                 for (rp, rv) in ctx_resyncs {
@@ -1503,13 +1615,14 @@ pub fn run_bot_plugin_worker(
                                     }
                                 }
                                 if (remaining.len() > 0u64) {
-                                    resync_patched_views(remaining.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                                    resync_patched_views(remaining.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                                 }
                             }
                         } else {
                             let env = tc_proto.HostEnvelope { request_id: 1u64, kind: "ui.action", payload: payload_json.clone() }
                             let _ = action_id
                             let prev_ov_n = rpc_state.overlay_events.len()
+                            let fatal_err: Option<str> = .None
                             match (sess.dispatch_proto(env, mut rpc_state)) {
                                 .Ok(penv) => {
                                     if (rpc_state.ui_patches.get_view(pid) is .Some(patch)) {
@@ -1520,7 +1633,13 @@ pub fn run_bot_plugin_worker(
                                         push_toast(ev_tx, "Plugin replied: ${penv.kind}", false)
                                     }
                                 }
-                                .Err(e) => push_toast(ev_tx, "Plugin RPC error: ${e}", true)
+                                .Err(e) => {
+                                    if (is_fatal_wasm_dispatch_err(e)) {
+                                        fatal_err = .Some(e)
+                                    } else {
+                                        push_toast(ev_tx, "Plugin RPC error: ${e}", true)
+                                    }
+                                }
                             }
                             if (rpc_state.overlay_events.len() > prev_ov_n) {
                                 for ei in prev_ov_n..rpc_state.overlay_events.len() {
@@ -1530,8 +1649,10 @@ pub fn run_bot_plugin_worker(
                                     })
                                 }
                             }
-                            wasm_sessions.insert(pid, sess)
+                            reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                         }
+                    } else {
+                        push_toast(ev_tx, "Plugin '${plugin_id}' is not running — restart it in Settings -> Plugins.", true)
                     }
                 }
                 .InvokePluginOverlayAction { plugin_uuid, widget_id, action_key, values_json } => {
@@ -1539,22 +1660,36 @@ pub fn run_bot_plugin_worker(
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
                         let now_w = wall_now_ms()
                         if (wasm_manifests.lookup(pid) is .Some(man)) {
+                            let fatal_err: Option<str> = .None
                             match (sess.dispatch_overlay_action_v1(
                                 widget_id, action_key, values_json, [], man, mut host_ctx, mut kv_opt, now_w,
                             )) {
                                 .Ok(_) => push_toast(ev_tx, "Ran overlay action '${action_key}' on ${plugin_uuid}", false)
-                                .Err(e) => push_toast(ev_tx, "Overlay action error: ${e}", true)
+                                .Err(e) => {
+                                    if (is_fatal_wasm_dispatch_err(e)) {
+                                        fatal_err = .Some(e)
+                                    } else {
+                                        push_toast(ev_tx, "Overlay action error: ${e}", true)
+                                    }
+                                }
                             }
                             let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
-                            wasm_sessions.insert(pid, sess)
+                            reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                             if (resyncs.len() > 0u64) {
-                                resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                                resync_patched_views(resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                             }
                         } else {
                             let prev_ov_n = rpc_state.overlay_events.len()
+                            let fatal_err: Option<str> = .None
                             match (sess.dispatch_overlay_action(widget_id, action_key, values_json, mut rpc_state)) {
                                 .Ok(_) => push_toast(ev_tx, "Ran overlay action '${action_key}' on ${plugin_uuid}", false)
-                                .Err(e) => push_toast(ev_tx, "Overlay action error: ${e}", true)
+                                .Err(e) => {
+                                    if (is_fatal_wasm_dispatch_err(e)) {
+                                        fatal_err = .Some(e)
+                                    } else {
+                                        push_toast(ev_tx, "Overlay action error: ${e}", true)
+                                    }
+                                }
                             }
                             if (rpc_state.overlay_events.len() > prev_ov_n) {
                                 for ei in prev_ov_n..rpc_state.overlay_events.len() {
@@ -1564,7 +1699,7 @@ pub fn run_bot_plugin_worker(
                                     })
                                 }
                             }
-                            wasm_sessions.insert(pid, sess)
+                            reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                         }
                     } else {
                         push_toast(ev_tx, "Plugin '${plugin_uuid}' is not running — start it in Plugins to run '${action_key}'.", true)
@@ -1575,17 +1710,23 @@ pub fn run_bot_plugin_worker(
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
                         let now_w = wall_now_ms()
                         if (wasm_manifests.lookup(pid) is .Some(man)) {
-                            let _ = sess.dispatch_overlay_style_v1(
+                            let fatal_err: Option<str> = match (sess.dispatch_overlay_style_v1(
                                 widget_id, values_json, custom_css, use_host_theme, [], man, mut host_ctx, mut kv_opt, now_w,
-                            )
+                            )) {
+                                .Ok(_) => .None
+                                .Err(e) => if (is_fatal_wasm_dispatch_err(e)) { .Some(e) } else { .None }
+                            }
                             let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
-                            wasm_sessions.insert(pid, sess)
+                            reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                             if (resyncs.len() > 0u64) {
-                                resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                                resync_patched_views(resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                             }
                         } else {
-                            let _ = sess.dispatch_overlay_style_changed(widget_id, custom_css, mut rpc_state)
-                            wasm_sessions.insert(pid, sess)
+                            let fatal_err: Option<str> = match (sess.dispatch_overlay_style_changed(widget_id, custom_css, mut rpc_state)) {
+                                .Ok(_) => .None
+                                .Err(e) => if (is_fatal_wasm_dispatch_err(e)) { .Some(e) } else { .None }
+                            }
+                            reinsert_or_evict_wasm_session(pid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                         }
                     }
                 }
@@ -1620,6 +1761,7 @@ pub fn run_bot_plugin_worker(
                     if (due.len() > 0u64) {
                         for t in due {
                             if (wasm_sessions.remove(t.plugin_uuid) is .Some(sess)) {
+                                let fatal_err: Option<str> = .None
                                 if (wasm_manifests.lookup(t.plugin_uuid) is .Some(man)) {
                                     rpc_req_seq += 1u64
                                     let t_env = tc_proto.HostEnvelope {
@@ -1629,14 +1771,18 @@ pub fn run_bot_plugin_worker(
                                             context: t.context.clone()
                                         })
                                     }
-                                    let _ = dispatch_v1_with_kv(sess, t_env, man, mut host_ctx, mut kv_opt, now_w)
+                                    if (dispatch_v1_with_kv(sess, t_env, man, mut host_ctx, mut kv_opt, now_w) is .Err(e)) {
+                                        if (is_fatal_wasm_dispatch_err(e)) {
+                                            fatal_err = .Some(e)
+                                        }
+                                    }
                                 }
-                                wasm_sessions.insert(t.plugin_uuid.clone(), sess)
+                                reinsert_or_evict_wasm_session(t.plugin_uuid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
                             }
                         }
                         let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                         if (resyncs.len() > 0u64) {
-                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
                     }
                 }
@@ -1898,5 +2044,60 @@ test "run_db_worker serves EventLogBridgeReq live queries and sessions and close
         std.sync.Channel.release(move db_ch)
         std.sync.Channel.release(move ev_ch)
         std.sync.Channel.close_drain(move evlog_rpc_ch) { move req => fail_eventlog_bridge_req(move req, "event log db closed") }
+    }
+}
+
+test "is_fatal_wasm_dispatch_err classifies trapped/poisoned errors and evicts poisoned WASM sessions" {
+    // Fatal errors (case-insensitive)
+    assert is_fatal_wasm_dispatch_err("wasm trap: unreachable")
+    assert is_fatal_wasm_dispatch_err("WASM TRAP: stack overflow")
+    assert is_fatal_wasm_dispatch_err("instance is poisoned after prior trap")
+    assert is_fatal_wasm_dispatch_err("out of fuel during dispatch")
+    assert is_fatal_wasm_dispatch_err("dispatch timeout exceeded 30000ms")
+    assert is_fatal_wasm_dispatch_err("WASM call timed out")
+    assert is_fatal_wasm_dispatch_err("guest module exited with status 2")
+    assert is_fatal_wasm_dispatch_err("Unreachable instruction executed")
+
+    // Non-fatal / recoverable RPC errors must NOT evict healthy instances
+    assert !is_fatal_wasm_dispatch_err("")
+    assert !is_fatal_wasm_dispatch_err("unknown view id 'foo'")
+    assert !is_fatal_wasm_dispatch_err("permission denied: read_events")
+    assert !is_fatal_wasm_dispatch_err("invalid protobuf response")
+
+    // Verify reinsert_or_evict_wasm_session keeps healthy sessions and evicts poisoned ones
+    provide { tc_wasm.WasmSys } {
+        let ev_ch = std.sync.Channel.new<BackendEvent>(8u64)
+        let ev_tx = ev_ch.sink()
+        let sessions: Map<str, tc_pluginhost.WasmPluginSession> = Map.new()
+        let manifests: Map<str, tc_proto.Manifest> = Map.new()
+        let revs: Map<str, u64> = Map.new()
+
+        let pid = "com.github.mrpoundsign.wordcloud"
+        manifests.insert(pid.clone(), tc_proto.Manifest { uuid: pid.clone(), name: "Chat Word Cloud" })
+        revs.insert("${pid}:main", 5u64)
+
+        // Healthy dispatch (.None) re-inserts session without emitting error status
+        let ok_sess = tc_pluginhost.WasmPluginSession { plugin_id: pid.clone(), instance: tc_wasm.WasmInstance { handle: -1i32 } }
+        reinsert_or_evict_wasm_session(pid, move ok_sess, .None, mut sessions, mut manifests, mut revs, ev_tx)
+        assert sessions.contains(pid)
+        assert manifests.contains(pid)
+        assert revs.contains("${pid}:main")
+        assert ev_ch.try_recv() is .Err(.Empty)
+
+        // Fatal dispatch (.Some(err)) evicts session, removes manifest, clears revisions, and emits errored status
+        let .Some(bad_sess) = sessions.remove(pid) else { assert false; return }
+        reinsert_or_evict_wasm_session(pid, move bad_sess, .Some("wasm trap: unreachable"), mut sessions, mut manifests, mut revs, ev_tx)
+        assert !sessions.contains(pid)
+        assert !manifests.contains(pid)
+        assert !revs.contains("${pid}:main")
+        match (ev_ch.try_recv()) {
+            .Ok(.PluginRuntimeStatus { plugin_id, running, detail }) => {
+                assert plugin_id == pid && !running && detail.contains("wasm trap: unreachable")
+            }
+            _ => assert false
+        }
+
+        std.sync.Sink.release(move ev_tx)
+        std.sync.Channel.release(move ev_ch)
     }
 }

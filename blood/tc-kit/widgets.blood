@@ -832,18 +832,63 @@ pub fn segments<Msg>(
     }
 }
 
-/// Obsidian Slate dropdown select with crisp Chevron icon and floating shadowed overlay menu.
-pub fn dropdown<Msg>(
+/// Single-line label helper for dropdown triggers: normalizes newlines and ellipsizes past `max_chars`.
+pub fn dropdown_clip_label(raw: str, max_chars: u64) -> str {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty() || max_chars == 0u64) { return "" }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 4u64)
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let truncated = false
+    while (at < trimmed.len()) {
+        let d = std.text.decode_char(trimmed, at)
+        let cp: u32 = d.c
+        let ch = if (cp == 10u32 || cp == 13u32) { 32u32 } else { cp }
+        if (count >= max_chars) {
+            truncated = true
+            break
+        }
+        push_utf8_cp(mut out, ch)
+        at += std.num.max<u64>(d.len, 1u64)
+        count += 1u64
+    }
+    if (truncated) {
+        push_utf8_cp(mut out, 0x2026u32)
+    }
+    out.to_str() ?? trimmed.clone()
+}
+
+priv fn dropdown_sized<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     options: [str],
     selected_idx: u64,
     open: bool,
-    width_pt: f32,
+    w: ui.Sizing,
+    min_w: f32,
+    placeholder: str,
     move on_toggle: Msg,
     on_pick: |u64| -> Msg,
 ) {
-    let cur_label = if (selected_idx < options.len()) { options[selected_idx] } else if (options.len() > 0) { options[0] } else { "(none)" }
+    let has_sel = selected_idx < options.len()
+    let is_placeholder = !has_sel && !placeholder.is_empty()
+    let cur_raw = if (has_sel) {
+        options[selected_idx]
+    } else if (is_placeholder) {
+        placeholder
+    } else if (options.len() > 0) {
+        options[0]
+    } else {
+        "(none)"
+    }
+    let max_chars: u64 = match (w) {
+        .Fixed { pt } => {
+            let avail = std.num.max<f32>(pt - 42.0, 48.0)
+            std.num.max<u64>((avail / 6.8).to_u64(), 8u64)
+        }
+        _ => 48u64
+    }
+    let cur_label = dropdown_clip_label(cur_raw, max_chars)
     let trig_st = v.style(ui.Style {
         bg: .Some(inset())
         hover_bg: .Some(card_hover())
@@ -852,12 +897,24 @@ pub fn dropdown<Msg>(
         radius: 6.0
         pad: ui.Insets.xy(10.0, 5.5)
     })
-    let txt_st = st_body(mut v)
-    v.col(key, ui.Box.col(3.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug)) { mut v =>
-        v.row("trig", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(trig_st)) { mut v =>
+    let txt_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 1.0
+            face: ui.FACE_REGULAR
+            size_pt: 13.0
+            explicit_face: true
+            line_height: 18.0
+            trim_line_height: false
+        }
+        color: .Some(if (is_placeholder || options.len() == 0) { muted() } else { white() })
+    })
+    let lbl_wrap_st = v.style(ui.Style { clip_children: true })
+    v.col(key, ui.Box { w, h: .Hug, min_w, gap: 3.0 }) { mut v =>
+        v.row("trig", ui.Box { w: .Fill, h: .Hug, min_h: 30.0, gap: 6.0, align: .Center, style: trig_st }) { mut v =>
             v.on_click(move on_toggle)
-            v.text("lbl", cur_label, txt_st)
-            v.space()
+            v.row("lbl_w", ui.Box { w: .Fill, h: .Hug, align: .Center, style: lbl_wrap_st }) { mut v =>
+                v.text("lbl", cur_label, txt_st)
+            }
             draw_icon(mut v, "chv", if (open) { .ChevronUp } else { .ChevronDown }, 12.0, muted())
         }
         if (open && options.len() > 0) {
@@ -873,12 +930,12 @@ pub fn dropdown<Msg>(
                 overlay: true
                 blocks_input: true
             })
-            let est_h = options.len().to_f32() * 28.0 + 4.0
+            let est_h = options.len().to_f32() * 30.0 + 6.0
             let menu_h = std.num.min<f32>(est_h, 260.0)
             v.col("menu", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug).with_style(menu_st)) { mut v =>
                 v.scroll("sc", ui.Box.col(2.0).with_w(.Fill).with_h(.Fixed { pt: menu_h })) { mut v =>
                     for i in 0..options.len() {
-                        let is_sel = i == selected_idx
+                        let is_sel = has_sel && i == selected_idx
                         let item_st = v.style(ui.Style {
                             bg: .Some(if (is_sel) { sky_tint() } else { ui.Color.clear() })
                             hover_bg: .Some(if (is_sel) { sky_tint() } else { card_hover() })
@@ -886,10 +943,17 @@ pub fn dropdown<Msg>(
                             pad: ui.Insets.xy(8.0, 5.0)
                         })
                         let it_txt = v.style(ui.Style {
-                            font: ui.Font.sized(12.5, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                            font: ui.Font {
+                                scale: 12.5 / 13.0
+                                face: if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+                                size_pt: 12.5
+                                explicit_face: true
+                                line_height: 18.0
+                                trim_line_height: false
+                            }
                             color: .Some(if (is_sel) { sky() } else { white() })
                         })
-                        v.row("opt_${i}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
+                        v.row("opt_${i}", ui.Box { w: .Fill, h: .Hug, min_h: 28.0, gap: 6.0, align: .Center, style: item_st }) { mut v =>
                             v.on_click(on_pick(i))
                             v.text("it", options[i], it_txt)
                         }
@@ -898,6 +962,36 @@ pub fn dropdown<Msg>(
             }
         }
     }
+}
+
+/// Obsidian Slate dropdown select with crisp Chevron icon and floating shadowed overlay menu.
+pub fn dropdown<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    open: bool,
+    width_pt: f32,
+    move on_toggle: Msg,
+    on_pick: |u64| -> Msg,
+) {
+    dropdown_sized(mut v, key, options, selected_idx, open, .Fixed { pt: width_pt }, 0.0, "", move on_toggle, on_pick)
+}
+
+/// Flexible-width Obsidian Slate dropdown select filling its parent slot (with `min_w` guard),
+/// single-line ellipsized trigger label, and scrollable 260pt overlay menu showing all options.
+pub fn dropdown_fill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    open: bool,
+    min_w: f32,
+    placeholder: str,
+    move on_toggle: Msg,
+    on_pick: |u64| -> Msg,
+) {
+    dropdown_sized(mut v, key, options, selected_idx, open, .Fill, min_w, placeholder, move on_toggle, on_pick)
 }
 
 /// Scrollable, searchable Obsidian Slate dropdown (unlocks all 89+ LAN voices).
@@ -1657,4 +1751,90 @@ pub fn secret_input_with_actions<Msg: std.Clone>(
             btn(mut v, "clr", "Clear", .Ghost, .Some(.Trash), false, on_clear.clone())
         }
     }
+}
+
+@derive(Eq, Show)
+priv enum DdFillTestMsg {
+    Toggle
+    Pick(u64)
+    Refresh
+}
+
+priv struct DdFillTestState {
+    open: bool = false
+    selected: u64 = 0u64
+    refreshes: u64 = 0u64
+}
+
+priv fn draw_dd_fill_test(s: DdFillTestState, mut v: ui.View<DdFillTestMsg>) {
+    let opts: Vec<str> = ["All Sessions"]
+    for i in 1..=16u64 {
+        opts.push("#${i} · 2026-12-27 · (twitch)")
+    }
+    let tracks: [ui.GridTrack; 2] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+    v.grid("g", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, tracks) { mut v =>
+        v.row("hb", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            dropdown_fill(mut v, "sess", opts.view_of(), s.selected, s.open, 180.0, "Select session...", .Toggle) { i => .Pick(i) }
+            btn(mut v, "ref", "Refresh", .Secondary, .Some(.Refresh), false, .Refresh)
+        }
+        v.col("r", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("rt", "Right Column", st_body(mut v))
+        }
+    }
+}
+
+priv fn on_dd_fill_test(mut s: DdFillTestState, move msg: DdFillTestMsg, move cmds: ui.Cmds<DdFillTestMsg>) -> ui.Cmds<DdFillTestMsg> {
+    match (msg) {
+        .Toggle => s.open = !s.open
+        .Pick(i) => { s.selected = i; s.open = false }
+        .Refresh => s.refreshes += 1u64
+    }
+    move cmds
+}
+
+test "tc_kit dropdown_fill sizes cleanly inside Grid HBox and exposes all options without truncation" {
+    assert dropdown_clip_label("All Sessions", 24u64) == "All Sessions"
+    assert dropdown_clip_label("Line1\nLine2", 24u64) == "Line1 Line2"
+    let clipped = dropdown_clip_label("0123456789abcdefghij", 10u64)
+    assert clipped == "0123456789…"
+
+    let s = DdFillTestState {}
+    let w = ui.Scene.open<DdFillTestMsg>(512, 1040.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dd_fill_test)
+
+    let dd_id = ui.key("g").child("hb").child("sess")
+    // Verify trigger fills the HBox alongside Refresh without squishing
+    let trig_ix: Option<u64> = .None
+    for i in 0..w.slab.v.decl.len() {
+        if (w.slab.v.decl.id[i] == dd_id.child("trig")) { trig_ix = .Some(i); break }
+    }
+    let .Some(tix) = trig_ix else { assert false; return }
+    let trig_r = w.slab.shown.presented[tix]
+    assert trig_r.w >= 300.0 && trig_r.h >= 30.0
+
+    // Open dropdown
+    w.input_with(mut s, .Activate { id: dd_id.child("trig") }, draw_dd_fill_test, on_dd_fill_test)
+    assert s.open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dd_fill_test)
+
+    // Verify all 17 options (0..16, past legacy 12-item cap) exist in the scrollable overlay menu
+    let sc_id = dd_id.child("menu").child("sc")
+    let sc_ix: Option<u64> = .None
+    let opt16_declared = false
+    for i in 0..w.slab.v.decl.len() {
+        if (w.slab.v.decl.id[i] == sc_id) { sc_ix = .Some(i) }
+        if (w.slab.v.decl.id[i] == sc_id.child("opt_16")) { opt16_declared = true }
+    }
+    assert opt16_declared
+    let .Some(six) = sc_ix else { assert false; return }
+    let sc_r = w.slab.shown.presented[six]
+    assert sc_r.h <= 261.0 && sc_r.h >= 259.0
+
+    // Scroll menu down to reveal option #16, then activate it
+    w.input_with(mut s, .Wheel { x: sc_r.x + sc_r.w * 0.5, y: sc_r.y + sc_r.h * 0.5, dy: 400.0 }, draw_dd_fill_test, on_dd_fill_test)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dd_fill_test)
+    w.input_with(mut s, .Activate { id: sc_id.child("opt_16") }, draw_dd_fill_test, on_dd_fill_test)
+    assert s.selected == 16u64 && !s.open
+    w.close()
 }

@@ -261,6 +261,7 @@ pub fn add_session_platform(mut db: bsqlite.Database, session_id: i64, platform:
     let cur_c = cell_str(rs.cell(0, 1))
     let next_p = json_string_array_add(cur_p, std.text.ascii_lower_str(platform.trim()))
     let next_c = json_string_array_add(cur_c, channel.trim())
+    if (next_p == cur_p && next_c == cur_c) { return }
     let upd_p: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(next_p)
         bsqlite.OwnedVal.text(next_c)
@@ -674,17 +675,30 @@ pub fn list_sessions_full(mut db: bsqlite.Database, limit: i64) -> Vec<FullStrea
     } else {
         limit
     }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(eff_limit)]
-    let rs = db.query_params(
-        "SELECT id, started_at, ended_at, platforms_json, channels_json FROM stream_sessions ORDER BY started_at DESC, id DESC LIMIT ?",
-        params.view_of(),
+    let populated: Set<i64> = Set.new()
+    let ev_rs = db.query("SELECT DISTINCT session_id FROM event_logs")?
+    for i in 0..ev_rs.len() {
+        let sid = cell_i64(ev_rs.cell(i, 0))
+        if (sid > 0) {
+            let _ = populated.insert(sid)
+        }
+    }
+    let rs = db.query(
+        "SELECT id, started_at, ended_at, platforms_json, channels_json FROM stream_sessions ORDER BY started_at DESC, id DESC",
     )?
     let out: Vec<FullStreamSessionRow> = []
+    let cap = eff_limit.to_u64()
     for i in 0..rs.len() {
+        if (out.len() >= cap) { break }
+        let id = cell_i64(rs.cell(i, 0))
+        let ended_at = cell_i64(rs.cell(i, 2))
+        if (ended_at > 0 && !populated.contains(id)) {
+            continue
+        }
         out.push(FullStreamSessionRow {
-            id: cell_i64(rs.cell(i, 0))
+            id: id
             started_at: cell_i64(rs.cell(i, 1))
-            ended_at: cell_i64(rs.cell(i, 2))
+            ended_at: ended_at
             platforms_json: cell_str(rs.cell(i, 3))
             channels_json: cell_str(rs.cell(i, 4))
         })
@@ -885,6 +899,19 @@ test "list_sessions_full returns platforms_json, channels_json, DESC ordering, a
 
         let s1 = start_session(mut db, 1700000100000, "[\"twitch\"]")?
         add_session_platform(mut db, s1, "youtube", "mychan")?
+        insert_event(mut db, EventRecord {
+            id: "s1-ev1"
+            session_id: s1
+            created_at: 1700000150000
+            platform: "twitch"
+            kind: "message"
+            is_paid_event: false
+            user_name: "alice"
+            raw_text: "hello session 1"
+            spoken_text: "hello session 1"
+            voice_id: "af_heart"
+            outcome: OUTCOME_SPOKEN
+        })?
         end_session(mut db, s1, 1700000200000)?
 
         let s2 = start_session(mut db, 1700000500000, "[\"kick\"]")?
@@ -916,5 +943,69 @@ test "list_sessions_full returns platforms_json, channels_json, DESC ordering, a
         let legacy = list_sessions(mut db, 2)?
         assert legacy.len() == 2u64
         assert legacy[0].0 == s2
+    }
+}
+
+test "list_sessions_full hides closed 0-event sessions while retaining populated and open sessions" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        init_schema(mut db)?
+
+        // Closed session WITH events -> MUST be kept
+        let s_pop = start_session(mut db, 1700000100000, "[\"twitch\"]")?
+        insert_event(mut db, EventRecord {
+            id: "ev-pop-1"
+            session_id: s_pop
+            created_at: 1700000105000
+            platform: "twitch"
+            kind: "message"
+            is_paid_event: false
+            user_name: "alice"
+            raw_text: "real chat"
+            spoken_text: "real chat"
+            voice_id: "af_heart"
+            outcome: OUTCOME_SPOKEN
+        })?
+        end_session(mut db, s_pop, 1700000120000)?
+
+        // Several newer closed sessions with 0 events -> MUST be hidden
+        let s_empty1 = start_session(mut db, 1700000200000, "[]")?
+        end_session(mut db, s_empty1, 1700000205000)?
+        let s_empty2 = start_session(mut db, 1700000300000, "[]")?
+        end_session(mut db, s_empty2, 1700000305000)?
+        let s_empty3 = start_session(mut db, 1700000400000, "[]")?
+        end_session(mut db, s_empty3, 1700000405000)?
+
+        // Active open session (ended_at == 0) with 0 events -> MUST be kept
+        let s_open_empty = start_session(mut db, 1700000500000, "[\"youtube\"]")?
+
+        // Closed populated session newer than s_pop -> MUST be kept
+        let s_pop2 = start_session(mut db, 1700000450000, "[\"kick\"]")?
+        insert_event(mut db, EventRecord {
+            id: "ev-pop-2"
+            session_id: s_pop2
+            created_at: 1700000455000
+            platform: "kick"
+            kind: "message"
+            is_paid_event: false
+            user_name: "bob"
+            raw_text: "hello kick"
+            spoken_text: "hello kick"
+            voice_id: "bm_george"
+            outcome: OUTCOME_SPOKEN
+        })?
+        end_session(mut db, s_pop2, 1700000460000)?
+
+        let rows = list_sessions_full(mut db, 50)?
+        assert rows.len() == 3u64
+        assert rows[0].id == s_open_empty && rows[0].ended_at == 0
+        assert rows[1].id == s_pop2 && rows[1].ended_at == 1700000460000
+        assert rows[2].id == s_pop && rows[2].ended_at == 1700000120000
+
+        // Limit applies AFTER filtering out closed empty shells
+        let top2 = list_sessions_full(mut db, 2)?
+        assert top2.len() == 2u64
+        assert top2[0].id == s_open_empty && top2[1].id == s_pop2
     }
 }

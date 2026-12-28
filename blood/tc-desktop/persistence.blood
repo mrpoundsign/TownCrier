@@ -378,6 +378,7 @@ pub struct PersistentDb {
 }
 
 pub fn PersistentDb.open(db_path: str, now_ms: i64) -> Result<PersistentDb, str> needs { std.sys.Fs } {
+    let _ = now_ms
     ensure_parent_dir(db_path)
     let db = bsqlite.Database.open_rw(db_path) catch { err => return .Err("open db failed: ${err}") }
     init_all_tables(mut db) catch {
@@ -386,11 +387,16 @@ pub fn PersistentDb.open(db_path: str, now_ms: i64) -> Result<PersistentDb, str>
             return .Err("init db failed: ${err}")
         }
     }
-    let sid = tc_eventlog.start_session(mut db, now_ms, "[]") catch { _ => 1 }
-    .Ok(PersistentDb { db: move db, db_path: db_path.clone(), session_id: sid })
+    .Ok(PersistentDb { db: move db, db_path: db_path.clone(), session_id: 0 })
 }
 
 pub fn PersistentDb.append_event(mut pdb: PersistentDb, args: EventInsertArgs) -> bool needs { std.sys.Fs } {
+    if (pdb.session_id <= 0) {
+        let sid = tc_eventlog.start_session(mut pdb.db, args.now_ms, "[]") catch { _ => 0 }
+        if (sid > 0) {
+            pdb.session_id = sid
+        }
+    }
     let eff_kind = if (!args.kind.trim().is_empty()) {
         args.kind.trim()
     } else if (args.is_paid) {
@@ -425,6 +431,10 @@ pub fn PersistentDb.append_event(mut pdb: PersistentDb, args: EventInsertArgs) -
         outcome: args.status.clone()
         outcome_detail: args.outcome_detail.clone()
     }) catch { _ => return false }
+    let plat_low = std.text.ascii_lower_str(args.platform.trim())
+    if (pdb.session_id > 0 && !plat_low.is_empty() && plat_low != "stt") {
+        let _ = tc_eventlog.add_session_platform(mut pdb.db, pdb.session_id, plat_low, args.channel) catch { _ => () }
+    }
     let _ = tc_eventlog.index_event_trigrams(mut pdb.db, args.id, "${args.user} ${args.text} ${args.translated_text}") catch { _ => () }
     true
 }
@@ -698,7 +708,9 @@ pub fn PersistentDb.backup_to(pdb: PersistentDb, dst_path: str) -> bool needs { 
 }
 
 pub fn PersistentDb.close(move pdb: PersistentDb, now_ms: i64) needs { std.sys.Fs } {
-    let _ = tc_eventlog.end_session(mut pdb.db, pdb.session_id, now_ms) catch { _ => () }
+    if (pdb.session_id > 0) {
+        let _ = tc_eventlog.end_session(mut pdb.db, pdb.session_id, now_ms) catch { _ => () }
+    }
     bsqlite.Database.close(move pdb.db)
 }
 
@@ -1024,15 +1036,16 @@ test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export
         assert rows.len() == 1 && rows[0].text == "[redacted]"
         assert format_epoch_ms_hms(3_661_000) == "01:01:01"
 
-        // PersistentDb: real session_id, trigram search, pagination, retention, backup, platform-scoped viewers
+        // PersistentDb: lazy session_id, trigram search, pagination, retention, backup, platform-scoped viewers
         let .Ok(pdb) = PersistentDb.open("/data/persist.db", 100_000_000) else {
             assert false
             return
         }
-        assert pdb.session_id >= 1
+        assert pdb.session_id == 0
         assert pdb.append_event(EventInsertArgs {
             id: "p1", platform: "twitch", user: "alice", text: "supercalifragilistic hello", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 100_001_000
         })
+        assert pdb.session_id >= 1
         assert pdb.append_event(EventInsertArgs {
             id: "p2", platform: "youtube", user: "bob", text: "old event", voice: "bm_george", status: "Spoken", is_paid: true, now_ms: 1_000_000
         })
@@ -1139,5 +1152,93 @@ test "wave 3a persistence: STT event insert/update/reload, compaction, and filte
         let recent = load_recent_events_from_db("/data/stt_persist.db", 10)
         assert recent.len() == 2u64
         assert recent[0].platform == "stt" && recent[0].kind == "stt" && recent[0].badge == "STT"
+    }
+}
+
+test "PersistentDb lazily creates session on first event, records platforms/channels, and leaves zero rows on idle close" {
+    provide { std.sys.MemFs } {
+        let p = "/data/lazy_sessions.db"
+
+        // 1. Opening and closing with 0 events must NOT insert any stream_sessions row
+        let .Ok(idle_db) = PersistentDb.open(p, 1_700_000_000_000) else {
+            assert false
+            return
+        }
+        assert idle_db.session_id == 0
+        let empty_sess: Vec<(i64, i64, i64)> = tc_eventlog.list_sessions(mut idle_db.db, 50) catch { _ => [(99, 0, 0)] }
+        idle_db.close(1_700_000_010_000)
+        assert empty_sess.len() == 0u64
+
+        // 2. Re-open: still 0 sessions, then append_event lazily creates session #1 and records platform + channel
+        let .Ok(active_db) = PersistentDb.open(p, 1_700_000_020_000) else {
+            assert false
+            return
+        }
+        assert active_db.session_id == 0
+        let pre_sess: Vec<(i64, i64, i64)> = tc_eventlog.list_sessions(mut active_db.db, 50) catch { _ => [(99, 0, 0)] }
+        let ok1 = active_db.append_event(EventInsertArgs {
+            id: "ls-ev-1"
+            platform: "twitch"
+            user: "alice"
+            text: "first chat message"
+            voice: "af_heart"
+            status: "spoken"
+            is_paid: false
+            now_ms: 1_700_000_025_000
+            kind: "message"
+            channel: "mrpoundsign"
+        })
+        let sid1 = active_db.session_id
+
+        // Second event on youtube merges platform & channel into the same session; STT event does not pollute platforms_json
+        let ok2 = active_db.append_event(EventInsertArgs {
+            id: "ls-ev-2"
+            platform: "youtube"
+            user: "bob"
+            text: "second chat"
+            voice: "bm_george"
+            status: "spoken"
+            is_paid: false
+            now_ms: 1_700_000_030_000
+            kind: "message"
+            channel: "mrpoundsign_yt"
+        })
+        let ok3 = active_db.append_event(EventInsertArgs {
+            id: "ls-ev-3"
+            platform: "stt"
+            user: ""
+            text: "mic speech"
+            voice: ""
+            status: tc_eventlog.OUTCOME_STT
+            is_paid: false
+            now_ms: 1_700_000_035_000
+            kind: "stt"
+        })
+        let sid2 = active_db.session_id
+        let live_rows: Vec<tc_eventlog.FullStreamSessionRow> = tc_eventlog.list_sessions_full(mut active_db.db, 50) catch { _ => [] }
+        active_db.close(1_700_000_050_000)
+
+        assert pre_sess.len() == 0u64
+        assert ok1 && ok2 && ok3
+        assert sid1 == 1 && sid2 == 1
+        assert live_rows.len() == 1u64
+        assert live_rows[0].id == 1
+        assert live_rows[0].started_at == 1_700_000_025_000
+        assert live_rows[0].ended_at == 0
+        assert live_rows[0].platforms_json.contains("twitch")
+        assert live_rows[0].platforms_json.contains("youtube")
+        assert !live_rows[0].platforms_json.contains("stt")
+        assert live_rows[0].channels_json.contains("mrpoundsign")
+        assert live_rows[0].channels_json.contains("mrpoundsign_yt")
+
+        // 3. After close, session #1 has ended_at populated and remains visible in list_sessions_full
+        let .Ok(verify_db) = PersistentDb.open(p, 1_700_000_060_000) else {
+            assert false
+            return
+        }
+        let closed_rows: Vec<tc_eventlog.FullStreamSessionRow> = tc_eventlog.list_sessions_full(mut verify_db.db, 50) catch { _ => [] }
+        verify_db.close(1_700_000_070_000)
+        assert closed_rows.len() == 1u64
+        assert closed_rows[0].id == 1 && closed_rows[0].ended_at == 1_700_000_050_000
     }
 }

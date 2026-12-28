@@ -735,36 +735,61 @@ fn draw_plugin_ui_node(
         .Select(sel) => {
             if (sel.options.len() == 0u64) {
                 let ph = if (sel.placeholder.is_empty()) { "(no options)" } else { sel.placeholder.clone() }
-                v.text(k, ph, muted_st)
+                let dis_st = v.style(ui.Style {
+                    bg: .Some(tc_kit.inset())
+                    border_w: 1.0
+                    border: .Some(tc_kit.border_subtle())
+                    radius: 6.0
+                    pad: ui.Insets.xy(10.0, 5.5)
+                })
+                v.row(k, ui.Box { w: .Fill, h: .Hug, min_w: 160.0, min_h: 30.0, gap: 6.0, align: .Center, style: dis_st }) { mut v =>
+                    v.text("ph", tc_kit.dropdown_clip_label(ph, 48u64), tc_kit.st_faint(mut v))
+                    v.space()
+                    tc_kit.draw_icon(mut v, "chv", .ChevronDown, 12.0, tc_kit.faint())
+                }
             } else if (sel.disabled) {
-                let cur = if (sel.selected.is_empty()) { sel.options[0].clone() } else { sel.selected.clone() }
-                tc_kit.badge(mut v, k, cur, tc_kit.inset(), tc_kit.faint(), .Some(tc_kit.border_subtle()), false)
-            } else if (sel.options.len() <= 5u64) {
-                let sel_i: u64 = 0u64
+                let cur = if (!sel.selected.is_empty()) {
+                    sel.selected.clone()
+                } else if (!sel.placeholder.is_empty()) {
+                    sel.placeholder.clone()
+                } else {
+                    sel.options[0].clone()
+                }
+                let dis_st = v.style(ui.Style {
+                    bg: .Some(tc_kit.inset())
+                    border_w: 1.0
+                    border: .Some(tc_kit.border_subtle())
+                    radius: 6.0
+                    pad: ui.Insets.xy(10.0, 5.5)
+                })
+                v.row(k, ui.Box { w: .Fill, h: .Hug, min_w: 160.0, min_h: 30.0, gap: 6.0, align: .Center, style: dis_st }) { mut v =>
+                    v.text("lbl", tc_kit.dropdown_clip_label(cur, 48u64), tc_kit.st_faint(mut v))
+                    v.space()
+                    tc_kit.draw_icon(mut v, "chv", .ChevronDown, 12.0, tc_kit.faint())
+                }
+            } else {
+                let sel_i: u64 = sel.options.len()
                 for oi in 0..sel.options.len() {
                     if (sel.options[oi] == sel.selected) { sel_i = oi; break }
                 }
+                if (sel_i == sel.options.len() && sel.placeholder.is_empty()) {
+                    sel_i = 0u64
+                }
+                let dd_key = "${plugin_id}:${view_id}:${base_id}"
                 let pid = plugin_id.clone()
                 let aid = base_id.clone()
                 let opts = sel.options.clone()
-                tc_kit.segments(mut v, k, sel.options.view_of(), sel_i) { oi =>
+                tc_kit.dropdown_fill(
+                    mut v,
+                    k,
+                    sel.options.view_of(),
+                    sel_i,
+                    s.plugin_ui_dd_open == dd_key,
+                    180.0,
+                    sel.placeholder,
+                    .TogglePluginUiDd(dd_key),
+                ) { oi =>
                     DesktopMsg.TriggerPluginUiAction { plugin_id: pid.clone(), action_id: "${aid}:select:${opts[oi]}" }
-                }
-            } else {
-                v.row(k, ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    let cap = std.num.min<u64>(sel.options.len(), 12u64)
-                    for oi in 0..cap {
-                        let opt = sel.options[oi]
-                        tc_kit.btn(
-                            mut v,
-                            "o_${oi}",
-                            opt,
-                            .SubTab,
-                            .None,
-                            opt == sel.selected,
-                            .TriggerPluginUiAction { plugin_id: plugin_id.clone(), action_id: "${base_id}:select:${opt}" },
-                        )
-                    }
                 }
             }
         }
@@ -882,11 +907,14 @@ pub fn draw_plugin_main_tab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
     if (title.is_empty()) { title = pid.clone() }
     let is_run = s.plugin_running.lookup(pid) ?? false
+    let rt_det = s.plugin_runtime_detail.lookup(pid) ?? ""
 
     tc_kit.card(mut v, "pmt_hdr", .Fill, .Hug, 8.0, 14.0) { mut v =>
         tc_kit.card_header(mut v, "pmt_ch", title, sub) { mut v =>
             if (is_run) {
                 tc_kit.badge(mut v, "pmt_run", "RUNNING", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+            } else if (!rt_det.is_empty() && rt_det != "Stopped") {
+                tc_kit.badge(mut v, "pmt_err", "ERRORED", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
             }
             tc_kit.btn(mut v, "pmt_ref", "Refresh", .Secondary, .Some(.Refresh), false, .SelectPluginMainTab(tab_id.clone()))
             tc_kit.btn(mut v, "pmt_set", "Settings", .Secondary, .Some(.Settings), false, .SelectSettings(.Plugins))
@@ -1464,8 +1492,11 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     tc_kit.badge(mut v, "pst", dp.status, bcol, bfg, .Some(bbd), true)
                                     tc_kit.badge(mut v, "pk", dp.backend, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
                                     let is_run = s.plugin_running.lookup(dp.id) ?? false
+                                    let rt_det = s.plugin_runtime_detail.lookup(dp.id) ?? ""
                                     if (is_run) {
                                         tc_kit.badge(mut v, "prun", "RUNNING", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                                    } else if (!rt_det.is_empty() && rt_det != "Stopped") {
+                                        tc_kit.badge(mut v, "perr", "ERRORED", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
                                     }
                                     v.space()
                                     if (is_run) {
@@ -1671,6 +1702,37 @@ test "settings view renders hardware presets, multi-lang subtitles, event logs r
 
     s.plugin_image_textures.insert("com.demo.ui::im2", (ui.ImageId { raw: 9u32 }, 760u32, 400u32, "hash"))
     s.settings_sec = .Plugins
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Exercise plugin main tab with >12 Select options inside Grid + HBox(Select, Refresh), disabled & empty Select
+    let sess_opts: Vec<str> = ["All Sessions"]
+    for si in 1..=16u64 {
+        sess_opts.push("#${si} · 2026-12-27 · (twitch)")
+    }
+    let wc_nodes: Vec<tc_proto.UINode> = [
+        tc_proto.UINode {
+            id: "filters_grid"
+            widget: .Grid(tc_proto.GridNode { columns: 2 })
+            children: [
+                tc_proto.UINode.hbox("sess_row", [
+                    tc_proto.UINode { id: "session_sel", widget: .Select(tc_proto.SelectNode { options: sess_opts, selected: "All Sessions" }) }
+                    tc_proto.UINode { id: "refresh_btn", widget: .Button(tc_proto.ButtonNode { label: "Refresh", icon_name: "refresh" }) }
+                ])
+                tc_proto.UINode.hbox("extra_row", [
+                    tc_proto.UINode { id: "dis_sel", widget: .Select(tc_proto.SelectNode { options: ["Locked"], selected: "Locked", disabled: true }) }
+                    tc_proto.UINode { id: "empty_sel", widget: .Select(tc_proto.SelectNode { options: [], placeholder: "No sessions" }) }
+                ])
+            ]
+        }
+    ]
+    s.plugin_main_tabs = [("com.github.mrpoundsign.wordcloud:main", "Word Cloud")]
+    s.plugin_ui_nodes.insert("com.github.mrpoundsign.wordcloud:main", wc_nodes)
+    s.active_plugin_tab_id = "com.github.mrpoundsign.wordcloud:main"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Open dropdown and render with all 17 options visible in scrollable overlay
+    apply_msg(mut s, .TogglePluginUiDd("com.github.mrpoundsign.wordcloud:main:session_sel"), mut cmds)
+    assert s.plugin_ui_dd_open == "com.github.mrpoundsign.wordcloud:main:session_sel"
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     w.close()
 }
