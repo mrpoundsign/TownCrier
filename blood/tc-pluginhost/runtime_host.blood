@@ -745,6 +745,255 @@ fn var_storage_key(scope: tc_proto.VarScope, platform: str, user_id: str, key: s
     "${sc}:${key}"
 }
 
+const EVENTLOG_RPC_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+fn check_read_events_permission(perms: tc_proto.Permissions) -> Option<tc_proto.HostCallResponse> {
+    if (!perms.read_events) {
+        return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare read_events permission"))
+    }
+    .None
+}
+
+fn build_eventlog_query_filter(ctx: PluginHostContext, qreq: tc_proto.QueryEventLogsRequest) -> tc_eventlog.QueryFilter {
+    let eff_limit: u32 = if (qreq.limit == 0u32) {
+        1000u32
+    } else if (qreq.limit > 10000u32) {
+        10000u32
+    } else {
+        qreq.limit
+    }
+    let excluded_bots: Vec<str> = []
+    if (qreq.hide_bots) {
+        let seen_b: Set<str> = Set.new()
+        dedup_ci_push(mut excluded_bots, mut seen_b, ctx.chat_filter_custom_bots.view_of())
+        dedup_ci_push(mut excluded_bots, mut seen_b, ctx.chat_filter_ignored_bots.view_of())
+    }
+    tc_eventlog.QueryFilter {
+        session_id: qreq.session_id
+        from_ms: qreq.from_unix_ms
+        to_ms: qreq.to_unix_ms
+        platform: qreq.platform.trim()
+        channel: qreq.channel.trim()
+        event_type: qreq.kind_filter.trim()
+        user_query: qreq.user_query.trim()
+        search: qreq.text_query.trim()
+        hide_bots: qreq.hide_bots
+        excluded_users: excluded_bots
+        show_stt: qreq.show_stt
+        limit: eff_limit.to_i64()
+        offset: qreq.offset.to_i64()
+    }
+}
+
+fn clamp_list_sessions_limit(limit: u32) -> i64 {
+    if (limit == 0u32) {
+        50
+    } else if (limit > 500u32) {
+        500
+    } else {
+        limit.to_i64()
+    }
+}
+
+fn map_query_result_to_proto(offset: u32, qres: tc_eventlog.QueryResult) -> tc_proto.HostCallResponse {
+    let entries: Vec<tc_proto.EventLogEntry> = Vec.with_capacity(qres.entries.len())
+    for rec in qres.entries {
+        let live_url = rec.avatar_url.trim()
+        let local_url = resolve_event_local_avatar_url(rec.platform, rec.channel, rec.user_name, live_url)
+        entries.push(tc_proto.EventLogEntry {
+            id: rec.id.clone()
+            session_id: rec.session_id
+            created_at_unix_ms: rec.created_at
+            platform: rec.platform.clone()
+            channel: rec.channel.clone()
+            kind: rec.kind.clone()
+            user_id: rec.user_id.clone()
+            user_name: rec.user_name.clone()
+            display_name: rec.display_name.clone()
+            raw_text: rec.raw_text.clone()
+            spoken_text: rec.spoken_text.clone()
+            outcome: rec.outcome.clone()
+            spoken: rec.spoken
+            is_paid_or_event: rec.is_paid_event
+            emote_spans: []
+            avatar_url: local_url
+            live_avatar_url: live_url
+        })
+    }
+    let next_off = offset + entries.len().to_u32()
+    let has_more = entries.len() > 0u64 && next_off.to_i64() < qres.total_count
+    tc_proto.HostCallResponse {
+        ok: true
+        result: .QueryEventLogs(tc_proto.QueryEventLogsResponse {
+            entries: entries
+            total_count: qres.total_count.to_i32()
+            has_more: has_more
+            next_offset: next_off
+        })
+    }
+}
+
+fn map_sessions_to_proto(rows: [tc_eventlog.FullStreamSessionRow]) -> tc_proto.HostCallResponse {
+    let sessions: Vec<tc_proto.StreamSessionInfo> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let plats: Vec<str> = std.json.decode<Vec<str>>(r.platforms_json) catch { _ => [] }
+        let chans: Vec<str> = std.json.decode<Vec<str>>(r.channels_json) catch { _ => [] }
+        sessions.push(tc_proto.StreamSessionInfo {
+            id: r.id
+            started_at_unix_ms: r.started_at
+            ended_at_unix_ms: r.ended_at
+            platforms: plats
+            channels: chans
+        })
+    }
+    tc_proto.HostCallResponse {
+        ok: true
+        result: .ListSessions(tc_proto.ListSessionsResponse { sessions: sessions })
+    }
+}
+
+fn query_event_logs_direct(ctx: PluginHostContext, qreq: tc_proto.QueryEventLogsRequest) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    let db_path = ctx.events_db_path.trim()
+    if (db_path.is_empty()) {
+        return tc_proto.HostCallResponse.err(.HostNotReady, "event log unavailable")
+    }
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) {
+        return tc_proto.HostCallResponse {
+            ok: true
+            result: .QueryEventLogs(tc_proto.QueryEventLogsResponse {})
+        }
+    }
+    let db = tc_eventlog.open_database(db_path) catch {
+        e => return tc_proto.HostCallResponse.err(.Internal, "failed opening event log: ${e}")
+    }
+    defer { bsqlite.Database.close(move db) }
+
+    let filter = build_eventlog_query_filter(ctx, qreq)
+    let qres = tc_eventlog.query_events(mut db, filter) catch {
+        e => return tc_proto.HostCallResponse.err(.Internal, "event log query failed: ${e}")
+    }
+    map_query_result_to_proto(qreq.offset, qres)
+}
+
+fn list_sessions_direct(ctx: PluginHostContext, lreq: tc_proto.ListSessionsRequest) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    let db_path = ctx.events_db_path.trim()
+    if (db_path.is_empty()) {
+        return tc_proto.HostCallResponse.err(.HostNotReady, "event log unavailable")
+    }
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) {
+        return tc_proto.HostCallResponse {
+            ok: true
+            result: .ListSessions(tc_proto.ListSessionsResponse {})
+        }
+    }
+    let db = tc_eventlog.open_database(db_path) catch {
+        e => return tc_proto.HostCallResponse.err(.Internal, "failed opening event log: ${e}")
+    }
+    defer { bsqlite.Database.close(move db) }
+
+    let eff_limit = clamp_list_sessions_limit(lreq.limit)
+    let rows = tc_eventlog.list_sessions_full(mut db, eff_limit) catch {
+        e => return tc_proto.HostCallResponse.err(.Internal, "list sessions failed: ${e}")
+    }
+    map_sessions_to_proto(rows.view_of())
+}
+
+fn query_event_logs_via_rpc(
+    ctx: PluginHostContext,
+    mut kv: PluginKvStore,
+    qreq: tc_proto.QueryEventLogsRequest,
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    let tx_opt = std.mem.replace(mut kv.eventlog_rpc_tx, .None)
+    match (move tx_opt) {
+        .Some(tx) => {
+            let filter = build_eventlog_query_filter(ctx, qreq)
+            let reply_ch = std.sync.Channel.new<Result<tc_eventlog.QueryResult, str>>(1u64)
+            let reply_tx = reply_ch.sink()
+            let send_res = tx.try_send(.QueryEvents { filter: filter, reply: move reply_tx })
+            kv.set_eventlog_rpc_tx(move tx)
+            match (move send_res) {
+                .Ok(()) => {
+                    let recv_res = reply_ch.recv_timeout(EVENTLOG_RPC_TIMEOUT_NS)
+                    std.sync.Channel.release(move reply_ch)
+                    match (recv_res) {
+                        .Ok(.Ok(qres)) => map_query_result_to_proto(qreq.offset, qres)
+                        .Ok(.Err(e)) => {
+                            let code: tc_proto.ErrorCode = if (e == "event log unavailable" || e == "event log db closed") {
+                                .HostNotReady
+                            } else {
+                                .Internal
+                            }
+                            tc_proto.HostCallResponse.err(code, "event log query failed: ${e}")
+                        }
+                        .Err(.Timeout) => tc_proto.HostCallResponse.err(.Internal, "event log query timed out")
+                        .Err(.Closed) => tc_proto.HostCallResponse.err(.HostNotReady, "event log RPC bridge closed")
+                    }
+                }
+                .Err(.Full { item }) => {
+                    release_eventlog_bridge_req(move item)
+                    std.sync.Channel.release(move reply_ch)
+                    tc_proto.HostCallResponse.err(.Internal, "event log RPC queue full")
+                }
+                .Err(.Closed { item }) => {
+                    release_eventlog_bridge_req(move item)
+                    std.sync.Channel.release(move reply_ch)
+                    tc_proto.HostCallResponse.err(.HostNotReady, "event log RPC bridge closed")
+                }
+            }
+        }
+        .None => query_event_logs_direct(ctx, qreq)
+    }
+}
+
+fn list_sessions_via_rpc(
+    ctx: PluginHostContext,
+    mut kv: PluginKvStore,
+    lreq: tc_proto.ListSessionsRequest,
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    let tx_opt = std.mem.replace(mut kv.eventlog_rpc_tx, .None)
+    match (move tx_opt) {
+        .Some(tx) => {
+            let eff_limit = clamp_list_sessions_limit(lreq.limit)
+            let reply_ch = std.sync.Channel.new<Result<Vec<tc_eventlog.FullStreamSessionRow>, str>>(1u64)
+            let reply_tx = reply_ch.sink()
+            let send_res = tx.try_send(.ListSessions { limit: eff_limit, reply: move reply_tx })
+            kv.set_eventlog_rpc_tx(move tx)
+            match (move send_res) {
+                .Ok(()) => {
+                    let recv_res = reply_ch.recv_timeout(EVENTLOG_RPC_TIMEOUT_NS)
+                    std.sync.Channel.release(move reply_ch)
+                    match (recv_res) {
+                        .Ok(.Ok(rows)) => map_sessions_to_proto(rows.view_of())
+                        .Ok(.Err(e)) => {
+                            let code: tc_proto.ErrorCode = if (e == "event log unavailable" || e == "event log db closed") {
+                                .HostNotReady
+                            } else {
+                                .Internal
+                            }
+                            tc_proto.HostCallResponse.err(code, "list sessions failed: ${e}")
+                        }
+                        .Err(.Timeout) => tc_proto.HostCallResponse.err(.Internal, "list sessions timed out")
+                        .Err(.Closed) => tc_proto.HostCallResponse.err(.HostNotReady, "event log RPC bridge closed")
+                    }
+                }
+                .Err(.Full { item }) => {
+                    release_eventlog_bridge_req(move item)
+                    std.sync.Channel.release(move reply_ch)
+                    tc_proto.HostCallResponse.err(.Internal, "event log RPC queue full")
+                }
+                .Err(.Closed { item }) => {
+                    release_eventlog_bridge_req(move item)
+                    std.sync.Channel.release(move reply_ch)
+                    tc_proto.HostCallResponse.err(.HostNotReady, "event log RPC bridge closed")
+                }
+            }
+        }
+        .None => list_sessions_direct(ctx, lreq)
+    }
+}
+
 fn dispatch_common_host_call(
     mut ctx: PluginHostContext,
     manifest: tc_proto.Manifest,
@@ -938,140 +1187,8 @@ fn dispatch_common_host_call(
             ctx.ws_closes.push((uuid, ws.clone()))
             .Some(tc_proto.HostCallResponse.ok_empty())
         }
-        .QueryEventLogs(qreq) => {
-            if (!perms.read_events) {
-                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare read_events permission"))
-            }
-            let db_path = ctx.events_db_path.trim()
-            if (db_path.is_empty()) {
-                return .Some(tc_proto.HostCallResponse.err(.HostNotReady, "event log unavailable"))
-            }
-            let exists = std.sys.Fs.exists(db_path) catch { _ => false }
-            if (!exists) {
-                return .Some(tc_proto.HostCallResponse {
-                    ok: true
-                    result: .QueryEventLogs(tc_proto.QueryEventLogsResponse {})
-                })
-            }
-            let db = tc_eventlog.open_database(db_path) catch {
-                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "failed opening event log: ${e}"))
-            }
-            defer { bsqlite.Database.close(move db) }
-
-            let eff_limit: u32 = if (qreq.limit == 0u32) {
-                1000u32
-            } else if (qreq.limit > 10000u32) {
-                10000u32
-            } else {
-                qreq.limit
-            }
-            let excluded_bots: Vec<str> = []
-            if (qreq.hide_bots) {
-                let seen_b: Set<str> = Set.new()
-                dedup_ci_push(mut excluded_bots, mut seen_b, ctx.chat_filter_custom_bots.view_of())
-                dedup_ci_push(mut excluded_bots, mut seen_b, ctx.chat_filter_ignored_bots.view_of())
-            }
-            let filter = tc_eventlog.QueryFilter {
-                session_id: qreq.session_id
-                from_ms: qreq.from_unix_ms
-                to_ms: qreq.to_unix_ms
-                platform: qreq.platform.trim()
-                channel: qreq.channel.trim()
-                event_type: qreq.kind_filter.trim()
-                user_query: qreq.user_query.trim()
-                search: qreq.text_query.trim()
-                hide_bots: qreq.hide_bots
-                excluded_users: excluded_bots
-                show_stt: qreq.show_stt
-                limit: eff_limit.to_i64()
-                offset: qreq.offset.to_i64()
-            }
-            let qres = tc_eventlog.query_events(mut db, filter) catch {
-                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "event log query failed: ${e}"))
-            }
-            let entries: Vec<tc_proto.EventLogEntry> = Vec.with_capacity(qres.entries.len())
-            for rec in qres.entries {
-                let live_url = rec.avatar_url.trim()
-                let local_url = resolve_event_local_avatar_url(rec.platform, rec.channel, rec.user_name, live_url)
-                entries.push(tc_proto.EventLogEntry {
-                    id: rec.id.clone()
-                    session_id: rec.session_id
-                    created_at_unix_ms: rec.created_at
-                    platform: rec.platform.clone()
-                    channel: rec.channel.clone()
-                    kind: rec.kind.clone()
-                    user_id: rec.user_id.clone()
-                    user_name: rec.user_name.clone()
-                    display_name: rec.display_name.clone()
-                    raw_text: rec.raw_text.clone()
-                    spoken_text: rec.spoken_text.clone()
-                    outcome: rec.outcome.clone()
-                    spoken: rec.spoken
-                    is_paid_or_event: rec.is_paid_event
-                    emote_spans: []
-                    avatar_url: local_url
-                    live_avatar_url: live_url
-                })
-            }
-            let next_off = qreq.offset + entries.len().to_u32()
-            let has_more = entries.len() > 0u64 && next_off.to_i64() < qres.total_count
-            .Some(tc_proto.HostCallResponse {
-                ok: true
-                result: .QueryEventLogs(tc_proto.QueryEventLogsResponse {
-                    entries: entries
-                    total_count: qres.total_count.to_i32()
-                    has_more: has_more
-                    next_offset: next_off
-                })
-            })
-        }
-        .ListSessions(lreq) => {
-            if (!perms.read_events) {
-                return .Some(tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare read_events permission"))
-            }
-            let db_path = ctx.events_db_path.trim()
-            if (db_path.is_empty()) {
-                return .Some(tc_proto.HostCallResponse.err(.HostNotReady, "event log unavailable"))
-            }
-            let exists = std.sys.Fs.exists(db_path) catch { _ => false }
-            if (!exists) {
-                return .Some(tc_proto.HostCallResponse {
-                    ok: true
-                    result: .ListSessions(tc_proto.ListSessionsResponse {})
-                })
-            }
-            let db = tc_eventlog.open_database(db_path) catch {
-                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "failed opening event log: ${e}"))
-            }
-            defer { bsqlite.Database.close(move db) }
-
-            let eff_limit: i64 = if (lreq.limit == 0u32) {
-                50
-            } else if (lreq.limit > 500u32) {
-                500
-            } else {
-                lreq.limit.to_i64()
-            }
-            let rows = tc_eventlog.list_sessions_full(mut db, eff_limit) catch {
-                e => return .Some(tc_proto.HostCallResponse.err(.Internal, "list sessions failed: ${e}"))
-            }
-            let sessions: Vec<tc_proto.StreamSessionInfo> = Vec.with_capacity(rows.len())
-            for r in rows {
-                let plats: Vec<str> = std.json.decode<Vec<str>>(r.platforms_json) catch { _ => [] }
-                let chans: Vec<str> = std.json.decode<Vec<str>>(r.channels_json) catch { _ => [] }
-                sessions.push(tc_proto.StreamSessionInfo {
-                    id: r.id
-                    started_at_unix_ms: r.started_at
-                    ended_at_unix_ms: r.ended_at
-                    platforms: plats
-                    channels: chans
-                })
-            }
-            .Some(tc_proto.HostCallResponse {
-                ok: true
-                result: .ListSessions(tc_proto.ListSessionsResponse { sessions: sessions })
-            })
-        }
+        .QueryEventLogs(_) => .None
+        .ListSessions(_) => .None
         .SaveExportFile(ereq) => {
             if (!manifest_has_granted_capability(manifest, "exports.v1")) {
                 let ae = tc_proto.APIError {
@@ -1183,6 +1300,21 @@ pub fn dispatch_host_call_v1(
     }
     let uuid = manifest.uuid.clone()
     let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
+    match (env.body) {
+        .QueryEventLogs(qreq) => {
+            if (check_read_events_permission(perms) is .Some(err_resp)) {
+                return err_resp
+            }
+            return query_event_logs_direct(ctx, qreq)
+        }
+        .ListSessions(lreq) => {
+            if (check_read_events_permission(perms) is .Some(err_resp)) {
+                return err_resp
+            }
+            return list_sessions_direct(ctx, lreq)
+        }
+        _ => ()
+    }
     if (!perms.kv_storage) {
         return tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare kv_storage permission")
     }
@@ -1237,7 +1369,8 @@ pub fn dispatch_host_call_v1(
     }
 }
 
-/// Dispatches a real proto/plugin/v1 host call backed by persistent SQLite `PluginKvStore`.
+/// Dispatches a real proto/plugin/v1 host call backed by persistent SQLite `PluginKvStore`
+/// (and its live `eventlog_rpc_tx` bridge when attached).
 pub fn dispatch_host_call_v1_with_kv(
     mut ctx: PluginHostContext,
     mut kv: PluginKvStore,
@@ -1258,6 +1391,21 @@ pub fn dispatch_host_call_v1_with_kv(
     }
     let uuid = manifest.uuid.clone()
     let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
+    match (env.body) {
+        .QueryEventLogs(qreq) => {
+            if (check_read_events_permission(perms) is .Some(err_resp)) {
+                return err_resp
+            }
+            return query_event_logs_via_rpc(ctx, mut kv, qreq)
+        }
+        .ListSessions(lreq) => {
+            if (check_read_events_permission(perms) is .Some(err_resp)) {
+                return err_resp
+            }
+            return list_sessions_via_rpc(ctx, mut kv, lreq)
+        }
+        _ => ()
+    }
     if (!perms.kv_storage) {
         return tc_proto.HostCallResponse.err(.PermissionDenied, "plugin does not declare kv_storage permission")
     }
@@ -1286,6 +1434,29 @@ pub fn dispatch_host_call_v1_with_kv(
             .Err(ae) => tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
         }
         _ => tc_proto.HostCallResponse.err(.Internal, "unexpected SQLite KV dispatch state")
+    }
+}
+
+/// Dispatches a real proto/plugin/v1 host call with optional live `PluginKvStore`
+/// (routing `#38 query_event_logs` and `#39 list_sessions` over `kv.eventlog_rpc_tx` when set),
+/// falling back to `dispatch_host_call_v1` when `kv_opt` is `.None`.
+pub fn dispatch_host_call_v1_live(
+    mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
+    manifest: tc_proto.Manifest,
+    runtime: tc_proto.RuntimeKind,
+    now_ms: i64,
+    env: tc_proto.PluginEnvelope,
+    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    let cur_kv = std.mem.replace(mut kv_opt, .None)
+    match (move cur_kv) {
+        .Some(kv) => {
+            let resp = dispatch_host_call_v1_with_kv(mut ctx, mut kv, manifest, runtime, now_ms, env, http_exec)
+            put_kv_opt_host(mut kv_opt, .Some(move kv))
+            resp
+        }
+        .None => dispatch_host_call_v1(mut ctx, manifest, runtime, now_ms, env, http_exec)
     }
 }
 
@@ -2808,5 +2979,208 @@ test "WasmPluginSession start_v1_with_kv uses SQLite KV during Init and supports
         let _ = sess.dispatch_shutdown_with_kv(manifest, mut ctx, mut kv_opt, 1003i64)
         sess.close()
         close_kv_opt_host(move kv_opt)
+    }
+}
+
+test "eventlog RPC bridge serves query_event_logs and list_sessions while on-disk open_rw holds exclusive lease" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("tc-evlog-bridge-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let db_path = td.join("blood-events.db")?
+        let kv = PluginKvStore.open_memory()?
+
+        let rpc_ch = std.sync.Channel.new<EventLogBridgeReq>(16u64)
+        let rpc_tx = rpc_ch.sink()
+        let ready_ch = std.sync.Channel.new<Result<(i64, i64), str>>(1u64)
+        let ready_tx = ready_ch.sink()
+        let stop_flag = std.sync.Atomic.new(false)
+        let rpc_hits = std.sync.Atomic.new(0u64)
+
+        kv.set_eventlog_rpc_tx(move rpc_tx)
+        let kv_opt: Option<PluginKvStore> = .Some(move kv)
+
+        let ctx = PluginHostContext.new()
+        ctx.events_db_path = db_path.clone()
+        ctx.chat_filter_custom_bots = ["Nightbot"]
+
+        let reader_man = tc_proto.Manifest {
+            uuid: "com.github.mrpoundsign.wordcloud"
+            name: "Chat Word Cloud"
+            required_capabilities: ["core.v1"]
+            permissions: .Some(tc_proto.Permissions { read_events: true })
+        }
+        let no_perm_man = tc_proto.Manifest {
+            uuid: "com.test.noperm"
+            name: "NoPerm"
+            permissions: .Some(tc_proto.Permissions { read_events: false })
+        }
+
+        let srv_db_path = db_path.clone()
+        scope {
+            let db_server = fork {
+                let open_res: Result<bsqlite.Database, str> = try {
+                    .Ok(bsqlite.Database.open_rw(srv_db_path)?)
+                } catch {
+                    e => .Err("${e}")
+                }
+                match (move open_res) {
+                    .Err(e) => {
+                        let _ = ready_tx.try_send(.Err(e))
+                    }
+                    .Ok(db) => {
+                        defer { bsqlite.Database.close(move db) }
+                        let seed_res: Result<(i64, i64), str> = try {
+                            tc_eventlog.init_schema(mut db)?
+                            let s1 = tc_eventlog.start_session(mut db, 1700000100000, "[\"twitch\"]")?
+                            tc_eventlog.add_session_platform(mut db, s1, "youtube", "mrpoundsign")?
+                            tc_eventlog.end_session(mut db, s1, 1700000200000)?
+                            let s2 = tc_eventlog.start_session(mut db, 1700000500000, "[\"kick\"]")?
+                            tc_eventlog.add_session_platform(mut db, s2, "kick", "kicklive")?
+
+                            tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
+                                id: "bridge-ev-1", session_id: s1, created_at: 1700000101000
+                                platform: "twitch", channel: "mrpoundsign", kind: "message"
+                                is_paid_event: false, user_id: "u1", user_name: "alice", display_name: "Alice"
+                                avatar_url: "https://cdn.example.com/alice.png"
+                                raw_text: "hello live bridge", spoken_text: "hello live bridge"
+                                voice_id: "af_heart", outcome: tc_eventlog.OUTCOME_SPOKEN, spoken: true
+                            })?
+                            tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
+                                id: "bridge-ev-2", session_id: s1, created_at: 1700000102000
+                                platform: "twitch", channel: "mrpoundsign", kind: "message"
+                                is_paid_event: false, user_id: "u2", user_name: "nightbot", display_name: "Nightbot"
+                                raw_text: "bot spam", spoken_text: "", voice_id: ""
+                                outcome: tc_eventlog.OUTCOME_DROPPED_BOT, spoken: false
+                            })?
+                            tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
+                                id: "bridge-ev-3", session_id: s2, created_at: 1700000501000
+                                platform: "kick", channel: "kicklive", kind: "super_chat"
+                                is_paid_event: true, user_id: "u3", user_name: "bob", display_name: "Bob"
+                                raw_text: "bridge superchat!", spoken_text: "bridge superchat!"
+                                voice_id: "bm_george", outcome: tc_eventlog.OUTCOME_SPOKEN, spoken: true
+                            })?
+                            // Hold an exclusive writer lease on POSIX/Linux too (Windows open_rw holds
+                            // this exclusively for its entire lifetime because rollback_dynamic_supported is false).
+                            let _ = db.exec("BEGIN IMMEDIATE")?
+                            .Ok((s1, s2))
+                        } catch {
+                            e => .Err("${e}")
+                        }
+                        let _ = ready_tx.try_send(seed_res)
+                        while (!stop_flag.load(.Relaxed)) {
+                            match (rpc_ch.try_recv()) {
+                                .Ok(.QueryEvents { filter, reply }) => {
+                                    let _ = rpc_hits.fetch_add(1u64, .AcqRel)
+                                    let qres: Result<tc_eventlog.QueryResult, str> = try {
+                                        .Ok(tc_eventlog.query_events(mut db, filter)?)
+                                    } catch {
+                                        e => .Err("${e}")
+                                    }
+                                    let _ = reply.try_send(qres)
+                                    std.sync.Sink.release(move reply)
+                                }
+                                .Ok(.ListSessions { limit, reply }) => {
+                                    let _ = rpc_hits.fetch_add(1u64, .AcqRel)
+                                    let sres: Result<Vec<tc_eventlog.FullStreamSessionRow>, str> = try {
+                                        .Ok(tc_eventlog.list_sessions_full(mut db, limit)?)
+                                    } catch {
+                                        e => .Err("${e}")
+                                    }
+                                    let _ = reply.try_send(sres)
+                                    std.sync.Sink.release(move reply)
+                                }
+                                .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(1))
+                                .Err(.Closed) => break
+                            }
+                        }
+                        try { let _ = db.exec("COMMIT")? } catch { _ => () }
+                    }
+                }
+            }
+
+            let ready_res = ready_ch.recv_timeout(5_000_000_000u64)
+            match (ready_res) {
+                .Ok(.Ok((s1, s2))) => {
+                    // Prove that direct second open fails with Error.Busy while exclusive writer lease is held!
+                    let direct_busy = dispatch_host_call_v1(mut ctx, reader_man, .Wasm, 1000i64,
+                        tc_proto.PluginEnvelope {
+                            body: .QueryEventLogs(tc_proto.QueryEventLogsRequest { limit: 10u32 })
+                        }) { _ => (tc_proto.HTTPResponse {}, .None) }
+                    assert !direct_busy.ok && direct_busy.error_msg.contains("Busy")
+
+                    // Permission check still rejects unauthorized plugins before hitting bridge
+                    let deny_q = dispatch_host_call_v1_live(mut ctx, mut kv_opt, no_perm_man, .Wasm, 1000i64,
+                        tc_proto.PluginEnvelope { body: .QueryEventLogs(tc_proto.QueryEventLogsRequest {}) }) { _ => (tc_proto.HTTPResponse {}, .None) }
+                    assert !deny_q.ok && (deny_q.error is .Some(ae) && ae.code == .PermissionDenied)
+                    assert rpc_hits.load(.Acquire) == 0u64
+
+                    // #38 query_event_logs succeeds over RPC bridge with hide_bots + pagination + avatar URLs!
+                    let q_ok = dispatch_host_call_v1_live(mut ctx, mut kv_opt, reader_man, .Wasm, 1001i64,
+                        tc_proto.PluginEnvelope {
+                            body: .QueryEventLogs(tc_proto.QueryEventLogsRequest { session_id: s1, hide_bots: true, limit: 10u32 })
+                        }) { _ => (tc_proto.HTTPResponse {}, .None) }
+                    assert q_ok.ok
+                    if (q_ok.result is .QueryEventLogs(qr)) {
+                        assert qr.total_count == 1 && qr.entries.len() == 1u64
+                        assert qr.entries[0].id == "bridge-ev-1"
+                        assert qr.entries[0].raw_text == "hello live bridge"
+                        assert qr.entries[0].live_avatar_url == "https://cdn.example.com/alice.png"
+                        assert qr.entries[0].avatar_url.starts_with("/api/overlay/avatar?platform=twitch&user=alice")
+                        assert !qr.has_more
+                    } else { assert false }
+
+                    let q_all = dispatch_host_call_v1_live(mut ctx, mut kv_opt, reader_man, .Wasm, 1002i64,
+                        tc_proto.PluginEnvelope {
+                            body: .QueryEventLogs(tc_proto.QueryEventLogsRequest { hide_bots: true, limit: 1u32, offset: 0u32 })
+                        }) { _ => (tc_proto.HTTPResponse {}, .None) }
+                    assert q_all.ok
+                    if (q_all.result is .QueryEventLogs(qr)) {
+                        assert qr.total_count == 2 && qr.entries.len() == 1u64
+                        assert qr.entries[0].id == "bridge-ev-3"
+                        assert qr.has_more && qr.next_offset == 1u32
+                    } else { assert false }
+
+                    // #39 list_sessions succeeds over RPC bridge and returns both sessions newest-first!
+                    let ls_ok = dispatch_host_call_v1_live(mut ctx, mut kv_opt, reader_man, .Wasm, 1003i64,
+                        tc_proto.PluginEnvelope {
+                            body: .ListSessions(tc_proto.ListSessionsRequest { limit: 0u32 })
+                        }) { _ => (tc_proto.HTTPResponse {}, .None) }
+                    assert ls_ok.ok
+                    if (ls_ok.result is .ListSessions(lr)) {
+                        assert lr.sessions.len() == 2u64
+                        assert lr.sessions[0].id == s2
+                        assert lr.sessions[0].platforms == ["kick"]
+                        assert lr.sessions[0].channels == ["kicklive"]
+                        assert lr.sessions[1].id == s1
+                        assert lr.sessions[1].ended_at_unix_ms == 1700000200000
+                        assert lr.sessions[1].platforms == ["twitch", "youtube"]
+                        assert lr.sessions[1].channels == ["mrpoundsign"]
+                    } else { assert false }
+                    assert rpc_hits.load(.Acquire) == 3u64
+
+                    // Closing the bridge returns .HostNotReady cleanly without leaking reply Sink or timing out
+                    stop_flag.store(true, .Release)
+                    std.sync.Channel.close(rpc_ch)
+                    let _ = std.tasks.Task.join_ok(move db_server)
+
+                    let closed_q = dispatch_host_call_v1_live(mut ctx, mut kv_opt, reader_man, .Wasm, 1004i64,
+                        tc_proto.PluginEnvelope {
+                            body: .QueryEventLogs(tc_proto.QueryEventLogsRequest {})
+                        }) { _ => (tc_proto.HTTPResponse {}, .None) }
+                    assert !closed_q.ok && (closed_q.error is .Some(ae) && ae.code == .HostNotReady)
+                }
+                _ => {
+                    stop_flag.store(true, .Release)
+                    std.sync.Channel.close(rpc_ch)
+                    let _ = std.tasks.Task.join_ok(move db_server)
+                    assert false
+                }
+            }
+        }
+
+        close_kv_opt_host(move kv_opt)
+        std.sync.Sink.release(move ready_tx)
+        std.sync.Channel.release(move ready_ch)
+        std.sync.Channel.close_drain(move rpc_ch) { move req => release_eventlog_bridge_req(move req) }
     }
 }

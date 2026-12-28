@@ -63,10 +63,72 @@ fn put_bdb(mut slot: Option<bsqlite.Database>, move next: Option<bsqlite.Databas
     close_bdb_opt(move old)
 }
 
+fn reply_and_release_query(
+    move reply: std.sync.Sink<Result<tc_eventlog.QueryResult, str>>,
+    move res: Result<tc_eventlog.QueryResult, str>,
+) {
+    let _ = reply.try_send(move res)
+    std.sync.Sink.release(move reply)
+}
+
+fn reply_and_release_sessions(
+    move reply: std.sync.Sink<Result<Vec<tc_eventlog.FullStreamSessionRow>, str>>,
+    move res: Result<Vec<tc_eventlog.FullStreamSessionRow>, str>,
+) {
+    let _ = reply.try_send(move res)
+    std.sync.Sink.release(move reply)
+}
+
+pub fn fail_eventlog_bridge_req(move req: tc_pluginhost.EventLogBridgeReq, msg: str) {
+    match (move req) {
+        .QueryEvents { reply, .. } => reply_and_release_query(move reply, .Err(msg.clone()))
+        .ListSessions { reply, .. } => reply_and_release_sessions(move reply, .Err(msg.clone()))
+    }
+}
+
+fn handle_eventlog_bridge_req(
+    mut pdb_opt: Option<PersistentDb>,
+    move req: tc_pluginhost.EventLogBridgeReq,
+) needs { std.sys.Fs } {
+    match (move req) {
+        .QueryEvents { filter, reply } => {
+            let cur = std.mem.replace(mut pdb_opt, .None)
+            match (move cur) {
+                .Some(pdb) => {
+                    let res: Result<tc_eventlog.QueryResult, str> = try {
+                        .Ok(tc_eventlog.query_events(mut pdb.db, filter)?)
+                    } catch {
+                        e => .Err("${e}")
+                    }
+                    put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                    reply_and_release_query(move reply, move res)
+                }
+                .None => reply_and_release_query(move reply, .Err("event log unavailable"))
+            }
+        }
+        .ListSessions { limit, reply } => {
+            let cur = std.mem.replace(mut pdb_opt, .None)
+            match (move cur) {
+                .Some(pdb) => {
+                    let res: Result<Vec<tc_eventlog.FullStreamSessionRow>, str> = try {
+                        .Ok(tc_eventlog.list_sessions_full(mut pdb.db, limit)?)
+                    } catch {
+                        e => .Err("${e}")
+                    }
+                    put_pdb(mut pdb_opt, .Some(move pdb), 0)
+                    reply_and_release_sessions(move reply, move res)
+                }
+                .None => reply_and_release_sessions(move reply, .Err("event log unavailable"))
+            }
+        }
+    }
+}
+
 pub fn run_db_worker(
     events_db_path: str,
     bot_state_db_path: str,
     db_rx: std.sync.Channel<DbCmd>,
+    evlog_rpc_ch: std.sync.Channel<tc_pluginhost.EventLogBridgeReq>,
     ev_tx: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Fs, std.sys.Clock } {
@@ -115,8 +177,23 @@ pub fn run_db_worker(
     }
 
     while (!stop_flag.load(.Relaxed)) {
+        let did_work = false
+
+        for _ in 0..8 {
+            match (evlog_rpc_ch.try_recv()) {
+                .Ok(req) => {
+                    did_work = true
+                    handle_eventlog_bridge_req(mut pdb_opt, move req)
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => break
+            }
+        }
+
         match (db_rx.try_recv()) {
-            .Ok(cmd) => match (cmd) {
+            .Ok(cmd) => {
+                did_work = true
+                match (cmd) {
                 .Shutdown => break
                 .AppendEvent(args) => {
                     let cur = std.mem.replace(mut pdb_opt, .None)
@@ -350,12 +427,25 @@ pub fn run_db_worker(
                     }
                     push_ev(ev_tx, .PluginKvLoaded { value: val ?? "(none)" })
                 }
+                }
             }
-            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(.Empty) => ()
             .Err(.Closed) => break
+        }
+
+        if (!did_work) {
+            std.sys.Clock.sleep(std.time.millis(2))
         }
     }
 
+    std.sync.Channel.close(evlog_rpc_ch)
+    loop {
+        match (evlog_rpc_ch.try_recv()) {
+            .Ok(req) => fail_eventlog_bridge_req(move req, "event log db closed")
+            .Err(.Empty) => break
+            .Err(.Closed) => break
+        }
+    }
     let end_ms = wall_now_ms()
     close_pdb_opt(move pdb_opt, end_ms)
     close_bdb_opt(move bot_db_opt)
@@ -905,6 +995,7 @@ pub fn run_bot_plugin_worker(
     init_host_cfg: PluginHostConfigSnapshot,
     server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
     bp_rx: std.sync.Channel<BotPluginCmd>,
+    move evlog_rpc_tx: std.sync.Sink<tc_pluginhost.EventLogBridgeReq>,
     ev_tx: std.sync.Sink<BackendEvent>,
     plugin_meta_tx: std.sync.Sink<PluginManifestLoaded>,
     panic_flag: std.sync.Atomic<bool>,
@@ -931,12 +1022,29 @@ pub fn run_bot_plugin_worker(
         let r: Option<tc_pluginhost.PluginKvStore> = try {
             .Some(tc_pluginhost.PluginKvStore.open_file(plugin_kv_db_path)?)
         } catch { _ => .None }
-        move r
+        match (move r) {
+            .Some(kv) => .Some(move kv)
+            .None => {
+                let fb: Option<tc_pluginhost.PluginKvStore> = try {
+                    .Some(tc_pluginhost.PluginKvStore.open_memory()?)
+                } catch { _ => .None }
+                move fb
+            }
+        }
     } else {
         let r: Option<tc_pluginhost.PluginKvStore> = try {
             .Some(tc_pluginhost.PluginKvStore.open_memory()?)
         } catch { _ => .None }
         move r
+    }
+    let kv_init = std.mem.replace(mut kv_opt, .None)
+    match (move kv_init) {
+        .Some(kv) => {
+            kv.set_eventlog_rpc_tx(move evlog_rpc_tx)
+            let prev = std.mem.replace(mut kv_opt, .Some(move kv))
+            close_kv_opt(move prev)
+        }
+        .None => std.sync.Sink.release(move evlog_rpc_tx)
     }
 
     std.sync.Shared.with_mutex(server_state) { mut st =>
@@ -1691,4 +1799,104 @@ test "workers_v4 deduplicates UIPatchBatch revisions, emits PluginSaveFile, and 
     assert host_ctx.chat_filter_ignored_prefixes.len() == 2u64
     assert host_ctx.chat_filter_viewer_nicknames.lookup("twitch:alice") == .Some("Ally")
     assert host_ctx.overlay_theme.lookup("--tc-accent") == .Some("#38bdf8")
+}
+
+test "run_db_worker serves EventLogBridgeReq live queries and sessions and closes bridge cleanly on shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("tc-dbworker-bridge-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let db_path = td.join("blood-events.db")?
+        let kv = tc_pluginhost.PluginKvStore.open_memory()?
+
+        let db_ch = std.sync.Channel.new<DbCmd>(16u64)
+        let db_tx = db_ch.sink()
+        let evlog_rpc_ch = std.sync.Channel.new<tc_pluginhost.EventLogBridgeReq>(16u64)
+        let evlog_rpc_tx = evlog_rpc_ch.sink()
+        let ev_ch = std.sync.Channel.new<BackendEvent>(16u64)
+        let ev_tx = ev_ch.sink()
+        let stop_flag = std.sync.Atomic.new(false)
+
+        kv.set_eventlog_rpc_tx(move evlog_rpc_tx)
+        let kv_opt: Option<tc_pluginhost.PluginKvStore> = .Some(move kv)
+
+        let host_ctx = tc_pluginhost.PluginHostContext.new()
+        host_ctx.events_db_path = db_path.clone()
+        let reader_man = tc_proto.Manifest {
+            uuid: "com.github.mrpoundsign.wordcloud"
+            name: "Chat Word Cloud"
+            required_capabilities: ["core.v1"]
+            permissions: .Some(tc_proto.Permissions { read_events: true })
+        }
+
+        let w_db_path = db_path.clone()
+        scope {
+            let db_task = fork {
+                let d_ev = std.sync.Sink.share(ev_tx)
+                run_db_worker(w_db_path, "", db_ch, evlog_rpc_ch, d_ev, stop_flag)
+                std.sync.Sink.release(move d_ev)
+            }
+
+            let _ = db_tx.try_send(.AppendEvent(EventInsertArgs {
+                id: "dbw-ev-1"
+                platform: "twitch"
+                user: "alice"
+                text: "live wordcloud message"
+                voice: "af_heart"
+                status: "spoken"
+                is_paid: false
+                now_ms: 1700001000000
+                kind: "message"
+                display_name: "Alice"
+                channel: "mrpoundsign"
+            }))
+            let _ = db_tx.try_send(.QueryLogsPage { search: "", platform: "", paid_only: false, limit: 10, offset: 0 })
+            let got_page = ev_ch.recv_timeout(5_000_000_000u64)
+            assert got_page is .Ok(.LogsPageLoaded { total: 1, .. })
+
+            // #38 query_event_logs directly over run_db_worker's open PersistentDb
+            let q_res = tc_pluginhost.dispatch_host_call_v1_live(
+                mut host_ctx, mut kv_opt, reader_man, .Wasm, 1000i64,
+                tc_proto.PluginEnvelope {
+                    body: .QueryEventLogs(tc_proto.QueryEventLogsRequest { limit: 10u32 })
+                },
+            ) { _ => (tc_proto.HTTPResponse {}, .None) }
+            assert q_res.ok
+            if (q_res.result is .QueryEventLogs(qr)) {
+                assert qr.total_count == 1 && qr.entries.len() == 1u64
+                assert qr.entries[0].id == "dbw-ev-1"
+                assert qr.entries[0].raw_text == "live wordcloud message"
+            } else { assert false }
+
+            // #39 list_sessions directly over run_db_worker's open PersistentDb
+            let ls_res = tc_pluginhost.dispatch_host_call_v1_live(
+                mut host_ctx, mut kv_opt, reader_man, .Wasm, 1001i64,
+                tc_proto.PluginEnvelope {
+                    body: .ListSessions(tc_proto.ListSessionsRequest { limit: 10u32 })
+                },
+            ) { _ => (tc_proto.HTTPResponse {}, .None) }
+            assert ls_res.ok
+            if (ls_res.result is .ListSessions(lr)) {
+                assert lr.sessions.len() == 1u64 && lr.sessions[0].id > 0
+            } else { assert false }
+
+            let _ = db_tx.try_send(.Shutdown)
+            let _ = std.tasks.Task.join_ok(move db_task)
+
+            // Post-shutdown RPC fails fast with HostNotReady (channel closed by run_db_worker)
+            let after_sd = tc_pluginhost.dispatch_host_call_v1_live(
+                mut host_ctx, mut kv_opt, reader_man, .Wasm, 1002i64,
+                tc_proto.PluginEnvelope {
+                    body: .ListSessions(tc_proto.ListSessionsRequest { limit: 10u32 })
+                },
+            ) { _ => (tc_proto.HTTPResponse {}, .None) }
+            assert !after_sd.ok && (after_sd.error is .Some(ae) && ae.code == .HostNotReady)
+        }
+
+        close_kv_opt(move kv_opt)
+        std.sync.Sink.release(move db_tx)
+        std.sync.Sink.release(move ev_tx)
+        std.sync.Channel.release(move db_ch)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Channel.close_drain(move evlog_rpc_ch) { move req => fail_eventlog_bridge_req(move req, "event log db closed") }
+    }
 }
