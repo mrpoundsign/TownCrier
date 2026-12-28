@@ -129,6 +129,29 @@ pub enum RuntimeCmd {
     InitLocalSherpa
     SkipCurrent
     ClearAudioQueue
+    GenerateOverlayAuthToken
+    AppendSttEvent(EventInsertArgs)
+    UpdateSttEvent {
+        id: str
+        raw_text: str
+        translated_text: str
+        source_lang: str
+        outcome_detail: str
+        updated_at: i64
+        fallback_args: EventInsertArgs
+    }
+    CompactHistoricalStt
+    QueryLogsFiltered(tc_eventlog.QueryFilter)
+    FetchCuratedCatalog
+    InstallCuratedPlugin(tc_pluginhost.CuratedRelease)
+    UninstallCuratedPlugin { uuid: str, is_wasm: bool }
+    RenderPluginView { plugin_id: str, view_id: str }
+    TriggerPluginAction { plugin_uuid: str, action_id: str, args_json: str }
+    BotPauseQueue(str)
+    BotResumeQueue(str)
+    BotClearQueue(str)
+    ObsCmd(tc_obs.ObsCommand)
+    ResolveAutoModMessage { msg_id: str, action: str, oauth_token: str }
     Shutdown
 }
 
@@ -143,7 +166,16 @@ pub enum BackendEvent {
     SttStatus { state: str, detail: str, decode_ms: i64, is_err: bool }
     SubtitleUpdate { text: str }
     VoiceTranscript { text: str, now_ms: i64 }
-    SttTranscriptLogged { text: str, decode_ms: i64, time_str: str }
+    SttTranscriptLogged {
+        text: str
+        decode_ms: i64
+        time_str: str
+        captured_at_ms: i64 = 0
+        audio_dur_ms: i64 = 0
+        source_lang: str = ""
+    }
+    SttCompacted { scanned: i64, merged_groups: i64, rows_removed: i64, after_rows: i64 }
+    OverlayAuthTokenGenerated(str)
     VuUpdate { rms_l: f32, rms_r: f32, progress: f32 }
     SpeechStarted { id: str, user: str, text: str, voice: str, backend: str }
     SpeechFinished { id: str, interrupted: bool }
@@ -169,10 +201,21 @@ pub enum BackendEvent {
     LogsReloaded(Vec<FeedEntry>)
     LogsPageLoaded { rows: Vec<FeedEntry>, total: i64, offset: i64 }
     DbBackupResult { ok: bool, detail: str }
-    BotRunTrace { action_id: str, lines: Vec<str>, effects: Vec<tc_bot.RichBotEffect> }
+    BotRunTrace {
+        action_id: str
+        lines: Vec<str>
+        effects: Vec<tc_bot.RichBotEffect>
+        test_result: Option<tc_bot.TestRunResult> = .None
+        open_modal: bool = false
+    }
     PluginUiPatched { plugin_id: str, revision: u64, nodes: Vec<tc_proto.UINode> }
     PluginOverlayBroadcast { plugin_uuid: str, event_name: str, payload_json: str }
+    PluginOverlayAssetLoaded { plugin_uuid: str, asset_path: str, content_type: str, body: Vec<u8> }
+    PluginMainTabsUpdated { plugin_id: str, tabs: Vec<(str, str)> }
     PluginRuntimeStatus { plugin_id: str, running: bool, detail: str }
+    CuratedCatalogLoaded { ok: bool, entries: Vec<tc_pluginhost.CuratedRelease>, error: str }
+    CuratedPluginInstalled { ok: bool, uuid: str, version: str, detail: str, native_pin: Option<tc_pluginhost.TrustedNativePin> }
+    CuratedPluginUninstalled { ok: bool, uuid: str, detail: str }
     SbImported { actions: Vec<ActionItem>, report: str }
     SbPreviewReady { report: str, actions: Vec<ActionItem>, csharp_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> }
     CSharpSidecarResult { ok: bool, detail: str, output: str }
@@ -895,15 +938,24 @@ pub fn run_stt_worker(
                         is_err: false
                     })
                     if (!cleaned.is_empty()) {
+                        let audio_dur_ms = if (utt.sample_rate > 0u32) {
+                            ((utt.samples.len() * 1000u64) / utt.sample_rate.to_u64()).to_i64()
+                        } else {
+                            0
+                        }
                         push_ev(ev_tx, .SttTranscriptLogged {
                             text: cleaned.clone()
                             decode_ms: decode_ms
                             time_str: format_wall_hms()
+                            captured_at_ms: wall_now_ms()
+                            audio_dur_ms: audio_dur_ms
+                            source_lang: langs.clone()
                         })
                         if (subtitles_enabled.load(.Relaxed)) {
                             std.sync.Shared.with_mutex(cfg.server_state) { mut st =>
                                 st.active_subtitle = cleaned.clone()
                                 st.subtitle_visible = true
+                                st.subtitle_rev += 1u64
                             }
                             push_ev(ev_tx, .SubtitleUpdate { text: cleaned.clone() })
                         }
@@ -1012,14 +1064,21 @@ fn synth_clause_pcm(
     }
     // Lazy mid-stream failover to local multi-family sherpa-onnx when LAN drops!
     if (local_enabled) {
-        let (fam, _sid) = tc_sherpa.voice_family_and_sid(voice)
-        if (!sherpa_ready_flag.load(.Acquire)) {
+        let (fam, sid) = tc_sherpa.voice_family_and_sid(voice)
+        if (!tc_sherpa.is_family_ready(fam)) {
             if (tc_sherpa.try_init_local_family(fam, 4)) {
                 sherpa_ready_flag.store(true, .Release)
-                push_ev(ev_tx, .LocalSherpaStatus { ready: true, detail: "Local ${fam} ONNX ready (${tc_sherpa.local_provider()})" })
+                push_ev(ev_tx, .LocalSherpaStatus { ready: true, detail: "Local ${fam} ONNX ready (${tc_sherpa.family_provider(fam)})" })
             }
         }
-        if (sherpa_ready_flag.load(.Acquire)) {
+        if (tc_sherpa.is_family_ready(fam)) {
+            if (tc_sherpa.synth_local_family(fam, clause, sid, speed) is .Some((sr, samples))) {
+                if (samples.len() > 0) {
+                    let prov = tc_sherpa.family_provider(fam)
+                    return (sr, samples, "Local ${prov} (${voice})")
+                }
+            }
+        } else if (sherpa_ready_flag.load(.Acquire)) {
             if (tc_sherpa.synth_local(clause, voice, speed) is .Some((sr, samples))) {
                 if (samples.len() > 0) {
                     let prov = tc_sherpa.local_provider()
@@ -1260,7 +1319,7 @@ pub fn run_tts_worker(
                         }
                         // Atomic insert routed to persistent dedicated DB worker (zero per-write open/close!)
                         if (!init_cfg.events_db_path.is_empty()) {
-                            let ts = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+                            let ts = wall_now_ms()
                             let _ = db_tx.try_send(.AppendEvent(EventInsertArgs {
                                 id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone()
                                 spoken_text: spoken_text.clone(), voice: voice.clone()
@@ -1334,7 +1393,7 @@ pub fn run_tts_worker(
                     }
                     .DownloadTtsModel(fam) => {
                         push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "Downloading ${fam}...", done: false, ok: false })
-                        match (tc_models.download_tts_family(models_root, fam) { got, total =>
+                        match (tc_models.download_tts_family_with_sha256(models_root, fam, "") { got, total =>
                             let mb = got / 1048576u64
                             let tmb = if (total > 0) { total / 1048576 } else { 0 }
                             push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam}: ${mb} / ${tmb} MB", done: false, ok: false })
@@ -1471,14 +1530,25 @@ pub fn run_tts_worker(
                         let _ = tc_secrets.set_secret(key, value)
                     }
                     .ExportBackupZip(cfg_json) => {
-                        let entries: Vec<tc_core_utils.BackupEntry> = [
-                            tc_core_utils.BackupEntry { name: "blood-config.json", content: std.bytes.of_str(cfg_json) }
-                        ]
+                        let db_bytes: Vec<u8> = if (!init_cfg.events_db_path.is_empty()) {
+                            std.sys.Fs.read(init_cfg.events_db_path) catch { _ => [] }
+                        } else {
+                            []
+                        }
+                        let os_name = if (std.os.target() == .Windows) { "windows" } else if (std.os.target() == .MacOs) { "darwin" } else { "linux" }
+                        let manifest = tc_core_utils.SupportManifest {
+                            app_version: "0.1.0"
+                            created_at: format_wall_hms()
+                            os: os_name
+                            arch: "amd64"
+                            config_schema_version: 1
+                            db_schema_version: 4
+                        }
                         try {
-                            let z = tc_core_utils.create_backup_zip(entries.view_of())?
+                            let (z, inc) = tc_core_utils.build_support_backup_zip(cfg_json, db_bytes.view_of(), [], [], "", manifest)?
                             let out = "${init_cfg.backups_dir}/towncrier-blood-backup.zip"
                             let ok = write_bytes_to_disk(out, z.view_of())
-                            push_toast(ev_tx, if (ok) { "Backup ZIP -> ${out}" } else { "Failed writing backup ZIP" }, !ok)
+                            push_toast(ev_tx, if (ok) { "Support backup ZIP (${inc.len()} files) -> ${out}" } else { "Failed writing backup ZIP" }, !ok)
                         } catch { err => push_toast(ev_tx, "Backup ZIP failed: ${err}", true) }
                     }
                     .ExportStreamDeckZip { port } => {
@@ -1708,6 +1778,21 @@ pub fn run_tts_worker(
                                 match (tc_platforms.helix_send_chat(tc_platforms.TWITCH_CLIENT_ID, oauth_token, bid, me.user_id, text.trim())) {
                                     .Ok(()) => push_toast(ev_tx, "Sent chat to #${channel}", false)
                                     .Err(e) => push_toast(ev_tx, "Chat send failed: ${e}", true)
+                                }
+                            }
+                        }
+                    }
+                    .ResolveAutoModMessage { msg_id, action, oauth_token } => {
+                        if (oauth_token.trim().is_empty()) {
+                            push_ev(ev_tx, .ModerationResult { ok: false, detail: "Sign in with Twitch OAuth to resolve AutoMod messages." })
+                        } else {
+                            match (tc_platforms.validate_oauth_token(oauth_token)) {
+                                .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: "Token invalid: ${e}" })
+                                .Ok(me) => {
+                                    match (tc_platforms.helix_resolve_automod_message(tc_platforms.TWITCH_CLIENT_ID, oauth_token, me.user_id, msg_id, action)) {
+                                        .Ok(()) => push_ev(ev_tx, .ModerationResult { ok: true, detail: "AutoMod message ${action}." })
+                                        .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: "AutoMod resolve failed: ${e}" })
+                                    }
                                 }
                             }
                         }

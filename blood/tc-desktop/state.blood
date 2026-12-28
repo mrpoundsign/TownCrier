@@ -158,6 +158,9 @@ pub struct FeedEntry {
     pub held_for_review: bool = false
     pub moderated: bool = false
     pub ts_ms: i64 = 0
+    pub kind: str = ""
+    pub outcome_detail: str = ""
+    pub translated_text: str = ""
 }
 
 @derive(Eq, Show)
@@ -621,6 +624,54 @@ pub enum DesktopMsg {
     ClearAvatarCache
     PruneAvatarCache
     RefreshAvatarCacheStats
+    // Wave 3A: Unified Auth Token (#277), STT Logging/EventLog Filters, Curated Plugins, Bot CRUD/Modals, Hardware Presets, Subtitles & AutoMod
+    SetOverlayAuthToken(str)
+    GenerateOverlayAuthToken
+    ClearOverlayAuthToken
+    CopyOverlayAuthToken
+    ToggleRevealOverlayToken
+    ToggleOverlayDesigner
+    ToggleLogEnabled
+    ToggleLogStt
+    ToggleLogSttWhenOffline
+    ToggleCoalesceStt
+    ToggleLogShowStt
+    PickLogEventType(u64)
+    PickLogOutcome(u64)
+    SetLogUserQuery(str)
+    CompactHistoricalStt
+    ClearLogFilters
+    OpenCuratedBrowser
+    CloseCuratedBrowser
+    RefreshCuratedCatalog
+    SetCuratedSearch(str)
+    SetCuratedCategory(str)
+    InstallCuratedPlugin(u64)
+    UninstallPlugin(str)
+    SelectPluginMainTab(str)
+    AddBotTrigger
+    DeleteBotTrigger(u64)
+    ToggleBotTrigger(u64)
+    SetNewTriggerKind(str)
+    SetNewTriggerPlatform(str)
+    SetNewTriggerEvent(str)
+    SetNewTriggerPattern(str)
+    OpenStepEditorModal(Option<u64>)
+    CloseStepEditorModal
+    SetStepEditorKind(str)
+    SetStepEditorTarget(str)
+    SetStepEditorText(str)
+    SetStepEditorValue(str)
+    SaveStepEditorModal
+    SetBotActionSearch(str)
+    ToggleBotGroup(str)
+    CloseBotTestModal
+    BotPauseQueue(str)
+    BotResumeQueue(str)
+    BotClearQueue(str)
+    ToggleSubtitleTargetLang(str)
+    ApplyHardwarePreset(str)
+    ResolveHeldMessage(str, str)
 }
 
 pub struct DesktopState {
@@ -770,7 +821,9 @@ pub struct DesktopState {
     pub overlay_chat_y: f32 = 0.12
     pub overlay_chat_w: f32 = 0.38
     pub likes_mode_idx: u64 = 0
-    pub overlay_token: str = "tc-blood-overlay"
+    pub overlay_token: str = ""
+    pub reveal_overlay_token: bool = false
+    pub overlay_designer_enabled: bool = false
     // Real discovered plugins (from disk scan only)
     pub discovered_plugins: Vec<tc_pluginhost.DiscoveredPlugin> = []
     pub trusted_plugins: Map<str, str> = Map.new()
@@ -951,6 +1004,46 @@ pub struct DesktopState {
     pub pending_avatar_clear: bool = false
     pub avatar_cache_files: u64 = 0u64
     pub avatar_cache_bytes: u64 = 0u64
+    // Wave 3A: EventLog / STT logging & UI filters
+    pub log_enabled: bool = true
+    pub log_stt: bool = true
+    pub log_stt_when_offline: bool = false
+    pub coalesce_stt: bool = true
+    pub log_show_stt: bool = false
+    pub log_event_type_idx: u64 = 0
+    pub log_outcome_idx: u64 = 0
+    pub log_user_query: str = ""
+    // Wave 3A: Curated Plugin Catalog & Plugin Main Tabs
+    pub curated_browser_open: bool = false
+    pub curated_loading: bool = false
+    pub curated_error: str = ""
+    pub curated_search: str = ""
+    pub curated_category: str = "all"
+    pub curated_plugins: Vec<tc_pluginhost.CuratedRelease> = []
+    pub curated_installing_id: str = ""
+    pub curated_status: str = ""
+    pub plugin_ui_revisions: Map<str, u64> = Map.new()
+    pub plugin_main_tabs: Vec<(str, str)> = []
+    pub active_plugin_tab_id: str = ""
+    // Wave 3A: Bot Triggers CRUD, Step Editor Modal, Action Sidebar & Test Results
+    pub bot_triggers: Vec<PersistedTrigger> = []
+    pub new_trigger_kind: str = "platform_event"
+    pub new_trigger_platform: str = "all"
+    pub new_trigger_event: str = "sub"
+    pub new_trigger_pattern: str = ""
+    pub step_editor_open: bool = false
+    pub step_editor_idx: Option<u64> = .None
+    pub step_editor_kind: str = "speak_tts"
+    pub step_editor_target: str = ""
+    pub step_editor_text: str = ""
+    pub step_editor_value: str = ""
+    pub bot_action_search: str = ""
+    pub bot_expanded_groups: Set<str> = Set.new()
+    pub bot_test_result: Option<tc_bot.TestRunResult> = .None
+    pub bot_test_modal_open: bool = false
+    // Wave 3A: Subtitles target languages & TTS hardware presets
+    pub subtitle_target_langs: Vec<str> = ["en", "es", "ja"]
+    pub hardware_preset_id: str = "fast_lean"
 }
 
 pub fn settings_section_matches_query(sec: SettingsSection, q_raw: str) -> bool {
@@ -1025,24 +1118,56 @@ pub fn any_modal_open(s: DesktopState) -> bool {
         s.show_template_help ||
         s.color_picker_open ||
         s.llp_modal_open ||
+        s.curated_browser_open ||
+        s.step_editor_open ||
+        s.bot_test_modal_open ||
         !s.confirm_kind.is_empty()
 }
 
+pub fn is_legacy_placeholder_overlay_token(tok: str) -> bool {
+    let t = tok.trim()
+    t == "tc-blood-overlay" || t == "tc-local-dev" || t.starts_with("tc_live_")
+}
+
+pub fn any_platform_connected(s: DesktopState) -> bool {
+    for p in s.platforms {
+        if (p.connected) { return true }
+    }
+    s.session.stream_sessions.is_stream_live()
+}
+
+pub fn normalize_server_port_u16(port: u16) -> u16 {
+    tc_config.normalize_websocket_port(port.to_i64()).to_u16()
+}
+
+pub fn format_overlay_url_for_state(s: DesktopState, route_path: str, query: Map<str, str>) -> str {
+    let host = if (s.overlay_url_host.trim().is_empty()) { "127.0.0.1" } else { s.overlay_url_host.trim() }
+    let port = normalize_server_port_u16(s.server_port)
+    let master = if (!s.overlay_token.trim().is_empty()) { s.overlay_token.trim() } else { s.api_bearer_token.trim() }
+    tc_ws.build_overlay_url(host, port, master, route_path, query)
+}
+
+pub fn format_masked_overlay_url_for_state(s: DesktopState, route_path: str, query: Map<str, str>) -> str {
+    tc_ws.format_masked_url(format_overlay_url_for_state(s, route_path, query), "", s.reveal_lan_ips)
+}
+
 pub fn feed_entry_to_overlay_item(r: FeedEntry) -> tc_ws.OverlayFeedItem {
+    let plat_low = std.text.ascii_lower_str(r.platform.trim())
+    let kind_low = std.text.ascii_lower_str(r.kind.trim())
     let bdg = std.text.ascii_lower_str(r.badge.trim())
     let st_low = std.text.ascii_lower_str(r.status.trim())
-    let ek = if (bdg.contains("gift sub") || bdg.contains("giftsub")) { "gift_sub" }
-        else if (bdg.contains("super chat") || bdg.contains("superchat")) { "super_chat" }
-        else if (bdg.contains("sticker")) { "super_sticker" }
-        else if (bdg.contains("sub") || bdg.contains("member")) { "sub" }
-        else if (bdg.contains("bits") || bdg.contains("cheer")) { "cheer" }
-        else if (bdg.contains("gift")) { "gift" }
-        else if (bdg.contains("raid") || bdg.contains("host")) { "raid" }
-        else if (bdg.contains("follow")) { "follow" }
-        else if (bdg.contains("redeem")) { "redemption" }
-        else if (bdg.contains("like")) { "like" }
-        else if (bdg.contains("stt") || bdg.contains("voice")) { "stt" }
-        else if (st_low.contains("mod") || bdg.contains("mod")) { "moderation" }
+    let ek = if (plat_low == "stt" || kind_low == "stt" || bdg.contains("stt") || bdg.contains("voice") || st_low == "stt") { "stt" }
+        else if (bdg.contains("gift sub") || bdg.contains("giftsub") || kind_low == "gift_sub") { "gift_sub" }
+        else if (bdg.contains("super chat") || bdg.contains("superchat") || kind_low == "super_chat") { "super_chat" }
+        else if (bdg.contains("sticker") || kind_low == "super_sticker") { "super_sticker" }
+        else if (bdg.contains("sub") || bdg.contains("member") || kind_low == "sub" || kind_low == "resub") { "sub" }
+        else if (bdg.contains("bits") || bdg.contains("cheer") || kind_low == "cheer") { "cheer" }
+        else if (bdg.contains("gift") || kind_low == "gift") { "gift" }
+        else if (bdg.contains("raid") || bdg.contains("host") || kind_low == "raid") { "raid" }
+        else if (bdg.contains("follow") || kind_low == "follow") { "follow" }
+        else if (bdg.contains("redeem") || kind_low == "redemption") { "redemption" }
+        else if (bdg.contains("like") || kind_low == "like") { "like" }
+        else if (st_low.contains("mod") || bdg.contains("mod") || kind_low == "moderation") { "moderation" }
         else { "chat" }
     let is_bot = st_low.contains("bot") || bdg == "bot"
     let av_u = if (tc_ws.is_supported_avatar_platform(r.platform) && !r.user.trim().is_empty()) {
@@ -1058,6 +1183,7 @@ pub fn feed_entry_to_overlay_item(r: FeedEntry) -> tc_ws.OverlayFeedItem {
         text: r.text.clone()
         is_paid: r.is_paid
         event_kind: ek
+        translated_text: r.translated_text.clone()
         status: r.status.clone()
         is_bot: is_bot
         avatar_url: av_u
@@ -1099,7 +1225,58 @@ pub fn any_dropdown_open(s: DesktopState) -> bool {
 }
 
 pub fn voice_list() -> Vec<str> {
-    ["af_heart", "bm_george", "af_bella", "am_adam", "bf_emma", "st_f1"]
+    let out: Vec<str> = []
+    for v in tc_tts.voice_catalog() {
+        out.push(v.id.clone())
+    }
+    out
+}
+
+pub fn log_event_type_labels() -> Vec<str> {
+    ["All Types", "Chat Only", "Alerts Only", "Follows", "Subscriptions", "Cheers / Gifts", "Raids / Hosts", "Redemptions", "Moderation", "Voice (STT)"]
+}
+
+pub fn log_outcome_labels() -> Vec<str> {
+    ["All Statuses", "Spoken Only", "Passed Filters", "Dropped in Queue", "Filtered Out", "Moderation Actions"]
+}
+
+fn build_active_log_query_filter(s: DesktopState, limit: i64, offset: i64) -> tc_eventlog.QueryFilter {
+    let plats = log_platform_labels()
+    let pl = if (s.log_plat_idx == 0u64 || s.log_plat_idx >= plats.len()) {
+        ""
+    } else {
+        std.text.ascii_lower_str(plats[s.log_plat_idx])
+    }
+    let et_labels = log_event_type_labels()
+    let et = if (s.log_event_type_idx == 0u64 || s.log_event_type_idx >= et_labels.len()) {
+        ""
+    } else {
+        et_labels[s.log_event_type_idx].clone()
+    }
+    let out_labels = log_outcome_labels()
+    let om = if (s.log_outcome_idx == 0u64 || s.log_outcome_idx >= out_labels.len()) {
+        ""
+    } else {
+        match (s.log_outcome_idx) {
+            1u64 => "spoken_only"
+            2u64 => "passed_filters"
+            3u64 => "dropped_queue"
+            4u64 => "filtered_out"
+            5u64 => "moderation"
+            _ => ""
+        }
+    }
+    tc_eventlog.QueryFilter {
+        search: s.log_search.clone()
+        user_query: s.log_user_query.clone()
+        platform: pl
+        event_type: et
+        outcome_mode: om
+        show_stt: s.log_show_stt
+        paid_only: s.paid_only
+        limit: limit
+        offset: offset
+    }
 }
 
 pub fn preset_list() -> Vec<str> {
@@ -1458,8 +1635,19 @@ pub fn DesktopState.live_init(
     s.obs_mic_input = cfg.obs_mic_input.clone()
     s.obs_mic_sync_enabled = cfg.obs_mic_sync_enabled
     s.twitch_bot_username = cfg.twitch_bot_username.clone()
-    s.server_port = cfg.server_port
-    s.overlay_token = cfg.overlay_token.clone()
+    let norm_port = normalize_server_port_u16(cfg.server_port)
+    s.server_port = norm_port
+    s.server_url = "http://127.0.0.1:${norm_port}"
+    let clean_tok = if (is_legacy_placeholder_overlay_token(cfg.overlay_token)) { "" } else { cfg.overlay_token.trim() }
+    s.overlay_token = clean_tok.clone()
+    s.api_bearer_token = clean_tok
+    s.log_enabled = cfg.log_enabled
+    s.log_stt = cfg.log_stt
+    s.log_stt_when_offline = cfg.log_stt_when_offline
+    s.coalesce_stt = cfg.coalesce_stt
+    s.bot_triggers = cfg.bot_triggers.clone()
+    s.subtitle_target_langs = if (cfg.subtitle_target_langs.len() == 0u64) { ["en", "es", "ja"] } else { cfg.subtitle_target_langs.clone() }
+    s.hardware_preset_id = if (cfg.hardware_preset.trim().is_empty()) { "fast_lean" } else { cfg.hardware_preset.trim() }
     s.overlay_chat_x = std.num.clamp(cfg.overlay_chat_x, 0.0, 0.70)
     s.overlay_chat_y = std.num.clamp(cfg.overlay_chat_y, 0.0, 0.70)
     s.overlay_chat_w = std.num.clamp(cfg.overlay_chat_w, 0.20, 0.80)
@@ -1519,7 +1707,7 @@ pub fn DesktopState.live_init(
     s.chat_overlay_behavior.tiktok_likes_mode = tc_ws.normalize_tiktok_likes_mode(s.chat_overlay_behavior.tiktok_likes_mode)
     s.likes_mode_idx = if (s.chat_overlay_behavior.tiktok_likes_mode == "ticker") { 1u64 } else if (s.chat_overlay_behavior.tiktok_likes_mode == "feed") { 2u64 } else { 0u64 }
     s.server_bind_host = if (cfg.server_bind_host.trim().is_empty()) { "127.0.0.1" } else { cfg.server_bind_host.trim() }
-    s.server_port_input = "${cfg.server_port}"
+    s.server_port_input = "${norm_port}"
     s.overlay_url_host = if (cfg.overlay_url_host.trim().is_empty()) { "127.0.0.1" } else { cfg.overlay_url_host.trim() }
     s.control_api_enabled = cfg.control_api_enabled
     s.log_use_chat_overlay_style = cfg.log_use_chat_overlay_style
@@ -1560,7 +1748,7 @@ pub fn DesktopState.live_init(
     s.discovered_plugins = plugins.clone()
     rebuild_plugin_overlay_widgets(mut s)
     s.unified_layout = tc_ws.parse_unified_layout_json(cfg.unified_layout_json, s.plugin_overlay_widgets.view_of())
-    s.status_text = "Starting live services (PulseAudio + LAN GPU + HTTP :${cfg.server_port})..."
+    s.status_text = "Starting live services (PulseAudio + LAN GPU + HTTP :${norm_port})..."
     s
 }
 
@@ -1752,8 +1940,8 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
         obs_tts_input: s.obs_tts_input.clone()
         obs_mic_input: s.obs_mic_input.clone()
         obs_mic_sync_enabled: s.obs_mic_sync_enabled
-        server_port: s.server_port
-        overlay_token: s.overlay_token.clone()
+        server_port: normalize_server_port_u16(s.server_port)
+        overlay_token: ""
         overlay_chat_x: s.overlay_chat_x
         overlay_chat_y: s.overlay_chat_y
         overlay_chat_w: s.overlay_chat_w
@@ -1807,6 +1995,13 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
         hotkey_panic: s.hotkey_panic.clone()
         hotkey_mode: s.hotkey_mode.clone()
         csharp_scripts: s.csharp_scripts.clone()
+        log_enabled: s.log_enabled
+        log_stt: s.log_stt
+        log_stt_when_offline: s.log_stt_when_offline
+        coalesce_stt: s.coalesce_stt
+        bot_triggers: s.bot_triggers.clone()
+        subtitle_target_langs: s.subtitle_target_langs.clone()
+        hardware_preset: s.hardware_preset_id.clone()
     }
 }
 
@@ -1905,10 +2100,68 @@ fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
         } else if (eff.kind == "send_chat") {
             let plat = if (eff.target.is_empty()) { "twitch" } else { eff.target.clone() }
             if (plat == "twitch") { emit_cmd(mut s, .SendTwitchChat(eff.text.clone())) }
-        } else if (eff.kind == "obs" && eff.op == "set_scene") {
-            emit_cmd(mut s, .ObsSetScene(eff.target.clone()))
-        } else if (eff.kind == "obs" && eff.op == "set_mute") {
-            emit_cmd(mut s, .ObsSetMute { input_name: eff.target.clone(), muted: eff.value == "true" || eff.value == "mute" })
+        } else if (eff.kind == "obs") {
+            let op = std.text.ascii_lower_str(eff.op.trim())
+            if (op == "set_scene") {
+                emit_cmd(mut s, .ObsCmd(.SetScene(eff.target.clone())))
+            } else if (op == "set_preview_scene") {
+                emit_cmd(mut s, .ObsCmd(.SetPreviewScene(eff.target.clone())))
+            } else if (op == "transition") {
+                emit_cmd(mut s, .ObsCmd(.TriggerStudioModeTransition))
+            } else if (op == "set_studio_mode") {
+                emit_cmd(mut s, .ObsCmd(.SetStudioModeEnabled(eff.value == "true" || eff.value == "on")))
+            } else if (op == "set_source_visibility") {
+                let sc = eff.args.lookup("scene") ?? s.obs_scene.clone()
+                let md = if (eff.value.trim().is_empty()) { "toggle" } else { eff.value.trim() }
+                emit_cmd(mut s, .ObsCmd(.SetSceneItemEnabled { scene_name: sc, source_name: eff.target.clone(), mode: md }))
+            } else if (op == "set_filter_enabled") {
+                let flt = eff.args.lookup("filter") ?? eff.text.clone()
+                let md = if (eff.value.trim().is_empty()) { "toggle" } else { eff.value.trim() }
+                emit_cmd(mut s, .ObsCmd(.SetSourceFilterEnabled { source_name: eff.target.clone(), filter_name: flt, mode: md }))
+            } else if (op == "set_mute" || op == "set_input_mute") {
+                emit_cmd(mut s, .ObsCmd(.SetInputMute { input_name: eff.target.clone(), muted: eff.value == "true" || eff.value == "mute" }))
+            } else if (op == "toggle_input_mute") {
+                emit_cmd(mut s, .ObsCmd(.ToggleInputMute(eff.target.clone())))
+            } else if (op == "set_input_volume") {
+                let pct = std.num.parse_f64(eff.value.trim()) ?? 100.0
+                let rel = (eff.args.lookup("relative") ?? "false") == "true"
+                emit_cmd(mut s, .ObsCmd(.SetInputVolume { input_name: eff.target.clone(), volume_pct: pct, relative: rel }))
+            } else if (op == "set_text") {
+                emit_cmd(mut s, .ObsCmd(.SetTextSource { input_name: eff.target.clone(), text: eff.text.clone() }))
+            } else if (op == "set_browser_url") {
+                let u = if (!eff.value.trim().is_empty()) { eff.value.trim() } else { eff.text.trim() }
+                emit_cmd(mut s, .ObsCmd(.SetBrowserUrl { input_name: eff.target.clone(), url: u }))
+            } else if (op == "refresh_browser") {
+                emit_cmd(mut s, .ObsCmd(.RefreshBrowserSource(eff.target.clone())))
+            } else if (op == "set_media_state") {
+                let act = if (!eff.value.trim().is_empty()) { eff.value.trim() } else { "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART" }
+                emit_cmd(mut s, .ObsCmd(.TriggerMediaAction { input_name: eff.target.clone(), action: act }))
+            } else if (op == "start_stream") {
+                emit_cmd(mut s, .ObsCmd(.StartStream))
+            } else if (op == "stop_stream") {
+                emit_cmd(mut s, .ObsCmd(.StopStream))
+            } else if (op == "toggle_stream") {
+                emit_cmd(mut s, .ObsCmd(.ToggleStream))
+            } else if (op == "start_record") {
+                emit_cmd(mut s, .ObsCmd(.StartRecord))
+            } else if (op == "stop_record") {
+                emit_cmd(mut s, .ObsCmd(.StopRecord))
+            } else if (op == "toggle_record") {
+                emit_cmd(mut s, .ObsCmd(.ToggleRecord))
+            } else if (op == "save_replay_buffer") {
+                emit_cmd(mut s, .ObsCmd(.SaveReplayBuffer))
+            } else if (op == "toggle_virtual_cam") {
+                emit_cmd(mut s, .ObsCmd(.ToggleVirtualCam))
+            } else if (op == "trigger_hotkey") {
+                emit_cmd(mut s, .ObsCmd(.TriggerHotkey(eff.target.clone())))
+            } else if (op == "zoom_scene_item") {
+                let sc = eff.args.lookup("scene") ?? s.obs_scene.clone()
+                let fac = std.num.parse_f64(eff.value.trim()) ?? 1.5
+                emit_cmd(mut s, .ObsCmd(.ZoomSceneItem { scene_name: sc, source_name: eff.target.clone(), factor: fac }))
+            } else if (op == "reset_scene_item_transform") {
+                let sc = eff.args.lookup("scene") ?? s.obs_scene.clone()
+                emit_cmd(mut s, .ObsCmd(.ResetSceneItemTransform { scene_name: sc, source_name: eff.target.clone() }))
+            }
         } else if (eff.kind == "http_request") {
             let allow_p = (eff.args.lookup("allow_private") ?? "false") == "true"
             emit_cmd(mut s, .BotHttpGet { url: eff.target.clone(), allow_private: allow_p })
@@ -2004,18 +2257,22 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
             }
         } else if (act == "ban_user") {
             s.session.moderation.record_banned_user(plat, uid, user, now_ms)
+            let _ = s.session.moderation.terminate_held_for_user(uid, user, now_ms)
             let low_u = std.text.ascii_lower_str(user)
             for fi in 0..s.feed.len() {
                 if (s.feed[fi].platform == plat && ((!uid.is_empty() && s.feed[fi].user_id == uid) || (uid.is_empty() && std.text.ascii_lower_str(s.feed[fi].user) == low_u))) {
                     s.feed[fi].moderated = true
+                    s.feed[fi].held_for_review = false
                     s.feed[fi].status = "Moderated"
                 }
             }
         } else if (act == "clear_chat") {
             s.session.moderation.record_cleared_chat(plat, now_ms)
+            let _ = s.session.moderation.terminate_held_for_clear(now_ms)
             for fi in 0..s.feed.len() {
                 if (s.feed[fi].platform == plat) {
                     s.feed[fi].moderated = true
+                    s.feed[fi].held_for_review = false
                     s.feed[fi].status = "Moderated"
                 }
             }
@@ -2042,22 +2299,66 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         emit_cmd(mut s, .WarmAvatar { platform: plat.clone(), channel: ch_hint, user: user.clone(), live_url: av_url.clone() })
     }
 
-    // TikTok Likes mode: always track live counter/ticker, then 0=Off / 1=Ticker / 2=Feed
+    // TikTok Likes mode via TikTokLikeTracker: always track live counter/ticker, then 0=Off / 1=Ticker / 2=Feed
     if (ev.kind == .Like) {
         let cnt: i64 = if (ev.count > 0) { ev.count } else { 1 }
-        s.tiktok_total_likes += cnt.to_u64()
+        let mode_s = if (s.likes_mode_idx == 1u64) { "ticker" } else if (s.likes_mode_idx == 2u64) { "feed" } else { "off" }
+        let ch_hint = if (find_platform_idx(s, plat) is .Some(pi)) { s.platforms[pi].channel.clone() } else { "" }
+        let em = s.session.tiktok_likes.record_like(tc_app.TikTokLikeInput {
+            channel: ch_hint
+            user_id: uid.clone()
+            user_name: ev.user_name.clone()
+            display_name: user.clone()
+            avatar_url: av_url.clone()
+            user_color: ucol.clone()
+            roles: ev.roles.clone()
+            count: cnt
+            total_likes_hint: if (ev.amount > 0.0) { ev.amount.to_i64() } else { 0 }
+        }, mode_s, now_ms)
+        s.tiktok_total_likes = if (em.total_likes > 0) { em.total_likes.to_u64() } else { s.tiktok_total_likes + cnt.to_u64() }
         s.last_like_user = user.clone()
         s.last_like_count = cnt
         if (s.likes_mode_idx != 2u64) { return }
-        let next_feed: Vec<FeedEntry> = [
-            FeedEntry {
-                id: eid, time_str: time_str.clone(), platform: plat
-                user: user, user_id: uid, text: txt, badge: "LIKE", voice: "-", is_paid: false, status: "Feed"
-                avatar_url: av_url, user_color: ucol, ts_ms: now_ms
+        if (em.feed_entries.len() > 0u64) {
+            for rec in em.feed_entries {
+                let next_feed: Vec<FeedEntry> = [
+                    FeedEntry {
+                        id: rec.id.clone(), time_str: time_str.clone(), platform: plat.clone()
+                        user: if (!rec.display_name.is_empty()) { rec.display_name.clone() } else { user.clone() }
+                        user_id: uid.clone(), text: rec.raw_text.clone(), badge: "LIKE", voice: "-", is_paid: false, status: "Feed"
+                        avatar_url: av_url.clone(), user_color: ucol.clone(), ts_ms: now_ms, kind: "like"
+                    }
+                ]
+                for row in s.feed { next_feed.push(row.clone()) }
+                s.feed = next_feed
             }
-        ]
-        for row in s.feed { next_feed.push(row.clone()) }
-        s.feed = next_feed
+        } else {
+            // Show/update debounced in-flight burst row in-place until poll_due settles it
+            let ukey = std.text.ascii_lower_str(if (!uid.trim().is_empty()) { uid.trim() } else { user.trim() })
+            let burst_id = "tt-like-burst:${ukey}"
+            let burst_cnt = if (s.session.tiktok_likes.pending.get_view(ukey) is .Some(b)) { b.count } else { cnt }
+            let burst_txt = tc_app.format_tiktok_like_text(burst_cnt)
+            let updated = false
+            for fi in 0..s.feed.len() {
+                if (s.feed[fi].id == burst_id) {
+                    s.feed[fi].text = burst_txt.clone()
+                    s.feed[fi].ts_ms = now_ms
+                    updated = true
+                    break
+                }
+            }
+            if (!updated) {
+                let next_feed: Vec<FeedEntry> = [
+                    FeedEntry {
+                        id: burst_id, time_str: time_str.clone(), platform: plat
+                        user: user, user_id: uid, text: burst_txt, badge: "LIKE", voice: "-", is_paid: false, status: "Feed"
+                        avatar_url: av_url, user_color: ucol, ts_ms: now_ms, kind: "like"
+                    }
+                ]
+                for row in s.feed { next_feed.push(row.clone()) }
+                s.feed = next_feed
+            }
+        }
         return
     }
 
@@ -2187,6 +2488,21 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         return
     }
 
+    // Track AutoMod held messages in FIFO hold queue for operator Allow/Deny review
+    if (is_held) {
+        let _ = s.session.moderation.handle_automod_hold(tc_app.HeldMessage {
+            message_id: eid.clone()
+            channel: broadcaster.clone()
+            user_id: uid.clone()
+            user_login: ev.user_name.clone()
+            user_name: user.clone()
+            text: txt.clone()
+            reason: ev.reward_title.clone()
+            status: "PENDING"
+            held_at_ms: now_ms
+        }, now_ms)
+    }
+
     // Single live pipeline: SpeechRouter (sanitize + 19+ templates + D42) -> SpeechQueue -> drain_speech_queue!
     sync_platform_rules_to_session(mut s)
     let accepted = if (skip_by_rule || is_held) {
@@ -2249,13 +2565,144 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             if (decode_ms > 0) { s.stt_decode_ms = decode_ms }
             s.stt_status_is_err = is_err
         }
-        .SttTranscriptLogged { text, decode_ms, time_str } => {
+        .SttTranscriptLogged { text, decode_ms, time_str, captured_at_ms, audio_dur_ms, source_lang } => {
             let next: Vec<SttHistoryRow> = [
-                SttHistoryRow { time_str: time_str, text: text, decode_ms: decode_ms }
+                SttHistoryRow { time_str: time_str.clone(), text: text.clone(), decode_ms: decode_ms }
             ]
             let max_keep = std.num.min<u64>(s.stt_history.len(), 14u64)
             for i in 0..max_keep { next.push(s.stt_history[i].clone()) }
             s.stt_history = next
+
+            // End-to-end STT EventLog persistence + live thought coalescing
+            if (!s.mic_muted && s.log_enabled && s.log_stt && (any_platform_connected(s) || s.log_stt_when_offline)) {
+                let cap_ms = if (captured_at_ms > 0) { captured_at_ms } else { s.now_ms }
+                let sid = s.session.stream_sessions.active_session_id()
+                s.seq += 1u64
+                let eid = "stt-${cap_ms}-${s.seq}"
+                let eff_lang = if (!source_lang.trim().is_empty()) { source_lang.trim() } else { s.stt_spoken_langs.clone() }
+                if (!s.coalesce_stt) {
+                    let _ = s.session.stt_coalescer.seal()
+                }
+                let action = s.session.stt_coalescer.record(tc_app.SttFragmentInput {
+                    event_id: eid
+                    session_id: sid
+                    raw_text: text.clone()
+                    source_lang: eff_lang
+                    decode_ms: decode_ms
+                    audio_dur_ms: audio_dur_ms
+                    captured_at_ms: cap_ms
+                })
+                match (action) {
+                    .Ignore => ()
+                    .InsertNew { record } => {
+                        let next_feed: Vec<FeedEntry> = [
+                            FeedEntry {
+                                id: record.id.clone()
+                                time_str: time_str.clone()
+                                platform: "stt"
+                                user: "Streamer"
+                                text: record.raw_text.clone()
+                                badge: "STT"
+                                voice: "-"
+                                is_paid: false
+                                status: "STT"
+                                ts_ms: record.created_at
+                                kind: "stt"
+                                outcome_detail: record.outcome_detail.clone()
+                                translated_text: record.translated_text.clone()
+                            }
+                        ]
+                        for row in s.feed { next_feed.push(row.clone()) }
+                        s.feed = next_feed
+                        emit_cmd(mut s, .AppendSttEvent(EventInsertArgs {
+                            id: record.id
+                            platform: "stt"
+                            user: ""
+                            text: record.raw_text
+                            spoken_text: ""
+                            voice: ""
+                            status: tc_eventlog.OUTCOME_STT
+                            is_paid: false
+                            now_ms: record.created_at
+                            kind: "stt"
+                            outcome_detail: record.outcome_detail
+                            translated_text: record.translated_text
+                            source_lang: record.source_lang
+                        }))
+                    }
+                    .UpdateExisting { id, raw_text, translated_text, source_lang: sl, outcome_detail, updated_at, fallback_record, .. } => {
+                        let found = false
+                        for fi in 0..s.feed.len() {
+                            if (s.feed[fi].id == id) {
+                                s.feed[fi].text = raw_text.clone()
+                                s.feed[fi].outcome_detail = outcome_detail.clone()
+                                s.feed[fi].translated_text = translated_text.clone()
+                                s.feed[fi].ts_ms = updated_at
+                                found = true
+                                break
+                            }
+                        }
+                        if (!found) {
+                            let next_feed: Vec<FeedEntry> = [
+                                FeedEntry {
+                                    id: id.clone()
+                                    time_str: time_str.clone()
+                                    platform: "stt"
+                                    user: "Streamer"
+                                    text: raw_text.clone()
+                                    badge: "STT"
+                                    voice: "-"
+                                    is_paid: false
+                                    status: "STT"
+                                    ts_ms: updated_at
+                                    kind: "stt"
+                                    outcome_detail: outcome_detail.clone()
+                                    translated_text: translated_text.clone()
+                                }
+                            ]
+                            for row in s.feed { next_feed.push(row.clone()) }
+                            s.feed = next_feed
+                        }
+                        emit_cmd(mut s, .UpdateSttEvent {
+                            id: id
+                            raw_text: raw_text
+                            translated_text: translated_text
+                            source_lang: sl
+                            outcome_detail: outcome_detail
+                            updated_at: updated_at
+                            fallback_args: EventInsertArgs {
+                                id: fallback_record.id
+                                platform: "stt"
+                                user: ""
+                                text: fallback_record.raw_text
+                                spoken_text: ""
+                                voice: ""
+                                status: tc_eventlog.OUTCOME_STT
+                                is_paid: false
+                                now_ms: fallback_record.created_at
+                                kind: "stt"
+                                outcome_detail: fallback_record.outcome_detail
+                                translated_text: fallback_record.translated_text
+                                source_lang: fallback_record.source_lang
+                            }
+                        })
+                    }
+                }
+            }
+        }
+        .SttCompacted { scanned, merged_groups, rows_removed, after_rows } => {
+            let _ = scanned
+            let _ = after_rows
+            let _ = s.session.stt_coalescer.bump_epoch()
+            if (rows_removed > 0) {
+                s.status_text = "Compacted STT logs (${merged_groups} groups, -${rows_removed} rows)."
+            }
+        }
+        .OverlayAuthTokenGenerated(tok) => {
+            s.overlay_token = tok.clone()
+            s.api_bearer_token = tok
+            mark_dirty(mut s)
+            toast(mut s, "Generated new 32-character auth token.", false)
         }
         .MicLevel { rms, peak, speaking } => {
             s.mic_rms = rms
@@ -2323,6 +2770,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .TranslationApplied { id, translated_text, src_lang, dst_lang } => {
             for i in 0..s.feed.len() {
                 if (s.feed[i].id == id) {
+                    s.feed[i].translated_text = translated_text.clone()
                     s.feed[i].text = "${translated_text} [${src_lang}->${dst_lang}]"
                     s.feed[i].badge = "${src_lang}->${dst_lang}"
                 }
@@ -2524,19 +2972,88 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .DbBackupResult { ok, detail } => {
             toast(mut s, detail, !ok)
         }
-        .BotRunTrace { action_id, lines, effects } => {
+        .BotRunTrace { action_id, lines, effects, test_result, open_modal } => {
             let _ = action_id
             s.bot_trace = lines
+            if (test_result is .Some(tr)) {
+                s.bot_test_result = .Some(tr)
+                if (open_modal) {
+                    s.bot_test_modal_open = true
+                }
+            }
             dispatch_rich_effects(mut s, effects.view_of())
         }
         .PluginUiPatched { plugin_id, revision, nodes } => {
-            let _ = revision
-            s.plugin_ui_nodes.insert(plugin_id.clone(), nodes)
+            let prev_rev = s.plugin_ui_revisions.lookup(plugin_id) ?? 0u64
+            if (prev_rev > 0u64 && revision > 0u64 && revision <= prev_rev) {
+                return
+            }
+            if (revision > 0u64) {
+                s.plugin_ui_revisions.insert(plugin_id.clone(), revision)
+            }
+            s.plugin_ui_nodes.insert(plugin_id, nodes)
         }
         .PluginOverlayBroadcast { plugin_uuid, event_name, payload_json } => {
             let _ = plugin_uuid
             let _ = event_name
             let _ = payload_json
+        }
+        .PluginOverlayAssetLoaded { .. } => ()
+        .PluginMainTabsUpdated { plugin_id, tabs } => {
+            let pfx = "${plugin_id}:"
+            let kept: Vec<(str, str)> = []
+            for (tid, ttl) in s.plugin_main_tabs {
+                if (!tid.starts_with(pfx)) {
+                    kept.push((tid.clone(), ttl.clone()))
+                }
+            }
+            for (tid, ttl) in tabs {
+                kept.push((tid.clone(), ttl.clone()))
+            }
+            s.plugin_main_tabs = kept
+            if (!s.active_plugin_tab_id.is_empty() && s.active_plugin_tab_id.starts_with(pfx)) {
+                let still_exists = false
+                for (tid, _ttl) in s.plugin_main_tabs {
+                    if (tid == s.active_plugin_tab_id) { still_exists = true; break }
+                }
+                if (!still_exists) { s.active_plugin_tab_id = "" }
+            }
+        }
+        .CuratedCatalogLoaded { ok, entries, error } => {
+            s.curated_loading = false
+            if (ok) {
+                s.curated_plugins = entries
+                s.curated_error = ""
+                s.curated_status = "Loaded ${s.curated_plugins.len()} curated plugin(s)."
+            } else {
+                s.curated_error = error.clone()
+                s.curated_status = "Catalog load failed: ${error}"
+            }
+        }
+        .CuratedPluginInstalled { ok, uuid, version, detail, native_pin } => {
+            let _ = version
+            s.curated_installing_id = ""
+            s.curated_status = detail.clone()
+            if (ok) {
+                if (native_pin is .Some(pin)) {
+                    if (!pin.sha256.is_empty()) {
+                        s.trusted_plugins.insert(uuid.clone(), pin.sha256.clone())
+                        mark_dirty(mut s)
+                    }
+                }
+                emit_cmd(mut s, .RescanPlugins)
+            }
+            toast(mut s, detail, !ok)
+        }
+        .CuratedPluginUninstalled { ok, uuid, detail } => {
+            s.curated_status = detail.clone()
+            if (ok) {
+                let _ = s.plugin_running.remove(uuid)
+                let _ = s.plugin_ui_nodes.remove(uuid)
+                let _ = s.plugin_ui_revisions.remove(uuid)
+                emit_cmd(mut s, .RescanPlugins)
+            }
+            toast(mut s, detail, !ok)
         }
         .PluginRuntimeStatus { plugin_id, running, detail } => {
             s.plugin_running.insert(plugin_id.clone(), running)
@@ -2658,6 +3175,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             } else if (s.llp_modal_open) {
                 s.llp_modal_open = false
                 s.llp_dd_open = ""
+            } else if (s.curated_browser_open) {
+                s.curated_browser_open = false
+            } else if (s.step_editor_open) {
+                s.step_editor_open = false
+            } else if (s.bot_test_modal_open) {
+                s.bot_test_modal_open = false
             } else if (s.editing_viewer_idx is .Some(_)) {
                 s.editing_viewer_idx = .None
             } else if (s.show_new_action_modal) {
@@ -2902,9 +3425,36 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (s.is_live && !s.speech_in_flight && s.session.queue.depth() > 0) {
                 drain_speech_queue(mut s, s.now_ms)
             }
-            // Check real Bot Timers once every ~30 ticks (~1s)
+            // Check real Bot Timers, STT settling, and TikTok like burst flushes once every ~30 ticks (~1s)
             if (s.is_live && (s.tick_count % 30) == 0) {
-                s.now_ms += 1000
+                let _ = s.session.stt_coalescer.poll_settled(s.now_ms, s.mic_vad_speaking)
+                let due_likes = s.session.tiktok_likes.poll_due(s.now_ms)
+                for rec in due_likes.feed_entries {
+                    let ukey = std.text.ascii_lower_str(if (!rec.user_id.trim().is_empty()) { rec.user_id.trim() } else { rec.display_name.trim() })
+                    let burst_id = "tt-like-burst:${ukey}"
+                    let finalized = false
+                    for fi in 0..s.feed.len() {
+                        if (s.feed[fi].id == burst_id) {
+                            s.feed[fi].id = rec.id.clone()
+                            s.feed[fi].text = rec.raw_text.clone()
+                            s.feed[fi].ts_ms = s.now_ms
+                            finalized = true
+                            break
+                        }
+                    }
+                    if (!finalized) {
+                        let next_feed: Vec<FeedEntry> = [
+                            FeedEntry {
+                                id: rec.id.clone(), time_str: fmt_hms_from_clock(), platform: "tiktok"
+                                user: rec.display_name.clone(), user_id: rec.user_id.clone()
+                                text: rec.raw_text.clone(), badge: "LIKE", voice: "-", is_paid: false, status: "Feed"
+                                avatar_url: rec.avatar_url.clone(), user_color: rec.user_color.clone(), ts_ms: s.now_ms, kind: "like"
+                            }
+                        ]
+                        for row in s.feed { next_feed.push(row.clone()) }
+                        s.feed = next_feed
+                    }
+                }
                 for i in 0..s.timers.len() {
                     if (s.timers[i].enabled && s.timers[i].interval_sec > 0 && !s.timers[i].action_id.is_empty()) {
                         let iv_ms = s.timers[i].interval_sec * 1000
@@ -3433,7 +3983,10 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                         "twitch" => emit_cmd(mut s, .DisconnectTwitch)
                         "youtube" => emit_cmd(mut s, .DisconnectYouTube)
                         "kick" => emit_cmd(mut s, .DisconnectKick)
-                        "tiktok" => emit_cmd(mut s, .DisconnectTikTok)
+                        "tiktok" => {
+                            let _ = s.session.tiktok_likes.reset()
+                            emit_cmd(mut s, .DisconnectTikTok)
+                        }
                         _ => ()
                     }
                 } else if (!p.channel.trim().is_empty()) {
@@ -4058,10 +4611,15 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             mark_dirty(mut s)
         }
         .RegenOverlayToken => {
-            s.seq += 1
-            s.overlay_token = "tc_live_${s.seq}"
-            mark_dirty(mut s)
-            toast(mut s, "Rotated overlay auth token.", false)
+            if (s.is_live) {
+                emit_cmd(mut s, .GenerateOverlayAuthToken)
+            } else {
+                s.seq += 1
+                let tok = "TestAuthToken32CharsSeed${s.seq}ABCDEF"
+                s.overlay_token = tok.clone()
+                s.api_bearer_token = tok
+                toast(mut s, "Rotated overlay auth token.", false)
+            }
         }
         .RescanPlugins => emit_cmd(mut s, .RescanPlugins)
         .ApprovePlugin(idx) => {
@@ -4119,21 +4677,22 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ExportBackupZip => emit_cmd(mut s, .ExportBackupZip(std.json.encode_pretty(build_persisted_cfg(s))))
         .ExportStreamDeckZip => emit_cmd(mut s, .ExportStreamDeckZip { port: s.server_port })
         .SearchLogsDb => {
-            let pl = if (s.log_plat_idx == 0) { "" } else { std.text.ascii_lower_str(log_platform_labels()[s.log_plat_idx]) }
-            emit_cmd(mut s, .QueryLogsPage { search: s.log_search.clone(), platform: pl, paid_only: s.paid_only, limit: 50, offset: 0 })
+            s.log_page_offset = 0
+            let f = build_active_log_query_filter(s, 50, 0)
+            emit_cmd(mut s, .QueryLogsFiltered(f))
         }
         .LogsPrevPage => {
             let next_off = if (s.log_page_offset >= 50) { s.log_page_offset - 50 } else { 0 }
             s.log_page_offset = next_off
-            let pl = if (s.log_plat_idx == 0) { "" } else { std.text.ascii_lower_str(log_platform_labels()[s.log_plat_idx]) }
-            emit_cmd(mut s, .QueryLogsPage { search: s.log_search.clone(), platform: pl, paid_only: s.paid_only, limit: 50, offset: next_off })
+            let f = build_active_log_query_filter(s, 50, next_off)
+            emit_cmd(mut s, .QueryLogsFiltered(f))
         }
         .LogsNextPage => {
             let next_off = s.log_page_offset + 50
             if (s.log_total_rows == 0 || next_off < s.log_total_rows) {
                 s.log_page_offset = next_off
-                let pl = if (s.log_plat_idx == 0) { "" } else { std.text.ascii_lower_str(log_platform_labels()[s.log_plat_idx]) }
-                emit_cmd(mut s, .QueryLogsPage { search: s.log_search.clone(), platform: pl, paid_only: s.paid_only, limit: 50, offset: next_off })
+                let f = build_active_log_query_filter(s, 50, next_off)
+                emit_cmd(mut s, .QueryLogsFiltered(f))
             }
         }
         .SetLogRetentionDays(v) => { s.log_retention_days = std.num.clamp<f32>(v, 1.0, 365.0).to_i64(); mark_dirty(mut s) }
@@ -4189,12 +4748,23 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .SetOverlayCustomCss(css) => { s.overlay_custom_css = css; mark_dirty(mut s) }
         .SetApiBearerToken(tok) => {
-            s.api_bearer_token = tok.clone()
-            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_API_BEARER, value: tok })
+            let clean = tok.trim()
+            s.api_bearer_token = clean.clone()
+            s.overlay_token = clean.clone()
+            if (!clean.is_empty()) { s.reveal_api_token = true; s.reveal_overlay_token = true }
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, value: clean.clone() })
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_API_BEARER, value: clean })
         }
-        .ToggleRevealApiToken => s.reveal_api_token = !s.reveal_api_token
+        .ToggleRevealApiToken => {
+            s.reveal_api_token = !s.reveal_api_token
+            s.reveal_overlay_token = s.reveal_api_token
+        }
         .ClearApiBearerToken => {
             s.api_bearer_token = ""
+            s.overlay_token = ""
+            s.reveal_api_token = false
+            s.reveal_overlay_token = false
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, value: "" })
             emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_API_BEARER, value: "" })
         }
         .StartPluginLive(idx) => {
@@ -4657,13 +5227,23 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             mark_dirty(mut s)
         }
         .ApplyServerNetworkConfig => {
-            let parsed_p: Option<u64> = try { .Some(std.num.parse_u64(s.server_port_input.trim())?) } catch { _ => .None }
-            if (parsed_p is .Some(n)) {
-                if (n >= 1024u64 && n <= 65535u64) {
+            let raw_p = s.server_port_input.trim()
+            let parsed_p: Option<u64> = try { .Some(std.num.parse_u64(raw_p)?) } catch { _ => .None }
+            let def_port = tc_config.DEFAULT_WEBSOCKET_PORT.to_u16()
+            if (raw_p.is_empty()) {
+                s.server_port = def_port
+                s.server_port_input = "${def_port}"
+            } else if (parsed_p is .Some(n)) {
+                if (n == 0u64) {
+                    s.server_port = def_port
+                    s.server_port_input = "${def_port}"
+                } else if (n >= 1024u64 && n <= 65535u64) {
                     s.server_port = n.to_u16()
                     s.server_port_input = "${n}"
                 }
             }
+            s.server_port = normalize_server_port_u16(s.server_port)
+            s.server_port_input = "${s.server_port}"
             let bind_h = if (s.server_bind_host.trim().is_empty()) { "127.0.0.1" } else { s.server_bind_host.trim() }
             s.server_bind_host = bind_h.clone()
             emit_cmd(mut s, .RestartControlServer { bind_host: bind_h.clone(), port: s.server_port })
@@ -4709,6 +5289,345 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .RefreshAvatarCacheStats => {
             emit_cmd(mut s, .RefreshAvatarStats)
+        }
+        // Wave 3A: Unified Auth Token (#277)
+        .SetOverlayAuthToken(tok) => {
+            let clean = tok.trim()
+            s.overlay_token = clean.clone()
+            s.api_bearer_token = clean.clone()
+            if (!clean.is_empty()) {
+                s.reveal_overlay_token = true
+                s.reveal_api_token = true
+            }
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, value: clean.clone() })
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_API_BEARER, value: clean })
+            mark_dirty(mut s)
+        }
+        .GenerateOverlayAuthToken => {
+            if (s.is_live) {
+                emit_cmd(mut s, .GenerateOverlayAuthToken)
+            } else {
+                s.seq += 1
+                let tok = "TestAuthToken32CharsSeed${s.seq}ABCDEF"
+                s.overlay_token = tok.clone()
+                s.api_bearer_token = tok
+                toast(mut s, "Generated new auth token.", false)
+            }
+        }
+        .ClearOverlayAuthToken => {
+            s.overlay_token = ""
+            s.api_bearer_token = ""
+            s.reveal_overlay_token = false
+            s.reveal_api_token = false
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, value: "" })
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_API_BEARER, value: "" })
+            mark_dirty(mut s)
+            toast(mut s, "Cleared auth token (open localhost mode).", false)
+        }
+        .CopyOverlayAuthToken => {
+            let tok = if (!s.overlay_token.trim().is_empty()) { s.overlay_token.trim() } else { s.api_bearer_token.trim() }
+            if (!tok.is_empty()) {
+                emit_cmd(mut s, .CopyToClipboard(tok))
+                toast(mut s, "Copied auth token to clipboard.", false)
+            } else {
+                toast(mut s, "No auth token configured (open localhost mode).", false)
+            }
+        }
+        .ToggleRevealOverlayToken => {
+            s.reveal_overlay_token = !s.reveal_overlay_token
+            s.reveal_api_token = s.reveal_overlay_token
+        }
+        .ToggleOverlayDesigner => {
+            s.overlay_designer_enabled = !s.overlay_designer_enabled
+            mark_dirty(mut s)
+        }
+        // Wave 3A: EventLog / STT Logging & Filters
+        .ToggleLogEnabled => {
+            s.log_enabled = !s.log_enabled
+            mark_dirty(mut s)
+        }
+        .ToggleLogStt => {
+            s.log_stt = !s.log_stt
+            if (!s.log_stt) { let _ = s.session.stt_coalescer.seal() }
+            mark_dirty(mut s)
+        }
+        .ToggleLogSttWhenOffline => {
+            s.log_stt_when_offline = !s.log_stt_when_offline
+            mark_dirty(mut s)
+        }
+        .ToggleCoalesceStt => {
+            s.coalesce_stt = !s.coalesce_stt
+            if (!s.coalesce_stt) { let _ = s.session.stt_coalescer.seal() }
+            mark_dirty(mut s)
+        }
+        .ToggleLogShowStt => {
+            s.log_show_stt = !s.log_show_stt
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
+        .PickLogEventType(i) => {
+            let max_n = log_event_type_labels().len()
+            s.log_event_type_idx = if (max_n > 0u64) { i % max_n } else { 0u64 }
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
+        .PickLogOutcome(i) => {
+            let max_n = log_outcome_labels().len()
+            s.log_outcome_idx = if (max_n > 0u64) { i % max_n } else { 0u64 }
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
+        .SetLogUserQuery(q) => {
+            s.log_user_query = q
+        }
+        .CompactHistoricalStt => {
+            let _ = s.session.stt_coalescer.bump_epoch()
+            emit_cmd(mut s, .CompactHistoricalStt)
+            toast(mut s, "Compacting historical STT fragments...", false)
+        }
+        .ClearLogFilters => {
+            s.log_search = ""
+            s.log_user_query = ""
+            s.log_plat_idx = 0u64
+            s.log_event_type_idx = 0u64
+            s.log_outcome_idx = 0u64
+            s.log_show_stt = false
+            s.paid_only = false
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
+        // Wave 3A: Signed Curated Plugin Catalog & Plugin Main Tabs
+        .OpenCuratedBrowser => {
+            s.curated_browser_open = true
+            if (s.curated_plugins.len() == 0u64 && !s.curated_loading) {
+                s.curated_loading = true
+                s.curated_error = ""
+                emit_cmd(mut s, .FetchCuratedCatalog)
+            }
+        }
+        .CloseCuratedBrowser => {
+            s.curated_browser_open = false
+        }
+        .RefreshCuratedCatalog => {
+            s.curated_loading = true
+            s.curated_error = ""
+            s.curated_status = "Fetching signed curated plugin catalog..."
+            emit_cmd(mut s, .FetchCuratedCatalog)
+        }
+        .SetCuratedSearch(q) => s.curated_search = q
+        .SetCuratedCategory(cat) => s.curated_category = cat
+        .InstallCuratedPlugin(idx) => {
+            if (idx < s.curated_plugins.len() && s.curated_installing_id.is_empty()) {
+                let rel = s.curated_plugins[idx].clone()
+                s.curated_installing_id = rel.uuid.clone()
+                s.curated_status = "Installing ${rel.name} v${rel.version}..."
+                emit_cmd(mut s, .InstallCuratedPlugin(rel))
+            }
+        }
+        .UninstallPlugin(uuid) => {
+            let clean_id = uuid.trim()
+            if (!clean_id.is_empty()) {
+                let is_wasm = true
+                for dp in s.discovered_plugins {
+                    if (dp.id == clean_id) {
+                        is_wasm = dp.backend == "wasm"
+                        break
+                    }
+                }
+                s.curated_status = "Uninstalling ${clean_id}..."
+                emit_cmd(mut s, .UninstallCuratedPlugin { uuid: clean_id, is_wasm: is_wasm })
+            }
+        }
+        .SelectPluginMainTab(tab_id) => {
+            s.active_plugin_tab_id = tab_id.clone()
+            let col_opt: Option<u64> = try { .Some(tab_id.find(":")?) } catch { NotFound { .. } => .None }
+            if (col_opt is .Some(ci)) {
+                let pid = tab_id[0u64..ci].clone()
+                let vid = tab_id[(ci + 1u64)..tab_id.len()].clone()
+                emit_cmd(mut s, .RenderPluginView { plugin_id: pid, view_id: vid })
+            }
+        }
+        // Wave 3A: Bot Triggers CRUD, In-Place Step Editor, Action Sidebar & Queue Controls
+        .SetNewTriggerKind(k) => s.new_trigger_kind = k
+        .SetNewTriggerPlatform(p) => s.new_trigger_platform = p
+        .SetNewTriggerEvent(e) => s.new_trigger_event = e
+        .SetNewTriggerPattern(p) => s.new_trigger_pattern = p
+        .AddBotTrigger => {
+            let aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
+            s.seq += 1u64
+            let trig = PersistedTrigger {
+                id: "trig-${s.seq}"
+                kind: if (s.new_trigger_kind.trim().is_empty()) { "platform_event" } else { s.new_trigger_kind.trim() }
+                platform: if (s.new_trigger_platform.trim().is_empty()) { "all" } else { s.new_trigger_platform.trim() }
+                event_type: s.new_trigger_event.trim()
+                pattern: s.new_trigger_pattern.trim()
+                action_id: aid
+                enabled: true
+            }
+            s.bot_triggers.push(trig)
+            s.new_trigger_pattern = ""
+            mark_dirty(mut s)
+            toast(mut s, "Added bot trigger.", false)
+        }
+        .DeleteBotTrigger(idx) => {
+            if (idx < s.bot_triggers.len()) {
+                let kept: Vec<PersistedTrigger> = []
+                for j in 0..s.bot_triggers.len() {
+                    if (j != idx) { kept.push(s.bot_triggers[j].clone()) }
+                }
+                s.bot_triggers = kept
+                mark_dirty(mut s)
+                toast(mut s, "Deleted bot trigger.", false)
+            }
+        }
+        .ToggleBotTrigger(idx) => {
+            if (idx < s.bot_triggers.len()) {
+                s.bot_triggers[idx].enabled = !s.bot_triggers[idx].enabled
+                mark_dirty(mut s)
+            }
+        }
+        .OpenStepEditorModal(idx_opt) => {
+            s.step_editor_open = true
+            s.step_editor_idx = idx_opt
+            if (idx_opt is .Some(si)) {
+                if (s.selected_action_idx < s.actions.len() && si < s.actions[s.selected_action_idx].steps.len()) {
+                    let st = s.actions[s.selected_action_idx].steps[si].clone()
+                    s.step_editor_kind = st.kind
+                    s.step_editor_target = st.target
+                    s.step_editor_text = st.text
+                    s.step_editor_value = st.value
+                    return
+                }
+            }
+            s.step_editor_kind = "speak_tts"
+            s.step_editor_target = active_default_voice(s)
+            s.step_editor_text = ""
+            s.step_editor_value = ""
+        }
+        .CloseStepEditorModal => {
+            s.step_editor_open = false
+            s.step_editor_idx = .None
+        }
+        .SetStepEditorKind(k) => s.step_editor_kind = k
+        .SetStepEditorTarget(t) => s.step_editor_target = t
+        .SetStepEditorText(t) => s.step_editor_text = t
+        .SetStepEditorValue(v) => s.step_editor_value = v
+        .SaveStepEditorModal => {
+            if (s.selected_action_idx < s.actions.len()) {
+                let ai = s.selected_action_idx
+                let step = PersistedActionStep {
+                    kind: if (s.step_editor_kind.trim().is_empty()) { "speak_tts" } else { s.step_editor_kind.trim() }
+                    target: s.step_editor_target.clone()
+                    text: s.step_editor_text.clone()
+                    value: s.step_editor_value.clone()
+                }
+                if (s.step_editor_idx is .Some(si)) {
+                    if (si < s.actions[ai].steps.len()) {
+                        let prev = s.actions[ai].steps[si].clone()
+                        step.params_json = prev.params_json
+                        step.children_json = prev.children_json
+                        s.actions[ai].steps[si] = step
+                    } else {
+                        s.actions[ai].steps.push(step)
+                    }
+                } else {
+                    s.actions[ai].steps.push(step)
+                }
+                sync_bot_engine_from_state(mut s)
+                mark_dirty(mut s)
+                toast(mut s, "Saved sub-action step.", false)
+            }
+            s.step_editor_open = false
+            s.step_editor_idx = .None
+        }
+        .SetBotActionSearch(q) => s.bot_action_search = q
+        .ToggleBotGroup(g) => {
+            if (s.bot_expanded_groups.contains(g)) {
+                let _ = s.bot_expanded_groups.remove(g)
+            } else {
+                let _ = s.bot_expanded_groups.insert(g)
+            }
+        }
+        .CloseBotTestModal => s.bot_test_modal_open = false
+        .BotPauseQueue(qid) => {
+            s.bot_queue_paused = true
+            emit_cmd(mut s, .BotPauseQueue(qid))
+        }
+        .BotResumeQueue(qid) => {
+            s.bot_queue_paused = false
+            emit_cmd(mut s, .BotResumeQueue(qid))
+        }
+        .BotClearQueue(qid) => {
+            emit_cmd(mut s, .BotClearQueue(qid))
+        }
+        // Wave 3A: Subtitles target langs, Hardware Presets & AutoMod Hold Queue
+        .ToggleSubtitleTargetLang(lang) => {
+            let code = std.text.ascii_lower_str(lang.trim())
+            if (code.is_empty()) { return }
+            let exists = false
+            let kept: Vec<str> = []
+            for cur in s.subtitle_target_langs {
+                if (std.text.ascii_lower_str(cur.trim()) == code) {
+                    exists = true
+                } else {
+                    kept.push(cur.clone())
+                }
+            }
+            if (!exists) {
+                kept.push(code)
+            }
+            s.subtitle_target_langs = kept
+            mark_dirty(mut s)
+        }
+        .ApplyHardwarePreset(preset_id) => {
+            let p = tc_tts.preset_by_id(preset_id)
+            s.hardware_preset_id = p.id.clone()
+            if (!p.default_voice.is_empty()) {
+                s.session.config.base.global_chat_rules.default_voice = p.default_voice.clone()
+                s.current_voice = p.default_voice.clone()
+            }
+            if (p.num_threads > 0) {
+                s.stt_cpu_threads = p.num_threads
+                emit_stt_local_cfg(mut s)
+            }
+            mark_dirty(mut s)
+            toast(mut s, "Applied hardware preset: ${p.label}", false)
+        }
+        .ResolveHeldMessage(msg_id, action) => {
+            let act_up = std.text.ascii_upper_str(action.trim())
+            match (s.session.moderation.resolve_held_message(msg_id, act_up)) {
+                .Ok(.Approved(held)) => {
+                    for fi in 0..s.feed.len() {
+                        if (s.feed[fi].id == held.message_id) {
+                            s.feed[fi].held_for_review = false
+                            s.feed[fi].status = "Approved"
+                        }
+                    }
+                    let tw_tok = if (s.platforms.len() > 0u64) { s.platforms[0].oauth_token.clone() } else { "" }
+                    if (!tw_tok.trim().is_empty()) {
+                        emit_cmd(mut s, .ResolveAutoModMessage { msg_id: held.message_id.clone(), action: "ALLOW", oauth_token: tw_tok })
+                    }
+                    toast(mut s, "Approved held message from ${held.user_name}.", false)
+                }
+                .Ok(.Denied(held)) => {
+                    for fi in 0..s.feed.len() {
+                        if (s.feed[fi].id == held.message_id) {
+                            s.feed[fi].held_for_review = false
+                            s.feed[fi].moderated = true
+                            s.feed[fi].status = "Moderated"
+                        }
+                    }
+                    let tw_tok = if (s.platforms.len() > 0u64) { s.platforms[0].oauth_token.clone() } else { "" }
+                    if (!tw_tok.trim().is_empty()) {
+                        emit_cmd(mut s, .ResolveAutoModMessage { msg_id: held.message_id.clone(), action: "DENY", oauth_token: tw_tok })
+                    }
+                    toast(mut s, "Denied held message from ${held.user_name}.", false)
+                }
+                .Ok(.SkippedModerated(_)) => toast(mut s, "Message was already moderated.", true)
+                .Ok(.NotFound(_)) => toast(mut s, "Held message not found.", true)
+                .Ok(.Queued(_)) => ()
+                .Err(e) => toast(mut s, "AutoMod resolve error: ${e}", true)
+            }
         }
     }
 }
@@ -5343,4 +6262,138 @@ test "milestone 1c: moderation tombstones, WarmAvatar emission, local avatar URL
     s.pending_cmds.clear()
     apply_msg(mut s, .ClearAvatarCache, mut cmds)
     assert s.pending_cmds.len() == 1u64 && s.pending_cmds[0] is .ClearAvatarCache
+}
+
+test "wave 3a: tokenless overlay default, port 0->8765, legacy placeholder migration, and #277 URLs" {
+    // 1. Default persisted config & DesktopState are tokenless with port 8765
+    let def_cfg = DesktopPersistedConfig {}
+    assert def_cfg.overlay_token.is_empty()
+    assert def_cfg.server_port == 8765u16
+    assert def_cfg.log_enabled && def_cfg.log_stt && !def_cfg.log_stt_when_offline && def_cfg.coalesce_stt
+
+    // 2. Legacy placeholder tokens auto-clear to "" and port 0 normalizes to 8765
+    for legacy_tok in ["tc-blood-overlay", "tc-local-dev", "tc_live_42"] {
+        let s_mig = DesktopState.live_init(DesktopPersistedConfig { server_port: 0u16, overlay_token: legacy_tok.clone() }, [], [], [], [])
+        assert s_mig.overlay_token.is_empty()
+        assert s_mig.api_bearer_token.is_empty()
+        assert s_mig.server_port == 8765u16
+        assert s_mig.server_port_input == "8765"
+        // Tokenless overlay URL omits ?token=
+        let u = format_overlay_url_for_state(s_mig, "/overlay", Map.new())
+        assert u == "http://127.0.0.1:8765/overlay"
+        assert !u.contains("token=")
+    }
+
+    // 3. ApplyServerNetworkConfig normalizes port "0" and "" -> 8765
+    let s = DesktopState.live_init(DesktopPersistedConfig { server_port: 0u16 }, [], [], [], [])
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.server_port = 0u16
+    apply_msg(mut s, .SetServerPortInput("0"), mut cmds)
+    apply_msg(mut s, .ApplyServerNetworkConfig, mut cmds)
+    assert s.server_port == 8765u16 && s.server_port_input == "8765"
+
+    // 4. Unified Auth Token derives read-only overlay token & per-plugin path token, masks both, and clears cleanly
+    apply_msg(mut s, .SetOverlayAuthToken("my-master-secret-token"), mut cmds)
+    assert s.overlay_token == "my-master-secret-token" && s.api_bearer_token == "my-master-secret-token"
+    assert build_persisted_cfg(s).overlay_token.is_empty() // never leaked to plaintext JSON!
+
+    let ov_u = format_overlay_url_for_state(s, "/overlay/chat", Map.new())
+    assert ov_u.contains("?token=")
+    assert !ov_u.contains("my-master-secret-token") // read-only derived token, not master!
+    let masked_ov = format_masked_overlay_url_for_state(s, "/overlay/chat", Map.new())
+    assert masked_ov == "http://127.0.0.1:8765/overlay/chat?token=••••"
+
+    let pl_u = format_overlay_url_for_state(s, "/plugins/com.demo.bar/overlay/meter.html", Map.new())
+    assert pl_u.contains("/plugins/com.demo.bar/t/") && pl_u.ends_with("/overlay/meter.html")
+    let masked_pl = format_masked_overlay_url_for_state(s, "/plugins/com.demo.bar/overlay/meter.html", Map.new())
+    assert masked_pl == "http://127.0.0.1:8765/plugins/com.demo.bar/t/••••/overlay/meter.html"
+
+    apply_msg(mut s, .ClearOverlayAuthToken, mut cmds)
+    assert s.overlay_token.is_empty() && s.api_bearer_token.is_empty()
+    assert format_overlay_url_for_state(s, "/overlay/chat", Map.new()) == "http://127.0.0.1:8765/overlay/chat"
+}
+
+test "wave 3a: STT logging, offline gating, live coalescing, overlay STT classification, plugins, bot CRUD & AutoMod" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.mic_muted = false
+    s.now_ms = 10000
+    s.pending_cmds.clear()
+
+    // 1. Offline with log_stt_when_offline=false -> updates stt_history only, does NOT log to feed/DB
+    apply_backend_event(mut s, .SttTranscriptLogged {
+        text: "Offline check", decode_ms: 110, time_str: "12:00:00", captured_at_ms: 10000, audio_dur_ms: 900, source_lang: "en"
+    })
+    assert s.stt_history.len() == 1u64
+    assert s.feed.len() == 0u64
+
+    // 2. Enable log_stt_when_offline -> first fragment inserts new STT feed row + AppendSttEvent
+    apply_msg(mut s, .ToggleLogSttWhenOffline, mut cmds)
+    assert s.log_stt_when_offline
+    s.pending_cmds.clear()
+    apply_backend_event(mut s, .SttTranscriptLogged {
+        text: "I think we should", decode_ms: 120, time_str: "12:00:05", captured_at_ms: 15000, audio_dur_ms: 1000, source_lang: "en"
+    })
+    assert s.feed.len() == 1u64
+    assert s.feed[0].platform == "stt" && s.feed[0].badge == "STT" && s.feed[0].status == "STT" && s.feed[0].kind == "stt"
+    let saw_append = false
+    for c in s.pending_cmds { if (c is .AppendSttEvent(_)) { saw_append = true } }
+    assert saw_append
+
+    // Reloaded SQLite STT row (even with blank badge) MUST classify as "stt" in feed_entry_to_overlay_item
+    let reloaded_stt = FeedEntry { id: "stt-db-1", time_str: "12:00:05", platform: "stt", user: "", text: "hello", badge: "", status: "stt" }
+    assert feed_entry_to_overlay_item(reloaded_stt).event_kind == "stt"
+
+    // 3. Adjacent fragment within incomplete gap coalesces in place -> updates feed[0] + emits UpdateSttEvent!
+    s.pending_cmds.clear()
+    apply_backend_event(mut s, .SttTranscriptLogged {
+        text: "ship this today.", decode_ms: 140, time_str: "12:00:08", captured_at_ms: 18000, audio_dur_ms: 1000, source_lang: "en"
+    })
+    assert s.feed.len() == 1u64
+    assert s.feed[0].text == "I think we should ship this today."
+    let saw_update = false
+    for c in s.pending_cmds { if (c is .UpdateSttEvent { .. }) { saw_update = true } }
+    assert saw_update
+
+    // 4. Monotonic revision enforcement on PluginUiPatched
+    apply_backend_event(mut s, .PluginUiPatched { plugin_id: "p1", revision: 5u64, nodes: [tc_proto.UINode { id: "n1", key: "n1", kind: "text", label: "v5" }] })
+    assert s.plugin_ui_revisions.lookup("p1") == .Some(5u64)
+    assert s.plugin_ui_nodes.lookup("p1") is .Some(n5) && n5[0].label == "v5"
+    // Stale revision 4 MUST be ignored!
+    apply_backend_event(mut s, .PluginUiPatched { plugin_id: "p1", revision: 4u64, nodes: [tc_proto.UINode { id: "n1", key: "n1", kind: "text", label: "stale" }] })
+    assert s.plugin_ui_revisions.lookup("p1") == .Some(5u64)
+    assert s.plugin_ui_nodes.lookup("p1") is .Some(n_kept) && n_kept[0].label == "v5"
+
+    // 5. Bot triggers CRUD & in-place step editor modal
+    s.actions = [ActionItem { id: "a1", name: "Test", group: "Custom", steps: [PersistedActionStep { kind: "speak_tts", target: "af_heart", text: "old" }] }]
+    s.selected_action_idx = 0u64
+    apply_msg(mut s, .AddBotTrigger, mut cmds)
+    assert s.bot_triggers.len() == 1u64 && s.bot_triggers[0].enabled
+    apply_msg(mut s, .ToggleBotTrigger(0u64), mut cmds)
+    assert !s.bot_triggers[0].enabled
+    apply_msg(mut s, .DeleteBotTrigger(0u64), mut cmds)
+    assert s.bot_triggers.len() == 0u64
+
+    apply_msg(mut s, .OpenStepEditorModal(.Some(0u64)), mut cmds)
+    assert s.step_editor_open && s.step_editor_text == "old"
+    apply_msg(mut s, .SetStepEditorText("updated line"), mut cmds)
+    apply_msg(mut s, .SaveStepEditorModal, mut cmds)
+    assert !s.step_editor_open && s.actions[0].steps[0].text == "updated line"
+
+    // 6. 89-voice catalog, hardware presets, subtitle target languages & AutoMod hold queue
+    assert voice_list().len() == 89u64
+    apply_msg(mut s, .ApplyHardwarePreset("ultra_low"), mut cmds)
+    assert s.hardware_preset_id == "ultra_low" && active_default_voice(s) == "kitten_nano:f1"
+    apply_msg(mut s, .ToggleSubtitleTargetLang("fr"), mut cmds)
+    assert s.subtitle_target_langs.contains("fr")
+    apply_msg(mut s, .ToggleSubtitleTargetLang("fr"), mut cmds)
+    assert !s.subtitle_target_langs.contains("fr")
+
+    ingest_ev(mut s, tc_chat.Event {
+        id: "am-1", platform: "twitch", kind: .Message, user_id: "u7", user_name: "viewer7", display_name: "Viewer7"
+        text: "held message", held_for_review: true
+    }, "", "12:01:00")
+    assert s.session.moderation.list_held_messages().len() == 1u64
+    apply_msg(mut s, .ResolveHeldMessage("am-1", "DENY"), mut cmds)
+    assert s.session.moderation.list_held_messages().len() == 0u64
 }
