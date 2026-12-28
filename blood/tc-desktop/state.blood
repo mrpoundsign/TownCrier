@@ -383,6 +383,9 @@ pub struct DesktopState {
     pub volume: f32 = 0.85
     pub mic_muted: bool = true
     pub mic_level: f32 = 0.0
+    pub mic_db: f32 = -60.0
+    pub mic_rms: f32 = 0.0
+    pub mic_vad_speaking: bool = false
     pub mic_status: str = "Mic: off"
     pub mic_sources: Vec<str> = []
     pub selected_mic_idx: u64 = 0
@@ -1131,6 +1134,18 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     s.feed = next_feed
 }
 
+pub fn linear_to_dbfs(amp: f32) -> f32 {
+    if (!std.f32.is_finite(amp) || amp <= 0.00001) { return -60.0 }
+    let db = (20.0 * std.f64.log10(amp.to_f64())).to_f32()
+    std.num.clamp<f32>(db, -60.0, 0.0)
+}
+
+/// Maps -54..0 dBFS onto 0..1 for studio-style LED metering:
+/// -18 dBFS -> 0.67 (orange), -12 dBFS -> 0.78 (orange), -6 dBFS -> 0.89 (red).
+pub fn dbfs_to_meter(db: f32) -> f32 {
+    std.num.clamp<f32>((db + 54.0) / 54.0, 0.0, 1.0)
+}
+
 pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
     match (move ev) {
         .AudioStatus { ok, detail } => {
@@ -1141,7 +1156,22 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .AudioSinks(sinks) => s.audio_sinks = sinks
         .MicSources(srcs) => s.mic_sources = srcs
         .MicStatus { detail } => s.mic_status = detail
-        .MicLevel(rms) => s.mic_level = std.num.clamp(rms * 4.0, 0.0, 1.0)
+        .MicLevel { rms, peak, speaking } => {
+            s.mic_rms = rms
+            s.mic_vad_speaking = speaking
+            if (peak <= 0.0 && rms <= 0.0 && s.mic_muted) {
+                s.mic_level = 0.0
+                s.mic_db = -60.0
+                s.mic_vad_speaking = false
+            } else {
+                let db = linear_to_dbfs(peak)
+                let target = dbfs_to_meter(db)
+                if (target >= s.mic_level) {
+                    s.mic_level = target
+                    s.mic_db = db
+                }
+            }
+        }
         .SubtitleUpdate { text } => s.active_subtitle = text
         .VoiceTranscript { text, now_ms } => {
             s.active_subtitle = text.clone()
@@ -1160,7 +1190,10 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         }
         .VuUpdate { rms_l, rms_r, progress } => {
             let _ = rms_r
-            s.vu_level = std.num.clamp(rms_l * 3.5, 0.0, 1.0)
+            let target = dbfs_to_meter(linear_to_dbfs(rms_l))
+            if (target >= s.vu_level) {
+                s.vu_level = target
+            }
             s.speak_progress = std.num.clamp(progress, 0.0, 1.0)
         }
         .SpeechStarted { id, user, text, voice, backend } => {
@@ -1409,6 +1442,19 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .Tick => {
             s.tick_count += 1
+            // Smooth studio LED meter release decay (instant attack happens on arrival).
+            if (s.mic_level > 0.01) {
+                s.mic_level = s.mic_level * 0.86
+                s.mic_db = std.num.max<f32>(s.mic_db - 2.2, -60.0)
+            } else {
+                s.mic_level = 0.0
+                s.mic_db = -60.0
+            }
+            if (s.vu_level > 0.01) {
+                s.vu_level = s.vu_level * if (s.is_speaking) { 0.88 } else { 0.78 }
+            } else {
+                s.vu_level = 0.0
+            }
             if (s.toast_ttl_ticks > 0) {
                 s.toast_ttl_ticks -= 1
                 if (s.toast_ttl_ticks == 0) {
@@ -2040,4 +2086,16 @@ test "live_init starts with zero fake viewers, totals, platforms, or plugins" {
     for p in s.platforms {
         assert !p.connected
     }
+}
+
+test "dbfs mic meter maps broadcast speech peaks into orange zone" {
+    let m_silence = dbfs_to_meter(linear_to_dbfs(0.0))
+    assert m_silence == 0.0
+    let db_18 = linear_to_dbfs(0.125)
+    assert db_18 > -18.5 && db_18 < -17.5
+    let m_18 = dbfs_to_meter(db_18)
+    assert m_18 >= 0.65 && m_18 <= 0.70
+    let db_12 = linear_to_dbfs(0.25)
+    let m_12 = dbfs_to_meter(db_12)
+    assert m_12 >= 0.76 && m_12 <= 0.80
 }
