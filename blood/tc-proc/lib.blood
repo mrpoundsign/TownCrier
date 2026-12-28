@@ -1,0 +1,127 @@
+namespace tc_proc
+
+// Reusable dual-OS piped subprocess library (Windows CreateProcessA/CreatePipe, Linux fork/execvp/pipe/poll).
+// Zero external dependencies. Powers towncrier-whisper (TCWS/TCW2), tar extraction, and native TCRP plugins.
+
+shareable extern service ProcSys {
+    fn spawn(
+        @ptr exe: [u8], exe_len: i32,
+        @ptr argv: [u8], argv_len: i32, argc: i32,
+        @ptr env: [u8], env_len: i32, envc: i32,
+    ) -> i32 = "tc_proc_spawn"
+    fn write(h: i32, @ptr buf: [u8], len: i32) -> i32 = "tc_proc_write"
+    fn read_exact(h: i32, @ptr mut dst: [u8], len: i32, timeout_ms: i32) -> i32 = "tc_proc_read_exact"
+    fn kill(h: i32) -> i32 = "tc_proc_kill"
+    fn is_alive(h: i32) -> i32 = "tc_proc_is_alive"
+    fn run_capture(
+        @ptr exe: [u8], exe_len: i32,
+        @ptr argv: [u8], argv_len: i32, argc: i32,
+        @ptr mut dst: [u8], cap: i32, timeout_ms: i32,
+    ) -> i32 = "tc_proc_run_capture"
+    fn exe_dir(@ptr mut dst: [u8], cap: i32) -> i32 = "tc_proc_exe_dir"
+    fn file_exists(@ptr path: [u8], len: i32) -> i32 = "tc_proc_file_exists"
+}
+
+fn pack_nul_list(items: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for it in items {
+        b.push_str(it)
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChildProc {
+    pub handle: i32
+}
+
+fn slice_to_str(sl: [u8]) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(sl.len())
+    for i in 0..sl.len() { b.push_byte(sl[i]) }
+    try { .Some(b.to_str()?) } catch { _ => .None }
+}
+
+pub fn spawn(exe: str, args: [str], env_overrides: [str]) -> Option<ChildProc> needs { ProcSys } {
+    let eb = std.bytes.of_str(exe)
+    let av = pack_nul_list(args)
+    let ev = pack_nul_list(env_overrides)
+    let h = ProcSys.spawn(
+        eb.view_of(), eb.len().to_i32(),
+        av.view_of(), av.len().to_i32(), args.len().to_i32(),
+        ev.view_of(), ev.len().to_i32(), env_overrides.len().to_i32(),
+    )
+    if (h < 0) { .None } else { .Some(ChildProc { handle: h }) }
+}
+
+pub fn ChildProc.write_all(p: ChildProc, data: [u8]) -> bool needs { ProcSys } {
+    if (data.len() == 0) { return true }
+    ProcSys.write(p.handle, data, data.len().to_i32()) == data.len().to_i32()
+}
+
+pub fn ChildProc.read_exact(p: ChildProc, n: u64, timeout_ms: i32) -> Option<Vec<u8>> needs { ProcSys } {
+    if (n == 0) { return .Some([]) }
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    let dst = buf.items.slice_mut(0, n)
+    let got = ProcSys.read_exact(p.handle, mut dst, n.to_i32(), timeout_ms)
+    if (got != n.to_i32()) { return .None }
+    .Some(buf)
+}
+
+pub fn ChildProc.is_alive(p: ChildProc) -> bool needs { ProcSys } {
+    ProcSys.is_alive(p.handle) != 0
+}
+
+pub fn ChildProc.kill(p: ChildProc) needs { ProcSys } {
+    let _ = ProcSys.kill(p.handle)
+}
+
+pub fn run_capture(exe: str, args: [str], max_bytes: u64, timeout_ms: i32) -> Option<str> needs { ProcSys } {
+    let eb = std.bytes.of_str(exe)
+    let av = pack_nul_list(args)
+    let cap = if (max_bytes == 0) { 65536u64 } else { max_bytes }
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let dst = buf.items.slice_mut(0, cap)
+    let got = ProcSys.run_capture(
+        eb.view_of(), eb.len().to_i32(),
+        av.view_of(), av.len().to_i32(), args.len().to_i32(),
+        mut dst, cap.to_i32(), timeout_ms,
+    )
+    if (got < 0) { return .None }
+    slice_to_str(buf.items.slice(0, got.to_u64()))
+}
+
+pub fn exe_dir() -> str needs { ProcSys } {
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let dst = buf.items.slice_mut(0, 1024)
+    let n = ProcSys.exe_dir(mut dst, 1024)
+    if (n <= 0) { return "." }
+    slice_to_str(buf.items.slice(0, n.to_u64())) ?? "."
+}
+
+pub fn file_exists(path: str) -> bool needs { ProcSys } {
+    let pb = std.bytes.of_str(path)
+    if (pb.len() == 0) { return false }
+    ProcSys.file_exists(pb.view_of(), pb.len().to_i32()) != 0
+}
+
+test "tc_proc spawns child and round-trips stdin/stdout cleanly" {
+    if (std.os.target() == .Linux) {
+        provide { ProcSys } {
+            let .Some(child) = spawn("/bin/cat", [], []) else {
+                assert false
+                return
+            }
+            let payload = std.bytes.of_str("hello-tc-proc")
+            assert child.write_all(payload.view_of())
+            let .Some(got) = child.read_exact(13, 3000) else {
+                child.kill()
+                assert false
+                return
+            }
+            let s = slice_to_str(got.view_of()) ?? ""
+            assert s == "hello-tc-proc"
+            child.kill()
+        }
+    }
+}

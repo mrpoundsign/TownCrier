@@ -24,6 +24,8 @@ Workspace {
         "tc-kit"
         "tc-tls"
         "tc-secrets"
+        "tc-proc"
+        "tc-models"
         "tc-desktop"
         "tc-parity"
     ]

@@ -33,6 +33,8 @@ Package {
         Dep { name: "tc-sherpa", source: .Path { path: "../tc-sherpa" }, allow_ffi: true }
         Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, allow_ffi: true }
         Dep { name: "tc-secrets", source: .Path { path: "../tc-secrets" }, allow_ffi: true }
+        Dep { name: "tc-proc", source: .Path { path: "../tc-proc" }, allow_ffi: true }
+        Dep { name: "tc-models", source: .Path { path: "../tc-models" }, caps: [.Clock, .Env, .Fs] }
         Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "tc-translate", source: .Path { path: "../tc-translate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-ws", source: .Path { path: "../tc-ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }

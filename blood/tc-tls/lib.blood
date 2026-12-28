@@ -44,10 +44,24 @@ pub fn TlsStream.connect(host: str, port: u16, timeout_ms: i32) -> Result<TlsStr
     .Ok(TlsStream { handle: h })
 }
 
+pub fn TlsStream.write_bytes(s: TlsStream, data: [u8]) -> bool needs { TlsSys } {
+    if (s.handle <= 0) { return false }
+    if (data.len() == 0) { return true }
+    TlsSys.write(s.handle, data, data.len().to_i32()) == data.len().to_i32()
+}
+
 pub fn TlsStream.write_str(s: TlsStream, data: str) -> bool needs { TlsSys } {
     if (s.handle <= 0) { return false }
     let b = std.bytes.of_str(data)
     TlsSys.write(s.handle, b.view_of(), b.len().to_i32()) == b.len().to_i32()
+}
+
+pub fn TlsStream.read_bytes_into(s: TlsStream, mut out: Vec<u8>, timeout_ms: i32) -> i32 needs { TlsSys } {
+    if (s.handle <= 0) { return -1 }
+    let cap = out.len()
+    if (cap == 0) { return 0 }
+    let dst = out.items.slice_mut(0u64, cap)
+    TlsSys.read_raw(s.handle, mut dst, cap.to_i32(), timeout_ms)
 }
 
 pub fn TlsStream.read_some(s: TlsStream, timeout_ms: i32) -> TlsRead needs { TlsSys } {

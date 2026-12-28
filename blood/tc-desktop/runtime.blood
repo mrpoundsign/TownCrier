@@ -16,6 +16,8 @@ pub enum RuntimeCmd {
         platform: str
         user: str
         text: str
+        spoken_prefix: str = ""
+        clean_body: str = ""
         voice: str
         speed: f32
         pitch_st: i32
@@ -23,6 +25,7 @@ pub enum RuntimeCmd {
         pan: f32
         is_paid: bool
         auto_translate: bool
+        blend: Option<tc_remote.CustomVoiceBlend> = .None
         epoch: u64 = 0u64
     }
     PlayPreset(str)
@@ -31,13 +34,33 @@ pub enum RuntimeCmd {
     PlayEarcon(tc_audio.EarconKind)
     TestTranslate { text: str, source_lang: str, target_lang: str }
     UpdateTranslateConfig { enabled: bool, target_lang: str }
+    UpdateTranslateProviders {
+        routing_idx: u64
+        ollama_url: str
+        ollama_model: str
+        libre_url: str
+        use_lan: bool
+        use_ollama: bool
+        use_deepl: bool
+        use_google: bool
+        use_libre: bool
+        deepl_key: str
+        google_key: str
+        libre_key: str
+    }
     ProbeRemote { url: str, bearer: str }
     UpdateRemoteConfig { enabled: bool, url: str, bearer: str, local_enabled: bool }
+    SyncRemoteModels { tts_models: Vec<str>, custom_blends: Vec<tc_remote.CustomVoiceBlend> }
+    DownloadTtsModel(str)
+    DownloadSttModel(str)
+    DownloadSileroVad
+    RefreshLocalModels
     RefreshAudioSinks
     SelectAudioSink(str)
     SetMicEnabled(bool, str)
     UpdateVadConfig { mode_idx: u64, threshold_db: f32, duck_level: f32, hangover_ms: f32 }
     UpdateSttConfig { enabled: bool, subtitles_enabled: bool, voice_commands_enabled: bool, threshold_db: f32, phrase_pause_ms: i64, spoken_langs: str, vocab_terms: str }
+    UpdateSttLocalConfig { family: str, compute_device: str, cpu_threads: i64, local_fallback: bool }
     ConnectTwitch { channel: str, username: str, oauth_token: str }
     DisconnectTwitch
     SendTwitchChat(str)
@@ -96,14 +119,12 @@ pub enum BackendEvent {
     TranslationResult { ok: bool, text: str, detail: str }
     PlatformStatus { platform: str, connected: bool, detail: str }
     IncomingChat {
-        id: str
-        platform: str
-        user: str
-        text: str
+        ev: tc_chat.Event
         badge: str
-        is_paid: bool
         time_str: str
     }
+    ModelDownloadProgress { id: str, status: str, done: bool, ok: bool }
+    LocalModelsStatus { vad_ok: bool, stt_installed: Vec<str>, tts_installed: Vec<str>, gpus: Vec<str> }
     ObsStatus { connected: bool, detail: str }
     ObsScenes(Vec<str>)
     PluginsScanned(Vec<tc_pluginhost.DiscoveredPlugin>)
@@ -386,7 +407,107 @@ pub struct SttWorkerConfig {
     pub remote_bearer_shared: std.sync.Shared<std.sync.Mutex<str>>
     pub spoken_langs_shared: std.sync.Shared<std.sync.Mutex<str>>
     pub vocab_terms_shared: std.sync.Shared<std.sync.Mutex<str>>
+    pub local_cfg_shared: std.sync.Shared<std.sync.Mutex<SttLocalConfig>>
     pub server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>
+}
+
+@derive(Eq, Show)
+pub struct SttLocalConfig {
+    pub family: str = "whisper_turbo"
+    pub compute_device: str = "auto"
+    pub cpu_threads: i64 = 0
+    pub local_fallback: bool = true
+    pub remote_enabled: bool = true
+    pub models_root: str = ""
+    pub whisper_helper_path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TranslateProvidersConfig {
+    pub routing_idx: u64 = 0
+    pub ollama_url: str = "http://127.0.0.1:11434"
+    pub ollama_model: str = "gemma4:12b"
+    pub libre_url: str = "http://127.0.0.1:5000"
+    pub use_lan: bool = true
+    pub use_ollama: bool = false
+    pub use_deepl: bool = false
+    pub use_google: bool = false
+    pub use_libre: bool = false
+    pub deepl_key: str = ""
+    pub google_key: str = ""
+    pub libre_key: str = ""
+}
+
+fn translate_via_configured_providers(
+    text: str,
+    src_lang: str,
+    target_lang: str,
+    remote_url: str,
+    remote_bearer: str,
+    pcfg: TranslateProvidersConfig,
+    mut rr_cursor: u64,
+    mut cache: tc_translate.TwoTierTranslationCache,
+    cache_path: str,
+) -> Result<(str, str), str> needs { http.Client, tc_tls.TlsSys, std.sys.Fs } {
+    let ck = tc_translate.TranslationCache.key(text, src_lang, target_lang)
+    if (cache.get(ck) is .Some(cached)) {
+        return .Ok((cached, "cache"))
+    }
+    let providers: Vec<str> = []
+    if (pcfg.use_lan && !remote_url.trim().is_empty()) { providers.push("lan") }
+    if (pcfg.use_ollama && !pcfg.ollama_url.trim().is_empty()) { providers.push("ollama") }
+    if (pcfg.use_deepl && !pcfg.deepl_key.trim().is_empty()) { providers.push("deepl") }
+    if (pcfg.use_google && !pcfg.google_key.trim().is_empty()) { providers.push("google") }
+    if (pcfg.use_libre && !pcfg.libre_url.trim().is_empty()) { providers.push("libre") }
+    if (providers.len() == 0) {
+        return .Err("no translation provider enabled/configured")
+    }
+    let start = if (pcfg.routing_idx == 1u64) {
+        let idx = rr_cursor % providers.len()
+        rr_cursor += 1
+        idx
+    } else {
+        0u64
+    }
+    let last_err = "translation failed"
+    for off in 0..providers.len() {
+        let prov = providers[(start + off) % providers.len()].clone()
+        let res: Result<str, str> = match (prov) {
+            "lan" => {
+                let r: Result<tc_remote.RemoteTranslateResp, str> = try {
+                    .Ok(tc_remote.translate_remote(tc_remote.RemoteTranslateCall {
+                        base_url: remote_url.clone(), bearer_token: remote_bearer.clone()
+                        text: text.clone(), source_lang: src_lang.clone(), target_lang: target_lang.clone()
+                        force_translate: true
+                    })?)
+                } catch {
+                    http.ClientError.Response { status, .. } => .Err("LAN HTTP ${status}")
+                    _ => .Err("LAN translate failed")
+                }
+                match (r) {
+                    .Ok(resp) => .Ok(resp.translated_text.trim())
+                    .Err(e) => .Err(e)
+                }
+            }
+            "ollama" => tc_translate.translate_ollama(pcfg.ollama_url, pcfg.ollama_model, text, target_lang)
+            "deepl" => tc_translate.translate_deepl(pcfg.deepl_key, text, target_lang)
+            "google" => tc_translate.translate_google(pcfg.google_key, text, target_lang)
+            "libre" => tc_translate.translate_libretranslate(pcfg.libre_url, pcfg.libre_key, text, target_lang)
+            _ => .Err("unknown provider")
+        }
+        if (res is .Ok(tr_text)) {
+            if (!tr_text.is_empty()) {
+                cache.put(ck, tr_text.clone())
+                if (!cache_path.is_empty() && cache.promotions > 0) {
+                    cache.save_disk(cache_path)
+                }
+                return .Ok((tr_text.clone(), prov))
+            }
+        } else if (res is .Err(e)) {
+            last_err = e
+        }
+    }
+    .Err(last_err)
 }
 
 fn process_mic_chunk(
@@ -404,8 +525,9 @@ fn process_mic_chunk(
     stt_pause_ms_atom: std.sync.Atomic<u64>,
     stt_tx: std.sync.Sink<SttUtterance>,
     ev_tx: std.sync.Sink<BackendEvent>,
+    silero_active: bool,
     now_ms: i64,
-) {
+) needs { tc_sherpa.SherpaSys } {
     let rms = tc_stt.frame_rms(chunk)
     let peak = tc_stt.frame_peak(chunk)
     let mode_idx = vad_mode_atom.load(.Relaxed)
@@ -421,16 +543,23 @@ fn process_mic_chunk(
     vad_pause_flag.store(gate_speaking && mode == .Pause, .Release)
 
     // Independent STT endpoint detector: NEVER disabled by MicGate mode == .Off!
-    let stt_cfg = tc_stt.SttEndpointConfig {
-        enabled: stt_enabled_atom.load(.Relaxed)
-        threshold_db: std.f32.from_bits(stt_thresh_db_bits.load(.Relaxed))
-        phrase_pause_ms: stt_pause_ms_atom.load(.Relaxed).to_i64()
-        preroll_ms: 300
-        max_utterance_ms: 12000
-        min_speech_ms: 250
+    let stt_on = stt_enabled_atom.load(.Relaxed)
+    let utt_opt: Option<Vec<f32>> = if (silero_active && stt_on) {
+        let _ = tc_sherpa.vad_accept(chunk)
+        tc_sherpa.vad_pop_segment()
+    } else {
+        let stt_cfg = tc_stt.SttEndpointConfig {
+            enabled: stt_on
+            threshold_db: std.f32.from_bits(stt_thresh_db_bits.load(.Relaxed))
+            phrase_pause_ms: stt_pause_ms_atom.load(.Relaxed).to_i64()
+            preroll_ms: 300
+            max_utterance_ms: 12000
+            min_speech_ms: 250
+        }
+        endpoint.push_chunk(stt_cfg, chunk, 16000u32, now_ms)
     }
-    let utt_opt = endpoint.push_chunk(stt_cfg, chunk, 16000u32, now_ms)
-    let any_speaking = gate_speaking || endpoint.in_speech
+    let stt_speaking = if (silero_active && stt_on) { tc_sherpa.vad_is_speech() } else { endpoint.in_speech }
+    let any_speaking = gate_speaking || stt_speaking
     push_ev(ev_tx, .MicLevel { rms: rms, peak: peak, speaking: any_speaking })
 
     if (utt_opt is .Some(samples)) {
@@ -457,14 +586,16 @@ pub fn run_mic_worker(
     stt_enabled_atom: std.sync.Atomic<bool>,
     stt_thresh_db_bits: std.sync.Atomic<u32>,
     stt_pause_ms_atom: std.sync.Atomic<u64>,
+    vad_model_path: str,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Clock, tc_sherpa.WinAudioSys } {
+) needs { std.sys.Net, std.sys.Clock, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys, tc_proc.ProcSys } {
     let use_win = tc_sherpa.win_audio_available()
     let win_mic_active = false
     let rec_opt: Option<tc_audio.PulseRecorder> = .None
     let chunk: Vec<f32> = Vec.with_capacity(1024)
     let gate = tc_stt.MicGateState {}
     let endpoint = tc_stt.SttEndpointState.new(16000u32, 300)
+    let silero_active = !vad_model_path.is_empty() && tc_proc.file_exists(vad_model_path) && tc_sherpa.vad_init(vad_model_path, 0.5, 0.45, 0.25, 12.0, 16000, 1)
 
     while (!stop_flag.load(.Relaxed)) {
         if (use_win) {
@@ -474,6 +605,7 @@ pub fn run_mic_worker(
                     if (tc_sherpa.win_mic_open(src_name, 16000u32)) {
                         win_mic_active = true
                         endpoint.reset()
+                        if (silero_active) { tc_sherpa.vad_reset() }
                         push_ev(ev_tx, .MicStatus { detail: "Mic: listening — ${dev_lbl} (16 kHz)" })
                     } else {
                         win_mic_active = false
@@ -484,6 +616,7 @@ pub fn run_mic_worker(
                     tc_sherpa.win_mic_close()
                     win_mic_active = false
                     endpoint.reset()
+                    if (silero_active) { tc_sherpa.vad_reset() }
                     duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                     vad_pause_flag.store(false, .Release)
                     push_ev(ev_tx, .MicLevel { rms: 0.0, peak: 0.0, speaking: false })
@@ -499,6 +632,7 @@ pub fn run_mic_worker(
             if (!tc_sherpa.win_mic_read(mut chunk)) {
                 win_mic_active = false
                 endpoint.reset()
+                if (silero_active) { tc_sherpa.vad_reset() }
                 duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                 vad_pause_flag.store(false, .Release)
                 push_ev(ev_tx, .MicStatus { detail: "Mic: disconnected" })
@@ -509,18 +643,20 @@ pub fn run_mic_worker(
                 continue
             }
             let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-            process_mic_chunk(chunk.view_of(), mut gate, mut endpoint, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, now_ms)
+            process_mic_chunk(chunk.view_of(), mut gate, mut endpoint, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, silero_active, now_ms)
             continue
         }
 
         match (rec_rx.try_recv()) {
             .Ok(.Some(next_r)) => {
                 endpoint.reset()
+                if (silero_active) { tc_sherpa.vad_reset() }
                 close_rec_opt(std.mem.replace(mut rec_opt, .Some(move next_r)))
                 push_ev(ev_tx, .MicStatus { detail: "Mic: listening (16 kHz)" })
             }
             .Ok(.None) => {
                 endpoint.reset()
+                if (silero_active) { tc_sherpa.vad_reset() }
                 close_rec_opt(std.mem.replace(mut rec_opt, .None))
                 duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                 vad_pause_flag.store(false, .Release)
@@ -538,6 +674,7 @@ pub fn run_mic_worker(
                 if (!ok) {
                     tc_audio.PulseRecorder.close(move r)
                     endpoint.reset()
+                    if (silero_active) { tc_sherpa.vad_reset() }
                     push_ev(ev_tx, .MicStatus { detail: "Mic: disconnected" })
                     duck_bits.store(std.f32.to_bits(1.0f32), .Release)
                     vad_pause_flag.store(false, .Release)
@@ -549,19 +686,20 @@ pub fn run_mic_worker(
                     continue
                 }
                 let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-                process_mic_chunk(chunk.view_of(), mut gate, mut endpoint, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, now_ms)
+                process_mic_chunk(chunk.view_of(), mut gate, mut endpoint, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stt_tx, ev_tx, silero_active, now_ms)
             }
             .None => std.sys.Clock.sleep(std.time.millis(50))
         }
     }
+    if (silero_active) { tc_sherpa.vad_close() }
     if (use_win && win_mic_active) {
         tc_sherpa.win_mic_close()
     }
     close_rec_opt(move rec_opt)
 }
 
-// Dedicated async Whisper STT HTTP worker so transcription never blocks mic capture,
-// VU metering, or TTS ducking/pausing.
+// Dedicated async Whisper STT worker with automatic LAN <-> Local failover
+// (LAN GPU -> towncrier-whisper Vulkan/CPU -> sherpa-onnx OfflineWhisper CPU).
 pub fn run_stt_worker(
     stt_rx: std.sync.Channel<SttUtterance>,
     cfg: SttWorkerConfig,
@@ -569,86 +707,149 @@ pub fn run_stt_worker(
     voice_cmds_enabled: std.sync.Atomic<bool>,
     ev_tx: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { http.Client, std.sys.Clock } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, tc_proc.ProcSys, tc_sherpa.SherpaSys } {
+    let lan_cb = tc_remote.CircuitBreaker {}
+    let whisper_cli = tc_stt.WhisperCppClient {}
+    let active_whisper_model = ""
+    let onnx_stt_ready = false
+
     while (!stop_flag.load(.Relaxed)) {
         match (stt_rx.try_recv()) {
             .Ok(utt) => {
                 let rurl = std.sync.Shared.with_mutex(cfg.remote_url_shared) { mut u => u.clone() }
-                if (rurl.trim().is_empty()) {
-                    push_ev(ev_tx, .SttStatus { state: "idle", detail: "No LAN STT URL configured", decode_ms: 0, is_err: true })
-                    continue
-                }
                 let bearer = std.sync.Shared.with_mutex(cfg.remote_bearer_shared) { mut b => b.clone() }
                 let langs = std.sync.Shared.with_mutex(cfg.spoken_langs_shared) { mut l => l.clone() }
                 let vocab = std.sync.Shared.with_mutex(cfg.vocab_terms_shared) { mut v => v.clone() }
+                let lcfg = std.sync.Shared.with_mutex(cfg.local_cfg_shared) { mut lc => lc.clone() }
                 let prompt_b64 = if (!vocab.trim().is_empty()) {
                     tc_remote.encode_base64_str(vocab.trim())
                 } else {
                     ""
                 }
+                let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
                 push_ev(ev_tx, .SttStatus { state: "transcribing", detail: "Transcribing...", decode_ms: 0, is_err: false })
                 let t0_ns = std.sys.Clock.now()
-                let stt_res = tc_remote.transcribe_remote_with_retry(
-                    tc_remote.RemoteSttCall {
-                        base_url: rurl
-                        bearer_token: bearer
-                        sample_rate: utt.sample_rate
-                        samples: utt.samples.clone()
-                        spoken_langs: langs
-                        prompt_b64: prompt_b64
-                    },
-                    stop_flag,
-                    20u64,
-                ) { attempt =>
-                    push_ev(ev_tx, .SttStatus {
-                        state: "warming"
-                        detail: "Warming up Whisper on LAN GPU (retry ${attempt})..."
-                        decode_ms: 0
-                        is_err: false
-                    })
-                }
-                let decode_ms = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
-                match (stt_res) {
-                    .Ok(resp) => {
-                        let cleaned = tc_stt.clean_transcript(resp.text)
+                let got_text = ""
+                let prov_lbl = ""
+                let last_err = ""
+
+                // 1. Prefer LAN GPU when enabled and circuit breaker allows
+                if (lcfg.remote_enabled && !rurl.trim().is_empty() && lan_cb.allow(now_ms)) {
+                    let stt_res = tc_remote.transcribe_remote_with_retry(
+                        tc_remote.RemoteSttCall {
+                            base_url: rurl
+                            bearer_token: bearer
+                            sample_rate: utt.sample_rate
+                            samples: utt.samples.clone()
+                            spoken_langs: langs.clone()
+                            prompt_b64: prompt_b64
+                        },
+                        stop_flag,
+                        12u64,
+                    ) { attempt =>
                         push_ev(ev_tx, .SttStatus {
-                            state: "ready"
-                            detail: "Ready • ${decode_ms} ms"
-                            decode_ms: decode_ms
+                            state: "warming"
+                            detail: "Warming up Whisper on LAN GPU (retry ${attempt})..."
+                            decode_ms: 0
                             is_err: false
                         })
-                        if (!cleaned.is_empty()) {
-                            push_ev(ev_tx, .SttTranscriptLogged {
-                                text: cleaned.clone()
-                                decode_ms: decode_ms
-                                time_str: format_wall_hms()
-                            })
-                            if (subtitles_enabled.load(.Relaxed)) {
-                                std.sync.Shared.with_mutex(cfg.server_state) { mut st =>
-                                    st.active_subtitle = cleaned.clone()
-                                    st.subtitle_visible = true
-                                }
-                                push_ev(ev_tx, .SubtitleUpdate { text: cleaned.clone() })
+                    }
+                    match (stt_res) {
+                        .Ok(resp) => {
+                            lan_cb.record_success()
+                            got_text = resp.text
+                            prov_lbl = "LAN GPU"
+                        }
+                        .Err(err) => {
+                            lan_cb.record_failure(now_ms)
+                            last_err = err
+                        }
+                    }
+                }
+
+                // 2. Local failover: towncrier-whisper (Vulkan/CPU GGML)
+                if (prov_lbl.is_empty() && lcfg.local_fallback) {
+                    let mroot = lcfg.models_root.clone()
+                    let ggml = if (mroot.is_empty()) { "" } else { tc_models.whisper_ggml_path(mroot, lcfg.family) }
+                    if (!ggml.is_empty() && tc_proc.file_exists(ggml)) {
+                        if (!(whisper_cli.child is .Some(_)) || active_whisper_model != ggml) {
+                            whisper_cli.stop()
+                            let hbin = if (!lcfg.whisper_helper_path.is_empty()) {
+                                Option.Some(lcfg.whisper_helper_path.clone())
+                            } else {
+                                tc_stt.resolve_whisper_helper_path_in("", "")
                             }
-                            if (voice_cmds_enabled.load(.Relaxed)) {
-                                push_ev(ev_tx, .VoiceTranscript { text: cleaned, now_ms: utt.captured_at_ms })
+                            if (hbin is .Some(hb)) {
+                                if (tc_stt.WhisperCppClient.start(hb, ggml, lcfg.compute_device, lcfg.cpu_threads) is .Ok(started)) {
+                                    whisper_cli = started
+                                    active_whisper_model = ggml.clone()
+                                }
+                            }
+                        }
+                        if (whisper_cli.child is .Some(_)) {
+                            let thr: u32 = if (lcfg.cpu_threads <= 0) { 4u32 } else { lcfg.cpu_threads.to_u32() }
+                            if (whisper_cli.transcribe(utt.samples.view_of(), utt.sample_rate, langs, vocab, thr) is .Ok(wresp)) {
+                                got_text = wresp.text
+                                prov_lbl = "Local ${whisper_cli.provider}"
                             }
                         }
                     }
-                    .Err(err) => {
-                        push_ev(ev_tx, .SttStatus {
-                            state: "error"
-                            detail: "STT error (${err})"
-                            decode_ms: decode_ms
-                            is_err: true
-                        })
+                }
+
+                // 3. Secondary local fallback: sherpa-onnx OfflineWhisper INT8 CPU
+                if (prov_lbl.is_empty() && lcfg.local_fallback) {
+                    let mroot = lcfg.models_root.clone()
+                    if (!onnx_stt_ready && !mroot.is_empty()) {
+                        if (tc_models.whisper_onnx_paths(mroot, lcfg.family) is .Some((enc, dec, tok))) {
+                            let thr: i32 = if (lcfg.cpu_threads <= 0) { 4 } else { lcfg.cpu_threads.to_i32() }
+                            onnx_stt_ready = tc_sherpa.stt_init(enc, dec, tok, thr)
+                        }
                     }
+                    if (onnx_stt_ready) {
+                        if (tc_sherpa.stt_transcribe(utt.samples.view_of(), utt.sample_rate.to_i32(), langs) is .Some(ot)) {
+                            got_text = ot
+                            prov_lbl = "Local ONNX CPU"
+                        }
+                    }
+                }
+
+                let decode_ms = ((std.sys.Clock.now() - t0_ns) / 1_000_000u64).to_i64()
+                if (!prov_lbl.is_empty()) {
+                    let cleaned = tc_stt.clean_transcript(got_text)
+                    push_ev(ev_tx, .SttStatus {
+                        state: "ready"
+                        detail: "${prov_lbl} • ${decode_ms} ms"
+                        decode_ms: decode_ms
+                        is_err: false
+                    })
+                    if (!cleaned.is_empty()) {
+                        push_ev(ev_tx, .SttTranscriptLogged {
+                            text: cleaned.clone()
+                            decode_ms: decode_ms
+                            time_str: format_wall_hms()
+                        })
+                        if (subtitles_enabled.load(.Relaxed)) {
+                            std.sync.Shared.with_mutex(cfg.server_state) { mut st =>
+                                st.active_subtitle = cleaned.clone()
+                                st.subtitle_visible = true
+                            }
+                            push_ev(ev_tx, .SubtitleUpdate { text: cleaned.clone() })
+                        }
+                        if (voice_cmds_enabled.load(.Relaxed)) {
+                            push_ev(ev_tx, .VoiceTranscript { text: cleaned, now_ms: utt.captured_at_ms })
+                        }
+                    }
+                } else {
+                    let detail = if (last_err.is_empty()) { "No STT backend ready (configure LAN or download Whisper)" } else { "STT error (${last_err})" }
+                    push_ev(ev_tx, .SttStatus { state: "error", detail: detail, decode_ms: decode_ms, is_err: true })
                 }
             }
             .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(20))
             .Err(.Closed) => break
         }
     }
+    whisper_cli.stop()
+    if (onnx_stt_ready) { tc_sherpa.stt_close() }
 }
 
 // =========================================================================
@@ -661,6 +862,10 @@ pub struct RuntimeInitConfig {
     pub local_sherpa_enabled: bool = true
     pub trans_enabled: bool = false
     pub target_lang: str = "en"
+    pub trans_providers: TranslateProvidersConfig = TranslateProvidersConfig {}
+    pub trans_cache_path: str = ""
+    pub models_root: str = ""
+    pub whisper_helper_path: str = ""
     pub events_db_path: str = ""
     pub config_path: str = ""
     pub backups_dir: str = ""
@@ -668,36 +873,125 @@ pub struct RuntimeInitConfig {
     pub plugins_dirs: Vec<str> = []
 }
 
-fn synth_speech_pcm(
-    text: str,
+fn synth_clause_pcm(
+    clause: str,
     voice: str,
     speed: f32,
+    blend: Option<tc_remote.CustomVoiceBlend>,
     remote_enabled: bool,
     remote_url: str,
     remote_bearer: str,
-    sherpa_ready: bool,
-) -> (u32, Vec<f32>, str) needs { http.Client, tc_sherpa.SherpaSys } {
-    if (remote_enabled && !remote_url.trim().is_empty()) {
-        let res: Option<tc_remote.SynthesizedPcm> = try {
-            .Some(tc_remote.synthesize_remote(tc_remote.RemoteTtsCall {
-                base_url: remote_url.clone(), bearer_token: remote_bearer.clone()
-                text: text.clone(), voice_id: voice.clone(), speed: speed
-            })?)
-        } catch { _ => .None }
-        if (res is .Some(pcm)) {
-            if (pcm.samples.len() > 0) {
-                return (pcm.sample_rate, pcm.samples, "LAN GPU (${voice})")
+    local_enabled: bool,
+    mut lan_cb: tc_remote.CircuitBreaker,
+    now_ms: i64,
+    sherpa_ready_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+) -> (u32, Vec<f32>, str) needs { http.Client, std.sys.Clock, tc_sherpa.SherpaSys } {
+    if (remote_enabled && !remote_url.trim().is_empty() && lan_cb.allow(now_ms)) {
+        let res = tc_remote.synthesize_remote_with_retry(tc_remote.RemoteTtsCall {
+            base_url: remote_url.clone(), bearer_token: remote_bearer.clone()
+            text: clause.clone(), voice_id: voice.clone(), speed: speed, blend: blend.clone()
+        }, stop_flag, 4u64)
+        match (res) {
+            .Ok(pcm) => {
+                lan_cb.record_success()
+                if (pcm.samples.len() > 0) {
+                    if (sherpa_ready_flag.load(.Acquire)) {
+                        tc_sherpa.shutdown_local()
+                        sherpa_ready_flag.store(false, .Release)
+                    }
+                    return (pcm.sample_rate, pcm.samples, "LAN GPU (${voice})")
+                }
             }
+            .Err(_) => lan_cb.record_failure(now_ms)
         }
     }
-    if (sherpa_ready) {
-        if (tc_sherpa.synth_local(text, voice, speed) is .Some((sr, samples))) {
-            if (samples.len() > 0) {
-                return (sr, samples, "Local ONNX (${voice})")
+    // Lazy mid-stream failover to local multi-family sherpa-onnx when LAN drops!
+    if (local_enabled) {
+        let (fam, _sid) = tc_sherpa.voice_family_and_sid(voice)
+        if (!sherpa_ready_flag.load(.Acquire)) {
+            if (tc_sherpa.try_init_local_family(fam, 4)) {
+                sherpa_ready_flag.store(true, .Release)
+            }
+        }
+        if (sherpa_ready_flag.load(.Acquire)) {
+            if (tc_sherpa.synth_local(clause, voice, speed) is .Some((sr, samples))) {
+                if (samples.len() > 0) {
+                    let prov = tc_sherpa.local_provider()
+                    return (sr, samples, "Local ${prov} (${voice})")
+                }
             }
         }
     }
     (tc_audio.ALERT_SAMPLE_RATE, tc_audio.default_chime_samples(), "Chime Fallback (no TTS)")
+}
+
+fn synth_speech_pcm(
+    text: str,
+    voice: str,
+    speed: f32,
+    blend: Option<tc_remote.CustomVoiceBlend>,
+    remote_enabled: bool,
+    remote_url: str,
+    remote_bearer: str,
+    local_enabled: bool,
+    mut lan_cb: tc_remote.CircuitBreaker,
+    now_ms: i64,
+    sherpa_ready_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+) -> (u32, Vec<f32>, str) needs { http.Client, std.sys.Clock, tc_sherpa.SherpaSys } {
+    let cleaned = tc_tts.clean_espeak_stray_dots(text)
+    let clauses = tc_tts.chunk_clauses(cleaned, 12u64)
+    if (clauses.len() <= 1) {
+        return synth_clause_pcm(cleaned, voice, speed, blend, remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stop_flag)
+    }
+    let out_sr: u32 = 24000u32
+    let out_pcm: Vec<f32> = []
+    let out_backend = ""
+    for ci in 0..clauses.len() {
+        if (stop_flag.load(.Relaxed)) { break }
+        let (sr, pcm, bk) = synth_clause_pcm(clauses[ci], voice, speed, blend.clone(), remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stop_flag)
+        if (out_backend.is_empty()) { out_sr = sr; out_backend = bk }
+        for s in pcm { out_pcm.push(s) }
+        if (ci + 1 < clauses.len()) {
+            // 80ms inter-clause pause
+            let pad_n = (out_sr.to_u64() * 80u64) / 1000u64
+            for _ in 0..pad_n { out_pcm.push(0.0) }
+        }
+    }
+    if (out_pcm.len() == 0) {
+        (tc_audio.ALERT_SAMPLE_RATE, tc_audio.default_chime_samples(), "Chime Fallback (no TTS)")
+    } else {
+        (out_sr, out_pcm, out_backend)
+    }
+}
+
+fn scan_local_models_event(models_root: str, helper_path: str) -> BackendEvent needs { std.sys.Fs, tc_proc.ProcSys } {
+    let vad_ok = if (models_root.is_empty()) { false } else { tc_models.is_vad_installed(models_root) }
+    let stt_inst: Vec<str> = []
+    if (!models_root.is_empty()) {
+        for sp in tc_models.stt_model_specs() {
+            if (tc_models.is_stt_ggml_installed(models_root, sp.id)) {
+                stt_inst.push(sp.id.clone())
+            }
+        }
+    }
+    let tts_inst: Vec<str> = []
+    if (!models_root.is_empty()) {
+        for tp in tc_models.tts_model_specs() {
+            if (tc_models.is_tts_family_installed(models_root, tp.id)) {
+                tts_inst.push(tp.id.clone())
+            }
+        }
+    }
+    let gpus: Vec<str> = []
+    let hopt = if (!helper_path.is_empty()) { Option.Some(helper_path.clone()) } else { tc_stt.resolve_whisper_helper_path_in("", "") }
+    if (hopt is .Some(hbin)) {
+        for g in tc_stt.enumerate_whisper_gpus(hbin) {
+            gpus.push(g.name.clone())
+        }
+    }
+    .LocalModelsStatus { vad_ok: vad_ok, stt_installed: stt_inst, tts_installed: tts_inst, gpus: gpus }
 }
 
 pub fn run_tts_worker(
@@ -712,12 +1006,25 @@ pub fn run_tts_worker(
     remote_url_shared: std.sync.Shared<std.sync.Mutex<str>>,
     remote_bearer_shared: std.sync.Shared<std.sync.Mutex<str>>,
     server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
-) needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock, tc_sherpa.SherpaSys, tc_secrets.SecretsSys } {
+) needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock, tc_sherpa.SherpaSys, tc_secrets.SecretsSys, tc_tls.TlsSys, tc_proc.ProcSys } {
     let remote_enabled = init_cfg.remote_enabled
+    let local_enabled = init_cfg.local_sherpa_enabled
     let remote_url: str = init_cfg.remote_url.clone()
     let remote_bearer: str = std.sync.Shared.with_mutex(remote_bearer_shared) { mut b => b.clone() }
     let trans_enabled = init_cfg.trans_enabled
     let target_lang = "${init_cfg.target_lang}"
+    let trans_providers = init_cfg.trans_providers.clone()
+    let trans_rr: u64 = 0
+    let trans_cache = tc_translate.TwoTierTranslationCache.new(512)
+    if (!init_cfg.trans_cache_path.is_empty()) {
+        trans_cache.load_disk(init_cfg.trans_cache_path)
+    }
+    let models_root = init_cfg.models_root.clone()
+    let whisper_helper_path = init_cfg.whisper_helper_path.clone()
+    let lan_cb = tc_remote.CircuitBreaker {}
+
+    // Report installed local models + detected Vulkan GPUs immediately
+    push_ev(ev_tx, scan_local_models_event(models_root, whisper_helper_path))
 
     // Startup online earcon immediately (<200ms)
     let _ = job_tx.try_send(AudioJob {
@@ -763,7 +1070,7 @@ pub fn run_tts_worker(
             let ready = tc_sherpa.try_init_local(4)
             sherpa_ready_flag.store(ready, .Release)
             push_ev(ev_tx, .LocalSherpaStatus {
-                ready: ready, detail: if (ready) { "Local Kokoro ONNX ready (CPU)" } else { "Local ONNX unavailable" }
+                ready: ready, detail: if (ready) { "Local Kokoro ONNX ready (${tc_sherpa.local_provider()})" } else { "Local ONNX unavailable" }
             })
         }
     } else {
@@ -775,36 +1082,31 @@ pub fn run_tts_worker(
             .Ok(cmd) => {
                 match (cmd) {
                     .Shutdown => break
-                    .Speak { id, platform, user, text, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, epoch } => {
+                    .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, epoch } => {
                         if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != epoch) { continue }
+                        let body_to_translate = if (!clean_body.is_empty()) { clean_body.clone() } else { text.clone() }
                         let spoken_text = text.clone()
+                        let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
 
-                        // Real auto-translation when enabled and detected language != target_lang
-                        if ((auto_translate || trans_enabled) && remote_enabled && !remote_url.is_empty()) {
-                            let det = tc_translate.detect_language(text)
+                        // Translate ONLY clean_body (before "User says: " prefix) via configured router + 2-tier cache!
+                        if (auto_translate || trans_enabled) {
+                            let det = tc_translate.detect_language(body_to_translate)
                             if (det.confidence >= 0.4 && det.lang != "unknown" && det.lang != target_lang) {
-                                let tr_opt: Option<tc_remote.RemoteTranslateResp> = try {
-                                    .Some(tc_remote.translate_remote(tc_remote.RemoteTranslateCall {
-                                        base_url: remote_url.clone(), bearer_token: remote_bearer.clone(), text: text.clone()
-                                        source_lang: det.lang.clone(), target_lang: target_lang.clone(), force_translate: true
-                                    })?)
-                                } catch { _ => .None }
-                                if (tr_opt is .Some(tr)) {
-                                    if (!tr.translated_text.trim().is_empty()) {
-                                        spoken_text = tr.translated_text.trim()
-                                        let _ = job_tx.try_send(AudioJob {
-                                            id: "${id}-trchime", user: user.clone(), text: "", voice: "chime", backend: "DSP"
-                                            sample_rate: tc_audio.ALERT_SAMPLE_RATE, samples: tc_audio.default_translation_chime_samples()
-                                            gain: 0.75, pan: pan, epoch: epoch, is_speech: false
-                                        })
-                                        push_ev(ev_tx, .TranslationApplied {
-                                            id: id.clone(), translated_text: spoken_text.clone()
-                                            src_lang: det.lang.clone(), dst_lang: target_lang.clone()
-                                        })
-                                        if (!init_cfg.events_db_path.is_empty()) {
-                                            let _ = update_event_translation_in_db(init_cfg.events_db_path, id, spoken_text)
-                                        }
-                                    }
+                                if (translate_via_configured_providers(
+                                    body_to_translate, det.lang, target_lang,
+                                    remote_url, remote_bearer, trans_providers, mut trans_rr,
+                                    mut trans_cache, init_cfg.trans_cache_path,
+                                ) is .Ok((tr_body, _prov))) {
+                                    spoken_text = "${spoken_prefix}${tr_body}"
+                                    let _ = job_tx.try_send(AudioJob {
+                                        id: "${id}-trchime", user: user.clone(), text: "", voice: "chime", backend: "DSP"
+                                        sample_rate: tc_audio.ALERT_SAMPLE_RATE, samples: tc_audio.default_translation_chime_samples()
+                                        gain: 0.75, pan: pan, epoch: epoch, is_speech: false
+                                    })
+                                    push_ev(ev_tx, .TranslationApplied {
+                                        id: id.clone(), translated_text: tr_body.clone()
+                                        src_lang: det.lang.clone(), dst_lang: target_lang.clone()
+                                    })
                                 }
                             }
                         }
@@ -816,7 +1118,7 @@ pub fn run_tts_worker(
                                 gain: 0.85, pan: pan, epoch: epoch, is_speech: false
                             })
                         }
-                        let (sr, pcm, backend) = synth_speech_pcm(spoken_text, voice, speed, remote_enabled, remote_url, remote_bearer, sherpa_ready_flag.load(.Acquire))
+                        let (sr, pcm, backend) = synth_speech_pcm(spoken_text, voice, speed, blend, remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stop_flag)
                         let final_pcm = if (pitch_st != 0 && pcm.len() > 256) {
                             tc_audio.pitch_shift_demo(pcm.view_of(), pitch_st.to_f32())
                         } else {
@@ -841,10 +1143,12 @@ pub fn run_tts_worker(
                                 gain: gain, pan: pan, epoch: epoch, is_speech: true
                             })
                         }
+                        // Atomic insert with BOTH raw_text and translated spoken_text (fixes 0-row update race!)
                         if (!init_cfg.events_db_path.is_empty()) {
                             let ts = (std.sys.Clock.now() / 1_000_000u64).to_i64()
                             let _ = append_event_to_db(init_cfg.events_db_path, EventInsertArgs {
-                                id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone(), voice: voice.clone()
+                                id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone()
+                                spoken_text: spoken_text.clone(), voice: voice.clone()
                                 status: "Spoken", is_paid: is_paid, now_ms: ts
                             })
                         }
@@ -853,20 +1157,78 @@ pub fn run_tts_worker(
                         trans_enabled = enabled
                         target_lang = tl.clone()
                     }
-                    .TestTranslate { text, source_lang, target_lang: tl } => {
-                        let tr_res: Result<tc_remote.RemoteTranslateResp, str> = try {
-                            .Ok(tc_remote.translate_remote(tc_remote.RemoteTranslateCall {
-                                base_url: remote_url.clone(), bearer_token: remote_bearer.clone(), text: text.clone()
-                                source_lang: source_lang.clone(), target_lang: tl.clone(), force_translate: true
-                            })?)
-                        } catch {
-                            http.ClientError.Request { .. } => .Err("http request failed")
-                            http.ClientError.Response { status, .. } => .Err("http status ${status}")
-                            _ => .Err("invalid header")
+                    .UpdateTranslateProviders {
+                        routing_idx, ollama_url, ollama_model, libre_url,
+                        use_lan, use_ollama, use_deepl, use_google, use_libre,
+                        deepl_key, google_key, libre_key,
+                    } => {
+                        trans_providers = TranslateProvidersConfig {
+                            routing_idx: routing_idx, ollama_url: ollama_url.clone(), ollama_model: ollama_model.clone(), libre_url: libre_url.clone()
+                            use_lan: use_lan, use_ollama: use_ollama, use_deepl: use_deepl, use_google: use_google, use_libre: use_libre
+                            deepl_key: deepl_key.clone(), google_key: google_key.clone(), libre_key: libre_key.clone()
                         }
-                        match (tr_res) {
-                            .Ok(resp) => push_ev(ev_tx, .TranslationResult { ok: true, text: resp.translated_text, detail: "Translated via ${resp.provider}" })
+                    }
+                    .TestTranslate { text, source_lang, target_lang: tl } => {
+                        let sl = if (source_lang.is_empty()) { tc_translate.detect_language(text).lang } else { source_lang.clone() }
+                        match (translate_via_configured_providers(
+                            text, sl, tl, remote_url, remote_bearer, trans_providers, mut trans_rr,
+                            mut trans_cache, init_cfg.trans_cache_path,
+                        )) {
+                            .Ok((tr, prov)) => push_ev(ev_tx, .TranslationResult { ok: true, text: tr, detail: "Translated via ${prov}" })
                             .Err(err) => push_ev(ev_tx, .TranslationResult { ok: false, text: "", detail: "Translate failed: ${err}" })
+                        }
+                    }
+                    .SyncRemoteModels { tts_models, custom_blends } => {
+                        if (remote_enabled && !remote_url.trim().is_empty()) {
+                            let ok = tc_remote.ensure_models_remote(remote_url, remote_bearer, tc_remote.EnsureModelsReq {
+                                tts_models: tts_models.clone(), ensure_stt: true, ensure_translate: trans_enabled, custom_blends: custom_blends.clone()
+                            })
+                            push_toast(ev_tx, if (ok) { "Synced models & blends with LAN worker." } else { "LAN model sync failed." }, !ok)
+                        }
+                    }
+                    .RefreshLocalModels => {
+                        push_ev(ev_tx, scan_local_models_event(models_root, whisper_helper_path))
+                    }
+                    .DownloadSileroVad => {
+                        push_ev(ev_tx, .ModelDownloadProgress { id: "silero_vad", status: "Downloading silero_vad.onnx...", done: false, ok: false })
+                        match (tc_models.download_silero_vad(models_root) { got, total =>
+                            if (total > 0) {
+                                push_ev(ev_tx, .ModelDownloadProgress { id: "silero_vad", status: "silero_vad.onnx: ${got / 1024} / ${total / 1024} KB", done: false, ok: false })
+                            }
+                        }) {
+                            .Ok(_) => {
+                                push_ev(ev_tx, .ModelDownloadProgress { id: "silero_vad", status: "silero_vad.onnx installed (SHA-256 verified)", done: true, ok: true })
+                                push_ev(ev_tx, scan_local_models_event(models_root, whisper_helper_path))
+                            }
+                            .Err(e) => push_ev(ev_tx, .ModelDownloadProgress { id: "silero_vad", status: "Failed: ${e}", done: true, ok: false })
+                        }
+                    }
+                    .DownloadSttModel(fam) => {
+                        push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "Downloading ${fam} (GGML)...", done: false, ok: false })
+                        match (tc_models.download_whisper_ggml(models_root, fam) { got, total =>
+                            let mb = got / 1048576u64
+                            let tmb = if (total > 0) { total / 1048576 } else { 0 }
+                            push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam}: ${mb} / ${tmb} MB", done: false, ok: false })
+                        }) {
+                            .Ok(_) => {
+                                push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam} installed (SHA-256 verified)", done: true, ok: true })
+                                push_ev(ev_tx, scan_local_models_event(models_root, whisper_helper_path))
+                            }
+                            .Err(e) => push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "Failed ${fam}: ${e}", done: true, ok: false })
+                        }
+                    }
+                    .DownloadTtsModel(fam) => {
+                        push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "Downloading ${fam}...", done: false, ok: false })
+                        match (tc_models.download_tts_family(models_root, fam) { got, total =>
+                            let mb = got / 1048576u64
+                            let tmb = if (total > 0) { total / 1048576 } else { 0 }
+                            push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam}: ${mb} / ${tmb} MB", done: false, ok: false })
+                        }) {
+                            .Ok(_) => {
+                                push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam} installed!", done: true, ok: true })
+                                push_ev(ev_tx, scan_local_models_event(models_root, whisper_helper_path))
+                            }
+                            .Err(e) => push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "Failed ${fam}: ${e}", done: true, ok: false })
                         }
                     }
                     .ProbeRemote { url, bearer } => {
@@ -910,12 +1272,13 @@ pub fn run_tts_worker(
                     .InitLocalSherpa => {
                         if (!sherpa_ready_flag.load(.Acquire)) {
                             push_ev(ev_tx, .LocalSherpaStatus { ready: false, detail: "Local ONNX: loading Kokoro (~10s)..." })
-                            let ready = tc_sherpa.try_init_local(4)
+                            let ready = tc_sherpa.try_init_local_family("kokoro", 4)
                             sherpa_ready_flag.store(ready, .Release)
+                            let prov = if (ready) { tc_sherpa.local_provider() } else { "unavailable" }
                             push_ev(ev_tx, .LocalSherpaStatus {
-                                ready: ready, detail: if (ready) { "Local Kokoro ONNX ready (CPU)" } else { "Local ONNX failed" }
+                                ready: ready, detail: if (ready) { "Local Kokoro ONNX ready (${prov})" } else { "Local ONNX failed" }
                             })
-                            push_toast(ev_tx, if (ready) { "Local Kokoro ONNX loaded!" } else { "Local ONNX failed." }, !ready)
+                            push_toast(ev_tx, if (ready) { "Local Kokoro ONNX loaded (${prov})!" } else { "Local ONNX failed." }, !ready)
                         }
                     }
                     .BotHttpGet { url, allow_private } => {

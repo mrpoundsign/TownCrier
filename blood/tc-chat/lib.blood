@@ -65,6 +65,12 @@ pub struct Event {
     pub text: str = ""
     pub emote_spans: Vec<EmoteSpan> = []
     pub amount: f64 = 0.0
+    pub currency: str = ""
+    pub months: i64 = 0
+    pub count: i64 = 0
+    pub reward_title: str = ""
+    pub item_name: str = ""
+    pub recipient: str = ""
     pub is_bot_signal: bool = false
     pub voice_override: str = ""
     pub pitch_override: f32 = 0.0
@@ -492,12 +498,43 @@ fn truncate_runes(text: str, max_runes: u64) -> str {
 @derive(Eq, Show)
 pub struct SanitizeOptions {
     pub speak_emotes: bool = false
+    pub deduplicate_emotes: bool = true
     pub emote_spans: Vec<EmoteSpan> = []
     pub max_duplicate_words: i64 = 2
     pub blocked_words: Vec<str> = []
     pub strip_zalgo: bool = true
     pub strip_ascii_art: bool = true
     pub max_runes: u64 = 300
+}
+
+fn dedupe_emote_words(text: str, spans: [EmoteSpan]) -> str {
+    if (spans.len() < 2) {
+        return text.clone()
+    }
+    let emote_names: Set<str> = Set.new()
+    for sp in spans {
+        let nm = trim_punct_norm(sp.name)
+        if (!nm.is_empty()) {
+            let _ = emote_names.insert(nm)
+        }
+    }
+    if (emote_names.len() == 0) {
+        return text.clone()
+    }
+    let words = split_ws(text)
+    let out: Vec<str> = []
+    let seen_emotes: Set<str> = Set.new()
+    for w in words {
+        let nw = trim_punct_norm(w)
+        if (!nw.is_empty() && emote_names.contains(nw)) {
+            if (seen_emotes.contains(nw)) {
+                continue
+            }
+            let _ = seen_emotes.insert(nw)
+        }
+        out.push(w.clone())
+    }
+    std.text.join(out, " ")
 }
 
 fn is_pure_ascii_safe(text: str) -> (bool, bool) {
@@ -618,6 +655,12 @@ fn sanitize_ascii_fast(text: str, opts: SanitizeOptions) -> str {
 }
 
 pub fn sanitize(text: str, opts: SanitizeOptions) -> str {
+    if (opts.speak_emotes && opts.deduplicate_emotes && opts.emote_spans.len() >= 2) {
+        let deduped = dedupe_emote_words(text, opts.emote_spans.view_of())
+        let opts2 = opts
+        opts2.deduplicate_emotes = false
+        return sanitize(deduped, opts2)
+    }
     if (opts.speak_emotes || opts.emote_spans.len() == 0) {
         let (is_ascii, is_flood) = is_pure_ascii_safe(text)
         if (is_ascii) {

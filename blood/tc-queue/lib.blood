@@ -7,7 +7,11 @@ namespace tc_queue
 @derive(Eq, Show)
 pub struct SpeechItem {
     pub id: str
+    pub platform: str = ""
+    pub user: str = ""
     pub text: str
+    pub spoken_prefix: str = ""
+    pub clean_body: str = ""
     pub voice_id: str
     pub speed: f32 = 1.0
     pub pitch: f32 = 0.0

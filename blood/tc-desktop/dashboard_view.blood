@@ -87,6 +87,13 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     (tc_kit.amber(), "Speech Paused", tc_kit.amber())
                 } else if (s.tts_mode == .AlwaysOff) {
                     (tc_kit.faint(), "TTS Disabled", tc_kit.muted())
+                } else if (s.tts_mode == .AutoIdle) {
+                    if (auto_idle_allows_speech(s)) {
+                        (tc_kit.green_bright(), "Auto-Idle: Idle — Speaking", tc_kit.white())
+                    } else {
+                        let rem_s = std.num.max<i64>(0, (s.auto_idle_sec * 1000 - s.os_idle_ms) / 1000)
+                        (tc_kit.amber(), "Auto-Idle: Active (speaks in ${rem_s}s)", tc_kit.amber())
+                    }
                 } else {
                     (tc_kit.green_bright(), "TTS Speaking Active", tc_kit.white())
                 }

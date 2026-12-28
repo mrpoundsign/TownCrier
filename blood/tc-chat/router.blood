@@ -231,6 +231,8 @@ pub fn ChatterSpatialTracker.assign(mut t: ChatterSpatialTracker, platform: str,
 @derive(Eq, Show)
 pub struct ResolvedSpeech {
     pub text: str
+    pub spoken_prefix: str = ""
+    pub clean_body: str = ""
     pub voice_id: str
     pub speed: f32
     pub coalesced: bool
@@ -244,6 +246,169 @@ pub struct SpeechRouter {
     pub voices: ChatterVoiceTracker = ChatterVoiceTracker {}
     pub spatial: ChatterSpatialTracker = ChatterSpatialTracker {}
     pub copypasta: CopypastaTracker = CopypastaTracker {}
+    pub event_templates: Map<str, str> = Map.new()
+}
+
+fn format_amount(amount: f64) -> str {
+    let whole = amount.to_i64()
+    if (whole.to_f64() == amount) {
+        return "${whole}"
+    }
+    let cents = (amount * 100.0 + if (amount >= 0.0) { 0.5 } else { -0.5 }).to_i64()
+    let abs_c = if (cents < 0) { -cents } else { cents }
+    let d = abs_c / 100
+    let rem = abs_c % 100
+    let sign = if (cents < 0) { "-" } else { "" }
+    if (rem < 10) { "${sign}${d}.0${rem}" } else { "${sign}${d}.${rem}" }
+}
+
+fn replace_all_str(s: str, needle: str, rep: str) -> str {
+    if (needle.is_empty() || !s.contains(needle)) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    let n = s.len()
+    let nl = needle.len()
+    while (i < n) {
+        if (i + nl <= n && s[i..i + nl] == needle) {
+            out.push_str(rep)
+            i += nl
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn event_kind_key(kind: EventKind) -> str {
+    match (kind) {
+        .Message => "message"
+        .Follow => "follow"
+        .Sub => "sub"
+        .Resub => "resub"
+        .GiftSub => "gift_sub"
+        .GiftRedemption => "gift_redemption"
+        .SubUpgrade => "sub_upgrade"
+        .Cheer => "cheer"
+        .BitsBadgeTier => "bits_badge_tier"
+        .Raid => "raid"
+        .OutgoingRaid => "outgoing_raid"
+        .Redemption => "redemption"
+        .WatchStreak => "watch_streak"
+        .SuperChat => "super_chat"
+        .SuperSticker => "super_sticker"
+        .Gift => "gift"
+        .CharityDonation => "charity_donation"
+        .Announcement => "announcement"
+        .Share => "share"
+        .Like => "like"
+    }
+}
+
+/// Formats any non-message event using Go's 19+ alert templates (`pkg/chat/router.go:453-595`).
+pub fn format_event_text(ev: Event, spoken_name: str, clean_msg: str, custom_tmpl: str) -> str {
+    let tmpl = custom_tmpl.trim()
+    if (tmpl.is_empty()) {
+        tmpl = match (ev.kind) {
+            .Sub => "{user} just subscribed!"
+            .Resub => "{user} resubscribed for {months} months!"
+            .GiftSub => "{user} gifted {count} subscriptions!"
+            .GiftRedemption => if (!ev.recipient.trim().is_empty()) {
+                "{user} received a gift membership from {recipient}!"
+            } else {
+                "{user} received a gift membership!"
+            }
+            .SubUpgrade => if (!clean_msg.is_empty()) {
+                "{user} upgraded their subscription! {message}"
+            } else {
+                "{user} upgraded their subscription!"
+            }
+            .Cheer => if (!clean_msg.is_empty()) {
+                "{user} cheered {amount} bits! {message}"
+            } else {
+                "{user} cheered {amount} bits!"
+            }
+            .BitsBadgeTier => if (!clean_msg.is_empty()) {
+                "{user} unlocked the {amount} bits badge! {message}"
+            } else {
+                "{user} unlocked the {amount} bits badge!"
+            }
+            .Raid => "{user} is raiding with {count} viewers!"
+            .OutgoingRaid => "Raiding {user} with {count} viewers!"
+            .Follow => "{user} is now following!"
+            .WatchStreak => if (!clean_msg.is_empty()) {
+                "{user} is on a {count} stream watch streak! {message}"
+            } else {
+                "{user} is on a {count} stream watch streak!"
+            }
+            .Redemption => {
+                if (!ev.reward_title.trim().is_empty() && !clean_msg.is_empty()) {
+                    "{user} redeemed {reward}: {message}"
+                } else if (!ev.reward_title.trim().is_empty()) {
+                    "{user} redeemed {reward}!"
+                } else if (!clean_msg.is_empty()) {
+                    "{user} redeemed: {message}"
+                } else {
+                    "{user} redeemed a reward!"
+                }
+            }
+            .SuperChat => if (!clean_msg.is_empty()) {
+                "{user} sent {amount} {currency}! {message}"
+            } else {
+                "{user} sent {amount} {currency}!"
+            }
+            .SuperSticker => "{user} sent a super sticker!"
+            .Gift => "{user} sent {count} {gift}!"
+            .CharityDonation => if (!clean_msg.is_empty()) {
+                "{user} donated {amount} {currency}! {message}"
+            } else {
+                "{user} donated {amount} {currency}!"
+            }
+            .Announcement => if (!clean_msg.is_empty()) {
+                "Announcement from {user}: {message}"
+            } else {
+                "Announcement from {user}!"
+            }
+            .Share => "{user} shared the stream!"
+            _ => if (!clean_msg.is_empty()) { "{user}: {message}" } else { "{user}" }
+        }
+    }
+    let count_val = if (ev.count > 0) { ev.count } else { 1 }
+    let months_val = if (ev.months > 0) { ev.months } else { 1 }
+    let amt_s = format_amount(ev.amount)
+    let curr = if (ev.currency.trim().is_empty()) { "USD" } else { ev.currency.trim() }
+    let reward = if (ev.reward_title.trim().is_empty()) { "a reward" } else { ev.reward_title.trim() }
+    let gift = if (!ev.item_name.trim().is_empty()) {
+        ev.item_name.trim()
+    } else if (!ev.reward_title.trim().is_empty()) {
+        ev.reward_title.trim()
+    } else if (!clean_msg.is_empty()) {
+        clean_msg.clone()
+    } else {
+        "gifts"
+    }
+    let recip = if (ev.recipient.trim().is_empty()) { "someone" } else { ev.recipient.trim() }
+
+    let out = replace_all_str(tmpl, "{user}", spoken_name)
+    out = replace_all_str(out, "{amount}", amt_s)
+    out = replace_all_str(out, "{bits}", amt_s)
+    out = replace_all_str(out, "{diamonds}", amt_s)
+    out = replace_all_str(out, "{currency}", curr)
+    out = replace_all_str(out, "{months}", "${months_val}")
+    out = replace_all_str(out, "{count}", "${count_val}")
+    out = replace_all_str(out, "{streak}", "${count_val}")
+    out = replace_all_str(out, "{viewers}", "${count_val}")
+    out = replace_all_str(out, "{reward}", reward)
+    out = replace_all_str(out, "{gift}", gift)
+    out = replace_all_str(out, "{recipient}", recip)
+    out = replace_all_str(out, "{message}", clean_msg.trim())
+    out = out.trim()
+    while (out.ends_with(":") || out.ends_with("-") || out.ends_with(" ")) {
+        out = out[0..out.len() - 1].clone()
+    }
+    out.trim()
 }
 
 pub fn should_ignore_mention(mode: str, is_reply: bool, text: str) -> bool {
@@ -272,19 +437,42 @@ pub fn SpeechRouter.route(mut r: SpeechRouter, cfg: tc_config.Config, ev: Event,
 
     let clean_text = sanitize(ev.text, SanitizeOptions {
         speak_emotes: rules.speak_emotes
+        deduplicate_emotes: rules.deduplicate_emotes
         emote_spans: ev.emote_spans.clone()
         max_duplicate_words: rules.max_duplicate_words
         blocked_words: cfg.global_chat_rules.blocked_words.clone()
+        strip_zalgo: cfg.global_chat_rules.strip_zalgo
+        strip_ascii_art: cfg.global_chat_rules.strip_ascii_art
     })
 
-    let final_text = if (rules.speak_names && !coalesced && !spoken_name.is_empty()) {
+    let spoken_prefix = ""
+    let clean_body = clean_text.clone()
+    let final_text = ""
+
+    if (ev.kind != .Message) {
+        let key_full = "${std.text.ascii_lower_str(ev.platform)}:${event_kind_key(ev.kind)}"
+        let tmpl = r.event_templates.lookup(key_full) ?? (r.event_templates.lookup(event_kind_key(ev.kind)) ?? "")
+        let formatted = format_event_text(ev, spoken_name, clean_text, tmpl)
         if (rules.speak_platform_name && !ev.platform.is_empty()) {
-            "${spoken_name} on ${ev.platform} says: ${clean_text}"
+            spoken_prefix = "${ev.platform}, "
+            clean_body = formatted.clone()
+            final_text = "${spoken_prefix}${formatted}"
         } else {
-            "${spoken_name} says: ${clean_text}"
+            clean_body = formatted.clone()
+            final_text = formatted
         }
+    } else if (rules.speak_names && !coalesced && !spoken_name.is_empty()) {
+        if (rules.speak_platform_name && !ev.platform.is_empty()) {
+            spoken_prefix = "${spoken_name} on ${ev.platform} says: "
+        } else {
+            spoken_prefix = "${spoken_name} says: "
+        }
+        final_text = "${spoken_prefix}${clean_text}"
+    } else if (rules.speak_platform_name && !coalesced && !ev.platform.is_empty()) {
+        spoken_prefix = "${ev.platform}, "
+        final_text = "${spoken_prefix}${clean_text}"
     } else {
-        clean_text
+        final_text = clean_text.clone()
     }
 
     if (ev.kind == .Message) {
@@ -294,6 +482,8 @@ pub fn SpeechRouter.route(mut r: SpeechRouter, cfg: tc_config.Config, ev: Event,
     let seat = r.spatial.assign(ev.platform, ev.user_name)
     ResolvedSpeech {
         text: final_text
+        spoken_prefix: spoken_prefix
+        clean_body: clean_body
         voice_id: voice
         speed: rules.speed
         coalesced: coalesced
@@ -356,4 +546,25 @@ test "ignore mentions modes" {
     assert should_ignore_mention("replies_and_leading", false, "@bob hi")
     assert !should_ignore_mention("replies_and_leading", false, "hi @bob")
     assert should_ignore_mention("all", false, "hi @bob")
+}
+
+test "format_event_text covers 19+ TownCrier alert templates" {
+    assert format_event_text(Event { kind: .Sub }, "Alice", "", "") == "Alice just subscribed!"
+    assert format_event_text(Event { kind: .Resub, months: 12 }, "Alice", "", "") == "Alice resubscribed for 12 months!"
+    assert format_event_text(Event { kind: .GiftSub, count: 5 }, "Bob", "", "") == "Bob gifted 5 subscriptions!"
+    assert format_event_text(Event { kind: .GiftRedemption, recipient: "Bob" }, "Alice", "", "") == "Alice received a gift membership from Bob!"
+    assert format_event_text(Event { kind: .SubUpgrade }, "Alice", "yay", "") == "Alice upgraded their subscription! yay"
+    assert format_event_text(Event { kind: .Cheer, amount: 500.0 }, "Alice", "hype", "") == "Alice cheered 500 bits! hype"
+    assert format_event_text(Event { kind: .BitsBadgeTier, amount: 1000.0 }, "Alice", "", "") == "Alice unlocked the 1000 bits badge!"
+    assert format_event_text(Event { kind: .Raid, count: 42 }, "Carol", "", "") == "Carol is raiding with 42 viewers!"
+    assert format_event_text(Event { kind: .OutgoingRaid, count: 20 }, "Dave", "", "") == "Raiding Dave with 20 viewers!"
+    assert format_event_text(Event { kind: .Follow }, "Eve", "", "") == "Eve is now following!"
+    assert format_event_text(Event { kind: .WatchStreak, count: 7 }, "Frank", "hi", "") == "Frank is on a 7 stream watch streak! hi"
+    assert format_event_text(Event { kind: .Redemption, reward_title: "Hydrate" }, "Grace", "drink", "") == "Grace redeemed Hydrate: drink"
+    assert format_event_text(Event { kind: .SuperChat, amount: 19.99, currency: "EUR" }, "Heidi", "gg", "") == "Heidi sent 19.99 EUR! gg"
+    assert format_event_text(Event { kind: .SuperSticker }, "Ivan", "", "") == "Ivan sent a super sticker!"
+    assert format_event_text(Event { kind: .Gift, count: 3, item_name: "Rose" }, "Judy", "", "") == "Judy sent 3 Rose!"
+    assert format_event_text(Event { kind: .CharityDonation, amount: 50.0, currency: "USD" }, "Mallory", "for kids", "") == "Mallory donated 50 USD! for kids"
+    assert format_event_text(Event { kind: .Announcement }, "Niaj", "rules", "") == "Announcement from Niaj: rules"
+    assert format_event_text(Event { kind: .Share }, "Olivia", "", "") == "Olivia shared the stream!"
 }

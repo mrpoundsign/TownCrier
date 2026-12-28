@@ -17,6 +17,9 @@ pub struct PersistedPlatform {
     pub speak_names: bool = true
     pub speak_emotes: bool = false
     pub speak_platform: bool = false
+    pub speak_names_mode: str = "global"
+    pub speak_emotes_mode: str = "global"
+    pub speak_platform_mode: str = "global"
 }
 
 @derive(std.Json, Eq, Show)
@@ -97,6 +100,23 @@ pub struct DesktopPersistedConfig {
     pub stt_phrase_pause_ms: i64 = 450
     pub stt_spoken_langs: str = "en"
     pub stt_vocab_terms: str = ""
+    pub stt_model_family: str = "whisper_turbo"
+    pub stt_compute_device: str = "auto"
+    pub stt_cpu_threads: i64 = 0
+    pub stt_local_fallback: bool = true
+    pub auto_idle_sec: i64 = 60
+    pub ignore_broadcaster: bool = false
+    pub allow_bot_overrides: Vec<str> = []
+    pub custom_blends: Vec<tc_remote.CustomVoiceBlend> = []
+    pub favorite_voices: Vec<str> = []
+    pub trans_ollama_url: str = "http://127.0.0.1:11434"
+    pub trans_ollama_model: str = "gemma4:12b"
+    pub trans_libre_url: str = "http://127.0.0.1:5000"
+    pub trans_use_lan: bool = true
+    pub trans_use_ollama: bool = false
+    pub trans_use_deepl: bool = false
+    pub trans_use_google: bool = false
+    pub trans_use_libre: bool = false
     pub twitch_channel: str = ""
     pub twitch_username: str = ""
     pub twitch_oauth: str = ""
@@ -259,6 +279,7 @@ pub struct EventInsertArgs {
     pub platform: str
     pub user: str
     pub text: str
+    pub spoken_text: str = ""
     pub voice: str
     pub status: str
     pub is_paid: bool
@@ -270,6 +291,7 @@ pub fn append_event_to_db(db_path: str, args: EventInsertArgs) -> bool needs { s
     let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
     defer { bsqlite.Database.close(move db) }
     init_all_tables(mut db) catch { _ => return false }
+    let spk = if (args.spoken_text.is_empty()) { args.text.clone() } else { args.spoken_text.clone() }
     tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
         id: args.id.clone()
         session_id: 1
@@ -279,7 +301,7 @@ pub fn append_event_to_db(db_path: str, args: EventInsertArgs) -> bool needs { s
         is_paid_event: args.is_paid
         user_name: args.user.clone()
         raw_text: args.text.clone()
-        spoken_text: args.text.clone()
+        spoken_text: spk
         voice_id: args.voice.clone()
         outcome: args.status.clone()
     }) catch { _ => return false }
@@ -518,5 +540,29 @@ test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export
         assert redact_event_in_db(db_p, "ev1")
         let rows = load_recent_events_from_db(db_p, 10)
         assert rows.len() == 1 && rows[0].text == "[redacted]"
+
+        // Verify spoken_text is persisted atomically alongside raw_text
+        assert append_event_to_db(db_p, EventInsertArgs {
+            id: "ev2", platform: "twitch", user: "bob", text: "hola mundo", spoken_text: "hello world", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 200
+        })
+        let db_opt: Option<bsqlite.Database> = try { .Some(bsqlite.Database.open_rw(db_p)?) } catch { _ => .None }
+        assert db_opt is .Some(_)
+        match (move db_opt) {
+            .Some(db) => {
+                defer { bsqlite.Database.close(move db) }
+                let pair_opt: Option<(str, str)> = try {
+                    let rs = db.query("SELECT raw_text, spoken_text FROM event_logs WHERE id = 'ev2'")?
+                    if (rs.len() != 1) {
+                        .None
+                    } else {
+                        let raw_v = if (rs.cell(0, 0) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+                        let spk_v = if (rs.cell(0, 1) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
+                        .Some((raw_v, spk_v))
+                    }
+                } catch { _ => .None }
+                assert pair_opt == .Some(("hola mundo", "hello world"))
+            }
+            .None => assert false
+        }
     }
 }
