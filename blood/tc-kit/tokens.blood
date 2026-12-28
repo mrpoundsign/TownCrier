@@ -49,20 +49,22 @@ pub fn paid_mint() -> ui.Color { ui.Color.from_rgb(0x10B981u32, 1.0) }
 pub fn scrim() -> ui.Color { ui.Color.srgb(2u8, 6u8, 23u8, 0.72) }
 
 pub fn platform_color(platform: str) -> ui.Color {
-    let p = std.text.ascii_lower_str(platform)
+    let p = std.text.ascii_lower_str(platform.trim())
     if (p == "twitch") { ui.Color.from_rgb(0x9146FFu32, 1.0) }
     else if (p == "youtube") { ui.Color.from_rgb(0xDC2626u32, 1.0) }
     else if (p == "tiktok") { ui.Color.from_rgb(0x06B6D4u32, 1.0) }
     else if (p == "kick") { ui.Color.from_rgb(0x16A34Au32, 1.0) }
+    else if (p == "stt") { ui.Color.from_rgb(0x0284C7u32, 1.0) }
     else { ui.Color.from_rgb(0x475569u32, 1.0) }
 }
 
 pub fn platform_label(platform: str) -> str {
-    let p = std.text.ascii_lower_str(platform)
+    let p = std.text.ascii_lower_str(platform.trim())
     if (p == "twitch") { "TWITCH" }
     else if (p == "youtube") { "YOUTUBE" }
     else if (p == "tiktok") { "TIKTOK" }
     else if (p == "kick") { "KICK" }
+    else if (p == "stt") { "STT" }
     else { std.text.ascii_lower_str(platform) }
 }
 
@@ -71,7 +73,16 @@ pub fn font_h2() -> ui.Font { ui.Font.sized(13.5, ui.FACE_SEMIBOLD) }
 pub fn font_body() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
 pub fn font_label() -> ui.Font { ui.Font.sized(12.5, ui.FACE_MEDIUM) }
 pub fn font_caption() -> ui.Font { ui.Font.sized(11.5, ui.FACE_REGULAR) }
-pub fn font_badge() -> ui.Font { ui.Font.sized(10.5, ui.FACE_BOLD) }
+pub fn font_badge() -> ui.Font {
+    ui.Font {
+        scale: 10.5 / 13.0
+        face: ui.FACE_BOLD
+        size_pt: 10.5
+        explicit_face: true
+        line_height: 15.0
+        trim_line_height: false
+    }
+}
 pub fn font_mono() -> ui.Font {
     ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR, tabular_digits: true }
 }

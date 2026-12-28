@@ -38,6 +38,7 @@ pub enum IconKind {
     Server
     Terminal
     StopSquare
+    Copy
     Twitch
     YouTube
     TikTok
@@ -287,6 +288,11 @@ pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, kind: IconKind, size_pt: f3
                 c.tri_solid(a, b, d, color, 0u32)
                 c.tri_solid(a, d, e, color, 0u32)
             }
+            .Copy => {
+                icon_box_stroke(mut c, s * 0.34, s * 0.34, s * 0.50, s * 0.50, st)
+                c.line(ui.canvas.Pt.new(s * 0.16, s * 0.66), ui.canvas.Pt.new(s * 0.16, s * 0.16), st_thin)
+                c.line(ui.canvas.Pt.new(s * 0.16, s * 0.16), ui.canvas.Pt.new(s * 0.66, s * 0.16), st_thin)
+            }
             .Twitch => {
                 icon_box_stroke(mut c, s * 0.18, s * 0.14, s * 0.64, s * 0.58, st)
                 c.line(ui.canvas.Pt.new(s * 0.42, s * 0.30), ui.canvas.Pt.new(s * 0.42, s * 0.52), st)
@@ -317,11 +323,18 @@ pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, kind: IconKind, size_pt: f3
 }
 
 pub fn platform_icon_kind(platform: str) -> IconKind {
-    let p = std.text.ascii_lower_str(platform)
+    let p = std.text.ascii_lower_str(platform.trim())
     if (p == "twitch") { .Twitch }
     else if (p == "youtube") { .YouTube }
     else if (p == "tiktok") { .TikTok }
-    else { .Kick }
+    else if (p == "kick") { .Kick }
+    else if (p == "stt") { .Mic }
+    else { .Broadcast }
+}
+
+/// Draws the vector icon for a streaming or voice platform ("twitch", "youtube", "tiktok", "kick", "stt").
+pub fn platform_icon<Msg>(mut v: ui.View<Msg>, key: str, platform: str, size_pt: f32, color: ui.Color) {
+    draw_icon(mut v, key, platform_icon_kind(platform), size_pt, color)
 }
 
 /// Compact topbar platform status tile matching docs/screenshots/dashboard.png.

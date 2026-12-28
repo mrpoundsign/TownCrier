@@ -118,6 +118,8 @@ pub fn quote_box<Msg>(mut v: ui.View<Msg>, key: str, quote_text: str, progress: 
 }
 
 /// Real filled/bordered badge chip — wraps v.text inside v.row so bg/border/radius ACTUALLY render!
+/// Reserves full line-height and vertical padding on both capsule and non-capsule chips so glyph
+/// descenders (`g`, `y`, `p`, `q`, `j`) are never clipped.
 pub fn badge<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -128,19 +130,22 @@ pub fn badge<Msg>(
     capsule: bool,
 ) {
     let bw = if (border_col is .Some(_)) { 1.0 } else { 0.0 }
+    let pad_x: f32 = if (capsule) { 10.0 } else { 8.0 }
+    let pad_y: f32 = if (capsule) { 4.0 } else { 3.5 }
+    let min_h: f32 = if (capsule) { 23.0 } else { 22.0 }
     let st = v.style(ui.Style {
         bg: .Some(bg)
         border_w: bw
         border: border_col
         radius: if (capsule) { 99.0 } else { 5.0 }
         corners: if (capsule) { .Capsule } else { .Rounded }
-        pad: ui.Insets.xy(if (capsule) { 10.0 } else { 7.0 }, if (capsule) { 3.5 } else { 2.5 })
+        pad: ui.Insets.xy(pad_x, pad_y)
     })
     let txt_st = v.style(ui.Style {
         font: font_badge()
         color: .Some(fg)
     })
-    v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Hug, min_h, align: .Center, justify: .Center, style: st }) { mut v =>
         v.text("t", label, txt_st)
     }
 }
@@ -152,13 +157,20 @@ pub fn stat_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, tint: ui.Color)
         border_w: 1.0
         border: .Some(tint.with_alpha(0.55))
         corners: .Capsule
-        pad: ui.Insets.xy(10.0, 3.5)
+        pad: ui.Insets.xy(10.0, 4.0)
     })
     let txt_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        font: ui.Font {
+            scale: 11.5 / 13.0
+            face: ui.FACE_SEMIBOLD
+            size_pt: 11.5
+            explicit_face: true
+            line_height: 16.5
+            trim_line_height: false
+        }
         color: .Some(tint)
     })
-    v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Hug, min_h: 24.0, align: .Center, justify: .Center, style: st }) { mut v =>
         v.text("t", label, txt_st)
     }
 }
@@ -185,22 +197,34 @@ pub fn divider<Msg>(mut v: ui.View<Msg>, key: str) {
     v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
 }
 
-/// Slim 5pt rounded progress bar in Obsidian Slate + Sky Blue (scales to any container width).
-pub fn progress_bar<Msg>(mut v: ui.View<Msg>, key: str, value: f32) {
-    let clamped = ui.clamp01(value)
+priv fn progress_track_inner<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    clamped: f32,
+    height_pt: f32,
+    fill_col: ui.Color,
+    track_col: ui.Color,
+    border_col: Option<ui.Color>,
+    radius_pt: f32,
+) {
+    let bw: f32 = if (border_col is .Some(_)) { 1.0 } else { 0.0 }
     let track_st = v.style(ui.Style {
-        bg: .Some(border_subtle())
-        corners: .Capsule
+        bg: .Some(track_col)
+        border_w: bw
+        border: border_col
+        radius: radius_pt
+        corners: if (radius_pt >= 90.0) { .Capsule } else { .Rounded }
         clip_children: true
     })
     let fill_st = v.style(ui.Style {
-        bg: .Some(sky())
-        corners: .Capsule
+        bg: .Some(fill_col)
+        radius: radius_pt
+        corners: if (radius_pt >= 90.0) { .Capsule } else { .Rounded }
     })
     if (clamped <= 0.005) {
-        v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 4.5 }, style: track_st })
+        v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: height_pt }, style: track_st })
     } else if (clamped >= 0.995) {
-        v.row(key, ui.Box.row(0.0).with_w(.Fill).with_h(.Fixed { pt: 4.5 }).with_style(track_st)) { mut v =>
+        v.row(key, ui.Box.row(0.0).with_w(.Fill).with_h(.Fixed { pt: height_pt }).with_style(track_st)) { mut v =>
             v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
         }
     } else {
@@ -208,8 +232,63 @@ pub fn progress_bar<Msg>(mut v: ui.View<Msg>, key: str, value: f32) {
             ui.GridTrack.Fr { n: clamped }
             ui.GridTrack.Fr { n: 1.0 - clamped }
         ]
-        v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 4.5 }, style: track_st }, cols) { mut v =>
+        v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: height_pt }, style: track_st }, cols) { mut v =>
             v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+        }
+    }
+}
+
+/// Rounded progress bar in Obsidian Slate (scales to any container width).
+/// Backwards-compatible with 3-arg calls `progress_bar(mut v, key, frac)` (defaults to empty label
+/// and Sky Blue fill). When `label` is non-empty, renders a label + percentage header above a 6pt bar.
+pub fn progress_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    frac: f32,
+    label: str = "",
+    fill_col: ui.Color = ui.Color.from_rgb(0x38BDF8u32, 1.0),
+) {
+    let clamped = ui.clamp01(frac)
+    if (label.is_empty()) {
+        progress_track_inner(mut v, key, clamped, 4.5, fill_col, border_subtle(), .None, 99.0)
+        return
+    }
+    let pct = std.f64.round((clamped * 100.0).to_f64()).to_i32()
+    let lbl_st = st_label(mut v)
+    let pct_st = st_mono_muted(mut v)
+    v.col(key, ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("lb", label, lbl_st)
+            v.space()
+            v.text("pct", "${pct}%", pct_st)
+        }
+        progress_track_inner(mut v, "trk", clamped, 6.0, fill_col, border_subtle(), .None, 99.0)
+    }
+}
+
+/// Horizontal Obsidian Slate level/resource meter (Go LevelMeter & ui.proto Meter parity).
+/// Displays optional left label, recessed bordered fill track, and tabular percentage readout.
+pub fn meter_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    frac: f32,
+    label: str,
+    fill_col: ui.Color,
+) {
+    let clamped = ui.clamp01(frac)
+    let pct = std.f64.round((clamped * 100.0).to_f64()).to_i32()
+    let lbl_st = st_label(mut v)
+    let pct_st = v.style(ui.Style {
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, tabular_digits: true, line_height: 16.0, trim_line_height: false }
+        color: .Some(text_secondary())
+    })
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        if (!label.is_empty()) {
+            v.text("lb", label, lbl_st)
+        }
+        progress_track_inner(mut v, "trk", clamped, 14.0, fill_col, inset(), .Some(border_strong()), 5.0)
+        v.row("pr", ui.Box.row(0.0).with_w(.Fixed { pt: 38.0 }).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+            v.text("pct", "${pct}%", pct_st)
         }
     }
 }
@@ -709,6 +788,8 @@ pub fn slider<Msg: std.Clone>(
 }
 
 /// Obsidian Slate segmented control inside a dark capsule pill track.
+/// Uses explicit 18pt line-height (`trim_line_height: false`), 5pt vertical padding, and 28pt
+/// minimum segment height so descenders (`g`, `y`, `p`, `q`, `j`) are never clipped.
 pub fn segments<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -721,7 +802,7 @@ pub fn segments<Msg>(
         border_w: 1.0
         border: .Some(border())
         radius: 7.0
-        pad: ui.Insets.all(2.5)
+        pad: ui.Insets.all(3.0)
     })
     v.row(key, ui.Box.row(2.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(track_st)) { mut v =>
         for i in 0..labels.len() {
@@ -730,13 +811,20 @@ pub fn segments<Msg>(
                 bg: .Some(if (is_on) { sky_deep() } else { ui.Color.clear() })
                 hover_bg: .Some(if (is_on) { sky_bright() } else { card_hover() })
                 radius: 5.0
-                pad: ui.Insets.xy(10.0, 4.0)
+                pad: ui.Insets.xy(11.0, 5.0)
             })
             let txt_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, if (is_on) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                font: ui.Font {
+                    scale: 12.0 / 13.0
+                    face: if (is_on) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+                    size_pt: 12.0
+                    explicit_face: true
+                    line_height: 18.0
+                    trim_line_height: false
+                }
                 color: .Some(if (is_on) { white() } else { muted() })
             })
-            v.row_ix(i, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(seg_st)) { mut v =>
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug, min_h: 28.0, align: .Center, justify: .Center, style: seg_st }) { mut v =>
                 v.on_click(on_pick(i))
                 v.text("t", labels[i], txt_st)
             }
@@ -924,7 +1012,7 @@ pub fn safe_initials(name: str, max_chars: u64) -> str {
         at += std.num.max<u64>(d.len, 1u64)
         count += 1
     }
-    b.to_str() catch { _ => "?" }
+    b.to_str() ?? "?"
 }
 
 /// Circular brand-colored viewer avatar with UTF-8 safe initials.
@@ -1265,6 +1353,308 @@ pub fn folding_section<Msg: std.Clone>(
             well(mut v, "bd", .Fill, 8.0) { mut v =>
                 body(mut v)
             }
+        }
+    }
+}
+
+/// Centered Obsidian Slate empty-state panel (Go `EmptyState` parity).
+pub fn empty_state<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: IconKind,
+    title: str,
+    subtitle: str,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: 8.0
+        pad: ui.Insets.xy(20.0, 22.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 14.5 / 13.0
+            face: ui.FACE_SEMIBOLD
+            size_pt: 14.5
+            align: .Center
+            explicit_face: true
+            line_height: 20.0
+            trim_line_height: false
+        }
+        color: .Some(white())
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 12.0 / 13.0
+            face: ui.FACE_REGULAR
+            size_pt: 12.0
+            align: .Center
+            explicit_face: true
+            line_height: 17.5
+            trim_line_height: false
+        }
+        color: .Some(muted())
+    })
+    v.col(key, ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(box_st)) { mut v =>
+        draw_icon(mut v, "ic", icon, 26.0, muted())
+        if (!title.is_empty()) {
+            v.text("t", title, title_st)
+        }
+        if (!subtitle.is_empty()) {
+            v.text("s", subtitle, sub_st)
+        }
+    }
+}
+
+/// Centered Obsidian Slate empty-state panel with a primary action CTA button.
+pub fn empty_state_action<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: IconKind,
+    title: str,
+    subtitle: str,
+    action_label: str,
+    move on_action: Msg,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: 8.0
+        pad: ui.Insets.xy(20.0, 22.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 14.5 / 13.0
+            face: ui.FACE_SEMIBOLD
+            size_pt: 14.5
+            align: .Center
+            explicit_face: true
+            line_height: 20.0
+            trim_line_height: false
+        }
+        color: .Some(white())
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 12.0 / 13.0
+            face: ui.FACE_REGULAR
+            size_pt: 12.0
+            align: .Center
+            explicit_face: true
+            line_height: 17.5
+            trim_line_height: false
+        }
+        color: .Some(muted())
+    })
+    v.col(key, ui.Box.col(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(box_st)) { mut v =>
+        draw_icon(mut v, "ic", icon, 26.0, muted())
+        if (!title.is_empty()) {
+            v.text("t", title, title_st)
+        }
+        if (!subtitle.is_empty()) {
+            v.text("s", subtitle, sub_st)
+        }
+        if (!action_label.is_empty()) {
+            btn(mut v, "act", action_label, .Primary, .None, false, move on_action)
+        }
+    }
+}
+
+/// Elevated Obsidian Slate metric summary card with colored left accent bar (Go `StatTile` parity).
+/// Optional `subtext` defaults to `""` so 5-arg `stat_tile(mut v, key, label, value, accent_col)`
+/// and 6-arg calls both work seamlessly.
+pub fn stat_tile<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    accent_col: ui.Color,
+    subtext: str = "",
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(surface())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(accent_col)
+        radius: 2.0
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 11.5 / 13.0
+            face: ui.FACE_SEMIBOLD
+            size_pt: 11.5
+            explicit_face: true
+            line_height: 16.0
+            trim_line_height: false
+        }
+        color: .Some(muted())
+    })
+    let val_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 19.0 / 13.0
+            face: ui.FACE_BOLD
+            size_pt: 19.0
+            explicit_face: true
+            line_height: 24.0
+            trim_line_height: false
+            tabular_digits: true
+        }
+        color: .Some(white())
+    })
+    let sub_st = st_muted(mut v)
+    let bar_h: f32 = if (subtext.is_empty()) { 34.0 } else { 46.0 }
+    v.row(key, ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(card_st)) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: bar_h }, style: bar_st })
+        v.col("meta", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("lb", label, lbl_st)
+            v.text("val", value, val_st)
+            if (!subtext.is_empty()) {
+                v.text("sub", subtext, sub_st)
+            }
+        }
+    }
+}
+
+/// Obsidian Slate search input with leading Search icon, one-click Clear button, and trailing
+/// live match-count caption (Go `SearchBar` parity).
+pub fn search_bar_with_count<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    count_label: str,
+    on_change: |move str| -> Msg,
+) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.5)
+        color: .Some(white())
+    })
+    let cnt_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 11.5 / 13.0
+            face: ui.FACE_MEDIUM
+            size_pt: 11.5
+            explicit_face: true
+            line_height: 16.0
+            trim_line_height: false
+            tabular_digits: true
+        }
+        color: .Some(muted())
+    })
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("box", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+            draw_icon(mut v, "ic", .Search, 13.0, muted())
+            v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+            if (!value.is_empty()) {
+                btn(mut v, "clr", "", .Ghost, .Some(.X), false, on_change(""))
+            }
+        }
+        if (!count_label.is_empty()) {
+            v.text("cnt", count_label, cnt_st)
+        }
+    }
+}
+
+/// Compact collapsible group header row with chevron, title, and count pill (Go Bot Action Groups
+/// & collapsible settings sections parity).
+pub fn collapsible_group_header<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    count: u64,
+    expanded: bool,
+    move on_toggle: Msg,
+) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(if (expanded) { card_hover() } else { surface() })
+        hover_bg: .Some(card_hover())
+        border_w: 1.0
+        border: .Some(if (expanded) { sky_deep() } else { border_subtle() })
+        radius: 6.0
+        pad: ui.Insets.xy(9.0, 5.0)
+    })
+    let ttl_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 12.5 / 13.0
+            face: ui.FACE_SEMIBOLD
+            size_pt: 12.5
+            explicit_face: true
+            line_height: 18.0
+            trim_line_height: false
+        }
+        color: .Some(if (expanded) { white() } else { text_secondary() })
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 28.0, gap: 7.0, align: .Center, style: hdr_st }) { mut v =>
+        v.on_click(move on_toggle)
+        draw_icon(mut v, "ch", if (expanded) { .ChevronDown } else { .ChevronRight }, 12.5, if (expanded) { sky() } else { muted() })
+        v.text("t", title, ttl_st)
+        v.space()
+        badge(mut v, "cnt", "${count}", inset(), muted(), .Some(border()), true)
+    }
+}
+
+/// Masked secret / optional auth token input paired with Reveal/Hide, Generate/Rotate, Copy,
+/// and Clear controls (Go `AuthSecretControl` parity for OBS Overlays Auth Token & `/sb-ws`).
+pub fn secret_input_with_actions<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    revealed: bool,
+    w: ui.Sizing,
+    on_change: |move str| -> Msg,
+    move on_toggle_reveal: Msg,
+    move on_generate: Msg,
+    move on_copy: Msg,
+    move on_clear: Msg,
+) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.5)
+        color: .Some(white())
+    })
+    let mask_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 12.5 / 13.0
+            face: ui.FACE_REGULAR
+            size_pt: 12.5
+            explicit_face: true
+            line_height: 18.0
+            trim_line_height: false
+        }
+        color: .Some(text_secondary())
+    })
+    let has_val = !value.is_empty()
+    v.row(key, ui.Box.row(6.0).with_w(w).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("inp", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+            if (has_val && !revealed) {
+                v.text("msk", "••••••••••••  (Stored securely)", mask_st)
+                v.space()
+                btn(mut v, "rev", "Reveal", .Ghost, .None, false, on_toggle_reveal.clone())
+            } else {
+                v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+                if (has_val) {
+                    btn(mut v, "hid", "Hide", .Ghost, .None, false, on_toggle_reveal.clone())
+                }
+            }
+        }
+        btn(mut v, "gen", if (has_val) { "Rotate" } else { "Generate" }, .Secondary, .Some(.Refresh), false, on_generate.clone())
+        if (has_val) {
+            btn(mut v, "cpy", "Copy", .Secondary, .Some(.Copy), false, on_copy.clone())
+            btn(mut v, "clr", "Clear", .Ghost, .Some(.Trash), false, on_clear.clone())
         }
     }
 }
