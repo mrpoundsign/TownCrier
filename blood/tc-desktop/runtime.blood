@@ -112,7 +112,13 @@ pub enum RuntimeCmd {
     StopPlugin(str)
     DispatchPluginUiAction { plugin_id: str, action_id: str, payload_json: str }
     InvokePluginOverlayAction { plugin_uuid: str, widget_id: str, action_key: str, values_json: str }
-    NotifyPluginOverlayStyle { plugin_uuid: str, widget_id: str, style_json: str }
+    NotifyPluginOverlayStyle {
+        plugin_uuid: str
+        widget_id: str
+        values_json: str
+        custom_css: str
+        use_host_theme: bool
+    }
     RunCSharpScript { script_id: str, name: str, code: str, compile_only: bool }
     ApplyWindowsShellConfig { enable_tray: bool, panic_spec: str, mode_spec: str }
     CopyToClipboard(str)
@@ -209,6 +215,7 @@ pub enum BackendEvent {
         open_modal: bool = false
     }
     PluginUiPatched { plugin_id: str, revision: u64, nodes: Vec<tc_proto.UINode> }
+    PluginSaveFile { plugin_id: str, default_filename: str, data: Vec<u8>, mime_type: str }
     PluginOverlayBroadcast { plugin_uuid: str, event_name: str, payload_json: str }
     PluginOverlayAssetLoaded { plugin_uuid: str, asset_path: str, content_type: str, body: Vec<u8> }
     PluginMainTabsUpdated { plugin_id: str, tabs: Vec<(str, str)> }

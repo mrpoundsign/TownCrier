@@ -1002,6 +1002,9 @@ pub struct DesktopState {
     pub avatar_textures: Map<str, ui.ImageId> = Map.new()
     pub pending_avatar_uploads: Vec<(str, Vec<u8>)> = []
     pub pending_avatar_clear: bool = false
+    pub plugin_image_textures: Map<str, (ui.ImageId, u32, u32, str)> = Map.new()
+    pub pending_plugin_image_uploads: Vec<(str, Vec<u8>, u32, u32, str)> = []
+    pub pending_plugin_image_releases: Vec<ui.ImageId> = []
     pub avatar_cache_files: u64 = 0u64
     pub avatar_cache_bytes: u64 = 0u64
     // Wave 3A: EventLog / STT logging & UI filters
@@ -2999,6 +3002,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             if (revision > 0u64) {
                 s.plugin_ui_revisions.insert(plugin_id.clone(), revision)
             }
+            enqueue_plugin_ui_images(mut s, plugin_id, nodes.view_of())
             s.plugin_ui_nodes.insert(plugin_id.clone(), nodes.clone())
             let col_opt: Option<u64> = try { .Some(plugin_id.find(":")?) } catch { NotFound { .. } => .None }
             if (col_opt is .Some(ci)) {
@@ -3006,6 +3010,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
                 s.plugin_ui_nodes.insert(base_pid, nodes)
             }
         }
+        .PluginSaveFile { .. } => ()
         .PluginOverlayBroadcast { plugin_uuid, event_name, payload_json } => {
             let _ = plugin_uuid
             let _ = event_name
@@ -3098,6 +3103,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             if (!running) {
                 let _ = s.plugin_running_sha.remove(plugin_id)
                 reset_plugin_ui_revisions_for(mut s, plugin_id)
+                release_plugin_image_textures_for(mut s, plugin_id)
             }
             toast(mut s, detail, !running && detail != "Stopped")
         }
@@ -4605,44 +4611,39 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             toast(mut s, "Reset Voice Subtitles Style to default.", false)
         }
         .SetPluginWidgetStyleVal { storage_key, field_key, val } => {
-            let cur = s.plugin_overlay_styles.lookup(storage_key) ?? tc_ws.PluginOverlayStyle {}
+            let cur = effective_plugin_widget_style(s, storage_key)
             cur.values.insert(field_key, val)
-            let sj = std.json.encode(cur)
-            s.plugin_overlay_styles.insert(storage_key.clone(), cur)
-            notify_plugin_style_change(mut s, storage_key, sj)
+            s.plugin_overlay_styles.insert(storage_key.clone(), cur.clone())
+            notify_plugin_style_change(mut s, storage_key, cur)
             mark_dirty(mut s)
         }
         .TogglePluginWidgetStyleFlag { storage_key, flag } => {
-            let cur = s.plugin_overlay_styles.lookup(storage_key) ?? tc_ws.PluginOverlayStyle {}
+            let cur = effective_plugin_widget_style(s, storage_key)
             if (flag == "use_host_theme") { cur.use_host_theme = !cur.use_host_theme }
             else if (flag == "hide_card_borders") { cur.hide_card_borders = !cur.hide_card_borders }
-            let sj = std.json.encode(cur)
-            s.plugin_overlay_styles.insert(storage_key.clone(), cur)
-            notify_plugin_style_change(mut s, storage_key, sj)
+            s.plugin_overlay_styles.insert(storage_key.clone(), cur.clone())
+            notify_plugin_style_change(mut s, storage_key, cur)
             mark_dirty(mut s)
         }
         .SetPluginWidgetCustomCss { storage_key, css } => {
-            let cur = s.plugin_overlay_styles.lookup(storage_key) ?? tc_ws.PluginOverlayStyle {}
+            let cur = effective_plugin_widget_style(s, storage_key)
             cur.custom_css = css
-            let sj = std.json.encode(cur)
-            s.plugin_overlay_styles.insert(storage_key.clone(), cur)
-            notify_plugin_style_change(mut s, storage_key, sj)
+            s.plugin_overlay_styles.insert(storage_key.clone(), cur.clone())
+            notify_plugin_style_change(mut s, storage_key, cur)
             mark_dirty(mut s)
         }
         .ResetPluginWidgetStyle(storage_key) => {
             let _ = s.plugin_overlay_styles.remove(storage_key)
             rebuild_plugin_overlay_widgets(mut s)
-            notify_plugin_style_change(mut s, storage_key, "{}")
+            let def_st = effective_plugin_widget_style(s, storage_key)
+            notify_plugin_style_change(mut s, storage_key, def_st)
             mark_dirty(mut s)
             toast(mut s, "Reset plugin widget style to defaults.", false)
         }
         .InvokePluginWidgetAction { plugin_uuid, widget_id, action_key } => {
             let skey = tc_ws.plugin_style_storage_key(plugin_uuid, widget_id)
-            let vals_j = if (s.plugin_overlay_styles.get_view(skey) is .Some(ps)) {
-                std.json.encode(ps.values.clone())
-            } else {
-                "{}"
-            }
+            let eff = effective_plugin_widget_style(s, skey)
+            let vals_j = std.json.encode(eff.values.clone())
             emit_cmd(mut s, .InvokePluginOverlayAction {
                 plugin_uuid: plugin_uuid, widget_id: widget_id, action_key: action_key, values_json: vals_j
             })
@@ -4826,6 +4827,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let _ = s.plugin_starting.remove(pid)
                 let _ = s.plugin_running_sha.remove(pid)
                 reset_plugin_ui_revisions_for(mut s, pid)
+                release_plugin_image_textures_for(mut s, pid)
                 emit_cmd(mut s, .StopPlugin(pid))
             }
         }
@@ -5713,11 +5715,10 @@ fn apply_color_picker_target(mut s: DesktopState, hex: str) {
         if (sep_opt is .Some(si)) {
             let skey = rest[0u64..si].clone()
             let fkey = rest[(si + 2u64)..rest.len()].clone()
-            let cur = s.plugin_overlay_styles.lookup(skey) ?? tc_ws.PluginOverlayStyle {}
+            let cur = effective_plugin_widget_style(s, skey)
             cur.values.insert(fkey, hex.clone())
-            let sj = std.json.encode(cur)
-            s.plugin_overlay_styles.insert(skey.clone(), cur)
-            notify_plugin_style_change(mut s, skey, sj)
+            s.plugin_overlay_styles.insert(skey.clone(), cur.clone())
+            notify_plugin_style_change(mut s, skey, cur)
         }
     } else {
         apply_overlay_style_color(mut s, f, hex)
@@ -5917,8 +5918,248 @@ fn reset_plugin_ui_revisions_for(mut s: DesktopState, plugin_id: str) {
     for k in rm_keys { let _ = s.plugin_ui_revisions.remove(k) }
 }
 
+pub const MAX_PLUGIN_IMAGE_DIM: u32 = 4096u32
+pub const MAX_PLUGIN_IMAGE_PIXELS: u64 = 4096u64 * 4096u64
+pub const MAX_PLUGIN_IMAGE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+pub fn plugin_image_texture_key(plugin_id: str, view_id: str, node_id: str) -> str {
+    "${plugin_id}:${view_id}:${node_id}"
+}
+
+fn plugin_bytes_sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let tbl = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(tbl.byte(((b >> 4) & 0x0Fu8).to_u64()))
+        out.push_byte(tbl.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+fn collect_plugin_ui_images(
+    mut s: DesktopState,
+    base_pid: str,
+    view_id: str,
+    nodes: [tc_proto.UINode],
+    depth: u64,
+    mut active_keys: Set<str>,
+) {
+    if (depth >= 24u64) { return }
+    for idx in 0..nodes.len() {
+        let nd = nodes[idx]
+        if (nd.widget is .Image(img)) {
+            if (img.data.len() > 0u64 && img.data.len() <= MAX_PLUGIN_IMAGE_BYTES) {
+                let nid = if (!nd.id.is_empty()) {
+                    nd.id.clone()
+                } else if (!nd.key.is_empty()) {
+                    nd.key.clone()
+                } else {
+                    "n${idx}"
+                }
+                let tex_key = plugin_image_texture_key(base_pid, view_id, nid)
+                let hash = plugin_bytes_sha256_hex(img.data.view_of())
+                let already_uploaded = match (s.plugin_image_textures.get_view(tex_key)) {
+                    .Some(entry) => entry.3 == hash
+                    .None => false
+                }
+                let already_pending = false
+                for pi in 0..s.pending_plugin_image_uploads.len() {
+                    if (s.pending_plugin_image_uploads[pi].0 == tex_key) {
+                        if (s.pending_plugin_image_uploads[pi].4 == hash) {
+                            already_pending = true
+                        }
+                    }
+                }
+                if (already_uploaded || already_pending) {
+                    let _ = active_keys.insert(tex_key)
+                } else {
+                    let caps = image.Caps { max_pixels: MAX_PLUGIN_IMAGE_PIXELS }
+                    let dec_opt: Option<image.Image> = try {
+                        .Some(image.decode(img.data.view_of(), caps)?)
+                    } catch { _ => .None }
+                    if (dec_opt is .Some(decoded)) {
+                        let expect_bytes = decoded.w.to_u64() * decoded.h.to_u64() * 4u64
+                        if (decoded.w > 0u32 && decoded.h > 0u32 && decoded.w <= MAX_PLUGIN_IMAGE_DIM && decoded.h <= MAX_PLUGIN_IMAGE_DIM && decoded.pixels.len() == expect_bytes) {
+                            let _ = active_keys.insert(tex_key.clone())
+                            let replaced = false
+                            for pi in 0..s.pending_plugin_image_uploads.len() {
+                                if (s.pending_plugin_image_uploads[pi].0 == tex_key) {
+                                    s.pending_plugin_image_uploads[pi] = (tex_key.clone(), decoded.pixels.clone(), decoded.w, decoded.h, hash.clone())
+                                    replaced = true
+                                    break
+                                }
+                            }
+                            if (!replaced) {
+                                s.pending_plugin_image_uploads.push((tex_key, decoded.pixels, decoded.w, decoded.h, hash))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (nd.children.len() > 0u64) {
+            collect_plugin_ui_images(mut s, base_pid, view_id, nd.children.view_of(), depth + 1u64, mut active_keys)
+        }
+    }
+}
+
+pub fn enqueue_plugin_ui_images(mut s: DesktopState, plugin_view_id: str, nodes: [tc_proto.UINode]) {
+    let col_opt: Option<u64> = try { .Some(plugin_view_id.find(":")?) } catch { NotFound { .. } => .None }
+    let (base_pid, view_id) = match (col_opt) {
+        .Some(ci) => (plugin_view_id[0u64..ci].clone(), plugin_view_id[(ci + 1u64)..plugin_view_id.len()].clone())
+        .None => (plugin_view_id.clone(), "")
+    }
+    let active_keys: Set<str> = Set.new()
+    collect_plugin_ui_images(mut s, base_pid, view_id, nodes, 0u64, mut active_keys)
+    // Release any previously uploaded image textures for this same (plugin, view) no longer present in the view tree
+    let view_pfx = "${base_pid}:${view_id}:"
+    let stale_keys: Vec<str> = []
+    for k in s.plugin_image_textures.keys_view() {
+        if (k.starts_with(view_pfx) && !active_keys.contains(k)) {
+            stale_keys.push(k.clone())
+        }
+    }
+    for k in stale_keys {
+        if (s.plugin_image_textures.remove(k) is .Some(entry)) {
+            if (!entry.0.is_none()) {
+                s.pending_plugin_image_releases.push(entry.0)
+            }
+        }
+    }
+    if (s.pending_plugin_image_uploads.len() > 0u64) {
+        let kept: Vec<(str, Vec<u8>, u32, u32, str)> = []
+        for item in s.pending_plugin_image_uploads {
+            if (!item.0.starts_with(view_pfx) || active_keys.contains(item.0)) {
+                kept.push(item.clone())
+            }
+        }
+        s.pending_plugin_image_uploads = kept
+    }
+}
+
+pub fn release_plugin_image_textures_for(mut s: DesktopState, plugin_id: str) {
+    let pfx = "${plugin_id}:"
+    let rm_keys: Vec<str> = []
+    for k in s.plugin_image_textures.keys_view() {
+        if (k.starts_with(pfx)) {
+            rm_keys.push(k.clone())
+        }
+    }
+    for k in rm_keys {
+        if (s.plugin_image_textures.remove(k) is .Some(entry)) {
+            if (!entry.0.is_none()) {
+                s.pending_plugin_image_releases.push(entry.0)
+            }
+        }
+    }
+    if (s.pending_plugin_image_uploads.len() > 0u64) {
+        let kept: Vec<(str, Vec<u8>, u32, u32, str)> = []
+        for item in s.pending_plugin_image_uploads {
+            if (!item.0.starts_with(pfx)) {
+                kept.push(item.clone())
+            }
+        }
+        s.pending_plugin_image_uploads = kept
+    }
+}
+
+fn push_unique_ci(mut dst: Vec<str>, mut seen: Set<str>, raw: str) {
+    let v = raw.trim()
+    if (v.is_empty()) { return }
+    let low = std.text.ascii_lower_str(v)
+    if (!seen.contains(low)) {
+        let _ = seen.insert(low)
+        dst.push(v)
+    }
+}
+
+pub fn build_plugin_host_config(s: DesktopState) -> PluginHostConfigSnapshot {
+    let prefixes: Vec<str> = []
+    let seen_p: Set<str> = Set.new()
+    push_unique_ci(mut prefixes, mut seen_p, "!")
+    let broadcasters: Vec<str> = []
+    let seen_br: Set<str> = Set.new()
+    for p in s.platforms {
+        push_unique_ci(mut prefixes, mut seen_p, p.read_prefix)
+        push_unique_ci(mut broadcasters, mut seen_br, p.username)
+        let ch = p.channel.trim()
+        let ch_low = std.text.ascii_lower_str(ch)
+        if (!ch.is_empty() && !ch_low.starts_with("http://") && !ch_low.starts_with("https://") && !ch_low.starts_with("ws://") && !ch_low.starts_with("wss://")) {
+            let clean_ch = if (ch.starts_with("#") || ch.starts_with("@")) { ch[1u64..ch.len()].trim() } else { ch }
+            push_unique_ci(mut broadcasters, mut seen_br, clean_ch)
+        }
+    }
+
+    let triggers: Vec<str> = []
+    let seen_t: Set<str> = Set.new()
+    for cmd in s.session.bot_engine.commands {
+        push_unique_ci(mut triggers, mut seen_t, cmd.trigger)
+    }
+
+    let custom_bots: Vec<str> = []
+    let seen_cb: Set<str> = Set.new()
+    for cb in s.session.config.bots.custom_bots {
+        push_unique_ci(mut custom_bots, mut seen_cb, cb)
+    }
+
+    let ignored_bots: Vec<str> = []
+    let seen_ib: Set<str> = Set.new()
+    push_unique_ci(mut ignored_bots, mut seen_ib, s.twitch_bot_username)
+
+    let viewer_nicknames: Map<str, str> = Map.new()
+    let bare_nick: Map<str, str> = Map.new()
+    let bare_conflict: Set<str> = Set.new()
+    for vw in s.viewers {
+        let nick_raw = vw.spoken_nickname.trim()
+        while (nick_raw.starts_with("@")) {
+            nick_raw = nick_raw[1u64..nick_raw.len()].trim()
+        }
+        if (nick_raw.is_empty()) { continue }
+        let plat = std.text.ascii_lower_str(vw.platform.trim())
+        let handle = std.text.ascii_lower_str(vw.user.trim())
+        if (handle.starts_with("@")) { handle = handle[1u64..handle.len()].trim() }
+        if (handle.is_empty()) { continue }
+        if (!plat.is_empty()) {
+            let qual = "${plat}:${handle}"
+            if (!viewer_nicknames.contains(qual)) {
+                viewer_nicknames.insert(qual, nick_raw.clone())
+            }
+        }
+        if (bare_nick.lookup(handle) is .Some(prev)) {
+            if (prev != nick_raw) {
+                let _ = bare_conflict.insert(handle)
+            }
+        } else {
+            bare_nick.insert(handle, nick_raw)
+        }
+    }
+    for handle in bare_nick.keys_view() {
+        if (!bare_conflict.contains(handle)) {
+            if (bare_nick.lookup(handle) is .Some(nk)) {
+                viewer_nicknames.insert(handle.clone(), nk)
+            }
+        }
+    }
+
+    PluginHostConfigSnapshot {
+        chat_filter_ignored_prefixes: prefixes
+        chat_filter_bot_command_triggers: triggers
+        chat_filter_custom_bots: custom_bots
+        chat_filter_broadcaster_accounts: broadcasters
+        chat_filter_viewer_nicknames: viewer_nicknames
+        chat_filter_blocked_words: s.session.config.base.global_chat_rules.blocked_words.clone()
+        chat_filter_ignored_bots: ignored_bots
+        chat_filter_skip_commands: false
+        chat_filter_ignore_bots: s.session.config.bots.ignore_known_bots
+        overlay_theme: tc_ws.resolve_host_theme_vars(s.overlay_chat_tts_style)
+    }
+}
+
 fn clear_plugin_ui_state_for(mut s: DesktopState, plugin_id: str) {
     reset_plugin_ui_revisions_for(mut s, plugin_id)
+    release_plugin_image_textures_for(mut s, plugin_id)
     let pfx = "${plugin_id}:"
     let rm_nodes: Vec<str> = []
     for k in s.plugin_ui_nodes.keys_view() {
@@ -6021,12 +6262,46 @@ fn rebuild_plugin_overlay_widgets(mut s: DesktopState) {
     s.unified_layout = tc_ws.normalize_unified_layout(s.unified_layout, s.plugin_overlay_widgets.view_of())
 }
 
-fn notify_plugin_style_change(mut s: DesktopState, storage_key: str, style_json: str) {
+fn effective_plugin_widget_style(s: DesktopState, storage_key: str) -> tc_ws.PluginOverlayStyle {
+    let base = tc_ws.PluginOverlayStyle {}
+    for pw in s.plugin_overlay_widgets {
+        if (tc_ws.plugin_style_storage_key(pw.plugin_uuid, pw.widget_id) == storage_key) {
+            for k in pw.style.values.keys_view() {
+                if (pw.style.values.lookup(k) is .Some(v)) {
+                    base.values.insert(k.clone(), v)
+                }
+            }
+            base.custom_css = pw.style.custom_css.clone()
+            base.use_host_theme = pw.style.use_host_theme
+            base.hide_card_borders = pw.style.hide_card_borders
+            break
+        }
+    }
+    if (s.plugin_overlay_styles.get_view(storage_key) is .Some(saved)) {
+        for k in saved.values.keys_view() {
+            if (saved.values.lookup(k) is .Some(v)) {
+                base.values.insert(k.clone(), v)
+            }
+        }
+        base.custom_css = saved.custom_css.clone()
+        base.use_host_theme = saved.use_host_theme
+        base.hide_card_borders = saved.hide_card_borders
+    }
+    base
+}
+
+fn notify_plugin_style_change(mut s: DesktopState, storage_key: str, pst: tc_ws.PluginOverlayStyle) {
     let col_opt: Option<u64> = try { .Some(storage_key.find(":")?) } catch { NotFound { .. } => .None }
     let .Some(ci) = col_opt else { return }
     let puuid = storage_key[0u64..ci].clone()
     let wid = storage_key[(ci + 1u64)..storage_key.len()].clone()
-    emit_cmd(mut s, .NotifyPluginOverlayStyle { plugin_uuid: puuid, widget_id: wid, style_json: style_json.clone() })
+    emit_cmd(mut s, .NotifyPluginOverlayStyle {
+        plugin_uuid: puuid
+        widget_id: wid
+        values_json: std.json.encode(pst.values.clone())
+        custom_css: pst.custom_css.clone()
+        use_host_theme: pst.use_host_theme
+    })
 }
 
 fn snap_stage_val(v: f64, snap_grid: bool) -> f64 {
@@ -6194,6 +6469,17 @@ fn apply_overlay_style_color(mut s: DesktopState, field: str, hex: str) {
             else if (cat == "act") { cols.actionable = hx }
             else if (cat == "mod") { cols.mod_color = hx }
             s.overlay_chat_tts_style.platform_event_colors.insert(plat, cols)
+        }
+    } else if (field.starts_with("pw:")) {
+        let rest = field[3u64..field.len()].clone()
+        let sep_opt: Option<u64> = try { .Some(rest.find("::")?) } catch { NotFound { .. } => .None }
+        if (sep_opt is .Some(si)) {
+            let skey = rest[0u64..si].clone()
+            let fkey = rest[(si + 2u64)..rest.len()].clone()
+            let cur = effective_plugin_widget_style(s, skey)
+            cur.values.insert(fkey, hx)
+            s.plugin_overlay_styles.insert(skey.clone(), cur.clone())
+            notify_plugin_style_change(mut s, skey, cur)
         }
     }
 }
@@ -6725,4 +7011,133 @@ test "plugin platform filtering, auto-start, user_stopped guard, manifest metada
         nodes: [tc_proto.UINode { id: "n1", key: "n1", kind: "text", label: "rev4-stale" }]
     })
     assert s.plugin_ui_nodes.lookup("com.github.mrpoundsign.wordcloud:main") is .Some(vc) && vc[0].label == "rev5-refresh"
+}
+
+test "phase 5b plugin host config, widget style notifications, and GPU image decode/dedup/release" {
+    let s = DesktopState.demo()
+    s.is_live = true
+    s.platforms[0].channel = "#mrpoundsign"
+    s.platforms[0].username = "mrpoundsign"
+    s.platforms[0].read_prefix = "!tts"
+    s.twitch_bot_username = "towncrier_bot"
+    s.session.config.bots.custom_bots = ["Nightbot", "streamelements"]
+    s.session.config.base.global_chat_rules.blocked_words = ["spamword"]
+    s.viewers = [
+        ViewerRow { user: "Alice", platform: "twitch", voice: "af_heart", spoken_nickname: "Ally" }
+        ViewerRow { user: "Bob", platform: "twitch", voice: "af_heart", spoken_nickname: "BobbyT" }
+        ViewerRow { user: "Bob", platform: "youtube", voice: "af_heart", spoken_nickname: "BobbyY" }
+    ]
+    s.overlay_chat_tts_style.name_color = "#22d3ee"
+
+    // 1. Host config snapshot maps filter rules, viewer nicknames (with conflict handling), and --tc-* theme vars
+    let cfg = build_plugin_host_config(s)
+    assert cfg.chat_filter_ignored_prefixes.contains("!") && cfg.chat_filter_ignored_prefixes.contains("!tts")
+    assert cfg.chat_filter_bot_command_triggers.contains("!so")
+    assert cfg.chat_filter_custom_bots.contains("Nightbot")
+    assert cfg.chat_filter_ignored_bots.contains("towncrier_bot")
+    assert cfg.chat_filter_broadcaster_accounts.contains("mrpoundsign")
+    assert cfg.chat_filter_blocked_words.contains("spamword")
+    assert cfg.chat_filter_viewer_nicknames.lookup("twitch:alice") == .Some("Ally")
+    assert cfg.chat_filter_viewer_nicknames.lookup("alice") == .Some("Ally")
+    assert cfg.chat_filter_viewer_nicknames.lookup("twitch:bob") == .Some("BobbyT")
+    assert cfg.chat_filter_viewer_nicknames.lookup("youtube:bob") == .Some("BobbyY")
+    assert cfg.chat_filter_viewer_nicknames.lookup("bob") is .None
+    assert cfg.overlay_theme.lookup("--tc-accent") == .Some("#22d3ee")
+    assert cfg.overlay_theme.lookup("--tc-bg") is .Some(_)
+
+    // 2. Plugin widget style updates emit structured values_json, custom_css, and use_host_theme
+    let defaults: Map<str, str> = Map.new()
+    defaults.insert("cup_shape", "mason_jar")
+    s.plugin_overlay_widgets = [
+        tc_ws.PluginOverlayWidget {
+            key: "plugin:com.test.jar:jar"
+            plugin_uuid: "com.test.jar"
+            widget_id: "jar"
+            name: "Stream Jar"
+            style: tc_ws.PluginOverlayStyle { values: defaults, custom_css: "", use_host_theme: false }
+        }
+    ]
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.pending_cmds.clear()
+    apply_msg(mut s, .SetPluginWidgetStyleVal { storage_key: "com.test.jar:jar", field_key: "gravity", val: "1.5" }, mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    if (s.pending_cmds[0] is .NotifyPluginOverlayStyle { plugin_uuid, widget_id, values_json, custom_css, use_host_theme }) {
+        assert plugin_uuid == "com.test.jar" && widget_id == "jar"
+        assert values_json.contains("mason_jar") && values_json.contains("1.5")
+        assert custom_css.is_empty() && !use_host_theme
+    } else {
+        assert false
+    }
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .TogglePluginWidgetStyleFlag { storage_key: "com.test.jar:jar", flag: "use_host_theme" }, mut cmds)
+    if (s.pending_cmds[0] is .NotifyPluginOverlayStyle { use_host_theme, .. }) {
+        assert use_host_theme
+    } else {
+        assert false
+    }
+
+    // 3. Word Cloud PNG ImageNode decodes to RGBA8, deduplicates by SHA-256 hash, updates on change, and releases on clear/stop
+    let png1 = image.png_encode(image.Image {
+        w: 2u32, h: 2u32
+        pixels: [
+            255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+        ]
+    })?
+    let png2 = image.png_encode(image.Image {
+        w: 4u32, h: 2u32
+        pixels: Vec.filled(4u64 * 2u64 * 4u64, 128u8)
+    })?
+
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 1u64
+        nodes: [
+            tc_proto.UINode.vbox("root", [
+                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png1.clone(), width: 760.0, height: 400.0 }) }
+            ])
+        ]
+    })
+    assert s.pending_plugin_image_uploads.len() == 1u64
+    let up1 = s.pending_plugin_image_uploads[0].clone()
+    assert up1.0 == "com.github.mrpoundsign.wordcloud:main:live_img" && up1.2 == 2u32 && up1.3 == 2u32 && up1.1.len() == 16u64
+
+    // Simulate GPU upload in render loop
+    s.pending_plugin_image_uploads.clear()
+    s.plugin_image_textures.insert(up1.0.clone(), (ui.ImageId { raw: 42u32 }, up1.2, up1.3, up1.4.clone()))
+
+    // Re-patching identical PNG bytes skips re-decoding / re-uploading
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 2u64
+        nodes: [
+            tc_proto.UINode.vbox("root", [
+                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png1, width: 760.0, height: 400.0 }) }
+            ])
+        ]
+    })
+    assert s.pending_plugin_image_uploads.len() == 0u64
+
+    // Patching changed PNG bytes queues an updated upload
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 3u64
+        nodes: [
+            tc_proto.UINode.vbox("root", [
+                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png2, width: 760.0, height: 400.0 }) }
+            ])
+        ]
+    })
+    assert s.pending_plugin_image_uploads.len() == 1u64 && s.pending_plugin_image_uploads[0].2 == 4u32
+
+    // Stopping plugin releases GPU textures and drops pending uploads
+    apply_backend_event(mut s, .PluginRuntimeStatus {
+        plugin_id: "com.github.mrpoundsign.wordcloud"
+        running: false
+        detail: "Stopped"
+    })
+    assert s.plugin_image_textures.len() == 0u64
+    assert s.pending_plugin_image_uploads.len() == 0u64
+    assert s.pending_plugin_image_releases.len() == 1u64 && s.pending_plugin_image_releases[0].raw == 42u32
 }

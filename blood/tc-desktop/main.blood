@@ -990,6 +990,81 @@ fn run_twitch_smoke(channel: str) -> u8 needs {
     }
 }
 
+@derive(Eq, Show)
+pub struct SaveFileDialogJob {
+    pub plugin_id: str
+    pub default_filename: str
+    pub data: Vec<u8>
+    pub mime_type: str
+}
+
+pub fn execute_plugin_save_file(
+    exports_dir: str,
+    job: SaveFileDialogJob,
+) -> Option<(str, bool)> needs { std.sys.Fs, tc_sherpa.WinAudioSys } {
+    match (tc_sherpa.win_save_file_dialog(job.default_filename, job.mime_type)) {
+        .Chosen(path) => {
+            ensure_parent_dir(path)
+            let wr: Result<(), str> = try {
+                std.sys.Fs.write_atomic(path, job.data.view_of())?
+                .Ok(())
+            } catch {
+                e => .Err("${e}")
+            }
+            match (wr) {
+                .Ok(()) => .Some(("Saved ${path}", false))
+                .Err(e) => .Some(("Save failed (${path}): ${e}", true))
+            }
+        }
+        .Cancelled => .None
+        .Unavailable => {
+            let safe_raw = tc_pluginhost.sanitize_export_segment(job.default_filename, "export.bin")
+            let safe_name = safe_raw.replace("..", "_")
+            let dir = if (exports_dir.trim().is_empty()) { "." } else { exports_dir.trim() }
+            let mk_ok: Result<(), str> = try {
+                std.sys.Fs.make_dir_all(dir)?
+                .Ok(())
+            } catch {
+                e => .Err("${e}")
+            }
+            if (mk_ok is .Err(e)) {
+                return .Some(("Save failed (${dir}): ${e}", true))
+            }
+            let out_path = std.path.join(dir, safe_name)
+            let wr: Result<(), str> = try {
+                std.sys.Fs.write_atomic(out_path, job.data.view_of())?
+                .Ok(())
+            } catch {
+                e => .Err("${e}")
+            }
+            match (wr) {
+                .Ok(()) => .Some(("Saved to ${out_path}", false))
+                .Err(e) => .Some(("Save failed (${out_path}): ${e}", true))
+            }
+        }
+    }
+}
+
+fn run_save_file_dialog_worker(
+    exports_dir: str,
+    job_rx: std.sync.Channel<Option<SaveFileDialogJob>>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, tc_sherpa.WinAudioSys } {
+    while (!stop_flag.load(.Relaxed)) {
+        match (job_rx.try_recv()) {
+            .Ok(.Some(job)) => {
+                if (execute_plugin_save_file(exports_dir, job) is .Some((msg, is_err))) {
+                    push_toast(ev_tx, msg, is_err)
+                }
+            }
+            .Ok(.None) => break
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(25))
+            .Err(.Closed) => break
+        }
+    }
+}
+
 fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs {
     ui.WindowHost, std.sys.Fs, std.sys.Stdio,
 } {
@@ -1197,6 +1272,8 @@ pub fn main() -> u8 {
         let db_tx = db_ch.sink()
         let bp_ch = std.sync.Channel.new<BotPluginCmd>(64)
         let bp_tx = bp_ch.sink()
+        let save_dlg_ch = std.sync.Channel.new<Option<SaveFileDialogJob>>(16)
+        let save_dlg_tx = save_dlg_ch.sink()
         let plugin_meta_ch = std.sync.Channel.new<PluginManifestLoaded>(32)
         let plugin_meta_tx = plugin_meta_ch.sink()
         let job_ch = std.sync.Channel.new<AudioJob>(64)
@@ -1362,6 +1439,9 @@ pub fn main() -> u8 {
             }
         }
 
+        let init_plugin_host_cfg = build_plugin_host_config(s)
+        let last_plugin_host_cfg_shared = std.sync.Shared.new_mutex(init_plugin_host_cfg.clone())
+
         scope {
             let audio_task = fork {
                 let a_ev = std.sync.Sink.share(ev_tx)
@@ -1408,9 +1488,31 @@ pub fn main() -> u8 {
             let bp_task = fork {
                 let bp_ev = std.sync.Sink.share(ev_tx)
                 let bp_meta = std.sync.Sink.share(plugin_meta_tx)
-                run_bot_plugin_worker(plugins_base_dir.clone(), plugin_kv_db_path.clone(), bp_ch, bp_ev, bp_meta, panic_flag, stop_flag)
+                let bp_srv = server_state.share()
+                let plugin_exports_dir = "${plugins_base_dir}/exports"
+                let plugin_settings_dir = "${plugins_base_dir}/settings"
+                run_bot_plugin_worker(
+                    plugins_base_dir.clone(),
+                    plugin_kv_db_path.clone(),
+                    init_cfg.events_db_path.clone(),
+                    plugin_exports_dir,
+                    plugin_settings_dir,
+                    init_plugin_host_cfg.clone(),
+                    bp_srv,
+                    bp_ch,
+                    bp_ev,
+                    bp_meta,
+                    panic_flag,
+                    stop_flag,
+                )
+                std.sync.Shared.release_mutex(move bp_srv)
                 std.sync.Sink.release(move bp_meta)
                 std.sync.Sink.release(move bp_ev)
+            }
+            let save_dlg_task = fork {
+                let sd_ev = std.sync.Sink.share(ev_tx)
+                run_save_file_dialog_worker(init_cfg.exports_dir.clone(), save_dlg_ch, sd_ev, stop_flag)
+                std.sync.Sink.release(move sd_ev)
             }
             let tts_task = fork {
                 let t_job = std.sync.Sink.share(job_tx)
@@ -1626,6 +1728,36 @@ pub fn main() -> u8 {
                             .None => ui.Window.upload_image(mut sh, rgba48.view_of(), sz, sz)
                         }
                         s.avatar_textures.insert(ak, next_id)
+                    }
+                    scene.invalidate()
+                }
+                if (s.pending_plugin_image_releases.len() > 0u64) {
+                    let releases = std.mem.take(mut s.pending_plugin_image_releases)
+                    for rid in releases {
+                        ui.Window.release_image(mut sh, rid)
+                    }
+                    scene.invalidate()
+                }
+                if (s.pending_plugin_image_uploads.len() > 0u64) {
+                    let p_uploads = std.mem.take(mut s.pending_plugin_image_uploads)
+                    for item in p_uploads {
+                        let pk = item.0.clone()
+                        let rgba = item.1
+                        let pw = item.2
+                        let ph = item.3
+                        let p_hash = item.4.clone()
+                        let next_id = match (s.plugin_image_textures.lookup(pk)) {
+                            .Some((prev_id, prev_w, prev_h, _prev_hash)) => {
+                                if (prev_w == pw && prev_h == ph && !prev_id.is_none()) {
+                                    ui.Window.replace_image(mut sh, prev_id, rgba.view_of(), pw.to_u64(), ph.to_u64())
+                                } else {
+                                    ui.Window.release_image(mut sh, prev_id)
+                                    ui.Window.upload_image(mut sh, rgba.view_of(), pw.to_u64(), ph.to_u64())
+                                }
+                            }
+                            .None => ui.Window.upload_image(mut sh, rgba.view_of(), pw.to_u64(), ph.to_u64())
+                        }
+                        s.plugin_image_textures.insert(pk, (next_id, pw, ph, p_hash))
                     }
                     scene.invalidate()
                 }
@@ -1944,8 +2076,14 @@ pub fn main() -> u8 {
                             .InvokePluginOverlayAction { plugin_uuid, widget_id, action_key, values_json } => {
                                 let _ = bp_tx.try_send(.InvokePluginOverlayAction { plugin_uuid: plugin_uuid.clone(), widget_id: widget_id.clone(), action_key: action_key.clone(), values_json: values_json.clone() })
                             }
-                            .NotifyPluginOverlayStyle { plugin_uuid, widget_id, style_json } => {
-                                let _ = bp_tx.try_send(.NotifyPluginOverlayStyle { plugin_uuid: plugin_uuid.clone(), widget_id: widget_id.clone(), style_json: style_json.clone() })
+                            .NotifyPluginOverlayStyle { plugin_uuid, widget_id, values_json, custom_css, use_host_theme } => {
+                                let _ = bp_tx.try_send(.NotifyPluginOverlayStyle {
+                                    plugin_uuid: plugin_uuid.clone()
+                                    widget_id: widget_id.clone()
+                                    values_json: values_json.clone()
+                                    custom_css: custom_css.clone()
+                                    use_host_theme: use_host_theme
+                                })
                             }
                             .RunCSharpScript { script_id, name, code, compile_only } => {
                                 let _ = bp_tx.try_send(.RunCSharpScript { script_id: script_id.clone(), name: name.clone(), code: code.clone(), compile_only: compile_only })
@@ -2088,6 +2226,14 @@ pub fn main() -> u8 {
                                     state.pending_avatar_uploads.clear()
                                     state.pending_avatar_clear = true
                                 }
+                                .PluginSaveFile { plugin_id, default_filename, data, mime_type } => {
+                                    let _ = save_dlg_tx.try_send(.Some(SaveFileDialogJob {
+                                        plugin_id: plugin_id
+                                        default_filename: default_filename
+                                        data: data
+                                        mime_type: mime_type
+                                    }))
+                                }
                                 other => {
                                     if (other is .IncomingChat { ev: chat_ev, .. }) {
                                         if (!chat_ev.moderated) {
@@ -2122,24 +2268,7 @@ pub fn main() -> u8 {
                                         let en = event_name.clone()
                                         let pj = payload_json.clone()
                                         std.sync.Shared.with_mutex(server_state) { mut st =>
-                                            st.plugin_rev += 1u64
-                                            let next_seq = st.plugin_rev
-                                            let item = tc_ws.PluginOverlayEventItem {
-                                                plugin_uuid: pu.clone()
-                                                event_name: en.clone()
-                                                payload_json: pj
-                                                seq: next_seq
-                                            }
-                                            let list: Vec<tc_ws.PluginOverlayEventItem> = []
-                                            if (st.plugin_events_cache.get_view(pu) is .Some(prev)) {
-                                                for old_it in prev {
-                                                    if (old_it.event_name != en) {
-                                                        list.push(old_it.clone())
-                                                    }
-                                                }
-                                            }
-                                            list.push(item)
-                                            st.plugin_events_cache.insert(pu, list)
+                                            tc_ws.record_plugin_overlay_event(mut st, pu, en, pj)
                                         }
                                     }
                                     apply_backend_event(mut state, move other)
@@ -2164,7 +2293,21 @@ pub fn main() -> u8 {
                     let _ = skip_epoch.fetch_add(1u64, .AcqRel)
                     if (use_win) { tc_sherpa.win_flush() }
                 }
-                if (!was_tick || had_cmds || got_inbound) { sync_server_state(server_state, state) }
+                if (!was_tick || had_cmds || got_inbound) {
+                    sync_server_state(server_state, state)
+                    let cur_ph_cfg = build_plugin_host_config(state)
+                    let ph_changed = std.sync.Shared.with_mutex(last_plugin_host_cfg_shared) { mut prev =>
+                        if (cur_ph_cfg != prev) {
+                            prev = cur_ph_cfg.clone()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (ph_changed) {
+                        let _ = bp_tx.try_send(.SyncHostConfig(cur_ph_cfg))
+                    }
+                }
                 if (was_tick) { cmds.after(std.time.millis(33), .Tick) }
                 move cmds
             }
@@ -2183,6 +2326,7 @@ pub fn main() -> u8 {
             let _ = cmd_tx.try_send(.Shutdown)
             let _ = db_tx.try_send(.Shutdown)
             let _ = bp_tx.try_send(.Shutdown)
+            let _ = save_dlg_tx.try_send(.None)
             let _ = avatar_cmd_tx.try_send(.Shutdown)
 
             let _ = std.tasks.Task.join_ok(move audio_task)
@@ -2190,6 +2334,7 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move stt_task)
             let _ = std.tasks.Task.join_ok(move db_task)
             let _ = std.tasks.Task.join_ok(move bp_task)
+            let _ = std.tasks.Task.join_ok(move save_dlg_task)
             let _ = std.tasks.Task.join_ok(move tts_task)
             let _ = std.tasks.Task.join_ok(move avatar_task)
             let _ = std.tasks.Task.join_ok(move http_task)
@@ -2206,9 +2351,18 @@ pub fn main() -> u8 {
             ui.Window.release_image(mut sh, id)
         }
         s.avatar_textures.clear()
+        s.plugin_image_textures.for_each { _k, entry =>
+            ui.Window.release_image(mut sh, entry.0)
+        }
+        s.plugin_image_textures.clear()
+        for rid in s.pending_plugin_image_releases {
+            ui.Window.release_image(mut sh, rid)
+        }
+        s.pending_plugin_image_releases.clear()
         std.sync.Sink.release(move cmd_tx)
         std.sync.Sink.release(move db_tx)
         std.sync.Sink.release(move bp_tx)
+        std.sync.Sink.release(move save_dlg_tx)
         std.sync.Sink.release(move plugin_meta_tx)
         std.sync.Sink.release(move avatar_cmd_tx)
         std.sync.Sink.release(move job_tx)
@@ -2229,6 +2383,7 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move cmd_ch)
         std.sync.Channel.release(move db_ch)
         std.sync.Channel.release(move bp_ch)
+        std.sync.Channel.release(move save_dlg_ch)
         std.sync.Channel.release(move plugin_meta_ch)
         std.sync.Channel.release(move avatar_cmd_ch)
         std.sync.Channel.release(move job_ch)
@@ -2254,6 +2409,7 @@ pub fn main() -> u8 {
         std.sync.Shared.release_mutex(move spoken_langs_shared)
         std.sync.Shared.release_mutex(move vocab_terms_shared)
         std.sync.Shared.release_mutex(move stt_local_shared)
+        std.sync.Shared.release_mutex(move last_plugin_host_cfg_shared)
         if (use_win) { tc_sherpa.win_close() }
         0u8
     }
@@ -2371,4 +2527,20 @@ test "plugin main tabs render in topbar (up to 3 inline), switch body view, and 
     apply_msg(mut s, .OpenLiveLogView("default-latest-session"), mut cmds)
     assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Logs
     w.close()
+}
+
+test "execute_plugin_save_file falls back to sanitized atomic write inside exports_dir when dialog unavailable" {
+    provide { std.sys.MemFs, tc_sherpa.WinAudioSys } {
+        let res = execute_plugin_save_file("/exports", SaveFileDialogJob {
+            plugin_id: "com.github.mrpoundsign.wordcloud"
+            default_filename: "../../weird name/cloud.svg"
+            data: std.bytes.of_str("<svg/>")
+            mime_type: "image/svg+xml"
+        })
+        assert res is .Some((msg, is_err)) && !is_err && msg.starts_with("Saved to /exports/")
+        let entries = std.sys.Fs.list("/exports")?
+        assert entries.len() == 1u64
+        let out_txt = std.sys.Fs.read_text("/exports/${entries[0].name}")?
+        assert out_txt == "<svg/>"
+    }
 }

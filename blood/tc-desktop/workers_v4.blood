@@ -368,11 +368,6 @@ fn close_kv_opt(move o: Option<tc_pluginhost.PluginKvStore>) needs { std.sys.Fs 
     }
 }
 
-fn put_kv(mut slot: Option<tc_pluginhost.PluginKvStore>, move next: Option<tc_pluginhost.PluginKvStore>) needs { std.sys.Fs } {
-    let old = std.mem.replace(mut slot, move next)
-    close_kv_opt(move old)
-}
-
 pub const HOST_APP_VERSION: str = "v0.5.0-beta2"
 
 @derive(Eq, Show)
@@ -646,12 +641,34 @@ pub fn manifest_overlay_widgets_to_ws(
     out
 }
 
-fn handle_ui_patch_batch(
+fn clear_patch_revs_for(mut last_ui_patch_revs: Map<str, u64>, plugin_id: str) {
+    let pfx = "${plugin_id}:"
+    let rm_keys: Vec<str> = []
+    for k in last_ui_patch_revs.keys_view() {
+        if (k == plugin_id || k.starts_with(pfx)) {
+            rm_keys.push(k.clone())
+        }
+    }
+    for k in rm_keys {
+        let _ = last_ui_patch_revs.remove(k)
+    }
+}
+
+pub fn handle_ui_patch_batch(
     pid: str,
     fallback_vid: str,
     patch: tc_proto.UIPatchBatch,
     ev_tx: std.sync.Sink<BackendEvent>,
+    mut last_ui_patch_revs: Map<str, u64>,
 ) -> Option<str> {
+    let vkey = plugin_view_key(pid, patch.view_id, fallback_vid)
+    if (patch.revision > 0u64) {
+        let prev_rev = last_ui_patch_revs.lookup(vkey) ?? 0u64
+        if (patch.revision <= prev_rev) {
+            return .None
+        }
+        last_ui_patch_revs.insert(vkey.clone(), patch.revision)
+    }
     let needs_resync = false
     for op in patch.ops {
         match (op.op) {
@@ -660,6 +677,14 @@ fn handle_ui_patch_batch(
                     let is_err = st.tone == .Danger || st.tone == .Warning
                     push_toast(ev_tx, st.message, is_err)
                 }
+            }
+            .SaveFile(sf) => {
+                push_ev(ev_tx, .PluginSaveFile {
+                    plugin_id: pid.clone()
+                    default_filename: sf.default_filename.clone()
+                    data: sf.data.clone()
+                    mime_type: sf.mime_type.clone()
+                })
             }
             .SetProps(_) => needs_resync = true
             .ReplaceSubtree(_) => needs_resync = true
@@ -670,7 +695,7 @@ fn handle_ui_patch_batch(
     }
     if (patch.nodes.len() > 0u64) {
         push_ev(ev_tx, .PluginUiPatched {
-            plugin_id: plugin_view_key(pid, patch.view_id, fallback_vid)
+            plugin_id: vkey
             revision: patch.revision
             nodes: patch.nodes.clone()
         })
@@ -686,6 +711,7 @@ fn handle_ui_patch_batch(
 fn flush_host_ctx_effects(
     mut host_ctx: tc_pluginhost.PluginHostContext,
     ev_tx: std.sync.Sink<BackendEvent>,
+    mut last_ui_patch_revs: Map<str, u64>,
 ) -> Vec<(str, str)> {
     let resync_views: Vec<(str, str)> = []
     if (host_ctx.overlay_broadcasts.len() > 0u64) {
@@ -729,7 +755,7 @@ fn flush_host_ctx_effects(
                 }
                 let want_vid = ""
                 for batch in batches {
-                    if (handle_ui_patch_batch(pid, vid, batch, ev_tx) is .Some(rv)) {
+                    if (handle_ui_patch_batch(pid, vid, batch, ev_tx, mut last_ui_patch_revs) is .Some(rv)) {
                         want_vid = rv
                     }
                 }
@@ -750,17 +776,7 @@ fn dispatch_v1_with_kv(
     mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
     now_w: i64,
 ) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
-    let cur_kv = std.mem.replace(mut kv_opt, .None)
-    match (move cur_kv) {
-        .Some(kv) => {
-            let rr = sess.dispatch_v1_live(env, man, mut host_ctx, mut kv, now_w)
-            put_kv(mut kv_opt, .Some(move kv))
-            rr
-        }
-        .None => sess.dispatch_v1(env, man, mut host_ctx, now_w) { hreq =>
-            (tc_proto.HTTPResponse { status: 0, error: "kv unavailable", async_id: hreq.async_id.clone() }, .None)
-        }
-    }
+    sess.dispatch_v1_with_kv(env, man, mut host_ctx, mut kv_opt, now_w)
 }
 
 fn render_plugin_view_live(
@@ -772,6 +788,7 @@ fn render_plugin_view_live(
     mut host_ctx: tc_pluginhost.PluginHostContext,
     mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
     ev_tx: std.sync.Sink<BackendEvent>,
+    mut last_ui_patch_revs: Map<str, u64>,
     now_w: i64,
 ) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
     rpc_req_seq += 1u64
@@ -787,7 +804,7 @@ fn render_plugin_view_live(
                 nodes: extract_nodes_from_snapshot(snap)
             })
         } else if (penv.body is .UiPatch(patch)) {
-            let _ = handle_ui_patch_batch(pid, view_id, patch, ev_tx)
+            let _ = handle_ui_patch_batch(pid, view_id, patch, ev_tx, mut last_ui_patch_revs)
         }
     }
 }
@@ -800,12 +817,13 @@ fn resync_patched_views(
     mut host_ctx: tc_pluginhost.PluginHostContext,
     mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
     ev_tx: std.sync.Sink<BackendEvent>,
+    mut last_ui_patch_revs: Map<str, u64>,
     now_w: i64,
 ) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
     for (pid, vid) in pairs {
         if (wasm_sessions.remove(pid) is .Some(sess)) {
             if (wasm_manifests.lookup(pid) is .Some(man)) {
-                render_plugin_view_live(sess, pid, vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                render_plugin_view_live(sess, pid, vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
             }
             wasm_sessions.insert(pid.clone(), sess)
         }
@@ -813,7 +831,38 @@ fn resync_patched_views(
 }
 
 @derive(Eq, Show)
+pub struct PluginHostConfigSnapshot {
+    pub chat_filter_ignored_prefixes: Vec<str> = []
+    pub chat_filter_bot_command_triggers: Vec<str> = []
+    pub chat_filter_custom_bots: Vec<str> = []
+    pub chat_filter_broadcaster_accounts: Vec<str> = []
+    pub chat_filter_viewer_nicknames: Map<str, str> = Map.new()
+    pub chat_filter_blocked_words: Vec<str> = []
+    pub chat_filter_ignored_bots: Vec<str> = []
+    pub chat_filter_skip_commands: bool = false
+    pub chat_filter_ignore_bots: bool = true
+    pub overlay_theme: Map<str, str> = Map.new()
+}
+
+pub fn apply_host_config_to_ctx(
+    mut host_ctx: tc_pluginhost.PluginHostContext,
+    cfg: PluginHostConfigSnapshot,
+) {
+    host_ctx.chat_filter_ignored_prefixes = cfg.chat_filter_ignored_prefixes.clone()
+    host_ctx.chat_filter_bot_command_triggers = cfg.chat_filter_bot_command_triggers.clone()
+    host_ctx.chat_filter_custom_bots = cfg.chat_filter_custom_bots.clone()
+    host_ctx.chat_filter_broadcaster_accounts = cfg.chat_filter_broadcaster_accounts.clone()
+    host_ctx.chat_filter_viewer_nicknames = cfg.chat_filter_viewer_nicknames.clone()
+    host_ctx.chat_filter_blocked_words = cfg.chat_filter_blocked_words.clone()
+    host_ctx.chat_filter_ignored_bots = cfg.chat_filter_ignored_bots.clone()
+    host_ctx.chat_filter_skip_commands = cfg.chat_filter_skip_commands
+    host_ctx.chat_filter_ignore_bots = cfg.chat_filter_ignore_bots
+    host_ctx.overlay_theme = cfg.overlay_theme.clone()
+}
+
+@derive(Eq, Show)
 pub enum BotPluginCmd {
+    SyncHostConfig(PluginHostConfigSnapshot)
     EnqueueBotRun {
         action_id: str
         queue_id: str
@@ -836,7 +885,13 @@ pub enum BotPluginCmd {
     ForwardChatEvent { ev: tc_chat.Event, channel: str, stream_is_live: bool, stream_session_id: i64 }
     TriggerPluginAction { plugin_uuid: str, action_id: str, args_json: str }
     InvokePluginOverlayAction { plugin_uuid: str, widget_id: str, action_key: str, values_json: str }
-    NotifyPluginOverlayStyle { plugin_uuid: str, widget_id: str, style_json: str }
+    NotifyPluginOverlayStyle {
+        plugin_uuid: str
+        widget_id: str
+        values_json: str
+        custom_css: str
+        use_host_theme: bool
+    }
     RunCSharpScript { script_id: str, name: str, code: str, compile_only: bool }
     Shutdown
 }
@@ -844,6 +899,11 @@ pub enum BotPluginCmd {
 pub fn run_bot_plugin_worker(
     plugins_base_dir: str,
     plugin_kv_db_path: str,
+    events_db_path: str,
+    exports_dir: str,
+    global_settings_dir: str,
+    init_host_cfg: PluginHostConfigSnapshot,
+    server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
     bp_rx: std.sync.Channel<BotPluginCmd>,
     ev_tx: std.sync.Sink<BackendEvent>,
     plugin_meta_tx: std.sync.Sink<PluginManifestLoaded>,
@@ -854,8 +914,13 @@ pub fn run_bot_plugin_worker(
     let rt_state = tc_bot.RichRuntimeState.new()
     let rpc_state = tc_pluginhost.HostRpcState {}
     let host_ctx = tc_pluginhost.PluginHostContext.new()
+    host_ctx.events_db_path = events_db_path.clone()
+    host_ctx.exports_base_dir = exports_dir.clone()
+    host_ctx.global_settings_dir = global_settings_dir.clone()
+    apply_host_config_to_ctx(mut host_ctx, init_host_cfg)
     let wasm_sessions: Map<str, tc_pluginhost.WasmPluginSession> = Map.new()
     let wasm_manifests: Map<str, tc_proto.Manifest> = Map.new()
+    let last_ui_patch_revs: Map<str, u64> = Map.new()
     let pending_runs: Map<str, Vec<tc_bot.RichSubAction>> = Map.new()
     let run_seq: u64 = 0u64
     let rpc_req_seq: u64 = 100u64
@@ -874,6 +939,10 @@ pub fn run_bot_plugin_worker(
         move r
     }
 
+    std.sync.Shared.with_mutex(server_state) { mut st =>
+        st.plugin_asset_handler_active = true
+    }
+
     while (!stop_flag.load(.Relaxed)) {
         let pan = panic_flag.load(.Relaxed)
         if (pan && !was_panicked) {
@@ -884,9 +953,53 @@ pub fn run_bot_plugin_worker(
         }
         was_panicked = pan
 
+        // Drain on-demand plugin overlay asset requests from the HTTP server without holding the lock across WASM calls
+        let asset_reqs: Vec<tc_ws.PendingPluginAssetReq> = std.sync.Shared.with_mutex(server_state) { mut st =>
+            if (st.plugin_asset_reqs.len() > 0u64) {
+                std.mem.take(mut st.plugin_asset_reqs)
+            } else {
+                []
+            }
+        }
+        let handled_assets = asset_reqs.len() > 0u64
+        if (handled_assets) {
+            let now_a = wall_now_ms()
+            for areq in asset_reqs {
+                let pu = areq.plugin_uuid.clone()
+                let aresp = if (wasm_sessions.remove(pu) is .Some(sess)) {
+                    let built = if (wasm_manifests.lookup(pu) is .Some(man)) {
+                        match (sess.dispatch_get_overlay_asset_with_kv(areq.asset_path, man, mut host_ctx, mut kv_opt, now_a)) {
+                            .Ok(r) => tc_ws.PluginAssetResp {
+                                found: r.found
+                                content_type: r.content_type
+                                body: r.body
+                            }
+                            .Err(_) => tc_ws.PluginAssetResp { found: false }
+                        }
+                    } else {
+                        tc_ws.PluginAssetResp { found: false }
+                    }
+                    wasm_sessions.insert(pu, sess)
+                    built
+                } else {
+                    tc_ws.PluginAssetResp { found: false }
+                }
+                std.sync.Shared.with_mutex(server_state) { mut st =>
+                    st.plugin_asset_resps.insert(areq.req_id, aresp)
+                }
+                let a_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
+                if (a_resyncs.len() > 0u64) {
+                    resync_patched_views(a_resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_a)
+                }
+            }
+        }
+
         match (bp_rx.try_recv()) {
             .Ok(cmd) => match (cmd) {
                 .Shutdown => break
+                .SyncHostConfig(cfg) => {
+                    apply_host_config_to_ctx(mut host_ctx, cfg)
+                }
                 .PauseBotQueue(qid) => {
                     let q = if (qid.trim().is_empty()) { "default" } else { qid.trim() }
                     let _ = qmgr.pause_queue(q)
@@ -983,10 +1096,13 @@ pub fn run_bot_plugin_worker(
                 .UninstallCuratedPlugin { uuid, is_wasm } => {
                     if (wasm_sessions.remove(uuid) is .Some(sess)) {
                         if (wasm_manifests.remove(uuid) is .Some(man)) {
-                            let _ = sess.dispatch_shutdown(man, mut host_ctx, wall_now_ms())
+                            let _ = sess.dispatch_shutdown_with_kv(man, mut host_ctx, mut kv_opt, wall_now_ms())
+                            let _ = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                         }
                         sess.close()
                     }
+                    let _ = host_ctx.settings.remove(uuid)
+                    clear_patch_revs_for(mut last_ui_patch_revs, uuid)
                     match (tc_pluginhost.uninstall_curated(plugins_base_dir, uuid, is_wasm)) {
                         .Ok(removed) => {
                             let msg = if (removed) { "Uninstalled plugin ${uuid}." } else { "Plugin ${uuid} was not installed." }
@@ -1009,24 +1125,32 @@ pub fn run_bot_plugin_worker(
                         match (raw_res) {
                             .Ok(wasm_bytes) => {
                                 let now_w = wall_now_ms()
-                                match (tc_pluginhost.WasmPluginSession.start_v1(wasm_bytes.view_of(), HOST_APP_VERSION, mut host_ctx, now_w)) {
+                                // Shut down any prior session under dp.id before starting the new instance
+                                if (wasm_sessions.remove(dp.id) is .Some(old_sess0)) {
+                                    if (wasm_manifests.remove(dp.id) is .Some(old_man0)) {
+                                        let _ = old_sess0.dispatch_shutdown_with_kv(old_man0, mut host_ctx, mut kv_opt, now_w)
+                                        let _ = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
+                                    }
+                                    old_sess0.close()
+                                }
+                                let _ = host_ctx.settings.remove(dp.id)
+                                clear_patch_revs_for(mut last_ui_patch_revs, dp.id)
+                                match (tc_pluginhost.WasmPluginSession.start_v1_with_kv(wasm_bytes.view_of(), HOST_APP_VERSION, mut host_ctx, mut kv_opt, now_w)) {
                                     .Ok((sess, manifest)) => {
                                         let pid = if (!manifest.uuid.trim().is_empty()) { manifest.uuid.trim() } else { dp.id.clone() }
-                                        // Cleanly close any prior session before replacing (e.g. upgrade or restart)
-                                        if (wasm_sessions.remove(pid) is .Some(old_sess)) {
-                                            if (wasm_manifests.remove(pid) is .Some(old_man)) {
-                                                let _ = old_sess.dispatch_shutdown(old_man, mut host_ctx, now_w)
-                                            }
-                                            old_sess.close()
-                                        }
+                                        tc_pluginhost.PluginHostContext.hydrate_global_settings(mut host_ctx, pid, manifest.global_settings_schema.view_of())
+                                        // Cleanly close any prior session under canonical pid (e.g. if dp.id was a filename stem)
                                         if (pid != dp.id) {
-                                            if (wasm_sessions.remove(dp.id) is .Some(old_sess2)) {
-                                                if (wasm_manifests.remove(dp.id) is .Some(old_man2)) {
-                                                    let _ = old_sess2.dispatch_shutdown(old_man2, mut host_ctx, now_w)
+                                            if (wasm_sessions.remove(pid) is .Some(old_sess)) {
+                                                if (wasm_manifests.remove(pid) is .Some(old_man)) {
+                                                    let _ = old_sess.dispatch_shutdown_with_kv(old_man, mut host_ctx, mut kv_opt, now_w)
                                                 }
-                                                old_sess2.close()
+                                                old_sess.close()
                                             }
+                                            clear_patch_revs_for(mut last_ui_patch_revs, pid)
                                         }
+                                        // Flush startup effects emitted during Init (EmitOverlayEvent, PushUiSnapshot, PushUiPatch, etc.)
+                                        let all_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                                         let ov_widgets = manifest_overlay_widgets_to_ws(pid, manifest.name, manifest.overlay_widgets.view_of())
                                         let _ = plugin_meta_tx.try_send(PluginManifestLoaded {
                                             discovered_id: dp.id.clone()
@@ -1044,10 +1168,10 @@ pub fn run_bot_plugin_worker(
                                             }
                                         }
                                         push_ev(ev_tx, .PluginMainTabsUpdated { plugin_id: pid.clone(), tabs: main_tabs })
-                                        // Pre-fetch any declared overlay widget assets via GetOverlayAsset RPC
+                                        // Pre-fetch any declared overlay widget assets via GetOverlayAsset RPC with live KV
                                         for ow in manifest.overlay_widgets {
                                             if (!ow.entry_asset.trim().is_empty()) {
-                                                if (sess.dispatch_get_overlay_asset(ow.entry_asset, manifest, mut host_ctx, now_w) is .Ok(aresp)) {
+                                                if (sess.dispatch_get_overlay_asset_with_kv(ow.entry_asset, manifest, mut host_ctx, mut kv_opt, now_w) is .Ok(aresp)) {
                                                     if (aresp.found) {
                                                         push_ev(ev_tx, .PluginOverlayAssetLoaded {
                                                             plugin_uuid: pid.clone()
@@ -1063,15 +1187,18 @@ pub fn run_bot_plugin_worker(
                                         for vw in manifest.views {
                                             render_plugin_view_live(
                                                 sess, pid, vw.id, manifest,
-                                                mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w,
+                                                mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w,
                                             )
                                         }
-                                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                                        let post_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
+                                        for pr in post_resyncs {
+                                            all_resyncs.push(pr.clone())
+                                        }
                                         let label = if (!manifest.name.is_empty()) { "${manifest.name} v${manifest.version}" } else { pid.clone() }
                                         wasm_sessions.insert(pid.clone(), sess)
                                         wasm_manifests.insert(pid.clone(), manifest)
-                                        if (resyncs.len() > 0u64) {
-                                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                                        if (all_resyncs.len() > 0u64) {
+                                            resync_patched_views(all_resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                                         }
                                         push_ev(ev_tx, .PluginRuntimeStatus {
                                             plugin_id: pid
@@ -1124,12 +1251,14 @@ pub fn run_bot_plugin_worker(
                 .StopPlugin(pid) => {
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
                         if (wasm_manifests.remove(pid) is .Some(man)) {
-                            let _ = sess.dispatch_shutdown(man, mut host_ctx, wall_now_ms())
+                            let _ = sess.dispatch_shutdown_with_kv(man, mut host_ctx, mut kv_opt, wall_now_ms())
+                            let _ = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                         }
                         sess.close()
                     } else {
                         let _ = wasm_manifests.remove(pid)
                     }
+                    clear_patch_revs_for(mut last_ui_patch_revs, pid)
                     push_ev(ev_tx, .PluginMainTabsUpdated { plugin_id: pid.clone(), tabs: [] })
                     push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: pid.clone(), running: false, detail: "Stopped" })
                 }
@@ -1138,12 +1267,12 @@ pub fn run_bot_plugin_worker(
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
                         let now_w = wall_now_ms()
                         if (wasm_manifests.lookup(pid) is .Some(man)) {
-                            render_plugin_view_live(sess, pid, view_id, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                            render_plugin_view_live(sess, pid, view_id, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
-                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                         wasm_sessions.insert(pid, sess)
                         if (resyncs.len() > 0u64) {
-                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
                     }
                 }
@@ -1169,9 +1298,9 @@ pub fn run_bot_plugin_worker(
                                 wasm_sessions.insert(pid.clone(), sess)
                             }
                         }
-                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                         if (resyncs.len() > 0u64) {
-                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
                     }
                 }
@@ -1197,10 +1326,10 @@ pub fn run_bot_plugin_worker(
                         } else {
                             push_toast(ev_tx, "Plugin '${plugin_uuid}' has no v1 manifest.", true)
                         }
-                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                         wasm_sessions.insert(pid, sess)
                         if (resyncs.len() > 0u64) {
-                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
                     } else {
                         push_toast(ev_tx, "Plugin '${plugin_uuid}' is not running.", true)
@@ -1239,7 +1368,7 @@ pub fn run_bot_plugin_worker(
                                         })
                                     }
                                     .UiPatch(patch) => {
-                                        if (handle_ui_patch_batch(pid, vid, patch, ev_tx) is .Some(rv)) {
+                                        if (handle_ui_patch_batch(pid, vid, patch, ev_tx, mut last_ui_patch_revs) is .Some(rv)) {
                                             resync_vid = rv
                                         }
                                     }
@@ -1252,10 +1381,10 @@ pub fn run_bot_plugin_worker(
                                 }
                                 .Err(e) => push_toast(ev_tx, "Plugin UI RPC error: ${e}", true)
                             }
-                            let ctx_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                            let ctx_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                             if (!got_direct_snap && !had_pushed_snap && !resync_vid.is_empty()) {
-                                render_plugin_view_live(sess, pid, resync_vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
-                                let _ = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                                render_plugin_view_live(sess, pid, resync_vid, man, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                                let _ = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                             }
                             wasm_sessions.insert(pid.clone(), sess)
                             if (ctx_resyncs.len() > 0u64) {
@@ -1266,7 +1395,7 @@ pub fn run_bot_plugin_worker(
                                     }
                                 }
                                 if (remaining.len() > 0u64) {
-                                    resync_patched_views(remaining.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                                    resync_patched_views(remaining.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                                 }
                             }
                         } else {
@@ -1300,29 +1429,56 @@ pub fn run_bot_plugin_worker(
                 .InvokePluginOverlayAction { plugin_uuid, widget_id, action_key, values_json } => {
                     let pid = plugin_uuid.clone()
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
-                        let prev_ov_n = rpc_state.overlay_events.len()
-                        match (sess.dispatch_overlay_action(widget_id, action_key, values_json, mut rpc_state)) {
-                            .Ok(_) => push_toast(ev_tx, "Ran overlay action '${action_key}' on ${plugin_uuid}", false)
-                            .Err(e) => push_toast(ev_tx, "Overlay action error: ${e}", true)
-                        }
-                        if (rpc_state.overlay_events.len() > prev_ov_n) {
-                            for ei in prev_ov_n..rpc_state.overlay_events.len() {
-                                let (ep, en, ej) = rpc_state.overlay_events[ei]
-                                push_ev(ev_tx, .PluginOverlayBroadcast {
-                                    plugin_uuid: ep.clone(), event_name: en.clone(), payload_json: ej.clone()
-                                })
+                        let now_w = wall_now_ms()
+                        if (wasm_manifests.lookup(pid) is .Some(man)) {
+                            match (sess.dispatch_overlay_action_v1(
+                                widget_id, action_key, values_json, [], man, mut host_ctx, mut kv_opt, now_w,
+                            )) {
+                                .Ok(_) => push_toast(ev_tx, "Ran overlay action '${action_key}' on ${plugin_uuid}", false)
+                                .Err(e) => push_toast(ev_tx, "Overlay action error: ${e}", true)
                             }
+                            let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
+                            wasm_sessions.insert(pid, sess)
+                            if (resyncs.len() > 0u64) {
+                                resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                            }
+                        } else {
+                            let prev_ov_n = rpc_state.overlay_events.len()
+                            match (sess.dispatch_overlay_action(widget_id, action_key, values_json, mut rpc_state)) {
+                                .Ok(_) => push_toast(ev_tx, "Ran overlay action '${action_key}' on ${plugin_uuid}", false)
+                                .Err(e) => push_toast(ev_tx, "Overlay action error: ${e}", true)
+                            }
+                            if (rpc_state.overlay_events.len() > prev_ov_n) {
+                                for ei in prev_ov_n..rpc_state.overlay_events.len() {
+                                    let (ep, en, ej) = rpc_state.overlay_events[ei]
+                                    push_ev(ev_tx, .PluginOverlayBroadcast {
+                                        plugin_uuid: ep.clone(), event_name: en.clone(), payload_json: ej.clone()
+                                    })
+                                }
+                            }
+                            wasm_sessions.insert(pid, sess)
                         }
-                        wasm_sessions.insert(pid, sess)
                     } else {
                         push_toast(ev_tx, "Plugin '${plugin_uuid}' is not running — start it in Plugins to run '${action_key}'.", true)
                     }
                 }
-                .NotifyPluginOverlayStyle { plugin_uuid, widget_id, style_json } => {
+                .NotifyPluginOverlayStyle { plugin_uuid, widget_id, values_json, custom_css, use_host_theme } => {
                     let pid = plugin_uuid.clone()
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
-                        let _ = sess.dispatch_overlay_style_changed(widget_id, style_json, mut rpc_state)
-                        wasm_sessions.insert(pid, sess)
+                        let now_w = wall_now_ms()
+                        if (wasm_manifests.lookup(pid) is .Some(man)) {
+                            let _ = sess.dispatch_overlay_style_v1(
+                                widget_id, values_json, custom_css, use_host_theme, [], man, mut host_ctx, mut kv_opt, now_w,
+                            )
+                            let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
+                            wasm_sessions.insert(pid, sess)
+                            if (resyncs.len() > 0u64) {
+                                resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                            }
+                        } else {
+                            let _ = sess.dispatch_overlay_style_changed(widget_id, custom_css, mut rpc_state)
+                            wasm_sessions.insert(pid, sess)
+                        }
                     }
                 }
                 .RunCSharpScript { script_id, name, code, compile_only } => {
@@ -1370,15 +1526,25 @@ pub fn run_bot_plugin_worker(
                                 wasm_sessions.insert(t.plugin_uuid.clone(), sess)
                             }
                         }
-                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx)
+                        let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
                         if (resyncs.len() > 0u64) {
-                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, now_w)
+                            resync_patched_views(resyncs.view_of(), mut wasm_sessions, wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
                         }
                     }
                 }
-                std.sys.Clock.sleep(std.time.millis(20))
+                if (!handled_assets) {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
             }
             .Err(.Closed) => break
+        }
+    }
+
+    std.sync.Shared.with_mutex(server_state) { mut st =>
+        st.plugin_asset_handler_active = false
+        let leftover = std.mem.take(mut st.plugin_asset_reqs)
+        for req in leftover {
+            st.plugin_asset_resps.insert(req.req_id, tc_ws.PluginAssetResp { found: false })
         }
     }
 
@@ -1387,7 +1553,7 @@ pub fn run_bot_plugin_worker(
     for k in keys {
         if (wasm_sessions.remove(k) is .Some(sess)) {
             if (wasm_manifests.remove(k) is .Some(man)) {
-                let _ = sess.dispatch_shutdown(man, mut host_ctx, wall_now_ms())
+                let _ = sess.dispatch_shutdown_with_kv(man, mut host_ctx, mut kv_opt, wall_now_ms())
             }
             sess.close()
         }
@@ -1449,4 +1615,80 @@ test "workers_v4 host version accepts 0.5.0-beta2, distinguishes v1 errors, pars
     assert !plugin_subscribes_event(wc_man, "follow")
     let ws_widgets = manifest_overlay_widgets_to_ws(wc_man.uuid, wc_man.name, wc_man.overlay_widgets.view_of())
     assert ws_widgets.len() == 1u64 && ws_widgets[0].widget_id == "cloud" && ws_widgets[0].entry_asset == "cloud.html"
+}
+
+test "workers_v4 deduplicates UIPatchBatch revisions, emits PluginSaveFile, and syncs host context config" {
+    let ev_ch = std.sync.Channel.new<BackendEvent>(16)
+    let ev_tx = ev_ch.sink()
+    let revs: Map<str, u64> = Map.new()
+
+    let batch7 = tc_proto.UIPatchBatch {
+        view_id: "main"
+        revision: 7u64
+        ops: [
+            tc_proto.UIPatchOp { op: .ShowToast(tc_proto.ShowToastOp { message: "Exported cloud!", tone: .Success }) }
+            tc_proto.UIPatchOp { op: .SaveFile(tc_proto.SaveFileOp {
+                default_filename: "wordcloud.svg"
+                data: [60u8, 115u8, 118u8, 103u8, 47u8, 62u8]
+                mime_type: "image/svg+xml"
+            }) }
+        ]
+    }
+    // First delivery at rev 7 emits Toast + PluginSaveFile
+    let _ = handle_ui_patch_batch("com.github.mrpoundsign.wordcloud", "main", batch7.clone(), ev_tx, mut revs)
+    // Duplicate delivery at rev 7 (e.g. OnUIEvent return + PushUIPatch) MUST NOT double-fire!
+    let _ = handle_ui_patch_batch("com.github.mrpoundsign.wordcloud", "main", batch7.clone(), ev_tx, mut revs)
+    // Stale rev 6 MUST also be ignored
+    let batch6 = tc_proto.UIPatchBatch { view_id: "main", revision: 6u64, ops: batch7.ops.clone() }
+    let _ = handle_ui_patch_batch("com.github.mrpoundsign.wordcloud", "main", batch6, ev_tx, mut revs)
+
+    let got_toasts: u64 = 0u64
+    let got_saves: u64 = 0u64
+    loop {
+        match (ev_ch.try_recv()) {
+            .Ok(.Toast { msg, .. }) => { assert msg == "Exported cloud!"; got_toasts += 1u64 }
+            .Ok(.PluginSaveFile { plugin_id, default_filename, data, mime_type }) => {
+                assert plugin_id == "com.github.mrpoundsign.wordcloud"
+                assert default_filename == "wordcloud.svg" && mime_type == "image/svg+xml" && data.len() == 6u64
+                got_saves += 1u64
+            }
+            _ => break
+        }
+    }
+    assert got_toasts == 1u64 && got_saves == 1u64
+
+    // Resetting revisions on stop/restart allows rev 1 again
+    clear_patch_revs_for(mut revs, "com.github.mrpoundsign.wordcloud")
+    let batch1 = tc_proto.UIPatchBatch {
+        view_id: "main"
+        revision: 1u64
+        ops: [tc_proto.UIPatchOp { op: .ShowToast(tc_proto.ShowToastOp { message: "Restarted!", tone: .Accent }) }]
+    }
+    let _ = handle_ui_patch_batch("com.github.mrpoundsign.wordcloud", "main", batch1, ev_tx, mut revs)
+    assert ev_ch.try_recv() is .Ok(.Toast { .. })
+
+    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.release(move ev_ch)
+
+    // SyncHostConfig populates PluginHostContext chat filter and --tc-* theme variables
+    let host_ctx = tc_pluginhost.PluginHostContext.new()
+    let theme: Map<str, str> = Map.new()
+    theme.insert("--tc-accent", "#38bdf8")
+    let nicks: Map<str, str> = Map.new()
+    nicks.insert("twitch:alice", "Ally")
+    apply_host_config_to_ctx(mut host_ctx, PluginHostConfigSnapshot {
+        chat_filter_ignored_prefixes: ["!", "!tts"]
+        chat_filter_bot_command_triggers: ["!so"]
+        chat_filter_custom_bots: ["nightbot"]
+        chat_filter_broadcaster_accounts: ["mrpoundsign"]
+        chat_filter_viewer_nicknames: nicks
+        chat_filter_blocked_words: ["bad"]
+        chat_filter_ignored_bots: ["tcbot"]
+        chat_filter_skip_commands: true
+        chat_filter_ignore_bots: true
+        overlay_theme: theme
+    })
+    assert host_ctx.chat_filter_ignored_prefixes.len() == 2u64
+    assert host_ctx.chat_filter_viewer_nicknames.lookup("twitch:alice") == .Some("Ally")
+    assert host_ctx.overlay_theme.lookup("--tc-accent") == .Some("#38bdf8")
 }
