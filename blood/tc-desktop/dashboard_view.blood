@@ -1,167 +1,214 @@
 namespace tc_desktop
 
-// TownCrier Obsidian Slate Dashboard — ZERO fake data, ZERO simulation buttons.
-// Every metric, badge, platform indicator, feed row, and subtitle comes from live state or SQLite.
+// TownCrier Obsidian Slate Dashboard — matching docs/screenshots/dashboard.png.
+// Built exclusively on tc_kit (zero ui.kit.*). ZERO fake data in live_init().
+
+fn feed_status_pill(mut v: ui.View<DesktopMsg>, key: str, status: str) {
+    if (status == "Speaking") {
+        tc_kit.badge(mut v, key, "Speaking", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+    } else if (status == "Queued") {
+        tc_kit.badge(mut v, key, "Queued", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+    } else if (status == "Muted" || status == "Moderated" || status == "Skipped") {
+        tc_kit.badge(mut v, key, status, tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
+    } else {
+        let lbl_st = tc_kit.st_muted(mut v)
+        v.row(key, ui.Box.row(4.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.draw_icon(mut v, "ck", .Check, 11.5, tc_kit.muted())
+            v.text("t", status, lbl_st)
+        }
+    }
+}
 
 pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
-    let card = st_card(mut v)
-    let inset = st_inset(mut v)
-    let paid_st = st_paid_row(mut v)
-    let row_st = st_row_card(mut v)
-    let h1 = st_h1(mut v)
-    let text = st_text(mut v)
-    let muted = st_muted(mut v)
-    let accent = st_accent(mut v)
-    let pill_idle = st_pill_idle(mut v)
-    let prio_btn = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }
-    let sec_btn = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+    let body_st = tc_kit.st_body(mut v)
+    let sec_st = tc_kit.st_secondary(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let accent_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(tc_kit.sky()) })
+    let mono_st = tc_kit.st_mono_muted(mut v)
+    let tbl_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(tc_kit.muted()) })
 
-    // Top 2-column hero row
-    v.row("hero", ui.Box.row(12.0).with_w(.Fill)) { mut v =>
-        // Left: Currently Speaking
-        v.col("speaking_card", ui.Box.col(8.0).with_w(.Fill).with_style(card)) { mut v =>
-            v.row("sp_hdr", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
-                v.col("sp_title", ui.Box.col(2.0)) { mut v =>
-                    v.text("st", "Currently Speaking", h1)
-                    v.text("ss", "Active neural TTS output", muted)
-                }
-                v.space()
-                chip(mut v, "sp_voice", s.current_voice, c_inset(), c_sky())
+    let hero_cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+    v.grid("hero", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }, hero_cols) { mut v =>
+        // LEFT: Currently Speaking
+        tc_kit.card(mut v, "speaking_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
+            let sp_voice_lbl = "${s.current_voice} · ${s.default_speed}x"
+            tc_kit.card_header(mut v, "sp_hdr", "Currently Speaking", "Active neural TTS output") { mut v =>
+                tc_kit.badge(mut v, "sp_voice", sp_voice_lbl, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
             }
-            v.row("sp_who", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
+            v.row("sp_who", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                 if (s.session.queue.panicked) {
-                    chip(mut v, "live_b", "PANIC MUTED", c_red(), c_white())
+                    tc_kit.badge(mut v, "live_b", "PANIC MUTED", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red()), true)
                 } else if (s.session.queue.paused) {
-                    chip(mut v, "live_b", "PAUSED", c_amber(), c_canvas())
+                    tc_kit.badge(mut v, "live_b", "PAUSED", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
                 } else if (s.is_speaking) {
-                    chip(mut v, "live_b", "SPEAKING LIVE", c_green(), c_canvas())
+                    tc_kit.badge(mut v, "live_b", "SPEAKING LIVE", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
                 } else {
-                    chip(mut v, "live_b", "IDLE", c_border(), c_white())
+                    tc_kit.badge(mut v, "live_b", "IDLE", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
                 }
-                v.text("sp_user", s.current_user, accent)
+                v.text("sp_user", s.current_user, accent_st)
                 v.space()
-                ui.kit.meter(mut v, "vu", s.vu_level, 0.72, 0.90, 90.0, .Dark)
+                let vu_anim = v.spring("vu_s", s.vu_level, motion.REFLOW)
+                tc_kit.vu_meter(mut v, "vu", vu_anim, 102.0, 12.0)
             }
-            v.col("quote", ui.Box.col(6.0).with_w(.Fill).with_style(inset)) { mut v =>
-                v.text("qtext", s.current_text, text)
-                let prog = v.spring("sp_prog", s.speak_progress, motion.REFLOW)
-                ui.kit.progress_bar(mut v, "sp_bar", prog, 0.0, .Dark)
+            let prog = v.spring("sp_prog", s.speak_progress, motion.REFLOW)
+            tc_kit.quote_box(mut v, "quote", s.current_text, prog)
+
+            let out_bg = if (s.audio_ok) { tc_kit.inset() } else { tc_kit.red_bg() }
+            let out_fg = if (s.audio_ok) { tc_kit.text_secondary() } else { tc_kit.red() }
+            let out_bd = if (s.audio_ok) { tc_kit.border_strong() } else { tc_kit.red_dark() }
+            tc_kit.well(mut v, "sp_out_well", .Fill, 4.0) { mut v =>
+                v.row("sp_foot", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.badge(mut v, "out_tag", "OUTPUT", out_bg, out_fg, .Some(out_bd), true)
+                    v.text("out_name", "${s.audio_status} · ${s.remote_status}", muted_st)
+                }
             }
-            v.row("sp_foot", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
-                chip(mut v, "out_tag", if (s.audio_ok) { "LIVE AUDIO" } else { "AUDIO" }, if (s.audio_ok) { c_green() } else { c_border() }, if (s.audio_ok) { c_canvas() } else { c_white() })
-                v.text("out_name", "${s.audio_status} · ${s.remote_status}", muted)
-            }
-            v.row("quick_speak", ui.Box.row(6.0).with_w(.Fill).with_align(.Center)) { mut v =>
-                v.field("test_input", "Type message to speak aloud...", s.test_input, ui.FieldSpec {}, { move t => DesktopMsg.SetTestInput(t) })
-                ui.kit.button(mut v, "speak_btn", "Speak", prio_btn, .Dark, .SpeakTestInput)
+            v.row("quick_speak", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.text_input(mut v, "test_input", "Type message to speak aloud...", s.test_input, .Fill) { move t => DesktopMsg.SetTestInput(t) }
+                tc_kit.btn(mut v, "speak_btn", "Speak", .Primary, .Some(.Volume), false, .SpeakTestInput)
             }
             if (!s.active_subtitle.is_empty()) {
-                v.text("sub_live", "Mic STT: ${s.active_subtitle}", accent)
+                v.text("sub_live", "Mic STT: ${s.active_subtitle}", accent_st)
             }
         }
 
-        // Right: Queue, Playback & Live Connections
-        v.col("queue_card", ui.Box.col(8.0).with_w(.Fill).with_style(card)) { mut v =>
-            v.row("q_hdr", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
-                v.col("q_title", ui.Box.col(2.0)) { mut v =>
-                    v.text("qt", "Queue & Playback Controls", h1)
-                    v.text("qs", "Manage live TTS mode, queue, and connected services", muted)
+        // RIGHT: Queue & Playback Controls
+        tc_kit.card(mut v, "queue_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
+            let q_lbl = "Queue: ${s.session.queue.depth()} pending"
+            tc_kit.card_header(mut v, "q_hdr", "Queue & Playback Controls", "Manage live TTS mode and speech queue") { mut v =>
+                v.text("qcnt", q_lbl, accent_st)
+            }
+            v.row("mode_row", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("mlbl", "TTS Mode:", sec_st)
+                let mode_opts: [str; 3] = ["Always On", "Auto Idle", "Always Off"]
+                tc_kit.dropdown(mut v, "tts_dd", mode_opts, s.tts_mode.index(), s.open_tts_mode_dd, 165.0, .ToggleTtsModeDd) { idx => DesktopMsg.PickTTSMode(idx) }
+                let (dot_col, dot_txt, txt_col) = if (s.session.queue.panicked) {
+                    (tc_kit.red(), "Panic Muted", tc_kit.red())
+                } else if (s.session.queue.paused) {
+                    (tc_kit.amber(), "Speech Paused", tc_kit.amber())
+                } else if (s.tts_mode == .AlwaysOff) {
+                    (tc_kit.faint(), "TTS Disabled", tc_kit.muted())
+                } else {
+                    (tc_kit.green_bright(), "TTS Speaking Active", tc_kit.white())
+                }
+                tc_kit.status_dot_label(mut v, "tts_st", dot_col, dot_txt, txt_col)
+            }
+            v.row("ctrl_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                let pause_lbl = if (s.session.queue.paused) { "Resume Speech" } else { "Pause Speech" }
+                let pause_ic: tc_kit.IconKind = if (s.session.queue.paused) { .Play } else { .Pause }
+                tc_kit.btn(mut v, "pause_btn", pause_lbl, .Primary, .Some(pause_ic), false, .TogglePaused)
+                tc_kit.btn(mut v, "skip_btn", "Skip Current", .Secondary, .Some(.Skip), false, .SkipCurrent)
+                v.space()
+                tc_kit.btn(mut v, "clear_btn", "Clear Queue", .Secondary, .Some(.Trash), false, .ClearQueue)
+            }
+            tc_kit.well(mut v, "next_up", .Fill, 4.0) { mut v =>
+                v.row("nu_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.badge(mut v, "nu_chip", "NEXT UP", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                    let nu_txt = if (s.session.queue.events.len() > 0) {
+                        "[PRIO 0] ${s.session.queue.events[0].text}"
+                    } else if (s.session.queue.chat.len() > 0) {
+                        s.session.queue.chat[0].text.clone()
+                    } else {
+                        "Queue is empty — waiting for chat or manual speech."
+                    }
+                    v.text("nu_txt", nu_txt, sec_st)
+                }
+            }
+            v.row("qa_row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                for p in s.platforms {
+                    let bg = if (p.connected) { tc_kit.platform_color(p.id) } else { tc_kit.inset() }
+                    let fg = if (p.connected) { tc_kit.white() } else { tc_kit.faint() }
+                    let bd: Option<ui.Color> = if (p.connected) { .None } else { .Some(tc_kit.border()) }
+                    tc_kit.badge(mut v, "cp_${p.id}", tc_kit.platform_label(p.id), bg, fg, bd, false)
                 }
                 v.space()
-                v.text("qcnt", "Queue: ${s.session.queue.depth()}", accent)
-            }
-            v.row("mode_row", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
-                v.text("mlbl", "TTS Mode:", text)
-                ui.kit.segments(mut v, "tts_seg", ["Always On", "Auto Idle", "Always Off"], s.tts_mode.index(), 280.0, .Dark, { idx => DesktopMsg.PickTTSMode(idx) })
-            }
-            v.row("ctrl_btns", ui.Box.row(8.0).with_w(.Fill)) { mut v =>
-                let pause_lbl = if (s.session.queue.paused) { "Resume Speech" } else { "Pause Speech" }
-                ui.kit.button(mut v, "pause_btn", pause_lbl, prio_btn, .Dark, .TogglePaused)
-                ui.kit.button(mut v, "skip_btn", "Skip Current", sec_btn, .Dark, .SkipCurrent)
-                ui.kit.button(mut v, "clear_btn", "Clear Queue", sec_btn, .Dark, .ClearQueue)
-            }
-            v.row("next_up", ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(inset)) { mut v =>
-                chip(mut v, "nu_chip", "NEXT UP", c_sky_dark(), c_white())
-                let nu_txt = if (s.session.queue.events.len() > 0) {
-                    "[PRIO 0] ${s.session.queue.events[0].text}"
-                } else if (s.session.queue.chat.len() > 0) {
-                    s.session.queue.chat[0].text.clone()
-                } else {
-                    "Queue is empty."
-                }
-                v.text("nu_txt", nu_txt, text)
-            }
-            v.text("conn_lbl", "Live Connections (configure in Settings -> Platforms):", muted)
-            v.row("conn_row", ui.Box.row(6.0).with_w(.Fill)) { mut v =>
-                for p in s.platforms {
-                    let bg = if (p.connected) { platform_color(p.id) } else { c_inset() }
-                    let fg = if (p.connected) { c_white() } else { c_muted() }
-                    let lbl = if (p.connected) { "${p.label}: LIVE" } else { "${p.label}: OFF" }
-                    chip(mut v, "cp_${p.id}", lbl, bg, fg)
-                }
-            }
-            v.row("qa_row", ui.Box.row(6.0).with_w(.Fill)) { mut v =>
-                v.button_styled("qa_chime", "Play Alert Chime", pill_idle, .PlayChimeNow)
-                v.button_styled("qa_tchime", "Play Trans. Chime", pill_idle, .PlayTranslationChimeNow)
-                v.button_styled("qa_plat", "Connect Platforms...", pill_idle, .SelectSettings(.Platforms))
-                v.button_styled("qa_tts", "TTS & Voices...", pill_idle, .SelectSettings(.TtsBlender))
+                tc_kit.btn(mut v, "qa_chime", "Chime", .Secondary, .Some(.Bolt), false, .PlayChimeNow)
+                tc_kit.btn(mut v, "qa_plat", "Platforms", .Ghost, .Some(.Plug), false, .SelectSettings(.Platforms))
             }
         }
     }
 
-    // Bottom full-width Live Activity Feed
-    v.col("feed_card", ui.Box.col(8.0).with_w(.Fill).with_h(.Fill).with_style(card)) { mut v =>
-        v.row("feed_top", ui.Box.row(8.0).with_w(.Fill).with_align(.Center)) { mut v =>
-            v.col("ft_l", ui.Box.col(2.0)) { mut v =>
-                v.text("fh", "Live Activity Feed", h1)
-                v.text("fs", "Real events from SQLite & live streams · Click username to override voice or mute", muted)
+    // BOTTOM: Full-width Live Activity Feed with aligned v.grid columns
+    tc_kit.card(mut v, "feed_card", .Fill, .Fill, 8.0, 14.0) { mut v =>
+        tc_kit.card_header(
+            mut v, "feed_top", "Live Activity Feed",
+            "Recent chatter messages & alerts · Click username to override voice or mute",
+        ) { mut v =>
+            v.row("tot_row", ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("fl_lbl", "Session Totals:", muted_st)
+                tc_kit.stat_pill(mut v, "tb", "${s.total_bits} Bits", tc_kit.sky())
+                tc_kit.stat_pill(mut v, "td", "${s.total_diamonds} Diamonds", tc_kit.amber())
+                tc_kit.stat_pill(mut v, "tu", "${s.total_usd} USD", tc_kit.green_bright())
+                tc_kit.stat_pill(mut v, "ts", "${s.total_subs} Sub", tc_kit.purple())
+                tc_kit.stat_pill(mut v, "tf", "${s.total_follows} Follow", tc_kit.text_secondary())
             }
-            v.space()
-            v.text("fl_lbl", "Session Totals:", muted)
-            stat_pill(mut v, "tb", "${s.total_bits} Bits", c_sky())
-            stat_pill(mut v, "td", "${s.total_diamonds} Diamonds", c_amber())
-            stat_pill(mut v, "tu", "${s.total_usd} USD", c_green())
-            stat_pill(mut v, "ts", "${s.total_subs} Sub", ui.Color.from_rgb(0xA855F7, 1.0))
-            stat_pill(mut v, "tf", "${s.total_follows} Follow", c_white())
         }
 
+        let feed_cols: [ui.GridTrack; 5] = [
+            ui.GridTrack.fixed(72.0)
+            ui.GridTrack.fixed(82.0)
+            ui.GridTrack.fixed(228.0)
+            ui.GridTrack.fr(1.0)
+            ui.GridTrack.fixed(104.0)
+        ]
+
         if (s.feed.len() == 0) {
-            v.col("feed_empty", ui.Box.col(6.0).with_w(.Fill).with_style(inset)) { mut v =>
-                v.text("fe_h", "No activity yet.", text)
-                v.text("fe_s", "Connect Twitch, YouTube, Kick, or TikTok in Settings -> Platforms, or type a message above and click Speak.", muted)
+            tc_kit.well(mut v, "feed_empty", .Fill, 4.0) { mut v =>
+                v.text("fe_h", "No activity yet.", body_st)
+                v.text("fe_s", "Connect Twitch, YouTube, Kick, or TikTok in Settings -> Platforms, or type a message above and click Speak.", muted_st)
             }
         } else {
-            let total = s.feed.len()
-            let heights: Vec<i64> = Vec.filled(total, ui.engine.units(38.0))
-            let heads: Vec<bool> = Vec.filled(total, false)
-            let vl = ui.VList.from(total, 0, heights, heads, 320.0, 76.0)
-            let shown = vl.shown()
-            v.list("dash_feed", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill), shown) { mut v =>
-                let end = std.num.min(shown.end, total)
-                for i in shown.first..end {
+            v.grid("feed_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(10.0, 4.0) }, feed_cols) { mut v =>
+                v.text("h_tm", "Time", tbl_hdr_st)
+                v.text("h_sv", "Service", tbl_hdr_st)
+                v.text("h_us", "User", tbl_hdr_st)
+                v.text("h_ms", "Message", tbl_hdr_st)
+                v.text("h_st", "TTS Status", tbl_hdr_st)
+            }
+            tc_kit.divider(mut v, "feed_div")
+
+            let paid_st = v.style(ui.Style {
+                bg: .Some(tc_kit.paid_row())
+                hover_bg: .Some(tc_kit.paid_row_hover())
+                border_w: 1.0
+                border: .Some(tc_kit.paid_border().with_alpha(0.55))
+                radius: 6.0
+                pad: ui.Insets.xy(10.0, 6.0)
+            })
+            let norm_st = v.style(ui.Style {
+                bg: .Some(tc_kit.surface())
+                hover_bg: .Some(tc_kit.card_hover())
+                border_w: 1.0
+                border: .Some(tc_kit.border_subtle())
+                radius: 6.0
+                pad: ui.Insets.xy(10.0, 6.0)
+            })
+            let max_rows = std.num.min<u64>(s.feed.len(), 150u64)
+            v.scroll("dash_feed", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                for i in 0..max_rows {
                     let row = s.feed[i]
-                    let rst = if (row.is_paid) { paid_st } else { row_st }
-                    v.row_ix(i, ui.Box.row(8.0).with_w(.Fill).with_align(.Center).with_style(rst)) { mut v =>
-                        v.text("tm", row.time_str, muted)
-                        chip(mut v, "pl", platform_label(row.platform), platform_color(row.platform), c_white())
-                        let user_st = v.style(ui.Style { color: .Some(c_sky()), hover_color: .Some(c_white()), pad: ui.Insets.xy(2.0, 1.0) })
-                        v.button_styled("usr", row.user, user_st, .OpenViewerByName(row.user.clone()))
-                        if (!row.badge.is_empty()) {
-                            let bcol = if (row.is_paid) { c_paid_border() } else { c_border() }
-                            chip(mut v, "bd", row.badge, bcol, c_white())
+                    let rst = if (row.is_paid) { paid_st } else { norm_st }
+                    v.grid("fr_${i}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: rst }, feed_cols) { mut v =>
+                        v.text("tm", row.time_str, mono_st)
+                        v.row("svc", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            tc_kit.badge(mut v, "pl", tc_kit.platform_label(row.platform), tc_kit.platform_color(row.platform), tc_kit.white(), .None, false)
                         }
-                        v.text("msg", row.text, text)
-                        v.space()
-                        let scol = if (row.status == "Speaking") {
-                            c_green()
-                        } else if (row.status == "Queued") {
-                            c_sky_dark()
-                        } else if (row.status == "Muted" || row.status == "Moderated") {
-                            c_red()
-                        } else {
-                            c_border()
+                        v.row("usr_c", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            tc_kit.link(mut v, "usr", row.user, .OpenViewerByName(row.user.clone()))
                         }
-                        chip(mut v, "st", row.status, scol, c_white())
+                        v.row("msg_c", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            if (!row.badge.is_empty()) {
+                                let (bbg, bfg, bbd) = if (row.is_paid) {
+                                    (tc_kit.green_bg(), tc_kit.green_bright(), Option.Some(tc_kit.paid_border()))
+                                } else {
+                                    (tc_kit.inset(), tc_kit.sky(), Option.Some(tc_kit.border_strong()))
+                                }
+                                tc_kit.badge(mut v, "bd", row.badge, bbg, bfg, bbd, false)
+                            }
+                            v.text("msg", row.text, body_st)
+                        }
+                        v.row("st_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+                            feed_status_pill(mut v, "st", row.status)
+                        }
                     }
                 }
             }

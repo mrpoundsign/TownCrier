@@ -1,0 +1,73 @@
+namespace tc_kit
+
+@derive(Copy, Eq, Show)
+enum KitMsg {
+    Clicked
+    ToggleDd
+    PickDd(u64)
+    Flip
+    Slide(f32)
+    Seg(u64)
+    CloseModal
+}
+
+struct KitState {
+    clicks: u64 = 0
+    dd_open: bool = false
+    dd_idx: u64 = 0
+    checked: bool = false
+    slider_val: f32 = 0.5
+    seg_idx: u64 = 0
+    modal_open: bool = false
+}
+
+fn draw_kit_demo(s: KitState, mut v: ui.View<KitMsg>) {
+    card(mut v, "c", .Fill, .Fill, 8.0, 12.0) { mut v =>
+        card_header(mut v, "hdr", "Demo", "Subtitle") { mut v =>
+            badge(mut v, "bd", "LIVE", green_bg(), green_bright(), .Some(green_border()), true)
+        }
+        quote_box(mut v, "qb", "Hello Obsidian Slate!", 0.45)
+        btn(mut v, "b", "Action", .Primary, .Some(.Play), false, .Clicked)
+        toggle(mut v, "tg", "Enable Feature", s.checked, .Flip)
+        dropdown(mut v, "dd", ["Alpha", "Beta", "Gamma"], s.dd_idx, s.dd_open, 180.0, .ToggleDd) { i => .PickDd(i) }
+        segments(mut v, "sg", ["One", "Two", "Three"], s.seg_idx) { i => .Seg(i) }
+        slider(mut v, "sl", "Level", s.slider_val, 0.0, 1.0, 0.1, 160.0) { val => .Slide(val) }
+        vu_meter(mut v, "vu", 0.72, 120.0, 12.0)
+        modal(mut v, "md", s.modal_open, "Dialog", 320.0, .CloseModal) { mut v =>
+            v.text("mt", "Inside modal", st_body(mut v))
+        }
+    }
+}
+
+fn on_kit_demo(mut s: KitState, move msg: KitMsg, move cmds: ui.Cmds<KitMsg>) -> ui.Cmds<KitMsg> {
+    match (msg) {
+        .Clicked => s.clicks += 1
+        .ToggleDd => s.dd_open = !s.dd_open
+        .PickDd(i) => { s.dd_idx = i; s.dd_open = false }
+        .Flip => s.checked = !s.checked
+        .Slide(val) => s.slider_val = val
+        .Seg(i) => s.seg_idx = i
+        .CloseModal => s.modal_open = false
+    }
+    move cmds
+}
+
+test "tc_kit widgets render and dispatch cleanly" {
+    let s = KitState {}
+    let w = ui.Scene.open<KitMsg>(256, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+
+    w.input_with(mut s, .Activate { id: ui.key("c").child("b") }, draw_kit_demo, on_kit_demo)
+    assert s.clicks == 1
+
+    w.input_with(mut s, .Activate { id: ui.key("c").child("tg") }, draw_kit_demo, on_kit_demo)
+    assert s.checked
+
+    w.input_with(mut s, .Activate { id: ui.key("c").child("dd").child("trig") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: ui.key("c").child("dd").child("menu").child("opt_2") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_idx == 2 && !s.dd_open
+    w.close()
+}

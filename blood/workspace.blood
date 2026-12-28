@@ -21,6 +21,8 @@ Workspace {
         "tc-app"
         "tc-ui"
         "tc-tui"
+        "tc-kit"
+        "tc-tls"
         "tc-desktop"
         "tc-parity"
     ]

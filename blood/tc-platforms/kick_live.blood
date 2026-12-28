@@ -120,7 +120,7 @@ pub fn run_kick_live(
         }
     }
     let sub_msg = "{\"event\":\"pusher:subscribe\",\"data\":{\"auth\":\"\",\"channel\":\"chatrooms.${chatroom_id}.v2\"}}"
-    let dl0 = (std.sys.Clock.now() / 1_000_000u64) + 3000u64
+    let dl0 = http.read_deadline(std.sys.Clock.now(), 3000u64)
     ws.send_text(sub_msg, dl0) catch {
         err => {
             on_status(false, "Kick subscribe failed: ${err}")
@@ -132,10 +132,13 @@ pub fn run_kick_live(
     on_status(true, "Connected Kick #${slug} (room ${chatroom_id})")
 
     while (!stop_flag.load(.Relaxed)) {
-        let dl = (std.sys.Clock.now() / 1_000_000u64) + 250u64
-        let ev_opt = ws.next_event(dl) catch {
-            _ => {
-                on_status(false, "Kick disconnected (#${slug})")
+        let dl = http.read_deadline(std.sys.Clock.now(), 250u64)
+        let ev_opt: Option<http.WsEvent> = try {
+            ws.next_event(dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            err => {
+                on_status(false, "Kick disconnected (#${slug}): ${err}")
                 closed_cleanly = true
                 http.WsConn.abort(move ws)
                 return
@@ -146,7 +149,7 @@ pub fn run_kick_live(
                 .Message(msg) => {
                     if (msg is .Text(raw)) {
                         if (raw.contains("pusher:ping")) {
-                            let pdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                            let pdl = http.read_deadline(std.sys.Clock.now(), 2000u64)
                             ws.send_text("{\"event\":\"pusher:pong\",\"data\":{}}", pdl) catch { _ => () }
                             continue
                         }
@@ -156,7 +159,7 @@ pub fn run_kick_live(
                     }
                 }
                 .Ping(data) => {
-                    let pdl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                    let pdl = http.read_deadline(std.sys.Clock.now(), 2000u64)
                     ws.send_pong(data.view_of(), pdl) catch { _ => () }
                 }
                 .Closed(_) => {

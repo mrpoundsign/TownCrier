@@ -1,0 +1,745 @@
+namespace tc_kit
+
+// Bespoke Obsidian Slate GUI Widget Library built directly on Blood pkg/ui primitives.
+// Zero ui.kit.* dependencies — every fill, border, badge, icon, slider, toggle, dropdown,
+// modal, and VU meter is styled cohesively for TownCrier.
+
+@derive(Copy, Eq, Show)
+pub enum BtnKind {
+    Primary
+    Secondary
+    Ghost
+    Danger
+    NavTab
+    SubTab
+}
+
+/// Elevated Obsidian Slate card with subtle border and soft GPU drop shadow.
+@inline
+pub fn card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    gap: f32,
+    pad: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(card_bg())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets.all(pad)
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.24
+        clip_children: true
+    })
+    v.col(key, ui.Box { w, h, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Inset dark Obsidian Slate well container.
+@inline
+pub fn well<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: ui.Sizing,
+    gap: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    v.col(key, ui.Box { w, h: .Hug, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Signature TownCrier card header: 3pt vertical #38BDF8 accent bar + title/subtitle + right slot.
+@inline
+pub fn card_header<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    right: |mut ui.View<Msg>| -> (),
+) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(sky())
+        radius: 2.0
+    })
+    let title_st = st_h1(mut v)
+    let sub_st = st_muted(mut v)
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 32.0 }, style: bar_st })
+        v.col("txt", ui.Box.col(1.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            v.text("t", title, title_st)
+            if (!subtitle.is_empty()) {
+                v.text("s", subtitle, sub_st)
+            }
+        }
+        v.space()
+        right(mut v)
+    }
+}
+
+/// Inset quote panel with bold 3pt #38BDF8 left accent stripe for Currently Speaking.
+pub fn quote_box<Msg>(mut v: ui.View<Msg>, key: str, quote_text: str, progress: f32) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 8.0
+        clip_children: true
+    })
+    let stripe_st = v.style(ui.Style { bg: .Some(sky()) })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_MEDIUM)
+        color: .Some(white())
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+        v.col("inner", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug).with_pad_xy(17.0, 11.0)) { mut v =>
+            v.text("q", quote_text, body_st)
+            progress_bar(mut v, "pb", progress)
+        }
+        v.row("str_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+            v.decorative()
+            v.rect("stripe", ui.Box { w: .Fixed { pt: 3.5 }, h: .Fill, style: stripe_st })
+        }
+    }
+}
+
+/// Real filled/bordered badge chip — wraps v.text inside v.row so bg/border/radius ACTUALLY render!
+pub fn badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    bg: ui.Color,
+    fg: ui.Color,
+    border_col: Option<ui.Color>,
+    capsule: bool,
+) {
+    let bw = if (border_col is .Some(_)) { 1.0 } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: bw
+        border: border_col
+        radius: if (capsule) { 99.0 } else { 5.0 }
+        corners: if (capsule) { .Capsule } else { .Rounded }
+        pad: ui.Insets.xy(if (capsule) { 10.0 } else { 7.0 }, if (capsule) { 3.5 } else { 2.5 })
+    })
+    let txt_st = v.style(ui.Style {
+        font: font_badge()
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Compact pill for session totals (e.g., "500 Bits", "10 USD") matching Go TownCrier.
+pub fn stat_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, tint: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(tint.with_alpha(0.55))
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 3.5)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(tint)
+    })
+    v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Colored status dot + crisp label text.
+pub fn status_dot_label<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    dot_col: ui.Color,
+    label: str,
+    text_col: ui.Color,
+) {
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+    let txt_st = v.style(ui.Style { font: font_caption(), color: .Some(text_col) })
+    v.row(key, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.rect("d", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Crisp 1pt horizontal hairline divider.
+pub fn divider<Msg>(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(border_subtle()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// Slim 5pt rounded progress bar in Obsidian Slate + Sky Blue (scales to any container width).
+pub fn progress_bar<Msg>(mut v: ui.View<Msg>, key: str, value: f32) {
+    let clamped = ui.clamp01(value)
+    let track_st = v.style(ui.Style {
+        bg: .Some(border_subtle())
+        corners: .Capsule
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(sky())
+        corners: .Capsule
+    })
+    if (clamped <= 0.005) {
+        v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 4.5 }, style: track_st })
+    } else if (clamped >= 0.995) {
+        v.row(key, ui.Box.row(0.0).with_w(.Fill).with_h(.Fixed { pt: 4.5 }).with_style(track_st)) { mut v =>
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+        }
+    } else {
+        let cols: [ui.GridTrack; 2] = [
+            ui.GridTrack.Fr { n: clamped }
+            ui.GridTrack.Fr { n: 1.0 - clamped }
+        ]
+        v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 4.5 }, style: track_st }, cols) { mut v =>
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+        }
+    }
+}
+
+/// 16-segment GPU LED level meter (emerald / amber / crimson) drawn via ui.canvas.
+pub fn vu_meter<Msg>(mut v: ui.View<Msg>, key: str, level: f32, width_pt: f32, height_pt: f32) {
+    let lvl = ui.clamp01(level)
+    v.canvas(key, ui.Size { w: width_pt, h: height_pt }) { mut c, _t =>
+        let segs: u64 = 16u64
+        let gap: f32 = 2.0
+        let seg_w = (width_pt - gap * (segs.to_f32() - 1.0)) / segs.to_f32()
+        for i in 0..segs {
+            let x = i.to_f32() * (seg_w + gap)
+            let frac = (i.to_f32() + 0.5) / segs.to_f32()
+            let lit = lvl >= frac
+            let col = if (!lit) {
+                inset()
+            } else if (frac > 0.85) {
+                red()
+            } else if (frac > 0.65) {
+                amber()
+            } else {
+                green()
+            }
+            let a = ui.canvas.Pt.new(x, 0.0)
+            let b = ui.canvas.Pt.new(x + seg_w, 0.0)
+            let d = ui.canvas.Pt.new(x + seg_w, height_pt)
+            let e = ui.canvas.Pt.new(x, height_pt)
+            c.tri_solid(a, b, d, col, 0u32)
+            c.tri_solid(a, d, e, col, 0u32)
+        }
+    }
+}
+
+/// Bespoke Obsidian Slate button with optional vector icon, hover/pressed tints, and exact sizing.
+pub fn btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    kind: BtnKind,
+    icon: Option<IconKind>,
+    active: bool,
+    move msg: Msg,
+) {
+    let (bg, hbg, pbg, fg, bcol, bw, pad_x, pad_y, font): (ui.Color, ui.Color, ui.Color, ui.Color, Option<ui.Color>, f32, f32, f32, ui.Font) = match (kind) {
+        .Primary => (
+            sky_deep(), sky_bright(), sky_dark(), white(),
+            .Some(sky().with_alpha(0.35)), 1.0, 12.0, 6.0,
+            ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        )
+        .Secondary => (
+            surface(), card_hover(), inset(), white(),
+            .Some(border_strong()), 1.0, 11.0, 6.0,
+            ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        )
+        .Ghost => (
+            ui.Color.clear(), card_hover(), inset(), text_secondary(),
+            .None, 0.0, 8.0, 5.0,
+            ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        )
+        .Danger => (
+            if (active) { red() } else { red_deep() },
+            red(), red_dark(), white(),
+            .Some(red()), 1.0, 13.0, 6.0,
+            ui.Font.sized(12.5, ui.FACE_BOLD)
+        )
+        .NavTab => (
+            if (active) { sky_deep() } else { card_bg() },
+            if (active) { sky_bright() } else { card_hover() },
+            if (active) { sky_dark() } else { inset() },
+            if (active) { white() } else { text_secondary() },
+            if (active) { .Some(sky().with_alpha(0.45)) } else { .Some(border()) },
+            1.0, 12.0, 6.0,
+            ui.Font.sized(12.5, if (active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        )
+        .SubTab => (
+            if (active) { sky_tint() } else { ui.Color.clear() },
+            if (active) { sky_tint() } else { card_hover() },
+            inset(),
+            if (active) { sky() } else { text_secondary() },
+            if (active) { .Some(sky_deep()) } else { .None },
+            if (active) { 1.0 } else { 0.0 },
+            10.0, 7.0,
+            ui.Font.sized(12.0, if (active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        )
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hbg)
+        pressed_bg: .Some(pbg)
+        border_w: bw
+        border: bcol
+        radius: 6.0
+        pad: ui.Insets.xy(pad_x, pad_y)
+    })
+    let txt_st = v.style(ui.Style { font, color: .Some(fg) })
+    v.row(key, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.on_click(move msg)
+        if (icon is .Some(ik)) {
+            draw_icon(mut v, "ic", ik, 13.5, fg)
+        }
+        if (!label.is_empty()) {
+            v.text("lb", label, txt_st)
+        }
+    }
+}
+
+/// Clickable sky-blue text link (for usernames in tables — zero ugly box background!).
+pub fn link<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(sky().with_alpha(0.10))
+        radius: 4.0
+        pad: ui.Insets.xy(4.0, 2.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(sky())
+        hover_color: .Some(white())
+    })
+    v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Obsidian Slate styled sidebar nav button (full-width, optional left Sky accent bar when active).
+pub fn sidebar_item<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon: IconKind,
+    active: bool,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if (active) { sky_tint() } else { ui.Color.clear() })
+        hover_bg: .Some(if (active) { sky_tint() } else { card_hover() })
+        border_w: if (active) { 1.0 } else { 0.0 }
+        border: if (active) { .Some(sky_deep()) } else { .None }
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 6.5)
+    })
+    let fg = if (active) { sky() } else { text_secondary() }
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, if (active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.on_click(move msg)
+        if (active) {
+            let bar_st = v.style(ui.Style { bg: .Some(sky()), radius: 2.0 })
+            v.rect("ab", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fixed { pt: 16.0 }, style: bar_st })
+        }
+        draw_icon(mut v, "ic", icon, 14.0, fg)
+        v.text("lb", label, txt_st)
+    }
+}
+
+/// Styled Obsidian Slate text input wrapping v.field inside a clean bordered dark well.
+pub fn text_input<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    w: ui.Sizing,
+    on_change: |move str| -> Msg,
+) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.5)
+        color: .Some(white())
+    })
+    v.row(key, ui.Box.row(0.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+    }
+}
+
+/// Bespoke Obsidian Slate pill toggle switch (38x20 capsule track + crisp white thumb).
+pub fn toggle<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(white().with_alpha(0.04))
+        radius: 6.0
+        pad: ui.Insets.xy(4.0, 3.0)
+    })
+    let track_st = v.style(ui.Style {
+        bg: .Some(if (checked) { sky_deep() } else { border_strong() })
+        corners: .Capsule
+        pad: ui.Insets.all(2.5)
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(white())
+        corners: .Circle
+        shadow_blur: 2.0
+        shadow_dy: 0.5
+        shadow_alpha: 0.30
+    })
+    let lbl_st = st_secondary(mut v)
+    v.row(key, ui.Box.row(9.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+        v.on_click(move msg)
+        let pad_left: f32 = if (checked) { 18.0 } else { 0.0 }
+        v.row("trk", ui.Box.row(0.0).with_w(.Fixed { pt: 38.0 }).with_h(.Fixed { pt: 20.0 }).with_align(.Center).with_style(track_st)) { mut v =>
+            if (pad_left > 0.0) {
+                v.spacer("sl", .Fixed { pt: pad_left }, .Fixed { pt: 1.0 })
+            }
+            v.rect("th", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: thumb_st })
+        }
+        if (!label.is_empty()) {
+            v.text("lb", label, lbl_st)
+        }
+    }
+}
+
+priv fn slider_ctrl_inner<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step: f32,
+    width_pt: f32,
+    on_change: |f32| -> Msg,
+) {
+    let span = max_v - min_v
+    let ratio = if (span > 0.0) { ui.clamp01((value - min_v) / span) } else { 0.0 }
+    let thumb_sz: f32 = 14.0
+    let track_h: f32 = 4.0
+    let travel = std.num.max<f32>(width_pt - thumb_sz, 0.0)
+    let thumb_x = travel * ratio
+    let fill_w = if (ratio > 0.0) { thumb_x + thumb_sz * 0.5 } else { 0.0 }
+    let inc_step = if (step > 0.0) { step } else { span * 0.02 }
+    let inc_val = std.num.min<f32>(value + inc_step, max_v)
+    let dec_val = std.num.max<f32>(value - inc_step, min_v)
+
+    v.stack("ctrl", ui.Box { w: .Fixed { pt: width_pt }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.button_box("act", "", .Fill, .Fill, clear_st, on_change(inc_val))
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if (ev.kind is .Cancel) { return .None }
+            let usable = ev.rect.w - thumb_sz
+            let r = if (usable > 0.0) { (ev.x - ev.rect.x - thumb_sz * 0.5) / usable } else { 0.0 }
+            let clamped_r = ui.clamp01(r)
+            let raw = min_v + clamped_r * span
+            let next = if (step > 0.0) {
+                let k = std.f64.round(((raw - min_v) / step).to_f64()).to_f32()
+                std.num.clamp<f32>(min_v + k * step, min_v, max_v)
+            } else {
+                std.num.clamp<f32>(raw, min_v, max_v)
+            }
+            if (next == value) { .None } else { .Some(on_change(next)) }
+        })
+        v.on_key(.Left, ui.Mods {}, on_change(dec_val))
+        v.on_key(.Right, ui.Mods {}, on_change(inc_val))
+        v.row("tr_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center)) { mut v =>
+            v.decorative()
+            let trk_st = v.style(ui.Style { bg: .Some(border_strong()), corners: .Capsule, clip_children: true })
+            let fl_st = v.style(ui.Style { bg: .Some(sky()), corners: .Capsule })
+            v.row("trk", ui.Box.row(0.0).with_w(.Fill).with_h(.Fixed { pt: track_h }).with_style(trk_st)) { mut v =>
+                if (fill_w > 0.0) {
+                    v.rect("fl", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fl_st })
+                }
+            }
+        }
+        let th_pad = v.style(ui.Style {
+            pad: ui.Insets { left: thumb_x, top: 0.0, right: std.num.max<f32>(travel - thumb_x, 0.0), bottom: 0.0 }
+        })
+        v.row("th_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_style(th_pad)) { mut v =>
+            v.decorative()
+            let th_st = v.style(ui.Style {
+                bg: .Some(white())
+                border_w: 1.5
+                border: .Some(sky())
+                corners: .Circle
+                shadow_blur: 3.0
+                shadow_dy: 1.0
+                shadow_alpha: 0.35
+            })
+            v.rect("th", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: th_st })
+        }
+    }
+}
+
+/// Bespoke Obsidian Slate horizontal range slider with interactive drag, click-to-seek,
+/// and keyboard stepping — zero ui.kit coral red!
+pub fn slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step: f32,
+    width_pt: f32,
+    on_change: |f32| -> Msg,
+) {
+    if (label.is_empty()) {
+        v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+            slider_ctrl_inner(mut v, value, min_v, max_v, step, width_pt, on_change)
+        }
+    } else {
+        let lbl_st = st_label(mut v)
+        v.col(key, ui.Box.col(3.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            v.text("lb", label, lbl_st)
+            slider_ctrl_inner(mut v, value, min_v, max_v, step, width_pt, on_change)
+        }
+    }
+}
+
+/// Obsidian Slate segmented control inside a dark capsule pill track.
+pub fn segments<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    active_idx: u64,
+    on_pick: |u64| -> Msg,
+) {
+    let track_st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 7.0
+        pad: ui.Insets.all(2.5)
+    })
+    v.row(key, ui.Box.row(2.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(track_st)) { mut v =>
+        for i in 0..labels.len() {
+            let is_on = i == active_idx
+            let seg_st = v.style(ui.Style {
+                bg: .Some(if (is_on) { sky_deep() } else { ui.Color.clear() })
+                hover_bg: .Some(if (is_on) { sky_bright() } else { card_hover() })
+                radius: 5.0
+                pad: ui.Insets.xy(10.0, 4.0)
+            })
+            let txt_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, if (is_on) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                color: .Some(if (is_on) { white() } else { muted() })
+            })
+            v.row_ix(i, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(seg_st)) { mut v =>
+                v.on_click(on_pick(i))
+                v.text("t", labels[i], txt_st)
+            }
+        }
+    }
+}
+
+/// Obsidian Slate dropdown select with crisp Chevron icon and floating shadowed overlay menu.
+pub fn dropdown<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    open: bool,
+    width_pt: f32,
+    move on_toggle: Msg,
+    on_pick: |u64| -> Msg,
+) {
+    let cur_label = if (selected_idx < options.len()) { options[selected_idx] } else if (options.len() > 0) { options[0] } else { "(none)" }
+    let trig_st = v.style(ui.Style {
+        bg: .Some(inset())
+        hover_bg: .Some(card_hover())
+        border_w: 1.0
+        border: .Some(if (open) { sky() } else { border_strong() })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.5)
+    })
+    let txt_st = st_body(mut v)
+    v.col(key, ui.Box.col(3.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug)) { mut v =>
+        v.row("trig", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(trig_st)) { mut v =>
+            v.on_click(move on_toggle)
+            v.text("lbl", cur_label, txt_st)
+            v.space()
+            draw_icon(mut v, "chv", if (open) { .ChevronUp } else { .ChevronDown }, 12.0, muted())
+        }
+        if (open && options.len() > 0) {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(surface())
+                border_w: 1.0
+                border: .Some(border_strong())
+                radius: 7.0
+                pad: ui.Insets.all(4.0)
+                shadow_blur: 16.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.42
+                overlay: true
+                blocks_input: false
+            })
+            let max_show = std.num.min<u64>(options.len(), 12u64)
+            v.col("menu", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug).with_style(menu_st)) { mut v =>
+                for i in 0..max_show {
+                    let is_sel = i == selected_idx
+                    let item_st = v.style(ui.Style {
+                        bg: .Some(if (is_sel) { sky_tint() } else { ui.Color.clear() })
+                        hover_bg: .Some(if (is_sel) { sky_tint() } else { card_hover() })
+                        radius: 5.0
+                        pad: ui.Insets.xy(8.0, 5.0)
+                    })
+                    let it_txt = v.style(ui.Style {
+                        font: ui.Font.sized(12.5, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                        color: .Some(if (is_sel) { sky() } else { white() })
+                    })
+                    v.row("opt_${i}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
+                        v.on_click(on_pick(i))
+                        v.text("it", options[i], it_txt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Circular brand-colored viewer avatar with crisp initials.
+pub fn avatar<Msg>(mut v: ui.View<Msg>, key: str, name: str, size_pt: f32, bg: ui.Color) {
+    let init = if (name.len() >= 2) { name[0..2].clone() } else { name.clone() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: .Circle
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+        color: .Some(white())
+    })
+    v.row(key, ui.Box.row(0.0).with_w(.Fixed { pt: size_pt }).with_h(.Fixed { pt: size_pt }).with_align(.Center).with_justify(.Center).with_style(st)) { mut v =>
+        v.text("i", init, txt_st)
+    }
+}
+
+/// Full-window Obsidian Slate modal dialog with translucent scrim & crisp header close button.
+pub fn modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    width_pt: f32,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if (!open) { return }
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim())
+    })
+    v.stack(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("back", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("ctr", ui.Box.fill()) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("mid", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.spacer("l", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(card_bg())
+                    border_w: 1.0
+                    border: .Some(border_strong())
+                    radius: 12.0
+                    corners: .Squircle
+                    pad: ui.Insets.all(20.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 10.0
+                    shadow_alpha: 0.50
+                })
+                v.col("panel", ui.Box.col(12.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug).with_style(panel_st)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let bar_st = v.style(ui.Style { bg: .Some(sky()), radius: 2.0 })
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                        let t_st = st_h1(mut v)
+                        v.text("ttl", title, t_st)
+                        v.space()
+                        btn(mut v, "cls", "", .Ghost, .Some(.X), false, on_close.clone())
+                    }
+                    divider(mut v, "div")
+                    body(mut v)
+                }
+                v.spacer("r", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// Floating Obsidian Slate toast banner (bottom-right) with green/red left accent stripe.
+pub fn toast<Msg>(mut v: ui.View<Msg>, key: str, msg: str, is_err: bool, move on_dismiss: Msg) {
+    let accent = if (is_err) { red() } else { green() }
+    let wrap_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 52.0 }
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(surface())
+        border_w: 1.0
+        border: .Some(accent.with_alpha(0.65))
+        radius: 8.0
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.45
+        clip_children: true
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(accent) })
+    let txt_st = st_body(mut v)
+    v.col(key, ui.Box.fill().with_style(wrap_st)) { mut v =>
+        v.spacer("sp", .Fixed { pt: 0.0 }, .Fill)
+        v.row("tr", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            v.stack("tc", ui.Box { w: .Hug, h: .Hug, style: card_st }) { mut v =>
+                v.row("ti", ui.Box.row(10.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_pad_xy(14.0, 8.0)) { mut v =>
+                    draw_icon(mut v, "ic", if (is_err) { .Alert } else { .Check }, 14.0, accent)
+                    v.text("msg", msg, txt_st)
+                    btn(mut v, "dis", "", .Ghost, .Some(.X), false, move on_dismiss)
+                }
+                v.row("tbr", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                    v.decorative()
+                    v.rect("tb", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: bar_st })
+                }
+            }
+        }
+    }
+}

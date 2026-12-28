@@ -1,72 +1,80 @@
 namespace tc_desktop
 
-// Native ui.kit.dialog modals (Quick Jump Ctrl+K, Viewer Mod Modal, New Bot Action,
-// Template Help, About) + floating ui.kit.toast notification.
+// Obsidian Slate modals (Quick Jump, Viewer Mod, New Bot Action, Template Help, About)
+// and floating toast notification — built exclusively on tc_kit.
 
 pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
-    let text = st_text(mut v)
-    let muted = st_muted(mut v)
-    let accent = st_accent(mut v)
-    let pill_sky = st_pill_sky(mut v)
-    let pill_idle = st_pill_idle(mut v)
-    let prio_btn = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let accent_st = tc_kit.st_accent(mut v)
 
     let vw_open = s.editing_viewer_idx is .Some(_)
-    ui.kit.dialog(mut v, "dlg_viewer", vw_open, "Viewer Voice & Moderation", .Dark, .CloseViewerModal) { mut v =>
+    tc_kit.modal(mut v, "dlg_viewer", vw_open, "Viewer Voice & Moderation", 440.0, .CloseViewerModal) { mut v =>
         if (s.editing_viewer_idx is .Some(idx)) {
             if (idx < s.viewers.len()) {
                 let vw = s.viewers[idx]
-                v.text("vu", "${vw.user} (${vw.platform})", accent)
-                v.row("vv_row", ui.Box.row(6.0)) { mut v =>
-                    v.button_styled("vvp", "< Prev", pill_idle, .PrevViewerVoice(idx))
-                    v.button_styled("vv", "Voice: ${vw.voice}", pill_idle, .CycleViewerVoice(idx))
+                v.row("vu_hdr", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.avatar(mut v, "av", vw.user, 34.0, tc_kit.platform_color(vw.platform))
+                    v.col("vi", ui.Box.col(2.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+                        v.text("vu", vw.user, accent_st)
+                        v.text("vp_lbl", "${vw.platform} · ${vw.messages} messages", muted_st)
+                    }
                 }
-                ui.kit.slider(mut v, "vp", "Pitch Offset: ${vw.pitch_st} semitones", vw.pitch_st.to_f32(), ui.kit.SliderSpec { min: -12.0, max: 12.0, step: 1.0, width: 260.0 }, .Dark, { p => DesktopMsg.SetViewerPitch(p) })
-                ui.kit.switch(mut v, "vm", "Mute Viewer TTS", vw.muted, .ToggleViewerMute(idx), .Dark)
-                ui.kit.button(mut v, "vclose", "Done", prio_btn, .Dark, .CloseViewerModal)
+                v.row("vv_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    v.text("vl", "Voice Override:", body_st)
+                    v.space()
+                    tc_kit.btn(mut v, "vvp", "<", .Secondary, .None, false, .PrevViewerVoice(idx))
+                    tc_kit.btn(mut v, "vv", vw.voice, .Secondary, .None, false, .CycleViewerVoice(idx))
+                }
+                tc_kit.slider(mut v, "vp", "Pitch Offset: ${vw.pitch_st} semitones", vw.pitch_st.to_f32(), -12.0, 12.0, 1.0, 320.0) { p => DesktopMsg.SetViewerPitch(p) }
+                tc_kit.toggle(mut v, "vm", "Mute Viewer TTS", vw.muted, .ToggleViewerMute(idx))
+                v.row("vf", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.space()
+                    tc_kit.btn(mut v, "vclose", "Done", .Primary, .Some(.Check), false, .CloseViewerModal)
+                }
             }
         }
     }
 
-    ui.kit.dialog(mut v, "dlg_new_act", s.show_new_action_modal, "Create New Bot Action", .Dark, .CloseNewActionModal) { mut v =>
-        v.field("na_in", "Action name...", s.new_action_name, ui.FieldSpec {}, { move t => DesktopMsg.SetNewActionName(t) })
-        v.row("na_btns", ui.Box.row(8.0)) { mut v =>
-            ui.kit.button(mut v, "na_ok", "Create", prio_btn, .Dark, .CreateNewAction)
-            v.button_styled("na_cancel", "Cancel", pill_idle, .CloseNewActionModal)
+    tc_kit.modal(mut v, "dlg_new_act", s.show_new_action_modal, "Create New Bot Action", 400.0, .CloseNewActionModal) { mut v =>
+        v.text("na_lbl", "Action name:", muted_st)
+        tc_kit.text_input(mut v, "na_in", "e.g. Raid Welcome", s.new_action_name, .Fill) { move t => DesktopMsg.SetNewActionName(t) }
+        v.row("na_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "na_cancel", "Cancel", .Secondary, .None, false, .CloseNewActionModal)
+            tc_kit.btn(mut v, "na_ok", "Create Action", .Primary, .Some(.Plus), false, .CreateNewAction)
         }
     }
 
-    ui.kit.dialog(mut v, "dlg_jump", s.show_quick_jump, "Quick Jump (Ctrl+K)", .Dark, .ToggleQuickJump) { mut v =>
-        v.text("qj_h", "Jump directly to any view:", muted)
-        v.row("qj_r1", ui.Box.row(6.0)) { mut v =>
-            v.button_styled("j_d", "Dashboard", pill_sky, .SelectTab(.Dashboard))
-            v.button_styled("j_b", "Bot Studio", pill_idle, .SelectTab(.Bot))
-            v.button_styled("j_v", "Viewers", pill_idle, .SelectTab(.Viewers))
-            v.button_styled("j_l", "Logs", pill_idle, .SelectTab(.Logs))
-            v.button_styled("j_s", "Settings", pill_idle, .SelectTab(.Settings))
+    tc_kit.modal(mut v, "dlg_jump", s.show_quick_jump, "Quick Jump (Ctrl+K)", 460.0, .ToggleQuickJump) { mut v =>
+        v.text("qj_h", "Jump directly to any view:", muted_st)
+        v.row("qj_r1", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.btn(mut v, "j_d", "Dashboard", .Primary, .Some(.Home), false, .SelectTab(.Dashboard))
+            tc_kit.btn(mut v, "j_b", "Bot Studio", .Secondary, .Some(.Bot), false, .SelectTab(.Bot))
+            tc_kit.btn(mut v, "j_v", "Viewers", .Secondary, .Some(.Users), false, .SelectTab(.Viewers))
+            tc_kit.btn(mut v, "j_l", "Logs", .Secondary, .Some(.FileText), false, .SelectTab(.Logs))
         }
-        v.row("qj_r2", ui.Box.row(6.0)) { mut v =>
-            v.button_styled("j_pl", "Plugins", pill_idle, .SelectSettings(.Plugins))
-            v.button_styled("j_ov", "OBS Overlays", pill_idle, .SelectSettings(.ObsOverlays))
-            v.button_styled("j_au", "Audio & Spatial", pill_idle, .SelectSettings(.AudioSpatial))
-            v.button_styled("j_mic", "Speech & Mic", pill_idle, .SelectSettings(.SpeechSubtitles))
+        v.row("qj_r2", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.btn(mut v, "j_s", "Settings", .Secondary, .Some(.Settings), false, .SelectTab(.Settings))
+            tc_kit.btn(mut v, "j_pl", "Plugins", .Secondary, .Some(.Plug), false, .SelectSettings(.Plugins))
+            tc_kit.btn(mut v, "j_ov", "Overlays", .Secondary, .Some(.Layers), false, .SelectSettings(.ObsOverlays))
+            tc_kit.btn(mut v, "j_au", "Audio", .Secondary, .Some(.Speaker), false, .SelectSettings(.AudioSpatial))
         }
     }
 
-    ui.kit.dialog(mut v, "dlg_vars", s.show_template_help, "Template Variables Help", .Dark, .ToggleTemplateHelp) { mut v =>
-        v.text("tv1", "%user% — Triggering viewer display name", text)
-        v.text("tv2", "%rawInput% — Command arguments after trigger", text)
-        v.text("tv3", "%<name>% — Any global variable persisted in SQLite bot_vars", accent)
+    tc_kit.modal(mut v, "dlg_vars", s.show_template_help, "Template Variables", 420.0, .ToggleTemplateHelp) { mut v =>
+        v.text("tv1", "%user% — Triggering viewer display name", body_st)
+        v.text("tv2", "%rawInput% — Command arguments after trigger", body_st)
+        v.text("tv3", "%<name>% — Any global variable persisted in SQLite bot_vars", accent_st)
     }
 
-    ui.kit.dialog(mut v, "dlg_about", s.show_about, "About TownCrier (Blood v0.0.25)", .Dark, .ToggleAbout) { mut v =>
-        v.text("ab1", "Native GPU-accelerated desktop app written in Blood v0.0.25.", text)
-        v.text("ab2", "Live PulseAudio playback/capture, LAN GPU TTS/STT/Translate, Twitch/YouTube/Kick/TikTok, OBS v5, SQLite.", accent)
-        v.text("ab3", "Shortcuts: Esc = Panic Mute | Ctrl+K = Quick Jump | F11 = Fullscreen | Ctrl+Q = Quit", muted)
+    tc_kit.modal(mut v, "dlg_about", s.show_about, "About TownCrier (Blood)", 450.0, .ToggleAbout) { mut v =>
+        v.text("ab1", "Native GPU-accelerated desktop app written in Blood v0.0.25 with custom tc_kit Obsidian Slate UI.", body_st)
+        v.text("ab2", "Live audio (winmm / PulseAudio), LAN GPU TTS/STT/Translate, Twitch/YouTube/Kick/TikTok, OBS v5, SQLite.", accent_st)
+        v.text("ab3", "Shortcuts: Esc = Panic Mute · Ctrl+K = Quick Jump · F11 = Fullscreen · Ctrl+Q = Quit", muted_st)
     }
 
     if (!s.toast_msg.is_empty()) {
-        let tone: ui.kit.FeedbackTone = if (s.toast_is_err) { .Danger } else { .Ok }
-        ui.kit.toast(mut v, "app_toast", tone, s.toast_msg, "Dismiss", .Dark, .Some(.DismissToast))
+        tc_kit.toast(mut v, "app_toast", s.toast_msg, s.toast_is_err, .DismissToast)
     }
 }

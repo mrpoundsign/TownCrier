@@ -1,0 +1,117 @@
+namespace tc_kit
+
+// TownCrier Obsidian Slate Design Tokens — matching docs/screenshots/dashboard.png
+// and internal/ui/theme.go hex-for-hex.
+
+pub fn canvas() -> ui.Color { ui.Color.from_rgb(0x0F172Au32, 1.0) }
+pub fn surface() -> ui.Color { ui.Color.from_rgb(0x131C2Eu32, 1.0) }
+pub fn card_bg() -> ui.Color { ui.Color.from_rgb(0x1B263Bu32, 1.0) }
+pub fn card_hover() -> ui.Color { ui.Color.from_rgb(0x24324Au32, 1.0) }
+pub fn inset() -> ui.Color { ui.Color.from_rgb(0x0B1220u32, 1.0) }
+pub fn footer_bg() -> ui.Color { ui.Color.from_rgb(0x0E1525u32, 1.0) }
+pub fn border() -> ui.Color { ui.Color.from_rgb(0x2B3A52u32, 1.0) }
+pub fn border_strong() -> ui.Color { ui.Color.from_rgb(0x3B4E6Bu32, 1.0) }
+pub fn border_subtle() -> ui.Color { ui.Color.from_rgb(0x233044u32, 1.0) }
+
+pub fn white() -> ui.Color { ui.Color.from_rgb(0xF8FAFCu32, 1.0) }
+pub fn text_secondary() -> ui.Color { ui.Color.from_rgb(0xCBD5E1u32, 1.0) }
+pub fn muted() -> ui.Color { ui.Color.from_rgb(0x94A3B8u32, 1.0) }
+pub fn faint() -> ui.Color { ui.Color.from_rgb(0x64748Bu32, 1.0) }
+
+pub fn sky() -> ui.Color { ui.Color.from_rgb(0x38BDF8u32, 1.0) }
+pub fn sky_bright() -> ui.Color { ui.Color.from_rgb(0x0EA5E9u32, 1.0) }
+pub fn sky_deep() -> ui.Color { ui.Color.from_rgb(0x0284C7u32, 1.0) }
+pub fn sky_dark() -> ui.Color { ui.Color.from_rgb(0x0369A1u32, 1.0) }
+pub fn sky_tint() -> ui.Color { ui.Color.from_rgb(0x0C2D48u32, 1.0) }
+
+pub fn green() -> ui.Color { ui.Color.from_rgb(0x22C55Eu32, 1.0) }
+pub fn green_bright() -> ui.Color { ui.Color.from_rgb(0x4ADE80u32, 1.0) }
+pub fn green_bg() -> ui.Color { ui.Color.from_rgb(0x0D3B2Eu32, 1.0) }
+pub fn green_border() -> ui.Color { ui.Color.from_rgb(0x16A34Au32, 1.0) }
+
+pub fn amber() -> ui.Color { ui.Color.from_rgb(0xF59E0Bu32, 1.0) }
+pub fn amber_bg() -> ui.Color { ui.Color.from_rgb(0x3B2B0Du32, 1.0) }
+pub fn amber_border() -> ui.Color { ui.Color.from_rgb(0xD97706u32, 1.0) }
+
+pub fn red() -> ui.Color { ui.Color.from_rgb(0xEF4444u32, 1.0) }
+pub fn red_dark() -> ui.Color { ui.Color.from_rgb(0xB91C1Cu32, 1.0) }
+pub fn red_deep() -> ui.Color { ui.Color.from_rgb(0x991B1Bu32, 1.0) }
+pub fn red_bg() -> ui.Color { ui.Color.from_rgb(0x3B1218u32, 1.0) }
+
+pub fn purple() -> ui.Color { ui.Color.from_rgb(0xA855F7u32, 1.0) }
+pub fn purple_bg() -> ui.Color { ui.Color.from_rgb(0x2E1A47u32, 1.0) }
+
+pub fn paid_row() -> ui.Color { ui.Color.from_rgb(0x0D3B3Eu32, 1.0) }
+pub fn paid_row_hover() -> ui.Color { ui.Color.from_rgb(0x114B4Eu32, 1.0) }
+pub fn paid_border() -> ui.Color { ui.Color.from_rgb(0x14B8A6u32, 1.0) }
+pub fn paid_mint() -> ui.Color { ui.Color.from_rgb(0x10B981u32, 1.0) }
+
+pub fn scrim() -> ui.Color { ui.Color.srgb(2u8, 6u8, 23u8, 0.72) }
+
+pub fn platform_color(platform: str) -> ui.Color {
+    let p = std.text.ascii_lower_str(platform)
+    if (p == "twitch") { ui.Color.from_rgb(0x9146FFu32, 1.0) }
+    else if (p == "youtube") { ui.Color.from_rgb(0xDC2626u32, 1.0) }
+    else if (p == "tiktok") { ui.Color.from_rgb(0x06B6D4u32, 1.0) }
+    else if (p == "kick") { ui.Color.from_rgb(0x16A34Au32, 1.0) }
+    else { ui.Color.from_rgb(0x475569u32, 1.0) }
+}
+
+pub fn platform_label(platform: str) -> str {
+    let p = std.text.ascii_lower_str(platform)
+    if (p == "twitch") { "TWITCH" }
+    else if (p == "youtube") { "YOUTUBE" }
+    else if (p == "tiktok") { "TIKTOK" }
+    else if (p == "kick") { "KICK" }
+    else { std.text.ascii_lower_str(platform) }
+}
+
+pub fn font_h1() -> ui.Font { ui.Font.sized(15.5, ui.FACE_SEMIBOLD) }
+pub fn font_h2() -> ui.Font { ui.Font.sized(13.5, ui.FACE_SEMIBOLD) }
+pub fn font_body() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+pub fn font_label() -> ui.Font { ui.Font.sized(12.5, ui.FACE_MEDIUM) }
+pub fn font_caption() -> ui.Font { ui.Font.sized(11.5, ui.FACE_REGULAR) }
+pub fn font_badge() -> ui.Font { ui.Font.sized(10.5, ui.FACE_BOLD) }
+pub fn font_mono() -> ui.Font {
+    ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR, tabular_digits: true }
+}
+
+pub fn st_h1<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_h1(), color: .Some(white()) })
+}
+
+pub fn st_h2<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_h2(), color: .Some(white()) })
+}
+
+pub fn st_body<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_body(), color: .Some(white()) })
+}
+
+pub fn st_secondary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_body(), color: .Some(text_secondary()) })
+}
+
+pub fn st_label<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(text_secondary()) })
+}
+
+pub fn st_muted<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_caption(), color: .Some(muted()) })
+}
+
+pub fn st_faint<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_caption(), color: .Some(faint()) })
+}
+
+pub fn st_accent<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_body(), color: .Some(sky()) })
+}
+
+pub fn st_green<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(green_bright()) })
+}
+
+pub fn st_mono_muted<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_mono(), color: .Some(muted()) })
+}

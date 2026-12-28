@@ -1,0 +1,23 @@
+Package {
+    name: "tc_tls"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "tc_tls_connect"
+            "tc_tls_write"
+            "tc_tls_read"
+            "tc_tls_close"
+            "tc_tls_last_error"
+        ]
+        linux: Link {
+            c_sources: ["tls_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["tls_bridge.c"]
+            libs: ["ws2_32", "secur32", "crypt32"]
+            c_flags: ["-O2", "-Wall", "-DSECURITY_WIN32"]
+        }
+    }
+}

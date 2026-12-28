@@ -83,11 +83,16 @@ pub fn run_obs_live(
     }
 
     // 1. Wait for op=0 Hello
-    let hello_dl = (std.sys.Clock.now() / 1_000_000u64) + 3000u64
+    let hello_dl = http.read_deadline(std.sys.Clock.now(), 3000u64)
     let auth_resp: Option<str> = .None
     let got_hello = false
     for _ in 0..8 {
-        let ev_opt = ws.next_event(hello_dl) catch { _ => break }
+        let ev_opt: Option<http.WsEvent> = try {
+            ws.next_event(hello_dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            _ => break
+        }
         if (ev_opt is .Some(ev)) {
             if (ev is .Message(m)) {
                 if (m is .Text(txt)) {
@@ -112,7 +117,7 @@ pub fn run_obs_live(
 
     // 2. Send op=1 Identify
     let id_json = build_identify_json(1, auth_resp)
-    ws.send_text(id_json.trim(), (std.sys.Clock.now() / 1_000_000u64) + 2000u64) catch {
+    ws.send_text(id_json.trim(), http.read_deadline(std.sys.Clock.now(), 2000u64)) catch {
         err => {
             on_status(false, "OBS identify failed: ${err}")
             closed_cleanly = true
@@ -125,7 +130,7 @@ pub fn run_obs_live(
     let req_seq: u64 = 1
     let scenes_req = build_request_json("GetSceneList", "req-${req_seq}", "{}")
     req_seq += 1
-    ws.send_text(scenes_req.trim(), (std.sys.Clock.now() / 1_000_000u64) + 2000u64) catch { _ => () }
+    ws.send_text(scenes_req.trim(), http.read_deadline(std.sys.Clock.now(), 2000u64)) catch { _ => () }
     on_status(true, "OBS connected (${url})")
 
     // 4. Event + command loop
@@ -134,7 +139,7 @@ pub fn run_obs_live(
         for _ in 0..8 {
             match (cmd_rx.try_recv()) {
                 .Ok(cmd) => {
-                    let dl = (std.sys.Clock.now() / 1_000_000u64) + 2000u64
+                    let dl = http.read_deadline(std.sys.Clock.now(), 2000u64)
                     let rid = "req-${req_seq}"
                     req_seq += 1
                     match (cmd) {
@@ -169,10 +174,13 @@ pub fn run_obs_live(
                 _ => break
             }
         }
-        let dl = (std.sys.Clock.now() / 1_000_000u64) + 150u64
-        let ev_opt = ws.next_event(dl) catch {
-            _ => {
-                on_status(false, "OBS disconnected")
+        let dl = http.read_deadline(std.sys.Clock.now(), 150u64)
+        let ev_opt: Option<http.WsEvent> = try {
+            ws.next_event(dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            err => {
+                on_status(false, "OBS disconnected: ${err}")
                 closed_cleanly = true
                 http.WsConn.abort(move ws)
                 return

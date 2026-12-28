@@ -2,9 +2,22 @@ Package {
     name: "tc_desktop"
     version: "0.1.0"
     entry: "tc_desktop.main"
+    windows: Windows {
+        icon: "icon.ico"
+        product: "TownCrier"
+        description: "TownCrier Neural TTS & Bot Studio (Blood)"
+        company: "mrpoundsign"
+        copyright: "AGPL-3.0"
+    }
+    ffi: Ffi {
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "motion", source: .Blood }
+        Dep { name: "tc-kit", source: .Path { path: "../tc-kit" }, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "tc-app", source: .Path { path: "../tc-app" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
@@ -18,6 +31,7 @@ Package {
         Dep { name: "tc-obs", source: .Path { path: "../tc-obs" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-remote", source: .Path { path: "../tc-remote" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-sherpa", source: .Path { path: "../tc-sherpa" }, allow_ffi: true }
+        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, allow_ffi: true }
         Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "tc-translate", source: .Path { path: "../tc-translate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-ws", source: .Path { path: "../tc-ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
