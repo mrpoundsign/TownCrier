@@ -23,6 +23,7 @@ shareable extern service WasmSys {
     fn dispatch_begin(handle: i32, req_ptr: u32, req_len: u32) -> i32 = "tc_wasm_dispatch_begin"
     fn dispatch_step(handle: i32, @ptr mut out_vals: [u64], out_cap: i32) -> i32 = "tc_wasm_dispatch_step"
     fn dispatch_host_reply(handle: i32, ret_val: i32) = "tc_wasm_dispatch_host_reply"
+    fn is_poisoned(handle: i32) -> i32 = "tc_wasm_is_poisoned"
     fn last_error(@ptr mut dst: [u8], cap: i32) -> i32 = "tc_wasm_last_error"
 }
 
@@ -69,6 +70,10 @@ pub fn WasmInstance.set_fuel(w: WasmInstance, fuel_limit: u64) needs { WasmSys }
     WasmSys.set_fuel(w.handle, fuel_limit)
 }
 
+pub fn WasmInstance.is_poisoned(inst: WasmInstance) -> bool needs { WasmSys } {
+    WasmSys.is_poisoned(inst.handle) != 0
+}
+
 pub fn WasmInstance.drain_logs(w: WasmInstance) -> str needs { WasmSys } {
     let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
     let dst = buf.items.slice_mut(0u64, 4096u64)
@@ -92,7 +97,7 @@ pub fn WasmInstance.dispatch(
     req: [u8],
     on_host_call: |[u8]| -> Vec<u8>,
 ) -> Result<Vec<u8>, str> needs { WasmSys } {
-    w.dispatch_with_timeout(req, 5000u32, on_host_call)
+    w.dispatch_with_timeout(req, 30_000u32, on_host_call)
 }
 
 pub fn WasmInstance.dispatch_with_timeout(
@@ -101,6 +106,9 @@ pub fn WasmInstance.dispatch_with_timeout(
     timeout_ms: u32,
     on_host_call: |[u8]| -> Vec<u8>,
 ) -> Result<Vec<u8>, str> needs { WasmSys } {
+    if (w.is_poisoned()) {
+        return .Err("wasm instance poisoned after prior trap/timeout")
+    }
     WasmSys.set_deadline_ms(w.handle, timeout_ms)
     defer WasmSys.set_deadline_ms(w.handle, 0u32)
 
@@ -110,12 +118,18 @@ pub fn WasmInstance.dispatch_with_timeout(
         return .Err("tc_alloc failed: ${last_error_str()}")
     }
     let req_ptr = req_ptr_i.to_u32()
-    defer WasmSys.guest_free(w.handle, req_ptr)
+    let free_req = true
+    defer {
+        if (free_req && !w.is_poisoned()) {
+            WasmSys.guest_free(w.handle, req_ptr)
+        }
+    }
 
     if (rlen > 0u32 && WasmSys.mem_write(w.handle, req_ptr, req, rlen) == 0) {
         return .Err("wasm mem_write failed")
     }
     if (WasmSys.dispatch_begin(w.handle, req_ptr, rlen) != 0) {
+        free_req = false
         return .Err(last_error_str())
     }
 
@@ -134,10 +148,10 @@ pub fn WasmInstance.dispatch_with_timeout(
             let out: Vec<u8> = Vec.filled(resp_len.to_u64(), 0u8)
             let dst = out.items.slice_mut(0u64, resp_len.to_u64())
             if (WasmSys.mem_read(w.handle, resp_ptr, mut dst, resp_len) == 0) {
-                WasmSys.guest_free(w.handle, resp_ptr)
+                if (!w.is_poisoned()) { WasmSys.guest_free(w.handle, resp_ptr) }
                 return .Err("wasm response mem_read failed")
             }
-            WasmSys.guest_free(w.handle, resp_ptr)
+            if (!w.is_poisoned()) { WasmSys.guest_free(w.handle, resp_ptr) }
             return .Ok(out)
         }
         if (st == 1) {
@@ -175,8 +189,10 @@ pub fn WasmInstance.dispatch_with_timeout(
             WasmSys.dispatch_host_reply(w.handle, h_resp.len().to_i32())
             continue
         }
+        free_req = false
         return .Err(last_error_str())
     }
+    free_req = false
     .Err("too many cooperative host calls")
 }
 
@@ -477,6 +493,332 @@ test "tc_wasm executes WASM 1.0 float/i64/bit/convert/br_table/call_indirect/bul
             return
         }
         assert resp == [25u8, 25u8, 25u8, 25u8]
+        w.close()
+    }
+}
+
+test "tc_wasm poisons instance on trap, fuel exhaustion, and proc_exit without calling guest_free" {
+    provide { WasmSys } {
+        let m = std.bytes.Bytes.new()
+        m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+        // Types:
+        // 0: (i32,i32,i32,i32)->i32 (fd_write)
+        // 1: (i32)->() (proc_exit / tc_free)
+        // 2: ()->() (_initialize)
+        // 3: ()->i64 (tc_abi_version)
+        // 4: (i32)->i32 (tc_alloc)
+        // 5: (i32,i32)->i64 (tc_dispatch)
+        push_sec(mut m, 1u8, [
+            6u8,
+            0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+            0x60, 1, 0x7F, 0,
+            0x60, 0, 0,
+            0x60, 0, 1, 0x7E,
+            0x60, 1, 0x7F, 1, 0x7F,
+            0x60, 2, 0x7F, 0x7F, 1, 0x7E,
+        ])
+        // Imports: 0=fd_write (ty 0), 1=proc_exit (ty 1)
+        let imp = std.bytes.Bytes.new()
+        imp.push_byte(2u8)
+        imp.push_byte(22u8); imp.push_str("wasi_snapshot_preview1")
+        imp.push_byte(8u8); imp.push_str("fd_write")
+        imp.push_byte(0u8); imp.push_byte(0u8)
+        imp.push_byte(22u8); imp.push_str("wasi_snapshot_preview1")
+        imp.push_byte(9u8); imp.push_str("proc_exit")
+        imp.push_byte(0u8); imp.push_byte(1u8)
+        let impv = std.bytes.Bytes.into_vec(move imp)
+        push_sec(mut m, 2u8, impv.view_of())
+
+        // Funcs 2..6: _initialize, tc_abi_version, tc_alloc, tc_free, tc_dispatch
+        push_sec(mut m, 3u8, [5u8, 2u8, 3u8, 4u8, 1u8, 5u8])
+        // Memory: 1 page
+        push_sec(mut m, 5u8, [1u8, 0u8, 1u8])
+        // Globals: g0 = mut i32 (trap_on_free guard), g1 = mut i32 (tc_free counter)
+        push_sec(mut m, 6u8, [2u8, 0x7F, 1, 0x41, 0, 0x0B, 0x7F, 1, 0x41, 0, 0x0B])
+        // Exports
+        push_sec(mut m, 7u8, [
+            5u8,
+            11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 2,
+            14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 3,
+            8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 4,
+            7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 5,
+            11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 6,
+        ])
+        let code = std.bytes.Bytes.new()
+        code.push_byte(5u8)
+        // f2 _initialize
+        code.push_bytes([2u8, 0u8, 0x0B])
+        // f3 tc_abi_version -> 1.0
+        code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B])
+        // f4 tc_alloc -> 128
+        code.push_bytes([5u8, 0u8, 0x41, 0x80, 0x01, 0x0B])
+        // f5 tc_free: g1 += 1; if (g0 != 0) unreachable
+        let f5 = std.bytes.Bytes.new()
+        f5.push_bytes([0u8, 0x23, 1, 0x41, 1, 0x6A, 0x24, 1, 0x23, 0, 0x04, 0x40, 0x00, 0x0B, 0x0B])
+        let f5v = std.bytes.Bytes.into_vec(move f5)
+        push_uleb(mut code, f5v.len()); code.push_bytes(f5v.view_of())
+        // f6 tc_dispatch(req_ptr, req_len)
+        let f6 = std.bytes.Bytes.new()
+        f6.push_bytes([
+            0u8,
+            // req_len == 1 -> write stderr + arm g0 + unreachable
+            0x20, 1, 0x41, 1, 0x46, 0x04, 0x40,
+                0x41, 32, 0x41, 0, 0x36, 2, 0,
+                0x41, 36, 0x41, 29, 0x36, 2, 0,
+                0x41, 2, 0x41, 32, 0x41, 1, 0x41, 48, 0x10, 0, 0x1A,
+                0x41, 1, 0x24, 0,
+                0x00,
+            0x0B,
+            // req_len == 2 -> infinite loop (fuel exhaustion)
+            0x20, 1, 0x41, 2, 0x46, 0x04, 0x40,
+                0x03, 0x40, 0x0C, 0, 0x0B,
+            0x0B,
+            // req_len == 3 -> arm g0 + proc_exit(2)
+            0x20, 1, 0x41, 3, 0x46, 0x04, 0x40,
+                0x41, 1, 0x24, 0,
+                0x41, 2, 0x10, 1,
+            0x0B,
+            0x42, 0, 0x0B,
+        ])
+        let f6v = std.bytes.Bytes.into_vec(move f6)
+        push_uleb(mut code, f6v.len()); code.push_bytes(f6v.view_of())
+        let codev = std.bytes.Bytes.into_vec(move code)
+        push_sec(mut m, 10u8, codev.view_of())
+
+        // Data segment 0 at offset 0: "fatal error: simulated panic\n" (29 bytes)
+        let ds = std.bytes.Bytes.new()
+        ds.push_bytes([1u8, 0u8, 0x41, 0x00, 0x0B, 29u8])
+        ds.push_str("fatal error: simulated panic\n")
+        let dsv = std.bytes.Bytes.into_vec(move ds)
+        push_sec(mut m, 11u8, dsv.view_of())
+        let mv = std.bytes.Bytes.into_vec(move m)
+
+        // (a) Trap (unreachable) poisons instance, preserves stderr logs, skips guest_free, refuses re-entry
+        let .Ok(wa) = WasmInstance.load(mv.view_of(), 32u32, 100_000u64) else { assert false; return }
+        assert !wa.is_poisoned()
+        assert wa.dispatch([]) { _ => [] } is .Ok(_)
+        assert !wa.is_poisoned()
+        let tr = wa.dispatch([1u8]) { _ => [] }
+        assert tr is .Err(e) && e.contains("unreachable")
+        assert wa.is_poisoned()
+        assert wa.drain_logs().contains("fatal error: simulated panic")
+        let re1 = wa.dispatch([]) { _ => [] }
+        assert re1 is .Err(e2) && e2.contains("poisoned")
+        assert WasmSys.alloc(wa.handle, 8u32) < 0 && last_error_str().contains("poisoned")
+        assert WasmSys.dispatch_begin(wa.handle, 0u32, 0u32) < 0 && last_error_str().contains("poisoned")
+        WasmSys.guest_free(wa.handle, 128u32)
+        wa.close()
+
+        // (b) Fuel exhaustion poisons instance and refuses re-entry
+        let .Ok(wb) = WasmInstance.load(mv.view_of(), 32u32, 500u64) else { assert false; return }
+        let fr = wb.dispatch([1u8, 2u8]) { _ => [] }
+        assert fr is .Err(ef) && ef.contains("fuel")
+        assert wb.is_poisoned()
+        assert wb.dispatch([]) { _ => [] } is .Err(ef2) && ef2.contains("poisoned")
+        wb.close()
+
+        // (c) proc_exit poisons instance and refuses re-entry
+        let .Ok(wc) = WasmInstance.load(mv.view_of(), 32u32, 100_000u64) else { assert false; return }
+        let pr = wc.dispatch([1u8, 2u8, 3u8]) { _ => [] }
+        assert pr is .Err(ep) && ep.contains("proc_exit")
+        assert wc.is_poisoned()
+        assert wc.dispatch([]) { _ => [] } is .Err(ep2) && ep2.contains("poisoned")
+        wc.close()
+
+        // (d) Wall-clock timeout poisons instance and refuses re-entry
+        let .Ok(wd) = WasmInstance.load(mv.view_of(), 32u32, 10_000_000_000u64) else { assert false; return }
+        let tr_to = wd.dispatch_with_timeout([1u8, 2u8], 15u32) { _ => [] }
+        assert tr_to is .Err(et) && et.contains("timeout")
+        assert wd.is_poisoned()
+        assert wd.dispatch([]) { _ => [] } is .Err(et2) && et2.contains("poisoned")
+        wd.close()
+    }
+}
+
+test "tc_wasm pre-decoded loops, if/else, br_unwind, br_table back-edge, call_indirect, memory.grow, and host-call yield/resume" {
+    provide { WasmSys } {
+        let m = std.bytes.Bytes.new()
+        m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+        // Types:
+        // 0: (i32,i32,i32,i32)->i32 (tc_host_call)
+        // 1: ()->() (_initialize)
+        // 2: ()->i64 (tc_abi_version)
+        // 3: (i32)->i32 (tc_alloc / helpers)
+        // 4: (i32)->() (tc_free)
+        // 5: (i32,i32)->i64 (tc_dispatch)
+        // 6: (i32)->i32 (duplicate signature for structural call_indirect check)
+        push_sec(mut m, 1u8, [
+            7u8,
+            0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+            0x60, 0, 0,
+            0x60, 0, 1, 0x7E,
+            0x60, 1, 0x7F, 1, 0x7F,
+            0x60, 1, 0x7F, 0,
+            0x60, 2, 0x7F, 0x7F, 1, 0x7E,
+            0x60, 1, 0x7F, 1, 0x7F,
+        ])
+        // Import 0: towncrier.tc_host_call (ty 0)
+        push_sec(mut m, 2u8, [
+            1u8,
+            9, 't', 'o', 'w', 'n', 'c', 'r', 'i', 'e', 'r',
+            12, 't', 'c', '_', 'h', 'o', 's', 't', '_', 'c', 'a', 'l', 'l',
+            0u8, 0u8,
+        ])
+        // Funcs 1..8: 1=_init(1), 2=abi(2), 3=alloc(3), 4=free(4), 5=dispatch(5),
+        //             6=double_fn(3), 7=br_table_loop_fn(3), 8=host_loop_fn(3)
+        push_sec(mut m, 3u8, [8u8, 1u8, 2u8, 3u8, 4u8, 5u8, 3u8, 3u8, 3u8])
+        // Table: 1 funcref table, min 2, max 4
+        push_sec(mut m, 4u8, [1u8, 0x70, 1u8, 2u8, 4u8])
+        // Memory: min 1 page, max 8 pages
+        push_sec(mut m, 5u8, [1u8, 1u8, 1u8, 8u8])
+        // Exports
+        push_sec(mut m, 7u8, [
+            5u8,
+            11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 1,
+            14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 2,
+            8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 3,
+            7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 4,
+            11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 5,
+        ])
+        // Element section: table[0] = func 6 (double_fn)
+        push_sec(mut m, 9u8, [1u8, 0u8, 0x41, 0x00, 0x0B, 1u8, 6u8])
+
+        let code = std.bytes.Bytes.new()
+        code.push_byte(8u8)
+        code.push_bytes([2u8, 0u8, 0x0B]) // f1 _initialize
+        code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B]) // f2 tc_abi_version
+        code.push_bytes([5u8, 0u8, 0x41, 0x80, 0x01, 0x0B]) // f3 tc_alloc -> 128
+        code.push_bytes([2u8, 0u8, 0x0B]) // f4 tc_free
+
+        // f5 tc_dispatch(req_ptr=0, req_len=1):
+        //   locals: 2=i, 3=acc, 4=old_pages
+        let f5 = std.bytes.Bytes.new()
+        f5.push_bytes([
+            1u8, 3u8, 0x7F, // 3 i32 locals (2, 3, 4)
+            // 1. Tight loop summing 1..100 => acc = 5050
+            0x41, 1, 0x21, 2, // i = 1
+            0x41, 0, 0x21, 3, // acc = 0
+            0x03, 0x40, // loop
+                0x20, 3, 0x20, 2, 0x6A, 0x21, 3, // acc += i
+                0x20, 2, 0x41, 1, 0x6A, 0x22, 2, // i = i + 1 (tee)
+                0x41, 0xE4, 0x00, 0x4C,          // i <= 100
+                0x0D, 0,                         // br_if 0 (back-edge)
+            0x0B,
+            // 2. if/else with result i32: req_len != 0 ? 7 : 13
+            0x20, 1, 0x04, 0x7F, 0x41, 7, 0x05, 0x41, 13, 0x0B,
+            0x20, 3, 0x6A, 0x21, 3,
+            // 3. br with drop=2, ar=1 -> keeps 11
+            0x02, 0x7F, 0x41, 0xE7, 0x07, 0x41, 0xF8, 0x06, 0x41, 11, 0x0C, 0, 0x0B,
+            0x20, 3, 0x6A, 0x21, 3,
+            // 4. br_if taken (drop=1, ar=1 -> 20) + br_if not-taken (3+4=7)
+            0x02, 0x7F, 0x41, 0x89, 0x06, 0x41, 20, 0x41, 1, 0x0D, 0, 0x6A, 0x0B,
+            0x20, 3, 0x6A, 0x21, 3,
+            0x02, 0x7F, 0x41, 3, 0x41, 4, 0x41, 0, 0x0D, 0, 0x6A, 0x0B,
+            0x20, 3, 0x6A, 0x21, 3,
+            // 5. br_table with back-edge: f7(4)=109 + f7(1)=1
+            0x41, 4, 0x10, 7, 0x20, 3, 0x6A, 0x21, 3,
+            0x41, 1, 0x10, 7, 0x20, 3, 0x6A, 0x21, 3,
+            // 6. call_indirect type 6 -> table[0]=f6(15) = 30
+            0x41, 15, 0x41, 0, 0x11, 6, 0, 0x20, 3, 0x6A, 0x21, 3,
+            // 7. host_loop_fn(0): 2 cooperative host calls in a loop -> 8
+            0x41, 0, 0x10, 8, 0x20, 3, 0x6A, 0x21, 3,
+            // 8. memory.grow(1): refresh mem_base/mem_size, write/read in newly grown page!
+            0x41, 1, 0x40, 0, 0x22, 4, // local 4 = old_pages
+            0x20, 3, 0x6A, 0x21, 3,    // acc += old_pages
+            // write acc to addr = old_pages * 65536 + 16, read back, store at +32
+            0x20, 4, 0x41, 16, 0x74, 0x20, 3, 0x36, 2, 16, // i32.store offset=16
+            0x20, 4, 0x41, 16, 0x74,
+            0x20, 4, 0x41, 16, 0x74, 0x28, 2, 16,          // i32.load offset=16
+            0x36, 2, 32,                                    // i32.store offset=32
+            // return (((old_pages * 65536) + 32) << 32) | 4
+            0x20, 4, 0x41, 16, 0x74, 0x41, 32, 0x6A,
+            0xAD,             // i64.extend_i32_u
+            0x42, 32, 0x86,   // << 32
+            0x42, 4, 0x84,    // | 4
+            0x0B,
+        ])
+        let f5v = std.bytes.Bytes.into_vec(move f5)
+        push_uleb(mut code, f5v.len()); code.push_bytes(f5v.view_of())
+
+        // f6 double_fn(x) = x * 2
+        let f6 = std.bytes.Bytes.new()
+        f6.push_bytes([0u8, 0x20, 0, 0x41, 2, 0x6C, 0x0B])
+        let f6v = std.bytes.Bytes.into_vec(move f6)
+        push_uleb(mut code, f6v.len()); code.push_bytes(f6v.view_of())
+
+        // f7 br_table_loop_fn(n): local 0=n, local 1=acc
+        let f7 = std.bytes.Bytes.new()
+        f7.push_bytes([
+            1u8, 1u8, 0x7F,
+            0x02, 0x7F, // block $ret_blk (result i32)
+                0x03, 0x40, // loop $L
+                    0x20, 1, 0x20, 0, 0x6A, 0x21, 1, // acc += n
+                    0x20, 0, 0x41, 1, 0x6B, 0x21, 0, // n -= 1
+                    0x02, 0x40, // block $b_one
+                        0x02, 0x40, // block $b_zero
+                            0x20, 0,
+                            0x0E, 2, 0, 1, 2, // 0->$b_zero, 1->$b_one, default->$L (back-edge!)
+                        0x0B,
+                        0x20, 1, 0x0C, 2, // br $ret_blk with acc
+                    0x0B,
+                    0x20, 1, 0x41, 0xE4, 0x00, 0x6A, 0x0F, // return acc + 100
+                0x0B,
+                0x41, 0,
+            0x0B,
+            0x0B,
+        ])
+        let f7v = std.bytes.Bytes.into_vec(move f7)
+        push_uleb(mut code, f7v.len()); code.push_bytes(f7v.view_of())
+
+        // f8 host_loop_fn(unused): calls tc_host_call twice in a loop, returns sum of reply lengths
+        let f8 = std.bytes.Bytes.new()
+        f8.push_bytes([
+            1u8, 2u8, 0x7F, // local 1=iter, local 2=sum
+            0x03, 0x40,
+                0x41, 0, 0x41, 0, 0x41, 0x80, 0x02, 0x41, 60, 0x10, 0, // tc_host_call(0,0,256,60)
+                0x20, 2, 0x6A, 0x21, 2, // sum += ret
+                0x20, 1, 0x41, 1, 0x6A, 0x22, 1, // iter++
+                0x41, 2, 0x48, // iter < 2
+                0x0D, 0,
+            0x0B,
+            0x20, 2, 0x0B,
+        ])
+        let f8v = std.bytes.Bytes.into_vec(move f8)
+        push_uleb(mut code, f8v.len()); code.push_bytes(f8v.view_of())
+
+        let codev = std.bytes.Bytes.into_vec(move code)
+        push_sec(mut m, 10u8, codev.view_of())
+
+        let mv = std.bytes.Bytes.into_vec(move m)
+        let .Ok(w) = WasmInstance.load(mv.view_of(), 32u32, 1_000_000u64) else { assert false; return }
+        let host_hits: u64 = 0u64
+
+        // First call: req_len=1 -> total = 5050 + 7 + 11 + 20 + 7 + 109 + 1 + 30 + 8 + 1 = 5244 (0x147C)
+        let .Ok(r1) = w.dispatch([1u8]) { _ =>
+            host_hits += 1u64
+            std.bytes.of_str("abcd")
+        } else {
+            w.close()
+            assert false
+            return
+        }
+        assert r1 == [0x7Cu8, 0x14u8, 0x00u8, 0x00u8]
+        assert host_hits == 2u64
+        assert w.mem_size() == 2u32 * 65536u32
+
+        // Second call: req_len=0 -> total = 5050 + 13 + 11 + 20 + 7 + 109 + 1 + 30 + 8 + 2 = 5251 (0x1483)
+        let .Ok(r2) = w.dispatch([]) { _ =>
+            host_hits += 1u64
+            std.bytes.of_str("abcd")
+        } else {
+            w.close()
+            assert false
+            return
+        }
+        assert r2 == [0x83u8, 0x14u8, 0x00u8, 0x00u8]
+        assert host_hits == 4u64
+        assert w.mem_size() == 3u32 * 65536u32
+        assert !w.is_poisoned()
         w.close()
     }
 }

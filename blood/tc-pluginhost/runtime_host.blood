@@ -10,6 +10,7 @@ pub const MAX_TIMERS_PER_PLUGIN: u64 = 16
 pub const MIN_TIMER_INTERVAL_MS: u32 = 250
 pub const DEFAULT_WASM_MEMORY_MB: u32 = 32
 pub const MAX_WASM_MEMORY_MB: u32 = 256
+pub const DEFAULT_WASM_FUEL_LIMIT: u64 = 10_000_000_000
 pub const MAX_EXPORT_BYTES: u64 = 16_777_216
 
 const HOST_GLOBAL_SETTINGS_KV_UUID: str = "__tc_host_global_settings__"
@@ -833,6 +834,14 @@ fn map_query_result_to_proto(offset: u32, qres: tc_eventlog.QueryResult) -> tc_p
     }
 }
 
+fn normalize_session_unix_ms(ts: i64) -> i64 {
+    if (ts > 0 && ts < 10_000_000_000) {
+        ts * 1000
+    } else {
+        ts
+    }
+}
+
 fn map_sessions_to_proto(rows: [tc_eventlog.FullStreamSessionRow]) -> tc_proto.HostCallResponse {
     let sessions: Vec<tc_proto.StreamSessionInfo> = Vec.with_capacity(rows.len())
     for r in rows {
@@ -840,8 +849,8 @@ fn map_sessions_to_proto(rows: [tc_eventlog.FullStreamSessionRow]) -> tc_proto.H
         let chans: Vec<str> = std.json.decode<Vec<str>>(r.channels_json) catch { _ => [] }
         sessions.push(tc_proto.StreamSessionInfo {
             id: r.id
-            started_at_unix_ms: r.started_at
-            ended_at_unix_ms: r.ended_at
+            started_at_unix_ms: normalize_session_unix_ms(r.started_at)
+            ended_at_unix_ms: normalize_session_unix_ms(r.ended_at)
             platforms: plats
             channels: chans
         })
@@ -1495,6 +1504,37 @@ fn resolve_widget_schema(manifest: tc_proto.Manifest, widget_id: str, explicit: 
     []
 }
 
+fn first_fatal_stderr_line(wlogs: str) -> str {
+    let first_non_empty = ""
+    let first_soft_err = ""
+    for raw_line in wlogs.lines() {
+        let line = raw_line.trim()
+        if (line.is_empty()) { continue }
+        if (first_non_empty.is_empty()) { first_non_empty = line.clone() }
+        let lower = std.text.ascii_lower_str(line)
+        if (lower.contains("fatal") || lower.contains("panic") || lower.contains("deadlock")) {
+            let cut = if (line.len() > 200u64) { line.floor_char_boundary(200u64) } else { line.len() }
+            return line[0u64..cut].clone()
+        }
+        if (first_soft_err.is_empty() && (lower.contains("runtime:") || lower.contains("error"))) {
+            first_soft_err = line.clone()
+        }
+    }
+    let chosen = if (!first_soft_err.is_empty()) { first_soft_err } else { first_non_empty }
+    if (chosen.is_empty()) { return "" }
+    let cut = if (chosen.len() > 200u64) { chosen.floor_char_boundary(200u64) } else { chosen.len() }
+    chosen[0u64..cut].clone()
+}
+
+fn format_wasm_dispatch_error(err: str, wlogs: str) -> str {
+    let fatal = first_fatal_stderr_line(wlogs)
+    if (fatal.is_empty()) {
+        err.clone()
+    } else {
+        "${err} (stderr: ${fatal})"
+    }
+}
+
 /// Full TownCrier WASM plugin bootstrap matching internal/pluginhost/wasm_provider.go:
 /// loads with 32 MiB initial cap -> verifies tc_abi_version -> dispatches GetManifest ->
 /// validates version, min_towncrier_version, capabilities, manifest -> re-instantiates if
@@ -1507,7 +1547,7 @@ pub fn WasmPluginSession.start_v1_with_kv(
     mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
 ) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
-    let inst = match (tc_wasm.WasmInstance.load(wasm_bytes, DEFAULT_WASM_MEMORY_MB, 200_000_000u64)) {
+    let inst = match (tc_wasm.WasmInstance.load(wasm_bytes, DEFAULT_WASM_MEMORY_MB, DEFAULT_WASM_FUEL_LIMIT)) {
         .Ok(i) => i
         .Err(e) => return .Err(tc_proto.APIError { code: .Internal, message: "load wasm failed: ${e}" })
     }
@@ -1529,7 +1569,11 @@ pub fn WasmPluginSession.start_v1_with_kv(
         tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.PermissionDenied, "host calls disallowed during GetManifest"))
     }) {
         .Ok(b) => b
-        .Err(e) => { inst.close(); return .Err(tc_proto.APIError { code: .Internal, message: "GetManifest dispatch failed: ${e}" }) }
+        .Err(e) => {
+            let wlogs = inst.drain_logs()
+            inst.close()
+            return .Err(tc_proto.APIError { code: .Internal, message: "GetManifest dispatch failed: ${format_wasm_dispatch_error(e, wlogs)}" })
+        }
     }
     let gm_penv = tc_proto.PluginEnvelope.decode(gm_raw.view_of()) catch {
         e => { inst.close(); return .Err(tc_proto.APIError { code: .Internal, message: "GetManifest decode failed: ${e}" }) }
@@ -1566,7 +1610,7 @@ pub fn WasmPluginSession.start_v1_with_kv(
     let want_mb = clamp_wasm_memory_mb(manifest.max_memory_mb)
     let active_inst = if (want_mb > DEFAULT_WASM_MEMORY_MB) {
         inst.close()
-        match (tc_wasm.WasmInstance.load(wasm_bytes, want_mb, 200_000_000u64)) {
+        match (tc_wasm.WasmInstance.load(wasm_bytes, want_mb, DEFAULT_WASM_FUEL_LIMIT)) {
             .Ok(i2) => i2
             .Err(e) => return .Err(tc_proto.APIError { code: .Internal, message: "re-instantiate wasm with ${want_mb}MB failed: ${e}" })
         }
@@ -1635,13 +1679,20 @@ pub fn WasmPluginSession.dispatch_v1(
     http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
 ) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, std.sys.Fs } {
     let wire = tc_proto.HostEnvelope.encode(env)
-    let raw_resp = sess.instance.dispatch(wire.view_of()) { hreq =>
+    let raw_resp = match (sess.instance.dispatch(wire.view_of()) { hreq =>
         let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
             _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.InvalidArgument, "unmarshal PluginEnvelope failed"))
         }
         let hresp = dispatch_host_call_v1(mut ctx, manifest.clone(), .Wasm, now_ms, pen, http_exec)
         tc_proto.HostCallResponse.encode(hresp)
-    }?
+    }) {
+        .Ok(b) => b
+        .Err(e) => {
+            let wlogs = sess.instance.drain_logs()
+            if (!wlogs.is_empty()) { ctx.append_log(manifest.uuid, wlogs) }
+            return .Err(format_wasm_dispatch_error(e, wlogs))
+        }
+    }
     let wlogs = sess.instance.drain_logs()
     if (!wlogs.is_empty()) { ctx.append_log(manifest.uuid, wlogs) }
     let decoded = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
@@ -1661,7 +1712,7 @@ pub fn WasmPluginSession.dispatch_v1_live(
     let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
     let allow_priv = ctx.allow_private_http
     let wire = tc_proto.HostEnvelope.encode(env)
-    let raw_resp = sess.instance.dispatch(wire.view_of()) { hreq =>
+    let raw_resp = match (sess.instance.dispatch(wire.view_of()) { hreq =>
         let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
             _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.InvalidArgument, "unmarshal PluginEnvelope failed"))
         }
@@ -1669,7 +1720,14 @@ pub fn WasmPluginSession.dispatch_v1_live(
             execute_plugin_https(http_req, perms.allowed_hosts.view_of(), true, allow_priv)
         }
         tc_proto.HostCallResponse.encode(hresp)
-    }?
+    }) {
+        .Ok(b) => b
+        .Err(e) => {
+            let wlogs = sess.instance.drain_logs()
+            if (!wlogs.is_empty()) { ctx.append_log(manifest.uuid, wlogs) }
+            return .Err(format_wasm_dispatch_error(e, wlogs))
+        }
+    }
     let wlogs = sess.instance.drain_logs()
     if (!wlogs.is_empty()) { ctx.append_log(manifest.uuid, wlogs) }
     let decoded = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
@@ -2055,7 +2113,7 @@ pub fn WasmPluginSession.dispatch_proto(
     mut rpc_state: HostRpcState,
 ) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys } {
     let wire = tc_proto.HostEnvelope.encode(env)
-    let raw_resp = sess.instance.dispatch(wire.view_of()) { hreq =>
+    let raw_resp = match (sess.instance.dispatch(wire.view_of()) { hreq =>
         let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
             _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.InvalidArgument, "bad PluginEnvelope"))
         }
@@ -2085,7 +2143,13 @@ pub fn WasmPluginSession.dispatch_proto(
             }
         }
         tc_proto.HostCallResponse.encode(hresp)
-    }?
+    }) {
+        .Ok(b) => b
+        .Err(e) => {
+            let wlogs = sess.instance.drain_logs()
+            return .Err(format_wasm_dispatch_error(e, wlogs))
+        }
+    }
     let decoded = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
         err => return .Err("decode PluginEnvelope failed: ${err}")
     }
@@ -3182,5 +3246,141 @@ test "eventlog RPC bridge serves query_event_logs and list_sessions while on-dis
         std.sync.Sink.release(move ready_tx)
         std.sync.Channel.release(move ready_ch)
         std.sync.Channel.close_drain(move rpc_ch) { move req => release_eventlog_bridge_req(move req) }
+    }
+}
+
+test "WasmPluginSession drains WASI stderr into logs and error on trap and normalizes legacy unix-seconds sessions" {
+    // 1. Legacy seconds vs modern ms timestamp normalization in #39 list_sessions
+    let rows: Vec<tc_eventlog.FullStreamSessionRow> = [
+        tc_eventlog.FullStreamSessionRow {
+            id: 14, started_at: 1735000000, ended_at: 1735003600
+            platforms_json: "[\"twitch\"]", channels_json: "[\"mrpoundsign\"]"
+        }
+        tc_eventlog.FullStreamSessionRow {
+            id: 16, started_at: 1735100000000, ended_at: 0
+            platforms_json: "[]", channels_json: "[]"
+        }
+    ]
+    let mapped = map_sessions_to_proto(rows.view_of())
+    assert mapped.ok
+    if (mapped.result is .ListSessions(lr)) {
+        assert lr.sessions.len() == 2u64
+        assert lr.sessions[0].started_at_unix_ms == 1735000000000
+        assert lr.sessions[0].ended_at_unix_ms == 1735003600000
+        assert lr.sessions[1].started_at_unix_ms == 1735100000000
+        assert lr.sessions[1].ended_at_unix_ms == 0
+    } else {
+        assert false
+    }
+
+    // 2. WASI stderr drained on .Err(...) in dispatch_v1_live + poisons instance
+    let man_env = tc_proto.PluginEnvelope {
+        request_id: 1u64
+        body: .Manifest(tc_proto.ManifestResponse {
+            manifest: .Some(tc_proto.Manifest {
+                uuid: "com.test.wasm.trap.stderr"
+                name: "Trap Stderr"
+                version: "1.0.0"
+                author: "Test"
+                required_capabilities: ["core.v1"]
+            })
+        })
+    }
+    let man_bytes = tc_proto.PluginEnvelope.encode(man_env)
+    let ack_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 2u64
+        body: .Ack(tc_proto.AckResponse { ok: true })
+    })
+    let stderr_msg = "runtime: goroutine stack\nfatal error: all goroutines are asleep - deadlock!\n"
+    let stderr_bytes = std.bytes.of_str(stderr_msg)
+
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    push_sec_rt(mut m, 1u8, [
+        6u8,
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F, // 0: fd_write
+        0x60, 0, 0,                               // 1: _initialize
+        0x60, 0, 1, 0x7E,                         // 2: tc_abi_version
+        0x60, 1, 0x7F, 1, 0x7F,                   // 3: tc_alloc
+        0x60, 1, 0x7F, 0,                         // 4: tc_free
+        0x60, 2, 0x7F, 0x7F, 1, 0x7E,             // 5: tc_dispatch
+    ])
+    let imp = std.bytes.Bytes.new()
+    imp.push_byte(1u8)
+    imp.push_byte(22u8); imp.push_str("wasi_snapshot_preview1")
+    imp.push_byte(8u8); imp.push_str("fd_write")
+    imp.push_byte(0u8); imp.push_byte(0u8)
+    let impv = std.bytes.Bytes.into_vec(move imp)
+    push_sec_rt(mut m, 2u8, impv.view_of())
+    push_sec_rt(mut m, 3u8, [5u8, 1u8, 2u8, 3u8, 4u8, 5u8])
+    push_sec_rt(mut m, 5u8, [1u8, 0u8, 1u8])
+    push_sec_rt(mut m, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 0x00u8, 0x0Bu8])
+    push_sec_rt(mut m, 7u8, [
+        5u8,
+        11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 1,
+        14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 2,
+        8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 3,
+        7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 4,
+        11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 5,
+    ])
+    let code = std.bytes.Bytes.new()
+    code.push_byte(5u8)
+    code.push_bytes([2u8, 0u8, 0x0B])
+    code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B])
+    code.push_bytes([5u8, 0u8, 0x41, 0xC0, 0x00, 0x0B])
+    code.push_bytes([2u8, 0u8, 0x0B])
+    let f5 = std.bytes.Bytes.new()
+    f5.push_bytes([1u8, 1u8, 0x7Fu8])
+    f5.push_bytes([0x23u8, 0u8, 0x22u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 0u8])
+    // step 0 -> Manifest
+    f5.push_bytes([0x20u8, 2u8, 0x45u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f5, 1024u64, man_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 1 -> Ack (Init)
+    f5.push_bytes([0x20u8, 2u8, 0x41u8, 1u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 2 -> write stderr_bytes at 3072 via fd_write(2, iov=16, 1, nw=32), then trap unreachable
+    f5.push_bytes([0x41u8, 16u8, 0x41u8]); push_sleb_pos_rt(mut f5, 3072u64); f5.push_bytes([0x36u8, 2u8, 0u8])
+    f5.push_bytes([0x41u8, 20u8, 0x41u8]); push_sleb_pos_rt(mut f5, stderr_bytes.len()); f5.push_bytes([0x36u8, 2u8, 0u8])
+    f5.push_bytes([0x41u8, 2u8, 0x41u8, 16u8, 0x41u8, 1u8, 0x41u8, 32u8, 0x10u8, 0u8, 0x1Au8])
+    f5.push_bytes([0x00u8, 0x0Bu8])
+    let f5v = std.bytes.Bytes.into_vec(move f5)
+    push_uleb_rt(mut code, f5v.len()); code.push_bytes(f5v.view_of())
+    let codev = std.bytes.Bytes.into_vec(move code)
+    push_sec_rt(mut m, 10u8, codev.view_of())
+
+    let ds = std.bytes.Bytes.new()
+    ds.push_byte(3u8)
+    push_data_seg_rt(mut ds, 1024u64, man_bytes.view_of())
+    push_data_seg_rt(mut ds, 2048u64, ack_bytes.view_of())
+    push_data_seg_rt(mut ds, 3072u64, stderr_bytes.view_of())
+    let dsv = std.bytes.Bytes.into_vec(move ds)
+    push_sec_rt(mut m, 11u8, dsv.view_of())
+    let wasm_bytes = std.bytes.Bytes.into_vec(move m)
+
+    provide { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.MemFs } {
+        let kv = PluginKvStore.open_memory()?
+        defer { PluginKvStore.close(move kv) }
+        let ctx = PluginHostContext.new()
+        let .Ok((sess, man)) = WasmPluginSession.start_v1(wasm_bytes.view_of(), "0.8.0", mut ctx, 1000i64) else {
+            assert false
+            return
+        }
+        let ev_env = tc_proto.HostEnvelope {
+            request_id: 3u64
+            body: .OnEvent(tc_proto.OnEventRequest {
+                event: .StreamEvent(tc_proto.StreamEvent { id: "e1", platform: "twitch", kind: "follow", display_name: "Alice" })
+            })
+        }
+        let err_res = sess.dispatch_v1_live(ev_env.clone(), man.clone(), mut ctx, mut kv, 1001i64)
+        assert err_res is .Err(msg) && msg.contains("unreachable") && msg.contains("fatal error: all goroutines are asleep - deadlock!")
+        assert sess.instance.is_poisoned()
+        let logs = ctx.get_logs(man.uuid)
+        assert logs.len() >= 1u64 && logs[0].contains("fatal error: all goroutines are asleep - deadlock!")
+
+        let re_res = sess.dispatch_v1_live(ev_env, man, mut ctx, mut kv, 1002i64)
+        assert re_res is .Err(msg2) && msg2.contains("poisoned")
+        sess.close()
     }
 }
