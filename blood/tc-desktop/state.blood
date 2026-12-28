@@ -446,6 +446,36 @@ pub enum DesktopMsg {
     SetOverlayChatX(f32)
     SetOverlayChatY(f32)
     SetOverlayChatW(f32)
+    SetOverlayMode(u64)
+    ToggleOverlayModule(str)
+    PickOverlayResPreset(u64)
+    SetUnifiedWidthInput(str)
+    SetUnifiedHeightInput(str)
+    ApplyUnifiedDims
+    ToggleUnifiedSnapGrid
+    ResetUnifiedLayout
+    StageDragStart { lx: f32, ly: f32, sw: f32, sh: f32 }
+    StageDragMove { dx: f32, dy: f32, sw: f32, sh: f32 }
+    StageDragEnd
+    SelectOverlayLayer(str)
+    MoveOverlayLayerZ { key: str, delta: i64 }
+    ToggleOverlayLayerVisible(str)
+    SetOverlayLayerScale { key: str, scale: f32 }
+    AlignOverlayLayer { key: str, how: str }
+    SetOverlayLayerCoord { key: str, field: str, val: f32 }
+    ToggleOverlaySection(str)
+    ToggleOverlayDd(str)
+    SetOverlayStyleColor { field: str, hex: str }
+    SetOverlayStyleNum { field: str, val: f32 }
+    ToggleOverlayStyleBool(str)
+    SetOverlayStyleEnum { field: str, val: str }
+    ResetGlobalOverlayTheme
+    ResetSubtitlesOverlayStyle
+    SetPluginWidgetStyleVal { storage_key: str, field_key: str, val: str }
+    TogglePluginWidgetStyleFlag { storage_key: str, flag: str }
+    SetPluginWidgetCustomCss { storage_key: str, css: str }
+    ResetPluginWidgetStyle(str)
+    InvokePluginWidgetAction { plugin_uuid: str, widget_id: str, action_key: str }
     PickLikesMode(u64)
     RegenOverlayToken
     RescanPlugins
@@ -546,6 +576,42 @@ pub enum DesktopMsg {
     SetHotkeyMode(str)
     ApplyWindowsShellConfig
     SetQuickJumpQuery(str)
+    // Milestone 1B: Color Picker, Live Log Presets, Chat Behavior, Clipboard/Preview, Network Binding & Layer Numeric Coords
+    OpenColorPicker { field: str, label: str, hex: str, with_opacity: bool, opacity: f32 }
+    CloseColorPicker
+    SetColorPickerHex(str)
+    SetColorPickerHsv { ch: str, val: f32 }
+    SetColorPickerRgb { ch: str, val: f32 }
+    SetColorPickerOpacity(f32)
+    SelectLogsSubTab(u64)
+    OpenLiveLogView(str)
+    CloseLiveLogView
+    LaunchLiveLogPopout(str)
+    OpenNewLiveLogPreset
+    OpenEditLiveLogPreset(u64)
+    CloseLiveLogPresetModal
+    SetLlpField { field: str, val: str }
+    ToggleLlpBool(str)
+    SetLlpScale(f32)
+    ToggleLlpDd(str)
+    SaveLiveLogPreset
+    DeleteLiveLogPreset(u64)
+    AssignOverlayChatPreset(str)
+    ToggleLogUseChatOverlayStyle
+    SetChatBehaviorField { field: str, val: str }
+    SetChatBehaviorNum { field: str, val: f32 }
+    ToggleChatBehaviorBool(str)
+    CopyUrlToClipboard(str)
+    OpenUrlExternal(str)
+    SetServerPortInput(str)
+    SetServerBindMode(u64)
+    SetOverlayUrlHost(str)
+    ToggleRevealLanIps
+    RefreshLanIps
+    ToggleControlApiEnabled
+    ApplyServerNetworkConfig
+    SetLayerCoordInput { key: str, field: str, val: str }
+    ApplyLayerCoords(str)
 }
 
 pub struct DesktopState {
@@ -785,6 +851,31 @@ pub struct DesktopState {
     pub viewer_vlist_offset: i64 = 0
     pub new_viewer_platform_idx: u64 = 0
     pub overlay_custom_css: str = ""
+    pub overlay_mode: str = "unified"
+    pub tts_overlay_enabled: bool = true
+    pub chat_overlay_enabled: bool = true
+    pub subtitles_overlay_enabled: bool = true
+    pub unified_overlay_width: i64 = 1920
+    pub unified_overlay_height: i64 = 1080
+    pub unified_w_input: str = "1920"
+    pub unified_h_input: str = "1080"
+    pub unified_snap_grid: bool = true
+    pub unified_layout: Map<str, tc_ws.UnifiedWidgetLayout> = tc_ws.default_unified_layout([])
+    pub overlay_chat_tts_style: tc_ws.ChatTTSOverlayStyle = tc_ws.ChatTTSOverlayStyle {}
+    pub overlay_subtitles_style: tc_ws.SubtitlesOverlayStyle = tc_ws.SubtitlesOverlayStyle {}
+    pub plugin_overlay_widgets: Vec<tc_ws.PluginOverlayWidget> = []
+    pub plugin_overlay_styles: Map<str, tc_ws.PluginOverlayStyle> = Map.new()
+    pub stage_selected_key: str = "chat"
+    pub stage_drag_active: bool = false
+    pub stage_drag_key: str = ""
+    pub stage_drag_resize: bool = false
+    pub stage_drag_orig: tc_ws.UnifiedWidgetLayout = tc_ws.UnifiedWidgetLayout {}
+    pub stage_drag_min_w: f64 = 10.0
+    pub stage_drag_min_h: f64 = 8.0
+    pub stage_snapped_cx: bool = false
+    pub stage_snapped_cy: bool = false
+    pub overlay_expanded_sections: Set<str> = Set.new()
+    pub overlay_dd_open: str = ""
     pub api_bearer_token: str = ""
     pub reveal_api_token: bool = false
     pub plugin_running: Map<str, bool> = Map.new()
@@ -817,6 +908,35 @@ pub struct DesktopState {
     pub hotkey_panic: str = "Ctrl+Shift+M"
     pub hotkey_mode: str = "Ctrl+Shift+T"
     pub quick_jump_query: str = ""
+    // Milestone 1B fields
+    pub logs_sub_tab: u64 = 0u64
+    pub live_log_presets: Vec<tc_ws.LiveLogPreset> = tc_ws.default_live_log_presets()
+    pub active_live_log_id: str = ""
+    pub log_use_chat_overlay_style: bool = true
+    pub chat_overlay_behavior: tc_ws.ChatOverlayBehavior = tc_ws.ChatOverlayBehavior {}
+    pub server_bind_host: str = "127.0.0.1"
+    pub server_port_input: str = "8765"
+    pub overlay_url_host: str = "127.0.0.1"
+    pub lan_ips: Vec<str> = ["127.0.0.1"]
+    pub reveal_lan_ips: bool = false
+    pub control_api_enabled: bool = true
+    pub layer_coord_inputs: Map<str, str> = Map.new()
+    pub color_picker_open: bool = false
+    pub color_picker_field: str = ""
+    pub color_picker_label: str = ""
+    pub color_picker_hex: str = "#38bdf8"
+    pub color_picker_with_opacity: bool = false
+    pub color_picker_opacity: f32 = 100.0
+    pub color_picker_h: f32 = 198.0
+    pub color_picker_s: f32 = 77.0
+    pub color_picker_v: f32 = 97.0
+    pub llp_modal_open: bool = false
+    pub llp_edit_id: str = ""
+    pub llp_draft: tc_ws.LiveLogPreset = tc_ws.LiveLogPreset {}
+    pub llp_dd_open: str = ""
+    pub tiktok_total_likes: u64 = 0u64
+    pub last_like_user: str = ""
+    pub last_like_count: i64 = 0
 }
 
 pub fn settings_section_matches_query(sec: SettingsSection, q_raw: str) -> bool {
@@ -889,7 +1009,66 @@ pub fn any_modal_open(s: DesktopState) -> bool {
         s.show_quick_jump ||
         s.show_about ||
         s.show_template_help ||
+        s.color_picker_open ||
+        s.llp_modal_open ||
         !s.confirm_kind.is_empty()
+}
+
+pub fn feed_entry_to_overlay_item(r: FeedEntry) -> tc_ws.OverlayFeedItem {
+    let bdg = std.text.ascii_lower_str(r.badge.trim())
+    let st_low = std.text.ascii_lower_str(r.status.trim())
+    let ek = if (bdg.contains("gift sub") || bdg.contains("giftsub")) { "gift_sub" }
+        else if (bdg.contains("super chat") || bdg.contains("superchat")) { "super_chat" }
+        else if (bdg.contains("sticker")) { "super_sticker" }
+        else if (bdg.contains("sub") || bdg.contains("member")) { "sub" }
+        else if (bdg.contains("bits") || bdg.contains("cheer")) { "cheer" }
+        else if (bdg.contains("gift")) { "gift" }
+        else if (bdg.contains("raid") || bdg.contains("host")) { "raid" }
+        else if (bdg.contains("follow")) { "follow" }
+        else if (bdg.contains("redeem")) { "redemption" }
+        else if (bdg.contains("like")) { "like" }
+        else if (bdg.contains("stt") || bdg.contains("voice")) { "stt" }
+        else if (st_low.contains("mod") || bdg.contains("mod")) { "moderation" }
+        else { "chat" }
+    let is_bot = st_low.contains("bot") || bdg == "bot"
+    tc_ws.OverlayFeedItem {
+        id: r.id.clone()
+        time_str: r.time_str.clone()
+        platform: r.platform.clone()
+        user: r.user.clone()
+        text: r.text.clone()
+        is_paid: r.is_paid
+        event_kind: ek
+        status: r.status.clone()
+        is_bot: is_bot
+    }
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+pub fn mask_host_for_display(host: str, reveal_lan: bool) -> str {
+    if (reveal_lan || is_loopback_host(host)) { host.trim() } else { "•••.•••.•••.•••" }
+}
+
+pub fn format_overlay_display_url(host: str, port: u16, path: str, query: str, reveal_lan: bool) -> str {
+    let h = if (host.trim().is_empty()) { "127.0.0.1" } else { mask_host_for_display(host, reveal_lan) }
+    if (query.trim().is_empty()) {
+        "http://${h}:${port}${path}"
+    } else {
+        "http://${h}:${port}${path}?${query}"
+    }
+}
+
+pub fn format_overlay_real_url(host: str, port: u16, path: str, query: str) -> str {
+    let h = if (host.trim().is_empty()) { "127.0.0.1" } else { host.trim() }
+    if (query.trim().is_empty()) {
+        "http://${h}:${port}${path}"
+    } else {
+        "http://${h}:${port}${path}?${query}"
+    }
 }
 
 pub fn any_dropdown_open(s: DesktopState) -> bool {
@@ -1300,6 +1479,27 @@ pub fn DesktopState.live_init(
     }
     s.log_retention_days = if (cfg.log_retention_days < 1) { 30 } else { cfg.log_retention_days }
     s.overlay_custom_css = cfg.overlay_custom_css.clone()
+    s.overlay_mode = if (std.text.ascii_lower_str(cfg.overlay_mode.trim()) == "individual") { "individual" } else { "unified" }
+    s.tts_overlay_enabled = cfg.tts_overlay_enabled
+    s.chat_overlay_enabled = cfg.chat_overlay_enabled
+    s.subtitles_overlay_enabled = cfg.subtitles_overlay_enabled
+    let (uw, uh) = tc_ws.normalize_unified_overlay_size(cfg.unified_overlay_width, cfg.unified_overlay_height)
+    s.unified_overlay_width = uw
+    s.unified_overlay_height = uh
+    s.unified_w_input = "${uw}"
+    s.unified_h_input = "${uh}"
+    s.overlay_chat_tts_style = cfg.overlay_chat_tts_style.clone()
+    s.overlay_subtitles_style = cfg.overlay_subtitles_style.clone()
+    s.plugin_overlay_styles = cfg.plugin_overlay_styles.clone()
+    s.live_log_presets = if (cfg.live_log_presets.len() == 0u64) { tc_ws.default_live_log_presets() } else { cfg.live_log_presets.clone() }
+    s.chat_overlay_behavior = cfg.chat_overlay_behavior.clone()
+    s.chat_overlay_behavior.tiktok_likes_mode = tc_ws.normalize_tiktok_likes_mode(s.chat_overlay_behavior.tiktok_likes_mode)
+    s.likes_mode_idx = if (s.chat_overlay_behavior.tiktok_likes_mode == "ticker") { 1u64 } else if (s.chat_overlay_behavior.tiktok_likes_mode == "feed") { 2u64 } else { 0u64 }
+    s.server_bind_host = if (cfg.server_bind_host.trim().is_empty()) { "127.0.0.1" } else { cfg.server_bind_host.trim() }
+    s.server_port_input = "${cfg.server_port}"
+    s.overlay_url_host = if (cfg.overlay_url_host.trim().is_empty()) { "127.0.0.1" } else { cfg.overlay_url_host.trim() }
+    s.control_api_enabled = cfg.control_api_enabled
+    s.log_use_chat_overlay_style = cfg.log_use_chat_overlay_style
     s.sb_ws_out_url = if (cfg.sb_ws_out_url.is_empty()) { "ws://127.0.0.1:8080/" } else { cfg.sb_ws_out_url.clone() }
     s.sb_ws_out_enabled = cfg.sb_ws_out_enabled
     s.win_width = if (cfg.win_width < 600.0) { 1280.0 } else { cfg.win_width }
@@ -1335,6 +1535,8 @@ pub fn DesktopState.live_init(
         s.trusted_plugins.insert(pin.plugin_id.clone(), pin.sha256_hex.clone())
     }
     s.discovered_plugins = plugins.clone()
+    rebuild_plugin_overlay_widgets(mut s)
+    s.unified_layout = tc_ws.parse_unified_layout_json(cfg.unified_layout_json, s.plugin_overlay_widgets.view_of())
     s.status_text = "Starting live services (PulseAudio + LAN GPU + HTTP :${cfg.server_port})..."
     s
 }
@@ -1555,6 +1757,22 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
         trusted_plugins: pins
         log_retention_days: s.log_retention_days
         overlay_custom_css: s.overlay_custom_css.clone()
+        overlay_mode: s.overlay_mode.clone()
+        tts_overlay_enabled: s.tts_overlay_enabled
+        chat_overlay_enabled: s.chat_overlay_enabled
+        subtitles_overlay_enabled: s.subtitles_overlay_enabled
+        unified_overlay_width: s.unified_overlay_width
+        unified_overlay_height: s.unified_overlay_height
+        unified_layout_json: tc_ws.marshal_unified_layout_json(s.unified_layout)
+        overlay_chat_tts_style: s.overlay_chat_tts_style.clone()
+        overlay_subtitles_style: s.overlay_subtitles_style.clone()
+        plugin_overlay_styles: s.plugin_overlay_styles.clone()
+        live_log_presets: s.live_log_presets.clone()
+        chat_overlay_behavior: s.chat_overlay_behavior.clone()
+        server_bind_host: s.server_bind_host.clone()
+        overlay_url_host: s.overlay_url_host.clone()
+        control_api_enabled: s.control_api_enabled
+        log_use_chat_overlay_style: s.log_use_chat_overlay_style
         sb_ws_enabled: true
         sb_ws_out_url: s.sb_ws_out_url.clone()
         sb_ws_out_enabled: s.sb_ws_out_enabled
@@ -1747,10 +1965,13 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     let eid = if (ev.id.is_empty()) { "ev-${s.seq}" } else { ev.id.clone() }
     let paid = ev.is_paid_or_event()
 
-    // TikTok Likes mode: 0=Off (drop completely), 1=Ticker (total only), 2=Feed (display without speaking)
+    // TikTok Likes mode: always track live counter/ticker, then 0=Off / 1=Ticker / 2=Feed
     if (ev.kind == .Like) {
-        if (s.likes_mode_idx == 0u64) { return }
-        if (s.likes_mode_idx == 1u64) { return }
+        let cnt: i64 = if (ev.count > 0) { ev.count } else { 1 }
+        s.tiktok_total_likes += cnt.to_u64()
+        s.last_like_user = user.clone()
+        s.last_like_count = cnt
+        if (s.likes_mode_idx != 2u64) { return }
         let next_feed: Vec<FeedEntry> = [
             FeedEntry {
                 id: eid, time_str: time_str.clone(), platform: plat
@@ -2204,6 +2425,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         }
         .PluginsScanned(list) => {
             s.discovered_plugins = list
+            rebuild_plugin_overlay_widgets(mut s)
         }
         .PluginKvLoaded { value } => {
             s.plugin_kv_saved = value
@@ -2227,6 +2449,11 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .PluginUiPatched { plugin_id, revision, nodes } => {
             let _ = revision
             s.plugin_ui_nodes.insert(plugin_id.clone(), nodes)
+        }
+        .PluginOverlayBroadcast { plugin_uuid, event_name, payload_json } => {
+            let _ = plugin_uuid
+            let _ = event_name
+            let _ = payload_json
         }
         .PluginRuntimeStatus { plugin_id, running, detail } => {
             s.plugin_running.insert(plugin_id.clone(), running)
@@ -2255,7 +2482,15 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .ServerStatus { ok, port, url } => {
             s.server_ok = ok
             s.server_port = port
+            s.server_port_input = "${port}"
             s.server_url = url
+        }
+        .LanIpsLoaded(ips) => {
+            if (ips.len() > 0u64) {
+                s.lan_ips = ips
+            } else {
+                s.lan_ips = ["127.0.0.1"]
+            }
         }
         .ServerApiSpeak { text, voice } => {
             s.seq += 1
@@ -2326,6 +2561,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .HandleEscape => {
             if (!s.confirm_kind.is_empty()) {
                 s.confirm_kind = ""
+            } else if (s.color_picker_open) {
+                s.color_picker_open = false
+            } else if (s.llp_modal_open) {
+                s.llp_modal_open = false
+                s.llp_dd_open = ""
             } else if (s.editing_viewer_idx is .Some(_)) {
                 s.editing_viewer_idx = .None
             } else if (s.show_new_action_modal) {
@@ -3491,10 +3731,215 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .SetOverlayChatX(v) => s.overlay_chat_x = std.num.clamp(v, 0.0, 0.70)
         .SetOverlayChatY(v) => s.overlay_chat_y = std.num.clamp(v, 0.0, 0.70)
         .SetOverlayChatW(v) => s.overlay_chat_w = std.num.clamp(v, 0.20, 0.80)
-        .PickLikesMode(i) => s.likes_mode_idx = i
+        .SetOverlayMode(idx) => {
+            s.overlay_mode = if (idx == 1u64) { "individual" } else { "unified" }
+            mark_dirty(mut s)
+        }
+        .ToggleOverlayModule(k) => {
+            if (k == "tts") { s.tts_overlay_enabled = !s.tts_overlay_enabled }
+            else if (k == "chat") { s.chat_overlay_enabled = !s.chat_overlay_enabled }
+            else if (k == "subtitles") { s.subtitles_overlay_enabled = !s.subtitles_overlay_enabled }
+            mark_dirty(mut s)
+        }
+        .PickOverlayResPreset(idx) => {
+            let (nw, nh): (i64, i64) = if (idx == 1u64) { (1280, 720) }
+                else if (idx == 2u64) { (2560, 1440) }
+                else if (idx == 3u64) { (3840, 2160) }
+                else if (idx == 4u64) { (1080, 1920) }
+                else { (1920, 1080) }
+            s.unified_overlay_width = nw
+            s.unified_overlay_height = nh
+            s.unified_w_input = "${nw}"
+            s.unified_h_input = "${nh}"
+            s.overlay_dd_open = ""
+            mark_dirty(mut s)
+        }
+        .SetUnifiedWidthInput(t) => s.unified_w_input = t
+        .SetUnifiedHeightInput(t) => s.unified_h_input = t
+        .ApplyUnifiedDims => {
+            let pw = std.num.parse_i64(s.unified_w_input.trim()) catch { _ => s.unified_overlay_width }
+            let ph = std.num.parse_i64(s.unified_h_input.trim()) catch { _ => s.unified_overlay_height }
+            let (nw, nh) = tc_ws.normalize_unified_overlay_size(pw, ph)
+            s.unified_overlay_width = nw
+            s.unified_overlay_height = nh
+            s.unified_w_input = "${nw}"
+            s.unified_h_input = "${nh}"
+            mark_dirty(mut s)
+            toast(mut s, "Unified canvas set to ${nw}x${nh}.", false)
+        }
+        .ToggleUnifiedSnapGrid => s.unified_snap_grid = !s.unified_snap_grid
+        .ResetUnifiedLayout => {
+            s.unified_overlay_width = 1920
+            s.unified_overlay_height = 1080
+            s.unified_w_input = "1920"
+            s.unified_h_input = "1080"
+            s.unified_layout = tc_ws.default_unified_layout(s.plugin_overlay_widgets.view_of())
+            mark_dirty(mut s)
+            toast(mut s, "Reset Unified Canvas layout to 1920x1080 default.", false)
+        }
+        .StageDragStart { lx, ly, sw, sh } => {
+            handle_stage_drag_start(mut s, lx, ly, sw, sh)
+        }
+        .StageDragMove { dx, dy, sw, sh } => {
+            handle_stage_drag_move(mut s, dx, dy, sw, sh)
+        }
+        .StageDragEnd => {
+            if (s.stage_drag_active) {
+                s.stage_drag_active = false
+                s.stage_drag_key = ""
+                s.stage_snapped_cx = false
+                s.stage_snapped_cy = false
+                mark_dirty(mut s)
+            }
+        }
+        .SelectOverlayLayer(k) => s.stage_selected_key = k
+        .MoveOverlayLayerZ { key, delta } => {
+            move_overlay_layer_z(mut s, key, delta)
+            mark_dirty(mut s)
+        }
+        .ToggleOverlayLayerVisible(k) => {
+            if (s.unified_layout.get_view(k) is .Some(r)) {
+                let next = r.to_owned()
+                next.visible = !next.visible
+                s.unified_layout.insert(k, next)
+                mark_dirty(mut s)
+            }
+        }
+        .SetOverlayLayerScale { key, scale } => {
+            if (s.unified_layout.get_view(key) is .Some(r)) {
+                let next = r.to_owned()
+                next.scale = std.num.clamp<i64>(std.f64.round(scale.to_f64()).to_i64(), 50, 200)
+                s.unified_layout.insert(key, next)
+                mark_dirty(mut s)
+            }
+        }
+        .AlignOverlayLayer { key, how } => {
+            if (s.unified_layout.get_view(key) is .Some(r)) {
+                let next = r.to_owned()
+                if (how == "left") { next.x = 0.0 }
+                else if (how == "center_h") { next.x = tc_ws.round_tenth((100.0 - next.w) * 0.5) }
+                else if (how == "right") { next.x = tc_ws.round_tenth(100.0 - next.w) }
+                else if (how == "center_v") { next.y = tc_ws.round_tenth((100.0 - next.h) * 0.5) }
+                next.x = tc_ws.clamp_f64_safe(next.x, 0.0, 100.0 - next.w)
+                next.y = tc_ws.clamp_f64_safe(next.y, 0.0, 100.0 - next.h)
+                s.unified_layout.insert(key, next)
+                mark_dirty(mut s)
+            }
+        }
+        .SetOverlayLayerCoord { key, field, val } => {
+            if (s.unified_layout.get_view(key) is .Some(r)) {
+                let next = r.to_owned()
+                let fv = tc_ws.round_tenth(val.to_f64())
+                if (field == "x") { next.x = tc_ws.clamp_f64_safe(fv, 0.0, 100.0 - next.w) }
+                else if (field == "y") { next.y = tc_ws.clamp_f64_safe(fv, 0.0, 100.0 - next.h) }
+                else if (field == "w") { next.w = tc_ws.clamp_f64_safe(fv, 10.0, 100.0 - next.x) }
+                else if (field == "h") { next.h = tc_ws.clamp_f64_safe(fv, 8.0, 100.0 - next.y) }
+                s.unified_layout.insert(key, next)
+                mark_dirty(mut s)
+            }
+        }
+        .ToggleOverlaySection(sk) => {
+            if (s.overlay_expanded_sections.contains(sk)) {
+                let _ = s.overlay_expanded_sections.remove(sk)
+            } else {
+                let _ = s.overlay_expanded_sections.insert(sk)
+            }
+        }
+        .ToggleOverlayDd(dk) => {
+            s.overlay_dd_open = if (s.overlay_dd_open == dk) { "" } else { dk }
+        }
+        .SetOverlayStyleColor { field, hex } => {
+            apply_overlay_style_color(mut s, field, hex)
+            mark_dirty(mut s)
+        }
+        .SetOverlayStyleNum { field, val } => {
+            apply_overlay_style_num(mut s, field, val.to_f64())
+            mark_dirty(mut s)
+        }
+        .ToggleOverlayStyleBool(field) => {
+            if (field != "noop") {
+                apply_overlay_style_bool(mut s, field)
+                mark_dirty(mut s)
+            }
+        }
+        .SetOverlayStyleEnum { field, val } => {
+            apply_overlay_style_enum(mut s, field, val)
+            s.overlay_dd_open = ""
+            mark_dirty(mut s)
+        }
+        .ResetGlobalOverlayTheme => {
+            let def = tc_ws.ChatTTSOverlayStyle {}
+            s.overlay_chat_tts_style.bg_color = def.bg_color
+            s.overlay_chat_tts_style.bg_opacity = def.bg_opacity
+            s.overlay_chat_tts_style.paid_bg_color = def.paid_bg_color
+            s.overlay_chat_tts_style.paid_bg_opacity = def.paid_bg_opacity
+            s.overlay_chat_tts_style.border_color = def.border_color
+            s.overlay_chat_tts_style.name_color = def.name_color
+            s.overlay_chat_tts_style.text_color = def.text_color
+            s.overlay_chat_tts_style.trans_color = def.trans_color
+            s.overlay_chat_tts_style.show_card_borders = def.show_card_borders
+            s.overlay_chat_tts_style.font_scale = def.font_scale
+            s.overlay_chat_tts_style.card_radius = def.card_radius
+            mark_dirty(mut s)
+            toast(mut s, "Reset Global Overlay Theme to Obsidian Slate default.", false)
+        }
+        .ResetSubtitlesOverlayStyle => {
+            s.overlay_subtitles_style = tc_ws.SubtitlesOverlayStyle {}
+            mark_dirty(mut s)
+            toast(mut s, "Reset Voice Subtitles Style to default.", false)
+        }
+        .SetPluginWidgetStyleVal { storage_key, field_key, val } => {
+            let cur = s.plugin_overlay_styles.lookup(storage_key) ?? tc_ws.PluginOverlayStyle {}
+            cur.values.insert(field_key, val)
+            let sj = std.json.encode(cur)
+            s.plugin_overlay_styles.insert(storage_key.clone(), cur)
+            notify_plugin_style_change(mut s, storage_key, sj)
+            mark_dirty(mut s)
+        }
+        .TogglePluginWidgetStyleFlag { storage_key, flag } => {
+            let cur = s.plugin_overlay_styles.lookup(storage_key) ?? tc_ws.PluginOverlayStyle {}
+            if (flag == "use_host_theme") { cur.use_host_theme = !cur.use_host_theme }
+            else if (flag == "hide_card_borders") { cur.hide_card_borders = !cur.hide_card_borders }
+            let sj = std.json.encode(cur)
+            s.plugin_overlay_styles.insert(storage_key.clone(), cur)
+            notify_plugin_style_change(mut s, storage_key, sj)
+            mark_dirty(mut s)
+        }
+        .SetPluginWidgetCustomCss { storage_key, css } => {
+            let cur = s.plugin_overlay_styles.lookup(storage_key) ?? tc_ws.PluginOverlayStyle {}
+            cur.custom_css = css
+            let sj = std.json.encode(cur)
+            s.plugin_overlay_styles.insert(storage_key.clone(), cur)
+            notify_plugin_style_change(mut s, storage_key, sj)
+            mark_dirty(mut s)
+        }
+        .ResetPluginWidgetStyle(storage_key) => {
+            let _ = s.plugin_overlay_styles.remove(storage_key)
+            rebuild_plugin_overlay_widgets(mut s)
+            notify_plugin_style_change(mut s, storage_key, "{}")
+            mark_dirty(mut s)
+            toast(mut s, "Reset plugin widget style to defaults.", false)
+        }
+        .InvokePluginWidgetAction { plugin_uuid, widget_id, action_key } => {
+            let skey = tc_ws.plugin_style_storage_key(plugin_uuid, widget_id)
+            let vals_j = if (s.plugin_overlay_styles.get_view(skey) is .Some(ps)) {
+                std.json.encode(ps.values.clone())
+            } else {
+                "{}"
+            }
+            emit_cmd(mut s, .InvokePluginOverlayAction {
+                plugin_uuid: plugin_uuid, widget_id: widget_id, action_key: action_key, values_json: vals_j
+            })
+        }
+        .PickLikesMode(i) => {
+            s.likes_mode_idx = i % 3u64
+            s.chat_overlay_behavior.tiktok_likes_mode = if (s.likes_mode_idx == 1u64) { "ticker" } else if (s.likes_mode_idx == 2u64) { "feed" } else { "off" }
+            mark_dirty(mut s)
+        }
         .RegenOverlayToken => {
             s.seq += 1
             s.overlay_token = "tc_live_${s.seq}"
+            mark_dirty(mut s)
             toast(mut s, "Rotated overlay auth token.", false)
         }
         .RescanPlugins => emit_cmd(mut s, .RescanPlugins)
@@ -3872,6 +4317,305 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 s.obs_status = "OBS: connecting..."
             }
         }
+        .OpenColorPicker { field, label, hex, with_opacity, opacity } => {
+            let (cr, cg, cb) = tc_kit.parse_hex_rgb_u8(hex) ?? (56u8, 189u8, 248u8)
+            let (ch, cs, cv) = tc_kit.rgb_to_hsv(cr, cg, cb)
+            s.color_picker_open = true
+            s.color_picker_field = field
+            s.color_picker_label = label
+            s.color_picker_hex = tc_kit.rgb_to_hex(cr, cg, cb)
+            s.color_picker_with_opacity = with_opacity
+            s.color_picker_opacity = std.num.clamp<f32>(opacity, 0.0, 100.0)
+            s.color_picker_h = ch
+            s.color_picker_s = cs
+            s.color_picker_v = cv
+        }
+        .CloseColorPicker => s.color_picker_open = false
+        .SetColorPickerHex(hx) => {
+            s.color_picker_hex = hx.clone()
+            if (tc_kit.parse_hex_rgb_u8(hx) is .Some((cr, cg, cb))) {
+                let (ch, cs, cv) = tc_kit.rgb_to_hsv(cr, cg, cb)
+                s.color_picker_h = ch
+                s.color_picker_s = cs
+                s.color_picker_v = cv
+                apply_color_picker_target(mut s, tc_kit.rgb_to_hex(cr, cg, cb))
+                mark_dirty(mut s)
+            }
+        }
+        .SetColorPickerHsv { ch, val } => {
+            if (ch == "h") { s.color_picker_h = std.num.clamp<f32>(val, 0.0, 359.0) }
+            else if (ch == "s") { s.color_picker_s = std.num.clamp<f32>(val, 0.0, 100.0) }
+            else if (ch == "v") { s.color_picker_v = std.num.clamp<f32>(val, 0.0, 100.0) }
+            let (cr, cg, cb) = tc_kit.hsv_to_rgb(s.color_picker_h, s.color_picker_s, s.color_picker_v)
+            let hx = tc_kit.rgb_to_hex(cr, cg, cb)
+            s.color_picker_hex = hx.clone()
+            apply_color_picker_target(mut s, hx)
+            mark_dirty(mut s)
+        }
+        .SetColorPickerRgb { ch, val } => {
+            let (cr, cg, cb) = tc_kit.hsv_to_rgb(s.color_picker_h, s.color_picker_s, s.color_picker_v)
+            let cu = std.num.clamp<i32>(std.f64.round(val.to_f64()).to_i32(), 0, 255).to_u8()
+            let (nr, ng, nb): (u8, u8, u8) = if (ch == "r") { (cu, cg, cb) } else if (ch == "g") { (cr, cu, cb) } else { (cr, cg, cu) }
+            let (nh, ns, nv) = tc_kit.rgb_to_hsv(nr, ng, nb)
+            s.color_picker_h = nh
+            s.color_picker_s = ns
+            s.color_picker_v = nv
+            let hx = tc_kit.rgb_to_hex(nr, ng, nb)
+            s.color_picker_hex = hx.clone()
+            apply_color_picker_target(mut s, hx)
+            mark_dirty(mut s)
+        }
+        .SetColorPickerOpacity(op) => {
+            s.color_picker_opacity = std.num.clamp<f32>(op, 0.0, 100.0)
+            let op_field = color_picker_opacity_field(s.color_picker_field)
+            if (!op_field.is_empty()) {
+                apply_overlay_style_num(mut s, op_field, s.color_picker_opacity.to_f64())
+                mark_dirty(mut s)
+            }
+        }
+        .SelectLogsSubTab(idx) => {
+            s.logs_sub_tab = idx % 3u64
+            if (s.logs_sub_tab != 0u64) { s.active_live_log_id = "" }
+        }
+        .OpenLiveLogView(pid) => {
+            s.active_tab = .Logs
+            s.logs_sub_tab = 0u64
+            s.active_live_log_id = pid
+        }
+        .CloseLiveLogView => s.active_live_log_id = ""
+        .LaunchLiveLogPopout(pid) => {
+            emit_cmd(mut s, .LaunchLiveLogPopout(pid))
+            toast(mut s, "Opening detached Live Log window...", false)
+        }
+        .OpenNewLiveLogPreset => {
+            s.llp_modal_open = true
+            s.llp_edit_id = ""
+            s.llp_dd_open = ""
+            s.llp_draft = tc_ws.LiveLogPreset {
+                name: "New Live Log"
+                session_mode: "latest"
+                show_summary: true
+            }
+        }
+        .OpenEditLiveLogPreset(idx) => {
+            if (idx < s.live_log_presets.len()) {
+                s.llp_modal_open = true
+                s.llp_edit_id = s.live_log_presets[idx].id.clone()
+                s.llp_draft = s.live_log_presets[idx].clone()
+                s.llp_dd_open = ""
+            }
+        }
+        .CloseLiveLogPresetModal => {
+            s.llp_modal_open = false
+            s.llp_dd_open = ""
+        }
+        .SetLlpField { field, val } => {
+            if (field == "name") { s.llp_draft.name = val }
+            else if (field == "session_mode") { s.llp_draft.session_mode = val }
+            else if (field == "platform") { s.llp_draft.platform = val }
+            else if (field == "event_type") { s.llp_draft.event_type = val; s.llp_dd_open = "" }
+            else if (field == "outcome") { s.llp_draft.outcome = val; s.llp_dd_open = "" }
+            else if (field == "user_query") { s.llp_draft.user_query = val }
+            else if (field == "text_query") { s.llp_draft.text_query = val }
+            else if (field == "scroll_direction") { s.llp_draft.scroll_direction = val }
+            else if (field == "summary_position") { s.llp_draft.summary_position = val }
+            else if (field == "group_messages") { s.llp_draft.group_messages = val }
+        }
+        .ToggleLlpBool(field) => {
+            if (field == "hide_bots") { s.llp_draft.hide_bots = !s.llp_draft.hide_bots }
+            else if (field == "show_summary") { s.llp_draft.show_summary = !s.llp_draft.show_summary }
+            else if (field == "show_chat_input") { s.llp_draft.show_chat_input = !s.llp_draft.show_chat_input }
+            else if (field == "show_stt") { s.llp_draft.show_stt = !s.llp_draft.show_stt }
+        }
+        .SetLlpScale(val) => {
+            let sc = std.f64.round(val.to_f64()).to_i64()
+            s.llp_draft.chat_scale = if (sc <= 0) { 0 } else { std.num.clamp<i64>(sc, 50, 300) }
+        }
+        .ToggleLlpDd(dk) => {
+            s.llp_dd_open = if (s.llp_dd_open == dk) { "" } else { dk }
+        }
+        .SaveLiveLogPreset => {
+            let nm = s.llp_draft.name.trim()
+            if (nm.is_empty()) {
+                toast(mut s, "Enter a Live Log view name.", true)
+                return
+            }
+            let saved = s.llp_draft.clone()
+            saved.name = nm.clone()
+            if (s.llp_edit_id.is_empty()) {
+                s.seq += 1
+                saved.id = "llp-${s.seq}-${s.now_ms}"
+                s.live_log_presets.push(saved)
+                toast(mut s, "Created Live Log '${nm}'.", false)
+            } else {
+                saved.id = s.llp_edit_id.clone()
+                for i in 0..s.live_log_presets.len() {
+                    if (s.live_log_presets[i].id == s.llp_edit_id) {
+                        s.live_log_presets[i] = saved
+                        break
+                    }
+                }
+                toast(mut s, "Updated Live Log '${nm}'.", false)
+            }
+            s.llp_modal_open = false
+            s.llp_dd_open = ""
+            mark_dirty(mut s)
+        }
+        .DeleteLiveLogPreset(idx) => {
+            if (idx < s.live_log_presets.len() && s.live_log_presets.len() > 1u64) {
+                let del_id = s.live_log_presets[idx].id.clone()
+                let del_name = s.live_log_presets[idx].name.clone()
+                let kept: Vec<tc_ws.LiveLogPreset> = []
+                for i in 0..s.live_log_presets.len() {
+                    if (i != idx) { kept.push(s.live_log_presets[i].clone()) }
+                }
+                s.live_log_presets = kept
+                if (s.active_live_log_id == del_id) { s.active_live_log_id = "" }
+                if (s.chat_overlay_behavior.preset_id == del_id && s.live_log_presets.len() > 0u64) {
+                    s.chat_overlay_behavior.preset_id = s.live_log_presets[0].id.clone()
+                }
+                mark_dirty(mut s)
+                toast(mut s, "Deleted Live Log '${del_name}'.", false)
+            }
+        }
+        .AssignOverlayChatPreset(pid) => {
+            s.chat_overlay_behavior.preset_id = pid
+            mark_dirty(mut s)
+            toast(mut s, "Assigned Live Log preset to OBS Chat Overlay.", false)
+        }
+        .ToggleLogUseChatOverlayStyle => {
+            s.log_use_chat_overlay_style = !s.log_use_chat_overlay_style
+            mark_dirty(mut s)
+        }
+        .SetChatBehaviorField { field, val } => {
+            if (field == "preset_id") { s.chat_overlay_behavior.preset_id = val }
+            else if (field == "summary_position") { s.chat_overlay_behavior.summary_position = val }
+            else if (field == "scroll_direction") { s.chat_overlay_behavior.scroll_direction = val }
+            else if (field == "tiktok_likes_mode") {
+                let nm = tc_ws.normalize_tiktok_likes_mode(val)
+                s.chat_overlay_behavior.tiktok_likes_mode = nm.clone()
+                s.likes_mode_idx = if (nm == "ticker") { 1u64 } else if (nm == "feed") { 2u64 } else { 0u64 }
+            }
+            s.overlay_dd_open = ""
+            mark_dirty(mut s)
+        }
+        .SetChatBehaviorNum { field, val } => {
+            if (field == "fade_seconds") {
+                s.chat_overlay_behavior.fade_seconds = std.num.clamp<i64>(std.f64.round(val.to_f64()).to_i64(), 0, 3600)
+            }
+            s.overlay_dd_open = ""
+            mark_dirty(mut s)
+        }
+        .ToggleChatBehaviorBool(field) => {
+            if (field == "show_summary") { s.chat_overlay_behavior.show_summary = !s.chat_overlay_behavior.show_summary }
+            else if (field == "group_messages") { s.chat_overlay_behavior.group_messages = !s.chat_overlay_behavior.group_messages }
+            else if (field == "show_tiktok_likes_counter") { s.chat_overlay_behavior.show_tiktok_likes_counter = !s.chat_overlay_behavior.show_tiktok_likes_counter }
+            mark_dirty(mut s)
+        }
+        .CopyUrlToClipboard(url) => {
+            emit_cmd(mut s, .CopyToClipboard(url))
+            toast(mut s, "Copied URL to clipboard.", false)
+        }
+        .OpenUrlExternal(url) => {
+            emit_cmd(mut s, .OpenExternalUrl(url))
+            toast(mut s, "Opening Live Preview in browser...", false)
+        }
+        .SetServerPortInput(pt) => s.server_port_input = pt
+        .SetServerBindMode(idx) => {
+            s.server_bind_host = if (idx == 1u64) { "0.0.0.0" } else { "127.0.0.1" }
+            mark_dirty(mut s)
+        }
+        .SetOverlayUrlHost(h) => {
+            s.overlay_url_host = h.trim()
+            mark_dirty(mut s)
+        }
+        .ToggleRevealLanIps => s.reveal_lan_ips = !s.reveal_lan_ips
+        .RefreshLanIps => emit_cmd(mut s, .RefreshLanIps)
+        .ToggleControlApiEnabled => {
+            s.control_api_enabled = !s.control_api_enabled
+            mark_dirty(mut s)
+        }
+        .ApplyServerNetworkConfig => {
+            let parsed_p: Option<u64> = try { .Some(std.num.parse_u64(s.server_port_input.trim())?) } catch { _ => .None }
+            if (parsed_p is .Some(n)) {
+                if (n >= 1024u64 && n <= 65535u64) {
+                    s.server_port = n.to_u16()
+                    s.server_port_input = "${n}"
+                }
+            }
+            let bind_h = if (s.server_bind_host.trim().is_empty()) { "127.0.0.1" } else { s.server_bind_host.trim() }
+            s.server_bind_host = bind_h.clone()
+            emit_cmd(mut s, .RestartControlServer { bind_host: bind_h.clone(), port: s.server_port })
+            mark_dirty(mut s)
+            toast(mut s, "Restarting overlay server on ${bind_h}:${s.server_port}...", false)
+        }
+        .SetLayerCoordInput { key, field, val } => {
+            s.layer_coord_inputs.insert("${key}:${field}", val)
+        }
+        .ApplyLayerCoords(key) => {
+            if (s.unified_layout.get_view(key) is .Some(r)) {
+                let next = r.to_owned()
+                if (s.layer_coord_inputs.get_view("${key}:x") is .Some(sx)) {
+                    if (parse_opt_f64(sx) is .Some(vx)) { next.x = tc_ws.round_tenth(vx) }
+                }
+                if (s.layer_coord_inputs.get_view("${key}:y") is .Some(sy)) {
+                    if (parse_opt_f64(sy) is .Some(vy)) { next.y = tc_ws.round_tenth(vy) }
+                }
+                if (s.layer_coord_inputs.get_view("${key}:w") is .Some(sw)) {
+                    if (parse_opt_f64(sw) is .Some(vw)) { next.w = tc_ws.round_tenth(vw) }
+                }
+                if (s.layer_coord_inputs.get_view("${key}:h") is .Some(sh)) {
+                    if (parse_opt_f64(sh) is .Some(vh)) { next.h = tc_ws.round_tenth(vh) }
+                }
+                next.w = tc_ws.clamp_f64_safe(next.w, 8.0, 100.0)
+                next.h = tc_ws.clamp_f64_safe(next.h, 6.0, 100.0)
+                next.x = tc_ws.clamp_f64_safe(next.x, 0.0, 100.0 - next.w)
+                next.y = tc_ws.clamp_f64_safe(next.y, 0.0, 100.0 - next.h)
+                s.unified_layout.insert(key.clone(), next)
+                let _ = s.layer_coord_inputs.remove("${key}:x")
+                let _ = s.layer_coord_inputs.remove("${key}:y")
+                let _ = s.layer_coord_inputs.remove("${key}:w")
+                let _ = s.layer_coord_inputs.remove("${key}:h")
+                mark_dirty(mut s)
+            }
+        }
+    }
+}
+
+fn parse_opt_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if (t.is_empty()) { return .None }
+    try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+}
+
+fn color_picker_opacity_field(field: str) -> str {
+    if (field == "bg_color") { "bg_opacity" }
+    else if (field == "paid_bg_color") { "paid_bg_opacity" }
+    else if (field == "chat_ov_bg_color") { "chat_ov_bg_opacity" }
+    else if (field == "chat_ov_paid_bg_color") { "chat_ov_paid_bg_opacity" }
+    else if (field == "tts_ov_bg_color") { "tts_ov_bg_opacity" }
+    else if (field == "sub_bg_color") { "sub_bg_opacity" }
+    else if (field == "sub_badge_color") { "sub_badge_opacity" }
+    else { "" }
+}
+
+fn apply_color_picker_target(mut s: DesktopState, hex: str) {
+    let f = s.color_picker_field.clone()
+    if (f.starts_with("pw:")) {
+        // Format: pw:<storage_key>::<field_key>
+        let rest = f[3u64..f.len()].clone()
+        let sep_opt: Option<u64> = try { .Some(rest.find("::")?) } catch { NotFound { .. } => .None }
+        if (sep_opt is .Some(si)) {
+            let skey = rest[0u64..si].clone()
+            let fkey = rest[(si + 2u64)..rest.len()].clone()
+            let cur = s.plugin_overlay_styles.lookup(skey) ?? tc_ws.PluginOverlayStyle {}
+            cur.values.insert(fkey, hex.clone())
+            let sj = std.json.encode(cur)
+            s.plugin_overlay_styles.insert(skey.clone(), cur)
+            notify_plugin_style_change(mut s, skey, sj)
+        }
+    } else {
+        apply_overlay_style_color(mut s, f, hex)
     }
 }
 
@@ -4037,4 +4781,402 @@ test "obs bidirectional mic-mute sync, manual override, and fail-open disconnect
     s.obs_mic_input = "Mic1"
     apply_backend_event(mut s, .ObsEvent(.InputNameChanged { old_name: "Mic1", new_name: "Desk Mic" }))
     assert s.obs_mic_input == "Desk Mic"
+}
+
+fn rebuild_plugin_overlay_widgets(mut s: DesktopState) {
+    let out: Vec<tc_ws.PluginOverlayWidget> = []
+    for dp in s.discovered_plugins {
+        if (dp.overlay_widgets_json.trim().is_empty()) { continue }
+        let ws = tc_ws.parse_plugin_overlay_widgets_from_manifest_json(dp.id, dp.name, dp.overlay_widgets_json)
+        for w in ws {
+            let owned_w = w.clone()
+            let skey = tc_ws.plugin_style_storage_key(owned_w.plugin_uuid, owned_w.widget_id)
+            if (s.plugin_overlay_styles.get_view(skey) is .Some(saved)) {
+                owned_w.style = saved.to_owned()
+            }
+            out.push(owned_w)
+        }
+    }
+    s.plugin_overlay_widgets = out
+    s.unified_layout = tc_ws.normalize_unified_layout(s.unified_layout, s.plugin_overlay_widgets.view_of())
+}
+
+fn notify_plugin_style_change(mut s: DesktopState, storage_key: str, style_json: str) {
+    let col_opt: Option<u64> = try { .Some(storage_key.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(ci) = col_opt else { return }
+    let puuid = storage_key[0u64..ci].clone()
+    let wid = storage_key[(ci + 1u64)..storage_key.len()].clone()
+    emit_cmd(mut s, .NotifyPluginOverlayStyle { plugin_uuid: puuid, widget_id: wid, style_json: style_json.clone() })
+}
+
+fn snap_stage_val(v: f64, snap_grid: bool) -> f64 {
+    if (snap_grid) {
+        std.f64.round(v / 2.0) * 2.0
+    } else {
+        tc_ws.round_tenth(v)
+    }
+}
+
+fn handle_stage_drag_start(mut s: DesktopState, lx: f32, ly: f32, sw: f32, sh: f32) {
+    if (sw <= 1.0 || sh <= 1.0) { return }
+    let items = collect_overlay_layer_items(s)
+    let hit_key = ""
+    let hit_z: i64 = -99999
+    let hit_resize = false
+    let hit_orig = tc_ws.UnifiedWidgetLayout {}
+    let hit_min_w: f64 = 10.0
+    let hit_min_h: f64 = 8.0
+    for it in items {
+        if (!it.enabled || !it.rect.visible) { continue }
+        let bx = (it.rect.x / 100.0).to_f32() * sw
+        let by = (it.rect.y / 100.0).to_f32() * sh
+        let bw = (it.rect.w / 100.0).to_f32() * sw
+        let bh = (it.rect.h / 100.0).to_f32() * sh
+        if (lx >= bx && lx <= bx + bw && ly >= by && ly <= by + bh) {
+            if (hit_key.is_empty() || it.rect.z > hit_z || (it.rect.z == hit_z && it.key > hit_key)) {
+                hit_key = it.key.clone()
+                hit_z = it.rect.z
+                hit_resize = lx >= bx + bw - 22.0 && ly >= by + bh - 22.0
+                hit_orig = it.rect.clone()
+                hit_min_w = it.min_w
+                hit_min_h = it.min_h
+            }
+        }
+    }
+    if (hit_key.is_empty()) {
+        s.stage_drag_active = false
+        s.stage_drag_key = ""
+        return
+    }
+    s.stage_selected_key = hit_key.clone()
+    s.stage_drag_active = true
+    s.stage_drag_key = hit_key
+    s.stage_drag_resize = hit_resize
+    s.stage_drag_orig = hit_orig
+    s.stage_drag_min_w = std.num.max<f64>(8.0, hit_min_w)
+    s.stage_drag_min_h = std.num.max<f64>(6.0, hit_min_h)
+    s.stage_snapped_cx = false
+    s.stage_snapped_cy = false
+}
+
+fn handle_stage_drag_move(mut s: DesktopState, dx: f32, dy: f32, sw: f32, sh: f32) {
+    if (!s.stage_drag_active || s.stage_drag_key.is_empty() || sw <= 1.0 || sh <= 1.0) { return }
+    let dx_pct = (dx / sw).to_f64() * 100.0
+    let dy_pct = (dy / sh).to_f64() * 100.0
+    let upd = s.stage_drag_orig.clone()
+    s.stage_snapped_cx = false
+    s.stage_snapped_cy = false
+    if (s.stage_drag_resize) {
+        let nw = snap_stage_val(s.stage_drag_orig.w + dx_pct, s.unified_snap_grid)
+        let nh = snap_stage_val(s.stage_drag_orig.h + dy_pct, s.unified_snap_grid)
+        upd.w = tc_ws.clamp_f64_safe(nw, s.stage_drag_min_w, 100.0 - s.stage_drag_orig.x)
+        upd.h = tc_ws.clamp_f64_safe(nh, s.stage_drag_min_h, 100.0 - s.stage_drag_orig.y)
+    } else {
+        let raw_x = tc_ws.clamp_f64_safe(s.stage_drag_orig.x + dx_pct, 0.0, 100.0 - s.stage_drag_orig.w)
+        let raw_y = tc_ws.clamp_f64_safe(s.stage_drag_orig.y + dy_pct, 0.0, 100.0 - s.stage_drag_orig.h)
+        let cx = tc_ws.round_tenth((100.0 - s.stage_drag_orig.w) * 0.5)
+        let cy = tc_ws.round_tenth((100.0 - s.stage_drag_orig.h) * 0.5)
+        let diff_x = if (raw_x > cx) { raw_x - cx } else { cx - raw_x }
+        let diff_y = if (raw_y > cy) { raw_y - cy } else { cy - raw_y }
+        if (diff_x <= 1.5) {
+            upd.x = cx
+            s.stage_snapped_cx = true
+        } else {
+            upd.x = tc_ws.clamp_f64_safe(snap_stage_val(raw_x, s.unified_snap_grid), 0.0, 100.0 - s.stage_drag_orig.w)
+        }
+        if (diff_y <= 1.5) {
+            upd.y = cy
+            s.stage_snapped_cy = true
+        } else {
+            upd.y = tc_ws.clamp_f64_safe(snap_stage_val(raw_y, s.unified_snap_grid), 0.0, 100.0 - s.stage_drag_orig.h)
+        }
+    }
+    s.unified_layout.insert(s.stage_drag_key.clone(), upd)
+}
+
+fn move_overlay_layer_z(mut s: DesktopState, key: str, delta: i64) {
+    let items = collect_overlay_layer_items(s)
+    let ordered: Vec<(str, i64)> = []
+    for it in items {
+        if (it.enabled) { ordered.push((it.key.clone(), it.rect.z)) }
+    }
+    let n = ordered.len()
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            let (ki, zi) = ordered[i]
+            let (kj, zj) = ordered[j]
+            if (zj > zi || (zj == zi && kj < ki)) {
+                let tmp = ordered[i].clone()
+                ordered[i] = ordered[j].clone()
+                ordered[j] = tmp
+            }
+        }
+    }
+    let idx_opt: Option<u64> = .None
+    for i in 0..n {
+        if (ordered[i].0 == key) { idx_opt = .Some(i); break }
+    }
+    let .Some(idx) = idx_opt else { return }
+    let target_i64 = idx.to_i64() + delta
+    if (target_i64 < 0 || target_i64 >= n.to_i64()) { return }
+    let ti = target_i64.to_u64()
+    let tmp = ordered[idx].clone()
+    ordered[idx] = ordered[ti].clone()
+    ordered[ti] = tmp
+    for i in 0..n {
+        let lk = ordered[i].0.clone()
+        if (s.unified_layout.get_view(lk) is .Some(r)) {
+            let upd = r.to_owned()
+            upd.z = n.to_i64() - i.to_i64()
+            s.unified_layout.insert(lk, upd)
+        }
+    }
+    s.stage_selected_key = key.clone()
+}
+
+fn apply_overlay_style_color(mut s: DesktopState, field: str, hex: str) {
+    let hx = hex.clone()
+    if (field == "bg_color") { s.overlay_chat_tts_style.bg_color = hx }
+    else if (field == "paid_bg_color") { s.overlay_chat_tts_style.paid_bg_color = hx }
+    else if (field == "border_color") { s.overlay_chat_tts_style.border_color = hx }
+    else if (field == "name_color") { s.overlay_chat_tts_style.name_color = hx }
+    else if (field == "text_color") { s.overlay_chat_tts_style.text_color = hx }
+    else if (field == "trans_color") { s.overlay_chat_tts_style.trans_color = hx }
+    else if (field == "platform_bg_twitch") { s.overlay_chat_tts_style.platform_bg_twitch = hx }
+    else if (field == "platform_bg_youtube") { s.overlay_chat_tts_style.platform_bg_youtube = hx }
+    else if (field == "platform_bg_kick") { s.overlay_chat_tts_style.platform_bg_kick = hx }
+    else if (field == "platform_bg_tiktok") { s.overlay_chat_tts_style.platform_bg_tiktok = hx }
+    else if (field == "event_color_positive") { s.overlay_chat_tts_style.event_color_positive = hx }
+    else if (field == "event_color_actionable") { s.overlay_chat_tts_style.event_color_actionable = hx }
+    else if (field == "event_color_mod") { s.overlay_chat_tts_style.event_color_mod = hx }
+    else if (field == "chat_ov_bg_color") { s.overlay_chat_tts_style.chat_override.bg_color = hx }
+    else if (field == "chat_ov_paid_bg_color") { s.overlay_chat_tts_style.chat_override.paid_bg_color = hx }
+    else if (field == "chat_ov_border_color") { s.overlay_chat_tts_style.chat_override.border_color = hx }
+    else if (field == "chat_ov_name_color") { s.overlay_chat_tts_style.chat_override.name_color = hx }
+    else if (field == "chat_ov_text_color") { s.overlay_chat_tts_style.chat_override.text_color = hx }
+    else if (field == "chat_ov_trans_color") { s.overlay_chat_tts_style.chat_override.trans_color = hx }
+    else if (field == "tts_ov_bg_color") { s.overlay_chat_tts_style.tts_override.bg_color = hx }
+    else if (field == "tts_ov_border_color") { s.overlay_chat_tts_style.tts_override.border_color = hx }
+    else if (field == "tts_ov_name_color") { s.overlay_chat_tts_style.tts_override.name_color = hx }
+    else if (field == "tts_ov_text_color") { s.overlay_chat_tts_style.tts_override.text_color = hx }
+    else if (field == "sub_bg_color") { s.overlay_subtitles_style.sub_bg_color = hx }
+    else if (field == "sub_border_color") { s.overlay_subtitles_style.sub_border_color = hx }
+    else if (field == "sub_badge_color") { s.overlay_subtitles_style.sub_badge_color = hx }
+    else if (field == "sub_text_color") { s.overlay_subtitles_style.sub_text_color = hx }
+    else if (field == "sub_outline_color") { s.overlay_subtitles_style.sub_outline_color = hx }
+    else if (field.starts_with("pe:")) {
+        let parts = field.split(":")
+        if (parts.len() == 3u64) {
+            let plat = parts[1].clone()
+            let cat = parts[2].clone()
+            let cols = s.overlay_chat_tts_style.effective_platform_event_colors(plat)
+            if (cat == "pos") { cols.positive = hx }
+            else if (cat == "act") { cols.actionable = hx }
+            else if (cat == "mod") { cols.mod_color = hx }
+            s.overlay_chat_tts_style.platform_event_colors.insert(plat, cols)
+        }
+    }
+}
+
+fn apply_overlay_style_num(mut s: DesktopState, field: str, val: f64) {
+    if (field == "bg_opacity") { s.overlay_chat_tts_style.bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
+    else if (field == "paid_bg_opacity") { s.overlay_chat_tts_style.paid_bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
+    else if (field == "font_scale") { s.overlay_chat_tts_style.font_scale = tc_ws.clamp_f64_safe(val, 70.0, 200.0) }
+    else if (field == "card_radius") { s.overlay_chat_tts_style.card_radius = tc_ws.clamp_f64_safe(val, 0.0, 24.0) }
+    else if (field == "chat_ov_bg_opacity") { s.overlay_chat_tts_style.chat_override.bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
+    else if (field == "chat_ov_paid_bg_opacity") { s.overlay_chat_tts_style.chat_override.paid_bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
+    else if (field == "chat_ov_font_scale") { s.overlay_chat_tts_style.chat_override.font_scale = tc_ws.clamp_f64_safe(val, 70.0, 200.0) }
+    else if (field == "chat_ov_card_radius") { s.overlay_chat_tts_style.chat_override.card_radius = tc_ws.clamp_f64_safe(val, 0.0, 24.0) }
+    else if (field == "tts_ov_bg_opacity") { s.overlay_chat_tts_style.tts_override.bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
+    else if (field == "tts_ov_font_scale") { s.overlay_chat_tts_style.tts_override.font_scale = tc_ws.clamp_f64_safe(val, 70.0, 200.0) }
+    else if (field == "tts_ov_card_radius") { s.overlay_chat_tts_style.tts_override.card_radius = tc_ws.clamp_f64_safe(val, 0.0, 24.0) }
+    else if (field == "sub_bg_opacity") { s.overlay_subtitles_style.sub_bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
+    else if (field == "sub_badge_opacity") { s.overlay_subtitles_style.sub_badge_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
+    else if (field == "sub_outline_width") { s.overlay_subtitles_style.sub_outline_width = tc_ws.clamp_f64_safe(val, 1.0, 5.0) }
+    else if (field == "sub_font_scale") { s.overlay_subtitles_style.sub_font_scale = tc_ws.clamp_f64_safe(val, 60.0, 220.0) }
+    else if (field == "sub_card_radius") { s.overlay_subtitles_style.sub_card_radius = tc_ws.clamp_f64_safe(val, 0.0, 28.0) }
+    else if (field == "sub_max_lines") { s.overlay_subtitles_style.sub_max_lines = std.num.clamp<i64>(std.f64.round(val).to_i64(), 1, 8) }
+}
+
+fn apply_overlay_style_bool(mut s: DesktopState, field: str) {
+    if (field == "show_card_borders") { s.overlay_chat_tts_style.show_card_borders = !s.overlay_chat_tts_style.show_card_borders }
+    else if (field == "show_user_avatars") { s.overlay_chat_tts_style.show_user_avatars = !s.overlay_chat_tts_style.show_user_avatars }
+    else if (field == "use_user_name_colors") { s.overlay_chat_tts_style.use_user_name_colors = !s.overlay_chat_tts_style.use_user_name_colors }
+    else if (field == "platform_name_colors") { s.overlay_chat_tts_style.platform_name_colors = !s.overlay_chat_tts_style.platform_name_colors }
+    else if (field == "platform_row_colors") { s.overlay_chat_tts_style.platform_row_colors = !s.overlay_chat_tts_style.platform_row_colors }
+    else if (field == "event_type_colors") { s.overlay_chat_tts_style.event_type_colors = !s.overlay_chat_tts_style.event_type_colors }
+    else if (field == "event_colors_by_platform") { s.overlay_chat_tts_style.event_colors_by_platform = !s.overlay_chat_tts_style.event_colors_by_platform }
+    else if (field == "show_status_icon") { s.overlay_chat_tts_style.show_status_icon = !s.overlay_chat_tts_style.show_status_icon }
+    else if (field == "show_original_trans") { s.overlay_chat_tts_style.show_original_trans = !s.overlay_chat_tts_style.show_original_trans }
+    else if (field == "show_voice_pill") { s.overlay_chat_tts_style.show_voice_pill = !s.overlay_chat_tts_style.show_voice_pill }
+    else if (field == "chat_override_enabled") {
+        let enabling = !s.overlay_chat_tts_style.chat_override.enabled
+        if (enabling) {
+            let seeded = tc_ws.default_override_from_global(s.overlay_chat_tts_style)
+            s.overlay_chat_tts_style.chat_override = seeded
+        }
+        s.overlay_chat_tts_style.chat_override.enabled = enabling
+    } else if (field == "chat_ov_borders") { s.overlay_chat_tts_style.chat_override.show_card_borders = !s.overlay_chat_tts_style.chat_override.show_card_borders }
+    else if (field == "tts_override_enabled") {
+        let enabling = !s.overlay_chat_tts_style.tts_override.enabled
+        if (enabling) {
+            let seeded = tc_ws.default_override_from_global(s.overlay_chat_tts_style)
+            s.overlay_chat_tts_style.tts_override = seeded
+        }
+        s.overlay_chat_tts_style.tts_override.enabled = enabling
+    } else if (field == "tts_ov_borders") { s.overlay_chat_tts_style.tts_override.show_card_borders = !s.overlay_chat_tts_style.tts_override.show_card_borders }
+    else if (field == "sub_show_mic_pill") { s.overlay_subtitles_style.sub_show_mic_pill = !s.overlay_subtitles_style.sub_show_mic_pill }
+    else if (field == "sub_show_lang_badges") { s.overlay_subtitles_style.sub_show_lang_badges = !s.overlay_subtitles_style.sub_show_lang_badges }
+    else if (field == "sub_highlight_original") { s.overlay_subtitles_style.sub_highlight_original = !s.overlay_subtitles_style.sub_highlight_original }
+    else if (field == "sub_show_dividers") { s.overlay_subtitles_style.sub_show_dividers = !s.overlay_subtitles_style.sub_show_dividers }
+    else if (field == "sub_show_card_bg") { s.overlay_subtitles_style.sub_show_card_bg = !s.overlay_subtitles_style.sub_show_card_bg }
+    else if (field == "sub_show_card_borders") { s.overlay_subtitles_style.sub_show_card_borders = !s.overlay_subtitles_style.sub_show_card_borders }
+    else if (field == "sub_text_outline") { s.overlay_subtitles_style.sub_text_outline = !s.overlay_subtitles_style.sub_text_outline }
+    else if (field == "sub_edge_fade") { s.overlay_subtitles_style.sub_edge_fade = !s.overlay_subtitles_style.sub_edge_fade }
+    else if (field == "sub_override_global") {
+        let enabling_override = s.overlay_subtitles_style.use_global_theme
+        s.overlay_subtitles_style.use_global_theme = !enabling_override
+        if (enabling_override) {
+            s.overlay_subtitles_style.sub_bg_color = s.overlay_chat_tts_style.bg_color.clone()
+            s.overlay_subtitles_style.sub_bg_opacity = s.overlay_chat_tts_style.bg_opacity
+            s.overlay_subtitles_style.sub_border_color = s.overlay_chat_tts_style.border_color.clone()
+            s.overlay_subtitles_style.sub_badge_color = s.overlay_chat_tts_style.name_color.clone()
+            s.overlay_subtitles_style.sub_pill_color = s.overlay_chat_tts_style.name_color.clone()
+            s.overlay_subtitles_style.sub_text_color = s.overlay_chat_tts_style.text_color.clone()
+            s.overlay_subtitles_style.sub_orig_text_color = s.overlay_chat_tts_style.text_color.clone()
+            s.overlay_subtitles_style.sub_show_card_borders = s.overlay_chat_tts_style.show_card_borders
+            s.overlay_subtitles_style.sub_font_scale = s.overlay_chat_tts_style.font_scale
+            s.overlay_subtitles_style.sub_card_radius = s.overlay_chat_tts_style.card_radius
+        }
+    }
+}
+
+fn apply_overlay_style_enum(mut s: DesktopState, field: str, val: str) {
+    let ev = val.clone()
+    if (field == "platform_badge_mode") { s.overlay_chat_tts_style.platform_badge_mode = ev }
+    else if (field == "sub_partial_mode") { s.overlay_subtitles_style.sub_partial_mode = ev }
+    else if (field == "sub_text_align") { s.overlay_subtitles_style.sub_text_align = ev }
+    else if (field == "sub_overflow_mode") { s.overlay_subtitles_style.sub_overflow_mode = ev }
+    else if (field == "sub_overflow_dir") { s.overlay_subtitles_style.sub_overflow_dir = ev }
+}
+
+test "interactive overlay stage drag, 2% snap, center snap, resize, z-order, and persistence round-trip" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // Drag chat box (default x=2, y=36, w=28, h=60 on 640x360)
+    apply_msg(mut s, .StageDragStart { lx: 60.0, ly: 200.0, sw: 640.0, sh: 360.0 }, mut cmds)
+    assert s.stage_drag_active && s.stage_drag_key == "chat" && !s.stage_drag_resize
+
+    // Move near horizontal center: center_x = (100 - 28) / 2 = 36.0 -> delta ~34% = ~217.6px
+    apply_msg(mut s, .StageDragMove { dx: 218.0, dy: 0.0, sw: 640.0, sh: 360.0 }, mut cmds)
+    assert s.stage_snapped_cx
+    let .Some(r1) = s.unified_layout.get_view("chat") else { assert false; return }
+    assert r1.x == 36.0
+    apply_msg(mut s, .StageDragEnd, mut cmds)
+    assert !s.stage_drag_active && !s.stage_snapped_cx
+
+    // Corner resize handle on tts (x=24, y=4, w=52, h=16 -> br = (486.4, 72.0))
+    apply_msg(mut s, .StageDragStart { lx: 482.0, ly: 68.0, sw: 640.0, sh: 360.0 }, mut cmds)
+    assert s.stage_drag_active && s.stage_drag_key == "tts" && s.stage_drag_resize
+    apply_msg(mut s, .StageDragMove { dx: 64.0, dy: 36.0, sw: 640.0, sh: 360.0 }, mut cmds)
+    let .Some(rt) = s.unified_layout.get_view("tts") else { assert false; return }
+    assert rt.w == 62.0 && rt.h == 26.0
+    apply_msg(mut s, .StageDragEnd, mut cmds)
+
+    // Align and Z-order
+    apply_msg(mut s, .AlignOverlayLayer { key: "chat", how: "right" }, mut cmds)
+    let .Some(rc) = s.unified_layout.get_view("chat") else { assert false; return }
+    assert rc.x == 72.0
+    apply_msg(mut s, .MoveOverlayLayerZ { key: "chat", delta: -1 }, mut cmds)
+    let .Some(rc2) = s.unified_layout.get_view("chat") else { assert false; return }
+    assert rc2.z == 3
+
+    // Resolution preset & override seeding
+    apply_msg(mut s, .PickOverlayResPreset(4u64), mut cmds)
+    assert s.unified_overlay_width == 1080 && s.unified_overlay_height == 1920
+    s.overlay_chat_tts_style.bg_color = "#123456"
+    apply_msg(mut s, .ToggleOverlayStyleBool("chat_override_enabled"), mut cmds)
+    assert s.overlay_chat_tts_style.chat_override.enabled && s.overlay_chat_tts_style.chat_override.bg_color == "#123456"
+
+    // Full DesktopPersistedConfig JSON round-trip with nested overlay style & layout
+    let cfg = build_persisted_cfg(s)
+    let enc = std.json.encode(cfg)
+    let dec = std.json.decode<DesktopPersistedConfig>(enc)?
+    assert dec.unified_overlay_width == 1080 && dec.unified_overlay_height == 1920
+    assert dec.overlay_chat_tts_style.chat_override.enabled
+    assert dec.overlay_chat_tts_style.chat_override.bg_color == "#123456"
+    assert dec.unified_layout_json.contains("\"chat\"")
+}
+
+test "milestone 1b: live log presets CRUD, color picker HSV/RGB, numeric layer coords, behavior persistence, and LAN masking" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // Default presets hydrated
+    assert s.live_log_presets.len() == 2u64
+
+    // Create preset
+    apply_msg(mut s, .OpenNewLiveLogPreset, mut cmds)
+    assert s.llp_modal_open
+    apply_msg(mut s, .SetLlpField { field: "name", val: "Twitch Alerts" }, mut cmds)
+    apply_msg(mut s, .SetLlpField { field: "platform", val: "twitch" }, mut cmds)
+    apply_msg(mut s, .SetLlpField { field: "event_type", val: "Alerts Only" }, mut cmds)
+    apply_msg(mut s, .ToggleLlpBool("hide_bots"), mut cmds)
+    apply_msg(mut s, .SaveLiveLogPreset, mut cmds)
+    assert !s.llp_modal_open && s.live_log_presets.len() == 3u64
+    let created_id = s.live_log_presets[2].id.clone()
+    apply_msg(mut s, .AssignOverlayChatPreset(created_id.clone()), mut cmds)
+    assert s.chat_overlay_behavior.preset_id == created_id
+
+    // Delete preset falls back to remaining preset cleanly
+    apply_msg(mut s, .DeleteLiveLogPreset(2u64), mut cmds)
+    assert s.live_log_presets.len() == 2u64
+    assert s.chat_overlay_behavior.preset_id == s.live_log_presets[0].id
+
+    // Color picker HSV/RGB/swatch updates live target & opacity
+    apply_msg(mut s, .OpenColorPicker { field: "bg_color", label: "Card Background", hex: "#0f172a", with_opacity: true, opacity: 80.0 }, mut cmds)
+    assert s.color_picker_open
+    apply_msg(mut s, .SetColorPickerHex("#ef4444"), mut cmds)
+    assert s.overlay_chat_tts_style.bg_color == "#ef4444"
+    apply_msg(mut s, .SetColorPickerOpacity(45.0), mut cmds)
+    assert s.overlay_chat_tts_style.bg_opacity == 45.0
+    apply_msg(mut s, .SetColorPickerRgb { ch: "b", val: 255.0 }, mut cmds)
+    assert s.overlay_chat_tts_style.bg_color == "#ef44ff"
+    apply_msg(mut s, .CloseColorPicker, mut cmds)
+    assert !s.color_picker_open
+
+    // Numeric layer coords apply & clamp
+    apply_msg(mut s, .SetLayerCoordInput { key: "chat", field: "x", val: "12.5" }, mut cmds)
+    apply_msg(mut s, .SetLayerCoordInput { key: "chat", field: "w", val: "35" }, mut cmds)
+    apply_msg(mut s, .ApplyLayerCoords("chat"), mut cmds)
+    let .Some(cr) = s.unified_layout.get_view("chat") else { assert false; return }
+    assert cr.x == 12.5 && cr.w == 35.0
+
+    // ChatOverlayBehavior persistence round-trip
+    apply_msg(mut s, .SetChatBehaviorNum { field: "fade_seconds", val: 30.0 }, mut cmds)
+    apply_msg(mut s, .ToggleChatBehaviorBool("show_summary"), mut cmds)
+    apply_msg(mut s, .SetChatBehaviorField { field: "tiktok_likes_mode", val: "ticker" }, mut cmds)
+    let cfg = build_persisted_cfg(s)
+    let dec = std.json.decode<DesktopPersistedConfig>(std.json.encode(cfg))?
+    assert dec.chat_overlay_behavior.fade_seconds == 30
+    assert dec.chat_overlay_behavior.show_summary
+    assert dec.chat_overlay_behavior.tiktok_likes_mode == "ticker"
+
+    // LAN IP masking vs loopback
+    assert format_overlay_display_url("127.0.0.1", 8765u16, "/overlay", "token=abc", false) == "http://127.0.0.1:8765/overlay?token=abc"
+    assert format_overlay_display_url("192.168.1.42", 8765u16, "/overlay", "token=abc", false) == "http://•••.•••.•••.•••:8765/overlay?token=abc"
+    assert format_overlay_display_url("192.168.1.42", 8765u16, "/overlay", "token=abc", true) == "http://192.168.1.42:8765/overlay?token=abc"
+
+    // Live TikTok likes tracking in ticker vs feed mode
+    ingest_ev(mut s, tc_chat.Event { id: "lk1", platform: "tiktok", kind: .Like, user_name: "mia", display_name: "Mia", text: "liked", count: 5 }, "LIKE", "12:00:01")
+    assert s.tiktok_total_likes == 5u64
+    assert s.last_like_user == "Mia"
+    assert s.last_like_count == 5
+    assert s.feed.len() == 0u64
+
+    apply_msg(mut s, .SetChatBehaviorField { field: "tiktok_likes_mode", val: "feed" }, mut cmds)
+    ingest_ev(mut s, tc_chat.Event { id: "lk2", platform: "tiktok", kind: .Like, user_name: "mia", display_name: "Mia", text: "liked again", count: 5 }, "LIKE", "12:00:02")
+    assert s.tiktok_total_likes == 10u64
+    assert s.feed.len() == 1u64
 }

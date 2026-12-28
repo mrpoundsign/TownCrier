@@ -295,6 +295,8 @@ pub enum BotPluginCmd {
     StartPlugin(tc_pluginhost.DiscoveredPlugin)
     StopPlugin(str)
     DispatchPluginUiAction { plugin_id: str, action_id: str, payload_json: str }
+    InvokePluginOverlayAction { plugin_uuid: str, widget_id: str, action_key: str, values_json: str }
+    NotifyPluginOverlayStyle { plugin_uuid: str, widget_id: str, style_json: str }
     RunCSharpScript { script_id: str, name: str, code: str, compile_only: bool }
     Shutdown
 }
@@ -412,6 +414,7 @@ pub fn run_bot_plugin_worker(
                     if (wasm_sessions.remove(pid) is .Some(sess)) {
                         let env = tc_proto.HostEnvelope { request_id: 1u64, kind: "ui.action", payload: payload_json.clone() }
                         let _ = action_id
+                        let prev_ov_n = rpc_state.overlay_events.len()
                         match (sess.dispatch_proto(env, mut rpc_state)) {
                             .Ok(penv) => {
                                 if (rpc_state.ui_patches.get_view(pid) is .Some(patch)) {
@@ -424,6 +427,42 @@ pub fn run_bot_plugin_worker(
                             }
                             .Err(e) => push_toast(ev_tx, "Plugin RPC error: ${e}", true)
                         }
+                        if (rpc_state.overlay_events.len() > prev_ov_n) {
+                            for ei in prev_ov_n..rpc_state.overlay_events.len() {
+                                let (ep, en, ej) = rpc_state.overlay_events[ei]
+                                push_ev(ev_tx, .PluginOverlayBroadcast {
+                                    plugin_uuid: ep.clone(), event_name: en.clone(), payload_json: ej.clone()
+                                })
+                            }
+                        }
+                        wasm_sessions.insert(pid, sess)
+                    }
+                }
+                .InvokePluginOverlayAction { plugin_uuid, widget_id, action_key, values_json } => {
+                    let pid = plugin_uuid.clone()
+                    if (wasm_sessions.remove(pid) is .Some(sess)) {
+                        let prev_ov_n = rpc_state.overlay_events.len()
+                        match (sess.dispatch_overlay_action(widget_id, action_key, values_json, mut rpc_state)) {
+                            .Ok(_) => push_toast(ev_tx, "Ran overlay action '${action_key}' on ${plugin_uuid}", false)
+                            .Err(e) => push_toast(ev_tx, "Overlay action error: ${e}", true)
+                        }
+                        if (rpc_state.overlay_events.len() > prev_ov_n) {
+                            for ei in prev_ov_n..rpc_state.overlay_events.len() {
+                                let (ep, en, ej) = rpc_state.overlay_events[ei]
+                                push_ev(ev_tx, .PluginOverlayBroadcast {
+                                    plugin_uuid: ep.clone(), event_name: en.clone(), payload_json: ej.clone()
+                                })
+                            }
+                        }
+                        wasm_sessions.insert(pid, sess)
+                    } else {
+                        push_toast(ev_tx, "Plugin '${plugin_uuid}' is not running — start it in Plugins to run '${action_key}'.", true)
+                    }
+                }
+                .NotifyPluginOverlayStyle { plugin_uuid, widget_id, style_json } => {
+                    let pid = plugin_uuid.clone()
+                    if (wasm_sessions.remove(pid) is .Some(sess)) {
+                        let _ = sess.dispatch_overlay_style_changed(widget_id, style_json, mut rpc_state)
                         wasm_sessions.insert(pid, sess)
                     }
                 }

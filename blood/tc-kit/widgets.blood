@@ -1042,3 +1042,220 @@ pub fn toast<Msg>(mut v: ui.View<Msg>, key: str, msg: str, is_err: bool, move on
         }
     }
 }
+
+fn hex_nib_u8(b: u8) -> Option<u8> {
+    if (b >= '0' && b <= '9') { .Some(b - '0') }
+    else if (b >= 'a' && b <= 'f') { .Some(b - 'a' + 10u8) }
+    else if (b >= 'A' && b <= 'F') { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+/// Converts RGB (0..255) to HSV (h: 0..360, s: 0..100, v: 0..100).
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r.to_f32() / 255.0
+    let gf = g.to_f32() / 255.0
+    let bf = b.to_f32() / 255.0
+    let mx = std.num.max<f32>(rf, std.num.max<f32>(gf, bf))
+    let mn = std.num.min<f32>(rf, std.num.min<f32>(gf, bf))
+    let d = mx - mn
+    let h: f32 = if (d <= 0.0001) {
+        0.0
+    } else if (mx == rf) {
+        let seg = (gf - bf) / d
+        let raw = seg * 60.0
+        if (raw < 0.0) { raw + 360.0 } else { raw }
+    } else if (mx == gf) {
+        (((bf - rf) / d) + 2.0) * 60.0
+    } else {
+        (((rf - gf) / d) + 4.0) * 60.0
+    }
+    let s: f32 = if (mx <= 0.0001) { 0.0 } else { (d / mx) * 100.0 }
+    let v: f32 = mx * 100.0
+    (h, s, v)
+}
+
+/// Converts HSV (h: 0..360, s: 0..100, v: 0..100) to RGB (0..255).
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let hh = if (h < 0.0) { 0.0 } else if (h >= 360.0) { h - 360.0 } else { h }
+    let sf = ui.clamp01(s / 100.0)
+    let vf = ui.clamp01(v / 100.0)
+    let c = vf * sf
+    let hp = hh / 60.0
+    let sector = hp.to_i32()
+    let rem = hp - sector.to_f32()
+    let mod2 = if ((sector % 2) == 0) { rem } else { 1.0 + rem }
+    let diff = mod2 - 1.0
+    let abs_d = if (diff < 0.0) { -diff } else { diff }
+    let x = c * (1.0 - abs_d)
+    let (r1, g1, b1): (f32, f32, f32) = match (sector) {
+        0 => (c, x, 0.0)
+        1 => (x, c, 0.0)
+        2 => (0.0, c, x)
+        3 => (0.0, x, c)
+        4 => (x, 0.0, c)
+        _ => (c, 0.0, x)
+    }
+    let m = vf - c
+    let ru = std.num.clamp<i32>(std.f64.round(((r1 + m) * 255.0).to_f64()).to_i32(), 0, 255).to_u8()
+    let gu = std.num.clamp<i32>(std.f64.round(((g1 + m) * 255.0).to_f64()).to_i32(), 0, 255).to_u8()
+    let bu = std.num.clamp<i32>(std.f64.round(((b1 + m) * 255.0).to_f64()).to_i32(), 0, 255).to_u8()
+    (ru, gu, bu)
+}
+
+pub fn rgb_to_hex(r: u8, g: u8, b: u8) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte('#')
+    out.push_byte(hex.byte(((r >> 4) & 0x0Fu8).to_u64()))
+    out.push_byte(hex.byte((r & 0x0Fu8).to_u64()))
+    out.push_byte(hex.byte(((g >> 4) & 0x0Fu8).to_u64()))
+    out.push_byte(hex.byte((g & 0x0Fu8).to_u64()))
+    out.push_byte(hex.byte(((b >> 4) & 0x0Fu8).to_u64()))
+    out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    out.to_str() ?? "#000000"
+}
+
+pub fn parse_hex_rgb_u8(hex: str) -> Option<(u8, u8, u8)> {
+    let t = hex.trim()
+    let clean = if (t.starts_with("#")) { t[1..t.len()].clone() } else { t.clone() }
+    if (clean.len() != 6u64 && clean.len() != 8u64) { return .None }
+    let vals: Vec<u8> = []
+    for i in 0..6u64 {
+        let .Some(n) = hex_nib_u8(clean.byte(i)) else { return .None }
+        vals.push(n)
+    }
+    .Some(((vals[0] << 4) | vals[1], (vals[2] << 4) | vals[3], (vals[4] << 4) | vals[5]))
+}
+
+/// Parses `#rrggbb` or `#rrggbbaa` into `ui.Color`, falling back safely on malformed strings.
+pub fn parse_hex_color(hex: str, fallback: ui.Color) -> ui.Color {
+    let t = hex.trim()
+    let clean = if (t.starts_with("#")) { t[1..t.len()].clone() } else { t.clone() }
+    if (clean.len() != 6u64 && clean.len() != 8u64) { return fallback }
+    let vals: Vec<u8> = []
+    for i in 0..clean.len() {
+        let .Some(n) = hex_nib_u8(clean.byte(i)) else { return fallback }
+        vals.push(n)
+    }
+    let r = (vals[0] << 4) | vals[1]
+    let g = (vals[2] << 4) | vals[3]
+    let b = (vals[4] << 4) | vals[5]
+    let a = if (clean.len() == 8u64) { (vals[6] << 4) | vals[7] } else { 255u8 }
+    ui.Color.srgb(r, g, b, a.to_f32() / 255.0)
+}
+
+/// Obsidian Slate color field with clickable swatch (opens picker modal), hex input, and optional opacity slider.
+pub fn color_field_pick<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    hex_value: str,
+    with_opacity: bool,
+    opacity_pct: f32,
+    move on_pick_swatch: Msg,
+    on_hex: |move str| -> Msg,
+    on_opacity: |f32| -> Msg,
+) {
+    let lbl_st = st_label(mut v)
+    let sw_col = parse_hex_color(hex_value, sky()).with_alpha(if (with_opacity) { ui.clamp01(opacity_pct / 100.0) } else { 1.0 })
+    let sw_st = v.style(ui.Style {
+        bg: .Some(sw_col)
+        hover_bg: .Some(sw_col)
+        border_w: 1.5
+        border: .Some(border_strong())
+        radius: 6.0
+    })
+    let op_st = st_muted(mut v)
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("lw", ui.Box.row(0.0).with_w(.Fixed { pt: 175.0 }).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("lb", label, lbl_st)
+        }
+        v.row("swb", ui.Box.row(0.0).with_w(.Fixed { pt: 32.0 }).with_h(.Fixed { pt: 24.0 }).with_style(sw_st)) { mut v =>
+            v.on_click(move on_pick_swatch)
+        }
+        text_input(mut v, "hx", "#0f172a", hex_value, .Fixed { pt: 92.0 }, on_hex)
+        if (with_opacity) {
+            slider(mut v, "op", "", opacity_pct, 0.0, 100.0, 1.0, 110.0, on_opacity)
+            v.text("ov", "${opacity_pct.to_i32()}%", op_st)
+        }
+    }
+}
+
+/// Obsidian Slate color field with live swatch preview, hex input, and optional inline opacity slider.
+pub fn color_field<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    hex_value: str,
+    with_opacity: bool,
+    opacity_pct: f32,
+    on_hex: |move str| -> Msg,
+    on_opacity: |f32| -> Msg,
+) {
+    let lbl_st = st_label(mut v)
+    let sw_col = parse_hex_color(hex_value, sky()).with_alpha(if (with_opacity) { ui.clamp01(opacity_pct / 100.0) } else { 1.0 })
+    let sw_st = v.style(ui.Style {
+        bg: .Some(sw_col)
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: 5.0
+    })
+    let op_st = st_muted(mut v)
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("lw", ui.Box.row(0.0).with_w(.Fixed { pt: 175.0 }).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("lb", label, lbl_st)
+        }
+        v.rect("sw", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, style: sw_st })
+        text_input(mut v, "hx", "#0f172a", hex_value, .Fixed { pt: 92.0 }, on_hex)
+        if (with_opacity) {
+            slider(mut v, "op", "", opacity_pct, 0.0, 100.0, 1.0, 110.0, on_opacity)
+            v.text("ov", "${opacity_pct.to_i32()}%", op_st)
+        }
+    }
+}
+
+test "rgb/hsv/hex color picker math round-trips cleanly" {
+    assert rgb_to_hex(56u8, 189u8, 248u8) == "#38bdf8"
+    assert parse_hex_rgb_u8("#38bdf8") == .Some((56u8, 189u8, 248u8))
+    let (h, s, v) = rgb_to_hsv(56u8, 189u8, 248u8)
+    let (r, g, b) = hsv_to_rgb(h, s, v)
+    assert r >= 54u8 && r <= 58u8
+    assert g >= 187u8 && g <= 191u8
+    assert b >= 246u8 && b <= 250u8
+}
+
+/// Collapsible Obsidian Slate section header with chevron indicator and indented body well.
+pub fn folding_section<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    expanded: bool,
+    move on_toggle: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(if (expanded) { card_hover() } else { inset() })
+        hover_bg: .Some(card_hover())
+        border_w: 1.0
+        border: .Some(if (expanded) { sky_deep() } else { border() })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let ttl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(if (expanded) { sky() } else { white() })
+    })
+    v.col(key, ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
+            v.on_click(move on_toggle)
+            draw_icon(mut v, "ch", if (expanded) { .ChevronDown } else { .ChevronRight }, 13.0, if (expanded) { sky() } else { muted() })
+            v.text("t", title, ttl_st)
+            v.space()
+        }
+        if (expanded) {
+            well(mut v, "bd", .Fill, 8.0) { mut v =>
+                body(mut v)
+            }
+        }
+    }
+}

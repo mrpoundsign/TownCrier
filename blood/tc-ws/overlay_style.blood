@@ -1,0 +1,994 @@
+namespace tc_ws
+
+// Full Go-parity OBS Overlay Style Engine & Unified Canvas Layout Engine (internal/ws/overlay_style.go).
+
+@derive(std.Json, Eq, Show)
+pub struct PlatformEventColors {
+    pub positive: str = "#34d399"
+    pub actionable: str = "#f59e0b"
+    pub mod_color: str = "#ef4444"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OverlayColorOverride {
+    pub enabled: bool = false
+    pub bg_color: str = "#0f172a"
+    pub bg_opacity: f64 = 86.0
+    pub paid_bg_color: str = "#1e293b"
+    pub paid_bg_opacity: f64 = 94.0
+    pub border_color: str = "#38bdf8"
+    pub name_color: str = "#38bdf8"
+    pub text_color: str = "#f8fafc"
+    pub trans_color: str = "#bae6fd"
+    pub show_card_borders: bool = true
+    pub font_scale: f64 = 100.0
+    pub card_radius: f64 = 10.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatTTSOverlayStyle {
+    pub bg_color: str = "#0f172a"
+    pub bg_opacity: f64 = 86.0
+    pub paid_bg_color: str = "#1e293b"
+    pub paid_bg_opacity: f64 = 94.0
+    pub border_color: str = "#38bdf8"
+    pub name_color: str = "#38bdf8"
+    pub text_color: str = "#f8fafc"
+    pub trans_color: str = "#bae6fd"
+    pub show_card_borders: bool = true
+    pub font_scale: f64 = 100.0
+    pub card_radius: f64 = 10.0
+
+    pub platform_badge_mode: str = "tag" // "tag", "icon", "both", "off"
+    pub show_user_avatars: bool = false
+    pub use_user_name_colors: bool = false
+    pub platform_name_colors: bool = false
+
+    pub platform_row_colors: bool = false
+    pub platform_bg_twitch: str = "#1c1433"
+    pub platform_bg_youtube: str = "#2a1219"
+    pub platform_bg_kick: str = "#102418"
+    pub platform_bg_tiktok: str = "#11222d"
+
+    pub event_type_colors: bool = true
+    pub event_color_positive: str = "#34d399"
+    pub event_color_actionable: str = "#f59e0b"
+    pub event_color_mod: str = "#ef4444"
+    pub event_colors_by_platform: bool = false
+    pub platform_event_colors: Map<str, PlatformEventColors> = Map.new()
+
+    pub show_status_icon: bool = true
+    pub show_original_trans: bool = true
+    pub show_voice_pill: bool = true
+
+    pub chat_override: OverlayColorOverride = OverlayColorOverride {}
+    pub tts_override: OverlayColorOverride = OverlayColorOverride {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubtitlesOverlayStyle {
+    pub use_global_theme: bool = true
+    pub sub_bg_color: str = "#0f172a"
+    pub sub_bg_opacity: f64 = 90.0
+    pub sub_border_color: str = "#38bdf8"
+    pub sub_badge_color: str = "#38bdf8"
+    pub sub_badge_opacity: f64 = 18.0
+    pub sub_text_color: str = "#f8fafc"
+    pub sub_orig_text_color: str = "#f8fafc"
+    pub sub_divider_color: str = "#334155"
+    pub sub_pill_color: str = "#38bdf8"
+    pub sub_show_mic_pill: bool = true
+    pub sub_show_lang_badges: bool = true
+    pub sub_highlight_original: bool = true
+    pub sub_show_dividers: bool = true
+    pub sub_show_card_bg: bool = true
+    pub sub_show_card_borders: bool = true
+    pub sub_text_outline: bool = false
+    pub sub_outline_color: str = "#000000"
+    pub sub_outline_width: f64 = 2.0
+    pub sub_font_scale: f64 = 100.0
+    pub sub_card_radius: f64 = 14.0
+    pub sub_partial_mode: str = "italic"
+    pub sub_text_align: str = "left"
+    pub sub_overflow_mode: str = "overflow"
+    pub sub_overflow_dir: str = "up"
+    pub sub_edge_fade: bool = true
+    pub sub_max_lines: i64 = 3
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UnifiedWidgetLayout {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 30.0
+    pub h: f64 = 20.0
+    pub z: i64 = 1
+    pub scale: i64 = 100
+    pub visible: bool = true
+}
+
+pub fn clamp_f64_safe(v: f64, lo: f64, hi: f64) -> f64 {
+    if (std.f64.is_nan(v) || !std.f64.is_finite(v)) {
+        return lo
+    }
+    if (lo > hi) { return lo }
+    std.f64.clamp(v, lo, hi)
+}
+
+pub fn round_tenth(v: f64) -> f64 {
+    if (std.f64.is_nan(v) || !std.f64.is_finite(v)) {
+        return 0.0
+    }
+    std.f64.round(v * 10.0) / 10.0
+}
+
+pub fn fmt_f64_2dp(v: f64) -> str {
+    let safe = if (std.f64.is_nan(v) || !std.f64.is_finite(v)) { 0.0 } else { v }
+    let neg = safe < 0.0
+    let mag = if (neg) { -safe } else { safe }
+    let scaled = std.f64.round(mag * 100.0).to_i64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let frac_s = if (frac < 10) { "0${frac}" } else { "${frac}" }
+    if (neg && scaled > 0) { "-${whole}.${frac_s}" } else { "${whole}.${frac_s}" }
+}
+
+pub fn fmt_f64_1dp(v: f64) -> str {
+    let safe = if (std.f64.is_nan(v) || !std.f64.is_finite(v)) { 0.0 } else { v }
+    let neg = safe < 0.0
+    let mag = if (neg) { -safe } else { safe }
+    let scaled = std.f64.round(mag * 10.0).to_i64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    if (neg && scaled > 0) { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+pub fn normalize_unified_overlay_size(w: i64, h: i64) -> (i64, i64) {
+    let nw = if (w <= 0) { 1920 } else { std.num.clamp<i64>(w, 320, 7680) }
+    let nh = if (h <= 0) { 1080 } else { std.num.clamp<i64>(h, 240, 4320) }
+    (nw, nh)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if (b >= '0' && b <= '9') {
+        .Some(b - '0')
+    } else if (b >= 'a' && b <= 'f') {
+        .Some(b - 'a' + 10u8)
+    } else if (b >= 'A' && b <= 'F') {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_hex_rgba(hex: str) -> Option<(u8, u8, u8, u8)> {
+    let trimmed = hex.trim()
+    let clean = if (trimmed.starts_with("#")) {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let n = clean.len()
+    if (n != 6u64 && n != 8u64) {
+        return .None
+    }
+    let vals: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let .Some(nib) = hex_nibble(clean.byte(i)) else { return .None }
+        vals.push(nib)
+    }
+    let r = (vals[0] << 4) | vals[1]
+    let g = (vals[2] << 4) | vals[3]
+    let b = (vals[4] << 4) | vals[5]
+    let a = if (n == 8u64) { (vals[6] << 4) | vals[7] } else { 255u8 }
+    .Some((r, g, b, a))
+}
+
+pub fn normalize_hex_or_default(raw: str, fallback: str) -> str {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return fallback.clone()
+    }
+    if (parse_hex_rgba(trimmed) is .None) {
+        return fallback.clone()
+    }
+    if (trimmed.starts_with("#")) {
+        trimmed.clone()
+    } else {
+        "#${trimmed}"
+    }
+}
+
+pub fn hex_to_rgba_css(hex: str, alpha_pct: f64) -> str {
+    let a = clamp_f64_safe(alpha_pct, 0.0, 100.0) / 100.0
+    match (parse_hex_rgba(hex)) {
+        .Some((rv, gv, bv, av)) => {
+            let eff_a = a * (av.to_f64() / 255.0)
+            "rgba(${rv}, ${gv}, ${bv}, ${fmt_f64_2dp(eff_a)})"
+        }
+        .None => "rgba(15, 23, 42, ${fmt_f64_2dp(a)})"
+    }
+}
+
+pub fn normalize_platform_badge_mode(raw: str) -> str {
+    let m = std.text.ascii_lower_str(raw.trim())
+    if (m == "icon" || m == "both" || m == "off") { m } else { "tag" }
+}
+
+pub fn default_override_from_global(base: ChatTTSOverlayStyle) -> OverlayColorOverride {
+    OverlayColorOverride {
+        enabled: false
+        bg_color: base.bg_color.clone()
+        bg_opacity: base.bg_opacity
+        paid_bg_color: base.paid_bg_color.clone()
+        paid_bg_opacity: base.paid_bg_opacity
+        border_color: base.border_color.clone()
+        name_color: base.name_color.clone()
+        text_color: base.text_color.clone()
+        trans_color: base.trans_color.clone()
+        show_card_borders: base.show_card_borders
+        font_scale: base.font_scale
+        card_radius: base.card_radius
+    }
+}
+
+pub fn is_known_overlay_platform(plat: str) -> bool {
+    let p = std.text.ascii_lower_str(plat.trim())
+    p == "twitch" || p == "youtube" || p == "kick" || p == "tiktok"
+}
+
+pub fn event_color_category(kind: str) -> str {
+    let k = std.text.ascii_lower_str(kind.trim())
+    if (k == "follow" || k == "share" || k == "like" || k == "watch_streak"
+        || k == "sub" || k == "resub" || k == "gift_sub" || k == "giftsub"
+        || k == "gift_redemption" || k == "sub_upgrade" || k == "membership"
+        || k == "gift_membership" || k == "cheer" || k == "bits_powerup"
+        || k == "bits_badge_tier" || k == "gift" || k == "super_chat"
+        || k == "superchat" || k == "super_sticker" || k == "supersticker"
+        || k == "charity_donation" || k == "raid") {
+        "positive"
+    } else if (k == "redemption" || k == "held_for_review") {
+        "actionable"
+    } else if (k == "moderation") {
+        "moderation"
+    } else {
+        ""
+    }
+}
+
+pub fn platform_name_hex(platform: str) -> str {
+    let p = std.text.ascii_lower_str(platform.trim())
+    if (p == "twitch") { "#B983FF" }
+    else if (p == "youtube") { "#FF4D6D" }
+    else if (p == "kick") { "#53FC18" }
+    else if (p == "tiktok") { "#00F2FE" }
+    else { "" }
+}
+
+fn apply_color_override(base: ChatTTSOverlayStyle, ov: OverlayColorOverride) -> ChatTTSOverlayStyle {
+    if (!ov.enabled) {
+        return base.clone()
+    }
+    let out = base.clone()
+    out.bg_color = normalize_hex_or_default(ov.bg_color, base.bg_color)
+    out.bg_opacity = clamp_f64_safe(ov.bg_opacity, 0.0, 100.0)
+    out.paid_bg_color = normalize_hex_or_default(ov.paid_bg_color, base.paid_bg_color)
+    out.paid_bg_opacity = clamp_f64_safe(ov.paid_bg_opacity, 0.0, 100.0)
+    out.border_color = normalize_hex_or_default(ov.border_color, base.border_color)
+    out.name_color = normalize_hex_or_default(ov.name_color, base.name_color)
+    out.text_color = normalize_hex_or_default(ov.text_color, base.text_color)
+    out.trans_color = normalize_hex_or_default(ov.trans_color, base.trans_color)
+    out.show_card_borders = ov.show_card_borders
+    out.font_scale = if (ov.font_scale <= 0.0) { base.font_scale } else { clamp_f64_safe(ov.font_scale, 70.0, 200.0) }
+    out.card_radius = clamp_f64_safe(ov.card_radius, 0.0, 24.0)
+    out
+}
+
+pub fn ChatTTSOverlayStyle.effective_chat_style(s: ChatTTSOverlayStyle) -> ChatTTSOverlayStyle {
+    apply_color_override(s, s.chat_override)
+}
+
+pub fn ChatTTSOverlayStyle.effective_tts_style(s: ChatTTSOverlayStyle) -> ChatTTSOverlayStyle {
+    apply_color_override(s, s.tts_override)
+}
+
+pub fn ChatTTSOverlayStyle.platform_bg_hex(s: ChatTTSOverlayStyle, platform: str) -> Option<str> {
+    if (!s.platform_row_colors) {
+        return .None
+    }
+    let p = std.text.ascii_lower_str(platform.trim())
+    if (p == "twitch") { .Some(normalize_hex_or_default(s.platform_bg_twitch, "#1c1433")) }
+    else if (p == "youtube") { .Some(normalize_hex_or_default(s.platform_bg_youtube, "#2a1219")) }
+    else if (p == "kick") { .Some(normalize_hex_or_default(s.platform_bg_kick, "#102418")) }
+    else if (p == "tiktok") { .Some(normalize_hex_or_default(s.platform_bg_tiktok, "#11222d")) }
+    else { .None }
+}
+
+pub fn ChatTTSOverlayStyle.effective_platform_event_colors(s: ChatTTSOverlayStyle, platform: str) -> PlatformEventColors {
+    let pos = normalize_hex_or_default(s.event_color_positive, "#34d399")
+    let act = normalize_hex_or_default(s.event_color_actionable, "#f59e0b")
+    let mc = normalize_hex_or_default(s.event_color_mod, "#ef4444")
+    let p = std.text.ascii_lower_str(platform.trim())
+    if (s.platform_event_colors.get_view(p) is .Some(cols)) {
+        PlatformEventColors {
+            positive: normalize_hex_or_default(cols.positive, pos)
+            actionable: normalize_hex_or_default(cols.actionable, act)
+            mod_color: normalize_hex_or_default(cols.mod_color, mc)
+        }
+    } else {
+        PlatformEventColors { positive: pos, actionable: act, mod_color: mc }
+    }
+}
+
+fn event_accent_by_cat(s: ChatTTSOverlayStyle, cat: str) -> str {
+    if (cat == "positive") { normalize_hex_or_default(s.event_color_positive, "#34d399") }
+    else if (cat == "actionable") { normalize_hex_or_default(s.event_color_actionable, "#f59e0b") }
+    else if (cat == "moderation") { normalize_hex_or_default(s.event_color_mod, "#ef4444") }
+    else { "" }
+}
+
+fn platform_event_accent_by_cat(s: ChatTTSOverlayStyle, plat: str, cat: str) -> str {
+    let cols = s.effective_platform_event_colors(plat)
+    if (cat == "positive") { cols.positive }
+    else if (cat == "actionable") { cols.actionable }
+    else if (cat == "moderation") { cols.mod_color }
+    else { "" }
+}
+
+pub fn ChatTTSOverlayStyle.generate_css(s: ChatTTSOverlayStyle) -> str {
+    let bg_hex = normalize_hex_or_default(s.bg_color, "#0f172a")
+    let bg_op = clamp_f64_safe(s.bg_opacity, 0.0, 100.0)
+    let paid_hex = normalize_hex_or_default(s.paid_bg_color, "#1e293b")
+    let paid_op = clamp_f64_safe(s.paid_bg_opacity, 0.0, 100.0)
+    let bd_hex = normalize_hex_or_default(s.border_color, "#38bdf8")
+    let nm_hex = normalize_hex_or_default(s.name_color, "#38bdf8")
+    let tx_hex = normalize_hex_or_default(s.text_color, "#f8fafc")
+    let tr_hex = normalize_hex_or_default(s.trans_color, "#bae6fd")
+    let fscale = if (s.font_scale <= 0.0) { 100.0 } else { clamp_f64_safe(s.font_scale, 70.0, 200.0) }
+    let rad = std.f64.round(clamp_f64_safe(s.card_radius, 0.0, 24.0)).to_i64()
+
+    let bg_row = hex_to_rgba_css(bg_hex, bg_op)
+    let bg_paid = hex_to_rgba_css(paid_hex, paid_op)
+    let border_alpha = if (s.show_card_borders) { 65.0 } else { 0.0 }
+    let paid_border_alpha = if (s.show_card_borders) { 85.0 } else { 0.0 }
+
+    let lines: Vec<str> = [
+        ":root, .preview-scope {"
+        "  --bg: ${bg_row};"
+        "  --bg-row: ${bg_row};"
+        "  --bg-paid: ${bg_paid};"
+        "  --border: ${hex_to_rgba_css(bd_hex, border_alpha)};"
+        "  --border-row: ${hex_to_rgba_css(bd_hex, border_alpha)};"
+        "  --border-paid: ${hex_to_rgba_css(bd_hex, paid_border_alpha)};"
+        "  --accent: ${nm_hex};"
+        "  --text: ${tx_hex};"
+        "  --trans-color: ${tr_hex};"
+        "  --font-scale: ${fmt_f64_2dp(fscale / 100.0)};"
+        "  --card-radius: ${rad}px;"
+        "}"
+    ]
+
+    let badge_mode = normalize_platform_badge_mode(s.platform_badge_mode)
+    if (badge_mode == "off") {
+        lines.push(".plat, .badge { display: none !important; }")
+        lines.push(".plat-icon, .badge-icon { display: none !important; }")
+    } else if (badge_mode == "icon") {
+        lines.push(".plat, .badge { display: none !important; }")
+        lines.push(".plat-icon, .badge-icon { display: inline-flex !important; }")
+    } else if (badge_mode == "both") {
+        lines.push(".plat, .badge { display: inline-block !important; }")
+        lines.push(".plat-icon, .badge-icon { display: inline-flex !important; }")
+    } else {
+        lines.push(".plat-icon, .badge-icon { display: none !important; }")
+    }
+
+    if (s.show_user_avatars) {
+        lines.push(".avatar { display: inline-flex !important; }")
+    } else {
+        lines.push(".avatar { display: none !important; }")
+    }
+    if (s.platform_name_colors) {
+        lines.push(".user.twitch, .speaker.twitch { color: #B983FF !important; }")
+        lines.push(".user.youtube, .speaker.youtube { color: #FF4D6D !important; }")
+        lines.push(".user.kick, .speaker.kick { color: #53FC18 !important; }")
+        lines.push(".user.tiktok, .speaker.tiktok { color: #00F2FE !important; }")
+    }
+    if (s.use_user_name_colors) {
+        lines.push(".user.has-user-color, .speaker.has-user-color { color: var(--user-color) !important; }")
+    }
+    if (!s.show_status_icon) {
+        lines.push(".status { display: none !important; }")
+    }
+    if (!s.show_original_trans) {
+        lines.push(".trans { display: none !important; }")
+    }
+    if (!s.show_voice_pill) {
+        lines.push(".voice-pill { display: none !important; }")
+    }
+    if (!s.show_card_borders) {
+        lines.push(".msg, .msg.paid, .msg.like, .like-ticker, .card { border-color: transparent !important; box-shadow: none !important; }")
+        lines.push(".text, .like-ticker-text, .user, .speaker, .caption { text-shadow: 0 2px 4px rgba(0,0,0,0.9) !important; }")
+    }
+    if (bg_op <= 0.0) {
+        lines.push(".msg, .like-ticker, .card { backdrop-filter: none !important; }")
+    }
+    if (paid_op <= 0.0) {
+        lines.push(".msg.paid { backdrop-filter: none !important; }")
+    }
+    let plats: [str; 4] = ["twitch", "youtube", "kick", "tiktok"]
+    if (s.platform_row_colors) {
+        for plat in plats {
+            if (s.platform_bg_hex(plat) is .Some(hx)) {
+                lines.push(".msg.plat-${plat} { background: ${hex_to_rgba_css(hx, bg_op)} !important; }")
+            }
+        }
+    }
+    if (s.event_type_colors) {
+        let ev_alpha = if (paid_op <= 0.0) { bg_op } else { paid_op }
+        let cats: [str; 3] = ["positive", "actionable", "moderation"]
+        for cat in cats {
+            let accent_hex = event_accent_by_cat(s, cat)
+            if (accent_hex.is_empty()) { continue }
+            lines.push(".msg.ev-${cat} { background: ${hex_to_rgba_css(accent_hex, ev_alpha)} !important; }")
+            if (s.event_colors_by_platform) {
+                for plat in plats {
+                    let p_hex = platform_event_accent_by_cat(s, plat, cat)
+                    let eff_hex = if (p_hex.is_empty()) { accent_hex.clone() } else { p_hex }
+                    lines.push(".msg.plat-${plat}.ev-${cat} { background: ${hex_to_rgba_css(eff_hex, ev_alpha)} !important; }")
+                }
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn ChatTTSOverlayStyle.generate_chat_css(s: ChatTTSOverlayStyle) -> str {
+    s.effective_chat_style().generate_css()
+}
+
+pub fn ChatTTSOverlayStyle.generate_tts_css(s: ChatTTSOverlayStyle) -> str {
+    s.effective_tts_style().generate_css()
+}
+
+pub fn SubtitlesOverlayStyle.effective_with_global_theme(s: SubtitlesOverlayStyle, global: ChatTTSOverlayStyle) -> SubtitlesOverlayStyle {
+    if (!s.use_global_theme) {
+        return s.clone()
+    }
+    let out = s.clone()
+    out.sub_bg_color = normalize_hex_or_default(global.bg_color, "#0f172a")
+    out.sub_bg_opacity = clamp_f64_safe(global.bg_opacity, 0.0, 100.0)
+    out.sub_border_color = normalize_hex_or_default(global.border_color, "#38bdf8")
+    out.sub_badge_color = normalize_hex_or_default(global.name_color, "#38bdf8")
+    out.sub_pill_color = normalize_hex_or_default(global.name_color, "#38bdf8")
+    out.sub_text_color = normalize_hex_or_default(global.text_color, "#f8fafc")
+    out.sub_orig_text_color = normalize_hex_or_default(global.text_color, "#f8fafc")
+    out.sub_show_card_borders = global.show_card_borders
+    out.sub_font_scale = if (global.font_scale <= 0.0) { 100.0 } else { clamp_f64_safe(global.font_scale, 70.0, 200.0) }
+    out.sub_card_radius = clamp_f64_safe(global.card_radius, 0.0, 24.0)
+    out
+}
+
+fn build_text_outline_shadow(color: str, width_px: f64) -> str {
+    let w = clamp_f64_safe(width_px, 1.0, 5.0)
+    let c = normalize_hex_or_default(color, "#000000")
+    let parts: Vec<str> = []
+    let steps: u64 = 16u64
+    for i in 0..steps {
+        let ang = (i.to_f64() * std.f64.TAU) / steps.to_f64()
+        let dx = std.f64.cos(ang) * w
+        let dy = std.f64.sin(ang) * w
+        parts.push("${fmt_f64_2dp(dx)}px ${fmt_f64_2dp(dy)}px 0 ${c}")
+    }
+    if (w > 2.0) {
+        let inner = w * 0.5
+        for i in 0..8u64 {
+            let ang = (i.to_f64() * std.f64.TAU) / 8.0
+            let dx = std.f64.cos(ang) * inner
+            let dy = std.f64.sin(ang) * inner
+            parts.push("${fmt_f64_2dp(dx)}px ${fmt_f64_2dp(dy)}px 0 ${c}")
+        }
+    }
+    parts.push("0 2px 6px rgba(0,0,0,0.45)")
+    std.text.join(parts, ", ")
+}
+
+pub fn SubtitlesOverlayStyle.generate_css(s: SubtitlesOverlayStyle) -> str {
+    let bg_hex = normalize_hex_or_default(s.sub_bg_color, "#0f172a")
+    let bg_op = clamp_f64_safe(s.sub_bg_opacity, 0.0, 100.0)
+    let bd_hex = normalize_hex_or_default(s.sub_border_color, "#38bdf8")
+    let bg_b_hex = normalize_hex_or_default(s.sub_badge_color, "#38bdf8")
+    let badge_op = clamp_f64_safe(s.sub_badge_opacity, 0.0, 100.0)
+    let tx_hex = normalize_hex_or_default(s.sub_text_color, "#f8fafc")
+    let otx_hex = normalize_hex_or_default(s.sub_orig_text_color, "#f8fafc")
+    let div_hex = normalize_hex_or_default(s.sub_divider_color, "#334155")
+    let pill_hex = normalize_hex_or_default(s.sub_pill_color, "#38bdf8")
+    let fscale = if (s.sub_font_scale <= 0.0) { 100.0 } else { clamp_f64_safe(s.sub_font_scale, 60.0, 220.0) }
+    let rad = std.f64.round(clamp_f64_safe(s.sub_card_radius, 0.0, 28.0)).to_i64()
+
+    let show_bg = s.sub_show_card_bg && bg_op > 0.0
+    let bg_pct = if (show_bg) { bg_op } else { 0.0 }
+    let bd_pct = if (s.sub_show_card_borders) { 55.0 } else { 0.0 }
+    let badge_bg = hex_to_rgba_css(bg_b_hex, badge_op)
+    let badge_bd_op = if (badge_op + 28.0 > 100.0) { 100.0 } else { badge_op + 28.0 }
+    let badge_bd = hex_to_rgba_css(bg_b_hex, badge_bd_op)
+    let orig_bg_op = if (badge_op + 22.0 > 100.0) { 100.0 } else { badge_op + 22.0 }
+    let orig_badge_bg = if (s.sub_highlight_original) { hex_to_rgba_css(bg_b_hex, orig_bg_op) } else { badge_bg.clone() }
+    let orig_badge_tx = if (s.sub_highlight_original) { "#F8FAFC" } else { bg_b_hex.clone() }
+    let div_pct = if (s.sub_show_dividers) { 60.0 } else { 0.0 }
+
+    let al = std.text.ascii_lower_str(s.sub_text_align.trim())
+    let (text_align, text_align_last, row_justify, pill_align, text_flex) = if (al == "center") {
+        ("center", "auto", "center", "center", if (s.sub_show_lang_badges) { "0 1 auto" } else { "1 1 auto" })
+    } else if (al == "right") {
+        ("right", "auto", "flex-end", "flex-end", if (s.sub_show_lang_badges) { "0 1 auto" } else { "1 1 auto" })
+    } else if (al == "justify") {
+        ("justify", "left", "flex-start", "flex-start", "1 1 auto")
+    } else {
+        ("left", "auto", "flex-start", "flex-start", "1 1 auto")
+    }
+
+    let is_strict = std.text.ascii_lower_str(s.sub_overflow_mode.trim()) == "strict"
+    let is_down = std.text.ascii_lower_str(s.sub_overflow_dir.trim()) == "down"
+    let flex_dir = if (is_down) { "column-reverse" } else { "column" }
+    let (box_ov, card_mh, card_fs, card_minh, rows_oy) = if (is_strict) {
+        ("hidden", "100%", "1", "0", "auto")
+    } else {
+        ("visible", "none", "0", "auto", "visible")
+    }
+
+    let lines: Vec<str> = [
+        ":root, .subtitles-preview-scope {"
+        "  --bg: ${hex_to_rgba_css(bg_hex, bg_pct)};"
+        "  --border: ${hex_to_rgba_css(bd_hex, bd_pct)};"
+        "  --accent: ${bg_b_hex};"
+        "  --badge-bg: ${badge_bg};"
+        "  --badge-border: ${badge_bd};"
+        "  --orig-badge-bg: ${orig_badge_bg};"
+        "  --orig-badge-text: ${orig_badge_tx};"
+        "  --text: ${tx_hex};"
+        "  --orig-text: ${otx_hex};"
+        "  --row-divider: ${hex_to_rgba_css(div_hex, div_pct)};"
+        "  --pill-bg: ${hex_to_rgba_css(bg_hex, 85.0)};"
+        "  --pill-text: ${pill_hex};"
+        "  --scale: ${fmt_f64_2dp(fscale / 100.0)};"
+        "  --card-radius: ${rad}px;"
+        "  --sub-text-align: ${text_align};"
+        "  --sub-text-align-last: ${text_align_last};"
+        "  --sub-row-justify: ${row_justify};"
+        "  --sub-text-flex: ${text_flex};"
+        "  --sub-pill-align: ${pill_align};"
+        "  --sub-flex-dir: ${flex_dir};"
+        "  --sub-flex-justify: flex-end;"
+        "  --sub-overflow: ${box_ov};"
+        "  --sub-card-max-height: ${card_mh};"
+        "  --sub-card-flex-shrink: ${card_fs};"
+        "  --sub-card-min-height: ${card_minh};"
+        "  --sub-rows-overflow-y: ${rows_oy};"
+        "}"
+    ]
+    if (!s.sub_show_mic_pill) {
+        lines.push(".mic-pill { display: none !important; }")
+    }
+    if (!s.sub_show_lang_badges) {
+        lines.push(".lang-badge { display: none !important; }")
+    }
+    if (!s.sub_show_dividers) {
+        lines.push(".lang-row { border-top-color: transparent !important; }")
+    }
+    if (!show_bg) {
+        lines.push(".card { background: transparent !important; backdrop-filter: none !important; }")
+    }
+    if (!s.sub_show_card_borders) {
+        lines.push(".card { border-color: transparent !important; box-shadow: none !important; }")
+        lines.push(".mic-pill { border-color: transparent !important; box-shadow: none !important; }")
+    }
+    if (s.sub_text_outline) {
+        lines.push(".lang-text { text-shadow: ${build_text_outline_shadow(s.sub_outline_color, s.sub_outline_width)} !important; }")
+    } else if (!show_bg) {
+        lines.push(".lang-text { text-shadow: 0 2px 6px rgba(0,0,0,0.95), 0 0 12px rgba(0,0,0,0.85) !important; }")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn SubtitlesOverlayStyle.generate_css_with_theme(s: SubtitlesOverlayStyle, global: ChatTTSOverlayStyle) -> str {
+    s.effective_with_global_theme(global).generate_css()
+}
+
+pub fn resolve_host_theme_vars(style: ChatTTSOverlayStyle) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    let bg_hex = normalize_hex_or_default(style.bg_color, "#0f172a")
+    let bg_op = clamp_f64_safe(style.bg_opacity, 0.0, 100.0)
+    let bd_hex = normalize_hex_or_default(style.border_color, "#38bdf8")
+    let nm_hex = normalize_hex_or_default(style.name_color, "#38bdf8")
+    let tx_hex = normalize_hex_or_default(style.text_color, "#f8fafc")
+    let fscale = if (style.font_scale <= 0.0) { 100.0 } else { clamp_f64_safe(style.font_scale, 70.0, 200.0) }
+    let rad = std.f64.round(clamp_f64_safe(style.card_radius, 0.0, 24.0)).to_i64()
+
+    let (bd_val, bd_w, sh_val) = if (style.show_card_borders) {
+        (hex_to_rgba_css(bd_hex, 65.0), "1px", "0 12px 32px rgba(0, 0, 0, 0.55)")
+    } else {
+        ("transparent", "0px", "none")
+    }
+    m.insert("--tc-bg", hex_to_rgba_css(bg_hex, bg_op))
+    m.insert("--tc-bg-solid", bg_hex)
+    m.insert("--tc-bg-opacity", fmt_f64_2dp(bg_op / 100.0))
+    m.insert("--tc-border", bd_val)
+    m.insert("--tc-border-width", bd_w)
+    m.insert("--tc-shadow", sh_val)
+    m.insert("--tc-accent", nm_hex)
+    m.insert("--tc-text", tx_hex)
+    m.insert("--tc-muted", "#94A3B8")
+    m.insert("--tc-radius", "${rad}px")
+    m.insert("--tc-font-scale", fmt_f64_2dp(fscale / 100.0))
+    m
+}
+
+pub fn default_unified_layout(plugin_widgets: [PluginOverlayWidget]) -> Map<str, UnifiedWidgetLayout> {
+    let out: Map<str, UnifiedWidgetLayout> = Map.new()
+    out.insert("tts", UnifiedWidgetLayout { x: 24.0, y: 4.0, w: 52.0, h: 16.0, z: 1, scale: 100, visible: true })
+    out.insert("chat", UnifiedWidgetLayout { x: 2.0, y: 36.0, w: 28.0, h: 60.0, z: 2, scale: 100, visible: true })
+    out.insert("subtitles", UnifiedWidgetLayout { x: 22.0, y: 74.0, w: 56.0, h: 22.0, z: 3, scale: 100, visible: true })
+    for i in 0..plugin_widgets.len() {
+        let pw = plugin_widgets[i]
+        if (pw.key.trim().is_empty()) { continue }
+        let dw = if (pw.default_w <= 0.0) { 30.0 } else { pw.default_w }
+        let dh = if (pw.default_h <= 0.0) { 20.0 } else { pw.default_h }
+        out.insert(pw.key.clone(), UnifiedWidgetLayout {
+            x: pw.default_x
+            y: pw.default_y
+            w: dw
+            h: dh
+            z: 4 + i.to_i64()
+            scale: 100
+            visible: pw.default_visible
+        })
+    }
+    out
+}
+
+pub fn normalize_unified_layout(
+    layout: Map<str, UnifiedWidgetLayout>,
+    plugin_widgets: [PluginOverlayWidget],
+) -> Map<str, UnifiedWidgetLayout> {
+    let out = default_unified_layout(plugin_widgets)
+    let min_ws: Map<str, f64> = Map.new()
+    let min_hs: Map<str, f64> = Map.new()
+    for pw in plugin_widgets {
+        if (pw.key.trim().is_empty()) { continue }
+        min_ws.insert(pw.key.clone(), if (pw.min_w <= 0.0) { 10.0 } else { pw.min_w })
+        min_hs.insert(pw.key.clone(), if (pw.min_h <= 0.0) { 8.0 } else { pw.min_h })
+    }
+    for k in layout.keys_view() {
+        if (layout.get_view(k) is .Some(raw)) {
+            out.insert(k.clone(), raw.to_owned())
+        }
+    }
+    let keys: Vec<str> = []
+    for k in out.keys_view() { keys.push(k.clone()) }
+    for k in keys {
+        let .Some(cur) = out.get_view(k) else { continue }
+        let raw_w = cur.w
+        let raw_h = cur.h
+        let raw_x = cur.x
+        let raw_y = cur.y
+        let raw_z = cur.z
+        let raw_sc = cur.scale
+        let raw_vis = cur.visible
+        let min_w = min_ws.lookup(k) ?? 10.0
+        let min_h = min_hs.lookup(k) ?? 8.0
+        let nw = clamp_f64_safe(round_tenth(raw_w), min_w, 100.0)
+        let nh = clamp_f64_safe(round_tenth(raw_h), min_h, 100.0)
+        let nx = clamp_f64_safe(round_tenth(raw_x), 0.0, 100.0 - nw)
+        let ny = clamp_f64_safe(round_tenth(raw_y), 0.0, 100.0 - nh)
+        let nz = std.num.clamp<i64>(raw_z, -999, 999)
+        let nsc = if (raw_sc <= 0) { 100 } else { std.num.clamp<i64>(raw_sc, 50, 200) }
+        out.insert(k.clone(), UnifiedWidgetLayout {
+            x: nx, y: ny, w: nw, h: nh, z: nz, scale: nsc, visible: raw_vis
+        })
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+struct UnifiedLayoutEnvelope {
+    pub items: Map<str, UnifiedWidgetLayout> = Map.new()
+}
+
+pub fn marshal_unified_layout_json(layout: Map<str, UnifiedWidgetLayout>) -> str {
+    std.json.encode(UnifiedLayoutEnvelope { items: layout.clone() })
+}
+
+pub fn parse_unified_layout_json(layout_json: str, plugin_widgets: [PluginOverlayWidget]) -> Map<str, UnifiedWidgetLayout> {
+    let trimmed = layout_json.trim()
+    if (trimmed.is_empty()) {
+        return default_unified_layout(plugin_widgets)
+    }
+    let parsed_opt: Option<UnifiedLayoutEnvelope> = try {
+        .Some(std.json.decode<UnifiedLayoutEnvelope>(trimmed)?)
+    } catch {
+        _ => .None
+    }
+    match (parsed_opt) {
+        .Some(env) => normalize_unified_layout(env.items, plugin_widgets)
+        .None => {
+            // Fallback for bare Map<str, UnifiedWidgetLayout> JSON
+            let bare_opt: Option<Map<str, UnifiedWidgetLayout>> = try {
+                .Some(std.json.decode<Map<str, UnifiedWidgetLayout>>(trimmed)?)
+            } catch {
+                _ => .None
+            }
+            match (bare_opt) {
+                .Some(m) => normalize_unified_layout(m, plugin_widgets)
+                .None => default_unified_layout(plugin_widgets)
+            }
+        }
+    }
+}
+
+test "overlay style css generators, overrides, platform rows, and event colors" {
+    let st = ChatTTSOverlayStyle {
+        platform_badge_mode: "both"
+        show_user_avatars: true
+        platform_name_colors: true
+        platform_row_colors: true
+        event_type_colors: true
+        event_colors_by_platform: true
+        show_card_borders: false
+    }
+    let css = st.generate_css()
+    assert css.contains("--bg-row: rgba(15, 23, 42, 0.86);")
+    assert css.contains(".plat, .badge { display: inline-block !important; }")
+    assert css.contains(".avatar { display: inline-flex !important; }")
+    assert css.contains(".msg.plat-twitch { background: rgba(28, 20, 51, 0.86) !important; }")
+    assert css.contains(".msg.ev-positive { background: rgba(52, 211, 153, 0.94) !important; }")
+    assert css.contains(".msg.plat-kick.ev-actionable {")
+    assert css.contains("border-color: transparent !important;")
+
+    // Independent chat override changes only chat CSS
+    st.chat_override = OverlayColorOverride {
+        enabled: true
+        bg_color: "#112233"
+        bg_opacity: 50.0
+        font_scale: 125.0
+        card_radius: 16.0
+    }
+    let c_css = st.generate_chat_css()
+    let t_css = st.generate_tts_css()
+    assert c_css.contains("rgba(17, 34, 51, 0.50)")
+    assert c_css.contains("--font-scale: 1.25;")
+    assert !t_css.contains("rgba(17, 34, 51, 0.50)")
+
+    // Host theme CSS vars
+    let hv = resolve_host_theme_vars(st)
+    assert hv.lookup("--tc-accent") == .Some("#38bdf8")
+    assert hv.lookup("--tc-border") == .Some("transparent")
+
+    // Event categories
+    assert event_color_category("sub") == "positive"
+    assert event_color_category("redemption") == "actionable"
+    assert event_color_category("moderation") == "moderation"
+    assert event_color_category("chat") == ""
+}
+
+test "subtitles style inherits global theme and emits 16-angle text outline" {
+    let g = ChatTTSOverlayStyle {
+        bg_color: "#101820"
+        bg_opacity: 80.0
+        name_color: "#00ffaa"
+        font_scale: 120.0
+        card_radius: 8.0
+    }
+    let sub = SubtitlesOverlayStyle {
+        use_global_theme: true
+        sub_text_outline: true
+        sub_outline_color: "#111111"
+        sub_outline_width: 3.0
+        sub_overflow_mode: "strict"
+        sub_overflow_dir: "down"
+        sub_text_align: "center"
+    }
+    let css = sub.generate_css_with_theme(g)
+    assert css.contains("--bg: rgba(16, 24, 32, 0.80);")
+    assert css.contains("--accent: #00ffaa;")
+    assert css.contains("--scale: 1.20;")
+    assert css.contains("--sub-text-align: center;")
+    assert css.contains("--sub-overflow: hidden;")
+    assert css.contains("--sub-flex-dir: column-reverse;")
+    assert css.contains(".lang-text { text-shadow:")
+    assert css.contains("#111111")
+}
+
+test "unified layout defaults, normalization, clamping, and JSON round-trip" {
+    let (w, h) = normalize_unified_overlay_size(0, 99999)
+    assert w == 1920 && h == 4320
+    let pw = PluginOverlayWidget {
+        key: "plugin:com.demo.bar:meter"
+        plugin_uuid: "com.demo.bar"
+        widget_id: "meter"
+        name: "Meter"
+        default_x: 10.0, default_y: 10.0, default_w: 25.0, default_h: 15.0
+        min_w: 15.0, min_h: 10.0
+        default_visible: true
+    }
+    let lay = default_unified_layout([pw.clone()])
+    assert lay.len() == 4u64
+    let raw_bad = lay.clone()
+    raw_bad.insert("chat", UnifiedWidgetLayout { x: 95.0, y: 95.0, w: 30.0, h: 40.0, z: 2000, scale: 10, visible: true })
+    let norm = normalize_unified_layout(raw_bad, [pw.clone()])
+    let .Some(chat_r) = norm.get_view("chat") else { assert false; return }
+    assert chat_r.x == 70.0 && chat_r.y == 60.0 && chat_r.z == 999 && chat_r.scale == 50
+
+    let enc = marshal_unified_layout_json(norm)
+    let dec = parse_unified_layout_json(enc, [pw])
+    assert dec.len() == 4u64
+    let .Some(p_r) = dec.get_view("plugin:com.demo.bar:meter") else { assert false; return }
+    assert p_r.w == 25.0 && p_r.z == 4
+}
+
+// =========================================================================
+// Saved Live Log Presets & Chat Overlay Behavior (Go parity: pkg/config/config.go)
+// =========================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct LiveLogPreset {
+    pub id: str = ""
+    pub name: str = ""
+    pub session_mode: str = "latest" // "latest" or "all"
+    pub hide_bots: bool = false
+    pub show_summary: bool = true
+    pub show_chat_input: bool = false
+    pub show_stt: bool = false
+    pub platform: str = "" // "" = all, or "twitch"/"youtube"/"kick"/"tiktok"
+    pub event_type: str = "All Types"
+    pub outcome: str = "All Statuses"
+    pub user_query: str = ""
+    pub text_query: str = ""
+    pub chat_scale: i64 = 0 // 0 = inherit, or 50..300
+    pub scroll_direction: str = "" // "", "up", "down"
+    pub summary_position: str = "" // "", "top", "bottom"
+    pub group_messages: str = "" // "", "on", "off"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatOverlayBehavior {
+    pub preset_id: str = "default-latest-session"
+    pub fade_seconds: i64 = 0
+    pub show_summary: bool = false
+    pub summary_position: str = "bottom" // "bottom" or "top"
+    pub scroll_direction: str = "up" // "up" or "down"
+    pub group_messages: bool = false
+    pub show_tiktok_likes_counter: bool = false
+    pub tiktok_likes_mode: str = "off" // "off", "ticker", "feed"
+}
+
+pub fn default_live_log_presets() -> Vec<LiveLogPreset> {
+    [
+        LiveLogPreset {
+            id: "default-latest-session"
+            name: "Latest Session"
+            session_mode: "latest"
+            hide_bots: false
+            show_summary: true
+            show_chat_input: true
+            show_stt: false
+        }
+        LiveLogPreset {
+            id: "default-all-events"
+            name: "All Events"
+            session_mode: "all"
+            hide_bots: false
+            show_summary: true
+            show_chat_input: false
+            show_stt: true
+        }
+    ]
+}
+
+pub fn normalize_tiktok_likes_mode(raw: str) -> str {
+    let m = std.text.ascii_lower_str(raw.trim())
+    if (m == "ticker" || m == "popup" || m == "compact") { "ticker" }
+    else if (m == "feed" || m == "rows") { "feed" }
+    else { "off" }
+}
+
+pub fn resolve_active_preset(presets: [LiveLogPreset], target_id: str) -> LiveLogPreset {
+    let tid = target_id.trim()
+    for p in presets {
+        if (!tid.is_empty() && p.id == tid) {
+            return p.clone()
+        }
+    }
+    if (presets.len() > 0u64) {
+        return presets[0].clone()
+    }
+    default_live_log_presets()[0].clone()
+}
+
+pub fn feed_item_matches_preset(item: OverlayFeedItem, preset: LiveLogPreset) -> bool {
+    if (preset.hide_bots && item.is_bot) { return false }
+    let plat_f = std.text.ascii_lower_str(preset.platform.trim())
+    if (!plat_f.is_empty() && plat_f != "all" && plat_f != "all platforms") {
+        if (std.text.ascii_lower_str(item.platform.trim()) != plat_f) {
+            return false
+        }
+    }
+    let ek = std.text.ascii_lower_str(item.event_kind.trim())
+    let is_stt = ek == "stt" || ek == "voice"
+    if (is_stt && !preset.show_stt && std.text.ascii_lower_str(preset.event_type.trim()) != "voice (stt)") {
+        return false
+    }
+    let et = std.text.ascii_lower_str(preset.event_type.trim())
+    if (!et.is_empty() && et != "all types" && et != "all") {
+        let is_chat = ek.is_empty() || ek == "chat" || ek == "message"
+        if (et == "chat only") {
+            if (!is_chat) { return false }
+        } else if (et == "alerts only") {
+            if (is_chat || is_stt || ek == "moderation") { return false }
+        } else if (et == "follows") {
+            if (ek != "follow") { return false }
+        } else if (et == "subscriptions") {
+            if (ek != "sub" && ek != "resub" && ek != "gift_sub" && ek != "giftsub" && ek != "membership" && ek != "gift_membership" && ek != "sub_upgrade") { return false }
+        } else if (et == "cheers / gifts") {
+            if (ek != "cheer" && ek != "gift" && ek != "super_chat" && ek != "superchat" && ek != "super_sticker" && ek != "charity_donation" && !item.is_paid) { return false }
+        } else if (et == "raids / hosts") {
+            if (ek != "raid" && ek != "host") { return false }
+        } else if (et == "redemptions") {
+            if (ek != "redemption") { return false }
+        } else if (et == "moderation") {
+            if (ek != "moderation") { return false }
+        } else if (et == "voice (stt)") {
+            if (!is_stt) { return false }
+        }
+    }
+    let oc = std.text.ascii_lower_str(preset.outcome.trim())
+    if (!oc.is_empty() && oc != "all statuses" && oc != "all") {
+        let st_low = std.text.ascii_lower_str(item.status.trim())
+        if (oc == "spoken only") {
+            if (!st_low.contains("spoken") && !st_low.contains("played") && !st_low.contains("sent") && !st_low.contains("queued")) { return false }
+        } else if (oc == "passed filters") {
+            if (st_low.contains("filtered") || st_low.contains("ignored") || st_low.contains("bot") || st_low.contains("blocked")) { return false }
+        } else if (oc == "dropped in queue") {
+            if (!st_low.contains("drop") && !st_low.contains("stale") && !st_low.contains("skip") && !st_low.contains("panic")) { return false }
+        } else if (oc == "filtered out") {
+            if (!st_low.contains("filter") && !st_low.contains("ignore") && !st_low.contains("bot") && !st_low.contains("block") && !st_low.contains("mute")) { return false }
+        } else if (oc == "moderation actions") {
+            if (ek != "moderation" && !st_low.contains("mod")) { return false }
+        }
+    }
+    let uq = std.text.ascii_lower_str(preset.user_query.trim())
+    if (!uq.is_empty() && !std.text.ascii_lower_str(item.user).contains(uq)) { return false }
+    let tq = std.text.ascii_lower_str(preset.text_query.trim())
+    if (!tq.is_empty() && !std.text.ascii_lower_str(item.text).contains(tq)) { return false }
+    true
+}
+
+test "live log preset filtering and ChatOverlayBehavior JSON round-trip" {
+    let presets = default_live_log_presets()
+    assert presets.len() == 2u64
+    let p_tw = LiveLogPreset {
+        id: "tw-subs"
+        name: "Twitch Subs"
+        platform: "twitch"
+        event_type: "Subscriptions"
+        hide_bots: true
+    }
+    let sub_it = OverlayFeedItem { platform: "twitch", user: "alice", text: "Subbed!", event_kind: "sub", is_paid: true, status: "Spoken" }
+    let bot_it = OverlayFeedItem { platform: "twitch", user: "nightbot", text: "Subbed!", event_kind: "sub", is_bot: true }
+    let yt_it = OverlayFeedItem { platform: "youtube", user: "bob", text: "Member!", event_kind: "sub" }
+    assert feed_item_matches_preset(sub_it, p_tw)
+    assert !feed_item_matches_preset(bot_it, p_tw)
+    assert !feed_item_matches_preset(yt_it, p_tw)
+
+    let beh = ChatOverlayBehavior {
+        preset_id: "tw-subs"
+        fade_seconds: 30
+        show_summary: true
+        summary_position: "top"
+        scroll_direction: "down"
+        group_messages: true
+        show_tiktok_likes_counter: true
+        tiktok_likes_mode: "ticker"
+    }
+    let dec = std.json.decode<ChatOverlayBehavior>(std.json.encode(beh))?
+    assert dec == beh
+}

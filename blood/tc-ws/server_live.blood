@@ -10,6 +10,14 @@ pub struct OverlayFeedItem {
     pub user: str
     pub text: str
     pub is_paid: bool = false
+    pub event_kind: str = "chat"
+    pub translated_text: str = ""
+    pub user_color: str = ""
+    pub avatar_url: str = ""
+    pub id: str = ""
+    pub time_str: str = ""
+    pub status: str = ""
+    pub is_bot: bool = false
 }
 
 @derive(Eq, Show)
@@ -24,17 +32,39 @@ pub struct LiveServerState {
     pub now_speaking_text: str = ""
     pub now_speaking_voice: str = ""
     pub now_speaking_active: bool = false
+    pub overlay_mode: str = "unified" // "unified" or "individual"
+    pub tts_overlay_enabled: bool = true
+    pub chat_overlay_enabled: bool = true
+    pub subtitles_overlay_enabled: bool = true
+    pub unified_width: i64 = 1920
+    pub unified_height: i64 = 1080
+    pub unified_layout: Map<str, UnifiedWidgetLayout> = default_unified_layout([])
+    pub chat_tts_style: ChatTTSOverlayStyle = ChatTTSOverlayStyle {}
+    pub subtitles_style: SubtitlesOverlayStyle = SubtitlesOverlayStyle {}
     pub overlay_chat_x: f32 = 0.05
     pub overlay_chat_y: f32 = 0.12
     pub overlay_chat_w: f32 = 0.38
     pub overlay_custom_css: str = ""
     pub overlay_rev: u64 = 1u64
     pub subtitle_rev: u64 = 1u64
+    pub style_rev: u64 = 1u64
+    pub plugin_rev: u64 = 1u64
     pub actions_summary: Vec<(str, str)> = []
     pub recent_feed: Vec<OverlayFeedItem> = []
     pub plugin_overlays: Vec<tc_proto.OverlayRoute> = []
+    pub plugin_widgets: Vec<PluginOverlayWidget> = []
+    pub plugin_styles: Map<str, PluginOverlayStyle> = Map.new()
+    pub plugin_asset_dirs: Map<str, str> = Map.new()
+    pub plugin_assets_mem: Map<str, PluginOverlayAsset> = Map.new()
+    pub plugin_events_cache: Map<str, Vec<PluginOverlayEventItem>> = Map.new()
+    pub plugin_media: Map<str, PluginMediaItem> = Map.new()
     pub tiktok_likes_mode: u64 = 0
     pub tiktok_total_likes: u64 = 0
+    pub control_api_enabled: bool = true
+    pub chat_behavior: ChatOverlayBehavior = ChatOverlayBehavior {}
+    pub live_log_presets: Vec<LiveLogPreset> = default_live_log_presets()
+    pub last_like_user: str = ""
+    pub last_like_count: i64 = 0
 }
 
 @derive(Eq, Show)
@@ -46,6 +76,7 @@ pub enum ServerCmd {
     CycleMode
     SetVolume(f32)
     TriggerAction(str)
+    PluginOverlayAction { plugin_uuid: str, widget_id: str, action_key: str, values_json: str }
 }
 
 @derive(std.Json, Eq, Show)
@@ -96,8 +127,12 @@ struct ParsedHttpReq {
 
 struct SseClient {
     fd: std.os.Fd
-    subtitles_only: bool
+    kind: u8 // 0 = main overlay stream, 1 = subtitles stream, 2 = plugin overlay stream
+    plugin_uuid: str
+    widget_filter: str
     last_rev: u64
+    last_style_rev: u64
+    last_plugin_rev: u64
 }
 
 struct WsServerClient {
@@ -200,18 +235,149 @@ fn parse_query_param(query: str, key: str) -> str {
 
 fn format_http_response(status: str, content_type: str, extra_header: str, body: str) -> std.bytes.Bytes {
     let bb = std.bytes.of_str(body)
-    let hdr = std.bytes.Bytes.with_capacity(256 + bb.len())
+    format_http_response_bytes(status, content_type, extra_header, bb.view_of())
+}
+
+fn format_http_response_bytes(status: str, content_type: str, extra_header: str, body: [u8]) -> std.bytes.Bytes {
+    let hdr = std.bytes.Bytes.with_capacity(320 + body.len())
     hdr.push_str("HTTP/1.1 ${status}\r\n")
     hdr.push_str("Content-Type: ${content_type}\r\n")
-    hdr.push_str("Content-Length: ${bb.len()}\r\n")
+    hdr.push_str("Content-Length: ${body.len()}\r\n")
     hdr.push_str("Cache-Control: no-store\r\n")
+    hdr.push_str("X-Content-Type-Options: nosniff\r\n")
     hdr.push_str("Connection: close\r\n")
     if (!extra_header.is_empty()) {
         hdr.push_str("${extra_header}\r\n")
     }
     hdr.push_str("\r\n")
-    hdr.push_bytes(bb.view_of())
+    hdr.push_bytes(body)
     hdr
+}
+
+fn json_map_str_to_obj(m: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for k in m.keys_view() {
+        if (!first) { out.push_byte(',') }
+        first = false
+        let val = m.lookup(k) ?? ""
+        out.push_str("\"${json_escape_simple(k)}\":\"${json_escape_simple(val)}\"")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+fn plugin_style_to_json(st: PluginOverlayStyle) -> str {
+    let vals_j = json_map_str_to_obj(st.values)
+    let use_ht = if (st.use_host_theme) { "true" } else { "false" }
+    let hide_bd = if (st.hide_card_borders) { "true" } else { "false" }
+    "{\"values\":${vals_j},\"custom_css\":\"${json_escape_simple(st.custom_css)}\",\"use_host_theme\":${use_ht},\"hide_card_borders\":${hide_bd}}"
+}
+
+fn resolve_widget_style_for_server(st: LiveServerState, plugin_uuid: str, widget_id: str) -> (str, PluginOverlayStyle) {
+    let wid = widget_id.trim()
+    if (wid.is_empty()) {
+        for pw in st.plugin_widgets {
+            if (pw.plugin_uuid == plugin_uuid) {
+                wid = pw.widget_id.clone()
+                break
+            }
+        }
+    }
+    if (wid.is_empty()) {
+        return ("", PluginOverlayStyle {})
+    }
+    let skey = plugin_style_storage_key(plugin_uuid, wid)
+    if (st.plugin_styles.get_view(skey) is .Some(ps)) {
+        return (wid, ps.to_owned())
+    }
+    for pw in st.plugin_widgets {
+        if (pw.plugin_uuid == plugin_uuid && pw.widget_id == wid) {
+            return (wid, pw.style.clone())
+        }
+    }
+    (wid, PluginOverlayStyle {})
+}
+
+fn build_plugin_widget_style_json(st: LiveServerState, plugin_uuid: str, widget_id: str) -> str {
+    let (wid, ps) = resolve_widget_style_for_server(st, plugin_uuid, widget_id)
+    let ht = json_map_str_to_obj(resolve_host_theme_vars(st.chat_tts_style))
+    "{\"plugin_uuid\":\"${json_escape_simple(plugin_uuid)}\",\"widget_id\":\"${json_escape_simple(wid)}\",\"style\":${plugin_style_to_json(ps)},\"host_theme\":${ht}}"
+}
+
+fn build_plugin_state_json(st: LiveServerState, plugin_uuid: str) -> str {
+    let ev_out = std.bytes.Bytes.new()
+    ev_out.push_byte('{')
+    let ev_first = true
+    if (st.plugin_events_cache.get_view(plugin_uuid) is .Some(items)) {
+        for it in items {
+            if (!ev_first) { ev_out.push_byte(',') }
+            ev_first = false
+            let pay = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+            ev_out.push_str("\"${json_escape_simple(it.event_name)}\":${pay}")
+        }
+    }
+    ev_out.push_byte('}')
+    let st_out = std.bytes.Bytes.new()
+    st_out.push_byte('{')
+    let st_first = true
+    for pw in st.plugin_widgets {
+        if (pw.plugin_uuid != plugin_uuid) { continue }
+        if (!st_first) { st_out.push_byte(',') }
+        st_first = false
+        let (_wid, ps) = resolve_widget_style_for_server(st, plugin_uuid, pw.widget_id)
+        st_out.push_str("\"${json_escape_simple(pw.widget_id)}\":${plugin_style_to_json(ps)}")
+    }
+    st_out.push_byte('}')
+    let ht = json_map_str_to_obj(resolve_host_theme_vars(st.chat_tts_style))
+    "{\"events\":${ev_out.to_str() ?? "{}"},\"styles\":${st_out.to_str() ?? "{}"},\"host_theme\":${ht}}"
+}
+
+fn build_overlay_style_api_json(st: LiveServerState) -> str {
+    let (uw, uh) = normalize_unified_overlay_size(st.unified_width, st.unified_height)
+    let lay_j = marshal_unified_layout_json(normalize_unified_layout(st.unified_layout, st.plugin_widgets.view_of()))
+    let chat_css = st.chat_tts_style.generate_chat_css()
+    let tts_css = st.chat_tts_style.generate_tts_css()
+    let sub_css = st.subtitles_style.generate_css_with_theme(st.chat_tts_style)
+    let ht = json_map_str_to_obj(resolve_host_theme_vars(st.chat_tts_style))
+    let pws_j = std.json.encode(st.plugin_widgets)
+    let t_en = if (st.tts_overlay_enabled) { "true" } else { "false" }
+    let c_en = if (st.chat_overlay_enabled) { "true" } else { "false" }
+    let s_en = if (st.subtitles_overlay_enabled) { "true" } else { "false" }
+    "{\"overlay_mode\":\"${json_escape_simple(st.overlay_mode)}\",\"tts_enabled\":${t_en},\"chat_enabled\":${c_en},\"subtitles_enabled\":${s_en},\"unified_width\":${uw},\"unified_height\":${uh},\"unified_layout_json\":\"${json_escape_simple(lay_j)}\",\"custom_css\":\"${json_escape_simple(st.overlay_custom_css)}\",\"chat_custom_css\":\"${json_escape_simple(chat_css)}\",\"tts_custom_css\":\"${json_escape_simple(tts_css)}\",\"subtitles_custom_css\":\"${json_escape_simple(sub_css)}\",\"style_rev\":${st.style_rev},\"host_theme\":${ht},\"plugin_widgets\":${pws_j}}"
+}
+
+fn extract_json_object_raw(src: str, key: str) -> str {
+    let needle = "\"${key}\""
+    let pos_opt: Option<u64> = try { .Some(src.find(needle)?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return "{}" }
+    let after = pos + needle.len()
+    let colon_opt: Option<u64> = try { .Some(src.find_from(":", after)?) } catch { NotFound { .. } => .None }
+    let .Some(col) = colon_opt else { return "{}" }
+    let brace_opt: Option<u64> = try { .Some(src.find_from("{", col + 1u64)?) } catch { NotFound { .. } => .None }
+    let .Some(start) = brace_opt else { return "{}" }
+    let depth: i32 = 0
+    let in_str = false
+    let esc = false
+    for i in start..src.len() {
+        let ch = src.byte(i)
+        if (in_str) {
+            if (esc) { esc = false }
+            else if (ch == '\\') { esc = true }
+            else if (ch == '"') { in_str = false }
+        } else if (ch == '"') {
+            in_str = true
+        } else if (ch == '{') {
+            depth += 1
+        } else if (ch == '}') {
+            depth -= 1
+            if (depth == 0) {
+                return src[start..(i + 1u64)].clone()
+            }
+        }
+    }
+    "{}"
 }
 
 fn parse_http_request(raw: str) -> ParsedHttpReq {
@@ -255,13 +421,14 @@ fn parse_http_request(raw: str) -> ParsedHttpReq {
 }
 
 fn feed_to_json(items: [OverlayFeedItem]) -> str {
-    let out = std.bytes.Bytes.with_capacity(items.len() * 96 + 4)
+    let out = std.bytes.Bytes.with_capacity(items.len() * 180 + 4)
     out.push_byte('[')
     for i in 0..items.len() {
         if (i > 0) { out.push_byte(',') }
         let it = items[i]
         let paid = if (it.is_paid) { "true" } else { "false" }
-        out.push_str("{\"platform\":\"${json_escape_simple(it.platform)}\",\"user\":\"${json_escape_simple(it.user)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid}}")
+        let isb = if (it.is_bot) { "true" } else { "false" }
+        out.push_str("{\"id\":\"${json_escape_simple(it.id)}\",\"time_str\":\"${json_escape_simple(it.time_str)}\",\"status\":\"${json_escape_simple(it.status)}\",\"is_bot\":${isb},\"platform\":\"${json_escape_simple(it.platform)}\",\"user\":\"${json_escape_simple(it.user)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid},\"event_kind\":\"${json_escape_simple(it.event_kind)}\",\"translated_text\":\"${json_escape_simple(it.translated_text)}\",\"user_color\":\"${json_escape_simple(it.user_color)}\",\"avatar_url\":\"${json_escape_simple(it.avatar_url)}\"}")
     }
     out.push_byte(']')
     out.to_str() ?? "[]"
@@ -281,8 +448,44 @@ fn build_actions_catalog_json(actions: [(str, str)]) -> str {
     out.to_str() ?? "{\"version\":1,\"actions\":[],\"builtins\":[]}"
 }
 
+fn build_chat_overlay_snapshot_json(st: LiveServerState, preset_id_override: str) -> str {
+    let target_pid = if (!preset_id_override.trim().is_empty()) {
+        preset_id_override.trim()
+    } else {
+        st.chat_behavior.preset_id.clone()
+    }
+    let preset = resolve_active_preset(st.live_log_presets.view_of(), target_pid)
+    let likes_mode = normalize_tiktok_likes_mode(st.chat_behavior.tiktok_likes_mode)
+    let filtered: Vec<OverlayFeedItem> = []
+    let paid_cnt: i64 = 0
+    let sub_cnt: i64 = 0
+    let cheer_cnt: i64 = 0
+    for it in st.recent_feed {
+        if (!feed_item_matches_preset(it, preset)) { continue }
+        let ek = std.text.ascii_lower_str(it.event_kind.trim())
+        if (ek == "like" && likes_mode != "feed") { continue }
+        if (it.is_paid) { paid_cnt += 1 }
+        if (ek == "sub" || ek == "resub" || ek == "gift_sub" || ek == "giftsub" || ek == "membership") { sub_cnt += 1 }
+        if (ek == "cheer" || ek == "super_chat" || ek == "superchat" || ek == "gift") { cheer_cnt += 1 }
+        filtered.push(it.clone())
+    }
+    let entries_j = feed_to_json(filtered.view_of())
+    let preset_j = std.json.encode(preset)
+    let eff_beh = st.chat_behavior.clone()
+    eff_beh.tiktok_likes_mode = likes_mode.clone()
+    if (!preset.scroll_direction.trim().is_empty()) { eff_beh.scroll_direction = preset.scroll_direction.clone() }
+    if (!preset.summary_position.trim().is_empty()) { eff_beh.summary_position = preset.summary_position.clone() }
+    if (preset.group_messages == "on") { eff_beh.group_messages = true }
+    else if (preset.group_messages == "off") { eff_beh.group_messages = false }
+    let beh_j = std.json.encode(eff_beh)
+    let show_sum = if (eff_beh.show_summary) { "true" } else { "false" }
+    let grp = if (eff_beh.group_messages) { "true" } else { "false" }
+    let show_lc = if (eff_beh.show_tiktok_likes_counter) { "true" } else { "false" }
+    "{\"preset\":${preset_j},\"behavior\":${beh_j},\"fade_seconds\":${eff_beh.fade_seconds},\"show_summary\":${show_sum},\"summary_position\":\"${json_escape_simple(eff_beh.summary_position)}\",\"scroll_direction\":\"${json_escape_simple(eff_beh.scroll_direction)}\",\"group_messages\":${grp},\"show_tiktok_likes_counter\":${show_lc},\"tiktok_likes_mode\":\"${json_escape_simple(likes_mode)}\",\"tiktok_likes_total\":${st.tiktok_total_likes},\"like_ticker\":{\"user\":\"${json_escape_simple(st.last_like_user)}\",\"count\":${st.last_like_count}},\"summary\":{\"total\":${filtered.len()},\"paid\":${paid_cnt},\"subs\":${sub_cnt},\"cheers\":${cheer_cnt}},\"entries\":${entries_j},\"feed\":${entries_j}}"
+}
+
 fn build_overlay_sse_state_json(st: LiveServerState) -> str {
-    let feed_j = feed_to_json(st.recent_feed.view_of())
+    let chat_j = build_chat_overlay_snapshot_json(st, "")
     let sub_j = std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
     let tts_j = std.json.encode(NowSpeakingResp {
         active: st.now_speaking_active
@@ -290,7 +493,8 @@ fn build_overlay_sse_state_json(st: LiveServerState) -> str {
         text: st.now_speaking_text.clone()
         voice: st.now_speaking_voice.clone()
     })
-    "{\"feed\":${feed_j},\"subtitle\":${sub_j},\"tts\":${tts_j}}"
+    let inner = chat_j[1..(chat_j.len() - 1u64)].clone()
+    "{${inner},\"subtitle\":${sub_j},\"tts\":${tts_j}}"
 }
 
 fn ws_encode_server_frame(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
@@ -400,7 +604,7 @@ fn accept_http_client(
     cmd_tx: std.sync.Sink<ServerCmd>,
     mut sse_clients: Vec<SseClient>,
     mut ws_clients: Vec<WsServerClient>,
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.sys.Fs } {
     let buf = std.bytes.Bytes.with_capacity(8192)
     let _ = std.sys.Net.recv_upto(client, mut buf, 8192) catch {
         _ => { std.sys.Net.close_quiet(move client); return }
@@ -478,14 +682,14 @@ fn accept_http_client(
     if (req.method == "GET" && (req.path == "/api/overlay/stream" || req.path == "/api/overlay/subtitles/stream")) {
         let qtok = parse_query_param(req.query, "token")
         let is_sub = req.path == "/api/overlay/subtitles/stream"
-        let (allowed, init_payload, rev) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let (allowed, init_payload, rev, s_rev, p_rev) = std.sync.Shared.with_mutex(shared) { mut st =>
             let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
             if (!ok) {
-                (false, "", 0u64)
+                (false, "", 0u64, 0u64, 0u64)
             } else if (is_sub) {
-                (true, std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }), st.subtitle_rev)
+                (true, std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }), st.subtitle_rev, st.style_rev, st.plugin_rev)
             } else {
-                (true, build_overlay_sse_state_json(st), st.overlay_rev)
+                (true, build_overlay_sse_state_json(st), st.overlay_rev, st.style_rev, st.plugin_rev)
             }
         }
         if (!allowed) {
@@ -500,16 +704,88 @@ fn accept_http_client(
             _ => { std.sys.Net.close_quiet(move client); return }
         }
         std.sys.Net.set_nonblocking(client, true) catch { _ => () }
-        sse_clients.push(SseClient { fd: move client, subtitles_only: is_sub, last_rev: rev })
+        sse_clients.push(SseClient {
+            fd: move client
+            kind: if (is_sub) { 1u8 } else { 0u8 }
+            plugin_uuid: ""
+            widget_filter: ""
+            last_rev: rev
+            last_style_rev: s_rev
+            last_plugin_rev: p_rev
+        })
         return
     }
 
-    // Control API bearer-token check (excludes public /health and overlay-token /api/overlay/*)
+    // Plugin SSE stream: /plugins/{uuid}/events
+    if (req.method == "GET" && req.path.starts_with("/plugins/") && req.path.ends_with("/events")) {
+        let rest = req.path[9u64..req.path.len()].clone()
+        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+        if (slash is .Some(si)) {
+            let puuid = rest[0u64..si].clone()
+            let sub_p = rest[(si + 1u64)..rest.len()].clone()
+            if (sub_p == "events" && validate_plugin_uuid_segment(puuid)) {
+                let qtok = parse_query_param(req.query, "token")
+                let wfilter = parse_query_param(req.query, "widget")
+                let (allowed, replay_buf, s_rev, p_rev) = std.sync.Shared.with_mutex(shared) { mut st =>
+                    let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+                    if (!ok) {
+                        (false, "", 0u64, 0u64)
+                    } else {
+                        let rb = std.bytes.Bytes.new()
+                        rb.push_str(": connected\n\n")
+                        if (st.plugin_events_cache.get_view(puuid) is .Some(items)) {
+                            for it in items {
+                                let pay = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+                                if (!it.event_name.trim().is_empty()) {
+                                    rb.push_str("event: ${it.event_name}\ndata: ${pay}\n\n")
+                                } else {
+                                    rb.push_str("data: ${pay}\n\n")
+                                }
+                            }
+                        }
+                        if (!wfilter.is_empty()) {
+                            rb.push_str("event: style\ndata: ${build_plugin_widget_style_json(st, puuid, wfilter)}\n\n")
+                        }
+                        (true, rb.to_str() ?? ": connected\n\n", st.style_rev, st.plugin_rev)
+                    }
+                }
+                if (!allowed) {
+                    let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+                    std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+                    std.sys.Net.close_quiet(move client)
+                    return
+                }
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n${replay_buf}"
+                std.sys.Net.send(client, std.bytes.of_str(hdr).view_of()) catch {
+                    _ => { std.sys.Net.close_quiet(move client); return }
+                }
+                std.sys.Net.set_nonblocking(client, true) catch { _ => () }
+                sse_clients.push(SseClient {
+                    fd: move client
+                    kind: 2u8
+                    plugin_uuid: puuid
+                    widget_filter: wfilter
+                    last_rev: 0u64
+                    last_style_rev: s_rev
+                    last_plugin_rev: p_rev
+                })
+                return
+            }
+        }
+    }
+
+    // Control API enablement & bearer-token check (excludes public /health and overlay-token /api/overlay/*)
     let is_control_api = req.path.starts_with("/api/") && !req.path.starts_with("/api/overlay/")
     if (is_control_api) {
         let qtok = parse_query_param(req.query, "token")
-        let api_ok = std.sync.Shared.with_mutex(shared) { mut st =>
-            check_api_auth(st.api_token, req.authorization, qtok)
+        let (api_en, api_ok) = std.sync.Shared.with_mutex(shared) { mut st =>
+            (st.control_api_enabled, check_api_auth(st.api_token, req.authorization, qtok))
+        }
+        if (!api_en) {
+            let resp = format_http_response("404 Not Found", "application/json", "", "{\"error\":\"control_api_disabled\"}")
+            std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+            std.sys.Net.close_quiet(move client)
+            return
         }
         if (!api_ok) {
             let resp = format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
@@ -571,27 +847,277 @@ fn accept_http_client(
         else if (key == "pause_toggle") { let _ = cmd_tx.try_send(.TogglePause) }
         else if (!key.is_empty()) { let _ = cmd_tx.try_send(.TriggerAction(key)) }
         format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-    } else if (req.method == "GET" && (req.path == "/overlay/chat" || req.path == "/overlay/subtitles" || req.path == "/overlay/tts" || req.path == "/overlay/unified")) {
+    } else if (req.method == "GET" && req.path == "/overlay/assets/sdk.js") {
+        format_http_response("200 OK", "application/javascript; charset=utf-8", "", render_overlay_sdk_js())
+    } else if (req.method == "GET" && req.path == "/overlay/preview") {
         let qtok = parse_query_param(req.query, "token")
-        let (allowed, set_cookie, ox, oy, ow, css) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let tgt = parse_query_param(req.query, "target")
+        let (allowed, set_cookie, html_body) = std.sync.Shared.with_mutex(shared) { mut st =>
             let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
-            let hdr = if (ok && !qtok.is_empty() && constant_time_token_eq(qtok, st.overlay_token)) {
-                "Set-Cookie: ${build_overlay_cookie_header(st.overlay_token)}"
+            if (!ok) {
+                (false, "", "Invalid or missing overlay token")
             } else {
-                ""
+                let hdr = if (!qtok.is_empty() && constant_time_token_eq(qtok, st.overlay_token)) {
+                    "Set-Cookie: ${build_overlay_cookie_header(st.overlay_token)}"
+                } else { "" }
+                (true, hdr, render_overlay_preview_html(st, tgt, qtok))
             }
-            (ok, hdr, st.overlay_chat_x, st.overlay_chat_y, st.overlay_chat_w, st.overlay_custom_css.clone())
         }
         if (!allowed) {
-            format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "Invalid or missing overlay token")
-        } else if (req.path == "/overlay/chat") {
-            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_chat_overlay_html_css("TownCrier Chat", ox, oy, ow, css))
-        } else if (req.path == "/overlay/subtitles") {
-            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_live_subtitle_overlay_html_css(css))
-        } else if (req.path == "/overlay/tts") {
-            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_tts_overlay_html(css))
+            format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", html_body)
         } else {
-            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, render_unified_overlay_html(ox, oy, ow, css))
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, html_body)
+        }
+    } else if (req.method == "GET" && req.path == "/api/overlay/chat") {
+        let qtok = parse_query_param(req.query, "token")
+        let pid = parse_query_param(req.query, "preset_id")
+        let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            (ok, if (ok) { build_chat_overlay_snapshot_json(st, pid) } else { "{}" })
+        }
+        if (!allowed) {
+            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+        } else {
+            format_http_response("200 OK", "application/json", "", json_body)
+        }
+    } else if (req.method == "GET" && req.path == "/api/overlay/style") {
+        let qtok = parse_query_param(req.query, "token")
+        let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            (ok, if (ok) { build_overlay_style_api_json(st) } else { "" })
+        }
+        if (!allowed) {
+            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+        } else {
+            format_http_response("200 OK", "application/json", "", json_body)
+        }
+    } else if (req.method == "GET" && (req.path == "/overlay" || req.path == "/overlay/unified" || req.path == "/overlay/chat" || req.path == "/overlay/subtitles" || req.path == "/overlay/tts")) {
+        let qtok = parse_query_param(req.query, "token")
+        let embedded = parse_query_param(req.query, "embedded") == "1"
+        let (allowed, set_cookie, status_override, html_body) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            if (!ok) {
+                (false, "", "403 Forbidden", "Invalid or missing overlay token")
+            } else {
+                let hdr = if (!qtok.is_empty() && constant_time_token_eq(qtok, st.overlay_token)) {
+                    "Set-Cookie: ${build_overlay_cookie_header(st.overlay_token)}"
+                } else {
+                    ""
+                }
+                let is_unified_mode = std.text.ascii_lower_str(st.overlay_mode.trim()) != "individual"
+                let any_en = st.tts_overlay_enabled || st.chat_overlay_enabled || st.subtitles_overlay_enabled || st.plugin_widgets.len() > 0u64
+                if (req.path == "/overlay" || req.path == "/overlay/unified") {
+                    if (!is_unified_mode) {
+                        (true, hdr, "404 Not Found", "Unified OBS Overlay is disabled in Individual mode")
+                    } else if (!any_en) {
+                        (true, hdr, "404 Not Found", "OBS Overlays are disabled in TownCrier Settings")
+                    } else {
+                        (true, hdr, "200 OK", render_unified_canvas_html(st))
+                    }
+                } else if (is_unified_mode && !embedded) {
+                    (true, hdr, "404 Not Found", "Individual OBS Overlays are disabled in Unified mode")
+                } else if (req.path == "/overlay/chat") {
+                    if (!st.chat_overlay_enabled) {
+                        (true, hdr, "404 Not Found", "OBS Live Chat Overlay is disabled")
+                    } else {
+                        (true, hdr, "200 OK", render_styled_chat_overlay_html(st.chat_tts_style, st.chat_behavior, st.overlay_chat_x, st.overlay_chat_y, st.overlay_chat_w, st.overlay_custom_css))
+                    }
+                } else if (req.path == "/overlay/subtitles") {
+                    if (!st.subtitles_overlay_enabled) {
+                        (true, hdr, "404 Not Found", "OBS Voice Subtitles Overlay is disabled")
+                    } else {
+                        (true, hdr, "200 OK", render_styled_subtitles_overlay_html(st.subtitles_style, st.chat_tts_style, st.overlay_custom_css))
+                    }
+                } else {
+                    if (!st.tts_overlay_enabled) {
+                        (true, hdr, "404 Not Found", "OBS Now-Speaking Overlay is disabled")
+                    } else {
+                        (true, hdr, "200 OK", render_styled_tts_overlay_html(st.chat_tts_style, st.overlay_custom_css))
+                    }
+                }
+            }
+        }
+        if (!allowed) {
+            format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", html_body)
+        } else if (status_override != "200 OK") {
+            format_http_response(status_override, "text/plain; charset=utf-8", set_cookie, html_body)
+        } else {
+            format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, html_body)
+        }
+    } else if (req.path.starts_with("/plugins/")) {
+        let rest = req.path[9u64..req.path.len()].clone()
+        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+        match (slash) {
+            .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "not found")
+            .Some(si) => {
+        let puuid = rest[0u64..si].clone()
+        let sub = rest[(si + 1u64)..rest.len()].clone()
+        if (!validate_plugin_uuid_segment(puuid)) {
+            format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid plugin uuid")
+        } else {
+            let qtok = parse_query_param(req.query, "token")
+            let auth_ok = std.sync.Shared.with_mutex(shared) { mut st =>
+                check_overlay_auth(st.overlay_token, req.cookie, qtok)
+            }
+            if (!auth_ok) {
+                format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+            } else if (sub == "state" && req.method == "GET") {
+                let jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_state_json(st, puuid) }
+                format_http_response("200 OK", "application/json", "", jb)
+            } else if (sub == "widget-style" && req.method == "GET") {
+                let wid = parse_query_param(req.query, "widget")
+                let jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_widget_style_json(st, puuid, wid) }
+                format_http_response("200 OK", "application/json", "", jb)
+            } else if (sub == "action" && req.method == "POST") {
+                let cur = std.json.Cursor.new(std.bytes.of_str(req.body).view_of())
+                let wid = try { cur.field("widget_id")?.as_str()? } catch { _ => "" }
+                let akey = try { cur.field("action_key")?.as_str()? } catch { _ => "" }
+                if (wid.trim().is_empty() || akey.trim().is_empty()) {
+                    format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "widget_id and action_key are required")
+                } else {
+                    let vals_j = extract_json_object_raw(req.body, "values")
+                    let _ = cmd_tx.try_send(.PluginOverlayAction {
+                        plugin_uuid: puuid.clone()
+                        widget_id: wid.trim()
+                        action_key: akey.trim()
+                        values_json: vals_j
+                    })
+                    format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                }
+            } else if (sub == "media" && req.method == "POST") {
+                let cur = std.json.Cursor.new(std.bytes.of_str(req.body).view_of())
+                let wid = try { cur.field("widget_id")?.as_str()? } catch { _ => "" }
+                let fkey = try { cur.field("field_key")?.as_str()? } catch { _ => "" }
+                let fname = try { cur.field("filename")?.as_str()? } catch { _ => "" }
+                let b64 = try { cur.field("data_base64")?.as_str()? } catch { _ => "" }
+                if (wid.trim().is_empty() || fkey.trim().is_empty() || b64.trim().is_empty()) {
+                    format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "widget_id, field_key, and data_base64 are required")
+                } else {
+                    let mime = infer_mime_from_path(fname)
+                    if (!is_allowed_media_image_mime(mime)) {
+                        format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "disallowed media content-type: ${mime}")
+                    } else {
+                        match (base64_decode(b64)) {
+                            .Err(e) => format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid base64: ${e}")
+                            .Ok(bytes) => {
+                                if (bytes.len() == 0u64 || bytes.len() > MAX_PLUGIN_MEDIA_BYTES) {
+                                    format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "media size out of bounds")
+                                } else {
+                                    let mkey = "${puuid}:${wid.trim()}:${fkey.trim()}"
+                                    let murl = "/plugins/${puuid}/media/${wid.trim()}/${fkey.trim()}"
+                                    std.sync.Shared.with_mutex(shared) { mut st =>
+                                        st.plugin_media.insert(mkey, PluginMediaItem {
+                                            content_type: mime
+                                            filename: fname.clone()
+                                            data: bytes
+                                        })
+                                    }
+                                    format_http_response("200 OK", "application/json", "", "{\"url\":\"${json_escape_simple(murl)}\"}")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (sub.starts_with("media/")) {
+                let mrest = sub[6u64..sub.len()].clone()
+                let msl: Option<u64> = try { .Some(mrest.find("/")?) } catch { NotFound { .. } => .None }
+                if (msl is .Some(msi)) {
+                    let wid = mrest[0u64..msi].clone()
+                    let fkey = mrest[(msi + 1u64)..mrest.len()].clone()
+                    if (wid.trim().is_empty() || fkey.trim().is_empty() || wid.contains("..") || fkey.contains("..")) {
+                        format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid media path")
+                    } else if (req.method == "GET") {
+                        let mkey = "${puuid}:${wid}:${fkey}"
+                        let found_opt: Option<(str, Vec<u8>)> = std.sync.Shared.with_mutex(shared) { mut st =>
+                            if (st.plugin_media.get_view(mkey) is .Some(it)) {
+                                .Some((it.content_type.clone(), it.data.clone()))
+                            } else {
+                                .None
+                            }
+                        }
+                        match (found_opt) {
+                            .Some((ct, data)) => {
+                                let extra = if (std.text.ascii_lower_str(ct).starts_with("image/svg+xml")) {
+                                    "Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+                                } else {
+                                    ""
+                                }
+                                format_http_response_bytes("200 OK", ct, extra, data.view_of())
+                            }
+                            .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "media not found")
+                        }
+                    } else if (req.method == "DELETE") {
+                        let mkey = "${puuid}:${wid}:${fkey}"
+                        std.sync.Shared.with_mutex(shared) { mut st =>
+                            let _ = st.plugin_media.remove(mkey)
+                        }
+                        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                    } else {
+                        format_http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "", "method not allowed")
+                    }
+                } else {
+                    format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "not found")
+                }
+            } else if (req.method == "GET" && (sub == "overlay" || sub.starts_with("overlay/"))) {
+                let raw_asset = if (sub == "overlay") { "index.html" } else { sub[8u64..sub.len()].clone() }
+                let embedded = parse_query_param(req.query, "embedded") == "1"
+                match (sanitize_overlay_asset_path(raw_asset)) {
+                    .None => format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid overlay asset path")
+                    .Some(clean_asset) => {
+                        let is_html = clean_asset == "index.html" || std.text.ascii_lower_str(clean_asset).ends_with(".html")
+                        let (blocked_mode, mem_opt, disk_dir) = std.sync.Shared.with_mutex(shared) { mut st =>
+                            let is_uni = std.text.ascii_lower_str(st.overlay_mode.trim()) != "individual"
+                            let b_mode = is_uni && is_html && !embedded
+                            let akey = "${puuid}:${clean_asset}"
+                            let m_it: Option<PluginOverlayAsset> = if (st.plugin_assets_mem.get_view(akey) is .Some(a)) {
+                                .Some(a.to_owned())
+                            } else {
+                                .None
+                            }
+                            let d_dir = st.plugin_asset_dirs.lookup(puuid) ?? ""
+                            (b_mode, m_it, d_dir)
+                        }
+                        if (blocked_mode) {
+                            format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "Individual plugin overlays are disabled in Unified mode")
+                        } else {
+                            let resolved_opt: Option<PluginOverlayAsset> = match (mem_opt) {
+                                .Some(a) => .Some(a)
+                                .None => {
+                                    if (!disk_dir.is_empty()) {
+                                        let full_p = "${disk_dir}/${clean_asset}"
+                                        let rd: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full_p)?) } catch { _ => .None }
+                                        if (rd is .Some(bytes)) {
+                                            .Some(PluginOverlayAsset {
+                                                content_type: infer_mime_from_path(clean_asset)
+                                                body: bytes
+                                            })
+                                        } else {
+                                            .None
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                }
+                            }
+                            match (resolved_opt) {
+                                .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "overlay asset not found")
+                                .Some(asset) => {
+                                    let ct = if (asset.content_type.trim().is_empty()) { infer_mime_from_path(clean_asset) } else { asset.content_type.clone() }
+                                    if (!is_allowed_overlay_mime(ct)) {
+                                        format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "disallowed overlay asset content-type: ${ct}")
+                                    } else {
+                                        format_http_response_bytes("200 OK", ct, "", asset.body.view_of())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "not found")
+            }
+        }
+            }
         }
     } else if (req.method == "GET" && req.path == "/api/overlay/feed") {
         let qtok = parse_query_param(req.query, "token")
@@ -648,24 +1174,65 @@ fn pump_sse_clients(
     send_keepalive: bool,
 ) needs { std.sys.Net } {
     if (sse_clients.len() == 0u64) { return }
-    let (ov_rev, sub_rev, ov_json, sub_json) = std.sync.Shared.with_mutex(shared) { mut st =>
+    let (ov_rev, sub_rev, s_rev, p_rev, ov_json, sub_json) = std.sync.Shared.with_mutex(shared) { mut st =>
         let sj = std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible })
-        (st.overlay_rev, st.subtitle_rev, build_overlay_sse_state_json(st), sj)
+        (st.overlay_rev, st.subtitle_rev, st.style_rev, st.plugin_rev, build_overlay_sse_state_json(st), sj)
     }
     let old = std.mem.take(mut sse_clients)
     for cli in move old {
         let keep = true
-        let cur_rev = if (cli.subtitles_only) { sub_rev } else { ov_rev }
-        if (cur_rev != cli.last_rev) {
-            let chunk = if (cli.subtitles_only) {
-                "event: subtitle\ndata: ${sub_json}\n\n"
-            } else {
-                "event: state\ndata: ${ov_json}\n\n"
+        if (cli.kind == 2u8) {
+            if (p_rev != cli.last_plugin_rev) {
+                let ev_chunk = std.sync.Shared.with_mutex(shared) { mut st =>
+                    let b = std.bytes.Bytes.new()
+                    if (st.plugin_events_cache.get_view(cli.plugin_uuid) is .Some(items)) {
+                        for it in items {
+                            if (it.seq > cli.last_rev) {
+                                let pay = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+                                if (!it.event_name.trim().is_empty()) {
+                                    b.push_str("event: ${it.event_name}\ndata: ${pay}\n\n")
+                                } else {
+                                    b.push_str("data: ${pay}\n\n")
+                                }
+                            }
+                        }
+                    }
+                    b.to_str() ?? ""
+                }
+                if (!ev_chunk.is_empty()) {
+                    std.sys.Net.send(cli.fd, std.bytes.of_str(ev_chunk).view_of()) catch { _ => keep = false }
+                }
+                cli.last_plugin_rev = p_rev
+                cli.last_rev = p_rev
             }
-            std.sys.Net.send(cli.fd, std.bytes.of_str(chunk).view_of()) catch { _ => keep = false }
-            cli.last_rev = cur_rev
-        } else if (send_keepalive) {
-            std.sys.Net.send(cli.fd, std.bytes.of_str(": keepalive\n\n").view_of()) catch { _ => keep = false }
+            if (keep && s_rev != cli.last_style_rev) {
+                let st_json = std.sync.Shared.with_mutex(shared) { mut st =>
+                    build_plugin_widget_style_json(st, cli.plugin_uuid, cli.widget_filter)
+                }
+                let sc = "event: style\ndata: ${st_json}\n\n"
+                std.sys.Net.send(cli.fd, std.bytes.of_str(sc).view_of()) catch { _ => keep = false }
+                cli.last_style_rev = s_rev
+            } else if (keep && send_keepalive) {
+                std.sys.Net.send(cli.fd, std.bytes.of_str(": keepalive\n\n").view_of()) catch { _ => keep = false }
+            }
+        } else {
+            let is_sub = cli.kind == 1u8
+            let cur_rev = if (is_sub) { sub_rev } else { ov_rev }
+            if (cur_rev != cli.last_rev) {
+                let chunk = if (is_sub) {
+                    "event: subtitle\ndata: ${sub_json}\n\n"
+                } else {
+                    "event: state\ndata: ${ov_json}\n\n"
+                }
+                std.sys.Net.send(cli.fd, std.bytes.of_str(chunk).view_of()) catch { _ => keep = false }
+                cli.last_rev = cur_rev
+            }
+            if (keep && s_rev != cli.last_style_rev) {
+                std.sys.Net.send(cli.fd, std.bytes.of_str("event: reload\ndata: {}\n\n").view_of()) catch { _ => keep = false }
+                cli.last_style_rev = s_rev
+            } else if (keep && send_keepalive) {
+                std.sys.Net.send(cli.fd, std.bytes.of_str(": keepalive\n\n").view_of()) catch { _ => keep = false }
+            }
         }
         if (keep) {
             sse_clients.push(move cli)
@@ -743,18 +1310,24 @@ fn pump_ws_clients(
     }
 }
 
-// Binds 127.0.0.1:<port> (port 0 picks ephemeral) and serves HTTP REST, SSE, /ws, /sb-ws & OBS overlays.
-pub fn run_control_server(
+// Binds <bind_host>:<port> (port 0 picks ephemeral) and serves HTTP REST, SSE, /ws, /sb-ws & OBS overlays.
+pub fn run_control_server_bound(
+    bind_host: str,
     port: u16,
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
     stop_flag: std.sync.Atomic<bool>,
     on_status: |bool, u16, str| -> (),
-) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
-    let addr = std.sys.SocketAddr.V4 {
-        ip: std.sys.Ipv4Addr.LOCALHOST
-        port: port
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let trimmed = bind_host.trim()
+    let ip = if (trimmed == "0.0.0.0" || trimmed == "*") {
+        std.sys.Ipv4Addr.UNSPECIFIED
+    } else if (trimmed.is_empty() || trimmed == "127.0.0.1" || trimmed == "localhost") {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        std.sys.Ipv4Addr.parse(trimmed) catch { _ => std.sys.Ipv4Addr.LOCALHOST }
     }
+    let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 32 }) catch {
         err => {
             on_status(false, port, "HTTP bind failed: ${err}")
@@ -764,7 +1337,8 @@ pub fn run_control_server(
     defer { std.sys.Net.close_quiet(move listener) }
     std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
     let bound_port = std.sys.Net.local_port(listener) catch { _ => port }
-    on_status(true, bound_port, "http://127.0.0.1:${bound_port}")
+    let disp_host = if (trimmed == "0.0.0.0" || trimmed == "*") { "0.0.0.0" } else { ip.text() }
+    on_status(true, bound_port, "http://${disp_host}:${bound_port}")
 
     let sse_clients: Vec<SseClient> = []
     let ws_clients: Vec<WsServerClient> = []
@@ -794,12 +1368,31 @@ pub fn run_control_server(
     on_status(false, bound_port, "Server stopped")
 }
 
+pub fn run_control_server(
+    port: u16,
+    shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
+    cmd_tx: std.sync.Sink<ServerCmd>,
+    stop_flag: std.sync.Atomic<bool>,
+    on_status: |bool, u16, str| -> (),
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    run_control_server_bound("127.0.0.1", port, shared, cmd_tx, stop_flag, on_status)
+}
+
 fn http_roundtrip(addr: std.sys.SocketAddr, raw_req: str) -> str needs { std.sys.Net } {
     let fd = std.sys.Net.connect(addr, .None) catch { _ => return "" }
     defer { std.sys.Net.close_quiet(move fd) }
     std.sys.Net.send(fd, std.bytes.of_str(raw_req).view_of()) catch { _ => return "" }
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let _ = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { _ => return "" }
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..8 {
+        tmp.clear()
+        let n = std.sys.Net.recv_upto(fd, mut tmp, 4096) catch { _ => 0u64 }
+        if (n == 0u64) { break }
+        buf.push_bytes(tmp.view_of())
+        let cur_s = buf.to_str() catch { _ => "" }
+        if (cur_s.contains("text/event-stream")) { break }
+        if (buf.len() >= 65536u64) { break }
+    }
     buf.to_str() catch { _ => "" }
 }
 
@@ -884,15 +1477,88 @@ test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run,
             assert s_run.contains("200 OK")
             assert ch.try_recv() is .Ok(.TriggerAction("a1"))
 
-            // 4. Overlay Path=/ cookie works on /api/overlay/feed, plus /overlay/tts & /overlay/unified
-            let s_ov = http_roundtrip(addr, "GET /overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_ov.contains("200 OK") && s_ov.contains("Path=/") && !s_ov.contains("Path=/overlay/")
+            // 4. Overlay Path=/ cookie works on /api/overlay/feed, mode gating, SDK & /api/overlay/style
+            let s_uni = http_roundtrip(addr, "GET /overlay?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_uni.contains("200 OK") && s_uni.contains("TownCrier Unified Overlay") && s_uni.contains("Path=/") && !s_uni.contains("Path=/overlay/")
+            let s_chat_blocked = http_roundtrip(addr, "GET /overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_chat_blocked.contains("404 Not Found")
+            let s_chat_emb = http_roundtrip(addr, "GET /overlay/chat?token=tok-test-99&embedded=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_chat_emb.contains("200 OK") && s_chat_emb.contains("--bg-row:")
             let s_feed = http_roundtrip(addr, "GET /api/overlay/feed HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=tok-test-99\r\n\r\n")
             assert s_feed.contains("200 OK") && s_feed.contains("alice")
-            let s_tts = http_roundtrip(addr, "GET /overlay/tts?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            let s_tts = http_roundtrip(addr, "GET /overlay/tts?token=tok-test-99&embedded=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             assert s_tts.contains("200 OK") && s_tts.contains("Now Speaking")
-            let s_uni = http_roundtrip(addr, "GET /overlay/unified?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_uni.contains("200 OK") && s_uni.contains("Unified Overlay")
+            let s_sdk = http_roundtrip(addr, "GET /overlay/assets/sdk.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_sdk.contains("200 OK") && s_sdk.contains("TownCrierOverlay")
+            let s_style_api = http_roundtrip(addr, "GET /api/overlay/style?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_style_api.contains("200 OK") && s_style_api.contains("--tc-accent")
+
+            // 4a. /overlay/preview & /api/overlay/chat preset filtering + likes mode + control_api_enabled gate
+            let s_prev = http_roundtrip(addr, "GET /overlay/preview?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_prev.contains("200 OK") && s_prev.contains("Live Overlay Preview")
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.recent_feed.push(OverlayFeedItem { platform: "tiktok", user: "mia", text: "liked x5", event_kind: "like" })
+                st.chat_behavior.tiktok_likes_mode = "ticker"
+                st.tiktok_total_likes = 77u64
+                st.last_like_user = "mia"
+                st.last_like_count = 5
+            }
+            let s_chat_api = http_roundtrip(addr, "GET /api/overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s_chat_api.contains("200 OK") && s_chat_api.contains("alice") && !s_chat_api.contains("liked x5") && s_chat_api.contains("\"tiktok_likes_total\":77")
+            std.sync.Shared.with_mutex(shared) { mut st => st.control_api_enabled = false }
+            let s_dis = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer api-secret\r\n\r\n")
+            assert s_dis.contains("404 Not Found")
+            std.sync.Shared.with_mutex(shared) { mut st => st.control_api_enabled = true }
+
+            // 4b. Plugin overlay routes: assets, traversal 400, MIME 403, state, widget-style, SSE, action, media + SVG CSP
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.plugin_widgets.push(PluginOverlayWidget {
+                    key: "plugin:com.demo.bar:meter"
+                    plugin_uuid: "com.demo.bar"
+                    widget_id: "meter"
+                    name: "Hype Meter"
+                    entry_asset: "meter.html"
+                    supports_host_theme: true
+                })
+                st.plugin_assets_mem.insert("com.demo.bar:meter.html", PluginOverlayAsset {
+                    content_type: "text/html; charset=utf-8"
+                    body: std.bytes.of_str("<html><body>meter</body></html>")
+                })
+                st.plugin_assets_mem.insert("com.demo.bar:bad.bin", PluginOverlayAsset {
+                    content_type: "application/octet-stream"
+                    body: std.bytes.of_str("nope")
+                })
+                st.plugin_events_cache.insert("com.demo.bar", [
+                    PluginOverlayEventItem { plugin_uuid: "com.demo.bar", event_name: "hype", payload_json: "{\"pct\":42}", seq: 1u64 }
+                ])
+            }
+            let p_blk = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/meter.html?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_blk.contains("404 Not Found")
+            let p_ok = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/meter.html?token=tok-test-99&embedded=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_ok.contains("200 OK") && p_ok.contains("meter")
+            let p_trav = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/../secret?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_trav.contains("400 Bad Request")
+            let p_mime = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/bad.bin?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_mime.contains("403 Forbidden")
+            let p_st = http_roundtrip(addr, "GET /plugins/com.demo.bar/state?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_st.contains("200 OK") && p_st.contains("\"pct\":42")
+            let p_ws = http_roundtrip(addr, "GET /plugins/com.demo.bar/widget-style?widget=meter&token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_ws.contains("200 OK") && p_ws.contains("meter")
+            let p_sse = http_roundtrip(addr, "GET /plugins/com.demo.bar/events?widget=meter&token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_sse.contains("event: hype") && p_sse.contains("event: style")
+            let act_body = "{\"widget_id\":\"meter\",\"action_key\":\"reset\",\"values\":{\"a\":1}}"
+            let p_act = http_roundtrip(addr, "POST /plugins/com.demo.bar/action?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${act_body.len()}\r\n\r\n${act_body}")
+            assert p_act.contains("200 OK")
+            assert ch.try_recv() is .Ok(.PluginOverlayAction { .. })
+            let media_body = "{\"widget_id\":\"meter\",\"field_key\":\"icon\",\"filename\":\"logo.svg\",\"data_base64\":\"PHN2Zz48L3N2Zz4=\"}"
+            let p_mup = http_roundtrip(addr, "POST /plugins/com.demo.bar/media?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${media_body.len()}\r\n\r\n${media_body}")
+            assert p_mup.contains("200 OK") && p_mup.contains("/plugins/com.demo.bar/media/meter/icon")
+            let p_mget = http_roundtrip(addr, "GET /plugins/com.demo.bar/media/meter/icon?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_mget.contains("200 OK") && p_mget.contains("default-src 'none'") && p_mget.contains("<svg></svg>")
+            let p_mdel = http_roundtrip(addr, "DELETE /plugins/com.demo.bar/media/meter/icon?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_mdel.contains("200 OK")
+            let p_m404 = http_roundtrip(addr, "GET /plugins/com.demo.bar/media/meter/icon?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_m404.contains("404 Not Found")
 
             // 5. SSE /api/overlay/stream returns text/event-stream immediately
             let sse_txt = http_roundtrip(addr, "GET /api/overlay/stream?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")

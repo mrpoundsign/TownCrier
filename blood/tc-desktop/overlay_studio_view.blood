@@ -1,0 +1,892 @@
+namespace tc_desktop
+
+// Interactive OBS Overlay Studio (Go parity for overlay_canvas_editor.go + overlay_style_editors.go + settings_ws_obs.go):
+// - Overlay mode toggle (Unified Canvas vs Individual Sources) with Copy URL & Open Live Preview on every source
+// - LAN IP masking (Show LAN IPs toggle), Network Binding (127.0.0.1 vs 0.0.0.0), Port + Apply, Overlay URL Host, Control API toggle
+// - Collapsible Global Overlay Theme designer with clickable HSV/RGB/opacity Color Picker modal swatches
+// - Wider interactive drag-to-move & bottom-right corner resize canvas stage (760x428 / vertical 270x480)
+// - Z-order layer stack (disabled bounds) with Scale, Align, and compact numeric X/Y/W/H inputs + Set
+// - Full Live Chat Behavior subgroup (Live Log Preset, Auto-Fade, Summary Bar position, Scroll Direction, TikTok Likes modes, Grouping)
+// - Independent Chat/TTS overrides, badge modes, platform row colors, event-type colors (+ per-platform)
+// - Voice Subtitles style designer & Dynamic Plugin Overlay Widget StyleSchema forms
+
+pub fn overlay_res_preset_labels() -> [str; 5] {
+    [
+        "1920x1080 (1080p)"
+        "1280x720 (720p)"
+        "2560x1440 (1440p)"
+        "3840x2160 (4K)"
+        "1080x1920 (Vertical)"
+    ]
+}
+
+fn overlay_res_preset_idx(w: i64, h: i64) -> u64 {
+    if (w == 1280 && h == 720) { 1u64 }
+    else if (w == 2560 && h == 1440) { 2u64 }
+    else if (w == 3840 && h == 2160) { 3u64 }
+    else if (w == 1080 && h == 1920) { 4u64 }
+    else { 0u64 }
+}
+
+fn badge_mode_labels() -> [str; 4] {
+    ["Text Tag", "Platform Icon", "Icon + Text Tag", "Hidden"]
+}
+
+fn badge_mode_to_idx(mode: str) -> u64 {
+    let m = std.text.ascii_lower_str(mode.trim())
+    if (m == "icon") { 1u64 }
+    else if (m == "both") { 2u64 }
+    else if (m == "off") { 3u64 }
+    else { 0u64 }
+}
+
+fn badge_idx_to_mode(i: u64) -> str {
+    if (i == 1u64) { "icon" }
+    else if (i == 2u64) { "both" }
+    else if (i == 3u64) { "off" }
+    else { "tag" }
+}
+
+fn sub_partial_labels() -> [str; 5] {
+    ["Italic", "Blocks", "Garbled", "Confirmed Only", "Off"]
+}
+
+fn sub_partial_to_idx(mode: str) -> u64 {
+    let m = std.text.ascii_lower_str(mode.trim())
+    if (m == "blocks") { 1u64 }
+    else if (m == "garbled") { 2u64 }
+    else if (m == "confirmed") { 3u64 }
+    else if (m == "off") { 4u64 }
+    else { 0u64 }
+}
+
+fn sub_partial_idx_to_mode(i: u64) -> str {
+    if (i == 1u64) { "blocks" }
+    else if (i == 2u64) { "garbled" }
+    else if (i == 3u64) { "confirmed" }
+    else if (i == 4u64) { "off" }
+    else { "italic" }
+}
+
+fn sub_align_labels() -> [str; 4] {
+    ["Left", "Center", "Right", "Justify"]
+}
+
+fn sub_align_to_idx(mode: str) -> u64 {
+    let m = std.text.ascii_lower_str(mode.trim())
+    if (m == "center") { 1u64 }
+    else if (m == "right") { 2u64 }
+    else if (m == "justify") { 3u64 }
+    else { 0u64 }
+}
+
+fn sub_align_idx_to_mode(i: u64) -> str {
+    if (i == 1u64) { "center" }
+    else if (i == 2u64) { "right" }
+    else if (i == 3u64) { "justify" }
+    else { "left" }
+}
+
+fn fade_preset_labels() -> [str; 6] {
+    ["Never", "10s", "30s", "60s", "2m", "5m"]
+}
+
+fn fade_seconds_to_idx(sec: i64) -> u64 {
+    if (sec == 10) { 1u64 }
+    else if (sec == 30) { 2u64 }
+    else if (sec == 60) { 3u64 }
+    else if (sec == 120) { 4u64 }
+    else if (sec == 300) { 5u64 }
+    else { 0u64 }
+}
+
+fn fade_idx_to_seconds(idx: u64) -> f32 {
+    if (idx == 1u64) { 10.0 }
+    else if (idx == 2u64) { 30.0 }
+    else if (idx == 3u64) { 60.0 }
+    else if (idx == 4u64) { 120.0 }
+    else if (idx == 5u64) { 300.0 }
+    else { 0.0 }
+}
+
+fn cf_pick(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    field: str,
+    label: str,
+    hex: str,
+    with_opacity: bool,
+    opacity: f64,
+) {
+    let op_f = opacity.to_f32()
+    tc_kit.color_field_pick(
+        mut v,
+        key,
+        label,
+        hex,
+        with_opacity,
+        op_f,
+        .OpenColorPicker { field: field.clone(), label: label.clone(), hex: hex.clone(), with_opacity: with_opacity, opacity: op_f },
+        { move hx => DesktopMsg.SetOverlayStyleColor { field: field.clone(), hex: hx } },
+        { op => DesktopMsg.SetOverlayStyleNum { field: color_picker_opacity_field(field.clone()), val: op } },
+    )
+}
+
+fn draw_url_row(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    label: str,
+    disp_url: str,
+    real_url: str,
+    preview_url: str,
+) {
+    let lbl_st = tc_kit.st_label(mut v)
+    let url_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(tc_kit.sky()) })
+    let row_st = v.style(ui.Style {
+        bg: .Some(tc_kit.inset())
+        border_w: 1.0
+        border: .Some(tc_kit.border_subtle())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+        v.col("info", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("lb", label, lbl_st)
+            v.text("ur", disp_url, url_st)
+        }
+        tc_kit.btn(mut v, "cp", "Copy URL", .Secondary, .Some(.FileText), false, .CopyUrlToClipboard(real_url.clone()))
+        tc_kit.btn(mut v, "pv", "Open Live Preview", .Primary, .Some(.Play), false, .OpenUrlExternal(preview_url.clone()))
+    }
+}
+
+struct StageLayerItem {
+    key: str
+    title: str
+    sample: str
+    enabled: bool
+    min_w: f64
+    min_h: f64
+    rect: tc_ws.UnifiedWidgetLayout
+}
+
+pub fn collect_overlay_layer_items(s: DesktopState) -> Vec<StageLayerItem> {
+    let out: Vec<StageLayerItem> = []
+    let tts_r = s.unified_layout.lookup("tts") ?? tc_ws.UnifiedWidgetLayout { x: 24.0, y: 4.0, w: 52.0, h: 16.0, z: 1, scale: 100, visible: true }
+    let chat_r = s.unified_layout.lookup("chat") ?? tc_ws.UnifiedWidgetLayout { x: 2.0, y: 36.0, w: 28.0, h: 60.0, z: 2, scale: 100, visible: true }
+    let sub_r = s.unified_layout.lookup("subtitles") ?? tc_ws.UnifiedWidgetLayout { x: 22.0, y: 74.0, w: 56.0, h: 22.0, z: 3, scale: 100, visible: true }
+    out.push(StageLayerItem {
+        key: "tts", title: "Now Speaking", sample: "PixelKnight: This overlay looks awesome!"
+        enabled: s.tts_overlay_enabled, min_w: 10.0, min_h: 8.0, rect: tts_r
+    })
+    out.push(StageLayerItem {
+        key: "chat", title: "Live Chat", sample: "NightOwl: Let's gooo! - Carlos: Hola!"
+        enabled: s.chat_overlay_enabled, min_w: 10.0, min_h: 8.0, rect: chat_r
+    })
+    out.push(StageLayerItem {
+        key: "subtitles", title: "Voice Subtitles", sample: "[EN] Hello everyone! - [ES] Hola!"
+        enabled: s.subtitles_overlay_enabled, min_w: 10.0, min_h: 8.0, rect: sub_r
+    })
+    for pw in s.plugin_overlay_widgets {
+        let pr = s.unified_layout.lookup(pw.key) ?? tc_ws.UnifiedWidgetLayout {
+            x: pw.default_x, y: pw.default_y, w: pw.default_w, h: pw.default_h, z: 10, scale: 100, visible: pw.default_visible
+        }
+        let desc = if (pw.description.trim().is_empty()) { "Plugin Overlay Widget" } else { pw.description.clone() }
+        out.push(StageLayerItem {
+            key: pw.key.clone()
+            title: pw.name.clone()
+            sample: desc
+            enabled: true
+            min_w: if (pw.min_w > 0.0) { pw.min_w } else { 10.0 }
+            min_h: if (pw.min_h > 0.0) { pw.min_h } else { 8.0 }
+            rect: pr
+        })
+    }
+    out
+}
+
+fn sort_layers_by_z(mut items: Vec<StageLayerItem>, descending: bool) {
+    let n = items.len()
+    if (n < 2u64) { return }
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            let swap = if (descending) {
+                items[j].rect.z > items[i].rect.z || (items[j].rect.z == items[i].rect.z && items[j].key < items[i].key)
+            } else {
+                items[j].rect.z < items[i].rect.z || (items[j].rect.z == items[i].rect.z && items[j].key < items[i].key)
+            }
+            if (swap) {
+                let tmp = items[i].clone()
+                items[i] = items[j].clone()
+                items[j] = tmp
+            }
+        }
+    }
+}
+
+fn stage_dimensions_pt(canvas_w: i64, canvas_h: i64) -> (f32, f32) {
+    let cw = std.num.max<i64>(canvas_w, 1).to_f32()
+    let ch = std.num.max<i64>(canvas_h, 1).to_f32()
+    if (ch > cw) {
+        let h: f32 = 480.0
+        let w = std.num.clamp<f32>(h * cw / ch, 220.0, 360.0)
+        (w, h)
+    } else {
+        let w: f32 = 760.0
+        let h = std.num.clamp<f32>(w * ch / cw, 260.0, 480.0)
+        (w, h)
+    }
+}
+
+fn draw_global_theme_fields(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let st = s.overlay_chat_tts_style
+    cf_pick(mut v, "gt_bg", "bg_color", "Card Background", st.bg_color, true, st.bg_opacity)
+    cf_pick(mut v, "gt_pbg", "paid_bg_color", "Paid / Alert Background", st.paid_bg_color, true, st.paid_bg_opacity)
+    cf_pick(mut v, "gt_bd", "border_color", "Card Border Color", st.border_color, false, 100.0)
+    cf_pick(mut v, "gt_nm", "name_color", "Accent / Username", st.name_color, false, 100.0)
+    cf_pick(mut v, "gt_tx", "text_color", "Primary Text", st.text_color, false, 100.0)
+    cf_pick(mut v, "gt_tr", "trans_color", "Translation Text", st.trans_color, false, 100.0)
+    tc_kit.toggle(mut v, "gt_bdt", "Show Card Borders & Drop Shadow", st.show_card_borders, .ToggleOverlayStyleBool("show_card_borders"))
+    v.row("gt_sld", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        tc_kit.slider(mut v, "gt_fs", "Font Scale: ${st.font_scale.to_i32()}%", st.font_scale.to_f32(), 70.0, 200.0, 1.0, 180.0) { val => DesktopMsg.SetOverlayStyleNum { field: "font_scale", val: val } }
+        tc_kit.slider(mut v, "gt_cr", "Corner Radius: ${st.card_radius.to_i32()}px", st.card_radius.to_f32(), 0.0, 24.0, 1.0, 180.0) { val => DesktopMsg.SetOverlayStyleNum { field: "card_radius", val: val } }
+        v.space()
+        tc_kit.btn(mut v, "gt_rst", "Reset Global Theme", .Secondary, .Some(.Refresh), false, .ResetGlobalOverlayTheme)
+    }
+}
+
+fn draw_chat_behavior_subgroup(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let beh = s.chat_overlay_behavior
+    let lbl_st = tc_kit.st_label(mut v)
+    let preset_labels: Vec<str> = []
+    let preset_ids: Vec<str> = []
+    let p_sel: u64 = 0u64
+    for i in 0..s.live_log_presets.len() {
+        let pr = s.live_log_presets[i]
+        preset_labels.push(pr.name.clone())
+        preset_ids.push(pr.id.clone())
+        if (pr.id == beh.preset_id) { p_sel = i }
+    }
+    tc_kit.well(mut v, "ch_beh_w", .Fill, 6.0) { mut v =>
+        v.row("cb_h", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("t", "Live Chat Behavior", tc_kit.st_h2(mut v))
+            v.space()
+            tc_kit.btn(mut v, "cb_ll", "Manage Live Log Presets", .Ghost, .Some(.FileText), false, .SelectTab(.Logs))
+        }
+        v.row("cb_pr", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("l", "Live Log Preset:", lbl_st)
+            if (preset_labels.len() > 0u64) {
+                tc_kit.dropdown(mut v, "cb_prd", preset_labels.view_of(), p_sel, s.overlay_dd_open == "llp", 210.0, .ToggleOverlayDd("llp")) { idx =>
+                    DesktopMsg.SetChatBehaviorField { field: "preset_id", val: preset_ids[idx].clone() }
+                }
+            }
+            v.space()
+            v.text("fl", "Auto-Fade:", lbl_st)
+            tc_kit.dropdown(mut v, "cb_fad", fade_preset_labels(), fade_seconds_to_idx(beh.fade_seconds), s.overlay_dd_open == "fade", 110.0, .ToggleOverlayDd("fade")) { idx =>
+                DesktopMsg.SetChatBehaviorNum { field: "fade_seconds", val: fade_idx_to_seconds(idx) }
+            }
+        }
+        v.row("cb_t1", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.toggle(mut v, "cb_sm", "Show Events Summary", beh.show_summary, .ToggleChatBehaviorBool("show_summary"))
+            tc_kit.toggle(mut v, "cb_lc", "Show TikTok Live Likes Counter", beh.show_tiktok_likes_counter, .ToggleChatBehaviorBool("show_tiktok_likes_counter"))
+            tc_kit.toggle(mut v, "cb_gr", "Group Consecutive Messages", beh.group_messages, .ToggleChatBehaviorBool("group_messages"))
+        }
+        v.row("cb_s1", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("sl", "Events & Likes Bar:", lbl_st)
+            let sp_opts: [str; 2] = ["Bottom", "Top"]
+            tc_kit.segments(mut v, "cb_sp", sp_opts, if (beh.summary_position == "top") { 1u64 } else { 0u64 }) { idx =>
+                DesktopMsg.SetChatBehaviorField { field: "summary_position", val: if (idx == 1u64) { "top" } else { "bottom" } }
+            }
+            v.space()
+            v.text("dl", "Scroll Direction:", lbl_st)
+            let sd_opts: [str; 2] = ["Up", "Down"]
+            tc_kit.segments(mut v, "cb_sd", sd_opts, if (beh.scroll_direction == "down") { 1u64 } else { 0u64 }) { idx =>
+                DesktopMsg.SetChatBehaviorField { field: "scroll_direction", val: if (idx == 1u64) { "down" } else { "up" } }
+            }
+        }
+        v.row("cb_lk", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("ll", "TikTok Likes Display:", lbl_st)
+            let lm_norm = tc_ws.normalize_tiktok_likes_mode(beh.tiktok_likes_mode)
+            let lm_idx: u64 = if (lm_norm == "ticker") { 1u64 } else if (lm_norm == "feed") { 2u64 } else { 0u64 }
+            let likes_opts: [str; 3] = ["Off", "Bottom Popup", "Chat Feed Rows"]
+            tc_kit.segments(mut v, "likes", likes_opts, lm_idx) { idx =>
+                let val = if (idx == 1u64) { "ticker" } else if (idx == 2u64) { "feed" } else { "off" }
+                DesktopMsg.SetChatBehaviorField { field: "tiktok_likes_mode", val: val }
+            }
+        }
+    }
+}
+
+fn draw_chat_style_fields(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let st = s.overlay_chat_tts_style
+    let muted_st = tc_kit.st_muted(mut v)
+
+    draw_chat_behavior_subgroup(s, mut v)
+
+    v.row("ch_bm", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.text("l", "Platform Badge:", tc_kit.st_label(mut v))
+        tc_kit.dropdown(mut v, "ch_bmd", badge_mode_labels(), badge_mode_to_idx(st.platform_badge_mode), s.overlay_dd_open == "badge", 180.0, .ToggleOverlayDd("badge")) { idx =>
+            DesktopMsg.SetOverlayStyleEnum { field: "platform_badge_mode", val: badge_idx_to_mode(idx) }
+        }
+    }
+    v.row("ch_t1", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        tc_kit.toggle(mut v, "c_av", "Show Avatars", st.show_user_avatars, .ToggleOverlayStyleBool("show_user_avatars"))
+        tc_kit.toggle(mut v, "c_un", "User Name Colors", st.use_user_name_colors, .ToggleOverlayStyleBool("use_user_name_colors"))
+        tc_kit.toggle(mut v, "c_pn", "Platform Name Colors", st.platform_name_colors, .ToggleOverlayStyleBool("platform_name_colors"))
+    }
+    v.row("ch_t2", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        tc_kit.toggle(mut v, "c_si", "Status Icon", st.show_status_icon, .ToggleOverlayStyleBool("show_status_icon"))
+        tc_kit.toggle(mut v, "c_tr", "Original Translation", st.show_original_trans, .ToggleOverlayStyleBool("show_original_trans"))
+    }
+
+    tc_kit.toggle(mut v, "c_pr", "Per-Platform Row Backgrounds", st.platform_row_colors, .ToggleOverlayStyleBool("platform_row_colors"))
+    if (st.platform_row_colors) {
+        tc_kit.folding_section(mut v, "fs_plat_bg", "Platform Row Colors (Twitch / YouTube / Kick / TikTok)", s.overlay_expanded_sections.contains("plat_bg"), .ToggleOverlaySection("plat_bg")) { mut v =>
+            cf_pick(mut v, "pb_tw", "platform_bg_twitch", "Twitch Row BG", st.platform_bg_twitch, false, 100.0)
+            cf_pick(mut v, "pb_yt", "platform_bg_youtube", "YouTube Row BG", st.platform_bg_youtube, false, 100.0)
+            cf_pick(mut v, "pb_kk", "platform_bg_kick", "Kick Row BG", st.platform_bg_kick, false, 100.0)
+            cf_pick(mut v, "pb_tt", "platform_bg_tiktok", "TikTok Row BG", st.platform_bg_tiktok, false, 100.0)
+        }
+    }
+
+    tc_kit.toggle(mut v, "c_ev", "Event-Type Highlight Colors (Follow/Sub/Redeem/Mod)", st.event_type_colors, .ToggleOverlayStyleBool("event_type_colors"))
+    if (st.event_type_colors) {
+        tc_kit.folding_section(mut v, "fs_ev_col", "Event-Type Colors", s.overlay_expanded_sections.contains("ev_col"), .ToggleOverlaySection("ev_col")) { mut v =>
+            tc_kit.toggle(mut v, "c_evp", "Per-Platform Event Colors", st.event_colors_by_platform, .ToggleOverlayStyleBool("event_colors_by_platform"))
+            if (!st.event_colors_by_platform) {
+                cf_pick(mut v, "ev_pos", "event_color_positive", "Positive (sub/cheer/raid)", st.event_color_positive, false, 100.0)
+                cf_pick(mut v, "ev_act", "event_color_actionable", "Actionable (redeem/held)", st.event_color_actionable, false, 100.0)
+                cf_pick(mut v, "ev_mod", "event_color_mod", "Moderation (ban/delete)", st.event_color_mod, false, 100.0)
+            } else {
+                v.text("ev_hint", "Custom per-platform event palettes (falls back to global defaults when blank).", muted_st)
+                let plats: [str; 4] = ["twitch", "youtube", "kick", "tiktok"]
+                for plat in plats {
+                    let cols = st.effective_platform_event_colors(plat)
+                    tc_kit.well(mut v, "evp_${plat}", .Fill, 4.0) { mut v =>
+                        v.text("h", std.text.ascii_upper_str(plat), tc_kit.st_h2(mut v))
+                        cf_pick(mut v, "p", "pe:${plat}:pos", "Positive", cols.positive, false, 100.0)
+                        cf_pick(mut v, "a", "pe:${plat}:act", "Actionable", cols.actionable, false, 100.0)
+                        cf_pick(mut v, "m", "pe:${plat}:mod", "Moderation", cols.mod_color, false, 100.0)
+                    }
+                }
+            }
+        }
+    }
+
+    tc_kit.divider(mut v, "ch_ov_d")
+    let cov = st.chat_override
+    tc_kit.toggle(mut v, "c_ovr", "Override Global Theme for Live Chat", cov.enabled, .ToggleOverlayStyleBool("chat_override_enabled"))
+    if (cov.enabled) {
+        cf_pick(mut v, "co_bg", "chat_ov_bg_color", "Chat Card BG", cov.bg_color, true, cov.bg_opacity)
+        cf_pick(mut v, "co_pbg", "chat_ov_paid_bg_color", "Chat Paid BG", cov.paid_bg_color, true, cov.paid_bg_opacity)
+        cf_pick(mut v, "co_bd", "chat_ov_border_color", "Chat Border", cov.border_color, false, 100.0)
+        cf_pick(mut v, "co_nm", "chat_ov_name_color", "Chat Username", cov.name_color, false, 100.0)
+        cf_pick(mut v, "co_tx", "chat_ov_text_color", "Chat Text", cov.text_color, false, 100.0)
+        cf_pick(mut v, "co_tr", "chat_ov_trans_color", "Chat Translation", cov.trans_color, false, 100.0)
+        tc_kit.toggle(mut v, "co_bdt", "Show Chat Card Borders", cov.show_card_borders, .ToggleOverlayStyleBool("chat_ov_borders"))
+        v.row("co_sl", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.slider(mut v, "co_fs", "Font Scale: ${cov.font_scale.to_i32()}%", cov.font_scale.to_f32(), 70.0, 200.0, 1.0, 160.0) { val => DesktopMsg.SetOverlayStyleNum { field: "chat_ov_font_scale", val: val } }
+            tc_kit.slider(mut v, "co_cr", "Radius: ${cov.card_radius.to_i32()}px", cov.card_radius.to_f32(), 0.0, 24.0, 1.0, 160.0) { val => DesktopMsg.SetOverlayStyleNum { field: "chat_ov_card_radius", val: val } }
+        }
+    }
+}
+
+fn draw_tts_style_fields(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let st = s.overlay_chat_tts_style
+    tc_kit.toggle(mut v, "t_vp", "Show Voice Pill", st.show_voice_pill, .ToggleOverlayStyleBool("show_voice_pill"))
+    let tov = st.tts_override
+    tc_kit.toggle(mut v, "t_ovr", "Override Global Theme for Now Speaking", tov.enabled, .ToggleOverlayStyleBool("tts_override_enabled"))
+    if (tov.enabled) {
+        cf_pick(mut v, "to_bg", "tts_ov_bg_color", "Card BG", tov.bg_color, true, tov.bg_opacity)
+        cf_pick(mut v, "to_bd", "tts_ov_border_color", "Card Border", tov.border_color, false, 100.0)
+        cf_pick(mut v, "to_nm", "tts_ov_name_color", "Speaker Accent", tov.name_color, false, 100.0)
+        cf_pick(mut v, "to_tx", "tts_ov_text_color", "Caption Text", tov.text_color, false, 100.0)
+        tc_kit.toggle(mut v, "to_bdt", "Show Card Borders", tov.show_card_borders, .ToggleOverlayStyleBool("tts_ov_borders"))
+        v.row("to_sl", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.slider(mut v, "to_fs", "Font Scale: ${tov.font_scale.to_i32()}%", tov.font_scale.to_f32(), 70.0, 200.0, 1.0, 160.0) { val => DesktopMsg.SetOverlayStyleNum { field: "tts_ov_font_scale", val: val } }
+            tc_kit.slider(mut v, "to_cr", "Radius: ${tov.card_radius.to_i32()}px", tov.card_radius.to_f32(), 0.0, 24.0, 1.0, 160.0) { val => DesktopMsg.SetOverlayStyleNum { field: "tts_ov_card_radius", val: val } }
+        }
+    }
+}
+
+fn draw_subtitles_style_fields(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let sub = s.overlay_subtitles_style
+    v.row("sb_t1", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        tc_kit.toggle(mut v, "s_mp", "Mic Pill", sub.sub_show_mic_pill, .ToggleOverlayStyleBool("sub_show_mic_pill"))
+        tc_kit.toggle(mut v, "s_lb", "Lang Badges", sub.sub_show_lang_badges, .ToggleOverlayStyleBool("sub_show_lang_badges"))
+        tc_kit.toggle(mut v, "s_ho", "Highlight Orig", sub.sub_highlight_original, .ToggleOverlayStyleBool("sub_highlight_original"))
+    }
+    v.row("sb_t2", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        tc_kit.toggle(mut v, "s_dv", "Row Dividers", sub.sub_show_dividers, .ToggleOverlayStyleBool("sub_show_dividers"))
+        tc_kit.toggle(mut v, "s_bg", "Card Background", sub.sub_show_card_bg, .ToggleOverlayStyleBool("sub_show_card_bg"))
+        tc_kit.toggle(mut v, "s_ef", "Edge Fade", sub.sub_edge_fade, .ToggleOverlayStyleBool("sub_edge_fade"))
+    }
+    v.row("sb_dds", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        tc_kit.dropdown(mut v, "s_pm", sub_partial_labels(), sub_partial_to_idx(sub.sub_partial_mode), s.overlay_dd_open == "sub_partial", 145.0, .ToggleOverlayDd("sub_partial")) { idx =>
+            DesktopMsg.SetOverlayStyleEnum { field: "sub_partial_mode", val: sub_partial_idx_to_mode(idx) }
+        }
+        tc_kit.dropdown(mut v, "s_al", sub_align_labels(), sub_align_to_idx(sub.sub_text_align), s.overlay_dd_open == "sub_align", 110.0, .ToggleOverlayDd("sub_align")) { idx =>
+            DesktopMsg.SetOverlayStyleEnum { field: "sub_text_align", val: sub_align_idx_to_mode(idx) }
+        }
+        let ov_opts: [str; 2] = ["Allow Overflow", "Strict Box"]
+        tc_kit.segments(mut v, "s_ov", ov_opts, if (sub.sub_overflow_mode == "strict") { 1u64 } else { 0u64 }) { idx =>
+            DesktopMsg.SetOverlayStyleEnum { field: "sub_overflow_mode", val: if (idx == 1u64) { "strict" } else { "overflow" } }
+        }
+        let dir_opts: [str; 2] = ["Up", "Down"]
+        tc_kit.segments(mut v, "s_dr", dir_opts, if (sub.sub_overflow_dir == "down") { 1u64 } else { 0u64 }) { idx =>
+            DesktopMsg.SetOverlayStyleEnum { field: "sub_overflow_dir", val: if (idx == 1u64) { "down" } else { "up" } }
+        }
+    }
+    tc_kit.slider(mut v, "s_ml", "Max Lines: ${sub.sub_max_lines}", sub.sub_max_lines.to_f32(), 1.0, 8.0, 1.0, 180.0) { val => DesktopMsg.SetOverlayStyleNum { field: "sub_max_lines", val: val } }
+    tc_kit.toggle(mut v, "s_ol", "Text Outline (16-angle shadow ring)", sub.sub_text_outline, .ToggleOverlayStyleBool("sub_text_outline"))
+    if (sub.sub_text_outline) {
+        cf_pick(mut v, "s_olc", "sub_outline_color", "Outline Color", sub.sub_outline_color, false, 100.0)
+        tc_kit.slider(mut v, "s_olw", "Outline Width: ${tc_ws.fmt_f64_1dp(sub.sub_outline_width)}px", sub.sub_outline_width.to_f32(), 1.0, 5.0, 0.5, 160.0) { val => DesktopMsg.SetOverlayStyleNum { field: "sub_outline_width", val: val } }
+    }
+    tc_kit.toggle(mut v, "s_ovg", "Override Global Theme for Subtitles", !sub.use_global_theme, .ToggleOverlayStyleBool("sub_override_global"))
+    if (!sub.use_global_theme) {
+        cf_pick(mut v, "sb_bg", "sub_bg_color", "Subtitle BG", sub.sub_bg_color, true, sub.sub_bg_opacity)
+        cf_pick(mut v, "sb_bd", "sub_border_color", "Subtitle Border", sub.sub_border_color, false, 100.0)
+        cf_pick(mut v, "sb_ba", "sub_badge_color", "Badge Color", sub.sub_badge_color, true, sub.sub_badge_opacity)
+        cf_pick(mut v, "sb_tx", "sub_text_color", "Text Color", sub.sub_text_color, false, 100.0)
+        tc_kit.toggle(mut v, "sb_bdt", "Show Card Borders", sub.sub_show_card_borders, .ToggleOverlayStyleBool("sub_show_card_borders"))
+        v.row("sb_sl", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.slider(mut v, "sb_fs", "Font Scale: ${sub.sub_font_scale.to_i32()}%", sub.sub_font_scale.to_f32(), 60.0, 220.0, 1.0, 160.0) { val => DesktopMsg.SetOverlayStyleNum { field: "sub_font_scale", val: val } }
+            tc_kit.slider(mut v, "sb_cr", "Radius: ${sub.sub_card_radius.to_i32()}px", sub.sub_card_radius.to_f32(), 0.0, 28.0, 1.0, 160.0) { val => DesktopMsg.SetOverlayStyleNum { field: "sub_card_radius", val: val } }
+        }
+    }
+    v.row("sb_rst_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        v.space()
+        tc_kit.btn(mut v, "sb_rst", "Reset Subtitles Style", .Secondary, .Some(.Refresh), false, .ResetSubtitlesOverlayStyle)
+    }
+}
+
+fn draw_plugin_widget_style_fields(s: DesktopState, widget_key: str, mut v: ui.View<DesktopMsg>) {
+    let pw_opt: Option<tc_ws.PluginOverlayWidget> = .None
+    for pw in s.plugin_overlay_widgets {
+        if (pw.key == widget_key) { pw_opt = .Some(pw.clone()); break }
+    }
+    let .Some(pw) = pw_opt else { return }
+    let skey = tc_ws.plugin_style_storage_key(pw.plugin_uuid, pw.widget_id)
+    let pst = s.plugin_overlay_styles.lookup(skey) ?? pw.style.clone()
+    let muted_st = tc_kit.st_muted(mut v)
+    let body_st = tc_kit.st_body(mut v)
+
+    for fi in 0..pw.style_schema.len() {
+        let f = pw.style_schema[fi]
+        let cur_v = pst.values.lookup(f.key) ?? f.default_val.clone()
+        let ft = f.field_type
+        if (ft == "section") {
+            v.text("ps_${fi}", f.label, tc_kit.st_h2(mut v))
+        } else if (ft == "bool") {
+            let is_on = cur_v == "true" || cur_v == "1"
+            tc_kit.toggle(mut v, "pb_${fi}", f.label, is_on,
+                .SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: if (is_on) { "false" } else { "true" } })
+        } else if (ft == "color") {
+            let hx = if (cur_v.is_empty()) { "#38bdf8" } else { cur_v }
+            let pf = "pw:${skey}::${f.key}"
+            tc_kit.color_field_pick(
+                mut v, "pc_${fi}", f.label, hx, false, 100.0,
+                .OpenColorPicker { field: pf, label: f.label.clone(), hex: hx.clone(), with_opacity: false, opacity: 100.0 },
+                { move nhx => DesktopMsg.SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: nhx } },
+                { _op => DesktopMsg.ToggleOverlayStyleBool("noop") },
+            )
+        } else if (ft == "number") {
+            let nv = std.num.parse_f64(cur_v) catch { _ => 0.0 }
+            if (f.has_min && f.has_max && f.max_val > f.min_val) {
+                tc_kit.slider(mut v, "pn_${fi}", "${f.label}: ${tc_ws.fmt_f64_1dp(nv)}${f.unit}", nv.to_f32(), f.min_val.to_f32(), f.max_val.to_f32(), f.step_val.to_f32(), 180.0) { val =>
+                    DesktopMsg.SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: "${val}" }
+                }
+            } else {
+                tc_kit.text_input(mut v, "pn_${fi}", f.label, cur_v, .Fill) { move t =>
+                    DesktopMsg.SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: t }
+                }
+            }
+        } else if (ft == "select") {
+            let sel_i: u64 = 0u64
+            for oi in 0..f.options.len() {
+                if (f.options[oi].value == cur_v) { sel_i = oi }
+            }
+            v.row("psl_${fi}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("lb", f.label, body_st)
+                for oi in 0..f.options.len() {
+                    tc_kit.btn(mut v, "o_${oi}", f.options[oi].label, .SubTab, .None, oi == sel_i,
+                        .SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: f.options[oi].value.clone() })
+                }
+            }
+        } else if (ft == "button") {
+            tc_kit.btn(mut v, "pbt_${fi}", f.label, .Secondary, .Some(.Play), f.disabled,
+                .InvokePluginWidgetAction { plugin_uuid: pw.plugin_uuid.clone(), widget_id: pw.widget_id.clone(), action_key: f.key.clone() })
+        } else if (ft == "info" || ft == "link") {
+            v.text("pi_${fi}", "${f.label}: ${cur_v}", muted_st)
+        } else {
+            let ph = if (f.placeholder.is_empty()) { f.label.clone() } else { f.placeholder.clone() }
+            tc_kit.text_input(mut v, "pt_${fi}", ph, cur_v, .Fill) { move t =>
+                DesktopMsg.SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: t }
+            }
+        }
+    }
+    tc_kit.divider(mut v, "pw_div")
+    if (pw.supports_host_theme) {
+        tc_kit.toggle(mut v, "pw_ht", "Use TownCrier Global Theme (--tc-*)", pst.use_host_theme,
+            .TogglePluginWidgetStyleFlag { storage_key: skey.clone(), flag: "use_host_theme" })
+    }
+    tc_kit.toggle(mut v, "pw_hb", "Hide Card Borders", pst.hide_card_borders,
+        .TogglePluginWidgetStyleFlag { storage_key: skey.clone(), flag: "hide_card_borders" })
+    if (pw.allow_custom_css) {
+        tc_kit.text_input(mut v, "pw_css", "Widget Custom CSS", pst.custom_css, .Fill) { move t =>
+            DesktopMsg.SetPluginWidgetCustomCss { storage_key: skey.clone(), css: t }
+        }
+    }
+    v.row("pw_rst_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        v.space()
+        tc_kit.btn(mut v, "pw_rst", "Reset Widget Style", .Secondary, .Some(.Refresh), false, .ResetPluginWidgetStyle(skey))
+    }
+}
+
+fn draw_stage_box(
+    it: StageLayerItem,
+    is_sel: bool,
+    sw: f32,
+    sh: f32,
+    canvas_w: i64,
+    canvas_h: i64,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let bx = (it.rect.x / 100.0).to_f32() * sw
+    let by = (it.rect.y / 100.0).to_f32() * sh
+    let bw = std.num.max<f32>((it.rect.w / 100.0).to_f32() * sw, 28.0)
+    let bh = std.num.max<f32>((it.rect.h / 100.0).to_f32() * sh, 22.0)
+    let px_w = std.f64.round((it.rect.w / 100.0) * canvas_w.to_f64()).to_i64()
+    let px_h = std.f64.round((it.rect.h / 100.0) * canvas_h.to_f64()).to_i64()
+
+    let pad_st = v.style(ui.Style {
+        pad: ui.Insets {
+            left: bx
+            top: by
+            right: std.num.max<f32>(sw - bx - bw, 0.0)
+            bottom: std.num.max<f32>(sh - by - bh, 0.0)
+        }
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(if (is_sel) { tc_kit.sky_deep().with_alpha(0.32) } else { tc_kit.card_bg().with_alpha(0.82) })
+        border_w: if (is_sel) { 2.0 } else { 1.5 }
+        border: .Some(if (is_sel) { tc_kit.sky() } else { tc_kit.border_strong() })
+        radius: 6.0
+        clip_children: true
+    })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(tc_kit.surface().with_alpha(0.92))
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let t_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_BOLD)
+        color: .Some(if (is_sel) { tc_kit.sky() } else { tc_kit.white() })
+    })
+    let d_st = v.style(ui.Style {
+        font: ui.Font.sized(9.5, ui.FACE_REGULAR)
+        color: .Some(tc_kit.muted())
+    })
+    let b_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, ui.FACE_REGULAR)
+        color: .Some(tc_kit.text_secondary())
+    })
+    let hdl_st = v.style(ui.Style {
+        bg: .Some(if (is_sel) { tc_kit.sky_bright() } else { tc_kit.sky() })
+        radius: 2.0
+    })
+
+    v.col("bx_${it.key}", ui.Box.fill().with_style(pad_st)) { mut v =>
+        v.decorative()
+        v.stack("card", ui.Box { w: .Fixed { pt: bw }, h: .Fixed { pt: bh }, style: box_st }) { mut v =>
+            v.col("inn", ui.Box.fill()) { mut v =>
+                v.row("hd", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
+                    v.text("tl", it.title, t_st)
+                    v.space()
+                    if (bw > 130.0) {
+                        v.text("dm", "${px_w}x${px_h} Z${it.rect.z}", d_st)
+                    }
+                }
+                if (bh > 42.0) {
+                    v.row("bd", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_pad_xy(6.0, 2.0)) { mut v =>
+                        v.text("sm", it.sample, b_st)
+                    }
+                }
+            }
+            v.col("hd_pos", ui.Box.fill()) { mut v =>
+                v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+                v.row("r", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.space()
+                    v.rect("rh", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: hdl_st })
+                }
+            }
+        }
+    }
+}
+
+fn draw_network_binding_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let lbl_st = tc_kit.st_label(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let host_opts: Vec<str> = ["127.0.0.1"]
+    let host_labels: Vec<str> = ["127.0.0.1 (Localhost)"]
+    for ip in s.lan_ips {
+        let t = ip.trim()
+        if (!t.is_empty() && t != "127.0.0.1") {
+            host_opts.push(t.clone())
+            host_labels.push(mask_host_for_display(t, s.reveal_lan_ips))
+        }
+    }
+    let h_sel: u64 = 0u64
+    for i in 0..host_opts.len() {
+        if (host_opts[i] == s.overlay_url_host) { h_sel = i }
+    }
+    tc_kit.card(mut v, "ov_net_c", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "on_h", "Network Binding, LAN Host & Control API", "Bind to 0.0.0.0 to expose OBS Overlays to a streaming PC on your LAN") { mut v =>
+            tc_kit.btn(mut v, "on_rv", if (s.reveal_lan_ips) { "Hide LAN IPs" } else { "Show LAN IPs" }, .Secondary, .Some(.Shield), s.reveal_lan_ips, .ToggleRevealLanIps)
+            tc_kit.btn(mut v, "on_rf", "Refresh IPs", .Ghost, .Some(.Refresh), false, .RefreshLanIps)
+        }
+        v.row("on_r1", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("pl", "Server Port:", lbl_st)
+            tc_kit.text_input(mut v, "on_pt", "8765", s.server_port_input, .Fixed { pt: 80.0 }) { move t => DesktopMsg.SetServerPortInput(t) }
+            v.text("bl", "Listen:", lbl_st)
+            let b_opts: [str; 2] = ["127.0.0.1 (Local Only)", "0.0.0.0 (LAN)"]
+            tc_kit.segments(mut v, "on_bm", b_opts, if (s.server_bind_host == "0.0.0.0") { 1u64 } else { 0u64 }) { idx => DesktopMsg.SetServerBindMode(idx) }
+            v.space()
+            tc_kit.btn(mut v, "on_ap", "Apply & Restart", .Primary, .Some(.Check), false, .ApplyServerNetworkConfig)
+        }
+        v.row("on_r2", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("hl", "Overlay URL Host:", lbl_st)
+            tc_kit.dropdown(mut v, "on_hd", host_labels.view_of(), h_sel, s.overlay_dd_open == "host", 200.0, .ToggleOverlayDd("host")) { idx =>
+                DesktopMsg.SetOverlayUrlHost(host_opts[idx].clone())
+            }
+            tc_kit.text_input(mut v, "on_hc", "Custom host / IP...", if (s.reveal_lan_ips || is_loopback_host(s.overlay_url_host)) { s.overlay_url_host } else { "" }, .Fixed { pt: 170.0 }) { move t => DesktopMsg.SetOverlayUrlHost(t) }
+            v.space()
+            tc_kit.toggle(mut v, "on_api", "Enable Control API (/api/*)", s.control_api_enabled, .ToggleControlApiEnabled)
+        }
+        tc_kit.secret_input(mut v, "api_tok", "Control API Bearer Token (OS Keyring, blank = open localhost)", s.api_bearer_token, s.reveal_api_token, .Fill, { move t => DesktopMsg.SetApiBearerToken(t) }, .ToggleRevealApiToken, .ClearApiBearerToken)
+        v.text("on_st", "Active server: ${if (s.server_ok) { format_overlay_display_url(s.server_bind_host, s.server_port, "", "", s.reveal_lan_ips) } else { "offline" }} · API: ${if (s.control_api_enabled) { "enabled" } else { "disabled" }}", muted_st)
+    }
+}
+
+pub fn draw_overlay_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = tc_kit.st_muted(mut v)
+    let is_unified = s.overlay_mode != "individual"
+    let tok_q = "token=${s.overlay_token}"
+    let uh = if (s.overlay_url_host.trim().is_empty()) { "127.0.0.1" } else { s.overlay_url_host.trim() }
+
+    // 1. Mode & OBS Browser Source URLs (Copy URL + Open Live Preview)
+    tc_kit.card(mut v, "ov_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "ov_h", "OBS Browser Overlays", "Unified interactive canvas or individual browser sources (SSE live reload)") { mut v =>
+            tc_kit.btn(mut v, "rot", "Rotate Token", .Secondary, .Some(.Refresh), false, .RegenOverlayToken)
+        }
+        let mode_opts: [str; 2] = ["Unified Canvas", "Individual Sources"]
+        tc_kit.segments(mut v, "ov_mode", mode_opts, if (is_unified) { 0u64 } else { 1u64 }) { idx => DesktopMsg.SetOverlayMode(idx) }
+        if (is_unified) {
+            let d_u = format_overlay_display_url(uh, s.server_port, "/overlay", tok_q, s.reveal_lan_ips)
+            let r_u = format_overlay_real_url(uh, s.server_port, "/overlay", tok_q)
+            let p_u = format_overlay_real_url("127.0.0.1", s.server_port, "/overlay/preview", "target=unified&${tok_q}")
+            draw_url_row(mut v, "ov_u", "Unified Canvas (${s.unified_overlay_width}x${s.unified_overlay_height})", d_u, r_u, p_u)
+            v.text("ov_un", "Individual source URLs are gated off while Unified Canvas mode is active.", muted_st)
+        } else {
+            if (s.chat_overlay_enabled) {
+                let d_c = format_overlay_display_url(uh, s.server_port, "/overlay/chat", tok_q, s.reveal_lan_ips)
+                let r_c = format_overlay_real_url(uh, s.server_port, "/overlay/chat", tok_q)
+                let p_c = format_overlay_real_url("127.0.0.1", s.server_port, "/overlay/preview", "target=chat&${tok_q}")
+                draw_url_row(mut v, "ovu", "Live Chat Overlay", d_c, r_c, p_c)
+            }
+            if (s.tts_overlay_enabled) {
+                let d_t = format_overlay_display_url(uh, s.server_port, "/overlay/tts", tok_q, s.reveal_lan_ips)
+                let r_t = format_overlay_real_url(uh, s.server_port, "/overlay/tts", tok_q)
+                let p_t = format_overlay_real_url("127.0.0.1", s.server_port, "/overlay/preview", "target=tts&${tok_q}")
+                draw_url_row(mut v, "ovt", "Now Speaking (TTS) Overlay", d_t, r_t, p_t)
+            }
+            if (s.subtitles_overlay_enabled) {
+                let d_s = format_overlay_display_url(uh, s.server_port, "/overlay/subtitles", tok_q, s.reveal_lan_ips)
+                let r_s = format_overlay_real_url(uh, s.server_port, "/overlay/subtitles", tok_q)
+                let p_s = format_overlay_real_url("127.0.0.1", s.server_port, "/overlay/preview", "target=subtitles&${tok_q}")
+                draw_url_row(mut v, "ovs", "Voice Subtitles Overlay", d_s, r_s, p_s)
+            }
+            for pw in s.plugin_overlay_widgets {
+                let ppath = "/plugins/${pw.plugin_uuid}/overlay/${pw.entry_asset}"
+                let pq = "widget=${pw.widget_id}&${tok_q}"
+                let d_p = format_overlay_display_url(uh, s.server_port, ppath, pq, s.reveal_lan_ips)
+                let r_p = format_overlay_real_url(uh, s.server_port, ppath, pq)
+                draw_url_row(mut v, "ovp_${pw.widget_id}", "Plugin: ${pw.name}", d_p, r_p, r_p)
+            }
+        }
+        tc_kit.text_input(mut v, "ov_css", "Global Custom Overlay CSS", s.overlay_custom_css, .Fill) { move t => DesktopMsg.SetOverlayCustomCss(t) }
+    }
+
+    // 2. Network Binding, LAN Host & Control API
+    draw_network_binding_card(s, mut v)
+
+    // 3. Collapsible Global Overlay Theme Designer
+    tc_kit.card(mut v, "ov_theme_c", .Fill, .Hug, 8.0, 12.0) { mut v =>
+        tc_kit.folding_section(mut v, "fs_gtheme", "Global Overlay Theme (Colors, Opacity, Borders, Font Scale & Radius)", s.overlay_expanded_sections.contains("global_theme"), .ToggleOverlaySection("global_theme")) { mut v =>
+            draw_global_theme_fields(s, mut v)
+        }
+    }
+
+    // 4. Interactive Unified Canvas Stage (in Unified mode)
+    let all_items = collect_overlay_layer_items(s)
+    if (is_unified) {
+        let (sw, sh) = stage_dimensions_pt(s.unified_overlay_width, s.unified_overlay_height)
+        tc_kit.card(mut v, "ov_stage_c", .Fill, .Hug, 10.0, 14.0) { mut v =>
+            tc_kit.card_header(mut v, "st_h", "Unified Canvas Layout (${s.unified_overlay_width}x${s.unified_overlay_height})", "Drag boxes to move · Drag bottom-right corner handle to resize · Center-snap active") { mut v =>
+                tc_kit.btn(mut v, "ov_rst", "Reset Layout", .Secondary, .Some(.Refresh), false, .ResetUnifiedLayout)
+            }
+            v.row("ov_res_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.dropdown(mut v, "res_dd", overlay_res_preset_labels(), overlay_res_preset_idx(s.unified_overlay_width, s.unified_overlay_height), s.overlay_dd_open == "res", 175.0, .ToggleOverlayDd("res")) { idx => DesktopMsg.PickOverlayResPreset(idx) }
+                tc_kit.text_input(mut v, "uw_in", "1920", s.unified_w_input, .Fixed { pt: 68.0 }) { move t => DesktopMsg.SetUnifiedWidthInput(t) }
+                v.text("x_lbl", "x", muted_st)
+                tc_kit.text_input(mut v, "uh_in", "1080", s.unified_h_input, .Fixed { pt: 68.0 }) { move t => DesktopMsg.SetUnifiedHeightInput(t) }
+                tc_kit.btn(mut v, "dim_ap", "Apply", .Secondary, .None, false, .ApplyUnifiedDims)
+                v.space()
+                tc_kit.toggle(mut v, "ov_snap", "Snap 2% Grid", s.unified_snap_grid, .ToggleUnifiedSnapGrid)
+            }
+
+            let stage_wrap = v.style(ui.Style {
+                bg: .Some(tc_kit.inset())
+                border_w: 1.5
+                border: .Some(tc_kit.sky().with_alpha(0.45))
+                radius: 8.0
+                clip_children: true
+            })
+            v.row("stg_ctr", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_justify(.Center)) { mut v =>
+                v.stack("stage", ui.Box { w: .Fixed { pt: sw }, h: .Fixed { pt: sh }, style: stage_wrap }) { mut v =>
+                    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                    v.rect("hit", ui.Box { w: .Fill, h: .Fill, style: hit_st })
+                    v.on_drag(|ev: ui.DragEvent| -> Option<DesktopMsg> {
+                        if (ev.kind is .Start) {
+                            .Some(DesktopMsg.StageDragStart { lx: ev.x - ev.rect.x, ly: ev.y - ev.rect.y, sw: sw, sh: sh })
+                        } else if (ev.kind is .Move) {
+                            .Some(DesktopMsg.StageDragMove { dx: ev.x - ev.start_x, dy: ev.y - ev.start_y, sw: sw, sh: sh })
+                        } else {
+                            .Some(DesktopMsg.StageDragEnd)
+                        }
+                    })
+                    v.canvas("grid", ui.Size { w: sw, h: sh }) { mut c, _t =>
+                        let g_st = ui.canvas.StrokeStyle.plain(tc_kit.border_subtle().with_alpha(0.45))
+                        for gi in 1..20 {
+                            let frac = gi.to_f32() * 0.05
+                            let gx = sw * frac
+                            let gy = sh * frac
+                            if (gi != 10) {
+                                c.line(ui.canvas.Pt.new(gx, 0.0), ui.canvas.Pt.new(gx, sh), g_st)
+                                c.line(ui.canvas.Pt.new(0.0, gy), ui.canvas.Pt.new(sw, gy), g_st)
+                            }
+                        }
+                        let cx_st = ui.canvas.StrokeStyle { width: if (s.stage_snapped_cx) { 2.0 } else { 1.0 }, ink: if (s.stage_snapped_cx) { tc_kit.sky_bright() } else { tc_kit.sky().with_alpha(0.35) }, caps: ui.CAP_ROUND }
+                        let cy_st = ui.canvas.StrokeStyle { width: if (s.stage_snapped_cy) { 2.0 } else { 1.0 }, ink: if (s.stage_snapped_cy) { tc_kit.sky_bright() } else { tc_kit.sky().with_alpha(0.35) }, caps: ui.CAP_ROUND }
+                        c.line(ui.canvas.Pt.new(sw * 0.5, 0.0), ui.canvas.Pt.new(sw * 0.5, sh), cx_st)
+                        c.line(ui.canvas.Pt.new(0.0, sh * 0.5), ui.canvas.Pt.new(sw, sh * 0.5), cy_st)
+                    }
+                    v.decorative()
+                    let asc_items = all_items.clone()
+                    sort_layers_by_z(mut asc_items, false)
+                    for it in asc_items {
+                        if (it.enabled && it.rect.visible) {
+                            draw_stage_box(it, it.key == s.stage_selected_key, sw, sh, s.unified_overlay_width, s.unified_overlay_height, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Modules, Z-Order Layers & Per-Module Style & Options
+    tc_kit.card(mut v, "ov_layers_c", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        let hdr_title = if (is_unified) { "Enabled Modules & Layers (Top = Front)" } else { "Individual Overlay Sources & Style Designer" }
+        tc_kit.card_header(mut v, "ly_h", hdr_title, "Toggle modules, adjust Z-order & numeric X/Y/W/H bounds, or expand Style & Options") { mut _v => () }
+        let desc_items = all_items.clone()
+        sort_layers_by_z(mut desc_items, true)
+        let last_enabled_idx: u64 = 0u64
+        for idx in 0..desc_items.len() {
+            if (desc_items[idx].enabled) { last_enabled_idx = idx }
+        }
+        let first_enabled_idx: u64 = desc_items.len()
+        for idx in 0..desc_items.len() {
+            if (desc_items[idx].enabled) { first_enabled_idx = idx; break }
+        }
+        for li in 0..desc_items.len() {
+            let it = desc_items[li]
+            let is_core = it.key == "tts" || it.key == "chat" || it.key == "subtitles"
+            let px_w = std.f64.round((it.rect.w / 100.0) * s.unified_overlay_width.to_f64()).to_i64()
+            let px_h = std.f64.round((it.rect.h / 100.0) * s.unified_overlay_height.to_f64()).to_i64()
+            let sec_key = "style:${it.key}"
+            let sx = s.layer_coord_inputs.lookup("${it.key}:x") ?? tc_ws.fmt_f64_1dp(it.rect.x)
+            let sy = s.layer_coord_inputs.lookup("${it.key}:y") ?? tc_ws.fmt_f64_1dp(it.rect.y)
+            let sww = s.layer_coord_inputs.lookup("${it.key}:w") ?? tc_ws.fmt_f64_1dp(it.rect.w)
+            let shh = s.layer_coord_inputs.lookup("${it.key}:h") ?? tc_ws.fmt_f64_1dp(it.rect.h)
+            let at_top = li == first_enabled_idx
+            let at_bot = li == last_enabled_idx
+            tc_kit.well(mut v, "ly_${it.key}", .Fill, 6.0) { mut v =>
+                v.row("lh", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    if (is_unified && it.enabled) {
+                        if (!at_top) {
+                            tc_kit.btn(mut v, "zu", "^", .Ghost, .Some(.ChevronUp), false, .MoveOverlayLayerZ { key: it.key.clone(), delta: -1 })
+                        } else {
+                            let dim_st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0) })
+                            v.row("zu_d", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_style(dim_st)) { mut v =>
+                                tc_kit.draw_icon(mut v, "ic", .ChevronUp, 13.0, tc_kit.border_strong())
+                            }
+                        }
+                        if (!at_bot) {
+                            tc_kit.btn(mut v, "zd", "v", .Ghost, .Some(.ChevronDown), false, .MoveOverlayLayerZ { key: it.key.clone(), delta: 1 })
+                        } else {
+                            let dim_st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0) })
+                            v.row("zd_d", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_style(dim_st)) { mut v =>
+                                tc_kit.draw_icon(mut v, "ic", .ChevronDown, 13.0, tc_kit.border_strong())
+                            }
+                        }
+                    }
+                    if (is_core) {
+                        tc_kit.toggle(mut v, "en", it.title, it.enabled, .ToggleOverlayModule(it.key.clone()))
+                    } else {
+                        tc_kit.toggle(mut v, "vs", it.title, it.rect.visible, .ToggleOverlayLayerVisible(it.key.clone()))
+                    }
+                    v.space()
+                    if (is_unified && it.enabled) {
+                        v.text("sum", "Z:${it.rect.z} · ${tc_ws.fmt_f64_1dp(it.rect.x)}%, ${tc_ws.fmt_f64_1dp(it.rect.y)}% · ${px_w}x${px_h} (${it.rect.scale}%)", muted_st)
+                    }
+                }
+                if (is_unified && it.enabled) {
+                    v.row("al", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.slider(mut v, "sc", "Scale: ${it.rect.scale}%", it.rect.scale.to_f32(), 50.0, 200.0, 1.0, 145.0) { val => DesktopMsg.SetOverlayLayerScale { key: it.key.clone(), scale: val } }
+                        v.space()
+                        tc_kit.btn(mut v, "al_l", "Left", .Secondary, .None, false, .AlignOverlayLayer { key: it.key.clone(), how: "left" })
+                        tc_kit.btn(mut v, "al_ch", "Center H", .Secondary, .None, false, .AlignOverlayLayer { key: it.key.clone(), how: "center_h" })
+                        tc_kit.btn(mut v, "al_r", "Right", .Secondary, .None, false, .AlignOverlayLayer { key: it.key.clone(), how: "right" })
+                        tc_kit.btn(mut v, "al_cv", "Center V", .Secondary, .None, false, .AlignOverlayLayer { key: it.key.clone(), how: "center_v" })
+                    }
+                    v.row("xy", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.text("lx", "X%", muted_st)
+                        tc_kit.text_input(mut v, "ix", "0", sx, .Fixed { pt: 64.0 }) { move t => DesktopMsg.SetLayerCoordInput { key: it.key.clone(), field: "x", val: t } }
+                        v.text("ly", "Y%", muted_st)
+                        tc_kit.text_input(mut v, "iy", "0", sy, .Fixed { pt: 64.0 }) { move t => DesktopMsg.SetLayerCoordInput { key: it.key.clone(), field: "y", val: t } }
+                        v.text("lw", "W%", muted_st)
+                        tc_kit.text_input(mut v, "iw", "30", sww, .Fixed { pt: 64.0 }) { move t => DesktopMsg.SetLayerCoordInput { key: it.key.clone(), field: "w", val: t } }
+                        v.text("lh2", "H%", muted_st)
+                        tc_kit.text_input(mut v, "ih", "20", shh, .Fixed { pt: 64.0 }) { move t => DesktopMsg.SetLayerCoordInput { key: it.key.clone(), field: "h", val: t } }
+                        tc_kit.btn(mut v, "setc", "Set", .Secondary, .Some(.Check), false, .ApplyLayerCoords(it.key.clone()))
+                    }
+                }
+                if (it.enabled) {
+                    tc_kit.folding_section(mut v, "fs_${it.key}", "Style & Options", s.overlay_expanded_sections.contains(sec_key), .ToggleOverlaySection(sec_key.clone())) { mut v =>
+                        if (it.key == "chat") {
+                            draw_chat_style_fields(s, mut v)
+                        } else if (it.key == "tts") {
+                            draw_tts_style_fields(s, mut v)
+                        } else if (it.key == "subtitles") {
+                            draw_subtitles_style_fields(s, mut v)
+                        } else {
+                            draw_plugin_widget_style_fields(s, it.key, mut v)
+                        }
+                    }
+                }
+            }
+        }
+        if (s.plugin_overlay_widgets.len() == 0u64) {
+            v.text("pw_none", "Plugin overlay widgets declared in plugin.json overlay_widgets automatically appear on the canvas and layer list.", muted_st)
+        }
+    }
+}

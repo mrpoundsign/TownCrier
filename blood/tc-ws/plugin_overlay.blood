@@ -1,0 +1,509 @@
+namespace tc_ws
+
+// Plugin OBS Overlay models, path/MIME security guards, manifest widget parser,
+// base64 decoder (for /plugins/{uuid}/media), and /overlay/assets/sdk.js renderer
+// matching internal/ws/plugin_overlay.go & internal/ws/overlays/sdk.js.
+
+@derive(std.Json, Eq, Show)
+pub struct PluginOverlaySelectOption {
+    pub label: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginOverlayWidgetField {
+    pub key: str = ""
+    pub label: str = ""
+    pub field_type: str = "text" // text, multiline, number, bool, select, color, section, info, link, button, file
+    pub section: str = ""
+    pub default_val: str = ""
+    pub placeholder: str = ""
+    pub help: str = ""
+    pub options: Vec<PluginOverlaySelectOption> = []
+    pub has_min: bool = false
+    pub min_val: f64 = 0.0
+    pub has_max: bool = false
+    pub max_val: f64 = 100.0
+    pub step_val: f64 = 1.0
+    pub unit: str = ""
+    pub copyable: bool = false
+    pub link_label: str = ""
+    pub disabled: bool = false
+    pub file_extensions: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginOverlayStyle {
+    pub values: Map<str, str> = Map.new()
+    pub custom_css: str = ""
+    pub use_host_theme: bool = false
+    pub hide_card_borders: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginOverlayWidget {
+    pub key: str = "" // "plugin:<uuid>:<widget_id>"
+    pub plugin_uuid: str = ""
+    pub plugin_name: str = ""
+    pub widget_id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub icon_name: str = ""
+    pub entry_asset: str = "index.html"
+    pub default_x: f64 = 0.0
+    pub default_y: f64 = 0.0
+    pub default_w: f64 = 30.0
+    pub default_h: f64 = 20.0
+    pub min_w: f64 = 10.0
+    pub min_h: f64 = 8.0
+    pub default_visible: bool = true
+    pub supports_host_theme: bool = false
+    pub allow_custom_css: bool = true
+    pub style_schema: Vec<PluginOverlayWidgetField> = []
+    pub style: PluginOverlayStyle = PluginOverlayStyle {}
+}
+
+@derive(Eq, Show)
+pub struct PluginOverlayAsset {
+    pub content_type: str = "text/html; charset=utf-8"
+    pub body: Vec<u8> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginOverlayEventItem {
+    pub plugin_uuid: str = ""
+    pub event_name: str = ""
+    pub payload_json: str = "{}"
+    pub seq: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct PluginMediaItem {
+    pub content_type: str = ""
+    pub filename: str = ""
+    pub data: Vec<u8> = []
+}
+
+pub const MAX_PLUGIN_MEDIA_BYTES: u64 = 4_194_304u64
+
+pub fn plugin_widget_layout_key(plugin_uuid: str, widget_id: str) -> str {
+    "plugin:${plugin_uuid.trim()}:${widget_id.trim()}"
+}
+
+pub fn plugin_style_storage_key(plugin_uuid: str, widget_id: str) -> str {
+    "${plugin_uuid.trim()}:${widget_id.trim()}"
+}
+
+pub fn validate_plugin_uuid_segment(u: str) -> bool {
+    let t = u.trim()
+    if (t.is_empty() || t.contains("..") || t.contains("/") || t.contains("\\") || t.contains("\0")) {
+        return false
+    }
+    true
+}
+
+pub fn sanitize_overlay_asset_path(raw: str) -> Option<str> {
+    if (raw.contains("\0") || raw.contains("\\")) {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if (trimmed.is_empty() || trimmed == "/") {
+        return .Some("index.html")
+    }
+    let parts = trimmed.split("/")
+    let clean: Vec<str> = []
+    for seg in parts {
+        let s = seg.trim()
+        if (s.is_empty() || s == ".") { continue }
+        if (s == "..") { return .None }
+        clean.push(s.clone())
+    }
+    if (clean.len() == 0u64) {
+        return .Some("index.html")
+    }
+    .Some(std.text.join(clean, "/"))
+}
+
+pub fn is_allowed_overlay_mime(ct: str) -> bool {
+    let semi: Option<u64> = try { .Some(ct.find(";")?) } catch { NotFound { .. } => .None }
+    let base_raw = if (semi is .Some(si)) { ct[0..si].clone() } else { ct.clone() }
+    let base = std.text.ascii_lower_str(base_raw.trim())
+    base == "text/html"
+        || base == "text/css"
+        || base == "application/javascript"
+        || base == "text/javascript"
+        || base == "image/png"
+        || base == "image/jpeg"
+        || base == "image/webp"
+        || base == "image/gif"
+        || base == "image/svg+xml"
+        || base == "application/json"
+}
+
+pub fn is_allowed_media_image_mime(ct: str) -> bool {
+    let semi: Option<u64> = try { .Some(ct.find(";")?) } catch { NotFound { .. } => .None }
+    let base_raw = if (semi is .Some(si)) { ct[0..si].clone() } else { ct.clone() }
+    let base = std.text.ascii_lower_str(base_raw.trim())
+    base == "image/png"
+        || base == "image/jpeg"
+        || base == "image/webp"
+        || base == "image/gif"
+        || base == "image/svg+xml"
+}
+
+pub fn infer_mime_from_path(clean_path: str) -> str {
+    let p = std.text.ascii_lower_str(clean_path.trim())
+    if (p.ends_with(".html") || p.ends_with(".htm")) { "text/html; charset=utf-8" }
+    else if (p.ends_with(".css")) { "text/css; charset=utf-8" }
+    else if (p.ends_with(".js") || p.ends_with(".mjs")) { "application/javascript; charset=utf-8" }
+    else if (p.ends_with(".json")) { "application/json; charset=utf-8" }
+    else if (p.ends_with(".png")) { "image/png" }
+    else if (p.ends_with(".jpg") || p.ends_with(".jpeg")) { "image/jpeg" }
+    else if (p.ends_with(".webp")) { "image/webp" }
+    else if (p.ends_with(".gif")) { "image/gif" }
+    else if (p.ends_with(".svg")) { "image/svg+xml" }
+    else { "application/octet-stream" }
+}
+
+fn b64_val(b: u8) -> i32 {
+    if (b >= 'A' && b <= 'Z') { (b - 'A').to_i32() }
+    else if (b >= 'a' && b <= 'z') { (b - 'a').to_i32() + 26 }
+    else if (b >= '0' && b <= '9') { (b - '0').to_i32() + 52 }
+    else if (b == '+' || b == '-') { 62 }
+    else if (b == '/' || b == '_') { 63 }
+    else if (b == '=') { -2 }
+    else { -1 }
+}
+
+pub fn base64_decode(raw: str) -> Result<Vec<u8>, str> {
+    let s = raw.trim()
+    let comma: Option<u64> = try { .Some(s.find(",")?) } catch { NotFound { .. } => .None }
+    let payload = if (comma is .Some(ci)) {
+        let pfx = std.text.ascii_lower_str(s[0..ci].clone())
+        if (pfx.starts_with("data:")) { s[ci + 1u64..s.len()].clone() } else { s.clone() }
+    } else {
+        s.clone()
+    }
+    let clean: Vec<i32> = []
+    for i in 0..payload.len() {
+        let ch = payload.byte(i)
+        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') { continue }
+        let v = b64_val(ch)
+        if (v == -1) { return .Err("invalid base64 character") }
+        clean.push(v)
+    }
+    let out: Vec<u8> = Vec.with_capacity((clean.len() * 3u64) / 4u64 + 4u64)
+    let i: u64 = 0u64
+    while (i < clean.len()) {
+        let a = clean[i]
+        let b = if (i + 1u64 < clean.len()) { clean[i + 1u64] } else { -2 }
+        let c = if (i + 2u64 < clean.len()) { clean[i + 2u64] } else { -2 }
+        let d = if (i + 3u64 < clean.len()) { clean[i + 3u64] } else { -2 }
+        if (a < 0 || b < 0) { return .Err("truncated base64 block") }
+        out.push(((a << 2) | (b >> 4)).to_u8())
+        if (c >= 0) {
+            out.push((((b & 0x0F) << 4) | (c >> 2)).to_u8())
+            if (d >= 0) {
+                out.push((((c & 0x03) << 6) | d).to_u8())
+            }
+        }
+        i += 4u64
+    }
+    .Ok(out)
+}
+
+fn jc_str(cur: std.json.Cursor, key: str) -> str {
+    try { cur.field(key)?.as_str()? } catch { _ => "" }
+}
+
+fn jc_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { cur.field(key)?.as_bool()? } catch { _ => fallback }
+}
+
+fn jc_f64_opt(cur: std.json.Cursor, key: str) -> Option<f64> {
+    try { .Some(cur.field(key)?.as_f64()?) } catch { _ => .None }
+}
+
+fn jc_any_as_str(cur: std.json.Cursor, key: str) -> str {
+    let f_opt: Option<std.json.Cursor> = try { .Some(cur.field(key)?) } catch { _ => .None }
+    let .Some(fc) = f_opt else { return "" }
+    let sv_opt: Option<str> = try { .Some(fc.as_str()?) } catch { _ => .None }
+    if (sv_opt is .Some(sv)) { return sv }
+    let bv_opt: Option<bool> = try { .Some(fc.as_bool()?) } catch { _ => .None }
+    if (bv_opt is .Some(bv)) { return if (bv) { "true" } else { "false" } }
+    let fv_opt: Option<f64> = try { .Some(fc.as_f64()?) } catch { _ => .None }
+    if (fv_opt is .Some(fv)) {
+        let iv = fv.to_i64()
+        if (iv.to_f64() == fv) { return "${iv}" }
+        return fmt_f64_2dp(fv)
+    }
+    ""
+}
+
+fn parse_widget_schema_field(fc: std.json.Cursor) -> Option<PluginOverlayWidgetField> {
+    let k = jc_str(fc, "key")
+    if (k.trim().is_empty()) { return .None }
+    let lbl = jc_str(fc, "label")
+    let ft = std.text.ascii_lower_str(jc_str(fc, "type"))
+    if (ft.is_empty()) { ft = "text" }
+    let opts: Vec<PluginOverlaySelectOption> = []
+    let oc_opt: Option<std.json.Cursor> = try { .Some(fc.field("options")?) } catch { _ => .None }
+    if (oc_opt is .Some(oc)) {
+        for oi in 0..64u64 {
+            let item_opt: Option<std.json.Cursor> = try { .Some(oc.index(oi)?) } catch { _ => .None }
+            let .Some(it) = item_opt else { break }
+            let ov = jc_str(it, "value")
+            let ol = jc_str(it, "label")
+            if (!ov.is_empty() || !ol.is_empty()) {
+                opts.push(PluginOverlaySelectOption {
+                    label: if (ol.is_empty()) { ov.clone() } else { ol.clone() }
+                    value: if (ov.is_empty()) { ol.clone() } else { ov.clone() }
+                })
+            }
+        }
+    }
+    let exts: Vec<str> = []
+    let ec_opt: Option<std.json.Cursor> = try { .Some(fc.field("file_extensions")?) } catch { _ => .None }
+    if (ec_opt is .Some(ec)) {
+        for ei in 0..16u64 {
+            let e_opt: Option<str> = try { .Some(ec.index(ei)?.as_str()?) } catch { _ => .None }
+            let .Some(es) = e_opt else { break }
+            exts.push(es)
+        }
+    }
+    let min_opt = jc_f64_opt(fc, "min")
+    let max_opt = jc_f64_opt(fc, "max")
+    let step_opt = jc_f64_opt(fc, "step")
+    .Some(PluginOverlayWidgetField {
+        key: k
+        label: if (lbl.is_empty()) { k.clone() } else { lbl }
+        field_type: ft
+        section: jc_str(fc, "section")
+        default_val: jc_any_as_str(fc, "default")
+        placeholder: jc_str(fc, "placeholder")
+        help: jc_str(fc, "help")
+        options: opts
+        has_min: min_opt is .Some(_)
+        min_val: min_opt ?? 0.0
+        has_max: max_opt is .Some(_)
+        max_val: max_opt ?? 100.0
+        step_val: if (step_opt is .Some(sv)) { if (sv > 0.0) { sv } else { 1.0 } } else { 1.0 }
+        unit: jc_str(fc, "unit")
+        copyable: jc_bool(fc, "copyable", false)
+        link_label: jc_str(fc, "link_label")
+        disabled: jc_bool(fc, "disabled", false)
+        file_extensions: exts
+    })
+}
+
+pub fn parse_plugin_overlay_widgets_from_manifest_json(
+    plugin_uuid: str,
+    plugin_name: str,
+    manifest_json: str,
+) -> Vec<PluginOverlayWidget> {
+    let out: Vec<PluginOverlayWidget> = []
+    if (manifest_json.trim().is_empty()) { return out }
+    let cur = std.json.Cursor.new(std.bytes.of_str(manifest_json).view_of())
+    let arr_opt: Option<std.json.Cursor> = try { .Some(cur.field("overlay_widgets")?) } catch { _ => .None }
+    let .Some(arr) = arr_opt else { return out }
+    for wi in 0..32u64 {
+        let wc_opt: Option<std.json.Cursor> = try { .Some(arr.index(wi)?) } catch { _ => .None }
+        let .Some(wc) = wc_opt else { break }
+        let wid = jc_str(wc, "id")
+        if (wid.trim().is_empty()) { wid = jc_str(wc, "widget_id") }
+        if (wid.trim().is_empty()) { continue }
+        let wname = jc_str(wc, "name")
+        let entry = jc_str(wc, "entry_asset")
+        if (entry.trim().is_empty()) { entry = "index.html" }
+        let dw = jc_f64_opt(wc, "default_w") ?? 30.0
+        let dh = jc_f64_opt(wc, "default_h") ?? 20.0
+        let mw = jc_f64_opt(wc, "min_w") ?? 10.0
+        let mh = jc_f64_opt(wc, "min_h") ?? 8.0
+        let def_hidden = jc_bool(wc, "default_hidden", false)
+        let disable_css = jc_bool(wc, "disable_custom_css", false)
+        let schema: Vec<PluginOverlayWidgetField> = []
+        let sc_opt: Option<std.json.Cursor> = try { .Some(wc.field("style_schema")?) } catch { _ => .None }
+        if (sc_opt is .Some(sc)) {
+            for fi in 0..64u64 {
+                let fc_opt: Option<std.json.Cursor> = try { .Some(sc.index(fi)?) } catch { _ => .None }
+                let .Some(fc) = fc_opt else { break }
+                if (parse_widget_schema_field(fc) is .Some(wf)) {
+                    schema.push(wf)
+                }
+            }
+        }
+        let defaults: Map<str, str> = Map.new()
+        for f in schema {
+            if (!f.key.is_empty() && !f.default_val.is_empty()) {
+                defaults.insert(f.key.clone(), f.default_val.clone())
+            }
+        }
+        out.push(PluginOverlayWidget {
+            key: plugin_widget_layout_key(plugin_uuid, wid)
+            plugin_uuid: plugin_uuid.clone()
+            plugin_name: plugin_name.clone()
+            widget_id: wid.clone()
+            name: if (wname.is_empty()) { wid.clone() } else { wname }
+            description: jc_str(wc, "description")
+            icon_name: jc_str(wc, "icon_name")
+            entry_asset: entry
+            default_x: jc_f64_opt(wc, "default_x") ?? 0.0
+            default_y: jc_f64_opt(wc, "default_y") ?? 0.0
+            default_w: if (dw <= 0.0) { 30.0 } else { dw }
+            default_h: if (dh <= 0.0) { 20.0 } else { dh }
+            min_w: if (mw <= 0.0) { 10.0 } else { mw }
+            min_h: if (mh <= 0.0) { 8.0 } else { mh }
+            default_visible: !def_hidden
+            supports_host_theme: jc_bool(wc, "supports_host_theme", false)
+            allow_custom_css: !disable_css
+            style_schema: schema
+            style: PluginOverlayStyle { values: defaults }
+        })
+    }
+    out
+}
+
+pub fn render_overlay_sdk_js() -> str {
+    """
+(function(global) {
+  'use strict';
+  function parsePluginUUID(pathname) {
+    const m = /^\\/plugins\\/([^/]+)(?:\\/|$$)/.exec(String(pathname || ''));
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+  function ensureStyleTag(id) {
+    let el = document.getElementById(id);
+    if (!el) {
+      el = document.createElement('style');
+      el.id = id;
+      (document.head || document.documentElement).appendChild(el);
+    }
+    return el;
+  }
+  function applyStyleAndTheme(styleObj, hostTheme) {
+    const style = styleObj || {};
+    const root = document.documentElement;
+    if (root) {
+      if (style.use_host_theme) root.setAttribute('data-tc-host-theme', '1');
+      else root.removeAttribute('data-tc-host-theme');
+    }
+    const themeTag = ensureStyleTag('tc-host-theme-vars');
+    if (hostTheme && typeof hostTheme === 'object') {
+      const lines = [':root {'];
+      Object.keys(hostTheme).forEach(function(k) {
+        if (/^--[A-Za-z0-9_-]+$$/.test(k) && typeof hostTheme[k] === 'string') {
+          lines.push('  ' + k + ': ' + hostTheme[k] + ';');
+        }
+      });
+      lines.push('}');
+      themeTag.textContent = lines.join('\n');
+    } else {
+      themeTag.textContent = '';
+    }
+    const borderTag = ensureStyleTag('tc-plugin-border-override');
+    borderTag.textContent = style.hide_card_borders
+      ? ':root{--tc-border:transparent!important;--tc-border-width:0px!important;--tc-shadow:none!important;}.card,.msg,.panel,.widget{border-color:transparent!important;box-shadow:none!important;}'
+      : '';
+    const customTag = ensureStyleTag('tc-plugin-custom-css');
+    customTag.textContent = (typeof style.custom_css === 'string') ? style.custom_css : '';
+  }
+  function connect(userOptions) {
+    const opts = userOptions || {};
+    const params = new URLSearchParams(window.location.search);
+    const pluginUUID = String(opts.pluginUUID || parsePluginUUID(window.location.pathname) || '').trim();
+    const widgetId = String(opts.widgetId || params.get('widget') || '').trim();
+    const token = String(opts.token || params.get('token') || '').trim();
+    const q = new URLSearchParams();
+    if (widgetId) q.set('widget', widgetId);
+    if (token) q.set('token', token);
+    const qStr = q.toString();
+    const qSuffix = qStr ? ('?' + qStr) : '';
+    const styleListeners = typeof opts.onStyle === 'function' ? [opts.onStyle] : [];
+    const eventListeners = typeof opts.onEvent === 'function' ? [opts.onEvent] : [];
+    function emitStyle(st, ht) {
+      applyStyleAndTheme(st || {}, ht || {});
+      styleListeners.forEach(function(fn) { try { fn(st || {}, ht || {}); } catch (_) {} });
+    }
+    function emitEvent(name, payload) {
+      eventListeners.forEach(function(fn) { try { fn(name, payload); } catch (_) {} });
+    }
+    if (pluginUUID) {
+      fetch('/plugins/' + encodeURIComponent(pluginUUID) + '/widget-style' + qSuffix, { cache: 'no-store' })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(d) { if (d) emitStyle(d.style, d.host_theme); })
+        .catch(function() {});
+      fetch('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix, { cache: 'no-store' })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(d) {
+          if (!d) return;
+          if (widgetId && d.styles && d.styles[widgetId]) emitStyle(d.styles[widgetId], d.host_theme);
+          if (d.events && typeof d.events === 'object') {
+            Object.keys(d.events).forEach(function(k) { emitEvent(k, d.events[k]); });
+          }
+        })
+        .catch(function() {});
+      try {
+        const es = new EventSource('/plugins/' + encodeURIComponent(pluginUUID) + '/events' + qSuffix);
+        es.addEventListener('style', function(ev) {
+          try { const p = JSON.parse(ev.data); emitStyle(p.style, p.host_theme); } catch (_) {}
+        });
+        es.addEventListener('reload', function() {
+          fetch('/plugins/' + encodeURIComponent(pluginUUID) + '/widget-style' + qSuffix, { cache: 'no-store' })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(d) { if (d) emitStyle(d.style, d.host_theme); })
+            .catch(function() {});
+        });
+        if (Array.isArray(opts.events)) {
+          opts.events.forEach(function(name) {
+            es.addEventListener(name, function(ev) {
+              try { emitEvent(name, JSON.parse(ev.data)); } catch (_) {}
+            });
+          });
+        }
+        es.onmessage = function(ev) {
+          try { const p = JSON.parse(ev.data); emitEvent((p && p.event_name) || '', p && p.payload !== undefined ? p.payload : p); } catch (_) {}
+        };
+      } catch (_) {}
+    }
+    return {
+      onStyle: function(fn) { if (typeof fn === 'function') styleListeners.push(fn); },
+      onEvent: function(fn) { if (typeof fn === 'function') eventListeners.push(fn); }
+    };
+  }
+  global.TownCrierOverlay = { connect: connect };
+})(window);
+"""
+}
+
+test "plugin overlay path sanitization, MIME whitelist, base64 decode, and manifest parsing" {
+    assert sanitize_overlay_asset_path("") == .Some("index.html")
+    assert sanitize_overlay_asset_path("/") == .Some("index.html")
+    assert sanitize_overlay_asset_path("js/app.js") == .Some("js/app.js")
+    assert sanitize_overlay_asset_path("../secret") is .None
+    assert sanitize_overlay_asset_path("a/../b") is .None
+    assert sanitize_overlay_asset_path("a\\b") is .None
+
+    assert is_allowed_overlay_mime("text/html; charset=utf-8")
+    assert is_allowed_overlay_mime("image/svg+xml")
+    assert !is_allowed_overlay_mime("application/octet-stream")
+    assert !is_allowed_overlay_mime("application/x-executable")
+    assert infer_mime_from_path("logo.png") == "image/png"
+    assert infer_mime_from_path("app.js") == "application/javascript; charset=utf-8"
+
+    let dec = match (base64_decode("data:image/png;base64,aGVsbG8=")) {
+        .Ok(bs) => bs
+        .Err(_) => []
+    }
+    assert std.text.from_utf8(dec)? == "hello"
+
+    let manifest = """
+{"uuid":"com.demo.bar","name":"Demo Bar","overlay_widgets":[{"id":"meter","name":"Hype Meter","entry_asset":"meter.html","default_x":10,"default_y":20,"default_w":35,"default_h":18,"min_w":15,"min_h":10,"supports_host_theme":true,"style_schema":[{"key":"color","label":"Bar Color","type":"color","default":"#38bdf8"},{"key":"show_pct","label":"Show %","type":"bool","default":true},{"key":"mode","label":"Mode","type":"select","default":"fill","options":[{"label":"Fill","value":"fill"},{"label":"Pulse","value":"pulse"}]}]}]}
+"""
+    let ws = parse_plugin_overlay_widgets_from_manifest_json("com.demo.bar", "Demo Bar", manifest)
+    assert ws.len() == 1u64
+    assert ws[0].key == "plugin:com.demo.bar:meter"
+    assert ws[0].supports_host_theme && ws[0].style_schema.len() == 3u64
+    assert ws[0].style.values.lookup("color") == .Some("#38bdf8")
+    assert ws[0].style.values.lookup("show_pct") == .Some("true")
+    assert render_overlay_sdk_js().contains("TownCrierOverlay")
+}

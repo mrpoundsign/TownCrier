@@ -515,73 +515,7 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     }
                 }
                 .ObsOverlays => {
-                    tc_kit.card(mut v, "ov_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                        tc_kit.card_header(mut v, "ov_h", "OBS Browser Overlays", "Live 16:9 stage driving /overlay/chat CSS coordinates") { mut v =>
-                            tc_kit.btn(mut v, "rot", "Rotate Token", .Secondary, .Some(.Refresh), false, .RegenOverlayToken)
-                        }
-                        tc_kit.well(mut v, "ov_urls", .Fill, 3.0) { mut v =>
-                            v.text("ovu", "${s.server_url}/overlay/chat?token=${s.overlay_token}", accent_st)
-                            v.text("ovs", "${s.server_url}/overlay/subtitles?token=${s.overlay_token}", muted_st)
-                            v.text("ovt", "${s.server_url}/overlay/tts?token=${s.overlay_token}", muted_st)
-                            v.text("ovun", "${s.server_url}/overlay/unified?token=${s.overlay_token}", muted_st)
-                        }
-                        tc_kit.secret_input(mut v, "api_tok", "Control API Bearer Token (OS Keyring, blank = open localhost)", s.api_bearer_token, s.reveal_api_token, .Fill, { move t => DesktopMsg.SetApiBearerToken(t) }, .ToggleRevealApiToken, .ClearApiBearerToken)
-                        tc_kit.text_input(mut v, "ov_css", "Custom Overlay CSS (applied to chat/subtitles/tts/unified)", s.overlay_custom_css, .Fill) { move t => DesktopMsg.SetOverlayCustomCss(t) }
-                        let likes_opts: [str; 3] = ["Likes: Off", "Ticker", "Feed"]
-                        tc_kit.segments(mut v, "likes", likes_opts, s.likes_mode_idx) { idx => DesktopMsg.PickLikesMode(idx) }
-                        v.row("ov_sl", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                            tc_kit.slider(mut v, "ox", "Chat X: ${(s.overlay_chat_x * 100.0).to_i32()}%", s.overlay_chat_x, 0.0, 0.65, 0.01, 180.0) { val => DesktopMsg.SetOverlayChatX(val) }
-                            tc_kit.slider(mut v, "oy", "Chat Y: ${(s.overlay_chat_y * 100.0).to_i32()}%", s.overlay_chat_y, 0.0, 0.65, 0.01, 180.0) { val => DesktopMsg.SetOverlayChatY(val) }
-                            tc_kit.slider(mut v, "ow", "Chat Width: ${(s.overlay_chat_w * 100.0).to_i32()}%", s.overlay_chat_w, 0.20, 0.80, 0.02, 180.0) { val => DesktopMsg.SetOverlayChatW(val) }
-                        }
-                        let sw: f32 = 512.0
-                        let sh: f32 = 288.0
-                        let stage_wrap = v.style(ui.Style {
-                            bg: .Some(tc_kit.inset())
-                            border_w: 1.0
-                            border: .Some(tc_kit.border_strong())
-                            radius: 8.0
-                            clip_children: true
-                        })
-                        v.row("stg_w", ui.Box.row(0.0).with_w(.Fixed { pt: sw }).with_h(.Fixed { pt: sh }).with_style(stage_wrap)) { mut v =>
-                            v.canvas("stage16x9", ui.Size { w: sw, h: sh }) { mut c, _t =>
-                                let grid_st = ui.canvas.StrokeStyle.plain(tc_kit.border_subtle())
-                                c.line(ui.canvas.Pt.new(0.0, sh * 0.5), ui.canvas.Pt.new(sw, sh * 0.5), grid_st)
-                                c.line(ui.canvas.Pt.new(sw * 0.5, 0.0), ui.canvas.Pt.new(sw * 0.5, sh), grid_st)
-                                c.line(ui.canvas.Pt.new(0.0, sh * 0.25), ui.canvas.Pt.new(sw, sh * 0.25), grid_st)
-                                c.line(ui.canvas.Pt.new(0.0, sh * 0.75), ui.canvas.Pt.new(sw, sh * 0.75), grid_st)
-                                let cx = s.overlay_chat_x * sw
-                                let cy = s.overlay_chat_y * sh
-                                let cw = s.overlay_chat_w * sw
-                                let ch: f32 = 96.0
-                                let fill_c = tc_kit.sky_deep().with_alpha(0.28)
-                                let p0 = ui.canvas.Pt.new(cx, cy)
-                                let p1 = ui.canvas.Pt.new(cx + cw, cy)
-                                let p2 = ui.canvas.Pt.new(cx + cw, cy + ch)
-                                let p3 = ui.canvas.Pt.new(cx, cy + ch)
-                                c.tri_solid(p0, p1, p2, fill_c, 0u32)
-                                c.tri_solid(p0, p2, p3, fill_c, 0u32)
-                                let box_st = ui.canvas.StrokeStyle { width: 2.0, ink: tc_kit.sky(), caps: ui.CAP_ROUND }
-                                c.line(p0, p1, box_st)
-                                c.line(p1, p2, box_st)
-                                c.line(p2, p3, box_st)
-                                c.line(p3, p0, box_st)
-                                let sub_fill = tc_kit.green().with_alpha(0.25)
-                                let s0 = ui.canvas.Pt.new(sw * 0.15, sh * 0.83)
-                                let s1 = ui.canvas.Pt.new(sw * 0.85, sh * 0.83)
-                                let s2 = ui.canvas.Pt.new(sw * 0.85, sh * 0.91)
-                                let s3 = ui.canvas.Pt.new(sw * 0.15, sh * 0.91)
-                                c.tri_solid(s0, s1, s2, sub_fill, 0u32)
-                                c.tri_solid(s0, s2, s3, sub_fill, 0u32)
-                                let sub_st = ui.canvas.StrokeStyle { width: 2.0, ink: tc_kit.green_bright(), caps: ui.CAP_ROUND }
-                                c.line(s0, s1, sub_st)
-                                c.line(s1, s2, sub_st)
-                                c.line(s2, s3, sub_st)
-                                c.line(s3, s0, sub_st)
-                            }
-                        }
-                        v.text("st_cap", "Sky box = /overlay/chat · Emerald bar = /overlay/subtitles", muted_st)
-                    }
+                    draw_overlay_studio(s, mut v)
                 }
                 .Plugins => {
                     tc_kit.card(mut v, "pg_card", .Fill, .Hug, 10.0, 14.0) { mut v =>

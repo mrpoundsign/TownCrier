@@ -20,6 +20,8 @@ pub struct DiscoveredPlugin {
     pub sha256_hex: str = ""
     pub trusted: bool = false
     pub status: str = "Source Only"
+    pub overlay_widgets_json: str = ""
+    pub overlay_dir: str = ""
 }
 
 fn hex_encode_bytes(data: [u8]) -> str {
@@ -143,6 +145,10 @@ fn scan_one_plugin_folder(folder: str, entry_name: str, trusted: Map<str, str>) 
     } else {
         "Awaiting Trust"
     }
+    let raw_manifest_str = std.text.from_utf8(raw_manifest.clone()) catch { _ => "" }
+    let has_ov_widgets = raw_manifest_str.contains("\"overlay_widgets\"")
+    let ov_dir_cand = "${folder}/overlay"
+    let ov_dir = if (std.sys.Fs.exists(ov_dir_cand) catch { _ => false }) { ov_dir_cand } else { "" }
     .Some(DiscoveredPlugin {
         id: id
         name: name
@@ -156,6 +162,8 @@ fn scan_one_plugin_folder(folder: str, entry_name: str, trusted: Map<str, str>) 
         sha256_hex: sha
         trusted: is_trusted
         status: status
+        overlay_widgets_json: if (has_ov_widgets) { raw_manifest_str } else { "" }
+        overlay_dir: ov_dir
     })
 }
 

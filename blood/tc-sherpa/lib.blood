@@ -51,6 +51,9 @@ shareable extern service WinAudioSys {
     fn shell_maximize() -> i32 = "tc_win_shell_maximize"
     fn shell_get_geometry(@ptr mut out_w: [i32], @ptr mut out_h: [i32], @ptr mut out_max: [i32]) -> i32 = "tc_win_shell_get_geometry"
     fn shell_stop() -> i32 = "tc_win_shell_stop"
+    fn clipboard_set(@ptr utf8: [u8], len: i32) -> i32 = "tc_win_clipboard_set"
+    fn open_url(@ptr utf8: [u8], len: i32) -> i32 = "tc_win_open_url"
+    fn launch_self(@ptr args_utf8: [u8], len: i32) -> i32 = "tc_win_launch_self"
 }
 
 pub fn kokoro_speaker_id(voice_id: str) -> i32 {
@@ -429,6 +432,21 @@ pub fn win_shell_get_geometry() -> Option<(i32, i32, bool)> needs { WinAudioSys 
 
 pub fn win_shell_stop() needs { WinAudioSys } {
     let _ = WinAudioSys.shell_stop()
+}
+
+pub fn win_clipboard_set(text: str) -> bool needs { WinAudioSys } {
+    let bs = std.bytes.of_str(text)
+    WinAudioSys.clipboard_set(bs.view_of(), bs.len().to_i32()) != 0
+}
+
+pub fn win_open_url(url: str) -> bool needs { WinAudioSys } {
+    let bs = std.bytes.of_str(url)
+    WinAudioSys.open_url(bs.view_of(), bs.len().to_i32()) != 0
+}
+
+pub fn win_launch_self(args: str) -> bool needs { WinAudioSys } {
+    let bs = std.bytes.of_str(args)
+    WinAudioSys.launch_self(bs.view_of(), bs.len().to_i32()) != 0
 }
 
 // Parses hotkey strings like "Ctrl+Shift+M" into Win32 (mods, vk).
