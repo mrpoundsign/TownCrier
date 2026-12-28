@@ -289,6 +289,9 @@ pub struct RemoteSttCall {
     pub bearer_token: str = ""
     pub sample_rate: u32 = 16000u32
     pub samples: Vec<f32> = []
+    pub model: str = ""
+    pub spoken_langs: str = ""
+    pub prompt_b64: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -297,6 +300,28 @@ pub struct RemoteSttResp {
     pub raw_text: str = ""
     pub detected_lang: str = ""
     pub provider: str = ""
+}
+
+pub fn encode_base64_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    if (raw.len() == 0) { return "" }
+    let alpha = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let out = std.bytes.Bytes.with_capacity(((raw.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let b0 = raw[i].to_u32()
+        let has1 = i + 1 < raw.len()
+        let has2 = i + 2 < raw.len()
+        let b1 = if (has1) { raw[i + 1].to_u32() } else { 0u32 }
+        let b2 = if (has2) { raw[i + 2].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(alpha[((triple >> 18) & 0x3Fu32).to_u64()])
+        out.push_byte(alpha[((triple >> 12) & 0x3Fu32).to_u64()])
+        out.push_byte(if (has1) { alpha[((triple >> 6) & 0x3Fu32).to_u64()] } else { '=' })
+        out.push_byte(if (has2) { alpha[(triple & 0x3Fu32).to_u64()] } else { '=' })
+        i += 3
+    }
+    out.to_str() catch { _ => "" }
 }
 
 pub fn encode_f32_le_vec(samples: [f32]) -> Vec<u8> {
@@ -314,13 +339,64 @@ pub fn transcribe_remote(call: RemoteSttCall) -> RemoteSttResp needs { http.Clie
         .with_header("X-TownCrier-Sample-Rate", "${call.sample_rate}")?
         .with_header("X-TownCrier-Audio-Format", "f32le")?
         .with_bytes_body(move raw)
-    let authed = if (!call.bearer_token.trim().is_empty()) {
-        req.with_bearer(call.bearer_token.trim())?
+    let r2 = if (!call.model.trim().is_empty()) {
+        req.with_header("X-TownCrier-STT-Model", call.model.trim())?
     } else {
         req
     }
+    let r3 = if (!call.spoken_langs.trim().is_empty()) {
+        r2.with_header("X-TownCrier-Spoken-Langs", call.spoken_langs.trim())?
+    } else {
+        r2
+    }
+    let r4 = if (!call.prompt_b64.trim().is_empty()) {
+        r3.with_header("X-TownCrier-STT-Prompt-B64", call.prompt_b64.trim())?
+    } else {
+        r3
+    }
+    let authed = if (!call.bearer_token.trim().is_empty()) {
+        r4.with_bearer(call.bearer_token.trim())?
+    } else {
+        r4
+    }
     let resp = http.Client.execute(authed)?.filter_status_ok()?
     resp.json<RemoteSttResp>()?
+}
+
+// Calls transcribe_remote with HTTP 503 cold-load retry (for warming up LAN Whisper).
+pub fn transcribe_remote_with_retry(
+    call: RemoteSttCall,
+    stop_flag: std.sync.Atomic<bool>,
+    max_retries: u64,
+    on_warming: |u64| -> (),
+) -> Result<RemoteSttResp, str> needs { http.Client, std.sys.Clock } {
+    let attempt: u64 = 0
+    while (true) {
+        let res: Result<RemoteSttResp, i64> = try {
+            .Ok(transcribe_remote(call.clone())?)
+        } catch {
+            http.ClientError.Response { status, .. } => .Err(status.to_i64())
+            _ => .Err(-1)
+        }
+        match (res) {
+            .Ok(resp) => return .Ok(resp.clone())
+            .Err(503) => {
+                if (attempt >= max_retries || stop_flag.load(.Relaxed)) {
+                    return .Err("HTTP 503 (worker still loading)")
+                }
+                attempt += 1
+                on_warming(attempt)
+                std.sys.Clock.sleep(std.time.millis(1500))
+            }
+            .Err(code) => {
+                if (code > 0) {
+                    return .Err("HTTP ${code}")
+                }
+                return .Err("request failed")
+            }
+        }
+    }
+    .Err("aborted")
 }
 
 test "circuit breaker opens after threshold and recovers after cooldown" {

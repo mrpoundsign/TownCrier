@@ -23,6 +23,7 @@ Workspace {
         "tc-tui"
         "tc-kit"
         "tc-tls"
+        "tc-secrets"
         "tc-desktop"
         "tc-parity"
     ]

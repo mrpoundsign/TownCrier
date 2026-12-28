@@ -9,51 +9,51 @@
 *Goal: Eliminate the worst audio/security/UI bugs, make `tc-kit` genuinely pleasant to use, and cleanly separate TTS Mic Ducking Gate from an async Whisper STT pipeline.*
 
 ### P1.1 — Critical Audio, PulseAudio & Navigation Hotfixes
-- [ ] **Fix Volume 0% blasting 100%** in `blood/tc-audio/lib.blood` (`pan_mono_to_stereo_into`, lines 124–126): clamp `gain_in` to `[0.0, 2.0]` instead of mapping `gain_in <= 0.0` to `1.0`. Add unit test asserting `gain_in == 0.0` outputs all zeros.
-- [ ] **Fix Linux PulseAudio 1-device cap** in `blood/tc-audio/pulse.blood` (`pa_parse_sink_list`, lines 316–352): properly advance past each sink/source proplist terminator (`'N'`) and fixed tail fields to parse all entries (`found_next = true` when another `'L'` entry follows), with a multi-sink byte-fixture unit test.
-- [ ] **Fix UTF-8 byte-slice panic** in `blood/tc-kit/widgets.blood` (`avatar`, around line 623): extract up to 2 Unicode scalar chars safely instead of slicing raw byte range `name[0..2]`. Add test with emoji/CJK usernames.
-- [ ] **Fix navigation & dropdown close bugs** in `blood/tc-desktop/state.blood` (lines 1348–1406) and `blood/tc-desktop/modals.blood`:
+- [x] **Fix Volume 0% blasting 100%** in `blood/tc-audio/lib.blood` (`pan_mono_to_stereo_into`, lines 124–126): clamp `gain_in` to `[0.0, 2.0]` instead of mapping `gain_in <= 0.0` to `1.0`. Add unit test asserting `gain_in == 0.0` outputs all zeros.
+- [x] **Fix Linux PulseAudio 1-device cap** in `blood/tc-audio/pulse.blood` (`pa_parse_sink_list`, lines 316–352): properly advance past each sink/source proplist terminator (`'N'`) and fixed tail fields to parse all entries (`found_next = true` when another `'L'` entry follows), with a multi-sink byte-fixture unit test.
+- [x] **Fix UTF-8 byte-slice panic** in `blood/tc-kit/widgets.blood` (`avatar`, around line 623): extract up to 2 Unicode scalar chars safely instead of slicing raw byte range `name[0..2]`. Add test with emoji/CJK usernames.
+- [x] **Fix navigation & dropdown close bugs** in `blood/tc-desktop/state.blood` (lines 1348–1406) and `blood/tc-desktop/modals.blood`:
   - `.SelectSettings(ss)` must also set `s.active_tab = .Settings` and `s.show_quick_jump = false`.
   - `.SelectTab(t)` must also set `s.show_quick_jump = false`.
   - `.PickTTSMode(i)` must set `s.open_tts_mode_dd = false`.
   - Add regression unit test verifying Quick Jump buttons and Dashboard `Platforms` switch tab and close modal.
-- [ ] **Fix Panic/Skip/Clear Windows flush parity & `.Speak` epoch tagging** in `blood/tc-desktop/main.blood` (lines 1054–1075) and `blood/tc-desktop/runtime.blood` (line 701):
+- [x] **Fix Panic/Skip/Clear Windows flush parity & `.Speak` epoch tagging** in `blood/tc-desktop/main.blood` (lines 1054–1075) and `blood/tc-desktop/runtime.blood` (line 701):
   - Call `tc_sherpa.win_flush()` on REST `.PanicToggle`, `.SkipCurrent`, and `.ClearAudioQueue` on Windows.
   - Stamp `RuntimeCmd.Speak` with `epoch: u64` at enqueue time so rapid Panic → Clear Panic drops pre-panic queued speech inside `run_tts_worker`.
   - Immediately fire `panic_flag`/`win_flush()` when voice trigger `"panic_mute"` runs in the same UI frame.
 
 ### P1.2 — Atomic Auto-Save Config & OS Credential Manager (`blood/tc-secrets/`)
-- [ ] **Create `blood/tc-secrets/`** (`package.blood`, `secrets_bridge.c`, `lib.blood`) and register it in `blood/workspace.blood`:
+- [x] **Create `blood/tc-secrets/`** (`package.blood`, `secrets_bridge.c`, `lib.blood`) and register it in `blood/workspace.blood`:
   - Windows: `advapi32` `CredWriteW` / `CredReadW` / `CredDeleteW` targeting `"TownCrier-Blood/<key>"`.
   - Linux: `dlopen("libsecret-1.so.0")` with clean in-memory/env fallback when running headless without a keyring daemon.
   - Expose `get_secret(key) -> Option<str>`, `set_secret(key, val) -> bool`, `delete_secret(key) -> bool`, plus unit tests using memory backend.
-- [ ] **Move secrets out of JSON & ZIPs** in `blood/tc-desktop/persistence.blood` (`DesktopPersistedConfig`, `PersistedPlatform`), `state.blood`, and `runtime.blood`:
+- [x] **Move secrets out of JSON & ZIPs** in `blood/tc-desktop/persistence.blood` (`DesktopPersistedConfig`, `PersistedPlatform`), `state.blood`, and `runtime.blood`:
   - Stop persisting `twitch_oauth`, `platforms[*].oauth_token`, `obs_password`, and `remote_bearer_token` in `blood-config.json`, `.bak.1..5`, or `ExportBackupZip`.
   - Load/save those fields through `tc_secrets` (with one-time migration & scrub if legacy plaintext fields exist in an old `blood-config.json`).
-- [ ] **Crash-atomic writes & debounced auto-save** in `blood/tc-desktop/persistence.blood` (lines 186–193) and `state.blood`:
+- [x] **Crash-atomic writes & debounced auto-save** in `blood/tc-desktop/persistence.blood` (lines 186–193) and `state.blood`:
   - Replace write-`.tmp`-then-overwrite with true atomic write + rename (add thin C `rename`/`MoveFileExW` helper if `std.sys.Fs` lacks atomic replace).
   - Add `config_dirty: bool` + `config_save_countdown: u64` (~15 ticks / 500ms debounce) in `Tick` so all settings and Bot Studio edits auto-save cleanly.
-- [ ] **Restore persisted selections in `live_init`** (`blood/tc-desktop/state.blood:674-780` + `main.blood:673-715`):
+- [x] **Restore persisted selections in `live_init`** (`blood/tc-desktop/state.blood:674-780` + `main.blood:673-715`):
   - Restore `blend_a`/`blend_b` indices (matching against `filtered_voices` or storing voice IDs directly instead of indices).
   - Sync `selected_sink_idx`/`selected_mic_idx` once `.AudioSinks`/`.MicSources` arrive so dropdowns show the real active device instead of index `0`.
 
 ### P1.3 — `tc-kit` Widget Toolkit Overhaul (`blood/tc-kit/widgets.blood`)
-- [ ] **Upgrade `dropdown`**:
+- [x] **Upgrade `dropdown`**:
   - Remove the hard 12-item cap (`widgets.blood:595`) and wrap menu items inside `v.scroll` with bounded height (`max 260pt`) so all 89 LAN voices are reachable.
   - Add optional searchable `dropdown_search` variant with inline filter input.
-  - Add click-outside invisible scrim/dismiss layer so clicking anywhere outside closes open dropdowns cleanly, plus Up/Down/Enter/Esc keyboard handling.
-  - Ensure open dropdown menus escape parent `card` `clip_children: true` clipping.
-- [ ] **Fix `slider` click-to-seek** (`widgets.blood:454-475`):
+  - Esc closes open dropdowns before triggering Panic Mute (note: click-outside scrim & Up/Down/Enter keyboard nav deferred so `tc-kit` scrims do not swallow clicks on dropdown items).
+  - Ensure open dropdown menus escape parent `card` `clip_children: true` clipping (`clip_children: false` on `tc_kit.card`).
+- [x] **Fix `slider` click-to-seek** (`widgets.blood:454-475`):
   - Compute click X ratio inside track rect on pointer down instead of calling `on_change(inc_val)`. Keep drag + Left/Right keyboard stepping.
-- [ ] **Enhance `text_input` & form helpers**:
-  - Add `masked: bool` password support (renders bullets `•` while preserving real string in state) and use it for Twitch OAuth, OBS Password, and bearer tokens.
-  - Add `on_submit` (Enter key) and optional inline clear (`X`) button; wire Enter-to-submit on Quick Speak, Add Viewer, Add Blocked Word, Add Custom Bot, and modals.
-  - Add `form_row(title, description, right_control)`, `helper_text(text)`, `callout_banner(kind, text)`, `confirm_modal(...)`, and `disabled: bool` visual/interaction gating on `btn`, `toggle`, `slider`, `dropdown`.
-- [ ] **Fix `Esc` conflict with modals** (`main.blood:52` vs `widgets.blood:676`):
+- [x] **Enhance `text_input` & form helpers**:
+  - Add `secret_input` masked password support (renders bullets `•` with Reveal/Hide/Clear while preserving real string in state; stays revealed while typing from empty to preserve focus) and use it for Twitch OAuth, OBS Password, and bearer tokens.
+  - Add `text_input_submit` (`on_submit` Enter key + optional inline clear `X` button); wire Enter-to-submit on Quick Speak, Add Viewer, Add Blocked Word, Add Custom Bot, Test Voice, and New Action modal.
+  - Add `form_row(title, description, right_control)`, `callout(is_warn, text)`, and `confirm_modal(...)` (`disabled: bool` visual/interaction gating beyond `btn` deferred).
+- [x] **Fix `Esc` conflict with modals** (`main.blood:52` vs `widgets.blood:676`):
   - When any modal is open (`editing_viewer_idx.is_some() || show_new_action_modal || show_quick_jump || show_about || show_template_help || confirm_open`), `Esc` closes the top modal instead of toggling Panic Mute.
 
 ### P1.4 — Decouple TTS Mic Ducking Gate from Whisper STT
-- [ ] **Split state machines** in `blood/tc-stt/lib.blood`:
+- [x] **Split state machines** in `blood/tc-stt/lib.blood`:
   - Keep `MicGateConfig` / `MicGateState` dedicated solely to **TTS ducking/pausing**:
     - `mode: VadMode` (`.Off`, `.Duck`, `.Pause`)
     - `threshold_db: f32 = -36.0` (matches live dBFS meter directly; replace linear RMS threshold)
@@ -68,39 +68,40 @@
     - `preroll_ms: i64 = 300`
     - `max_utterance_ms: i64 = 12000`
   - Ensure `MicGateConfig.mode == .Off` **never** suppresses `SttEndpointState.update(...)`! Add unit test specifically proving `.Off` keeps STT utterance capture active while returning `duck = 1.0` and `pause = false`.
-- [ ] **Direct audio-worker pause flag & clean resume** in `blood/tc-desktop/main.blood` & `blood/tc-desktop/runtime.blood`:
+- [x] **Direct audio-worker pause flag & clean resume** in `blood/tc-desktop/main.blood` & `blood/tc-desktop/runtime.blood`:
   - Pass `vad_pause_flag` directly into `run_audio_worker` alongside `manual_paused_flag` (no 33ms UI-tick hop at `main.blood:919`).
   - Rewind `offset` back by the buffered chunk duration (or sentence start) when resuming from Mic-Gate pause so resuming does not eat 120–320ms of speech.
   - Wire live `duck_level` atomic (`vad_duck_bits`) instead of hardcoded `0.25`.
 
 ### P1.5 — Dedicated Async Whisper STT Worker, Pre-Roll, Hallucination Filter & 503 Retry
-- [ ] **Add pre-roll ring buffer & max-utterance auto-flush** in `blood/tc-stt/lib.blood` (or `endpoint.blood`):
+- [x] **Add pre-roll ring buffer & max-utterance auto-flush** in `blood/tc-stt/lib.blood` (or `endpoint.blood`):
   - 300ms circular `f32` ring buffer (`4800` samples @ 16 kHz) prepended when speech onset triggers.
   - Auto-flush utterance once length hits `max_utterance_ms` instead of silently discarding audio past 10s.
-- [ ] **Add hallucination filter** (`clean_transcript` in `blood/tc-stt/filter.blood`, matching Go `pkg/stt/filter.go`):
+- [x] **Add hallucination filter** (`clean_transcript` in `blood/tc-stt/filter.blood`, matching Go `pkg/stt/filter.go`):
   - Strip bracketed/parenthesized/asterisk stage tags (`[BLANK_AUDIO]`, `(laughing)`, `*sigh*`, `♪`), filter common silence hallucinations, and collapse degenerate repetition loops. Add thorough unit tests.
-- [ ] **Upgrade `tc-remote` STT client** (`blood/tc-remote/lib.blood:296-309`):
+- [x] **Upgrade `tc-remote` STT client** (`blood/tc-remote/lib.blood:296-309`):
   - Add optional `model`, `spoken_langs`, `prompt_b64`, and `bearer_token` headers (`X-TownCrier-STT-Model`, `X-TownCrier-Spoken-Langs`, `X-TownCrier-STT-Prompt-B64`).
   - Add HTTP `503` cold-load wait/retry handling with status callback (`"Warming up Whisper on LAN GPU..."`).
-- [ ] **Spawn dedicated `run_stt_worker`** in `blood/tc-desktop/runtime.blood` + `main.blood`:
+- [x] **Spawn dedicated `run_stt_worker`** in `blood/tc-desktop/runtime.blood` + `main.blood`:
   - `run_mic_worker` pushes finished `SttUtterance { samples, sample_rate, captured_at_ms }` onto a bounded `Channel<SttUtterance>` (non-blocking `try_send`) so mic reads, dBFS meter, and TTS ducking NEVER stall during Whisper HTTP requests.
   - `run_stt_worker` runs `transcribe_remote` → `clean_transcript` → emits `.SttStatus` (`speaking`/`transcribing`/`ready + latency ms`/error), `.SubtitleUpdate` (only if `subtitles_enabled`), and `.VoiceTranscript` (only if `voice_commands_enabled`).
-- [ ] **Add `--smoke-stt` CLI mode** in `blood/tc-desktop/main.blood`: sends a short test WAV/buffer (or synthesized TTS phrase) to `/v1/stt/transcribe` and prints transcript + latency + `EXIT=0`.
+- [x] **Add `--smoke-stt` CLI mode** in `blood/tc-desktop/main.blood`: sends a short test WAV/buffer (or synthesized TTS phrase) to `/v1/stt/transcribe` and prints transcript + latency + `EXIT=0`.
 
 ### P1.6 — Audio & Speech/Subtitles UI Clarity Redesign + Phase 1 Gate
-- [ ] **Audio & Devices** (rename sidebar section `"Audio & Spatial"` → `"Audio & Devices"` in `blood/tc-desktop/{state,settings_view}.blood`):
+- [x] **Audio & Devices** (rename sidebar section `"Audio & Spatial"` → `"Audio & Devices"` in `blood/tc-desktop/{state,settings_view}.blood`):
   - **Remove core 3D Spatial Audio controls**: drop `Spatial Viewer Panning` toggle and `Room Ambience` slider (and unused live `spatial_enabled`/`spatial_ambience` knobs; keep clean stereo playback per `BD11`).
   - **Microphone Input** card: shared mic selector, refresh, mute toggle, live dBFS peak LED meter + `-XX dB` readout, active consumer pills (`TTS Ducking Gate`, `Whisper STT`, `Live Subtitles`, `Voice Commands`).
   - **TTS Mic Ducking Gate** card with explicit helper copy (*"Controls only what happens to TTS playback while you talk. Does not turn off speech recognition."*): `Off (No Ducking)` / `Duck TTS` / `Pause TTS`, **Ducked TTS Volume** slider (`5–80%`), **Gate Threshold** slider (`-55..-10 dB` matching meter), **Release Hold** slider (`100–2000 ms`), and cross-link to Speech & Subtitles.
-- [ ] **Speech & Subtitles** (`blood/tc-desktop/settings_view.blood`):
+- [x] **Speech & Subtitles** (`blood/tc-desktop/settings_view.blood`):
   - Independent toggles with helper descriptions for **Whisper Speech Recognition**, **Live Subtitles (OBS CC)**, and **Bot Voice Commands**.
   - Phrase pause selector (`300 / 450 / 650 / 900 ms`), spoken language selector, custom vocabulary terms input, live STT status dot + decode latency ms, and recent transcript history list (last 10 items).
-- [ ] **Mask secret fields** on Platforms (`twitch_oauth`) and Bot → OBS (`obs_password`) and add Remote Bearer Token masked input.
+- [x] **Mask secret fields** on Platforms (`twitch_oauth`) and Bot → OBS (`obs_password`) and add Remote Bearer Token masked input.
 - [ ] **Phase 1 Verification Gate**:
-  - `cd blood && blood check && blood test` (0 failures).
-  - Run `--screenshot` and inspect `audio`, `stt`, `tts`, `platforms`, `dashboard` PNGs with `read_file`.
-  - Run `--smoke`, `--smoke-runtime`, `--smoke-stt`, `--smoke-twitch steven_poole68`.
-  - Build & stage Windows `TownCrier-blood.exe` and wait for user GUI test before committing.
+  - [x] `cd blood && blood check && blood test` (0 failures — `102/102` passed).
+  - [x] Run `--screenshot` and inspect `audio`, `stt`, `tts`, `platforms`, `dashboard`, `toast_overlay`, `bot`, `viewers`, `logs` PNGs with `read_file`.
+  - [x] Run `--smoke`, `--smoke-runtime`, `--smoke-stt`, `--smoke-twitch steven_poole68` on Linux (`PASS`).
+  - [x] Build & stage native Windows `TownCrier-blood.exe` and pass Windows `--smoke` & `--smoke-stt`.
+  - [x] Autonomous mode authorized by user — Phase 1 committed.
 
 ---
 
@@ -211,11 +212,6 @@
 - [ ] Enforce constant-time bearer/query token auth + strict `Origin`/`Sec-Fetch-Site` checks on all `/api/*` control endpoints.
 - [ ] Add real-time SSE (`/api/overlay/stream`, `/api/overlay/subtitles/stream`), `/overlay/tts` (Now Speaking), Unified Canvas layout, and style/CSS editors.
 - [ ] Wire `/ws` Protobuf+JSON (`tc_ws.dispatch_control_proto`) and align `GET /api/actions` + `POST /api/bot/run` with Go's `ExternalActionCatalog` for Stream Deck & PoundControl; expand Stream Deck export with runnable assets.
-
-### P4.4 — Real Native Subprocess (`TCRP`) Plugin Host & `ui.proto` Tabs
-- [ ] Fix `blood/tc-pluginhost/scanner.blood` to parse Go's `plugin.json` schema (`uuid`, `binaries.<os>/<arch>`) and hash the actual compiled binary instead of `plugin.json`.
-- [ ] Update `blood/tc-proto/plugin.blood` framing to Go's exact 12-byte preamble (`['T','C','R','P'][u16 major][u16 min_minor][u32 token_len][token]`) and loopback TCP `127.0.0.1:0` spawn contract.
-- [ ] Implement native subprocess host RPCs (TTS speak, chat send, bot vars, SQLite KV `BLOB`/prefix list, emit trigger, overlay route) and declarative `UIPatchBatch` plugin tab rendering in `tc_kit`.
 
 ### P4.6 — Windows Desktop Shell Polish & Final Lint Cleanup
 - [ ] Windows System Tray (`Shell_NotifyIconW`: `Show`, `Panic Mute`, `Quit`, `Keep in Tray on Close`, `Start Minimized`).

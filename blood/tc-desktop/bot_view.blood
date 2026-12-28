@@ -85,7 +85,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.toggle(mut v, "aen", "Enabled", a.enabled, .ToggleActionEnabled(ai))
                             tc_kit.btn(mut v, "dryrun", "Dry Run", .Secondary, .Some(.Play), false, .RunBotDryRun)
                             tc_kit.btn(mut v, "runlive", "Run Live", .Primary, .Some(.Bolt), false, .RunBotLive)
-                            tc_kit.btn(mut v, "delact", "", .Ghost, .Some(.Trash), false, .DeleteSelectedAction)
+                            tc_kit.btn(mut v, "delact", "", .Ghost, .Some(.Trash), false, .RequestDeleteAction)
                         }
                         tc_kit.divider(mut v, "ad_div")
                         v.row("step_inputs", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -257,7 +257,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 v.row("obs_conn", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                     tc_kit.text_input(mut v, "obs_h", "Host", s.obs_host, .Fixed { pt: 180.0 }) { move t => DesktopMsg.SetObsHost(t) }
                     tc_kit.text_input(mut v, "obs_p", "Port", s.obs_port_text, .Fixed { pt: 100.0 }) { move t => DesktopMsg.SetObsPortText(t) }
-                    tc_kit.text_input(mut v, "obs_pw", "OBS Password (optional)", s.obs_password, .Fill) { move t => DesktopMsg.SetObsPassword(t) }
+                    tc_kit.secret_input(mut v, "obs_pw", "OBS Password (optional)", s.obs_password, s.reveal_obs_password, .Fill, { move t => DesktopMsg.SetObsPassword(t) }, .ToggleRevealObsPassword, .ClearObsPassword)
                     tc_kit.btn(mut v, "obs_go", if (s.obs_connected) { "Disconnect" } else { "Connect OBS" }, .Primary, .Some(.Broadcast), false, .ToggleObsConnect)
                 }
                 tc_kit.divider(mut v, "odiv")

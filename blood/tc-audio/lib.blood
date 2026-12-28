@@ -123,7 +123,7 @@ pub fn pan_mono_to_stereo(mono: [f32], gain_in: f32, pan_in: f32) -> (f32, f32, 
 // Zero-allocation constant-power stereo panning writing directly into a caller-owned slice.
 pub fn pan_mono_to_stereo_into(mono: [f32], gain_in: f32, pan_in: f32, mut out_stereo: [f32]) -> (f32, f32) {
     let gain = if (gain_in <= 0.0) {
-        1.0
+        0.0
     } else if (gain_in > 2.0) {
         2.0
     } else {
@@ -222,6 +222,19 @@ test "pan mono to stereo center, left, and right" {
     assert after == before
     assert li == 1.0 && ri == 1.0
     assert dst[0] == 0.5 && dst[1] == 0.5 && dst[2] == -0.5 && dst[3] == -0.5
+
+    // Volume = 0% MUST output silence, never 100%!
+    let zero_dst: Vec<f32> = Vec.filled(4, 0.9)
+    let zero_slice = zero_dst.items.slice_mut(0, 4)
+    let (lz, rz) = pan_mono_to_stereo_into(mono.view_of(), 0.0, 0.0, mut zero_slice)
+    assert lz == 0.0 && rz == 0.0
+    assert zero_dst[0] == 0.0 && zero_dst[1] == 0.0 && zero_dst[2] == 0.0 && zero_dst[3] == 0.0
+
+    let neg_dst: Vec<f32> = Vec.filled(4, 0.9)
+    let neg_slice = neg_dst.items.slice_mut(0, 4)
+    let (ln, rn) = pan_mono_to_stereo_into(mono.view_of(), -0.5, 0.0, mut neg_slice)
+    assert ln == 0.0 && rn == 0.0
+    assert neg_dst[0] == 0.0 && neg_dst[3] == 0.0
 }
 
 test "panic mute zeroes output and drains ring with zero heap allocs" {

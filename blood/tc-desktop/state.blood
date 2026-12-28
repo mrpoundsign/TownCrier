@@ -86,7 +86,7 @@ pub fn SettingsSection.label(s: SettingsSection) -> str {
         .Platforms => "Platforms"
         .SafetyBots => "Safety & Bots"
         .TtsBlender => "TTS & Voice Blender"
-        .AudioSpatial => "Audio & Spatial"
+        .AudioSpatial => "Audio & Devices"
         .SpeechSubtitles => "Speech & Subtitles"
         .Translation => "Translation"
         .ObsOverlays => "OBS Overlays"
@@ -210,6 +210,12 @@ pub enum DesktopMsg {
     ToggleAbout
     ToggleTemplateHelp
     DismissToast
+    CloseAllDropdowns
+    HandleEscape
+    RequestDeleteAction
+    RequestPruneLogs
+    CancelConfirm
+    ConfirmPending
     // Global controls
     PickTTSMode(u64)
     TogglePanic
@@ -319,7 +325,25 @@ pub enum DesktopMsg {
     SetSpatialAmbience(f32)
     PickVadMode(u64)
     SetVadThreshold(f32)
+    SetVadThresholdDb(f32)
+    SetVadDuckLevel(f32)
     SetVadHangover(f32)
+    ToggleSttEnabled
+    ToggleSttSubtitles
+    ToggleSttVoiceCmds
+    SetSttThresholdDb(f32)
+    PickSttPauseMs(u64)
+    SetSttSpokenLangs(str)
+    SetSttVocabTerms(str)
+    ClearSttHistory
+    SetRemoteBearer(str)
+    ToggleRevealTwitchOauth
+    ToggleRevealObsPassword
+    ToggleRevealRemoteBearer
+    ClearTwitchOauth
+    ClearObsPassword
+    ClearRemoteBearer
+    SetVoiceDdFilter(str)
     ToggleTranslation
     CycleTargetLang
     PickTransRouting(u64)
@@ -465,7 +489,21 @@ pub struct DesktopState {
     pub preset_preview_info: str = "Click 'Play Preset' to synthesize and play real tc_audio DSP."
     pub vad_mode_idx: u64 = 1
     pub vad_threshold: f32 = 0.03
-    pub vad_hangover_ms: f32 = 350.0
+    pub vad_threshold_db: f32 = -36.0
+    pub vad_duck_level: f32 = 0.20
+    pub vad_hangover_ms: f32 = 400.0
+    pub stt_enabled: bool = true
+    pub stt_subtitles_enabled: bool = true
+    pub stt_voice_commands_enabled: bool = true
+    pub stt_threshold_db: f32 = -38.0
+    pub stt_pause_idx: u64 = 1
+    pub stt_spoken_langs: str = "en"
+    pub stt_vocab_terms: str = ""
+    pub stt_status_state: str = "idle"
+    pub stt_status_detail: str = "Idle (enable mic to listen)"
+    pub stt_status_is_err: bool = false
+    pub stt_decode_ms: i64 = 0
+    pub stt_history: Vec<SttHistoryRow> = []
     pub trans_enabled: bool = false
     pub target_lang_idx: u64 = 0
     pub trans_routing_idx: u64 = 0
@@ -483,6 +521,18 @@ pub struct DesktopState {
     pub plugin_kv_val: str = ""
     pub plugin_kv_saved: str = "(none)"
     pub remote_url: str = "http://192.168.86.125:8770"
+    pub remote_bearer: str = ""
+    pub reveal_twitch_oauth: bool = false
+    pub reveal_obs_password: bool = false
+    pub reveal_remote_bearer: bool = false
+    pub voice_dd_filter: str = ""
+    pub blend_a_voice: str = "af_heart"
+    pub blend_b_voice: str = "bm_george"
+    pub confirm_kind: str = ""
+    pub confirm_title: str = ""
+    pub confirm_message: str = ""
+    pub config_dirty: bool = false
+    pub config_save_ticks: u64 = 0
     // Live runtime state & outbound command queue
     pub is_live: bool = false
     pub pending_cmds: Vec<RuntimeCmd> = []
@@ -521,6 +571,64 @@ pub struct DesktopState {
     pub toast_is_err: bool = false
     pub toast_ttl_ticks: u64 = 0
     pub status_text: str = "Ready."
+}
+
+@derive(Eq, Show)
+pub struct SttHistoryRow {
+    pub time_str: str
+    pub text: str
+    pub decode_ms: i64
+}
+
+pub fn stt_pause_options() -> Vec<str> {
+    ["300 ms (Fast)", "450 ms (Default)", "650 ms (Relaxed)", "900 ms (Long Pause)"]
+}
+
+pub fn stt_pause_ms_for_idx(i: u64) -> i64 {
+    match (i) {
+        0 => 300
+        2 => 650
+        3 => 900
+        _ => 450
+    }
+}
+
+pub fn stt_pause_idx_for_ms(ms: i64) -> u64 {
+    if (ms <= 350) { 0u64 }
+    else if (ms <= 520) { 1u64 }
+    else if (ms <= 750) { 2u64 }
+    else { 3u64 }
+}
+
+pub fn sync_idx_by_name(opts: [str], target: str) -> u64 {
+    if (target.trim().is_empty()) { return 0u64 }
+    let low = std.text.ascii_lower_str(target.trim())
+    for i in 0..opts.len() {
+        if (std.text.ascii_lower_str(opts[i]) == low || std.text.ascii_lower_str(opts[i]).contains(low)) {
+            return i
+        }
+    }
+    0u64
+}
+
+pub fn mark_dirty(mut s: DesktopState) {
+    if (s.is_live) {
+        s.config_dirty = true
+        s.config_save_ticks = 18u64 // ~600ms debounce
+    }
+}
+
+pub fn any_modal_open(s: DesktopState) -> bool {
+    (s.editing_viewer_idx is .Some(_)) ||
+        s.show_new_action_modal ||
+        s.show_quick_jump ||
+        s.show_about ||
+        s.show_template_help ||
+        !s.confirm_kind.is_empty()
+}
+
+pub fn any_dropdown_open(s: DesktopState) -> bool {
+    s.open_tts_mode_dd || s.open_voice_dd || s.open_sink_dd || s.open_mic_dd || s.open_preset_dd || s.open_lang_dd
 }
 
 pub fn voice_list() -> Vec<str> {
@@ -687,9 +795,12 @@ pub fn DesktopState.live_init(
     s.session.config.base.global_chat_rules.default_voice = if (cfg.default_voice.is_empty()) { "af_heart" } else { cfg.default_voice.clone() }
     s.default_speed = std.num.clamp(cfg.default_speed, 0.6, 2.0)
     s.default_pitch = std.num.clamp(cfg.default_pitch, -12.0, 12.0)
+    s.blend_a_voice = if (cfg.blend_a.is_empty()) { "af_heart" } else { cfg.blend_a.clone() }
+    s.blend_b_voice = if (cfg.blend_b.is_empty()) { "bm_george" } else { cfg.blend_b.clone() }
     s.blend_ratio = std.num.clamp(cfg.blend_ratio, 0.0, 1.0)
-    s.session.config.spatial.enabled = cfg.spatial_enabled
-    s.session.config.spatial.room_ambience = std.num.clamp(cfg.spatial_ambience, 0.0, 1.0)
+    // Core 3D spatial audio dropped per BD11 (keep clean stereo playback).
+    s.session.config.spatial.enabled = false
+    s.session.config.spatial.room_ambience = 0.0
     s.session.config.remote.enabled = cfg.remote_enabled
     s.remote_url = cfg.remote_url.clone()
     s.local_sherpa_enabled = cfg.local_sherpa_enabled
@@ -698,7 +809,16 @@ pub fn DesktopState.live_init(
     s.mic_muted = !cfg.mic_enabled
     s.vad_mode_idx = cfg.vad_mode_idx
     s.vad_threshold = std.num.clamp(cfg.vad_threshold, 0.01, 0.30)
-    s.vad_hangover_ms = std.num.clamp(cfg.vad_hangover_ms, 50.0, 1000.0)
+    s.vad_threshold_db = std.num.clamp(cfg.vad_threshold_db, -55.0, -10.0)
+    s.vad_duck_level = std.num.clamp(cfg.vad_duck_level, 0.05, 0.80)
+    s.vad_hangover_ms = std.num.clamp(cfg.vad_hangover_ms, 100.0, 2000.0)
+    s.stt_enabled = cfg.stt_enabled
+    s.stt_subtitles_enabled = cfg.stt_subtitles_enabled
+    s.stt_voice_commands_enabled = cfg.stt_voice_commands_enabled
+    s.stt_threshold_db = std.num.clamp(cfg.stt_threshold_db, -55.0, -15.0)
+    s.stt_pause_idx = stt_pause_idx_for_ms(cfg.stt_phrase_pause_ms)
+    s.stt_spoken_langs = if (cfg.stt_spoken_langs.is_empty()) { "en" } else { cfg.stt_spoken_langs.clone() }
+    s.stt_vocab_terms = cfg.stt_vocab_terms.clone()
     s.obs_host = cfg.obs_host.clone()
     s.obs_port = cfg.obs_port
     s.obs_port_text = "${cfg.obs_port}"
@@ -845,9 +965,10 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
     let vs = s.available_voices
     let plats: Vec<PersistedPlatform> = []
     for p in s.platforms {
+        // Never persist OAuth tokens to plaintext JSON / backups (stored in OS keyring via tc-secrets).
         plats.push(PersistedPlatform {
             id: p.id.clone(), label: p.label.clone(), channel: p.channel.clone()
-            username: p.username.clone(), oauth_token: p.oauth_token.clone()
+            username: p.username.clone(), oauth_token: ""
             default_voice: p.default_voice.clone()
             speak_names: p.speak_names, speak_emotes: p.speak_emotes, speak_platform: p.speak_platform
         })
@@ -876,21 +997,21 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
     }
     let tw_ch = if (s.platforms.len() > 0) { s.platforms[0].channel.clone() } else { "" }
     let tw_u = if (s.platforms.len() > 0) { s.platforms[0].username.clone() } else { "" }
-    let tw_o = if (s.platforms.len() > 0) { s.platforms[0].oauth_token.clone() } else { "" }
     let yt_ch = if (s.platforms.len() > 1) { s.platforms[1].channel.clone() } else { "" }
     let kk_ch = if (s.platforms.len() > 2) { s.platforms[2].channel.clone() } else { "" }
     let tt_ch = if (s.platforms.len() > 3) { s.platforms[3].channel.clone() } else { "ws://127.0.0.1:21213" }
+    let _ = vs
     DesktopPersistedConfig {
         volume: s.volume
         tts_mode_idx: s.tts_mode.index()
         default_voice: active_default_voice(s)
         default_speed: s.default_speed
         default_pitch: s.default_pitch
-        blend_a: if (vs.len() > 0) { vs[s.blend_a_idx % vs.len()].clone() } else { "af_heart" }
-        blend_b: if (vs.len() > 0) { vs[s.blend_b_idx % vs.len()].clone() } else { "bm_george" }
+        blend_a: if (s.blend_a_voice.is_empty()) { "af_heart" } else { s.blend_a_voice.clone() }
+        blend_b: if (s.blend_b_voice.is_empty()) { "bm_george" } else { s.blend_b_voice.clone() }
         blend_ratio: s.blend_ratio
-        spatial_enabled: s.session.config.spatial.enabled
-        spatial_ambience: s.session.config.spatial.room_ambience
+        spatial_enabled: false
+        spatial_ambience: 0.0
         remote_enabled: s.session.config.remote.enabled
         remote_url: s.remote_url.clone()
         local_sherpa_enabled: s.local_sherpa_enabled
@@ -899,16 +1020,25 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
         mic_enabled: !s.mic_muted
         vad_mode_idx: s.vad_mode_idx
         vad_threshold: s.vad_threshold
+        vad_threshold_db: s.vad_threshold_db
+        vad_duck_level: s.vad_duck_level
         vad_hangover_ms: s.vad_hangover_ms
+        stt_enabled: s.stt_enabled
+        stt_subtitles_enabled: s.stt_subtitles_enabled
+        stt_voice_commands_enabled: s.stt_voice_commands_enabled
+        stt_threshold_db: s.stt_threshold_db
+        stt_phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
+        stt_spoken_langs: s.stt_spoken_langs.clone()
+        stt_vocab_terms: s.stt_vocab_terms.clone()
         twitch_channel: tw_ch
         twitch_username: tw_u
-        twitch_oauth: tw_o
+        twitch_oauth: ""
         youtube_channel: yt_ch
         kick_channel: kk_ch
         tiktok_ws_url: tt_ch
         obs_host: s.obs_host.clone()
         obs_port: s.obs_port
-        obs_password: s.obs_password.clone()
+        obs_password: ""
         server_port: s.server_port
         overlay_token: s.overlay_token.clone()
         overlay_chat_x: s.overlay_chat_x
@@ -1153,9 +1283,29 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             s.audio_status = detail
         }
         .AudioNeedReconnect => ()
-        .AudioSinks(sinks) => s.audio_sinks = sinks
-        .MicSources(srcs) => s.mic_sources = srcs
+        .AudioSinks(sinks) => {
+            s.audio_sinks = sinks
+            s.selected_sink_idx = sync_idx_by_name(s.audio_sinks.view_of(), s.selected_sink)
+        }
+        .MicSources(srcs) => {
+            s.mic_sources = srcs
+            s.selected_mic_idx = sync_idx_by_name(s.mic_sources.view_of(), s.selected_mic)
+        }
         .MicStatus { detail } => s.mic_status = detail
+        .SttStatus { state, detail, decode_ms, is_err } => {
+            s.stt_status_state = state
+            s.stt_status_detail = detail
+            if (decode_ms > 0) { s.stt_decode_ms = decode_ms }
+            s.stt_status_is_err = is_err
+        }
+        .SttTranscriptLogged { text, decode_ms, time_str } => {
+            let next: Vec<SttHistoryRow> = [
+                SttHistoryRow { time_str: time_str, text: text, decode_ms: decode_ms }
+            ]
+            let max_keep = std.num.min<u64>(s.stt_history.len(), 14u64)
+            for i in 0..max_keep { next.push(s.stt_history[i].clone()) }
+            s.stt_history = next
+        }
         .MicLevel { rms, peak, speaking } => {
             s.mic_rms = rms
             s.mic_vad_speaking = speaking
@@ -1345,22 +1495,86 @@ pub fn close_all_dds(mut s: DesktopState) {
 
 pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>) {
     match (move msg) {
-        .SelectTab(t) => { close_all_dds(mut s); s.active_tab = t }
+        .SelectTab(t) => { close_all_dds(mut s); s.show_quick_jump = false; s.active_tab = t }
         .SelectBotSub(bt) => { close_all_dds(mut s); s.bot_sub = bt }
-        .SelectSettings(ss) => { close_all_dds(mut s); s.settings_sec = ss }
+        .SelectSettings(ss) => { close_all_dds(mut s); s.show_quick_jump = false; s.active_tab = .Settings; s.settings_sec = ss }
+        .CloseAllDropdowns => close_all_dds(mut s)
+        .HandleEscape => {
+            if (!s.confirm_kind.is_empty()) {
+                s.confirm_kind = ""
+            } else if (s.editing_viewer_idx is .Some(_)) {
+                s.editing_viewer_idx = .None
+            } else if (s.show_new_action_modal) {
+                s.show_new_action_modal = false
+            } else if (s.show_quick_jump) {
+                s.show_quick_jump = false
+            } else if (s.show_about) {
+                s.show_about = false
+            } else if (s.show_template_help) {
+                s.show_template_help = false
+            } else if (any_dropdown_open(s)) {
+                close_all_dds(mut s)
+            } else if (s.session.queue.panicked) {
+                s.session.clear_panic()
+                toast(mut s, "Panic cleared.", false)
+            } else {
+                s.session.panic_mute()
+                s.is_speaking = false
+                s.speak_progress = 0.0
+                s.vu_level = 0.0
+                toast(mut s, "PANIC MUTE ACTIVE — audio flushed!", true)
+            }
+        }
+        .RequestDeleteAction => {
+            if (s.selected_action_idx < s.actions.len()) {
+                let nm = s.actions[s.selected_action_idx].name.clone()
+                s.confirm_kind = "delete_action"
+                s.confirm_title = "Delete Bot Action"
+                s.confirm_message = "Delete action \"${nm}\" and all of its steps? This cannot be undone."
+            }
+        }
+        .RequestPruneLogs => {
+            s.confirm_kind = "prune_logs"
+            s.confirm_title = "Prune Event Logs"
+            s.confirm_message = "Delete older event logs in SQLite and keep only the latest 500 rows?"
+        }
+        .CancelConfirm => {
+            s.confirm_kind = ""
+        }
+        .ConfirmPending => {
+            let kind = s.confirm_kind.clone()
+            s.confirm_kind = ""
+            if (kind == "delete_action") {
+                if (s.selected_action_idx < s.actions.len()) {
+                    let kept: Vec<ActionItem> = []
+                    for j in 0..s.actions.len() {
+                        if (j != s.selected_action_idx) { kept.push(s.actions[j].clone()) }
+                    }
+                    s.actions = kept
+                    s.selected_action_idx = 0
+                    sync_bot_engine_from_state(mut s)
+                    mark_dirty(mut s)
+                    toast(mut s, "Deleted action.", false)
+                }
+            } else if (kind == "prune_logs") {
+                emit_cmd(mut s, .PruneOldLogs(500))
+            }
+        }
         .ToggleFullscreen => cmds.fullscreen()
         .QuitApp => cmds.quit()
         .ToggleTtsModeDd => { let next = !s.open_tts_mode_dd; close_all_dds(mut s); s.open_tts_mode_dd = next }
-        .ToggleVoiceDd => { let next = !s.open_voice_dd; close_all_dds(mut s); s.open_voice_dd = next }
+        .ToggleVoiceDd => { let next = !s.open_voice_dd; close_all_dds(mut s); s.open_voice_dd = next; s.voice_dd_filter = "" }
+        .SetVoiceDdFilter(q) => s.voice_dd_filter = q
         .PickDefaultVoice(i) => {
             let fvs = filtered_voices(s)
             if (i < fvs.len()) {
                 s.session.config.base.global_chat_rules.default_voice = fvs[i].clone()
                 s.default_voice_idx = i
                 s.current_voice = fvs[i].clone()
-                emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
+                mark_dirty(mut s)
             }
             s.open_voice_dd = false
+            s.voice_dd_filter = ""
         }
         .ToggleSinkDd => { let next = !s.open_sink_dd; close_all_dds(mut s); s.open_sink_dd = next }
         .PickAudioSink(i) => {
@@ -1402,6 +1616,8 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .PickTTSMode(i) => {
             s.tts_mode = TTSMode.from_index(i)
             s.session.tts_enabled = s.tts_mode != .AlwaysOff
+            s.open_tts_mode_dd = false
+            mark_dirty(mut s)
             toast(mut s, "TTS Mode -> ${s.tts_mode.label()}", false)
         }
         .TogglePanic => {
@@ -1419,7 +1635,8 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ToggleMicMute => {
             s.mic_muted = !s.mic_muted
             emit_cmd(mut s, .SetMicEnabled(!s.mic_muted, s.selected_mic.clone()))
-            toast(mut s, if (s.mic_muted) { "Microphone off" } else { "Microphone active (VAD + STT)" }, false)
+            mark_dirty(mut s)
+            toast(mut s, if (s.mic_muted) { "Microphone off" } else { "Microphone active (Mic Gate + STT)" }, false)
         }
         .TogglePaused => {
             let next_p = !s.session.queue.paused
@@ -1439,9 +1656,19 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .SetVolumeFloat(v) => {
             s.volume = std.num.clamp(v, 0.0, 1.0)
             s.session.player.set_volume(s.volume)
+            mark_dirty(mut s)
         }
         .Tick => {
             s.tick_count += 1
+            if (s.is_live && s.config_dirty) {
+                if (s.config_save_ticks > 0) {
+                    s.config_save_ticks -= 1
+                }
+                if (s.config_save_ticks == 0) {
+                    s.config_dirty = false
+                    emit_cmd(mut s, .SaveConfigSilent(build_persisted_cfg(s)))
+                }
+            }
             // Smooth studio LED meter release decay (instant attack happens on arrival).
             if (s.mic_level > 0.01) {
                 s.mic_level = s.mic_level * 0.86
@@ -1797,7 +2024,15 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .SetCoalesceSec(v) => s.coalesce_sec = std.num.clamp(v, 0.0, 60.0)
         .SetPlatformChannel(i, ch) => { if (i < s.platforms.len()) { s.platforms[i].channel = ch } }
         .SetPlatformUsername(i, u) => { if (i < s.platforms.len()) { s.platforms[i].username = u } }
-        .SetPlatformOauth(i, tok) => { if (i < s.platforms.len()) { s.platforms[i].oauth_token = tok } }
+        .SetPlatformOauth(i, tok) => {
+            if (i < s.platforms.len()) {
+                s.platforms[i].oauth_token = tok.clone()
+                if (s.platforms[i].id == "twitch") {
+                    if (!tok.is_empty()) { s.reveal_twitch_oauth = true }
+                    emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_TWITCH_OAUTH, value: tok })
+                }
+            }
+        }
         .TogglePlatformConnect(i) => {
             if (i < s.platforms.len()) {
                 let p = s.platforms[i].clone()
@@ -1873,13 +2108,15 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .SetDefaultPitch(v) => s.default_pitch = std.num.clamp(v, -12.0, 12.0)
         .CycleBlendA => {
             let vs = filtered_voices(s)
-            s.blend_a_idx = (s.blend_a_idx + 1) % std.num.max(1, vs.len())
+            s.blend_a_voice = cycle_from(vs.view_of(), s.blend_a_voice, 1)
+            mark_dirty(mut s)
         }
         .CycleBlendB => {
             let vs = filtered_voices(s)
-            s.blend_b_idx = (s.blend_b_idx + 1) % std.num.max(1, vs.len())
+            s.blend_b_voice = cycle_from(vs.view_of(), s.blend_b_voice, 1)
+            mark_dirty(mut s)
         }
-        .SetBlendRatio(v) => s.blend_ratio = std.num.clamp(v, 0.0, 1.0)
+        .SetBlendRatio(v) => { s.blend_ratio = std.num.clamp(v, 0.0, 1.0); mark_dirty(mut s) }
         .CyclePreset => s.preset_idx = (s.preset_idx + 1) % preset_list().len()
         .SynthPresetPreview => {
             let pid = preset_list()[s.preset_idx % preset_list().len()]
@@ -1889,19 +2126,147 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 emit_cmd(mut s, .PlayPreset(pid.clone()))
             }
         }
-        .ToggleSpatial => s.session.config.spatial.enabled = !s.session.config.spatial.enabled
-        .SetSpatialAmbience(v) => s.session.config.spatial.room_ambience = std.num.clamp(v, 0.0, 1.0)
+        .ToggleSpatial => ()
+        .SetSpatialAmbience(_v) => ()
         .PickVadMode(i) => {
             s.vad_mode_idx = i
-            emit_cmd(mut s, .UpdateVadConfig { mode_idx: i, threshold: s.vad_threshold, hangover_ms: s.vad_hangover_ms })
+            emit_cmd(mut s, .UpdateVadConfig { mode_idx: i, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
+            mark_dirty(mut s)
         }
         .SetVadThreshold(v) => {
             s.vad_threshold = std.num.clamp(v, 0.01, 0.30)
-            emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold: s.vad_threshold, hangover_ms: s.vad_hangover_ms })
+            s.vad_threshold_db = std.num.clamp<f32>(tc_stt.linear_to_dbfs(s.vad_threshold), -55.0, -10.0)
+            emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
+            mark_dirty(mut s)
+        }
+        .SetVadThresholdDb(db) => {
+            s.vad_threshold_db = std.num.clamp<f32>(db, -55.0, -10.0)
+            emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
+            mark_dirty(mut s)
+        }
+        .SetVadDuckLevel(lvl) => {
+            s.vad_duck_level = std.num.clamp<f32>(lvl, 0.05, 0.80)
+            emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
+            mark_dirty(mut s)
         }
         .SetVadHangover(v) => {
-            s.vad_hangover_ms = std.num.clamp(v, 50.0, 1000.0)
-            emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold: s.vad_threshold, hangover_ms: s.vad_hangover_ms })
+            s.vad_hangover_ms = std.num.clamp<f32>(v, 100.0, 2000.0)
+            emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
+            mark_dirty(mut s)
+        }
+        .ToggleSttEnabled => {
+            s.stt_enabled = !s.stt_enabled
+            if (!s.stt_enabled) {
+                s.stt_status_state = "idle"
+                s.stt_status_detail = "Disabled"
+                s.stt_status_is_err = false
+            } else {
+                s.stt_status_detail = "Ready"
+            }
+            emit_cmd(mut s, .UpdateSttConfig {
+                enabled: s.stt_enabled, subtitles_enabled: s.stt_subtitles_enabled
+                voice_commands_enabled: s.stt_voice_commands_enabled
+                threshold_db: s.stt_threshold_db, phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
+                spoken_langs: s.stt_spoken_langs.clone(), vocab_terms: s.stt_vocab_terms.clone()
+            })
+            mark_dirty(mut s)
+        }
+        .ToggleSttSubtitles => {
+            s.stt_subtitles_enabled = !s.stt_subtitles_enabled
+            emit_cmd(mut s, .UpdateSttConfig {
+                enabled: s.stt_enabled, subtitles_enabled: s.stt_subtitles_enabled
+                voice_commands_enabled: s.stt_voice_commands_enabled
+                threshold_db: s.stt_threshold_db, phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
+                spoken_langs: s.stt_spoken_langs.clone(), vocab_terms: s.stt_vocab_terms.clone()
+            })
+            mark_dirty(mut s)
+        }
+        .ToggleSttVoiceCmds => {
+            s.stt_voice_commands_enabled = !s.stt_voice_commands_enabled
+            emit_cmd(mut s, .UpdateSttConfig {
+                enabled: s.stt_enabled, subtitles_enabled: s.stt_subtitles_enabled
+                voice_commands_enabled: s.stt_voice_commands_enabled
+                threshold_db: s.stt_threshold_db, phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
+                spoken_langs: s.stt_spoken_langs.clone(), vocab_terms: s.stt_vocab_terms.clone()
+            })
+            mark_dirty(mut s)
+        }
+        .SetSttThresholdDb(db) => {
+            s.stt_threshold_db = std.num.clamp<f32>(db, -55.0, -15.0)
+            emit_cmd(mut s, .UpdateSttConfig {
+                enabled: s.stt_enabled, subtitles_enabled: s.stt_subtitles_enabled
+                voice_commands_enabled: s.stt_voice_commands_enabled
+                threshold_db: s.stt_threshold_db, phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
+                spoken_langs: s.stt_spoken_langs.clone(), vocab_terms: s.stt_vocab_terms.clone()
+            })
+            mark_dirty(mut s)
+        }
+        .PickSttPauseMs(idx) => {
+            s.stt_pause_idx = idx % 4u64
+            emit_cmd(mut s, .UpdateSttConfig {
+                enabled: s.stt_enabled, subtitles_enabled: s.stt_subtitles_enabled
+                voice_commands_enabled: s.stt_voice_commands_enabled
+                threshold_db: s.stt_threshold_db, phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
+                spoken_langs: s.stt_spoken_langs.clone(), vocab_terms: s.stt_vocab_terms.clone()
+            })
+            mark_dirty(mut s)
+        }
+        .SetSttSpokenLangs(langs) => {
+            s.stt_spoken_langs = langs
+            emit_cmd(mut s, .UpdateSttConfig {
+                enabled: s.stt_enabled, subtitles_enabled: s.stt_subtitles_enabled
+                voice_commands_enabled: s.stt_voice_commands_enabled
+                threshold_db: s.stt_threshold_db, phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
+                spoken_langs: s.stt_spoken_langs.clone(), vocab_terms: s.stt_vocab_terms.clone()
+            })
+            mark_dirty(mut s)
+        }
+        .SetSttVocabTerms(terms) => {
+            s.stt_vocab_terms = terms
+            emit_cmd(mut s, .UpdateSttConfig {
+                enabled: s.stt_enabled, subtitles_enabled: s.stt_subtitles_enabled
+                voice_commands_enabled: s.stt_voice_commands_enabled
+                threshold_db: s.stt_threshold_db, phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
+                spoken_langs: s.stt_spoken_langs.clone(), vocab_terms: s.stt_vocab_terms.clone()
+            })
+            mark_dirty(mut s)
+        }
+        .ClearSttHistory => {
+            s.stt_history.clear()
+        }
+        .SetRemoteBearer(b) => {
+            s.remote_bearer = b.clone()
+            if (!b.is_empty()) { s.reveal_remote_bearer = true }
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_REMOTE_BEARER, value: b.clone() })
+            emit_cmd(mut s, .UpdateRemoteConfig {
+                enabled: s.session.config.remote.enabled, url: s.remote_url.clone()
+                bearer: b, local_enabled: s.local_sherpa_enabled
+            })
+        }
+        .ToggleRevealTwitchOauth => s.reveal_twitch_oauth = !s.reveal_twitch_oauth
+        .ToggleRevealObsPassword => s.reveal_obs_password = !s.reveal_obs_password
+        .ToggleRevealRemoteBearer => s.reveal_remote_bearer = !s.reveal_remote_bearer
+        .ClearTwitchOauth => {
+            if (s.platforms.len() > 0) { s.platforms[0].oauth_token = "" }
+            s.reveal_twitch_oauth = false
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_TWITCH_OAUTH, value: "" })
+            toast(mut s, "Cleared Twitch OAuth token from OS keyring.", false)
+        }
+        .ClearObsPassword => {
+            s.obs_password = ""
+            s.reveal_obs_password = false
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_OBS_PASSWORD, value: "" })
+            toast(mut s, "Cleared OBS password from OS keyring.", false)
+        }
+        .ClearRemoteBearer => {
+            s.remote_bearer = ""
+            s.reveal_remote_bearer = false
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_REMOTE_BEARER, value: "" })
+            emit_cmd(mut s, .UpdateRemoteConfig {
+                enabled: s.session.config.remote.enabled, url: s.remote_url.clone()
+                bearer: "", local_enabled: s.local_sherpa_enabled
+            })
+            toast(mut s, "Cleared remote bearer token from OS keyring.", false)
         }
         .ToggleTranslation => {
             s.trans_enabled = !s.trans_enabled
@@ -1967,10 +2332,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             emit_cmd(mut s, .UpdateRemoteConfig {
                 enabled: s.session.config.remote.enabled
                 url: s.remote_url.clone()
+                bearer: s.remote_bearer.clone()
                 local_enabled: s.local_sherpa_enabled
             })
+            mark_dirty(mut s)
         }
-        .SetRemoteUrl(u) => s.remote_url = u
+        .SetRemoteUrl(u) => { s.remote_url = u; mark_dirty(mut s) }
         .SaveConfigToDisk => {
             emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
             toast(mut s, "Saving blood-config.json...", false)
@@ -2013,15 +2380,17 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ProbeRemoteNow => {
             s.remote_status = "Probing ${s.remote_url}..."
-            emit_cmd(mut s, .ProbeRemote { url: s.remote_url.clone(), bearer: "" })
+            emit_cmd(mut s, .ProbeRemote { url: s.remote_url.clone(), bearer: s.remote_bearer.clone() })
         }
         .ToggleLocalSherpa => {
             s.local_sherpa_enabled = !s.local_sherpa_enabled
             emit_cmd(mut s, .UpdateRemoteConfig {
                 enabled: s.session.config.remote.enabled
                 url: s.remote_url.clone()
+                bearer: s.remote_bearer.clone()
                 local_enabled: s.local_sherpa_enabled
             })
+            mark_dirty(mut s)
         }
         .LoadLocalSherpaNow => emit_cmd(mut s, .InitLocalSherpa)
         .SetTtsTestText(t) => s.tts_test_text = t
@@ -2036,12 +2405,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             })
         }
         .TestBlendVoiceNow => {
-            let vs = filtered_voices(s)
-            let va = vs[s.blend_a_idx % vs.len()]
-            let vb = vs[s.blend_b_idx % vs.len()]
+            let va = if (s.blend_a_voice.is_empty()) { "af_heart" } else { s.blend_a_voice.clone() }
+            let vb = if (s.blend_b_voice.is_empty()) { "bm_george" } else { s.blend_b_voice.clone() }
             let bid = tc_tts.blend_voice_id([
-                tc_tts.BlendPart { voice_id: va.clone(), weight: 1.0 - s.blend_ratio }
-                tc_tts.BlendPart { voice_id: vb.clone(), weight: s.blend_ratio }
+                tc_tts.BlendPart { voice_id: va, weight: 1.0 - s.blend_ratio }
+                tc_tts.BlendPart { voice_id: vb, weight: s.blend_ratio }
             ])
             let txt = if (s.tts_test_text.trim().is_empty()) { "Testing blended voice." } else { s.tts_test_text.trim() }
             s.seq += 1
@@ -2059,7 +2427,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 if (n > 0 && n <= 65535) { s.obs_port = n.to_u16() }
             }
         }
-        .SetObsPassword(pw) => s.obs_password = pw
+        .SetObsPassword(pw) => {
+            s.obs_password = pw.clone()
+            if (!pw.is_empty()) { s.reveal_obs_password = true }
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_OBS_PASSWORD, value: pw })
+        }
         .ToggleObsConnect => {
             if (s.obs_connected) {
                 emit_cmd(mut s, .DisconnectObs)
@@ -2098,4 +2470,63 @@ test "dbfs mic meter maps broadcast speech peaks into orange zone" {
     let db_12 = linear_to_dbfs(0.25)
     let m_12 = dbfs_to_meter(db_12)
     assert m_12 >= 0.76 && m_12 <= 0.80
+}
+
+test "navigation, escape priority, and secret stripping regressions" {
+    let s = DesktopState.demo()
+    s.active_tab = .Dashboard
+    s.show_quick_jump = true
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .SelectSettings(.Plugins), mut cmds)
+    assert s.active_tab == .Settings
+    assert s.settings_sec == .Plugins
+    assert !s.show_quick_jump
+
+    s.open_tts_mode_dd = true
+    apply_msg(mut s, .PickTTSMode(1u64), mut cmds)
+    assert s.tts_mode == .AutoIdle && !s.open_tts_mode_dd
+
+    // Esc closes modal before triggering panic mute
+    s.show_about = true
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert !s.show_about && !s.session.queue.panicked
+
+    // Esc closes open dropdown before triggering panic mute
+    s.open_voice_dd = true
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert !s.open_voice_dd && !s.session.queue.panicked
+
+    // Esc with nothing open toggles panic mute
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert s.session.queue.panicked
+
+    // build_persisted_cfg never leaks plaintext secrets into JSON
+    s.platforms[0].oauth_token = "oauth:supersecret"
+    s.obs_password = "obs-secret-password"
+    let cfg = build_persisted_cfg(s)
+    assert cfg.twitch_oauth.is_empty()
+    assert cfg.obs_password.is_empty()
+    assert cfg.platforms[0].oauth_token.is_empty()
+
+    // Typing from empty keeps secret input revealed (prevents focus drop); Clear resets it
+    s.platforms[0].oauth_token = ""
+    s.reveal_twitch_oauth = false
+    apply_msg(mut s, .SetPlatformOauth(0u64, "o"), mut cmds)
+    assert s.reveal_twitch_oauth
+    apply_msg(mut s, .ClearTwitchOauth, mut cmds)
+    assert !s.reveal_twitch_oauth && s.platforms[0].oauth_token.is_empty()
+
+    s.obs_password = ""
+    s.reveal_obs_password = false
+    apply_msg(mut s, .SetObsPassword("p"), mut cmds)
+    assert s.reveal_obs_password
+    apply_msg(mut s, .ClearObsPassword, mut cmds)
+    assert !s.reveal_obs_password && s.obs_password.is_empty()
+
+    s.remote_bearer = ""
+    s.reveal_remote_bearer = false
+    apply_msg(mut s, .SetRemoteBearer("b"), mut cmds)
+    assert s.reveal_remote_bearer
+    apply_msg(mut s, .ClearRemoteBearer, mut cmds)
+    assert !s.reveal_remote_bearer && s.remote_bearer.is_empty()
 }
