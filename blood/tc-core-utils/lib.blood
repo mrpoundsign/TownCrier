@@ -50,38 +50,76 @@ pub fn expand_template(tmpl: str, vars: Map<str, str>) -> str {
 }
 
 // =========================================================================
-// pkg/bots
+// pkg/bots (all 113 platform-scoped entries from pkg/bots/known_bots.json)
 // =========================================================================
 
+pub fn known_bots_for_platform(platform: str) -> Vec<str> {
+    let p = std.text.ascii_lower_str(platform.trim())
+    match (p) {
+        "twitch" => [
+            "0ax2", "ankhbot", "anotherttvviewer", "apple_pie_bot", "aten",
+            "blerp", "botisimo", "branebot", "buttsbot", "cloudbot",
+            "coebot", "commanderroot", "creeperbot", "crowdcontrol", "deepbot",
+            "dixperbot", "drapsnatt", "electricalskateboard", "firebot", "fossabot",
+            "fourthwall", "frostytools", "frostytoolsdotcom", "hnlbot", "icewizerds",
+            "kappamon", "kofi", "kofistreambot", "lootsbot", "lumiastream",
+            "lurxx", "marblesonstream", "mixitupbot", "moobot", "muxybot",
+            "nightbot", "ohbot", "own3d", "pajbot", "phantombot",
+            "playwithviewersbot", "pokemoncommunitygame", "potatbotat", "pretzelrocks", "rainmaker",
+            "restreambot", "revlobot", "sammi_bot", "sayitlive", "scottybot",
+            "sery_bot", "skinnyseahorse", "songlistbot", "songslistbot", "soundalerts",
+            "stay_hydrated_bot", "streamavatars", "streamelements", "streamerbot", "streamholics",
+            "streamlabs", "streamstickers", "supibot", "tangia", "tangiabot",
+            "tawmae", "thronebot", "tipeeebot", "treatstream", "triggerfyre",
+            "twirapp", "twitchdetails", "v_and_k", "violets_tv", "vivbot",
+            "wisebot", "wizebot", "xanbot"
+        ]
+        "youtube" => [
+            "botisimo", "casterlabs", "fossabot", "mixitup", "moobot",
+            "nightbot", "pretzelrocks", "restreambot", "soundalerts", "streamelements",
+            "streamer.bot", "streamholics", "streamlabs", "wizebot"
+        ]
+        "kick" => [
+            "botisimo", "botrix", "casterlabs", "fossabot", "kickbot",
+            "kicklet", "kicksight", "kicktools", "nightbot", "restreambot",
+            "soundalerts", "streamelements", "streamlabs", "wizebot"
+        ]
+        "tiktok" => [
+            "casterlabs", "liveconnector", "restreambot", "streamelements", "streamlabs",
+            "streamtoearn", "tikfinity"
+        ]
+        _ => []
+    }
+}
+
 pub fn default_known_bots() -> Vec<str> {
-    [
-        "nightbot"
-        "streamelements"
-        "streamlabs"
-        "moobot"
-        "fossabot"
-        "wizebot"
-        "kofistreambot"
-        "sery_bot"
-        "commanderroot"
-        "soundalerts"
-        "botisimo"
-        "cloudbot"
-        "own3d"
-        "creatisbot"
-    ]
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for plat in ["twitch", "youtube", "kick", "tiktok"] {
+        for b in known_bots_for_platform(plat) {
+            if (!seen.contains(b)) {
+                let _ = seen.insert(b.clone())
+                out.push(b.clone())
+            }
+        }
+    }
+    out
 }
 
 pub struct BotMatcher {
     pub known: Set<str> = Set.new()
+    pub known_by_platform: Set<str> = Set.new()
     pub custom_bots: Set<str> = Set.new()
     pub allow_overrides: Set<str> = Set.new()
 }
 
 pub fn BotMatcher.new(custom: [str], allowed: [str]) -> BotMatcher {
     let m = BotMatcher {}
-    for b in default_known_bots() {
-        let _ = m.known.insert(b.clone())
+    for plat in ["twitch", "youtube", "kick", "tiktok"] {
+        for b in known_bots_for_platform(plat) {
+            let _ = m.known.insert(b.clone())
+            let _ = m.known_by_platform.insert("${plat}:${b}")
+        }
     }
     for b in custom {
         let nb = std.text.ascii_lower_str(b.trim())
@@ -110,6 +148,39 @@ pub fn BotMatcher.is_bot(m: BotMatcher, user_name: str, is_bot_signal: bool) -> 
         return true
     }
     m.custom_bots.contains(norm) || m.known.contains(norm)
+}
+
+pub fn BotMatcher.is_bot_for_platform(
+    m: BotMatcher,
+    platform: str,
+    user_name: str,
+    is_bot_signal: bool,
+    broadcaster_name: str,
+    ignore_broadcaster: bool,
+) -> bool {
+    let norm = std.text.ascii_lower_str(user_name.trim())
+    let plat = std.text.ascii_lower_str(platform.trim())
+    if (norm.is_empty()) {
+        return is_bot_signal
+    }
+    if (ignore_broadcaster && !broadcaster_name.trim().is_empty()) {
+        if (norm == std.text.ascii_lower_str(broadcaster_name.trim())) {
+            return true
+        }
+    }
+    if (m.allow_overrides.contains(norm) || m.allow_overrides.contains("${plat}:${norm}")) {
+        return false
+    }
+    if (is_bot_signal) {
+        return true
+    }
+    if (m.custom_bots.contains(norm) || m.custom_bots.contains("${plat}:${norm}")) {
+        return true
+    }
+    if (!plat.is_empty()) {
+        return m.known_by_platform.contains("${plat}:${norm}")
+    }
+    m.known.contains(norm)
 }
 
 // =========================================================================

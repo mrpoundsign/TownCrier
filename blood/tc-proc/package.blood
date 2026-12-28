@@ -1,0 +1,26 @@
+Package {
+    name: "tc_proc"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "tc_proc_spawn"
+            "tc_proc_write"
+            "tc_proc_read_exact"
+            "tc_proc_kill"
+            "tc_proc_is_alive"
+            "tc_proc_run_capture"
+            "tc_proc_exe_dir"
+            "tc_proc_file_exists"
+        ]
+        linux: Link {
+            c_sources: ["proc_bridge.c"]
+            libs: ["pthread"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["proc_bridge.c"]
+            libs: ["kernel32"]
+            c_flags: ["-O2", "-Wall"]
+        }
+    }
+}

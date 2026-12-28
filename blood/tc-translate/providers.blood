@@ -1,0 +1,278 @@
+namespace tc_translate
+
+// Direct translation providers (Ollama, DeepL, Google Cloud v2, LibreTranslate)
+// + frequency-gated 2-tier disk JSON cache (L1 bounded LRU + L2 promoted on count >= 2).
+
+@derive(std.Json, Eq, Show)
+pub struct PersistedTransCache {
+    pub entries: Map<str, str> = Map.new()
+}
+
+pub struct TwoTierTranslationCache {
+    pub l1: Map<str, str> = Map.new()
+    pub counts: Map<str, u64> = Map.new()
+    pub order: Vec<str> = []
+    pub l2: Map<str, str> = Map.new()
+    pub max_l1: u64 = 512
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub promotions: u64 = 0
+}
+
+pub fn TwoTierTranslationCache.new(max_l1: u64) -> TwoTierTranslationCache {
+    TwoTierTranslationCache { max_l1: if (max_l1 == 0) { 512 } else { max_l1 } }
+}
+
+pub fn TwoTierTranslationCache.get(mut c: TwoTierTranslationCache, key: str) -> Option<str> {
+    if (c.l1.lookup(key) is .Some(v)) {
+        c.hits += 1
+        let prev = c.counts.lookup(key) ?? 1
+        let next = prev + 1
+        c.counts.insert(key.clone(), next)
+        if (next >= 2 && !(c.l2.lookup(key) is .Some(_))) {
+            c.l2.insert(key.clone(), v.clone())
+            c.promotions += 1
+        }
+        return .Some(v)
+    }
+    if (c.l2.lookup(key) is .Some(v2)) {
+        c.hits += 1
+        c.l1.insert(key.clone(), v2.clone())
+        c.order.push(key.clone())
+        return .Some(v2)
+    }
+    c.misses += 1
+    .None
+}
+
+pub fn TwoTierTranslationCache.put(mut c: TwoTierTranslationCache, key: str, value: str) {
+    if (c.l1.len() >= c.max_l1 && c.order.len() > 0) {
+        let victim = c.order[0].clone()
+        let rest: Vec<str> = Vec.with_capacity(c.order.len())
+        for i in 1..c.order.len() { rest.push(c.order[i].clone()) }
+        c.order = rest
+        let _ = c.l1.remove(victim)
+    }
+    let prev = c.counts.lookup(key) ?? 0
+    let next = prev + 1
+    c.counts.insert(key.clone(), next)
+    c.l1.insert(key.clone(), value.clone())
+    c.order.push(key.clone())
+    if (next >= 2) {
+        if (!(c.l2.lookup(key) is .Some(_))) { c.promotions += 1 }
+        c.l2.insert(key.clone(), value.clone())
+    }
+}
+
+pub fn TwoTierTranslationCache.load_disk(mut c: TwoTierTranslationCache, path: str) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => return }
+    let parsed = std.json.decode<PersistedTransCache>(raw) catch { _ => return }
+    for k in parsed.entries.keys_view() {
+        if (parsed.entries.lookup(k) is .Some(v)) {
+            c.l2.insert(k.clone(), v.clone())
+        }
+    }
+}
+
+pub fn TwoTierTranslationCache.save_disk(c: TwoTierTranslationCache, path: str) needs { std.sys.Fs } {
+    let payload = PersistedTransCache { entries: c.l2.clone() }
+    std.sys.write_text(path, std.json.encode_pretty(payload)) catch { _ => () }
+}
+
+// =========================================================================
+// Direct Provider Clients
+// =========================================================================
+
+@derive(std.Json, Eq, Show)
+struct DeepLReq {
+    text: Vec<str>
+    target_lang: str
+}
+
+@derive(std.Json, Eq, Show)
+struct GoogleReq {
+    q: str
+    target: str
+    format: str = "text"
+}
+
+@derive(std.Json, Eq, Show)
+struct LibreReq {
+    q: str
+    source: str = "auto"
+    target: str
+    format: str = "text"
+    api_key: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct OllamaMsg {
+    role: str
+    content: str
+}
+
+@derive(std.Json, Eq, Show)
+struct OllamaChatReq {
+    model: str
+    messages: Vec<OllamaMsg>
+    stream: bool = false
+}
+
+fn json_str_field(cur: std.json.Cursor, key: str) -> Option<str> {
+    try { .Some(cur.field(key)?.as_str()?) } catch { _ => .None }
+}
+
+/// DeepL API v2 (auto-selects free vs pro endpoint from `:fx` key suffix).
+pub fn translate_deepl(api_key: str, text: str, target_lang: str) -> Result<str, str> needs { tc_tls.TlsSys } {
+    let key = api_key.trim()
+    if (key.is_empty()) { return .Err("missing DeepL API key") }
+    let url = if (std.text.ascii_lower_str(key).ends_with(":fx")) {
+        "https://api-free.deepl.com/v2/translate"
+    } else {
+        "https://api.deepl.com/v2/translate"
+    }
+    let body = std.json.encode(DeepLReq {
+        text: [text.clone()]
+        target_lang: std.text.ascii_upper_str(target_lang.trim())
+    })
+    let hdrs = "Content-Type: application/json\r\nAuthorization: DeepL-Auth-Key ${key}\r\n"
+    let resp = match (tc_tls.https_request("POST", url, hdrs, body, 15000)) {
+        .Ok(r) => r
+        .Err(e) => return .Err("DeepL error: ${e}")
+    }
+    if (resp.status != 200) { return .Err("DeepL HTTP ${resp.status}") }
+    let parsed = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.body).view_of())
+        let arr = cur.field("translations")?
+        let first = arr.index(0)?
+        first.field("text")?.as_str()?
+    } catch {
+        _ => return .Err("DeepL invalid JSON")
+    }
+    if (parsed.trim().is_empty()) { .Err("DeepL empty translation") } else { .Ok(parsed.trim()) }
+}
+
+/// Google Cloud Translation v2 API.
+pub fn translate_google(api_key: str, text: str, target_lang: str) -> Result<str, str> needs { tc_tls.TlsSys } {
+    let key = api_key.trim()
+    if (key.is_empty()) { return .Err("missing Google Cloud API key") }
+    let url = "https://translation.googleapis.com/language/translate/v2"
+    let body = std.json.encode(GoogleReq {
+        q: text.clone()
+        target: std.text.ascii_lower_str(target_lang.trim())
+        format: "text"
+    })
+    let hdrs = "Content-Type: application/json\r\nX-Goog-Api-Key: ${key}\r\n"
+    let resp = match (tc_tls.https_request("POST", url, hdrs, body, 15000)) {
+        .Ok(r) => r
+        .Err(e) => return .Err("Google Translate error: ${e}")
+    }
+    if (resp.status != 200) { return .Err("Google Translate HTTP ${resp.status}") }
+    let parsed = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.body).view_of())
+        let arr = cur.field("data")?.field("translations")?
+        let first = arr.index(0)?
+        first.field("translatedText")?.as_str()?
+    } catch {
+        _ => return .Err("Google Translate invalid JSON")
+    }
+    if (parsed.trim().is_empty()) { .Err("Google Translate empty translation") } else { .Ok(parsed.trim()) }
+}
+
+/// LibreTranslate endpoint (`POST /translate`).
+pub fn translate_libretranslate(endpoint: str, api_key: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client, tc_tls.TlsSys } {
+    let base = endpoint.trim()
+    if (base.is_empty()) { return .Err("missing LibreTranslate URL") }
+    let trimmed = if (base.ends_with("/")) { base[0..base.len() - 1].clone() } else { base }
+    let url = if (trimmed.ends_with("/translate")) { trimmed } else { "${trimmed}/translate" }
+    let body = std.json.encode(LibreReq {
+        q: text.clone()
+        source: "auto"
+        target: std.text.ascii_lower_str(target_lang.trim())
+        format: "text"
+        api_key: api_key.trim()
+    })
+    let raw_body = if (url.starts_with("https://")) {
+        let resp = match (tc_tls.https_request("POST", url, "Content-Type: application/json\r\n", body, 15000)) {
+            .Ok(r) => r
+            .Err(e) => return .Err("LibreTranslate error: ${e}")
+        }
+        if (resp.status != 200) { return .Err("LibreTranslate HTTP ${resp.status}") }
+        resp.body
+    } else {
+        try {
+            let req = http.ClientRequest.post(url).with_json(LibreReq {
+                q: text.clone(), source: "auto", target: std.text.ascii_lower_str(target_lang.trim())
+                format: "text", api_key: api_key.trim()
+            })
+            let r = http.Client.execute(req)?.filter_status_ok()?
+            r.text()?
+        } catch {
+            _ => return .Err("LibreTranslate HTTP error")
+        }
+    }
+    let parsed = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
+        cur.field("translatedText")?.as_str()?
+    } catch {
+        _ => return .Err("LibreTranslate invalid JSON")
+    }
+    if (parsed.trim().is_empty()) { .Err("LibreTranslate empty translation") } else { .Ok(parsed.trim()) }
+}
+
+/// Ollama direct `/api/chat` translation using TownCrier's livestream TTS prompt.
+pub fn translate_ollama(endpoint: str, model: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client, tc_tls.TlsSys } {
+    let base = endpoint.trim()
+    if (base.is_empty()) { return .Err("missing Ollama URL") }
+    let trimmed = if (base.ends_with("/")) { base[0..base.len() - 1].clone() } else { base }
+    let url = if (trimmed.ends_with("/api/chat")) { trimmed } else { "${trimmed}/api/chat" }
+    let mdl = if (model.trim().is_empty()) { "gemma4:12b" } else { model.trim() }
+    let sys_prompt = "You are a livestream chat translator. Translate the message into natural ${target_lang} for text-to-speech. Output ONLY the translated text with no quotes, tags, or commentary."
+    let req_obj = OllamaChatReq {
+        model: mdl
+        messages: [
+            OllamaMsg { role: "system", content: sys_prompt }
+            OllamaMsg { role: "user", content: text.clone() }
+        ]
+        stream: false
+    }
+    let raw_body = if (url.starts_with("https://")) {
+        let resp = match (tc_tls.https_request("POST", url, "Content-Type: application/json\r\n", std.json.encode(req_obj), 25000)) {
+            .Ok(r) => r
+            .Err(e) => return .Err("Ollama error: ${e}")
+        }
+        if (resp.status != 200) { return .Err("Ollama HTTP ${resp.status}") }
+        resp.body
+    } else {
+        try {
+            let req = http.ClientRequest.post(url).with_json(req_obj)
+            let r = http.Client.execute(req)?.filter_status_ok()?
+            r.text()?
+        } catch {
+            _ => return .Err("Ollama HTTP error")
+        }
+    }
+    let parsed = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
+        let msg = cur.field("message")?
+        json_str_field(msg, "content") ?? ""
+    } catch {
+        _ => return .Err("Ollama invalid JSON")
+    }
+    if (parsed.trim().is_empty()) { .Err("Ollama empty translation") } else { .Ok(parsed.trim()) }
+}
+
+test "two-tier translation cache promotes on second hit and persists L2 to MemFs" {
+    provide { std.sys.MemFs } {
+        let c = TwoTierTranslationCache.new(4)
+        let k = TranslationCache.key("hola", "es", "en")
+        c.put(k, "hello")
+        assert c.promotions == 0
+        assert c.get(k) == .Some("hello")
+        assert c.promotions == 1
+        c.save_disk("/trans-cache.json")
+        let c2 = TwoTierTranslationCache.new(4)
+        c2.load_disk("/trans-cache.json")
+        assert c2.get(k) == .Some("hello")
+    }
+}

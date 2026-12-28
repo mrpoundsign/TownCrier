@@ -5,12 +5,26 @@ namespace tc_sherpa
 
 shareable extern service SherpaSys {
     fn init(num_threads: i32) -> i32 = "tc_sherpa_init"
+    fn init_family(family: std.ffi.CStr, num_threads: i32) -> i32 = "tc_sherpa_init_family"
     fn is_ready() -> i32 = "tc_sherpa_is_ready"
     fn sample_rate() -> i32 = "tc_sherpa_sample_rate"
+    fn provider(@ptr mut dst: [u8], cap: i32) -> i32 = "tc_sherpa_provider"
     fn synth_len(text: std.ffi.CStr, sid: i32, speed: f32) -> i32 = "tc_sherpa_synth_len"
     fn take_samples(@ptr mut dst: [f32], dst_cap: i32, mut out_sr: i32) -> i32 = "tc_sherpa_take_samples"
     fn shutdown() = "tc_sherpa_shutdown"
     fn prefer_x11_on_wsl() -> i32 = "tc_prefer_x11_on_wsl"
+    fn vad_init(model_path: std.ffi.CStr, threshold: f32, min_silence_s: f32, min_speech_s: f32, max_speech_s: f32, sample_rate: i32, num_threads: i32) -> i32 = "tc_sherpa_vad_init"
+    fn vad_accept(@ptr samples: [f32], n: i32) -> i32 = "tc_sherpa_vad_accept"
+    fn vad_is_speech() -> i32 = "tc_sherpa_vad_is_speech"
+    fn vad_pop_len() -> i32 = "tc_sherpa_vad_pop_len"
+    fn vad_take(@ptr mut dst: [f32], cap: i32) -> i32 = "tc_sherpa_vad_take"
+    fn vad_flush() -> i32 = "tc_sherpa_vad_flush"
+    fn vad_reset() -> i32 = "tc_sherpa_vad_reset"
+    fn vad_close() = "tc_sherpa_vad_close"
+    fn stt_init(enc_path: std.ffi.CStr, dec_path: std.ffi.CStr, tok_path: std.ffi.CStr, num_threads: i32) -> i32 = "tc_sherpa_stt_init"
+    fn stt_is_ready() -> i32 = "tc_sherpa_stt_is_ready"
+    fn stt_transcribe(@ptr samples: [f32], n: i32, sample_rate: i32, lang: std.ffi.CStr, @ptr mut out_text: [u8], cap: i32) -> i32 = "tc_sherpa_stt_transcribe"
+    fn stt_close() = "tc_sherpa_stt_close"
 }
 
 shareable extern service WinAudioSys {
@@ -28,6 +42,7 @@ shareable extern service WinAudioSys {
     fn mic_open(source_name: std.ffi.CStr, sample_rate: i32) -> i32 = "tc_winaudio_mic_open"
     fn mic_read_f32(@ptr mut dst: [f32], cap: i32) -> i32 = "tc_winaudio_mic_read_f32"
     fn mic_close() -> i32 = "tc_winaudio_mic_close"
+    fn idle_ms() -> i64 = "tc_win_idle_ms"
 }
 
 pub fn kokoro_speaker_id(voice_id: str) -> i32 {
@@ -70,12 +85,106 @@ pub fn kokoro_speaker_id(voice_id: str) -> i32 {
         "ef_dora" => 28
         "em_alex" => 29
         "ff_siwis" => 30
+        "hf_alpha" => 31
+        "hf_beta" => 32
+        "hm_omega" => 33
+        "hm_psi" => 34
+        "if_sara" => 35
+        "im_nicola" => 36
+        "jf_alpha" => 37
+        "jf_gongitsune" => 38
+        "jf_nezumi" => 39
+        "jf_tebukuro" => 40
+        "jm_kumo" => 41
+        "pf_dora" => 42
+        "pm_alex" => 43
+        "pm_santa" => 44
+        "zf_xiaobei" => 45
+        "zf_xiaoni" => 46
+        "zf_xiaoxiao" => 47
+        "zf_xiaoyi" => 48
+        "zm_yunjian" => 49
+        "zm_yunxi" => 50
+        "zm_yunxia" => 51
+        "zm_yunyang" => 52
+        "em_santa" => 53
         _ => 3
     }
 }
 
+pub fn voice_family_and_sid(voice_id: str) -> (str, i32) {
+    let bare = std.text.ascii_lower_str(voice_id.trim())
+    if (bare.starts_with("supertonic:")) {
+        let v = bare[11..bare.len()].clone()
+        let sid: i32 = match (v) {
+            "f1" => 0, "f2" => 1, "f3" => 2, "f4" => 3, "f5" => 4
+            "m1" => 5, "m2" => 6, "m3" => 7, "m4" => 8, "m5" => 9
+            _ => 0
+        }
+        return ("supertonic", sid)
+    }
+    if (bare.starts_with("st_")) {
+        let v = bare[3..bare.len()].clone()
+        let sid: i32 = match (v) {
+            "f1" => 0, "f2" => 1, "f3" => 2, "f4" => 3, "f5" => 4
+            "m1" => 5, "m2" => 6, "m3" => 7, "m4" => 8, "m5" => 9
+            _ => 0
+        }
+        return ("supertonic", sid)
+    }
+    if (bare.starts_with("kitten_mini:")) {
+        let v = bare[12..bare.len()].clone()
+        let sid: i32 = match (v) {
+            "m2" => 0, "f1" => 1, "m1" => 2, "f2" => 3
+            "m3" => 4, "f3" => 5, "m4" => 6, "f4" => 7
+            _ => 1
+        }
+        return ("kitten_mini", sid)
+    }
+    if (bare.starts_with("kitten_nano:")) {
+        let v = bare[12..bare.len()].clone()
+        let sid: i32 = match (v) {
+            "m2" => 0, "f1" => 1, "m1" => 2, "f2" => 3
+            "m3" => 4, "f3" => 5, "m4" => 6, "f4" => 7
+            _ => 1
+        }
+        return ("kitten_nano", sid)
+    }
+    if (bare.starts_with("piper:")) {
+        let v = bare[6..bare.len()].clone()
+        let sid: i32 = if (v.starts_with("spk_")) {
+            (std.num.parse_u64(v[4..v.len()]) ?? 0u64).to_i32()
+        } else {
+            (std.num.parse_u64(v) ?? 0u64).to_i32()
+        }
+        return ("piper", sid)
+    }
+    ("kokoro", kokoro_speaker_id(voice_id))
+}
+
 pub fn try_init_local(num_threads: i32) -> bool needs { SherpaSys } {
     SherpaSys.init(num_threads) != 0
+}
+
+pub fn try_init_local_family(family: str, num_threads: i32) -> bool needs { SherpaSys } {
+    provide { std.mem.Arena } {
+        let cf = std.ffi.CStr.from_str(family) catch { _ => return false }
+        SherpaSys.init_family(cf, num_threads) != 0
+    }
+}
+
+fn slice_to_str(sl: [u8]) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(sl.len())
+    for i in 0..sl.len() { b.push_byte(sl[i]) }
+    try { .Some(b.to_str()?) } catch { _ => .None }
+}
+
+pub fn local_provider() -> str needs { SherpaSys } {
+    let buf: Vec<u8> = Vec.filled(64, 0u8)
+    let dst = buf.items.slice_mut(0, 64)
+    let n = SherpaSys.provider(mut dst, 64)
+    if (n <= 0) { return "CPU" }
+    slice_to_str(buf.items.slice(0, n.to_u64())) ?? "CPU"
 }
 
 pub fn is_local_ready() -> bool needs { SherpaSys } {
@@ -85,6 +194,68 @@ pub fn is_local_ready() -> bool needs { SherpaSys } {
 pub fn shutdown_local() needs { SherpaSys } {
     SherpaSys.shutdown()
 }
+
+pub fn win_idle_ms() -> i64 needs { WinAudioSys } {
+    WinAudioSys.idle_ms()
+}
+
+pub fn vad_init(model_path: str, threshold: f32, min_silence_s: f32, min_speech_s: f32, max_speech_s: f32, sample_rate: i32, num_threads: i32) -> bool needs { SherpaSys } {
+    provide { std.mem.Arena } {
+        let mp = std.ffi.CStr.from_str(model_path) catch { _ => return false }
+        SherpaSys.vad_init(mp, threshold, min_silence_s, min_speech_s, max_speech_s, sample_rate, num_threads) != 0
+    }
+}
+
+pub fn vad_accept(samples: [f32]) -> bool needs { SherpaSys } {
+    if (samples.len() == 0) { return false }
+    SherpaSys.vad_accept(samples, samples.len().to_i32()) != 0
+}
+
+pub fn vad_is_speech() -> bool needs { SherpaSys } {
+    SherpaSys.vad_is_speech() != 0
+}
+
+pub fn vad_pop_segment() -> Option<Vec<f32>> needs { SherpaSys } {
+    let len = SherpaSys.vad_pop_len()
+    if (len <= 0) { return .None }
+    let n = len.to_u64()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let dst = out.items.slice_mut(0, n)
+    let got = SherpaSys.vad_take(mut dst, len)
+    if (got <= 0) { return .None }
+    .Some(out)
+}
+
+pub fn vad_flush() needs { SherpaSys } { let _ = SherpaSys.vad_flush() }
+pub fn vad_reset() needs { SherpaSys } { let _ = SherpaSys.vad_reset() }
+pub fn vad_close() needs { SherpaSys } { SherpaSys.vad_close() }
+
+pub fn stt_init(enc_path: str, dec_path: str, tok_path: str, num_threads: i32) -> bool needs { SherpaSys } {
+    provide { std.mem.Arena } {
+        let ep = std.ffi.CStr.from_str(enc_path) catch { _ => return false }
+        let dp = std.ffi.CStr.from_str(dec_path) catch { _ => return false }
+        let tp = std.ffi.CStr.from_str(tok_path) catch { _ => return false }
+        SherpaSys.stt_init(ep, dp, tp, num_threads) != 0
+    }
+}
+
+pub fn stt_is_ready() -> bool needs { SherpaSys } {
+    SherpaSys.stt_is_ready() != 0
+}
+
+pub fn stt_transcribe(samples: [f32], sample_rate: i32, lang: str) -> Option<str> needs { SherpaSys } {
+    if (samples.len() == 0 || SherpaSys.stt_is_ready() == 0) { return .None }
+    let out: Vec<u8> = Vec.filled(4096, 0u8)
+    let dst = out.items.slice_mut(0, 4096)
+    let n = provide { std.mem.Arena } {
+        let cl = std.ffi.CStr.from_str(lang) catch { _ => return .None }
+        SherpaSys.stt_transcribe(samples, samples.len().to_i32(), sample_rate, cl, mut dst, 4096)
+    }
+    if (n <= 0) { return .None }
+    slice_to_str(out.items.slice(0, n.to_u64()))
+}
+
+pub fn stt_close() needs { SherpaSys } { SherpaSys.stt_close() }
 
 // On WSLg, unsets WAYLAND_DISPLAY when DISPLAY is available so pkg/ui uses X11/XCB
 // and gets a full native Windows title bar, border, drag-to-move, and resize controls.
@@ -98,7 +269,7 @@ pub fn synth_local(text: str, voice_id: str, speed: f32) -> Option<(u32, Vec<f32
     if (SherpaSys.is_ready() == 0 || text.trim().is_empty()) {
         return .None
     }
-    let sid = kokoro_speaker_id(voice_id)
+    let (_, sid) = voice_family_and_sid(voice_id)
     let len = provide { std.mem.Arena } {
         let ctext = std.ffi.CStr.from_str(text) catch { _ => return .None }
         SherpaSys.synth_len(ctext, sid, speed)

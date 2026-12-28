@@ -90,11 +90,40 @@ pub struct WorkerInfo {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct CustomVoiceBlend {
+    pub id: str = ""
+    pub name: str = ""
+    pub family: str = "kokoro"
+    pub voice_a: str = "af_heart"
+    pub voice_b: str = "bm_george"
+    pub weight_b: f32 = 0.5
+    pub gender: str = ""
+    pub pitch: f32 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
 pub struct SynthesizeRemoteReq {
     pub text: str
     pub voice_id: str
     pub speed: f32 = 1.0
     pub stream: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SynthesizeRemoteBlendReq {
+    pub text: str
+    pub voice_id: str
+    pub speed: f32 = 1.0
+    pub stream: bool = false
+    pub blend: CustomVoiceBlend
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnsureModelsReq {
+    pub tts_models: Vec<str> = []
+    pub ensure_stt: bool = false
+    pub ensure_translate: bool = false
+    pub custom_blends: Vec<CustomVoiceBlend> = []
 }
 
 @derive(Eq, Show)
@@ -110,6 +139,7 @@ pub struct RemoteTtsCall {
     pub text: str
     pub voice_id: str = "af_heart"
     pub speed: f32 = 1.0
+    pub blend: Option<CustomVoiceBlend> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -248,13 +278,17 @@ pub fn fetch_worker_info(base_url: str, bearer_token: str) -> WorkerInfo needs {
 
 pub fn synthesize_remote(call: RemoteTtsCall) -> SynthesizedPcm needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.Malformed } {
     let url = "${normalize_base_url(call.base_url)}/v1/tts/synthesize"
-    let payload = SynthesizeRemoteReq {
-        text: call.text.clone()
-        voice_id: call.voice_id.clone()
-        speed: call.speed
-        stream: false
+    let req = match (call.blend) {
+        .Some(b) => {
+            let vid = if (!b.id.is_empty()) { b.id.clone() } else { "blend_${b.voice_a}_${b.voice_b}" }
+            http.ClientRequest.post(url).with_json(SynthesizeRemoteBlendReq {
+                text: call.text.clone(), voice_id: vid, speed: call.speed, stream: false, blend: b.clone()
+            })
+        }
+        .None => http.ClientRequest.post(url).with_json(SynthesizeRemoteReq {
+            text: call.text.clone(), voice_id: call.voice_id.clone(), speed: call.speed, stream: false
+        })
     }
-    let req = http.ClientRequest.post(url).with_json(payload)
     let authed = if (!call.bearer_token.trim().is_empty()) {
         req.with_bearer(call.bearer_token.trim())?
     } else {
@@ -263,6 +297,51 @@ pub fn synthesize_remote(call: RemoteTtsCall) -> SynthesizedPcm needs { http.Cli
     let resp = http.Client.execute(authed)?.filter_status_ok()?
     let raw = resp.bytes()
     decode_pcm_frame(raw)?
+}
+
+pub fn synthesize_remote_with_retry(
+    call: RemoteTtsCall,
+    stop_flag: std.sync.Atomic<bool>,
+    max_retries: u64,
+) -> Result<SynthesizedPcm, str> needs { http.Client, std.sys.Clock } {
+    let attempts = if (max_retries == 0) { 1u64 } else { max_retries }
+    let i: u64 = 0
+    while (i < attempts && !stop_flag.load(.Relaxed)) {
+        let res: Result<SynthesizedPcm, i32> = try {
+            .Ok(synthesize_remote(call.clone())?)
+        } catch {
+            http.ClientError.Response { status, .. } => .Err(status.to_i32())
+            _ => .Err(-1)
+        }
+        match (res) {
+            .Ok(pcm) => return .Ok(pcm)
+            .Err(st) => {
+                if (st == 503 && i + 1 < attempts && !stop_flag.load(.Relaxed)) {
+                    std.sys.Clock.sleep(std.time.millis(1500))
+                    i += 1
+                    continue
+                }
+                return .Err("remote TTS failed (status ${st})")
+            }
+        }
+    }
+    .Err("remote TTS aborted")
+}
+
+pub fn ensure_models_remote(
+    base_url: str,
+    bearer_token: str,
+    payload: EnsureModelsReq,
+) -> bool needs { http.Client } {
+    let url = "${normalize_base_url(base_url)}/v1/models/ensure"
+    try {
+        let req = http.ClientRequest.post(url).with_json(payload)
+        let authed = if (!bearer_token.trim().is_empty()) { req.with_bearer(bearer_token.trim())? } else { req }
+        let _ = http.Client.execute(authed)?.filter_status_ok()?
+        true
+    } catch {
+        _ => false
+    }
 }
 
 pub fn translate_remote(call: RemoteTranslateCall) -> RemoteTranslateResp needs { http.Client } fails { http.ClientError, http.InvalidHeader } {

@@ -1,0 +1,328 @@
+namespace tc_models
+
+// SHA-256 verified local model downloader & manager for TownCrier (Blood):
+// - TTS families: kokoro, supertonic, kitten_mini, kitten_nano, piper (pkg/tts/model_manager.go)
+// - STT models: silero_vad, whisper_turbo, whisper_small, whisper_base, whisper_tiny (pkg/stt/engine.go)
+// - Uses tc_tls streaming HTTPS downloads (zero RAM blowup) + std.crypto.Sha256 fail-closed verification
+//   + native `tar -xjf` extraction via tc_proc (built into Linux and Windows 10/11).
+
+@derive(Eq, Show)
+pub struct TtsModelSpec {
+    pub id: str
+    pub display_name: str
+    pub subdir: str
+    pub archive_url: str
+    pub approx_mb: i64
+    pub expected_sha256: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SttModelSpec {
+    pub id: str
+    pub display_name: str
+    pub ggml_file: str
+    pub ggml_url: str
+    pub ggml_sha256: str
+    pub approx_mb: i64
+    pub onnx_prefix: str
+}
+
+pub const SILERO_VAD_URL: str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+pub const SILERO_VAD_SHA256: str = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+pub const SILERO_VAD_BYTES: i64 = 643854
+
+pub fn tts_model_specs() -> Vec<TtsModelSpec> {
+    [
+        TtsModelSpec {
+            id: "kokoro"
+            display_name: "Kokoro-82M INT8 (~126 MB)"
+            subdir: "kokoro-en"
+            archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2"
+            approx_mb: 126
+        }
+        TtsModelSpec {
+            id: "supertonic"
+            display_name: "Supertonic INT8 (~81 MB)"
+            subdir: "supertonic"
+            archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-tts-int8-2026-03-06.tar.bz2"
+            approx_mb: 81
+        }
+        TtsModelSpec {
+            id: "kitten_mini"
+            display_name: "Kitten v0.8 Mini (~64 MB)"
+            subdir: "kitten-mini"
+            archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-mini-en-v0_8.tar.bz2"
+            approx_mb: 64
+        }
+        TtsModelSpec {
+            id: "kitten_nano"
+            display_name: "Kitten v0.8 Nano INT8 (~30 MB)"
+            subdir: "kitten-nano"
+            archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_8-int8.tar.bz2"
+            approx_mb: 30
+        }
+        TtsModelSpec {
+            id: "piper"
+            display_name: "Piper LibriTTS-High INT8 (~35 MB)"
+            subdir: "piper"
+            archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-libritts-high-int8.tar.bz2"
+            approx_mb: 35
+        }
+    ]
+}
+
+pub fn stt_model_specs() -> Vec<SttModelSpec> {
+    [
+        SttModelSpec {
+            id: "whisper_turbo"
+            display_name: "Whisper Large-v3-Turbo Q5_0 (~547 MB)"
+            ggml_file: "ggml-large-v3-turbo-q5_0.bin"
+            ggml_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+            ggml_sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+            approx_mb: 547
+            onnx_prefix: "turbo"
+        }
+        SttModelSpec {
+            id: "whisper_small"
+            display_name: "Whisper Small Q5_1 (~181 MB)"
+            ggml_file: "ggml-small-q5_1.bin"
+            ggml_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
+            ggml_sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
+            approx_mb: 181
+            onnx_prefix: "small"
+        }
+        SttModelSpec {
+            id: "whisper_base"
+            display_name: "Whisper Base Q5_1 (~57 MB)"
+            ggml_file: "ggml-base-q5_1.bin"
+            ggml_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin"
+            ggml_sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
+            approx_mb: 57
+            onnx_prefix: "base"
+        }
+        SttModelSpec {
+            id: "whisper_tiny"
+            display_name: "Whisper Tiny Q5_1 (~31 MB)"
+            ggml_file: "ggml-tiny-q5_1.bin"
+            ggml_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin"
+            ggml_sha256: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"
+            approx_mb: 31
+            onnx_prefix: "tiny"
+        }
+    ]
+}
+
+pub fn find_tts_spec(id: str) -> Option<TtsModelSpec> {
+    let low = std.text.ascii_lower_str(id.trim())
+    for s in tts_model_specs() {
+        if (s.id == low) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn find_stt_spec(id: str) -> Option<SttModelSpec> {
+    let low = std.text.ascii_lower_str(id.trim())
+    for s in stt_model_specs() {
+        if (s.id == low) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn default_models_root() -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("TOWNCRIER_MODELS_DIR") is .Some(d)) {
+        if (!d.trim().is_empty()) { return d.trim() }
+    }
+    if (std.sys.Env.var("LOCALAPPDATA") is .Some(la)) {
+        if (!la.trim().is_empty()) { return "${la}/com.github.mrpoundsign.towncrier/models" }
+    }
+    let home = if (std.sys.Env.var("HOME") is .Some(h)) { h } else { "." }
+    "${home}/.cache/com.github.mrpoundsign.towncrier/models"
+}
+
+pub fn stt_dir(models_root: str) -> str {
+    "${models_root}/stt"
+}
+
+pub fn silero_vad_path(models_root: str) -> str {
+    "${models_root}/stt/silero_vad.onnx"
+}
+
+pub fn whisper_ggml_path(models_root: str, family: str) -> str {
+    let .Some(spec) = find_stt_spec(family) else { return "" }
+    "${models_root}/stt/${spec.id}/${spec.ggml_file}"
+}
+
+pub fn whisper_onnx_paths(models_root: str, family: str) -> Option<(str, str, str)> {
+    let .Some(spec) = find_stt_spec(family) else { return .None }
+    let d = "${models_root}/stt/${spec.id}"
+    let enc = "${d}/${spec.onnx_prefix}-encoder.int8.onnx"
+    let dec = "${d}/${spec.onnx_prefix}-decoder.int8.onnx"
+    let tok = "${d}/${spec.onnx_prefix}-tokens.txt"
+    .Some((enc, dec, tok))
+}
+
+pub fn is_vad_installed(models_root: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(silero_vad_path(models_root)) catch { _ => false }
+}
+
+pub fn is_stt_ggml_installed(models_root: str, family: str) -> bool needs { std.sys.Fs } {
+    let p = whisper_ggml_path(models_root, family)
+    if (p.is_empty()) { return false }
+    std.sys.Fs.exists(p) catch { _ => false }
+}
+
+pub fn is_tts_family_installed(models_root: str, family: str) -> bool needs { std.sys.Fs } {
+    let .Some(spec) = find_tts_spec(family) else { return false }
+    let d = "${models_root}/${spec.subdir}"
+    let probe = match (spec.id) {
+        "kokoro" => "${d}/voices.bin"
+        "supertonic" => "${d}/voice.bin"
+        "kitten_mini" => "${d}/voices.bin"
+        "kitten_nano" => "${d}/voices.bin"
+        "piper" => "${d}/en_US-libritts-high.onnx"
+        _ => "${d}/tokens.txt"
+    }
+    std.sys.Fs.exists(probe) catch { _ => false }
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    if (n < 10u8) { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+pub fn bytes_to_hex(digest: [u8; 32]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let v = digest[i]
+        b.push_byte(hex_nibble(v >> 4))
+        b.push_byte(hex_nibble(v & 0x0Fu8))
+    }
+    b.to_str() ?? ""
+}
+
+pub fn sha256_bytes_hex(data: [u8]) -> str {
+    bytes_to_hex(std.crypto.sha256(data))
+}
+
+/// Computes streaming SHA-256 of a file using bounded memory.
+pub fn sha256_file_hex(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        _ => return .Err("failed to open ${path}")
+    }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf) catch {
+            _ => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("read failed for ${path}")
+            }
+        }
+        if (n == 0) { break }
+        h.update(buf.view_of())
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .Ok(bytes_to_hex(h.finish()))
+}
+
+/// Verifies a file's SHA-256 matches `expected_hex` (case-insensitive). Fail-closed on mismatch.
+pub fn verify_file_sha256(path: str, expected_hex: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let exp = std.text.ascii_lower_str(expected_hex.trim())
+    if (exp.is_empty()) { return .Ok(true) }
+    let got = match (sha256_file_hex(path)) {
+        .Ok(hx) => hx
+        .Err(e) => return .Err(e)
+    }
+    if (got == exp) {
+        .Ok(true)
+    } else {
+        .Err("SHA-256 mismatch: expected ${exp}, got ${got}")
+    }
+}
+
+/// Downloads and SHA-256-verifies silero_vad.onnx into `<models_root>/stt/`.
+pub fn download_silero_vad(models_root: str, on_progress: |u64, i64| -> ()) -> Result<str, str> needs { tc_tls.TlsSys, std.sys.Fs } {
+    let dir = stt_dir(models_root)
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("mkdir failed: ${dir}") }
+    let dest = silero_vad_path(models_root)
+    let tmp = "${dest}.part"
+    if (tc_tls.https_download_to_file(SILERO_VAD_URL, tmp, 30000, on_progress) is .Err(e)) {
+        std.sys.Fs.remove(tmp) catch { _ => () }
+        return .Err(e)
+    }
+    if (verify_file_sha256(tmp, SILERO_VAD_SHA256) is .Err(e)) {
+        std.sys.Fs.remove(tmp) catch { _ => () }
+        return .Err(e)
+    }
+    std.sys.Fs.rename(tmp, dest) catch { _ => return .Err("rename failed: ${dest}") }
+    .Ok(dest)
+}
+
+/// Downloads and SHA-256-verifies a quantized GGML Whisper model for towncrier-whisper.
+pub fn download_whisper_ggml(
+    models_root: str,
+    family: str,
+    on_progress: |u64, i64| -> (),
+) -> Result<str, str> needs { tc_tls.TlsSys, std.sys.Fs } {
+    let .Some(spec) = find_stt_spec(family) else { return .Err("unknown STT family: ${family}") }
+    let dir = "${models_root}/stt/${spec.id}"
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("mkdir failed: ${dir}") }
+    let dest = "${dir}/${spec.ggml_file}"
+    let tmp = "${dest}.part"
+    if (tc_tls.https_download_to_file(spec.ggml_url, tmp, 60000, on_progress) is .Err(e)) {
+        std.sys.Fs.remove(tmp) catch { _ => () }
+        return .Err(e)
+    }
+    if (verify_file_sha256(tmp, spec.ggml_sha256) is .Err(e)) {
+        std.sys.Fs.remove(tmp) catch { _ => () }
+        return .Err(e)
+    }
+    std.sys.Fs.rename(tmp, dest) catch { _ => return .Err("rename failed: ${dest}") }
+    .Ok(dest)
+}
+
+/// Downloads a TTS `.tar.bz2` archive and extracts it via native `tar -xjf` (Linux & Windows 10/11).
+pub fn download_tts_family(
+    models_root: str,
+    family: str,
+    on_progress: |u64, i64| -> (),
+) -> Result<str, str> needs { tc_tls.TlsSys, tc_proc.ProcSys, std.sys.Fs } {
+    let .Some(spec) = find_tts_spec(family) else { return .Err("unknown TTS family: ${family}") }
+    std.sys.Fs.make_dir_all(models_root) catch { _ => return .Err("mkdir failed: ${models_root}") }
+    let tar_path = "${models_root}/${spec.id}.tar.bz2.part"
+    if (tc_tls.https_download_to_file(spec.archive_url, tar_path, 60000, on_progress) is .Err(e)) {
+        std.sys.Fs.remove(tar_path) catch { _ => () }
+        return .Err(e)
+    }
+    let target_dir = "${models_root}/${spec.subdir}"
+    std.sys.Fs.make_dir_all(target_dir) catch { _ => () }
+    let _ = tc_proc.run_capture("tar", ["-xjf", tar_path.clone(), "-C", target_dir.clone(), "--strip-components=1"], 4096, 180000)
+    std.sys.Fs.remove(tar_path) catch { _ => () }
+    if (is_tts_family_installed(models_root, spec.id)) {
+        .Ok(target_dir)
+    } else {
+        .Err("extracted archive missing expected files for ${spec.id}")
+    }
+}
+
+test "sha256_bytes_hex matches known vector and specs exist" {
+    let h = sha256_bytes_hex(std.bytes.of_str("hello").view_of())
+    assert h == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert find_tts_spec("kokoro") is .Some(_)
+    assert find_tts_spec("supertonic") is .Some(_)
+    assert find_tts_spec("piper") is .Some(_)
+    assert find_stt_spec("whisper_turbo") is .Some(_)
+    assert find_stt_spec("whisper_tiny") is .Some(_)
+}
+
+test "verify_file_sha256 passes on match and fails closed on mismatch" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/test.bin", std.bytes.of_str("hello"))?
+        let ok = verify_file_sha256("/test.bin", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        assert ok is .Ok(true)
+        let bad = verify_file_sha256("/test.bin", "0000000000000000000000000000000000000000000000000000000000000000")
+        assert bad is .Err(_)
+    }
+}

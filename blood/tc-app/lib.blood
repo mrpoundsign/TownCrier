@@ -32,11 +32,22 @@ pub fn Session.new() -> Session {
 // Processes an inbound normalized stream event end-to-end.
 // Returns true if the event was enqueued for speech.
 pub fn Session.handle_event(mut s: Session, move ev: tc_chat.Event, now_ms: i64) -> bool {
+    s.handle_event_opts(move ev, now_ms, false, "", false)
+}
+
+pub fn Session.handle_event_opts(
+    mut s: Session,
+    move ev: tc_chat.Event,
+    now_ms: i64,
+    skip_bot_cmd: bool,
+    broadcaster_name: str,
+    ignore_broadcaster: bool,
+) -> bool {
     s.processed_events += 1
 
     // 1. Known-bot filtering (allow paid/event messages through)
     if (s.config.bots.ignore_known_bots && !ev.is_paid_or_event()) {
-        if (s.bots.is_bot(ev.user_name, ev.is_bot_signal)) {
+        if (s.bots.is_bot_for_platform(ev.platform, ev.user_name, ev.is_bot_signal, broadcaster_name, ignore_broadcaster)) {
             s.ignored_bot_events += 1
             return false
         }
@@ -53,8 +64,8 @@ pub fn Session.handle_event(mut s: Session, move ev: tc_chat.Event, now_ms: i64)
         return false
     }
 
-    // 4. Bot command trigger check (!command)
-    if (ev.kind == .Message && ev.text.trim().starts_with("!")) {
+    // 4. Bot command trigger check (!command) — caller may set skip_bot_cmd to avoid double execution
+    if (!skip_bot_cmd && ev.kind == .Message && ev.text.trim().starts_with("!")) {
         let ran = try {
             s.bot_engine.match_and_run_command(ev.user_name, ev.text, now_ms)?
         } catch {
@@ -66,7 +77,11 @@ pub fn Session.handle_event(mut s: Session, move ev: tc_chat.Event, now_ms: i64)
             for spoken in s.bot_engine.spoken_outputs {
                 let _ = s.queue.enqueue(tc_queue.SpeechItem {
                     id: "bot-${s.processed_events}"
+                    platform: "bot"
+                    user: "Bot"
                     text: spoken.clone()
+                    spoken_prefix: ""
+                    clean_body: spoken.clone()
                     voice_id: s.config.base.global_chat_rules.default_voice.clone()
                     enqueued_at_ms: now_ms
                     priority: 0
@@ -83,7 +98,7 @@ pub fn Session.handle_event(mut s: Session, move ev: tc_chat.Event, now_ms: i64)
         return false
     }
 
-    // 5. Route speech (D42 rules + sanitizer + coalescing + spatial seat)
+    // 5. Route speech (D42 rules + sanitizer + 19+ alert templates + coalescing)
     let resolved = s.router.route(s.config.base, ev, now_ms)
     if (resolved.text.trim().is_empty()) {
         return false
@@ -91,9 +106,14 @@ pub fn Session.handle_event(mut s: Session, move ev: tc_chat.Event, now_ms: i64)
 
     // 6. Enqueue with priority (0 for paid/events, 1 for chat)
     let is_paid = ev.is_paid_or_event()
+    let disp_user = if (ev.display_name.is_empty()) { ev.user_name.clone() } else { ev.display_name.clone() }
     let enq = s.queue.enqueue(tc_queue.SpeechItem {
         id: if (ev.id.is_empty()) { "ev-${s.processed_events}" } else { ev.id.clone() }
+        platform: ev.platform.clone()
+        user: disp_user
         text: resolved.text
+        spoken_prefix: resolved.spoken_prefix
+        clean_body: resolved.clean_body
         voice_id: resolved.voice_id
         speed: resolved.speed
         enqueued_at_ms: now_ms

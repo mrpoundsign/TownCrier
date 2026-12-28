@@ -177,6 +177,9 @@ pub struct PlatformRow {
     pub speak_names: bool = true
     pub speak_emotes: bool = false
     pub speak_platform: bool = false
+    pub speak_names_mode: str = "global"
+    pub speak_emotes_mode: str = "global"
+    pub speak_platform_mode: str = "global"
 }
 
 @derive(Eq, Show)
@@ -304,6 +307,47 @@ pub enum DesktopMsg {
     TogglePlatformNames(u64)
     TogglePlatformEmotes(u64)
     TogglePlatformTag(u64)
+    CyclePlatformNamesMode(u64)
+    CyclePlatformEmotesMode(u64)
+    CyclePlatformTagMode(u64)
+    SetAutoIdleSec(f32)
+    SetOsIdleMs(i64)
+    ToggleIgnoreBroadcaster
+    SetNewAllowBot(str)
+    AddAllowBot
+    RemoveAllowBot(u64)
+    PickVoiceGenderFilter(u64)
+    ToggleFavoriteVoice
+    SetNewBlendName(str)
+    SaveCustomBlend
+    DeleteCustomBlend(u64)
+    TestSavedBlend(u64)
+    SyncRemoteModelsNow
+    DownloadTtsModel(str)
+    DownloadSttModel(str)
+    DownloadSileroVad
+    RefreshLocalModels
+    PickSttModelFamily(u64)
+    PickSttComputeDevice(u64)
+    SetSttCpuThreads(f32)
+    ToggleSttLocalFallback
+    ToggleTransUseLan
+    ToggleTransUseOllama
+    ToggleTransUseDeepl
+    ToggleTransUseGoogle
+    ToggleTransUseLibre
+    SetTransOllamaUrl(str)
+    SetTransOllamaModel(str)
+    SetTransLibreUrl(str)
+    SetDeeplApiKey(str)
+    SetGoogleApiKey(str)
+    SetLibreApiKey(str)
+    ToggleRevealDeeplKey
+    ToggleRevealGoogleKey
+    ToggleRevealLibreKey
+    ClearDeeplApiKey
+    ClearGoogleApiKey
+    ClearLibreApiKey
     SetNewBlockedWord(str)
     AddBlockedWord
     SetNewCustomBot(str)
@@ -499,6 +543,40 @@ pub struct DesktopState {
     pub stt_pause_idx: u64 = 1
     pub stt_spoken_langs: str = "en"
     pub stt_vocab_terms: str = ""
+    pub stt_model_family: str = "whisper_turbo"
+    pub stt_compute_device: str = "auto"
+    pub stt_cpu_threads: i64 = 0
+    pub stt_local_fallback: bool = true
+    pub tts_installed_models: Vec<str> = []
+    pub stt_installed_models: Vec<str> = []
+    pub vad_installed: bool = false
+    pub detected_gpus: Vec<str> = []
+    pub model_dl_status: str = ""
+    pub auto_idle_sec: i64 = 60
+    pub os_idle_ms: i64 = 0
+    pub speech_in_flight: bool = false
+    pub speech_in_flight_ticks: u64 = 0
+    pub ignore_broadcaster: bool = false
+    pub allow_bot_overrides: Vec<str> = []
+    pub new_allow_bot: str = ""
+    pub custom_blends: Vec<tc_remote.CustomVoiceBlend> = []
+    pub new_blend_name: str = ""
+    pub favorite_voices: Vec<str> = []
+    pub voice_gender_filter_idx: u64 = 0
+    pub trans_ollama_url: str = "http://127.0.0.1:11434"
+    pub trans_ollama_model: str = "gemma4:12b"
+    pub trans_libre_url: str = "http://127.0.0.1:5000"
+    pub trans_use_lan: bool = true
+    pub trans_use_ollama: bool = false
+    pub trans_use_deepl: bool = false
+    pub trans_use_google: bool = false
+    pub trans_use_libre: bool = false
+    pub deepl_api_key: str = ""
+    pub google_api_key: str = ""
+    pub libre_api_key: str = ""
+    pub reveal_deepl_key: bool = false
+    pub reveal_google_key: bool = false
+    pub reveal_libre_key: bool = false
     pub stt_status_state: str = "idle"
     pub stt_status_detail: str = "Idle (enable mic to listen)"
     pub stt_status_is_err: bool = false
@@ -654,24 +732,158 @@ pub fn voice_family_labels() -> Vec<str> {
     ["All", "Kokoro", "Supertonic", "Kitten", "Piper"]
 }
 
+pub fn voice_gender_labels() -> Vec<str> {
+    ["All", "Female", "Male", "Favorites"]
+}
+
+pub fn is_voice_favorite(s: DesktopState, v: str) -> bool {
+    let low = std.text.ascii_lower_str(v.trim())
+    for fv in s.favorite_voices {
+        if (std.text.ascii_lower_str(fv.trim()) == low) { return true }
+    }
+    false
+}
+
 pub fn filtered_voices(s: DesktopState) -> Vec<str> {
     let base = if (s.available_voices.len() > 0) { s.available_voices } else { voice_list() }
-    if (s.voice_family_filter_idx == 0) {
-        return base
-    }
     let out: Vec<str> = []
     for v in base {
         let vl = std.text.ascii_lower_str(v)
-        let keep = match (s.voice_family_filter_idx) {
-            1 => vl.starts_with("af") || vl.starts_with("am") || vl.starts_with("bf") || vl.starts_with("bm") || vl.starts_with("kokoro")
+        let fam_ok = match (s.voice_family_filter_idx) {
+            1 => vl.starts_with("af") || vl.starts_with("am") || vl.starts_with("bf") || vl.starts_with("bm") || vl.starts_with("ef") || vl.starts_with("em") || vl.starts_with("ff") || vl.starts_with("hf") || vl.starts_with("hm") || vl.starts_with("if") || vl.starts_with("im") || vl.starts_with("jf") || vl.starts_with("jm") || vl.starts_with("pf") || vl.starts_with("pm") || vl.starts_with("zf") || vl.starts_with("zm") || vl.starts_with("kokoro")
             2 => vl.starts_with("supertonic") || vl.starts_with("st_")
             3 => vl.starts_with("kitten")
             4 => vl.starts_with("piper")
             _ => true
         }
-        if (keep) { out.push(v.clone()) }
+        let gen_ok = match (s.voice_gender_filter_idx) {
+            1 => vl.starts_with("af") || vl.starts_with("bf") || vl.starts_with("ef") || vl.starts_with("ff") || vl.starts_with("hf") || vl.starts_with("if") || vl.starts_with("jf") || vl.starts_with("pf") || vl.starts_with("zf") || vl.contains(":f") || vl.contains("_f")
+            2 => vl.starts_with("am") || vl.starts_with("bm") || vl.starts_with("em") || vl.starts_with("hm") || vl.starts_with("im") || vl.starts_with("jm") || vl.starts_with("pm") || vl.starts_with("zm") || vl.contains(":m") || vl.contains("_m")
+            3 => is_voice_favorite(s, v)
+            _ => true
+        }
+        if (fam_ok && gen_ok) { out.push(v.clone()) }
     }
     if (out.len() == 0) { base } else { out }
+}
+
+pub fn stt_family_ids() -> Vec<str> {
+    ["whisper_turbo", "whisper_small", "whisper_base", "whisper_tiny"]
+}
+
+pub fn stt_compute_ids() -> Vec<str> {
+    ["auto", "dgpu", "igpu", "cpu"]
+}
+
+pub fn cycle_d42_mode(cur: str) -> str {
+    match (tc_config.normalize_bool_override(cur)) {
+        "global" => "on"
+        "on" => "off"
+        _ => "global"
+    }
+}
+
+pub fn d42_mode_label(mode: str) -> str {
+    match (tc_config.normalize_bool_override(mode)) {
+        "on" => "On"
+        "off" => "Off"
+        _ => "Global"
+    }
+}
+
+pub fn sync_platform_rules_to_session(mut s: DesktopState) {
+    s.session.config.base.global_chat_rules.max_duplicate_words = s.max_dup_words.to_i64()
+    s.session.config.base.global_chat_rules.strip_zalgo = s.session.config.safety.filter_zalgo
+    s.session.config.base.global_chat_rules.strip_ascii_art = s.session.config.safety.filter_ascii_art
+    s.session.router.coalesce_window_ms = (s.coalesce_sec * 1000.0).to_i64()
+    s.session.config.base.platforms.clear()
+    for p in s.platforms {
+        s.session.config.base.platforms.insert(p.id.clone(), tc_config.PlatformConfig {
+            enabled: p.connected
+            channel: p.channel.clone()
+            overrides: tc_config.PlatformOverrides {
+                override_rules: false
+                speak_names_mode: tc_config.normalize_bool_override(p.speak_names_mode)
+                speak_names: p.speak_names
+                speak_emotes_mode: tc_config.normalize_bool_override(p.speak_emotes_mode)
+                speak_emotes: p.speak_emotes
+                speak_platform_name_mode: tc_config.normalize_bool_override(p.speak_platform_mode)
+                speak_platform_name: p.speak_platform
+                voice: p.default_voice.clone()
+                speed: 0.0
+            }
+        })
+    }
+    s.session.config.base.viewers.clear()
+    for vw in s.viewers {
+        s.session.config.base.viewers.insert(std.text.ascii_lower_str(vw.user.trim()), tc_config.ViewerConfig {
+            voice: vw.voice.clone()
+            pitch: vw.pitch_st.to_f32()
+            muted: vw.muted
+        })
+    }
+}
+
+pub fn sync_bot_matcher(mut s: DesktopState) {
+    s.session.bots = tc_core_utils.BotMatcher.new(s.session.config.bots.custom_bots.view_of(), s.allow_bot_overrides.view_of())
+}
+
+pub fn emit_translate_providers(mut s: DesktopState) {
+    emit_cmd(mut s, .UpdateTranslateProviders {
+        routing_idx: s.trans_routing_idx
+        ollama_url: s.trans_ollama_url.clone()
+        ollama_model: s.trans_ollama_model.clone()
+        libre_url: s.trans_libre_url.clone()
+        use_lan: s.trans_use_lan
+        use_ollama: s.trans_use_ollama
+        use_deepl: s.trans_use_deepl
+        use_google: s.trans_use_google
+        use_libre: s.trans_use_libre
+        deepl_key: s.deepl_api_key.clone()
+        google_key: s.google_api_key.clone()
+        libre_key: s.libre_api_key.clone()
+    })
+}
+
+pub fn emit_stt_local_cfg(mut s: DesktopState) {
+    emit_cmd(mut s, .UpdateSttLocalConfig {
+        family: s.stt_model_family.clone()
+        compute_device: s.stt_compute_device.clone()
+        cpu_threads: s.stt_cpu_threads
+        local_fallback: s.stt_local_fallback
+    })
+}
+
+pub fn auto_idle_allows_speech(s: DesktopState) -> bool {
+    if (s.tts_mode == .AlwaysOff) { return false }
+    if (s.tts_mode == .AlwaysOn) { return true }
+    s.os_idle_ms >= s.auto_idle_sec * 1000
+}
+
+pub fn drain_speech_queue(mut s: DesktopState, now_ms: i64) {
+    if (s.speech_in_flight || s.session.queue.panicked || s.session.queue.paused) { return }
+    if (!auto_idle_allows_speech(s)) { return }
+    let .Some(item) = s.session.queue.dequeue_next(now_ms) else { return }
+    let eff_speed = s.session.queue.effective_speed(item.speed)
+    let pitch_st: i32 = if (item.pitch != 0.0) { item.pitch.to_i32() } else { s.default_pitch.to_i32() }
+    s.speech_in_flight = true
+    s.speech_in_flight_ticks = 0
+    s.session.ws_state.queue_depth = s.session.queue.depth().to_i64()
+    emit_cmd(mut s, .Speak {
+        id: item.id.clone()
+        platform: if (item.platform.is_empty()) { "twitch" } else { item.platform.clone() }
+        user: if (item.user.is_empty()) { "Chat" } else { item.user.clone() }
+        text: item.text.clone()
+        spoken_prefix: item.spoken_prefix.clone()
+        clean_body: item.clean_body.clone()
+        voice: if (item.voice_id.is_empty()) { active_default_voice(s) } else { item.voice_id.clone() }
+        speed: eff_speed
+        pitch_st: pitch_st
+        gain: 1.0
+        pan: 0.0
+        is_paid: item.is_paid_event
+        auto_translate: s.trans_enabled
+    })
 }
 
 pub fn active_default_voice(s: DesktopState) -> str {
@@ -766,6 +978,9 @@ fn default_platforms_from_cfg(cfg: DesktopPersistedConfig) -> Vec<PlatformRow> {
                 default_voice: p.default_voice.clone()
                 connected: false, status_text: "Disconnected"
                 speak_names: p.speak_names, speak_emotes: p.speak_emotes, speak_platform: p.speak_platform
+                speak_names_mode: tc_config.normalize_bool_override(p.speak_names_mode)
+                speak_emotes_mode: tc_config.normalize_bool_override(p.speak_emotes_mode)
+                speak_platform_mode: tc_config.normalize_bool_override(p.speak_platform_mode)
             })
         }
         return out
@@ -819,6 +1034,23 @@ pub fn DesktopState.live_init(
     s.stt_pause_idx = stt_pause_idx_for_ms(cfg.stt_phrase_pause_ms)
     s.stt_spoken_langs = if (cfg.stt_spoken_langs.is_empty()) { "en" } else { cfg.stt_spoken_langs.clone() }
     s.stt_vocab_terms = cfg.stt_vocab_terms.clone()
+    s.stt_model_family = if (cfg.stt_model_family.is_empty()) { "whisper_turbo" } else { cfg.stt_model_family.clone() }
+    s.stt_compute_device = if (cfg.stt_compute_device.is_empty()) { "auto" } else { cfg.stt_compute_device.clone() }
+    s.stt_cpu_threads = std.num.clamp<i64>(cfg.stt_cpu_threads, 0, 16)
+    s.stt_local_fallback = cfg.stt_local_fallback
+    s.auto_idle_sec = std.num.clamp<i64>(cfg.auto_idle_sec, 15, 600)
+    s.ignore_broadcaster = cfg.ignore_broadcaster
+    s.allow_bot_overrides = cfg.allow_bot_overrides.clone()
+    s.custom_blends = cfg.custom_blends.clone()
+    s.favorite_voices = cfg.favorite_voices.clone()
+    s.trans_ollama_url = if (cfg.trans_ollama_url.is_empty()) { "http://127.0.0.1:11434" } else { cfg.trans_ollama_url.clone() }
+    s.trans_ollama_model = if (cfg.trans_ollama_model.is_empty()) { "gemma4:12b" } else { cfg.trans_ollama_model.clone() }
+    s.trans_libre_url = if (cfg.trans_libre_url.is_empty()) { "http://127.0.0.1:5000" } else { cfg.trans_libre_url.clone() }
+    s.trans_use_lan = cfg.trans_use_lan
+    s.trans_use_ollama = cfg.trans_use_ollama
+    s.trans_use_deepl = cfg.trans_use_deepl
+    s.trans_use_google = cfg.trans_use_google
+    s.trans_use_libre = cfg.trans_use_libre
     s.obs_host = cfg.obs_host.clone()
     s.obs_port = cfg.obs_port
     s.obs_port_text = "${cfg.obs_port}"
@@ -853,6 +1085,8 @@ pub fn DesktopState.live_init(
     s.platforms = default_platforms_from_cfg(cfg)
     s.feed = saved_feed.clone()
     s.viewers = saved_viewers.clone()
+    sync_bot_matcher(mut s)
+    sync_platform_rules_to_session(mut s)
     for (k, val) in saved_vars {
         s.session.bot_engine.global_vars.insert(k.clone(), val.clone())
     }
@@ -971,6 +1205,9 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
             username: p.username.clone(), oauth_token: ""
             default_voice: p.default_voice.clone()
             speak_names: p.speak_names, speak_emotes: p.speak_emotes, speak_platform: p.speak_platform
+            speak_names_mode: tc_config.normalize_bool_override(p.speak_names_mode)
+            speak_emotes_mode: tc_config.normalize_bool_override(p.speak_emotes_mode)
+            speak_platform_mode: tc_config.normalize_bool_override(p.speak_platform_mode)
         })
     }
     let acts: Vec<PersistedAction> = []
@@ -1030,6 +1267,23 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
         stt_phrase_pause_ms: stt_pause_ms_for_idx(s.stt_pause_idx)
         stt_spoken_langs: s.stt_spoken_langs.clone()
         stt_vocab_terms: s.stt_vocab_terms.clone()
+        stt_model_family: s.stt_model_family.clone()
+        stt_compute_device: s.stt_compute_device.clone()
+        stt_cpu_threads: s.stt_cpu_threads
+        stt_local_fallback: s.stt_local_fallback
+        auto_idle_sec: s.auto_idle_sec
+        ignore_broadcaster: s.ignore_broadcaster
+        allow_bot_overrides: s.allow_bot_overrides.clone()
+        custom_blends: s.custom_blends.clone()
+        favorite_voices: s.favorite_voices.clone()
+        trans_ollama_url: s.trans_ollama_url.clone()
+        trans_ollama_model: s.trans_ollama_model.clone()
+        trans_libre_url: s.trans_libre_url.clone()
+        trans_use_lan: s.trans_use_lan
+        trans_use_ollama: s.trans_use_ollama
+        trans_use_deepl: s.trans_use_deepl
+        trans_use_google: s.trans_use_google
+        trans_use_libre: s.trans_use_libre
         twitch_channel: tw_ch
         twitch_username: tw_u
         twitch_oauth: ""
@@ -1154,46 +1408,58 @@ fn toast(mut s: DesktopState, msg: str, is_err: bool) {
 }
 
 fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: str) {
-    s.now_ms += 1500
     s.seq += 1
+    let now_ms = s.now_ms
     let plat = ev.platform.clone()
     let user = if (ev.display_name.is_empty()) { ev.user_name.clone() } else { ev.display_name.clone() }
     let txt = ev.text.clone()
-    let eid = "ev-${s.seq}"
+    let eid = if (ev.id.is_empty()) { "ev-${s.seq}" } else { ev.id.clone() }
     let paid = ev.is_paid_or_event()
 
     // Update REAL session totals from REAL platform events
     match (ev.kind) {
         .Cheer => s.total_bits += ev.amount.to_i64()
-        .Gift => s.total_diamonds += ev.amount.to_i64()
+        .Gift => s.total_diamonds += if (ev.amount > 0.0) { ev.amount.to_i64() } else { ev.count }
         .SuperChat => s.total_usd += ev.amount.to_i64()
         .Sub => s.total_subs += 1
+        .Resub => s.total_subs += 1
+        .GiftSub => s.total_subs += if (ev.count > 0) { ev.count } else { 1 }
         .Follow => s.total_follows += 1
         _ => ()
     }
 
-    // Check matching Bot Command FIRST (executes real side effects!)
-    let cmd_hit = try {
-        s.session.bot_engine.match_and_run_command(user, txt, s.now_ms)?
-    } catch {
-        _ => false
-    }
-    if (cmd_hit) {
-        dispatch_bot_effects(mut s)
+    // Check matching Bot Command ONCE (suppresses speaking raw !command text!)
+    if (ev.kind == .Message && txt.trim().starts_with("!")) {
+        let cmd_hit = try {
+            s.session.bot_engine.match_and_run_command(user, txt, now_ms)?
+        } catch {
+            _ => false
+        }
+        if (cmd_hit) {
+            dispatch_bot_effects(mut s)
+            let next_feed: Vec<FeedEntry> = [
+                FeedEntry {
+                    id: eid, time_str: time_str.clone(), platform: plat
+                    user: user, text: txt, badge: "CMD", voice: "bot", is_paid: false, status: "Command"
+                }
+            ]
+            for row in s.feed { next_feed.push(row.clone()) }
+            s.feed = next_feed
+            return
+        }
     }
 
-    // Resolve voice: Viewer Override -> Platform Override -> Global Default
-    let voice = active_default_voice(s)
-    let pitch_st: i32 = s.default_pitch.to_i32()
-    let speak_names = s.session.config.base.global_chat_rules.speak_names
+    // Resolve voice preview for feed row (Viewer Override -> Platform Override -> Global Default)
+    let voice_disp = active_default_voice(s)
+    let broadcaster = ""
     if (find_platform_idx(s, plat) is .Some(pi)) {
         if (!s.platforms[pi].default_voice.is_empty()) {
-            voice = s.platforms[pi].default_voice.clone()
+            voice_disp = s.platforms[pi].default_voice.clone()
         }
-        speak_names = s.platforms[pi].speak_names
+        broadcaster = s.platforms[pi].channel.clone()
     }
 
-    // Auto-upsert viewer into SQLite & check mute/voice/pitch override
+    // Auto-upsert viewer into SQLite WITHOUT auto-pinning first-time viewers (voice = "")!
     let found_idx: Option<u64> = .None
     for i in 0..s.viewers.len() {
         if (std.text.ascii_lower_str(s.viewers[i].user) == std.text.ascii_lower_str(user)) {
@@ -1205,12 +1471,11 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     if (found_idx is .Some(vi)) {
         s.viewers[vi].messages += 1
         is_muted = s.viewers[vi].muted
-        if (!s.viewers[vi].voice.is_empty()) { voice = s.viewers[vi].voice.clone() }
-        if (s.viewers[vi].pitch_st != 0) { pitch_st = s.viewers[vi].pitch_st }
+        if (!s.viewers[vi].voice.is_empty()) { voice_disp = s.viewers[vi].voice.clone() }
         emit_cmd(mut s, .UpsertViewer(s.viewers[vi].clone()))
     } else {
         let new_vw = ViewerRow {
-            user: user.clone(), platform: platform_label(plat), voice: voice.clone()
+            user: user.clone(), platform: platform_label(plat), voice: ""
             pitch_st: 0, muted: false, messages: 1
         }
         s.viewers.push(new_vw.clone())
@@ -1221,7 +1486,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         let next_feed: Vec<FeedEntry> = [
             FeedEntry {
                 id: eid, time_str: time_str.clone(), platform: plat
-                user: user, text: txt, badge: badge.clone(), voice: voice, is_paid: paid, status: "Muted"
+                user: user, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: "Muted"
             }
         ]
         for row in s.feed { next_feed.push(row.clone()) }
@@ -1229,39 +1494,25 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         return
     }
 
-    let accepted = s.session.handle_event(move ev, s.now_ms)
+    // Single live pipeline: SpeechRouter (sanitize + 19+ templates + D42) -> SpeechQueue -> drain_speech_queue!
+    sync_platform_rules_to_session(mut s)
+    let accepted = s.session.handle_event_opts(move ev, now_ms, true, broadcaster, s.ignore_broadcaster)
     let st = if (accepted) {
         "Queued"
     } else if (s.session.queue.panicked) {
         "Muted"
     } else {
-        "Bot Filtered"
-    }
-    if (accepted && s.is_live && s.tts_mode != .AlwaysOff) {
-        let spoken = if (speak_names) { "${user} says ${txt}" } else { txt.clone() }
-        let pan = if (s.session.config.spatial.enabled) { hash_pan_for_user(user) } else { 0.0 }
-        emit_cmd(mut s, .Speak {
-            id: eid.clone()
-            platform: plat.clone()
-            user: user.clone()
-            text: spoken
-            voice: voice.clone()
-            speed: s.default_speed
-            pitch_st: pitch_st
-            gain: 1.0
-            pan: pan
-            is_paid: paid
-            auto_translate: s.trans_enabled
-        })
+        "Filtered"
     }
     let next_feed: Vec<FeedEntry> = [
         FeedEntry {
             id: eid, time_str: time_str.clone(), platform: plat
-            user: user, text: txt, badge: badge.clone(), voice: voice, is_paid: paid, status: st
+            user: user, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: st
         }
     ]
     for row in s.feed { next_feed.push(row.clone()) }
     s.feed = next_feed
+    drain_speech_queue(mut s, now_ms)
 }
 
 pub fn linear_to_dbfs(amp: f32) -> f32 {
@@ -1359,12 +1610,15 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         }
         .SpeechFinished { id, interrupted } => {
             s.is_speaking = false
+            s.speech_in_flight = false
+            s.speech_in_flight_ticks = 0
             s.vu_level = 0.0
             s.speak_progress = if (interrupted) { 0.0 } else { 1.0 }
             let final_st = if (interrupted) { "Skipped" } else { "Spoken" }
             for i in 0..s.feed.len() {
                 if (s.feed[i].id == id) { s.feed[i].status = final_st.clone() }
             }
+            drain_speech_queue(mut s, s.now_ms)
         }
         .TranslationApplied { id, translated_text, src_lang, dst_lang } => {
             for i in 0..s.feed.len() {
@@ -1396,11 +1650,18 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             }
             toast(mut s, "${platform}: ${detail}", !connected && detail.contains("fail"))
         }
-        .IncomingChat { id, platform, user, text, badge, is_paid, time_str } => {
-            let kind = if (is_paid) { tc_chat.EventKind.SuperChat } else { tc_chat.EventKind.Message }
-            ingest_ev(mut s, tc_chat.Event {
-                id: id, platform: platform, kind: kind, user_name: user.clone(), display_name: user, text: text
-            }, badge, time_str)
+        .IncomingChat { ev, badge, time_str } => {
+            ingest_ev(mut s, move ev, badge, time_str)
+        }
+        .ModelDownloadProgress { id: _, status, done, ok } => {
+            s.model_dl_status = status.clone()
+            if (done) { toast(mut s, status, !ok) }
+        }
+        .LocalModelsStatus { vad_ok, stt_installed, tts_installed, gpus } => {
+            s.vad_installed = vad_ok
+            s.stt_installed_models = stt_installed
+            s.tts_installed_models = tts_installed
+            s.detected_gpus = gpus
         }
         .ObsStatus { connected, detail } => {
             s.obs_connected = connected
@@ -1644,10 +1905,15 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             toast(mut s, if (next_p) { "Speech paused" } else { "Speech resumed" }, false)
         }
         .SkipCurrent => {
+            s.speech_in_flight = false
+            s.speech_in_flight_ticks = 0
             emit_cmd(mut s, .SkipCurrent)
             toast(mut s, "Skipped current speech.", false)
+            drain_speech_queue(mut s, s.now_ms)
         }
         .ClearQueue => {
+            s.speech_in_flight = false
+            s.speech_in_flight_ticks = 0
             s.session.queue.events.clear()
             s.session.queue.chat.clear()
             emit_cmd(mut s, .ClearAudioQueue)
@@ -1687,6 +1953,17 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 if (s.toast_ttl_ticks == 0) {
                     s.toast_msg = ""
                 }
+            }
+            if (s.speech_in_flight) {
+                s.speech_in_flight_ticks += 1
+                // Safety watchdog (~25s) in case an audio job is dropped mid-flight
+                if (s.speech_in_flight_ticks > 750u64 && !s.is_speaking) {
+                    s.speech_in_flight = false
+                    s.speech_in_flight_ticks = 0
+                }
+            }
+            if (s.is_live && !s.speech_in_flight && s.session.queue.depth() > 0) {
+                drain_speech_queue(mut s, s.now_ms)
             }
             // Check real Bot Timers once every ~30 ticks (~1s)
             if (s.is_live && (s.tick_count % 30) == 0) {
@@ -2060,9 +2337,188 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
             }
         }
-        .TogglePlatformNames(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_names = !s.platforms[i].speak_names } }
-        .TogglePlatformEmotes(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_emotes = !s.platforms[i].speak_emotes } }
-        .TogglePlatformTag(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_platform = !s.platforms[i].speak_platform } }
+        .TogglePlatformNames(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_names = !s.platforms[i].speak_names; s.platforms[i].speak_names_mode = if (s.platforms[i].speak_names) { "on" } else { "off" }; mark_dirty(mut s) } }
+        .TogglePlatformEmotes(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_emotes = !s.platforms[i].speak_emotes; s.platforms[i].speak_emotes_mode = if (s.platforms[i].speak_emotes) { "on" } else { "off" }; mark_dirty(mut s) } }
+        .TogglePlatformTag(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_platform = !s.platforms[i].speak_platform; s.platforms[i].speak_platform_mode = if (s.platforms[i].speak_platform) { "on" } else { "off" }; mark_dirty(mut s) } }
+        .CyclePlatformNamesMode(i) => {
+            if (i < s.platforms.len()) {
+                let next = cycle_d42_mode(s.platforms[i].speak_names_mode)
+                s.platforms[i].speak_names_mode = next.clone()
+                if (next == "on") { s.platforms[i].speak_names = true } else if (next == "off") { s.platforms[i].speak_names = false }
+                sync_platform_rules_to_session(mut s)
+                mark_dirty(mut s)
+            }
+        }
+        .CyclePlatformEmotesMode(i) => {
+            if (i < s.platforms.len()) {
+                let next = cycle_d42_mode(s.platforms[i].speak_emotes_mode)
+                s.platforms[i].speak_emotes_mode = next.clone()
+                if (next == "on") { s.platforms[i].speak_emotes = true } else if (next == "off") { s.platforms[i].speak_emotes = false }
+                sync_platform_rules_to_session(mut s)
+                mark_dirty(mut s)
+            }
+        }
+        .CyclePlatformTagMode(i) => {
+            if (i < s.platforms.len()) {
+                let next = cycle_d42_mode(s.platforms[i].speak_platform_mode)
+                s.platforms[i].speak_platform_mode = next.clone()
+                if (next == "on") { s.platforms[i].speak_platform = true } else if (next == "off") { s.platforms[i].speak_platform = false }
+                sync_platform_rules_to_session(mut s)
+                mark_dirty(mut s)
+            }
+        }
+        .SetAutoIdleSec(v) => { s.auto_idle_sec = std.num.clamp<i64>(v.to_i64(), 15, 600); mark_dirty(mut s) }
+        .SetOsIdleMs(ms) => s.os_idle_ms = ms
+        .ToggleIgnoreBroadcaster => { s.ignore_broadcaster = !s.ignore_broadcaster; mark_dirty(mut s) }
+        .SetNewAllowBot(b) => s.new_allow_bot = b
+        .AddAllowBot => {
+            let b = s.new_allow_bot.trim()
+            if (!b.is_empty()) {
+                s.allow_bot_overrides.push(b)
+                s.new_allow_bot = ""
+                sync_bot_matcher(mut s)
+                mark_dirty(mut s)
+            }
+        }
+        .RemoveAllowBot(i) => {
+            if (i < s.allow_bot_overrides.len()) {
+                let kept: Vec<str> = []
+                for j in 0..s.allow_bot_overrides.len() {
+                    if (j != i) { kept.push(s.allow_bot_overrides[j].clone()) }
+                }
+                s.allow_bot_overrides = kept
+                sync_bot_matcher(mut s)
+                mark_dirty(mut s)
+            }
+        }
+        .PickVoiceGenderFilter(i) => s.voice_gender_filter_idx = i
+        .ToggleFavoriteVoice => {
+            let cur = active_default_voice(s)
+            if (is_voice_favorite(s, cur)) {
+                let kept: Vec<str> = []
+                let low = std.text.ascii_lower_str(cur)
+                for fv in s.favorite_voices {
+                    if (std.text.ascii_lower_str(fv) != low) { kept.push(fv.clone()) }
+                }
+                s.favorite_voices = kept
+                toast(mut s, "Removed ${cur} from favorites.", false)
+            } else {
+                s.favorite_voices.push(cur.clone())
+                toast(mut s, "Added ${cur} to favorites!", false)
+            }
+            mark_dirty(mut s)
+        }
+        .SetNewBlendName(nm) => s.new_blend_name = nm
+        .SaveCustomBlend => {
+            let nm = s.new_blend_name.trim()
+            let va = if (s.blend_a_voice.is_empty()) { "af_heart" } else { s.blend_a_voice.clone() }
+            let vb = if (s.blend_b_voice.is_empty()) { "bm_george" } else { s.blend_b_voice.clone() }
+            let label = if (nm.is_empty()) { "${va}+${vb}" } else { nm }
+            let (fam, _sid) = tc_sherpa.voice_family_and_sid(va)
+            s.seq += 1
+            s.custom_blends.push(tc_remote.CustomVoiceBlend {
+                id: "blend_${s.seq}_${va}_${vb}"
+                name: label.clone()
+                family: fam
+                voice_a: va, voice_b: vb, weight_b: s.blend_ratio
+            })
+            s.new_blend_name = ""
+            mark_dirty(mut s)
+            emit_cmd(mut s, .SyncRemoteModels { tts_models: ["kokoro"], custom_blends: s.custom_blends.clone() })
+            toast(mut s, "Saved custom blend '${label}'!", false)
+        }
+        .DeleteCustomBlend(i) => {
+            if (i < s.custom_blends.len()) {
+                let kept: Vec<tc_remote.CustomVoiceBlend> = []
+                for j in 0..s.custom_blends.len() {
+                    if (j != i) { kept.push(s.custom_blends[j].clone()) }
+                }
+                s.custom_blends = kept
+                mark_dirty(mut s)
+            }
+        }
+        .TestSavedBlend(i) => {
+            if (i < s.custom_blends.len()) {
+                let b = s.custom_blends[i].clone()
+                let txt = if (s.tts_test_text.trim().is_empty()) { "Testing saved blend ${b.name}." } else { s.tts_test_text.trim() }
+                s.seq += 1
+                emit_cmd(mut s, .Speak {
+                    id: "blend-saved-${s.seq}", platform: "twitch", user: b.name.clone(), text: txt
+                    voice: b.id.clone(), speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                    gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false, blend: .Some(b)
+                })
+            }
+        }
+        .SyncRemoteModelsNow => {
+            emit_cmd(mut s, .SyncRemoteModels { tts_models: ["kokoro"], custom_blends: s.custom_blends.clone() })
+        }
+        .DownloadTtsModel(fam) => {
+            s.model_dl_status = "Starting download: ${fam}..."
+            emit_cmd(mut s, .DownloadTtsModel(fam))
+        }
+        .DownloadSttModel(fam) => {
+            s.model_dl_status = "Starting download: ${fam}..."
+            emit_cmd(mut s, .DownloadSttModel(fam))
+        }
+        .DownloadSileroVad => {
+            s.model_dl_status = "Starting download: silero_vad.onnx..."
+            emit_cmd(mut s, .DownloadSileroVad)
+        }
+        .RefreshLocalModels => emit_cmd(mut s, .RefreshLocalModels)
+        .PickSttModelFamily(i) => {
+            let fams = stt_family_ids()
+            s.stt_model_family = fams[i % fams.len()].clone()
+            emit_stt_local_cfg(mut s)
+            mark_dirty(mut s)
+        }
+        .PickSttComputeDevice(i) => {
+            let devs = stt_compute_ids()
+            s.stt_compute_device = devs[i % devs.len()].clone()
+            emit_stt_local_cfg(mut s)
+            mark_dirty(mut s)
+        }
+        .SetSttCpuThreads(v) => {
+            s.stt_cpu_threads = std.num.clamp<i64>(v.to_i64(), 0, 16)
+            emit_stt_local_cfg(mut s)
+            mark_dirty(mut s)
+        }
+        .ToggleSttLocalFallback => {
+            s.stt_local_fallback = !s.stt_local_fallback
+            emit_stt_local_cfg(mut s)
+            mark_dirty(mut s)
+        }
+        .ToggleTransUseLan => { s.trans_use_lan = !s.trans_use_lan; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseOllama => { s.trans_use_ollama = !s.trans_use_ollama; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseDeepl => { s.trans_use_deepl = !s.trans_use_deepl; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseGoogle => { s.trans_use_google = !s.trans_use_google; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseLibre => { s.trans_use_libre = !s.trans_use_libre; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransOllamaUrl(u) => { s.trans_ollama_url = u; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransOllamaModel(m) => { s.trans_ollama_model = m; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransLibreUrl(u) => { s.trans_libre_url = u; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetDeeplApiKey(k) => {
+            s.deepl_api_key = k.clone()
+            if (!k.is_empty()) { s.reveal_deepl_key = true }
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_DEEPL_API_KEY, value: k })
+            emit_translate_providers(mut s)
+        }
+        .SetGoogleApiKey(k) => {
+            s.google_api_key = k.clone()
+            if (!k.is_empty()) { s.reveal_google_key = true }
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_GOOGLE_API_KEY, value: k })
+            emit_translate_providers(mut s)
+        }
+        .SetLibreApiKey(k) => {
+            s.libre_api_key = k.clone()
+            if (!k.is_empty()) { s.reveal_libre_key = true }
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_LIBRE_API_KEY, value: k })
+            emit_translate_providers(mut s)
+        }
+        .ToggleRevealDeeplKey => s.reveal_deepl_key = !s.reveal_deepl_key
+        .ToggleRevealGoogleKey => s.reveal_google_key = !s.reveal_google_key
+        .ToggleRevealLibreKey => s.reveal_libre_key = !s.reveal_libre_key
+        .ClearDeeplApiKey => { s.deepl_api_key = ""; s.reveal_deepl_key = false; emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_DEEPL_API_KEY, value: "" }); emit_translate_providers(mut s) }
+        .ClearGoogleApiKey => { s.google_api_key = ""; s.reveal_google_key = false; emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_GOOGLE_API_KEY, value: "" }); emit_translate_providers(mut s) }
+        .ClearLibreApiKey => { s.libre_api_key = ""; s.reveal_libre_key = false; emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_LIBRE_API_KEY, value: "" }); emit_translate_providers(mut s) }
         .SetNewBlockedWord(w) => s.new_blocked_word = w
         .AddBlockedWord => {
             let w = s.new_blocked_word.trim()
@@ -2407,16 +2863,19 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .TestBlendVoiceNow => {
             let va = if (s.blend_a_voice.is_empty()) { "af_heart" } else { s.blend_a_voice.clone() }
             let vb = if (s.blend_b_voice.is_empty()) { "bm_george" } else { s.blend_b_voice.clone() }
-            let bid = tc_tts.blend_voice_id([
-                tc_tts.BlendPart { voice_id: va, weight: 1.0 - s.blend_ratio }
-                tc_tts.BlendPart { voice_id: vb, weight: s.blend_ratio }
-            ])
+            let (fam, _sid) = tc_sherpa.voice_family_and_sid(va)
+            let blend = tc_remote.CustomVoiceBlend {
+                id: "preview_${va}_${vb}"
+                name: "Preview"
+                family: fam
+                voice_a: va, voice_b: vb, weight_b: s.blend_ratio
+            }
             let txt = if (s.tts_test_text.trim().is_empty()) { "Testing blended voice." } else { s.tts_test_text.trim() }
             s.seq += 1
             emit_cmd(mut s, .Speak {
                 id: "blend-test-${s.seq}", platform: "twitch", user: "BlendTest", text: txt
-                voice: bid, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
-                gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+                voice: blend.id.clone(), speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false, blend: .Some(blend)
             })
         }
         .SetObsHost(h) => s.obs_host = h
@@ -2529,4 +2988,51 @@ test "navigation, escape priority, and secret stripping regressions" {
     assert s.reveal_remote_bearer
     apply_msg(mut s, .ClearRemoteBearer, mut cmds)
     assert !s.reveal_remote_bearer && s.remote_bearer.is_empty()
+}
+
+test "phase 2 live speech pipeline: priority, auto-idle, no viewer auto-pin, D42 tri-state, bot suppression" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.now_ms = 10000
+    s.actions = [ActionItem { id: "so", name: "Shoutout", group: "Test", enabled: true, steps: [] }]
+    sync_bot_engine_from_state(mut s)
+    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "c1", trigger: "!so", action_id: "so" })
+
+    // 1. First-time viewer must NOT auto-pin voice
+    ingest_ev(mut s, tc_chat.Event { id: "m1", platform: "twitch", kind: .Message, user_name: "alice", display_name: "Alice", text: "hi chat" }, "", "12:00:00")
+    assert s.viewers.len() == 1 && s.viewers[0].voice.is_empty()
+    assert s.speech_in_flight
+
+    // 2. While speaking, paid SuperChat queues at priority 0 ahead of normal chat
+    ingest_ev(mut s, tc_chat.Event { id: "m2", platform: "twitch", kind: .Message, user_name: "bob", display_name: "Bob", text: "normal chat" }, "", "12:00:01")
+    ingest_ev(mut s, tc_chat.Event { id: "sc1", platform: "youtube", kind: .SuperChat, user_name: "carol", display_name: "Carol", text: "gg!", amount: 25.0, currency: "USD" }, "SUPER CHAT", "12:00:02")
+    assert s.total_usd == 25
+    assert s.session.queue.events.len() == 1 && s.session.queue.chat.len() == 1
+
+    // 3. !command suppresses raw chat speech
+    ingest_ev(mut s, tc_chat.Event { id: "c1e", platform: "twitch", kind: .Message, user_name: "mod", display_name: "Mod", text: "!so bob" }, "", "12:00:03")
+    assert s.session.queue.chat.len() == 1
+
+    // 4. Auto-Idle gates speech until os_idle_ms >= auto_idle_sec * 1000
+    s.tts_mode = .AutoIdle
+    s.auto_idle_sec = 60
+    s.os_idle_ms = 10000
+    assert !auto_idle_allows_speech(s)
+    s.os_idle_ms = 65000
+    assert auto_idle_allows_speech(s)
+
+    // 5. D42 tri-state cycling
+    assert cycle_d42_mode("global") == "on"
+    assert cycle_d42_mode("on") == "off"
+    assert cycle_d42_mode("off") == "global"
+
+    // 6. TestBlendVoiceNow emits structured CustomVoiceBlend
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.pending_cmds.clear()
+    apply_msg(mut s, .TestBlendVoiceNow, mut cmds)
+    assert s.pending_cmds.len() == 1
+    if (s.pending_cmds[0] is .Speak { blend: .Some(b), .. }) {
+        assert !b.voice_a.is_empty() && !b.voice_b.is_empty()
+    } else {
+        assert false
+    }
 }

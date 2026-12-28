@@ -96,7 +96,7 @@
   - Independent toggles with helper descriptions for **Whisper Speech Recognition**, **Live Subtitles (OBS CC)**, and **Bot Voice Commands**.
   - Phrase pause selector (`300 / 450 / 650 / 900 ms`), spoken language selector, custom vocabulary terms input, live STT status dot + decode latency ms, and recent transcript history list (last 10 items).
 - [x] **Mask secret fields** on Platforms (`twitch_oauth`) and Bot → OBS (`obs_password`) and add Remote Bearer Token masked input.
-- [ ] **Phase 1 Verification Gate**:
+- [x] **Phase 1 Verification Gate**:
   - [x] `cd blood && blood check && blood test` (0 failures — `102/102` passed).
   - [x] Run `--screenshot` and inspect `audio`, `stt`, `tts`, `platforms`, `dashboard`, `toast_overlay`, `bot`, `viewers`, `logs` PNGs with `read_file`.
   - [x] Run `--smoke`, `--smoke-runtime`, `--smoke-stt`, `--smoke-twitch steven_poole68` on Linux (`PASS`).
@@ -110,41 +110,41 @@
 *Goal: Stop bypassing `tc-chat`, `tc-queue`, `tc-tts`, and `tc-translate` live; make Dashboard totals, sanitization, queueing, local offline TTS & STT (`Silero VAD` + `towncrier-whisper` + `sherpa-onnx`), Voice Blender, Auto-Idle, and translation work for real.*
 
 ### P2.1 — Full Platform Events & Single Live `SpeechRouter` + `SpeechQueue` Pipeline
-- [ ] Carry full `tc_chat.Event` (`kind`, `amount`, `currency`, `emote_spans`, `roles`, `user_id`, `is_bot_signal`) inside `BackendEvent.IncomingChat` (`blood/tc-desktop/{runtime,main,state}.blood`).
-- [ ] Replace synthetic `s.now_ms += 1500` (`state.blood:1025`) with real clock `now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()`.
-- [ ] Route every accepted event through `tc_chat.SpeechRouter.route(...)` and pass the **sanitized** text/voice/speed into `s.session.queue` (removing the raw `txt` bypass at `state.blood:1105-1112`).
-- [ ] Drive TTS dispatch from `s.session.queue.dequeue_next(now_ms)` + `effective_speed(now_ms)` so priority-0 paid events jump chat, D30 30s staleness TTL drops stale chat, 1.3x fast catchup engages past depth 5, and Dashboard `Queue: N pending` / `NEXT UP` drain accurately.
-- [ ] Fix double bot-command execution (`state.blood:1046` vs `tc-app/lib.blood:56`) and suppress speaking raw `!command` text when a command matches.
-- [ ] Fix D42 tri-state inheritance (Global vs Override On / Override Off per platform) and wire `max_dup_words`, `coalesce_sec`, `filter_zalgo`, `filter_ascii_art`, `deduplicate_emotes`, `speak_emotes`, and `speak_platform_name` end-to-end.
-- [ ] Fix first-time viewer auto-pin (`state.blood:1084`): store `voice_id = ""` until the user explicitly sets a viewer override.
+- [x] Carry full `tc_chat.Event` (`kind`, `amount`, `currency`, `emote_spans`, `roles`, `user_id`, `is_bot_signal`) inside `BackendEvent.IncomingChat` (`blood/tc-desktop/{runtime,main,state}.blood`).
+- [x] Replace synthetic `s.now_ms += 1500` (`state.blood:1025`) with real clock `now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()`.
+- [x] Route every accepted event through `tc_chat.SpeechRouter.route(...)` and pass the **sanitized** text/voice/speed into `s.session.queue` (removing the raw `txt` bypass at `state.blood:1105-1112`).
+- [x] Drive TTS dispatch from `s.session.queue.dequeue_next(now_ms)` + `effective_speed(now_ms)` so priority-0 paid events jump chat, D30 30s staleness TTL drops stale chat, 1.3x fast catchup engages past depth 5, and Dashboard `Queue: N pending` / `NEXT UP` drain accurately.
+- [x] Fix double bot-command execution (`state.blood:1046` vs `tc-app/lib.blood:56`) and suppress speaking raw `!command` text when a command matches.
+- [x] Fix D42 tri-state inheritance (Global vs Override On / Override Off per platform) and wire `max_dup_words`, `coalesce_sec`, `filter_zalgo`, `filter_ascii_art`, `deduplicate_emotes`, `speak_emotes`, and `speak_platform_name` end-to-end.
+- [x] Fix first-time viewer auto-pin (`state.blood:1084`): store `voice_id = ""` until the user explicitly sets a viewer override.
 
 ### P2.2 — Alert Templates, 113-Entry Known Bots & Windows Auto-Idle
-- [ ] Port Go's 19+ alert templates (`sub`, `resub`, `gift_sub`, `cheer`, `raid`, `redemption`, `super_chat`, `super_sticker`, `gift`, `follow`, `watch_streak`, `charity_donation`, `announcement`) into `blood/tc-chat/router.blood` with `{var}` interpolation.
-- [ ] Expand `tc-core-utils` embedded known-bot matcher from 14 flat names to Go's platform-scoped 113 entries (`pkg/bots/known_bots.json`) + `allow_overrides` & `ignore_broadcaster` UI.
-- [ ] Add `tc_win_idle_ms()` (`GetLastInputInfo` in C bridge) and wire real `TTSMode.AutoIdle` timeout slider + active/idle countdown status pill on Dashboard.
+- [x] Port Go's 19+ alert templates (`sub`, `resub`, `gift_sub`, `cheer`, `raid`, `redemption`, `super_chat`, `super_sticker`, `gift`, `follow`, `watch_streak`, `charity_donation`, `announcement`) into `blood/tc-chat/router.blood` with `{var}` interpolation.
+- [x] Expand `tc-core-utils` embedded known-bot matcher from 14 flat names to Go's platform-scoped 113 entries (`pkg/bots/known_bots.json`) + `allow_overrides` & `ignore_broadcaster` UI.
+- [x] Add `tc_win_idle_ms()` (`GetLastInputInfo` in C bridge) and wire real `TTSMode.AutoIdle` timeout slider + active/idle countdown status pill on Dashboard.
 
 ### P2.3 — TTS Failover, Circuit Breaker, Clause Chunker & Full Kokoro SID Map
-- [ ] Wire `tc_remote.CircuitBreaker`, bearer token auth, HTTP `503` cold-load retry, and `/v1/models/ensure` into `blood/tc-remote/lib.blood` and `runtime.blood`.
-- [ ] Fix mid-stream failover (`runtime.blood:604-693`): lazily call `tc_sherpa.try_init_local()` when LAN fails and unload/reclaim once LAN recovers; report real backend (`DirectML` vs `CPU`) instead of hardcoded `"(CPU)"`.
-- [ ] Map all 54 Kokoro v1.0 voices in `blood/tc-sherpa/lib.blood:33-72` (adding `hf_*`, `hm_*`, `if_*`, `im_*`, `jf_*`, `jm_*`, `pf_*`, `pm_*`, `zf_*`, `zm_*`, `em_santa`).
-- [ ] Wire `tc_tts.chunk_clauses` + `clean_espeak_stray_dots` into `run_tts_worker`.
+- [x] Wire `tc_remote.CircuitBreaker`, bearer token auth, HTTP `503` cold-load retry, and `/v1/models/ensure` into `blood/tc-remote/lib.blood` and `runtime.blood`.
+- [x] Fix mid-stream failover (`runtime.blood:604-693`): lazily call `tc_sherpa.try_init_local()` when LAN fails and unload/reclaim once LAN recovers; report real backend (`DirectML` vs `CPU`) instead of hardcoded `"(CPU)"`.
+- [x] Map all 54 Kokoro v1.0 voices in `blood/tc-sherpa/lib.blood:33-72` (adding `hf_*`, `hm_*`, `if_*`, `im_*`, `jf_*`, `jm_*`, `pf_*`, `pm_*`, `zf_*`, `zm_*`, `em_santa`).
+- [x] Wire `tc_tts.chunk_clauses` + `clean_espeak_stray_dots` into `run_tts_worker`.
 
 ### P2.4 — Real Voice Blender, Saved Blends, Searchable Voice Picker & Multi-Family Local TTS
-- [ ] Update `SynthesizeRemoteReq` in `blood/tc-remote/lib.blood` to send Go's `blend` JSON struct for transient blend previews & saved blends; persist named custom blends & voice favorites in `blood-config.json`.
-- [ ] Upgrade `Settings → TTS & Voice Blender` using `tc_kit.dropdown_search` so all 89 LAN voices are searchable, filterable by family/gender, and assignable cleanly as default or saved blend.
-- [ ] Add multi-family local `sherpa-onnx` loading (`Supertonic`, `Kitten`, `Piper`, alongside `Kokoro`) in `blood/tc-sherpa/sherpa_bridge.c` + SHA-256 verified local TTS model downloader/manager UI so offline TTS works standalone.
+- [x] Update `SynthesizeRemoteReq` in `blood/tc-remote/lib.blood` to send Go's `blend` JSON struct for transient blend previews & saved blends; persist named custom blends & voice favorites in `blood-config.json`.
+- [x] Upgrade `Settings → TTS & Voice Blender` using `tc_kit.dropdown_search` so all 89 LAN voices are searchable, filterable by family/gender, and assignable cleanly as default or saved blend.
+- [x] Add multi-family local `sherpa-onnx` loading (`Supertonic`, `Kitten`, `Piper`, alongside `Kokoro`) in `blood/tc-sherpa/sherpa_bridge.c` + SHA-256 verified local TTS model downloader/manager UI so offline TTS works standalone.
 
 ### P2.5 — Fix Translation Pipeline, Direct Providers & 2-Tier Cache
-- [ ] Detect language and translate sanitized message text *before* prepending `"${user} says "`.
-- [ ] Fix SQLite ordering in `blood/tc-desktop/runtime.blood:727-761`: insert row before updating `spoken_text`, or pass `translated_text` directly into `append_event_to_db`.
-- [ ] Wire `tc_translate.TranslationCache` (L1 LRU + L2 frequency-gated disk JSON).
-- [ ] Wire direct `Ollama`, `DeepL`, `Google`, and `LibreTranslate` providers with working `Priority` / `Round-Robin` routing and `tc-secrets` API keys.
+- [x] Detect language and translate sanitized message text *before* prepending `"${user} says "`.
+- [x] Fix SQLite ordering in `blood/tc-desktop/runtime.blood:727-761`: insert row before updating `spoken_text`, or pass `translated_text` directly into `append_event_to_db`.
+- [x] Wire `tc_translate.TranslationCache` (L1 LRU + L2 frequency-gated disk JSON).
+- [x] Wire direct `Ollama`, `DeepL`, `Google`, and `LibreTranslate` providers with working `Priority` / `Round-Robin` routing and `tc-secrets` API keys.
 
 ### P2.6 — Local Offline STT (`Silero VAD`, `towncrier-whisper`, `sherpa-onnx` Fallback & Failover)
-- [ ] Extend `blood/tc-sherpa/sherpa_bridge.c` + `blood/tc-sherpa/lib.blood` to wrap `SherpaOnnxVoiceActivityDetector` (**Silero VAD**) and `OfflineWhisper` ONNX INT8 CPU engine (`sherpa-onnx-c-api` `dlopen`).
-- [ ] Implement `blood/tc-stt/whisper_cpp.blood` speaking Go's exact `TCWS` (`0x54435753`) / `TCW2` (`0x54435732`) binary stdio protocol (`pkg/stt/whisper_cpp.go`) to spawn `towncrier-whisper.exe` (Vulkan dGPU / iGPU / CPU GGML Whisper).
-- [ ] Add Vulkan GPU adapter enumeration, CPU thread cap selector, and SHA-256 verified STT model downloader/manager (`silero_vad.onnx`, `whisper_tiny`, `whisper_base`, `whisper_small`, `whisper_turbo` GGML & ONNX).
-- [ ] Wire automatic `LAN ↔ Local` STT failover (prefer LAN when healthy, fall back cleanly to `towncrier-whisper` / `sherpa-onnx` CPU when offline) and add UI compute-device / model-download controls under `Speech & Subtitles`; add Phase 2 tests and pass full Linux/Windows gate.
+- [x] Extend `blood/tc-sherpa/sherpa_bridge.c` + `blood/tc-sherpa/lib.blood` to wrap `SherpaOnnxVoiceActivityDetector` (**Silero VAD**) and `OfflineWhisper` ONNX INT8 CPU engine (`sherpa-onnx-c-api` `dlopen`).
+- [x] Implement `blood/tc-stt/whisper_cpp.blood` speaking Go's exact `TCWS` (`0x54435753`) / `TCW2` (`0x54435732`) binary stdio protocol (`pkg/stt/whisper_cpp.go`) to spawn `towncrier-whisper.exe` (Vulkan dGPU / iGPU / CPU GGML Whisper).
+- [x] Add Vulkan GPU adapter enumeration, CPU thread cap selector, and SHA-256 verified STT model downloader/manager (`silero_vad.onnx`, `whisper_tiny`, `whisper_base`, `whisper_small`, `whisper_turbo` GGML & ONNX).
+- [x] Wire automatic `LAN ↔ Local` STT failover (prefer LAN when healthy, fall back cleanly to `towncrier-whisper` / `sherpa-onnx` CPU when offline) and add UI compute-device / model-download controls under `Speech & Subtitles`; add Phase 2 tests and pass full Linux/Windows gate.
 
 ---
 

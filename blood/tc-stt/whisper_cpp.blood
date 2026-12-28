@@ -1,0 +1,312 @@
+namespace tc_stt
+
+// Local towncrier-whisper subprocess engine speaking Go's exact TCWS/TCW2 binary stdio protocol
+// (`pkg/stt/whisper_cpp.go`) over reusable blood/tc-proc/.
+// Supports Vulkan dGPU/iGPU adapter pinning (GGML_VK_VISIBLE_DEVICES) + automatic CPU fallback.
+
+pub const WHISPER_MAGIC_V1: u32 = 0x54435753u32 // "TCWS"
+pub const WHISPER_MAGIC_V2: u32 = 0x54435732u32 // "TCW2"
+pub const MAX_HELPER_JSON_BYTES: u32 = 4194304u32
+
+@derive(Eq, Show)
+pub struct HelperFrameResp {
+    pub ok: bool = false
+    pub ready: bool = false
+    pub prompt_v2: bool = false
+    pub provider: str = ""
+    pub text: str = ""
+    pub lang: str = ""
+    pub decode_ms: i64 = 0
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WhisperGpuDevice {
+    pub vk_index: i32 = -1
+    pub gpu_index: i32 = 0
+    pub name: str = ""
+    pub is_discrete: bool = false
+}
+
+fn read_u32_le_buf(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() |
+        (buf[off + 1].to_u32() << 8) |
+        (buf[off + 2].to_u32() << 16) |
+        (buf[off + 3].to_u32() << 24)
+}
+
+pub fn resample_linear_mono(samples: [f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if (src_rate == 0 || dst_rate == 0 || src_rate == dst_rate || samples.len() == 0) {
+        let copy: Vec<f32> = Vec.with_capacity(samples.len())
+        for s in samples { copy.push(s) }
+        return copy
+    }
+    let out_len = (samples.len() * dst_rate.to_u64()) / src_rate.to_u64()
+    if (out_len == 0) { return [] }
+    let out: Vec<f32> = Vec.with_capacity(out_len)
+    let ratio = src_rate.to_f64() / dst_rate.to_f64()
+    let last = samples.len() - 1
+    for i in 0..out_len {
+        let pos = i.to_f64() * ratio
+        let idx = pos.to_u64()
+        if (idx >= last) {
+            out.push(samples[last])
+        } else {
+            let frac = (pos - idx.to_f64()).to_f32()
+            out.push(samples[idx] * (1.0 - frac) + samples[idx + 1] * frac)
+        }
+    }
+    out
+}
+
+/// Encodes a binary TCWS (V1) or TCW2 (V2 with initial prompt) transcription request frame.
+pub fn encode_whisper_request(
+    samples: [f32],
+    lang: str,
+    prompt: str,
+    threads: u32,
+    use_v2: bool,
+) -> Vec<u8> {
+    let lb = std.bytes.of_str(lang)
+    let pb = std.bytes.of_str(prompt)
+    let send_v2 = use_v2 && pb.len() > 0
+    let hdr_len = if (send_v2) { 20 + lb.len() + pb.len() } else { 16 + lb.len() }
+    let b = std.bytes.Bytes.with_capacity(hdr_len + samples.len() * 4)
+    if (send_v2) {
+        b.push_u32_le(WHISPER_MAGIC_V2)
+        b.push_u32_le(samples.len().to_u32())
+        b.push_u32_le(lb.len().to_u32())
+        b.push_u32_le(threads)
+        b.push_u32_le(pb.len().to_u32())
+        b.push_str(lang)
+        b.push_str(prompt)
+    } else {
+        b.push_u32_le(WHISPER_MAGIC_V1)
+        b.push_u32_le(samples.len().to_u32())
+        b.push_u32_le(lb.len().to_u32())
+        b.push_u32_le(threads)
+        b.push_str(lang)
+    }
+    for s in samples {
+        b.push_u32_le(std.f32.to_bits(s))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn opt_str_f(cur: std.json.Cursor, key: str) -> str {
+    try { cur.field(key)?.as_str()? } catch { _ => "" }
+}
+
+fn opt_bool_f(cur: std.json.Cursor, key: str) -> bool {
+    try { cur.field(key)?.as_bool()? } catch { _ => false }
+}
+
+fn opt_i64_f(cur: std.json.Cursor, key: str) -> i64 {
+    try { cur.field(key)?.as_i64()? } catch { _ => 0 }
+}
+
+pub fn decode_helper_json_frame(json_bytes: [u8]) -> HelperFrameResp {
+    let cur = std.json.Cursor.new(json_bytes)
+    HelperFrameResp {
+        ok: opt_bool_f(cur, "ok")
+        ready: opt_bool_f(cur, "ready")
+        prompt_v2: opt_bool_f(cur, "prompt_v2")
+        provider: opt_str_f(cur, "provider")
+        text: opt_str_f(cur, "text")
+        lang: opt_str_f(cur, "lang")
+        decode_ms: opt_i64_f(cur, "decode_ms")
+        error: opt_str_f(cur, "error")
+    }
+}
+
+pub fn resolve_whisper_helper_path_in(home: str, env_bin: str) -> Option<str> needs { tc_proc.ProcSys } {
+    if (!env_bin.trim().is_empty() && tc_proc.file_exists(env_bin.trim())) {
+        return .Some(env_bin.trim())
+    }
+    let dir = tc_proc.exe_dir()
+    let bin_name = if (std.os.target() == .Windows) { "towncrier-whisper.exe" } else { "towncrier-whisper" }
+    let cands: Vec<str> = [
+        "${dir}/${bin_name}"
+        "./build/bin/${bin_name}"
+        "./${bin_name}"
+    ]
+    if (!home.trim().is_empty()) {
+        cands.push("${home.trim()}/.cache/towncrier-build/whisper-win/towncrier-whisper.exe")
+    }
+    for c in cands {
+        if (tc_proc.file_exists(c)) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn resolve_whisper_helper_path() -> Option<str> needs { tc_proc.ProcSys, std.sys.Env } {
+    let env_bin = std.sys.Env.var("TOWNCRIER_WHISPER_BIN") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    resolve_whisper_helper_path_in(home, env_bin)
+}
+
+pub fn enumerate_whisper_gpus(helper_path: str) -> Vec<WhisperGpuDevice> needs { tc_proc.ProcSys } {
+    if (helper_path.trim().is_empty() || !tc_proc.file_exists(helper_path)) {
+        return []
+    }
+    let .Some(out) = tc_proc.run_capture(helper_path, ["--list-devices"], 32768, 5000) else {
+        return []
+    }
+    let devs: Vec<WhisperGpuDevice> = []
+    let lines = out.split("\n")
+    let idx: i32 = 0
+    for ln in lines {
+        let t = ln.trim()
+        if (t.is_empty()) { continue }
+        let low = std.text.ascii_lower_str(t)
+        if (low.contains("vulkan") || low.contains("nvidia") || low.contains("radeon") || low.contains("intel") || low.contains("geforce") || low.contains("rtx") || low.contains("gtx")) {
+            let is_d = low.contains("nvidia") || low.contains("rtx") || low.contains("gtx") || low.contains("discrete") || low.contains("dgpu") || low.contains("radeon rx")
+            devs.push(WhisperGpuDevice { vk_index: idx, gpu_index: idx, name: t, is_discrete: is_d })
+            idx += 1
+        }
+    }
+    devs
+}
+
+pub struct WhisperCppClient {
+    pub child: Option<tc_proc.ChildProc> = .None
+    pub provider: str = ""
+    pub supports_v2: bool = false
+    pub model_path: str = ""
+}
+
+fn read_helper_frame(child: tc_proc.ChildProc, timeout_ms: i32) -> Result<HelperFrameResp, str> needs { tc_proc.ProcSys } {
+    let .Some(len_buf) = child.read_exact(4, timeout_ms) else {
+        return .Err("timeout reading helper frame length")
+    }
+    let flen = read_u32_le_buf(len_buf.view_of(), 0)
+    if (flen == 0 || flen > MAX_HELPER_JSON_BYTES) {
+        return .Err("invalid helper frame length ${flen}")
+    }
+    let .Some(body) = child.read_exact(flen.to_u64(), timeout_ms) else {
+        return .Err("timeout reading helper JSON body")
+    }
+    .Ok(decode_helper_json_frame(body.view_of()))
+}
+
+fn start_whisper_once(
+    helper_path: str,
+    model_path: str,
+    compute_device: str,
+    threads: i64,
+) -> Result<WhisperCppClient, str> needs { tc_proc.ProcSys } {
+    let eff_thr: u32 = if (threads <= 0) { 4u32 } else { threads.to_u32() }
+    let dev = std.text.ascii_lower_str(compute_device.trim())
+    let args: Vec<str> = ["--model", model_path.clone(), "--threads", "${eff_thr}"]
+    let envs: Vec<str> = []
+    if (dev == "cpu") {
+        args.push("--no-gpu")
+    } else if (dev == "igpu" || dev == "dgpu") {
+        let gpus = enumerate_whisper_gpus(helper_path)
+        let chosen: Option<WhisperGpuDevice> = .None
+        for g in gpus {
+            if ((dev == "dgpu" && g.is_discrete) || (dev == "igpu" && !g.is_discrete)) {
+                chosen = .Some(g.clone())
+                break
+            }
+        }
+        if (chosen is .Some(cg)) {
+            envs.push("GGML_VK_VISIBLE_DEVICES=${cg.vk_index}")
+            args.push("--gpu-device")
+            args.push("0")
+        }
+    }
+
+    let child_opt = tc_proc.spawn(helper_path, args.view_of(), envs.view_of())
+    let child = match (child_opt) {
+        .Some(c) => c
+        .None => return .Err("failed spawning ${helper_path}")
+    }
+    let ready_res = read_helper_frame(child, 25000)
+    if (ready_res is .Ok(resp)) {
+        if (resp.ok) {
+            let prov = if (resp.provider.trim().is_empty()) { "CPU" } else { resp.provider.trim() }
+            return .Ok(WhisperCppClient {
+                child: .Some(child), provider: prov, supports_v2: resp.prompt_v2, model_path: model_path.clone()
+            })
+        }
+    }
+    child.kill()
+    .Err("whisper helper failed ready handshake")
+}
+
+pub fn WhisperCppClient.start(
+    helper_path: str,
+    model_path: str,
+    compute_device: str,
+    threads: i64,
+) -> Result<WhisperCppClient, str> needs { tc_proc.ProcSys } {
+    let dev = std.text.ascii_lower_str(compute_device.trim())
+    match (start_whisper_once(helper_path, model_path, dev, threads)) {
+        .Ok(cli) => .Ok(cli)
+        .Err(e) => {
+            if (dev != "cpu") {
+                start_whisper_once(helper_path, model_path, "cpu", threads)
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+pub fn WhisperCppClient.transcribe(
+    mut c: WhisperCppClient,
+    samples: [f32],
+    sample_rate: u32,
+    lang: str,
+    prompt: str,
+    threads: u32,
+) -> Result<HelperFrameResp, str> needs { tc_proc.ProcSys } {
+    let .Some(child) = c.child else { return .Err("whisper helper not running") }
+    let pcm16 = resample_linear_mono(samples, sample_rate, 16000u32)
+    let lh = if (lang.trim().is_empty() || lang.contains(",")) { "auto" } else { lang.trim() }
+    let frame = encode_whisper_request(pcm16.view_of(), lh, prompt.trim(), if (threads == 0) { 4u32 } else { threads }, c.supports_v2)
+    if (!child.write_all(frame.view_of())) {
+        child.kill()
+        c.child = .None
+        return .Err("write to whisper helper failed")
+    }
+    match (read_helper_frame(child, 60000)) {
+        .Ok(resp) => {
+            if (!resp.ok) { .Err(resp.error) } else { .Ok(resp) }
+        }
+        .Err(e) => {
+            child.kill()
+            c.child = .None
+            .Err(e)
+        }
+    }
+}
+
+pub fn WhisperCppClient.stop(mut c: WhisperCppClient) needs { tc_proc.ProcSys } {
+    if (c.child is .Some(ch)) {
+        ch.kill()
+        c.child = .None
+    }
+}
+
+test "TCWS and TCW2 binary request encoding and JSON frame decode" {
+    let v1 = encode_whisper_request([0.5, -0.5], "en", "", 4u32, false)
+    assert read_u32_le_buf(v1.view_of(), 0) == WHISPER_MAGIC_V1
+    assert read_u32_le_buf(v1.view_of(), 4) == 2u32
+    assert read_u32_le_buf(v1.view_of(), 8) == 2u32
+    assert read_u32_le_buf(v1.view_of(), 12) == 4u32
+    assert v1.len() == 16 + 2 + 8
+
+    let v2 = encode_whisper_request([0.25], "ja", "TownCrier", 6u32, true)
+    assert read_u32_le_buf(v2.view_of(), 0) == WHISPER_MAGIC_V2
+    assert read_u32_le_buf(v2.view_of(), 16) == 9u32
+    assert v2.len() == 20 + 2 + 9 + 4
+
+    let jb = std.bytes.of_str("{\"ok\":true,\"ready\":true,\"prompt_v2\":true,\"provider\":\"vulkan:RTX\",\"text\":\"hello\",\"decode_ms\":120}")
+    let resp = decode_helper_json_frame(jb.view_of())
+    assert resp.ok && resp.ready && resp.prompt_v2 && resp.provider == "vulkan:RTX" && resp.decode_ms == 120
+
+    let rs = resample_linear_mono([0.0, 1.0, 0.0, -1.0], 32000u32, 16000u32)
+    assert rs.len() == 2
+}

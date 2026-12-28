@@ -4,8 +4,10 @@ Package {
     ffi: Ffi {
         symbols: [
             "tc_sherpa_init"
+            "tc_sherpa_init_family"
             "tc_sherpa_is_ready"
             "tc_sherpa_sample_rate"
+            "tc_sherpa_provider"
             "tc_sherpa_synth"
             "tc_sherpa_synth_len"
             "tc_sherpa_take_samples"
@@ -13,6 +15,18 @@ Package {
             "tc_sherpa_last_error"
             "tc_sherpa_shutdown"
             "tc_prefer_x11_on_wsl"
+            "tc_sherpa_vad_init"
+            "tc_sherpa_vad_accept"
+            "tc_sherpa_vad_is_speech"
+            "tc_sherpa_vad_pop_len"
+            "tc_sherpa_vad_take"
+            "tc_sherpa_vad_flush"
+            "tc_sherpa_vad_reset"
+            "tc_sherpa_vad_close"
+            "tc_sherpa_stt_init"
+            "tc_sherpa_stt_is_ready"
+            "tc_sherpa_stt_transcribe"
+            "tc_sherpa_stt_close"
             "tc_winaudio_available"
             "tc_winaudio_sink_count"
             "tc_winaudio_sink_name"
@@ -27,6 +41,7 @@ Package {
             "tc_winaudio_mic_open"
             "tc_winaudio_mic_read_f32"
             "tc_winaudio_mic_close"
+            "tc_win_idle_ms"
         ]
         linux: Link {
             c_sources: ["sherpa_bridge.c", "win_audio.c"]
@@ -35,7 +50,7 @@ Package {
         }
         windows: Link {
             c_sources: ["sherpa_bridge.c", "win_audio.c"]
-            libs: ["winmm"]
+            libs: ["winmm", "user32"]
             c_flags: ["-O2", "-Wall"]
         }
     }

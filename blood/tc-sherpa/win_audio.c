@@ -369,6 +369,16 @@ int32_t tc_winaudio_mic_close(void) {
     return 1;
 }
 
+int64_t tc_win_idle_ms(void) {
+    LASTINPUTINFO lii;
+    lii.cbSize = sizeof(LASTINPUTINFO);
+    if (!GetLastInputInfo(&lii)) {
+        return 0;
+    }
+    DWORD diff = GetTickCount() - lii.dwTime;
+    return (int64_t)diff;
+}
+
 #else
 // Non-Windows stubs (Linux/WSLg uses pure-Blood PulseAudio driver).
 int32_t tc_winaudio_available(void) { return 0; }
@@ -385,4 +395,5 @@ int32_t tc_winaudio_close(void) { return 0; }
 int32_t tc_winaudio_mic_open(const char *source_name, int32_t sample_rate) { (void)source_name; (void)sample_rate; return 0; }
 int32_t tc_winaudio_mic_read_f32(float *dst, int32_t cap) { (void)dst; (void)cap; return -1; }
 int32_t tc_winaudio_mic_close(void) { return 0; }
+int64_t tc_win_idle_ms(void) { return 0; }
 #endif

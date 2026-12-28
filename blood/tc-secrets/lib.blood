@@ -6,6 +6,9 @@ namespace tc_secrets
 pub const KEY_TWITCH_OAUTH: str = "twitch_oauth"
 pub const KEY_OBS_PASSWORD: str = "obs_password"
 pub const KEY_REMOTE_BEARER: str = "remote_bearer"
+pub const KEY_DEEPL_API_KEY: str = "deepl_api_key"
+pub const KEY_GOOGLE_API_KEY: str = "google_api_key"
+pub const KEY_LIBRE_API_KEY: str = "libre_api_key"
 
 shareable extern service SecretsSys {
     fn set_raw(@ptr key: [u8], key_len: i32, @ptr value: [u8], val_len: i32) -> i32 = "tc_secret_set"

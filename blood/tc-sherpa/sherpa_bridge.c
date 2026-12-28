@@ -168,6 +168,86 @@ static fn_sr_t g_get_sr = NULL;
 static fn_gen_cfg_t g_gen_cfg = NULL;
 static fn_free_audio_t g_free_audio = NULL;
 static char g_err[256] = "not initialized";
+static char g_provider[64] = "CPU";
+static char g_active_family[32] = "";
+
+// VAD + OfflineWhisper C API function pointers (resolved from same sherpa-onnx-c-api lib)
+typedef struct {
+    const char *model;
+    float threshold;
+    float min_silence_duration;
+    float min_speech_duration;
+    int32_t window_size;
+    float max_speech_duration;
+} SherpaSileroVadCfg;
+
+typedef struct {
+    const char *model;
+    float threshold;
+    float min_silence_duration;
+    float min_speech_duration;
+    int32_t window_size;
+    float max_speech_duration;
+} SherpaTenVadCfg;
+
+typedef struct {
+    SherpaSileroVadCfg silero_vad;
+    int32_t sample_rate;
+    int32_t num_threads;
+    const char *provider;
+    int32_t debug;
+    SherpaTenVadCfg ten_vad;
+} SherpaVadModelCfg;
+
+typedef struct {
+    int32_t start;
+    float *samples;
+    int32_t n;
+} SherpaSpeechSeg;
+
+typedef const void *(*fn_vad_create_t)(const SherpaVadModelCfg *, float);
+typedef void (*fn_vad_destroy_t)(const void *);
+typedef void (*fn_vad_accept_t)(const void *, const float *, int32_t);
+typedef int32_t (*fn_vad_empty_t)(const void *);
+typedef int32_t (*fn_vad_detected_t)(const void *);
+typedef const SherpaSpeechSeg *(*fn_vad_front_t)(const void *);
+typedef void (*fn_vad_pop_t)(const void *);
+typedef void (*fn_vad_flush_t)(const void *);
+typedef void (*fn_vad_reset_t)(const void *);
+typedef void (*fn_vad_free_seg_t)(const SherpaSpeechSeg *);
+
+typedef const void *(*fn_rec_create_t)(const void *);
+typedef void (*fn_rec_destroy_t)(const void *);
+typedef const void *(*fn_stream_create_t)(const void *);
+typedef void (*fn_stream_destroy_t)(const void *);
+typedef void (*fn_stream_accept_t)(const void *, int32_t, const float *, int32_t);
+typedef void (*fn_rec_decode_t)(const void *, const void *);
+typedef const char *const *(*fn_rec_result_t)(const void *);
+typedef void (*fn_rec_free_result_t)(const void *);
+
+static const void *g_vad = NULL;
+static float *g_last_vad_seg = NULL;
+static int32_t g_last_vad_len = 0;
+static fn_vad_create_t g_vad_create = NULL;
+static fn_vad_destroy_t g_vad_destroy = NULL;
+static fn_vad_accept_t g_vad_accept = NULL;
+static fn_vad_empty_t g_vad_empty = NULL;
+static fn_vad_detected_t g_vad_detected = NULL;
+static fn_vad_front_t g_vad_front = NULL;
+static fn_vad_pop_t g_vad_pop = NULL;
+static fn_vad_flush_t g_vad_flush = NULL;
+static fn_vad_reset_t g_vad_reset = NULL;
+static fn_vad_free_seg_t g_vad_free_seg = NULL;
+
+static const void *g_stt = NULL;
+static fn_rec_create_t g_rec_create = NULL;
+static fn_rec_destroy_t g_rec_destroy = NULL;
+static fn_stream_create_t g_stream_create = NULL;
+static fn_stream_destroy_t g_stream_destroy = NULL;
+static fn_stream_accept_t g_stream_accept = NULL;
+static fn_rec_decode_t g_rec_decode = NULL;
+static fn_rec_result_t g_rec_result = NULL;
+static fn_rec_free_result_t g_rec_free_result = NULL;
 
 static void set_err(const char *msg) {
     if (!msg) msg = "";
@@ -253,7 +333,88 @@ static int try_load_libs(const char *dir) {
         set_err("missing SherpaOnnx offline TTS symbols");
         return 0;
     }
+    // Resolve optional VAD & OfflineWhisper symbols (best-effort)
+    g_vad_create = (fn_vad_create_t)tc_sym(g_sherpa_dl, "SherpaOnnxCreateVoiceActivityDetector");
+    g_vad_destroy = (fn_vad_destroy_t)tc_sym(g_sherpa_dl, "SherpaOnnxDestroyVoiceActivityDetector");
+    g_vad_accept = (fn_vad_accept_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorAcceptWaveform");
+    g_vad_empty = (fn_vad_empty_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorEmpty");
+    g_vad_detected = (fn_vad_detected_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorDetected");
+    g_vad_front = (fn_vad_front_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorFront");
+    g_vad_pop = (fn_vad_pop_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorPop");
+    g_vad_flush = (fn_vad_flush_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorFlush");
+    g_vad_reset = (fn_vad_reset_t)tc_sym(g_sherpa_dl, "SherpaOnnxVoiceActivityDetectorReset");
+    g_vad_free_seg = (fn_vad_free_seg_t)tc_sym(g_sherpa_dl, "SherpaOnnxDestroySpeechSegment");
+
+    g_rec_create = (fn_rec_create_t)tc_sym(g_sherpa_dl, "SherpaOnnxCreateOfflineRecognizer");
+    g_rec_destroy = (fn_rec_destroy_t)tc_sym(g_sherpa_dl, "SherpaOnnxDestroyOfflineRecognizer");
+    g_stream_create = (fn_stream_create_t)tc_sym(g_sherpa_dl, "SherpaOnnxCreateOfflineStream");
+    g_stream_destroy = (fn_stream_destroy_t)tc_sym(g_sherpa_dl, "SherpaOnnxDestroyOfflineStream");
+    g_stream_accept = (fn_stream_accept_t)tc_sym(g_sherpa_dl, "SherpaOnnxAcceptWaveformOffline");
+    g_rec_decode = (fn_rec_decode_t)tc_sym(g_sherpa_dl, "SherpaOnnxDecodeOfflineStream");
+    g_rec_result = (fn_rec_result_t)tc_sym(g_sherpa_dl, "SherpaOnnxGetOfflineStreamResult");
+    g_rec_free_result = (fn_rec_free_result_t)tc_sym(g_sherpa_dl, "SherpaOnnxDestroyOfflineRecognizerResult");
     return 1;
+}
+
+static int ensure_sherpa_loaded(void) {
+    if (g_sherpa_dl) return 1;
+    const char *env_lib = getenv("SHERPA_ONNX_LIB_DIR");
+#ifdef _WIN32
+    char exe_dir[1024];
+    exe_dir[0] = '\0';
+    DWORD n = GetModuleFileNameA(NULL, exe_dir, (DWORD)sizeof(exe_dir));
+    if (n > 0 && n < sizeof(exe_dir)) {
+        char *slash = strrchr(exe_dir, '\\');
+        if (slash) *slash = '\0';
+    }
+    char local_dir[1024];
+    local_dir[0] = '\0';
+    const char *local_app = getenv("LOCALAPPDATA");
+    if (local_app && local_app[0]) {
+        snprintf(local_dir, sizeof(local_dir), "%s\\com.github.mrpoundsign.towncrier", local_app);
+    }
+    return try_load_libs(env_lib) || try_load_libs(exe_dir) || try_load_libs(".") || try_load_libs(local_dir);
+#else
+    const char *home = getenv("HOME");
+    char go_mod_lib[1024];
+    go_mod_lib[0] = '\0';
+    if (home && home[0]) {
+        snprintf(go_mod_lib, sizeof(go_mod_lib),
+            "%s/go/pkg/mod/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.8/lib/x86_64-unknown-linux-gnu",
+            home);
+    }
+    return try_load_libs(env_lib) || try_load_libs("./lib") || try_load_libs("/usr/local/lib") || try_load_libs(go_mod_lib);
+#endif
+}
+
+static int find_family_dir(const char *subdir, char *out_dir, size_t cap) {
+    const char *env_dir = getenv("TOWNCRIER_MODELS_DIR");
+    char cand[1024];
+
+    if (env_dir && env_dir[0]) {
+        snprintf(cand, sizeof(cand), "%s%c%s", env_dir, PATH_SEP, subdir);
+        if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
+    }
+#ifdef _WIN32
+    const char *local_app = getenv("LOCALAPPDATA");
+    if (local_app && local_app[0]) {
+        snprintf(cand, sizeof(cand), "%s\\com.github.mrpoundsign.towncrier\\models\\%s", local_app, subdir);
+        if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
+    }
+    snprintf(cand, sizeof(cand), ".\\models\\%s", subdir);
+    if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
+#else
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(cand, sizeof(cand), "%s/.cache/com.github.mrpoundsign.towncrier/models/%s", home, subdir);
+        if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
+        snprintf(cand, sizeof(cand), "%s/.local/share/towncrier/models/%s", home, subdir);
+        if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
+    }
+    snprintf(cand, sizeof(cand), "/mnt/c/Users/mrpou/AppData/Local/com.github.mrpoundsign.towncrier/models/%s", subdir);
+    if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
+#endif
+    return 0;
 }
 
 static int find_kokoro_dir(char *out_dir, size_t cap) {
@@ -315,101 +476,139 @@ static const void *create_kokoro(
     return g_create(&cfg);
 }
 
-int32_t tc_sherpa_init(int32_t num_threads) {
+int32_t tc_sherpa_init_family(const char *family_in, int32_t num_threads) {
     mu_lock();
-    if (g_tts) { mu_unlock(); return 1; }
+    const char *fam = (family_in && family_in[0]) ? family_in : "kokoro";
+    if (g_tts && strcmp(g_active_family, fam) == 0) { mu_unlock(); return 1; }
+    if (g_tts && g_destroy) {
+        g_destroy(g_tts);
+        g_tts = NULL;
+        g_active_family[0] = '\0';
+    }
     if (num_threads <= 0) num_threads = 4;
 
-    const char *env_lib = getenv("SHERPA_ONNX_LIB_DIR");
-    int loaded = 0;
-#ifdef _WIN32
-    char exe_dir[1024];
-    exe_dir[0] = '\0';
-    DWORD n = GetModuleFileNameA(NULL, exe_dir, (DWORD)sizeof(exe_dir));
-    if (n > 0 && n < sizeof(exe_dir)) {
-        char *slash = strrchr(exe_dir, '\\');
-        if (slash) *slash = '\0';
-    }
-    char local_dir[1024];
-    local_dir[0] = '\0';
-    const char *local_app = getenv("LOCALAPPDATA");
-    if (local_app && local_app[0]) {
-        snprintf(local_dir, sizeof(local_dir), "%s\\com.github.mrpoundsign.towncrier", local_app);
-    }
-    loaded = try_load_libs(env_lib) ||
-             try_load_libs(exe_dir) ||
-             try_load_libs(".") ||
-             try_load_libs(local_dir);
-    if (!loaded) {
+    if (!ensure_sherpa_loaded()) {
         if (strcmp(g_err, "not initialized") == 0) {
-            set_err("sherpa-onnx-c-api.dll not found");
+            set_err("sherpa-onnx-c-api library not found");
         }
         mu_unlock();
         return 0;
     }
-#else
-    const char *home = getenv("HOME");
-    char go_mod_lib[1024];
-    go_mod_lib[0] = '\0';
-    if (home && home[0]) {
-        snprintf(go_mod_lib, sizeof(go_mod_lib),
-            "%s/go/pkg/mod/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.8/lib/x86_64-unknown-linux-gnu",
-            home);
-    }
-    loaded = try_load_libs(env_lib) ||
-             try_load_libs("./lib") ||
-             try_load_libs("/usr/local/lib") ||
-             try_load_libs(go_mod_lib);
-    if (!loaded) {
-        if (strcmp(g_err, "not initialized") == 0) {
-            set_err("libsherpa-onnx-c-api.so not found");
-        }
-        mu_unlock();
-        return 0;
-    }
-#endif
 
     char model_dir[1024];
-    if (!find_kokoro_dir(model_dir, sizeof(model_dir))) {
-        set_err("kokoro-en model directory not found");
-        mu_unlock();
-        return 0;
-    }
+    SherpaOfflineTtsCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.model.num_threads = num_threads;
+    cfg.model.debug = 0;
+    cfg.model.provider = "cpu";
+    cfg.max_num_sentences = 1;
+    cfg.silence_scale = 0.2f;
+    snprintf(g_provider, sizeof(g_provider), "CPU");
 
-    char fp32_path[1280], int8_path[1280], voices_path[1280], tokens_path[1280], data_dir[1280], lexicon_path[1280];
-    snprintf(fp32_path, sizeof(fp32_path), "%s%cmodel.onnx", model_dir, PATH_SEP);
-    snprintf(int8_path, sizeof(int8_path), "%s%cmodel.int8.onnx", model_dir, PATH_SEP);
-    snprintf(voices_path, sizeof(voices_path), "%s%cvoices.bin", model_dir, PATH_SEP);
-    snprintf(tokens_path, sizeof(tokens_path), "%s%ctokens.txt", model_dir, PATH_SEP);
-    snprintf(data_dir, sizeof(data_dir), "%s%cespeak-ng-data", model_dir, PATH_SEP);
-    snprintf(lexicon_path, sizeof(lexicon_path), "%s%clexicon-us-en.txt", model_dir, PATH_SEP);
-
-    if ((!file_exists(fp32_path) && !file_exists(int8_path)) || !file_exists(voices_path) || !file_exists(tokens_path)) {
-        set_err("kokoro-en missing model/voices.bin/tokens.txt");
-        mu_unlock();
-        return 0;
-    }
-
+    if (strcmp(fam, "supertonic") == 0) {
+        if (!find_family_dir("supertonic", model_dir, sizeof(model_dir))) {
+            set_err("supertonic model dir not found"); mu_unlock(); return 0;
+        }
+        static char dp[1280], te[1280], ve[1280], vo[1280], tj[1280], ui[1280], vs[1280];
+        snprintf(dp, sizeof(dp), "%s%cduration_predictor.int8.onnx", model_dir, PATH_SEP);
+        snprintf(te, sizeof(te), "%s%ctext_encoder.int8.onnx", model_dir, PATH_SEP);
+        snprintf(ve, sizeof(ve), "%s%cvector_estimator.int8.onnx", model_dir, PATH_SEP);
+        snprintf(vo, sizeof(vo), "%s%cvocoder.int8.onnx", model_dir, PATH_SEP);
+        snprintf(tj, sizeof(tj), "%s%ctts.json", model_dir, PATH_SEP);
+        snprintf(ui, sizeof(ui), "%s%cunicode_indexer.bin", model_dir, PATH_SEP);
+        snprintf(vs, sizeof(vs), "%s%cvoice.bin", model_dir, PATH_SEP);
+        cfg.model.supertonic.duration_predictor = dp;
+        cfg.model.supertonic.text_encoder = te;
+        cfg.model.supertonic.vector_estimator = ve;
+        cfg.model.supertonic.vocoder = vo;
+        cfg.model.supertonic.tts_json = tj;
+        cfg.model.supertonic.unicode_indexer = ui;
+        cfg.model.supertonic.voice_style = vs;
+        g_tts = g_create(&cfg);
+    } else if (strcmp(fam, "kitten_mini") == 0 || strcmp(fam, "kitten_nano") == 0) {
+        const char *sub = (strcmp(fam, "kitten_nano") == 0) ? "kitten-nano" : "kitten-mini";
+        if (!find_family_dir(sub, model_dir, sizeof(model_dir))) {
+            set_err("kitten model dir not found"); mu_unlock(); return 0;
+        }
+        static char km[1280], kv[1280], kt[1280], kd[1280];
+        snprintf(km, sizeof(km), "%s%cmodel.int8.onnx", model_dir, PATH_SEP);
+        if (!file_exists(km)) snprintf(km, sizeof(km), "%s%cmodel.fp16.onnx", model_dir, PATH_SEP);
+        if (!file_exists(km)) snprintf(km, sizeof(km), "%s%cmodel.onnx", model_dir, PATH_SEP);
+        snprintf(kv, sizeof(kv), "%s%cvoices.bin", model_dir, PATH_SEP);
+        snprintf(kt, sizeof(kt), "%s%ctokens.txt", model_dir, PATH_SEP);
+        snprintf(kd, sizeof(kd), "%s%cespeak-ng-data", model_dir, PATH_SEP);
+        cfg.model.kitten.model = km;
+        cfg.model.kitten.voices = kv;
+        cfg.model.kitten.tokens = kt;
+        cfg.model.kitten.data_dir = kd;
+        cfg.model.kitten.length_scale = 1.0f;
+        g_tts = g_create(&cfg);
+    } else if (strcmp(fam, "piper") == 0) {
+        if (!find_family_dir("piper", model_dir, sizeof(model_dir))) {
+            set_err("piper model dir not found"); mu_unlock(); return 0;
+        }
+        static char pm[1280], pt[1280], pd[1280];
+        snprintf(pm, sizeof(pm), "%s%cen_US-libritts-high.onnx", model_dir, PATH_SEP);
+        snprintf(pt, sizeof(pt), "%s%ctokens.txt", model_dir, PATH_SEP);
+        snprintf(pd, sizeof(pd), "%s%cespeak-ng-data", model_dir, PATH_SEP);
+        cfg.model.vits.model = pm;
+        cfg.model.vits.tokens = pt;
+        cfg.model.vits.data_dir = pd;
+        cfg.model.vits.noise_scale = 0.667f;
+        cfg.model.vits.noise_scale_w = 0.8f;
+        cfg.model.vits.length_scale = 1.0f;
+        g_tts = g_create(&cfg);
+    } else {
+        fam = "kokoro";
+        if (!find_family_dir("kokoro-en", model_dir, sizeof(model_dir))) {
+            set_err("kokoro-en model directory not found"); mu_unlock(); return 0;
+        }
+        char fp32_path[1280], int8_path[1280], voices_path[1280], tokens_path[1280], data_dir[1280], lexicon_path[1280];
+        snprintf(fp32_path, sizeof(fp32_path), "%s%cmodel.onnx", model_dir, PATH_SEP);
+        snprintf(int8_path, sizeof(int8_path), "%s%cmodel.int8.onnx", model_dir, PATH_SEP);
+        snprintf(voices_path, sizeof(voices_path), "%s%cvoices.bin", model_dir, PATH_SEP);
+        snprintf(tokens_path, sizeof(tokens_path), "%s%ctokens.txt", model_dir, PATH_SEP);
+        snprintf(data_dir, sizeof(data_dir), "%s%cespeak-ng-data", model_dir, PATH_SEP);
+        snprintf(lexicon_path, sizeof(lexicon_path), "%s%clexicon-us-en.txt", model_dir, PATH_SEP);
+        if ((!file_exists(fp32_path) && !file_exists(int8_path)) || !file_exists(voices_path) || !file_exists(tokens_path)) {
+            set_err("kokoro-en missing model/voices.bin/tokens.txt"); mu_unlock(); return 0;
+        }
 #ifdef _WIN32
-    // Match AGENTS.md Rule #5: use FP32 model.onnx on DirectML, INT8 model.int8.onnx on CPU.
-    if (g_has_dml && file_exists(fp32_path)) {
-        g_tts = create_kokoro(fp32_path, voices_path, tokens_path, data_dir, lexicon_path, num_threads, "dml");
-    }
+        if (g_has_dml && file_exists(fp32_path)) {
+            g_tts = create_kokoro(fp32_path, voices_path, tokens_path, data_dir, lexicon_path, num_threads, "dml");
+            if (g_tts) snprintf(g_provider, sizeof(g_provider), "DirectML");
+        }
 #endif
-    if (!g_tts) {
-        const char *cpu_model = file_exists(int8_path) ? int8_path : fp32_path;
-        g_tts = create_kokoro(cpu_model, voices_path, tokens_path, data_dir, lexicon_path, num_threads, "cpu");
+        if (!g_tts) {
+            const char *cpu_model = file_exists(int8_path) ? int8_path : fp32_path;
+            g_tts = create_kokoro(cpu_model, voices_path, tokens_path, data_dir, lexicon_path, num_threads, "cpu");
+            if (g_tts) snprintf(g_provider, sizeof(g_provider), "CPU");
+        }
     }
+
     if (!g_tts) {
         set_err("SherpaOnnxCreateOfflineTts failed");
         mu_unlock();
         return 0;
     }
+    snprintf(g_active_family, sizeof(g_active_family), "%s", fam);
     g_sr = g_get_sr(g_tts);
     if (g_sr <= 0) g_sr = 24000;
     set_err("ok");
     mu_unlock();
     return 1;
+}
+
+int32_t tc_sherpa_init(int32_t num_threads) {
+    return tc_sherpa_init_family("kokoro", num_threads);
+}
+
+int32_t tc_sherpa_provider(uint8_t *dst, int32_t cap) {
+    if (!dst || cap <= 0) return 0;
+    int32_t len = (int32_t)strlen(g_provider);
+    if (len > cap) len = cap;
+    memcpy(dst, g_provider, (size_t)len);
+    return len;
 }
 
 int32_t tc_sherpa_is_ready(void) {
@@ -504,7 +703,177 @@ void tc_sherpa_shutdown(void) {
     if (g_tts && g_destroy) {
         g_destroy(g_tts);
         g_tts = NULL;
+        g_active_family[0] = '\0';
     }
+}
+
+// =========================================================================
+// Silero VAD & OfflineWhisper ONNX CPU (verified v1.13.8 C ABI offsets)
+// =========================================================================
+
+int32_t tc_sherpa_vad_init(
+    const char *model_path, float threshold,
+    float min_silence_s, float min_speech_s, float max_speech_s,
+    int32_t sample_rate, int32_t num_threads
+) {
+    mu_lock();
+    if (!model_path || !file_exists(model_path)) { mu_unlock(); return 0; }
+    if (!ensure_sherpa_loaded() || !g_vad_create || !g_vad_destroy || !g_vad_accept ||
+        !g_vad_empty || !g_vad_front || !g_vad_pop || !g_vad_free_seg) {
+        mu_unlock();
+        return 0;
+    }
+    if (g_vad) { g_vad_destroy(g_vad); g_vad = NULL; }
+    SherpaVadModelCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.silero_vad.model = model_path;
+    cfg.silero_vad.threshold = threshold > 0.05f ? threshold : 0.45f;
+    cfg.silero_vad.min_silence_duration = min_silence_s > 0.1f ? min_silence_s : 0.45f;
+    cfg.silero_vad.min_speech_duration = min_speech_s > 0.05f ? min_speech_s : 0.15f;
+    cfg.silero_vad.window_size = 512;
+    cfg.silero_vad.max_speech_duration = max_speech_s > 1.0f ? max_speech_s : 12.0f;
+    cfg.sample_rate = sample_rate > 0 ? sample_rate : 16000;
+    cfg.num_threads = num_threads > 0 ? num_threads : 1;
+    cfg.provider = "cpu";
+    cfg.debug = 0;
+    float buf_sec = cfg.silero_vad.max_speech_duration * 2.5f;
+    if (buf_sec < 30.0f) buf_sec = 30.0f;
+    g_vad = g_vad_create(&cfg, buf_sec);
+    mu_unlock();
+    return g_vad ? 1 : 0;
+}
+
+int32_t tc_sherpa_vad_accept(const float *samples, int32_t n) {
+    if (!g_vad || !g_vad_accept || !samples || n <= 0) return 0;
+    g_vad_accept(g_vad, samples, n);
+    return 1;
+}
+
+int32_t tc_sherpa_vad_is_speech(void) {
+    if (!g_vad || !g_vad_detected) return 0;
+    return g_vad_detected(g_vad) ? 1 : 0;
+}
+
+int32_t tc_sherpa_vad_pop_len(void) {
+    if (g_last_vad_seg) { free(g_last_vad_seg); g_last_vad_seg = NULL; g_last_vad_len = 0; }
+    if (!g_vad || !g_vad_empty || !g_vad_front || !g_vad_pop || !g_vad_free_seg) return 0;
+    if (g_vad_empty(g_vad)) return 0;
+    const SherpaSpeechSeg *seg = g_vad_front(g_vad);
+    if (!seg || !seg->samples || seg->n <= 0) {
+        if (seg) g_vad_free_seg(seg);
+        g_vad_pop(g_vad);
+        return 0;
+    }
+    float *copy = (float *)malloc((size_t)seg->n * sizeof(float));
+    if (!copy) {
+        g_vad_free_seg(seg);
+        g_vad_pop(g_vad);
+        return 0;
+    }
+    memcpy(copy, seg->samples, (size_t)seg->n * sizeof(float));
+    g_last_vad_seg = copy;
+    g_last_vad_len = seg->n;
+    g_vad_free_seg(seg);
+    g_vad_pop(g_vad);
+    return g_last_vad_len;
+}
+
+int32_t tc_sherpa_vad_take(float *dst, int32_t cap) {
+    if (!g_last_vad_seg || g_last_vad_len <= 0 || !dst || cap <= 0) return 0;
+    int32_t n = g_last_vad_len < cap ? g_last_vad_len : cap;
+    memcpy(dst, g_last_vad_seg, (size_t)n * sizeof(float));
+    free(g_last_vad_seg);
+    g_last_vad_seg = NULL;
+    g_last_vad_len = 0;
+    return n;
+}
+
+int32_t tc_sherpa_vad_flush(void) {
+    if (g_vad && g_vad_flush) { g_vad_flush(g_vad); return 1; }
+    return 0;
+}
+
+int32_t tc_sherpa_vad_reset(void) {
+    if (g_last_vad_seg) { free(g_last_vad_seg); g_last_vad_seg = NULL; g_last_vad_len = 0; }
+    if (g_vad && g_vad_reset) { g_vad_reset(g_vad); return 1; }
+    return 0;
+}
+
+void tc_sherpa_vad_close(void) {
+    mu_lock();
+    if (g_last_vad_seg) { free(g_last_vad_seg); g_last_vad_seg = NULL; g_last_vad_len = 0; }
+    if (g_vad && g_vad_destroy) { g_vad_destroy(g_vad); g_vad = NULL; }
+    mu_unlock();
+}
+
+int32_t tc_sherpa_stt_init(const char *enc_path, const char *dec_path, const char *tok_path, int32_t num_threads) {
+    mu_lock();
+    if (!enc_path || !dec_path || !tok_path || !file_exists(enc_path) || !file_exists(dec_path) || !file_exists(tok_path)) {
+        mu_unlock(); return 0;
+    }
+    if (!ensure_sherpa_loaded() || !g_rec_create || !g_rec_destroy || !g_stream_create ||
+        !g_stream_destroy || !g_stream_accept || !g_rec_decode || !g_rec_result || !g_rec_free_result) {
+        mu_unlock(); return 0;
+    }
+    if (g_stt) { g_rec_destroy(g_stt); g_stt = NULL; }
+    // Exact v1.13.8 SherpaOnnxOfflineRecognizerConfig layout (608 bytes) verified via offsetof()
+    uint8_t cfg[608];
+    memset(cfg, 0, sizeof(cfg));
+    int32_t sr = 16000, fdim = 80, tail = -1, dbg = 0;
+    int32_t thr = num_threads > 0 ? num_threads : 4;
+    const char *empty = "";
+    const char *task = "transcribe";
+    const char *prov = "cpu";
+    const char *dec_m = "greedy_search";
+    memcpy(cfg + 0, &sr, 4);
+    memcpy(cfg + 4, &fdim, 4);
+    memcpy(cfg + 48, &enc_path, 8);
+    memcpy(cfg + 56, &dec_path, 8);
+    memcpy(cfg + 64, &empty, 8);
+    memcpy(cfg + 72, &task, 8);
+    memcpy(cfg + 80, &tail, 4);
+    memcpy(cfg + 104, &tok_path, 8);
+    memcpy(cfg + 112, &thr, 4);
+    memcpy(cfg + 116, &dbg, 4);
+    memcpy(cfg + 120, &prov, 8);
+    memcpy(cfg + 528, &dec_m, 8);
+    g_stt = g_rec_create(cfg);
+    mu_unlock();
+    return g_stt ? 1 : 0;
+}
+
+int32_t tc_sherpa_stt_is_ready(void) { return g_stt ? 1 : 0; }
+
+int32_t tc_sherpa_stt_transcribe(
+    const float *samples, int32_t n, int32_t sample_rate,
+    const char *lang, uint8_t *out_text, int32_t cap
+) {
+    (void)lang;
+    if (!g_stt || !samples || n <= 0 || !out_text || cap <= 0) return -1;
+    mu_lock();
+    if (!g_stt) { mu_unlock(); return -1; }
+    const void *st = g_stream_create(g_stt);
+    if (!st) { mu_unlock(); return -1; }
+    g_stream_accept(st, sample_rate > 0 ? sample_rate : 16000, samples, n);
+    g_rec_decode(g_stt, st);
+    const char *const *res = g_rec_result(st);
+    int32_t len = 0;
+    if (res && res[0]) {
+        len = (int32_t)strlen(res[0]);
+        if (len >= cap) len = cap - 1;
+        if (len > 0) memcpy(out_text, res[0], (size_t)len);
+        out_text[len] = '\0';
+    }
+    if (res) g_rec_free_result(res);
+    g_stream_destroy(st);
+    mu_unlock();
+    return len;
+}
+
+void tc_sherpa_stt_close(void) {
+    mu_lock();
+    if (g_stt && g_rec_destroy) { g_rec_destroy(g_stt); g_stt = NULL; }
+    mu_unlock();
 }
 
 int32_t tc_prefer_x11_on_wsl(void) {

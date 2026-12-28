@@ -310,7 +310,8 @@ fn run_stt_smoke(remote_url: str, remote_bearer: str) -> u8 needs {
 
 fn run_runtime_smoke(remote_url: str) -> u8 needs {
     std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs,
-    std.sys.Clock, std.tasks.Tasks, http.Client, tc_sherpa.SherpaSys, tc_sherpa.WinAudioSys, tc_secrets.SecretsSys,
+    std.sys.Clock, std.tasks.Tasks, http.Client, tc_sherpa.SherpaSys, tc_sherpa.WinAudioSys,
+    tc_secrets.SecretsSys, tc_tls.TlsSys, tc_proc.ProcSys,
 } {
     let cmd_ch = std.sync.Channel.new<RuntimeCmd>(32)
     let cmd_tx = cmd_ch.sink()
@@ -610,6 +611,11 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     demo.settings_sec = .Platforms
     demo.platforms[0].oauth_token = "oauth:masked-example"
     ok = save_shot_ppm(mut sh, demo, out_dir, "settings_platforms", width, height) && ok
+    demo.settings_sec = .Translation
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_translation", width, height) && ok
+    demo.settings_sec = .SafetyBots
+    ok = save_shot_ppm(mut sh, demo, out_dir, "settings_safety", width, height) && ok
+    demo.settings_sec = .Platforms
     demo.toast_msg = "twitch: Room active (#imperial)"
     demo.toast_is_err = false
     ok = save_shot_ppm(mut sh, demo, out_dir, "toast_overlay", width, height) && ok
@@ -631,6 +637,7 @@ pub fn main() -> u8 {
         tc_sherpa.WinAudioSys,
         tc_tls.TlsSys,
         tc_secrets.SecretsSys,
+        tc_proc.ProcSys,
     } {
         let cfg_path = blood_config_path_env()
         let db_path = blood_events_db_path_env()
@@ -692,12 +699,34 @@ pub fn main() -> u8 {
         let saved_vars = load_bot_vars_from_db(db_path)
 
         let ls = lang_list()
+        let deepl_k = tc_secrets.get_secret(tc_secrets.KEY_DEEPL_API_KEY) ?? ""
+        let google_k = tc_secrets.get_secret(tc_secrets.KEY_GOOGLE_API_KEY) ?? ""
+        let libre_k = tc_secrets.get_secret(tc_secrets.KEY_LIBRE_API_KEY) ?? ""
+        let mroot = tc_models.default_models_root()
+        let whisper_helper_bin = tc_stt.resolve_whisper_helper_path() ?? ""
         let init_cfg = RuntimeInitConfig {
             remote_enabled: persisted.remote_enabled
             remote_url: persisted.remote_url.clone()
             local_sherpa_enabled: persisted.local_sherpa_enabled
             trans_enabled: persisted.trans_enabled
             target_lang: if (persisted.target_lang.is_empty()) { ls[0].clone() } else { persisted.target_lang.clone() }
+            trans_providers: TranslateProvidersConfig {
+                routing_idx: persisted.trans_routing_idx
+                ollama_url: persisted.trans_ollama_url.clone()
+                ollama_model: persisted.trans_ollama_model.clone()
+                libre_url: persisted.trans_libre_url.clone()
+                use_lan: persisted.trans_use_lan
+                use_ollama: persisted.trans_use_ollama
+                use_deepl: persisted.trans_use_deepl
+                use_google: persisted.trans_use_google
+                use_libre: persisted.trans_use_libre
+                deepl_key: deepl_k.clone()
+                google_key: google_k.clone()
+                libre_key: libre_k.clone()
+            }
+            trans_cache_path: "${data_base_dir()}/com.github.mrpoundsign.towncrier/trans-cache.json"
+            models_root: mroot.clone()
+            whisper_helper_path: whisper_helper_bin.clone()
             events_db_path: db_path
             config_path: cfg_path.clone()
             backups_dir: blood_backups_dir_env()
@@ -709,6 +738,10 @@ pub fn main() -> u8 {
         if (s.platforms.len() > 0) { s.platforms[0].oauth_token = tw_oauth }
         s.obs_password = obs_pw
         s.remote_bearer = saved_bearer
+        s.deepl_api_key = deepl_k
+        s.google_api_key = google_k
+        s.libre_api_key = libre_k
+        s.now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
 
         let _ = tc_sherpa.prefer_x11_on_wsl()
         let sh = ui.Window.open(1280.0, 820.0, "TownCrier (Blood)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
@@ -815,6 +848,16 @@ pub fn main() -> u8 {
         let remote_bearer_shared = std.sync.Shared.new_mutex(s.remote_bearer.clone())
         let spoken_langs_shared = std.sync.Shared.new_mutex(s.stt_spoken_langs.clone())
         let vocab_terms_shared = std.sync.Shared.new_mutex(s.stt_vocab_terms.clone())
+        let vad_model_path = if (mroot.is_empty()) { "" } else { tc_models.silero_vad_path(mroot) }
+        let stt_local_shared = std.sync.Shared.new_mutex(SttLocalConfig {
+            family: s.stt_model_family.clone()
+            compute_device: s.stt_compute_device.clone()
+            cpu_threads: s.stt_cpu_threads
+            local_fallback: s.stt_local_fallback
+            remote_enabled: s.session.config.remote.enabled
+            models_root: mroot
+            whisper_helper_path: whisper_helper_bin
+        })
 
         // Sync dropdown indices from persisted device names right after initial enumeration
         s.selected_sink_idx = sync_idx_by_name(s.audio_sinks.view_of(), s.selected_sink)
@@ -871,7 +914,7 @@ pub fn main() -> u8 {
             let mic_task = fork {
                 let m_ev = std.sync.Sink.share(ev_tx)
                 let m_stt = std.sync.Sink.share(stt_tx)
-                run_mic_worker(rec_ch, win_mic_ch, m_stt, m_ev, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, stop_flag)
+                run_mic_worker(rec_ch, win_mic_ch, m_stt, m_ev, duck_bits, vad_pause_flag, vad_mode_atom, vad_thresh_db_bits, vad_duck_level_bits, vad_hangover_atom, stt_enabled_atom, stt_thresh_db_bits, stt_pause_ms_atom, vad_model_path.clone(), stop_flag)
                 std.sync.Sink.release(move m_ev)
                 std.sync.Sink.release(move m_stt)
             }
@@ -881,12 +924,14 @@ pub fn main() -> u8 {
                 let s_rbr = remote_bearer_shared.share()
                 let s_langs = spoken_langs_shared.share()
                 let s_vocab = vocab_terms_shared.share()
+                let s_lcfg = stt_local_shared.share()
                 let s_srv = server_state.share()
                 let stt_wcfg = SttWorkerConfig {
                     remote_url_shared: s_rurl
                     remote_bearer_shared: s_rbr
                     spoken_langs_shared: s_langs
                     vocab_terms_shared: s_vocab
+                    local_cfg_shared: s_lcfg
                     server_state: s_srv
                 }
                 run_stt_worker(stt_ch, stt_wcfg, stt_subtitles_atom, stt_voice_cmds_atom, s_ev, stop_flag)
@@ -895,6 +940,7 @@ pub fn main() -> u8 {
                 std.sync.Shared.release_mutex(move stt_wcfg.remote_bearer_shared)
                 std.sync.Shared.release_mutex(move stt_wcfg.spoken_langs_shared)
                 std.sync.Shared.release_mutex(move stt_wcfg.vocab_terms_shared)
+                std.sync.Shared.release_mutex(move stt_wcfg.local_cfg_shared)
                 std.sync.Shared.release_mutex(move stt_wcfg.server_state)
             }
             let tts_task = fork {
@@ -932,13 +978,8 @@ pub fn main() -> u8 {
                                 cfg, tw_stop, tw_out_ch,
                                 { ok, detail => let _ = tw_ev.try_send(.PlatformStatus { platform: "twitch", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
-                                    let usr = if (chat_ev.display_name.is_empty()) { chat_ev.user_name.clone() } else { chat_ev.display_name.clone() }
                                     let bdg = if (chat_ev.kind == .Cheer) { "${chat_ev.amount.to_i64()} BITS" } else if (chat_ev.kind == .Sub) { "SUB" } else { "" }
-                                    let _ = tw_ev.try_send(.IncomingChat {
-                                        id: if (chat_ev.id.is_empty()) { "tw-live" } else { chat_ev.id.clone() }
-                                        platform: "twitch", user: usr, text: chat_ev.text.clone()
-                                        badge: bdg, is_paid: chat_ev.is_paid_or_event(), time_str: format_wall_hms()
-                                    })
+                                    let _ = tw_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
                         }
@@ -960,10 +1001,7 @@ pub fn main() -> u8 {
                                 { ok, detail => let _ = yt_ev.try_send(.PlatformStatus { platform: "youtube", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
                                     let bdg = if (chat_ev.kind == .SuperChat) { "SUPER CHAT" } else if (chat_ev.kind == .Sub) { "MEMBER" } else { "" }
-                                    let _ = yt_ev.try_send(.IncomingChat {
-                                        id: chat_ev.id.clone(), platform: "youtube", user: chat_ev.display_name.clone()
-                                        text: chat_ev.text.clone(), badge: bdg, is_paid: chat_ev.is_paid_or_event(), time_str: format_wall_hms()
-                                    })
+                                    let _ = yt_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
                         }
@@ -985,10 +1023,7 @@ pub fn main() -> u8 {
                                 { ok, detail => let _ = kk_ev.try_send(.PlatformStatus { platform: "kick", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
                                     let bdg = if (chat_ev.kind == .Sub) { "GIFT SUB" } else { "" }
-                                    let _ = kk_ev.try_send(.IncomingChat {
-                                        id: chat_ev.id.clone(), platform: "kick", user: chat_ev.display_name.clone()
-                                        text: chat_ev.text.clone(), badge: bdg, is_paid: chat_ev.is_paid_or_event(), time_str: format_wall_hms()
-                                    })
+                                    let _ = kk_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
                         }
@@ -1010,10 +1045,7 @@ pub fn main() -> u8 {
                                 { ok, detail => let _ = tt_ev.try_send(.PlatformStatus { platform: "tiktok", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
                                     let bdg = if (chat_ev.kind == .Gift) { "GIFT" } else if (chat_ev.kind == .Follow) { "FOLLOW" } else { "" }
-                                    let _ = tt_ev.try_send(.IncomingChat {
-                                        id: chat_ev.id.clone(), platform: "tiktok", user: chat_ev.display_name.clone()
-                                        text: chat_ev.text.clone(), badge: bdg, is_paid: chat_ev.is_paid_or_event(), time_str: format_wall_hms()
-                                    })
+                                    let _ = tt_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
                         }
@@ -1055,6 +1087,12 @@ pub fn main() -> u8 {
 
             ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw_desktop) { mut state, move msg, move cmds =>
                 let was_tick = msg is .Tick
+                if (was_tick) {
+                    state.now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+                    if (use_win && (state.tick_count % 15) == 0) {
+                        state.os_idle_ms = tc_sherpa.win_idle_ms()
+                    }
+                }
                 let prev_panic = state.session.queue.panicked
                 apply_msg(mut state, move msg, mut cmds)
 
@@ -1117,12 +1155,22 @@ pub fn main() -> u8 {
                                 std.sync.Shared.with_mutex(spoken_langs_shared) { mut l => l = spoken_langs.clone() }
                                 std.sync.Shared.with_mutex(vocab_terms_shared) { mut v => v = vocab_terms.clone() }
                             }
-                            .Speak { id, platform, user, text, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, .. } => {
+                            .UpdateSttLocalConfig { family, compute_device, cpu_threads, local_fallback } => {
+                                std.sync.Shared.with_mutex(stt_local_shared) { mut lc =>
+                                    lc.family = family.clone()
+                                    lc.compute_device = compute_device.clone()
+                                    lc.cpu_threads = cpu_threads
+                                    lc.local_fallback = local_fallback
+                                }
+                            }
+                            .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, .. } => {
                                 let stamped_epoch = skip_epoch.load(.Relaxed)
                                 let _ = cmd_tx.try_send(.Speak {
-                                    id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone(), voice: voice.clone()
+                                    id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone()
+                                    spoken_prefix: spoken_prefix.clone(), clean_body: clean_body.clone()
+                                    voice: voice.clone()
                                     speed: speed, pitch_st: pitch_st, gain: gain, pan: pan
-                                    is_paid: is_paid, auto_translate: auto_translate, epoch: stamped_epoch
+                                    is_paid: is_paid, auto_translate: auto_translate, blend: blend.clone(), epoch: stamped_epoch
                                 })
                             }
                             .SetMicEnabled(en, src_name) => {
@@ -1373,6 +1421,7 @@ pub fn main() -> u8 {
         std.sync.Shared.release_mutex(move remote_bearer_shared)
         std.sync.Shared.release_mutex(move spoken_langs_shared)
         std.sync.Shared.release_mutex(move vocab_terms_shared)
+        std.sync.Shared.release_mutex(move stt_local_shared)
         if (use_win) { tc_sherpa.win_close() }
         0u8
     }
