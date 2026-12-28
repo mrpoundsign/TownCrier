@@ -25,7 +25,55 @@ pub struct WhisperGpuDevice {
     pub vk_index: i32 = -1
     pub gpu_index: i32 = 0
     pub name: str = ""
+    pub description: str = ""
+    pub device_type: str = ""
+    pub memory_free_mb: u64 = 0
+    pub memory_total_mb: u64 = 0
     pub is_discrete: bool = false
+}
+
+pub fn smart_stt_threads(configured: i64, logical_cpus: i64, using_gpu: bool) -> i64 {
+    let cpus = if (logical_cpus <= 0) { 4 } else { logical_cpus }
+    if (configured > 0) {
+        return std.num.clamp<i64>(configured, 1, 16)
+    }
+    let half = std.num.max<i64>(1, cpus / 2)
+    if (using_gpu) {
+        std.num.min<i64>(half, 2)
+    } else {
+        std.num.min<i64>(half, 4)
+    }
+}
+
+pub fn parse_whisper_gpus_json(raw: [u8]) -> Vec<WhisperGpuDevice> {
+    let out: Vec<WhisperGpuDevice> = []
+    let cur = std.json.Cursor.new(raw)
+    let idx: u64 = 0
+    while (idx < 64) {
+        let item_opt: Option<std.json.Cursor> = try { .Some(cur.index(idx)?) } catch { _ => .None }
+        let .Some(it) = item_opt else { break }
+        let gpu_idx = opt_i64_f(it, "gpu_index").to_i32()
+        let vk_idx = opt_i64_f(it, "vk_index").to_i32()
+        let name = opt_str_f(it, "name")
+        let desc = opt_str_f(it, "description")
+        let dtype = std.text.ascii_lower_str(opt_str_f(it, "type"))
+        let mfree = (try { it.field("memory_free_mb")?.as_u64()? } catch { _ => 0u64 })
+        let mtotal = (try { it.field("memory_total_mb")?.as_u64()? } catch { _ => 0u64 })
+        let label = if (!desc.trim().is_empty()) { desc.clone() } else { name.clone() }
+        let is_d = dtype == "dgpu" || std.text.ascii_lower_str(label).contains("rtx") || std.text.ascii_lower_str(label).contains("nvidia")
+        out.push(WhisperGpuDevice {
+            vk_index: vk_idx
+            gpu_index: gpu_idx
+            name: label
+            description: desc
+            device_type: dtype
+            memory_free_mb: mfree
+            memory_total_mb: mtotal
+            is_discrete: is_d
+        })
+        idx += 1
+    }
+    out
 }
 
 fn read_u32_le_buf(buf: [u8], off: u64) -> u32 {
@@ -151,6 +199,11 @@ pub fn enumerate_whisper_gpus(helper_path: str) -> Vec<WhisperGpuDevice> needs {
     }
     let .Some(out) = tc_proc.run_capture(helper_path, ["--list-devices"], 32768, 5000) else {
         return []
+    }
+    let trimmed = out.trim()
+    if (trimmed.starts_with("[")) {
+        let parsed = parse_whisper_gpus_json(std.bytes.of_str(trimmed).view_of())
+        if (parsed.len() > 0) { return parsed }
     }
     let devs: Vec<WhisperGpuDevice> = []
     let lines = out.split("\n")
@@ -309,4 +362,11 @@ test "TCWS and TCW2 binary request encoding and JSON frame decode" {
 
     let rs = resample_linear_mono([0.0, 1.0, 0.0, -1.0], 32000u32, 16000u32)
     assert rs.len() == 2
+
+    let gpu_json = "[{\"gpu_index\":0,\"vk_index\":0,\"name\":\"Vulkan0\",\"description\":\"NVIDIA GeForce RTX 4070\",\"type\":\"dgpu\",\"memory_free_mb\":10240,\"memory_total_mb\":12288}]"
+    let gpus = parse_whisper_gpus_json(std.bytes.of_str(gpu_json).view_of())
+    assert gpus.len() == 1 && gpus[0].is_discrete && gpus[0].memory_total_mb == 12288 && gpus[0].name == "NVIDIA GeForce RTX 4070"
+    assert smart_stt_threads(0, 4, false) == 2
+    assert smart_stt_threads(0, 16, true) == 2
+    assert smart_stt_threads(0, 16, false) == 4
 }

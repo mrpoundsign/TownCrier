@@ -1,11 +1,30 @@
 namespace tc_tts
 
 // TownCrier TTS subsystem (pkg/tts):
-// - Voice catalog (supertonic, kokoro, kitten_mini, kitten_nano, piper) with gender & lang metadata
-// - Voice blender & auto-blend pool generation
-// - Prosodic clause chunker & stray-dot cleaner
+// - Canonical Go 89-voice catalog (29 Kokoro EN + 26 Kokoro Intl + 10 Supertonic +
+//   8 Kitten Mini + 8 Kitten Nano + 8 Piper) with gender, language, and speaker ID metadata
+// - 5 HardwarePresets (ultra_low, fast_lean, balanced, beefy, custom)
+// - Local voice blending & embedding interpolation helpers (float32 slices, LE byte banks,
+//   Kokoro voices.bin and Supertonic voice.bin builders)
+// - Prosodic clause chunker, stray-dot cleaner, pause-segment splitter, Supertonic pause
+//   normalizer, silence trimmer, and pause-segment joiner (pkg/tts/chunker.go)
 // - Issue #21 Frequency-Gated Audio Cache (promotes to disk only when count >= 2 or alert template)
-// - TtsEngine service with failover helper
+// - TtsEngine stub & failover helpers
+
+pub const DEFAULT_VOICE_ID: str = "af_bella"
+
+pub const MODEL_KOKORO: str = "kokoro"
+pub const MODEL_KOKORO_INTL: str = "kokoro_intl"
+pub const MODEL_SUPERTONIC: str = "supertonic"
+pub const MODEL_KITTEN_MINI: str = "kitten_mini"
+pub const MODEL_KITTEN_NANO: str = "kitten_nano"
+pub const MODEL_PIPER: str = "piper"
+
+pub const PRESET_ULTRA_LOW: str = "ultra_low"
+pub const PRESET_FAST_LEAN: str = "fast_lean"
+pub const PRESET_BALANCED: str = "balanced"
+pub const PRESET_BEEFY: str = "beefy"
+pub const PRESET_CUSTOM: str = "custom"
 
 @derive(Copy, Eq, Show)
 pub enum VoiceGender {
@@ -21,22 +40,135 @@ pub struct VoiceInfo {
     pub family: str
     pub lang: str
     pub gender: VoiceGender
+    pub sid: i32 = 0
 }
 
+/// Canonical Go 89-voice catalog matching pkg/tts/engine.go + pkg/tts/presets.go:
+/// 29 Kokoro EN + 26 Kokoro Intl + 10 Supertonic + 8 Kitten Mini + 8 Kitten Nano + 8 Piper.
 pub fn voice_catalog() -> Vec<VoiceInfo> {
     [
-        VoiceInfo { id: "af_heart", name: "Heart (US)", family: "kokoro", lang: "en-US", gender: .Feminine }
-        VoiceInfo { id: "af_bella", name: "Bella (US)", family: "kokoro", lang: "en-US", gender: .Feminine }
-        VoiceInfo { id: "am_adam", name: "Adam (US)", family: "kokoro", lang: "en-US", gender: .Masculine }
-        VoiceInfo { id: "bf_emma", name: "Emma (UK)", family: "kokoro", lang: "en-GB", gender: .Feminine }
-        VoiceInfo { id: "bm_george", name: "George (UK)", family: "kokoro", lang: "en-GB", gender: .Masculine }
-        VoiceInfo { id: "st_f1", name: "Supertonic F1", family: "supertonic", lang: "en-US", gender: .Feminine }
-        VoiceInfo { id: "st_m1", name: "Supertonic M1", family: "supertonic", lang: "en-US", gender: .Masculine }
-        VoiceInfo { id: "st_n1", name: "Supertonic Neutral", family: "supertonic", lang: "en-US", gender: .Neutral }
-        VoiceInfo { id: "km_en", name: "Kitten Mini", family: "kitten_mini", lang: "en-US", gender: .Neutral }
-        VoiceInfo { id: "kn_en", name: "Kitten Nano", family: "kitten_nano", lang: "en-US", gender: .Neutral }
-        VoiceInfo { id: "piper_amy", name: "Piper Amy", family: "piper", lang: "en-US", gender: .Feminine }
+        // Kokoro EN (29 voices)
+        VoiceInfo { id: "af", name: "Default Blend — US Female (af)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 3 }
+        VoiceInfo { id: "af_heart", name: "Heart — US Female (af_heart)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 3 }
+        VoiceInfo { id: "af_alloy", name: "Alloy — US Female (af_alloy)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 0 }
+        VoiceInfo { id: "af_aoede", name: "Aoede — US Female (af_aoede)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 1 }
+        VoiceInfo { id: "af_bella", name: "Bella — US Female (af_bella)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 2 }
+        VoiceInfo { id: "af_jessica", name: "Jessica — US Female (af_jessica)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 4 }
+        VoiceInfo { id: "af_kore", name: "Kore — US Female (af_kore)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 5 }
+        VoiceInfo { id: "af_nicole", name: "Nicole — US Female (af_nicole)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 6 }
+        VoiceInfo { id: "af_nova", name: "Nova — US Female (af_nova)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 7 }
+        VoiceInfo { id: "af_river", name: "River — US Female (af_river)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 8 }
+        VoiceInfo { id: "af_sarah", name: "Sarah — US Female (af_sarah)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 9 }
+        VoiceInfo { id: "af_sky", name: "Sky — US Female (af_sky)", family: "kokoro", lang: "en-US", gender: .Feminine, sid: 10 }
+        VoiceInfo { id: "am_adam", name: "Adam — US Male (am_adam)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 11 }
+        VoiceInfo { id: "am_echo", name: "Echo — US Male (am_echo)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 12 }
+        VoiceInfo { id: "am_eric", name: "Eric — US Male (am_eric)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 13 }
+        VoiceInfo { id: "am_fenrir", name: "Fenrir — US Male (am_fenrir)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 14 }
+        VoiceInfo { id: "am_liam", name: "Liam — US Male (am_liam)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 15 }
+        VoiceInfo { id: "am_michael", name: "Michael — US Male (am_michael)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 16 }
+        VoiceInfo { id: "am_onyx", name: "Onyx — US Male (am_onyx)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 17 }
+        VoiceInfo { id: "am_puck", name: "Puck — US Male (am_puck)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 18 }
+        VoiceInfo { id: "am_santa", name: "Santa — US Male (am_santa)", family: "kokoro", lang: "en-US", gender: .Masculine, sid: 19 }
+        VoiceInfo { id: "bf_alice", name: "Alice — UK Female (bf_alice)", family: "kokoro", lang: "en-GB", gender: .Feminine, sid: 20 }
+        VoiceInfo { id: "bf_emma", name: "Emma — UK Female (bf_emma)", family: "kokoro", lang: "en-GB", gender: .Feminine, sid: 21 }
+        VoiceInfo { id: "bf_isabella", name: "Isabella — UK Female (bf_isabella)", family: "kokoro", lang: "en-GB", gender: .Feminine, sid: 22 }
+        VoiceInfo { id: "bf_lily", name: "Lily — UK Female (bf_lily)", family: "kokoro", lang: "en-GB", gender: .Feminine, sid: 23 }
+        VoiceInfo { id: "bm_daniel", name: "Daniel — UK Male (bm_daniel)", family: "kokoro", lang: "en-GB", gender: .Masculine, sid: 24 }
+        VoiceInfo { id: "bm_fable", name: "Fable — UK Male (bm_fable)", family: "kokoro", lang: "en-GB", gender: .Masculine, sid: 25 }
+        VoiceInfo { id: "bm_george", name: "George — UK Male (bm_george)", family: "kokoro", lang: "en-GB", gender: .Masculine, sid: 26 }
+        VoiceInfo { id: "bm_lewis", name: "Lewis — UK Male (bm_lewis)", family: "kokoro", lang: "en-GB", gender: .Masculine, sid: 27 }
+
+        // Kokoro International (26 voices)
+        VoiceInfo { id: "kokoro_intl:ef_dora", name: "Dora — Spanish Female (kokoro_intl:ef_dora)", family: "kokoro_intl", lang: "es", gender: .Feminine, sid: 28 }
+        VoiceInfo { id: "kokoro_intl:em_alex", name: "Alex — Spanish Male (kokoro_intl:em_alex)", family: "kokoro_intl", lang: "es", gender: .Masculine, sid: 29 }
+        VoiceInfo { id: "kokoro_intl:em_santa", name: "Santa — Spanish Male (kokoro_intl:em_santa)", family: "kokoro_intl", lang: "es", gender: .Masculine, sid: 53 }
+        VoiceInfo { id: "kokoro_intl:ff_siwis", name: "Siwis — French Female (kokoro_intl:ff_siwis)", family: "kokoro_intl", lang: "fr", gender: .Feminine, sid: 30 }
+        VoiceInfo { id: "kokoro_intl:hf_alpha", name: "Alpha — Hindi Female (kokoro_intl:hf_alpha)", family: "kokoro_intl", lang: "hi", gender: .Feminine, sid: 31 }
+        VoiceInfo { id: "kokoro_intl:hf_beta", name: "Beta — Hindi Female (kokoro_intl:hf_beta)", family: "kokoro_intl", lang: "hi", gender: .Feminine, sid: 32 }
+        VoiceInfo { id: "kokoro_intl:hm_omega", name: "Omega — Hindi Male (kokoro_intl:hm_omega)", family: "kokoro_intl", lang: "hi", gender: .Masculine, sid: 33 }
+        VoiceInfo { id: "kokoro_intl:hm_psi", name: "Psi — Hindi Male (kokoro_intl:hm_psi)", family: "kokoro_intl", lang: "hi", gender: .Masculine, sid: 34 }
+        VoiceInfo { id: "kokoro_intl:if_sara", name: "Sara — Italian Female (kokoro_intl:if_sara)", family: "kokoro_intl", lang: "it", gender: .Feminine, sid: 35 }
+        VoiceInfo { id: "kokoro_intl:im_nicola", name: "Nicola — Italian Male (kokoro_intl:im_nicola)", family: "kokoro_intl", lang: "it", gender: .Masculine, sid: 36 }
+        VoiceInfo { id: "kokoro_intl:jf_alpha", name: "Alpha — Japanese Female (kokoro_intl:jf_alpha)", family: "kokoro_intl", lang: "ja", gender: .Feminine, sid: 37 }
+        VoiceInfo { id: "kokoro_intl:jf_gongitsune", name: "Gongitsune — Japanese Female (kokoro_intl:jf_gongitsune)", family: "kokoro_intl", lang: "ja", gender: .Feminine, sid: 38 }
+        VoiceInfo { id: "kokoro_intl:jf_nezumi", name: "Nezumi — Japanese Female (kokoro_intl:jf_nezumi)", family: "kokoro_intl", lang: "ja", gender: .Feminine, sid: 39 }
+        VoiceInfo { id: "kokoro_intl:jf_tebukuro", name: "Tebukuro — Japanese Female (kokoro_intl:jf_tebukuro)", family: "kokoro_intl", lang: "ja", gender: .Feminine, sid: 40 }
+        VoiceInfo { id: "kokoro_intl:jm_kumo", name: "Kumo — Japanese Male (kokoro_intl:jm_kumo)", family: "kokoro_intl", lang: "ja", gender: .Masculine, sid: 41 }
+        VoiceInfo { id: "kokoro_intl:pf_dora", name: "Dora — Portuguese Female (kokoro_intl:pf_dora)", family: "kokoro_intl", lang: "pt", gender: .Feminine, sid: 42 }
+        VoiceInfo { id: "kokoro_intl:pm_alex", name: "Alex — Portuguese Male (kokoro_intl:pm_alex)", family: "kokoro_intl", lang: "pt", gender: .Masculine, sid: 43 }
+        VoiceInfo { id: "kokoro_intl:pm_santa", name: "Santa — Portuguese Male (kokoro_intl:pm_santa)", family: "kokoro_intl", lang: "pt", gender: .Masculine, sid: 44 }
+        VoiceInfo { id: "kokoro_intl:zf_xiaobei", name: "Xiaobei — Mandarin Female (kokoro_intl:zf_xiaobei)", family: "kokoro_intl", lang: "zh", gender: .Feminine, sid: 45 }
+        VoiceInfo { id: "kokoro_intl:zf_xiaoni", name: "Xiaoni — Mandarin Female (kokoro_intl:zf_xiaoni)", family: "kokoro_intl", lang: "zh", gender: .Feminine, sid: 46 }
+        VoiceInfo { id: "kokoro_intl:zf_xiaoxiao", name: "Xiaoxiao — Mandarin Female (kokoro_intl:zf_xiaoxiao)", family: "kokoro_intl", lang: "zh", gender: .Feminine, sid: 47 }
+        VoiceInfo { id: "kokoro_intl:zf_xiaoyi", name: "Xiaoyi — Mandarin Female (kokoro_intl:zf_xiaoyi)", family: "kokoro_intl", lang: "zh", gender: .Feminine, sid: 48 }
+        VoiceInfo { id: "kokoro_intl:zm_yunjian", name: "Yunjian — Mandarin Male (kokoro_intl:zm_yunjian)", family: "kokoro_intl", lang: "zh", gender: .Masculine, sid: 49 }
+        VoiceInfo { id: "kokoro_intl:zm_yunxi", name: "Yunxi — Mandarin Male (kokoro_intl:zm_yunxi)", family: "kokoro_intl", lang: "zh", gender: .Masculine, sid: 50 }
+        VoiceInfo { id: "kokoro_intl:zm_yunxia", name: "Yunxia — Mandarin Male (kokoro_intl:zm_yunxia)", family: "kokoro_intl", lang: "zh", gender: .Masculine, sid: 51 }
+        VoiceInfo { id: "kokoro_intl:zm_yunyang", name: "Yunyang — Mandarin Male (kokoro_intl:zm_yunyang)", family: "kokoro_intl", lang: "zh", gender: .Masculine, sid: 52 }
+
+        // Supertonic INT8 (10 voices)
+        VoiceInfo { id: "supertonic:f1", name: "Supertonic F1 — Warm US Female (supertonic:f1)", family: "supertonic", lang: "en-US", gender: .Feminine, sid: 0 }
+        VoiceInfo { id: "supertonic:f2", name: "Supertonic F2 — Bright US Female (supertonic:f2)", family: "supertonic", lang: "en-US", gender: .Feminine, sid: 1 }
+        VoiceInfo { id: "supertonic:f3", name: "Supertonic F3 — Calm US Female (supertonic:f3)", family: "supertonic", lang: "en-US", gender: .Feminine, sid: 2 }
+        VoiceInfo { id: "supertonic:f4", name: "Supertonic F4 — Expressive US Female (supertonic:f4)", family: "supertonic", lang: "en-US", gender: .Feminine, sid: 3 }
+        VoiceInfo { id: "supertonic:f5", name: "Supertonic F5 — Clear US Female (supertonic:f5)", family: "supertonic", lang: "en-US", gender: .Feminine, sid: 4 }
+        VoiceInfo { id: "supertonic:m1", name: "Supertonic M1 — Light Tenor Male (supertonic:m1)", family: "supertonic", lang: "en-US", gender: .Masculine, sid: 5 }
+        VoiceInfo { id: "supertonic:m2", name: "Supertonic M2 — Deep US Male (supertonic:m2)", family: "supertonic", lang: "en-US", gender: .Masculine, sid: 6 }
+        VoiceInfo { id: "supertonic:m3", name: "Supertonic M3 — Calm Baritone Male (supertonic:m3)", family: "supertonic", lang: "en-US", gender: .Masculine, sid: 7 }
+        VoiceInfo { id: "supertonic:m4", name: "Supertonic M4 — Narrator US Male (supertonic:m4)", family: "supertonic", lang: "en-US", gender: .Masculine, sid: 8 }
+        VoiceInfo { id: "supertonic:m5", name: "Supertonic M5 — Deep Casual Male (supertonic:m5)", family: "supertonic", lang: "en-US", gender: .Masculine, sid: 9 }
+
+        // Kitten v0.8 Mini (8 voices)
+        VoiceInfo { id: "kitten_mini:f1", name: "Kitten Mini F1 — Bright US Female (kitten_mini:f1)", family: "kitten_mini", lang: "en-US", gender: .Feminine, sid: 1 }
+        VoiceInfo { id: "kitten_mini:f2", name: "Kitten Mini F2 — Soft US Female (kitten_mini:f2)", family: "kitten_mini", lang: "en-US", gender: .Feminine, sid: 3 }
+        VoiceInfo { id: "kitten_mini:f3", name: "Kitten Mini F3 — Clear US Female (kitten_mini:f3)", family: "kitten_mini", lang: "en-US", gender: .Feminine, sid: 5 }
+        VoiceInfo { id: "kitten_mini:f4", name: "Kitten Mini F4 — High Anime Female (kitten_mini:f4)", family: "kitten_mini", lang: "en-US", gender: .Feminine, sid: 7 }
+        VoiceInfo { id: "kitten_mini:m1", name: "Kitten Mini M1 — Deep US Male (kitten_mini:m1)", family: "kitten_mini", lang: "en-US", gender: .Masculine, sid: 2 }
+        VoiceInfo { id: "kitten_mini:m2", name: "Kitten Mini M2 — Tenor US Male (kitten_mini:m2)", family: "kitten_mini", lang: "en-US", gender: .Masculine, sid: 0 }
+        VoiceInfo { id: "kitten_mini:m3", name: "Kitten Mini M3 — Light Tenor Male (kitten_mini:m3)", family: "kitten_mini", lang: "en-US", gender: .Masculine, sid: 4 }
+        VoiceInfo { id: "kitten_mini:m4", name: "Kitten Mini M4 — Androgynous / High Pitch (kitten_mini:m4)", family: "kitten_mini", lang: "en-US", gender: .Neutral, sid: 6 }
+
+        // Kitten v0.8 Nano INT8 (8 voices)
+        VoiceInfo { id: "kitten_nano:f1", name: "Kitten Nano F1 — Bright US Female (kitten_nano:f1)", family: "kitten_nano", lang: "en-US", gender: .Feminine, sid: 1 }
+        VoiceInfo { id: "kitten_nano:f2", name: "Kitten Nano F2 — Soft US Female (kitten_nano:f2)", family: "kitten_nano", lang: "en-US", gender: .Feminine, sid: 3 }
+        VoiceInfo { id: "kitten_nano:f3", name: "Kitten Nano F3 — Clear US Female (kitten_nano:f3)", family: "kitten_nano", lang: "en-US", gender: .Feminine, sid: 5 }
+        VoiceInfo { id: "kitten_nano:f4", name: "Kitten Nano F4 — High Anime Female (kitten_nano:f4)", family: "kitten_nano", lang: "en-US", gender: .Feminine, sid: 7 }
+        VoiceInfo { id: "kitten_nano:m1", name: "Kitten Nano M1 — Deep US Male (kitten_nano:m1)", family: "kitten_nano", lang: "en-US", gender: .Masculine, sid: 2 }
+        VoiceInfo { id: "kitten_nano:m2", name: "Kitten Nano M2 — Tenor US Male (kitten_nano:m2)", family: "kitten_nano", lang: "en-US", gender: .Masculine, sid: 0 }
+        VoiceInfo { id: "kitten_nano:m3", name: "Kitten Nano M3 — Light Tenor Male (kitten_nano:m3)", family: "kitten_nano", lang: "en-US", gender: .Masculine, sid: 4 }
+        VoiceInfo { id: "kitten_nano:m4", name: "Kitten Nano M4 — Androgynous / High Pitch (kitten_nano:m4)", family: "kitten_nano", lang: "en-US", gender: .Neutral, sid: 6 }
+
+        // Piper LibriTTS-High INT8 (8 curated speakers)
+        VoiceInfo { id: "piper:spk_0", name: "Piper LibriTTS — Clear US Female (piper:spk_0)", family: "piper", lang: "en-US", gender: .Feminine, sid: 0 }
+        VoiceInfo { id: "piper:spk_1", name: "Piper LibriTTS — Warm US Male (piper:spk_1)", family: "piper", lang: "en-US", gender: .Masculine, sid: 1 }
+        VoiceInfo { id: "piper:spk_2", name: "Piper LibriTTS — Soft US Female (piper:spk_2)", family: "piper", lang: "en-US", gender: .Feminine, sid: 2 }
+        VoiceInfo { id: "piper:spk_3", name: "Piper LibriTTS — Deep US Male (piper:spk_3)", family: "piper", lang: "en-US", gender: .Masculine, sid: 3 }
+        VoiceInfo { id: "piper:spk_4", name: "Piper LibriTTS — Classic UK Female (piper:spk_4)", family: "piper", lang: "en-GB", gender: .Feminine, sid: 4 }
+        VoiceInfo { id: "piper:spk_5", name: "Piper LibriTTS — Classic UK Male (piper:spk_5)", family: "piper", lang: "en-GB", gender: .Masculine, sid: 5 }
+        VoiceInfo { id: "piper:spk_10", name: "Piper LibriTTS — Storyteller Female (piper:spk_10)", family: "piper", lang: "en-US", gender: .Feminine, sid: 10 }
+        VoiceInfo { id: "piper:spk_20", name: "Piper LibriTTS — Storyteller Male (piper:spk_20)", family: "piper", lang: "en-US", gender: .Masculine, sid: 20 }
     ]
+}
+
+fn canonicalize_legacy_voice_id(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match (low) {
+        "st_f1" => "supertonic:f1"
+        "st_f2" => "supertonic:f2"
+        "st_f3" => "supertonic:f3"
+        "st_f4" => "supertonic:f4"
+        "st_f5" => "supertonic:f5"
+        "st_m1" => "supertonic:m1"
+        "st_m2" => "supertonic:m2"
+        "st_m3" => "supertonic:m3"
+        "st_m4" => "supertonic:m4"
+        "st_m5" => "supertonic:m5"
+        "st_n1" => "supertonic:f3"
+        "km_en" => "kitten_mini:f1"
+        "kn_en" => "kitten_nano:f1"
+        "piper_amy" => "piper:spk_0"
+        _ => low
+    }
 }
 
 pub fn voice_ids_for_models(families: [str]) -> Vec<str> {
@@ -57,22 +189,156 @@ pub fn voice_ids_for_models(families: [str]) -> Vec<str> {
 }
 
 pub fn find_voice(id: str) -> Option<VoiceInfo> {
+    let canon = canonicalize_legacy_voice_id(id)
     for v in voice_catalog() {
-        if (v.id == id) {
+        if (v.id == canon) {
+            return .Some(v.clone())
+        }
+    }
+    // Check bare kokoro_intl id (e.g. "ff_siwis" -> "kokoro_intl:ff_siwis")
+    let intl = "kokoro_intl:${canon}"
+    for v in voice_catalog() {
+        if (v.id == intl) {
             return .Some(v.clone())
         }
     }
     .None
 }
 
+pub fn voice_family(voice_id: str) -> str {
+    let id = canonicalize_legacy_voice_id(voice_id)
+    if (id.starts_with("kokoro_intl:")) { return MODEL_KOKORO_INTL }
+    if (id.starts_with("kokoro_blend:") || id.starts_with("kokoro:")) { return MODEL_KOKORO }
+    if (id.starts_with("supertonic_blend:") || id.starts_with("supertonic:")) { return MODEL_SUPERTONIC }
+    if (id.starts_with("kitten_mini:") || id.starts_with("kitten:")) { return MODEL_KITTEN_MINI }
+    if (id.starts_with("kitten_nano:")) { return MODEL_KITTEN_NANO }
+    if (id.starts_with("piper:")) { return MODEL_PIPER }
+    if (find_voice(id) is .Some(v)) {
+        return v.family
+    }
+    MODEL_KOKORO
+}
+
 // =========================================================================
-// Voice Blender
+// Hardware Presets (pkg/tts/presets.go)
 // =========================================================================
+
+@derive(Eq, Show)
+pub struct HardwarePreset {
+    pub id: str
+    pub label: str
+    pub enabled_models: Vec<str> = []
+    pub use_gpu: bool = false
+    pub num_threads: i64 = 4
+    pub max_clause_words: i64 = 12
+    pub idle_unload_minutes: i64 = 0
+    pub default_voice: str = "af_bella"
+    pub description: str = ""
+}
+
+pub fn hardware_presets() -> Vec<HardwarePreset> {
+    [
+        HardwarePreset {
+            id: PRESET_ULTRA_LOW
+            label: "Ultra-Low Resource — Kitten Nano INT8 (~545 MB)"
+            enabled_models: [MODEL_KITTEN_NANO]
+            use_gpu: false
+            num_threads: 2
+            max_clause_words: 8
+            idle_unload_minutes: 5
+            default_voice: "kitten_nano:f1"
+            description: "Lowest possible RAM (~545 MB active, auto-unloads when idle) and fast CPU response (~0.4s)."
+        }
+        HardwarePreset {
+            id: PRESET_FAST_LEAN
+            label: "Fast & Lean CPU (Default) — Supertonic INT8 (~600 MB)"
+            enabled_models: [MODEL_SUPERTONIC]
+            use_gpu: false
+            num_threads: 4
+            max_clause_words: 12
+            idle_unload_minutes: 0
+            default_voice: "supertonic:f1"
+            description: "Recommended for streamers: 15x real-time CPU speed (~0.2s start, 0% GPU, 44.1 kHz, ~600 MB RAM) with near-Kokoro naturalness."
+        }
+        HardwarePreset {
+            id: PRESET_BALANCED
+            label: "Studio Quality CPU — Kokoro-82M INT8 (~710 MB)"
+            enabled_models: [MODEL_KOKORO]
+            use_gpu: false
+            num_threads: 4
+            max_clause_words: 12
+            idle_unload_minutes: 0
+            default_voice: DEFAULT_VOICE_ID
+            description: "Most natural-sounding voices in ~710 MB RAM on CPU, with ~2.5–3.5s delay before speaking."
+        }
+        HardwarePreset {
+            id: PRESET_BEEFY
+            label: "Beefy Stream Rig — DirectML GPU + Multi-Pack (~1.7 GB)"
+            enabled_models: [MODEL_KOKORO, MODEL_SUPERTONIC, MODEL_KITTEN_MINI, MODEL_PIPER]
+            use_gpu: true
+            num_threads: 6
+            max_clause_words: 16
+            idle_unload_minutes: 0
+            default_voice: DEFAULT_VOICE_ID
+            description: "Uses your graphics card (when available) for instant Kokoro speech (~0.3s start) plus Supertonic, Kitten Mini, and Piper voices (~1.7 GB total RAM)."
+        }
+        HardwarePreset {
+            id: PRESET_CUSTOM
+            label: "Custom Configuration (Manual Selection)"
+            enabled_models: []
+            use_gpu: false
+            num_threads: 4
+            max_clause_words: 12
+            idle_unload_minutes: 0
+            default_voice: DEFAULT_VOICE_ID
+            description: "Customize GPU acceleration, CPU threads, clause chunking, and voice model packs below."
+        }
+    ]
+}
+
+pub fn preset_by_id(id: str) -> HardwarePreset {
+    let clean = std.text.ascii_lower_str(id.trim())
+    let all = hardware_presets()
+    for p in all {
+        if (p.id == clean) {
+            return p.clone()
+        }
+    }
+    all[1].clone() // PRESET_FAST_LEAN default
+}
+
+// =========================================================================
+// Voice Blender & Local Voice Embedding Interpolation (pkg/tts/blend.go)
+// =========================================================================
+
+pub const KOKORO_BLEND_PREFIX: str = "kokoro_blend:"
+pub const SUPERTONIC_BLEND_PREFIX: str = "supertonic_blend:"
+pub const KOKORO_FLOATS_PER_SPEAKER: u64 = 510 * 256
+pub const KOKORO_BYTES_PER_SPEAKER: u64 = 510 * 256 * 4
 
 @derive(Eq, Show)
 pub struct BlendPart {
     pub voice_id: str
     pub weight: f32
+}
+
+pub fn canonical_blend_family(family: str) -> str {
+    let low = std.text.ascii_lower_str(family.trim())
+    if (low == MODEL_KOKORO || low == MODEL_KOKORO_INTL) { return MODEL_KOKORO }
+    if (low == MODEL_SUPERTONIC) { return MODEL_SUPERTONIC }
+    ""
+}
+
+pub fn is_custom_blend_voice_id(voice_id: str) -> bool {
+    let low = std.text.ascii_lower_str(voice_id.trim())
+    low.starts_with(KOKORO_BLEND_PREFIX) || low.starts_with(SUPERTONIC_BLEND_PREFIX)
+}
+
+pub fn clamp_blend_weight(w: f32) -> f32 {
+    if (!std.f32.is_finite(w)) { return 0.5 }
+    if (w < 0.0) { return 0.0 }
+    if (w > 1.0) { return 1.0 }
+    w
 }
 
 pub fn blend_voice_id(parts: [BlendPart]) -> str {
@@ -89,7 +355,12 @@ pub fn blend_voice_id(parts: [BlendPart]) -> str {
 }
 
 pub fn blend_embeddings(a: [f32], b: [f32], ratio_b: f32) -> Vec<f32> {
-    let t = if (ratio_b < 0.0) { 0.0 } else if (ratio_b > 1.0) { 1.0 } else { ratio_b }
+    blend_voice_embeddings(a, b, ratio_b)
+}
+
+/// Linearly interpolates two speaker style embedding vectors: out[i] = (1 - w)*a[i] + w*b[i].
+pub fn blend_voice_embeddings(a: [f32], b: [f32], weight_b: f32) -> Vec<f32> {
+    let t = clamp_blend_weight(weight_b)
     let inv = 1.0 - t
     let n = std.num.min(a.len(), b.len())
     let out: Vec<f32> = Vec.with_capacity(n)
@@ -97,6 +368,121 @@ pub fn blend_embeddings(a: [f32], b: [f32], ratio_b: f32) -> Vec<f32> {
         out.push(a[i] * inv + b[i] * t)
     }
     out
+}
+
+fn read_u32_le_bytes(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() |
+        (buf[off + 1].to_u32() << 8) |
+        (buf[off + 2].to_u32() << 16) |
+        (buf[off + 3].to_u32() << 24)
+}
+
+fn read_u64_le_bytes(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le_bytes(buf, off).to_u64()
+    let hi = read_u32_le_bytes(buf, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// Linearly interpolates two packed little-endian float32 speaker embedding slices (as stored in voices.bin / voice.bin).
+pub fn blend_voice_embeddings_le_bytes(a_bytes: [u8], b_bytes: [u8], weight_b: f32) -> Vec<u8> {
+    let n_bytes = std.num.min(a_bytes.len(), b_bytes.len())
+    let count = n_bytes / 4
+    let t = clamp_blend_weight(weight_b)
+    let inv = 1.0 - t
+    let out = std.bytes.Bytes.with_capacity(count * 4)
+    for i in 0..count {
+        let off = i * 4
+        let va = std.f32.from_bits(read_u32_le_bytes(a_bytes, off))
+        let vb = std.f32.from_bits(read_u32_le_bytes(b_bytes, off))
+        out.push_u32_le(std.f32.to_bits(va * inv + vb * t))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends one blended speaker row to a packed equal-stride voice bank (e.g. Kokoro voices.bin).
+pub fn append_blended_speaker_bank(
+    src_bank: [u8],
+    bytes_per_speaker: u64,
+    sid_a: u64,
+    sid_b: u64,
+    weight_b: f32,
+) -> Result<Vec<u8>, str> {
+    if (bytes_per_speaker == 0 || bytes_per_speaker % 4 != 0 || src_bank.len() == 0 || src_bank.len() % bytes_per_speaker != 0) {
+        return .Err("invalid voice bank dimensions")
+    }
+    let base_count = src_bank.len() / bytes_per_speaker
+    if (sid_a >= base_count || sid_b >= base_count) {
+        return .Err("speaker ID out of range")
+    }
+    let off_a = sid_a * bytes_per_speaker
+    let off_b = sid_b * bytes_per_speaker
+    let blended = blend_voice_embeddings_le_bytes(
+        src_bank[off_a..off_a + bytes_per_speaker],
+        src_bank[off_b..off_b + bytes_per_speaker],
+        weight_b,
+    )
+    let out = std.bytes.Bytes.with_capacity(src_bank.len() + bytes_per_speaker)
+    out.push_bytes(src_bank)
+    out.push_bytes(blended.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Appends one blended Supertonic speaker style (both TTL and DP tensors) and updates the 6x int64 header.
+pub fn append_blended_supertonic_voice_bin(
+    src_data: [u8],
+    sid_a: u64,
+    sid_b: u64,
+    weight_b: f32,
+) -> Result<Vec<u8>, str> {
+    let header_bytes: u64 = 48
+    if (src_data.len() < header_bytes) {
+        return .Err("supertonic voice.bin too small")
+    }
+    let d0 = read_u64_le_bytes(src_data, 0)
+    let d1 = read_u64_le_bytes(src_data, 8)
+    let d2 = read_u64_le_bytes(src_data, 16)
+    let d3 = read_u64_le_bytes(src_data, 24)
+    let d4 = read_u64_le_bytes(src_data, 32)
+    let d5 = read_u64_le_bytes(src_data, 40)
+    if (d0 == 0 || d0 != d3 || d1 == 0 || d2 == 0 || d4 == 0 || d5 == 0) {
+        return .Err("invalid supertonic voice.bin header")
+    }
+    let ttl_bytes_per_sp = d1 * d2 * 4
+    let dp_bytes_per_sp = d4 * d5 * 4
+    let expected = header_bytes + d0 * (ttl_bytes_per_sp + dp_bytes_per_sp)
+    if (src_data.len() != expected) {
+        return .Err("unexpected supertonic voice.bin size")
+    }
+    if (sid_a >= d0 || sid_b >= d0) {
+        return .Err("supertonic speaker ID out of range")
+    }
+    let ttl_start = header_bytes
+    let dp_start = header_bytes + d0 * ttl_bytes_per_sp
+    let new_count = d0 + 1
+
+    let blended_ttl = blend_voice_embeddings_le_bytes(
+        src_data[ttl_start + sid_a * ttl_bytes_per_sp..ttl_start + (sid_a + 1) * ttl_bytes_per_sp],
+        src_data[ttl_start + sid_b * ttl_bytes_per_sp..ttl_start + (sid_b + 1) * ttl_bytes_per_sp],
+        weight_b,
+    )
+    let blended_dp = blend_voice_embeddings_le_bytes(
+        src_data[dp_start + sid_a * dp_bytes_per_sp..dp_start + (sid_a + 1) * dp_bytes_per_sp],
+        src_data[dp_start + sid_b * dp_bytes_per_sp..dp_start + (sid_b + 1) * dp_bytes_per_sp],
+        weight_b,
+    )
+
+    let out = std.bytes.Bytes.with_capacity(header_bytes + new_count * (ttl_bytes_per_sp + dp_bytes_per_sp))
+    out.push_u64_le(new_count)
+    out.push_u64_le(d1)
+    out.push_u64_le(d2)
+    out.push_u64_le(new_count)
+    out.push_u64_le(d4)
+    out.push_u64_le(d5)
+    out.push_bytes(src_data[ttl_start..dp_start])
+    out.push_bytes(blended_ttl.view_of())
+    out.push_bytes(src_data[dp_start..src_data.len()])
+    out.push_bytes(blended_dp.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
 pub fn auto_blend_ids(base_voices: [str], count: u64) -> Vec<str> {
@@ -119,10 +505,15 @@ pub fn auto_blend_ids(base_voices: [str], count: u64) -> Vec<str> {
 }
 
 // =========================================================================
-// Prosodic Clause Chunker (pkg/tts/chunker.go)
+// Prosodic Clause Chunker & Pause-Segment Processing (pkg/tts/chunker.go)
 // =========================================================================
 
 pub const DEFAULT_MAX_CLAUSE_WORDS: u64 = 12
+pub const DEFAULT_PAUSE_PUNCTUATION_MS: i64 = 220
+const MIN_PAUSE_PUNCTUATION_MS: i64 = 80
+const MAX_PAUSE_PUNCTUATION_MS: i64 = 400
+const PAUSE_EDGE_KEEP_MS: i64 = 20
+const PAUSE_EDGE_FADE_MS: i64 = 5
 
 pub fn clean_espeak_stray_dots(text: str) -> str {
     let words = text.split(" ")
@@ -172,6 +563,437 @@ pub fn chunk_clauses(text: str, max_words_in: u64) -> Vec<str> {
         chunks.push(std.text.join(cur, " "))
     }
     chunks
+}
+
+fn is_space_cp(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+}
+
+fn is_closing_quote_bracket_cp(cp: u32) -> bool {
+    cp == 0x22u32 || cp == 0x27u32 || cp == 0x29u32 || cp == 0x5Du32 || cp == 0x7Du32 ||
+        cp == 0x00BBu32 || cp == 0x201Du32 || cp == 0x2019u32
+}
+
+fn is_punct_cp(cp: u32) -> bool {
+    if (cp >= 0x21u32 && cp <= 0x2Fu32) { return true }
+    if (cp >= 0x3Au32 && cp <= 0x40u32) { return true }
+    if (cp >= 0x5Bu32 && cp <= 0x60u32) { return true }
+    if (cp >= 0x7Bu32 && cp <= 0x7Eu32) { return true }
+    cp == 0x2013u32 || cp == 0x2014u32 || cp == 0x2026u32 ||
+        cp == 0x201Cu32 || cp == 0x201Du32 || cp == 0x2018u32 || cp == 0x2019u32 ||
+        cp == 0x00ABu32 || cp == 0x00BBu32 || cp == 0x3002u32 || cp == 0xFF0Cu32 || cp == 0x3001u32
+}
+
+fn push_cp_bytes(mut b: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        b.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn decode_all_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while (at < s.len()) {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        out.push(cp)
+        at += std.num.max<u64>(d.len, 1u64)
+    }
+    out
+}
+
+fn cps_to_str(cps: [u32], start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity((end - start) * 2)
+    for i in start..end {
+        push_cp_bytes(mut b, cps[i])
+    }
+    b.to_str() ?? ""
+}
+
+fn has_speakable_content(s: str) -> bool {
+    for cp in decode_all_cps(s) {
+        if (!is_space_cp(cp) && !is_punct_cp(cp)) {
+            return true
+        }
+    }
+    false
+}
+
+fn strip_leading_orphan_closing_punct(s: str) -> str {
+    let trimmed = s.trim()
+    let cps = decode_all_cps(trimmed)
+    let i: u64 = 0
+    while (i < cps.len() && is_closing_quote_bracket_cp(cps[i])) {
+        i += 1
+    }
+    if (i == 0) { return trimmed }
+    if (i == cps.len()) { return "" }
+    let next = cps[i]
+    if (is_space_cp(next) || next == 0x2Cu32 || next == 0x3Bu32 || next == 0x3Au32 ||
+        next == 0x2Eu32 || next == 0x21u32 || next == 0x3Fu32) {
+        return cps_to_str(cps.view_of(), i, cps.len()).trim()
+    }
+    trimmed
+}
+
+// Matches a pause delimiter run starting at cps[pos], returning the end index (exclusive) or pos if none.
+// Matches: em-dash (—+), ellipsis (…+), "--"+, ".."+, or whitespace-flanked en-dash (" –+ ").
+fn match_pause_delim_at(cps: [u32], pos: u64) -> u64 {
+    let n = cps.len()
+    let i = pos
+    let matched_any = false
+    while (i < n) {
+        let ws_start = i
+        while (i < n && is_space_cp(cps[i])) { i += 1 }
+        if (i >= n) {
+            if (!matched_any) { return pos }
+            break
+        }
+        let c = cps[i]
+        if (c == 0x2014u32) {
+            while (i < n && cps[i] == 0x2014u32) { i += 1 }
+            while (i < n && is_space_cp(cps[i])) { i += 1 }
+            matched_any = true
+        } else if (c == 0x2026u32) {
+            while (i < n && cps[i] == 0x2026u32) { i += 1 }
+            while (i < n && is_space_cp(cps[i])) { i += 1 }
+            matched_any = true
+        } else if (c == 0x2Du32 && i + 1 < n && cps[i + 1] == 0x2Du32) {
+            while (i < n && cps[i] == 0x2Du32) { i += 1 }
+            while (i < n && is_space_cp(cps[i])) { i += 1 }
+            matched_any = true
+        } else if (c == 0x2Eu32 && i + 1 < n && cps[i + 1] == 0x2Eu32) {
+            while (i < n && cps[i] == 0x2Eu32) { i += 1 }
+            while (i < n && is_space_cp(cps[i])) { i += 1 }
+            matched_any = true
+        } else if (c == 0x2013u32 && i > ws_start) {
+            let j = i
+            while (j < n && cps[j] == 0x2013u32) { j += 1 }
+            if (j < n && is_space_cp(cps[j])) {
+                i = j
+                while (i < n && is_space_cp(cps[i])) { i += 1 }
+                matched_any = true
+            } else {
+                i = ws_start
+                break
+            }
+        } else {
+            i = ws_start
+            break
+        }
+    }
+    if (matched_any) { i } else { pos }
+}
+
+fn split_by_pause_delimiters(text: str) -> (Vec<str>, bool) {
+    let cps = decode_all_cps(text)
+    let parts: Vec<str> = []
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    let found = false
+    while (i < cps.len()) {
+        let end = match_pause_delim_at(cps.view_of(), i)
+        if (end > i) {
+            found = true
+            parts.push(cps_to_str(cps.view_of(), seg_start, i))
+            seg_start = end
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    if (found) {
+        parts.push(cps_to_str(cps.view_of(), seg_start, cps.len()))
+    }
+    (parts, found)
+}
+
+/// Splits a sentence on mid-sentence pause delimiters (em-dash, ellipsis, "--", "..", "...",
+/// and spaced en-dash) while skipping pure-punctuation fragments (pkg/tts/chunker.go).
+pub fn split_pause_segments(clause: str) -> Vec<str> {
+    let trimmed = clause.trim()
+    if (trimmed.is_empty()) { return [] }
+    let (raw_parts, found) = split_by_pause_delimiters(trimmed)
+    if (!found) {
+        return [trimmed]
+    }
+    let segments: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        let p = raw_parts[i].trim()
+        if (i > 0) {
+            p = strip_leading_orphan_closing_punct(p)
+        }
+        if (has_speakable_content(p)) {
+            segments.push(p)
+        }
+    }
+    segments
+}
+
+fn trim_right_weak_punct(s: str) -> str {
+    let cur = s.trim()
+    while (!cur.is_empty()) {
+        let last = cur.byte(cur.len() - 1)
+        if (last == ',' || last == ';' || last == ':' || last == ' ' || last == '\t') {
+            cur = cur[0..cur.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+fn extract_leading_closing_punct(s: str) -> (str, str, bool) {
+    let cps = decode_all_cps(s)
+    let i: u64 = 0
+    while (i < cps.len() && is_closing_quote_bracket_cp(cps[i])) {
+        i += 1
+    }
+    if (i == 0) { return ("", s.clone(), false) }
+    if (i == cps.len()) { return (s.clone(), "", true) }
+    if (is_space_cp(cps[i])) {
+        let q = cps_to_str(cps.view_of(), 0, i)
+        let r = cps_to_str(cps.view_of(), i, cps.len()).trim()
+        return (q, r, true)
+    }
+    ("", s.clone(), false)
+}
+
+/// Rewrites mid-sentence pause punctuation ("—", "…", "--", "...", spaced " – ") into
+/// Supertonic's native "... " pause cue in a single synthesis pass, suppressing pure-punctuation utterances.
+pub fn normalize_supertonic_pause_punctuation(clause: str) -> str {
+    let trimmed = clause.trim()
+    if (trimmed.is_empty()) { return "" }
+    let (raw_parts, found) = split_by_pause_delimiters(trimmed)
+    if (!found) { return trimmed }
+
+    let speakable_idx: Vec<u64> = []
+    for i in 0..raw_parts.len() {
+        if (has_speakable_content(raw_parts[i])) {
+            speakable_idx.push(i)
+        }
+    }
+    if (speakable_idx.len() == 0) { return "" }
+
+    let acc = ""
+    for pos in 0..speakable_idx.len() {
+        let part = raw_parts[speakable_idx[pos]].trim()
+        if (pos == 0) {
+            acc = part
+            continue
+        }
+        acc = trim_right_weak_punct(acc)
+        let (quote, rest, ok) = extract_leading_closing_punct(part)
+        if (ok) {
+            acc = "${acc}...${quote}"
+            if (!rest.is_empty()) {
+                acc = "${acc} ${rest}"
+            }
+        } else {
+            acc = "${acc}... ${part}"
+        }
+    }
+    let last_speak = speakable_idx[speakable_idx.len() - 1]
+    if (last_speak + 1 < raw_parts.len()) {
+        let trail_b = std.bytes.Bytes.new()
+        for k in (last_speak + 1)..raw_parts.len() {
+            trail_b.push_str(raw_parts[k])
+        }
+        let trail = (trail_b.to_str() ?? "").trim()
+        acc = "${trim_right_weak_punct(acc)}...${trail}"
+    }
+    // Collapse whitespace
+    let words: Vec<str> = []
+    for w in acc.split(" ") {
+        let tw = w.trim()
+        if (!tw.is_empty()) { words.push(tw) }
+    }
+    std.text.join(words, " ")
+}
+
+/// Computes target pause gap in milliseconds scaled inversely with speed, clamped to [80, 400] ms.
+pub fn pause_gap_duration_ms(base_ms_in: i64, speed_in: f32) -> i64 {
+    let base_ms = if (base_ms_in <= 0) { DEFAULT_PAUSE_PUNCTUATION_MS } else { base_ms_in }
+    let speed = if (speed_in <= 0.0 || !std.f32.is_finite(speed_in)) { 1.0 } else { speed_in }
+    let raw = (base_ms.to_f64() / speed.to_f64() + 0.5).to_i64()
+    if (raw < MIN_PAUSE_PUNCTUATION_MS) { return MIN_PAUSE_PUNCTUATION_MS }
+    if (raw > MAX_PAUSE_PUNCTUATION_MS) { return MAX_PAUSE_PUNCTUATION_MS }
+    raw
+}
+
+fn signal_peak_f64(samples: [f32]) -> f64 {
+    let peak: f64 = 0.0
+    for s in samples {
+        let v = std.f64.abs(s.to_f64())
+        if (v > peak) { peak = v }
+    }
+    peak
+}
+
+fn window_rms_f64(samples: [f32], start: u64, end: u64) -> f64 {
+    if (end <= start) { return 0.0 }
+    let sum: f64 = 0.0
+    for i in start..end {
+        let v = samples[i].to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum / (end - start).to_f64())
+}
+
+/// Trims excess trailing silence while keeping `keep_ms` ms of natural tail with a 5ms fade-out.
+pub fn trim_trailing_silence(samples: [f32], sample_rate: u32, keep_ms: i64) -> (Vec<f32>, u64) {
+    let copy: Vec<f32> = Vec.with_capacity(samples.len())
+    for s in samples { copy.push(s) }
+    if (samples.len() == 0 || sample_rate == 0) {
+        return (copy, 0)
+    }
+    let peak = signal_peak_f64(samples)
+    if (peak <= 0.002) {
+        return (copy, samples.len())
+    }
+    let thresh = std.num.max<f64>(peak * 0.015, 0.002)
+    let win = std.num.max<u64>(1u64, (sample_rate.to_u64() * 5u64) / 1000u64)
+
+    let active_end: u64 = 0
+    let end = samples.len()
+    while (end > 0) {
+        let start = if (end > win) { end - win } else { 0u64 }
+        if (window_rms_f64(samples, start, end) > thresh) {
+            active_end = end
+            break
+        }
+        end = start
+    }
+    if (active_end == 0) {
+        return (copy, samples.len())
+    }
+    let trailing = samples.len() - active_end
+    let keep_samples = if (keep_ms > 0) { (sample_rate.to_u64() * keep_ms.to_u64()) / 1000u64 } else { 0u64 }
+    if (trailing <= keep_samples) {
+        return (copy, trailing)
+    }
+    let cut = active_end + keep_samples
+    let out: Vec<f32> = Vec.with_capacity(cut)
+    for i in 0..cut { out.push(samples[i]) }
+    let fade = std.num.min<u64>((sample_rate.to_u64() * PAUSE_EDGE_FADE_MS.to_u64()) / 1000u64, out.len())
+    if (fade > 0) {
+        let base = out.len() - fade
+        for i in 0..fade {
+            let gain = ((fade - 1 - i).to_f64() / fade.to_f64()).to_f32()
+            out[base + i] = out[base + i] * gain
+        }
+    }
+    (out, keep_samples)
+}
+
+/// Trims excess leading silence while keeping `keep_ms` ms of natural lead-in with a 5ms fade-in.
+pub fn trim_leading_silence(samples: [f32], sample_rate: u32, keep_ms: i64) -> (Vec<f32>, u64) {
+    let copy: Vec<f32> = Vec.with_capacity(samples.len())
+    for s in samples { copy.push(s) }
+    if (samples.len() == 0 || sample_rate == 0) {
+        return (copy, 0)
+    }
+    let peak = signal_peak_f64(samples)
+    if (peak <= 0.002) {
+        return (copy, samples.len())
+    }
+    let thresh = std.num.max<f64>(peak * 0.015, 0.002)
+    let win = std.num.max<u64>(1u64, (sample_rate.to_u64() * 5u64) / 1000u64)
+
+    let active_start = samples.len()
+    let start: u64 = 0
+    while (start < samples.len()) {
+        let end = std.num.min<u64>(samples.len(), start + win)
+        if (window_rms_f64(samples, start, end) > thresh) {
+            active_start = start
+            break
+        }
+        start = end
+    }
+    if (active_start >= samples.len()) {
+        return (copy, samples.len())
+    }
+    let keep_samples = if (keep_ms > 0) { (sample_rate.to_u64() * keep_ms.to_u64()) / 1000u64 } else { 0u64 }
+    if (active_start <= keep_samples) {
+        return (copy, active_start)
+    }
+    let cut = active_start - keep_samples
+    let out: Vec<f32> = Vec.with_capacity(samples.len() - cut)
+    for i in cut..samples.len() { out.push(samples[i]) }
+    let fade = std.num.min<u64>((sample_rate.to_u64() * PAUSE_EDGE_FADE_MS.to_u64()) / 1000u64, out.len())
+    if (fade > 0) {
+        for i in 0..fade {
+            let gain = (i.to_f64() / fade.to_f64()).to_f32()
+            out[i] = out[i] * gain
+        }
+    }
+    (out, keep_samples)
+}
+
+/// Trims both leading and trailing silence, keeping `keep_ms` ms at each edge.
+pub fn trim_silence(samples: [f32], sample_rate: u32, keep_ms: i64) -> Vec<f32> {
+    let (a, _) = trim_leading_silence(samples, sample_rate, keep_ms)
+    let (b, _) = trim_trailing_silence(a.view_of(), sample_rate, keep_ms)
+    b
+}
+
+/// Concatenates synthesized pause-separated sub-clause buffers with trimmed seam edges
+/// and calibrated silence padding matching `pause_gap_duration_ms(base_pause_ms, speed)`.
+pub fn join_pause_segments(segments: [Vec<f32>], sample_rate_in: u32, base_pause_ms: i64, speed: f32) -> Vec<f32> {
+    if (segments.len() == 0) { return [] }
+    if (segments.len() == 1) { return segments[0].clone() }
+    let sr = if (sample_rate_in == 0) { 24000u32 } else { sample_rate_in }
+    let target_gap = (sr.to_u64() * pause_gap_duration_ms(base_pause_ms, speed).to_u64()) / 1000u64
+
+    let trimmed_bufs: Vec<Vec<f32>> = []
+    let kept_leads: Vec<u64> = []
+    let kept_trails: Vec<u64> = []
+
+    for k in 0..segments.len() {
+        let cur = segments[k].clone()
+        let kl: u64 = 0
+        let kt: u64 = 0
+        if (k > 0) {
+            let (c1, l) = trim_leading_silence(cur.view_of(), sr, PAUSE_EDGE_KEEP_MS)
+            cur = c1
+            kl = l
+        }
+        if (k + 1 < segments.len()) {
+            let (c2, t) = trim_trailing_silence(cur.view_of(), sr, PAUSE_EDGE_KEEP_MS)
+            cur = c2
+            kt = t
+        }
+        trimmed_bufs.push(cur)
+        kept_leads.push(kl)
+        kept_trails.push(kt)
+    }
+
+    let out: Vec<f32> = []
+    for k in 0..trimmed_bufs.len() {
+        if (k > 0) {
+            let existing = kept_trails[k - 1] + kept_leads[k]
+            if (target_gap > existing) {
+                let pad = target_gap - existing
+                for _ in 0..pad { out.push(0.0) }
+            }
+        }
+        for s in trimmed_bufs[k] {
+            out.push(s)
+        }
+    }
+    out
 }
 
 // =========================================================================
@@ -259,7 +1081,6 @@ pub fn synth_stub(req: SynthRequest) -> Vec<f32> fails { TtsError } {
     if (req.text.trim().is_empty()) {
         fail .EmptyText
     }
-    // Deterministic short chime-scaled placeholder PCM for headless testing.
     tc_audio.default_chime_samples()
 }
 
@@ -280,30 +1101,101 @@ pub fn synth_with_failover(req: SynthRequest, remote: RemoteStatus) -> (str, Vec
     ("local_fallback", synth_stub(req)?)
 }
 
-test "voice catalog filters by model family and finds gender metadata" {
-    let kokoro = voice_ids_for_models(["kokoro"])
-    assert kokoro.len() == 5
-    let .Some(george) = find_voice("bm_george") else {
+test "canonical Go 89-voice catalog and 5 hardware presets" {
+    let all = voice_catalog()
+    assert all.len() == 89
+    assert voice_ids_for_models(["kokoro"]).len() == 29
+    assert voice_ids_for_models(["kokoro_intl"]).len() == 26
+    assert voice_ids_for_models(["supertonic"]).len() == 10
+    assert voice_ids_for_models(["kitten_mini"]).len() == 8
+    assert voice_ids_for_models(["kitten_nano"]).len() == 8
+    assert voice_ids_for_models(["piper"]).len() == 8
+
+    let .Some(george) = find_voice("bm_george") else { assert false; return }
+    assert george.gender == .Masculine && george.lang == "en-GB" && george.sid == 26
+    let .Some(st) = find_voice("supertonic:f1") else { assert false; return }
+    assert st.family == "supertonic" && st.sid == 0
+    // Legacy alias resolution stays compatible
+    assert find_voice("st_f1") is .Some(_)
+    assert find_voice("piper:spk_0") is .Some(_)
+    assert find_voice("kitten_mini:f1") is .Some(_)
+
+    let presets = hardware_presets()
+    assert presets.len() == 5
+    assert preset_by_id("fast_lean").default_voice == "supertonic:f1"
+    assert preset_by_id("beefy").use_gpu
+    assert preset_by_id("unknown").id == "fast_lean"
+}
+
+test "voice blender, LE byte embedding interpolation, and Supertonic voice.bin blending" {
+    let id = blend_voice_id([BlendPart { voice_id: "af_heart", weight: 0.6 }, BlendPart { voice_id: "bm_george", weight: 0.4 }])
+    assert id.starts_with("blend(af_heart:")
+    let mixed = blend_voice_embeddings([0.0, 1.0], [1.0, 0.0], 0.25)
+    assert mixed[0] == 0.25 && mixed[1] == 0.75
+
+    // Packed LE speaker bank (2 speakers x 2 floats = 16 bytes)
+    let bank_b = std.bytes.Bytes.new()
+    bank_b.push_u32_le(std.f32.to_bits(0.0)); bank_b.push_u32_le(std.f32.to_bits(2.0))
+    bank_b.push_u32_le(std.f32.to_bits(4.0)); bank_b.push_u32_le(std.f32.to_bits(0.0))
+    let bank = std.bytes.Bytes.into_vec(move bank_b)
+    let .Ok(out_bank) = append_blended_speaker_bank(bank.view_of(), 8, 0, 1, 0.5) else {
         assert false
         return
     }
-    assert george.gender == .Masculine
-    assert george.lang == "en-GB"
+    assert out_bank.len() == 24
+    assert std.f32.from_bits(read_u32_le_bytes(out_bank.view_of(), 16)) == 2.0
+    assert std.f32.from_bits(read_u32_le_bytes(out_bank.view_of(), 20)) == 1.0
+
+    // Synthetic Supertonic voice.bin (2 speakers, ttl=1x2, dp=1x1)
+    let st_b = std.bytes.Bytes.new()
+    st_b.push_u64_le(2); st_b.push_u64_le(1); st_b.push_u64_le(2)
+    st_b.push_u64_le(2); st_b.push_u64_le(1); st_b.push_u64_le(1)
+    // TTL sp0=[1, 3], sp1=[5, 7]
+    st_b.push_u32_le(std.f32.to_bits(1.0)); st_b.push_u32_le(std.f32.to_bits(3.0))
+    st_b.push_u32_le(std.f32.to_bits(5.0)); st_b.push_u32_le(std.f32.to_bits(7.0))
+    // DP sp0=[2], sp1=[6]
+    st_b.push_u32_le(std.f32.to_bits(2.0)); st_b.push_u32_le(std.f32.to_bits(6.0))
+    let st_bin = std.bytes.Bytes.into_vec(move st_b)
+    let .Ok(st_out) = append_blended_supertonic_voice_bin(st_bin.view_of(), 0, 1, 0.25) else {
+        assert false
+        return
+    }
+    assert read_u64_le_bytes(st_out.view_of(), 0) == 3
+    assert read_u64_le_bytes(st_out.view_of(), 24) == 3
+    // Blended TTL at offset 48 + 16 = 64 -> [2.0, 4.0]
+    assert std.f32.from_bits(read_u32_le_bytes(st_out.view_of(), 64)) == 2.0
+    assert std.f32.from_bits(read_u32_le_bytes(st_out.view_of(), 68)) == 4.0
+    // Blended DP at offset 48 + 24 + 8 = 80 -> [3.0]
+    assert std.f32.from_bits(read_u32_le_bytes(st_out.view_of(), 80)) == 3.0
 }
 
-test "voice blender and auto blend pool" {
-    let id = blend_voice_id([BlendPart { voice_id: "af_heart", weight: 0.6 }, BlendPart { voice_id: "bm_george", weight: 0.4 }])
-    assert id.starts_with("blend(af_heart:")
-    let mixed = blend_embeddings([0.0, 1.0], [1.0, 0.0], 0.25)
-    assert mixed[0] == 0.25 && mixed[1] == 0.75
-    let pool = auto_blend_ids(["af_heart", "bm_george", "st_f1"], 2)
-    assert pool.len() == 2
-}
-
-test "prosodic chunker and stray dot cleaner" {
+test "pause segment chunking, Supertonic normalization, silence trimming, and joining" {
     assert clean_espeak_stray_dots("Wait . what is . that") == "Wait. what is. that"
     let chunks = chunk_clauses("one two three four five six seven eight nine ten eleven twelve thirteen fourteen", 6)
     assert chunks.len() == 3
+
+    let segs = split_pause_segments("Wait — what... really -- yes – okay")
+    assert segs.len() == 5
+    assert segs[0] == "Wait" && segs[1] == "what" && segs[4] == "okay"
+    assert split_pause_segments("... — --").len() == 0
+
+    assert normalize_supertonic_pause_punctuation("Wait — what is that") == "Wait... what is that"
+    assert normalize_supertonic_pause_punctuation("Wait, -- really") == "Wait... really"
+    assert normalize_supertonic_pause_punctuation("...") == ""
+
+    assert pause_gap_duration_ms(220, 1.0) == 220
+    assert pause_gap_duration_ms(220, 2.0) == 110
+    assert pause_gap_duration_ms(220, 4.0) == 80
+    assert pause_gap_duration_ms(220, 0.25) == 400
+
+    // Silence trim & join at 1000 Hz (1 sample = 1 ms)
+    let s1: Vec<f32> = Vec.filled(200, 0.0)
+    for i in 50..100u64 { s1[i] = 0.5 }
+    let trimmed = trim_silence(s1.view_of(), 1000u32, 10)
+    assert trimmed.len() < 120 && trimmed.len() >= 50
+
+    let joined = join_pause_segments([s1.clone(), s1.clone()], 1000u32, 220, 1.0)
+    assert joined.len() > 250 && joined.len() < 500
 }
 
 test "frequency-gated audio cache promotes only on 2nd hit or alert" {
@@ -311,15 +1203,12 @@ test "frequency-gated audio cache promotes only on 2nd hit or alert" {
         let cache = AudioCache.new()
         let key = AudioCache.cache_key("af_heart", "Hello chat!")
         let pcm = tc_audio.default_chime_samples()
-        // First time: NOT promoted (long-tail one-off)
         assert !cache.record_and_maybe_store(key, pcm.view_of(), false)
         assert cache.promotions == 0
         assert cache.lookup(key) is .None
-        // Second time: promoted!
         assert cache.record_and_maybe_store(key, pcm.view_of(), false)
         assert cache.promotions == 1
         assert cache.lookup(key) is .Some(_)
-        // Alert template promotes immediately on 1st occurrence
         let alert_key = AudioCache.cache_key("af_heart", "New subscriber!")
         assert cache.record_and_maybe_store(alert_key, pcm.view_of(), true)
         assert cache.promotions == 2

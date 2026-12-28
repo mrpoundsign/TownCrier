@@ -1,11 +1,58 @@
 // Windows Desktop Shell helper for TownCrier (Blood):
-// - Single-instance named mutex + foreground existing window
-// - System Tray icon (Shell_NotifyIconW: Show/Hide, Panic Mute, Quit)
+// - Per-config-dir single-instance named mutex + foreground existing window
+// - System Tray icon (Shell_NotifyIconW: Show/Hide, Panic Mute / Unmute Panic, Quit)
+// - Optional keep_in_tray_on_close WM_CLOSE interception (hide to tray instead of exit)
 // - OS-wide Global Hotkeys (RegisterHotKey: Panic Mute, Cycle TTS Mode)
 // - Window visibility, maximize, and geometry persistence queries
-// Clean no-op stubs on non-Windows targets.
+// Clean deterministic helpers + no-op Win32 stubs on non-Windows targets.
 
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint64_t fnv1a_norm_path(const char *dir) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!dir) return h;
+    // Trim leading whitespace
+    while (*dir == ' ' || *dir == '\t' || *dir == '\r' || *dir == '\n') dir++;
+    size_t len = strlen(dir);
+    // Trim trailing whitespace and path separators
+    while (len > 0 && (dir[len - 1] == ' ' || dir[len - 1] == '\t' ||
+                       dir[len - 1] == '\r' || dir[len - 1] == '\n' ||
+                       dir[len - 1] == '/' || dir[len - 1] == '\\')) {
+        len--;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)dir[i];
+        if (c == '/') c = '\\';
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        h ^= (uint64_t)c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int32_t tc_win_single_instance_mutex_name(const char *config_dir, uint8_t *dst, int32_t cap) {
+    if (!dst || cap <= 0) return 0;
+    char buf[128];
+    if (!config_dir || !config_dir[0]) {
+        snprintf(buf, sizeof(buf), "Local\\TownCrier-Blood-SingleInstance");
+    } else {
+        // Check if trimmed dir is empty
+        const char *p = config_dir;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) {
+            snprintf(buf, sizeof(buf), "Local\\TownCrier-Blood-SingleInstance");
+        } else {
+            uint64_t h = fnv1a_norm_path(config_dir);
+            snprintf(buf, sizeof(buf), "Local\\TownCrier-SingleInstance-%016llx", (unsigned long long)h);
+        }
+    }
+    int32_t len = (int32_t)strlen(buf);
+    if (len > cap) len = cap;
+    memcpy(dst, buf, (size_t)len);
+    return len;
+}
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -14,11 +61,20 @@
 
 #define TC_TRAY_UID 1001
 #define TC_TRAY_MSG (WM_APP + 41)
+#define TC_TRAY_UPDATE_MSG (WM_APP + 42)
 #define TC_MENU_SHOW 2001
 #define TC_MENU_PANIC 2002
 #define TC_MENU_QUIT 2003
 #define TC_HK_PANIC 1
 #define TC_HK_MODE 2
+
+// Event bitmask returned by tc_win_shell_poll_events:
+//  1 = panic hotkey
+//  2 = mode hotkey
+//  4 = show/restore from tray
+//  8 = toggle panic from tray menu
+// 16 = quit from tray menu
+// 32 = main window hidden to tray via WM_CLOSE intercept
 
 static HANDLE g_single_mutex = NULL;
 static HANDLE g_shell_thread = NULL;
@@ -26,13 +82,107 @@ static HWND g_shell_hwnd = NULL;
 static DWORD g_shell_tid = 0;
 static volatile LONG g_shell_events = 0;
 static volatile LONG g_enable_tray = 0;
+static volatile LONG g_panicked = 0;
+static volatile LONG g_keep_in_tray_on_close = 0;
+static volatile LONG g_allow_real_close = 0;
 static volatile LONG g_panic_mods = 0;
 static volatile LONG g_panic_vk = 0;
 static volatile LONG g_mode_mods = 0;
 static volatile LONG g_mode_vk = 0;
 
+static HWND g_subclassed_hwnd = NULL;
+static WNDPROC g_orig_main_wndproc = NULL;
+static NOTIFYICONDATAW g_tray_nid;
+static int g_tray_added = 0;
+
+typedef struct {
+    DWORD pid;
+    HWND found;
+} tc_find_win_ctx_t;
+
+static BOOL CALLBACK enum_proc_main_win(HWND hwnd, LPARAM lp) {
+    tc_find_win_ctx_t *ctx = (tc_find_win_ctx_t *)lp;
+    if (hwnd == g_shell_hwnd) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
+    WCHAR title[128];
+    if (GetWindowTextW(hwnd, title, 128) > 0) {
+        if (wcsstr(title, L"TownCrier") != NULL) {
+            ctx->found = hwnd;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 static HWND find_tc_window(void) {
-    return FindWindowW(NULL, L"TownCrier (Blood)");
+    HWND h = FindWindowW(NULL, L"TownCrier (Blood)");
+    if (h) return h;
+    h = FindWindowW(NULL, L"TownCrier");
+    if (h) return h;
+    tc_find_win_ctx_t ctx;
+    ctx.pid = GetCurrentProcessId();
+    ctx.found = NULL;
+    EnumWindows(enum_proc_main_win, (LPARAM)&ctx);
+    return ctx.found;
+}
+
+static LRESULT CALLBACK tc_main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CLOSE) {
+        if (g_keep_in_tray_on_close && !g_allow_real_close && g_enable_tray) {
+            ShowWindow(hwnd, SW_HIDE);
+            InterlockedOr(&g_shell_events, 32);
+            return 0;
+        }
+    }
+    WNDPROC orig = g_orig_main_wndproc;
+    if (msg == WM_NCDESTROY) {
+        if (g_subclassed_hwnd == hwnd && orig) {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+            g_subclassed_hwnd = NULL;
+            g_orig_main_wndproc = NULL;
+        }
+    }
+    if (orig) {
+        return CallWindowProcW(orig, hwnd, msg, wp, lp);
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void maybe_attach_close_subclass(void) {
+    if (!g_keep_in_tray_on_close) return;
+    if (g_subclassed_hwnd && IsWindow(g_subclassed_hwnd)) return;
+    HWND hwnd = find_tc_window();
+    if (!hwnd) return;
+    WNDPROC prev = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)tc_main_wndproc);
+    if (prev && prev != tc_main_wndproc) {
+        g_orig_main_wndproc = prev;
+        g_subclassed_hwnd = hwnd;
+    }
+}
+
+static void detach_close_subclass(void) {
+    if (g_subclassed_hwnd && g_orig_main_wndproc && IsWindow(g_subclassed_hwnd)) {
+        SetWindowLongPtrW(g_subclassed_hwnd, GWLP_WNDPROC, (LONG_PTR)g_orig_main_wndproc);
+    }
+    g_subclassed_hwnd = NULL;
+    g_orig_main_wndproc = NULL;
+}
+
+static HICON load_app_tray_icon(HINSTANCE hinst) {
+    HICON ic = LoadIconW(hinst, MAKEINTRESOURCEW(1));
+    if (ic) return ic;
+    WCHAR exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        HICON extracted = ExtractIconW(hinst, exe, 0);
+        if (extracted && extracted != (HICON)1) {
+            return extracted;
+        }
+    }
+    return LoadIconW(NULL, MAKEINTRESOURCEW(32512));
 }
 
 static LRESULT CALLBACK tc_shell_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -45,7 +195,7 @@ static LRESULT CALLBACK tc_shell_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             HMENU menu = CreatePopupMenu();
             if (menu) {
                 AppendMenuW(menu, MF_STRING, TC_MENU_SHOW, L"Show TownCrier");
-                AppendMenuW(menu, MF_STRING, TC_MENU_PANIC, L"Toggle Panic Mute");
+                AppendMenuW(menu, MF_STRING, TC_MENU_PANIC, g_panicked ? L"Unmute Panic" : L"Panic Mute");
                 AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(menu, MF_STRING, TC_MENU_QUIT, L"Quit");
                 POINT pt;
@@ -56,6 +206,16 @@ static LRESULT CALLBACK tc_shell_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             }
             return 0;
         }
+    } else if (msg == TC_TRAY_UPDATE_MSG) {
+        if (g_tray_added) {
+            lstrcpynW(
+                g_tray_nid.szTip,
+                g_panicked ? L"TownCrier — Panic Muted" : L"TownCrier",
+                (int)(sizeof(g_tray_nid.szTip) / sizeof(WCHAR))
+            );
+            Shell_NotifyIconW(NIM_MODIFY, &g_tray_nid);
+        }
+        return 0;
     } else if (msg == WM_COMMAND) {
         UINT cmd = LOWORD(wp);
         if (cmd == TC_MENU_SHOW) {
@@ -67,6 +227,7 @@ static LRESULT CALLBACK tc_shell_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         }
         if (cmd == TC_MENU_QUIT) {
+            InterlockedExchange(&g_allow_real_close, 1);
             InterlockedOr(&g_shell_events, 16);
             return 0;
         }
@@ -100,19 +261,22 @@ static DWORD WINAPI tc_shell_thread_main(LPVOID unused) {
     g_shell_hwnd = hwnd;
     if (!hwnd) return 0;
 
-    NOTIFYICONDATAW nid;
-    memset(&nid, 0, sizeof(nid));
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = hwnd;
-    nid.uID = TC_TRAY_UID;
-    nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
-    nid.uCallbackMessage = TC_TRAY_MSG;
-    nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
-    lstrcpynW(nid.szTip, L"TownCrier (Blood)", (int)(sizeof(nid.szTip) / sizeof(WCHAR)));
+    memset(&g_tray_nid, 0, sizeof(g_tray_nid));
+    g_tray_nid.cbSize = sizeof(g_tray_nid);
+    g_tray_nid.hWnd = hwnd;
+    g_tray_nid.uID = TC_TRAY_UID;
+    g_tray_nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
+    g_tray_nid.uCallbackMessage = TC_TRAY_MSG;
+    g_tray_nid.hIcon = load_app_tray_icon(hinst);
+    lstrcpynW(
+        g_tray_nid.szTip,
+        g_panicked ? L"TownCrier — Panic Muted" : L"TownCrier",
+        (int)(sizeof(g_tray_nid.szTip) / sizeof(WCHAR))
+    );
 
-    int tray_added = 0;
+    g_tray_added = 0;
     if (g_enable_tray) {
-        tray_added = Shell_NotifyIconW(NIM_ADD, &nid) ? 1 : 0;
+        g_tray_added = Shell_NotifyIconW(NIM_ADD, &g_tray_nid) ? 1 : 0;
     }
     if (g_panic_vk > 0) {
         RegisterHotKey(hwnd, TC_HK_PANIC, (UINT)g_panic_mods | MOD_NOREPEAT, (UINT)g_panic_vk);
@@ -129,8 +293,9 @@ static DWORD WINAPI tc_shell_thread_main(LPVOID unused) {
 
     UnregisterHotKey(hwnd, TC_HK_PANIC);
     UnregisterHotKey(hwnd, TC_HK_MODE);
-    if (tray_added) {
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+    if (g_tray_added) {
+        Shell_NotifyIconW(NIM_DELETE, &g_tray_nid);
+        g_tray_added = 0;
     }
     g_shell_hwnd = NULL;
     return 0;
@@ -154,6 +319,13 @@ int32_t tc_win_single_instance_acquire(const char *name) {
     return 1;
 }
 
+int32_t tc_win_single_instance_acquire_for_dir(const char *config_dir) {
+    char name[128];
+    int32_t n = tc_win_single_instance_mutex_name(config_dir, (uint8_t *)name, (int32_t)(sizeof(name) - 1));
+    name[n] = '\0';
+    return tc_win_single_instance_acquire(name);
+}
+
 int32_t tc_win_single_instance_release(void) {
     if (g_single_mutex) {
         CloseHandle(g_single_mutex);
@@ -165,16 +337,44 @@ int32_t tc_win_single_instance_release(void) {
 int32_t tc_win_shell_start(int32_t enable_tray, int32_t panic_mods, int32_t panic_vk, int32_t mode_mods, int32_t mode_vk) {
     if (g_shell_thread) return 1;
     InterlockedExchange(&g_shell_events, 0);
+    InterlockedExchange(&g_allow_real_close, 0);
     g_enable_tray = enable_tray ? 1 : 0;
     g_panic_mods = panic_mods;
     g_panic_vk = panic_vk;
     g_mode_mods = mode_mods;
     g_mode_vk = mode_vk;
     g_shell_thread = CreateThread(NULL, 0, tc_shell_thread_main, NULL, 0, &g_shell_tid);
+    maybe_attach_close_subclass();
     return g_shell_thread ? 1 : 0;
 }
 
+int32_t tc_win_shell_set_keep_in_tray(int32_t enabled) {
+    InterlockedExchange(&g_keep_in_tray_on_close, enabled ? 1 : 0);
+    if (enabled) {
+        maybe_attach_close_subclass();
+    } else {
+        detach_close_subclass();
+    }
+    return 1;
+}
+
+int32_t tc_win_shell_allow_close(int32_t allow) {
+    InterlockedExchange(&g_allow_real_close, allow ? 1 : 0);
+    return 1;
+}
+
+int32_t tc_win_shell_set_panicked(int32_t panicked) {
+    InterlockedExchange(&g_panicked, panicked ? 1 : 0);
+    if (g_shell_hwnd) {
+        PostMessageW(g_shell_hwnd, TC_TRAY_UPDATE_MSG, 0, 0);
+    }
+    return 1;
+}
+
 int32_t tc_win_shell_poll_events(void) {
+    if (g_keep_in_tray_on_close && !g_subclassed_hwnd) {
+        maybe_attach_close_subclass();
+    }
     return (int32_t)InterlockedExchange(&g_shell_events, 0);
 }
 
@@ -210,6 +410,8 @@ int32_t tc_win_shell_get_geometry(int32_t *out_w, int32_t *out_h, int32_t *out_m
 }
 
 int32_t tc_win_shell_stop(void) {
+    InterlockedExchange(&g_allow_real_close, 1);
+    detach_close_subclass();
     if (g_shell_hwnd) {
         PostMessageW(g_shell_hwnd, WM_CLOSE, 0, 0);
     }
@@ -295,13 +497,21 @@ int32_t tc_win_launch_self(const char *args_utf8, int32_t len) {
 }
 
 #else
+static int32_t g_stub_keep_in_tray = 0;
+static int32_t g_stub_allow_close = 0;
+static int32_t g_stub_panicked = 0;
+
 int32_t tc_win_single_instance_acquire(const char *name) { (void)name; return 1; }
+int32_t tc_win_single_instance_acquire_for_dir(const char *config_dir) { (void)config_dir; return 1; }
 int32_t tc_win_single_instance_release(void) { return 1; }
 int32_t tc_win_shell_start(int32_t enable_tray, int32_t panic_mods, int32_t panic_vk, int32_t mode_mods, int32_t mode_vk) {
     (void)enable_tray; (void)panic_mods; (void)panic_vk; (void)mode_mods; (void)mode_vk;
     return 0;
 }
-int32_t tc_win_shell_poll_events(void) { return 0; }
+int32_t tc_win_shell_set_keep_in_tray(int32_t enabled) { g_stub_keep_in_tray = enabled ? 1 : 0; return 1; }
+int32_t tc_win_shell_allow_close(int32_t allow) { g_stub_allow_close = allow ? 1 : 0; return 1; }
+int32_t tc_win_shell_set_panicked(int32_t panicked) { g_stub_panicked = panicked ? 1 : 0; return 1; }
+int32_t tc_win_shell_poll_events(void) { (void)g_stub_keep_in_tray; (void)g_stub_allow_close; (void)g_stub_panicked; return 0; }
 int32_t tc_win_shell_set_visible(int32_t visible) { (void)visible; return 0; }
 int32_t tc_win_shell_maximize(void) { return 0; }
 int32_t tc_win_shell_get_geometry(int32_t *out_w, int32_t *out_h, int32_t *out_max) {

@@ -1,10 +1,12 @@
 namespace tc_models
 
 // SHA-256 verified local model downloader & manager for TownCrier (Blood):
-// - TTS families: kokoro, supertonic, kitten_mini, kitten_nano, piper (pkg/tts/model_manager.go)
+// - TTS families: kokoro (INT8), kokoro_fp32 (DirectML GPU FP32), supertonic, kitten_mini,
+//   kitten_nano, piper matching Go's exact model subdirs (`kokoro-en`, `supertonic-en`,
+//   `kitten-mini-en`, `kitten-nano-en`, `piper-libritts-en`).
 // - STT models: silero_vad, whisper_turbo, whisper_small, whisper_base, whisper_tiny (pkg/stt/engine.go)
-// - Uses tc_tls streaming HTTPS downloads (zero RAM blowup) + std.crypto.Sha256 fail-closed verification
-//   + native `tar -xjf` extraction via tc_proc (built into Linux and Windows 10/11).
+// - Streaming HTTPS downloads + fail-closed SHA-256 verification when configured +
+//   `<modelDir>/.manifest.json` read/write matching pkg/tts/model_manager.go.
 
 @derive(Eq, Show)
 pub struct TtsModelSpec {
@@ -27,9 +29,28 @@ pub struct SttModelSpec {
     pub onnx_prefix: str
 }
 
+/// Records installed archive SHA-256 digests and timestamp in `<modelDir>/.manifest.json`.
+@derive(std.Json, Eq, Show)
+pub struct ModelManifest {
+    pub archives: Map<str, str> = Map.new()
+    pub installed_at: str = ""
+}
+
 pub const SILERO_VAD_URL: str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
 pub const SILERO_VAD_SHA256: str = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
 pub const SILERO_VAD_BYTES: i64 = 643854
+
+pub const KOKORO_FP32_ARCHIVE_URL: str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2"
+
+pub fn kokoro_fp32_spec() -> TtsModelSpec {
+    TtsModelSpec {
+        id: "kokoro_fp32"
+        display_name: "Kokoro-82M FP32 DirectML GPU (~334 MB)"
+        subdir: "kokoro-en"
+        archive_url: KOKORO_FP32_ARCHIVE_URL
+        approx_mb: 334
+    }
+}
 
 pub fn tts_model_specs() -> Vec<TtsModelSpec> {
     [
@@ -40,31 +61,32 @@ pub fn tts_model_specs() -> Vec<TtsModelSpec> {
             archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2"
             approx_mb: 126
         }
+        kokoro_fp32_spec()
         TtsModelSpec {
             id: "supertonic"
             display_name: "Supertonic INT8 (~81 MB)"
-            subdir: "supertonic"
+            subdir: "supertonic-en"
             archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-tts-int8-2026-03-06.tar.bz2"
             approx_mb: 81
         }
         TtsModelSpec {
             id: "kitten_mini"
             display_name: "Kitten v0.8 Mini (~64 MB)"
-            subdir: "kitten-mini"
+            subdir: "kitten-mini-en"
             archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-mini-en-v0_8.tar.bz2"
             approx_mb: 64
         }
         TtsModelSpec {
             id: "kitten_nano"
             display_name: "Kitten v0.8 Nano INT8 (~30 MB)"
-            subdir: "kitten-nano"
+            subdir: "kitten-nano-en"
             archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_8-int8.tar.bz2"
             approx_mb: 30
         }
         TtsModelSpec {
             id: "piper"
             display_name: "Piper LibriTTS-High INT8 (~35 MB)"
-            subdir: "piper"
+            subdir: "piper-libritts-en"
             archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-libritts-high-int8.tar.bz2"
             approx_mb: 35
         }
@@ -114,8 +136,9 @@ pub fn stt_model_specs() -> Vec<SttModelSpec> {
 
 pub fn find_tts_spec(id: str) -> Option<TtsModelSpec> {
     let low = std.text.ascii_lower_str(id.trim())
+    let norm = if (low == "kokoro_gpu") { "kokoro_fp32" } else if (low == "kokoro_intl") { "kokoro" } else { low }
     for s in tts_model_specs() {
-        if (s.id == low) { return .Some(s.clone()) }
+        if (s.id == norm) { return .Some(s.clone()) }
     }
     .None
 }
@@ -137,6 +160,11 @@ pub fn default_models_root() -> str needs { std.sys.Env } {
     }
     let home = if (std.sys.Env.var("HOME") is .Some(h)) { h } else { "." }
     "${home}/.cache/com.github.mrpoundsign.towncrier/models"
+}
+
+pub fn model_family_dir(models_root: str, family: str) -> str {
+    let .Some(spec) = find_tts_spec(family) else { return "${models_root}/kokoro-en" }
+    "${models_root}/${spec.subdir}"
 }
 
 pub fn stt_dir(models_root: str) -> str {
@@ -171,19 +199,105 @@ pub fn is_stt_ggml_installed(models_root: str, family: str) -> bool needs { std.
     std.sys.Fs.exists(p) catch { _ => false }
 }
 
+pub fn is_kokoro_gpu_installed(models_root: str) -> bool needs { std.sys.Fs } {
+    let d = "${models_root}/kokoro-en"
+    let has_fp32 = std.sys.Fs.exists("${d}/model.onnx") catch { _ => false }
+    let has_voices = std.sys.Fs.exists("${d}/voices.bin") catch { _ => false }
+    has_fp32 && has_voices
+}
+
+pub fn is_kokoro_cpu_installed(models_root: str) -> bool needs { std.sys.Fs } {
+    let d = "${models_root}/kokoro-en"
+    let has_int8 = std.sys.Fs.exists("${d}/model.int8.onnx") catch { _ => false }
+    let has_voices = std.sys.Fs.exists("${d}/voices.bin") catch { _ => false }
+    has_int8 && has_voices
+}
+
 pub fn is_tts_family_installed(models_root: str, family: str) -> bool needs { std.sys.Fs } {
     let .Some(spec) = find_tts_spec(family) else { return false }
     let d = "${models_root}/${spec.subdir}"
-    let probe = match (spec.id) {
-        "kokoro" => "${d}/voices.bin"
-        "supertonic" => "${d}/voice.bin"
-        "kitten_mini" => "${d}/voices.bin"
-        "kitten_nano" => "${d}/voices.bin"
-        "piper" => "${d}/en_US-libritts-high.onnx"
-        _ => "${d}/tokens.txt"
+    match (spec.id) {
+        "kokoro_fp32" => is_kokoro_gpu_installed(models_root)
+        "kokoro" => {
+            let has_voices = std.sys.Fs.exists("${d}/voices.bin") catch { _ => false }
+            let has_int8 = std.sys.Fs.exists("${d}/model.int8.onnx") catch { _ => false }
+            let has_fp32 = std.sys.Fs.exists("${d}/model.onnx") catch { _ => false }
+            has_voices && (has_int8 || has_fp32)
+        }
+        "supertonic" => std.sys.Fs.exists("${d}/voice.bin") catch { _ => false }
+        "kitten_mini" => std.sys.Fs.exists("${d}/voices.bin") catch { _ => false }
+        "kitten_nano" => std.sys.Fs.exists("${d}/voices.bin") catch { _ => false }
+        "piper" => std.sys.Fs.exists("${d}/en_US-libritts-high.onnx") catch { _ => false }
+        _ => std.sys.Fs.exists("${d}/tokens.txt") catch { _ => false }
     }
-    std.sys.Fs.exists(probe) catch { _ => false }
 }
+
+// =========================================================================
+// .manifest.json Read / Write (pkg/tts/model_manager.go)
+// =========================================================================
+
+pub fn manifest_path(model_dir: str) -> str {
+    "${model_dir}/.manifest.json"
+}
+
+pub fn read_model_manifest(model_dir: str) -> Result<ModelManifest, str> needs { std.sys.Fs } {
+    let dir = model_dir.trim()
+    if (dir.is_empty()) { return .Err("empty model directory") }
+    let raw = std.sys.Fs.read_text(manifest_path(dir)) catch {
+        _ => return .Err("manifest not found in ${dir}")
+    }
+    let parsed = std.json.decode<ModelManifest>(raw) catch {
+        _ => return .Err("invalid .manifest.json in ${dir}")
+    }
+    .Ok(parsed)
+}
+
+pub fn write_model_manifest(model_dir: str, manifest: ModelManifest) -> Result<bool, str> needs { std.sys.Fs } {
+    let dir = model_dir.trim()
+    if (dir.is_empty()) { return .Err("empty model directory") }
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("mkdir failed: ${dir}") }
+    let encoded = std.json.encode_pretty(manifest)
+    std.sys.write_text(manifest_path(dir), encoded) catch {
+        _ => return .Err("failed writing .manifest.json in ${dir}")
+    }
+    .Ok(true)
+}
+
+pub fn record_model_manifest_hash(
+    model_dir: str,
+    archive_name: str,
+    sha256_hex: str,
+    installed_at: str,
+) -> Result<ModelManifest, str> needs { std.sys.Fs } {
+    let dir = model_dir.trim()
+    let aname = archive_name.trim()
+    let hx = std.text.ascii_lower_str(sha256_hex.trim())
+    if (dir.is_empty() || aname.is_empty() || hx.is_empty()) {
+        return .Err("missing manifest parameters")
+    }
+    let m = match (read_model_manifest(dir)) {
+        .Ok(existing) => existing
+        .Err(_) => ModelManifest {}
+    }
+    m.archives.insert(aname, hx)
+    if (!installed_at.trim().is_empty()) {
+        m.installed_at = installed_at.trim()
+    }
+    match (write_model_manifest(dir, m.clone())) {
+        .Ok(_) => .Ok(m)
+        .Err(e) => .Err(e)
+    }
+}
+
+fn archive_basename(url: str) -> str {
+    let parts = url.split("/")
+    if (parts.len() == 0) { return url.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+// =========================================================================
+// SHA-256 Hashing & Verification
+// =========================================================================
 
 fn hex_nibble(n: u8) -> u8 {
     if (n < 10u8) { '0' + n } else { 'a' + (n - 10u8) }
@@ -242,6 +356,20 @@ pub fn verify_file_sha256(path: str, expected_hex: str) -> Result<bool, str> nee
     }
 }
 
+/// Computes a file's SHA-256 and, when `expected_hex` is configured (non-empty), verifies it fail-closed.
+/// Returns the computed lowercase SHA-256 hex digest for recording in `.manifest.json`.
+pub fn verify_archive_sha256_optional(path: str, expected_hex: str) -> Result<str, str> needs { std.sys.Fs } {
+    let got = match (sha256_file_hex(path)) {
+        .Ok(hx) => hx
+        .Err(e) => return .Err(e)
+    }
+    let exp = std.text.ascii_lower_str(expected_hex.trim())
+    if (!exp.is_empty() && got != exp) {
+        return .Err("SHA-256 mismatch: expected ${exp}, got ${got}")
+    }
+    .Ok(got)
+}
+
 /// Downloads and SHA-256-verifies silero_vad.onnx into `<models_root>/stt/`.
 pub fn download_silero_vad(models_root: str, on_progress: |u64, i64| -> ()) -> Result<str, str> needs { tc_tls.TlsSys, std.sys.Fs } {
     let dir = stt_dir(models_root)
@@ -280,13 +408,16 @@ pub fn download_whisper_ggml(
         return .Err(e)
     }
     std.sys.Fs.rename(tmp, dest) catch { _ => return .Err("rename failed: ${dest}") }
+    let _ = record_model_manifest_hash(dir, spec.ggml_file, spec.ggml_sha256, "")
     .Ok(dest)
 }
 
-/// Downloads a TTS `.tar.bz2` archive and extracts it via native `tar -xjf` (Linux & Windows 10/11).
-pub fn download_tts_family(
+/// Downloads a TTS `.tar.bz2` archive, verifies SHA-256 when configured, extracts it via native
+/// `tar -xjf`, and records the archive hash in `<target_dir>/.manifest.json`.
+pub fn download_tts_family_with_sha256(
     models_root: str,
     family: str,
+    expected_sha256: str,
     on_progress: |u64, i64| -> (),
 ) -> Result<str, str> needs { tc_tls.TlsSys, tc_proc.ProcSys, std.sys.Fs } {
     let .Some(spec) = find_tts_spec(family) else { return .Err("unknown TTS family: ${family}") }
@@ -296,33 +427,90 @@ pub fn download_tts_family(
         std.sys.Fs.remove(tar_path) catch { _ => () }
         return .Err(e)
     }
+    let eff_sha = if (!expected_sha256.trim().is_empty()) { expected_sha256.trim() } else { spec.expected_sha256.trim() }
+    let computed_sha = match (verify_archive_sha256_optional(tar_path, eff_sha)) {
+        .Ok(hx) => hx
+        .Err(e) => {
+            std.sys.Fs.remove(tar_path) catch { _ => () }
+            return .Err(e)
+        }
+    }
     let target_dir = "${models_root}/${spec.subdir}"
-    std.sys.Fs.make_dir_all(target_dir) catch { _ => () }
+    std.sys.Fs.make_dir_all(target_dir) catch { _ => return .Err("mkdir failed: ${target_dir}") }
     let _ = tc_proc.run_capture("tar", ["-xjf", tar_path.clone(), "-C", target_dir.clone(), "--strip-components=1"], 4096, 180000)
     std.sys.Fs.remove(tar_path) catch { _ => () }
     if (is_tts_family_installed(models_root, spec.id)) {
+        let _ = record_model_manifest_hash(target_dir, archive_basename(spec.archive_url), computed_sha, "")
         .Ok(target_dir)
     } else {
         .Err("extracted archive missing expected files for ${spec.id}")
     }
 }
 
-test "sha256_bytes_hex matches known vector and specs exist" {
+/// Downloads a TTS `.tar.bz2` archive and extracts it via native `tar -xjf` (Linux & Windows 10/11).
+pub fn download_tts_family(
+    models_root: str,
+    family: str,
+    on_progress: |u64, i64| -> (),
+) -> Result<str, str> needs { tc_tls.TlsSys, tc_proc.ProcSys, std.sys.Fs } {
+    download_tts_family_with_sha256(models_root, family, "", on_progress)
+}
+
+test "model directory names match Go and kokoro_fp32 GPU pack exists" {
     let h = sha256_bytes_hex(std.bytes.of_str("hello").view_of())
     assert h == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-    assert find_tts_spec("kokoro") is .Some(_)
-    assert find_tts_spec("supertonic") is .Some(_)
-    assert find_tts_spec("piper") is .Some(_)
+
+    let .Some(kokoro) = find_tts_spec("kokoro") else { assert false; return }
+    assert kokoro.subdir == "kokoro-en"
+    let .Some(fp32) = find_tts_spec("kokoro_fp32") else { assert false; return }
+    assert fp32.subdir == "kokoro-en" && fp32.archive_url == KOKORO_FP32_ARCHIVE_URL
+    assert find_tts_spec("kokoro_gpu") is .Some(_)
+
+    let .Some(st) = find_tts_spec("supertonic") else { assert false; return }
+    assert st.subdir == "supertonic-en"
+    let .Some(km) = find_tts_spec("kitten_mini") else { assert false; return }
+    assert km.subdir == "kitten-mini-en"
+    let .Some(kn) = find_tts_spec("kitten_nano") else { assert false; return }
+    assert kn.subdir == "kitten-nano-en"
+    let .Some(pi) = find_tts_spec("piper") else { assert false; return }
+    assert pi.subdir == "piper-libritts-en"
+
     assert find_stt_spec("whisper_turbo") is .Some(_)
     assert find_stt_spec("whisper_tiny") is .Some(_)
 }
 
-test "verify_file_sha256 passes on match and fails closed on mismatch" {
+test "verify_archive_sha256_optional and .manifest.json round-trip on MemFs" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/test.bin", std.bytes.of_str("hello"))?
-        let ok = verify_file_sha256("/test.bin", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        let expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        let ok = verify_file_sha256("/test.bin", expected)
         assert ok is .Ok(true)
         let bad = verify_file_sha256("/test.bin", "0000000000000000000000000000000000000000000000000000000000000000")
         assert bad is .Err(_)
+
+        // Optional verifier returns computed digest when expected is empty, and fails closed on mismatch
+        let .Ok(got_hash) = verify_archive_sha256_optional("/test.bin", "") else { assert false; return }
+        assert got_hash == expected
+        assert verify_archive_sha256_optional("/test.bin", "deadbeef") is .Err(_)
+
+        // .manifest.json read/write & incremental update
+        let .Ok(m1) = record_model_manifest_hash("/models/kokoro-en", "kokoro-multi-lang-v1_0.tar.bz2", expected, "2026-04-12T00:00:00Z") else {
+            assert false
+            return
+        }
+        assert m1.archives.lookup("kokoro-multi-lang-v1_0.tar.bz2") == .Some(expected.clone())
+        let .Ok(m2) = read_model_manifest("/models/kokoro-en") else {
+            assert false
+            return
+        }
+        assert m2.installed_at == "2026-04-12T00:00:00Z"
+        assert m2.archives.lookup("kokoro-multi-lang-v1_0.tar.bz2") == .Some(expected.clone())
+
+        // Kokoro FP32 vs CPU installation probes
+        std.sys.Fs.write("/models/kokoro-en/voices.bin", std.bytes.of_str("v"))?
+        assert !is_kokoro_gpu_installed("/models")
+        std.sys.Fs.write("/models/kokoro-en/model.onnx", std.bytes.of_str("fp32"))?
+        assert is_kokoro_gpu_installed("/models")
+        assert is_tts_family_installed("/models", "kokoro_fp32")
     }
 }

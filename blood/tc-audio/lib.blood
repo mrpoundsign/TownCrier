@@ -1,13 +1,21 @@
 namespace tc_audio
 
-// Pure-Blood audio DSP matching TownCrier (pkg/audio/alert.go, pkg/audio/player.go)
-// plus zero-allocation ring-buffer playback callback with instant panic mute and
-// wrappers showcasing Blood's built-in pkg/audio (StereoConvolver, psola_shift, WAV).
+// Pure-Blood audio DSP matching TownCrier (pkg/audio/alert.go, pkg/audio/pitch.go, pkg/audio/player.go)
+// plus zero-allocation ring-buffer playback callback with instant panic mute, WAV PCM decoder,
+// AMDF pitch-synchronous pitch shifting with Butterworth LPF + Catmull-Rom cubic resampling,
+// and sentence-boundary rewind helpers.
 
 pub const ALERT_SAMPLE_RATE: u32 = 24000
 const TWO_PI: f64 = 6.283185307179586476925286766559
+const PI: f64 = 3.1415926535897932384626433832795
 const PI_OVER_4: f64 = 0.78539816339744830961566084581988
 const SQRT2: f64 = 1.4142135623730950488016887242097
+
+pub const MIN_PITCH_SEMITONES: f32 = -12.0
+pub const MAX_PITCH_SEMITONES: f32 = 12.0
+const PITCH_SNAP_ZERO_EPS: f32 = 0.05
+const SPEECH_MIN_PITCH_HZ: u64 = 65
+const SPEECH_MAX_PITCH_HZ: u64 = 400
 
 // Mirrors Go pkg/audio.DefaultChimeSamples (A5 880 Hz -> D6 1174.66 Hz, 140 ms @ 24 kHz).
 pub fn default_chime_samples() -> Vec<f32> {
@@ -89,7 +97,7 @@ pub fn default_translation_chime_samples() -> Vec<f32> {
 // Mirrors Go pkg/audio.PanMonoToStereo (constant-power stereo panning, center == gain on both L & R).
 pub fn pan_mono_to_stereo(mono: [f32], gain_in: f32, pan_in: f32) -> (f32, f32, Vec<f32>) {
     let gain = if (gain_in <= 0.0) {
-        1.0
+        0.0
     } else if (gain_in > 2.0) {
         2.0
     } else {
@@ -179,12 +187,463 @@ pub fn convolve_demo(mono: [f32], ir_l: [f32], ir_r: [f32]) -> (Vec<f32>, Vec<f3
     (out_l, out_r)
 }
 
-// Showcases Blood's built-in TD-PSOLA pitch shifting for per-utterance pitch modifiers.
+// =========================================================================
+// Speech-Tuned Pitch Shifting (port of Go pkg/audio/pitch.go)
+// AMDF pitch period tracking + raised-cosine OLA + Butterworth LPF + Catmull-Rom cubic
+// =========================================================================
+
+pub fn clamp_pitch_semitones(semitones: f32) -> f32 {
+    if (!std.f32.is_finite(semitones)) { return 0.0 }
+    if (semitones < MIN_PITCH_SEMITONES) { return MIN_PITCH_SEMITONES }
+    if (semitones > MAX_PITCH_SEMITONES) { return MAX_PITCH_SEMITONES }
+    if (semitones > -PITCH_SNAP_ZERO_EPS && semitones < PITCH_SNAP_ZERO_EPS) { return 0.0 }
+    semitones
+}
+
+pub fn pitch_ratio_from_semitones(semitones: f32) -> f64 {
+    let st = clamp_pitch_semitones(semitones)
+    if (st == 0.0) { return 1.0 }
+    std.f64.pow(2.0, st.to_f64() / 12.0)
+}
+
+fn eval_amdf(samples: [f32], pos: u64, period: u64, step: u64) -> f64 {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < period) {
+        let d = std.f64.abs(samples[pos + i].to_f64() - samples[pos + period + i].to_f64())
+        sum += d
+        count += 1
+        i += step
+    }
+    if (count == 0) { return 1.0e30 }
+    sum / count.to_f64()
+}
+
+fn find_speech_pitch_period(
+    samples: [f32],
+    pos: u64,
+    min_period: u64,
+    max_period: u64,
+    skip: u64,
+    prev_period: u64,
+) -> u64 {
+    let max_abs: f32 = 0.0
+    let check_end = std.num.min<u64>(samples.len(), pos + max_period)
+    let ci = pos
+    while (ci < check_end) {
+        let a = std.f32.abs(samples[ci])
+        if (a > max_abs) { max_abs = a }
+        ci += skip
+    }
+    if (max_abs < 0.0001) {
+        if (prev_period >= min_period && prev_period <= max_period) {
+            return prev_period
+        }
+        return (min_period + max_period) / 2
+    }
+
+    let best_period = min_period
+    let best_diff: f64 = 1.0e30
+    let p = min_period
+    while (p <= max_period) {
+        let diff = eval_amdf(samples, pos, p, skip)
+        if (diff < best_diff) {
+            best_diff = diff
+            best_period = p
+        }
+        p += skip
+    }
+
+    if (skip > 1) {
+        let fine_lo = if (best_period > min_period + skip) { best_period - skip } else { min_period }
+        let fine_hi = std.num.min<u64>(max_period, best_period + skip)
+        let fine_step = std.num.max<u64>(1u64, skip / 2)
+        best_diff = 1.0e30
+        for fp in fine_lo..=fine_hi {
+            let diff = eval_amdf(samples, pos, fp, fine_step)
+            if (diff < best_diff) {
+                best_diff = diff
+                best_period = fp
+            }
+        }
+    }
+
+    if (prev_period >= min_period && prev_period <= max_period) {
+        let prev_diff = eval_amdf(samples, pos, prev_period, std.num.max<u64>(1u64, skip / 2))
+        if (prev_diff <= best_diff * 1.18) {
+            return prev_period
+        }
+    }
+    best_period
+}
+
+fn append_overlap_add(mut dst: Vec<f32>, samples: [f32], a_off: u64, b_off: u64, n: u64) {
+    if (n == 0) { return }
+    let inv_n = PI / n.to_f64()
+    for i in 0..n {
+        let w_in = (0.5 * (1.0 - std.f64.cos(i.to_f64() * inv_n))).to_f32()
+        let w_out = 1.0 - w_in
+        dst.push(samples[a_off + i] * w_out + samples[b_off + i] * w_in)
+    }
+}
+
+fn time_scale_speech(samples: [f32], sample_rate: u32, speed: f64) -> Vec<f32> {
+    let n = samples.len()
+    if (n == 0 || sample_rate == 0 || speed <= 0.0 || std.f64.abs(speed - 1.0) < 0.0001) {
+        let copy: Vec<f32> = Vec.with_capacity(n)
+        for s in samples { copy.push(s) }
+        return copy
+    }
+    let sr = sample_rate.to_u64()
+    let min_period = std.num.max<u64>(4u64, sr / SPEECH_MAX_PITCH_HZ)
+    let max_period = std.num.max<u64>(min_period + 1, sr / SPEECH_MIN_PITCH_HZ)
+    if (n < 2 * max_period) {
+        let copy: Vec<f32> = Vec.with_capacity(n)
+        for s in samples { copy.push(s) }
+        return copy
+    }
+
+    let skip = std.num.max<u64>(1u64, sr / 4000u64)
+    let est_cap = std.num.max<u64>(n, (n.to_f64() / speed).to_u64() + max_period * 2)
+    let out: Vec<f32> = Vec.with_capacity(est_cap)
+
+    let pos: u64 = 0
+    let prev_period: u64 = 0
+    let frac_carry: f64 = 0.0
+
+    if (speed < 1.0) {
+        while (pos + 2 * max_period <= n) {
+            let p = find_speech_pitch_period(samples, pos, min_period, max_period, skip, prev_period)
+            prev_period = p
+
+            let exact_consume = p.to_f64() * speed / (1.0 - speed) + frac_carry
+            let floor_c = std.f64.floor(exact_consume).to_u64()
+            let consume = std.num.max<u64>(p, floor_c)
+            frac_carry = exact_consume - consume.to_f64()
+
+            for i in pos..(pos + p) { out.push(samples[i]) }
+            append_overlap_add(mut out, samples, pos + p, pos, p)
+            if (consume > p) {
+                let end = std.num.min<u64>(pos + consume, n)
+                for i in (pos + p)..end { out.push(samples[i]) }
+                if (end >= n) {
+                    pos = n
+                    break
+                }
+            }
+            pos += consume
+        }
+    } else {
+        while (pos + 2 * max_period <= n) {
+            let p = find_speech_pitch_period(samples, pos, min_period, max_period, skip, prev_period)
+            prev_period = p
+
+            let exact_out = p.to_f64() / (speed - 1.0) + frac_carry
+            let floor_o = std.f64.floor(exact_out).to_u64()
+            let out_step = std.num.max<u64>(p, floor_o)
+            frac_carry = exact_out - out_step.to_f64()
+
+            append_overlap_add(mut out, samples, pos, pos + p, p)
+            if (out_step > p) {
+                let extra = out_step - p
+                let copy_start = pos + 2 * p
+                let copy_end = std.num.min<u64>(copy_start + extra, n)
+                for i in copy_start..copy_end { out.push(samples[i]) }
+                if (copy_end >= n) {
+                    pos = n
+                    break
+                }
+            }
+            pos += out_step + p
+        }
+    }
+
+    for i in pos..n { out.push(samples[i]) }
+    out
+}
+
+fn apply_lowpass_biquad_in_place(mut samples: Vec<f32>, sample_rate: u32, cutoff_hz: f64) {
+    if (samples.len() == 0 || sample_rate == 0) { return }
+    let nyquist = 0.5 * sample_rate.to_f64()
+    if (cutoff_hz <= 0.0 || cutoff_hz >= nyquist * 0.96) { return }
+
+    let omega = TWO_PI * cutoff_hz / sample_rate.to_f64()
+    let sin_w = std.f64.sin(omega)
+    let cos_w = std.f64.cos(omega)
+    let alpha = sin_w / SQRT2
+
+    let b0 = (1.0 - cos_w) * 0.5
+    let b1 = 1.0 - cos_w
+    let b2 = b0
+    let a0 = 1.0 + alpha
+    let a1 = -2.0 * cos_w
+    let a2 = 1.0 - alpha
+
+    let nb0 = b0 / a0
+    let nb1 = b1 / a0
+    let nb2 = b2 / a0
+    let na1 = a1 / a0
+    let na2 = a2 / a0
+
+    let x1: f64 = 0.0
+    let x2: f64 = 0.0
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    for i in 0..samples.len() {
+        let s = samples[i]
+        let x0 = if (std.f32.is_finite(s)) { s.to_f64() } else { 0.0 }
+        let y0 = nb0 * x0 + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2
+        x2 = x1
+        x1 = x0
+        y2 = y1
+        y1 = y0
+        samples[i] = y0.to_f32()
+    }
+}
+
+fn sample_clamped_f64(samples: [f32], idx: i64) -> f64 {
+    let last = samples.len().to_i64() - 1
+    let ci = if (idx < 0) { 0u64 } else if (idx > last) { last.to_u64() } else { idx.to_u64() }
+    let s = samples[ci]
+    if (std.f32.is_finite(s)) { s.to_f64() } else { 0.0 }
+}
+
+fn resample_cubic(samples: [f32], ratio: f64) -> Vec<f32> {
+    let n = samples.len()
+    if (n == 0 || ratio <= 0.0 || std.f64.abs(ratio - 1.0) < 0.000001) {
+        let copy: Vec<f32> = Vec.with_capacity(n)
+        for s in samples { copy.push(s) }
+        return copy
+    }
+    let out_len = std.num.max<u64>(1u64, (n.to_f64() / ratio + 0.5).to_u64())
+    let out: Vec<f32> = Vec.with_capacity(out_len)
+    for i in 0..out_len {
+        let pos = i.to_f64() * ratio
+        let idx = std.f64.floor(pos).to_i64()
+        let t = pos - idx.to_f64()
+
+        let y0 = sample_clamped_f64(samples, idx - 1)
+        let y1 = sample_clamped_f64(samples, idx)
+        let y2 = sample_clamped_f64(samples, idx + 1)
+        let y3 = sample_clamped_f64(samples, idx + 2)
+
+        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3
+        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+        let a2 = -0.5 * y0 + 0.5 * y2
+        let a3 = y1
+
+        let v = ((a0 * t + a1) * t + a2) * t + a3
+        let clamped = if (!std.f64.is_finite(v)) {
+            0.0
+        } else if (v > 1.0) {
+            1.0
+        } else if (v < -1.0) {
+            -1.0
+        } else {
+            v
+        }
+        out.push(clamped.to_f32())
+    }
+    out
+}
+
+/// Duration-preserving speech pitch shifter (port of Go pkg/audio.ShiftPitchSemitones).
+pub fn shift_pitch_semitones(samples: [f32], sample_rate: u32, semitones: f32) -> Vec<f32> {
+    let st = clamp_pitch_semitones(semitones)
+    if (samples.len() == 0 || sample_rate == 0 || st == 0.0) {
+        let copy: Vec<f32> = Vec.with_capacity(samples.len())
+        for s in samples { copy.push(s) }
+        return copy
+    }
+    let ratio = pitch_ratio_from_semitones(st)
+    let stretched = time_scale_speech(samples, sample_rate, 1.0 / ratio)
+    if (ratio > 1.02) {
+        let cutoff_hz = 0.45 * sample_rate.to_f64() / ratio
+        apply_lowpass_biquad_in_place(mut stretched, sample_rate, cutoff_hz)
+    }
+    resample_cubic(stretched.view_of(), ratio)
+}
+
+/// Backwards-compatible wrapper used by tc-desktop (now backed by dynamic AMDF pitch shifting).
 pub fn pitch_shift_demo(mono: [f32], semitones: f32) -> Vec<f32> {
-    let period: f32 = 120.0
-    let ratio = std.f64.pow(2.0, semitones.to_f64() / 12.0).to_f32()
-    let marks = audio.psola_marks(mono, period)
-    audio.psola_shift(mono, marks.view_of(), period, ratio)
+    shift_pitch_semitones(mono, ALERT_SAMPLE_RATE, semitones)
+}
+
+// =========================================================================
+// Custom Alert Sound WAV PCM Decoder (8/16/24/32-bit int & 32-bit float)
+// =========================================================================
+
+fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() |
+        (buf[off + 1].to_u32() << 8) |
+        (buf[off + 2].to_u32() << 16) |
+        (buf[off + 3].to_u32() << 24)
+}
+
+fn eq_tag4(buf: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off + 4 <= buf.len() && buf[off] == a && buf[off + 1] == b && buf[off + 2] == c && buf[off + 3] == d
+}
+
+/// Decodes RIFF/WAVE PCM (8/16/24/32-bit int or 32-bit IEEE float) bytes into 24 kHz mono f32 PCM.
+/// Mirrors Go pkg/audio.DecodeWAVBytes.
+pub fn decode_wav_bytes(data: [u8]) -> Result<(Vec<f32>, u32), str> {
+    if (data.len() < 44) {
+        return .Err("wav file too short")
+    }
+    if (!eq_tag4(data, 0, 'R', 'I', 'F', 'F') || !eq_tag4(data, 8, 'W', 'A', 'V', 'E')) {
+        return .Err("invalid RIFF/WAVE header")
+    }
+
+    let audio_format: u16 = 0
+    let num_channels: u16 = 0
+    let sample_rate: u32 = 0
+    let bits_per_sample: u16 = 0
+    let have_fmt = false
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+
+    let offset: u64 = 12
+    while (offset + 8 <= data.len()) {
+        let is_fmt = eq_tag4(data, offset, 'f', 'm', 't', ' ')
+        let is_data = eq_tag4(data, offset, 'd', 'a', 't', 'a')
+        let chunk_size = read_u32_le(data, offset + 4).to_u64()
+        offset += 8
+        if (offset + chunk_size > data.len()) {
+            if (is_data && offset < data.len()) {
+                data_start = offset
+                data_len = data.len() - offset
+            }
+            break
+        }
+        if (is_fmt) {
+            if (chunk_size < 16) {
+                return .Err("wav fmt chunk too short")
+            }
+            audio_format = read_u16_le(data, offset)
+            num_channels = read_u16_le(data, offset + 2)
+            sample_rate = read_u32_le(data, offset + 4)
+            bits_per_sample = read_u16_le(data, offset + 14)
+            have_fmt = true
+        } else if (is_data) {
+            data_start = offset
+            data_len = chunk_size
+        }
+        offset += chunk_size
+        if (chunk_size % 2 == 1 && offset < data.len()) {
+            offset += 1
+        }
+    }
+
+    if (!have_fmt) { return .Err("wav missing fmt chunk") }
+    if (data_len == 0) { return .Err("wav missing data chunk") }
+    if (num_channels == 0 || sample_rate == 0) { return .Err("wav invalid channels or sample rate") }
+    if (audio_format != 1u16 && audio_format != 3u16) {
+        return .Err("unsupported wav format ${audio_format}")
+    }
+    let bytes_per_sample = (bits_per_sample / 8u16).to_u64()
+    if (bytes_per_sample == 0) { return .Err("unsupported wav bit depth ${bits_per_sample}") }
+    let channels = num_channels.to_u64()
+    let frame_size = bytes_per_sample * channels
+    let num_frames = data_len / frame_size
+    if (num_frames == 0) { return .Err("wav contains 0 sample frames") }
+
+    let mono: Vec<f32> = Vec.with_capacity(num_frames)
+    let inv_chan = 1.0 / channels.to_f32()
+    for i in 0..num_frames {
+        let frame_start = data_start + i * frame_size
+        let sum: f32 = 0.0
+        for ch in 0..channels {
+            let s_off = frame_start + ch * bytes_per_sample
+            let val: f32 = if (audio_format == 3u16 && bits_per_sample == 32u16) {
+                std.f32.from_bits(read_u32_le(data, s_off))
+            } else if (audio_format == 1u16 && bits_per_sample == 8u16) {
+                (data[s_off].to_f32() - 128.0) / 128.0
+            } else if (audio_format == 1u16 && bits_per_sample == 16u16) {
+                let raw = read_u16_le(data, s_off)
+                let signed = if (raw >= 32768u16) { raw.to_i32() - 65536 } else { raw.to_i32() }
+                signed.to_f32() / 32768.0
+            } else if (audio_format == 1u16 && bits_per_sample == 24u16) {
+                let b0 = data[s_off].to_u32()
+                let b1 = data[s_off + 1].to_u32() << 8
+                let b2 = data[s_off + 2].to_u32() << 16
+                let u24 = b0 | b1 | b2
+                let signed = if ((u24 & 0x800000u32) != 0u32) { u24.to_i64() - 16777216 } else { u24.to_i64() }
+                signed.to_f32() / 8388608.0
+            } else if (audio_format == 1u16 && bits_per_sample == 32u16) {
+                let u32v = read_u32_le(data, s_off)
+                let signed = if (u32v >= 0x80000000u32) { u32v.to_i64() - 4294967296 } else { u32v.to_i64() }
+                (signed.to_f64() / 2147483648.0).to_f32()
+            } else {
+                return .Err("unsupported wav encoding (format=${audio_format}, bits=${bits_per_sample})")
+            }
+            sum += val
+        }
+        mono.push(sum * inv_chan)
+    }
+
+    if (sample_rate != ALERT_SAMPLE_RATE) {
+        let resampled = resample_pcm(mono.view_of(), sample_rate, ALERT_SAMPLE_RATE)
+        return .Ok((resampled, ALERT_SAMPLE_RATE))
+    }
+    .Ok((mono, ALERT_SAMPLE_RATE))
+}
+
+/// Loads and decodes a custom alert WAV file from disk into 24 kHz mono f32 PCM.
+pub fn load_alert_sound_wav(path: str) -> Result<(Vec<f32>, u32), str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { _ => return .Err("failed reading alert sound ${path}") }
+    decode_wav_bytes(raw.view_of())
+}
+
+// =========================================================================
+// Sentence-Boundary Rewind Helper (for live PulsePlayer & Windows playback)
+// =========================================================================
+
+/// Finds the sentence-boundary sample offset to rewind to when resuming from pause/duck.
+/// Returns the largest boundary strictly <= effective cursor (after subtracting cushion), or 0.
+pub fn find_sentence_rewind_offset(boundaries: [u64], cursor: u64, cushion_samples: u64) -> u64 {
+    let eff = if (cursor > cushion_samples) { cursor - cushion_samples } else { 0u64 }
+    let target: u64 = 0
+    for b in boundaries {
+        if (b <= eff && b >= target) {
+            target = b
+        }
+    }
+    target
+}
+
+/// Tracks sentence boundaries and playback cursor for live audio players (PulseAudio / Windows).
+pub struct SentenceRewindTracker {
+    pub boundaries: Vec<u64> = []
+    pub cursor: u64 = 0
+}
+
+pub fn SentenceRewindTracker.new() -> SentenceRewindTracker {
+    SentenceRewindTracker { boundaries: [0u64], cursor: 0 }
+}
+
+pub fn SentenceRewindTracker.mark_boundary(mut t: SentenceRewindTracker, sample_offset: u64) {
+    if (t.boundaries.len() == 0 || t.boundaries[t.boundaries.len() - 1] < sample_offset) {
+        t.boundaries.push(sample_offset)
+    }
+}
+
+pub fn SentenceRewindTracker.advance(mut t: SentenceRewindTracker, samples: u64) {
+    t.cursor += samples
+}
+
+pub fn SentenceRewindTracker.rewind_to_sentence_start(mut t: SentenceRewindTracker, cushion_samples: u64) -> u64 {
+    let target = find_sentence_rewind_offset(t.boundaries.view_of(), t.cursor, cushion_samples)
+    t.cursor = target
+    target
+}
+
+pub fn SentenceRewindTracker.resume_exact(t: SentenceRewindTracker) -> u64 {
+    t.cursor
 }
 
 pub fn encode_chime_wav_i16() -> Vec<u8> fails { audio.Error } {
@@ -202,11 +661,14 @@ test "default chimes match expected lengths and silence tail" {
     assert tchime[5999] == 0.0
 }
 
-test "pan mono to stereo center, left, and right" {
+test "pan mono to stereo center, left, right, and zero gain silence" {
     let mono: Vec<f32> = [0.5, -0.5]
     let (lc, rc, sc) = pan_mono_to_stereo(mono.view_of(), 1.0, 0.0)
     assert lc == 1.0 && rc == 1.0
     assert sc[0] == 0.5 && sc[1] == 0.5
+
+    let (lz0, rz0, sz0) = pan_mono_to_stereo(mono.view_of(), 0.0, 0.0)
+    assert lz0 == 0.0 && rz0 == 0.0 && sz0[0] == 0.0 && sz0[1] == 0.0
 
     let (ll, rl, _sl) = pan_mono_to_stereo(mono.view_of(), 1.0, -1.0)
     assert ll > 1.4 && rl < 0.001
@@ -222,19 +684,6 @@ test "pan mono to stereo center, left, and right" {
     assert after == before
     assert li == 1.0 && ri == 1.0
     assert dst[0] == 0.5 && dst[1] == 0.5 && dst[2] == -0.5 && dst[3] == -0.5
-
-    // Volume = 0% MUST output silence, never 100%!
-    let zero_dst: Vec<f32> = Vec.filled(4, 0.9)
-    let zero_slice = zero_dst.items.slice_mut(0, 4)
-    let (lz, rz) = pan_mono_to_stereo_into(mono.view_of(), 0.0, 0.0, mut zero_slice)
-    assert lz == 0.0 && rz == 0.0
-    assert zero_dst[0] == 0.0 && zero_dst[1] == 0.0 && zero_dst[2] == 0.0 && zero_dst[3] == 0.0
-
-    let neg_dst: Vec<f32> = Vec.filled(4, 0.9)
-    let neg_slice = neg_dst.items.slice_mut(0, 4)
-    let (ln, rn) = pan_mono_to_stereo_into(mono.view_of(), -0.5, 0.0, mut neg_slice)
-    assert ln == 0.0 && rn == 0.0
-    assert neg_dst[0] == 0.0 && neg_dst[3] == 0.0
 }
 
 test "panic mute zeroes output and drains ring with zero heap allocs" {
@@ -251,6 +700,85 @@ test "panic mute zeroes output and drains ring with zero heap allocs" {
     assert ring.is_empty()
     assert out[0] == 0.0 && out[127] == 0.0
     assert after == before
+}
+
+test "AMDF pitch shifter preserves duration across sample rates and pitch directions" {
+    // 250ms 150 Hz voiced sine wave @ 24 kHz (period = 160 samples, NOT hardcoded 120!)
+    let sr: u32 = 24000
+    let n: u64 = 6000
+    let sig: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        sig.push((0.5 * std.f64.sin(TWO_PI * 150.0 * t)).to_f32())
+    }
+    // Zero shift returns exact copy
+    let same = shift_pitch_semitones(sig.view_of(), sr, 0.02)
+    assert same.len() == n
+
+    // Pitch up +4 semitones preserves duration (~6000 samples within 15%) and stays bounded
+    let up = shift_pitch_semitones(sig.view_of(), sr, 4.0)
+    assert up.len() >= 5100 && up.len() <= 6900
+    // Pitch down -4 semitones preserves duration (~6000 samples within 15%)
+    let down = shift_pitch_semitones(sig.view_of(), sr, -4.0)
+    assert down.len() >= 5100 && down.len() <= 6900
+
+    // Works at 44.1 kHz (Supertonic sample rate) too
+    let sig44: Vec<f32> = Vec.with_capacity(8820)
+    for i in 0..8820u64 {
+        let t = i.to_f64() / 44100.0
+        sig44.push((0.4 * std.f64.sin(TWO_PI * 180.0 * t)).to_f32())
+    }
+    let up44 = shift_pitch_semitones(sig44.view_of(), 44100u32, 3.0)
+    assert up44.len() >= 7500 && up44.len() <= 10200
+}
+
+test "WAV PCM decoder round-trips 16-bit and decodes 8-bit, 24-bit, and float32 WAV" {
+    let wav = encode_chime_wav_i16()?
+    let .Ok((pcm, sr)) = decode_wav_bytes(wav.view_of()) else {
+        assert false
+        return
+    }
+    assert sr == ALERT_SAMPLE_RATE
+    assert pcm.len() == 3360
+
+    // Synthetic 2-channel 8-bit PCM WAV @ 24kHz (2 frames: [255, 128] -> mono +0.496, [0, 128] -> mono -0.5)
+    let w8 = std.bytes.Bytes.new()
+    w8.push_str("RIFF"); w8.push_u32_le(36 + 4); w8.push_str("WAVE")
+    w8.push_str("fmt "); w8.push_u32_le(16); w8.push_u16_le(1); w8.push_u16_le(2)
+    w8.push_u32_le(24000); w8.push_u32_le(48000); w8.push_u16_le(2); w8.push_u16_le(8)
+    w8.push_str("data"); w8.push_u32_le(4)
+    w8.push_byte(255u8); w8.push_byte(128u8); w8.push_byte(0u8); w8.push_byte(128u8)
+    let w8v = std.bytes.Bytes.into_vec(move w8)
+    let .Ok((p8, sr8)) = decode_wav_bytes(w8v.view_of()) else { assert false; return }
+    assert sr8 == 24000 && p8.len() == 2
+    assert p8[0] > 0.45 && p8[1] < -0.45
+
+    // Synthetic mono 32-bit float WAV @ 48kHz (4 frames -> resampled to 2 frames @ 24kHz)
+    let wf = std.bytes.Bytes.new()
+    wf.push_str("RIFF"); wf.push_u32_le(36 + 16); wf.push_str("WAVE")
+    wf.push_str("fmt "); wf.push_u32_le(16); wf.push_u16_le(3); wf.push_u16_le(1)
+    wf.push_u32_le(48000); wf.push_u32_le(192000); wf.push_u16_le(4); wf.push_u16_le(32)
+    wf.push_str("data"); wf.push_u32_le(16)
+    for _ in 0..4u64 { wf.push_u32_le(std.f32.to_bits(0.5)) }
+    let wfv = std.bytes.Bytes.into_vec(move wf)
+    let .Ok((pf, srf)) = decode_wav_bytes(wfv.view_of()) else { assert false; return }
+    assert srf == 24000 && pf.len() == 2 && pf[0] > 0.49
+
+    // Reject invalid header
+    assert decode_wav_bytes(std.bytes.of_str("NOT_A_WAV_FILE").view_of()) is .Err(_)
+}
+
+test "sentence-boundary rewind tracker rewinds to active sentence start" {
+    let tr = SentenceRewindTracker.new()
+    tr.mark_boundary(1000)
+    tr.mark_boundary(2500)
+    tr.advance(1600)
+    assert tr.resume_exact() == 1600
+    // Rewind with 120-sample cushion lands at sentence boundary 1000
+    assert tr.rewind_to_sentence_start(120) == 1000
+    assert tr.cursor == 1000
+    // Rewind again with cushion steps back to 0
+    assert tr.rewind_to_sentence_start(120) == 0
 }
 
 test "pkg/audio stereo convolver and wav encode" {

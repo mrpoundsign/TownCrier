@@ -1,8 +1,9 @@
 namespace tc_chat
 
 // Unified chat Event model, CTCP /me handling, emote span shifting, Twitch CDN URL normalization,
-// message sanitizer (matching pkg/chat/filter.go), sentence chunker (matching pkg/tts/chunker.go),
-// and 4-tier voice router (Viewer -> Event -> Platform -> Global).
+// message sanitizer (matching pkg/chat/filter.go including Unicode emoji stripping, Twitch emote
+// prefix rewrite, per-sentence emote/emoji deduplication, and multi-word/boundary default badwords),
+// sentence chunker (matching pkg/tts/chunker.go), and 4-tier voice router.
 
 @derive(Copy, Eq, Show)
 pub enum EventKind {
@@ -35,6 +36,8 @@ pub struct EmoteSpan {
     pub id: str = ""
     pub name: str = ""
     pub url: str = ""
+    pub owner_id: str = ""
+    pub bits: i64 = 0
 }
 
 const TWITCH_EMOTE_PREFIX: str = "https://static-cdn.jtvnw.net/emoticons/v2/"
@@ -79,6 +82,10 @@ pub struct Event {
     pub user_color: str = ""
     pub held_for_review: bool = false
     pub moderated: bool = false
+    pub fan_club_level: i64 = 0
+    pub is_reply: bool = false
+    pub reply_to_user: str = ""
+    pub mentions: Vec<str> = []
 }
 
 pub fn Event.is_paid_or_event(e: Event) -> bool {
@@ -122,10 +129,56 @@ pub fn shift_emote_spans(spans: [EmoteSpan], delta: i64, max_runes: i64) -> Vec<
             id: sp.id.clone()
             name: sp.name.clone()
             url: sp.url.clone()
+            owner_id: sp.owner_id.clone()
+            bits: sp.bits
         })
     }
     out
 }
+
+// =========================================================================
+// Default Bad Words List (1:1 port of pkg/chat/default_badwords.json)
+// =========================================================================
+
+pub fn default_badwords() -> Vec<str> {
+    [
+        "bitch", "bitches", "bitching", "blowjob", "boner", "bullshit", "carpetmuncher",
+        "chink", "chinks", "clit", "cock", "cocks", "cocksucker", "cocksuckers",
+        "coon", "coons", "cum", "cumming", "cumshot", "cunt", "cunts",
+        "dickhead", "dickheads", "dildo", "dildos", "dipshit", "doxx", "doxxed", "doxxing",
+        "dyke", "dykes", "fag", "faggot", "faggots", "fags", "felch",
+        "fuck", "fucked", "fucker", "fuckers", "fuckin", "fucking", "fucks", "fuckwit", "fudgepacker",
+        "gook", "gooks", "handjob", "hitler", "jackoff", "jerkoff", "jizz",
+        "kike", "kikes", "kys", "motherfuck", "motherfucked", "motherfucker", "motherfuckers", "motherfucking",
+        "nazi", "nazis", "negro", "nigga", "niggas", "nigger", "niggers", "niglet",
+        "paki", "pakis", "penis", "piss", "pissed", "pissing", "porn", "pornhub",
+        "prick", "pricks", "pussy", "pussies", "raghead", "ragheads",
+        "rape", "raped", "raping", "rapist", "rapists", "retard", "retarded", "retards",
+        "rimjob", "schlong", "shemale", "shit", "shits", "shitted", "shitter", "shitting", "shitty",
+        "skank", "skanks", "slut", "sluts", "slutty", "smegma", "spic", "spics", "splooge",
+        "swat", "swatted", "swatting", "tard", "tards", "tits", "titties", "titty",
+        "tranny", "trannies", "twat", "twats", "vagina", "wetback", "wetbacks",
+        "whore", "whores", "wop", "wops",
+    ]
+}
+
+pub fn effective_blocked_words(block_default: bool, custom: [str]) -> Vec<str> {
+    if (!block_default) {
+        let out: Vec<str> = []
+        for w in custom { out.push(w.clone()) }
+        return out
+    }
+    let out = default_badwords()
+    for w in custom {
+        let t = w.trim()
+        if (!t.is_empty()) { out.push(t) }
+    }
+    out
+}
+
+// =========================================================================
+// Character & Unicode Emoji Helpers
+// =========================================================================
 
 fn is_ascii_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
@@ -219,6 +272,93 @@ fn to_codepoints(s: str) -> Vec<u32> {
     cps
 }
 
+fn cps_slice_to_str(cps: [u32], start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity((end - start) * 2)
+    for i in start..end {
+        push_cp(mut b, cps[i])
+    }
+    b.to_str() ?? ""
+}
+
+fn is_emoji_base_cp(cp: u32) -> bool {
+    (cp >= 0x1F300u32 && cp <= 0x1F5FFu32) ||
+        (cp >= 0x1F600u32 && cp <= 0x1F64Fu32) ||
+        (cp >= 0x1F680u32 && cp <= 0x1F6FFu32) ||
+        (cp >= 0x1F900u32 && cp <= 0x1F9FFu32) ||
+        (cp >= 0x1FA70u32 && cp <= 0x1FAFFu32) ||
+        (cp >= 0x2600u32 && cp <= 0x26FFu32) ||
+        (cp >= 0x2700u32 && cp <= 0x27BFu32) ||
+        (cp >= 0x2300u32 && cp <= 0x23FFu32) ||
+        cp == 0x2B50u32 || cp == 0x2B55u32 ||
+        (cp >= 0x1F170u32 && cp <= 0x1F251u32)
+}
+
+fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+fn is_skin_tone_mod(cp: u32) -> bool {
+    cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32
+}
+
+fn is_keycap_base(cp: u32) -> bool {
+    cp == 0x23u32 || cp == 0x2Au32 || (cp >= 0x30u32 && cp <= 0x39u32)
+}
+
+// Returns the exclusive end index of a Unicode emoji / flag / keycap / ZWJ sequence at cps[pos], or pos if none.
+fn match_emoji_seq_at(cps: [u32], pos: u64) -> u64 {
+    let n = cps.len()
+    if (pos >= n) { return pos }
+    let c = cps[pos]
+    // Regional indicator flag pair
+    if (is_regional_indicator(c) && pos + 1 < n && is_regional_indicator(cps[pos + 1])) {
+        return pos + 2
+    }
+    // Keycap sequence: [#*0-9] + optional FE0F + 20E3
+    if (is_keycap_base(c)) {
+        if (pos + 1 < n && cps[pos + 1] == 0x20E3u32) { return pos + 2 }
+        if (pos + 2 < n && cps[pos + 1] == 0xFE0Fu32 && cps[pos + 2] == 0x20E3u32) { return pos + 3 }
+    }
+    // Standard emoji + variation selectors / skin tones / ZWJ chains
+    if (is_emoji_base_cp(c)) {
+        let i = pos + 1
+        while (i < n) {
+            let cur = cps[i]
+            if (cur == 0xFE0Fu32 || cur == 0xFE0Eu32 || is_skin_tone_mod(cur)) {
+                i += 1
+                continue
+            }
+            if (cur == 0x200Du32 && i + 1 < n && is_emoji_base_cp(cps[i + 1])) {
+                i += 2
+                if (i < n && (cps[i] == 0xFE0Fu32 || cps[i] == 0xFE0Eu32 || is_skin_tone_mod(cps[i]))) {
+                    i += 1
+                }
+                continue
+            }
+            break
+        }
+        return i
+    }
+    pos
+}
+
+/// Removes Unicode emojis, regional indicator flags, keycaps, and modifier/ZWJ sequences (pkg/chat/filter.go).
+pub fn strip_emojis(text: str) -> str {
+    let cps = to_codepoints(text)
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while (i < cps.len()) {
+        let end = match_emoji_seq_at(cps.view_of(), i)
+        if (end > i) {
+            i = end
+        } else {
+            push_cp(mut b, cps[i])
+            i += 1
+        }
+    }
+    b.to_str() ?? text.clone()
+}
+
 fn strip_emote_spans(text: str, spans: [EmoteSpan]) -> str {
     if (spans.len() == 0) {
         return text.clone()
@@ -240,6 +380,91 @@ fn strip_emote_spans(text: str, spans: [EmoteSpan]) -> str {
         if (!drop_flags[i]) {
             push_cp(mut b, cps[i])
         }
+    }
+    b.to_str() ?? text.clone()
+}
+
+fn is_trailing_attach_punct_cp(cp: u32) -> bool {
+    cp == 0x21u32 || cp == 0x3Fu32 || cp == 0x2Eu32 || cp == 0x2Cu32 || cp == 0x3Bu32 || cp == 0x3Au32
+}
+
+fn compute_cp_sentence_indices(cps: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(cps.len())
+    let sent_idx: u64 = 0
+    let in_delim = false
+    for cp in cps {
+        out.push(sent_idx)
+        if (cp == 0x2Eu32 || cp == 0x21u32 || cp == 0x3Fu32 || cp == 0x3Bu32 || cp == 0x0Au32) {
+            in_delim = true
+        } else if (in_delim && (cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32)) {
+            sent_idx += 1
+            in_delim = false
+        } else {
+            in_delim = false
+        }
+    }
+    out
+}
+
+/// Rewrites Twitch emote spans in text to their prefix-stripped spoken form, optionally deduplicating
+/// repeated emotes per sentence (pkg/chat/filter.go rewriteTwitchEmoteSpans).
+pub fn rewrite_twitch_emote_spans(text: str, spans: [EmoteSpan], dedupe: bool) -> str {
+    let cps = to_codepoints(text)
+    let total = cps.len()
+    if (total == 0 || spans.len() == 0) {
+        return text.clone()
+    }
+    let sorted: Vec<EmoteSpan> = []
+    for sp in spans { sorted.push(sp.clone()) }
+    sorted.sort_by { a, b =>
+        if (a.start < b.start) { .Less }
+        else if (a.start > b.start) { .Greater }
+        else if (a.end < b.end) { .Less }
+        else if (a.end > b.end) { .Greater }
+        else { .Equal }
+    }
+
+    let sent_at = compute_cp_sentence_indices(cps.view_of())
+    let seen_keys: Set<str> = Set.new()
+    let b = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let cursor: u64 = 0
+    let last_end: u64 = 0
+
+    for sp in sorted {
+        if (sp.start < 0 || sp.end <= sp.start) { continue }
+        let s = sp.start.to_u64()
+        let e = sp.end.to_u64()
+        if (s < last_end || e > total) { continue }
+
+        let raw_token = cps_slice_to_str(cps.view_of(), s, e)
+        let is_cheer = sp.bits > 0 || sp.id.starts_with("cheermote:")
+        let spoken = if (is_cheer) { raw_token.clone() } else { strip_twitch_emote_prefix(raw_token, sp.owner_id) }
+
+        let drop_dup = false
+        if (dedupe) {
+            let key = "${sent_at[s]}:${std.text.ascii_lower_str(spoken)}"
+            if (seen_keys.contains(key)) {
+                drop_dup = true
+            } else {
+                let _ = seen_keys.insert(key)
+            }
+        }
+
+        let copy_end = s
+        if (drop_dup && s > cursor && cps[s - 1] == 0x20u32 && e < total && is_trailing_attach_punct_cp(cps[e])) {
+            copy_end = s - 1
+        }
+        for k in cursor..copy_end {
+            push_cp(mut b, cps[k])
+        }
+        if (!drop_dup) {
+            b.push_str(spoken)
+        }
+        cursor = e
+        last_end = e
+    }
+    for k in cursor..total {
+        push_cp(mut b, cps[k])
     }
     b.to_str() ?? text.clone()
 }
@@ -346,6 +571,21 @@ fn is_trim_punct(b: u8) -> bool {
         b == '{' || b == '}' || b == '~' || b == '`' || b == '*' || b == '-' || b == '_'
 }
 
+fn get_sentence_punctuation(w: str) -> str {
+    let i = w.len()
+    while (i > 0) {
+        let b = w.byte(i - 1)
+        if (b == '!' || b == '?' || b == '.') {
+            return w[i - 1..w.len()].clone()
+        }
+        if (!is_trim_punct(b) && !is_ascii_space(b)) {
+            break
+        }
+        i -= 1
+    }
+    ""
+}
+
 fn collapse_duplicate_words(text: str, max_consecutive: i64) -> str {
     if (max_consecutive <= 0) {
         return text.clone()
@@ -368,6 +608,13 @@ fn collapse_duplicate_words(text: str, max_consecutive: i64) -> str {
         if (norm == last_norm) {
             repeat_count += 1
             if (repeat_count > max_consecutive) {
+                let trailing = get_sentence_punctuation(w)
+                if (!trailing.is_empty() && out.len() > 0) {
+                    let prev = out[out.len() - 1].clone()
+                    if (!prev.ends_with(trailing)) {
+                        out[out.len() - 1] = "${prev}${trailing}"
+                    }
+                }
                 continue
             }
         } else {
@@ -462,29 +709,63 @@ fn collapse_mixed_punct(text: str) -> str {
     b.to_str() ?? text.clone()
 }
 
-fn mask_blocked_words(text: str, blocked: [str]) -> str {
-    if (blocked.len() == 0) {
+fn is_boundary_word_cp(cp: u32) -> bool {
+    is_ascii_alnum(cp) || cp == 0x5Fu32
+}
+
+/// Masks blocked words AND multi-word phrases with "***" using case-insensitive word-boundary
+/// matching (preserving adjacent punctuation like "badword!" -> "***!").
+pub fn mask_blocked_words(text: str, blocked: [str]) -> str {
+    if (blocked.len() == 0 || text.is_empty()) {
         return text.clone()
     }
-    let words = split_ws(text)
-    let out: Vec<str> = []
-    for w in words {
-        let norm = trim_punct_norm(w)
-        let hit = for bw in blocked {
-            let nb = std.text.ascii_lower_str(bw.trim())
-            if (!nb.is_empty() && norm == nb) {
-                break true
-            }
-        } else {
-            false
-        }
-        if (hit) {
-            out.push("***")
-        } else {
-            out.push(w.clone())
+    let pats: Vec<Vec<u32>> = []
+    for bw in blocked {
+        let nb = std.text.ascii_lower_str(bw.trim())
+        if (!nb.is_empty()) {
+            pats.push(to_codepoints(nb))
         }
     }
-    std.text.join(out, " ")
+    if (pats.len() == 0) {
+        return text.clone()
+    }
+    // Longest phrases first so multi-word blocked phrases match before shorter words
+    pats.sort_by { a, b =>
+        if (a.len() > b.len()) { .Less }
+        else if (a.len() < b.len()) { .Greater }
+        else { .Equal }
+    }
+
+    let cps = to_codepoints(text)
+    let n = cps.len()
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while (i < n) {
+        let matched_len: u64 = 0
+        for p in pats {
+            let plen = p.len()
+            if (i + plen > n) { continue }
+            let starts_word = is_boundary_word_cp(p[0])
+            let ends_word = is_boundary_word_cp(p[plen - 1])
+            if (starts_word && i > 0 && is_boundary_word_cp(cps[i - 1])) { continue }
+            if (ends_word && i + plen < n && is_boundary_word_cp(cps[i + plen])) { continue }
+            let eq = for k in 0..plen {
+                if (cp_to_lower(cps[i + k]) != p[k]) { break false }
+            } else { true }
+            if (eq) {
+                matched_len = plen
+                break
+            }
+        }
+        if (matched_len > 0) {
+            b.push_str("***")
+            i += matched_len
+        } else {
+            push_cp(mut b, cps[i])
+            i += 1
+        }
+    }
+    b.to_str() ?? text.clone()
 }
 
 fn truncate_runes(text: str, max_runes: u64) -> str {
@@ -502,8 +783,10 @@ fn truncate_runes(text: str, max_runes: u64) -> str {
 
 @derive(Eq, Show)
 pub struct SanitizeOptions {
+    pub platform: str = ""
     pub speak_emotes: bool = false
     pub deduplicate_emotes: bool = true
+    pub strip_emote_prefixes: bool = false
     pub emote_spans: Vec<EmoteSpan> = []
     pub max_duplicate_words: i64 = 2
     pub blocked_words: Vec<str> = []
@@ -512,34 +795,97 @@ pub struct SanitizeOptions {
     pub max_runes: u64 = 300
 }
 
-fn dedupe_emote_words(text: str, spans: [EmoteSpan]) -> str {
-    if (spans.len() < 2) {
-        return text.clone()
+fn split_sentences_for_dedupe(text: str) -> Vec<str> {
+    let cps = to_codepoints(text)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_delim = false
+    for cp in cps {
+        push_cp(mut cur, cp)
+        if (cp == 0x2Eu32 || cp == 0x21u32 || cp == 0x3Fu32 || cp == 0x3Bu32 || cp == 0x0Au32) {
+            in_delim = true
+        } else if (in_delim && (cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32)) {
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+            in_delim = false
+        } else {
+            in_delim = false
+        }
     }
+    if (cur.len() > 0) {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+fn dedupe_emojis_in_sentence(s: str, mut seen: Set<str>) -> str {
+    let cps = to_codepoints(s)
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < cps.len()) {
+        let end = match_emoji_seq_at(cps.view_of(), i)
+        if (end > i) {
+            let em = cps_slice_to_str(cps.view_of(), i, end)
+            if (!seen.contains(em)) {
+                let _ = seen.insert(em.clone())
+                b.push_str(em)
+            }
+            i = end
+        } else {
+            push_cp(mut b, cps[i])
+            i += 1
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+fn dedupe_emotes_and_emojis_per_sentence(text: str, spans: [EmoteSpan]) -> str {
     let emote_names: Set<str> = Set.new()
+    let cps = to_codepoints(text)
     for sp in spans {
-        let nm = trim_punct_norm(sp.name)
+        let nm = if (!sp.name.is_empty()) {
+            trim_punct_norm(sp.name)
+        } else if (sp.start >= 0 && sp.end > sp.start && sp.end.to_u64() <= cps.len()) {
+            trim_punct_norm(cps_slice_to_str(cps.view_of(), sp.start.to_u64(), sp.end.to_u64()))
+        } else {
+            ""
+        }
         if (!nm.is_empty()) {
             let _ = emote_names.insert(nm)
         }
     }
-    if (emote_names.len() == 0) {
-        return text.clone()
-    }
-    let words = split_ws(text)
-    let out: Vec<str> = []
-    let seen_emotes: Set<str> = Set.new()
-    for w in words {
-        let nw = trim_punct_norm(w)
-        if (!nw.is_empty() && emote_names.contains(nw)) {
-            if (seen_emotes.contains(nw)) {
-                continue
+
+    let sentences = split_sentences_for_dedupe(text)
+    let processed: Vec<str> = []
+    for sent in sentences {
+        let seen: Set<str> = Set.new()
+        let s1 = dedupe_emojis_in_sentence(sent, mut seen)
+        if (emote_names.len() > 0) {
+            let words = split_ws(s1)
+            let kept: Vec<str> = []
+            for w in words {
+                let nw = trim_punct_norm(w)
+                if (!nw.is_empty() && emote_names.contains(nw)) {
+                    if (seen.contains(nw)) {
+                        let trailing = get_sentence_punctuation(w)
+                        if (!trailing.is_empty() && kept.len() > 0) {
+                            let prev = kept[kept.len() - 1].clone()
+                            if (!prev.ends_with(trailing)) {
+                                kept[kept.len() - 1] = "${prev}${trailing}"
+                            }
+                        }
+                        continue
+                    }
+                    let _ = seen.insert(nw)
+                }
+                kept.push(w.clone())
             }
-            let _ = seen_emotes.insert(nw)
+            processed.push(std.text.join(kept, " "))
+        } else {
+            processed.push(s1)
         }
-        out.push(w.clone())
     }
-    std.text.join(out, " ")
+    std.text.join(processed, " ")
 }
 
 fn is_pure_ascii_safe(text: str) -> (bool, bool) {
@@ -569,7 +915,6 @@ fn sanitize_ascii_fast(text: str, opts: SanitizeOptions) -> str {
     if (opts.max_duplicate_words > 0) {
         cleaned = collapse_duplicate_words(cleaned, opts.max_duplicate_words)
     }
-    // Single-pass ASCII rune repeat & mixed-punct collapse without Vec<u32> allocation
     let b = std.bytes.Bytes.with_capacity(cleaned.len())
     let n = cleaned.len()
     let last: u8 = 0
@@ -660,26 +1005,41 @@ fn sanitize_ascii_fast(text: str, opts: SanitizeOptions) -> str {
 }
 
 pub fn sanitize(text: str, opts: SanitizeOptions) -> str {
-    if (opts.speak_emotes && opts.deduplicate_emotes && opts.emote_spans.len() >= 2) {
-        let deduped = dedupe_emote_words(text, opts.emote_spans.view_of())
-        let opts2 = opts
-        opts2.deduplicate_emotes = false
-        return sanitize(deduped, opts2)
-    }
-    if (opts.speak_emotes || opts.emote_spans.len() == 0) {
-        let (is_ascii, is_flood) = is_pure_ascii_safe(text)
-        if (is_ascii) {
-            if (opts.strip_ascii_art && is_flood) {
-                return ""
+    let is_twitch = std.text.ascii_lower_str(opts.platform.trim()) == "twitch"
+    let needs_twitch_rewrite = opts.speak_emotes && opts.strip_emote_prefixes && is_twitch && opts.emote_spans.len() > 0
+
+    if (!needs_twitch_rewrite && (opts.speak_emotes || opts.emote_spans.len() == 0)) {
+        if (!(opts.speak_emotes && opts.deduplicate_emotes && opts.emote_spans.len() >= 2)) {
+            let (is_ascii, is_flood) = is_pure_ascii_safe(text)
+            if (is_ascii) {
+                if (opts.strip_ascii_art && is_flood) {
+                    return ""
+                }
+                return sanitize_ascii_fast(text, opts)
             }
-            return sanitize_ascii_fast(text, opts)
         }
     }
-    let cleaned = if (!opts.speak_emotes && opts.emote_spans.len() > 0) {
-        strip_emote_spans(text, opts.emote_spans.view_of())
+
+    let cleaned = if (!opts.speak_emotes) {
+        let s0 = if (opts.emote_spans.len() > 0) {
+            strip_emote_spans(text, opts.emote_spans.view_of())
+        } else {
+            text.clone()
+        }
+        strip_emojis(s0)
+    } else if (needs_twitch_rewrite) {
+        let rw = rewrite_twitch_emote_spans(text, opts.emote_spans.view_of(), opts.deduplicate_emotes)
+        if (opts.deduplicate_emotes) {
+            dedupe_emotes_and_emojis_per_sentence(rw, [])
+        } else {
+            rw
+        }
+    } else if (opts.deduplicate_emotes) {
+        dedupe_emotes_and_emojis_per_sentence(text, opts.emote_spans.view_of())
     } else {
         text.clone()
     }
+
     if (opts.strip_zalgo) {
         cleaned = strip_zalgo(cleaned)
     }
@@ -771,7 +1131,7 @@ pub fn resolve_voice(cfg: tc_config.Config, ev: Event) -> str {
     "af_heart"
 }
 
-test "sanitizer collapses spam, links, blocked words, and truncates" {
+test "sanitizer collapses spam, links, blocked words, Unicode emojis, and Twitch emote prefixes" {
     let s = sanitize(
         "Heeeeeyyy!! Check out https://example.com awesomeeeee!!",
         SanitizeOptions {},
@@ -779,10 +1139,32 @@ test "sanitizer collapses spam, links, blocked words, and truncates" {
     assert s == "Heeyy! Check out link awesomee!"
 
     let masked = sanitize(
-        "hello badword world",
-        SanitizeOptions { blocked_words: ["badword"] },
+        "hello badword! and bad phrase here",
+        SanitizeOptions { blocked_words: ["badword", "bad phrase"] },
     )
-    assert masked == "hello *** world"
+    assert masked == "hello ***! and *** here"
+
+    // Default badwords list parity
+    assert default_badwords().len() == 127
+    let eff = effective_blocked_words(true, ["customword"])
+    assert eff.len() == 128
+
+    // Unicode emoji stripping when speak_emotes == false
+    let no_em = sanitize("Hello 🔥🎉 chat 🇺🇸!", SanitizeOptions { speak_emotes: false })
+    assert no_em == "Hello chat !" || no_em == "Hello chat!"
+
+    // Twitch emote prefix rewrite inside sanitize()
+    let tw = sanitize("Nice mrpouEnhance play mrpouEnhance!", SanitizeOptions {
+        platform: "twitch"
+        speak_emotes: true
+        deduplicate_emotes: true
+        strip_emote_prefixes: true
+        emote_spans: [
+            EmoteSpan { start: 5, end: 17, id: "e1", name: "mrpouEnhance", owner_id: "12345" }
+            EmoteSpan { start: 23, end: 35, id: "e1", name: "mrpouEnhance", owner_id: "12345" }
+        ]
+    })
+    assert tw == "Nice Enhance play!"
 
     assert sanitize("   spaces   and\ttabs   ", SanitizeOptions {}) == "spaces and tabs"
     assert sanitize("", SanitizeOptions {}) == ""

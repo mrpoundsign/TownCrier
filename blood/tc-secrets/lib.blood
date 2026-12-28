@@ -2,6 +2,10 @@ namespace tc_secrets
 
 // OS-native credential storage (Windows Credential Manager via advapi32,
 // Linux libsecret via dlopen with headless memory fallback).
+// Uses Go-compatible "TownCrier" keyring entries with automatic read fallback
+// & migration from "TownCrier-Blood" and legacy "OctochorpeBot" entries,
+// 16 KiB max secret size, in-memory positive/negative read cache, and a
+// memory-only guard for isolated unit testing.
 
 pub const KEY_TWITCH_OAUTH: str = "twitch_oauth"
 pub const KEY_TWITCH_REFRESH: str = "twitch_refresh_token"
@@ -16,13 +20,66 @@ pub const KEY_DEEPL_API_KEY: str = "deepl_api_key"
 pub const KEY_GOOGLE_API_KEY: str = "google_api_key"
 pub const KEY_LIBRE_API_KEY: str = "libre_api_key"
 pub const KEY_API_BEARER: str = "api_bearer_token"
+pub const KEY_WEBSOCKET_AUTH_TOKEN: str = "websocket_auth_token"
 pub const KEY_SB_WS_PASSWORD: str = "sb_ws_password"
+
+pub const MAX_SECRET_BYTES: u64 = 16384u64
 
 shareable extern service SecretsSys {
     fn set_raw(@ptr key: [u8], key_len: i32, @ptr value: [u8], val_len: i32) -> i32 = "tc_secret_set"
     fn get_raw(@ptr key: [u8], key_len: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "tc_secret_get"
     fn del_raw(@ptr key: [u8], key_len: i32) -> i32 = "tc_secret_delete"
     fn backend_raw(@ptr mut dst: [u8], cap: i32) -> i32 = "tc_secret_backend"
+    fn set_memory_only_raw(enabled: i32) -> i32 = "tc_secret_set_memory_only"
+    fn clear_cache_raw() -> i32 = "tc_secret_clear_cache"
+    fn seed_memory_service_raw(
+        @ptr svc: [u8], svc_len: i32,
+        @ptr key: [u8], key_len: i32,
+        @ptr value: [u8], val_len: i32,
+    ) -> i32 = "tc_secret_seed_memory_service"
+}
+
+/// Pure-Blood in-memory secret store for isolated unit tests and headless callers.
+pub struct MemorySecretStore {
+    pub entries: Map<str, str> = Map.new()
+}
+
+pub fn MemorySecretStore.new() -> MemorySecretStore {
+    MemorySecretStore {}
+}
+
+pub fn MemorySecretStore.set(mut s: MemorySecretStore, key: str, value: str) -> bool {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    if (value.is_empty()) {
+        let _ = s.entries.remove(k)
+        return true
+    }
+    s.entries.insert(k, value.clone())
+    true
+}
+
+pub fn MemorySecretStore.get(s: MemorySecretStore, key: str) -> Option<str> {
+    let k = key.trim()
+    if (k.is_empty()) { return .None }
+    s.entries.lookup(k)
+}
+
+pub fn MemorySecretStore.delete(mut s: MemorySecretStore, key: str) -> bool {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    let _ = s.entries.remove(k)
+    true
+}
+
+/// Enables or disables memory-only test guard mode in the C bridge so tests NEVER hit OS keyring.
+pub fn set_memory_only(enabled: bool) needs { SecretsSys } {
+    let _ = SecretsSys.set_memory_only_raw(if (enabled) { 1 } else { 0 })
+}
+
+/// Clears the C bridge in-memory positive/negative read cache.
+pub fn clear_cache() needs { SecretsSys } {
+    let _ = SecretsSys.clear_cache_raw()
 }
 
 pub fn set_secret(key: str, value: str) -> bool needs { SecretsSys } {
@@ -40,9 +97,9 @@ pub fn get_secret(key: str) -> Option<str> needs { SecretsSys } {
     let k = key.trim()
     if (k.is_empty()) { return .None }
     let kb = std.bytes.of_str(k)
-    let out: Vec<u8> = Vec.filled(2048u64, 0u8)
-    let dst = out.items.slice_mut(0u64, 2048u64)
-    let n = SecretsSys.get_raw(kb.view_of(), kb.len().to_i32(), mut dst, 2048)
+    let out: Vec<u8> = Vec.filled(MAX_SECRET_BYTES, 0u8)
+    let dst = out.items.slice_mut(0u64, MAX_SECRET_BYTES)
+    let n = SecretsSys.get_raw(kb.view_of(), kb.len().to_i32(), mut dst, MAX_SECRET_BYTES.to_i32())
     if (n < 0) {
         return .None
     }
@@ -75,8 +132,24 @@ pub fn backend_name() -> str needs { SecretsSys } {
     bytes.to_str() ?? "unknown"
 }
 
-test "tc_secrets set get delete round-trip" {
+fn seed_memory_service(service: str, key: str, value: str) -> bool needs { SecretsSys } {
+    let sb = std.bytes.of_str(service)
+    let kb = std.bytes.of_str(key)
+    let vb = std.bytes.of_str(value)
+    SecretsSys.seed_memory_service_raw(
+        sb.view_of(), sb.len().to_i32(),
+        kb.view_of(), kb.len().to_i32(),
+        vb.view_of(), vb.len().to_i32(),
+    ) != 0
+}
+
+test "tc_secrets memory-only guard round-trip, large values (>8KiB), and legacy fallback" {
     provide { SecretsSys } {
+        set_memory_only(true)
+        defer { set_memory_only(false) }
+
+        assert backend_name() == "memory-only"
+
         let key = "tc_unit_test_secret"
         let _ = delete_secret(key)
         assert get_secret(key) is .None
@@ -86,6 +159,37 @@ test "tc_secrets set get delete round-trip" {
         assert get_secret(key) == .Some("updated-value")
         assert delete_secret(key)
         assert get_secret(key) is .None
-        assert !backend_name().is_empty()
+
+        // Verify > 8 KiB secret round-trip (10 KiB token / JSON credential)
+        let big_b = std.bytes.Bytes.with_capacity(10240)
+        for _ in 0..1024u64 { big_b.push_str("0123456789") }
+        let big = big_b.to_str() ?? ""
+        assert big.len() == 10240
+        assert set_secret("big_secret", big)
+        clear_cache()
+        let got_big = get_secret("big_secret") ?? ""
+        assert got_big.len() == 10240
+        assert got_big == big
+
+        // Verify fallback lookup of Go legacy "OctochorpeBot" and "TownCrier-Blood" entries
+        assert seed_memory_service("OctochorpeBot", "legacy_oauth", "oauth-from-octo")
+        clear_cache()
+        assert get_secret("legacy_oauth") == .Some("oauth-from-octo")
+
+        assert seed_memory_service("TownCrier-Blood", "blood_key", "val-from-blood")
+        clear_cache()
+        assert get_secret("blood_key") == .Some("val-from-blood")
     }
+}
+
+test "MemorySecretStore works cleanly without FFI" {
+    let store = MemorySecretStore.new()
+    assert store.get("k1") is .None
+    assert store.set("k1", "v1")
+    assert store.get("k1") == .Some("v1")
+    assert store.set("k1", "")
+    assert store.get("k1") is .None
+    assert store.set("k2", "v2")
+    assert store.delete("k2")
+    assert store.get("k2") is .None
 }

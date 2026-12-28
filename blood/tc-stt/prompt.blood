@@ -1,0 +1,478 @@
+namespace tc_stt
+
+// Whisper initial_prompt glossary builder, prompt-echo hallucination rejection,
+// CamelCase alias derivation, and vocabulary alias normalization (port of Go pkg/stt/prompt.go).
+
+pub const MAX_PROMPT_BYTES: u64 = 400
+const MAX_VOCAB_PROMPT_BYTES: u64 = 280
+const MAX_RECENT_PROMPT_WORDS: u64 = 20
+
+@derive(std.Json, Eq, Show)
+pub struct SttVocabularyAlias {
+    pub spoken: str
+    pub canonical: str
+}
+
+@derive(Eq, Show)
+pub struct PromptBuildInput {
+    pub custom_terms: Vec<str> = []
+    pub canonical_aliases: Vec<str> = []
+    pub auto_seed_chatters: Vec<str> = []
+    pub auto_seed_voice_phrases: Vec<str> = []
+    pub recent_speech: str = ""
+}
+
+fn is_control_cp(cp: u32) -> bool {
+    cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+fn is_ascii_letter_cp(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+}
+
+fn is_ascii_digit_cp(cp: u32) -> bool {
+    cp >= 0x30u32 && cp <= 0x39u32
+}
+
+fn is_alias_word_cp(cp: u32) -> bool {
+    is_ascii_letter_cp(cp) || is_ascii_digit_cp(cp) || cp >= 0x80u32
+}
+
+fn cp_lower_stt(cp: u32) -> u32 {
+    if (cp >= 0x41u32 && cp <= 0x5Au32) { cp + 32u32 } else { cp }
+}
+
+fn decode_cps_stt(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while (at < s.len()) {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        out.push(cp)
+        at += std.num.max<u64>(d.len, 1u64)
+    }
+    out
+}
+
+fn encode_cps_stt(cps: [u32], start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity((end - start) * 2)
+    for i in start..end {
+        push_utf8_char(mut b, cps[i])
+    }
+    b.to_str() catch { _ => "" }
+}
+
+fn truncate_utf8_boundary(s: str, max_bytes: u64) -> str {
+    if (s.len() <= max_bytes) { return s.clone() }
+    if (max_bytes == 0) { return "" }
+    let cut: u64 = 0
+    let last_space: Option<u64> = .None
+    let at: u64 = 0
+    while (at < s.len()) {
+        let d = std.text.decode_char(s, at)
+        let step = std.num.max<u64>(d.len, 1u64)
+        let end = at + step
+        if (end > max_bytes) { break }
+        let cp: u32 = d.c
+        cut = end
+        if (cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32) {
+            last_space = .Some(at)
+        }
+        at = end
+    }
+    if (last_space is .Some(ls)) {
+        if (ls > 0 && ls >= cut / 2) {
+            return s[0..ls].trim()
+        }
+    }
+    s[0..cut].trim()
+}
+
+fn sanitize_prompt_limit(raw: str, max_bytes: u64) -> str {
+    if (max_bytes == 0 || raw.is_empty()) { return "" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    while (at < raw.len()) {
+        let d = std.text.decode_char(raw, at)
+        let cp: u32 = d.c
+        at += std.num.max<u64>(d.len, 1u64)
+        if (cp == 0xFFFDu32) { continue }
+        if (is_control_cp(cp)) {
+            if (cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x09u32) {
+                out.push_byte(' ')
+            }
+            continue
+        }
+        push_utf8_char(mut out, cp)
+    }
+    let collapsed = collapse_ws(out.to_str() catch { _ => "" })
+    if (collapsed.is_empty()) { return "" }
+    truncate_utf8_boundary(collapsed, max_bytes)
+}
+
+/// Strips control characters, collapses whitespace, and truncates safely on a UTF-8 word boundary <= 400 bytes.
+pub fn sanitize_prompt(raw: str) -> str {
+    sanitize_prompt_limit(raw, MAX_PROMPT_BYTES)
+}
+
+fn is_valid_chatter_seed(raw: str) -> Option<str> {
+    let t = raw.trim()
+    let bare = if (t.starts_with("@")) { t[1..t.len()].trim() } else { t }
+    let clean = sanitize_prompt(bare)
+    if (clean.is_empty()) { return .None }
+    let cps = decode_cps_stt(clean)
+    if (cps.len() < 3) { return .None }
+    let has_letter = for cp in cps {
+        if (is_ascii_letter_cp(cp) || cp >= 0x80u32) { break true }
+    } else { false }
+    if (!has_letter) { return .None }
+    .Some(clean)
+}
+
+fn trim_last_words(s: str, max_words: u64) -> str {
+    if (s.is_empty() || max_words == 0) { return "" }
+    let words: Vec<str> = []
+    for w in s.split(" ") {
+        let tw = w.trim()
+        if (!tw.is_empty()) { words.push(tw) }
+    }
+    if (words.len() <= max_words) {
+        return std.text.join(words, " ")
+    }
+    let start = words.len() - max_words
+    let tail: Vec<str> = []
+    for i in start..words.len() {
+        tail.push(words[i].clone())
+    }
+    std.text.join(tail, " ")
+}
+
+/// Builds a bounded stateless Whisper initial_prompt prioritizing custom terms, canonical aliases,
+/// voice phrases, active chatters, and optional recent speech tail.
+/// Returns `(prompt, echo_terms)` where `echo_terms` excludes `auto_seed_voice_phrases`.
+pub fn build_prompt(inp: PromptBuildInput) -> (str, Vec<str>) {
+    let recent_tail = trim_last_words(sanitize_prompt_limit(inp.recent_speech, MAX_PROMPT_BYTES), MAX_RECENT_PROMPT_WORDS)
+    let vocab_budget = if (!recent_tail.is_empty()) { MAX_VOCAB_PROMPT_BYTES } else { MAX_PROMPT_BYTES }
+
+    let cand_terms: Vec<str> = []
+    let cand_is_voice: Vec<bool> = []
+    let seen_idx: Map<str, u64> = Map.new()
+
+    // 1. Custom terms
+    for raw in inp.custom_terms {
+        let term = sanitize_prompt(raw)
+        if (term.is_empty()) { continue }
+        let k = std.text.ascii_lower_str(term)
+        if (!(seen_idx.lookup(k) is .Some(_))) {
+            seen_idx.insert(k, cand_terms.len())
+            cand_terms.push(term)
+            cand_is_voice.push(false)
+        }
+    }
+    // 2. Canonical aliases
+    for raw in inp.canonical_aliases {
+        let term = sanitize_prompt(raw)
+        if (term.is_empty()) { continue }
+        let k = std.text.ascii_lower_str(term)
+        if (!(seen_idx.lookup(k) is .Some(_))) {
+            seen_idx.insert(k, cand_terms.len())
+            cand_terms.push(term)
+            cand_is_voice.push(false)
+        }
+    }
+    // 3. Voice command phrases (excluded from echo_terms)
+    for raw in inp.auto_seed_voice_phrases {
+        let term = sanitize_prompt(raw)
+        if (term.is_empty()) { continue }
+        let k = std.text.ascii_lower_str(term)
+        if (seen_idx.lookup(k) is .Some(idx)) {
+            cand_is_voice[idx] = true
+        } else {
+            seen_idx.insert(k, cand_terms.len())
+            cand_terms.push(term)
+            cand_is_voice.push(true)
+        }
+    }
+    // 4. Active chatters
+    for raw in inp.auto_seed_chatters {
+        if (is_valid_chatter_seed(raw) is .Some(handle)) {
+            let k = std.text.ascii_lower_str(handle)
+            if (!(seen_idx.lookup(k) is .Some(_))) {
+                seen_idx.insert(k, cand_terms.len())
+                cand_terms.push(handle)
+                cand_is_voice.push(false)
+            }
+        }
+    }
+
+    let echo_terms: Vec<str> = []
+    let vocab_b = std.bytes.Bytes.new()
+    for i in 0..cand_terms.len() {
+        let term = cand_terms[i].clone()
+        let sep_len: u64 = if (vocab_b.len() > 0) { 2u64 } else { 0u64 }
+        if (vocab_b.len() + sep_len + term.len() + 1 > vocab_budget) {
+            continue
+        }
+        if (vocab_b.len() > 0) { vocab_b.push_str(", ") }
+        vocab_b.push_str(term)
+        if (!cand_is_voice[i]) {
+            echo_terms.push(term)
+        }
+    }
+
+    let vocab_part = if (vocab_b.len() > 0) {
+        "${vocab_b.to_str() catch { _ => "" }}."
+    } else {
+        ""
+    }
+    let assembled = if (!vocab_part.is_empty() && !recent_tail.is_empty()) {
+        "${vocab_part} ${recent_tail}"
+    } else if (!vocab_part.is_empty()) {
+        vocab_part
+    } else {
+        recent_tail
+    }
+    (sanitize_prompt(assembled), echo_terms)
+}
+
+fn tokenize_prompt_echo_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for cp in decode_cps_stt(s) {
+        let is_sep = cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32 ||
+            cp == 0x2Cu32 || cp == 0x2Eu32 || cp == 0x3Bu32 || cp == 0x3Au32 || cp == 0x21u32 || cp == 0x3Fu32
+        if (is_sep) {
+            if (cur.len() > 0) {
+                out.push(std.text.ascii_lower_str(cur.to_str() catch { _ => "" }))
+                cur.clear()
+            }
+            continue
+        }
+        push_utf8_char(mut cur, cp_lower_stt(cp))
+    }
+    if (cur.len() > 0) {
+        out.push(std.text.ascii_lower_str(cur.to_str() catch { _ => "" }))
+    }
+    out
+}
+
+/// Reports whether `text` looks like Whisper echoing >= 2 glossary prompt terms verbatim on silence/breath.
+/// Single glossary words spoken normally are never rejected.
+pub fn is_prompt_echo(text: str, glossary_terms: [str]) -> bool {
+    if (glossary_terms.len() == 0) { return false }
+    let text_tokens = tokenize_prompt_echo_words(text)
+    if (text_tokens.len() < 2) { return false }
+
+    let term_tokens: Vec<Vec<str>> = []
+    for term in glossary_terms {
+        let toks = tokenize_prompt_echo_words(term)
+        if (toks.len() > 0) {
+            term_tokens.push(toks)
+        }
+    }
+    if (term_tokens.len() == 0) { return false }
+    term_tokens.sort_by { a, b =>
+        if (a.len() > b.len()) { .Less }
+        else if (a.len() < b.len()) { .Greater }
+        else { .Equal }
+    }
+
+    let pos: u64 = 0
+    let matched_terms: u64 = 0
+    while (pos < text_tokens.len()) {
+        let matched_len: u64 = 0
+        for cand in term_tokens {
+            let clen = cand.len()
+            if (pos + clen > text_tokens.len()) { continue }
+            let eq = for k in 0..clen {
+                if (text_tokens[pos + k] != cand[k]) { break false }
+            } else { true }
+            if (eq) {
+                matched_len = clen
+                break
+            }
+        }
+        if (matched_len == 0) { return false }
+        pos += matched_len
+        matched_terms += 1
+    }
+    matched_terms >= 2
+}
+
+/// Splits a single-token CamelCase/PascalCase identifier on case transitions.
+pub fn split_camel_case(term: str) -> Vec<str> {
+    let t = term.trim()
+    if (t.is_empty() || t.contains(" ") || t.len() < 2) { return [] }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if (!ok) { return [] }
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let n = t.len()
+    for i in 1..n {
+        let prev = t.byte(i - 1)
+        let cur = t.byte(i)
+        let next: u8 = if (i + 1 < n) { t.byte(i + 1) } else { 0u8 }
+        let p_low = prev >= 'a' && prev <= 'z'
+        let p_up = prev >= 'A' && prev <= 'Z'
+        let c_up = cur >= 'A' && cur <= 'Z'
+        let n_low = next >= 'a' && next <= 'z'
+        if ((p_low && c_up) || (p_up && c_up && n_low)) {
+            parts.push(t[start..i].clone())
+            start = i
+        }
+    }
+    parts.push(t[start..n].clone())
+    if (parts.len() < 2) { return [] }
+    parts
+}
+
+fn is_honorific_part(part: str) -> bool {
+    match (std.text.ascii_lower_str(part)) {
+        "mr" | "mrs" | "ms" | "dr" => true
+        _ => false
+    }
+}
+
+/// Derives deterministic spoken-form aliases (spaced, hyphenated, joined, "Mr. Name") for CamelCase terms.
+pub fn derive_camel_case_aliases(terms: [str]) -> Vec<SttVocabularyAlias> {
+    let out: Vec<SttVocabularyAlias> = []
+    let seen: Set<str> = Set.new()
+    for raw in terms {
+        let canon = raw.trim()
+        let parts = split_camel_case(canon)
+        if (parts.len() < 2) { continue }
+        let cands: Vec<str> = [
+            std.text.join(parts.clone(), " ")
+            std.text.join(parts.clone(), "-")
+            canon.clone()
+        ]
+        if (is_honorific_part(parts[0])) {
+            let rest: Vec<str> = []
+            for k in 1..parts.len() { rest.push(parts[k].clone()) }
+            cands.push("${parts[0]}. ${std.text.join(rest, " ")}")
+        }
+        for sp in cands {
+            let norm = collapse_ws(sp)
+            let key = std.text.ascii_lower_str(norm)
+            if (!norm.is_empty() && !seen.contains(key)) {
+                let _ = seen.insert(key)
+                out.push(SttVocabularyAlias { spoken: norm, canonical: canon.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Merges explicit user aliases with auto-derived CamelCase aliases (explicit takes precedence).
+pub fn effective_vocabulary_aliases(terms: [str], explicit: [SttVocabularyAlias]) -> Vec<SttVocabularyAlias> {
+    let derived = derive_camel_case_aliases(terms)
+    let out: Vec<SttVocabularyAlias> = []
+    let seen: Set<str> = Set.new()
+    for a in explicit {
+        let sp = collapse_ws(a.spoken)
+        let ca = collapse_ws(a.canonical)
+        if (sp.is_empty() || ca.is_empty()) { continue }
+        let k = std.text.ascii_lower_str(sp)
+        if (!seen.contains(k)) {
+            let _ = seen.insert(k)
+            out.push(SttVocabularyAlias { spoken: sp, canonical: ca })
+        }
+    }
+    for a in derived {
+        let k = std.text.ascii_lower_str(a.spoken)
+        if (!seen.contains(k)) {
+            let _ = seen.insert(k)
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Replaces configured spoken phrases with canonical spellings using case-insensitive word-boundary matching.
+pub fn apply_vocabulary_aliases(text: str, aliases: [SttVocabularyAlias]) -> str {
+    if (text.is_empty() || aliases.len() == 0) { return text.clone() }
+    let sp_cps: Vec<Vec<u32>> = []
+    let canons: Vec<str> = []
+    // Pair and sort longest spoken phrase first
+    let pairs: Vec<(Vec<u32>, str)> = []
+    for a in aliases {
+        let sp = a.spoken.trim()
+        let ca = a.canonical.trim()
+        if (sp.is_empty() || ca.is_empty()) { continue }
+        let cps = decode_cps_stt(sp)
+        let low_cps: Vec<u32> = Vec.with_capacity(cps.len())
+        for c in cps { low_cps.push(cp_lower_stt(c)) }
+        pairs.push((low_cps, ca))
+    }
+    if (pairs.len() == 0) { return text.clone() }
+    pairs.sort_by { a, b =>
+        if (a.0.len() > b.0.len()) { .Less }
+        else if (a.0.len() < b.0.len()) { .Greater }
+        else { .Equal }
+    }
+    for p in pairs {
+        sp_cps.push(p.0.clone())
+        canons.push(p.1.clone())
+    }
+
+    let cps = decode_cps_stt(text)
+    let n = cps.len()
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let changed = false
+    let i: u64 = 0
+    while (i < n) {
+        let matched_idx: Option<u64> = .None
+        for idx in 0..sp_cps.len() {
+            let plen = sp_cps[idx].len()
+            if (i + plen > n) { continue }
+            if (i > 0 && is_alias_word_cp(cps[i - 1])) { continue }
+            if (i + plen < n && is_alias_word_cp(cps[i + plen])) { continue }
+            let eq = for k in 0..plen {
+                if (cp_lower_stt(cps[i + k]) != sp_cps[idx][k]) { break false }
+            } else { true }
+            if (eq) {
+                matched_idx = .Some(idx)
+                break
+            }
+        }
+        if (matched_idx is .Some(mi)) {
+            out.push_str(canons[mi])
+            i += sp_cps[mi].len()
+            changed = true
+        } else {
+            push_utf8_char(mut out, cps[i])
+            i += 1
+        }
+    }
+    if (!changed) { text.clone() } else { out.to_str() catch { _ => text.clone() } }
+}
+
+test "prompt glossary builder, echo rejection, and vocabulary aliases" {
+    let (prompt, echo_terms) = build_prompt(PromptBuildInput {
+        custom_terms: ["MrPoundsign", "TownCrier", "CrowdDJ"]
+        auto_seed_voice_phrases: ["octo mute"]
+        auto_seed_chatters: ["@alice_tv", "ab"]
+        recent_speech: "Welcome back to the stream today!"
+    })
+    assert prompt.contains("MrPoundsign, TownCrier, CrowdDJ, octo mute, alice_tv.")
+    assert prompt.contains("Welcome back to the stream today!")
+    assert prompt.len() <= MAX_PROMPT_BYTES
+    // Voice phrase excluded from echo_terms; 2-char chatter "ab" rejected
+    assert echo_terms.len() == 4
+
+    // Echo guard rejects multi-term glossary regurgitation, keeps single term and real speech
+    assert is_prompt_echo("MrPoundsign, TownCrier, CrowdDJ.", echo_terms.view_of())
+    assert !is_prompt_echo("TownCrier", echo_terms.view_of())
+    assert !is_prompt_echo("TownCrier is working great today!", echo_terms.view_of())
+
+    // CamelCase alias derivation & boundary-safe replacement
+    let eff = effective_vocabulary_aliases(
+        ["TownCrier", "MrPoundsign"],
+        [SttVocabularyAlias { spoken: "town cryer", canonical: "TownCrier" }],
+    )
+    assert apply_vocabulary_aliases("Hey Mr. Poundsign, town cryer and town-crier work!", eff.view_of()) ==
+        "Hey MrPoundsign, TownCrier and TownCrier work!"
+}

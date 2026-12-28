@@ -7,6 +7,9 @@ Package {
             "tc_secret_get"
             "tc_secret_delete"
             "tc_secret_backend"
+            "tc_secret_set_memory_only"
+            "tc_secret_clear_cache"
+            "tc_secret_seed_memory_service"
         ]
         linux: Link {
             c_sources: ["secrets_bridge.c"]

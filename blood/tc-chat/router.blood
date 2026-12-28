@@ -1,55 +1,315 @@
 namespace tc_chat
 
-// Extended TownCrier chat routing pipeline (pkg/chat/router.go, naturalize.go,
+// Extended TownCrier chat routing pipeline (pkg/chat/router.go, rules.go, naturalize.go,
 // copypasta.go, voice_tracker.go, spatial_tracker.go, filter.go emote prefixes):
-// - naturalize_name
+// - Full naturalize_name (xX_..._Xx, TTV/YT/TV/Live, YouTube -x8u, internal leet, 3+ digit discriminators, acronyms)
 // - strip_twitch_emote_prefix (protecting global camelCase Twitch emotes)
-// - CopypastaTracker (30s duplicate window)
+// - EvaluateReadRules (IgnorePrefixes, MinFanClubLevel, RoleGated, PaidOnly, PrefixOnly, AllChat)
+// - ExtractMentions / ExtractLeadingMention / NormalizeBroadcasterHandle / ShouldIgnoreMentionOrReply
+// - CopypastaTracker (MinCopypastaWords=4 / MinCopypastaRunes=20, platform scoping, 256-entry cap/pruning)
 // - ChatterVoiceTracker (deterministic hash + collision avoidance)
 // - ChatterSpatialTracker (front-audience seating)
-// - SpeechRouter (20s consecutive-speaker coalescing + IgnoreMentionsMode)
+// - SpeechRouter (20s consecutive-speaker coalescing + event templates)
 
 fn is_lower_ascii(b: u8) -> bool { b >= 'a' && b <= 'z' }
 fn is_upper_ascii(b: u8) -> bool { b >= 'A' && b <= 'Z' }
 fn is_digit_ascii(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_letter_ascii(b: u8) -> bool { is_lower_ascii(b) || is_upper_ascii(b) }
 
-pub fn naturalize_name(raw: str) -> str {
-    let trimmed = raw.trim()
-    let s = if (trimmed.starts_with("@")) { trimmed[1..trimmed.len()].clone() } else { trimmed }
-    // Replace underscores/hyphens with spaces and split camelCase boundaries
-    let b = std.bytes.Bytes.with_capacity(s.len() + 8)
-    let prev: u8 = 0
+fn trim_handle_edges(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while (start < end) {
+        let b = s.byte(start)
+        if (b == '_' || b == '-' || b == '.' || b == '~' || b == '|' || b == ' ' || b == '\t') {
+            start += 1
+        } else { break }
+    }
+    while (end > start) {
+        let b = s.byte(end - 1)
+        if (b == '_' || b == '-' || b == '.' || b == '~' || b == '|' || b == ' ' || b == '\t') {
+            end -= 1
+        } else { break }
+    }
+    s[start..end].clone()
+}
+
+fn contains_letter_str(s: str) -> bool {
     for i in 0..s.len() {
-        let ch = s.byte(i)
-        if (ch == '_' || ch == '-' || ch == '.') {
-            b.push_byte(' ')
-            prev = ' '
+        let b = s.byte(i)
+        if (is_letter_ascii(b) || b >= 0x80u8) { return true }
+    }
+    false
+}
+
+fn contains_digit_str(s: str) -> bool {
+    for i in 0..s.len() {
+        if (is_digit_ascii(s.byte(i))) { return true }
+    }
+    false
+}
+
+fn is_all_digits_str(s: str) -> bool {
+    if (s.is_empty()) { return false }
+    for i in 0..s.len() {
+        if (!is_digit_ascii(s.byte(i))) { return false }
+    }
+    true
+}
+
+fn strip_x_wrapper(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let n = low.len()
+    // 1. x{2,}[_-.]*core[_-.]*x{2,}
+    let lx: u64 = 0
+    while (lx < n && low.byte(lx) == 'x') { lx += 1 }
+    let rx: u64 = 0
+    while (rx < n && low.byte(n - 1 - rx) == 'x') { rx += 1 }
+    if (lx >= 2 && rx >= 2 && lx + rx < n) {
+        let inner = trim_handle_edges(s[lx..n - rx].clone())
+        if (inner.len() >= 2) { return inner }
+    }
+    // 2. x[_-.]+core[_-.]+x
+    if (lx == 1 && rx == 1 && n >= 5) {
+        let b1 = s.byte(1)
+        let b2 = s.byte(n - 2)
+        let s1 = b1 == '_' || b1 == '-' || b1 == '.'
+        let s2 = b2 == '_' || b2 == '-' || b2 == '.'
+        if (s1 && s2) {
+            let inner = trim_handle_edges(s[1..n - 1].clone())
+            if (inner.len() >= 2) { return inner }
+        }
+    }
+    s.clone()
+}
+
+fn is_sep_byte(b: u8) -> bool {
+    b == '_' || b == '-' || b == '.'
+}
+
+fn strip_stream_tags(s_in: str) -> str {
+    let s = s_in.clone()
+    let tags: [str; 4] = ["ttv", "live", "tv", "yt"]
+    loop {
+        let changed = false
+        let low = std.text.ascii_lower_str(s)
+        // Suffix sep + tag (e.g. "_TTV", "-YT", "_Live", "_TV")
+        for t in tags {
+            if (low.len() > t.len() + 1 && low.ends_with(t)) {
+                let before_pos = low.len() - t.len() - 1
+                if (is_sep_byte(low.byte(before_pos))) {
+                    let inner = trim_handle_edges(s[0..before_pos].clone())
+                    if (!inner.is_empty()) {
+                        s = inner
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+        if (changed) { continue }
+        // Prefix tag + sep (e.g. "TTV_", "YT-", "LIVE_")
+        let low2 = std.text.ascii_lower_str(s)
+        for t in tags {
+            if (low2.len() > t.len() + 1 && low2.starts_with(t)) {
+                if (is_sep_byte(low2.byte(t.len()))) {
+                    let inner = trim_handle_edges(s[t.len() + 1..s.len()].clone())
+                    if (!inner.is_empty()) {
+                        s = inner
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+        if (changed) { continue }
+        // Attached uppercase TTV suffix (e.g. "DarkKnightTTV")
+        if (s.len() >= 6 && s.ends_with("TTV")) {
+            let inner = trim_handle_edges(s[0..s.len() - 3].clone())
+            if (inner.len() >= 3) {
+                s = inner
+                changed = true
+                continue
+            }
+        }
+        // Attached uppercase TTV prefix before uppercase letter (e.g. "TTVDarkKnight")
+        if (s.len() >= 5 && s.starts_with("TTV") && is_upper_ascii(s.byte(3))) {
+            let inner = trim_handle_edges(s[3..s.len()].clone())
+            if (!inner.is_empty()) {
+                s = inner
+                changed = true
+                continue
+            }
+        }
+        if (!changed) { break }
+    }
+    s.clone()
+}
+
+fn strip_yt_auto_handle(s: str) -> str {
+    let dash_idx: Option<u64> = .None
+    for i in 0..s.len() {
+        if (s.byte(i) == '-') { dash_idx = .Some(i) }
+    }
+    let .Some(di) = dash_idx else { return s.clone() }
+    if (di == 0 || di + 1 >= s.len()) { return s.clone() }
+    let suf = s[di + 1..s.len()].clone()
+    if (suf.len() < 3 || suf.len() > 4) { return s.clone() }
+    let all_low_alnum = for i in 0..suf.len() {
+        let b = suf.byte(i)
+        if (!is_lower_ascii(b) && !is_digit_ascii(b)) { break false }
+    } else { true }
+    if (!all_low_alnum || !contains_letter_str(suf) || !contains_digit_str(suf)) {
+        return s.clone()
+    }
+    let core = trim_handle_edges(s[0..di].clone())
+    if (!core.is_empty() && contains_letter_str(core)) { core } else { s.clone() }
+}
+
+fn strip_trailing_discriminator(tok: str) -> str {
+    let n = tok.len()
+    let digit_start = n
+    while (digit_start > 0 && is_digit_ascii(tok.byte(digit_start - 1))) {
+        digit_start -= 1
+    }
+    let trailing = n - digit_start
+    if (trailing >= 3 && digit_start >= 2) {
+        let pref = tok[0..digit_start].clone()
+        if (contains_letter_str(pref)) {
+            return pref
+        }
+    }
+    tok.clone()
+}
+
+fn leet_byte(b: u8, upper: bool) -> Option<u8> {
+    let m: u8 = match (b) {
+        '0' => 'o'
+        '1' => 'i'
+        '3' => 'e'
+        '4' => 'a'
+        '5' => 's'
+        '7' => 't'
+        _ => return .None
+    }
+    .Some(if (upper) { m - 32 } else { m })
+}
+
+fn translate_internal_leet(tok: str) -> str {
+    let n = tok.len()
+    if (n < 3) { return tok.clone() }
+    let buf: Vec<u8> = std.bytes.of_str(tok)
+    let i: u64 = 1
+    while (i + 1 < n) {
+        if (leet_byte(buf[i], false) is .None) {
+            i += 1
             continue
         }
-        if (is_upper_ascii(ch) && is_lower_ascii(prev)) {
-            b.push_byte(' ')
+        let start = i
+        let end = i
+        while (end < n && end - start <= 2) {
+            if (leet_byte(buf[end], false) is .Some(_)) {
+                end += 1
+            } else { break }
         }
-        b.push_byte(ch)
-        prev = ch
+        let run_len = end - start
+        if (run_len >= 1 && run_len <= 2 && start > 0 && end < n &&
+            is_letter_ascii(buf[start - 1]) && is_letter_ascii(buf[end])) {
+            let upper = is_upper_ascii(buf[start - 1]) && is_upper_ascii(buf[end])
+            for k in start..end {
+                if (leet_byte(buf[k], upper) is .Some(mapped)) {
+                    buf[k] = mapped
+                }
+            }
+        }
+        i = end
     }
-    let spaced = b.to_str() ?? s.clone()
-    let words = split_ws(spaced)
-    // Drop pure-numeric trailing suffixes (e.g. "alice 123" or strip trailing digits from single word)
+    std.text.from_utf8(buf) catch { _ => tok.clone() }
+}
+
+fn split_camel_and_digits_natural(tok: str) -> Vec<str> {
+    let n = tok.len()
+    if (n == 0) { return [] }
+    if (n <= 2) { return [tok.clone()] }
     let out: Vec<str> = []
-    for w in words {
-        let end = w.len()
-        while (end > 0 && is_digit_ascii(w.byte(end - 1))) {
-            end -= 1
-        }
-        if (end > 0) {
-            out.push(w[0..end].clone())
+    let start: u64 = 0
+    for i in 1..n {
+        let prev = tok.byte(i - 1)
+        let curr = tok.byte(i)
+        let next: u8 = if (i + 1 < n) { tok.byte(i + 1) } else { 0u8 }
+        let split = (is_lower_ascii(prev) && is_upper_ascii(curr)) ||
+            (is_upper_ascii(prev) && is_upper_ascii(curr) && next != 0u8 && is_lower_ascii(next)) ||
+            (is_letter_ascii(prev) && is_digit_ascii(curr)) ||
+            (is_digit_ascii(prev) && is_letter_ascii(curr))
+        if (split) {
+            out.push(tok[start..i].clone())
+            start = i
         }
     }
-    if (out.len() == 0) {
-        s
-    } else {
-        std.text.join(out, " ")
+    out.push(tok[start..n].clone())
+    out
+}
+
+/// Cleans and splits a raw platform username into natural spoken words (1:1 port of pkg/chat/naturalize.go).
+pub fn naturalize_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let orig = trimmed.clone()
+    while (orig.starts_with("@")) {
+        orig = orig[1..orig.len()].clone()
     }
+    if (orig.is_empty()) { return "" }
+
+    let s = trim_handle_edges(orig)
+    if (s.is_empty()) { return orig }
+
+    s = strip_x_wrapper(s)
+    s = strip_stream_tags(s)
+    s = strip_yt_auto_handle(s)
+
+    // Split on _, -, ., whitespace
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == '_' || b == '-' || b == '.' || is_ascii_space(b)) {
+            if (cur.len() > 0) {
+                tokens.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if (cur.len() > 0) {
+        tokens.push(cur.to_str() ?? "")
+    }
+    if (tokens.len() == 0) { return orig }
+
+    // Drop standalone 3+ digit trailing discriminator token when an earlier token has letters
+    if (tokens.len() > 1) {
+        let last_tok = tokens[tokens.len() - 1].clone()
+        if (last_tok.len() >= 3 && is_all_digits_str(last_tok)) {
+            let earlier_letter = for i in 0..(tokens.len() - 1) {
+                if (contains_letter_str(tokens[i])) { break true }
+            } else { false }
+            if (earlier_letter) {
+                let _ = tokens.pop() catch { _ => "" }
+            }
+        }
+    }
+
+    let words: Vec<str> = []
+    for i in 0..tokens.len() {
+        let tok = tokens[i].clone()
+        if (i + 1 == tokens.len()) {
+            tok = strip_trailing_discriminator(tok)
+        }
+        tok = translate_internal_leet(tok)
+        for w in split_camel_and_digits_natural(tok) {
+            if (!w.is_empty()) { words.push(w.clone()) }
+        }
+    }
+    if (words.len() == 0) { orig } else { std.text.join(words, " ") }
 }
 
 fn is_twitch_camelcase_global(name: str) -> bool {
@@ -126,26 +386,352 @@ pub fn strip_twitch_emote_prefix(name: str, owner_id: str) -> str {
 }
 
 // =========================================================================
-// CopypastaTracker (sliding duplicate suppression window)
+// ReadRules & Mention/Reply Filtering (pkg/chat/rules.go)
 // =========================================================================
+
+@derive(Eq, Show)
+pub struct ReadRules {
+    pub all_chat: bool = true
+    pub paid_only: bool = false
+    pub prefix_only: bool = false
+    pub prefix: str = "!tts"
+    pub ignore_prefixes: bool = false
+    pub ignored_prefixes: Vec<str> = ["!"]
+    pub role_gated: bool = false
+    pub roles: Vec<str> = []
+    pub min_fan_club_level: i64 = 1
+}
+
+fn has_role_ci(roles: [str], target: str) -> bool {
+    let tl = std.text.ascii_lower_str(target.trim())
+    for r in roles {
+        if (std.text.ascii_lower_str(r.trim()) == tl) { return true }
+    }
+    false
+}
+
+/// Evaluates platform ReadRules (PRD D18): role gate + paid/prefix/all-chat + ignore prefixes.
+/// Returns (should_speak, modified_text). If a prefix matched, modified_text is the remainder.
+pub fn evaluate_read_rules(ev: Event, rules: ReadRules) -> (bool, str) {
+    if (ev.kind != .Message) {
+        return (true, "")
+    }
+    if (rules.role_gated) {
+        let min_lvl = if (rules.min_fan_club_level > 1) { rules.min_fan_club_level } else { 1 }
+        let matched = for allowed in rules.roles {
+            let al = std.text.ascii_lower_str(allowed.trim())
+            if (al == "fan_club") {
+                if (ev.fan_club_level >= min_lvl || (min_lvl == 1 && has_role_ci(ev.roles.view_of(), "fan_club"))) {
+                    break true
+                }
+                continue
+            }
+            if (has_role_ci(ev.roles.view_of(), al)) {
+                break true
+            }
+        } else { false }
+        if (!matched) { return (false, "") }
+    }
+
+    if (ev.is_paid_or_event()) {
+        if (rules.paid_only || rules.all_chat) {
+            return (true, "")
+        }
+    }
+    if (rules.paid_only && !rules.all_chat && !rules.prefix_only) {
+        return (false, "")
+    }
+
+    if (rules.prefix_only) {
+        let pref = if (rules.prefix.trim().is_empty()) { "!tts" } else { rules.prefix.trim() }
+        let trimmed = ev.text.trim()
+        let low = std.text.ascii_lower_str(trimmed)
+        let pl = std.text.ascii_lower_str(pref)
+        if (low.starts_with(pl)) {
+            let rem = trimmed[pref.len()..trimmed.len()].trim()
+            return (true, rem)
+        }
+        if (!rules.all_chat) {
+            return (false, "")
+        }
+    }
+
+    if (rules.all_chat) {
+        if (rules.ignore_prefixes) {
+            let trimmed = ev.text.trim()
+            let low = std.text.ascii_lower_str(trimmed)
+            let prefs: Vec<str> = if (rules.ignored_prefixes.len() == 0) { ["!"] } else { rules.ignored_prefixes.clone() }
+            for p in prefs {
+                let pl = std.text.ascii_lower_str(p.trim())
+                if (!pl.is_empty() && low.starts_with(pl)) {
+                    return (false, "")
+                }
+            }
+        }
+        return (true, "")
+    }
+    (false, "")
+}
+
+fn is_mention_cp(cp: u32) -> bool {
+    is_ascii_alnum(cp) || cp == 0x5Fu32 || cp == 0x2Du32 || cp == 0x2Eu32 || cp >= 0x80u32
+}
+
+fn is_opening_punct_cp(cp: u32) -> bool {
+    cp == 0x28u32 || cp == 0x5Bu32 || cp == 0x7Bu32 || cp == 0x22u32 ||
+        cp == 0x27u32 || cp == 0x3Cu32 || cp == 0x201Cu32 || cp == 0x2018u32
+}
+
+fn trim_right_mention_punct(s: str) -> str {
+    let end = s.len()
+    while (end > 0 && (s.byte(end - 1) == '.' || s.byte(end - 1) == '-')) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Scans text for @username mentions (ignoring emails like user@example.com and bare '@').
+pub fn extract_mentions(text: str) -> Vec<str> {
+    let cps = to_codepoints(text)
+    let n = cps.len()
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while (i < n) {
+        if (cps[i] != 0x40u32) {
+            i += 1
+            continue
+        }
+        if (i > 0) {
+            let prev = cps[i - 1]
+            let is_sp = prev == 0x20u32 || prev == 0x09u32 || prev == 0x0Au32 || prev == 0x0Du32
+            if (!is_sp && !is_opening_punct_cp(prev)) {
+                i += 1
+                continue
+            }
+        }
+        let start = i + 1
+        let end = start
+        while (end < n && is_mention_cp(cps[end])) { end += 1 }
+        if (end == start) { i += 1; continue }
+        if (end < n && cps[end] == 0x40u32) { i = end + 1; continue }
+        let tok = trim_right_mention_punct(cps_slice_to_str(cps.view_of(), start, end))
+        if (!tok.is_empty()) {
+            let low = std.text.ascii_lower_str(tok)
+            if (!seen.contains(low)) {
+                let _ = seen.insert(low)
+                out.push(tok)
+            }
+        }
+        i = end
+    }
+    out
+}
+
+/// Extracts a leading @username mention (after optional whitespace or opening punctuation).
+pub fn extract_leading_mention(text: str) -> Option<str> {
+    let cps = to_codepoints(text.trim())
+    let idx: u64 = 0
+    while (idx < cps.len() && is_opening_punct_cp(cps[idx])) { idx += 1 }
+    if (idx >= cps.len() || cps[idx] != 0x40u32) { return .None }
+    let start = idx + 1
+    let end = start
+    while (end < cps.len() && is_mention_cp(cps[end])) { end += 1 }
+    if (end == start) { return .None }
+    if (end < cps.len() && cps[end] == 0x40u32) { return .None }
+    let tok = trim_right_mention_punct(cps_slice_to_str(cps.view_of(), start, end))
+    if (tok.is_empty()) { .None } else { .Some(tok) }
+}
+
+fn find_substr(hay: str, needle: str) -> Option<u64> {
+    try { .Some(hay.find(needle)?) } catch { _ => .None }
+}
+
+/// Normalizes a broadcaster handle/URL into canonical lowercase username (pkg/chat/rules.go).
+pub fn normalize_broadcaster_handle(account_name: str) -> str {
+    let s = account_name.trim()
+    if (s.is_empty()) { return "" }
+    let low = std.text.ascii_lower_str(s)
+    let doms: [str; 8] = [
+        "twitch.tv/", "www.twitch.tv/", "youtube.com/", "www.youtube.com/",
+        "kick.com/", "www.kick.com/", "tiktok.com/", "www.tiktok.com/",
+    ]
+    for d in doms {
+        if (find_substr(low, d) is .Some(pos)) {
+            s = s[pos + d.len()..s.len()].clone()
+            break
+        }
+    }
+    if (find_substr(s, "#") is .Some(hi)) { s = s[0..hi].clone() }
+    if (find_substr(s, "?") is .Some(qi)) { s = s[0..qi].clone() }
+    while (s.starts_with("/")) { s = s[1..s.len()].clone() }
+    while (s.ends_with("/")) { s = s[0..s.len() - 1].clone() }
+    let lp = std.text.ascii_lower_str(s)
+    if (lp.ends_with("/live")) { s = s[0..s.len() - 5].clone() }
+    let lp2 = std.text.ascii_lower_str(s)
+    if (lp2.starts_with("c/")) { s = s[2..s.len()].clone() }
+    else if (lp2.starts_with("channel/")) { s = s[8..s.len()].clone() }
+    else if (lp2.starts_with("user/")) { s = s[5..s.len()].clone() }
+    if (find_substr(s, "/") is .Some(si)) { s = s[0..si].clone() }
+    let t = s.trim()
+    let bare = if (t.starts_with("@")) { t[1..t.len()].clone() } else { t }
+    std.text.ascii_lower_str(bare.trim())
+}
+
+/// Evaluates whether a message should be ignored under IgnoreMentionsMode + AllowBroadcasterMentions.
+pub fn should_ignore_mention_or_reply(
+    ev: Event,
+    mode: str,
+    allow_broadcaster: bool,
+    broadcaster_account: str,
+) -> bool {
+    if (ev.kind != .Message || ev.is_paid_or_event()) { return false }
+    let m = std.text.ascii_lower_str(mode.trim())
+    if (m != "replies_and_leading" && m != "all") { return false }
+
+    let broadcaster = normalize_broadcaster_handle(broadcaster_account)
+    let mentions = if (ev.mentions.len() > 0) { ev.mentions.clone() } else { extract_mentions(ev.text) }
+    let leading_opt = extract_leading_mention(ev.text)
+    let reply_user = normalize_broadcaster_handle(ev.reply_to_user)
+
+    if (m == "replies_and_leading") {
+        let has_leading = leading_opt is .Some(_)
+        if (!ev.is_reply && !has_leading) { return false }
+        if (allow_broadcaster && !broadcaster.is_empty()) {
+            let lead_norm = match (leading_opt) {
+                .Some(l) => std.text.ascii_lower_str(l)
+                .None => ""
+            }
+            if (ev.is_reply) {
+                if (!reply_user.is_empty()) {
+                    if (reply_user == broadcaster && (!has_leading || lead_norm == broadcaster)) {
+                        return false
+                    }
+                    return true
+                }
+                if (has_leading && lead_norm == broadcaster) { return false }
+                return true
+            }
+            if (has_leading && lead_norm == broadcaster) { return false }
+        }
+        return true
+    }
+
+    // "all"
+    let has_leading = leading_opt is .Some(_)
+    if (!ev.is_reply && mentions.len() == 0 && !has_leading) { return false }
+    if (allow_broadcaster && !broadcaster.is_empty()) {
+        let targets: Vec<str> = []
+        if (ev.is_reply && !reply_user.is_empty()) { targets.push(reply_user) }
+        if (leading_opt is .Some(l)) { targets.push(std.text.ascii_lower_str(l)) }
+        for mn in mentions {
+            let clean = normalize_broadcaster_handle(mn)
+            if (!clean.is_empty()) { targets.push(clean) }
+        }
+        if (targets.len() > 0) {
+            let all_b = for t in targets {
+                if (t != broadcaster) { break false }
+            } else { true }
+            if (all_b) { return false }
+        }
+    }
+    true
+}
+
+// =========================================================================
+// CopypastaTracker (pkg/chat/copypasta.go: 4 words / 20 runes, scoped, bounded 256)
+// =========================================================================
+
+pub const MIN_COPYPASTA_WORDS: u64 = 4
+pub const MIN_COPYPASTA_RUNES: u64 = 20
+pub const MAX_COPYPASTA_ENTRIES: u64 = 256
+
+/// Normalizes text to lowercase alphanumeric words and checks minimum copypasta eligibility
+/// (>= 4 words OR >= 20 runes) so short reactions like "gg" or "hello chat" are never suppressed.
+pub fn normalize_copypasta_key(text: str) -> (str, bool) {
+    let cps = to_codepoints(text)
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    for cp in cps {
+        if (is_ascii_alnum(cp) || cp >= 0x80u32) {
+            push_cp(mut b, cp_to_lower(cp))
+        } else {
+            b.push_byte(' ')
+        }
+    }
+    let words = split_ws(b.to_str() ?? "")
+    if (words.len() == 0) { return ("", false) }
+    let norm = std.text.join(words, " ")
+    let eligible = words.len() >= MIN_COPYPASTA_WORDS || to_codepoints(norm).len() >= MIN_COPYPASTA_RUNES
+    (norm, eligible)
+}
 
 pub struct CopypastaTracker {
     pub seen_at_ms: Map<str, i64> = Map.new()
     pub window_ms: i64 = 30000
 }
 
-pub fn CopypastaTracker.is_duplicate(mut ct: CopypastaTracker, text: str, now_ms: i64) -> bool {
-    let key = std.text.ascii_lower_str(std.text.join(split_ws(text), " "))
-    if (key.is_empty()) {
-        return false
+fn copypasta_check_impl(mut ct: CopypastaTracker, scope: str, text: str, now_ms: i64, enforce_min_len: bool) -> bool {
+    if (ct.window_ms <= 0) { return false }
+    let (norm_key, eligible) = normalize_copypasta_key(text)
+    if (norm_key.is_empty()) { return false }
+    if (enforce_min_len && !eligible) { return false }
+    let full_key = "${std.text.ascii_lower_str(scope.trim())}|${norm_key}"
+
+    // Prune expired entries
+    let expired: Vec<str> = []
+    for k in ct.seen_at_ms.keys_view() {
+        if (ct.seen_at_ms.lookup(k) is .Some(ts)) {
+            if (now_ms - ts > ct.window_ms) {
+                expired.push(k.clone())
+            }
+        }
     }
-    if (ct.seen_at_ms.lookup(key) is .Some(prev)) {
+    for ek in expired {
+        let _ = ct.seen_at_ms.remove(ek)
+    }
+
+    if (ct.seen_at_ms.lookup(full_key) is .Some(prev)) {
         if (now_ms - prev <= ct.window_ms) {
+            ct.seen_at_ms.insert(full_key, now_ms)
             return true
         }
     }
-    ct.seen_at_ms.insert(key, now_ms)
+
+    // Evict oldest entry when at 256-entry cap
+    if (ct.seen_at_ms.len() >= MAX_COPYPASTA_ENTRIES) {
+        let oldest_k = ""
+        let oldest_ts: i64 = 0
+        let have_oldest = false
+        for k in ct.seen_at_ms.keys_view() {
+            if (ct.seen_at_ms.lookup(k) is .Some(ts)) {
+                if (!have_oldest || ts < oldest_ts) {
+                    oldest_k = k.clone()
+                    oldest_ts = ts
+                    have_oldest = true
+                }
+            }
+        }
+        if (have_oldest) {
+            let _ = ct.seen_at_ms.remove(oldest_k)
+        }
+    }
+    ct.seen_at_ms.insert(full_key, now_ms)
     false
+}
+
+/// Go-parity scoped copypasta suppression: enforces >= 4 words or >= 20 runes,
+/// platform/channel scope isolation, sliding window, and 256-entry eviction cap.
+pub fn CopypastaTracker.is_duplicate_scoped(mut ct: CopypastaTracker, scope: str, text: str, now_ms: i64) -> bool {
+    copypasta_check_impl(mut ct, scope, text, now_ms, true)
+}
+
+/// Backwards-compatible unscoped duplicate check (retains short-phrase suppression for legacy callers).
+pub fn CopypastaTracker.is_duplicate(mut ct: CopypastaTracker, text: str, now_ms: i64) -> bool {
+    copypasta_check_impl(mut ct, "", text, now_ms, false)
+}
+
+pub fn CopypastaTracker.reset(mut ct: CopypastaTracker) {
+    ct.seen_at_ms = Map.new()
 }
 
 // =========================================================================
@@ -189,6 +775,11 @@ pub fn ChatterVoiceTracker.assign(mut t: ChatterVoiceTracker, platform: str, use
     chosen
 }
 
+pub fn ChatterVoiceTracker.reset(mut t: ChatterVoiceTracker) {
+    t.assignments = Map.new()
+    t.used = Set.new()
+}
+
 @derive(Copy, Eq, Show)
 pub struct AudienceSeat {
     pub index: i64
@@ -198,7 +789,6 @@ pub struct AudienceSeat {
 }
 
 pub fn seat_for_index(idx: i64) -> AudienceSeat {
-    // Spread 11 seats cleanly from -55 deg (left) to +55 deg (right)
     let slot = idx % 11
     let az = -55.0 + (slot.to_f32() * 11.0)
     let row = (idx / 11) % 3
@@ -413,12 +1003,11 @@ pub fn format_event_text(ev: Event, spoken_name: str, clean_msg: str, custom_tmp
 
 pub fn should_ignore_mention(mode: str, is_reply: bool, text: str) -> bool {
     let m = std.text.ascii_lower_str(mode.trim())
-    let trimmed = text.trim()
     if (m == "all") {
-        return is_reply || trimmed.contains("@")
+        return is_reply || extract_mentions(text).len() > 0 || extract_leading_mention(text) is .Some(_)
     }
     if (m == "replies_and_leading") {
-        return is_reply || trimmed.starts_with("@")
+        return is_reply || extract_leading_mention(text) is .Some(_)
     }
     false
 }
@@ -436,6 +1025,7 @@ pub fn SpeechRouter.route(mut r: SpeechRouter, cfg: tc_config.Config, ev: Event,
         (now_ms - r.last_speaker_ms <= r.coalesce_window_ms)
 
     let clean_text = sanitize(ev.text, SanitizeOptions {
+        platform: ev.platform.clone()
         speak_emotes: rules.speak_emotes
         deduplicate_emotes: rules.deduplicate_emotes
         emote_spans: ev.emote_spans.clone()
@@ -491,9 +1081,15 @@ pub fn SpeechRouter.route(mut r: SpeechRouter, cfg: tc_config.Config, ev: Event,
     }
 }
 
-test "naturalize name handles @, underscores, camelCase, and digits" {
-    assert naturalize_name("@cool_gamer_99") == "cool gamer"
+test "naturalize name handles xX wrappers, TTV/YT tags, YouTube -x8u, leet, acronyms, and 3+ digits" {
     assert naturalize_name("MrPoundsign") == "Mr Poundsign"
+    assert naturalize_name("xX_DarkKnight_Xx") == "Dark Knight"
+    assert naturalize_name("DarkKnightTTV") == "Dark Knight"
+    assert naturalize_name("TTV_Sn1per_9482") == "Sniper"
+    assert naturalize_name("TTSPlayer99") == "TTS Player 99"
+    assert naturalize_name("alice-x8u") == "alice"
+    assert naturalize_name("@cool_gamer_99") == "cool gamer 99"
+    assert naturalize_name("@cool_gamer_1234") == "cool gamer"
 }
 
 test "strip twitch emote prefix strips channel prefix and protects globals" {
@@ -504,11 +1100,52 @@ test "strip twitch emote prefix strips channel prefix and protects globals" {
     assert strip_twitch_emote_prefix("customEmote", "0") == "customEmote"
 }
 
-test "copypasta tracker suppresses duplicates inside 30s window" {
+test "read rules, mentions, broadcaster allow, and email non-match" {
+    let rules = ReadRules {
+        all_chat: true
+        ignore_prefixes: true
+        ignored_prefixes: ["!", "/"]
+        role_gated: true
+        roles: ["moderator", "fan_club"]
+        min_fan_club_level: 5
+    }
+    let (ok1, _) = evaluate_read_rules(Event { text: "hello", roles: ["viewer"] }, rules.clone())
+    assert !ok1
+    let (ok2, _) = evaluate_read_rules(Event { text: "hello", fan_club_level: 5 }, rules.clone())
+    assert ok2
+    let (ok3, _) = evaluate_read_rules(Event { text: "!commands", roles: ["moderator"] }, rules.clone())
+    assert !ok3
+
+    // Emails are NOT mentions
+    assert extract_mentions("contact alice@example.com for info").len() == 0
+    assert extract_mentions("hey @Alice and (@Bob)!").len() == 2
+    assert normalize_broadcaster_handle("https://www.twitch.tv/MrPoundsign/live") == "mrpoundsign"
+
+    // Broadcaster mentions allowed when allow_broadcaster == true
+    let ev_b = Event { text: "@MrPoundsign awesome stream!" }
+    assert !should_ignore_mention_or_reply(ev_b.clone(), "replies_and_leading", true, "MrPoundsign")
+    assert should_ignore_mention_or_reply(ev_b, "replies_and_leading", false, "MrPoundsign")
+    assert !should_ignore_mention("all", false, "email test@example.com")
+}
+
+test "copypasta tracker enforces min thresholds and suppresses scoped duplicates inside 30s" {
     let ct = CopypastaTracker {}
-    assert !ct.is_duplicate("Hello   chat!", 1000)
-    assert ct.is_duplicate("hello chat!", 15000)
-    assert !ct.is_duplicate("hello chat!", 40000)
+    // Short reactions are NEVER suppressed by Go-parity is_duplicate_scoped
+    assert !ct.is_duplicate_scoped("twitch", "gg", 1000)
+    assert !ct.is_duplicate_scoped("twitch", "gg", 2000)
+    assert !ct.is_duplicate_scoped("twitch", "hello chat", 3000)
+    assert !ct.is_duplicate_scoped("twitch", "hello chat", 4000)
+
+    let pasta = "This is a long copypasta message in chat!"
+    assert !ct.is_duplicate_scoped("twitch", pasta, 1000)
+    assert ct.is_duplicate_scoped("twitch", "this is a long copypasta message in chat", 15000)
+    // Different platform scope is independent
+    assert !ct.is_duplicate_scoped("youtube", pasta, 16000)
+    // Expires after 30s window
+    assert !ct.is_duplicate_scoped("twitch", pasta, 50000)
+    ct.reset()
+    assert !ct.is_duplicate("hello chat", 1000)
+    assert ct.is_duplicate("hello chat", 2000)
 }
 
 test "chatter voice tracker avoids collisions across pool" {
@@ -518,7 +1155,6 @@ test "chatter voice tracker avoids collisions across pool" {
     let b = vt.assign("twitch", "bob", pool.view_of())
     let c = vt.assign("twitch", "carol", pool.view_of())
     assert a != b && b != c && a != c
-    // Repeat returns stable assignment
     assert vt.assign("twitch", "alice", pool.view_of()) == a
 }
 
