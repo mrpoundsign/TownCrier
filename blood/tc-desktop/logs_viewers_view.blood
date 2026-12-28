@@ -5,7 +5,6 @@ namespace tc_desktop
 
 pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
-    let muted_st = tc_kit.st_muted(mut v)
     let accent_st = tc_kit.st_accent(mut v)
     let mono_st = tc_kit.st_mono_muted(mut v)
     let tbl_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(tc_kit.muted()) })
@@ -48,9 +47,17 @@ pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         if (matched_idx.len() == 0u64) {
-            tc_kit.well(mut v, "vw_empty", .Fill, 4.0) { mut v =>
-                v.text("ve_t", "No matching viewers recorded yet. Real chatters appear automatically when platforms connect, or add one above.", muted_st)
+            let empty_title = if (s.viewer_search.trim().is_empty()) {
+                "No viewers recorded yet"
+            } else {
+                "No viewers match '${s.viewer_search.trim()}'"
             }
+            let empty_sub = if (s.viewer_search.trim().is_empty()) {
+                "Real chatters appear automatically when platforms connect, or add a viewer override above."
+            } else {
+                "Try clearing your search query or add this viewer above."
+            }
+            tc_kit.empty_state(mut v, "vw_empty", .Users, empty_title, empty_sub)
         } else {
             v.grid("vw_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(10.0, 4.0) }, vw_cols) { mut v =>
                 v.text("c1", "Viewer", tbl_hdr_st)
@@ -131,10 +138,160 @@ fn draw_live_log_summary_bar(items: [FeedEntry], mut v: ui.View<DesktopMsg>) {
     }
 }
 
+priv fn is_stt_log_entry(r: FeedEntry) -> bool {
+    let pl = std.text.ascii_lower_str(r.platform.trim())
+    let kd = std.text.ascii_lower_str(r.kind.trim())
+    let st = std.text.ascii_lower_str(r.status.trim())
+    pl == "stt" || kd == "stt" || st == "stt"
+}
+
+priv fn feed_entry_to_event_record(r: FeedEntry) -> tc_eventlog.EventRecord {
+    let is_stt = is_stt_log_entry(r)
+    let plat = if (is_stt) { "stt" } else { r.platform.clone() }
+    let kind_s = if (is_stt) {
+        "stt"
+    } else if (!r.kind.trim().is_empty()) {
+        std.text.ascii_lower_str(r.kind.trim())
+    } else {
+        let ek = feed_entry_to_overlay_item(r).event_kind
+        if (ek == "chat") { "message" } else { ek }
+    }
+    let st_low = std.text.ascii_lower_str(r.status.trim())
+    let (outcome_s, spoken_b, passed_b): (str, bool, bool) = if (is_stt) {
+        (tc_eventlog.OUTCOME_STT, false, false)
+    } else if (r.moderated || st_low == "moderated" || st_low == tc_eventlog.OUTCOME_DROPPED_MODERATION) {
+        (tc_eventlog.OUTCOME_DROPPED_MODERATION, false, false)
+    } else if (r.held_for_review || st_low == "held" || st_low == tc_eventlog.OUTCOME_HELD_FOR_REVIEW) {
+        (tc_eventlog.OUTCOME_HELD_FOR_REVIEW, false, false)
+    } else if (st_low == "spoken" || st_low == "speaking") {
+        (tc_eventlog.OUTCOME_SPOKEN, true, true)
+    } else if (st_low == "queued" || st_low == "approved") {
+        (tc_eventlog.OUTCOME_QUEUED, false, true)
+    } else if (st_low == "skipped") {
+        (tc_eventlog.OUTCOME_SKIPPED, false, true)
+    } else if (st_low == "muted") {
+        (tc_eventlog.OUTCOME_DROPPED_READ_RULES, false, false)
+    } else {
+        (st_low.clone(), st_low == tc_eventlog.OUTCOME_SPOKEN, false)
+    }
+    tc_eventlog.EventRecord {
+        id: r.id.clone()
+        session_id: 0
+        created_at: r.ts_ms
+        platform: plat
+        kind: kind_s
+        is_paid_event: r.is_paid
+        user_id: if (is_stt) { "" } else { r.user_id.clone() }
+        user_name: if (is_stt) { "" } else { r.user.clone() }
+        display_name: if (is_stt) { "" } else { r.user.clone() }
+        raw_text: r.text.clone()
+        translated_text: r.translated_text.clone()
+        spoken_text: if (is_stt) { r.outcome_detail.clone() } else { "" }
+        voice_id: r.voice.clone()
+        outcome: outcome_s
+        outcome_detail: r.outcome_detail.clone()
+        spoken: spoken_b
+        passed_filters: passed_b
+    }
+}
+
+priv fn build_client_log_filter(s: DesktopState) -> tc_eventlog.QueryFilter {
+    let plats = log_platform_labels()
+    let pl = if (s.log_plat_idx == 0u64 || s.log_plat_idx >= plats.len()) {
+        ""
+    } else {
+        std.text.ascii_lower_str(plats[s.log_plat_idx])
+    }
+    let et_labels = log_event_type_labels()
+    let et = if (s.log_event_type_idx == 0u64 || s.log_event_type_idx >= et_labels.len()) {
+        ""
+    } else {
+        et_labels[s.log_event_type_idx].clone()
+    }
+    let om = match (s.log_outcome_idx) {
+        1u64 => "spoken_only"
+        2u64 => "passed_filters"
+        3u64 => "dropped_queue"
+        4u64 => "filtered_out"
+        5u64 => "moderation"
+        _ => ""
+    }
+    tc_eventlog.QueryFilter {
+        search: s.log_search.clone()
+        user_query: s.log_user_query.clone()
+        platform: pl
+        event_type: et
+        outcome_mode: om
+        show_stt: s.log_show_stt
+        paid_only: s.paid_only
+    }
+}
+
+priv fn feed_entry_matches_log_filter(r: FeedEntry, f: tc_eventlog.QueryFilter) -> bool {
+    tc_eventlog.entry_matches_filter(feed_entry_to_event_record(r), f)
+}
+
+priv fn log_filter_stepper<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    prefix: str,
+    labels: [str],
+    selected_idx: u64,
+    on_pick: |u64| -> Msg,
+) {
+    let n = labels.len()
+    let idx = if (n > 0u64) { selected_idx % n } else { 0u64 }
+    let prev_idx = if (n > 0u64) { (idx + n - 1u64) % n } else { 0u64 }
+    let next_idx = if (n > 0u64) { (idx + 1u64) % n } else { 0u64 }
+    let cur_lbl = if (n > 0u64) { labels[idx] } else { "(none)" }
+    let is_active = idx != 0u64
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(if (is_active) { tc_kit.sky_tint() } else { tc_kit.inset() })
+        border_w: 1.0
+        border: .Some(if (is_active) { tc_kit.sky_deep() } else { tc_kit.border_strong() })
+        radius: 6.0
+        pad: ui.Insets.xy(5.0, 2.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 12.0 / 13.0
+            face: if (is_active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+            size_pt: 12.0
+            explicit_face: true
+            line_height: 18.0
+            trim_line_height: false
+        }
+        color: .Some(if (is_active) { tc_kit.sky() } else { tc_kit.white() })
+    })
+    let pfx_st = tc_kit.st_muted(mut v)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, min_h: 28.0, gap: 3.0, align: .Center, style: wrap_st }) { mut v =>
+        if (!prefix.is_empty()) {
+            v.text("pfx", prefix, pfx_st)
+        }
+        tc_kit.btn(mut v, "prev", "<", .Ghost, .None, false, on_pick(prev_idx))
+        v.row("val", ui.Box { w: .Hug, h: .Hug, min_h: 24.0, align: .Center, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+            v.on_click(on_pick(next_idx))
+            v.text("t", cur_lbl, lbl_st)
+        }
+        tc_kit.btn(mut v, "next", ">", .Ghost, .None, false, on_pick(next_idx))
+    }
+}
+
 fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
     let muted_st = tc_kit.st_muted(mut v)
     let mono_st = tc_kit.st_mono_muted(mut v)
+    let trans_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 11.5 / 13.0
+            face: ui.FACE_REGULAR
+            size_pt: 11.5
+            explicit_face: true
+            line_height: 16.5
+            trim_line_height: false
+        }
+        color: .Some(tc_kit.text_secondary())
+    })
 
     if (!s.active_live_log_id.is_empty()) {
         let p = tc_ws.resolve_active_preset(s.live_log_presets.view_of(), s.active_live_log_id)
@@ -161,16 +318,23 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             if (p.show_summary && sum_pos == "top") { draw_live_log_summary_bar(matched.view_of(), mut v) }
             v.scroll("ll_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill)) { mut v =>
                 if (matched.len() == 0u64) {
-                    v.text("ll_em", "No events match '${p.name}' yet.", muted_st)
+                    tc_kit.empty_state(
+                        mut v,
+                        "ll_em",
+                        .FileText,
+                        "No events match '${p.name}' yet",
+                        "Connect platforms in Settings -> Platforms or adjust this Live Log preset's filters.",
+                    )
                 } else {
                     let prev_key = ""
                     let total = matched.len()
                     for idx in 0..total {
                         let ri = if (scroll_dn) { total - 1u64 - idx } else { idx }
                         let r = matched[ri]
+                        let is_stt = is_stt_log_entry(r)
                         let cur_key = "${r.platform}:${r.user}"
-                        let grouped = grp_on && !r.is_paid && prev_key == cur_key
-                        prev_key = if (r.is_paid) { "" } else { cur_key }
+                        let grouped = grp_on && !r.is_paid && !is_stt && prev_key == cur_key
+                        prev_key = if (r.is_paid || is_stt) { "" } else { cur_key }
                         let rst = v.style(ui.Style {
                             bg: .Some(if (r.is_paid) { tc_kit.paid_row() } else { tc_kit.surface() })
                             border_w: 1.0
@@ -179,19 +343,41 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             pad: ui.Insets.xy(10.0, if (grouped) { 3.0 } else { 5.0 })
                         })
                         v.row("lm_${idx}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(rst)) { mut v =>
-                            if (!grouped) {
-                                let av_id = s.avatar_textures.lookup(viewer_key(r.platform, r.user)) ?? ui.ImageId.none()
-                                tc_kit.avatar_or_image(mut v, "av", r.user, 20.0, tc_kit.platform_color(r.platform), av_id)
+                            if (is_stt) {
+                                tc_kit.platform_icon(mut v, "stt_ic", "stt", 15.0, tc_kit.platform_color("stt"))
+                                v.text("tm", r.time_str, mono_st)
+                                tc_kit.badge(mut v, "pl", tc_kit.platform_label("stt"), tc_kit.platform_color("stt"), tc_kit.white(), .None, false)
+                            } else if (!grouped) {
+                                if (!r.user.trim().is_empty()) {
+                                    let av_id = s.avatar_textures.lookup(viewer_key(r.platform, r.user)) ?? ui.ImageId.none()
+                                    tc_kit.avatar_or_image(mut v, "av", r.user, 20.0, tc_kit.platform_color(r.platform), av_id)
+                                }
                                 v.text("tm", r.time_str, mono_st)
                                 tc_kit.badge(mut v, "pl", tc_kit.platform_label(r.platform), tc_kit.platform_color(r.platform), tc_kit.white(), .None, false)
-                                v.text("us", r.user, tc_kit.st_accent(mut v))
+                                if (!r.user.trim().is_empty()) {
+                                    tc_kit.link(mut v, "us", r.user, .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
+                                }
                             }
-                            if (r.moderated || r.status == "Moderated") {
-                                tc_kit.badge(mut v, "modb", "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
-                            } else if (r.held_for_review || r.status == "Held") {
-                                tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
+                            if (!is_stt) {
+                                if (r.moderated || r.status == "Moderated") {
+                                    tc_kit.badge(mut v, "modb", "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
+                                } else if (r.held_for_review || r.status == "Held") {
+                                    tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
+                                }
                             }
-                            v.text("tx", r.text, body_st)
+                            v.col("tx_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                                v.text("tx", r.text, body_st)
+                                let tr = r.translated_text.trim()
+                                if (!tr.is_empty()) {
+                                    v.row("tr_r", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        tc_kit.draw_icon(mut v, "tr_ic", .Globe, 11.0, tc_kit.sky())
+                                        v.text("tr_tx", tr, trans_st)
+                                    }
+                                }
+                            }
+                            if (is_stt && !r.outcome_detail.trim().is_empty()) {
+                                v.text("stt_det", r.outcome_detail.trim(), muted_st)
+                            }
                         }
                     }
                 }
@@ -273,34 +459,61 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
     let muted_st = tc_kit.st_muted(mut v)
     let mono_st = tc_kit.st_mono_muted(mut v)
+    let trans_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 11.5 / 13.0
+            face: ui.FACE_REGULAR
+            size_pt: 11.5
+            explicit_face: true
+            line_height: 16.5
+            trim_line_height: false
+        }
+        color: .Some(tc_kit.text_secondary())
+    })
     let tbl_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(tc_kit.muted()) })
 
     let plat_labels = log_platform_labels()
-    let plat_filter = if (s.log_plat_idx == 0) { "" } else { std.text.ascii_lower_str(plat_labels[s.log_plat_idx]) }
-    let q = std.text.ascii_lower_str(s.log_search.trim())
+    let et_labels = log_event_type_labels()
+    let outcome_labels = log_outcome_labels()
+    let active_filter = build_client_log_filter(s)
 
     let rows: Vec<FeedEntry> = []
     let row_indices: Vec<u64> = []
     for i in 0..s.feed.len() {
         let r = s.feed[i]
-        if (s.paid_only && !r.is_paid) { continue }
-        if (!plat_filter.is_empty() && r.platform != plat_filter) { continue }
-        if (!q.is_empty()) {
-            let hay = std.text.ascii_lower_str("${r.platform} ${r.user} ${r.text}")
-            if (!hay.contains(q)) { continue }
-        }
+        if (!feed_entry_matches_log_filter(r, active_filter)) { continue }
         rows.push(r.clone())
         row_indices.push(i)
     }
 
     tc_kit.card(mut v, "log_bar", .Fill, .Hug, 6.0, 10.0) { mut v =>
+        // Search, user filter, and actions row
         v.row("lb_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.text_input_submit(mut v, "log_q", "Trigram search DB (Enter)...", s.log_search, .Fill, { move t => DesktopMsg.SetLogSearch(t) }, .SearchLogsDb, .None)
+            tc_kit.text_input_submit(mut v, "log_uq", "Filter user...", s.log_user_query, .Fixed { pt: 165.0 }, { move t => DesktopMsg.SetLogUserQuery(t) }, .SearchLogsDb, .None)
             tc_kit.btn(mut v, "lq_go", "Search DB", .Primary, .Some(.Search), false, .SearchLogsDb)
-            tc_kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx) { idx => DesktopMsg.PickLogPlatform(idx) }
-            tc_kit.toggle(mut v, "lpaid", "Paid", s.paid_only, .TogglePaidOnly)
+            tc_kit.btn(mut v, "lclr", "Clear Filters", .Secondary, .Some(.X), false, .ClearLogFilters)
             tc_kit.btn(mut v, "lexp", "JSONL", .Secondary, .Some(.FileText), false, .ExportLogsJsonl)
             tc_kit.btn(mut v, "lprune", "Prune", .Secondary, .Some(.Trash), false, .RequestPruneLogs)
+        }
+        // Platform, Event Type, Outcome, Show STT, and Paid filters row
+        v.row("lb_f2", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx) { idx => DesktopMsg.PickLogPlatform(idx) }
+            log_filter_stepper(mut v, "let_sel", "Type:", et_labels.view_of(), s.log_event_type_idx) { idx => DesktopMsg.PickLogEventType(idx) }
+            log_filter_stepper(mut v, "lout_sel", "Status:", outcome_labels.view_of(), s.log_outcome_idx) { idx => DesktopMsg.PickLogOutcome(idx) }
+            tc_kit.toggle(mut v, "lstt", "Show STT", s.log_show_stt, .ToggleLogShowStt)
+            tc_kit.toggle(mut v, "lpaid", "Paid", s.paid_only, .TogglePaidOnly)
+        }
+        // Event Logging & STT settings bar (Go parity)
+        tc_kit.well(mut v, "lb_stt_well", .Fill, 4.0) { mut v =>
+            v.row("lb_stt", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.toggle(mut v, "log_en", "Enable Event Logging", s.log_enabled, .ToggleLogEnabled)
+                tc_kit.toggle(mut v, "log_stt", "Log STT Transcripts", s.log_stt, .ToggleLogStt)
+                tc_kit.toggle(mut v, "log_stt_off", "Log STT When Offline", s.log_stt_when_offline, .ToggleLogSttWhenOffline)
+                tc_kit.toggle(mut v, "log_stt_coal", "Coalesce STT", s.coalesce_stt, .ToggleCoalesceStt)
+                v.space()
+                tc_kit.btn(mut v, "log_stt_cmp", "Compact STT", .Secondary, .Some(.Layers), false, .CompactHistoricalStt)
+            }
         }
         v.row("lb_r2", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.slider(mut v, "lret", "Retention: ${s.log_retention_days}d", s.log_retention_days.to_f32(), 1.0, 180.0, 1.0, 180.0) { val => DesktopMsg.SetLogRetentionDays(val) }
@@ -320,9 +533,9 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let log_cols: [ui.GridTrack; 6] = [
         ui.GridTrack.fixed(72.0)
         ui.GridTrack.fixed(82.0)
-        ui.GridTrack.fixed(220.0)
+        ui.GridTrack.fixed(185.0)
         ui.GridTrack.fr(1.0)
-        ui.GridTrack.fixed(92.0)
+        ui.GridTrack.fixed(136.0)
         ui.GridTrack.fixed(74.0)
     ]
 
@@ -334,10 +547,14 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.btn(mut v, "lp_prev", "Prev", .Secondary, .Some(.ChevronUp), false, .LogsPrevPage)
             tc_kit.btn(mut v, "lp_next", "Next", .Secondary, .Some(.ChevronDown), false, .LogsNextPage)
         }
-        if (rows.len() == 0) {
-            tc_kit.well(mut v, "l_empty", .Fill, 4.0) { mut v =>
-                v.text("le_t", "No matching events in SQLite.", muted_st)
-            }
+        if (rows.len() == 0u64) {
+            tc_kit.empty_state(
+                mut v,
+                "l_empty",
+                .Search,
+                "No matching events found",
+                "Try adjusting or clearing your filters, or connect platforms to record live events.",
+            )
         } else {
             v.grid("lg_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(10.0, 4.0) }, log_cols) { mut v =>
                 v.text("c1", "Time", tbl_hdr_st)
@@ -367,16 +584,34 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 for i in 0..max_show {
                     let r = rows[i]
                     let orig_idx = row_indices[i]
+                    let is_stt = is_stt_log_entry(r)
+                    let eff_plat = if (is_stt) { "stt" } else { r.platform }
                     let rst = if (r.is_paid) { paid_st } else { norm_st }
                     v.grid("lr_${i}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: rst }, log_cols) { mut v =>
                         v.text("tm", r.time_str, mono_st)
                         v.row("pl_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.badge(mut v, "pl", tc_kit.platform_label(r.platform), tc_kit.platform_color(r.platform), tc_kit.white(), .None, false)
+                            tc_kit.badge(mut v, "pl", tc_kit.platform_label(eff_plat), tc_kit.platform_color(eff_plat), tc_kit.white(), .None, false)
                         }
-                        tc_kit.link(mut v, "usr", r.user, .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
-                        v.text("msg", r.text, body_st)
+                        if (is_stt) {
+                            v.row("usr_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
+                        } else {
+                            tc_kit.link(mut v, "usr", r.user, .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
+                        }
+                        v.col("msg_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            v.text("msg", r.text, body_st)
+                            let tr = r.translated_text.trim()
+                            if (!tr.is_empty()) {
+                                v.row("tr_r", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    tc_kit.draw_icon(mut v, "tr_ic", .Globe, 11.0, tc_kit.sky())
+                                    v.text("tr_tx", tr, trans_st)
+                                }
+                            }
+                        }
                         v.row("st_c", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            if (r.moderated || r.status == "Moderated") {
+                            if (is_stt) {
+                                let stt_det = if (!r.outcome_detail.trim().is_empty()) { r.outcome_detail.trim() } else { "STT" }
+                                v.text("st", stt_det, muted_st)
+                            } else if (r.moderated || r.status == "Moderated") {
                                 tc_kit.badge(mut v, "modb", "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
                             } else if (r.held_for_review || r.status == "Held") {
                                 tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
@@ -392,4 +627,169 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
     }
+}
+
+priv fn on_logs_test_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+    let out = cmds
+    apply_msg(mut s, move msg, mut out)
+    move out
+}
+
+priv fn draw_logs_test_root(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    v.col("root", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill).with_pad_all(10.0)) { mut v =>
+        draw_logs(s, mut v)
+    }
+}
+
+priv fn draw_viewers_test_root(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    v.col("root", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill).with_pad_all(10.0)) { mut v =>
+        draw_viewers(s, mut v)
+    }
+}
+
+test "logs search client filter matches Go EntryMatchesFilter STT, event_type, outcome, and user rules" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    let stt_row = FeedEntry {
+        id: "stt-1", time_str: "12:00:01", platform: "stt", user: "Streamer", text: "testing subtitles"
+        translated_text: "[ES] probando subtitulos", kind: "stt", status: "STT", outcome_detail: "en · 120ms"
+    }
+    let tw_chat = FeedEntry {
+        id: "tw-1", time_str: "12:00:02", platform: "twitch", user: "Alice", user_id: "u1"
+        text: "hello chat", kind: "message", status: "Spoken"
+    }
+    let yt_sub = FeedEntry {
+        id: "yt-1", time_str: "12:00:03", platform: "youtube", user: "Bob", user_id: "u2"
+        text: "Subscribed!", badge: "SUB", is_paid: true, kind: "sub", status: "Spoken"
+    }
+    let tw_muted = FeedEntry {
+        id: "tw-2", time_str: "12:00:04", platform: "twitch", user: "BotUser", user_id: "u3"
+        text: "filtered line", kind: "message", status: "Muted"
+    }
+    let tw_mod = FeedEntry {
+        id: "tw-3", time_str: "12:00:05", platform: "twitch", user: "BadUser", user_id: "u4"
+        text: "deleted line", kind: "message", status: "Moderated", moderated: true
+    }
+
+    // 1. Default: STT hidden, chat/alerts shown
+    let f_def = build_client_log_filter(s)
+    assert !feed_entry_matches_log_filter(stt_row, f_def)
+    assert feed_entry_matches_log_filter(tw_chat, f_def)
+    assert feed_entry_matches_log_filter(yt_sub, f_def)
+
+    // 2. Show STT = true with Platform = Twitch -> STT bypasses platform filter!
+    s.log_plat_idx = 1u64 // Twitch
+    s.log_show_stt = true
+    let f_tw_stt = build_client_log_filter(s)
+    assert feed_entry_matches_log_filter(stt_row, f_tw_stt)
+    assert feed_entry_matches_log_filter(tw_chat, f_tw_stt)
+    assert !feed_entry_matches_log_filter(yt_sub, f_tw_stt)
+
+    // 3. Event Type = Voice (STT) (idx 9) with Show STT = false & Platform = Twitch -> ONLY STT shown!
+    s.log_show_stt = false
+    s.log_event_type_idx = 9u64 // Voice (STT)
+    let f_stt_only = build_client_log_filter(s)
+    assert feed_entry_matches_log_filter(stt_row, f_stt_only)
+    assert !feed_entry_matches_log_filter(tw_chat, f_stt_only)
+    assert !feed_entry_matches_log_filter(yt_sub, f_stt_only)
+
+    // 4. Event Type = Alerts Only (idx 2) with Show STT = true -> excludes STT and chat, includes sub
+    s.log_plat_idx = 0u64
+    s.log_show_stt = true
+    s.log_event_type_idx = 2u64 // Alerts Only
+    let f_alerts = build_client_log_filter(s)
+    assert !feed_entry_matches_log_filter(stt_row, f_alerts)
+    assert !feed_entry_matches_log_filter(tw_chat, f_alerts)
+    assert feed_entry_matches_log_filter(yt_sub, f_alerts)
+
+    // 5. Outcome filters exclude STT even with Show STT = true
+    s.log_event_type_idx = 0u64
+    s.log_outcome_idx = 1u64 // Spoken Only
+    let f_spoken = build_client_log_filter(s)
+    assert !feed_entry_matches_log_filter(stt_row, f_spoken)
+    assert feed_entry_matches_log_filter(tw_chat, f_spoken)
+    assert !feed_entry_matches_log_filter(tw_muted, f_spoken)
+
+    s.log_outcome_idx = 4u64 // Filtered Out
+    let f_filt = build_client_log_filter(s)
+    assert !feed_entry_matches_log_filter(stt_row, f_filt)
+    assert feed_entry_matches_log_filter(tw_muted, f_filt)
+    assert !feed_entry_matches_log_filter(tw_chat, f_filt)
+
+    s.log_outcome_idx = 5u64 // Moderation Actions
+    let f_mod = build_client_log_filter(s)
+    assert !feed_entry_matches_log_filter(stt_row, f_mod)
+    assert feed_entry_matches_log_filter(tw_mod, f_mod)
+    assert !feed_entry_matches_log_filter(tw_chat, f_mod)
+
+    // 6. User query filters non-STT users and never matches STT rows
+    s.log_outcome_idx = 0u64
+    s.log_user_query = "streamer"
+    let f_uq_stt = build_client_log_filter(s)
+    assert !feed_entry_matches_log_filter(stt_row, f_uq_stt)
+    s.log_user_query = "ali"
+    let f_uq_ali = build_client_log_filter(s)
+    assert feed_entry_matches_log_filter(tw_chat, f_uq_ali)
+    assert !feed_entry_matches_log_filter(yt_sub, f_uq_ali)
+}
+
+test "logs search/settings controls, live logs stt rendering, and viewers empty state dispatch cleanly" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.logs_sub_tab = 1u64 // Search & History
+    s.log_show_stt = true
+    s.feed = [
+        FeedEntry {
+            id: "stt-1", time_str: "12:00:01", platform: "stt", user: "Streamer", text: "Mic phrase"
+            translated_text: "[ES] Frase", kind: "stt", status: "STT", outcome_detail: "en · 140ms"
+        }
+        FeedEntry {
+            id: "tw-1", time_str: "12:00:02", platform: "twitch", user: "Alice", text: "Salut"
+            translated_text: "Hi", kind: "message", status: "Spoken"
+        }
+    ]
+
+    let w = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_logs_test_root)
+
+    let root = ui.key("root")
+    let bar = root.child("log_bar")
+    let stt_bar = bar.child("lb_stt_well").child("lb_stt")
+
+    // Toggle settings bar controls
+    w.input_with(mut s, .Activate { id: stt_bar.child("log_en") }, draw_logs_test_root, on_logs_test_msg)
+    assert !s.log_enabled
+    w.input_with(mut s, .Activate { id: stt_bar.child("log_stt") }, draw_logs_test_root, on_logs_test_msg)
+    assert !s.log_stt
+    w.input_with(mut s, .Activate { id: stt_bar.child("log_stt_off") }, draw_logs_test_root, on_logs_test_msg)
+    assert s.log_stt_when_offline
+    w.input_with(mut s, .Activate { id: stt_bar.child("log_stt_coal") }, draw_logs_test_root, on_logs_test_msg)
+    assert !s.coalesce_stt
+    s.pending_cmds.clear()
+    w.input_with(mut s, .Activate { id: stt_bar.child("log_stt_cmp") }, draw_logs_test_root, on_logs_test_msg)
+    let saw_compact = false
+    for c in s.pending_cmds { if (c is .CompactHistoricalStt) { saw_compact = true } }
+    assert saw_compact
+
+    // Toggle filter controls & Clear Filters
+    let f2 = bar.child("lb_f2")
+    w.input_with(mut s, .Activate { id: f2.child("lstt") }, draw_logs_test_root, on_logs_test_msg)
+    assert !s.log_show_stt
+    w.input_with(mut s, .Activate { id: f2.child("let_sel").child("next") }, draw_logs_test_root, on_logs_test_msg)
+    assert s.log_event_type_idx == 1u64
+    w.input_with(mut s, .Activate { id: f2.child("lout_sel").child("next") }, draw_logs_test_root, on_logs_test_msg)
+    assert s.log_outcome_idx == 1u64
+    w.input_with(mut s, .Activate { id: bar.child("lb_r").child("lclr") }, draw_logs_test_root, on_logs_test_msg)
+    assert s.log_event_type_idx == 0u64 && s.log_outcome_idx == 0u64 && !s.log_show_stt
+
+    // Live Logs active view renders STT + translated rows & empty state
+    s.logs_sub_tab = 0u64
+    s.live_log_presets[0].show_stt = true
+    s.active_live_log_id = s.live_log_presets[0].id.clone()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_logs_test_root)
+    s.feed = []
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_logs_test_root)
+
+    // Viewers empty state renders cleanly
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_viewers_test_root)
+    w.close()
 }
