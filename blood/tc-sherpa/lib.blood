@@ -6,6 +6,14 @@ namespace tc_sherpa
 shareable extern service SherpaSys {
     fn init(num_threads: i32) -> i32 = "tc_sherpa_init"
     fn init_family(family: std.ffi.CStr, num_threads: i32) -> i32 = "tc_sherpa_init_family"
+    fn family_slot(family: std.ffi.CStr) -> i32 = "tc_sherpa_family_slot"
+    fn is_family_ready(family: std.ffi.CStr) -> i32 = "tc_sherpa_is_family_ready"
+    fn family_sample_rate(family: std.ffi.CStr) -> i32 = "tc_sherpa_family_sample_rate"
+    fn family_provider(family: std.ffi.CStr, @ptr mut dst: [u8], cap: i32) -> i32 = "tc_sherpa_family_provider"
+    fn unload_family(family: std.ffi.CStr) -> i32 = "tc_sherpa_unload_family"
+    fn loaded_family_mask() -> i32 = "tc_sherpa_loaded_family_mask"
+    fn synth_family_len(family: std.ffi.CStr, text: std.ffi.CStr, sid: i32, speed: f32) -> i32 = "tc_sherpa_synth_family_len"
+    fn take_family_samples(family: std.ffi.CStr, @ptr mut dst: [f32], dst_cap: i32, mut out_sr: i32) -> i32 = "tc_sherpa_take_family_samples"
     fn is_ready() -> i32 = "tc_sherpa_is_ready"
     fn sample_rate() -> i32 = "tc_sherpa_sample_rate"
     fn provider(@ptr mut dst: [u8], cap: i32) -> i32 = "tc_sherpa_provider"
@@ -22,6 +30,7 @@ shareable extern service SherpaSys {
     fn vad_reset() -> i32 = "tc_sherpa_vad_reset"
     fn vad_close() = "tc_sherpa_vad_close"
     fn stt_init(enc_path: std.ffi.CStr, dec_path: std.ffi.CStr, tok_path: std.ffi.CStr, num_threads: i32) -> i32 = "tc_sherpa_stt_init"
+    fn stt_init_lang(enc_path: std.ffi.CStr, dec_path: std.ffi.CStr, tok_path: std.ffi.CStr, lang: std.ffi.CStr, num_threads: i32) -> i32 = "tc_sherpa_stt_init_lang"
     fn stt_is_ready() -> i32 = "tc_sherpa_stt_is_ready"
     fn stt_transcribe(@ptr samples: [f32], n: i32, sample_rate: i32, lang: std.ffi.CStr, @ptr mut out_text: [u8], cap: i32) -> i32 = "tc_sherpa_stt_transcribe"
     fn stt_close() = "tc_sherpa_stt_close"
@@ -43,9 +52,14 @@ shareable extern service WinAudioSys {
     fn mic_read_f32(@ptr mut dst: [f32], cap: i32) -> i32 = "tc_winaudio_mic_read_f32"
     fn mic_close() -> i32 = "tc_winaudio_mic_close"
     fn idle_ms() -> i64 = "tc_win_idle_ms"
+    fn single_instance_mutex_name(config_dir: std.ffi.CStr, @ptr mut dst: [u8], cap: i32) -> i32 = "tc_win_single_instance_mutex_name"
     fn single_instance_acquire(name: std.ffi.CStr) -> i32 = "tc_win_single_instance_acquire"
+    fn single_instance_acquire_for_dir(config_dir: std.ffi.CStr) -> i32 = "tc_win_single_instance_acquire_for_dir"
     fn single_instance_release() -> i32 = "tc_win_single_instance_release"
     fn shell_start(enable_tray: i32, panic_mods: i32, panic_vk: i32, mode_mods: i32, mode_vk: i32) -> i32 = "tc_win_shell_start"
+    fn shell_set_keep_in_tray(enabled: i32) -> i32 = "tc_win_shell_set_keep_in_tray"
+    fn shell_allow_close(allow: i32) -> i32 = "tc_win_shell_allow_close"
+    fn shell_set_panicked(panicked: i32) -> i32 = "tc_win_shell_set_panicked"
     fn shell_poll_events() -> i32 = "tc_win_shell_poll_events"
     fn shell_set_visible(visible: i32) -> i32 = "tc_win_shell_set_visible"
     fn shell_maximize() -> i32 = "tc_win_shell_maximize"
@@ -184,6 +198,57 @@ pub fn try_init_local_family(family: str, num_threads: i32) -> bool needs { Sher
     }
 }
 
+pub fn family_slot(family: str) -> i32 needs { SherpaSys } {
+    provide { std.mem.Arena } {
+        let cf = std.ffi.CStr.from_str(family) catch { _ => return -1 }
+        SherpaSys.family_slot(cf)
+    }
+}
+
+pub fn is_family_ready(family: str) -> bool needs { SherpaSys } {
+    provide { std.mem.Arena } {
+        let cf = std.ffi.CStr.from_str(family) catch { _ => return false }
+        SherpaSys.is_family_ready(cf) != 0
+    }
+}
+
+pub fn family_sample_rate(family: str) -> u32 needs { SherpaSys } {
+    provide { std.mem.Arena } {
+        let cf = std.ffi.CStr.from_str(family) catch { _ => return 24000u32 }
+        let sr = SherpaSys.family_sample_rate(cf)
+        if (sr > 0) { sr.to_u32() } else { 24000u32 }
+    }
+}
+
+pub fn family_provider(family: str) -> str needs { SherpaSys } {
+    let buf: Vec<u8> = Vec.filled(64, 0u8)
+    let dst = buf.items.slice_mut(0, 64)
+    let n = provide { std.mem.Arena } {
+        let cf = std.ffi.CStr.from_str(family) catch { _ => return "CPU" }
+        SherpaSys.family_provider(cf, mut dst, 64)
+    }
+    if (n <= 0) { return "CPU" }
+    slice_to_str(buf.items.slice(0, n.to_u64())) ?? "CPU"
+}
+
+pub fn unload_family(family: str) -> bool needs { SherpaSys } {
+    provide { std.mem.Arena } {
+        let cf = std.ffi.CStr.from_str(family) catch { _ => return false }
+        SherpaSys.unload_family(cf) != 0
+    }
+}
+
+pub fn loaded_families() -> Vec<str> needs { SherpaSys } {
+    let mask = SherpaSys.loaded_family_mask()
+    let out: Vec<str> = []
+    if ((mask & 1) != 0) { out.push("kokoro") }
+    if ((mask & 2) != 0) { out.push("supertonic") }
+    if ((mask & 4) != 0) { out.push("kitten_mini") }
+    if ((mask & 8) != 0) { out.push("kitten_nano") }
+    if ((mask & 16) != 0) { out.push("piper") }
+    out
+}
+
 fn slice_to_str(sl: [u8]) -> Option<str> {
     let b = std.bytes.Bytes.with_capacity(sl.len())
     for i in 0..sl.len() { b.push_byte(sl[i]) }
@@ -250,6 +315,16 @@ pub fn stt_init(enc_path: str, dec_path: str, tok_path: str, num_threads: i32) -
     }
 }
 
+pub fn stt_init_lang(enc_path: str, dec_path: str, tok_path: str, lang: str, num_threads: i32) -> bool needs { SherpaSys } {
+    provide { std.mem.Arena } {
+        let ep = std.ffi.CStr.from_str(enc_path) catch { _ => return false }
+        let dp = std.ffi.CStr.from_str(dec_path) catch { _ => return false }
+        let tp = std.ffi.CStr.from_str(tok_path) catch { _ => return false }
+        let cl = std.ffi.CStr.from_str(lang) catch { _ => return false }
+        SherpaSys.stt_init_lang(ep, dp, tp, cl, num_threads) != 0
+    }
+}
+
 pub fn stt_is_ready() -> bool needs { SherpaSys } {
     SherpaSys.stt_is_ready() != 0
 }
@@ -275,12 +350,43 @@ pub fn prefer_x11_on_wsl() -> bool needs { SherpaSys } {
     SherpaSys.prefer_x11_on_wsl() != 0
 }
 
+// Synthesizes mono f32 PCM on a specific loaded family slot.
+pub fn synth_local_family(family: str, text: str, sid: i32, speed: f32) -> Option<(u32, Vec<f32>)> needs { SherpaSys } {
+    if (text.trim().is_empty()) {
+        return .None
+    }
+    let len = provide { std.mem.Arena } {
+        let cf = std.ffi.CStr.from_str(family) catch { _ => return .None }
+        let ctext = std.ffi.CStr.from_str(text) catch { _ => return .None }
+        SherpaSys.synth_family_len(cf, ctext, sid, speed)
+    }
+    if (len <= 0) {
+        return .None
+    }
+    let n = len.to_u64()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let out_sr: i32 = 24000
+    let dst = out.items.slice_mut(0, n)
+    let copied = provide { std.mem.Arena } {
+        let cf = std.ffi.CStr.from_str(family) catch { _ => return .None }
+        SherpaSys.take_family_samples(cf, mut dst, len, mut out_sr)
+    }
+    if (copied <= 0) {
+        return .None
+    }
+    .Some((out_sr.to_u32(), out))
+}
+
 // Synthesizes mono f32 PCM cleanly into a Blood-owned Vec<f32> (zero std.Unsafe!).
+// Automatically routes to the voice's loaded family slot when available, falling back to the legacy slot.
 pub fn synth_local(text: str, voice_id: str, speed: f32) -> Option<(u32, Vec<f32>)> needs { SherpaSys } {
     if (SherpaSys.is_ready() == 0 || text.trim().is_empty()) {
         return .None
     }
-    let (_, sid) = voice_family_and_sid(voice_id)
+    let (fam, sid) = voice_family_and_sid(voice_id)
+    if (is_family_ready(fam)) {
+        return synth_local_family(fam, text, sid, speed)
+    }
     let len = provide { std.mem.Arena } {
         let ctext = std.ffi.CStr.from_str(text) catch { _ => return .None }
         SherpaSys.synth_len(ctext, sid, speed)
@@ -390,10 +496,35 @@ pub fn win_mic_close() needs { WinAudioSys } {
     let _ = WinAudioSys.mic_close()
 }
 
+pub const WIN_SHELL_EVENT_PANIC_HOTKEY: i32 = 1
+pub const WIN_SHELL_EVENT_MODE_HOTKEY: i32 = 2
+pub const WIN_SHELL_EVENT_TRAY_SHOW: i32 = 4
+pub const WIN_SHELL_EVENT_TRAY_PANIC: i32 = 8
+pub const WIN_SHELL_EVENT_TRAY_QUIT: i32 = 16
+pub const WIN_SHELL_EVENT_HIDDEN_TO_TRAY: i32 = 32
+
+pub fn win_single_instance_mutex_name(config_dir: str) -> str needs { WinAudioSys } {
+    let buf: Vec<u8> = Vec.filled(128, 0u8)
+    let dst = buf.items.slice_mut(0, 128)
+    let n = provide { std.mem.Arena } {
+        let cd = std.ffi.CStr.from_str(config_dir) catch { _ => return "Local\\TownCrier-Blood-SingleInstance" }
+        WinAudioSys.single_instance_mutex_name(cd, mut dst, 128)
+    }
+    if (n <= 0) { return "Local\\TownCrier-Blood-SingleInstance" }
+    slice_to_str(buf.items.slice(0, n.to_u64())) ?? "Local\\TownCrier-Blood-SingleInstance"
+}
+
 pub fn win_single_instance_acquire(name: str) -> bool needs { WinAudioSys } {
     provide { std.mem.Arena } {
         let cname = std.ffi.CStr.from_str(name) catch { _ => return true }
         WinAudioSys.single_instance_acquire(cname) != 0
+    }
+}
+
+pub fn win_single_instance_acquire_for_dir(config_dir: str) -> bool needs { WinAudioSys } {
+    provide { std.mem.Arena } {
+        let cd = std.ffi.CStr.from_str(config_dir) catch { _ => return true }
+        WinAudioSys.single_instance_acquire_for_dir(cd) != 0
     }
 }
 
@@ -405,6 +536,18 @@ pub fn win_shell_start(enable_tray: bool, panic_spec: str, mode_spec: str) -> bo
     let (pm, pv) = parse_hotkey_spec(panic_spec)
     let (mm, mv) = parse_hotkey_spec(mode_spec)
     WinAudioSys.shell_start(if (enable_tray) { 1 } else { 0 }, pm, pv, mm, mv) != 0
+}
+
+pub fn win_shell_set_keep_in_tray(enabled: bool) -> bool needs { WinAudioSys } {
+    WinAudioSys.shell_set_keep_in_tray(if (enabled) { 1 } else { 0 }) != 0
+}
+
+pub fn win_shell_allow_close(allow: bool) -> bool needs { WinAudioSys } {
+    WinAudioSys.shell_allow_close(if (allow) { 1 } else { 0 }) != 0
+}
+
+pub fn win_shell_set_panicked(panicked: bool) -> bool needs { WinAudioSys } {
+    WinAudioSys.shell_set_panicked(if (panicked) { 1 } else { 0 }) != 0
 }
 
 pub fn win_shell_poll_events() -> i32 needs { WinAudioSys } {
@@ -497,8 +640,35 @@ test "shutdown_local and stt_close are safe and idempotent when called repeatedl
         shutdown_local()
         shutdown_local()
         assert SherpaSys.is_ready() == 0
+        assert loaded_families().len() == 0
+        assert family_slot("kokoro") == 0
+        assert family_slot("kokoro_intl") == 0
+        assert family_slot("supertonic") == 1
+        assert family_slot("kitten_mini") == 2
+        assert family_slot("kitten_nano") == 3
+        assert family_slot("piper") == 4
+        assert family_slot("nonexistent") == -1
+        assert !is_family_ready("kokoro")
+        assert !is_family_ready("supertonic")
+        assert unload_family("supertonic")
         stt_close()
         stt_close()
         assert SherpaSys.stt_is_ready() == 0
+    }
+}
+
+test "per-config-dir single-instance mutex naming and tray helpers" {
+    provide { WinAudioSys } {
+        let m1 = win_single_instance_mutex_name("C:/Users/Alice/AppData/Roaming/TownCrier/")
+        let m2 = win_single_instance_mutex_name("c:\\users\\alice\\appdata\\roaming\\towncrier")
+        let m3 = win_single_instance_mutex_name("C:\\Users\\Bob\\AppData\\Roaming\\TownCrier")
+        assert m1.starts_with("Local\\TownCrier-SingleInstance-")
+        assert m1 == m2
+        assert m1 != m3
+        assert win_single_instance_mutex_name("") == "Local\\TownCrier-Blood-SingleInstance"
+        assert win_shell_set_keep_in_tray(true)
+        assert win_shell_set_panicked(true)
+        assert win_shell_set_panicked(false)
+        assert win_shell_allow_close(true)
     }
 }

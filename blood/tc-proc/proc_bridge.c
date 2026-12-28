@@ -160,6 +160,21 @@ int32_t tc_proc_spawn(
     SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
 
+    // Redirect child stderr to NUL so stderr warnings/Vulkan logs never corrupt
+    // binary framed stdout protocols (e.g. towncrier-whisper.exe TCWS/TCW2).
+    HANDLE err_w = CreateFileA(
+        "NUL",
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (err_w == INVALID_HANDLE_VALUE) {
+        err_w = NULL;
+    }
+
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -167,7 +182,7 @@ int32_t tc_proc_spawn(
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = in_r;
     si.hStdOutput = out_w;
-    si.hStdError = out_w;
+    si.hStdError = err_w ? err_w : GetStdHandle(STD_ERROR_HANDLE);
     memset(&pi, 0, sizeof(pi));
 
     char *env_block = build_win_env(env_p, env_len, envc);
@@ -179,6 +194,7 @@ int32_t tc_proc_spawn(
     if (env_block) free(env_block);
     CloseHandle(in_r);
     CloseHandle(out_w);
+    if (err_w) CloseHandle(err_w);
     if (!ok) {
         CloseHandle(in_w);
         CloseHandle(out_r);

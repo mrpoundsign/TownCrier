@@ -1,0 +1,476 @@
+namespace tc_translate
+
+// Translation IgnoreMatcher with parenthesized choice-group expansion, stretched-letter
+// elongation tolerance, and CJK literal substring matching (port of pkg/translate/ignore.go + pkg/phrase/expand.go).
+
+pub const MAX_EXPANDED_PER_PATTERN: u64 = 256
+pub const MAX_EXPANDED_TOTAL: u64 = 2048
+
+fn decode_cps_tr(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while (at < s.len()) {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        out.push(cp)
+        at += std.num.max<u64>(d.len, 1u64)
+    }
+    out
+}
+
+fn push_cp_tr(mut b: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        b.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn cp_lower_tr(cp: u32) -> u32 {
+    if (cp >= 0x41u32 && cp <= 0x5Au32) { cp + 32u32 } else { cp }
+}
+
+fn is_word_cp_tr(cp: u32) -> bool {
+    (cp >= 0x30u32 && cp <= 0x39u32) ||
+        (cp >= 0x41u32 && cp <= 0x5Au32) ||
+        (cp >= 0x61u32 && cp <= 0x7Au32) ||
+        (cp >= 0x80u32 && !is_cjk_punct_tr(cp) && cp != 0x2013u32 && cp != 0x2014u32 && cp != 0x2026u32)
+}
+
+fn is_cjk_punct_tr(cp: u32) -> bool {
+    cp == 0x3001u32 || cp == 0x3002u32 || cp == 0xFF01u32 || cp == 0xFF0Cu32 || cp == 0xFF1Fu32 || cp == 0xFF1Bu32
+}
+
+fn is_cjk_cp_tr(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32) ||
+        (cp >= 0x3040u32 && cp <= 0x30FFu32) ||
+        (cp >= 0x31F0u32 && cp <= 0x31FFu32)
+}
+
+fn contains_cjk_str(s: str) -> bool {
+    for cp in decode_cps_tr(s) {
+        if (is_cjk_cp_tr(cp)) { return true }
+    }
+    false
+}
+
+fn collapse_ws_tr(s: str) -> str {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            if (cur.len() > 0) {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if (cur.len() > 0) { out.push(cur.to_str() ?? "") }
+    std.text.join(out, " ")
+}
+
+fn cartesian_append_tr(prefixes: [str], suffixes: [str], cap: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in prefixes {
+        for sf in suffixes {
+            out.push("${p}${sf}")
+            if (out.len() >= cap) { return out }
+        }
+    }
+    out
+}
+
+fn parse_seq_tr(s: str, pos_in: u64, in_group: bool) -> (Vec<str>, u64) {
+    let cur: Vec<str> = [""]
+    let pos = pos_in
+    while (pos < s.len()) {
+        let b = s.byte(pos)
+        if (in_group && (b == ',' || b == ')')) {
+            return (cur, pos)
+        }
+        if (b == '(') {
+            let (choices, end_pos, ok) = parse_group_tr(s, pos + 1)
+            if (ok) {
+                cur = cartesian_append_tr(cur.view_of(), choices.view_of(), MAX_EXPANDED_PER_PATTERN)
+                pos = end_pos + 1
+                continue
+            }
+        }
+        let d = std.text.decode_char(s, pos)
+        let step = std.num.max<u64>(d.len, 1u64)
+        let piece = s[pos..pos + step].clone()
+        for i in 0..cur.len() {
+            cur[i] = "${cur[i]}${piece}"
+        }
+        pos += step
+    }
+    (cur, pos)
+}
+
+fn parse_group_tr(s: str, pos_in: u64) -> (Vec<str>, u64, bool) {
+    let choices: Vec<str> = []
+    let pos = pos_in
+    loop {
+        let (branch, next_pos) = parse_seq_tr(s, pos, true)
+        for item in branch {
+            if (choices.len() >= MAX_EXPANDED_PER_PATTERN) { break }
+            choices.push(item.clone())
+        }
+        if (next_pos >= s.len()) {
+            return ([], pos_in, false)
+        }
+        let b = s.byte(next_pos)
+        if (b == ')') {
+            return (choices, next_pos, true)
+        }
+        if (b == ',') {
+            pos = next_pos + 1
+            continue
+        }
+        return ([], pos_in, false)
+    }
+    ([], pos_in, false)
+}
+
+/// Expands a single ignore pattern containing optional parenthesized comma-separated choice groups,
+/// e.g. "(hi, hello) nana" -> ["hi nana", "hello nana"].
+pub fn expand_ignore_phrase(pattern: str) -> Vec<str> {
+    let trimmed = pattern.trim()
+    if (trimmed.is_empty()) { return [] }
+    let (raw, _) = parse_seq_tr(trimmed, 0, false)
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for c in raw {
+        let norm = collapse_ws_tr(c)
+        if (norm.is_empty()) { continue }
+        let k = std.text.ascii_lower_str(norm)
+        if (!seen.contains(k)) {
+            let _ = seen.insert(k)
+            out.push(norm)
+            if (out.len() >= MAX_EXPANDED_PER_PATTERN) { break }
+        }
+    }
+    out
+}
+
+pub fn expand_ignore_phrases(patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for pat in patterns {
+        for exp in expand_ignore_phrase(pat) {
+            let k = std.text.ascii_lower_str(exp)
+            if (!seen.contains(k)) {
+                let _ = seen.insert(k)
+                out.push(exp.clone())
+                if (out.len() >= MAX_EXPANDED_TOTAL) { return out }
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+struct RuneRun {
+    cp: u32
+    count: u64
+}
+
+fn encode_rune_runs(word: str) -> Vec<RuneRun> {
+    let out: Vec<RuneRun> = []
+    for raw_cp in decode_cps_tr(word) {
+        let cp = cp_lower_tr(raw_cp)
+        if (out.len() > 0 && out[out.len() - 1].cp == cp) {
+            out[out.len() - 1].count += 1
+        } else {
+            out.push(RuneRun { cp: cp, count: 1 })
+        }
+    }
+    out
+}
+
+fn match_elongated_runs(pat: [RuneRun], cand: [RuneRun]) -> bool {
+    if (pat.len() == 0 || pat.len() != cand.len()) { return false }
+    for i in 0..pat.len() {
+        if (pat[i].cp != cand[i].cp || cand[i].count < pat[i].count) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Show)
+struct ProbeTok {
+    start_byte: u64
+    end_byte: u64
+    runs: Vec<RuneRun>
+}
+
+@derive(Copy, Eq, Show)
+struct ByteSpan {
+    start: u64
+    end: u64
+}
+
+fn split_word_tokens_tr(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for cp in decode_cps_tr(s) {
+        if (is_word_cp_tr(cp)) {
+            push_cp_tr(mut cur, cp_lower_tr(cp))
+        } else if (cur.len() > 0) {
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+        }
+    }
+    if (cur.len() > 0) { out.push(cur.to_str() ?? "") }
+    out
+}
+
+fn tokenize_probe_with_spans(s: str) -> Vec<ProbeTok> {
+    let toks: Vec<ProbeTok> = []
+    let in_tok = false
+    let tok_start: u64 = 0
+    let at: u64 = 0
+    while (at < s.len()) {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        let step = std.num.max<u64>(d.len, 1u64)
+        if (is_word_cp_tr(cp)) {
+            if (!in_tok) {
+                in_tok = true
+                tok_start = at
+            }
+        } else if (in_tok) {
+            toks.push(ProbeTok {
+                start_byte: tok_start
+                end_byte: at
+                runs: encode_rune_runs(s[tok_start..at].clone())
+            })
+            in_tok = false
+        }
+        at += step
+    }
+    if (in_tok) {
+        toks.push(ProbeTok {
+            start_byte: tok_start
+            end_byte: s.len()
+            runs: encode_rune_runs(s[tok_start..s.len()].clone())
+        })
+    }
+    toks
+}
+
+fn gap_has_sentence_break(gap: str) -> bool {
+    for cp in decode_cps_tr(gap) {
+        if (cp == 0x2Eu32 || cp == 0x21u32 || cp == 0x3Fu32 || cp == 0x3Bu32 ||
+            cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x3002u32 || cp == 0xFF01u32 || cp == 0xFF1Fu32) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reusable ignore-phrase matcher supporting choice groups, stretched letters ("heeeey"), and CJK literals.
+pub struct IgnoreMatcher {
+    word_seqs: Vec<Vec<Vec<RuneRun>>> = []
+    cjk_literals: Vec<Vec<u32>> = []
+}
+
+pub fn IgnoreMatcher.new(patterns: [str]) -> IgnoreMatcher {
+    let expanded = expand_ignore_phrases(patterns)
+    let word_seqs: Vec<Vec<Vec<RuneRun>>> = []
+    let cjk_literals: Vec<Vec<u32>> = []
+    for ph in expanded {
+        let has_ws = ph.contains(" ") || ph.contains("\t") || ph.contains("\n") || ph.contains("\r")
+        if (contains_cjk_str(ph) && !has_ws) {
+            let cps = decode_cps_tr(ph)
+            let low_cps: Vec<u32> = Vec.with_capacity(cps.len())
+            for c in cps { low_cps.push(cp_lower_tr(c)) }
+            if (low_cps.len() > 0) { cjk_literals.push(low_cps) }
+            continue
+        }
+        let words = split_word_tokens_tr(ph)
+        if (words.len() == 0) { continue }
+        let seq: Vec<Vec<RuneRun>> = []
+        for w in words { seq.push(encode_rune_runs(w)) }
+        word_seqs.push(seq)
+    }
+    word_seqs.sort_by { a, b =>
+        if (a.len() > b.len()) { .Less }
+        else if (a.len() < b.len()) { .Greater }
+        else { .Equal }
+    }
+    cjk_literals.sort_by { a, b =>
+        if (a.len() > b.len()) { .Less }
+        else if (a.len() < b.len()) { .Greater }
+        else { .Equal }
+    }
+    IgnoreMatcher { word_seqs: word_seqs, cjk_literals: cjk_literals }
+}
+
+pub fn IgnoreMatcher.is_empty(m: IgnoreMatcher) -> bool {
+    m.word_seqs.len() == 0 && m.cjk_literals.len() == 0
+}
+
+fn match_token_seq(probe: str, toks: [ProbeTok], start_idx: u64, pat: [Vec<RuneRun>]) -> bool {
+    for k in 0..pat.len() {
+        if (k > 0) {
+            let gap = probe[toks[start_idx + k - 1].end_byte..toks[start_idx + k].start_byte].clone()
+            if (gap_has_sentence_break(gap)) { return false }
+        }
+        if (!match_elongated_runs(pat[k].view_of(), toks[start_idx + k].runs.view_of())) {
+            return false
+        }
+    }
+    true
+}
+
+/// Removes matched ignore phrases from `probe` while preserving unmatched words and punctuation.
+pub fn IgnoreMatcher.strip_from_probe(m: IgnoreMatcher, probe: str) -> str {
+    if (m.is_empty() || probe.is_empty()) { return probe.clone() }
+    let spans: Vec<ByteSpan> = []
+
+    if (m.word_seqs.len() > 0) {
+        let toks = tokenize_probe_with_spans(probe)
+        let i: u64 = 0
+        while (i < toks.len()) {
+            let matched_len: u64 = 0
+            for pat in m.word_seqs {
+                let plen = pat.len()
+                if (i + plen > toks.len()) { continue }
+                if (match_token_seq(probe, toks.view_of(), i, pat.view_of())) {
+                    matched_len = plen
+                    break
+                }
+            }
+            if (matched_len > 0) {
+                spans.push(ByteSpan {
+                    start: toks[i].start_byte
+                    end: toks[i + matched_len - 1].end_byte
+                })
+                i += matched_len
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    if (m.cjk_literals.len() > 0) {
+        let pos_cp: Vec<u32> = []
+        let pos_s: Vec<u64> = []
+        let pos_e: Vec<u64> = []
+        let at: u64 = 0
+        while (at < probe.len()) {
+            let d = std.text.decode_char(probe, at)
+            let cp: u32 = d.c
+            let step = std.num.max<u64>(d.len, 1u64)
+            pos_cp.push(cp_lower_tr(cp))
+            pos_s.push(at)
+            pos_e.push(at + step)
+            at += step
+        }
+        let i: u64 = 0
+        while (i < pos_cp.len()) {
+            let mlen: u64 = 0
+            for lit in m.cjk_literals {
+                let n = lit.len()
+                if (i + n > pos_cp.len()) { continue }
+                let eq = for k in 0..n {
+                    if (pos_cp[i + k] != lit[k]) { break false }
+                } else { true }
+                if (eq) { mlen = n; break }
+            }
+            if (mlen > 0) {
+                spans.push(ByteSpan { start: pos_s[i], end: pos_e[i + mlen - 1] })
+                i += mlen
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    if (spans.len() == 0) { return probe.clone() }
+    spans.sort_by { a, b =>
+        if (a.start < b.start) { .Less }
+        else if (a.start > b.start) { .Greater }
+        else if (a.end < b.end) { .Less }
+        else if (a.end > b.end) { .Greater }
+        else { .Equal }
+    }
+
+    let b = std.bytes.Bytes.with_capacity(probe.len())
+    let cursor: u64 = 0
+    for sp in spans {
+        let start = std.num.max<u64>(sp.start, cursor)
+        let end = std.num.min<u64>(sp.end, probe.len())
+        if (start < end) {
+            b.push_str(probe[cursor..start])
+            cursor = end
+        } else if (start > cursor) {
+            b.push_str(probe[cursor..start])
+            cursor = start
+        }
+    }
+    if (cursor < probe.len()) {
+        b.push_str(probe[cursor..probe.len()])
+    }
+    collapse_ws_tr(b.to_str() ?? "")
+}
+
+fn has_translatable_letters(s: str) -> bool {
+    for cp in decode_cps_tr(s) {
+        let is_ascii_letter = (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+        if (is_ascii_letter || (cp >= 0x80u32 && !is_cjk_punct_tr(cp))) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_universal_chat_slang_word(w: str) -> bool {
+    match (std.text.ascii_lower_str(w)) {
+        "gg" | "ggs" | "lol" | "lmao" | "lmfao" | "rofl" | "omg" | "wtf" |
+        "pog" | "poggers" | "kekw" | "lul" | "lulw" | "o7" | "f" | "w" | "l" |
+        "ez" | "rip" | "brb" | "afk" | "gl" | "hf" | "glhf" | "ty" | "thx" | "np" |
+        "haha" | "hahaha" | "hehe" | "xd" | "uwu" | "owo" | "yo" | "hi" | "hey" | "ok" | "okay" => true
+        _ => false
+    }
+}
+
+/// Reports whether `probe` has no remaining non-ignored translatable text after stripping ignore phrases.
+pub fn IgnoreMatcher.is_fully_ignored(m: IgnoreMatcher, probe: str) -> bool {
+    if (m.is_empty()) { return false }
+    let stripped = m.strip_from_probe(probe)
+    if (!has_translatable_letters(stripped)) { return true }
+    let toks = split_word_tokens_tr(stripped)
+    if (toks.len() == 0) { return true }
+    for t in toks {
+        if (!is_universal_chat_slang_word(t)) { return false }
+    }
+    true
+}
+
+test "IgnoreMatcher expands choice groups, tolerates elongation, and matches CJK literals" {
+    let exp = expand_ignore_phrase("(, hi, hey) nana")
+    assert exp.len() == 3
+    assert exp[0] == "nana" && exp[1] == "hi nana" && exp[2] == "hey nana"
+
+    let m = IgnoreMatcher.new(["(hi, hey) nana", "草"])
+    assert m.is_fully_ignored("heeeeyy naaaanaaa!!!")
+    assert m.is_fully_ignored("hi nana gg!")
+    assert !m.is_fully_ignored("hi nana こんにちは世界")
+    assert m.strip_from_probe("草すごい") == "すごい"
+}

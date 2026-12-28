@@ -1,7 +1,31 @@
 namespace tc_remote
 
-// LAN GPU worker client & circuit breaker (pkg/remote) + Worker API contract (internal/worker).
+// LAN GPU worker client & circuit breaker (pkg/remote) + Worker API contract (internal/worker):
+// - Collision-free SHA-256 `blend_content_id` matching Go `remote.BlendContentID`
+// - `/v1/llm/chat` client helper
+// - `wait_for_model` status evaluation & polling helper
+// - Multi-target translate payload (`target_langs` + `translations` map)
+// - Client lease heartbeat & disconnect helpers (`X-TownCrier-Client-ID`, 15s interval)
+// - Binary PCM frame & PCM16LE codecs
 // Tested 100% offline via http.Client.Stub & loopback semantics.
+
+pub const DEFAULT_PORT: u16 = 8770
+pub const DEFAULT_DISCOVERY_PORT: u16 = 8771
+pub const DISCOVERY_MAGIC: str = "TOWNCRIER_REMOTE_DISCOVER"
+pub const HEADER_CLIENT_ID: str = "X-TownCrier-Client-ID"
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: i64 = 15000
+
+pub const MODEL_KIND_TTS: str = "tts"
+pub const MODEL_KIND_STT: str = "stt"
+pub const MODEL_KIND_TRANSLATE: str = "translate"
+
+pub const MODEL_STATUS_NOT_INSTALLED: str = "not_installed"
+pub const MODEL_STATUS_QUEUED: str = "queued"
+pub const MODEL_STATUS_DOWNLOADING: str = "downloading"
+pub const MODEL_STATUS_LOADING: str = "loading"
+pub const MODEL_STATUS_READY: str = "ready"
+pub const MODEL_STATUS_UPDATING: str = "updating"
+pub const MODEL_STATUS_ERROR: str = "error"
 
 @derive(std.Json, Eq, Show)
 pub struct HealthResponse {
@@ -23,6 +47,32 @@ pub struct SummarizeRequest {
 pub struct SummarizeResponse {
     pub summary: str
     pub model: str = "gemma4:12b"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LlmChatMessage {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LlmChatRequest {
+    pub messages: Vec<LlmChatMessage> = []
+    pub temperature: f64 = 0.0
+    pub num_ctx: i64 = 0
+    pub think: bool = false
+    pub format_json: bool = false
+    pub priority: str = "low"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LlmChatResponse {
+    pub content: str = ""
+    pub model: str = ""
+    pub provider: str = ""
+    pub prompt_tokens: i64 = 0
+    pub eval_tokens: i64 = 0
+    pub latency_ms: i64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -70,14 +120,55 @@ pub fn request_summary(base_url: str, bearer_token: str, req_body: SummarizeRequ
     resp.json<SummarizeResponse>()?
 }
 
+/// Sends a chat completion request to `POST /v1/llm/chat` on the remote LAN worker.
+pub fn llm_chat_remote(
+    base_url: str,
+    bearer_token: str,
+    client_id: str,
+    req_body: LlmChatRequest,
+) -> LlmChatResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${normalize_base_url(base_url)}/v1/llm/chat"
+    let req = http.ClientRequest.post(url).with_json(req_body)
+    let r2 = if (!client_id.trim().is_empty()) {
+        req.with_header(HEADER_CLIENT_ID, client_id.trim())?
+    } else {
+        req
+    }
+    let authed = if (!bearer_token.trim().is_empty()) {
+        r2.with_bearer(bearer_token.trim())?
+    } else {
+        r2
+    }
+    let resp = http.Client.execute(authed)?.filter_status_ok()?
+    resp.json<LlmChatResponse>()?
+}
+
 // =========================================================================
 // Live TownCrier LAN GPU Worker Protocol (/v1/info, /v1/tts/synthesize, /v1/translate)
 // =========================================================================
 
 @derive(Eq, Show)
+pub struct ModelState {
+    pub kind: str = ""
+    pub id: str = ""
+    pub display_name: str = ""
+    pub status: str = ""
+    pub progress_pct: i64 = 0
+    pub loaded: bool = false
+    pub provider: str = ""
+    pub update_available: bool = false
+    pub error: str = ""
+}
+
+pub fn model_key(kind: str, id: str) -> str {
+    "${std.text.ascii_lower_str(kind.trim())}:${std.text.ascii_lower_str(id.trim())}"
+}
+
+@derive(Eq, Show)
 pub struct WorkerInfo {
     pub state: str = "unknown"
     pub message: str = ""
+    pub version: str = ""
     pub provider: str = ""
     pub gpu_name: str = ""
     pub vram_used_mb: i64 = 0
@@ -85,8 +176,16 @@ pub struct WorkerInfo {
     pub tts_ready: bool = false
     pub stt_ready: bool = false
     pub translate_ready: bool = false
+    pub llm_ready: bool = false
     pub loaded_families: Vec<str> = []
+    pub allowed_tts_models: Vec<str> = []
     pub voices: Vec<str> = []
+    pub models: Map<str, ModelState> = Map.new()
+    pub active_clients: i64 = 0
+    pub idle_seconds: i64 = 0
+    pub updates_pending: bool = false
+    pub active_blends: i64 = 0
+    pub max_blends: i64 = 0
 }
 
 @derive(std.Json, Eq, Show)
@@ -99,6 +198,49 @@ pub struct CustomVoiceBlend {
     pub weight_b: f32 = 0.5
     pub gender: str = ""
     pub pitch: f32 = 0.0
+}
+
+fn hex_nib_lo(n: u8) -> u8 {
+    if (n < 10u8) { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+fn format_weight_4dec(w_in: f32) -> str {
+    let w: f64 = if (!std.f32.is_finite(w_in)) { 0.5 }
+    else if (w_in < 0.0) { 0.0 }
+    else if (w_in > 1.0) { 1.0 }
+    else { w_in.to_f64() }
+    let scaled = (w * 10000.0 + 0.5).to_i64()
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    let d1 = (frac / 1000) % 10
+    let d2 = (frac / 100) % 10
+    let d3 = (frac / 10) % 10
+    let d4 = frac % 10
+    "${whole}.${d1}${d2}${d3}${d4}"
+}
+
+/// Deterministic, collision-free blend voice ID matching Go `remote.BlendContentID`:
+/// `kokoro_blend:h_<12hex>` or `supertonic_blend:h_<12hex>` from SHA-256(fam|voice_a|voice_b|w.4f|gender).
+pub fn blend_content_id(b: CustomVoiceBlend) -> str {
+    let raw_fam = std.text.ascii_lower_str(b.family.trim())
+    let (prefix, fam) = if (raw_fam == "supertonic") {
+        ("supertonic_blend:", "supertonic")
+    } else {
+        ("kokoro_blend:", "kokoro")
+    }
+    let va = std.text.ascii_lower_str(b.voice_a.trim())
+    let vb = std.text.ascii_lower_str(b.voice_b.trim())
+    let ws = format_weight_4dec(b.weight_b)
+    let gd = std.text.ascii_lower_str(b.gender.trim())
+    let payload = "${fam}|${va}|${vb}|${ws}|${gd}"
+    let digest = std.crypto.sha256(std.bytes.of_str(payload).view_of())
+    let hx = std.bytes.Bytes.with_capacity(12)
+    for i in 0..6u64 {
+        let v = digest[i]
+        hx.push_byte(hex_nib_lo(v >> 4))
+        hx.push_byte(hex_nib_lo(v & 0x0Fu8))
+    }
+    "${prefix}h_${hx.to_str() ?? ""}"
 }
 
 @derive(std.Json, Eq, Show)
@@ -122,7 +264,9 @@ pub struct SynthesizeRemoteBlendReq {
 pub struct EnsureModelsReq {
     pub tts_models: Vec<str> = []
     pub ensure_stt: bool = false
+    pub stt_models: Vec<str> = []
     pub ensure_translate: bool = false
+    pub translate_models: Vec<str> = []
     pub custom_blends: Vec<CustomVoiceBlend> = []
 }
 
@@ -147,6 +291,7 @@ pub struct TranslateRemoteBody {
     pub text: str
     pub source_lang: str = ""
     pub target_lang: str = "en"
+    pub target_langs: Vec<str> = []
     pub force_translate: bool = false
 }
 
@@ -157,6 +302,7 @@ pub struct RemoteTranslateCall {
     pub text: str
     pub source_lang: str = ""
     pub target_lang: str = "en"
+    pub target_langs: Vec<str> = []
     pub force_translate: bool = false
 }
 
@@ -165,7 +311,105 @@ pub struct RemoteTranslateResp {
     pub translated_text: str = ""
     pub source_lang: str = ""
     pub provider: str = ""
+    pub translations: Map<str, str> = Map.new()
 }
+
+// =========================================================================
+// Client Lease Heartbeat Payload & Lifecycle Helpers
+// =========================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct ClientHeartbeatPayload {
+    pub client_id: str
+    pub app_version: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ClientLeaseState {
+    pub client_id: str
+    pub last_heartbeat_ms: i64 = 0
+    pub interval_ms: i64 = DEFAULT_HEARTBEAT_INTERVAL_MS
+    pub connected: bool = false
+    pub consecutive_failures: u64 = 0
+}
+
+pub fn ClientLeaseState.new(client_id: str) -> ClientLeaseState {
+    ClientLeaseState { client_id: client_id.trim(), interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS }
+}
+
+pub fn ClientLeaseState.is_due(st: ClientLeaseState, now_ms: i64) -> bool {
+    if (st.last_heartbeat_ms == 0) { return true }
+    let iv = if (st.interval_ms > 0) { st.interval_ms } else { DEFAULT_HEARTBEAT_INTERVAL_MS }
+    now_ms - st.last_heartbeat_ms >= iv
+}
+
+pub fn ClientLeaseState.record_ok(mut st: ClientLeaseState, now_ms: i64) {
+    st.last_heartbeat_ms = now_ms
+    st.connected = true
+    st.consecutive_failures = 0
+}
+
+pub fn ClientLeaseState.record_failure(mut st: ClientLeaseState) {
+    st.consecutive_failures += 1
+    if (st.consecutive_failures >= 3) {
+        st.connected = false
+    }
+}
+
+pub fn send_client_heartbeat(
+    base_url: str,
+    bearer_token: str,
+    client_id: str,
+) -> bool needs { http.Client } {
+    let url = "${normalize_base_url(base_url)}/v1/client/heartbeat"
+    try {
+        let req = http.ClientRequest.post(url).with_json(ClientHeartbeatPayload { client_id: client_id.trim() })
+        let r2 = if (!client_id.trim().is_empty()) { req.with_header(HEADER_CLIENT_ID, client_id.trim())? } else { req }
+        let authed = if (!bearer_token.trim().is_empty()) { r2.with_bearer(bearer_token.trim())? } else { r2 }
+        let _ = http.Client.execute(authed)?.filter_status_ok()?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn send_client_disconnect(
+    base_url: str,
+    bearer_token: str,
+    client_id: str,
+) -> bool needs { http.Client } {
+    let url = "${normalize_base_url(base_url)}/v1/client/disconnect"
+    try {
+        let req = http.ClientRequest.post(url)
+        let r2 = if (!client_id.trim().is_empty()) { req.with_header(HEADER_CLIENT_ID, client_id.trim())? } else { req }
+        let authed = if (!bearer_token.trim().is_empty()) { r2.with_bearer(bearer_token.trim())? } else { r2 }
+        let _ = http.Client.execute(authed)?.filter_status_ok()?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn check_worker_health_v1(
+    base_url: str,
+    bearer_token: str,
+    client_id: str,
+) -> bool needs { http.Client } {
+    let url = "${normalize_base_url(base_url)}/v1/health"
+    try {
+        let req = http.ClientRequest.get(url)
+        let r2 = if (!client_id.trim().is_empty()) { req.with_header(HEADER_CLIENT_ID, client_id.trim())? } else { req }
+        let authed = if (!bearer_token.trim().is_empty()) { r2.with_bearer(bearer_token.trim())? } else { r2 }
+        let _ = http.Client.execute(authed)?.filter_status_ok()?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+// =========================================================================
+// Binary PCM Codecs (f32le frame + pcm16le STT upload)
+// =========================================================================
 
 fn read_u32_le(buf: [u8], off: u64) -> u32 {
     buf[off].to_u32() |
@@ -204,8 +448,27 @@ pub fn encode_pcm_frame(sample_rate: u32, samples: [f32]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+pub fn encode_pcm16_le(samples: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(samples.len() * 2)
+    for s in samples {
+        let c = if (s > 1.0) { 1.0 } else if (s < -1.0) { -1.0 } else { s }
+        let v = (c.to_f64() * 32767.0 + if (c >= 0.0) { 0.5 } else { -0.5 }).to_i32()
+        let u16v: u16 = if (v < 0) { (v + 65536).to_u16() } else { v.to_u16() }
+        b.push_u16_le(u16v)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
 fn opt_json_str(cur: std.json.Cursor, key: str) -> Option<str> {
     try { .Some(cur.field(key)?.as_str()?) } catch { _ => .None }
+}
+
+fn opt_json_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    try { .Some(cur.field(key)?.as_bool()?) } catch { _ => .None }
+}
+
+fn opt_json_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    try { .Some(cur.field(key)?.as_i64()?) } catch { _ => .None }
 }
 
 fn opt_json_bool2(cur: std.json.Cursor, k1: str, k2: str) -> Option<bool> {
@@ -238,21 +501,136 @@ fn opt_json_str_array(cur: std.json.Cursor, key: str) -> Vec<str> {
     out
 }
 
+fn parse_model_state_entry(models_cur: std.json.Cursor, key: str) -> Option<ModelState> {
+    let mcur: std.json.Cursor = try { models_cur.field(key)? } catch { _ => return .None }
+    .Some(ModelState {
+        kind: opt_json_str(mcur, "kind") ?? ""
+        id: opt_json_str(mcur, "id") ?? ""
+        display_name: opt_json_str(mcur, "display_name") ?? ""
+        status: opt_json_str(mcur, "status") ?? ""
+        progress_pct: opt_json_i64(mcur, "progress_pct") ?? 0
+        loaded: opt_json_bool(mcur, "loaded") ?? false
+        provider: opt_json_str(mcur, "provider") ?? ""
+        update_available: opt_json_bool(mcur, "update_available") ?? false
+        error: opt_json_str(mcur, "error") ?? ""
+    })
+}
+
 pub fn parse_worker_info_json(raw: [u8]) -> WorkerInfo {
     let info = WorkerInfo {}
     let cur = std.json.Cursor.new(raw)
     if (opt_json_str(cur, "state") is .Some(v)) { info.state = v }
     if (opt_json_str(cur, "message") is .Some(v)) { info.message = v }
+    if (opt_json_str(cur, "version") is .Some(v)) { info.version = v }
     if (opt_json_str(cur, "provider") is .Some(v)) { info.provider = v }
     if (opt_json_bool2(cur, "capabilities", "tts") is .Some(v)) { info.tts_ready = v }
     if (opt_json_bool2(cur, "capabilities", "stt") is .Some(v)) { info.stt_ready = v }
     if (opt_json_bool2(cur, "capabilities", "translate") is .Some(v)) { info.translate_ready = v }
+    if (opt_json_bool2(cur, "capabilities", "llm") is .Some(v)) { info.llm_ready = v }
     if (opt_json_str2(cur, "gpu", "name") is .Some(v)) { info.gpu_name = v }
     if (opt_json_u64_2(cur, "gpu", "vram_used_mb") is .Some(v)) { info.vram_used_mb = v.to_i64() }
     if (opt_json_u64_2(cur, "gpu", "vram_total_mb") is .Some(v)) { info.vram_total_mb = v.to_i64() }
+    if (opt_json_i64(cur, "active_clients") is .Some(v)) { info.active_clients = v }
+    if (opt_json_i64(cur, "idle_seconds") is .Some(v)) { info.idle_seconds = v }
+    if (opt_json_bool(cur, "updates_pending") is .Some(v)) { info.updates_pending = v }
+    if (opt_json_i64(cur, "active_blends") is .Some(v)) { info.active_blends = v }
+    if (opt_json_i64(cur, "max_blends") is .Some(v)) { info.max_blends = v }
     info.loaded_families = opt_json_str_array(cur, "loaded_families")
+    info.allowed_tts_models = opt_json_str_array(cur, "allowed_tts_models")
     info.voices = opt_json_str_array(cur, "voices")
+
+    // Parse well-known model status keys from `models` object (TTS/STT/Translate)
+    let mobj_opt: Option<std.json.Cursor> = try { .Some(cur.field("models")?) } catch { _ => .None }
+    if (mobj_opt is .Some(mobj)) {
+        let known_keys: [str; 12] = [
+            "tts:kokoro", "tts:kokoro_intl", "tts:supertonic", "tts:kitten_mini", "tts:kitten_nano", "tts:piper",
+            "stt:whisper_turbo", "stt:whisper_small", "stt:whisper_base", "stt:whisper_tiny",
+            "translate:ollama", "translate:default",
+        ]
+        for k in known_keys {
+            if (parse_model_state_entry(mobj, k) is .Some(ms)) {
+                info.models.insert(k.clone(), ms)
+            }
+        }
+    }
     info
+}
+
+// =========================================================================
+// WaitForModel Status Evaluation & Polling Helper (pkg/remote/client.go)
+// =========================================================================
+
+@derive(Eq, Show)
+pub enum ModelWaitStatus {
+    Ready
+    Pending { status: str, progress_pct: i64 }
+    Failed(str)
+}
+
+/// Evaluates whether a requested model (`kind`, `id`) is ready, still loading/downloading, or failed
+/// from a `WorkerInfo` snapshot (mirrors Go `Client.WaitForModel`).
+pub fn check_model_wait_status(info: WorkerInfo, kind: str, id: str) -> ModelWaitStatus {
+    let key = model_key(kind, id)
+    if (info.models.lookup(key) is .Some(st)) {
+        let norm_s = std.text.ascii_lower_str(st.status.trim())
+        if (norm_s == MODEL_STATUS_READY) {
+            return .Ready
+        }
+        if (norm_s == MODEL_STATUS_ERROR) {
+            let msg = if (st.error.trim().is_empty()) { "model installation failed" } else { st.error.trim() }
+            return .Failed("remote ${kind} model '${id}' failed: ${msg}")
+        }
+        return .Pending { status: norm_s, progress_pct: st.progress_pct }
+    }
+    let norm_id = std.text.ascii_lower_str(id.trim())
+    if (info.state == "ready" && std.text.ascii_lower_str(kind.trim()) == MODEL_KIND_TTS) {
+        for fam in info.loaded_families {
+            if (std.text.ascii_lower_str(fam.trim()) == norm_id) {
+                return .Ready
+            }
+        }
+    }
+    if (info.state == "error" && info.models.len() == 0) {
+        return .Failed("remote server error: ${info.message}")
+    }
+    .Pending { status: info.state.clone(), progress_pct: 0 }
+}
+
+/// Polls `/v1/info` until the target model reaches `ready`, fails, or exceeds `max_polls`.
+pub fn wait_for_model(
+    base_url: str,
+    bearer_token: str,
+    kind: str,
+    id: str,
+    stop_flag: std.sync.Atomic<bool>,
+    max_polls: u64,
+    poll_interval_ms: i64,
+) -> Result<WorkerInfo, str> needs { http.Client, std.sys.Clock } {
+    let limit = if (max_polls == 0) { 1u64 } else { max_polls }
+    let delay = if (poll_interval_ms <= 0) { 1000 } else { poll_interval_ms }
+    let i: u64 = 0
+    while (i < limit && !stop_flag.load(.Relaxed)) {
+        let info_res: Result<WorkerInfo, str> = try {
+            .Ok(fetch_worker_info(base_url, bearer_token)?)
+        } catch {
+            _ => .Err("failed fetching /v1/info")
+        }
+        match (info_res) {
+            .Ok(info) => match (check_model_wait_status(info.clone(), kind, id)) {
+                .Ready => return .Ok(info)
+                .Failed(err_msg) => return .Err(err_msg)
+                .Pending { .. } => ()
+            }
+            .Err(e) => {
+                if (i + 1 >= limit) { return .Err(e) }
+            }
+        }
+        if (i + 1 < limit && !stop_flag.load(.Relaxed)) {
+            std.sys.Clock.sleep(std.time.millis(delay))
+        }
+        i += 1
+    }
+    .Err("timed out waiting for remote ${kind} model '${id}'")
 }
 
 pub fn normalize_base_url(raw: str) -> str {
@@ -280,7 +658,7 @@ pub fn synthesize_remote(call: RemoteTtsCall) -> SynthesizedPcm needs { http.Cli
     let url = "${normalize_base_url(call.base_url)}/v1/tts/synthesize"
     let req = match (call.blend) {
         .Some(b) => {
-            let vid = if (!b.id.is_empty()) { b.id.clone() } else { "blend_${b.voice_a}_${b.voice_b}" }
+            let vid = if (!b.id.is_empty()) { b.id.clone() } else { blend_content_id(b) }
             http.ClientRequest.post(url).with_json(SynthesizeRemoteBlendReq {
                 text: call.text.clone(), voice_id: vid, speed: call.speed, stream: false, blend: b.clone()
             })
@@ -350,6 +728,7 @@ pub fn translate_remote(call: RemoteTranslateCall) -> RemoteTranslateResp needs 
         text: call.text.clone()
         source_lang: call.source_lang.clone()
         target_lang: call.target_lang.clone()
+        target_langs: call.target_langs.clone()
         force_translate: call.force_translate
     }
     let req = http.ClientRequest.post(url).with_json(payload)
@@ -360,6 +739,28 @@ pub fn translate_remote(call: RemoteTranslateCall) -> RemoteTranslateResp needs 
     }
     let resp = http.Client.execute(authed)?.filter_status_ok()?
     resp.json<RemoteTranslateResp>()?
+}
+
+pub fn translate_multi_remote(
+    base_url: str,
+    bearer_token: str,
+    text: str,
+    source_lang: str,
+    target_langs: [str],
+    force_translate: bool,
+) -> RemoteTranslateResp needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let tl: Vec<str> = []
+    for l in target_langs { tl.push(l.clone()) }
+    let primary = if (tl.len() > 0) { tl[0].clone() } else { "en" }
+    translate_remote(RemoteTranslateCall {
+        base_url: base_url.clone()
+        bearer_token: bearer_token.clone()
+        text: text.clone()
+        source_lang: source_lang.clone()
+        target_lang: primary
+        target_langs: tl
+        force_translate: force_translate
+    })?
 }
 
 @derive(Eq, Show)
@@ -492,8 +893,21 @@ test "circuit breaker opens after threshold and recovers after cooldown" {
     assert cb.allow(10400)
 }
 
-test "remote worker health and summarize via http.Client.Stub" {
-    provide { http.Client.Stub(.empty()) } {
+test "blend_content_id matches deterministic collision-free SHA-256 format" {
+    let a = CustomVoiceBlend { family: "kokoro", voice_a: "af_bella", voice_b: "bm_george", weight_b: 0.35, gender: "f" }
+    let a2 = CustomVoiceBlend { family: "kokoro", voice_a: "AF_BELLA", voice_b: "BM_GEORGE", weight_b: 0.35, gender: "F", name: "Different Name" }
+    let b = CustomVoiceBlend { family: "kokoro", voice_a: "af_bella", voice_b: "bm_george", weight_b: 0.65, gender: "f" }
+    let st = CustomVoiceBlend { family: "supertonic", voice_a: "supertonic:f1", voice_b: "supertonic:m1", weight_b: 0.5 }
+
+    let id_a = blend_content_id(a)
+    assert id_a.starts_with("kokoro_blend:h_") && id_a.len() == 27
+    assert id_a == blend_content_id(a2)
+    assert id_a != blend_content_id(b)
+    assert blend_content_id(st).starts_with("supertonic_blend:h_")
+}
+
+test "remote worker health, /v1/llm/chat, wait_for_model, multi-target translate, and lease heartbeat" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/health", 200, "{\"ok\":true,\"tts_models\":[\"kokoro\"],\"stt_ready\":true,\"ollama_ready\":true,\"vram_free_mb\":8192}")
         let h = fetch_worker_health("https://gpu.lan")?
         assert h.ok && h.stt_ready && h.vram_free_mb == 8192
@@ -504,6 +918,46 @@ test "remote worker health and summarize via http.Client.Stub" {
             messages: ["alice: gg", "bob: awesome stream"]
         })?
         assert s.summary == "Great stream today!"
+
+        http.ClientStubCtrl.on_post("/v1/llm/chat", 200, "{\"content\":\"Stream recap ready!\",\"model\":\"gemma4:12b\",\"provider\":\"ollama\",\"eval_tokens\":42}")
+        let chat = llm_chat_remote("https://gpu.lan", "tok-123", "client-abc", LlmChatRequest {
+            messages: [LlmChatMessage { role: "user", content: "Summarize chat" }]
+            priority: "low"
+        })?
+        assert chat.content == "Stream recap ready!" && chat.eval_tokens == 42
+
+        // WaitForModel status evaluation & polling
+        let info_json = """
+{"state":"ready","version":"0.8.0","capabilities":{"tts":true,"stt":true,"translate":true,"llm":true},"active_clients":1,"models":{"tts:supertonic":{"kind":"tts","id":"supertonic","status":"ready","progress_pct":100,"loaded":true},"stt:whisper_turbo":{"kind":"stt","id":"whisper_turbo","status":"downloading","progress_pct":45,"loaded":false},"tts:piper":{"kind":"tts","id":"piper","status":"error","error":"disk full"}}}
+"""
+        let wi = parse_worker_info_json(std.bytes.of_str(info_json).view_of())
+        assert wi.llm_ready && wi.active_clients == 1 && wi.version == "0.8.0"
+        assert check_model_wait_status(wi.clone(), MODEL_KIND_TTS, "supertonic") == .Ready
+        assert check_model_wait_status(wi.clone(), MODEL_KIND_STT, "whisper_turbo") == .Pending { status: "downloading", progress_pct: 45 }
+        assert check_model_wait_status(wi.clone(), MODEL_KIND_TTS, "piper") is .Failed(_)
+
+        http.ClientStubCtrl.on_get("/v1/info", 200, info_json)
+        let stop = std.sync.Atomic.new<bool>(false)
+        assert wait_for_model("http://gpu.lan:8770", "", MODEL_KIND_TTS, "supertonic", stop, 3, 10) is .Ok(_)
+
+        // Multi-target translate payload
+        http.ClientStubCtrl.on_post("/v1/translate", 200, "{\"translated_text\":\"Hello\",\"source_lang\":\"es\",\"provider\":\"ollama\",\"translations\":{\"en\":\"Hello\",\"ja\":\"こんにちは\"}}")
+        let mt = translate_multi_remote("http://gpu.lan:8770", "", "Hola", "es", ["en", "ja"], true)?
+        assert mt.translations.lookup("en") == .Some("Hello")
+        assert mt.translations.lookup("ja") == .Some("こんにちは")
+
+        // Client lease heartbeat & disconnect
+        http.ClientStubCtrl.on_post("/v1/client/heartbeat", 200, "{\"ok\":true}")
+        http.ClientStubCtrl.on_post("/v1/client/disconnect", 200, "{\"ok\":true}")
+        http.ClientStubCtrl.on_get("/v1/health", 200, "{\"ok\":true}")
+        let lease = ClientLeaseState.new("tc-client-1")
+        assert lease.is_due(1000)
+        assert send_client_heartbeat("http://gpu.lan:8770", "", lease.client_id)
+        lease.record_ok(1000)
+        assert !lease.is_due(10000)
+        assert lease.is_due(16000)
+        assert check_worker_health_v1("http://gpu.lan:8770", "", lease.client_id)
+        assert send_client_disconnect("http://gpu.lan:8770", "", lease.client_id)
     }
 }
 
@@ -515,6 +969,7 @@ test "remote worker /v1/info, /v1/tts/synthesize pcm frame, and /v1/translate" {
     assert decoded.samples.len() == 4
     assert decoded.samples[1] == 0.5
     assert decoded.samples[2] == -0.5
+    assert encode_pcm16_le(pcm_in.view_of()).len() == 8
 
     let info_json = """
 {"state":"ready","message":"Ready","provider":"TTS: Kokoro-82M (cuda)","capabilities":{"tts":true,"stt":true,"translate":true},"gpu":{"name":"RTX 2070 SUPER","vram_used_mb":5632,"vram_total_mb":8192},"loaded_families":["kokoro","supertonic"],"voices":["af_heart","bm_george","supertonic:f1"]}

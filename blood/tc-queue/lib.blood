@@ -1,14 +1,50 @@
 namespace tc_queue
 
 // Two-tier priority speech queue (Paid/Events prio 0 vs. Chat prio 1) with D30 30s staleness TTL,
-// fast catchup (1.3x above threshold), pause, mic-gate pause, and panic mute with monotonic epoch.
+// D29 moderation cancellation (cancel_message, cancel_user, cancel_all_for_platform),
+// terminal item outcome reporting, secondary OutputID routing field, fast catchup (1.3x),
+// pause, mic-gate pause, and panic mute with monotonic epoch.
 // Verified with deterministic unit tests AND a pkg/verify finite-state model check.
+
+@derive(Copy, Eq, Show)
+pub enum ItemOutcome {
+    Spoken
+    DroppedStale
+    DroppedPanic
+    DroppedModeration
+    Skipped
+    TtsDisabled
+    ErrorTts
+}
+
+pub fn ItemOutcome.as_str(o: ItemOutcome) -> str {
+    match (o) {
+        .Spoken => "spoken"
+        .DroppedStale => "dropped_stale"
+        .DroppedPanic => "dropped_panic"
+        .DroppedModeration => "dropped_moderation"
+        .Skipped => "skipped"
+        .TtsDisabled => "tts_disabled"
+        .ErrorTts => "error_tts"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SpeechOutcome {
+    pub item_id: str
+    pub platform: str = ""
+    pub user: str = ""
+    pub spoken: bool = false
+    pub outcome: ItemOutcome = .Spoken
+    pub detail: str = ""
+}
 
 @derive(Eq, Show)
 pub struct SpeechItem {
     pub id: str
     pub platform: str = ""
     pub user: str = ""
+    pub user_id: str = ""
     pub text: str
     pub spoken_prefix: str = ""
     pub clean_body: str = ""
@@ -18,12 +54,18 @@ pub struct SpeechItem {
     pub enqueued_at_ms: i64 = 0
     pub priority: i64 = 1 // 0 = High (Paid/Events), 1 = Normal (Chat)
     pub is_paid_event: bool = false
+    pub output_id: str = "" // Optional named AudioConfig.Outputs ID (empty = primary device)
 }
 
 @derive(Eq, Show)
 pub struct SpeechQueue {
     pub events: Vec<SpeechItem> = []
     pub chat: Vec<SpeechItem> = []
+    pub active_item: Option<SpeechItem> = .None
+    pub active_aborted: bool = false
+    pub active_abort_outcome: Option<ItemOutcome> = .None
+    pub active_abort_detail: str = ""
+    pub outcomes: Vec<SpeechOutcome> = []
     pub paused: bool = false
     pub mic_paused: bool = false
     pub panicked: bool = false
@@ -33,6 +75,7 @@ pub struct SpeechQueue {
     pub catchup_speed: f32 = 1.3
     pub dropped_stale: u64 = 0
     pub dropped_stale_paid: u64 = 0
+    pub dropped_moderation: u64 = 0
 }
 
 pub fn SpeechQueue.new(cfg: tc_config.QueueConfig) -> SpeechQueue {
@@ -46,12 +89,30 @@ pub fn SpeechQueue.new(cfg: tc_config.QueueConfig) -> SpeechQueue {
     }
 }
 
+fn push_outcome(mut q: SpeechQueue, item: SpeechItem, spoken: bool, outcome: ItemOutcome, detail: str) {
+    q.outcomes.push(SpeechOutcome {
+        item_id: item.id.clone()
+        platform: item.platform.clone()
+        user: item.user.clone()
+        spoken: spoken
+        outcome: outcome
+        detail: detail.clone()
+    })
+}
+
+pub fn SpeechQueue.drain_outcomes(mut q: SpeechQueue) -> Vec<SpeechOutcome> {
+    let out = std.mem.take(mut q.outcomes)
+    q.outcomes = []
+    out
+}
+
 pub fn SpeechQueue.depth(q: SpeechQueue) -> u64 {
     q.events.len() + q.chat.len()
 }
 
 pub fn SpeechQueue.enqueue(mut q: SpeechQueue, move item: SpeechItem) -> bool {
     if (q.panicked) {
+        push_outcome(mut q, item, false, .DroppedPanic, "Dropped while Emergency Panic Mute active")
         return false
     }
     if (item.priority == 0 || item.is_paid_event) {
@@ -65,8 +126,19 @@ pub fn SpeechQueue.enqueue(mut q: SpeechQueue, move item: SpeechItem) -> bool {
 pub fn SpeechQueue.panic_mute(mut q: SpeechQueue) {
     q.panicked = true
     q.panic_epoch += 1
+    for it in q.events {
+        push_outcome(mut q, it, false, .DroppedPanic, "Flushed by Emergency Panic Mute")
+    }
+    for it in q.chat {
+        push_outcome(mut q, it, false, .DroppedPanic, "Flushed by Emergency Panic Mute")
+    }
     q.events.clear()
     q.chat.clear()
+    if (q.active_item is .Some(_)) {
+        q.active_aborted = true
+        q.active_abort_outcome = .Some(.DroppedPanic)
+        q.active_abort_detail = "Aborted by Emergency Panic Mute"
+    }
 }
 
 pub fn SpeechQueue.clear_panic(mut q: SpeechQueue) {
@@ -81,12 +153,180 @@ pub fn SpeechQueue.set_mic_paused(mut q: SpeechQueue, mic_paused: bool) {
     q.mic_paused = mic_paused
 }
 
+pub fn SpeechQueue.begin_active(mut q: SpeechQueue, item: SpeechItem) {
+    q.active_item = .Some(item.clone())
+    q.active_aborted = false
+    q.active_abort_outcome = .None
+    q.active_abort_detail = ""
+}
+
+pub fn SpeechQueue.finish_active(mut q: SpeechQueue, spoken: bool, fallback_outcome: ItemOutcome, detail: str) -> Option<SpeechOutcome> {
+    let .Some(item) = q.active_item.clone() else { return .None }
+    let outcome: ItemOutcome = if (q.active_aborted) {
+        q.active_abort_outcome ?? fallback_outcome
+    } else if (spoken) {
+        ItemOutcome.Spoken
+    } else {
+        fallback_outcome
+    }
+    let eff_detail = if (q.active_aborted && !q.active_abort_detail.is_empty()) {
+        q.active_abort_detail.clone()
+    } else {
+        detail.clone()
+    }
+    let rec = SpeechOutcome {
+        item_id: item.id.clone()
+        platform: item.platform.clone()
+        user: item.user.clone()
+        spoken: spoken && !q.active_aborted
+        outcome: outcome
+        detail: eff_detail
+    }
+    q.outcomes.push(rec.clone())
+    q.active_item = .None
+    q.active_aborted = false
+    q.active_abort_outcome = .None
+    q.active_abort_detail = ""
+    .Some(rec)
+}
+
 pub fn SpeechQueue.effective_speed(q: SpeechQueue, base_speed: f32) -> f32 {
     if (q.depth().to_i64() > q.catchup_threshold) {
         if (base_speed > q.catchup_speed) { base_speed } else { q.catchup_speed }
     } else {
         base_speed
     }
+}
+
+fn eq_ci(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a.trim()) == std.text.ascii_lower_str(b.trim())
+}
+
+fn matches_user(item: SpeechItem, platform: str, target_user: str) -> bool {
+    if (!platform.trim().is_empty() && !eq_ci(item.platform, platform)) {
+        return false
+    }
+    (!item.user_id.trim().is_empty() && eq_ci(item.user_id, target_user)) ||
+        (!item.user.trim().is_empty() && eq_ci(item.user, target_user))
+}
+
+/// D29 Moderation Sync: cancels a single message by ID across queued tiers and flags active playback abort.
+/// Returns (aborted_active, removed_count).
+pub fn SpeechQueue.cancel_message(mut q: SpeechQueue, target_message_id: str) -> (bool, u64) {
+    let tid = target_message_id.trim()
+    if (tid.is_empty()) { return (false, 0) }
+    let aborted_active = false
+    if (q.active_item is .Some(act)) {
+        if (act.id == tid) {
+            q.active_aborted = true
+            q.active_abort_outcome = .Some(.DroppedModeration)
+            q.active_abort_detail = "Cancelled by message deletion"
+            aborted_active = true
+        }
+    }
+    let removed: u64 = 0
+    let kept_ev: Vec<SpeechItem> = []
+    for it in q.events {
+        if (it.id == tid) {
+            push_outcome(mut q, it, false, .DroppedModeration, "Removed from queue by message deletion")
+            removed += 1
+        } else {
+            kept_ev.push(it.clone())
+        }
+    }
+    q.events = kept_ev
+
+    let kept_ch: Vec<SpeechItem> = []
+    for it in q.chat {
+        if (it.id == tid) {
+            push_outcome(mut q, it, false, .DroppedModeration, "Removed from queue by message deletion")
+            removed += 1
+        } else {
+            kept_ch.push(it.clone())
+        }
+    }
+    q.chat = kept_ch
+    q.dropped_moderation += removed
+    (aborted_active, removed)
+}
+
+/// D29 Moderation Sync: cancels all queued items from a user (matching user_id or user login)
+/// on `platform` and flags active playback abort if that user is currently speaking.
+pub fn SpeechQueue.cancel_user(mut q: SpeechQueue, platform: str, target_user: str) -> (bool, u64) {
+    let tu = target_user.trim()
+    if (tu.is_empty()) { return (false, 0) }
+    let aborted_active = false
+    if (q.active_item is .Some(act)) {
+        if (matches_user(act, platform, tu)) {
+            q.active_aborted = true
+            q.active_abort_outcome = .Some(.DroppedModeration)
+            q.active_abort_detail = "Cancelled by user ban/timeout"
+            aborted_active = true
+        }
+    }
+    let removed: u64 = 0
+    let kept_ev: Vec<SpeechItem> = []
+    for it in q.events {
+        if (matches_user(it, platform, tu)) {
+            push_outcome(mut q, it, false, .DroppedModeration, "Removed from queue by user ban/timeout")
+            removed += 1
+        } else {
+            kept_ev.push(it.clone())
+        }
+    }
+    q.events = kept_ev
+
+    let kept_ch: Vec<SpeechItem> = []
+    for it in q.chat {
+        if (matches_user(it, platform, tu)) {
+            push_outcome(mut q, it, false, .DroppedModeration, "Removed from queue by user ban/timeout")
+            removed += 1
+        } else {
+            kept_ch.push(it.clone())
+        }
+    }
+    q.chat = kept_ch
+    q.dropped_moderation += removed
+    (aborted_active, removed)
+}
+
+/// D29 Moderation Sync: cancels all queued items for a platform (e.g. clear_chat) and flags active abort.
+pub fn SpeechQueue.cancel_all_for_platform(mut q: SpeechQueue, platform: str) -> (bool, u64) {
+    let plat = platform.trim()
+    if (plat.is_empty()) { return (false, 0) }
+    let aborted_active = false
+    if (q.active_item is .Some(act)) {
+        if (eq_ci(act.platform, plat)) {
+            q.active_aborted = true
+            q.active_abort_outcome = .Some(.DroppedModeration)
+            q.active_abort_detail = "Cancelled by platform clear_chat"
+            aborted_active = true
+        }
+    }
+    let removed: u64 = 0
+    let kept_ev: Vec<SpeechItem> = []
+    for it in q.events {
+        if (eq_ci(it.platform, plat)) {
+            push_outcome(mut q, it, false, .DroppedModeration, "Removed from queue by platform clear_chat")
+            removed += 1
+        } else {
+            kept_ev.push(it.clone())
+        }
+    }
+    q.events = kept_ev
+
+    let kept_ch: Vec<SpeechItem> = []
+    for it in q.chat {
+        if (eq_ci(it.platform, plat)) {
+            push_outcome(mut q, it, false, .DroppedModeration, "Removed from queue by platform clear_chat")
+            removed += 1
+        } else {
+            kept_ch.push(it.clone())
+        }
+    }
+    q.chat = kept_ch
+    q.dropped_moderation += removed
+    (aborted_active, removed)
 }
 
 fn pop_front(mut xs: Vec<SpeechItem>) -> Option<SpeechItem> {
@@ -105,7 +345,7 @@ fn pop_front(mut xs: Vec<SpeechItem>) -> Option<SpeechItem> {
 // Dequeues the next ready speech item at now_ms.
 // - Never dequeues when paused, mic_paused, or panicked.
 // - Always prioritizes Priority 0 paid/event items and NEVER drops them for staleness (D30).
-// - Drops Priority 1 normal chat items older than max_age_ms.
+// - Drops Priority 1 normal chat items older than max_age_ms and records .DroppedStale outcome.
 pub fn SpeechQueue.dequeue_next(mut q: SpeechQueue, now_ms: i64) -> Option<SpeechItem> {
     if (q.paused || q.mic_paused || q.panicked) {
         return .None
@@ -122,6 +362,7 @@ pub fn SpeechQueue.dequeue_next(mut q: SpeechQueue, now_ms: i64) -> Option<Speec
             if (item.is_paid_event) {
                 q.dropped_stale_paid += 1
             }
+            push_outcome(mut q, item, false, .DroppedStale, "Dropped stale chat message past TTL")
             continue
         }
         return .Some(item)
@@ -268,23 +509,59 @@ test "d30 staleness drops old chat but never drops paid events" {
         enqueued_at_ms: 25000
         priority: 1
         is_paid_event: false
+        output_id: "obs_alerts"
     })
 
-    // At t = 35_000 ms, priority-0 sub arrives first even though it is 35s old.
     let .Some(first) = q.dequeue_next(35000) else {
         assert false
         return
     }
     assert first.id == "sub-old"
 
-    // Next, stale chat (35s > 30s) is dropped and fresh chat (10s <= 30s) is returned.
     let .Some(second) = q.dequeue_next(35000) else {
         assert false
         return
     }
     assert second.id == "chat-fresh"
+    assert second.output_id == "obs_alerts"
     assert q.dropped_stale == 1
     assert q.dropped_stale_paid == 0
+
+    let outs = q.drain_outcomes()
+    assert outs.len() == 1
+    assert outs[0].outcome == .DroppedStale && outs[0].outcome.as_str() == "dropped_stale"
+}
+
+test "d29 moderation cancellation removes queued items, aborts active speech, and records outcomes" {
+    let q = SpeechQueue.new(tc_config.QueueConfig {})
+    let _ = q.enqueue(SpeechItem { id: "m1", platform: "twitch", user: "troll", user_id: "u1", text: "bad 1", voice_id: "af_bella" })
+    let _ = q.enqueue(SpeechItem { id: "m2", platform: "twitch", user: "troll", user_id: "u1", text: "bad 2", voice_id: "af_bella" })
+    let _ = q.enqueue(SpeechItem { id: "m3", platform: "twitch", user: "alice", user_id: "u2", text: "hi", voice_id: "af_bella" })
+    let _ = q.enqueue(SpeechItem { id: "m4", platform: "youtube", user: "bob", user_id: "u3", text: "yo", voice_id: "af_bella" })
+
+    // Simulate m1 currently playing
+    let .Some(active) = q.dequeue_next(1000) else { assert false; return }
+    q.begin_active(active)
+
+    // Cancel single message m3
+    let (ab1, rem1) = q.cancel_message("m3")
+    assert !ab1 && rem1 == 1
+    assert q.depth() == 2
+
+    // Cancel user u1 ("troll") on twitch -> aborts active m1 AND removes queued m2
+    let (ab2, rem2) = q.cancel_user("twitch", "u1")
+    assert ab2 && rem2 == 1
+    assert q.active_aborted
+    let .Some(fin) = q.finish_active(false, .Spoken, "") else { assert false; return }
+    assert fin.outcome == .DroppedModeration && !fin.spoken
+
+    // Cancel all for youtube removes m4
+    let (ab3, rem3) = q.cancel_all_for_platform("youtube")
+    assert !ab3 && rem3 == 1
+    assert q.depth() == 0
+    assert q.dropped_moderation == 3
+    let outs = q.drain_outcomes()
+    assert outs.len() == 4
 }
 
 test "fast catchup, panic mute, pause, and mic gate" {

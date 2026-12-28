@@ -1,7 +1,11 @@
 namespace tc_translate
 
-// Direct translation providers (Ollama, DeepL, Google Cloud v2, LibreTranslate)
+// Direct translation providers (MyMemory Free default, DeepL, Google Cloud v2 with HTML entity
+// unescaping, LibreTranslate, Ollama 2-line structured /v1/chat/completions prompt)
 // + frequency-gated 2-tier disk JSON cache (L1 bounded LRU + L2 promoted on count >= 2).
+
+pub const DEFAULT_MYMEMORY_URL: str = "https://api.mymemory.translated.net/get"
+pub const DEFAULT_OLLAMA_URL: str = "http://localhost:11434"
 
 @derive(std.Json, Eq, Show)
 pub struct PersistedTransCache {
@@ -80,6 +84,94 @@ pub fn TwoTierTranslationCache.save_disk(c: TwoTierTranslationCache, path: str) 
 }
 
 // =========================================================================
+// HTML Entity Unescaping & URL Query Encoding
+// =========================================================================
+
+fn parse_hex_u32(s: str) -> Option<u32> {
+    if (s.is_empty() || s.len() > 6) { return .None }
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u32 = if (b >= '0' && b <= '9') { (b - '0').to_u32() }
+        else if (b >= 'a' && b <= 'f') { (b - 'a' + 10).to_u32() }
+        else if (b >= 'A' && b <= 'F') { (b - 'A' + 10).to_u32() }
+        else { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+/// Unescapes standard HTML entities (&amp;, &lt;, &gt;, &quot;, &#39;, &apos;, &#NNN;, &#xNN;)
+/// returned by Google Cloud Translation v2 and MyMemory.
+pub fn html_unescape(s: str) -> str {
+    if (!s.contains("&")) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while (i < n) {
+        if (s.byte(i) == '&') {
+            let semi: Option<u64> = .None
+            let limit = std.num.min<u64>(n, i + 12)
+            for j in (i + 1)..limit {
+                if (s.byte(j) == ';') { semi = .Some(j); break }
+                if (s.byte(j) == '&' || s.byte(j) == ' ') { break }
+            }
+            if (semi is .Some(si)) {
+                let ent = s[i + 1..si].clone()
+                if (ent == "amp") { out.push_byte('&'); i = si + 1; continue }
+                if (ent == "lt") { out.push_byte('<'); i = si + 1; continue }
+                if (ent == "gt") { out.push_byte('>'); i = si + 1; continue }
+                if (ent == "quot") { out.push_byte('"'); i = si + 1; continue }
+                if (ent == "apos") { out.push_byte('\''); i = si + 1; continue }
+                if (ent == "nbsp") { out.push_byte(' '); i = si + 1; continue }
+                if (ent.starts_with("#x") || ent.starts_with("#X")) {
+                    if (parse_hex_u32(ent[2..ent.len()].clone()) is .Some(cp)) {
+                        if (cp > 0 && cp <= 0x10FFFFu32) {
+                            push_cp_tr(mut out, cp)
+                            i = si + 1
+                            continue
+                        }
+                    }
+                } else if (ent.starts_with("#")) {
+                    let dec: Option<u64> = try { .Some(std.num.parse_u64(ent[1..ent.len()])?) } catch { _ => .None }
+                    if (dec is .Some(dv)) {
+                        if (dv > 0 && dv <= 0x10FFFFu64) {
+                            push_cp_tr(mut out, dv.to_u32())
+                            i = si + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn hex_upper(v: u8) -> u8 {
+    if (v < 10u8) { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+pub fn url_encode_query(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if (safe) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4))
+            out.push_byte(hex_upper(b & 0x0Fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// =========================================================================
 // Direct Provider Clients
 // =========================================================================
 
@@ -106,9 +198,9 @@ struct LibreReq {
 }
 
 @derive(std.Json, Eq, Show)
-struct OllamaMsg {
-    role: str
-    content: str
+pub struct OllamaMsg {
+    pub role: str
+    pub content: str
 }
 
 @derive(std.Json, Eq, Show)
@@ -118,14 +210,154 @@ struct OllamaChatReq {
     stream: bool = false
 }
 
+@derive(std.Json, Eq, Show)
+struct OpenAIChatReq {
+    model: str
+    messages: Vec<OllamaMsg>
+    temperature: f64 = 0.0
+    stream: bool = false
+    reasoning_effort: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OllamaFewShotExample {
+    pub user: str
+    pub assistant: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OllamaPromptConfig {
+    pub system_prompt: str = ""
+    pub force_system_prompt: str = ""
+    pub few_shot: Vec<OllamaFewShotExample> = []
+    pub temperature: f64 = 0.0
+    pub reasoning_effort: str = "none"
+}
+
 fn json_str_field(cur: std.json.Cursor, key: str) -> Option<str> {
     try { .Some(cur.field(key)?.as_str()?) } catch { _ => .None }
 }
+
+fn json_bool_field(cur: std.json.Cursor, key: str) -> bool {
+    try { cur.field(key)?.as_bool()? } catch { _ => false }
+}
+
+fn json_i64_field(cur: std.json.Cursor, key: str) -> i64 {
+    try { cur.field(key)?.as_i64()? } catch { _ => 0 }
+}
+
+// -------------------------------------------------------------------------
+// MyMemory Free Default Provider (pkg/translate/mymemory.go)
+// -------------------------------------------------------------------------
+
+pub fn build_mymemory_url(
+    base_url: str,
+    text: str,
+    source_lang: str,
+    target_lang: str,
+    contact_email: str,
+    api_key: str,
+) -> str {
+    let base = if (base_url.trim().is_empty()) { DEFAULT_MYMEMORY_URL } else { base_url.trim() }
+    let src = normalize_lang_code(source_lang)
+    let tgt = normalize_lang_code(target_lang)
+    let url = "${base}?q=${url_encode_query(text)}&langpair=${url_encode_query("${src}|${tgt}")}"
+    if (!contact_email.trim().is_empty()) {
+        url = "${url}&de=${url_encode_query(contact_email.trim())}"
+    }
+    if (!api_key.trim().is_empty()) {
+        url = "${url}&key=${url_encode_query(api_key.trim())}"
+    }
+    url
+}
+
+/// Parses a MyMemory JSON payload, returning `.Ok(unescaped_text)` or `.Err((is_hard_quota, err_msg))`.
+pub fn parse_mymemory_response(raw_body: str) -> Result<str, (bool, str)> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
+    if (json_bool_field(cur, "quotaFinished")) {
+        return .Err((true, "daily MyMemory free quota reached"))
+    }
+    let details = (json_str_field(cur, "responseDetails") ?? "").trim()
+    let status_num = json_i64_field(cur, "responseStatus")
+    if (!details.is_empty() && std.text.ascii_lower_str(details) != "ok" && status_num != 0 && status_num != 200) {
+        return .Err((status_num == 429, "mymemory error (${status_num}): ${details}"))
+    }
+    let raw_t = try {
+        cur.field("responseData")?.field("translatedText")?.as_str()?
+    } catch {
+        _ => return .Err((false, "mymemory invalid JSON"))
+    }
+    let translated = html_unescape(raw_t).trim()
+    if (translated.is_empty()) {
+        return .Err((false, "mymemory returned empty translation"))
+    }
+    .Ok(translated)
+}
+
+/// Free default MyMemory translation over TLS (`https://api.mymemory.translated.net/get`).
+pub fn translate_mymemory(
+    text: str,
+    source_lang: str,
+    target_lang: str,
+    contact_email: str,
+    api_key: str,
+) -> Result<str, str> needs { tc_tls.TlsSys } {
+    let src = normalize_lang_code(source_lang)
+    let tgt = normalize_lang_code(target_lang)
+    let eff_src = if (src.is_empty() || src == "auto") { detect_language(text).lang } else { src }
+    if (eff_src.is_empty() || eff_src == tgt) { return .Ok("") }
+    let url = build_mymemory_url(DEFAULT_MYMEMORY_URL, text, eff_src, tgt, contact_email, api_key)
+    let hdrs = "User-Agent: TownCrier-TTS/1.0 (https://github.com/mrpoundsign/TownCrier)\r\n"
+    let resp = match (tc_tls.https_request("GET", url, hdrs, "", 10000)) {
+        .Ok(r) => r
+        .Err(e) => return .Err("MyMemory error: ${e}")
+    }
+    if (resp.status != 200) { return .Err("MyMemory HTTP ${resp.status}") }
+    match (parse_mymemory_response(resp.body)) {
+        .Ok(t) => .Ok(t)
+        .Err((_, msg)) => .Err(msg)
+    }
+}
+
+/// MyMemory translation over `http.Client` (supports custom endpoints & offline `http.Client.Stub` tests).
+pub fn translate_mymemory_http(
+    base_url: str,
+    text: str,
+    source_lang: str,
+    target_lang: str,
+    contact_email: str,
+    api_key: str,
+) -> Result<str, str> needs { http.Client } {
+    let src = normalize_lang_code(source_lang)
+    let tgt = normalize_lang_code(target_lang)
+    let eff_src = if (src.is_empty() || src == "auto") { detect_language(text).lang } else { src }
+    if (eff_src.is_empty() || eff_src == tgt) { return .Ok("") }
+    let url = build_mymemory_url(base_url, text, eff_src, tgt, contact_email, api_key)
+    let raw_body = try {
+        let req = http.ClientRequest.get(url)
+        let r = http.Client.execute(req)?.filter_status_ok()?
+        r.text()?
+    } catch {
+        _ => return .Err("MyMemory HTTP error")
+    }
+    match (parse_mymemory_response(raw_body)) {
+        .Ok(t) => .Ok(t)
+        .Err((_, msg)) => .Err(msg)
+    }
+}
+
+// -------------------------------------------------------------------------
+// DeepL API v2 (auto-selects free vs pro endpoint + tl/hi skip guard)
+// -------------------------------------------------------------------------
 
 /// DeepL API v2 (auto-selects free vs pro endpoint from `:fx` key suffix).
 pub fn translate_deepl(api_key: str, text: str, target_lang: str) -> Result<str, str> needs { tc_tls.TlsSys } {
     let key = api_key.trim()
     if (key.is_empty()) { return .Err("missing DeepL API key") }
+    let tgt_norm = normalize_lang_code(target_lang)
+    if (tgt_norm == "tl" || tgt_norm == "hi") {
+        return .Err("DeepL does not support target language '${tgt_norm}'")
+    }
     let url = if (std.text.ascii_lower_str(key).ends_with(":fx")) {
         "https://api-free.deepl.com/v2/translate"
     } else {
@@ -152,7 +384,11 @@ pub fn translate_deepl(api_key: str, text: str, target_lang: str) -> Result<str,
     if (parsed.trim().is_empty()) { .Err("DeepL empty translation") } else { .Ok(parsed.trim()) }
 }
 
-/// Google Cloud Translation v2 API.
+// -------------------------------------------------------------------------
+// Google Cloud Translation v2 API (with HTML entity unescaping)
+// -------------------------------------------------------------------------
+
+/// Google Cloud Translation v2 API (with HTML entity unescaping on response text).
 pub fn translate_google(api_key: str, text: str, target_lang: str) -> Result<str, str> needs { tc_tls.TlsSys } {
     let key = api_key.trim()
     if (key.is_empty()) { return .Err("missing Google Cloud API key") }
@@ -176,10 +412,14 @@ pub fn translate_google(api_key: str, text: str, target_lang: str) -> Result<str
     } catch {
         _ => return .Err("Google Translate invalid JSON")
     }
-    if (parsed.trim().is_empty()) { .Err("Google Translate empty translation") } else { .Ok(parsed.trim()) }
+    let clean = html_unescape(parsed).trim()
+    if (clean.is_empty()) { .Err("Google Translate empty translation") } else { .Ok(clean) }
 }
 
-/// LibreTranslate endpoint (`POST /translate`).
+// -------------------------------------------------------------------------
+// LibreTranslate (`POST /translate`)
+// -------------------------------------------------------------------------
+
 pub fn translate_libretranslate(endpoint: str, api_key: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client, tc_tls.TlsSys } {
     let base = endpoint.trim()
     if (base.is_empty()) { return .Err("missing LibreTranslate URL") }
@@ -220,7 +460,274 @@ pub fn translate_libretranslate(endpoint: str, api_key: str, text: str, target_l
     if (parsed.trim().is_empty()) { .Err("LibreTranslate empty translation") } else { .Ok(parsed.trim()) }
 }
 
-/// Ollama direct `/api/chat` translation using TownCrier's livestream TTS prompt.
+// -------------------------------------------------------------------------
+// Ollama 2-Line Structured `/v1/chat/completions` Prompt (pkg/translate/ollama.go)
+// -------------------------------------------------------------------------
+
+pub fn ollama_chat_completions_url(endpoint: str) -> str {
+    let base = endpoint.trim()
+    let trimmed = if (base.is_empty()) {
+        DEFAULT_OLLAMA_URL
+    } else if (base.ends_with("/")) {
+        base[0..base.len() - 1].clone()
+    } else {
+        base
+    }
+    if (trimmed.ends_with("/v1/chat/completions")) { return trimmed }
+    if (trimmed.ends_with("/v1")) { return "${trimmed}/chat/completions" }
+    "${trimmed}/v1/chat/completions"
+}
+
+fn default_target_laugh_examples(target_code: str) -> str {
+    if (target_code == "es") { "'jaja'/'jajaja'" } else { "'haha'/'hahaha'" }
+}
+
+fn replace_prompt_vars(tmpl: str, target_name: str, target_code: str) -> str {
+    let laugh = default_target_laugh_examples(target_code)
+    tmpl.replace("{{target_name}}", target_name)
+        .replace("{{target_lang}}", target_code)
+        .replace("{{target_laugh}}", laugh)
+}
+
+fn default_ollama_few_shot(target_code: str) -> Vec<OllamaFewShotExample> {
+    if (target_code == "en") {
+        return [
+            OllamaFewShotExample { user: "bruh lol nice clutch", assistant: "LANG: en\nOUT: SKIP" }
+            OllamaFewShotExample { user: "PixelKnight77", assistant: "LANG: none\nOUT: SKIP" }
+            OllamaFewShotExample { user: "ptdr quel move", assistant: "LANG: fr\nOUT: Hahaha, what a play!" }
+            OllamaFewShotExample { user: "まじでそれな", assistant: "LANG: ja\nOUT: Seriously, right?" }
+            OllamaFewShotExample { user: "Привет", assistant: "LANG: ru\nOUT: Hi!" }
+            OllamaFewShotExample { user: "¿Qué tal todo hoy?", assistant: "LANG: es\nOUT: How is everything today?" }
+        ]
+    }
+    if (target_code == "es") {
+        return [
+            OllamaFewShotExample { user: "buena esa amigo", assistant: "LANG: es\nOUT: SKIP" }
+            OllamaFewShotExample { user: "PixelKnight77", assistant: "LANG: none\nOUT: SKIP" }
+            OllamaFewShotExample { user: "How is everything today?", assistant: "LANG: en\nOUT: ¿Cómo está todo hoy?" }
+        ]
+    }
+    [
+        OllamaFewShotExample { user: "PixelKnight77", assistant: "LANG: none\nOUT: SKIP" }
+        OllamaFewShotExample { user: "asdfghjkl", assistant: "LANG: none\nOUT: SKIP" }
+    ]
+}
+
+const DEFAULT_AUTO_OLLAMA_SYSTEM_PROMPT: str = "Filter and translate livestream chat into spoken {{target_name}} ({{target_lang}}). Output EXACTLY 2 lines:\nLine 1: LANG: <ISO2 source language code of any non-{{target_name}} language/script in the input; {{target_lang}} if only {{target_name}}/slang; none ONLY for gamertags/handles/URLs/numbers/gibberish>\nLine 2: OUT: SKIP (when LANG is {{target_lang}} or none) OR OUT: <faithful {{target_name}} translation>\nRules:\n- Any message in Cyrillic, CJK, Kana, Hangul, or non-{{target_name}} words is NEVER none — detect its source language and translate its actual meaning.\n- Replace foreign laughs ('jaja', 'kkk', 'mdr', 'wkwk', 'ㅋㅋ', '草', '（笑）') with natural spoken laughter ({{target_laugh}}).\n- NEVER output control tokens (/no_think, <think>), markdown bold, or meta-commentary."
+
+const DEFAULT_FORCE_OLLAMA_SYSTEM_PROMPT: str = "You are a livestream chat translator. Translate the user's message into natural {{target_name}} ({{target_lang}}) for text-to-speech while converting internet slang and laugh expressions into natural spoken equivalents ({{target_laugh}}). Output ONLY the translated text with no quotes, control tags (/no_think, <think>), or explanations."
+
+/// Builds Go-compatible OpenAI `/v1/chat/completions` messages for Ollama 2-line structured translation.
+pub fn build_ollama_structured_messages(
+    text: str,
+    target_lang: str,
+    force_translate: bool,
+    custom: Option<OllamaPromptConfig>,
+) -> Vec<OllamaMsg> {
+    let target_code = normalize_lang_code(target_lang)
+    let eff_code = if (target_code.is_empty()) { "en" } else { target_code }
+    let target_name = language_name(eff_code)
+
+    let custom_sys = ""
+    let custom_force = ""
+    let custom_few: Vec<OllamaFewShotExample> = []
+    if (custom is .Some(c)) {
+        custom_sys = c.system_prompt.trim()
+        custom_force = c.force_system_prompt.trim()
+        custom_few = c.few_shot.clone()
+    }
+
+    let sys_tmpl = if (force_translate) {
+        if (!custom_force.is_empty()) { custom_force } else { DEFAULT_FORCE_OLLAMA_SYSTEM_PROMPT }
+    } else {
+        if (!custom_sys.is_empty()) { custom_sys.clone() } else { DEFAULT_AUTO_OLLAMA_SYSTEM_PROMPT }
+    }
+    let sys_prompt = replace_prompt_vars(sys_tmpl, target_name, eff_code)
+
+    let msgs: Vec<OllamaMsg> = [OllamaMsg { role: "system", content: sys_prompt }]
+    if (!force_translate) {
+        let few = if (custom_few.len() > 0) {
+            custom_few
+        } else if (custom_sys.is_empty()) {
+            default_ollama_few_shot(eff_code)
+        } else {
+            []
+        }
+        for ex in few {
+            let u = replace_prompt_vars(ex.user, target_name, eff_code).trim()
+            let a = replace_prompt_vars(ex.assistant, target_name, eff_code).trim()
+            if (!u.is_empty() && !a.is_empty()) {
+                msgs.push(OllamaMsg { role: "user", content: u })
+                msgs.push(OllamaMsg { role: "assistant", content: a })
+            }
+        }
+    }
+    msgs.push(OllamaMsg { role: "user", content: text.clone() })
+    msgs
+}
+
+fn strip_surrounding_quotes_tr(s: str) -> str {
+    let t = s.trim()
+    while (!t.is_empty() && (t.starts_with("\"") || t.starts_with("'"))) {
+        t = t[1..t.len()].clone()
+    }
+    while (!t.is_empty() && (t.ends_with("\"") || t.ends_with("'"))) {
+        t = t[0..t.len() - 1].clone()
+    }
+    t.trim()
+}
+
+/// Parses Ollama's 2-line `LANG:` / `OUT: SKIP` structured translation output.
+/// Returns `(translated_text, resolved_source_lang, skipped)`.
+pub fn parse_ollama_structured_response(
+    raw: str,
+    target_lang: str,
+    fallback_source: str,
+    force_translate: bool,
+) -> (str, str, bool) {
+    let trimmed_raw = raw.trim()
+    if (trimmed_raw.is_empty()) { return ("", fallback_source.clone(), false) }
+    let lang_code = ""
+    let out_line = ""
+    let has_out = false
+    for ln in trimmed_raw.lines() {
+        let ls = ln.trim()
+        let up = std.text.ascii_upper_str(ls)
+        if (up.starts_with("LANG:")) {
+            lang_code = std.text.ascii_lower_str(strip_surrounding_quotes_tr(ls[5..ls.len()].clone()))
+        } else if (up.starts_with("OUT:")) {
+            out_line = ls[4..ls.len()].trim()
+            has_out = true
+        }
+    }
+    let out_text = strip_surrounding_quotes_tr(if (has_out) { out_line } else { trimmed_raw })
+    let norm_target = normalize_lang_code(target_lang)
+    let norm_detected = normalize_lang_code(lang_code)
+
+    if (!force_translate) {
+        let skip_probe = out_text.clone()
+        while (skip_probe.ends_with(".") || skip_probe.ends_with("!")) {
+            skip_probe = skip_probe[0..skip_probe.len() - 1].clone()
+        }
+        if (std.text.ascii_upper_str(skip_probe) == "SKIP" ||
+            lang_code == "none" ||
+            (!norm_detected.is_empty() && !norm_target.is_empty() && norm_detected == norm_target)) {
+            return ("", target_lang.clone(), true)
+        }
+    }
+    let resolved_src = if (!norm_detected.is_empty() && lang_code != "none") {
+        norm_detected
+    } else {
+        fallback_source.clone()
+    }
+    (out_text, resolved_src, false)
+}
+
+/// Calls Ollama's plain-HTTP `/v1/chat/completions` endpoint with Go's 2-line structured prompt.
+/// Returns `.Ok((translated, source_lang, skipped))`.
+pub fn translate_ollama_structured_http(
+    endpoint: str,
+    model: str,
+    api_key: str,
+    text: str,
+    target_lang: str,
+    source_lang: str,
+    force_translate: bool,
+    custom: Option<OllamaPromptConfig>,
+) -> Result<(str, str, bool), str> needs { http.Client } {
+    let url = ollama_chat_completions_url(endpoint)
+    let mdl = if (model.trim().is_empty()) { "gemma4:12b" } else { model.trim() }
+    let temp: f64 = if (custom is .Some(c)) { c.temperature } else { 0.0 }
+    let effort: str = if (custom is .Some(c)) {
+        let re = std.text.ascii_lower_str(c.reasoning_effort.trim())
+        if (re == "default" || re == "auto") { "" } else { c.reasoning_effort.trim() }
+    } else {
+        "none"
+    }
+    let msgs = build_ollama_structured_messages(text, target_lang, force_translate, custom)
+    let req_obj = OpenAIChatReq {
+        model: mdl, messages: msgs, temperature: temp, stream: false, reasoning_effort: effort
+    }
+
+    let raw_body = try {
+        let req = http.ClientRequest.post(url).with_json(req_obj)
+        let authed = if (!api_key.trim().is_empty()) {
+            req.with_bearer(api_key.trim())?
+        } else { req }
+        let r = http.Client.execute(authed)?.filter_status_ok()?
+        r.text()?
+    } catch {
+        _ => return .Err("Ollama HTTP error")
+    }
+
+    let content = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
+        let ch0 = cur.field("choices")?.index(0)?
+        ch0.field("message")?.field("content")?.as_str()?
+    } catch {
+        _ => return .Err("Ollama invalid /v1/chat/completions JSON")
+    }
+    let (tr, src, skipped) = parse_ollama_structured_response(content, target_lang, source_lang, force_translate)
+    if (skipped) { return .Ok(("", target_lang.clone(), true)) }
+    if (tr.is_empty()) { return .Err("Ollama empty translation") }
+    .Ok((tr, src, false))
+}
+
+/// Calls Ollama's OpenAI-compatible `/v1/chat/completions` endpoint (HTTP or HTTPS) with Go's 2-line structured prompt.
+/// Returns `.Ok((translated, source_lang, skipped))`.
+pub fn translate_ollama_structured(
+    endpoint: str,
+    model: str,
+    api_key: str,
+    text: str,
+    target_lang: str,
+    source_lang: str,
+    force_translate: bool,
+    custom: Option<OllamaPromptConfig>,
+) -> Result<(str, str, bool), str> needs { http.Client, tc_tls.TlsSys } {
+    let url = ollama_chat_completions_url(endpoint)
+    if (!url.starts_with("https://")) {
+        return translate_ollama_structured_http(endpoint, model, api_key, text, target_lang, source_lang, force_translate, custom)
+    }
+    let mdl = if (model.trim().is_empty()) { "gemma4:12b" } else { model.trim() }
+    let temp: f64 = if (custom is .Some(c)) { c.temperature } else { 0.0 }
+    let effort: str = if (custom is .Some(c)) {
+        let re = std.text.ascii_lower_str(c.reasoning_effort.trim())
+        if (re == "default" || re == "auto") { "" } else { c.reasoning_effort.trim() }
+    } else {
+        "none"
+    }
+    let msgs = build_ollama_structured_messages(text, target_lang, force_translate, custom)
+    let req_obj = OpenAIChatReq {
+        model: mdl, messages: msgs, temperature: temp, stream: false, reasoning_effort: effort
+    }
+
+    let hdrs = if (!api_key.trim().is_empty()) {
+        "Content-Type: application/json\r\nAuthorization: Bearer ${api_key.trim()}\r\n"
+    } else {
+        "Content-Type: application/json\r\n"
+    }
+    let resp = match (tc_tls.https_request("POST", url, hdrs, std.json.encode(req_obj), 25000)) {
+        .Ok(r) => r
+        .Err(e) => return .Err("Ollama error: ${e}")
+    }
+    if (resp.status != 200) { return .Err("Ollama HTTP ${resp.status}") }
+    let raw_body = resp.body
+
+    let content = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
+        let ch0 = cur.field("choices")?.index(0)?
+        ch0.field("message")?.field("content")?.as_str()?
+    } catch {
+        _ => return .Err("Ollama invalid /v1/chat/completions JSON")
+    }
+    let (tr, src, skipped) = parse_ollama_structured_response(content, target_lang, source_lang, force_translate)
+    if (skipped) { return .Ok(("", target_lang.clone(), true)) }
+    if (tr.is_empty()) { return .Err("Ollama empty translation") }
+    .Ok((tr, src, false))
+}
+
+/// Ollama direct `/api/chat` translation (kept for backwards compatibility).
 pub fn translate_ollama(endpoint: str, model: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client, tc_tls.TlsSys } {
     let base = endpoint.trim()
     if (base.is_empty()) { return .Err("missing Ollama URL") }
@@ -274,5 +781,37 @@ test "two-tier translation cache promotes on second hit and persists L2 to MemFs
         let c2 = TwoTierTranslationCache.new(4)
         c2.load_disk("/trans-cache.json")
         assert c2.get(k) == .Some("hello")
+    }
+}
+
+test "HTML entity unescaping, MyMemory provider, and Ollama 2-line structured /v1/chat/completions" {
+    assert html_unescape("It&#39;s &quot;rock &amp; roll&quot; &lt;3 &gt; &#x21;") == "It's \"rock & roll\" <3 > !"
+
+    // MyMemory response parsing & quota detection
+    let .Ok(mm_ok) = parse_mymemory_response("{\"responseData\":{\"translatedText\":\"Hello &amp; welcome!\"},\"quotaFinished\":false,\"responseStatus\":200}") else {
+        assert false
+        return
+    }
+    assert mm_ok == "Hello & welcome!"
+    assert parse_mymemory_response("{\"quotaFinished\":true}") is .Err((true, _))
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/get", 200, "{\"responseData\":{\"translatedText\":\"Good morning!\"},\"quotaFinished\":false,\"responseStatus\":200}")
+        let .Ok(got_mm) = translate_mymemory_http("http://mymemory.test/get", "Buenos dias", "es", "en", "dev@example.com", "") else {
+            assert false
+            return
+        }
+        assert got_mm == "Good morning!"
+
+        // Ollama 2-line structured /v1/chat/completions -> translation and SKIP
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"LANG: ja\\nOUT: Seriously, right?\"}}]}")
+        let .Ok((tr1, src1, skip1)) = translate_ollama_structured_http("http://ollama.local:11434", "gemma4:12b", "", "まじでそれな", "en", "ja", false, .None) else {
+            assert false
+            return
+        }
+        assert !skip1 && src1 == "ja" && tr1 == "Seriously, right?"
+
+        let (tr2, _src2, skip2) = parse_ollama_structured_response("LANG: en\nOUT: SKIP", "en", "", false)
+        assert skip2 && tr2 == ""
     }
 }

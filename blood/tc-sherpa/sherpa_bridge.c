@@ -1,4 +1,7 @@
-// Dual-OS optional offline sherpa-onnx Kokoro-82M C bridge using dlopen() / LoadLibraryA().
+// Dual-OS optional offline sherpa-onnx Multi-Family TTS + Silero VAD + OfflineWhisper C bridge
+// using dlopen() / LoadLibraryA().
+// Supports concurrent Kokoro, Supertonic, Kitten Mini, Kitten Nano, and Piper engines in a
+// dedicated multi-family slot table (slot 0 = Kokoro, also backing legacy single-engine wrappers).
 // On Windows, tries DirectML (model.onnx) first when DirectML.dll is present, then falls back to CPU (model.int8.onnx).
 // Zero compile-time dependency on sherpa-onnx; degrades gracefully if libs or models are absent.
 
@@ -158,18 +161,41 @@ typedef void *tc_dl_t;
 #define PATH_SEP '/'
 #endif
 
+// Multi-family TTS slot table:
+//   slot 0 = kokoro (and kokoro_intl; also backs legacy slot-0 wrappers)
+//   slot 1 = supertonic
+//   slot 2 = kitten_mini
+//   slot 3 = kitten_nano
+//   slot 4 = piper
+#define TC_TTS_SLOT_KOKORO      0
+#define TC_TTS_SLOT_SUPERTONIC  1
+#define TC_TTS_SLOT_KITTEN_MINI 2
+#define TC_TTS_SLOT_KITTEN_NANO 3
+#define TC_TTS_SLOT_PIPER       4
+#define TC_TTS_MAX_SLOTS        5
+
+typedef struct {
+    int used;
+    char family[32];
+    const void *tts;
+    int32_t sr;
+    char provider[64];
+    float *last_samples;
+    int32_t last_len;
+    int32_t last_sr;
+} tc_tts_slot_t;
+
 static tc_dl_t g_ort_dl = NULL;
 static tc_dl_t g_sherpa_dl = NULL;
-static const void *g_tts = NULL;
-static int32_t g_sr = 24000;
+static tc_tts_slot_t g_tts_slots[TC_TTS_MAX_SLOTS];
+static int32_t g_legacy_slot = TC_TTS_SLOT_KOKORO;
+
 static fn_create_t g_create = NULL;
 static fn_destroy_t g_destroy = NULL;
 static fn_sr_t g_get_sr = NULL;
 static fn_gen_cfg_t g_gen_cfg = NULL;
 static fn_free_audio_t g_free_audio = NULL;
 static char g_err[256] = "not initialized";
-static char g_provider[64] = "CPU";
-static char g_active_family[32] = "";
 
 // VAD + OfflineWhisper C API function pointers (resolved from same sherpa-onnx-c-api lib)
 typedef struct {
@@ -284,6 +310,57 @@ static void *tc_sym(tc_dl_t h, const char *name) {
 #endif
 }
 
+int32_t tc_sherpa_family_slot(const char *family_in) {
+    if (!family_in || !family_in[0]) return TC_TTS_SLOT_KOKORO;
+    if (strcmp(family_in, "kokoro") == 0 || strcmp(family_in, "kokoro_intl") == 0) {
+        return TC_TTS_SLOT_KOKORO;
+    }
+    if (strcmp(family_in, "supertonic") == 0) return TC_TTS_SLOT_SUPERTONIC;
+    if (strcmp(family_in, "kitten_mini") == 0 || strcmp(family_in, "kitten") == 0) {
+        return TC_TTS_SLOT_KITTEN_MINI;
+    }
+    if (strcmp(family_in, "kitten_nano") == 0) return TC_TTS_SLOT_KITTEN_NANO;
+    if (strcmp(family_in, "piper") == 0) return TC_TTS_SLOT_PIPER;
+    return -1;
+}
+
+static const char *canonical_family_for_slot(int32_t slot) {
+    switch (slot) {
+        case TC_TTS_SLOT_KOKORO: return "kokoro";
+        case TC_TTS_SLOT_SUPERTONIC: return "supertonic";
+        case TC_TTS_SLOT_KITTEN_MINI: return "kitten_mini";
+        case TC_TTS_SLOT_KITTEN_NANO: return "kitten_nano";
+        case TC_TTS_SLOT_PIPER: return "piper";
+        default: return "kokoro";
+    }
+}
+
+static int32_t active_legacy_slot_locked(void) {
+    if (g_tts_slots[TC_TTS_SLOT_KOKORO].used && g_tts_slots[TC_TTS_SLOT_KOKORO].tts) {
+        return TC_TTS_SLOT_KOKORO;
+    }
+    if (g_legacy_slot >= 0 && g_legacy_slot < TC_TTS_MAX_SLOTS &&
+        g_tts_slots[g_legacy_slot].used && g_tts_slots[g_legacy_slot].tts) {
+        return g_legacy_slot;
+    }
+    for (int32_t i = 0; i < TC_TTS_MAX_SLOTS; i++) {
+        if (g_tts_slots[i].used && g_tts_slots[i].tts) return i;
+    }
+    return TC_TTS_SLOT_KOKORO;
+}
+
+static void destroy_slot_locked(int32_t slot) {
+    if (slot < 0 || slot >= TC_TTS_MAX_SLOTS) return;
+    tc_tts_slot_t *s = &g_tts_slots[slot];
+    if (s->tts && g_destroy) {
+        g_destroy(s->tts);
+    }
+    if (s->last_samples) {
+        free(s->last_samples);
+    }
+    memset(s, 0, sizeof(*s));
+}
+
 static int try_load_libs(const char *dir) {
     if (!dir || !dir[0]) return 0;
 #ifdef _WIN32
@@ -387,7 +464,7 @@ static int ensure_sherpa_loaded(void) {
 #endif
 }
 
-static int find_family_dir(const char *subdir, char *out_dir, size_t cap) {
+static int find_family_dir_single(const char *subdir, char *out_dir, size_t cap) {
     const char *env_dir = getenv("TOWNCRIER_MODELS_DIR");
     char cand[1024];
 
@@ -417,36 +494,14 @@ static int find_family_dir(const char *subdir, char *out_dir, size_t cap) {
     return 0;
 }
 
-static int find_kokoro_dir(char *out_dir, size_t cap) {
-    const char *env_dir = getenv("TOWNCRIER_MODELS_DIR");
-    char cand[1024];
-
-    if (env_dir && env_dir[0]) {
-        snprintf(cand, sizeof(cand), "%s%ckokoro-en", env_dir, PATH_SEP);
-        if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
-    }
-#ifdef _WIN32
-    const char *local_app = getenv("LOCALAPPDATA");
-    if (local_app && local_app[0]) {
-        snprintf(cand, sizeof(cand), "%s\\com.github.mrpoundsign.towncrier\\models\\kokoro-en", local_app);
-        if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
-    }
-    if (dir_exists(".\\models\\kokoro-en")) {
-        snprintf(out_dir, cap, ".\\models\\kokoro-en");
+// Checks Go canonical model subdir first (e.g. "supertonic-en"), with fallback to legacy Blood subdir ("supertonic").
+static int find_family_dir(const char *canonical_sub, const char *legacy_sub, char *out_dir, size_t cap) {
+    if (canonical_sub && canonical_sub[0] && find_family_dir_single(canonical_sub, out_dir, cap)) {
         return 1;
     }
-#else
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
-        snprintf(cand, sizeof(cand), "%s/.local/share/towncrier/models/kokoro-en", home);
-        if (dir_exists(cand)) { snprintf(out_dir, cap, "%s", cand); return 1; }
-    }
-    const char *wsl_win = "/mnt/c/Users/mrpou/AppData/Local/com.github.mrpoundsign.towncrier/models/kokoro-en";
-    if (dir_exists(wsl_win)) {
-        snprintf(out_dir, cap, "%s", wsl_win);
+    if (legacy_sub && legacy_sub[0] && find_family_dir_single(legacy_sub, out_dir, cap)) {
         return 1;
     }
-#endif
     return 0;
 }
 
@@ -478,12 +533,15 @@ static const void *create_kokoro(
 
 int32_t tc_sherpa_init_family(const char *family_in, int32_t num_threads) {
     mu_lock();
-    const char *fam = (family_in && family_in[0]) ? family_in : "kokoro";
-    if (g_tts && strcmp(g_active_family, fam) == 0) { mu_unlock(); return 1; }
-    if (g_tts && g_destroy) {
-        g_destroy(g_tts);
-        g_tts = NULL;
-        g_active_family[0] = '\0';
+    int32_t slot = tc_sherpa_family_slot(family_in);
+    if (slot < 0) slot = TC_TTS_SLOT_KOKORO;
+    const char *fam = canonical_family_for_slot(slot);
+
+    // Already loaded in this slot — keep all other loaded families intact!
+    if (g_tts_slots[slot].used && g_tts_slots[slot].tts) {
+        g_legacy_slot = slot;
+        mu_unlock();
+        return 1;
     }
     if (num_threads <= 0) num_threads = 4;
 
@@ -496,6 +554,9 @@ int32_t tc_sherpa_init_family(const char *family_in, int32_t num_threads) {
     }
 
     char model_dir[1024];
+    char provider[64];
+    snprintf(provider, sizeof(provider), "CPU");
+
     SherpaOfflineTtsCfg cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.model.num_threads = num_threads;
@@ -503,20 +564,24 @@ int32_t tc_sherpa_init_family(const char *family_in, int32_t num_threads) {
     cfg.model.provider = "cpu";
     cfg.max_num_sentences = 1;
     cfg.silence_scale = 0.2f;
-    snprintf(g_provider, sizeof(g_provider), "CPU");
 
-    if (strcmp(fam, "supertonic") == 0) {
-        if (!find_family_dir("supertonic", model_dir, sizeof(model_dir))) {
-            set_err("supertonic model dir not found"); mu_unlock(); return 0;
+    const void *engine = NULL;
+
+    if (slot == TC_TTS_SLOT_SUPERTONIC) {
+        if (!find_family_dir("supertonic-en", "supertonic", model_dir, sizeof(model_dir))) {
+            set_err("supertonic-en model dir not found"); mu_unlock(); return 0;
         }
-        static char dp[1280], te[1280], ve[1280], vo[1280], tj[1280], ui[1280], vs[1280];
+        char dp[1280], te[1280], ve[1280], vo[1280], tj[1280], ui[1280], vs[1280];
         snprintf(dp, sizeof(dp), "%s%cduration_predictor.int8.onnx", model_dir, PATH_SEP);
         snprintf(te, sizeof(te), "%s%ctext_encoder.int8.onnx", model_dir, PATH_SEP);
         snprintf(ve, sizeof(ve), "%s%cvector_estimator.int8.onnx", model_dir, PATH_SEP);
         snprintf(vo, sizeof(vo), "%s%cvocoder.int8.onnx", model_dir, PATH_SEP);
         snprintf(tj, sizeof(tj), "%s%ctts.json", model_dir, PATH_SEP);
         snprintf(ui, sizeof(ui), "%s%cunicode_indexer.bin", model_dir, PATH_SEP);
-        snprintf(vs, sizeof(vs), "%s%cvoice.bin", model_dir, PATH_SEP);
+        snprintf(vs, sizeof(vs), "%s%cvoice.blended.bin", model_dir, PATH_SEP);
+        if (!file_exists(vs)) {
+            snprintf(vs, sizeof(vs), "%s%cvoice.bin", model_dir, PATH_SEP);
+        }
         cfg.model.supertonic.duration_predictor = dp;
         cfg.model.supertonic.text_encoder = te;
         cfg.model.supertonic.vector_estimator = ve;
@@ -524,13 +589,14 @@ int32_t tc_sherpa_init_family(const char *family_in, int32_t num_threads) {
         cfg.model.supertonic.tts_json = tj;
         cfg.model.supertonic.unicode_indexer = ui;
         cfg.model.supertonic.voice_style = vs;
-        g_tts = g_create(&cfg);
-    } else if (strcmp(fam, "kitten_mini") == 0 || strcmp(fam, "kitten_nano") == 0) {
-        const char *sub = (strcmp(fam, "kitten_nano") == 0) ? "kitten-nano" : "kitten-mini";
-        if (!find_family_dir(sub, model_dir, sizeof(model_dir))) {
+        engine = g_create(&cfg);
+    } else if (slot == TC_TTS_SLOT_KITTEN_MINI || slot == TC_TTS_SLOT_KITTEN_NANO) {
+        const char *csub = (slot == TC_TTS_SLOT_KITTEN_NANO) ? "kitten-nano-en" : "kitten-mini-en";
+        const char *lsub = (slot == TC_TTS_SLOT_KITTEN_NANO) ? "kitten-nano" : "kitten-mini";
+        if (!find_family_dir(csub, lsub, model_dir, sizeof(model_dir))) {
             set_err("kitten model dir not found"); mu_unlock(); return 0;
         }
-        static char km[1280], kv[1280], kt[1280], kd[1280];
+        char km[1280], kv[1280], kt[1280], kd[1280];
         snprintf(km, sizeof(km), "%s%cmodel.int8.onnx", model_dir, PATH_SEP);
         if (!file_exists(km)) snprintf(km, sizeof(km), "%s%cmodel.fp16.onnx", model_dir, PATH_SEP);
         if (!file_exists(km)) snprintf(km, sizeof(km), "%s%cmodel.onnx", model_dir, PATH_SEP);
@@ -542,12 +608,12 @@ int32_t tc_sherpa_init_family(const char *family_in, int32_t num_threads) {
         cfg.model.kitten.tokens = kt;
         cfg.model.kitten.data_dir = kd;
         cfg.model.kitten.length_scale = 1.0f;
-        g_tts = g_create(&cfg);
-    } else if (strcmp(fam, "piper") == 0) {
-        if (!find_family_dir("piper", model_dir, sizeof(model_dir))) {
-            set_err("piper model dir not found"); mu_unlock(); return 0;
+        engine = g_create(&cfg);
+    } else if (slot == TC_TTS_SLOT_PIPER) {
+        if (!find_family_dir("piper-libritts-en", "piper", model_dir, sizeof(model_dir))) {
+            set_err("piper-libritts-en model dir not found"); mu_unlock(); return 0;
         }
-        static char pm[1280], pt[1280], pd[1280];
+        char pm[1280], pt[1280], pd[1280];
         snprintf(pm, sizeof(pm), "%s%cen_US-libritts-high.onnx", model_dir, PATH_SEP);
         snprintf(pt, sizeof(pt), "%s%ctokens.txt", model_dir, PATH_SEP);
         snprintf(pd, sizeof(pd), "%s%cespeak-ng-data", model_dir, PATH_SEP);
@@ -557,10 +623,9 @@ int32_t tc_sherpa_init_family(const char *family_in, int32_t num_threads) {
         cfg.model.vits.noise_scale = 0.667f;
         cfg.model.vits.noise_scale_w = 0.8f;
         cfg.model.vits.length_scale = 1.0f;
-        g_tts = g_create(&cfg);
+        engine = g_create(&cfg);
     } else {
-        fam = "kokoro";
-        if (!find_family_dir("kokoro-en", model_dir, sizeof(model_dir))) {
+        if (!find_family_dir("kokoro-en", NULL, model_dir, sizeof(model_dir))) {
             set_err("kokoro-en model directory not found"); mu_unlock(); return 0;
         }
         char fp32_path[1280], int8_path[1280], voices_path[1280], tokens_path[1280], data_dir[1280], lexicon_path[1280];
@@ -575,25 +640,31 @@ int32_t tc_sherpa_init_family(const char *family_in, int32_t num_threads) {
         }
 #ifdef _WIN32
         if (g_has_dml && file_exists(fp32_path)) {
-            g_tts = create_kokoro(fp32_path, voices_path, tokens_path, data_dir, lexicon_path, num_threads, "dml");
-            if (g_tts) snprintf(g_provider, sizeof(g_provider), "DirectML");
+            engine = create_kokoro(fp32_path, voices_path, tokens_path, data_dir, lexicon_path, num_threads, "dml");
+            if (engine) snprintf(provider, sizeof(provider), "DirectML");
         }
 #endif
-        if (!g_tts) {
+        if (!engine) {
             const char *cpu_model = file_exists(int8_path) ? int8_path : fp32_path;
-            g_tts = create_kokoro(cpu_model, voices_path, tokens_path, data_dir, lexicon_path, num_threads, "cpu");
-            if (g_tts) snprintf(g_provider, sizeof(g_provider), "CPU");
+            engine = create_kokoro(cpu_model, voices_path, tokens_path, data_dir, lexicon_path, num_threads, "cpu");
+            if (engine) snprintf(provider, sizeof(provider), "CPU");
         }
     }
 
-    if (!g_tts) {
+    if (!engine) {
         set_err("SherpaOnnxCreateOfflineTts failed");
         mu_unlock();
         return 0;
     }
-    snprintf(g_active_family, sizeof(g_active_family), "%s", fam);
-    g_sr = g_get_sr(g_tts);
-    if (g_sr <= 0) g_sr = 24000;
+
+    tc_tts_slot_t *s = &g_tts_slots[slot];
+    s->used = 1;
+    snprintf(s->family, sizeof(s->family), "%s", fam);
+    s->tts = engine;
+    s->sr = g_get_sr(engine);
+    if (s->sr <= 0) s->sr = 24000;
+    snprintf(s->provider, sizeof(s->provider), "%s", provider);
+    g_legacy_slot = slot;
     set_err("ok");
     mu_unlock();
     return 1;
@@ -603,37 +674,114 @@ int32_t tc_sherpa_init(int32_t num_threads) {
     return tc_sherpa_init_family("kokoro", num_threads);
 }
 
+int32_t tc_sherpa_is_family_ready(const char *family_in) {
+    mu_lock();
+    int32_t slot = tc_sherpa_family_slot(family_in);
+    int32_t ready = (slot >= 0 && slot < TC_TTS_MAX_SLOTS && g_tts_slots[slot].used && g_tts_slots[slot].tts) ? 1 : 0;
+    mu_unlock();
+    return ready;
+}
+
+int32_t tc_sherpa_family_sample_rate(const char *family_in) {
+    mu_lock();
+    int32_t slot = tc_sherpa_family_slot(family_in);
+    int32_t sr = 24000;
+    if (slot >= 0 && slot < TC_TTS_MAX_SLOTS && g_tts_slots[slot].used && g_tts_slots[slot].sr > 0) {
+        sr = g_tts_slots[slot].sr;
+    }
+    mu_unlock();
+    return sr;
+}
+
+int32_t tc_sherpa_family_provider(const char *family_in, uint8_t *dst, int32_t cap) {
+    if (!dst || cap <= 0) return 0;
+    mu_lock();
+    int32_t slot = tc_sherpa_family_slot(family_in);
+    const char *prov = "CPU";
+    if (slot >= 0 && slot < TC_TTS_MAX_SLOTS && g_tts_slots[slot].used && g_tts_slots[slot].provider[0]) {
+        prov = g_tts_slots[slot].provider;
+    }
+    int32_t len = (int32_t)strlen(prov);
+    if (len > cap) len = cap;
+    memcpy(dst, prov, (size_t)len);
+    mu_unlock();
+    return len;
+}
+
+int32_t tc_sherpa_unload_family(const char *family_in) {
+    mu_lock();
+    int32_t slot = tc_sherpa_family_slot(family_in);
+    if (slot < 0 || slot >= TC_TTS_MAX_SLOTS) {
+        mu_unlock();
+        return 0;
+    }
+    destroy_slot_locked(slot);
+    mu_unlock();
+    return 1;
+}
+
+int32_t tc_sherpa_loaded_family_mask(void) {
+    mu_lock();
+    int32_t mask = 0;
+    for (int32_t i = 0; i < TC_TTS_MAX_SLOTS; i++) {
+        if (g_tts_slots[i].used && g_tts_slots[i].tts) {
+            mask |= (1 << i);
+        }
+    }
+    mu_unlock();
+    return mask;
+}
+
 int32_t tc_sherpa_provider(uint8_t *dst, int32_t cap) {
     if (!dst || cap <= 0) return 0;
-    int32_t len = (int32_t)strlen(g_provider);
+    mu_lock();
+    int32_t slot = active_legacy_slot_locked();
+    const char *prov = (g_tts_slots[slot].used && g_tts_slots[slot].provider[0]) ? g_tts_slots[slot].provider : "CPU";
+    int32_t len = (int32_t)strlen(prov);
     if (len > cap) len = cap;
-    memcpy(dst, g_provider, (size_t)len);
+    memcpy(dst, prov, (size_t)len);
+    mu_unlock();
     return len;
 }
 
 int32_t tc_sherpa_is_ready(void) {
-    return g_tts ? 1 : 0;
+    mu_lock();
+    int32_t ready = 0;
+    for (int32_t i = 0; i < TC_TTS_MAX_SLOTS; i++) {
+        if (g_tts_slots[i].used && g_tts_slots[i].tts) {
+            ready = 1;
+            break;
+        }
+    }
+    mu_unlock();
+    return ready;
 }
 
 int32_t tc_sherpa_sample_rate(void) {
-    return g_sr;
+    mu_lock();
+    int32_t slot = active_legacy_slot_locked();
+    int32_t sr = (g_tts_slots[slot].used && g_tts_slots[slot].sr > 0) ? g_tts_slots[slot].sr : 24000;
+    mu_unlock();
+    return sr;
 }
 
-int32_t tc_sherpa_synth(const char *text, int32_t sid, float speed, float **out_samples, int32_t *out_len, int32_t *out_sr) {
-    if (!g_tts || !text || !out_samples || !out_len || !out_sr) {
+static int32_t synth_slot_locked(int32_t slot, const char *text, int32_t sid, float speed, float **out_samples, int32_t *out_len, int32_t *out_sr) {
+    if (slot < 0 || slot >= TC_TTS_MAX_SLOTS || !g_tts_slots[slot].used || !g_tts_slots[slot].tts ||
+        !text || !out_samples || !out_len || !out_sr) {
         return 0;
     }
+    tc_tts_slot_t *s = &g_tts_slots[slot];
     *out_samples = NULL;
     *out_len = 0;
-    *out_sr = g_sr;
+    *out_sr = s->sr > 0 ? s->sr : 24000;
 
     SherpaGenCfg gcfg;
     memset(&gcfg, 0, sizeof(gcfg));
     gcfg.silence_scale = 0.2f;
     gcfg.speed = speed > 0.1f ? speed : 1.0f;
-    gcfg.sid = sid >= 0 ? sid : 3;
+    gcfg.sid = sid >= 0 ? sid : 0;
 
-    const SherpaGenAudio *audio = g_gen_cfg(g_tts, text, &gcfg, NULL, NULL);
+    const SherpaGenAudio *audio = g_gen_cfg(s->tts, text, &gcfg, NULL, NULL);
     if (!audio || !audio->samples || audio->n <= 0) {
         if (audio) g_free_audio(audio);
         set_err("synthesis returned empty audio");
@@ -649,46 +797,82 @@ int32_t tc_sherpa_synth(const char *text, int32_t sid, float speed, float **out_
     memcpy(copy, audio->samples, bytes);
     *out_samples = copy;
     *out_len = audio->n;
-    *out_sr = audio->sample_rate > 0 ? audio->sample_rate : g_sr;
+    *out_sr = audio->sample_rate > 0 ? audio->sample_rate : *out_sr;
     g_free_audio(audio);
     return 1;
 }
 
-static float *g_last_samples = NULL;
-static int32_t g_last_len = 0;
-static int32_t g_last_sr = 24000;
+int32_t tc_sherpa_synth(const char *text, int32_t sid, float speed, float **out_samples, int32_t *out_len, int32_t *out_sr) {
+    mu_lock();
+    int32_t slot = active_legacy_slot_locked();
+    int32_t ok = synth_slot_locked(slot, text, sid, speed, out_samples, out_len, out_sr);
+    mu_unlock();
+    return ok;
+}
 
-int32_t tc_sherpa_synth_len(const char *text, int32_t sid, float speed) {
-    if (g_last_samples) {
-        free(g_last_samples);
-        g_last_samples = NULL;
-        g_last_len = 0;
-    }
-    if (!g_tts || !text) {
+int32_t tc_sherpa_synth_family_len(const char *family_in, const char *text, int32_t sid, float speed) {
+    mu_lock();
+    int32_t slot = tc_sherpa_family_slot(family_in);
+    if (slot < 0 || slot >= TC_TTS_MAX_SLOTS || !g_tts_slots[slot].used || !g_tts_slots[slot].tts) {
+        mu_unlock();
         return 0;
     }
-    int32_t len = 0, sr = g_sr;
+    tc_tts_slot_t *s = &g_tts_slots[slot];
+    if (s->last_samples) {
+        free(s->last_samples);
+        s->last_samples = NULL;
+        s->last_len = 0;
+    }
+    int32_t len = 0, sr = s->sr > 0 ? s->sr : 24000;
     float *buf = NULL;
-    if (!tc_sherpa_synth(text, sid, speed, &buf, &len, &sr) || !buf || len <= 0) {
+    if (!synth_slot_locked(slot, text, sid, speed, &buf, &len, &sr) || !buf || len <= 0) {
+        mu_unlock();
         return 0;
     }
-    g_last_samples = buf;
-    g_last_len = len;
-    g_last_sr = sr;
+    s->last_samples = buf;
+    s->last_len = len;
+    s->last_sr = sr;
+    mu_unlock();
     return len;
 }
 
-int32_t tc_sherpa_take_samples(float *dst, int32_t dst_cap, int32_t *out_sr) {
-    if (out_sr) *out_sr = g_last_sr;
-    if (!g_last_samples || g_last_len <= 0 || !dst || dst_cap <= 0) {
+int32_t tc_sherpa_take_family_samples(const char *family_in, float *dst, int32_t dst_cap, int32_t *out_sr) {
+    mu_lock();
+    int32_t slot = tc_sherpa_family_slot(family_in);
+    if (slot < 0 || slot >= TC_TTS_MAX_SLOTS) {
+        if (out_sr) *out_sr = 24000;
+        mu_unlock();
         return 0;
     }
-    int32_t n = g_last_len < dst_cap ? g_last_len : dst_cap;
-    memcpy(dst, g_last_samples, (size_t)n * sizeof(float));
-    free(g_last_samples);
-    g_last_samples = NULL;
-    g_last_len = 0;
+    tc_tts_slot_t *s = &g_tts_slots[slot];
+    if (out_sr) *out_sr = s->last_sr > 0 ? s->last_sr : 24000;
+    if (!s->last_samples || s->last_len <= 0 || !dst || dst_cap <= 0) {
+        mu_unlock();
+        return 0;
+    }
+    int32_t n = s->last_len < dst_cap ? s->last_len : dst_cap;
+    memcpy(dst, s->last_samples, (size_t)n * sizeof(float));
+    free(s->last_samples);
+    s->last_samples = NULL;
+    s->last_len = 0;
+    mu_unlock();
     return n;
+}
+
+int32_t tc_sherpa_synth_len(const char *text, int32_t sid, float speed) {
+    mu_lock();
+    int32_t slot = active_legacy_slot_locked();
+    const char *fam = canonical_family_for_slot(slot);
+    mu_unlock();
+    return tc_sherpa_synth_family_len(fam, text, sid, speed);
+}
+
+int32_t tc_sherpa_take_samples(float *dst, int32_t dst_cap, int32_t *out_sr) {
+    mu_lock();
+    int32_t slot = active_legacy_slot_locked();
+    const char *fam = canonical_family_for_slot(slot);
+    mu_unlock();
+    return tc_sherpa_take_family_samples(fam, dst, dst_cap, out_sr);
 }
 
 void tc_sherpa_free_buf(float *buf) {
@@ -701,17 +885,10 @@ const char *tc_sherpa_last_error(void) {
 
 void tc_sherpa_shutdown(void) {
     mu_lock();
-    if (g_tts && g_destroy) {
-        g_destroy(g_tts);
-        g_tts = NULL;
+    for (int32_t i = 0; i < TC_TTS_MAX_SLOTS; i++) {
+        destroy_slot_locked(i);
     }
-    if (g_last_samples) {
-        free(g_last_samples);
-        g_last_samples = NULL;
-        g_last_len = 0;
-    }
-    g_active_family[0] = '\0';
-    g_provider[0] = '\0';
+    g_legacy_slot = TC_TTS_SLOT_KOKORO;
     mu_unlock();
 }
 
@@ -814,7 +991,7 @@ void tc_sherpa_vad_close(void) {
     mu_unlock();
 }
 
-int32_t tc_sherpa_stt_init(const char *enc_path, const char *dec_path, const char *tok_path, int32_t num_threads) {
+int32_t tc_sherpa_stt_init_lang(const char *enc_path, const char *dec_path, const char *tok_path, const char *lang, int32_t num_threads) {
     mu_lock();
     if (!enc_path || !dec_path || !tok_path || !file_exists(enc_path) || !file_exists(dec_path) || !file_exists(tok_path)) {
         mu_unlock(); return 0;
@@ -829,7 +1006,7 @@ int32_t tc_sherpa_stt_init(const char *enc_path, const char *dec_path, const cha
     memset(cfg, 0, sizeof(cfg));
     int32_t sr = 16000, fdim = 80, tail = -1, dbg = 0;
     int32_t thr = num_threads > 0 ? num_threads : 4;
-    const char *empty = "";
+    const char *lang_ptr = (lang && lang[0] && strcmp(lang, "auto") != 0) ? lang : "";
     const char *task = "transcribe";
     const char *prov = "cpu";
     const char *dec_m = "greedy_search";
@@ -837,7 +1014,7 @@ int32_t tc_sherpa_stt_init(const char *enc_path, const char *dec_path, const cha
     memcpy(cfg + 4, &fdim, 4);
     memcpy(cfg + 48, &enc_path, 8);
     memcpy(cfg + 56, &dec_path, 8);
-    memcpy(cfg + 64, &empty, 8);
+    memcpy(cfg + 64, &lang_ptr, 8);
     memcpy(cfg + 72, &task, 8);
     memcpy(cfg + 80, &tail, 4);
     memcpy(cfg + 104, &tok_path, 8);
@@ -848,6 +1025,10 @@ int32_t tc_sherpa_stt_init(const char *enc_path, const char *dec_path, const cha
     g_stt = g_rec_create(cfg);
     mu_unlock();
     return g_stt ? 1 : 0;
+}
+
+int32_t tc_sherpa_stt_init(const char *enc_path, const char *dec_path, const char *tok_path, int32_t num_threads) {
+    return tc_sherpa_stt_init_lang(enc_path, dec_path, tok_path, "", num_threads);
 }
 
 int32_t tc_sherpa_stt_is_ready(void) { return g_stt ? 1 : 0; }

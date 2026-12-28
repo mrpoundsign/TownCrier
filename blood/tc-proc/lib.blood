@@ -125,3 +125,12 @@ test "tc_proc spawns child and round-trips stdin/stdout cleanly" {
         }
     }
 }
+
+test "tc_proc keeps stderr separate from binary stdout" {
+    if (std.os.target() == .Linux) {
+        provide { ProcSys } {
+            let out = run_capture("/bin/sh", ["-c", "echo stderr-warning >&2; printf 'TCW2'"], 128, 3000) ?? ""
+            assert out == "TCW2"
+        }
+    }
+}

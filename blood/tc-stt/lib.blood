@@ -233,6 +233,84 @@ pub fn SttEndpointState.push_chunk(
 }
 
 // =========================================================================
+// Silero VAD 300ms Pre-Roll Ring Buffer (pkg/stt/sherpa_whisper.go)
+// =========================================================================
+
+pub const DEFAULT_VAD_PREROLL_MS: i64 = 300
+
+/// Circular ring buffer capturing trailing non-speech audio (default 300ms @ 16 kHz = 4800 samples)
+/// so Silero VAD speech segment onsets are never clipped.
+pub struct VadPreRollRing {
+    pub buf: Vec<f32> = []
+    pub cap: u64 = 4800
+    pub write_pos: u64 = 0
+    pub filled: bool = false
+    pub sample_rate: u32 = 16000
+}
+
+pub fn VadPreRollRing.new(sample_rate_in: u32, preroll_ms_in: i64) -> VadPreRollRing {
+    let sr = if (sample_rate_in == 0) { 16000u32 } else { sample_rate_in }
+    let ms = if (preroll_ms_in <= 0) { DEFAULT_VAD_PREROLL_MS } else { preroll_ms_in }
+    let cap = (sr.to_u64() * ms.to_u64()) / 1000u64
+    VadPreRollRing {
+        buf: Vec.filled(cap, 0.0f32)
+        cap: cap
+        write_pos: 0
+        filled: false
+        sample_rate: sr
+    }
+}
+
+pub fn VadPreRollRing.clear(mut r: VadPreRollRing) {
+    r.write_pos = 0
+    r.filled = false
+}
+
+pub fn VadPreRollRing.len(r: VadPreRollRing) -> u64 {
+    if (r.filled) { r.cap } else { r.write_pos }
+}
+
+pub fn VadPreRollRing.push(mut r: VadPreRollRing, samples: [f32]) {
+    if (r.cap == 0) { return }
+    if (r.buf.len() != r.cap) {
+        r.buf = Vec.filled(r.cap, 0.0f32)
+        r.write_pos = 0
+        r.filled = false
+    }
+    for s in samples {
+        r.buf[r.write_pos] = s
+        r.write_pos += 1
+        if (r.write_pos >= r.cap) {
+            r.write_pos = 0
+            r.filled = true
+        }
+    }
+}
+
+pub fn VadPreRollRing.snapshot(r: VadPreRollRing) -> Vec<f32> {
+    if (r.cap == 0 || r.buf.len() != r.cap) { return [] }
+    let n = r.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    if (r.filled) {
+        for i in r.write_pos..r.cap { out.push(r.buf[i]) }
+        for i in 0..r.write_pos { out.push(r.buf[i]) }
+    } else {
+        for i in 0..r.write_pos { out.push(r.buf[i]) }
+    }
+    out
+}
+
+/// Prepends the captured pre-roll audio to a Silero VAD speech segment and resets the ring.
+pub fn VadPreRollRing.prepend_to_segment(mut r: VadPreRollRing, segment: [f32]) -> Vec<f32> {
+    let pre = r.snapshot()
+    r.clear()
+    let out: Vec<f32> = Vec.with_capacity(pre.len() + segment.len())
+    for s in pre { out.push(s) }
+    for s in segment { out.push(s) }
+    out
+}
+
+// =========================================================================
 // Wake-word Voice Triggers
 // =========================================================================
 
@@ -403,4 +481,18 @@ test "compact transcripts merges nearby segments" {
     assert out.len() == 2
     assert out[0].text == "hello world"
     assert out[1].text == "later"
+}
+
+test "Silero VAD 300ms pre-roll ring preserves wrap-around chronological order" {
+    let ring = VadPreRollRing.new(16000u32, 300)
+    assert ring.cap == 4800
+
+    let small = VadPreRollRing.new(1000u32, 4) // 4 samples
+    small.push([1.0, 2.0, 3.0])
+    assert small.len() == 3
+    small.push([4.0, 5.0, 6.0])
+    assert small.len() == 4
+    let merged = small.prepend_to_segment([7.0, 8.0])
+    assert merged == [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    assert small.len() == 0
 }

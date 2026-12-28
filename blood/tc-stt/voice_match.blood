@@ -1,0 +1,458 @@
+namespace tc_stt
+
+// Phonetic voice command matching (phoneticKey + Levenshtein + split-token recombination),
+// choice-group pattern expansion, and wake-word arming state machine (port of internal/bot/voice_match.go).
+
+pub fn voice_tokens(raw: str) -> Vec<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for cp in decode_cps_stt(raw) {
+        if (cp == 0x27u32 || cp == 0x2019u32) {
+            // Strip apostrophes to join contractions ("don't" -> "dont", "octo's" -> "octos")
+            continue
+        }
+        if (is_ascii_letter_cp(cp) || is_ascii_digit_cp(cp) || cp >= 0x80u32) {
+            push_utf8_char(mut out, cp_lower_stt(cp))
+        } else {
+            out.push_byte(' ')
+        }
+    }
+    let cleaned = out.to_str() catch { _ => "" }
+    let toks: Vec<str> = []
+    for p in cleaned.split(" ") {
+        let t = p.trim()
+        if (!t.is_empty()) { toks.push(t) }
+    }
+    toks
+}
+
+pub fn normalize_voice_text(raw: str) -> str {
+    std.text.join(voice_tokens(raw), " ")
+}
+
+fn is_short_vowel(b: u8) -> bool {
+    b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u' || b == 'y'
+}
+
+/// Produces a compact consonant/vowel-initial phonetic signature so common proper-noun
+/// STT drifts ("octo" vs "auto" / "otto" / "octa" / "okto") compare closely.
+pub fn phonetic_key(word: str) -> str {
+    let w = std.text.ascii_lower_str(word.trim())
+    if (w.is_empty()) { return "" }
+    let b = std.bytes.Bytes.with_capacity(w.len())
+    let last: u8 = 0
+    let n = w.len()
+    let i: u64 = 0
+
+    if (is_short_vowel(w.byte(0))) {
+        b.push_byte('A')
+        last = 'A'
+        while (i < n && is_short_vowel(w.byte(i))) { i += 1 }
+    }
+
+    while (i < n) {
+        let rest = w[i..n]
+        let emit_ch: u8 = 0
+        let step: u64 = 1
+        if (i == 0 && (rest.starts_with("kn") || rest.starts_with("gn"))) {
+            emit_ch = 'n'; step = 2
+        } else if (i == 0 && rest.starts_with("wr")) {
+            emit_ch = 'r'; step = 2
+        } else if (rest.starts_with("tch")) {
+            emit_ch = 'x'; step = 3
+        } else if (rest.starts_with("sh") || rest.starts_with("ch")) {
+            emit_ch = 'x'; step = 2
+        } else if (rest.starts_with("ph")) {
+            emit_ch = 'f'; step = 2
+        } else if (rest.starts_with("th")) {
+            emit_ch = 't'; step = 2
+        } else if (rest.starts_with("wh")) {
+            emit_ch = 'w'; step = 2
+        } else if (rest.starts_with("ck")) {
+            emit_ch = 'k'; step = 2
+        } else {
+            let c = w.byte(i)
+            if (is_short_vowel(c)) {
+                emit_ch = 0
+            } else if (c == 'c') {
+                if (i + 1 < n && (w.byte(i + 1) == 'e' || w.byte(i + 1) == 'i' || w.byte(i + 1) == 'y')) {
+                    emit_ch = 's'
+                } else {
+                    emit_ch = 'k'
+                }
+            } else if (c == 'q') {
+                emit_ch = 'k'
+            } else if (c == 'z') {
+                emit_ch = 's'
+            } else if (c == 'v') {
+                emit_ch = 'f'
+            } else {
+                emit_ch = c
+            }
+        }
+        if (emit_ch != 0u8 && emit_ch != last) {
+            b.push_byte(emit_ch)
+            last = emit_ch
+        }
+        i += step
+    }
+    b.to_str() catch { _ => "" }
+}
+
+/// Computes Unicode codepoint Levenshtein edit distance between two strings.
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let ra = decode_cps_stt(a)
+    let rb = decode_cps_stt(b)
+    let na = ra.len()
+    let nb = rb.len()
+    if (na == 0) { return nb }
+    if (nb == 0) { return na }
+
+    let prev: Vec<u64> = Vec.with_capacity(nb + 1)
+    let curr: Vec<u64> = Vec.filled(nb + 1, 0u64)
+    for j in 0..=nb { prev.push(j) }
+
+    for i in 1..=na {
+        curr[0] = i
+        for j in 1..=nb {
+            let cost: u64 = if (ra[i - 1] == rb[j - 1]) { 0u64 } else { 1u64 }
+            let del = prev[j] + 1
+            let ins = curr[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            curr[j] = std.num.min<u64>(del, std.num.min<u64>(ins, sub))
+        }
+        for j in 0..=nb { prev[j] = curr[j] }
+    }
+    prev[nb]
+}
+
+pub fn tokens_match_phonetic(spoken: str, target: str) -> bool {
+    if (spoken.is_empty() || target.is_empty()) { return false }
+    if (spoken == target) { return true }
+    let key_t = phonetic_key(target)
+    let key_s = phonetic_key(spoken)
+    if (key_t.len() >= 2 && key_s == key_t) { return true }
+    let raw_dist = levenshtein(spoken, target)
+    if (target.len() >= 4 && raw_dist <= 1) { return true }
+    if (target.len() >= 7 && raw_dist <= 2) { return true }
+    if (target.len() >= 4 && spoken.len() >= 3 && key_t.len() >= 2 && key_s.len() >= 2 &&
+        key_t.byte(0) == key_s.byte(0) && levenshtein(key_s, key_t) <= 1 && raw_dist <= 2) {
+        return true
+    }
+    false
+}
+
+fn match_tokens_phonetic_rec(spoken: [str], si: u64, target: [str], ti: u64) -> (u64, bool) {
+    if (ti == target.len()) { return (si, true) }
+    if (si >= spoken.len()) { return (0, false) }
+    let want = target[ti]
+    if (tokens_match_phonetic(spoken[si], want)) {
+        let (end_idx, ok) = match_tokens_phonetic_rec(spoken, si + 1, target, ti + 1)
+        if (ok) { return (end_idx, true) }
+    }
+    if (si + 1 < spoken.len() && tokens_match_phonetic("${spoken[si]}${spoken[si + 1]}", want)) {
+        let (end_idx, ok) = match_tokens_phonetic_rec(spoken, si + 2, target, ti + 1)
+        if (ok) { return (end_idx, true) }
+    }
+    (0, false)
+}
+
+pub fn match_tokens_phonetic_at(spoken: [str], start: u64, target: [str]) -> (u64, bool) {
+    let (end_idx, ok) = match_tokens_phonetic_rec(spoken, start, target, 0)
+    if (!ok) { return (0, false) }
+    (end_idx - start, true)
+}
+
+/// Scans `spoken` tokens for a phonetic (including split-token) match of `target`,
+/// returning `(matched, matched_text)`.
+pub fn match_tokens_phonetic(spoken: [str], target: [str]) -> (bool, str) {
+    if (spoken.len() == 0 || target.len() == 0) { return (false, "") }
+    for i in 0..spoken.len() {
+        let (consumed, ok) = match_tokens_phonetic_at(spoken, i, target)
+        if (ok) {
+            let parts: Vec<str> = []
+            for k in i..(i + consumed) { parts.push(spoken[k].clone()) }
+            return (true, std.text.join(parts, " "))
+        }
+    }
+    (false, "")
+}
+
+// =========================================================================
+// Parenthesized Choice-Group Expansion (for wake words & voice phrases)
+// =========================================================================
+
+fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == '(') { depth += 1 }
+        else if (b == ')' && depth > 0) { depth -= 1 }
+        else if (b == ',' && depth == 0) {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+fn cartesian_append(prefixes: [str], suffixes: [str], cap: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in prefixes {
+        for sf in suffixes {
+            out.push("${p}${sf}")
+            if (out.len() >= cap) { return out }
+        }
+    }
+    out
+}
+
+fn parse_choice_seq(s: str, pos_in: u64, in_group: bool) -> (Vec<str>, u64) {
+    let cur: Vec<str> = [""]
+    let pos = pos_in
+    while (pos < s.len()) {
+        let b = s.byte(pos)
+        if (in_group && (b == ',' || b == ')')) {
+            return (cur, pos)
+        }
+        if (b == '(') {
+            let (choices, end_pos, ok) = parse_choice_group(s, pos + 1)
+            if (ok) {
+                cur = cartesian_append(cur.view_of(), choices.view_of(), 256)
+                pos = end_pos + 1
+                continue
+            }
+        }
+        let d = std.text.decode_char(s, pos)
+        let step = std.num.max<u64>(d.len, 1u64)
+        let ch_s = s[pos..pos + step].clone()
+        for i in 0..cur.len() {
+            cur[i] = "${cur[i]}${ch_s}"
+        }
+        pos += step
+    }
+    (cur, pos)
+}
+
+fn parse_choice_group(s: str, pos_in: u64) -> (Vec<str>, u64, bool) {
+    let choices: Vec<str> = []
+    let pos = pos_in
+    loop {
+        let (branch, next_pos) = parse_choice_seq(s, pos, true)
+        for item in branch {
+            if (choices.len() >= 256) { break }
+            choices.push(item.clone())
+        }
+        if (next_pos >= s.len()) {
+            return ([], pos_in, false)
+        }
+        let b = s.byte(next_pos)
+        if (b == ')') {
+            return (choices, next_pos, true)
+        }
+        if (b == ',') {
+            pos = next_pos + 1
+            continue
+        }
+        return ([], pos_in, false)
+    }
+    ([], pos_in, false)
+}
+
+pub fn expand_choice_pattern(pattern: str) -> Vec<str> {
+    let trimmed = pattern.trim()
+    if (trimmed.is_empty()) { return [] }
+    let (raw, _) = parse_choice_seq(trimmed, 0, false)
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for c in raw {
+        let norm = collapse_ws(c)
+        if (norm.is_empty()) { continue }
+        let k = std.text.ascii_lower_str(norm)
+        if (!seen.contains(k)) {
+            let _ = seen.insert(k)
+            out.push(norm)
+        }
+    }
+    out
+}
+
+/// Checks if `transcript` matches any alias in `wake_word` (comma-separated, supporting "(a, b)" choices
+/// and phonetic matching), returning `(matched, remainder_after_wake_word)`.
+pub fn strip_wake_word(transcript: str, wake_word: str) -> (bool, str) {
+    let spoken = voice_tokens(transcript)
+    if (spoken.len() == 0 || wake_word.trim().is_empty()) { return (false, "") }
+    for alias in split_top_level_commas(wake_word) {
+        for trigger in expand_choice_pattern(alias) {
+            let target = voice_tokens(trigger)
+            if (target.len() == 0) { continue }
+            for i in 0..spoken.len() {
+                let (consumed, ok) = match_tokens_phonetic_at(spoken.view_of(), i, target.view_of())
+                if (ok) {
+                    let rem: Vec<str> = []
+                    for k in (i + consumed)..spoken.len() { rem.push(spoken[k].clone()) }
+                    return (true, std.text.join(rem, " "))
+                }
+            }
+        }
+    }
+    (false, "")
+}
+
+// =========================================================================
+// Wake-Word Arming State Machine
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WakeStateKind {
+    Disabled
+    Armed
+    SameUtterance
+    ArmedWindow
+    Waiting
+}
+
+pub fn WakeStateKind.as_str(k: WakeStateKind) -> str {
+    match (k) {
+        .Disabled => ""
+        .Armed => "armed"
+        .SameUtterance => "same_utterance"
+        .ArmedWindow => "armed_window"
+        .Waiting => "waiting"
+    }
+}
+
+@derive(Eq, Show)
+pub struct WakeEvalResult {
+    pub state: WakeStateKind = .Disabled
+    pub effective_text: str = ""
+    pub should_play_earcon: bool = false
+    pub commands_allowed: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct WakeWordState {
+    pub armed_until_ms: i64 = 0
+}
+
+pub fn WakeWordState.new() -> WakeWordState {
+    WakeWordState { armed_until_ms: 0 }
+}
+
+pub fn WakeWordState.is_armed(st: WakeWordState, now_ms: i64) -> bool {
+    st.armed_until_ms > 0 && now_ms <= st.armed_until_ms
+}
+
+pub fn WakeWordState.disarm(mut st: WakeWordState) {
+    st.armed_until_ms = 0
+}
+
+/// Evaluates an utterance against the configured wake word and arming window (`window_ms`, default 8000ms).
+/// - No wake word configured -> `.Disabled` (`commands_allowed = true`)
+/// - Standalone wake word ("octo") -> `.Armed` (arms window, `should_play_earcon = true`, `commands_allowed = false`)
+/// - Wake word + command ("octo mute") -> `.SameUtterance` (`effective_text = "mute"`, `should_play_earcon = true`, `commands_allowed = true`)
+/// - Follow-up within armed window -> `.ArmedWindow` (disarms window, `commands_allowed = true`)
+/// - Otherwise -> `.Waiting` (`commands_allowed = false` except for `ignore_wake_word` commands)
+pub fn WakeWordState.evaluate(
+    mut st: WakeWordState,
+    transcript: str,
+    wake_word: str,
+    window_ms_in: i64,
+    now_ms: i64,
+) -> WakeEvalResult {
+    let ww = wake_word.trim()
+    let norm = normalize_voice_text(transcript)
+    if (ww.is_empty()) {
+        st.armed_until_ms = 0
+        return WakeEvalResult {
+            state: .Disabled
+            effective_text: norm
+            should_play_earcon: false
+            commands_allowed: true
+        }
+    }
+    let window_ms = if (window_ms_in < 2000) { 8000 } else { window_ms_in }
+    let (matched, rem) = strip_wake_word(transcript, ww)
+    if (matched) {
+        if (rem.is_empty()) {
+            st.armed_until_ms = now_ms + window_ms
+            return WakeEvalResult {
+                state: .Armed
+                effective_text: ""
+                should_play_earcon: true
+                commands_allowed: false
+            }
+        }
+        st.armed_until_ms = 0
+        return WakeEvalResult {
+            state: .SameUtterance
+            effective_text: rem
+            should_play_earcon: true
+            commands_allowed: true
+        }
+    }
+    if (st.is_armed(now_ms)) {
+        st.armed_until_ms = 0
+        return WakeEvalResult {
+            state: .ArmedWindow
+            effective_text: norm
+            should_play_earcon: false
+            commands_allowed: true
+        }
+    }
+    st.armed_until_ms = 0
+    WakeEvalResult {
+        state: .Waiting
+        effective_text: ""
+        should_play_earcon: false
+        commands_allowed: false
+    }
+}
+
+test "phonetic key, Levenshtein, and phonetic token matching with split tokens" {
+    assert phonetic_key("octo") == "Akt"
+    assert phonetic_key("auto") == "At"
+    assert phonetic_key("knight") == "nght" || phonetic_key("knight") == "nht" || phonetic_key("knight").starts_with("n")
+    assert levenshtein("octo", "otto") == 1
+    assert levenshtein("kitten", "sitting") == 3
+
+    // Proper-noun STT drift ("auto", "otto", "octa" match "octo")
+    assert tokens_match_phonetic("auto", "octo")
+    assert tokens_match_phonetic("otto", "octo")
+    assert tokens_match_phonetic("octa", "octo")
+    assert !tokens_match_phonetic("banana", "octo")
+
+    // Split token recombination: "desk top" matches "desktop"
+    let (ok, matched) = match_tokens_phonetic(["switch", "to", "desk", "top"], ["switch", "to", "desktop"])
+    assert ok && matched == "switch to desk top"
+}
+
+test "wake-word arming state machine handles armed window, same utterance, expiry, and choice groups" {
+    let st = WakeWordState.new()
+    let ww = "(hey, ok) octo, octothorpe"
+
+    // Unarmed random speech -> Waiting
+    let r0 = st.evaluate("hello chat how are you", ww, 8000, 1000)
+    assert r0.state == .Waiting && !r0.commands_allowed && !r0.should_play_earcon
+
+    // Standalone wake word (even with phonetic drift "hey otto") -> Armed + earcon
+    let r1 = st.evaluate("hey otto", ww, 8000, 2000)
+    assert r1.state == .Armed && r1.should_play_earcon && !r1.commands_allowed && st.is_armed(5000)
+
+    // Follow-up command within 8s window -> ArmedWindow (consumes armed state)
+    let r2 = st.evaluate("switch to desktop", ww, 8000, 5000)
+    assert r2.state == .ArmedWindow && r2.commands_allowed && r2.effective_text == "switch to desktop"
+    assert !st.is_armed(5100)
+
+    // Same-utterance wake word + command -> SameUtterance + earcon
+    let r3 = st.evaluate("Octothorpe, clip that!", ww, 8000, 10000)
+    assert r3.state == .SameUtterance && r3.commands_allowed && r3.should_play_earcon && r3.effective_text == "clip that"
+
+    // Expiry after window
+    let _ = st.evaluate("ok octo", ww, 5000, 20000)
+    assert !st.is_armed(26000)
+    let r4 = st.evaluate("mute audio", ww, 5000, 26000)
+    assert r4.state == .Waiting && !r4.commands_allowed
+}

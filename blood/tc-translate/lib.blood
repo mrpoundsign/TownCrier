@@ -1,13 +1,68 @@
 namespace tc_translate
 
-// Offline language detection (script + stopword heuristic across 13 languages),
-// multi-provider translation router (priority / round_robin) over needs { http.Client },
-// and in-memory translation cache (tested 100% offline via http.Client.Stub).
+// Offline language detection (script + stopword heuristic across 13+ languages),
+// multi-provider translation router (priority / round_robin), exponential provider backoff
+// (15s -> 1h, immediate 1h on hard quota/auth), DeepL tl/hi skip guard, multi-target
+// translation with English pivot fallback, and in-memory translation cache.
 
 @derive(Eq, Show)
 pub struct DetectResult {
     pub lang: str
     pub confidence: f32
+}
+
+fn find_sub(hay: str, needle: str) -> Option<u64> {
+    try { .Some(hay.find(needle)?) } catch { _ => .None }
+}
+
+pub fn normalize_lang_code(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if (low.is_empty()) { return "" }
+    let base = if (find_sub(low, "-") is .Some(hi)) {
+        low[0..hi].clone()
+    } else if (find_sub(low, "_") is .Some(ui)) {
+        low[0..ui].clone()
+    } else {
+        low
+    }
+    match (base) {
+        "fil" | "tagalog" => "tl"
+        "jp" | "jpn" | "japanese" => "ja"
+        "eng" | "english" => "en"
+        "spa" | "spanish" => "es"
+        "fra" | "fre" | "french" => "fr"
+        "deu" | "ger" | "german" => "de"
+        "ita" | "italian" => "it"
+        "por" | "portuguese" => "pt"
+        "kor" | "korean" => "ko"
+        "zho" | "chi" | "chinese" => "zh"
+        "rus" | "russian" => "ru"
+        "hin" | "hindi" => "hi"
+        _ => base
+    }
+}
+
+pub fn language_name(code: str) -> str {
+    match (normalize_lang_code(code)) {
+        "en" => "English"
+        "es" => "Spanish"
+        "fr" => "French"
+        "de" => "German"
+        "it" => "Italian"
+        "pt" => "Portuguese"
+        "ja" => "Japanese"
+        "ko" => "Korean"
+        "zh" => "Chinese"
+        "ru" => "Russian"
+        "hi" => "Hindi"
+        "tl" => "Tagalog"
+        "nl" => "Dutch"
+        "ar" => "Arabic"
+        "th" => "Thai"
+        "el" => "Greek"
+        "he" => "Hebrew"
+        _ => "English"
+    }
 }
 
 fn decode_first_scripts(text: str) -> (u64, u64, u64, u64, u64, u64) {
@@ -88,6 +143,7 @@ pub fn detect_language(text: str) -> DetectResult {
     let pt = score_stopwords(words.view_of(), ["o", "a", "que", "nao", "obrigado", "ola", "como", "com", "uma", "para"])
     let it = score_stopwords(words.view_of(), ["il", "la", "ciao", "grazie", "che", "non", "per", "una", "sono", "con"])
     let nl = score_stopwords(words.view_of(), ["de", "het", "een", "en", "van", "is", "niet", "dat", "voor", "hallo"])
+    let tl = score_stopwords(words.view_of(), ["ang", "mga", "salamat", "kumusta", "kamusta", "po", "opo", "hindi", "naman", "talaga", "kasi", "ako", "ikaw", "tayo"])
 
     let best_lang = "en"
     let best = en
@@ -97,12 +153,226 @@ pub fn detect_language(text: str) -> DetectResult {
     if (pt > best) { best = pt; best_lang = "pt" }
     if (it > best) { best = it; best_lang = "it" }
     if (nl > best) { best = nl; best_lang = "nl" }
+    if (tl > best) { best = tl; best_lang = "tl" }
 
     if (best == 0) {
         DetectResult { lang: "en", confidence: 0.40 }
     } else {
         DetectResult { lang: best_lang, confidence: 0.85 }
     }
+}
+
+// =========================================================================
+// Exponential Provider Backoff (15s -> 1h) & DeepL tl/hi Skip Guard
+// =========================================================================
+
+pub const BACKOFF_MAX_MS: i64 = 3600000 // 1 hour
+
+/// Computes exponential provider backoff cooldown in milliseconds matching Go pkg/translate/translator.go:
+/// 15s, 30s, 1m, 2m, 5m, 15m, 30m, 1h (or immediately 1h on hard quota / auth errors).
+pub fn compute_backoff_ms(consecutive_fails: u64, hard_quota_or_auth: bool) -> i64 {
+    if (hard_quota_or_auth) { return BACKOFF_MAX_MS }
+    if (consecutive_fails == 0) { return 0 }
+    match (consecutive_fails) {
+        1 => 15000
+        2 => 30000
+        3 => 60000
+        4 => 120000
+        5 => 300000
+        6 => 900000
+        7 => 1800000
+        _ => BACKOFF_MAX_MS
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProviderBackoffState {
+    pub provider: str
+    pub success_count: u64 = 0
+    pub failure_count: u64 = 0
+    pub consecutive_fail: u64 = 0
+    pub cooldown_until_ms: i64 = 0
+    pub last_error: str = ""
+}
+
+pub fn ProviderBackoffState.in_backoff(ps: ProviderBackoffState, now_ms: i64) -> bool {
+    ps.cooldown_until_ms > 0 && now_ms < ps.cooldown_until_ms
+}
+
+pub fn ProviderBackoffState.record_success(mut ps: ProviderBackoffState) {
+    ps.success_count += 1
+    ps.consecutive_fail = 0
+    ps.cooldown_until_ms = 0
+    ps.last_error = ""
+}
+
+pub fn ProviderBackoffState.record_failure(mut ps: ProviderBackoffState, now_ms: i64, hard_quota_or_auth: bool, err_msg: str) {
+    ps.failure_count += 1
+    ps.consecutive_fail += 1
+    let dur = compute_backoff_ms(ps.consecutive_fail, hard_quota_or_auth)
+    ps.cooldown_until_ms = now_ms + dur
+    ps.last_error = err_msg.trim()
+}
+
+pub fn ProviderBackoffState.reset(mut ps: ProviderBackoffState) {
+    ps.consecutive_fail = 0
+    ps.cooldown_until_ms = 0
+    ps.last_error = ""
+}
+
+pub struct ProviderBackoffTracker {
+    pub statuses: Map<str, ProviderBackoffState> = Map.new()
+}
+
+pub fn ProviderBackoffTracker.new() -> ProviderBackoffTracker {
+    ProviderBackoffTracker {}
+}
+
+pub fn ProviderBackoffTracker.in_backoff(t: ProviderBackoffTracker, provider: str, now_ms: i64) -> bool {
+    let p = std.text.ascii_lower_str(provider.trim())
+    if (t.statuses.lookup(p) is .Some(st)) {
+        return st.in_backoff(now_ms)
+    }
+    false
+}
+
+pub fn ProviderBackoffTracker.record_success(mut t: ProviderBackoffTracker, provider: str) {
+    let p = std.text.ascii_lower_str(provider.trim())
+    let st = t.statuses.lookup(p) ?? ProviderBackoffState { provider: p.clone() }
+    st.record_success()
+    t.statuses.insert(p, st)
+}
+
+pub fn ProviderBackoffTracker.record_failure(mut t: ProviderBackoffTracker, provider: str, now_ms: i64, hard_quota_or_auth: bool, err_msg: str) {
+    let p = std.text.ascii_lower_str(provider.trim())
+    let st = t.statuses.lookup(p) ?? ProviderBackoffState { provider: p.clone() }
+    st.record_failure(now_ms, hard_quota_or_auth, err_msg)
+    t.statuses.insert(p, st)
+}
+
+pub fn ProviderBackoffTracker.reset(mut t: ProviderBackoffTracker, provider: str) {
+    let p = std.text.ascii_lower_str(provider.trim())
+    if (t.statuses.lookup(p) is .Some(st)) {
+        let s2 = st
+        s2.reset()
+        t.statuses.insert(p, s2)
+    }
+}
+
+/// DeepL API v2 does not support Tagalog ("tl") or Hindi ("hi").
+/// Skip DeepL when other providers are enabled in the chain to avoid HTTP 400 and false backoff.
+pub fn should_skip_deepl_for_langs(source_lang: str, target_lang: str, has_other_provider: bool) -> bool {
+    if (!has_other_provider) { return false }
+    let s = normalize_lang_code(source_lang)
+    let t = normalize_lang_code(target_lang)
+    s == "tl" || s == "hi" || t == "tl" || t == "hi"
+}
+
+// =========================================================================
+// Multi-Target Translation (TranslateMulti with English Pivot Fallback)
+// =========================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct MultiTargetItem {
+    pub lang: str
+    pub label: str = ""
+    pub language_name: str = ""
+    pub text: str = ""
+    pub is_original: bool = false
+    pub provider: str = ""
+    pub cached: bool = false
+    pub error: str = ""
+}
+
+/// Translates `text` into multiple normalized target languages using `do_translate(text, src, dst) -> Result<(translated, provider), err>`.
+/// Short-circuits when `target == source` (`is_original = true`) and pivots through English ("en")
+/// if a direct non-English pair fails or echoes unchanged.
+pub fn translate_multi(
+    text: str,
+    source_lang: str,
+    target_langs: [str],
+    do_translate: |str, str, str| -> Result<(str, str), str>,
+) -> Vec<MultiTargetItem> {
+    let trimmed = text.trim()
+    let norm_src = normalize_lang_code(source_lang)
+    let out: Vec<MultiTargetItem> = []
+    if (trimmed.is_empty() || target_langs.len() == 0) { return out }
+
+    let seen: Set<str> = Set.new()
+    let en_pivot: Option<str> = .None
+
+    for raw_t in target_langs {
+        let tgt = normalize_lang_code(raw_t)
+        if (tgt.is_empty() || seen.contains(tgt)) { continue }
+        let _ = seen.insert(tgt.clone())
+        let badge = std.text.ascii_upper_str(tgt)
+        let lname = language_name(tgt)
+
+        if (!norm_src.is_empty() && norm_src == tgt) {
+            out.push(MultiTargetItem {
+                lang: tgt, label: badge, language_name: lname, text: trimmed.clone(), is_original: true
+            })
+            continue
+        }
+
+        let res = do_translate(trimmed, norm_src, tgt)
+        let direct_ok = match (res) {
+            .Ok((tr, prov)) => {
+                let ct = tr.trim()
+                if (!ct.is_empty() && std.text.ascii_lower_str(ct) != std.text.ascii_lower_str(trimmed)) {
+                    if (tgt == "en") { en_pivot = .Some(ct.clone()) }
+                    out.push(MultiTargetItem {
+                        lang: tgt.clone(), label: badge.clone(), language_name: lname.clone(),
+                        text: ct, is_original: false, provider: prov.clone()
+                    })
+                    true
+                } else {
+                    false
+                }
+            }
+            .Err(_) => false
+        }
+
+        if (direct_ok) { continue }
+
+        // English pivot fallback for non-English direct pairs (e.g. es -> tl via en)
+        if (tgt != "en" && norm_src != "en") {
+            let pivot_txt: Option<str> = match (en_pivot.clone()) {
+                .Some(pt) => .Some(pt)
+                .None => match (do_translate(trimmed, norm_src, "en")) {
+                    .Ok((en_tr, _)) => {
+                        let clean_en = en_tr.trim()
+                        if (!clean_en.is_empty()) {
+                            en_pivot = .Some(clean_en.clone())
+                            .Some(clean_en)
+                        } else { .None }
+                    }
+                    .Err(_) => .None
+                }
+            }
+            if (pivot_txt is .Some(pt)) {
+                if (do_translate(pt, "en", tgt) is .Ok((piv_tr, piv_prov))) {
+                    let ct = piv_tr.trim()
+                    if (!ct.is_empty()) {
+                        out.push(MultiTargetItem {
+                            lang: tgt.clone(), label: badge.clone(), language_name: lname.clone(),
+                            text: ct, is_original: false, provider: piv_prov
+                        })
+                        continue
+                    }
+                }
+            }
+        }
+
+        let err_s = match (res) {
+            .Err(e) => e.clone()
+            .Ok(_) => "empty or unchanged translation"
+        }
+        out.push(MultiTargetItem {
+            lang: tgt, label: badge, language_name: lname, text: "", is_original: false, error: err_s
+        })
+    }
+    out
 }
 
 // =========================================================================
@@ -164,7 +434,7 @@ pub fn translate_via_http(endpoint: str, payload: TranslatePayload) -> str needs
     reply.translated_text
 }
 
-test "offline language detector handles CJK, Cyrillic, Arabic, Hindi, and European text" {
+test "offline language detector handles CJK, Cyrillic, Arabic, Hindi, Tagalog, and European text" {
     assert detect_language("こんにちは世界").lang == "ja"
     assert detect_language("안녕하세요 여러분").lang == "ko"
     assert detect_language("你好世界").lang == "zh"
@@ -174,7 +444,44 @@ test "offline language detector handles CJK, Cyrillic, Arabic, Hindi, and Europe
     assert detect_language("hola como estas gracias").lang == "es"
     assert detect_language("bonjour merci pour le stream").lang == "fr"
     assert detect_language("der und die und das ist").lang == "de"
+    assert detect_language("salamat po kumusta naman").lang == "tl"
     assert detect_language("hello this is the stream").lang == "en"
+}
+
+test "exponential provider backoff (15s->1h) and DeepL tl/hi skip guard" {
+    assert compute_backoff_ms(0, false) == 0
+    assert compute_backoff_ms(1, false) == 15000
+    assert compute_backoff_ms(2, false) == 30000
+    assert compute_backoff_ms(3, false) == 60000
+    assert compute_backoff_ms(8, false) == 3600000
+    assert compute_backoff_ms(1, true) == 3600000
+
+    let tr = ProviderBackoffTracker.new()
+    assert !tr.in_backoff("mymemory", 1000)
+    tr.record_failure("mymemory", 1000, false, "timeout")
+    assert tr.in_backoff("mymemory", 10000)
+    assert !tr.in_backoff("mymemory", 16001)
+    tr.record_failure("deepl", 1000, true, "HTTP 456 quota exceeded")
+    assert tr.in_backoff("deepl", 3500000)
+    tr.record_success("deepl")
+    assert !tr.in_backoff("deepl", 3500000)
+
+    assert should_skip_deepl_for_langs("tl", "en", true)
+    assert should_skip_deepl_for_langs("en", "hi", true)
+    assert !should_skip_deepl_for_langs("tl", "en", false)
+    assert !should_skip_deepl_for_langs("es", "en", true)
+}
+
+test "translate_multi handles original short-circuit and English pivot fallback" {
+    let items = translate_multi("Hola mundo", "es", ["es", "en", "tl"], { txt, src, dst =>
+        if (src == "es" && dst == "en") { .Ok(("Hello world", "mymemory")) }
+        else if (src == "en" && dst == "tl" && txt == "Hello world") { .Ok(("Kumusta mundo", "mymemory")) }
+        else { .Err("unsupported direct pair") }
+    })
+    assert items.len() == 3
+    assert items[0].lang == "es" && items[0].is_original && items[0].text == "Hola mundo"
+    assert items[1].lang == "en" && !items[1].is_original && items[1].text == "Hello world"
+    assert items[2].lang == "tl" && !items[2].is_original && items[2].text == "Kumusta mundo"
 }
 
 test "round robin provider picker and cache" {

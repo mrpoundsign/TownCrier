@@ -179,6 +179,7 @@ fn is_exact_hallucination(norm: str) -> bool {
 }
 
 fn is_prefix_hallucination(low: str) -> bool {
+    if (low.contains("amara.org")) { return true }
     let prefixes: [str; 7] = [
         "subtitles by ", "captions by ", "transcribed by ", "translated by ",
         "amara.org", "www.", "http://",
@@ -192,6 +193,7 @@ fn is_prefix_hallucination(low: str) -> bool {
 fn is_degenerate_repetition(norm: str) -> bool {
     let words = norm.split(" ")
     if (words.len() < 5) { return false }
+    // 1. 5+ identical consecutive single words
     let consec: u64 = 1
     for i in 1..words.len() {
         if (words[i] == words[i - 1]) {
@@ -201,18 +203,45 @@ fn is_degenerate_repetition(norm: str) -> bool {
             consec = 1
         }
     }
+    // 2. Dominant single word accounting for >= 80% of 6+ word output
+    if (words.len() >= 6) {
+        let counts: Map<str, u64> = Map.new()
+        for w in words {
+            let next = (counts.lookup(w) ?? 0u64) + 1
+            counts.insert(w.clone(), next)
+            if (next * 5 >= words.len() * 4) { return true }
+        }
+    }
+    // 3. 4+ consecutive repeated 2-word or 3-word phrases
+    for span in 2u64..=3u64 {
+        if (words.len() < span * 4) { continue }
+        let repeats: u64 = 1
+        let i = span
+        while (i + span <= words.len()) {
+            let matched = for k in 0..span {
+                if (words[i + k] != words[i - span + k]) { break false }
+            } else { true }
+            if (matched) {
+                repeats += 1
+                if (repeats >= 4) { return true }
+            } else {
+                repeats = 1
+            }
+            i += span
+        }
+    }
     false
 }
 
-/// Cleans raw Whisper transcript output, returning "" for non-speech tags, silence
-/// hallucinations, and degenerate repetition loops.
+/// Cleans raw Whisper transcript output, returning "" for non-speech tags, punctuation-only,
+/// silence hallucinations, and degenerate repetition loops.
 pub fn clean_transcript(raw: str) -> str {
     let stripped = strip_audio_annotations(raw)
     if (stripped.is_empty()) { return "" }
     let low = std.text.ascii_lower_str(stripped)
     if (is_prefix_hallucination(low)) { return "" }
     let norm = normalize_hallucination_key(stripped)
-    if (is_exact_hallucination(norm)) { return "" }
+    if (norm.is_empty() || is_exact_hallucination(norm)) { return "" }
     if (is_degenerate_repetition(norm)) { return "" }
     stripped
 }
@@ -226,4 +255,8 @@ test "clean_transcript strips annotations, rejects hallucinations, preserves spe
     assert clean_transcript("po po po po po") == ""
     assert clean_transcript("Hello chat (really) how are you?") == "Hello chat (really) how are you?"
     assert clean_transcript("Thank you for the raid Alice!") == "Thank you for the raid Alice!"
+    assert clean_transcript("... !!! ???") == ""
+    assert clean_transcript("hello hello hello hello world hello") == ""
+    assert clean_transcript("let go let go let go let go") == ""
+    assert clean_transcript("Visit amara.org for captions") == ""
 }

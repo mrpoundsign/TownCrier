@@ -1,0 +1,483 @@
+namespace tc_chat
+
+// Smart voice gender classification, username gender inference, Alejo Pronouns parsing & TTL cache,
+// and gender-aware voice pool filtering/selection (port of Go pkg/chat/gender.go & pkg/chat/pronouns.go).
+
+@derive(Copy, Eq, Show)
+pub enum ChatterGender {
+    Unknown
+    Feminine
+    Masculine
+    Neutral
+}
+
+pub const UNKNOWN_GENDER_BALANCED: str = "balanced"
+pub const UNKNOWN_GENDER_PREFER_FEMININE: str = "prefer_feminine"
+pub const UNKNOWN_GENDER_PREFER_MASCULINE: str = "prefer_masculine"
+pub const UNKNOWN_GENDER_PREFER_NEUTRAL: str = "prefer_neutral"
+pub const UNKNOWN_GENDER_DEFAULT_VOICE: str = "default_voice"
+
+pub const POSITIVE_PRONOUN_TTL_SEC: i64 = 30 * 24 * 3600
+pub const NEGATIVE_PRONOUN_TTL_SEC: i64 = 7 * 24 * 3600
+pub const PRONOUN_NEGATIVE_SENTINEL: str = "none"
+
+pub fn normalize_unknown_gender_policy(policy: str) -> str {
+    match (std.text.ascii_lower_str(policy.trim())) {
+        "prefer_feminine" | "feminine" | "female" | "f" => UNKNOWN_GENDER_PREFER_FEMININE
+        "prefer_masculine" | "masculine" | "male" | "m" => UNKNOWN_GENDER_PREFER_MASCULINE
+        "prefer_neutral" | "neutral" | "n" | "blended" => UNKNOWN_GENDER_PREFER_NEUTRAL
+        "default_voice" | "default" => UNKNOWN_GENDER_DEFAULT_VOICE
+        _ => UNKNOWN_GENDER_BALANCED
+    }
+}
+
+/// Classifies a canonical TownCrier voice ID (or display label ending in `(id)`) into ChatterGender.
+pub fn classify_voice_gender(voice_id: str) -> ChatterGender {
+    let id = std.text.ascii_lower_str(voice_id.trim())
+    if (id.ends_with(")")) {
+        let open_idx: Option<u64> = .None
+        for i in 0..id.len() {
+            if (id.byte(i) == '(') { open_idx = .Some(i) }
+        }
+        if (open_idx is .Some(oi)) {
+            let inner = id[oi + 1..id.len() - 1].trim()
+            if (!inner.is_empty()) { id = inner }
+        }
+    }
+    if (id.is_empty()) { return .Feminine }
+
+    if (id.starts_with("supertonic:")) {
+        let after = id[11..id.len()].clone()
+        if (after.starts_with("f")) { return .Feminine }
+        if (after.starts_with("m")) { return .Masculine }
+    }
+    if (id.starts_with("kitten_mini:")) {
+        let after = id[12..id.len()].clone()
+        if (after == "m4") { return .Neutral }
+        if (after.starts_with("f")) { return .Feminine }
+        if (after.starts_with("m")) { return .Masculine }
+    }
+    if (id.starts_with("kitten_nano:")) {
+        let after = id[12..id.len()].clone()
+        if (after == "m4") { return .Neutral }
+        if (after.starts_with("f")) { return .Feminine }
+        if (after.starts_with("m")) { return .Masculine }
+    }
+    if (id.starts_with("piper:")) {
+        let raw = id[6..id.len()].clone()
+        let num_s = if (raw.starts_with("spk_")) { raw[4..raw.len()].clone() } else { raw }
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch { _ => .None }
+        if (parsed is .Some(n)) {
+            if (n == 20 || n % 2 == 1) { return .Masculine }
+            return .Feminine
+        }
+    }
+
+    let bare = if (id.starts_with("kokoro_intl:")) {
+        id[12..id.len()].clone()
+    } else if (id.starts_with("kokoro:")) {
+        id[7..id.len()].clone()
+    } else {
+        id
+    }
+    if (bare == "af") { return .Feminine }
+    if (bare.len() >= 3 && bare.byte(2) == '_') {
+        let g = bare.byte(1)
+        if (g == 'f') { return .Feminine }
+        if (g == 'm') { return .Masculine }
+    }
+    .Unknown
+}
+
+/// Maps an api.pronouns.alejo.io pronoun_id to ChatterGender (pkg/chat/pronouns.go).
+pub fn gender_from_pronoun_id(pronoun_id: str) -> ChatterGender {
+    match (std.text.ascii_lower_str(pronoun_id.trim())) {
+        "sheher" | "shethey" | "fae" | "faefaer" | "vever" | "ziehir" => .Feminine
+        "hehim" | "hethey" | "heshe" => .Masculine
+        "theythem" | "shehe" | "itits" | "any" | "other" | "ask" | "avoid" | "xexem" | "eyem" => .Neutral
+        _ => .Unknown
+    }
+}
+
+fn combine_pronoun_ids(primary: str, alt: str) -> str {
+    let p = std.text.ascii_lower_str(primary.trim())
+    let a = std.text.ascii_lower_str(alt.trim())
+    if (p == "sheher" && a == "theythem") { return "shethey" }
+    if (p == "hehim" && a == "theythem") { return "hethey" }
+    p
+}
+
+/// Parses an api.pronouns.alejo.io/v1/users/{login} JSON response (array or object format).
+pub fn parse_alejo_pronouns_json(raw: [u8]) -> Option<str> {
+    let s = (std.text.from_utf8_slice(raw) catch { _ => return .None }).trim()
+    if (s.is_empty() || s == "[]" || s == "null") {
+        return .Some(PRONOUN_NEGATIVE_SENTINEL)
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(s).view_of())
+    let target = if (s.starts_with("[")) {
+        try { cur.index(0)? } catch { _ => return .Some(PRONOUN_NEGATIVE_SENTINEL) }
+    } else {
+        cur
+    }
+    let pid = try { target.field("pronoun_id")?.as_str()? } catch { _ => "" }
+    if (pid.trim().is_empty()) {
+        return .Some(PRONOUN_NEGATIVE_SENTINEL)
+    }
+    let alt = try { target.field("alt_pronoun_id")?.as_str()? } catch { _ => "" }
+    .Some(combine_pronoun_ids(pid, alt))
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PronounCacheEntry {
+    pub pronoun_id: str
+    pub updated_at_sec: i64
+}
+
+@derive(std.Json, Eq, Show)
+struct PronounDiskFile {
+    version: i64 = 1
+    entries: Map<str, PronounCacheEntry> = Map.new()
+}
+
+/// In-memory + JSON disk TTL cache for Alejo Pronouns lookups (30d positive, 7d negative).
+pub struct PronounCache {
+    pub entries: Map<str, PronounCacheEntry> = Map.new()
+}
+
+pub fn PronounCache.new() -> PronounCache {
+    PronounCache {}
+}
+
+fn norm_pronoun_key(user_name: str) -> str {
+    let t = user_name.trim()
+    let bare = if (t.starts_with("@")) { t[1..t.len()].clone() } else { t }
+    std.text.ascii_lower_str(bare.trim())
+}
+
+pub fn PronounCache.set(mut c: PronounCache, user_name: str, pronoun_id: str, now_sec: i64) {
+    let key = norm_pronoun_key(user_name)
+    if (key.is_empty()) { return }
+    let pid = std.text.ascii_lower_str(pronoun_id.trim())
+    let stored = if (pid.is_empty()) { PRONOUN_NEGATIVE_SENTINEL } else { pid }
+    c.entries.insert(key, PronounCacheEntry { pronoun_id: stored, updated_at_sec: now_sec })
+}
+
+pub fn PronounCache.lookup_gender(c: PronounCache, user_name: str, now_sec: i64) -> Option<ChatterGender> {
+    let key = norm_pronoun_key(user_name)
+    if (key.is_empty()) { return .None }
+    let .Some(entry) = c.entries.lookup(key) else { return .None }
+    let is_neg = entry.pronoun_id.is_empty() || entry.pronoun_id == PRONOUN_NEGATIVE_SENTINEL
+    let ttl = if (is_neg) { NEGATIVE_PRONOUN_TTL_SEC } else { POSITIVE_PRONOUN_TTL_SEC }
+    if (now_sec - entry.updated_at_sec > ttl) {
+        return .None
+    }
+    if (is_neg) { return .None }
+    let g = gender_from_pronoun_id(entry.pronoun_id)
+    if (g == .Unknown) { .None } else { .Some(g) }
+}
+
+pub fn PronounCache.save_disk(c: PronounCache, path: str) -> bool needs { std.sys.Fs } {
+    let payload = PronounDiskFile { version: 1, entries: c.entries.clone() }
+    std.sys.write_text(path, std.json.encode_pretty(payload)) catch { _ => return false }
+    true
+}
+
+pub fn PronounCache.load_disk(mut c: PronounCache, path: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => return false }
+    let parsed = std.json.decode<PronounDiskFile>(raw) catch { _ => return false }
+    for k in parsed.entries.keys_view() {
+        if (parsed.entries.lookup(k) is .Some(v)) {
+            let nk = norm_pronoun_key(k)
+            if (!nk.is_empty() && !v.pronoun_id.is_empty()) {
+                c.entries.insert(nk, v)
+            }
+        }
+    }
+    true
+}
+
+// =========================================================================
+// Username Tokenization & Smart Gender Inference (pkg/chat/gender.go)
+// =========================================================================
+
+pub fn tokenize_username(name: str) -> Vec<str> {
+    let trimmed = name.trim()
+    let s = if (trimmed.starts_with("@")) { trimmed[1..trimmed.len()].trim() } else { trimmed }
+    if (s.is_empty()) { return [] }
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = s.len()
+    for i in 0..n {
+        let ch = s.byte(i)
+        let is_alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+        if (!is_alpha) {
+            if (cur.len() > 0) {
+                out.push(std.text.ascii_lower_str(cur.to_str() ?? ""))
+                cur.clear()
+            }
+            continue
+        }
+        if (cur.len() > 0 && i > 0) {
+            let prev = s.byte(i - 1)
+            let prev_low = prev >= 'a' && prev <= 'z'
+            let prev_up = prev >= 'A' && prev <= 'Z'
+            let cur_up = ch >= 'A' && ch <= 'Z'
+            let next_low = i + 1 < n && s.byte(i + 1) >= 'a' && s.byte(i + 1) <= 'z'
+            if ((prev_low && cur_up) || (prev_up && cur_up && next_low)) {
+                out.push(std.text.ascii_lower_str(cur.to_str() ?? ""))
+                cur.clear()
+            }
+        }
+        cur.push_byte(ch)
+    }
+    if (cur.len() > 0) {
+        out.push(std.text.ascii_lower_str(cur.to_str() ?? ""))
+    }
+    out
+}
+
+fn is_stream_noise_token(tok: str) -> bool {
+    match (tok) {
+        "tv" | "ttv" | "yt" | "live" | "gaming" | "gamer" | "plays" | "playz" |
+        "streams" | "stream" | "official" | "real" | "the" | "its" | "itz" |
+        "im" | "iam" | "xx" | "xxx" | "xo" | "xoxo" | "not" | "just" => true
+        _ => false
+    }
+}
+
+fn gendered_keyword(tok: str) -> ChatterGender {
+    match (tok) {
+        // Masculine honorifics & role words
+        "mr" | "mister" | "sir" | "sire" | "lord" | "king" | "prince" | "duke" |
+        "baron" | "emperor" | "tsar" | "sultan" | "boy" | "boi" | "boii" | "yaboi" |
+        "guy" | "dude" | "dudebro" | "bro" | "bruh" | "brother" | "dad" | "daddy" |
+        "papa" | "poppa" | "father" | "padre" | "hubby" | "husband" | "son" | "uncle" |
+        "grandpa" | "gramps" | "granddad" | "man" | "men" | "gentleman" | "gent" |
+        "lad" | "fella" | "chap" | "bloke" | "geezer" | "beard" | "bearded" |
+        "mustache" | "moustache" | "monk" | "friar" | "wizard" | "warlock" | "sorcerer" |
+        "knight" | "cowboy" | "fanboy" | "catboy" | "bachelor" | "salesman" |
+        "businessman" | "patriarch" | "senor" | "monsieur" | "herr" | "kun" |
+        "oniisan" | "oniichan" | "ojisan" | "husbando" => .Masculine
+
+        // Feminine honorifics & role words
+        "ms" | "mrs" | "miss" | "missy" | "mademoiselle" | "madam" | "madame" | "maam" |
+        "lady" | "queen" | "princess" | "duchess" | "baroness" | "countess" | "empress" |
+        "goddess" | "girl" | "gurl" | "grl" | "girly" | "gal" | "lass" | "lassie" |
+        "chick" | "babe" | "sis" | "sista" | "sister" | "mom" | "mommy" | "mama" |
+        "mamma" | "mum" | "mummy" | "mother" | "madre" | "wifey" | "wife" | "daughter" |
+        "aunt" | "auntie" | "grandma" | "granny" | "nana" | "woman" | "women" | "female" |
+        "maiden" | "damsel" | "diva" | "vixen" | "witch" | "witchy" | "sorceress" |
+        "priestess" | "enchantress" | "heroine" | "cowgirl" | "fangirl" | "catgirl" |
+        "egirl" | "ballerina" | "mermaid" | "fairy" | "pixie" | "valkyrie" | "bride" |
+        "widow" | "matriarch" | "senora" | "senorita" | "frau" | "fraulein" |
+        "oneesan" | "oneechan" | "waifu" => .Feminine
+
+        _ => .Unknown
+    }
+}
+
+const FEM_GIVEN_NAMES: str = "|aaliyah|abby|abigail|ada|addison|adelaide|adele|adeline|adriana|adrienne|agatha|agnes|aileen|aimee|akari|alana|alanna|alexa|alexandra|alexia|alice|alicia|alina|alison|allison|alma|alyssa|amanda|amber|amelia|amelie|amina|amy|ana|anastasia|andrea|angela|angelica|angelina|angie|anita|ann|anna|annabelle|anne|annette|annie|anya|april|aria|ariana|arianna|ariel|arlene|ashley|astrid|athena|aubrey|audrey|aurora|autumn|ava|ayaka|beatrice|becky|belinda|bella|bernadette|beth|bethany|betsy|betty|beverly|bianca|bonnie|brandi|brandy|breanna|brenda|briana|brianna|bridget|brielle|brigitte|brittany|brittney|brooke|brooklyn|caitlin|caitlyn|camila|camilla|camille|candace|candice|cara|carina|carla|carly|carmen|carol|carolina|caroline|carolyn|carrie|cassandra|cassidy|cassie|catalina|catherine|cathleen|cathy|cecilia|celeste|celia|celine|chantal|charlene|charlotte|chelsea|cherie|cheryl|chloe|christa|christina|christine|christy|cindy|claire|clara|clarissa|claudia|clementine|colette|colleen|connie|constance|cora|corinne|courtney|crystal|cynthia|daisy|dana|daniela|daniella|danielle|daphne|darlene|dawn|deanna|debbie|deborah|debra|deirdre|delia|delilah|denise|desiree|destiny|diana|diane|dianna|dianne|dina|dolores|donna|dora|doris|dorothy|edith|edna|eileen|elaine|eleanor|elena|eliana|elisa|elisabeth|elise|eliza|elizabeth|ella|ellen|ellie|eloise|elsa|elsie|emilia|emily|emma|erica|erika|erin|esmeralda|estelle|esther|ethel|eva|evangeline|eve|evelyn|everly|faith|fatima|faye|felicia|felicity|fernanda|fiona|flora|florence|frances|francesca|francine|freya|gabriela|gabriella|gabrielle|gail|gemma|genevieve|georgia|georgina|gia|gianna|gillian|gina|ginger|giselle|gladys|gloria|grace|gracie|greta|gretchen|gwen|gwendolyn|hailey|haley|hanna|hannah|haruka|harmony|harriet|hayley|hazel|heather|heidi|helen|helena|hilary|hillary|hinata|holly|hope|ida|ingrid|irene|iris|isabel|isabella|isabelle|isla|ivy|jaclyn|jacqueline|jada|jade|jana|jane|janelle|janet|janice|janie|janine|jasmine|jayla|jean|jeanette|jeanne|jeannie|jen|jenna|jennifer|jenny|jessica|jessie|jill|jillian|joan|joann|joanna|joanne|jocelyn|jodi|jodie|jody|jolene|josephine|joy|joyce|judith|judy|julia|juliana|julianna|julie|juliet|juliette|june|justine|kaitlin|kaitlyn|kara|karen|karina|karla|kate|katelyn|katerina|katherine|kathleen|kathryn|kathy|katie|katrina|katya|kay|kayla|kaylee|keiko|keira|kelli|kellie|kelly|kelsey|kendra|khloe|kiara|kim|kimberley|kimberly|kinsley|kirsten|krista|kristen|kristi|kristin|kristina|kristine|kristy|krystal|kylie|kyra|lacey|lana|lara|larissa|laura|laurel|lauren|laurie|layla|lea|leah|leanna|leanne|leila|leilani|lena|leona|lesley|leticia|lexi|lia|liana|libby|lila|lilian|liliana|lillian|lillie|lilly|lily|lina|linda|lindsay|lindsey|lisa|livia|liz|liza|lizzie|lois|lola|lorelei|lorena|lori|lorraine|lottie|louisa|louise|lucia|luciana|lucille|lucy|luisa|luna|lydia|lynda|lynn|lynne|mabel|macey|mackenzie|macy|madeline|madelyn|madison|mae|maeve|magdalena|maggie|maia|maisie|makayla|mallory|mandy|manuela|mara|marcella|marcia|marcy|margaret|margarita|marge|margie|margo|margot|maria|mariah|marian|mariana|marianne|marie|marilyn|marina|marisa|marisol|marissa|marjorie|marla|marlene|marsha|martha|martina|mary|matilda|maura|maureen|maxine|may|maya|mckenzie|meagan|megan|meghan|mei|melanie|melinda|melissa|melody|mercedes|meredith|mia|michaela|michele|michelle|mika|mila|mildred|millie|mindy|minerva|minnie|mira|miranda|miriam|misaki|misty|moira|molly|mona|monica|monika|monique|mya|myra|nadia|nadine|nanami|nancy|naomi|natalia|natalie|natasha|nevaeh|nichole|nicola|nicole|nikki|nina|noelle|nola|nora|norah|norma|nova|octavia|odette|olga|olive|olivia|opal|ophelia|paige|paisley|pam|pamela|pandora|patricia|patsy|patti|patty|paula|pauline|pearl|peggy|penelope|penny|petra|phoebe|phyllis|piper|polly|poppy|priscilla|rachael|rachel|rachelle|raquel|reagan|rebecca|rebekah|regina|rena|renee|rhianna|rhonda|ria|rita|roberta|robyn|rochelle|rosa|rosalie|rosalind|rose|rosemary|rosie|rowena|roxanne|ruby|ruth|ruthie|sabina|sabrina|sadie|sakura|sally|salma|samantha|sandra|sandy|sara|sarah|sasha|savannah|scarlett|selena|selina|selma|serena|serenity|shana|shania|shannon|shari|sharon|shauna|shawna|sheena|sheila|shelby|shelley|shelly|sheri|sherri|sherry|sheryl|shirley|sienna|sierra|silvia|simone|skye|sofia|sonia|sonja|sonya|sophia|sophie|stacey|staci|stacie|stacy|stella|steph|stephanie|sue|summer|susan|susana|susanna|susanne|suzanne|suzie|suzy|svetlana|sybil|sydney|sylvia|sylvie|tabitha|talia|tamara|tami|tamika|tammy|tania|tanya|tara|tasha|tatiana|tatum|tessa|thea|thelma|theresa|therese|tia|tiana|tiffany|tina|toni|tonya|tori|tracey|traci|tracie|tracy|tricia|trina|trinity|trish|trisha|trudy|ursula|valentina|valerie|vanessa|vera|veronica|vicki|vickie|vicky|victoria|violet|violeta|virginia|vivian|viviana|vivienne|wanda|wendi|wendy|whitney|wilma|winifred|winnie|winona|ximena|yasmin|yasmine|yesenia|yolanda|yumi|yvonne|zahra|zara|zelda|zoe|zoey|zora|"
+
+const MASC_GIVEN_NAMES: str = "|aaron|abdullah|abe|abel|abraham|adam|adan|adolfo|adrian|agustin|ahmad|ahmed|aidan|aiden|akira|alan|albert|alberto|alden|aldo|alec|alejandro|alessandro|alexander|alfonso|alfred|alfredo|ali|allan|allen|alonso|alonzo|alton|alvaro|alvin|amos|anders|andre|andreas|andres|andrew|andy|angelo|angus|ansel|anthony|antoine|anton|antonio|antony|apollo|archie|armand|armando|arnold|aron|arthur|arturo|asher|ashton|atticus|august|augustine|augustus|austin|axel|barney|barrett|barry|bart|basil|beau|ben|benedict|benito|benjamin|bennett|bennie|benny|benson|bentley|bernard|bernardo|bernie|bert|bertram|bill|billy|bjorn|blaine|blake|bo|bob|bobby|bodhi|boris|bowen|boyd|brad|braden|bradford|bradley|brady|braeden|branden|brandon|brant|braxton|brayden|brendan|brenden|brendon|brennan|brent|brenton|bret|brett|brian|brice|brock|brodie|brody|bronson|brooks|bruce|bruno|bryan|bryant|bryce|bryson|buck|bud|buddy|burt|burton|buster|byron|cade|caden|caesar|cal|caleb|callum|calvin|cameron|carl|carlo|carlos|carlton|carmelo|carmine|carson|carter|cary|casper|cassius|cecil|cedric|cesar|chad|chadwick|chaim|chance|chandler|charles|charley|charlie|chase|chester|chet|chris|christian|christopher|chuck|clarence|clark|claude|claudio|clay|clayton|clement|cliff|clifford|clifton|clint|clinton|clive|clyde|cody|colby|cole|coleman|colin|collin|colt|colten|colton|conan|conner|connor|conor|conrad|constantine|cooper|corbin|cordell|corey|cornelius|cornell|cory|craig|cristian|cristobal|cruz|cullen|curt|curtis|cyril|cyrus|daiki|dale|dallas|dalton|damian|damien|damon|dan|dane|daniel|danny|dante|darell|daren|darian|dario|darius|darnell|darrel|darrell|darren|darrin|darryl|daryl|dave|david|davin|davion|davis|dawson|dax|daxton|dayton|dean|declan|delbert|demetrius|denis|dennis|denny|denver|deon|derek|derick|derrick|desmond|devin|devon|dewayne|dewey|dexter|diego|dillon|dimitri|dino|dion|dirk|dom|domingo|dominic|dominick|dominik|don|donald|donnie|donny|donovan|dorian|doug|douglas|drake|drew|duane|duncan|dustin|dusty|dwight|dylan|earl|earnest|easton|ed|eddie|eddy|edgar|edmond|edmund|eduardo|edward|edwin|efrain|efren|elbert|elden|eldon|eli|elias|elijah|eliot|elisha|elliot|elliott|ellis|elmer|elmo|eloy|elton|elvin|elvis|elwood|emanuel|emerson|emery|emil|emile|emiliano|emilio|emmanuel|emmett|emory|enoch|enrique|enzo|eric|erich|erick|erik|ernest|ernesto|ernie|errol|ervin|erwin|esteban|ethan|eugene|evan|everett|ezequiel|ezekiel|ezra|fabian|federico|felipe|felix|ferdinand|fernando|fidel|finley|finn|finnegan|fletcher|floyd|flynn|forrest|foster|francis|francisco|franco|frank|frankie|franklin|fred|freddie|freddy|frederic|frederick|fredrick|fritz|gabriel|gael|gage|galen|garland|garrett|garry|garth|gary|gaston|gavin|gene|geoff|geoffrey|george|gerald|gerard|gerardo|german|gerry|gideon|gil|gilbert|gilberto|giles|giovanni|glen|glenn|gonzalo|gordon|grady|graham|grant|grayson|greg|gregg|gregorio|gregory|greyson|griffin|guillermo|gunnar|gunner|gus|gustav|gustavo|hal|hamish|hank|hans|harlan|harley|harold|harrison|harry|haruto|harvey|hassan|hayden|heath|hector|hendrik|henrik|henry|herb|herbert|heriberto|herman|hiram|hiroshi|holden|homer|horace|houston|howard|howie|hubert|hudson|hugh|hugo|humberto|humphrey|hunter|ian|ibrahim|ignacio|igor|ike|immanuel|ira|irvin|irving|irwin|isaac|isaiah|isaias|ishmael|isiah|isidore|ismael|israel|issac|ivan|ivor|izaiah|jabari|jace|jack|jackson|jacob|jacques|jaden|jadon|jaime|jair|jake|jakob|jalen|jamal|jamar|james|jameson|jamison|jared|jarod|jarrett|jarrod|jarvis|jase|jason|jasper|javier|javon|jax|jaxon|jaxson|jay|jayce|jayden|jaylen|jayson|jed|jeff|jefferson|jeffery|jeffrey|jensen|jeremiah|jeremy|jermaine|jerome|jerry|jesper|jesse|jesus|jett|jim|jimmie|jimmy|joaquin|joe|joel|joey|johan|johann|johannes|john|johnathan|johnathon|johnnie|johnny|jon|jonah|jonas|jonathan|jonathon|jordi|jordon|jorge|jose|josef|joseph|josh|joshua|josiah|josue|jovan|juan|judah|jude|judson|jules|julian|julien|julio|julius|junior|justin|justus|kade|kaden|kai|kaiden|kaito|kaleb|kameron|kamron|kane|kareem|karl|karson|kasper|keanu|keaton|keegan|keenan|keith|kellan|kellen|kelvin|ken|kendall|kendrick|kenji|kennedy|kenneth|kenny|kent|kenton|kermit|kevin|khalid|khalil|kian|kieran|killian|kingston|kip|kirby|kirk|klaus|knox|kobe|koby|kody|kolby|kole|konnor|korbin|kory|kris|kristian|kristofer|kristoffer|kristopher|kurt|kurtis|kyle|kyler|lamar|lamont|lance|landen|landon|landyn|lane|larry|lars|laurence|lawrence|lawson|layne|layton|lazaro|leander|lee|leif|leland|lemuel|len|lenard|lennon|lenny|leo|leon|leonard|leonardo|leonel|leonidas|leopold|leroy|les|lester|levi|lewis|liam|lincoln|lionel|lloyd|logan|lonnie|loren|lorenzo|lou|louie|louis|lowell|loyd|luca|lucas|lucian|lucien|lucio|lucius|luigi|luis|luka|lukas|luke|luther|lyle|lyman|lyndon|mac|mack|madden|maddox|magnus|major|malachi|malakai|malcolm|malik|manny|manuel|marc|marcel|marcelino|marcellus|marcelo|marco|marcos|marcus|mariano|mario|marius|mark|markus|marlin|marlon|marquis|marshall|martin|marty|marvin|mason|mateo|mathew|mathias|matt|matteo|matthew|matthias|maurice|mauricio|mauro|maverick|max|maxim|maximilian|maximiliano|maximo|maximus|maxwell|maynard|mekhi|mel|melvin|memphis|merle|merlin|merrill|mervin|micah|michael|michal|micheal|michel|mickey|miguel|mike|mikel|milan|miles|milford|millard|milo|milton|mitch|mitchel|mitchell|mohamed|mohammad|mohammed|moises|monte|montgomery|monty|morris|morton|moses|moshe|muhammad|murray|mustafa|myles|myron|nash|nasir|nate|nathan|nathanael|nathaniel|neal|ned|nehemiah|neil|nelson|nestor|neville|newton|nicholas|nick|nickolas|nicky|nico|nicolas|nigel|nikolai|nikolas|niles|nils|noah|noe|noel|nolan|norm|norman|norris|norton|odin|olaf|oliver|ollie|omar|omari|orion|orlando|orville|oscar|osvaldo|oswald|otis|otto|owen|pablo|paco|padraig|palmer|paolo|parker|pascal|pat|patrick|paul|paulo|pavel|paxton|pedro|percy|perry|pete|peter|peyton|phil|philip|phillip|pierce|pierre|porter|preston|quentin|quincy|quinton|rafael|rafe|ragnar|ralph|ramiro|ramon|ramsey|randal|randall|randolph|randy|raphael|rashad|raul|ray|raymond|raymundo|reed|reese|reggie|reginald|reid|reinaldo|remington|remy|ren|reuben|rex|rey|reynaldo|rhett|ricardo|rich|richard|richie|rick|rickey|rickie|ricky|rico|ridge|rigoberto|riku|riley|river|rob|robbie|robby|robert|roberto|rocky|rod|roderick|rodger|rodney|rodolfo|rodrigo|rogelio|roger|rohan|roland|rolando|roman|romeo|ron|ronald|ronan|ronnie|ronny|roosevelt|rory|roscoe|ross|rowan|roy|royal|royce|ruben|rudolf|rudolph|rudy|rufus|rupert|russ|russel|russell|rusty|ryan|ryder|ryker|rylan|ryland|sal|salvador|salvatore|sam|samir|sammie|sammy|samson|samuel|santiago|santino|santos|saul|sawyer|scot|scott|scottie|scotty|seamus|sean|sebastian|sergio|seth|seymour|shane|shaquille|shaun|shawn|shay|shayne|shea|sheldon|shelton|sherman|sherwin|sid|sidney|silas|silvester|simeon|simon|sol|solomon|sonny|soren|sota|spencer|stan|stanford|stanley|stefan|stephan|stephen|sterling|steve|steven|stevie|stewart|stone|stuart|stu|sullivan|sylvester|tad|takashi|takeshi|talon|tanner|tariq|tate|ted|teddy|terence|terrance|terrell|terrence|terry|thaddeus|theo|theodore|theron|thomas|thor|thurman|tim|timmy|timothy|tito|titus|tobias|toby|tod|todd|tom|tomas|tommie|tommy|tony|trace|travis|trent|trenton|trevor|trey|tristan|tristen|tristian|triston|troy|truman|tucker|ty|tyler|tyree|tyrell|tyrone|tyson|ulises|ulysses|uri|uriah|uriel|valentin|valentino|van|vance|vaughn|vern|vernon|vic|vicente|victor|vince|vincent|vincenzo|vinny|virgil|vito|vladimir|wade|waldo|walker|wallace|wally|walt|walter|ward|warren|waylon|wayne|weldon|wendell|werner|wes|wesley|weston|wilbert|wilbur|wilder|wiley|wilford|wilfred|wilfredo|will|willard|william|williams|willie|willis|willy|wilmer|wilson|wilton|winston|wolfgang|woodrow|woody|wyatt|xander|xavier|yahir|yosef|yuri|yusuf|yuto|zach|zachariah|zachary|zachery|zack|zackary|zackery|zaid|zain|zane|zander|zavier|zayne|zebulon|zeke|zion|"
+
+fn given_name_gender(tok: str) -> ChatterGender {
+    if (tok.len() < 2) { return .Unknown }
+    let probe = "|${tok}|"
+    if (FEM_GIVEN_NAMES.contains(probe)) { return .Feminine }
+    if (MASC_GIVEN_NAMES.contains(probe)) { return .Masculine }
+    .Unknown
+}
+
+fn infer_single_name_gender(raw: str) -> ChatterGender {
+    let tokens = tokenize_username(raw)
+    if (tokens.len() == 0) { return .Unknown }
+
+    // Pass 1: explicit honorifics & gendered keywords
+    for tok in tokens {
+        let g = gendered_keyword(tok)
+        if (g != .Unknown) { return g }
+    }
+    // Pass 2: unambiguous given names (ignoring stream noise tokens)
+    for tok in tokens {
+        if (is_stream_noise_token(tok)) { continue }
+        let g = given_name_gender(tok)
+        if (g != .Unknown) { return g }
+    }
+    // Pass 3: single-token lowercase concatenations (e.g. "mrsarah", "kingarthur", "sarahgaming")
+    let fem_prefixes: [str; 10] = ["mrs", "miss", "lady", "queen", "princess", "mama", "mommy", "sister", "goddess", "witch"]
+    let masc_prefixes: [str; 9] = ["mister", "sir", "lord", "king", "prince", "papa", "daddy", "brother", "wizard"]
+    let suffixes: [str; 12] = ["gaming", "streams", "stream", "plays", "playz", "live", "official", "ttv", "yt", "tv", "xo", "xx"]
+
+    for tok in tokens {
+        if (tok.len() < 5) { continue }
+        for p in fem_prefixes {
+            if (tok.starts_with(p) && tok.len() > p.len() + 1) { return .Feminine }
+        }
+        for p in masc_prefixes {
+            if (tok.starts_with(p) && tok.len() > p.len() + 1) { return .Masculine }
+        }
+        for suf in suffixes {
+            if (tok.ends_with(suf) && tok.len() > suf.len() + 2) {
+                let stem = tok[0..tok.len() - suf.len()].clone()
+                let gk = gendered_keyword(stem)
+                if (gk != .Unknown) { return gk }
+                let gn = given_name_gender(stem)
+                if (gn != .Unknown) { return gn }
+            }
+        }
+    }
+    .Unknown
+}
+
+/// Analyzes display_name and user_name for honorifics, gendered words, or given names.
+pub fn infer_username_gender(display_name: str, user_name: str) -> ChatterGender {
+    let g1 = infer_single_name_gender(display_name)
+    if (g1 != .Unknown) { return g1 }
+    infer_single_name_gender(user_name)
+}
+
+pub fn canonical_voice_pool_key(voice_id: str) -> str {
+    let id = std.text.ascii_lower_str(voice_id.trim())
+    if (id.starts_with("kokoro:")) { id[7..id.len()].clone() } else { id }
+}
+
+pub fn deduplicate_chatter_voice_pool(voices: [str]) -> Vec<str> {
+    let has_heart = for v in voices {
+        if (canonical_voice_pool_key(v) == "af_heart") { break true }
+    } else { false }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for v in voices {
+        let trimmed = v.trim()
+        if (trimmed.is_empty()) { continue }
+        let k = canonical_voice_pool_key(trimmed)
+        if (k.is_empty() || (k == "af" && has_heart) || seen.contains(k)) { continue }
+        let _ = seen.insert(k)
+        out.push(trimmed)
+    }
+    out
+}
+
+pub fn filter_permitted_voices(available: [str], disabled: [str]) -> Vec<str> {
+    if (disabled.len() == 0 || available.len() == 0) {
+        let copy: Vec<str> = []
+        for v in available { copy.push(v.clone()) }
+        return copy
+    }
+    let dis: Set<str> = Set.new()
+    for d in disabled {
+        let k = canonical_voice_pool_key(d)
+        if (!k.is_empty()) { let _ = dis.insert(k) }
+    }
+    let out: Vec<str> = []
+    for v in available {
+        let k = canonical_voice_pool_key(v)
+        if (!k.is_empty() && !dis.contains(k)) { out.push(v.clone()) }
+    }
+    out
+}
+
+/// Deterministically selects a voice for a chatter using optional pronoun override -> username gender
+/// inference -> unknown_policy, hashing into the matching gender sub-pool.
+pub fn select_smart_chatter_voice(
+    platform: str,
+    user_name: str,
+    display_name: str,
+    available_voices: [str],
+    default_voice: str,
+    smart_gender: bool,
+    unknown_policy: str,
+    pronoun_gender: Option<ChatterGender>,
+) -> str {
+    let deduped = deduplicate_chatter_voice_pool(available_voices)
+    let fem: Vec<str> = []
+    let masc: Vec<str> = []
+    let neut: Vec<str> = []
+    for v in deduped {
+        match (classify_voice_gender(v)) {
+            .Feminine => fem.push(v.clone())
+            .Masculine => masc.push(v.clone())
+            .Neutral => neut.push(v.clone())
+            .Unknown => ()
+        }
+    }
+    if (deduped.len() == 0) {
+        return if (!default_voice.trim().is_empty()) { default_voice.trim() } else { "supertonic:f1" }
+    }
+    let handle = norm_pronoun_key(if (!user_name.trim().is_empty()) { user_name } else { display_name })
+    if (handle.is_empty()) {
+        return if (!default_voice.trim().is_empty()) { default_voice.trim() } else { deduped[0].clone() }
+    }
+    let key = "${std.text.ascii_lower_str(platform.trim())}:${handle}"
+    let h = fnv1a_hash(key)
+    if (!smart_gender) {
+        return deduped[h % deduped.len()].clone()
+    }
+    let g = match (pronoun_gender) {
+        .Some(pg) => if (pg != .Unknown) { pg } else { infer_username_gender(display_name, user_name) }
+        .None => infer_username_gender(display_name, user_name)
+    }
+    match (g) {
+        .Feminine => if (fem.len() > 0) { fem[h % fem.len()].clone() } else { deduped[h % deduped.len()].clone() }
+        .Masculine => if (masc.len() > 0) { masc[h % masc.len()].clone() } else { deduped[h % deduped.len()].clone() }
+        .Neutral => if (neut.len() > 0) { neut[h % neut.len()].clone() } else { deduped[h % deduped.len()].clone() }
+        .Unknown => {
+            let pol = normalize_unknown_gender_policy(unknown_policy)
+            if (pol == UNKNOWN_GENDER_PREFER_FEMININE && fem.len() > 0) {
+                return fem[h % fem.len()].clone()
+            }
+            if (pol == UNKNOWN_GENDER_PREFER_MASCULINE && masc.len() > 0) {
+                return masc[h % masc.len()].clone()
+            }
+            if (pol == UNKNOWN_GENDER_PREFER_NEUTRAL && neut.len() > 0) {
+                return neut[h % neut.len()].clone()
+            }
+            if (pol == UNKNOWN_GENDER_DEFAULT_VOICE && !default_voice.trim().is_empty()) {
+                return default_voice.trim()
+            }
+            if (fem.len() > 0 && masc.len() > 0) {
+                if ((h & 1u64) == 0u64) {
+                    return fem[(h >> 1) % fem.len()].clone()
+                } else {
+                    return masc[(h >> 1) % masc.len()].clone()
+                }
+            }
+            deduped[h % deduped.len()].clone()
+        }
+    }
+}
+
+test "smart gender classification, Alejo pronouns parsing, cache TTL, and username inference" {
+    assert classify_voice_gender("af_bella") == .Feminine
+    assert classify_voice_gender("bm_george") == .Masculine
+    assert classify_voice_gender("supertonic:f1") == .Feminine
+    assert classify_voice_gender("supertonic:m3") == .Masculine
+    assert classify_voice_gender("piper:spk_0") == .Feminine
+    assert classify_voice_gender("piper:spk_1") == .Masculine
+    assert classify_voice_gender("piper:spk_20") == .Masculine
+
+    assert gender_from_pronoun_id("sheher") == .Feminine
+    assert gender_from_pronoun_id("hethey") == .Masculine
+    assert gender_from_pronoun_id("theythem") == .Neutral
+
+    let arr_json = std.bytes.of_str("[{\"login\":\"alice\",\"pronoun_id\":\"sheher\",\"alt_pronoun_id\":\"theythem\"}]")
+    assert parse_alejo_pronouns_json(arr_json.view_of()) == .Some("shethey")
+    let obj_json = std.bytes.of_str("{\"pronoun_id\":\"hehim\"}")
+    assert parse_alejo_pronouns_json(obj_json.view_of()) == .Some("hehim")
+
+    let pc = PronounCache.new()
+    pc.set("alice", "sheher", 1000)
+    assert pc.lookup_gender("alice", 2000) == .Some(.Feminine)
+    assert pc.lookup_gender("alice", 1000 + POSITIVE_PRONOUN_TTL_SEC + 1) is .None
+
+    assert infer_username_gender("MrPoundsign", "mrpoundsign") == .Masculine
+    assert infer_username_gender("SarahGaming", "sarahgaming") == .Feminine
+    assert infer_username_gender("QueenValkyrie", "qvalk") == .Feminine
+    assert infer_username_gender("xX_PixelBot_Xx", "pixelbot") == .Unknown
+
+    let pool: Vec<str> = ["af_bella", "am_adam", "supertonic:f1", "supertonic:m1"]
+    let chosen_f = select_smart_chatter_voice("twitch", "sarahgaming", "SarahGaming", pool.view_of(), "af_bella", true, "balanced", .None)
+    assert classify_voice_gender(chosen_f) == .Feminine
+    let chosen_m = select_smart_chatter_voice("twitch", "mrpoundsign", "MrPoundsign", pool.view_of(), "af_bella", true, "balanced", .None)
+    assert classify_voice_gender(chosen_m) == .Masculine
+}
