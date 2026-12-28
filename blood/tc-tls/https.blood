@@ -1,8 +1,9 @@
 namespace tc_tls
 
 // Pure-Blood HTTP/1.1 + HTTPS/1.1 client over OS-native TlsStream (TLS 1.2/1.3)
-// and std.sys.Net (plain HTTP), with redirect following (up to 5 hops), chunked
-// transfer decoding, and low-RAM streaming file downloads.
+// with per-hop SSRF validation, HTTPS->HTTP downgrade protection, cross-origin
+// sensitive header stripping, streaming chunked transfer decoding, and low-RAM
+// streaming file downloads.
 
 @derive(Eq, Show)
 pub struct ParsedUrl {
@@ -12,35 +13,245 @@ pub struct ParsedUrl {
     pub path: str
 }
 
+fn validate_port_str(s: str) -> Option<u16> {
+    if (s.is_empty()) { return .None }
+    let n = std.num.parse_u64(s) catch { _ => return .None }
+    if (n < 1u64 || n > 65535u64) { return .None }
+    .Some(n.to_u16())
+}
+
 pub fn parse_url(raw: str) -> Option<ParsedUrl> {
     let u = raw.trim()
+    let low = std.text.ascii_lower_str(u)
     let is_tls = false
     let rest = ""
-    let def_port: u16 = 80
-    if (u.starts_with("https://")) {
+    let def_port: u16 = 80u16
+    if (low.starts_with("https://")) {
         is_tls = true
-        rest = u[8..u.len()].clone()
-        def_port = 443
-    } else if (u.starts_with("http://")) {
+        rest = u[8u64..u.len()].clone()
+        def_port = 443u16
+    } else if (low.starts_with("http://")) {
         is_tls = false
-        rest = u[7..u.len()].clone()
-        def_port = 80
+        rest = u[7u64..u.len()].clone()
+        def_port = 80u16
     } else {
         return .None
     }
-    let slash_idx = rest.find("/") catch { _ => rest.len() }
-    let host_port = rest[0..slash_idx].clone()
-    let path = if (slash_idx < rest.len()) { rest[slash_idx..rest.len()].clone() } else { "/" }
-    if (host_port.is_empty()) { return .None }
-    let colon_idx = host_port.find(":") catch { _ => host_port.len() }
-    let host = host_port[0..colon_idx].clone()
-    let port = if (colon_idx < host_port.len()) {
-        (std.num.parse_u64(host_port[colon_idx + 1..host_port.len()]) ?? def_port.to_u64()).to_u16()
+    // Strip fragment (#...)
+    let hash_opt: Option<u64> = try { .Some(rest.find("#")?) } catch { NotFound { .. } => .None }
+    if (hash_opt is .Some(hi)) {
+        rest = rest[0u64..hi].clone()
+    }
+    // Find authority end (/ or ?) and reject control/whitespace in authority
+    let cut = rest.len()
+    for i in 0..rest.len() {
+        let ch = rest.byte(i)
+        if (ch <= 0x20u8 || ch == 0x7Fu8) { return .None }
+        if (ch == '/' || ch == '?') {
+            cut = i
+            break
+        }
+    }
+    let host_port = rest[0u64..cut].clone()
+    let path = if (cut >= rest.len()) {
+        "/"
+    } else if (rest.byte(cut) == '?') {
+        "/${rest[cut..rest.len()]}"
     } else {
-        def_port
+        rest[cut..rest.len()].clone()
+    }
+    if (host_port.is_empty() || host_port.contains("@")) {
+        return .None
+    }
+    let host = ""
+    let port = def_port
+    if (host_port.starts_with("[")) {
+        let rb = host_port.find("]") catch { _ => return .None }
+        host = host_port[1u64..rb].clone()
+        if (rb + 1u64 < host_port.len()) {
+            if (host_port.byte(rb + 1u64) != ':') { return .None }
+            let .Some(p) = validate_port_str(host_port[(rb + 2u64)..host_port.len()].clone()) else { return .None }
+            port = p
+        }
+    } else {
+        let colon_opt: Option<u64> = try { .Some(host_port.find(":")?) } catch { NotFound { .. } => .None }
+        if (colon_opt is .Some(ci)) {
+            host = host_port[0u64..ci].clone()
+            let .Some(p) = validate_port_str(host_port[(ci + 1u64)..host_port.len()].clone()) else { return .None }
+            port = p
+        } else {
+            host = host_port.clone()
+        }
     }
     if (host.is_empty()) { return .None }
     .Some(ParsedUrl { is_tls: is_tls, host: host, port: port, path: path })
+}
+
+fn is_blocked_ipv4_tls(a: u8, b: u8, c: u8) -> bool {
+    if (a == 0u8 || a == 10u8 || a == 127u8) { return true }
+    if (a == 100u8 && b >= 64u8 && b <= 127u8) { return true }
+    if (a == 169u8 && b == 254u8) { return true }
+    if (a == 172u8 && b >= 16u8 && b <= 31u8) { return true }
+    if (a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8)) { return true }
+    if (a == 192u8 && b == 31u8 && c == 196u8) { return true }
+    if (a == 192u8 && b == 52u8 && c == 193u8) { return true }
+    if (a == 192u8 && b == 88u8 && c == 99u8) { return true }
+    if (a == 192u8 && b == 168u8) { return true }
+    if (a == 192u8 && b == 175u8 && c == 48u8) { return true }
+    if (a == 198u8 && (b == 18u8 || b == 19u8)) { return true }
+    if (a == 198u8 && b == 51u8 && c == 100u8) { return true }
+    if (a == 203u8 && b == 0u8 && c == 113u8) { return true }
+    if (a >= 224u8) { return true }
+    false
+}
+
+fn is_blocked_ipv6_tls(o: [u8; 16]) -> bool {
+    let z10 = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+        && o[8] == 0u8 && o[9] == 0u8
+    if (z10 && o[10] == 0xFFu8 && o[11] == 0xFFu8) {
+        return is_blocked_ipv4_tls(o[12], o[13], o[14])
+    }
+    if (z10 && o[10] == 0u8 && o[11] == 0u8) { return true }
+    if (o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+        && o[8] == 0xFFu8 && o[9] == 0xFFu8 && o[10] == 0u8 && o[11] == 0u8) { return true }
+    if (o[0] == 0u8 && o[1] == 0x64u8 && o[2] == 0xFFu8 && o[3] == 0x9Bu8) {
+        if (o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+            && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8) { return true }
+        if (o[4] == 0u8 && o[5] == 1u8) { return true }
+    }
+    if (o[0] == 1u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8) { return true }
+    if (o[0] == 0x20u8 && o[1] == 0x01u8) {
+        if (o[2] == 0u8 && o[3] == 0u8) { return true }
+        if (o[2] == 0u8 && o[3] == 1u8 && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+            && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8
+            && o[12] == 0u8 && o[13] == 0u8 && o[14] == 0u8 && (o[15] == 1u8 || o[15] == 2u8)) { return true }
+        if (o[2] == 0u8 && o[3] == 2u8 && o[4] == 0u8 && o[5] == 0u8) { return true }
+        if (o[2] == 0u8 && o[3] == 3u8) { return true }
+        if (o[2] == 0u8 && o[3] == 4u8 && o[4] == 0x01u8 && o[5] == 0x12u8) { return true }
+        if (o[2] == 0u8 && ((o[3] & 0xF0u8) == 0x10u8 || (o[3] & 0xF0u8) == 0x20u8)) { return true }
+        if (o[2] == 0x0Du8 && o[3] == 0xB8u8) { return true }
+    }
+    if (o[0] == 0x20u8 && o[1] == 0x02u8) { return true }
+    if (o[0] == 0x3Fu8 && o[1] == 0xFFu8 && (o[2] & 0xF0u8) == 0x00u8) { return true }
+    if (o[0] == 0x5Fu8 && o[1] == 0x00u8) { return true }
+    if ((o[0] & 0xFEu8) == 0xFCu8) { return true }
+    if (o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0x80u8) { return true }
+    if (o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0xC0u8) { return true }
+    if (o[0] == 0xFFu8) { return true }
+    false
+}
+
+/// Reports whether a URL host is a loopback, internal/local, or special-use non-public IP literal.
+pub fn is_blocked_ssrf_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if (h.starts_with("[") && h.ends_with("]") && h.len() >= 2u64) {
+        h = h[1u64..(h.len() - 1u64)].trim()
+    }
+    let check_h = h.clone()
+    while (check_h.ends_with(".")) {
+        check_h = check_h[0u64..(check_h.len() - 1u64)].clone()
+    }
+    if (check_h.is_empty()
+        || check_h == "localhost"
+        || check_h.ends_with(".localhost")
+        || check_h.ends_with(".local")
+        || check_h.ends_with(".internal")
+        || check_h == "metadata.google.internal") {
+        return true
+    }
+    let ip4_opt: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(h)?) } catch { _ => .None }
+    if (ip4_opt is .Some(ip4)) {
+        let o = ip4.octets()
+        return is_blocked_ipv4_tls(o[0], o[1], o[2])
+    }
+    let pct_opt: Option<u64> = try { .Some(h.find("%")?) } catch { NotFound { .. } => .None }
+    let clean_v6 = match (pct_opt) {
+        .Some(pi) => h[0u64..pi].clone()
+        .None => h.clone()
+    }
+    let ip6_opt: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(clean_v6)?) } catch { _ => .None }
+    if (ip6_opt is .Some(ip6)) {
+        return is_blocked_ipv6_tls(ip6.octets())
+    }
+    if (h.contains(":")) {
+        return true
+    }
+    false
+}
+
+pub fn same_http_origin(a: ParsedUrl, b: ParsedUrl) -> bool {
+    a.is_tls == b.is_tls
+        && a.port == b.port
+        && std.text.ascii_lower_str(a.host.trim()) == std.text.ascii_lower_str(b.host.trim())
+}
+
+fn is_safe_cross_origin_header(lower_name: str) -> bool {
+    lower_name == "accept"
+        || lower_name == "accept-encoding"
+        || lower_name == "accept-language"
+        || lower_name == "cache-control"
+        || lower_name == "if-modified-since"
+        || lower_name == "if-none-match"
+        || lower_name == "range"
+        || lower_name == "user-agent"
+}
+
+/// Strips sensitive/credential headers (Authorization, Cookie, Referer, Client-Id, etc.)
+/// when following a cross-origin redirect, keeping only safe request headers.
+pub fn strip_cross_origin_headers(extra_headers: str) -> str {
+    if (extra_headers.trim().is_empty()) { return "" }
+    let out = std.bytes.Bytes.with_capacity(extra_headers.len())
+    for raw_line in extra_headers.split("\r\n") {
+        let ln = raw_line.trim()
+        if (ln.is_empty()) { continue }
+        let colon = ln.find(":") catch { _ => continue }
+        let name = std.text.ascii_lower_str(ln[0u64..colon].trim())
+        if (is_safe_cross_origin_header(name)) {
+            out.push_str("${ln}\r\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Validates a redirect hop against SSRF, HTTPS->HTTP downgrade, userinfo,
+/// cross-origin body refusal, and cross-origin sensitive header stripping.
+pub fn validate_redirect_hop(
+    prev: ParsedUrl,
+    next_url: str,
+    require_public: bool,
+    cur_method: str,
+    cur_headers: str,
+    cur_body: str,
+    status: i32,
+) -> Result<(ParsedUrl, str, str, str), str> {
+    let .Some(next_u) = parse_url(next_url) else {
+        return .Err("blocked redirect: invalid redirect URL")
+    }
+    if (prev.is_tls && !next_u.is_tls) {
+        return .Err("blocked redirect: HTTPS to HTTP downgrade refused")
+    }
+    let cross_origin = !same_http_origin(prev, next_u)
+    if ((require_public || cross_origin) && is_blocked_ssrf_host(next_u.host)) {
+        return .Err("blocked redirect: target host blocked by SSRF guard")
+    }
+    let next_method = cur_method.clone()
+    let next_body = cur_body.clone()
+    if (status == 303 || ((status == 301 || status == 302) && std.text.ascii_upper_str(cur_method) == "POST")) {
+        next_method = "GET"
+        next_body = ""
+    }
+    let next_headers = if (cross_origin) {
+        if (!next_body.is_empty()) {
+            return .Err("blocked redirect: cross-origin redirect with request body refused")
+        }
+        strip_cross_origin_headers(cur_headers)
+    } else {
+        cur_headers.clone()
+    }
+    .Ok((next_u, next_method, next_headers, next_body))
 }
 
 @derive(Eq, Show)
@@ -157,10 +368,78 @@ pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Incremental RFC 9112 chunked transfer decoder for streaming downloads to disk without
+/// buffering the entire response body in memory.
+pub struct ChunkedStreamDecoder {
+    pub state: u8 = 0u8 // 0 = size line, 1 = chunk data, 2 = trailing CRLF after data, 3 = done
+    pub line_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    pub remaining: u64 = 0u64
+    pub crlf_skip: u8 = 0u8
+}
+
+pub fn ChunkedStreamDecoder.feed(mut d: ChunkedStreamDecoder, input: [u8], mut out: std.bytes.Bytes) -> Result<bool, str> {
+    let i: u64 = 0u64
+    let n = input.len()
+    while (i < n && d.state != 3u8) {
+        if (d.state == 0u8) {
+            let b = input[i]
+            i += 1u64
+            if (b == '\n') {
+                let lv = d.line_buf.view_of()
+                let trim_end = if (lv.len() > 0u64 && lv[lv.len() - 1u64] == '\r') { lv.len() - 1u64 } else { lv.len() }
+                let line_s = (slice_to_str(lv[0u64..trim_end]) ?? "").trim()
+                d.line_buf.clear()
+                let semi = line_s.find(";") catch { _ => line_s.len() }
+                let hex_part = line_s[0u64..semi].trim()
+                if (hex_part.is_empty()) {
+                    return .Err("invalid empty chunk size")
+                }
+                let sz = decode_hex_u64(hex_part)
+                if (sz == 0u64) {
+                    d.state = 3u8
+                    return .Ok(true)
+                }
+                d.remaining = sz
+                d.state = 1u8
+            } else {
+                if (d.line_buf.len() >= 1024u64) {
+                    return .Err("chunk size line too long")
+                }
+                d.line_buf.push_byte(b)
+            }
+        } else if (d.state == 1u8) {
+            let take = std.num.min<u64>(d.remaining, n - i)
+            out.push_bytes(input[i..(i + take)])
+            i += take
+            d.remaining -= take
+            if (d.remaining == 0u64) {
+                d.crlf_skip = 0u8
+                d.state = 2u8
+            }
+        } else if (d.state == 2u8) {
+            let b = input[i]
+            i += 1u64
+            if (d.crlf_skip == 0u8 && b == '\r') {
+                d.crlf_skip = 1u8
+            } else if (b == '\n') {
+                d.state = 0u8
+            } else {
+                return .Err("malformed chunk terminator")
+            }
+        }
+    }
+    .Ok(d.state == 3u8)
+}
+
 fn resolve_redirect(base: ParsedUrl, loc: str) -> str {
     let t = loc.trim()
-    if (t.starts_with("https://") || t.starts_with("http://")) {
+    let low = std.text.ascii_lower_str(t)
+    if (low.starts_with("https://") || low.starts_with("http://")) {
         return t
+    }
+    if (t.starts_with("//")) {
+        let scheme = if (base.is_tls) { "https" } else { "http" }
+        return "${scheme}:${t}"
     }
     let scheme = if (base.is_tls) { "https" } else { "http" }
     let port_part = if ((base.is_tls && base.port == 443) || (!base.is_tls && base.port == 80)) {
@@ -178,15 +457,18 @@ fn build_http_req(method: str, u: ParsedUrl, extra_headers: str, body: str) -> s
     } else {
         ":${u.port}"
     }
+    let host_hdr = if (u.host.contains(":")) { "[${u.host}]${port_part}" } else { "${u.host}${port_part}" }
     let len_hdr = if (body.is_empty() && (method == "GET" || method == "HEAD")) {
         ""
     } else {
         "Content-Length: ${body.len()}\r\n"
     }
-    "${method} ${u.path} HTTP/1.1\r\nHost: ${u.host}${port_part}\r\nUser-Agent: TownCrier-Blood/1.0\r\nConnection: close\r\n${extra_headers}${len_hdr}\r\n${body}"
+    "${method} ${u.path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: TownCrier-Blood/1.0\r\nConnection: close\r\n${extra_headers}${len_hdr}\r\n${body}"
 }
 
-/// Performs an HTTPS (TLS 1.2/1.3) request over OS-native Schannel/OpenSSL 3 with redirect support.
+/// Performs an HTTPS (TLS 1.2/1.3) request over OS-native Schannel/OpenSSL 3 with
+/// per-hop SSRF redirect checks, HTTPS->HTTP downgrade blocking, and cross-origin
+/// sensitive header stripping.
 pub fn https_request(
     method: str,
     url_in: str,
@@ -194,20 +476,31 @@ pub fn https_request(
     body: str,
     timeout_ms: i32,
 ) -> Result<HttpsResponse, str> needs { TlsSys } {
-    let url = url_in.clone()
-    let max_hops: u64 = 5
+    let .Some(first_u) = parse_url(url_in) else {
+        return .Err("invalid URL: ${url_in}")
+    }
+    if (!first_u.is_tls) {
+        return .Err("https_request requires https:// URL")
+    }
+    let require_public = !is_blocked_ssrf_host(first_u.host)
+    let cur_u = first_u
+    let cur_method = method.clone()
+    let cur_headers = extra_headers.clone()
+    let cur_body = body.clone()
+    let max_hops: u64 = 5u64
     for _hop in 0..max_hops {
-        let .Some(u) = parse_url(url) else {
-            return .Err("invalid URL: ${url}")
+        let s = if (require_public) {
+            match (TlsStream.connect_public(cur_u.host, cur_u.port, timeout_ms)) {
+                .Ok(st) => st
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            match (TlsStream.connect(cur_u.host, cur_u.port, timeout_ms)) {
+                .Ok(st) => st
+                .Err(e) => return .Err(e)
+            }
         }
-        if (!u.is_tls) {
-            return .Err("https_request requires https:// URL")
-        }
-        let s = match (TlsStream.connect(u.host, u.port, timeout_ms)) {
-            .Ok(st) => st
-            .Err(e) => return .Err(e)
-        }
-        let req = build_http_req(method, u, extra_headers, body)
+        let req = build_http_req(cur_method, cur_u, cur_headers, cur_body)
         if (!s.write_str(req)) {
             s.close()
             return .Err("TLS write failed")
@@ -244,8 +537,17 @@ pub fn https_request(
             return .Err("empty or truncated HTTP response")
         }
         if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
-            url = resolve_redirect(u, location)
-            continue
+            let next_raw = resolve_redirect(cur_u, location)
+            match (validate_redirect_hop(cur_u, next_raw, require_public, cur_method, cur_headers, cur_body, status)) {
+                .Ok((nu, nm, nh, nb)) => {
+                    cur_u = nu
+                    cur_method = nm
+                    cur_headers = nh
+                    cur_body = nb
+                    continue
+                }
+                .Err(e) => return .Err(e)
+            }
         }
         let all_bytes = std.bytes.Bytes.into_vec(move raw)
         let body_slice = all_bytes.view_of()[he..all_bytes.len()]
@@ -273,7 +575,8 @@ fn close_fd_opt(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
     }
 }
 
-/// Streams an HTTPS URL directly to a local file in 16 KiB chunks (follows redirects).
+/// Streams an HTTPS URL directly to a local file in 16 KiB chunks with per-hop SSRF
+/// validation, HTTPS->HTTP downgrade protection, and streaming chunked transfer decoding.
 /// Uses low RAM even for 500+ MB Whisper/TTS models.
 pub fn https_download_to_file(
     url_in: str,
@@ -281,54 +584,83 @@ pub fn https_download_to_file(
     timeout_ms: i32,
     on_progress: |u64, i64| -> (),
 ) -> Result<u64, str> needs { TlsSys, std.sys.Fs } {
-    let url = url_in.clone()
-    let max_hops: u64 = 6
+    let .Some(first_u) = parse_url(url_in) else {
+        return .Err("invalid URL: ${url_in}")
+    }
+    if (!first_u.is_tls) {
+        return .Err("https_download_to_file requires https:// URL")
+    }
+    if (is_blocked_ssrf_host(first_u.host)) {
+        return .Err("blocked URL: target host blocked by SSRF guard")
+    }
+    let cur_u = first_u
+    let cur_headers = ""
+    let max_hops: u64 = 6u64
     for _hop in 0..max_hops {
-        let .Some(u) = parse_url(url) else {
-            return .Err("invalid URL: ${url}")
-        }
-        if (!u.is_tls) {
-            return .Err("https_download_to_file requires https:// URL")
-        }
-        let s = match (TlsStream.connect(u.host, u.port, timeout_ms)) {
+        let s = match (TlsStream.connect_public(cur_u.host, cur_u.port, timeout_ms)) {
             .Ok(st) => st
             .Err(e) => return .Err(e)
         }
-        let req = build_http_req("GET", u, "", "")
+        let req = build_http_req("GET", cur_u, cur_headers, "")
         if (!s.write_str(req)) {
             s.close()
             return .Err("TLS write failed")
         }
         let hdr_acc = std.bytes.Bytes.with_capacity(4096)
         let scratch: Vec<u8> = Vec.filled(16384u64, 0u8)
+        let chunk_out = std.bytes.Bytes.with_capacity(16384u64)
+        let chunk_dec = ChunkedStreamDecoder {}
         let hdr_end_opt: Option<u64> = .None
         let status: i32 = 0
         let content_len: i64 = -1
+        let chunked = false
+        let chunk_done = false
         let location = ""
         let fd_opt: Option<std.os.Fd> = .None
-        let total_written: u64 = 0
+        let total_written: u64 = 0u64
 
         let done_hdr = false
+        let hdr_timeouts: u64 = 0u64
         while (!done_hdr) {
             let n = s.read_bytes_into(mut scratch, timeout_ms)
             if (n < 0) { break }
-            if (n == 0) { continue }
+            if (n == 0) {
+                hdr_timeouts += 1u64
+                if (hdr_timeouts >= 10u64) { break }
+                continue
+            }
+            hdr_timeouts = 0u64
             for i in 0..n.to_u64() { hdr_acc.push_byte(scratch[i]) }
+            if (hdr_acc.len() > 65536u64 && find_header_end(hdr_acc.view_of()) is .None) {
+                close_fd_opt(move fd_opt)
+                s.close()
+                return .Err("response headers too large")
+            }
             let slice = hdr_acc.view_of()
             if (find_header_end(slice) is .Some(he)) {
                 hdr_end_opt = .Some(he)
-                let (st, cl, _ch, loc) = parse_status_and_headers(slice_to_str(slice[0..he]) ?? "")
-                status = st; content_len = cl; location = loc
+                let (st, cl, ch, loc) = parse_status_and_headers(slice_to_str(slice[0..he]) ?? "")
+                status = st; content_len = cl; chunked = ch; location = loc
                 if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
                     s.close()
-                    url = resolve_redirect(u, location)
-                    done_hdr = true
-                    break
+                    let next_raw = resolve_redirect(cur_u, location)
+                    match (validate_redirect_hop(cur_u, next_raw, true, "GET", cur_headers, "", status)) {
+                        .Ok((nu, _nm, nh, _nb)) => {
+                            cur_u = nu
+                            cur_headers = nh
+                            done_hdr = true
+                            break
+                        }
+                        .Err(e) => {
+                            close_fd_opt(move fd_opt)
+                            return .Err(e)
+                        }
+                    }
                 }
                 if (status != 200) {
                     close_fd_opt(move fd_opt)
                     s.close()
-                    return .Err("HTTP ${status} downloading ${url}")
+                    return .Err("HTTP ${status} downloading ${cur_u.host}${cur_u.path}")
                 }
                 let fh = try {
                     std.sys.Fs.open(dest_path, .ReadWriteCreateTrunc)?
@@ -337,11 +669,26 @@ pub fn https_download_to_file(
                 }
                 if (hdr_acc.len() > he) {
                     let rem = slice[he..slice.len()]
-                    std.sys.Fs.write_all(fh, rem) catch {
-                        _ => { std.sys.Fs.close_quiet(move fh); close_fd_opt(move fd_opt); s.close(); return .Err("disk write error") }
+                    if (chunked) {
+                        chunk_out.clear()
+                        match (chunk_dec.feed(rem, mut chunk_out)) {
+                            .Ok(done) => { chunk_done = done }
+                            .Err(e) => { std.sys.Fs.close_quiet(move fh); close_fd_opt(move fd_opt); s.close(); return .Err(e) }
+                        }
+                        if (chunk_out.len() > 0u64) {
+                            std.sys.Fs.write_all(fh, chunk_out.view_of()) catch {
+                                _ => { std.sys.Fs.close_quiet(move fh); close_fd_opt(move fd_opt); s.close(); return .Err("disk write error") }
+                            }
+                            total_written += chunk_out.len()
+                            on_progress(total_written, content_len)
+                        }
+                    } else {
+                        std.sys.Fs.write_all(fh, rem) catch {
+                            _ => { std.sys.Fs.close_quiet(move fh); close_fd_opt(move fd_opt); s.close(); return .Err("disk write error") }
+                        }
+                        total_written += rem.len()
+                        on_progress(total_written, content_len)
                     }
-                    total_written += rem.len()
-                    on_progress(total_written, content_len)
                 }
                 close_fd_opt(std.mem.replace(mut fd_opt, .Some(move fh)))
                 done_hdr = true
@@ -356,31 +703,62 @@ pub fn https_download_to_file(
             return .Err("no response body")
         }
         let last_report: u64 = total_written
-        let loops: u64 = 0
-        while (loops < 200000u64) {
-            loops += 1
-            if (content_len >= 0 && total_written >= content_len.to_u64()) { break }
+        let idle_timeouts: u64 = 0u64
+        while (!chunk_done) {
+            if (!chunked && content_len >= 0 && total_written >= content_len.to_u64()) { break }
             let n = s.read_bytes_into(mut scratch, timeout_ms)
             if (n < 0) { break }
-            if (n == 0) { continue }
+            if (n == 0) {
+                idle_timeouts += 1u64
+                if (idle_timeouts >= 30u64) {
+                    std.sys.Fs.close_quiet(move fd)
+                    s.close()
+                    return .Err("download timed out")
+                }
+                continue
+            }
+            idle_timeouts = 0u64
             let sl = scratch.view_of()[0..n.to_u64()]
-            let w_ok = try {
-                std.sys.Fs.write_all(fd, sl)?
-                true
-            } catch {
-                _ => false
+            if (chunked) {
+                chunk_out.clear()
+                match (chunk_dec.feed(sl, mut chunk_out)) {
+                    .Ok(done) => { chunk_done = done }
+                    .Err(e) => {
+                        std.sys.Fs.close_quiet(move fd)
+                        s.close()
+                        return .Err(e)
+                    }
+                }
+                if (chunk_out.len() > 0u64) {
+                    let w_ok = try {
+                        std.sys.Fs.write_all(fd, chunk_out.view_of())?
+                        true
+                    } catch { _ => false }
+                    if (!w_ok) {
+                        std.sys.Fs.close_quiet(move fd)
+                        s.close()
+                        return .Err("disk write error")
+                    }
+                    total_written += chunk_out.len()
+                }
+            } else {
+                let w_ok = try {
+                    std.sys.Fs.write_all(fd, sl)?
+                    true
+                } catch { _ => false }
+                if (!w_ok) {
+                    std.sys.Fs.close_quiet(move fd)
+                    s.close()
+                    return .Err("disk write error")
+                }
+                total_written += n.to_u64()
             }
-            if (!w_ok) {
-                std.sys.Fs.close_quiet(move fd)
-                s.close()
-                return .Err("disk write error")
-            }
-            total_written += n.to_u64()
-            if (total_written - last_report >= 524288u64 || (content_len >= 0 && total_written >= content_len.to_u64())) {
+            if (total_written - last_report >= 524288u64 || (!chunked && content_len >= 0 && total_written >= content_len.to_u64())) {
                 last_report = total_written
                 on_progress(total_written, content_len)
             }
         }
+        on_progress(total_written, content_len)
         std.sys.Fs.close_quiet(move fd)
         s.close()
         return .Ok(total_written)
@@ -388,8 +766,8 @@ pub fn https_download_to_file(
     .Err("too many redirects")
 }
 
-/// Performs an HTTPS GET returning raw bytes, validating the initial URL and every redirect hop
-/// before dialing, and enforcing a strict `max_bytes` body cap.
+/// Performs an HTTPS GET returning raw bytes, validating the initial URL, every redirect hop,
+/// and resolved dial-time IPs before dialing, and enforcing a strict `max_bytes` body cap.
 pub fn https_get_bytes_checked(
     url_in: str,
     max_bytes: u64,
@@ -397,6 +775,7 @@ pub fn https_get_bytes_checked(
     validate_hop: |str| -> bool,
 ) -> Result<HttpsBytesResponse, str> needs { TlsSys } {
     let url = url_in.clone()
+    let cur_headers = "Accept: image/*,*/*;q=0.5\r\n"
     let max_hops: u64 = 5u64
     let raw_cap = max_bytes + 65536u64
     for _hop in 0..max_hops {
@@ -409,11 +788,14 @@ pub fn https_get_bytes_checked(
         if (!u.is_tls) {
             return .Err("https_get_bytes_checked requires https:// URL")
         }
-        let s = match (TlsStream.connect(u.host, u.port, timeout_ms)) {
+        if (is_blocked_ssrf_host(u.host)) {
+            return .Err("blocked URL hop")
+        }
+        let s = match (TlsStream.connect_public(u.host, u.port, timeout_ms)) {
             .Ok(st) => st
             .Err(e) => return .Err(e)
         }
-        let req = build_http_req("GET", u, "Accept: image/*,*/*;q=0.5\r\n", "")
+        let req = build_http_req("GET", u, cur_headers, "")
         if (!s.write_str(req)) {
             s.close()
             return .Err("TLS write failed")
@@ -462,8 +844,15 @@ pub fn https_get_bytes_checked(
             return .Err("empty or truncated HTTP response")
         }
         if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
-            url = resolve_redirect(u, location)
-            continue
+            let next_raw = resolve_redirect(u, location)
+            match (validate_redirect_hop(u, next_raw, true, "GET", cur_headers, "", status)) {
+                .Ok((_nu, _nm, nh, _nb)) => {
+                    cur_headers = nh
+                    url = next_raw
+                    continue
+                }
+                .Err(e) => return .Err(e)
+            }
         }
         let all_bytes = std.bytes.Bytes.into_vec(move raw)
         let body_slice = all_bytes.view_of()[he..all_bytes.len()]
@@ -486,16 +875,59 @@ pub fn https_get_bytes_checked(
     .Err("too many redirects")
 }
 
-test "parse_url and decode_chunked_body" {
+test "parse_url, SSRF redirect guard, header stripping, and streaming chunked decoder" {
     let .Some(u) = parse_url("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin") else {
         assert false
         return
     }
     assert u.is_tls && u.host == "huggingface.co" && u.port == 443
     assert u.path.starts_with("/ggerganov/")
+    // Reject embedded userinfo
+    assert parse_url("https://user:pass@huggingface.co/file") is .None
+    // Query without slash works
+    let .Some(uq) = parse_url("https://api.example.com?x=1") else { assert false; return }
+    assert uq.host == "api.example.com" && uq.path == "/?x=1"
+
+    // Redirect security: HTTPS->HTTP downgrade blocked
+    let dg = validate_redirect_hop(u, "http://huggingface.co/a", true, "GET", "Authorization: Bearer tok\r\n", "", 302)
+    assert dg is .Err(_)
+    // Redirect to metadata / loopback blocked
+    let ssrf1 = validate_redirect_hop(u, "https://169.254.169.254/latest", true, "GET", "", "", 302)
+    assert ssrf1 is .Err(_)
+    let ssrf2 = validate_redirect_hop(u, "https://[::1]/admin", true, "GET", "", "", 302)
+    assert ssrf2 is .Err(_)
+    // Cross-origin redirect strips Authorization/Cookie/Referer, preserves Accept
+    let hdrs = "Authorization: Bearer secret\r\nCookie: sid=1\r\nReferer: https://huggingface.co/\r\nAccept: application/json\r\n"
+    match (validate_redirect_hop(u, "https://cdn.example.com/file.bin", true, "GET", hdrs, "", 302)) {
+        .Ok((nu, _nm, nh, _nb)) => {
+            assert nu.host == "cdn.example.com"
+            assert !nh.contains("Authorization") && !nh.contains("Cookie") && !nh.contains("Referer")
+            assert nh.contains("Accept: application/json")
+        }
+        .Err(_) => assert false
+    }
+    // Cross-origin redirect with POST body (307 preserves body -> refused)
+    let xbody = validate_redirect_hop(u, "https://other.example.com/hook", true, "POST", "", "{\"secret\":1}", 307)
+    assert xbody is .Err(_)
+
+    // Streaming chunked decoder handles split chunks & extensions byte-by-byte
+    let wire = std.bytes.of_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let dec = ChunkedStreamDecoder {}
+    let out = std.bytes.Bytes.new()
+    let finished = false
+    for idx in 0..wire.len() {
+        let single = wire.view_of()[idx..(idx + 1u64)]
+        match (dec.feed(single, mut out)) {
+            .Ok(done) => { if (done) { finished = true } }
+            .Err(_) => assert false
+        }
+    }
+    assert finished
+    assert (slice_to_str(out.view_of()) ?? "") == "hello world"
+
     let raw = std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
-    let dec = decode_chunked_body(raw.view_of())
-    assert (slice_to_str(dec.view_of()) ?? "") == "hello world"
+    let dec_all = decode_chunked_body(raw.view_of())
+    assert (slice_to_str(dec_all.view_of()) ?? "") == "hello world"
 
     let (st, cl, ch, loc, ct) = parse_status_headers_ct("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 42\r\nLocation: https://cdn.example/a.png\r\n\r\n")
     assert st == 200 && cl == 42 && !ch && loc == "https://cdn.example/a.png" && ct == "image/png"

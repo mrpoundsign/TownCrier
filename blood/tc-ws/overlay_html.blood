@@ -305,14 +305,21 @@ pub fn render_unified_canvas_html(st: LiveServerState) -> str {
     let sum_cls = if (st.chat_behavior.summary_position == "top") { "chat-shell" } else { "chat-shell summary-bottom" }
     let partial_mode = html_escape_attr(st.subtitles_style.sub_partial_mode)
 
+    let eff_master = if (!st.api_token.trim().is_empty()) { st.api_token.trim() } else { st.overlay_token.trim() }
     let plugin_frames = std.bytes.Bytes.new()
     for pw in st.plugin_widgets {
         let pr = lay.lookup(pw.key) ?? UnifiedWidgetLayout {
             x: pw.default_x, y: pw.default_y, w: pw.default_w, h: pw.default_h, z: 10, scale: 100, visible: pw.default_visible
         }
         let entry = sanitize_overlay_asset_path(pw.entry_asset) ?? "index.html"
-        let src = "/plugins/${html_escape_attr(pw.plugin_uuid)}/overlay/${html_escape_attr(entry)}?widget=${html_escape_attr(pw.widget_id)}&embedded=1"
-        plugin_frames.push_str("<div class=\"widget-slot\" id=\"slot-${html_escape_attr(pw.widget_id)}\" style=\"${slot_style_attr(pr, true)}\"><div class=\"widget-inner\"><iframe class=\"plugin-widget-frame\" src=\"${src}\"></iframe></div></div>\n")
+        let ptok = if (!pw.plugin_token.trim().is_empty()) {
+            pw.plugin_token.trim()
+        } else {
+            derive_effective_plugin_token(st.cookie_key.view_of(), eff_master, pw.plugin_uuid)
+        }
+        let base_path = build_plugin_overlay_path(pw.plugin_uuid, entry, ptok)
+        let src = "${html_escape_attr(base_path)}?widget=${html_escape_attr(pw.widget_id)}&embedded=1"
+        plugin_frames.push_str("<div class=\"widget-slot\" id=\"slot-${html_escape_attr(pw.widget_id)}\" style=\"${slot_style_attr(pr, true)}\"><div class=\"widget-inner\"><iframe class=\"plugin-widget-frame\" sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" src=\"${src}\"></iframe></div></div>\n")
     }
     let pf_html = plugin_frames.to_str() ?? ""
     """
@@ -379,6 +386,9 @@ async function pollAll(){
   }catch(e){if(IS_PREVIEW){applyChatSnapshot({});applyTts(null);applySub(null);}}
 }
 try{const es=new EventSource('/api/overlay/stream');es.addEventListener('state',e=>{try{const d=JSON.parse(e.data);applyChatSnapshot(d);applyTts(d.tts);applySub(d.subtitle);}catch(_){}});es.addEventListener('reload',()=>window.location.reload());}catch(e){}
+function postToPluginFrames(msg){document.querySelectorAll('iframe.plugin-widget-frame').forEach(fr=>{try{if(fr.contentWindow){const orig=fr.hasAttribute('sandbox')?'*':window.location.origin;fr.contentWindow.postMessage(msg,orig);}}catch(_){}});}
+window.addEventListener('beforeunload',()=>postToPluginFrames({type:'tc:overlay:close'}));
+window.addEventListener('pagehide',()=>postToPluginFrames({type:'tc:overlay:close'}));
 pollAll();setInterval(pollAll,3000);
 </script>
 </body>
@@ -388,16 +398,7 @@ pollAll();setInterval(pollAll,3000);
 
 pub fn render_overlay_preview_html(st: LiveServerState, target: str, _token: str) -> str {
     let (cw, ch) = normalize_unified_overlay_size(st.unified_width, st.unified_height)
-    let tgt = std.text.ascii_lower_str(target.trim())
-    let frame_src = if (tgt == "chat") {
-        "/overlay/chat?preview=1&embedded=1"
-    } else if (tgt == "tts") {
-        "/overlay/tts?preview=1&embedded=1"
-    } else if (tgt == "subtitles") {
-        "/overlay/subtitles?preview=1&embedded=1"
-    } else {
-        "/overlay?preview=1&embedded=1"
-    }
+    let tgt = html_escape_attr(std.text.ascii_lower_str(target.trim()))
     """
 <!DOCTYPE html>
 <html lang="en">
@@ -426,21 +427,82 @@ iframe{width:100%;height:100%;border:none;background:transparent;display:block;}
 </head>
 <body>
 <header>
-  <div class="hl"><h1>TownCrier — Live Overlay Preview</h1><span class="pill">${cw} x ${ch}</span></div>
+  <div class="hl"><h1>TownCrier — Live Overlay Preview</h1><span class="pill" id="resPill">${cw} x ${ch}</span></div>
   <div class="hr">
     <button type="button" data-bg="checker" class="active">Checkerboard</button>
     <button type="button" data-bg="dark">Dark</button>
     <button type="button" data-bg="light">Light</button>
-    <span class="ok">✓ Live-synced</span>
+    <span class="ok" id="syncStatus">✓ Live-synced</span>
   </div>
 </header>
-<div id="stage" class="checker"><div id="wrap"><iframe id="pf" src="${frame_src}"></iframe></div></div>
+<div id="stage" class="checker"><div id="wrap"><iframe id="pf" allowtransparency="true" frameborder="0" scrolling="no"></iframe></div></div>
 <script>
-const CW=${cw},CH=${ch};
-function fit(){const st=document.getElementById('stage'),w=document.getElementById('wrap');const aw=st.clientWidth-24,ah=st.clientHeight-24;const sc=Math.min(aw/CW,ah/CH);w.style.width=Math.max(160,Math.floor(CW*sc))+'px';w.style.height=Math.max(120,Math.floor(CH*sc))+'px';}
-window.addEventListener('resize',fit);fit();
-document.querySelectorAll('button[data-bg]').forEach(btn=>btn.addEventListener('click',()=>{document.querySelectorAll('button[data-bg]').forEach(b=>b.classList.remove('active'));btn.classList.add('active');document.getElementById('stage').className=btn.getAttribute('data-bg');}));
-try{const es=new EventSource('/api/overlay/stream');es.addEventListener('reload',()=>{document.getElementById('pf').src='${frame_src}&_ts='+Date.now();});}catch(e){}
+(function(){
+  const params=new URLSearchParams(window.location.search);
+  const pf=document.getElementById('pf');
+  const syncStatus=document.getElementById('syncStatus');
+  const resPill=document.getElementById('resPill');
+  let CW=${cw},CH=${ch};
+  function fit(){const st=document.getElementById('stage'),w=document.getElementById('wrap');const aw=Math.max(160,st.clientWidth-24),ah=Math.max(120,st.clientHeight-24);const sc=Math.min(aw/CW,ah/CH);w.style.width=Math.max(160,Math.floor(CW*sc))+'px';w.style.height=Math.max(120,Math.floor(CH*sc))+'px';}
+  window.addEventListener('resize',fit);
+  document.querySelectorAll('button[data-bg]').forEach(btn=>btn.addEventListener('click',()=>{document.querySelectorAll('button[data-bg]').forEach(b=>b.classList.remove('active'));btn.classList.add('active');document.getElementById('stage').className=btn.getAttribute('data-bg');}));
+  function teardownPreviewFrame(){try{if(pf&&pf.contentWindow){const orig=pf.hasAttribute('sandbox')?'*':window.location.origin;pf.contentWindow.postMessage({type:'tc:overlay:close'},orig);}}catch(_){}try{if(pf)pf.src='about:blank';}catch(_){}}
+  window.addEventListener('beforeunload',teardownPreviewFrame);
+  window.addEventListener('pagehide',teardownPreviewFrame);
+  function validatePluginOverlayRoute(raw){
+    if(!raw||raw.includes('\\')||raw.includes('?')||raw.includes('#')||raw.includes('//'))return null;
+    const m=/^\\/plugins\\/([^/]+)\\/overlay(?:\\/(.+))?$$/.exec(raw);
+    if(!m)return null;
+    let decodedUUID;
+    try{decodedUUID=decodeURIComponent(m[1]);}catch(_){return null;}
+    if(!decodedUUID||decodedUUID==='.'||decodedUUID==='..'||decodedUUID.includes('/')||decodedUUID.includes('\\')||!/^[A-Za-z0-9._ -]+$$/.test(decodedUUID))return null;
+    const encodedUUID=encodeURIComponent(decodedUUID);
+    const encodedAssetSegs=[];
+    if(m[2]){
+      const segs=m[2].split('/');
+      for(let i=0;i<segs.length;i++){
+        let dec;
+        try{dec=decodeURIComponent(segs[i]);}catch(_){return null;}
+        if(!dec||dec==='.'||dec==='..'||dec.includes('/')||dec.includes('\\')||!/^[A-Za-z0-9._ -]+$$/.test(dec))return null;
+        encodedAssetSegs.push(encodeURIComponent(dec));
+      }
+    }
+    return {path:'/plugins/'+encodedUUID+'/overlay'+(encodedAssetSegs.length?'/'+encodedAssetSegs.join('/'):''),pluginUUID:decodedUUID};
+  }
+  const target=(params.get('target')||'${tgt}'||'unified').trim().toLowerCase();
+  const routeParam=(params.get('route')||'').trim();
+  const wParam=parseInt(params.get('w')||'0',10);
+  const hParam=parseInt(params.get('h')||'0',10);
+  let frameSrc='/overlay?preview=1&embedded=1';
+  if(target==='chat'){if(wParam>0)CW=wParam;if(hParam>0)CH=hParam;frameSrc='/overlay/chat?preview=1&embedded=1';}
+  else if(target==='tts'){if(wParam>0)CW=wParam;if(hParam>0)CH=hParam;frameSrc='/overlay/tts?preview=1&embedded=1';}
+  else if(target==='subtitles'){if(wParam>0)CW=wParam;if(hParam>0)CH=hParam;frameSrc='/overlay/subtitles?preview=1&embedded=1';}
+  else if(target.startsWith('plugin:')){
+    CW=wParam>0?wParam:640;CH=hParam>0?hParam:360;
+    const validated=validatePluginOverlayRoute(routeParam);
+    if(!validated){syncStatus.textContent='⚠ Invalid plugin route';pf.src='about:blank';fit();return;}
+    const rawWidget=(params.get('widget')||'').trim();
+    if(rawWidget&&!/^[A-Za-z0-9._-]+$$/.test(rawWidget)){syncStatus.textContent='⚠ Invalid plugin widget';pf.src='about:blank';fit();return;}
+    pf.setAttribute('sandbox','allow-scripts');
+    pf.setAttribute('referrerpolicy','no-referrer');
+    resPill.textContent=CW+' x '+CH;fit();
+    const pq=new URLSearchParams();pq.set('preview','1');pq.set('embedded','1');if(rawWidget)pq.set('widget',rawWidget);
+    fetch('/api/overlay/style',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(data=>{
+      const list=(data&&Array.isArray(data.plugin_widgets))?data.plugin_widgets:[];
+      const match=list.find(w=>w&&w.plugin_uuid===validated.pluginUUID&&(!rawWidget||w.widget_id===rawWidget));
+      if(!match||!match.plugin_token){syncStatus.textContent='⚠ Plugin widget not found';pf.src='about:blank';return;}
+      const assetRest=validated.path.replace(/^\\/plugins\\/[^/]+\\/overlay/,'');
+      pf.src='/plugins/'+encodeURIComponent(validated.pluginUUID)+'/t/'+encodeURIComponent(match.plugin_token)+'/overlay'+(assetRest||'/index.html')+'?'+pq.toString();
+    }).catch(()=>{syncStatus.textContent='⚠ Failed to load plugin preview';pf.src='about:blank';});
+    return;
+  }
+  pf.removeAttribute('sandbox');
+  pf.removeAttribute('referrerpolicy');
+  resPill.textContent=CW+' x '+CH;
+  fit();
+  pf.src=frameSrc;
+  try{const es=new EventSource('/api/overlay/stream');es.addEventListener('reload',()=>{pf.src=frameSrc+'&_ts='+Date.now();});}catch(e){}
+})();
 </script>
 </body>
 </html>
@@ -465,10 +527,15 @@ test "styled overlays and unified canvas render layout, likes ticker, preview, p
     }
     let uni = render_unified_canvas_html(st)
     assert uni.contains("width:2560px;height:1440px;")
+    assert uni.contains("sandbox=\"allow-scripts\"")
+    assert uni.contains("referrerpolicy=\"no-referrer\"")
     assert uni.contains("/plugins/com.demo.bar/overlay/meter.html?widget=meter&embedded=1")
     assert uni.contains("likeTicker") && uni.contains("sumBar") && uni.contains("es.addEventListener('reload'")
     assert render_styled_chat_overlay_html(ChatTTSOverlayStyle {}, ChatOverlayBehavior {}, 0.05, 0.12, 0.38, "").contains("--bg-row:")
     assert render_styled_tts_overlay_html(ChatTTSOverlayStyle {}, "").contains("voice-pill")
     assert render_styled_subtitles_overlay_html(SubtitlesOverlayStyle {}, ChatTTSOverlayStyle {}, "").contains("lang-badge")
-    assert render_overlay_preview_html(st, "unified", "tok").contains("Live Overlay Preview")
+    let prev = render_overlay_preview_html(st, "unified", "tok")
+    assert prev.contains("Live Overlay Preview")
+    assert prev.contains("validatePluginOverlayRoute")
+    assert prev.contains("/api/overlay/style")
 }

@@ -1,0 +1,792 @@
+namespace tc_ws
+
+// Strict XML allowlist SVG sanitizer mirroring Go internal/app/session_ws.go (#277).
+// Enforces:
+// - 1 MiB byte cap, depth <= 64, elements <= 20000, attrs/elem <= 64
+// - Strict XML well-formedness & predefined/numeric entities only (rejects DOCTYPE/ENTITY & custom entities)
+// - Exactly one root <svg> element in default or SVG namespace (http://www.w3.org/2000/svg)
+// - Drops dangerous subtrees (script, foreignObject, style, animate*, set, use, image, feImage, etc.)
+// - Unwraps non-allowlisted containers (e.g. <a>) without emitting tags or href attributes
+// - Allowlists SVG elements, attributes, and inline style properties, allowing only local #id url(...)
+
+pub const MAX_PLUGIN_OVERLAY_SVG_BYTES: u64 = 1_048_576u64
+pub const MAX_SVG_DEPTH: u64 = 64u64
+pub const MAX_SVG_ELEMENTS: u64 = 20_000u64
+pub const MAX_SVG_ATTRS_PER_ELEM: u64 = 64u64
+pub const MAX_SVG_STYLE_BYTES: u64 = 4096u64
+pub const MAX_SVG_STYLE_DECLS: u64 = 64u64
+pub const SVG_NAMESPACE_URI: str = "http://www.w3.org/2000/svg"
+
+fn svg_allowed_element(local_lower: str) -> Option<str> {
+    match (local_lower) {
+        "svg" => .Some("svg")
+        "g" => .Some("g")
+        "defs" => .Some("defs")
+        "symbol" => .Some("symbol")
+        "title" => .Some("title")
+        "desc" => .Some("desc")
+        "path" => .Some("path")
+        "circle" => .Some("circle")
+        "ellipse" => .Some("ellipse")
+        "rect" => .Some("rect")
+        "line" => .Some("line")
+        "polyline" => .Some("polyline")
+        "polygon" => .Some("polygon")
+        "text" => .Some("text")
+        "tspan" => .Some("tspan")
+        "lineargradient" => .Some("linearGradient")
+        "radialgradient" => .Some("radialGradient")
+        "stop" => .Some("stop")
+        "clippath" => .Some("clipPath")
+        "mask" => .Some("mask")
+        "pattern" => .Some("pattern")
+        "marker" => .Some("marker")
+        "filter" => .Some("filter")
+        "fegaussianblur" => .Some("feGaussianBlur")
+        "fedropshadow" => .Some("feDropShadow")
+        "feoffset" => .Some("feOffset")
+        "feblend" => .Some("feBlend")
+        "fecolormatrix" => .Some("feColorMatrix")
+        "femerge" => .Some("feMerge")
+        "femergenode" => .Some("feMergeNode")
+        "feflood" => .Some("feFlood")
+        "fecomposite" => .Some("feComposite")
+        _ => .None
+    }
+}
+
+fn svg_is_dangerous_element(local_lower: str) -> bool {
+    match (local_lower) {
+        "script" | "foreignobject" | "style" | "animate" | "animatetransform"
+        | "animatemotion" | "animatecolor" | "set" | "use" | "image" | "feimage"
+        | "iframe" | "embed" | "object" | "handler" | "listener" | "metadata"
+        | "audio" | "video" | "canvas" | "applet" | "base" | "link" | "meta"
+        | "form" | "input" | "button" | "textarea" | "select" | "switch" => true
+        _ => false
+    }
+}
+
+fn svg_allowed_attr(local_lower: str) -> Option<str> {
+    match (local_lower) {
+        "viewbox" => .Some("viewBox")
+        "width" => .Some("width")
+        "height" => .Some("height")
+        "preserveaspectratio" => .Some("preserveAspectRatio")
+        "id" => .Some("id")
+        "class" => .Some("class")
+        "x" => .Some("x")
+        "y" => .Some("y")
+        "x1" => .Some("x1")
+        "y1" => .Some("y1")
+        "x2" => .Some("x2")
+        "y2" => .Some("y2")
+        "cx" => .Some("cx")
+        "cy" => .Some("cy")
+        "r" => .Some("r")
+        "rx" => .Some("rx")
+        "ry" => .Some("ry")
+        "dx" => .Some("dx")
+        "dy" => .Some("dy")
+        "d" => .Some("d")
+        "points" => .Some("points")
+        "fill" => .Some("fill")
+        "fill-opacity" => .Some("fill-opacity")
+        "fill-rule" => .Some("fill-rule")
+        "stroke" => .Some("stroke")
+        "stroke-width" => .Some("stroke-width")
+        "stroke-linecap" => .Some("stroke-linecap")
+        "stroke-linejoin" => .Some("stroke-linejoin")
+        "stroke-miterlimit" => .Some("stroke-miterlimit")
+        "stroke-dasharray" => .Some("stroke-dasharray")
+        "stroke-dashoffset" => .Some("stroke-dashoffset")
+        "stroke-opacity" => .Some("stroke-opacity")
+        "opacity" => .Some("opacity")
+        "color" => .Some("color")
+        "stop-color" => .Some("stop-color")
+        "stop-opacity" => .Some("stop-opacity")
+        "offset" => .Some("offset")
+        "gradientunits" => .Some("gradientUnits")
+        "gradienttransform" => .Some("gradientTransform")
+        "spreadmethod" => .Some("spreadMethod")
+        "fx" => .Some("fx")
+        "fy" => .Some("fy")
+        "fr" => .Some("fr")
+        "transform" => .Some("transform")
+        "clip-path" => .Some("clip-path")
+        "clip-rule" => .Some("clip-rule")
+        "mask" => .Some("mask")
+        "filter" => .Some("filter")
+        "font-family" => .Some("font-family")
+        "font-size" => .Some("font-size")
+        "font-weight" => .Some("font-weight")
+        "font-style" => .Some("font-style")
+        "text-anchor" => .Some("text-anchor")
+        "dominant-baseline" => .Some("dominant-baseline")
+        "letter-spacing" => .Some("letter-spacing")
+        "vector-effect" => .Some("vector-effect")
+        "shape-rendering" => .Some("shape-rendering")
+        "paint-order" => .Some("paint-order")
+        "display" => .Some("display")
+        "visibility" => .Some("visibility")
+        "stddeviation" => .Some("stdDeviation")
+        "flood-color" => .Some("flood-color")
+        "flood-opacity" => .Some("flood-opacity")
+        "in" => .Some("in")
+        "in2" => .Some("in2")
+        "mode" => .Some("mode")
+        "result" => .Some("result")
+        "operator" => .Some("operator")
+        "values" => .Some("values")
+        "type" => .Some("type")
+        "marker-start" => .Some("marker-start")
+        "marker-mid" => .Some("marker-mid")
+        "marker-end" => .Some("marker-end")
+        "refx" => .Some("refX")
+        "refy" => .Some("refY")
+        "markerwidth" => .Some("markerWidth")
+        "markerheight" => .Some("markerHeight")
+        "orient" => .Some("orient")
+        "patternunits" => .Some("patternUnits")
+        "patterntransform" => .Some("patternTransform")
+        "clippathunits" => .Some("clipPathUnits")
+        "maskunits" => .Some("maskUnits")
+        "filterunits" => .Some("filterUnits")
+        "style" => .Some("style")
+        _ => .None
+    }
+}
+
+fn svg_is_url_checked_attr(local_lower: str) -> bool {
+    match (local_lower) {
+        "fill" | "stroke" | "clip-path" | "mask" | "filter"
+        | "marker-start" | "marker-mid" | "marker-end" => true
+        _ => false
+    }
+}
+
+fn svg_is_geometry_attr(local_lower: str) -> bool {
+    match (local_lower) {
+        "x" | "y" | "x1" | "y1" | "x2" | "y2"
+        | "cx" | "cy" | "r" | "rx" | "ry"
+        | "dx" | "dy" | "width" | "height"
+        | "d" | "points" | "viewbox" => true
+        _ => false
+    }
+}
+
+fn svg_is_safe_style_prop(prop: str) -> bool {
+    match (prop) {
+        "fill" | "fill-opacity" | "fill-rule"
+        | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin"
+        | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-opacity"
+        | "opacity" | "color" | "stop-color" | "stop-opacity"
+        | "font-family" | "font-size" | "font-weight" | "font-style"
+        | "text-anchor" | "dominant-baseline" | "letter-spacing"
+        | "vector-effect" | "shape-rendering" | "paint-order"
+        | "display" | "visibility"
+        | "clip-path" | "clip-rule" | "mask" | "filter" | "transform" => true
+        _ => false
+    }
+}
+
+fn is_safe_svg_fragment_id(id: str) -> bool {
+    if (id.is_empty() || id.len() > 128u64) { return false }
+    for i in 0..id.len() {
+        let ch = id.byte(i)
+        let is_letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+        let is_rest = is_letter || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.'
+        if ((i == 0u64 && !is_letter) || (i > 0u64 && !is_rest)) {
+            return false
+        }
+    }
+    true
+}
+
+fn index_ascii_fold(s: str, start_from: u64, needle_lower: str) -> Option<u64> {
+    let n = needle_lower.len()
+    if (n == 0u64) { return .Some(start_from) }
+    if (s.len() < start_from + n) { return .None }
+    let limit = s.len() - n
+    for i in start_from..=limit {
+        let matched = true
+        for j in 0..n {
+            let b = s.byte(i + j)
+            if (b >= 'A' && b <= 'Z') { b = b + 32u8 }
+            if (b != needle_lower.byte(j)) {
+                matched = false
+                break
+            }
+        }
+        if (matched) { return .Some(i) }
+    }
+    .None
+}
+
+fn has_only_local_fragment_urls(val: str) -> bool {
+    let search: u64 = 0u64
+    while (true) {
+        let .Some(idx) = index_ascii_fold(val, search, "url(") else {
+            return true
+        }
+        let start = idx + 4u64
+        let end_opt: Option<u64> = try { .Some(val.find_from(")", start)?) } catch { NotFound { .. } => .None }
+        let .Some(end_idx) = end_opt else { return false }
+        let raw_arg = val[start..end_idx].trim()
+        if (raw_arg.len() >= 2u64) {
+            let first = raw_arg.byte(0u64)
+            let last = raw_arg.byte(raw_arg.len() - 1u64)
+            if ((first == '\'' && last == '\'') || (first == '"' && last == '"')) {
+                raw_arg = raw_arg[1u64..(raw_arg.len() - 1u64)].trim()
+            }
+        }
+        if (!raw_arg.starts_with("#") || !is_safe_svg_fragment_id(raw_arg[1u64..raw_arg.len()].clone())) {
+            return false
+        }
+        search = end_idx + 1u64
+    }
+    true
+}
+
+fn is_safe_svg_attr_value(val: str) -> bool {
+    if (val.contains("\\")) { return false }
+    let compact = std.bytes.Bytes.with_capacity(val.len())
+    for i in 0..val.len() {
+        let ch = val.byte(i)
+        if (ch <= 0x20u8 || ch == 0x7Fu8) { continue }
+        if (ch >= 'A' && ch <= 'Z') { compact.push_byte(ch + 32u8) }
+        else { compact.push_byte(ch) }
+    }
+    let norm = compact.to_str() ?? ""
+    for forbidden in [
+        "javascript:", "vbscript:", "data:", "http:", "https:", "//",
+        "/*", "expression(", "@import", "behavior:",
+        "image-set(", "cross-fade(", "element(", "src("
+    ] {
+        if (norm.contains(forbidden)) {
+            return false
+        }
+    }
+    true
+}
+
+fn sanitize_svg_style_attr(val: str) -> Option<str> {
+    if (val.len() > MAX_SVG_STYLE_BYTES || !is_safe_svg_attr_value(val) || !has_only_local_fragment_urls(val)) {
+        return .None
+    }
+    let safe: Vec<str> = []
+    let count: u64 = 0u64
+    for raw_part in val.split(";") {
+        count += 1u64
+        if (count > MAX_SVG_STYLE_DECLS) { return .None }
+        let part = raw_part.trim()
+        if (part.is_empty()) { continue }
+        let col_opt: Option<u64> = try { .Some(part.find(":")?) } catch { NotFound { .. } => .None }
+        let .Some(ci) = col_opt else { continue }
+        let prop = std.text.ascii_lower_str(part[0u64..ci].trim())
+        let prop_val = part[(ci + 1u64)..part.len()].trim()
+        if (!svg_is_safe_style_prop(prop) || prop_val.is_empty()) { continue }
+        if (!is_safe_svg_attr_value(prop_val) || !has_only_local_fragment_urls(prop_val)) { continue }
+        safe.push("${prop}: ${prop_val}")
+    }
+    if (safe.len() == 0u64) { return .None }
+    .Some(std.text.join(safe, "; "))
+}
+
+fn xml_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn xml_is_name_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == ':' || b >= 0x80u8
+}
+
+fn xml_is_name_char(b: u8) -> bool {
+    xml_is_name_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if (cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32)) {
+        return false
+    }
+    // Reject XML 1.0 disallowed control chars
+    if (cp < 0x20u32 && cp != 0x09u32 && cp != 0x0Au32 && cp != 0x0Du32) {
+        return false
+    }
+    if (cp <= 0x7Fu32) {
+        out.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    true
+}
+
+fn xml_unescape_strict(raw: str) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        let ch = raw.byte(i)
+        if (ch != '&') {
+            out.push_byte(ch)
+            i += 1u64
+            continue
+        }
+        let semi_opt: Option<u64> = try { .Some(raw.find_from(";", i + 1u64)?) } catch { NotFound { .. } => .None }
+        let .Some(si) = semi_opt else {
+            return .Err("invalid SVG XML: unterminated entity reference")
+        }
+        let ent = raw[(i + 1u64)..si].clone()
+        if (ent == "amp") { out.push_byte('&') }
+        else if (ent == "lt") { out.push_byte('<') }
+        else if (ent == "gt") { out.push_byte('>') }
+        else if (ent == "quot") { out.push_byte('"') }
+        else if (ent == "apos") { out.push_byte('\'') }
+        else if (ent.starts_with("#x") || ent.starts_with("#X")) {
+            let hex = ent[2u64..ent.len()].clone()
+            if (hex.is_empty() || hex.len() > 8u64) {
+                return .Err("invalid SVG XML: invalid hex character reference")
+            }
+            let cp: u32 = 0u32
+            for hi in 0..hex.len() {
+                let b = hex.byte(hi)
+                let d: u32 = if (b >= '0' && b <= '9') { (b - '0').to_u32() }
+                else if (b >= 'a' && b <= 'f') { (b - 'a').to_u32() + 10u32 }
+                else if (b >= 'A' && b <= 'F') { (b - 'A').to_u32() + 10u32 }
+                else { return .Err("invalid SVG XML: invalid hex character reference") }
+                cp = cp * 16u32 + d
+                if (cp > 0x10FFFFu32) { return .Err("invalid SVG XML: character reference out of range") }
+            }
+            if (!push_utf8_codepoint(mut out, cp)) {
+                return .Err("invalid SVG XML: disallowed character reference")
+            }
+        } else if (ent.starts_with("#")) {
+            let dec = ent[1u64..ent.len()].clone()
+            if (dec.is_empty() || dec.len() > 8u64) {
+                return .Err("invalid SVG XML: invalid decimal character reference")
+            }
+            let cp: u32 = 0u32
+            for di in 0..dec.len() {
+                let b = dec.byte(di)
+                if (b < '0' || b > '9') { return .Err("invalid SVG XML: invalid decimal character reference") }
+                cp = cp * 10u32 + (b - '0').to_u32()
+                if (cp > 0x10FFFFu32) { return .Err("invalid SVG XML: character reference out of range") }
+            }
+            if (!push_utf8_codepoint(mut out, cp)) {
+                return .Err("invalid SVG XML: disallowed character reference")
+            }
+        } else {
+            return .Err("invalid SVG XML: unknown entity &${ent};")
+        }
+        i = si + 1u64
+    }
+    let res = out.to_str() catch { _ => return .Err("invalid SVG XML: invalid UTF-8") }
+    .Ok(res)
+}
+
+fn push_xml_escaped_text(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch == '&') { out.push_str("&amp;") }
+        else if (ch == '<') { out.push_str("&lt;") }
+        else if (ch == '>') { out.push_str("&gt;") }
+        else { out.push_byte(ch) }
+    }
+}
+
+fn push_xml_escaped_attr(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch == '&') { out.push_str("&amp;") }
+        else if (ch == '<') { out.push_str("&lt;") }
+        else if (ch == '>') { out.push_str("&gt;") }
+        else if (ch == '"') { out.push_str("&quot;") }
+        else { out.push_byte(ch) }
+    }
+}
+
+struct SvgStackFrame {
+    raw_name: str
+    emitted: bool
+    canonical: str
+    default_ns: str
+    prefix_ns: Map<str, str>
+}
+
+fn split_xml_qname(qname: str) -> (str, str) {
+    let col_opt: Option<u64> = try { .Some(qname.find(":")?) } catch { NotFound { .. } => .None }
+    match (col_opt) {
+        .Some(ci) => (qname[0u64..ci].clone(), qname[(ci + 1u64)..qname.len()].clone())
+        .None => ("", qname.clone())
+    }
+}
+
+/// Strictly parses, allowlist-filters, and re-serializes an uploaded SVG document.
+pub fn sanitize_overlay_svg(data: [u8]) -> Result<Vec<u8>, str> {
+    if (data.len() > MAX_PLUGIN_OVERLAY_SVG_BYTES) {
+        return .Err("SVG exceeds maximum size of 1 MiB")
+    }
+    let src_full = std.text.from_utf8_slice(data) catch { _ => return .Err("invalid SVG XML: invalid UTF-8") }
+    let s = src_full.trim()
+    if (s.is_empty()) {
+        return .Err("SVG file must contain a root <svg> element")
+    }
+    let n = s.len()
+    let pos: u64 = 0u64
+
+    let out = std.bytes.Bytes.with_capacity(s.len() + 64u64)
+    let stack: Vec<SvgStackFrame> = []
+    let skip_stack: Vec<str> = []
+    let total_elems: u64 = 0u64
+    let root_seen = false
+    let root_closed = false
+
+    while (pos < n) {
+        if (s.byte(pos) != '<') {
+            let next_lt = s.find_from("<", pos) catch { _ => n }
+            let raw_txt = s[pos..next_lt].clone()
+            pos = next_lt
+            let decoded = match (xml_unescape_strict(raw_txt)) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+            if (!root_seen || root_closed) {
+                if (!decoded.trim().is_empty()) {
+                    return .Err("SVG must not contain text outside the root <svg> element")
+                }
+                continue
+            }
+            if (skip_stack.len() > 0u64 || stack.len() == 0u64) { continue }
+            if (!stack[stack.len() - 1u64].emitted) { continue }
+            push_xml_escaped_text(mut out, decoded)
+            continue
+        }
+
+        // Starts with '<'
+        if (pos + 1u64 >= n) {
+            return .Err("invalid SVG XML: unexpected end of input")
+        }
+        let next_ch = s.byte(pos + 1u64)
+
+        // Processing instruction <? ... ?>
+        if (next_ch == '?') {
+            let end_pi: Option<u64> = try { .Some(s.find_from("?>", pos + 2u64)?) } catch { NotFound { .. } => .None }
+            let .Some(epi) = end_pi else {
+                return .Err("invalid SVG XML: unterminated processing instruction")
+            }
+            pos = epi + 2u64
+            continue
+        }
+
+        // Comment <!-- ... -->, CDATA <![CDATA[ ... ]]>, or Directive <!DOCTYPE / <!ENTITY
+        if (next_ch == '!') {
+            if (pos + 4u64 <= n && s[pos..(pos + 4u64)] == "<!--") {
+                let end_c: Option<u64> = try { .Some(s.find_from("-->", pos + 4u64)?) } catch { NotFound { .. } => .None }
+                let .Some(ec) = end_c else {
+                    return .Err("invalid SVG XML: unterminated XML comment")
+                }
+                if (s[(pos + 4u64)..ec].contains("--")) {
+                    return .Err("invalid SVG XML: invalid '--' inside comment")
+                }
+                pos = ec + 3u64
+                continue
+            }
+            if (pos + 9u64 <= n && s[pos..(pos + 9u64)] == "<![CDATA[") {
+                let end_cd: Option<u64> = try { .Some(s.find_from("]]>", pos + 9u64)?) } catch { NotFound { .. } => .None }
+                let .Some(ecd) = end_cd else {
+                    return .Err("invalid SVG XML: unterminated CDATA section")
+                }
+                let cd_txt = s[(pos + 9u64)..ecd].clone()
+                pos = ecd + 3u64
+                if (!root_seen || root_closed) {
+                    if (!cd_txt.trim().is_empty()) {
+                        return .Err("SVG must not contain text outside the root <svg> element")
+                    }
+                    continue
+                }
+                if (skip_stack.len() > 0u64 || stack.len() == 0u64) { continue }
+                if (!stack[stack.len() - 1u64].emitted) { continue }
+                push_xml_escaped_text(mut out, cd_txt)
+                continue
+            }
+            return .Err("SVG XML directives (DOCTYPE/ENTITY) are not allowed")
+        }
+
+        // End element </name>
+        if (next_ch == '/') {
+            pos += 2u64
+            let name_start = pos
+            if (pos >= n || !xml_is_name_start(s.byte(pos))) {
+                return .Err("invalid SVG XML: invalid end tag name")
+            }
+            while (pos < n && xml_is_name_char(s.byte(pos))) { pos += 1u64 }
+            let end_name = s[name_start..pos].clone()
+            while (pos < n && xml_is_ws(s.byte(pos))) { pos += 1u64 }
+            if (pos >= n || s.byte(pos) != '>') {
+                return .Err("invalid SVG XML: malformed end tag")
+            }
+            pos += 1u64
+
+            if (skip_stack.len() > 0u64) {
+                let expected = skip_stack.pop() catch { _ => return .Err("invalid SVG XML: mismatched end tag") }
+                if (expected != end_name) {
+                    return .Err("invalid SVG XML: mismatched end tag </${end_name}>")
+                }
+                continue
+            }
+            if (stack.len() == 0u64) {
+                return .Err("invalid SVG XML: unexpected end tag </${end_name}>")
+            }
+            let top = stack.pop() catch { _ => return .Err("invalid SVG XML: unexpected end tag") }
+            if (top.raw_name != end_name) {
+                return .Err("invalid SVG XML: mismatched end tag </${end_name}>")
+            }
+            if (top.emitted) {
+                out.push_str("</${top.canonical}>")
+            }
+            if (root_seen && stack.len() == 0u64) {
+                root_closed = true
+            }
+            continue
+        }
+
+        // Start element <name ...> or <name .../>
+        if (root_closed) {
+            return .Err("SVG must contain exactly one root <svg> element")
+        }
+        total_elems += 1u64
+        if (total_elems > MAX_SVG_ELEMENTS) {
+            return .Err("SVG exceeds maximum element count")
+        }
+        if (stack.len() + skip_stack.len() >= MAX_SVG_DEPTH) {
+            return .Err("SVG exceeds maximum nesting depth")
+        }
+
+        pos += 1u64
+        let tag_start = pos
+        if (pos >= n || !xml_is_name_start(s.byte(pos))) {
+            return .Err("invalid SVG XML: invalid start tag name")
+        }
+        while (pos < n && xml_is_name_char(s.byte(pos))) { pos += 1u64 }
+        let raw_tag_name = s[tag_start..pos].clone()
+
+        // Parse attributes strictly
+        let raw_attrs: Vec<(str, str)> = []
+        let seen_raw_attrs: Set<str> = Set.new()
+        let self_closing = false
+        while (pos < n) {
+            let had_ws = false
+            while (pos < n && xml_is_ws(s.byte(pos))) {
+                had_ws = true
+                pos += 1u64
+            }
+            if (pos >= n) {
+                return .Err("invalid SVG XML: unterminated start tag")
+            }
+            if (s.byte(pos) == '>') {
+                pos += 1u64
+                break
+            }
+            if (s.byte(pos) == '/' && pos + 1u64 < n && s.byte(pos + 1u64) == '>') {
+                self_closing = true
+                pos += 2u64
+                break
+            }
+            if (!had_ws) {
+                return .Err("invalid SVG XML: missing whitespace between attributes")
+            }
+            let a_start = pos
+            if (!xml_is_name_start(s.byte(pos))) {
+                return .Err("invalid SVG XML: invalid attribute name")
+            }
+            while (pos < n && xml_is_name_char(s.byte(pos))) { pos += 1u64 }
+            let a_name = s[a_start..pos].clone()
+            if (seen_raw_attrs.contains(a_name)) {
+                return .Err("invalid SVG XML: duplicate attribute ${a_name}")
+            }
+            let _ = seen_raw_attrs.insert(a_name.clone())
+            while (pos < n && xml_is_ws(s.byte(pos))) { pos += 1u64 }
+            if (pos >= n || s.byte(pos) != '=') {
+                return .Err("invalid SVG XML: expected '=' after attribute name")
+            }
+            pos += 1u64
+            while (pos < n && xml_is_ws(s.byte(pos))) { pos += 1u64 }
+            if (pos >= n) {
+                return .Err("invalid SVG XML: missing attribute value")
+            }
+            let quote = s.byte(pos)
+            if (quote != '"' && quote != '\'') {
+                return .Err("invalid SVG XML: attribute value must be quoted")
+            }
+            pos += 1u64
+            let v_start = pos
+            while (pos < n && s.byte(pos) != quote) {
+                if (s.byte(pos) == '<') {
+                    return .Err("invalid SVG XML: '<' not allowed in attribute value")
+                }
+                pos += 1u64
+            }
+            if (pos >= n) {
+                return .Err("invalid SVG XML: unterminated attribute value")
+            }
+            let raw_val = s[v_start..pos].clone()
+            pos += 1u64
+            let dec_val = match (xml_unescape_strict(raw_val)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            raw_attrs.push((a_name, dec_val))
+            if (raw_attrs.len() > MAX_SVG_ATTRS_PER_ELEM) {
+                return .Err("SVG element exceeds maximum attribute count")
+            }
+        }
+
+        // Compute inherited + declared XML namespaces
+        let cur_default_ns = if (stack.len() > 0u64) { stack[stack.len() - 1u64].default_ns.clone() } else { "" }
+        let cur_prefix_ns: Map<str, str> = if (stack.len() > 0u64) { stack[stack.len() - 1u64].prefix_ns.clone() } else { Map.new() }
+        for (an, av) in raw_attrs {
+            if (an == "xmlns") {
+                cur_default_ns = av.trim()
+            } else if (an.starts_with("xmlns:")) {
+                let pfx = an[6u64..an.len()].clone()
+                if (!pfx.is_empty()) {
+                    cur_prefix_ns.insert(pfx, av.trim())
+                }
+            }
+        }
+        let (tag_pfx, tag_local) = split_xml_qname(raw_tag_name)
+        let elem_ns = if (tag_pfx.is_empty()) {
+            cur_default_ns.clone()
+        } else {
+            cur_prefix_ns.lookup(tag_pfx) ?? "__unknown_ns__"
+        }
+        let local_lower = std.text.ascii_lower_str(tag_local.trim())
+
+        if (!root_seen) {
+            if (local_lower != "svg" || (elem_ns != "" && elem_ns != SVG_NAMESPACE_URI)) {
+                return .Err("SVG file must contain a root <svg> element")
+            }
+            root_seen = true
+        } else if (skip_stack.len() > 0u64 || svg_is_dangerous_element(local_lower)) {
+            if (!self_closing) {
+                skip_stack.push(raw_tag_name)
+            }
+            continue
+        }
+
+        let valid_ns = elem_ns.is_empty() || elem_ns == SVG_NAMESPACE_URI
+        let canon_opt: Option<str> = if (valid_ns) { svg_allowed_element(local_lower) } else { .None }
+        let .Some(canonical_name) = canon_opt else {
+            if (!self_closing) {
+                stack.push(SvgStackFrame {
+                    raw_name: raw_tag_name
+                    emitted: false
+                    canonical: ""
+                    default_ns: cur_default_ns
+                    prefix_ns: cur_prefix_ns
+                })
+            }
+            continue
+        }
+
+        let is_root = stack.len() == 0u64 && canonical_name == "svg"
+        let seen_clean_attrs: Set<str> = Set.new()
+        out.push_byte('<')
+        out.push_str(canonical_name)
+        if (is_root) {
+            out.push_str(" xmlns=\"${SVG_NAMESPACE_URI}\"")
+            let _ = seen_clean_attrs.insert("xmlns")
+        }
+
+        for (an, av) in raw_attrs {
+            if (an == "xmlns" || an.starts_with("xmlns:")) { continue }
+            let (apfx, alocal) = split_xml_qname(an)
+            if (!apfx.is_empty()) { continue }
+            let alow = std.text.ascii_lower_str(alocal.trim())
+            if (alow.starts_with("on") || alow == "xmlns" || alow == "href" || alow == "src" || alow == "action" || alow == "formaction") {
+                continue
+            }
+            let .Some(canon_attr) = svg_allowed_attr(alow) else { continue }
+            if (seen_clean_attrs.contains(canon_attr)) { continue }
+            let final_val = av.clone()
+            if (canon_attr == "style") {
+                let .Some(clean_st) = sanitize_svg_style_attr(av) else { continue }
+                final_val = clean_st
+            } else if (!svg_is_geometry_attr(alow)) {
+                if (!is_safe_svg_attr_value(av)) { continue }
+                if (svg_is_url_checked_attr(alow) && !has_only_local_fragment_urls(av)) { continue }
+            }
+            let _ = seen_clean_attrs.insert(canon_attr.clone())
+            out.push_byte(' ')
+            out.push_str(canon_attr)
+            out.push_str("=\"")
+            push_xml_escaped_attr(mut out, final_val)
+            out.push_byte('"')
+        }
+        out.push_byte('>')
+
+        if (self_closing) {
+            out.push_str("</${canonical_name}>")
+            if (is_root) {
+                root_closed = true
+            }
+        } else {
+            stack.push(SvgStackFrame {
+                raw_name: raw_tag_name
+                emitted: true
+                canonical: canonical_name
+                default_ns: cur_default_ns
+                prefix_ns: cur_prefix_ns
+            })
+        }
+    }
+
+    if (!root_seen || !root_closed || stack.len() > 0u64 || skip_stack.len() > 0u64) {
+        return .Err("SVG file must contain a well-formed root <svg> element")
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+test "svg sanitizer allows clean vector graphics, strips dangerous subtrees/attrs, and rejects directives" {
+    // 1. Clean SVG passes and normalizes xmlns + camelCase
+    let clean = "<svg viewbox=\"0 0 100 100\"><defs><lineargradient id=\"g1\"><stop offset=\"0%\" stop-color=\"#38bdf8\"/></lineargradient></defs><circle cx=\"50\" cy=\"50\" r=\"40\" fill=\"url(#g1)\" style=\"opacity: 0.9; stroke: #fff\"/></svg>"
+    let ok1 = match (sanitize_overlay_svg(std.bytes.of_str(clean).view_of())) {
+        .Ok(b) => std.text.from_utf8(b)?
+        .Err(_) => ""
+    }
+    assert ok1.contains("xmlns=\"http://www.w3.org/2000/svg\"")
+    assert ok1.contains("viewBox=\"0 0 100 100\"")
+    assert ok1.contains("<linearGradient id=\"g1\">")
+    assert ok1.contains("fill=\"url(#g1)\"")
+    assert ok1.contains("style=\"opacity: 0.9; stroke: #fff\"")
+
+    // 2. Strips <script>, <foreignObject>, <style>, <use>, <image>, on* attrs, external url(), and unwraps <a>
+    let dirty = "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\" onload=\"alert(1)\"><script>alert(1)</script><foreignObject><div>xss</div></foreignObject><style>@import url(https://evil.test/x.css)</style><use xlink:href=\"#x\"/><a href=\"javascript:alert(1)\"><rect x=\"1\" y=\"2\" width=\"10\" height=\"10\" fill=\"url(https://evil.test/a)\" style=\"fill: red; background: url(https://evil.test/b); behavior: url(#x)\" onclick=\"bad()\"/><circle cx=\"5\" cy=\"5\" r=\"3\" style=\"fill: blue; position: fixed\"/></a></svg>"
+    let ok2 = match (sanitize_overlay_svg(std.bytes.of_str(dirty).view_of())) {
+        .Ok(b) => std.text.from_utf8(b)?
+        .Err(_) => ""
+    }
+    assert !ok2.contains("script") && !ok2.contains("alert") && !ok2.contains("foreignObject")
+    assert !ok2.contains("onclick") && !ok2.contains("onload") && !ok2.contains("href")
+    assert !ok2.contains("evil.test") && !ok2.contains("behavior") && !ok2.contains("<a") && !ok2.contains("position")
+    // Style containing https:/behavior: is dropped completely (fail-closed, matching Go sanitizeSVGStyleAttr)
+    assert ok2.contains("<rect x=\"1\" y=\"2\" width=\"10\" height=\"10\"></rect>")
+    // Safe style declarations are kept while non-allowlisted CSS properties are stripped
+    assert ok2.contains("<circle cx=\"5\" cy=\"5\" r=\"3\" style=\"fill: blue\"></circle>")
+
+    // 3. Rejects DOCTYPE / ENTITY / non-svg root / multi-root / custom entities
+    assert sanitize_overlay_svg(std.bytes.of_str("<!DOCTYPE svg><svg></svg>").view_of()) is .Err(_)
+    assert sanitize_overlay_svg(std.bytes.of_str("<!ENTITY x \"y\"><svg></svg>").view_of()) is .Err(_)
+    assert sanitize_overlay_svg(std.bytes.of_str("<html></html>").view_of()) is .Err(_)
+    assert sanitize_overlay_svg(std.bytes.of_str("<svg></svg><svg></svg>").view_of()) is .Err(_)
+    assert sanitize_overlay_svg(std.bytes.of_str("<svg>&xxe;</svg>").view_of()) is .Err(_)
+}

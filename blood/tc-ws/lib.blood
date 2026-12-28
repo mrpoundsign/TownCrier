@@ -25,6 +25,7 @@ pub struct ApiResponse {
 }
 
 pub fn constant_time_token_eq(a: str, b: str) -> bool {
+    if (a.is_empty() || b.is_empty()) { return false }
     let max_len = if (a.len() > b.len()) { a.len() } else { b.len() }
     let diff: u8 = if (a.len() == b.len()) { 0u8 } else { 1u8 }
     for i in 0..max_len {
@@ -33,6 +34,324 @@ pub fn constant_time_token_eq(a: str, b: str) -> bool {
         diff = diff | (ba ^ bb)
     }
     diff == 0u8
+}
+
+/// Derives a deterministic one-way read-only overlay token (32 lowercase hex chars)
+/// from `master` using HMAC-SHA256, matching Go ws.DeriveOverlayToken.
+/// Returns `""` when `master` is empty/whitespace.
+pub fn derive_overlay_token(master: str) -> str {
+    let trimmed = master.trim()
+    if (trimmed.is_empty()) { return "" }
+    let mac = std.crypto.hmac_sha256(
+        std.bytes.of_str(trimmed).view_of(),
+        std.bytes.of_str("towncrier-overlay-readonly-token-v1").view_of(),
+    )
+    hex_encode_slice(mac[0..16])
+}
+
+/// Derives a deterministic one-way per-plugin read-only token (32 lowercase hex chars)
+/// from `master` and `uuid` using HMAC-SHA256, matching Go ws.DerivePluginOverlayToken.
+/// Returns `""` when either `master` or `uuid` is empty/whitespace.
+pub fn derive_plugin_overlay_token(master: str, uuid: str) -> str {
+    let tm = master.trim()
+    let tu = uuid.trim()
+    if (tm.is_empty() || tu.is_empty()) { return "" }
+    let mac = std.crypto.hmac_sha256(
+        std.bytes.of_str(tm).view_of(),
+        std.bytes.of_str("towncrier-plugin-overlay-token-v1:${tu}").view_of(),
+    )
+    hex_encode_slice(mac[0..16])
+}
+
+/// Returns the plugin-scoped read-only token derived from `master` when set,
+/// or an ephemeral per-server token derived from `cookie_key` when `master` is empty,
+/// so sandboxed opaque-origin (Origin: null) plugin iframes always carry a capability token.
+pub fn derive_effective_plugin_token(cookie_key: [u8], master: str, uuid: str) -> str {
+    let tu = uuid.trim()
+    if (tu.is_empty()) { return "" }
+    if (!master.trim().is_empty()) {
+        return derive_plugin_overlay_token(master, tu)
+    }
+    if (cookie_key.len() == 0u64) { return "" }
+    let mac = std.crypto.hmac_sha256(
+        cookie_key,
+        std.bytes.of_str("towncrier-ephemeral-plugin-token-v1:${tu}").view_of(),
+    )
+    hex_encode_slice(mac[0..16])
+}
+
+pub const DEFAULT_AUTH_TOKEN_LENGTH: u64 = 32u64
+
+/// Generates a cryptographically random URL-safe alphanumeric [A-Za-z0-9] auth token
+/// without modulo bias, matching Go ws.GenerateAuthToken.
+pub fn generate_auth_token(length: u64) -> str needs { std.sys.Random } {
+    let n = if (length == 0u64) { DEFAULT_AUTH_TOKEN_LENGTH } else { length }
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let out = std.bytes.Bytes.with_capacity(n)
+    let tries: u64 = 0u64
+    while (out.len() < n && tries < 64u64) {
+        tries += 1u64
+        let raw = std.sys.Random.bytes(n * 2u64) catch { _ => break }
+        for i in 0..raw.len() {
+            let b = raw[i]
+            if (b >= 248u8) { continue }
+            out.push_byte(alphabet.byte((b % 62u8).to_u64()))
+            if (out.len() == n) { break }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn path_escape_segment(seg: str) -> str {
+    let tbl = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(seg.len() + 4u64)
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if (safe) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(tbl.byte(((b >> 4) & 0x0Fu8).to_u64()))
+            out.push_byte(tbl.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn url_hex_nibble(b: u8) -> i32 {
+    if (b >= '0' && b <= '9') { (b - '0').to_i32() }
+    else if (b >= 'a' && b <= 'f') { (b - 'a').to_i32() + 10 }
+    else if (b >= 'A' && b <= 'F') { (b - 'A').to_i32() + 10 }
+    else { -1 }
+}
+
+pub fn url_percent_decode(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        let ch = raw.byte(i)
+        if (ch == '%') {
+            if (i + 2u64 >= n) { return .None }
+            let hi = url_hex_nibble(raw.byte(i + 1u64))
+            let lo = url_hex_nibble(raw.byte(i + 2u64))
+            if (hi < 0 || lo < 0) { return .None }
+            out.push_byte(((hi << 4) | lo).to_u8())
+            i += 3u64
+        } else {
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+    try { .Some(out.to_str()?) } catch { _ => .None }
+}
+
+/// Builds the canonical plugin overlay route path:
+/// `/plugins/<uuid>/t/<token>/overlay/<asset>` when `plugin_token` is non-empty,
+/// or `/plugins/<uuid>/overlay/<asset>` otherwise.
+pub fn build_plugin_overlay_path(plugin_uuid: str, asset_path: str, plugin_token: str) -> str {
+    let uuid = path_escape_segment(plugin_uuid.trim())
+    let a = asset_path.trim()
+    while (a.starts_with("/")) { a = a[1u64..a.len()].clone() }
+    let escaped_asset = if (a.is_empty()) {
+        "index.html"
+    } else {
+        let segs: Vec<str> = []
+        for s in a.split("/") {
+            segs.push(path_escape_segment(s))
+        }
+        std.text.join(segs, "/")
+    }
+    let tok = plugin_token.trim()
+    if (!tok.is_empty()) {
+        "/plugins/${uuid}/t/${path_escape_segment(tok)}/overlay/${escaped_asset}"
+    } else {
+        "/plugins/${uuid}/overlay/${escaped_asset}"
+    }
+}
+
+pub fn join_host_port(host: str, port: u16) -> str {
+    let h = tc_core_utils.normalize_host(host)
+    if (h.is_empty()) { return "127.0.0.1:${port}" }
+    if (h.contains(":")) { "[${h}]:${port}" } else { "${h}:${port}" }
+}
+
+/// Builds an HTTP overlay URL with route-specific least-privilege token selection (Go ws.BuildOverlayURL):
+/// - Blank `master_token` -> no token query param (tokenless localhost default)
+/// - `/overlay/designer*` -> `master_token` ONLY on loopback host
+/// - `/plugins/<uuid>/overlay*` -> per-plugin token embedded in `/plugins/<uuid>/t/<tok>/overlay/<asset>`
+/// - Other `/plugins/<uuid>/*` -> `?plugin_token=<derived>`
+/// - All other overlays -> `?token=<derive_overlay_token(master)>`
+pub fn build_overlay_url(host: str, port: u16, master_token: str, route_path: str, query: Map<str, str>) -> str {
+    let out_path = if (route_path.starts_with("/")) { route_path.clone() } else { "/${route_path}" }
+    let q_parts: Vec<str> = []
+    let keys: Vec<str> = []
+    for k in query.keys_view() {
+        if (k == "token" || k == "plugin_token") { continue }
+        keys.push(k.clone())
+    }
+    keys.sort()
+    for k in keys {
+        let v = (query.lookup(k) ?? "").trim()
+        if (!v.is_empty()) {
+            q_parts.push("${url_encode_simple(k)}=${url_encode_simple(v)}")
+        }
+    }
+    let trimmed_master = master_token.trim()
+    if (!trimmed_master.is_empty()) {
+        if (out_path == "/overlay/designer" || out_path.starts_with("/overlay/designer/")) {
+            if (tc_core_utils.is_loopback_host(host)) {
+                q_parts.push("token=${url_encode_simple(trimmed_master)}")
+            }
+        } else if (out_path.starts_with("/plugins/")) {
+            let rest = out_path[9u64..out_path.len()].clone()
+            let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+            if (slash_opt is .Some(si)) {
+                if (si > 0u64) {
+                    let raw_uuid = rest[0u64..si].clone()
+                    let puuid = url_percent_decode(raw_uuid) ?? raw_uuid
+                    let sub = rest[(si + 1u64)..rest.len()].clone()
+                    let ptok = derive_plugin_overlay_token(trimmed_master, puuid)
+                    if (sub == "overlay" || sub.starts_with("overlay/")) {
+                        let asset = if (sub == "overlay") { "" } else { sub[8u64..sub.len()].clone() }
+                        if (!asset.is_empty()) {
+                            let dsegs: Vec<str> = []
+                            for seg in asset.split("/") {
+                                dsegs.push(url_percent_decode(seg) ?? seg.clone())
+                            }
+                            asset = std.text.join(dsegs, "/")
+                        }
+                        out_path = build_plugin_overlay_path(puuid, asset, ptok)
+                    } else if (!ptok.is_empty()) {
+                        q_parts.push("plugin_token=${url_encode_simple(ptok)}")
+                    }
+                }
+            }
+        } else {
+            let ov_tok = derive_overlay_token(trimmed_master)
+            if (!ov_tok.is_empty()) {
+                q_parts.push("token=${url_encode_simple(ov_tok)}")
+            }
+        }
+    }
+    let base = "http://${join_host_port(host, port)}${out_path}"
+    if (q_parts.len() > 0u64) {
+        "${base}?${std.text.join(q_parts, "&")}"
+    } else {
+        base
+    }
+}
+
+/// Redacts `?token=`, `?plugin_token=`, and `/plugins/<uuid>/t/<tok>/` as `••••`,
+/// and masks non-loopback hosts as `[<alias> LAN]` unless `reveal_lan` is true
+/// (matching Go ws.FormatMaskedURL).
+pub fn format_masked_url(raw_url: str, alias: str, reveal_lan: bool) -> str {
+    let u = raw_url.trim()
+    let scheme_end: Option<u64> = try { .Some(u.find("://")?) } catch { NotFound { .. } => .None }
+    let .Some(se) = scheme_end else { return raw_url.clone() }
+    let scheme = u[0u64..se].clone()
+    let after = u[(se + 3u64)..u.len()].clone()
+    if (after.is_empty()) { return raw_url.clone() }
+
+    // Split hostport, path, query, fragment
+    let cut = after.len()
+    for i in 0..after.len() {
+        let ch = after.byte(i)
+        if (ch == '/' || ch == '?' || ch == '#') {
+            cut = i
+            break
+        }
+    }
+    let hostport = after[0u64..cut].clone()
+    if (hostport.is_empty()) { return raw_url.clone() }
+    let tail = after[cut..after.len()].clone()
+    // Strip fragment from masking tail if present
+    let frag_opt: Option<u64> = try { .Some(tail.find("#")?) } catch { NotFound { .. } => .None }
+    let path_and_query = match (frag_opt) {
+        .Some(fi) => tail[0u64..fi].clone()
+        .None => tail.clone()
+    }
+    let q_opt: Option<u64> = try { .Some(path_and_query.find("?")?) } catch { NotFound { .. } => .None }
+    let path_part = match (q_opt) {
+        .Some(qi) => path_and_query[0u64..qi].clone()
+        .None => path_and_query.clone()
+    }
+    let raw_query = match (q_opt) {
+        .Some(qi) => path_and_query[(qi + 1u64)..path_and_query.len()].clone()
+        .None => ""
+    }
+
+    // Mask /plugins/<uuid>/t/<tok>/... segment 4
+    let segs = path_part.split("/")
+    let masked_path = if (segs.len() >= 5u64 && segs[0].is_empty() && segs[1] == "plugins" && segs[3] == "t" && !segs[4].is_empty()) {
+        let out_segs: Vec<str> = []
+        for idx in 0..segs.len() {
+            if (idx == 4u64) { out_segs.push("••••") } else { out_segs.push(segs[idx].clone()) }
+        }
+        std.text.join(out_segs, "/")
+    } else {
+        path_part
+    }
+
+    // Preserve non-token query params while redacting token and plugin_token
+    let query_suffix = if (!raw_query.is_empty()) {
+        let kept: Vec<str> = []
+        let has_token = false
+        let has_plugin_token = false
+        for part in raw_query.split("&") {
+            if (part.is_empty()) { continue }
+            let eq_opt: Option<u64> = try { .Some(part.find("=")?) } catch { NotFound { .. } => .None }
+            let k = match (eq_opt) {
+                .Some(ei) => part[0u64..ei].clone()
+                .None => part.clone()
+            }
+            if (k == "token") {
+                has_token = true
+            } else if (k == "plugin_token") {
+                has_plugin_token = true
+            } else {
+                kept.push(part.clone())
+            }
+        }
+        if (has_token) { kept.push("token=••••") }
+        if (has_plugin_token) { kept.push("plugin_token=••••") }
+        if (kept.len() > 0u64) { "?${std.text.join(kept, "&")}" } else { "" }
+    } else {
+        ""
+    }
+
+    // Extract hostname and optional :port
+    let (hostname, port_suffix) = if (hostport.starts_with("[")) {
+        let rb_opt: Option<u64> = try { .Some(hostport.find("]")?) } catch { NotFound { .. } => .None }
+        match (rb_opt) {
+            .Some(rb) => (hostport[1u64..rb].clone(), hostport[(rb + 1u64)..hostport.len()].clone())
+            .None => (hostport.clone(), "")
+        }
+    } else {
+        let col_opt: Option<u64> = try { .Some(hostport.find(":")?) } catch { NotFound { .. } => .None }
+        match (col_opt) {
+            .Some(ci) => (hostport[0u64..ci].clone(), hostport[ci..hostport.len()].clone())
+            .None => (hostport.clone(), "")
+        }
+    }
+
+    if (!reveal_lan && !tc_core_utils.is_loopback_host(hostname)) {
+        let al = alias.trim()
+        let al_low = std.text.ascii_lower_str(al)
+        let disp_alias = if (al.is_empty()) {
+            "LAN IP hidden"
+        } else if (al_low == "lan") {
+            "LAN IP"
+        } else if (!al_low.ends_with(" lan")) {
+            "${al} LAN"
+        } else {
+            al
+        }
+        return "${scheme}://[${disp_alias}]${port_suffix}${masked_path}${query_suffix}"
+    }
+    "${scheme}://${hostport}${masked_path}${query_suffix}"
 }
 
 pub fn build_overlay_cookie_header(token: str) -> str {
@@ -125,6 +444,128 @@ pub fn open_overlay_cookie(cookie_key: [u8], expected_token: str, raw_cookie: st
     true
 }
 
+pub fn extract_overlay_cookie_scope(
+    cookie_key: [u8],
+    expected_master: str,
+    cookie_header: str,
+    now_unix: i64,
+) -> Option<str> {
+    if (expected_master.trim().is_empty() || cookie_header.trim().is_empty()) {
+        return .None
+    }
+    for part in cookie_header.split(";") {
+        let p = part.trim()
+        let val = if (p.starts_with("tc_overlay_token=")) {
+            p[17u64..p.len()].trim()
+        } else if (p.starts_with("tc_overlay_auth=")) {
+            p[16u64..p.len()].trim()
+        } else {
+            continue
+        }
+        if (cookie_key.len() >= 16u64) {
+            if (open_overlay_cookie(cookie_key, expected_master, val, "designer", now_unix)) {
+                return .Some("designer")
+            }
+            if (open_overlay_cookie(cookie_key, expected_master, val, "overlay", now_unix)) {
+                return .Some("overlay")
+            }
+        } else {
+            let ov_tok = derive_overlay_token(expected_master)
+            if (constant_time_token_eq(val, expected_master)) {
+                return .Some("overlay")
+            }
+            if (!ov_tok.is_empty() && constant_time_token_eq(val, ov_tok)) {
+                return .Some("overlay")
+            }
+        }
+    }
+    .None
+}
+
+fn extract_bearer_token(auth_header: str) -> str {
+    let ah = auth_header.trim()
+    let ah_low = std.text.ascii_lower_str(ah)
+    if (ah_low.starts_with("bearer ")) {
+        return ah[7u64..ah.len()].trim()
+    }
+    ""
+}
+
+/// Checks overlay-scoped token auth against `expected_master` and its derived read-only overlay token.
+/// Returns `(ok, via_query, is_master)`.
+pub fn check_overlay_token_auth(expected_master: str, auth_header: str, query_token: str) -> (bool, bool, bool) {
+    let exp = expected_master.trim()
+    if (exp.is_empty()) {
+        return (true, false, true)
+    }
+    let qt = query_token.trim()
+    let bt = extract_bearer_token(auth_header)
+    if (!qt.is_empty() && constant_time_token_eq(qt, exp)) {
+        return (true, true, true)
+    }
+    if (!bt.is_empty() && constant_time_token_eq(bt, exp)) {
+        return (true, false, true)
+    }
+    let ov_tok = derive_overlay_token(exp)
+    if (!ov_tok.is_empty()) {
+        if (!qt.is_empty() && constant_time_token_eq(qt, ov_tok)) {
+            return (true, true, false)
+        }
+        if (!bt.is_empty() && constant_time_token_eq(bt, ov_tok)) {
+            return (true, false, false)
+        }
+    }
+    (false, false, false)
+}
+
+/// Checks plugin overlay read-only token auth (matching Go checkPluginOverlayTokenAuth):
+/// - Explicit `path_token` or `query_plugin_token` MUST match `derive_effective_plugin_token`
+///   and fails closed (`ok = false, matched_token = false`) before any cookie/Bearer fallback!
+/// - When `expected_master` is empty and no explicit plugin token was sent, returns
+///   `(ok=true, via_query=false, is_plugin_scoped=false, matched_token=false)` so non-opaque
+///   local callers stay tokenless while `Origin: null` callers are rejected unless carrying a valid token.
+/// Returns `(ok, via_query, is_plugin_scoped, matched_token)`.
+pub fn check_plugin_overlay_token_auth(
+    cookie_key: [u8],
+    expected_master: str,
+    plugin_uuid: str,
+    path_token: str,
+    query_plugin_token: str,
+    auth_header: str,
+    query_token: str,
+) -> (bool, bool, bool, bool) {
+    let pt = path_token.trim()
+    let qpt = query_plugin_token.trim()
+    let eff_tok = derive_effective_plugin_token(cookie_key, expected_master, plugin_uuid)
+    if (!pt.is_empty()) {
+        let m = !eff_tok.is_empty() && constant_time_token_eq(pt, eff_tok)
+        return (m, false, true, m)
+    }
+    if (!qpt.is_empty()) {
+        let m = !eff_tok.is_empty() && constant_time_token_eq(qpt, eff_tok)
+        return (m, true, true, m)
+    }
+    let exp = expected_master.trim()
+    if (exp.is_empty()) {
+        return (true, false, false, false)
+    }
+    let (ov_ok, ov_vq, _is_m) = check_overlay_token_auth(exp, auth_header, query_token)
+    if (ov_ok) {
+        return (true, ov_vq, false, true)
+    }
+    if (!eff_tok.is_empty()) {
+        let qt = query_token.trim()
+        if (!qt.is_empty() && constant_time_token_eq(qt, eff_tok)) {
+            return (true, true, true, true)
+        }
+        let bt = extract_bearer_token(auth_header)
+        if (!bt.is_empty() && constant_time_token_eq(bt, eff_tok)) {
+            return (true, false, true, true)
+        }
+    }
+    (false, false, false, false)
+}
+
 pub fn check_overlay_auth_v2(
     cookie_key: [u8],
     expected_token: str,
@@ -136,21 +577,19 @@ pub fn check_overlay_auth_v2(
     if (expected_token.is_empty()) {
         return true
     }
-    if (!query_token.is_empty() && constant_time_token_eq(query_token, expected_token)) {
-        return true
-    }
-    for part in cookie_header.split(";") {
-        let p = part.trim()
-        if (p.starts_with("tc_overlay_token=")) {
-            let val = p[17..p.len()].trim()
-            if (cookie_key.len() >= 16u64) {
-                if (open_overlay_cookie(cookie_key, expected_token, val, required_scope, now_unix)) {
-                    return true
-                }
-            } else if (constant_time_token_eq(val, expected_token)) {
+    if (!query_token.is_empty()) {
+        if (constant_time_token_eq(query_token, expected_token)) {
+            return true
+        }
+        if (required_scope == "overlay") {
+            let ov_tok = derive_overlay_token(expected_token)
+            if (!ov_tok.is_empty() && constant_time_token_eq(query_token, ov_tok)) {
                 return true
             }
         }
+    }
+    if (extract_overlay_cookie_scope(cookie_key, expected_token, cookie_header, now_unix) is .Some(have)) {
+        return cookie_scope_allows(have, required_scope)
     }
     false
 }
@@ -205,22 +644,16 @@ pub fn check_api_auth(expected_token: str, auth_header: str, query_token: str) -
     false
 }
 
-pub fn is_allowed_local_origin(origin: str, sec_fetch_site: str) -> bool {
+pub fn is_allowed_local_origin_for_host(origin: str, sec_fetch_site: str, server_host: str) -> bool {
     let sfs = std.text.ascii_lower_str(sec_fetch_site.trim())
     if (sfs == "cross-site") {
         return false
     }
-    let o = std.text.ascii_lower_str(origin.trim())
-    if (o.is_empty() || o == "null") {
-        return true
-    }
-    o.starts_with("http://127.0.0.1")
-        || o.starts_with("http://localhost")
-        || o.starts_with("https://127.0.0.1")
-        || o.starts_with("https://localhost")
-        || o.starts_with("http://[::1]")
-        || o.starts_with("capacitor://")
-        || o.starts_with("app://")
+    tc_core_utils.is_allowed_local_origin(origin, server_host)
+}
+
+pub fn is_allowed_local_origin(origin: str, sec_fetch_site: str) -> bool {
+    is_allowed_local_origin_for_host(origin, sec_fetch_site, "")
 }
 
 @overflow(wrap)
@@ -534,6 +967,33 @@ test "overlay cookie auth enforces HttpOnly SameSite=Strict Path=/ token" {
     assert is_allowed_local_origin("http://localhost:5173", "")
     assert !is_allowed_local_origin("https://evil.example", "")
     assert !is_allowed_local_origin("http://127.0.0.1:8765", "cross-site")
+    assert !is_allowed_local_origin("null", "")
+    assert !is_allowed_local_origin("file:///index.html", "")
+    assert !is_allowed_local_origin("http://localhost.evil.com", "")
+    assert is_allowed_local_origin_for_host("http://192.168.1.50:8765", "", "192.168.1.50")
+    assert !is_allowed_local_origin_for_host("http://192.168.1.50:8765", "", "0.0.0.0")
+
+    // Split HMAC-SHA256 tokens, URL builder, and masking
+    assert derive_overlay_token("") == ""
+    assert derive_plugin_overlay_token("", "com.demo.bar") == ""
+    let ov_t = derive_overlay_token("master-secret")
+    let pl_t = derive_plugin_overlay_token("master-secret", "com.demo.bar")
+    assert ov_t.len() == 32u64 && pl_t.len() == 32u64
+    assert ov_t != "master-secret" && pl_t != ov_t
+    assert !check_api_auth("master-secret", "Bearer ${ov_t}", "")
+    assert !check_api_auth("master-secret", "", pl_t)
+    assert check_overlay_auth_v2([], "master-secret", "", ov_t, "overlay", 1000)
+    assert !check_overlay_auth_v2([], "master-secret", "", ov_t, "designer", 1000)
+    // BuildOverlayURL: tokenless when master empty; least-privilege when set
+    assert build_overlay_url("127.0.0.1", 8765u16, "", "/overlay", Map.new()) == "http://127.0.0.1:8765/overlay"
+    assert build_overlay_url("127.0.0.1", 8765u16, "master-secret", "/overlay", Map.new()) == "http://127.0.0.1:8765/overlay?token=${ov_t}"
+    assert build_overlay_url("127.0.0.1", 8765u16, "master-secret", "/overlay/designer", Map.new()) == "http://127.0.0.1:8765/overlay/designer?token=master-secret"
+    assert build_overlay_url("192.168.1.10", 8765u16, "master-secret", "/overlay/designer", Map.new()) == "http://192.168.1.10:8765/overlay/designer"
+    assert build_overlay_url("127.0.0.1", 8765u16, "master-secret", "/plugins/com.demo.bar/overlay/meter.html", Map.new()) == "http://127.0.0.1:8765/plugins/com.demo.bar/t/${pl_t}/overlay/meter.html"
+    // FormatMaskedURL redacts ?token=, ?plugin_token=, and /plugins/<uuid>/t/<tok>/
+    assert format_masked_url("http://127.0.0.1:8765/overlay?token=secret123&preview=1", "Ethernet", false) == "http://127.0.0.1:8765/overlay?preview=1&token=••••"
+    assert format_masked_url("http://192.168.1.42:8765/plugins/com.demo.bar/t/abc123/overlay/index.html?plugin_token=xyz", "Ethernet", false) == "http://[Ethernet LAN]:8765/plugins/com.demo.bar/t/••••/overlay/index.html?plugin_token=••••"
+    assert format_masked_url("http://192.168.1.42:8765/overlay?token=abc", "Ethernet", true) == "http://192.168.1.42:8765/overlay?token=••••"
     assert ws_server_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     assert render_chat_overlay_html("TownCrier Chat").contains("TownCrier Chat")
     assert render_subtitle_overlay_html("hello", true).contains("display:block")

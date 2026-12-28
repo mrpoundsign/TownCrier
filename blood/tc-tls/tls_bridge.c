@@ -42,6 +42,66 @@ static void copy_host(const uint8_t *ptr, int32_t len, char *out, size_t out_cap
     out[n] = '\0';
 }
 
+/* Matches Go internal/netguard.IsBlockedOutboundIP (RFC special-use / non-globally-routable ranges). */
+static int is_blocked_ipv4_bytes(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    (void)d;
+    if (a == 0 || a == 10 || a == 127) return 1;
+    if (a == 100 && b >= 64 && b <= 127) return 1;
+    if (a == 169 && b == 254) return 1;
+    if (a == 172 && b >= 16 && b <= 31) return 1;
+    if (a == 192 && b == 0 && (c == 0 || c == 2)) return 1;
+    if (a == 192 && b == 31 && c == 196) return 1;
+    if (a == 192 && b == 52 && c == 193) return 1;
+    if (a == 192 && b == 88 && c == 99) return 1;
+    if (a == 192 && b == 168) return 1;
+    if (a == 192 && b == 175 && c == 48) return 1;
+    if (a == 198 && (b == 18 || b == 19)) return 1;
+    if (a == 198 && b == 51 && c == 100) return 1;
+    if (a == 203 && b == 0 && c == 113) return 1;
+    if (a >= 224) return 1;
+    return 0;
+}
+
+static int is_blocked_ipv6_bytes(const uint8_t o[16]) {
+    int zero10 = 1;
+    for (int i = 0; i < 10; i++) {
+        if (o[i] != 0) { zero10 = 0; break; }
+    }
+    if (zero10 && o[10] == 0xff && o[11] == 0xff) {
+        return is_blocked_ipv4_bytes(o[12], o[13], o[14], o[15]);
+    }
+    if (zero10 && o[10] == 0 && o[11] == 0) return 1; /* ::/96 */
+    if (o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0 &&
+        o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0 &&
+        o[8] == 0xff && o[9] == 0xff && o[10] == 0 && o[11] == 0) return 1; /* SIIT */
+    if (o[0] == 0 && o[1] == 0x64 && o[2] == 0xff && o[3] == 0x9b) {
+        if (o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0 &&
+            o[8] == 0 && o[9] == 0 && o[10] == 0 && o[11] == 0) return 1; /* 64:ff9b::/96 */
+        if (o[4] == 0 && o[5] == 1) return 1; /* 64:ff9b:1::/48 */
+    }
+    if (o[0] == 1 && o[1] == 0 && o[2] == 0 && o[3] == 0 &&
+        o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0) return 1; /* 100::/64 */
+    if (o[0] == 0x20 && o[1] == 0x01) {
+        if (o[2] == 0 && o[3] == 0) return 1; /* Teredo 2001::/32 */
+        if (o[2] == 0 && o[3] == 1 && o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0 &&
+            o[8] == 0 && o[9] == 0 && o[10] == 0 && o[11] == 0 &&
+            o[12] == 0 && o[13] == 0 && o[14] == 0 && (o[15] == 1 || o[15] == 2)) return 1;
+        if (o[2] == 0 && o[3] == 2 && o[4] == 0 && o[5] == 0) return 1; /* 2001:2::/48 */
+        if (o[2] == 0 && o[3] == 3) return 1; /* 2001:3::/32 */
+        if (o[2] == 0 && o[3] == 4 && o[4] == 0x01 && o[5] == 0x12) return 1; /* 2001:4:112::/48 */
+        if (o[2] == 0 && ((o[3] & 0xf0) == 0x10 || (o[3] & 0xf0) == 0x20)) return 1; /* ORCHID */
+        if (o[2] == 0x0d && o[3] == 0xb8) return 1; /* 2001:db8::/32 */
+    }
+    if (o[0] == 0x20 && o[1] == 0x02) return 1; /* 6to4 */
+    if (o[0] == 0x3f && o[1] == 0xff && (o[2] & 0xf0) == 0x00) return 1; /* 3fff::/20 */
+    if (o[0] == 0x5f && o[1] == 0x00) return 1; /* 5f00::/16 */
+    if ((o[0] & 0xfe) == 0xfc) return 1; /* fc00::/7 */
+    if (o[0] == 0xfe && (o[1] & 0xc0) == 0x80) return 1; /* fe80::/10 */
+    if (o[0] == 0xfe && (o[1] & 0xc0) == 0xc0) return 1; /* fec0::/10 */
+    if (o[0] == 0xff) return 1; /* ff00::/8 */
+    return 0;
+}
+
 #ifdef _WIN32
 /* =========================================================================
  * Windows Schannel (TLS 1.2 + 1.3, native Windows CertStore)
@@ -141,7 +201,27 @@ static void win_free_conn(WinTlsConn *c) {
     c->in_use = 0;
 }
 
-static SOCKET win_tcp_connect(const char *host, uint16_t port, int32_t timeout_ms) {
+static void win_release_conn_locked(WinTlsConn *c) {
+    AcquireSRWLockExclusive(&g_lock);
+    win_free_conn(c);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+static int win_is_blocked_sockaddr(const struct sockaddr *sa) {
+    if (!sa) return 1;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        const uint8_t *b = (const uint8_t *)&sin->sin_addr.s_addr;
+        return is_blocked_ipv4_bytes(b[0], b[1], b[2], b[3]);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        return is_blocked_ipv6_bytes((const uint8_t *)&sin6->sin6_addr);
+    }
+    return 1;
+}
+
+static SOCKET win_tcp_connect(const char *host, uint16_t port, int32_t timeout_ms, int32_t block_private) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
     struct addrinfo hints;
@@ -152,6 +232,15 @@ static SOCKET win_tcp_connect(const char *host, uint16_t port, int32_t timeout_m
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
         set_err("DNS resolution failed");
         return INVALID_SOCKET;
+    }
+    if (block_private) {
+        for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            if (win_is_blocked_sockaddr(ai->ai_addr)) {
+                freeaddrinfo(res);
+                set_err("blocked outbound IP address");
+                return INVALID_SOCKET;
+            }
+        }
     }
     SOCKET s = INVALID_SOCKET;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
@@ -173,7 +262,7 @@ static SOCKET win_tcp_connect(const char *host, uint16_t port, int32_t timeout_m
     return s;
 }
 
-int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms) {
+int64_t tc_tls_connect_checked(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms, int32_t block_private) {
     char host[256];
     copy_host(host_ptr, host_len, host, sizeof(host));
     if (host[0] == '\0') {
@@ -201,9 +290,9 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
     }
 
     WinTlsConn *c = &g_conns[slot];
-    c->sock = win_tcp_connect(host, port, timeout_ms);
+    c->sock = win_tcp_connect(host, port, timeout_ms, block_private);
     if (c->sock == INVALID_SOCKET) {
-        win_free_conn(c);
+        win_release_conn_locked(c);
         return 0;
     }
 
@@ -220,7 +309,7 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
         char msg[96];
         snprintf(msg, sizeof(msg), "AcquireCredentialsHandle failed: 0x%08lx", (unsigned long)st);
         set_err(msg);
-        win_free_conn(c);
+        win_release_conn_locked(c);
         return 0;
     }
     c->has_cred = 1;
@@ -247,7 +336,7 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
         snprintf(msg, sizeof(msg), "InitializeSecurityContext(init) failed: 0x%08lx", (unsigned long)st);
         set_err(msg);
         if (out_bufs[0].pvBuffer) FreeContextBuffer(out_bufs[0].pvBuffer);
-        win_free_conn(c);
+        win_release_conn_locked(c);
         return 0;
     }
     c->has_ctx = 1;
@@ -257,7 +346,7 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
         FreeContextBuffer(out_bufs[0].pvBuffer);
         if (!ok) {
             set_err("TLS ClientHello send failed");
-            win_free_conn(c);
+            win_release_conn_locked(c);
             return 0;
         }
     }
@@ -268,12 +357,12 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
             int n = recv(c->sock, (char *)io_tmp, sizeof(io_tmp), 0);
             if (n <= 0) {
                 set_err("TLS handshake recv closed");
-                win_free_conn(c);
+                win_release_conn_locked(c);
                 return 0;
             }
             if (!win_append_bytes(&c->enc_buf, &c->enc_len, &c->enc_cap, io_tmp, (size_t)n)) {
                 set_err("out of memory");
-                win_free_conn(c);
+                win_release_conn_locked(c);
                 return 0;
             }
         }
@@ -306,7 +395,7 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
                 FreeContextBuffer(out_bufs[0].pvBuffer);
                 if (!ok) {
                     set_err("TLS handshake send failed");
-                    win_free_conn(c);
+                    win_release_conn_locked(c);
                     return 0;
                 }
             }
@@ -330,7 +419,7 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
             char msg[96];
             snprintf(msg, sizeof(msg), "TLS handshake failed: 0x%08lx", (unsigned long)st);
             set_err(msg);
-            win_free_conn(c);
+            win_release_conn_locked(c);
             return 0;
         }
     }
@@ -340,12 +429,16 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
         char msg[96];
         snprintf(msg, sizeof(msg), "QueryContextAttributes failed: 0x%08lx", (unsigned long)st);
         set_err(msg);
-        win_free_conn(c);
+        win_release_conn_locked(c);
         return 0;
     }
 
     set_err("");
     return (int64_t)(slot + 1);
+}
+
+int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms) {
+    return tc_tls_connect_checked(host_ptr, host_len, port, timeout_ms, 0);
 }
 
 int32_t tc_tls_write(int64_t handle, const uint8_t *buf, int32_t len) {
@@ -624,7 +717,27 @@ static void linux_free_conn(LinuxTlsConn *c) {
     c->in_use = 0;
 }
 
-static int linux_tcp_connect(const char *host, uint16_t port, int32_t timeout_ms) {
+static void linux_release_conn_locked(LinuxTlsConn *c) {
+    pthread_mutex_lock(&g_lock);
+    linux_free_conn(c);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static int linux_is_blocked_sockaddr(const struct sockaddr *sa) {
+    if (!sa) return 1;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        const uint8_t *b = (const uint8_t *)&sin->sin_addr.s_addr;
+        return is_blocked_ipv4_bytes(b[0], b[1], b[2], b[3]);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        return is_blocked_ipv6_bytes(sin6->sin6_addr.s6_addr);
+    }
+    return 1;
+}
+
+static int linux_tcp_connect(const char *host, uint16_t port, int32_t timeout_ms, int32_t block_private) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
     struct addrinfo hints;
@@ -635,6 +748,15 @@ static int linux_tcp_connect(const char *host, uint16_t port, int32_t timeout_ms
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
         set_err("DNS resolution failed");
         return -1;
+    }
+    if (block_private) {
+        for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            if (linux_is_blocked_sockaddr(ai->ai_addr)) {
+                freeaddrinfo(res);
+                set_err("blocked outbound IP address");
+                return -1;
+            }
+        }
     }
     int fd = -1;
     int tmo = timeout_ms > 0 ? timeout_ms : 8000;
@@ -676,7 +798,7 @@ static int linux_tcp_connect(const char *host, uint16_t port, int32_t timeout_ms
     return fd;
 }
 
-int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms) {
+int64_t tc_tls_connect_checked(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms, int32_t block_private) {
     char host[256];
     copy_host(host_ptr, host_len, host, sizeof(host));
     if (host[0] == '\0') {
@@ -708,45 +830,49 @@ int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port,
     }
 
     LinuxTlsConn *c = &g_conns[slot];
-    c->fd = linux_tcp_connect(host, port, timeout_ms);
+    c->fd = linux_tcp_connect(host, port, timeout_ms, block_private);
     if (c->fd < 0) {
-        linux_free_conn(c);
+        linux_release_conn_locked(c);
         return 0;
     }
     c->ctx = g_ssl.SSL_CTX_new(g_ssl.TLS_client_method());
     if (!c->ctx) {
         set_err("SSL_CTX_new failed");
-        linux_free_conn(c);
+        linux_release_conn_locked(c);
         return 0;
     }
     if (!g_ssl.SSL_CTX_set_default_verify_paths(c->ctx)) {
         set_err("SSL_CTX_set_default_verify_paths failed");
-        linux_free_conn(c);
+        linux_release_conn_locked(c);
         return 0;
     }
     g_ssl.SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER, NULL);
     c->ssl = g_ssl.SSL_new(c->ctx);
     if (!c->ssl) {
         set_err("SSL_new failed");
-        linux_free_conn(c);
+        linux_release_conn_locked(c);
         return 0;
     }
     g_ssl.SSL_set_fd(c->ssl, c->fd);
     g_ssl.SSL_ctrl(c->ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)host);
     if (!g_ssl.SSL_set1_host(c->ssl, host)) {
         set_err("SSL_set1_host failed");
-        linux_free_conn(c);
+        linux_release_conn_locked(c);
         return 0;
     }
     if (g_ssl.SSL_connect(c->ssl) != 1) {
         char msg[96];
         snprintf(msg, sizeof(msg), "SSL_connect failed (err=%d)", g_ssl.SSL_get_error(c->ssl, -1));
         set_err(msg);
-        linux_free_conn(c);
+        linux_release_conn_locked(c);
         return 0;
     }
     set_err("");
     return (int64_t)(slot + 1);
+}
+
+int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms) {
+    return tc_tls_connect_checked(host_ptr, host_len, port, timeout_ms, 0);
 }
 
 int32_t tc_tls_write(int64_t handle, const uint8_t *buf, int32_t len) {

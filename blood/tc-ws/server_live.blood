@@ -1,8 +1,16 @@
 namespace tc_ws
 
 // Live local HTTP REST, SSE, Protobuf WebSocket (/ws), Streamer.bot WS (/sb-ws),
-// and OBS Browser Overlay server (default 127.0.0.1:8765).
-// Uses std.sys.Net directly with non-blocking multiplexed polling so stop_flag shuts down cleanly.
+// and OBS Browser Overlay server (default 127.0.0.1:8765, tokenless localhost default).
+// Implements Go PR #277 security hardening:
+// - Tokenless localhost default (LiveServerState.overlay_token = "")
+// - Split HMAC-SHA256 read-only overlay & per-plugin tokens (+ ephemeral plugin token)
+// - Full HTTP body reader (no 8 KiB truncation) with per-route MaxBytesReader (413)
+// - CSRF Content-Type (415), strict JSON (400), can_mutate_overlay (403), auth-epoch re-check (401)
+// - Strict local Origin guard + Origin: null capability-token exception on plugin GET only
+// - Canonical /plugins/<uuid>/t/<tok>/overlay/<asset> 302 redirect, Referrer-Policy, strict CSP
+// - Strict XML allowlist SVG sanitization on uploaded plugin media + multipart/form-data support
+// - /api/actions/bot and /api/actions/plugin routes alongside /api/bot/run and /api/plugins/run
 
 @derive(std.Json, Eq, Show)
 pub struct OverlayFeedItem {
@@ -27,7 +35,7 @@ pub struct OverlayFeedItem {
 pub struct LiveServerState {
     pub api: ApiState = ApiState {}
     pub api_token: str = ""
-    pub overlay_token: str = "tc-local-dev"
+    pub overlay_token: str = ""
     pub cookie_key: Vec<u8> = []
     pub auth_epoch: u64 = 1u64
     pub sb_ws_password: str = ""
@@ -66,6 +74,10 @@ pub struct LiveServerState {
     pub tiktok_likes_mode: u64 = 0
     pub tiktok_total_likes: u64 = 0
     pub control_api_enabled: bool = true
+    pub overlay_designer_enabled: bool = false
+    pub bind_host: str = "127.0.0.1"
+    pub bind_port: u16 = 8765u16
+    pub loopback_bound: bool = true
     pub chat_behavior: ChatOverlayBehavior = ChatOverlayBehavior {}
     pub live_log_presets: Vec<LiveLogPreset> = default_live_log_presets()
     pub last_like_user: str = ""
@@ -82,6 +94,7 @@ pub enum ServerCmd {
     SetVolume(f32)
     TriggerAction(str)
     PluginOverlayAction { plugin_uuid: str, widget_id: str, action_key: str, values_json: str }
+    TriggerPluginAction { plugin_uuid: str, action_id: str, args_json: str }
 }
 
 @derive(std.Json, Eq, Show)
@@ -101,6 +114,13 @@ struct ActionReqBody {
     pub id: str = ""
     pub action_id: str = ""
     pub action_name: str = ""
+    pub action_id_or_name: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct PluginActionReqBody {
+    pub plugin_uuid: str = ""
+    pub action_id: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -121,14 +141,18 @@ struct ParsedHttpReq {
     method: str
     path: str
     query: str
+    host: str
+    content_type: str
     cookie: str
     authorization: str
     if_none_match: str
     origin: str
     sec_fetch_site: str
+    ac_req_method: str
     upgrade: str
     sec_ws_key: str
     body: str
+    raw_body: Vec<u8>
 }
 
 struct SseClient {
@@ -145,6 +169,7 @@ struct SseClient {
 struct WsServerClient {
     fd: std.os.Fd
     kind: u8 // 0 = /ws (TownCrier Protobuf/JSON), 1 = /sb-ws (Streamer.bot JSON)
+    read_only: bool
     rx_buf: std.bytes.Bytes
     sb_sess: tc_compat_streamerbot.SbWsSession
     auth_epoch: u64
@@ -153,6 +178,29 @@ struct WsServerClient {
 pub fn rotate_auth_epoch(mut st: LiveServerState, move new_cookie_key: Vec<u8>) {
     st.cookie_key = new_cookie_key
     st.auth_epoch += 1u64
+}
+
+pub fn can_mutate_overlay(st: LiveServerState) -> bool {
+    st.overlay_designer_enabled || st.control_api_enabled
+}
+
+pub fn effective_master_token(st: LiveServerState) -> str {
+    let at = st.api_token.trim()
+    if (!at.is_empty()) { return at }
+    st.overlay_token.trim()
+}
+
+fn effective_overlay_expected_token(st: LiveServerState) -> str {
+    let ot = st.overlay_token.trim()
+    if (!ot.is_empty()) { return ot }
+    st.api_token.trim()
+}
+
+fn effective_plugin_key(st_key: [u8], server_ephemeral_key: [u8]) -> Vec<u8> {
+    let src = if (st_key.len() >= 16u64) { st_key } else { server_ephemeral_key }
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
 }
 
 fn is_item_hidden_from_overlay(it: OverlayFeedItem) -> bool {
@@ -250,10 +298,70 @@ fn parse_query_param(query: str, key: str) -> str {
     let prefix = "${key}="
     for part in query.split("&") {
         if (part.starts_with(prefix)) {
-            return part[prefix.len()..part.len()].clone()
+            let raw = part[prefix.len()..part.len()].clone()
+            return url_percent_decode(raw) ?? raw
         }
     }
     ""
+}
+
+fn query_has_param(query: str, key: str) -> bool {
+    let prefix = "${key}="
+    for part in query.split("&") {
+        if (part == key || part.starts_with(prefix)) {
+            return true
+        }
+    }
+    false
+}
+
+fn strip_auth_query_params(query: str) -> str {
+    if (query.trim().is_empty()) { return "" }
+    let kept: Vec<str> = []
+    for part in query.split("&") {
+        if (part.is_empty()) { continue }
+        let eq_opt: Option<u64> = try { .Some(part.find("=")?) } catch { NotFound { .. } => .None }
+        let k = match (eq_opt) {
+            .Some(ei) => part[0u64..ei].clone()
+            .None => part.clone()
+        }
+        if (k == "token" || k == "plugin_token") { continue }
+        kept.push(part.clone())
+    }
+    std.text.join(kept, "&")
+}
+
+fn has_media_type(content_type: str, allowed: [str]) -> bool {
+    let raw = content_type.trim()
+    if (raw.is_empty()) { return false }
+    let semi_opt: Option<u64> = try { .Some(raw.find(";")?) } catch { NotFound { .. } => .None }
+    let base = match (semi_opt) {
+        .Some(si) => std.text.ascii_lower_str(raw[0u64..si].trim())
+        .None => std.text.ascii_lower_str(raw)
+    }
+    for a in allowed {
+        if (base == a) { return true }
+    }
+    false
+}
+
+/// Strictly validates that `raw` is a single complete JSON value with no trailing garbage.
+pub fn is_strict_valid_json(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) { return false }
+    let ok_fmt = try {
+        let _ = std.json.format_pretty(trimmed)?
+        true
+    } catch { _ => false }
+    ok_fmt
+}
+
+fn join_headers(a: str, b: str) -> str {
+    let ta = a.trim()
+    let tb = b.trim()
+    if (ta.is_empty()) { return tb }
+    if (tb.is_empty()) { return ta }
+    "${ta}\r\n${tb}"
 }
 
 fn format_http_response(status: str, content_type: str, extra_header: str, body: str) -> std.bytes.Bytes {
@@ -262,11 +370,15 @@ fn format_http_response(status: str, content_type: str, extra_header: str, body:
 }
 
 fn format_http_response_bytes(status: str, content_type: str, extra_header: str, body: [u8]) -> std.bytes.Bytes {
-    let hdr = std.bytes.Bytes.with_capacity(320 + body.len())
+    let hdr = std.bytes.Bytes.with_capacity(384 + body.len())
     hdr.push_str("HTTP/1.1 ${status}\r\n")
-    hdr.push_str("Content-Type: ${content_type}\r\n")
+    if (!content_type.is_empty()) {
+        hdr.push_str("Content-Type: ${content_type}\r\n")
+    }
     hdr.push_str("Content-Length: ${body.len()}\r\n")
-    hdr.push_str("Cache-Control: no-store\r\n")
+    if (!extra_header.contains("Cache-Control:")) {
+        hdr.push_str("Cache-Control: no-store\r\n")
+    }
     hdr.push_str("X-Content-Type-Options: nosniff\r\n")
     hdr.push_str("Connection: close\r\n")
     if (!extra_header.is_empty()) {
@@ -357,14 +469,26 @@ fn build_plugin_state_json(st: LiveServerState, plugin_uuid: str) -> str {
     "{\"events\":${ev_out.to_str() ?? "{}"},\"styles\":${st_out.to_str() ?? "{}"},\"host_theme\":${ht}}"
 }
 
-fn build_overlay_style_api_json(st: LiveServerState) -> str {
+fn populate_plugin_widget_tokens(widgets: [PluginOverlayWidget], eff_key: [u8], master: str) -> Vec<PluginOverlayWidget> {
+    let out: Vec<PluginOverlayWidget> = []
+    for pw in widgets {
+        let item = pw.clone()
+        item.plugin_token = derive_effective_plugin_token(eff_key, master, pw.plugin_uuid)
+        out.push(item)
+    }
+    out
+}
+
+fn build_overlay_style_api_json(st: LiveServerState, eff_key: [u8]) -> str {
     let (uw, uh) = normalize_unified_overlay_size(st.unified_width, st.unified_height)
     let lay_j = marshal_unified_layout_json(normalize_unified_layout(st.unified_layout, st.plugin_widgets.view_of()))
     let chat_css = st.chat_tts_style.generate_chat_css()
     let tts_css = st.chat_tts_style.generate_tts_css()
     let sub_css = st.subtitles_style.generate_css_with_theme(st.chat_tts_style)
     let ht = json_map_str_to_obj(resolve_host_theme_vars(st.chat_tts_style))
-    let pws_j = std.json.encode(st.plugin_widgets)
+    let master = effective_master_token(st)
+    let pws_with_tok = populate_plugin_widget_tokens(st.plugin_widgets.view_of(), eff_key, master)
+    let pws_j = std.json.encode(pws_with_tok)
     let t_en = if (st.tts_overlay_enabled) { "true" } else { "false" }
     let c_en = if (st.chat_overlay_enabled) { "true" } else { "false" }
     let s_en = if (st.subtitles_overlay_enabled) { "true" } else { "false" }
@@ -403,10 +527,34 @@ fn extract_json_object_raw(src: str, key: str) -> str {
     "{}"
 }
 
-fn parse_http_request(raw: str) -> ParsedHttpReq {
-    let hdr_end: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { NotFound { .. } => .None }
-    let head = if (hdr_end is .Some(hi)) { raw[0..hi].clone() } else { raw.clone() }
-    let body = if (hdr_end is .Some(hi)) { raw[hi + 4..raw.len()].clone() } else { "" }
+fn find_bytes_seq(haystack: [u8], start_at: u64, needle: [u8]) -> Option<u64> {
+    if (needle.len() == 0u64) { return .Some(start_at) }
+    if (haystack.len() < start_at + needle.len()) { return .None }
+    let lim = haystack.len() - needle.len()
+    for i in start_at..=lim {
+        let ok = true
+        for j in 0..needle.len() {
+            if (haystack[i + j] != needle[j]) { ok = false; break }
+        }
+        if (ok) { return .Some(i) }
+    }
+    .None
+}
+
+fn route_max_body_bytes(method: str, path: str) -> u64 {
+    if (method == "POST" && path.starts_with("/plugins/") && path.ends_with("/media")) {
+        return MAX_PLUGIN_MEDIA_UPLOAD_BYTES
+    }
+    if (method == "POST" && path == "/api/overlay/style") {
+        return MAX_OVERLAY_STYLE_BODY_BYTES
+    }
+    if (method == "POST" && path.starts_with("/plugins/") && path.ends_with("/action")) {
+        return MAX_OVERLAY_STYLE_BODY_BYTES
+    }
+    MAX_OVERLAY_STYLE_BODY_BYTES
+}
+
+fn parse_http_headers_only(head: str) -> (ParsedHttpReq, i64, bool) {
     let lines = head.split("\r\n")
     let req_line = if (lines.len() > 0) { lines[0].clone() } else { "" }
     let parts = req_line.split(" ")
@@ -415,16 +563,32 @@ fn parse_http_request(raw: str) -> ParsedHttpReq {
     let q_idx: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
     let path = if (q_idx is .Some(qi)) { target[0..qi].clone() } else { target.clone() }
     let query = if (q_idx is .Some(qi)) { target[qi + 1..target.len()].clone() } else { "" }
+    let host = ""
+    let content_type = ""
     let cookie = ""
     let auth = ""
     let inm = ""
     let origin = ""
     let sfs = ""
+    let acrm = ""
     let upgrade = ""
     let ws_key = ""
+    let content_len: i64 = -1
+    let chunked = false
     for line in lines {
         let ll = std.text.ascii_lower_str(line)
-        if (ll.starts_with("cookie:")) {
+        if (ll.starts_with("host:")) {
+            host = line[5..line.len()].trim()
+        } else if (ll.starts_with("content-type:")) {
+            content_type = line[13..line.len()].trim()
+        } else if (ll.starts_with("content-length:")) {
+            let v = line[15..line.len()].trim()
+            content_len = (std.num.parse_u64(v) catch { _ => 0u64 }).to_i64()
+        } else if (ll.starts_with("transfer-encoding:")) {
+            if (ll.contains("chunked")) {
+                chunked = true
+            }
+        } else if (ll.starts_with("cookie:")) {
             cookie = line[7..line.len()].trim()
         } else if (ll.starts_with("authorization:")) {
             auth = line[14..line.len()].trim()
@@ -434,16 +598,251 @@ fn parse_http_request(raw: str) -> ParsedHttpReq {
             origin = line[7..line.len()].trim()
         } else if (ll.starts_with("sec-fetch-site:")) {
             sfs = line[15..line.len()].trim()
+        } else if (ll.starts_with("access-control-request-method:")) {
+            acrm = line[30..line.len()].trim()
         } else if (ll.starts_with("upgrade:")) {
             upgrade = std.text.ascii_lower_str(line[8..line.len()].trim())
         } else if (ll.starts_with("sec-websocket-key:")) {
             ws_key = line[18..line.len()].trim()
         }
     }
-    ParsedHttpReq {
-        method: method, path: path, query: query, cookie: cookie, authorization: auth
-        if_none_match: inm, origin: origin, sec_fetch_site: sfs, upgrade: upgrade, sec_ws_key: ws_key, body: body
+    (
+        ParsedHttpReq {
+            method: method, path: path, query: query, host: host, content_type: content_type
+            cookie: cookie, authorization: auth, if_none_match: inm, origin: origin
+            sec_fetch_site: sfs, ac_req_method: acrm, upgrade: upgrade, sec_ws_key: ws_key
+            body: "", raw_body: []
+        },
+        content_len,
+        chunked,
+    )
+}
+
+fn decode_http_chunked_bounded(raw: [u8], max_bytes: u64) -> Result<Vec<u8>, bool> {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n = raw.len()
+    let crlf: [u8; 2] = ['\r', '\n']
+    while (pos < n) {
+        let .Some(le) = find_bytes_seq(raw, pos, crlf) else { break }
+        let sz_s = (std.text.from_utf8_slice(raw[pos..le]) catch { _ => "" }).trim()
+        let semi = sz_s.find(";") catch { _ => sz_s.len() }
+        let hex_s = sz_s[0u64..semi].trim()
+        let sz: u64 = 0u64
+        for i in 0..hex_s.len() {
+            let b = hex_s.byte(i)
+            if (b >= '0' && b <= '9') { sz = sz * 16u64 + (b - '0').to_u64() }
+            else if (b >= 'a' && b <= 'f') { sz = sz * 16u64 + (b - 'a').to_u64() + 10u64 }
+            else if (b >= 'A' && b <= 'F') { sz = sz * 16u64 + (b - 'A').to_u64() + 10u64 }
+            else { break }
+        }
+        pos = le + 2u64
+        if (sz == 0u64) { break }
+        if (out.len() + sz > max_bytes) {
+            return .Err(true)
+        }
+        let end = std.num.min<u64>(pos + sz, n)
+        out.push_bytes(raw[pos..end])
+        pos = end
+        if (pos + 2u64 <= n && raw[pos] == '\r' && raw[pos + 1u64] == '\n') {
+            pos += 2u64
+        }
     }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Reads an entire HTTP/1.1 request (headers up to 64 KiB + full body up to per-route MaxBytesReader cap),
+/// preventing truncation of payloads > 8 KiB while returning 413 on oversized requests.
+fn read_http_request(client: std.os.Fd) -> Result<ParsedHttpReq, (str, str)> needs { std.sys.Net } {
+    let raw_acc = std.bytes.Bytes.with_capacity(8192u64)
+    let tmp = std.bytes.Bytes.with_capacity(16384u64)
+    let hdr_delim: [u8; 4] = ['\r', '\n', '\r', '\n']
+    let hdr_end_opt: Option<u64> = .None
+    let max_hdr_bytes: u64 = 65536u64
+
+    while (hdr_end_opt is .None) {
+        tmp.clear()
+        let n = std.sys.Net.recv_upto(client, mut tmp, 8192u64) catch {
+            _ => return .Err(("400 Bad Request", "read_error"))
+        }
+        if (n == 0u64) {
+            break
+        }
+        raw_acc.push_bytes(tmp.view_of())
+        if (find_bytes_seq(raw_acc.view_of(), 0u64, hdr_delim) is .Some(hi)) {
+            hdr_end_opt = .Some(hi)
+            break
+        }
+        if (raw_acc.len() > max_hdr_bytes) {
+            return .Err(("431 Request Header Fields Too Large", "headers_too_large"))
+        }
+    }
+    let .Some(hi) = hdr_end_opt else {
+        return .Err(("400 Bad Request", "malformed_http_request"))
+    }
+    let head_str = std.text.from_utf8_slice(raw_acc.view_of()[0u64..hi]) catch {
+        _ => return .Err(("400 Bad Request", "invalid_header_utf8"))
+    }
+    let (req, content_len, chunked) = parse_http_headers_only(head_str)
+    let max_body = route_max_body_bytes(req.method, req.path)
+
+    if (content_len >= 0 && content_len.to_u64() > max_body) {
+        return .Err(("413 Payload Too Large", "request body exceeds maximum size"))
+    }
+
+    let body_start = hi + 4u64
+    let body_acc = std.bytes.Bytes.with_capacity(if (content_len > 0) { content_len.to_u64() } else { 256u64 })
+    if (raw_acc.len() > body_start) {
+        let initial_body = raw_acc.view_of()[body_start..raw_acc.len()]
+        if (!chunked && initial_body.len() > max_body) {
+            return .Err(("413 Payload Too Large", "request body exceeds maximum size"))
+        }
+        body_acc.push_bytes(initial_body)
+    }
+
+    if (content_len > 0) {
+        let want = content_len.to_u64()
+        while (body_acc.len() < want) {
+            let need = std.num.min<u64>(want - body_acc.len(), 16384u64)
+            tmp.clear()
+            let n = std.sys.Net.recv_upto(client, mut tmp, need) catch {
+                _ => return .Err(("400 Bad Request", "truncated_body"))
+            }
+            if (n == 0u64) { break }
+            body_acc.push_bytes(tmp.view_of())
+            if (body_acc.len() > max_body) {
+                return .Err(("413 Payload Too Large", "request body exceeds maximum size"))
+            }
+        }
+        let body_vec = std.bytes.Bytes.into_vec(move body_acc)
+        let exact: Vec<u8> = if (body_vec.len() > want) {
+            let v: Vec<u8> = Vec.with_capacity(want)
+            for i in 0..want { v.push(body_vec[i]) }
+            v
+        } else {
+            body_vec
+        }
+        req.body = std.text.from_utf8_slice(exact.view_of()) catch { _ => "" }
+        req.raw_body = exact
+        return .Ok(req)
+    }
+
+    if (chunked) {
+        let term: [u8; 5] = ['0', '\r', '\n', '\r', '\n']
+        let raw_cap = max_body + 65536u64
+        while (find_bytes_seq(body_acc.view_of(), 0u64, term) is .None) {
+            tmp.clear()
+            let n = std.sys.Net.recv_upto(client, mut tmp, 16384u64) catch { _ => break }
+            if (n == 0u64) { break }
+            body_acc.push_bytes(tmp.view_of())
+            if (body_acc.len() > raw_cap) {
+                return .Err(("413 Payload Too Large", "request body exceeds maximum size"))
+            }
+        }
+        match (decode_http_chunked_bounded(body_acc.view_of(), max_body)) {
+            .Ok(dec) => {
+                req.body = std.text.from_utf8_slice(dec.view_of()) catch { _ => "" }
+                req.raw_body = dec
+                return .Ok(req)
+            }
+            .Err(_) => return .Err(("413 Payload Too Large", "request body exceeds maximum size"))
+        }
+    }
+
+    let body_vec = std.bytes.Bytes.into_vec(move body_acc)
+    req.body = std.text.from_utf8_slice(body_vec.view_of()) catch { _ => "" }
+    req.raw_body = body_vec
+    .Ok(req)
+}
+
+fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    for raw_part in content_type.split(";") {
+        let p = raw_part.trim()
+        let pl = std.text.ascii_lower_str(p)
+        if (pl.starts_with("boundary=")) {
+            let b = p[9u64..p.len()].trim()
+            if (b.len() >= 2u64 && b.starts_with("\"") && b.ends_with("\"")) {
+                b = b[1u64..(b.len() - 1u64)].clone()
+            }
+            if (!b.is_empty()) { return .Some(b) }
+        }
+    }
+    .None
+}
+
+fn extract_disposition_attr(hdr_line: str, attr_name: str) -> str {
+    let needle = "${attr_name}=\""
+    let pos_opt: Option<u64> = try { .Some(hdr_line.find(needle)?) } catch { NotFound { .. } => .None }
+    let .Some(pi) = pos_opt else { return "" }
+    let start = pi + needle.len()
+    let end_opt: Option<u64> = try { .Some(hdr_line.find_from("\"", start)?) } catch { NotFound { .. } => .None }
+    match (end_opt) {
+        .Some(ei) => hdr_line[start..ei].clone()
+        .None => ""
+    }
+}
+
+/// Parses a `multipart/form-data` media upload body into `(widget_id, field_key, filename, file_bytes)`.
+fn parse_multipart_media_upload(content_type: str, raw_body: [u8]) -> Result<(str, str, str, Vec<u8>), str> {
+    let .Some(boundary) = extract_multipart_boundary(content_type) else {
+        return .Err("missing multipart boundary")
+    }
+    let marker = std.bytes.of_str("--${boundary}")
+    let hdr_delim: [u8; 4] = ['\r', '\n', '\r', '\n']
+    let widget_id = ""
+    let field_key = ""
+    let filename = ""
+    let file_data: Vec<u8> = []
+
+    let pos: u64 = 0u64
+    let m_opt = find_bytes_seq(raw_body, 0u64, marker.view_of())
+    let .Some(first_m) = m_opt else {
+        return .Err("invalid multipart body")
+    }
+    pos = first_m + marker.len()
+
+    while (pos < raw_body.len()) {
+        // Check for closing "--"
+        if (pos + 2u64 <= raw_body.len() && raw_body[pos] == '-' && raw_body[pos + 1u64] == '-') {
+            break
+        }
+        if (pos + 2u64 <= raw_body.len() && raw_body[pos] == '\r' && raw_body[pos + 1u64] == '\n') {
+            pos += 2u64
+        }
+        let .Some(next_m) = find_bytes_seq(raw_body, pos, marker.view_of()) else {
+            break
+        }
+        let part_end = if (next_m >= 2u64 && raw_body[next_m - 2u64] == '\r' && raw_body[next_m - 1u64] == '\n') {
+            next_m - 2u64
+        } else {
+            next_m
+        }
+        let part_slice = raw_body[pos..part_end]
+        if (find_bytes_seq(part_slice, 0u64, hdr_delim) is .Some(hi)) {
+            let ph = std.text.from_utf8_slice(part_slice[0u64..hi]) catch { _ => "" }
+            let pbody = part_slice[(hi + 4u64)..part_slice.len()]
+            let pname = ""
+            let pfname = ""
+            for ln in ph.split("\r\n") {
+                if (std.text.ascii_lower_str(ln).starts_with("content-disposition:")) {
+                    pname = extract_disposition_attr(ln, "name")
+                    pfname = extract_disposition_attr(ln, "filename")
+                }
+            }
+            if (pname == "widget_id") {
+                widget_id = (std.text.from_utf8_slice(pbody) catch { _ => "" }).trim()
+            } else if (pname == "field_key") {
+                field_key = (std.text.from_utf8_slice(pbody) catch { _ => "" }).trim()
+            } else if (pname == "file") {
+                filename = pfname
+                let fv: Vec<u8> = Vec.with_capacity(pbody.len())
+                for bi in 0..pbody.len() { fv.push(pbody[bi]) }
+                file_data = fv
+            }
+        }
+        pos = next_m + marker.len()
+    }
+    .Ok((widget_id, field_key, filename, file_data))
 }
 
 fn feed_to_json(items: [OverlayFeedItem]) -> str {
@@ -473,8 +872,16 @@ fn build_actions_catalog_json(actions: [(str, str)]) -> str {
         let enm = json_escape_simple(name)
         out.push_str("{\"id\":\"${eid}\",\"name\":\"${enm}\"}")
     }
-    out.push_str("],\"builtins\":[{\"id\":\"panic_toggle\",\"name\":\"Toggle Panic Mute\"},{\"id\":\"cycle_mode\",\"name\":\"Cycle TTS Mode\"},{\"id\":\"skip\",\"name\":\"Skip Current\"},{\"id\":\"pause_toggle\",\"name\":\"Toggle Pause\"}]}")
-    out.to_str() ?? "{\"version\":1,\"actions\":[],\"builtins\":[]}"
+    out.push_str("],\"bot_actions\":[")
+    for i in 0..actions.len() {
+        if (i > 0) { out.push_byte(',') }
+        let (id, name) = actions[i]
+        let eid = json_escape_simple(id)
+        let enm = json_escape_simple(name)
+        out.push_str("{\"id\":\"${eid}\",\"name\":\"${enm}\",\"enabled\":true}")
+    }
+    out.push_str("],\"plugin_actions\":[],\"builtins\":[{\"id\":\"panic_toggle\",\"name\":\"Toggle Panic Mute\"},{\"id\":\"cycle_mode\",\"name\":\"Cycle TTS Mode\"},{\"id\":\"skip\",\"name\":\"Skip Current\"},{\"id\":\"pause_toggle\",\"name\":\"Toggle Pause\"}]}")
+    out.to_str() ?? "{\"version\":1,\"actions\":[],\"bot_actions\":[],\"plugin_actions\":[],\"builtins\":[]}"
 }
 
 fn build_chat_overlay_snapshot_json(st: LiveServerState, preset_id_override: str) -> str {
@@ -566,7 +973,7 @@ fn ws_try_pop_client_frame(mut buf: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> {
         payload_len = acc
         hdr_len = 10u64
     }
-    if (payload_len > 16_777_216u64) { return .None }
+    if (payload_len > 1_048_576u64) { return .None }
     let mask_len: u64 = if (masked) { 4u64 } else { 0u64 }
     let total = hdr_len + mask_len + payload_len
     if (v.len() < total) { return .None }
@@ -593,6 +1000,7 @@ fn ws_try_pop_client_frame(mut buf: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> {
 
 fn dispatch_ws_proto_and_cmd(
     raw: [u8],
+    read_only: bool,
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
 ) -> Vec<u8> {
@@ -600,6 +1008,16 @@ fn dispatch_ws_proto_and_cmd(
         .Some(tc_proto.ClientEnvelope.decode(raw)?)
     } catch { _ => .None }
     if (env_opt is .Some(env)) {
+        if (read_only) {
+            let is_get = match (env.command) { .GetState => true, _ => false }
+            if (!is_get) {
+                return tc_proto.ServerEnvelope.encode(tc_proto.ServerEnvelope {
+                    request_id: env.request_id.clone()
+                    ok: false
+                    error: "unauthorized: overlay session is read-only"
+                })
+            }
+        }
         match (env.command) {
             .CycleTTSMode => { let _ = cmd_tx.try_send(.CycleMode) }
             .Panic(_) => { let _ = cmd_tx.try_send(.PanicToggle) }
@@ -628,41 +1046,161 @@ fn dispatch_ws_proto_and_cmd(
     }
 }
 
+fn check_designer_or_master_auth(st: LiveServerState, req: ParsedHttpReq, now_unix: i64) -> (bool, u64) {
+    let master = effective_master_token(st)
+    if (master.is_empty()) {
+        return (true, st.auth_epoch)
+    }
+    let qtok = parse_query_param(req.query, "token")
+    if (check_api_auth(master, req.authorization, qtok)) {
+        return (true, st.auth_epoch)
+    }
+    if (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(sc)) {
+        if (sc == "designer") {
+            return (true, st.auth_epoch)
+        }
+    }
+    (false, st.auth_epoch)
+}
+
+fn check_overlay_read_auth_state(st: LiveServerState, req: ParsedHttpReq, now_unix: i64) -> (bool, bool, str, u64) {
+    let qtok = parse_query_param(req.query, "token")
+    let exp_ov = effective_overlay_expected_token(st)
+    let master = effective_master_token(st)
+    if (exp_ov.is_empty() && master.is_empty()) {
+        return (true, false, "", st.auth_epoch)
+    }
+    // Check master token and its derived overlay token
+    if (!master.is_empty()) {
+        let (ok_m, vq_m, is_m) = check_overlay_token_auth(master, req.authorization, qtok)
+        if (ok_m) {
+            return (true, vq_m, if (is_m) { master } else { master }, st.auth_epoch)
+        }
+        if (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(_)) {
+            return (true, false, master, st.auth_epoch)
+        }
+    }
+    // Backwards-compat when legacy overlay_token != api_token
+    if (!exp_ov.is_empty() && exp_ov != master) {
+        let (ok_o, vq_o, _is_o) = check_overlay_token_auth(exp_ov, req.authorization, qtok)
+        if (ok_o) {
+            return (true, vq_o, exp_ov, st.auth_epoch)
+        }
+        if (extract_overlay_cookie_scope(st.cookie_key.view_of(), exp_ov, req.cookie, now_unix) is .Some(_)) {
+            return (true, false, exp_ov, st.auth_epoch)
+        }
+    }
+    (false, false, "", st.auth_epoch)
+}
+
+fn mint_overlay_cookie_hdr(st: LiveServerState, matched_base: str, scope: str, via_query: bool, now_unix: i64) -> str needs { std.sys.Random } {
+    if (!via_query || matched_base.trim().is_empty()) { return "" }
+    let val = if (st.cookie_key.len() >= 16u64) {
+        seal_overlay_cookie(st.cookie_key.view_of(), matched_base, scope, now_unix) ?? ""
+    } else {
+        matched_base.clone()
+    }
+    if (val.is_empty()) { return "" }
+    "Set-Cookie: ${build_overlay_cookie_header(val)}"
+}
+
+fn is_readonly_preflight(req: ParsedHttpReq) -> bool {
+    let m = std.text.ascii_upper_str(req.ac_req_method.trim())
+    m.is_empty() || m == "GET" || m == "HEAD"
+}
+
+fn parse_plugin_route(path: str) -> Option<(str, str, str)> {
+    // Returns Some((plugin_uuid, path_token, sub_route))
+    if (!path.starts_with("/plugins/")) { return .None }
+    let rest = path[9u64..path.len()].clone()
+    let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+    let .Some(si) = slash_opt else { return .None }
+    if (si == 0u64) { return .None }
+    let raw_uuid = rest[0u64..si].clone()
+    let puuid = url_percent_decode(raw_uuid) ?? raw_uuid
+    let sub = rest[(si + 1u64)..rest.len()].clone()
+    let path_tok = ""
+    if (sub.starts_with("t/")) {
+        let trest = sub[2u64..sub.len()].clone()
+        let ts_opt: Option<u64> = try { .Some(trest.find("/")?) } catch { NotFound { .. } => .None }
+        let .Some(tsi) = ts_opt else { return .None }
+        if (tsi == 0u64) { return .None }
+        let raw_tok = trest[0u64..tsi].clone()
+        path_tok = (url_percent_decode(raw_tok) ?? raw_tok).trim()
+        sub = trest[(tsi + 1u64)..trest.len()].clone()
+        if (path_tok.is_empty() || (sub != "overlay" && !sub.starts_with("overlay/"))) {
+            return .None
+        }
+    }
+    .Some((puuid, path_tok, sub))
+}
+
 fn accept_http_client(
     move client: std.os.Fd,
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
     avatar_store: std.sync.Shared<std.sync.Mutex<AvatarStore>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
+    server_ephemeral_key: [u8],
     mut sse_clients: Vec<SseClient>,
     mut ws_clients: Vec<WsServerClient>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let now_unix = wall_unix_sec()
-    let buf = std.bytes.Bytes.with_capacity(8192)
-    let _ = std.sys.Net.recv_upto(client, mut buf, 8192) catch {
-        _ => { std.sys.Net.close_quiet(move client); return }
-    }
-    let raw = buf.to_str() catch {
-        _ => { std.sys.Net.close_quiet(move client); return }
-    }
-    let req = parse_http_request(raw)
-
-    // Origin / Sec-Fetch-Site CSRF guard for all /api/* and WS control endpoints.
-    let is_api_like = req.path.starts_with("/api/") || req.path == "/ws" || req.path == "/sb-ws"
-    if (is_api_like && !is_allowed_local_origin(req.origin, req.sec_fetch_site)) {
-        let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
-        std.sys.Net.send(client, resp.view_of()) catch { _ => () }
-        std.sys.Net.close_quiet(move client)
-        return
+    let req = match (read_http_request(client)) {
+        .Ok(r) => r
+        .Err((status, msg)) => {
+            let resp = format_http_response(status, "application/json", "", "{\"error\":\"${json_escape_simple(msg)}\"}")
+            std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+            std.sys.Net.close_quiet(move client)
+            return
+        }
     }
 
-    // WebSocket Upgrade: /ws (TownCrier Protobuf + JSON)
+    let (bind_host, bind_port, loopback_bound) = std.sync.Shared.with_mutex(shared) { mut st =>
+        (st.bind_host.clone(), st.bind_port, st.loopback_bound)
+    }
+
+    // Plugin routes handle their own Origin: null capability-token & scoped auth logic (#277)
+    let is_plugin_route = req.path.starts_with("/plugins/")
+    let is_opaque_origin = std.text.ascii_lower_str(req.origin.trim()) == "null"
+
+    // Strict local Origin / Sec-Fetch-Site CSRF guard for all non-plugin routes (rejects Origin: null, file://, prefix spoofs)
+    if (!is_plugin_route && req.path != "/health" && req.path != "/overlay/assets/sdk.js") {
+        if (!is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+            let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
+            std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+    }
+
+    // WebSocket Upgrade: /ws (TownCrier Protobuf + JSON, supports master full-control OR derived read-only overlay token/cookie)
     if (req.method == "GET" && req.path == "/ws" && req.upgrade == "websocket" && !req.sec_ws_key.is_empty()) {
         let qtok = parse_query_param(req.query, "token")
-        let (api_ok, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
-            (check_api_auth(st.api_token, req.authorization, qtok), st.auth_epoch)
+        let (ws_ok, ws_ro, pre_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let master = effective_master_token(st)
+            if (master.is_empty()) {
+                (true, false, st.auth_epoch)
+            } else {
+                let (ov_ok, _vq, is_m) = check_overlay_token_auth(master, req.authorization, qtok)
+                if (ov_ok) {
+                    (true, !is_m, st.auth_epoch)
+                } else if (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(sc)) {
+                    (true, sc != "designer", st.auth_epoch)
+                } else {
+                    (false, true, st.auth_epoch)
+                }
+            }
         }
-        if (!api_ok) {
+        if (!ws_ok) {
             let resp = format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
+            std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+        // Re-check auth epoch under lock before finalizing handshake & registering client
+        let epoch_still_valid = std.sync.Shared.with_mutex(shared) { mut st => st.auth_epoch == pre_epoch }
+        if (!epoch_still_valid) {
+            let resp = format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized: auth token changed\"}")
             std.sys.Net.send(client, resp.view_of()) catch { _ => () }
             std.sys.Net.close_quiet(move client)
             return
@@ -674,18 +1212,25 @@ fn accept_http_client(
         }
         std.sys.Net.set_nonblocking(client, true) catch { _ => () }
         ws_clients.push(WsServerClient {
-            fd: move client, kind: 0u8, rx_buf: std.bytes.Bytes.new()
-            sb_sess: tc_compat_streamerbot.SbWsSession {}, auth_epoch: cur_epoch
+            fd: move client, kind: 0u8, read_only: ws_ro, rx_buf: std.bytes.Bytes.new()
+            sb_sess: tc_compat_streamerbot.SbWsSession {}, auth_epoch: pre_epoch
         })
         return
     }
 
     // WebSocket Upgrade: /sb-ws (@streamerbot/client compatible)
     if (req.method == "GET" && req.path == "/sb-ws" && req.upgrade == "websocket" && !req.sec_ws_key.is_empty()) {
-        let (pw, acts, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let (pw, acts, cur_epoch, reject_non_loopback) = std.sync.Shared.with_mutex(shared) { mut st =>
             let list: Vec<(str, str, bool)> = []
             for (aid, anm) in st.actions_summary { list.push((aid.clone(), anm.clone(), true)) }
-            (st.sb_ws_password.clone(), list, st.auth_epoch)
+            let non_lo_unauth = !tc_core_utils.is_loopback_host(st.bind_host) && st.sb_ws_password.trim().is_empty() && effective_master_token(st).is_empty()
+            (st.sb_ws_password.clone(), list, st.auth_epoch, non_lo_unauth)
+        }
+        if (reject_non_loopback) {
+            let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"sb_ws_requires_password_on_lan\"}")
+            std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+            std.sys.Net.close_quiet(move client)
+            return
         }
         let accept = ws_server_accept_key(req.sec_ws_key)
         let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
@@ -705,23 +1250,22 @@ fn accept_http_client(
         }
         std.sys.Net.set_nonblocking(client, true) catch { _ => () }
         ws_clients.push(WsServerClient {
-            fd: move client, kind: 1u8, rx_buf: std.bytes.Bytes.new(), sb_sess: sess, auth_epoch: cur_epoch
+            fd: move client, kind: 1u8, read_only: false, rx_buf: std.bytes.Bytes.new(), sb_sess: sess, auth_epoch: cur_epoch
         })
         return
     }
 
     // Real-time SSE endpoints: /api/overlay/stream and /api/overlay/subtitles/stream
     if (req.method == "GET" && (req.path == "/api/overlay/stream" || req.path == "/api/overlay/subtitles/stream")) {
-        let qtok = parse_query_param(req.query, "token")
         let is_sub = req.path == "/api/overlay/subtitles/stream"
         let (allowed, init_payload, rev, s_rev, p_rev, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+            let (ok, _vq, _mb, ep) = check_overlay_read_auth_state(st, req, now_unix)
             if (!ok) {
-                (false, "", 0u64, 0u64, 0u64, st.auth_epoch)
+                (false, "", 0u64, 0u64, 0u64, ep)
             } else if (is_sub) {
-                (true, std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }), st.subtitle_rev, st.style_rev, st.plugin_rev, st.auth_epoch)
+                (true, std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }), st.subtitle_rev, st.style_rev, st.plugin_rev, ep)
             } else {
-                (true, build_overlay_sse_state_json(st), st.overlay_rev, st.style_rev, st.plugin_rev, st.auth_epoch)
+                (true, build_overlay_sse_state_json(st), st.overlay_rev, st.style_rev, st.plugin_rev, ep)
             }
         }
         if (!allowed) {
@@ -749,46 +1293,69 @@ fn accept_http_client(
         return
     }
 
-    // Plugin SSE stream: /plugins/{uuid}/events
-    if (req.method == "GET" && req.path.starts_with("/plugins/") && req.path.ends_with("/events")) {
-        let rest = req.path[9u64..req.path.len()].clone()
-        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
-        if (slash is .Some(si)) {
-            let puuid = rest[0u64..si].clone()
-            let sub_p = rest[(si + 1u64)..rest.len()].clone()
-            if (sub_p == "events" && validate_plugin_uuid_segment(puuid)) {
-                let qtok = parse_query_param(req.query, "token")
-                let wfilter = parse_query_param(req.query, "widget")
-                let (allowed, replay_buf, s_rev, p_rev, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
-                    let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
-                    if (!ok) {
-                        (false, "", 0u64, 0u64, st.auth_epoch)
-                    } else {
-                        let rb = std.bytes.Bytes.new()
-                        rb.push_str(": connected\n\n")
-                        if (st.plugin_events_cache.get_view(puuid) is .Some(items)) {
-                            for it in items {
-                                let pay = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
-                                if (!it.event_name.trim().is_empty()) {
-                                    rb.push_str("event: ${it.event_name}\ndata: ${pay}\n\n")
-                                } else {
-                                    rb.push_str("data: ${pay}\n\n")
-                                }
-                            }
-                        }
-                        if (!wfilter.is_empty()) {
-                            rb.push_str("event: style\ndata: ${build_plugin_widget_style_json(st, puuid, wfilter)}\n\n")
-                        }
-                        (true, rb.to_str() ?? ": connected\n\n", st.style_rev, st.plugin_rev, st.auth_epoch)
-                    }
-                }
-                if (!allowed) {
-                    let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+    // Plugin SSE stream: /plugins/{uuid}/events (supports Origin: null ONLY with valid capability token + ACAO: *)
+    if (req.method == "GET" && is_plugin_route) {
+        if (parse_plugin_route(req.path) is .Some((puuid, path_tok, sub_p))) {
+            if (sub_p == "events" && path_tok.is_empty() && validate_plugin_uuid_segment(puuid)) {
+                if (!is_opaque_origin && !is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+                    let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
                     std.sys.Net.send(client, resp.view_of()) catch { _ => () }
                     std.sys.Net.close_quiet(move client)
                     return
                 }
-                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n${replay_buf}"
+                let qpt = parse_query_param(req.query, "plugin_token")
+                let qtok = parse_query_param(req.query, "token")
+                let wfilter = parse_query_param(req.query, "widget")
+                let (status_code, replay_buf, s_rev, p_rev, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
+                    let eff_key = effective_plugin_key(st.cookie_key.view_of(), server_ephemeral_key)
+                    let master = effective_master_token(st)
+                    let exp_ov = effective_overlay_expected_token(st)
+                    let (ok, _vq, _is_ps, matched_tok) = check_plugin_overlay_token_auth(eff_key.view_of(), master, puuid, "", qpt, req.authorization, qtok)
+                    let alt_ok = if (!ok && qpt.is_empty() && !exp_ov.is_empty() && exp_ov != master) {
+                        let (ok2, _vq2, _is_ps2, m2) = check_plugin_overlay_token_auth(eff_key.view_of(), exp_ov, puuid, "", "", req.authorization, qtok)
+                        (ok2, m2)
+                    } else { (false, false) }
+                    let eff_ok = ok || alt_ok.0
+                    let eff_matched = matched_tok || alt_ok.1
+                    if (!qpt.is_empty() && !matched_tok) {
+                        (401i32, "", 0u64, 0u64, st.auth_epoch)
+                    } else if (is_opaque_origin && !eff_matched) {
+                        (401i32, "", 0u64, 0u64, st.auth_epoch)
+                    } else {
+                        let has_cookie = !is_opaque_origin && (
+                            (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(_))
+                            || (!exp_ov.is_empty() && extract_overlay_cookie_scope(st.cookie_key.view_of(), exp_ov, req.cookie, now_unix) is .Some(_))
+                        )
+                        if (!eff_ok && !has_cookie) {
+                            (401i32, "", 0u64, 0u64, st.auth_epoch)
+                        } else {
+                            let rb = std.bytes.Bytes.new()
+                            rb.push_str(": connected\n\n")
+                            if (st.plugin_events_cache.get_view(puuid) is .Some(items)) {
+                                for it in items {
+                                    let pay = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+                                    if (!it.event_name.trim().is_empty()) {
+                                        rb.push_str("event: ${it.event_name}\ndata: ${pay}\n\n")
+                                    } else {
+                                        rb.push_str("data: ${pay}\n\n")
+                                    }
+                                }
+                            }
+                            if (!wfilter.is_empty()) {
+                                rb.push_str("event: style\ndata: ${build_plugin_widget_style_json(st, puuid, wfilter)}\n\n")
+                            }
+                            (200i32, rb.to_str() ?? ": connected\n\n", st.style_rev, st.plugin_rev, st.auth_epoch)
+                        }
+                    }
+                }
+                if (status_code != 200i32) {
+                    let resp = format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
+                    std.sys.Net.send(client, resp.view_of()) catch { _ => () }
+                    std.sys.Net.close_quiet(move client)
+                    return
+                }
+                let cors_line = if (is_opaque_origin) { "Access-Control-Allow-Origin: *\r\n" } else { "" }
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n${cors_line}\r\n${replay_buf}"
                 std.sys.Net.send(client, std.bytes.of_str(hdr).view_of()) catch {
                     _ => { std.sys.Net.close_quiet(move client); return }
                 }
@@ -808,12 +1375,13 @@ fn accept_http_client(
         }
     }
 
-    // Control API enablement & bearer-token check (excludes public /health and overlay-token /api/overlay/*)
+    // Control API enablement & STRICT master bearer-token check (read-only overlay token NEVER allowed!)
     let is_control_api = req.path.starts_with("/api/") && !req.path.starts_with("/api/overlay/")
     if (is_control_api) {
         let qtok = parse_query_param(req.query, "token")
         let (api_en, api_ok) = std.sync.Shared.with_mutex(shared) { mut st =>
-            (st.control_api_enabled, check_api_auth(st.api_token, req.authorization, qtok))
+            let master = effective_master_token(st)
+            (st.control_api_enabled, check_api_auth(master, req.authorization, qtok))
         }
         if (!api_en) {
             let resp = format_http_response("404 Not Found", "application/json", "", "{\"error\":\"control_api_disabled\"}")
@@ -835,27 +1403,91 @@ fn accept_http_client(
         let snap = std.sync.Shared.with_mutex(shared) { mut st => std.json.encode(st.api) }
         format_http_response("200 OK", "application/json", "", snap)
     } else if (req.method == "POST" && req.path == "/api/speak") {
-        let parsed = std.json.decode<SpeakReqBody>(req.body) catch { _ => SpeakReqBody {} }
-        if (!parsed.text.trim().is_empty()) {
-            let _ = cmd_tx.try_send(.Speak { text: parsed.text.trim(), voice: parsed.voice.clone() })
+        if (!has_media_type(req.content_type, ["application/json", "application/x-protobuf"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json or application/x-protobuf\"}")
+        } else if (has_media_type(req.content_type, ["application/x-protobuf"])) {
+            let dec_opt: Option<tc_proto.SpeakCommand> = try {
+                .Some(tc_proto.SpeakCommand.decode(req.raw_body.view_of())?)
+            } catch { _ => .None }
+            match (dec_opt) {
+                .None => format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid protobuf payload\"}")
+                .Some(sc) => {
+                    if (!sc.text.trim().is_empty()) {
+                        let v = if (sc.voice_id.trim().is_empty()) { "af_heart" } else { sc.voice_id.trim() }
+                        let _ = cmd_tx.try_send(.Speak { text: sc.text.trim(), voice: v })
+                    }
+                    format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                }
+            }
+        } else if (!req.body.trim().is_empty() && !is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+        } else {
+            let parsed_opt: Option<SpeakReqBody> = if (req.body.trim().is_empty()) {
+                .Some(SpeakReqBody {})
+            } else {
+                try { .Some(std.json.decode<SpeakReqBody>(req.body)?) } catch { _ => .None }
+            }
+            match (parsed_opt) {
+                .None => format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+                .Some(parsed) => {
+                    if (!parsed.text.trim().is_empty()) {
+                        let _ = cmd_tx.try_send(.Speak { text: parsed.text.trim(), voice: parsed.voice.clone() })
+                    }
+                    format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                }
+            }
         }
-        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
     } else if (req.method == "POST" && req.path == "/api/panic") {
-        let _ = cmd_tx.try_send(.PanicToggle)
-        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        if (!has_media_type(req.content_type, ["application/json"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json\"}")
+        } else if (!req.body.trim().is_empty() && !is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+        } else {
+            let _ = cmd_tx.try_send(.PanicToggle)
+            format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        }
     } else if (req.method == "POST" && req.path == "/api/skip") {
-        let _ = cmd_tx.try_send(.SkipCurrent)
-        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        if (!has_media_type(req.content_type, ["application/json"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json\"}")
+        } else if (!req.body.trim().is_empty() && !is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+        } else {
+            let _ = cmd_tx.try_send(.SkipCurrent)
+            format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        }
     } else if (req.method == "POST" && req.path == "/api/pause") {
-        let _ = cmd_tx.try_send(.TogglePause)
-        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        if (!has_media_type(req.content_type, ["application/json"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json\"}")
+        } else if (!req.body.trim().is_empty() && !is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+        } else {
+            let _ = cmd_tx.try_send(.TogglePause)
+            format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        }
     } else if (req.method == "POST" && req.path == "/api/mode") {
-        let _ = cmd_tx.try_send(.CycleMode)
-        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        if (!has_media_type(req.content_type, ["application/json"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json\"}")
+        } else if (!req.body.trim().is_empty() && !is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+        } else {
+            let _ = cmd_tx.try_send(.CycleMode)
+            format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        }
     } else if (req.method == "POST" && req.path == "/api/volume") {
-        let parsed = std.json.decode<VolumeReqBody>(req.body) catch { _ => VolumeReqBody {} }
-        let _ = cmd_tx.try_send(.SetVolume(parsed.volume))
-        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+        if (!has_media_type(req.content_type, ["application/json"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json\"}")
+        } else if (!is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+        } else {
+            let parsed_opt: Option<VolumeReqBody> = try { .Some(std.json.decode<VolumeReqBody>(req.body)?) } catch { _ => .None }
+            match (parsed_opt) {
+                .None => format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+                .Some(parsed) => {
+                    let _ = cmd_tx.try_send(.SetVolume(parsed.volume))
+                    format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                }
+            }
+        }
     } else if (req.method == "GET" && req.path == "/api/actions") {
         let json_body = std.sync.Shared.with_mutex(shared) { mut st =>
             build_actions_catalog_json(st.actions_summary.view_of())
@@ -864,41 +1496,75 @@ fn accept_http_client(
     } else if (req.method == "GET" && req.path == "/api/logs") {
         let json_body = std.sync.Shared.with_mutex(shared) { mut st => feed_to_json(st.recent_feed.view_of()) }
         format_http_response("200 OK", "application/json", "", json_body)
-    } else if (req.method == "POST" && (req.path == "/api/actions" || req.path == "/api/bot/run")) {
-        let parsed = std.json.decode<ActionReqBody>(req.body) catch { _ => ActionReqBody {} }
-        let key = if (!parsed.action_id.trim().is_empty()) {
-            parsed.action_id.trim()
-        } else if (!parsed.id.trim().is_empty()) {
-            parsed.id.trim()
-        } else if (!parsed.action_name.trim().is_empty()) {
-            parsed.action_name.trim()
+    } else if (req.method == "POST" && (req.path == "/api/actions" || req.path == "/api/bot/run" || req.path == "/api/actions/bot")) {
+        if (!has_media_type(req.content_type, ["application/json"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json\"}")
+        } else if (!is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
         } else {
-            parsed.name.trim()
+            let parsed_opt: Option<ActionReqBody> = try { .Some(std.json.decode<ActionReqBody>(req.body)?) } catch { _ => .None }
+            match (parsed_opt) {
+                .None => format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+                .Some(parsed) => {
+                    let key = if (!parsed.action_id.trim().is_empty()) {
+                        parsed.action_id.trim()
+                    } else if (!parsed.action_id_or_name.trim().is_empty()) {
+                        parsed.action_id_or_name.trim()
+                    } else if (!parsed.id.trim().is_empty()) {
+                        parsed.id.trim()
+                    } else if (!parsed.action_name.trim().is_empty()) {
+                        parsed.action_name.trim()
+                    } else {
+                        parsed.name.trim()
+                    }
+                    if (key.is_empty()) {
+                        format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"action_id is required\"}")
+                    } else {
+                        if (key == "panic_toggle") { let _ = cmd_tx.try_send(.PanicToggle) }
+                        else if (key == "cycle_mode") { let _ = cmd_tx.try_send(.CycleMode) }
+                        else if (key == "skip") { let _ = cmd_tx.try_send(.SkipCurrent) }
+                        else if (key == "pause_toggle") { let _ = cmd_tx.try_send(.TogglePause) }
+                        else { let _ = cmd_tx.try_send(.TriggerAction(key)) }
+                        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                    }
+                }
+            }
         }
-        if (key == "panic_toggle") { let _ = cmd_tx.try_send(.PanicToggle) }
-        else if (key == "cycle_mode") { let _ = cmd_tx.try_send(.CycleMode) }
-        else if (key == "skip") { let _ = cmd_tx.try_send(.SkipCurrent) }
-        else if (key == "pause_toggle") { let _ = cmd_tx.try_send(.TogglePause) }
-        else if (!key.is_empty()) { let _ = cmd_tx.try_send(.TriggerAction(key)) }
-        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+    } else if (req.method == "POST" && (req.path == "/api/actions/plugin" || req.path == "/api/plugins/run")) {
+        if (!has_media_type(req.content_type, ["application/json"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json\"}")
+        } else if (!is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+        } else {
+            let parsed_opt: Option<PluginActionReqBody> = try { .Some(std.json.decode<PluginActionReqBody>(req.body)?) } catch { _ => .None }
+            match (parsed_opt) {
+                .None => format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+                .Some(parsed) => {
+                    let pu = parsed.plugin_uuid.trim()
+                    let aid = parsed.action_id.trim()
+                    if (pu.is_empty() || aid.is_empty()) {
+                        format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"plugin_uuid and action_id are required\"}")
+                    } else {
+                        let args_j = extract_json_object_raw(req.body, "args")
+                        let _ = cmd_tx.try_send(.TriggerPluginAction {
+                            plugin_uuid: pu, action_id: aid, args_json: args_j
+                        })
+                        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                    }
+                }
+            }
+        }
     } else if (req.method == "GET" && req.path == "/overlay/assets/sdk.js") {
         format_http_response("200 OK", "application/javascript; charset=utf-8", "", render_overlay_sdk_js())
     } else if (req.method == "GET" && req.path == "/overlay/preview") {
         let qtok = parse_query_param(req.query, "token")
         let tgt = parse_query_param(req.query, "target")
         let (allowed, set_cookie, html_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+            let (ok, via_q, matched_base, _ep) = check_overlay_read_auth_state(st, req, now_unix)
             if (!ok) {
                 (false, "", "Invalid or missing overlay token")
             } else {
-                let hdr = if (!qtok.is_empty() && constant_time_token_eq(qtok, st.overlay_token)) {
-                    let val = if (st.cookie_key.len() >= 16u64) {
-                        seal_overlay_cookie(st.cookie_key.view_of(), st.overlay_token, "overlay", now_unix) ?? st.overlay_token.clone()
-                    } else {
-                        st.overlay_token.clone()
-                    }
-                    "Set-Cookie: ${build_overlay_cookie_header(val)}"
-                } else { "" }
+                let hdr = mint_overlay_cookie_hdr(st, matched_base, "overlay", via_q, now_unix)
                 (true, hdr, render_overlay_preview_html(st, tgt, qtok))
             }
         }
@@ -908,9 +1574,9 @@ fn accept_http_client(
             format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, html_body)
         }
     } else if (req.method == "GET" && req.path == "/api/overlay/avatar") {
-        let qtok = parse_query_param(req.query, "token")
         let allowed = std.sync.Shared.with_mutex(shared) { mut st =>
-            check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+            let (ok, _vq, _mb, _ep) = check_overlay_read_auth_state(st, req, now_unix)
+            ok
         }
         if (!allowed) {
             format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
@@ -939,10 +1605,9 @@ fn accept_http_client(
             }
         }
     } else if (req.method == "GET" && req.path == "/api/overlay/chat") {
-        let qtok = parse_query_param(req.query, "token")
         let pid = parse_query_param(req.query, "preset_id")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+            let (ok, _vq, _mb, _ep) = check_overlay_read_auth_state(st, req, now_unix)
             (ok, if (ok) { build_chat_overlay_snapshot_json(st, pid) } else { "{}" })
         }
         if (!allowed) {
@@ -951,34 +1616,81 @@ fn accept_http_client(
             format_http_response("200 OK", "application/json", "", json_body)
         }
     } else if (req.method == "GET" && req.path == "/api/overlay/style") {
-        let qtok = parse_query_param(req.query, "token")
-        let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
-            (ok, if (ok) { build_overlay_style_api_json(st) } else { "" })
+        let (status_code, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let (ok, _vq, _mb, pre_ep) = check_overlay_read_auth_state(st, req, now_unix)
+            if (!ok) {
+                (403i32, "{\"error\":\"unauthorized\"}")
+            } else if (st.auth_epoch != pre_ep) {
+                (401i32, "{\"error\":\"unauthorized: auth token changed\"}")
+            } else {
+                let eff_key = effective_plugin_key(st.cookie_key.view_of(), server_ephemeral_key)
+                (200i32, build_overlay_style_api_json(st, eff_key.view_of()))
+            }
         }
-        if (!allowed) {
-            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
+        if (status_code == 401i32) {
+            format_http_response("401 Unauthorized", "application/json", "", json_body)
+        } else if (status_code != 200i32) {
+            format_http_response("403 Forbidden", "application/json", "", json_body)
         } else {
             format_http_response("200 OK", "application/json", "", json_body)
         }
+    } else if (req.method == "POST" && req.path == "/api/overlay/style") {
+        let (auth_ok, pre_epoch, can_mut) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let (ok, ep) = check_designer_or_master_auth(st, req, now_unix)
+            (ok, ep, can_mutate_overlay(st))
+        }
+        if (!auth_ok) {
+            format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
+        } else if (!can_mut) {
+            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"overlay mutations require Web Overlay Designer or Control API to be enabled\"}")
+        } else if (!has_media_type(req.content_type, ["application/json"])) {
+            format_http_response("415 Unsupported Media Type", "application/json", "", "{\"error\":\"Content-Type must be application/json\"}")
+        } else if (!is_strict_valid_json(req.body)) {
+            format_http_response("400 Bad Request", "application/json", "", "{\"error\":\"invalid JSON payload\"}")
+        } else {
+            let cur = std.json.Cursor.new(std.bytes.of_str(req.body).view_of())
+            let target = std.text.ascii_lower_str(try { cur.field("target")?.as_str()? } catch { _ => "" })
+            let ccss = try { cur.field("custom_css")?.as_str()? } catch { _ => "" }
+            let has_ccss = try { let _ = cur.field("custom_css")?; true } catch { _ => false }
+            let uw = try { cur.field("unified_width")?.as_i64()? } catch { _ => 0 }
+            let uh = try { cur.field("unified_height")?.as_i64()? } catch { _ => 0 }
+            let ulay = try { cur.field("unified_layout_json")?.as_str()? } catch { _ => "" }
+            let mut_status: i32 = std.sync.Shared.with_mutex(shared) { mut st =>
+                if (st.auth_epoch != pre_epoch) {
+                    401i32
+                } else if (!can_mutate_overlay(st)) {
+                    403i32
+                } else {
+                    if (target == "unified") {
+                        let (nw, nh) = normalize_unified_overlay_size(uw, uh)
+                        st.unified_width = nw
+                        st.unified_height = nh
+                        if (!ulay.trim().is_empty()) {
+                            st.unified_layout = parse_unified_layout_json(ulay, st.plugin_widgets.view_of())
+                        }
+                    } else if (has_ccss) {
+                        st.overlay_custom_css = ccss
+                    }
+                    st.style_rev += 1u64
+                    200i32
+                }
+            }
+            if (mut_status == 401i32) {
+                format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized: auth token changed\"}")
+            } else if (mut_status == 403i32) {
+                format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden\"}")
+            } else {
+                format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+            }
+        }
     } else if (req.method == "GET" && (req.path == "/overlay" || req.path == "/overlay/unified" || req.path == "/overlay/chat" || req.path == "/overlay/subtitles" || req.path == "/overlay/tts")) {
-        let qtok = parse_query_param(req.query, "token")
         let embedded = parse_query_param(req.query, "embedded") == "1"
         let (allowed, set_cookie, status_override, html_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+            let (ok, via_q, matched_base, _ep) = check_overlay_read_auth_state(st, req, now_unix)
             if (!ok) {
                 (false, "", "403 Forbidden", "Invalid or missing overlay token")
             } else {
-                let hdr = if (!qtok.is_empty() && constant_time_token_eq(qtok, st.overlay_token)) {
-                    let val = if (st.cookie_key.len() >= 16u64) {
-                        seal_overlay_cookie(st.cookie_key.view_of(), st.overlay_token, "overlay", now_unix) ?? st.overlay_token.clone()
-                    } else {
-                        st.overlay_token.clone()
-                    }
-                    "Set-Cookie: ${build_overlay_cookie_header(val)}"
-                } else {
-                    ""
-                }
+                let hdr = mint_overlay_cookie_hdr(st, matched_base, "overlay", via_q, now_unix)
                 let is_unified_mode = std.text.ascii_lower_str(st.overlay_mode.trim()) != "individual"
                 let any_en = st.tts_overlay_enabled || st.chat_overlay_enabled || st.subtitles_overlay_enabled || st.plugin_widgets.len() > 0u64
                 if (req.path == "/overlay" || req.path == "/overlay/unified") {
@@ -987,7 +1699,10 @@ fn accept_http_client(
                     } else if (!any_en) {
                         (true, hdr, "404 Not Found", "OBS Overlays are disabled in TownCrier Settings")
                     } else {
-                        (true, hdr, "200 OK", render_unified_canvas_html(st))
+                        let eff_key = effective_plugin_key(st.cookie_key.view_of(), server_ephemeral_key)
+                        let st_render = st.clone()
+                        st_render.plugin_widgets = populate_plugin_widget_tokens(st.plugin_widgets.view_of(), eff_key.view_of(), effective_master_token(st))
+                        (true, hdr, "200 OK", render_unified_canvas_html(st_render))
                     }
                 } else if (is_unified_mode && !embedded) {
                     (true, hdr, "404 Not Found", "Individual OBS Overlays are disabled in Unified mode")
@@ -1019,185 +1734,360 @@ fn accept_http_client(
         } else {
             format_http_response("200 OK", "text/html; charset=utf-8", set_cookie, html_body)
         }
-    } else if (req.path.starts_with("/plugins/")) {
-        let rest = req.path[9u64..req.path.len()].clone()
-        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
-        match (slash) {
+    } else if (is_plugin_route) {
+        match (parse_plugin_route(req.path)) {
             .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "not found")
-            .Some(si) => {
-        let puuid = rest[0u64..si].clone()
-        let sub = rest[(si + 1u64)..rest.len()].clone()
-        if (!validate_plugin_uuid_segment(puuid)) {
-            format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid plugin uuid")
-        } else {
-            let qtok = parse_query_param(req.query, "token")
-            let auth_ok = std.sync.Shared.with_mutex(shared) { mut st =>
-                check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
-            }
-            if (!auth_ok) {
-                format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"unauthorized\"}")
-            } else if (sub == "state" && req.method == "GET") {
-                let jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_state_json(st, puuid) }
-                format_http_response("200 OK", "application/json", "", jb)
-            } else if (sub == "widget-style" && req.method == "GET") {
-                let wid = parse_query_param(req.query, "widget")
-                let jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_widget_style_json(st, puuid, wid) }
-                format_http_response("200 OK", "application/json", "", jb)
-            } else if (sub == "action" && req.method == "POST") {
-                let cur = std.json.Cursor.new(std.bytes.of_str(req.body).view_of())
-                let wid = try { cur.field("widget_id")?.as_str()? } catch { _ => "" }
-                let akey = try { cur.field("action_key")?.as_str()? } catch { _ => "" }
-                if (wid.trim().is_empty() || akey.trim().is_empty()) {
-                    format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "widget_id and action_key are required")
+            .Some((puuid, path_tok, sub)) => {
+                if (!validate_plugin_uuid_segment(puuid)) {
+                    format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid plugin uuid")
                 } else {
-                    let vals_j = extract_json_object_raw(req.body, "values")
-                    let _ = cmd_tx.try_send(.PluginOverlayAction {
-                        plugin_uuid: puuid.clone()
-                        widget_id: wid.trim()
-                        action_key: akey.trim()
-                        values_json: vals_j
-                    })
-                    format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-                }
-            } else if (sub == "media" && req.method == "POST") {
-                let cur = std.json.Cursor.new(std.bytes.of_str(req.body).view_of())
-                let wid = try { cur.field("widget_id")?.as_str()? } catch { _ => "" }
-                let fkey = try { cur.field("field_key")?.as_str()? } catch { _ => "" }
-                let fname = try { cur.field("filename")?.as_str()? } catch { _ => "" }
-                let b64 = try { cur.field("data_base64")?.as_str()? } catch { _ => "" }
-                if (wid.trim().is_empty() || fkey.trim().is_empty() || b64.trim().is_empty()) {
-                    format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "widget_id, field_key, and data_base64 are required")
-                } else {
-                    let mime = infer_mime_from_path(fname)
-                    if (!is_allowed_media_image_mime(mime)) {
-                        format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "disallowed media content-type: ${mime}")
+                    let is_read_route = if (sub == "action" || sub == "media") {
+                        false
+                    } else if (sub.starts_with("media/")) {
+                        req.method == "GET" || (req.method == "OPTIONS" && is_readonly_preflight(req))
                     } else {
-                        match (base64_decode(b64)) {
-                            .Err(e) => format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid base64: ${e}")
-                            .Ok(bytes) => {
-                                if (bytes.len() == 0u64 || bytes.len() > MAX_PLUGIN_MEDIA_BYTES) {
-                                    format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "media size out of bounds")
+                        req.method == "GET" || req.method == "OPTIONS"
+                    }
+                    if (!is_read_route) {
+                        // Mutation routes: NEVER accept Origin: null, require Designer/Master auth + can_mutate_overlay + Content-Type + auth-epoch recheck
+                        if (!is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+                            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
+                        } else {
+                            let (auth_ok, pre_epoch, can_mut) = std.sync.Shared.with_mutex(shared) { mut st =>
+                                let (ok, ep) = check_designer_or_master_auth(st, req, now_unix)
+                                (ok, ep, can_mutate_overlay(st))
+                            }
+                            if (!auth_ok) {
+                                format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
+                            } else if (!can_mut) {
+                                format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"overlay mutations require Web Overlay Designer or Control API to be enabled\"}")
+                            } else if (sub == "action" && req.method == "POST") {
+                                if (!has_media_type(req.content_type, ["application/json"])) {
+                                    format_http_response("415 Unsupported Media Type", "text/plain; charset=utf-8", "", "Content-Type must be application/json")
+                                } else if (!is_strict_valid_json(req.body)) {
+                                    format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid JSON payload")
                                 } else {
-                                    let mkey = "${puuid}:${wid.trim()}:${fkey.trim()}"
-                                    let murl = "/plugins/${puuid}/media/${wid.trim()}/${fkey.trim()}"
-                                    std.sync.Shared.with_mutex(shared) { mut st =>
-                                        st.plugin_media.insert(mkey, PluginMediaItem {
-                                            content_type: mime
-                                            filename: fname.clone()
-                                            data: bytes
-                                        })
+                                    let cur = std.json.Cursor.new(std.bytes.of_str(req.body).view_of())
+                                    let wid = try { cur.field("widget_id")?.as_str()? } catch { _ => "" }
+                                    let akey = try { cur.field("action_key")?.as_str()? } catch { _ => "" }
+                                    if (wid.trim().is_empty() || akey.trim().is_empty()) {
+                                        format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "widget_id and action_key are required")
+                                    } else {
+                                        let check_st: i32 = std.sync.Shared.with_mutex(shared) { mut st =>
+                                            if (st.auth_epoch != pre_epoch) { 401i32 } else if (!can_mutate_overlay(st)) { 403i32 } else { 200i32 }
+                                        }
+                                        if (check_st == 401i32) {
+                                            format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized: auth token changed\"}")
+                                        } else if (check_st == 403i32) {
+                                            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden\"}")
+                                        } else {
+                                            let vals_j = extract_json_object_raw(req.body, "values")
+                                            let _ = cmd_tx.try_send(.PluginOverlayAction {
+                                                plugin_uuid: puuid.clone()
+                                                widget_id: wid.trim()
+                                                action_key: akey.trim()
+                                                values_json: vals_j
+                                            })
+                                            format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                                        }
                                     }
-                                    format_http_response("200 OK", "application/json", "", "{\"url\":\"${json_escape_simple(murl)}\"}")
+                                }
+                            } else if (sub == "media" && req.method == "POST") {
+                                let is_mp = has_media_type(req.content_type, ["multipart/form-data"])
+                                let is_js = has_media_type(req.content_type, ["application/json"])
+                                if (!is_mp && !is_js) {
+                                    format_http_response("415 Unsupported Media Type", "text/plain; charset=utf-8", "", "Content-Type must be multipart/form-data or application/json")
+                                } else {
+                                    let parsed_up: Result<(str, str, str, Vec<u8>), str> = if (is_mp) {
+                                        parse_multipart_media_upload(req.content_type, req.raw_body.view_of())
+                                    } else if (!is_strict_valid_json(req.body)) {
+                                        .Err("invalid JSON payload")
+                                    } else {
+                                        let cur = std.json.Cursor.new(std.bytes.of_str(req.body).view_of())
+                                        let wid = try { cur.field("widget_id")?.as_str()? } catch { _ => "" }
+                                        let fkey = try { cur.field("field_key")?.as_str()? } catch { _ => "" }
+                                        let fname = try { cur.field("filename")?.as_str()? } catch { _ => "" }
+                                        let b64 = try { cur.field("data_base64")?.as_str()? } catch { _ => "" }
+                                        if (b64.trim().is_empty()) {
+                                            .Err("widget_id, field_key, and data_base64 are required")
+                                        } else {
+                                            match (base64_decode(b64)) {
+                                                .Ok(bs) => .Ok((wid.trim(), fkey.trim(), fname.trim(), bs))
+                                                .Err(e) => .Err("invalid base64: ${e}")
+                                            }
+                                        }
+                                    }
+                                    match (parsed_up) {
+                                        .Err(e) => format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", e)
+                                        .Ok((wid, fkey, fname, bytes)) => {
+                                            if (wid.is_empty() || fkey.is_empty() || bytes.len() == 0u64) {
+                                                format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "widget_id, field_key, and file data are required")
+                                            } else if (bytes.len() > MAX_PLUGIN_MEDIA_BYTES) {
+                                                format_http_response("413 Payload Too Large", "text/plain; charset=utf-8", "", "media size exceeds 4 MiB limit")
+                                            } else {
+                                                let mime = infer_mime_from_path(fname)
+                                                if (!is_allowed_media_image_mime(mime)) {
+                                                    format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "disallowed media content-type: ${mime}")
+                                                } else {
+                                                    let final_bytes_res: Result<Vec<u8>, str> = if (std.text.ascii_lower_str(mime).starts_with("image/svg+xml")) {
+                                                        sanitize_overlay_svg(bytes.view_of())
+                                                    } else {
+                                                        .Ok(bytes)
+                                                    }
+                                                    match (final_bytes_res) {
+                                                        .Err(se) => format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", se)
+                                                        .Ok(clean_bytes) => {
+                                                            let mkey = "${puuid}:${wid}:${fkey}"
+                                                            let murl = "/plugins/${puuid}/media/${wid}/${fkey}"
+                                                            let st_code: i32 = std.sync.Shared.with_mutex(shared) { mut st =>
+                                                                if (st.auth_epoch != pre_epoch) {
+                                                                    401i32
+                                                                } else if (!can_mutate_overlay(st)) {
+                                                                    403i32
+                                                                } else {
+                                                                    st.plugin_media.insert(mkey, PluginMediaItem {
+                                                                        content_type: mime
+                                                                        filename: fname.clone()
+                                                                        data: clean_bytes
+                                                                    })
+                                                                    200i32
+                                                                }
+                                                            }
+                                                            if (st_code == 401i32) {
+                                                                format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized: auth token changed\"}")
+                                                            } else if (st_code == 403i32) {
+                                                                format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden\"}")
+                                                            } else {
+                                                                format_http_response("200 OK", "application/json", "", "{\"url\":\"${json_escape_simple(murl)}\"}")
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (sub.starts_with("media/") && req.method == "DELETE") {
+                                let mrest = sub[6u64..sub.len()].clone()
+                                let msl: Option<u64> = try { .Some(mrest.find("/")?) } catch { NotFound { .. } => .None }
+                                match (msl) {
+                                    .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "not found")
+                                    .Some(msi) => {
+                                        let wid = mrest[0u64..msi].trim()
+                                        let fkey = mrest[(msi + 1u64)..mrest.len()].trim()
+                                        if (wid.is_empty() || fkey.is_empty() || wid.contains("..") || fkey.contains("..")) {
+                                            format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid media path")
+                                        } else {
+                                            let mkey = "${puuid}:${wid}:${fkey}"
+                                            let st_code: i32 = std.sync.Shared.with_mutex(shared) { mut st =>
+                                                if (st.auth_epoch != pre_epoch) { 401i32 }
+                                                else if (!can_mutate_overlay(st)) { 403i32 }
+                                                else { let _ = st.plugin_media.remove(mkey); 200i32 }
+                                            }
+                                            if (st_code == 401i32) {
+                                                format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized: auth token changed\"}")
+                                            } else if (st_code == 403i32) {
+                                                format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden\"}")
+                                            } else {
+                                                format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                format_http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "", "method not allowed")
+                            }
+                        }
+                    } else {
+                        // Read-only plugin overlay GET / OPTIONS route (#277)
+                        if (req.method == "OPTIONS") {
+                            if (!is_opaque_origin && !is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+                                format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
+                            } else {
+                                let acao = if (is_opaque_origin) {
+                                    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type"
+                                } else if (!req.origin.trim().is_empty()) {
+                                    "Access-Control-Allow-Origin: ${req.origin.trim()}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type"
+                                } else {
+                                    "Access-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type"
+                                }
+                                format_http_response("204 No Content", "", acao, "")
+                            }
+                        } else if (!is_opaque_origin && !is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+                            format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
+                        } else {
+                            let qpt = parse_query_param(req.query, "plugin_token")
+                            let qtok = parse_query_param(req.query, "token")
+                            let (auth_status, set_cookie_hdr, pre_epoch, eff_tok_for_redir) = std.sync.Shared.with_mutex(shared) { mut st =>
+                                let eff_key = effective_plugin_key(st.cookie_key.view_of(), server_ephemeral_key)
+                                let master = effective_master_token(st)
+                                let exp_ov = effective_overlay_expected_token(st)
+                                let (ok, via_q, is_ps, matched_tok) = check_plugin_overlay_token_auth(eff_key.view_of(), master, puuid, path_tok, qpt, req.authorization, qtok)
+                                let alt_res = if (!ok && path_tok.is_empty() && qpt.is_empty() && !exp_ov.is_empty() && exp_ov != master) {
+                                    check_plugin_overlay_token_auth(eff_key.view_of(), exp_ov, puuid, "", "", req.authorization, qtok)
+                                } else {
+                                    (false, false, false, false)
+                                }
+                                let eff_ok = ok || alt_res.0
+                                let eff_vq = via_q || alt_res.1
+                                let eff_is_ps = if (ok) { is_ps } else { alt_res.2 }
+                                let eff_matched = matched_tok || alt_res.3
+                                let redir_tok = derive_effective_plugin_token(eff_key.view_of(), master, puuid)
+                                if ((!path_tok.is_empty() || !qpt.is_empty()) && !matched_tok) {
+                                    // Invalid explicit plugin token fails closed BEFORE cookie/Bearer fallback!
+                                    (401i32, "", st.auth_epoch, redir_tok)
+                                } else if (is_opaque_origin && !eff_matched) {
+                                    // Origin: null requires a valid capability token!
+                                    (401i32, "", st.auth_epoch, redir_tok)
+                                } else {
+                                    let has_cookie = !is_opaque_origin && (
+                                        (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(_))
+                                        || (!exp_ov.is_empty() && extract_overlay_cookie_scope(st.cookie_key.view_of(), exp_ov, req.cookie, now_unix) is .Some(_))
+                                    )
+                                    if (!eff_ok && !has_cookie) {
+                                        (401i32, "", st.auth_epoch, redir_tok)
+                                    } else {
+                                        // NEVER mint general overlay cookie from a plugin-scoped token!
+                                        let base_tok = if (ok) { master } else { exp_ov }
+                                        let sc_hdr = if (!is_opaque_origin && eff_vq && !eff_is_ps) {
+                                            mint_overlay_cookie_hdr(st, base_tok, "overlay", true, now_unix)
+                                        } else { "" }
+                                        (200i32, sc_hdr, st.auth_epoch, redir_tok)
+                                    }
                                 }
                             }
-                        }
-                    }
-                }
-            } else if (sub.starts_with("media/")) {
-                let mrest = sub[6u64..sub.len()].clone()
-                let msl: Option<u64> = try { .Some(mrest.find("/")?) } catch { NotFound { .. } => .None }
-                if (msl is .Some(msi)) {
-                    let wid = mrest[0u64..msi].clone()
-                    let fkey = mrest[(msi + 1u64)..mrest.len()].clone()
-                    if (wid.trim().is_empty() || fkey.trim().is_empty() || wid.contains("..") || fkey.contains("..")) {
-                        format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid media path")
-                    } else if (req.method == "GET") {
-                        let mkey = "${puuid}:${wid}:${fkey}"
-                        let found_opt: Option<(str, Vec<u8>)> = std.sync.Shared.with_mutex(shared) { mut st =>
-                            if (st.plugin_media.get_view(mkey) is .Some(it)) {
-                                .Some((it.content_type.clone(), it.data.clone()))
+                            if (auth_status != 200i32) {
+                                format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}")
                             } else {
-                                .None
-                            }
-                        }
-                        match (found_opt) {
-                            .Some((ct, data)) => {
-                                let extra = if (std.text.ascii_lower_str(ct).starts_with("image/svg+xml")) {
-                                    "Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+                                // Add ACAO: * ONLY for valid capability-authenticated Origin: null (never Allow-Credentials!)
+                                let cors_hdr = if (is_opaque_origin) {
+                                    "Access-Control-Allow-Origin: *"
+                                } else if (!req.origin.trim().is_empty()) {
+                                    "Access-Control-Allow-Origin: ${req.origin.trim()}\r\nVary: Origin"
                                 } else {
                                     ""
                                 }
-                                format_http_response_bytes("200 OK", ct, extra, data.view_of())
-                            }
-                            .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "media not found")
-                        }
-                    } else if (req.method == "DELETE") {
-                        let mkey = "${puuid}:${wid}:${fkey}"
-                        std.sync.Shared.with_mutex(shared) { mut st =>
-                            let _ = st.plugin_media.remove(mkey)
-                        }
-                        format_http_response("200 OK", "application/json", "", "{\"ok\":true}")
-                    } else {
-                        format_http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "", "method not allowed")
-                    }
-                } else {
-                    format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "not found")
-                }
-            } else if (req.method == "GET" && (sub == "overlay" || sub.starts_with("overlay/"))) {
-                let raw_asset = if (sub == "overlay") { "index.html" } else { sub[8u64..sub.len()].clone() }
-                let embedded = parse_query_param(req.query, "embedded") == "1"
-                match (sanitize_overlay_asset_path(raw_asset)) {
-                    .None => format_http_response("400 Bad Request", "text/plain; charset=utf-8", "", "invalid overlay asset path")
-                    .Some(clean_asset) => {
-                        let is_html = clean_asset == "index.html" || std.text.ascii_lower_str(clean_asset).ends_with(".html")
-                        let (blocked_mode, mem_opt, disk_dir) = std.sync.Shared.with_mutex(shared) { mut st =>
-                            let is_uni = std.text.ascii_lower_str(st.overlay_mode.trim()) != "individual"
-                            let b_mode = is_uni && is_html && !embedded
-                            let akey = "${puuid}:${clean_asset}"
-                            let m_it: Option<PluginOverlayAsset> = if (st.plugin_assets_mem.get_view(akey) is .Some(a)) {
-                                .Some(a.to_owned())
-                            } else {
-                                .None
-                            }
-                            let d_dir = st.plugin_asset_dirs.lookup(puuid) ?? ""
-                            (b_mode, m_it, d_dir)
-                        }
-                        if (blocked_mode) {
-                            format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "Individual plugin overlays are disabled in Unified mode")
-                        } else {
-                            let resolved_opt: Option<PluginOverlayAsset> = match (mem_opt) {
-                                .Some(a) => .Some(a)
-                                .None => {
-                                    if (!disk_dir.is_empty()) {
-                                        let full_p = "${disk_dir}/${clean_asset}"
-                                        let rd: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full_p)?) } catch { _ => .None }
-                                        if (rd is .Some(bytes)) {
-                                            .Some(PluginOverlayAsset {
-                                                content_type: infer_mime_from_path(clean_asset)
-                                                body: bytes
-                                            })
-                                        } else {
-                                            .None
+                                let common_hdr = join_headers(cors_hdr, set_cookie_hdr)
+                                if (sub == "state") {
+                                    let jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_state_json(st, puuid) }
+                                    format_http_response("200 OK", "application/json", common_hdr, jb)
+                                } else if (sub == "widget-style") {
+                                    let wid = parse_query_param(req.query, "widget")
+                                    let jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_widget_style_json(st, puuid, wid) }
+                                    format_http_response("200 OK", "application/json", common_hdr, jb)
+                                } else if (sub.starts_with("media/")) {
+                                    let mrest = sub[6u64..sub.len()].clone()
+                                    let msl: Option<u64> = try { .Some(mrest.find("/")?) } catch { NotFound { .. } => .None }
+                                    match (msl) {
+                                        .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", common_hdr, "not found")
+                                        .Some(msi) => {
+                                            let wid = mrest[0u64..msi].trim()
+                                            let fkey = mrest[(msi + 1u64)..mrest.len()].trim()
+                                            if (wid.is_empty() || fkey.is_empty() || wid.contains("..") || fkey.contains("..")) {
+                                                format_http_response("400 Bad Request", "text/plain; charset=utf-8", common_hdr, "invalid media path")
+                                            } else {
+                                                let mkey = "${puuid}:${wid}:${fkey}"
+                                                let found_opt: Option<(str, Vec<u8>)> = std.sync.Shared.with_mutex(shared) { mut st =>
+                                                    if (st.plugin_media.get_view(mkey) is .Some(it)) {
+                                                        .Some((it.content_type.clone(), it.data.clone()))
+                                                    } else { .None }
+                                                }
+                                                match (found_opt) {
+                                                    .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", common_hdr, "media not found")
+                                                    .Some((ct, data)) => {
+                                                        let svg_hdr = if (std.text.ascii_lower_str(ct).starts_with("image/svg+xml")) {
+                                                            "Content-Security-Policy: ${PLUGIN_OVERLAY_SVG_CSP}"
+                                                        } else { "" }
+                                                        format_http_response_bytes("200 OK", ct, join_headers(common_hdr, svg_hdr), data.view_of())
+                                                    }
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        .None
                                     }
-                                }
-                            }
-                            match (resolved_opt) {
-                                .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "overlay asset not found")
-                                .Some(asset) => {
-                                    let ct = if (asset.content_type.trim().is_empty()) { infer_mime_from_path(clean_asset) } else { asset.content_type.clone() }
-                                    if (!is_allowed_overlay_mime(ct)) {
-                                        format_http_response("403 Forbidden", "text/plain; charset=utf-8", "", "disallowed overlay asset content-type: ${ct}")
-                                    } else {
-                                        format_http_response_bytes("200 OK", ct, "", asset.body.view_of())
+                                } else if (sub == "overlay" || sub.starts_with("overlay/")) {
+                                    let raw_asset = if (sub == "overlay") { "index.html" } else { sub[8u64..sub.len()].clone() }
+                                    let embedded = parse_query_param(req.query, "embedded") == "1"
+                                    match (sanitize_overlay_asset_path(raw_asset)) {
+                                        .None => format_http_response("400 Bad Request", "text/plain; charset=utf-8", common_hdr, "invalid overlay asset path")
+                                        .Some(clean_asset) => {
+                                            let is_html = clean_asset == "index.html" || std.text.ascii_lower_str(clean_asset).ends_with(".html")
+                                            let (blocked_mode, mem_opt, disk_dir) = std.sync.Shared.with_mutex(shared) { mut st =>
+                                                let is_uni = std.text.ascii_lower_str(st.overlay_mode.trim()) != "individual"
+                                                let b_mode = is_uni && is_html && !embedded
+                                                let akey = "${puuid}:${clean_asset}"
+                                                let m_it: Option<PluginOverlayAsset> = if (st.plugin_assets_mem.get_view(akey) is .Some(a)) {
+                                                    .Some(a.to_owned())
+                                                } else { .None }
+                                                let d_dir = st.plugin_asset_dirs.lookup(puuid) ?? ""
+                                                (b_mode, m_it, d_dir)
+                                            }
+                                            if (blocked_mode) {
+                                                format_http_response("404 Not Found", "text/plain; charset=utf-8", common_hdr, "Individual plugin overlays are disabled in Unified mode")
+                                            } else {
+                                                let resolved_opt: Option<PluginOverlayAsset> = match (mem_opt) {
+                                                    .Some(a) => .Some(a)
+                                                    .None => {
+                                                        if (!disk_dir.is_empty()) {
+                                                            let full_p = "${disk_dir}/${clean_asset}"
+                                                            let rd: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full_p)?) } catch { _ => .None }
+                                                            if (rd is .Some(bytes)) {
+                                                                .Some(PluginOverlayAsset {
+                                                                    content_type: infer_mime_from_path(clean_asset)
+                                                                    body: bytes
+                                                                })
+                                                            } else { .None }
+                                                        } else { .None }
+                                                    }
+                                                }
+                                                match (resolved_opt) {
+                                                    .None => format_http_response("404 Not Found", "text/plain; charset=utf-8", common_hdr, "overlay asset not found")
+                                                    .Some(asset) => {
+                                                        let ct = if (asset.content_type.trim().is_empty()) { infer_mime_from_path(clean_asset) } else { asset.content_type.clone() }
+                                                        if (!is_allowed_overlay_mime(ct)) {
+                                                            format_http_response("403 Forbidden", "text/plain; charset=utf-8", common_hdr, "disallowed overlay asset content-type: ${ct}")
+                                                        } else {
+                                                            let base_mime = std.text.ascii_lower_str(ct.split(";")[0].trim())
+                                                            let has_auth_q = query_has_param(req.query, "token") || query_has_param(req.query, "plugin_token")
+                                                            if (base_mime == "text/html" && (path_tok.is_empty() || has_auth_q) && !eff_tok_for_redir.is_empty()) {
+                                                                let epoch_ok = std.sync.Shared.with_mutex(shared) { mut st => st.auth_epoch == pre_epoch }
+                                                                if (!epoch_ok) {
+                                                                    format_http_response("401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized: auth token changed\"}")
+                                                                } else {
+                                                                    let clean_q = strip_auth_query_params(req.query)
+                                                                    let target_path = build_plugin_overlay_path(puuid, clean_asset, eff_tok_for_redir)
+                                                                    let loc = if (clean_q.is_empty()) { target_path } else { "${target_path}?${clean_q}" }
+                                                                    let redir_hdr = join_headers("Location: ${loc}\r\nReferrer-Policy: no-referrer", common_hdr)
+                                                                    format_http_response("302 Found", "text/plain; charset=utf-8", redir_hdr, "")
+                                                                }
+                                                            } else {
+                                                                let sec_hdr = if (base_mime == "text/html") {
+                                                                    let csp = build_plugin_overlay_html_csp(req.host, false, bind_host, bind_port, loopback_bound)
+                                                                    "Referrer-Policy: no-referrer\r\nContent-Security-Policy: ${csp}"
+                                                                } else if (base_mime == "image/svg+xml") {
+                                                                    "Referrer-Policy: no-referrer\r\nContent-Security-Policy: ${PLUGIN_OVERLAY_SVG_CSP}"
+                                                                } else {
+                                                                    "Referrer-Policy: no-referrer"
+                                                                }
+                                                                format_http_response_bytes("200 OK", ct, join_headers(common_hdr, sec_hdr), asset.body.view_of())
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
+                                } else {
+                                    format_http_response("404 Not Found", "text/plain; charset=utf-8", common_hdr, "not found")
                                 }
                             }
                         }
                     }
                 }
-            } else {
-                format_http_response("404 Not Found", "text/plain; charset=utf-8", "", "not found")
-            }
-        }
             }
         }
     } else if (req.method == "GET" && req.path == "/api/overlay/feed") {
-        let qtok = parse_query_param(req.query, "token")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+            let (ok, _vq, _mb, _ep) = check_overlay_read_auth_state(st, req, now_unix)
             (ok, if (ok) { feed_to_json(st.recent_feed.view_of()) } else { "[]" })
         }
         if (!allowed) {
@@ -1205,10 +2095,9 @@ fn accept_http_client(
         } else {
             format_http_response("200 OK", "application/json", "", json_body)
         }
-    } else if (req.method == "GET" && req.path == "/api/overlay/subtitle") {
-        let qtok = parse_query_param(req.query, "token")
+    } else if (req.method == "GET" && (req.path == "/api/overlay/subtitle" || req.path == "/api/overlay/subtitles")) {
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+            let (ok, _vq, _mb, _ep) = check_overlay_read_auth_state(st, req, now_unix)
             let j = if (ok) { std.json.encode(SubtitleResp { text: st.active_subtitle.clone(), visible: st.subtitle_visible }) } else { "" }
             (ok, j)
         }
@@ -1218,9 +2107,8 @@ fn accept_http_client(
             format_http_response("200 OK", "application/json", "", json_body)
         }
     } else if (req.method == "GET" && req.path == "/api/overlay/tts") {
-        let qtok = parse_query_param(req.query, "token")
         let (allowed, json_body) = std.sync.Shared.with_mutex(shared) { mut st =>
-            let ok = check_overlay_auth_v2(st.cookie_key.view_of(), st.overlay_token, req.cookie, qtok, "overlay", now_unix)
+            let (ok, _vq, _mb, _ep) = check_overlay_read_auth_state(st, req, now_unix)
             let j = if (ok) {
                 std.json.encode(NowSpeakingResp {
                     active: st.now_speaking_active
@@ -1359,18 +2247,24 @@ fn pump_ws_clients(
                     let pong = ws_encode_server_frame(10u8, payload.view_of())
                     std.sys.Net.send(cli.fd, pong.view_of()) catch { _ => keep = false }
                 } else if (opcode == 2u8 && cli.kind == 0u8) {
-                    let reply = dispatch_ws_proto_and_cmd(payload.view_of(), shared, cmd_tx)
+                    let reply = dispatch_ws_proto_and_cmd(payload.view_of(), cli.read_only, shared, cmd_tx)
                     let out = ws_encode_server_frame(2u8, reply.view_of())
                     std.sys.Net.send(cli.fd, out.view_of()) catch { _ => keep = false }
                 } else if (opcode == 1u8 && cli.kind == 0u8) {
                     let txt = std.text.from_utf8(payload) catch { _ => "" }
-                    if (txt.contains("\"panic\"")) { let _ = cmd_tx.try_send(.PanicToggle) }
-                    else if (txt.contains("\"mode\"")) { let _ = cmd_tx.try_send(.CycleMode) }
-                    else if (txt.contains("\"skip\"")) { let _ = cmd_tx.try_send(.SkipCurrent) }
-                    else if (txt.contains("\"pause\"")) { let _ = cmd_tx.try_send(.TogglePause) }
-                    let snap = std.sync.Shared.with_mutex(shared) { mut st => std.json.encode(st.api) }
-                    let out = ws_encode_server_frame(1u8, std.bytes.of_str(snap).view_of())
-                    std.sys.Net.send(cli.fd, out.view_of()) catch { _ => keep = false }
+                    if (cli.read_only && (txt.contains("\"panic\"") || txt.contains("\"mode\"") || txt.contains("\"skip\"") || txt.contains("\"pause\""))) {
+                        let err_j = "{\"ok\":false,\"error\":\"unauthorized: overlay session is read-only\"}"
+                        let out = ws_encode_server_frame(1u8, std.bytes.of_str(err_j).view_of())
+                        std.sys.Net.send(cli.fd, out.view_of()) catch { _ => keep = false }
+                    } else {
+                        if (txt.contains("\"panic\"")) { let _ = cmd_tx.try_send(.PanicToggle) }
+                        else if (txt.contains("\"mode\"")) { let _ = cmd_tx.try_send(.CycleMode) }
+                        else if (txt.contains("\"skip\"")) { let _ = cmd_tx.try_send(.SkipCurrent) }
+                        else if (txt.contains("\"pause\"")) { let _ = cmd_tx.try_send(.TogglePause) }
+                        let snap = std.sync.Shared.with_mutex(shared) { mut st => std.json.encode(st.api) }
+                        let out = ws_encode_server_frame(1u8, std.bytes.of_str(snap).view_of())
+                        std.sys.Net.send(cli.fd, out.view_of()) catch { _ => keep = false }
+                    }
                 } else if (opcode == 1u8 && cli.kind == 1u8) {
                     let txt = std.text.from_utf8(payload) catch { _ => "" }
                     let prev_n = cli.sb_sess.dispatched_actions.len()
@@ -1423,6 +2317,12 @@ pub fn run_control_server_bound_with_avatars(
     std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
     let bound_port = std.sys.Net.local_port(listener) catch { _ => port }
     let disp_host = if (trimmed == "0.0.0.0" || trimmed == "*") { "0.0.0.0" } else { ip.text() }
+    let server_ephemeral_key = generate_overlay_cookie_key()
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        st.bind_host = disp_host.clone()
+        st.bind_port = bound_port
+        st.loopback_bound = tc_core_utils.is_loopback_host(disp_host) || tc_core_utils.is_wildcard_host(disp_host)
+    }
     on_status(true, bound_port, "http://${disp_host}:${bound_port}")
 
     let sse_clients: Vec<SseClient> = []
@@ -1438,7 +2338,7 @@ pub fn run_control_server_bound_with_avatars(
         match (move accepted) {
             .Some(cli) => {
                 std.sys.Net.set_nonblocking(cli, false) catch { _ => () }
-                accept_http_client(move cli, shared, avatar_store, cmd_tx, mut sse_clients, mut ws_clients)
+                accept_http_client(move cli, shared, avatar_store, cmd_tx, server_ephemeral_key.view_of(), mut sse_clients, mut ws_clients)
             }
             .None => {
                 loop_ticks += 1u64
@@ -1510,14 +2410,14 @@ fn http_roundtrip(addr: std.sys.SocketAddr, raw_req: str) -> str needs { std.sys
     std.sys.Net.send(fd, std.bytes.of_str(raw_req).view_of()) catch { _ => return "" }
     let buf = std.bytes.Bytes.with_capacity(16384)
     let tmp = std.bytes.Bytes.with_capacity(4096)
-    for _ in 0..8 {
+    for _ in 0..16 {
         tmp.clear()
         let n = std.sys.Net.recv_upto(fd, mut tmp, 4096) catch { _ => 0u64 }
         if (n == 0u64) { break }
         buf.push_bytes(tmp.view_of())
         let cur_s = buf.to_str() catch { _ => "" }
         if (cur_s.contains("text/event-stream")) { break }
-        if (buf.len() >= 65536u64) { break }
+        if (buf.len() >= 131072u64) { break }
     }
     buf.to_str() catch { _ => "" }
 }
@@ -1545,11 +2445,14 @@ fn ws_encode_masked_client_frame(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
     out
 }
 
-test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run, /ws proto, and /sb-ws" {
+test "live control server: tokenless default, #277 split tokens, origin/CSP/sandbox, SVG sanitize, >8KiB body, 413/415/400/403, and /api/actions/*" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Verify tokenless localhost default
+        let def_st = LiveServerState {}
+        assert def_st.overlay_token == ""
+        assert def_st.api_token == ""
+
         let shared = std.sync.Shared.new_mutex(LiveServerState {
-            api_token: "api-secret"
-            overlay_token: "tok-test-99"
             active_subtitle: "Hello OBS"
             subtitle_visible: true
             now_speaking_active: true
@@ -1561,7 +2464,7 @@ test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run,
                 OverlayFeedItem { platform: "twitch", user: "alice", text: "gg!", is_paid: false }
             ]
         })
-        let ch = std.sync.Channel.new<ServerCmd>(16)
+        let ch = std.sync.Channel.new<ServerCmd>(32)
         let sink = ch.sink()
         let stop = std.sync.Atomic.new(false)
         let ready_port = std.sync.Atomic.new(0u64)
@@ -1585,63 +2488,24 @@ test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run,
             assert port > 0u16
             let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
 
-            // 1. /health public
-            let s1 = http_roundtrip(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s1.contains("200 OK") && s1.contains("TownCrier-Blood")
+            // 0. Tokenless localhost works without any token!
+            let s_open_ov = http_roundtrip(addr, "GET /overlay HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert s_open_ov.contains("200 OK") && s_open_ov.contains("TownCrier Unified Overlay")
+            let s_open_api = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert s_open_api.contains("200 OK")
+            // Even in tokenless mode, Origin: null is rejected on /api/* and on plugin GET without capability token!
+            let s_null_api = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\n\r\n")
+            assert s_null_api.contains("403 Forbidden")
+            let s_null_plug_unauth = http_roundtrip(addr, "GET /plugins/com.demo.bar/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\n\r\n")
+            assert s_null_plug_unauth.contains("401 Unauthorized")
 
-            // 2. Evil Origin rejected with 403, missing bearer rejected with 401
-            let s_evil = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n")
-            assert s_evil.contains("403 Forbidden")
-            let s_unauth = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_unauth.contains("401 Unauthorized")
-
-            // 3. Go-compatible GET /api/actions and POST /api/bot/run
-            let s_acts = http_roundtrip(addr, "GET /api/actions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer api-secret\r\n\r\n")
-            assert s_acts.contains("200 OK") && s_acts.contains("Raid Welcome") && s_acts.contains("builtins")
-            let run_body = "{\"action_id\":\"a1\"}"
-            let s_run = http_roundtrip(addr, "POST /api/bot/run HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer api-secret\r\nContent-Length: ${run_body.len()}\r\n\r\n${run_body}")
-            assert s_run.contains("200 OK")
-            assert ch.try_recv() is .Ok(.TriggerAction("a1"))
-
-            // 4. Overlay Path=/ cookie works on /api/overlay/feed, mode gating, SDK & /api/overlay/style
-            let s_uni = http_roundtrip(addr, "GET /overlay?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_uni.contains("200 OK") && s_uni.contains("TownCrier Unified Overlay") && s_uni.contains("Path=/") && !s_uni.contains("Path=/overlay/")
-            let s_chat_blocked = http_roundtrip(addr, "GET /overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_chat_blocked.contains("404 Not Found")
-            let s_chat_emb = http_roundtrip(addr, "GET /overlay/chat?token=tok-test-99&embedded=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_chat_emb.contains("200 OK") && s_chat_emb.contains("--bg-row:")
-            let s_feed = http_roundtrip(addr, "GET /api/overlay/feed HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=tok-test-99\r\n\r\n")
-            assert s_feed.contains("200 OK") && s_feed.contains("alice")
-            let s_tts = http_roundtrip(addr, "GET /overlay/tts?token=tok-test-99&embedded=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_tts.contains("200 OK") && s_tts.contains("Now Speaking")
-            let s_sdk = http_roundtrip(addr, "GET /overlay/assets/sdk.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_sdk.contains("200 OK") && s_sdk.contains("TownCrierOverlay")
-            let s_style_api = http_roundtrip(addr, "GET /api/overlay/style?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_style_api.contains("200 OK") && s_style_api.contains("--tc-accent")
-
-            // 4a. /overlay/preview & /api/overlay/chat preset filtering + likes mode + moderation exclusion + control_api_enabled gate
-            let s_prev = http_roundtrip(addr, "GET /overlay/preview?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_prev.contains("200 OK") && s_prev.contains("Live Overlay Preview") && !s_prev.contains("iframe src=\"/overlay?preview=1&embedded=1&token=")
+            // Enable single master token + plugin widget
+            let master_tok = "api-secret"
+            let ov_tok = derive_overlay_token(master_tok)
+            let pl_tok = derive_plugin_overlay_token(master_tok, "com.demo.bar")
             std.sync.Shared.with_mutex(shared) { mut st =>
-                st.recent_feed.push(OverlayFeedItem { platform: "tiktok", user: "mia", text: "liked x5", event_kind: "like" })
-                st.recent_feed.push(OverlayFeedItem { platform: "twitch", user: "badguy", text: "secret-mod-msg", moderated: true })
-                st.recent_feed.push(OverlayFeedItem { platform: "twitch", user: "heldguy", text: "secret-held-msg", held_for_review: true })
-                st.chat_behavior.tiktok_likes_mode = "ticker"
-                st.tiktok_total_likes = 77u64
-                st.last_like_user = "mia"
-                st.last_like_count = 5
-            }
-            let s_chat_api = http_roundtrip(addr, "GET /api/overlay/chat?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert s_chat_api.contains("200 OK") && s_chat_api.contains("alice") && !s_chat_api.contains("liked x5") && !s_chat_api.contains("secret-mod-msg") && !s_chat_api.contains("secret-held-msg") && s_chat_api.contains("\"tiktok_likes_total\":77")
-            let s_feed_mod = http_roundtrip(addr, "GET /api/overlay/feed?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert !s_feed_mod.contains("secret-mod-msg") && !s_feed_mod.contains("secret-held-msg")
-            std.sync.Shared.with_mutex(shared) { mut st => st.control_api_enabled = false }
-            let s_dis = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer api-secret\r\n\r\n")
-            assert s_dis.contains("404 Not Found")
-            std.sync.Shared.with_mutex(shared) { mut st => st.control_api_enabled = true }
-
-            // 4b. Plugin overlay routes: assets, traversal 400, MIME 403, state, widget-style, SSE, action, media + SVG CSP
-            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.api_token = master_tok.clone()
+                st.overlay_token = ""
                 st.plugin_widgets.push(PluginOverlayWidget {
                     key: "plugin:com.demo.bar:meter"
                     plugin_uuid: "com.demo.bar"
@@ -1658,47 +2522,142 @@ test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run,
                     content_type: "application/octet-stream"
                     body: std.bytes.of_str("nope")
                 })
+                st.plugin_assets_mem.insert("com.demo.bar:icon.svg", PluginOverlayAsset {
+                    content_type: "image/svg+xml"
+                    body: std.bytes.of_str("<svg></svg>")
+                })
                 st.plugin_events_cache.insert("com.demo.bar", [
                     PluginOverlayEventItem { plugin_uuid: "com.demo.bar", event_name: "hype", payload_json: "{\"pct\":42}", seq: 1u64 }
                 ])
             }
-            let p_blk = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/meter.html?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert p_blk.contains("404 Not Found")
-            let p_ok = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/meter.html?token=tok-test-99&embedded=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+
+            // 1. /health public
+            let s1 = http_roundtrip(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert s1.contains("200 OK") && s1.contains("TownCrier-Blood")
+
+            // 2. Origin hardening: evil, file://, prefix spoof localhost.evil.com, Origin: null rejected with 403
+            for bad_o in ["https://evil.example", "file:///etc/passwd", "http://localhost.evil.com", "null"] {
+                let r_bad = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: ${bad_o}\r\n\r\n")
+                assert r_bad.contains("403 Forbidden")
+            }
+
+            // 3. Split token enforcement: read-only overlay token CANNOT invoke Control API or overlay mutations!
+            let s_unauth = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert s_unauth.contains("401 Unauthorized")
+            let s_ro_ctrl = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${ov_tok}\r\n\r\n")
+            assert s_ro_ctrl.contains("401 Unauthorized")
+            let s_ro_style_post = http_roundtrip(addr, "POST /api/overlay/style?token=${ov_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+            assert s_ro_style_post.contains("401 Unauthorized")
+
+            // 4. Control API: GET /api/actions, POST /api/actions/bot, POST /api/actions/plugin + 415/400 enforcement
+            let s_acts = http_roundtrip(addr, "GET /api/actions HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\n\r\n")
+            assert s_acts.contains("200 OK") && s_acts.contains("Raid Welcome") && s_acts.contains("bot_actions")
+            // Missing Content-Type -> 415
+            let s_415 = http_roundtrip(addr, "POST /api/actions/bot HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Length: 16\r\n\r\n{\"action_id\":\"a1\"}")
+            assert s_415.contains("415 Unsupported Media Type")
+            // Trailing JSON garbage -> 400
+            let bad_j = "{\"action_id\":\"a1\"} junk"
+            let s_400 = http_roundtrip(addr, "POST /api/actions/bot HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${bad_j.len()}\r\n\r\n${bad_j}")
+            assert s_400.contains("400 Bad Request")
+            // Valid POST /api/actions/bot & POST /api/actions/plugin
+            let bot_body = "{\"action_id\":\"a1\"}"
+            let s_bot = http_roundtrip(addr, "POST /api/actions/bot HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${bot_body.len()}\r\n\r\n${bot_body}")
+            assert s_bot.contains("200 OK")
+            assert ch.try_recv() is .Ok(.TriggerAction("a1"))
+            let pl_act_body = "{\"plugin_uuid\":\"com.demo.bar\",\"action_id\":\"boost\",\"args\":{\"x\":\"1\"}}"
+            let s_pla = http_roundtrip(addr, "POST /api/actions/plugin HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${pl_act_body.len()}\r\n\r\n${pl_act_body}")
+            assert s_pla.contains("200 OK")
+            assert ch.try_recv() is .Ok(.TriggerPluginAction { .. })
+
+            // 5. Read-only derived overlay token works on /overlay, embeds sandboxed canonical /t/<pl_tok>/ iframe!
+            let s_uni = http_roundtrip(addr, "GET /overlay?token=${ov_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert s_uni.contains("200 OK") && s_uni.contains("TownCrier Unified Overlay") && s_uni.contains("Path=/")
+            assert s_uni.contains("sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\"")
+            assert s_uni.contains("/plugins/com.demo.bar/t/${pl_tok}/overlay/meter.html?widget=meter&embedded=1")
+            let s_style_api = http_roundtrip(addr, "GET /api/overlay/style?token=${ov_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert s_style_api.contains("200 OK") && s_style_api.contains("\"plugin_token\":\"${pl_tok}\"")
+
+            // 6. Plugin canonical 302 redirect strips ?token=, final /t/<tok>/ HTML emits strict CSP + Referrer-Policy!
+            let p_redir = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/meter.html?token=${ov_tok}&embedded=1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert p_redir.contains("302 Found")
+            assert p_redir.contains("Location: /plugins/com.demo.bar/t/${pl_tok}/overlay/meter.html?embedded=1")
+            assert p_redir.contains("Referrer-Policy: no-referrer")
+            let p_ok = http_roundtrip(addr, "GET /plugins/com.demo.bar/t/${pl_tok}/overlay/meter.html?embedded=1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
             assert p_ok.contains("200 OK") && p_ok.contains("meter")
-            let p_trav = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/../secret?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert p_ok.contains("Referrer-Policy: no-referrer")
+            assert p_ok.contains("Content-Security-Policy: sandbox allow-scripts;")
+            assert p_ok.contains("http://127.0.0.1:${port}")
+            assert p_ok.contains("object-src 'none'")
+            assert !p_ok.contains("Set-Cookie:")
+
+            // 7. Invalid explicit plugin token FAILS CLOSED (401) even with valid master Bearer!
+            let p_bad_tok = http_roundtrip(addr, "GET /plugins/com.demo.bar/t/wrongtok/overlay/meter.html?embedded=1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\n\r\n")
+            assert p_bad_tok.contains("401 Unauthorized")
+            let p_bad_qpt = http_roundtrip(addr, "GET /plugins/com.demo.bar/state?plugin_token=wrongtok HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\n\r\n")
+            assert p_bad_qpt.contains("401 Unauthorized")
+
+            // 8. Origin: null ALLOWED on plugin GET ONLY with valid capability token -> ACAO: * (never Allow-Credentials)
+            let p_null_ok = http_roundtrip(addr, "GET /plugins/com.demo.bar/state?plugin_token=${pl_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\n\r\n")
+            assert p_null_ok.contains("200 OK") && p_null_ok.contains("Access-Control-Allow-Origin: *") && !p_null_ok.contains("Access-Control-Allow-Credentials") && !p_null_ok.contains("Set-Cookie:")
+            let p_null_bad = http_roundtrip(addr, "GET /plugins/com.demo.bar/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\n\r\n")
+            assert p_null_bad.contains("401 Unauthorized")
+
+            // 9. Plugin SVG asset emits sandbox; CSP; path traversal 400; MIME 403
+            let p_svg = http_roundtrip(addr, "GET /plugins/com.demo.bar/t/${pl_tok}/overlay/icon.svg HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert p_svg.contains("200 OK") && p_svg.contains("sandbox; default-src 'none'")
+            let p_trav = http_roundtrip(addr, "GET /plugins/com.demo.bar/t/${pl_tok}/overlay/../secret HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
             assert p_trav.contains("400 Bad Request")
-            let p_mime = http_roundtrip(addr, "GET /plugins/com.demo.bar/overlay/bad.bin?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            let p_mime = http_roundtrip(addr, "GET /plugins/com.demo.bar/t/${pl_tok}/overlay/bad.bin HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
             assert p_mime.contains("403 Forbidden")
-            let p_st = http_roundtrip(addr, "GET /plugins/com.demo.bar/state?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert p_st.contains("200 OK") && p_st.contains("\"pct\":42")
-            let p_ws = http_roundtrip(addr, "GET /plugins/com.demo.bar/widget-style?widget=meter&token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert p_ws.contains("200 OK") && p_ws.contains("meter")
-            let p_sse = http_roundtrip(addr, "GET /plugins/com.demo.bar/events?widget=meter&token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert p_sse.contains("event: hype") && p_sse.contains("event: style")
-            let act_body = "{\"widget_id\":\"meter\",\"action_key\":\"reset\",\"values\":{\"a\":1}}"
-            let p_act = http_roundtrip(addr, "POST /plugins/com.demo.bar/action?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${act_body.len()}\r\n\r\n${act_body}")
-            assert p_act.contains("200 OK")
-            assert ch.try_recv() is .Ok(.PluginOverlayAction { .. })
-            let media_body = "{\"widget_id\":\"meter\",\"field_key\":\"icon\",\"filename\":\"logo.svg\",\"data_base64\":\"PHN2Zz48L3N2Zz4=\"}"
-            let p_mup = http_roundtrip(addr, "POST /plugins/com.demo.bar/media?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${media_body.len()}\r\n\r\n${media_body}")
+
+            // 10. Plugin media SVG sanitization + >8KiB body support + 413 oversize + can_mutate_overlay 403!
+            // Dirty SVG with <script> is sanitized on upload
+            let dirty_svg = "<svg><script>alert(1)</script><rect width=\"10\" height=\"10\"/></svg>"
+            let dirty_b64 = std.enc.base64_str(std.bytes.of_str(dirty_svg).view_of(), std.enc.Base64.Standard)
+            let media_body = "{\"widget_id\":\"meter\",\"field_key\":\"icon\",\"filename\":\"logo.svg\",\"data_base64\":\"${dirty_b64}\"}"
+            let p_mup = http_roundtrip(addr, "POST /plugins/com.demo.bar/media HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${media_body.len()}\r\n\r\n${media_body}")
             assert p_mup.contains("200 OK") && p_mup.contains("/plugins/com.demo.bar/media/meter/icon")
-            let p_mget = http_roundtrip(addr, "GET /plugins/com.demo.bar/media/meter/icon?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert p_mget.contains("200 OK") && p_mget.contains("default-src 'none'") && p_mget.contains("<svg></svg>")
-            let p_mdel = http_roundtrip(addr, "DELETE /plugins/com.demo.bar/media/meter/icon?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert p_mdel.contains("200 OK")
-            let p_m404 = http_roundtrip(addr, "GET /plugins/com.demo.bar/media/meter/icon?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert p_m404.contains("404 Not Found")
+            let p_mget = http_roundtrip(addr, "GET /plugins/com.demo.bar/media/meter/icon?plugin_token=${pl_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert p_mget.contains("200 OK") && p_mget.contains("sandbox; default-src 'none'") && !p_mget.contains("script") && p_mget.contains("<rect")
+            // DOCTYPE SVG rejected with 400
+            let dtd_b64 = std.enc.base64_str(std.bytes.of_str("<!DOCTYPE svg><svg></svg>").view_of(), std.enc.Base64.Standard)
+            let dtd_body = "{\"widget_id\":\"meter\",\"field_key\":\"bad\",\"filename\":\"bad.svg\",\"data_base64\":\"${dtd_b64}\"}"
+            let p_dtd = http_roundtrip(addr, "POST /plugins/com.demo.bar/media HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${dtd_body.len()}\r\n\r\n${dtd_body}")
+            assert p_dtd.contains("400 Bad Request")
+            // Large > 16 KiB POST body succeeds (proving 8 KiB recv truncation bug is fixed!)
+            let pad_b = std.bytes.Bytes.with_capacity(14000u64)
+            pad_b.push_str("<svg>")
+            for _ in 0..3000 { pad_b.push_str("<g/>") }
+            pad_b.push_str("</svg>")
+            let big_svg_b64 = std.enc.base64_str(pad_b.view_of(), std.enc.Base64.Standard)
+            let big_body = "{\"widget_id\":\"meter\",\"field_key\":\"big\",\"filename\":\"big.svg\",\"data_base64\":\"${big_svg_b64}\"}"
+            assert big_body.len() > 16000u64
+            let p_big = http_roundtrip(addr, "POST /plugins/com.demo.bar/media HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${big_body.len()}\r\n\r\n${big_body}")
+            assert p_big.contains("200 OK")
+            // Multipart/form-data upload also works and sanitizes SVG
+            let bnd = "tcbound99"
+            let mp_body = "--${bnd}\r\nContent-Disposition: form-data; name=\"widget_id\"\r\n\r\nmeter\r\n--${bnd}\r\nContent-Disposition: form-data; name=\"field_key\"\r\n\r\nmpicon\r\n--${bnd}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mp.svg\"\r\nContent-Type: image/svg+xml\r\n\r\n<svg><script>x()</script><circle r=\"4\"/></svg>\r\n--${bnd}--\r\n"
+            let p_mp = http_roundtrip(addr, "POST /plugins/com.demo.bar/media HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: multipart/form-data; boundary=${bnd}\r\nContent-Length: ${mp_body.len()}\r\n\r\n${mp_body}")
+            assert p_mp.contains("200 OK") && p_mp.contains("/plugins/com.demo.bar/media/meter/mpicon")
+            let p_mp_get = http_roundtrip(addr, "GET /plugins/com.demo.bar/media/meter/mpicon?plugin_token=${pl_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert p_mp_get.contains("200 OK") && !p_mp_get.contains("script") && p_mp_get.contains("<circle r=\"4\"")
+            // Oversize Content-Length > 1 MiB on /api/overlay/style -> 413 Payload Too Large
+            let s_413 = http_roundtrip(addr, "POST /api/overlay/style HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\n\r\n{}")
+            assert s_413.contains("413 Payload Too Large")
+            // can_mutate_overlay gate: disable both control_api_enabled and overlay_designer_enabled -> 403
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.control_api_enabled = false
+                st.overlay_designer_enabled = false
+            }
+            let s_mut_403 = http_roundtrip(addr, "POST /api/overlay/style HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+            assert s_mut_403.contains("403 Forbidden")
+            std.sync.Shared.with_mutex(shared) { mut st => st.control_api_enabled = true }
 
-            // 5. SSE /api/overlay/stream returns text/event-stream immediately
-            let sse_txt = http_roundtrip(addr, "GET /api/overlay/stream?token=tok-test-99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert sse_txt.contains("text/event-stream") && sse_txt.contains("event: state")
-
-            // 6. WebSocket /ws binary Protobuf GetState roundtrip
+            // 11. WebSocket /ws binary Protobuf: master succeeds, read-only overlay token allowed for GetState but rejected for Panic
             let ws_ok = try {
                 let ws_fd = std.sys.Net.connect(addr, .None)?
                 defer { std.sys.Net.close_quiet(move ws_fd) }
-                let ws_req = "GET /ws?token=api-secret HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                let ws_req = "GET /ws?token=${master_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
                 std.sys.Net.send(ws_fd, std.bytes.of_str(ws_req).view_of())?
                 let hs_buf = std.bytes.Bytes.with_capacity(1024)
                 let _ = std.sys.Net.recv_upto(ws_fd, mut hs_buf, 1024)?
@@ -1711,11 +2670,27 @@ test "live control server: auth, origin guard, Path=/ cookie, SSE, /api/bot/run,
             } catch { _ => false }
             assert ws_ok
 
-            // 7. WebSocket /sb-ws sends Hello and responds to GetInfo
+            let ws_ro_blocked = try {
+                let ws_fd = std.sys.Net.connect(addr, .None)?
+                defer { std.sys.Net.close_quiet(move ws_fd) }
+                let ws_req = "GET /ws?token=${ov_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                std.sys.Net.send(ws_fd, std.bytes.of_str(ws_req).view_of())?
+                let hs_buf = std.bytes.Bytes.with_capacity(1024)
+                let _ = std.sys.Net.recv_upto(ws_fd, mut hs_buf, 1024)?
+                let p_req = tc_proto.ClientEnvelope.encode(tc_proto.ClientEnvelope { request_id: "ws2", command: .Panic(.Mute) })
+                let f_req = ws_encode_masked_client_frame(2u8, p_req.view_of())
+                std.sys.Net.send(ws_fd, f_req.view_of())?
+                let r_buf = std.bytes.Bytes.with_capacity(1024)
+                let _ = std.sys.Net.recv_upto(ws_fd, mut r_buf, 1024)?
+                std.text.from_utf8_lossy(r_buf.view_of()).contains("read-only")
+            } catch { _ => false }
+            assert ws_ro_blocked
+
+            // 12. WebSocket /sb-ws sends Hello and responds to GetInfo
             let sb_ok = try {
                 let sb_fd = std.sys.Net.connect(addr, .None)?
                 defer { std.sys.Net.close_quiet(move sb_fd) }
-                let sb_req = "GET /sb-ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                let sb_req = "GET /sb-ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
                 std.sys.Net.send(sb_fd, std.bytes.of_str(sb_req).view_of())?
                 let sb_hs = std.bytes.Bytes.with_capacity(2048)
                 let _ = std.sys.Net.recv_upto(sb_fd, mut sb_hs, 2048)?
@@ -1785,7 +2760,7 @@ test "live control server: encrypted overlay cookie, /api/overlay/avatar ETag/30
             let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
 
             // 1. /overlay?token=... sets encrypted cookie (must NOT contain raw token)
-            let ov = http_roundtrip(addr, "GET /overlay?token=tok-enc-1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            let ov = http_roundtrip(addr, "GET /overlay?token=tok-enc-1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
             assert ov.contains("200 OK") && ov.contains("Set-Cookie: tc_overlay_token=") && !ov.contains("tc_overlay_token=tok-enc-1")
             let cookie_val = ""
             for ln in ov.split("\r\n") {
@@ -1799,15 +2774,15 @@ test "live control server: encrypted overlay cookie, /api/overlay/avatar ETag/30
             assert !cookie_val.is_empty()
 
             // 2. Encrypted cookie authenticates /api/overlay/avatar (200 OK + ETag + 304 Not Modified)
-            let (av_ok, av_body_len) = http_roundtrip_head(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
+            let (av_ok, av_body_len) = http_roundtrip_head(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
             assert av_ok.contains("200 OK") && av_ok.contains("image/png") && av_ok.contains("ETag: ${th_e.etag}") && av_body_len > 0u64
-            let av_304 = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=${cookie_val}\r\nIf-None-Match: ${th_e.etag}\r\n\r\n")
+            let av_304 = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=${cookie_val}\r\nIf-None-Match: ${th_e.etag}\r\n\r\n")
             assert av_304.contains("304 Not Modified")
-            let av_404 = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=nobody&size=thumb HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
+            let av_404 = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=nobody&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
             assert av_404.contains("404 Not Found")
 
             // 3. Raw plaintext token cookie is rejected when cookie_key is active
-            let raw_bad = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=tok-enc-1\r\n\r\n")
+            let raw_bad = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=tok-enc-1\r\n\r\n")
             assert raw_bad.contains("403 Forbidden")
 
             // 4. Token/key rotation invalidates old encrypted cookie immediately
@@ -1816,7 +2791,7 @@ test "live control server: encrypted overlay cookie, /api/overlay/avatar ETag/30
                 st.overlay_token = "tok-enc-2"
                 rotate_auth_epoch(mut st, key1)
             }
-            let after_rot = http_roundtrip(addr, "GET /api/overlay/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
+            let after_rot = http_roundtrip(addr, "GET /api/overlay/chat HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=${cookie_val}\r\n\r\n")
             assert after_rot.contains("403 Forbidden")
 
             stop.store(true, .Release)

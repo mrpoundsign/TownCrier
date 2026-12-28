@@ -6,6 +6,7 @@ namespace tc_tls
 
 shareable extern service TlsSys {
     fn connect(@ptr host: [u8], host_len: i32, port: u16, timeout_ms: i32) -> i64 = "tc_tls_connect"
+    fn connect_checked(@ptr host: [u8], host_len: i32, port: u16, timeout_ms: i32, block_private: i32) -> i64 = "tc_tls_connect_checked"
     fn write(handle: i64, @ptr data: [u8], len: i32) -> i32 = "tc_tls_write"
     fn read_raw(handle: i64, @ptr mut dst: [u8], cap: i32, timeout_ms: i32) -> i32 = "tc_tls_read"
     fn close(handle: i64) = "tc_tls_close"
@@ -38,6 +39,15 @@ pub fn last_error_str() -> str needs { TlsSys } {
 pub fn TlsStream.connect(host: str, port: u16, timeout_ms: i32) -> Result<TlsStream, str> needs { TlsSys } {
     let hb = std.bytes.of_str(host)
     let h = TlsSys.connect(hb.view_of(), hb.len().to_i32(), port, timeout_ms)
+    if (h <= 0) {
+        return .Err(last_error_str())
+    }
+    .Ok(TlsStream { handle: h })
+}
+
+pub fn TlsStream.connect_public(host: str, port: u16, timeout_ms: i32) -> Result<TlsStream, str> needs { TlsSys } {
+    let hb = std.bytes.of_str(host)
+    let h = TlsSys.connect_checked(hb.view_of(), hb.len().to_i32(), port, timeout_ms, 1)
     if (h <= 0) {
         return .Err(last_error_str())
     }

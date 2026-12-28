@@ -906,23 +906,27 @@ pub fn resolve_active_preset(presets: [LiveLogPreset], target_id: str) -> LiveLo
 
 pub fn feed_item_matches_preset(item: OverlayFeedItem, preset: LiveLogPreset) -> bool {
     if (preset.hide_bots && item.is_bot) { return false }
+    let ek = std.text.ascii_lower_str(item.event_kind.trim())
+    let is_stt = ek == "stt" || ek == "voice"
+    let et = std.text.ascii_lower_str(preset.event_type.trim())
+    let allow_stt = preset.show_stt || et == "voice (stt)" || et == "stt"
     let plat_f = std.text.ascii_lower_str(preset.platform.trim())
     if (!plat_f.is_empty() && plat_f != "all" && plat_f != "all platforms") {
         if (std.text.ascii_lower_str(item.platform.trim()) != plat_f) {
-            return false
+            // Matching Go EntryMatchesFilter: STT entries bypass platform filter when ShowSTT or KindFilter=="stt"
+            if (!is_stt || !allow_stt) {
+                return false
+            }
         }
     }
-    let ek = std.text.ascii_lower_str(item.event_kind.trim())
-    let is_stt = ek == "stt" || ek == "voice"
-    if (is_stt && !preset.show_stt && std.text.ascii_lower_str(preset.event_type.trim()) != "voice (stt)") {
+    if (is_stt && !allow_stt) {
         return false
     }
-    let et = std.text.ascii_lower_str(preset.event_type.trim())
     if (!et.is_empty() && et != "all types" && et != "all") {
         let is_chat = ek.is_empty() || ek == "chat" || ek == "message"
-        if (et == "chat only") {
-            if (!is_chat) { return false }
-        } else if (et == "alerts only") {
+        if (et == "chat only" || et == "chat" || et == "message") {
+            if (!is_chat && !(preset.show_stt && is_stt)) { return false }
+        } else if (et == "alerts only" || et == "alerts") {
             if (is_chat || is_stt || ek == "moderation") { return false }
         } else if (et == "follows") {
             if (ek != "follow") { return false }
@@ -936,7 +940,7 @@ pub fn feed_item_matches_preset(item: OverlayFeedItem, preset: LiveLogPreset) ->
             if (ek != "redemption") { return false }
         } else if (et == "moderation") {
             if (ek != "moderation") { return false }
-        } else if (et == "voice (stt)") {
+        } else if (et == "voice (stt)" || et == "stt") {
             if (!is_stt) { return false }
         }
     }
@@ -978,6 +982,15 @@ test "live log preset filtering and ChatOverlayBehavior JSON round-trip" {
     assert feed_item_matches_preset(sub_it, p_tw)
     assert !feed_item_matches_preset(bot_it, p_tw)
     assert !feed_item_matches_preset(yt_it, p_tw)
+
+    // STT rows bypass platform filter when show_stt=true or event_type=="Voice (STT)", and pass "Chat Only" when show_stt=true
+    let stt_it = OverlayFeedItem { platform: "stt", user: "Mic", text: "hello chat", event_kind: "stt" }
+    let p_tw_stt = LiveLogPreset { id: "tw-chat-stt", platform: "twitch", event_type: "Chat Only", show_stt: true }
+    let p_tw_nostt = LiveLogPreset { id: "tw-chat-nostt", platform: "twitch", event_type: "Chat Only", show_stt: false }
+    let p_tw_voice = LiveLogPreset { id: "tw-voice", platform: "twitch", event_type: "Voice (STT)", show_stt: false }
+    assert feed_item_matches_preset(stt_it, p_tw_stt)
+    assert !feed_item_matches_preset(stt_it, p_tw_nostt)
+    assert feed_item_matches_preset(stt_it, p_tw_voice)
 
     let beh = ChatOverlayBehavior {
         preset_id: "tw-subs"
