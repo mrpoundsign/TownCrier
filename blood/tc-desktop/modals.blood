@@ -1,12 +1,318 @@
 namespace tc_desktop
 
-// Obsidian Slate modals (Quick Jump, Viewer Mod, New Bot Action, Template Help, About)
-// and floating toast notification — built exclusively on tc_kit.
+// Obsidian Slate modals (Quick Jump, Viewer Mod, New Bot Action, Curated Plugin Browser,
+// Typed Bot Step Editor, Bot Test Run Results, Upgraded Template Help, Color Picker,
+// Live Log Preset Editor, About) and floating toast notification — built exclusively on tc_kit.
+
+fn curated_matches_category(rel: tc_pluginhost.CuratedRelease, cat: str) -> bool {
+    let c = std.text.ascii_lower_str(cat.trim())
+    if (c.is_empty() || c == "all") { return true }
+    let hay = std.text.ascii_lower_str("${rel.name} ${rel.description} ${rel.uuid} ${rel.author}")
+    match (c) {
+        "overlays" => hay.contains("overlay") || hay.contains("widget") || hay.contains("hud") || hay.contains("meter") || hay.contains("bar") || hay.contains("ticker") || hay.contains("chat")
+        "alerts" => hay.contains("alert") || hay.contains("sound") || hay.contains("tts") || hay.contains("cheer") || hay.contains("sub") || hay.contains("raid") || hay.contains("gift") || hay.contains("greet")
+        "tools" => hay.contains("tool") || hay.contains("util") || hay.contains("mod") || hay.contains("bot") || hay.contains("timer") || hay.contains("queue") || hay.contains("poll") || hay.contains("counter") || hay.contains("dj") || hay.contains("music")
+        "integrations" => hay.contains("obs") || hay.contains("discord") || hay.contains("spotify") || hay.contains("deck") || hay.contains("api") || hay.contains("bridge") || hay.contains("sync") || hay.contains("sidecar") || hay.contains("c#") || hay.contains("roslyn") || hay.contains("crowddj") || hay.contains("poundcontrol") || !rel.is_wasm()
+        _ => hay.contains(c)
+    }
+}
+
+fn curated_matches_query(rel: tc_pluginhost.CuratedRelease, q_low: str) -> bool {
+    if (q_low.is_empty()) { return true }
+    std.text.ascii_lower_str(rel.name).contains(q_low) ||
+        std.text.ascii_lower_str(rel.description).contains(q_low) ||
+        std.text.ascii_lower_str(rel.author).contains(q_low) ||
+        std.text.ascii_lower_str(rel.uuid).contains(q_low) ||
+        std.text.ascii_lower_str(rel.platform).contains(q_low)
+}
+
+fn find_installed_plugin_version(s: DesktopState, uuid: str) -> Option<str> {
+    let target = uuid.trim()
+    if (target.is_empty()) { return .None }
+    for dp in s.discovered_plugins {
+        if (dp.id.trim() == target) {
+            return .Some(dp.version.clone())
+        }
+    }
+    .None
+}
+
+fn normalize_step_editor_kind(raw: str) -> str {
+    match (std.text.ascii_lower_str(raw.trim())) {
+        "speak" => "speak_tts"
+        "sound" => "play_sound"
+        "chat" => "send_chat"
+        "http" => "http_request"
+        "if_else" => "if_condition"
+        "while" => "loop"
+        "foreach" => "loop"
+        "repeat" => "loop"
+        "comment" => "log"
+        other => if (other.is_empty()) { "speak_tts" } else { other }
+    }
+}
+
+fn step_editor_field_meta(kind: str) -> (str, str, str, str, str, str, str) {
+    match (normalize_step_editor_kind(kind)) {
+        "speak_tts" => (
+            "Synthesizes text with TownCrier neural TTS using live %var% and $$math(...)$$ interpolation.",
+            "Voice ID (Target)", "e.g. af_heart, bm_george (blank = global default)",
+            "Spoken Message (Text)", "e.g. Welcome %user% to the stream!",
+            "Speed / Pitch Override (Value)", "Optional (e.g. 1.0 or +2st)",
+        )
+        "play_sound" => (
+            "Plays a built-in DSP preset chime or local audio asset through the configured output device.",
+            "Sound Preset / File Path (Target)", "e.g. gentle_chime, soft_bell, or path/to/clip.wav",
+            "Description / Notes (Text)", "Optional label for execution trace",
+            "Volume Gain (Value)", "e.g. 1.0 (0.0 to 2.0)",
+        )
+        "send_chat" => (
+            "Sends an outbound chat message to a connected streaming platform channel.",
+            "Target Platform (Target)", "twitch, youtube, kick, or all",
+            "Chat Message (Text)", "e.g. Shoutout to %arg0%! Check out their channel!",
+            "Announcement Color (Value)", "Optional: primary, blue, green, orange, purple",
+        )
+        "set_var" => (
+            "Creates or updates a persistent variable usable via %name% in subsequent steps and alerts.",
+            "Variable Name (Target)", "e.g. hype_count (without % signs)",
+            "Scope (Text)", "global, session, action, or user",
+            "Assigned Value / $$math(...)$$ (Value)", "e.g. $$math(%hype_count% + 1)$$",
+        )
+        "obs_scene" => (
+            "Switches the active OBS Studio scene over OBS WebSocket v5.",
+            "OBS Scene Name (Target)", "e.g. Live Fullscreen, Gaming, BRB",
+            "Transition Override (Text)", "Optional OBS transition name",
+            "Target Mode (Value)", "program (default) or preview",
+        )
+        "obs_mute" => (
+            "Mutes, unmutes, or toggles an OBS Studio audio input source.",
+            "OBS Audio Input Name (Target)", "e.g. GoXLR Mic, Desktop Audio, TownCrier TTS",
+            "Note (Text)", "Optional trace note",
+            "Mute State (Value)", "true (mute), false (unmute), or toggle",
+        )
+        "obs_source_visibility" => (
+            "Shows, hides, or toggles a scene item inside an OBS Studio scene.",
+            "Source / Scene Item Name (Target)", "e.g. Webcam, Raid Banner",
+            "Scene Name (Text)", "Blank = current active OBS scene",
+            "Visibility State (Value)", "show, hide, or toggle",
+        )
+        "obs_filter" => (
+            "Enables, disables, or toggles a filter attached to an OBS Studio source.",
+            "OBS Source Name (Target)", "e.g. Webcam, Gameplay Capture",
+            "Filter Name (Text)", "e.g. Blur, Color Correction",
+            "Filter State (Value)", "enable, disable, or toggle",
+        )
+        "obs_zoom" => (
+            "Zooms an OBS scene item around its baseline transform (factor 1.0 restores baseline).",
+            "Source / Scene Item Name (Target)", "e.g. Webcam, Gameplay Capture",
+            "Scene Name (Text)", "Blank = current active OBS scene",
+            "Zoom Factor (Value)", "e.g. 1.5 (use 1.0 to reset)",
+        )
+        "http_request" => (
+            "Performs an SSRF-checked HTTP/HTTPS request via Netguard and populates %httpStatus% / %httpResponse%.",
+            "Request URL (Target)", "https://api.example.com/webhook",
+            "Request Body / Headers (Text)", "Optional JSON body or header notes",
+            "HTTP Method (Value)", "GET or POST",
+        )
+        "delay" => (
+            "Pauses action execution on the worker queue for the specified duration in milliseconds.",
+            "Delay Label (Target)", "Optional label (e.g. Wait for chime)",
+            "Notes (Text)", "Optional trace description",
+            "Duration in ms (Value)", "e.g. 1500",
+        )
+        "if_condition" => (
+            "Evaluates a conditional comparison between two template values.",
+            "Left Operand / %var% (Target)", "e.g. %months% or %platform%",
+            "Operator (Text)", "==, !=, >, >=, <, <=, contains",
+            "Right Comparison Value (Value)", "e.g. 6 or twitch",
+        )
+        "loop" => (
+            "Repeats nested steps up to a safe iteration limit (capped at 250 iterations).",
+            "Loop Variable Name (Target)", "e.g. item or idx",
+            "Collection / Condition (Text)", "e.g. %queue_items% or while expression",
+            "Iteration Count / Limit (Value)", "e.g. 5",
+        )
+        "run_action" => (
+            "Invokes another Bot Action by ID or name with recursion depth protection.",
+            "Target Action ID or Name (Target)", "e.g. shoutout or raid_alert",
+            "Arguments to Pass (Text)", "e.g. %rawInput%",
+            "Execution Mode (Value)", "inline (default) or async",
+        )
+        "plugin_action" => (
+            "Dispatches a custom action RPC to a running WASM or Native TCRP plugin.",
+            "Plugin Action ID (Target)", "e.g. crowddj:skip_track",
+            "JSON Arguments (Text)", "e.g. {\"user\":\"%user%\"}",
+            "Timeout ms (Value)", "e.g. 5000",
+        )
+        _ => (
+            "Writes a diagnostic message to the Bot execution trace without external side effects.",
+            "Log Tag / Level (Target)", "info, warn, or debug",
+            "Log Message (Text)", "e.g. Action triggered by %user% (%platform%)",
+            "Extra Metadata (Value)", "Optional value",
+        )
+    }
+}
+
+fn format_trace_ms(ms: i64) -> str {
+    if (ms <= 0) {
+        "<1ms"
+    } else if (ms < 1000) {
+        "${ms}ms"
+    } else {
+        let secs = ms / 1000
+        let rem = (ms % 1000) / 100
+        "${secs}.${rem}s"
+    }
+}
+
+fn step_status_badge(mut v: ui.View<DesktopMsg>, key: str, st: tc_bot.StepStatus) {
+    let (lbl, bg, fg, bd) = match (st) {
+        .Ok => ("OK", tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
+        .Skipped => ("SKIPPED", tc_kit.inset(), tc_kit.muted(), tc_kit.border())
+        .Warning => ("WARN", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+        .Error => ("ERROR", tc_kit.red_bg(), tc_kit.red(), tc_kit.red_dark())
+        .Break => ("BREAK", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+    }
+    tc_kit.badge(mut v, key, lbl, bg, fg, .Some(bd), false)
+}
+
+fn var_scope_badge(mut v: ui.View<DesktopMsg>, key: str, scope: str) {
+    let lbl = tc_bot.trace_scope_label(scope)
+    let (bg, fg, bd) = match (lbl) {
+        "global" => (tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+        "session" => (tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+        "action" => (tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
+        "user" => (tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
+        _ => (tc_kit.inset(), tc_kit.text_secondary(), tc_kit.border_strong())
+    }
+    tc_kit.badge(mut v, key, lbl, bg, fg, .Some(bd), false)
+}
+
+fn draw_step_trace_node(
+    mut v: ui.View<DesktopMsg>,
+    key_prefix: str,
+    root_action_name: str,
+    node: tc_bot.StepTrace,
+    depth: u64,
+) {
+    let eff_depth = std.num.min<u64>(std.num.max<u64>(depth, node.depth), 4u64)
+    let indent_pt = eff_depth.to_f32() * 18.0
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let mono_st = tc_kit.st_mono_muted(mut v)
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: indent_pt, top: 0.0, right: 0.0, bottom: 0.0 }
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(tc_kit.inset())
+        border_w: 1.0
+        border: .Some(if (node.status == .Error) { tc_kit.red_dark() } else { tc_kit.border_subtle() })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let title_part = if (!node.summary.trim().is_empty()) {
+        node.summary.trim()
+    } else if (!node.kind.trim().is_empty()) {
+        node.kind.trim()
+    } else {
+        "Step"
+    }
+    let heading = if (!node.action_name.trim().is_empty() && eff_depth > 0u64 && node.action_name != root_action_name) {
+        "#${node.index} · [${node.action_name}] ${title_part}"
+    } else {
+        "#${node.index} · ${title_part}"
+    }
+    v.col(key_prefix, ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        v.col("ind", ui.Box.col(0.0).with_w(.Fill).with_h(.Hug).with_style(wrap_st)) { mut v =>
+            v.col("box", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug).with_style(row_st)) { mut v =>
+                v.row("top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    step_status_badge(mut v, "sb", node.status)
+                    if (!node.kind.trim().is_empty()) {
+                        tc_kit.badge(mut v, "kb", node.kind, tc_kit.surface(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
+                    }
+                    v.text("tt", heading, body_st)
+                    v.space()
+                    v.text("dur", format_trace_ms(node.duration_ms), mono_st)
+                }
+                if (!node.detail.trim().is_empty()) {
+                    v.text("det", tc_bot.truncate_trace_detail(node.detail, 180u64), muted_st)
+                }
+            }
+        }
+        if (depth < 8u64 && node.children.len() > 0u64) {
+            for ci in 0..node.children.len() {
+                draw_step_trace_node(mut v, "${key_prefix}_c${ci}", root_action_name, node.children[ci], depth + 1u64)
+            }
+        }
+    }
+}
+
+fn draw_template_var_row(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    token: str,
+    desc: str,
+    sample: str,
+) {
+    let cols: [ui.GridTrack; 3] = [
+        ui.GridTrack.Fixed { pt: 132.0 }
+        ui.GridTrack.fr(1.0)
+        ui.GridTrack.Fixed { pt: 175.0 }
+    ]
+    let row_st = v.style(ui.Style {
+        bg: .Some(tc_kit.inset())
+        border_w: 1.0
+        border: .Some(tc_kit.border_subtle())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let body_st = tc_kit.st_body(mut v)
+    let mono_st = tc_kit.st_mono_muted(mut v)
+    v.grid(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }, cols) { mut v =>
+        v.row("tk_w", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.badge(mut v, "tk", token, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+        }
+        v.text("ds", desc, body_st)
+        v.text("sm", sample, mono_st)
+    }
+}
+
+fn render_twitch_resub_preview(s: DesktopState) -> (str, str) {
+    let raw_tpl = if (s.platforms.len() > 0u64 && !s.platforms[0].tpl_sub.trim().is_empty()) {
+        s.platforms[0].tpl_sub.trim()
+    } else {
+        "Thank you %user% for %months% months on %platform%! ($$math(%months% * 100)$$ hype pts) %message%"
+    }
+    let norm = raw_tpl
+        .replace("{user}", "%user%")
+        .replace("{platform}", "%platform%")
+        .replace("{months}", "%months%")
+        .replace("{amount}", "%amount%")
+        .replace("{message}", "%message%")
+    let ctx = tc_bot.TemplateContext {}
+    ctx.args.insert("user", "TheRealPixelKnight_TTV")
+    ctx.args.insert("platform", "twitch")
+    ctx.args.insert("months", "12")
+    ctx.args.insert("amount", "500")
+    ctx.args.insert("message", "12 months hype! Best community on Twitch!")
+    ctx.args.insert("arg0", "PixelKnight")
+    ctx.args.insert("input0", "PixelKnight")
+    ctx.args.insert("rawInput", "PixelKnight check out their stream!")
+    for k in s.session.bot_engine.global_vars.keys_view() {
+        if (s.session.bot_engine.global_vars.lookup(k) is .Some(val)) {
+            ctx.global_vars.insert(k.clone(), val.clone())
+        }
+    }
+    let rendered = tc_bot.render_template(norm, mut ctx)
+    (raw_tpl, rendered)
+}
 
 pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
+    let h2_st = tc_kit.st_h2(mut v)
     let muted_st = tc_kit.st_muted(mut v)
     let accent_st = tc_kit.st_accent(mut v)
+    let mono_st = tc_kit.st_mono_muted(mut v)
 
     let vw_open = s.editing_viewer_idx is .Some(_)
     tc_kit.modal(mut v, "dlg_viewer", vw_open, "Viewer Voice & Moderation", 440.0, .CloseViewerModal) { mut v =>
@@ -64,6 +370,270 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
     }
 
+    // Curated Plugin Browser Modal (Ed25519 Signed Remote Catalog)
+    tc_kit.modal(mut v, "dlg_curated", s.curated_browser_open, "Curated Plugin Browser", 740.0, .CloseCuratedBrowser) { mut v =>
+        let q_low = std.text.ascii_lower_str(s.curated_search.trim())
+        let matched: Vec<u64> = []
+        for i in 0..s.curated_plugins.len() {
+            let rel = s.curated_plugins[i]
+            if (curated_matches_category(rel, s.curated_category) && curated_matches_query(rel, q_low)) {
+                matched.push(i)
+            }
+        }
+        v.row("cur_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.badge(mut v, "cur_sig", "Ed25519 Signed Catalog", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+            tc_kit.badge(mut v, "cur_sha", "SHA-256 Verified", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+            v.space()
+            tc_kit.btn(mut v, "cur_ref", if (s.curated_loading) { "Refreshing..." } else { "Refresh" }, .Secondary, .Some(.Refresh), false, .RefreshCuratedCatalog)
+            tc_kit.btn(mut v, "cur_cls", "Close", .Ghost, .Some(.X), false, .CloseCuratedBrowser)
+        }
+        tc_kit.search_bar_with_count(
+            mut v, "cur_search", "Search plugins by name, author, or description...",
+            s.curated_search, "${matched.len()}/${s.curated_plugins.len()}",
+        ) { move q => DesktopMsg.SetCuratedSearch(q) }
+        let cur_cat = std.text.ascii_lower_str(s.curated_category.trim())
+        let cats: [(str, str); 5] = [
+            ("all", "All"), ("overlays", "Overlays"), ("alerts", "Alerts"), ("tools", "Tools"), ("integrations", "Integrations")
+        ]
+        v.row("cur_cats", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            for ci in 0..5u64 {
+                let (ckey, clbl) = cats[ci]
+                let active = (cur_cat.is_empty() && ckey == "all") || cur_cat == ckey
+                tc_kit.btn(mut v, "cat_${ckey}", clbl, .SubTab, .None, active, .SetCuratedCategory(ckey.clone()))
+            }
+        }
+        if (s.curated_loading) {
+            tc_kit.callout(mut v, "cur_load", false, "Loading signed curated plugin catalog and verifying Ed25519 signature...")
+        }
+        if (!s.curated_error.trim().is_empty()) {
+            tc_kit.callout(mut v, "cur_err", true, "Catalog error: ${s.curated_error}")
+        } else if (!s.curated_status.trim().is_empty() && !s.curated_loading) {
+            tc_kit.callout(mut v, "cur_st", false, s.curated_status)
+        }
+        v.scroll("cur_sc", ui.Box.col(8.0).with_w(.Fill).with_h(.Fixed { pt: 340.0 })) { mut v =>
+            if (matched.len() == 0u64) {
+                if (s.curated_plugins.len() == 0u64) {
+                    tc_kit.empty_state_action(
+                        mut v, "cur_empty", .Plug, "No Curated Plugins Available",
+                        "Click Refresh to fetch the Ed25519-signed catalog of verified WASM and native plugins.",
+                        "Refresh Catalog", .RefreshCuratedCatalog,
+                    )
+                } else {
+                    tc_kit.empty_state(
+                        mut v, "cur_nomatch", .Search, "No Matching Plugins",
+                        "Try another search term or switch back to the All category.",
+                    )
+                }
+            } else {
+                for orig_idx in matched {
+                    let rel = s.curated_plugins[orig_idx]
+                    let is_wasm = rel.is_wasm()
+                    let is_installing = !s.curated_installing_id.is_empty() && s.curated_installing_id == rel.uuid
+                    let inst_ver = find_installed_plugin_version(s, rel.uuid)
+                    let act_state = tc_pluginhost.curated_action_state(rel, inst_ver)
+                    let (btn_lbl, btn_kind, btn_icon) = if (is_installing) {
+                        ("Installing...", tc_kit.BtnKind.Secondary, tc_kit.IconKind.Refresh)
+                    } else {
+                        match (act_state) {
+                            .Installed => ("Installed", tc_kit.BtnKind.Secondary, tc_kit.IconKind.Check)
+                            .Update => ("Update", tc_kit.BtnKind.Primary, tc_kit.IconKind.Refresh)
+                            .Reinstall => ("Reinstall", tc_kit.BtnKind.Secondary, tc_kit.IconKind.Refresh)
+                            .Install => ("Install", tc_kit.BtnKind.Primary, tc_kit.IconKind.Plus)
+                        }
+                    }
+                    tc_kit.well(mut v, "cur_${orig_idx}", .Fill, 6.0) { mut v =>
+                        v.row("top", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            let ic_st = v.style(ui.Style {
+                                bg: .Some(if (is_wasm) { tc_kit.sky_tint() } else { tc_kit.amber_bg() })
+                                border_w: 1.0
+                                border: .Some(if (is_wasm) { tc_kit.sky_deep() } else { tc_kit.amber_border() })
+                                radius: 8.0
+                                pad: ui.Insets.all(8.0)
+                            })
+                            v.row("ico", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_justify(.Center).with_style(ic_st)) { mut v =>
+                                tc_kit.draw_icon(mut v, "i", if (is_wasm) { .Layers } else { .Terminal }, 18.0, if (is_wasm) { tc_kit.sky() } else { tc_kit.amber() })
+                            }
+                            v.col("meta", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                                v.row("nm_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    v.text("nm", rel.name, h2_st)
+                                    v.text("ver", "v${rel.version}", mono_st)
+                                    if (!rel.author.trim().is_empty()) {
+                                        v.text("au", "by ${rel.author}", muted_st)
+                                    }
+                                }
+                                v.row("bdg_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    if (is_wasm) {
+                                        tc_kit.badge(mut v, "rt", "WASM · Sandboxed", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                                    } else {
+                                        let pl_tag = if (rel.platform.trim().is_empty()) { "Native" } else { "Native · ${rel.platform}" }
+                                        tc_kit.badge(mut v, "rt", "${pl_tag} · Unsandboxed", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), false)
+                                    }
+                                    tc_kit.badge(mut v, "ed", "Ed25519 Verified", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), false)
+                                    if (act_state == .Installed) {
+                                        tc_kit.badge(mut v, "ins", "Installed", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                                    } else if (act_state == .Update) {
+                                        tc_kit.badge(mut v, "upd", "Update Available", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                                    }
+                                }
+                                if (!rel.description.trim().is_empty()) {
+                                    v.text("desc", rel.description, tc_kit.st_secondary(mut v))
+                                }
+                                v.row("sub", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    v.text("uid", rel.uuid, muted_st)
+                                    if (!rel.homepage.trim().is_empty()) {
+                                        tc_kit.link(mut v, "hp", "Homepage ↗", .OpenUrlExternal(rel.homepage.clone()))
+                                    }
+                                }
+                            }
+                            tc_kit.btn(mut v, "inst_btn", btn_lbl, btn_kind, .Some(btn_icon), false, .InstallCuratedPlugin(orig_idx))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Typed Bot Step Editor Modal (Add / Edit Sub-Action Step)
+    let se_title = match (s.step_editor_idx) {
+        .Some(si) => "Edit Sub-Action Step #${si + 1}"
+        .None => "Add Sub-Action Step"
+    }
+    tc_kit.modal(mut v, "dlg_step_ed", s.step_editor_open, se_title, 640.0, .CloseStepEditorModal) { mut v =>
+        let active_k = normalize_step_editor_kind(s.step_editor_kind)
+        let (hint, tgt_lbl, tgt_ph, txt_lbl, txt_ph, val_lbl, val_ph) = step_editor_field_meta(active_k)
+        v.text("se_k_lbl", "Sub-Action Kind:", muted_st)
+        let kinds: [(str, str); 16] = [
+            ("speak_tts", "Speak TTS"),
+            ("play_sound", "Play Sound"),
+            ("send_chat", "Send Chat"),
+            ("set_var", "Set Var"),
+            ("obs_scene", "OBS Scene"),
+            ("obs_mute", "OBS Mute"),
+            ("obs_source_visibility", "OBS Visibility"),
+            ("obs_filter", "OBS Filter"),
+            ("obs_zoom", "OBS Zoom"),
+            ("http_request", "HTTP Request"),
+            ("delay", "Delay"),
+            ("if_condition", "If Condition"),
+            ("loop", "Loop"),
+            ("run_action", "Run Action"),
+            ("plugin_action", "Plugin Action"),
+            ("log", "Log"),
+        ]
+        let kcols: [ui.GridTrack; 4] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+        v.grid("se_kinds", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, kcols) { mut v =>
+            for ki in 0..16u64 {
+                let (kid, klbl) = kinds[ki]
+                tc_kit.btn(mut v, "sk_${kid}", klbl, .SubTab, .None, active_k == kid, .SetStepEditorKind(kid.clone()))
+            }
+        }
+        tc_kit.callout(mut v, "se_hint", false, hint)
+        v.col("se_tgt_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", tgt_lbl, tc_kit.st_label(mut v))
+            tc_kit.text_input(mut v, "in", tgt_ph, s.step_editor_target, .Fill) { move t => DesktopMsg.SetStepEditorTarget(t) }
+        }
+        v.col("se_txt_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", txt_lbl, tc_kit.st_label(mut v))
+            tc_kit.text_input(mut v, "in", txt_ph, s.step_editor_text, .Fill) { move t => DesktopMsg.SetStepEditorText(t) }
+        }
+        v.col("se_val_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", val_lbl, tc_kit.st_label(mut v))
+            tc_kit.text_input(mut v, "in", val_ph, s.step_editor_value, .Fill) { move t => DesktopMsg.SetStepEditorValue(t) }
+        }
+        tc_kit.divider(mut v, "se_div")
+        v.row("se_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.btn(mut v, "se_th", "Template Help", .Ghost, .Some(.Info), false, .ToggleTemplateHelp)
+            v.space()
+            tc_kit.btn(mut v, "se_cancel", "Cancel", .Secondary, .None, false, .CloseStepEditorModal)
+            tc_kit.btn(mut v, "se_save", "Save Step", .Primary, .Some(.Check), false, .SaveStepEditorModal)
+        }
+    }
+
+    // Bot Test Run Results Modal (Structured Step Trace Tree + Variable Diffs)
+    let btr_title = match (s.bot_test_result) {
+        .Some(tr) => if (tr.action_name.trim().is_empty()) { "Test Run Results" } else { "Test Run Results — ${tr.action_name}" }
+        .None => "Test Run Results"
+    }
+    tc_kit.modal(mut v, "dlg_bot_test", s.bot_test_modal_open, btr_title, 720.0, .CloseBotTestModal) { mut v =>
+        match (s.bot_test_result) {
+            .Some(tr) => {
+                let step_cnt = if (tr.steps.len() > 0u64) { tr.steps.len() } else { tr.step_tree.len() }
+                v.row("btr_sum", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    bot_run_status_badge(mut v, "st", tr.status)
+                    tc_kit.badge(mut v, "dur", "Duration: ${format_trace_ms(tr.duration_ms)}", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), true)
+                    tc_kit.badge(mut v, "scnt", "${step_cnt} Step(s)", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                    if (tr.var_changes.len() > 0u64) {
+                        tc_kit.badge(mut v, "vcnt", "${tr.var_changes.len()} Var Change(s)", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                    }
+                    if (tr.effects.len() > 0u64) {
+                        tc_kit.badge(mut v, "ecnt", "${tr.effects.len()} Effect(s)", tc_kit.purple_bg(), tc_kit.purple(), .Some(tc_kit.purple()), true)
+                    }
+                }
+                if (!tr.error.trim().is_empty()) {
+                    tc_kit.callout(mut v, "btr_err", true, "Execution error: ${tr.error}")
+                }
+                v.scroll("btr_sc", ui.Box.col(8.0).with_w(.Fill).with_h(.Fixed { pt: 360.0 })) { mut v =>
+                    v.text("st_hdr", "Execution Trace", h2_st)
+                    if (tr.step_tree.len() > 0u64) {
+                        for si in 0..tr.step_tree.len() {
+                            draw_step_trace_node(mut v, "tree_${si}", tr.action_name, tr.step_tree[si], 0u64)
+                        }
+                    } else if (tr.steps.len() > 0u64) {
+                        for si in 0..tr.steps.len() {
+                            draw_step_trace_node(mut v, "flat_${si}", tr.action_name, tr.steps[si], tr.steps[si].depth)
+                        }
+                    } else {
+                        tc_kit.empty_state(
+                            mut v, "btr_no_steps", .Bolt, "No Steps Executed",
+                            "Add sub-action steps to this action and re-run Dry Run to inspect execution.",
+                        )
+                    }
+                    if (tr.var_changes.len() > 0u64) {
+                        tc_kit.divider(mut v, "vc_div")
+                        v.text("vc_hdr", "Variable Diffs (${tr.var_changes.len()})", h2_st)
+                        for vi in 0..tr.var_changes.len() {
+                            let vc = tr.var_changes[vi]
+                            let before_raw = tc_bot.mask_sensitive_value(vc.before, vc.sensitive)
+                            let after_raw = tc_bot.mask_sensitive_value(vc.after, vc.sensitive)
+                            let before_disp = if (before_raw.trim().is_empty()) { "(empty)" } else { before_raw }
+                            let after_disp = if (vc.deleted) {
+                                "(deleted)"
+                            } else if (after_raw.trim().is_empty()) {
+                                "(empty)"
+                            } else {
+                                after_raw
+                            }
+                            tc_kit.well(mut v, "vc_${vi}", .Fill, 4.0) { mut v =>
+                                v.row("vt", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    var_scope_badge(mut v, "sc", vc.scope)
+                                    if (vc.sensitive) {
+                                        tc_kit.badge(mut v, "sens", "Sensitive", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), false)
+                                    }
+                                    tc_kit.badge(mut v, "vk", "%${vc.key}%", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                                    v.space()
+                                    v.text("vkind", vc.kind, muted_st)
+                                }
+                                v.text("vdiff", "${before_disp}  →  ${after_disp}", mono_st)
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                tc_kit.empty_state(
+                    mut v, "btr_empty", .FileText, "No Trace Result Available",
+                    "Run a Dry Run on any Bot Action to capture a full step trace and variable diff.",
+                )
+            }
+        }
+        tc_kit.divider(mut v, "btr_div")
+        v.row("btr_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.btn(mut v, "btr_rerun", "Run Again", .Secondary, .Some(.Play), false, .RunBotDryRun)
+            v.space()
+            tc_kit.btn(mut v, "btr_close", "Close", .Primary, .Some(.Check), false, .CloseBotTestModal)
+        }
+    }
+
     tc_kit.modal(mut v, "dlg_jump", s.show_quick_jump, "Quick Jump & Search (Ctrl+K)", 500.0, .ToggleQuickJump) { mut v =>
         tc_kit.text_input(mut v, "qj_q", "Search tabs, settings, tray, wasm, css, silero...", s.quick_jump_query, .Fill) { move t => DesktopMsg.SetQuickJumpQuery(t) }
         let qq = std.text.ascii_lower_str(s.quick_jump_query.trim())
@@ -86,10 +656,71 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
     }
 
-    tc_kit.modal(mut v, "dlg_vars", s.show_template_help, "Template Variables", 420.0, .ToggleTemplateHelp) { mut v =>
-        v.text("tv1", "%user% — Triggering viewer display name", body_st)
-        v.text("tv2", "%rawInput% — Command arguments after trigger", body_st)
-        v.text("tv3", "%<name>% — Any global variable persisted in SQLite bot_vars", accent_st)
+    // Upgraded Template Help Modal — categorized variable reference + live Twitch Resub preview
+    tc_kit.modal(mut v, "dlg_vars", s.show_template_help, "Template Variables & Expressions", 680.0, .ToggleTemplateHelp) { mut v =>
+        v.text("tv_intro", "Reference event data, command arguments, SQLite bot_vars, and inline math in Bot sub-actions and alert templates.", muted_st)
+        v.scroll("th_sc", ui.Box.col(8.0).with_w(.Fill).with_h(.Fixed { pt: 270.0 })) { mut v =>
+            v.row("cat_ev", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.badge(mut v, "cb", "Trigger & Event", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                v.text("cs", "Normalized across Twitch, YouTube, Kick & TikTok", muted_st)
+            }
+            draw_template_var_row(mut v, "tv_user", "%user%", "Triggering viewer display name (also {user})", "TheRealPixelKnight_TTV")
+            draw_template_var_row(mut v, "tv_plat", "%platform%", "Source streaming platform identifier", "twitch")
+            draw_template_var_row(mut v, "tv_msg", "%message%", "Chat, resub, cheer, or redemption text", "12 months hype!")
+            draw_template_var_row(mut v, "tv_amt", "%amount%", "Bits, Super Chat, donation, or point cost", "500")
+            draw_template_var_row(mut v, "tv_mo", "%months%", "Cumulative subscription / membership months", "12")
+
+            v.row("cat_arg", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.badge(mut v, "cb", "Command Arguments", tc_kit.purple_bg(), tc_kit.purple(), .Some(tc_kit.purple()), true)
+                v.text("cs", "Parsed tokens from !command invocations", muted_st)
+            }
+            draw_template_var_row(mut v, "tv_arg0", "%arg0%", "First whitespace-separated command argument", "PixelKnight")
+            draw_template_var_row(mut v, "tv_in0", "%input0%", "Zero-indexed argument alias (Streamer.bot)", "PixelKnight")
+            draw_template_var_row(mut v, "tv_raw", "%rawInput%", "Complete text after the command trigger", "PixelKnight gg!")
+
+            v.row("cat_expr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.badge(mut v, "cb", "Math & Persistent Vars", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                v.text("cs", "Single-pass injection-hardened evaluation", muted_st)
+            }
+            draw_template_var_row(mut v, "tv_math", "$$math(...)$$", "Arithmetic expression (+, -, *, /, %, parens)", "$$math(%months% * 100)$$ → 1200")
+            draw_template_var_row(mut v, "tv_gvar", "%<name>%", "Global, session, action, or user SQLite bot_vars", "%sub_count% → 42")
+        }
+
+        let (prev_tpl, prev_out) = render_twitch_resub_preview(s)
+        let prev_box_st = v.style(ui.Style {
+            bg: .Some(tc_kit.inset())
+            border_w: 1.0
+            border: .Some(tc_kit.platform_color("twitch").with_alpha(0.55))
+            radius: 8.0
+            clip_children: true
+        })
+        let stripe_st = v.style(ui.Style { bg: .Some(tc_kit.platform_color("twitch")) })
+        v.stack("th_prev", ui.Box { w: .Fill, h: .Hug, style: prev_box_st }) { mut v =>
+            v.col("inner", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_pad_xy(16.0, 10.0)) { mut v =>
+                v.row("ph", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.badge(mut v, "tw", "TWITCH RESUB", tc_kit.platform_color("twitch"), tc_kit.white(), .None, false)
+                    v.text("pt", "Live Formatted Preview", h2_st)
+                    v.space()
+                    v.text("ps", "TheRealPixelKnight_TTV · 12 months", muted_st)
+                }
+                v.row("ptpl_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    v.text("l", "Template:", muted_st)
+                    v.text("v", prev_tpl, mono_st)
+                }
+                v.row("pout_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    v.text("l", "Spoken As:", muted_st)
+                    v.text("v", "\"${prev_out}\"", accent_st)
+                }
+            }
+            v.row("str", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                v.decorative()
+                v.rect("s", ui.Box { w: .Fixed { pt: 3.5 }, h: .Fill, style: stripe_st })
+            }
+        }
+        v.row("th_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "th_cls", "Close", .Primary, .Some(.Check), false, .ToggleTemplateHelp)
+        }
     }
 
     tc_kit.modal(mut v, "dlg_about", s.show_about, "About TownCrier (Blood)", 450.0, .ToggleAbout) { mut v =>
@@ -231,4 +862,106 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     if (!s.toast_msg.is_empty()) {
         tc_kit.toast(mut v, "app_toast", s.toast_msg, s.toast_is_err, .DismissToast)
     }
+}
+
+test "wave 3b modals: curated browser, typed step editor, recursive test trace, and template help preview" {
+    let s = DesktopState.demo()
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+
+    // 1. Curated Plugin Browser: empty -> populated -> category chip -> install -> close
+    s.curated_browser_open = true
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    s.curated_plugins = [
+        tc_pluginhost.CuratedRelease {
+            uuid: "com.mrpoundsign.hypebar"
+            name: "Hype Bar Overlay"
+            version: "1.2.0"
+            platform: "wasm"
+            description: "Interactive OBS overlay hype meter widget"
+            author: "mrpoundsign"
+            homepage: "https://github.com/mrpoundsign/TownCrier"
+        }
+        tc_pluginhost.CuratedRelease {
+            uuid: "com.mrpoundsign.crowddj"
+            name: "CrowdDJ Companion"
+            version: "2.0.1"
+            platform: "windows-amd64"
+            description: "Native song queue and OBS music integration"
+            author: "mrpoundsign"
+        }
+    ]
+    s.discovered_plugins = [
+        tc_pluginhost.DiscoveredPlugin { id: "com.mrpoundsign.crowddj", name: "CrowdDJ Companion", version: "2.0.1", backend: "native" }
+    ]
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_cats").child("cat_overlays") }, draw_desktop, on_desktop)
+    assert s.curated_category == "overlays"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_sc").child("cur_0").child("top").child("inst_btn") }, draw_desktop, on_desktop)
+    assert s.curated_installing_id == "com.mrpoundsign.hypebar"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_hdr").child("cur_cls") }, draw_desktop, on_desktop)
+    assert !s.curated_browser_open
+
+    // 2. Typed Bot Step Editor Modal: open -> pick kind -> edit fields -> save
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .OpenStepEditorModal(.None), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_kinds").child("sk_obs_zoom") }, draw_desktop, on_desktop)
+    assert s.step_editor_kind == "obs_zoom"
+    apply_msg(mut s, .SetStepEditorTarget("Webcam"), mut cmds)
+    apply_msg(mut s, .SetStepEditorText("Gaming"), mut cmds)
+    apply_msg(mut s, .SetStepEditorValue("1.75"), mut cmds)
+    let prev_steps = s.actions[0].steps.len()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_ft").child("se_save") }, draw_desktop, on_desktop)
+    assert !s.step_editor_open
+    assert s.actions[0].steps.len() == prev_steps + 1u64
+    assert s.actions[0].steps[prev_steps].kind == "obs_zoom"
+    assert s.actions[0].steps[prev_steps].target == "Webcam"
+
+    // 3. Bot Test Run Results Modal: recursive tree + sensitive VarChange + close
+    s.bot_test_result = .Some(tc_bot.TestRunResult {
+        action_id: "shoutout"
+        action_name: "Shoutout"
+        status: "completed"
+        duration_ms: 42
+        steps: [
+            tc_bot.StepTrace { index: 1u64, depth: 0u64, kind: "if_else", summary: "Check months >= 6", status: .Ok, duration_ms: 1 }
+            tc_bot.StepTrace { index: 2u64, depth: 1u64, kind: "speak_tts", summary: "Speak TTS", detail: "Shoutout!", status: .Ok, duration_ms: 40 }
+        ]
+        step_tree: [
+            tc_bot.StepTrace {
+                index: 1u64, depth: 0u64, kind: "if_else", summary: "Check months >= 6", status: .Ok, duration_ms: 1
+                children: [
+                    tc_bot.StepTrace { index: 2u64, depth: 1u64, kind: "speak_tts", summary: "Speak TTS", detail: "Shoutout!", status: .Ok, duration_ms: 40 }
+                ]
+            }
+        ]
+        var_changes: [
+            tc_bot.VarChange { scope: "global", key: "sub_count", kind: "int", before: "42", after: "43", deleted: false, sensitive: false }
+            tc_bot.VarChange { scope: "session", key: "api_secret", kind: "string", before: "old", after: "new", deleted: false, sensitive: true }
+        ]
+    })
+    s.bot_test_modal_open = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_bot_test").child("ctr").child("mid").child("panel").child("btr_ft").child("btr_close") }, draw_desktop, on_desktop)
+    assert !s.bot_test_modal_open
+
+    // 4. Upgraded Template Help Modal + live Twitch Resub preview
+    let (_tpl, rendered) = render_twitch_resub_preview(s)
+    assert rendered.contains("TheRealPixelKnight_TTV")
+    assert rendered.contains("1200")
+    s.show_template_help = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_vars").child("ctr").child("mid").child("panel").child("th_ft").child("th_cls") }, draw_desktop, on_desktop)
+    assert !s.show_template_help
+
+    w.close()
 }
