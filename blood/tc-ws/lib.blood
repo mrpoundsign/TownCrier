@@ -644,9 +644,75 @@ pub fn check_api_auth(expected_token: str, auth_header: str, query_token: str) -
     false
 }
 
+pub fn is_cross_site_fetch(sec_fetch_site: str) -> bool {
+    std.text.ascii_lower_str(sec_fetch_site.trim()) == "cross-site"
+}
+
+pub fn is_allowed_readonly_origin_for_host(origin: str, server_host: str) -> bool {
+    tc_core_utils.is_allowed_local_origin(origin, server_host)
+}
+
+pub fn extract_overlay_cookie_scope_for_request(
+    cookie_key: [u8],
+    expected_master: str,
+    cookie_header: str,
+    origin: str,
+    sec_fetch_site: str,
+    bind_host: str,
+    now_unix: i64,
+) -> Option<str> {
+    if (is_cross_site_fetch(sec_fetch_site)) {
+        return .None
+    }
+    if (!origin.trim().is_empty() && !tc_core_utils.is_allowed_local_origin(origin, bind_host)) {
+        return .None
+    }
+    extract_overlay_cookie_scope(cookie_key, expected_master, cookie_header, now_unix)
+}
+
+/// Rewrites exact self-plugin overlay prefixes (`"/plugins/<uuid>/overlay/"`,
+/// `'/plugins/<uuid>/overlay/'`, etc.) to `/plugins/<uuid>/t/<tok>/overlay/`
+/// on already-authenticated responses so pre-#277 WASM plugins continue working
+/// inside `sandbox="allow-scripts"` (`Origin: null`) iframes without weakening
+/// PR #277 sandboxing or capability-token enforcement.
+pub fn rewrite_self_plugin_overlay_urls(body: str, plugin_uuid: str, plugin_token: str) -> str {
+    let tok = plugin_token.trim()
+    let pu = plugin_uuid.trim()
+    if (tok.is_empty() || pu.is_empty() || body.is_empty()) {
+        return body.clone()
+    }
+    let esc_uuid = path_escape_segment(pu)
+    let esc_tok = path_escape_segment(tok)
+    let repl_slash = "/plugins/${esc_uuid}/t/${esc_tok}/overlay/"
+    let repl_bare = "/plugins/${esc_uuid}/t/${esc_tok}/overlay"
+    let out = body
+        .replace("\"/plugins/${pu}/overlay/", "\"${repl_slash}")
+        .replace("'/plugins/${pu}/overlay/", "'${repl_slash}")
+        .replace("`/plugins/${pu}/overlay/", "`${repl_slash}")
+        .replace("\"/plugins/${pu}/overlay\"", "\"${repl_bare}\"")
+        .replace("'/plugins/${pu}/overlay'", "'${repl_bare}'")
+        .replace("`/plugins/${pu}/overlay`", "`${repl_bare}`")
+        .replace("url(/plugins/${pu}/overlay/", "url(${repl_slash}")
+    if (esc_uuid != pu) {
+        out = out
+            .replace("\"/plugins/${esc_uuid}/overlay/", "\"${repl_slash}")
+            .replace("'/plugins/${esc_uuid}/overlay/", "'${repl_slash}")
+            .replace("`/plugins/${esc_uuid}/overlay/", "`${repl_slash}")
+            .replace("\"/plugins/${esc_uuid}/overlay\"", "\"${repl_bare}\"")
+            .replace("'/plugins/${esc_uuid}/overlay'", "'${repl_bare}'")
+            .replace("`/plugins/${esc_uuid}/overlay`", "`${repl_bare}`")
+            .replace("url(/plugins/${esc_uuid}/overlay/", "url(${repl_slash}")
+    }
+    let repl_esc_slash = "\\/plugins\\/${esc_uuid}\\/t\\/${esc_tok}\\/overlay\\/"
+    out = out.replace("\"\\/plugins\\/${pu}\\/overlay\\/", "\"${repl_esc_slash}")
+    if (esc_uuid != pu) {
+        out = out.replace("\"\\/plugins\\/${esc_uuid}\\/overlay\\/", "\"${repl_esc_slash}")
+    }
+    out
+}
+
 pub fn is_allowed_local_origin_for_host(origin: str, sec_fetch_site: str, server_host: str) -> bool {
-    let sfs = std.text.ascii_lower_str(sec_fetch_site.trim())
-    if (sfs == "cross-site") {
+    if (is_cross_site_fetch(sec_fetch_site)) {
         return false
     }
     tc_core_utils.is_allowed_local_origin(origin, server_host)
@@ -1020,7 +1086,29 @@ test "overlay cookie auth enforces HttpOnly SameSite=Strict Path=/ token" {
         assert !open_overlay_cookie(key.view_of(), "tok-1", sealed, "overlay", 99000)
         assert check_overlay_auth_v2(key.view_of(), "tok-1", "tc_overlay_token=${sealed}", "", "overlay", 100010)
         assert !check_overlay_auth_v2(key.view_of(), "tok-1", "tc_overlay_token=tok-1", "", "overlay", 100010)
+        // Ambient cookie auth rejects Sec-Fetch-Site: cross-site and non-local Origin
+        assert extract_overlay_cookie_scope_for_request(key.view_of(), "tok-1", "tc_overlay_token=${sealed}", "", "same-origin", "127.0.0.1", 100010) == .Some("overlay")
+        assert extract_overlay_cookie_scope_for_request(key.view_of(), "tok-1", "tc_overlay_token=${sealed}", "", "cross-site", "127.0.0.1", 100010) is .None
+        assert extract_overlay_cookie_scope_for_request(key.view_of(), "tok-1", "tc_overlay_token=${sealed}", "https://evil.example", "same-origin", "127.0.0.1", 100010) is .None
     }
+
+    // Read-only origin helper allows empty Origin (no-cors sandboxed subresources) while blocking bad/opaque origins
+    assert is_allowed_readonly_origin_for_host("", "127.0.0.1")
+    assert is_allowed_readonly_origin_for_host("http://127.0.0.1:8765", "127.0.0.1")
+    assert !is_allowed_readonly_origin_for_host("null", "127.0.0.1")
+    assert !is_allowed_readonly_origin_for_host("https://evil.example", "127.0.0.1")
+
+    // Self-plugin overlay URL rewriting only rewrites exact self-plugin prefixes
+    let html_in = "<script src=\"/plugins/com.demo.bar/overlay/jar.js\"></script><script>const B='/plugins/com.demo.bar/overlay/';const O='/plugins/com.other/overlay/a.js';const A='/plugins/com.demo.bar/t/keep/overlay/b.js';</script>"
+    let html_out = rewrite_self_plugin_overlay_urls(html_in, "com.demo.bar", "tok42")
+    assert html_out.contains("src=\"/plugins/com.demo.bar/t/tok42/overlay/jar.js\"")
+    assert html_out.contains("const B='/plugins/com.demo.bar/t/tok42/overlay/';")
+    assert html_out.contains("const O='/plugins/com.other/overlay/a.js';")
+    assert html_out.contains("const A='/plugins/com.demo.bar/t/keep/overlay/b.js';")
+    let json_in = "{\"cup\":{\"back_url\":\"/plugins/com.demo.bar/overlay/cups/jar-back.svg\",\"front_url\":\"/plugins/com.demo.bar/overlay/cups/jar-front.svg\"}}"
+    let json_out = rewrite_self_plugin_overlay_urls(json_in, "com.demo.bar", "tok42")
+    assert json_out.contains("\"back_url\":\"/plugins/com.demo.bar/t/tok42/overlay/cups/jar-back.svg\"")
+    assert json_out.contains("\"front_url\":\"/plugins/com.demo.bar/t/tok42/overlay/cups/jar-front.svg\"")
 }
 
 test "control.v1 protobuf dispatcher handles mode, speak, volume, and panic" {

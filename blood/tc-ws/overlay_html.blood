@@ -61,7 +61,8 @@ fn chat_msg_base_css() -> str {
 
 fn chat_render_dom_js() -> str {
     """
-const IS_PREVIEW=new URLSearchParams(window.location.search).get('preview')==='1';
+const _PREVIEW_PARAM=(new URLSearchParams(window.location.search).get('preview')||'').toLowerCase();
+const IS_PREVIEW=_PREVIEW_PARAM==='1'||_PREVIEW_PARAM==='true';
 const MOCK_FEED=[
   {platform:'twitch',user:'PixelKnight',text:'That new Blood overlay studio looks crisp!',is_paid:false,event_kind:'chat',user_color:'#38bdf8'},
   {platform:'twitch',user:'PixelKnight',text:'Consecutive messages group cleanly too.',is_paid:false,event_kind:'chat',user_color:'#38bdf8'},
@@ -220,7 +221,8 @@ ${custom_css}
 <body>
 <div id="pill" class="card"><div class="hdr"><span class="badge" id="bd">TTS</span><span class="speaker" id="who"></span><span class="voice-pill" id="vp"></span></div><div class="caption" id="txt"></div></div>
 <script>
-const IS_PREVIEW=new URLSearchParams(window.location.search).get('preview')==='1';
+const _PREVIEW_PARAM=(new URLSearchParams(window.location.search).get('preview')||'').toLowerCase();
+const IS_PREVIEW=_PREVIEW_PARAM==='1'||_PREVIEW_PARAM==='true';
 function applyTts(d){
   if(IS_PREVIEW&&(!d||!d.active))d={active:true,user:'PixelKnight',voice:'af_heart',text:'Previewing TownCrier Now Speaking overlay!'};
   const p=document.getElementById('pill');
@@ -261,7 +263,8 @@ ${custom_css}
 <body>
 <div id="sub" class="card"><div class="mic-pill">LIVE MIC</div><div class="lang-row"><span class="lang-badge">EN</span><span class="lang-text" id="stxt"></span></div><div class="lang-row" id="esRow" style="display:none;"><span class="lang-badge">ES</span><span class="lang-text partial ${partial_mode}" id="esTxt"></span></div></div>
 <script>
-const IS_PREVIEW=new URLSearchParams(window.location.search).get('preview')==='1';
+const _PREVIEW_PARAM=(new URLSearchParams(window.location.search).get('preview')||'').toLowerCase();
+const IS_PREVIEW=_PREVIEW_PARAM==='1'||_PREVIEW_PARAM==='true';
 const PARTIAL_MODE='${partial_mode}';
 function applySub(d){
   if(IS_PREVIEW&&(!d||!d.visible||!d.text)){
@@ -293,6 +296,10 @@ fn scope_css_block(scope_sel: str, raw_css: str) -> str {
 }
 
 pub fn render_unified_canvas_html(st: LiveServerState) -> str {
+    render_unified_canvas_html_preview(st, false)
+}
+
+pub fn render_unified_canvas_html_preview(st: LiveServerState, is_preview: bool) -> str {
     let (cw, ch) = normalize_unified_overlay_size(st.unified_width, st.unified_height)
     let lay = normalize_unified_layout(st.unified_layout, st.plugin_widgets.view_of())
     let tts_r = lay.lookup("tts") ?? UnifiedWidgetLayout { x: 24.0, y: 4.0, w: 52.0, h: 16.0, z: 1, scale: 100, visible: true }
@@ -304,6 +311,7 @@ pub fn render_unified_canvas_html(st: LiveServerState) -> str {
     let sub_css = scope_css_block("#widgetSubtitles", st.subtitles_style.generate_css_with_theme(st.chat_tts_style))
     let sum_cls = if (st.chat_behavior.summary_position == "top") { "chat-shell" } else { "chat-shell summary-bottom" }
     let partial_mode = html_escape_attr(st.subtitles_style.sub_partial_mode)
+    let preview_q = if (is_preview) { "&preview=1" } else { "" }
 
     let eff_master = if (!st.api_token.trim().is_empty()) { st.api_token.trim() } else { st.overlay_token.trim() }
     let plugin_frames = std.bytes.Bytes.new()
@@ -318,7 +326,7 @@ pub fn render_unified_canvas_html(st: LiveServerState) -> str {
             derive_effective_plugin_token(st.cookie_key.view_of(), eff_master, pw.plugin_uuid)
         }
         let base_path = build_plugin_overlay_path(pw.plugin_uuid, entry, ptok)
-        let src = "${html_escape_attr(base_path)}?widget=${html_escape_attr(pw.widget_id)}&embedded=1"
+        let src = "${html_escape_attr(base_path)}?widget=${html_escape_attr(pw.widget_id)}&embedded=1${preview_q}"
         plugin_frames.push_str("<div class=\"widget-slot\" id=\"slot-${html_escape_attr(pw.widget_id)}\" style=\"${slot_style_attr(pr, true)}\"><div class=\"widget-inner\"><iframe class=\"plugin-widget-frame\" sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" src=\"${src}\"></iframe></div></div>\n")
     }
     let pf_html = plugin_frames.to_str() ?? ""
@@ -450,12 +458,12 @@ iframe{width:100%;height:100%;border:none;background:transparent;display:block;}
   window.addEventListener('beforeunload',teardownPreviewFrame);
   window.addEventListener('pagehide',teardownPreviewFrame);
   function validatePluginOverlayRoute(raw){
-    if(!raw||raw.includes('\\')||raw.includes('?')||raw.includes('#')||raw.includes('//'))return null;
+    if(!raw||raw.includes('\\\\')||raw.includes('?')||raw.includes('#')||raw.includes('//'))return null;
     const m=/^\\/plugins\\/([^/]+)\\/overlay(?:\\/(.+))?$$/.exec(raw);
     if(!m)return null;
     let decodedUUID;
     try{decodedUUID=decodeURIComponent(m[1]);}catch(_){return null;}
-    if(!decodedUUID||decodedUUID==='.'||decodedUUID==='..'||decodedUUID.includes('/')||decodedUUID.includes('\\')||!/^[A-Za-z0-9._ -]+$$/.test(decodedUUID))return null;
+    if(!decodedUUID||decodedUUID==='.'||decodedUUID==='..'||decodedUUID.includes('/')||decodedUUID.includes('\\\\')||!/^[A-Za-z0-9._ -]+$$/.test(decodedUUID))return null;
     const encodedUUID=encodeURIComponent(decodedUUID);
     const encodedAssetSegs=[];
     if(m[2]){
@@ -463,7 +471,7 @@ iframe{width:100%;height:100%;border:none;background:transparent;display:block;}
       for(let i=0;i<segs.length;i++){
         let dec;
         try{dec=decodeURIComponent(segs[i]);}catch(_){return null;}
-        if(!dec||dec==='.'||dec==='..'||dec.includes('/')||dec.includes('\\')||!/^[A-Za-z0-9._ -]+$$/.test(dec))return null;
+        if(!dec||dec==='.'||dec==='..'||dec.includes('/')||dec.includes('\\\\')||!/^[A-Za-z0-9._ -]+$$/.test(dec))return null;
         encodedAssetSegs.push(encodeURIComponent(dec));
       }
     }
@@ -529,7 +537,10 @@ test "styled overlays and unified canvas render layout, likes ticker, preview, p
     assert uni.contains("width:2560px;height:1440px;")
     assert uni.contains("sandbox=\"allow-scripts\"")
     assert uni.contains("referrerpolicy=\"no-referrer\"")
-    assert uni.contains("/plugins/com.demo.bar/overlay/meter.html?widget=meter&embedded=1")
+    assert uni.contains("/plugins/com.demo.bar/overlay/meter.html?widget=meter&embedded=1\"")
+    assert !uni.contains("&preview=1")
+    let uni_prev = render_unified_canvas_html_preview(st, true)
+    assert uni_prev.contains("/plugins/com.demo.bar/overlay/meter.html?widget=meter&embedded=1&preview=1\"")
     assert uni.contains("likeTicker") && uni.contains("sumBar") && uni.contains("es.addEventListener('reload'")
     assert render_styled_chat_overlay_html(ChatTTSOverlayStyle {}, ChatOverlayBehavior {}, 0.05, 0.12, 0.38, "").contains("--bg-row:")
     assert render_styled_tts_overlay_html(ChatTTSOverlayStyle {}, "").contains("voice-pill")
@@ -538,4 +549,9 @@ test "styled overlays and unified canvas render layout, likes ticker, preview, p
     assert prev.contains("Live Overlay Preview")
     assert prev.contains("validatePluginOverlayRoute")
     assert prev.contains("/api/overlay/style")
+    // Verify emitted JS has valid escaped backslash checks (includes('\\')), never unterminated includes('\')
+    assert prev.contains("raw.includes('\\\\')")
+    assert prev.contains("decodedUUID.includes('\\\\')")
+    assert prev.contains("dec.includes('\\\\')")
+    assert !prev.contains("includes('\\')")
 }

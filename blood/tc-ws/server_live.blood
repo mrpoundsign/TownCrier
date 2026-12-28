@@ -32,6 +32,20 @@ pub struct OverlayFeedItem {
 }
 
 @derive(Eq, Show)
+pub struct PendingPluginAssetReq {
+    pub req_id: u64
+    pub plugin_uuid: str
+    pub asset_path: str
+}
+
+@derive(Eq, Show)
+pub struct PluginAssetResp {
+    pub found: bool
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+}
+
+@derive(Eq, Show)
 pub struct LiveServerState {
     pub api: ApiState = ApiState {}
     pub api_token: str = ""
@@ -72,7 +86,12 @@ pub struct LiveServerState {
     pub plugin_asset_dirs: Map<str, str> = Map.new()
     pub plugin_assets_mem: Map<str, PluginOverlayAsset> = Map.new()
     pub plugin_events_cache: Map<str, Vec<PluginOverlayEventItem>> = Map.new()
+    pub plugin_events_log: Map<str, Vec<PluginOverlayEventItem>> = Map.new()
     pub plugin_media: Map<str, PluginMediaItem> = Map.new()
+    pub plugin_asset_handler_active: bool = false
+    pub plugin_asset_next_id: u64 = 1u64
+    pub plugin_asset_reqs: Vec<PendingPluginAssetReq> = []
+    pub plugin_asset_resps: Map<u64, PluginAssetResp> = Map.new()
     pub tiktok_likes_mode: u64 = 0
     pub tiktok_total_likes: u64 = 0
     pub control_api_enabled: bool = true
@@ -164,6 +183,7 @@ struct SseClient {
     kind: u8 // 0 = main overlay stream, 1 = subtitles stream, 2 = plugin overlay stream
     plugin_uuid: str
     widget_filter: str
+    plugin_token: str
     last_rev: u64
     last_style_rev: u64
     last_plugin_rev: u64
@@ -177,6 +197,52 @@ struct WsServerClient {
     rx_buf: std.bytes.Bytes
     sb_sess: tc_compat_streamerbot.SbWsSession
     auth_epoch: u64
+}
+
+pub const MAX_PLUGIN_EVENT_LOG_LEN: u64 = 256u64
+
+pub fn record_plugin_overlay_event(
+    mut st: LiveServerState,
+    plugin_uuid: str,
+    event_name: str,
+    payload_json: str,
+) {
+    let pu = plugin_uuid.trim()
+    if (pu.is_empty()) { return }
+    let en = event_name.trim()
+    let pj = if (payload_json.trim().is_empty()) { "{}" } else { payload_json.clone() }
+    st.plugin_rev += 1u64
+    let seq = st.plugin_rev
+    let item = PluginOverlayEventItem {
+        plugin_uuid: pu.clone()
+        event_name: en.clone()
+        payload_json: pj
+        seq: seq
+    }
+    let cache_list: Vec<PluginOverlayEventItem> = []
+    if (st.plugin_events_cache.get_view(pu) is .Some(prev)) {
+        for old_it in prev {
+            if (old_it.event_name != en) {
+                cache_list.push(old_it.clone())
+            }
+        }
+    }
+    cache_list.push(item.clone())
+    st.plugin_events_cache.insert(pu.clone(), cache_list)
+
+    let log_list: Vec<PluginOverlayEventItem> = []
+    if (st.plugin_events_log.get_view(pu) is .Some(prev_log)) {
+        let start = if (prev_log.len() >= MAX_PLUGIN_EVENT_LOG_LEN) {
+            prev_log.len() - (MAX_PLUGIN_EVENT_LOG_LEN - 1u64)
+        } else {
+            0u64
+        }
+        for i in start..prev_log.len() {
+            log_list.push(prev_log[i].clone())
+        }
+    }
+    log_list.push(item)
+    st.plugin_events_log.insert(pu, log_list)
 }
 
 pub fn rotate_auth_epoch(mut st: LiveServerState, move new_cookie_key: Vec<u8>) {
@@ -1055,6 +1121,18 @@ fn dispatch_ws_proto_and_cmd(
     }
 }
 
+fn cookie_scope_for_req(st: LiveServerState, expected: str, req: ParsedHttpReq, now_unix: i64) -> Option<str> {
+    extract_overlay_cookie_scope_for_request(
+        st.cookie_key.view_of(),
+        expected,
+        req.cookie,
+        req.origin,
+        req.sec_fetch_site,
+        st.bind_host,
+        now_unix,
+    )
+}
+
 fn check_designer_or_master_auth(st: LiveServerState, req: ParsedHttpReq, now_unix: i64) -> (bool, u64) {
     let master = effective_master_token(st)
     if (master.is_empty()) {
@@ -1064,7 +1142,7 @@ fn check_designer_or_master_auth(st: LiveServerState, req: ParsedHttpReq, now_un
     if (check_api_auth(master, req.authorization, qtok)) {
         return (true, st.auth_epoch)
     }
-    if (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(sc)) {
+    if (cookie_scope_for_req(st, master, req, now_unix) is .Some(sc)) {
         if (sc == "designer") {
             return (true, st.auth_epoch)
         }
@@ -1085,7 +1163,7 @@ fn check_overlay_read_auth_state(st: LiveServerState, req: ParsedHttpReq, now_un
         if (ok_m) {
             return (true, vq_m, if (is_m) { master } else { master }, st.auth_epoch)
         }
-        if (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(_)) {
+        if (cookie_scope_for_req(st, master, req, now_unix) is .Some(_)) {
             return (true, false, master, st.auth_epoch)
         }
     }
@@ -1095,7 +1173,7 @@ fn check_overlay_read_auth_state(st: LiveServerState, req: ParsedHttpReq, now_un
         if (ok_o) {
             return (true, vq_o, exp_ov, st.auth_epoch)
         }
-        if (extract_overlay_cookie_scope(st.cookie_key.view_of(), exp_ov, req.cookie, now_unix) is .Some(_)) {
+        if (cookie_scope_for_req(st, exp_ov, req, now_unix) is .Some(_)) {
             return (true, false, exp_ov, st.auth_epoch)
         }
     }
@@ -1137,7 +1215,8 @@ fn parse_plugin_route(path: str) -> Option<(str, str, str)> {
         let raw_tok = trest[0u64..tsi].clone()
         path_tok = (url_percent_decode(raw_tok) ?? raw_tok).trim()
         sub = trest[(tsi + 1u64)..trest.len()].clone()
-        if (path_tok.is_empty() || (sub != "overlay" && !sub.starts_with("overlay/"))) {
+        let allowed_tok_sub = sub == "overlay" || sub.starts_with("overlay/") || sub == "state" || sub == "events" || sub == "widget-style"
+        if (path_tok.is_empty() || !allowed_tok_sub) {
             return .None
         }
     }
@@ -1172,9 +1251,18 @@ fn accept_http_client(
     let is_plugin_route = req.path.starts_with("/plugins/")
     let is_opaque_origin = std.text.ascii_lower_str(req.origin.trim()) == "null"
 
-    // Strict local Origin / Sec-Fetch-Site CSRF guard for all non-plugin routes (rejects Origin: null, file://, prefix spoofs)
+    // Local Origin / Sec-Fetch-Site guard for non-plugin routes (matches Go server.go:1545,1615-1706):
+    // - Read-only non-WebSocket GET/HEAD/preflight: validate Origin via is_allowed_readonly_origin_for_host
+    //   so sandboxed subresources (Origin empty, Sec-Fetch-Site: cross-site) are NOT 403'd; Sec-Fetch-Site:
+    //   cross-site only blocks ambient cookie auth (cookie_scope_for_req) and mutation/WebSocket routes.
+    let is_readonly_non_ws = (req.method == "GET" || req.method == "HEAD" || (req.method == "OPTIONS" && is_readonly_preflight(req))) && req.upgrade != "websocket"
     if (!is_plugin_route && req.path != "/health" && req.path != "/overlay/assets/sdk.js") {
-        if (!is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+        let origin_ok = if (is_readonly_non_ws) {
+            is_allowed_readonly_origin_for_host(req.origin, bind_host)
+        } else {
+            is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)
+        }
+        if (!origin_ok) {
             let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
             std.sys.Net.send(client, resp.view_of()) catch { _ => () }
             std.sys.Net.close_quiet(move client)
@@ -1193,7 +1281,7 @@ fn accept_http_client(
                 let (ov_ok, _vq, is_m) = check_overlay_token_auth(master, req.authorization, qtok)
                 if (ov_ok) {
                     (true, !is_m, st.auth_epoch)
-                } else if (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(sc)) {
+                } else if (cookie_scope_for_req(st, master, req, now_unix) is .Some(sc)) {
                     (true, sc != "designer", st.auth_epoch)
                 } else {
                     (false, true, st.auth_epoch)
@@ -1303,6 +1391,7 @@ fn accept_http_client(
             kind: if (is_sub) { 1u8 } else { 0u8 }
             plugin_uuid: ""
             widget_filter: ""
+            plugin_token: ""
             last_rev: rev
             last_style_rev: s_rev
             last_plugin_rev: p_rev
@@ -1311,11 +1400,12 @@ fn accept_http_client(
         return
     }
 
-    // Plugin SSE stream: /plugins/{uuid}/events (supports Origin: null ONLY with valid capability token + ACAO: *)
+    // Plugin SSE stream: /plugins/{uuid}/events and /plugins/{uuid}/t/{tok}/events
+    // (supports Origin: null ONLY with valid capability token + ACAO: *)
     if (req.method == "GET" && is_plugin_route) {
         if (parse_plugin_route(req.path) is .Some((puuid, path_tok, sub_p))) {
-            if (sub_p == "events" && path_tok.is_empty() && validate_plugin_uuid_segment(puuid)) {
-                if (!is_opaque_origin && !is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+            if (sub_p == "events" && validate_plugin_uuid_segment(puuid)) {
+                if (!is_opaque_origin && !is_allowed_readonly_origin_for_host(req.origin, bind_host)) {
                     let resp = format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
                     std.sys.Net.send(client, resp.view_of()) catch { _ => () }
                     std.sys.Net.close_quiet(move client)
@@ -1324,25 +1414,26 @@ fn accept_http_client(
                 let qpt = parse_query_param(req.query, "plugin_token")
                 let qtok = parse_query_param(req.query, "token")
                 let wfilter = parse_query_param(req.query, "widget")
+                let active_tok = if (!path_tok.is_empty()) { path_tok.clone() } else if (!qpt.is_empty()) { qpt.clone() } else { "" }
                 let (status_code, replay_buf, s_rev, p_rev, cur_epoch) = std.sync.Shared.with_mutex(shared) { mut st =>
                     let eff_key = effective_plugin_key(st.cookie_key.view_of(), server_ephemeral_key)
                     let master = effective_master_token(st)
                     let exp_ov = effective_overlay_expected_token(st)
-                    let (ok, _vq, _is_ps, matched_tok) = check_plugin_overlay_token_auth(eff_key.view_of(), master, puuid, "", qpt, req.authorization, qtok)
-                    let alt_ok = if (!ok && qpt.is_empty() && !exp_ov.is_empty() && exp_ov != master) {
+                    let (ok, _vq, _is_ps, matched_tok) = check_plugin_overlay_token_auth(eff_key.view_of(), master, puuid, path_tok, qpt, req.authorization, qtok)
+                    let alt_ok = if (!ok && path_tok.is_empty() && qpt.is_empty() && !exp_ov.is_empty() && exp_ov != master) {
                         let (ok2, _vq2, _is_ps2, m2) = check_plugin_overlay_token_auth(eff_key.view_of(), exp_ov, puuid, "", "", req.authorization, qtok)
                         (ok2, m2)
                     } else { (false, false) }
                     let eff_ok = ok || alt_ok.0
                     let eff_matched = matched_tok || alt_ok.1
-                    if (!qpt.is_empty() && !matched_tok) {
+                    if ((!path_tok.is_empty() || !qpt.is_empty()) && !matched_tok) {
                         (401i32, "", 0u64, 0u64, st.auth_epoch)
                     } else if (is_opaque_origin && !eff_matched) {
                         (401i32, "", 0u64, 0u64, st.auth_epoch)
                     } else {
                         let has_cookie = !is_opaque_origin && (
-                            (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(_))
-                            || (!exp_ov.is_empty() && extract_overlay_cookie_scope(st.cookie_key.view_of(), exp_ov, req.cookie, now_unix) is .Some(_))
+                            (cookie_scope_for_req(st, master, req, now_unix) is .Some(_))
+                            || (!exp_ov.is_empty() && cookie_scope_for_req(st, exp_ov, req, now_unix) is .Some(_))
                         )
                         if (!eff_ok && !has_cookie) {
                             (401i32, "", 0u64, 0u64, st.auth_epoch)
@@ -1351,16 +1442,19 @@ fn accept_http_client(
                             rb.push_str(": connected\n\n")
                             if (st.plugin_events_cache.get_view(puuid) is .Some(items)) {
                                 for it in items {
-                                    let pay = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+                                    let pay_raw = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+                                    let pay = rewrite_self_plugin_overlay_urls(pay_raw, puuid, active_tok)
+                                    let env_json = "{\"plugin_uuid\":\"${json_escape_simple(puuid)}\",\"event_name\":\"${json_escape_simple(it.event_name)}\",\"payload\":${pay}}"
                                     if (!it.event_name.trim().is_empty()) {
-                                        rb.push_str("event: ${it.event_name}\ndata: ${pay}\n\n")
+                                        rb.push_str("event: ${it.event_name}\ndata: ${env_json}\n\n")
                                     } else {
-                                        rb.push_str("data: ${pay}\n\n")
+                                        rb.push_str("data: ${env_json}\n\n")
                                     }
                                 }
                             }
                             if (!wfilter.is_empty()) {
-                                rb.push_str("event: style\ndata: ${build_plugin_widget_style_json(st, puuid, wfilter)}\n\n")
+                                let st_j = rewrite_self_plugin_overlay_urls(build_plugin_widget_style_json(st, puuid, wfilter), puuid, active_tok)
+                                rb.push_str("event: style\ndata: ${st_j}\n\n")
                             }
                             (200i32, rb.to_str() ?? ": connected\n\n", st.style_rev, st.plugin_rev, st.auth_epoch)
                         }
@@ -1372,7 +1466,13 @@ fn accept_http_client(
                     std.sys.Net.close_quiet(move client)
                     return
                 }
-                let cors_line = if (is_opaque_origin) { "Access-Control-Allow-Origin: *\r\n" } else { "" }
+                let cors_line = if (is_opaque_origin) {
+                    "Access-Control-Allow-Origin: *\r\n"
+                } else if (!req.origin.trim().is_empty()) {
+                    "Access-Control-Allow-Origin: ${req.origin.trim()}\r\nVary: Origin\r\n"
+                } else {
+                    ""
+                }
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n${cors_line}\r\n${replay_buf}"
                 std.sys.Net.send(client, std.bytes.of_str(hdr).view_of()) catch {
                     _ => { std.sys.Net.close_quiet(move client); return }
@@ -1383,7 +1483,8 @@ fn accept_http_client(
                     kind: 2u8
                     plugin_uuid: puuid
                     widget_filter: wfilter
-                    last_rev: 0u64
+                    plugin_token: active_tok
+                    last_rev: p_rev
                     last_style_rev: s_rev
                     last_plugin_rev: p_rev
                     auth_epoch: cur_epoch
@@ -1703,6 +1804,8 @@ fn accept_http_client(
         }
     } else if (req.method == "GET" && (req.path == "/overlay" || req.path == "/overlay/unified" || req.path == "/overlay/chat" || req.path == "/overlay/subtitles" || req.path == "/overlay/tts")) {
         let embedded = parse_query_param(req.query, "embedded") == "1"
+        let preview_raw = std.text.ascii_lower_str(parse_query_param(req.query, "preview").trim())
+        let is_preview = preview_raw == "1" || preview_raw == "true"
         let (allowed, set_cookie, status_override, html_body) = std.sync.Shared.with_mutex(shared) { mut st =>
             let (ok, via_q, matched_base, _ep) = check_overlay_read_auth_state(st, req, now_unix)
             if (!ok) {
@@ -1720,7 +1823,7 @@ fn accept_http_client(
                         let eff_key = effective_plugin_key(st.cookie_key.view_of(), server_ephemeral_key)
                         let st_render = st.clone()
                         st_render.plugin_widgets = populate_plugin_widget_tokens(st.plugin_widgets.view_of(), eff_key.view_of(), effective_master_token(st))
-                        (true, hdr, "200 OK", render_unified_canvas_html(st_render))
+                        (true, hdr, "200 OK", render_unified_canvas_html_preview(st_render, is_preview))
                     }
                 } else if (is_unified_mode && !embedded) {
                     (true, hdr, "404 Not Found", "Individual OBS Overlays are disabled in Unified mode")
@@ -1919,7 +2022,7 @@ fn accept_http_client(
                     } else {
                         // Read-only plugin overlay GET / OPTIONS route (#277)
                         if (req.method == "OPTIONS") {
-                            if (!is_opaque_origin && !is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+                            if (!is_opaque_origin && !is_allowed_readonly_origin_for_host(req.origin, bind_host)) {
                                 format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
                             } else {
                                 let acao = if (is_opaque_origin) {
@@ -1931,11 +2034,12 @@ fn accept_http_client(
                                 }
                                 format_http_response("204 No Content", "", acao, "")
                             }
-                        } else if (!is_opaque_origin && !is_allowed_local_origin_for_host(req.origin, req.sec_fetch_site, bind_host)) {
+                        } else if (!is_opaque_origin && !is_allowed_readonly_origin_for_host(req.origin, bind_host)) {
                             format_http_response("403 Forbidden", "application/json", "", "{\"error\":\"forbidden_origin\"}")
                         } else {
                             let qpt = parse_query_param(req.query, "plugin_token")
                             let qtok = parse_query_param(req.query, "token")
+                            let active_tok = if (!path_tok.is_empty()) { path_tok.clone() } else if (!qpt.is_empty()) { qpt.clone() } else { "" }
                             let (auth_status, set_cookie_hdr, pre_epoch, eff_tok_for_redir) = std.sync.Shared.with_mutex(shared) { mut st =>
                                 let eff_key = effective_plugin_key(st.cookie_key.view_of(), server_ephemeral_key)
                                 let master = effective_master_token(st)
@@ -1959,8 +2063,8 @@ fn accept_http_client(
                                     (401i32, "", st.auth_epoch, redir_tok)
                                 } else {
                                     let has_cookie = !is_opaque_origin && (
-                                        (extract_overlay_cookie_scope(st.cookie_key.view_of(), master, req.cookie, now_unix) is .Some(_))
-                                        || (!exp_ov.is_empty() && extract_overlay_cookie_scope(st.cookie_key.view_of(), exp_ov, req.cookie, now_unix) is .Some(_))
+                                        (cookie_scope_for_req(st, master, req, now_unix) is .Some(_))
+                                        || (!exp_ov.is_empty() && cookie_scope_for_req(st, exp_ov, req, now_unix) is .Some(_))
                                     )
                                     if (!eff_ok && !has_cookie) {
                                         (401i32, "", st.auth_epoch, redir_tok)
@@ -1987,11 +2091,13 @@ fn accept_http_client(
                                 }
                                 let common_hdr = join_headers(cors_hdr, set_cookie_hdr)
                                 if (sub == "state") {
-                                    let jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_state_json(st, puuid) }
+                                    let raw_jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_state_json(st, puuid) }
+                                    let jb = rewrite_self_plugin_overlay_urls(raw_jb, puuid, active_tok)
                                     format_http_response("200 OK", "application/json", common_hdr, jb)
                                 } else if (sub == "widget-style") {
                                     let wid = parse_query_param(req.query, "widget")
-                                    let jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_widget_style_json(st, puuid, wid) }
+                                    let raw_jb = std.sync.Shared.with_mutex(shared) { mut st => build_plugin_widget_style_json(st, puuid, wid) }
+                                    let jb = rewrite_self_plugin_overlay_urls(raw_jb, puuid, active_tok)
                                     format_http_response("200 OK", "application/json", common_hdr, jb)
                                 } else if (sub.starts_with("media/")) {
                                     let mrest = sub[6u64..sub.len()].clone()
@@ -2029,7 +2135,7 @@ fn accept_http_client(
                                         .None => format_http_response("400 Bad Request", "text/plain; charset=utf-8", common_hdr, "invalid overlay asset path")
                                         .Some(clean_asset) => {
                                             let is_html = clean_asset == "index.html" || std.text.ascii_lower_str(clean_asset).ends_with(".html")
-                                            let (blocked_mode, mem_opt, disk_dir) = std.sync.Shared.with_mutex(shared) { mut st =>
+                                            let (blocked_mode, handler_active, pending_req_id, mem_opt, disk_dir) = std.sync.Shared.with_mutex(shared) { mut st =>
                                                 let is_uni = std.text.ascii_lower_str(st.overlay_mode.trim()) != "individual"
                                                 let b_mode = is_uni && is_html && !embedded
                                                 let akey = "${puuid}:${clean_asset}"
@@ -2037,24 +2143,77 @@ fn accept_http_client(
                                                     .Some(a.to_owned())
                                                 } else { .None }
                                                 let d_dir = st.plugin_asset_dirs.lookup(puuid) ?? ""
-                                                (b_mode, m_it, d_dir)
+                                                if (!b_mode && st.plugin_asset_handler_active) {
+                                                    let rid = st.plugin_asset_next_id
+                                                    st.plugin_asset_next_id += 1u64
+                                                    st.plugin_asset_reqs.push(PendingPluginAssetReq {
+                                                        req_id: rid
+                                                        plugin_uuid: puuid.clone()
+                                                        asset_path: clean_asset.clone()
+                                                    })
+                                                    (b_mode, true, rid, m_it, d_dir)
+                                                } else {
+                                                    (b_mode, false, 0u64, m_it, d_dir)
+                                                }
                                             }
                                             if (blocked_mode) {
                                                 format_http_response("404 Not Found", "text/plain; charset=utf-8", common_hdr, "Individual plugin overlays are disabled in Unified mode")
                                             } else {
-                                                let resolved_opt: Option<PluginOverlayAsset> = match (mem_opt) {
-                                                    .Some(a) => .Some(a)
-                                                    .None => {
-                                                        if (!disk_dir.is_empty()) {
-                                                            let full_p = "${disk_dir}/${clean_asset}"
-                                                            let rd: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full_p)?) } catch { _ => .None }
-                                                            if (rd is .Some(bytes)) {
-                                                                .Some(PluginOverlayAsset {
-                                                                    content_type: infer_mime_from_path(clean_asset)
-                                                                    body: bytes
-                                                                })
-                                                            } else { .None }
+                                                let live_opt: Option<PluginOverlayAsset> = if (handler_active) {
+                                                    let resp_opt: Option<PluginAssetResp> = .None
+                                                    let wait_timer = std.time.Timer.start()
+                                                    while (std.time.Timer.elapsed_ms(wait_timer) < 1500u64) {
+                                                        let got: Option<PluginAssetResp> = std.sync.Shared.with_mutex(shared) { mut st =>
+                                                            st.plugin_asset_resps.remove(pending_req_id)
+                                                        }
+                                                        if (got is .Some(r)) {
+                                                            resp_opt = .Some(r)
+                                                            break
+                                                        }
+                                                        std.sys.Clock.sleep(std.time.millis(2))
+                                                    }
+                                                    if (resp_opt is .None) {
+                                                        resp_opt = std.sync.Shared.with_mutex(shared) { mut st =>
+                                                            let late = st.plugin_asset_resps.remove(pending_req_id)
+                                                            if (late is .None) {
+                                                                let kept: Vec<PendingPluginAssetReq> = []
+                                                                for pr in st.plugin_asset_reqs {
+                                                                    if (pr.req_id != pending_req_id) {
+                                                                        kept.push(pr.clone())
+                                                                    }
+                                                                }
+                                                                st.plugin_asset_reqs = kept
+                                                            }
+                                                            late
+                                                        }
+                                                    }
+                                                    match (resp_opt) {
+                                                        .Some(r) => if (r.found) {
+                                                            .Some(PluginOverlayAsset {
+                                                                content_type: r.content_type
+                                                                body: r.body
+                                                            })
                                                         } else { .None }
+                                                        .None => .None
+                                                    }
+                                                } else { .None }
+
+                                                let resolved_opt: Option<PluginOverlayAsset> = match (live_opt) {
+                                                    .Some(a) => .Some(a)
+                                                    .None => match (mem_opt) {
+                                                        .Some(a) => .Some(a)
+                                                        .None => {
+                                                            if (!disk_dir.is_empty()) {
+                                                                let full_p = "${disk_dir}/${clean_asset}"
+                                                                let rd: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full_p)?) } catch { _ => .None }
+                                                                if (rd is .Some(bytes)) {
+                                                                    .Some(PluginOverlayAsset {
+                                                                        content_type: infer_mime_from_path(clean_asset)
+                                                                        body: bytes
+                                                                    })
+                                                                } else { .None }
+                                                            } else { .None }
+                                                        }
                                                     }
                                                 }
                                                 match (resolved_opt) {
@@ -2086,7 +2245,22 @@ fn accept_http_client(
                                                                 } else {
                                                                     "Referrer-Policy: no-referrer"
                                                                 }
-                                                                format_http_response_bytes("200 OK", ct, join_headers(common_hdr, sec_hdr), asset.body.view_of())
+                                                                let is_rewritable = !path_tok.is_empty() && (
+                                                                    base_mime == "text/html"
+                                                                    || base_mime == "application/javascript"
+                                                                    || base_mime == "text/javascript"
+                                                                    || base_mime == "text/css"
+                                                                )
+                                                                let out_body: Vec<u8> = if (is_rewritable) {
+                                                                    let txt_opt: Option<str> = try { .Some(std.text.from_utf8_slice(asset.body.view_of())?) } catch { _ => .None }
+                                                                    match (txt_opt) {
+                                                                        .Some(txt) => std.bytes.of_str(rewrite_self_plugin_overlay_urls(txt, puuid, path_tok))
+                                                                        .None => asset.body.clone()
+                                                                    }
+                                                                } else {
+                                                                    asset.body.clone()
+                                                                }
+                                                                format_http_response_bytes("200 OK", ct, join_headers(common_hdr, sec_hdr), out_body.view_of())
                                                             }
                                                         }
                                                     }
@@ -2180,31 +2354,58 @@ fn pump_sse_clients(
         let keep = true
         if (cli.kind == 2u8) {
             if (p_rev != cli.last_plugin_rev) {
-                let ev_chunk = std.sync.Shared.with_mutex(shared) { mut st =>
+                let (ev_chunk, max_seq) = std.sync.Shared.with_mutex(shared) { mut st =>
                     let b = std.bytes.Bytes.new()
-                    if (st.plugin_events_cache.get_view(cli.plugin_uuid) is .Some(items)) {
-                        for it in items {
+                    let new_max = cli.last_rev
+                    let used_log = false
+                    if (st.plugin_events_log.get_view(cli.plugin_uuid) is .Some(log_items)) {
+                        used_log = true
+                        for it in log_items {
                             if (it.seq > cli.last_rev) {
-                                let pay = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+                                let pay_raw = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+                                let pay = rewrite_self_plugin_overlay_urls(pay_raw, cli.plugin_uuid, cli.plugin_token)
+                                let env_json = "{\"plugin_uuid\":\"${json_escape_simple(cli.plugin_uuid)}\",\"event_name\":\"${json_escape_simple(it.event_name)}\",\"payload\":${pay}}"
                                 if (!it.event_name.trim().is_empty()) {
-                                    b.push_str("event: ${it.event_name}\ndata: ${pay}\n\n")
+                                    b.push_str("event: ${it.event_name}\ndata: ${env_json}\n\n")
                                 } else {
-                                    b.push_str("data: ${pay}\n\n")
+                                    b.push_str("data: ${env_json}\n\n")
+                                }
+                                if (it.seq > new_max) { new_max = it.seq }
+                            }
+                        }
+                    }
+                    if (!used_log) {
+                        if (st.plugin_events_cache.get_view(cli.plugin_uuid) is .Some(items)) {
+                            for it in items {
+                                if (it.seq > cli.last_rev) {
+                                    let pay_raw = if (it.payload_json.trim().is_empty()) { "{}" } else { it.payload_json.clone() }
+                                    let pay = rewrite_self_plugin_overlay_urls(pay_raw, cli.plugin_uuid, cli.plugin_token)
+                                    let env_json = "{\"plugin_uuid\":\"${json_escape_simple(cli.plugin_uuid)}\",\"event_name\":\"${json_escape_simple(it.event_name)}\",\"payload\":${pay}}"
+                                    if (!it.event_name.trim().is_empty()) {
+                                        b.push_str("event: ${it.event_name}\ndata: ${env_json}\n\n")
+                                    } else {
+                                        b.push_str("data: ${env_json}\n\n")
+                                    }
+                                    if (it.seq > new_max) { new_max = it.seq }
                                 }
                             }
                         }
                     }
-                    b.to_str() ?? ""
+                    (b.to_str() ?? "", new_max)
                 }
                 if (!ev_chunk.is_empty()) {
                     std.sys.Net.send(cli.fd, std.bytes.of_str(ev_chunk).view_of()) catch { _ => keep = false }
                 }
-                cli.last_plugin_rev = p_rev
-                cli.last_rev = p_rev
+                cli.last_plugin_rev = std.num.max<u64>(p_rev, max_seq)
+                cli.last_rev = std.num.max<u64>(cli.last_rev, max_seq)
             }
             if (keep && s_rev != cli.last_style_rev) {
                 let st_json = std.sync.Shared.with_mutex(shared) { mut st =>
-                    build_plugin_widget_style_json(st, cli.plugin_uuid, cli.widget_filter)
+                    rewrite_self_plugin_overlay_urls(
+                        build_plugin_widget_style_json(st, cli.plugin_uuid, cli.widget_filter),
+                        cli.plugin_uuid,
+                        cli.plugin_token,
+                    )
                 }
                 let sc = "event: style\ndata: ${st_json}\n\n"
                 std.sys.Net.send(cli.fd, std.bytes.of_str(sc).view_of()) catch { _ => keep = false }
@@ -2841,6 +3042,373 @@ test "live control server: encrypted overlay cookie, /api/overlay/avatar ETag/30
             assert after_rot.contains("403 Forbidden")
 
             stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        std.sync.Shared.release_mutex(move av_shared)
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+fn check_js_no_raw_newline_in_single_quotes(js: str) -> bool {
+    let in_sq = false
+    let esc = false
+    for i in 0..js.len() {
+        let ch = js.byte(i)
+        if (in_sq) {
+            if (esc) {
+                esc = false
+            } else if (ch == '\\') {
+                esc = true
+            } else if (ch == '\'') {
+                in_sq = false
+            } else if (ch == '\n' || ch == '\r') {
+                return false
+            }
+        } else if (ch == '\'') {
+            in_sq = true
+        }
+    }
+    !in_sq
+}
+
+fn extract_all_script_blocks(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while (pos < html.len()) {
+        let open_opt: Option<u64> = try { .Some(html.find_from("<script", pos)?) } catch { NotFound { .. } => .None }
+        let .Some(oi) = open_opt else { break }
+        let gt_opt: Option<u64> = try { .Some(html.find_from(">", oi)?) } catch { NotFound { .. } => .None }
+        let .Some(gi) = gt_opt else { break }
+        let close_opt: Option<u64> = try { .Some(html.find_from("</script>", gi + 1u64)?) } catch { NotFound { .. } => .None }
+        let .Some(ci) = close_opt else { break }
+        let body = html[(gi + 1u64)..ci].clone()
+        if (!body.trim().is_empty()) {
+            out.push(body)
+        }
+        pos = ci + 9u64
+    }
+    out
+}
+
+test "overlay HTML/JS escape integrity and record_plugin_overlay_event burst ring" {
+    // (a) Verify sdk.js and every rendered overlay <script> block have zero broken backslash or raw-newline escapes
+    let sdk = render_overlay_sdk_js()
+    assert !sdk.contains("includes('\\')")
+    assert !sdk.contains("lines.join('\n')")
+    assert sdk.contains("lines.join('\\n')")
+    assert check_js_no_raw_newline_in_single_quotes(sdk)
+
+    let st_html = LiveServerState {
+        plugin_widgets: [
+            PluginOverlayWidget {
+                key: "plugin:com.demo.jar:jar"
+                plugin_uuid: "com.demo.jar"
+                widget_id: "jar"
+                name: "Stream Jar"
+                entry_asset: "index.html"
+                plugin_token: "tok123"
+            }
+        ]
+    }
+    let pages = [
+        render_overlay_preview_html(st_html, "unified", "tok")
+        render_unified_canvas_html_preview(st_html, true)
+        render_unified_canvas_html(st_html)
+        render_styled_chat_overlay_html(ChatTTSOverlayStyle {}, ChatOverlayBehavior {}, 0.05, 0.12, 0.38, "")
+        render_styled_tts_overlay_html(ChatTTSOverlayStyle {}, "")
+        render_styled_subtitles_overlay_html(SubtitlesOverlayStyle {}, ChatTTSOverlayStyle {}, "")
+        render_live_chat_overlay_html("Chat", 0.05, 0.12, 0.38)
+        render_live_subtitle_overlay_html()
+        render_tts_overlay_html("")
+        render_unified_overlay_html(0.05, 0.12, 0.38, "")
+    ]
+    for page in pages {
+        let scripts = extract_all_script_blocks(page)
+        for sc in scripts {
+            assert !sc.contains("includes('\\')")
+            assert check_js_no_raw_newline_in_single_quotes(sc)
+        }
+    }
+
+    // (f) record_plugin_overlay_event preserves 12 burst "drop" events in plugin_events_log
+    //     while keeping plugin_events_cache latest-per-event, and caps ring at 256.
+    let st = LiveServerState {}
+    let rev0 = st.plugin_rev
+    record_plugin_overlay_event(mut st, "com.demo.jar", "state", "{\"cup\":{\"back_url\":\"/plugins/com.demo.jar/overlay/cups/mason-back.svg\"}}")
+    for i in 1..=12 {
+        record_plugin_overlay_event(mut st, "com.demo.jar", "drop", "{\"n\":${i}}")
+    }
+    assert st.plugin_rev == rev0 + 13u64
+    let .Some(log_v) = st.plugin_events_log.get_view("com.demo.jar") else { assert false; return }
+    assert log_v.len() == 13u64
+    assert log_v[0].event_name == "state"
+    for i in 1u64..=12u64 {
+        assert log_v[i].event_name == "drop"
+        assert log_v[i].payload_json == "{\"n\":${i}}"
+        assert log_v[i].seq == rev0 + 1u64 + i
+    }
+    let .Some(cache_v) = st.plugin_events_cache.get_view("com.demo.jar") else { assert false; return }
+    assert cache_v.len() == 2u64
+    let found_drop_latest = false
+    for c_it in cache_v {
+        if (c_it.event_name == "drop") {
+            assert c_it.payload_json == "{\"n\":12}"
+            found_drop_latest = true
+        }
+    }
+    assert found_drop_latest
+
+    // Verify ring cap at 256
+    for i in 13..=280 {
+        record_plugin_overlay_event(mut st, "com.demo.jar", "drop", "{\"n\":${i}}")
+    }
+    let .Some(capped) = st.plugin_events_log.get_view("com.demo.jar") else { assert false; return }
+    assert capped.len() == MAX_PLUGIN_EVENT_LOG_LEN
+    assert capped[capped.len() - 1u64].payload_json == "{\"n\":280}"
+}
+
+test "live control server: preview=1 propagation, cross-site read-only GET vs cookie auth, /t/<tok>/ rewrite, on-demand GetOverlayAsset, and burst SSE delivery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let key0 = generate_overlay_cookie_key()
+        let master_tok = "master-overlay-test"
+        let ov_tok = derive_overlay_token(master_tok)
+        let pl_tok = derive_plugin_overlay_token(master_tok, "com.demo.jar")
+        let shared = std.sync.Shared.new_mutex(LiveServerState {
+            cookie_key: key0
+            plugin_asset_handler_active: true
+            plugin_widgets: [
+                PluginOverlayWidget {
+                    key: "plugin:com.demo.jar:jar"
+                    plugin_uuid: "com.demo.jar"
+                    widget_id: "jar"
+                    name: "Stream Jar"
+                    entry_asset: "index.html"
+                    supports_host_theme: true
+                }
+            ]
+        })
+        std.sync.Shared.with_mutex(shared) { mut st =>
+            st.plugin_assets_mem.insert("com.demo.jar:fallback.js", PluginOverlayAsset {
+                content_type: "application/javascript; charset=utf-8"
+                body: std.bytes.of_str("const FALLBACK='/plugins/com.demo.jar/overlay/skins/a.png';")
+            })
+            record_plugin_overlay_event(
+                mut st,
+                "com.demo.jar",
+                "state",
+                "{\"cup\":{\"back_url\":\"/plugins/com.demo.jar/overlay/cups/mason-back.svg\",\"front_url\":\"/plugins/com.demo.jar/overlay/cups/mason-front.svg\"}}",
+            )
+        }
+        let av_st = AvatarStore {}
+        let png = make_test_png(64u32, 64u32, 56u8, 189u8, 248u8)
+        let .Some((_p, _u, stem)) = normalize_avatar_platform_user("twitch", "alice") else { assert false; return }
+        let _ = av_st.store_validated_bytes("twitch", "alice", "https://static-cdn.jtvnw.net/a.png", png.view_of(), av_st.current_gen(stem), 1000)
+        let av_shared = std.sync.Shared.new_mutex(av_st)
+
+        let ch = std.sync.Channel.new<ServerCmd>(16)
+        let sink = ch.sink()
+        let stop = std.sync.Atomic.new(false)
+        let ready_port = std.sync.Atomic.new(0u64)
+        let dynamic_counter = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                let ss = shared.share()
+                let avs = av_shared.share()
+                let sk = std.sync.Sink.share(sink)
+                run_control_server_bound_with_avatars("127.0.0.1", 0u16, ss, avs, sk, stop) { ok, p, _msg =>
+                    if (ok) { ready_port.store(p.to_u64(), .Release) }
+                }
+                std.sync.Shared.release_mutex(move ss)
+                std.sync.Shared.release_mutex(move avs)
+                std.sync.Sink.release(move sk)
+            }
+            // Mock on-demand plugin asset handler worker (mirrors tc-desktop run_bot_plugin_worker)
+            let asset_worker = fork {
+                let ss = shared.share()
+                while (!stop.load(.Acquire)) {
+                    let reqs: Vec<PendingPluginAssetReq> = std.sync.Shared.with_mutex(ss) { mut st =>
+                        std.mem.take(mut st.plugin_asset_reqs)
+                    }
+                    if (reqs.len() == 0u64) {
+                        std.sys.Clock.sleep(std.time.millis(2))
+                        continue
+                    }
+                    for r in reqs {
+                        let resp = if (r.plugin_uuid == "com.demo.jar" && r.asset_path == "index.html") {
+                            PluginAssetResp {
+                                found: true
+                                content_type: "text/html; charset=utf-8"
+                                body: std.bytes.of_str("<html><script src=\"/plugins/com.demo.jar/overlay/jar.js\"></script><script>fetch('/plugins/com.demo.jar/overlay/data/768x432.json');</script></html>")
+                            }
+                        } else if (r.plugin_uuid == "com.demo.jar" && r.asset_path == "jar.js") {
+                            PluginAssetResp {
+                                found: true
+                                content_type: "application/javascript; charset=utf-8"
+                                body: std.bytes.of_str("const BASE='/plugins/com.demo.jar/overlay/';const OTHER='/plugins/com.other/overlay/x.js';")
+                            }
+                        } else if (r.plugin_uuid == "com.demo.jar" && r.asset_path == "data/768x432.json") {
+                            let n = dynamic_counter.fetch_add(1u64, .AcqRel) + 1u64
+                            PluginAssetResp {
+                                found: true
+                                content_type: "application/json; charset=utf-8"
+                                body: std.bytes.of_str("{\"gen\":${n}}")
+                            }
+                        } else if (r.plugin_uuid == "com.demo.jar" && r.asset_path == "cups/mason-back.svg") {
+                            PluginAssetResp {
+                                found: true
+                                content_type: "image/svg+xml"
+                                body: std.bytes.of_str("<svg><rect width=\"10\" height=\"10\"/></svg>")
+                            }
+                        } else {
+                            PluginAssetResp { found: false }
+                        }
+                        std.sync.Shared.with_mutex(ss) { mut st =>
+                            st.plugin_asset_resps.insert(r.req_id, resp)
+                        }
+                    }
+                }
+                std.sync.Shared.release_mutex(move ss)
+            }
+
+            let port: u16 = 0u16
+            for _ in 0..80 {
+                let p = ready_port.load(.Acquire)
+                if (p > 0u64) { port = p.to_u16(); break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert port > 0u16
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+
+            // (b) /overlay?preview=1 propagates &preview=1 to plugin iframe src; /overlay omits it
+            let uni_live = http_roundtrip(addr, "GET /overlay HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert uni_live.contains("200 OK") && uni_live.contains("?widget=jar&embedded=1\"") && !uni_live.contains("&preview=1")
+            let uni_prev = http_roundtrip(addr, "GET /overlay?preview=1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert uni_prev.contains("200 OK") && uni_prev.contains("?widget=jar&embedded=1&preview=1\"")
+
+            // (c) Tokenless mode: Sec-Fetch-Site: cross-site with empty Origin ALLOWED on /api/overlay/avatar
+            let (av_xs_ok, av_xs_len) = http_roundtrip_head(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert av_xs_ok.contains("200 OK") && av_xs_len > 0u64
+
+            // Enable master token to verify token-protected cookie rejection on cross-site vs capability token allow
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.api_token = master_tok.clone()
+                st.overlay_token = ""
+            }
+            let ov_mint = http_roundtrip(addr, "GET /overlay?token=${ov_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            assert ov_mint.contains("200 OK") && ov_mint.contains("Set-Cookie: tc_overlay_token=")
+            let cookie_val = ""
+            for ln in ov_mint.split("\r\n") {
+                if (ln.starts_with("Set-Cookie: tc_overlay_token=")) {
+                    let rest = ln[29..ln.len()].clone()
+                    let sc = rest.find(";") catch { _ => rest.len() }
+                    cookie_val = rest[0..sc].trim()
+                    break
+                }
+            }
+            assert !cookie_val.is_empty()
+
+            // Ambient cookie MUST still be rejected when Sec-Fetch-Site: cross-site!
+            let av_cookie_xs = http_roundtrip(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=${cookie_val}\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert av_cookie_xs.contains("403 Forbidden")
+            let pl_cookie_xs = http_roundtrip(addr, "GET /plugins/com.demo.jar/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: tc_overlay_token=${cookie_val}\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert pl_cookie_xs.contains("401 Unauthorized")
+            // Explicit token on avatar with Sec-Fetch-Site: cross-site succeeds!
+            let (av_tok_xs, av_tok_len) = http_roundtrip_head(addr, "GET /api/overlay/avatar?platform=twitch&user=alice&size=thumb&token=${ov_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert av_tok_xs.contains("200 OK") && av_tok_len > 0u64
+            // Mutation POST with Sec-Fetch-Site: cross-site is still 403 Forbidden!
+            let mut_xs = http_roundtrip(addr, "POST /plugins/com.demo.jar/action HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+            assert mut_xs.contains("403 Forbidden")
+
+            // (d) & (e) Sandboxed subresources (Sec-Fetch-Site: cross-site, empty Origin) & Origin: null fetch
+            //     with /t/<pl_tok>/ rewrite self-plugin URLs, preserve Origin: null enforcement, and serve dynamic assets fresh!
+            let html_r = http_roundtrip(addr, "GET /plugins/com.demo.jar/t/${pl_tok}/overlay/index.html?embedded=1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert html_r.contains("200 OK")
+            assert html_r.contains("Content-Security-Policy: sandbox allow-scripts;")
+            assert html_r.contains("Referrer-Policy: no-referrer")
+            assert html_r.contains("src=\"/plugins/com.demo.jar/t/${pl_tok}/overlay/jar.js\"")
+            assert html_r.contains("fetch('/plugins/com.demo.jar/t/${pl_tok}/overlay/data/768x432.json')")
+
+            let js_r = http_roundtrip(addr, "GET /plugins/com.demo.jar/t/${pl_tok}/overlay/jar.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert js_r.contains("200 OK")
+            assert js_r.contains("const BASE='/plugins/com.demo.jar/t/${pl_tok}/overlay/';")
+            assert js_r.contains("const OTHER='/plugins/com.other/overlay/x.js';")
+
+            // Dynamic JSON served fresh on each call (gen:1 then gen:2) with Origin: null + ACAO: *
+            let dyn1 = http_roundtrip(addr, "GET /plugins/com.demo.jar/t/${pl_tok}/overlay/data/768x432.json HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert dyn1.contains("200 OK") && dyn1.contains("Access-Control-Allow-Origin: *") && dyn1.contains("{\"gen\":1}")
+            let dyn2 = http_roundtrip(addr, "GET /plugins/com.demo.jar/t/${pl_tok}/overlay/data/768x432.json HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert dyn2.contains("200 OK") && dyn2.contains("{\"gen\":2}")
+
+            // Origin: null WITHOUT valid token STILL fails with 401 Unauthorized!
+            let null_unauth = http_roundtrip(addr, "GET /plugins/com.demo.jar/overlay/data/768x432.json HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\n\r\n")
+            assert null_unauth.contains("401 Unauthorized")
+
+            // Fallback to plugin_assets_mem when on-demand returns found: false (still rewrites self-plugin URLs!)
+            let fb_r = http_roundtrip(addr, "GET /plugins/com.demo.jar/t/${pl_tok}/overlay/fallback.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert fb_r.contains("200 OK") && fb_r.contains("const FALLBACK='/plugins/com.demo.jar/t/${pl_tok}/overlay/skins/a.png';")
+            let miss_r = http_roundtrip(addr, "GET /plugins/com.demo.jar/t/${pl_tok}/overlay/nope.json HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert miss_r.contains("404 Not Found")
+
+            // /state (both /t/<tok>/state and ?plugin_token=<tok>) rewrites cup.back_url/front_url
+            let st_q = http_roundtrip(addr, "GET /plugins/com.demo.jar/state?plugin_token=${pl_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert st_q.contains("200 OK") && st_q.contains("Access-Control-Allow-Origin: *")
+            assert st_q.contains("/plugins/com.demo.jar/t/${pl_tok}/overlay/cups/mason-back.svg")
+            let st_p = http_roundtrip(addr, "GET /plugins/com.demo.jar/t/${pl_tok}/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\n\r\n")
+            assert st_p.contains("200 OK") && st_p.contains("/plugins/com.demo.jar/t/${pl_tok}/overlay/cups/mason-front.svg")
+
+            // (f) Live plugin SSE stream: initial replay has "state" with rewritten URLs,
+            //     then 12 burst "drop" events ALL stream in exact order without re-sending "state"!
+            let sse_fd = std.sys.Net.connect(addr, .None) catch { _ => { assert false; return } }
+            defer { std.sys.Net.close_quiet(move sse_fd) }
+            let sse_req = "GET /plugins/com.demo.jar/events?plugin_token=${pl_tok}&widget=jar HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: null\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+            let _ = std.sys.Net.send(sse_fd, std.bytes.of_str(sse_req).view_of()) catch { _ => () }
+            let init_buf = std.bytes.Bytes.with_capacity(4096u64)
+            let _ = std.sys.Net.recv_upto(sse_fd, mut init_buf, 4096u64) catch { _ => 0u64 }
+            let init_s = init_buf.to_str() ?? ""
+            assert init_s.contains("200 OK") && init_s.contains("Access-Control-Allow-Origin: *")
+            assert init_s.contains("event: state\n") && init_s.contains("/plugins/com.demo.jar/t/${pl_tok}/overlay/cups/mason-back.svg")
+
+            // Fire 12 burst "drop" events while SSE client is connected!
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                for i in 1..=12 {
+                    record_plugin_overlay_event(
+                        mut st,
+                        "com.demo.jar",
+                        "drop",
+                        "{\"seq_idx\":${i},\"sheet_url\":\"/plugins/com.demo.jar/overlay/skins/gems.png\"}",
+                    )
+                }
+            }
+            std.sys.Net.set_nonblocking(sse_fd, true) catch { _ => () }
+            let burst_buf = std.bytes.Bytes.with_capacity(8192u64)
+            let tmp_b = std.bytes.Bytes.with_capacity(4096u64)
+            for _ in 0..40 {
+                tmp_b.clear()
+                let rn = std.sys.Net.recv_upto(sse_fd, mut tmp_b, 4096u64) catch { _ => 0u64 }
+                if (rn > 0u64) {
+                    burst_buf.push_bytes(tmp_b.view_of())
+                    let cur = burst_buf.to_str() ?? ""
+                    if (cur.contains("\"seq_idx\":12")) { break }
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            let burst_s = burst_buf.to_str() ?? ""
+            // Must NOT re-send already-replayed "state" event!
+            assert !burst_s.contains("event: state\n")
+            // All 12 burst "drop" events must arrive in exact order with rewritten sheet_url!
+            let prev_pos: u64 = 0u64
+            for i in 1..=12 {
+                let needle = "\"seq_idx\":${i},\"sheet_url\":\"/plugins/com.demo.jar/t/${pl_tok}/overlay/skins/gems.png\""
+                let found_pos = burst_s.find_from(needle, prev_pos) catch { _ => 0u64 }
+                assert found_pos > 0u64 && found_pos >= prev_pos
+                prev_pos = found_pos + needle.len()
+            }
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move asset_worker)
             let _ = std.tasks.Task.join_ok(move srv)
         }
         std.sync.Sink.release(move sink)
