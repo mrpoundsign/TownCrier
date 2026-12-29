@@ -199,6 +199,7 @@ type eventSubChatNotificationEvent struct {
 		RecipientUserName  string `json:"recipient_user_name"`
 		RecipientUserLogin string `json:"recipient_user_login"`
 		SubTier            string `json:"sub_tier"`
+		CommunityGiftID    string `json:"community_gift_id"`
 	} `json:"sub_gift"`
 	CommunitySubGift *struct {
 		ID              string `json:"id"`
@@ -375,6 +376,7 @@ type eventSubParseOptions struct {
 	skipChatHighlighted       bool
 	skipChatPowerUp           bool
 	skipAutoRedemptionPowerUp bool
+	giftTracker               *communityGiftTracker
 }
 
 // ParseEventSubNotification parses a Twitch EventSub notification payload into a normalized chat.Event.
@@ -476,7 +478,7 @@ func parseEventSubNotificationWithOptions(subType string, msgID string, eventRaw
 		return parseBitsUseEvent(msgID, eventRaw, fallbackChannel, catalog)
 
 	case "channel.chat.notification":
-		return parseChatNotificationEvent(msgID, eventRaw, fallbackChannel, catalog)
+		return parseChatNotificationEvent(msgID, eventRaw, fallbackChannel, catalog, opts.giftTracker)
 
 	case "channel.chat.message":
 		return parseChatMessageEventWithOptions(msgID, eventRaw, fallbackChannel, catalog, opts)
@@ -961,7 +963,7 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 	}, nil
 }
 
-func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog) (*chat.Event, error) {
+func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog, giftTracker *communityGiftTracker) (*chat.Event, error) {
 	var ce eventSubChatNotificationEvent
 	if err := json.Unmarshal(eventRaw, &ce); err != nil {
 		return nil, fmt.Errorf("unmarshal channel.chat.notification event: %w", err)
@@ -969,6 +971,11 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 
 	noticeType := strings.ToLower(strings.TrimSpace(ce.NoticeType))
 	noticeType = strings.TrimPrefix(noticeType, "shared_chat_")
+
+	ch := cleanChannelName(ce.BroadcasterUserLogin)
+	if ch == "" {
+		ch = fallbackChannel
+	}
 
 	userLogin := strings.ToLower(strings.TrimSpace(ce.ChatterUserLogin))
 	displayName := strings.TrimSpace(ce.ChatterUserName)
@@ -1052,29 +1059,80 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 			}
 		}
 	case "sub_gift":
-		kind = chat.EventKindGiftSub
 		count = 1
+		var communityGiftID string
+		var recipientID, recipientLogin, recipientDisplay string
 		if ce.SubGift != nil {
-			recipient = strings.TrimSpace(ce.SubGift.RecipientUserName)
-			if recipient == "" {
-				recipient = strings.TrimSpace(ce.SubGift.RecipientUserLogin)
+			communityGiftID = strings.TrimSpace(ce.SubGift.CommunityGiftID)
+			recipientID = strings.TrimSpace(ce.SubGift.RecipientUserID)
+			recipientLogin = strings.ToLower(strings.TrimSpace(ce.SubGift.RecipientUserLogin))
+			recipientDisplay = strings.TrimSpace(ce.SubGift.RecipientUserName)
+			if recipientDisplay == "" {
+				recipientDisplay = recipientLogin
+			}
+			if recipientLogin == "" {
+				recipientLogin = strings.ToLower(recipientDisplay)
 			}
 			subTier = formatTwitchSubPlan(ce.SubGift.SubTier)
 		}
-		if recipient != "" {
-			text = "gifted a subscription to " + recipient
+		gifterKey := giftTrackerKey(userID, userLogin, ce.ChatterIsAnonymous)
+		isCommunityGift := communityGiftID != ""
+		if giftTracker != nil {
+			if isCommunityGift {
+				giftTracker.Consume(ch, communityGiftID, gifterKey)
+			} else {
+				isCommunityGift = giftTracker.Consume(ch, "", gifterKey)
+			}
+		}
+		if isCommunityGift {
+			kind = chat.EventKindGiftRedemption
+			gifterDisplay := displayName
+			if gifterDisplay == "" {
+				gifterDisplay = userLogin
+			}
+			recipient = gifterDisplay
+			if recipientLogin != "" {
+				userID = recipientID
+				userLogin = recipientLogin
+				displayName = recipientDisplay
+				roles = nil
+				isBotSignal = false
+				ce.Color = ""
+			}
+			if gifterDisplay != "" {
+				text = "Received a gift subscription from " + gifterDisplay
+			} else {
+				text = "Received a gift subscription"
+			}
 			emotes = nil
+		} else {
+			kind = chat.EventKindGiftSub
+			recipient = recipientDisplay
+			if recipient != "" {
+				text = "gifted a subscription to " + recipient
+				emotes = nil
+			}
 		}
 	case "community_sub_gift":
 		kind = chat.EventKindGiftSub
 		count = 1
+		var communityGiftID string
 		if ce.CommunitySubGift != nil {
+			communityGiftID = strings.TrimSpace(ce.CommunitySubGift.ID)
 			if ce.CommunitySubGift.Total > 0 {
 				count = ce.CommunitySubGift.Total
 			}
 			subTier = formatTwitchSubPlan(ce.CommunitySubGift.SubTier)
 		}
-		text = fmt.Sprintf("gifted %d community subscriptions!", count)
+		if giftTracker != nil {
+			gifterKey := giftTrackerKey(userID, userLogin, ce.ChatterIsAnonymous)
+			giftTracker.Record(ch, communityGiftID, gifterKey, count)
+		}
+		if count == 1 {
+			text = "gifted 1 community subscription!"
+		} else {
+			text = fmt.Sprintf("gifted %d community subscriptions!", count)
+		}
 		emotes = nil
 	case "prime_paid_upgrade":
 		kind = chat.EventKindSubUpgrade
@@ -1163,10 +1221,6 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 		return nil, nil
 	}
 
-	ch := cleanChannelName(ce.BroadcasterUserLogin)
-	if ch == "" {
-		ch = fallbackChannel
-	}
 	id := strings.TrimSpace(ce.MessageID)
 	if id == "" {
 		id = msgID
@@ -1737,6 +1791,7 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 				skipChatHighlighted:       autoRedemptionSubscribed,
 				skipChatPowerUp:           bitsUseSubscribed,
 				skipAutoRedemptionPowerUp: bitsUseSubscribed,
+				giftTracker:               c.giftTracker,
 			})
 			if err != nil {
 				log.Printf("[Twitch EventSub] Error parsing %s notification: %v", subType, err)
