@@ -92,6 +92,7 @@ type Session struct {
 	tiktokConnector   *tiktok.Connector
 	onTikTokStatus    func(status string, detail string)
 	tiktokLikes       *tiktokLikeTracker
+	tiktokShareSeen   map[string]struct{}
 	kickConnector     *kick.Connector
 	kickOAuth         *kick.OAuthManager
 	onKickStatus      func(status string, detail string)
@@ -936,6 +937,7 @@ func (s *Session) Start() error {
 	}
 
 	s.running = true
+	clear(s.tiktokShareSeen)
 	q := s.queue
 	cfg := s.cfg.Clone()
 	tw := s.twitchConnector
@@ -1026,6 +1028,7 @@ func (s *Session) Stop() error {
 	}
 
 	s.running = false
+	clear(s.tiktokShareSeen)
 	q := s.queue
 	micMon := s.micMonitor
 	tw := s.twitchConnector
@@ -1077,6 +1080,7 @@ func (s *Session) Close() error {
 	}
 	s.mu.Lock()
 	s.running = false
+	clear(s.tiktokShareSeen)
 	s.onTwitchStatus = nil
 	s.onYouTubeStatus = nil
 	s.onTikTokStatus = nil
@@ -2806,6 +2810,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 			s.router.ResetChatterVoices()
 			s.router.ResetChatterPositions()
 		}
+		s.resetTikTokShareSeen()
 		resetCommitted = s.applyStreamStartResetLocked(newSessionID, sessionStartedAt, allLiveIdent)
 	case bindExistingRun:
 		resetCommitted = s.applyBindStreamSessionLocked(newSessionID, sessionStartedAt, allLiveIdent)
@@ -3891,6 +3896,48 @@ func (s *Session) shouldIgnoreForBotsOrViewers(event *chat.Event, cfg *config.Co
 	return false
 }
 
+func tiktokShareDedupeKey(event *chat.Event) string {
+	if event == nil {
+		return ""
+	}
+	platform := strings.ToLower(strings.TrimSpace(event.Platform))
+	if userID := strings.TrimSpace(event.UserID); userID != "" {
+		return platform + ":id:" + userID
+	}
+	if userName := strings.ToLower(strings.TrimSpace(event.UserName)); userName != "" {
+		return platform + ":user:" + userName
+	}
+	if displayName := strings.ToLower(strings.TrimSpace(event.DisplayName)); displayName != "" {
+		return platform + ":name:" + displayName
+	}
+	return ""
+}
+
+// markTikTokShareSeen records a TikTok share viewer for the current session and returns true
+// if this viewer has already had a TikTok share announced in the current session.
+func (s *Session) markTikTokShareSeen(event *chat.Event) bool {
+	key := tiktokShareDedupeKey(event)
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tiktokShareSeen == nil {
+		s.tiktokShareSeen = make(map[string]struct{})
+	}
+	if _, seen := s.tiktokShareSeen[key]; seen {
+		return true
+	}
+	s.tiktokShareSeen[key] = struct{}{}
+	return false
+}
+
+func (s *Session) resetTikTokShareSeen() {
+	s.mu.Lock()
+	clear(s.tiktokShareSeen)
+	s.mu.Unlock()
+}
+
 // DispatchEvent routes an inbound stream event through bot matching, routing, sanitization, and queueing.
 func (s *Session) DispatchEvent(event *chat.Event) error {
 	if event == nil {
@@ -4057,6 +4104,17 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 					event.EmoteSpans = chat.ShiftEmoteSpans(event.EmoteSpans, -prefixRunes, utf8.RuneCountInString(strippedText))
 				}
 			}
+		}
+	}
+
+	// 2a. Per-session TikTok share TTS deduplication (Issue #297)
+	// Runs after the notification Enabled check so shares received while Share
+	// notifications are disabled do not consume a viewer's first announcement.
+	if strings.EqualFold(event.Platform, "tiktok") && event.Kind == chat.EventKindShare {
+		if s.markTikTokShareSeen(event) {
+			log.Printf("[Session] Duplicate TikTok share suppressed for TTS: user=%q userID=%q", event.UserName, event.UserID)
+			_ = s.recordEventLogChecked(event, s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedSanitized, "Duplicate TikTok share suppressed for this session"))
+			return nil
 		}
 	}
 
