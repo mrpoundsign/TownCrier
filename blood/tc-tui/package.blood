@@ -5,9 +5,11 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "tc-app", source: .Path { path: "../tc-app" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "tc-config", source: .Path { path: "../tc-config" } }
         Dep { name: "tc-chat", source: .Path { path: "../tc-chat" } }
+        Dep { name: "tc-platforms", source: .Path { path: "../tc-platforms" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-queue", source: .Path { path: "../tc-queue" } }
     ]
 }

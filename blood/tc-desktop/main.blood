@@ -1,6 +1,6 @@
 namespace tc_desktop
 
-// TownCrier Native Desktop App (Blood v0.0.25 + pkg/ui).
+// TownCrier Native Desktop App (Blood v0.0.26 + pkg/ui).
 // 100% live runtime, ZERO fake/mock data:
 //   - Real PulseAudio playback + microphone capture (Mic-Gate VAD Duck/Pause)
 //   - Real LAN GPU TTS (full live voice catalog) + Whisper STT + gemma4:12b auto-translate

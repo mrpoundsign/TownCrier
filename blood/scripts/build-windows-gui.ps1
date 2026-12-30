@@ -1,6 +1,6 @@
 # Builds the native Windows D3D12/DirectWrite TownCrier-blood.exe.
 # Prerequisites on Windows:
-#   - Blood v0.0.25 installed (install.ps1 from https://github.com/anomalyco/blood/releases)
+#   - Blood v0.0.26 installed (install.ps1 from https://github.com/anomalyco/blood/releases)
 #   - Visual Studio Build Tools (C++ desktop workload + Windows 10/11 SDK) + LLVM/Clang 16+
 $ErrorActionPreference = "Stop"
 

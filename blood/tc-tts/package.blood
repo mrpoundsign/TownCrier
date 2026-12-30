@@ -2,6 +2,7 @@ Package {
     name: "tc_tts"
     version: "0.1.0"
     deps: [
+        Dep { name: "audio", source: .Blood }
         Dep { name: "tc-config", source: .Path { path: "../tc-config" } }
         Dep { name: "tc-audio", source: .Path { path: "../tc-audio" }, caps: [.Fs] }
     ]
