@@ -623,4 +623,156 @@ func TestRouterAssignChatterPositionConcurrentDistinct(t *testing.T) {
 	}
 }
 
+func TestRouterGiftSubSingularAndPlural(t *testing.T) {
+	router := NewRouter()
+	cfg := config.DefaultConfig()
+	cfg.GlobalChatRules.NaturalizeNames = false
+
+	tests := []struct {
+		name      string
+		cfgMod    func(*config.Config)
+		event     *Event
+		wantText  string
+	}{
+		{
+			name: "twitch default plural",
+			event: &Event{
+				Platform:    "twitch",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       5,
+			},
+			wantText: "Alice gifted 5 subscriptions!",
+		},
+		{
+			name: "twitch default singular with recipient",
+			event: &Event{
+				Platform:    "twitch",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       1,
+				Recipient:   "Bob",
+			},
+			wantText: "Alice gifted a subscription to Bob!",
+		},
+		{
+			name: "twitch default singular without recipient",
+			event: &Event{
+				Platform:    "twitch",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       1,
+			},
+			wantText: "Alice gifted a subscription!",
+		},
+		{
+			name: "twitch default zero count coerces to singular",
+			event: &Event{
+				Platform:    "twitch",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       0,
+			},
+			wantText: "Alice gifted a subscription!",
+		},
+		{
+			name: "fallback template singular with recipient",
+			cfgMod: func(c *config.Config) {
+				c.Platforms = map[string]config.PlatformConfig{}
+			},
+			event: &Event{
+				Platform:    "twitch",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       1,
+				Recipient:   "Bob",
+			},
+			wantText: "Alice gifted a subscription to Bob!",
+		},
+		{
+			name: "fallback template plural",
+			cfgMod: func(c *config.Config) {
+				c.Platforms = map[string]config.PlatformConfig{}
+			},
+			event: &Event{
+				Platform:    "twitch",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       3,
+			},
+			wantText: "Alice gifted 3 subscriptions!",
+		},
+		{
+			name: "youtube default singular",
+			event: &Event{
+				Platform:    "youtube",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       1,
+			},
+			wantText: "Alice gifted a membership!",
+		},
+		{
+			name: "tiktok default singular",
+			event: &Event{
+				Platform:    "tiktok",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       1,
+			},
+			wantText: "Alice gifted a Super Fan membership!",
+		},
+		{
+			name: "custom user template preserved verbatim for count 1",
+			cfgMod: func(c *config.Config) {
+				p := c.Platforms["twitch"]
+				n := p.Notifications["gift_sub"]
+				n.Template = "{user} dropped {count} hype bombs!"
+				p.Notifications["gift_sub"] = n
+				c.Platforms["twitch"] = p
+			},
+			event: &Event{
+				Platform:    "twitch",
+				UserName:    "alice",
+				DisplayName: "Alice",
+				Kind:        EventKindGiftSub,
+				Count:       1,
+			},
+			wantText: "Alice dropped 1 hype bombs!",
+		},
+		{
+			name: "twitch gift redemption uses subscription wording",
+			event: &Event{
+				Platform:    "twitch",
+				UserName:    "lucky",
+				DisplayName: "Lucky",
+				Kind:        EventKindGiftRedemption,
+				Recipient:   "Alice",
+			},
+			wantText: "Lucky received a gift subscription from Alice!",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runCfg := cfg.Clone()
+			if tc.cfgMod != nil {
+				tc.cfgMod(runCfg)
+			}
+			got := router.Resolve(tc.event, runCfg)
+			if got.Text != tc.wantText {
+				t.Errorf("got %q, want %q", got.Text, tc.wantText)
+			}
+		})
+	}
+}
+
 

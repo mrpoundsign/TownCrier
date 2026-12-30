@@ -123,6 +123,7 @@ type Connector struct {
 	oauthValidateURL string
 	httpClient       *http.Client
 	cheermotes       *CheermoteCatalog
+	giftTracker      *communityGiftTracker
 	seenEventIDs     map[string]struct{}
 	seenEventOrder   []string
 	onEvent          func(event *chat.Event)
@@ -185,6 +186,7 @@ func NewConnector(
 		helixBaseURL:     DefaultHelixBaseURL,
 		oauthValidateURL: DefaultOAuthValidateURL,
 		httpClient:       &http.Client{Timeout: 10 * time.Second},
+		giftTracker:      newCommunityGiftTracker(),
 		onEvent:          onEvent,
 		onModeration:     onModeration,
 		onStatusChange:   onStatusChange,
@@ -519,6 +521,7 @@ func (c *Connector) disconnectLocked() {
 	c.setStreamLiveLocked(false)
 	c.broadcasterID = ""
 	c.cheermotes = nil
+	c.giftTracker.Reset()
 	c.followerCache = make(map[string]followerCacheEntry)
 	if c.client != nil {
 		_ = c.client.Disconnect()
@@ -747,7 +750,16 @@ func (c *Connector) handleUserNotice(msg twitch.UserNoticeMessage) {
 		displayName = msg.User.Name
 	}
 
+	ch := cleanChannelName(msg.Channel)
+	if ch == "" {
+		ch = c.Channel()
+	}
+
+	userID := msg.User.ID
+	userName := msg.User.Name
+	userColor := extractTwitchIRCColor(msg.User.Color, msg.Tags)
 	roles := extractRoles(msg.User.Badges)
+	isBotSignal := hasTwitchBotBadge(msg.User.Badges)
 	emotes := mapEmotes(msg.Emotes)
 
 	var kind chat.EventKind
@@ -778,13 +790,45 @@ func (c *Connector) handleUserNotice(msg twitch.UserNoticeMessage) {
 		}
 		count = 1
 	case "subgift", "anonsubgift":
-		kind = chat.EventKindGiftSub
-		recipient = msg.MsgParams["msg-param-recipient-display-name"]
-		if recipient == "" {
-			recipient = msg.MsgParams["msg-param-recipient-user-name"]
-		}
-		text = "gifted a subscription to " + recipient
 		count = 1
+		recipientID := strings.TrimSpace(msg.MsgParams["msg-param-recipient-id"])
+		recipientLogin := strings.ToLower(strings.TrimSpace(msg.MsgParams["msg-param-recipient-user-name"]))
+		recipientDisplay := strings.TrimSpace(msg.MsgParams["msg-param-recipient-display-name"])
+		if recipientDisplay == "" {
+			recipientDisplay = recipientLogin
+		}
+		if recipientLogin == "" {
+			recipientLogin = strings.ToLower(recipientDisplay)
+		}
+		originID := strings.TrimSpace(msg.MsgParams["msg-param-origin-id"])
+		isAnon := msg.MsgID == "anonsubgift"
+		gifterKey := giftTrackerKey(userID, userName, isAnon)
+		if c.giftTracker != nil && c.giftTracker.Consume(ch, originID, gifterKey) {
+			kind = chat.EventKindGiftRedemption
+			gifterDisplay := displayName
+			if isAnon && (gifterDisplay == "" || strings.EqualFold(gifterDisplay, "ananonymousgifter")) {
+				gifterDisplay = "Anonymous"
+			}
+			recipient = gifterDisplay
+			if recipientLogin != "" {
+				userID = recipientID
+				userName = recipientLogin
+				displayName = recipientDisplay
+				userColor = ""
+				roles = nil
+				isBotSignal = false
+			}
+			if gifterDisplay != "" {
+				text = "Received a gift subscription from " + gifterDisplay
+			} else {
+				text = "Received a gift subscription"
+			}
+			emotes = nil
+		} else {
+			kind = chat.EventKindGiftSub
+			recipient = recipientDisplay
+			text = "gifted a subscription to " + recipient
+		}
 	case "submysterygift":
 		kind = chat.EventKindGiftSub
 		if cStr, ok := msg.MsgParams["msg-param-mass-gift-count"]; ok {
@@ -793,7 +837,16 @@ func (c *Connector) handleUserNotice(msg twitch.UserNoticeMessage) {
 		if count <= 0 {
 			count = 1
 		}
-		text = "gifted " + strconv.Itoa(count) + " community subscriptions!"
+		if c.giftTracker != nil {
+			originID := strings.TrimSpace(msg.MsgParams["msg-param-origin-id"])
+			gifterKey := giftTrackerKey(userID, userName, false)
+			c.giftTracker.Record(ch, originID, gifterKey, count)
+		}
+		if count == 1 {
+			text = "gifted 1 community subscription!"
+		} else {
+			text = "gifted " + strconv.Itoa(count) + " community subscriptions!"
+		}
 	case "primepaidupgrade":
 		kind = chat.EventKindSubUpgrade
 		text = msg.Message
@@ -888,23 +941,18 @@ func (c *Connector) handleUserNotice(msg twitch.UserNoticeMessage) {
 		return
 	}
 
-	ch := cleanChannelName(msg.Channel)
-	if ch == "" {
-		ch = c.Channel()
-	}
-
 	ev := &chat.Event{
 		ID:          msg.ID,
 		Platform:    "twitch",
 		Channel:     ch,
 		Kind:        kind,
 		Timestamp:   msg.Time,
-		UserID:      msg.User.ID,
-		UserName:    msg.User.Name,
+		UserID:      userID,
+		UserName:    userName,
 		DisplayName: displayName,
-		UserColor:   extractTwitchIRCColor(msg.User.Color, msg.Tags),
+		UserColor:   userColor,
 		Roles:       roles,
-		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
+		IsBotSignal: isBotSignal,
 		Text:        text,
 		EmoteSpans:  emotes,
 		Amount:      amount,

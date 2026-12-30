@@ -1359,4 +1359,194 @@ func TestEventSubChatAndModerationShareMetadataTimestamp(t *testing.T) {
 	}
 }
 
+func TestParseEventSubGiftSubConsolidation(t *testing.T) {
+	t.Parallel()
+
+	// 1. community_sub_gift emits a single EventKindGiftSub with total count
+	communityRaw := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"chatter_user_id": "100",
+		"chatter_user_login": "generousgifter",
+		"chatter_user_name": "GenerousGifter",
+		"color": "#1E90FF",
+		"message_id": "notif-comm-1",
+		"notice_type": "community_sub_gift",
+		"community_sub_gift": {
+			"id": "cg-500",
+			"total": 5,
+			"sub_tier": "1000"
+		}
+	}`)
+	commEv, err := ParseEventSubNotification("channel.chat.notification", "env-comm-1", communityRaw, "mrpoundsign")
+	if err != nil || commEv == nil {
+		t.Fatalf("ParseEventSubNotification(community_sub_gift) err=%v ev=%v", err, commEv)
+	}
+	if commEv.Kind != chat.EventKindGiftSub || commEv.Count != 5 || commEv.UserName != "generousgifter" || commEv.DisplayName != "GenerousGifter" || commEv.SubTier != "Tier 1" {
+		t.Fatalf("unexpected community_sub_gift event: %+v", commEv)
+	}
+
+	// 2. sub_gift WITH community_gift_id maps to EventKindGiftRedemption even statelessly
+	childRaw := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"chatter_user_id": "100",
+		"chatter_user_login": "generousgifter",
+		"chatter_user_name": "GenerousGifter",
+		"color": "#1E90FF",
+		"badges": [{"set_id": "moderator", "id": "1"}],
+		"message_id": "notif-child-1",
+		"notice_type": "sub_gift",
+		"sub_gift": {
+			"duration_months": 1,
+			"recipient_user_id": "201",
+			"recipient_user_login": "luckyviewer",
+			"recipient_user_name": "LuckyViewer",
+			"sub_tier": "1000",
+			"community_gift_id": "cg-500"
+		}
+	}`)
+	childEv, err := ParseEventSubNotification("channel.chat.notification", "env-child-1", childRaw, "mrpoundsign")
+	if err != nil || childEv == nil {
+		t.Fatalf("ParseEventSubNotification(community sub_gift) err=%v ev=%v", err, childEv)
+	}
+	if childEv.Kind != chat.EventKindGiftRedemption || childEv.UserID != "201" || childEv.UserName != "luckyviewer" || childEv.DisplayName != "LuckyViewer" || childEv.Recipient != "GenerousGifter" || childEv.Count != 1 || childEv.SubTier != "Tier 1" {
+		t.Fatalf("unexpected community sub_gift event: %+v", childEv)
+	}
+	if len(childEv.Roles) != 0 || childEv.UserColor != "" {
+		t.Errorf("expected gifter roles/color not copied onto recipient redemption event, got roles=%v color=%q", childEv.Roles, childEv.UserColor)
+	}
+
+	// 3. Standalone sub_gift WITHOUT community_gift_id emits EventKindGiftSub (Count: 1)
+	standaloneRaw := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"chatter_user_id": "100",
+		"chatter_user_login": "generousgifter",
+		"chatter_user_name": "GenerousGifter",
+		"message_id": "notif-solo-1",
+		"notice_type": "sub_gift",
+		"sub_gift": {
+			"duration_months": 1,
+			"recipient_user_id": "202",
+			"recipient_user_login": "solorecipient",
+			"recipient_user_name": "SoloRecipient",
+			"sub_tier": "2000"
+		}
+	}`)
+	soloEv, err := ParseEventSubNotification("channel.chat.notification", "env-solo-1", standaloneRaw, "mrpoundsign")
+	if err != nil || soloEv == nil {
+		t.Fatalf("ParseEventSubNotification(standalone sub_gift) err=%v ev=%v", err, soloEv)
+	}
+	if soloEv.Kind != chat.EventKindGiftSub || soloEv.Count != 1 || soloEv.UserName != "generousgifter" || soloEv.Recipient != "SoloRecipient" || soloEv.SubTier != "Tier 2" {
+		t.Fatalf("unexpected standalone sub_gift event: %+v", soloEv)
+	}
+
+	// 4. Stateful tracker: fallback gifter burst matching when community_gift_id is omitted,
+	//    and exhaustion so subsequent standalone gifts still emit EventKindGiftSub.
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	tracker := newCommunityGiftTracker()
+	tracker.nowFn = func() time.Time { return now }
+	opts := eventSubParseOptions{giftTracker: tracker}
+
+	burstRaw := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"chatter_user_id": "300",
+		"chatter_user_login": "burstgifter",
+		"chatter_user_name": "BurstGifter",
+		"message_id": "notif-burst-summary",
+		"notice_type": "community_sub_gift",
+		"community_sub_gift": {"id": "cg-2", "total": 2, "sub_tier": "1000"}
+	}`)
+	evSummary, err := parseEventSubNotificationWithOptions("channel.chat.notification", "env-b0", burstRaw, "mrpoundsign", nil, opts)
+	if err != nil || evSummary == nil || evSummary.Kind != chat.EventKindGiftSub || evSummary.Count != 2 {
+		t.Fatalf("unexpected burst summary event: ev=%+v err=%v", evSummary, err)
+	}
+
+	// 1st child with matching community_gift_id -> redemption, remaining drops 2 -> 1
+	burstChild1 := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"chatter_user_id": "300",
+		"chatter_user_login": "burstgifter",
+		"chatter_user_name": "BurstGifter",
+		"message_id": "notif-burst-1",
+		"notice_type": "sub_gift",
+		"sub_gift": {
+			"recipient_user_id": "301",
+			"recipient_user_login": "rec1",
+			"recipient_user_name": "Rec1",
+			"sub_tier": "1000",
+			"community_gift_id": "cg-2"
+		}
+	}`)
+	evC1, err := parseEventSubNotificationWithOptions("channel.chat.notification", "env-b1", burstChild1, "mrpoundsign", nil, opts)
+	if err != nil || evC1 == nil || evC1.Kind != chat.EventKindGiftRedemption || evC1.UserName != "rec1" || evC1.Recipient != "BurstGifter" {
+		t.Fatalf("unexpected 1st burst child: ev=%+v err=%v", evC1, err)
+	}
+
+	// 2nd child WITHOUT community_gift_id -> matched by gifter burst fallback, remaining drops 1 -> 0
+	burstChild2 := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"chatter_user_id": "300",
+		"chatter_user_login": "burstgifter",
+		"chatter_user_name": "BurstGifter",
+		"message_id": "notif-burst-2",
+		"notice_type": "sub_gift",
+		"sub_gift": {
+			"recipient_user_id": "302",
+			"recipient_user_login": "rec2",
+			"recipient_user_name": "Rec2",
+			"sub_tier": "1000"
+		}
+	}`)
+	evC2, err := parseEventSubNotificationWithOptions("channel.chat.notification", "env-b2", burstChild2, "mrpoundsign", nil, opts)
+	if err != nil || evC2 == nil || evC2.Kind != chat.EventKindGiftRedemption || evC2.UserName != "rec2" || evC2.Recipient != "BurstGifter" {
+		t.Fatalf("unexpected 2nd burst child (fallback): ev=%+v err=%v", evC2, err)
+	}
+
+	// 3rd sub_gift WITHOUT community_gift_id -> burst exhausted, treated as standalone EventKindGiftSub
+	burstAfter := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"chatter_user_id": "300",
+		"chatter_user_login": "burstgifter",
+		"chatter_user_name": "BurstGifter",
+		"message_id": "notif-burst-3",
+		"notice_type": "sub_gift",
+		"sub_gift": {
+			"recipient_user_id": "303",
+			"recipient_user_login": "rec3",
+			"recipient_user_name": "Rec3",
+			"sub_tier": "1000"
+		}
+	}`)
+	evAfter, err := parseEventSubNotificationWithOptions("channel.chat.notification", "env-b3", burstAfter, "mrpoundsign", nil, opts)
+	if err != nil || evAfter == nil || evAfter.Kind != chat.EventKindGiftSub || evAfter.Count != 1 || evAfter.Recipient != "Rec3" {
+		t.Fatalf("expected standalone GiftSub after burst exhausted, got ev=%+v err=%v", evAfter, err)
+	}
+
+	// 5. TTL expiry: a burst that expires before a missing-ID sub_gift does not swallow it
+	_, _ = parseEventSubNotificationWithOptions("channel.chat.notification", "env-b4", burstRaw, "mrpoundsign", nil, opts)
+	now = now.Add(defaultCommunityGiftBurstTTL + time.Second)
+	evExpired, err := parseEventSubNotificationWithOptions("channel.chat.notification", "env-b5", burstAfter, "mrpoundsign", nil, opts)
+	if err != nil || evExpired == nil || evExpired.Kind != chat.EventKindGiftSub {
+		t.Fatalf("expected standalone GiftSub after burst TTL expiry, got ev=%+v err=%v", evExpired, err)
+	}
+
+	// 6. Anonymous community gift child -> Recipient is "Anonymous"
+	anonChildRaw := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"chatter_is_anonymous": true,
+		"message_id": "notif-anon-1",
+		"notice_type": "sub_gift",
+		"sub_gift": {
+			"recipient_user_id": "401",
+			"recipient_user_login": "anonrec",
+			"recipient_user_name": "AnonRec",
+			"sub_tier": "1000",
+			"community_gift_id": "cg-anon"
+		}
+	}`)
+	anonEv, err := ParseEventSubNotification("channel.chat.notification", "env-anon-1", anonChildRaw, "mrpoundsign")
+	if err != nil || anonEv == nil || anonEv.Kind != chat.EventKindGiftRedemption || anonEv.UserName != "anonrec" || anonEv.Recipient != "Anonymous" {
+		t.Fatalf("unexpected anonymous community sub_gift event: ev=%+v err=%v", anonEv, err)
+	}
+}
+
 

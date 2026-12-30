@@ -656,3 +656,164 @@ func TestConnectorStatusCallbacksAreStrictlyOrdered(t *testing.T) {
 		t.Fatalf("callback order = %v, want %v", got, want)
 	}
 }
+
+func TestConnectorIRCGiftSubConsolidation(t *testing.T) {
+	t.Parallel()
+
+	var events []*chat.Event
+	conn := NewConnector(func(ev *chat.Event) {
+		events = append(events, ev)
+	}, nil, nil)
+
+	// 1. submysterygift (count=2, origin-id=orig-1) + 2 matching subgifts + 1 mid-burst standalone with distinct origin-id
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-myst-1",
+		Channel: "mrpoundsign",
+		MsgID:   "submysterygift",
+		Time:    time.Now(),
+		User:    twitch.User{ID: "10", Name: "alice", DisplayName: "Alice"},
+		MsgParams: map[string]string{
+			"msg-param-mass-gift-count": "2",
+			"msg-param-origin-id":       "orig-1",
+			"msg-param-sub-plan":        "1000",
+		},
+	})
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-child-1",
+		Channel: "mrpoundsign",
+		MsgID:   "subgift",
+		Time:    time.Now(),
+		User:    twitch.User{ID: "10", Name: "alice", DisplayName: "Alice", Badges: map[string]int{"moderator": 1}, Color: "#FF0000"},
+		MsgParams: map[string]string{
+			"msg-param-origin-id":              "orig-1",
+			"msg-param-recipient-id":           "101",
+			"msg-param-recipient-user-name":    "bob",
+			"msg-param-recipient-display-name": "Bob",
+			"msg-param-sub-plan":               "1000",
+		},
+	})
+	// Standalone gift from same gifter with a DIFFERENT origin-id while burst is still active
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-solo-mid",
+		Channel: "mrpoundsign",
+		MsgID:   "subgift",
+		Time:    time.Now(),
+		User:    twitch.User{ID: "10", Name: "alice", DisplayName: "Alice"},
+		MsgParams: map[string]string{
+			"msg-param-origin-id":              "orig-standalone",
+			"msg-param-recipient-id":           "102",
+			"msg-param-recipient-user-name":    "charlie",
+			"msg-param-recipient-display-name": "Charlie",
+			"msg-param-sub-plan":               "1000",
+		},
+	})
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-child-2",
+		Channel: "mrpoundsign",
+		MsgID:   "subgift",
+		Time:    time.Now(),
+		User:    twitch.User{ID: "10", Name: "alice", DisplayName: "Alice"},
+		MsgParams: map[string]string{
+			"msg-param-origin-id":              "orig-1",
+			"msg-param-recipient-id":           "103",
+			"msg-param-recipient-user-name":    "dana",
+			"msg-param-recipient-display-name": "Dana",
+			"msg-param-sub-plan":               "1000",
+		},
+	})
+
+	if len(events) != 4 {
+		t.Fatalf("expected 4 events, got %d", len(events))
+	}
+	if events[0].Kind != chat.EventKindGiftSub || events[0].Count != 2 || events[0].UserName != "alice" {
+		t.Errorf("events[0] (submysterygift) = %+v", events[0])
+	}
+	if events[1].Kind != chat.EventKindGiftRedemption || events[1].UserName != "bob" || events[1].DisplayName != "Bob" || events[1].Recipient != "Alice" || len(events[1].Roles) != 0 || events[1].UserColor != "" {
+		t.Errorf("events[1] (1st burst child) = %+v", events[1])
+	}
+	if events[2].Kind != chat.EventKindGiftSub || events[2].Count != 1 || events[2].UserName != "alice" || events[2].Recipient != "Charlie" {
+		t.Errorf("events[2] (standalone mid-burst) = %+v", events[2])
+	}
+	if events[3].Kind != chat.EventKindGiftRedemption || events[3].UserName != "dana" || events[3].Recipient != "Alice" {
+		t.Errorf("events[3] (2nd burst child) = %+v", events[3])
+	}
+
+	// 2. Fallback gifter burst tracking without msg-param-origin-id
+	events = nil
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-myst-no-orig",
+		Channel: "mrpoundsign",
+		MsgID:   "submysterygift",
+		Time:    time.Now(),
+		User:    twitch.User{ID: "20", Name: "eve", DisplayName: "Eve"},
+		MsgParams: map[string]string{
+			"msg-param-mass-gift-count": "1",
+		},
+	})
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-child-no-orig",
+		Channel: "mrpoundsign",
+		MsgID:   "subgift",
+		Time:    time.Now(),
+		User:    twitch.User{ID: "20", Name: "eve", DisplayName: "Eve"},
+		MsgParams: map[string]string{
+			"msg-param-recipient-user-name":    "frank",
+			"msg-param-recipient-display-name": "Frank",
+		},
+	})
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-after-no-orig",
+		Channel: "mrpoundsign",
+		MsgID:   "subgift",
+		Time:    time.Now(),
+		User:    twitch.User{ID: "20", Name: "eve", DisplayName: "Eve"},
+		MsgParams: map[string]string{
+			"msg-param-recipient-user-name":    "grace",
+			"msg-param-recipient-display-name": "Grace",
+		},
+	})
+	if len(events) != 3 {
+		t.Fatalf("expected 3 fallback-burst events, got %d", len(events))
+	}
+	if events[0].Kind != chat.EventKindGiftSub || events[0].Count != 1 {
+		t.Errorf("expected summary GiftSub(1), got %+v", events[0])
+	}
+	if events[1].Kind != chat.EventKindGiftRedemption || events[1].UserName != "frank" || events[1].Recipient != "Eve" {
+		t.Errorf("expected fallback GiftRedemption, got %+v", events[1])
+	}
+	if events[2].Kind != chat.EventKindGiftSub || events[2].Count != 1 || events[2].Recipient != "Grace" {
+		t.Errorf("expected standalone GiftSub after burst exhaustion, got %+v", events[2])
+	}
+
+	// 3. Anonymous submysterygift + anonsubgift
+	events = nil
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-anon-myst",
+		Channel: "mrpoundsign",
+		MsgID:   "submysterygift",
+		Time:    time.Now(),
+		User:    twitch.User{Name: "ananonymousgifter", DisplayName: "AnAnonymousGifter"},
+		MsgParams: map[string]string{
+			"msg-param-mass-gift-count": "1",
+			"msg-param-origin-id":       "orig-anon",
+		},
+	})
+	conn.handleUserNotice(twitch.UserNoticeMessage{
+		ID:      "irc-anon-child",
+		Channel: "mrpoundsign",
+		MsgID:   "anonsubgift",
+		Time:    time.Now(),
+		User:    twitch.User{Name: "ananonymousgifter", DisplayName: "AnAnonymousGifter"},
+		MsgParams: map[string]string{
+			"msg-param-origin-id":              "orig-anon",
+			"msg-param-recipient-user-name":    "heidi",
+			"msg-param-recipient-display-name": "Heidi",
+		},
+	})
+	if len(events) != 2 {
+		t.Fatalf("expected 2 anon events, got %d", len(events))
+	}
+	if events[1].Kind != chat.EventKindGiftRedemption || events[1].UserName != "heidi" || events[1].Recipient != "Anonymous" {
+		t.Errorf("expected anon GiftRedemption with Recipient=Anonymous, got %+v", events[1])
+	}
+}

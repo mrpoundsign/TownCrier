@@ -3343,5 +3343,281 @@ func TestSessionMidRunLoggingEnablePreservesModifiedSessionVarsAndCaseIDs(t *tes
 	}
 }
 
+func TestSessionTikTokShareDeduplication(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	sqlBackend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{
+		ChatRetentionDays:  30,
+		EventRetentionDays: 90,
+	}, sqlBackend)
+	defer func() { _ = logMgr.Close() }()
+
+	cfg := config.DefaultConfig()
+	ttCfg := cfg.Platforms["tiktok"]
+	shareNotif := ttCfg.Notifications[string(chat.EventKindShare)]
+	shareNotif.Enabled = true
+	ttCfg.Notifications[string(chat.EventKindShare)] = shareNotif
+	cfg.Platforms["tiktok"] = ttCfg
+
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	session.SetEventLogger(logMgr)
+	defer func() { _ = session.Close() }()
+	session.Queue().Pause()
+
+	// 1. First TikTok share from viewer A (by UserID) -> queued for TTS
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-a-1",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserID:      "uid-100",
+		UserName:    "viewer_a",
+		DisplayName: "Viewer A",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(a-1): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 1 {
+		t.Fatalf("expected queue depth 1 after first share, got %d", got)
+	}
+
+	// 2. Second TikTok share from viewer A (same UserID, even if display name changes) -> NOT queued, logged as dropped
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-a-2",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserID:      "uid-100",
+		UserName:    "viewer_a_renamed",
+		DisplayName: "Viewer A Renamed",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(a-2): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 1 {
+		t.Fatalf("expected queue depth to remain 1 after repeat share by UserID, got %d", got)
+	}
+
+	// 3. Different viewer B -> queued for TTS
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-b-1",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserID:      "uid-200",
+		UserName:    "viewer_b",
+		DisplayName: "Viewer B",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(b-1): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 2 {
+		t.Fatalf("expected queue depth 2 after different viewer share, got %d", got)
+	}
+
+	// 4. Fallback username dedupe (empty UserID, case-insensitive and trimmed)
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-c-1",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserName:    "  CaseUser ",
+		DisplayName: "CaseUser",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(c-1): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 3 {
+		t.Fatalf("expected queue depth 3 after first fallback-username share, got %d", got)
+	}
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-c-2",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserName:    "caseuser",
+		DisplayName: "CaseUser",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(c-2): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 3 {
+		t.Fatalf("expected queue depth to remain 3 after repeat fallback-username share, got %d", got)
+	}
+
+	// 5. Fallback DisplayName dedupe (empty UserID and UserName, case-insensitive and trimmed)
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-d-1",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		DisplayName: "  Display Only ",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(d-1): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 4 {
+		t.Fatalf("expected queue depth 4 after first displayname-only share, got %d", got)
+	}
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-d-2",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		DisplayName: "display only",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(d-2): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 4 {
+		t.Fatalf("expected queue depth to remain 4 after repeat displayname-only share, got %d", got)
+	}
+
+	// Verify Event Log recorded both spoken/queued and dropped duplicate entries
+	res, err := logMgr.Query(ctx, eventlog.QueryFilter{})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	byID := make(map[string]eventlog.Entry, len(res.Entries))
+	for _, e := range res.Entries {
+		byID[e.ID] = e
+	}
+	for _, id := range []string{"tt-share-a-1", "tt-share-b-1", "tt-share-c-1", "tt-share-d-1"} {
+		e, ok := byID[id]
+		if !ok {
+			t.Fatalf("expected event %q in event log", id)
+		}
+		if !e.PassedFilters || e.Outcome != eventlog.OutcomeQueued {
+			t.Errorf("event %q: expected PassedFilters=true, Outcome=%q; got PassedFilters=%v, Outcome=%q", id, eventlog.OutcomeQueued, e.PassedFilters, e.Outcome)
+		}
+	}
+	for _, id := range []string{"tt-share-a-2", "tt-share-c-2", "tt-share-d-2"} {
+		e, ok := byID[id]
+		if !ok {
+			t.Fatalf("expected duplicate event %q in event log", id)
+		}
+		if e.PassedFilters || e.Outcome != eventlog.OutcomeDroppedSanitized {
+			t.Errorf("duplicate event %q: expected PassedFilters=false, Outcome=%q; got PassedFilters=%v, Outcome=%q", id, eventlog.OutcomeDroppedSanitized, e.PassedFilters, e.Outcome)
+		}
+		if !strings.Contains(strings.ToLower(e.OutcomeDetail), "duplicate") {
+			t.Errorf("duplicate event %q: expected OutcomeDetail to mention duplicate, got %q", id, e.OutcomeDetail)
+		}
+	}
+}
+
+func TestSessionTikTokShareDeduplicationDisabledThenEnabledAndSessionReset(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	sqlBackend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{
+		ChatRetentionDays:  30,
+		EventRetentionDays: 90,
+	}, sqlBackend)
+	defer func() { _ = logMgr.Close() }()
+
+	cfg := config.DefaultConfig()
+	// Default TikTok Share notification is Enabled: false.
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	session.SetEventLogger(logMgr)
+	defer func() { _ = session.Close() }()
+	session.Queue().Pause()
+
+	// 1. Share while disabled -> dropped as disabled, must NOT mark viewer as seen
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-disabled-1",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserID:      "uid-300",
+		UserName:    "early_sharer",
+		DisplayName: "EarlySharer",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(disabled): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 0 {
+		t.Fatalf("expected queue depth 0 while share notifications disabled, got %d", got)
+	}
+
+	// 2. Enable share notifications -> viewer's next share SHOULD be announced
+	if err := session.UpdateConfig(func(c *config.Config) {
+		tt := c.Platforms["tiktok"]
+		n := tt.Notifications[string(chat.EventKindShare)]
+		n.Enabled = true
+		tt.Notifications[string(chat.EventKindShare)] = n
+		c.Platforms["tiktok"] = tt
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-enabled-1",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserID:      "uid-300",
+		UserName:    "early_sharer",
+		DisplayName: "EarlySharer",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(enabled-1): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 1 {
+		t.Fatalf("expected queue depth 1 after enabling share notifications, got %d", got)
+	}
+
+	// 3. Repeat share in same session -> suppressed
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-enabled-2",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserID:      "uid-300",
+		UserName:    "early_sharer",
+		DisplayName: "EarlySharer",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(enabled-2): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 1 {
+		t.Fatalf("expected queue depth to remain 1 on repeat share, got %d", got)
+	}
+
+	// 4. Start -> Stop -> Start resets the seen-share set, allowing announcement again
+	if err := session.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := session.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	session.Queue().Clear()
+	session.Queue().Pause()
+
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "tt-share-after-reset",
+		Platform:    "tiktok",
+		Kind:        chat.EventKindShare,
+		UserID:      "uid-300",
+		UserName:    "early_sharer",
+		DisplayName: "EarlySharer",
+	}); err != nil {
+		t.Fatalf("DispatchEvent(after-reset): %v", err)
+	}
+	if got := session.Queue().Depth(); got != 1 {
+		t.Fatalf("expected queue depth 1 after session reset, got %d", got)
+	}
+
+	res, err := logMgr.Query(ctx, eventlog.QueryFilter{})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	byID := make(map[string]eventlog.Entry, len(res.Entries))
+	for _, e := range res.Entries {
+		byID[e.ID] = e
+	}
+	if e := byID["tt-share-disabled-1"]; e.Outcome != eventlog.OutcomeDroppedDisabled {
+		t.Errorf("tt-share-disabled-1: expected Outcome=%q, got %q", eventlog.OutcomeDroppedDisabled, e.Outcome)
+	}
+	if e := byID["tt-share-enabled-1"]; !e.PassedFilters || (e.Outcome != eventlog.OutcomeQueued && e.Outcome != eventlog.OutcomeSpoken) {
+		t.Errorf("tt-share-enabled-1: expected PassedFilters=true Outcome=%q|%q, got %v %q", eventlog.OutcomeQueued, eventlog.OutcomeSpoken, e.PassedFilters, e.Outcome)
+	}
+	if e := byID["tt-share-enabled-2"]; e.PassedFilters || e.Outcome != eventlog.OutcomeDroppedSanitized {
+		t.Errorf("tt-share-enabled-2: expected PassedFilters=false Outcome=%q, got %v %q", eventlog.OutcomeDroppedSanitized, e.PassedFilters, e.Outcome)
+	}
+	if e := byID["tt-share-after-reset"]; !e.PassedFilters || e.Outcome != eventlog.OutcomeQueued {
+		t.Errorf("tt-share-after-reset: expected PassedFilters=true Outcome=%q, got %v %q", eventlog.OutcomeQueued, e.PassedFilters, e.Outcome)
+	}
+}
+
+
 
 

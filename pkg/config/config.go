@@ -2455,6 +2455,12 @@ func DefaultConfig() *Config {
 						Voice:     "",
 						Threshold: 1,
 					},
+					"gift_redemption": {
+						Enabled:   false,
+						Template:  "{user} received a gift subscription from {recipient}!",
+						Voice:     "",
+						Threshold: 0,
+					},
 					"sub_upgrade": {
 						Enabled:   true,
 						Template:  "{user} upgraded their subscription! {message}",

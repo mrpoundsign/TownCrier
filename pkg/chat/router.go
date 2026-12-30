@@ -465,6 +465,11 @@ func (r *Router) formatEventText(event *Event, spokenName string, pCfg config.Pl
 		}
 	}
 
+	countVal := event.Count
+	if countVal <= 0 {
+		countVal = 1
+	}
+
 	if template == "" {
 		switch event.Kind {
 		case EventKindSub:
@@ -472,12 +477,28 @@ func (r *Router) formatEventText(event *Event, spokenName string, pCfg config.Pl
 		case EventKindResub:
 			template = "{user} resubscribed for {months} months!"
 		case EventKindGiftSub:
-			template = "{user} gifted {count} subscriptions!"
+			if countVal == 1 {
+				if strings.TrimSpace(event.Recipient) != "" {
+					template = "{user} gifted a subscription to {recipient}!"
+				} else {
+					template = "{user} gifted a subscription!"
+				}
+			} else {
+				template = "{user} gifted {count} subscriptions!"
+			}
 		case EventKindGiftRedemption:
 			if strings.TrimSpace(event.Recipient) != "" {
-				template = "{user} received a gift membership from {recipient}!"
+				if strings.EqualFold(event.Platform, "twitch") {
+					template = "{user} received a gift subscription from {recipient}!"
+				} else {
+					template = "{user} received a gift membership from {recipient}!"
+				}
 			} else {
-				template = "{user} received a gift membership!"
+				if strings.EqualFold(event.Platform, "twitch") {
+					template = "{user} received a gift subscription!"
+				} else {
+					template = "{user} received a gift membership!"
+				}
 			}
 		case EventKindSubUpgrade:
 			if event.Text != "" {
@@ -551,11 +572,19 @@ func (r *Router) formatEventText(event *Event, spokenName string, pCfg config.Pl
 				template = "{user}"
 			}
 		}
-	}
-
-	countVal := event.Count
-	if countVal <= 0 {
-		countVal = 1
+	} else if event.Kind == EventKindGiftSub && countVal == 1 {
+		switch template {
+		case "{user} gifted {count} subscriptions!":
+			if strings.TrimSpace(event.Recipient) != "" {
+				template = "{user} gifted a subscription to {recipient}!"
+			} else {
+				template = "{user} gifted a subscription!"
+			}
+		case "{user} gifted {count} memberships!":
+			template = "{user} gifted a membership!"
+		case "{user} gifted {count} Super Fan memberships!":
+			template = "{user} gifted a Super Fan membership!"
+		}
 	}
 
 	rewardName := strings.TrimSpace(event.RewardTitle)

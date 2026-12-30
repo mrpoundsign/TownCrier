@@ -2302,3 +2302,81 @@ func TestBotItemGroupNormalizationRoundTripAndClone(t *testing.T) {
 	}
 }
 
+func TestTwitchGiftRedemptionDefaultAndMigration(t *testing.T) {
+	// 1. DefaultConfig includes twitch gift_redemption disabled by default
+	def := DefaultConfig()
+	gr, ok := def.Platforms["twitch"].Notifications["gift_redemption"]
+	if !ok {
+		t.Fatal("expected DefaultConfig twitch notifications to include gift_redemption")
+	}
+	if gr.Enabled {
+		t.Errorf("expected twitch gift_redemption to default to Enabled=false")
+	}
+	if gr.Template != "{user} received a gift subscription from {recipient}!" {
+		t.Errorf("unexpected twitch gift_redemption template: %q", gr.Template)
+	}
+
+	// 2. Existing user config missing twitch gift_redemption gets backfilled with Enabled=false
+	legacyPath := filepath.Join(t.TempDir(), "config.json")
+	legacyJSON := `{
+		"version": 2,
+		"platforms": {
+			"twitch": {
+				"enabled": true,
+				"notifications": {
+					"gift_sub": {
+						"enabled": true,
+						"template": "{user} gifted {count} subscriptions!",
+						"threshold": 1
+					}
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	loaded, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy config: %v", err)
+	}
+	migratedGR, ok := loaded.Platforms["twitch"].Notifications["gift_redemption"]
+	if !ok {
+		t.Fatal("expected Load/migrate to backfill twitch gift_redemption")
+	}
+	if migratedGR.Enabled {
+		t.Errorf("expected backfilled twitch gift_redemption Enabled=false, got true")
+	}
+	if migratedGR.Template != "{user} received a gift subscription from {recipient}!" {
+		t.Errorf("unexpected backfilled template: %q", migratedGR.Template)
+	}
+
+	// 3. Existing user config that explicitly enabled twitch gift_redemption is preserved
+	customPath := filepath.Join(t.TempDir(), "custom-config.json")
+	customJSON := `{
+		"version": 2,
+		"platforms": {
+			"twitch": {
+				"enabled": true,
+				"notifications": {
+					"gift_redemption": {
+						"enabled": true,
+						"template": "Welcome {user}, gifted by {recipient}!"
+					}
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(customPath, []byte(customJSON), 0600); err != nil {
+		t.Fatalf("write custom config: %v", err)
+	}
+	customLoaded, err := Load(customPath)
+	if err != nil {
+		t.Fatalf("Load custom config: %v", err)
+	}
+	customGR := customLoaded.Platforms["twitch"].Notifications["gift_redemption"]
+	if !customGR.Enabled || customGR.Template != "Welcome {user}, gifted by {recipient}!" {
+		t.Errorf("expected explicit user gift_redemption config preserved, got %+v", customGR)
+	}
+}
+
