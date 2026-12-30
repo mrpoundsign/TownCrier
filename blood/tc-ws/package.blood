@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "image", source: .Blood }
+        Dep { name: "proto", source: .Blood }
         Dep { name: "tc-core-utils", source: .Path { path: "../tc-core-utils" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "tc-proto", source: .Path { path: "../tc-proto" } }
         Dep { name: "tc-config", source: .Path { path: "../tc-config" } }

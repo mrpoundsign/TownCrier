@@ -1,6 +1,6 @@
 namespace tc_desktop
 
-// TownCrier Desktop App state model (Blood v0.0.25).
+// TownCrier Desktop App state model (Blood v0.0.26).
 // DesktopState.live_init() contains ZERO fake viewers, ZERO fake chat, ZERO fake totals,
 // ZERO fake plugins, ZERO fake connected statuses — everything comes from disk/SQLite/live I/O.
 // DesktopState.demo() exists solely for offline headless unit tests.

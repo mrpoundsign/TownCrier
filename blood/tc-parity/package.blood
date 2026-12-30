@@ -2,5 +2,5 @@ Package {
     name: "tc_parity"
     version: "0.1.0"
     entry: "tc_parity.main"
-    deps: [Dep { name: "tc-proto", source: .Path { path: "../tc-proto" } }, Dep { name: "tc-config", source: .Path { path: "../tc-config" } }, Dep { name: "tc-chat", source: .Path { path: "../tc-chat" } }, Dep { name: "tc-queue", source: .Path { path: "../tc-queue" } }, Dep { name: "tc-audio", source: .Path { path: "../tc-audio" }, caps: [.Fs] }, Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Stdio] }]
+    deps: [Dep { name: "proto", source: .Blood }, Dep { name: "tc-proto", source: .Path { path: "../tc-proto" } }, Dep { name: "tc-config", source: .Path { path: "../tc-config" } }, Dep { name: "tc-chat", source: .Path { path: "../tc-chat" } }, Dep { name: "tc-queue", source: .Path { path: "../tc-queue" } }, Dep { name: "tc-audio", source: .Path { path: "../tc-audio" }, caps: [.Fs] }, Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Stdio] }]
 }

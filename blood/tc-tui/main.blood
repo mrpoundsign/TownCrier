@@ -19,7 +19,7 @@ pub struct TuiState {
 
 pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
     v.col(tui.Box.fill()) { mut v =>
-        v.text("TownCrier (Blood v0.0.25) — Terminal Dashboard")
+        v.text("TownCrier (Blood v0.0.26) — Terminal Dashboard")
         v.text("Mode: ${s.mode_label} | Panicked: ${s.session.queue.panicked} | Queue: ${s.session.queue.depth()}")
         v.text("Processed: ${s.session.processed_events} | Bots Ignored: ${s.session.ignored_bot_events} | Copypasta: ${s.session.suppressed_copypasta}")
         v.row(tui.Box.row(2)) { mut v =>
@@ -77,7 +77,7 @@ test "tui smoke renders live session dashboard" {
     let s = TuiState {}
     seed_demo(mut s)
     let snap = render_snapshot(s)
-    assert snap.contains("TownCrier (Blood v0.0.25)")
+    assert snap.contains("TownCrier (Blood v0.0.26)")
     assert snap.contains("Queue: 2")
     assert snap.contains("Bots Ignored: 1")
     assert snap.contains("Carol")

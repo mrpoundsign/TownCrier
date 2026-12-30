@@ -724,7 +724,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 
     tc_kit.modal(mut v, "dlg_about", s.show_about, "About TownCrier (Blood)", 450.0, .ToggleAbout) { mut v =>
-        v.text("ab1", "Native GPU-accelerated desktop app written in Blood v0.0.25 with custom tc_kit Obsidian Slate UI.", body_st)
+        v.text("ab1", "Native GPU-accelerated desktop app written in Blood v0.0.26 with custom tc_kit Obsidian Slate UI.", body_st)
         v.text("ab2", "Live audio (winmm / PulseAudio), LAN GPU TTS/STT/Translate, Twitch/YouTube/Kick/TikTok, OBS v5, SQLite.", accent_st)
         v.text("ab3", "Shortcuts: Esc = Panic Mute · Ctrl+K = Quick Jump · F11 = Fullscreen · Ctrl+Q = Quit", muted_st)
     }
