@@ -1,0 +1,1038 @@
+namespace tc_config
+
+// Comprehensive MemFs-isolated tests for Go config.json schema parity,
+// null-safe decode, lossless DOM patch-merge, secret scrubbing, write-guard,
+// .pre-blood.bak snapshot, 5-backup rotation, and legacy blood-config.json import.
+
+fn sample_full_go_json() -> str {
+    """
+{
+  "version": 2,
+  "ui_scale": "1.25",
+  "window_width": 1440,
+  "window_height": 900,
+  "window_maximized": true,
+  "future_top_level_flag": true,
+  "future_top_level_obj": {
+    "keep_num": 1.50,
+    "keep_list": ["alpha", "beta"]
+  },
+  "tray": {
+    "keep_in_tray_on_close": false,
+    "start_minimized_to_tray": true
+  },
+  "update": {
+    "check_on_startup": false,
+    "skipped_version": "0.9.9"
+  },
+  "audio": {
+    "device_id": "dev-main",
+    "device_name": "Main Speakers",
+    "volume": 0.75,
+    "future_audio_field": "preserve-audio",
+    "outputs": [
+      {
+        "id": "headphones",
+        "name": "Headphones",
+        "device_id": "dev-hp",
+        "device_name": "USB DAC",
+        "volume": 0.5
+      }
+    ],
+    "spatial_audio": {
+      "enabled": true,
+      "stage_width_deg": 75.50,
+      "distance_m": 3.25,
+      "room_ambience": 0.40,
+      "spatialize_alerts": true,
+      "future_spatial_key": "keep-spatial"
+    },
+    "mic_gate_mode": "duck",
+    "mic_device_id": "mic-1",
+    "mic_device_name": "Wave 3",
+    "mic_threshold_db": -30.0,
+    "mic_duck_level": 0.15,
+    "mic_release_ms": 800,
+    "obs_mic_mute_sync_enabled": true,
+    "obs_mic_mute_sync_input": "Mic/Aux"
+  },
+  "tts": {
+    "enabled": true,
+    "output_mode": "auto_idle",
+    "idle_timeout_seconds": 30,
+    "play_alert_when_disabled": false,
+    "alert_sound_path": "C:/sounds/ding.wav",
+    "alert_cooldown_ms": 2000,
+    "preset": "custom",
+    "enabled_models": ["kokoro", "supertonic"],
+    "model_family": "kokoro",
+    "model_path": "C:/models",
+    "num_threads": 6,
+    "use_gpu": true,
+    "kokoro_compute_mode": "gpu",
+    "max_clause_words": 16,
+    "idle_unload_minutes": 10,
+    "custom_blends": [
+      {
+        "id": "kokoro_blend:warm_host",
+        "name": "Warm Host",
+        "family": "kokoro",
+        "voice_a": "af_heart",
+        "voice_b": "bm_george",
+        "weight_b": 0.4,
+        "gender": "n",
+        "pitch": 1.5
+      }
+    ]
+  },
+  "safety": {
+    "panic_hotkey": "Ctrl+Shift+X",
+    "mode_toggle_hotkey": "Ctrl+Shift+Y",
+    "block_default_bad_words": true,
+    "blocked_words": null
+  },
+  "queue": {
+    "max_age_seconds": 45,
+    "catchup_threshold": 8,
+    "catchup_speed": 1.4
+  },
+  "bots": {
+    "ignore_known_bots": true,
+    "ignore_broadcaster": true,
+    "auto_update": false,
+    "custom_bots": ["myhelperbot"]
+  },
+  "logging": {
+    "enabled": true,
+    "log_stt": false,
+    "log_stt_when_offline": true,
+    "backend": "sqlite",
+    "db_path": "C:/data/events.db",
+    "chat_retention_days": 14,
+    "event_retention_days": 60,
+    "chat_scale": 120,
+    "chat_scroll_direction": "up",
+    "summary_position": "bottom",
+    "animate_emotes": true,
+    "show_chat_input": true,
+    "group_consecutive_messages": true,
+    "session_resume_window_minutes": 90,
+    "use_chat_overlay_style": false,
+    "log_style_json": "{\\"font\\":\\"Inter\\"}",
+    "live_logs": [
+      {
+        "id": "preset-1",
+        "name": "Mods Only",
+        "session_mode": "latest",
+        "hide_bots": true,
+        "show_summary": false,
+        "show_chat_input": true,
+        "show_stt": true,
+        "platform": "twitch",
+        "event_type": "chat",
+        "outcome": "spoken",
+        "user_query": "mod",
+        "text_query": "hi",
+        "chat_scale": 110,
+        "scroll_direction": "up",
+        "summary_position": "bottom",
+        "group_messages": "on"
+      }
+    ]
+  },
+  "websocket": {
+    "enabled": true,
+    "overlay_mode": "individual",
+    "tts_overlay_enabled": true,
+    "tts_overlay_position": "top",
+    "chat_overlay_enabled": true,
+    "chat_overlay_preset_id": "preset-1",
+    "chat_overlay_show_summary": true,
+    "chat_overlay_summary_position": "top",
+    "chat_overlay_scroll_direction": "down",
+    "chat_overlay_show_tiktok_likes_counter": true,
+    "chat_overlay_show_tiktok_likes_feed": false,
+    "chat_overlay_tiktok_likes_mode": "feed",
+    "chat_overlay_fade_seconds": 25,
+    "chat_overlay_group_messages": true,
+    "subtitles_overlay_enabled": true,
+    "unified_overlay_width": 1920,
+    "unified_overlay_height": 1080,
+    "unified_layout_json": "{\\"tts\\":{\\"x\\":10}}",
+    "overlay_custom_css": ".msg{color:white}",
+    "overlay_style_json": "{\\"bg\\":\\"none\\"}",
+    "overlay_designer_enabled": true,
+    "plugin_overlay_styles": {
+      "crowddj:queue": {
+        "values": {
+          "font_size": 18,
+          "accent": "#38BDF8",
+          "compact": true,
+          "optional_null": null
+        },
+        "custom_css": ".dj{opacity:0.9}",
+        "use_host_theme": true,
+        "hide_card_borders": true
+      }
+    },
+    "host": "127.0.0.1",
+    "overlay_host": "192.168.1.10",
+    "port": 9876,
+    "auth_token": "ws-secret-token"
+  },
+  "remote": {
+    "enabled": true,
+    "endpoint_url": "http://192.168.86.125:9900",
+    "auth_token": "remote-secret-token",
+    "offload_tts": true,
+    "tts_models": ["kokoro_intl", "piper"],
+    "offload_stt": true,
+    "offload_translate": false,
+    "fallback_to_local": true,
+    "translate_model": "gemma4:12b"
+  },
+  "translation": {
+    "enabled": true,
+    "routing_mode": "round_robin",
+    "play_chime_before_speak": false,
+    "chime_sound_path": "C:/chime.wav",
+    "providers": [
+      {
+        "provider": "deepl",
+        "enabled": true,
+        "api_key": "deepl-secret-key"
+      },
+      {
+        "provider": "mymemory",
+        "enabled": true,
+        "contact_email": "me@example.com"
+      }
+    ],
+    "provider": "deepl",
+    "target_lang": "en",
+    "min_confidence": 0.72,
+    "ignore_phrases": ["gg", "GG", "lol"],
+    "contact_email": "me@example.com",
+    "endpoint_url": "",
+    "model": "",
+    "api_key": "legacy-tr-secret"
+  },
+  "voice_detection": {
+    "enabled": true,
+    "wake_word": "hey town crier",
+    "wake_window_sec": 8,
+    "wake_sound_enabled": false,
+    "response_voice_id": "af_heart",
+    "response_speed": 1.1,
+    "response_pitch": -1.5,
+    "response_output_id": "headphones"
+  },
+  "voice_subtitles": {
+    "enabled": true,
+    "model_family": "whisper_turbo",
+    "compute_device": "vulkan:0",
+    "use_gpu": true,
+    "num_threads": 4,
+    "vad_threshold": 0.55,
+    "min_silence_ms": 500,
+    "max_speech_seconds": 15,
+    "live_partials": false,
+    "partial_mode": "off",
+    "partial_interval_ms": 800,
+    "idle_unload_minutes": 5,
+    "spoken_languages": ["en", "tl"],
+    "target_languages": ["en", "ja"],
+    "vocabulary_terms": ["TownCrier", "Kokoro"],
+    "vocabulary_aliases": [
+      { "spoken": "town crier app", "canonical": "TownCrier" }
+    ],
+    "auto_seed_chatters": false,
+    "auto_seed_voice_commands": true,
+    "rolling_prompt_context": true,
+    "overlay_position": "top",
+    "overlay_align": "left",
+    "overlay_fade_seconds": 12,
+    "overlay_scale": 115,
+    "overlay_max_lines": 3,
+    "overlay_custom_css": ".cc{}",
+    "overlay_style_json": "{}",
+    "obs_mute_sync_enabled": false,
+    "obs_mute_sync_input": ""
+  },
+  "plugins": {
+    "enabled": true,
+    "extra_paths": ["D:/extra-plugins"],
+    "disabled_plugins": ["demo-disabled"],
+    "trusted_native": {
+      "crowddj": {
+        "package_sha256": "pkg111",
+        "sha256": "bin222",
+        "dir_sha256": "dir333",
+        "approved_at": "2027-01-01T00:00:00Z",
+        "binary_path": "C:/plugins/crowddj.exe",
+        "extra_trust_meta": "keep-trust-extra"
+      }
+    },
+    "plugin_settings": {
+      "crowddj": {
+        "max_queue": 15,
+        "allow_explicit": false,
+        "theme": "obsidian",
+        "nested_cfg": { "a": 1, "b": null },
+        "tags": ["edm", "rock"]
+      }
+    },
+    "approved_export_paths": {
+      "crowddj": {
+        "history": "D:/exports/crowddj"
+      }
+    }
+  },
+  "bot": {
+    "enabled": true,
+    "allow_run_program": false,
+    "timer_min_gap_seconds": 15,
+    "deck_export_migrated": true,
+    "commands": [
+      {
+        "id": "cmd-so",
+        "name": "Shoutout",
+        "group": " Mod ",
+        "enabled": true,
+        "trigger": "!so",
+        "aliases": ["!shout"],
+        "match_mode": "prefix",
+        "case_sensitive": false,
+        "consume_tts": true,
+        "global_cooldown_sec": 5,
+        "user_cooldown_sec": 30,
+        "allowed_roles": ["mod", "broadcaster"],
+        "allowed_groups": ["staff"],
+        "platforms": ["twitch"],
+        "action_id": "act-1"
+      }
+    ],
+    "actions": [
+      {
+        "id": "act-1",
+        "name": "Main Workflow",
+        "group": "Stream",
+        "enabled": true,
+        "expose_to_deck": true,
+        "queue_id": "default",
+        "stop_on_error": true,
+        "deck_visual": {
+          "title": "Hype",
+          "subtitle": "Live",
+          "color": "#38BDF8",
+          "background_color": "#0F172A",
+          "icon": "bolt",
+          "state": 1,
+          "reset": false
+        },
+        "variables": [
+          { "name": "target", "scope": "action", "kind": "string", "default_value": "chat" }
+        ],
+        "test_args": { "%user%": "alice" },
+        "sub_actions": [
+          {
+            "id": "sa-if",
+            "kind": "if_else",
+            "enabled": true,
+            "lhs": "%user%",
+            "operator": "eq",
+            "rhs": "alice",
+            "case_insensitive": false,
+            "then_sub_actions": [
+              {
+                "id": "sa-http",
+                "kind": "http_request",
+                "enabled": true,
+                "method": "POST",
+                "url": "https://example.com/hook",
+                "headers": { "X-Test": "1" },
+                "body": "{\\"ok\\":true}",
+                "save_var": "resp",
+                "parse_json": true,
+                "prefix": "api_"
+              },
+              {
+                "id": "sa-obs",
+                "kind": "obs",
+                "enabled": true,
+                "obs_operation": "set_transform",
+                "obs_scene": "Main",
+                "obs_source": "Cam",
+                "obs_visible": true,
+                "obs_volume_pct": 80.5,
+                "obs_zoom_factor": 1.25,
+                "obs_transform": {
+                  "position_x": 100.5,
+                  "scale_x": 0.75,
+                  "crop_left": null
+                }
+              }
+            ],
+            "else_sub_actions": [
+              {
+                "id": "sa-plug",
+                "kind": "plugin_action",
+                "enabled": true,
+                "plugin_uuid": "crowddj",
+                "plugin_action_id": "skip",
+                "params": { "reason": "vote" }
+              }
+            ],
+            "sub_actions": [
+              {
+                "id": "sa-tts",
+                "kind": "speak_tts",
+                "enabled": true,
+                "text": "hello",
+                "voice_mode": "custom",
+                "voice_id": "af_heart",
+                "speed": 1.1,
+                "pitch": 2.0,
+                "priority": 1,
+                "audio_output_id": "@bot"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "triggers": [
+      {
+        "id": "tr-1",
+        "name": "Raid Alert",
+        "group": "Alerts",
+        "enabled": true,
+        "source": "platform_event",
+        "event_kind": "raid",
+        "platform": "twitch",
+        "min_amount": 5,
+        "max_amount": 1000,
+        "reward_filter": "",
+        "item_filter_mode": "exact",
+        "obs_input_filter": "",
+        "obs_mute_state": "",
+        "cooldown_sec": 10,
+        "user_cooldown_sec": 0,
+        "consume_tts": false,
+        "action_id": "act-1"
+      }
+    ],
+    "timers": [
+      {
+        "id": "tm-1",
+        "name": "Discord",
+        "group": "Promo",
+        "enabled": true,
+        "interval_seconds": 900,
+        "initial_delay_seconds": 60,
+        "live_only": true,
+        "min_chat_lines": 5,
+        "reset_on_manual_run": true,
+        "ignore_min_gap": false,
+        "action_id": "act-1"
+      }
+    ],
+    "voice_commands": [
+      {
+        "id": "vc-1",
+        "name": "Mute",
+        "group": "Voice",
+        "enabled": true,
+        "phrase": "mute chat",
+        "match_mode": "phonetic",
+        "ignore_wake_word": true,
+        "cooldown_sec": 3,
+        "action_id": "act-1"
+      }
+    ],
+    "queues": [
+      { "id": "default", "name": "Default (Blocking)", "blocking": true, "max_pending": 64 }
+    ],
+    "variables": [
+      { "name": "counter", "group": "Stats", "scope": "global", "kind": "int", "default_value": "0", "sensitive": false }
+    ],
+    "csharp_scripts": [
+      {
+        "id": "cs-1",
+        "name": "Sample",
+        "action_id": "act-1",
+        "action_name": "Main Workflow",
+        "code": "return true;",
+        "references": ["System.Core.dll"]
+      }
+    ],
+    "obs": {
+      "enabled": true,
+      "auto_reconnect": true,
+      "host": "127.0.0.1",
+      "port": 4455
+    },
+    "streamerbot": {
+      "server_enabled": true,
+      "dedicated_listener": false,
+      "server_host": "127.0.0.1",
+      "server_port": 8080,
+      "bridge_enabled": true,
+      "bridge_auto_reconnect": true,
+      "bridge_host": "192.168.1.20",
+      "bridge_port": 8081,
+      "bridge_endpoint": "ws",
+      "bridge_forward_events": true,
+      "debug_logging": true,
+      "allow_csharp_oauth_credentials": false
+    }
+  },
+  "global_chat_rules": {
+    "speak_names": true,
+    "naturalize_names": true,
+    "coalesce_consecutive_seconds": 25,
+    "speak_emotes": false,
+    "deduplicate_emotes": true,
+    "strip_emote_prefixes": true,
+    "max_duplicate_words": 3,
+    "strip_zalgo": true,
+    "strip_ascii_art": true,
+    "deduplicate_copypasta_window_seconds": 45,
+    "speak_platform_name": true,
+    "ignore_mentions_mode": "replies_and_leading",
+    "allow_broadcaster_mentions": true,
+    "play_alert_on_ignored_mention": true,
+    "hash_chatter_voices": true,
+    "smart_gender_voices": true,
+    "unknown_gender_policy": "prefer_neutral",
+    "disabled_chatter_voices": ["am_adam"],
+    "auto_blend_count": 20,
+    "avoid_reserved_chatter_voices": true,
+    "default_voice": "af_heart",
+    "default_speed": 1.05,
+    "default_pitch": 0.5
+  },
+  "viewers": {
+    "Twitch:Alice": {
+      "platform": "twitch",
+      "user_id": "alice",
+      "accounts": [
+        { "platform": "twitch", "user_id": "alice" },
+        { "platform": "youtube", "user_id": "@alice_yt" }
+      ],
+      "voice": "kokoro:af_bella",
+      "speed": 1.1,
+      "pitch": 2.0,
+      "nickname": "Ally",
+      "ignored": false,
+      "allowed": true
+    }
+  },
+  "platforms": {
+    "twitch": {
+      "enabled": true,
+      "ever_enabled": true,
+      "account_name": "mrpoundsign",
+      "tikfinity_outbound_enabled": false,
+      "read_rules": {
+        "all_chat": true,
+        "prefix": "!tts",
+        "prefix_only": false,
+        "ignore_prefixes": true,
+        "ignored_prefixes": ["!", "/"],
+        "role_gated": false,
+        "roles": ["broadcaster", "mod"],
+        "min_fan_club_level": 0,
+        "paid_only": false
+      },
+      "custom_reward_id": "rew-123",
+      "mod_commands_enabled": true,
+      "notifications": null,
+      "overrides": {
+        "override_rules": false,
+        "speak_names_mode": "on",
+        "naturalize_names_mode": "off",
+        "coalesce_consecutive_mode": "15",
+        "speak_emotes_mode": "on",
+        "deduplicate_emotes_mode": "off",
+        "strip_emote_prefixes_mode": "on",
+        "max_duplicate_words_mode": "1",
+        "strip_zalgo_mode": "off",
+        "strip_ascii_art_mode": "on",
+        "deduplicate_copypasta_mode": "30",
+        "speak_platform_name_mode": "off",
+        "ignore_mentions_override": "all",
+        "allow_broadcaster_mentions_mode": "on",
+        "play_alert_on_ignored_mention_mode": "off",
+        "hash_chatter_voices_mode": "on",
+        "smart_gender_voices_mode": "off",
+        "translate_mode": "on",
+        "voice_override_mode": "custom",
+        "speak_names": true,
+        "naturalize_names": false,
+        "coalesce_consecutive_seconds": 15,
+        "speak_emotes": true,
+        "deduplicate_emotes": false,
+        "strip_emote_prefixes": true,
+        "max_duplicate_words": 1,
+        "speak_platform_name": false,
+        "ignore_mentions_mode": "all",
+        "allow_broadcaster_mentions": true,
+        "play_alert_on_ignored_mention": false,
+        "hash_chatter_voices": true,
+        "smart_gender_voices": false,
+        "default_voice": "bm_george",
+        "default_speed": 1.2,
+        "default_pitch": -2.5
+      }
+    }
+  }
+}
+"""
+}
+
+test "full 23-section Go config decode with nulls, pointers, arbitrary settings, and nested bot actions" {
+    let loaded = match (decode_go_config_lossless(sample_full_go_json())) {
+        .Ok(v) => v
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    let cfg = loaded.config
+    assert cfg.version == 2
+    assert cfg.ui_scale == "1.25"
+    assert cfg.window_width == 1440 && cfg.window_height == 900 && cfg.window_maximized
+    assert cfg.tray.keep_in_tray_on_close == .Some(false)
+    assert !cfg.tray.effective_keep_in_tray_on_close()
+    assert cfg.tray.start_minimized_to_tray
+
+    // Go null slice (safety.blocked_words: null) decoded cleanly as empty Vec
+    assert cfg.safety.blocked_words.len() == 0
+    assert cfg.safety.panic_hotkey == "Ctrl+Shift+X"
+
+    // Audio & spatial
+    assert cfg.audio.volume == 0.75f32
+    assert cfg.audio.outputs.len() == 1 && cfg.audio.outputs[0].id == "headphones"
+    assert cfg.audio.spatial_audio.enabled && cfg.audio.spatial_audio.stage_width_deg == 75.5f32
+
+    // Optional *bool pointers preserved
+    assert cfg.logging.log_stt == .Some(false)
+    assert !cfg.logging.effective_log_stt()
+    assert cfg.logging.use_chat_overlay_style == .Some(false)
+    assert cfg.voice_detection.enabled == .Some(true)
+    assert cfg.voice_detection.wake_sound_enabled == .Some(false)
+    assert cfg.voice_subtitles.live_partials == .Some(false)
+    assert cfg.voice_subtitles.auto_seed_chatters == .Some(false)
+    assert cfg.voice_subtitles.auto_seed_voice_commands == .Some(true)
+    assert cfg.voice_subtitles.vocabulary_aliases.len() == 1
+
+    // Remote canonicalization (kokoro_intl -> kokoro)
+    assert cfg.remote.tts_models == ["kokoro", "piper"]
+
+    // Translation normalized to all 5 canonical providers and deduped ignore_phrases
+    assert cfg.translation.providers.len() == 5
+    assert cfg.translation.ignore_phrases.len() == 2
+
+    // Arbitrary JSON plugin_settings & overlay style values (including explicit null!)
+    let .Some(ps) = cfg.plugins.plugin_settings.get_view("crowddj") else {
+        assert false
+        return
+    }
+    assert ps.get_view("max_queue") is .Some(mq) && mq.as_i64() == .Some(15)
+    assert ps.get_view("nested_cfg") is .Some(nc) && nc.get_view("b") is .Some(nb) && nb.is_null()
+    let .Some(pos) = cfg.websocket.plugin_overlay_styles.get_view("crowddj:queue") else {
+        assert false
+        return
+    }
+    assert pos.values.get_view("optional_null") is .Some(on) && on.is_null()
+    let .Some(aep) = cfg.plugins.approved_export_paths.get_view("crowddj") else {
+        assert false
+        return
+    }
+    assert aep.get_view("history") is .Some(hp) && hp.to_owned() == "D:/exports/crowddj"
+
+    // Nested Bot sub-actions, OBSTransform optional f64 pointers, headers, params, deck_visual
+    assert cfg.bot.commands.len() == 1 && cfg.bot.commands[0].group == "Mod"
+    assert cfg.bot.queues.len() == 2 // concurrent queue auto-added
+    assert cfg.bot.streamerbot.bridge_endpoint == "/ws"
+    assert cfg.bot.actions.len() == 1
+    assert cfg.bot.actions[0].test_args.get_view("user") is .Some(ta) && ta.to_owned() == "alice"
+    let root_sa = cfg.bot.actions[0].sub_actions[0]
+    assert root_sa.case_insensitive == .Some(false)
+    assert root_sa.then_sub_actions.len() == 2
+    assert root_sa.then_sub_actions[0].headers.get_view("X-Test") is .Some(hv) && hv.to_owned() == "1"
+    let obs_sa = root_sa.then_sub_actions[1]
+    assert obs_sa.obs_transform is .Some(tr) && tr.position_x == .Some(100.5) && tr.scale_x == .Some(0.75) && tr.crop_left == .None
+    assert root_sa.else_sub_actions[0].params.get_view("reason") is .Some(pv) && pv.to_owned() == "vote"
+    assert root_sa.sub_actions[0].audio_output_id == "@bot"
+
+    // Multi-account viewer normalized key
+    let .Some(vw) = cfg.viewers.get_view("twitch:alice") else {
+        assert false
+        return
+    }
+    assert vw.accounts.len() == 2
+
+    // Go null map (platforms.twitch.notifications: null) backfilled with defaults
+    let .Some(tw) = cfg.platforms.get_view("twitch") else {
+        assert false
+        return
+    }
+    assert tw.notifications.len() >= 10
+    assert tw.overrides.speak_names_mode == "on"
+    assert tw.overrides.naturalize_names_mode == "off"
+    assert tw.overrides.coalesce_consecutive_mode == "15"
+    assert tw.overrides.speak_emotes_mode == "on"
+    assert tw.overrides.deduplicate_emotes_mode == "off"
+    assert tw.overrides.strip_emote_prefixes_mode == "on"
+    assert tw.overrides.max_duplicate_words_mode == "1"
+    assert tw.overrides.strip_zalgo_mode == "off"
+    assert tw.overrides.strip_ascii_art_mode == "on"
+    assert tw.overrides.deduplicate_copypasta_mode == "30"
+    assert tw.overrides.speak_platform_name_mode == "off"
+    assert tw.overrides.ignore_mentions_override == "all"
+    assert tw.overrides.allow_broadcaster_mentions_mode == "on"
+    assert tw.overrides.play_alert_on_ignored_mention_mode == "off"
+    assert tw.overrides.hash_chatter_voices_mode == "on"
+    assert tw.overrides.smart_gender_voices_mode == "off"
+    assert tw.overrides.translate_mode == "on"
+    assert tw.overrides.voice_override_mode == "custom"
+    assert tw.overrides.default_voice == "bm_george"
+    assert tw.overrides.default_speed == 1.2f32
+    assert tw.overrides.default_pitch == -2.5f32
+}
+
+test "lossless merge preserves unknown keys, trusted_native extras, and spatial_audio bit-for-bit" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/merge")?
+        let path = "/merge/config.json"
+        std.sys.write_text(path, sample_full_go_json())?
+
+        let loaded = load_go_config_safe(path)
+        assert loaded.load_error.is_none()
+        assert loaded.from_existing_file
+
+        let updated = loaded.config.clone()
+        updated.audio.volume = 0.42f32
+        let saved = match (save_go_config_safe(path, loaded, updated)) {
+            .Ok(v) => v
+            .Err(e) => {
+                assert false
+                return
+            }
+        }
+        assert saved.load_error.is_none()
+
+        let out_text = std.sys.Fs.read_text(path)?
+        assert out_text.contains("\"future_top_level_flag\": true")
+        assert out_text.contains("\"keep_num\": 1.50")
+        assert out_text.contains("\"future_audio_field\": \"preserve-audio\"")
+        assert out_text.contains("\"stage_width_deg\": 75.50")
+        assert out_text.contains("\"room_ambience\": 0.40")
+        assert out_text.contains("\"future_spatial_key\": \"keep-spatial\"")
+        assert out_text.contains("\"extra_trust_meta\": \"keep-trust-extra\"")
+        assert out_text.contains("\"optional_null\": null")
+        assert out_text.contains("\"volume\": 0.42")
+        // Verify 2-space pretty printing
+        assert out_text.contains("\n  \"version\": 2")
+
+        // Explicit spatial_audio edit IS written while preserving unknown spatial key
+        let updated2 = saved.config.clone()
+        updated2.audio.spatial_audio.stage_width_deg = 60.0f32
+        let _ = match (save_go_config_safe(path, saved, updated2)) {
+            .Ok(v) => v
+            .Err(e) => {
+                assert false
+                return
+            }
+        }
+        let out_text2 = std.sys.Fs.read_text(path)?
+        assert out_text2.contains("\"stage_width_deg\": 60")
+        assert out_text2.contains("\"future_spatial_key\": \"keep-spatial\"")
+    }
+}
+
+test "cleared secrets are never written in plaintext and removed map keys stay deleted" {
+    let loaded = match (decode_go_config_lossless(sample_full_go_json())) {
+        .Ok(v) => v
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    let cfg = loaded.config.clone()
+    cfg.websocket.auth_token = ""
+    cfg.remote.auth_token = ""
+    cfg.translation.api_key = ""
+    let i: u64 = 0
+    while (i < cfg.translation.providers.len()) {
+        let p = cfg.translation.providers[i].clone()
+        p.api_key = ""
+        cfg.translation.providers[i] = p
+        i += 1
+    }
+    let _ = cfg.plugins.trusted_native.remove("crowddj")
+    let _ = cfg.viewers.remove("twitch:alice")
+
+    let merged = encode_go_config_merged(cfg, loaded.raw_json, true)
+    assert !merged.contains("ws-secret-token")
+    assert !merged.contains("remote-secret-token")
+    assert !merged.contains("legacy-tr-secret")
+    assert !merged.contains("deepl-secret-key")
+    assert !merged.contains("\"trusted_native\"")
+    assert !merged.contains("\"twitch:alice\"")
+}
+
+test "parse-error write-guard refuses to overwrite corrupt config.json" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/corrupt")?
+        let path = "/corrupt/config.json"
+        let corrupt = "{ not valid json !!!"
+        std.sys.write_text(path, corrupt)?
+
+        let loaded = load_go_config_safe(path)
+        assert loaded.from_existing_file
+        assert loaded.load_error.is_some()
+
+        let res = save_go_config_safe(path, loaded, default_go_config())
+        assert res.is_err()
+        assert std.sys.Fs.read_text(path)? == corrupt
+        assert !std.sys.Fs.exists("${path}.pre-blood.bak")?
+    }
+}
+
+test "pre-blood.bak created once and never clobbered, plus 5-backup rotation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bak")?
+        let path = "/bak/config.json"
+        let original = "{\n  \"version\": 2,\n  \"websocket\": { \"port\": 8765 },\n  \"orig_marker\": true\n}\n"
+        std.sys.write_text(path, original)?
+
+        let loaded = load_go_config_safe(path)
+        assert loaded.load_error.is_none()
+
+        let i: i64 = 1
+        while (i <= 7) {
+            let next = loaded.config.clone()
+            next.websocket.port = 19000 + i
+            loaded = match (save_go_config_safe(path, loaded, next)) {
+                .Ok(v) => v
+                .Err(e) => {
+                    assert false
+                    return
+                }
+            }
+            i += 1
+        }
+        assert std.sys.Fs.read_text("${path}.pre-blood.bak")? == original
+        assert std.sys.Fs.exists("${path}.bak.1")?
+        assert std.sys.Fs.exists("${path}.bak.5")?
+        assert !std.sys.Fs.exists("${path}.bak.6")?
+
+        let bak1 = load_go_config_safe("${path}.bak.1")
+        assert bak1.config.websocket.port == 19006
+        let cur = load_go_config_safe(path)
+        assert cur.config.websocket.port == 19007
+    }
+}
+
+test "missing file returns defaults with no load error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty")?
+        let loaded = load_go_config_safe("/empty/config.json")
+        assert !loaded.from_existing_file
+        assert loaded.load_error.is_none()
+        assert loaded.raw_json.is_none()
+        assert loaded.config.version == GO_CURRENT_VERSION
+        assert loaded.config.platforms.len() == 4
+    }
+}
+
+test "import_legacy_blood_config_json migrates FullConfig and preserves Go-only fields" {
+    let full = default_full_config()
+    full.base.audio.volume = 0.6
+    full.base.websocket.port = 17777
+    full.base.global_chat_rules.default_voice = "bm_george"
+    full.logging.log_stt = false
+    full.plugins.pin_native("myplug", "deadbeef")
+    let raw_full = std.json.encode(full)
+
+    let go_cfg = default_go_config()
+    go_cfg.bot.enabled = true
+    go_cfg.audio.spatial_audio.stage_width_deg = 66.0f32
+    assert import_legacy_blood_config_json(raw_full, mut go_cfg).is_ok()
+    assert go_cfg.audio.volume == 0.6f32
+    assert go_cfg.websocket.port == 17777
+    assert go_cfg.global_chat_rules.default_voice == "bm_george"
+    assert go_cfg.logging.log_stt == .Some(false)
+    assert go_cfg.plugins.trusted_native.get_view("myplug") is .Some(tn) && tn.sha256 == "deadbeef"
+    // Go-only fields preserved
+    assert go_cfg.bot.enabled
+    assert go_cfg.audio.spatial_audio.stage_width_deg == 66.0f32
+}
+
+test "smart_gender_voices omitted decodes to false while default_go_config stays true" {
+    let def_cfg = default_go_config()
+    assert def_cfg.global_chat_rules.smart_gender_voices
+
+    let raw = """
+{
+  "version": 2,
+  "global_chat_rules": {
+    "speak_names": true,
+    "default_voice": "supertonic:f1",
+    "default_speed": 1.0
+  }
+}
+"""
+    let loaded = match (decode_go_config_lossless(raw)) {
+        .Ok(v) => v
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    assert !loaded.config.global_chat_rules.smart_gender_voices
+    let out = encode_go_config_merged(loaded.config, loaded.raw_json, true)
+    assert !out.contains("\"smart_gender_voices\"")
+}
+
+test "override_rules true preserved and notifications not spuriously backfilled on merge" {
+    let raw = """
+{
+  "version": 2,
+  "platforms": {
+    "twitch": {
+      "enabled": true,
+      "ever_enabled": true,
+      "notifications": {
+        "follow": {
+          "enabled": true,
+          "template": "{user} custom follow!",
+          "voice": "",
+          "sound_file": "",
+          "threshold": 1
+        }
+      },
+      "overrides": {
+        "override_rules": true,
+        "speak_names_mode": "off"
+      }
+    }
+  }
+}
+"""
+    let loaded = match (decode_go_config_lossless(raw)) {
+        .Ok(v) => v
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    let tw = match (loaded.config.platforms.get_view("twitch")) {
+        .Some(v) => v.to_owned()
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert tw.overrides.override_rules
+    assert tw.notifications.len() >= 10
+
+    let noop = encode_go_config_merged(loaded.config, loaded.raw_json, true)
+    assert noop.contains("\"override_rules\": true")
+    assert noop.contains("\"follow\"")
+    assert !noop.contains("\"sub_upgrade\"")
+    assert !noop.contains("\"bits_badge_tier\"")
+    assert !noop.contains("\"pitch\": 0")
+    assert !noop.contains("\"tikfinity_outbound_enabled\"")
+
+    // Modifying a backfilled default notification causes it to be emitted on save
+    let edited = loaded.config.clone()
+    let tw_ed = match (edited.platforms.get_view("twitch")) {
+        .Some(v) => v.to_owned()
+        .None => {
+            assert false
+            return
+        }
+    }
+    tw_ed.notifications.insert("announcement", GoNotificationEventConfig {
+        enabled: true
+        template: "Custom: {message}"
+    })
+    edited.platforms.insert("twitch", tw_ed)
+    let out_ed = encode_go_config_merged(edited, loaded.raw_json, true)
+    assert out_ed.contains("\"announcement\"")
+    assert out_ed.contains("Custom: {message}")
+}
+
+test "omitempty drops zero scalars on Go structs while preserving plugin arbitrary JSON" {
+    let raw = """
+{
+  "version": 2,
+  "websocket": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 8765,
+    "plugin_overlay_styles": {
+      "demo:widget": {
+        "values": {
+          "enabled": false,
+          "count": 0
+        }
+      }
+    }
+  },
+  "plugins": {
+    "enabled": true,
+    "plugin_settings": {
+      "demo": {
+        "approved": false,
+        "delay_ms": 0
+      }
+    }
+  },
+  "bot": {
+    "enabled": true,
+    "deck_export_migrated": true,
+    "actions": [
+      {
+        "id": "a1",
+        "name": "Test",
+        "enabled": true,
+        "sub_actions": [
+          {
+            "id": "s1",
+            "kind": "comment",
+            "enabled": true,
+            "text": "hi"
+          }
+        ]
+      }
+    ]
+  }
+}
+"""
+    let loaded = match (decode_go_config_lossless(raw)) {
+        .Ok(v) => v
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    let out = encode_go_config_merged(loaded.config, loaded.raw_json, true)
+    // Zero omitempty scalars on Go structs must stay omitted
+    assert !out.contains("\"use_host_theme\"")
+    assert !out.contains("\"hide_card_borders\"")
+    assert !out.contains("\"expose_to_deck\"")
+    assert !out.contains("\"obs_volume_pct\"")
+    assert !out.contains("\"stop_on_break\"")
+    assert !out.contains("\"wait_for_exit\"")
+    assert !out.contains("\"parse_json\"")
+    // Arbitrary JSON plugin values (false / 0) must be preserved verbatim
+    assert out.contains("\"enabled\": false")
+    assert out.contains("\"count\": 0")
+    assert out.contains("\"approved\": false")
+    assert out.contains("\"delay_ms\": 0")
+}

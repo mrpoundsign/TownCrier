@@ -350,6 +350,21 @@ pub fn new_docshots_state() -> DesktopState {
     s.platforms[0].tpl_cheer = "{user} cheered {amount} bits! {message}"
     s.platforms[0].tpl_raid = "{user} raided with {count} viewers!"
     s.platforms[0].tpl_follow = "Thanks for following, {user}!"
+    s.platforms[0].enabled = true
+    s.platforms[0].custom_reward_id = "reward-tts-highlight-01"
+    s.platforms[0].mod_commands_enabled = true
+    s.platforms[0].ignored_prefixes = ["!", "/"]
+    s.platforms[0].overrides.naturalize_names_mode = "on"
+    s.platforms[0].overrides.coalesce_consecutive_mode = "20"
+    s.platforms[0].overrides.ignore_mentions_override = "replies_and_leading"
+    s.platforms[0].notifications.insert("sub", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} just resubscribed for {months} months! {message}", voice: "af_bella" })
+    s.platforms[0].notifications.insert("cheer", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} cheered {amount} bits! {message}", threshold: 100.0 })
+    s.platforms[0].notifications.insert("raid", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} raided with {count} viewers!", threshold: 5.0 })
+    s.platforms[0].notifications.insert("follow", tc_config.GoNotificationEventConfig { enabled: false, template: "Thanks for following, {user}!" })
+
+    s.platforms[1].enabled = true
+    s.platforms[2].enabled = true
+    s.platforms[3].enabled = true
 
     s.platforms[1].channel = "@PixelStreamer"
     s.platforms[1].connected = true
@@ -370,6 +385,56 @@ pub fn new_docshots_state() -> DesktopState {
     s.ignore_broadcaster = true
     s.allow_bot_overrides = ["CommandCenterModerator"]
     s.session.config.base.global_chat_rules.blocked_words = ["free followers", "buy viewers", "promo link"]
+    s.session.config.bots.custom_bots = ["nightbot_clone", "promo_bot_42"]
+    s.bots_auto_update = true
+    s.block_default_bad_words = true
+    s.update_check_on_startup = true
+    s.update_skipped_version = "0.9.8"
+    s.ui_scale = "1.0"
+    s.ignore_mentions_mode = "replies_and_leading"
+    s.hash_chatter_voices = true
+    s.smart_gender_voices = true
+    s.auto_blend_count = 4
+    s.disabled_chatter_voices = ["am_echo"]
+    s.audio_outputs = [
+        tc_config.GoAudioOutputDef { id: "out-alerts", name: "Stream Alerts", device_id: "vb-cable-b", device_name: "VB-Cable B Input", volume: 0.90 }
+    ]
+    s.alert_sound_path = "assets/chime.wav"
+    s.trans_chime_sound_path = "assets/translate.wav"
+    s.vd_enabled = true
+    s.vd_wake_word = "hey crier"
+    s.vd_wake_window_sec = 8
+    s.vd_response_voice_id = "af_bella"
+    s.stt_partial_mode = "italic"
+    s.stt_vocab_aliases = [
+        tc_config.GoSTTVocabularyAlias { spoken: "town crier", canonical: "TownCrier" }
+        tc_config.GoSTTVocabularyAlias { spoken: "crowd dj", canonical: "CrowdDJ" }
+    ]
+    s.trans_min_confidence = 0.65
+    s.trans_ignore_phrases = ["gg", "lol", "kekw", "o7"]
+    s.trans_providers = tc_config.default_go_translation_providers()
+    s.remote_offload_tts = true
+    s.remote_offload_stt = true
+    s.remote_offload_translate = true
+    s.remote_fallback_to_local = true
+    s.remote_tts_models = ["kokoro", "supertonic"]
+    s.remote_translate_model = "gemma4:12b"
+    s.chat_retention_days = 30
+    s.event_retention_days = 90
+    s.session_resume_window_minutes = 60
+    s.config_snapshots = [
+        ConfigSnapshotInfo { label: "Pre-Blood Snapshot (.pre-blood.bak)", path: "config.json.pre-blood.bak", size_bytes: 18432u64, is_pre_blood: true }
+        ConfigSnapshotInfo { label: "Backup #1 (.bak.1)", path: "config.json.bak.1", size_bytes: 18640u64, is_pre_blood: false }
+        ConfigSnapshotInfo { label: "Backup #2 (.bak.2)", path: "config.json.bak.2", size_bytes: 18120u64, is_pre_blood: false }
+    ]
+    s.plugin_extra_paths = ["D:/StreamTools/Plugins"]
+    let ps_hype: Map<str, std.json.Value> = Map.new()
+    ps_hype.insert("goal_target", .Str { value: "500" })
+    ps_hype.insert("auto_reset", .Bool { value: true })
+    s.go_plugin_settings.insert("com.github.mrpoundsign.hypebar", ps_hype)
+    let ex_dj: Map<str, str> = Map.new()
+    ex_dj.insert("playlist_export", "D:/StreamTools/Exports")
+    s.go_approved_export_paths.insert("com.github.mrpoundsign.crowddj", ex_dj)
     s.netguard_url = "http://169.254.169.254/latest/meta-data/"
     s.netguard_result = "Blocked: link-local metadata IPv4 (169.254.169.254) rejected by SSRF Netguard"
 
@@ -1050,15 +1115,15 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     s.active_tab = .Settings
     s.settings_search = ""
 
-    s.settings_sec = .GeneralRules
+    s.settings_sec = .General
     ok = save_shot_png(mut sh, s, out_dir, "settings-general", width, height) && ok
 
     s.settings_search = "broadcaster"
-    s.settings_sec = .SafetyBots
+    s.settings_sec = .RulesSafety
     ok = save_shot_png(mut sh, s, out_dir, "settings-search", width, height) && ok
     s.settings_search = ""
 
-    s.settings_sec = .Platforms
+    s.settings_sec = .Twitch
     s.selected_platform_idx = 0u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-platform-twitch", width, height) && ok
 
@@ -1066,15 +1131,15 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     ok = save_shot_png(mut sh, s, out_dir, "template-help-modal", width, height) && ok
     s.show_template_help = false
 
-    s.settings_sec = .SafetyBots
+    s.settings_sec = .RulesSafety
     ok = save_shot_png(mut sh, s, out_dir, "settings-rules-safety", width, height) && ok
 
-    s.settings_sec = .TtsBlender
+    s.settings_sec = .TextToSpeech
     ok = save_shot_png(mut sh, s, out_dir, "settings-tts-audio", width, height) && ok
     ok = save_settings_scrolled_png(mut sh, mut s, out_dir, "settings-tts-hardware", width, height, "hw_presets_card") && ok
     ok = save_settings_scrolled_png(mut sh, mut s, out_dir, "settings-tts-voice-blender", width, height, "vb_card") && ok
 
-    s.settings_sec = .AudioSpatial
+    s.settings_sec = .AudioDevices
     s.open_sink_dd = true
     s.open_mic_dd = false
     s.open_preset_dd = false
@@ -1087,9 +1152,11 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     ok = save_shot_png(mut sh, s, out_dir, "settings-audio-sounds", width, height) && ok
     s.open_preset_dd = false
 
-    s.settings_sec = .SpeechSubtitles
+    s.settings_sec = .SpeechRecognition
     ok = save_shot_png(mut sh, s, out_dir, "settings-speech-recognition", width, height) && ok
-    ok = save_settings_scrolled_png(mut sh, mut s, out_dir, "settings-voice-subtitles", width, height, "sub_langs_card") && ok
+
+    s.settings_sec = .Subtitles
+    ok = save_shot_png(mut sh, s, out_dir, "settings-voice-subtitles", width, height) && ok
 
     s.settings_sec = .Translation
     ok = save_shot_png(mut sh, s, out_dir, "settings-translation", width, height) && ok
@@ -1102,7 +1169,7 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     s.overlay_expanded_sections.clear()
     ok = save_shot_png(mut sh, s, out_dir, "settings-obs-overlays", width, height) && ok
 
-    s.settings_sec = .RemoteBackups
+    s.settings_sec = .LogsBackups
     s.log_stt_when_offline = true
     ok = save_shot_png(mut sh, s, out_dir, "settings-event-logs", width, height) && ok
     s.log_stt_when_offline = false

@@ -643,13 +643,10 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             if (qq.is_empty() || "viewers voices pitch nickname link".contains(qq)) { tc_kit.btn(mut v, "j_v", "Viewers", .Secondary, .Some(.Users), false, .SelectTab(.Viewers)) }
             if (qq.is_empty() || "logs sqlite trigram history backup".contains(qq)) { tc_kit.btn(mut v, "j_l", "Logs", .Secondary, .Some(.FileText), false, .SelectTab(.Logs)) }
         }
-        let secs: Vec<SettingsSection> = [
-            .GeneralRules, .Platforms, .SafetyBots, .TtsBlender, .AudioSpatial,
-            .SpeechSubtitles, .Translation, .ObsOverlays, .Plugins, .RemoteBackups
-        ]
+        let secs = all_settings_sections()
         v.scroll("qj_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fixed { pt: 190.0 })) { mut v =>
             for sec in secs {
-                if (settings_section_matches_query(sec, qq)) {
+                if (settings_section_matches_query_full(sec, qq)) {
                     tc_kit.sidebar_item(mut v, "qj_${sec.key()}", "Settings → ${sec.label()}", .Settings, false, .SelectSettings(sec))
                 }
             }

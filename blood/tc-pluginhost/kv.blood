@@ -12,14 +12,14 @@ pub const DEFAULT_KV_LIST_LIMIT: u32 = 256
 pub const MAX_KV_LIST_LIMIT: u32 = 2000
 
 pub const KV_V2_SCHEMA_SQL: str = """
-CREATE TABLE IF NOT EXISTS plugin_kv_v2 (
+CREATE TABLE IF NOT EXISTS plugin_kv (
     plugin_uuid TEXT NOT NULL,
     key         TEXT NOT NULL,
     value       BLOB NOT NULL,
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (plugin_uuid, key)
 );
-CREATE INDEX IF NOT EXISTS idx_plugin_kv_v2_prefix ON plugin_kv_v2(plugin_uuid, key);
+CREATE INDEX IF NOT EXISTS idx_plugin_kv_prefix ON plugin_kv(plugin_uuid, key);
 """
 
 pub enum EventLogBridgeReq {
@@ -74,18 +74,38 @@ fn validate_kv_key(plugin_uuid: str, key: str) -> Option<tc_proto.APIError> {
     .None
 }
 
+fn init_kv_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(KV_V2_SCHEMA_SQL)?
+    let legacy = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv_v2' LIMIT 1")?
+    if (legacy.len() > 0u64) {
+        let _ = db.exec(
+            "INSERT OR IGNORE INTO plugin_kv(plugin_uuid, key, value, updated_at) SELECT plugin_uuid, key, value, updated_at FROM plugin_kv_v2",
+        )?
+        let _ = db.exec("DROP TABLE plugin_kv_v2")?
+    }
+}
+
+pub fn PluginKvStore.from_database(move db: bsqlite.Database) -> PluginKvStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    errdefer bsqlite.Database.close(move db)
+    init_kv_schema(mut db)?
+    PluginKvStore { db: move db, eventlog_rpc_tx: .None }
+}
+
 pub fn PluginKvStore.open_memory() -> PluginKvStore needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_memory_rw()?
-    errdefer bsqlite.Database.close(move db)
-    let _ = db.exec(KV_V2_SCHEMA_SQL)?
-    PluginKvStore { db: move db, eventlog_rpc_tx: .None }
+    PluginKvStore.from_database(move db)?
 }
 
 pub fn PluginKvStore.open_file(path: str) -> PluginKvStore needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
-    errdefer bsqlite.Database.close(move db)
-    let _ = db.exec(KV_V2_SCHEMA_SQL)?
-    PluginKvStore { db: move db, eventlog_rpc_tx: .None }
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = db.exec("PRAGMA journal_mode=WAL;") catch {
+        err => {
+            bsqlite.Database.close(move db)
+            fail err
+        }
+    }
+    PluginKvStore.from_database(move db)?
 }
 
 pub fn PluginKvStore.set_eventlog_rpc_tx(mut kv: PluginKvStore, move tx: std.sync.Sink<EventLogBridgeReq>) {
@@ -112,7 +132,7 @@ pub fn PluginKvStore.get(
         bsqlite.OwnedVal.text(key)
     ]
     let rs = s.db.query_params(
-        "SELECT value FROM plugin_kv_v2 WHERE plugin_uuid = ? AND key = ?",
+        "SELECT value FROM plugin_kv WHERE plugin_uuid = ? AND key = ?",
         params.view_of(),
     ) catch {
         e => return .Err(tc_proto.APIError { code: .Internal, message: "failed reading plugin KV key", detail: "${e}" })
@@ -155,7 +175,7 @@ pub fn PluginKvStore.set(
         bsqlite.OwnedVal.text(key)
     ]
     let exists_rs = s.db.query_params(
-        "SELECT 1 FROM plugin_kv_v2 WHERE plugin_uuid = ? AND key = ?",
+        "SELECT 1 FROM plugin_kv WHERE plugin_uuid = ? AND key = ?",
         chk_params.view_of(),
     ) catch {
         e => return .Some(tc_proto.APIError { code: .Internal, message: "failed checking KV key", detail: "${e}" })
@@ -163,7 +183,7 @@ pub fn PluginKvStore.set(
     if (exists_rs.len() == 0u64) {
         let cnt_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(plugin_uuid)]
         let cnt_rs = s.db.query_params(
-            "SELECT COUNT(*) FROM plugin_kv_v2 WHERE plugin_uuid = ?",
+            "SELECT COUNT(*) FROM plugin_kv WHERE plugin_uuid = ?",
             cnt_params.view_of(),
         ) catch {
             e => return .Some(tc_proto.APIError { code: .Internal, message: "failed counting KV keys", detail: "${e}" })
@@ -185,7 +205,7 @@ pub fn PluginKvStore.set(
         .Int(now_unix_ms)
     ]
     let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO plugin_kv_v2(plugin_uuid, key, value, updated_at) VALUES(?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO plugin_kv(plugin_uuid, key, value, updated_at) VALUES(?, ?, ?, ?)",
         ins_params.view_of(),
     ) catch {
         e => return .Some(tc_proto.APIError { code: .Internal, message: "failed writing plugin KV key", detail: "${e}" })
@@ -206,7 +226,7 @@ pub fn PluginKvStore.delete(
         bsqlite.OwnedVal.text(key)
     ]
     let _ = s.db.exec_params(
-        "DELETE FROM plugin_kv_v2 WHERE plugin_uuid = ? AND key = ?",
+        "DELETE FROM plugin_kv WHERE plugin_uuid = ? AND key = ?",
         params.view_of(),
     ) catch {
         e => return .Some(tc_proto.APIError { code: .Internal, message: "failed deleting plugin KV key", detail: "${e}" })
@@ -232,7 +252,7 @@ pub fn PluginKvStore.list(
     }
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(plugin_uuid)]
     let rs = s.db.query_params(
-        "SELECT key FROM plugin_kv_v2 WHERE plugin_uuid = ? ORDER BY key ASC",
+        "SELECT key FROM plugin_kv WHERE plugin_uuid = ? ORDER BY key ASC",
         params.view_of(),
     ) catch {
         e => return .Err(tc_proto.APIError { code: .Internal, message: "failed listing plugin KV keys", detail: "${e}" })
@@ -274,5 +294,85 @@ test "PluginKvStore stores binary BLOBs, enforces key/value limits, and lists so
 
         // Reject empty key
         assert store.set("p1", "", [1u8], 0i64) is .Some(_)
+
+        // Verify canonical Go schema names exist in sqlite_master
+        let tbl = store.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv'")?
+        assert tbl.len() == 1u64
+        let idx = store.db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_plugin_kv_prefix'")?
+        assert idx.len() == 1u64
+    }
+}
+
+fn seed_legacy_kv_v2(mut db: bsqlite.Database, old_blob: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+CREATE TABLE plugin_kv_v2 (
+    plugin_uuid TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value       BLOB NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (plugin_uuid, key)
+);
+CREATE INDEX idx_plugin_kv_v2_prefix ON plugin_kv_v2(plugin_uuid, key);
+""")?
+    let ins_old: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("p-legacy")
+        bsqlite.OwnedVal.text("cfg:alpha")
+        bsqlite.OwnedVal.blob(old_blob)
+        .Int(1700000000123i64)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO plugin_kv_v2(plugin_uuid, key, value, updated_at) VALUES(?, ?, ?, ?)",
+        ins_old.view_of(),
+    )?
+    let ins_conflict: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("p-legacy")
+        bsqlite.OwnedVal.text("cfg:keep")
+        bsqlite.OwnedVal.blob([1u8])
+        .Int(1700000000001i64)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO plugin_kv_v2(plugin_uuid, key, value, updated_at) VALUES(?, ?, ?, ?)",
+        ins_conflict.view_of(),
+    )?
+
+    // Pre-seed plugin_kv with a newer value for cfg:keep so INSERT OR IGNORE preserves it
+    let _ = db.exec(KV_V2_SCHEMA_SQL)?
+    let ins_new: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("p-legacy")
+        bsqlite.OwnedVal.text("cfg:keep")
+        bsqlite.OwnedVal.blob([9u8])
+        .Int(1700000009999i64)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO plugin_kv(plugin_uuid, key, value, updated_at) VALUES(?, ?, ?, ?)",
+        ins_new.view_of(),
+    )?
+}
+
+test "PluginKvStore migrates legacy plugin_kv_v2 rows into canonical Go plugin_kv table" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        let old_blob: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        seed_legacy_kv_v2(mut db, old_blob.view_of()) catch {
+            e => {
+                bsqlite.Database.close(move db)
+                fail e
+            }
+        }
+        let store = PluginKvStore.from_database(move db)?
+        defer { PluginKvStore.close(move store) }
+
+        assert store.get("p-legacy", "cfg:alpha") == .Ok(.Some(old_blob))
+        assert store.get("p-legacy", "cfg:keep") == .Ok(.Some([9u8]))
+        assert store.list("p-legacy", "cfg:", 50u32) == .Ok(["cfg:alpha", "cfg:keep"])
+
+        // Legacy plugin_kv_v2 table is dropped after migration so deleted keys cannot resurrect
+        let legacy_chk = store.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv_v2'")?
+        assert legacy_chk.len() == 0u64
+
+        // Re-running init_kv_schema is idempotent
+        init_kv_schema(mut store.db)?
+        assert store.delete("p-legacy", "cfg:alpha") is .None
+        assert store.get("p-legacy", "cfg:alpha") == .Ok(.None)
     }
 }

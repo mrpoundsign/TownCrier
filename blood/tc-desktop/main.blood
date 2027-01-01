@@ -373,7 +373,7 @@ struct ChatSnapshotResp {
     pub entries: Vec<tc_ws.OverlayFeedItem> = []
 }
 
-fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, preset: tc_ws.LiveLogPreset) -> (Vec<tc_ws.OverlayFeedItem>, str) needs { http.Client, std.sys.Fs } {
+fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, preset: tc_ws.LiveLogPreset) -> (Vec<tc_ws.OverlayFeedItem>, str) needs { http.Client, std.sys.Fs, tc_sqlite3.Sqlite3Sys } {
     let eff_port = normalize_server_port_u16(port)
     let q: Map<str, str> = Map.new()
     if (!preset_id.trim().is_empty()) {
@@ -388,7 +388,7 @@ fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, pre
     if (http_res is .Some(list)) {
         return (list, "Live")
     }
-    let fb_rows = load_recent_events_from_db(db_path, 80)
+    let fb_rows = load_recent_events_from_native_db(db_path, 80)
     let out: Vec<tc_ws.OverlayFeedItem> = []
     for r in fb_rows {
         let it = feed_entry_to_overlay_item(r)
@@ -400,7 +400,7 @@ fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, pre
 }
 
 fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig, auth_token: str, db_path: str) -> u8 needs {
-    ui.WindowHost, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys,
+    ui.WindowHost, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys, tc_sqlite3.Sqlite3Sys,
 } {
     let presets = if (persisted.live_log_presets.len() == 0u64) { tc_ws.default_live_log_presets() } else { persisted.live_log_presets.clone() }
     let preset = tc_ws.resolve_active_preset(presets.view_of(), preset_id)
@@ -1082,42 +1082,62 @@ pub fn main() -> u8 {
         tc_secrets.SecretsSys,
         tc_proc.ProcSys,
         tc_wasm.WasmSys,
+        tc_sqlite3.Sqlite3Sys,
     } {
-        let cfg_path = blood_config_path_env()
-        let db_path = blood_events_db_path_env()
-        let bot_state_db_path = blood_bot_state_db_path_env()
-        let plugin_kv_db_path = blood_plugin_kv_db_path_env()
-        let plugins_base_dir = blood_plugins_dir_env()
-        let persisted = load_persisted_config_from(cfg_path)
-        let saved_bearer = tc_secrets.get_secret(tc_secrets.KEY_REMOTE_BEARER) ?? ""
-        let saved_ws_auth = tc_secrets.get_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) ?? ""
-
         let cli_minimized = false
+        let config_dir_override = std.sys.Env.var("TOWNCRIER_CONFIG_DIR") ?? ""
         let args = std.os.args()
         for i in 0..args.len() {
             let arg = args[i]
+            if (arg == "--config-dir" && i + 1 < args.len()) {
+                config_dir_override = args[i + 1].trim()
+            } else if (arg.starts_with("--config-dir=")) {
+                config_dir_override = arg[13u64..arg.len()].trim()
+            }
             if (arg == "--minimized") { cli_minimized = true }
-            if (arg == "--smoke") { return run_live_smoke(persisted.remote_url.clone()) }
-            if (arg == "--smoke-runtime") { return run_runtime_smoke(persisted.remote_url.clone()) }
-            if (arg == "--smoke-stt") { return run_stt_smoke(persisted.remote_url.clone(), saved_bearer.clone()) }
+        }
+        let paths = resolve_towncrier_paths(config_dir_override)
+        if (paths.isolated) {
+            tc_secrets.set_memory_only(true)
+            std.sys.Fs.make_dir_all(paths.base_dir) catch { _ => () }
+        }
+        let cfg_path = paths.config_path.clone()
+        let db_path = paths.events_db_path.clone()
+        let bot_state_db_path = paths.bot_state_db_path.clone()
+        let plugin_kv_db_path = paths.plugin_kv_db_path.clone()
+        let plugins_base_dir = paths.plugins_dir.clone()
+        let loaded = load_go_config_with_legacy_fallback(paths)
+        let saved_bearer = tc_secrets.get_secret_compat(tc_secrets.KEY_REMOTE_BEARER) ?? ""
+        let saved_ws_auth = tc_secrets.get_secret_compat(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) ?? ""
+        let legacy_persisted = DesktopPersistedConfig {
+            remote_url: loaded.config.remote.endpoint_url.clone()
+            server_port: normalize_server_port_u16(loaded.config.websocket.port.to_u16())
+            overlay_token: ""
+        }
+
+        for i in 0..args.len() {
+            let arg = args[i]
+            if (arg == "--smoke") { return run_live_smoke(loaded.config.remote.endpoint_url.clone()) }
+            if (arg == "--smoke-runtime") { return run_runtime_smoke(loaded.config.remote.endpoint_url.clone()) }
+            if (arg == "--smoke-stt") { return run_stt_smoke(loaded.config.remote.endpoint_url.clone(), saved_bearer.clone()) }
             if (arg == "--smoke-twitch") {
                 let ch = if (i + 1 < args.len() && !args[i + 1].starts_with("--")) { args[i + 1].clone() } else { "steven_poole68" }
                 return run_twitch_smoke(ch)
             }
             if (arg == "--screenshot") {
                 let out_dir = if (i + 1 < args.len()) { args[i + 1].clone() } else { "build/screenshots" }
-                return run_screenshots(out_dir, persisted)
+                return run_screenshots(out_dir, legacy_persisted)
             }
             if (arg == "--live-log") {
                 let pid = if (i + 1 < args.len()) { args[i + 1].clone() } else { "default-latest-session" }
-                return run_live_log_popout_window(pid, persisted, saved_ws_auth, db_path)
+                return run_live_log_popout_window(pid, legacy_persisted, saved_ws_auth, db_path)
             }
         }
 
         // Single-instance lock scoped per config directory (skip for CLI smoke/screenshot runs above)
         let is_win = tc_sherpa.win_audio_available()
-        let cfg_dir = "${config_base_dir()}/com.github.mrpoundsign.towncrier"
-        let lock_path = "${data_base_dir()}/com.github.mrpoundsign.towncrier/towncrier-blood.lock"
+        let cfg_dir = paths.base_dir.clone()
+        let lock_path = paths.lock_path.clone()
         if (is_win) {
             if (!tc_sherpa.win_single_instance_acquire_for_dir(cfg_dir)) {
                 return 0u8
@@ -1134,135 +1154,130 @@ pub fn main() -> u8 {
             }
         }
 
-        // Migrate any legacy plaintext secrets & legacy placeholder overlay tokens out of blood-config.json into OS keyring (tc-secrets).
-        let legacy_migrated = false
-        if (is_legacy_placeholder_overlay_token(persisted.overlay_token)) {
-            persisted.overlay_token = ""
-            legacy_migrated = true
-        }
-        let ws_auth_tok = saved_ws_auth.clone()
-        if (ws_auth_tok.is_empty()) {
-            let legacy_api_tok = tc_secrets.get_secret(tc_secrets.KEY_API_BEARER) ?? ""
-            if (!legacy_api_tok.trim().is_empty()) {
-                ws_auth_tok = legacy_api_tok.trim()
-                let _ = tc_secrets.set_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, ws_auth_tok)
-            } else if (!persisted.overlay_token.trim().is_empty()) {
-                ws_auth_tok = persisted.overlay_token.trim()
-                let _ = tc_secrets.set_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, ws_auth_tok)
-                persisted.overlay_token = ""
-                legacy_migrated = true
+        // Scrub any legacy plaintext secrets from Go config.json into OS keyring (skip saving if load_error is .Some!).
+        let (scrubbed_cfg, secrets_migrated) = scrub_go_config_secrets(loaded.config)
+        if (secrets_migrated && (loaded.load_error is .None)) {
+            if (tc_config.save_go_config_safe(cfg_path, loaded, scrubbed_cfg) is .Ok(next_loaded)) {
+                loaded = next_loaded
             }
-        } else if (!persisted.overlay_token.is_empty()) {
-            persisted.overlay_token = ""
-            legacy_migrated = true
-        }
-        let tw_oauth = tc_secrets.get_secret(tc_secrets.KEY_TWITCH_OAUTH) ?? ""
-        if (tw_oauth.is_empty() && !persisted.twitch_oauth.is_empty()) {
-            tw_oauth = persisted.twitch_oauth.clone()
-            let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_OAUTH, tw_oauth)
-            persisted.twitch_oauth = ""
-            legacy_migrated = true
-        }
-        if (persisted.platforms.len() > 0 && !persisted.platforms[0].oauth_token.is_empty()) {
-            if (tw_oauth.is_empty()) {
-                tw_oauth = persisted.platforms[0].oauth_token.clone()
-                let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_OAUTH, tw_oauth)
-            }
-            persisted.platforms[0].oauth_token = ""
-            legacy_migrated = true
-        }
-        let obs_pw = tc_secrets.get_secret(tc_secrets.KEY_OBS_PASSWORD) ?? ""
-        if (obs_pw.is_empty() && !persisted.obs_password.is_empty()) {
-            obs_pw = persisted.obs_password.clone()
-            let _ = tc_secrets.set_secret(tc_secrets.KEY_OBS_PASSWORD, obs_pw)
-            persisted.obs_password = ""
-            legacy_migrated = true
-        }
-        if (legacy_migrated) {
-            let _ = save_persisted_config_to(cfg_path, persisted.clone())
+        } else if (loaded.load_error is .None) {
+            loaded.config = scrubbed_cfg
         }
 
-        let plugins_dirs: Vec<str> = [blood_plugins_dir_env(), "./examples/plugins"]
+        let plugins_dirs: Vec<str> = [plugins_base_dir.clone()]
+        for ep in loaded.config.plugins.extra_paths {
+            let tr = ep.trim()
+            if (!tr.is_empty()) { plugins_dirs.push(tr) }
+        }
         let trusted_map: Map<str, str> = Map.new()
-        for pin in persisted.trusted_plugins {
-            trusted_map.insert(pin.plugin_id.clone(), pin.sha256_hex.clone())
+        loaded.config.plugins.trusted_native.for_each { pid, pin =>
+            if (!pin.sha256.is_empty()) {
+                trusted_map.insert(pid.clone(), pin.sha256.clone())
+            }
         }
         let discovered_plugins = tc_pluginhost.scan_plugins_dirs(plugins_dirs.view_of(), trusted_map)
-        let saved_feed = load_recent_events_from_db(db_path, 100)
-        let saved_viewers = load_viewers_from_db(db_path)
-        let saved_vars = load_bot_vars_from_db(db_path)
+        let saved_feed = load_recent_events_from_native_db(db_path, 100)
+        let saved_sessions = load_sessions_from_native_db(db_path, 50)
+        // One-time read-only viewer import fallback ONLY from legacy blood-events.db (never open Go's events.db in bsqlite)
+        let legacy_viewers: Vec<ViewerRow> = []
+        if (loaded.config.viewers.len() == 0u64 && !paths.legacy_events_db_path.is_empty()) {
+            legacy_viewers = load_viewers_from_db_readonly(paths.legacy_events_db_path)
+        }
+        let saved_vars = load_bot_global_vars_readonly(bot_state_db_path)
 
         let ls = lang_list()
-        let tw_bot_oauth = tc_secrets.get_secret(tc_secrets.KEY_TWITCH_BOT_OAUTH) ?? ""
-        let deepl_k = tc_secrets.get_secret(tc_secrets.KEY_DEEPL_API_KEY) ?? ""
-        let google_k = tc_secrets.get_secret(tc_secrets.KEY_GOOGLE_API_KEY) ?? ""
-        let libre_k = tc_secrets.get_secret(tc_secrets.KEY_LIBRE_API_KEY) ?? ""
-        let mymemory_k = tc_secrets.get_secret(tc_secrets.KEY_MYMEMORY_API_KEY) ?? ""
-        let sb_pw = tc_secrets.get_secret(tc_secrets.KEY_SB_WS_PASSWORD) ?? ""
+        let deepl_k = tc_secrets.get_secret_compat(tc_secrets.KEY_DEEPL_API_KEY) ?? ""
+        let google_k = tc_secrets.get_secret_compat(tc_secrets.KEY_GOOGLE_API_KEY) ?? ""
+        let libre_k = tc_secrets.get_secret_compat(tc_secrets.KEY_LIBRE_API_KEY) ?? ""
+        let mymemory_k = tc_secrets.get_secret_compat(tc_secrets.KEY_MYMEMORY_API_KEY) ?? ""
+        let use_ollama = false
+        let use_deepl = false
+        let use_google = false
+        let use_libre = false
+        let use_mymemory = true
+        let ollama_url = "http://127.0.0.1:11434"
+        let ollama_model = "gemma4:12b"
+        let libre_url = "http://127.0.0.1:5000"
+        let mymemory_email = loaded.config.translation.contact_email.clone()
+        for tp in loaded.config.translation.providers {
+            match (tp.provider) {
+                "ollama" => {
+                    use_ollama = tp.enabled
+                    if (!tp.endpoint_url.is_empty()) { ollama_url = tp.endpoint_url.clone() }
+                    if (!tp.model.is_empty()) { ollama_model = tp.model.clone() }
+                }
+                "deepl" => use_deepl = tp.enabled
+                "google" => use_google = tp.enabled
+                "libretranslate" => {
+                    use_libre = tp.enabled
+                    if (!tp.endpoint_url.is_empty()) { libre_url = tp.endpoint_url.clone() }
+                }
+                "mymemory" => {
+                    use_mymemory = tp.enabled
+                    if (!tp.contact_email.is_empty()) { mymemory_email = tp.contact_email.clone() }
+                }
+                _ => ()
+            }
+        }
         let mroot = tc_models.default_models_root()
         let whisper_helper_bin = tc_stt.resolve_whisper_helper_path() ?? ""
         let init_cfg = RuntimeInitConfig {
-            remote_enabled: persisted.remote_enabled
-            remote_url: persisted.remote_url.clone()
-            local_sherpa_enabled: persisted.local_sherpa_enabled
-            trans_enabled: persisted.trans_enabled
-            target_lang: if (persisted.target_lang.is_empty()) { ls[0].clone() } else { persisted.target_lang.clone() }
+            remote_enabled: loaded.config.remote.enabled
+            remote_url: loaded.config.remote.endpoint_url.clone()
+            local_sherpa_enabled: loaded.config.remote.fallback_to_local
+            trans_enabled: loaded.config.translation.enabled
+            target_lang: if (loaded.config.translation.target_lang.is_empty()) { ls[0].clone() } else { loaded.config.translation.target_lang.clone() }
             trans_providers: TranslateProvidersConfig {
-                routing_idx: persisted.trans_routing_idx
-                ollama_url: persisted.trans_ollama_url.clone()
-                ollama_model: persisted.trans_ollama_model.clone()
-                libre_url: persisted.trans_libre_url.clone()
-                use_lan: persisted.trans_use_lan
-                use_ollama: persisted.trans_use_ollama
-                use_deepl: persisted.trans_use_deepl
-                use_google: persisted.trans_use_google
-                use_libre: persisted.trans_use_libre
-                use_mymemory: persisted.trans_use_mymemory
-                deepl_key: deepl_k.clone()
-                google_key: google_k.clone()
-                libre_key: libre_k.clone()
-                mymemory_email: persisted.trans_mymemory_email.clone()
-                mymemory_key: mymemory_k.clone()
+                routing_idx: if (loaded.config.translation.routing_mode == "round_robin") { 1u64 } else { 0u64 }
+                ollama_url: ollama_url
+                ollama_model: ollama_model
+                libre_url: libre_url
+                use_lan: loaded.config.remote.enabled && loaded.config.remote.offload_translate
+                use_ollama: use_ollama
+                use_deepl: use_deepl
+                use_google: use_google
+                use_libre: use_libre
+                use_mymemory: use_mymemory
+                deepl_key: deepl_k
+                google_key: google_k
+                libre_key: libre_k
+                mymemory_email: mymemory_email
+                mymemory_key: mymemory_k
             }
-            trans_cache_path: "${data_base_dir()}/com.github.mrpoundsign.towncrier/trans-cache.json"
+            trans_cache_path: paths.trans_cache_path.clone()
             models_root: mroot.clone()
             whisper_helper_path: whisper_helper_bin.clone()
-            events_db_path: db_path
+            events_db_path: db_path.clone()
             config_path: cfg_path.clone()
-            backups_dir: blood_backups_dir_env()
-            exports_dir: blood_exports_dir_env()
+            backups_dir: paths.backups_dir.clone()
+            exports_dir: paths.exports_dir.clone()
             plugins_dirs: plugins_dirs
+            initial_loaded_go_config: loaded.clone()
+            bot_state_db_path: bot_state_db_path.clone()
+            plugin_kv_db_path: plugin_kv_db_path.clone()
+            isolated_config: paths.isolated
         }
-        let s = DesktopState.live_init(persisted, saved_feed, saved_viewers, saved_vars, discovered_plugins)
-        // Hydrate secrets strictly in memory from OS keyring (never from plaintext JSON).
-        if (s.platforms.len() > 0) { s.platforms[0].oauth_token = tw_oauth }
-        s.twitch_bot_oauth = tw_bot_oauth
-        s.obs_password = obs_pw
-        s.remote_bearer = saved_bearer
-        s.deepl_api_key = deepl_k
-        s.google_api_key = google_k
-        s.libre_api_key = libre_k
-        s.mymemory_api_key = mymemory_k
-        s.overlay_token = ws_auth_tok.clone()
-        s.api_bearer_token = ws_auth_tok
-        s.sb_ws_password = sb_pw
+        let s = DesktopState.live_init_go(loaded, saved_feed, legacy_viewers, saved_vars, discovered_plugins)
+        s.historical_sessions = saved_sessions
+        hydrate_go_secrets_from_keyring(mut s)
+        s.config_snapshots = list_config_snapshots(cfg_path)
         s.now_ms = wall_now_ms()
         let is_win_lan = tc_sherpa.win_audio_available()
         s.lan_ips = discover_lan_ipv4s(is_win_lan)
 
         let _ = tc_sherpa.prefer_x11_on_wsl()
-        let init_w = std.num.clamp<f32>(persisted.win_width, 900.0, 3840.0)
-        let init_h = std.num.clamp<f32>(persisted.win_height, 600.0, 2160.0)
+        let init_w = std.num.clamp<f32>(s.win_width, 900.0, 3840.0)
+        let init_h = std.num.clamp<f32>(s.win_height, 600.0, 2160.0)
         let sh = ui.Window.open(init_w, init_h, "TownCrier (Blood)", .Dark, .Standard {})
         if (!sh.is_open()) { return 2u8 }
         defer { sh.close() }
         if (is_win) {
-            let _ = tc_sherpa.win_shell_start(true, persisted.hotkey_panic, persisted.hotkey_mode)
+            let _ = tc_sherpa.win_shell_start(true, s.hotkey_panic, s.hotkey_mode)
             let _ = tc_sherpa.win_shell_set_keep_in_tray(s.keep_in_tray_on_close)
             let _ = tc_sherpa.win_shell_set_panicked(s.session.queue.panicked)
-            if (persisted.start_minimized || cli_minimized) {
+            if (s.start_minimized || cli_minimized) {
                 let _ = tc_sherpa.win_shell_set_visible(false)
-            } else if (persisted.win_maximized) {
+            } else if (s.win_maximized) {
                 let _ = tc_sherpa.win_shell_maximize()
             }
         }
@@ -1378,7 +1393,7 @@ pub fn main() -> u8 {
             overlay_chat_w: s.overlay_chat_w
         })
         sync_server_state(server_state, s)
-        let avatar_store = std.sync.Shared.new_mutex(tc_ws.AvatarStore.new("${data_base_dir()}/com.github.mrpoundsign.towncrier/cache/avatars"))
+        let avatar_store = std.sync.Shared.new_mutex(tc_ws.AvatarStore.new(paths.avatar_cache_dir.clone()))
         let twitch_token_shared = std.sync.Shared.new_mutex(if (s.platforms.len() > 0) { s.platforms[0].oauth_token.clone() } else { "" })
         let avatar_cmd_ch = std.sync.Channel.new<AvatarWorkerCmd>(128)
         let avatar_cmd_tx = avatar_cmd_ch.sink()
@@ -1919,7 +1934,7 @@ pub fn main() -> u8 {
                                     stt_unload_local_flag.store(true, .Release)
                                 }
                             }
-                            .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, .. } => {
+                            .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, is_preview, log_event, .. } => {
                                 let stamped_epoch = skip_epoch.load(.Relaxed)
                                 let _ = cmd_tx.try_send(.Speak {
                                     id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone()
@@ -1927,6 +1942,7 @@ pub fn main() -> u8 {
                                     voice: voice.clone()
                                     speed: speed, pitch_st: pitch_st, gain: gain, pan: pan
                                     is_paid: is_paid, auto_translate: auto_translate, blend: blend.clone(), epoch: stamped_epoch
+                                    is_preview: is_preview, log_event: log_event
                                 })
                             }
                             .SetMicEnabled(en, src_name) => {
@@ -2050,12 +2066,12 @@ pub fn main() -> u8 {
                             .QueryLogsPage { search, platform, paid_only, limit, offset } => {
                                 let _ = db_tx.try_send(.QueryLogsPage { search: search.clone(), platform: platform.clone(), paid_only: paid_only, limit: limit, offset: offset })
                             }
-                            .BackupEventsDb => { let _ = db_tx.try_send(.BackupDb("${init_cfg.backups_dir}/blood-events-backup.db")) }
+                            .BackupEventsDb => { let _ = db_tx.try_send(.BackupDb("${init_cfg.backups_dir}/events-backup.db")) }
                             .RestoreEventsDb(p) => { let _ = db_tx.try_send(.RestoreDb(p.clone())) }
                             .SaveBotVar { name, value } => {
                                 let _ = db_tx.try_send(.BotSetVar { key: name.clone(), kind: "string", value: value.clone(), now_ms: state.now_ms })
-                                let _ = cmd_tx.try_send(.SaveBotVar { name: name.clone(), value: value.clone() })
                             }
+                            .DeleteBotVar(_) => ()
                             .BotAddQuote { platform, user_name, game_name, quote } => {
                                 let _ = db_tx.try_send(.BotAddQuote { platform: platform.clone(), user_id: user_name.clone(), user_name: user_name.clone(), game_name: game_name.clone(), quote: quote.clone(), now_ms: state.now_ms })
                             }
@@ -2333,7 +2349,9 @@ pub fn main() -> u8 {
             obs_stop.store(true, .Release)
             panic_flag.store(true, .Release)
             let _ = skip_epoch.fetch_add(1u64, .AcqRel)
-            let _ = save_persisted_config_to(cfg_path, build_persisted_cfg(s))
+            if (s.loaded_go_config.load_error is .None) {
+                let _ = tc_config.save_go_config_safe(cfg_path, s.loaded_go_config, build_go_config(s))
+            }
             let _ = cmd_tx.try_send(.Shutdown)
             let _ = db_tx.try_send(.Shutdown)
             let _ = bp_tx.try_send(.Shutdown)

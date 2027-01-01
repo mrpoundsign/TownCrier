@@ -42,6 +42,7 @@ Package {
         Dep { name: "tc-wasm", source: .Path { path: "../tc-wasm" }, allow_ffi: true }
         Dep { name: "tc-models", source: .Path { path: "../tc-models" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tc-sqlite3", source: .Path { path: "../tc-sqlite3" }, caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "tc-translate", source: .Path { path: "../tc-translate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-ws", source: .Path { path: "../tc-ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "tc-tts", source: .Path { path: "../tc-tts" }, caps: [.Fs] }

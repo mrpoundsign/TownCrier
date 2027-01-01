@@ -1,0 +1,2229 @@
+namespace tc_desktop
+
+// Lossless Go config.json bridge for tc-desktop:
+// - Uses tc_config.LoadedGoConfig (load_go_config_safe / save_go_config_safe)
+// - Preserves untouched sections, unknown keys, audio.spatial_audio, plugin_settings,
+//   approved_export_paths, trusted_native metadata, and full 92-field bot sub-actions verbatim
+// - Enforces hard parse-error write-guard (never overwrites a corrupt config.json)
+// - Supports .pre-blood.bak / .bak.1..5 snapshot listing & rollback and backup ZIP import
+// - Scrubs/hydrates secrets via OS keyring (tc_secrets canonical Go keys)
+
+@derive(Eq, Show)
+pub struct LoadedGoConfigEvent {
+    pub config: tc_config.GoConfig
+    pub raw_json: Option<str>
+    pub from_existing_file: bool
+    pub load_error: Option<str>
+}
+
+pub fn LoadedGoConfigEvent.from_loaded(l: tc_config.LoadedGoConfig) -> LoadedGoConfigEvent {
+    LoadedGoConfigEvent {
+        config: l.config.clone()
+        raw_json: l.raw_json.clone()
+        from_existing_file: l.from_existing_file
+        load_error: l.load_error.clone()
+    }
+}
+
+pub fn LoadedGoConfigEvent.into_loaded(e: LoadedGoConfigEvent) -> tc_config.LoadedGoConfig {
+    tc_config.LoadedGoConfig {
+        config: e.config.clone()
+        raw_json: e.raw_json.clone()
+        from_existing_file: e.from_existing_file
+        load_error: e.load_error.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct ConfigSnapshotInfo {
+    pub label: str
+    pub path: str
+    pub size_bytes: u64
+    pub is_pre_blood: bool = false
+}
+
+pub fn list_config_snapshots(config_path: str) -> Vec<ConfigSnapshotInfo> needs { std.sys.Fs } {
+    let out: Vec<ConfigSnapshotInfo> = []
+    if (config_path.trim().is_empty()) {
+        return out
+    }
+    let pre = "${config_path}.pre-blood.bak"
+    if (std.sys.Fs.exists(pre) catch { _ => false }) {
+        let sz = std.sys.Fs.read(pre) catch { _ => [] }
+        out.push(ConfigSnapshotInfo {
+            label: "Pre-Blood Snapshot (.pre-blood.bak)"
+            path: pre
+            size_bytes: sz.len()
+            is_pre_blood: true
+        })
+    }
+    for slot in 1u64..=tc_config.GO_MAX_CONFIG_BACKUPS {
+        let p = "${config_path}.bak.${slot}"
+        if (std.sys.Fs.exists(p) catch { _ => false }) {
+            let sz = std.sys.Fs.read(p) catch { _ => [] }
+            out.push(ConfigSnapshotInfo {
+                label: "Backup #${slot} (.bak.${slot})"
+                path: p
+                size_bytes: sz.len()
+                is_pre_blood: false
+            })
+        }
+    }
+    out
+}
+
+pub fn rollback_config_snapshot(config_path: str, snapshot_path: str) -> Result<tc_config.LoadedGoConfig, str> needs { std.sys.Fs } {
+    let clean_cfg = config_path.trim()
+    let clean_snap = snapshot_path.trim()
+    if (clean_cfg.is_empty() || clean_snap.is_empty()) {
+        return .Err("config path and snapshot path are required")
+    }
+    let exists = std.sys.Fs.exists(clean_snap) catch { _ => false }
+    if (!exists) {
+        return .Err("snapshot not found: ${clean_snap}")
+    }
+    let raw = std.sys.Fs.read_text(clean_snap) catch {
+        std.sys.IoError { .. } => return .Err("failed reading snapshot: ${clean_snap}")
+        std.Malformed { .. } => return .Err("snapshot is not valid UTF-8: ${clean_snap}")
+    }
+    let parsed = match (tc_config.decode_go_config_lossless(raw)) {
+        .Ok(l) => l
+        .Err(err) => return .Err("snapshot is invalid JSON: ${err}")
+    }
+    // Preserve current file as .bak.1 before rolling back (only if current exists and snapshot isn't .bak.1 itself).
+    if (clean_snap != "${clean_cfg}.bak.1" && (std.sys.Fs.exists(clean_cfg) catch { _ => false })) {
+        let cur = std.sys.Fs.read(clean_cfg) catch { _ => [] }
+        if (cur.len() > 0u64) {
+            std.sys.Fs.write("${clean_cfg}.bak.1", cur) catch { _ => () }
+        }
+    }
+    std.sys.write_text(clean_cfg, raw) catch {
+        std.sys.IoError { .. } => return .Err("failed restoring snapshot: ${clean_cfg}")
+    }
+    .Ok(parsed)
+}
+
+pub fn import_backup_zip_to_paths(
+    zip_path: str,
+    paths: TownCrierPaths,
+    cur_loaded: tc_config.LoadedGoConfig,
+) -> Result<tc_config.LoadedGoConfig, str> needs { std.sys.Fs } {
+    let clean_zip = zip_path.trim()
+    if (clean_zip.is_empty()) {
+        return .Err("enter a backup ZIP or JSON file path first")
+    }
+    let raw = std.sys.Fs.read(clean_zip) catch {
+        std.sys.IoError { .. } => return .Err("failed reading backup file: ${clean_zip}")
+    }
+    let parsed = tc_core_utils.parse_backup_archive_bytes(raw.view_of()) catch {
+        err => return .Err("invalid backup archive: ${err}")
+    }
+    let out_loaded = cur_loaded.clone()
+    if (parsed.config_bytes.len() > 0u64) {
+        let cfg_text = std.text.from_utf8(parsed.config_bytes) catch {
+            _ => return .Err("backup config is not valid UTF-8")
+        }
+        let next_loaded = match (tc_config.decode_go_config_lossless(cfg_text)) {
+            .Ok(l) => l
+            .Err(err) => {
+                // Support importing legacy blood-config.json backups cleanly.
+                let fallback_cfg = tc_config.default_go_config()
+                if (tc_config.import_legacy_blood_config_json(cfg_text, mut fallback_cfg) is .Ok(())) {
+                    tc_config.LoadedGoConfig {
+                        config: fallback_cfg
+                        raw_json: .None
+                        from_existing_file: true
+                        load_error: .None
+                    }
+                } else {
+                    return .Err("backup config schema error: ${err}")
+                }
+            }
+        }
+        // Only write config through save_go_config_safe if current file didn't have a hard parse error,
+        // otherwise write directly after validating the backup itself (intentional user restore!).
+        if (cur_loaded.load_error is .None) {
+            out_loaded = tc_config.save_go_config_safe(paths.config_path, cur_loaded, next_loaded.config)?
+        } else {
+            let enc = tc_config.encode_go_config_merged(next_loaded.config, next_loaded.raw_json, false)
+            ensure_parent_dir(paths.config_path)
+            std.sys.write_text(paths.config_path, enc) catch {
+                std.sys.IoError { .. } => return .Err("failed writing restored config: ${paths.config_path}")
+            }
+            out_loaded = tc_config.LoadedGoConfig {
+                config: next_loaded.config
+                raw_json: .Some(enc)
+                from_existing_file: true
+                load_error: .None
+            }
+        }
+    }
+    if (parsed.database_bytes.len() > 0u64 && !paths.events_db_path.is_empty()) {
+        // Store restored event DB to blood-events.db — NEVER overwrite Go's logs/events.db!
+        ensure_parent_dir(paths.events_db_path)
+        let _ = write_bytes_to_disk(paths.events_db_path, parsed.database_bytes.view_of())
+    }
+    .Ok(out_loaded)
+}
+
+fn overlay_desktop_persisted_onto_go_config(old: DesktopPersistedConfig, mut cfg: tc_config.GoConfig) {
+    cfg.audio.volume = std.num.clamp<f32>(old.volume, 0.0, 1.0)
+    if (!old.audio_sink.trim().is_empty()) { cfg.audio.device_name = old.audio_sink.trim() }
+    if (!old.mic_source.trim().is_empty()) { cfg.audio.mic_device_name = old.mic_source.trim() }
+    cfg.audio.mic_gate_mode = match (old.vad_mode_idx) { 1u64 => "duck", 2u64 => "pause", _ => "off" }
+    cfg.audio.mic_threshold_db = old.vad_threshold_db
+    cfg.audio.mic_duck_level = old.vad_duck_level
+    cfg.audio.mic_release_ms = old.vad_hangover_ms.to_i64()
+    cfg.audio.obs_mic_mute_sync_enabled = old.obs_mic_sync_enabled
+    cfg.audio.obs_mic_mute_sync_input = old.obs_mic_input.clone()
+    cfg.tts.output_mode = match (old.tts_mode_idx) { 1u64 => "auto_idle", 2u64 => "always_off", _ => "always_on" }
+    cfg.tts.idle_timeout_seconds = old.auto_idle_sec
+    if (!old.hardware_preset.trim().is_empty()) { cfg.tts.preset = old.hardware_preset.trim() }
+    cfg.tts.custom_blends = remote_blends_to_go(old.custom_blends.view_of())
+    cfg.global_chat_rules.default_voice = if (old.default_voice.is_empty()) { "supertonic:f1" } else { old.default_voice.clone() }
+    cfg.global_chat_rules.default_speed = old.default_speed
+    cfg.global_chat_rules.default_pitch = tc_config.clamp_pitch_semitones(old.default_pitch)
+    cfg.global_chat_rules.speak_names = old.speak_names
+    cfg.global_chat_rules.speak_emotes = old.speak_emotes
+    cfg.global_chat_rules.speak_platform_name = old.speak_platform
+    cfg.global_chat_rules.deduplicate_emotes = old.dedupe_emotes
+    cfg.global_chat_rules.max_duplicate_words = old.max_dup_words.to_i64()
+    cfg.global_chat_rules.coalesce_consecutive_seconds = old.coalesce_sec.to_i64()
+    cfg.global_chat_rules.strip_zalgo = old.filter_zalgo
+    cfg.global_chat_rules.strip_ascii_art = old.filter_ascii
+    cfg.safety.blocked_words = old.blocked_words.clone()
+    cfg.safety.panic_hotkey = old.hotkey_panic.clone()
+    cfg.safety.mode_toggle_hotkey = old.hotkey_mode.clone()
+    cfg.bots.ignore_known_bots = old.ignore_known_bots
+    cfg.bots.ignore_broadcaster = old.ignore_broadcaster
+    cfg.bots.custom_bots = old.custom_bots.clone()
+    cfg.remote.enabled = old.remote_enabled
+    cfg.remote.endpoint_url = old.remote_url.clone()
+    cfg.translation.enabled = old.trans_enabled
+    if (!old.target_lang.trim().is_empty()) { cfg.translation.target_lang = old.target_lang.trim() }
+    cfg.translation.routing_mode = if (old.trans_routing_idx == 1u64) { "round_robin" } else { "priority" }
+    cfg.websocket.enabled = old.control_api_enabled
+    if (!old.server_bind_host.trim().is_empty()) { cfg.websocket.host = old.server_bind_host.trim() }
+    if (!old.overlay_url_host.trim().is_empty()) { cfg.websocket.overlay_host = old.overlay_url_host.trim() }
+    cfg.websocket.port = normalize_server_port_u16(old.server_port).to_i64()
+    cfg.websocket.overlay_mode = old.overlay_mode.clone()
+    cfg.websocket.tts_overlay_enabled = old.tts_overlay_enabled
+    cfg.websocket.chat_overlay_enabled = old.chat_overlay_enabled
+    cfg.websocket.subtitles_overlay_enabled = old.subtitles_overlay_enabled
+    cfg.websocket.unified_overlay_width = old.unified_overlay_width
+    cfg.websocket.unified_overlay_height = old.unified_overlay_height
+    cfg.websocket.unified_layout_json = old.unified_layout_json.clone()
+    cfg.websocket.overlay_custom_css = old.overlay_custom_css.clone()
+    cfg.logging.enabled = old.log_enabled
+    cfg.logging.log_stt = .Some(old.log_stt)
+    cfg.logging.log_stt_when_offline = old.log_stt_when_offline
+    cfg.logging.chat_retention_days = old.log_retention_days
+    cfg.window_width = old.win_width.to_i64()
+    cfg.window_height = old.win_height.to_i64()
+    cfg.window_maximized = old.win_maximized
+    cfg.tray.keep_in_tray_on_close = .Some(old.keep_in_tray_on_close)
+    cfg.tray.start_minimized_to_tray = old.start_minimized
+    if (!old.twitch_channel.trim().is_empty()) {
+        let tw = if (cfg.platforms.get_view("twitch") is .Some(ev)) { ev.to_owned() } else { tc_config.GoPlatformConfig {} }
+        tw.account_name = old.twitch_channel.trim()
+        cfg.platforms.insert("twitch", tw)
+    }
+    for pin in old.trusted_plugins {
+        if (!pin.plugin_id.is_empty() && !pin.sha256_hex.is_empty()) {
+            cfg.plugins.trusted_native.insert(pin.plugin_id.clone(), tc_config.GoTrustedNativePlugin { sha256: pin.sha256_hex.clone() })
+        }
+    }
+    tc_config.normalize_go_config(mut cfg)
+}
+
+// Loads Go config.json safely with one-time fallback import from legacy blood-config.json
+// ONLY when config.json does not exist yet.
+pub fn load_go_config_with_legacy_fallback(paths: TownCrierPaths) -> tc_config.LoadedGoConfig needs { std.sys.Fs } {
+    let loaded = tc_config.load_go_config_safe(paths.config_path)
+    if (loaded.from_existing_file || (loaded.load_error is .Some(_))) {
+        return loaded
+    }
+    let has_legacy = std.sys.Fs.exists(paths.legacy_blood_config_path) catch { _ => false }
+    if (!has_legacy) {
+        return loaded
+    }
+    let legacy_raw = std.sys.Fs.read_text(paths.legacy_blood_config_path) catch { _ => return loaded }
+    let cfg = tc_config.default_go_config()
+    // First try DesktopPersistedConfig (actual legacy blood-config.json shape written by Blood).
+    let parsed_doc: Option<std.json.Value> = try { .Some(std.json.Value.parse(legacy_raw)?) } catch { _ => .None }
+    if (parsed_doc is .Some(doc) && doc.is_object()) {
+        if (doc.get_view("volume") is .Some(_) || doc.get_view("twitch_channel") is .Some(_) || doc.get_view("default_voice") is .Some(_)) {
+            let old_opt: Option<DesktopPersistedConfig> = try {
+                .Some(std.json.decode<DesktopPersistedConfig>(legacy_raw)?)
+            } catch { _ => .None }
+            if (old_opt is .Some(old_pc)) {
+                overlay_desktop_persisted_onto_go_config(old_pc, mut cfg)
+                return tc_config.LoadedGoConfig {
+                    config: cfg
+                    raw_json: .None
+                    from_existing_file: false
+                    load_error: .None
+                }
+            }
+        }
+    }
+    if (tc_config.import_legacy_blood_config_json(legacy_raw, mut cfg) is .Ok(())) {
+        return tc_config.LoadedGoConfig {
+            config: cfg
+            raw_json: .None
+            from_existing_file: false
+            load_error: .None
+        }
+    }
+    loaded
+}
+
+// Scrubs any legacy plaintext secrets from GoConfig into OS keyring using Go canonical keys.
+// Returns (cleaned_config, migrated_any).
+pub fn scrub_go_config_secrets(cfg_in: tc_config.GoConfig) -> (tc_config.GoConfig, bool) needs { tc_secrets.SecretsSys } {
+    let cfg = cfg_in.clone()
+    let migrated = false
+
+    let ws_tok = cfg.websocket.auth_token.trim()
+    if (!ws_tok.is_empty()) {
+        if (!is_legacy_placeholder_overlay_token(ws_tok)) {
+            let cur = tc_secrets.get_secret_compat(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) ?? ""
+            if (cur.trim().is_empty()) {
+                let _ = tc_secrets.set_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, ws_tok)
+            }
+        }
+        cfg.websocket.auth_token = ""
+        migrated = true
+    }
+
+    let rem_tok = cfg.remote.auth_token.trim()
+    if (!rem_tok.is_empty()) {
+        let cur = tc_secrets.get_secret_compat(tc_secrets.KEY_REMOTE_BEARER) ?? ""
+        if (cur.trim().is_empty()) {
+            let _ = tc_secrets.set_secret(tc_secrets.KEY_REMOTE_BEARER, rem_tok)
+        }
+        cfg.remote.auth_token = ""
+        migrated = true
+    }
+
+    let tr_key = cfg.translation.api_key.trim()
+    if (!tr_key.is_empty()) {
+        let kname = tc_secrets.translation_provider_secret_key(cfg.translation.provider)
+        let cur = tc_secrets.get_secret_compat(kname) ?? ""
+        if (cur.trim().is_empty()) {
+            let _ = tc_secrets.set_secret(kname, tr_key)
+        }
+        cfg.translation.api_key = ""
+        migrated = true
+    }
+
+    for i in 0..cfg.translation.providers.len() {
+        let pk = cfg.translation.providers[i].api_key.trim()
+        if (!pk.is_empty()) {
+            let kname = tc_secrets.translation_provider_secret_key(cfg.translation.providers[i].provider)
+            let cur = tc_secrets.get_secret_compat(kname) ?? ""
+            if (cur.trim().is_empty()) {
+                let _ = tc_secrets.set_secret(kname, pk)
+            }
+            cfg.translation.providers[i].api_key = ""
+            migrated = true
+        }
+    }
+
+    (cfg, migrated)
+}
+
+// Hydrates all Go-canonical keyring secrets into DesktopState memory (never plaintext JSON).
+pub fn hydrate_go_secrets_from_keyring(mut s: DesktopState) needs { tc_secrets.SecretsSys } {
+    let tw_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_OAUTH) ?? ""
+    let tw_login = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_USER_LOGIN) ?? ""
+    let tw_bot_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_BOT_OAUTH) ?? ""
+    let tw_bot_login = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_BOT_LOGIN) ?? ""
+    let yt_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_YOUTUBE_OAUTH) ?? ""
+    let kk_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_KICK_OAUTH) ?? ""
+    let obs_pw = tc_secrets.get_secret_compat(tc_secrets.KEY_OBS_PASSWORD) ?? ""
+    let rem_tok = tc_secrets.get_secret_compat(tc_secrets.KEY_REMOTE_BEARER) ?? ""
+    let ws_tok = tc_secrets.get_secret_compat(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) ?? ""
+    if (ws_tok.trim().is_empty()) {
+        ws_tok = tc_secrets.get_secret_compat(tc_secrets.KEY_API_BEARER) ?? ""
+        if (!ws_tok.trim().is_empty()) {
+            let _ = tc_secrets.set_secret(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN, ws_tok.trim())
+        }
+    }
+    let sb_pw = tc_secrets.get_secret_compat(tc_secrets.KEY_SB_WS_PASSWORD) ?? ""
+    let sb_bridge_pw = tc_secrets.get_secret_compat(tc_secrets.KEY_SB_BRIDGE_PASSWORD) ?? ""
+    let deepl_k = tc_secrets.get_secret_compat(tc_secrets.KEY_DEEPL_API_KEY) ?? ""
+    let google_k = tc_secrets.get_secret_compat(tc_secrets.KEY_GOOGLE_API_KEY) ?? ""
+    let libre_k = tc_secrets.get_secret_compat(tc_secrets.KEY_LIBRE_API_KEY) ?? ""
+    let mymem_k = tc_secrets.get_secret_compat(tc_secrets.KEY_MYMEMORY_API_KEY) ?? ""
+
+    for i in 0..s.platforms.len() {
+        match (s.platforms[i].id) {
+            "twitch" => {
+                s.platforms[i].oauth_token = tw_oauth.clone()
+                if (!tw_login.trim().is_empty()) {
+                    s.platforms[i].username = tw_login.trim()
+                }
+            }
+            "youtube" => s.platforms[i].oauth_token = yt_oauth.clone()
+            "kick" => s.platforms[i].oauth_token = kk_oauth.clone()
+            _ => ()
+        }
+    }
+    s.twitch_bot_oauth = tw_bot_oauth
+    if (s.twitch_bot_username.trim().is_empty() && !tw_bot_login.trim().is_empty()) {
+        s.twitch_bot_username = tw_bot_login.trim()
+    }
+    s.obs_password = obs_pw
+    s.remote_bearer = rem_tok
+    s.overlay_token = ws_tok.trim()
+    s.api_bearer_token = ws_tok.trim()
+    s.sb_ws_password = sb_pw
+    s.sb_bridge_password = sb_bridge_pw
+    s.deepl_api_key = deepl_k
+    s.google_api_key = google_k
+    s.libre_api_key = libre_k
+    s.mymemory_api_key = mymem_k
+}
+
+pub fn go_viewers_to_rows(vmap: Map<str, tc_config.GoViewerConfig>) -> Vec<ViewerRow> {
+    let out: Vec<ViewerRow> = []
+    let keys: Vec<str> = []
+    vmap.for_each { k, _v => keys.push(k.clone()) }
+    for k in keys {
+        if (vmap.get_view(k) is .Some(gv)) {
+            let plat = if (gv.platform.trim().is_empty()) { "Twitch" } else { platform_label(gv.platform) }
+            let uid = if (gv.user_id.trim().is_empty()) { k.clone() } else { gv.user_id.clone() }
+            let accs: Vec<tc_config.GoViewerAccount> = []
+            for a in gv.accounts {
+                accs.push(a.clone())
+            }
+            out.push(ViewerRow {
+                user: uid
+                platform: plat
+                voice: gv.voice.clone()
+                pitch_st: gv.pitch.to_i32()
+                muted: gv.ignored
+                messages: 0
+                speed_override: gv.speed
+                spoken_nickname: gv.nickname.clone()
+                always_allow: gv.allowed
+                linked_group: ""
+                avatar_url: ""
+                go_key: k.clone()
+                go_platform: gv.platform.clone()
+                go_accounts: accs
+            })
+        }
+    }
+    out
+}
+
+pub fn sync_viewers_to_go_map(viewers: [ViewerRow], existing: Map<str, tc_config.GoViewerConfig>) -> Map<str, tc_config.GoViewerConfig> {
+    let out: Map<str, tc_config.GoViewerConfig> = Map.new()
+    for vw in viewers {
+        let p_low = if (!vw.go_platform.trim().is_empty()) {
+            std.text.ascii_lower_str(vw.go_platform.trim())
+        } else {
+            std.text.ascii_lower_str(vw.platform.trim())
+        }
+        let u = vw.user.trim()
+        if (u.is_empty()) { continue }
+        let key = if (!vw.go_key.trim().is_empty()) {
+            vw.go_key.clone()
+        } else {
+            tc_config.go_viewer_key(p_low, u)
+        }
+        let prev_opt = existing.get_view(key)
+        let accs: Vec<tc_config.GoViewerAccount> = []
+        if (vw.go_accounts.len() > 0u64) {
+            for a in vw.go_accounts { accs.push(a.clone()) }
+        } else if (prev_opt is .Some(prev)) {
+            for a in prev.accounts { accs.push(a.clone()) }
+        }
+        if (accs.len() == 0u64) {
+            accs.push(tc_config.GoViewerAccount { platform: p_low.clone(), user_id: u.clone() })
+        }
+        out.insert(key, tc_config.GoViewerConfig {
+            platform: p_low
+            user_id: u
+            accounts: accs
+            voice: vw.voice.clone()
+            speed: vw.speed_override
+            pitch: tc_config.clamp_pitch_semitones(vw.pitch_st.to_f32())
+            nickname: vw.spoken_nickname.clone()
+            ignored: vw.muted
+            allowed: vw.always_allow
+        })
+    }
+    out
+}
+
+fn go_platform_to_row(id: str, label: str, gp: tc_config.GoPlatformConfig) -> PlatformRow {
+    let ov = gp.overrides.clone()
+    let rr = gp.read_rules.clone()
+    let rmode = if (rr.paid_only) {
+        "paid"
+    } else if (rr.prefix_only) {
+        "prefix"
+    } else if (rr.role_gated) {
+        "roles"
+    } else {
+        "all"
+    }
+    let roles_joined = std.text.join(rr.roles.clone(), ",")
+    let norm_names = if (ov.speak_names_mode.is_empty()) { "global" } else { tc_config.normalize_bool_override(ov.speak_names_mode) }
+    let norm_emotes = if (ov.speak_emotes_mode.is_empty()) { "global" } else { tc_config.normalize_bool_override(ov.speak_emotes_mode) }
+    let norm_plat = if (ov.speak_platform_name_mode.is_empty()) { "global" } else { tc_config.normalize_bool_override(ov.speak_platform_name_mode) }
+    let tpl_sub = if (gp.notifications.get_view("sub") is .Some(n)) { n.template.clone() } else { "" }
+    let tpl_cheer = if (gp.notifications.get_view("cheer") is .Some(n)) { n.template.clone() } else if (gp.notifications.get_view("super_chat") is .Some(n)) { n.template.clone() } else { "" }
+    let tpl_raid = if (gp.notifications.get_view("raid") is .Some(n)) { n.template.clone() } else { "" }
+    let tpl_follow = if (gp.notifications.get_view("follow") is .Some(n)) { n.template.clone() } else { "" }
+    let min_alert = if (gp.notifications.get_view("cheer") is .Some(n)) { n.threshold } else if (gp.notifications.get_view("super_chat") is .Some(n)) { n.threshold } else { 0.0 }
+    let notifs_copy: Map<str, tc_config.GoNotificationEventConfig> = Map.new()
+    gp.notifications.for_each { k, v => notifs_copy.insert(k.clone(), v.clone()) }
+    PlatformRow {
+        id: id.clone()
+        label: label.clone()
+        channel: gp.account_name.clone()
+        username: ""
+        oauth_token: ""
+        default_voice: ov.default_voice.clone()
+        connected: false
+        status_text: "Disconnected"
+        enabled: gp.enabled
+        ever_enabled: gp.ever_enabled
+        speak_names: ov.speak_names
+        speak_emotes: ov.speak_emotes
+        speak_platform: ov.speak_platform_name
+        speak_names_mode: norm_names
+        speak_emotes_mode: norm_emotes
+        speak_platform_mode: norm_plat
+        read_mode: rmode
+        read_prefix: if (rr.prefix.is_empty()) { "!tts" } else { rr.prefix.clone() }
+        read_roles: if (roles_joined.is_empty()) { "broadcaster,mod,vip,subscriber" } else { roles_joined }
+        ignore_prefixes: rr.ignore_prefixes
+        ignored_prefixes: rr.ignored_prefixes.clone()
+        role_gated: rr.role_gated
+        paid_only: rr.paid_only
+        min_fan_club_level: rr.min_fan_club_level
+        tikfinity_outbound_enabled: gp.tikfinity_outbound_enabled
+        custom_reward_id: gp.custom_reward_id.clone()
+        mod_commands_enabled: gp.mod_commands_enabled
+        speed_override: ov.default_speed
+        pitch_override: ov.default_pitch
+        min_alert_amount: min_alert
+        tpl_sub: tpl_sub
+        tpl_cheer: tpl_cheer
+        tpl_raid: tpl_raid
+        tpl_follow: tpl_follow
+        notifications: notifs_copy
+        overrides: ov
+    }
+}
+
+pub fn go_platforms_to_rows(pmap: Map<str, tc_config.GoPlatformConfig>) -> Vec<PlatformRow> {
+    let defs: Vec<(str, str)> = [
+        ("twitch", "Twitch")
+        ("youtube", "YouTube")
+        ("kick", "Kick")
+        ("tiktok", "TikTok")
+    ]
+    let out: Vec<PlatformRow> = []
+    for (pid, lbl) in defs {
+        let gp = if (pmap.get_view(pid) is .Some(v)) {
+            v.to_owned()
+        } else {
+            tc_config.GoPlatformConfig {}
+        }
+        out.push(go_platform_to_row(pid, lbl, gp))
+    }
+    out
+}
+
+fn sync_platforms_to_go_map(rows: [PlatformRow], base_map: Map<str, tc_config.GoPlatformConfig>) -> Map<str, tc_config.GoPlatformConfig> {
+    let out: Map<str, tc_config.GoPlatformConfig> = Map.new()
+    base_map.for_each { k, v => out.insert(k.clone(), v.clone()) }
+    for p in rows {
+        let gp = if (out.get_view(p.id) is .Some(ev)) { ev.to_owned() } else { tc_config.GoPlatformConfig {} }
+        gp.enabled = p.enabled
+        gp.ever_enabled = p.ever_enabled || p.enabled
+        gp.account_name = p.channel.clone()
+        gp.tikfinity_outbound_enabled = p.tikfinity_outbound_enabled
+        gp.custom_reward_id = p.custom_reward_id.clone()
+        gp.mod_commands_enabled = p.mod_commands_enabled
+        gp.read_rules.all_chat = p.read_mode == "all"
+        gp.read_rules.prefix_only = p.read_mode == "prefix"
+        gp.read_rules.prefix = p.read_prefix.clone()
+        gp.read_rules.ignore_prefixes = p.ignore_prefixes
+        gp.read_rules.ignored_prefixes = p.ignored_prefixes.clone()
+        gp.read_rules.role_gated = p.role_gated || p.read_mode == "roles"
+        gp.read_rules.paid_only = p.paid_only || p.read_mode == "paid"
+        gp.read_rules.min_fan_club_level = p.min_fan_club_level
+        let role_list: Vec<str> = []
+        for r in p.read_roles.split(",") {
+            let tr = r.trim()
+            if (!tr.is_empty()) { role_list.push(tr) }
+        }
+        gp.read_rules.roles = role_list
+        let notifs: Map<str, tc_config.GoNotificationEventConfig> = Map.new()
+        p.notifications.for_each { k, v => notifs.insert(k.clone(), v.clone()) }
+        gp.notifications = notifs
+        gp.overrides = p.overrides.clone()
+        gp.overrides.speak_names_mode = if (p.speak_names_mode == "global") { "" } else { p.speak_names_mode.clone() }
+        gp.overrides.speak_emotes_mode = if (p.speak_emotes_mode == "global") { "" } else { p.speak_emotes_mode.clone() }
+        gp.overrides.speak_platform_name_mode = if (p.speak_platform_mode == "global") { "" } else { p.speak_platform_mode.clone() }
+        gp.overrides.speak_names = p.speak_names
+        gp.overrides.speak_emotes = p.speak_emotes
+        gp.overrides.speak_platform_name = p.speak_platform
+        gp.overrides.default_voice = p.default_voice.clone()
+        gp.overrides.default_speed = p.speed_override
+        gp.overrides.default_pitch = tc_config.clamp_pitch_semitones(p.pitch_override)
+        out.insert(p.id.clone(), gp)
+    }
+    out
+}
+
+pub fn go_live_log_to_ws(p: tc_config.GoLiveLogPreset) -> tc_ws.LiveLogPreset {
+    tc_ws.LiveLogPreset {
+        id: p.id.clone()
+        name: p.name.clone()
+        session_mode: if (p.session_mode.is_empty()) { "latest" } else { p.session_mode.clone() }
+        hide_bots: p.hide_bots
+        show_summary: p.show_summary
+        show_chat_input: p.show_chat_input
+        show_stt: p.show_stt
+        platform: p.platform.clone()
+        event_type: if (p.event_type.is_empty()) { "All Types" } else { p.event_type.clone() }
+        outcome: if (p.outcome.is_empty()) { "All Statuses" } else { p.outcome.clone() }
+        user_query: p.user_query.clone()
+        text_query: p.text_query.clone()
+        chat_scale: p.chat_scale
+        scroll_direction: p.scroll_direction.clone()
+        summary_position: p.summary_position.clone()
+        group_messages: p.group_messages.clone()
+    }
+}
+
+pub fn ws_live_log_to_go(p: tc_ws.LiveLogPreset) -> tc_config.GoLiveLogPreset {
+    tc_config.GoLiveLogPreset {
+        id: p.id.clone()
+        name: p.name.clone()
+        session_mode: p.session_mode.clone()
+        hide_bots: p.hide_bots
+        show_summary: p.show_summary
+        show_chat_input: p.show_chat_input
+        show_stt: p.show_stt
+        platform: p.platform.clone()
+        event_type: p.event_type.clone()
+        outcome: p.outcome.clone()
+        user_query: p.user_query.clone()
+        text_query: p.text_query.clone()
+        chat_scale: p.chat_scale
+        scroll_direction: p.scroll_direction.clone()
+        summary_position: p.summary_position.clone()
+        group_messages: p.group_messages.clone()
+    }
+}
+
+pub fn go_blends_to_remote(blends: [tc_config.GoCustomVoiceBlend]) -> Vec<tc_remote.CustomVoiceBlend> {
+    let out: Vec<tc_remote.CustomVoiceBlend> = []
+    for b in blends {
+        out.push(tc_remote.CustomVoiceBlend {
+            id: b.id.clone()
+            name: b.name.clone()
+            family: b.family.clone()
+            voice_a: b.voice_a.clone()
+            voice_b: b.voice_b.clone()
+            weight_b: b.weight_b
+            gender: b.gender.clone()
+            pitch: b.pitch
+        })
+    }
+    out
+}
+
+pub fn remote_blends_to_go(blends: [tc_remote.CustomVoiceBlend]) -> Vec<tc_config.GoCustomVoiceBlend> {
+    let out: Vec<tc_config.GoCustomVoiceBlend> = []
+    for b in blends {
+        out.push(tc_config.GoCustomVoiceBlend {
+            id: b.id.clone()
+            name: b.name.clone()
+            family: b.family.clone()
+            voice_a: b.voice_a.clone()
+            voice_b: b.voice_b.clone()
+            weight_b: b.weight_b
+            gender: b.gender.clone()
+            pitch: b.pitch
+        })
+    }
+    out
+}
+
+fn sync_trans_provider_flags_from_list(mut s: DesktopState) {
+    s.trans_use_ollama = false
+    s.trans_use_deepl = false
+    s.trans_use_google = false
+    s.trans_use_libre = false
+    s.trans_use_mymemory = false
+    for p in s.trans_providers {
+        match (p.provider) {
+            "ollama" => {
+                s.trans_use_ollama = p.enabled
+                if (!p.endpoint_url.is_empty()) { s.trans_ollama_url = p.endpoint_url.clone() }
+                if (!p.model.is_empty()) { s.trans_ollama_model = p.model.clone() }
+            }
+            "deepl" => s.trans_use_deepl = p.enabled
+            "google" => s.trans_use_google = p.enabled
+            "libretranslate" => {
+                s.trans_use_libre = p.enabled
+                if (!p.endpoint_url.is_empty()) { s.trans_libre_url = p.endpoint_url.clone() }
+            }
+            "mymemory" => {
+                s.trans_use_mymemory = p.enabled
+                if (!p.contact_email.is_empty()) { s.trans_mymemory_email = p.contact_email.clone() }
+            }
+            _ => ()
+        }
+    }
+}
+
+fn sync_list_from_trans_provider_flags(mut s: DesktopState) {
+    for i in 0..s.trans_providers.len() {
+        match (s.trans_providers[i].provider) {
+            "ollama" => {
+                s.trans_providers[i].enabled = s.trans_use_ollama
+                s.trans_providers[i].endpoint_url = s.trans_ollama_url.clone()
+                s.trans_providers[i].model = s.trans_ollama_model.clone()
+            }
+            "deepl" => s.trans_providers[i].enabled = s.trans_use_deepl
+            "google" => s.trans_providers[i].enabled = s.trans_use_google
+            "libretranslate" => {
+                s.trans_providers[i].enabled = s.trans_use_libre
+                s.trans_providers[i].endpoint_url = s.trans_libre_url.clone()
+            }
+            "mymemory" => {
+                s.trans_providers[i].enabled = s.trans_use_mymemory
+                s.trans_providers[i].contact_email = s.trans_mymemory_email.clone()
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn go_plugin_styles_to_ws(pmap: Map<str, tc_config.GoPluginOverlayStyle>) -> Map<str, tc_ws.PluginOverlayStyle> {
+    let out: Map<str, tc_ws.PluginOverlayStyle> = Map.new()
+    pmap.for_each { k, st =>
+        let vals: Map<str, str> = Map.new()
+        st.values.for_each { vk, vv =>
+            match (vv) {
+                .Str { value } => vals.insert(vk.clone(), value.clone())
+                .Bool { value } => vals.insert(vk.clone(), if (value) { "true" } else { "false" })
+                .Number { value } => vals.insert(vk.clone(), value.text.clone())
+                .Null => vals.insert(vk.clone(), "")
+                other => vals.insert(vk.clone(), std.json.encode(other))
+            }
+        }
+        out.insert(k.clone(), tc_ws.PluginOverlayStyle {
+            values: vals
+            custom_css: st.custom_css.clone()
+            use_host_theme: st.use_host_theme
+            hide_card_borders: st.hide_card_borders
+        })
+    }
+    out
+}
+
+pub fn sync_queue_cfg_to_session(mut s: DesktopState) {
+    let max_age = std.num.clamp<i64>(s.queue_max_age_sec, 1, 300)
+    let thresh = std.num.clamp<i64>(s.queue_catchup_threshold, 1, 100)
+    let spd = std.num.clamp<f32>(s.queue_catchup_speed, 1.0, 2.5)
+    s.session.config.base.queue = tc_config.QueueConfig {
+        max_age_seconds: max_age
+        catchup_threshold: thresh
+        catchup_speed: spd
+    }
+    s.session.queue.max_age_ms = max_age * 1000
+    s.session.queue.catchup_threshold = thresh
+    s.session.queue.catchup_speed = spd
+}
+
+// Applies a LoadedGoConfig onto DesktopState without discarding raw_json or untouched fields.
+pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoConfig) {
+    s.go_config_active = true
+    s.loaded_go_config = loaded.clone()
+    s.config_load_error = match (loaded.load_error) {
+        .Some(err) => err.clone()
+        .None => ""
+    }
+    let cfg = loaded.config.clone()
+
+    // Window / Shell / Update / General
+    s.ui_scale = if (cfg.ui_scale.trim().is_empty()) { "1.0" } else { cfg.ui_scale.clone() }
+    s.win_width = cfg.window_width.to_f32()
+    s.win_height = cfg.window_height.to_f32()
+    s.win_maximized = cfg.window_maximized
+    s.keep_in_tray_on_close = cfg.tray.effective_keep_in_tray_on_close()
+    s.start_minimized = cfg.tray.start_minimized_to_tray
+    s.update_check_on_startup = cfg.update.check_on_startup
+    s.update_skipped_version = cfg.update.skipped_version.clone()
+
+    // Audio (NO 3D spatial audio UI fields per BD11 — spatial_audio preserved in loaded_go_config!)
+    s.volume = std.num.clamp<f32>(cfg.audio.volume, 0.0, 1.0)
+    s.selected_sink = if (!cfg.audio.device_name.is_empty()) { cfg.audio.device_name.clone() } else { cfg.audio.device_id.clone() }
+    s.audio_outputs = cfg.audio.outputs.clone()
+    s.vad_mode_idx = match (cfg.audio.mic_gate_mode) { "duck" => 1u64, "pause" => 2u64, _ => 0u64 }
+    s.selected_mic = if (!cfg.audio.mic_device_name.is_empty()) { cfg.audio.mic_device_name.clone() } else { cfg.audio.mic_device_id.clone() }
+    s.vad_threshold_db = cfg.audio.mic_threshold_db
+    s.vad_duck_level = cfg.audio.mic_duck_level
+    s.vad_hangover_ms = cfg.audio.mic_release_ms.to_f32()
+    s.obs_mic_sync_enabled = cfg.audio.obs_mic_mute_sync_enabled
+    s.obs_mic_input = cfg.audio.obs_mic_mute_sync_input.clone()
+    s.session.config.spatial.enabled = false
+    s.session.config.spatial.room_ambience = 0.0
+
+    // TTS
+    s.tts_enabled = cfg.tts.enabled
+    s.tts_mode = match (cfg.tts.output_mode) {
+        "auto_idle" => .AutoIdle
+        "always_off" => .AlwaysOff
+        _ => .AlwaysOn
+    }
+    s.session.tts_enabled = cfg.tts.enabled && s.tts_mode != .AlwaysOff
+    s.tts_idle_timeout_sec = cfg.tts.idle_timeout_seconds
+    s.auto_idle_sec = cfg.tts.idle_timeout_seconds
+    s.play_alert_when_disabled = cfg.tts.play_alert_when_disabled
+    s.alert_sound_path = cfg.tts.alert_sound_path.clone()
+    s.alert_cooldown_ms = cfg.tts.alert_cooldown_ms
+    s.hardware_preset_id = if (cfg.tts.preset.is_empty()) { "fast_lean" } else { cfg.tts.preset.clone() }
+    s.tts_enabled_models = cfg.tts.enabled_models.clone()
+    s.tts_model_path = cfg.tts.model_path.clone()
+    s.tts_num_threads = cfg.tts.num_threads
+    s.tts_use_gpu = cfg.tts.use_gpu
+    s.kokoro_compute_mode = cfg.tts.kokoro_compute_mode.clone()
+    s.tts_max_clause_words = cfg.tts.max_clause_words
+    s.tts_idle_unload_min = cfg.tts.idle_unload_minutes
+    s.custom_blends = go_blends_to_remote(cfg.tts.custom_blends.view_of())
+
+    // Safety / Queue / Bots / Global Chat Rules
+    s.hotkey_panic = cfg.safety.panic_hotkey.clone()
+    s.hotkey_mode = cfg.safety.mode_toggle_hotkey.clone()
+    s.block_default_bad_words = cfg.safety.block_default_bad_words
+    s.session.config.base.global_chat_rules.blocked_words = cfg.safety.blocked_words.clone()
+
+    s.queue_max_age_sec = cfg.queue.max_age_seconds
+    s.queue_catchup_threshold = cfg.queue.catchup_threshold
+    s.queue_catchup_speed = cfg.queue.catchup_speed
+    sync_queue_cfg_to_session(mut s)
+
+    s.session.config.bots.ignore_known_bots = cfg.bots.ignore_known_bots
+    s.ignore_broadcaster = cfg.bots.ignore_broadcaster
+    s.bots_auto_update = cfg.bots.auto_update
+    s.session.config.bots.auto_update = cfg.bots.auto_update
+    s.session.config.bots.custom_bots = cfg.bots.custom_bots.clone()
+    sync_bot_matcher(mut s)
+
+    s.session.config.base.global_chat_rules.speak_names = cfg.global_chat_rules.speak_names
+    s.naturalize_names = cfg.global_chat_rules.naturalize_names
+    s.coalesce_sec = cfg.global_chat_rules.coalesce_consecutive_seconds.to_f32()
+    s.session.config.base.global_chat_rules.speak_emotes = cfg.global_chat_rules.speak_emotes
+    s.session.config.base.global_chat_rules.deduplicate_emotes = cfg.global_chat_rules.deduplicate_emotes
+    s.strip_emote_prefixes = cfg.global_chat_rules.strip_emote_prefixes
+    s.session.config.base.global_chat_rules.strip_emote_prefixes = cfg.global_chat_rules.strip_emote_prefixes
+    s.max_dup_words = cfg.global_chat_rules.max_duplicate_words.to_f32()
+    s.session.config.safety.filter_zalgo = cfg.global_chat_rules.strip_zalgo
+    s.session.config.safety.filter_ascii_art = cfg.global_chat_rules.strip_ascii_art
+    s.copypasta_window_sec = cfg.global_chat_rules.deduplicate_copypasta_window_seconds
+    s.session.config.safety.copypasta_window_seconds = cfg.global_chat_rules.deduplicate_copypasta_window_seconds
+    s.session.config.base.global_chat_rules.speak_platform_name = cfg.global_chat_rules.speak_platform_name
+    s.ignore_mentions_mode = if (cfg.global_chat_rules.ignore_mentions_mode.is_empty()) { "off" } else { cfg.global_chat_rules.ignore_mentions_mode.clone() }
+    s.session.config.safety.ignore_mentions_mode = s.ignore_mentions_mode.clone()
+    s.allow_broadcaster_mentions = cfg.global_chat_rules.allow_broadcaster_mentions
+    s.play_alert_on_ignored_mention = cfg.global_chat_rules.play_alert_on_ignored_mention
+    s.hash_chatter_voices = cfg.global_chat_rules.hash_chatter_voices
+    s.smart_gender_voices = cfg.global_chat_rules.smart_gender_voices
+    s.unknown_gender_policy = if (cfg.global_chat_rules.unknown_gender_policy.is_empty()) { "balanced" } else { cfg.global_chat_rules.unknown_gender_policy.clone() }
+    s.disabled_chatter_voices = cfg.global_chat_rules.disabled_chatter_voices.clone()
+    s.auto_blend_count = cfg.global_chat_rules.auto_blend_count
+    s.avoid_reserved_chatter_voices = cfg.global_chat_rules.avoid_reserved_chatter_voices
+    s.session.config.base.global_chat_rules.default_voice = if (cfg.global_chat_rules.default_voice.is_empty()) { "supertonic:f1" } else { cfg.global_chat_rules.default_voice.clone() }
+    s.default_speed = cfg.global_chat_rules.default_speed
+    s.default_pitch = cfg.global_chat_rules.default_pitch
+
+    // Logging
+    s.log_enabled = cfg.logging.enabled
+    s.log_stt = cfg.logging.effective_log_stt()
+    s.log_stt_when_offline = cfg.logging.log_stt_when_offline
+    s.log_db_path = cfg.logging.db_path.clone()
+    s.chat_retention_days = cfg.logging.chat_retention_days
+    s.log_retention_days = if (cfg.logging.chat_retention_days > 0) { cfg.logging.chat_retention_days } else { 30 }
+    s.event_retention_days = cfg.logging.event_retention_days
+    s.log_chat_scale = cfg.logging.chat_scale
+    s.log_chat_scroll_direction = cfg.logging.chat_scroll_direction.clone()
+    s.log_summary_position = cfg.logging.summary_position.clone()
+    s.log_animate_emotes = cfg.logging.animate_emotes
+    s.log_show_chat_input = cfg.logging.show_chat_input
+    s.log_group_consecutive_messages = cfg.logging.group_consecutive_messages
+    s.session_resume_window_minutes = cfg.logging.session_resume_window_minutes
+    s.log_use_chat_overlay_style = cfg.logging.effective_use_chat_overlay_style()
+    let llps: Vec<tc_ws.LiveLogPreset> = []
+    for gp in cfg.logging.live_logs { llps.push(go_live_log_to_ws(gp)) }
+    s.live_log_presets = if (llps.len() == 0u64) { tc_ws.default_live_log_presets() } else { llps }
+
+    // WebSocket & Overlays
+    s.control_api_enabled = cfg.websocket.enabled
+    s.server_bind_host = if (cfg.websocket.host.is_empty()) { "127.0.0.1" } else { cfg.websocket.host.clone() }
+    s.overlay_url_host = if (cfg.websocket.overlay_host.is_empty()) { "127.0.0.1" } else { cfg.websocket.overlay_host.clone() }
+    let norm_port = normalize_server_port_u16(cfg.websocket.port.to_u16())
+    s.server_port = norm_port
+    s.server_port_input = "${norm_port}"
+    s.server_url = "http://127.0.0.1:${norm_port}"
+    s.overlay_mode = if (cfg.websocket.overlay_mode == "individual") { "individual" } else { "unified" }
+    s.tts_overlay_enabled = cfg.websocket.tts_overlay_enabled
+    s.chat_overlay_enabled = cfg.websocket.chat_overlay_enabled
+    s.subtitles_overlay_enabled = cfg.websocket.subtitles_overlay_enabled
+    s.overlay_designer_enabled = cfg.websocket.overlay_designer_enabled
+    let (uw, uh) = tc_ws.normalize_unified_overlay_size(cfg.websocket.unified_overlay_width, cfg.websocket.unified_overlay_height)
+    s.unified_overlay_width = uw
+    s.unified_overlay_height = uh
+    s.unified_w_input = "${uw}"
+    s.unified_h_input = "${uh}"
+    s.overlay_custom_css = cfg.websocket.overlay_custom_css.clone()
+    s.chat_overlay_behavior = tc_ws.ChatOverlayBehavior {
+        preset_id: cfg.websocket.chat_overlay_preset_id.clone()
+        show_summary: cfg.websocket.chat_overlay_show_summary
+        summary_position: cfg.websocket.chat_overlay_summary_position.clone()
+        scroll_direction: cfg.websocket.chat_overlay_scroll_direction.clone()
+        fade_seconds: cfg.websocket.chat_overlay_fade_seconds
+        group_messages: cfg.websocket.chat_overlay_group_messages
+        show_tiktok_likes_counter: cfg.websocket.chat_overlay_show_tiktok_likes_counter
+        tiktok_likes_mode: tc_ws.normalize_tiktok_likes_mode(cfg.websocket.chat_overlay_tiktok_likes_mode)
+    }
+    s.likes_mode_idx = if (s.chat_overlay_behavior.tiktok_likes_mode == "ticker") { 1u64 } else if (s.chat_overlay_behavior.tiktok_likes_mode == "feed") { 2u64 } else { 0u64 }
+    s.go_plugin_overlay_styles = cfg.websocket.plugin_overlay_styles.clone()
+    s.plugin_overlay_styles = go_plugin_styles_to_ws(cfg.websocket.plugin_overlay_styles)
+    s.go_unified_layout_dirty = false
+    s.go_overlay_styles_dirty = false
+    s.go_plugin_styles_dirty = false
+    s.go_live_logs_dirty = false
+
+    // Remote
+    s.session.config.remote.enabled = cfg.remote.enabled
+    s.remote_url = cfg.remote.endpoint_url.clone()
+    s.remote_offload_tts = cfg.remote.offload_tts
+    s.remote_tts_models = cfg.remote.tts_models.clone()
+    s.remote_offload_stt = cfg.remote.offload_stt
+    s.remote_offload_translate = cfg.remote.offload_translate
+    s.remote_fallback_to_local = cfg.remote.fallback_to_local
+    s.remote_translate_model = cfg.remote.translate_model.clone()
+    s.session.config.remote.offload_tts = cfg.remote.offload_tts
+    s.session.config.remote.tts_models = cfg.remote.tts_models.clone()
+    s.session.config.remote.offload_stt = cfg.remote.offload_stt
+    s.session.config.remote.offload_translate = cfg.remote.offload_translate
+    s.session.config.remote.fallback_to_local = cfg.remote.fallback_to_local
+    s.session.config.remote.translate_model = cfg.remote.translate_model.clone()
+
+    // Translation
+    s.trans_enabled = cfg.translation.enabled
+    s.session.config.base.translation.enabled = cfg.translation.enabled
+    s.trans_routing_idx = if (cfg.translation.routing_mode == "round_robin") { 1u64 } else { 0u64 }
+    s.trans_play_chime = cfg.translation.play_chime_before_speak
+    s.trans_chime_sound_path = cfg.translation.chime_sound_path.clone()
+    s.trans_min_confidence = cfg.translation.min_confidence
+    s.session.config.base.translation.min_confidence = cfg.translation.min_confidence.to_f32()
+    s.trans_ignore_phrases = cfg.translation.ignore_phrases.clone()
+    s.trans_providers = cfg.translation.providers.clone()
+    sync_trans_provider_flags_from_list(mut s)
+    let ls = lang_list()
+    for i in 0..ls.len() {
+        if (ls[i] == cfg.translation.target_lang) { s.target_lang_idx = i }
+    }
+    s.session.config.base.translation.target_lang = cfg.translation.target_lang.clone()
+
+    // Voice Detection & Subtitles
+    s.vd_enabled = cfg.voice_detection.enabled ?? false
+    s.vd_wake_word = cfg.voice_detection.wake_word.clone()
+    s.vd_wake_window_sec = cfg.voice_detection.effective_wake_window_sec()
+    s.vd_wake_sound_enabled = cfg.voice_detection.effective_wake_sound_enabled()
+    s.vd_response_voice_id = cfg.voice_detection.response_voice_id.clone()
+    s.vd_response_speed = cfg.voice_detection.response_speed
+    s.vd_response_pitch = cfg.voice_detection.response_pitch
+    s.vd_response_output_id = cfg.voice_detection.response_output_id.clone()
+
+    s.stt_enabled = cfg.voice_subtitles.enabled
+    s.stt_subtitles_enabled = cfg.voice_subtitles.enabled
+    s.stt_model_family = cfg.voice_subtitles.model_family.clone()
+    s.stt_compute_device = cfg.voice_subtitles.compute_device.clone()
+    s.stt_cpu_threads = cfg.voice_subtitles.num_threads
+    s.stt_vad_threshold = cfg.voice_subtitles.vad_threshold
+    s.stt_max_speech_sec = cfg.voice_subtitles.max_speech_seconds
+    s.stt_pause_idx = stt_pause_idx_for_ms(cfg.voice_subtitles.min_silence_ms)
+    s.stt_live_partials = cfg.voice_subtitles.live_partials ?? true
+    s.stt_partial_mode = cfg.voice_subtitles.partial_mode.clone()
+    s.stt_partial_interval_ms = cfg.voice_subtitles.partial_interval_ms
+    s.stt_idle_unload_min = cfg.voice_subtitles.idle_unload_minutes
+    s.stt_spoken_langs = std.text.join(cfg.voice_subtitles.spoken_languages.clone(), ",")
+    s.subtitle_target_langs = cfg.voice_subtitles.target_languages.clone()
+    s.stt_vocab_terms = std.text.join(cfg.voice_subtitles.vocabulary_terms.clone(), ",")
+    s.stt_vocab_aliases = cfg.voice_subtitles.vocabulary_aliases.clone()
+    s.stt_auto_seed_chatters = cfg.voice_subtitles.auto_seed_chatters ?? true
+    s.stt_auto_seed_voice_commands = cfg.voice_subtitles.auto_seed_voice_commands ?? true
+    s.stt_rolling_prompt_context = cfg.voice_subtitles.rolling_prompt_context
+    s.subtitle_overlay_position = cfg.voice_subtitles.overlay_position.clone()
+    s.subtitle_overlay_align = cfg.voice_subtitles.overlay_align.clone()
+    s.subtitle_overlay_fade_seconds = cfg.voice_subtitles.overlay_fade_seconds
+    s.subtitle_overlay_scale = cfg.voice_subtitles.overlay_scale
+    s.subtitle_overlay_max_lines = cfg.voice_subtitles.overlay_max_lines
+    s.stt_overlay_custom_css = cfg.voice_subtitles.overlay_custom_css.clone()
+    s.stt_obs_mute_sync_enabled = cfg.voice_subtitles.obs_mute_sync_enabled
+    s.stt_obs_mute_sync_input = cfg.voice_subtitles.obs_mute_sync_input.clone()
+
+    // Plugins (preserve full trusted_native, plugin_settings, approved_export_paths!)
+    s.plugins_enabled = cfg.plugins.enabled
+    s.plugin_extra_paths = cfg.plugins.extra_paths.clone()
+    s.disabled_plugins = cfg.plugins.disabled_plugins.clone()
+    s.go_trusted_native = cfg.plugins.trusted_native.clone()
+    s.trusted_plugins = Map.new()
+    cfg.plugins.trusted_native.for_each { pid, pin =>
+        if (!pin.sha256.is_empty()) {
+            s.trusted_plugins.insert(pid.clone(), pin.sha256.clone())
+        }
+    }
+    s.go_plugin_settings = cfg.plugins.plugin_settings.clone()
+    s.go_approved_export_paths = cfg.plugins.approved_export_paths.clone()
+
+    // Bot metadata + full cfg.bot hydration (original 92-field sub-actions stay untouched in
+    // loaded_go_config.config.bot unless s.go_bot_dirty becomes true!)
+    s.bot_enabled = cfg.bot.enabled
+    s.bot_obs_enabled = cfg.bot.obs.enabled
+    s.bot_obs_auto_reconnect = cfg.bot.obs.auto_reconnect
+    s.obs_host = cfg.bot.obs.host.clone()
+    s.obs_port = cfg.bot.obs.port.to_u16()
+    s.obs_port_text = "${cfg.bot.obs.port}"
+    s.sb_ws_out_enabled = cfg.bot.streamerbot.bridge_enabled
+    s.sb_ws_out_url = "ws://${cfg.bot.streamerbot.bridge_host}:${cfg.bot.streamerbot.bridge_port}${cfg.bot.streamerbot.bridge_endpoint}"
+    hydrate_go_bot_into_state(mut s, cfg.bot)
+    s.go_bot_dirty = false
+
+    // Viewers & Platforms
+    s.viewers = go_viewers_to_rows(cfg.viewers)
+    s.go_viewers_dirty = false
+    s.platforms = go_platforms_to_rows(cfg.platforms)
+    s.go_platforms_dirty = false
+
+    sync_platform_rules_to_session(mut s)
+    rebuild_plugin_overlay_widgets(mut s)
+    s.unified_layout = tc_ws.parse_unified_layout_json(cfg.websocket.unified_layout_json, s.plugin_overlay_widgets.view_of())
+}
+
+// Primary Go-compatible live initializer (wraps loaded GoConfig directly for zero-munge round-trip).
+pub fn DesktopState.live_init_go(
+    loaded: tc_config.LoadedGoConfig,
+    saved_feed: Vec<FeedEntry>,
+    legacy_viewers: Vec<ViewerRow>,
+    saved_vars: Vec<(str, str)>,
+    plugins: Vec<tc_pluginhost.DiscoveredPlugin>,
+) -> DesktopState {
+    let s = DesktopState {}
+    s.is_live = true
+    s.available_voices = voice_list()
+    apply_loaded_go_config(mut s, loaded)
+    s.feed = saved_feed.clone()
+    // One-time viewer import fallback when config.json has empty viewers and legacy blood-events.db had rows
+    if (s.viewers.len() == 0u64 && legacy_viewers.len() > 0u64) {
+        s.viewers = legacy_viewers.clone()
+        s.go_viewers_dirty = true
+    }
+    for (k, val) in saved_vars {
+        s.session.bot_engine.global_vars.insert(k.clone(), val.clone())
+    }
+    s.discovered_plugins = plugins.clone()
+    rebuild_plugin_overlay_widgets(mut s)
+    s.unified_layout = tc_ws.parse_unified_layout_json(s.loaded_go_config.config.websocket.unified_layout_json, s.plugin_overlay_widgets.view_of())
+    auto_start_eligible_plugins(mut s)
+    if (!s.config_load_error.is_empty()) {
+        toast(mut s, "CONFIG LOAD ERROR (write-guard active): ${s.config_load_error}", true)
+    } else {
+        s.status_text = "Starting live services (HTTP :${s.server_port})..."
+    }
+    s
+}
+
+// Builds a GoConfig starting from loaded_go_config.config so every untouched field
+// (including audio.spatial_audio, plugin_settings, approved_export_paths, trusted_native metadata,
+// and full 92-field bot sub-actions) is preserved verbatim.
+pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
+    let cfg = if (s.go_config_active) {
+        s.loaded_go_config.config.clone()
+    } else {
+        tc_config.default_go_config()
+    }
+    let base = cfg.clone()
+
+    // General / Shell / Updates
+    cfg.ui_scale = s.ui_scale.clone()
+    cfg.window_width = s.win_width.to_i64()
+    cfg.window_height = s.win_height.to_i64()
+    cfg.window_maximized = s.win_maximized
+    if (s.keep_in_tray_on_close != base.tray.effective_keep_in_tray_on_close()) {
+        cfg.tray.keep_in_tray_on_close = .Some(s.keep_in_tray_on_close)
+    }
+    cfg.tray.start_minimized_to_tray = s.start_minimized
+    cfg.update.check_on_startup = s.update_check_on_startup
+    cfg.update.skipped_version = s.update_skipped_version.clone()
+
+    // Audio (spatial_audio intentionally untouched per BD11!)
+    cfg.audio.volume = std.num.clamp<f32>(s.volume, 0.0, 1.0)
+    if (s.go_audio_dirty) {
+        cfg.audio.outputs = s.audio_outputs.clone()
+        cfg.audio.device_name = s.selected_sink.clone()
+        cfg.audio.mic_device_name = s.selected_mic.clone()
+        cfg.audio.mic_gate_mode = match (s.vad_mode_idx) { 1u64 => "duck", 2u64 => "pause", _ => "off" }
+        cfg.audio.mic_threshold_db = s.vad_threshold_db
+        cfg.audio.mic_duck_level = s.vad_duck_level
+        cfg.audio.mic_release_ms = s.vad_hangover_ms.to_i64()
+        cfg.audio.obs_mic_mute_sync_enabled = s.obs_mic_sync_enabled
+        cfg.audio.obs_mic_mute_sync_input = s.obs_mic_input.clone()
+    }
+
+    // TTS
+    cfg.tts.enabled = s.tts_enabled
+    cfg.tts.output_mode = match (s.tts_mode) {
+        .AutoIdle => "auto_idle"
+        .AlwaysOff => "always_off"
+        .AlwaysOn => "always_on"
+    }
+    cfg.tts.idle_timeout_seconds = s.tts_idle_timeout_sec
+    cfg.tts.play_alert_when_disabled = s.play_alert_when_disabled
+    cfg.tts.alert_sound_path = s.alert_sound_path.clone()
+    cfg.tts.alert_cooldown_ms = s.alert_cooldown_ms
+    cfg.tts.preset = s.hardware_preset_id.clone()
+    if (s.go_tts_dirty) {
+        cfg.tts.enabled_models = s.tts_enabled_models.clone()
+        cfg.tts.model_path = s.tts_model_path.clone()
+        cfg.tts.num_threads = s.tts_num_threads
+        cfg.tts.use_gpu = s.tts_use_gpu
+        cfg.tts.kokoro_compute_mode = s.kokoro_compute_mode.clone()
+        cfg.tts.max_clause_words = s.tts_max_clause_words
+        cfg.tts.idle_unload_minutes = s.tts_idle_unload_min
+        cfg.tts.custom_blends = remote_blends_to_go(s.custom_blends.view_of())
+    }
+
+    // Safety / Queue / Bots / Global Chat Rules
+    cfg.safety.panic_hotkey = s.hotkey_panic.clone()
+    cfg.safety.mode_toggle_hotkey = s.hotkey_mode.clone()
+    cfg.safety.block_default_bad_words = s.block_default_bad_words
+    cfg.safety.blocked_words = s.session.config.base.global_chat_rules.blocked_words.clone()
+
+    cfg.queue.max_age_seconds = s.queue_max_age_sec
+    cfg.queue.catchup_threshold = s.queue_catchup_threshold
+    cfg.queue.catchup_speed = s.queue_catchup_speed
+
+    cfg.bots.ignore_known_bots = s.session.config.bots.ignore_known_bots
+    cfg.bots.ignore_broadcaster = s.ignore_broadcaster
+    cfg.bots.auto_update = s.bots_auto_update
+    cfg.bots.custom_bots = s.session.config.bots.custom_bots.clone()
+
+    cfg.global_chat_rules.speak_names = s.session.config.base.global_chat_rules.speak_names
+    cfg.global_chat_rules.naturalize_names = s.naturalize_names
+    cfg.global_chat_rules.coalesce_consecutive_seconds = s.coalesce_sec.to_i64()
+    cfg.global_chat_rules.speak_emotes = s.session.config.base.global_chat_rules.speak_emotes
+    cfg.global_chat_rules.deduplicate_emotes = s.session.config.base.global_chat_rules.deduplicate_emotes
+    cfg.global_chat_rules.strip_emote_prefixes = s.strip_emote_prefixes
+    cfg.global_chat_rules.max_duplicate_words = s.max_dup_words.to_i64()
+    cfg.global_chat_rules.strip_zalgo = s.session.config.safety.filter_zalgo
+    cfg.global_chat_rules.strip_ascii_art = s.session.config.safety.filter_ascii_art
+    cfg.global_chat_rules.deduplicate_copypasta_window_seconds = s.copypasta_window_sec
+    cfg.global_chat_rules.speak_platform_name = s.session.config.base.global_chat_rules.speak_platform_name
+    cfg.global_chat_rules.ignore_mentions_mode = s.ignore_mentions_mode.clone()
+    cfg.global_chat_rules.allow_broadcaster_mentions = s.allow_broadcaster_mentions
+    cfg.global_chat_rules.play_alert_on_ignored_mention = s.play_alert_on_ignored_mention
+    cfg.global_chat_rules.hash_chatter_voices = s.hash_chatter_voices
+    cfg.global_chat_rules.smart_gender_voices = s.smart_gender_voices
+    cfg.global_chat_rules.unknown_gender_policy = s.unknown_gender_policy.clone()
+    cfg.global_chat_rules.disabled_chatter_voices = s.disabled_chatter_voices.clone()
+    cfg.global_chat_rules.auto_blend_count = s.auto_blend_count
+    cfg.global_chat_rules.avoid_reserved_chatter_voices = s.avoid_reserved_chatter_voices
+    cfg.global_chat_rules.default_voice = s.session.config.base.global_chat_rules.default_voice.clone()
+    cfg.global_chat_rules.default_speed = s.default_speed
+    cfg.global_chat_rules.default_pitch = tc_config.clamp_pitch_semitones(s.default_pitch)
+
+    // Logging
+    cfg.logging.enabled = s.log_enabled
+    if (s.log_stt != base.logging.effective_log_stt()) {
+        cfg.logging.log_stt = .Some(s.log_stt)
+    }
+    cfg.logging.log_stt_when_offline = s.log_stt_when_offline
+    cfg.logging.db_path = s.log_db_path.clone()
+    cfg.logging.chat_retention_days = s.chat_retention_days
+    cfg.logging.event_retention_days = s.event_retention_days
+    cfg.logging.chat_scale = s.log_chat_scale
+    cfg.logging.chat_scroll_direction = s.log_chat_scroll_direction.clone()
+    cfg.logging.summary_position = s.log_summary_position.clone()
+    cfg.logging.animate_emotes = s.log_animate_emotes
+    cfg.logging.show_chat_input = s.log_show_chat_input
+    cfg.logging.group_consecutive_messages = s.log_group_consecutive_messages
+    cfg.logging.session_resume_window_minutes = s.session_resume_window_minutes
+    if (s.log_use_chat_overlay_style != base.logging.effective_use_chat_overlay_style()) {
+        cfg.logging.use_chat_overlay_style = .Some(s.log_use_chat_overlay_style)
+    }
+    if (s.go_live_logs_dirty) {
+        let llps: Vec<tc_config.GoLiveLogPreset> = []
+        for p in s.live_log_presets { llps.push(ws_live_log_to_go(p)) }
+        cfg.logging.live_logs = llps
+    }
+
+    // WebSocket / Overlays (never write plaintext auth_token)
+    cfg.websocket.enabled = s.control_api_enabled
+    cfg.websocket.host = s.server_bind_host.clone()
+    cfg.websocket.overlay_host = s.overlay_url_host.clone()
+    cfg.websocket.port = normalize_server_port_u16(s.server_port).to_i64()
+    cfg.websocket.auth_token = ""
+    cfg.websocket.overlay_mode = s.overlay_mode.clone()
+    cfg.websocket.tts_overlay_enabled = s.tts_overlay_enabled
+    cfg.websocket.chat_overlay_enabled = s.chat_overlay_enabled
+    cfg.websocket.subtitles_overlay_enabled = s.subtitles_overlay_enabled
+    cfg.websocket.overlay_designer_enabled = s.overlay_designer_enabled
+    cfg.websocket.unified_overlay_width = s.unified_overlay_width
+    cfg.websocket.unified_overlay_height = s.unified_overlay_height
+    cfg.websocket.overlay_custom_css = s.overlay_custom_css.clone()
+    cfg.websocket.chat_overlay_preset_id = s.chat_overlay_behavior.preset_id.clone()
+    cfg.websocket.chat_overlay_show_summary = s.chat_overlay_behavior.show_summary
+    cfg.websocket.chat_overlay_summary_position = s.chat_overlay_behavior.summary_position.clone()
+    cfg.websocket.chat_overlay_scroll_direction = s.chat_overlay_behavior.scroll_direction.clone()
+    cfg.websocket.chat_overlay_fade_seconds = s.chat_overlay_behavior.fade_seconds
+    cfg.websocket.chat_overlay_group_messages = s.chat_overlay_behavior.group_messages
+    cfg.websocket.chat_overlay_show_tiktok_likes_counter = s.chat_overlay_behavior.show_tiktok_likes_counter
+    cfg.websocket.chat_overlay_tiktok_likes_mode = s.chat_overlay_behavior.tiktok_likes_mode.clone()
+    if (s.go_unified_layout_dirty) {
+        cfg.websocket.unified_layout_json = tc_ws.marshal_unified_layout_json(s.unified_layout)
+    }
+    if (s.go_plugin_styles_dirty) {
+        cfg.websocket.plugin_overlay_styles = s.go_plugin_overlay_styles.clone()
+    }
+
+    // Remote (never write plaintext auth_token)
+    cfg.remote.enabled = s.session.config.remote.enabled
+    cfg.remote.endpoint_url = s.remote_url.clone()
+    cfg.remote.auth_token = ""
+    cfg.remote.offload_tts = s.remote_offload_tts
+    cfg.remote.tts_models = s.remote_tts_models.clone()
+    cfg.remote.offload_stt = s.remote_offload_stt
+    cfg.remote.offload_translate = s.remote_offload_translate
+    cfg.remote.fallback_to_local = s.remote_fallback_to_local
+    cfg.remote.translate_model = s.remote_translate_model.clone()
+
+    // Translation (never write plaintext API keys)
+    cfg.translation.enabled = s.trans_enabled
+    cfg.translation.routing_mode = if (s.trans_routing_idx == 1u64) { "round_robin" } else { "priority" }
+    cfg.translation.play_chime_before_speak = s.trans_play_chime
+    cfg.translation.chime_sound_path = s.trans_chime_sound_path.clone()
+    cfg.translation.min_confidence = s.trans_min_confidence
+    cfg.translation.ignore_phrases = s.trans_ignore_phrases.clone()
+    let ls = lang_list()
+    cfg.translation.target_lang = ls[s.target_lang_idx % ls.len()].clone()
+    cfg.translation.api_key = ""
+    if (s.go_trans_dirty) {
+        let cleaned_provs: Vec<tc_config.GoTranslationProviderEntry> = []
+        for p in s.trans_providers {
+            let cp = p.clone()
+            cp.api_key = ""
+            cleaned_provs.push(cp)
+        }
+        cfg.translation.providers = cleaned_provs
+    }
+
+    // Voice Detection & Subtitles (only overlay edited fields so .None vs .Some stays lossless)
+    if (s.go_stt_dirty) {
+        if (s.vd_enabled != (base.voice_detection.enabled ?? false)) {
+            cfg.voice_detection.enabled = .Some(s.vd_enabled)
+        }
+        cfg.voice_detection.wake_word = s.vd_wake_word.clone()
+        cfg.voice_detection.wake_window_sec = s.vd_wake_window_sec
+        if (s.vd_wake_sound_enabled != base.voice_detection.effective_wake_sound_enabled()) {
+            cfg.voice_detection.wake_sound_enabled = .Some(s.vd_wake_sound_enabled)
+        }
+        cfg.voice_detection.response_voice_id = s.vd_response_voice_id.clone()
+        cfg.voice_detection.response_speed = s.vd_response_speed
+        cfg.voice_detection.response_pitch = s.vd_response_pitch
+        cfg.voice_detection.response_output_id = s.vd_response_output_id.clone()
+
+        cfg.voice_subtitles.enabled = s.stt_enabled
+        cfg.voice_subtitles.model_family = s.stt_model_family.clone()
+        cfg.voice_subtitles.compute_device = s.stt_compute_device.clone()
+        cfg.voice_subtitles.use_gpu = s.stt_compute_device != "cpu"
+        cfg.voice_subtitles.num_threads = s.stt_cpu_threads
+        cfg.voice_subtitles.vad_threshold = s.stt_vad_threshold
+        cfg.voice_subtitles.max_speech_seconds = s.stt_max_speech_sec
+        cfg.voice_subtitles.min_silence_ms = stt_pause_ms_for_idx(s.stt_pause_idx)
+        if (s.stt_live_partials != (base.voice_subtitles.live_partials ?? true)) {
+            cfg.voice_subtitles.live_partials = .Some(s.stt_live_partials)
+        }
+        cfg.voice_subtitles.partial_mode = s.stt_partial_mode.clone()
+        cfg.voice_subtitles.partial_interval_ms = s.stt_partial_interval_ms
+        cfg.voice_subtitles.idle_unload_minutes = s.stt_idle_unload_min
+        cfg.voice_subtitles.target_languages = s.subtitle_target_langs.clone()
+        cfg.voice_subtitles.vocabulary_aliases = s.stt_vocab_aliases.clone()
+        if (s.stt_auto_seed_chatters != (base.voice_subtitles.auto_seed_chatters ?? true)) {
+            cfg.voice_subtitles.auto_seed_chatters = .Some(s.stt_auto_seed_chatters)
+        }
+        if (s.stt_auto_seed_voice_commands != (base.voice_subtitles.auto_seed_voice_commands ?? true)) {
+            cfg.voice_subtitles.auto_seed_voice_commands = .Some(s.stt_auto_seed_voice_commands)
+        }
+        cfg.voice_subtitles.rolling_prompt_context = s.stt_rolling_prompt_context
+        cfg.voice_subtitles.overlay_position = s.subtitle_overlay_position.clone()
+        cfg.voice_subtitles.overlay_align = s.subtitle_overlay_align.clone()
+        cfg.voice_subtitles.overlay_fade_seconds = s.subtitle_overlay_fade_seconds
+        cfg.voice_subtitles.overlay_scale = s.subtitle_overlay_scale
+        cfg.voice_subtitles.overlay_max_lines = s.subtitle_overlay_max_lines
+        cfg.voice_subtitles.overlay_custom_css = s.stt_overlay_custom_css.clone()
+        cfg.voice_subtitles.obs_mute_sync_enabled = s.stt_obs_mute_sync_enabled
+        cfg.voice_subtitles.obs_mute_sync_input = s.stt_obs_mute_sync_input.clone()
+    }
+
+    // Plugins (preserve full GoTrustedNativePlugin fields, plugin_settings, approved_export_paths!)
+    cfg.plugins.enabled = s.plugins_enabled
+    cfg.plugins.extra_paths = s.plugin_extra_paths.clone()
+    cfg.plugins.disabled_plugins = s.disabled_plugins.clone()
+    let tn: Map<str, tc_config.GoTrustedNativePlugin> = Map.new()
+    s.go_trusted_native.for_each { pid, pin => tn.insert(pid.clone(), pin.clone()) }
+    s.trusted_plugins.for_each { pid, sha =>
+        if (tn.get_view(pid) is .Some(existing)) {
+            let cp = existing.to_owned()
+            cp.sha256 = sha.clone()
+            tn.insert(pid.clone(), cp)
+        } else {
+            tn.insert(pid.clone(), tc_config.GoTrustedNativePlugin { sha256: sha.clone() })
+        }
+    }
+    cfg.plugins.trusted_native = tn
+    cfg.plugins.plugin_settings = s.go_plugin_settings.clone()
+    cfg.plugins.approved_export_paths = s.go_approved_export_paths.clone()
+
+    // Bot (preserve full 92-field sub-actions & metadata when untouched!)
+    cfg.bot.enabled = s.bot_enabled
+    if (s.go_bot_dirty) {
+        cfg.bot.obs.enabled = s.bot_obs_enabled
+        cfg.bot.obs.auto_reconnect = s.bot_obs_auto_reconnect
+        cfg.bot.obs.host = s.obs_host.clone()
+        cfg.bot.obs.port = s.obs_port.to_i64()
+        cfg.bot.streamerbot.bridge_enabled = s.sb_ws_out_enabled
+    }
+
+    // Viewers & Platforms (only rebuild when modified so accounts / extra keys stay 100% lossless!)
+    if (s.go_viewers_dirty) {
+        cfg.viewers = sync_viewers_to_go_map(s.viewers.view_of(), base.viewers)
+    }
+    if (s.go_platforms_dirty) {
+        cfg.platforms = sync_platforms_to_go_map(s.platforms.view_of(), base.platforms)
+    }
+
+    cfg
+}
+
+// Emits SaveGoConfig / SaveGoConfigSilent with hard parse-error write-guard.
+pub fn emit_save_go_config(mut s: DesktopState, silent: bool) {
+    if (s.loaded_go_config.load_error is .Some(err)) {
+        if (!silent) {
+            toast(mut s, "Refusing to overwrite corrupt config.json: ${err}", true)
+        }
+        return
+    }
+    if (!silent) {
+        toast(mut s, "Saving config.json...", false)
+    }
+    let cfg = build_go_config(s)
+    if (silent) {
+        emit_cmd(mut s, .SaveGoConfigSilent(cfg))
+    } else {
+        emit_cmd(mut s, .SaveGoConfig(cfg))
+    }
+}
+
+pub fn record_trusted_native_pin(mut s: DesktopState, plugin_id: str, sha256_hex: str) {
+    let clean_sha = std.text.ascii_lower_str(sha256_hex.trim())
+    s.trusted_plugins.insert(plugin_id.clone(), clean_sha.clone())
+    let pin = if (s.go_trusted_native.get_view(plugin_id) is .Some(ev)) {
+        let cp = ev.to_owned()
+        cp.sha256 = clean_sha
+        cp
+    } else {
+        tc_config.GoTrustedNativePlugin { sha256: clean_sha }
+    }
+    s.go_trusted_native.insert(plugin_id.clone(), pin)
+}
+
+pub fn revoke_trusted_native_pin(mut s: DesktopState, plugin_id: str) {
+    let _ = s.trusted_plugins.remove(plugin_id)
+    let _ = s.go_trusted_native.remove(plugin_id)
+}
+
+pub fn set_platform_notif_template_synced(mut p: PlatformRow, event_key: str, template: str) {
+    let n = if (p.notifications.get_view(event_key) is .Some(ev)) {
+        ev.to_owned()
+    } else {
+        tc_config.GoNotificationEventConfig {}
+    }
+    n.template = template.clone()
+    p.notifications.insert(event_key.clone(), n)
+    if (event_key == "sub") { p.tpl_sub = template.clone() }
+    else if (event_key == "cheer" || event_key == "super_chat") { p.tpl_cheer = template.clone() }
+    else if (event_key == "raid") { p.tpl_raid = template.clone() }
+    else if (event_key == "follow") { p.tpl_follow = template.clone() }
+}
+
+pub fn set_platform_notif_threshold_synced(mut p: PlatformRow, event_key: str, threshold: f64) {
+    let n = if (p.notifications.get_view(event_key) is .Some(ev)) {
+        ev.to_owned()
+    } else {
+        tc_config.GoNotificationEventConfig {}
+    }
+    n.threshold = threshold
+    p.notifications.insert(event_key.clone(), n)
+    if (event_key == "cheer" || event_key == "super_chat") {
+        p.min_alert_amount = threshold
+    }
+}
+
+pub fn platform_cheer_notif_key(p: PlatformRow) -> str {
+    if (p.id == "youtube" || p.notifications.get_view("super_chat") is .Some(_)) {
+        if (p.id == "youtube") { "super_chat" } else { "cheer" }
+    } else {
+        "cheer"
+    }
+}
+
+pub fn sync_platform_override_field(mut p: PlatformRow, field: str, val: str) {
+    let v = val.clone()
+    match (field) {
+        "speak_names_mode" => {
+            p.overrides.speak_names_mode = v.clone()
+            p.speak_names_mode = if (v.is_empty()) { "global" } else { v.clone() }
+            if (v == "on") { p.speak_names = true; p.overrides.speak_names = true }
+            else if (v == "off") { p.speak_names = false; p.overrides.speak_names = false }
+        }
+        "naturalize_names_mode" => p.overrides.naturalize_names_mode = v
+        "coalesce_consecutive_mode" => p.overrides.coalesce_consecutive_mode = v
+        "speak_emotes_mode" => {
+            p.overrides.speak_emotes_mode = v.clone()
+            p.speak_emotes_mode = if (v.is_empty()) { "global" } else { v.clone() }
+            if (v == "on") { p.speak_emotes = true; p.overrides.speak_emotes = true }
+            else if (v == "off") { p.speak_emotes = false; p.overrides.speak_emotes = false }
+        }
+        "deduplicate_emotes_mode" => p.overrides.deduplicate_emotes_mode = v
+        "strip_emote_prefixes_mode" => p.overrides.strip_emote_prefixes_mode = v
+        "max_duplicate_words_mode" => p.overrides.max_duplicate_words_mode = v
+        "strip_zalgo_mode" => p.overrides.strip_zalgo_mode = v
+        "strip_ascii_art_mode" => p.overrides.strip_ascii_art_mode = v
+        "deduplicate_copypasta_mode" => p.overrides.deduplicate_copypasta_mode = v
+        "speak_platform_name_mode" => {
+            p.overrides.speak_platform_name_mode = v.clone()
+            p.speak_platform_mode = if (v.is_empty()) { "global" } else { v.clone() }
+            if (v == "on") { p.speak_platform = true; p.overrides.speak_platform_name = true }
+            else if (v == "off") { p.speak_platform = false; p.overrides.speak_platform_name = false }
+        }
+        "ignore_mentions_override" => p.overrides.ignore_mentions_override = v
+        "allow_broadcaster_mentions_mode" => p.overrides.allow_broadcaster_mentions_mode = v
+        "play_alert_on_ignored_mention_mode" => p.overrides.play_alert_on_ignored_mention_mode = v
+        "hash_chatter_voices_mode" => p.overrides.hash_chatter_voices_mode = v
+        "smart_gender_voices_mode" => p.overrides.smart_gender_voices_mode = v
+        "translate_mode" => p.overrides.translate_mode = v
+        "voice_override_mode" => p.overrides.voice_override_mode = v
+        _ => ()
+    }
+}
+
+pub fn get_platform_override_field(p: PlatformRow, field: str) -> str {
+    match (field) {
+        "speak_names_mode" => p.overrides.speak_names_mode.clone()
+        "naturalize_names_mode" => p.overrides.naturalize_names_mode.clone()
+        "coalesce_consecutive_mode" => p.overrides.coalesce_consecutive_mode.clone()
+        "speak_emotes_mode" => p.overrides.speak_emotes_mode.clone()
+        "deduplicate_emotes_mode" => p.overrides.deduplicate_emotes_mode.clone()
+        "strip_emote_prefixes_mode" => p.overrides.strip_emote_prefixes_mode.clone()
+        "max_duplicate_words_mode" => p.overrides.max_duplicate_words_mode.clone()
+        "strip_zalgo_mode" => p.overrides.strip_zalgo_mode.clone()
+        "strip_ascii_art_mode" => p.overrides.strip_ascii_art_mode.clone()
+        "deduplicate_copypasta_mode" => p.overrides.deduplicate_copypasta_mode.clone()
+        "speak_platform_name_mode" => p.overrides.speak_platform_name_mode.clone()
+        "ignore_mentions_override" => p.overrides.ignore_mentions_override.clone()
+        "allow_broadcaster_mentions_mode" => p.overrides.allow_broadcaster_mentions_mode.clone()
+        "play_alert_on_ignored_mention_mode" => p.overrides.play_alert_on_ignored_mention_mode.clone()
+        "hash_chatter_voices_mode" => p.overrides.hash_chatter_voices_mode.clone()
+        "smart_gender_voices_mode" => p.overrides.smart_gender_voices_mode.clone()
+        "translate_mode" => p.overrides.translate_mode.clone()
+        "voice_override_mode" => p.overrides.voice_override_mode.clone()
+        _ => ""
+    }
+}
+
+fn toggle_str_in_vec(list: [str], raw: str) -> Vec<str> {
+    let clean = raw.trim()
+    if (clean.is_empty()) {
+        let copy: Vec<str> = []
+        for item in list { copy.push(item.clone()) }
+        return copy
+    }
+    let low = std.text.ascii_lower_str(clean)
+    let found = false
+    let out: Vec<str> = []
+    for item in list {
+        if (std.text.ascii_lower_str(item.trim()) == low) {
+            found = true
+        } else {
+            out.push(item.clone())
+        }
+    }
+    if (!found) { out.push(clean) }
+    out
+}
+
+fn normalize_go_tts_model_id_preserve(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match (low) {
+        "supertonic" | "kokoro" | "kokoro_intl" | "kitten_mini" | "kitten_nano" | "piper" => low
+        _ => raw.trim()
+    }
+}
+
+pub fn load_bot_global_vars_readonly(db_path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let clean = db_path.trim()
+    if (clean.is_empty()) { return out }
+    let exists = std.sys.Fs.exists(clean) catch { _ => false }
+    if (!exists) { return out }
+    let db_opt: Option<bsqlite.Database> = try {
+        .Some(bsqlite.Database.open(clean)?)
+    } catch { _ => .None }
+    match (move db_opt) {
+        .Some(db) => {
+            defer { bsqlite.Database.close(move db) }
+            let res: Option<Vec<(str, str)>> = try {
+                .Some(tc_bot.store_list_global_vars(mut db)?)
+            } catch { _ => .None }
+            if (res is .Some(vars)) { return vars }
+        }
+        .None => ()
+    }
+    out
+}
+
+fn go_sub_action_to_step(sa: tc_config.GoBotSubActionDef) -> PersistedActionStep {
+    let kind = sa.kind.clone()
+    let target = match (kind) {
+        "speak_tts" | "speak" => if (!sa.voice_id.is_empty()) { sa.voice_id.clone() } else { sa.target.clone() }
+        "play_sound" | "sound" => if (!sa.sound_preset.is_empty()) { sa.sound_preset.clone() } else if (!sa.sound_path.is_empty()) { sa.sound_path.clone() } else { sa.target.clone() }
+        "send_chat" | "chat" => if (!sa.platform.is_empty()) { sa.platform.clone() } else { sa.target.clone() }
+        "set_var" | "get_var" | "inc_var" | "variable" => if (!sa.key.is_empty()) { sa.key.clone() } else { sa.target.clone() }
+        "obs" | "obs_scene" | "obs_mute" => {
+            if (!sa.obs_input.is_empty()) { sa.obs_input.clone() }
+            else if (!sa.obs_source.is_empty()) { sa.obs_source.clone() }
+            else if (!sa.obs_scene.is_empty()) { sa.obs_scene.clone() }
+            else { sa.target.clone() }
+        }
+        "http_request" | "http" => if (!sa.url.is_empty()) { sa.url.clone() } else { sa.target.clone() }
+        "run_action" => if (!sa.target_action_id.is_empty()) { sa.target_action_id.clone() } else { sa.target.clone() }
+        "run_program" => if (!sa.file_path.is_empty()) { sa.file_path.clone() } else { sa.target.clone() }
+        "plugin_action" => if (!sa.plugin_uuid.is_empty()) { sa.plugin_uuid.clone() } else { sa.target.clone() }
+        _ => sa.target.clone()
+    }
+    let text = if (!sa.text.is_empty()) {
+        sa.text.clone()
+    } else if (!sa.title.is_empty()) {
+        sa.title.clone()
+    } else {
+        sa.body.clone()
+    }
+    let value = if (!sa.value.is_empty()) {
+        sa.value.clone()
+    } else if (!sa.obs_operation.is_empty()) {
+        sa.obs_operation.clone()
+    } else if (sa.delay_ms > 0) {
+        "${sa.delay_ms}"
+    } else {
+        sa.default_value.clone()
+    }
+    let pmap: Map<str, str> = Map.new()
+    if (!sa.id.is_empty()) { pmap.insert("id", sa.id.clone()) }
+    if (!sa.enabled) { pmap.insert("enabled", "false") }
+    if (!sa.scope.is_empty()) { pmap.insert("scope", sa.scope.clone()) }
+    if (!sa.operation.is_empty()) { pmap.insert("op", sa.operation.clone()) }
+    if (!sa.obs_operation.is_empty()) { pmap.insert("obs_operation", sa.obs_operation.clone()) }
+    if (!sa.obs_scene.is_empty()) { pmap.insert("obs_scene", sa.obs_scene.clone()) }
+    if (!sa.obs_source.is_empty()) { pmap.insert("obs_source", sa.obs_source.clone()) }
+    if (!sa.obs_input.is_empty()) { pmap.insert("obs_input", sa.obs_input.clone()) }
+    if (!sa.obs_filter.is_empty()) { pmap.insert("obs_filter", sa.obs_filter.clone()) }
+    if (!sa.obs_mode.is_empty()) { pmap.insert("obs_mode", sa.obs_mode.clone()) }
+    if (!sa.platform.is_empty()) { pmap.insert("platform", sa.platform.clone()) }
+    if (!sa.url.is_empty()) { pmap.insert("url", sa.url.clone()) }
+    if (!sa.method.is_empty()) { pmap.insert("method", sa.method.clone()) }
+    if (!sa.plugin_uuid.is_empty()) { pmap.insert("plugin_uuid", sa.plugin_uuid.clone()) }
+    if (!sa.plugin_action_id.is_empty()) { pmap.insert("plugin_action_id", sa.plugin_action_id.clone()) }
+    if (!sa.target_action_id.is_empty()) { pmap.insert("target_action_id", sa.target_action_id.clone()) }
+    let pjson = if (pmap.len() == 0u64) { "" } else { std.json.encode(pmap) }
+    let cjson = if (sa.sub_actions.len() > 0u64) { std.json.encode(sa.sub_actions) } else { "" }
+    PersistedActionStep {
+        kind: kind
+        target: target
+        text: text
+        value: value
+        params_json: pjson
+        children_json: cjson
+    }
+}
+
+pub fn hydrate_go_bot_into_state(mut s: DesktopState, bot: tc_config.GoBotAutomationConfig) {
+    let hydrated_actions: Vec<ActionItem> = []
+    for ga in bot.actions {
+        let steps: Vec<PersistedActionStep> = []
+        for sa in ga.sub_actions {
+            steps.push(go_sub_action_to_step(sa))
+        }
+        hydrated_actions.push(ActionItem {
+            id: ga.id.clone()
+            name: ga.name.clone()
+            group: if (ga.group.is_empty()) { "General" } else { ga.group.clone() }
+            queue_id: if (ga.queue_id.is_empty()) { "default" } else { ga.queue_id.clone() }
+            enabled: ga.enabled
+            steps: steps
+        })
+    }
+    s.actions = hydrated_actions
+    if (s.selected_action_idx >= s.actions.len()) { s.selected_action_idx = 0u64 }
+    sync_bot_engine_from_state(mut s)
+
+    s.session.bot_engine.commands.clear()
+    for gc in bot.commands {
+        s.session.bot_engine.register_command(tc_bot.CommandDef {
+            id: gc.id.clone()
+            trigger: gc.trigger.clone()
+            action_id: gc.action_id.clone()
+            cooldown_ms: gc.global_cooldown_sec * 1000
+            enabled: gc.enabled
+        })
+    }
+
+    let hydrated_trigs: Vec<PersistedTrigger> = []
+    for gt in bot.triggers {
+        hydrated_trigs.push(PersistedTrigger {
+            id: gt.id.clone()
+            kind: if (gt.source.is_empty()) { "platform_event" } else { gt.source.clone() }
+            platform: if (gt.platform.is_empty()) { "all" } else { gt.platform.clone() }
+            event_type: gt.event_kind.clone()
+            pattern: if (!gt.reward_filter.is_empty()) { gt.reward_filter.clone() } else { gt.obs_input_filter.clone() }
+            action_id: gt.action_id.clone()
+            enabled: gt.enabled
+        })
+    }
+    s.bot_triggers = hydrated_trigs
+
+    let hydrated_timers: Vec<TimerItem> = []
+    for gtm in bot.timers {
+        hydrated_timers.push(TimerItem {
+            name: gtm.name.clone()
+            action_id: gtm.action_id.clone()
+            interval_sec: gtm.interval_seconds
+            enabled: gtm.enabled
+            ticks: 0u64
+            last_fired_ms: 0
+        })
+    }
+    s.timers = hydrated_timers
+
+    let hydrated_vts: Vec<tc_stt.VoiceTrigger> = []
+    for gvc in bot.voice_commands {
+        hydrated_vts.push(tc_stt.VoiceTrigger {
+            id: gvc.id.clone()
+            phrase: gvc.phrase.clone()
+            action_id: gvc.action_id.clone()
+            cooldown_ms: gvc.cooldown_sec * 1000
+        })
+    }
+    s.session.voice_triggers = hydrated_vts
+
+    let hydrated_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> = []
+    for gcs in bot.csharp_scripts {
+        hydrated_scripts.push(tc_compat_streamerbot.ImportedCSharpScript {
+            id: gcs.id.clone()
+            action_id: gcs.action_id.clone()
+            action_name: gcs.action_name.clone()
+            sub_action_name: gcs.name.clone()
+            code: gcs.code.clone()
+            references: gcs.references.clone()
+        })
+    }
+    s.csharp_scripts = hydrated_scripts
+    if (s.csharp_scripts.len() > 0u64) {
+        s.selected_csharp_idx = 0u64
+        s.csharp_code_buf = s.csharp_scripts[0].code.clone()
+    }
+}
+
+fn remove_idx_str(list: [str], idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if (i != idx) { out.push(list[i].clone()) }
+    }
+    out
+}
+
+// Handles all Wave 2 Go Settings DesktopMsg variants cleanly outside state.blood's main match.
+pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
+    match (move msg) {
+        // General / Shell / Updates / Features
+        .SetUiScale(sc) => { s.ui_scale = sc.trim(); mark_dirty(mut s); true }
+        .ToggleUpdateCheckOnStartup => { s.update_check_on_startup = !s.update_check_on_startup; mark_dirty(mut s); true }
+        .SetUpdateSkippedVersion(v) => { s.update_skipped_version = v.trim(); mark_dirty(mut s); true }
+        .ClearUpdateSkippedVersion => { s.update_skipped_version = ""; mark_dirty(mut s); true }
+        .ToggleTtsEnabled => {
+            s.tts_enabled = !s.tts_enabled
+            s.session.tts_enabled = s.tts_enabled && s.tts_mode != .AlwaysOff
+            mark_dirty(mut s); true
+        }
+        .ToggleBotEnabled => { s.bot_enabled = !s.bot_enabled; mark_dirty(mut s); true }
+        .TogglePluginsEnabled => { s.plugins_enabled = !s.plugins_enabled; mark_dirty(mut s); true }
+        .SetPlatformEnabled(pi, en) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].enabled = en; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .TogglePlatformEnabled(pi) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].enabled = !s.platforms[pi].enabled; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+
+        // Rules & Safety / Mentions / Auto-Voices / Queue
+        .ToggleNaturalizeNames => { s.naturalize_names = !s.naturalize_names; mark_dirty(mut s); true }
+        .ToggleStripEmotePrefixes => {
+            s.strip_emote_prefixes = !s.strip_emote_prefixes
+            s.session.config.base.global_chat_rules.strip_emote_prefixes = s.strip_emote_prefixes
+            mark_dirty(mut s); true
+        }
+        .SetCopypastaWindowSec(v) => {
+            let sec = std.num.clamp<i64>(v.to_i64(), 0, 300)
+            s.copypasta_window_sec = sec
+            s.session.config.safety.copypasta_window_seconds = sec
+            mark_dirty(mut s); true
+        }
+        .SetIgnoreMentionsMode(m) => {
+            s.ignore_mentions_mode = m.clone()
+            s.session.config.safety.ignore_mentions_mode = m
+            mark_dirty(mut s); true
+        }
+        .PickIgnoreMentionsMode(i) => {
+            let m = match (i) { 1u64 => "replies_and_leading", 2u64 => "all", _ => "off" }
+            s.ignore_mentions_mode = m.clone()
+            s.session.config.safety.ignore_mentions_mode = m
+            mark_dirty(mut s); true
+        }
+        .ToggleAllowBroadcasterMentions => { s.allow_broadcaster_mentions = !s.allow_broadcaster_mentions; mark_dirty(mut s); true }
+        .TogglePlayAlertOnIgnoredMention => { s.play_alert_on_ignored_mention = !s.play_alert_on_ignored_mention; mark_dirty(mut s); true }
+        .ToggleHashChatterVoices => { s.hash_chatter_voices = !s.hash_chatter_voices; mark_dirty(mut s); true }
+        .ToggleSmartGenderVoices => { s.smart_gender_voices = !s.smart_gender_voices; mark_dirty(mut s); true }
+        .SetUnknownGenderPolicy(p) => { s.unknown_gender_policy = p; mark_dirty(mut s); true }
+        .PickUnknownGenderPolicy(i) => {
+            s.unknown_gender_policy = match (i) { 1u64 => "prefer_neutral", 2u64 => "prefer_female", 3u64 => "prefer_male", _ => "balanced" }
+            mark_dirty(mut s); true
+        }
+        .ToggleDisabledChatterVoice(vid) => {
+            s.disabled_chatter_voices = toggle_str_in_vec(s.disabled_chatter_voices.view_of(), vid)
+            mark_dirty(mut s); true
+        }
+        .SetAutoBlendCount(v) => {
+            s.auto_blend_count = std.num.clamp<i64>(v.to_i64(), 0, tc_config.GO_MAX_AUTO_BLEND_COUNT)
+            mark_dirty(mut s); true
+        }
+        .ToggleAvoidReservedChatterVoices => { s.avoid_reserved_chatter_voices = !s.avoid_reserved_chatter_voices; mark_dirty(mut s); true }
+        .ToggleBlockDefaultBadWords => { s.block_default_bad_words = !s.block_default_bad_words; mark_dirty(mut s); true }
+        .ToggleBotsAutoUpdate => {
+            s.bots_auto_update = !s.bots_auto_update
+            s.session.config.bots.auto_update = s.bots_auto_update
+            mark_dirty(mut s); true
+        }
+        .RemoveBlockedWord(idx) => {
+            if (idx < s.session.config.base.global_chat_rules.blocked_words.len()) {
+                s.session.config.base.global_chat_rules.blocked_words = remove_idx_str(s.session.config.base.global_chat_rules.blocked_words.view_of(), idx)
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .RemoveCustomBot(idx) => {
+            if (idx < s.session.config.bots.custom_bots.len()) {
+                s.session.config.bots.custom_bots = remove_idx_str(s.session.config.bots.custom_bots.view_of(), idx)
+                sync_bot_matcher(mut s)
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetQueueMaxAgeSec(v) => { s.queue_max_age_sec = std.num.clamp<i64>(v.to_i64(), 1, 300); sync_queue_cfg_to_session(mut s); mark_dirty(mut s); true }
+        .SetQueueCatchupThreshold(v) => { s.queue_catchup_threshold = std.num.clamp<i64>(v.to_i64(), 1, 100); sync_queue_cfg_to_session(mut s); mark_dirty(mut s); true }
+        .SetQueueCatchupSpeed(v) => { s.queue_catchup_speed = std.num.clamp<f32>(v, 1.0, 2.5); sync_queue_cfg_to_session(mut s); mark_dirty(mut s); true }
+
+        // Audio Outputs & Sounds
+        .SetNewAudioOutputName(n) => { s.new_audio_output_name = n; true }
+        .SetNewAudioOutputDevice(d) => { s.new_audio_output_device = d; true }
+        .SetNewAudioOutputVolume(v) => { s.new_audio_output_volume = std.num.clamp<f32>(v, 0.0, 1.0); true }
+        .AddAudioOutput => {
+            let nm = s.new_audio_output_name.trim()
+            if (!nm.is_empty()) {
+                s.seq += 1u64
+                s.audio_outputs.push(tc_config.GoAudioOutputDef {
+                    id: "out-${s.seq}"
+                    name: nm
+                    device_id: s.new_audio_output_device.trim()
+                    device_name: s.new_audio_output_device.trim()
+                    volume: s.new_audio_output_volume
+                })
+                s.new_audio_output_name = ""
+                s.new_audio_output_device = ""
+                s.new_audio_output_volume = 1.0
+                s.go_audio_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .UpdateAudioOutput { idx, name, device_id, device_name, volume } => {
+            if (idx < s.audio_outputs.len()) {
+                s.audio_outputs[idx].name = name
+                s.audio_outputs[idx].device_id = device_id
+                s.audio_outputs[idx].device_name = device_name
+                s.audio_outputs[idx].volume = std.num.clamp<f32>(volume, 0.0, 1.0)
+                s.go_audio_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .RemoveAudioOutput(idx) => {
+            if (idx < s.audio_outputs.len()) {
+                let kept: Vec<tc_config.GoAudioOutputDef> = []
+                for i in 0..s.audio_outputs.len() {
+                    if (i != idx) { kept.push(s.audio_outputs[i].clone()) }
+                }
+                s.audio_outputs = kept
+                s.go_audio_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .TogglePlayAlertWhenDisabled => { s.play_alert_when_disabled = !s.play_alert_when_disabled; mark_dirty(mut s); true }
+        .SetAlertSoundPath(p) => { s.alert_sound_path = p.trim(); mark_dirty(mut s); true }
+        .SetAlertCooldownMs(v) => { s.alert_cooldown_ms = std.num.clamp<i64>(v.to_i64(), 0, 60000); mark_dirty(mut s); true }
+        .ToggleTransPlayChime => { s.trans_play_chime = !s.trans_play_chime; mark_dirty(mut s); true }
+        .SetTransChimeSoundPath(p) => { s.trans_chime_sound_path = p.trim(); mark_dirty(mut s); true }
+        .ToggleVdWakeSoundEnabled => { s.vd_wake_sound_enabled = !s.vd_wake_sound_enabled; s.go_stt_dirty = true; mark_dirty(mut s); true }
+
+        // TTS
+        .SetTtsIdleTimeoutSec(v) => {
+            let sec = std.num.clamp<i64>(v.to_i64(), 5, 600)
+            s.tts_idle_timeout_sec = sec
+            s.auto_idle_sec = sec
+            mark_dirty(mut s); true
+        }
+        .SetKokoroComputeMode(m) => { s.kokoro_compute_mode = m.trim(); s.go_tts_dirty = true; mark_dirty(mut s); true }
+        .ToggleTtsEnabledModel(fam) => {
+            s.tts_enabled_models = toggle_str_in_vec(s.tts_enabled_models.view_of(), normalize_go_tts_model_id_preserve(fam))
+            s.go_tts_dirty = true
+            mark_dirty(mut s); true
+        }
+        .ToggleTtsUseGpu => {
+            s.tts_use_gpu = !s.tts_use_gpu
+            s.go_tts_dirty = true
+            mark_dirty(mut s); true
+        }
+        .SetTtsNumThreads(v) => { s.tts_num_threads = std.num.clamp<i64>(v.to_i64(), 1, 32); s.go_tts_dirty = true; mark_dirty(mut s); true }
+        .SetTtsMaxClauseWords(v) => { s.tts_max_clause_words = std.num.clamp<i64>(v.to_i64(), 3, 60); s.go_tts_dirty = true; mark_dirty(mut s); true }
+        .SetTtsIdleUnloadMin(v) => { s.tts_idle_unload_min = std.num.clamp<i64>(v.to_i64(), 0, 180); s.go_tts_dirty = true; mark_dirty(mut s); true }
+        .SetTtsModelPath(p) => { s.tts_model_path = p.trim(); s.go_tts_dirty = true; mark_dirty(mut s); true }
+        .UpdateCustomBlend { idx, name, family, gender, pitch, weight_b } => {
+            if (idx < s.custom_blends.len()) {
+                s.custom_blends[idx].name = name
+                s.custom_blends[idx].family = family
+                s.custom_blends[idx].gender = gender
+                s.custom_blends[idx].pitch = tc_config.clamp_pitch_semitones(pitch)
+                s.custom_blends[idx].weight_b = std.num.clamp<f32>(weight_b, 0.0, 1.0)
+                s.go_tts_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+
+        // Speech & Subtitles
+        .ToggleVdEnabled => { s.vd_enabled = !s.vd_enabled; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetVdWakeWord(w) => { s.vd_wake_word = w.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetVdWakeWindowSec(v) => { s.vd_wake_window_sec = std.num.clamp<i64>(v.to_i64(), 2, 30); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetVdResponseVoiceId(vid) => { s.vd_response_voice_id = vid.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetVdResponseSpeed(v) => { s.vd_response_speed = std.num.clamp<f32>(v, 0.0, 2.0); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetVdResponsePitch(v) => { s.vd_response_pitch = tc_config.clamp_pitch_semitones(v); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetVdResponseOutputId(oid) => { s.vd_response_output_id = oid.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSttMaxSpeechSec(v) => { s.stt_max_speech_sec = std.num.clamp<i64>(v.to_i64(), 3, 30); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .ToggleSttLivePartials => { s.stt_live_partials = !s.stt_live_partials; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSttPartialMode(m) => { s.stt_partial_mode = m.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSttPartialIntervalMs(v) => { s.stt_partial_interval_ms = std.num.clamp<i64>(v.to_i64(), 350, 3000); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSttIdleUnloadMin(v) => { s.stt_idle_unload_min = std.num.clamp<i64>(v.to_i64(), 0, 180); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetNewVocabAliasSpoken(w) => { s.new_vocab_alias_spoken = w; true }
+        .SetNewVocabAliasCanonical(w) => { s.new_vocab_alias_canonical = w; true }
+        .AddSttVocabAlias => {
+            let sp = s.new_vocab_alias_spoken.trim()
+            let cn = s.new_vocab_alias_canonical.trim()
+            if (!sp.is_empty() && !cn.is_empty()) {
+                s.stt_vocab_aliases.push(tc_config.GoSTTVocabularyAlias { spoken: sp, canonical: cn })
+                s.new_vocab_alias_spoken = ""
+                s.new_vocab_alias_canonical = ""
+                s.go_stt_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .RemoveSttVocabAlias(idx) => {
+            if (idx < s.stt_vocab_aliases.len()) {
+                let kept: Vec<tc_config.GoSTTVocabularyAlias> = []
+                for i in 0..s.stt_vocab_aliases.len() {
+                    if (i != idx) { kept.push(s.stt_vocab_aliases[i].clone()) }
+                }
+                s.stt_vocab_aliases = kept
+                s.go_stt_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .ToggleSttAutoSeedChatters => { s.stt_auto_seed_chatters = !s.stt_auto_seed_chatters; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .ToggleSttAutoSeedVoiceCommands => { s.stt_auto_seed_voice_commands = !s.stt_auto_seed_voice_commands; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .ToggleSttRollingPromptContext => { s.stt_rolling_prompt_context = !s.stt_rolling_prompt_context; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSubtitleOverlayPosition(pos) => { s.subtitle_overlay_position = if (pos == "top") { "top" } else { "bottom" }; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSubtitleOverlayAlign(al) => { s.subtitle_overlay_align = if (al == "left") { "left" } else { "center" }; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSubtitleOverlayFadeSec(v) => { s.subtitle_overlay_fade_seconds = std.num.clamp<i64>(v.to_i64(), -1, 120); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSubtitleOverlayScale(v) => { s.subtitle_overlay_scale = std.num.clamp<i64>(v.to_i64(), 50, 300); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSubtitleOverlayMaxLines(v) => { s.subtitle_overlay_max_lines = std.num.clamp<i64>(v.to_i64(), -1, 12); s.go_stt_dirty = true; mark_dirty(mut s); true }
+
+        // Translation
+        .SetTransMinConfidence(v) => {
+            let c = std.num.clamp<f64>(v.to_f64(), 0.10, 0.99)
+            s.trans_min_confidence = c
+            s.session.config.base.translation.min_confidence = c.to_f32()
+            mark_dirty(mut s); true
+        }
+        .SetNewTransIgnorePhrase(p) => { s.new_trans_ignore_phrase = p; true }
+        .AddTransIgnorePhrase => {
+            let ph = s.new_trans_ignore_phrase.trim()
+            if (!ph.is_empty()) {
+                s.trans_ignore_phrases.push(ph)
+                s.new_trans_ignore_phrase = ""
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .RemoveTransIgnorePhrase(idx) => {
+            if (idx < s.trans_ignore_phrases.len()) {
+                s.trans_ignore_phrases = remove_idx_str(s.trans_ignore_phrases.view_of(), idx)
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .ToggleTransProviderEnabled(idx) => {
+            if (idx < s.trans_providers.len()) {
+                s.trans_providers[idx].enabled = !s.trans_providers[idx].enabled
+                sync_trans_provider_flags_from_list(mut s)
+                s.go_trans_dirty = true
+                emit_translate_providers(mut s)
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .MoveTransProviderUp(idx) => {
+            if (idx > 0u64 && idx < s.trans_providers.len()) {
+                let tmp = s.trans_providers[idx - 1u64].clone()
+                s.trans_providers[idx - 1u64] = s.trans_providers[idx].clone()
+                s.trans_providers[idx] = tmp
+                s.go_trans_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .MoveTransProviderDown(idx) => {
+            if (idx + 1u64 < s.trans_providers.len()) {
+                let tmp = s.trans_providers[idx + 1u64].clone()
+                s.trans_providers[idx + 1u64] = s.trans_providers[idx].clone()
+                s.trans_providers[idx] = tmp
+                s.go_trans_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .ClearTranslationCache => {
+            emit_cmd(mut s, .ClearTranslationCache)
+            toast(mut s, "Clearing translation cache...", false)
+            true
+        }
+
+        // Platforms (Twitch / YouTube / Kick / TikTok + Read Rules + Notifications + 18 D42 modes)
+        .SetPlatformCustomRewardId(pi, rid) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].custom_reward_id = rid.trim(); s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .TogglePlatformModCommands(pi) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].mod_commands_enabled = !s.platforms[pi].mod_commands_enabled; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .SetPlatformAccountName(pi, nm) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].channel = nm; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .TogglePlatformTikfinityOutbound(pi) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].tikfinity_outbound_enabled = !s.platforms[pi].tikfinity_outbound_enabled; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .ToggleRevealYoutubeOauth => { s.reveal_youtube_oauth = !s.reveal_youtube_oauth; true }
+        .ToggleRevealKickOauth => { s.reveal_kick_oauth = !s.reveal_kick_oauth; true }
+        .ClearYoutubeOauth => {
+            for i in 0..s.platforms.len() { if (s.platforms[i].id == "youtube") { s.platforms[i].oauth_token = "" } }
+            s.reveal_youtube_oauth = false
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_YOUTUBE_OAUTH, value: "" })
+            toast(mut s, "Cleared YouTube OAuth token from OS keyring.", false)
+            true
+        }
+        .ClearKickOauth => {
+            for i in 0..s.platforms.len() { if (s.platforms[i].id == "kick") { s.platforms[i].oauth_token = "" } }
+            s.reveal_kick_oauth = false
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_KICK_OAUTH, value: "" })
+            toast(mut s, "Cleared Kick OAuth token from OS keyring.", false)
+            true
+        }
+        .TogglePlatformIgnorePrefixes(pi) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].ignore_prefixes = !s.platforms[pi].ignore_prefixes; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .SetPlatformIgnoredPrefixes(pi, raw) => {
+            if (pi < s.platforms.len()) {
+                let list: Vec<str> = []
+                for part in raw.split(",") {
+                    let tr = part.trim()
+                    if (!tr.is_empty()) { list.push(tr) }
+                }
+                s.platforms[pi].ignored_prefixes = list
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .TogglePlatformRoleGated(pi) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].role_gated = !s.platforms[pi].role_gated; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .TogglePlatformPaidOnly(pi) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].paid_only = !s.platforms[pi].paid_only; s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .TogglePlatformRole(pi, role) => {
+            if (pi < s.platforms.len()) {
+                let norm_role = std.text.ascii_lower_str(role.trim())
+                let cur: Vec<str> = []
+                for part in s.platforms[pi].read_roles.split(",") {
+                    let tr = std.text.ascii_lower_str(part.trim())
+                    if (!tr.is_empty()) { cur.push(tr) }
+                }
+                let next = toggle_str_in_vec(cur.view_of(), norm_role)
+                s.platforms[pi].read_roles = std.text.join(next, ",")
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformMinFanClubLevel(pi, v) => {
+            if (pi < s.platforms.len()) { s.platforms[pi].min_fan_club_level = std.num.clamp<i64>(v.to_i64(), 0, 100); s.go_platforms_dirty = true; mark_dirty(mut s) }
+            true
+        }
+        .SetPlatformNotifEnabled { plat_idx, event_key, enabled } => {
+            if (plat_idx < s.platforms.len()) {
+                let n = if (s.platforms[plat_idx].notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+                n.enabled = enabled
+                s.platforms[plat_idx].notifications.insert(event_key, n)
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformNotifThreshold { plat_idx, event_key, threshold } => {
+            if (plat_idx < s.platforms.len()) {
+                set_platform_notif_threshold_synced(mut s.platforms[plat_idx], event_key, threshold)
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformNotifTemplate { plat_idx, event_key, template } => {
+            if (plat_idx < s.platforms.len()) {
+                set_platform_notif_template_synced(mut s.platforms[plat_idx], event_key, template)
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformNotifVoice { plat_idx, event_key, voice } => {
+            if (plat_idx < s.platforms.len()) {
+                let n = if (s.platforms[plat_idx].notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+                n.voice = voice
+                s.platforms[plat_idx].notifications.insert(event_key, n)
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformNotifPitch { plat_idx, event_key, pitch } => {
+            if (plat_idx < s.platforms.len()) {
+                let n = if (s.platforms[plat_idx].notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+                n.pitch = tc_config.clamp_pitch_semitones(pitch)
+                s.platforms[plat_idx].notifications.insert(event_key, n)
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformNotifSound { plat_idx, event_key, sound_file } => {
+            if (plat_idx < s.platforms.len()) {
+                let n = if (s.platforms[plat_idx].notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+                n.sound_file = sound_file
+                s.platforms[plat_idx].notifications.insert(event_key, n)
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .SetPlatformOverrideField { plat_idx, field, val } => {
+            if (plat_idx < s.platforms.len()) {
+                sync_platform_override_field(mut s.platforms[plat_idx], field, val)
+                s.go_platforms_dirty = true
+                sync_platform_rules_to_session(mut s)
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .CyclePlatformOverrideMode { plat_idx, field } => {
+            if (plat_idx < s.platforms.len()) {
+                let cur = get_platform_override_field(s.platforms[plat_idx], field)
+                let next = match (cur) { "" | "global" => "on", "on" => "off", _ => "" }
+                sync_platform_override_field(mut s.platforms[plat_idx], field, next)
+                s.go_platforms_dirty = true
+                sync_platform_rules_to_session(mut s)
+                mark_dirty(mut s)
+            }
+            true
+        }
+
+        // Remote
+        .ToggleRemoteOffloadTts => { s.remote_offload_tts = !s.remote_offload_tts; s.session.config.remote.offload_tts = s.remote_offload_tts; mark_dirty(mut s); true }
+        .ToggleRemoteOffloadStt => { s.remote_offload_stt = !s.remote_offload_stt; s.session.config.remote.offload_stt = s.remote_offload_stt; mark_dirty(mut s); true }
+        .ToggleRemoteOffloadTranslate => { s.remote_offload_translate = !s.remote_offload_translate; s.session.config.remote.offload_translate = s.remote_offload_translate; mark_dirty(mut s); true }
+        .ToggleRemoteFallbackToLocal => { s.remote_fallback_to_local = !s.remote_fallback_to_local; s.session.config.remote.fallback_to_local = s.remote_fallback_to_local; mark_dirty(mut s); true }
+        .ToggleRemoteTtsModel(fam) => {
+            s.remote_tts_models = toggle_str_in_vec(s.remote_tts_models.view_of(), normalize_go_tts_model_id_preserve(fam))
+            s.session.config.remote.tts_models = s.remote_tts_models.clone()
+            mark_dirty(mut s); true
+        }
+        .ScanRemoteLanNow => {
+            emit_cmd(mut s, .ProbeRemote { url: s.remote_url.clone(), bearer: s.remote_bearer.clone() })
+            toast(mut s, "Scanning LAN worker at ${s.remote_url}...", false)
+            true
+        }
+        .SetRemoteTranslateModel(m) => {
+            s.remote_translate_model = m.trim()
+            s.session.config.remote.translate_model = s.remote_translate_model.clone()
+            mark_dirty(mut s); true
+        }
+
+        // Logs & Backups
+        .SetChatRetentionDays(v) => {
+            let d = std.num.clamp<i64>(v.to_i64(), 0, 3650)
+            s.chat_retention_days = d
+            s.log_retention_days = if (d > 0) { d } else { 30 }
+            mark_dirty(mut s); true
+        }
+        .SetEventRetentionDays(v) => { s.event_retention_days = std.num.clamp<i64>(v.to_i64(), 0, 3650); mark_dirty(mut s); true }
+        .SetSessionResumeWindowMin(v) => { s.session_resume_window_minutes = std.num.clamp<i64>(v.to_i64(), 1, 1440); mark_dirty(mut s); true }
+        .SetLogDbPath(p) => { s.log_db_path = p.trim(); mark_dirty(mut s); true }
+        .SetBackupImportPath(p) => { s.backup_import_path = p; true }
+        .ImportBackupZip => {
+            let p = s.backup_import_path.trim()
+            if (p.is_empty()) {
+                toast(mut s, "Enter a backup ZIP or JSON path first.", true)
+            } else {
+                emit_cmd(mut s, .ImportBackupZip(p))
+            }
+            true
+        }
+        .RefreshConfigSnapshots => { emit_cmd(mut s, .ListConfigSnapshots); true }
+        .RollbackConfigSnapshot(p) => { emit_cmd(mut s, .RollbackConfigSnapshot(p)); true }
+
+        // Plugins
+        .SetNewPluginExtraPath(p) => { s.new_plugin_extra_path = p; true }
+        .AddPluginExtraPath => {
+            let p = s.new_plugin_extra_path.trim()
+            if (!p.is_empty()) {
+                s.plugin_extra_paths.push(p)
+                s.new_plugin_extra_path = ""
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .RemovePluginExtraPath(idx) => {
+            if (idx < s.plugin_extra_paths.len()) {
+                s.plugin_extra_paths = remove_idx_str(s.plugin_extra_paths.view_of(), idx)
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .TogglePluginDisabled(pid) => {
+            s.disabled_plugins = toggle_str_in_vec(s.disabled_plugins.view_of(), pid)
+            mark_dirty(mut s); true
+        }
+        .SetPluginSettingJson { plugin_id, key, value_json } => {
+            let val: std.json.Value = try {
+                std.json.Value.parse(value_json.trim())?
+            } catch {
+                _ => .Str { value: value_json }
+            }
+            let pmap: Map<str, std.json.Value> = if (s.go_plugin_settings.get_view(plugin_id) is .Some(ev)) {
+                ev.to_owned()
+            } else {
+                Map.new()
+            }
+            pmap.insert(key, val)
+            s.go_plugin_settings.insert(plugin_id, pmap)
+            mark_dirty(mut s); true
+        }
+        .DeletePluginSetting { plugin_id, key } => {
+            if (s.go_plugin_settings.get_view(plugin_id) is .Some(ev)) {
+                let pmap = ev.to_owned()
+                let _ = pmap.remove(key)
+                s.go_plugin_settings.insert(plugin_id, pmap)
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .RevokeApprovedExportPath { plugin_id, key } => {
+            if (s.go_approved_export_paths.get_view(plugin_id) is .Some(ev)) {
+                let pmap = ev.to_owned()
+                let _ = pmap.remove(key)
+                if (pmap.len() == 0u64) {
+                    let _ = s.go_approved_export_paths.remove(plugin_id)
+                } else {
+                    s.go_approved_export_paths.insert(plugin_id, pmap)
+                }
+                mark_dirty(mut s)
+            }
+            true
+        }
+
+        .SetSttVadThreshold(v) => { s.stt_vad_threshold = std.num.clamp<f32>(v, 0.05, 0.95); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSttOverlayCustomCss(css) => { s.stt_overlay_custom_css = css; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .ToggleSttObsMuteSync => { s.stt_obs_mute_sync_enabled = !s.stt_obs_mute_sync_enabled; s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetSttObsMuteSyncInput(inp) => { s.stt_obs_mute_sync_input = inp.trim(); s.go_stt_dirty = true; mark_dirty(mut s); true }
+        .SetLogChatScale(v) => { s.log_chat_scale = std.num.clamp<i64>(std.f64.round(v.to_f64()).to_i64(), 50, 300); mark_dirty(mut s); true }
+        .SetLogChatScrollDirection(dir) => { s.log_chat_scroll_direction = dir.trim(); mark_dirty(mut s); true }
+        .SetLogSummaryPosition(pos) => { s.log_summary_position = pos.trim(); mark_dirty(mut s); true }
+        .ToggleLogAnimateEmotes => { s.log_animate_emotes = !s.log_animate_emotes; mark_dirty(mut s); true }
+        .ToggleLogShowChatInput => { s.log_show_chat_input = !s.log_show_chat_input; mark_dirty(mut s); true }
+        .ToggleLogGroupConsecutiveMessages => { s.log_group_consecutive_messages = !s.log_group_consecutive_messages; mark_dirty(mut s); true }
+        .ToggleBotObsEnabled => { s.bot_obs_enabled = !s.bot_obs_enabled; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .ToggleBotObsAutoReconnect => { s.bot_obs_auto_reconnect = !s.bot_obs_auto_reconnect; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        _ => false
+    }
+}

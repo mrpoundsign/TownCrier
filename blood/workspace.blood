@@ -14,6 +14,7 @@ Workspace {
         "tc-queue"
         "tc-platforms"
         "tc-eventlog"
+        "tc-sqlite3"
         "tc-compat-streamerbot"
         "tc-pluginhost"
         "tc-bot"

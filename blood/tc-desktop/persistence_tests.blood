@@ -111,3 +111,444 @@ test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export
         }
     }
 }
+
+test "wave 2: Go-compatible paths, isolated --config-dir, and clean blood-events.db schema" {
+    provide { std.sys.MemFs } {
+        let def_p = resolve_towncrier_paths_from("/home/u/.config", "/home/u/.local/share", "")
+        assert !def_p.isolated
+        assert def_p.config_path == "/home/u/.config/com.github.mrpoundsign.towncrier/config.json"
+        assert def_p.bot_state_db_path == "/home/u/.config/com.github.mrpoundsign.towncrier/bot_state.db"
+        assert def_p.plugins_dir == "/home/u/.config/com.github.mrpoundsign.towncrier/plugins"
+        assert def_p.plugin_kv_db_path == "/home/u/.config/com.github.mrpoundsign.towncrier/plugins/plugins_kv.db"
+        assert def_p.events_db_path == "/home/u/.config/com.github.mrpoundsign.towncrier/logs/events.db"
+
+        let iso_p = resolve_towncrier_paths_from("/home/u/.config", "/home/u/.local/share", "/tmp/iso-profile/")
+        assert iso_p.isolated
+        assert iso_p.config_path == "/tmp/iso-profile/config.json"
+        assert iso_p.bot_state_db_path == "/tmp/iso-profile/bot_state.db"
+        assert iso_p.plugin_kv_db_path == "/tmp/iso-profile/plugins/plugins_kv.db"
+        assert iso_p.events_db_path == "/tmp/iso-profile/logs/events.db"
+        assert iso_p.lock_path == "/tmp/iso-profile/towncrier-blood.lock"
+        assert iso_p.legacy_events_db_path.is_empty()
+
+        // New blood-events.db MUST NOT create legacy viewers, bot_vars, or plugin_kv tables
+        let .Ok(pdb) = PersistentDb.open(iso_p.events_db_path, 1_700_000_000_000) else {
+            assert false
+            return
+        }
+        let legacy_tbls = {
+            defer { pdb.close(1_700_000_001_000) }
+            pdb.db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('viewers', 'bot_vars', 'plugin_kv')")?
+        }
+        assert legacy_tbls.len() == 0u64
+
+        // Read-only viewer fallback reads empty cleanly without creating tables
+        assert load_viewers_from_db_readonly(iso_p.events_db_path).len() == 0u64
+        let chk_db = bsqlite.Database.open_rw(iso_p.events_db_path)?
+        let still_none = {
+            defer { bsqlite.Database.close(move chk_db) }
+            chk_db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'viewers'")?
+        }
+        assert still_none.len() == 0u64
+    }
+}
+
+test "wave 2: DesktopState.live_init_go preserves untouched Go fields, guards corrupt JSON, creates .pre-blood.bak, and supports snapshot rollback" {
+    provide { std.sys.MemFs } {
+        let paths = resolve_towncrier_paths_from("/cfg", "/data", "/iso")
+        let orig_json = """
+{
+  "version": 2,
+  "audio": {
+    "volume": 0.85,
+    "spatial_audio": { "enabled": true, "stage_width_deg": 55, "distance_m": 3.2, "room_ambience": 0.4, "spatialize_alerts": true },
+    "_future_audio_field": { "keep": 42 }
+  },
+  "safety": {
+    "blocked_words": ["alpha"]
+  },
+  "plugins": {
+    "enabled": true,
+    "trusted_native": {
+      "nat1": { "package_sha256": "pkg1", "sha256": "bin1", "dir_sha256": "dir1", "approved_at": "2026-12-31T00:00:00Z", "binary_path": "C:\\\\nat1.exe" }
+    },
+    "plugin_settings": {
+      "p1": { "threshold": 0.75, "enabled": true }
+    },
+    "approved_export_paths": {
+      "p1": { "csv": "C:\\\\out.csv" }
+    }
+  },
+  "viewers": {
+    "twitch:alice": {
+      "platform": "twitch",
+      "user_id": "alice",
+      "accounts": [
+        { "platform": "twitch", "user_id": "alice" },
+        { "platform": "youtube", "user_id": "UCAlice" }
+      ],
+      "voice": "kokoro:af_bella",
+      "speed": 1.1,
+      "pitch": 2.0,
+      "nickname": "Ali",
+      "ignored": false,
+      "allowed": true
+    }
+  },
+  "_future_go_field": { "keep": true }
+}
+"""
+        std.sys.Fs.make_dir_all("/iso")?
+        std.sys.write_text(paths.config_path, orig_json)?
+
+        // 1. Load -> live_init_go -> edit volume + add viewer + add blocked word -> save
+        let loaded = load_go_config_with_legacy_fallback(paths)
+        assert (loaded.load_error is .None) && loaded.from_existing_file
+        let s = DesktopState.live_init_go(loaded, [], [], [], [])
+        let cmds = ui.Cmds.new<DesktopMsg>()
+        assert s.viewers.len() == 1u64 && s.viewers[0].go_accounts.len() == 2u64
+        assert s.trusted_plugins.lookup("nat1") == .Some("bin1")
+
+        apply_msg(mut s, .SetVolumeFloat(0.60), mut cmds)
+        apply_msg(mut s, .SetNewViewerName("bob"), mut cmds)
+        apply_msg(mut s, .AddViewer, mut cmds)
+        apply_msg(mut s, .SetNewBlockedWord("beta"), mut cmds)
+        apply_msg(mut s, .AddBlockedWord, mut cmds)
+        // Save via save_go_config_safe
+        let saved_res = tc_config.save_go_config_safe(paths.config_path, s.loaded_go_config, build_go_config(s))
+        assert saved_res is .Ok(_)
+        let out_raw = std.sys.Fs.read_text(paths.config_path)?
+        assert out_raw.contains("_future_go_field")
+        assert out_raw.contains("_future_audio_field")
+        assert out_raw.contains("\"spatial_audio\"")
+        assert out_raw.contains("\"package_sha256\": \"pkg1\"")
+        assert out_raw.contains("\"plugin_settings\"")
+        assert out_raw.contains("\"approved_export_paths\"")
+        assert out_raw.contains("\"UCAlice\"")
+        assert out_raw.contains("\"beta\"")
+        assert std.sys.Fs.exists("${paths.config_path}.pre-blood.bak")?
+        let pre_bak = std.sys.Fs.read_text("${paths.config_path}.pre-blood.bak")?
+        assert pre_bak == orig_json
+
+        // 2. Subsequent save does NOT clobber .pre-blood.bak
+        let .Ok(next_loaded) = saved_res else { assert false; return }
+        s.loaded_go_config = next_loaded
+        apply_msg(mut s, .SetVolumeFloat(0.45), mut cmds)
+        assert tc_config.save_go_config_safe(paths.config_path, s.loaded_go_config, build_go_config(s)) is .Ok(_)
+        assert std.sys.Fs.read_text("${paths.config_path}.pre-blood.bak")? == orig_json
+
+        // 3. Snapshot listing & rollback
+        let snaps = list_config_snapshots(paths.config_path)
+        assert snaps.len() >= 2u64
+        assert snaps[0].is_pre_blood
+        let rb = rollback_config_snapshot(paths.config_path, snaps[0].path)
+        assert rb is .Ok(_)
+        let after_rb = std.sys.Fs.read_text(paths.config_path)?
+        assert after_rb == orig_json
+
+        // 4. Hard parse-error write-guard refuses to overwrite corrupt config.json
+        let corrupt = "{ not valid json!!!"
+        std.sys.write_text(paths.config_path, corrupt)?
+        let bad_loaded = tc_config.load_go_config_safe(paths.config_path)
+        assert bad_loaded.load_error is .Some(_)
+        let bad_s = DesktopState.live_init_go(bad_loaded, [], [], [], [])
+        assert !bad_s.config_load_error.is_empty()
+        bad_s.pending_cmds.clear()
+        emit_save_go_config(mut bad_s, false)
+        assert bad_s.pending_cmds.len() == 0u64
+        assert tc_config.save_go_config_safe(paths.config_path, bad_s.loaded_go_config, build_go_config(bad_s)) is .Err(_)
+        assert std.sys.Fs.read_text(paths.config_path)? == corrupt
+    }
+}
+
+test "wave 2: apply_go_settings_msg exercises settings controls and one-time blood-config.json fallback" {
+    provide { std.sys.MemFs, tc_secrets.SecretsSys } {
+        tc_secrets.set_memory_only(true)
+        defer { tc_secrets.set_memory_only(false) }
+
+        let paths = resolve_towncrier_paths_from("/cfg", "/data", "/legacy-only")
+        std.sys.Fs.make_dir_all("/legacy-only")?
+        std.sys.write_text(paths.legacy_blood_config_path, std.json.encode(DesktopPersistedConfig { volume: 0.55, twitch_channel: "legacych" }))?
+        let loaded = load_go_config_with_legacy_fallback(paths)
+        assert (loaded.load_error is .None) && !loaded.from_existing_file
+        assert loaded.config.audio.volume == 0.55f32
+
+        let s = DesktopState.live_init_go(loaded, [], [], [], [])
+        let cmds = ui.Cmds.new<DesktopMsg>()
+        apply_msg(mut s, .SetUiScale("1.25"), mut cmds)
+        assert s.ui_scale == "1.25"
+        apply_msg(mut s, .ToggleUpdateCheckOnStartup, mut cmds)
+        assert !s.update_check_on_startup
+        apply_msg(mut s, .SetQueueMaxAgeSec(45.0), mut cmds)
+        assert s.queue_max_age_sec == 45 && s.session.queue.max_age_ms == 45000
+        apply_msg(mut s, .SetQueueCatchupThreshold(9.0), mut cmds)
+        assert s.queue_catchup_threshold == 9 && s.session.queue.catchup_threshold == 9
+        apply_msg(mut s, .SetQueueCatchupSpeed(1.5), mut cmds)
+        assert s.queue_catchup_speed == 1.5f32 && s.session.queue.catchup_speed == 1.5f32
+        apply_msg(mut s, .SetNewAudioOutputName("Headphones"), mut cmds)
+        apply_msg(mut s, .AddAudioOutput, mut cmds)
+        assert s.audio_outputs.len() == 1u64
+        apply_msg(mut s, .RemoveAudioOutput(0u64), mut cmds)
+        assert s.audio_outputs.len() == 0u64
+        apply_msg(mut s, .SetNewVocabAliasSpoken("town crier"), mut cmds)
+        apply_msg(mut s, .SetNewVocabAliasCanonical("TownCrier"), mut cmds)
+        apply_msg(mut s, .AddSttVocabAlias, mut cmds)
+        assert s.stt_vocab_aliases.len() == 1u64
+        apply_msg(mut s, .CyclePlatformOverrideMode { plat_idx: 0u64, field: "naturalize_names_mode" }, mut cmds)
+        assert s.platforms[0].overrides.naturalize_names_mode == "on"
+        apply_msg(mut s, .SetPlatformNotifThreshold { plat_idx: 0u64, event_key: "cheer", threshold: 250.0 }, mut cmds)
+        assert s.platforms[0].notifications.get_view("cheer") is .Some(cn) && cn.threshold == 250.0
+        assert s.platforms[0].min_alert_amount == 250.0
+        // Legacy platform template/threshold & OBS/SB handlers persist into build_go_config
+        apply_msg(mut s, .SetPlatformMinAlert(0u64, "500"), mut cmds)
+        apply_msg(mut s, .SetPlatformTplSub(0u64, "Welcome {user}!"), mut cmds)
+        apply_msg(mut s, .SetObsHost("192.168.1.44"), mut cmds)
+        apply_msg(mut s, .SetObsPortText("4466"), mut cmds)
+        apply_msg(mut s, .ToggleSbWsOutEnabled, mut cmds)
+        let built_after = build_go_config(s)
+        assert built_after.platforms.get_view("twitch") is .Some(twp) &&
+            twp.notifications.get_view("cheer") is .Some(ch_n) && ch_n.threshold == 500.0 &&
+            twp.notifications.get_view("sub") is .Some(sub_n) && sub_n.template == "Welcome {user}!"
+        assert built_after.bot.obs.host == "192.168.1.44" && built_after.bot.obs.port == 4466
+        assert built_after.bot.streamerbot.bridge_enabled
+        // revoke_trusted_native_pin removes from both maps
+        record_trusted_native_pin(mut s, "rev_test", "deadbeef")
+        assert s.trusted_plugins.lookup("rev_test") == .Some("deadbeef")
+        revoke_trusted_native_pin(mut s, "rev_test")
+        assert s.trusted_plugins.lookup("rev_test") is .None
+        assert s.go_trusted_native.get_view("rev_test") is .None
+        apply_msg(mut s, .SetNewPluginExtraPath("/extra/plugins"), mut cmds)
+        apply_msg(mut s, .AddPluginExtraPath, mut cmds)
+        assert s.plugin_extra_paths.len() == 1u64
+
+        // Secret scrubbing into memory-only keyring
+        let dirty_cfg = tc_config.default_go_config()
+        dirty_cfg.websocket.auth_token = "ws-secret-123"
+        dirty_cfg.remote.auth_token = "rem-secret-456"
+        let (clean_cfg, migrated) = scrub_go_config_secrets(dirty_cfg)
+        assert migrated
+        assert clean_cfg.websocket.auth_token.is_empty()
+        assert clean_cfg.remote.auth_token.is_empty()
+        assert tc_secrets.get_secret_compat(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) == .Some("ws-secret-123")
+        assert tc_secrets.get_secret_compat(tc_secrets.KEY_REMOTE_BEARER) == .Some("rem-secret-456")
+    }
+}
+
+test "tts-bot-wiring: full cfg.bot hydration, lossless unedited save, bot_state.db vars, and keyring twitch login" {
+    provide { std.sys.MemFs, tc_secrets.SecretsSys } {
+        tc_secrets.set_memory_only(true)
+        defer { tc_secrets.set_memory_only(false) }
+
+        let bot_json = """
+{
+  "version": 2,
+  "bot": {
+    "enabled": true,
+    "obs": { "enabled": true, "auto_reconnect": false, "host": "127.0.0.1", "port": 4455 },
+    "actions": [
+      {
+        "id": "act-greet",
+        "name": "Greet Viewer",
+        "group": "Stream",
+        "enabled": true,
+        "queue_id": "concurrent",
+        "sub_actions": [
+          {
+            "id": "sa-1",
+            "kind": "speak_tts",
+            "enabled": true,
+            "voice_id": "kokoro:af_heart",
+            "text": "Welcome {user}!"
+          },
+          {
+            "id": "sa-2",
+            "kind": "obs",
+            "enabled": true,
+            "obs_operation": "zoom_scene_item",
+            "obs_scene": "Main",
+            "obs_source": "Cam",
+            "obs_zoom_factor": 1.75,
+            "announcement_color": "blue"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      { "id": "cmd-1", "name": "Hi", "enabled": true, "trigger": "!hi", "global_cooldown_sec": 12, "action_id": "act-greet" }
+    ],
+    "triggers": [
+      { "id": "tr-1", "name": "On Sub", "enabled": true, "source": "platform_event", "platform": "twitch", "event_kind": "sub", "reward_filter": "vip-tier", "action_id": "act-greet" }
+    ],
+    "timers": [
+      { "id": "tm-1", "name": "Reminder", "enabled": true, "interval_seconds": 300, "action_id": "act-greet" }
+    ],
+    "voice_commands": [
+      { "id": "vc-1", "name": "Zoom", "enabled": true, "phrase": "zoom in", "cooldown_sec": 5, "action_id": "act-greet" }
+    ],
+    "csharp_scripts": [
+      { "id": "cs-1", "name": "MyHelper", "action_id": "act-greet", "action_name": "Greet Viewer", "code": "public bool Execute() { return true; }", "references": ["System.Linq"] }
+    ]
+  }
+}
+"""
+        std.sys.Fs.make_dir_all("/bot-test")?
+        let cfg_path = "/bot-test/config.json"
+        std.sys.write_text(cfg_path, bot_json)?
+
+        // Seed bot_state.db with global_vars
+        let bot_db_path = "/bot-test/bot_state.db"
+        let bstore = tc_bot.BotStateStore.open(bot_db_path)?
+        let set_res: Result<(), bsqlite.Error> = try {
+            bstore.set_var("global", "counter", "int", "42", "", "", 1000)?
+            .Ok(())
+        } catch { err => .Err(err) }
+        tc_bot.BotStateStore.close(move bstore)
+        set_res?
+        let loaded_vars = load_bot_global_vars_readonly(bot_db_path)
+        assert loaded_vars.len() == 1u64 && loaded_vars[0].0 == "counter" && loaded_vars[0].1 == "42"
+        // Missing DB fails soft
+        assert load_bot_global_vars_readonly("/bot-test/missing.db").len() == 0u64
+
+        let loaded = tc_config.load_go_config_safe(cfg_path)
+        assert loaded.load_error is .None
+        let s = DesktopState.live_init_go(loaded, [], [], loaded_vars, [])
+
+        // Verify all cfg.bot collections hydrated
+        assert s.bot_enabled
+        assert s.bot_obs_enabled && !s.bot_obs_auto_reconnect
+        assert s.actions.len() == 1u64 && s.actions[0].id == "act-greet" && s.actions[0].queue_id == "concurrent"
+        assert s.actions[0].steps.len() == 2u64
+        assert s.actions[0].steps[0].kind == "speak_tts" && s.actions[0].steps[0].target == "kokoro:af_heart" && s.actions[0].steps[0].text == "Welcome {user}!"
+        assert s.actions[0].steps[1].kind == "obs" && s.actions[0].steps[1].target == "Cam" && s.actions[0].steps[1].value == "zoom_scene_item"
+        assert s.session.bot_engine.commands.len() == 1u64 && s.session.bot_engine.commands[0].trigger == "!hi" && s.session.bot_engine.commands[0].cooldown_ms == 12000
+        assert s.bot_triggers.len() == 1u64 && s.bot_triggers[0].pattern == "vip-tier" && s.bot_triggers[0].event_type == "sub"
+        assert s.timers.len() == 1u64 && s.timers[0].name == "Reminder" && s.timers[0].interval_sec == 300
+        assert s.session.voice_triggers.len() == 1u64 && s.session.voice_triggers[0].phrase == "zoom in" && s.session.voice_triggers[0].cooldown_ms == 5000
+        assert s.csharp_scripts.len() == 1u64 && s.csharp_scripts[0].sub_action_name == "MyHelper" && s.csharp_scripts[0].references.len() == 1u64
+        assert s.session.bot_engine.global_vars.lookup("counter") == .Some("42")
+        assert !s.go_bot_dirty
+
+        // Lossless preservation when go_bot_dirty == false
+        assert tc_config.save_go_config_safe(cfg_path, s.loaded_go_config, build_go_config(s)) is .Ok(_)
+        let out_raw = std.sys.Fs.read_text(cfg_path)?
+        assert out_raw.contains("\"obs_zoom_factor\": 1.75")
+        assert out_raw.contains("\"announcement_color\": \"blue\"")
+        assert out_raw.contains("\"auto_reconnect\": false")
+
+        // Keyring twitch_user_login & twitch_bot_user_login hydration
+        let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_USER_LOGIN, "streamer_login")
+        let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_BOT_LOGIN, "my_bot_login")
+        hydrate_go_secrets_from_keyring(mut s)
+        assert s.platforms[0].username == "streamer_login"
+        assert s.twitch_bot_username == "my_bot_login"
+    }
+}
+
+test "tts-bot-wiring: voice previews emit is_preview=true and log_event=false while real speech follows log_enabled" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.custom_blends = [tc_remote.CustomVoiceBlend { id: "b1", name: "WarmMix", family: "kokoro", voice_a: "af_heart", voice_b: "bm_george", weight_b: 0.3 }]
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .TestDefaultVoiceNow, mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0] is .Speak { is_preview: true, log_event: false, .. }
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .TestBlendVoiceNow, mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0] is .Speak { is_preview: true, log_event: false, .. }
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .TestSavedBlend(0u64), mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0] is .Speak { is_preview: true, log_event: false, .. }
+
+    // Manual Speak respects s.log_enabled
+    s.log_enabled = false
+    s.test_input = "hello world"
+    s.pending_cmds.clear()
+    apply_msg(mut s, .SpeakTestInput, mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0] is .Speak { is_preview: false, log_event: false, .. }
+
+    s.log_enabled = true
+    s.pending_cmds.clear()
+    apply_msg(mut s, .SpeakTestInput, mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0] is .Speak { is_preview: false, log_event: true, .. }
+}
+
+test "tts-bot-wiring: new Go settings fields, exact model IDs, LAN scan, and all Go platform roles round-trip" {
+    let s = DesktopState.live_init_go(tc_config.LoadedGoConfig.empty(), [], [], [], [])
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    apply_msg(mut s, .ToggleTtsUseGpu, mut cmds)
+    apply_msg(mut s, .ToggleTtsEnabledModel("kokoro_intl"), mut cmds)
+    apply_msg(mut s, .ToggleTtsEnabledModel("kitten_mini"), mut cmds)
+    apply_msg(mut s, .ToggleTtsEnabledModel("kitten_nano"), mut cmds)
+    apply_msg(mut s, .ToggleRemoteTtsModel("kokoro_intl"), mut cmds)
+    apply_msg(mut s, .ToggleRemoteTtsModel("kitten_mini"), mut cmds)
+    apply_msg(mut s, .ToggleRemoteTtsModel("kitten_nano"), mut cmds)
+    apply_msg(mut s, .SetSttVadThreshold(0.62), mut cmds)
+    apply_msg(mut s, .SetSttOverlayCustomCss(".sub { color: #38bdf8; }"), mut cmds)
+    apply_msg(mut s, .ToggleSttObsMuteSync, mut cmds)
+    apply_msg(mut s, .SetSttObsMuteSyncInput("Wave Link Mic"), mut cmds)
+    apply_msg(mut s, .SetLogChatScale(135.0), mut cmds)
+    apply_msg(mut s, .SetLogChatScrollDirection("down"), mut cmds)
+    apply_msg(mut s, .SetLogSummaryPosition("bottom"), mut cmds)
+    apply_msg(mut s, .ToggleLogAnimateEmotes, mut cmds)
+    apply_msg(mut s, .ToggleLogShowChatInput, mut cmds)
+    apply_msg(mut s, .ToggleLogGroupConsecutiveMessages, mut cmds)
+    apply_msg(mut s, .ToggleBotObsEnabled, mut cmds)
+    apply_msg(mut s, .ToggleBotObsAutoReconnect, mut cmds)
+
+    // Toggle all Go platform roles
+    let extra_roles: Vec<str> = ["follower", "member", "fan_club", "founder", "verified", "og"]
+    for rl in extra_roles {
+        apply_msg(mut s, .TogglePlatformRole(0u64, rl.clone()), mut cmds)
+    }
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .ScanRemoteLanNow, mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0] is .ProbeRemote { .. }
+
+    let built = build_go_config(s)
+    assert built.tts.use_gpu
+    assert built.tts.enabled_models.contains("kokoro_intl")
+    assert built.tts.enabled_models.contains("kitten_mini")
+    assert built.tts.enabled_models.contains("kitten_nano")
+    assert built.remote.tts_models.contains("kokoro_intl")
+    assert built.remote.tts_models.contains("kitten_mini")
+    assert built.remote.tts_models.contains("kitten_nano")
+    assert built.voice_subtitles.vad_threshold == 0.62f32
+    assert built.voice_subtitles.overlay_custom_css == ".sub { color: #38bdf8; }"
+    assert built.voice_subtitles.obs_mute_sync_enabled
+    assert built.voice_subtitles.obs_mute_sync_input == "Wave Link Mic"
+    assert built.logging.chat_scale == 135
+    assert built.logging.chat_scroll_direction == "down"
+    assert built.logging.summary_position == "bottom"
+    assert !built.logging.animate_emotes
+    assert built.logging.show_chat_input
+    assert built.logging.group_consecutive_messages
+    assert built.bot.obs.enabled
+    assert !built.bot.obs.auto_reconnect
+    assert built.platforms.get_view("twitch") is .Some(twp) &&
+        twp.read_rules.roles.contains("follower") &&
+        twp.read_rules.roles.contains("member") &&
+        twp.read_rules.roles.contains("fan_club") &&
+        twp.read_rules.roles.contains("founder") &&
+        twp.read_rules.roles.contains("verified") &&
+        twp.read_rules.roles.contains("og")
+
+    // Re-hydrate from built config and confirm fields match
+    let s2 = DesktopState.live_init_go(tc_config.LoadedGoConfig { config: built, raw_json: .None, from_existing_file: true, load_error: .None }, [], [], [], [])
+    assert s2.tts_use_gpu
+    assert s2.stt_vad_threshold == 0.62f32
+    assert s2.stt_overlay_custom_css == ".sub { color: #38bdf8; }"
+    assert s2.stt_obs_mute_sync_enabled && s2.stt_obs_mute_sync_input == "Wave Link Mic"
+    assert s2.log_chat_scale == 135 && s2.log_chat_scroll_direction == "down" && s2.log_summary_position == "bottom"
+    assert !s2.log_animate_emotes && s2.log_show_chat_input && s2.log_group_consecutive_messages
+    assert s2.bot_obs_enabled && !s2.bot_obs_auto_reconnect
+}

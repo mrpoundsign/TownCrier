@@ -68,45 +68,87 @@ pub fn BotSubTab.key(t: BotSubTab) -> str {
 
 @derive(Copy, Eq, Show)
 pub enum SettingsSection {
-    GeneralRules
-    Platforms
-    SafetyBots
-    TtsBlender
-    AudioSpatial
-    SpeechSubtitles
+    General
+    AudioDevices
+    TextToSpeech
+    SpeechRecognition
+    Subtitles
+    RulesSafety
     Translation
     ObsOverlays
+    LogsBackups
+    RemoteProcessing
     Plugins
-    RemoteBackups
+    Twitch
+    YouTube
+    TikTok
+    Kick
 }
 
 pub fn SettingsSection.label(s: SettingsSection) -> str {
     match (s) {
-        .GeneralRules => "General & Rules"
-        .Platforms => "Platforms"
-        .SafetyBots => "Safety & Bots"
-        .TtsBlender => "TTS & Voice Blender"
-        .AudioSpatial => "Audio & Devices"
-        .SpeechSubtitles => "Speech & Subtitles"
+        .General => "General"
+        .AudioDevices => "Audio & Devices"
+        .TextToSpeech => "Text-to-Speech"
+        .SpeechRecognition => "Speech Recognition"
+        .Subtitles => "Subtitles"
+        .RulesSafety => "Rules & Safety"
         .Translation => "Translation"
-        .ObsOverlays => "OBS Overlays"
+        .ObsOverlays => "OBS & Overlays"
+        .LogsBackups => "Logs & Backups"
+        .RemoteProcessing => "Remote Processing"
         .Plugins => "Plugins"
-        .RemoteBackups => "Remote & Backups"
+        .Twitch => "Twitch"
+        .YouTube => "YouTube"
+        .TikTok => "TikTok"
+        .Kick => "Kick"
     }
 }
 
 pub fn SettingsSection.key(s: SettingsSection) -> str {
     match (s) {
-        .GeneralRules => "ss_general"
-        .Platforms => "ss_platforms"
-        .SafetyBots => "ss_safety"
-        .TtsBlender => "ss_tts"
-        .AudioSpatial => "ss_audio"
-        .SpeechSubtitles => "ss_stt"
+        .General => "ss_general"
+        .AudioDevices => "ss_audio"
+        .TextToSpeech => "ss_tts"
+        .SpeechRecognition => "ss_stt"
+        .Subtitles => "ss_subtitles"
+        .RulesSafety => "ss_rules"
         .Translation => "ss_translate"
         .ObsOverlays => "ss_overlays"
+        .LogsBackups => "ss_logs"
+        .RemoteProcessing => "ss_remote"
         .Plugins => "ss_plugins"
-        .RemoteBackups => "ss_remote"
+        .Twitch => "ss_twitch"
+        .YouTube => "ss_youtube"
+        .TikTok => "ss_tiktok"
+        .Kick => "ss_kick"
+    }
+}
+
+pub fn all_settings_sections() -> Vec<SettingsSection> {
+    [
+        .General, .AudioDevices, .TextToSpeech, .SpeechRecognition, .Subtitles,
+        .RulesSafety, .Translation, .ObsOverlays, .LogsBackups, .RemoteProcessing,
+        .Plugins, .Twitch, .YouTube, .TikTok, .Kick,
+    ]
+}
+
+pub fn settings_section_for_platform_id(plat_id: str) -> SettingsSection {
+    match (std.text.ascii_lower_str(plat_id.trim())) {
+        "youtube" => .YouTube
+        "tiktok" => .TikTok
+        "kick" => .Kick
+        _ => .Twitch
+    }
+}
+
+pub fn platform_id_for_settings_section(sec: SettingsSection) -> Option<str> {
+    match (sec) {
+        .Twitch => .Some("twitch")
+        .YouTube => .Some("youtube")
+        .TikTok => .Some("tiktok")
+        .Kick => .Some("kick")
+        _ => .None
     }
 }
 
@@ -176,6 +218,9 @@ pub struct ViewerRow {
     pub always_allow: bool = false
     pub linked_group: str = ""
     pub avatar_url: str = ""
+    pub go_key: str = ""
+    pub go_platform: str = ""
+    pub go_accounts: Vec<tc_config.GoViewerAccount> = []
 }
 
 pub fn viewer_key(platform: str, user: str) -> str {
@@ -194,6 +239,8 @@ pub struct PlatformRow {
     pub default_voice: str = ""
     pub connected: bool = false
     pub status_text: str = "Disconnected"
+    pub enabled: bool = false
+    pub ever_enabled: bool = false
     pub speak_names: bool = true
     pub speak_emotes: bool = false
     pub speak_platform: bool = false
@@ -204,6 +251,14 @@ pub struct PlatformRow {
     pub read_mode: str = "all"
     pub read_prefix: str = "!tts"
     pub read_roles: str = "broadcaster,mod,vip,subscriber"
+    pub ignore_prefixes: bool = true
+    pub ignored_prefixes: Vec<str> = []
+    pub role_gated: bool = false
+    pub paid_only: bool = false
+    pub min_fan_club_level: i64 = 0
+    pub tikfinity_outbound_enabled: bool = false
+    pub custom_reward_id: str = ""
+    pub mod_commands_enabled: bool = false
     pub speed_override: f32 = 0.0
     pub pitch_override: f32 = 0.0
     pub min_alert_amount: f64 = 0.0
@@ -211,6 +266,8 @@ pub struct PlatformRow {
     pub tpl_cheer: str = ""
     pub tpl_raid: str = ""
     pub tpl_follow: str = ""
+    pub notifications: Map<str, tc_config.GoNotificationEventConfig> = Map.new()
+    pub overrides: tc_config.GoPlatformOverrides = tc_config.GoPlatformOverrides {}
 }
 
 @derive(Eq, Show)
@@ -678,12 +735,163 @@ pub enum DesktopMsg {
     ToggleSubtitleTargetLang(str)
     ApplyHardwarePreset(str)
     ResolveHeldMessage(str, str)
+    // Wave 2: Full Go Settings parity controls & config backup/rollback
+    SetUiScale(str)
+    ToggleUpdateCheckOnStartup
+    SetUpdateSkippedVersion(str)
+    ClearUpdateSkippedVersion
+    ToggleTtsEnabled
+    ToggleBotEnabled
+    TogglePluginsEnabled
+    SetPlatformEnabled(u64, bool)
+    TogglePlatformEnabled(u64)
+    ToggleNaturalizeNames
+    ToggleStripEmotePrefixes
+    SetCopypastaWindowSec(f32)
+    SetIgnoreMentionsMode(str)
+    PickIgnoreMentionsMode(u64)
+    ToggleAllowBroadcasterMentions
+    TogglePlayAlertOnIgnoredMention
+    ToggleHashChatterVoices
+    ToggleSmartGenderVoices
+    SetUnknownGenderPolicy(str)
+    PickUnknownGenderPolicy(u64)
+    ToggleDisabledChatterVoice(str)
+    SetAutoBlendCount(f32)
+    ToggleAvoidReservedChatterVoices
+    ToggleBlockDefaultBadWords
+    ToggleBotsAutoUpdate
+    RemoveBlockedWord(u64)
+    RemoveCustomBot(u64)
+    SetQueueMaxAgeSec(f32)
+    SetQueueCatchupThreshold(f32)
+    SetQueueCatchupSpeed(f32)
+    SetNewAudioOutputName(str)
+    SetNewAudioOutputDevice(str)
+    SetNewAudioOutputVolume(f32)
+    AddAudioOutput
+    UpdateAudioOutput { idx: u64, name: str, device_id: str, device_name: str, volume: f32 }
+    RemoveAudioOutput(u64)
+    TogglePlayAlertWhenDisabled
+    SetAlertSoundPath(str)
+    SetAlertCooldownMs(f32)
+    ToggleTransPlayChime
+    SetTransChimeSoundPath(str)
+    ToggleVdWakeSoundEnabled
+    SetTtsIdleTimeoutSec(f32)
+    SetKokoroComputeMode(str)
+    ToggleTtsEnabledModel(str)
+    SetTtsNumThreads(f32)
+    SetTtsMaxClauseWords(f32)
+    SetTtsIdleUnloadMin(f32)
+    SetTtsModelPath(str)
+    UpdateCustomBlend { idx: u64, name: str, family: str, gender: str, pitch: f32, weight_b: f32 }
+    ToggleVdEnabled
+    SetVdWakeWord(str)
+    SetVdWakeWindowSec(f32)
+    SetVdResponseVoiceId(str)
+    SetVdResponseSpeed(f32)
+    SetVdResponsePitch(f32)
+    SetVdResponseOutputId(str)
+    SetSttMaxSpeechSec(f32)
+    ToggleSttLivePartials
+    SetSttPartialMode(str)
+    SetSttPartialIntervalMs(f32)
+    SetSttIdleUnloadMin(f32)
+    SetNewVocabAliasSpoken(str)
+    SetNewVocabAliasCanonical(str)
+    AddSttVocabAlias
+    RemoveSttVocabAlias(u64)
+    ToggleSttAutoSeedChatters
+    ToggleSttAutoSeedVoiceCommands
+    ToggleSttRollingPromptContext
+    SetSubtitleOverlayPosition(str)
+    SetSubtitleOverlayAlign(str)
+    SetSubtitleOverlayFadeSec(f32)
+    SetSubtitleOverlayScale(f32)
+    SetSubtitleOverlayMaxLines(f32)
+    SetTransMinConfidence(f32)
+    SetNewTransIgnorePhrase(str)
+    AddTransIgnorePhrase
+    RemoveTransIgnorePhrase(u64)
+    ToggleTransProviderEnabled(u64)
+    MoveTransProviderUp(u64)
+    MoveTransProviderDown(u64)
+    ClearTranslationCache
+    SetPlatformCustomRewardId(u64, str)
+    TogglePlatformModCommands(u64)
+    SetPlatformAccountName(u64, str)
+    TogglePlatformTikfinityOutbound(u64)
+    ToggleRevealYoutubeOauth
+    ToggleRevealKickOauth
+    ClearYoutubeOauth
+    ClearKickOauth
+    TogglePlatformIgnorePrefixes(u64)
+    SetPlatformIgnoredPrefixes(u64, str)
+    TogglePlatformRoleGated(u64)
+    TogglePlatformPaidOnly(u64)
+    TogglePlatformRole(u64, str)
+    SetPlatformMinFanClubLevel(u64, f32)
+    SetPlatformNotifEnabled { plat_idx: u64, event_key: str, enabled: bool }
+    SetPlatformNotifThreshold { plat_idx: u64, event_key: str, threshold: f64 }
+    SetPlatformNotifTemplate { plat_idx: u64, event_key: str, template: str }
+    SetPlatformNotifVoice { plat_idx: u64, event_key: str, voice: str }
+    SetPlatformNotifPitch { plat_idx: u64, event_key: str, pitch: f32 }
+    SetPlatformNotifSound { plat_idx: u64, event_key: str, sound_file: str }
+    SetPlatformOverrideField { plat_idx: u64, field: str, val: str }
+    CyclePlatformOverrideMode { plat_idx: u64, field: str }
+    ToggleRemoteOffloadTts
+    ToggleRemoteOffloadStt
+    ToggleRemoteOffloadTranslate
+    ToggleRemoteFallbackToLocal
+    ToggleRemoteTtsModel(str)
+    SetRemoteTranslateModel(str)
+    SetChatRetentionDays(f32)
+    SetEventRetentionDays(f32)
+    SetSessionResumeWindowMin(f32)
+    SetLogDbPath(str)
+    SetBackupImportPath(str)
+    ImportBackupZip
+    RefreshConfigSnapshots
+    RollbackConfigSnapshot(str)
+    SetNewPluginExtraPath(str)
+    AddPluginExtraPath
+    RemovePluginExtraPath(u64)
+    TogglePluginDisabled(str)
+    SetPluginSettingJson { plugin_id: str, key: str, value_json: str }
+    DeletePluginSetting { plugin_id: str, key: str }
+    RevokeApprovedExportPath { plugin_id: str, key: str }
+    // Remaining Go Settings parity messages
+    ToggleTtsUseGpu
+    SetSttVadThreshold(f32)
+    SetSttOverlayCustomCss(str)
+    ToggleSttObsMuteSync
+    SetSttObsMuteSyncInput(str)
+    SetLogChatScale(f32)
+    SetLogChatScrollDirection(str)
+    SetLogSummaryPosition(str)
+    ToggleLogAnimateEmotes
+    ToggleLogShowChatInput
+    ToggleLogGroupConsecutiveMessages
+    ToggleBotObsEnabled
+    ToggleBotObsAutoReconnect
+    ScanRemoteLanNow
+    ToggleBlendADd
+    ToggleBlendBDd
+    PickBlendA(u64)
+    PickBlendB(u64)
+    ToggleNewAudioOutputDd
+    PickNewAudioOutputDevice(u64)
+    ToggleAudioOutputRowDd(u64)
+    PickAudioOutputRowDevice { idx: u64, dev_idx: u64 }
+    ToggleSttObsMicInputDd
+    PickSttObsMicInput(u64)
 }
 
 pub struct DesktopState {
     pub active_tab: PrimaryTab = .Dashboard
     pub bot_sub: BotSubTab = .ActionsSteps
-    pub settings_sec: SettingsSection = .GeneralRules
+    pub settings_sec: SettingsSection = .General
     pub tts_mode: TTSMode = .AlwaysOn
     pub volume: f32 = 0.85
     pub mic_muted: bool = true
@@ -887,6 +1095,12 @@ pub struct DesktopState {
     pub mic_muted_by_obs: bool = false
     pub open_obs_tts_dd: bool = false
     pub open_obs_mic_dd: bool = false
+    pub open_blend_a_dd: bool = false
+    pub open_blend_b_dd: bool = false
+    pub open_add_out_dd: bool = false
+    pub open_out_row_dd: Option<u64> = .None
+    pub open_stt_obs_mic_dd: bool = false
+    pub historical_sessions: Vec<tc_eventlog.FullStreamSessionRow> = []
     // Phase 3 platform sub-pages, OAuth, send chat & moderation
     pub selected_platform_idx: u64 = 0
     pub twitch_bot_username: str = ""
@@ -1062,25 +1276,138 @@ pub struct DesktopState {
     // Wave 3A: Subtitles target languages & TTS hardware presets
     pub subtitle_target_langs: Vec<str> = ["en", "es", "ja"]
     pub hardware_preset_id: str = "fast_lean"
+    // Wave 2: Lossless Go config.json bridge & full Go Settings state
+    pub go_config_active: bool = false
+    pub loaded_go_config: tc_config.LoadedGoConfig = tc_config.LoadedGoConfig.empty()
+    pub config_load_error: str = ""
+    pub go_audio_dirty: bool = false
+    pub go_tts_dirty: bool = false
+    pub go_stt_dirty: bool = false
+    pub go_trans_dirty: bool = false
+    pub go_viewers_dirty: bool = false
+    pub go_platforms_dirty: bool = false
+    pub go_bot_dirty: bool = false
+    pub go_live_logs_dirty: bool = false
+    pub go_unified_layout_dirty: bool = false
+    pub go_overlay_styles_dirty: bool = false
+    pub go_plugin_styles_dirty: bool = false
+    pub go_trusted_native: Map<str, tc_config.GoTrustedNativePlugin> = Map.new()
+    pub go_plugin_settings: Map<str, Map<str, std.json.Value>> = Map.new()
+    pub go_approved_export_paths: Map<str, Map<str, str>> = Map.new()
+    pub go_plugin_overlay_styles: Map<str, tc_config.GoPluginOverlayStyle> = Map.new()
+    // General / Shell / Updates / Features
+    pub ui_scale: str = "1.0"
+    pub update_check_on_startup: bool = true
+    pub update_skipped_version: str = ""
+    pub tts_enabled: bool = true
+    pub bot_enabled: bool = false
+    pub plugins_enabled: bool = true
+    // Rules & Safety / Mentions / Auto-Voices / Queue
+    pub naturalize_names: bool = true
+    pub strip_emote_prefixes: bool = true
+    pub copypasta_window_sec: i64 = 30
+    pub ignore_mentions_mode: str = "off"
+    pub allow_broadcaster_mentions: bool = false
+    pub play_alert_on_ignored_mention: bool = false
+    pub hash_chatter_voices: bool = false
+    pub smart_gender_voices: bool = true
+    pub unknown_gender_policy: str = "balanced"
+    pub disabled_chatter_voices: Vec<str> = []
+    pub auto_blend_count: i64 = 0
+    pub avoid_reserved_chatter_voices: bool = false
+    pub block_default_bad_words: bool = true
+    pub bots_auto_update: bool = false
+    pub queue_max_age_sec: i64 = 30
+    pub queue_catchup_threshold: i64 = 5
+    pub queue_catchup_speed: f32 = 1.3
+    // Audio Outputs / Sounds
+    pub audio_outputs: Vec<tc_config.GoAudioOutputDef> = []
+    pub new_audio_output_name: str = ""
+    pub new_audio_output_device: str = ""
+    pub new_audio_output_volume: f32 = 1.0
+    pub play_alert_when_disabled: bool = true
+    pub alert_sound_path: str = ""
+    pub alert_cooldown_ms: i64 = 1500
+    pub trans_play_chime: bool = true
+    pub trans_chime_sound_path: str = ""
+    pub vd_wake_sound_enabled: bool = true
+    // TTS
+    pub tts_idle_timeout_sec: i64 = 15
+    pub kokoro_compute_mode: str = ""
+    pub tts_enabled_models: Vec<str> = ["supertonic"]
+    pub tts_num_threads: i64 = 4
+    pub tts_max_clause_words: i64 = 12
+    pub tts_idle_unload_min: i64 = 0
+    pub tts_model_path: str = ""
+    // Voice Detection & Subtitles
+    pub vd_enabled: bool = false
+    pub vd_wake_word: str = ""
+    pub vd_wake_window_sec: i64 = 6
+    pub vd_response_voice_id: str = ""
+    pub vd_response_speed: f32 = 0.0
+    pub vd_response_pitch: f32 = 0.0
+    pub vd_response_output_id: str = ""
+    pub stt_max_speech_sec: i64 = 12
+    pub stt_live_partials: bool = true
+    pub stt_partial_mode: str = ""
+    pub stt_partial_interval_ms: i64 = 750
+    pub stt_idle_unload_min: i64 = 0
+    pub stt_vocab_aliases: Vec<tc_config.GoSTTVocabularyAlias> = []
+    pub new_vocab_alias_spoken: str = ""
+    pub new_vocab_alias_canonical: str = ""
+    pub stt_auto_seed_chatters: bool = true
+    pub stt_auto_seed_voice_commands: bool = true
+    pub stt_rolling_prompt_context: bool = false
+    pub subtitle_overlay_position: str = "bottom"
+    pub subtitle_overlay_align: str = "center"
+    pub subtitle_overlay_fade_seconds: i64 = 10
+    pub subtitle_overlay_scale: i64 = 100
+    pub subtitle_overlay_max_lines: i64 = 2
+    // Translation
+    pub trans_min_confidence: f64 = 0.65
+    pub trans_ignore_phrases: Vec<str> = []
+    pub new_trans_ignore_phrase: str = ""
+    pub trans_providers: Vec<tc_config.GoTranslationProviderEntry> = []
+    // Platforms OAuth reveal & SB bridge secret
+    pub reveal_youtube_oauth: bool = false
+    pub reveal_kick_oauth: bool = false
+    pub sb_bridge_password: str = ""
+    // Remote
+    pub remote_offload_tts: bool = true
+    pub remote_offload_stt: bool = true
+    pub remote_offload_translate: bool = true
+    pub remote_fallback_to_local: bool = true
+    pub remote_tts_models: Vec<str> = ["kokoro"]
+    pub remote_translate_model: str = "qwen2.5:3b"
+    // Logs & Backups
+    pub chat_retention_days: i64 = 30
+    pub event_retention_days: i64 = 90
+    pub session_resume_window_minutes: i64 = 60
+    pub log_db_path: str = ""
+    pub backup_import_path: str = ""
+    pub config_snapshots: Vec<ConfigSnapshotInfo> = []
+    // Plugins
+    pub plugin_extra_paths: Vec<str> = []
+    pub new_plugin_extra_path: str = ""
+    pub disabled_plugins: Vec<str> = []
+    // Remaining Go Settings parity fields
+    pub tts_use_gpu: bool = false
+    pub stt_vad_threshold: f32 = 0.5
+    pub stt_overlay_custom_css: str = ""
+    pub stt_obs_mute_sync_enabled: bool = false
+    pub stt_obs_mute_sync_input: str = ""
+    pub log_chat_scale: i64 = 100
+    pub log_chat_scroll_direction: str = ""
+    pub log_summary_position: str = ""
+    pub log_animate_emotes: bool = true
+    pub log_show_chat_input: bool = false
+    pub log_group_consecutive_messages: bool = false
+    pub bot_obs_enabled: bool = false
+    pub bot_obs_auto_reconnect: bool = true
 }
 
 pub fn settings_section_matches_query(sec: SettingsSection, q_raw: str) -> bool {
-    let q = std.text.ascii_lower_str(q_raw.trim())
-    if (q.is_empty()) { return true }
-    if (std.text.ascii_lower_str(sec.label()).contains(q)) { return true }
-    let kw = match (sec) {
-        .GeneralRules => "general rules speak names emotes auto idle dup coalesce tray hotkey minimize geometry shell window"
-        .Platforms => "platforms twitch youtube kick tiktok oauth device code eventsub helix read mode prefix template"
-        .SafetyBots => "safety bots blocked words zalgo ascii netguard ssrf known broadcaster ignore allow"
-        .TtsBlender => "tts voice blender kokoro supertonic kitten piper favorites custom blend pitch speed download"
-        .AudioSpatial => "audio devices sink speaker mic microphone duck ducking gate threshold dbfs release vu preset"
-        .SpeechSubtitles => "speech subtitles whisper stt silero vad vulkan gpu cpu fallback transcript vocab language"
-        .Translation => "translation translate ollama deepl google libretranslate mymemory cache detect language"
-        .ObsOverlays => "obs overlays browser chat subtitles tts unified now speaking css token bearer api stream deck"
-        .Plugins => "plugins wasm tcrp native sha256 trust ui.proto kv sqlite csharp roslyn sidecar"
-        .RemoteBackups => "remote lan gpu worker backup zip streamdeck sdplugin config json"
-    }
-    kw.contains(q)
+    settings_section_matches_query_full(sec, q_raw)
 }
 
 @derive(Eq, Show)
@@ -1239,7 +1566,7 @@ pub fn format_overlay_real_url(host: str, port: u16, path: str, query: str) -> s
 }
 
 pub fn any_dropdown_open(s: DesktopState) -> bool {
-    s.open_tts_mode_dd || s.open_voice_dd || s.open_sink_dd || s.open_mic_dd || s.open_preset_dd || s.open_lang_dd || s.open_obs_tts_dd || s.open_obs_mic_dd || !s.plugin_ui_dd_open.is_empty()
+    s.open_tts_mode_dd || s.open_voice_dd || s.open_sink_dd || s.open_mic_dd || s.open_preset_dd || s.open_lang_dd || s.open_obs_tts_dd || s.open_obs_mic_dd || s.open_blend_a_dd || s.open_blend_b_dd || s.open_add_out_dd || (s.open_out_row_dd is .Some(_)) || s.open_stt_obs_mic_dd || !s.plugin_ui_dd_open.is_empty()
 }
 
 pub fn voice_list() -> Vec<str> {
@@ -1470,6 +1797,7 @@ pub fn drain_speech_queue(mut s: DesktopState, now_ms: i64) {
         pan: 0.0
         is_paid: item.is_paid_event
         auto_translate: s.trans_enabled
+        log_event: s.log_enabled
     })
 }
 
@@ -1979,6 +2307,7 @@ fn dispatch_bot_effects(mut s: DesktopState) {
                     id: eid, platform: "bot", user: "Bot", text: text.clone()
                     voice: voice_id.clone(), speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
                     gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+                    log_event: s.log_enabled
                 })
             }
             .PlaySound(pid) => emit_cmd(mut s, .PlayPreset(pid.clone()))
@@ -2047,6 +2376,7 @@ fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
                 id: "bot-${s.seq}", platform: "bot", user: "Bot", text: eff.text.clone()
                 voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
                 gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+                log_event: s.log_enabled
             })
         } else if (eff.kind == "play_sound") {
             let pid = if (eff.target.is_empty()) { "gentle_chime" } else { eff.target.clone() }
@@ -2405,7 +2735,7 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         }
     }
 
-    // Auto-upsert viewer into SQLite WITHOUT auto-pinning first-time viewers (voice = "")!
+    // Auto-upsert viewer into SQLite / GoConfig WITHOUT auto-pinning first-time viewers (voice = "")!
     let found_idx: Option<u64> = .None
     for i in 0..s.viewers.len() {
         if (std.text.ascii_lower_str(s.viewers[i].user) == std.text.ascii_lower_str(user)) {
@@ -2419,14 +2749,18 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         is_muted = s.viewers[vi].muted
         if (!av_url.is_empty()) { s.viewers[vi].avatar_url = av_url.clone() }
         if (!s.viewers[vi].voice.is_empty()) { voice_disp = s.viewers[vi].voice.clone() }
-        emit_cmd(mut s, .UpsertViewer(s.viewers[vi].clone()))
+        if (!s.go_config_active) {
+            emit_cmd(mut s, .UpsertViewer(s.viewers[vi].clone()))
+        }
     } else {
         let new_vw = ViewerRow {
             user: user.clone(), platform: platform_label(plat), voice: ""
             pitch_st: 0, muted: false, messages: 1, avatar_url: av_url.clone()
         }
         s.viewers.push(new_vw.clone())
-        emit_cmd(mut s, .UpsertViewer(new_vw))
+        if (!s.go_config_active) {
+            emit_cmd(mut s, .UpsertViewer(new_vw))
+        }
     }
 
     if (is_muted) {
@@ -3009,11 +3343,15 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
                 let _ = s.plugin_starting.remove(uuid)
                 if (native_pin is .Some(pin)) {
                     if (!pin.sha256.is_empty()) {
-                        s.trusted_plugins.insert(uuid.clone(), pin.sha256.clone())
+                        record_trusted_native_pin(mut s, uuid, pin.sha256)
                     }
                 }
                 // Flush config synchronously BEFORE RescanPlugins so native trust pins aren't raced on disk
-                emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
+                if (s.go_config_active) {
+                    emit_save_go_config(mut s, true)
+                } else {
+                    emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
+                }
                 emit_cmd(mut s, .RescanPlugins)
             }
             toast(mut s, detail, !ok)
@@ -3106,6 +3444,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
                 id: eid, platform: "api", user: "REST API", text: text
                 voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
                 gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+                log_event: s.log_enabled
             })
         }
         .ServerApiPanicToggle => {
@@ -3132,6 +3471,25 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             run_action_live(mut s, key, "REST API", false)
             toast(mut s, "Triggered action: ${key}", false)
         }
+        .ConfigSnapshotsLoaded(snaps) => {
+            s.config_snapshots = snaps
+        }
+        .GoConfigSavedRaw(raw_json) => {
+            s.loaded_go_config.raw_json = raw_json
+            s.loaded_go_config.from_existing_file = true
+        }
+        .ConfigReloaded(ev_loaded) => {
+            apply_loaded_go_config(mut s, LoadedGoConfigEvent.into_loaded(ev_loaded))
+            toast(mut s, "Reloaded config.json from snapshot.", false)
+        }
+        .BackupImported { ok, detail, reloaded_cfg } => {
+            if (ok) {
+                if (reloaded_cfg is .Some(ev_loaded)) {
+                    apply_loaded_go_config(mut s, LoadedGoConfigEvent.into_loaded(ev_loaded))
+                }
+            }
+            toast(mut s, detail, !ok)
+        }
         .Toast { msg, is_err } => toast(mut s, msg, is_err)
     }
 }
@@ -3156,6 +3514,11 @@ pub fn close_all_dds(mut s: DesktopState) {
     s.open_lang_dd = false
     s.open_obs_tts_dd = false
     s.open_obs_mic_dd = false
+    s.open_blend_a_dd = false
+    s.open_blend_b_dd = false
+    s.open_add_out_dd = false
+    s.open_out_row_dd = .None
+    s.open_stt_obs_mic_dd = false
     s.plugin_ui_dd_open = ""
 }
 
@@ -3260,7 +3623,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     }
                     s.viewers = kept
                     s.editing_viewer_idx = .None
-                    emit_cmd(mut s, .DeleteViewer { platform: vw.platform, user: vw.user.clone() })
+                    s.go_viewers_dirty = true
+                    if (s.go_config_active) {
+                        mark_dirty(mut s)
+                    } else {
+                        emit_cmd(mut s, .DeleteViewer { platform: vw.platform, user: vw.user.clone() })
+                    }
                     toast(mut s, "Deleted viewer ${vw.user}.", false)
                 }
             }
@@ -3390,7 +3758,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 if (s.config_save_ticks == 0) {
                     s.config_dirty = false
-                    emit_cmd(mut s, .SaveConfigSilent(build_persisted_cfg(s)))
+                    if (s.go_config_active) {
+                        emit_save_go_config(mut s, true)
+                    } else {
+                        emit_cmd(mut s, .SaveConfigSilent(build_persisted_cfg(s)))
+                    }
                 }
             }
             // Smooth studio LED meter release decay (instant attack happens on arrival).
@@ -3484,6 +3856,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     id: eid, platform: "twitch", user: "Streamer", text: txt.clone()
                     voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
                     gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+                    log_event: s.log_enabled
                 })
                 toast(mut s, "Speaking: ${txt}", false)
             }
@@ -3501,7 +3874,8 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
             let vw = ViewerRow { user: uname.clone(), platform: "Twitch", voice: "", pitch_st: 0, muted: false, messages: 0 }
             s.viewers.push(vw.clone())
-            emit_cmd(mut s, .UpsertViewer(vw))
+            s.go_viewers_dirty = true
+            if (!s.go_config_active) { emit_cmd(mut s, .UpsertViewer(vw)) }
             s.editing_viewer_idx = .Some(s.viewers.len() - 1)
         }
         .OpenModViewerModal { event_id, platform, user, user_id } => {
@@ -3517,41 +3891,52 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
             let vw = ViewerRow { user: user.clone(), platform: platform_label(platform), voice: "", pitch_st: 0, muted: false, messages: 0 }
             s.viewers.push(vw.clone())
-            emit_cmd(mut s, .UpsertViewer(vw))
+            s.go_viewers_dirty = true
+            if (!s.go_config_active) { emit_cmd(mut s, .UpsertViewer(vw)) }
             s.editing_viewer_idx = .Some(s.viewers.len() - 1)
         }
         .OpenPlatformSettings(pi) => {
-            if (pi < s.platforms.len()) {
+            let target_sec: SettingsSection = if (pi < s.platforms.len()) {
                 s.selected_platform_idx = pi
+                settings_section_for_platform_id(s.platforms[pi].id)
+            } else {
+                .Twitch
             }
             s.active_plugin_tab_id = ""
             s.active_tab = .Settings
-            s.settings_sec = .Platforms
+            s.settings_sec = target_sec
             s.show_quick_jump = false
         }
         .PickPlatformSubpage(pi) => {
-            if (pi < s.platforms.len()) { s.selected_platform_idx = pi }
+            if (pi < s.platforms.len()) {
+                s.selected_platform_idx = pi
+                s.settings_sec = settings_section_for_platform_id(s.platforms[pi].id)
+            }
         }
         .SetPlatformReadMode(pi, mode_idx) => {
             if (pi < s.platforms.len()) {
                 s.platforms[pi].read_mode = match (mode_idx) { 1u64 => "prefix", 2u64 => "roles", 3u64 => "paid", _ => "all" }
+                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
         }
-        .SetPlatformReadPrefix(pi, pfx) => { if (pi < s.platforms.len()) { s.platforms[pi].read_prefix = pfx; mark_dirty(mut s) } }
-        .SetPlatformSpeedOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].speed_override = std.num.clamp<f32>(val, 0.0, 2.0); sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
-        .SetPlatformPitchOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].pitch_override = std.num.clamp<f32>(val, -12.0, 12.0); mark_dirty(mut s) } }
+        .SetPlatformReadPrefix(pi, pfx) => { if (pi < s.platforms.len()) { s.platforms[pi].read_prefix = pfx; s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .SetPlatformSpeedOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].speed_override = std.num.clamp<f32>(val, 0.0, 2.0); s.go_platforms_dirty = true; sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
+        .SetPlatformPitchOverride(pi, val) => { if (pi < s.platforms.len()) { s.platforms[pi].pitch_override = std.num.clamp<f32>(val, -12.0, 12.0); s.go_platforms_dirty = true; mark_dirty(mut s) } }
         .SetPlatformMinAlert(pi, raw) => {
             if (pi < s.platforms.len()) {
-                s.platforms[pi].min_alert_amount = std.num.parse_f64(raw.trim()) ?? 0.0
+                let thr = std.num.parse_f64(raw.trim()) ?? 0.0
+                let k = platform_cheer_notif_key(s.platforms[pi])
+                set_platform_notif_threshold_synced(mut s.platforms[pi], k, thr)
+                s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
         }
-        .SetPlatformVoiceOverride(pi, v) => { if (pi < s.platforms.len()) { s.platforms[pi].default_voice = v; sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
-        .SetPlatformTplSub(pi, t) => { if (pi < s.platforms.len()) { s.platforms[pi].tpl_sub = t; mark_dirty(mut s) } }
-        .SetPlatformTplCheer(pi, t) => { if (pi < s.platforms.len()) { s.platforms[pi].tpl_cheer = t; mark_dirty(mut s) } }
-        .SetPlatformTplRaid(pi, t) => { if (pi < s.platforms.len()) { s.platforms[pi].tpl_raid = t; mark_dirty(mut s) } }
-        .SetPlatformTplFollow(pi, t) => { if (pi < s.platforms.len()) { s.platforms[pi].tpl_follow = t; mark_dirty(mut s) } }
+        .SetPlatformVoiceOverride(pi, v) => { if (pi < s.platforms.len()) { s.platforms[pi].default_voice = v; s.go_platforms_dirty = true; sync_platform_rules_to_session(mut s); mark_dirty(mut s) } }
+        .SetPlatformTplSub(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "sub", t); s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .SetPlatformTplCheer(pi, t) => { if (pi < s.platforms.len()) { let k = platform_cheer_notif_key(s.platforms[pi]); set_platform_notif_template_synced(mut s.platforms[pi], k, t); s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .SetPlatformTplRaid(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "raid", t); s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .SetPlatformTplFollow(pi, t) => { if (pi < s.platforms.len()) { set_platform_notif_template_synced(mut s.platforms[pi], "follow", t); s.go_platforms_dirty = true; mark_dirty(mut s) } }
         .StartTwitchOAuth(is_bot) => {
             s.twitch_oauth_status = "Requesting Twitch device code..."
             emit_cmd(mut s, .StartTwitchDeviceOAuth { is_bot: is_bot })
@@ -3643,6 +4028,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ToggleObsMicSync => {
             s.obs_mic_sync_enabled = !s.obs_mic_sync_enabled
+            s.go_audio_dirty = true
             if (!s.obs_mic_sync_enabled && s.mic_muted_by_obs) {
                 s.mic_muted_by_obs = false
                 s.mic_muted = false
@@ -3657,8 +4043,45 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .ToggleObsMicInputDd => { let next = !s.open_obs_mic_dd; close_all_dds(mut s); s.open_obs_mic_dd = next }
         .PickObsMicInput(i) => {
-            if (i < s.obs_inputs.len()) { s.obs_mic_input = s.obs_inputs[i].clone(); mark_dirty(mut s) }
+            if (i < s.obs_inputs.len()) { s.obs_mic_input = s.obs_inputs[i].clone(); s.go_audio_dirty = true; mark_dirty(mut s) }
             s.open_obs_mic_dd = false
+        }
+        .ToggleSttObsMicInputDd => { let next = !s.open_stt_obs_mic_dd; close_all_dds(mut s); s.open_stt_obs_mic_dd = next }
+        .PickSttObsMicInput(i) => {
+            if (i < s.obs_inputs.len()) { s.stt_obs_mute_sync_input = s.obs_inputs[i].clone(); s.go_stt_dirty = true; mark_dirty(mut s) }
+            s.open_stt_obs_mic_dd = false
+        }
+        .ToggleBlendADd => { let next = !s.open_blend_a_dd; close_all_dds(mut s); s.open_blend_a_dd = next }
+        .ToggleBlendBDd => { let next = !s.open_blend_b_dd; close_all_dds(mut s); s.open_blend_b_dd = next }
+        .PickBlendA(i) => {
+            let vs = filtered_voices(s)
+            if (i < vs.len()) { s.blend_a_voice = vs[i].clone(); mark_dirty(mut s) }
+            s.open_blend_a_dd = false
+        }
+        .PickBlendB(i) => {
+            let vs = filtered_voices(s)
+            if (i < vs.len()) { s.blend_b_voice = vs[i].clone(); mark_dirty(mut s) }
+            s.open_blend_b_dd = false
+        }
+        .ToggleNewAudioOutputDd => { let next = !s.open_add_out_dd; close_all_dds(mut s); s.open_add_out_dd = next }
+        .PickNewAudioOutputDevice(i) => {
+            if (i < s.audio_sinks.len()) { s.new_audio_output_device = s.audio_sinks[i].clone() }
+            s.open_add_out_dd = false
+        }
+        .ToggleAudioOutputRowDd(row_i) => {
+            let same = s.open_out_row_dd == .Some(row_i)
+            close_all_dds(mut s)
+            if (!same) { s.open_out_row_dd = .Some(row_i) }
+        }
+        .PickAudioOutputRowDevice { idx, dev_idx } => {
+            if (idx < s.audio_outputs.len() && dev_idx < s.audio_sinks.len()) {
+                let dname = s.audio_sinks[dev_idx].clone()
+                s.audio_outputs[idx].device_id = dname.clone()
+                s.audio_outputs[idx].device_name = dname
+                s.go_audio_dirty = true
+                mark_dirty(mut s)
+            }
+            s.open_out_row_dd = .None
         }
         .RefreshObsInputs => {
             if (s.obs_connected) {
@@ -3699,7 +4122,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 } else {
                     let vw = ViewerRow { user: n.clone(), platform: pl.clone(), voice: active_default_voice(s), pitch_st: 0, muted: false, messages: 0 }
                     s.viewers.push(vw.clone())
-                    emit_cmd(mut s, .UpsertViewer(vw))
+                    s.go_viewers_dirty = true
+                    if (s.go_config_active) {
+                        mark_dirty(mut s)
+                    } else {
+                        emit_cmd(mut s, .UpsertViewer(vw))
+                    }
                     s.new_viewer_name = ""
                     toast(mut s, "Added viewer ${n} (${pl}).", false)
                 }
@@ -3711,28 +4139,32 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (i < s.viewers.len()) {
                 let opts = filtered_voices(s)
                 s.viewers[i].voice = cycle_from(opts.view_of(), s.viewers[i].voice, 1)
-                emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                s.go_viewers_dirty = true
+                if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
             }
         }
         .PrevViewerVoice(i) => {
             if (i < s.viewers.len()) {
                 let opts = filtered_voices(s)
                 s.viewers[i].voice = cycle_from(opts.view_of(), s.viewers[i].voice, -1)
-                emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                s.go_viewers_dirty = true
+                if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
             }
         }
         .SetViewerPitch(p) => {
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].pitch_st = p.to_i32()
-                    emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                    s.go_viewers_dirty = true
+                    if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
                 }
             }
         }
         .ToggleViewerMute(i) => {
             if (i < s.viewers.len()) {
                 s.viewers[i].muted = !s.viewers[i].muted
-                emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                s.go_viewers_dirty = true
+                if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
             }
         }
         .SelectAction(i) => s.selected_action_idx = i
@@ -3961,7 +4393,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ToggleStripAscii => s.session.config.safety.filter_ascii_art = !s.session.config.safety.filter_ascii_art
         .SetMaxDupWords(v) => s.max_dup_words = std.num.clamp(v, 0.0, 5.0)
         .SetCoalesceSec(v) => s.coalesce_sec = std.num.clamp(v, 0.0, 60.0)
-        .SetPlatformChannel(i, ch) => { if (i < s.platforms.len()) { s.platforms[i].channel = ch } }
+        .SetPlatformChannel(i, ch) => { if (i < s.platforms.len()) { s.platforms[i].channel = ch; s.go_platforms_dirty = true; mark_dirty(mut s) } }
         .SetPlatformUsername(i, u) => { if (i < s.platforms.len()) { s.platforms[i].username = u } }
         .SetPlatformOauth(i, tok) => {
             if (i < s.platforms.len()) {
@@ -3969,6 +4401,12 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 if (s.platforms[i].id == "twitch") {
                     if (!tok.is_empty()) { s.reveal_twitch_oauth = true }
                     emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_TWITCH_OAUTH, value: tok })
+                } else if (s.platforms[i].id == "youtube") {
+                    if (!tok.is_empty()) { s.reveal_youtube_oauth = true }
+                    emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_YOUTUBE_OAUTH, value: tok })
+                } else if (s.platforms[i].id == "kick") {
+                    if (!tok.is_empty()) { s.reveal_kick_oauth = true }
+                    emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_KICK_OAUTH, value: tok })
                 }
             }
         }
@@ -4002,14 +4440,15 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
             }
         }
-        .TogglePlatformNames(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_names = !s.platforms[i].speak_names; s.platforms[i].speak_names_mode = if (s.platforms[i].speak_names) { "on" } else { "off" }; mark_dirty(mut s) } }
-        .TogglePlatformEmotes(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_emotes = !s.platforms[i].speak_emotes; s.platforms[i].speak_emotes_mode = if (s.platforms[i].speak_emotes) { "on" } else { "off" }; mark_dirty(mut s) } }
-        .TogglePlatformTag(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_platform = !s.platforms[i].speak_platform; s.platforms[i].speak_platform_mode = if (s.platforms[i].speak_platform) { "on" } else { "off" }; mark_dirty(mut s) } }
+        .TogglePlatformNames(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_names = !s.platforms[i].speak_names; s.platforms[i].speak_names_mode = if (s.platforms[i].speak_names) { "on" } else { "off" }; s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .TogglePlatformEmotes(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_emotes = !s.platforms[i].speak_emotes; s.platforms[i].speak_emotes_mode = if (s.platforms[i].speak_emotes) { "on" } else { "off" }; s.go_platforms_dirty = true; mark_dirty(mut s) } }
+        .TogglePlatformTag(i) => { if (i < s.platforms.len()) { s.platforms[i].speak_platform = !s.platforms[i].speak_platform; s.platforms[i].speak_platform_mode = if (s.platforms[i].speak_platform) { "on" } else { "off" }; s.go_platforms_dirty = true; mark_dirty(mut s) } }
         .CyclePlatformNamesMode(i) => {
             if (i < s.platforms.len()) {
                 let next = cycle_d42_mode(s.platforms[i].speak_names_mode)
                 s.platforms[i].speak_names_mode = next.clone()
                 if (next == "on") { s.platforms[i].speak_names = true } else if (next == "off") { s.platforms[i].speak_names = false }
+                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
             }
@@ -4019,6 +4458,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let next = cycle_d42_mode(s.platforms[i].speak_emotes_mode)
                 s.platforms[i].speak_emotes_mode = next.clone()
                 if (next == "on") { s.platforms[i].speak_emotes = true } else if (next == "off") { s.platforms[i].speak_emotes = false }
+                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
             }
@@ -4028,6 +4468,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let next = cycle_d42_mode(s.platforms[i].speak_platform_mode)
                 s.platforms[i].speak_platform_mode = next.clone()
                 if (next == "on") { s.platforms[i].speak_platform = true } else if (next == "off") { s.platforms[i].speak_platform = false }
+                s.go_platforms_dirty = true
                 sync_platform_rules_to_session(mut s)
                 mark_dirty(mut s)
             }
@@ -4088,6 +4529,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 voice_a: va, voice_b: vb, weight_b: s.blend_ratio
             })
             s.new_blend_name = ""
+            s.go_tts_dirty = true
             mark_dirty(mut s)
             emit_cmd(mut s, .SyncRemoteModels { tts_models: ["kokoro"], custom_blends: s.custom_blends.clone() })
             toast(mut s, "Saved custom blend '${label}'!", false)
@@ -4099,6 +4541,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     if (j != i) { kept.push(s.custom_blends[j].clone()) }
                 }
                 s.custom_blends = kept
+                s.go_tts_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -4111,6 +4554,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     id: "blend-saved-${s.seq}", platform: "twitch", user: b.name.clone(), text: txt
                     voice: b.id.clone(), speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
                     gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false, blend: .Some(b)
+                    is_preview: true, log_event: false
                 })
             }
         }
@@ -4133,17 +4577,20 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .PickSttModelFamily(i) => {
             let fams = stt_family_ids()
             s.stt_model_family = fams[i % fams.len()].clone()
+            s.go_stt_dirty = true
             emit_stt_local_cfg(mut s)
             mark_dirty(mut s)
         }
         .PickSttComputeDevice(i) => {
             let devs = stt_compute_ids()
             s.stt_compute_device = devs[i % devs.len()].clone()
+            s.go_stt_dirty = true
             emit_stt_local_cfg(mut s)
             mark_dirty(mut s)
         }
         .SetSttCpuThreads(v) => {
             s.stt_cpu_threads = std.num.clamp<i64>(v.to_i64(), 0, 16)
+            s.go_stt_dirty = true
             emit_stt_local_cfg(mut s)
             mark_dirty(mut s)
         }
@@ -4152,16 +4599,16 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             emit_stt_local_cfg(mut s)
             mark_dirty(mut s)
         }
-        .ToggleTransUseLan => { s.trans_use_lan = !s.trans_use_lan; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseOllama => { s.trans_use_ollama = !s.trans_use_ollama; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseDeepl => { s.trans_use_deepl = !s.trans_use_deepl; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseGoogle => { s.trans_use_google = !s.trans_use_google; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseLibre => { s.trans_use_libre = !s.trans_use_libre; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .ToggleTransUseMyMemory => { s.trans_use_mymemory = !s.trans_use_mymemory; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .SetTransOllamaUrl(u) => { s.trans_ollama_url = u; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .SetTransOllamaModel(m) => { s.trans_ollama_model = m; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .SetTransLibreUrl(u) => { s.trans_libre_url = u; emit_translate_providers(mut s); mark_dirty(mut s) }
-        .SetTransMyMemoryEmail(e) => { s.trans_mymemory_email = e; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseLan => { s.trans_use_lan = !s.trans_use_lan; s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseOllama => { s.trans_use_ollama = !s.trans_use_ollama; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseDeepl => { s.trans_use_deepl = !s.trans_use_deepl; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseGoogle => { s.trans_use_google = !s.trans_use_google; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseLibre => { s.trans_use_libre = !s.trans_use_libre; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseMyMemory => { s.trans_use_mymemory = !s.trans_use_mymemory; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransOllamaUrl(u) => { s.trans_ollama_url = u; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransOllamaModel(m) => { s.trans_ollama_model = m; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransLibreUrl(u) => { s.trans_libre_url = u; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransMyMemoryEmail(e) => { s.trans_mymemory_email = e; sync_list_from_trans_provider_flags(mut s); s.go_trans_dirty = true; emit_translate_providers(mut s); mark_dirty(mut s) }
         .SetDeeplApiKey(k) => {
             s.deepl_api_key = k.clone()
             if (!k.is_empty()) { s.reveal_deepl_key = true }
@@ -4261,27 +4708,32 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .SetSpatialAmbience(_v) => ()
         .PickVadMode(i) => {
             s.vad_mode_idx = i
+            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: i, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
         .SetVadThreshold(v) => {
             s.vad_threshold = std.num.clamp(v, 0.01, 0.30)
             s.vad_threshold_db = std.num.clamp<f32>(tc_stt.linear_to_dbfs(s.vad_threshold), -55.0, -10.0)
+            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
         .SetVadThresholdDb(db) => {
             s.vad_threshold_db = std.num.clamp<f32>(db, -55.0, -10.0)
+            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
         .SetVadDuckLevel(lvl) => {
             s.vad_duck_level = std.num.clamp<f32>(lvl, 0.05, 0.80)
+            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
         .SetVadHangover(v) => {
             s.vad_hangover_ms = std.num.clamp<f32>(v, 100.0, 2000.0)
+            s.go_audio_dirty = true
             emit_cmd(mut s, .UpdateVadConfig { mode_idx: s.vad_mode_idx, threshold_db: s.vad_threshold_db, duck_level: s.vad_duck_level, hangover_ms: s.vad_hangover_ms })
             mark_dirty(mut s)
         }
@@ -4630,11 +5082,14 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (idx < s.discovered_plugins.len()) {
                 let p = s.discovered_plugins[idx].clone()
                 if (!p.sha256_hex.is_empty()) {
-                    s.trusted_plugins.insert(p.id.clone(), p.sha256_hex.clone())
+                    record_trusted_native_pin(mut s, p.id, p.sha256_hex)
                     s.discovered_plugins[idx].trusted = true
                     s.discovered_plugins[idx].status = "Trusted (SHA-256 pinned)"
-                    let cfg = build_persisted_cfg(s)
-                    emit_cmd(mut s, .SaveConfig(cfg))
+                    if (s.go_config_active) {
+                        emit_save_go_config(mut s, false)
+                    } else {
+                        emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
+                    }
                     toast(mut s, "Pinned SHA-256 for ${p.name}", false)
                 }
             }
@@ -4675,10 +5130,21 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .SetRemoteUrl(u) => { s.remote_url = u; mark_dirty(mut s) }
         .SaveConfigToDisk => {
-            emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
-            toast(mut s, "Saving blood-config.json...", false)
+            if (s.go_config_active) {
+                emit_save_go_config(mut s, false)
+            } else {
+                emit_cmd(mut s, .SaveConfig(build_persisted_cfg(s)))
+                toast(mut s, "Saving config.json...", false)
+            }
         }
-        .ExportBackupZip => emit_cmd(mut s, .ExportBackupZip(std.json.encode_pretty(build_persisted_cfg(s))))
+        .ExportBackupZip => {
+            let encoded = if (s.go_config_active) {
+                tc_config.encode_go_config_merged(build_go_config(s), s.loaded_go_config.raw_json, true)
+            } else {
+                std.json.encode_pretty(build_persisted_cfg(s))
+            }
+            emit_cmd(mut s, .ExportBackupZip(encoded))
+        }
         .ExportStreamDeckZip => emit_cmd(mut s, .ExportStreamDeckZip { port: s.server_port })
         .SearchLogsDb => {
             s.log_page_offset = 0
@@ -4712,7 +5178,8 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].speed_override = std.num.clamp<f32>(val, 0.0, 2.0)
-                    emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                    s.go_viewers_dirty = true
+                    if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
                 }
             }
         }
@@ -4720,21 +5187,24 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].spoken_nickname = nick
-                    emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                    s.go_viewers_dirty = true
+                    if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
                 }
             }
         }
         .ToggleViewerAlwaysAllow(i) => {
             if (i < s.viewers.len()) {
                 s.viewers[i].always_allow = !s.viewers[i].always_allow
-                emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                s.go_viewers_dirty = true
+                if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
             }
         }
         .SetViewerLinkedGroup(g) => {
             if (s.editing_viewer_idx is .Some(i)) {
                 if (i < s.viewers.len()) {
                     s.viewers[i].linked_group = g
-                    emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone()))
+                    s.go_viewers_dirty = true
+                    if (s.go_config_active) { mark_dirty(mut s) } else { emit_cmd(mut s, .UpsertViewer(s.viewers[i].clone())) }
                 }
             }
         }
@@ -4864,7 +5334,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_SB_WS_PASSWORD, value: "" })
         }
         .SetSbWsOutUrl(u) => { s.sb_ws_out_url = u; mark_dirty(mut s) }
-        .ToggleSbWsOutEnabled => { s.sb_ws_out_enabled = !s.sb_ws_out_enabled; mark_dirty(mut s) }
+        .ToggleSbWsOutEnabled => { s.sb_ws_out_enabled = !s.sb_ws_out_enabled; s.go_bot_dirty = true; mark_dirty(mut s) }
         .ApplySbPreviewImport => {
             let acts = std.mem.take(mut s.sb_preview_actions)
             let scripts = std.mem.take(mut s.sb_preview_scripts)
@@ -4986,6 +5456,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 id: "tts-test-${s.seq}", platform: "twitch", user: "VoiceTest", text: txt
                 voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
                 gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
+                is_preview: true, log_event: false
             })
         }
         .TestBlendVoiceNow => {
@@ -5004,14 +5475,19 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 id: "blend-test-${s.seq}", platform: "twitch", user: "BlendTest", text: txt
                 voice: blend.id.clone(), speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
                 gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false, blend: .Some(blend)
+                is_preview: true, log_event: false
             })
         }
-        .SetObsHost(h) => s.obs_host = h
+        .SetObsHost(h) => { s.obs_host = h; s.go_bot_dirty = true; mark_dirty(mut s) }
         .SetObsPortText(pt) => {
             s.obs_port_text = pt.clone()
             let parsed_port: Option<u64> = try { .Some(std.num.parse_u64(pt.trim())?) } catch { _ => .None }
             if (parsed_port is .Some(n)) {
-                if (n > 0 && n <= 65535) { s.obs_port = n.to_u16() }
+                if (n > 0 && n <= 65535) {
+                    s.obs_port = n.to_u16()
+                    s.go_bot_dirty = true
+                    mark_dirty(mut s)
+                }
             }
         }
         .SetObsPassword(pw) => {
@@ -5601,16 +6077,20 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 kept.push(code)
             }
             s.subtitle_target_langs = kept
+            s.go_stt_dirty = true
             mark_dirty(mut s)
         }
         .ApplyHardwarePreset(preset_id) => {
             let p = tc_tts.preset_by_id(preset_id)
             s.hardware_preset_id = p.id.clone()
+            s.tts_use_gpu = p.use_gpu
+            if (p.max_clause_words > 0) { s.tts_max_clause_words = p.max_clause_words }
             if (!p.default_voice.is_empty()) {
                 s.session.config.base.global_chat_rules.default_voice = p.default_voice.clone()
                 s.current_voice = p.default_voice.clone()
             }
             if (p.num_threads > 0) {
+                s.tts_num_threads = p.num_threads
                 s.stt_cpu_threads = p.num_threads
                 emit_stt_local_cfg(mut s)
             }
@@ -5652,6 +6132,9 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 .Ok(.Queued(_)) => ()
                 .Err(e) => toast(mut s, "AutoMod resolve error: ${e}", true)
             }
+        }
+        other => {
+            let _ = apply_go_settings_msg(mut s, move other)
         }
     }
 }
