@@ -69,6 +69,8 @@ Package {
             "tc_win_open_url"
             "tc_win_launch_self"
             "tc_win_save_file_dialog"
+            "tc_win_open_file_dialog"
+            "tc_win_pick_folder_dialog"
         ]
         linux: Link {
             c_sources: ["sherpa_bridge.c", "win_audio.c", "win_shell.c"]
@@ -77,7 +79,7 @@ Package {
         }
         windows: Link {
             c_sources: ["sherpa_bridge.c", "win_audio.c", "win_shell.c"]
-            libs: ["winmm", "user32", "shell32", "comdlg32"]
+            libs: ["winmm", "user32", "shell32", "comdlg32", "ole32"]
             c_flags: ["-O2", "-Wall"]
         }
     }

@@ -1132,7 +1132,7 @@ priv fn save_settings_scrolled_png(
     let w = ui.Scene.open<DesktopMsg>(4096, width.to_f32(), height.to_f32())
     defer w.close()
     let _ = w.step_host_with(s, mut sh, draw_desktop)
-    let scroll_id = ui.key("root").child("shell").child("body").child("set_split").child("set_scroll")
+    let scroll_id = ui.key("root").child("shell").child("body").child("set_root").child("set_split").child("set_right").child("set_scroll")
     let card_id = scroll_id.child(card_key)
     if (w.rect_of(scroll_id) is .Some(sr)) {
         if (w.rect_of(card_id) is .Some(cr)) {
@@ -1301,14 +1301,17 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     s.settings_search = ""
 
     s.settings_sec = .General
+    s.settings_general_sub_tab = 0u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-general", width, height) && ok
 
+    s.settings_sec = .General
+    s.settings_general_sub_tab = 0u64
     s.settings_search = "broadcaster"
-    s.settings_sec = .RulesSafety
+    s.settings_search_selected_idx = 0u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-search", width, height) && ok
     s.settings_search = ""
 
-    s.settings_sec = .Twitch
+    s.settings_sec = .Platforms
     s.selected_platform_idx = 0u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-platform-twitch", width, height) && ok
 
@@ -1317,36 +1320,50 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     s.show_template_help = false
 
     s.settings_sec = .RulesSafety
+    s.settings_rules_sub_tab = 0u64
+    s.settings_rules_scope_idx = 0u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-rules-safety", width, height) && ok
 
     s.settings_sec = .TextToSpeech
+    s.settings_tts_sub_tab = 0u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-tts-audio", width, height) && ok
-    ok = save_settings_scrolled_png(mut sh, mut s, out_dir, "settings-tts-hardware", width, height, "hw_presets_card") && ok
-    ok = save_settings_scrolled_png(mut sh, mut s, out_dir, "settings-tts-voice-blender", width, height, "vb_card") && ok
+    s.settings_tts_sub_tab = 4u64
+    ok = save_shot_png(mut sh, s, out_dir, "settings-tts-hardware", width, height) && ok
+    s.settings_tts_sub_tab = 5u64
+    ok = save_shot_png(mut sh, s, out_dir, "settings-tts-voice-blender", width, height) && ok
+    s.settings_tts_sub_tab = 0u64
 
     s.settings_sec = .AudioDevices
+    s.settings_audio_sub_tab = 1u64
     s.open_sink_dd = true
     s.open_mic_dd = false
     s.open_preset_dd = false
     ok = save_shot_png(mut sh, s, out_dir, "settings-audio-output", width, height) && ok
+    s.settings_audio_sub_tab = 0u64
     s.open_sink_dd = false
     s.open_mic_dd = true
     ok = save_shot_png(mut sh, s, out_dir, "settings-audio-input", width, height) && ok
+    s.settings_audio_sub_tab = 2u64
     s.open_mic_dd = false
     s.open_preset_dd = true
     ok = save_shot_png(mut sh, s, out_dir, "settings-audio-sounds", width, height) && ok
     s.open_preset_dd = false
+    s.settings_audio_sub_tab = 0u64
 
     s.settings_sec = .SpeechRecognition
+    s.settings_speech_sub_tab = 0u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-speech-recognition", width, height) && ok
 
     s.settings_sec = .Subtitles
     ok = save_shot_png(mut sh, s, out_dir, "settings-voice-subtitles", width, height) && ok
 
     s.settings_sec = .Translation
+    s.settings_translation_sub_tab = 0u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-translation", width, height) && ok
 
     s.settings_sec = .ObsOverlays
+    s.settings_obs_sub_tab = 0u64
+    s.overlay_mode = "unified"
     s.overlay_token = ""
     s.api_bearer_token = ""
     s.server_port = 8765u16

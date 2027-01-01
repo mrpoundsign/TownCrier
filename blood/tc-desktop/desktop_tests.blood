@@ -97,7 +97,7 @@ test "full desktop app navigates all tabs, bot sub-tabs, settings sections, and 
     w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_settings") }, draw_desktop, on_desktop)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     for sec in all_settings_sections() {
-        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("set_split").child("set_nav").child("sn_sc").child(sec.key()) }, draw_desktop, on_desktop)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("set_root").child("set_split").child("set_nav").child("sn_sc").child(sec.key()) }, draw_desktop, on_desktop)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
         assert s.settings_sec == sec
     }
@@ -180,7 +180,7 @@ test "plugin main tabs render in topbar (up to 3 inline), switch body view, and 
 
     apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
     apply_msg(mut s, .OpenPlatformSettings(0u64), mut cmds)
-    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Twitch
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Platforms && s.selected_platform_idx == 0u64
 
     apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
     apply_msg(mut s, .OpenLiveLogView("default-latest-session"), mut cmds)
@@ -977,41 +977,46 @@ test "mymemory desktop state messages, persistence defaults, keyring secret isol
     assert saw_clear_secret && saw_clear_provider
 }
 
-test "wave 3 settings search indexes all newly exposed parity settings across all 15 sections" {
-    assert all_settings_sections().len() == 15u64
+test "option 2 settings search indexes all 12 sections, sub-tabs, and jump-to-setting entries" {
+    assert all_settings_sections().len() == 12u64
+    assert all_settings_search_entries().len() >= 60u64
     assert settings_section_matches_query_full(.General, "ui scale")
     assert settings_section_matches_query_full(.General, "system overview")
+    assert settings_section_matches_query_full(.General, "system tray")
     assert settings_section_matches_query_full(.RulesSafety, "copypasta")
     assert settings_section_matches_query_full(.RulesSafety, "auto blend")
     assert settings_section_matches_query_full(.RulesSafety, "catchup")
     assert settings_section_matches_query_full(.RulesSafety, "bad words")
-    assert settings_section_matches_query_full(.RulesSafety, "auto update")
-    assert settings_section_matches_query_full(.TikTok, "tikfinity")
-    assert settings_section_matches_query_full(.TikTok, "fan club")
-    assert settings_section_matches_query_full(.TikTok, "eulerstream")
-    assert settings_section_matches_query_full(.Twitch, "custom reward")
-    assert settings_section_matches_query_full(.Twitch, "d42")
-    assert settings_section_matches_query_full(.Twitch, "founder")
-    assert settings_section_matches_query_full(.YouTube, "super chat")
-    assert settings_section_matches_query_full(.Kick, "verified")
-    assert settings_section_matches_query_full(.TextToSpeech, "kokoro_compute_mode") || settings_section_matches_query_full(.TextToSpeech, "compute mode")
+    assert settings_section_matches_query_full(.RulesSafety, "hotkeys")
+    assert settings_section_matches_query_full(.RulesSafety, "broadcaster")
+    assert settings_section_matches_query_full(.Platforms, "tikfinity")
+    assert settings_section_matches_query_full(.Platforms, "eulerstream")
+    assert settings_section_matches_query_full(.Platforms, "custom reward")
+    assert settings_section_matches_query_full(.Platforms, "super chat")
+    assert settings_section_matches_query_full(.TextToSpeech, "fan club")
+    assert settings_section_matches_query_full(.TextToSpeech, "founder")
+    assert settings_section_matches_query_full(.TextToSpeech, "verified")
+    assert settings_section_matches_query_full(.TextToSpeech, "compute mode")
     assert settings_section_matches_query_full(.TextToSpeech, "use gpu")
     assert settings_section_matches_query_full(.TextToSpeech, "kokoro_intl")
     assert settings_section_matches_query_full(.TextToSpeech, "idle unload")
     assert settings_section_matches_query_full(.TextToSpeech, "max clause")
+    assert settings_section_matches_query_full(.TextToSpeech, "voice blender")
     assert settings_section_matches_query_full(.AudioDevices, "additional output")
     assert settings_section_matches_query_full(.AudioDevices, "alert cooldown")
     assert settings_section_matches_query_full(.AudioDevices, "wake sound")
+    assert settings_section_matches_query_full(.AudioDevices, "chime")
     assert settings_section_matches_query_full(.SpeechRecognition, "wake phrase")
     assert settings_section_matches_query_full(.SpeechRecognition, "vad threshold")
     assert settings_section_matches_query_full(.SpeechRecognition, "vocabulary alias")
     assert settings_section_matches_query_full(.SpeechRecognition, "partial mode")
     assert settings_section_matches_query_full(.SpeechRecognition, "rolling prompt")
-    assert settings_section_matches_query_full(.Subtitles, "custom css")
-    assert settings_section_matches_query_full(.Subtitles, "websocket")
+    assert settings_section_matches_query_full(.Subtitles, "multi language")
     assert settings_section_matches_query_full(.Translation, "min confidence")
     assert settings_section_matches_query_full(.Translation, "ignore phrases")
     assert settings_section_matches_query_full(.Translation, "provider chain")
+    assert settings_section_matches_query_full(.ObsOverlays, "stream deck")
+    assert settings_section_matches_query_full(.ObsOverlays, "unified")
     assert settings_section_matches_query_full(.Plugins, "extra paths")
     assert settings_section_matches_query_full(.Plugins, "approved export")
     assert settings_section_matches_query_full(.Plugins, "plugin settings")
@@ -1023,6 +1028,93 @@ test "wave 3 settings search indexes all newly exposed parity settings across al
     assert settings_section_matches_query_full(.LogsBackups, "session resume")
     assert settings_section_matches_query_full(.LogsBackups, "events.db")
     assert !settings_section_matches_query_full(.AudioDevices, "spatial")
+    assert !settings_section_matches_query_full(.RulesSafety, "ssrf")
+    assert !settings_section_matches_query_full(.Plugins, "sqlite kv")
+}
+
+test "option 2 jump-to-setting, scope switching, override reset, and overlay/layout dirty flags" {
+    let s = new_docshots_state()
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // JumpToSettings updates section, sub-tab, scope, and clears search
+    s.settings_search = "fan club"
+    apply_msg(mut s, .JumpToSettings { sec: .TextToSpeech, sub_tab: 1u64, scope_idx: .Some(2u64) }, mut cmds)
+    assert s.active_tab == .Settings
+    assert s.settings_sec == .TextToSpeech
+    assert s.settings_tts_sub_tab == 1u64
+    assert s.settings_tts_platform_idx == 2u64
+    assert s.settings_search.is_empty()
+
+    // SubmitSettingsSearch jumps to top match for "stream deck"
+    s.settings_search = "stream deck"
+    apply_msg(mut s, .SubmitSettingsSearch, mut cmds)
+    assert s.settings_sec == .ObsOverlays && s.settings_obs_sub_tab == 2u64 && s.settings_search.is_empty()
+
+    // Escape clears active settings search before triggering panic mute
+    s.active_tab = .Settings
+    s.settings_search = "broadcaster"
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert s.settings_search.is_empty() && !s.session.queue.panicked
+
+    // ResetPlatformRulesOverrides clears all override fields and marks go_platforms_dirty
+    s.go_platforms_dirty = false
+    s.platforms[0].overrides.naturalize_names_mode = "on"
+    s.platforms[0].overrides.ignore_mentions_override = "all"
+    s.platforms[0].default_voice = "af_bella"
+    s.platforms[0].speed_override = 1.25
+    s.platforms[0].pitch_override = 2.0
+    assert platform_has_rule_overrides(s.platforms[0])
+    assert platform_has_voice_overrides(s.platforms[0])
+    apply_msg(mut s, .ResetPlatformRulesOverrides(0u64), mut cmds)
+    assert s.go_platforms_dirty
+    assert !platform_has_rule_overrides(s.platforms[0])
+    assert s.platforms[0].default_voice.is_empty()
+    assert s.platforms[0].speed_override == 0.0
+    assert s.platforms[0].pitch_override == 0.0
+
+    // Every overlay style mutation marks go_overlay_styles_dirty = true
+    s.go_overlay_styles_dirty = false
+    apply_msg(mut s, .ToggleOverlayStyleBool("show_card_borders"), mut cmds)
+    assert s.go_overlay_styles_dirty
+    s.go_overlay_styles_dirty = false
+    apply_msg(mut s, .SetOverlayStyleColor { field: "bg_color", hex: "#112233" }, mut cmds)
+    assert s.go_overlay_styles_dirty
+    s.go_overlay_styles_dirty = false
+    apply_msg(mut s, .SetOverlayStyleNum { field: "card_radius", val: 12.0 }, mut cmds)
+    assert s.go_overlay_styles_dirty
+    s.go_overlay_styles_dirty = false
+    apply_msg(mut s, .SetOverlayStyleEnum { field: "platform_badge_mode", val: "icon" }, mut cmds)
+    assert s.go_overlay_styles_dirty
+    s.go_overlay_styles_dirty = false
+    apply_msg(mut s, .ResetGlobalOverlayTheme, mut cmds)
+    assert s.go_overlay_styles_dirty
+    s.go_overlay_styles_dirty = false
+    apply_msg(mut s, .ResetSubtitlesOverlayStyle, mut cmds)
+    assert s.go_overlay_styles_dirty
+
+    // Every unified layout mutation marks go_unified_layout_dirty = true
+    s.go_unified_layout_dirty = false
+    apply_msg(mut s, .MoveOverlayLayerZ { key: "chat", delta: -1 }, mut cmds)
+    assert s.go_unified_layout_dirty
+    s.go_unified_layout_dirty = false
+    apply_msg(mut s, .ToggleOverlayLayerVisible("chat"), mut cmds)
+    assert s.go_unified_layout_dirty
+    s.go_unified_layout_dirty = false
+    apply_msg(mut s, .SetOverlayLayerScale { key: "chat", scale: 120.0 }, mut cmds)
+    assert s.go_unified_layout_dirty
+    s.go_unified_layout_dirty = false
+    apply_msg(mut s, .AlignOverlayLayer { key: "chat", how: "right" }, mut cmds)
+    assert s.go_unified_layout_dirty
+    s.go_unified_layout_dirty = false
+    apply_msg(mut s, .ApplyLayerCoords("chat"), mut cmds)
+    assert s.go_unified_layout_dirty
+    s.go_unified_layout_dirty = false
+    apply_msg(mut s, .ResetUnifiedLayout, mut cmds)
+    assert s.go_unified_layout_dirty
+    s.go_unified_layout_dirty = false
+    s.stage_drag_active = true
+    apply_msg(mut s, .StageDragEnd, mut cmds)
+    assert s.go_unified_layout_dirty
 }
 
 test "wave 3 config load error banner renders prominently and write-guard locks saves" {
@@ -1050,7 +1142,7 @@ test "wave 3 config load error banner renders prominently and write-guard locks 
     s.active_tab = .Settings
     s.settings_sec = .General
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    let banner_id = ui.key("root").child("shell").child("body").child("set_split").child("set_scroll").child("cfg_err_banner")
+    let banner_id = ui.key("root").child("shell").child("body").child("set_root").child("set_split").child("set_right").child("set_scroll").child("cfg_err_banner")
     assert w.rect_of(banner_id) is .Some(_)
     w.close()
 }
@@ -1157,18 +1249,103 @@ test "wave 3 settings UI messages dispatch cleanly to apply_go_settings_msg and 
     assert !cfg.plugins.approved_export_paths.contains("com.demo.ui")
 }
 
-test "wave 3 full settings parity renders cleanly across all 15 sections with populated go state" {
+test "option 2 settings renders cleanly across all 12 sections, sub-tabs, scopes, and search dropdown" {
     let s = new_docshots_state()
     s.active_tab = .Settings
     let w = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
     let sh = ui.FakeShell {}
     let sections = all_settings_sections()
-    assert sections.len() == 15u64
+    assert sections.len() == 12u64
     for sec in sections {
         s.settings_sec = sec
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
         assert w.rect_of(ui.key("root")) is .Some(_)
     }
+    // Exercise sub-tabs & scopes across all multi-tab sections
+    s.settings_sec = .General
+    s.settings_general_sub_tab = 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    s.settings_sec = .AudioDevices
+    for t in 0..3u64 {
+        s.settings_audio_sub_tab = t
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    }
+    s.settings_sec = .TextToSpeech
+    for t in 0..6u64 {
+        s.settings_tts_sub_tab = t
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    }
+    s.settings_sec = .SpeechRecognition
+    for t in 0..3u64 {
+        s.settings_speech_sub_tab = t
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    }
+    s.settings_sec = .RulesSafety
+    for t in 0..4u64 {
+        s.settings_rules_sub_tab = t
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    }
+    s.settings_rules_sub_tab = 0u64
+    s.settings_rules_scope_idx = 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    s.settings_sec = .Translation
+    s.settings_translation_expanded_provider = "ollama"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    s.settings_translation_sub_tab = 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    s.settings_sec = .ObsOverlays
+    for t in 0..3u64 {
+        s.settings_obs_sub_tab = t
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    }
+    // Floating search dropdown renders cleanly and phantom CSS/SSRF/KV cards are absent
+    s.settings_sec = .General
+    s.settings_search = "broadcaster"
+    let ws = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = ws.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let set_root = ui.key("root").child("shell").child("body").child("set_root")
+    let ss_ov = set_root.child("ss_overlay")
+    let ss_an = ss_ov.child("ss_anchor")
+    let ss_card = ss_an.child("ss_card")
+    assert search_settings_entries(s.settings_search).len() > 0u64
+    assert ws.rect_of(set_root.child("set_split")) is .Some(_)
+    assert ws.rect_of(ss_ov) is .Some(_)
+    assert ws.rect_of(ss_an) is .Some(_)
+    assert ws.rect_of(ss_card) is .Some(_)
+    ws.close()
+    s.settings_search = ""
+
+    let scroll_base = set_root.child("set_split").child("set_right").child("set_scroll")
+    s.settings_sec = .ObsOverlays
+    s.settings_obs_sub_tab = 0u64
+    let w_obs = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w_obs.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w_obs.rect_of(scroll_base.child("ov_card").child("ov_css")) is .None
+    assert w_obs.rect_of(scroll_base.child("ov_stage_c")) is .Some(_)
+    w_obs.close()
+
+    s.settings_sec = .Subtitles
+    let w_sub = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w_sub.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w_sub.rect_of(scroll_base.child("sub_langs_card")) is .Some(_)
+    assert w_sub.rect_of(scroll_base.child("sub_obs_mute_card")) is .None
+    assert w_sub.rect_of(scroll_base.child("sub_obs_ws_card")) is .None
+    w_sub.close()
+
+    s.settings_sec = .RulesSafety
+    s.settings_rules_sub_tab = 3u64
+    let w_saf = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w_saf.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w_saf.rect_of(scroll_base.child("sb_card")) is .Some(_)
+    assert w_saf.rect_of(scroll_base.child("sb_card").child("ng_row")) is .None
+    w_saf.close()
+
+    s.settings_sec = .Plugins
+    let w_plg = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w_plg.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w_plg.rect_of(scroll_base.child("pg_card")) is .Some(_)
+    assert w_plg.rect_of(scroll_base.child("pg_card").child("pkv")) is .None
+    w_plg.close()
     w.close()
 }
 
@@ -2386,4 +2563,261 @@ test "bot tabs editors, lossless go config round-trip, and inline C# step editor
     assert s.csharp_scripts[0].code.contains("\n")
     assert s.actions[s.selected_action_idx].sub_actions[0].params.lookup("script_id") == .Some("cs-hello")
     assert s.actions[s.selected_action_idx].sub_actions[0].params.lookup("method") == .Some("Execute")
+}
+
+test "topbar hides disabled platform tiles and separator and keeps Settings right-most after plugin tabs" {
+    let s = DesktopState.demo()
+    s.platforms[0].enabled = true
+    s.platforms[1].enabled = true
+    s.platforms[2].enabled = false
+    s.platforms[3].enabled = true
+    s.plugin_main_tabs = [
+        ("com.github.mrpoundsign.wordcloud:main", "Word Cloud")
+    ]
+    let sh = ui.FakeShell {}
+    let topbar = ui.key("root").child("shell").child("topbar")
+
+    // (a) Disabled platform tile omitted; enabled tiles and separator present
+    // (b) Settings renders strictly to the right of inline plugin tab ptab_0
+    let w1 = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w1.rect_of(topbar.child("ptiles").child("pt_kick")) is .None
+    assert w1.rect_of(topbar.child("ptiles").child("pt_twitch")) is .Some(_)
+    assert w1.rect_of(topbar.child("ptiles").child("pt_youtube")) is .Some(_)
+    assert w1.rect_of(topbar.child("ptiles").child("pt_tiktok")) is .Some(_)
+    assert w1.rect_of(topbar.child("tsep")) is .Some(_)
+    let ptab_opt = w1.rect_of(topbar.child("ptab_0"))
+    let set_opt = w1.rect_of(topbar.child(PrimaryTab.Settings.key()))
+    assert ptab_opt is .Some(_)
+    assert set_opt is .Some(_)
+    if (ptab_opt is .Some(ptab_rect)) {
+        if (set_opt is .Some(set_rect)) {
+            assert set_rect.x > ptab_rect.x
+        }
+    }
+    w1.close()
+
+    // All platforms disabled -> ptiles row and vertical separator omitted
+    for pi in 0..s.platforms.len() {
+        s.platforms[pi].enabled = false
+    }
+    let w2 = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w2.rect_of(topbar.child("ptiles")) is .None
+    assert w2.rect_of(topbar.child("tsep")) is .None
+    assert w2.rect_of(topbar.child(PrimaryTab.Dashboard.key())) is .Some(_)
+    w2.close()
+}
+
+test "polish item 1: additional audio outputs omit out-#### badge and hardware tuning card removes duplicate output mode" {
+    let s = new_docshots_state()
+    s.active_tab = .Settings
+    s.settings_sec = .AudioDevices
+    s.settings_audio_sub_tab = 1u64
+    s.audio_outputs = [
+        tc_config.GoAudioOutputDef { id: "out-1042", name: "Headphones", device_id: "hp", device_name: "Default Speakers", volume: 0.8 }
+    ]
+    let sh = ui.FakeShell {}
+    let set_root = ui.key("root").child("shell").child("body").child("set_root")
+    let scroll_base = set_root.child("set_split").child("set_right").child("set_scroll")
+
+    let w1 = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let ao_top = scroll_base.child("audio_outputs_card").child("ao_0").child("top")
+    assert w1.rect_of(ao_top) is .Some(_)
+    assert w1.rect_of(ao_top.child("id")) is .None
+    assert w1.rect_of(ao_top.child("nm")) is .Some(_)
+    assert w1.rect_of(ao_top.child("dv_dd")) is .Some(_)
+    assert w1.rect_of(ao_top.child("rm")) is .Some(_)
+    w1.close()
+
+    // Hardware & Models card drops duplicated Output Mode / Auto-AFK controls
+    s.settings_sec = .TextToSpeech
+    s.settings_tts_sub_tab = 4u64
+    let w2 = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let eng_card = scroll_base.child("tts_engine_card")
+    assert w2.rect_of(eng_card) is .Some(_)
+    assert w2.rect_of(eng_card.child("tm_r")) is .None
+    assert w2.rect_of(eng_card.child("tm_idle")) is .None
+    assert w2.rect_of(eng_card.child("tt_mp_c").child("r").child("br")) is .Some(_)
+    w2.close()
+}
+
+test "polish item 2: BrowsePath emits OpenPathDialog and PathPicked routes every settings target cleanly" {
+    let s = new_docshots_state()
+    s.is_live = true
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.pending_cmds.clear()
+
+    apply_msg(mut s, .BrowsePath { target: "alert_sound", title: "Pick Chime", filter_kind: "audio", folder: false }, mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    assert s.pending_cmds[0] is .OpenPathDialog { target: "alert_sound", filter_kind: "audio", folder: false, .. }
+
+    // Route all target kinds
+    apply_msg(mut s, .PathPicked { target: "alert_sound", path: "C:/Sounds/chime.wav" }, mut cmds)
+    assert s.alert_sound_path == "C:/Sounds/chime.wav"
+
+    apply_msg(mut s, .PathPicked { target: "trans_chime", path: "C:/Sounds/trans.ogg" }, mut cmds)
+    assert s.trans_chime_sound_path == "C:/Sounds/trans.ogg"
+
+    s.go_tts_dirty = false
+    apply_msg(mut s, .PathPicked { target: "tts_model_path", path: "D:/Models/kokoro" }, mut cmds)
+    assert s.tts_model_path == "D:/Models/kokoro" && s.go_tts_dirty
+
+    s.config_dirty = false
+    apply_msg(mut s, .PathPicked { target: "backup_import", path: "C:/Backups/tc.zip" }, mut cmds)
+    assert s.backup_import_path == "C:/Backups/tc.zip" && !s.config_dirty
+
+    apply_msg(mut s, .PathPicked { target: "log_db_path", path: "D:/Data/events.db" }, mut cmds)
+    assert s.log_db_path == "D:/Data/events.db"
+
+    apply_msg(mut s, .PathPicked { target: "plugin_extra_path", path: "D:/Plugins/Extra" }, mut cmds)
+    assert s.plugin_extra_paths.contains("D:/Plugins/Extra") && s.new_plugin_extra_path.is_empty()
+    // Duplicate ignored
+    let count_before = s.plugin_extra_paths.len()
+    apply_msg(mut s, .PathPicked { target: "plugin_extra_path", path: "d:/plugins/extra" }, mut cmds)
+    assert s.plugin_extra_paths.len() == count_before
+
+    s.go_platforms_dirty = false
+    apply_msg(mut s, .PathPicked { target: "global_notif:sub", path: "C:/Sounds/sub.wav" }, mut cmds)
+    assert s.go_platforms_dirty
+    assert s.global_notifications.get_view("sub") is .Some(gn) && gn.sound_file == "C:/Sounds/sub.wav"
+
+    s.go_platforms_dirty = false
+    apply_msg(mut s, .PathPicked { target: "plat_notif:0:cheer", path: "C:/Sounds/cheer.wav" }, mut cmds)
+    assert s.go_platforms_dirty
+    assert s.platforms[0].notifications.get_view("cheer") is .Some(pn) && pn.sound_file == "C:/Sounds/cheer.wav"
+
+    // Clear resets field and hides Clear button in UI
+    apply_msg(mut s, .PathPicked { target: "alert_sound", path: "" }, mut cmds)
+    assert s.alert_sound_path.is_empty()
+    s.active_tab = .Settings
+    s.settings_sec = .AudioDevices
+    s.settings_audio_sub_tab = 2u64
+    let sh = ui.FakeShell {}
+    let scroll_base = ui.key("root").child("shell").child("body").child("set_root").child("set_split").child("set_right").child("set_scroll")
+    let w = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w.rect_of(scroll_base.child("sounds_chimes_card").child("sc_ap_c").child("r").child("br")) is .Some(_)
+    assert w.rect_of(scroll_base.child("sounds_chimes_card").child("sc_ap_c").child("r").child("cl")) is .None
+    assert w.rect_of(scroll_base.child("sounds_chimes_card").child("sc_tp_c").child("r").child("br")) is .Some(_)
+    w.close()
+}
+
+test "polish item 3: disabled platforms are hidden across Platforms, TTS, Alerts, Rules, OBS colors, and Settings Search" {
+    let s = new_docshots_state()
+    // Keep only Twitch enabled; disable YouTube (1), Kick (2), TikTok (3)
+    s.platforms[0].enabled = true
+    s.platforms[1].enabled = false
+    s.platforms[2].enabled = false
+    s.platforms[3].enabled = false
+    let sh = ui.FakeShell {}
+    let scroll_base = ui.key("root").child("shell").child("body").child("set_root").child("set_split").child("set_right").child("set_scroll")
+    s.active_tab = .Settings
+
+    // 1. Platforms card collapses disabled YouTube card (no channel input), keeps Twitch expanded
+    s.settings_sec = .Platforms
+    let wp = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = wp.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert wp.rect_of(scroll_base.child("pl_conn_twitch").child("pch_col")) is .Some(_)
+    assert wp.rect_of(scroll_base.child("pl_conn_youtube").child("ph_c").child("p_dis_b")) is .Some(_)
+    assert wp.rect_of(scroll_base.child("pl_conn_youtube").child("pch_col")) is .None
+    wp.close()
+
+    // 2. Settings Search hides disabled platform entries while keeping generic Platforms entry
+    let yt_hits = search_settings_entries_for_state(s, "super chat")
+    assert yt_hits.len() == 0u64
+    let gen_plat_hits = search_settings_entries_for_state(s, "platforms")
+    assert gen_plat_hits.len() >= 1u64
+
+    // 3. TTS -> Platform Voices & Rules hides disabled tabs and falls back to Twitch
+    s.settings_sec = .TextToSpeech
+    s.settings_tts_sub_tab = 1u64
+    s.settings_tts_platform_idx = 2u64 // TikTok (disabled)
+    let wv = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = wv.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert wv.rect_of(scroll_base.child("tts_pl_sw").child("ps_twitch")) is .Some(_)
+    assert wv.rect_of(scroll_base.child("tts_pl_sw").child("ps_tiktok")) is .None
+    assert wv.rect_of(scroll_base.child("pl_voice_card_twitch")) is .Some(_)
+    wv.close()
+
+    // 4. TTS -> Event Alerts falls back to Global when selected platform is disabled
+    s.settings_tts_sub_tab = 2u64
+    s.settings_alerts_scope_idx = 2u64 // YouTube (disabled)
+    let wa = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = wa.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert wa.rect_of(scroll_base.child("alerts_scope").child("as_global")) is .Some(_)
+    assert wa.rect_of(scroll_base.child("alerts_scope").child("as_twitch")) is .Some(_)
+    assert wa.rect_of(scroll_base.child("alerts_scope").child("as_youtube")) is .None
+    assert wa.rect_of(scroll_base.child("gl_notifs_card")) is .Some(_)
+    wa.close()
+
+    // 5. Rules & Safety -> Chat Rules falls back to Global when selected platform is disabled
+    s.settings_sec = .RulesSafety
+    s.settings_rules_sub_tab = 0u64
+    s.settings_rules_scope_idx = 3u64 // TikTok (disabled)
+    let wr = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = wr.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert wr.rect_of(scroll_base.child("rules_scope").child("sc_1")) is .Some(_)
+    assert wr.rect_of(scroll_base.child("rules_scope").child("sc_3")) is .None
+    assert wr.rect_of(scroll_base.child("gr_card")) is .Some(_)
+    wr.close()
+
+    // 6. All platforms disabled -> TTS Platform Voices shows empty state with Open Platforms ->
+    s.platforms[0].enabled = false
+    s.settings_sec = .TextToSpeech
+    s.settings_tts_sub_tab = 1u64
+    let we = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = we.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert we.rect_of(scroll_base.child("pl_voice_empty_card").child("pv_empty")) is .Some(_)
+    we.close()
+
+    // 7. OBS Overlays hides disabled platform color pickers and shows hint when none enabled
+    s.settings_sec = .ObsOverlays
+    s.settings_obs_sub_tab = 0u64
+    s.overlay_chat_tts_style.platform_row_colors = true
+    s.overlay_expanded_sections.insert("plat_bg")
+    let wo = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = wo.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert wo.rect_of(scroll_base.child("ov_layers_c")) is .Some(_)
+    wo.close()
+}
+
+test "polish item 4: global event alerts UI switches between inheriting Global and explicit Override" {
+    let s = new_docshots_state()
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.platforms[0].enabled = true
+    s.active_tab = .Settings
+    s.settings_sec = .TextToSpeech
+    s.settings_tts_sub_tab = 2u64
+    s.settings_alerts_scope_idx = 1u64 // Twitch
+    s.platforms[0].notification_overrides.clear()
+
+    let sh = ui.FakeShell {}
+    let scroll_base = ui.key("root").child("shell").child("body").child("set_root").child("set_split").child("set_right").child("set_scroll")
+
+    // Inheriting Global: renders compact row inh_sub with Override button
+    let w1 = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w1.rect_of(scroll_base.child("pl_uniq_notifs_twitch").child("ntf_cheer")) is .Some(_)
+    assert w1.rect_of(scroll_base.child("pl_shared_notifs_twitch").child("inh_sub").child("r").child("ovr")) is .Some(_)
+    w1.close()
+
+    // Click Override -> expands editable card ntf_sub with Use Global button
+    apply_msg(mut s, .SetGlobalNotifTemplate { event_key: "sub", template: "GLOBAL SUB {user}!" }, mut cmds)
+    apply_msg(mut s, .EnablePlatformNotifOverride { plat_idx: 0u64, event_key: "sub" }, mut cmds)
+    assert s.platforms[0].notification_overrides.contains("sub")
+    assert s.platforms[0].notifications.get_view("sub") is .Some(sn) && sn.template == "GLOBAL SUB {user}!"
+
+    let w2 = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert w2.rect_of(scroll_base.child("pl_shared_notifs_twitch").child("ntf_sub").child("top").child("ug_btn")) is .Some(_)
+    w2.close()
+
+    // Click Use Global -> reverts to inh_sub
+    apply_msg(mut s, .ResetPlatformNotifOverride { plat_idx: 0u64, event_key: "sub" }, mut cmds)
+    assert !s.platforms[0].notification_overrides.contains("sub")
+    let eff = resolve_effective_notification(s, 0u64, "sub")
+    assert eff.template == "GLOBAL SUB {user}!"
 }

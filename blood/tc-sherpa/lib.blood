@@ -70,6 +70,8 @@ shareable extern service WinAudioSys {
     fn open_url(@ptr utf8: [u8], len: i32) -> i32 = "tc_win_open_url"
     fn launch_self(@ptr args_utf8: [u8], len: i32) -> i32 = "tc_win_launch_self"
     fn save_file_dialog(default_name: std.ffi.CStr, mime_type: std.ffi.CStr, @ptr mut out_path: [u8], out_cap: i32) -> i32 = "tc_win_save_file_dialog"
+    fn open_file_dialog(title: std.ffi.CStr, filter_kind: std.ffi.CStr, @ptr mut out_path: [u8], out_cap: i32) -> i32 = "tc_win_open_file_dialog"
+    fn pick_folder_dialog(title: std.ffi.CStr, @ptr mut out_path: [u8], out_cap: i32) -> i32 = "tc_win_pick_folder_dialog"
 }
 
 pub fn kokoro_speaker_id(voice_id: str) -> i32 {
@@ -642,6 +644,55 @@ pub fn win_save_file_dialog(default_name: str, mime_type: str) -> SaveDialogResu
     }
 }
 
+pub fn win_open_file_dialog(title: str, filter_kind: str) -> SaveDialogResult needs { WinAudioSys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let dst = buf.items.slice_mut(0, 4096)
+    let rc = provide { std.mem.Arena } {
+        let ctitle = std.ffi.CStr.from_str(title) catch { _ => return .Unavailable }
+        let cfilter = std.ffi.CStr.from_str(filter_kind) catch { _ => return .Unavailable }
+        WinAudioSys.open_file_dialog(ctitle, cfilter, mut dst, 4096)
+    }
+    if (rc == 1) {
+        let nul_idx: u64 = 0u64
+        while (nul_idx < 4096u64 && buf[nul_idx] != 0u8) {
+            nul_idx += 1u64
+        }
+        if (nul_idx == 0u64) { return .Unavailable }
+        match (slice_to_str(buf.items.slice(0, nul_idx))) {
+            .Some(p) => .Chosen(p)
+            .None => .Unavailable
+        }
+    } else if (rc == 0) {
+        .Cancelled
+    } else {
+        .Unavailable
+    }
+}
+
+pub fn win_pick_folder_dialog(title: str) -> SaveDialogResult needs { WinAudioSys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let dst = buf.items.slice_mut(0, 4096)
+    let rc = provide { std.mem.Arena } {
+        let ctitle = std.ffi.CStr.from_str(title) catch { _ => return .Unavailable }
+        WinAudioSys.pick_folder_dialog(ctitle, mut dst, 4096)
+    }
+    if (rc == 1) {
+        let nul_idx: u64 = 0u64
+        while (nul_idx < 4096u64 && buf[nul_idx] != 0u8) {
+            nul_idx += 1u64
+        }
+        if (nul_idx == 0u64) { return .Unavailable }
+        match (slice_to_str(buf.items.slice(0, nul_idx))) {
+            .Some(p) => .Chosen(p)
+            .None => .Unavailable
+        }
+    } else if (rc == 0) {
+        .Cancelled
+    } else {
+        .Unavailable
+    }
+}
+
 // Parses hotkey strings like "Ctrl+Shift+M" into Win32 (mods, vk).
 // MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4.
 pub fn parse_hotkey_spec(spec: str) -> (i32, i32) {
@@ -725,5 +776,10 @@ test "per-config-dir single-instance mutex naming and tray helpers" {
         assert win_shell_set_panicked(false)
         assert win_shell_allow_close(true)
         assert win_save_file_dialog("wordcloud.svg", "image/svg+xml") == .Unavailable
+        assert win_open_file_dialog("Select Audio", "audio") == .Unavailable
+        assert win_open_file_dialog("Select Backup", "backup") == .Unavailable
+        assert win_open_file_dialog("Select DB", "db") == .Unavailable
+        assert win_open_file_dialog("Select File", "all") == .Unavailable
+        assert win_pick_folder_dialog("Select Folder") == .Unavailable
     }
 }

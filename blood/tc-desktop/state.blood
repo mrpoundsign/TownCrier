@@ -69,87 +69,68 @@ pub fn BotSubTab.key(t: BotSubTab) -> str {
 @derive(Copy, Eq, Show)
 pub enum SettingsSection {
     General
+    LogsBackups
     AudioDevices
     TextToSpeech
     SpeechRecognition
     Subtitles
     RulesSafety
     Translation
+    Platforms
     ObsOverlays
-    LogsBackups
     RemoteProcessing
     Plugins
-    Twitch
-    YouTube
-    TikTok
-    Kick
 }
 
 pub fn SettingsSection.label(s: SettingsSection) -> str {
     match (s) {
         .General => "General"
+        .LogsBackups => "History & Backups"
         .AudioDevices => "Audio & Devices"
         .TextToSpeech => "Text-to-Speech"
         .SpeechRecognition => "Speech Recognition"
         .Subtitles => "Subtitles"
         .RulesSafety => "Rules & Safety"
         .Translation => "Translation"
+        .Platforms => "Platforms"
         .ObsOverlays => "OBS & Overlays"
-        .LogsBackups => "History & Backups"
         .RemoteProcessing => "Remote Processing"
         .Plugins => "Plugins"
-        .Twitch => "Twitch"
-        .YouTube => "YouTube"
-        .TikTok => "TikTok"
-        .Kick => "Kick"
     }
 }
 
 pub fn SettingsSection.key(s: SettingsSection) -> str {
     match (s) {
         .General => "ss_general"
+        .LogsBackups => "ss_logs"
         .AudioDevices => "ss_audio"
         .TextToSpeech => "ss_tts"
         .SpeechRecognition => "ss_stt"
         .Subtitles => "ss_subtitles"
         .RulesSafety => "ss_rules"
         .Translation => "ss_translate"
+        .Platforms => "ss_platforms"
         .ObsOverlays => "ss_overlays"
-        .LogsBackups => "ss_logs"
         .RemoteProcessing => "ss_remote"
         .Plugins => "ss_plugins"
-        .Twitch => "ss_twitch"
-        .YouTube => "ss_youtube"
-        .TikTok => "ss_tiktok"
-        .Kick => "ss_kick"
     }
 }
 
 pub fn all_settings_sections() -> Vec<SettingsSection> {
     [
-        .General, .AudioDevices, .TextToSpeech, .SpeechRecognition, .Subtitles,
-        .RulesSafety, .Translation, .ObsOverlays, .LogsBackups, .RemoteProcessing,
-        .Plugins, .Twitch, .YouTube, .TikTok, .Kick,
+        .General, .LogsBackups,
+        .AudioDevices, .TextToSpeech, .SpeechRecognition, .Subtitles,
+        .RulesSafety, .Translation,
+        .Platforms, .ObsOverlays, .RemoteProcessing, .Plugins,
     ]
 }
 
-pub fn settings_section_for_platform_id(plat_id: str) -> SettingsSection {
-    match (std.text.ascii_lower_str(plat_id.trim())) {
-        "youtube" => .YouTube
-        "tiktok" => .TikTok
-        "kick" => .Kick
-        _ => .Twitch
-    }
+pub fn settings_section_for_platform_id(_plat_id: str) -> SettingsSection {
+    .Platforms
 }
 
-pub fn platform_id_for_settings_section(sec: SettingsSection) -> Option<str> {
-    match (sec) {
-        .Twitch => .Some("twitch")
-        .YouTube => .Some("youtube")
-        .TikTok => .Some("tiktok")
-        .Kick => .Some("kick")
-        _ => .None
-    }
+pub fn platform_id_for_settings_section(_sec: SettingsSection) -> Option<str> {
+    .None
 }
 
 @derive(Copy, Eq, Show)
@@ -267,6 +248,7 @@ pub struct PlatformRow {
     pub tpl_raid: str = ""
     pub tpl_follow: str = ""
     pub notifications: Map<str, tc_config.GoNotificationEventConfig> = Map.new()
+    pub notification_overrides: Set<str> = Set.new()
     pub overrides: tc_config.GoPlatformOverrides = tc_config.GoPlatformOverrides {}
 }
 
@@ -1025,6 +1007,33 @@ pub enum DesktopMsg {
     SetSbBridgePortText(str)
     SetSbBridgeEndpoint(str)
     ToggleSbAllowCSharpOAuth
+    // Option 2 Settings Redesign: per-section sub-tabs, scope switchers & jump-to-setting search
+    SelectSettingsGeneralSubTab(u64)
+    SelectSettingsAudioSubTab(u64)
+    SelectSettingsTtsSubTab(u64)
+    SelectSettingsTtsPlatform(u64)
+    SelectSettingsAlertsScope(u64)
+    SelectSettingsSpeechSubTab(u64)
+    SelectSettingsRulesSubTab(u64)
+    SelectSettingsRulesScope(u64)
+    SelectSettingsTranslationSubTab(u64)
+    ToggleTranslationProviderExpand(str)
+    SelectSettingsObsSubTab(u64)
+    JumpToSettings { sec: SettingsSection, sub_tab: u64, scope_idx: Option<u64> }
+    SubmitSettingsSearch
+    ResetPlatformRulesOverrides(u64)
+    // Native file/folder path picker
+    BrowsePath { target: str, title: str, filter_kind: str, folder: bool }
+    PathPicked { target: str, path: str }
+    // Global Event Alerts + explicit per-platform overrides
+    SetGlobalNotifEnabled { event_key: str, enabled: bool }
+    SetGlobalNotifThreshold { event_key: str, threshold: f64 }
+    SetGlobalNotifVoice { event_key: str, voice: str }
+    SetGlobalNotifTemplate { event_key: str, template: str }
+    SetGlobalNotifPitch { event_key: str, pitch: f32 }
+    SetGlobalNotifSound { event_key: str, sound_file: str }
+    EnablePlatformNotifOverride { plat_idx: u64, event_key: str }
+    ResetPlatformNotifOverride { plat_idx: u64, event_key: str }
 }
 
 pub struct DesktopState {
@@ -1286,6 +1295,19 @@ pub struct DesktopState {
     pub log_filters_expanded: bool = false
     pub log_page_size: i64 = 50
     pub settings_logs_sub_tab: u64 = 0u64
+    pub settings_general_sub_tab: u64 = 0u64
+    pub settings_audio_sub_tab: u64 = 0u64
+    pub settings_tts_sub_tab: u64 = 0u64
+    pub settings_tts_platform_idx: u64 = 0u64
+    pub settings_alerts_scope_idx: u64 = 0u64
+    pub global_notifications: Map<str, tc_config.GoNotificationEventConfig> = default_global_notifications()
+    pub settings_speech_sub_tab: u64 = 0u64
+    pub settings_rules_sub_tab: u64 = 0u64
+    pub settings_rules_scope_idx: u64 = 0u64
+    pub settings_translation_sub_tab: u64 = 0u64
+    pub settings_translation_expanded_provider: str = ""
+    pub settings_obs_sub_tab: u64 = 0u64
+    pub settings_search_selected_idx: u64 = 0u64
     pub log_date_preset_idx: u64 = 0u64
     pub log_search_debounce_ticks: i64 = 0
     pub live_log_rows: Vec<FeedEntry> = []
@@ -3593,21 +3615,37 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         if (ev.pitch_override == 0.0 && pr.pitch_override != 0.0) {
             ev.pitch_override = pr.pitch_override
         }
-        // Apply per-platform custom alert templates when set
-        let tpl = match (ev.kind) {
-            .Sub => pr.tpl_sub.clone()
-            .Resub => pr.tpl_sub.clone()
-            .GiftSub => pr.tpl_sub.clone()
-            .Cheer => pr.tpl_cheer.clone()
-            .SuperChat => pr.tpl_cheer.clone()
-            .Gift => pr.tpl_cheer.clone()
-            .Raid => pr.tpl_raid.clone()
-            .Follow => pr.tpl_follow.clone()
-            .Redemption => pr.tpl_follow.clone()
+        // Apply effective notification template (Global unless explicitly overridden on platform)
+        let ev_key = match (ev.kind) {
+            .Sub => "sub"
+            .Resub => "resub"
+            .GiftSub => "gift_sub"
+            .Cheer => "cheer"
+            .SuperChat => "super_chat"
+            .Gift => "gift"
+            .Raid => "raid"
+            .Follow => "follow"
+            .Redemption => "redemption"
             _ => ""
         }
+        let tpl = if (!ev_key.is_empty()) {
+            let eff_n = resolve_effective_notification(s, pi, ev_key)
+            if (!eff_n.template.trim().is_empty()) {
+                eff_n.template.clone()
+            } else {
+                match (ev.kind) {
+                    .Sub | .Resub | .GiftSub => pr.tpl_sub.clone()
+                    .Cheer | .SuperChat | .Gift => pr.tpl_cheer.clone()
+                    .Raid => pr.tpl_raid.clone()
+                    .Follow | .Redemption => pr.tpl_follow.clone()
+                    _ => ""
+                }
+            }
+        } else {
+            ""
+        }
         if (!tpl.trim().is_empty()) {
-            let rendered = tpl.replace("{user}", user).replace("{message}", txt).replace("{amount}", "${ev.amount.to_i64()}").replace("{count}", "${ev.count}").replace("{months}", "${ev.months}")
+            let rendered = tpl.replace("{user}", user).replace("{message}", txt).replace("{amount}", "${ev.amount.to_i64()}").replace("{bits}", "${ev.amount.to_i64()}").replace("{count}", "${ev.count}").replace("{viewers}", "${ev.count}").replace("{months}", "${ev.months}")
             ev.text = rendered
         }
     }
@@ -4423,6 +4461,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             }
             toast(mut s, detail, !ok)
         }
+        .PathPicked { target, path } => apply_path_picked(mut s, target, path)
         .Toast { msg, is_err } => toast(mut s, msg, is_err)
     }
 }
@@ -4495,6 +4534,9 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 s.show_template_help = false
             } else if (any_dropdown_open(s)) {
                 close_all_dds(mut s)
+            } else if (s.active_tab == .Settings && !s.settings_search.trim().is_empty()) {
+                s.settings_search = ""
+                s.settings_search_selected_idx = 0u64
             } else if (s.session.queue.panicked) {
                 s.session.clear_panic()
                 toast(mut s, "Panic cleared.", false)
@@ -4852,21 +4894,18 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.editing_viewer_idx = .Some(s.viewers.len() - 1)
         }
         .OpenPlatformSettings(pi) => {
-            let target_sec: SettingsSection = if (pi < s.platforms.len()) {
+            if (pi < s.platforms.len()) {
                 s.selected_platform_idx = pi
-                settings_section_for_platform_id(s.platforms[pi].id)
-            } else {
-                .Twitch
             }
             s.active_plugin_tab_id = ""
             s.active_tab = .Settings
-            s.settings_sec = target_sec
+            s.settings_sec = .Platforms
             s.show_quick_jump = false
         }
         .PickPlatformSubpage(pi) => {
             if (pi < s.platforms.len()) {
                 s.selected_platform_idx = pi
-                s.settings_sec = settings_section_for_platform_id(s.platforms[pi].id)
+                s.settings_sec = .Platforms
             }
         }
         .SetPlatformReadMode(pi, mode_idx) => {
@@ -5486,7 +5525,86 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 emit_cmd(mut s, .ImportSbFile(s.sb_file_path.trim()))
             }
         }
-        .SetSettingsSearch(q) => s.settings_search = q
+        .SetSettingsSearch(q) => {
+            s.settings_search = q
+            s.settings_search_selected_idx = 0u64
+        }
+        .SelectSettingsGeneralSubTab(idx) => { close_all_dds(mut s); s.settings_general_sub_tab = idx % 2u64 }
+        .SelectSettingsAudioSubTab(idx) => { close_all_dds(mut s); s.settings_audio_sub_tab = idx % 3u64 }
+        .SelectSettingsTtsSubTab(idx) => { close_all_dds(mut s); s.settings_tts_sub_tab = idx % 6u64 }
+        .SelectSettingsTtsPlatform(pi) => { if (pi < 4u64) { s.settings_tts_platform_idx = pi } }
+        .SelectSettingsAlertsScope(idx) => { if (idx < 5u64) { s.settings_alerts_scope_idx = idx } }
+        .SelectSettingsSpeechSubTab(idx) => { close_all_dds(mut s); s.settings_speech_sub_tab = idx % 3u64 }
+        .SelectSettingsRulesSubTab(idx) => { close_all_dds(mut s); s.settings_rules_sub_tab = idx % 4u64 }
+        .SelectSettingsRulesScope(idx) => { if (idx < 5u64) { s.settings_rules_scope_idx = idx } }
+        .SelectSettingsTranslationSubTab(idx) => { close_all_dds(mut s); s.settings_translation_sub_tab = idx % 2u64 }
+        .ToggleTranslationProviderExpand(pid) => {
+            s.settings_translation_expanded_provider = if (s.settings_translation_expanded_provider == pid) { "" } else { pid }
+        }
+        .SelectSettingsObsSubTab(idx) => { close_all_dds(mut s); s.settings_obs_sub_tab = idx % 3u64 }
+        .JumpToSettings { sec, sub_tab, scope_idx } => {
+            close_all_dds(mut s)
+            s.show_quick_jump = false
+            s.active_plugin_tab_id = ""
+            s.active_tab = .Settings
+            s.settings_sec = sec
+            s.settings_search = ""
+            s.settings_search_selected_idx = 0u64
+            match (sec) {
+                .General => s.settings_general_sub_tab = sub_tab % 2u64
+                .LogsBackups => s.settings_logs_sub_tab = sub_tab % 2u64
+                .AudioDevices => s.settings_audio_sub_tab = sub_tab % 3u64
+                .TextToSpeech => {
+                    s.settings_tts_sub_tab = sub_tab % 6u64
+                    if (scope_idx is .Some(si)) {
+                        if (si < 4u64) {
+                            s.settings_tts_platform_idx = si
+                            if (s.settings_tts_sub_tab == 2u64) {
+                                s.settings_alerts_scope_idx = si + 1u64
+                            }
+                        }
+                    }
+                }
+                .SpeechRecognition => s.settings_speech_sub_tab = sub_tab % 3u64
+                .RulesSafety => {
+                    s.settings_rules_sub_tab = sub_tab % 4u64
+                    if (scope_idx is .Some(si)) {
+                        if (si < 5u64) { s.settings_rules_scope_idx = si }
+                    }
+                }
+                .Translation => s.settings_translation_sub_tab = sub_tab % 2u64
+                .Platforms => {
+                    if (scope_idx is .Some(si)) {
+                        if (si < s.platforms.len()) { s.selected_platform_idx = si }
+                    }
+                }
+                .ObsOverlays => s.settings_obs_sub_tab = sub_tab % 3u64
+                _ => ()
+            }
+        }
+        .SubmitSettingsSearch => {
+            let matches = search_settings_entries_for_state(s, s.settings_search)
+            if (matches.len() > 0u64) {
+                let idx = std.num.min<u64>(s.settings_search_selected_idx, matches.len() - 1u64)
+                let e = matches[idx].clone()
+                apply_msg(mut s, .JumpToSettings { sec: e.sec, sub_tab: e.sub_tab, scope_idx: e.scope_idx }, mut cmds)
+            }
+        }
+        .ResetPlatformRulesOverrides(pi) => {
+            if (pi < s.platforms.len()) {
+                s.platforms[pi].overrides = tc_config.GoPlatformOverrides {}
+                s.platforms[pi].speak_names_mode = "global"
+                s.platforms[pi].speak_emotes_mode = "global"
+                s.platforms[pi].speak_platform_mode = "global"
+                s.platforms[pi].default_voice = ""
+                s.platforms[pi].speed_override = 0.0
+                s.platforms[pi].pitch_override = 0.0
+                s.go_platforms_dirty = true
+                sync_platform_rules_to_session(mut s)
+                mark_dirty(mut s)
+                toast(mut s, "Reset ${s.platforms[pi].label} overrides to Global defaults.", false)
+            }
+        }
         .ToggleSpeakNames => s.session.config.base.global_chat_rules.speak_names = !s.session.config.base.global_chat_rules.speak_names
         .ToggleSpeakEmotes => s.session.config.base.global_chat_rules.speak_emotes = !s.session.config.base.global_chat_rules.speak_emotes
         .ToggleSpeakPlatform => s.session.config.base.global_chat_rules.speak_platform_name = !s.session.config.base.global_chat_rules.speak_platform_name
@@ -6008,6 +6126,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.unified_overlay_height = nh
             s.unified_w_input = "${nw}"
             s.unified_h_input = "${nh}"
+            s.go_unified_layout_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Unified canvas set to ${nw}x${nh}.", false)
         }
@@ -6018,6 +6137,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.unified_w_input = "1920"
             s.unified_h_input = "1080"
             s.unified_layout = tc_ws.default_unified_layout(s.plugin_overlay_widgets.view_of())
+            s.go_unified_layout_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Reset Unified Canvas layout to 1920x1080 default.", false)
         }
@@ -6033,12 +6153,14 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 s.stage_drag_key = ""
                 s.stage_snapped_cx = false
                 s.stage_snapped_cy = false
+                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
         .SelectOverlayLayer(k) => s.stage_selected_key = k
         .MoveOverlayLayerZ { key, delta } => {
             move_overlay_layer_z(mut s, key, delta)
+            s.go_unified_layout_dirty = true
             mark_dirty(mut s)
         }
         .ToggleOverlayLayerVisible(k) => {
@@ -6046,6 +6168,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let next = r.to_owned()
                 next.visible = !next.visible
                 s.unified_layout.insert(k, next)
+                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -6054,6 +6177,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let next = r.to_owned()
                 next.scale = std.num.clamp<i64>(std.f64.round(scale.to_f64()).to_i64(), 50, 200)
                 s.unified_layout.insert(key, next)
+                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -6067,6 +6191,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 next.x = tc_ws.clamp_f64_safe(next.x, 0.0, 100.0 - next.w)
                 next.y = tc_ws.clamp_f64_safe(next.y, 0.0, 100.0 - next.h)
                 s.unified_layout.insert(key, next)
+                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -6079,6 +6204,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 else if (field == "w") { next.w = tc_ws.clamp_f64_safe(fv, 10.0, 100.0 - next.x) }
                 else if (field == "h") { next.h = tc_ws.clamp_f64_safe(fv, 8.0, 100.0 - next.y) }
                 s.unified_layout.insert(key, next)
+                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -6094,21 +6220,25 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .SetOverlayStyleColor { field, hex } => {
             apply_overlay_style_color(mut s, field, hex)
+            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
         }
         .SetOverlayStyleNum { field, val } => {
             apply_overlay_style_num(mut s, field, val.to_f64())
+            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
         }
         .ToggleOverlayStyleBool(field) => {
             if (field != "noop") {
                 apply_overlay_style_bool(mut s, field)
+                s.go_overlay_styles_dirty = true
                 mark_dirty(mut s)
             }
         }
         .SetOverlayStyleEnum { field, val } => {
             apply_overlay_style_enum(mut s, field, val)
             s.overlay_dd_open = ""
+            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
         }
         .ResetGlobalOverlayTheme => {
@@ -6124,11 +6254,13 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.overlay_chat_tts_style.show_card_borders = def.show_card_borders
             s.overlay_chat_tts_style.font_scale = def.font_scale
             s.overlay_chat_tts_style.card_radius = def.card_radius
+            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Reset Global Overlay Theme to Obsidian Slate default.", false)
         }
         .ResetSubtitlesOverlayStyle => {
             s.overlay_subtitles_style = tc_ws.SubtitlesOverlayStyle {}
+            s.go_overlay_styles_dirty = true
             mark_dirty(mut s)
             toast(mut s, "Reset Voice Subtitles Style to default.", false)
         }
@@ -6946,6 +7078,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 let _ = s.layer_coord_inputs.remove("${key}:y")
                 let _ = s.layer_coord_inputs.remove("${key}:w")
                 let _ = s.layer_coord_inputs.remove("${key}:h")
+                s.go_unified_layout_dirty = true
                 mark_dirty(mut s)
             }
         }
@@ -8707,6 +8840,7 @@ fn move_overlay_layer_z(mut s: DesktopState, key: str, delta: i64) {
 }
 
 fn apply_overlay_style_color(mut s: DesktopState, field: str, hex: str) {
+    s.go_overlay_styles_dirty = true
     let hx = hex.clone()
     if (field == "bg_color") { s.overlay_chat_tts_style.bg_color = hx }
     else if (field == "paid_bg_color") { s.overlay_chat_tts_style.paid_bg_color = hx }
@@ -8762,6 +8896,7 @@ fn apply_overlay_style_color(mut s: DesktopState, field: str, hex: str) {
 }
 
 fn apply_overlay_style_num(mut s: DesktopState, field: str, val: f64) {
+    s.go_overlay_styles_dirty = true
     if (field == "bg_opacity") { s.overlay_chat_tts_style.bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
     else if (field == "paid_bg_opacity") { s.overlay_chat_tts_style.paid_bg_opacity = tc_ws.clamp_f64_safe(val, 0.0, 100.0) }
     else if (field == "font_scale") { s.overlay_chat_tts_style.font_scale = tc_ws.clamp_f64_safe(val, 70.0, 200.0) }
@@ -8782,6 +8917,7 @@ fn apply_overlay_style_num(mut s: DesktopState, field: str, val: f64) {
 }
 
 fn apply_overlay_style_bool(mut s: DesktopState, field: str) {
+    s.go_overlay_styles_dirty = true
     if (field == "show_card_borders") { s.overlay_chat_tts_style.show_card_borders = !s.overlay_chat_tts_style.show_card_borders }
     else if (field == "show_user_avatars") { s.overlay_chat_tts_style.show_user_avatars = !s.overlay_chat_tts_style.show_user_avatars }
     else if (field == "use_user_name_colors") { s.overlay_chat_tts_style.use_user_name_colors = !s.overlay_chat_tts_style.use_user_name_colors }
@@ -8835,6 +8971,7 @@ fn apply_overlay_style_bool(mut s: DesktopState, field: str) {
 }
 
 fn apply_overlay_style_enum(mut s: DesktopState, field: str, val: str) {
+    s.go_overlay_styles_dirty = true
     let ev = val.clone()
     if (field == "platform_badge_mode") { s.overlay_chat_tts_style.platform_badge_mode = ev }
     else if (field == "sub_partial_mode") { s.overlay_subtitles_style.sub_partial_mode = ev }

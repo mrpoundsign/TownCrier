@@ -1036,3 +1036,82 @@ test "omitempty drops zero scalars on Go structs while preserving plugin arbitra
     assert out.contains("\"approved\": false")
     assert out.contains("\"delay_ms\": 0")
 }
+
+test "global_notifications and notification_overrides round-trip and default empty when absent" {
+    let absent_raw = """
+{
+  "version": 2,
+  "platforms": {
+    "twitch": {
+      "enabled": true,
+      "ever_enabled": true
+    }
+  }
+}
+"""
+    let loaded_absent = match (decode_go_config_lossless(absent_raw)) {
+        .Ok(v) => v
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    assert loaded_absent.config.global_notifications.len() == 0
+    let .Some(tw_absent) = loaded_absent.config.platforms.get_view("twitch") else {
+        assert false
+        return
+    }
+    assert tw_absent.notification_overrides.len() == 0
+
+    let encoded_absent = std.json.encode(loaded_absent.config)
+    assert !encoded_absent.contains("\"global_notifications\"")
+    assert !encoded_absent.contains("\"notification_overrides\"")
+
+    let populated = loaded_absent.config.clone()
+    populated.global_notifications.insert("follow", GoNotificationEventConfig {
+        enabled: true
+        template: "{user} followed globally!"
+        voice: "af_heart"
+        pitch: 1.5f32
+        sound_file: "sounds/follow.wav"
+        threshold: 2.0
+    })
+    let tw_pop = tw_absent.to_owned()
+    tw_pop.notification_overrides = ["follow", "sub"]
+    populated.platforms.insert("twitch", tw_pop)
+
+    let encoded_pop = std.json.encode(populated)
+    assert encoded_pop.contains("\"global_notifications\"")
+    assert encoded_pop.contains("\"notification_overrides\"")
+
+    let rt = match (decode_go_config_lossless(encoded_pop)) {
+        .Ok(v) => v
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    assert rt.config.global_notifications.len() == 1
+    let .Some(gf) = rt.config.global_notifications.get_view("follow") else {
+        assert false
+        return
+    }
+    assert gf.enabled
+    assert gf.template == "{user} followed globally!"
+    assert gf.voice == "af_heart"
+    assert gf.pitch == 1.5f32
+    assert gf.sound_file == "sounds/follow.wav"
+    assert gf.threshold == 2.0
+
+    let .Some(tw_rt) = rt.config.platforms.get_view("twitch") else {
+        assert false
+        return
+    }
+    assert tw_rt.notification_overrides == ["follow", "sub"]
+
+    let merged_pop = encode_go_config_merged(populated, loaded_absent.raw_json, true)
+    assert merged_pop.contains("\"global_notifications\"")
+    assert merged_pop.contains("{user} followed globally!")
+    assert merged_pop.contains("\"notification_overrides\"")
+    assert merged_pop.contains("\"sub\"")
+}

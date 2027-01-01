@@ -59,6 +59,7 @@ int32_t tc_win_single_instance_mutex_name(const char *config_dir, uint8_t *dst, 
 #include <windows.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <shlobj.h>
 
 #define TC_TRAY_UID 1001
 #define TC_TRAY_MSG (WM_APP + 41)
@@ -601,6 +602,111 @@ int32_t tc_win_save_file_dialog(const char *default_name, const char *mime_type,
     return 1;
 }
 
+int32_t tc_win_open_file_dialog(const char *title, const char *filter_kind, uint8_t *out_path, int32_t out_cap) {
+    if (!out_path || out_cap <= 1) return -1;
+    out_path[0] = 0;
+
+    WCHAR title_buf[256];
+    const WCHAR *wtitle = NULL;
+    if (title && title[0]) {
+        int tlen = MultiByteToWideChar(CP_UTF8, 0, title, -1, title_buf, (int)(sizeof(title_buf) / sizeof(WCHAR)) - 1);
+        if (tlen > 0) {
+            title_buf[(sizeof(title_buf) / sizeof(WCHAR)) - 1] = L'\0';
+            wtitle = title_buf;
+        }
+    }
+
+    const WCHAR *filter = L"All Files (*.*)\0*.*\0";
+    if (filter_kind && filter_kind[0]) {
+        if (strcmp(filter_kind, "audio") == 0) {
+            filter = L"Audio Files (*.wav;*.mp3;*.ogg;*.flac)\0*.wav;*.mp3;*.ogg;*.flac\0All Files (*.*)\0*.*\0";
+        } else if (strcmp(filter_kind, "backup") == 0) {
+            filter = L"Backup & Config (*.zip;*.json)\0*.zip;*.json\0All Files (*.*)\0*.*\0";
+        } else if (strcmp(filter_kind, "db") == 0) {
+            filter = L"SQLite Database (*.db;*.sqlite;*.sqlite3)\0*.db;*.sqlite;*.sqlite3\0All Files (*.*)\0*.*\0";
+        }
+    }
+
+    WCHAR file_buf[4096];
+    memset(file_buf, 0, sizeof(file_buf));
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = find_tc_window();
+    ofn.lpstrFilter = filter;
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = (DWORD)(sizeof(file_buf) / sizeof(WCHAR));
+    ofn.lpstrTitle = wtitle;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!GetOpenFileNameW(&ofn)) {
+        DWORD err = CommDlgExtendedError();
+        return (err == 0) ? 0 : -1;
+    }
+
+    int written = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, (char *)out_path, out_cap, NULL, NULL);
+    if (written <= 0) {
+        out_path[0] = 0;
+        return -1;
+    }
+    out_path[out_cap - 1] = 0;
+    return 1;
+}
+
+int32_t tc_win_pick_folder_dialog(const char *title, uint8_t *out_path, int32_t out_cap) {
+    if (!out_path || out_cap <= 1) return -1;
+    out_path[0] = 0;
+
+    WCHAR title_buf[256];
+    const WCHAR *wtitle = NULL;
+    if (title && title[0]) {
+        int tlen = MultiByteToWideChar(CP_UTF8, 0, title, -1, title_buf, (int)(sizeof(title_buf) / sizeof(WCHAR)) - 1);
+        if (tlen > 0) {
+            title_buf[(sizeof(title_buf) / sizeof(WCHAR)) - 1] = L'\0';
+            wtitle = title_buf;
+        }
+    }
+
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int need_uninit = (hr == S_OK || hr == S_FALSE);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        return -1;
+    }
+
+    BROWSEINFOW bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.hwndOwner = find_tc_window();
+    bi.lpszTitle = wtitle;
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) {
+        if (need_uninit) CoUninitialize();
+        return 0;
+    }
+
+    WCHAR wpath[MAX_PATH];
+    memset(wpath, 0, sizeof(wpath));
+    BOOL ok = SHGetPathFromIDListW(pidl, wpath);
+    CoTaskMemFree(pidl);
+    if (need_uninit) CoUninitialize();
+
+    if (!ok) {
+        out_path[0] = 0;
+        return -1;
+    }
+
+    int written = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, (char *)out_path, out_cap, NULL, NULL);
+    if (written <= 0) {
+        out_path[0] = 0;
+        return -1;
+    }
+    out_path[out_cap - 1] = 0;
+    return 1;
+}
+
 #else
 static int32_t g_stub_keep_in_tray = 0;
 static int32_t g_stub_allow_close = 0;
@@ -631,6 +737,14 @@ int32_t tc_win_open_url(const char *utf8, int32_t len) { (void)utf8; (void)len; 
 int32_t tc_win_launch_self(const char *args_utf8, int32_t len) { (void)args_utf8; (void)len; return 0; }
 int32_t tc_win_save_file_dialog(const char *default_name, const char *mime_type, uint8_t *out_path, int32_t out_cap) {
     (void)default_name; (void)mime_type; (void)out_path; (void)out_cap;
+    return -2;
+}
+int32_t tc_win_open_file_dialog(const char *title, const char *filter_kind, uint8_t *out_path, int32_t out_cap) {
+    (void)title; (void)filter_kind; (void)out_path; (void)out_cap;
+    return -2;
+}
+int32_t tc_win_pick_folder_dialog(const char *title, uint8_t *out_path, int32_t out_cap) {
+    (void)title; (void)out_path; (void)out_cap;
     return -2;
 }
 #endif

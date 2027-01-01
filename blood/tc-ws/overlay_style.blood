@@ -699,7 +699,7 @@ struct UnifiedLayoutEnvelope {
 }
 
 pub fn marshal_unified_layout_json(layout: Map<str, UnifiedWidgetLayout>) -> str {
-    std.json.encode(UnifiedLayoutEnvelope { items: layout.clone() })
+    std.json.encode(layout.clone())
 }
 
 pub fn parse_unified_layout_json(layout_json: str, plugin_widgets: [PluginOverlayWidget]) -> Map<str, UnifiedWidgetLayout> {
@@ -707,26 +707,469 @@ pub fn parse_unified_layout_json(layout_json: str, plugin_widgets: [PluginOverla
     if (trimmed.is_empty()) {
         return default_unified_layout(plugin_widgets)
     }
-    let parsed_opt: Option<UnifiedLayoutEnvelope> = try {
-        .Some(std.json.decode<UnifiedLayoutEnvelope>(trimmed)?)
+    // (a) Try Go bare-map format: {"tts": {...}, "chat": {...}, "subtitles": {...}}
+    let bare_opt: Option<Map<str, UnifiedWidgetLayout>> = try {
+        .Some(std.json.decode<Map<str, UnifiedWidgetLayout>>(trimmed)?)
     } catch {
         _ => .None
     }
-    match (parsed_opt) {
-        .Some(env) => normalize_unified_layout(env.items, plugin_widgets)
-        .None => {
-            // Fallback for bare Map<str, UnifiedWidgetLayout> JSON
-            let bare_opt: Option<Map<str, UnifiedWidgetLayout>> = try {
-                .Some(std.json.decode<Map<str, UnifiedWidgetLayout>>(trimmed)?)
-            } catch {
-                _ => .None
-            }
-            match (bare_opt) {
-                .Some(m) => normalize_unified_layout(m, plugin_widgets)
-                .None => default_unified_layout(plugin_widgets)
-            }
+    if (bare_opt is .Some(m)) {
+        let is_legacy_only = m.len() == 1u64 && (m.get_view("items") is .Some(_))
+        if (m.len() > 0u64 && !is_legacy_only) {
+            return normalize_unified_layout(m, plugin_widgets)
         }
     }
+    // (b) Fallback for legacy Blood envelope: {"items": {...}}
+    let has_items_obj = try {
+        let doc = std.json.Value.parse(trimmed)?
+        doc.get("items")?.is_object()
+    } catch {
+        _ => false
+    }
+    if (has_items_obj) {
+        let env_opt: Option<UnifiedLayoutEnvelope> = try {
+            .Some(std.json.decode<UnifiedLayoutEnvelope>(trimmed)?)
+        } catch {
+            _ => .None
+        }
+        if (env_opt is .Some(env)) {
+            return normalize_unified_layout(env.items, plugin_widgets)
+        }
+    }
+    // (c) Default layout on blank/empty/invalid JSON
+    default_unified_layout(plugin_widgets)
+}
+
+// =========================================================================
+// Go-compatible camelCase JSON codec for overlay_style_json (internal/ws/overlay_style.go)
+// Encodes exact Go camelCase tags; decodes camelCase with snake_case fallback.
+// =========================================================================
+
+fn jw_f64(mut w: std.json.Writer, key: str, v: f64) {
+    w.key(key)
+    let _ = try { w.raw(std.json.encode(v))? } catch { _ => w.null() }
+}
+
+fn jw_i64(mut w: std.json.Writer, key: str, v: i64) {
+    w.key(key)
+    let _ = try { w.raw(std.json.encode(v))? } catch { _ => w.null() }
+}
+
+fn jw_str(mut w: std.json.Writer, key: str, v: str) {
+    w.key(key)
+    w.str(v)
+}
+
+fn jw_bool(mut w: std.json.Writer, key: str, v: bool) {
+    w.key(key)
+    w.bool(v)
+}
+
+fn write_overlay_color_override_go_json(mut w: std.json.Writer, ov: OverlayColorOverride) {
+    w.begin_object()
+    jw_bool(mut w, "enabled", ov.enabled)
+    if (!ov.bg_color.is_empty()) { jw_str(mut w, "bgColor", ov.bg_color) }
+    jw_f64(mut w, "bgOpacity", ov.bg_opacity)
+    if (!ov.paid_bg_color.is_empty()) { jw_str(mut w, "paidBgColor", ov.paid_bg_color) }
+    jw_f64(mut w, "paidBgOpacity", ov.paid_bg_opacity)
+    if (!ov.border_color.is_empty()) { jw_str(mut w, "borderColor", ov.border_color) }
+    if (!ov.name_color.is_empty()) { jw_str(mut w, "nameColor", ov.name_color) }
+    if (!ov.text_color.is_empty()) { jw_str(mut w, "textColor", ov.text_color) }
+    if (!ov.trans_color.is_empty()) { jw_str(mut w, "transColor", ov.trans_color) }
+    jw_bool(mut w, "showCardBorders", ov.show_card_borders)
+    if (ov.font_scale != 0.0) { jw_f64(mut w, "fontScale", ov.font_scale) }
+    jw_f64(mut w, "cardRadius", ov.card_radius)
+    w.end_object()
+}
+
+pub fn marshal_chat_tts_overlay_style_json(s: ChatTTSOverlayStyle) -> str {
+    let w = std.json.Writer.new()
+    let badge_mode = normalize_platform_badge_mode(s.platform_badge_mode)
+    w.begin_object()
+    jw_str(mut w, "bgColor", s.bg_color)
+    jw_f64(mut w, "bgOpacity", s.bg_opacity)
+    jw_str(mut w, "paidBgColor", s.paid_bg_color)
+    jw_f64(mut w, "paidBgOpacity", s.paid_bg_opacity)
+    jw_str(mut w, "borderColor", s.border_color)
+    jw_str(mut w, "nameColor", s.name_color)
+    jw_str(mut w, "textColor", s.text_color)
+    jw_str(mut w, "transColor", s.trans_color)
+    jw_bool(mut w, "showPlatformTag", badge_mode != "off")
+    jw_str(mut w, "platformBadgeMode", badge_mode)
+    jw_bool(mut w, "showUserAvatars", s.show_user_avatars)
+    jw_bool(mut w, "useUserNameColors", s.use_user_name_colors)
+    jw_bool(mut w, "platformNameColors", s.platform_name_colors)
+    jw_bool(mut w, "platformRowColors", s.platform_row_colors)
+    if (!s.platform_bg_twitch.is_empty()) { jw_str(mut w, "platformBgTwitch", s.platform_bg_twitch) }
+    if (!s.platform_bg_youtube.is_empty()) { jw_str(mut w, "platformBgYouTube", s.platform_bg_youtube) }
+    if (!s.platform_bg_kick.is_empty()) { jw_str(mut w, "platformBgKick", s.platform_bg_kick) }
+    if (!s.platform_bg_tiktok.is_empty()) { jw_str(mut w, "platformBgTikTok", s.platform_bg_tiktok) }
+    jw_bool(mut w, "eventTypeColors", s.event_type_colors)
+    if (!s.event_color_positive.is_empty()) { jw_str(mut w, "eventColorPositive", s.event_color_positive) }
+    if (!s.event_color_actionable.is_empty()) { jw_str(mut w, "eventColorActionable", s.event_color_actionable) }
+    if (!s.event_color_mod.is_empty()) { jw_str(mut w, "eventColorMod", s.event_color_mod) }
+    if (s.event_colors_by_platform) { jw_bool(mut w, "eventColorsByPlatform", true) }
+    if (s.platform_event_colors.len() > 0u64) {
+        w.key("platformEventColors")
+        w.begin_object()
+        for pk in s.platform_event_colors.keys_view() {
+            if (s.platform_event_colors.get_view(pk) is .Some(cols)) {
+                w.key(pk)
+                w.begin_object()
+                if (!cols.positive.is_empty()) { jw_str(mut w, "positive", cols.positive) }
+                if (!cols.actionable.is_empty()) { jw_str(mut w, "actionable", cols.actionable) }
+                if (!cols.mod_color.is_empty()) { jw_str(mut w, "mod", cols.mod_color) }
+                w.end_object()
+            }
+        }
+        w.end_object()
+    }
+    jw_bool(mut w, "showStatusIcon", s.show_status_icon)
+    jw_bool(mut w, "showOriginalTrans", s.show_original_trans)
+    jw_bool(mut w, "showVoicePill", s.show_voice_pill)
+    jw_bool(mut w, "showCardBorders", s.show_card_borders)
+    jw_f64(mut w, "fontScale", s.font_scale)
+    jw_f64(mut w, "cardRadius", s.card_radius)
+    let def_ov = OverlayColorOverride {}
+    if (s.chat_override.enabled || s.chat_override != def_ov) {
+        w.key("chatOverride")
+        write_overlay_color_override_go_json(mut w, s.chat_override)
+    }
+    if (s.tts_override.enabled || s.tts_override != def_ov) {
+        w.key("ttsOverride")
+        write_overlay_color_override_go_json(mut w, s.tts_override)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn marshal_subtitles_overlay_style_json(s: SubtitlesOverlayStyle) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    jw_bool(mut w, "useGlobalTheme", s.use_global_theme)
+    jw_str(mut w, "subBgColor", s.sub_bg_color)
+    jw_f64(mut w, "subBgOpacity", s.sub_bg_opacity)
+    jw_str(mut w, "subBorderColor", s.sub_border_color)
+    jw_str(mut w, "subBadgeColor", s.sub_badge_color)
+    jw_f64(mut w, "subBadgeOpacity", s.sub_badge_opacity)
+    jw_str(mut w, "subTextColor", s.sub_text_color)
+    jw_str(mut w, "subOrigTextColor", s.sub_orig_text_color)
+    jw_str(mut w, "subDividerColor", s.sub_divider_color)
+    jw_str(mut w, "subPillColor", s.sub_pill_color)
+    jw_bool(mut w, "subShowMicPill", s.sub_show_mic_pill)
+    jw_bool(mut w, "subShowLangBadges", s.sub_show_lang_badges)
+    jw_bool(mut w, "subHighlightOriginal", s.sub_highlight_original)
+    jw_bool(mut w, "subShowDividers", s.sub_show_dividers)
+    jw_bool(mut w, "subShowCardBg", s.sub_show_card_bg)
+    jw_bool(mut w, "subShowCardBorders", s.sub_show_card_borders)
+    jw_bool(mut w, "subTextOutline", s.sub_text_outline)
+    jw_str(mut w, "subOutlineColor", s.sub_outline_color)
+    jw_f64(mut w, "subOutlineWidth", s.sub_outline_width)
+    jw_f64(mut w, "subFontScale", s.sub_font_scale)
+    jw_f64(mut w, "subCardRadius", s.sub_card_radius)
+    jw_str(mut w, "subPartialMode", s.sub_partial_mode)
+    jw_str(mut w, "subTextAlign", s.sub_text_align)
+    jw_str(mut w, "subOverflowMode", s.sub_overflow_mode)
+    jw_str(mut w, "subOverflowDir", s.sub_overflow_dir)
+    jw_bool(mut w, "subEdgeFade", s.sub_edge_fade)
+    jw_i64(mut w, "subMaxLines", s.sub_max_lines)
+    w.end_object()
+    w.finish()
+}
+
+fn jv_has_key(doc: std.json.Value, key: str) -> bool {
+    try {
+        let _ = doc.get(key)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn jv_str(doc: std.json.Value, camel: str, snake: str, fallback: str) -> str {
+    let c_opt: Option<str> = try {
+        let v = doc.get(camel)?
+        match (v.as_str_view()) {
+            .Some(sv) => .Some(sv.to_owned())
+            .None => .None
+        }
+    } catch { _ => .None }
+    if (c_opt is .Some(cs)) { return cs }
+    if (!snake.is_empty() && snake != camel) {
+        let s_opt: Option<str> = try {
+            let v = doc.get(snake)?
+            match (v.as_str_view()) {
+                .Some(sv) => .Some(sv.to_owned())
+                .None => .None
+            }
+        } catch { _ => .None }
+        if (s_opt is .Some(ss)) { return ss }
+    }
+    fallback.clone()
+}
+
+fn jv_bool(doc: std.json.Value, camel: str, snake: str, fallback: bool) -> bool {
+    let c_opt: Option<bool> = try {
+        let v = doc.get(camel)?
+        v.as_bool()
+    } catch { _ => .None }
+    if (c_opt is .Some(cb)) { return cb }
+    if (!snake.is_empty() && snake != camel) {
+        let s_opt: Option<bool> = try {
+            let v = doc.get(snake)?
+            v.as_bool()
+        } catch { _ => .None }
+        if (s_opt is .Some(sb)) { return sb }
+    }
+    fallback
+}
+
+fn jv_f64(doc: std.json.Value, camel: str, snake: str, fallback: f64) -> f64 {
+    let c_opt: Option<f64> = try {
+        let v = doc.get(camel)?
+        v.as_f64()
+    } catch { _ => .None }
+    if (c_opt is .Some(cf)) { return cf }
+    if (!snake.is_empty() && snake != camel) {
+        let s_opt: Option<f64> = try {
+            let v = doc.get(snake)?
+            v.as_f64()
+        } catch { _ => .None }
+        if (s_opt is .Some(sf)) { return sf }
+    }
+    fallback
+}
+
+fn jv_i64(doc: std.json.Value, camel: str, snake: str, fallback: i64) -> i64 {
+    let c_opt: Option<i64> = try {
+        let v = doc.get(camel)?
+        match (v.as_i64()) {
+            .Some(i) => .Some(i)
+            .None => match (v.as_f64()) {
+                .Some(f) => .Some(std.f64.round(f).to_i64())
+                .None => .None
+            }
+        }
+    } catch { _ => .None }
+    if (c_opt is .Some(ci)) { return ci }
+    if (!snake.is_empty() && snake != camel) {
+        let s_opt: Option<i64> = try {
+            let v = doc.get(snake)?
+            match (v.as_i64()) {
+                .Some(i) => .Some(i)
+                .None => match (v.as_f64()) {
+                    .Some(f) => .Some(std.f64.round(f).to_i64())
+                    .None => .None
+                }
+            }
+        } catch { _ => .None }
+        if (s_opt is .Some(si)) { return si }
+    }
+    fallback
+}
+
+fn parse_overlay_color_override_jv(v: std.json.Value, base: OverlayColorOverride) -> OverlayColorOverride {
+    if (!v.is_object()) {
+        return base.clone()
+    }
+    OverlayColorOverride {
+        enabled: jv_bool(v, "enabled", "enabled", base.enabled)
+        bg_color: jv_str(v, "bgColor", "bg_color", base.bg_color)
+        bg_opacity: jv_f64(v, "bgOpacity", "bg_opacity", base.bg_opacity)
+        paid_bg_color: jv_str(v, "paidBgColor", "paid_bg_color", base.paid_bg_color)
+        paid_bg_opacity: jv_f64(v, "paidBgOpacity", "paid_bg_opacity", base.paid_bg_opacity)
+        border_color: jv_str(v, "borderColor", "border_color", base.border_color)
+        name_color: jv_str(v, "nameColor", "name_color", base.name_color)
+        text_color: jv_str(v, "textColor", "text_color", base.text_color)
+        trans_color: jv_str(v, "transColor", "trans_color", base.trans_color)
+        show_card_borders: jv_bool(v, "showCardBorders", "show_card_borders", base.show_card_borders)
+        font_scale: jv_f64(v, "fontScale", "font_scale", base.font_scale)
+        card_radius: jv_f64(v, "cardRadius", "card_radius", base.card_radius)
+    }
+}
+
+fn parse_platform_event_colors_map_jv(v: std.json.Value) -> Map<str, PlatformEventColors> {
+    let out: Map<str, PlatformEventColors> = Map.new()
+    match (v) {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let plat = std.text.ascii_lower_str(keys.get(i).trim())
+                if (plat.is_empty()) { continue }
+                let ev = values.get(i)
+                if (!ev.is_object()) { continue }
+                out.insert(plat, PlatformEventColors {
+                    positive: jv_str(ev, "positive", "positive", "#34d399")
+                    actionable: jv_str(ev, "actionable", "actionable", "#f59e0b")
+                    mod_color: jv_str(ev, "mod", "mod_color", "#ef4444")
+                })
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+pub fn parse_chat_tts_overlay_style_json(style_json: str) -> ChatTTSOverlayStyle {
+    let def = ChatTTSOverlayStyle {}
+    let trimmed = style_json.trim()
+    if (trimmed.is_empty()) {
+        return def
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(doc) = doc_opt else { return def }
+    if (!doc.is_object()) {
+        return def
+    }
+    let out = def.clone()
+    out.bg_color = jv_str(doc, "bgColor", "bg_color", out.bg_color)
+    out.bg_opacity = jv_f64(doc, "bgOpacity", "bg_opacity", out.bg_opacity)
+    out.paid_bg_color = jv_str(doc, "paidBgColor", "paid_bg_color", out.paid_bg_color)
+    out.paid_bg_opacity = jv_f64(doc, "paidBgOpacity", "paid_bg_opacity", out.paid_bg_opacity)
+    out.border_color = jv_str(doc, "borderColor", "border_color", out.border_color)
+    out.name_color = jv_str(doc, "nameColor", "name_color", out.name_color)
+    out.text_color = jv_str(doc, "textColor", "text_color", out.text_color)
+    out.trans_color = jv_str(doc, "transColor", "trans_color", out.trans_color)
+    let has_badge_mode = jv_has_key(doc, "platformBadgeMode") || jv_has_key(doc, "platform_badge_mode")
+    if (has_badge_mode) {
+        out.platform_badge_mode = normalize_platform_badge_mode(jv_str(doc, "platformBadgeMode", "platform_badge_mode", out.platform_badge_mode))
+    } else if (jv_has_key(doc, "showPlatformTag") && !jv_bool(doc, "showPlatformTag", "show_platform_tag", true)) {
+        out.platform_badge_mode = "off"
+    }
+    out.show_user_avatars = jv_bool(doc, "showUserAvatars", "show_user_avatars", out.show_user_avatars)
+    out.use_user_name_colors = jv_bool(doc, "useUserNameColors", "use_user_name_colors", out.use_user_name_colors)
+    out.platform_name_colors = jv_bool(doc, "platformNameColors", "platform_name_colors", out.platform_name_colors)
+    out.platform_row_colors = jv_bool(doc, "platformRowColors", "platform_row_colors", out.platform_row_colors)
+    out.platform_bg_twitch = jv_str(doc, "platformBgTwitch", "platform_bg_twitch", out.platform_bg_twitch)
+    out.platform_bg_youtube = jv_str(doc, "platformBgYouTube", "platform_bg_youtube", out.platform_bg_youtube)
+    out.platform_bg_kick = jv_str(doc, "platformBgKick", "platform_bg_kick", out.platform_bg_kick)
+    out.platform_bg_tiktok = jv_str(doc, "platformBgTikTok", "platform_bg_tiktok", out.platform_bg_tiktok)
+    out.event_type_colors = jv_bool(doc, "eventTypeColors", "event_type_colors", out.event_type_colors)
+    out.event_color_positive = jv_str(doc, "eventColorPositive", "event_color_positive", out.event_color_positive)
+    out.event_color_actionable = jv_str(doc, "eventColorActionable", "event_color_actionable", out.event_color_actionable)
+    out.event_color_mod = jv_str(doc, "eventColorMod", "event_color_mod", out.event_color_mod)
+    out.event_colors_by_platform = jv_bool(doc, "eventColorsByPlatform", "event_colors_by_platform", out.event_colors_by_platform)
+    let pec_opt: Option<Map<str, PlatformEventColors>> = try {
+        let v = doc.get("platformEventColors")?
+        .Some(parse_platform_event_colors_map_jv(v))
+    } catch { _ => .None }
+    match (pec_opt) {
+        .Some(m) => out.platform_event_colors = m
+        .None => {
+            let pec_sn_opt: Option<Map<str, PlatformEventColors>> = try {
+                let v = doc.get("platform_event_colors")?
+                .Some(parse_platform_event_colors_map_jv(v))
+            } catch { _ => .None }
+            if (pec_sn_opt is .Some(m2)) { out.platform_event_colors = m2 }
+        }
+    }
+    out.show_status_icon = jv_bool(doc, "showStatusIcon", "show_status_icon", out.show_status_icon)
+    out.show_original_trans = jv_bool(doc, "showOriginalTrans", "show_original_trans", out.show_original_trans)
+    out.show_voice_pill = jv_bool(doc, "showVoicePill", "show_voice_pill", out.show_voice_pill)
+    out.show_card_borders = jv_bool(doc, "showCardBorders", "show_card_borders", out.show_card_borders)
+    out.font_scale = jv_f64(doc, "fontScale", "font_scale", out.font_scale)
+    out.card_radius = jv_f64(doc, "cardRadius", "card_radius", out.card_radius)
+
+    let ov_base = default_override_from_global(out)
+    let chat_ov_opt: Option<OverlayColorOverride> = try {
+        let v = doc.get("chatOverride")?
+        .Some(parse_overlay_color_override_jv(v, ov_base.clone()))
+    } catch { _ => .None }
+    match (chat_ov_opt) {
+        .Some(ov) => out.chat_override = ov
+        .None => {
+            let chat_sn_opt: Option<OverlayColorOverride> = try {
+                let v = doc.get("chat_override")?
+                .Some(parse_overlay_color_override_jv(v, ov_base.clone()))
+            } catch { _ => .None }
+            if (chat_sn_opt is .Some(ov2)) { out.chat_override = ov2 }
+        }
+    }
+    let tts_ov_opt: Option<OverlayColorOverride> = try {
+        let v = doc.get("ttsOverride")?
+        .Some(parse_overlay_color_override_jv(v, ov_base.clone()))
+    } catch { _ => .None }
+    match (tts_ov_opt) {
+        .Some(ov) => out.tts_override = ov
+        .None => {
+            let tts_sn_opt: Option<OverlayColorOverride> = try {
+                let v = doc.get("tts_override")?
+                .Some(parse_overlay_color_override_jv(v, ov_base.clone()))
+            } catch { _ => .None }
+            if (tts_sn_opt is .Some(ov2)) { out.tts_override = ov2 }
+        }
+    }
+    out
+}
+
+pub fn parse_subtitles_overlay_style_json(style_json: str) -> SubtitlesOverlayStyle {
+    let def = SubtitlesOverlayStyle {}
+    let trimmed = style_json.trim()
+    if (trimmed.is_empty()) {
+        return def
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(doc) = doc_opt else { return def }
+    if (!doc.is_object()) {
+        return def
+    }
+    let has_any_key = match (doc) {
+        .Object { keys, .. } => keys.len() > 0u64
+        _ => false
+    }
+    if (!has_any_key) {
+        return def
+    }
+    let out = def.clone()
+    let has_use_global = jv_has_key(doc, "useGlobalTheme") || jv_has_key(doc, "use_global_theme")
+    out.use_global_theme = if (has_use_global) {
+        jv_bool(doc, "useGlobalTheme", "use_global_theme", out.use_global_theme)
+    } else {
+        false
+    }
+    out.sub_bg_color = jv_str(doc, "subBgColor", "sub_bg_color", out.sub_bg_color)
+    out.sub_bg_opacity = jv_f64(doc, "subBgOpacity", "sub_bg_opacity", out.sub_bg_opacity)
+    out.sub_border_color = jv_str(doc, "subBorderColor", "sub_border_color", out.sub_border_color)
+    out.sub_badge_color = jv_str(doc, "subBadgeColor", "sub_badge_color", out.sub_badge_color)
+    out.sub_badge_opacity = jv_f64(doc, "subBadgeOpacity", "sub_badge_opacity", out.sub_badge_opacity)
+    out.sub_text_color = jv_str(doc, "subTextColor", "sub_text_color", out.sub_text_color)
+    out.sub_orig_text_color = jv_str(doc, "subOrigTextColor", "sub_orig_text_color", out.sub_orig_text_color)
+    out.sub_divider_color = jv_str(doc, "subDividerColor", "sub_divider_color", out.sub_divider_color)
+    out.sub_pill_color = jv_str(doc, "subPillColor", "sub_pill_color", out.sub_pill_color)
+    out.sub_show_mic_pill = jv_bool(doc, "subShowMicPill", "sub_show_mic_pill", out.sub_show_mic_pill)
+    out.sub_show_lang_badges = jv_bool(doc, "subShowLangBadges", "sub_show_lang_badges", out.sub_show_lang_badges)
+    out.sub_highlight_original = jv_bool(doc, "subHighlightOriginal", "sub_highlight_original", out.sub_highlight_original)
+    out.sub_show_dividers = jv_bool(doc, "subShowDividers", "sub_show_dividers", out.sub_show_dividers)
+    out.sub_show_card_borders = jv_bool(doc, "subShowCardBorders", "sub_show_card_borders", out.sub_show_card_borders)
+    let has_card_bg = jv_has_key(doc, "subShowCardBg") || jv_has_key(doc, "sub_show_card_bg")
+    let has_borders = jv_has_key(doc, "subShowCardBorders") || jv_has_key(doc, "sub_show_card_borders")
+    out.sub_show_card_bg = if (has_card_bg) {
+        jv_bool(doc, "subShowCardBg", "sub_show_card_bg", out.sub_show_card_bg)
+    } else if (has_borders) {
+        out.sub_show_card_borders
+    } else {
+        out.sub_show_card_bg
+    }
+    out.sub_text_outline = jv_bool(doc, "subTextOutline", "sub_text_outline", out.sub_text_outline)
+    out.sub_outline_color = jv_str(doc, "subOutlineColor", "sub_outline_color", out.sub_outline_color)
+    out.sub_outline_width = jv_f64(doc, "subOutlineWidth", "sub_outline_width", out.sub_outline_width)
+    out.sub_font_scale = jv_f64(doc, "subFontScale", "sub_font_scale", out.sub_font_scale)
+    out.sub_card_radius = jv_f64(doc, "subCardRadius", "sub_card_radius", out.sub_card_radius)
+    out.sub_partial_mode = jv_str(doc, "subPartialMode", "sub_partial_mode", out.sub_partial_mode)
+    out.sub_text_align = jv_str(doc, "subTextAlign", "sub_text_align", out.sub_text_align)
+    out.sub_overflow_mode = jv_str(doc, "subOverflowMode", "sub_overflow_mode", out.sub_overflow_mode)
+    out.sub_overflow_dir = jv_str(doc, "subOverflowDir", "sub_overflow_dir", out.sub_overflow_dir)
+    out.sub_edge_fade = jv_bool(doc, "subEdgeFade", "sub_edge_fade", out.sub_edge_fade)
+    out.sub_max_lines = jv_i64(doc, "subMaxLines", "sub_max_lines", out.sub_max_lines)
+    out
 }
 
 test "overlay style css generators, overrides, platform rows, and event colors" {
@@ -823,10 +1266,150 @@ test "unified layout defaults, normalization, clamping, and JSON round-trip" {
     assert chat_r.x == 70.0 && chat_r.y == 60.0 && chat_r.z == 999 && chat_r.scale == 50
 
     let enc = marshal_unified_layout_json(norm)
+    assert !enc.contains("\"items\"")
     let dec = parse_unified_layout_json(enc, [pw])
     assert dec.len() == 4u64
     let .Some(p_r) = dec.get_view("plugin:com.demo.bar:meter") else { assert false; return }
     assert p_r.w == 25.0 && p_r.z == 4
+
+    // (a) Go bare-map JSON round-trips preserving exact coordinates
+    let go_json = "{\"tts\":{\"x\":10,\"y\":12,\"w\":40,\"h\":15,\"z\":2,\"scale\":110,\"visible\":true}}"
+    let go_dec = parse_unified_layout_json(go_json, [])
+    let .Some(go_tts) = go_dec.get_view("tts") else { assert false; return }
+    assert go_tts.x == 10.0 && go_tts.y == 12.0 && go_tts.w == 40.0 && go_tts.h == 15.0
+    assert go_tts.z == 2 && go_tts.scale == 110 && go_tts.visible
+    let go_reenc = marshal_unified_layout_json(go_dec)
+    assert !go_reenc.contains("\"items\"") && go_reenc.contains("\"tts\"")
+
+    // (c) Legacy Blood {"items":{...}} envelope still decodes cleanly
+    let legacy_json = "{\"items\":{\"chat\":{\"x\":5,\"y\":20,\"w\":35,\"h\":50,\"z\":4,\"scale\":120,\"visible\":false}}}"
+    let leg_dec = parse_unified_layout_json(legacy_json, [])
+    let .Some(leg_chat) = leg_dec.get_view("chat") else { assert false; return }
+    assert leg_chat.x == 5.0 && leg_chat.y == 20.0 && leg_chat.w == 35.0 && leg_chat.h == 50.0
+    assert leg_chat.z == 4 && leg_chat.scale == 120 && !leg_chat.visible
+    assert leg_dec.get_view("items") is .None
+}
+
+test "go camelCase overlay_style_json codec with snake_case fallback" {
+    let go_ws_json = """
+{
+  "bgColor": "#112233",
+  "bgOpacity": 72,
+  "paidBgColor": "#331122",
+  "paidBgOpacity": 88,
+  "borderColor": "#22ccff",
+  "nameColor": "#ffaa00",
+  "textColor": "#f0f4f8",
+  "transColor": "#88ddff",
+  "showPlatformTag": false,
+  "platformBadgeMode": "icon",
+  "showUserAvatars": true,
+  "useUserNameColors": true,
+  "platformNameColors": true,
+  "platformRowColors": true,
+  "platformBgTwitch": "#1a1030",
+  "platformBgYouTube": "#301018",
+  "platformBgKick": "#0f2a15",
+  "platformBgTikTok": "#102830",
+  "eventTypeColors": true,
+  "eventColorPositive": "#10b981",
+  "eventColorActionable": "#fbbf24",
+  "eventColorMod": "#f43f5e",
+  "eventColorsByPlatform": true,
+  "platformEventColors": {
+    "twitch": { "positive": "#a855f7", "actionable": "#eab308", "mod": "#ef4444" }
+  },
+  "showStatusIcon": false,
+  "showOriginalTrans": false,
+  "showVoicePill": false,
+  "showCardBorders": false,
+  "fontScale": 115,
+  "cardRadius": 18,
+  "chatOverride": { "enabled": true, "bgColor": "#010203", "bgOpacity": 55, "fontScale": 130 },
+  "ttsOverride": { "enabled": true, "nameColor": "#00ff88", "cardRadius": 6 }
+}
+"""
+    let ws = parse_chat_tts_overlay_style_json(go_ws_json)
+    assert ws.bg_color == "#112233" && ws.bg_opacity == 72.0
+    assert ws.paid_bg_color == "#331122" && ws.paid_bg_opacity == 88.0
+    assert ws.border_color == "#22ccff" && ws.name_color == "#ffaa00"
+    assert ws.platform_badge_mode == "icon" && ws.show_user_avatars
+    assert ws.use_user_name_colors && ws.platform_name_colors && ws.platform_row_colors
+    assert ws.platform_bg_twitch == "#1a1030" && ws.event_colors_by_platform
+    assert ws.platform_event_colors.get_view("twitch") is .Some(twc) && twc.positive == "#a855f7" && twc.mod_color == "#ef4444"
+    assert !ws.show_status_icon && !ws.show_original_trans && !ws.show_voice_pill && !ws.show_card_borders
+    assert ws.font_scale == 115.0 && ws.card_radius == 18.0
+    assert ws.chat_override.enabled && ws.chat_override.bg_color == "#010203" && ws.chat_override.bg_opacity == 55.0 && ws.chat_override.font_scale == 130.0
+    assert ws.chat_override.name_color == "#ffaa00" // partial override inherits global
+    assert ws.tts_override.enabled && ws.tts_override.name_color == "#00ff88" && ws.tts_override.card_radius == 6.0
+
+    let enc_ws = marshal_chat_tts_overlay_style_json(ws)
+    assert enc_ws.contains("\"bgColor\"") && enc_ws.contains("\"platformEventColors\"")
+    assert enc_ws.contains("\"chatOverride\"") && enc_ws.contains("\"ttsOverride\"")
+    assert enc_ws.contains("\"mod\":\"#ef4444\"")
+    assert !enc_ws.contains("\"bg_color\"")
+    let redec_ws = parse_chat_tts_overlay_style_json(enc_ws)
+    assert redec_ws == ws
+
+    // Legacy showPlatformTag: false without platformBadgeMode disables badges
+    let leg_ws = parse_chat_tts_overlay_style_json("{\"showPlatformTag\":false}")
+    assert leg_ws.platform_badge_mode == "off"
+
+    // Snake_case fallback
+    let snake_ws = parse_chat_tts_overlay_style_json(std.json.encode(ws))
+    assert snake_ws == ws
+
+    // Subtitles camelCase round-trip + snake_case fallback + legacy subShowCardBg/useGlobalTheme handling
+    let go_sub_json = """
+{
+  "useGlobalTheme": false,
+  "subBgColor": "#141820",
+  "subBgOpacity": 82,
+  "subBorderColor": "#60a5fa",
+  "subBadgeColor": "#38bdf8",
+  "subBadgeOpacity": 24,
+  "subTextColor": "#ffffff",
+  "subOrigTextColor": "#cbd5e1",
+  "subDividerColor": "#475569",
+  "subPillColor": "#22d3ee",
+  "subShowMicPill": false,
+  "subShowLangBadges": false,
+  "subHighlightOriginal": false,
+  "subShowDividers": false,
+  "subShowCardBg": false,
+  "subShowCardBorders": false,
+  "subTextOutline": true,
+  "subOutlineColor": "#09090b",
+  "subOutlineWidth": 3.5,
+  "subFontScale": 125,
+  "subCardRadius": 20,
+  "subPartialMode": "blocks",
+  "subTextAlign": "center",
+  "subOverflowMode": "strict",
+  "subOverflowDir": "down",
+  "subEdgeFade": false,
+  "subMaxLines": 4
+}
+"""
+    let sub = parse_subtitles_overlay_style_json(go_sub_json)
+    assert !sub.use_global_theme && sub.sub_bg_color == "#141820" && sub.sub_bg_opacity == 82.0
+    assert !sub.sub_show_mic_pill && !sub.sub_show_lang_badges && !sub.sub_show_card_bg && sub.sub_text_outline
+    assert sub.sub_outline_width == 3.5 && sub.sub_partial_mode == "blocks" && sub.sub_text_align == "center"
+    assert sub.sub_overflow_mode == "strict" && sub.sub_overflow_dir == "down" && !sub.sub_edge_fade && sub.sub_max_lines == 4
+
+    let enc_sub = marshal_subtitles_overlay_style_json(sub)
+    assert enc_sub.contains("\"useGlobalTheme\":false") && enc_sub.contains("\"subBgColor\":\"#141820\"")
+    assert !enc_sub.contains("\"sub_bg_color\"")
+    assert parse_subtitles_overlay_style_json(enc_sub) == sub
+    assert parse_subtitles_overlay_style_json(std.json.encode(sub)) == sub
+
+    // Omitted useGlobalTheme defaults to false for legacy Go payloads; omitted subShowCardBg inherits subShowCardBorders
+    let leg_sub = parse_subtitles_overlay_style_json("{\"subShowCardBorders\":false}")
+    assert !leg_sub.use_global_theme && !leg_sub.sub_show_card_borders && !leg_sub.sub_show_card_bg
+    // Blank / invalid / empty object return defaults
+    assert parse_subtitles_overlay_style_json("").use_global_theme
+    assert parse_subtitles_overlay_style_json("{}").use_global_theme
+    assert parse_subtitles_overlay_style_json("not json").use_global_theme
 }
 
 // =========================================================================

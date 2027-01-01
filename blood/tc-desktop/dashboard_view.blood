@@ -234,7 +234,7 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
                 v.space()
                 tc_kit.btn(mut v, "qa_chime", "Chime", .Secondary, .Some(.Bolt), false, .PlayChimeNow)
-                tc_kit.btn(mut v, "qa_plat", "Platforms", .Ghost, .Some(.Plug), false, .SelectSettings(.Twitch))
+                tc_kit.btn(mut v, "qa_plat", "Platforms", .Ghost, .Some(.Plug), false, .SelectSettings(.Platforms))
             }
         }
     }

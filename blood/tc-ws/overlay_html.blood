@@ -218,7 +218,7 @@ pub fn render_styled_chat_overlay_html(
     _x_frac: f32,
     _y_frac: f32,
     _w_frac: f32,
-    custom_css: str,
+    _custom_css: str,
 ) -> str {
     let style_css = style.generate_chat_css()
     let sum_cls = if (behavior.summary_position == "top") { "wrapper chat-shell" } else { "wrapper chat-shell summary-bottom" }
@@ -231,7 +231,6 @@ pub fn render_styled_chat_overlay_html(
 html,body{width:100%;height:100%;background:transparent;color:#f8fafc;font-family:'Segoe UI',Inter,system-ui,-apple-system,sans-serif;overflow:hidden;}
 ${chat_msg_base_css()}
 ${style_css}
-${custom_css}
 </style>
 </head>
 <body>
@@ -248,7 +247,7 @@ poll();setInterval(poll,3000);
 """
 }
 
-pub fn render_styled_tts_overlay_html(style: ChatTTSOverlayStyle, custom_css: str) -> str {
+pub fn render_styled_tts_overlay_html(style: ChatTTSOverlayStyle, _custom_css: str) -> str {
     let style_css = style.generate_tts_css()
     """
 <!DOCTYPE html>
@@ -262,7 +261,6 @@ body{padding:18px;background:transparent;color:#f8fafc;font-family:'Segoe UI',sy
 .caption{font-size:calc(19px * var(--font-scale,1));font-weight:600;color:var(--text,#f8fafc);line-height:1.35;}
 ${chat_msg_base_css()}
 ${style_css}
-${custom_css}
 </style>
 </head>
 <body>
@@ -285,7 +283,7 @@ poll();setInterval(poll,2500);
 """
 }
 
-pub fn render_styled_subtitles_overlay_html(sub_style: SubtitlesOverlayStyle, global_style: ChatTTSOverlayStyle, custom_css: str) -> str {
+pub fn render_styled_subtitles_overlay_html(sub_style: SubtitlesOverlayStyle, global_style: ChatTTSOverlayStyle, _custom_css: str) -> str {
     let style_css = sub_style.generate_css_with_theme(global_style)
     let partial_mode = html_escape_attr(sub_style.sub_partial_mode)
     """
@@ -304,7 +302,6 @@ body{display:flex;flex-direction:var(--sub-flex-dir,column);justify-content:var(
 .partial.italic{font-style:italic;opacity:0.78;}
 .partial.blocks{letter-spacing:0.08em;opacity:0.65;}
 ${style_css}
-${custom_css}
 </style>
 </head>
 <body>
@@ -400,7 +397,6 @@ ${chat_msg_base_css()}
 ${tts_css}
 ${chat_css}
 ${sub_css}
-${st.overlay_custom_css}
 </style>
 </head>
 <body>
@@ -598,6 +594,13 @@ test "styled overlays and unified canvas render layout, likes ticker, preview, p
     assert chat_html.contains("viewBox=\"0 0 24 24\"")
     assert render_styled_tts_overlay_html(ChatTTSOverlayStyle {}, "").contains("voice-pill")
     assert render_styled_subtitles_overlay_html(SubtitlesOverlayStyle {}, ChatTTSOverlayStyle {}, "").contains("lang-badge")
+    // Verify stale overlay_custom_css is not double-injected over structured style CSS
+    let stale_marker = "/*STALE_OVERRIDE_SENTINEL*/"
+    st.overlay_custom_css = stale_marker.clone()
+    assert !render_unified_canvas_html(st).contains(stale_marker)
+    assert !render_styled_chat_overlay_html(ChatTTSOverlayStyle {}, ChatOverlayBehavior {}, 0.05, 0.12, 0.38, stale_marker.clone()).contains(stale_marker)
+    assert !render_styled_tts_overlay_html(ChatTTSOverlayStyle {}, stale_marker.clone()).contains(stale_marker)
+    assert !render_styled_subtitles_overlay_html(SubtitlesOverlayStyle {}, ChatTTSOverlayStyle {}, stale_marker.clone()).contains(stale_marker)
     let prev = render_overlay_preview_html(st, "unified", "tok")
     assert prev.contains("Live Overlay Preview")
     assert prev.contains("validatePluginOverlayRoute")

@@ -596,11 +596,18 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             if (qq.is_empty() || "viewers voices pitch nickname link".contains(qq)) { tc_kit.btn(mut v, "j_v", "Viewers", .Secondary, .Some(.Users), false, .SelectTab(.Viewers)) }
             if (qq.is_empty() || "chat views logs sqlite trigram history backup".contains(qq)) { tc_kit.btn(mut v, "j_l", "Chat Views", .Secondary, .Some(.FileText), false, .SelectTab(.Logs)) }
         }
-        let secs = all_settings_sections()
         v.scroll("qj_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fixed { pt: 190.0 })) { mut v =>
-            for sec in secs {
-                if (settings_section_matches_query_full(sec, qq)) {
+            if (qq.is_empty()) {
+                let secs = all_settings_sections()
+                for sec in secs {
                     tc_kit.sidebar_item(mut v, "qj_${sec.key()}", "Settings → ${sec.label()}", .Settings, false, .SelectSettings(sec))
+                }
+            } else {
+                let hits = search_settings_entries_for_state(s, qq)
+                let show_n = std.num.min<u64>(hits.len(), 12u64)
+                for hi in 0..show_n {
+                    let e = hits[hi]
+                    tc_kit.sidebar_item(mut v, "qjh_${hi}", "${e.title} (${e.breadcrumb})", .Settings, false, .JumpToSettings { sec: e.sec, sub_tab: e.sub_tab, scope_idx: e.scope_idx })
                 }
             }
         }

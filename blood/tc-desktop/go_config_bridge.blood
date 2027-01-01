@@ -467,6 +467,158 @@ pub fn sync_viewers_to_go_map(viewers: [ViewerRow], existing: Map<str, tc_config
     out
 }
 
+pub fn shared_notification_keys() -> [str; 8] {
+    [
+        "follow",
+        "sub",
+        "resub",
+        "gift_sub",
+        "raid",
+        "gift",
+        "redemption",
+        "charity_donation",
+    ]
+}
+
+pub fn is_shared_notification_key(event_key: str) -> bool {
+    let want = std.text.ascii_lower_str(event_key.trim())
+    for k in shared_notification_keys() {
+        if (k == want) { return true }
+    }
+    false
+}
+
+pub fn default_global_notifications() -> Map<str, tc_config.GoNotificationEventConfig> {
+    let m: Map<str, tc_config.GoNotificationEventConfig> = Map.new()
+    m.insert("follow", tc_config.GoNotificationEventConfig { enabled: false, template: "{user} is now following!" })
+    m.insert("sub", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} just subscribed! {message}" })
+    m.insert("resub", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} resubscribed for {months} months! {message}" })
+    m.insert("gift_sub", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} gifted {count} subs!", threshold: 1.0 })
+    m.insert("raid", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} raided with {viewers} viewers!", threshold: 5.0 })
+    m.insert("gift", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} sent {count} {gift}!", threshold: 1.0 })
+    m.insert("redemption", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} redeemed {reward}! {message}" })
+    m.insert("charity_donation", tc_config.GoNotificationEventConfig { enabled: true, template: "{user} donated {amount} to charity! {message}" })
+    m
+}
+
+pub fn enabled_platform_indices_in_order(s: DesktopState) -> Vec<u64> {
+    let order: [str; 4] = ["twitch", "youtube", "tiktok", "kick"]
+    let out: Vec<u64> = []
+    for pid in order {
+        for i in 0..s.platforms.len() {
+            if (std.text.ascii_lower_str(s.platforms[i].id.trim()) == pid && s.platforms[i].enabled) {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_effective_notification(s: DesktopState, plat_idx: u64, event_key: str) -> tc_config.GoNotificationEventConfig {
+    let ek = event_key.trim()
+    if (plat_idx < s.platforms.len()) {
+        let pl = s.platforms[plat_idx]
+        if (is_shared_notification_key(ek) && !pl.notification_overrides.contains(ek)) {
+            if (s.global_notifications.get_view(ek) is .Some(gn)) {
+                return gn.to_owned()
+            }
+            let defs = default_global_notifications()
+            if (defs.get_view(ek) is .Some(dn)) {
+                return dn.to_owned()
+            }
+        }
+        if (pl.notifications.get_view(ek) is .Some(pn)) {
+            return pn.to_owned()
+        }
+    }
+    if (s.global_notifications.get_view(ek) is .Some(gn)) {
+        return gn.to_owned()
+    }
+    tc_config.GoNotificationEventConfig {}
+}
+
+pub fn apply_path_picked(mut s: DesktopState, target: str, path: str) {
+    let clean = path.trim()
+    if (target == "alert_sound") {
+        s.alert_sound_path = clean
+        mark_dirty(mut s)
+    } else if (target == "trans_chime") {
+        s.trans_chime_sound_path = clean
+        mark_dirty(mut s)
+    } else if (target == "tts_model_path") {
+        s.tts_model_path = clean
+        s.go_tts_dirty = true
+        mark_dirty(mut s)
+    } else if (target == "backup_import") {
+        s.backup_import_path = clean
+    } else if (target == "log_db_path") {
+        s.log_db_path = clean
+        mark_dirty(mut s)
+    } else if (target == "plugin_extra_path") {
+        if (clean.is_empty()) {
+            s.new_plugin_extra_path = ""
+        } else {
+            let exists = false
+            let low = std.text.ascii_lower_str(clean)
+            for ep in s.plugin_extra_paths {
+                if (std.text.ascii_lower_str(ep.trim()) == low) {
+                    exists = true
+                    break
+                }
+            }
+            if (!exists) {
+                s.plugin_extra_paths.push(clean)
+                mark_dirty(mut s)
+            }
+            s.new_plugin_extra_path = ""
+        }
+    } else if (target.starts_with("global_notif:")) {
+        let ek = target[13u64..target.len()].clone()
+        if (!ek.is_empty()) {
+            let n = if (s.global_notifications.get_view(ek) is .Some(ev)) {
+                ev.to_owned()
+            } else {
+                tc_config.GoNotificationEventConfig {}
+            }
+            n.sound_file = clean
+            s.global_notifications.insert(ek, n)
+            s.go_platforms_dirty = true
+            mark_dirty(mut s)
+        }
+    } else if (target.starts_with("plat_notif:")) {
+        let rest = target[11u64..target.len()].clone()
+        let col_opt: Option<u64> = try { .Some(rest.find(":")?) } catch { NotFound { .. } => .None }
+        if (col_opt is .Some(ci)) {
+            let pi_str = rest[0u64..ci].clone()
+            let ek = rest[(ci + 1u64)..rest.len()].clone()
+            let pi_opt: Option<u64> = try { .Some(std.num.parse_u64(pi_str)?) } catch { _ => .None }
+            if (pi_opt is .Some(pi)) {
+                if (pi < s.platforms.len() && !ek.is_empty()) {
+                    let n = if (s.platforms[pi].notifications.get_view(ek) is .Some(ev)) {
+                        ev.to_owned()
+                    } else {
+                        tc_config.GoNotificationEventConfig {}
+                    }
+                    n.sound_file = clean
+                    s.platforms[pi].notifications.insert(ek, n)
+                    s.go_platforms_dirty = true
+                    mark_dirty(mut s)
+                }
+            }
+        }
+    }
+}
+
+fn notif_cfg_eq(a: tc_config.GoNotificationEventConfig, b: tc_config.GoNotificationEventConfig) -> bool {
+    a.enabled == b.enabled &&
+        a.template == b.template &&
+        a.voice == b.voice &&
+        a.pitch == b.pitch &&
+        a.sound_file == b.sound_file &&
+        a.threshold == b.threshold
+}
+
 fn go_platform_to_row(id: str, label: str, gp: tc_config.GoPlatformConfig) -> PlatformRow {
     let ov = gp.overrides.clone()
     let rr = gp.read_rules.clone()
@@ -490,6 +642,13 @@ fn go_platform_to_row(id: str, label: str, gp: tc_config.GoPlatformConfig) -> Pl
     let min_alert = if (gp.notifications.get_view("cheer") is .Some(n)) { n.threshold } else if (gp.notifications.get_view("super_chat") is .Some(n)) { n.threshold } else { 0.0 }
     let notifs_copy: Map<str, tc_config.GoNotificationEventConfig> = Map.new()
     gp.notifications.for_each { k, v => notifs_copy.insert(k.clone(), v.clone()) }
+    let ov_set: Set<str> = Set.new()
+    for ek in gp.notification_overrides {
+        let clean_ek = ek.trim()
+        if (!clean_ek.is_empty()) {
+            let _ = ov_set.insert(clean_ek)
+        }
+    }
     PlatformRow {
         id: id.clone()
         label: label.clone()
@@ -526,6 +685,7 @@ fn go_platform_to_row(id: str, label: str, gp: tc_config.GoPlatformConfig) -> Pl
         tpl_raid: tpl_raid
         tpl_follow: tpl_follow
         notifications: notifs_copy
+        notification_overrides: ov_set
         overrides: ov
     }
 }
@@ -549,9 +709,14 @@ pub fn go_platforms_to_rows(pmap: Map<str, tc_config.GoPlatformConfig>) -> Vec<P
     out
 }
 
-fn sync_platforms_to_go_map(rows: [PlatformRow], base_map: Map<str, tc_config.GoPlatformConfig>) -> Map<str, tc_config.GoPlatformConfig> {
+fn sync_platforms_to_go_map(
+    rows: [PlatformRow],
+    global_notifs: Map<str, tc_config.GoNotificationEventConfig>,
+    base_map: Map<str, tc_config.GoPlatformConfig>,
+) -> Map<str, tc_config.GoPlatformConfig> {
     let out: Map<str, tc_config.GoPlatformConfig> = Map.new()
     base_map.for_each { k, v => out.insert(k.clone(), v.clone()) }
+    let def_globs = default_global_notifications()
     for p in rows {
         let gp = if (out.get_view(p.id) is .Some(ev)) { ev.to_owned() } else { tc_config.GoPlatformConfig {} }
         gp.enabled = p.enabled
@@ -576,7 +741,24 @@ fn sync_platforms_to_go_map(rows: [PlatformRow], base_map: Map<str, tc_config.Go
         gp.read_rules.roles = role_list
         let notifs: Map<str, tc_config.GoNotificationEventConfig> = Map.new()
         p.notifications.for_each { k, v => notifs.insert(k.clone(), v.clone()) }
+        // Sync effective Global templates for non-overridden shared events so Go TownCrier honors them too
+        let ov_list: Vec<str> = []
+        for ek in shared_notification_keys() {
+            if (p.notification_overrides.contains(ek)) {
+                ov_list.push(ek.clone())
+            } else if (notifs.contains_str(ek) || global_notifs.contains_str(ek)) {
+                let eff = if (global_notifs.get_view(ek) is .Some(gn)) {
+                    gn.to_owned()
+                } else if (def_globs.get_view(ek) is .Some(dn)) {
+                    dn.to_owned()
+                } else {
+                    tc_config.GoNotificationEventConfig {}
+                }
+                notifs.insert(ek.clone(), eff)
+            }
+        }
         gp.notifications = notifs
+        gp.notification_overrides = ov_list
         gp.overrides = p.overrides.clone()
         gp.overrides.speak_names_mode = if (p.speak_names_mode == "global") { "" } else { p.speak_names_mode.clone() }
         gp.overrides.speak_emotes_mode = if (p.speak_emotes_mode == "global") { "" } else { p.speak_emotes_mode.clone() }
@@ -897,6 +1079,10 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.unified_w_input = "${uw}"
     s.unified_h_input = "${uh}"
     s.overlay_custom_css = cfg.websocket.overlay_custom_css.clone()
+    let ws_style_raw = cfg.websocket.overlay_style_json.trim()
+    if (!ws_style_raw.is_empty()) {
+        s.overlay_chat_tts_style = tc_ws.parse_chat_tts_overlay_style_json(ws_style_raw)
+    }
     s.chat_overlay_behavior = tc_ws.ChatOverlayBehavior {
         preset_id: cfg.websocket.chat_overlay_preset_id.clone()
         show_summary: cfg.websocket.chat_overlay_show_summary
@@ -983,6 +1169,10 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.subtitle_overlay_scale = cfg.voice_subtitles.overlay_scale
     s.subtitle_overlay_max_lines = cfg.voice_subtitles.overlay_max_lines
     s.stt_overlay_custom_css = cfg.voice_subtitles.overlay_custom_css.clone()
+    let sub_style_raw = cfg.voice_subtitles.overlay_style_json.trim()
+    if (!sub_style_raw.is_empty()) {
+        s.overlay_subtitles_style = tc_ws.parse_subtitles_overlay_style_json(sub_style_raw)
+    }
     s.stt_obs_mute_sync_enabled = cfg.voice_subtitles.obs_mute_sync_enabled
     s.stt_obs_mute_sync_input = cfg.voice_subtitles.obs_mute_sync_input.clone()
 
@@ -1026,10 +1216,48 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.go_bot_actions_dirty = false
     s.go_bot_tabs_dirty = false
 
-    // Viewers & Platforms
+    // Viewers, Global Notifications & Platforms
     s.viewers = go_viewers_to_rows(cfg.viewers)
     s.go_viewers_dirty = false
+    let merged_gn = default_global_notifications()
+    let cfg_gn_empty = cfg.global_notifications.len() == 0u64
+    cfg.global_notifications.for_each { k, v =>
+        merged_gn.insert(k.clone(), v.clone())
+    }
+    s.global_notifications = merged_gn
     s.platforms = go_platforms_to_rows(cfg.platforms)
+    if (cfg_gn_empty) {
+        // First load from legacy Go config.json: mark a shared event as overridden ONLY if
+        // its saved config differs from both the platform's stock Go default and the global default.
+        let def_plats = tc_config.default_go_platforms()
+        let def_globs = default_global_notifications()
+        for pi in 0..s.platforms.len() {
+            let pid = s.platforms[pi].id
+            let has_explicit_ov = match (cfg.platforms.get_view(pid)) {
+                .Some(gp) => gp.notification_overrides.len() > 0u64
+                .None => false
+            }
+            if (has_explicit_ov) { continue }
+            for ek in shared_notification_keys() {
+                if (s.platforms[pi].notifications.get_view(ek) is .Some(saved_n)) {
+                    let matches_plat_def = match (def_plats.get_view(pid)) {
+                        .Some(dp) => match (dp.notifications.get_view(ek)) {
+                            .Some(dn) => notif_cfg_eq(saved_n.to_owned(), dn.to_owned())
+                            .None => false
+                        }
+                        .None => false
+                    }
+                    let matches_glob_def = match (def_globs.get_view(ek)) {
+                        .Some(gn) => notif_cfg_eq(saved_n.to_owned(), gn.to_owned())
+                        .None => false
+                    }
+                    if (!matches_plat_def && !matches_glob_def) {
+                        let _ = s.platforms[pi].notification_overrides.insert(ek.clone())
+                    }
+                }
+            }
+        }
+    }
     s.go_platforms_dirty = false
 
     sync_platform_rules_to_session(mut s)
@@ -1208,7 +1436,13 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
     cfg.websocket.overlay_designer_enabled = s.overlay_designer_enabled
     cfg.websocket.unified_overlay_width = s.unified_overlay_width
     cfg.websocket.unified_overlay_height = s.unified_overlay_height
-    cfg.websocket.overlay_custom_css = s.overlay_custom_css.clone()
+    if (s.go_overlay_styles_dirty) {
+        cfg.websocket.overlay_style_json = tc_ws.marshal_chat_tts_overlay_style_json(s.overlay_chat_tts_style)
+        cfg.websocket.overlay_custom_css = s.overlay_chat_tts_style.generate_css()
+    } else {
+        cfg.websocket.overlay_style_json = base.websocket.overlay_style_json.clone()
+        cfg.websocket.overlay_custom_css = base.websocket.overlay_custom_css.clone()
+    }
     cfg.websocket.chat_overlay_preset_id = s.chat_overlay_behavior.preset_id.clone()
     cfg.websocket.chat_overlay_show_summary = s.chat_overlay_behavior.show_summary
     cfg.websocket.chat_overlay_summary_position = s.chat_overlay_behavior.summary_position.clone()
@@ -1302,6 +1536,15 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
         cfg.voice_subtitles.obs_mute_sync_enabled = s.stt_obs_mute_sync_enabled
         cfg.voice_subtitles.obs_mute_sync_input = s.stt_obs_mute_sync_input.clone()
     }
+    if (s.go_overlay_styles_dirty) {
+        cfg.voice_subtitles.overlay_style_json = tc_ws.marshal_subtitles_overlay_style_json(s.overlay_subtitles_style)
+        cfg.voice_subtitles.overlay_custom_css = s.overlay_subtitles_style.generate_css_with_theme(s.overlay_chat_tts_style)
+    } else {
+        cfg.voice_subtitles.overlay_style_json = base.voice_subtitles.overlay_style_json.clone()
+        if (!s.go_stt_dirty || s.stt_overlay_custom_css == base.voice_subtitles.overlay_custom_css) {
+            cfg.voice_subtitles.overlay_custom_css = base.voice_subtitles.overlay_custom_css.clone()
+        }
+    }
 
     // Plugins (preserve full GoTrustedNativePlugin fields, plugin_settings, approved_export_paths!)
     cfg.plugins.enabled = s.plugins_enabled
@@ -1378,7 +1621,8 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
         cfg.viewers = sync_viewers_to_go_map(s.viewers.view_of(), base.viewers)
     }
     if (s.go_platforms_dirty) {
-        cfg.platforms = sync_platforms_to_go_map(s.platforms.view_of(), base.platforms)
+        cfg.global_notifications = s.global_notifications.clone()
+        cfg.platforms = sync_platforms_to_go_map(s.platforms.view_of(), s.global_notifications, base.platforms)
     }
 
     cfg
@@ -1429,6 +1673,9 @@ pub fn set_platform_notif_template_synced(mut p: PlatformRow, event_key: str, te
     }
     n.template = template.clone()
     p.notifications.insert(event_key.clone(), n)
+    if (is_shared_notification_key(event_key)) {
+        let _ = p.notification_overrides.insert(event_key.clone())
+    }
     if (event_key == "sub") { p.tpl_sub = template.clone() }
     else if (event_key == "cheer" || event_key == "super_chat") { p.tpl_cheer = template.clone() }
     else if (event_key == "raid") { p.tpl_raid = template.clone() }
@@ -1443,6 +1690,9 @@ pub fn set_platform_notif_threshold_synced(mut p: PlatformRow, event_key: str, t
     }
     n.threshold = threshold
     p.notifications.insert(event_key.clone(), n)
+    if (is_shared_notification_key(event_key)) {
+        let _ = p.notification_overrides.insert(event_key.clone())
+    }
     if (event_key == "cheer" || event_key == "super_chat") {
         p.min_alert_amount = threshold
     }
@@ -2133,11 +2383,87 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             if (pi < s.platforms.len()) { s.platforms[pi].min_fan_club_level = std.num.clamp<i64>(v.to_i64(), 0, 100); s.go_platforms_dirty = true; mark_dirty(mut s) }
             true
         }
+        .BrowsePath { target, title, filter_kind, folder } => {
+            emit_cmd(mut s, .OpenPathDialog { target: target, title: title, filter_kind: filter_kind, folder: folder })
+            true
+        }
+        .PathPicked { target, path } => {
+            apply_path_picked(mut s, target, path)
+            true
+        }
+        .SetGlobalNotifEnabled { event_key, enabled } => {
+            let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+            n.enabled = enabled
+            s.global_notifications.insert(event_key, n)
+            s.go_platforms_dirty = true
+            mark_dirty(mut s); true
+        }
+        .SetGlobalNotifThreshold { event_key, threshold } => {
+            let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+            n.threshold = threshold
+            s.global_notifications.insert(event_key, n)
+            s.go_platforms_dirty = true
+            mark_dirty(mut s); true
+        }
+        .SetGlobalNotifVoice { event_key, voice } => {
+            let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+            n.voice = voice
+            s.global_notifications.insert(event_key, n)
+            s.go_platforms_dirty = true
+            mark_dirty(mut s); true
+        }
+        .SetGlobalNotifTemplate { event_key, template } => {
+            let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+            n.template = template
+            s.global_notifications.insert(event_key, n)
+            s.go_platforms_dirty = true
+            mark_dirty(mut s); true
+        }
+        .SetGlobalNotifPitch { event_key, pitch } => {
+            let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+            n.pitch = tc_config.clamp_pitch_semitones(pitch)
+            s.global_notifications.insert(event_key, n)
+            s.go_platforms_dirty = true
+            mark_dirty(mut s); true
+        }
+        .SetGlobalNotifSound { event_key, sound_file } => {
+            let n = if (s.global_notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+            n.sound_file = sound_file
+            s.global_notifications.insert(event_key, n)
+            s.go_platforms_dirty = true
+            mark_dirty(mut s); true
+        }
+        .EnablePlatformNotifOverride { plat_idx, event_key } => {
+            if (plat_idx < s.platforms.len()) {
+                let seed = if (s.global_notifications.get_view(event_key) is .Some(gn)) {
+                    gn.to_owned()
+                } else {
+                    let defs = default_global_notifications()
+                    if (defs.get_view(event_key) is .Some(dn)) { dn.to_owned() } else { tc_config.GoNotificationEventConfig {} }
+                }
+                s.platforms[plat_idx].notifications.insert(event_key.clone(), seed)
+                let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+        .ResetPlatformNotifOverride { plat_idx, event_key } => {
+            if (plat_idx < s.platforms.len()) {
+                let _ = s.platforms[plat_idx].notification_overrides.remove(event_key)
+                s.go_platforms_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
         .SetPlatformNotifEnabled { plat_idx, event_key, enabled } => {
             if (plat_idx < s.platforms.len()) {
                 let n = if (s.platforms[plat_idx].notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
                 n.enabled = enabled
-                s.platforms[plat_idx].notifications.insert(event_key, n)
+                s.platforms[plat_idx].notifications.insert(event_key.clone(), n)
+                if (is_shared_notification_key(event_key)) {
+                    let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
+                }
                 s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
@@ -2163,7 +2489,10 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             if (plat_idx < s.platforms.len()) {
                 let n = if (s.platforms[plat_idx].notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
                 n.voice = voice
-                s.platforms[plat_idx].notifications.insert(event_key, n)
+                s.platforms[plat_idx].notifications.insert(event_key.clone(), n)
+                if (is_shared_notification_key(event_key)) {
+                    let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
+                }
                 s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
@@ -2173,7 +2502,10 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             if (plat_idx < s.platforms.len()) {
                 let n = if (s.platforms[plat_idx].notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
                 n.pitch = tc_config.clamp_pitch_semitones(pitch)
-                s.platforms[plat_idx].notifications.insert(event_key, n)
+                s.platforms[plat_idx].notifications.insert(event_key.clone(), n)
+                if (is_shared_notification_key(event_key)) {
+                    let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
+                }
                 s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }
@@ -2183,7 +2515,10 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             if (plat_idx < s.platforms.len()) {
                 let n = if (s.platforms[plat_idx].notifications.get_view(event_key) is .Some(ev)) { ev.to_owned() } else { tc_config.GoNotificationEventConfig {} }
                 n.sound_file = sound_file
-                s.platforms[plat_idx].notifications.insert(event_key, n)
+                s.platforms[plat_idx].notifications.insert(event_key.clone(), n)
+                if (is_shared_notification_key(event_key)) {
+                    let _ = s.platforms[plat_idx].notification_overrides.insert(event_key)
+                }
                 s.go_platforms_dirty = true
                 mark_dirty(mut s)
             }

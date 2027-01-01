@@ -1,0 +1,892 @@
+namespace tc_desktop
+
+// Jump-to-Setting search index and floating Obsidian Slate dropdown overlay.
+// Matches Go internal/ui/settings_search.go (docs/screenshots/settings-search.png).
+
+@derive(Eq, Show)
+pub struct SettingsSearchEntry {
+    pub title: str
+    pub breadcrumb: str
+    pub section_badge: str
+    pub keywords: str
+    pub sec: SettingsSection
+    pub sub_tab: u64 = 0u64
+    pub scope_idx: Option<u64> = .None
+}
+
+pub fn all_settings_search_entries() -> Vec<SettingsSearchEntry> {
+    [
+        // General -> Features & Services (0)
+        SettingsSearchEntry {
+            title: "Application Features (TTS, Logging, Bot, Translation, STT, Subtitles)"
+            breadcrumb: "General › Features & Services"
+            section_badge: "General"
+            keywords: "master feature tts event logging bot automation translation whisper stt voice subtitles enable disable"
+            sec: .General
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Streaming Services (Twitch, YouTube, Kick, TikTok)"
+            breadcrumb: "General › Features & Services"
+            section_badge: "General"
+            keywords: "streaming services connectors enabled twitch youtube kick tiktok"
+            sec: .General
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "System Overview"
+            breadcrumb: "General › Features & Services"
+            section_badge: "General"
+            keywords: "system overview status summary live platforms voices models database"
+            sec: .General
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Check for Updates on Startup"
+            breadcrumb: "General › Features & Services"
+            section_badge: "General"
+            keywords: "update startup check skipped version release"
+            sec: .General
+            sub_tab: 0u64
+        }
+        // General -> Display & Tray (1)
+        SettingsSearchEntry {
+            title: "Display & UI Scale"
+            breadcrumb: "General › Display & Tray"
+            section_badge: "General"
+            keywords: "ui scale display zoom sizing 85 100 115 125 150 appearance"
+            sec: .General
+            sub_tab: 1u64
+        }
+        SettingsSearchEntry {
+            title: "Keep in System Tray on Close"
+            breadcrumb: "General › Display & Tray"
+            section_badge: "General"
+            keywords: "system tray close minimize background taskbar"
+            sec: .General
+            sub_tab: 1u64
+        }
+        SettingsSearchEntry {
+            title: "Start Minimized"
+            breadcrumb: "General › Display & Tray"
+            section_badge: "General"
+            keywords: "start minimized launch tray window geometry startup"
+            sec: .General
+            sub_tab: 1u64
+        }
+
+        // History & Backups -> Chat History (0)
+        SettingsSearchEntry {
+            title: "Event Logging & STT Transcripts"
+            breadcrumb: "History & Backups › Chat History"
+            section_badge: "History"
+            keywords: "event logging stt transcript offline coalesce history"
+            sec: .LogsBackups
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Chat Message & Alert Retention TTL"
+            breadcrumb: "History & Backups › Chat History"
+            section_badge: "History"
+            keywords: "chat retention event retention ttl days expire prune history"
+            sec: .LogsBackups
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Session Resume Window"
+            breadcrumb: "History & Backups › Chat History"
+            section_badge: "History"
+            keywords: "session resume window minutes stream restart reconnect"
+            sec: .LogsBackups
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Storage & Avatar Cache Maintenance"
+            breadcrumb: "History & Backups › Chat History"
+            section_badge: "History"
+            keywords: "storage database maintenance compact stt prune avatar cache clear"
+            sec: .LogsBackups
+            sub_tab: 0u64
+        }
+        // History & Backups -> Backups & Recovery (1)
+        SettingsSearchEntry {
+            title: "Database Backup & Full Backup ZIP"
+            breadcrumb: "History & Backups › Backups & Recovery"
+            section_badge: "Backups"
+            keywords: "backup zip export database db import restore recovery"
+            sec: .LogsBackups
+            sub_tab: 1u64
+        }
+        SettingsSearchEntry {
+            title: "Config Snapshots & Rollback"
+            breadcrumb: "History & Backups › Backups & Recovery"
+            section_badge: "Backups"
+            keywords: "config json snapshots rollback bak pre-blood recovery"
+            sec: .LogsBackups
+            sub_tab: 1u64
+        }
+        SettingsSearchEntry {
+            title: "Event Log Database Path (events.db)"
+            breadcrumb: "History & Backups › Backups & Recovery"
+            section_badge: "Backups"
+            keywords: "db path events.db sqlite custom location file"
+            sec: .LogsBackups
+            sub_tab: 1u64
+        }
+
+        // Audio & Devices -> Input (0)
+        SettingsSearchEntry {
+            title: "Microphone Input Device"
+            breadcrumb: "Audio & Devices › Input"
+            section_badge: "Audio"
+            keywords: "mic microphone input capture level vu meter mute device"
+            sec: .AudioDevices
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "OBS Mic Mute Sync"
+            breadcrumb: "Audio & Devices › Input"
+            section_badge: "Audio"
+            keywords: "obs mic mute sync input mirror studio"
+            sec: .AudioDevices
+            sub_tab: 0u64
+        }
+        // Audio & Devices -> Output (1)
+        SettingsSearchEntry {
+            title: "Primary Audio Output Device"
+            breadcrumb: "Audio & Devices › Output"
+            section_badge: "Audio"
+            keywords: "audio output speaker sink device playback vb-cable"
+            sec: .AudioDevices
+            sub_tab: 1u64
+        }
+        SettingsSearchEntry {
+            title: "Additional Audio Outputs"
+            breadcrumb: "Audio & Devices › Output"
+            section_badge: "Audio"
+            keywords: "additional output secondary routing add edit remove headphones monitor"
+            sec: .AudioDevices
+            sub_tab: 1u64
+        }
+        // Audio & Devices -> Sounds & Alerts (2)
+        SettingsSearchEntry {
+            title: "Offline Alert Chime & Ignored Mention Sound"
+            breadcrumb: "Audio & Devices › Sounds & Alerts"
+            section_badge: "Audio"
+            keywords: "chime alert sound path disabled offline ignored mention alert cooldown"
+            sec: .AudioDevices
+            sub_tab: 2u64
+        }
+        SettingsSearchEntry {
+            title: "Translation Chime Sound"
+            breadcrumb: "Audio & Devices › Sounds & Alerts"
+            section_badge: "Audio"
+            keywords: "translation chime sound path before speaking"
+            sec: .AudioDevices
+            sub_tab: 2u64
+        }
+        SettingsSearchEntry {
+            title: "Wake-Word Detection Beep"
+            breadcrumb: "Audio & Devices › Sounds & Alerts"
+            section_badge: "Audio"
+            keywords: "wake sound beep detection earcon audio"
+            sec: .AudioDevices
+            sub_tab: 2u64
+        }
+        SettingsSearchEntry {
+            title: "Earcons & Notification Sound Presets"
+            breadcrumb: "Audio & Devices › Sounds & Alerts"
+            section_badge: "Audio"
+            keywords: "earcon online offline mention wake preset synth preview chime"
+            sec: .AudioDevices
+            sub_tab: 2u64
+        }
+
+        // Text-to-Speech -> Voice & Mode (0)
+        SettingsSearchEntry {
+            title: "Default TTS Voice, Speed & Pitch"
+            breadcrumb: "Text-to-Speech › Voice & Mode"
+            section_badge: "TTS"
+            keywords: "tts voice default speed pitch favorite filter family gender test"
+            sec: .TextToSpeech
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "TTS Output Mode & Auto-AFK Timeout"
+            breadcrumb: "Text-to-Speech › Voice & Mode"
+            section_badge: "TTS"
+            keywords: "output mode always on auto afk idle off timeout"
+            sec: .TextToSpeech
+            sub_tab: 0u64
+        }
+        // Text-to-Speech -> Platform Voices & Rules (1)
+        SettingsSearchEntry {
+            title: "Twitch Voice, Prefix & Read Rules"
+            breadcrumb: "Text-to-Speech › Platform Voices & Rules › Twitch"
+            section_badge: "TTS"
+            keywords: "twitch voice override speed pitch read mode prefix ignored prefixes role gated paid only broadcaster mod vip subscriber follower member fan club founder verified og"
+            sec: .TextToSpeech
+            sub_tab: 1u64
+            scope_idx: .Some(0u64)
+        }
+        SettingsSearchEntry {
+            title: "YouTube Voice, Prefix & Read Rules"
+            breadcrumb: "Text-to-Speech › Platform Voices & Rules › YouTube"
+            section_badge: "TTS"
+            keywords: "youtube voice override speed pitch read mode prefix ignored prefixes role gated paid only broadcaster owner mod member subscriber"
+            sec: .TextToSpeech
+            sub_tab: 1u64
+            scope_idx: .Some(1u64)
+        }
+        SettingsSearchEntry {
+            title: "TikTok Voice, Read Rules & Fan Club Level"
+            breadcrumb: "Text-to-Speech › Platform Voices & Rules › TikTok"
+            section_badge: "TTS"
+            keywords: "tiktok voice override speed pitch read mode prefix fan club level broadcaster host mod subscriber"
+            sec: .TextToSpeech
+            sub_tab: 1u64
+            scope_idx: .Some(2u64)
+        }
+        SettingsSearchEntry {
+            title: "Kick Voice, Prefix & Read Rules"
+            breadcrumb: "Text-to-Speech › Platform Voices & Rules › Kick"
+            section_badge: "TTS"
+            keywords: "kick voice override speed pitch read mode prefix ignored prefixes role gated paid only broadcaster mod vip subscriber verified og"
+            sec: .TextToSpeech
+            sub_tab: 1u64
+            scope_idx: .Some(3u64)
+        }
+        // Text-to-Speech -> Event Alerts (2)
+        SettingsSearchEntry {
+            title: "Twitch Event Alerts (Sub, Cheer, Raid, Follow)"
+            breadcrumb: "Text-to-Speech › Event Alerts › Twitch"
+            section_badge: "TTS"
+            keywords: "twitch alert notification follow sub resub gift cheer bits raid redemption template threshold voice pitch sound"
+            sec: .TextToSpeech
+            sub_tab: 2u64
+            scope_idx: .Some(0u64)
+        }
+        SettingsSearchEntry {
+            title: "YouTube Event Alerts (Super Chat, Sticker, Membership)"
+            breadcrumb: "Text-to-Speech › Event Alerts › YouTube"
+            section_badge: "TTS"
+            keywords: "youtube alert notification super chat super sticker gift sub membership template threshold voice pitch sound"
+            sec: .TextToSpeech
+            sub_tab: 2u64
+            scope_idx: .Some(1u64)
+        }
+        SettingsSearchEntry {
+            title: "TikTok Event Alerts (Gift, Sub, Follow, Share)"
+            breadcrumb: "Text-to-Speech › Event Alerts › TikTok"
+            section_badge: "TTS"
+            keywords: "tiktok alert notification gift sub follow share template threshold voice pitch sound"
+            sec: .TextToSpeech
+            sub_tab: 2u64
+            scope_idx: .Some(2u64)
+        }
+        SettingsSearchEntry {
+            title: "Kick Event Alerts (Sub, Raid, Gift, Follow)"
+            breadcrumb: "Text-to-Speech › Event Alerts › Kick"
+            section_badge: "TTS"
+            keywords: "kick alert notification follow sub resub gift raid redemption template threshold voice pitch sound"
+            sec: .TextToSpeech
+            sub_tab: 2u64
+            scope_idx: .Some(3u64)
+        }
+        // Text-to-Speech -> Mic Gate (3)
+        SettingsSearchEntry {
+            title: "TTS Mic Ducking Gate"
+            breadcrumb: "Text-to-Speech › Mic Gate"
+            section_badge: "TTS"
+            keywords: "mic gate duck ducking pause tts threshold dbfs release hold hangover"
+            sec: .TextToSpeech
+            sub_tab: 3u64
+        }
+        // Text-to-Speech -> Hardware & Models (4)
+        SettingsSearchEntry {
+            title: "Hardware Presets (Ultra Low, Fast Lean, Balanced, Beefy)"
+            breadcrumb: "Text-to-Speech › Hardware & Models"
+            section_badge: "TTS"
+            keywords: "hardware preset ultra low fast lean balanced beefy cpu gpu ram performance"
+            sec: .TextToSpeech
+            sub_tab: 4u64
+        }
+        SettingsSearchEntry {
+            title: "Kokoro Compute Mode & DirectML GPU"
+            breadcrumb: "Text-to-Speech › Hardware & Models"
+            section_badge: "TTS"
+            keywords: "kokoro compute mode use gpu directml cpu fast low ram threads"
+            sec: .TextToSpeech
+            sub_tab: 4u64
+        }
+        SettingsSearchEntry {
+            title: "Enabled TTS Model Families & Clause Tuning"
+            breadcrumb: "Text-to-Speech › Hardware & Models"
+            section_badge: "TTS"
+            keywords: "kokoro kokoro_intl supertonic kitten_mini kitten_nano piper max clause words idle unload model path"
+            sec: .TextToSpeech
+            sub_tab: 4u64
+        }
+        SettingsSearchEntry {
+            title: "Local Offline TTS Models (Download)"
+            breadcrumb: "Text-to-Speech › Hardware & Models"
+            section_badge: "TTS"
+            keywords: "download local offline tts model onnx sherpa rescan"
+            sec: .TextToSpeech
+            sub_tab: 4u64
+        }
+        // Text-to-Speech -> Voice Blender (5)
+        SettingsSearchEntry {
+            title: "Voice Blender & Saved Custom Blends"
+            breadcrumb: "Text-to-Speech › Voice Blender"
+            section_badge: "TTS"
+            keywords: "voice blender mix custom blend embedding ratio save play"
+            sec: .TextToSpeech
+            sub_tab: 5u64
+        }
+
+        // Speech Recognition -> Whisper Engine (0)
+        SettingsSearchEntry {
+            title: "Whisper Speech Recognition & Thresholds"
+            breadcrumb: "Speech Recognition › Whisper Engine"
+            section_badge: "Speech"
+            keywords: "whisper stt speech recognition enable threshold silero vad threshold pause language"
+            sec: .SpeechRecognition
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Live Partial Transcripts & Style"
+            breadcrumb: "Speech Recognition › Whisper Engine"
+            section_badge: "Speech"
+            keywords: "live partials partial mode italic blocks garbled confirmed max speech interval idle unload"
+            sec: .SpeechRecognition
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Local Offline Whisper & Silero VAD Models"
+            breadcrumb: "Speech Recognition › Whisper Engine"
+            section_badge: "Speech"
+            keywords: "local offline whisper turbo small base tiny vulkan gpu igpu dgpu cpu fallback silero vad download"
+            sec: .SpeechRecognition
+            sub_tab: 0u64
+        }
+        // Speech Recognition -> Wake Phrase & Commands (1)
+        SettingsSearchEntry {
+            title: "Wake Phrase & Bot Voice Commands"
+            breadcrumb: "Speech Recognition › Wake Phrase & Commands"
+            section_badge: "Speech"
+            keywords: "wake phrase word listen window bot voice commands response voice output speed pitch"
+            sec: .SpeechRecognition
+            sub_tab: 1u64
+        }
+        // Speech Recognition -> Vocabulary & History (2)
+        SettingsSearchEntry {
+            title: "Custom Vocabulary, Prompt Context & Aliases"
+            breadcrumb: "Speech Recognition › Vocabulary & History"
+            section_badge: "Speech"
+            keywords: "vocabulary alias vocabulary aliases vocab alias aliases spoken canonical auto seed chatters voice commands rolling prompt context"
+            sec: .SpeechRecognition
+            sub_tab: 2u64
+        }
+        SettingsSearchEntry {
+            title: "Recent Transcripts History"
+            breadcrumb: "Speech Recognition › Vocabulary & History"
+            section_badge: "Speech"
+            keywords: "recent transcripts history clear stt"
+            sec: .SpeechRecognition
+            sub_tab: 2u64
+        }
+
+        // Subtitles (single page)
+        SettingsSearchEntry {
+            title: "Multi-Language Subtitles"
+            breadcrumb: "Subtitles"
+            section_badge: "Subtitles"
+            keywords: "subtitles captions multi language en es fr de ja ko zh tl pt preview"
+            sec: .Subtitles
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Subtitle Caption Layout Quick Controls"
+            breadcrumb: "Subtitles"
+            section_badge: "Subtitles"
+            keywords: "subtitle overlay position top bottom align center left fade scale max lines"
+            sec: .Subtitles
+            sub_tab: 0u64
+        }
+
+        // Rules & Safety -> Chat Rules (0)
+        SettingsSearchEntry {
+            title: "Global Chat Rules (Names, Emotes, Spam, Coalesce)"
+            breadcrumb: "Rules & Safety › Chat Rules › Global"
+            section_badge: "Rules"
+            keywords: "global chat rules speak names naturalize emotes deduplicate strip prefixes copypasta max duplicate words coalesce platform tag"
+            sec: .RulesSafety
+            sub_tab: 0u64
+            scope_idx: .Some(0u64)
+        }
+        SettingsSearchEntry {
+            title: "Allow @ Mentions to Broadcaster"
+            breadcrumb: "Rules & Safety › Chat Rules › Global"
+            section_badge: "Rules"
+            keywords: "broadcaster mentions @mentions replies leading ignore alert"
+            sec: .RulesSafety
+            sub_tab: 0u64
+            scope_idx: .Some(0u64)
+        }
+        SettingsSearchEntry {
+            title: "Speech Queue Tuning (Staleness & Catchup)"
+            breadcrumb: "Rules & Safety › Chat Rules › Global"
+            section_badge: "Rules"
+            keywords: "queue max age staleness catchup threshold speed burst"
+            sec: .RulesSafety
+            sub_tab: 0u64
+            scope_idx: .Some(0u64)
+        }
+        SettingsSearchEntry {
+            title: "Twitch Chat Rule Overrides"
+            breadcrumb: "Rules & Safety › Chat Rules › Twitch"
+            section_badge: "Rules"
+            keywords: "twitch override broadcaster mentions naturalize emotes zalgo ascii copypasta coalesce translate"
+            sec: .RulesSafety
+            sub_tab: 0u64
+            scope_idx: .Some(1u64)
+        }
+        SettingsSearchEntry {
+            title: "YouTube Chat Rule Overrides"
+            breadcrumb: "Rules & Safety › Chat Rules › YouTube"
+            section_badge: "Rules"
+            keywords: "youtube override broadcaster mentions naturalize emotes zalgo ascii copypasta coalesce translate"
+            sec: .RulesSafety
+            sub_tab: 0u64
+            scope_idx: .Some(2u64)
+        }
+        SettingsSearchEntry {
+            title: "TikTok Chat Rule Overrides"
+            breadcrumb: "Rules & Safety › Chat Rules › TikTok"
+            section_badge: "Rules"
+            keywords: "tiktok override broadcaster mentions naturalize emotes zalgo ascii copypasta coalesce translate"
+            sec: .RulesSafety
+            sub_tab: 0u64
+            scope_idx: .Some(3u64)
+        }
+        SettingsSearchEntry {
+            title: "Kick Chat Rule Overrides"
+            breadcrumb: "Rules & Safety › Chat Rules › Kick"
+            section_badge: "Rules"
+            keywords: "kick override broadcaster mentions naturalize emotes zalgo ascii copypasta coalesce translate"
+            sec: .RulesSafety
+            sub_tab: 0u64
+            scope_idx: .Some(4u64)
+        }
+        // Rules & Safety -> Auto-Voices (1)
+        SettingsSearchEntry {
+            title: "Auto-Assigned Chatter Voices"
+            breadcrumb: "Rules & Safety › Auto-Voices"
+            section_badge: "Rules"
+            keywords: "auto voices hash chatter smart gender unknown policy auto blend avoid reserved disabled voices"
+            sec: .RulesSafety
+            sub_tab: 1u64
+        }
+        // Rules & Safety -> Bot Filtering (2)
+        SettingsSearchEntry {
+            title: "Ignore Broadcaster / Streamer Self-Chat"
+            breadcrumb: "Rules & Safety › Bot Filtering"
+            section_badge: "Rules"
+            keywords: "ignore broadcaster streamer self chat skip reading"
+            sec: .RulesSafety
+            sub_tab: 2u64
+        }
+        SettingsSearchEntry {
+            title: "Known Bots, Custom Ignored & Allow Overrides"
+            breadcrumb: "Rules & Safety › Bot Filtering"
+            section_badge: "Rules"
+            keywords: "bots ignore known auto update custom bot allow override"
+            sec: .RulesSafety
+            sub_tab: 2u64
+        }
+        // Rules & Safety -> Safety & Hotkeys (3)
+        SettingsSearchEntry {
+            title: "Blocked Words & Flood Protection (Zalgo / ASCII)"
+            breadcrumb: "Rules & Safety › Safety & Hotkeys"
+            section_badge: "Rules"
+            keywords: "safety blocked words bad words zalgo ascii art filter flood"
+            sec: .RulesSafety
+            sub_tab: 3u64
+        }
+        SettingsSearchEntry {
+            title: "Global Hotkeys (Panic Mute & Cycle TTS Mode)"
+            breadcrumb: "Rules & Safety › Safety & Hotkeys"
+            section_badge: "Rules"
+            keywords: "hotkey hotkeys panic mute cycle tts mode ctrl shift apply shortcut"
+            sec: .RulesSafety
+            sub_tab: 3u64
+        }
+
+        // Translation -> Providers & Cache (0)
+        SettingsSearchEntry {
+            title: "Ordered Translation Provider Chain"
+            breadcrumb: "Translation › Providers & Cache"
+            section_badge: "Translation"
+            keywords: "translation provider chain order priority lan ollama deepl google libretranslate mymemory api key url model email"
+            sec: .Translation
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Live Language Detector & Sentence Cache"
+            breadcrumb: "Translation › Providers & Cache"
+            section_badge: "Translation"
+            keywords: "detect language test translate live cache clear sentence"
+            sec: .Translation
+            sub_tab: 0u64
+        }
+        // Translation -> Target & Filtering (1)
+        SettingsSearchEntry {
+            title: "Auto-Translate Target Language & Routing"
+            breadcrumb: "Translation › Target & Filtering"
+            section_badge: "Translation"
+            keywords: "auto translate target language routing priority round robin foreign chat"
+            sec: .Translation
+            sub_tab: 1u64
+        }
+        SettingsSearchEntry {
+            title: "Min Confidence & Ignored Phrases"
+            breadcrumb: "Translation › Target & Filtering"
+            section_badge: "Translation"
+            keywords: "min confidence threshold ignore phrases gg lol skip"
+            sec: .Translation
+            sub_tab: 1u64
+        }
+
+        // Platforms (single page)
+        SettingsSearchEntry {
+            title: "Streaming Platforms & Connections"
+            breadcrumb: "Platforms"
+            section_badge: "Platforms"
+            keywords: "platforms streaming connections enable disable twitch youtube kick tiktok oauth"
+            sec: .Platforms
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Twitch Connection, Device Code OAuth & Channel Points"
+            breadcrumb: "Platforms › Twitch"
+            section_badge: "Platforms"
+            keywords: "twitch broadcaster connect oauth device code bot account username custom reward mod commands"
+            sec: .Platforms
+            sub_tab: 0u64
+            scope_idx: .Some(0u64)
+        }
+        SettingsSearchEntry {
+            title: "YouTube Live Connection & OAuth"
+            breadcrumb: "Platforms › YouTube"
+            section_badge: "Platforms"
+            keywords: "youtube broadcaster handle video id connect oauth super chat"
+            sec: .Platforms
+            sub_tab: 0u64
+            scope_idx: .Some(1u64)
+        }
+        SettingsSearchEntry {
+            title: "Kick Connection & OAuth"
+            breadcrumb: "Platforms › Kick"
+            section_badge: "Platforms"
+            keywords: "kick broadcaster slug chatroom connect oauth"
+            sec: .Platforms
+            sub_tab: 0u64
+            scope_idx: .Some(2u64)
+        }
+        SettingsSearchEntry {
+            title: "TikTok Connection & TikFinity Bridge"
+            breadcrumb: "Platforms › TikTok"
+            section_badge: "Platforms"
+            keywords: "tiktok broadcaster username eulerstream tikfinity outbound like events connect"
+            sec: .Platforms
+            sub_tab: 0u64
+            scope_idx: .Some(3u64)
+        }
+
+        // OBS & Overlays -> Core Overlays (0)
+        SettingsSearchEntry {
+            title: "Unified Canvas Overlay & Mode"
+            breadcrumb: "OBS & Overlays › Core Overlays"
+            section_badge: "OBS"
+            keywords: "obs overlay unified canvas individual sources browser url preview layout drag snap"
+            sec: .ObsOverlays
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Global Overlay Colors & Theme"
+            breadcrumb: "OBS & Overlays › Core Overlays"
+            section_badge: "OBS"
+            keywords: "overlay theme colors opacity border radius font scale"
+            sec: .ObsOverlays
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Overlay Layers (Now Speaking, Live Chat, Subtitles)"
+            breadcrumb: "OBS & Overlays › Core Overlays"
+            section_badge: "OBS"
+            keywords: "overlay layers z-order scale align bounds style chat tts subtitles plugin widget"
+            sec: .ObsOverlays
+            sub_tab: 0u64
+        }
+        // OBS & Overlays -> Chat Views Display (1)
+        SettingsSearchEntry {
+            title: "Chat Views Display Options"
+            breadcrumb: "OBS & Overlays › Chat Views Display"
+            section_badge: "OBS"
+            keywords: "chat feed display scale scroll direction summary position animate emotes group consecutive mirror overlay style"
+            sec: .ObsOverlays
+            sub_tab: 1u64
+        }
+        // OBS & Overlays -> Stream Deck & API (2)
+        SettingsSearchEntry {
+            title: "Elgato Stream Deck Plugin Export (.sdPlugin)"
+            breadcrumb: "OBS & Overlays › Stream Deck & API"
+            section_badge: "OBS"
+            keywords: "stream deck sdplugin elgato export integration"
+            sec: .ObsOverlays
+            sub_tab: 2u64
+        }
+        SettingsSearchEntry {
+            title: "Network Binding, LAN Host & Control API"
+            breadcrumb: "OBS & Overlays › Stream Deck & API"
+            section_badge: "OBS"
+            keywords: "network binding port lan ip 0.0.0.0 127.0.0.1 control api bearer auth token"
+            sec: .ObsOverlays
+            sub_tab: 2u64
+        }
+
+        // Remote Processing (single page)
+        SettingsSearchEntry {
+            title: "Remote LAN GPU Worker & Offload"
+            breadcrumb: "Remote Processing"
+            section_badge: "Remote"
+            keywords: "remote processing lan scan probe gpu worker offload tts stt translate fallback local sherpa"
+            sec: .RemoteProcessing
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Offloaded TTS Model Families & Ollama Model"
+            breadcrumb: "Remote Processing"
+            section_badge: "Remote"
+            keywords: "remote kokoro supertonic kitten_mini kitten_nano piper translate model gemma"
+            sec: .RemoteProcessing
+            sub_tab: 0u64
+        }
+
+        // Plugins (single page)
+        SettingsSearchEntry {
+            title: "Discovered Plugins, Curated Catalog & Trust Approval"
+            breadcrumb: "Plugins"
+            section_badge: "Plugins"
+            keywords: "plugins wasm native sha256 trust curated browse install uninstall rescan"
+            sec: .Plugins
+            sub_tab: 0u64
+        }
+        SettingsSearchEntry {
+            title: "Plugin Host Settings & Extra Search Paths"
+            breadcrumb: "Plugins"
+            section_badge: "Plugins"
+            keywords: "plugin host extra paths disabled plugins plugin settings approved export revoke"
+            sec: .Plugins
+            sub_tab: 0u64
+        }
+    ]
+}
+
+fn entry_match_rank(e: SettingsSearchEntry, q: str) -> i32 {
+    let t = std.text.ascii_lower_str(e.title)
+    let b = std.text.ascii_lower_str(e.breadcrumb)
+    let s = std.text.ascii_lower_str(e.section_badge)
+    let k = std.text.ascii_lower_str(e.keywords)
+    if (t.starts_with(q)) { return 0 }
+    if (t.contains(q)) { return 1 }
+    if (b.contains(q) || s.contains(q)) { return 2 }
+    if (k.contains(q)) { return 3 }
+    -1
+}
+
+pub fn search_settings_entries(q_raw: str) -> Vec<SettingsSearchEntry> {
+    let q = std.text.ascii_lower_str(q_raw.trim())
+    let all = all_settings_search_entries()
+    if (q.is_empty()) { return all }
+    let ranked: Vec<(i32, SettingsSearchEntry)> = []
+    for e in all {
+        let r = entry_match_rank(e, q)
+        if (r >= 0) {
+            ranked.push((r, e.clone()))
+        }
+    }
+    let out: Vec<SettingsSearchEntry> = []
+    for bucket: u64 in 0..4u64 {
+        let b_i32 = bucket.to_i32()
+        for (r, e) in ranked {
+            if (r == b_i32) {
+                out.push(e.clone())
+            }
+        }
+    }
+    out
+}
+
+fn search_entry_platform_id(e: SettingsSearchEntry) -> Option<str> {
+    let .Some(si) = e.scope_idx else { return .None }
+    match (e.sec) {
+        .TextToSpeech => {
+            if (e.sub_tab == 1u64 || e.sub_tab == 2u64) {
+                .Some(scope_platform_id(si))
+            } else {
+                .None
+            }
+        }
+        .RulesSafety => {
+            if (e.sub_tab == 0u64 && si > 0u64) {
+                .Some(scope_platform_id(si - 1u64))
+            } else {
+                .None
+            }
+        }
+        .Platforms => {
+            match (si) {
+                0u64 => .Some("twitch")
+                1u64 => .Some("youtube")
+                2u64 => .Some("kick")
+                3u64 => .Some("tiktok")
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn search_settings_entries_for_state(s: DesktopState, q_raw: str) -> Vec<SettingsSearchEntry> {
+    let raw = search_settings_entries(q_raw)
+    let out: Vec<SettingsSearchEntry> = []
+    for e in raw {
+        if (search_entry_platform_id(e) is .Some(pid)) {
+            if (find_platform_idx_by_id(s, pid) is .Some(pi)) {
+                if (!s.platforms[pi].enabled) {
+                    continue
+                }
+            }
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+pub fn settings_section_matches_query_full(sec: SettingsSection, q_raw: str) -> bool {
+    let q = std.text.ascii_lower_str(q_raw.trim())
+    if (q.is_empty()) { return true }
+    if (std.text.ascii_lower_str(sec.label()).contains(q)) { return true }
+    let entries = search_settings_entries(q)
+    for e in entries {
+        if (e.sec == sec) { return true }
+    }
+    false
+}
+
+pub fn draw_settings_search_overlay(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let q = s.settings_search.trim()
+    if (q.is_empty()) { return }
+    let matches = search_settings_entries_for_state(s, q)
+    let total = matches.len()
+    let max_show = std.num.min<u64>(total, 8u64)
+    let sel_idx = if (total > 0u64) { std.num.min<u64>(s.settings_search_selected_idx, total - 1u64) } else { 0u64 }
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.srgb(5, 8, 18, 0.58))
+    })
+    let pop_st = v.style(ui.Style {
+        overlay: true
+        bg: .Some(tc_kit.surface())
+        border_w: 1.5
+        border: .Some(tc_kit.sky_deep())
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets.all(10.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.55
+    })
+    let count_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+        color: .Some(tc_kit.sky())
+    })
+    let hint_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(tc_kit.muted())
+    })
+    let row_title_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(tc_kit.white())
+    })
+    let row_crumb_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(tc_kit.sky())
+    })
+    let wrap_pad = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 52.0, right: 0.0, bottom: 0.0 }
+    })
+
+    // Wrap scrim + anchored dropdown card in a single overlay stack (matching tc_kit.modal)
+    v.stack("ss_overlay", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("ss_scrim", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(.SetSettingsSearch(""))
+        v.decorative()
+        v.col("ss_anchor", ui.Box.fill().with_style(wrap_pad)) { mut v =>
+            v.col("ss_card", ui.Box.col(6.0).with_w(.Fixed { pt: 540.0 }).with_h(.Hug).with_style(pop_st)) { mut v =>
+                v.row("ss_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    let m_lbl = if (total == 1u64) { "1 MATCH" } else { "${total} MATCHES" }
+                    v.text("cnt", m_lbl, count_st)
+                    v.space()
+                    v.text("hnt", "Enter jump · Esc close", hint_st)
+                }
+                tc_kit.divider(mut v, "ss_div")
+                if (total == 0u64) {
+                    tc_kit.empty_state(
+                        mut v,
+                        "ss_none",
+                        .Search,
+                        "No matching settings",
+                        "Try searching for broadcaster, mic, whisper, subtitles, stream deck, or backup.",
+                    )
+                } else {
+                    v.col("ss_list", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        for i in 0..max_show {
+                            let e = matches[i]
+                            let is_sel = i == sel_idx
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(if (is_sel) { tc_kit.sky_tint() } else { tc_kit.card_bg() })
+                                hover_bg: .Some(tc_kit.sky_tint())
+                                border_w: 1.0
+                                border: .Some(if (is_sel) { tc_kit.sky_deep() } else { tc_kit.border_subtle() })
+                                radius: 6.0
+                                pad: ui.Insets.xy(10.0, 7.0)
+                            })
+                            v.row("ssr_${i}", ui.Box.row(9.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                                v.on_click(.JumpToSettings { sec: e.sec, sub_tab: e.sub_tab, scope_idx: e.scope_idx })
+                                tc_kit.draw_icon(mut v, "ic", settings_icon(e.sec), 14.0, if (is_sel) { tc_kit.sky() } else { tc_kit.muted() })
+                                v.col("tx", ui.Box.col(1.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                                    v.text("tl", e.title, row_title_st)
+                                    v.text("cr", e.breadcrumb, row_crumb_st)
+                                }
+                                tc_kit.badge(mut v, "bg", e.section_badge, tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
+                            }
+                        }
+                    }
+                    if (total > max_show) {
+                        tc_kit.divider(mut v, "ss_foot_div")
+                        let foot_pad = v.style(ui.Style { pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 0.0 } })
+                        v.row("ss_more_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_style(foot_pad)) { mut v =>
+                            v.text("ss_more", "Showing ${max_show} of ${total} matches — refine query to narrow results", hint_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

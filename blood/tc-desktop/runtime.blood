@@ -179,6 +179,7 @@ pub enum RuntimeCmd {
     BotClearQueue(str)
     ObsCmd(tc_obs.ObsCommand)
     ResolveAutoModMessage { msg_id: str, action: str, oauth_token: str }
+    OpenPathDialog { target: str, title: str, filter_kind: str, folder: bool }
     Shutdown
 }
 
@@ -264,6 +265,7 @@ pub enum BackendEvent {
     GoConfigSavedRaw(Option<str>)
     ConfigReloaded(LoadedGoConfigEvent)
     BackupImported { ok: bool, detail: str, reloaded_cfg: Option<LoadedGoConfigEvent> }
+    PathPicked { target: str, path: str }
     Toast { msg: str, is_err: bool }
 }
 

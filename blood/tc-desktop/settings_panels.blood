@@ -1,32 +1,7 @@
 namespace tc_desktop
 
-// Modular Obsidian Slate Settings parity cards (Wave B — 15 Go sections).
-// Covers all 15 Settings sections matching Go internal/ui/settings*.go
-// while strictly excluding 3D Spatial Audio controls (BD11).
-
-pub fn settings_section_matches_query_full(sec: SettingsSection, q_raw: str) -> bool {
-    let q = std.text.ascii_lower_str(q_raw.trim())
-    if (q.is_empty()) { return true }
-    if (std.text.ascii_lower_str(sec.label()).contains(q)) { return true }
-    let kw = match (sec) {
-        .General => "general application features system overview tray hotkey minimize geometry shell window ui scale update startup skipped version master feature tts event logging bot automation translation whisper stt voice subtitles plugins streaming services enabled"
-        .AudioDevices => "audio devices outputs additional output add edit remove sink speaker mic microphone duck ducking gate threshold dbfs release vu preset obs mic mute sync sounds alert chimes play alert when disabled sound path alert cooldown translation chime wake sound"
-        .TextToSpeech => "tts text to speech voice blender kokoro supertonic kitten piper kokoro_intl kitten_mini kitten_nano favorites custom blend edit family gender pitch speed download output mode always on auto afk auto idle off timeout use gpu directml compute mode cpu fast low ram enabled models num threads max clause words idle unload minutes model path hardware preset"
-        .SpeechRecognition => "speech recognition whisper stt silero vad threshold vulkan gpu cpu fallback transcript vocab vocabulary alias aliases spoken canonical auto seed chatters voice commands rolling prompt context wake phrase word window response voice speed pitch output max speech live partials partial mode italic blocks garbled confirmed interval idle unload"
-        .Subtitles => "subtitles captions multi language overlay position align fade scale max lines custom css obs mute sync websocket host port password enabled auto reconnect"
-        .RulesSafety => "rules safety bots global chat speak names naturalize emotes strip prefixes copypasta dup coalesce mentions broadcaster alert hash chatter smart gender unknown policy disabled voices auto blend avoid reserved queue max age catchup threshold speed blocked words block default bad words auto update zalgo ascii netguard ssrf known ignore allow remove chip"
-        .Translation => "translation translate ollama deepl google libretranslate mymemory cache clear detect language min confidence ignore phrases chime sound path provider chain order priority round robin up down"
-        .ObsOverlays => "obs overlays browser chat subtitles tts unified now speaking css token bearer api stream deck designer layout"
-        .LogsBackups => "chat views history logs backups event retention stt transcript coalesce compact chat retention session resume window db path events.db chat feed display scale scroll direction summary position animate emotes show chat input group consecutive messages mirror overlay style backup zip import restore streamdeck sdplugin config json snapshots rollback pre-blood bak"
-        .RemoteProcessing => "remote processing lan scan gpu worker offload tts stt translate fallback local tts models kokoro supertonic kitten_mini kitten_nano piper translate model sync vram"
-        .Plugins => "plugins enabled wasm tcrp native sha256 trust ui.proto kv sqlite csharp roslyn sidecar extra paths disabled plugins plugin settings declarative approved export paths revoke curated"
-        .Twitch => "twitch oauth device code eventsub helix read mode prefix ignored prefixes role gated paid only roles broadcaster mod vip subscriber follower member fan_club founder verified og custom reward mod commands notifications threshold template voice pitch sound override d42"
-        .YouTube => "youtube oauth super chat sticker membership read mode prefix ignored prefixes role gated paid only roles broadcaster mod vip subscriber follower member fan_club founder verified og notifications threshold template voice pitch sound override d42"
-        .TikTok => "tiktok username eulerstream tikfinity outbound gift like fan club level read mode prefix ignored prefixes role gated paid only roles broadcaster mod vip subscriber follower member fan_club founder verified og notifications threshold template voice pitch sound override d42"
-        .Kick => "kick slug chatroom oauth read mode prefix ignored prefixes role gated paid only roles broadcaster mod vip subscriber follower member fan_club founder verified og notifications threshold template voice pitch sound override d42"
-    }
-    kw.contains(q)
-}
+// Modular Obsidian Slate Settings cards (Option 2 reorganization).
+// Search index & floating jump-to-setting dropdown live in settings_search.blood.
 
 fn str_list_contains_ci(list: [str], target: str) -> bool {
     let want = std.text.ascii_lower_str(target.trim())
@@ -34,6 +9,53 @@ fn str_list_contains_ci(list: [str], target: str) -> bool {
         if (std.text.ascii_lower_str(item.trim()) == want) { return true }
     }
     false
+}
+
+pub fn draw_path_picker_row(
+    key: str,
+    label: str,
+    placeholder: str,
+    value: str,
+    target: str,
+    dialog_title: str,
+    filter_kind: str,
+    folder: bool,
+    on_change: (move str) -> DesktopMsg,
+    on_submit: Option<DesktopMsg>,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let lbl_st = tc_kit.st_label(mut v)
+    v.col(key, ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        if (!label.is_empty()) {
+            v.text("l", label, lbl_st)
+        }
+        v.row("r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            match (on_submit) {
+                .Some(sub_msg) => tc_kit.text_input_submit(mut v, "in", placeholder, value, .Fill, on_change, sub_msg.clone(), .None)
+                .None => tc_kit.text_input(mut v, "in", placeholder, value, .Fill, on_change)
+            }
+            tc_kit.btn(
+                mut v,
+                "br",
+                "Browse...",
+                .Secondary,
+                .None,
+                false,
+                .BrowsePath { target: target.clone(), title: dialog_title.clone(), filter_kind: filter_kind.clone(), folder: folder },
+            )
+            if (!value.trim().is_empty()) {
+                tc_kit.btn(
+                    mut v,
+                    "cl",
+                    "Clear",
+                    .Ghost,
+                    .Some(.X),
+                    false,
+                    .PathPicked { target: target.clone(), path: "" },
+                )
+            }
+        }
+    }
 }
 
 pub fn draw_config_load_error_banner(s: DesktopState, mut v: ui.View<DesktopMsg>) {
@@ -59,7 +81,7 @@ pub fn draw_config_load_error_banner(s: DesktopState, mut v: ui.View<DesktopMsg>
             v.space()
             tc_kit.badge(mut v, "lock", "WRITE-GUARD ACTIVE", tc_kit.surface(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
         }
-        v.text("desc", "TownCrier refused to overwrite your existing config.json so no settings are lost. Fix the file, import a backup ZIP, or roll back a snapshot in Remote & Backups.", body_st)
+        v.text("desc", "TownCrier refused to overwrite your existing config.json so no settings are lost. Fix the file, import a backup ZIP, or roll back a snapshot in History & Backups.", body_st)
         v.text("err", s.config_load_error, mono_st)
     }
 }
@@ -101,9 +123,9 @@ pub fn draw_general_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
     }
 
-    // Application Features, Streaming Services, Display Scaling & Updates
+    // Application Features, Streaming Services & Updates (tab 0)
     tc_kit.card(mut v, "gen_app_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "ga_h", "Application Features, Display & Updates", "Top-level subsystem switches, streaming services, UI scaling, and startup update checks") { mut _v => () }
+        tc_kit.card_header(mut v, "ga_h", "Application Features & Services", "Top-level subsystem switches, streaming connectors, and startup update checks") { mut _v => () }
         v.text("mf_l", "Application Features", tc_kit.st_label(mut v))
         let mf_cols: [ui.GridTrack; 3] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
         v.grid("mf_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, mf_cols) { mut v =>
@@ -122,19 +144,6 @@ pub fn draw_general_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 tc_kit.toggle(mut v, "svc_${p.id}", p.label, p.enabled, .TogglePlatformEnabled(pi))
             }
         }
-        tc_kit.divider(mut v, "ga_d1")
-        let sc_opts: [str; 5] = ["0.85", "1.0", "1.15", "1.25", "1.5"]
-        let sc_lbls: [str; 5] = ["85%", "100%", "115%", "125%", "150%"]
-        let sc_idx: u64 = 1u64
-        for i in 0..5u64 {
-            if (sc_opts[i] == s.ui_scale.trim()) { sc_idx = i }
-        }
-        v.row("sc_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            v.text("sc_l", "Display & Scaling:", body_st)
-            tc_kit.segments(mut v, "sc_seg", sc_lbls, sc_idx) { idx => .SetUiScale(sc_opts[idx].clone()) }
-            v.space()
-            v.text("sc_cur", "config: ${s.ui_scale}", tc_kit.st_mono_muted(mut v))
-        }
         tc_kit.divider(mut v, "ga_d2")
         v.row("upd_r", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.toggle(mut v, "upd_chk", "Check for Updates on Startup", s.update_check_on_startup, .ToggleUpdateCheckOnStartup)
@@ -147,19 +156,67 @@ pub fn draw_general_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 }
 
-pub fn draw_general_rules_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
-    let muted_st = tc_kit.st_muted(mut v)
+pub fn draw_general_display_tray_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
+    tc_kit.card(mut v, "gen_disp_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "gd_h", "Display Scaling & Appearance", "Adjust interface zoom level for your monitor DPI") { mut _v => () }
+        let sc_opts: [str; 5] = ["0.85", "1.0", "1.15", "1.25", "1.5"]
+        let sc_lbls: [str; 5] = ["85%", "100%", "115%", "125%", "150%"]
+        let sc_idx: u64 = 1u64
+        for i in 0..5u64 {
+            if (sc_opts[i] == s.ui_scale.trim()) { sc_idx = i }
+        }
+        v.row("sc_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("sc_l", "UI Scale:", body_st)
+            tc_kit.segments(mut v, "sc_seg", sc_lbls, sc_idx) { idx => .SetUiScale(sc_opts[idx].clone()) }
+        }
+    }
+    tc_kit.card(mut v, "shell_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(
+            mut v,
+            "sh_h",
+            "System Tray & Startup",
+            "Window size: ${s.win_width.to_i32()}×${s.win_height.to_i32()} · Single-instance lock active",
+        ) { mut v =>
+            tc_kit.btn(mut v, "sh_hk_go", "Global Hotkeys ->", .Ghost, .Some(.Shield), false, .JumpToSettings { sec: .RulesSafety, sub_tab: 3u64, scope_idx: .None })
+        }
+        v.row("sh_togs", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.toggle(mut v, "sh_tray", "Keep in Tray on Close", s.keep_in_tray_on_close, .ToggleKeepInTray)
+            tc_kit.toggle(mut v, "sh_min", "Start Minimized", s.start_minimized, .ToggleStartMinimized)
+        }
+    }
+}
 
-    // Extended Global Chat Rules & @Mentions
-    tc_kit.card(mut v, "gen_mentions_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "gm_h", "Text Normalization, Copypasta & @Mentions", "Fine-grained global chat reading rules inherited by all platforms") { mut _v => () }
-        v.row("gm_t1", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+pub fn draw_global_chat_rules_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let lbl_st = tc_kit.st_label(mut v)
+
+    // Single merged Global Chat Rules card (Speaker/Username, Emotes & Spam, @Mentions)
+    tc_kit.card(mut v, "gr_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "gh_h", "Global Chat Rules", "Inherited by every platform unless overridden individually above") { mut _v => () }
+
+        v.text("s_usr", "Speaker & Username", lbl_st)
+        v.row("r_usr", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.toggle(mut v, "gn", "Speak Viewer Names", s.session.config.base.global_chat_rules.speak_names, .ToggleSpeakNames)
             tc_kit.toggle(mut v, "nat_nm", "Naturalize Viewer Handles", s.naturalize_names, .ToggleNaturalizeNames)
+            tc_kit.toggle(mut v, "gp", "Speak Platform Name", s.session.config.base.global_chat_rules.speak_platform_name, .ToggleSpeakPlatform)
+        }
+        tc_kit.slider(mut v, "gcs", "Coalesce Same Speaker: ${s.coalesce_sec.to_i32()}s", s.coalesce_sec, 0.0, 60.0, 5.0, 290.0) { val => .SetCoalesceSec(val) }
+
+        tc_kit.divider(mut v, "gr_d1")
+        v.text("s_em", "Emotes & Spam", lbl_st)
+        v.row("r_em", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.toggle(mut v, "ge", "Speak Emotes", s.session.config.base.global_chat_rules.speak_emotes, .ToggleSpeakEmotes)
+            tc_kit.toggle(mut v, "gd", "Deduplicate Emotes", s.session.config.base.global_chat_rules.deduplicate_emotes, .ToggleDedupeEmotes)
             tc_kit.toggle(mut v, "str_ep", "Strip Emote Prefixes", s.strip_emote_prefixes, .ToggleStripEmotePrefixes)
         }
-        tc_kit.slider(mut v, "cp_win", "Copypasta Dedupe Window: ${s.copypasta_window_sec}s", s.copypasta_window_sec.to_f32(), 0.0, 180.0, 5.0, 290.0) { val => .SetCopypastaWindowSec(val) }
-        tc_kit.divider(mut v, "gm_d1")
+        v.row("r_em_sl", ui.Box.row(20.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.slider(mut v, "gmd", "Max Duplicate Words: ${s.max_dup_words.to_i32()}", s.max_dup_words, 0.0, 5.0, 1.0, 240.0) { val => .SetMaxDupWords(val) }
+            tc_kit.slider(mut v, "cp_win", "Copypasta Dedupe Window: ${s.copypasta_window_sec}s", s.copypasta_window_sec.to_f32(), 0.0, 180.0, 5.0, 240.0) { val => .SetCopypastaWindowSec(val) }
+        }
+
+        tc_kit.divider(mut v, "gr_d2")
+        v.text("s_mn", "@Mentions", lbl_st)
         let mn_lbls: [str; 3] = ["Read All @", "Ignore Replies/Leading", "Ignore All @"]
         let mn_idx: u64 = match (s.ignore_mentions_mode) {
             "replies_and_leading" => 1u64
@@ -173,8 +230,24 @@ pub fn draw_general_rules_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) 
         v.row("mn_t", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.toggle(mut v, "mn_bc", "Allow Broadcaster @Mentions", s.allow_broadcaster_mentions, .ToggleAllowBroadcasterMentions)
             tc_kit.toggle(mut v, "mn_al", "Play Alert on Ignored @Mention", s.play_alert_on_ignored_mention, .TogglePlayAlertOnIgnoredMention)
+            tc_kit.btn(mut v, "mn_snd", "Alert Sound ->", .Ghost, .Some(.Speaker), false, .JumpToSettings { sec: .AudioDevices, sub_tab: 2u64, scope_idx: .None })
         }
     }
+
+    // Speech Queue Tuning Card
+    tc_kit.card(mut v, "queue_tune_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "qt_h", "Speech Queue Tuning", "Staleness protection drops old chat during bursts while keeping paid events") { mut _v => () }
+        v.row("qt_sl", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.slider(mut v, "q_age", "Max Age (Staleness): ${s.queue_max_age_sec}s", s.queue_max_age_sec.to_f32(), 5.0, 120.0, 5.0, 210.0) { val => .SetQueueMaxAgeSec(val) }
+            tc_kit.slider(mut v, "q_thr", "Catchup Threshold: ${s.queue_catchup_threshold} msgs", s.queue_catchup_threshold.to_f32(), 1.0, 30.0, 1.0, 210.0) { val => .SetQueueCatchupThreshold(val) }
+            tc_kit.slider(mut v, "q_spd", "Catchup Speed: ${tc_ws.fmt_f64_1dp(s.queue_catchup_speed.to_f64())}x", s.queue_catchup_speed, 1.0, 2.5, 0.1, 210.0) { val => .SetQueueCatchupSpeed(val) }
+        }
+    }
+}
+
+pub fn draw_auto_voices_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = tc_kit.st_muted(mut v)
+    let body_st = tc_kit.st_body(mut v)
 
     // Auto-Assigned Chatter Voices
     tc_kit.card(mut v, "auto_voices_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
@@ -229,16 +302,6 @@ pub fn draw_general_rules_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) 
             }
         }
     }
-
-    // Speech Queue Tuning Card
-    tc_kit.card(mut v, "queue_tune_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "qt_h", "Speech Queue Tuning", "Staleness protection drops old chat during bursts while keeping paid events") { mut _v => () }
-        v.row("qt_sl", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.slider(mut v, "q_age", "Max Age (Staleness): ${s.queue_max_age_sec}s", s.queue_max_age_sec.to_f32(), 5.0, 120.0, 5.0, 210.0) { val => .SetQueueMaxAgeSec(val) }
-            tc_kit.slider(mut v, "q_thr", "Catchup Threshold: ${s.queue_catchup_threshold} msgs", s.queue_catchup_threshold.to_f32(), 1.0, 30.0, 1.0, 210.0) { val => .SetQueueCatchupThreshold(val) }
-            tc_kit.slider(mut v, "q_spd", "Catchup Speed: ${tc_ws.fmt_f64_1dp(s.queue_catchup_speed.to_f64())}x", s.queue_catchup_speed, 1.0, 2.5, 0.1, 210.0) { val => .SetQueueCatchupSpeed(val) }
-        }
-    }
 }
 
 pub fn draw_removable_chips_grid(
@@ -260,11 +323,9 @@ pub fn draw_removable_chips_grid(
     }
 }
 
-pub fn draw_audio_outputs_and_sounds_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+pub fn draw_additional_audio_outputs_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let muted_st = tc_kit.st_muted(mut v)
-    let body_st = tc_kit.st_body(mut v)
-
-    // Additional Audio Outputs (audio.outputs[]) with detected device dropdowns
+    let lbl_st = tc_kit.st_label(mut v)
     let sink_opts: Vec<str> = if (s.audio_sinks.len() > 0u64) { s.audio_sinks.clone() } else { ["default"] }
     tc_kit.card(mut v, "audio_outputs_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
         tc_kit.card_header(mut v, "ao_h", "Additional Audio Outputs (${s.audio_outputs.len()})", "Route specific alerts, voice responses, or plugin audio to secondary devices") { mut v =>
@@ -275,7 +336,6 @@ pub fn draw_audio_outputs_and_sounds_cards(s: DesktopState, mut v: ui.View<Deskt
         } else {
             for oi in 0..s.audio_outputs.len() {
                 let ao = s.audio_outputs[oi]
-                let a_id = ao.id.clone()
                 let a_nm = ao.name.clone()
                 let a_dev_id = ao.device_id.clone()
                 let a_dev_nm = ao.device_name.clone()
@@ -291,15 +351,15 @@ pub fn draw_audio_outputs_and_sounds_cards(s: DesktopState, mut v: ui.View<Deskt
                 let row_open = s.open_out_row_dd == .Some(oi)
                 tc_kit.well(mut v, "ao_${oi}", .Fill, 6.0) { mut v =>
                     v.row("top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.badge(mut v, "id", a_id, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
                         let nm_dev_id = a_dev_id.clone()
                         let nm_dev_nm = a_dev_nm.clone()
-                        tc_kit.text_input(mut v, "nm", "Output label", a_nm.clone(), .Fixed { pt: 160.0 }) { move t =>
+                        tc_kit.text_input(mut v, "nm", "Output label", a_nm.clone(), .Fixed { pt: 190.0 }) { move t =>
                             .UpdateAudioOutput { idx: oi, name: t, device_id: nm_dev_id.clone(), device_name: nm_dev_nm.clone(), volume: a_vol }
                         }
-                        tc_kit.dropdown_fill(mut v, "dv_dd", row_dev_opts.view_of(), row_dev_idx, row_open, 190.0, "Select output device...", .ToggleAudioOutputRowDd(oi)) { di =>
+                        tc_kit.dropdown_fill(mut v, "dv_dd", row_dev_opts.view_of(), row_dev_idx, row_open, 210.0, "Select output device...", .ToggleAudioOutputRowDd(oi)) { di =>
                             .PickAudioOutputRowDevice { idx: oi, dev_idx: di }
                         }
+                        v.space()
                         tc_kit.btn(mut v, "rm", "Remove", .Danger, .Some(.Trash), false, .RemoveAudioOutput(oi))
                     }
                     let vl_nm = a_nm.clone()
@@ -314,16 +374,25 @@ pub fn draw_audio_outputs_and_sounds_cards(s: DesktopState, mut v: ui.View<Deskt
         tc_kit.divider(mut v, "ao_div")
         let add_dev_idx = sync_idx_by_name(sink_opts.view_of(), s.new_audio_output_device)
         v.row("ao_add", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input(mut v, "aon", "New output name (e.g. Alerts)", s.new_audio_output_name, .Fixed { pt: 175.0 }) { move t => .SetNewAudioOutputName(t) }
-            tc_kit.dropdown_fill(mut v, "aod_dd", sink_opts.view_of(), add_dev_idx, s.open_add_out_dd, 190.0, "Select device...", .ToggleNewAudioOutputDd) { di => .PickNewAudioOutputDevice(di) }
+            v.col("aon_c", ui.Box.col(2.0).with_w(.Fixed { pt: 175.0 }).with_h(.Hug)) { mut v =>
+                v.text("l", "Output Label:", lbl_st)
+                tc_kit.text_input(mut v, "aon", "e.g. Alerts", s.new_audio_output_name, .Fill) { move t => .SetNewAudioOutputName(t) }
+            }
+            v.col("aod_c", ui.Box.col(2.0).with_w(.Fixed { pt: 195.0 }).with_h(.Hug)) { mut v =>
+                v.text("l", "Device:", lbl_st)
+                tc_kit.dropdown_fill(mut v, "aod_dd", sink_opts.view_of(), add_dev_idx, s.open_add_out_dd, 190.0, "Select device...", .ToggleNewAudioOutputDd) { di => .PickNewAudioOutputDevice(di) }
+            }
             tc_kit.slider(mut v, "aov", "Vol: ${(s.new_audio_output_volume * 100.0).to_i32()}%", s.new_audio_output_volume, 0.0, 1.0, 0.05, 125.0) { val => .SetNewAudioOutputVolume(val) }
             tc_kit.btn(mut v, "aob", "Add Output", .Primary, .Some(.Plus), false, .AddAudioOutput)
         }
     }
+}
 
-    // OBS Mic Mute Sync Card
+pub fn draw_obs_mic_sync_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
     tc_kit.card(mut v, "obs_mic_sync_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "oms_h", "OBS Mic Mute Sync", "Mirror your OBS microphone mute state with TownCrier's shared capture") { mut v =>
+        tc_kit.card_header(mut v, "oms_h", "OBS Mic Mute Sync", "Mirror your OBS microphone mute state with TownCrier's shared capture and live subtitles") { mut v =>
+            tc_kit.btn(mut v, "oms_obs", "OBS Settings ->", .Ghost, .Some(.Broadcast), false, .SelectTab(.Bot))
             tc_kit.btn(mut v, "oms_ref", "Refresh Inputs", .Secondary, .Some(.Refresh), false, .RefreshObsInputs)
         }
         tc_kit.toggle(mut v, "oms_en", "Sync Mic Mute with OBS Studio", s.obs_mic_sync_enabled, .ToggleObsMicSync)
@@ -337,18 +406,70 @@ pub fn draw_audio_outputs_and_sounds_cards(s: DesktopState, mut v: ui.View<Deskt
             }
         }
     }
+}
 
-    // Sounds & Alert Chimes Card (NO 3D Spatial Audio per BD11)
+pub fn draw_sounds_and_alerts_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let lbl_st = tc_kit.st_label(mut v)
+    let accent_st = tc_kit.st_accent(mut v)
+
     tc_kit.card(mut v, "sounds_chimes_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "sc_h", "Sounds & Alert Chimes", "Configure fallback alert sound when TTS is off, translation chime, and wake-word beep") { mut _v => () }
+        tc_kit.card_header(mut v, "sc_h", "Sounds & Alert Chimes", "Canonical home for offline chimes, translation chime, ignored-mention alert sound, and wake-word beep") { mut _v => () }
+        v.row("sc_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.btn(mut v, "pa_chime", "Test Offline Chime", .Primary, .Some(.Bolt), false, .PlayChimeNow)
+            tc_kit.btn(mut v, "pa_tchime", "Test Translation Chime", .Secondary, .Some(.Globe), false, .PlayTranslationChimeNow)
+        }
+        tc_kit.divider(mut v, "sc_d0")
         tc_kit.toggle(mut v, "sc_pw", "Play Alert Sound When TTS Disabled / Ignored Mention", s.play_alert_when_disabled, .TogglePlayAlertWhenDisabled)
-        tc_kit.text_input(mut v, "sc_ap", "Alert sound file path (blank = built-in chime)", s.alert_sound_path, .Fill) { move t => .SetAlertSoundPath(t) }
+        draw_path_picker_row(
+            "sc_ap_c",
+            "Offline / Ignored-Mention Alert Sound Path (blank = built-in chime):",
+            "Optional WAV/MP3 path...",
+            s.alert_sound_path,
+            "alert_sound",
+            "Select Offline Alert Sound",
+            "audio",
+            false,
+            { move t => .SetAlertSoundPath(t) },
+            .None,
+            mut v,
+        )
         tc_kit.slider(mut v, "sc_cd", "Alert Cooldown: ${s.alert_cooldown_ms} ms", s.alert_cooldown_ms.to_f32(), 0.0, 15000.0, 250.0, 290.0) { val => .SetAlertCooldownMs(val) }
         tc_kit.divider(mut v, "sc_d1")
         tc_kit.toggle(mut v, "sc_tc", "Play Chime Before Speaking Translated Chat", s.trans_play_chime, .ToggleTransPlayChime)
-        tc_kit.text_input(mut v, "sc_tp", "Translation chime file path (blank = built-in chime)", s.trans_chime_sound_path, .Fill) { move t => .SetTransChimeSoundPath(t) }
+        draw_path_picker_row(
+            "sc_tp_c",
+            "Translation Chime Sound Path (blank = built-in chime):",
+            "Optional WAV/MP3 path...",
+            s.trans_chime_sound_path,
+            "trans_chime",
+            "Select Translation Chime Sound",
+            "audio",
+            false,
+            { move t => .SetTransChimeSoundPath(t) },
+            .None,
+            mut v,
+        )
         tc_kit.divider(mut v, "sc_d2")
         tc_kit.toggle(mut v, "sc_wk", "Play Wake-Word Detection Beep", s.vd_wake_sound_enabled, .ToggleVdWakeSoundEnabled)
+    }
+
+    tc_kit.card(mut v, "earcons_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "ec_h", "Earcons & Notification Presets", "Preview built-in synthesized earcons and chime presets on your primary output device") { mut _v => () }
+        v.row("ec_row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.btn(mut v, "ec_on", "Online Earcon", .Secondary, .None, false, .PlayEarconNow(.StreamOnline))
+            tc_kit.btn(mut v, "ec_off", "Offline Earcon", .Secondary, .None, false, .PlayEarconNow(.StreamOffline))
+            tc_kit.btn(mut v, "ec_men", "Mention Earcon", .Secondary, .None, false, .PlayEarconNow(.Mention))
+            tc_kit.btn(mut v, "ec_wk", "Wake Earcon", .Secondary, .None, false, .PlayEarconNow(.WakeWord))
+        }
+        let ps = preset_list()
+        v.row("ap_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("l", "Chime Preset:", lbl_st)
+            tc_kit.dropdown(mut v, "preset_dd", ps.view_of(), s.preset_idx % ps.len(), s.open_preset_dd, 200.0, .TogglePresetDd) { idx => .PickPreset(idx) }
+            tc_kit.btn(mut v, "ap_go", "Play Preset", .Primary, .Some(.Play), false, .SynthPresetPreview)
+        }
+        if (!s.preset_preview_info.is_empty()) {
+            v.text("ap_info", s.preset_preview_info, accent_st)
+        }
     }
 }
 
@@ -357,14 +478,7 @@ pub fn draw_tts_go_tuning_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let muted_st = tc_kit.st_muted(mut v)
 
     tc_kit.card(mut v, "tts_engine_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "te_h", "TTS Output Mode & Engine Tuning", "Control auto-AFK silencing, local model packs, Kokoro compute mode, and RAM lifecycle") { mut _v => () }
-        let mode_lbls: [str; 3] = ["Always On", "Auto-AFK", "Always Off"]
-        v.row("tm_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            v.text("tm_l", "Output Mode:", body_st)
-            tc_kit.segments(mut v, "tm_seg", mode_lbls, s.tts_mode.index()) { idx => .PickTTSMode(idx) }
-        }
-        tc_kit.slider(mut v, "tm_idle", "Auto-AFK Idle Timeout: ${s.tts_idle_timeout_sec}s", s.tts_idle_timeout_sec.to_f32(), 5.0, 600.0, 5.0, 290.0) { val => .SetTtsIdleTimeoutSec(val) }
-        tc_kit.divider(mut v, "te_d1")
+        tc_kit.card_header(mut v, "te_h", "Engine Tuning & Model Packs", "Configure local model packs, Kokoro compute mode, thread counts, and RAM lifecycle") { mut _v => () }
         tc_kit.toggle(mut v, "tt_gpu", "Use GPU (DirectML FP32 Acceleration)", s.tts_use_gpu, .ToggleTtsUseGpu)
         let kc_opts: [str; 4] = ["", "gpu", "cpu_fast", "cpu_low_ram"]
         let kc_lbls: [str; 4] = ["Auto (Preset)", "DirectML GPU", "CPU Fast", "CPU Low RAM"]
@@ -376,7 +490,7 @@ pub fn draw_tts_go_tuning_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             v.text("kc_l", "Kokoro Compute Mode:", body_st)
             tc_kit.segments(mut v, "kc_seg", kc_lbls, kc_idx) { idx => .SetKokoroComputeMode(kc_opts[idx].clone()) }
         }
-        v.text("em_l", "Enabled TTS Model Families (all 6 Go packs):", muted_st)
+        v.text("em_l", "Enabled TTS Model Families:", muted_st)
         let fams: [str; 6] = ["supertonic", "kokoro", "kokoro_intl", "kitten_mini", "kitten_nano", "piper"]
         let fam_lbls: [str; 6] = ["Supertonic", "Kokoro-82M (EN)", "Kokoro Intl", "Kitten Mini", "Kitten Nano", "Piper"]
         let fam_cols: [ui.GridTrack; 3] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
@@ -393,28 +507,45 @@ pub fn draw_tts_go_tuning_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             let unl_lbl = if (s.tts_idle_unload_min <= 0) { "Idle Unload: Never" } else { "Idle Unload: ${s.tts_idle_unload_min}m" }
             tc_kit.slider(mut v, "tt_unl", unl_lbl, s.tts_idle_unload_min.to_f32(), 0.0, 120.0, 5.0, 200.0) { val => .SetTtsIdleUnloadMin(val) }
         }
-        tc_kit.text_input(mut v, "tt_mp", "Custom ONNX model path override (blank = managed models dir)", s.tts_model_path, .Fill) { move t => .SetTtsModelPath(t) }
+        draw_path_picker_row(
+            "tt_mp_c",
+            "Custom ONNX Model Path Override (blank = managed models dir):",
+            "Optional path to model directory...",
+            s.tts_model_path,
+            "tts_model_path",
+            "Select Custom ONNX Model Directory",
+            "",
+            true,
+            { move t => .SetTtsModelPath(t) },
+            .None,
+            mut v,
+        )
     }
 }
 
-pub fn draw_speech_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
-    let body_st = tc_kit.st_body(mut v)
-    let muted_st = tc_kit.st_muted(mut v)
-
-    // Wake Phrase & Bot Voice Commands
+pub fn draw_wake_phrase_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let lbl_st = tc_kit.st_label(mut v)
     tc_kit.card(mut v, "wake_phrase_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "wp_h", "Wake Phrase & Bot Voice Commands", "Optional wake phrase gating and dedicated voice response settings (voice_detection.*)") { mut _v => () }
-        v.row("wp_t", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.toggle(mut v, "wp_en", "Enable Wake Phrase Detection", s.vd_enabled, .ToggleVdEnabled)
-            tc_kit.toggle(mut v, "wp_snd", "Play Wake Sound", s.vd_wake_sound_enabled, .ToggleVdWakeSoundEnabled)
+        tc_kit.card_header(mut v, "wp_h", "Wake Phrase & Bot Voice Commands", "Optional wake phrase gating and dedicated voice response settings") { mut v =>
+            tc_kit.btn(mut v, "wp_snd_go", "Wake Beep Sound ->", .Ghost, .Some(.Speaker), false, .JumpToSettings { sec: .AudioDevices, sub_tab: 2u64, scope_idx: .None })
         }
-        v.row("wp_in", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input(mut v, "wp_ww", "Wake phrase (e.g. hey crier)", s.vd_wake_word, .Fill) { move t => .SetVdWakeWord(t) }
+        tc_kit.toggle(mut v, "wp_en", "Enable Wake Phrase Detection", s.vd_enabled, .ToggleVdEnabled)
+        v.row("wp_in", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.col("wp_ww_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("l", "Wake Phrase:", lbl_st)
+                tc_kit.text_input(mut v, "wp_ww", "e.g. hey crier", s.vd_wake_word, .Fill) { move t => .SetVdWakeWord(t) }
+            }
             tc_kit.slider(mut v, "wp_win", "Listen Window: ${s.vd_wake_window_sec}s", s.vd_wake_window_sec.to_f32(), 2.0, 30.0, 1.0, 210.0) { val => .SetVdWakeWindowSec(val) }
         }
-        v.row("wp_rsp", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input(mut v, "wp_rv", "Response voice ID (blank = global)", s.vd_response_voice_id, .Fill) { move t => .SetVdResponseVoiceId(t) }
-            tc_kit.text_input(mut v, "wp_ro", "Response output ID (blank = main)", s.vd_response_output_id, .Fill) { move t => .SetVdResponseOutputId(t) }
+        v.row("wp_rsp", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.col("wp_rv_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("l", "Response Voice ID (blank = global):", lbl_st)
+                tc_kit.text_input(mut v, "wp_rv", "e.g. af_heart", s.vd_response_voice_id, .Fill) { move t => .SetVdResponseVoiceId(t) }
+            }
+            v.col("wp_ro_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("l", "Response Output ID (blank = main):", lbl_st)
+                tc_kit.text_input(mut v, "wp_ro", "e.g. out-alerts", s.vd_response_output_id, .Fill) { move t => .SetVdResponseOutputId(t) }
+            }
         }
         v.row("wp_sl", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             let rs_lbl = if (s.vd_response_speed <= 0.0) { "Response Speed: Global" } else { "Response Speed: ${tc_ws.fmt_f64_1dp(s.vd_response_speed.to_f64())}x" }
@@ -422,8 +553,10 @@ pub fn draw_speech_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.slider(mut v, "wp_rp", "Response Pitch: ${s.vd_response_pitch.to_i32()} st", s.vd_response_pitch, -12.0, 12.0, 1.0, 250.0) { val => .SetVdResponsePitch(val) }
         }
     }
+}
 
-    // Whisper Advanced Tuning & Live Partials
+pub fn draw_whisper_tuning_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
     tc_kit.card(mut v, "whisper_tuning_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
         tc_kit.card_header(mut v, "wt_h", "Whisper Tuning & Live Partials", "Phrase segmentation limits, provisional live captions, and model idle unloading") { mut _v => () }
         tc_kit.toggle(mut v, "wt_lp", "Enable Live Partial Transcripts", s.stt_live_partials, .ToggleSttLivePartials)
@@ -444,14 +577,22 @@ pub fn draw_speech_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.slider(mut v, "wt_un", unl_lbl, s.stt_idle_unload_min.to_f32(), 0.0, 120.0, 5.0, 200.0) { val => .SetSttIdleUnloadMin(val) }
         }
     }
+}
 
-    // Vocabulary & Accuracy
+pub fn draw_stt_vocab_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let lbl_st = tc_kit.st_label(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
     tc_kit.card(mut v, "stt_vocab_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
         tc_kit.card_header(mut v, "va_h", "Vocabulary & Recognition Accuracy", "Auto-seed names/commands into Whisper's prompt and rewrite misheard phrases") { mut _v => () }
         v.row("va_t", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.toggle(mut v, "va_ch", "Auto-Seed Active Chatters", s.stt_auto_seed_chatters, .ToggleSttAutoSeedChatters)
             tc_kit.toggle(mut v, "va_vc", "Auto-Seed Voice Commands", s.stt_auto_seed_voice_commands, .ToggleSttAutoSeedVoiceCommands)
             tc_kit.toggle(mut v, "va_rp", "Rolling Prompt Context", s.stt_rolling_prompt_context, .ToggleSttRollingPromptContext)
+        }
+        v.col("vb_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("vb_l", "Custom Vocabulary Terms (Whisper prompt):", lbl_st)
+            tc_kit.text_input(mut v, "st_vocab", "TownCrier, OBS, Streamer.bot, ...", s.stt_vocab_terms, .Fill) { move t => .SetSttVocabTerms(t) }
         }
         tc_kit.divider(mut v, "va_d1")
         v.text("va_al", "Vocabulary Aliases (Spoken → Canonical, ${s.stt_vocab_aliases.len()} rule(s)):", muted_st)
@@ -468,20 +609,25 @@ pub fn draw_speech_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         v.row("va_add", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input(mut v, "va_sp", "Heard as (e.g. town crier)", s.new_vocab_alias_spoken, .Fill) { move t => .SetNewVocabAliasSpoken(t) }
-            tc_kit.text_input_submit(mut v, "va_cn", "Replace with (e.g. TownCrier)", s.new_vocab_alias_canonical, .Fill, { move t => .SetNewVocabAliasCanonical(t) }, .AddSttVocabAlias, .None)
+            v.col("va_sp_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("l", "Heard As:", lbl_st)
+                tc_kit.text_input(mut v, "va_sp", "e.g. town crier", s.new_vocab_alias_spoken, .Fill) { move t => .SetNewVocabAliasSpoken(t) }
+            }
+            v.col("va_cn_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("l", "Replace With:", lbl_st)
+                tc_kit.text_input_submit(mut v, "va_cn", "e.g. TownCrier", s.new_vocab_alias_canonical, .Fill, { move t => .SetNewVocabAliasCanonical(t) }, .AddSttVocabAlias, .None)
+            }
             tc_kit.btn(mut v, "va_btn", "Add Alias", .Primary, .Some(.Plus), false, .AddSttVocabAlias)
         }
     }
 }
 
-pub fn draw_subtitles_overlay_and_obs_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+pub fn draw_subtitles_quick_controls_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
-    let muted_st = tc_kit.st_muted(mut v)
 
-    // Subtitle Overlay Layout Quick Controls + overlay_custom_css
+    // Subtitle Caption Layout Quick Controls + cross-links (NO raw CSS, NO duplicate OBS mute sync, NO OBS WS card)
     tc_kit.card(mut v, "sub_overlay_quick_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "soq_h", "Subtitle Overlay Layout Quick Controls", "Position, alignment, fade timing, scale, line count, and custom CSS") { mut _v => () }
+        tc_kit.card_header(mut v, "soq_h", "Caption Layout Quick Controls", "Position, alignment, fade timing, scale, and maximum visible lines") { mut _v => () }
         let pos_lbls: [str; 2] = ["Bottom", "Top"]
         let pos_idx: u64 = if (s.subtitle_overlay_position == "top") { 1u64 } else { 0u64 }
         let aln_lbls: [str; 2] = ["Center", "Left"]
@@ -499,84 +645,105 @@ pub fn draw_subtitles_overlay_and_obs_cards(s: DesktopState, mut v: ui.View<Desk
             let ml_lbl = if (s.subtitle_overlay_max_lines < 0) { "Max Lines: Auto" } else { "Max Lines: ${s.subtitle_overlay_max_lines}" }
             tc_kit.slider(mut v, "soq_ml", ml_lbl, s.subtitle_overlay_max_lines.to_f32(), -1.0, 8.0, 1.0, 200.0) { val => .SetSubtitleOverlayMaxLines(val) }
         }
-        v.col("soq_css_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            v.text("css_l", "Custom Subtitle Overlay CSS (voice_subtitles.overlay_custom_css):", tc_kit.st_label(mut v))
-            tc_kit.text_input(mut v, "soq_css", ".subtitle-line { text-shadow: 0 2px 6px rgba(0,0,0,0.85); }", s.stt_overlay_custom_css, .Fill) { move t => .SetSttOverlayCustomCss(t) }
+        tc_kit.divider(mut v, "soq_links_d")
+        v.row("soq_links", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("l", "Related settings:", tc_kit.st_muted(mut v))
+            v.space()
+            tc_kit.btn(mut v, "go_obs", "OBS Overlays ->", .Secondary, .Some(.Layers), false, .JumpToSettings { sec: .ObsOverlays, sub_tab: 0u64, scope_idx: .None })
+            tc_kit.btn(mut v, "go_mic", "Mic Mute & OBS Sync ->", .Secondary, .Some(.Mic), false, .JumpToSettings { sec: .AudioDevices, sub_tab: 0u64, scope_idx: .None })
+            tc_kit.btn(mut v, "go_tr", "Translation ->", .Secondary, .Some(.Globe), false, .JumpToSettings { sec: .Translation, sub_tab: 0u64, scope_idx: .None })
         }
-    }
-
-    // Separate voice_subtitles.obs_mute_sync_enabled / input card
-    tc_kit.card(mut v, "sub_obs_mute_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "som_h", "Subtitle OBS Mic Mute Sync", "Pause voice subtitles automatically when the selected OBS mic input is muted (voice_subtitles.*)") { mut v =>
-            tc_kit.btn(mut v, "som_ref", "Refresh Inputs", .Secondary, .Some(.Refresh), false, .RefreshObsInputs)
-        }
-        tc_kit.toggle(mut v, "som_en", "Sync Subtitles with OBS Mic Mute", s.stt_obs_mute_sync_enabled, .ToggleSttObsMuteSync)
-        let obs_opts: Vec<str> = if (s.obs_inputs.len() > 0u64) {
-            s.obs_inputs.clone()
-        } else {
-            [if (s.stt_obs_mute_sync_input.is_empty()) { "(connect OBS to list inputs)" } else { s.stt_obs_mute_sync_input.clone() }]
-        }
-        let obs_idx = sync_idx_by_name(obs_opts.view_of(), s.stt_obs_mute_sync_input)
-        v.row("som_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            v.text("som_l", "OBS Mic Input:", body_st)
-            tc_kit.dropdown(mut v, "som_dd", obs_opts.view_of(), obs_idx, s.open_stt_obs_mic_dd, 250.0, .ToggleSttObsMicInputDd) { idx => .PickSttObsMicInput(idx) }
-            tc_kit.text_input(mut v, "som_in", "Or enter OBS input name...", s.stt_obs_mute_sync_input, .Fill) { move t => .SetSttObsMuteSyncInput(t) }
-        }
-    }
-
-    // OBS Studio WebSocket v5 quick-config card (bot.obs.*)
-    tc_kit.card(mut v, "sub_obs_ws_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        let obs_bg = if (s.obs_connected) { tc_kit.green_bg() } else { tc_kit.inset() }
-        let obs_fg = if (s.obs_connected) { tc_kit.green_bright() } else { tc_kit.muted() }
-        let obs_bd = if (s.obs_connected) { tc_kit.green_border() } else { tc_kit.border() }
-        tc_kit.card_header(mut v, "sow_h", "OBS Studio WebSocket v5", "Quick connection settings for subtitle mute sync and automation (bot.obs.*)") { mut v =>
-            tc_kit.badge(mut v, "sow_st", s.obs_status, obs_bg, obs_fg, .Some(obs_bd), true)
-            tc_kit.btn(mut v, "sow_conn", if (s.obs_connected) { "Disconnect" } else { "Connect OBS" }, if (s.obs_connected) { .Secondary } else { .Primary }, .Some(.Broadcast), false, .ToggleObsConnect)
-        }
-        v.row("sow_t", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.toggle(mut v, "sow_en", "Enable OBS WebSocket", s.bot_obs_enabled, .ToggleBotObsEnabled)
-            tc_kit.toggle(mut v, "sow_ar", "Auto-Reconnect", s.bot_obs_auto_reconnect, .ToggleBotObsAutoReconnect)
-        }
-        v.row("sow_c", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input(mut v, "sow_host", "Host (127.0.0.1)", s.obs_host, .Fixed { pt: 170.0 }) { move t => .SetObsHost(t) }
-            tc_kit.text_input(mut v, "sow_port", "Port (4455)", s.obs_port_text, .Fixed { pt: 95.0 }) { move t => .SetObsPortText(t) }
-            tc_kit.secret_input(mut v, "sow_pw", "OBS password (optional, OS keyring)", s.obs_password, s.reveal_obs_password, .Fill, { move t => .SetObsPassword(t) }, .ToggleRevealObsPassword, .ClearObsPassword)
-        }
-        v.text("sow_note", "Credentials are stored securely in OS Credential Manager, never in config.json.", muted_st)
     }
 }
 
-pub fn draw_translation_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
-    let body_st = tc_kit.st_body(mut v)
-    let muted_st = tc_kit.st_muted(mut v)
-
-    // Tuning, Chime, Ignore Phrases & Cache Clear
-    tc_kit.card(mut v, "tr_tune_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "tt_h", "Detection Threshold, Chime & Ignore Phrases", "Skip uncertain guesses, ignore short chat idioms, and clear cached translations") { mut v =>
-            tc_kit.btn(mut v, "tr_clr", "Clear Sentence Cache", .Secondary, .Some(.Trash), false, .ClearTranslationCache)
-        }
-        tc_kit.slider(mut v, "tr_mc", "Min Language Confidence: ${(s.trans_min_confidence * 100.0).to_i32()}%", s.trans_min_confidence.to_f32(), 0.10, 0.99, 0.01, 290.0) { val => .SetTransMinConfidence(val) }
-        v.row("tr_ch", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.toggle(mut v, "tr_ce", "Play Chime Before Speaking", s.trans_play_chime, .ToggleTransPlayChime)
-            tc_kit.text_input(mut v, "tr_cp", "Custom chime path (blank = default)", s.trans_chime_sound_path, .Fill) { move t => .SetTransChimeSoundPath(t) }
-        }
-        tc_kit.divider(mut v, "tr_ig_d")
-        v.text("tr_ig_l", "Ignore Phrases (${s.trans_ignore_phrases.len()}):", muted_st)
-        draw_removable_chips_grid(s.trans_ignore_phrases.view_of(), "tip", "No ignored phrases configured.", { idx => .RemoveTransIgnorePhrase(idx) }, mut v)
-        v.row("tr_ig_a", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input_submit(mut v, "tr_ig_in", "Add phrase to skip translating (e.g. gg, lol)...", s.new_trans_ignore_phrase, .Fill, { move t => .SetNewTransIgnorePhrase(t) }, .AddTransIgnorePhrase, .None)
-            tc_kit.btn(mut v, "tr_ig_bt", "Add Phrase", .Primary, .Some(.Plus), false, .AddTransIgnorePhrase)
-        }
+fn translation_provider_label(id: str) -> str {
+    match (std.text.ascii_lower_str(id.trim())) {
+        "lan" => "LAN GPU Worker"
+        "ollama" => "Ollama (Local / LAN)"
+        "deepl" => "DeepL"
+        "google" => "Google Cloud Translation"
+        "libretranslate" | "libre" => "LibreTranslate"
+        "mymemory" => "MyMemory (Free)"
+        _ => id.clone()
     }
+}
 
-    // Ordered Provider Chain
+fn draw_translation_provider_inline_config(s: DesktopState, pid_raw: str, mut v: ui.View<DesktopMsg>) {
+    let pid = std.text.ascii_lower_str(pid_raw.trim())
+    let lbl_st = tc_kit.st_label(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    tc_kit.divider(mut v, "cfg_d")
+    if (pid == "lan") {
+        v.row("lan_c", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("d", "Uses your configured Remote LAN GPU Worker (${s.remote_url}).", muted_st)
+            v.space()
+            tc_kit.btn(mut v, "go_rem", "Remote Processing ->", .Ghost, .Some(.Bolt), false, .SelectSettings(.RemoteProcessing))
+        }
+    } else if (pid == "ollama") {
+        v.row("tp_ol", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.col("ol_uc", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("l", "Ollama URL:", lbl_st)
+                tc_kit.text_input(mut v, "ol_u", "http://127.0.0.1:11434", s.trans_ollama_url, .Fill) { move t => .SetTransOllamaUrl(t) }
+            }
+            v.col("ol_mc", ui.Box.col(2.0).with_w(.Fixed { pt: 190.0 }).with_h(.Hug)) { mut v =>
+                v.text("l", "Model:", lbl_st)
+                tc_kit.text_input(mut v, "ol_m", "gemma4:12b", s.trans_ollama_model, .Fill) { move t => .SetTransOllamaModel(t) }
+            }
+        }
+    } else if (pid == "deepl") {
+        v.col("dl_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "DeepL API Key (use :fx suffix for Free tier, stored in OS keyring):", lbl_st)
+            tc_kit.secret_input(mut v, "dl_k", "DeepL API key", s.deepl_api_key, s.reveal_deepl_key, .Fill, { move t => .SetDeeplApiKey(t) }, .ToggleRevealDeeplKey, .ClearDeeplApiKey)
+        }
+    } else if (pid == "google") {
+        v.col("gg_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "Google Cloud Translation API Key (stored in OS keyring):", lbl_st)
+            tc_kit.secret_input(mut v, "gg_k", "Google API key", s.google_api_key, s.reveal_google_key, .Fill, { move t => .SetGoogleApiKey(t) }, .ToggleRevealGoogleKey, .ClearGoogleApiKey)
+        }
+    } else if (pid == "libretranslate" || pid == "libre") {
+        v.col("lb_uc", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "LibreTranslate URL:", lbl_st)
+            tc_kit.text_input(mut v, "lb_u", "http://127.0.0.1:5000", s.trans_libre_url, .Fill) { move t => .SetTransLibreUrl(t) }
+        }
+        v.col("lb_kc", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "LibreTranslate API Key (optional, stored in OS keyring):", lbl_st)
+            tc_kit.secret_input(mut v, "lb_k", "Optional API key", s.libre_api_key, s.reveal_libre_key, .Fill, { move t => .SetLibreApiKey(t) }, .ToggleRevealLibreKey, .ClearLibreApiKey)
+        }
+    } else if (pid == "mymemory") {
+        v.col("mm_ec", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "MyMemory Email (optional — boosts free quota 10x to 50k chars/day):", lbl_st)
+            tc_kit.text_input(mut v, "mm_em", "you@example.com", s.trans_mymemory_email, .Fill) { move t => .SetTransMyMemoryEmail(t) }
+        }
+        v.col("mm_kc", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "MyMemory API Key (optional, stored in OS keyring):", lbl_st)
+            tc_kit.secret_input(mut v, "mm_k", "Optional API key", s.mymemory_api_key, s.reveal_mymemory_key, .Fill, { move t => .SetMyMemoryApiKey(t) }, .ToggleRevealMyMemoryKey, .ClearMyMemoryApiKey)
+        }
+    } else {
+        v.text("unk_c", "No extra configuration options for ${pid_raw}.", muted_st)
+    }
+}
+
+pub fn draw_translation_provider_chain_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = tc_kit.st_muted(mut v)
+    let body_st = tc_kit.st_body(mut v)
+
+    // Single unified Ordered Provider Chain with inline expandable Configure panels
     tc_kit.card(mut v, "tr_chain_card", .Fill, .Hug, 8.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "tc_h", "Ordered Provider Chain (${s.trans_providers.len()})", "In Priority mode, providers are tried strictly from top to bottom") { mut _v => () }
+        tc_kit.card_header(
+            mut v,
+            "tc_h",
+            "Ordered Provider Chain (${s.trans_providers.len()})",
+            "Enable, reorder, and configure translation providers · API keys are stored in OS Credential Manager",
+        ) { mut v =>
+            tc_kit.btn(mut v, "tr_clr", "Clear Cache", .Secondary, .Some(.Trash), false, .ClearTranslationCache)
+        }
         if (s.trans_providers.len() == 0u64) {
             v.text("tc_emp", "No ordered providers loaded from config.", muted_st)
         } else {
             for pi in 0..s.trans_providers.len() {
                 let pr = s.trans_providers[pi]
+                let pid = pr.provider.clone()
+                let is_exp = s.settings_translation_expanded_provider == pid
                 let sub = if (!pr.model.is_empty()) {
                     pr.model.clone()
                 } else if (!pr.endpoint_url.is_empty()) {
@@ -584,10 +751,10 @@ pub fn draw_translation_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 } else {
                     ""
                 }
-                tc_kit.well(mut v, "tp_${pi}", .Fill, 2.0) { mut v =>
+                tc_kit.well(mut v, "tp_${pi}", .Fill, 6.0) { mut v =>
                     v.row("r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                         tc_kit.badge(mut v, "ord", "#${pi + 1}", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
-                        tc_kit.toggle(mut v, "en", pr.provider, pr.enabled, .ToggleTransProviderEnabled(pi))
+                        tc_kit.toggle(mut v, "en", translation_provider_label(pid), pr.enabled, .ToggleTransProviderEnabled(pi))
                         if (!sub.is_empty()) {
                             v.text("sub", sub, tc_kit.st_mono_muted(mut v))
                         }
@@ -598,11 +765,46 @@ pub fn draw_translation_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         if (pi + 1u64 < s.trans_providers.len()) {
                             tc_kit.btn(mut v, "dn", "Down", .Ghost, .None, false, .MoveTransProviderDown(pi))
                         }
+                        tc_kit.btn(mut v, "cfg", if (is_exp) { "Hide" } else { "Configure" }, if (is_exp) { .Primary } else { .Secondary }, .Some(.Sliders), is_exp, .ToggleTranslationProviderExpand(pid.clone()))
+                    }
+                    if (is_exp) {
+                        draw_translation_provider_inline_config(s, pid, mut v)
                     }
                 }
             }
         }
-        v.text("tc_hint", "Enable/disable or reorder providers here; API keys remain securely in OS keyring.", body_st)
+        v.text("tc_hint", "In Priority mode, enabled providers are tried strictly from top to bottom.", body_st)
+    }
+}
+
+pub fn draw_translation_target_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let lbl_st = tc_kit.st_label(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+
+    tc_kit.card(mut v, "tr_target_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "tr_th", "Target Language, Routing & Filtering", "Choose target language, provider routing mode, confidence floor, and skipped chat phrases") { mut v =>
+            tc_kit.btn(mut v, "tr_ch_go", "Translation Chime ->", .Ghost, .Some(.Speaker), false, .JumpToSettings { sec: .AudioDevices, sub_tab: 2u64, scope_idx: .None })
+        }
+        tc_kit.toggle(mut v, "tr_en", "Auto-Translate Foreign Chat Before Speaking", s.trans_enabled, .ToggleTranslation)
+        let ls = lang_list()
+        let rt_labels: [str; 2] = ["Priority", "Round-Robin"]
+        v.row("tr_pick", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("tl_lbl", "Target Language:", body_st)
+            tc_kit.dropdown(mut v, "lang_dd", ls.view_of(), s.target_lang_idx % ls.len(), s.open_lang_dd, 110.0, .ToggleLangDd) { idx => .PickTargetLang(idx) }
+            tc_kit.segments(mut v, "tr_rt", rt_labels, s.trans_routing_idx) { idx => .PickTransRouting(idx) }
+        }
+        tc_kit.slider(mut v, "tr_mc", "Min Language Confidence: ${(s.trans_min_confidence * 100.0).to_i32()}%", s.trans_min_confidence.to_f32(), 0.10, 0.99, 0.01, 290.0) { val => .SetTransMinConfidence(val) }
+        tc_kit.divider(mut v, "tr_ig_d")
+        v.text("tr_ig_l", "Ignored Phrases (${s.trans_ignore_phrases.len()}):", muted_st)
+        draw_removable_chips_grid(s.trans_ignore_phrases.view_of(), "tip", "No ignored phrases configured.", { idx => .RemoveTransIgnorePhrase(idx) }, mut v)
+        v.row("tr_ig_a", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.col("tr_ig_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("l", "Add Ignored Phrase:", lbl_st)
+                tc_kit.text_input_submit(mut v, "tr_ig_in", "e.g. gg, lol, kekw", s.new_trans_ignore_phrase, .Fill, { move t => .SetNewTransIgnorePhrase(t) }, .AddTransIgnorePhrase, .None)
+            }
+            tc_kit.btn(mut v, "tr_ig_bt", "Add Phrase", .Primary, .Some(.Plus), false, .AddTransIgnorePhrase)
+        }
     }
 }
 
@@ -617,7 +819,7 @@ pub fn draw_remote_go_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
         tc_kit.toggle(mut v, "ro_fb", "Automatic Fallback to Local Engine", s.remote_fallback_to_local, .ToggleRemoteFallbackToLocal)
         tc_kit.divider(mut v, "ro_d1")
-        v.text("ro_ml", "Offloaded TTS Model Families (all 5 Go packs):", muted_st)
+        v.text("ro_ml", "Offloaded TTS Model Families:", muted_st)
         let fams: [str; 5] = ["kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper"]
         let flbls: [str; 5] = ["Kokoro-82M", "Supertonic", "Kitten Mini", "Kitten Nano", "Piper"]
         let fam_cols: [ui.GridTrack; 3] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
@@ -627,7 +829,10 @@ pub fn draw_remote_go_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 tc_kit.toggle(mut v, "rm_${fams[i]}", flbls[i], on, .ToggleRemoteTtsModel(fams[i].clone()))
             }
         }
-        tc_kit.text_input(mut v, "ro_tm", "Remote Ollama translate model (e.g. qwen2.5:3b, gemma4:12b)", s.remote_translate_model, .Fill) { move t => .SetRemoteTranslateModel(t) }
+        v.col("ro_tm_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "Remote Ollama Translation Model:", tc_kit.st_label(mut v))
+            tc_kit.text_input(mut v, "ro_tm", "e.g. qwen2.5:3b, gemma4:12b", s.remote_translate_model, .Fill) { move t => .SetRemoteTranslateModel(t) }
+        }
     }
 }
 
@@ -635,7 +840,7 @@ pub fn draw_chat_feed_display_card(s: DesktopState, mut v: ui.View<DesktopMsg>) 
     let body_st = tc_kit.st_body(mut v)
     tc_kit.card(mut v, "log_feed_disp_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
         tc_kit.card_header(mut v, "lfd_h", "Chat Feed Display", "Customize Chat Views font scaling, scroll order, summary placement, message grouping, and OBS theme mirroring") { mut v =>
-            tc_kit.btn(mut v, "lfd_obs", "OBS Overlays Studio ->", .Ghost, .Some(.Layers), false, .SelectSettings(.ObsOverlays))
+            tc_kit.btn(mut v, "lfd_open", "Open Chat Views ->", .Ghost, .Some(.FileText), false, .SelectTab(.Logs))
         }
         tc_kit.slider(mut v, "lfd_sc", "Chat Scale: ${s.log_chat_scale}%", s.log_chat_scale.to_f32(), 50.0, 300.0, 5.0, 290.0) { val => .SetLogChatScale(val) }
         let dir_opts: [str; 2] = ["up", "down"]
@@ -668,9 +873,24 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
         tc_kit.card_header(mut v, "cs_h", "Backup Restore (.zip) & Config Snapshots", "Restore exported backup archives or roll back automatic .pre-blood.bak / .bak.1..5 snapshots") { mut v =>
             tc_kit.btn(mut v, "cs_ref", "Refresh Snapshots", .Secondary, .Some(.Refresh), false, .RefreshConfigSnapshots)
         }
-        v.row("imp_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input_submit(mut v, "imp_p", "Path to towncrier-backup.zip or config.json...", s.backup_import_path, .Fill, { move t => .SetBackupImportPath(t) }, .ImportBackupZip, .None)
-            tc_kit.btn(mut v, "imp_bt", "Import / Restore", .Primary, .Some(.Refresh), false, .ImportBackupZip)
+        v.col("imp_wrap", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "Backup Archive or Config File Path:", tc_kit.st_label(mut v))
+            v.row("imp_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                draw_path_picker_row(
+                    "imp_c",
+                    "",
+                    "Path to towncrier-backup.zip or config.json...",
+                    s.backup_import_path,
+                    "backup_import",
+                    "Select Backup ZIP or config.json",
+                    "backup",
+                    false,
+                    { move t => .SetBackupImportPath(t) },
+                    .Some(.ImportBackupZip),
+                    mut v,
+                )
+                tc_kit.btn(mut v, "imp_bt", "Import / Restore", .Primary, .Some(.Refresh), false, .ImportBackupZip)
+            }
         }
         tc_kit.divider(mut v, "cs_d1")
         if (s.config_snapshots.len() == 0u64) {
@@ -698,7 +918,19 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
     // Custom SQLite DB Path Override
     tc_kit.card(mut v, "db_path_card", .Fill, .Hug, 8.0, 14.0) { mut v =>
         tc_kit.card_header(mut v, "dp_h", "Event Log Database Path", "Override the default logs/events.db location if syncing or storing on another drive") { mut _v => () }
-        tc_kit.text_input(mut v, "drg_db", "Custom SQLite DB path override (blank = default logs/events.db)", s.log_db_path, .Fill) { move t => .SetLogDbPath(t) }
+        draw_path_picker_row(
+            "dp_c",
+            "Event Log Database Path (blank = default logs/events.db):",
+            "Optional custom SQLite file path...",
+            s.log_db_path,
+            "log_db_path",
+            "Select SQLite Event Log Database",
+            "db",
+            false,
+            { move t => .SetLogDbPath(t) },
+            .None,
+            mut v,
+        )
     }
 }
 
@@ -866,9 +1098,24 @@ pub fn draw_plugins_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         tc_kit.divider(mut v, "pc_d1")
         v.text("pc_ep_l", "Extra Plugin Search Paths (${s.plugin_extra_paths.len()}):", muted_st)
         draw_removable_chips_grid(s.plugin_extra_paths.view_of(), "pep", "No extra plugin directories configured.", { idx => .RemovePluginExtraPath(idx) }, mut v)
-        v.row("pc_ep_a", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input_submit(mut v, "pep_in", "Add plugin folder path...", s.new_plugin_extra_path, .Fill, { move t => .SetNewPluginExtraPath(t) }, .AddPluginExtraPath, .None)
-            tc_kit.btn(mut v, "pep_bt", "Add Path", .Secondary, .Some(.Plus), false, .AddPluginExtraPath)
+        v.col("pc_ep_wrap", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("l", "Add Plugin Folder Path:", label_st)
+            v.row("pc_ep_a", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                draw_path_picker_row(
+                    "pep_c",
+                    "",
+                    "e.g. D:/StreamTools/Plugins",
+                    s.new_plugin_extra_path,
+                    "plugin_extra_path",
+                    "Select Extra Plugin Search Folder",
+                    "",
+                    true,
+                    { move t => .SetNewPluginExtraPath(t) },
+                    .Some(.AddPluginExtraPath),
+                    mut v,
+                )
+                tc_kit.btn(mut v, "pep_bt", "Add Path", .Secondary, .Some(.Plus), false, .AddPluginExtraPath)
+            }
         }
     }
 

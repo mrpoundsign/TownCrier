@@ -1,14 +1,12 @@
 namespace tc_desktop
 
-// Interactive OBS Overlay Studio (Go parity for overlay_canvas_editor.go + overlay_style_editors.go + settings_ws_obs.go):
-// - Overlay mode toggle (Unified Canvas vs Individual Sources) with Copy URL & Open Live Preview on every source
-// - LAN IP masking (Show LAN IPs toggle), Network Binding (127.0.0.1 vs 0.0.0.0), Port + Apply, Overlay URL Host, Control API toggle
-// - Collapsible Global Overlay Theme designer with clickable HSV/RGB/opacity Color Picker modal swatches
-// - Wider interactive drag-to-move & bottom-right corner resize canvas stage (760x428 / vertical 270x480)
-// - Z-order layer stack (disabled bounds) with Scale, Align, and compact numeric X/Y/W/H inputs + Set
-// - Full Live Chat Behavior subgroup (Live Log Preset, Auto-Fade, Summary Bar position, Scroll Direction, TikTok Likes modes, Grouping)
-// - Independent Chat/TTS overrides, badge modes, platform row colors, event-type colors (+ per-platform)
-// - Voice Subtitles style designer & Dynamic Plugin Overlay Widget StyleSchema forms
+// Interactive OBS Overlay Studio (Option 2 — 3 clean sub-tabs):
+// - Tab 0 (Core Overlays): Overlay Mode + Auth badge -> Collapsible Global Theme -> URL card
+//   immediately followed by Unified Canvas interactive stage (above the fold at 1280x880!) ->
+//   Enabled Modules & Layers with Style & Options foldouts -> Legacy Web Style Designer at bottom.
+//   NO raw "Global Custom Overlay CSS" input (only opt-in Plugin Widget Custom CSS when allow_custom_css).
+// - Tab 1 (Chat Views Display): Chat Feed Display card + quick link to Chat Views.
+// - Tab 2 (Stream Deck & API): Network Binding & Control API + Elgato Stream Deck .sdPlugin export.
 
 pub fn overlay_res_preset_labels() -> [str; 5] {
     [
@@ -260,16 +258,17 @@ fn sort_layers_by_z(mut items: Vec<StageLayerItem>, descending: bool) {
     }
 }
 
+// Sized so the Unified Canvas stage fits cleanly above the fold at 1280x880.
 fn stage_dimensions_pt(canvas_w: i64, canvas_h: i64) -> (f32, f32) {
     let cw = std.num.max<i64>(canvas_w, 1).to_f32()
     let ch = std.num.max<i64>(canvas_h, 1).to_f32()
     if (ch > cw) {
-        let h: f32 = 480.0
-        let w = std.num.clamp<f32>(h * cw / ch, 220.0, 360.0)
+        let h: f32 = 420.0
+        let w = std.num.clamp<f32>(h * cw / ch, 200.0, 340.0)
         (w, h)
     } else {
-        let w: f32 = 760.0
-        let h = std.num.clamp<f32>(w * ch / cw, 260.0, 480.0)
+        let w: f32 = 640.0
+        let h = std.num.clamp<f32>(w * ch / cw, 240.0, 360.0)
         (w, h)
     }
 }
@@ -377,11 +376,21 @@ fn draw_chat_style_fields(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 
     tc_kit.toggle(mut v, "c_pr", "Per-Platform Row Backgrounds", st.platform_row_colors, .ToggleOverlayStyleBool("platform_row_colors"))
     if (st.platform_row_colors) {
-        tc_kit.folding_section(mut v, "fs_plat_bg", "Platform Row Colors (Twitch / YouTube / Kick / TikTok)", s.overlay_expanded_sections.contains("plat_bg"), .ToggleOverlaySection("plat_bg")) { mut v =>
-            cf_pick(mut v, "pb_tw", "platform_bg_twitch", "Twitch Row BG", st.platform_bg_twitch, false, 100.0)
-            cf_pick(mut v, "pb_yt", "platform_bg_youtube", "YouTube Row BG", st.platform_bg_youtube, false, 100.0)
-            cf_pick(mut v, "pb_kk", "platform_bg_kick", "Kick Row BG", st.platform_bg_kick, false, 100.0)
-            cf_pick(mut v, "pb_tt", "platform_bg_tiktok", "TikTok Row BG", st.platform_bg_tiktok, false, 100.0)
+        let en_pis = enabled_platform_indices_in_order(s)
+        tc_kit.folding_section(mut v, "fs_plat_bg", "Platform Row Colors", s.overlay_expanded_sections.contains("plat_bg"), .ToggleOverlaySection("plat_bg")) { mut v =>
+            if (en_pis.len() == 0u64) {
+                v.text("pb_none", "No streaming platforms enabled. Enable one in Settings › Platforms.", muted_st)
+            } else {
+                for pi in en_pis {
+                    let pid = s.platforms[pi].id
+                    match (pid) {
+                        "twitch" => cf_pick(mut v, "pb_tw", "platform_bg_twitch", "Twitch Row BG", st.platform_bg_twitch, false, 100.0)
+                        "youtube" => cf_pick(mut v, "pb_yt", "platform_bg_youtube", "YouTube Row BG", st.platform_bg_youtube, false, 100.0)
+                        "kick" => cf_pick(mut v, "pb_kk", "platform_bg_kick", "Kick Row BG", st.platform_bg_kick, false, 100.0)
+                        _ => cf_pick(mut v, "pb_tt", "platform_bg_tiktok", "TikTok Row BG", st.platform_bg_tiktok, false, 100.0)
+                    }
+                }
+            }
         }
     }
 
@@ -394,15 +403,20 @@ fn draw_chat_style_fields(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 cf_pick(mut v, "ev_act", "event_color_actionable", "Actionable (redeem/held)", st.event_color_actionable, false, 100.0)
                 cf_pick(mut v, "ev_mod", "event_color_mod", "Moderation (ban/delete)", st.event_color_mod, false, 100.0)
             } else {
-                v.text("ev_hint", "Custom per-platform event palettes (falls back to global defaults when blank).", muted_st)
-                let plats: [str; 4] = ["twitch", "youtube", "kick", "tiktok"]
-                for plat in plats {
-                    let cols = st.effective_platform_event_colors(plat)
-                    tc_kit.well(mut v, "evp_${plat}", .Fill, 4.0) { mut v =>
-                        v.text("h", std.text.ascii_upper_str(plat), tc_kit.st_h2(mut v))
-                        cf_pick(mut v, "p", "pe:${plat}:pos", "Positive", cols.positive, false, 100.0)
-                        cf_pick(mut v, "a", "pe:${plat}:act", "Actionable", cols.actionable, false, 100.0)
-                        cf_pick(mut v, "m", "pe:${plat}:mod", "Moderation", cols.mod_color, false, 100.0)
+                let en_pis = enabled_platform_indices_in_order(s)
+                if (en_pis.len() == 0u64) {
+                    v.text("ev_none", "No streaming platforms enabled. Enable one in Settings › Platforms.", muted_st)
+                } else {
+                    v.text("ev_hint", "Custom per-platform event palettes (falls back to global defaults when blank).", muted_st)
+                    for pi in en_pis {
+                        let plat = s.platforms[pi].id
+                        let cols = st.effective_platform_event_colors(plat)
+                        tc_kit.well(mut v, "evp_${plat}", .Fill, 4.0) { mut v =>
+                            v.text("h", std.text.ascii_upper_str(plat), tc_kit.st_h2(mut v))
+                            cf_pick(mut v, "p", "pe:${plat}:pos", "Positive", cols.positive, false, 100.0)
+                            cf_pick(mut v, "a", "pe:${plat}:act", "Actionable", cols.actionable, false, 100.0)
+                            cf_pick(mut v, "m", "pe:${plat}:mod", "Moderation", cols.mod_color, false, 100.0)
+                        }
                     }
                 }
             }
@@ -507,6 +521,7 @@ fn draw_plugin_widget_style_fields(s: DesktopState, widget_key: str, mut v: ui.V
     let pst = s.plugin_overlay_styles.lookup(skey) ?? pw.style.clone()
     let muted_st = tc_kit.st_muted(mut v)
     let body_st = tc_kit.st_body(mut v)
+    let lbl_st = tc_kit.st_label(mut v)
 
     for fi in 0..pw.style_schema.len() {
         let f = pw.style_schema[fi]
@@ -534,8 +549,11 @@ fn draw_plugin_widget_style_fields(s: DesktopState, widget_key: str, mut v: ui.V
                     .SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: "${val}" }
                 }
             } else {
-                tc_kit.text_input(mut v, "pn_${fi}", f.label, cur_v, .Fill) { move t =>
-                    .SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: t }
+                v.col("pn_c_${fi}", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.text("lb", f.label, lbl_st)
+                    tc_kit.text_input(mut v, "pn_${fi}", f.label, cur_v, .Fill) { move t =>
+                        .SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: t }
+                    }
                 }
             }
         } else if (ft == "select") {
@@ -571,8 +589,11 @@ fn draw_plugin_widget_style_fields(s: DesktopState, widget_key: str, mut v: ui.V
             v.text("pi_${fi}", "${f.label}: ${cur_v}", muted_st)
         } else {
             let ph = if (f.placeholder.is_empty()) { f.label.clone() } else { f.placeholder.clone() }
-            tc_kit.text_input(mut v, "pt_${fi}", ph, cur_v, .Fill) { move t =>
-                .SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: t }
+            v.col("pt_c_${fi}", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("lb", f.label, lbl_st)
+                tc_kit.text_input(mut v, "pt_${fi}", ph, cur_v, .Fill) { move t =>
+                    .SetPluginWidgetStyleVal { storage_key: skey.clone(), field_key: f.key.clone(), val: t }
+                }
             }
         }
     }
@@ -583,9 +604,13 @@ fn draw_plugin_widget_style_fields(s: DesktopState, widget_key: str, mut v: ui.V
     }
     tc_kit.toggle(mut v, "pw_hb", "Hide Card Borders", pst.hide_card_borders,
         .TogglePluginWidgetStyleFlag { storage_key: skey.clone(), flag: "hide_card_borders" })
+    // Opt-in Plugin Widget Custom CSS ONLY (when declared by plugin manifest)
     if (pw.allow_custom_css) {
-        tc_kit.text_input(mut v, "pw_css", "Widget Custom CSS", pst.custom_css, .Fill) { move t =>
-            .SetPluginWidgetCustomCss { storage_key: skey.clone(), css: t }
+        v.col("pw_css_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("lb", "Widget Custom CSS", lbl_st)
+            tc_kit.text_input(mut v, "pw_css", "Custom CSS for this plugin widget...", pst.custom_css, .Fill) { move t =>
+                .SetPluginWidgetCustomCss { storage_key: skey.clone(), css: t }
+            }
         }
     }
     v.row("pw_rst_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
@@ -715,7 +740,7 @@ fn draw_network_binding_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
         let eff_tok = overlay_effective_master_token(s)
         v.col("auth_col", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            v.text("auth_lbl", "Auth Token (OS Keyring — shared by Control API & derived least-privilege overlay URLs)", lbl_st)
+            v.text("auth_lbl", "Auth Token (OS Keyring — shared by Control API & derived overlay URLs)", lbl_st)
             tc_kit.secret_input_with_actions(
                 mut v,
                 "ov_auth_tok",
@@ -749,15 +774,45 @@ fn draw_network_binding_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 }
 
+fn draw_stream_deck_card(mut v: ui.View<DesktopMsg>) {
+    tc_kit.card(mut v, "ov_sd_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(
+            mut v,
+            "osd_h",
+            "Elgato Stream Deck & Integrations",
+            "Export the packaged TownCrier Stream Deck plugin (.sdPlugin) wired to the local Control API",
+        ) { mut v =>
+            tc_kit.btn(mut v, "exp_sd", "Export Stream Deck .sdPlugin", .Primary, .Some(.Plug), false, .ExportStreamDeckZip)
+        }
+        v.text("osd_d", "Includes Panic Mute, Pause/Resume, Skip Current, Cycle TTS Mode, and Bot Action triggers. Requires the Control API above to be enabled.", tc_kit.st_muted(mut v))
+    }
+}
+
 pub fn draw_overlay_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let tab = s.settings_obs_sub_tab % 3u64
+    if (tab == 1u64) {
+        draw_chat_feed_display_card(s, mut v)
+        return
+    }
+    if (tab == 2u64) {
+        draw_network_binding_card(s, mut v)
+        draw_stream_deck_card(mut v)
+        return
+    }
+
+    // Tab 0: Core Overlays
     let muted_st = tc_kit.st_muted(mut v)
     let is_unified = s.overlay_mode != "individual"
     let has_auth = !overlay_effective_master_token(s).is_empty()
     let empty_q: Map<str, str> = Map.new()
 
-    // 1. Mode & OBS Browser Source URLs (Copy URL + Open Live Preview)
-    tc_kit.card(mut v, "ov_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "ov_h", "OBS Browser Overlays", "Unified interactive canvas or individual browser sources (SSE live reload)") { mut v =>
+    // 1. Compact Overlay Mode & Auth Status Card
+    tc_kit.card(mut v, "ov_card", .Fill, .Hug, 8.0, 12.0) { mut v =>
+        v.row("ov_top", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("ov_m_lbl", "Overlay Mode:", tc_kit.st_label(mut v))
+            let mode_opts: [str; 2] = ["Unified Canvas", "Individual Sources"]
+            tc_kit.segments(mut v, "ov_mode", mode_opts, if (is_unified) { 0u64 } else { 1u64 }) { idx => .SetOverlayMode(idx) }
+            v.space()
             tc_kit.badge(
                 mut v,
                 "ov_auth_b",
@@ -767,72 +822,34 @@ pub fn draw_overlay_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 .Some(if (has_auth) { tc_kit.green_border() } else { tc_kit.sky_deep() }),
                 true,
             )
-        }
-        let mode_opts: [str; 2] = ["Unified Canvas", "Individual Sources"]
-        tc_kit.segments(mut v, "ov_mode", mode_opts, if (is_unified) { 0u64 } else { 1u64 }) { idx => .SetOverlayMode(idx) }
-        if (is_unified) {
-            let d_u = format_masked_overlay_url_for_state(s, "/overlay", empty_q)
-            let r_u = format_overlay_url_for_state(s, "/overlay", empty_q)
-            let p_u = overlay_preview_url_for_state(s, "unified")
-            draw_url_row(mut v, "ov_u", "Unified Canvas (${s.unified_overlay_width}x${s.unified_overlay_height})", d_u, r_u, p_u)
-            v.text("ov_un", "Individual source URLs are gated off while Unified Canvas mode is active.", muted_st)
-        } else {
-            if (s.chat_overlay_enabled) {
-                let d_c = format_masked_overlay_url_for_state(s, "/overlay/chat", empty_q)
-                let r_c = format_overlay_url_for_state(s, "/overlay/chat", empty_q)
-                let p_c = overlay_preview_url_for_state(s, "chat")
-                draw_url_row(mut v, "ovu", "Live Chat Overlay", d_c, r_c, p_c)
-            }
-            if (s.tts_overlay_enabled) {
-                let d_t = format_masked_overlay_url_for_state(s, "/overlay/tts", empty_q)
-                let r_t = format_overlay_url_for_state(s, "/overlay/tts", empty_q)
-                let p_t = overlay_preview_url_for_state(s, "tts")
-                draw_url_row(mut v, "ovt", "Now Speaking (TTS) Overlay", d_t, r_t, p_t)
-            }
-            if (s.subtitles_overlay_enabled) {
-                let d_s = format_masked_overlay_url_for_state(s, "/overlay/subtitles", empty_q)
-                let r_s = format_overlay_url_for_state(s, "/overlay/subtitles", empty_q)
-                let p_s = overlay_preview_url_for_state(s, "subtitles")
-                draw_url_row(mut v, "ovs", "Voice Subtitles Overlay", d_s, r_s, p_s)
-            }
-            for pw in s.plugin_overlay_widgets {
-                let (d_p, r_p) = overlay_plugin_urls_for_state(s, pw)
-                draw_url_row(mut v, "ovp_${pw.widget_id}", "Plugin: ${pw.name}", d_p, r_p, r_p)
-            }
-        }
-        tc_kit.text_input(mut v, "ov_css", "Global Custom Overlay CSS", s.overlay_custom_css, .Fill) { move t => .SetOverlayCustomCss(t) }
-        tc_kit.divider(mut v, "ov_des_div")
-        v.col("ov_des_col", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            tc_kit.toggle(mut v, "ov_des_tog", "Legacy Web Style Designer (/overlay/designer)", s.overlay_designer_enabled, .ToggleOverlayDesigner)
-            if (s.overlay_designer_enabled) {
-                let d_des = format_masked_overlay_url_for_state(s, "/overlay/designer", empty_q)
-                let r_des = format_overlay_url_for_state(s, "/overlay/designer", empty_q)
-                draw_url_row(mut v, "ov_des_u", "Legacy Web Style Designer (loopback browser fallback)", d_des, r_des, r_des)
-            } else {
-                v.text("ov_des_hint", "Optional browser-based fallback for tweaking overlay styles over loopback. Native controls below edit the exact same settings.", muted_st)
-            }
+            tc_kit.btn(mut v, "ov_api_go", "API & Network ->", .Ghost, .Some(.Server), false, .SelectSettingsObsSubTab(2u64))
         }
     }
 
-    // 2. Network Binding, LAN Host & Control API
-    draw_network_binding_card(s, mut v)
-
-    // 3. Collapsible Global Overlay Theme Designer
+    // 2. Collapsible Global Overlay Colors & Theme (collapsed by default)
     tc_kit.card(mut v, "ov_theme_c", .Fill, .Hug, 8.0, 12.0) { mut v =>
-        tc_kit.folding_section(mut v, "fs_gtheme", "Global Overlay Theme (Colors, Opacity, Borders, Font Scale & Radius)", s.overlay_expanded_sections.contains("global_theme"), .ToggleOverlaySection("global_theme")) { mut v =>
+        tc_kit.folding_section(mut v, "fs_gtheme", "Global Overlay Colors & Theme (Shared Defaults)", s.overlay_expanded_sections.contains("global_theme"), .ToggleOverlaySection("global_theme")) { mut v =>
             draw_global_theme_fields(s, mut v)
         }
     }
 
-    // 4. Interactive Unified Canvas Stage (in Unified mode)
+    // 3. URL Card (Unified mode: followed IMMEDIATELY by interactive stage above the fold!)
     let all_items = collect_overlay_layer_items(s)
     if (is_unified) {
+        let d_u = format_masked_overlay_url_for_state(s, "/overlay", empty_q)
+        let r_u = format_overlay_url_for_state(s, "/overlay", empty_q)
+        let p_u = overlay_preview_url_for_state(s, "unified")
+        tc_kit.card(mut v, "ov_u_card", .Fill, .Hug, 6.0, 12.0) { mut v =>
+            draw_url_row(mut v, "ov_u", "Unified Canvas Overlay (/overlay · ${s.unified_overlay_width}x${s.unified_overlay_height})", d_u, r_u, p_u)
+        }
+
+        // Interactive Unified Canvas Stage (clearly visible above the fold at 1280x880)
         let (sw, sh) = stage_dimensions_pt(s.unified_overlay_width, s.unified_overlay_height)
-        tc_kit.card(mut v, "ov_stage_c", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card(mut v, "ov_stage_c", .Fill, .Hug, 8.0, 12.0) { mut v =>
             tc_kit.card_header(mut v, "st_h", "Unified Canvas Layout (${s.unified_overlay_width}x${s.unified_overlay_height})", "Drag boxes to move · Drag bottom-right corner handle to resize · Center-snap active") { mut v =>
                 tc_kit.btn(mut v, "ov_rst", "Reset Layout", .Secondary, .Some(.Refresh), false, .ResetUnifiedLayout)
             }
-            v.row("ov_res_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.row("ov_res_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                 tc_kit.dropdown(mut v, "res_dd", overlay_res_preset_labels(), overlay_res_preset_idx(s.unified_overlay_width, s.unified_overlay_height), s.overlay_dd_open == "res", 175.0, .ToggleOverlayDd("res")) { idx => .PickOverlayResPreset(idx) }
                 tc_kit.text_input(mut v, "uw_in", "1920", s.unified_w_input, .Fixed { pt: 68.0 }) { move t => .SetUnifiedWidthInput(t) }
                 v.text("x_lbl", "x", muted_st)
@@ -889,9 +906,35 @@ pub fn draw_overlay_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
             }
         }
+    } else {
+        tc_kit.card(mut v, "ov_ind_urls", .Fill, .Hug, 6.0, 12.0) { mut v =>
+            tc_kit.card_header(mut v, "oiu_h", "Individual Browser Source URLs", "Add enabled URLs as separate OBS Browser Sources (SSE live reload)") { mut _v => () }
+            if (s.chat_overlay_enabled) {
+                let d_c = format_masked_overlay_url_for_state(s, "/overlay/chat", empty_q)
+                let r_c = format_overlay_url_for_state(s, "/overlay/chat", empty_q)
+                let p_c = overlay_preview_url_for_state(s, "chat")
+                draw_url_row(mut v, "ovu", "Live Chat Overlay", d_c, r_c, p_c)
+            }
+            if (s.tts_overlay_enabled) {
+                let d_t = format_masked_overlay_url_for_state(s, "/overlay/tts", empty_q)
+                let r_t = format_overlay_url_for_state(s, "/overlay/tts", empty_q)
+                let p_t = overlay_preview_url_for_state(s, "tts")
+                draw_url_row(mut v, "ovt", "Now Speaking (TTS) Overlay", d_t, r_t, p_t)
+            }
+            if (s.subtitles_overlay_enabled) {
+                let d_s = format_masked_overlay_url_for_state(s, "/overlay/subtitles", empty_q)
+                let r_s = format_overlay_url_for_state(s, "/overlay/subtitles", empty_q)
+                let p_s = overlay_preview_url_for_state(s, "subtitles")
+                draw_url_row(mut v, "ovs", "Voice Subtitles Overlay", d_s, r_s, p_s)
+            }
+            for pw in s.plugin_overlay_widgets {
+                let (d_p, r_p) = overlay_plugin_urls_for_state(s, pw)
+                draw_url_row(mut v, "ovp_${pw.widget_id}", "Plugin: ${pw.name}", d_p, r_p, r_p)
+            }
+        }
     }
 
-    // 5. Modules, Z-Order Layers & Per-Module Style & Options
+    // 4. Modules, Z-Order Layers & Per-Module Style & Options
     tc_kit.card(mut v, "ov_layers_c", .Fill, .Hug, 10.0, 14.0) { mut v =>
         let hdr_title = if (is_unified) { "Enabled Modules & Layers (Top = Front)" } else { "Individual Overlay Sources & Style Designer" }
         tc_kit.card_header(mut v, "ly_h", hdr_title, "Toggle modules, adjust Z-order & numeric X/Y/W/H bounds, or expand Style & Options") { mut _v => () }
@@ -984,8 +1027,19 @@ pub fn draw_overlay_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         if (s.plugin_overlay_widgets.len() == 0u64) {
-            v.text("pw_none", "Plugin overlay widgets declared in plugin.json overlay_widgets automatically appear on the canvas and layer list.", muted_st)
+            v.text("pw_none", "Plugin overlay widgets declared in plugin manifests automatically appear on the canvas and layer list.", muted_st)
+        }
+    }
+
+    // 5. Legacy Web Style Designer (/overlay/designer) at the very bottom
+    tc_kit.card(mut v, "ov_des_card", .Fill, .Hug, 6.0, 12.0) { mut v =>
+        tc_kit.toggle(mut v, "ov_des_tog", "Legacy Web Style Designer (/overlay/designer)", s.overlay_designer_enabled, .ToggleOverlayDesigner)
+        if (s.overlay_designer_enabled) {
+            let d_des = format_masked_overlay_url_for_state(s, "/overlay/designer", empty_q)
+            let r_des = format_overlay_url_for_state(s, "/overlay/designer", empty_q)
+            draw_url_row(mut v, "ov_des_u", "Legacy Web Style Designer (loopback browser fallback)", d_des, r_des, r_des)
+        } else {
+            v.text("ov_des_hint", "Optional browser-based fallback for tweaking overlay styles over loopback. Native controls above edit the exact same settings.", muted_st)
         }
     }
 }
-

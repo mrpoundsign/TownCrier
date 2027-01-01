@@ -578,6 +578,8 @@ pub struct GoPlatformConfig {
     pub custom_reward_id: str = ""
     pub mod_commands_enabled: bool = false
     pub notifications: Map<str, GoNotificationEventConfig> = Map.new()
+    @std.Json(omit_empty)
+    pub notification_overrides: Vec<str> = []
     pub overrides: GoPlatformOverrides = GoPlatformOverrides {}
 }
 
@@ -665,6 +667,8 @@ pub struct GoConfig {
     pub plugins: GoPluginsConfig = GoPluginsConfig {}
     pub bot: GoBotAutomationConfig = GoBotAutomationConfig {}
     pub global_chat_rules: GoGlobalChatRules = GoGlobalChatRules {}
+    @std.Json(omit_empty)
+    pub global_notifications: Map<str, GoNotificationEventConfig> = Map.new()
     pub viewers: Map<str, GoViewerConfig> = Map.new()
     pub platforms: Map<str, GoPlatformConfig> = Map.new()
 }

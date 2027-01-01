@@ -139,6 +139,7 @@ fn is_dynamic_map_path(path: str) -> bool {
         path == "plugins.plugin_settings" ||
         path == "plugins.approved_export_paths" ||
         path == "websocket.plugin_overlay_styles" ||
+        path == "global_notifications" ||
         path == "viewers" ||
         path == "platforms" ||
         (path.starts_with("platforms.") && path.ends_with(".notifications")) ||
@@ -161,7 +162,8 @@ fn is_cleared_secret_key(path: str, key: str, cfg: GoConfig) -> bool {
 }
 
 fn is_emptied_omit_empty_map_key(path: str, key: str) -> bool {
-    (path == "plugins" && (key == "trusted_native" || key == "plugin_settings" || key == "approved_export_paths")) ||
+    (path.is_empty() && key == "global_notifications") ||
+        (path == "plugins" && (key == "trusted_native" || key == "plugin_settings" || key == "approved_export_paths")) ||
         (path == "websocket" && key == "plugin_overlay_styles")
 }
 
@@ -243,6 +245,9 @@ fn is_go_omitempty_scalar(path: str, key: str) -> bool {
             key == "deduplicate_copypasta_window_seconds" || key == "default_pitch" ||
             key == "hash_chatter_voices" || key == "play_alert_on_ignored_mention" ||
             key == "smart_gender_voices"
+    }
+    if (path.starts_with("global_notifications.")) {
+        return key == "pitch"
     }
     if (path.starts_with("viewers.") && !path[8..path.len()].contains(".")) {
         return key == "pitch"

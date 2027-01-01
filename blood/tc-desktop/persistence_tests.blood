@@ -569,3 +569,119 @@ test "tts-bot-wiring: new Go settings fields, exact model IDs, LAN scan, and all
     assert !s2.log_animate_emotes && s2.log_show_chat_input && s2.log_group_consecutive_messages
     assert s2.bot_obs_enabled && !s2.bot_obs_auto_reconnect
 }
+
+test "overlay-core: structured overlay styles, auto-generated CSS, lossless preserve, and bare-map unified_layout_json round-trip" {
+    let go_cfg = tc_config.default_go_config()
+    go_cfg.websocket.unified_layout_json = "{\"tts\":{\"x\":10,\"y\":12,\"w\":40,\"h\":15,\"z\":2,\"scale\":110,\"visible\":true}}"
+    go_cfg.websocket.overlay_custom_css = "/* go-ws-css */"
+    go_cfg.websocket.overlay_style_json = "{\"bgColor\":\"#112233\",\"bgOpacity\":75,\"nameColor\":\"#ff5500\",\"platformEventColors\":{\"twitch\":{\"positive\":\"#10b981\",\"mod\":\"#ef4444\"}},\"chatOverride\":{\"enabled\":true,\"bgColor\":\"#0a0b0c\"}}"
+    go_cfg.voice_subtitles.overlay_custom_css = "/* go-sub-css */"
+    go_cfg.voice_subtitles.overlay_style_json = "{\"useGlobalTheme\":false,\"subBgColor\":\"#223344\",\"subTextColor\":\"#ffeeaa\"}"
+
+    let loaded = tc_config.LoadedGoConfig { config: go_cfg, raw_json: .None, from_existing_file: true, load_error: .None }
+    let s = DesktopState.live_init_go(loaded, [], [], [], [])
+
+    // 1. Bare-map unified_layout_json preserved on load
+    let .Some(tts_l) = s.unified_layout.get_view("tts") else { assert false; return }
+    assert tts_l.x == 10.0 && tts_l.y == 12.0 && tts_l.w == 40.0 && tts_l.h == 15.0 && tts_l.z == 2 && tts_l.scale == 110 && tts_l.visible
+
+    // 2. Structured Go camelCase overlay styles parsed on load (incl. nested platformEventColors + chatOverride)
+    assert s.overlay_chat_tts_style.bg_color == "#112233" && s.overlay_chat_tts_style.bg_opacity == 75.0 && s.overlay_chat_tts_style.name_color == "#ff5500"
+    assert s.overlay_chat_tts_style.platform_event_colors.get_view("twitch") is .Some(twc) && twc.positive == "#10b981" && twc.mod_color == "#ef4444"
+    assert s.overlay_chat_tts_style.chat_override.enabled && s.overlay_chat_tts_style.chat_override.bg_color == "#0a0b0c"
+    assert !s.overlay_subtitles_style.use_global_theme && s.overlay_subtitles_style.sub_bg_color == "#223344" && s.overlay_subtitles_style.sub_text_color == "#ffeeaa"
+
+    // 3. When go_overlay_styles_dirty is false, original CSS and style JSON are preserved losslessly
+    let clean_built = build_go_config(s)
+    assert clean_built.websocket.overlay_custom_css == "/* go-ws-css */"
+    assert clean_built.websocket.overlay_style_json == s.loaded_go_config.config.websocket.overlay_style_json
+    assert clean_built.voice_subtitles.overlay_custom_css == "/* go-sub-css */"
+    assert clean_built.voice_subtitles.overlay_style_json == s.loaded_go_config.config.voice_subtitles.overlay_style_json
+
+    // 4. When go_overlay_styles_dirty and go_unified_layout_dirty are true, auto-generate CSS and emit bare-map layout
+    s.overlay_chat_tts_style.bg_color = "#445566"
+    s.overlay_subtitles_style.sub_bg_color = "#778899"
+    s.go_overlay_styles_dirty = true
+    s.go_unified_layout_dirty = true
+    let dirty_built = build_go_config(s)
+    assert dirty_built.websocket.overlay_custom_css == s.overlay_chat_tts_style.generate_css()
+    assert dirty_built.websocket.overlay_custom_css.contains("rgba(68, 85, 102, 0.75)")
+    assert dirty_built.websocket.overlay_style_json.contains("\"bgColor\":\"#445566\"")
+    assert dirty_built.websocket.overlay_style_json.contains("\"chatOverride\"")
+    assert dirty_built.websocket.overlay_style_json.contains("\"platformEventColors\"")
+    assert !dirty_built.websocket.overlay_style_json.contains("\"bg_color\"")
+    assert dirty_built.voice_subtitles.overlay_custom_css == s.overlay_subtitles_style.generate_css_with_theme(s.overlay_chat_tts_style)
+    assert dirty_built.voice_subtitles.overlay_custom_css.contains("rgba(119, 136, 153, 0.90)")
+    assert dirty_built.voice_subtitles.overlay_style_json.contains("\"subBgColor\":\"#778899\"")
+    assert !dirty_built.voice_subtitles.overlay_style_json.contains("\"sub_bg_color\"")
+    assert !dirty_built.websocket.unified_layout_json.contains("\"items\"")
+    assert dirty_built.websocket.unified_layout_json.contains("\"tts\"")
+
+    // 5. Invalid/blank overlay_style_json keeps defaults cleanly
+    let bad_cfg = tc_config.default_go_config()
+    bad_cfg.websocket.overlay_style_json = "{not valid"
+    bad_cfg.voice_subtitles.overlay_style_json = "   "
+    let s_bad = DesktopState.live_init_go(tc_config.LoadedGoConfig { config: bad_cfg, raw_json: .None, from_existing_file: true, load_error: .None }, [], [], [], [])
+    assert s_bad.overlay_chat_tts_style.bg_color == "#0f172a"
+    assert s_bad.overlay_subtitles_style.use_global_theme
+}
+
+test "global event alerts override round-trip, legacy Go detection, and Go config.json sync" {
+    let go_cfg = tc_config.default_go_config()
+    // Simulate legacy Go config.json with NO global_notifications and NO notification_overrides:
+    // Twitch has a customized 'sub' template, while 'raid' stays at stock Go default.
+    let tw = if (go_cfg.platforms.get_view("twitch") is .Some(ev)) { ev.to_owned() } else { tc_config.GoPlatformConfig {} }
+    tw.enabled = true
+    tw.notifications.insert("sub", tc_config.GoNotificationEventConfig { enabled: true, template: "CUSTOM TWITCH SUB {user}!" })
+    go_cfg.platforms.insert("twitch", tw)
+
+    let kk = if (go_cfg.platforms.get_view("kick") is .Some(ev)) { ev.to_owned() } else { tc_config.GoPlatformConfig {} }
+    kk.enabled = true
+    go_cfg.platforms.insert("kick", kk)
+
+    let s = DesktopState.live_init_go(
+        tc_config.LoadedGoConfig { config: go_cfg, raw_json: .None, from_existing_file: true, load_error: .None },
+        [], [], [], [],
+    )
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // First load marks customized 'sub' as overridden, keeps stock 'raid' inheriting Global
+    let .Some(tw_i) = find_platform_idx_by_id(s, "twitch") else { assert false; return }
+    let .Some(kk_i) = find_platform_idx_by_id(s, "kick") else { assert false; return }
+    assert s.platforms[tw_i].notification_overrides.contains("sub")
+    assert !s.platforms[tw_i].notification_overrides.contains("raid")
+    assert !s.platforms[kk_i].notification_overrides.contains("sub")
+
+    // Edit Global 'sub' template -> non-overridden Kick inherits, overridden Twitch keeps custom
+    apply_msg(mut s, .SetGlobalNotifTemplate { event_key: "sub", template: "GLOBAL SUB {user}!" }, mut cmds)
+    assert resolve_effective_notification(s, kk_i, "sub").template == "GLOBAL SUB {user}!"
+    assert resolve_effective_notification(s, tw_i, "sub").template == "CUSTOM TWITCH SUB {user}!"
+
+    // build_go_config persists global_notifications, notification_overrides, AND syncs effective Global into Kick
+    let built = build_go_config(s)
+    assert built.global_notifications.get_view("sub") is .Some(gn) && gn.template == "GLOBAL SUB {user}!"
+    assert built.platforms.get_view("twitch") is .Some(btw) &&
+        btw.notification_overrides.contains("sub") &&
+        btw.notifications.get_view("sub") is .Some(tw_sub) && tw_sub.template == "CUSTOM TWITCH SUB {user}!"
+    assert built.platforms.get_view("kick") is .Some(bkk) &&
+        !bkk.notification_overrides.contains("sub") &&
+        bkk.notifications.get_view("sub") is .Some(kk_sub) && kk_sub.template == "GLOBAL SUB {user}!"
+
+    // Re-hydrate from built config and verify override state round-trips cleanly
+    let s2 = DesktopState.live_init_go(
+        tc_config.LoadedGoConfig { config: built.clone(), raw_json: .None, from_existing_file: true, load_error: .None },
+        [], [], [], [],
+    )
+    assert s2.platforms[tw_i].notification_overrides.contains("sub")
+    assert !s2.platforms[kk_i].notification_overrides.contains("sub")
+    assert resolve_effective_notification(s2, kk_i, "sub").template == "GLOBAL SUB {user}!"
+    assert resolve_effective_notification(s2, tw_i, "sub").template == "CUSTOM TWITCH SUB {user}!"
+
+    // Merge encoding honors deletion from global_notifications
+    let encoded_with = tc_config.encode_go_config_merged(built, .None, false)
+    let without_gn = built.clone()
+    let _ = without_gn.global_notifications.remove("follow")
+    let encoded_without = tc_config.encode_go_config_merged(without_gn, .Some(encoded_with), false)
+    let decoded_after = tc_config.decode_go_config_lossless(encoded_without)
+    assert decoded_after is .Ok(l) && !(l.config.global_notifications.contains_str("follow"))
+}

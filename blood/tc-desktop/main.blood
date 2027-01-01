@@ -45,15 +45,22 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     v.stack("root", ui.Box.fill().with_style(root_st)) { mut v =>
         v.col("shell", ui.Box.fill()) { mut v =>
             v.row("topbar", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(nav_st)) { mut v =>
-            v.row("ptiles", ui.Box.row(4.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
-                for pi in 0..s.platforms.len() {
-                    let p = s.platforms[pi]
-                    tc_kit.platform_tile_btn(mut v, "pt_${p.id}", p.id, p.conn_state, .OpenPlatformSettings(pi))
+                let any_plat_enabled = false
+                for p in s.platforms {
+                    if (p.enabled) { any_plat_enabled = true }
                 }
-            }
-                let sep_st = v.style(ui.Style { bg: .Some(tc_kit.border()) })
-                v.rect("tsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep_st })
-                let tabs: Vec<PrimaryTab> = [.Dashboard, .Bot, .Viewers, .Logs, .Settings]
+                if (any_plat_enabled) {
+                    v.row("ptiles", ui.Box.row(4.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                        for pi in 0..s.platforms.len() {
+                            let p = s.platforms[pi]
+                            if (!p.enabled) { continue }
+                            tc_kit.platform_tile_btn(mut v, "pt_${p.id}", p.id, p.conn_state, .OpenPlatformSettings(pi))
+                        }
+                    }
+                    let sep_st = v.style(ui.Style { bg: .Some(tc_kit.border()) })
+                    v.rect("tsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep_st })
+                }
+                let tabs: Vec<PrimaryTab> = [.Dashboard, .Bot, .Viewers, .Logs]
                 for t in tabs {
                     let tab_active = s.active_plugin_tab_id.is_empty() && t == s.active_tab
                     tc_kit.btn(mut v, t.key(), t.label(), .NavTab, .Some(primary_tab_icon(t)), tab_active, .SelectTab(t))
@@ -64,6 +71,8 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     let lbl = if (tab_title.trim().is_empty()) { tab_id.clone() } else { tab_title.trim() }
                     tc_kit.btn(mut v, "ptab_${pti}", lbl, .NavTab, .Some(.Plug), s.active_plugin_tab_id == tab_id, .SelectPluginMainTab(tab_id.clone()))
                 }
+                let set_active = s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings
+                tc_kit.btn(mut v, PrimaryTab.Settings.key(), PrimaryTab.Settings.label(), .NavTab, .Some(primary_tab_icon(.Settings)), set_active, .SelectTab(.Settings))
                 v.space()
                 let mic_lbl = if (s.mic_muted) {
                     "Mic Off"
@@ -1201,6 +1210,43 @@ fn run_save_file_dialog_worker(
     }
 }
 
+pub struct PathDialogJob {
+    pub target: str
+    pub title: str
+    pub filter_kind: str
+    pub folder: bool
+}
+
+fn run_path_dialog_worker(
+    job_rx: std.sync.Channel<Option<PathDialogJob>>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Clock, tc_sherpa.WinAudioSys } {
+    while (!stop_flag.load(.Relaxed)) {
+        match (job_rx.try_recv()) {
+            .Ok(.Some(job)) => {
+                let res = if (job.folder) {
+                    tc_sherpa.win_pick_folder_dialog(job.title)
+                } else {
+                    tc_sherpa.win_open_file_dialog(job.title, job.filter_kind)
+                }
+                match (res) {
+                    .Chosen(path) => {
+                        push_ev(ev_tx, .PathPicked { target: job.target.clone(), path: path })
+                    }
+                    .Cancelled => ()
+                    .Unavailable => {
+                        push_toast(ev_tx, "Native file/folder picker is unavailable on this platform — enter a path manually.", true)
+                    }
+                }
+            }
+            .Ok(.None) => break
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(25))
+            .Err(.Closed) => break
+        }
+    }
+}
+
 fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs {
     ui.WindowHost, std.sys.Fs, std.sys.Stdio,
 } {
@@ -1458,6 +1504,8 @@ pub fn main() -> u8 {
         let plugin_rpc_tx = plugin_rpc_ch.sink()
         let save_dlg_ch = std.sync.Channel.new<Option<SaveFileDialogJob>>(16)
         let save_dlg_tx = save_dlg_ch.sink()
+        let path_dlg_ch = std.sync.Channel.new<Option<PathDialogJob>>(16)
+        let path_dlg_tx = path_dlg_ch.sink()
         let plugin_meta_ch = std.sync.Channel.new<PluginManifestLoaded>(32)
         let plugin_meta_tx = plugin_meta_ch.sink()
         let job_ch = std.sync.Channel.new<AudioJob>(64)
@@ -1725,6 +1773,11 @@ pub fn main() -> u8 {
                 let sd_ev = std.sync.Sink.share(ev_tx)
                 run_save_file_dialog_worker(init_cfg.exports_dir.clone(), save_dlg_ch, sd_ev, stop_flag)
                 std.sync.Sink.release(move sd_ev)
+            }
+            let path_dlg_task = fork {
+                let pd_ev = std.sync.Sink.share(ev_tx)
+                run_path_dialog_worker(path_dlg_ch, pd_ev, stop_flag)
+                std.sync.Sink.release(move pd_ev)
             }
             let tts_task = fork {
                 let t_job = std.sync.Sink.share(job_tx)
@@ -2423,6 +2476,14 @@ pub fn main() -> u8 {
                             .ClearAvatarCache => { let _ = avatar_cmd_tx.try_send(.Clear) }
                             .PruneAvatarCache => { let _ = avatar_cmd_tx.try_send(.Prune) }
                             .RefreshAvatarStats => { let _ = avatar_cmd_tx.try_send(.Stats) }
+                            .OpenPathDialog { target, title, filter_kind, folder } => {
+                                let _ = path_dlg_tx.try_send(.Some(PathDialogJob {
+                                    target: target.clone()
+                                    title: title.clone()
+                                    filter_kind: filter_kind.clone()
+                                    folder: folder
+                                }))
+                            }
                             .RestartControlServer { bind_host, port } => {
                                 std.sync.Shared.with_mutex(srv_cfg_shared) { mut c => c = (bind_host.clone(), port) }
                                 srv_restart_flag.store(true, .Release)
@@ -2620,6 +2681,7 @@ pub fn main() -> u8 {
             let _ = bot_tx.try_send(.Shutdown)
             let _ = bp_tx.try_send(.Shutdown)
             let _ = save_dlg_tx.try_send(.None)
+            let _ = path_dlg_tx.try_send(.None)
             let _ = avatar_cmd_tx.try_send(.Shutdown)
 
             let _ = std.tasks.Task.join_ok(move audio_task)
@@ -2629,6 +2691,7 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move bot_task)
             let _ = std.tasks.Task.join_ok(move bp_task)
             let _ = std.tasks.Task.join_ok(move save_dlg_task)
+            let _ = std.tasks.Task.join_ok(move path_dlg_task)
             let _ = std.tasks.Task.join_ok(move tts_task)
             let _ = std.tasks.Task.join_ok(move avatar_task)
             let _ = std.tasks.Task.join_ok(move http_task)
@@ -2660,6 +2723,7 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move plugin_rpc_tx)
         std.sync.Sink.release(move bp_tx)
         std.sync.Sink.release(move save_dlg_tx)
+        std.sync.Sink.release(move path_dlg_tx)
         std.sync.Sink.release(move plugin_meta_tx)
         std.sync.Sink.release(move avatar_cmd_tx)
         std.sync.Sink.release(move job_tx)
@@ -2684,6 +2748,7 @@ pub fn main() -> u8 {
         std.sync.Channel.close_drain(move plugin_rpc_ch) { move req => release_plugin_rpc_req(move req, "app shutdown") }
         std.sync.Channel.release(move bp_ch)
         std.sync.Channel.release(move save_dlg_ch)
+        std.sync.Channel.release(move path_dlg_ch)
         std.sync.Channel.release(move plugin_meta_ch)
         std.sync.Channel.release(move avatar_cmd_ch)
         std.sync.Channel.release(move job_ch)
