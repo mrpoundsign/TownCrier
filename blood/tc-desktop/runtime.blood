@@ -297,7 +297,7 @@ pub fn play_mono_win(
     skip_epoch: std.sync.Atomic<u64>,
     volume_bits: std.sync.Atomic<u32>,
     duck_bits: std.sync.Atomic<u32>,
-    on_progress: |tc_audio.PlaybackVu| -> (),
+    on_progress: tc_audio.PlaybackVu -> (),
 ) -> bool needs { tc_sherpa.WinAudioSys, std.sys.Clock } {
     if (mono_in.len() == 0) { return true }
     let samples = if (req.sample_rate != tc_audio.PULSE_SAMPLE_RATE && req.sample_rate > 0) {
@@ -968,7 +968,7 @@ pub fn run_stt_worker(
     ev_tx: std.sync.Sink<BackendEvent>,
     stt_unload_local_flag: std.sync.Atomic<bool>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { http.Client, std.sys.Clock, std.sys.Fs, tc_proc.ProcSys, tc_sherpa.SherpaSys } {
+) needs { http.Client, std.sys.Clock, tc_proc.ProcSys, tc_sherpa.SherpaSys } {
     let lan_cb = tc_remote.CircuitBreaker {}
     let whisper_cli = tc_stt.WhisperCppClient {}
     let active_whisper_model = ""
@@ -1334,7 +1334,7 @@ fn synth_speech_pcm(
     let out_backend = ""
     for ci in 0..clauses.len() {
         if (stop_flag.load(.Relaxed)) { break }
-        let (sr, pcm, bk) = synth_clause_pcm(clauses[ci], voice, speed, blend.clone(), remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stt_unload_local_flag, ev_tx, stop_flag)
+        let (sr, pcm, bk) = synth_clause_pcm(clauses[ci], voice, speed, blend, remote_enabled, remote_url, remote_bearer, local_enabled, mut lan_cb, now_ms, sherpa_ready_flag, stt_unload_local_flag, ev_tx, stop_flag)
         if (out_backend.is_empty()) { out_sr = sr; out_backend = bk }
         for s in pcm { out_pcm.push(s) }
         if (ci + 1 < clauses.len()) {
@@ -1392,7 +1392,7 @@ pub fn run_tts_worker(
     remote_bearer_shared: std.sync.Shared<std.sync.Mutex<str>>,
     server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
     db_tx: std.sync.Sink<DbCmd>,
-) needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock, tc_sherpa.SherpaSys, tc_secrets.SecretsSys, tc_tls.TlsSys, tc_proc.ProcSys } {
+) needs { http.Client, std.sys.Fs, std.sys.Clock, tc_sherpa.SherpaSys, tc_secrets.SecretsSys, tc_tls.TlsSys, tc_proc.ProcSys } {
     let remote_enabled = init_cfg.remote_enabled
     let local_enabled = init_cfg.local_sherpa_enabled
     let remote_url: str = init_cfg.remote_url.clone()

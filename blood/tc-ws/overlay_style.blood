@@ -429,12 +429,16 @@ pub fn ChatTTSOverlayStyle.generate_css(s: ChatTTSOverlayStyle) -> str {
         for cat in cats {
             let accent_hex = event_accent_by_cat(s, cat)
             if (accent_hex.is_empty()) { continue }
-            lines.push(".msg.ev-${cat} { background: ${hex_to_rgba_css(accent_hex, ev_alpha)} !important; }")
+            let accent_rgba = hex_to_rgba_css(accent_hex, ev_alpha)
+            lines.push(".msg.ev-${cat} { background: ${accent_rgba} !important; }")
             if (s.event_colors_by_platform) {
                 for plat in plats {
                     let p_hex = platform_event_accent_by_cat(s, plat, cat)
-                    let eff_hex = if (p_hex.is_empty()) { accent_hex.clone() } else { p_hex }
-                    lines.push(".msg.plat-${plat}.ev-${cat} { background: ${hex_to_rgba_css(eff_hex, ev_alpha)} !important; }")
+                    if (p_hex.is_empty()) {
+                        lines.push(".msg.plat-${plat}.ev-${cat} { background: ${accent_rgba} !important; }")
+                    } else {
+                        lines.push(".msg.plat-${plat}.ev-${cat} { background: ${hex_to_rgba_css(p_hex, ev_alpha)} !important; }")
+                    }
                 }
             }
         }

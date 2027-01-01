@@ -383,15 +383,15 @@ SELECT
 
     if (f.session_ids.len() == 0u64 && f.session_id > 0) {
         sql.push(" AND session_id = ?")
-        params.push(bsqlite.OwnedVal.Int(f.session_id))
+        params.push(.Int(f.session_id))
     }
     if (f.from_ms > 0) {
         sql.push(" AND created_at >= ?")
-        params.push(bsqlite.OwnedVal.Int(f.from_ms))
+        params.push(.Int(f.from_ms))
     }
     if (f.to_ms > 0) {
         sql.push(" AND created_at <= ?")
-        params.push(bsqlite.OwnedVal.Int(f.to_ms))
+        params.push(.Int(f.to_ms))
     }
     if (f.paid_only) {
         sql.push(" AND is_paid_event != 0")

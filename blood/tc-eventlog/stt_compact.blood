@@ -295,7 +295,7 @@ pub fn is_already_coalesced_or_command_detail(detail: str) -> bool {
         detail.contains("coalesced")
 }
 
-pub fn is_stt_compacted(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn is_stt_compacted(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
     let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(STT_COMPACT_META_KEY)]
     let rs = db.query_params("SELECT value FROM eventlog_meta WHERE key = ?", p.view_of()) catch { _ => return false }
     if (rs.len() == 0u64) { return false }
@@ -345,7 +345,7 @@ pub fn compact_historical_stt_up_to(
     max_created_at_ms: i64,
 ) -> SttCompactResult needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if (max_created_at_ms > 0) {
-        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(max_created_at_ms)]
+        let p: Vec<bsqlite.OwnedVal> = [.Int(max_created_at_ms)]
         db.query_params(
             """
 SELECT id, session_id, created_at, updated_at, raw_text, translated_text, source_lang, outcome_detail
@@ -507,7 +507,7 @@ SELECT id, session_id, created_at, updated_at, raw_text, translated_text, source
                 bsqlite.OwnedVal.text(g.translated_text)
                 bsqlite.OwnedVal.text(g.source_lang)
                 bsqlite.OwnedVal.text(detail)
-                bsqlite.OwnedVal.Int(g.updated_at_ms)
+                .Int(g.updated_at_ms)
                 bsqlite.OwnedVal.text(g.keep_id)
             ]
             let _ = tx_db.exec_params(
@@ -533,7 +533,7 @@ test "compact_historical_stt merges mid-thought fragments, respects sessions and
         defer { bsqlite.Database.close(move db) }
         init_schema(mut db)?
 
-        assert !is_stt_compacted(mut db)?
+        assert !is_stt_compacted(mut db)
         assert stt_compact_text_looks_complete("Hello world.")
         assert !stt_compact_text_looks_complete("Hello Dr.")
         assert !stt_compact_text_looks_complete("Wait...")
@@ -556,14 +556,14 @@ test "compact_historical_stt merges mid-thought fragments, respects sessions and
         assert preview.merged_groups == 1
         assert preview.rows_removed == 1
         assert preview.after_rows == 4
-        assert !is_stt_compacted(mut db)?
+        assert !is_stt_compacted(mut db)
 
         // Real run merges atomically and marks eventlog_meta
         let applied = compact_historical_stt(mut db, false)?
         assert applied.merged_groups == 1
         assert applied.rows_removed == 1
         assert applied.after_rows == 4
-        assert is_stt_compacted(mut db)?
+        assert is_stt_compacted(mut db)
 
         let rows = query_events(mut db, QueryFilter { show_stt: true, event_type: "stt" })?
         assert rows.total_count == 4

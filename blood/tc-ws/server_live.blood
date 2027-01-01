@@ -2527,8 +2527,8 @@ pub fn run_control_server_bound_with_avatars(
     avatar_store: std.sync.Shared<std.sync.Mutex<AvatarStore>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
     stop_flag: std.sync.Atomic<bool>,
-    on_status: |bool, u16, str| -> (),
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    on_status: (bool, u16, str) -> (),
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let trimmed = bind_host.trim()
     let ip = if (trimmed == "0.0.0.0" || trimmed == "*") {
         std.sys.Ipv4Addr.UNSPECIFIED
@@ -2590,8 +2590,8 @@ pub fn run_control_server_bound(
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
     stop_flag: std.sync.Atomic<bool>,
-    on_status: |bool, u16, str| -> (),
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    on_status: (bool, u16, str) -> (),
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let tmp_av = std.sync.Shared.new_mutex(AvatarStore {})
     run_control_server_bound_with_avatars(bind_host, port, shared, tmp_av, cmd_tx, stop_flag, on_status)
     std.sync.Shared.release_mutex(move tmp_av)
@@ -2602,8 +2602,8 @@ pub fn run_control_server(
     shared: std.sync.Shared<std.sync.Mutex<LiveServerState>>,
     cmd_tx: std.sync.Sink<ServerCmd>,
     stop_flag: std.sync.Atomic<bool>,
-    on_status: |bool, u16, str| -> (),
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    on_status: (bool, u16, str) -> (),
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     run_control_server_bound("127.0.0.1", port, shared, cmd_tx, stop_flag, on_status)
 }
 
@@ -2814,7 +2814,7 @@ test "live control server: tokenless default, #277 split tokens, origin/CSP/sand
             let pl_act_body = "{\"plugin_uuid\":\"com.demo.bar\",\"action_id\":\"boost\",\"args\":{\"x\":\"1\"}}"
             let s_pla = http_roundtrip(addr, "POST /api/actions/plugin HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${pl_act_body.len()}\r\n\r\n${pl_act_body}")
             assert s_pla.contains("200 OK")
-            assert ch.try_recv() is .Ok(.TriggerPluginAction { .. })
+            assert ch.try_recv() is .Ok(.TriggerPluginAction)
 
             // 5. Read-only derived overlay token works on /overlay, embeds sandboxed canonical /t/<pl_tok>/ iframe!
             let s_uni = http_roundtrip(addr, "GET /overlay?token=${ov_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
@@ -2860,14 +2860,14 @@ test "live control server: tokenless default, #277 split tokens, origin/CSP/sand
             // 10. Plugin media SVG sanitization + >8KiB body support + 413 oversize + can_mutate_overlay 403!
             // Dirty SVG with <script> is sanitized on upload
             let dirty_svg = "<svg><script>alert(1)</script><rect width=\"10\" height=\"10\"/></svg>"
-            let dirty_b64 = std.enc.base64_str(std.bytes.of_str(dirty_svg).view_of(), std.enc.Base64.Standard)
+            let dirty_b64 = std.enc.base64_str(std.bytes.of_str(dirty_svg).view_of(), .Standard)
             let media_body = "{\"widget_id\":\"meter\",\"field_key\":\"icon\",\"filename\":\"logo.svg\",\"data_base64\":\"${dirty_b64}\"}"
             let p_mup = http_roundtrip(addr, "POST /plugins/com.demo.bar/media HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${media_body.len()}\r\n\r\n${media_body}")
             assert p_mup.contains("200 OK") && p_mup.contains("/plugins/com.demo.bar/media/meter/icon")
             let p_mget = http_roundtrip(addr, "GET /plugins/com.demo.bar/media/meter/icon?plugin_token=${pl_tok} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
             assert p_mget.contains("200 OK") && p_mget.contains("sandbox; default-src 'none'") && !p_mget.contains("script") && p_mget.contains("<rect")
             // DOCTYPE SVG rejected with 400
-            let dtd_b64 = std.enc.base64_str(std.bytes.of_str("<!DOCTYPE svg><svg></svg>").view_of(), std.enc.Base64.Standard)
+            let dtd_b64 = std.enc.base64_str(std.bytes.of_str("<!DOCTYPE svg><svg></svg>").view_of(), .Standard)
             let dtd_body = "{\"widget_id\":\"meter\",\"field_key\":\"bad\",\"filename\":\"bad.svg\",\"data_base64\":\"${dtd_b64}\"}"
             let p_dtd = http_roundtrip(addr, "POST /plugins/com.demo.bar/media HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${dtd_body.len()}\r\n\r\n${dtd_body}")
             assert p_dtd.contains("400 Bad Request")
@@ -2876,7 +2876,7 @@ test "live control server: tokenless default, #277 split tokens, origin/CSP/sand
             pad_b.push_str("<svg>")
             for _ in 0..3000 { pad_b.push_str("<g/>") }
             pad_b.push_str("</svg>")
-            let big_svg_b64 = std.enc.base64_str(pad_b.view_of(), std.enc.Base64.Standard)
+            let big_svg_b64 = std.enc.base64_str(pad_b.view_of(), .Standard)
             let big_body = "{\"widget_id\":\"meter\",\"field_key\":\"big\",\"filename\":\"big.svg\",\"data_base64\":\"${big_svg_b64}\"}"
             assert big_body.len() > 16000u64
             let p_big = http_roundtrip(addr, "POST /plugins/com.demo.bar/media HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${master_tok}\r\nContent-Type: application/json\r\nContent-Length: ${big_body.len()}\r\n\r\n${big_body}")

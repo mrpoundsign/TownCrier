@@ -356,8 +356,8 @@ fn run_kick_session_once(
     cfg: KickLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) -> bool needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
     let (slug, chatroom_id) = normalize_kick_channel(cfg.channel)
     if (slug.is_empty()) {
@@ -422,8 +422,8 @@ pub fn run_kick_live(
     cfg: KickLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
     let sup = BackoffSupervisor.new(1000u64, 30000u64)
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {

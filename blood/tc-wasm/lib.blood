@@ -95,7 +95,7 @@ fn bytes_equal(a: [u8], b: [u8]) -> bool {
 pub fn WasmInstance.dispatch(
     w: WasmInstance,
     req: [u8],
-    on_host_call: |[u8]| -> Vec<u8>,
+    on_host_call: [u8] -> Vec<u8>,
 ) -> Result<Vec<u8>, str> needs { WasmSys } {
     w.dispatch_with_timeout(req, 30_000u32, on_host_call)
 }
@@ -104,7 +104,7 @@ pub fn WasmInstance.dispatch_with_timeout(
     w: WasmInstance,
     req: [u8],
     timeout_ms: u32,
-    on_host_call: |[u8]| -> Vec<u8>,
+    on_host_call: [u8] -> Vec<u8>,
 ) -> Result<Vec<u8>, str> needs { WasmSys } {
     if (w.is_poisoned()) {
         return .Err("wasm instance poisoned after prior trap/timeout")

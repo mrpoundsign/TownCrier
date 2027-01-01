@@ -563,7 +563,7 @@ pub fn install_curated_native_zip_bytes(
     base_dir: str,
     release: CuratedRelease,
     zip_bytes: [u8],
-    on_pin_commit: |TrustedNativePin| -> Result<(), str>,
+    on_pin_commit: TrustedNativePin -> Result<(), str>,
 ) -> Result<(CuratedInstallResult, TrustedNativePin), str> needs { std.sys.Fs } {
     if (release.is_wasm()) {
         return .Err("release is WASM, not native ZIP")
@@ -666,7 +666,7 @@ pub fn install_curated_live(
     base_dir: str,
     release: CuratedRelease,
     approved_manual_path: str,
-    on_pin_commit: |TrustedNativePin| -> Result<(), str>,
+    on_pin_commit: TrustedNativePin -> Result<(), str>,
 ) -> Result<(CuratedInstallResult, Option<TrustedNativePin>), str> needs { tc_tls.TlsSys, tc_wasm.WasmSys, std.sys.Fs } {
     if (!release.matches_current_platform()) {
         return .Err("unsupported platform: ${release.platform}")

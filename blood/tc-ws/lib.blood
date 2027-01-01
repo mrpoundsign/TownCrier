@@ -411,7 +411,7 @@ pub fn seal_overlay_cookie(cookie_key: [u8], expected_token: str, scope: str, no
     } catch { _ => false }
     if (!ok) { return .None }
     out.push_bytes(sealed_ct.view_of())
-    .Some(std.enc.base64_str(out.view_of(), std.enc.Base64.UrlNoPad))
+    .Some(std.enc.base64_str(out.view_of(), .UrlNoPad))
 }
 
 pub fn open_overlay_cookie(cookie_key: [u8], expected_token: str, raw_cookie: str, required_scope: str, now_unix: i64) -> bool {
@@ -419,7 +419,7 @@ pub fn open_overlay_cookie(cookie_key: [u8], expected_token: str, raw_cookie: st
         return false
     }
     let sealed_opt: Option<Vec<u8>> = try {
-        .Some(std.enc.base64_decode_vec(std.bytes.of_str(raw_cookie.trim()).view_of(), std.enc.Base64.UrlNoPad)?)
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(raw_cookie.trim()).view_of(), .UrlNoPad)?)
     } catch { _ => .None }
     let .Some(sealed) = sealed_opt else { return false }
     if (sealed.len() < 28u64) { return false }

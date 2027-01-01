@@ -29,8 +29,13 @@ sudo cp -f "$TMP_DIR/wgpu/lib/libwgpu_native.so" /usr/local/lib/
 sudo ldconfig
 
 echo "==> [4/4] Rebuilding build/bin/TownCrier-blood with Vulkan + HarfBuzz enabled..."
+BLOOD="$(command -v blood || echo "$HOME/.blood/bin/blood")"
+if [ ! -x "$BLOOD" ]; then
+  echo "error: blood executable not found on PATH or at $HOME/.blood/bin/blood" >&2
+  exit 1
+fi
 cd "$ROOT_DIR/blood"
-blood build --release tc_desktop.main -o "$ROOT_DIR/build/bin/TownCrier-blood"
+"$BLOOD" build --release tc-desktop -o "$ROOT_DIR/build/bin/TownCrier-blood"
 
 echo ""
 echo "Linked GUI libraries:"

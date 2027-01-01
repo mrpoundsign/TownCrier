@@ -1919,7 +1919,7 @@ test "workers_v4 deduplicates UIPatchBatch revisions, emits PluginSaveFile, and 
         ops: [tc_proto.UIPatchOp { op: .ShowToast(tc_proto.ShowToastOp { message: "Restarted!", tone: .Accent }) }]
     }
     let _ = handle_ui_patch_batch("com.github.mrpoundsign.wordcloud", "main", batch1, ev_tx, mut revs)
-    assert ev_ch.try_recv() is .Ok(.Toast { .. })
+    assert ev_ch.try_recv() is .Ok(.Toast)
 
     std.sync.Sink.release(move ev_tx)
     std.sync.Channel.release(move ev_ch)

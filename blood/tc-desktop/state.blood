@@ -1,6 +1,6 @@
 namespace tc_desktop
 
-// TownCrier Desktop App state model (Blood v0.0.26).
+// TownCrier Desktop App state model (Blood v0.0.28).
 // DesktopState.live_init() contains ZERO fake viewers, ZERO fake chat, ZERO fake totals,
 // ZERO fake plugins, ZERO fake connected statuses — everything comes from disk/SQLite/live I/O.
 // DesktopState.demo() exists solely for offline headless unit tests.
@@ -1537,7 +1537,7 @@ fn hash_pan_for_user(user: str) -> f32 {
     let h: u64 = 14695981039346656037u64
     let lower = std.text.ascii_lower_str(user)
     for i in 0..lower.len() {
-        h = (h ^ lower.byte(i).to_u64()) * 1099511628211u64
+        h = (h ^ lower.byte(i).to_u64()).wrapping_mul(1099511628211u64)
     }
     let bucket = (h % 101u64).to_f32() / 100.0 // 0.0 .. 1.0
     (bucket * 1.5) - 0.75 // -0.75 .. +0.75
@@ -1759,78 +1759,6 @@ pub fn DesktopState.live_init(
     s.unified_layout = tc_ws.parse_unified_layout_json(cfg.unified_layout_json, s.plugin_overlay_widgets.view_of())
     auto_start_eligible_plugins(mut s)
     s.status_text = "Starting live services (PulseAudio + LAN GPU + HTTP :${norm_port})..."
-    s
-}
-
-// Offline unit-test & screenshot fixture ONLY (never used in live runtime!).
-pub fn DesktopState.demo() -> DesktopState {
-    let s = DesktopState {}
-    s.available_voices = voice_list()
-    s.audio_ok = true
-    s.audio_status = "Audio: TC-HELICON GoXLR Mini"
-    s.audio_sinks = ["TC-HELICON GoXLR Mini", "VB-Cable Input", "Default Speakers"]
-    s.selected_sink = "TC-HELICON GoXLR Mini"
-    s.remote_ok = true
-    s.remote_status = "LAN GPU: RTX 2070 SUPER (89 voices)"
-    s.is_speaking = true
-    s.speak_progress = 0.62
-    s.vu_level = 0.58
-    s.current_user = "TheRealPixelKnight_TTV"
-    s.current_text = "\"That boss fight comeback was unreal!\""
-    s.current_voice = "af_bella"
-    s.total_bits = 500
-    s.total_diamonds = 5
-    s.total_usd = 10
-    s.total_subs = 1
-    s.total_follows = 1
-    s.status_text = "Monitoring Twitch (#pixelstreamer), YouTube, and Kick · Ready."
-    s.platforms = default_platforms_from_cfg(DesktopPersistedConfig {})
-    s.platforms[0].connected = true
-    s.platforms[0].status_text = "Connected (#pixelstreamer)"
-    s.platforms[1].connected = true
-    s.platforms[1].status_text = "Polling live chat"
-    s.platforms[2].connected = true
-    s.platforms[2].status_text = "Connected"
-    s.platforms[3].connected = true
-    s.platforms[3].status_text = "Bridge connected"
-    s.actions = [
-        ActionItem {
-            id: "shoutout", name: "Shoutout", group: "Community", enabled: true
-            steps: [
-                PersistedActionStep { kind: "speak", target: "bm_george", text: "Shoutout from %user%!" }
-                PersistedActionStep { kind: "sound", target: "gentle_chime" }
-                PersistedActionStep { kind: "chat", target: "twitch", text: "Check out %target%!" }
-            ]
-        }
-        ActionItem {
-            id: "raid_alert", name: "Raid Welcome", group: "Alerts", enabled: true
-            steps: [
-                PersistedActionStep { kind: "obs_scene", target: "Live Fullscreen" }
-                PersistedActionStep { kind: "speak", target: "af_heart", text: "Welcome raiders!" }
-            ]
-        }
-    ]
-    sync_bot_engine_from_state(mut s)
-    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-so", trigger: "!so", action_id: "shoutout", cooldown_ms: 1000 })
-    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-hi", trigger: "!tts", action_id: "shoutout", cooldown_ms: 500 })
-    s.timers = [TimerItem { name: "Hydration Check", action_id: "shoutout", interval_sec: 1800, enabled: true }]
-    s.session.bot_engine.global_vars.insert("last_raider", "PixelKnight")
-    s.session.bot_engine.global_vars.insert("sub_count", "42")
-    s.viewers = [
-        ViewerRow { user: "TheRealPixelKnight_TTV", platform: "TWITCH", voice: "af_bella", pitch_st: 0, muted: false, messages: 24 }
-        ViewerRow { user: "CyberpunkSynthwaveDev", platform: "YOUTUBE", voice: "bm_george", pitch_st: -2, muted: false, messages: 11 }
-        ViewerRow { user: "YukiPixel", platform: "TIKTOK", voice: "af_heart", pitch_st: 2, muted: false, messages: 8 }
-        ViewerRow { user: "CountessVonStreamington", platform: "TWITCH", voice: "bf_emma", pitch_st: 0, muted: false, messages: 19 }
-    ]
-    s.feed = [
-        FeedEntry { id: "f1", time_str: "14:41:50", platform: "twitch", user: "TheRealPixelKnight_TTV", text: "That boss fight comeback was unreal!", voice: "af_bella", is_paid: false, status: "Speaking" }
-        FeedEntry { id: "f2", time_str: "14:41:25", platform: "youtube", user: "CyberpunkSynthwaveDev", text: "Voice zoom command timed right on the finisher was comedy gold.", voice: "bm_george", is_paid: false, status: "Spoken" }
-        FeedEntry { id: "f3", time_str: "14:41:00", platform: "tiktok", user: "YukiPixel", text: "Sent 5x Galaxy Rose!", badge: "GIFT", voice: "af_heart", is_paid: true, status: "Spoken" }
-        FeedEntry { id: "f4", time_str: "14:40:30", platform: "kick", user: "CommandCenterModerator", text: "Remember to hydrate! Sound mix is super crisp today.", voice: "am_adam", is_paid: false, status: "Spoken" }
-        FeedEntry { id: "f5", time_str: "14:39:45", platform: "twitch", user: "CountessVonStreamington", text: "Subscribed at Tier 1!", badge: "SUB", voice: "bf_emma", is_paid: true, status: "Spoken" }
-        FeedEntry { id: "f6", time_str: "14:39:00", platform: "twitch", user: "MateoGG", text: "What an incredible play!", badge: "ES->EN", voice: "bm_george", is_paid: false, status: "Spoken" }
-        FeedEntry { id: "f7", time_str: "14:38:30", platform: "youtube", user: "SorenDev", text: "Cleanest boss rush run all week, keep pushing!", badge: "SUPER CHAT", voice: "am_adam", is_paid: true, status: "Spoken" }
-    ]
     s
 }
 
@@ -3012,13 +2940,13 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
                 s.plugin_ui_nodes.insert(base_pid, nodes)
             }
         }
-        .PluginSaveFile { .. } => ()
+        .PluginSaveFile => ()
         .PluginOverlayBroadcast { plugin_uuid, event_name, payload_json } => {
             let _ = plugin_uuid
             let _ = event_name
             let _ = payload_json
         }
-        .PluginOverlayAssetLoaded { .. } => ()
+        .PluginOverlayAssetLoaded => ()
         .PluginMainTabsUpdated { plugin_id, tabs } => {
             let pfx = "${plugin_id}:"
             let kept: Vec<(str, str)> = []
@@ -3145,7 +3073,7 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
                 s.lan_ips = ["127.0.0.1"]
             }
         }
-        .AvatarReady { .. } => ()
+        .AvatarReady => ()
         .AvatarTexturesClearAll => s.avatar_textures.clear()
         .AvatarCacheStatsUpdated { files, bytes, cleared_notice } => {
             s.avatar_cache_files = files
@@ -5765,65 +5693,6 @@ test "dbfs mic meter maps broadcast speech peaks into orange zone" {
     assert m_12 >= 0.76 && m_12 <= 0.80
 }
 
-test "navigation, escape priority, and secret stripping regressions" {
-    let s = DesktopState.demo()
-    s.active_tab = .Dashboard
-    s.show_quick_jump = true
-    let cmds = ui.Cmds.new<DesktopMsg>()
-    apply_msg(mut s, .SelectSettings(.Plugins), mut cmds)
-    assert s.active_tab == .Settings
-    assert s.settings_sec == .Plugins
-    assert !s.show_quick_jump
-
-    s.open_tts_mode_dd = true
-    apply_msg(mut s, .PickTTSMode(1u64), mut cmds)
-    assert s.tts_mode == .AutoIdle && !s.open_tts_mode_dd
-
-    // Esc closes modal before triggering panic mute
-    s.show_about = true
-    apply_msg(mut s, .HandleEscape, mut cmds)
-    assert !s.show_about && !s.session.queue.panicked
-
-    // Esc closes open dropdown before triggering panic mute
-    s.open_voice_dd = true
-    apply_msg(mut s, .HandleEscape, mut cmds)
-    assert !s.open_voice_dd && !s.session.queue.panicked
-
-    // Esc with nothing open toggles panic mute
-    apply_msg(mut s, .HandleEscape, mut cmds)
-    assert s.session.queue.panicked
-
-    // build_persisted_cfg never leaks plaintext secrets into JSON
-    s.platforms[0].oauth_token = "oauth:supersecret"
-    s.obs_password = "obs-secret-password"
-    let cfg = build_persisted_cfg(s)
-    assert cfg.twitch_oauth.is_empty()
-    assert cfg.obs_password.is_empty()
-    assert cfg.platforms[0].oauth_token.is_empty()
-
-    // Typing from empty keeps secret input revealed (prevents focus drop); Clear resets it
-    s.platforms[0].oauth_token = ""
-    s.reveal_twitch_oauth = false
-    apply_msg(mut s, .SetPlatformOauth(0u64, "o"), mut cmds)
-    assert s.reveal_twitch_oauth
-    apply_msg(mut s, .ClearTwitchOauth, mut cmds)
-    assert !s.reveal_twitch_oauth && s.platforms[0].oauth_token.is_empty()
-
-    s.obs_password = ""
-    s.reveal_obs_password = false
-    apply_msg(mut s, .SetObsPassword("p"), mut cmds)
-    assert s.reveal_obs_password
-    apply_msg(mut s, .ClearObsPassword, mut cmds)
-    assert !s.reveal_obs_password && s.obs_password.is_empty()
-
-    s.remote_bearer = ""
-    s.reveal_remote_bearer = false
-    apply_msg(mut s, .SetRemoteBearer("b"), mut cmds)
-    assert s.reveal_remote_bearer
-    apply_msg(mut s, .ClearRemoteBearer, mut cmds)
-    assert !s.reveal_remote_bearer && s.remote_bearer.is_empty()
-}
-
 test "phase 2 live speech pipeline: priority, auto-idle, no viewer auto-pin, D42 tri-state, bot suppression" {
     let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
     s.now_ms = 10000
@@ -6824,7 +6693,7 @@ test "wave 3a: STT logging, offline gating, live coalescing, overlay STT classif
     assert s.feed.len() == 1u64
     assert s.feed[0].text == "I think we should ship this today."
     let saw_update = false
-    for c in s.pending_cmds { if (c is .UpdateSttEvent { .. }) { saw_update = true } }
+    for c in s.pending_cmds { if (c is .UpdateSttEvent) { saw_update = true } }
     assert saw_update
 
     // 4. Monotonic revision enforcement on PluginUiPatched
@@ -7027,179 +6896,4 @@ test "plugin platform filtering, auto-start, user_stopped guard, manifest metada
         nodes: [tc_proto.UINode { id: "n1", key: "n1", kind: "text", label: "rev4-stale" }]
     })
     assert s.plugin_ui_nodes.lookup("com.github.mrpoundsign.wordcloud:main") is .Some(vc) && vc[0].label == "rev5-refresh"
-}
-
-test "phase 5b plugin host config, widget style notifications, and GPU image decode/dedup/release" {
-    let s = DesktopState.demo()
-    s.is_live = true
-    s.platforms[0].channel = "#mrpoundsign"
-    s.platforms[0].username = "mrpoundsign"
-    s.platforms[0].read_prefix = "!tts"
-    s.twitch_bot_username = "towncrier_bot"
-    s.session.config.bots.custom_bots = ["Nightbot", "streamelements"]
-    s.session.config.base.global_chat_rules.blocked_words = ["spamword"]
-    s.viewers = [
-        ViewerRow { user: "Alice", platform: "twitch", voice: "af_heart", spoken_nickname: "Ally" }
-        ViewerRow { user: "Bob", platform: "twitch", voice: "af_heart", spoken_nickname: "BobbyT" }
-        ViewerRow { user: "Bob", platform: "youtube", voice: "af_heart", spoken_nickname: "BobbyY" }
-    ]
-    s.overlay_chat_tts_style.name_color = "#22d3ee"
-
-    // 1. Host config snapshot maps filter rules, viewer nicknames (with conflict handling), and --tc-* theme vars
-    let cfg = build_plugin_host_config(s)
-    assert cfg.chat_filter_ignored_prefixes.contains("!") && cfg.chat_filter_ignored_prefixes.contains("!tts")
-    assert cfg.chat_filter_bot_command_triggers.contains("!so")
-    assert cfg.chat_filter_custom_bots.contains("Nightbot")
-    assert cfg.chat_filter_ignored_bots.contains("towncrier_bot")
-    assert cfg.chat_filter_broadcaster_accounts.contains("mrpoundsign")
-    assert cfg.chat_filter_blocked_words.contains("spamword")
-    assert cfg.chat_filter_viewer_nicknames.lookup("twitch:alice") == .Some("Ally")
-    assert cfg.chat_filter_viewer_nicknames.lookup("alice") == .Some("Ally")
-    assert cfg.chat_filter_viewer_nicknames.lookup("twitch:bob") == .Some("BobbyT")
-    assert cfg.chat_filter_viewer_nicknames.lookup("youtube:bob") == .Some("BobbyY")
-    assert cfg.chat_filter_viewer_nicknames.lookup("bob") is .None
-    assert cfg.overlay_theme.lookup("--tc-accent") == .Some("#22d3ee")
-    assert cfg.overlay_theme.lookup("--tc-bg") is .Some(_)
-
-    // 2. Plugin widget style updates emit structured values_json, custom_css, and use_host_theme
-    let defaults: Map<str, str> = Map.new()
-    defaults.insert("cup_shape", "mason_jar")
-    s.plugin_overlay_widgets = [
-        tc_ws.PluginOverlayWidget {
-            key: "plugin:com.test.jar:jar"
-            plugin_uuid: "com.test.jar"
-            widget_id: "jar"
-            name: "Stream Jar"
-            style: tc_ws.PluginOverlayStyle { values: defaults, custom_css: "", use_host_theme: false }
-        }
-    ]
-    let cmds = ui.Cmds.new<DesktopMsg>()
-    s.pending_cmds.clear()
-    apply_msg(mut s, .SetPluginWidgetStyleVal { storage_key: "com.test.jar:jar", field_key: "gravity", val: "1.5" }, mut cmds)
-    assert s.pending_cmds.len() == 1u64
-    if (s.pending_cmds[0] is .NotifyPluginOverlayStyle { plugin_uuid, widget_id, values_json, custom_css, use_host_theme }) {
-        assert plugin_uuid == "com.test.jar" && widget_id == "jar"
-        assert values_json.contains("mason_jar") && values_json.contains("1.5")
-        assert custom_css.is_empty() && !use_host_theme
-    } else {
-        assert false
-    }
-
-    s.pending_cmds.clear()
-    apply_msg(mut s, .TogglePluginWidgetStyleFlag { storage_key: "com.test.jar:jar", flag: "use_host_theme" }, mut cmds)
-    if (s.pending_cmds[0] is .NotifyPluginOverlayStyle { use_host_theme, .. }) {
-        assert use_host_theme
-    } else {
-        assert false
-    }
-
-    // 3. Word Cloud PNG ImageNode decodes to RGBA8, deduplicates by SHA-256 hash, updates on change, and releases on clear/stop
-    let png1 = image.png_encode(image.Image {
-        w: 2u32, h: 2u32
-        pixels: [
-            255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
-            0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-        ]
-    })?
-    let png2 = image.png_encode(image.Image {
-        w: 4u32, h: 2u32
-        pixels: Vec.filled(4u64 * 2u64 * 4u64, 128u8)
-    })?
-
-    apply_backend_event(mut s, .PluginUiPatched {
-        plugin_id: "com.github.mrpoundsign.wordcloud:main"
-        revision: 1u64
-        nodes: [
-            tc_proto.UINode.vbox("root", [
-                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png1.clone(), width: 760.0, height: 400.0 }) }
-            ])
-        ]
-    })
-    assert s.pending_plugin_image_uploads.len() == 1u64
-    let up1 = s.pending_plugin_image_uploads[0].clone()
-    assert up1.0 == "com.github.mrpoundsign.wordcloud:main:live_img" && up1.2 == 2u32 && up1.3 == 2u32 && up1.1.len() == 16u64
-
-    // Simulate GPU upload in render loop
-    s.pending_plugin_image_uploads.clear()
-    s.plugin_image_textures.insert(up1.0.clone(), (ui.ImageId { raw: 42u32 }, up1.2, up1.3, up1.4.clone()))
-
-    // Re-patching identical PNG bytes skips re-decoding / re-uploading
-    apply_backend_event(mut s, .PluginUiPatched {
-        plugin_id: "com.github.mrpoundsign.wordcloud:main"
-        revision: 2u64
-        nodes: [
-            tc_proto.UINode.vbox("root", [
-                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png1, width: 760.0, height: 400.0 }) }
-            ])
-        ]
-    })
-    assert s.pending_plugin_image_uploads.len() == 0u64
-
-    // Patching changed PNG bytes queues an updated upload
-    apply_backend_event(mut s, .PluginUiPatched {
-        plugin_id: "com.github.mrpoundsign.wordcloud:main"
-        revision: 3u64
-        nodes: [
-            tc_proto.UINode.vbox("root", [
-                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png2, width: 760.0, height: 400.0 }) }
-            ])
-        ]
-    })
-    assert s.pending_plugin_image_uploads.len() == 1u64 && s.pending_plugin_image_uploads[0].2 == 4u32
-
-    // Stopping plugin releases GPU textures and drops pending uploads
-    apply_backend_event(mut s, .PluginRuntimeStatus {
-        plugin_id: "com.github.mrpoundsign.wordcloud"
-        running: false
-        detail: "Stopped"
-    })
-    assert s.plugin_image_textures.len() == 0u64
-    assert s.pending_plugin_image_uploads.len() == 0u64
-    assert s.pending_plugin_image_releases.len() == 1u64 && s.pending_plugin_image_releases[0].raw == 42u32
-}
-
-test "plugin UI dropdown state toggles, reports open, and clears across all dismissal paths" {
-    let s = DesktopState.demo()
-    let cmds = ui.Cmds.new<DesktopMsg>()
-    assert s.plugin_ui_dd_open.is_empty()
-    assert !any_dropdown_open(s)
-
-    // Toggle open
-    let key1 = "com.github.mrpoundsign.wordcloud:main:session_select"
-    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
-    assert s.plugin_ui_dd_open == key1
-    assert any_dropdown_open(s)
-
-    // Escape closes dropdown without triggering panic mute
-    apply_msg(mut s, .HandleEscape, mut cmds)
-    assert s.plugin_ui_dd_open.is_empty()
-    assert !any_dropdown_open(s)
-    assert !s.session.queue.panicked
-
-    // Toggle open then toggle same key closes it
-    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
-    assert s.plugin_ui_dd_open == key1
-    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
-    assert s.plugin_ui_dd_open.is_empty()
-
-    // TriggerPluginUiAction clears open dropdown
-    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
-    assert s.plugin_ui_dd_open == key1
-    apply_msg(mut s, .TriggerPluginUiAction { plugin_id: "com.github.mrpoundsign.wordcloud", action_id: "session_select:select:All Sessions" }, mut cmds)
-    assert s.plugin_ui_dd_open.is_empty()
-
-    // SelectPluginMainTab clears open dropdown
-    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
-    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
-    assert s.plugin_ui_dd_open.is_empty()
-
-    // clear_plugin_ui_state_for clears open dropdown for that plugin
-    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
-    clear_plugin_ui_state_for(mut s, "com.github.mrpoundsign.wordcloud")
-    assert s.plugin_ui_dd_open.is_empty()
-
-    // close_all_dds clears open dropdown
-    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
-    close_all_dds(mut s)
-    assert s.plugin_ui_dd_open.is_empty()
 }

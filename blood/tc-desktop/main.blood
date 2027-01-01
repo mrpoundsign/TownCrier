@@ -1,6 +1,6 @@
 namespace tc_desktop
 
-// TownCrier Native Desktop App (Blood v0.0.26 + pkg/ui).
+// TownCrier Native Desktop App (Blood v0.0.28 + pkg/ui).
 // 100% live runtime, ZERO fake/mock data:
 //   - Real PulseAudio playback + microphone capture (Mic-Gate VAD Duck/Pause)
 //   - Real LAN GPU TTS (full live voice catalog) + Whisper STT + gemma4:12b auto-translate
@@ -75,7 +75,7 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 let mic_ic: tc_kit.IconKind = if (s.mic_muted) { .MicOff } else { .Mic }
                 tc_kit.btn(mut v, "mic_btn", mic_lbl, if (s.mic_muted) { .Ghost } else { .SubTab }, .Some(mic_ic), !s.mic_muted, .ToggleMicMute)
                 v.text("vol_lbl", "Vol: ${(s.volume * 100.0).to_i32()}%", vol_lbl_st)
-                tc_kit.slider(mut v, "vol_sl", "", s.volume, 0.0, 1.0, 0.05, 104.0) { val => DesktopMsg.SetVolumeFloat(val) }
+                tc_kit.slider(mut v, "vol_sl", "", s.volume, 0.0, 1.0, 0.05, 104.0) { val => .SetVolumeFloat(val) }
                 tc_kit.btn(mut v, "qj_btn", "Jump", .Ghost, .Some(.Search), false, .ToggleQuickJump)
                 tc_kit.btn(mut v, "ab_btn", "About", .Secondary, .Some(.Info), false, .ToggleAbout)
             }
@@ -107,11 +107,6 @@ pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 
         draw_modals(s, mut v)
     }
-}
-
-pub fn on_desktop(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
-    apply_msg(mut s, move msg, mut cmds)
-    move cmds
 }
 
 fn sync_server_state(
@@ -426,7 +421,7 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
         status: init_st
     }
     let _ = tc_sherpa.prefer_x11_on_wsl()
-    let sh = ui.Window.open(480.0, 720.0, "TownCrier — ${preset.name}", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let sh = ui.Window.open(480.0, 720.0, "TownCrier — ${preset.name}", .Dark, .Standard {})
     if (!sh.is_open()) { return 2u8 }
     defer { sh.close() }
     let scene = ui.Scene.new<PopoutMsg>(480.0, 720.0)
@@ -489,7 +484,7 @@ fn smoke_print(line: str) needs { std.sys.Stdio } {
 
 fn run_live_smoke(remote_url: str) -> u8 needs {
     std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs,
-    std.sys.Clock, std.tasks.Tasks, http.Client, tc_sherpa.SherpaSys, tc_sherpa.WinAudioSys,
+    std.sys.Clock, http.Client, tc_sherpa.SherpaSys, tc_sherpa.WinAudioSys,
 } {
     let failed = false
     let panic_flag = std.sync.Atomic.new(false)
@@ -1076,6 +1071,8 @@ pub fn main() -> u8 {
         ui.WindowHost,
         std.sys.Host,
         std.tasks.PoolTasks,
+        tls.awslc.Sys,
+        tls.awslc.Live,
         http.DnsLookup,
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
         tc_sherpa.SherpaSys,
@@ -1250,7 +1247,7 @@ pub fn main() -> u8 {
         let _ = tc_sherpa.prefer_x11_on_wsl()
         let init_w = std.num.clamp<f32>(persisted.win_width, 900.0, 3840.0)
         let init_h = std.num.clamp<f32>(persisted.win_height, 600.0, 2160.0)
-        let sh = ui.Window.open(init_w, init_h, "TownCrier (Blood)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        let sh = ui.Window.open(init_w, init_h, "TownCrier (Blood)", .Dark, .Standard {})
         if (!sh.is_open()) { return 2u8 }
         defer { sh.close() }
         if (is_win) {
@@ -1768,7 +1765,7 @@ pub fn main() -> u8 {
                 ui.engine.sync_field_clipboard_out(mut scene, sh.host_handle())
                 let fk = scene.step_host_with(s, mut sh, draw_desktop)
                 let active = scene.wants_frame()
-                if (!(fk is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || active) {
+                if (!(fk is .Idle) || sh.has_pending_submit() || active) {
                     let _ = sh.present(mut scene, fk, active)
                 }
                 let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut host_evs, 0u64, 32u64)
@@ -2253,7 +2250,7 @@ pub fn main() -> u8 {
                                                 stream_session_id: state.session.stream_sessions.active_session_id()
                                             })
                                         }
-                                    } else if (other is .SpeechFinished { .. }) {
+                                    } else if (other is .SpeechFinished) {
                                         std.sync.Shared.with_mutex(server_state) { mut st =>
                                             st.now_speaking_active = false
                                             st.overlay_rev += 1u64
@@ -2419,120 +2416,6 @@ pub fn main() -> u8 {
         if (use_win) { tc_sherpa.win_close() }
         0u8
     }
-}
-
-test "full desktop app navigates all tabs, bot sub-tabs, settings sections, and quit cleanly" {
-    let s = DesktopState.demo()
-    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_bot") }, draw_desktop, on_desktop)
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("ad_top").child("dryrun") }, draw_desktop, on_desktop)
-    assert s.bot_trace.len() > 0
-
-    for bt in [BotSubTab.CommandsVoice, .TriggersTimers, .QueuesVars, .ObsStudio, .StreamerBot, .ActionsSteps] {
-        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("bot_subnav").child(bt.key()) }, draw_desktop, on_desktop)
-        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-        assert s.bot_sub == bt
-    }
-
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_settings") }, draw_desktop, on_desktop)
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    for sec in [
-        SettingsSection.Platforms, .SafetyBots, .TtsBlender, .AudioSpatial,
-        .SpeechSubtitles, .Translation, .ObsOverlays, .Plugins, .RemoteBackups, .GeneralRules
-    ] {
-        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("set_split").child("set_nav").child("sn_sc").child(sec.key()) }, draw_desktop, on_desktop)
-        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-        assert s.settings_sec == sec
-    }
-
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("footer").child("panic_btn") }, draw_desktop, on_desktop)
-    assert s.session.queue.panicked
-
-    let cmds = ui.Cmds.new<DesktopMsg>()
-    apply_msg(mut s, .QuitApp, mut cmds)
-    assert cmds.len() == 1
-    w.close()
-}
-
-test "plugin main tabs render in topbar (up to 3 inline), switch body view, and clear on built-in navigation" {
-    let s = DesktopState.demo()
-    s.is_live = true
-    s.discovered_plugins = [
-        tc_pluginhost.DiscoveredPlugin {
-            id: "com.github.mrpoundsign.wordcloud"
-            name: "Chat Word Cloud"
-            version: "0.4.0"
-            backend: "wasm"
-            has_binary: true
-            trusted: true
-            status: "WASM Ready"
-        }
-    ]
-    s.plugin_running.insert("com.github.mrpoundsign.wordcloud", true)
-    apply_backend_event(mut s, .PluginMainTabsUpdated {
-        plugin_id: "com.github.mrpoundsign.wordcloud"
-        tabs: [
-            ("com.github.mrpoundsign.wordcloud:main", "Word Cloud")
-            ("com.github.mrpoundsign.wordcloud:stats", "Stats")
-            ("com.github.mrpoundsign.wordcloud:hist", "History")
-            ("com.github.mrpoundsign.wordcloud:extra", "Overflow")
-        ]
-    })
-    assert s.plugin_main_tabs.len() == 4u64
-
-    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Clicking the first plugin main tab selects it, emits RenderPluginView, and renders loading state
-    s.pending_cmds.clear()
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("ptab_0") }, draw_desktop, on_desktop)
-    assert s.active_plugin_tab_id == "com.github.mrpoundsign.wordcloud:main"
-    assert s.pending_cmds.len() == 1u64
-    if (s.pending_cmds[0] is .RenderPluginView { plugin_id, view_id }) {
-        assert plugin_id == "com.github.mrpoundsign.wordcloud" && view_id == "main"
-    } else {
-        assert false
-    }
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Receiving snapshot updates body nodes and renders plugin UI cleanly
-    apply_backend_event(mut s, .PluginUiPatched {
-        plugin_id: "com.github.mrpoundsign.wordcloud:main"
-        revision: 1u64
-        nodes: [
-            tc_proto.UINode.vbox("wc_root", [
-                tc_proto.UINode { id: "wc_hdr", widget: .Text(tc_proto.TextNode { text: "Live Words: 42", bold: true }) }
-                tc_proto.UINode { id: "wc_clear", widget: .Button(tc_proto.ButtonNode { label: "Clear Cloud", importance: .High }) }
-            ])
-        ]
-    })
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Clicking a built-in primary tab clears active_plugin_tab_id and switches back
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_dashboard") }, draw_desktop, on_desktop)
-    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Dashboard
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Also verify SelectSettings, OpenPlatformSettings, and OpenLiveLogView clear active_plugin_tab_id
-    let cmds = ui.Cmds.new<DesktopMsg>()
-    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
-    assert !s.active_plugin_tab_id.is_empty()
-    apply_msg(mut s, .SelectSettings(.Plugins), mut cmds)
-    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Plugins
-
-    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
-    apply_msg(mut s, .OpenPlatformSettings(0u64), mut cmds)
-    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Platforms
-
-    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
-    apply_msg(mut s, .OpenLiveLogView("default-latest-session"), mut cmds)
-    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Logs
-    w.close()
 }
 
 test "execute_plugin_save_file falls back to sanitized atomic write inside exports_dir when dialog unavailable" {

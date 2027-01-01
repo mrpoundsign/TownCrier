@@ -255,9 +255,9 @@ fn draw_template_var_row(
     sample: str,
 ) {
     let cols: [ui.GridTrack; 3] = [
-        ui.GridTrack.Fixed { pt: 132.0 }
+        .Fixed { pt: 132.0 }
         ui.GridTrack.fr(1.0)
-        ui.GridTrack.Fixed { pt: 175.0 }
+        .Fixed { pt: 175.0 }
     ]
     let row_st = v.style(ui.Style {
         bg: .Some(tc_kit.inset())
@@ -333,11 +333,11 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     tc_kit.btn(mut v, "vvp", "<", .Secondary, .None, false, .PrevViewerVoice(idx))
                     tc_kit.btn(mut v, "vv", vw.voice, .Secondary, .None, false, .CycleViewerVoice(idx))
                 }
-                tc_kit.slider(mut v, "vp", "Pitch Offset: ${vw.pitch_st} semitones", vw.pitch_st.to_f32(), -12.0, 12.0, 1.0, 320.0) { p => DesktopMsg.SetViewerPitch(p) }
+                tc_kit.slider(mut v, "vp", "Pitch Offset: ${vw.pitch_st} semitones", vw.pitch_st.to_f32(), -12.0, 12.0, 1.0, 320.0) { p => .SetViewerPitch(p) }
                 let spd_lbl = if (vw.speed_override <= 0.0) { "Speed Override: Global" } else { "Speed Override: ${vw.speed_override}x" }
-                tc_kit.slider(mut v, "vspd", spd_lbl, vw.speed_override, 0.0, 2.0, 0.05, 320.0) { p => DesktopMsg.SetViewerSpeed(p) }
-                tc_kit.text_input(mut v, "vnick", "Spoken nickname (optional)", vw.spoken_nickname, .Fill) { move t => DesktopMsg.SetViewerNickname(t) }
-                tc_kit.text_input(mut v, "vlink", "Linked account group (e.g. team-a)", vw.linked_group, .Fill) { move t => DesktopMsg.SetViewerLinkedGroup(t) }
+                tc_kit.slider(mut v, "vspd", spd_lbl, vw.speed_override, 0.0, 2.0, 0.05, 320.0) { p => .SetViewerSpeed(p) }
+                tc_kit.text_input(mut v, "vnick", "Spoken nickname (optional)", vw.spoken_nickname, .Fill) { move t => .SetViewerNickname(t) }
+                tc_kit.text_input(mut v, "vlink", "Linked account group (e.g. team-a)", vw.linked_group, .Fill) { move t => .SetViewerLinkedGroup(t) }
                 v.row("vtogs", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                     tc_kit.toggle(mut v, "vm", "Mute Viewer TTS", vw.muted, .ToggleViewerMute(idx))
                     tc_kit.toggle(mut v, "vaa", "Always Allow (bypass bot filter)", vw.always_allow, .ToggleViewerAlwaysAllow(idx))
@@ -362,7 +362,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 
     tc_kit.modal(mut v, "dlg_new_act", s.show_new_action_modal, "Create New Bot Action", 400.0, .CloseNewActionModal) { mut v =>
         v.text("na_lbl", "Action name:", muted_st)
-        tc_kit.text_input_submit(mut v, "na_in", "e.g. Raid Welcome", s.new_action_name, .Fill, { move t => DesktopMsg.SetNewActionName(t) }, .CreateNewAction, .None)
+        tc_kit.text_input_submit(mut v, "na_in", "e.g. Raid Welcome", s.new_action_name, .Fill, { move t => .SetNewActionName(t) }, .CreateNewAction, .None)
         v.row("na_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
             v.space()
             tc_kit.btn(mut v, "na_cancel", "Cancel", .Secondary, .None, false, .CloseNewActionModal)
@@ -390,7 +390,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         tc_kit.search_bar_with_count(
             mut v, "cur_search", "Search plugins by name, author, or description...",
             s.curated_search, "${matched.len()}/${s.curated_plugins.len()}",
-        ) { move q => DesktopMsg.SetCuratedSearch(q) }
+        ) { move q => .SetCuratedSearch(q) }
         let cur_cat = std.text.ascii_lower_str(s.curated_category.trim())
         let cats: [(str, str); 5] = [
             ("all", "All"), ("overlays", "Overlays"), ("alerts", "Alerts"), ("tools", "Tools"), ("integrations", "Integrations")
@@ -530,15 +530,15 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         tc_kit.callout(mut v, "se_hint", false, hint)
         v.col("se_tgt_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
             v.text("l", tgt_lbl, tc_kit.st_label(mut v))
-            tc_kit.text_input(mut v, "in", tgt_ph, s.step_editor_target, .Fill) { move t => DesktopMsg.SetStepEditorTarget(t) }
+            tc_kit.text_input(mut v, "in", tgt_ph, s.step_editor_target, .Fill) { move t => .SetStepEditorTarget(t) }
         }
         v.col("se_txt_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
             v.text("l", txt_lbl, tc_kit.st_label(mut v))
-            tc_kit.text_input(mut v, "in", txt_ph, s.step_editor_text, .Fill) { move t => DesktopMsg.SetStepEditorText(t) }
+            tc_kit.text_input(mut v, "in", txt_ph, s.step_editor_text, .Fill) { move t => .SetStepEditorText(t) }
         }
         v.col("se_val_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
             v.text("l", val_lbl, tc_kit.st_label(mut v))
-            tc_kit.text_input(mut v, "in", val_ph, s.step_editor_value, .Fill) { move t => DesktopMsg.SetStepEditorValue(t) }
+            tc_kit.text_input(mut v, "in", val_ph, s.step_editor_value, .Fill) { move t => .SetStepEditorValue(t) }
         }
         tc_kit.divider(mut v, "se_div")
         v.row("se_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -635,7 +635,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 
     tc_kit.modal(mut v, "dlg_jump", s.show_quick_jump, "Quick Jump & Search (Ctrl+K)", 500.0, .ToggleQuickJump) { mut v =>
-        tc_kit.text_input(mut v, "qj_q", "Search tabs, settings, tray, wasm, css, silero...", s.quick_jump_query, .Fill) { move t => DesktopMsg.SetQuickJumpQuery(t) }
+        tc_kit.text_input(mut v, "qj_q", "Search tabs, settings, tray, wasm, css, silero...", s.quick_jump_query, .Fill) { move t => .SetQuickJumpQuery(t) }
         let qq = std.text.ascii_lower_str(s.quick_jump_query.trim())
         v.row("qj_r1", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
             if (qq.is_empty() || "dashboard home speech queue".contains(qq)) { tc_kit.btn(mut v, "j_d", "Dashboard", .Primary, .Some(.Home), false, .SelectTab(.Dashboard)) }
@@ -724,7 +724,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 
     tc_kit.modal(mut v, "dlg_about", s.show_about, "About TownCrier (Blood)", 450.0, .ToggleAbout) { mut v =>
-        v.text("ab1", "Native GPU-accelerated desktop app written in Blood v0.0.26 with custom tc_kit Obsidian Slate UI.", body_st)
+        v.text("ab1", "Native GPU-accelerated desktop app written in Blood v0.0.28 with custom tc_kit Obsidian Slate UI.", body_st)
         v.text("ab2", "Live audio (winmm / PulseAudio), LAN GPU TTS/STT/Translate, Twitch/YouTube/Kick/TikTok, OBS v5, SQLite.", accent_st)
         v.text("ab3", "Shortcuts: Esc = Panic Mute · Ctrl+K = Quick Jump · F11 = Fullscreen · Ctrl+Q = Quit", muted_st)
     }
@@ -750,7 +750,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             v.rect("cp_pv", ui.Box { w: .Fixed { pt: 88.0 }, h: .Fixed { pt: 52.0 }, style: prev_st })
             v.col("cp_hx", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                 v.text("hl", "Hex Color (#rrggbb):", muted_st)
-                tc_kit.text_input(mut v, "cp_hex", "#38bdf8", s.color_picker_hex, .Fill) { move t => DesktopMsg.SetColorPickerHex(t) }
+                tc_kit.text_input(mut v, "cp_hex", "#38bdf8", s.color_picker_hex, .Fill) { move t => .SetColorPickerHex(t) }
             }
         }
         v.text("cp_q_lbl", "Quick Palette:", muted_st)
@@ -774,16 +774,16 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
             }
         }
-        tc_kit.slider(mut v, "cp_h", "Hue: ${s.color_picker_h.to_i32()} deg", s.color_picker_h, 0.0, 359.0, 1.0, 390.0) { val => DesktopMsg.SetColorPickerHsv { ch: "h", val: val } }
-        tc_kit.slider(mut v, "cp_s", "Saturation: ${s.color_picker_s.to_i32()}%", s.color_picker_s, 0.0, 100.0, 1.0, 390.0) { val => DesktopMsg.SetColorPickerHsv { ch: "s", val: val } }
-        tc_kit.slider(mut v, "cp_v", "Brightness: ${s.color_picker_v.to_i32()}%", s.color_picker_v, 0.0, 100.0, 1.0, 390.0) { val => DesktopMsg.SetColorPickerHsv { ch: "v", val: val } }
+        tc_kit.slider(mut v, "cp_h", "Hue: ${s.color_picker_h.to_i32()} deg", s.color_picker_h, 0.0, 359.0, 1.0, 390.0) { val => .SetColorPickerHsv { ch: "h", val: val } }
+        tc_kit.slider(mut v, "cp_s", "Saturation: ${s.color_picker_s.to_i32()}%", s.color_picker_s, 0.0, 100.0, 1.0, 390.0) { val => .SetColorPickerHsv { ch: "s", val: val } }
+        tc_kit.slider(mut v, "cp_v", "Brightness: ${s.color_picker_v.to_i32()}%", s.color_picker_v, 0.0, 100.0, 1.0, 390.0) { val => .SetColorPickerHsv { ch: "v", val: val } }
         v.row("cp_rgb", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            tc_kit.slider(mut v, "cp_r", "R: ${cr}", cr.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => DesktopMsg.SetColorPickerRgb { ch: "r", val: val } }
-            tc_kit.slider(mut v, "cp_g", "G: ${cg}", cg.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => DesktopMsg.SetColorPickerRgb { ch: "g", val: val } }
-            tc_kit.slider(mut v, "cp_b", "B: ${cb}", cb.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => DesktopMsg.SetColorPickerRgb { ch: "b", val: val } }
+            tc_kit.slider(mut v, "cp_r", "R: ${cr}", cr.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => .SetColorPickerRgb { ch: "r", val: val } }
+            tc_kit.slider(mut v, "cp_g", "G: ${cg}", cg.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => .SetColorPickerRgb { ch: "g", val: val } }
+            tc_kit.slider(mut v, "cp_b", "B: ${cb}", cb.to_f32(), 0.0, 255.0, 1.0, 120.0) { val => .SetColorPickerRgb { ch: "b", val: val } }
         }
         if (s.color_picker_with_opacity) {
-            tc_kit.slider(mut v, "cp_op", "Opacity: ${s.color_picker_opacity.to_i32()}%", s.color_picker_opacity, 0.0, 100.0, 1.0, 390.0) { val => DesktopMsg.SetColorPickerOpacity(val) }
+            tc_kit.slider(mut v, "cp_op", "Opacity: ${s.color_picker_opacity.to_i32()}%", s.color_picker_opacity, 0.0, 100.0, 1.0, 390.0) { val => .SetColorPickerOpacity(val) }
         }
         v.row("cp_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
             v.space()
@@ -794,12 +794,12 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     // Live Log Preset Editor Modal (+ Add Live Log / Edit)
     tc_kit.modal(mut v, "dlg_llp", s.llp_modal_open, if (s.llp_edit_id.is_empty()) { "Create Live Log View" } else { "Edit Live Log View" }, 520.0, .CloseLiveLogPresetModal) { mut v =>
         let ed = s.llp_draft
-        tc_kit.text_input(mut v, "llp_nm", "View name (e.g. Twitch Subs Only)", ed.name, .Fill) { move t => DesktopMsg.SetLlpField { field: "name", val: t } }
+        tc_kit.text_input(mut v, "llp_nm", "View name (e.g. Twitch Subs Only)", ed.name, .Fill) { move t => .SetLlpField { field: "name", val: t } }
         v.row("llp_sess", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             v.text("sl", "Session:", body_st)
             let s_opts: [str; 2] = ["Latest Session", "All Sessions"]
             tc_kit.segments(mut v, "llp_sm", s_opts, if (ed.session_mode == "all") { 1u64 } else { 0u64 }) { idx =>
-                DesktopMsg.SetLlpField { field: "session_mode", val: if (idx == 1u64) { "all" } else { "latest" } }
+                .SetLlpField { field: "session_mode", val: if (idx == 1u64) { "all" } else { "latest" } }
             }
         }
         v.row("llp_pl", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -808,7 +808,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             let p_idx: u64 = if (ed.platform == "twitch") { 1u64 } else if (ed.platform == "youtube") { 2u64 } else if (ed.platform == "kick") { 3u64 } else if (ed.platform == "tiktok") { 4u64 } else { 0u64 }
             tc_kit.segments(mut v, "llp_pm", p_opts, p_idx) { idx =>
                 let pv = if (idx == 1u64) { "twitch" } else if (idx == 2u64) { "youtube" } else if (idx == 3u64) { "kick" } else if (idx == 4u64) { "tiktok" } else { "" }
-                DesktopMsg.SetLlpField { field: "platform", val: pv }
+                .SetLlpField { field: "platform", val: pv }
             }
         }
         let ev_types: [str; 10] = ["All Types", "Chat Only", "Alerts Only", "Follows", "Subscriptions", "Cheers / Gifts", "Raids / Hosts", "Redemptions", "Moderation", "Voice (STT)"]
@@ -817,7 +817,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         v.row("llp_et", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             v.text("el", "Event Type:", body_st)
             tc_kit.dropdown(mut v, "llp_etd", ev_types, ev_idx, s.llp_dd_open == "ev", 200.0, .ToggleLlpDd("ev")) { idx =>
-                DesktopMsg.SetLlpField { field: "event_type", val: ev_types[idx].clone() }
+                .SetLlpField { field: "event_type", val: ev_types[idx].clone() }
             }
         }
         let oc_types: [str; 6] = ["All Statuses", "Spoken Only", "Passed Filters", "Dropped in Queue", "Filtered Out", "Moderation Actions"]
@@ -826,12 +826,12 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         v.row("llp_oc", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             v.text("ol", "Outcome:", body_st)
             tc_kit.dropdown(mut v, "llp_ocd", oc_types, oc_idx, s.llp_dd_open == "oc", 200.0, .ToggleLlpDd("oc")) { idx =>
-                DesktopMsg.SetLlpField { field: "outcome", val: oc_types[idx].clone() }
+                .SetLlpField { field: "outcome", val: oc_types[idx].clone() }
             }
         }
         v.row("llp_qs", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            tc_kit.text_input(mut v, "llp_uq", "Filter user...", ed.user_query, .Fill) { move t => DesktopMsg.SetLlpField { field: "user_query", val: t } }
-            tc_kit.text_input(mut v, "llp_tq", "Filter text...", ed.text_query, .Fill) { move t => DesktopMsg.SetLlpField { field: "text_query", val: t } }
+            tc_kit.text_input(mut v, "llp_uq", "Filter user...", ed.user_query, .Fill) { move t => .SetLlpField { field: "user_query", val: t } }
+            tc_kit.text_input(mut v, "llp_tq", "Filter text...", ed.text_query, .Fill) { move t => .SetLlpField { field: "text_query", val: t } }
         }
         v.row("llp_tgs", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug)) { mut v =>
             tc_kit.toggle(mut v, "lhb", "Hide Bots", ed.hide_bots, .ToggleLlpBool("hide_bots"))
@@ -839,17 +839,17 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.toggle(mut v, "lci", "Send Chat", ed.show_chat_input, .ToggleLlpBool("show_chat_input"))
             tc_kit.toggle(mut v, "lst", "Show STT", ed.show_stt, .ToggleLlpBool("show_stt"))
         }
-        tc_kit.slider(mut v, "llp_sc", if (ed.chat_scale <= 0) { "Zoom: Inherit" } else { "Zoom: ${ed.chat_scale}%" }, ed.chat_scale.to_f32(), 0.0, 300.0, 10.0, 220.0) { val => DesktopMsg.SetLlpScale(val) }
+        tc_kit.slider(mut v, "llp_sc", if (ed.chat_scale <= 0) { "Zoom: Inherit" } else { "Zoom: ${ed.chat_scale}%" }, ed.chat_scale.to_f32(), 0.0, 300.0, 10.0, 220.0) { val => .SetLlpScale(val) }
         v.row("llp_ov", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             let sd_opts: [str; 3] = ["Dir: Inherit", "Up", "Down"]
             let sd_i: u64 = if (ed.scroll_direction == "up") { 1u64 } else if (ed.scroll_direction == "down") { 2u64 } else { 0u64 }
             tc_kit.segments(mut v, "llp_sd", sd_opts, sd_i) { idx =>
-                DesktopMsg.SetLlpField { field: "scroll_direction", val: if (idx == 1u64) { "up" } else if (idx == 2u64) { "down" } else { "" } }
+                .SetLlpField { field: "scroll_direction", val: if (idx == 1u64) { "up" } else if (idx == 2u64) { "down" } else { "" } }
             }
             let gm_opts: [str; 3] = ["Group: Inherit", "On", "Off"]
             let gm_i: u64 = if (ed.group_messages == "on") { 1u64 } else if (ed.group_messages == "off") { 2u64 } else { 0u64 }
             tc_kit.segments(mut v, "llp_gm", gm_opts, gm_i) { idx =>
-                DesktopMsg.SetLlpField { field: "group_messages", val: if (idx == 1u64) { "on" } else if (idx == 2u64) { "off" } else { "" } }
+                .SetLlpField { field: "group_messages", val: if (idx == 1u64) { "on" } else if (idx == 2u64) { "off" } else { "" } }
             }
         }
         v.row("llp_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
@@ -864,104 +864,3 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 }
 
-test "wave 3b modals: curated browser, typed step editor, recursive test trace, and template help preview" {
-    let s = DesktopState.demo()
-    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
-    let sh = ui.FakeShell {}
-
-    // 1. Curated Plugin Browser: empty -> populated -> category chip -> install -> close
-    s.curated_browser_open = true
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    s.curated_plugins = [
-        tc_pluginhost.CuratedRelease {
-            uuid: "com.mrpoundsign.hypebar"
-            name: "Hype Bar Overlay"
-            version: "1.2.0"
-            platform: "wasm"
-            description: "Interactive OBS overlay hype meter widget"
-            author: "mrpoundsign"
-            homepage: "https://github.com/mrpoundsign/TownCrier"
-        }
-        tc_pluginhost.CuratedRelease {
-            uuid: "com.mrpoundsign.crowddj"
-            name: "CrowdDJ Companion"
-            version: "2.0.1"
-            platform: "windows-amd64"
-            description: "Native song queue and OBS music integration"
-            author: "mrpoundsign"
-        }
-    ]
-    s.discovered_plugins = [
-        tc_pluginhost.DiscoveredPlugin { id: "com.mrpoundsign.crowddj", name: "CrowdDJ Companion", version: "2.0.1", backend: "native" }
-    ]
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_cats").child("cat_overlays") }, draw_desktop, on_desktop)
-    assert s.curated_category == "overlays"
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_sc").child("cur_0").child("top").child("inst_btn") }, draw_desktop, on_desktop)
-    assert s.curated_installing_id == "com.mrpoundsign.hypebar"
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_hdr").child("cur_cls") }, draw_desktop, on_desktop)
-    assert !s.curated_browser_open
-
-    // 2. Typed Bot Step Editor Modal: open -> pick kind -> edit fields -> save
-    let cmds = ui.Cmds.new<DesktopMsg>()
-    apply_msg(mut s, .OpenStepEditorModal(.None), mut cmds)
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_kinds").child("sk_obs_zoom") }, draw_desktop, on_desktop)
-    assert s.step_editor_kind == "obs_zoom"
-    apply_msg(mut s, .SetStepEditorTarget("Webcam"), mut cmds)
-    apply_msg(mut s, .SetStepEditorText("Gaming"), mut cmds)
-    apply_msg(mut s, .SetStepEditorValue("1.75"), mut cmds)
-    let prev_steps = s.actions[0].steps.len()
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_ft").child("se_save") }, draw_desktop, on_desktop)
-    assert !s.step_editor_open
-    assert s.actions[0].steps.len() == prev_steps + 1u64
-    assert s.actions[0].steps[prev_steps].kind == "obs_zoom"
-    assert s.actions[0].steps[prev_steps].target == "Webcam"
-
-    // 3. Bot Test Run Results Modal: recursive tree + sensitive VarChange + close
-    s.bot_test_result = .Some(tc_bot.TestRunResult {
-        action_id: "shoutout"
-        action_name: "Shoutout"
-        status: "completed"
-        duration_ms: 42
-        steps: [
-            tc_bot.StepTrace { index: 1u64, depth: 0u64, kind: "if_else", summary: "Check months >= 6", status: .Ok, duration_ms: 1 }
-            tc_bot.StepTrace { index: 2u64, depth: 1u64, kind: "speak_tts", summary: "Speak TTS", detail: "Shoutout!", status: .Ok, duration_ms: 40 }
-        ]
-        step_tree: [
-            tc_bot.StepTrace {
-                index: 1u64, depth: 0u64, kind: "if_else", summary: "Check months >= 6", status: .Ok, duration_ms: 1
-                children: [
-                    tc_bot.StepTrace { index: 2u64, depth: 1u64, kind: "speak_tts", summary: "Speak TTS", detail: "Shoutout!", status: .Ok, duration_ms: 40 }
-                ]
-            }
-        ]
-        var_changes: [
-            tc_bot.VarChange { scope: "global", key: "sub_count", kind: "int", before: "42", after: "43", deleted: false, sensitive: false }
-            tc_bot.VarChange { scope: "session", key: "api_secret", kind: "string", before: "old", after: "new", deleted: false, sensitive: true }
-        ]
-    })
-    s.bot_test_modal_open = true
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_bot_test").child("ctr").child("mid").child("panel").child("btr_ft").child("btr_close") }, draw_desktop, on_desktop)
-    assert !s.bot_test_modal_open
-
-    // 4. Upgraded Template Help Modal + live Twitch Resub preview
-    let (_tpl, rendered) = render_twitch_resub_preview(s)
-    assert rendered.contains("TheRealPixelKnight_TTV")
-    assert rendered.contains("1200")
-    s.show_template_help = true
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_vars").child("ctr").child("mid").child("panel").child("th_ft").child("th_cls") }, draw_desktop, on_desktop)
-    assert !s.show_template_help
-
-    w.close()
-}

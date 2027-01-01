@@ -130,33 +130,25 @@ fn mime_for_avatar_ext(ext: str) -> str {
     else { "image/png" }
 }
 
-fn crop_square_image(src: image.Image) -> image.Image {
-    if (src.w == src.h) { return src.clone() }
-    let side = std.num.min<u32>(src.w, src.h)
-    let x0 = (src.w - side) / 2u32
-    let y0 = (src.h - side) / 2u32
-    let out: Vec<u8> = Vec.with_capacity((side * side * 4u32).to_u64())
-    for y in 0..side {
-        let sy = y0 + y
-        for x in 0..side {
-            let sx = x0 + x
-            let idx = ((sy * src.w + sx) * 4u32).to_u64()
-            out.push(src.pixels[idx])
-            out.push(src.pixels[idx + 1u64])
-            out.push(src.pixels[idx + 2u64])
-            out.push(src.pixels[idx + 3u64])
-        }
-    }
-    image.Image { w: side, h: side, pixels: out }
-}
-
 /// Resizes/center-crops `img` to `size x size` and applies an anti-aliased circular alpha mask.
 pub fn make_circular_avatar_rgba(img: image.Image, size: u32) -> Vec<u8> {
-    let sq = crop_square_image(img)
-    let scaled = if (sq.w != size || sq.h != size) {
-        image.resize(sq, size, size) catch { _ => sq }
+    let side = std.num.min<u32>(img.w, img.h)
+    let rect = image.Rect {
+        x: (img.w - side) / 2u32
+        y: (img.h - side) / 2u32
+        w: side
+        h: side
+    }
+    let scaled = if (img.w == size && img.h == size) {
+        img.clone()
     } else {
-        sq
+        try {
+            if (side == size) {
+                image.crop(img, rect)?
+            } else {
+                image.resample_region(img, rect, size, size, .Lanczos)?
+            }
+        } catch { _ => img.clone() }
     }
     let w = scaled.w
     let h = scaled.h

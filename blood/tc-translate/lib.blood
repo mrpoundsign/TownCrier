@@ -291,7 +291,7 @@ pub fn translate_multi(
     text: str,
     source_lang: str,
     target_langs: [str],
-    do_translate: |str, str, str| -> Result<(str, str), str>,
+    do_translate: (str, str, str) -> Result<(str, str), str>,
 ) -> Vec<MultiTargetItem> {
     let trimmed = text.trim()
     let norm_src = normalize_lang_code(source_lang)

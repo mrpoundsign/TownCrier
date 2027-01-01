@@ -182,7 +182,7 @@ pub fn PluginKvStore.set(
         bsqlite.OwnedVal.text(plugin_uuid)
         bsqlite.OwnedVal.text(key)
         bsqlite.OwnedVal.blob(value)
-        bsqlite.OwnedVal.Int(now_unix_ms)
+        .Int(now_unix_ms)
     ]
     let _ = s.db.exec_params(
         "INSERT OR REPLACE INTO plugin_kv_v2(plugin_uuid, key, value, updated_at) VALUES(?, ?, ?, ?)",

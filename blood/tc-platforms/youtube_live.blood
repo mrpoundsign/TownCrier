@@ -302,8 +302,8 @@ fn run_youtube_session_once(
     cfg: YouTubeLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) -> bool needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
     let url = normalize_youtube_live_url(cfg.base_url, cfg.channel_or_url)
     if (url.is_empty()) {
@@ -353,8 +353,8 @@ pub fn run_youtube_live(
     cfg: YouTubeLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
     let sup = BackoffSupervisor.new(1000u64, 30000u64)
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {

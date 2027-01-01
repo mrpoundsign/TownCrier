@@ -317,9 +317,9 @@ test "bot command runs sub-actions, interpolates vars, and honors cooldown" {
         id: "greet"
         name: "Greet Viewer"
         sub_actions: [
-            SubAction.MathAdd { scope: "global", name: "greet_count", delta: 1 }
-            SubAction.SpeakTTS { text: "Welcome %user%! Count is %greet_count%.", voice_id: "af_heart" }
-            SubAction.ObsSetMute { input_name: "TownCrier TTS", muted: false }
+            .MathAdd { scope: "global", name: "greet_count", delta: 1 }
+            .SpeakTTS { text: "Welcome %user%! Count is %greet_count%.", voice_id: "af_heart" }
+            .ObsSetMute { input_name: "TownCrier TTS", muted: false }
         ]
     })
     eng.register_command(CommandDef { id: "c1", trigger: "!hi", action_id: "greet", cooldown_ms: 5000 })
@@ -338,7 +338,7 @@ test "bot guards against ssrf http sub-action and infinite recursion" {
     eng.register_action(BotAction {
         id: "ssrf"
         name: "Bad HTTP"
-        sub_actions: [SubAction.HttpRequest { url: "http://169.254.169.254/latest/meta-data/", allow_private: false }]
+        sub_actions: [.HttpRequest { url: "http://169.254.169.254/latest/meta-data/", allow_private: false }]
     })
     let blocked = try {
         let lv: Map<str, str> = Map.new()
@@ -353,7 +353,7 @@ test "bot guards against ssrf http sub-action and infinite recursion" {
     eng.register_action(BotAction {
         id: "loop"
         name: "Infinite Loop"
-        sub_actions: [SubAction.RunAction { target_action_id: "loop" }]
+        sub_actions: [.RunAction { target_action_id: "loop" }]
     })
     let stopped = try {
         let lv2: Map<str, str> = Map.new()

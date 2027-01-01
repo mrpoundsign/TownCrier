@@ -1,0 +1,830 @@
+namespace tc_desktop
+
+// Offline unit-test & screenshot fixture ONLY (never used in live runtime!).
+pub fn DesktopState.demo() -> DesktopState {
+    let s = DesktopState {}
+    s.available_voices = voice_list()
+    s.audio_ok = true
+    s.audio_status = "Audio: TC-HELICON GoXLR Mini"
+    s.audio_sinks = ["TC-HELICON GoXLR Mini", "VB-Cable Input", "Default Speakers"]
+    s.selected_sink = "TC-HELICON GoXLR Mini"
+    s.remote_ok = true
+    s.remote_status = "LAN GPU: RTX 2070 SUPER (89 voices)"
+    s.is_speaking = true
+    s.speak_progress = 0.62
+    s.vu_level = 0.58
+    s.current_user = "TheRealPixelKnight_TTV"
+    s.current_text = "\"That boss fight comeback was unreal!\""
+    s.current_voice = "af_bella"
+    s.total_bits = 500
+    s.total_diamonds = 5
+    s.total_usd = 10
+    s.total_subs = 1
+    s.total_follows = 1
+    s.status_text = "Monitoring Twitch (#pixelstreamer), YouTube, and Kick · Ready."
+    s.platforms = default_platforms_from_cfg(DesktopPersistedConfig {})
+    s.platforms[0].connected = true
+    s.platforms[0].status_text = "Connected (#pixelstreamer)"
+    s.platforms[1].connected = true
+    s.platforms[1].status_text = "Polling live chat"
+    s.platforms[2].connected = true
+    s.platforms[2].status_text = "Connected"
+    s.platforms[3].connected = true
+    s.platforms[3].status_text = "Bridge connected"
+    s.actions = [
+        ActionItem {
+            id: "shoutout", name: "Shoutout", group: "Community", enabled: true
+            steps: [
+                PersistedActionStep { kind: "speak", target: "bm_george", text: "Shoutout from %user%!" }
+                PersistedActionStep { kind: "sound", target: "gentle_chime" }
+                PersistedActionStep { kind: "chat", target: "twitch", text: "Check out %target%!" }
+            ]
+        }
+        ActionItem {
+            id: "raid_alert", name: "Raid Welcome", group: "Alerts", enabled: true
+            steps: [
+                PersistedActionStep { kind: "obs_scene", target: "Live Fullscreen" }
+                PersistedActionStep { kind: "speak", target: "af_heart", text: "Welcome raiders!" }
+            ]
+        }
+    ]
+    sync_bot_engine_from_state(mut s)
+    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-so", trigger: "!so", action_id: "shoutout", cooldown_ms: 1000 })
+    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-hi", trigger: "!tts", action_id: "shoutout", cooldown_ms: 500 })
+    s.timers = [TimerItem { name: "Hydration Check", action_id: "shoutout", interval_sec: 1800, enabled: true }]
+    s.session.bot_engine.global_vars.insert("last_raider", "PixelKnight")
+    s.session.bot_engine.global_vars.insert("sub_count", "42")
+    s.viewers = [
+        ViewerRow { user: "TheRealPixelKnight_TTV", platform: "TWITCH", voice: "af_bella", pitch_st: 0, muted: false, messages: 24 }
+        ViewerRow { user: "CyberpunkSynthwaveDev", platform: "YOUTUBE", voice: "bm_george", pitch_st: -2, muted: false, messages: 11 }
+        ViewerRow { user: "YukiPixel", platform: "TIKTOK", voice: "af_heart", pitch_st: 2, muted: false, messages: 8 }
+        ViewerRow { user: "CountessVonStreamington", platform: "TWITCH", voice: "bf_emma", pitch_st: 0, muted: false, messages: 19 }
+    ]
+    s.feed = [
+        FeedEntry { id: "f1", time_str: "14:41:50", platform: "twitch", user: "TheRealPixelKnight_TTV", text: "That boss fight comeback was unreal!", voice: "af_bella", is_paid: false, status: "Speaking" }
+        FeedEntry { id: "f2", time_str: "14:41:25", platform: "youtube", user: "CyberpunkSynthwaveDev", text: "Voice zoom command timed right on the finisher was comedy gold.", voice: "bm_george", is_paid: false, status: "Spoken" }
+        FeedEntry { id: "f3", time_str: "14:41:00", platform: "tiktok", user: "YukiPixel", text: "Sent 5x Galaxy Rose!", badge: "GIFT", voice: "af_heart", is_paid: true, status: "Spoken" }
+        FeedEntry { id: "f4", time_str: "14:40:30", platform: "kick", user: "CommandCenterModerator", text: "Remember to hydrate! Sound mix is super crisp today.", voice: "am_adam", is_paid: false, status: "Spoken" }
+        FeedEntry { id: "f5", time_str: "14:39:45", platform: "twitch", user: "CountessVonStreamington", text: "Subscribed at Tier 1!", badge: "SUB", voice: "bf_emma", is_paid: true, status: "Spoken" }
+        FeedEntry { id: "f6", time_str: "14:39:00", platform: "twitch", user: "MateoGG", text: "What an incredible play!", badge: "ES->EN", voice: "bm_george", is_paid: false, status: "Spoken" }
+        FeedEntry { id: "f7", time_str: "14:38:30", platform: "youtube", user: "SorenDev", text: "Cleanest boss rush run all week, keep pushing!", badge: "SUPER CHAT", voice: "am_adam", is_paid: true, status: "Spoken" }
+    ]
+    s
+}
+
+pub fn on_desktop(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+    apply_msg(mut s, move msg, mut cmds)
+    move cmds
+}
+
+test "full desktop app navigates all tabs, bot sub-tabs, settings sections, and quit cleanly" {
+    let s = DesktopState.demo()
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_bot") }, draw_desktop, on_desktop)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("ad_top").child("dryrun") }, draw_desktop, on_desktop)
+    assert s.bot_trace.len() > 0
+
+    for bt in [BotSubTab.CommandsVoice, .TriggersTimers, .QueuesVars, .ObsStudio, .StreamerBot, .ActionsSteps] {
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("bot_subnav").child(bt.key()) }, draw_desktop, on_desktop)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+        assert s.bot_sub == bt
+    }
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_settings") }, draw_desktop, on_desktop)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    for sec in [
+        SettingsSection.Platforms, .SafetyBots, .TtsBlender, .AudioSpatial,
+        .SpeechSubtitles, .Translation, .ObsOverlays, .Plugins, .RemoteBackups, .GeneralRules
+    ] {
+        w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("set_split").child("set_nav").child("sn_sc").child(sec.key()) }, draw_desktop, on_desktop)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+        assert s.settings_sec == sec
+    }
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("footer").child("panic_btn") }, draw_desktop, on_desktop)
+    assert s.session.queue.panicked
+
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .QuitApp, mut cmds)
+    assert cmds.len() == 1
+    w.close()
+}
+
+test "plugin main tabs render in topbar (up to 3 inline), switch body view, and clear on built-in navigation" {
+    let s = DesktopState.demo()
+    s.is_live = true
+    s.discovered_plugins = [
+        tc_pluginhost.DiscoveredPlugin {
+            id: "com.github.mrpoundsign.wordcloud"
+            name: "Chat Word Cloud"
+            version: "0.4.0"
+            backend: "wasm"
+            has_binary: true
+            trusted: true
+            status: "WASM Ready"
+        }
+    ]
+    s.plugin_running.insert("com.github.mrpoundsign.wordcloud", true)
+    apply_backend_event(mut s, .PluginMainTabsUpdated {
+        plugin_id: "com.github.mrpoundsign.wordcloud"
+        tabs: [
+            ("com.github.mrpoundsign.wordcloud:main", "Word Cloud")
+            ("com.github.mrpoundsign.wordcloud:stats", "Stats")
+            ("com.github.mrpoundsign.wordcloud:hist", "History")
+            ("com.github.mrpoundsign.wordcloud:extra", "Overflow")
+        ]
+    })
+    assert s.plugin_main_tabs.len() == 4u64
+
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Clicking the first plugin main tab selects it, emits RenderPluginView, and renders loading state
+    s.pending_cmds.clear()
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("ptab_0") }, draw_desktop, on_desktop)
+    assert s.active_plugin_tab_id == "com.github.mrpoundsign.wordcloud:main"
+    assert s.pending_cmds.len() == 1u64
+    if (s.pending_cmds[0] is .RenderPluginView { plugin_id, view_id }) {
+        assert plugin_id == "com.github.mrpoundsign.wordcloud" && view_id == "main"
+    } else {
+        assert false
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Receiving snapshot updates body nodes and renders plugin UI cleanly
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 1u64
+        nodes: [
+            tc_proto.UINode.vbox("wc_root", [
+                tc_proto.UINode { id: "wc_hdr", widget: .Text(tc_proto.TextNode { text: "Live Words: 42", bold: true }) }
+                tc_proto.UINode { id: "wc_clear", widget: .Button(tc_proto.ButtonNode { label: "Clear Cloud", importance: .High }) }
+            ])
+        ]
+    })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Clicking a built-in primary tab clears active_plugin_tab_id and switches back
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_dashboard") }, draw_desktop, on_desktop)
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Dashboard
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Also verify SelectSettings, OpenPlatformSettings, and OpenLiveLogView clear active_plugin_tab_id
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
+    assert !s.active_plugin_tab_id.is_empty()
+    apply_msg(mut s, .SelectSettings(.Plugins), mut cmds)
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Plugins
+
+    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
+    apply_msg(mut s, .OpenPlatformSettings(0u64), mut cmds)
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Platforms
+
+    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
+    apply_msg(mut s, .OpenLiveLogView("default-latest-session"), mut cmds)
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Logs
+    w.close()
+}
+
+test "wave 3b bot studio: grouped search sidebar, modal step editing, triggers CRUD, and queue controls" {
+    let s = DesktopState.demo()
+    s.active_tab = .Bot
+    s.bot_sub = .ActionsSteps
+    s.bot_test_result = .Some(tc_bot.TestRunResult {
+        action_id: "shoutout"
+        action_name: "Shoutout"
+        status: "completed"
+        duration_ms: 14
+        steps: [
+            tc_bot.StepTrace { index: 1u64, depth: 0u64, kind: "speak_tts", summary: "Speak TTS", detail: "Shoutout from Tester!", status: .Ok, duration_ms: 12 }
+        ]
+    })
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Toggle collapsible group header
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_list").child("al_sc").child("grp_sec_0").child("grp_0") }, draw_desktop, on_desktop)
+    assert s.bot_expanded_groups.contains("Community")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_list").child("al_sc").child("grp_sec_0").child("grp_0") }, draw_desktop, on_desktop)
+    assert !s.bot_expanded_groups.contains("Community")
+
+    // Filter actions via search
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .SetBotActionSearch("raid"), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    apply_msg(mut s, .SetBotActionSearch(""), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Click Edit on step 0 -> opens step editor modal pre-populated
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("st_sc").child("st_0").child("ed") }, draw_desktop, on_desktop)
+    assert s.step_editor_open && s.step_editor_idx == .Some(0u64)
+    apply_msg(mut s, .CloseStepEditorModal, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Click + Add Step (Modal)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("add_step_row").child("as_modal") }, draw_desktop, on_desktop)
+    assert s.step_editor_open && s.step_editor_idx == .None
+    apply_msg(mut s, .CloseStepEditorModal, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Switch to Triggers & Timers via subnav and exercise real Event Triggers CRUD
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("bot_subnav").child("bt_triggers") }, draw_desktop, on_desktop)
+    assert s.bot_sub == .TriggersTimers
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_add_r").child("tr_add_btn") }, draw_desktop, on_desktop)
+    assert s.bot_triggers.len() == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_sc").child("trig_0").child("r").child("ten") }, draw_desktop, on_desktop)
+    assert !s.bot_triggers[0].enabled
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_sc").child("trig_0").child("r").child("tdel") }, draw_desktop, on_desktop)
+    assert s.bot_triggers.len() == 0u64
+
+    // Switch to Queues & Vars via subnav and exercise real Pause / Resume / Clear queue controls
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("bot_subnav").child("bt_vars") }, draw_desktop, on_desktop)
+    assert s.bot_sub == .QueuesVars
+    s.is_live = true
+    s.pending_cmds.clear()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qp") }, draw_desktop, on_desktop)
+    assert s.bot_queue_paused
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qr_b") }, draw_desktop, on_desktop)
+    assert !s.bot_queue_paused
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qc") }, draw_desktop, on_desktop)
+    assert s.pending_cmds.len() == 3u64
+    assert s.pending_cmds[0] is .BotPauseQueue("default")
+    assert s.pending_cmds[1] is .BotResumeQueue("default")
+    assert s.pending_cmds[2] is .BotClearQueue("default")
+    w.close()
+}
+
+test "wave 3b modals: curated browser, typed step editor, recursive test trace, and template help preview" {
+    let s = DesktopState.demo()
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+
+    // 1. Curated Plugin Browser: empty -> populated -> category chip -> install -> close
+    s.curated_browser_open = true
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    s.curated_plugins = [
+        tc_pluginhost.CuratedRelease {
+            uuid: "com.mrpoundsign.hypebar"
+            name: "Hype Bar Overlay"
+            version: "1.2.0"
+            platform: "wasm"
+            description: "Interactive OBS overlay hype meter widget"
+            author: "mrpoundsign"
+            homepage: "https://github.com/mrpoundsign/TownCrier"
+        }
+        tc_pluginhost.CuratedRelease {
+            uuid: "com.mrpoundsign.crowddj"
+            name: "CrowdDJ Companion"
+            version: "2.0.1"
+            platform: "windows-amd64"
+            description: "Native song queue and OBS music integration"
+            author: "mrpoundsign"
+        }
+    ]
+    s.discovered_plugins = [
+        tc_pluginhost.DiscoveredPlugin { id: "com.mrpoundsign.crowddj", name: "CrowdDJ Companion", version: "2.0.1", backend: "native" }
+    ]
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_cats").child("cat_overlays") }, draw_desktop, on_desktop)
+    assert s.curated_category == "overlays"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_sc").child("cur_0").child("top").child("inst_btn") }, draw_desktop, on_desktop)
+    assert s.curated_installing_id == "com.mrpoundsign.hypebar"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_hdr").child("cur_cls") }, draw_desktop, on_desktop)
+    assert !s.curated_browser_open
+
+    // 2. Typed Bot Step Editor Modal: open -> pick kind -> edit fields -> save
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .OpenStepEditorModal(.None), mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_kinds").child("sk_obs_zoom") }, draw_desktop, on_desktop)
+    assert s.step_editor_kind == "obs_zoom"
+    apply_msg(mut s, .SetStepEditorTarget("Webcam"), mut cmds)
+    apply_msg(mut s, .SetStepEditorText("Gaming"), mut cmds)
+    apply_msg(mut s, .SetStepEditorValue("1.75"), mut cmds)
+    let prev_steps = s.actions[0].steps.len()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_ft").child("se_save") }, draw_desktop, on_desktop)
+    assert !s.step_editor_open
+    assert s.actions[0].steps.len() == prev_steps + 1u64
+    assert s.actions[0].steps[prev_steps].kind == "obs_zoom"
+    assert s.actions[0].steps[prev_steps].target == "Webcam"
+
+    // 3. Bot Test Run Results Modal: recursive tree + sensitive VarChange + close
+    s.bot_test_result = .Some(tc_bot.TestRunResult {
+        action_id: "shoutout"
+        action_name: "Shoutout"
+        status: "completed"
+        duration_ms: 42
+        steps: [
+            tc_bot.StepTrace { index: 1u64, depth: 0u64, kind: "if_else", summary: "Check months >= 6", status: .Ok, duration_ms: 1 }
+            tc_bot.StepTrace { index: 2u64, depth: 1u64, kind: "speak_tts", summary: "Speak TTS", detail: "Shoutout!", status: .Ok, duration_ms: 40 }
+        ]
+        step_tree: [
+            tc_bot.StepTrace {
+                index: 1u64, depth: 0u64, kind: "if_else", summary: "Check months >= 6", status: .Ok, duration_ms: 1
+                children: [
+                    tc_bot.StepTrace { index: 2u64, depth: 1u64, kind: "speak_tts", summary: "Speak TTS", detail: "Shoutout!", status: .Ok, duration_ms: 40 }
+                ]
+            }
+        ]
+        var_changes: [
+            tc_bot.VarChange { scope: "global", key: "sub_count", kind: "int", before: "42", after: "43", deleted: false, sensitive: false }
+            tc_bot.VarChange { scope: "session", key: "api_secret", kind: "string", before: "old", after: "new", deleted: false, sensitive: true }
+        ]
+    })
+    s.bot_test_modal_open = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_bot_test").child("ctr").child("mid").child("panel").child("btr_ft").child("btr_close") }, draw_desktop, on_desktop)
+    assert !s.bot_test_modal_open
+
+    // 4. Upgraded Template Help Modal + live Twitch Resub preview
+    let (_tpl, rendered) = render_twitch_resub_preview(s)
+    assert rendered.contains("TheRealPixelKnight_TTV")
+    assert rendered.contains("1200")
+    s.show_template_help = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_vars").child("ctr").child("mid").child("panel").child("th_ft").child("th_cls") }, draw_desktop, on_desktop)
+    assert !s.show_template_help
+
+    w.close()
+}
+
+test "overlay studio tokenless default, #277 URL masking, LAN no-auth warning, and designer toggle render cleanly" {
+    let s = DesktopState.demo()
+    s.active_tab = .Settings
+    s.settings_sec = .ObsOverlays
+    s.overlay_token = ""
+    s.api_bearer_token = ""
+    s.server_port = 8765u16
+    s.server_bind_host = "127.0.0.1"
+    s.overlay_url_host = "127.0.0.1"
+
+    // 1. Tokenless default: zero ?token= on overlay and preview URLs
+    assert format_overlay_url_for_state(s, "/overlay", Map.new()) == "http://127.0.0.1:8765/overlay"
+    assert format_masked_overlay_url_for_state(s, "/overlay", Map.new()) == "http://127.0.0.1:8765/overlay"
+    assert overlay_preview_url_for_state(s, "unified") == "http://127.0.0.1:8765/overlay/preview?target=unified"
+
+    let pw = tc_ws.PluginOverlayWidget {
+        key: "plugin:com.demo.bar:meter"
+        plugin_uuid: "com.demo.bar"
+        plugin_name: "Demo Bar"
+        widget_id: "meter"
+        name: "Hype Meter"
+        entry_asset: "meter.html"
+    }
+    let (dp0, rp0) = overlay_plugin_urls_for_state(s, pw)
+    assert rp0 == "http://127.0.0.1:8765/plugins/com.demo.bar/overlay/meter.html?widget=meter"
+    assert dp0 == rp0
+
+    // 2. With master token set: derived read-only tokens + masked display
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .SetOverlayAuthToken("super-secret-master"), mut cmds)
+    let ov_r = format_overlay_url_for_state(s, "/overlay", Map.new())
+    let ov_d = format_masked_overlay_url_for_state(s, "/overlay", Map.new())
+    assert ov_r.contains("?token=") && !ov_r.contains("super-secret-master")
+    assert ov_d == "http://127.0.0.1:8765/overlay?token=••••"
+    let pv_r = overlay_preview_url_for_state(s, "unified")
+    assert pv_r.starts_with("http://127.0.0.1:8765/overlay/preview?target=unified&token=")
+    assert !pv_r.contains("super-secret-master")
+    let (dp1, rp1) = overlay_plugin_urls_for_state(s, pw)
+    assert rp1.contains("/plugins/com.demo.bar/t/") && rp1.ends_with("/overlay/meter.html?widget=meter")
+    assert dp1 == "http://127.0.0.1:8765/plugins/com.demo.bar/t/••••/overlay/meter.html?widget=meter"
+
+    // 3. Headless scene render across Unified, Individual, LAN no-auth warning, and Legacy Web Style Designer
+    s.plugin_overlay_widgets = [pw]
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 880.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Clear token + switch to 0.0.0.0 + enable designer + switch to individual mode
+    apply_msg(mut s, .ClearOverlayAuthToken, mut cmds)
+    apply_msg(mut s, .SetServerBindMode(1u64), mut cmds)
+    apply_msg(mut s, .ToggleOverlayDesigner, mut cmds)
+    apply_msg(mut s, .SetOverlayMode(1u64), mut cmds)
+    assert s.server_bind_host == "0.0.0.0" && s.overlay_token.is_empty() && s.overlay_designer_enabled
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.close()
+}
+
+test "settings view renders hardware presets, multi-lang subtitles, event logs retention, and all 24 plugin UINode kinds" {
+    let s = DesktopState.demo()
+    s.active_tab = .Settings
+    s.discovered_plugins = [
+        tc_pluginhost.DiscoveredPlugin {
+            id: "com.demo.ui"
+            name: "UI Demo Plugin"
+            version: "1.2.0"
+            backend: "wasm"
+            dir_path: "/tmp/plugins/ui-demo"
+            has_binary: true
+            sha256_hex: "0123456789abcdef0123456789abcdef"
+            trusted: true
+            status: "Trusted"
+        }
+    ]
+    // Build a declarative tree exercising ALL 24 UINodeKind variants + .None legacy + hidden node
+    let all_nodes: Vec<tc_proto.UINode> = [
+        tc_proto.UINode.vbox("vb", [
+            tc_proto.UINode.hbox("hb", [
+                tc_proto.UINode { id: "tx", widget: .Text(tc_proto.TextNode { text: "Hello", size: 14.0, bold: true, tone: .Accent, align: .Center }) }
+                tc_proto.UINode { id: "bg", widget: .Badge(tc_proto.BadgeNode { text: "OK", tone: .Success }) }
+                tc_proto.UINode { id: "sp", widget: .Spacer }
+                tc_proto.UINode { id: "bt", widget: .Button(tc_proto.ButtonNode { label: "Go", icon_name: "play", importance: .High }) }
+                tc_proto.UINode { id: "btd", widget: .Button(tc_proto.ButtonNode { label: "Disabled", disabled: true }) }
+            ])
+            tc_proto.UINode { id: "sep", widget: .Separator }
+            tc_proto.UINode { id: "hid", hidden: true, widget: .Text(tc_proto.TextNode { text: "Hidden" }) }
+            tc_proto.UINode.border(
+                "brd",
+                .Some(tc_proto.UINode { id: "bt1", widget: .Text(tc_proto.TextNode { text: "Top" }) }),
+                .Some(tc_proto.UINode { id: "bb1", widget: .Text(tc_proto.TextNode { text: "Bot" }) }),
+                .Some(tc_proto.UINode { id: "bl1", widget: .Text(tc_proto.TextNode { text: "Left" }) }),
+                .Some(tc_proto.UINode { id: "br1", widget: .Text(tc_proto.TextNode { text: "Right" }) }),
+                .Some(tc_proto.UINode { id: "bc1", widget: .Text(tc_proto.TextNode { text: "Center" }) }),
+            )
+            tc_proto.UINode.split(
+                "spl",
+                .Horizontal,
+                0.4,
+                .Some(tc_proto.UINode { id: "sl", widget: .Progress(tc_proto.ProgressNode { value: 0.65, indeterminate: false }) }),
+                .Some(tc_proto.UINode { id: "sr", widget: .Meter(tc_proto.MeterNode { value: 0.72, peak: 0.9, label: "VU", tone: .Warning }) }),
+            )
+            tc_proto.UINode {
+                id: "tbs"
+                widget: .Tabs(tc_proto.TabsNode {
+                    tabs: [
+                        tc_proto.TabItem { id: "t1", title: "Tab 1", icon: "info", content_idx: 0 }
+                        tc_proto.TabItem { id: "t2", title: "Tab 2", icon: "settings", content_idx: 1 }
+                    ]
+                    selected_id: "t1"
+                })
+                children: [
+                    tc_proto.UINode { id: "md", widget: .Markdown(tc_proto.MarkdownNode { markdown: "# Heading\n- Bullet one\n---\nBody text" }) }
+                    tc_proto.UINode { id: "t2c", widget: .Text(tc_proto.TextNode { text: "Tab 2 body" }) }
+                ]
+            }
+            tc_proto.UINode {
+                id: "scr"
+                widget: .Scroll(tc_proto.ScrollNode { min_height: 120.0 })
+                children: [
+                    tc_proto.UINode {
+                        id: "grd"
+                        widget: .Grid(tc_proto.GridNode { columns: 2 })
+                        children: [
+                            tc_proto.UINode { id: "ti", widget: .TextInput(tc_proto.TextInputNode { placeholder: "Enter...", value: "abc" }) }
+                            tc_proto.UINode { id: "cb", widget: .Checkbox(tc_proto.CheckboxNode { label: "Enable", checked: true }) }
+                            tc_proto.UINode { id: "sel", widget: .Select(tc_proto.SelectNode { options: ["Low", "Med", "High"], selected: "Med" }) }
+                            tc_proto.UINode { id: "sld", widget: .Slider(tc_proto.SliderNode { min: 0.0, max: 100.0, step: 5.0, value: 45.0 }) }
+                        ]
+                    }
+                ]
+            }
+            tc_proto.UINode.card(
+                "crd",
+                "Plugin Card",
+                "Card subtitle",
+                .Some(tc_proto.UINode {
+                    id: "pad"
+                    widget: .Padded
+                    children: [
+                        tc_proto.UINode { id: "im1", widget: .Image(tc_proto.ImageNode { icon_name: "shield", width: 24.0, height: 24.0 }) }
+                        tc_proto.UINode { id: "im2", widget: .Image(tc_proto.ImageNode { url: "https://example.com/a.png", width: 48.0, height: 48.0 }) }
+                        tc_proto.UINode { id: "emp", widget: .EmptyState(tc_proto.EmptyStateNode { title: "Empty", subtitle: "Nothing yet", icon_name: "plug", action_id: "act1", action_label: "Reload" }) }
+                        tc_proto.UINode {
+                            id: "vl"
+                            widget: .VirtualList(tc_proto.VirtualListNode {
+                                rows: [tc_proto.VirtualListRowMeta { key: "r0", content_idx: 0 }]
+                                min_height: 90.0
+                            })
+                            children: [
+                                tc_proto.UINode { id: "vr0", widget: .Text(tc_proto.TextNode { text: "Row 0" }) }
+                            ]
+                        }
+                        tc_proto.UINode { key: "leg", kind: "badge", label: "Legacy" }
+                    ]
+                }),
+            )
+        ])
+    ]
+    s.plugin_ui_nodes.insert("com.demo.ui", all_nodes)
+
+    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 880.0)
+    let sh = ui.FakeShell {}
+    for sec in [SettingsSection.GeneralRules, .TtsBlender, .SpeechSubtitles, .Plugins, .RemoteBackups] {
+        s.settings_sec = sec
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    }
+
+    // Also exercise live subtitle text & applying a hardware preset
+    s.settings_sec = .SpeechSubtitles
+    s.active_subtitle = "Testing live multi-language captions!"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .ApplyHardwarePreset("beefy"), mut cmds)
+    assert s.hardware_preset_id == "beefy"
+    s.settings_sec = .TtsBlender
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Verify Word Cloud full-size aspect-preserving image fitting (no 320x240 clamp) + GPU texture render
+    let (fw1, fh1) = fit_plugin_image_size(760u32, 400u32, 760.0, 400.0, .Contain)
+    assert fw1 == 760.0 && fh1 == 400.0
+    let (fw2, fh2) = fit_plugin_image_size(1520u32, 800u32, 760.0, 400.0, .Contain)
+    assert fw2 == 760.0 && fh2 == 400.0
+    let (fw3, fh3) = fit_plugin_image_size(1520u32, 840u32, 0.0, 0.0, .Contain)
+    assert fw3 == 760.0 && fh3 == 420.0
+    let (fw4, fh4) = fit_plugin_image_size(400u32, 400u32, 760.0, 400.0, .Contain)
+    assert fw4 == 400.0 && fh4 == 400.0
+
+    s.plugin_image_textures.insert("com.demo.ui::im2", (ui.ImageId { raw: 9u32 }, 760u32, 400u32, "hash"))
+    s.settings_sec = .Plugins
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Exercise plugin main tab with >12 Select options inside Grid + HBox(Select, Refresh), disabled & empty Select
+    let sess_opts: Vec<str> = ["All Sessions"]
+    for si in 1..=16u64 {
+        sess_opts.push("#${si} · 2026-12-27 · (twitch)")
+    }
+    let wc_nodes: Vec<tc_proto.UINode> = [
+        tc_proto.UINode {
+            id: "filters_grid"
+            widget: .Grid(tc_proto.GridNode { columns: 2 })
+            children: [
+                tc_proto.UINode.hbox("sess_row", [
+                    tc_proto.UINode { id: "session_sel", widget: .Select(tc_proto.SelectNode { options: sess_opts, selected: "All Sessions" }) }
+                    tc_proto.UINode { id: "refresh_btn", widget: .Button(tc_proto.ButtonNode { label: "Refresh", icon_name: "refresh" }) }
+                ])
+                tc_proto.UINode.hbox("extra_row", [
+                    tc_proto.UINode { id: "dis_sel", widget: .Select(tc_proto.SelectNode { options: ["Locked"], selected: "Locked", disabled: true }) }
+                    tc_proto.UINode { id: "empty_sel", widget: .Select(tc_proto.SelectNode { options: [], placeholder: "No sessions" }) }
+                ])
+            ]
+        }
+    ]
+    s.plugin_main_tabs = [("com.github.mrpoundsign.wordcloud:main", "Word Cloud")]
+    s.plugin_ui_nodes.insert("com.github.mrpoundsign.wordcloud:main", wc_nodes)
+    s.active_plugin_tab_id = "com.github.mrpoundsign.wordcloud:main"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Open dropdown and render with all 17 options visible in scrollable overlay
+    apply_msg(mut s, .TogglePluginUiDd("com.github.mrpoundsign.wordcloud:main:session_sel"), mut cmds)
+    assert s.plugin_ui_dd_open == "com.github.mrpoundsign.wordcloud:main:session_sel"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.close()
+}
+
+test "navigation, escape priority, and secret stripping regressions" {
+    let s = DesktopState.demo()
+    s.active_tab = .Dashboard
+    s.show_quick_jump = true
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .SelectSettings(.Plugins), mut cmds)
+    assert s.active_tab == .Settings
+    assert s.settings_sec == .Plugins
+    assert !s.show_quick_jump
+
+    s.open_tts_mode_dd = true
+    apply_msg(mut s, .PickTTSMode(1u64), mut cmds)
+    assert s.tts_mode == .AutoIdle && !s.open_tts_mode_dd
+
+    // Esc closes modal before triggering panic mute
+    s.show_about = true
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert !s.show_about && !s.session.queue.panicked
+
+    // Esc closes open dropdown before triggering panic mute
+    s.open_voice_dd = true
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert !s.open_voice_dd && !s.session.queue.panicked
+
+    // Esc with nothing open toggles panic mute
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert s.session.queue.panicked
+
+    // build_persisted_cfg never leaks plaintext secrets into JSON
+    s.platforms[0].oauth_token = "oauth:supersecret"
+    s.obs_password = "obs-secret-password"
+    let cfg = build_persisted_cfg(s)
+    assert cfg.twitch_oauth.is_empty()
+    assert cfg.obs_password.is_empty()
+    assert cfg.platforms[0].oauth_token.is_empty()
+
+    // Typing from empty keeps secret input revealed (prevents focus drop); Clear resets it
+    s.platforms[0].oauth_token = ""
+    s.reveal_twitch_oauth = false
+    apply_msg(mut s, .SetPlatformOauth(0u64, "o"), mut cmds)
+    assert s.reveal_twitch_oauth
+    apply_msg(mut s, .ClearTwitchOauth, mut cmds)
+    assert !s.reveal_twitch_oauth && s.platforms[0].oauth_token.is_empty()
+
+    s.obs_password = ""
+    s.reveal_obs_password = false
+    apply_msg(mut s, .SetObsPassword("p"), mut cmds)
+    assert s.reveal_obs_password
+    apply_msg(mut s, .ClearObsPassword, mut cmds)
+    assert !s.reveal_obs_password && s.obs_password.is_empty()
+
+    s.remote_bearer = ""
+    s.reveal_remote_bearer = false
+    apply_msg(mut s, .SetRemoteBearer("b"), mut cmds)
+    assert s.reveal_remote_bearer
+    apply_msg(mut s, .ClearRemoteBearer, mut cmds)
+    assert !s.reveal_remote_bearer && s.remote_bearer.is_empty()
+}
+
+test "phase 5b plugin host config, widget style notifications, and GPU image decode/dedup/release" {
+    let s = DesktopState.demo()
+    s.is_live = true
+    s.platforms[0].channel = "#mrpoundsign"
+    s.platforms[0].username = "mrpoundsign"
+    s.platforms[0].read_prefix = "!tts"
+    s.twitch_bot_username = "towncrier_bot"
+    s.session.config.bots.custom_bots = ["Nightbot", "streamelements"]
+    s.session.config.base.global_chat_rules.blocked_words = ["spamword"]
+    s.viewers = [
+        ViewerRow { user: "Alice", platform: "twitch", voice: "af_heart", spoken_nickname: "Ally" }
+        ViewerRow { user: "Bob", platform: "twitch", voice: "af_heart", spoken_nickname: "BobbyT" }
+        ViewerRow { user: "Bob", platform: "youtube", voice: "af_heart", spoken_nickname: "BobbyY" }
+    ]
+    s.overlay_chat_tts_style.name_color = "#22d3ee"
+
+    // 1. Host config snapshot maps filter rules, viewer nicknames (with conflict handling), and --tc-* theme vars
+    let cfg = build_plugin_host_config(s)
+    assert cfg.chat_filter_ignored_prefixes.contains("!") && cfg.chat_filter_ignored_prefixes.contains("!tts")
+    assert cfg.chat_filter_bot_command_triggers.contains("!so")
+    assert cfg.chat_filter_custom_bots.contains("Nightbot")
+    assert cfg.chat_filter_ignored_bots.contains("towncrier_bot")
+    assert cfg.chat_filter_broadcaster_accounts.contains("mrpoundsign")
+    assert cfg.chat_filter_blocked_words.contains("spamword")
+    assert cfg.chat_filter_viewer_nicknames.lookup("twitch:alice") == .Some("Ally")
+    assert cfg.chat_filter_viewer_nicknames.lookup("alice") == .Some("Ally")
+    assert cfg.chat_filter_viewer_nicknames.lookup("twitch:bob") == .Some("BobbyT")
+    assert cfg.chat_filter_viewer_nicknames.lookup("youtube:bob") == .Some("BobbyY")
+    assert cfg.chat_filter_viewer_nicknames.lookup("bob") is .None
+    assert cfg.overlay_theme.lookup("--tc-accent") == .Some("#22d3ee")
+    assert cfg.overlay_theme.lookup("--tc-bg") is .Some(_)
+
+    // 2. Plugin widget style updates emit structured values_json, custom_css, and use_host_theme
+    let defaults: Map<str, str> = Map.new()
+    defaults.insert("cup_shape", "mason_jar")
+    s.plugin_overlay_widgets = [
+        tc_ws.PluginOverlayWidget {
+            key: "plugin:com.test.jar:jar"
+            plugin_uuid: "com.test.jar"
+            widget_id: "jar"
+            name: "Stream Jar"
+            style: tc_ws.PluginOverlayStyle { values: defaults, custom_css: "", use_host_theme: false }
+        }
+    ]
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.pending_cmds.clear()
+    apply_msg(mut s, .SetPluginWidgetStyleVal { storage_key: "com.test.jar:jar", field_key: "gravity", val: "1.5" }, mut cmds)
+    assert s.pending_cmds.len() == 1u64
+    if (s.pending_cmds[0] is .NotifyPluginOverlayStyle { plugin_uuid, widget_id, values_json, custom_css, use_host_theme }) {
+        assert plugin_uuid == "com.test.jar" && widget_id == "jar"
+        assert values_json.contains("mason_jar") && values_json.contains("1.5")
+        assert custom_css.is_empty() && !use_host_theme
+    } else {
+        assert false
+    }
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .TogglePluginWidgetStyleFlag { storage_key: "com.test.jar:jar", flag: "use_host_theme" }, mut cmds)
+    if (s.pending_cmds[0] is .NotifyPluginOverlayStyle { use_host_theme, .. }) {
+        assert use_host_theme
+    } else {
+        assert false
+    }
+
+    // 3. Word Cloud PNG ImageNode decodes to RGBA8, deduplicates by SHA-256 hash, updates on change, and releases on clear/stop
+    let png1 = image.png_encode(image.Image {
+        w: 2u32, h: 2u32
+        pixels: [
+            255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+        ]
+    })?
+    let png2 = image.png_encode(image.Image {
+        w: 4u32, h: 2u32
+        pixels: Vec.filled(4u64 * 2u64 * 4u64, 128u8)
+    })?
+
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 1u64
+        nodes: [
+            tc_proto.UINode.vbox("root", [
+                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png1.clone(), width: 760.0, height: 400.0 }) }
+            ])
+        ]
+    })
+    assert s.pending_plugin_image_uploads.len() == 1u64
+    let up1 = s.pending_plugin_image_uploads[0].clone()
+    assert up1.0 == "com.github.mrpoundsign.wordcloud:main:live_img" && up1.2 == 2u32 && up1.3 == 2u32 && up1.1.len() == 16u64
+
+    // Simulate GPU upload in render loop
+    s.pending_plugin_image_uploads.clear()
+    s.plugin_image_textures.insert(up1.0.clone(), (ui.ImageId { raw: 42u32 }, up1.2, up1.3, up1.4.clone()))
+
+    // Re-patching identical PNG bytes skips re-decoding / re-uploading
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 2u64
+        nodes: [
+            tc_proto.UINode.vbox("root", [
+                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png1, width: 760.0, height: 400.0 }) }
+            ])
+        ]
+    })
+    assert s.pending_plugin_image_uploads.len() == 0u64
+
+    // Patching changed PNG bytes queues an updated upload
+    apply_backend_event(mut s, .PluginUiPatched {
+        plugin_id: "com.github.mrpoundsign.wordcloud:main"
+        revision: 3u64
+        nodes: [
+            tc_proto.UINode.vbox("root", [
+                tc_proto.UINode { id: "live_img", widget: .Image(tc_proto.ImageNode { data: png2, width: 760.0, height: 400.0 }) }
+            ])
+        ]
+    })
+    assert s.pending_plugin_image_uploads.len() == 1u64 && s.pending_plugin_image_uploads[0].2 == 4u32
+
+    // Stopping plugin releases GPU textures and drops pending uploads
+    apply_backend_event(mut s, .PluginRuntimeStatus {
+        plugin_id: "com.github.mrpoundsign.wordcloud"
+        running: false
+        detail: "Stopped"
+    })
+    assert s.plugin_image_textures.len() == 0u64
+    assert s.pending_plugin_image_uploads.len() == 0u64
+    assert s.pending_plugin_image_releases.len() == 1u64 && s.pending_plugin_image_releases[0].raw == 42u32
+}
+
+test "plugin UI dropdown state toggles, reports open, and clears across all dismissal paths" {
+    let s = DesktopState.demo()
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    assert s.plugin_ui_dd_open.is_empty()
+    assert !any_dropdown_open(s)
+
+    // Toggle open
+    let key1 = "com.github.mrpoundsign.wordcloud:main:session_select"
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    assert s.plugin_ui_dd_open == key1
+    assert any_dropdown_open(s)
+
+    // Escape closes dropdown without triggering panic mute
+    apply_msg(mut s, .HandleEscape, mut cmds)
+    assert s.plugin_ui_dd_open.is_empty()
+    assert !any_dropdown_open(s)
+    assert !s.session.queue.panicked
+
+    // Toggle open then toggle same key closes it
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    assert s.plugin_ui_dd_open == key1
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    assert s.plugin_ui_dd_open.is_empty()
+
+    // TriggerPluginUiAction clears open dropdown
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    assert s.plugin_ui_dd_open == key1
+    apply_msg(mut s, .TriggerPluginUiAction { plugin_id: "com.github.mrpoundsign.wordcloud", action_id: "session_select:select:All Sessions" }, mut cmds)
+    assert s.plugin_ui_dd_open.is_empty()
+
+    // SelectPluginMainTab clears open dropdown
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
+    assert s.plugin_ui_dd_open.is_empty()
+
+    // clear_plugin_ui_state_for clears open dropdown for that plugin
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    clear_plugin_ui_state_for(mut s, "com.github.mrpoundsign.wordcloud")
+    assert s.plugin_ui_dd_open.is_empty()
+
+    // close_all_dds clears open dropdown
+    apply_msg(mut s, .TogglePluginUiDd(key1.clone()), mut cmds)
+    close_all_dds(mut s)
+    assert s.plugin_ui_dd_open.is_empty()
+}

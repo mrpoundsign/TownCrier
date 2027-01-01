@@ -429,7 +429,7 @@ fn sleep_obs_cancel(delay_ms: u64, stop_a: std.sync.Atomic<bool>, stop_b: std.sy
 fn handle_incoming_obs_text(
     txt: str,
     mut broker: ObsRpcBroker,
-    on_event: |ObsEvent| -> (),
+    on_event: ObsEvent -> (),
 ) -> Option<ObsRpcResponse> {
     broker.cache.apply_raw_message(txt)
     if (parse_obs_message(txt) is .Some(obs_ev)) {
@@ -445,7 +445,7 @@ fn handle_incoming_obs_text(
 fn handle_incoming_obs_shared(
     txt: str,
     broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
-    on_event: |ObsEvent| -> (),
+    on_event: ObsEvent -> (),
 ) -> Option<ObsRpcResponse> {
     let rpc_opt = parse_obs_rpc_response(txt)
     std.sync.Shared.with_mutex(broker) { mut b =>
@@ -467,9 +467,9 @@ fn ws_call_inline(
     broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
     request_type: str,
     data_json: str,
-    on_event: |ObsEvent| -> (),
+    on_event: ObsEvent -> (),
     timeout_ms: u64,
-) -> Option<ObsRpcResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> Option<ObsRpcResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     req_seq += 1u64
     let rid = "int-${req_seq}"
     let payload = build_request_json(request_type, rid, data_json)
@@ -504,8 +504,8 @@ fn ws_resolve_scene_item_inline(
     broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
     scene_name: str,
     source_name: str,
-    on_event: |ObsEvent| -> (),
-) -> Option<(str, i64)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    on_event: ObsEvent -> (),
+) -> Option<(str, i64)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let src = source_name.trim()
     if (src.is_empty()) { return .None }
     let sc = if (scene_name.trim().is_empty()) {
@@ -563,9 +563,9 @@ fn run_obs_session_once(
     global_stop: std.sync.Atomic<bool>,
     cmd_rx: std.sync.Channel<ObsCommand>,
     broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
-    on_status: |bool, str| -> (),
-    on_event: |ObsEvent| -> (),
-) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    on_status: (bool, str) -> (),
+    on_event: ObsEvent -> (),
+) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     // Returns (had_session, manual_disconnect).
     let url = "ws://${cfg.host.trim()}:${cfg.port}"
     on_status(false, "Connecting to OBS at ${url}...")
@@ -598,7 +598,7 @@ fn run_obs_session_once(
         let ev_opt: Option<http.WsEvent> = try {
             ws.next_event(hello_dl)?
         } catch {
-            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => .None
             _ => break
         }
         if (ev_opt is .Some(ev)) {
@@ -641,7 +641,7 @@ fn run_obs_session_once(
         let ev_opt: Option<http.WsEvent> = try {
             ws.next_event(ident_dl)?
         } catch {
-            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => .None
             err => {
                 on_status(false, "OBS auth rejected: ${err}")
                 closed_cleanly = true
@@ -903,7 +903,7 @@ fn run_obs_session_once(
         let ev_opt: Option<http.WsEvent> = try {
             ws.next_event(dl)?
         } catch {
-            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => .None
             err => {
                 std.sync.Shared.with_mutex(broker) { mut b =>
                     let _ = b.tracker.fail_all("OBS disconnected: ${err}")
@@ -953,9 +953,9 @@ pub fn run_obs_live_with_broker(
     global_stop: std.sync.Atomic<bool>,
     cmd_rx: std.sync.Channel<ObsCommand>,
     broker: std.sync.Shared<std.sync.Mutex<ObsRpcBroker>>,
-    on_status: |bool, str| -> (),
-    on_event: |ObsEvent| -> (),
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    on_status: (bool, str) -> (),
+    on_event: ObsEvent -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let delay_ms: u64 = 1000u64
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
         let (had_session, manual) = run_obs_session_once(cfg, stop_flag, global_stop, cmd_rx, broker, on_status, on_event)
@@ -979,9 +979,9 @@ pub fn run_obs_live(
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
     cmd_rx: std.sync.Channel<ObsCommand>,
-    on_status: |bool, str| -> (),
-    on_event: |ObsEvent| -> (),
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    on_status: (bool, str) -> (),
+    on_event: ObsEvent -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let broker = std.sync.Shared.new_mutex(ObsRpcBroker.new())
     defer { std.sync.Shared.release_mutex(move broker) }
     run_obs_live_with_broker(cfg, stop_flag, global_stop, cmd_rx, broker, on_status, on_event)

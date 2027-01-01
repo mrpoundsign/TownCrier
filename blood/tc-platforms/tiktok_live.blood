@@ -120,9 +120,9 @@ fn run_tiktok_session_once(
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
     mut dedup: TikTokGiftDedup,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     if (cfg.ws_url.trim().is_empty()) {
         on_status(false, "TikTok bridge WS URL is empty")
         return false
@@ -151,7 +151,7 @@ fn run_tiktok_session_once(
         let ev_opt: Option<http.WsEvent> = try {
             ws.next_event(dl)?
         } catch {
-            http.WsConnError.Transport(http.FetchError.Timeout {}) => Option.None
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => .None
             err => {
                 on_status(false, "TikTok bridge disconnected: ${err}")
                 closed_cleanly = true
@@ -197,9 +197,9 @@ pub fn run_tiktok_live(
     cfg: TikTokLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dedup = TikTokGiftDedup {}
     let sup = BackoffSupervisor.new(1000u64, 30000u64)
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
