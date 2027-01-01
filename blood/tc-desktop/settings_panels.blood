@@ -17,7 +17,7 @@ pub fn settings_section_matches_query_full(sec: SettingsSection, q_raw: str) -> 
         .RulesSafety => "rules safety bots global chat speak names naturalize emotes strip prefixes copypasta dup coalesce mentions broadcaster alert hash chatter smart gender unknown policy disabled voices auto blend avoid reserved queue max age catchup threshold speed blocked words block default bad words auto update zalgo ascii netguard ssrf known ignore allow remove chip"
         .Translation => "translation translate ollama deepl google libretranslate mymemory cache clear detect language min confidence ignore phrases chime sound path provider chain order priority round robin up down"
         .ObsOverlays => "obs overlays browser chat subtitles tts unified now speaking css token bearer api stream deck designer layout"
-        .LogsBackups => "logs backups event retention stt transcript coalesce compact chat retention session resume window db path events.db chat feed display scale scroll direction summary position animate emotes show chat input group consecutive messages backup zip import restore streamdeck sdplugin config json snapshots rollback pre-blood bak"
+        .LogsBackups => "chat views history logs backups event retention stt transcript coalesce compact chat retention session resume window db path events.db chat feed display scale scroll direction summary position animate emotes show chat input group consecutive messages mirror overlay style backup zip import restore streamdeck sdplugin config json snapshots rollback pre-blood bak"
         .RemoteProcessing => "remote processing lan scan gpu worker offload tts stt translate fallback local tts models kokoro supertonic kitten_mini kitten_nano piper translate model sync vram"
         .Plugins => "plugins enabled wasm tcrp native sha256 trust ui.proto kv sqlite csharp roslyn sidecar extra paths disabled plugins plugin settings declarative approved export paths revoke curated"
         .Twitch => "twitch oauth device code eventsub helix read mode prefix ignored prefixes role gated paid only roles broadcaster mod vip subscriber follower member fan_club founder verified og custom reward mod commands notifications threshold template voice pitch sound override d42"
@@ -631,13 +631,12 @@ pub fn draw_remote_go_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 }
 
-pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+pub fn draw_chat_feed_display_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
-    let muted_st = tc_kit.st_muted(mut v)
-
-    // Chat Feed Display Card (logging.chat_scale, scroll, summary, emotes, input, grouping)
     tc_kit.card(mut v, "log_feed_disp_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "lfd_h", "Chat Feed Display", "Customize live log font scaling, scroll order, summary placement, and message grouping") { mut _v => () }
+        tc_kit.card_header(mut v, "lfd_h", "Chat Feed Display", "Customize Chat Views font scaling, scroll order, summary placement, message grouping, and OBS theme mirroring") { mut v =>
+            tc_kit.btn(mut v, "lfd_obs", "OBS Overlays Studio ->", .Ghost, .Some(.Layers), false, .SelectSettings(.ObsOverlays))
+        }
         tc_kit.slider(mut v, "lfd_sc", "Chat Scale: ${s.log_chat_scale}%", s.log_chat_scale.to_f32(), 50.0, 300.0, 5.0, 290.0) { val => .SetLogChatScale(val) }
         let dir_opts: [str; 2] = ["up", "down"]
         let dir_lbls: [str; 2] = ["Newest Top", "Newest Bottom"]
@@ -656,20 +655,13 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
             tc_kit.toggle(mut v, "lfd_in", "Show Chat Input", s.log_show_chat_input, .ToggleLogShowChatInput)
             tc_kit.toggle(mut v, "lfd_gr", "Group Consecutive Messages", s.log_group_consecutive_messages, .ToggleLogGroupConsecutiveMessages)
         }
+        tc_kit.toggle(mut v, "ls_mir", "Mirror OBS Live Chat Overlay Style", s.log_use_chat_overlay_style, .ToggleLogUseChatOverlayStyle)
     }
+}
 
-    // Database & Retention Tuning
-    tc_kit.card(mut v, "db_ret_go_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "drg_h", "Retention Windows & Event DB Path", "Separate retention periods for chat messages vs stream events and session continuity") { mut _v => () }
-        v.row("drg_sl", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            let chat_lbl = if (s.chat_retention_days == 0) { "Chat Retention: Forever" } else { "Chat Retention: ${s.chat_retention_days}d" }
-            tc_kit.slider(mut v, "drg_ch", chat_lbl, s.chat_retention_days.to_f32(), 0.0, 365.0, 5.0, 200.0) { val => .SetChatRetentionDays(val) }
-            let ev_lbl = if (s.event_retention_days == 0) { "Event Retention: Forever" } else { "Event Retention: ${s.event_retention_days}d" }
-            tc_kit.slider(mut v, "drg_ev", ev_lbl, s.event_retention_days.to_f32(), 0.0, 365.0, 5.0, 200.0) { val => .SetEventRetentionDays(val) }
-            tc_kit.slider(mut v, "drg_sr", "Session Resume: ${s.session_resume_window_minutes}m", s.session_resume_window_minutes.to_f32(), 5.0, 240.0, 5.0, 200.0) { val => .SetSessionResumeWindowMin(val) }
-        }
-        tc_kit.text_input(mut v, "drg_db", "Custom SQLite DB path override (blank = default logs/events.db)", s.log_db_path, .Fill) { move t => .SetLogDbPath(t) }
-    }
+pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
 
     // Backup Import/Restore (.zip) & Config Snapshots Rollback
     tc_kit.card(mut v, "cfg_snap_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
@@ -701,6 +693,12 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
                 }
             }
         }
+    }
+
+    // Custom SQLite DB Path Override
+    tc_kit.card(mut v, "db_path_card", .Fill, .Hug, 8.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "dp_h", "Event Log Database Path", "Override the default logs/events.db location if syncing or storing on another drive") { mut _v => () }
+        tc_kit.text_input(mut v, "drg_db", "Custom SQLite DB path override (blank = default logs/events.db)", s.log_db_path, .Fill) { move t => .SetLogDbPath(t) }
     }
 }
 

@@ -21,40 +21,59 @@ fn html_escape_attr(s: str) -> str {
 
 fn plat_badge_svg_js() -> str {
     """
+const _PLAT_SVGS={
+  twitch:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#9146FF"/><path d="M7 5L5 8v10h4v3l3-3h3l4-4V5H7zm10 8l-2 2h-3l-2 2v-2H7V7h10v6z" fill="#FFFFFF"/><rect x="11" y="9" width="1.8" height="4" fill="#FFFFFF"/><rect x="14" y="9" width="1.8" height="4" fill="#FFFFFF"/></svg>',
+  youtube:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="4" fill="#EF4444"/><polygon points="10,8 16.5,12 10,16" fill="#FFFFFF"/></svg>',
+  kick:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#0B0E0F" stroke="#53FC18" stroke-width="1.2"/><path d="M7.2 5.5h3.2v4.6h1.3v-1.7h1.4V6.8h3.7v3.4h-1.6v1.6h-1.6v1.8h1.6v1.6h1.6v3.3h-3.7v-1.6h-1.4v-1.7h-1.3v3.3H7.2V5.5z" fill="#53FC18"/></svg>',
+  tiktok:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#1E293B" stroke="#475569" stroke-width="1"/><path d="M16 8.2c-1.3-.3-2.3-1.3-2.6-2.6V5h-2.5v9.2c0 1.2-1 2.2-2.2 2.2s-2.2-1-2.2-2.2 1-2.2 2.2-2.2c.3 0 .5 0 .8.1V9.5c-.3 0-.5-.1-.8-.1-2.6 0-4.7 2.1-4.7 4.7S6.1 18.8 8.7 18.8s4.7-2.1 4.7-4.7V9.8c.8.6 1.8.9 2.9.9V8.2H16z" fill="#38BDF8"/></svg>',
+  stt:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#0284C7"/><rect x="9.5" y="4.5" width="5" height="8.5" rx="2.5" fill="#FFFFFF"/><path d="M7 11a5 5 0 0 0 10 0h1.8a6.8 6.8 0 0 1-5.9 6.7V19.5h2.6V21H8.5v-1.5h2.6v-1.8A6.8 6.8 0 0 1 5.2 11H7z" fill="#FFFFFF"/></svg>'
+};
 function platColor(p){const k=(p||'').toLowerCase();if(k==='twitch')return'#9146FF';if(k==='youtube')return'#FF0033';if(k==='kick')return'#53FC18';if(k==='tiktok')return'#00F2FE';return'#38BDF8';}
 function evCat(k){k=(k||'').toLowerCase();if(['follow','share','like','watch_streak','sub','resub','gift_sub','giftsub','gift_redemption','sub_upgrade','membership','gift_membership','cheer','bits_powerup','bits_badge_tier','gift','super_chat','superchat','super_sticker','supersticker','charity_donation','raid'].includes(k))return'positive';if(['redemption','held_for_review'].includes(k))return'actionable';if(k==='moderation')return'moderation';return'';}
-function makePlatIcon(p){const sp=document.createElement('span');sp.className='plat-icon badge-icon';sp.style.color=platColor(p);sp.style.fontWeight='900';sp.textContent=((p||'?')[0]||'?').toUpperCase();return sp;}
+function makePlatIcon(p){const k=(p||'').toLowerCase();const sp=document.createElement('span');sp.className='plat-icon badge-icon';if(_PLAT_SVGS[k]){sp.innerHTML=_PLAT_SVGS[k];}else{sp.style.color=platColor(p);sp.style.fontWeight='900';sp.textContent=((p||'?')[0]||'?').toUpperCase();}return sp;}
 """
 }
 
 fn chat_msg_base_css() -> str {
     """
-.chat-shell{display:flex;flex-direction:column;justify-content:flex-end;gap:8px;width:100%;height:100%;}
+.wrapper,.chat-shell{display:flex;flex-direction:column;justify-content:flex-end;gap:8px;width:100%;height:100%;}
+.wrapper{padding:8px;}
 .chat-shell .summary-bar{display:none;flex-wrap:wrap;align-items:center;gap:10px;flex:0 0 auto;background:rgba(15,23,42,0.92);border:1px solid rgba(56,189,248,0.45);border-radius:var(--card-radius,10px);padding:6px 12px;font-size:0.85em;font-weight:700;color:var(--text,#f8fafc);box-shadow:0 4px 16px rgba(0,0,0,0.4);order:1;}
 .chat-shell .summary-bar.visible{display:flex;}
 .chat-shell .likes-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:999px;background:rgba(254,44,85,0.16);border:1px solid rgba(254,44,85,0.50);color:#fda4af;font-weight:800;font-variant-numeric:tabular-nums;}
 .chat-shell .feed{order:2;flex:1;min-height:0;display:flex;flex-direction:column;justify-content:flex-end;gap:6px;overflow:hidden;}
-.chat-shell .feed.scroll-down{flex-direction:column-reverse;justify-content:flex-end;}
+.chat-shell .feed.scroll-down{flex-direction:column-reverse;justify-content:flex-start;}
 .chat-shell .like-ticker{order:3;display:none;flex:0 0 auto;align-items:center;gap:6px;min-width:0;background:var(--bg-row,rgba(15,23,42,0.86));border:1px solid rgba(254,44,85,0.45);border-radius:var(--card-radius,10px);padding:5px 10px;font-size:0.88em;color:var(--text,#f8fafc);box-shadow:0 3px 10px rgba(0,0,0,0.35);}
 .chat-shell .like-ticker.visible{display:flex;}
 .chat-shell.summary-bottom .feed{order:1;}
 .chat-shell.summary-bottom .like-ticker{order:2;}
 .chat-shell.summary-bottom .summary-bar{order:3;}
-.msg{padding:calc(8px * var(--font-scale,1)) calc(12px * var(--font-scale,1));border-radius:var(--card-radius,10px);background:var(--bg-row,rgba(15,23,42,0.86));border:1px solid var(--border-row,rgba(56,189,248,0.65));font-size:calc(16px * var(--font-scale,1));line-height:1.35;color:var(--text,#f8fafc);backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,0.35);transition:opacity 300ms ease;}
-.msg.grouped{padding-top:calc(4px * var(--font-scale,1));border-top-style:dashed;opacity:0.96;}
+.msg{padding:calc(8px * var(--font-scale,1)) calc(12px * var(--font-scale,1));border-radius:var(--card-radius,10px);background:var(--bg-row,rgba(15,23,42,0.86));border:1px solid var(--border-row,rgba(56,189,248,0.65));font-size:calc(15px * var(--font-scale,1));line-height:1.38;color:var(--text,#f8fafc);backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,0.42);word-break:break-word;transition:opacity 300ms ease;}
 .msg.paid{background:var(--bg-paid,rgba(30,41,59,0.94));border-color:var(--border-paid,rgba(56,189,248,0.85));}
-.msg.like{border-color:rgba(254,44,85,0.48);}
+.msg.ev-positive{border-color:rgba(52,211,153,0.75);box-shadow:inset 3px 0 0 #34d399,0 4px 14px rgba(0,0,0,0.42);}
+.msg.ev-actionable{border-color:rgba(245,158,11,0.75);box-shadow:inset 3px 0 0 #f59e0b,0 4px 14px rgba(0,0,0,0.42);}
+.msg.ev-moderation{border-color:rgba(239,68,68,0.75);box-shadow:inset 3px 0 0 #ef4444,0 4px 14px rgba(0,0,0,0.42);}
+.msg.ev-positive .user,.msg.ev-actionable .user,.msg.ev-moderation .user{color:#0f172a;text-shadow:0 1px 0 rgba(255,255,255,0.28);}
+.msg.ev-positive .text,.msg.ev-actionable .text,.msg.ev-moderation .text{color:#f8fafc;text-shadow:0 1px 2px rgba(0,0,0,0.55);}
+.msg.ev-positive .trans,.msg.ev-actionable .trans,.msg.ev-moderation .trans{color:#f1f5f9;text-shadow:0 1px 2px rgba(0,0,0,0.55);}
+.msg.ev-positive .status,.msg.ev-actionable .status,.msg.ev-moderation .status{color:#0f172a;}
+.msg.like{border-color:rgba(254,44,85,0.55);padding:6px 12px;}
 .msg.faded{opacity:0;display:none;}
-.plat,.badge{display:inline-block;font-size:0.7em;font-weight:800;text-transform:uppercase;padding:1px 6px;border-radius:4px;margin-right:6px;background:#334155;color:#f8fafc;vertical-align:middle;}
+.msg-line{display:flow-root;transition:opacity 300ms ease;}
+.msg-line.cont{margin-top:4px;}
+.plat,.badge{display:inline-block;font-size:0.72em;font-weight:800;text-transform:uppercase;padding:1px 6px;border-radius:5px;margin-right:6px;background:#334155;color:#f8fafc;vertical-align:middle;}
 .plat.twitch,.badge.twitch{background:#9146FF;}
 .plat.youtube,.badge.youtube{background:#FF0033;}
 .plat.kick,.badge.kick{background:#53FC18;color:#090D16;}
 .plat.tiktok,.badge.tiktok{background:#00F2FE;color:#090D16;}
-.plat-icon,.badge-icon{display:none;align-items:center;justify-content:center;width:1.15em;height:1.15em;margin-right:5px;border-radius:3px;border:1px solid currentColor;font-size:0.72em;vertical-align:middle;}
-.avatar{display:none;width:1.35em;height:1.35em;border-radius:999px;object-fit:cover;margin-right:6px;vertical-align:middle;background:#1e293b;align-items:center;justify-content:center;font-size:0.65em;font-weight:700;}
+.plat.stt,.badge.stt{background:#0284C7;color:#F8FAFC;}
+.ev-pill{display:inline-block;font-size:0.7em;font-weight:800;text-transform:uppercase;padding:1px 6px;border-radius:4px;margin-right:6px;background:rgba(15,23,42,0.72);color:#f8fafc;border:1px solid rgba(255,255,255,0.22);vertical-align:middle;}
+.plat-icon,.badge-icon{display:none;align-items:center;justify-content:center;width:1.15em;height:1.15em;margin-right:5px;margin-top:-0.12em;vertical-align:middle;}
+.plat-icon svg,.badge-icon svg{width:100%;height:100%;display:block;}
+.avatar{display:none;width:1.45em;height:1.45em;border-radius:999px;object-fit:cover;margin-right:6px;margin-top:-0.15em;vertical-align:middle;background:#1e293b;align-items:center;justify-content:center;font-size:0.72em;font-weight:800;border:1px solid rgba(248,250,252,0.25);}
 .user,.speaker{font-weight:700;color:var(--accent,#38bdf8);margin-right:6px;}
-.status{margin-right:5px;font-size:0.85em;}
-.trans{display:block;color:var(--trans-color,#bae6fd);font-size:0.86em;margin-top:2px;font-style:italic;}
+.status{float:right;font-size:0.78em;color:var(--muted,#94a3b8);margin-left:8px;}
+.trans{display:block;color:var(--trans-color,#bae6fd);font-size:0.9em;margin-top:2px;}
 .voice-pill{display:inline-block;font-size:0.72em;color:#94a3b8;background:rgba(148,163,184,0.16);padding:1px 8px;border-radius:999px;margin-left:8px;vertical-align:middle;}
 """
 }
@@ -64,14 +83,33 @@ fn chat_render_dom_js() -> str {
 const _PREVIEW_PARAM=(new URLSearchParams(window.location.search).get('preview')||'').toLowerCase();
 const IS_PREVIEW=_PREVIEW_PARAM==='1'||_PREVIEW_PARAM==='true';
 const MOCK_FEED=[
-  {platform:'twitch',user:'PixelKnight',text:'That new Blood overlay studio looks crisp!',is_paid:false,event_kind:'chat',user_color:'#38bdf8'},
-  {platform:'twitch',user:'PixelKnight',text:'Consecutive messages group cleanly too.',is_paid:false,event_kind:'chat',user_color:'#38bdf8'},
-  {platform:'youtube',user:'Carlos_MX',text:'¡Hola amigos! SuperChat incoming!',is_paid:true,event_kind:'super_chat',translated_text:'Hello friends! SuperChat incoming!'},
-  {platform:'kick',user:'NightOwl',text:'Just subscribed for month 6!',is_paid:true,event_kind:'sub'},
-  {platform:'tiktok',user:'Mia_V',text:'liked the stream x12',is_paid:false,event_kind:'like'}
+  {platform:'twitch',user:'NightOwl',text:'This overlay theme looks clean!',is_paid:false,event_kind:'chat',status:'Spoken'},
+  {platform:'twitch',user:'NightOwl',text:'And consecutive messages stack nicely too!',is_paid:false,event_kind:'chat',status:'Spoken'},
+  {platform:'youtube',user:'SuperFan',text:'Super Chat $5.00: Keep up the awesome stream!',is_paid:true,event_kind:'super_chat',badge:'SUPER CHAT',status:'Spoken'},
+  {platform:'kick',user:'Carlos_MX',text:'¡Hola a todos!',translated_text:'Hello everyone!',is_paid:false,event_kind:'chat',badge:'ES->EN',status:'Spoken'}
 ];
 let curBehavior={fade_seconds:0,show_summary:false,summary_position:'bottom',scroll_direction:'up',group_messages:false,show_tiktok_likes_counter:false,tiktok_likes_mode:'off'};
 let lastRenderAt=Date.now();
+function statusSym(st){const s=String(st||'').toLowerCase();if(s.includes('queue'))return'◷';if(s.includes('filter')||s.includes('drop')||s.includes('mute')||s.includes('skip')||s.includes('mod'))return'⊘';return'✓';}
+function buildSummaryChips(sum,likesTotal){
+  const parts=[];
+  const subs=Number((sum&&(sum.total_subs||sum.subs))||0);
+  const gsubs=Number((sum&&sum.total_gift_subs)||0);
+  const bits=Number((sum&&(sum.total_bits||sum.cheers))||0);
+  const diam=Number((sum&&sum.total_diamonds)||0);
+  const fol=Number((sum&&sum.total_follows)||0);
+  const raid=Number((sum&&sum.total_raids)||0);
+  const red=Number((sum&&sum.total_redemptions)||0);
+  if(subs>0)parts.push(subs+' Sub'+(subs===1?'':'s'));
+  if(gsubs>0)parts.push(gsubs+' Gift'+(gsubs===1?'':'s'));
+  if(bits>0)parts.push(bits+' Bits');
+  if(diam>0)parts.push(diam+' Diamonds');
+  if(fol>0)parts.push('♥ '+fol+' Follow'+(fol===1?'':'s'));
+  if(raid>0)parts.push(raid+' Raid'+(raid===1?'':'s'));
+  if(red>0)parts.push(red+' Redeem'+(red===1?'':'s'));
+  if(parts.length===0&&sum&&typeof sum.total==='number')parts.push('Chat '+sum.total);
+  return parts.join(' • ');
+}
 function applyChatSnapshot(snap){
   const shell=document.getElementById('chatShell');
   const feedEl=document.getElementById('feed');
@@ -92,7 +130,7 @@ function applyChatSnapshot(snap){
   feedEl.classList.toggle('scroll-down',curBehavior.scroll_direction==='down');
   const rawList=IS_PREVIEW?MOCK_FEED:((snap&&Array.isArray(snap.entries))?snap.entries:((snap&&Array.isArray(snap.feed))?snap.feed:(Array.isArray(snap)?snap:[])));
   const list=rawList.filter(m=>m.event_kind!=='like'||curBehavior.tiktok_likes_mode==='feed');
-  const summary=(snap&&snap.summary)||{total:list.length,paid:list.filter(m=>m.is_paid).length,subs:list.filter(m=>m.event_kind==='sub').length,cheers:list.filter(m=>m.event_kind==='super_chat'||m.event_kind==='cheer').length};
+  const summary=IS_PREVIEW?{total_subs:3,total_bits:500,total_follows:12}:((snap&&snap.summary)||{total:list.length,paid:list.filter(m=>m.is_paid).length,total_subs:list.filter(m=>m.event_kind==='sub').length,total_bits:0,total_follows:0});
   const likesTotal=IS_PREVIEW?1428:((snap&&typeof snap.tiktok_likes_total==='number')?snap.tiktok_likes_total:0);
   if(sumEl){
     const showBar=curBehavior.show_summary||curBehavior.show_tiktok_likes_counter;
@@ -100,7 +138,7 @@ function applyChatSnapshot(snap){
     sumEl.innerHTML='';
     if(curBehavior.show_summary){
       const sp=document.createElement('span');
-      sp.textContent='Chat '+summary.total+' · Paid '+summary.paid+' · Subs '+summary.subs;
+      sp.textContent=buildSummaryChips(summary,likesTotal);
       sumEl.appendChild(sp);
     }
     if(curBehavior.show_tiktok_likes_counter){
@@ -123,31 +161,44 @@ function applyChatSnapshot(snap){
   }
   feedEl.innerHTML='';
   let prevKey='';
+  let prevCard=null;
   const ordered=curBehavior.scroll_direction==='down'?list.slice().reverse():list;
   for(const m of ordered){
     const plat=(m.platform||'').toLowerCase();
     const ek=(m.event_kind||(m.is_paid?'cheer':'chat')).toLowerCase();
     const cat=evCat(ek);
-    const sameAuthor=curBehavior.group_messages&&!m.is_paid&&ek==='chat'&&prevKey===(plat+':'+(m.user||''));
-    prevKey=(!m.is_paid&&ek==='chat')?(plat+':'+(m.user||'')):'';
-    const row=document.createElement('div');
-    row.className='msg'+(m.is_paid?' paid':'')+(ek==='like'?' like':'')+(plat?' plat-'+plat:'')+(cat?' ev-'+cat:'')+(sameAuthor?' grouped':'');
+    const authorKey=plat+':'+(m.user||'');
+    const canGroup=curBehavior.group_messages&&!m.is_paid&&ek==='chat'&&!m.badge&&!m.translated_text;
+    const sameAuthor=canGroup&&prevCard!==null&&prevKey===authorKey;
+    const line=document.createElement('div');
+    line.className=sameAuthor?'msg-line cont':'msg-line';
+    const st=document.createElement('span');st.className='status';st.textContent=statusSym(m.status);line.appendChild(st);
     if(!sameAuthor){
-      const st=document.createElement('span');st.className='status';st.textContent=ek==='like'?'♥':(m.is_paid?'★':'•');row.appendChild(st);
-      const b=document.createElement('span');b.className='plat '+plat;b.textContent=plat.toUpperCase()||'CHAT';row.appendChild(b);row.appendChild(makePlatIcon(plat));
+      const b=document.createElement('span');b.className='plat '+plat;b.textContent=plat.toUpperCase()||'CHAT';line.appendChild(b);line.appendChild(makePlatIcon(plat));
       let imgSrc='';
       const direct=String(m.avatar_url||'').trim();
       const isSupPlat=plat==='twitch'||plat==='youtube'||plat==='kick'||plat==='tiktok';
       if(direct.startsWith('/api/overlay/avatar')){imgSrc=direct;}
       else if(isSupPlat&&m.user){const q=new URLSearchParams();q.set('platform',plat);q.set('user',m.user);q.set('size','thumb');if(m.channel)q.set('channel',m.channel);imgSrc='/api/overlay/avatar?'+q.toString();}
       else if(/^https?:\\/\\//i.test(direct)){imgSrc=direct;}
-      if(imgSrc){const im=document.createElement('img');im.className='avatar';im.src=imgSrc;im.alt='';im.referrerPolicy='no-referrer';im.onerror=()=>{const fb=document.createElement('span');fb.className='avatar';fb.textContent=((m.user||'?')[0]||'?').toUpperCase();im.replaceWith(fb);};row.appendChild(im);}
-      else{const av=document.createElement('span');av.className='avatar';av.textContent=((m.user||'?')[0]||'?').toUpperCase();row.appendChild(av);}
-      const u=document.createElement('span');u.className='user '+plat+(m.user_color?' has-user-color':'');if(m.user_color)u.style.setProperty('--user-color',m.user_color);u.textContent=m.user||'viewer';row.appendChild(u);
+      if(imgSrc){const im=document.createElement('img');im.className='avatar';im.src=imgSrc;im.alt='';im.referrerPolicy='no-referrer';im.onerror=()=>{const fb=document.createElement('span');fb.className='avatar';fb.textContent=((m.user||'?')[0]||'?').toUpperCase();im.replaceWith(fb);};line.appendChild(im);}
+      else{const av=document.createElement('span');av.className='avatar';av.textContent=((m.user||'?')[0]||'?').toUpperCase();line.appendChild(av);}
+      const u=document.createElement('span');u.className='user '+plat+(m.user_color?' has-user-color':'');if(m.user_color)u.style.setProperty('--user-color',m.user_color);u.textContent=(m.user||'viewer')+':';line.appendChild(u);
     }
-    const t=document.createElement('span');t.className='text';t.textContent=m.text||'';row.appendChild(t);
-    if(m.translated_text){const tr=document.createElement('span');tr.className='trans';tr.textContent=m.translated_text;row.appendChild(tr);}
-    feedEl.appendChild(row);
+    if(m.badge){const ep=document.createElement('span');ep.className='ev-pill';ep.textContent=m.badge;line.appendChild(ep);}
+    const hasTr=Boolean(m.translated_text&&String(m.translated_text).trim());
+    const t=document.createElement('span');t.className='text';t.textContent=hasTr?m.translated_text:(m.text||'');line.appendChild(t);
+    if(hasTr&&m.text){const tr=document.createElement('span');tr.className='trans';tr.textContent='🌐 '+m.text;line.appendChild(tr);}
+    if(sameAuthor){
+      prevCard.appendChild(line);
+    }else{
+      const card=document.createElement('div');
+      card.className='msg'+(m.is_paid?' paid':'')+(ek==='like'?' like':'')+(plat?' plat-'+plat:'')+(cat?' ev-'+cat:'');
+      card.appendChild(line);
+      feedEl.appendChild(card);
+      prevCard=canGroup?card:null;
+      prevKey=canGroup?authorKey:'';
+    }
   }
   lastRenderAt=Date.now();
 }
@@ -164,31 +215,27 @@ setInterval(()=>{
 pub fn render_styled_chat_overlay_html(
     style: ChatTTSOverlayStyle,
     behavior: ChatOverlayBehavior,
-    x_frac: f32,
-    y_frac: f32,
-    w_frac: f32,
+    _x_frac: f32,
+    _y_frac: f32,
+    _w_frac: f32,
     custom_css: str,
 ) -> str {
-    let left_pct = (x_frac * 100.0).to_i32()
-    let top_pct = (y_frac * 100.0).to_i32()
-    let width_pct = (w_frac * 100.0).to_i32()
     let style_css = style.generate_chat_css()
-    let sum_cls = if (behavior.summary_position == "top") { "chat-shell" } else { "chat-shell summary-bottom" }
+    let sum_cls = if (behavior.summary_position == "top") { "wrapper chat-shell" } else { "wrapper chat-shell summary-bottom" }
     """
 <!DOCTYPE html>
 <html>
-<head><meta charset="utf-8"><title>TownCrier Chat</title>
+<head><meta charset="utf-8"><title>TownCrier — Live Chat Overlay</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;}
-body{background:transparent;color:#f8fafc;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;overflow:hidden;position:relative;width:100vw;height:100vh;}
-#chatWrap{position:fixed;left:${left_pct}%;top:${top_pct}%;width:${width_pct}%;bottom:16px;}
+html,body{width:100%;height:100%;background:transparent;color:#f8fafc;font-family:'Segoe UI',Inter,system-ui,-apple-system,sans-serif;overflow:hidden;}
 ${chat_msg_base_css()}
 ${style_css}
 ${custom_css}
 </style>
 </head>
 <body>
-<div id="chatWrap"><div class="${sum_cls}" id="chatShell"><div class="summary-bar" id="sumBar"></div><div class="feed" id="feed"></div><div class="like-ticker" id="likeTicker"></div></div></div>
+<div class="${sum_cls}" id="chatShell"><div class="summary-bar" id="sumBar"></div><div class="feed" id="feed" role="log" aria-live="polite"></div><div class="like-ticker" id="likeTicker" aria-live="polite"></div></div>
 <script>
 ${plat_badge_svg_js()}
 ${chat_render_dom_js()}
@@ -542,7 +589,13 @@ test "styled overlays and unified canvas render layout, likes ticker, preview, p
     let uni_prev = render_unified_canvas_html_preview(st, true)
     assert uni_prev.contains("/plugins/com.demo.bar/overlay/meter.html?widget=meter&embedded=1&preview=1\"")
     assert uni.contains("likeTicker") && uni.contains("sumBar") && uni.contains("es.addEventListener('reload'")
-    assert render_styled_chat_overlay_html(ChatTTSOverlayStyle {}, ChatOverlayBehavior {}, 0.05, 0.12, 0.38, "").contains("--bg-row:")
+    let chat_html = render_styled_chat_overlay_html(ChatTTSOverlayStyle {}, ChatOverlayBehavior {}, 0.05, 0.12, 0.38, "")
+    assert chat_html.contains("--bg-row:")
+    assert chat_html.contains("wrapper chat-shell")
+    assert !chat_html.contains("#chatWrap")
+    assert chat_html.contains("msg-line cont")
+    assert chat_html.contains("total_subs")
+    assert chat_html.contains("viewBox=\"0 0 24 24\"")
     assert render_styled_tts_overlay_html(ChatTTSOverlayStyle {}, "").contains("voice-pill")
     assert render_styled_subtitles_overlay_html(SubtitlesOverlayStyle {}, ChatTTSOverlayStyle {}, "").contains("lang-badge")
     let prev = render_overlay_preview_html(st, "unified", "tok")

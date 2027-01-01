@@ -113,15 +113,116 @@ pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 }
 
 pub fn draw_logs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
-    let sub_labels: [str; 3] = ["Live Logs", "Search & History", "Log Style"]
-    tc_kit.segments(mut v, "log_sub", sub_labels, s.logs_sub_tab) { idx => .SelectLogsSubTab(idx) }
-    if (s.logs_sub_tab == 0u64) {
+    let sub_labels: [str; 2] = ["Live Views", "Search History"]
+    tc_kit.segments(mut v, "log_sub", sub_labels, s.logs_sub_tab % 2u64) { idx => .SelectLogsSubTab(idx) }
+    if ((s.logs_sub_tab % 2u64) == 0u64) {
         draw_live_logs_subtab(s, mut v)
-    } else if (s.logs_sub_tab == 2u64) {
-        draw_log_style_subtab(s, mut v)
     } else {
         draw_logs_search_history(s, mut v)
     }
+}
+
+pub fn format_date_heading(epoch_ms: i64) -> str {
+    if (epoch_ms <= 0) { return "" }
+    let days = (epoch_ms / 1000) / 86400
+    // 1970-01-01 was Thursday (4)
+    let dow = ((days + 4) % 7 + 7) % 7
+    let dow_name = match (dow) {
+        0 => "Sunday"
+        1 => "Monday"
+        2 => "Tuesday"
+        3 => "Wednesday"
+        4 => "Thursday"
+        5 => "Friday"
+        _ => "Saturday"
+    }
+    let z = days + 719468
+    let era = if (z >= 0) { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if (mp < 10) { mp + 3 } else { mp - 9 }
+    let year = if (m <= 2) { y + 1 } else { y }
+    let mon_name = match (m) {
+        1 => "January"
+        2 => "February"
+        3 => "March"
+        4 => "April"
+        5 => "May"
+        6 => "June"
+        7 => "July"
+        8 => "August"
+        9 => "September"
+        10 => "October"
+        11 => "November"
+        _ => "December"
+    }
+    "${dow_name}, ${mon_name} ${d}, ${year}"
+}
+
+pub fn truncate_username(name: str, max_chars: u64) -> str {
+    let trimmed = name.trim()
+    if (trimmed.len() <= max_chars || max_chars < 4u64) {
+        return trimmed
+    }
+    "${trimmed[0u64..(max_chars - 1u64)]}…"
+}
+
+fn format_date_key(epoch_ms: i64) -> i64 {
+    if (epoch_ms <= 0) { 0 } else { (epoch_ms / 1000) / 86400 }
+}
+
+fn draw_tts_status_cell<Msg>(mut v: ui.View<Msg>, key: str, status: str, moderated: bool, held: bool, outcome_detail: str, is_stt: bool, is_paid: bool) {
+    let muted_st = if (is_paid) {
+        v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(tc_kit.canvas()) })
+    } else {
+        tc_kit.st_muted(mut v)
+    }
+    let amber_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(tc_kit.amber()) })
+    let low = std.text.ascii_lower_str(status.trim())
+    if (is_stt) {
+        let stt_det = if (!outcome_detail.trim().is_empty()) { outcome_detail.trim() } else { "STT" }
+        v.text(key, stt_det, muted_st)
+    } else if (moderated || low == "moderated" || low == "dropped_moderation") {
+        tc_kit.badge(mut v, key, "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
+    } else if (held || low == "held" || low == "held_for_review") {
+        tc_kit.badge(mut v, key, "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
+    } else if (low == "queued") {
+        tc_kit.badge(mut v, key, "Queued", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+    } else if (low == "speaking") {
+        tc_kit.badge(mut v, key, "Speaking", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+    } else if (low == "muted" || low.starts_with("dropped_") || low == "filtered") {
+        v.text(key, "Filtered", amber_st)
+    } else {
+        v.text(key, format_log_outcome_label(status), muted_st)
+    }
+}
+
+fn compute_summary_from_entries(rows: [FeedEntry]) -> tc_eventlog.AlertSummary {
+    let sum = tc_eventlog.AlertSummary {}
+    for r in rows {
+        let kd = std.text.ascii_lower_str(r.kind.trim())
+        let bdg = std.text.ascii_lower_str(r.badge.trim())
+        if (kd == "sub" || kd == "resub" || bdg == "sub") { sum.total_subs += 1 }
+        else if (kd == "gift_sub" || bdg == "gift sub") { sum.total_gift_subs += 1 }
+        else if (kd == "follow" || bdg == "follow") { sum.total_follows += 1 }
+        else if (kd == "raid" || bdg == "raid") { sum.total_raids += 1 }
+        else if (kd == "redemption" || bdg == "redeem") { sum.total_redemptions += 1 }
+        else if (kd == "cheer" || bdg.contains("bits")) {
+            let tok = r.badge.trim().split(" ")[0]
+            let n = std.num.parse_f64(tok) ?? 0.0
+            sum.total_bits += if (n > 0.0) { n } else { 100.0 }
+        } else if (kd == "gift" || bdg == "gift") {
+            sum.total_diamonds += 5.0
+        } else if (kd == "super_chat" || kd == "super_sticker" || bdg == "super chat") {
+            let prev = sum.super_chat_by_curr.lookup("USD") ?? 0.0
+            sum.super_chat_by_curr.insert("USD", prev + 10.0)
+        }
+    }
+    sum
 }
 
 fn draw_live_log_summary_bar(items: [FeedEntry], mut v: ui.View<DesktopMsg>) {
@@ -251,6 +352,19 @@ fn format_log_outcome_label(raw: str) -> str {
     }
 }
 
+fn alert_summary_is_empty(summary: tc_eventlog.AlertSummary) -> bool {
+    summary.total_bits <= 0.0
+        && summary.total_diamonds <= 0.0
+        && summary.total_jewels <= 0.0
+        && summary.total_kicks <= 0.0
+        && summary.total_subs <= 0
+        && summary.total_gift_subs <= 0
+        && summary.total_follows <= 0
+        && summary.total_raids <= 0
+        && summary.total_redemptions <= 0
+        && summary.super_chat_by_curr.len() == 0u64
+}
+
 fn draw_alert_summary_bar(key: str, summary: tc_eventlog.AlertSummary, mut v: ui.View<DesktopMsg>) {
     let pills: Vec<str> = []
     if (summary.total_bits > 0.0) { pills.push("${summary.total_bits.to_i64()} Bits") }
@@ -269,7 +383,7 @@ fn draw_alert_summary_bar(key: str, summary: tc_eventlog.AlertSummary, mut v: ui
     if (pills.len() == 0u64) { return }
     tc_kit.well(mut v, key, .Fill, 6.0) { mut v =>
         v.row("sum_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            v.text("sum_l", "Totals:", tc_kit.st_muted(mut v))
+            v.text("sum_l", "Matching Totals:", tc_kit.st_muted(mut v))
             for i in 0..pills.len() {
                 tc_kit.badge(mut v, "sp_${i}", pills[i], tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
             }
@@ -447,70 +561,98 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         return
     }
 
-    tc_kit.card(mut v, "ll_list_c", .Fill, .Fill, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "ll_lh", "Saved Live Log Views (${s.live_log_presets.len()})", "Reusable filter presets driving both detached pop-out windows and /overlay/chat") { mut v =>
-            tc_kit.btn(mut v, "ll_add", "Add Live Log", .Primary, .Some(.Plus), false, .OpenNewLiveLogPreset)
+    tc_kit.card(mut v, "ll_list_c", .Fill, .Fill, 12.0, 14.0) { mut v =>
+        tc_kit.card_header(
+            mut v, "ll_lh",
+            "Saved Chat Views (${s.live_log_presets.len()})",
+            "Click Open Window to launch a zero-chrome pop-out chat view, or Open View inline. Assign any view to /overlay/chat in Settings -> OBS Overlays.",
+        ) { mut v =>
+            tc_kit.btn(mut v, "ll_add", "Add Chat View", .Primary, .Some(.Plus), false, .OpenNewLiveLogPreset)
         }
-        v.scroll("ll_cards", ui.Box.col(8.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+        v.scroll("ll_cards", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
             for i in 0..s.live_log_presets.len() {
                 let p = s.live_log_presets[i]
                 let is_obs = s.chat_overlay_behavior.preset_id == p.id
+                let accent_col = if (is_obs) { tc_kit.green_bright() } else { tc_kit.sky() }
+                let bar_st = v.style(ui.Style { bg: .Some(accent_col), radius: 2.0 })
                 let card_st = v.style(ui.Style {
                     bg: .Some(tc_kit.surface())
-                    border_w: if (is_obs) { 1.5 } else { 1.0 }
-                    border: .Some(if (is_obs) { tc_kit.sky() } else { tc_kit.border_subtle() })
+                    border_w: 1.0
+                    border: .Some(if (is_obs) { tc_kit.green_border() } else { tc_kit.border_subtle() })
                     radius: 8.0
                     pad: ui.Insets.all(12.0)
                 })
-                v.col("llc_${i}", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_style(card_st)) { mut v =>
+                v.col("llc_${i}", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug).with_style(card_st)) { mut v =>
                     v.row("top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.rect("acc", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
                         v.text("nm", p.name, tc_kit.st_h2(mut v))
+                        v.space()
                         if (is_obs) {
-                            tc_kit.badge(mut v, "obsb", "OBS Chat Overlay", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                            tc_kit.badge(mut v, "obsb", "OBS Chat Overlay", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                        }
+                    }
+                    v.row("bot", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.row("pills", ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                            tc_kit.badge(mut v, "sm", if (p.session_mode == "latest") { "Latest Session" } else { "All Sessions" }, tc_kit.sky_tint(), tc_kit.sky(), .None, false)
+                            let plbl = if (p.platform.is_empty()) { "All Platforms" } else { tc_kit.platform_label(p.platform) }
+                            tc_kit.badge(mut v, "pl", plbl, tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
+                            if (!p.event_type.is_empty() && p.event_type != "All Types") {
+                                tc_kit.badge(mut v, "et", p.event_type, tc_kit.amber_bg(), tc_kit.amber(), .None, false)
+                            }
+                            if (p.hide_bots) { tc_kit.badge(mut v, "hb", "Hide Bots", tc_kit.green_bg(), tc_kit.green_bright(), .None, false) }
+                            if (p.show_chat_input) { tc_kit.badge(mut v, "ci", "Send Chat", tc_kit.sky_tint(), tc_kit.sky(), .None, false) }
+                            if (p.show_stt) { tc_kit.badge(mut v, "st", "STT", tc_kit.sky_tint(), tc_kit.sky(), .None, false) }
+                            let sc_lbl = if (p.chat_scale > 0) { "${p.chat_scale}% Scale" } else { "Default Scale" }
+                            tc_kit.badge(mut v, "sc", sc_lbl, tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), false)
                         }
                         v.space()
-                        tc_kit.btn(mut v, "op", "Open View", .Primary, .Some(.Play), false, .OpenLiveLogView(p.id.clone()))
-                        tc_kit.btn(mut v, "po", "Pop-Out", .Secondary, .Some(.Layers), false, .LaunchLiveLogPopout(p.id.clone()))
-                        if (!is_obs) {
-                            tc_kit.btn(mut v, "use", "Use for OBS Chat", .Secondary, .Some(.Check), false, .AssignOverlayChatPreset(p.id.clone()))
-                        }
+                        tc_kit.btn(mut v, "po", "Open Window", .Primary, .Some(.Layers), false, .LaunchLiveLogPopout(p.id.clone()))
+                        tc_kit.btn(mut v, "op", "Open View", .Secondary, .Some(.Play), false, .OpenLiveLogView(p.id.clone()))
                         tc_kit.btn(mut v, "ed", "Edit", .Secondary, .Some(.Sliders), false, .OpenEditLiveLogPreset(i))
                         if (s.live_log_presets.len() > 1u64) {
-                            tc_kit.btn(mut v, "dl", "", .Danger, .Some(.Trash), false, .DeleteLiveLogPreset(i))
+                            tc_kit.btn(mut v, "dl", "Delete", .Danger, .Some(.Trash), false, .DeleteLiveLogPreset(i))
                         }
                     }
-                    v.row("pills", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.badge(mut v, "sm", if (p.session_mode == "latest") { "Latest Session" } else { "All Sessions" }, tc_kit.sky_tint(), tc_kit.sky(), .None, false)
-                        let plbl = if (p.platform.is_empty()) { "All Platforms" } else { tc_kit.platform_label(p.platform) }
-                        tc_kit.badge(mut v, "pl", plbl, tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
-                        if (!p.event_type.is_empty() && p.event_type != "All Types") {
-                            tc_kit.badge(mut v, "et", p.event_type, tc_kit.amber_bg(), tc_kit.amber(), .None, false)
-                        }
-                        if (p.hide_bots) { tc_kit.badge(mut v, "hb", "Hide Bots", tc_kit.green_bg(), tc_kit.green_bright(), .None, false) }
-                        if (p.show_summary) { tc_kit.badge(mut v, "ss", "Summary", tc_kit.inset(), tc_kit.muted(), .None, false) }
-                        if (p.show_chat_input) { tc_kit.badge(mut v, "ci", "Send Chat", tc_kit.sky_tint(), tc_kit.sky(), .None, false) }
-                        if (p.show_stt) { tc_kit.badge(mut v, "st", "STT", tc_kit.sky_tint(), tc_kit.sky(), .None, false) }
-                        if (p.chat_scale > 0) { tc_kit.badge(mut v, "sc", "${p.chat_scale}%", tc_kit.inset(), tc_kit.muted(), .None, false) }
+                }
+            }
+        }
+        tc_kit.divider(mut v, "ll_tips_div")
+        v.text("ll_tips_h", "WORKFLOW TIPS & OBS INTEGRATION", tc_kit.st_accent(mut v))
+        let tip_cols: [ui.GridTrack; 3] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+        tc_kit.well(mut v, "ll_tips_well", .Fill, 10.0) { mut v =>
+            v.grid("ll_tips_g", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }, tip_cols) { mut v =>
+                let b1 = v.style(ui.Style { bg: .Some(tc_kit.sky()), radius: 2.0 })
+                let b2 = v.style(ui.Style { bg: .Some(tc_kit.green_bright()), radius: 2.0 })
+                let b3 = v.style(ui.Style { bg: .Some(tc_kit.amber()), radius: 2.0 })
+                v.col("t1", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.row("h", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.rect("b", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 15.0 }, style: b1 })
+                        v.text("t", "Detached Pop-Out Windows", tc_kit.st_label(mut v))
                     }
+                    v.text("d", "Open any preset as a compact, borderless feed built for OBS docks or a second monitor.", muted_st)
+                }
+                v.col("t2", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.row("h", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.rect("b", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 15.0 }, style: b2 })
+                        v.text("t", "OBS Browser Overlay", tc_kit.st_label(mut v))
+                    }
+                    v.text("d", "Assign any saved view to /overlay/chat inside Settings -> OBS & Overlays.", muted_st)
+                }
+                v.col("t3", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.row("h", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.rect("b", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 15.0 }, style: b3 })
+                        v.text("t", "Independent Chat Zoom", tc_kit.st_label(mut v))
+                    }
+                    v.text("d", "Set custom 50% to 300% text scaling per view without changing the main app.", muted_st)
                 }
             }
         }
     }
 }
 
-fn draw_log_style_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
-    tc_kit.card(mut v, "ls_c", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "ls_h", "Desktop Log Appearance", "Mirror the Live Chat OBS Overlay theme inside TownCrier log views") { mut _v => () }
-        tc_kit.toggle(mut v, "ls_mir", "Mirror OBS Live Chat Overlay Style", s.log_use_chat_overlay_style, .ToggleLogUseChatOverlayStyle)
-        v.text("ls_d", "Customize colors, platform badges, row backgrounds, and event highlights inside Settings -> OBS Overlays.", tc_kit.st_muted(mut v))
-        v.row("ls_br", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            tc_kit.btn(mut v, "ls_go", "Open OBS Overlays Studio", .Primary, .Some(.Layers), false, .SelectSettings(.ObsOverlays))
-        }
-    }
-}
-
 fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
+    let dark_body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(tc_kit.white()) })
     let muted_st = tc_kit.st_muted(mut v)
     let mono_st = tc_kit.st_mono_muted(mut v)
     let trans_st = v.style(ui.Style {
@@ -525,6 +667,14 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         color: .Some(tc_kit.text_secondary())
     })
     let tbl_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(tc_kit.muted()) })
+    let date_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(tc_kit.white()) })
+    let date_bar_st = v.style(ui.Style {
+        bg: .Some(tc_kit.inset())
+        border_w: 1.0
+        border: .Some(tc_kit.border_subtle())
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
 
     let plat_labels = log_platform_labels()
     let et_labels = log_event_type_labels()
@@ -534,111 +684,111 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let use_db_rows = s.is_live && s.log_rows_loaded
 
     let rows: Vec<FeedEntry> = []
-    let row_indices: Vec<u64> = []
     if (use_db_rows) {
-        // SQLite already applied session, date, platform, event_type, outcome, hide_bots, show_stt, paid, and FTS5 filters.
         for i in 0..s.log_rows.len() {
             rows.push(s.log_rows[i].clone())
-            row_indices.push(i)
         }
     } else {
         for i in 0..s.feed.len() {
             let r = s.feed[i]
             if (!feed_entry_matches_log_filter(r, active_filter)) { continue }
             rows.push(r.clone())
-            row_indices.push(i)
         }
     }
 
-    tc_kit.card(mut v, "log_bar", .Fill, .Hug, 6.0, 10.0) { mut v =>
-        // Search, user filter, and actions row
-        v.row("lb_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input_submit(mut v, "log_q", "Trigram search DB (Enter)...", s.log_search, .Fill, { move t => .SetLogSearch(t) }, .SearchLogsDb, .None)
-            tc_kit.text_input_submit(mut v, "log_uq", "Filter user...", s.log_user_query, .Fixed { pt: 165.0 }, { move t => .SetLogUserQuery(t) }, .SearchLogsDb, .None)
-            tc_kit.btn(mut v, "lq_go", "Search DB", .Primary, .Some(.Search), false, .SearchLogsDb)
-            tc_kit.btn(mut v, "lclr", "Clear Filters", .Secondary, .Some(.X), false, .ClearLogFilters)
-            tc_kit.btn(mut v, "lexp", "JSONL", .Secondary, .Some(.FileText), false, .ExportLogsJsonl)
-            tc_kit.btn(mut v, "lprune", "Prune", .Secondary, .Some(.Trash), false, .RequestPruneLogs)
-        }
-        // Platform, Event Type, Outcome, Date, and Show STT filters row
-        v.row("lb_f2", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx) { idx => .PickLogPlatform(idx) }
-            log_filter_stepper(mut v, "let_sel", "Type:", et_labels.view_of(), s.log_event_type_idx) { idx => .PickLogEventType(idx) }
-            log_filter_stepper(mut v, "lout_sel", "Status:", outcome_labels.view_of(), s.log_outcome_idx) { idx => .PickLogOutcome(idx) }
-            log_filter_stepper(mut v, "ldate_sel", "Date:", date_labels.view_of(), s.log_date_preset_idx) { idx => .PickLogDatePreset(idx) }
-            tc_kit.toggle(mut v, "lstt", "Show STT", s.log_show_stt, .ToggleLogShowStt)
-        }
-        // Hide Bots, Show Summary, and Paid filters row
-        v.row("lb_f3", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.toggle(mut v, "lhbot", "Hide Bots", s.log_hide_bots, .ToggleLogHideBots)
-            tc_kit.toggle(mut v, "lsum", "Show Summary", s.log_show_summary, .ToggleLogShowSummary)
-            tc_kit.toggle(mut v, "lpaid", "Paid Only", s.paid_only, .TogglePaidOnly)
-        }
-        // Event Logging & STT settings bar (Go parity)
-        tc_kit.well(mut v, "lb_stt_well", .Fill, 4.0) { mut v =>
-            v.row("lb_stt", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                tc_kit.toggle(mut v, "log_en", "Enable Event Logging", s.log_enabled, .ToggleLogEnabled)
-                tc_kit.toggle(mut v, "log_stt", "Log STT Transcripts", s.log_stt, .ToggleLogStt)
-                tc_kit.toggle(mut v, "log_stt_off", "Log STT When Offline", s.log_stt_when_offline, .ToggleLogSttWhenOffline)
-                tc_kit.toggle(mut v, "log_stt_coal", "Coalesce STT", s.coalesce_stt, .ToggleCoalesceStt)
-                v.space()
-                tc_kit.btn(mut v, "log_stt_cmp", "Compact STT", .Secondary, .Some(.Layers), false, .CompactHistoricalStt)
+    let page_sz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+    let tot_disp = if (use_db_rows || s.log_total_rows > 0) { s.log_total_rows } else { rows.len().to_i64() }
+    let total_pages = if (tot_disp <= 0) { 1 } else { (tot_disp + page_sz - 1) / page_sz }
+    let page_num = (s.log_page_offset / page_sz) + 1
+    let start_n = if (rows.len() == 0u64) { 0 } else { s.log_page_offset + 1 }
+    let end_n = if (rows.len() == 0u64) { 0 } else { s.log_page_offset + rows.len().to_i64() }
+    let range_lbl = if (rows.len() == 0u64) {
+        "No matching events"
+    } else {
+        "Showing ${start_n}-${end_n} of ${tot_disp} matching events"
+    }
+
+    let eff_summary = if (use_db_rows || !alert_summary_is_empty(s.log_summary)) {
+        s.log_summary
+    } else {
+        compute_summary_from_entries(rows.view_of())
+    }
+
+    tc_kit.card(mut v, "log_bar", .Fill, .Hug, 8.0, 10.0) { mut v =>
+        // Compact Row 1: collapsible Filters toggle, range count, page size, pagination
+        v.row("lb_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            let flt_lbl = if (s.log_filters_expanded) { "v Filters" } else { "> Filters" }
+            tc_kit.btn(mut v, "flt_tog", flt_lbl, if (s.log_filters_expanded) { .SubTab } else { .Secondary }, .None, s.log_filters_expanded, .ToggleLogFiltersExpanded)
+            v.text("rng", range_lbl, tc_kit.st_label(mut v))
+            v.space()
+            v.text("hint", "Click any username to moderate", muted_st)
+            v.space()
+            tc_kit.btn(mut v, "psz", "${page_sz} / page", .Secondary, .None, false, .CycleLogPageSize)
+            if (total_pages > 1) {
+                tc_kit.btn(mut v, "lp_prev", "Prev", .Ghost, .Some(.ChevronUp), false, .LogsPrevPage)
+            }
+            v.text("pg", "Page ${page_num} of ${total_pages}", muted_st)
+            if (total_pages > 1) {
+                tc_kit.btn(mut v, "lp_next", "Next", .Ghost, .Some(.ChevronDown), false, .LogsNextPage)
             }
         }
-        v.row("lb_r2", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.slider(mut v, "lret", "Retention: ${s.log_retention_days}d", s.log_retention_days.to_f32(), 1.0, 180.0, 1.0, 180.0) { val => .SetLogRetentionDays(val) }
-            tc_kit.btn(mut v, "l_bk", "Backup DB", .Secondary, .None, false, .BackupEventsDb)
-            tc_kit.text_input(mut v, "l_rst_p", "Restore DB path...", s.db_restore_path, .Fill) { move t => .SetDbRestorePath(t) }
-            tc_kit.btn(mut v, "l_rst", "Restore", .Secondary, .None, false, .RestoreEventsDb)
+        // Compact Row 2: Quick User / ID & Message search + Clear All + Refresh
+        v.row("lb_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("uq_l", "User / ID:", tc_kit.st_label(mut v))
+            tc_kit.text_input_submit(mut v, "log_uq", "Username or user ID...", s.log_user_query, .Fixed { pt: 260.0 }, { move t => .SetLogUserQuery(t) }, .SearchLogsDb, .None)
+            v.text("mq_l", "Message:", tc_kit.st_label(mut v))
+            tc_kit.text_input_submit(mut v, "log_q", "Search message or spoken text...", s.log_search, .Fill, { move t => .SetLogSearch(t) }, .SearchLogsDb, .None)
+            tc_kit.btn(mut v, "lclr", "Clear All", .Secondary, .Some(.X), false, .ClearLogFilters)
+            tc_kit.btn(mut v, "lq_go", "Refresh", .Primary, .Some(.Refresh), false, .SearchLogsDb)
         }
-        v.row("lb_av", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            let mb_s = tc_ws.fmt_f64_1dp(s.avatar_cache_bytes.to_f64() / 1048576.0)
-            v.text("av_st", "Avatar Cache: ${s.avatar_cache_files} file(s) (${mb_s} MB)", muted_st)
-            v.space()
-            tc_kit.btn(mut v, "av_pr", "Prune Stale", .Secondary, .Some(.Refresh), false, .PruneAvatarCache)
-            tc_kit.btn(mut v, "av_cl", "Clear Avatar Cache", .Danger, .Some(.Trash), false, .ClearAvatarCache)
-        }
-    }
-
-    let log_cols: [ui.GridTrack; 6] = [
-        ui.GridTrack.fixed(72.0)
-        ui.GridTrack.fixed(82.0)
-        ui.GridTrack.fixed(185.0)
-        ui.GridTrack.fr(1.0)
-        ui.GridTrack.fixed(136.0)
-        ui.GridTrack.fixed(74.0)
-    ]
-
-    let page_num = (s.log_page_offset / 50) + 1
-    let tot_disp = if (use_db_rows || s.log_total_rows > 0) { s.log_total_rows } else { s.feed.len().to_i64() }
-
-    tc_kit.card(mut v, "log_card", .Fill, .Fill, 8.0, 14.0) { mut v =>
-        let sess_sub = if (s.historical_sessions.len() > 0u64) {
-            "SQLite 3.55 logs/events.db (FTS5 trigram) · ${s.historical_sessions.len()} recorded stream session(s)"
-        } else {
-            "SQLite 3.55 logs/events.db (FTS5 trigram)"
-        }
-        tc_kit.card_header(mut v, "lh_hdr", "Event Logs — Page ${page_num} (${rows.len()} / ${tot_disp} rows)", sess_sub) { mut v =>
-            tc_kit.btn(mut v, "lp_prev", "Prev", .Secondary, .Some(.ChevronUp), false, .LogsPrevPage)
-            tc_kit.btn(mut v, "lp_next", "Next", .Secondary, .Some(.ChevronDown), false, .LogsNextPage)
-        }
-        v.row("sess_strip", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            v.text("sl", "Session:", muted_st)
-            tc_kit.btn(mut v, "sb_all", "All Sessions", .SubTab, .None, s.log_session_id == 0, .PickLogSession(0))
-            if (s.historical_sessions.len() > 0u64) {
-                tc_kit.btn(mut v, "sb_latest", "Latest", .SubTab, .None, s.log_session_id == -1, .PickLogSession(-1))
-                let show_s = std.num.min<u64>(s.historical_sessions.len(), 6u64)
-                for si in 0..show_s {
-                    let sr = s.historical_sessions[si]
-                    let tm_lbl = format_epoch_ms_hms(sr.started_at)
-                    let tag = if (sr.ended_at == 0) { "#${sr.id} · ${tm_lbl} (LIVE)" } else { "#${sr.id} · ${tm_lbl}" }
-                    tc_kit.btn(mut v, "sb_${si}", tag, .SubTab, .None, s.log_session_id == sr.id, .PickLogSession(sr.id))
+        // Collapsible Filter Drawer (collapsed by default for clean Search History view)
+        if (s.log_filters_expanded) {
+            tc_kit.well(mut v, "lb_drawer", .Fill, 8.0) { mut v =>
+                v.row("lb_f2", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx) { idx => .PickLogPlatform(idx) }
+                    log_filter_stepper(mut v, "let_sel", "Type:", et_labels.view_of(), s.log_event_type_idx) { idx => .PickLogEventType(idx) }
+                    log_filter_stepper(mut v, "lout_sel", "Status:", outcome_labels.view_of(), s.log_outcome_idx) { idx => .PickLogOutcome(idx) }
+                    log_filter_stepper(mut v, "ldate_sel", "Date:", date_labels.view_of(), s.log_date_preset_idx) { idx => .PickLogDatePreset(idx) }
+                }
+                v.row("lb_f3", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.toggle(mut v, "lhbot", "Hide Bots", s.log_hide_bots, .ToggleLogHideBots)
+                    tc_kit.toggle(mut v, "lstt", "Show STT", s.log_show_stt, .ToggleLogShowStt)
+                    tc_kit.toggle(mut v, "lpaid", "Paid Only", s.paid_only, .TogglePaidOnly)
+                    tc_kit.toggle(mut v, "lsum", "Show Summary", s.log_show_summary, .ToggleLogShowSummary)
+                    v.space()
+                    tc_kit.btn(mut v, "lexp", "Export JSONL", .Secondary, .Some(.FileText), false, .ExportLogsJsonl)
+                }
+                v.row("sess_strip", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    v.text("sl", "Session:", muted_st)
+                    tc_kit.btn(mut v, "sb_all", "All Sessions", .SubTab, .None, s.log_session_id == 0, .PickLogSession(0))
+                    if (s.historical_sessions.len() > 0u64) {
+                        tc_kit.btn(mut v, "sb_latest", "Latest", .SubTab, .None, s.log_session_id == -1, .PickLogSession(-1))
+                        let show_s = std.num.min<u64>(s.historical_sessions.len(), 6u64)
+                        for si in 0..show_s {
+                            let sr = s.historical_sessions[si]
+                            let tm_lbl = format_epoch_ms_hms(sr.started_at)
+                            let tag = if (sr.ended_at == 0) { "#${sr.id} · ${tm_lbl} (LIVE)" } else { "#${sr.id} · ${tm_lbl}" }
+                            tc_kit.btn(mut v, "sb_${si}", tag, .SubTab, .None, s.log_session_id == sr.id, .PickLogSession(sr.id))
+                        }
+                    }
                 }
             }
         }
-        if (s.log_show_summary) {
-            draw_alert_summary_bar("log_sum_bar", s.log_summary, mut v)
-        }
+    }
+
+    if (s.log_show_summary && !alert_summary_is_empty(eff_summary)) {
+        draw_alert_summary_bar("log_sum_bar", eff_summary, mut v)
+    }
+
+    let log_cols: [ui.GridTrack; 5] = [
+        ui.GridTrack.fixed(76.0)
+        ui.GridTrack.fixed(86.0)
+        ui.GridTrack.fixed(220.0)
+        ui.GridTrack.fr(1.0)
+        ui.GridTrack.fixed(108.0)
+    ]
+
+    tc_kit.card(mut v, "log_card", .Fill, .Fill, 6.0, 12.0) { mut v =>
         if (rows.len() == 0u64) {
             tc_kit.empty_state(
                 mut v,
@@ -653,29 +803,35 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 v.text("c2", "Service", tbl_hdr_st)
                 v.text("c3", "User", tbl_hdr_st)
                 v.text("c4", "Message", tbl_hdr_st)
-                v.text("c5", "Status", tbl_hdr_st)
-                v.text("c6", "Action", tbl_hdr_st)
+                v.text("c5", "TTS Status", tbl_hdr_st)
             }
             tc_kit.divider(mut v, "lg_div")
             let paid_st = v.style(ui.Style {
                 bg: .Some(tc_kit.paid_row())
                 border_w: 1.0
-                border: .Some(tc_kit.paid_border().with_alpha(0.55))
+                border: .Some(tc_kit.paid_border().with_alpha(0.70))
                 radius: 6.0
-                pad: ui.Insets.xy(10.0, 5.0)
+                pad: ui.Insets.xy(10.0, 6.0)
             })
             let norm_st = v.style(ui.Style {
                 bg: .Some(tc_kit.surface())
                 border_w: 1.0
                 border: .Some(tc_kit.border_subtle())
                 radius: 6.0
-                pad: ui.Insets.xy(10.0, 5.0)
+                pad: ui.Insets.xy(10.0, 6.0)
             })
             let max_show = std.num.min<u64>(rows.len(), 100u64)
+            let last_day: i64 = 0
             v.scroll("log_sc", ui.Box.col(3.0).with_w(.Fill).with_h(.Fill)) { mut v =>
                 for i in 0..max_show {
                     let r = rows[i]
-                    let orig_idx = row_indices[i]
+                    let cur_day = format_date_key(r.ts_ms)
+                    if (cur_day > 0 && cur_day != last_day) {
+                        last_day = cur_day
+                        v.row("dh_${i}", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_style(date_bar_st)) { mut v =>
+                            v.text("dt", format_date_heading(r.ts_ms), date_hdr_st)
+                        }
+                    }
                     let is_stt = is_stt_log_entry(r)
                     let eff_plat = if (is_stt) { "stt" } else { r.platform }
                     let rst = if (r.is_paid) { paid_st } else { norm_st }
@@ -687,10 +843,20 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         if (is_stt) {
                             v.row("usr_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut _v => () }
                         } else {
-                            tc_kit.link(mut v, "usr", r.user, .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
+                            tc_kit.link(mut v, "usr", truncate_username(r.user, 25u64), .OpenModViewerModal { event_id: r.id.clone(), platform: r.platform.clone(), user: r.user.clone(), user_id: r.user_id.clone() })
                         }
                         v.col("msg_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                            v.text("msg", r.text, body_st)
+                            v.row("msg_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                if (!is_stt && !r.badge.trim().is_empty()) {
+                                    let (bbg, bfg, bbd) = if (r.is_paid) {
+                                        (tc_kit.inset(), tc_kit.green_bright(), Option.Some(tc_kit.paid_border()))
+                                    } else {
+                                        (tc_kit.inset(), tc_kit.sky(), Option.Some(tc_kit.border_strong()))
+                                    }
+                                    tc_kit.badge(mut v, "bd", r.badge.trim(), bbg, bfg, bbd, false)
+                                }
+                                v.text("msg", r.text, if (r.is_paid) { dark_body_st } else { body_st })
+                            }
                             let tr = r.translated_text.trim()
                             if (!tr.is_empty()) {
                                 v.row("tr_r", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -699,20 +865,8 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                 }
                             }
                         }
-                        v.row("st_c", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            if (is_stt) {
-                                let stt_det = if (!r.outcome_detail.trim().is_empty()) { r.outcome_detail.trim() } else { "STT" }
-                                v.text("st", stt_det, muted_st)
-                            } else if (r.moderated || r.status == "Moderated") {
-                                tc_kit.badge(mut v, "modb", "MOD", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
-                            } else if (r.held_for_review || r.status == "Held") {
-                                tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
-                            } else {
-                                v.text("st", format_log_outcome_label(r.status), muted_st)
-                            }
-                        }
-                        v.row("rd_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
-                            tc_kit.btn(mut v, "red", "Redact", .Ghost, .None, false, .RedactLogRow(orig_idx))
+                        v.row("st_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+                            draw_tts_status_cell(mut v, "st", r.status, r.moderated, r.held_for_review, r.outcome_detail, is_stt, false)
                         }
                     }
                 }
@@ -845,26 +999,22 @@ test "logs search/settings controls, live logs stt rendering, and viewers empty 
 
     let root = ui.key("root")
     let bar = root.child("log_bar")
-    let stt_bar = bar.child("lb_stt_well").child("lb_stt")
+    let top_bar = bar.child("lb_top")
 
-    // Toggle settings bar controls
-    w.input_with(mut s, .Activate { id: stt_bar.child("log_en") }, draw_logs_test_root, on_logs_test_msg)
-    assert !s.log_enabled
-    w.input_with(mut s, .Activate { id: stt_bar.child("log_stt") }, draw_logs_test_root, on_logs_test_msg)
-    assert !s.log_stt
-    w.input_with(mut s, .Activate { id: stt_bar.child("log_stt_off") }, draw_logs_test_root, on_logs_test_msg)
-    assert s.log_stt_when_offline
-    w.input_with(mut s, .Activate { id: stt_bar.child("log_stt_coal") }, draw_logs_test_root, on_logs_test_msg)
-    assert !s.coalesce_stt
-    s.pending_cmds.clear()
-    w.input_with(mut s, .Activate { id: stt_bar.child("log_stt_cmp") }, draw_logs_test_root, on_logs_test_msg)
-    let saw_compact = false
-    for c in s.pending_cmds { if (c is .CompactHistoricalStt) { saw_compact = true } }
-    assert saw_compact
+    // Filters drawer starts collapsed; expand it and toggle page size
+    assert !s.log_filters_expanded
+    w.input_with(mut s, .Activate { id: top_bar.child("flt_tog") }, draw_logs_test_root, on_logs_test_msg)
+    assert s.log_filters_expanded
+    w.input_with(mut s, .Activate { id: top_bar.child("psz") }, draw_logs_test_root, on_logs_test_msg)
+    assert s.log_page_size == 100
 
-    // Toggle filter controls & Clear Filters
-    let f2 = bar.child("lb_f2")
-    w.input_with(mut s, .Activate { id: f2.child("lstt") }, draw_logs_test_root, on_logs_test_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_logs_test_root)
+    let drawer = bar.child("lb_drawer")
+    let f2 = drawer.child("lb_f2")
+    let f3 = drawer.child("lb_f3")
+
+    // Toggle filter controls inside drawer & Clear All
+    w.input_with(mut s, .Activate { id: f3.child("lstt") }, draw_logs_test_root, on_logs_test_msg)
     assert !s.log_show_stt
     w.input_with(mut s, .Activate { id: f2.child("let_sel").child("next") }, draw_logs_test_root, on_logs_test_msg)
     assert s.log_event_type_idx == 1u64
@@ -873,13 +1023,18 @@ test "logs search/settings controls, live logs stt rendering, and viewers empty 
     w.input_with(mut s, .Activate { id: bar.child("lb_r").child("lclr") }, draw_logs_test_root, on_logs_test_msg)
     assert s.log_event_type_idx == 0u64 && s.log_outcome_idx == 0u64 && !s.log_show_stt
 
-    // Live Logs active view renders STT + translated rows & empty state
+    // Live Views active view renders STT + translated rows & empty state
     s.logs_sub_tab = 0u64
     s.live_log_presets[0].show_stt = true
     s.active_live_log_id = s.live_log_presets[0].id.clone()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_logs_test_root)
     s.feed = []
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_logs_test_root)
+
+    // Date heading & username truncation helpers
+    assert format_date_heading(1773585710000) == "Sunday, March 15, 2026"
+    assert truncate_username("ShortName", 20u64) == "ShortName"
+    assert truncate_username("VeryLongChatterNameThatShouldTruncate", 12u64).ends_with("…")
 
     // Viewers empty state renders cleanly
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_viewers_test_root)

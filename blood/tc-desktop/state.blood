@@ -19,7 +19,7 @@ pub fn PrimaryTab.label(t: PrimaryTab) -> str {
         .Dashboard => "Dashboard"
         .Bot => "Bot"
         .Viewers => "Viewers"
-        .Logs => "Logs"
+        .Logs => "Chat Views"
         .Settings => "Settings"
     }
 }
@@ -95,7 +95,7 @@ pub fn SettingsSection.label(s: SettingsSection) -> str {
         .RulesSafety => "Rules & Safety"
         .Translation => "Translation"
         .ObsOverlays => "OBS & Overlays"
-        .LogsBackups => "Logs & Backups"
+        .LogsBackups => "History & Backups"
         .RemoteProcessing => "Remote Processing"
         .Plugins => "Plugins"
         .Twitch => "Twitch"
@@ -671,6 +671,10 @@ pub enum DesktopMsg {
     SetColorPickerRgb { ch: str, val: f32 }
     SetColorPickerOpacity(f32)
     SelectLogsSubTab(u64)
+    ToggleLogFiltersExpanded
+    CycleLogPageSize
+    SelectSettingsLogsSubTab(u64)
+    RedactModTargetEvent
     OpenLiveLogView(str)
     CloseLiveLogView
     LaunchLiveLogPopout(str)
@@ -1279,6 +1283,9 @@ pub struct DesktopState {
     pub log_session_id: i64 = 0
     pub log_hide_bots: bool = false
     pub log_show_summary: bool = true
+    pub log_filters_expanded: bool = false
+    pub log_page_size: i64 = 50
+    pub settings_logs_sub_tab: u64 = 0u64
     pub log_date_preset_idx: u64 = 0u64
     pub log_search_debounce_ticks: i64 = 0
     pub live_log_rows: Vec<FeedEntry> = []
@@ -1782,6 +1789,8 @@ pub fn feed_entry_to_overlay_item(r: FeedEntry) -> tc_ws.OverlayFeedItem {
         user_color: r.user_color.clone()
         held_for_review: r.held_for_review || st_low == "held"
         moderated: r.moderated || st_low == "moderated"
+        badge: r.badge.clone()
+        ts_ms: r.ts_ms
     }
 }
 
@@ -4720,7 +4729,8 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 s.log_search_debounce_ticks -= 1
                 if (s.log_search_debounce_ticks == 0) {
                     s.log_page_offset = 0
-                    emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+                    let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+                    emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
                 }
             }
             if (s.speech_in_flight) {
@@ -5045,12 +5055,14 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             let max_n = log_platform_labels().len()
             s.log_plat_idx = if (max_n > 0u64) { i % max_n } else { 0u64 }
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         .TogglePaidOnly => {
             s.paid_only = !s.paid_only
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         .ExportLogsJsonl => emit_cmd(mut s, .ExportLogsJsonl)
         .PruneOldLogs => emit_cmd(mut s, .PruneOldLogs(500))
@@ -6245,20 +6257,23 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ExportStreamDeckZip => emit_cmd(mut s, .ExportStreamDeckZip { port: s.server_port })
         .SearchLogsDb => {
             s.log_page_offset = 0
-            let f = build_active_log_query_filter(s, 50, 0)
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            let f = build_active_log_query_filter(s, psz, 0)
             emit_cmd(mut s, .QueryLogsFiltered(f))
         }
         .LogsPrevPage => {
-            let next_off = if (s.log_page_offset >= 50) { s.log_page_offset - 50 } else { 0 }
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            let next_off = if (s.log_page_offset >= psz) { s.log_page_offset - psz } else { 0 }
             s.log_page_offset = next_off
-            let f = build_active_log_query_filter(s, 50, next_off)
+            let f = build_active_log_query_filter(s, psz, next_off)
             emit_cmd(mut s, .QueryLogsFiltered(f))
         }
         .LogsNextPage => {
-            let next_off = s.log_page_offset + 50
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            let next_off = s.log_page_offset + psz
             if (s.log_total_rows == 0 || next_off < s.log_total_rows) {
                 s.log_page_offset = next_off
-                let f = build_active_log_query_filter(s, 50, next_off)
+                let f = build_active_log_query_filter(s, psz, next_off)
                 emit_cmd(mut s, .QueryLogsFiltered(f))
             }
         }
@@ -6665,10 +6680,54 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
         }
         .SelectLogsSubTab(idx) => {
-            s.logs_sub_tab = idx % 3u64
+            s.logs_sub_tab = idx % 2u64
             if (s.logs_sub_tab != 0u64) { s.active_live_log_id = "" }
             if (s.logs_sub_tab == 1u64) {
-                emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, s.log_page_offset)))
+                let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+                emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, s.log_page_offset)))
+            }
+        }
+        .ToggleLogFiltersExpanded => {
+            s.log_filters_expanded = !s.log_filters_expanded
+        }
+        .CycleLogPageSize => {
+            let next_sz: i64 = if (s.log_page_size == 50) { 100 } else if (s.log_page_size == 100) { 25 } else { 50 }
+            s.log_page_size = next_sz
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, next_sz, 0)))
+        }
+        .SelectSettingsLogsSubTab(idx) => {
+            s.settings_logs_sub_tab = idx % 2u64
+        }
+        .RedactModTargetEvent => {
+            let eid = s.mod_target_event_id.clone()
+            if (!eid.is_empty()) {
+                let mp = if (s.mod_target_platform.is_empty()) { "twitch" } else { s.mod_target_platform.clone() }
+                s.session.moderation.record_deleted_message(mp, eid.clone())
+                for fi in 0..s.feed.len() {
+                    if (s.feed[fi].id == eid) {
+                        s.feed[fi].text = "[deleted]"
+                        s.feed[fi].moderated = true
+                        s.feed[fi].status = "Moderated"
+                    }
+                }
+                for li in 0..s.log_rows.len() {
+                    if (s.log_rows[li].id == eid) {
+                        s.log_rows[li].text = "[deleted]"
+                        s.log_rows[li].moderated = true
+                        s.log_rows[li].status = "Moderated"
+                    }
+                }
+                for ll in 0..s.live_log_rows.len() {
+                    if (s.live_log_rows[ll].id == eid) {
+                        s.live_log_rows[ll].text = "[deleted]"
+                        s.live_log_rows[ll].moderated = true
+                        s.live_log_rows[ll].status = "Moderated"
+                    }
+                }
+                emit_cmd(mut s, .RedactEvent(eid))
+                s.editing_viewer_idx = .None
+                toast(mut s, "Redacted event in SQLite.", false)
             }
         }
         .OpenLiveLogView(pid) => {
@@ -6693,7 +6752,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.llp_edit_id = ""
             s.llp_dd_open = ""
             s.llp_draft = tc_ws.LiveLogPreset {
-                name: "New Live Log"
+                name: "New Chat View"
                 session_mode: "latest"
                 show_summary: true
             }
@@ -6973,19 +7032,22 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ToggleLogShowStt => {
             s.log_show_stt = !s.log_show_stt
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         .PickLogEventType(i) => {
             let max_n = log_event_type_labels().len()
             s.log_event_type_idx = if (max_n > 0u64) { i % max_n } else { 0u64 }
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         .PickLogOutcome(i) => {
             let max_n = log_outcome_labels().len()
             s.log_outcome_idx = if (max_n > 0u64) { i % max_n } else { 0u64 }
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         .SetLogUserQuery(q) => {
             s.log_user_query = q
@@ -7009,17 +7071,20 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.log_date_preset_idx = 0u64
             s.log_search_debounce_ticks = 0
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         .PickLogSession(sid) => {
             s.log_session_id = sid
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         .ToggleLogHideBots => {
             s.log_hide_bots = !s.log_hide_bots
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         .ToggleLogShowSummary => {
             s.log_show_summary = !s.log_show_summary
@@ -7028,7 +7093,8 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             let max_n = log_date_preset_labels().len()
             s.log_date_preset_idx = if (max_n > 0u64) { i % max_n } else { 0u64 }
             s.log_page_offset = 0
-            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+            let psz = if (s.log_page_size > 0) { s.log_page_size } else { 50 }
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, psz, 0)))
         }
         // Wave 3A: Signed Curated Plugin Catalog & Plugin Main Tabs
         .OpenCuratedBrowser => {
