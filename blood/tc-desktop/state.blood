@@ -396,18 +396,23 @@ pub enum DesktopMsg {
     ToggleTransUseDeepl
     ToggleTransUseGoogle
     ToggleTransUseLibre
+    ToggleTransUseMyMemory
     SetTransOllamaUrl(str)
     SetTransOllamaModel(str)
     SetTransLibreUrl(str)
+    SetTransMyMemoryEmail(str)
     SetDeeplApiKey(str)
     SetGoogleApiKey(str)
     SetLibreApiKey(str)
+    SetMyMemoryApiKey(str)
     ToggleRevealDeeplKey
     ToggleRevealGoogleKey
     ToggleRevealLibreKey
+    ToggleRevealMyMemoryKey
     ClearDeeplApiKey
     ClearGoogleApiKey
     ClearLibreApiKey
+    ClearMyMemoryApiKey
     SetNewBlockedWord(str)
     AddBlockedWord
     SetNewCustomBot(str)
@@ -803,12 +808,16 @@ pub struct DesktopState {
     pub trans_use_deepl: bool = false
     pub trans_use_google: bool = false
     pub trans_use_libre: bool = false
+    pub trans_use_mymemory: bool = true
+    pub trans_mymemory_email: str = ""
     pub deepl_api_key: str = ""
     pub google_api_key: str = ""
     pub libre_api_key: str = ""
+    pub mymemory_api_key: str = ""
     pub reveal_deepl_key: bool = false
     pub reveal_google_key: bool = false
     pub reveal_libre_key: bool = false
+    pub reveal_mymemory_key: bool = false
     pub stt_status_state: str = "idle"
     pub stt_status_detail: str = "Idle (enable mic to listen)"
     pub stt_status_is_err: bool = false
@@ -1066,7 +1075,7 @@ pub fn settings_section_matches_query(sec: SettingsSection, q_raw: str) -> bool 
         .TtsBlender => "tts voice blender kokoro supertonic kitten piper favorites custom blend pitch speed download"
         .AudioSpatial => "audio devices sink speaker mic microphone duck ducking gate threshold dbfs release vu preset"
         .SpeechSubtitles => "speech subtitles whisper stt silero vad vulkan gpu cpu fallback transcript vocab language"
-        .Translation => "translation translate ollama deepl google libretranslate cache detect language"
+        .Translation => "translation translate ollama deepl google libretranslate mymemory cache detect language"
         .ObsOverlays => "obs overlays browser chat subtitles tts unified now speaking css token bearer api stream deck"
         .Plugins => "plugins wasm tcrp native sha256 trust ui.proto kv sqlite csharp roslyn sidecar"
         .RemoteBackups => "remote lan gpu worker backup zip streamdeck sdplugin config json"
@@ -1414,9 +1423,12 @@ pub fn emit_translate_providers(mut s: DesktopState) {
         use_deepl: s.trans_use_deepl
         use_google: s.trans_use_google
         use_libre: s.trans_use_libre
+        use_mymemory: s.trans_use_mymemory
         deepl_key: s.deepl_api_key.clone()
         google_key: s.google_api_key.clone()
         libre_key: s.libre_api_key.clone()
+        mymemory_email: s.trans_mymemory_email.clone()
+        mymemory_key: s.mymemory_api_key.clone()
     })
 }
 
@@ -1636,6 +1648,8 @@ pub fn DesktopState.live_init(
     s.trans_use_deepl = cfg.trans_use_deepl
     s.trans_use_google = cfg.trans_use_google
     s.trans_use_libre = cfg.trans_use_libre
+    s.trans_use_mymemory = cfg.trans_use_mymemory
+    s.trans_mymemory_email = cfg.trans_mymemory_email.clone()
     s.obs_host = cfg.obs_host.clone()
     s.obs_port = cfg.obs_port
     s.obs_port_text = "${cfg.obs_port}"
@@ -1865,6 +1879,8 @@ pub fn build_persisted_cfg(s: DesktopState) -> DesktopPersistedConfig {
         trans_use_deepl: s.trans_use_deepl
         trans_use_google: s.trans_use_google
         trans_use_libre: s.trans_use_libre
+        trans_use_mymemory: s.trans_use_mymemory
+        trans_mymemory_email: s.trans_mymemory_email.clone()
         twitch_channel: tw_ch
         twitch_username: tw_u
         twitch_oauth: ""
@@ -4141,9 +4157,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ToggleTransUseDeepl => { s.trans_use_deepl = !s.trans_use_deepl; emit_translate_providers(mut s); mark_dirty(mut s) }
         .ToggleTransUseGoogle => { s.trans_use_google = !s.trans_use_google; emit_translate_providers(mut s); mark_dirty(mut s) }
         .ToggleTransUseLibre => { s.trans_use_libre = !s.trans_use_libre; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .ToggleTransUseMyMemory => { s.trans_use_mymemory = !s.trans_use_mymemory; emit_translate_providers(mut s); mark_dirty(mut s) }
         .SetTransOllamaUrl(u) => { s.trans_ollama_url = u; emit_translate_providers(mut s); mark_dirty(mut s) }
         .SetTransOllamaModel(m) => { s.trans_ollama_model = m; emit_translate_providers(mut s); mark_dirty(mut s) }
         .SetTransLibreUrl(u) => { s.trans_libre_url = u; emit_translate_providers(mut s); mark_dirty(mut s) }
+        .SetTransMyMemoryEmail(e) => { s.trans_mymemory_email = e; emit_translate_providers(mut s); mark_dirty(mut s) }
         .SetDeeplApiKey(k) => {
             s.deepl_api_key = k.clone()
             if (!k.is_empty()) { s.reveal_deepl_key = true }
@@ -4162,12 +4180,20 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_LIBRE_API_KEY, value: k })
             emit_translate_providers(mut s)
         }
+        .SetMyMemoryApiKey(k) => {
+            s.mymemory_api_key = k.clone()
+            if (!k.is_empty()) { s.reveal_mymemory_key = true }
+            emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_MYMEMORY_API_KEY, value: k })
+            emit_translate_providers(mut s)
+        }
         .ToggleRevealDeeplKey => s.reveal_deepl_key = !s.reveal_deepl_key
         .ToggleRevealGoogleKey => s.reveal_google_key = !s.reveal_google_key
         .ToggleRevealLibreKey => s.reveal_libre_key = !s.reveal_libre_key
+        .ToggleRevealMyMemoryKey => s.reveal_mymemory_key = !s.reveal_mymemory_key
         .ClearDeeplApiKey => { s.deepl_api_key = ""; s.reveal_deepl_key = false; emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_DEEPL_API_KEY, value: "" }); emit_translate_providers(mut s) }
         .ClearGoogleApiKey => { s.google_api_key = ""; s.reveal_google_key = false; emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_GOOGLE_API_KEY, value: "" }); emit_translate_providers(mut s) }
         .ClearLibreApiKey => { s.libre_api_key = ""; s.reveal_libre_key = false; emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_LIBRE_API_KEY, value: "" }); emit_translate_providers(mut s) }
+        .ClearMyMemoryApiKey => { s.mymemory_api_key = ""; s.reveal_mymemory_key = false; emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_MYMEMORY_API_KEY, value: "" }); emit_translate_providers(mut s) }
         .SetNewBlockedWord(w) => s.new_blocked_word = w
         .AddBlockedWord => {
             let w = s.new_blocked_word.trim()

@@ -1,7 +1,9 @@
 namespace tc_platforms
 
-// Live Twitch IRC-over-TLS client using OS-native tc_tls (TLS 1.2 + 1.3):
-// - Linux: OpenSSL 3 (libssl.so.3) with CA + hostname verification
+// Live Twitch IRC-over-TLS client using isolated OS-native `tc_tls12.Tls12Stream`
+// (TLS 1.2 + 1.3 fallback; `irc.chat.twitch.tv:6697` requires TLS 1.2 while upstream
+// Blood `tls.awslc` currently supports TLS 1.3 only):
+// - Linux: OpenSSL 3 (libssl.so.3) with system CA + hostname verification
 // - Windows: Schannel (secur32 + crypt32 + ws2_32) with Windows CertStore verification
 // Supports anonymous read-only (justinfan), authenticated OAuth chat read/write,
 // and exponential backoff auto-reconnect (1s -> 30s).
@@ -52,14 +54,14 @@ fn run_twitch_session_once(
     out_rx: std.sync.Channel<str>,
     on_status: (bool, str) -> (),
     on_event: tc_chat.Event -> (),
-) -> bool needs { tc_tls.TlsSys } {
+) -> bool needs { tc_tls12.Tls12Sys } {
     let ch = normalize_twitch_channel(cfg.channel)
     if (ch.is_empty()) {
         on_status(false, "Twitch channel is empty")
         return false
     }
     on_status(false, "Connecting TLS ${cfg.host}:${cfg.port} (#${ch})...")
-    let stream_res = tc_tls.TlsStream.connect(cfg.host, cfg.port, 8000)
+    let stream_res = tc_tls12.Tls12Stream.connect(cfg.host, cfg.port, 8000)
     let stream = match (stream_res) {
         .Ok(s) => s
         .Err(err) => {
@@ -72,7 +74,7 @@ fn run_twitch_session_once(
     let login_lines = build_twitch_login_lines(cfg)
     for line in login_lines {
         if (!stream.write_str("${line}\r\n")) {
-            on_status(false, "Twitch login write failed: ${tc_tls.last_error_str()}")
+            on_status(false, "Twitch login write failed: ${tc_tls12.last_error_str()}")
             return false
         }
     }
@@ -101,7 +103,7 @@ fn run_twitch_session_once(
             .Data(chunk) => {
                 pending.push(chunk)
                 loop {
-                    let nl_opt: Option<u64> = try { .Some(pending.find("\n")?) } catch { _ => .None }
+                    let nl_opt: Option<u64> = try { .Some(pending.find("\n")?) } catch { NotFound { .. } => .None }
                     let .Some(nl) = nl_opt else { break }
                     let raw_line = pending[0..nl].clone()
                     pending = if (nl + 1 < pending.len()) { pending[nl + 1..pending.len()].clone() } else { "" }
@@ -155,7 +157,7 @@ pub fn run_twitch_live(
     out_rx: std.sync.Channel<str>,
     on_status: (bool, str) -> (),
     on_event: tc_chat.Event -> (),
-) needs { tc_tls.TlsSys } {
+) needs { tc_tls12.Tls12Sys } {
     let never_stop = std.sync.Atomic.new(false)
     let _ = run_twitch_session_once(cfg, stop_flag, never_stop, out_rx, on_status, on_event)
 }
@@ -168,7 +170,7 @@ pub fn run_twitch_live_supervised(
     out_rx: std.sync.Channel<str>,
     on_status: (bool, str) -> (),
     on_event: tc_chat.Event -> (),
-) needs { tc_tls.TlsSys, std.sys.Clock } {
+) needs { tc_tls12.Tls12Sys, std.sys.Clock } {
     let sup = BackoffSupervisor.new(1000u64, 30000u64)
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
         let had = run_twitch_session_once(cfg, stop_flag, global_stop, out_rx, on_status, on_event)

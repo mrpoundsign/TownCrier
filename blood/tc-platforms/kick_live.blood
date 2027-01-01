@@ -1,6 +1,9 @@
 namespace tc_platforms
 
-// Live Kick Pusher WebSocket connector using OS-native tc_tls (TLS 1.2 + 1.3):
+// Live Kick Pusher WebSocket connector using isolated OS-native `tc_tls12.Tls12WsClient`
+// (TLS 1.2 + 1.3 fallback; `ws-us2.pusher.com:443` requires TLS 1.2 while upstream Blood
+// `tls.awslc` currently supports TLS 1.3 only), while Kick REST lookups remain on pure-Blood
+// `http.Client` (`tc_tls.https_request` + `tls.awslc`):
 //   wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=8.4.0-rc2&flash=false
 // Supports slug, https://kick.com/<slug>, slug#chatroom_id, or numeric chatroom ID.
 // Includes exponential backoff auto-reconnect (1s -> 30s) and emote/sub/gift/raid parsing.
@@ -47,29 +50,16 @@ pub fn normalize_kick_channel(raw: str) -> (str, i64) {
     (std.text.ascii_lower_str(s), 0)
 }
 
-pub fn resolve_kick_chatroom_id(api_base: str, slug: str) -> i64 needs { http.Client, tc_tls.TlsSys } {
-    let url = "${api_base}/api/v2/channels/${slug}"
-    let raw_bytes: Vec<u8> = if (url.starts_with("https://")) {
-        match (tc_tls.https_request("GET", url, "", "", 8000)) {
-            .Ok(resp) => {
-                if (resp.status >= 200 && resp.status < 300) {
-                    std.bytes.of_str(resp.body)
-                } else {
-                    return 0
-                }
-            }
-            .Err(_) => return 0
-        }
-    } else {
-        let resp = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return 0 }
-        let ok = resp.filter_status_ok() catch { _ => return 0 }
-        let b = ok.bytes()
-        let out: Vec<u8> = Vec.with_capacity(b.len())
-        for x in b { out.push(x) }
-        out
-    }
-    let cur = std.json.Cursor.new(raw_bytes.view_of())
-    let id_opt: Option<u64> = try { .Some(cur.field("chatroom")?.field("id")?.as_u64()?) } catch { _ => .None }
+pub fn resolve_kick_chatroom_id(api_base: str, slug: str) -> i64 needs { http.Client } {
+    let base = trim_trailing_slash(api_base)
+    if (base.is_empty()) { base = "https://kick.com" }
+    let clean_slug = slug.trim()
+    if (clean_slug.is_empty()) { return 0 }
+    let url = "${base}/api/v2/channels/${form_encode(clean_slug)}"
+    let body = kick_http_get_body(url, "")
+    if (body.is_empty()) { return 0 }
+    let cur = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let id_opt: Option<u64> = try { .Some(cur.field("chatroom")?.field("id")?.as_u64()?) } catch { std.json.Bad { .. } => .None }
     if (id_opt is .Some(n)) { n.to_i64() } else { 0 }
 }
 
@@ -138,7 +128,7 @@ pub fn build_kick_channel_user_url(api_base: str, channel_slug: str, username: s
     "${base}/api/v2/channels/${form_encode(slug)}/users/${form_encode(clean_u)}"
 }
 
-fn kick_http_get_body(url: str, extra_headers: str) -> str needs { http.Client, tc_tls.TlsSys } {
+fn kick_http_get_body(url: str, extra_headers: str) -> str needs { http.Client } {
     if (url.is_empty()) { return "" }
     if (url.starts_with("https://")) {
         match (tc_tls.https_request("GET", url, extra_headers, "", 8000)) {
@@ -150,13 +140,22 @@ fn kick_http_get_body(url: str, extra_headers: str) -> str needs { http.Client, 
             .Err(_) => ""
         }
     } else {
-        let resp = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return "" }
-        let ok = resp.filter_status_ok() catch { _ => return "" }
-        ok.text() catch { _ => "" }
+        let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+            connect_ms: 8000u64
+            headers_ms: 8000u64
+            total_ms: 8000u64
+            idle_ms: 8000u64
+        })
+        let body_opt: Option<str> = try {
+            let resp = http.Client.execute(req)?
+            let ok = resp.filter_status_ok()?
+            ok.text()?
+        }
+        body_opt ?? ""
     }
 }
 
-pub fn resolve_kick_user_avatar(api_base: str, slug: str) -> str needs { http.Client, tc_tls.TlsSys } {
+pub fn resolve_kick_user_avatar(api_base: str, slug: str) -> str needs { http.Client } {
     let base = trim_trailing_slash(api_base)
     if (base.is_empty()) { base = "https://kick.com" }
     let (clean_slug, _) = normalize_kick_channel(slug)
@@ -169,7 +168,7 @@ pub fn resolve_kick_user_avatar(api_base: str, slug: str) -> str needs { http.Cl
 
 /// Resolves any Kick viewer's avatar URL via `/api/v2/channels/<channel_slug>/users/<username>`,
 /// falling back to the broadcaster channel endpoint only when `username == channel_slug`.
-pub fn resolve_kick_viewer_avatar(api_base: str, channel_slug: str, username: str) -> str needs { http.Client, tc_tls.TlsSys } {
+pub fn resolve_kick_viewer_avatar(api_base: str, channel_slug: str, username: str) -> str needs { http.Client } {
     let (clean_slug, _) = normalize_kick_channel(channel_slug)
     let clean_u = std.text.ascii_lower_str(username.trim())
     while (clean_u.starts_with("@")) {
@@ -199,7 +198,7 @@ pub fn resolve_kick_avatar_by_user_id(
     api_base: str,
     channel_slug: str,
     username: str,
-) -> str needs { http.Client, tc_tls.TlsSys } {
+) -> str needs { http.Client } {
     let cid = user_id.trim()
     let tok = clean_bearer(oauth_token)
     if (!cid.is_empty() && !tok.is_empty()) {
@@ -358,7 +357,7 @@ fn run_kick_session_once(
     global_stop: std.sync.Atomic<bool>,
     on_status: (bool, str) -> (),
     on_event: tc_chat.Event -> (),
-) -> bool needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
+) -> bool needs { tc_tls12.Tls12Sys, http.Client, std.sys.Clock } {
     let (slug, chatroom_id) = normalize_kick_channel(cfg.channel)
     if (slug.is_empty()) {
         on_status(false, "Kick channel is empty")
@@ -373,7 +372,7 @@ fn run_kick_session_once(
         return false
     }
     on_status(false, "Connecting Kick TLS #${slug} (${chatroom_id})...")
-    let ws = match (tc_tls.TlsWsClient.connect(cfg.pusher_ws_url, [], 8000)) {
+    let ws = match (tc_tls12.Tls12WsClient.connect(cfg.pusher_ws_url, [], 8000)) {
         .Ok(c) => c
         .Err(err) => {
             on_status(false, "Kick TLS WS connect failed: ${err}")
@@ -424,7 +423,7 @@ pub fn run_kick_live(
     global_stop: std.sync.Atomic<bool>,
     on_status: (bool, str) -> (),
     on_event: tc_chat.Event -> (),
-) needs { http.Client, tc_tls.TlsSys, std.sys.Clock } {
+) needs { tc_tls12.Tls12Sys, http.Client, std.sys.Clock } {
     let sup = BackoffSupervisor.new(1000u64, 30000u64)
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
         let had = run_kick_session_once(cfg, stop_flag, global_stop, on_status, on_event)
@@ -482,4 +481,34 @@ test "kick viewer avatar resolution supports non-broadcaster API, Public API v1,
     assert ev2.avatar_url == "https://files.kick.com/v2.png"
     assert ev2.user_color == "#00FF00"
     assert ev2.roles.contains("mod") && ev2.roles.contains("subscriber")
+}
+
+test "kick chatroom and avatar rest lookups work offline via http.Client.Stub" {
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+
+    let ch_json = "{\"chatroom\":{\"id\":445566},\"user\":{\"profile_pic\":\"https://files.kick.com/streamer.png\"}}"
+    let viewer_json = "{\"id\":99,\"username\":\"alice\",\"profile_pic\":\"https://files.kick.com/alice.webp\"}"
+    let pub_json = "{\"data\":[{\"user_id\":99,\"profile_picture\":\"https://files.kick.com/pub99.png\"}]}"
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: "https://kick.com/api/v2/channels/mystreamer" }, 200u16, ok_hdrs.clone(), std.bytes.of_str(ch_json))
+            http.StubRoute.ok(.Get, .Url { url: "https://kick.com/api/v2/channels/mystreamer/users/alice" }, 200u16, ok_hdrs.clone(), std.bytes.of_str(viewer_json))
+            http.StubRoute.ok(.Get, .Url { url: "${KICK_PUBLIC_API_BASE}/users?id=99" }, 200u16, ok_hdrs.clone(), std.bytes.of_str(pub_json))
+        ]
+    }
+
+    provide { http.Client.Stub(move cfg) } {
+        assert resolve_kick_chatroom_id("https://kick.com", "mystreamer") == 445566
+        assert resolve_kick_user_avatar("https://kick.com", "mystreamer") == "https://files.kick.com/streamer.png"
+        assert resolve_kick_viewer_avatar("https://kick.com", "mystreamer", "@Alice") == "https://files.kick.com/alice.webp"
+        assert resolve_kick_avatar_by_user_id(KICK_PUBLIC_API_BASE, "oauth:kktok", "99", "https://kick.com", "mystreamer", "alice") ==
+            "https://files.kick.com/pub99.png"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[3].headers.get("Authorization") == .Some("Bearer kktok")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
 }

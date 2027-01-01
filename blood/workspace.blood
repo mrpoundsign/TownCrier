@@ -23,6 +23,7 @@ Workspace {
         "tc-tui"
         "tc-kit"
         "tc-tls"
+        "tc-tls12"
         "tc-secrets"
         "tc-proc"
         "tc-models"
@@ -32,7 +33,6 @@ Workspace {
     ]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
-        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     toolchain: "0.0.28"
 }

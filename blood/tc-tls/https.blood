@@ -1,9 +1,8 @@
 namespace tc_tls
 
-// Pure-Blood HTTP/1.1 + HTTPS/1.1 client over OS-native TlsStream (TLS 1.2/1.3)
-// with per-hop SSRF validation, HTTPS->HTTP downgrade protection, cross-origin
-// sensitive header stripping, streaming chunked transfer decoding, and low-RAM
-// streaming file downloads.
+// Pure-Blood HTTP/HTTPS client helpers over Blood's `http.Client.open` + `http.Client.read_body`
+// with per-hop SSRF validation, HTTPS->HTTP downgrade protection, cross-origin sensitive
+// header stripping, bounded byte caps, and low-RAM 16 KiB streaming file downloads.
 
 @derive(Eq, Show)
 pub struct ParsedUrl {
@@ -13,9 +12,25 @@ pub struct ParsedUrl {
     pub path: str
 }
 
-fn validate_port_str(s: str) -> Option<u16> {
+@derive(Eq, Show)
+pub struct HttpsResponse {
+    pub status: i32
+    pub body: str
+    pub location: str = ""
+}
+
+@derive(Eq, Show)
+pub struct HttpsBytesResponse {
+    pub status: i32
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+    pub location: str = ""
+}
+
+priv fn validate_port_str(s: str) -> Option<u16> {
     if (s.is_empty()) { return .None }
-    let n = std.num.parse_u64(s) catch { _ => return .None }
+    let n_opt: Option<u64> = try std.num.parse_u64(s)
+    let .Some(n) = n_opt else { return .None }
     if (n < 1u64 || n > 65535u64) { return .None }
     .Some(n.to_u16())
 }
@@ -66,7 +81,7 @@ pub fn parse_url(raw: str) -> Option<ParsedUrl> {
     let host = ""
     let port = def_port
     if (host_port.starts_with("[")) {
-        let rb = host_port.find("]") catch { _ => return .None }
+        let rb = host_port.find("]") catch { NotFound { .. } => return .None }
         host = host_port[1u64..rb].clone()
         if (rb + 1u64 < host_port.len()) {
             if (host_port.byte(rb + 1u64) != ':') { return .None }
@@ -87,63 +102,6 @@ pub fn parse_url(raw: str) -> Option<ParsedUrl> {
     .Some(ParsedUrl { is_tls: is_tls, host: host, port: port, path: path })
 }
 
-fn is_blocked_ipv4_tls(a: u8, b: u8, c: u8) -> bool {
-    if (a == 0u8 || a == 10u8 || a == 127u8) { return true }
-    if (a == 100u8 && b >= 64u8 && b <= 127u8) { return true }
-    if (a == 169u8 && b == 254u8) { return true }
-    if (a == 172u8 && b >= 16u8 && b <= 31u8) { return true }
-    if (a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8)) { return true }
-    if (a == 192u8 && b == 31u8 && c == 196u8) { return true }
-    if (a == 192u8 && b == 52u8 && c == 193u8) { return true }
-    if (a == 192u8 && b == 88u8 && c == 99u8) { return true }
-    if (a == 192u8 && b == 168u8) { return true }
-    if (a == 192u8 && b == 175u8 && c == 48u8) { return true }
-    if (a == 198u8 && (b == 18u8 || b == 19u8)) { return true }
-    if (a == 198u8 && b == 51u8 && c == 100u8) { return true }
-    if (a == 203u8 && b == 0u8 && c == 113u8) { return true }
-    if (a >= 224u8) { return true }
-    false
-}
-
-fn is_blocked_ipv6_tls(o: [u8; 16]) -> bool {
-    let z10 = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
-        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
-        && o[8] == 0u8 && o[9] == 0u8
-    if (z10 && o[10] == 0xFFu8 && o[11] == 0xFFu8) {
-        return is_blocked_ipv4_tls(o[12], o[13], o[14])
-    }
-    if (z10 && o[10] == 0u8 && o[11] == 0u8) { return true }
-    if (o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
-        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
-        && o[8] == 0xFFu8 && o[9] == 0xFFu8 && o[10] == 0u8 && o[11] == 0u8) { return true }
-    if (o[0] == 0u8 && o[1] == 0x64u8 && o[2] == 0xFFu8 && o[3] == 0x9Bu8) {
-        if (o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
-            && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8) { return true }
-        if (o[4] == 0u8 && o[5] == 1u8) { return true }
-    }
-    if (o[0] == 1u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
-        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8) { return true }
-    if (o[0] == 0x20u8 && o[1] == 0x01u8) {
-        if (o[2] == 0u8 && o[3] == 0u8) { return true }
-        if (o[2] == 0u8 && o[3] == 1u8 && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
-            && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8
-            && o[12] == 0u8 && o[13] == 0u8 && o[14] == 0u8 && (o[15] == 1u8 || o[15] == 2u8)) { return true }
-        if (o[2] == 0u8 && o[3] == 2u8 && o[4] == 0u8 && o[5] == 0u8) { return true }
-        if (o[2] == 0u8 && o[3] == 3u8) { return true }
-        if (o[2] == 0u8 && o[3] == 4u8 && o[4] == 0x01u8 && o[5] == 0x12u8) { return true }
-        if (o[2] == 0u8 && ((o[3] & 0xF0u8) == 0x10u8 || (o[3] & 0xF0u8) == 0x20u8)) { return true }
-        if (o[2] == 0x0Du8 && o[3] == 0xB8u8) { return true }
-    }
-    if (o[0] == 0x20u8 && o[1] == 0x02u8) { return true }
-    if (o[0] == 0x3Fu8 && o[1] == 0xFFu8 && (o[2] & 0xF0u8) == 0x00u8) { return true }
-    if (o[0] == 0x5Fu8 && o[1] == 0x00u8) { return true }
-    if ((o[0] & 0xFEu8) == 0xFCu8) { return true }
-    if (o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0x80u8) { return true }
-    if (o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0xC0u8) { return true }
-    if (o[0] == 0xFFu8) { return true }
-    false
-}
-
 /// Reports whether a URL host is a loopback, internal/local, or special-use non-public IP literal.
 pub fn is_blocked_ssrf_host(host: str) -> bool {
     let h = std.text.ascii_lower_str(host.trim())
@@ -162,19 +120,19 @@ pub fn is_blocked_ssrf_host(host: str) -> bool {
         || check_h == "metadata.google.internal") {
         return true
     }
-    let ip4_opt: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(h)?) } catch { _ => .None }
+    let ip4_opt: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(h)
     if (ip4_opt is .Some(ip4)) {
         let o = ip4.octets()
-        return is_blocked_ipv4_tls(o[0], o[1], o[2])
+        return tc_core_utils.is_blocked_ipv4(o[0], o[1], o[2], o[3])
     }
     let pct_opt: Option<u64> = try { .Some(h.find("%")?) } catch { NotFound { .. } => .None }
     let clean_v6 = match (pct_opt) {
         .Some(pi) => h[0u64..pi].clone()
         .None => h.clone()
     }
-    let ip6_opt: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(clean_v6)?) } catch { _ => .None }
+    let ip6_opt: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(clean_v6)
     if (ip6_opt is .Some(ip6)) {
-        return is_blocked_ipv6_tls(ip6.octets())
+        return tc_core_utils.is_blocked_ipv6_octets(ip6.octets())
     }
     if (h.contains(":")) {
         return true
@@ -188,7 +146,7 @@ pub fn same_http_origin(a: ParsedUrl, b: ParsedUrl) -> bool {
         && std.text.ascii_lower_str(a.host.trim()) == std.text.ascii_lower_str(b.host.trim())
 }
 
-fn is_safe_cross_origin_header(lower_name: str) -> bool {
+priv fn is_safe_cross_origin_header(lower_name: str) -> bool {
     lower_name == "accept"
         || lower_name == "accept-encoding"
         || lower_name == "accept-language"
@@ -204,16 +162,27 @@ fn is_safe_cross_origin_header(lower_name: str) -> bool {
 pub fn strip_cross_origin_headers(extra_headers: str) -> str {
     if (extra_headers.trim().is_empty()) { return "" }
     let out = std.bytes.Bytes.with_capacity(extra_headers.len())
-    for raw_line in extra_headers.split("\r\n") {
+    for raw_line in extra_headers.split("\n") {
         let ln = raw_line.trim()
         if (ln.is_empty()) { continue }
-        let colon = ln.find(":") catch { _ => continue }
+        let colon = ln.find(":") catch { NotFound { .. } => continue }
         let name = std.text.ascii_lower_str(ln[0u64..colon].trim())
         if (is_safe_cross_origin_header(name)) {
             out.push_str("${ln}\r\n")
         }
     }
     out.to_str() ?? ""
+}
+
+priv fn strip_cross_origin_header_pairs(headers: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in headers {
+        let name = std.text.ascii_lower_str(k.trim())
+        if (is_safe_cross_origin_header(name)) {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    out
 }
 
 /// Validates a redirect hop against SSRF, HTTPS->HTTP downgrade, userinfo,
@@ -254,338 +223,389 @@ pub fn validate_redirect_hop(
     .Ok((next_u, next_method, next_headers, next_body))
 }
 
-@derive(Eq, Show)
-pub struct HttpsResponse {
-    pub status: i32
-    pub body: str
-    pub location: str = ""
+priv fn parse_http_method(method: str) -> Result<http.Method, str> {
+    let up = std.text.ascii_upper_str(method.trim())
+    if (up.is_empty()) { return .Ok(.Get) }
+    match (up) {
+        "GET" => .Ok(.Get)
+        "HEAD" => .Ok(.Head)
+        "POST" => .Ok(.Post)
+        "PUT" => .Ok(.Put)
+        "DELETE" => .Ok(.Delete)
+        "PATCH" => .Ok(.Patch)
+        "OPTIONS" => .Ok(.Options)
+        "CONNECT" => .Ok(.Connect)
+        "TRACE" => .Ok(.Trace)
+        "QUERY" => .Ok(.Query)
+        _ => .Err("unsupported HTTP method: ${up}")
+    }
 }
 
-@derive(Eq, Show)
-pub struct HttpsBytesResponse {
-    pub status: i32
-    pub content_type: str = ""
-    pub body: Vec<u8> = []
-    pub location: str = ""
-}
-
-fn find_header_end(buf: [u8]) -> Option<u64> {
-    if (buf.len() < 4) { return .None }
-    for i in 0..(buf.len() - 3) {
-        if (buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8) {
-            return .Some(i + 4)
+priv fn parse_header_lines(extra_headers: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if (extra_headers.trim().is_empty()) { return out }
+    for raw_line in extra_headers.split("\n") {
+        let ln = raw_line.trim()
+        if (ln.is_empty()) { continue }
+        let colon = ln.find(":") catch { NotFound { .. } => continue }
+        let name = ln[0u64..colon].trim()
+        let val = ln[(colon + 1u64)..ln.len()].trim()
+        if (!name.is_empty()) {
+            out.push((name, val))
         }
     }
-    .None
+    out
 }
 
-pub fn parse_status_headers_ct(hdr_str: str) -> (i32, i64, bool, str, str) {
-    let status: i32 = 0
-    let content_len: i64 = -1
-    let chunked = false
-    let location = ""
-    let content_type = ""
-    let lines = hdr_str.split("\r\n")
-    for idx in 0..lines.len() {
-        let ln = lines[idx].trim()
-        if (idx == 0) {
-            let sp = ln.split(" ")
-            if (sp.len() >= 2) {
-                status = (std.num.parse_u64(sp[1].trim()) ?? 0u64).to_i32()
-            }
+priv fn bounded_timeout(timeout_ms: i32) -> http.ClientTimeout {
+    let eff: u64 = if (timeout_ms > 0) { timeout_ms.to_u64() } else { 15_000u64 }
+    http.ClientTimeout {
+        connect_ms: std.num.min<u64>(eff, 15_000u64)
+        headers_ms: eff
+        total_ms: eff
+        idle_ms: eff
+    }
+}
+
+priv fn streaming_timeout(timeout_ms: i32) -> http.ClientTimeout {
+    let eff: u64 = if (timeout_ms > 0) { timeout_ms.to_u64() } else { 60_000u64 }
+    http.ClientTimeout {
+        connect_ms: 15_000u64
+        headers_ms: 30_000u64
+        total_ms: 0u64
+        idle_ms: eff
+    }
+}
+
+priv fn build_client_request(
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    body: [u8],
+    timeout: http.ClientTimeout,
+    max_response_bytes: u64,
+) -> Result<http.ClientRequest, str> {
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_response_bytes)
+    let has_ua = false
+    for (raw_k, raw_v) in headers {
+        let k = raw_k.trim()
+        let v = raw_v.trim()
+        if (k.is_empty()) { continue }
+        let lk = std.text.ascii_lower_str(k)
+        if (lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding") {
             continue
         }
-        let colon = ln.find(":") catch { _ => continue }
-        let k = std.text.ascii_lower_str(ln[0..colon].trim())
-        let v = ln[colon + 1..ln.len()].trim()
-        if (k == "content-length") {
-            content_len = (std.num.parse_u64(v) ?? 0u64).to_i64()
-        } else if (k == "transfer-encoding" && std.text.ascii_lower_str(v).contains("chunked")) {
-            chunked = true
-        } else if (k == "location") {
-            location = v.clone()
-        } else if (k == "content-type") {
-            content_type = v.clone()
+        if (lk == "user-agent") {
+            has_ua = true
+        }
+        req = req.with_added_header(k, v) catch {
+            err => return .Err("invalid request header '${k}': ${err}")
         }
     }
-    (status, content_len, chunked, location, content_type)
+    if (!has_ua) {
+        req = req.with_header("User-Agent", "TownCrier-Blood/1.0") catch {
+            err => return .Err("invalid User-Agent header: ${err}")
+        }
+    }
+    if (body.len() > 0u64) {
+        req = req.with_bytes_body(body.to_vec())
+    }
+    .Ok(req)
 }
 
-fn parse_status_and_headers(hdr_str: str) -> (i32, i64, bool, str) {
-    let (status, content_len, chunked, location, _ct) = parse_status_headers_ct(hdr_str)
-    (status, content_len, chunked, location)
+priv fn extract_single_location(headers: http.ClientHeaders) -> Result<Option<str>, str> {
+    let found: Option<str> = .None
+    for entry in headers.entries() {
+        if (std.text.ascii_lower_str(entry.name) == "location") {
+            if (found is .Some(_)) {
+                return .Err("blocked redirect: multiple Location headers")
+            }
+            let raw_loc = std.text.from_utf8_slice(entry.value.view_of()) catch {
+                _ => return .Err("blocked redirect: invalid UTF-8 Location header")
+            }
+            let trimmed = raw_loc.trim()
+            if (!trimmed.is_empty()) {
+                found = .Some(trimmed)
+            }
+        }
+    }
+    .Ok(found)
 }
 
-fn decode_hex_u64(s: str) -> u64 {
-    let val: u64 = 0
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if (b >= '0' && b <= '9') {
-            val = val * 16 + (b - '0').to_u64()
-        } else if (b >= 'a' && b <= 'f') {
-            val = val * 16 + (b - 'a').to_u64() + 10
-        } else if (b >= 'A' && b <= 'F') {
-            val = val * 16 + (b - 'A').to_u64() + 10
-        } else {
+priv fn resolve_redirect_target(cur_url: str, loc: str) -> Result<str, str> {
+    let t = loc.trim()
+    if (t.is_empty()) {
+        return .Err("blocked redirect: empty Location header")
+    }
+    let base = http.parse_url(cur_url) catch {
+        _ => return .Err("blocked redirect: invalid base URL")
+    }
+    let next = http.resolve_location(base, t) catch {
+        _ => return .Err("blocked redirect: invalid redirect URL")
+    }
+    .Ok(http.url_text(next))
+}
+
+priv fn read_bounded_body(mut body: http.BodyHandle, max_bytes: u64) -> Result<Vec<u8>, str> needs { http.Client } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let rem = max_bytes - out.len()
+        let ask = if (rem >= 16_384u64) { 16_384u64 } else { rem + 1u64 }
+        let chunk = http.Client.read_body(mut body, ask) catch {
+            err => return .Err("HTTP body read failed: ${err}")
+        }
+        if (chunk.data.len() > rem) {
+            return .Err("response exceeds max bytes")
+        }
+        if (chunk.data.len() > 0u64) {
+            out.push_bytes(chunk.data.view_of())
+        }
+        if (chunk.done) {
             break
         }
     }
-    val
+    .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
-fn slice_to_str(sl: [u8]) -> Option<str> {
-    let b = std.bytes.Bytes.with_capacity(sl.len())
-    for i in 0..sl.len() { b.push_byte(sl[i]) }
-    try { .Some(b.to_str()?) } catch { _ => .None }
+priv fn collect_response_headers(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in headers.entries() {
+        let val_opt: Option<str> = try std.text.from_utf8_slice(entry.value.view_of())
+        out.push((entry.name.clone(), val_opt ?? ""))
+    }
+    out
 }
 
-pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let pos: u64 = 0
-    let n = raw.len()
-    while (pos < n) {
-        let crlf: u64 = n
-        for i in pos..(if (n > 0) { n - 1 } else { 0 }) {
-            if (raw[i] == 13u8 && raw[i + 1] == 10u8) {
-                crlf = i
-                break
-            }
-        }
-        if (crlf >= n) { break }
-        let sz_str = (slice_to_str(raw[pos..crlf]) ?? "").trim()
-        let chunk_len = decode_hex_u64(sz_str)
-        pos = crlf + 2
-        if (chunk_len == 0) { break }
-        let end = std.num.min<u64>(pos + chunk_len, n)
-        for j in pos..end {
-            out.push_byte(raw[j])
-        }
-        pos = end
-        if (pos + 2 <= n && raw[pos] == 13u8 && raw[pos + 1] == 10u8) {
-            pos += 2
+priv fn find_header_ci(headers: [(str, str)], lower_name: str) -> str {
+    for (k, v) in headers {
+        if (std.text.ascii_lower_str(k) == lower_name) {
+            return v.clone()
         }
     }
-    std.bytes.Bytes.into_vec(move out)
+    ""
 }
 
-/// Incremental RFC 9112 chunked transfer decoder for streaming downloads to disk without
-/// buffering the entire response body in memory.
-pub struct ChunkedStreamDecoder {
-    pub state: u8 = 0u8 // 0 = size line, 1 = chunk data, 2 = trailing CRLF after data, 3 = done
-    pub line_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    pub remaining: u64 = 0u64
-    pub crlf_skip: u8 = 0u8
+priv fn strip_content_type_headers(headers: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in headers {
+        if (std.text.ascii_lower_str(k.trim()) != "content-type") {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    out
 }
 
-pub fn ChunkedStreamDecoder.feed(mut d: ChunkedStreamDecoder, input: [u8], mut out: std.bytes.Bytes) -> Result<bool, str> {
-    let i: u64 = 0u64
-    let n = input.len()
-    while (i < n && d.state != 3u8) {
-        if (d.state == 0u8) {
-            let b = input[i]
-            i += 1u64
-            if (b == '\n') {
-                let lv = d.line_buf.view_of()
-                let trim_end = if (lv.len() > 0u64 && lv[lv.len() - 1u64] == '\r') { lv.len() - 1u64 } else { lv.len() }
-                let line_s = (slice_to_str(lv[0u64..trim_end]) ?? "").trim()
-                d.line_buf.clear()
-                let semi = line_s.find(";") catch { _ => line_s.len() }
-                let hex_part = line_s[0u64..semi].trim()
-                if (hex_part.is_empty()) {
-                    return .Err("invalid empty chunk size")
+priv fn http_request_checked_inner(
+    method: str,
+    url: str,
+    extra_headers: [(str, str)],
+    body: [u8],
+    max_bytes: u64,
+    max_redirects: u32,
+    timeout_ms: i32,
+    allow_private: bool,
+    require_https: bool,
+    validate_hop: (str) -> bool,
+) -> Result<(i32, Vec<(str, str)>, Vec<u8>), str> needs { http.Client } {
+    let cur_method = parse_http_method(method)?
+    let cur_url = url.trim()
+    let cur_headers: Vec<(str, str)> = []
+    for (k, v) in extra_headers {
+        cur_headers.push((k.clone(), v.clone()))
+    }
+    let cur_body: Vec<u8> = body.to_vec()
+    let timeout = bounded_timeout(timeout_ms)
+    let limit_hops = max_redirects.to_u64()
+
+    for hop in 0..=limit_hops {
+        if (!validate_hop(cur_url)) {
+            return .Err("blocked URL hop")
+        }
+        let .Some(cur_u) = parse_url(cur_url) else {
+            return .Err("invalid URL: ${cur_url}")
+        }
+        if (require_https && !cur_u.is_tls) {
+            return .Err("HTTPS required: ${cur_url}")
+        }
+        if (!allow_private && is_blocked_ssrf_host(cur_u.host)) {
+            return .Err("blocked URL: target host blocked by SSRF guard")
+        }
+
+        let req = build_client_request(
+            cur_method,
+            cur_url,
+            cur_headers.view_of(),
+            cur_body.view_of(),
+            timeout,
+            max_bytes,
+        )?
+        let opened = http.Client.open(req) catch {
+            err => return .Err("HTTP request failed: ${err}")
+        }
+        let (status, headers, resp_body) = opened.into_parts()
+        defer http.Client.close_body_quiet(move resp_body)
+
+        if (http.is_redirect(status)) {
+            let loc_opt = extract_single_location(headers)?
+            if (loc_opt is .Some(loc)) {
+                if (hop >= limit_hops) {
+                    return .Err("too many redirects")
                 }
-                let sz = decode_hex_u64(hex_part)
-                if (sz == 0u64) {
-                    d.state = 3u8
-                    return .Ok(true)
+                let next_raw = resolve_redirect_target(cur_url, loc)?
+                let .Some(next_u) = parse_url(next_raw) else {
+                    return .Err("blocked redirect: invalid redirect URL")
                 }
-                d.remaining = sz
-                d.state = 1u8
-            } else {
-                if (d.line_buf.len() >= 1024u64) {
-                    return .Err("chunk size line too long")
+                if (cur_u.is_tls && !next_u.is_tls) {
+                    return .Err("blocked redirect: HTTPS to HTTP downgrade refused")
                 }
-                d.line_buf.push_byte(b)
-            }
-        } else if (d.state == 1u8) {
-            let take = std.num.min<u64>(d.remaining, n - i)
-            out.push_bytes(input[i..(i + take)])
-            i += take
-            d.remaining -= take
-            if (d.remaining == 0u64) {
-                d.crlf_skip = 0u8
-                d.state = 2u8
-            }
-        } else if (d.state == 2u8) {
-            let b = input[i]
-            i += 1u64
-            if (d.crlf_skip == 0u8 && b == '\r') {
-                d.crlf_skip = 1u8
-            } else if (b == '\n') {
-                d.state = 0u8
-            } else {
-                return .Err("malformed chunk terminator")
+                let cross_origin = !same_http_origin(cur_u, next_u)
+                if ((!allow_private || cross_origin) && is_blocked_ssrf_host(next_u.host)) {
+                    return .Err("blocked redirect: target host blocked by SSRF guard")
+                }
+                if (http.redirects_to_get(status, cur_method)) {
+                    cur_method = .Get
+                    cur_body = []
+                    cur_headers = strip_content_type_headers(cur_headers.view_of())
+                }
+                if (cross_origin) {
+                    if (!cur_body.is_empty()) {
+                        return .Err("blocked redirect: cross-origin redirect with request body refused")
+                    }
+                    cur_headers = strip_cross_origin_header_pairs(cur_headers.view_of())
+                }
+                cur_url = next_raw
+                continue
             }
         }
+
+        if (!(cur_method is .Head)) {
+            if (headers.get("Content-Length") is .Some(cl_s)) {
+                let cl_opt: Option<u64> = try std.num.parse_u64(cl_s.trim())
+                if (cl_opt is .Some(cl_val)) {
+                    if (cl_val > max_bytes) {
+                        return .Err("response exceeds max bytes")
+                    }
+                }
+            }
+        }
+
+        let body_bytes = read_bounded_body(mut resp_body, max_bytes)?
+        let resp_headers = collect_response_headers(headers)
+        return .Ok((status.to_i32(), resp_headers, body_bytes))
     }
-    .Ok(d.state == 3u8)
+
+    .Err("too many redirects")
 }
 
-fn resolve_redirect(base: ParsedUrl, loc: str) -> str {
-    let t = loc.trim()
-    let low = std.text.ascii_lower_str(t)
-    if (low.starts_with("https://") || low.starts_with("http://")) {
-        return t
-    }
-    if (t.starts_with("//")) {
-        let scheme = if (base.is_tls) { "https" } else { "http" }
-        return "${scheme}:${t}"
-    }
-    let scheme = if (base.is_tls) { "https" } else { "http" }
-    let port_part = if ((base.is_tls && base.port == 443) || (!base.is_tls && base.port == 80)) {
-        ""
-    } else {
-        ":${base.port}"
-    }
-    let p = if (t.starts_with("/")) { t } else { "/${t}" }
-    "${scheme}://${base.host}${port_part}${p}"
+/// Performs a general redirect-checked HTTP/HTTPS request with per-hop `validate_hop`,
+/// SSRF guard, HTTPS->HTTP downgrade protection, cross-origin sensitive header stripping,
+/// and strict `max_bytes` body enforcement.
+pub fn https_request_checked(
+    method: str,
+    url: str,
+    extra_headers: [(str, str)],
+    body: [u8],
+    max_bytes: u64,
+    max_redirects: u32,
+    timeout_ms: i32,
+    allow_private: bool,
+    validate_hop: (str) -> bool,
+) -> Result<(i32, Vec<(str, str)>, Vec<u8>), str> needs { http.Client } {
+    http_request_checked_inner(
+        method,
+        url,
+        extra_headers,
+        body,
+        max_bytes,
+        max_redirects,
+        timeout_ms,
+        allow_private,
+        false,
+        validate_hop,
+    )
 }
 
-fn build_http_req(method: str, u: ParsedUrl, extra_headers: str, body: str) -> str {
-    let port_part = if ((u.is_tls && u.port == 443) || (!u.is_tls && u.port == 80)) {
-        ""
-    } else {
-        ":${u.port}"
-    }
-    let host_hdr = if (u.host.contains(":")) { "[${u.host}]${port_part}" } else { "${u.host}${port_part}" }
-    let len_hdr = if (body.is_empty() && (method == "GET" || method == "HEAD")) {
-        ""
-    } else {
-        "Content-Length: ${body.len()}\r\n"
-    }
-    "${method} ${u.path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: TownCrier-Blood/1.0\r\nConnection: close\r\n${extra_headers}${len_hdr}\r\n${body}"
-}
-
-/// Performs an HTTPS (TLS 1.2/1.3) request over OS-native Schannel/OpenSSL 3 with
-/// per-hop SSRF redirect checks, HTTPS->HTTP downgrade blocking, and cross-origin
-/// sensitive header stripping.
+/// Performs an HTTPS request over `http.Client.open` + `http.Client.read_body` with
+/// per-hop SSRF redirect checks (up to 5 hops), HTTPS->HTTP downgrade blocking,
+/// cross-origin sensitive header stripping, and cross-origin POST body refusal.
 pub fn https_request(
     method: str,
-    url_in: str,
+    url: str,
     extra_headers: str,
     body: str,
     timeout_ms: i32,
-) -> Result<HttpsResponse, str> needs { TlsSys } {
-    let .Some(first_u) = parse_url(url_in) else {
-        return .Err("invalid URL: ${url_in}")
+) -> Result<HttpsResponse, str> needs { http.Client } {
+    let .Some(first_u) = parse_url(url) else {
+        return .Err("invalid URL: ${url}")
     }
     if (!first_u.is_tls) {
         return .Err("https_request requires https:// URL")
     }
-    let require_public = !is_blocked_ssrf_host(first_u.host)
-    let cur_u = first_u
-    let cur_method = method.clone()
-    let cur_headers = extra_headers.clone()
-    let cur_body = body.clone()
-    let max_hops: u64 = 5u64
-    for _hop in 0..max_hops {
-        let s = if (require_public) {
-            match (TlsStream.connect_public(cur_u.host, cur_u.port, timeout_ms)) {
-                .Ok(st) => st
-                .Err(e) => return .Err(e)
-            }
-        } else {
-            match (TlsStream.connect(cur_u.host, cur_u.port, timeout_ms)) {
-                .Ok(st) => st
-                .Err(e) => return .Err(e)
-            }
-        }
-        let req = build_http_req(cur_method, cur_u, cur_headers, cur_body)
-        if (!s.write_str(req)) {
-            s.close()
-            return .Err("TLS write failed")
-        }
-        let raw = std.bytes.Bytes.with_capacity(8192)
-        let scratch: Vec<u8> = Vec.filled(8192u64, 0u8)
-        let hdr_end_opt: Option<u64> = .None
-        let status: i32 = 0
-        let content_len: i64 = -1
-        let chunked = false
-        let location = ""
-        let loops: u64 = 0
-        while (loops < 4000u64) {
-            loops += 1
-            let n = s.read_bytes_into(mut scratch, timeout_ms)
-            if (n < 0) { break }
-            if (n == 0) { continue }
-            for i in 0..n.to_u64() { raw.push_byte(scratch[i]) }
-            if (hdr_end_opt is .None) {
-                let slice = raw.view_of()
-                if (find_header_end(slice) is .Some(he)) {
-                    hdr_end_opt = .Some(he)
-                    let hdr_s = slice_to_str(slice[0..he]) ?? ""
-                    let (st, cl, ch, loc) = parse_status_and_headers(hdr_s)
-                    status = st; content_len = cl; chunked = ch; location = loc
-                    if (content_len >= 0 && raw.len() >= he + content_len.to_u64()) { break }
-                }
-            } else if (hdr_end_opt is .Some(he)) {
-                if (content_len >= 0 && raw.len() >= he + content_len.to_u64()) { break }
-            }
-        }
-        s.close()
-        let .Some(he) = hdr_end_opt else {
-            return .Err("empty or truncated HTTP response")
-        }
-        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
-            let next_raw = resolve_redirect(cur_u, location)
-            match (validate_redirect_hop(cur_u, next_raw, require_public, cur_method, cur_headers, cur_body, status)) {
-                .Ok((nu, nm, nh, nb)) => {
-                    cur_u = nu
-                    cur_method = nm
-                    cur_headers = nh
-                    cur_body = nb
-                    continue
-                }
-                .Err(e) => return .Err(e)
-            }
-        }
-        let all_bytes = std.bytes.Bytes.into_vec(move raw)
-        let body_slice = all_bytes.view_of()[he..all_bytes.len()]
-        let final_body = if (chunked) {
-            decode_chunked_body(body_slice)
-        } else if (content_len >= 0 && he + content_len.to_u64() <= all_bytes.len()) {
-            let v: Vec<u8> = Vec.with_capacity(content_len.to_u64())
-            for i in 0..content_len.to_u64() { v.push(body_slice[i]) }
-            v
-        } else {
-            let v: Vec<u8> = Vec.with_capacity(body_slice.len())
-            for i in 0..body_slice.len() { v.push(body_slice[i]) }
-            v
-        }
-        let out_str = slice_to_str(final_body.view_of()) ?? ""
-        return .Ok(HttpsResponse { status: status, body: out_str, location: location })
-    }
-    .Err("too many redirects")
+    let allow_private = is_blocked_ssrf_host(first_u.host)
+    let hdr_pairs = parse_header_lines(extra_headers)
+    let body_vec = std.bytes.of_str(body)
+    let (status, resp_headers, resp_bytes) = http_request_checked_inner(
+        method,
+        url,
+        hdr_pairs.view_of(),
+        body_vec.view_of(),
+        http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES,
+        5u32,
+        timeout_ms,
+        allow_private,
+        true,
+    ) { _u => true }?
+    let loc = find_header_ci(resp_headers.view_of(), "location")
+    let text_opt: Option<str> = try std.text.from_utf8(resp_bytes)
+    .Ok(HttpsResponse { status: status, body: text_opt ?? "", location: loc })
 }
 
-fn close_fd_opt(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
-    match (move opt) {
-        .Some(fd) => std.sys.Fs.close_quiet(move fd)
-        .None => ()
-    }
+/// Performs an HTTPS GET returning raw bytes, validating the initial URL and every
+/// redirect hop with `validate_hop` + SSRF checks, stripping sensitive headers cross-origin,
+/// and enforcing a strict `max_bytes` body cap.
+pub fn https_get_bytes_checked(
+    url: str,
+    max_bytes: u64,
+    timeout_ms: i32,
+    validate_hop: (str) -> bool,
+) -> Result<HttpsBytesResponse, str> needs { http.Client } {
+    let default_hdrs: Vec<(str, str)> = [("Accept", "image/*,*/*;q=0.5")]
+    let empty_body: Vec<u8> = []
+    let (status, resp_headers, resp_bytes) = http_request_checked_inner(
+        "GET",
+        url,
+        default_hdrs.view_of(),
+        empty_body.view_of(),
+        max_bytes,
+        5u32,
+        timeout_ms,
+        false,
+        true,
+        validate_hop,
+    )?
+    let ct = find_header_ci(resp_headers.view_of(), "content-type")
+    let loc = find_header_ci(resp_headers.view_of(), "location")
+    .Ok(HttpsBytesResponse {
+        status: status
+        content_type: ct
+        body: resp_bytes
+        location: loc
+    })
 }
 
-/// Streams an HTTPS URL directly to a local file in 16 KiB chunks with per-hop SSRF
-/// validation, HTTPS->HTTP downgrade protection, and streaming chunked transfer decoding.
-/// Uses low RAM even for 500+ MB Whisper/TTS models.
+/// Streams an HTTPS URL directly to `dest_path` in 16 KiB chunks via `http.Client.open` +
+/// `http.Client.read_body` with per-hop SSRF validation, HTTPS->HTTP downgrade protection,
+/// progress callback per chunk, and partial-file cleanup on failure.
 pub fn https_download_to_file(
-    url_in: str,
+    url: str,
     dest_path: str,
     timeout_ms: i32,
     on_progress: (u64, i64) -> (),
-) -> Result<u64, str> needs { TlsSys, std.sys.Fs } {
-    let .Some(first_u) = parse_url(url_in) else {
-        return .Err("invalid URL: ${url_in}")
+) -> Result<u64, str> needs { http.Client, std.sys.Fs } {
+    let .Some(first_u) = parse_url(url) else {
+        return .Err("invalid URL: ${url}")
     }
     if (!first_u.is_tls) {
         return .Err("https_download_to_file requires https:// URL")
@@ -594,288 +614,106 @@ pub fn https_download_to_file(
         return .Err("blocked URL: target host blocked by SSRF guard")
     }
     let cur_u = first_u
-    let cur_headers = ""
-    let max_hops: u64 = 6u64
-    for _hop in 0..max_hops {
-        let s = match (TlsStream.connect_public(cur_u.host, cur_u.port, timeout_ms)) {
-            .Ok(st) => st
-            .Err(e) => return .Err(e)
-        }
-        let req = build_http_req("GET", cur_u, cur_headers, "")
-        if (!s.write_str(req)) {
-            s.close()
-            return .Err("TLS write failed")
-        }
-        let hdr_acc = std.bytes.Bytes.with_capacity(4096)
-        let scratch: Vec<u8> = Vec.filled(16384u64, 0u8)
-        let chunk_out = std.bytes.Bytes.with_capacity(16384u64)
-        let chunk_dec = ChunkedStreamDecoder {}
-        let hdr_end_opt: Option<u64> = .None
-        let status: i32 = 0
-        let content_len: i64 = -1
-        let chunked = false
-        let chunk_done = false
-        let location = ""
-        let fd_opt: Option<std.os.Fd> = .None
-        let total_written: u64 = 0u64
+    let cur_url = url.trim()
+    let timeout = streaming_timeout(timeout_ms)
+    let empty_hdrs: Vec<(str, str)> = []
+    let empty_body: Vec<u8> = []
+    let max_redirects: u64 = 6u64
 
-        let done_hdr = false
-        let hdr_timeouts: u64 = 0u64
-        while (!done_hdr) {
-            let n = s.read_bytes_into(mut scratch, timeout_ms)
-            if (n < 0) { break }
-            if (n == 0) {
-                hdr_timeouts += 1u64
-                if (hdr_timeouts >= 10u64) { break }
+    for hop in 0..=max_redirects {
+        let req = build_client_request(
+            .Get,
+            cur_url,
+            empty_hdrs.view_of(),
+            empty_body.view_of(),
+            timeout,
+            std.u64.MAX,
+        )?
+        let opened = http.Client.open(req) catch {
+            err => return .Err("HTTP download failed: ${err}")
+        }
+        let (status, headers, resp_body) = opened.into_parts()
+        defer http.Client.close_body_quiet(move resp_body)
+
+        if (http.is_redirect(status)) {
+            let loc_opt = extract_single_location(headers)?
+            if (loc_opt is .Some(loc)) {
+                if (hop >= max_redirects) {
+                    return .Err("too many redirects")
+                }
+                let next_raw = resolve_redirect_target(cur_url, loc)?
+                let (next_u, _nm, _nh, _nb) = validate_redirect_hop(
+                    cur_u,
+                    next_raw,
+                    true,
+                    "GET",
+                    "",
+                    "",
+                    status.to_i32(),
+                )?
+                cur_u = next_u
+                cur_url = next_raw
                 continue
             }
-            hdr_timeouts = 0u64
-            for i in 0..n.to_u64() { hdr_acc.push_byte(scratch[i]) }
-            if (hdr_acc.len() > 65536u64 && find_header_end(hdr_acc.view_of()) is .None) {
-                close_fd_opt(move fd_opt)
-                s.close()
-                return .Err("response headers too large")
+        }
+
+        if (status != 200u16) {
+            return .Err("HTTP ${status} downloading ${cur_u.host}${cur_u.path}")
+        }
+
+        let content_len: i64 = match (headers.get("Content-Length")) {
+            .Some(cl_s) => {
+                let cl_opt: Option<u64> = try std.num.parse_u64(cl_s.trim())
+                match (cl_opt) {
+                    .Some(n) => n.to_i64()
+                    .None => -1i64
+                }
             }
-            let slice = hdr_acc.view_of()
-            if (find_header_end(slice) is .Some(he)) {
-                hdr_end_opt = .Some(he)
-                let (st, cl, ch, loc) = parse_status_and_headers(slice_to_str(slice[0..he]) ?? "")
-                status = st; content_len = cl; chunked = ch; location = loc
-                if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
-                    s.close()
-                    let next_raw = resolve_redirect(cur_u, location)
-                    match (validate_redirect_hop(cur_u, next_raw, true, "GET", cur_headers, "", status)) {
-                        .Ok((nu, _nm, nh, _nb)) => {
-                            cur_u = nu
-                            cur_headers = nh
-                            done_hdr = true
-                            break
-                        }
-                        .Err(e) => {
-                            close_fd_opt(move fd_opt)
-                            return .Err(e)
-                        }
-                    }
-                }
-                if (status != 200) {
-                    close_fd_opt(move fd_opt)
-                    s.close()
-                    return .Err("HTTP ${status} downloading ${cur_u.host}${cur_u.path}")
-                }
-                let fh = try {
-                    std.sys.Fs.open(dest_path, .ReadWriteCreateTrunc)?
-                } catch {
-                    _ => { close_fd_opt(move fd_opt); s.close(); return .Err("failed creating ${dest_path}") }
-                }
-                if (hdr_acc.len() > he) {
-                    let rem = slice[he..slice.len()]
-                    if (chunked) {
-                        chunk_out.clear()
-                        match (chunk_dec.feed(rem, mut chunk_out)) {
-                            .Ok(done) => { chunk_done = done }
-                            .Err(e) => { std.sys.Fs.close_quiet(move fh); close_fd_opt(move fd_opt); s.close(); return .Err(e) }
-                        }
-                        if (chunk_out.len() > 0u64) {
-                            std.sys.Fs.write_all(fh, chunk_out.view_of()) catch {
-                                _ => { std.sys.Fs.close_quiet(move fh); close_fd_opt(move fd_opt); s.close(); return .Err("disk write error") }
-                            }
-                            total_written += chunk_out.len()
-                            on_progress(total_written, content_len)
-                        }
-                    } else {
-                        std.sys.Fs.write_all(fh, rem) catch {
-                            _ => { std.sys.Fs.close_quiet(move fh); close_fd_opt(move fd_opt); s.close(); return .Err("disk write error") }
-                        }
-                        total_written += rem.len()
-                        on_progress(total_written, content_len)
-                    }
-                }
-                close_fd_opt(std.mem.replace(mut fd_opt, .Some(move fh)))
-                done_hdr = true
+            .None => -1i64
+        }
+
+        let fd = std.sys.Fs.open(dest_path, .ReadWriteCreateTrunc) catch {
+            err => return .Err("failed creating ${dest_path}: ${err}")
+        }
+        let completed = false
+        defer {
+            std.sys.Fs.close_quiet(move fd)
+            if (!completed) {
+                let _rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(dest_path)
             }
         }
-        if (hdr_end_opt is .Some(_) && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
-            close_fd_opt(move fd_opt)
-            continue
-        }
-        let .Some(fd) = (move fd_opt) else {
-            s.close()
-            return .Err("no response body")
-        }
-        let last_report: u64 = total_written
-        let idle_timeouts: u64 = 0u64
-        while (!chunk_done) {
-            if (!chunked && content_len >= 0 && total_written >= content_len.to_u64()) { break }
-            let n = s.read_bytes_into(mut scratch, timeout_ms)
-            if (n < 0) { break }
-            if (n == 0) {
-                idle_timeouts += 1u64
-                if (idle_timeouts >= 30u64) {
-                    std.sys.Fs.close_quiet(move fd)
-                    s.close()
-                    return .Err("download timed out")
-                }
-                continue
+
+        let total_written: u64 = 0u64
+        loop {
+            let chunk = http.Client.read_body(mut resp_body, 16_384u64) catch {
+                err => return .Err("download read failed: ${err}")
             }
-            idle_timeouts = 0u64
-            let sl = scratch.view_of()[0..n.to_u64()]
-            if (chunked) {
-                chunk_out.clear()
-                match (chunk_dec.feed(sl, mut chunk_out)) {
-                    .Ok(done) => { chunk_done = done }
-                    .Err(e) => {
-                        std.sys.Fs.close_quiet(move fd)
-                        s.close()
-                        return .Err(e)
-                    }
+            if (chunk.data.len() > 0u64) {
+                std.sys.Fs.write_all(fd, chunk.data.view_of()) catch {
+                    err => return .Err("disk write error: ${err}")
                 }
-                if (chunk_out.len() > 0u64) {
-                    let w_ok = try {
-                        std.sys.Fs.write_all(fd, chunk_out.view_of())?
-                        true
-                    } catch { _ => false }
-                    if (!w_ok) {
-                        std.sys.Fs.close_quiet(move fd)
-                        s.close()
-                        return .Err("disk write error")
-                    }
-                    total_written += chunk_out.len()
-                }
-            } else {
-                let w_ok = try {
-                    std.sys.Fs.write_all(fd, sl)?
-                    true
-                } catch { _ => false }
-                if (!w_ok) {
-                    std.sys.Fs.close_quiet(move fd)
-                    s.close()
-                    return .Err("disk write error")
-                }
-                total_written += n.to_u64()
-            }
-            if (total_written - last_report >= 524288u64 || (!chunked && content_len >= 0 && total_written >= content_len.to_u64())) {
-                last_report = total_written
+                total_written += chunk.data.len()
                 on_progress(total_written, content_len)
             }
+            if (chunk.done) {
+                break
+            }
         }
-        on_progress(total_written, content_len)
-        std.sys.Fs.close_quiet(move fd)
-        s.close()
+        if (total_written == 0u64) {
+            on_progress(0u64, content_len)
+        }
+        completed = true
         return .Ok(total_written)
     }
+
     .Err("too many redirects")
 }
 
-/// Performs an HTTPS GET returning raw bytes, validating the initial URL, every redirect hop,
-/// and resolved dial-time IPs before dialing, and enforcing a strict `max_bytes` body cap.
-pub fn https_get_bytes_checked(
-    url_in: str,
-    max_bytes: u64,
-    timeout_ms: i32,
-    validate_hop: str -> bool,
-) -> Result<HttpsBytesResponse, str> needs { TlsSys } {
-    let url = url_in.clone()
-    let cur_headers = "Accept: image/*,*/*;q=0.5\r\n"
-    let max_hops: u64 = 5u64
-    let raw_cap = max_bytes + 65536u64
-    for _hop in 0..max_hops {
-        if (!validate_hop(url)) {
-            return .Err("blocked URL hop")
-        }
-        let .Some(u) = parse_url(url) else {
-            return .Err("invalid URL: ${url}")
-        }
-        if (!u.is_tls) {
-            return .Err("https_get_bytes_checked requires https:// URL")
-        }
-        if (is_blocked_ssrf_host(u.host)) {
-            return .Err("blocked URL hop")
-        }
-        let s = match (TlsStream.connect_public(u.host, u.port, timeout_ms)) {
-            .Ok(st) => st
-            .Err(e) => return .Err(e)
-        }
-        let req = build_http_req("GET", u, cur_headers, "")
-        if (!s.write_str(req)) {
-            s.close()
-            return .Err("TLS write failed")
-        }
-        let raw = std.bytes.Bytes.with_capacity(8192u64)
-        let scratch: Vec<u8> = Vec.filled(8192u64, 0u8)
-        let hdr_end_opt: Option<u64> = .None
-        let status: i32 = 0
-        let content_len: i64 = -1
-        let chunked = false
-        let location = ""
-        let content_type = ""
-        let loops: u64 = 0u64
-        while (loops < 4000u64) {
-            loops += 1u64
-            let n = s.read_bytes_into(mut scratch, timeout_ms)
-            if (n < 0) { break }
-            if (n == 0) { continue }
-            for i in 0..n.to_u64() { raw.push_byte(scratch[i]) }
-            if (hdr_end_opt is .None) {
-                let slice = raw.view_of()
-                if (find_header_end(slice) is .Some(he)) {
-                    hdr_end_opt = .Some(he)
-                    let hdr_s = slice_to_str(slice[0..he]) ?? ""
-                    let (st, cl, ch, loc, ct) = parse_status_headers_ct(hdr_s)
-                    status = st; content_len = cl; chunked = ch; location = loc; content_type = ct
-                    if (content_len >= 0 && content_len.to_u64() > max_bytes) {
-                        s.close()
-                        return .Err("response exceeds max bytes")
-                    }
-                    if (content_len >= 0 && raw.len() >= he + content_len.to_u64()) { break }
-                } else if (raw.len() > 65536u64) {
-                    s.close()
-                    return .Err("response headers too large")
-                }
-            } else if (hdr_end_opt is .Some(he)) {
-                if (raw.len() > he && raw.len() - he > raw_cap) {
-                    s.close()
-                    return .Err("response exceeds max bytes")
-                }
-                if (content_len >= 0 && raw.len() >= he + content_len.to_u64()) { break }
-            }
-        }
-        s.close()
-        let .Some(he) = hdr_end_opt else {
-            return .Err("empty or truncated HTTP response")
-        }
-        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()) {
-            let next_raw = resolve_redirect(u, location)
-            match (validate_redirect_hop(u, next_raw, true, "GET", cur_headers, "", status)) {
-                .Ok((_nu, _nm, nh, _nb)) => {
-                    cur_headers = nh
-                    url = next_raw
-                    continue
-                }
-                .Err(e) => return .Err(e)
-            }
-        }
-        let all_bytes = std.bytes.Bytes.into_vec(move raw)
-        let body_slice = all_bytes.view_of()[he..all_bytes.len()]
-        let final_body = if (chunked) {
-            decode_chunked_body(body_slice)
-        } else if (content_len >= 0 && he + content_len.to_u64() <= all_bytes.len()) {
-            let v: Vec<u8> = Vec.with_capacity(content_len.to_u64())
-            for i in 0..content_len.to_u64() { v.push(body_slice[i]) }
-            v
-        } else {
-            let v: Vec<u8> = Vec.with_capacity(body_slice.len())
-            for i in 0..body_slice.len() { v.push(body_slice[i]) }
-            v
-        }
-        if (final_body.len() > max_bytes) {
-            return .Err("response exceeds max bytes")
-        }
-        return .Ok(HttpsBytesResponse { status: status, content_type: content_type, body: final_body, location: location })
-    }
-    .Err("too many redirects")
-}
+// =========================================================================
+// Unit Tests (pure URL/SSRF/redirect guards + offline Client.Stub & MemFs)
+// =========================================================================
 
-test "parse_url, SSRF redirect guard, header stripping, and streaming chunked decoder" {
+test "parse_url, SSRF redirect guard, and cross-origin header stripping" {
     let .Some(u) = parse_url("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin") else {
         assert false
         return
@@ -887,6 +725,15 @@ test "parse_url, SSRF redirect guard, header stripping, and streaming chunked de
     // Query without slash works
     let .Some(uq) = parse_url("https://api.example.com?x=1") else { assert false; return }
     assert uq.host == "api.example.com" && uq.path == "/?x=1"
+
+    // SSRF host checks (IPv4 private, metadata, loopback, IPv6 ULA/loopback, public IPv6 allowed)
+    assert is_blocked_ssrf_host("127.0.0.1")
+    assert is_blocked_ssrf_host("169.254.169.254")
+    assert is_blocked_ssrf_host("[::1]")
+    assert is_blocked_ssrf_host("localhost.")
+    assert is_blocked_ssrf_host("service.internal")
+    assert !is_blocked_ssrf_host("huggingface.co")
+    assert !is_blocked_ssrf_host("2606:4700:4700::1111")
 
     // Redirect security: HTTPS->HTTP downgrade blocked
     let dg = validate_redirect_hop(u, "http://huggingface.co/a", true, "GET", "Authorization: Bearer tok\r\n", "", 302)
@@ -909,30 +756,303 @@ test "parse_url, SSRF redirect guard, header stripping, and streaming chunked de
     // Cross-origin redirect with POST body (307 preserves body -> refused)
     let xbody = validate_redirect_hop(u, "https://other.example.com/hook", true, "POST", "", "{\"secret\":1}", 307)
     assert xbody is .Err(_)
+}
 
-    // Streaming chunked decoder handles split chunks & extensions byte-by-byte
-    let wire = std.bytes.of_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
-    let dec = ChunkedStreamDecoder {}
-    let out = std.bytes.Bytes.new()
-    let finished = false
-    for idx in 0..wire.len() {
-        let single = wire.view_of()[idx..(idx + 1u64)]
-        match (dec.feed(single, mut out)) {
-            .Ok(done) => { if (done) { finished = true } }
-            .Err(_) => assert false
-        }
+test "https_request handles 200 OK, headers, cross-origin redirect stripping, and HTTPS->HTTP downgrade" {
+    let redir_hdrs = http.ClientHeaders.new()
+    redir_hdrs.set("Location", "https://cdn.example.com/final") catch { _ => assert false }
+    let downgrade_hdrs = http.ClientHeaders.new()
+    downgrade_hdrs.set("Location", "http://api.example.com/insecure") catch { _ => assert false }
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+    let xpost_hdrs = http.ClientHeaders.new()
+    xpost_hdrs.set("Location", "https://other.example.com/hook") catch { _ => assert false }
+    let post302_hdrs = http.ClientHeaders.new()
+    post302_hdrs.set("Location", "https://cdn.example.com/after-post") catch { _ => assert false }
+    let rel_hdrs = http.ClientHeaders.new()
+    rel_hdrs.set("Location", "/v2/final") catch { _ => assert false }
+    let loop_hdrs = http.ClientHeaders.new()
+    loop_hdrs.set("Location", "/loop") catch { _ => assert false }
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: "https://api.example.com/ok" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("{\"ok\":true}"))
+            http.StubRoute.ok(.Get, .Url { url: "https://api.example.com/go" }, 302u16, redir_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://cdn.example.com/final" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("redirected-ok"))
+            http.StubRoute.ok(.Get, .Url { url: "https://api.example.com/down" }, 302u16, downgrade_hdrs, [])
+            http.StubRoute.ok(.Post, .Url { url: "https://api.example.com/xpost307" }, 307u16, xpost_hdrs, [])
+            http.StubRoute.ok(.Post, .Url { url: "https://api.example.com/xpost302" }, 302u16, post302_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://cdn.example.com/after-post" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("converted-to-get"))
+            http.StubRoute.ok(.Get, .Url { url: "https://api.example.com/v1/old" }, 301u16, rel_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://api.example.com/v2/final" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("relative-ok"))
+            http.StubRoute.ok(.Get, .Url { url: "https://api.example.com/loop" }, 302u16, loop_hdrs, [])
+        ]
     }
-    assert finished
-    assert (slice_to_str(out.view_of()) ?? "") == "hello world"
 
-    let raw = std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
-    let dec_all = decode_chunked_body(raw.view_of())
-    assert (slice_to_str(dec_all.view_of()) ?? "") == "hello world"
+    provide { http.Client.Stub(move cfg) } {
+        // 200 OK with custom header
+        let r1 = https_request("GET", "https://api.example.com/ok", "X-Test: 123\r\nAccept: application/json\r\n", "", 5000)
+        let .Ok(ok1) = r1 else { assert false; return }
+        assert ok1.status == 200 && ok1.body == "{\"ok\":true}"
 
-    let (st, cl, ch, loc, ct) = parse_status_headers_ct("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 42\r\nLocation: https://cdn.example/a.png\r\n\r\n")
-    assert st == 200 && cl == 42 && !ch && loc == "https://cdn.example/a.png" && ct == "image/png"
-    provide { TlsSys } {
-        let rej = https_get_bytes_checked("https://127.0.0.1/secret.png", 1024u64, 500) { _u => false }
+        // Cross-origin redirect strips Authorization/Cookie/Client-Id while keeping Accept
+        let r2 = https_request(
+            "GET",
+            "https://api.example.com/go",
+            "Authorization: Bearer topsecret\r\nCookie: sid=abc\r\nClient-Id: cid\r\nAccept: text/plain\r\n",
+            "",
+            5000,
+        )
+        let .Ok(ok2) = r2 else { assert false; return }
+        assert ok2.status == 200 && ok2.body == "redirected-ok"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].headers.get("X-Test") == .Some("123")
+        // Initial redirect hop sent Authorization
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer topsecret")
+        // Cross-origin target hop stripped Authorization, Cookie, Client-Id and kept Accept
+        assert reqs[2].headers.get("Authorization") is .None
+        assert reqs[2].headers.get("Cookie") is .None
+        assert reqs[2].headers.get("Client-Id") is .None
+        assert reqs[2].headers.get("Accept") == .Some("text/plain")
+
+        // HTTPS -> HTTP downgrade rejected
+        let r3 = https_request("GET", "https://api.example.com/down", "", "", 5000)
+        assert r3 is .Err(_)
+
+        // Cross-origin 307 POST preserves body -> refused
+        let r4 = https_request("POST", "https://api.example.com/xpost307", "Authorization: Bearer tok\r\n", "{\"secret\":1}", 5000)
+        assert r4 is .Err(_)
+
+        // Cross-origin 302 POST converts to GET, drops body, and strips Authorization
+        let r5 = https_request("POST", "https://api.example.com/xpost302", "Authorization: Bearer tok\r\nAccept: text/plain\r\n", "{\"a\":1}", 5000)
+        let .Ok(ok5) = r5 else { assert false; return }
+        assert ok5.status == 200 && ok5.body == "converted-to-get"
+
+        // Relative same-origin redirect preserves Authorization
+        let r_rel = https_request("GET", "https://api.example.com/v1/old", "Authorization: Bearer keepme\r\n", "", 5000)
+        let .Ok(ok_rel) = r_rel else { assert false; return }
+        assert ok_rel.status == 200 && ok_rel.body == "relative-ok"
+
+        // Redirect loop hits max redirects cleanly
+        let r_loop = https_request("GET", "https://api.example.com/loop", "", "", 5000)
+        assert r_loop is .Err(_)
+
+        // Non-HTTPS URL rejected
+        let r6 = https_request("GET", "http://api.example.com/ok", "", "", 5000)
+        assert r6 is .Err(_)
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "https_download_to_file streams multi-chunk payload to MemFs and cleans up partial file on mid-stream error" {
+    let payload = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Length", "${payload.len()}") catch { _ => assert false }
+    let redir_hdrs = http.ClientHeaders.new()
+    redir_hdrs.set("Location", "https://cdn.example.com/model.bin") catch { _ => assert false }
+
+    let ssrf_hdrs = http.ClientHeaders.new()
+    ssrf_hdrs.set("Location", "https://169.254.169.254/latest") catch { _ => assert false }
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: "https://huggingface.co/model.bin" }, 302u16, redir_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://cdn.example.com/model.bin" }, 200u16, ok_hdrs, std.bytes.of_str(payload))
+            http.StubRoute.ok(.Get, .Url { url: "https://huggingface.co/ssrf.bin" }, 302u16, ssrf_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://cdn.example.com/notfound.bin" }, 404u16, http.ClientHeaders.new(), std.bytes.of_str("missing"))
+            http.StubRoute {
+                method: .Some(.Get)
+                matcher: .Url { url: "https://cdn.example.com/broken.bin" }
+                reply: .BodyErr {
+                    status: 200u16
+                    headers: http.ClientHeaders.new()
+                    prefix: std.bytes.of_str("partial-data")
+                    kind: .BodyRead { detail: "connection reset" }
+                }
+            }
+        ]
+        chunk_size: 10u64
+    }
+
+    provide { http.Client.Stub(move cfg), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models") catch { _ => assert false }
+        let progress_calls: u64 = 0u64
+        let last_written: u64 = 0u64
+        let last_total: i64 = -1i64
+        let dl = https_download_to_file("https://huggingface.co/model.bin", "/models/test.bin", 15000) { written, total =>
+            progress_calls += 1u64
+            last_written = written
+            last_total = total
+        }
+        let .Ok(nbytes) = dl else { assert false; return }
+        assert nbytes == payload.len()
+        assert progress_calls >= 6u64
+        assert last_written == payload.len()
+        assert last_total == payload.len().to_i64()
+        let saved_opt: Option<str> = try std.sys.Fs.read_text("/models/test.bin")
+        assert saved_opt == .Some(payload)
+
+        // SSRF redirect hop blocked cleanly without creating file
+        let ssrf_dl = https_download_to_file("https://huggingface.co/ssrf.bin", "/models/ssrf.bin", 15000) { _w, _t => () }
+        assert ssrf_dl is .Err(_)
+        let ssrf_ex: Option<bool> = try std.sys.Fs.exists("/models/ssrf.bin")
+        assert ssrf_ex == .Some(false)
+
+        // Non-200 response rejected without creating file
+        let nf_dl = https_download_to_file("https://cdn.example.com/notfound.bin", "/models/nf.bin", 15000) { _w, _t => () }
+        assert nf_dl is .Err(_)
+        let nf_ex: Option<bool> = try std.sys.Fs.exists("/models/nf.bin")
+        assert nf_ex == .Some(false)
+
+        // Mid-stream failure must clean up partial file and close body handle
+        let broken = https_download_to_file("https://cdn.example.com/broken.bin", "/models/partial.bin", 15000) { _w, _t => () }
+        assert broken is .Err(_)
+        let exists_after: Option<bool> = try std.sys.Fs.exists("/models/partial.bin")
+        assert exists_after == .Some(false)
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "https_get_bytes_checked enforces byte cap and custom validate_hop on initial URL and redirects" {
+    let png_hdrs = http.ClientHeaders.new()
+    png_hdrs.set("Content-Type", "image/png") catch { _ => assert false }
+    let big_cl_hdrs = http.ClientHeaders.new()
+    big_cl_hdrs.set("Content-Type", "image/png") catch { _ => assert false }
+    big_cl_hdrs.set("Content-Length", "999999") catch { _ => assert false }
+    let redir_bad = http.ClientHeaders.new()
+    redir_bad.set("Location", "https://evil.example.net/avatar.png") catch { _ => assert false }
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: "https://static-cdn.jtvnw.net/ok.png" }, 200u16, png_hdrs.clone(), std.bytes.of_str("12345678"))
+            http.StubRoute.ok(.Get, .Url { url: "https://static-cdn.jtvnw.net/big.png" }, 200u16, png_hdrs.clone(), std.bytes.of_str("0123456789ABCDEF"))
+            http.StubRoute.ok(.Get, .Url { url: "https://static-cdn.jtvnw.net/big-cl.png" }, 200u16, big_cl_hdrs, std.bytes.of_str("tiny"))
+            http.StubRoute.ok(.Get, .Url { url: "https://static-cdn.jtvnw.net/redir.png" }, 302u16, redir_bad, [])
+        ]
+        chunk_size: 4u64
+    }
+
+    provide { http.Client.Stub(move cfg) } {
+        // Blocked initial URL rejected before dialing
+        let rej0 = https_get_bytes_checked("https://127.0.0.1/secret.png", 1024u64, 500) { _u => false }
+        assert rej0 is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Valid within cap
+        let ok = https_get_bytes_checked("https://static-cdn.jtvnw.net/ok.png", 8u64, 5000) { u => u.starts_with("https://static-cdn.jtvnw.net/") }
+        let .Ok(resp) = ok else { assert false; return }
+        assert resp.status == 200 && resp.content_type == "image/png" && resp.body.len() == 8u64
+
+        // Exceeding cap fails cleanly (both streaming body and Content-Length fast-reject)
+        let too_big = https_get_bytes_checked("https://static-cdn.jtvnw.net/big.png", 10u64, 5000) { u => u.starts_with("https://static-cdn.jtvnw.net/") }
+        assert too_big is .Err(_)
+        let too_big_cl = https_get_bytes_checked("https://static-cdn.jtvnw.net/big-cl.png", 1024u64, 5000) { u => u.starts_with("https://static-cdn.jtvnw.net/") }
+        assert too_big_cl is .Err(_)
+
+        // Custom validate_hop rejects redirect hop to unapproved host
+        let bad_hop = https_get_bytes_checked("https://static-cdn.jtvnw.net/redir.png", 1024u64, 5000) { u => u.starts_with("https://static-cdn.jtvnw.net/") }
+        assert bad_hop is .Err(_)
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "https_request_checked supports custom method/body/headers, response headers, and per-hop rejection" {
+    let resp_hdrs = http.ClientHeaders.new()
+    resp_hdrs.set("X-Plugin-Echo", "yes") catch { _ => assert false }
+    resp_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+    let redir_hdrs = http.ClientHeaders.new()
+    redir_hdrs.set("Location", "https://blocked.example.org/next") catch { _ => assert false }
+    let head_hdrs = http.ClientHeaders.new()
+    head_hdrs.set("Content-Length", "999999999") catch { _ => assert false }
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: "https://api.example.com/hook" }, 201u16, resp_hdrs, std.bytes.of_str("{\"saved\":true}"))
+            http.StubRoute.ok(.Get, .Url { url: "https://api.example.com/hop" }, 302u16, redir_hdrs, [])
+            http.StubRoute.ok(.Head, .Url { url: "https://api.example.com/meta" }, 200u16, head_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "http://127.0.0.1:8080/local" }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("lan-ok"))
+        ]
+    }
+
+    provide { http.Client.Stub(move cfg) } {
+        let req_hdrs: Vec<(str, str)> = [("X-Custom", "v1"), ("Content-Type", "application/json")]
+        let req_body = std.bytes.of_str("{\"hello\":\"world\"}")
+        let res = https_request_checked(
+            "POST",
+            "https://api.example.com/hook",
+            req_hdrs.view_of(),
+            req_body.view_of(),
+            65536u64,
+            5u32,
+            5000,
+            false,
+        ) { u => u.starts_with("https://api.example.com/") }
+        let .Ok((status, out_hdrs, out_body)) = res else { assert false; return }
+        assert status == 201
+        assert find_header_ci(out_hdrs.view_of(), "x-plugin-echo") == "yes"
+        assert (std.text.from_utf8(out_body) ?? "") == "{\"saved\":true}"
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method is .Post
+        assert sent[0].headers.get("X-Custom") == .Some("v1")
+
+        // Redirect hop rejected by validate_hop
+        let empty_hdrs: Vec<(str, str)> = []
+        let empty_body: Vec<u8> = []
+        let rej = https_request_checked(
+            "GET",
+            "https://api.example.com/hop",
+            empty_hdrs.view_of(),
+            empty_body.view_of(),
+            65536u64,
+            5u32,
+            5000,
+            false,
+        ) { u => u.starts_with("https://api.example.com/") }
         assert rej is .Err(_)
+
+        // HEAD response with huge Content-Length succeeds when body is empty
+        let head_res = https_request_checked(
+            "HEAD",
+            "https://api.example.com/meta",
+            empty_hdrs.view_of(),
+            empty_body.view_of(),
+            1024u64,
+            5u32,
+            5000,
+            false,
+        ) { _u => true }
+        let .Ok((hst, _hh, hb)) = head_res else { assert false; return }
+        assert hst == 200 && hb.is_empty()
+
+        // allow_private=false blocks loopback, allow_private=true permits it
+        let priv_rej = https_request_checked(
+            "GET",
+            "http://127.0.0.1:8080/local",
+            empty_hdrs.view_of(),
+            empty_body.view_of(),
+            1024u64,
+            5u32,
+            5000,
+            false,
+        ) { _u => true }
+        assert priv_rej is .Err(_)
+
+        let priv_ok = https_request_checked(
+            "GET",
+            "http://127.0.0.1:8080/local",
+            empty_hdrs.view_of(),
+            empty_body.view_of(),
+            1024u64,
+            5u32,
+            5000,
+            true,
+        ) { _u => true }
+        let .Ok((pst, _ph, pb)) = priv_ok else { assert false; return }
+        assert pst == 200 && (std.text.from_utf8(pb) ?? "") == "lan-ok"
+        assert http.ClientStubCtrl.open_body_count() == 0u64
     }
 }

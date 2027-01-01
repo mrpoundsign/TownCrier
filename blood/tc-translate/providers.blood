@@ -246,6 +246,22 @@ fn json_i64_field(cur: std.json.Cursor, key: str) -> i64 {
     try { cur.field(key)?.as_i64()? } catch { _ => 0 }
 }
 
+fn provider_timeout(total_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: std.num.min<u64>(10_000u64, total_ms)
+        headers_ms: total_ms
+        total_ms: total_ms
+        idle_ms: total_ms
+    }
+}
+
+fn execute_provider_text(provider: str, req: http.ClientRequest) -> Result<str, str> needs { http.Client } {
+    let resp = http.Client.execute(req) catch { e => return .Err("${provider} error: ${e.describe()}") }
+    if (resp.status != 200u16) { return .Err("${provider} HTTP ${resp.status}") }
+    let body = resp.text() catch { e => return .Err("${provider} error: ${e.describe()}") }
+    .Ok(body)
+}
+
 // -------------------------------------------------------------------------
 // MyMemory Free Default Provider (pkg/translate/mymemory.go)
 // -------------------------------------------------------------------------
@@ -294,29 +310,15 @@ pub fn parse_mymemory_response(raw_body: str) -> Result<str, (bool, str)> {
     .Ok(translated)
 }
 
-/// Free default MyMemory translation over TLS (`https://api.mymemory.translated.net/get`).
+/// Free default MyMemory translation over `http.Client` (`https://api.mymemory.translated.net/get`).
 pub fn translate_mymemory(
     text: str,
     source_lang: str,
     target_lang: str,
     contact_email: str,
     api_key: str,
-) -> Result<str, str> needs { tc_tls.TlsSys } {
-    let src = normalize_lang_code(source_lang)
-    let tgt = normalize_lang_code(target_lang)
-    let eff_src = if (src.is_empty() || src == "auto") { detect_language(text).lang } else { src }
-    if (eff_src.is_empty() || eff_src == tgt) { return .Ok("") }
-    let url = build_mymemory_url(DEFAULT_MYMEMORY_URL, text, eff_src, tgt, contact_email, api_key)
-    let hdrs = "User-Agent: TownCrier-TTS/1.0 (https://github.com/mrpoundsign/TownCrier)\r\n"
-    let resp = match (tc_tls.https_request("GET", url, hdrs, "", 10000)) {
-        .Ok(r) => r
-        .Err(e) => return .Err("MyMemory error: ${e}")
-    }
-    if (resp.status != 200) { return .Err("MyMemory HTTP ${resp.status}") }
-    match (parse_mymemory_response(resp.body)) {
-        .Ok(t) => .Ok(t)
-        .Err((_, msg)) => .Err(msg)
-    }
+) -> Result<str, str> needs { http.Client } {
+    translate_mymemory_http(DEFAULT_MYMEMORY_URL, text, source_lang, target_lang, contact_email, api_key)
 }
 
 /// MyMemory translation over `http.Client` (supports custom endpoints & offline `http.Client.Stub` tests).
@@ -333,12 +335,14 @@ pub fn translate_mymemory_http(
     let eff_src = if (src.is_empty() || src == "auto") { detect_language(text).lang } else { src }
     if (eff_src.is_empty() || eff_src == tgt) { return .Ok("") }
     let url = build_mymemory_url(base_url, text, eff_src, tgt, contact_email, api_key)
-    let raw_body = try {
-        let req = http.ClientRequest.get(url)
-        let r = http.Client.execute(req)?.filter_status_ok()?
-        r.text()?
-    } catch {
-        _ => return .Err("MyMemory HTTP error")
+    let req = http.ClientRequest.get(url)
+        .with_timeout(provider_timeout(10_000u64))
+        .with_header("User-Agent", "TownCrier-TTS/1.0 (https://github.com/mrpoundsign/TownCrier)") catch {
+            _ => return .Err("MyMemory error: invalid header")
+        }
+    let raw_body = match (execute_provider_text("MyMemory", req)) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
     }
     match (parse_mymemory_response(raw_body)) {
         .Ok(t) => .Ok(t)
@@ -351,7 +355,7 @@ pub fn translate_mymemory_http(
 // -------------------------------------------------------------------------
 
 /// DeepL API v2 (auto-selects free vs pro endpoint from `:fx` key suffix).
-pub fn translate_deepl(api_key: str, text: str, target_lang: str) -> Result<str, str> needs { tc_tls.TlsSys } {
+pub fn translate_deepl(api_key: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client } {
     let key = api_key.trim()
     if (key.is_empty()) { return .Err("missing DeepL API key") }
     let tgt_norm = normalize_lang_code(target_lang)
@@ -363,18 +367,21 @@ pub fn translate_deepl(api_key: str, text: str, target_lang: str) -> Result<str,
     } else {
         "https://api.deepl.com/v2/translate"
     }
-    let body = std.json.encode(DeepLReq {
-        text: [text.clone()]
-        target_lang: std.text.ascii_upper_str(target_lang.trim())
-    })
-    let hdrs = "Content-Type: application/json\r\nAuthorization: DeepL-Auth-Key ${key}\r\n"
-    let resp = match (tc_tls.https_request("POST", url, hdrs, body, 15000)) {
-        .Ok(r) => r
-        .Err(e) => return .Err("DeepL error: ${e}")
+    let req = http.ClientRequest.post(url)
+        .with_timeout(provider_timeout(15_000u64))
+        .with_json(DeepLReq {
+            text: [text.clone()]
+            target_lang: std.text.ascii_upper_str(target_lang.trim())
+        })
+        .with_header("Authorization", "DeepL-Auth-Key ${key}") catch {
+            _ => return .Err("DeepL error: invalid API key header")
+        }
+    let raw_body = match (execute_provider_text("DeepL", req)) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
     }
-    if (resp.status != 200) { return .Err("DeepL HTTP ${resp.status}") }
     let parsed = try {
-        let cur = std.json.Cursor.new(std.bytes.of_str(resp.body).view_of())
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
         let arr = cur.field("translations")?
         let first = arr.index(0)?
         first.field("text")?.as_str()?
@@ -389,23 +396,26 @@ pub fn translate_deepl(api_key: str, text: str, target_lang: str) -> Result<str,
 // -------------------------------------------------------------------------
 
 /// Google Cloud Translation v2 API (with HTML entity unescaping on response text).
-pub fn translate_google(api_key: str, text: str, target_lang: str) -> Result<str, str> needs { tc_tls.TlsSys } {
+pub fn translate_google(api_key: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client } {
     let key = api_key.trim()
     if (key.is_empty()) { return .Err("missing Google Cloud API key") }
     let url = "https://translation.googleapis.com/language/translate/v2"
-    let body = std.json.encode(GoogleReq {
-        q: text.clone()
-        target: std.text.ascii_lower_str(target_lang.trim())
-        format: "text"
-    })
-    let hdrs = "Content-Type: application/json\r\nX-Goog-Api-Key: ${key}\r\n"
-    let resp = match (tc_tls.https_request("POST", url, hdrs, body, 15000)) {
-        .Ok(r) => r
-        .Err(e) => return .Err("Google Translate error: ${e}")
+    let req = http.ClientRequest.post(url)
+        .with_timeout(provider_timeout(15_000u64))
+        .with_json(GoogleReq {
+            q: text.clone()
+            target: std.text.ascii_lower_str(target_lang.trim())
+            format: "text"
+        })
+        .with_header("X-Goog-Api-Key", key) catch {
+            _ => return .Err("Google Translate error: invalid API key header")
+        }
+    let raw_body = match (execute_provider_text("Google Translate", req)) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
     }
-    if (resp.status != 200) { return .Err("Google Translate HTTP ${resp.status}") }
     let parsed = try {
-        let cur = std.json.Cursor.new(std.bytes.of_str(resp.body).view_of())
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
         let arr = cur.field("data")?.field("translations")?
         let first = arr.index(0)?
         first.field("translatedText")?.as_str()?
@@ -420,36 +430,23 @@ pub fn translate_google(api_key: str, text: str, target_lang: str) -> Result<str
 // LibreTranslate (`POST /translate`)
 // -------------------------------------------------------------------------
 
-pub fn translate_libretranslate(endpoint: str, api_key: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client, tc_tls.TlsSys } {
+pub fn translate_libretranslate(endpoint: str, api_key: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client } {
     let base = endpoint.trim()
     if (base.is_empty()) { return .Err("missing LibreTranslate URL") }
     let trimmed = if (base.ends_with("/")) { base[0..base.len() - 1].clone() } else { base }
     let url = if (trimmed.ends_with("/translate")) { trimmed } else { "${trimmed}/translate" }
-    let body = std.json.encode(LibreReq {
-        q: text.clone()
-        source: "auto"
-        target: std.text.ascii_lower_str(target_lang.trim())
-        format: "text"
-        api_key: api_key.trim()
-    })
-    let raw_body = if (url.starts_with("https://")) {
-        let resp = match (tc_tls.https_request("POST", url, "Content-Type: application/json\r\n", body, 15000)) {
-            .Ok(r) => r
-            .Err(e) => return .Err("LibreTranslate error: ${e}")
-        }
-        if (resp.status != 200) { return .Err("LibreTranslate HTTP ${resp.status}") }
-        resp.body
-    } else {
-        try {
-            let req = http.ClientRequest.post(url).with_json(LibreReq {
-                q: text.clone(), source: "auto", target: std.text.ascii_lower_str(target_lang.trim())
-                format: "text", api_key: api_key.trim()
-            })
-            let r = http.Client.execute(req)?.filter_status_ok()?
-            r.text()?
-        } catch {
-            _ => return .Err("LibreTranslate HTTP error")
-        }
+    let req = http.ClientRequest.post(url)
+        .with_timeout(provider_timeout(15_000u64))
+        .with_json(LibreReq {
+            q: text.clone()
+            source: "auto"
+            target: std.text.ascii_lower_str(target_lang.trim())
+            format: "text"
+            api_key: api_key.trim()
+        })
+    let raw_body = match (execute_provider_text("LibreTranslate", req)) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
     }
     let parsed = try {
         let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
@@ -623,7 +620,7 @@ pub fn parse_ollama_structured_response(
     (out_text, resolved_src, false)
 }
 
-/// Calls Ollama's plain-HTTP `/v1/chat/completions` endpoint with Go's 2-line structured prompt.
+/// Calls Ollama's `/v1/chat/completions` endpoint (HTTP or HTTPS) with Go's 2-line structured prompt.
 /// Returns `.Ok((translated, source_lang, skipped))`.
 pub fn translate_ollama_structured_http(
     endpoint: str,
@@ -649,15 +646,17 @@ pub fn translate_ollama_structured_http(
         model: mdl, messages: msgs, temperature: temp, stream: false, reasoning_effort: effort
     }
 
-    let raw_body = try {
-        let req = http.ClientRequest.post(url).with_json(req_obj)
-        let authed = if (!api_key.trim().is_empty()) {
-            req.with_bearer(api_key.trim())?
-        } else { req }
-        let r = http.Client.execute(authed)?.filter_status_ok()?
-        r.text()?
-    } catch {
-        _ => return .Err("Ollama HTTP error")
+    let base_req = http.ClientRequest.post(url)
+        .with_timeout(provider_timeout(25_000u64))
+        .with_json(req_obj)
+    let req = if (!api_key.trim().is_empty()) {
+        base_req.with_bearer(api_key.trim()) catch { _ => return .Err("Ollama error: invalid API key header") }
+    } else {
+        base_req
+    }
+    let raw_body = match (execute_provider_text("Ollama", req)) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
     }
 
     let content = try {
@@ -684,51 +683,12 @@ pub fn translate_ollama_structured(
     source_lang: str,
     force_translate: bool,
     custom: Option<OllamaPromptConfig>,
-) -> Result<(str, str, bool), str> needs { http.Client, tc_tls.TlsSys } {
-    let url = ollama_chat_completions_url(endpoint)
-    if (!url.starts_with("https://")) {
-        return translate_ollama_structured_http(endpoint, model, api_key, text, target_lang, source_lang, force_translate, custom)
-    }
-    let mdl = if (model.trim().is_empty()) { "gemma4:12b" } else { model.trim() }
-    let temp: f64 = if (custom is .Some(c)) { c.temperature } else { 0.0 }
-    let effort: str = if (custom is .Some(c)) {
-        let re = std.text.ascii_lower_str(c.reasoning_effort.trim())
-        if (re == "default" || re == "auto") { "" } else { c.reasoning_effort.trim() }
-    } else {
-        "none"
-    }
-    let msgs = build_ollama_structured_messages(text, target_lang, force_translate, custom)
-    let req_obj = OpenAIChatReq {
-        model: mdl, messages: msgs, temperature: temp, stream: false, reasoning_effort: effort
-    }
-
-    let hdrs = if (!api_key.trim().is_empty()) {
-        "Content-Type: application/json\r\nAuthorization: Bearer ${api_key.trim()}\r\n"
-    } else {
-        "Content-Type: application/json\r\n"
-    }
-    let resp = match (tc_tls.https_request("POST", url, hdrs, std.json.encode(req_obj), 25000)) {
-        .Ok(r) => r
-        .Err(e) => return .Err("Ollama error: ${e}")
-    }
-    if (resp.status != 200) { return .Err("Ollama HTTP ${resp.status}") }
-    let raw_body = resp.body
-
-    let content = try {
-        let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
-        let ch0 = cur.field("choices")?.index(0)?
-        ch0.field("message")?.field("content")?.as_str()?
-    } catch {
-        _ => return .Err("Ollama invalid /v1/chat/completions JSON")
-    }
-    let (tr, src, skipped) = parse_ollama_structured_response(content, target_lang, source_lang, force_translate)
-    if (skipped) { return .Ok(("", target_lang.clone(), true)) }
-    if (tr.is_empty()) { return .Err("Ollama empty translation") }
-    .Ok((tr, src, false))
+) -> Result<(str, str, bool), str> needs { http.Client } {
+    translate_ollama_structured_http(endpoint, model, api_key, text, target_lang, source_lang, force_translate, custom)
 }
 
 /// Ollama direct `/api/chat` translation (kept for backwards compatibility).
-pub fn translate_ollama(endpoint: str, model: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client, tc_tls.TlsSys } {
+pub fn translate_ollama(endpoint: str, model: str, text: str, target_lang: str) -> Result<str, str> needs { http.Client } {
     let base = endpoint.trim()
     if (base.is_empty()) { return .Err("missing Ollama URL") }
     let trimmed = if (base.ends_with("/")) { base[0..base.len() - 1].clone() } else { base }
@@ -743,21 +703,12 @@ pub fn translate_ollama(endpoint: str, model: str, text: str, target_lang: str) 
         ]
         stream: false
     }
-    let raw_body = if (url.starts_with("https://")) {
-        let resp = match (tc_tls.https_request("POST", url, "Content-Type: application/json\r\n", std.json.encode(req_obj), 25000)) {
-            .Ok(r) => r
-            .Err(e) => return .Err("Ollama error: ${e}")
-        }
-        if (resp.status != 200) { return .Err("Ollama HTTP ${resp.status}") }
-        resp.body
-    } else {
-        try {
-            let req = http.ClientRequest.post(url).with_json(req_obj)
-            let r = http.Client.execute(req)?.filter_status_ok()?
-            r.text()?
-        } catch {
-            _ => return .Err("Ollama HTTP error")
-        }
+    let req = http.ClientRequest.post(url)
+        .with_timeout(provider_timeout(25_000u64))
+        .with_json(req_obj)
+    let raw_body = match (execute_provider_text("Ollama", req)) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
     }
     let parsed = try {
         let cur = std.json.Cursor.new(std.bytes.of_str(raw_body).view_of())
@@ -813,5 +764,206 @@ test "HTML entity unescaping, MyMemory provider, and Ollama 2-line structured /v
 
         let (tr2, _src2, skip2) = parse_ollama_structured_response("LANG: en\nOUT: SKIP", "en", "", false)
         assert skip2 && tr2 == ""
+    }
+}
+
+test "translate_mymemory sends User-Agent, 10s timeout, and handles quota and HTTP errors" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/get",
+            200,
+            "{\"responseData\":{\"translatedText\":\"Good &amp; bright!\"},\"quotaFinished\":false,\"responseStatus\":200}",
+        )
+        let .Ok(tr) = translate_mymemory("Buenos dias", "es", "en", "dev@example.com", "mm-key-1") else {
+            assert false
+            return
+        }
+        assert tr == "Good & bright!"
+
+        // Same-language short-circuit makes zero extra requests
+        let .Ok(skip_tr) = translate_mymemory("hello world", "en", "en", "", "") else {
+            assert false
+            return
+        }
+        assert skip_tr == ""
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].url.starts_with("https://api.mymemory.translated.net/get?")
+        assert reqs[0].url.contains("de=dev%40example.com")
+        assert reqs[0].url.contains("key=mm-key-1")
+        assert reqs[0].headers.get("User-Agent") == .Some("TownCrier-TTS/1.0 (https://github.com/mrpoundsign/TownCrier)")
+        assert reqs[0].timeout.total_ms == 10_000u64
+
+        // Quota-finished payload
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/get", 200, "{\"quotaFinished\":true}")
+        assert translate_mymemory("Hola", "es", "en", "", "") == .Err("daily MyMemory free quota reached")
+
+        // Non-200 HTTP status preserved
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/get", 429, "rate limited")
+        assert translate_mymemory("Hola", "es", "en", "", "") == .Err("MyMemory HTTP 429")
+    }
+}
+
+test "translate_deepl routes free vs pro, enforces 15s timeout, guards tl/hi, and preserves HTTP 456" {
+    provide { http.Client.Stub(.empty()) } {
+        assert translate_deepl("", "Hola", "en") == .Err("missing DeepL API key")
+        assert translate_deepl("abc:fx", "Hello", "tl") == .Err("DeepL does not support target language 'tl'")
+        assert translate_deepl("abc:fx", "Hello", "hi") == .Err("DeepL does not support target language 'hi'")
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        http.ClientStubCtrl.on(
+            .Post,
+            .Url { url: "https://api-free.deepl.com/v2/translate" },
+            200,
+            "{\"translations\":[{\"text\":\"Hello free\"}]}",
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Url { url: "https://api.deepl.com/v2/translate" },
+            200,
+            "{\"translations\":[{\"text\":\"Hello pro\"}]}",
+        )
+
+        assert translate_deepl("free-key:fx", "Hola", "en") == .Ok("Hello free")
+        assert translate_deepl("pro-key-999", "Hola", "en") == .Ok("Hello pro")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].headers.get("Authorization") == .Some("DeepL-Auth-Key free-key:fx")
+        assert reqs[0].timeout.total_ms == 15_000u64
+        assert reqs[1].headers.get("Authorization") == .Some("DeepL-Auth-Key pro-key-999")
+        assert reqs[1].timeout.total_ms == 15_000u64
+
+        // DeepL quota exceeded (HTTP 456) and transport failure
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v2/translate", 456, "{\"message\":\"Quota exceeded\"}")
+        assert translate_deepl("free-key:fx", "Hola", "en") == .Err("DeepL HTTP 456")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Exact { path: "/v2/translate" }, .Timeout { phase: .Total })
+        let .Err(te) = translate_deepl("free-key:fx", "Hola", "en") else {
+            assert false
+            return
+        }
+        assert te.starts_with("DeepL error: ")
+    }
+}
+
+test "translate_google sends X-Goog-Api-Key, unescapes HTML, and preserves HTTP errors" {
+    provide { http.Client.Stub(.empty()) } {
+        assert translate_google("", "Hola", "en") == .Err("missing Google Cloud API key")
+
+        http.ClientStubCtrl.on(
+            .Post,
+            .Url { url: "https://translation.googleapis.com/language/translate/v2" },
+            200,
+            "{\"data\":{\"translations\":[{\"translatedText\":\"It&#39;s &amp; fine\"}]}}",
+        )
+        assert translate_google("goog-key-1", "Esta bien", "en") == .Ok("It's & fine")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("X-Goog-Api-Key") == .Some("goog-key-1")
+        assert reqs[0].timeout.total_ms == 15_000u64
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/language/translate/v2", 403, "forbidden")
+        assert translate_google("goog-key-1", "Esta bien", "en") == .Err("Google Translate HTTP 403")
+    }
+}
+
+test "translate_libretranslate handles http and https uniformly with 15s timeout" {
+    provide { http.Client.Stub(.empty()) } {
+        assert translate_libretranslate("", "", "Hola", "en") == .Err("missing LibreTranslate URL")
+
+        http.ClientStubCtrl.on_post("/translate", 200, "{\"translatedText\":\"Hello Libre\"}")
+        assert translate_libretranslate("http://libre.local:5000/", "lk-1", "Hola", "en") == .Ok("Hello Libre")
+        assert translate_libretranslate("https://libre.example.com/translate", "", "Hola", "en") == .Ok("Hello Libre")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].url == "http://libre.local:5000/translate"
+        assert reqs[0].timeout.total_ms == 15_000u64
+        assert reqs[1].url == "https://libre.example.com/translate"
+        assert reqs[1].timeout.total_ms == 15_000u64
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/translate", 500, "internal error")
+        assert translate_libretranslate("https://libre.example.com", "", "Hola", "en") == .Err("LibreTranslate HTTP 500")
+    }
+}
+
+test "translate_ollama_structured and translate_ollama handle http and https uniformly with 25s timeout" {
+    provide { http.Client.Stub(.empty()) } {
+        // Structured /v1/chat/completions over HTTPS with bearer token and over HTTP with SKIP
+        http.ClientStubCtrl.on(
+            .Post,
+            .Url { url: "https://ollama.example.com/v1/chat/completions" },
+            200,
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"LANG: es\\nOUT: Good game!\"}}]}",
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Url { url: "http://127.0.0.1:11434/v1/chat/completions" },
+            200,
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"LANG: en\\nOUT: SKIP\"}}]}",
+        )
+
+        let .Ok((tr_s, src_s, skip_s)) = translate_ollama_structured(
+            "https://ollama.example.com",
+            "gemma4:12b",
+            "oll-secret",
+            "Buena partida",
+            "en",
+            "es",
+            false,
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        assert !skip_s && src_s == "es" && tr_s == "Good game!"
+
+        let .Ok((tr_skip, _, skipped)) = translate_ollama_structured(
+            "http://127.0.0.1:11434",
+            "",
+            "",
+            "nice clutch",
+            "en",
+            "en",
+            false,
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        assert skipped && tr_skip == ""
+
+        // Legacy /api/chat over HTTP and HTTPS
+        assert translate_ollama("", "gemma4:12b", "Hola", "en") == .Err("missing Ollama URL")
+        http.ClientStubCtrl.on_post("/api/chat", 200, "{\"message\":{\"content\":\"Hello legacy\"}}")
+        assert translate_ollama("http://127.0.0.1:11434", "gemma4:12b", "Hola", "en") == .Ok("Hello legacy")
+        assert translate_ollama("https://ollama.example.com/api/chat", "", "Hola", "en") == .Ok("Hello legacy")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer oll-secret")
+        assert reqs[0].timeout.total_ms == 25_000u64
+        assert reqs[1].headers.get("Authorization") is .None
+        assert reqs[1].timeout.total_ms == 25_000u64
+        assert reqs[2].url == "http://127.0.0.1:11434/api/chat"
+        assert reqs[2].timeout.total_ms == 25_000u64
+        assert reqs[3].url == "https://ollama.example.com/api/chat"
+        assert reqs[3].timeout.total_ms == 25_000u64
+
+        // Non-200 HTTP status preserved
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, "busy")
+        assert translate_ollama_structured("https://ollama.example.com", "", "", "Hola", "en", "es", false, .None) == .Err("Ollama HTTP 503")
+        http.ClientStubCtrl.on_post("/api/chat", 502, "bad gateway")
+        assert translate_ollama("https://ollama.example.com", "", "Hola", "en") == .Err("Ollama HTTP 502")
     }
 }

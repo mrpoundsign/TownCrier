@@ -1,5 +1,7 @@
 /*
- * OS-native TLS 1.2 + TLS 1.3 TCP client bridge for TownCrier Blood.
+ * Minimal OS-native TLS 1.2 + TLS 1.3 TCP client bridge for TownCrier Blood (`tc-tls12`).
+ * Exists solely for TLS 1.2-only chat endpoints (`irc.chat.twitch.tv:6697`, `ws-us2.pusher.com:443`)
+ * until upstream Blood `tls.awslc` adds TLS 1.2 support.
  * - Linux: dlopen("libssl.so.3") (zero -dev header dependency) with full CA + hostname verification.
  * - Windows: native Schannel (secur32 + crypt32 + ws2_32, zero external DLLs) with automatic
  *   Windows CertStore validation + SNI/hostname verification.
@@ -26,7 +28,7 @@ static void set_err(const char *msg) {
     g_last_err[n] = '\0';
 }
 
-int32_t tc_tls_last_error(uint8_t *out, int32_t cap) {
+int32_t tc_tls12_last_error(uint8_t *out, int32_t cap) {
     if (!out || cap <= 0) return 0;
     size_t n = strlen(g_last_err);
     if ((int32_t)n >= cap) n = (size_t)(cap - 1);
@@ -262,7 +264,7 @@ static SOCKET win_tcp_connect(const char *host, uint16_t port, int32_t timeout_m
     return s;
 }
 
-int64_t tc_tls_connect_checked(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms, int32_t block_private) {
+static int64_t tc_tls12_connect_checked(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms, int32_t block_private) {
     char host[256];
     copy_host(host_ptr, host_len, host, sizeof(host));
     if (host[0] == '\0') {
@@ -437,11 +439,11 @@ int64_t tc_tls_connect_checked(const uint8_t *host_ptr, int32_t host_len, uint16
     return (int64_t)(slot + 1);
 }
 
-int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms) {
-    return tc_tls_connect_checked(host_ptr, host_len, port, timeout_ms, 0);
+int64_t tc_tls12_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms) {
+    return tc_tls12_connect_checked(host_ptr, host_len, port, timeout_ms, 0);
 }
 
-int32_t tc_tls_write(int64_t handle, const uint8_t *buf, int32_t len) {
+int32_t tc_tls12_write(int64_t handle, const uint8_t *buf, int32_t len) {
     if (handle <= 0 || handle > MAX_TLS_CONNS || !buf || len < 0) return -1;
     WinTlsConn *c = &g_conns[handle - 1];
     if (!c->in_use || !c->has_ctx) return -1;
@@ -504,7 +506,7 @@ static int win_drain_plain(WinTlsConn *c, uint8_t *out, int32_t cap) {
     return (int)take;
 }
 
-int32_t tc_tls_read(int64_t handle, uint8_t *buf, int32_t cap, int32_t timeout_ms) {
+int32_t tc_tls12_read(int64_t handle, uint8_t *buf, int32_t cap, int32_t timeout_ms) {
     if (handle <= 0 || handle > MAX_TLS_CONNS || !buf || cap <= 0) return -1;
     WinTlsConn *c = &g_conns[handle - 1];
     if (!c->in_use || !c->has_ctx) return -1;
@@ -588,7 +590,7 @@ int32_t tc_tls_read(int64_t handle, uint8_t *buf, int32_t cap, int32_t timeout_m
     }
 }
 
-void tc_tls_close(int64_t handle) {
+void tc_tls12_close(int64_t handle) {
     if (handle <= 0 || handle > MAX_TLS_CONNS) return;
     AcquireSRWLockExclusive(&g_lock);
     win_free_conn(&g_conns[handle - 1]);
@@ -798,7 +800,7 @@ static int linux_tcp_connect(const char *host, uint16_t port, int32_t timeout_ms
     return fd;
 }
 
-int64_t tc_tls_connect_checked(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms, int32_t block_private) {
+static int64_t tc_tls12_connect_checked(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms, int32_t block_private) {
     char host[256];
     copy_host(host_ptr, host_len, host, sizeof(host));
     if (host[0] == '\0') {
@@ -871,11 +873,11 @@ int64_t tc_tls_connect_checked(const uint8_t *host_ptr, int32_t host_len, uint16
     return (int64_t)(slot + 1);
 }
 
-int64_t tc_tls_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms) {
-    return tc_tls_connect_checked(host_ptr, host_len, port, timeout_ms, 0);
+int64_t tc_tls12_connect(const uint8_t *host_ptr, int32_t host_len, uint16_t port, int32_t timeout_ms) {
+    return tc_tls12_connect_checked(host_ptr, host_len, port, timeout_ms, 0);
 }
 
-int32_t tc_tls_write(int64_t handle, const uint8_t *buf, int32_t len) {
+int32_t tc_tls12_write(int64_t handle, const uint8_t *buf, int32_t len) {
     if (handle <= 0 || handle > MAX_TLS_CONNS || !buf || len < 0) return -1;
     LinuxTlsConn *c = &g_conns[handle - 1];
     if (!c->in_use || !c->ssl) return -1;
@@ -892,7 +894,7 @@ int32_t tc_tls_write(int64_t handle, const uint8_t *buf, int32_t len) {
     return sent;
 }
 
-int32_t tc_tls_read(int64_t handle, uint8_t *buf, int32_t cap, int32_t timeout_ms) {
+int32_t tc_tls12_read(int64_t handle, uint8_t *buf, int32_t cap, int32_t timeout_ms) {
     if (handle <= 0 || handle > MAX_TLS_CONNS || !buf || cap <= 0) return -1;
     LinuxTlsConn *c = &g_conns[handle - 1];
     if (!c->in_use || !c->ssl) return -1;
@@ -916,7 +918,7 @@ int32_t tc_tls_read(int64_t handle, uint8_t *buf, int32_t cap, int32_t timeout_m
     return -1;
 }
 
-void tc_tls_close(int64_t handle) {
+void tc_tls12_close(int64_t handle) {
     if (handle <= 0 || handle > MAX_TLS_CONNS) return;
     pthread_mutex_lock(&g_lock);
     linux_free_conn(&g_conns[handle - 1]);

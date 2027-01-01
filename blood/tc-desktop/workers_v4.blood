@@ -911,7 +911,7 @@ fn dispatch_v1_with_kv(
     mut host_ctx: tc_pluginhost.PluginHostContext,
     mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
     now_w: i64,
-) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     sess.dispatch_v1_with_kv(env, man, mut host_ctx, mut kv_opt, now_w)
 }
 
@@ -926,7 +926,7 @@ fn render_plugin_view_live(
     ev_tx: std.sync.Sink<BackendEvent>,
     mut last_ui_patch_revs: Map<str, u64>,
     now_w: i64,
-) -> Result<(), str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<(), str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     rpc_req_seq += 1u64
     let r_env = tc_proto.HostEnvelope {
         request_id: rpc_req_seq
@@ -959,7 +959,7 @@ fn resync_patched_views(
     ev_tx: std.sync.Sink<BackendEvent>,
     mut last_ui_patch_revs: Map<str, u64>,
     now_w: i64,
-) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     for (pid, vid) in pairs {
         if (wasm_sessions.remove(pid) is .Some(sess)) {
             let fatal_err: Option<str> = if (wasm_manifests.lookup(pid) is .Some(man)) {
@@ -1055,7 +1055,7 @@ pub fn run_bot_plugin_worker(
     plugin_meta_tx: std.sync.Sink<PluginManifestLoaded>,
     panic_flag: std.sync.Atomic<bool>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs, std.sys.Clock } {
+) needs { tc_wasm.WasmSys, http.Client, std.sys.Fs, std.sys.Clock } {
     let qmgr = tc_bot.BotQueueManager.new()
     let rt_state = tc_bot.RichRuntimeState.new()
     let rpc_state = tc_pluginhost.HostRpcState {}

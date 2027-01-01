@@ -173,10 +173,8 @@ fn run_tiktok_session_once(
                         }
                     }
                 }
-                .Ping(data) => {
-                    let pdl = http.read_deadline(std.sys.Clock.now(), 2000u64)
-                    ws.send_pong(data.view_of(), pdl) catch { _ => () }
-                }
+                // http.WsConn replies to Ping frames automatically (auto_pong: true).
+                .Ping(_) => ()
                 .Closed(_) => {
                     on_status(false, "TikTok bridge closed")
                     closed_cleanly = true

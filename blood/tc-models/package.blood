@@ -2,7 +2,8 @@ Package {
     name: "tc_models"
     version: "0.1.0"
     deps: [
-        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-proc", source: .Path { path: "../tc-proc" } }
     ]
 }

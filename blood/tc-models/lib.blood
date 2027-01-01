@@ -370,22 +370,39 @@ pub fn verify_archive_sha256_optional(path: str, expected_hex: str) -> Result<st
     .Ok(got)
 }
 
+priv fn download_verified_file(
+    url: str,
+    dest: str,
+    expected_sha256: str,
+    timeout_ms: i32,
+    on_progress: (u64, i64) -> (),
+) -> Result<str, str> needs { http.Client, std.sys.Fs } {
+    let tmp = "${dest}.part"
+    let completed = false
+    defer {
+        if (!completed) {
+            let _rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(tmp)
+        }
+    }
+    if (tc_tls.https_download_to_file(url, tmp, timeout_ms, on_progress) is .Err(e)) {
+        return .Err(e)
+    }
+    if (verify_file_sha256(tmp, expected_sha256) is .Err(e)) {
+        return .Err(e)
+    }
+    std.sys.Fs.rename(tmp, dest) catch {
+        _ => return .Err("rename failed: ${dest}")
+    }
+    completed = true
+    .Ok(dest.clone())
+}
+
 /// Downloads and SHA-256-verifies silero_vad.onnx into `<models_root>/stt/`.
-pub fn download_silero_vad(models_root: str, on_progress: (u64, i64) -> ()) -> Result<str, str> needs { tc_tls.TlsSys, std.sys.Fs } {
+pub fn download_silero_vad(models_root: str, on_progress: (u64, i64) -> ()) -> Result<str, str> needs { http.Client, std.sys.Fs } {
     let dir = stt_dir(models_root)
     std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("mkdir failed: ${dir}") }
     let dest = silero_vad_path(models_root)
-    let tmp = "${dest}.part"
-    if (tc_tls.https_download_to_file(SILERO_VAD_URL, tmp, 30000, on_progress) is .Err(e)) {
-        std.sys.Fs.remove(tmp) catch { _ => () }
-        return .Err(e)
-    }
-    if (verify_file_sha256(tmp, SILERO_VAD_SHA256) is .Err(e)) {
-        std.sys.Fs.remove(tmp) catch { _ => () }
-        return .Err(e)
-    }
-    std.sys.Fs.rename(tmp, dest) catch { _ => return .Err("rename failed: ${dest}") }
-    .Ok(dest)
+    download_verified_file(SILERO_VAD_URL, dest, SILERO_VAD_SHA256, 30000, on_progress)
 }
 
 /// Downloads and SHA-256-verifies a quantized GGML Whisper model for towncrier-whisper.
@@ -393,23 +410,14 @@ pub fn download_whisper_ggml(
     models_root: str,
     family: str,
     on_progress: (u64, i64) -> (),
-) -> Result<str, str> needs { tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<str, str> needs { http.Client, std.sys.Fs } {
     let .Some(spec) = find_stt_spec(family) else { return .Err("unknown STT family: ${family}") }
     let dir = "${models_root}/stt/${spec.id}"
     std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("mkdir failed: ${dir}") }
     let dest = "${dir}/${spec.ggml_file}"
-    let tmp = "${dest}.part"
-    if (tc_tls.https_download_to_file(spec.ggml_url, tmp, 60000, on_progress) is .Err(e)) {
-        std.sys.Fs.remove(tmp) catch { _ => () }
-        return .Err(e)
-    }
-    if (verify_file_sha256(tmp, spec.ggml_sha256) is .Err(e)) {
-        std.sys.Fs.remove(tmp) catch { _ => () }
-        return .Err(e)
-    }
-    std.sys.Fs.rename(tmp, dest) catch { _ => return .Err("rename failed: ${dest}") }
+    let saved = download_verified_file(spec.ggml_url, dest, spec.ggml_sha256, 60000, on_progress)?
     let _ = record_model_manifest_hash(dir, spec.ggml_file, spec.ggml_sha256, "")
-    .Ok(dest)
+    .Ok(saved)
 }
 
 /// Downloads a TTS `.tar.bz2` archive, verifies SHA-256 when configured, extracts it via native
@@ -419,7 +427,7 @@ pub fn download_tts_family_with_sha256(
     family: str,
     expected_sha256: str,
     on_progress: (u64, i64) -> (),
-) -> Result<str, str> needs { tc_tls.TlsSys, tc_proc.ProcSys, std.sys.Fs } {
+) -> Result<str, str> needs { http.Client, tc_proc.ProcSys, std.sys.Fs } {
     let .Some(spec) = find_tts_spec(family) else { return .Err("unknown TTS family: ${family}") }
     std.sys.Fs.make_dir_all(models_root) catch { _ => return .Err("mkdir failed: ${models_root}") }
     let tar_path = "${models_root}/${spec.id}.tar.bz2.part"
@@ -452,7 +460,7 @@ pub fn download_tts_family(
     models_root: str,
     family: str,
     on_progress: (u64, i64) -> (),
-) -> Result<str, str> needs { tc_tls.TlsSys, tc_proc.ProcSys, std.sys.Fs } {
+) -> Result<str, str> needs { http.Client, tc_proc.ProcSys, std.sys.Fs } {
     download_tts_family_with_sha256(models_root, family, "", on_progress)
 }
 
@@ -512,5 +520,85 @@ test "verify_archive_sha256_optional and .manifest.json round-trip on MemFs" {
         std.sys.Fs.write("/models/kokoro-en/model.onnx", std.bytes.of_str("fp32"))?
         assert is_kokoro_gpu_installed("/models")
         assert is_tts_family_installed("/models", "kokoro_fp32")
+    }
+}
+
+test "download_silero_vad and download_verified_file stream via Client.Stub to MemFs, invoke on_progress, and clean up .part" {
+    let vad_payload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let vad_redir_hdrs = http.ClientHeaders.new()
+    vad_redir_hdrs.set("Location", "https://objects.githubusercontent.com/silero_vad.onnx") catch { _ => assert false }
+    let vad_ok_hdrs = http.ClientHeaders.new()
+    vad_ok_hdrs.set("Content-Length", "${vad_payload.len()}") catch { _ => assert false }
+
+    let verified_payload = "verified-model-payload-chunk-1-chunk-2-chunk-3!!"
+    let verified_sha = sha256_bytes_hex(std.bytes.of_str(verified_payload).view_of())
+    let verified_hdrs = http.ClientHeaders.new()
+    verified_hdrs.set("Content-Length", "${verified_payload.len()}") catch { _ => assert false }
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: SILERO_VAD_URL }, 302u16, vad_redir_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://objects.githubusercontent.com/silero_vad.onnx" }, 200u16, vad_ok_hdrs, std.bytes.of_str(vad_payload))
+            http.StubRoute.ok(.Get, .Url { url: "https://cdn.example.com/verified-model.onnx" }, 200u16, verified_hdrs, std.bytes.of_str(verified_payload))
+        ]
+        chunk_size: 16u64
+    }
+
+    provide { http.Client.Stub(move cfg), std.sys.MemFs } {
+        // 1. download_silero_vad streams redirected multi-chunk bytes, reports progress, fails closed on SHA-256 mismatch, and cleans up .part
+        let progress_calls: u64 = 0u64
+        let last_written: u64 = 0u64
+        let last_total: i64 = -1i64
+        let res = download_silero_vad("/models") { written, total =>
+            assert written >= last_written
+            progress_calls += 1u64
+            last_written = written
+            last_total = total
+        }
+        assert res is .Err(msg) && msg.contains("SHA-256 mismatch")
+        assert progress_calls >= 4u64
+        assert last_written == vad_payload.len()
+        assert last_total == vad_payload.len().to_i64()
+        let dest = silero_vad_path("/models")
+        let part = "${dest}.part"
+        assert !std.sys.Fs.exists(part)?
+        assert !std.sys.Fs.exists(dest)?
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        // 2. download_verified_file happy path streams chunks, verifies SHA-256, atomically renames to dest, and removes .part
+        let ok_calls: u64 = 0u64
+        let ok_written: u64 = 0u64
+        let ok_total: i64 = -1i64
+        let ok_dest = "/models/stt/verified.onnx"
+        let ok_res = download_verified_file("https://cdn.example.com/verified-model.onnx", ok_dest, verified_sha, 30000) { written, total =>
+            ok_calls += 1u64
+            ok_written = written
+            ok_total = total
+        }
+        assert ok_res == .Ok(ok_dest.clone())
+        assert ok_calls >= 3u64
+        assert ok_written == verified_payload.len()
+        assert ok_total == verified_payload.len().to_i64()
+        assert !std.sys.Fs.exists("${ok_dest}.part")?
+        assert std.sys.Fs.read_text(ok_dest)? == verified_payload
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        // 3. Mid-stream download failure on download_silero_vad cleans up .part and closes body handle
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Url { url: SILERO_VAD_URL }
+            reply: .BodyErr {
+                status: 200u16
+                headers: http.ClientHeaders.new()
+                prefix: std.bytes.of_str("partial-vad-bytes")
+                kind: .BodyRead { detail: "stream interrupted" }
+            }
+        })
+        let err_res = download_silero_vad("/models") { _w, _t => () }
+        assert err_res is .Err(_)
+        assert !std.sys.Fs.exists(part)?
+        assert !std.sys.Fs.exists(dest)?
+        assert http.ClientStubCtrl.open_body_count() == 0u64
     }
 }

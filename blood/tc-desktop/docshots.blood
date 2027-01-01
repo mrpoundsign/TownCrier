@@ -406,6 +406,7 @@ pub fn new_docshots_state() -> DesktopState {
     s.trans_use_ollama = false
     s.trans_use_google = false
     s.trans_use_libre = false
+    s.trans_use_mymemory = true
     s.detect_sample = "¡Qué jugada tan increíble!"
     s.trans_result = "What an incredible play! (es -> en · LAN gemma4:12b · 84 ms)"
 

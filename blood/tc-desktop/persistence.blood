@@ -141,6 +141,8 @@ pub struct DesktopPersistedConfig {
     pub trans_use_deepl: bool = false
     pub trans_use_google: bool = false
     pub trans_use_libre: bool = false
+    pub trans_use_mymemory: bool = true
+    pub trans_mymemory_email: str = ""
     pub twitch_channel: str = ""
     pub twitch_username: str = ""
     pub twitch_oauth: str = ""
