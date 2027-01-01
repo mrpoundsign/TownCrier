@@ -224,8 +224,9 @@ fn draw_event_logs_retention_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let muted_st = tc_kit.st_muted(mut v)
     let tot_rows = if (s.log_total_rows > 0) { s.log_total_rows } else { s.feed.len().to_i64() }
     let av_mb = tc_ws.fmt_f64_1dp(s.avatar_cache_bytes.to_f64() / 1048576.0)
+    // Card 1: Log Retention Policy (deduplicated separate Chat & Alert TTLs + STT logging)
     tc_kit.card(mut v, "evl_ret_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "evl_h", "Event Logs & STT Retention", "SQLite event recording, Whisper transcript coalescing, retention TTL, and viewer avatar cache") { mut v =>
+        tc_kit.card_header(mut v, "evl_h", "Log Retention Policy", "Configure automatic expiration windows and speech-to-text transcript recording") { mut v =>
             tc_kit.badge(
                 mut v,
                 "evl_st",
@@ -235,32 +236,58 @@ fn draw_event_logs_retention_card(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 .Some(if (s.log_enabled) { tc_kit.green_border() } else { tc_kit.border() }),
                 true,
             )
-            tc_kit.btn(mut v, "evl_go", "Open Logs ->", .Ghost, .Some(.FileText), false, .SelectTab(.Logs))
+            tc_kit.btn(mut v, "evl_go", "Open Chat Views ->", .Ghost, .Some(.FileText), false, .SelectTab(.Logs))
         }
-        v.row("evl_t1", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("evl_t1", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.toggle(mut v, "evl_en", "Enable Event Logging", s.log_enabled, .ToggleLogEnabled)
             tc_kit.toggle(mut v, "evl_stt", "Log STT Transcripts", s.log_stt, .ToggleLogStt)
         }
-        v.row("evl_t2", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.toggle(mut v, "evl_sttoff", "Log STT When Offline", s.log_stt_when_offline, .ToggleLogSttWhenOffline)
+        v.row("evl_t2", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.toggle(mut v, "evl_sttoff", "Also Log STT Transcripts When Offline (Event Log & Plugins)", s.log_stt_when_offline, .ToggleLogSttWhenOffline)
             tc_kit.toggle(mut v, "evl_coal", "Coalesce STT", s.coalesce_stt, .ToggleCoalesceStt)
-            v.space()
-            tc_kit.btn(mut v, "evl_cmp", "Compact STT", .Secondary, .Some(.Refresh), false, .CompactHistoricalStt)
         }
         tc_kit.divider(mut v, "evl_d1")
-        v.row("evl_ret_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.slider(mut v, "evl_ret", "Retention: ${s.log_retention_days} days", s.log_retention_days.to_f32(), 1.0, 180.0, 1.0, 220.0) { val => .SetLogRetentionDays(val) }
-            v.text("evl_cnt", "${tot_rows} logged row(s)", muted_st)
-            v.space()
-            tc_kit.btn(mut v, "evl_bk", "Backup DB", .Secondary, .None, false, .BackupEventsDb)
-            tc_kit.btn(mut v, "evl_pr", "Prune Logs", .Secondary, .Some(.Trash), false, .RequestPruneLogs)
+        v.row("drg_sl", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            let chat_lbl = if (s.chat_retention_days == 0) { "Chat Message TTL: Forever" } else { "Chat Message TTL: ${s.chat_retention_days}d" }
+            tc_kit.slider(mut v, "drg_ch", chat_lbl, s.chat_retention_days.to_f32(), 0.0, 365.0, 5.0, 210.0) { val => .SetChatRetentionDays(val) }
+            let ev_lbl = if (s.event_retention_days == 0) { "Alert & Paid TTL: Forever" } else { "Alert & Paid TTL: ${s.event_retention_days}d" }
+            tc_kit.slider(mut v, "drg_ev", ev_lbl, s.event_retention_days.to_f32(), 0.0, 365.0, 5.0, 210.0) { val => .SetEventRetentionDays(val) }
+            tc_kit.slider(mut v, "drg_sr", "Session Resume: ${s.session_resume_window_minutes}m", s.session_resume_window_minutes.to_f32(), 5.0, 240.0, 5.0, 190.0) { val => .SetSessionResumeWindowMin(val) }
         }
-        tc_kit.divider(mut v, "evl_d2")
-        v.row("evl_av", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            v.text("av_st", "Avatar Cache: ${s.avatar_cache_files} file(s) (${av_mb} MB)", muted_st)
+    }
+    // Card 2: Storage & Database Maintenance (3-column metrics matching Go)
+    tc_kit.card(mut v, "evl_stor_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "evl_sh", "Storage & Database Maintenance", "Monitor local SQLite chat history footprint and run manual cleanup") { mut _v => () }
+        let stat_cols: [ui.GridTrack; 3] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+        v.grid("evl_stats", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, stat_cols) { mut v =>
+            tc_kit.well(mut v, "st_ev", .Fill, 6.0) { mut v =>
+                v.text("l", "STORED EVENTS", tc_kit.st_accent(mut v))
+                v.text("v", "${tot_rows}", tc_kit.st_h2(mut v))
+                v.text("s", "Indexed SQLite records", muted_st)
+            }
+            tc_kit.well(mut v, "st_ss", .Fill, 6.0) { mut v =>
+                v.text("l", "STREAM SESSIONS", tc_kit.st_accent(mut v))
+                v.text("v", "${s.historical_sessions.len()}", tc_kit.st_h2(mut v))
+                v.text("s", "Recorded broadcast runs", muted_st)
+            }
+            tc_kit.well(mut v, "st_av", .Fill, 6.0) { mut v =>
+                v.text("l", "AVATAR CACHE", tc_kit.st_accent(mut v))
+                v.text("v", "${av_mb} MB", tc_kit.st_h2(mut v))
+                v.text("s", "${s.avatar_cache_files} cached file(s)", muted_st)
+            }
+        }
+        tc_kit.divider(mut v, "evl_sd1")
+        v.row("evl_m1", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("m1_d", "Delete expired records outside retention windows or compact historical STT fragments.", muted_st)
+            v.space()
+            tc_kit.btn(mut v, "evl_cmp", "Compact STT", .Secondary, .Some(.Refresh), false, .CompactHistoricalStt)
+            tc_kit.btn(mut v, "evl_pr", "Prune Expired Now", .Danger, .Some(.Trash), false, .RequestPruneLogs)
+        }
+        v.row("evl_m2", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("m2_d", "Manage locally cached viewer avatars (re-downloaded automatically as needed).", muted_st)
             v.space()
             tc_kit.btn(mut v, "av_rf", "Refresh", .Ghost, .Some(.Refresh), false, .RefreshAvatarCacheStats)
-            tc_kit.btn(mut v, "av_pr", "Prune Stale", .Secondary, .Some(.Refresh), false, .PruneAvatarCache)
+            tc_kit.btn(mut v, "av_pr", "Prune Stale Avatars", .Secondary, .Some(.Refresh), false, .PruneAvatarCache)
             tc_kit.btn(mut v, "av_cl", "Clear Avatar Cache", .Danger, .Some(.Trash), false, .ClearAvatarCache)
         }
     }
@@ -1554,15 +1581,22 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     draw_plugins_go_cards(s, mut v)
                 }
                 .LogsBackups => {
-                    draw_event_logs_retention_card(s, mut v)
-                    draw_backups_and_snapshots_cards(s, mut v)
-                    tc_kit.card(mut v, "bk_exp_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                        tc_kit.card_header(mut v, "bk_eh", "Export & Integration Packages", "Atomic 5-backup config saves, full support backup ZIP, and Stream Deck plugin bundle") { mut _v => () }
-                        v.row("bk_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                            tc_kit.btn(mut v, "save_cfg", "Save Config (5 Backups)", .Primary, .Some(.Check), false, .SaveConfigToDisk)
-                            tc_kit.btn(mut v, "exp_zip", "Write Backup ZIP", .Secondary, .None, false, .ExportBackupZip)
-                            tc_kit.btn(mut v, "exp_sd", "Stream Deck .sdPlugin", .Secondary, .None, false, .ExportStreamDeckZip)
+                    let sub_tabs: [str; 2] = ["Chat History", "Backups & Recovery"]
+                    tc_kit.segments(mut v, "sl_sub", sub_tabs, s.settings_logs_sub_tab % 2u64) { idx => .SelectSettingsLogsSubTab(idx) }
+                    if ((s.settings_logs_sub_tab % 2u64) == 0u64) {
+                        draw_event_logs_retention_card(s, mut v)
+                        draw_chat_feed_display_card(s, mut v)
+                    } else {
+                        tc_kit.card(mut v, "bk_exp_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                            tc_kit.card_header(mut v, "bk_eh", "Export & Integration Packages", "Database backups, atomic 5-backup config saves, full backup ZIP, and Stream Deck bundle") { mut _v => () }
+                            v.row("bk_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                                tc_kit.btn(mut v, "evl_bk", "Backup DB", .Secondary, .None, false, .BackupEventsDb)
+                                tc_kit.btn(mut v, "save_cfg", "Save Config (5 Backups)", .Primary, .Some(.Check), false, .SaveConfigToDisk)
+                                tc_kit.btn(mut v, "exp_zip", "Write Backup ZIP", .Secondary, .None, false, .ExportBackupZip)
+                                tc_kit.btn(mut v, "exp_sd", "Stream Deck .sdPlugin", .Secondary, .None, false, .ExportStreamDeckZip)
+                            }
                         }
+                        draw_backups_and_snapshots_cards(s, mut v)
                     }
                 }
                 .RemoteProcessing => {

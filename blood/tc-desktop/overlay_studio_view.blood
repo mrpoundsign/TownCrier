@@ -310,7 +310,7 @@ fn draw_chat_behavior_subgroup(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.btn(mut v, "cb_ll", "Manage Live Log Presets", .Ghost, .Some(.FileText), false, .SelectTab(.Logs))
         }
         v.row("cb_pr", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            v.text("l", "Live Log Preset:", lbl_st)
+            v.text("l", "Chat View Preset:", lbl_st)
             if (preset_labels.len() > 0u64) {
                 tc_kit.dropdown(mut v, "cb_prd", preset_labels.view_of(), p_sel, s.overlay_dd_open == "llp", 210.0, .ToggleOverlayDd("llp")) { idx =>
                     .SetChatBehaviorField { field: "preset_id", val: preset_ids[idx].clone() }

@@ -346,6 +346,9 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 v.text("vmod_lbl", "Live Moderation & Bot Filter:", muted_st)
                 v.row("vmod_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                     tc_kit.btn(mut v, "m_del", "Delete Msg", .Secondary, .Some(.Trash), false, .ModDeleteMsg)
+                    if (!s.mod_target_event_id.is_empty()) {
+                        tc_kit.btn(mut v, "m_red", "Redact Message", .Secondary, .None, false, .RedactModTargetEvent)
+                    }
                     tc_kit.btn(mut v, "m_t60", "Timeout 60s", .Secondary, .None, false, .ModTimeout(60))
                     tc_kit.btn(mut v, "m_t10", "10m", .Secondary, .None, false, .ModTimeout(600))
                     tc_kit.btn(mut v, "m_ban", "Ban", .Danger, .None, false, .ModBan)
@@ -591,7 +594,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             if (qq.is_empty() || "dashboard home speech queue".contains(qq)) { tc_kit.btn(mut v, "j_d", "Dashboard", .Primary, .Some(.Home), false, .SelectTab(.Dashboard)) }
             if (qq.is_empty() || "bot studio actions commands timers streamer.bot c#".contains(qq)) { tc_kit.btn(mut v, "j_b", "Bot Studio", .Secondary, .Some(.Bot), false, .SelectTab(.Bot)) }
             if (qq.is_empty() || "viewers voices pitch nickname link".contains(qq)) { tc_kit.btn(mut v, "j_v", "Viewers", .Secondary, .Some(.Users), false, .SelectTab(.Viewers)) }
-            if (qq.is_empty() || "logs sqlite trigram history backup".contains(qq)) { tc_kit.btn(mut v, "j_l", "Logs", .Secondary, .Some(.FileText), false, .SelectTab(.Logs)) }
+            if (qq.is_empty() || "chat views logs sqlite trigram history backup".contains(qq)) { tc_kit.btn(mut v, "j_l", "Chat Views", .Secondary, .Some(.FileText), false, .SelectTab(.Logs)) }
         }
         let secs = all_settings_sections()
         v.scroll("qj_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fixed { pt: 190.0 })) { mut v =>
@@ -738,8 +741,8 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
     }
 
-    // Live Log Preset Editor Modal (+ Add Live Log / Edit)
-    tc_kit.modal(mut v, "dlg_llp", s.llp_modal_open, if (s.llp_edit_id.is_empty()) { "Create Live Log View" } else { "Edit Live Log View" }, 520.0, .CloseLiveLogPresetModal) { mut v =>
+    // Chat View Preset Editor Modal (+ Add Chat View / Edit)
+    tc_kit.modal(mut v, "dlg_llp", s.llp_modal_open, if (s.llp_edit_id.is_empty()) { "Create Chat View" } else { "Edit Chat View" }, 520.0, .CloseLiveLogPresetModal) { mut v =>
         let ed = s.llp_draft
         tc_kit.text_input(mut v, "llp_nm", "View name (e.g. Twitch Subs Only)", ed.name, .Fill) { move t => .SetLlpField { field: "name", val: t } }
         v.row("llp_sess", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>

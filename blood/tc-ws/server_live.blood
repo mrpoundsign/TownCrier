@@ -29,6 +29,8 @@ pub struct OverlayFeedItem {
     pub held_for_review: bool = false
     pub moderated: bool = false
     pub channel: str = ""
+    pub badge: str = ""
+    pub ts_ms: i64 = 0
 }
 
 @derive(Eq, Show)
@@ -926,7 +928,7 @@ fn feed_to_json(items: [OverlayFeedItem]) -> str {
         emitted += 1u64
         let paid = if (it.is_paid) { "true" } else { "false" }
         let isb = if (it.is_bot) { "true" } else { "false" }
-        out.push_str("{\"id\":\"${json_escape_simple(it.id)}\",\"time_str\":\"${json_escape_simple(it.time_str)}\",\"status\":\"${json_escape_simple(it.status)}\",\"is_bot\":${isb},\"platform\":\"${json_escape_simple(it.platform)}\",\"channel\":\"${json_escape_simple(it.channel)}\",\"user\":\"${json_escape_simple(it.user)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid},\"event_kind\":\"${json_escape_simple(it.event_kind)}\",\"translated_text\":\"${json_escape_simple(it.translated_text)}\",\"user_color\":\"${json_escape_simple(it.user_color)}\",\"avatar_url\":\"${json_escape_simple(it.avatar_url)}\"}")
+        out.push_str("{\"id\":\"${json_escape_simple(it.id)}\",\"time_str\":\"${json_escape_simple(it.time_str)}\",\"status\":\"${json_escape_simple(it.status)}\",\"is_bot\":${isb},\"platform\":\"${json_escape_simple(it.platform)}\",\"channel\":\"${json_escape_simple(it.channel)}\",\"user\":\"${json_escape_simple(it.user)}\",\"text\":\"${json_escape_simple(it.text)}\",\"is_paid\":${paid},\"event_kind\":\"${json_escape_simple(it.event_kind)}\",\"translated_text\":\"${json_escape_simple(it.translated_text)}\",\"user_color\":\"${json_escape_simple(it.user_color)}\",\"avatar_url\":\"${json_escape_simple(it.avatar_url)}\",\"badge\":\"${json_escape_simple(it.badge)}\",\"ts_ms\":${it.ts_ms}}")
     }
     out.push_byte(']')
     out.to_str() ?? "[]"
@@ -965,15 +967,25 @@ fn build_chat_overlay_snapshot_json(st: LiveServerState, preset_id_override: str
     let filtered: Vec<OverlayFeedItem> = []
     let paid_cnt: i64 = 0
     let sub_cnt: i64 = 0
+    let gift_sub_cnt: i64 = 0
     let cheer_cnt: i64 = 0
+    let follow_cnt: i64 = 0
+    let raid_cnt: i64 = 0
+    let redeem_cnt: i64 = 0
+    let gift_cnt: i64 = 0
     for it in st.recent_feed {
         if (is_item_hidden_from_overlay(it)) { continue }
         if (!feed_item_matches_preset(it, preset)) { continue }
         let ek = std.text.ascii_lower_str(it.event_kind.trim())
         if (ek == "like" && likes_mode != "feed") { continue }
         if (it.is_paid) { paid_cnt += 1 }
-        if (ek == "sub" || ek == "resub" || ek == "gift_sub" || ek == "giftsub" || ek == "membership") { sub_cnt += 1 }
-        if (ek == "cheer" || ek == "super_chat" || ek == "superchat" || ek == "gift") { cheer_cnt += 1 }
+        if (ek == "sub" || ek == "resub" || ek == "sub_upgrade" || ek == "membership") { sub_cnt += 1 }
+        else if (ek == "gift_sub" || ek == "giftsub" || ek == "gift_membership") { gift_sub_cnt += 1 }
+        else if (ek == "cheer" || ek == "super_chat" || ek == "superchat" || ek == "super_sticker" || ek == "charity_donation") { cheer_cnt += 1 }
+        else if (ek == "gift") { gift_cnt += 1 }
+        else if (ek == "follow") { follow_cnt += 1 }
+        else if (ek == "raid" || ek == "host") { raid_cnt += 1 }
+        else if (ek == "redemption") { redeem_cnt += 1 }
         filtered.push(it.clone())
     }
     let entries_j = feed_to_json(filtered.view_of())
@@ -988,7 +1000,7 @@ fn build_chat_overlay_snapshot_json(st: LiveServerState, preset_id_override: str
     let show_sum = if (eff_beh.show_summary) { "true" } else { "false" }
     let grp = if (eff_beh.group_messages) { "true" } else { "false" }
     let show_lc = if (eff_beh.show_tiktok_likes_counter) { "true" } else { "false" }
-    "{\"preset\":${preset_j},\"behavior\":${beh_j},\"fade_seconds\":${eff_beh.fade_seconds},\"show_summary\":${show_sum},\"summary_position\":\"${json_escape_simple(eff_beh.summary_position)}\",\"scroll_direction\":\"${json_escape_simple(eff_beh.scroll_direction)}\",\"group_messages\":${grp},\"show_tiktok_likes_counter\":${show_lc},\"tiktok_likes_mode\":\"${json_escape_simple(likes_mode)}\",\"tiktok_likes_total\":${st.tiktok_total_likes},\"like_ticker\":{\"user\":\"${json_escape_simple(st.last_like_user)}\",\"count\":${st.last_like_count}},\"summary\":{\"total\":${filtered.len()},\"paid\":${paid_cnt},\"subs\":${sub_cnt},\"cheers\":${cheer_cnt}},\"entries\":${entries_j},\"feed\":${entries_j}}"
+    "{\"preset\":${preset_j},\"behavior\":${beh_j},\"fade_seconds\":${eff_beh.fade_seconds},\"show_summary\":${show_sum},\"summary_position\":\"${json_escape_simple(eff_beh.summary_position)}\",\"scroll_direction\":\"${json_escape_simple(eff_beh.scroll_direction)}\",\"group_messages\":${grp},\"show_tiktok_likes_counter\":${show_lc},\"tiktok_likes_mode\":\"${json_escape_simple(likes_mode)}\",\"tiktok_likes_total\":${st.tiktok_total_likes},\"like_ticker\":{\"user\":\"${json_escape_simple(st.last_like_user)}\",\"count\":${st.last_like_count}},\"summary\":{\"total\":${filtered.len()},\"paid\":${paid_cnt},\"subs\":${sub_cnt},\"cheers\":${cheer_cnt},\"total_subs\":${sub_cnt},\"total_gift_subs\":${gift_sub_cnt},\"total_bits\":${cheer_cnt},\"total_diamonds\":${gift_cnt},\"total_follows\":${follow_cnt},\"total_raids\":${raid_cnt},\"total_redemptions\":${redeem_cnt}},\"entries\":${entries_j},\"feed\":${entries_j}}"
 }
 
 fn build_overlay_sse_state_json(st: LiveServerState) -> str {

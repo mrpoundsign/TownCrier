@@ -484,6 +484,8 @@ pub fn new_docshots_state() -> DesktopState {
     s.log_stt_when_offline = false
     s.coalesce_stt = true
     s.log_show_stt = false
+    s.log_filters_expanded = false
+    s.log_show_summary = true
     s.log_retention_days = 30
     s.log_total_rows = 128
     s.avatar_cache_files = 14u64
@@ -583,6 +585,7 @@ pub fn new_docshots_state() -> DesktopState {
     ]
 
     // Deterministic Activity Feed (includes STT transcript row filtered out on Dashboard, visible in Logs Search)
+    let doc_base_ms: i64 = 1773585710000 // Sunday, March 15, 2026 14:41:50 UTC
     s.feed = [
         FeedEntry {
             id: "doc-ev-8"
@@ -593,7 +596,8 @@ pub fn new_docshots_state() -> DesktopState {
             text: "That boss fight comeback was unreal!"
             voice: "af_bella"
             is_paid: false
-            status: "Speaking"
+            status: "Queued"
+            ts_ms: doc_base_ms
             kind: "message"
         }
         FeedEntry {
@@ -606,6 +610,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: ""
             is_paid: false
             status: "STT"
+            ts_ms: doc_base_ms - 12000
             kind: "stt"
             outcome_detail: "en · 142ms"
         }
@@ -619,6 +624,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: "supertonic:m3"
             is_paid: false
             status: "Spoken"
+            ts_ms: doc_base_ms - 25000
             kind: "message"
         }
         FeedEntry {
@@ -632,6 +638,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: "supertonic:f3"
             is_paid: true
             status: "Spoken"
+            ts_ms: doc_base_ms - 50000
             kind: "gift"
         }
         FeedEntry {
@@ -644,6 +651,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: "am_adam"
             is_paid: false
             status: "Spoken"
+            ts_ms: doc_base_ms - 80000
             kind: "message"
         }
         FeedEntry {
@@ -657,6 +665,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: "af_bella"
             is_paid: true
             status: "Spoken"
+            ts_ms: doc_base_ms - 125000
             kind: "sub"
         }
         FeedEntry {
@@ -671,6 +680,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: "supertonic:m1"
             is_paid: false
             status: "Spoken"
+            ts_ms: doc_base_ms - 170000
             kind: "message"
         }
         FeedEntry {
@@ -684,6 +694,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: "supertonic:m2"
             is_paid: true
             status: "Spoken"
+            ts_ms: doc_base_ms - 200000
             kind: "super_chat"
         }
         FeedEntry {
@@ -696,6 +707,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: "supertonic:f2"
             is_paid: false
             status: "Spoken"
+            ts_ms: doc_base_ms - 230000
             kind: "message"
         }
         FeedEntry {
@@ -708,6 +720,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: ""
             is_paid: false
             status: "Muted"
+            ts_ms: doc_base_ms - 260000
             kind: "message"
         }
         FeedEntry {
@@ -721,6 +734,7 @@ pub fn new_docshots_state() -> DesktopState {
             voice: "supertonic:m1"
             is_paid: true
             status: "Spoken"
+            ts_ms: doc_base_ms - 380000
             kind: "cheer"
         }
     ]
@@ -1046,6 +1060,7 @@ pub fn new_docshots_popout_state(s: DesktopState) -> PopoutState {
     PopoutState {
         preset: preset
         entries: entries
+        summary: OverlaySummaryResp { total_bits: 500, total_diamonds: 5, total_subs: 1, total_follows: 1 }
         server_port: 8765u16
         overlay_token: ""
         status: "Live · 127.0.0.1:8765"
@@ -1340,10 +1355,13 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     ok = save_shot_png(mut sh, s, out_dir, "settings-obs-overlays", width, height) && ok
 
     s.settings_sec = .LogsBackups
+    s.settings_logs_sub_tab = 0u64
     s.log_stt_when_offline = true
     ok = save_shot_png(mut sh, s, out_dir, "settings-event-logs", width, height) && ok
     s.log_stt_when_offline = false
+    s.settings_logs_sub_tab = 1u64
     ok = save_shot_png(mut sh, s, out_dir, "settings-backups", width, height) && ok
+    s.settings_logs_sub_tab = 0u64
 
     s.settings_sec = .Plugins
     s.curated_browser_open = false

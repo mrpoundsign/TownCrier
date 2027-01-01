@@ -287,11 +287,25 @@ fn launch_live_log_popout(is_win: bool, preset_id: str) needs { tc_sherpa.WinAud
     let _ = tc_proc.spawn(exe, ["--live-log", preset_id.clone()], [])
 }
 
+@derive(std.Json, Eq, Show)
+struct OverlaySummaryResp {
+    pub total_subs: i64 = 0
+    pub total_gift_subs: i64 = 0
+    pub total_bits: i64 = 0
+    pub total_diamonds: i64 = 0
+    pub total_jewels: i64 = 0
+    pub total_kicks: i64 = 0
+    pub total_follows: i64 = 0
+    pub total_raids: i64 = 0
+    pub total_redemptions: i64 = 0
+}
+
 @derive(Eq, Show)
 struct PopoutState {
     preset: tc_ws.LiveLogPreset
     chat_behavior: tc_ws.ChatOverlayBehavior = tc_ws.ChatOverlayBehavior {}
     entries: Vec<tc_ws.OverlayFeedItem> = []
+    summary: OverlaySummaryResp = OverlaySummaryResp {}
     server_port: u16 = 8765u16
     overlay_token: str = ""
     tick: u64 = 0u64
@@ -307,63 +321,183 @@ enum PopoutMsg {
     Close
 }
 
+fn popout_summary_is_empty(sum: OverlaySummaryResp) -> bool {
+    sum.total_subs <= 0
+        && sum.total_gift_subs <= 0
+        && sum.total_bits <= 0
+        && sum.total_diamonds <= 0
+        && sum.total_jewels <= 0
+        && sum.total_kicks <= 0
+        && sum.total_follows <= 0
+        && sum.total_raids <= 0
+        && sum.total_redemptions <= 0
+}
+
+fn compute_popout_summary(items: [tc_ws.OverlayFeedItem]) -> OverlaySummaryResp {
+    let out = OverlaySummaryResp {}
+    for it in items {
+        let ek = std.text.ascii_lower_str(it.event_kind.trim())
+        let bdg = std.text.ascii_lower_str(it.badge.trim())
+        if (ek == "sub" || ek == "resub" || bdg == "sub") { out.total_subs += 1 }
+        else if (ek == "gift_sub" || bdg == "gift sub") { out.total_gift_subs += 1 }
+        else if (ek == "follow" || bdg == "follow") { out.total_follows += 1 }
+        else if (ek == "raid" || bdg == "raid") { out.total_raids += 1 }
+        else if (ek == "redemption" || bdg == "redeem") { out.total_redemptions += 1 }
+        else if (ek == "cheer" || bdg.contains("bits")) {
+            let tok = it.badge.trim().split(" ")[0]
+            let n = std.num.parse_i64(tok) ?? 0
+            out.total_bits += if (n > 0) { n } else { 100 }
+        } else if (ek == "gift" || bdg == "gift") {
+            out.total_diamonds += 5
+        }
+    }
+    out
+}
+
 fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
     let root_st = v.style(ui.Style { bg: .Some(tc_kit.canvas()) })
     let hdr_st = v.style(ui.Style {
         bg: .Some(tc_kit.surface())
         border_w: 1.0
         border: .Some(tc_kit.border_subtle())
-        pad: ui.Insets.xy(10.0, 7.0)
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let date_bar_st = v.style(ui.Style {
+        bg: .Some(tc_kit.inset())
+        border_w: 1.0
+        border: .Some(tc_kit.border_subtle())
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 4.0)
     })
     let muted_st = tc_kit.st_muted(mut v)
     let body_st = tc_kit.st_body(mut v)
     let mono_st = tc_kit.st_mono_muted(mut v)
+    let tbl_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(tc_kit.muted()) })
+    let date_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(tc_kit.white()) })
+    let trans_st = v.style(ui.Style {
+        font: ui.Font { scale: 11.5 / 13.0, face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true, line_height: 16.0, trim_line_height: false }
+        color: .Some(tc_kit.text_secondary())
+    })
+    let pop_cols: [ui.GridTrack; 5] = [
+        ui.GridTrack.fixed(72.0)
+        ui.GridTrack.fixed(82.0)
+        ui.GridTrack.fixed(185.0)
+        ui.GridTrack.fr(1.0)
+        ui.GridTrack.fixed(92.0)
+    ]
     v.key(.F { n: 12 }, ui.Mods {}, .Tick)
     v.key(.Escape, ui.Mods {}, .Close)
     v.col("proot", ui.Box.fill().with_style(root_st)) { mut v =>
-        v.row("phdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
-            v.text("pt", s.preset.name, tc_kit.st_h2(mut v))
-            tc_kit.badge(mut v, "pc", "${s.entries.len()}", tc_kit.sky_tint(), tc_kit.sky(), .None, false)
-            v.space()
-            v.text("ps", s.status, muted_st)
+        if (s.preset.show_summary) {
+            let eff_sum = if (!popout_summary_is_empty(s.summary)) { s.summary } else { compute_popout_summary(s.entries.view_of()) }
+            let is_live = s.status.starts_with("Live")
+            v.row("phdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
+                if (is_live) {
+                    tc_kit.badge(mut v, "live", "LIVE", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                } else {
+                    tc_kit.badge(mut v, "live", "SQLite", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                }
+                let lbl = if (s.preset.session_mode == "latest") { "This Session:" } else { "${s.preset.name}:" }
+                v.text("pt", lbl, tc_kit.st_label(mut v))
+                let pills: Vec<str> = []
+                if (eff_sum.total_bits > 0) { pills.push("${eff_sum.total_bits} Bits") }
+                if (eff_sum.total_diamonds > 0) { pills.push("${eff_sum.total_diamonds} Diamonds") }
+                if (eff_sum.total_jewels > 0) { pills.push("${eff_sum.total_jewels} Jewels") }
+                if (eff_sum.total_kicks > 0) { pills.push("${eff_sum.total_kicks} Kicks") }
+                if (eff_sum.total_subs > 0) { pills.push("${eff_sum.total_subs} Sub") }
+                if (eff_sum.total_gift_subs > 0) { pills.push("${eff_sum.total_gift_subs} Gift Sub") }
+                if (eff_sum.total_follows > 0) { pills.push("${eff_sum.total_follows} Follow") }
+                if (eff_sum.total_raids > 0) { pills.push("${eff_sum.total_raids} Raid") }
+                if (eff_sum.total_redemptions > 0) { pills.push("${eff_sum.total_redemptions} Redeem") }
+                if (pills.len() == 0u64) {
+                    tc_kit.badge(mut v, "pc", "${s.entries.len()} events", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
+                } else {
+                    for pi in 0..pills.len() {
+                        tc_kit.badge(mut v, "sp_${pi}", pills[pi], tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
+                    }
+                }
+            }
         }
-        v.scroll("psc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill).with_pad_all(8.0)) { mut v =>
+        v.grid("p_hdr_cols", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(10.0, 5.0) }, pop_cols) { mut v =>
+            v.text("c1", "Time", tbl_hdr_st)
+            v.text("c2", "Service", tbl_hdr_st)
+            v.text("c3", "User", tbl_hdr_st)
+            v.text("c4", "Message", tbl_hdr_st)
+            v.text("c5", "TTS Status", tbl_hdr_st)
+        }
+        tc_kit.divider(mut v, "p_div")
+        v.scroll("psc", ui.Box.col(3.0).with_w(.Fill).with_h(.Fill).with_pad_all(8.0)) { mut v =>
             if (s.entries.len() == 0u64) {
                 v.text("pem", "No matching events yet.", muted_st)
             } else {
                 let scroll_dn = if (!s.preset.scroll_direction.is_empty()) { s.preset.scroll_direction == "down" } else { s.chat_behavior.scroll_direction == "down" }
                 let grp_on = if (s.preset.group_messages == "on") { true } else if (s.preset.group_messages == "off") { false } else { s.chat_behavior.group_messages }
                 let prev_key = ""
+                let last_day: i64 = 0
                 let total = s.entries.len()
                 for idx in 0..total {
                     let ri = if (scroll_dn) { total - 1u64 - idx } else { idx }
                     let it = s.entries[ri]
+                    let cur_day = format_date_key(it.ts_ms)
+                    if (cur_day > 0 && cur_day != last_day) {
+                        last_day = cur_day
+                        v.row("dh_${idx}", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_style(date_bar_st)) { mut v =>
+                            v.text("dt", format_date_heading(it.ts_ms), date_hdr_st)
+                        }
+                    }
                     let cur_key = "${it.platform}:${it.user}"
                     let grouped = grp_on && !it.is_paid && prev_key == cur_key
                     prev_key = if (it.is_paid) { "" } else { cur_key }
                     let rst = v.style(ui.Style {
                         bg: .Some(if (it.is_paid) { tc_kit.paid_row() } else { tc_kit.surface() })
                         border_w: 1.0
-                        border: .Some(if (it.is_paid) { tc_kit.paid_border().with_alpha(0.55) } else { tc_kit.border_subtle() })
+                        border: .Some(if (it.is_paid) { tc_kit.paid_border().with_alpha(0.70) } else { tc_kit.border_subtle() })
                         radius: 6.0
-                        pad: ui.Insets.xy(8.0, if (grouped) { 2.0 } else { 4.0 })
+                        pad: ui.Insets.xy(10.0, if (grouped) { 3.0 } else { 5.0 })
                     })
-                    v.row("pm_${idx}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(rst)) { mut v =>
+                    v.grid("pm_${idx}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rst }, pop_cols) { mut v =>
                         if (!grouped) {
-                            if (!it.time_str.is_empty()) { v.text("tm", it.time_str, mono_st) }
-                            tc_kit.badge(mut v, "pl", tc_kit.platform_label(it.platform), tc_kit.platform_color(it.platform), tc_kit.white(), .None, false)
-                            v.text("us", it.user, tc_kit.st_accent(mut v))
+                            v.text("tm", it.time_str, mono_st)
+                            v.row("pl_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                tc_kit.badge(mut v, "pl", tc_kit.platform_label(it.platform), tc_kit.platform_color(it.platform), tc_kit.white(), .None, false)
+                            }
+                            v.text("us", truncate_username(it.user, 22u64), tc_kit.st_accent(mut v))
+                        } else {
+                            v.text("tm", "", mono_st)
+                            v.text("pl_c", "", mono_st)
+                            v.text("us", "", mono_st)
                         }
-                        v.text("tx", it.text, body_st)
+                        v.col("tx_c", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            v.row("tx_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                if (!it.badge.trim().is_empty()) {
+                                    let (bbg, bfg, bbd) = if (it.is_paid) {
+                                        (tc_kit.inset(), tc_kit.green_bright(), Option.Some(tc_kit.paid_border()))
+                                    } else {
+                                        (tc_kit.inset(), tc_kit.sky(), Option.Some(tc_kit.border_strong()))
+                                    }
+                                    tc_kit.badge(mut v, "bd", it.badge.trim(), bbg, bfg, bbd, false)
+                                }
+                                v.text("tx", it.text, body_st)
+                            }
+                            let tr = it.translated_text.trim()
+                            if (!tr.is_empty()) {
+                                v.row("tr_r", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    tc_kit.draw_icon(mut v, "tr_ic", .Globe, 11.0, tc_kit.sky())
+                                    v.text("tr_tx", tr, trans_st)
+                                }
+                            }
+                        }
+                        v.row("st_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+                            draw_tts_status_cell(mut v, "st", it.status, it.moderated, it.held_for_review, "", it.event_kind == "stt", false)
+                        }
                     }
                 }
             }
         }
-        if (s.preset.show_summary) {
-            let paid_c: i64 = 0
-            for it in s.entries { if (it.is_paid) { paid_c += 1 } }
-            v.row("psum", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_style(hdr_st)) { mut v =>
-                v.text("st", "Events: ${s.entries.len()} · Paid: ${paid_c}", muted_st)
+        if (s.preset.show_chat_input) {
+            v.row("p_in", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
+                tc_kit.text_input_submit(mut v, "p_ci", "Send chat message...", s.chat_input, .Fill, { move t => .SetChatInput(t) }, .SendChat, .None)
+                tc_kit.btn(mut v, "p_sd", "Send", .Primary, .Some(.Play), false, .SendChat)
             }
         }
     }
@@ -372,22 +506,23 @@ fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
 @derive(std.Json, Eq, Show)
 struct ChatSnapshotResp {
     pub entries: Vec<tc_ws.OverlayFeedItem> = []
+    pub summary: OverlaySummaryResp = OverlaySummaryResp {}
 }
 
-fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, preset: tc_ws.LiveLogPreset) -> (Vec<tc_ws.OverlayFeedItem>, str) needs { http.Client, std.sys.Fs } {
+fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, preset: tc_ws.LiveLogPreset) -> (Vec<tc_ws.OverlayFeedItem>, OverlaySummaryResp, str) needs { http.Client, std.sys.Fs } {
     let eff_port = normalize_server_port_u16(port)
     let q: Map<str, str> = Map.new()
     if (!preset_id.trim().is_empty()) {
         q.insert("preset_id", preset_id.trim())
     }
     let url = tc_ws.build_overlay_url("127.0.0.1", eff_port, token, "/api/overlay/chat", q)
-    let http_res: Option<Vec<tc_ws.OverlayFeedItem>> = try {
+    let http_res: Option<(Vec<tc_ws.OverlayFeedItem>, OverlaySummaryResp)> = try {
         let resp = http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?
         let snap = resp.json<ChatSnapshotResp>()?
-        .Some(snap.entries)
+        .Some((snap.entries, snap.summary))
     } catch { _ => .None }
-    if (http_res is .Some(list)) {
-        return (list, "Live")
+    if (http_res is .Some((list, sum))) {
+        return (list, sum, "Live")
     }
     let fb_rows = load_recent_events_from_db(db_path, 80)
     let out: Vec<tc_ws.OverlayFeedItem> = []
@@ -397,7 +532,8 @@ fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, pre
             out.push(it)
         }
     }
-    (out, "SQLite")
+    let sum = compute_popout_summary(out.view_of())
+    (out, sum, "SQLite")
 }
 
 fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig, auth_token: str, db_path: str) -> u8 needs {
@@ -413,11 +549,12 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
     } else {
         persisted.overlay_token.trim()
     }
-    let (init_entries, init_st) = fetch_popout_entries(eff_port, preset.id, eff_tok, db_path, preset)
+    let (init_entries, init_sum, init_st) = fetch_popout_entries(eff_port, preset.id, eff_tok, db_path, preset)
     let s = PopoutState {
         preset: preset.clone()
         chat_behavior: persisted.chat_overlay_behavior.clone()
         entries: init_entries
+        summary: init_sum
         server_port: eff_port
         overlay_token: eff_tok.clone()
         status: init_st
@@ -430,7 +567,7 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
     let _ = scene.step_host_with(s, mut sh, draw_popout_window)
 
     let stop_pop = std.sync.Atomic.new(false)
-    let upd_ch = std.sync.Channel.new<(Vec<tc_ws.OverlayFeedItem>, str)>(8)
+    let upd_ch = std.sync.Channel.new<(Vec<tc_ws.OverlayFeedItem>, OverlaySummaryResp, str)>(8)
     let upd_tx = upd_ch.sink()
     let p_port = eff_port
     let p_tok = eff_tok.clone()
@@ -442,8 +579,8 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
             while (!stop_pop.load(.Relaxed)) {
                 std.sys.Clock.sleep(std.time.millis(1000))
                 if (stop_pop.load(.Relaxed)) { break }
-                let pair = fetch_popout_entries(p_port, p_preset.id, p_tok, p_db, p_preset)
-                let _ = upd_tx.try_send(pair)
+                let triple = fetch_popout_entries(p_port, p_preset.id, p_tok, p_db, p_preset)
+                let _ = upd_tx.try_send(triple)
             }
         }
         scene.input_with(mut s, .Key { key: .F { n: 12 } }, draw_popout_window) { mut st, move msg, move cmds =>
@@ -457,8 +594,9 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
                     st.tick += 1u64
                     for _ in 0..4 {
                         match (upd_ch.try_recv()) {
-                            .Ok((rows, lbl)) => {
+                            .Ok((rows, sum, lbl)) => {
                                 st.entries = rows
+                                st.summary = sum
                                 st.status = lbl
                             }
                             _ => break
