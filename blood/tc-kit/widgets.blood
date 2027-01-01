@@ -1753,6 +1753,516 @@ pub fn secret_input_with_actions<Msg: std.Clone>(
     }
 }
 
+/// Structured item for `searchable_picker_modal`, mirroring Go's `botPickerItem`.
+@derive(Eq, Show)
+pub struct PickerItem {
+    pub key: str = ""
+    pub label: str = ""
+    pub group: str = ""
+    pub detail: str = ""
+    pub keywords: str = ""
+    pub pinned: bool = false
+}
+
+priv fn clone_picker_item(it: PickerItem) -> PickerItem {
+    PickerItem {
+        key: it.key.clone()
+        label: it.label.clone()
+        group: it.group.clone()
+        detail: it.detail.clone()
+        keywords: it.keywords.clone()
+        pinned: it.pinned
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+}
+
+priv fn cmp_u8(a: u8, b: u8) -> Ordering {
+    if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+}
+
+/// Compares two strings case-insensitively with natural numeric ordering
+/// (so `"30 seconds" < "60 seconds" < "120 seconds"` and `"Item 2" < "Item 10"`).
+pub fn compare_natural_fold(a: str, b: str) -> Ordering {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let alen = a.len()
+    let blen = b.len()
+    while (ia < alen && ib < blen) {
+        let ba = a.byte(ia)
+        let bb = b.byte(ib)
+        if (is_ascii_digit(ba) && is_ascii_digit(bb)) {
+            let ea = ia
+            while (ea < alen && is_ascii_digit(a.byte(ea))) {
+                ea += 1u64
+            }
+            let eb = ib
+            while (eb < blen && is_ascii_digit(b.byte(eb))) {
+                eb += 1u64
+            }
+            let za = ia
+            while (za < ea && a.byte(za) == '0') {
+                za += 1u64
+            }
+            let zb = ib
+            while (zb < eb && b.byte(zb) == '0') {
+                zb += 1u64
+            }
+            let sig_a = ea - za
+            let sig_b = eb - zb
+            let len_cmp = cmp_u64(sig_a, sig_b)
+            if (!(len_cmp is .Equal)) {
+                return len_cmp
+            }
+            for k in 0..sig_a {
+                let dcmp = cmp_u8(a.byte(za + k), b.byte(zb + k))
+                if (!(dcmp is .Equal)) {
+                    return dcmp
+                }
+            }
+            // Equal numeric value; prefer fewer leading zeros if widths differ.
+            let width_cmp = cmp_u64(ea - ia, eb - ib)
+            if (!(width_cmp is .Equal)) {
+                return width_cmp
+            }
+            ia = ea
+            ib = eb
+            continue
+        }
+        let da = std.text.decode_char(a, ia)
+        let db = std.text.decode_char(b, ib)
+        let la: u32 = std.text.lower_char(da.c)
+        let lb: u32 = std.text.lower_char(db.c)
+        let ccmp = cmp_u32(la, lb)
+        if (!(ccmp is .Equal)) {
+            return ccmp
+        }
+        ia += std.num.max<u64>(da.len, 1u64)
+        ib += std.num.max<u64>(db.len, 1u64)
+    }
+    let rem_cmp = cmp_u64(alen - ia, blen - ib)
+    if (!(rem_cmp is .Equal)) {
+        return rem_cmp
+    }
+    std.text.cmp(a, b)
+}
+
+priv fn split_search_words(query: str) -> Vec<str> {
+    let low = std.text.lower(query.trim())
+    let out: Vec<str> = []
+    let n = low.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        while (i < n && is_ascii_space(low.byte(i))) {
+            i += 1u64
+        }
+        let start = i
+        while (i < n && !is_ascii_space(low.byte(i))) {
+            i += 1u64
+        }
+        if (i > start) {
+            out.push(low[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn matches_search_words(haystack_low: str, words: [str]) -> bool {
+    for w in words {
+        if (!haystack_low.contains(w)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns unique trimmed group names sorted with `compare_natural_fold` (case-insensitive dedup).
+pub fn picker_item_groups(items: [PickerItem]) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let groups: Vec<str> = []
+    for it in items {
+        let g = it.group.trim()
+        if (g.is_empty()) { continue }
+        let low = std.text.lower(g)
+        if (seen.contains(low)) { continue }
+        seen.insert(low, true)
+        groups.push(g)
+    }
+    groups.sort_by { a, b => compare_natural_fold(a, b) }
+    groups
+}
+
+/// Filters items by category (`""` or `"All Categories"` matches all) and multi-word
+/// case-insensitive search across `label`, `group`, `detail`, `keywords`, and `key`.
+/// Results are sorted pinned-first, then natural-fold by `label`, `group`, and raw `key`.
+pub fn filter_picker_items(items: [PickerItem], category: str, query: str) -> Vec<PickerItem> {
+    let cat = category.trim()
+    let filter_cat = !cat.is_empty() && cat != "All Categories"
+    let cat_low = if (filter_cat) { std.text.lower(cat) } else { "" }
+    let words = split_search_words(query)
+    let out: Vec<PickerItem> = []
+    for it in items {
+        if (filter_cat && std.text.lower(it.group.trim()) != cat_low) {
+            continue
+        }
+        if (words.len() > 0u64) {
+            let hay = "${it.label} ${it.group} ${it.detail} ${it.keywords} ${it.key}"
+            if (!matches_search_words(std.text.lower(hay), words.view_of())) {
+                continue
+            }
+        }
+        out.push(clone_picker_item(it))
+    }
+    out.sort_by { a, b =>
+        if (a.pinned != b.pinned) {
+            return if (a.pinned) { .Less } else { .Greater }
+        }
+        let lc = compare_natural_fold(a.label, b.label)
+        if (!(lc is .Equal)) {
+            return lc
+        }
+        let gc = compare_natural_fold(a.group, b.group)
+        if (!(gc is .Equal)) {
+            return gc
+        }
+        std.text.cmp(a.key, b.key)
+    }
+    out
+}
+
+/// Obsidian Slate bordered select trigger button with right-aligned chevron icon.
+/// Displays dimmed placeholder styling when `is_placeholder` is true and suppresses clicks when `disabled`.
+pub fn searchable_select_trigger<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    display_text: str,
+    is_placeholder: bool,
+    disabled: bool,
+    w: ui.Size,
+    move on_open: Msg,
+) {
+    let bw: ui.Sizing = if (w.w > 0.0) { .Fixed { pt: w.w } } else { .Fill }
+    let bh: ui.Sizing = if (w.h > 0.0) { .Fixed { pt: w.h } } else { .Hug }
+    let min_h: f32 = if (w.h > 0.0) { w.h } else { 30.0 }
+    let shown = if (display_text.trim().is_empty()) { "Select..." } else { display_text }
+    let trig_st = v.style(ui.Style {
+        bg: .Some(inset())
+        hover_bg: .Some(if (disabled) { inset() } else { card_hover() })
+        pressed_bg: .Some(if (disabled) { inset() } else { surface() })
+        border_w: 1.0
+        border: .Some(if (disabled) { border_subtle() } else { border_strong() })
+        hover_border: if (disabled) { .None } else { .Some(sky()) }
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.5)
+        opacity: if (disabled) { 0.60 } else { 1.0 }
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 1.0
+            face: ui.FACE_REGULAR
+            size_pt: 13.0
+            explicit_face: true
+            line_height: 18.0
+            trim_line_height: false
+        }
+        color: .Some(if (disabled) { faint() } else if (is_placeholder) { muted() } else { white() })
+    })
+    let lbl_wrap_st = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { w: bw, h: bh, min_h, gap: 6.0, align: .Center, style: trig_st }) { mut v =>
+        if (!disabled) {
+            v.on_click(move on_open)
+        }
+        v.row("lbl_w", ui.Box { w: .Fill, h: .Hug, align: .Center, style: lbl_wrap_st }) { mut v =>
+            v.text("lbl", shown, txt_st)
+        }
+        draw_icon(mut v, "chv", .ChevronDown, 12.0, if (disabled) { faint() } else { muted() })
+    }
+}
+
+priv fn pack_picker_chip_rows(labels: [str], max_row_w: f32) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = []
+    let cur: Vec<u64> = []
+    let cur_w: f32 = 0.0
+    let gap: f32 = 6.0
+    for i in 0..labels.len() {
+        let est = std.num.max<f32>(labels[i].len().to_f32() * 6.8 + 22.0, 48.0)
+        if (cur.len() > 0u64 && cur_w + gap + est > max_row_w) {
+            rows.push(cur)
+            cur = []
+            cur_w = 0.0
+        }
+        if (cur.len() > 0u64) {
+            cur_w += gap
+        }
+        cur.push(i)
+        cur_w += est
+    }
+    if (cur.len() > 0u64) {
+        rows.push(cur)
+    }
+    rows
+}
+
+/// Centered 620pt Obsidian Slate searchable picker modal with live match count,
+/// wrapped category filter pills, scrollable 340pt item list, empty state, and Cancel button.
+pub fn searchable_picker_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    placeholder: str,
+    items: [PickerItem],
+    selected_key: str,
+    category: str,
+    query: str,
+    move on_close: Msg,
+    on_query: (move str) -> Msg,
+    on_category: (move str) -> Msg,
+    on_pick: (move str) -> Msg,
+) {
+    if (!open) { return }
+    let eff_placeholder = if (placeholder.trim().is_empty()) {
+        "Type to filter (multiple words supported)..."
+    } else {
+        placeholder
+    }
+    let groups = picker_item_groups(items)
+    let matched = filter_picker_items(items, category, query)
+    let count_badge = "${matched.len()}/${items.len()}"
+    let cat_trim = category.trim()
+    let cat_low = std.text.lower(cat_trim)
+    let all_active = cat_trim.is_empty() || cat_trim == "All Categories"
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim())
+    })
+    v.stack(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("back", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("ctr", ui.Box.fill()) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("mid", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.spacer("l", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(card_bg())
+                    border_w: 1.0
+                    border: .Some(border_strong())
+                    radius: 12.0
+                    corners: .Squircle
+                    pad: ui.Insets.all(20.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 10.0
+                    shadow_alpha: 0.50
+                })
+                v.col("panel", ui.Box.col(10.0).with_w(.Fixed { pt: 620.0 }).with_h(.Hug).with_style(panel_st)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let bar_st = v.style(ui.Style { bg: .Some(sky()), radius: 2.0 })
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                        v.text("ttl", title, st_h1(mut v))
+                        v.space()
+                        btn(mut v, "cls", "", .Ghost, .Some(.X), false, on_close.clone())
+                    }
+                    divider(mut v, "div")
+                    search_bar_with_count(mut v, "search", eff_placeholder, query, count_badge, on_query)
+
+                    if (groups.len() > 0u64) {
+                        let cat_labels: Vec<str> = ["All Categories"]
+                        for g in groups {
+                            cat_labels.push(g.clone())
+                        }
+                        let chip_rows = pack_picker_chip_rows(cat_labels.view_of(), 576.0)
+                        v.col("cats", ui.Box.col(5.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            for ri in 0..chip_rows.len() {
+                                let row_idxs = chip_rows[ri].view_of()
+                                v.row("r${ri}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    for ci in row_idxs {
+                                        let lbl = cat_labels[ci].clone()
+                                        let is_on = if (ci == 0u64) { all_active } else { !all_active && std.text.lower(lbl) == cat_low }
+                                        let chip_st = v.style(ui.Style {
+                                            bg: .Some(if (is_on) { sky_tint() } else { inset() })
+                                            hover_bg: .Some(if (is_on) { sky_tint() } else { card_hover() })
+                                            border_w: 1.0
+                                            border: .Some(if (is_on) { sky_deep() } else { border() })
+                                            corners: .Capsule
+                                            pad: ui.Insets.xy(10.0, 4.0)
+                                        })
+                                        let chip_txt = v.style(ui.Style {
+                                            font: ui.Font {
+                                                scale: 11.5 / 13.0
+                                                face: if (is_on) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+                                                size_pt: 11.5
+                                                explicit_face: true
+                                                line_height: 16.5
+                                                trim_line_height: false
+                                            }
+                                            color: .Some(if (is_on) { sky() } else { text_secondary() })
+                                        })
+                                        v.row("cat_${ci}", ui.Box { w: .Hug, h: .Hug, min_h: 24.0, align: .Center, justify: .Center, style: chip_st }) { mut v =>
+                                            v.on_click(on_category(lbl.clone()))
+                                            v.text("t", lbl, chip_txt)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let list_frame_st = v.style(ui.Style {
+                        bg: .Some(inset())
+                        border_w: 1.0
+                        border: .Some(border_subtle())
+                        radius: 8.0
+                        pad: ui.Insets.all(6.0)
+                    })
+                    if (matched.len() == 0u64) {
+                        v.col("empty_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, align: .Center, justify: .Center, style: list_frame_st }) { mut v =>
+                            empty_state(mut v, "empty", .Search, "No matching items", "Try a different search query or category filter.")
+                        }
+                    } else {
+                        let det_st = v.style(ui.Style {
+                            font: ui.Font {
+                                scale: 11.5 / 13.0
+                                face: ui.FACE_REGULAR
+                                size_pt: 11.5
+                                explicit_face: true
+                                line_height: 16.0
+                                trim_line_height: false
+                            }
+                            color: .Some(muted())
+                        })
+                        v.col("list_wrap", ui.Box { w: .Fill, h: .Hug, style: list_frame_st }) { mut v =>
+                            v.scroll("list", ui.Box.col(2.0).with_w(.Fill).with_h(.Fixed { pt: 340.0 })) { mut v =>
+                                for mi in 0..matched.len() {
+                                    let it = matched[mi]
+                                    let is_sel = !selected_key.is_empty() && it.key == selected_key
+                                    let row_st = v.style(ui.Style {
+                                        bg: .Some(if (is_sel) { sky_tint() } else { ui.Color.clear() })
+                                        hover_bg: .Some(if (is_sel) { sky_tint() } else { card_hover() })
+                                        border_w: if (is_sel) { 1.0 } else { 0.0 }
+                                        border: if (is_sel) { .Some(sky_deep()) } else { .None }
+                                        radius: 6.0
+                                        pad: ui.Insets.xy(10.0, 6.0)
+                                    })
+                                    let lbl_st = v.style(ui.Style {
+                                        font: ui.Font {
+                                            scale: 12.5 / 13.0
+                                            face: if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+                                            size_pt: 12.5
+                                            explicit_face: true
+                                            line_height: 18.0
+                                            trim_line_height: false
+                                        }
+                                        color: .Some(if (is_sel) { sky() } else { white() })
+                                    })
+                                    v.row("item_${mi}", ui.Box { w: .Fill, h: .Hug, min_h: 34.0, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                                        v.on_click(on_pick(it.key.clone()))
+                                        if (is_sel) {
+                                            draw_icon(mut v, "ck", .Check, 13.0, sky())
+                                        }
+                                        v.text("lb", it.label, lbl_st)
+                                        v.space()
+                                        if (!it.group.trim().is_empty()) {
+                                            badge(mut v, "grp", it.group, surface(), muted(), .Some(border()), true)
+                                        }
+                                        if (!it.detail.trim().is_empty()) {
+                                            v.text("det", it.detail, det_st)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    divider(mut v, "fdiv")
+                    v.row("footer", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let foot_txt = if (matched.len() == items.len()) {
+                            "${matched.len()} items"
+                        } else {
+                            "${matched.len()} of ${items.len()} matching"
+                        }
+                        v.text("sum", foot_txt, st_muted(mut v))
+                        v.space()
+                        btn(mut v, "cancel", "Cancel", .Secondary, .None, false, on_close.clone())
+                    }
+                }
+                v.spacer("r", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// Compact indented branch header for nested step trees (e.g., `Then (1)`, `Else (0)`, `Loop Body (2)`)
+/// paired with a compact `+ Add Step` ghost button.
+pub fn branch_section_header<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    count: u64,
+    accent: ui.Color,
+    action_label: str,
+    move on_add: Msg,
+) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(surface())
+        border_w: 1.0
+        border: .Some(accent.with_alpha(0.35))
+        radius: 6.0
+        pad: ui.Insets.xy(9.0, 4.0)
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(accent)
+        radius: 2.0
+    })
+    let ttl_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 12.0 / 13.0
+            face: ui.FACE_SEMIBOLD
+            size_pt: 12.0
+            explicit_face: true
+            line_height: 18.0
+            trim_line_height: false
+            tabular_digits: true
+        }
+        color: .Some(white())
+    })
+    let clean_lbl = if (action_label.starts_with("+ ")) {
+        action_label[2..action_label.len()].clone()
+    } else {
+        action_label.clone()
+    }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 30.0, gap: 8.0, align: .Center, style: hdr_st }) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 16.0 }, style: bar_st })
+        v.text("ttl", "${title} (${count})", ttl_st)
+        v.space()
+        if (!clean_lbl.is_empty()) {
+            btn(mut v, "add", clean_lbl, .Ghost, .Some(.Plus), false, move on_add)
+        }
+    }
+}
+
 @derive(Eq, Show)
 priv enum DdFillTestMsg {
     Toggle

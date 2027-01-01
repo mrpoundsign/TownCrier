@@ -24,11 +24,16 @@ if (-not $BloodBin) {
     throw "blood.exe not found on PATH or in standard Blood install directories."
 }
 
-$RootDir = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+$RootDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
 $BloodDir = Join-Path $RootDir "blood"
 $OutBin = Join-Path $RootDir "build\bin\TownCrier-blood.exe"
-$StageDir = "C:\Users\mrpou\Documents\Projects\Builds\TownCrier\rewrite_towncrier_blood"
+$WorktreeName = Split-Path -Leaf $RootDir
+if (-not $WorktreeName -or $WorktreeName -eq "." -or $WorktreeName -eq "..") {
+    throw "Could not determine worktree name from RootDir: $RootDir"
+}
+$StageDir = Join-Path "C:\Users\mrpou\Documents\Projects\Builds\TownCrier" $WorktreeName
 $SrcMirror = Join-Path $StageDir "_src\blood"
+Write-Host "==> Worktree: $WorktreeName | StageDir: $StageDir"
 
 New-Item -ItemType Directory -Force -Path (Split-Path $OutBin) | Out-Null
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null

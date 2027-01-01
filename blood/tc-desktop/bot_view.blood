@@ -19,64 +19,153 @@ fn bot_sub_icon(bt: BotSubTab) -> tc_kit.IconKind {
 fn step_kind_badge(mut v: ui.View<DesktopMsg>, key: str, kind: str) {
     let k = std.text.ascii_lower_str(kind.trim())
     let (lbl, bg, fg, bd) = match (k) {
-        "speak" => ("TTS", tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
-        "speak_tts" => ("TTS", tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
-        "sound" => ("SOUND", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
-        "play_sound" => ("SOUND", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
-        "chat" => ("CHAT", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
-        "send_chat" => ("CHAT", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
+        "speak" | "speak_tts" => ("TTS", tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+        "sound" | "play_sound" => ("SOUND", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+        "chat" | "send_chat" => ("CHAT", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
         "set_var" => ("VAR", tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
         "inc_var" => ("INC", tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
-        "obs" => ("OBS", tc_kit.paid_row(), tc_kit.paid_border(), tc_kit.paid_border())
-        "obs_scene" => ("OBS SCENE", tc_kit.paid_row(), tc_kit.paid_border(), tc_kit.paid_border())
-        "obs_mute" => ("OBS MUTE", tc_kit.paid_row(), tc_kit.paid_border(), tc_kit.paid_border())
-        "obs_source_visibility" => ("OBS VIS", tc_kit.paid_row(), tc_kit.paid_border(), tc_kit.paid_border())
-        "obs_filter" => ("OBS FLTR", tc_kit.paid_row(), tc_kit.paid_border(), tc_kit.paid_border())
-        "obs_zoom" => ("OBS ZOOM", tc_kit.paid_row(), tc_kit.paid_border(), tc_kit.paid_border())
-        "http" => ("HTTP", tc_kit.inset(), tc_kit.text_secondary(), tc_kit.border_strong())
-        "http_request" => ("HTTP", tc_kit.inset(), tc_kit.text_secondary(), tc_kit.border_strong())
+        "obs" | "obs_scene" | "obs_mute" | "obs_source_visibility" | "obs_filter" | "obs_zoom" => ("OBS", tc_kit.paid_row(), tc_kit.paid_border(), tc_kit.paid_border())
+        "http" | "http_request" => ("HTTP", tc_kit.inset(), tc_kit.text_secondary(), tc_kit.border_strong())
         "delay" => ("DELAY", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
-        "if_condition" => ("IF", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
-        "if_else" => ("IF", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
-        "loop" => ("LOOP", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
-        "while" => ("WHILE", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
+        "if_condition" | "if_else" => ("IF", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
+        "loop" | "while" => ("WHILE", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
         "foreach" => ("EACH", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
         "repeat" => ("REPEAT", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
+        "random_group" => ("RAND", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
         "run_action" => ("ACTION", tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
         "plugin_action" => ("PLUGIN", tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+        "file_io" => ("FILE", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+        "bot_control" => ("CTRL", tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+        "platform_action" => ("PLAT", tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
+        "moderate" => ("MOD", tc_kit.red_bg(), tc_kit.red(), tc_kit.red_dark())
+        "redemption_status" => ("REWARD", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+        "deck_visual" => ("DECK", tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+        "overlay_broadcast" | "overlay_visibility" => ("OVL", tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
+        "voice_subtitles" => ("CC", tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+        "streamerbot_action" => ("SB", tc_kit.inset(), tc_kit.text_secondary(), tc_kit.border_strong())
+        "notification" => ("NOTIF", tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
+        "quote" => ("QUOTE", tc_kit.inset(), tc_kit.text_secondary(), tc_kit.border_strong())
+        "input_dialog" => ("INPUT", tc_kit.inset(), tc_kit.text_secondary(), tc_kit.border_strong())
+        "run_program" => ("EXEC", tc_kit.red_bg(), tc_kit.red(), tc_kit.red_dark())
+        "break" => ("BREAK", tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
         _ => ("LOG", tc_kit.inset(), tc_kit.muted(), tc_kit.border())
     }
     tc_kit.badge(mut v, key, lbl, bg, fg, .Some(bd), false)
 }
 
-fn format_bot_step_summary(st: PersistedActionStep) -> str {
-    let k = std.text.ascii_lower_str(st.kind.trim())
-    match (k) {
-        "speak" => "Speak TTS (${st.target}): \"${st.text}\""
-        "speak_tts" => "Speak TTS (${st.target}): \"${st.text}\""
-        "sound" => "Play Sound: ${st.target}"
-        "play_sound" => if (st.value.trim().is_empty()) { "Play Sound: ${st.target}" } else { "Play Sound: ${st.target} (gain ${st.value})" }
-        "chat" => "Send Chat (${st.target}): \"${st.text}\""
-        "send_chat" => "Send Chat (${st.target}): \"${st.text}\""
-        "set_var" => "Set Var %${st.target}% = \"${st.value}\""
-        "inc_var" => "Increment %${st.target}% by ${if (st.value.is_empty()) { "1" } else { st.value }}"
-        "obs_scene" => "OBS Scene → ${st.target}"
-        "obs_mute" => "OBS Mute ${st.target} → ${if (st.value.is_empty()) { "toggle" } else { st.value }}"
-        "obs_source_visibility" => "OBS Source ${st.target} → ${if (st.value.is_empty()) { "toggle" } else { st.value }}"
-        "obs_filter" => "OBS Filter ${st.target} / ${st.text} → ${if (st.value.is_empty()) { "toggle" } else { st.value }}"
-        "obs_zoom" => "OBS Zoom ${st.target} × ${if (st.value.is_empty()) { "1.5" } else { st.value }}"
-        "obs" => "OBS ${st.target} (${st.value})"
-        "http" => "HTTP GET ${st.target}"
-        "http_request" => "HTTP ${if (st.value.is_empty()) { "GET" } else { st.value }} ${st.target}"
-        "delay" => "Delay ${if (st.value.is_empty()) { "1000" } else { st.value }}ms"
-        "if_condition" => "If ${st.target} ${if (st.text.is_empty()) { "==" } else { st.text }} ${st.value}"
-        "if_else" => "If/Else ${st.target} ${st.text} ${st.value}"
-        "loop" => "Loop ${st.target} (max ${if (st.value.is_empty()) { "5" } else { st.value }})"
-        "run_action" => "Run Action → ${st.target}"
-        "plugin_action" => "Plugin Action ${st.target}"
-        "log" => "Log: \"${st.text}\""
-        "comment" => "Comment: \"${st.text}\""
-        _ => format_step_label(st)
+fn draw_nested_step_rows(
+    s: DesktopState,
+    action_id: str,
+    path: [StepBranchRef],
+    subs: [tc_config.GoBotSubActionDef],
+    depth: u64,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let body_st = tc_kit.st_body(mut v)
+    let mono_st = tc_kit.st_mono_muted(mut v)
+    let indent_pt = std.num.min<f32>(depth.to_f32() * 18.0, 90.0)
+    let indent_st = v.style(ui.Style {
+        pad: ui.Insets { left: indent_pt, top: 0.0, right: 0.0, bottom: 0.0 }
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(tc_kit.inset())
+        border_w: 1.0
+        border: .Some(tc_kit.border_subtle())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let path_vec = path.to_vec()
+    let path_key = "p"
+    for r in path {
+        path_key.push("_${r.step_idx}${r.branch}")
+    }
+    for si in 0..subs.len() {
+        let sa = subs[si]
+        let norm_k = bot_normalize_kind_canon(sa.kind)
+        let is_if = norm_k == "if_else"
+        let has_body = bot_sub_action_has_body_block(norm_k)
+        let expandable = is_if || has_body
+        let ekey = branch_expand_key(action_id, path, si, sa.id)
+        let expanded = expandable && s.bot_expanded_steps.contains(ekey)
+
+        v.col("${path_key}_st_${si}", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug).with_style(indent_st)) { mut v =>
+            v.row("row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                if (expandable) {
+                    tc_kit.btn(mut v, "exp", "", .Ghost, .Some(if (expanded) { .ChevronDown } else { .ChevronRight }), false, .ToggleBotStepExpand(ekey.clone()))
+                }
+                v.text("num", "${si + 1}.", mono_st)
+                step_kind_badge(mut v, "kb", norm_k)
+                v.text("sn", bot_format_sub_action_summary(s, sa), body_st)
+                v.space()
+                tc_kit.btn(mut v, "up", "", .Ghost, .Some(.ChevronUp), false, .MoveStepAt { path: path_vec.clone(), idx: si, delta: -1 })
+                tc_kit.btn(mut v, "dn", "", .Ghost, .Some(.ChevronDown), false, .MoveStepAt { path: path_vec.clone(), idx: si, delta: 1 })
+                tc_kit.btn(mut v, "cp", "", .Ghost, .Some(.Copy), false, .CopyStepAt { path: path_vec.clone(), idx: si })
+                tc_kit.btn(mut v, "dup", "", .Ghost, .Some(.Layers), false, .DuplicateStepAt { path: path_vec.clone(), idx: si })
+                tc_kit.btn(mut v, "ed", "", .Ghost, .Some(.Sliders), false, .OpenStepEditorAt { path: path_vec.clone(), idx: .Some(si) })
+                tc_kit.btn(mut v, "dl", "", .Ghost, .Some(.Trash), false, .DeleteStepAt { path: path_vec.clone(), idx: si })
+            }
+            if (expanded && is_if) {
+                let then_path = path_vec.clone()
+                then_path.push(StepBranchRef { step_idx: si, branch: "then" })
+                let else_path = path_vec.clone()
+                else_path.push(StepBranchRef { step_idx: si, branch: "else" })
+                let sub_indent = v.style(ui.Style {
+                    pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                })
+                v.col("then_b", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug).with_style(sub_indent)) { mut v =>
+                    tc_kit.branch_section_header(mut v, "th_h", "Then", sa.then_sub_actions.len(), tc_kit.green_bright(), "+ Add Step", .OpenStepEditorAt { path: then_path.clone(), idx: .None })
+                    draw_nested_step_rows(s, action_id, then_path.view_of(), sa.then_sub_actions.view_of(), depth + 1u64, mut v)
+                }
+                v.col("else_b", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug).with_style(sub_indent)) { mut v =>
+                    tc_kit.branch_section_header(mut v, "el_h", "Else", sa.else_sub_actions.len(), tc_kit.amber(), "+ Add Step", .OpenStepEditorAt { path: else_path.clone(), idx: .None })
+                    draw_nested_step_rows(s, action_id, else_path.view_of(), sa.else_sub_actions.view_of(), depth + 1u64, mut v)
+                }
+            } else if (expanded && has_body) {
+                let body_path = path_vec.clone()
+                body_path.push(StepBranchRef { step_idx: si, branch: "body" })
+                let b_title = if (norm_k == "random_group") { "Branches" } else { "Loop Body" }
+                let sub_indent = v.style(ui.Style {
+                    pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                })
+                v.col("body_b", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug).with_style(sub_indent)) { mut v =>
+                    tc_kit.branch_section_header(mut v, "bd_h", b_title, sa.sub_actions.len(), tc_kit.purple(), "+ Add Step", .OpenStepEditorAt { path: body_path.clone(), idx: .None })
+                    draw_nested_step_rows(s, action_id, body_path.view_of(), sa.sub_actions.view_of(), depth + 1u64, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn draw_link_pill(mut v: ui.View<DesktopMsg>, key: str, lnk: BotActionLink) {
+    let (bg, fg, bd) = match (lnk.kind) {
+        "cmd" => (tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+        "voice" => (tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
+        "trigger" => (tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
+        "timer" => (tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+        _ => (tc_kit.inset(), tc_kit.text_secondary(), tc_kit.border_strong())
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(tc_kit.card_hover())
+        border_w: 1.0
+        border: .Some(bd)
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font {
+            scale: 11.0 / 13.0
+            face: ui.FACE_SEMIBOLD
+            size_pt: 11.0
+            explicit_face: true
+            line_height: 15.0
+            trim_line_height: false
+        }
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.JumpToBotLink(lnk.clone()))
+        v.text("t", lnk.label, txt_st)
     }
 }
 
@@ -175,14 +264,32 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 
     match (s.bot_sub) {
         .ActionsSteps => {
+            let enabled_total: u64 = 0u64
+            let steps_total: u64 = 0u64
+            let all_groups = bot_existing_group_names(s.actions.view_of())
+            for a in s.actions {
+                if (a.enabled) { enabled_total += 1u64 }
+                steps_total += if (a.sub_actions.len() > 0u64) { count_total_sub_actions(a.sub_actions.view_of()) } else { a.steps.len() }
+            }
             v.row("act_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                 v.col("ah_l", ui.Box.col(1.0).with_w(.Hug).with_h(.Hug)) { mut v =>
                     v.text("at", "Actions & Sub-Action Chains", tc_kit.st_h1(mut v))
-                    v.text("as", "Persisted workflows executing real TTS, presets, Twitch chat, OBS v5, HTTP, and SQLite vars", muted_st)
+                    v.text("as", "Ordered workflows of TTS, chat messages, moderation, variables, HTTP, OBS, and plugin actions", muted_st)
                 }
                 v.space()
                 tc_kit.btn(mut v, "sb_btn", "Import .sb...", .Secondary, .Some(.Terminal), false, .SelectBotSub(.StreamerBot))
-                tc_kit.btn(mut v, "new_act_btn", "New Action", .Primary, .Some(.Plus), false, .OpenNewActionModal)
+                tc_kit.btn(mut v, "exp_all", "Expand All", .Secondary, .None, false, .ExpandAllBotGroups)
+                tc_kit.btn(mut v, "col_all", "Collapse All", .Secondary, .None, false, .CollapseAllBotGroups)
+                tc_kit.btn(mut v, "new_act_btn", "New Action", .Primary, .Some(.Plus), false, .OpenActionEditorModal(.None))
+            }
+            v.row("act_summary", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.badge(mut v, "sum_a", "${s.actions.len()} Actions", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), true)
+                tc_kit.badge(mut v, "sum_e", "${enabled_total} Enabled", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                tc_kit.badge(mut v, "sum_s", "${steps_total} Total Steps", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                if (all_groups.len() > 0u64) {
+                    let glbl = if (all_groups.len() == 1u64) { "1 Group" } else { "${all_groups.len()} Groups" }
+                    tc_kit.badge(mut v, "sum_g", glbl, tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                }
             }
             v.row("act_split", ui.Box.row(12.0).with_w(.Fill).with_h(.Fill)) { mut v =>
                 tc_kit.card(mut v, "act_list", .Fixed { pt: 280.0 }, .Fill, 8.0, 12.0) { mut v =>
@@ -199,13 +306,13 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             }
                         }
                     }
+                    group_names.sort_by { a, b => tc_kit.compare_natural_fold(a, b) }
                     let count_lbl = if (has_search) {
                         "${matched_indices.len()}/${s.actions.len()}"
                     } else {
                         "${s.actions.len()}"
                     }
-                    v.text("al_h", "Actions (${s.actions.len()})", h2_st)
-                    tc_kit.search_bar_with_count(mut v, "al_search", "Search actions or groups...", s.bot_action_search, count_lbl) { move q =>
+                    tc_kit.search_bar_with_count(mut v, "al_search", "Search actions...", s.bot_action_search, count_lbl) { move q =>
                         .SetBotActionSearch(q)
                     }
                     tc_kit.divider(mut v, "al_div")
@@ -213,7 +320,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         tc_kit.empty_state_action(
                             mut v, "al_empty", .Bolt, "No Actions Yet",
                             "Create your first automated workflow or import a Streamer.bot .sb file.",
-                            "New Action", .OpenNewActionModal,
+                            "New Action", .OpenActionEditorModal(.None),
                         )
                     } else if (matched_indices.len() == 0u64) {
                         tc_kit.empty_state(
@@ -231,7 +338,6 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                         grp_items.push(mi)
                                     }
                                 }
-                                // Groups default expanded so actions are immediately visible; clicking toggles collapse/expand.
                                 let expanded = has_search || !s.bot_expanded_groups.contains(grp)
                                 v.col("grp_sec_${gi}", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                                     tc_kit.collapsible_group_header(mut v, "grp_${gi}", grp, grp_items.len(), expanded, .ToggleBotGroup(grp.clone()))
@@ -239,10 +345,11 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                         v.col("grp_list_${gi}", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug).with_style(indent_st)) { mut v =>
                                             for ai in grp_items {
                                                 let a = s.actions[ai]
+                                                let sc = if (a.sub_actions.len() > 0u64) { count_total_sub_actions(a.sub_actions.view_of()) } else { a.steps.len() }
                                                 let lbl = if (a.enabled) {
-                                                    "${a.name} (${a.steps.len()})"
+                                                    "${a.name} (${sc})"
                                                 } else {
-                                                    "${a.name} (${a.steps.len()}) [off]"
+                                                    "${a.name} (${sc}) [off]"
                                                 }
                                                 tc_kit.sidebar_item(mut v, "a_${ai}", lbl, .Bolt, ai == s.selected_action_idx, .SelectAction(ai))
                                             }
@@ -257,65 +364,91 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     if (s.selected_action_idx < s.actions.len()) {
                         let ai = s.selected_action_idx
                         let a = s.actions[ai]
-                        v.row("ad_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let root_count = if (a.sub_actions.len() > 0u64) { a.sub_actions.len() } else { a.steps.len() }
+                        let step_unit = if (root_count == 1u64) { "step" } else { "steps" }
+                        let q_lbl = bot_queue_display_name(s, a.queue_id)
+                        let q_conc = std.text.ascii_lower_str(q_lbl).contains("concurrent")
+
+                        v.row("ad_top", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                             v.text("aname", a.name, tc_kit.st_h1(mut v))
-                            tc_kit.badge(mut v, "agrp", action_group_name(a.group), tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
-                            let q_lbl = if (a.queue_id == "concurrent") { "Queue: Concurrent" } else { "Queue: FIFO" }
-                            tc_kit.btn(mut v, "aq", q_lbl, .Ghost, .Some(.Layers), false, .ToggleActionQueue(ai))
                             v.space()
+                            tc_kit.toggle(mut v, "adeck", "Deck", a.expose_to_deck, .ToggleActionDeck(ai))
                             tc_kit.toggle(mut v, "aen", "Enabled", a.enabled, .ToggleActionEnabled(ai))
                             tc_kit.btn(mut v, "testrun", "Test Run", .Primary, .Some(.Play), false, .RunBotTest)
-                            if (s.bot_test_result is .Some(_)) {
-                                tc_kit.btn(mut v, "view_trace", "View Trace", .Secondary, .Some(.FileText), false, .OpenBotTestModal)
+                            tc_kit.btn(mut v, "addstep", "Add Step", .Secondary, .Some(.Plus), false, .OpenStepEditorAt { path: [], idx: .None })
+                            if (s.step_clipboard is .Some(_)) {
+                                tc_kit.btn(mut v, "pastestep", "Paste Step", .Secondary, .Some(.Copy), false, .PasteStepAt([]))
                             }
+                            tc_kit.btn(mut v, "editact", "Edit", .Secondary, .Some(.Sliders), false, .OpenActionEditorModal(.Some(ai)))
                             tc_kit.btn(mut v, "delact", "", .Ghost, .Some(.Trash), false, .RequestDeleteAction)
                         }
+                        v.row("ad_meta", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            if (!a.group.trim().is_empty()) {
+                                tc_kit.badge(mut v, "agrp", a.group.trim(), tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                            }
+                            tc_kit.badge(
+                                mut v, "aq", q_lbl,
+                                if (q_conc) { tc_kit.sky_tint() } else { tc_kit.inset() },
+                                if (q_conc) { tc_kit.sky() } else { tc_kit.text_secondary() },
+                                .Some(if (q_conc) { tc_kit.sky_deep() } else { tc_kit.border_strong() }),
+                                true,
+                            )
+                            tc_kit.badge(mut v, "acnt", "${root_count} ${step_unit}", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
+                            if (a.expose_to_deck) {
+                                tc_kit.badge(mut v, "adk", "Deck", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                            }
+                        }
+
+                        let incoming = bot_incoming_links_for_action(s, a.id)
+                        let outgoing = bot_outgoing_links_for_action(s, a)
+                        if (incoming.len() > 0u64) {
+                            v.row("links_in", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                v.text("l", "Triggered by:", muted_st)
+                                for li in 0..incoming.len() {
+                                    draw_link_pill(mut v, "in_${li}", incoming[li])
+                                }
+                            }
+                        }
+                        if (outgoing.len() > 0u64) {
+                            v.row("links_out", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                v.text("l", "Calls:", muted_st)
+                                for lo in 0..outgoing.len() {
+                                    draw_link_pill(mut v, "out_${lo}", outgoing[lo])
+                                }
+                            }
+                        }
+                        if (a.variables.len() > 0u64) {
+                            let vparts: Vec<str> = []
+                            for av in a.variables {
+                                let vdisp = if (av.sensitive && !av.default_value.is_empty()) { "••••" } else { "\"${av.default_value}\"" }
+                                vparts.push("%action.${av.name}% (${av.kind}=${vdisp})")
+                            }
+                            v.text("act_vars", "Action Vars: ${std.text.join(vparts, ", ")}", muted_st)
+                        }
+
                         tc_kit.divider(mut v, "ad_div")
-                        let all_kinds = tc_bot.all_31_subaction_kinds()
-                        v.row("step_inputs", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.dropdown_search(mut v, "sk_dd", all_kinds.view_of(), s.selected_step_kind_idx % all_kinds.len(), s.open_step_kind_dd, s.step_kind_search, 185.0, .ToggleStepKindDd, { move q => .SetStepKindSearch(q) }) { idx => .PickStepKind(idx) }
-                            tc_kit.text_input(mut v, "step_tgt", "Target (voice/var/scene/URL)", s.new_step_target, .Fill) { move t => .SetNewStepTarget(t) }
-                            tc_kit.text_input(mut v, "step_txt", "Text / message...", s.new_step_text, .Fill) { move t => .SetNewStepText(t) }
-                            tc_kit.text_input(mut v, "step_val", "Value / op...", s.new_step_value, .Fixed { pt: 130.0 }) { move t => .SetNewStepValue(t) }
-                            tc_kit.btn(mut v, "as_rich", "Add Step", .Primary, .Some(.Plus), false, .AddRichStepNow)
-                        }
-                        v.row("add_step_row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.btn(mut v, "as_modal", "+ Add Step (Modal)", .Primary, .Some(.Sliders), false, .OpenStepEditorModal(.None))
-                            tc_kit.btn(mut v, "as_tts", "+ Speak", .Secondary, .None, false, .AddStepKind("speak"))
-                            tc_kit.btn(mut v, "as_snd", "+ Sound", .Secondary, .None, false, .AddStepKind("sound"))
-                            tc_kit.btn(mut v, "as_chat", "+ Chat", .Secondary, .None, false, .AddStepKind("chat"))
-                            tc_kit.btn(mut v, "as_var", "+ SetVar", .Secondary, .None, false, .AddStepKind("set_var"))
-                            tc_kit.btn(mut v, "as_obs", "+ OBS Scene", .Secondary, .None, false, .AddStepKind("obs_scene"))
-                            tc_kit.btn(mut v, "as_http", "+ HTTP GET", .Secondary, .None, false, .AddStepKind("http"))
-                            tc_kit.btn(mut v, "as_log", "+ Log", .Secondary, .None, false, .AddStepKind("log"))
-                        }
                         v.scroll("st_sc", ui.Box.col(5.0).with_w(.Fill).with_h(.Fill)) { mut v =>
-                            if (a.steps.len() == 0u64) {
+                            if (a.sub_actions.len() == 0u64 && a.steps.len() == 0u64) {
                                 tc_kit.empty_state_action(
                                     mut v, "st_empty", .Sliders, "No Sub-Action Steps",
-                                    "Add a typed step via the modal editor or quick-add bar above.",
-                                    "+ Add Step (Modal)", .OpenStepEditorModal(.None),
+                                    "Click Add Step to build this workflow with any of the 31 typed sub-actions.",
+                                    "Add Step", .OpenStepEditorAt { path: [], idx: .None },
                                 )
-                            }
-                            for si in 0..a.steps.len() {
-                                let step = a.steps[si]
-                                let st_row = v.style(ui.Style {
-                                    bg: .Some(tc_kit.inset())
-                                    border_w: 1.0
-                                    border: .Some(tc_kit.border_subtle())
-                                    radius: 6.0
-                                    pad: ui.Insets.xy(10.0, 6.0)
-                                })
-                                v.row("st_${si}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(st_row)) { mut v =>
-                                    v.text("num", "${si + 1}.", tc_kit.st_mono_muted(mut v))
-                                    step_kind_badge(mut v, "kb", step.kind)
-                                    v.text("sn", format_bot_step_summary(step), body_st)
-                                    v.space()
-                                    tc_kit.btn(mut v, "ed", "Edit", .Secondary, .Some(.Sliders), false, .OpenStepEditorModal(.Some(si)))
-                                    tc_kit.btn(mut v, "up", "", .Ghost, .Some(.ChevronUp), false, .MoveStepUp(si))
-                                    tc_kit.btn(mut v, "dn", "", .Ghost, .Some(.ChevronDown), false, .MoveStepDown(si))
-                                    tc_kit.btn(mut v, "dl", "", .Ghost, .Some(.Trash), false, .RequestDeleteStep(si))
+                            } else if (a.sub_actions.len() > 0u64) {
+                                draw_nested_step_rows(s, a.id, [], a.sub_actions.view_of(), 0u64, mut v)
+                            } else {
+                                // Legacy fallback projection for items created without sub_actions
+                                let legacy_subs: Vec<tc_config.GoBotSubActionDef> = []
+                                for st in a.steps {
+                                    legacy_subs.push(tc_config.GoBotSubActionDef {
+                                        kind: bot_normalize_kind_canon(st.kind)
+                                        enabled: true
+                                        target: st.target.clone()
+                                        text: st.text.clone()
+                                        value: st.value.clone()
+                                    })
                                 }
+                                draw_nested_step_rows(s, a.id, [], legacy_subs.view_of(), 0u64, mut v)
                             }
                             tc_kit.well(mut v, "trace_box", .Fill, 5.0) { mut v =>
                                 v.row("tr_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -342,7 +475,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         tc_kit.empty_state_action(
                             mut v, "ad_none", .Bolt, "Select or Create an Action",
                             "Choose an action from the sidebar to inspect and edit its sub-action steps.",
-                            "New Action", .OpenNewActionModal,
+                            "New Action", .OpenActionEditorModal(.None),
                         )
                     }
                 }
@@ -352,155 +485,213 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
             v.grid("cv_split", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, cols) { mut v =>
                 tc_kit.card(mut v, "cmds_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
-                    tc_kit.card_header(mut v, "ch_h", "Chat Commands (${s.session.bot_engine.commands.len()})", "Links trigger phrase to the currently selected Action") { mut _v => () }
-                    v.row("add_cmd", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.text_input(mut v, "cmd_in", "!trigger", s.new_cmd_trigger, .Fill) { move t => .SetNewCmdTrigger(t) }
-                        tc_kit.btn(mut v, "cmd_add", "Add", .Primary, .Some(.Plus), false, .AddCommand)
+                    tc_kit.card_header(mut v, "ch_h", "Chat Commands (${s.go_commands.len()})", "Triggers like !so and !lurk mapped to Bot Actions") { mut v =>
+                        tc_kit.btn(mut v, "cmd_add", "Add Command", .Primary, .Some(.Plus), false, .OpenCmdEditorModal(.None))
                     }
-                    v.scroll("cmd_sc", ui.Box.col(5.0).with_w(.Fill).with_h(.Fill)) { mut v =>
-                        for i in 0..s.session.bot_engine.commands.len() {
-                            let cmd = s.session.bot_engine.commands[i]
-                            tc_kit.well(mut v, "cm_${i}", .Fill, 0.0) { mut v =>
-                                v.row("cr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                    tc_kit.badge(mut v, "tr", cmd.trigger, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
-                                    v.text("act", "→ ${cmd.action_id}", body_st)
-                                    v.space()
-                                    v.text("cd", "${cmd.cooldown_ms}ms", muted_st)
-                                    tc_kit.btn(mut v, "cdel", "", .Ghost, .Some(.Trash), false, .DeleteCommand(i))
+                    if (s.go_commands.len() == 0u64) {
+                        tc_kit.empty_state_action(
+                            mut v, "cmd_empty", .Bolt, "No Chat Commands Yet",
+                            "Add a chat command like !so or !lurk to trigger a Bot Action.",
+                            "Add Command", .OpenCmdEditorModal(.None),
+                        )
+                    } else {
+                        v.scroll("cmd_sc", ui.Box.col(6.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                            for i in 0..s.go_commands.len() {
+                                let cmd = s.go_commands[i]
+                                let nm = if (!cmd.name.trim().is_empty()) { cmd.name.trim() } else { cmd.trigger.clone() }
+                                let act_lbl = bot_action_group_and_name(s, cmd.action_id)
+                                let parts: Vec<str> = ["Action: ${act_lbl}"]
+                                if (cmd.aliases.len() > 0u64) {
+                                    parts.push("Aliases: ${bot_join_csv(cmd.aliases.view_of())}")
+                                }
+                                let cd_str = if (cmd.user_cooldown_sec > 0) {
+                                    "CD: ${cmd.global_cooldown_sec}s / User ${cmd.user_cooldown_sec}s"
+                                } else if (cmd.global_cooldown_sec > 0) {
+                                    "CD: ${cmd.global_cooldown_sec}s"
+                                } else {
+                                    "No cooldown"
+                                }
+                                parts.push(cd_str)
+                                let sub_line = std.text.join(parts, " • ")
+                                tc_kit.well(mut v, "cm_${i}", .Fill, 4.0) { mut v =>
+                                    v.row("cr_top", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        tc_kit.badge(mut v, "tr", cmd.trigger, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                                        v.text("nm", nm, body_st)
+                                        tc_kit.badge(mut v, "mm", bot_match_mode_label(cmd.match_mode), tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), false)
+                                        if (cmd.consume_tts) {
+                                            tc_kit.badge(mut v, "ct", "Suppresses TTS", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                                        }
+                                        if (!cmd.group.trim().is_empty()) {
+                                            tc_kit.badge(mut v, "gr", cmd.group.trim(), tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
+                                        }
+                                        v.space()
+                                        tc_kit.toggle(mut v, "en", "", cmd.enabled, .ToggleCommandEnabled(i))
+                                        tc_kit.btn(mut v, "ced", "Edit", .Secondary, .Some(.Sliders), false, .OpenCmdEditorModal(.Some(i)))
+                                        tc_kit.btn(mut v, "cdel", "", .Ghost, .Some(.Trash), false, .DeleteCommand(i))
+                                    }
+                                    v.text("sub", sub_line, muted_st)
                                 }
                             }
                         }
                     }
                 }
                 tc_kit.card(mut v, "vt_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
-                    tc_kit.card_header(mut v, "vt_h", "Wake-Word Voice Triggers (${s.session.voice_triggers.len()})", "Fired live from Whisper STT transcripts") { mut _v => () }
-                    v.row("vt_add", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.text_input(mut v, "vt_ph", "Spoken phrase (e.g. computer mute)", s.new_voice_phrase, .Fill) { move t => .SetNewVoicePhrase(t) }
-                        tc_kit.btn(mut v, "vt_a", "Add", .Primary, .Some(.Plus), false, .AddVoiceTrigger)
+                    tc_kit.card_header(mut v, "vt_h", "Whisper Voice Commands (${s.go_voice_commands.len()})", "Fired live from Whisper STT transcripts") { mut v =>
+                        tc_kit.btn(mut v, "vt_add", "Add Voice Command", .Primary, .Some(.Plus), false, .OpenVoiceCmdEditorModal(.None))
                     }
-                    for i in 0..s.session.voice_triggers.len() {
-                        let vt = s.session.voice_triggers[i]
-                        tc_kit.well(mut v, "vt_${i}", .Fill, 0.0) { mut v =>
-                            v.row("vr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                tc_kit.badge(mut v, "vp", "\"${vt.phrase}\"", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), false)
-                                v.text("va", "→ ${vt.action_id}", body_st)
-                                v.space()
-                                tc_kit.btn(mut v, "vdel", "", .Ghost, .Some(.Trash), false, .DeleteVoiceTrigger(i))
+                    if (s.go_voice_commands.len() == 0u64) {
+                        tc_kit.empty_state_action(
+                            mut v, "vt_empty", .Mic, "No Voice Commands Yet",
+                            "Bind a spoken phrase like \"switch to brb\" to a Bot Action.",
+                            "Add Voice Command", .OpenVoiceCmdEditorModal(.None),
+                        )
+                    } else {
+                        v.scroll("vt_sc", ui.Box.col(6.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                            for i in 0..s.go_voice_commands.len() {
+                                let vc = s.go_voice_commands[i]
+                                let nm = if (!vc.name.trim().is_empty()) { vc.name.trim() } else { vc.phrase.clone() }
+                                let act_lbl = bot_action_group_and_name(s, vc.action_id)
+                                let cd_lbl = if (vc.cooldown_sec > 0) { "CD: ${vc.cooldown_sec}s" } else { "No cooldown" }
+                                let sub_line = "Action: ${act_lbl} • ${cd_lbl}"
+                                tc_kit.well(mut v, "vt_${i}", .Fill, 4.0) { mut v =>
+                                    v.row("vr_top", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        v.text("nm", nm, body_st)
+                                        tc_kit.badge(mut v, "vp", "\"${vc.phrase}\"", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+                                        v.space()
+                                        tc_kit.toggle(mut v, "en", "", vc.enabled, .ToggleVoiceCommandEnabled(i))
+                                        tc_kit.btn(mut v, "ved", "Edit", .Secondary, .Some(.Sliders), false, .OpenVoiceCmdEditorModal(.Some(i)))
+                                        tc_kit.btn(mut v, "vdel", "", .Ghost, .Some(.Trash), false, .DeleteVoiceTrigger(i))
+                                    }
+                                    v.row("vr_sub", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        tc_kit.badge(mut v, "mm", bot_match_mode_label(vc.match_mode), tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), false)
+                                        if (vc.ignore_wake_word) {
+                                            tc_kit.badge(mut v, "ww", "Always Listens", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                                        } else {
+                                            tc_kit.badge(mut v, "ww", "Wake Phrase", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                                        }
+                                        v.text("sub", sub_line, muted_st)
+                                    }
+                                }
                             }
                         }
                     }
                     tc_kit.divider(mut v, "vt_div")
                     v.row("vt_test", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.text_input(mut v, "vt_in", "Test transcript...", s.voice_test_input, .Fill) { move t => .SetVoiceTestInput(t) }
+                        tc_kit.text_input(mut v, "vt_in", "Test spoken transcript...", s.voice_test_input, .Fill) { move t => .SetVoiceTestInput(t) }
                         tc_kit.btn(mut v, "vt_go", "Test", .Secondary, .Some(.Play), false, .RunVoiceTriggerTest)
                     }
-                    v.text("vt_res", s.voice_test_result, accent_st)
+                    if (!s.voice_test_result.trim().is_empty()) {
+                        v.text("vt_res", s.voice_test_result, accent_st)
+                    }
                 }
             }
         }
         .TriggersTimers => {
-            let sel_act_lbl = if (s.selected_action_idx < s.actions.len()) {
-                "Target Action: ${s.actions[s.selected_action_idx].name}"
-            } else {
-                "Target Action: (select one in Actions tab)"
-            }
             tc_kit.card(mut v, "trig_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                tc_kit.card_header(mut v, "tc_h", "Event Triggers (${s.bot_triggers.len()})", "Bind platform events, chat patterns, first words, OBS, or plugin triggers to actions") { mut v =>
-                    tc_kit.badge(mut v, "tc_tgt", sel_act_lbl, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                tc_kit.card_header(mut v, "tc_h", "Event Triggers (${s.go_triggers.len()})", "Bind platform events, OBS Studio events, or plugin triggers to Bot Actions") { mut v =>
+                    tc_kit.btn(mut v, "tr_add_btn", "Add Trigger", .Primary, .Some(.Plus), false, .OpenTriggerEditorModal(.None))
                 }
-                let kind_ids: [str; 6] = ["platform_event", "chat_command", "first_words", "voice_command", "obs_event", "plugin_trigger"]
-                let kind_lbls: [str; 6] = ["Platform Event", "Chat Cmd", "First Words", "Voice", "OBS Event", "Plugin"]
-                let cur_k = std.text.ascii_lower_str(s.new_trigger_kind.trim())
-                let kind_idx: u64 = 0u64
-                for ki in 0..6u64 {
-                    if (kind_ids[ki] == cur_k) { kind_idx = ki }
-                }
-                let plat_ids: [str; 5] = ["all", "twitch", "youtube", "kick", "tiktok"]
-                let plat_lbls: [str; 5] = ["All", "Twitch", "YouTube", "Kick", "TikTok"]
-                let cur_p = std.text.ascii_lower_str(s.new_trigger_platform.trim())
-                let plat_idx: u64 = 0u64
-                for pi in 0..5u64 {
-                    if (plat_ids[pi] == cur_p) { plat_idx = pi }
-                }
-                v.row("tr_sel_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    v.text("tk_l", "Kind:", muted_st)
-                    tc_kit.segments(mut v, "tr_kind_seg", kind_lbls, kind_idx) { idx =>
-                        .SetNewTriggerKind(kind_ids[idx % 6u64].clone())
-                    }
-                    v.space()
-                    v.text("tp_l", "Platform:", muted_st)
-                    tc_kit.segments(mut v, "tr_plat_seg", plat_lbls, plat_idx) { idx =>
-                        .SetNewTriggerPlatform(plat_ids[idx % 5u64].clone())
-                    }
-                }
-                v.row("tr_add_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input(mut v, "tr_ev_in", "Event (sub, cheer, raid, follow, gift, redemption...)", s.new_trigger_event, .Fixed { pt: 260.0 }) { move t =>
-                        .SetNewTriggerEvent(t)
-                    }
-                    tc_kit.text_input(mut v, "tr_pat_in", "Pattern / keyword / threshold (optional)...", s.new_trigger_pattern, .Fill) { move t =>
-                        .SetNewTriggerPattern(t)
-                    }
-                    tc_kit.btn(mut v, "tr_add_btn", "Add Trigger", .Primary, .Some(.Plus), false, .AddBotTrigger)
-                }
-                tc_kit.divider(mut v, "tr_div")
-                if (s.bot_triggers.len() == 0u64) {
-                    tc_kit.empty_state(
+                if (s.go_triggers.len() == 0u64) {
+                    tc_kit.empty_state_action(
                         mut v, "tr_empty", .Bolt, "No Event Triggers Yet",
-                        "Pick a kind, platform, event, and optional pattern above, then click Add Trigger.",
+                        "Create a trigger for Twitch/YouTube/Kick/TikTok events, OBS scene changes, or plugin triggers.",
+                        "Add Trigger", .OpenTriggerEditorModal(.None),
                     )
                 } else {
-                    v.scroll("tr_sc", ui.Box.col(5.0).with_w(.Fill).with_h(.Fixed { pt: 165.0 })) { mut v =>
-                        for i in 0..s.bot_triggers.len() {
-                            let tr = s.bot_triggers[i]
-                            tc_kit.well(mut v, "trig_${i}", .Fill, 0.0) { mut v =>
-                                v.row("r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                    trigger_kind_badge(mut v, "tk", tr.kind)
-                                    trigger_platform_badge(mut v, "tp", tr.platform)
-                                    if (!tr.event_type.trim().is_empty()) {
-                                        tc_kit.badge(mut v, "te", tr.event_type, tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), false)
+                    v.scroll("tr_sc", ui.Box.col(6.0).with_w(.Fill).with_h(.Fixed { pt: 220.0 })) { mut v =>
+                        for i in 0..s.go_triggers.len() {
+                            let tr = s.go_triggers[i]
+                            let src = if (tr.source.trim().is_empty()) { "platform_event" } else { std.text.ascii_lower_str(tr.source.trim()) }
+                            let nm = if (!tr.name.trim().is_empty()) { tr.name.trim() } else if (src == "obs_event") { bot_obs_event_label(tr.event_kind) } else { bot_platform_event_label(tr.event_kind) }
+                            let (sbg, sfg, sbd) = match (src) {
+                                "obs_event" => (tc_kit.purple_bg(), tc_kit.purple(), tc_kit.purple())
+                                "plugin_trigger" => (tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border())
+                                _ => (tc_kit.sky_tint(), tc_kit.sky(), tc_kit.sky_deep())
+                            }
+                            let sum_parts: Vec<str> = []
+                            if (src == "platform_event") {
+                                let pl = if (tr.platform.trim().is_empty() || tr.platform == "all") { "Any Platform" } else { tc_kit.platform_label(tr.platform) }
+                                sum_parts.push(pl)
+                                sum_parts.push(bot_platform_event_label(tr.event_kind))
+                                if (!tr.reward_filter.trim().is_empty()) { sum_parts.push("Filter: \"${tr.reward_filter.trim()}\"") }
+                                if (tr.min_amount > 0.0) { sum_parts.push("Min: ${tr.min_amount}") }
+                                if (tr.max_amount > 0.0) { sum_parts.push("Max: ${tr.max_amount}") }
+                            } else if (src == "obs_event") {
+                                sum_parts.push(bot_obs_event_label(tr.event_kind))
+                                if (!tr.obs_input_filter.trim().is_empty()) { sum_parts.push("Input: ${tr.obs_input_filter.trim()}") }
+                                if (!tr.obs_mute_state.trim().is_empty()) { sum_parts.push("State: ${tr.obs_mute_state.trim()}") }
+                            } else {
+                                sum_parts.push(tr.event_kind.clone())
+                            }
+                            if (tr.cooldown_sec > 0) { sum_parts.push("CD: ${tr.cooldown_sec}s") }
+                            sum_parts.push("Action: ${bot_action_group_and_name(s, tr.action_id)}")
+                            tc_kit.well(mut v, "trig_${i}", .Fill, 4.0) { mut v =>
+                                v.row("r_top", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    v.text("nm", nm, body_st)
+                                    tc_kit.badge(mut v, "src", bot_trigger_source_label(src), sbg, sfg, .Some(sbd), false)
+                                    if (!tr.group.trim().is_empty()) {
+                                        tc_kit.badge(mut v, "gr", tr.group.trim(), tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
                                     }
-                                    if (!tr.pattern.trim().is_empty()) {
-                                        tc_kit.badge(mut v, "tpat", "\"${tr.pattern}\"", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), false)
+                                    if (tr.consume_tts) {
+                                        tc_kit.badge(mut v, "ct", "Suppresses TTS", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
                                     }
-                                    v.text("ta", "→ ${resolve_action_display_name(s, tr.action_id)}", body_st)
                                     v.space()
-                                    tc_kit.toggle(mut v, "ten", "Enabled", tr.enabled, .ToggleBotTrigger(i))
+                                    tc_kit.toggle(mut v, "ten", "", tr.enabled, .ToggleBotTrigger(i))
+                                    tc_kit.btn(mut v, "ttest", "Test", .Secondary, .Some(.Play), false, .TestBotTrigger(i))
+                                    tc_kit.btn(mut v, "ted", "Edit", .Secondary, .Some(.Sliders), false, .OpenTriggerEditorModal(.Some(i)))
                                     tc_kit.btn(mut v, "tdel", "", .Ghost, .Some(.Trash), false, .DeleteBotTrigger(i))
                                 }
+                                v.text("sub", std.text.join(sum_parts, " • "), muted_st)
                             }
                         }
                     }
                 }
             }
             tc_kit.card(mut v, "timers_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
-                tc_kit.card_header(mut v, "tm_h", "Automated Timers (${s.timers.len()})", "Fires the currently selected Action on interval using the live runtime clock") { mut _v => () }
-                v.row("tm_add", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input(mut v, "tm_nm", "Timer name", s.new_timer_name, .Fill) { move t => .SetNewTimerName(t) }
-                    tc_kit.text_input(mut v, "tm_sc", "Interval (sec)", s.new_timer_sec, .Fixed { pt: 150.0 }) { move t => .SetNewTimerSec(t) }
-                    tc_kit.btn(mut v, "tm_go", "Add Timer", .Primary, .Some(.Plus), false, .AddTimer)
+                tc_kit.card_header(mut v, "tm_h", "Interval Timers (${s.go_timers.len()})", "Run Bot Actions periodically while streaming or idle") { mut v =>
+                    tc_kit.btn(mut v, "tm_add_btn", "Add Timer", .Primary, .Some(.Plus), false, .OpenTimerEditorModal(.None))
+                }
+                v.row("tm_gap_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    v.text("gl", "Min Gap Between Timers (sec):", muted_st)
+                    tc_kit.text_input(mut v, "gap_in", "0", s.timer_min_gap_input, .Fixed { pt: 90.0 }) { move t => .SetTimerMinGapInput(t) }
+                    tc_kit.btn(mut v, "gap_sv", "Apply", .Secondary, .Some(.Check), false, .ApplyTimerMinGap)
+                    v.space()
+                    v.text("gap_cur", "Active min gap: ${s.bot_timer_min_gap_sec}s", muted_st)
                 }
                 tc_kit.divider(mut v, "tm_div")
-                if (s.timers.len() == 0u64) {
-                    tc_kit.empty_state(
-                        mut v, "tm_empty", .Refresh, "No Automated Timers",
-                        "Create an interval timer above to fire the selected action periodically.",
+                if (s.go_timers.len() == 0u64) {
+                    tc_kit.empty_state_action(
+                        mut v, "tm_empty", .Refresh, "No Interval Timers",
+                        "Create a timer to fire reminders or actions automatically on a schedule.",
+                        "Add Timer", .OpenTimerEditorModal(.None),
                     )
                 } else {
                     v.scroll("tm_sc", ui.Box.col(6.0).with_w(.Fill).with_h(.Fill)) { mut v =>
-                        for i in 0..s.timers.len() {
-                            let tm = s.timers[i]
-                            tc_kit.well(mut v, "tm_${i}", .Fill, 0.0) { mut v =>
-                                v.row("tr", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        for i in 0..s.go_timers.len() {
+                            let tm = s.go_timers[i]
+                            let parts: Vec<str> = [bot_format_interval_label(tm.interval_seconds)]
+                            if (tm.initial_delay_seconds > 0) { parts.push("Initial delay: ${tm.initial_delay_seconds}s") }
+                            if (tm.min_chat_lines > 0) { parts.push("Min chat lines: ${tm.min_chat_lines}") }
+                            if (tm.live_only) { parts.push("Live stream only") }
+                            parts.push("Action: ${bot_action_group_and_name(s, tm.action_id)}")
+                            let ticks = if (i < s.timers.len()) { s.timers[i].ticks } else { 0u64 }
+                            tc_kit.well(mut v, "tm_${i}", .Fill, 4.0) { mut v =>
+                                v.row("tr_top", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                                     v.text("tn", tm.name, body_st)
-                                    tc_kit.badge(mut v, "ti", "Every ${tm.interval_sec}s · ${tm.action_id}", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
-                                    if (tm.live_only) {
-                                        tc_kit.badge(mut v, "tlo", "Live Only", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                                    if (!tm.group.trim().is_empty()) {
+                                        tc_kit.badge(mut v, "gr", tm.group.trim(), tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
                                     }
-                                    v.text("tf", "${tm.ticks} fires", tc_kit.st_mono_muted(mut v))
+                                    tc_kit.badge(mut v, "ti", bot_format_interval_label(tm.interval_seconds), tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                                    if (tm.live_only) {
+                                        tc_kit.badge(mut v, "tlo", "Live Only", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                                    }
+                                    v.text("tf", "${ticks} fires", tc_kit.st_mono_muted(mut v))
                                     v.space()
-                                    tc_kit.toggle(mut v, "ten", "Enabled", tm.enabled, .ToggleTimer(i))
+                                    tc_kit.toggle(mut v, "ten", "", tm.enabled, .ToggleTimer(i))
+                                    tc_kit.btn(mut v, "ted", "Edit", .Secondary, .Some(.Sliders), false, .OpenTimerEditorModal(.Some(i)))
                                     tc_kit.btn(mut v, "tdel", "", .Ghost, .Some(.Trash), false, .DeleteTimer(i))
                                 }
+                                v.text("sub", std.text.join(parts, " • "), muted_st)
                             }
                         }
                     }
@@ -508,158 +699,324 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         .QueuesVars => {
-            let queue_ids: Vec<str> = ["default", "concurrent"]
-            for act in s.actions {
-                let qid = std.text.ascii_lower_str(act.queue_id.trim())
-                if (!qid.is_empty() && !queue_ids.contains(qid)) {
-                    queue_ids.push(qid)
-                }
-            }
-            tc_kit.card(mut v, "q_ctrl", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                tc_kit.card_header(mut v, "qc_h", "Execution Queues & Quotes (bot_state.db)", "Blocking FIFO and Concurrent queues run off the UI thread and auto-clear on Panic Mute") { mut v =>
-                    let (qbg, qfg, qbd, qlbl) = if (s.bot_queue_paused) {
-                        (tc_kit.amber_bg(), tc_kit.amber(), tc_kit.amber_border(), "Paused")
+            let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(0.88), ui.GridTrack.fr(1.12)]
+            v.grid("qv_split", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, cols) { mut v =>
+                tc_kit.card(mut v, "q_ctrl", .Fill, .Fill, 10.0, 14.0) { mut v =>
+                    tc_kit.card_header(mut v, "qc_h", "Execution Queues (${if (s.go_queues.len() > 0u64) { s.go_queues.len() } else { 2u64 }})", "Blocking FIFO and Concurrent lanes") { mut v =>
+                        tc_kit.btn(mut v, "q_add", "Add Queue", .Primary, .Some(.Plus), false, .OpenQueueEditorModal(.None))
+                    }
+                    let disp_queues: Vec<tc_config.GoBotQueueDef> = if (s.go_queues.len() > 0u64) {
+                        s.go_queues.clone()
                     } else {
-                        (tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border(), "Active")
+                        [
+                            tc_config.GoBotQueueDef { id: "default", name: "Default Queue", blocking: true, max_pending: 64 }
+                            tc_config.GoBotQueueDef { id: "concurrent", name: "Concurrent Queue", blocking: false, max_pending: 64 }
+                        ]
                     }
-                    tc_kit.badge(mut v, "q_st_b", qlbl, qbg, qfg, .Some(qbd), true)
-                }
-                v.col("q_rows", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                    for qi in 0..queue_ids.len() {
-                        let qid = queue_ids[qi].clone()
-                        let is_conc = qid == "concurrent"
-                        let q_title = if (qid == "default") {
-                            "Default Queue"
-                        } else if (is_conc) {
-                            "Concurrent Queue"
-                        } else {
-                            qid.clone()
-                        }
-                        let mode_lbl = if (is_conc) { "Concurrent" } else { "Blocking FIFO" }
-                        let assigned_n: u64 = 0u64
-                        for act in s.actions {
-                            let aq = if (act.queue_id.trim().is_empty()) { "default" } else { std.text.ascii_lower_str(act.queue_id.trim()) }
-                            if (aq == qid) { assigned_n += 1u64 }
-                        }
-                        tc_kit.well(mut v, "qrow_${qi}", .Fill, 0.0) { mut v =>
-                            v.row("qr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                v.text("qn", q_title, h2_st)
-                                tc_kit.badge(
-                                    mut v, "qm", mode_lbl,
-                                    if (is_conc) { tc_kit.purple_bg() } else { tc_kit.sky_tint() },
-                                    if (is_conc) { tc_kit.purple() } else { tc_kit.sky() },
-                                    .Some(if (is_conc) { tc_kit.purple() } else { tc_kit.sky_deep() }),
-                                    false,
-                                )
-                                tc_kit.badge(mut v, "qa", "${assigned_n} action(s)", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
-                                v.space()
-                                tc_kit.btn(mut v, "qp", "Pause", .Secondary, .Some(.Pause), s.bot_queue_paused, .BotPauseQueue(qid.clone()))
-                                tc_kit.btn(mut v, "qr_b", "Resume", .Secondary, .Some(.Play), !s.bot_queue_paused, .BotResumeQueue(qid.clone()))
-                                tc_kit.btn(mut v, "qc", "Clear", .Danger, .Some(.Trash), false, .BotClearQueue(qid.clone()))
+                    v.scroll("q_sc", ui.Box.col(6.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                        for qi in 0..disp_queues.len() {
+                            let q = disp_queues[qi]
+                            let is_bi = bot_is_builtin_queue_id(q.id)
+                            let q_title = if (!q.name.trim().is_empty()) { q.name.trim() } else { q.id.clone() }
+                            let assigned_n: u64 = 0u64
+                            for act in s.actions {
+                                let aq = if (act.queue_id.trim().is_empty()) { "default" } else { std.text.ascii_lower_str(act.queue_id.trim()) }
+                                if (aq == std.text.ascii_lower_str(q.id.trim())) { assigned_n += 1u64 }
                             }
-                        }
-                    }
-                }
-                tc_kit.divider(mut v, "qt_div")
-                v.row("qt_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input_submit(mut v, "qt_in", "Save a stream quote to bot_quotes...", s.new_quote_text, .Fill, { move t => .SetNewQuoteText(t) }, .SaveQuickQuote, .None)
-                    tc_kit.btn(mut v, "qt_sv", "Save Quote", .Primary, .Some(.Plus), false, .SaveQuickQuote)
-                }
-            }
-            tc_kit.card(mut v, "vars_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
-                tc_kit.card_header(mut v, "vw_h", "Persistent Global Variables", "Stored in SQLite bot_vars and expanded inside %var% templates") { mut v =>
-                    tc_kit.btn(mut v, "vhelp", "Template Help", .Secondary, .Some(.Info), false, .ToggleTemplateHelp)
-                }
-                v.row("add_var", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input(mut v, "vn", "var name", s.new_var_name, .Fixed { pt: 220.0 }) { move t => .SetNewVarName(t) }
-                    tc_kit.text_input(mut v, "vv", "value", s.new_var_value, .Fill) { move t => .SetNewVarValue(t) }
-                    tc_kit.btn(mut v, "vsave", "Save Var", .Primary, .Some(.Check), false, .SaveBotVar)
-                }
-                tc_kit.divider(mut v, "vr_div")
-                let keys = s.session.bot_engine.global_vars.keys_view()
-                if (keys.len() == 0u64) {
-                    tc_kit.empty_state(
-                        mut v, "vw_empty", .Layers, "No Persistent Variables Yet",
-                        "Add a global variable above to reference it as %name% in any action or alert template.",
-                    )
-                } else {
-                    v.scroll("vr_sc", ui.Box.col(5.0).with_w(.Fill).with_h(.Fill)) { mut v =>
-                        for i in 0..keys.len() {
-                            let k = keys[i]
-                            let val = s.session.bot_engine.global_vars.lookup(k) ?? ""
-                            tc_kit.well(mut v, "vr_${i}", .Fill, 0.0) { mut v =>
-                                v.row("r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                    tc_kit.badge(mut v, "vk", "%${k}%", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
-                                    v.text("eq", "= \"${val}\"", body_st)
+                            let cap = if (q.max_pending > 0) { q.max_pending } else { 64 }
+                            tc_kit.well(mut v, "qrow_${qi}", .Fill, 4.0) { mut v =>
+                                v.row("qr_top", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    v.text("qn", q_title, h2_st)
+                                    if (is_bi) {
+                                        tc_kit.badge(mut v, "bi", "Built-in", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), false)
+                                    }
+                                    tc_kit.badge(
+                                        mut v, "qm", if (q.blocking) { "Blocking" } else { "Concurrent" },
+                                        if (q.blocking) { tc_kit.sky_tint() } else { tc_kit.purple_bg() },
+                                        if (q.blocking) { tc_kit.sky() } else { tc_kit.purple() },
+                                        .Some(if (q.blocking) { tc_kit.sky_deep() } else { tc_kit.purple() }),
+                                        false,
+                                    )
                                     v.space()
-                                    tc_kit.btn(mut v, "vd", "", .Ghost, .Some(.Trash), false, .DeleteBotVar(k.clone()))
+                                    tc_kit.btn(mut v, "qed", "Edit", .Secondary, .Some(.Sliders), false, .OpenQueueEditorModal(.Some(qi)))
+                                    if (!is_bi) {
+                                        tc_kit.btn(mut v, "qdel", "", .Ghost, .Some(.Trash), false, .DeleteBotQueue(qi))
+                                    }
+                                }
+                                v.row("qr_bot", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    v.text("meta", "Cap ${cap} • ${assigned_n} action(s)", muted_st)
+                                    v.space()
+                                    if (s.bot_queue_paused) {
+                                        tc_kit.btn(mut v, "qres", "Resume", .Secondary, .Some(.Play), false, .BotResumeQueue(q.id.clone()))
+                                    } else {
+                                        tc_kit.btn(mut v, "qp", "Pause", .Secondary, .Some(.Pause), false, .BotPauseQueue(q.id.clone()))
+                                    }
+                                    tc_kit.btn(mut v, "qc", "Clear", .Ghost, .Some(.Trash), false, .BotClearQueue(q.id.clone()))
                                 }
                             }
                         }
+                    }
+                    tc_kit.divider(mut v, "q_ft_div")
+                    v.row("q_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.text("qh", "Built-in queues cannot be deleted; Clear drains pending jobs.", muted_st)
+                        v.space()
+                        tc_kit.btn(mut v, "q_clr_all", "Clear All Queues", .Danger, .Some(.Trash), false, .ClearBotQueues)
+                    }
+                }
+                tc_kit.card(mut v, "vars_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
+                    tc_kit.card_header(mut v, "vw_h", "Variables (Global & Session)", "Persistent global and per-stream session variables") { mut v =>
+                        tc_kit.btn(mut v, "vhelp", "Template Help", .Secondary, .Some(.Info), false, .ToggleTemplateHelp)
+                        tc_kit.btn(mut v, "vadd", "Declare Variable", .Primary, .Some(.Plus), false, .OpenNewVarEditorModal)
+                    }
+                    // Build merged Global + Session + undeclared runtime variable view
+                    let row_names: Vec<str> = []
+                    let row_scopes: Vec<str> = []
+                    let row_groups: Vec<str> = []
+                    let row_kinds: Vec<str> = []
+                    let row_curs: Vec<str> = []
+                    let row_defs: Vec<str> = []
+                    let row_sens: Vec<bool> = []
+                    let row_undecl: Vec<bool> = []
+                    let g_cnt: u64 = 0u64
+                    let s_cnt: u64 = 0u64
+                    for gv in s.go_variables {
+                        let nm = gv.name.trim()
+                        if (nm.is_empty()) { continue }
+                        let sc = if (std.text.ascii_lower_str(gv.scope.trim()) == "session") { "session" } else { "global" }
+                        let cur_v = if (sc == "session") {
+                            s.session.bot_engine.session_vars.lookup(nm) ?? gv.default_value.clone()
+                        } else {
+                            s.session.bot_engine.global_vars.lookup(nm) ?? gv.default_value.clone()
+                        }
+                        if (sc == "session") { s_cnt += 1u64 } else { g_cnt += 1u64 }
+                        row_names.push(nm)
+                        row_scopes.push(sc)
+                        row_groups.push(gv.group.trim())
+                        row_kinds.push(if (gv.kind.trim().is_empty()) { "string" } else { gv.kind.trim() })
+                        row_curs.push(cur_v)
+                        row_defs.push(gv.default_value.clone())
+                        row_sens.push(gv.sensitive)
+                        row_undecl.push(false)
+                    }
+                    for gk in s.session.bot_engine.global_vars.keys_view() {
+                        let exists = false
+                        for ri in 0..row_names.len() {
+                            if (row_scopes[ri] == "global" && row_names[ri] == gk) { exists = true; break }
+                        }
+                        if (!exists) {
+                            g_cnt += 1u64
+                            row_names.push(gk.clone())
+                            row_scopes.push("global")
+                            row_groups.push("")
+                            row_kinds.push("string")
+                            row_curs.push(s.session.bot_engine.global_vars.lookup(gk) ?? "")
+                            row_defs.push("")
+                            row_sens.push(false)
+                            row_undecl.push(true)
+                        }
+                    }
+                    for sk in s.session.bot_engine.session_vars.keys_view() {
+                        let exists = false
+                        for ri in 0..row_names.len() {
+                            if (row_scopes[ri] == "session" && row_names[ri] == sk) { exists = true; break }
+                        }
+                        if (!exists) {
+                            s_cnt += 1u64
+                            row_names.push(sk.clone())
+                            row_scopes.push("session")
+                            row_groups.push("")
+                            row_kinds.push("string")
+                            row_curs.push(s.session.bot_engine.session_vars.lookup(sk) ?? "")
+                            row_defs.push("")
+                            row_sens.push(false)
+                            row_undecl.push(true)
+                        }
+                    }
+                    v.row("vr_badges", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.badge(mut v, "vb_all", "${row_names.len()} Vars", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), true)
+                        tc_kit.badge(mut v, "vb_g", "${g_cnt} Global", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                        tc_kit.badge(mut v, "vb_s", "${s_cnt} Session", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                    }
+                    let info_st = v.style(ui.Style {
+                        bg: .Some(tc_kit.sky_tint())
+                        border_w: 1.0
+                        border: .Some(tc_kit.sky_deep())
+                        radius: 6.0
+                        pad: ui.Insets.xy(10.0, 6.0)
+                    })
+                    v.row("vr_info", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(info_st)) { mut v =>
+                        v.text("it", "Global (%global.<name>%) persists across restarts; Session (%session.<name>%) resets each stream. Per-Action variables live on individual Actions.", tc_kit.st_secondary(mut v))
+                    }
+                    v.row("vr_flt", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.segments(mut v, "sc_seg", ["All", "Global", "Session"], s.bot_vars_scope_filter) { idx =>
+                            .SetBotVarsScopeFilter(idx)
+                        }
+                        tc_kit.text_input(mut v, "vr_q", "Search variables...", s.bot_vars_search, .Fill) { move t => .SetBotVarsSearch(t) }
+                    }
+                    let q_low = std.text.ascii_lower_str(s.bot_vars_search.trim())
+                    let vis_idx: Vec<u64> = []
+                    for ri in 0..row_names.len() {
+                        if (s.bot_vars_scope_filter == 1u64 && row_scopes[ri] != "global") { continue }
+                        if (s.bot_vars_scope_filter == 2u64 && row_scopes[ri] != "session") { continue }
+                        if (!q_low.is_empty()) {
+                            let hay = std.text.ascii_lower_str("${row_names[ri]} ${row_groups[ri]} ${row_scopes[ri]}")
+                            if (!hay.contains(q_low)) { continue }
+                        }
+                        vis_idx.push(ri)
+                    }
+                    if (vis_idx.len() == 0u64) {
+                        tc_kit.empty_state_action(
+                            mut v, "vw_empty", .Layers, "No Variables Match",
+                            "Declare a Global or Session variable to reference as %global.<name>% or %session.<name>%.",
+                            "Declare Variable", .OpenNewVarEditorModal,
+                        )
+                    } else {
+                        v.scroll("vr_sc", ui.Box.col(6.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                            for ri in vis_idx {
+                                let nm = row_names[ri].clone()
+                                let sc = row_scopes[ri].clone()
+                                let gr = row_groups[ri].clone()
+                                let kd = row_kinds[ri].clone()
+                                let sens = row_sens[ri]
+                                let cur_prev = bot_format_var_preview(kd, row_curs[ri], sens)
+                                let def_prev = bot_format_var_preview(kd, row_defs[ri], sens)
+                                let sub_t = "${bot_var_kind_label(kd)} • Current: ${cur_prev} • Default: ${def_prev}"
+                                tc_kit.well(mut v, "vr_${ri}", .Fill, 4.0) { mut v =>
+                                    v.row("r_top", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        if (sc == "session") {
+                                            tc_kit.badge(mut v, "scb", "Session", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                                        } else {
+                                            tc_kit.badge(mut v, "scb", "Global", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                                        }
+                                        tc_kit.badge(mut v, "tk", "%${sc}.${nm}%", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), false)
+                                        if (!gr.is_empty()) {
+                                            tc_kit.badge(mut v, "gr", gr, tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
+                                        }
+                                        if (row_undecl[ri]) {
+                                            tc_kit.badge(mut v, "ud", "Undeclared", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), false)
+                                        }
+                                        v.space()
+                                        tc_kit.btn(mut v, "ved", "Edit", .Secondary, .Some(.Sliders), false, .OpenVarEditorModal { name: nm.clone(), scope: sc.clone() })
+                                        tc_kit.btn(mut v, "vrst", "Reset", .Secondary, .Some(.Refresh), false, .ResetBotVar { name: nm.clone(), scope: sc.clone() })
+                                        tc_kit.btn(mut v, "vdel", "", .Ghost, .Some(.Trash), false, .DeleteBotVarScoped { name: nm, scope: sc })
+                                    }
+                                    v.text("sub", sub_t, muted_st)
+                                }
+                            }
+                        }
+                    }
+                    tc_kit.divider(mut v, "vr_ft_div")
+                    v.row("vr_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.text("rh", "Reset restores all Session variables to their declared defaults.", muted_st)
+                        v.space()
+                        tc_kit.btn(mut v, "rst_sess", "Reset Session Vars", .Secondary, .Some(.Refresh), false, .ResetAllSessionVars)
                     }
                 }
             }
         }
         .ObsStudio => {
-            tc_kit.card(mut v, "obs_card", .Fill, .Fill, 12.0, 14.0) { mut v =>
-                tc_kit.card_header(mut v, "obs_hdr", "OBS WebSocket v5 Studio Control", "Endpoint: ws://${s.obs_host}:${s.obs_port}") { mut v =>
-                    let (obg, ofg, obd) = if (s.obs_connected) {
-                        (tc_kit.green_bg(), tc_kit.green_bright(), tc_kit.green_border())
-                    } else {
-                        (tc_kit.inset(), tc_kit.muted(), tc_kit.border())
-                    }
-                    tc_kit.badge(mut v, "ost", s.obs_status, obg, ofg, .Some(obd), true)
-                }
-                v.row("obs_conn", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input(mut v, "obs_h", "Host", s.obs_host, .Fixed { pt: 180.0 }) { move t => .SetObsHost(t) }
-                    tc_kit.text_input(mut v, "obs_p", "Port", s.obs_port_text, .Fixed { pt: 100.0 }) { move t => .SetObsPortText(t) }
-                    tc_kit.secret_input(mut v, "obs_pw", "OBS Password (optional)", s.obs_password, s.reveal_obs_password, .Fill, { move t => .SetObsPassword(t) }, .ToggleRevealObsPassword, .ClearObsPassword)
-                    tc_kit.btn(mut v, "obs_go", if (s.obs_connected) { "Disconnect" } else { "Connect OBS" }, .Primary, .Some(.Broadcast), false, .ToggleObsConnect)
-                }
-                tc_kit.divider(mut v, "odiv")
-                if (s.obs_scenes.len() == 0) {
-                    tc_kit.well(mut v, "osc_w", .Fill, 2.0) { mut v =>
-                        v.text("osc_empty", "Connect to OBS WebSocket v5 to load live scenes.", muted_st)
-                    }
+            tc_kit.card(mut v, "obs_card", .Fill, .Hug, 12.0, 14.0) { mut v =>
+                tc_kit.card_header(mut v, "obs_hdr", "OBS Studio WebSocket v5 Connection", "Configure the WebSocket v5 link used by Bot actions and triggers (ws://${s.obs_host}:${s.obs_port})") { mut _v => () }
+                let dot_st = v.style(ui.Style {
+                    bg: .Some(if (s.obs_connected) { tc_kit.green_bright() } else { tc_kit.muted() })
+                    corners: .Circle
+                })
+                let active_sc = if (!s.obs_scene.trim().is_empty()) { s.obs_scene.trim() } else { "—" }
+                let disc_txt = if (s.obs_connected) {
+                    "Discovered: ${s.obs_scenes.len()} scenes • ${s.obs_inputs.len()} inputs • Active scene: ${active_sc}"
                 } else {
-                    v.row("scenes", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                        for sc in s.obs_scenes {
-                            tc_kit.btn(mut v, "sc_${sc}", sc, .NavTab, .None, s.obs_scene == sc, .SelectObsScene(sc.clone()))
-                        }
+                    "Not connected to OBS Studio. Enable WebSocket Server in OBS (Tools → WebSocket Server Settings)."
+                }
+                tc_kit.well(mut v, "obs_st_w", .Fill, 4.0) { mut v =>
+                    v.row("st_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
+                        v.text("st_lbl", s.obs_status, h2_st)
                     }
+                    v.text("disc", disc_txt, muted_st)
                 }
-                v.row("obs_sw", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                    tc_kit.toggle(mut v, "orec", "Recording", s.obs_recording, .ToggleObsRecord)
-                    tc_kit.toggle(mut v, "ostr", "Streaming", s.obs_streaming, .ToggleObsStream)
-                    tc_kit.toggle(mut v, "otts", "TownCrier TTS Muted", s.session.obs_mute.tts_input_muted, .ToggleObsTtsMute)
-                    tc_kit.toggle(mut v, "omic", "Mic Input Muted", s.session.obs_mute.mic_muted, .ToggleObsMicMute)
+                v.row("obs_togs", ui.Box.row(20.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.toggle(mut v, "oen", "Enable OBS Studio WebSocket v5 Integration", s.bot_obs_enabled, .ToggleBotObsEnabled)
+                    tc_kit.toggle(mut v, "oar", "Auto-Connect & Reconnect Automatically", s.bot_obs_auto_reconnect, .ToggleBotObsAutoReconnect)
                 }
-                tc_kit.divider(mut v, "obs_sync_div")
-                v.row("obs_inps", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    let inp_opts: Vec<str> = if (s.obs_inputs.len() > 0) { s.obs_inputs.clone() } else { ["(connect OBS to list inputs)"] }
-                    let tts_idx: u64 = 0u64
-                    let mic_idx: u64 = 0u64
-                    for ii in 0..s.obs_inputs.len() {
-                        if (s.obs_inputs[ii] == s.obs_tts_input) { tts_idx = ii }
-                        if (s.obs_inputs[ii] == s.obs_mic_input) { mic_idx = ii }
+                form_row(mut v, "obs_hr", "OBS Host") { mut v =>
+                    tc_kit.text_input(mut v, "in", "127.0.0.1", s.obs_host, .Fill) { move t => .SetObsHost(t) }
+                }
+                form_row(mut v, "obs_pr", "OBS Port") { mut v =>
+                    tc_kit.text_input(mut v, "in", "4455", s.obs_port_text, .Fixed { pt: 140.0 }) { move t => .SetObsPortText(t) }
+                }
+                form_row(mut v, "obs_pwr", "WebSocket Password") { mut v =>
+                    tc_kit.secret_input(mut v, "obs_pw", "Stored in OS Keyring (leave blank if auth disabled)", s.obs_password, s.reveal_obs_password, .Fill, { move t => .SetObsPassword(t) }, .ToggleRevealObsPassword, .ClearObsPassword)
+                }
+                v.row("obs_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    if (!s.obs_connected) {
+                        tc_kit.btn(mut v, "obs_save_conn", "Save & Connect OBS", .Primary, .Some(.Broadcast), false, .ToggleObsConnect)
+                    } else {
+                        tc_kit.btn(mut v, "obs_disc", "Disconnect", .Secondary, .Some(.X), false, .ToggleObsConnect)
                     }
-                    v.text("ot_l", "TTS Input:", muted_st)
-                    tc_kit.dropdown(mut v, "ot_dd", inp_opts.view_of(), tts_idx, s.open_obs_tts_dd, 190.0, .ToggleObsTtsInputDd) { idx => .PickObsTtsInput(idx) }
-                    v.text("om_l", "Mic Input:", muted_st)
-                    tc_kit.dropdown(mut v, "om_dd", inp_opts.view_of(), mic_idx, s.open_obs_mic_dd, 190.0, .ToggleObsMicInputDd) { idx => .PickObsMicInput(idx) }
+                    tc_kit.btn(mut v, "obs_test", "Test Connection", .Secondary, .Some(.Check), false, .RefreshObsInputs)
+                    tc_kit.btn(mut v, "obs_ref", "Refresh OBS Lists", .Secondary, .Some(.Refresh), false, .RefreshObsInputs)
                 }
-                v.row("obs_sync_r", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.toggle(mut v, "oms", "Bidirectional Mic-Mute Sync (fail-open on disconnect)", s.obs_mic_sync_enabled, .ToggleObsMicSync)
-                    if (s.obs_mic_manual_override) {
-                        tc_kit.badge(mut v, "omo", "Manual Override Active", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+            }
+            tc_kit.card(mut v, "obs_caps", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                tc_kit.card_header(mut v, "cap_h", "OBS Studio Capabilities", "Available to Bot Actions and Event Triggers once connected") { mut _v => () }
+                let caps_cols: [ui.GridTrack; 3] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+                v.grid("caps_g", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, caps_cols) { mut v =>
+                    tc_kit.well(mut v, "cap_sc", .Fill, 4.0) { mut v =>
+                        v.text("h", "Scenes & Transitions", h2_st)
+                        v.text("d", "Switch Program or Preview scenes, react to scene changes, and trigger Studio Mode transitions inside Bot Actions.", muted_st)
+                    }
+                    tc_kit.well(mut v, "cap_src", .Fill, 4.0) { mut v =>
+                        v.text("h", "Sources & Filters", h2_st)
+                        v.text("d", "Show, hide, or toggle scene items, enable/disable source filters, zoom cameras, and reset transforms.", muted_st)
+                    }
+                    tc_kit.well(mut v, "cap_aud", .Fill, 4.0) { mut v =>
+                        v.text("h", "Audio & Recording", h2_st)
+                        v.text("d", "Mute/unmute inputs, adjust input volume, save Replay Buffers, and control media playback via actions.", muted_st)
                     }
                 }
             }
         }
         .StreamerBot => {
             v.scroll("sb_sc", ui.Box.col(12.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                tc_kit.card(mut v, "sb_ws_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                    tc_kit.card_header(mut v, "sbw_h", "Inbound Streamer.bot WebSocket Server (@streamerbot/client)", "Accepts GetInfo, GetEvents, GetActions, DoAction, and streams normalized live events") { mut _v => () }
+                    tc_kit.toggle(mut v, "sbw_se", "Enable shared /sb-ws endpoint on TownCrier's WebSocket server", s.sb_server_enabled, .ToggleSbServerEnabled)
+                    v.text("sbw_u", "Shared WS URL: ws://127.0.0.1:${s.server_port}/sb-ws (SHA-256 auth)", accent_st)
+                    tc_kit.toggle(mut v, "sbw_dl", "Enable dedicated Streamer.bot WebSocket port (zero-config @streamerbot/client overlays)", s.sb_dedicated_listener, .ToggleSbDedicatedListener)
+                    v.row("sbw_hp", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.text("hl", "Dedicated Host:", muted_st)
+                        tc_kit.text_input(mut v, "sh", "127.0.0.1", s.sb_server_host, .Fixed { pt: 160.0 }) { move t => .SetSbServerHost(t) }
+                        v.text("pl", "Port:", muted_st)
+                        tc_kit.text_input(mut v, "sp", "8080", s.sb_server_port_text, .Fixed { pt: 90.0 }) { move t => .SetSbServerPortText(t) }
+                    }
+                    tc_kit.secret_input(mut v, "sbw_pw", "Auth Password (OS Keyring, blank = open)", s.sb_ws_password, s.reveal_sb_ws_pw, .Fill, { move t => .SetSbWsPassword(t) }, .ToggleRevealSbWsPw, .ClearSbWsPw)
+                    tc_kit.toggle(mut v, "sbw_dbg", "Enable Streamer.bot Debug Logging", s.sb_debug_logging, .ToggleSbDebugLogging)
+                }
+                tc_kit.card(mut v, "sb_br_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                    tc_kit.card_header(mut v, "sbb_h", "Outbound Streamer.bot Bridge", "Connect to an external Streamer.bot instance for 'Streamer.bot Remote Action' sub-actions") { mut _v => () }
+                    v.row("sbb_t", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        tc_kit.toggle(mut v, "oe", "Enable Outbound Bridge", s.sb_ws_out_enabled, .ToggleSbWsOutEnabled)
+                        tc_kit.toggle(mut v, "oar", "Auto-Reconnect", s.sb_bridge_auto_reconnect, .ToggleSbBridgeAutoReconnect)
+                        tc_kit.toggle(mut v, "ofw", "Forward remote SB events into triggers", s.sb_bridge_forward_events, .ToggleSbBridgeForwardEvents)
+                    }
+                    v.row("sbb_hp", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.text("hl", "Host:", muted_st)
+                        tc_kit.text_input(mut v, "bh", "127.0.0.1", s.sb_bridge_host, .Fixed { pt: 150.0 }) { move t => .SetSbBridgeHost(t) }
+                        v.text("pl", "Port:", muted_st)
+                        tc_kit.text_input(mut v, "bp", "8080", s.sb_bridge_port_text, .Fixed { pt: 80.0 }) { move t => .SetSbBridgePortText(t) }
+                        v.text("el", "Path:", muted_st)
+                        tc_kit.text_input(mut v, "be", "/", s.sb_bridge_endpoint, .Fill) { move t => .SetSbBridgeEndpoint(t) }
+                    }
+                }
+                tc_kit.card(mut v, "cs_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+                    tc_kit.card_header(mut v, "cs_h", "C# Script Sidecar (Optional .NET 8 Runtime)", "Runs imported Streamer.bot Execute C# Code & Method steps via the native Roslyn TCRP plugin") { mut v =>
+                        tc_kit.badge(mut v, "cs_cnt", "${s.csharp_scripts.len()} script(s) stored", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), true)
+                    }
+                    tc_kit.toggle(mut v, "cs_oa", "Allow C# sidecar to read Twitch OAuth token (CPH.TwitchOAuthToken) — high risk", s.sb_allow_csharp_oauth, .ToggleSbAllowCSharpOAuth)
+                    v.text("cs_note", "C# source code is edited directly inside each Action's Sub-Action steps (Actions & Sub-Actions → Edit Step).", muted_st)
+                }
                 tc_kit.card(mut v, "sb_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                    tc_kit.card_header(mut v, "sb_h", "Streamer.bot (.sb) Importer", "Supports SBAE / SBE1 / NS4E Base64+Gzip, raw Gzip/zlib, and camelCase JSON incl. C# 99998/99999") { mut _v => () }
+                    tc_kit.card_header(mut v, "sb_h", "Import Streamer.bot Exports (.sb / SBAE / SBE1)", "Supports SBAE / SBE1 / NS4E Base64+Gzip, raw Gzip/zlib, and camelCase JSON incl. C# 99998/99999") { mut _v => () }
                     v.row("sb_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                         tc_kit.text_input(mut v, "sb_path", "/path/to/export.sb", s.sb_file_path, .Fill) { move t => .SetSbFilePath(t) }
                         tc_kit.btn(mut v, "sb_go", "Preview .sb File", .Primary, .Some(.Plus), false, .ImportSbFile)
@@ -674,35 +1031,6 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.btn(mut v, "sb_disc", "Discard", .Secondary, .None, false, .DiscardSbPreviewImport)
                             tc_kit.btn(mut v, "sb_app", "Apply Import", .Primary, .Some(.Check), false, .ApplySbPreviewImport)
                         }
-                    }
-                }
-                tc_kit.card(mut v, "sb_ws_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                    tc_kit.card_header(mut v, "sbw_h", "Streamer.bot WebSocket Compatibility (/sb-ws)", "Inbound @streamerbot/client server + optional outbound WS bridge") { mut _v => () }
-                    v.text("sbw_u", "Inbound URL: ws://127.0.0.1:${s.server_port}/sb-ws (SHA-256 auth)", accent_st)
-                    tc_kit.secret_input(mut v, "sbw_pw", "Inbound /sb-ws password (OS Keyring, blank = open)", s.sb_ws_password, s.reveal_sb_ws_pw, .Fill, { move t => .SetSbWsPassword(t) }, .ToggleRevealSbWsPw, .ClearSbWsPw)
-                    v.row("sbw_out", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.toggle(mut v, "sbw_oe", "Outbound Bridge", s.sb_ws_out_enabled, .ToggleSbWsOutEnabled)
-                        tc_kit.text_input(mut v, "sbw_ou", "ws://127.0.0.1:8080/", s.sb_ws_out_url, .Fill) { move t => .SetSbWsOutUrl(t) }
-                    }
-                }
-                tc_kit.card(mut v, "cs_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
-                    tc_kit.card_header(mut v, "cs_h", "C# Roslyn Sidecar Scripts (${s.csharp_scripts.len()})", "Dispatches __tc_* args to the C# Roslyn Sidecar native TCRP plugin") { mut v =>
-                        tc_kit.btn(mut v, "cs_new", "New Script", .Secondary, .Some(.Plus), false, .NewCSharpScript)
-                        tc_kit.btn(mut v, "cs_chk", "Compile Check", .Secondary, .Some(.Shield), false, .CompileCSharpNow)
-                        tc_kit.btn(mut v, "cs_run", "Run Script", .Primary, .Some(.Play), false, .RunCSharpNow)
-                    }
-                    if (s.csharp_scripts.len() > 0u64) {
-                        v.row("cs_list", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-                            let show_cs = std.num.min<u64>(s.csharp_scripts.len(), 6u64)
-                            for ci in 0..show_cs {
-                                let sc = s.csharp_scripts[ci]
-                                tc_kit.btn(mut v, "cs_${ci}", sc.sub_action_name, .SubTab, .None, ci == s.selected_csharp_idx, .SelectCSharpScript(ci))
-                            }
-                        }
-                    }
-                    tc_kit.text_input(mut v, "cs_ed", "C# Execute() code...", s.csharp_code_buf, .Fill) { move t => .SetCSharpCodeBuf(t) }
-                    if (!s.csharp_status.is_empty()) {
-                        v.text("cs_st", s.csharp_status, muted_st)
                     }
                 }
             }

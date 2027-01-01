@@ -18,6 +18,7 @@ set -euo pipefail
 #   ./build.sh test-ui  # Run UI unit test shards (CI shard)
 #   ./build.sh test-stress     # Run core & UI concurrency race stress tests (CI shard)
 #   ./build.sh screenshots # Regenerate isolated documentation screenshots into docs/screenshots/
+#   ./build.sh blood-screenshots # Regenerate Blood headless docshots into blood/docs/screenshots/
 #   ./build.sh proto    # Regenerate Protobuf Go bindings from proto/
 #   ./build.sh package  # Package zip/tar.gz distributions into dist/
 #   ./build.sh package-mac # Package macOS distribution into dist/
@@ -399,6 +400,20 @@ run_screenshots() {
     local count
     count=$(find "$ROOT_DIR/docs/screenshots" -maxdepth 1 -name '*.png' | wc -l)
     echo "✓ Generated $count documentation screenshot(s) in $ROOT_DIR/docs/screenshots/"
+}
+
+run_blood_screenshots() {
+    local blood_out="${BLOOD_DOCSHOTS_OUT_DIR:-$ROOT_DIR/blood/docs/screenshots}"
+    local blood_db="${BLOOD_DB:-/tmp/tc-blood-docshots}"
+    echo "==> Generating Blood headless documentation screenshots into $blood_out..."
+    mkdir -p "$blood_out"
+    (
+        cd "$ROOT_DIR/blood"
+        PATH="$HOME/.blood/bin:$PATH" blood --db "$blood_db" run tc-desktop -- --screenshot "$blood_out"
+    )
+    local count
+    count=$(find "$blood_out" -maxdepth 1 -name '*.png' | wc -l)
+    echo "✓ Generated $count Blood documentation screenshot(s) in $blood_out/"
 }
 
 generate_winres_syso() {
@@ -1039,6 +1054,9 @@ case "$TARGET" in
     screenshots)
         run_screenshots
         ;;
+    blood-screenshots)
+        run_blood_screenshots
+        ;;
     proto)
         run_proto
         ;;
@@ -1056,7 +1074,7 @@ case "$TARGET" in
         ;;
     *)
         echo "Unknown target: $TARGET"
-        echo "Valid targets: all, win, linux, worker, worker-win, worker-win-cuda, mac, lint, test, test-pkg, test-internal, test-pluginhost, test-ui, test-stress, screenshots, proto, package, package-mac, fetch-dlls, clean"
+        echo "Valid targets: all, win, linux, worker, worker-win, worker-win-cuda, mac, lint, test, test-pkg, test-internal, test-pluginhost, test-ui, test-stress, screenshots, blood-screenshots, proto, package, package-mac, fetch-dlls, clean"
         exit 1
         ;;
 esac
