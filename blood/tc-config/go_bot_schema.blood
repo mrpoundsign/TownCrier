@@ -1,0 +1,902 @@
+namespace tc_config
+
+// Exact Blood mirror of pkg/config/bot.go for lossless TownCrier config.json interop.
+
+pub const GO_DEFAULT_OBS_HOST: str = "127.0.0.1"
+pub const GO_DEFAULT_OBS_PORT: i64 = 4455
+pub const GO_SECRET_OBS_PASSWORD: str = "bot_obs_password"
+
+pub const GO_DEFAULT_STREAMERBOT_HOST: str = "127.0.0.1"
+pub const GO_DEFAULT_STREAMERBOT_PORT: i64 = 8080
+pub const GO_DEFAULT_STREAMERBOT_ENDPOINT: str = "/"
+pub const GO_SECRET_STREAMERBOT_SERVER_PASSWORD: str = "bot_sb_server_password"
+pub const GO_SECRET_STREAMERBOT_BRIDGE_PASSWORD: str = "bot_sb_bridge_password"
+
+pub const GO_TTS_VOICE_MODE_DEFAULT: str = "default"
+pub const GO_TTS_VOICE_MODE_BOT: str = "bot"
+pub const GO_TTS_VOICE_MODE_CUSTOM: str = "custom"
+pub const GO_BOT_VOICE_AUDIO_OUTPUT_SENTINEL: str = "@bot"
+
+pub fn normalize_go_tts_voice_mode(mode: str) -> str {
+    let m = std.text.ascii_lower_str(mode.trim())
+    match (m) {
+        "bot" => GO_TTS_VOICE_MODE_BOT.clone()
+        "default" => GO_TTS_VOICE_MODE_DEFAULT.clone()
+        "custom" => GO_TTS_VOICE_MODE_CUSTOM.clone()
+        _ => ""
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotCSharpScriptDef {
+    pub id: str = ""
+    @std.Json(omit_empty)
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub action_id: str = ""
+    @std.Json(omit_empty)
+    pub action_name: str = ""
+    pub code: str = ""
+    @std.Json(omit_empty)
+    pub references: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotVariableDef {
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub group: str = ""
+    @std.Json(omit_empty)
+    pub scope: str = ""
+    @std.Json(omit_empty)
+    pub kind: str = ""
+    @std.Json(omit_empty)
+    pub default_value: str = ""
+    pub sensitive: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotCommandDef {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub group: str = ""
+    pub enabled: bool = false
+    pub trigger: str = ""
+    @std.Json(omit_empty)
+    pub aliases: Vec<str> = []
+    @std.Json(omit_empty)
+    pub match_mode: str = ""
+    pub case_sensitive: bool = false
+    pub consume_tts: bool = false
+    pub global_cooldown_sec: i64 = 0
+    pub user_cooldown_sec: i64 = 0
+    @std.Json(omit_empty)
+    pub allowed_roles: Vec<str> = []
+    @std.Json(omit_empty)
+    pub allowed_groups: Vec<str> = []
+    @std.Json(omit_empty)
+    pub platforms: Vec<str> = []
+    pub action_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotTriggerDef {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub group: str = ""
+    pub enabled: bool = false
+    pub source: str = ""
+    @std.Json(omit_empty)
+    pub event_kind: str = ""
+    @std.Json(omit_empty)
+    pub platform: str = ""
+    pub min_amount: f64 = 0.0
+    pub max_amount: f64 = 0.0
+    @std.Json(omit_empty)
+    pub reward_filter: str = ""
+    @std.Json(omit_empty)
+    pub item_filter_mode: str = ""
+    @std.Json(omit_empty)
+    pub obs_input_filter: str = ""
+    @std.Json(omit_empty)
+    pub obs_mute_state: str = ""
+    pub cooldown_sec: i64 = 0
+    pub user_cooldown_sec: i64 = 0
+    pub consume_tts: bool = false
+    pub action_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotTimerDef {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub group: str = ""
+    pub enabled: bool = false
+    pub interval_seconds: i64 = 0
+    pub initial_delay_seconds: i64 = 0
+    pub live_only: bool = false
+    pub min_chat_lines: i64 = 0
+    pub reset_on_manual_run: bool = false
+    pub ignore_min_gap: bool = false
+    pub action_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotVoiceCommandDef {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub group: str = ""
+    pub enabled: bool = false
+    pub phrase: str = ""
+    @std.Json(omit_empty)
+    pub match_mode: str = ""
+    pub ignore_wake_word: bool = false
+    pub cooldown_sec: i64 = 0
+    pub action_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotQueueDef {
+    pub id: str = ""
+    pub name: str = ""
+    pub blocking: bool = false
+    pub max_pending: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotDeckVisualDef {
+    @std.Json(omit_empty)
+    pub title: str = ""
+    @std.Json(omit_empty)
+    pub subtitle: str = ""
+    @std.Json(omit_empty)
+    pub color: str = ""
+    @std.Json(omit_empty)
+    pub background_color: str = ""
+    @std.Json(omit_empty)
+    pub icon: str = ""
+    pub state: i64 = 0
+    pub reset: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotOBSTransform {
+    @std.Json(omit_empty)
+    pub position_x: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub position_y: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub scale_x: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub scale_y: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub rotation: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub crop_left: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub crop_right: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub crop_top: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub crop_bottom: Option<f64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotSubActionDef {
+    pub id: str = ""
+    pub kind: str = ""
+    pub enabled: bool = false
+    pub stop_on_error: bool = false
+
+    // Shared / Speech / Chat
+    @std.Json(omit_empty)
+    pub title: str = ""
+    @std.Json(omit_empty)
+    pub text: str = ""
+    @std.Json(omit_empty)
+    pub comment_color: str = ""
+    @std.Json(omit_empty)
+    pub voice_mode: str = ""
+    @std.Json(omit_empty)
+    pub voice_id: str = ""
+    pub speed: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub priority: i64 = 0
+    @std.Json(omit_empty)
+    pub sound_path: str = ""
+    @std.Json(omit_empty)
+    pub sound_preset: str = ""
+    pub sound_volume: f32 = 0.0
+    @std.Json(omit_empty)
+    pub audio_output_id: str = ""
+    @std.Json(omit_empty)
+    pub platform: str = ""
+    @std.Json(omit_empty)
+    pub platforms: Vec<str> = []
+    @std.Json(omit_empty)
+    pub channel: str = ""
+    @std.Json(omit_empty)
+    pub reply_to_message_id: str = ""
+    pub as_announcement: bool = false
+    @std.Json(omit_empty)
+    pub announcement_color: str = ""
+    @std.Json(omit_empty)
+    pub send_as: str = ""
+
+    // Moderation & Platform Actions
+    @std.Json(omit_empty)
+    pub operation: str = ""
+    @std.Json(omit_empty)
+    pub mode: str = ""
+    @std.Json(omit_empty)
+    pub target: str = ""
+    pub duration_seconds: i64 = 0
+    @std.Json(omit_empty)
+    pub reason: str = ""
+    @std.Json(omit_empty)
+    pub redemption_status: str = ""
+    @std.Json(omit_empty)
+    pub reward_id: str = ""
+    @std.Json(omit_empty)
+    pub redemption_id: str = ""
+    @std.Json(omit_empty)
+    pub channel_category: str = ""
+    @std.Json(omit_empty)
+    pub channel_tags: Vec<str> = []
+
+    // Variables
+    @std.Json(omit_empty)
+    pub scope: str = ""
+    @std.Json(omit_empty)
+    pub key: str = ""
+    @std.Json(omit_empty)
+    pub var_kind: str = ""
+    @std.Json(omit_empty)
+    pub value: str = ""
+    @std.Json(omit_empty)
+    pub default_value: str = ""
+    @std.Json(omit_empty)
+    pub value_mode: str = ""
+    @std.Json(omit_empty)
+    pub regex_pattern: str = ""
+    @std.Json(omit_empty)
+    pub regex_output: str = ""
+    pub delta: f64 = 0.0
+    pub delete: bool = false
+
+    // Flow control & timing
+    @std.Json(omit_empty)
+    pub lhs: str = ""
+    @std.Json(omit_empty)
+    pub operator: str = ""
+    @std.Json(omit_empty)
+    pub rhs: str = ""
+    @std.Json(omit_empty)
+    pub case_insensitive: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub then_sub_actions: Vec<GoBotSubActionDef> = []
+    @std.Json(omit_empty)
+    pub else_sub_actions: Vec<GoBotSubActionDef> = []
+    @std.Json(omit_empty)
+    pub sub_actions: Vec<GoBotSubActionDef> = []
+    pub weight: f64 = 0.0
+    pub delay_ms: i64 = 0
+    @std.Json(omit_empty)
+    pub delay_expr: str = ""
+    @std.Json(omit_empty)
+    pub target_action_id: str = ""
+    @std.Json(omit_empty)
+    pub list_source: str = ""
+    @std.Json(omit_empty)
+    pub item_var: str = ""
+    @std.Json(omit_empty)
+    pub repeat_count: str = ""
+    pub stop_on_break: bool = false
+    @std.Json(omit_empty)
+    pub file_path: str = ""
+    pub count: i64 = 0
+    @std.Json(omit_empty)
+    pub program_args: str = ""
+    @std.Json(omit_empty)
+    pub working_dir: str = ""
+    pub wait_for_exit: bool = false
+    pub approved: bool = false
+
+    // HTTP request
+    @std.Json(omit_empty)
+    pub method: str = ""
+    @std.Json(omit_empty)
+    pub url: str = ""
+    @std.Json(omit_empty)
+    pub headers: Map<str, str> = Map.new()
+    @std.Json(omit_empty)
+    pub body: str = ""
+    @std.Json(omit_empty)
+    pub save_var: str = ""
+    pub parse_json: bool = false
+    @std.Json(omit_empty)
+    pub prefix: str = ""
+
+    // Overlay & Plugins & Deck Visuals
+    @std.Json(omit_empty)
+    pub plugin_uuid: str = ""
+    @std.Json(omit_empty)
+    pub plugin_action_id: str = ""
+    @std.Json(omit_empty)
+    pub event_name: str = ""
+    @std.Json(omit_empty)
+    pub payload: str = ""
+    @std.Json(omit_empty)
+    pub params: Map<str, str> = Map.new()
+    @std.Json(omit_empty)
+    pub deck_visual: Option<GoBotDeckVisualDef> = .None
+
+    // OBS Studio WebSocket v5
+    @std.Json(omit_empty)
+    pub obs_operation: str = ""
+    @std.Json(omit_empty)
+    pub obs_mode: str = ""
+    @std.Json(omit_empty)
+    pub obs_scene: str = ""
+    @std.Json(omit_empty)
+    pub obs_source: str = ""
+    pub obs_visible: bool = false
+    @std.Json(omit_empty)
+    pub obs_filter: str = ""
+    @std.Json(omit_empty)
+    pub obs_input: str = ""
+    pub obs_muted: bool = false
+    pub obs_volume_pct: f64 = 0.0
+    @std.Json(omit_empty)
+    pub obs_transition: str = ""
+    pub obs_duration_ms: i64 = 0
+    pub obs_zoom_factor: f64 = 0.0
+    @std.Json(omit_empty)
+    pub obs_transform: Option<GoBotOBSTransform> = .None
+    @std.Json(omit_empty)
+    pub obs_request_type: str = ""
+    @std.Json(omit_empty)
+    pub obs_request_data: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotActionDef {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub group: str = ""
+    pub enabled: bool = false
+    pub expose_to_deck: bool = false
+    @std.Json(omit_empty)
+    pub queue_id: str = ""
+    pub stop_on_error: bool = false
+    @std.Json(omit_empty)
+    pub deck_visual: Option<GoBotDeckVisualDef> = .None
+    @std.Json(omit_empty)
+    pub variables: Vec<GoBotVariableDef> = []
+    @std.Json(omit_empty)
+    pub test_args: Map<str, str> = Map.new()
+    @std.Json(omit_empty)
+    pub sub_actions: Vec<GoBotSubActionDef> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotOBSConfig {
+    pub enabled: bool = false
+    pub auto_reconnect: bool = true
+    pub host: str = GO_DEFAULT_OBS_HOST
+    pub port: i64 = GO_DEFAULT_OBS_PORT
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotStreamerBotConfig {
+    pub server_enabled: bool = false
+    pub dedicated_listener: bool = false
+    @std.Json(omit_empty)
+    pub server_host: str = GO_DEFAULT_STREAMERBOT_HOST
+    pub server_port: i64 = GO_DEFAULT_STREAMERBOT_PORT
+    pub bridge_enabled: bool = false
+    pub bridge_auto_reconnect: bool = true
+    @std.Json(omit_empty)
+    pub bridge_host: str = GO_DEFAULT_STREAMERBOT_HOST
+    pub bridge_port: i64 = GO_DEFAULT_STREAMERBOT_PORT
+    @std.Json(omit_empty)
+    pub bridge_endpoint: str = GO_DEFAULT_STREAMERBOT_ENDPOINT
+    pub bridge_forward_events: bool = false
+    pub debug_logging: bool = false
+    pub allow_csharp_oauth_credentials: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotAutomationConfig {
+    pub enabled: bool = false
+    pub allow_run_program: bool = false
+    pub timer_min_gap_seconds: i64 = 0
+    pub deck_export_migrated: bool = false
+    @std.Json(omit_empty)
+    pub commands: Vec<GoBotCommandDef> = []
+    @std.Json(omit_empty)
+    pub actions: Vec<GoBotActionDef> = []
+    @std.Json(omit_empty)
+    pub triggers: Vec<GoBotTriggerDef> = []
+    @std.Json(omit_empty)
+    pub timers: Vec<GoBotTimerDef> = []
+    @std.Json(omit_empty)
+    pub voice_commands: Vec<GoBotVoiceCommandDef> = []
+    @std.Json(omit_empty)
+    pub queues: Vec<GoBotQueueDef> = []
+    @std.Json(omit_empty)
+    pub variables: Vec<GoBotVariableDef> = []
+    @std.Json(omit_empty)
+    pub csharp_scripts: Vec<GoBotCSharpScriptDef> = []
+    pub obs: GoBotOBSConfig = GoBotOBSConfig {}
+    pub streamerbot: GoBotStreamerBotConfig = GoBotStreamerBotConfig {}
+}
+
+pub fn default_go_bot_automation_config() -> GoBotAutomationConfig {
+    GoBotAutomationConfig {
+        enabled: false
+        deck_export_migrated: true
+        queues: [
+            GoBotQueueDef { id: "default", name: "Default (Blocking)", blocking: true, max_pending: 64 }
+            GoBotQueueDef { id: "concurrent", name: "Concurrent (Instant)", blocking: false, max_pending: 128 }
+        ]
+        obs: GoBotOBSConfig {
+            enabled: false
+            auto_reconnect: true
+            host: GO_DEFAULT_OBS_HOST.clone()
+            port: GO_DEFAULT_OBS_PORT
+        }
+        streamerbot: GoBotStreamerBotConfig {
+            server_enabled: false
+            dedicated_listener: false
+            server_host: GO_DEFAULT_STREAMERBOT_HOST.clone()
+            server_port: GO_DEFAULT_STREAMERBOT_PORT
+            bridge_enabled: false
+            bridge_auto_reconnect: true
+            bridge_host: GO_DEFAULT_STREAMERBOT_HOST.clone()
+            bridge_port: GO_DEFAULT_STREAMERBOT_PORT
+            bridge_endpoint: GO_DEFAULT_STREAMERBOT_ENDPOINT.clone()
+        }
+    }
+}
+
+pub fn GoBotSubActionDef.is_case_insensitive(s: GoBotSubActionDef) -> bool {
+    if (s.case_insensitive is .Some(v)) { v } else { true }
+}
+
+pub fn GoBotAutomationConfig.has_enabled_voice_commands(b: GoBotAutomationConfig) -> bool {
+    if (!b.enabled) {
+        return false
+    }
+    for vc in b.voice_commands {
+        if (vc.enabled && !vc.phrase.trim().is_empty() && !vc.action_id.trim().is_empty()) {
+            return true
+        }
+    }
+    false
+}
+
+fn normalize_go_announcement_color(color: str) -> str {
+    let c = std.text.ascii_lower_str(color.trim())
+    match (c) {
+        "primary" | "blue" | "green" | "orange" | "purple" => c
+        _ => ""
+    }
+}
+
+fn normalize_go_chat_platforms(platforms: [str], legacy_platform: str) -> Vec<str> {
+    let raw: Vec<str> = []
+    if (platforms.len() > 0) {
+        for p in platforms {
+            raw.push(p.clone())
+        }
+    } else if (!legacy_platform.trim().is_empty()) {
+        for part in legacy_platform.split(",") {
+            raw.push(part.clone())
+        }
+    }
+    if (raw.len() == 0) {
+        return []
+    }
+    let seen: Set<str> = Set.new()
+    for item in raw {
+        let p = std.text.ascii_lower_str(item.trim())
+        if (p.is_empty()) {
+            continue
+        }
+        if (p == "all" || p == "connected") {
+            return ["all"]
+        }
+        let _ = seen.insert(p)
+    }
+    if (seen.len() == 0) {
+        return []
+    }
+    let out: Vec<str> = []
+    let canon: Vec<str> = ["twitch", "youtube", "kick"]
+    for c in canon {
+        if (seen.contains(c)) {
+            out.push(c.clone())
+            let _ = seen.remove(c)
+        }
+    }
+    if (seen.len() > 0) {
+        for item in raw {
+            let p = std.text.ascii_lower_str(item.trim())
+            if (seen.contains(p)) {
+                out.push(p.clone())
+                let _ = seen.remove(p)
+            }
+        }
+    }
+    out
+}
+
+fn normalize_go_bot_var_kind(kind: str) -> str {
+    let k = std.text.ascii_lower_str(kind.trim())
+    match (k) {
+        "int" | "integer" => "int"
+        "float" | "double" | "number" => "float"
+        "bool" | "boolean" => "bool"
+        "list" | "array" => "list"
+        _ => "string"
+    }
+}
+
+fn normalize_go_bot_var_scope(scope: str, action_only: bool) -> str {
+    if (action_only) {
+        return "action"
+    }
+    let s = std.text.ascii_lower_str(scope.trim())
+    match (s) {
+        "session" | "global_ephemeral" | "ephemeral" => "session"
+        _ => "global"
+    }
+}
+
+fn is_json_str_array(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if (!trimmed.starts_with("[") || !trimmed.ends_with("]")) {
+        return false
+    }
+    let parsed = try {
+        let _ = std.json.decode<Vec<str>>(trimmed)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    parsed
+}
+
+fn parse_go_bot_list(raw: str) -> Vec<str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return []
+    }
+    if (trimmed.starts_with("[")) {
+        let parsed: Option<Vec<str>> = try {
+            let items = std.json.decode<Vec<str>>(trimmed)?
+            let out: Vec<str> = []
+            for item in items {
+                let c = item.trim()
+                if (!c.is_empty()) {
+                    out.push(c)
+                }
+            }
+            .Some(out)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if (parsed is .Some(list)) {
+            return list
+        }
+    }
+    let out: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        let b = trimmed.byte(i)
+        if (b == ',' || b == '\n' || b == '\r') {
+            let c = cur.trim()
+            if (!c.is_empty()) {
+                out.push(c)
+            }
+            cur = ""
+            i += 1
+        } else {
+            let next = trimmed.floor_char_boundary(i + 1)
+            let end = if (next <= i) {
+                let j = i + 1
+                while (j < trimmed.len() && !trimmed.is_char_boundary(j)) {
+                    j += 1
+                }
+                j
+            } else {
+                next
+            }
+            cur.push(trimmed[i..end])
+            i = end
+        }
+    }
+    let tail = cur.trim()
+    if (!tail.is_empty()) {
+        out.push(tail)
+    }
+    out
+}
+
+fn normalize_go_bot_variables(vars: [GoBotVariableDef], action_only: bool) -> Vec<GoBotVariableDef> {
+    if (vars.len() == 0) {
+        return []
+    }
+    let out: Vec<GoBotVariableDef> = []
+    let seen: Map<str, u64> = Map.new()
+    for v in vars {
+        let name = v.name.trim()
+        if (name.is_empty()) {
+            continue
+        }
+        let norm_kind = normalize_go_bot_var_kind(v.kind)
+        if (norm_kind == "string" && is_json_str_array(v.default_value)) {
+            norm_kind = "list"
+        }
+        let def_val = if (norm_kind == "list") {
+            let items = parse_go_bot_list(v.default_value)
+            if (items.len() == 0) { "[]" } else { std.json.encode(items) }
+        } else {
+            v.default_value.clone()
+        }
+        let group = if (action_only) { "" } else { v.group.trim() }
+        let scope = normalize_go_bot_var_scope(v.scope, action_only)
+        let norm = GoBotVariableDef {
+            name: name.clone()
+            group: group
+            scope: scope.clone()
+            kind: norm_kind
+            default_value: def_val
+            sensitive: v.sensitive
+        }
+        let dedupe_key = "${scope}\u{0}${std.text.ascii_lower_str(name)}"
+        if (seen.get_view(dedupe_key) is .Some(idx_v)) {
+            out[idx_v] = norm
+        } else {
+            seen.insert(dedupe_key, out.len())
+            out.push(norm)
+        }
+    }
+    out
+}
+
+fn normalize_go_bot_test_args(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if (src.len() == 0) {
+        return out
+    }
+    src.for_each { k, v =>
+        let clean = k.trim().clone()
+        while (clean.starts_with("%")) {
+            clean = clean[1..clean.len()].clone()
+        }
+        while (clean.ends_with("%")) {
+            clean = clean[0..clean.len() - 1].clone()
+        }
+        let final_k = clean.trim()
+        if (!final_k.is_empty()) {
+            out.insert(final_k, v.clone())
+        }
+    }
+    out
+}
+
+fn normalize_go_bot_sub_actions(mut subs: Vec<GoBotSubActionDef>) {
+    let i: u64 = 0
+    while (i < subs.len()) {
+        let sa = subs[i].clone()
+        sa.pitch = clamp_pitch_semitones(sa.pitch)
+        sa.announcement_color = normalize_go_announcement_color(sa.announcement_color)
+        if (std.text.ascii_lower_str(sa.kind.trim()) == "send_chat") {
+            sa.platforms = normalize_go_chat_platforms(sa.platforms.view_of(), sa.platform)
+            if (sa.platforms.len() == 1 && sa.platforms[0] != "all") {
+                sa.platform = sa.platforms[0].clone()
+            } else {
+                sa.platform = ""
+            }
+        }
+        if (sa.then_sub_actions.len() > 0) {
+            normalize_go_bot_sub_actions(mut sa.then_sub_actions)
+        }
+        if (sa.else_sub_actions.len() > 0) {
+            normalize_go_bot_sub_actions(mut sa.else_sub_actions)
+        }
+        if (sa.sub_actions.len() > 0) {
+            normalize_go_bot_sub_actions(mut sa.sub_actions)
+        }
+        subs[i] = sa
+        i += 1
+    }
+}
+
+fn has_custom_deck_visual(dv: Option<GoBotDeckVisualDef>) -> bool {
+    let .Some(v) = dv else {
+        return false
+    }
+    !v.title.trim().is_empty() ||
+        !v.subtitle.trim().is_empty() ||
+        !v.color.trim().is_empty() ||
+        !v.background_color.trim().is_empty() ||
+        !v.icon.trim().is_empty() ||
+        v.state != 0
+}
+
+fn collect_deck_visual_targets(subs: [GoBotSubActionDef], owner_id: str, mut ids: Set<str>, mut names: Set<str>) {
+    for sa in subs {
+        if (std.text.ascii_lower_str(sa.kind.trim()) == "deck_visual") {
+            let target = sa.target_action_id.trim()
+            if (target.is_empty()) {
+                if (!owner_id.is_empty()) {
+                    let _ = ids.insert(owner_id.clone())
+                }
+            } else {
+                let _ = ids.insert(target.clone())
+                let _ = names.insert(std.text.ascii_lower_str(target))
+            }
+        }
+        if (sa.then_sub_actions.len() > 0) {
+            collect_deck_visual_targets(sa.then_sub_actions.view_of(), owner_id, mut ids, mut names)
+        }
+        if (sa.else_sub_actions.len() > 0) {
+            collect_deck_visual_targets(sa.else_sub_actions.view_of(), owner_id, mut ids, mut names)
+        }
+        if (sa.sub_actions.len() > 0) {
+            collect_deck_visual_targets(sa.sub_actions.view_of(), owner_id, mut ids, mut names)
+        }
+    }
+}
+
+fn migrate_go_bot_deck_exports(mut b: GoBotAutomationConfig) {
+    if (b.actions.len() == 0) {
+        return
+    }
+    let target_ids: Set<str> = Set.new()
+    let target_names: Set<str> = Set.new()
+    for a in b.actions {
+        collect_deck_visual_targets(a.sub_actions.view_of(), a.id.trim(), mut target_ids, mut target_names)
+    }
+    let i: u64 = 0
+    while (i < b.actions.len()) {
+        let a = b.actions[i].clone()
+        let id = a.id.trim()
+        let name_low = std.text.ascii_lower_str(a.name.trim())
+        if (has_custom_deck_visual(a.deck_visual) ||
+            (!id.is_empty() && target_ids.contains(id)) ||
+            (!name_low.is_empty() && target_names.contains(name_low))) {
+            a.expose_to_deck = true
+            b.actions[i] = a
+        }
+        i += 1
+    }
+}
+
+pub fn normalize_go_bot_automation_config(mut b: GoBotAutomationConfig) {
+    if (b.obs.host.trim().is_empty()) {
+        b.obs.host = GO_DEFAULT_OBS_HOST.clone()
+    }
+    if (b.obs.port <= 0 || b.obs.port > 65535) {
+        b.obs.port = GO_DEFAULT_OBS_PORT
+    }
+    if (b.streamerbot.server_host.trim().is_empty()) {
+        b.streamerbot.server_host = GO_DEFAULT_STREAMERBOT_HOST.clone()
+    }
+    if (b.streamerbot.server_port <= 0 || b.streamerbot.server_port > 65535) {
+        b.streamerbot.server_port = GO_DEFAULT_STREAMERBOT_PORT
+    }
+    if (b.streamerbot.bridge_host.trim().is_empty()) {
+        b.streamerbot.bridge_host = GO_DEFAULT_STREAMERBOT_HOST.clone()
+    }
+    if (b.streamerbot.bridge_port <= 0 || b.streamerbot.bridge_port > 65535) {
+        b.streamerbot.bridge_port = GO_DEFAULT_STREAMERBOT_PORT
+    }
+    let ep = b.streamerbot.bridge_endpoint.trim()
+    b.streamerbot.bridge_endpoint = if (ep.is_empty()) {
+        GO_DEFAULT_STREAMERBOT_ENDPOINT.clone()
+    } else if (!ep.starts_with("/")) {
+        "/${ep}"
+    } else {
+        ep
+    }
+    let has_default = false
+    let has_concurrent = false
+    for q in b.queues {
+        let low = std.text.ascii_lower_str(q.id)
+        if (low == "default") {
+            has_default = true
+        }
+        if (low == "concurrent") {
+            has_concurrent = true
+        }
+    }
+    if (!has_default) {
+        let next: Vec<GoBotQueueDef> = [
+            GoBotQueueDef { id: "default", name: "Default (Blocking)", blocking: true, max_pending: 64 }
+        ]
+        for q in b.queues {
+            next.push(q.clone())
+        }
+        b.queues = next
+    }
+    if (!has_concurrent) {
+        b.queues.push(GoBotQueueDef { id: "concurrent", name: "Concurrent (Instant)", blocking: false, max_pending: 128 })
+    }
+    if (b.timer_min_gap_seconds < 0) {
+        b.timer_min_gap_seconds = 0
+    }
+    let i: u64 = 0
+    while (i < b.commands.len()) {
+        let c = b.commands[i].clone()
+        c.group = c.group.trim()
+        b.commands[i] = c
+        i += 1
+    }
+    i = 0
+    while (i < b.triggers.len()) {
+        let t = b.triggers[i].clone()
+        t.group = t.group.trim()
+        b.triggers[i] = t
+        i += 1
+    }
+    i = 0
+    while (i < b.timers.len()) {
+        let tm = b.timers[i].clone()
+        if (tm.initial_delay_seconds < 0) {
+            tm.initial_delay_seconds = 0
+        }
+        if (tm.min_chat_lines < 0) {
+            tm.min_chat_lines = 0
+        }
+        tm.group = tm.group.trim()
+        b.timers[i] = tm
+        i += 1
+    }
+    i = 0
+    while (i < b.voice_commands.len()) {
+        let vc = b.voice_commands[i].clone()
+        vc.group = vc.group.trim()
+        b.voice_commands[i] = vc
+        i += 1
+    }
+    b.variables = normalize_go_bot_variables(b.variables.view_of(), false)
+    i = 0
+    while (i < b.actions.len()) {
+        let a = b.actions[i].clone()
+        a.group = a.group.trim()
+        a.variables = normalize_go_bot_variables(a.variables.view_of(), true)
+        a.test_args = normalize_go_bot_test_args(a.test_args)
+        normalize_go_bot_sub_actions(mut a.sub_actions)
+        b.actions[i] = a
+        i += 1
+    }
+    if (b.csharp_scripts.len() > 0) {
+        let clean: Vec<GoBotCSharpScriptDef> = []
+        let seen_scripts: Set<str> = Set.new()
+        for sc in b.csharp_scripts {
+            let sid = sc.id.trim()
+            if (sid.is_empty() || seen_scripts.contains(sid)) {
+                continue
+            }
+            let _ = seen_scripts.insert(sid.clone())
+            let cp = sc.clone()
+            cp.id = sid
+            clean.push(cp)
+        }
+        b.csharp_scripts = clean
+    }
+    if (!b.deck_export_migrated) {
+        migrate_go_bot_deck_exports(mut b)
+        b.deck_export_migrated = true
+    }
+}

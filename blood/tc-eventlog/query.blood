@@ -340,42 +340,50 @@ fn scan_event_row(rs: bsqlite.RowSet, i: u64) -> EventRecord {
         updated_at: cell_i64(rs.cell(i, 3))
         platform: cell_str(rs.cell(i, 4))
         channel: cell_str(rs.cell(i, 5))
-        kind: cell_str(rs.cell(i, 6))
-        is_paid_event: cell_i64(rs.cell(i, 7)) != 0
-        user_id: cell_str(rs.cell(i, 8))
-        user_name: cell_str(rs.cell(i, 9))
-        display_name: cell_str(rs.cell(i, 10))
-        avatar_url: cell_str(rs.cell(i, 11))
-        user_color: cell_str(rs.cell(i, 12))
-        roles_json: cell_str(rs.cell(i, 13))
-        raw_text: cell_str(rs.cell(i, 14))
-        translated_text: cell_str(rs.cell(i, 15))
-        source_lang: cell_str(rs.cell(i, 16))
-        spoken_text: cell_str(rs.cell(i, 17))
-        voice_id: cell_str(rs.cell(i, 18))
-        speed: cell_f64(rs.cell(i, 19))
-        amount: cell_f64(rs.cell(i, 20))
-        unit_amount: cell_f64(rs.cell(i, 21))
-        currency: cell_str(rs.cell(i, 22))
-        item_name: cell_str(rs.cell(i, 23))
-        reward_title: cell_str(rs.cell(i, 24))
-        recipient: cell_str(rs.cell(i, 25))
-        months: cell_i64(rs.cell(i, 26))
-        count: cell_i64(rs.cell(i, 27))
-        passed_filters: cell_i64(rs.cell(i, 28)) != 0
-        spoken: cell_i64(rs.cell(i, 29)) != 0
-        outcome: cell_str(rs.cell(i, 30))
-        outcome_detail: cell_str(rs.cell(i, 31))
+        stream_id: cell_str(rs.cell(i, 6))
+        stream_title: cell_str(rs.cell(i, 7))
+        stream_orientation: cell_str(rs.cell(i, 8))
+        kind: cell_str(rs.cell(i, 9))
+        is_paid_event: cell_i64(rs.cell(i, 10)) != 0
+        is_action: cell_i64(rs.cell(i, 11)) != 0
+        user_id: cell_str(rs.cell(i, 12))
+        user_name: cell_str(rs.cell(i, 13))
+        display_name: cell_str(rs.cell(i, 14))
+        avatar_url: cell_str(rs.cell(i, 15))
+        user_color: cell_str(rs.cell(i, 16))
+        roles_json: cell_str(rs.cell(i, 17))
+        raw_text: cell_str(rs.cell(i, 18))
+        emotes_json: cell_str(rs.cell(i, 19))
+        translated_text: cell_str(rs.cell(i, 20))
+        source_lang: cell_str(rs.cell(i, 21))
+        spoken_text: cell_str(rs.cell(i, 22))
+        voice_id: cell_str(rs.cell(i, 23))
+        speed: cell_f64(rs.cell(i, 24))
+        amount: cell_f64(rs.cell(i, 25))
+        unit_amount: cell_f64(rs.cell(i, 26))
+        currency: cell_str(rs.cell(i, 27))
+        item_name: cell_str(rs.cell(i, 28))
+        sub_tier: cell_str(rs.cell(i, 29))
+        recipient: cell_str(rs.cell(i, 30))
+        reward_id: cell_str(rs.cell(i, 31))
+        reward_title: cell_str(rs.cell(i, 32))
+        months: cell_i64(rs.cell(i, 33))
+        count: cell_i64(rs.cell(i, 34))
+        passed_filters: cell_i64(rs.cell(i, 35)) != 0
+        spoken: cell_i64(rs.cell(i, 36)) != 0
+        outcome: cell_str(rs.cell(i, 37))
+        outcome_detail: cell_str(rs.cell(i, 38))
     }
 }
 
 pub fn query_events(mut db: bsqlite.Database, f: QueryFilter) -> QueryResult needs { std.sys.Fs } fails { bsqlite.Error } {
     let sql = """
 SELECT
-        id, session_id, created_at, updated_at, platform, channel, kind, is_paid_event,
+        id, session_id, created_at, updated_at, platform, channel,
+        stream_id, stream_title, stream_orientation, kind, is_paid_event, is_action,
         user_id, user_name, display_name, avatar_url, user_color, roles_json,
-        raw_text, translated_text, source_lang, spoken_text, voice_id, speed,
-        amount, unit_amount, currency, item_name, reward_title, recipient,
+        raw_text, emotes_json, translated_text, source_lang, spoken_text, voice_id, speed,
+        amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
         months, count, passed_filters, spoken, outcome, outcome_detail
     FROM event_logs WHERE 1=1
 """

@@ -40,8 +40,12 @@ CREATE TABLE IF NOT EXISTS event_logs (
     updated_at INTEGER NOT NULL DEFAULT 0,
     platform TEXT NOT NULL,
     channel TEXT NOT NULL DEFAULT '',
+    stream_id TEXT NOT NULL DEFAULT '',
+    stream_title TEXT NOT NULL DEFAULT '',
+    stream_orientation TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL,
     is_paid_event INTEGER NOT NULL DEFAULT 0,
+    is_action INTEGER NOT NULL DEFAULT 0,
     user_id TEXT NOT NULL DEFAULT '',
     user_name TEXT NOT NULL,
     display_name TEXT NOT NULL DEFAULT '',
@@ -49,17 +53,20 @@ CREATE TABLE IF NOT EXISTS event_logs (
     user_color TEXT NOT NULL DEFAULT '',
     roles_json TEXT NOT NULL DEFAULT '[]',
     raw_text TEXT NOT NULL DEFAULT '',
+    emotes_json TEXT NOT NULL DEFAULT '[]',
     translated_text TEXT NOT NULL DEFAULT '',
     source_lang TEXT NOT NULL DEFAULT '',
     spoken_text TEXT NOT NULL DEFAULT '',
     voice_id TEXT NOT NULL DEFAULT '',
-    speed REAL NOT NULL DEFAULT 0.0,
+    speed REAL NOT NULL DEFAULT 1.0,
     amount REAL NOT NULL DEFAULT 0.0,
     unit_amount REAL NOT NULL DEFAULT 0.0,
     currency TEXT NOT NULL DEFAULT '',
     item_name TEXT NOT NULL DEFAULT '',
-    reward_title TEXT NOT NULL DEFAULT '',
+    sub_tier TEXT NOT NULL DEFAULT '',
     recipient TEXT NOT NULL DEFAULT '',
+    reward_id TEXT NOT NULL DEFAULT '',
+    reward_title TEXT NOT NULL DEFAULT '',
     months INTEGER NOT NULL DEFAULT 0,
     count INTEGER NOT NULL DEFAULT 0,
     passed_filters INTEGER NOT NULL DEFAULT 0,
@@ -96,18 +103,25 @@ pub struct EventRecord {
     pub outcome: str
     pub updated_at: i64 = 0
     pub channel: str = ""
+    pub stream_id: str = ""
+    pub stream_title: str = ""
+    pub stream_orientation: str = ""
+    pub is_action: bool = false
     pub user_id: str = ""
     pub display_name: str = ""
     pub avatar_url: str = ""
     pub user_color: str = ""
     pub roles_json: str = "[]"
+    pub emotes_json: str = "[]"
     pub translated_text: str = ""
     pub source_lang: str = ""
-    pub speed: f64 = 0.0
+    pub speed: f64 = 1.0
     pub amount: f64 = 0.0
     pub unit_amount: f64 = 0.0
     pub currency: str = ""
     pub item_name: str = ""
+    pub sub_tier: str = ""
+    pub reward_id: str = ""
     pub reward_title: str = ""
     pub recipient: str = ""
     pub months: i64 = 0
@@ -155,18 +169,25 @@ pub fn migrate_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsq
     try_add_column(mut db, "ALTER TABLE stream_sessions ADD COLUMN channels_json TEXT NOT NULL DEFAULT '[]'")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN channel TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN stream_id TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN stream_title TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN stream_orientation TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN is_action INTEGER NOT NULL DEFAULT 0")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN user_color TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN roles_json TEXT NOT NULL DEFAULT '[]'")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN emotes_json TEXT NOT NULL DEFAULT '[]'")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN translated_text TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN source_lang TEXT NOT NULL DEFAULT ''")
-    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN speed REAL NOT NULL DEFAULT 0.0")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN speed REAL NOT NULL DEFAULT 1.0")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN amount REAL NOT NULL DEFAULT 0.0")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN unit_amount REAL NOT NULL DEFAULT 0.0")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN currency TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN item_name TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN sub_tier TEXT NOT NULL DEFAULT ''")
+    try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN reward_id TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN reward_title TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN recipient TEXT NOT NULL DEFAULT ''")
     try_add_column(mut db, "ALTER TABLE event_logs ADD COLUMN months INTEGER NOT NULL DEFAULT 0")
@@ -305,10 +326,12 @@ pub fn latest_session_last_active(mut db: bsqlite.Database) -> Option<SessionSna
 
 pub fn insert_event(mut db: bsqlite.Database, rec: EventRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
     let paid: i64 = if (rec.is_paid_event) { 1 } else { 0 }
+    let action_i: i64 = if (rec.is_action) { 1 } else { 0 }
     let upd_at = if (rec.updated_at > 0) { rec.updated_at } else { rec.created_at }
     let eff_spoken = rec.spoken || std.text.ascii_lower_str(rec.outcome.trim()) == OUTCOME_SPOKEN
     let eff_passed = rec.passed_filters || eff_spoken || outcome_implies_passed_filters(rec.outcome)
     let roles_j = if (rec.roles_json.trim().is_empty()) { "[]" } else { rec.roles_json.clone() }
+    let emotes_j = if (rec.emotes_json.trim().is_empty()) { "[]" } else { rec.emotes_json.clone() }
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(rec.id)
         .Int(rec.session_id)
@@ -316,8 +339,12 @@ pub fn insert_event(mut db: bsqlite.Database, rec: EventRecord) needs { std.sys.
         .Int(upd_at)
         bsqlite.OwnedVal.text(rec.platform)
         bsqlite.OwnedVal.text(rec.channel)
+        bsqlite.OwnedVal.text(rec.stream_id)
+        bsqlite.OwnedVal.text(rec.stream_title)
+        bsqlite.OwnedVal.text(rec.stream_orientation)
         bsqlite.OwnedVal.text(rec.kind)
         .Int(paid)
+        .Int(action_i)
         bsqlite.OwnedVal.text(rec.user_id)
         bsqlite.OwnedVal.text(rec.user_name)
         bsqlite.OwnedVal.text(rec.display_name)
@@ -325,6 +352,7 @@ pub fn insert_event(mut db: bsqlite.Database, rec: EventRecord) needs { std.sys.
         bsqlite.OwnedVal.text(rec.user_color)
         bsqlite.OwnedVal.text(roles_j)
         bsqlite.OwnedVal.text(rec.raw_text)
+        bsqlite.OwnedVal.text(emotes_j)
         bsqlite.OwnedVal.text(rec.translated_text)
         bsqlite.OwnedVal.text(rec.source_lang)
         bsqlite.OwnedVal.text(rec.spoken_text)
@@ -334,8 +362,10 @@ pub fn insert_event(mut db: bsqlite.Database, rec: EventRecord) needs { std.sys.
         .Real(rec.unit_amount)
         bsqlite.OwnedVal.text(rec.currency)
         bsqlite.OwnedVal.text(rec.item_name)
-        bsqlite.OwnedVal.text(rec.reward_title)
+        bsqlite.OwnedVal.text(rec.sub_tier)
         bsqlite.OwnedVal.text(rec.recipient)
+        bsqlite.OwnedVal.text(rec.reward_id)
+        bsqlite.OwnedVal.text(rec.reward_title)
         .Int(rec.months)
         .Int(rec.count)
         .Int(if (eff_passed) { 1 } else { 0 })
@@ -346,12 +376,13 @@ pub fn insert_event(mut db: bsqlite.Database, rec: EventRecord) needs { std.sys.
     let _ = db.exec_params(
         """
 INSERT INTO event_logs(
-            id, session_id, created_at, updated_at, platform, channel, kind, is_paid_event,
+            id, session_id, created_at, updated_at, platform, channel,
+            stream_id, stream_title, stream_orientation, kind, is_paid_event, is_action,
             user_id, user_name, display_name, avatar_url, user_color, roles_json,
-            raw_text, translated_text, source_lang, spoken_text, voice_id, speed,
-            amount, unit_amount, currency, item_name, reward_title, recipient,
+            raw_text, emotes_json, translated_text, source_lang, spoken_text, voice_id, speed,
+            amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
             months, count, passed_filters, spoken, outcome, outcome_detail
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """,
         params.view_of(),
     )?
@@ -815,6 +846,119 @@ VALUES('legacy-1', 1, 1000, 'twitch', 'message', 0, 'alice', 'old row', 'old row
         assert res.entries[0].outcome_detail == "en • 240ms • 2 parts"
         assert res.entries[0].updated_at == 2500
         assert res.entries[1].id == "legacy-1"
+    }
+}
+
+test "safe alter table migration upgrades legacy 32-column database to 39-column Go schema" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { bsqlite.Database.close(move db) }
+        let _ = db.exec("""
+CREATE TABLE stream_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL DEFAULT 0,
+    platforms_json TEXT NOT NULL DEFAULT '[]',
+    channels_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE event_logs (
+    id TEXT PRIMARY KEY,
+    session_id INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    is_paid_event INTEGER NOT NULL DEFAULT 0,
+    user_id TEXT NOT NULL DEFAULT '',
+    user_name TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    user_color TEXT NOT NULL DEFAULT '',
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    raw_text TEXT NOT NULL DEFAULT '',
+    translated_text TEXT NOT NULL DEFAULT '',
+    source_lang TEXT NOT NULL DEFAULT '',
+    spoken_text TEXT NOT NULL DEFAULT '',
+    voice_id TEXT NOT NULL DEFAULT '',
+    speed REAL NOT NULL DEFAULT 0.0,
+    amount REAL NOT NULL DEFAULT 0.0,
+    unit_amount REAL NOT NULL DEFAULT 0.0,
+    currency TEXT NOT NULL DEFAULT '',
+    item_name TEXT NOT NULL DEFAULT '',
+    reward_title TEXT NOT NULL DEFAULT '',
+    recipient TEXT NOT NULL DEFAULT '',
+    months INTEGER NOT NULL DEFAULT 0,
+    count INTEGER NOT NULL DEFAULT 0,
+    passed_filters INTEGER NOT NULL DEFAULT 0,
+    spoken INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL,
+    outcome_detail TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO event_logs(id, session_id, created_at, platform, kind, is_paid_event, user_name, raw_text, spoken_text, voice_id, outcome)
+VALUES('old-32-1', 7, 1000, 'twitch', 'message', 0, 'alice', 'hello 32', 'hello 32', 'af_heart', 'spoken');
+""")?
+
+        let before_cols = db.query("PRAGMA table_info(event_logs)")?
+        assert before_cols.len() == 32u64
+
+        // Upgrading twice must be completely idempotent.
+        init_schema(mut db)?
+        init_schema(mut db)?
+
+        let after_cols = db.query("PRAGMA table_info(event_logs)")?
+        assert after_cols.len() == 39u64
+
+        // Insert a full Go-schema row exercising all 7 newly added columns.
+        insert_event(mut db, EventRecord {
+            id: "new-39-1"
+            session_id: 7
+            created_at: 2000
+            platform: "twitch"
+            channel: "main"
+            stream_id: "stream-xyz"
+            stream_title: "Coding Stream"
+            stream_orientation: "landscape"
+            kind: "redemption"
+            is_paid_event: true
+            is_action: true
+            user_id: "u99"
+            user_name: "bob"
+            display_name: "Bob"
+            raw_text: "redeemed hydrate"
+            emotes_json: "[{\"id\":\"123\",\"name\":\"Kappa\"}]"
+            spoken_text: "bob redeemed hydrate"
+            voice_id: "bm_george"
+            sub_tier: "2000"
+            reward_id: "rew-42"
+            reward_title: "Hydrate"
+            outcome: OUTCOME_SPOKEN
+            spoken: true
+        })?
+
+        let res = query_events(mut db, QueryFilter { session_id: 7 })?
+        assert res.total_count == 2
+        let newest = res.entries[0]
+        assert newest.id == "new-39-1"
+        assert newest.stream_id == "stream-xyz"
+        assert newest.stream_title == "Coding Stream"
+        assert newest.stream_orientation == "landscape"
+        assert newest.is_action
+        assert newest.emotes_json == "[{\"id\":\"123\",\"name\":\"Kappa\"}]"
+        assert newest.sub_tier == "2000"
+        assert newest.reward_id == "rew-42"
+        assert newest.reward_title == "Hydrate"
+        assert newest.speed == 1.0
+
+        let legacy = res.entries[1]
+        assert legacy.id == "old-32-1"
+        assert legacy.stream_id == ""
+        assert legacy.stream_title == ""
+        assert legacy.stream_orientation == ""
+        assert !legacy.is_action
+        assert legacy.emotes_json == "[]"
+        assert legacy.sub_tier == ""
+        assert legacy.reward_id == ""
     }
 }
 

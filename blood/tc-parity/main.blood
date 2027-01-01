@@ -3,6 +3,7 @@ namespace tc_parity
 // Expanded Go -> Blood differential parity verifier.
 // Checks chimes, pan, ALL 8 sound presets, ALL 4 earcons, control.v1 wire bytes,
 // chat sanitizer, Twitch emote prefix stripping, sentence chunker, config defaults,
+// lossless Go config.json round-trips, real Go SQLite fixtures (bot_state.db + plugins_kv.db),
 // and release micro-benchmarks.
 
 const TWO_PI: f64 = 6.283185307179586476925286766559
@@ -42,7 +43,206 @@ fn bytes_equal(a: [u8], b: [u8]) -> bool {
     true
 }
 
-fn run_parity(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, proto.Error } {
+fn verify_go_config_fixtures(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let failures: u64 = 0u64
+
+    // 9a. full_go_config.json lossless no-op round-trip
+    let full_path = "${dir}/full_go_config.json"
+    let loaded = tc_config.load_go_config_safe(full_path)
+    if (loaded.load_error is .Some(err)) {
+        std.sys.Stdio.write_out("go_config_full: FAIL load_error=${err}\n")?
+        return 1u64
+    }
+    let ok_shape = loaded.from_existing_file &&
+        loaded.config.viewers.len() == 2u64 &&
+        loaded.config.platforms.len() == 4u64 &&
+        loaded.config.audio.spatial_audio.enabled &&
+        loaded.config.plugins.plugin_settings.len() == 2u64 &&
+        loaded.config.plugins.approved_export_paths.len() == 2u64 &&
+        loaded.config.plugins.trusted_native.len() == 2u64 &&
+        loaded.config.bot.actions.len() == 2u64
+    let noop_json = tc_config.encode_go_config_merged(loaded.config, loaded.raw_json, true)
+    std.sys.write_text("${dir}/roundtrip_noop.json", noop_json)?
+    let has_unknowns = noop_json.contains("_future_go_field") &&
+        noop_json.contains("_future_audio_field") &&
+        noop_json.contains("_future_plugins_field")
+    let noop_ok = ok_shape && has_unknowns
+    std.sys.Stdio.write_out("go_config_full_noop: viewers=${loaded.config.viewers.len()} platforms=${loaded.config.platforms.len()} unknown_keys=${has_unknowns} ok=${noop_ok}\n")?
+    if (!noop_ok) { failures += 1u64 }
+
+    // 9b. full_go_config.json targeted edit round-trip (audio.volume, viewers, safety.blocked_words)
+    let edited = loaded.config.clone()
+    edited.audio.volume = 0.65f32
+    edited.viewers.insert("twitch:charlie", tc_config.GoViewerConfig {
+        platform: "twitch"
+        user_id: "charlie"
+        accounts: [tc_config.GoViewerAccount { platform: "twitch", user_id: "charlie" }]
+        voice: "kokoro:af_heart"
+        speed: 1.0f32
+        pitch: 0.0f32
+        nickname: "Chas"
+        ignored: false
+        allowed: true
+    })
+    edited.safety.blocked_words.push("newbadword")
+    let edited_json = tc_config.encode_go_config_merged(edited, loaded.raw_json, true)
+    std.sys.write_text("${dir}/roundtrip_edited.json", edited_json)?
+    let edit_ok = edited_json.contains("\"newbadword\"") &&
+        edited_json.contains("\"twitch:charlie\"") &&
+        edited_json.contains("_future_go_field")
+    std.sys.Stdio.write_out("go_config_full_edited: ok=${edit_ok}\n")?
+    if (!edit_ok) { failures += 1u64 }
+
+    // 9c. null_slices_go_config.json null-safe decode
+    let null_loaded = tc_config.load_go_config_safe("${dir}/null_slices_go_config.json")
+    let null_ok = (null_loaded.load_error is .None) && null_loaded.from_existing_file && null_loaded.config.platforms.len() == 4u64
+    std.sys.Stdio.write_out("go_config_null_slices: platforms=${null_loaded.config.platforms.len()} ok=${null_ok}\n")?
+    if (!null_ok) {
+        if (null_loaded.load_error is .Some(nerr)) {
+            std.sys.Stdio.write_out("  NULL CONFIG ERR: ${nerr}\n")?
+        }
+        failures += 1u64
+    }
+
+    failures
+}
+
+fn verify_go_sqlite_fixtures(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let failures: u64 = 0u64
+
+    // 10. Real Go go_bot_state.db read + write round-trip (on a temp copy)
+    let bot_src = std.sys.Fs.read("${dir}/go_bot_state.db")?
+    let bot_tmp = "${dir}/tmp_parity_bot_state.db"
+    std.sys.Fs.write(bot_tmp, bot_src)?
+    let bot_ok = try {
+        let bs = tc_bot.BotStateStore.open(bot_tmp)?
+        defer { tc_bot.BotStateStore.close(move bs) }
+        let g_greet = tc_bot.store_get_global_var(mut bs.db, "greeting")?
+        let g_cnt = tc_bot.store_get_global_var(mut bs.db, "counter")?
+        let s_topic = tc_bot.store_get_session_var(mut bs.db, "session_topic")?
+        let u_pts = tc_bot.store_get_user_var(mut bs.db, "twitch", "12345", "points")?
+        let grps = tc_bot.store_list_groups(mut bs.db)?
+        let qcnt = tc_bot.store_count_quotes(mut bs.db)?
+        let rcnt = tc_bot.store_get_reward_counter(mut bs.db, "reward-hydrate", "12345")?
+
+        // Write a round-trip row and read it back
+        bs.set_var("global", "blood_parity_key", "string", "roundtrip_ok", "", "", 1700000000000i64)?
+        let rt = tc_bot.store_get_global_var(mut bs.db, "blood_parity_key")?
+
+        g_greet == .Some("Hello chat!") &&
+            g_cnt == .Some("17") &&
+            s_topic == .Some("Blood Parity") &&
+            u_pts == .Some("250") &&
+            grps.len() >= 2u64 &&
+            qcnt >= 2i64 &&
+            rcnt == 2i64 &&
+            rt == .Some("roundtrip_ok")
+    } catch {
+        err => {
+            std.sys.Stdio.write_out("  BOT DB ERR: ${err}\n")?
+            false
+        }
+    }
+    std.sys.Stdio.write_out("go_bot_state_db: ok=${bot_ok}\n")?
+    if (!bot_ok) { failures += 1u64 }
+
+    // 11. Real Go go_plugins_kv.db read + write round-trip (on a temp copy)
+    let kv_src = std.sys.Fs.read("${dir}/go_plugins_kv.db")?
+    let kv_tmp = "${dir}/tmp_parity_plugins_kv.db"
+    std.sys.Fs.write(kv_tmp, kv_src)?
+    let kv_ok = try {
+        let kv = tc_pluginhost.PluginKvStore.open_file(kv_tmp)?
+        defer { tc_pluginhost.PluginKvStore.close(move kv) }
+        let theme = kv.get("plugin-alpha", "config/theme")
+        let bin_hdr = kv.get("plugin-alpha", "bin/header")
+        let greet = kv.get("plugin-beta", "greeting")
+        let empty = kv.get("plugin-beta", "bin/empty")
+
+        let want_bin: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0xFEu8, 0xFFu8, 0x80u8, 0x7Fu8]
+        let rt_bytes: Vec<u8> = [0x42u8, 0x00u8, 0xFFu8]
+        let set_err = kv.set("plugin-alpha", "blood/roundtrip", rt_bytes.view_of(), 1700000000123i64)
+        let rt_got = kv.get("plugin-alpha", "blood/roundtrip")
+
+        theme == .Ok(.Some(std.bytes.of_str("obsidian"))) &&
+            bin_hdr == .Ok(.Some(want_bin)) &&
+            greet == .Ok(.Some(std.bytes.of_str("hello from Go"))) &&
+            empty == .Ok(.Some([])) &&
+            (set_err is .None) &&
+            rt_got == .Ok(.Some(rt_bytes))
+    } catch {
+        err => {
+            std.sys.Stdio.write_out("  KV DB ERR: ${err}\n")?
+            false
+        }
+    }
+    std.sys.Stdio.write_out("go_plugins_kv_db: ok=${kv_ok}\n")?
+    if (!kv_ok) { failures += 1u64 }
+
+    failures
+}
+
+fn verify_go_events_fixture(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, tc_sqlite3.Sqlite3Sys } fails { std.sys.IoError } {
+    let failures: u64 = 0u64
+    let ev_src = std.sys.Fs.read("${dir}/go_events.db")?
+    let ev_tmp = "${dir}/tmp_parity_events.db"
+    let ev_bak = "${dir}/tmp_parity_events_backup.db"
+    std.sys.Fs.write(ev_tmp, ev_src)?
+
+    let ev_ok = try {
+        let conn = tc_sqlite3.Db.open(ev_tmp)?
+        defer { conn.close() }
+        tc_sqlite3.init_go_events_schema(conn)?
+        let ver = tc_sqlite3.query_i64(conn, "PRAGMA user_version;")?
+        let sessions = tc_sqlite3.list_sessions_full(conn, 10)?
+        let all_res = tc_sqlite3.query_events(conn, tc_eventlog.QueryFilter { show_stt: true })?
+        let q_pog = tc_sqlite3.query_events(conn, tc_eventlog.QueryFilter { search: "poggers" })?
+        let q_cjk = tc_sqlite3.query_events(conn, tc_eventlog.QueryFilter { search: "こんにちは" })?
+
+        // Insert a new event and confirm the AFTER INSERT trigger updates FTS5 immediately
+        tc_sqlite3.insert_event(conn, tc_eventlog.EventRecord {
+            id: "parity-added-1"
+            session_id: sessions[0].id
+            created_at: 1700000950000
+            platform: "twitch"
+            channel: "mrpoundsign"
+            kind: "message"
+            is_paid_event: false
+            user_id: "u-parity"
+            user_name: "paritybot"
+            display_name: "ParityBot"
+            raw_text: "verified parity trigger live"
+            spoken_text: "verified parity trigger live"
+            voice_id: "af_heart"
+            outcome: tc_eventlog.OUTCOME_SPOKEN
+            spoken: true
+        })?
+        let q_trig = tc_sqlite3.query_events(conn, tc_eventlog.QueryFilter { search: "parity trigger" })?
+
+        // WAL-safe online backup_to
+        tc_sqlite3.backup_to(conn, ev_bak)?
+        let bk = tc_sqlite3.Db.open(ev_bak)?
+        defer { bk.close() }
+        let q_bk = tc_sqlite3.query_events(bk, tc_eventlog.QueryFilter { search: "parity trigger" })?
+
+        ver == 4 &&
+            sessions.len() == 2u64 &&
+            all_res.total_count == 5 &&
+            q_pog.total_count == 1 && q_pog.entries[0].kind == "cheer" &&
+            q_cjk.total_count == 1 && q_cjk.entries[0].kind == "super_chat" &&
+            q_trig.total_count == 1 && q_trig.entries[0].id == "parity-added-1" &&
+            q_bk.total_count == 1 && q_bk.entries[0].id == "parity-added-1"
+    } catch {
+        err => {
+            std.sys.Stdio.write_out("  EVENTS DB ERR: ${err}\n")?
+            false
+        }
+    }
+    std.sys.Stdio.write_out("go_events_db: ok=${ev_ok}\n")?
+    if (!ev_ok) { failures += 1u64 }
+    failures
+}
+
+fn run_parity(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, tc_sqlite3.Sqlite3Sys } fails { std.sys.IoError, std.Malformed, proto.Error } {
     let failures: u64 = 0
 
     // 1. Default chime, translation chime, pan
@@ -183,7 +383,14 @@ fn run_parity(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     }
     std.sys.Stdio.write_out("sentence_chunker: ${chunk_pass}/${chunk_total} exact match\n")?
 
-    // 8. Micro-benchmarks (1000x)
+    // 8. Go config.json lossless round-trips + null slices
+    failures += verify_go_config_fixtures(dir)?
+
+    // 9. Real Go SQLite fixtures (go_bot_state.db + go_plugins_kv.db + go_events.db)
+    failures += verify_go_sqlite_fixtures(dir)?
+    failures += verify_go_events_fixture(dir)?
+
+    // 10. Micro-benchmarks (1000x)
     let pan_buf: Vec<f32> = Vec.filled(4800, 0.0)
     let t0 = std.perf.now_ns()
     for _ in 0..1000u64 { let _ = tc_proto.ServerEnvelope.encode(decoded) }
@@ -212,7 +419,7 @@ fn run_parity(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tc_sqlite3.Sqlite3Sys } {
         let args = std.os.args()
         let dir = if (args.len() > 0) { args[0].clone() } else { "../build/blood-parity" }
         run_parity(dir) catch {

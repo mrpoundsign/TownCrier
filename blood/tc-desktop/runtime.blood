@@ -27,6 +27,8 @@ pub enum RuntimeCmd {
         auto_translate: bool
         blend: Option<tc_remote.CustomVoiceBlend> = .None
         epoch: u64 = 0u64
+        is_preview: bool = false
+        log_event: bool = true
     }
     PlayPreset(str)
     PlayChime
@@ -85,6 +87,12 @@ pub enum RuntimeCmd {
     BotHttpGet { url: str, allow_private: bool }
     SaveConfig(DesktopPersistedConfig)
     SaveConfigSilent(DesktopPersistedConfig)
+    SaveGoConfig(tc_config.GoConfig)
+    SaveGoConfigSilent(tc_config.GoConfig)
+    ImportBackupZip(str)
+    ListConfigSnapshots
+    RollbackConfigSnapshot(str)
+    ClearTranslationCache
     SaveSecret { key: str, value: str }
     ExportBackupZip(str)
     ExportStreamDeckZip { port: u16 }
@@ -239,6 +247,10 @@ pub enum BackendEvent {
     ServerApiCycleMode
     ServerApiSetVolume(f32)
     ServerApiTriggerAction(str)
+    ConfigSnapshotsLoaded(Vec<ConfigSnapshotInfo>)
+    GoConfigSavedRaw(Option<str>)
+    ConfigReloaded(LoadedGoConfigEvent)
+    BackupImported { ok: bool, detail: str, reloaded_cfg: Option<LoadedGoConfigEvent> }
     Toast { msg: str, is_err: bool }
 }
 
@@ -1238,6 +1250,10 @@ pub struct RuntimeInitConfig {
     pub backups_dir: str = ""
     pub exports_dir: str = ""
     pub plugins_dirs: Vec<str> = []
+    pub initial_loaded_go_config: tc_config.LoadedGoConfig = tc_config.LoadedGoConfig.empty()
+    pub bot_state_db_path: str = ""
+    pub plugin_kv_db_path: str = ""
+    pub isolated_config: bool = false
 }
 
 fn unload_local_tts_if_loaded(
@@ -1419,6 +1435,7 @@ pub fn run_tts_worker(
     }
     let models_root = init_cfg.models_root.clone()
     let whisper_helper_path = init_cfg.whisper_helper_path.clone()
+    let loaded_go_cfg = init_cfg.initial_loaded_go_config.clone()
     let lan_cb = tc_remote.CircuitBreaker {}
 
     // Report installed local models + detected Vulkan GPUs immediately
@@ -1480,7 +1497,7 @@ pub fn run_tts_worker(
             .Ok(cmd) => {
                 match (cmd) {
                     .Shutdown => break
-                    .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, epoch } => {
+                    .Speak { id, platform, user, text, spoken_prefix, clean_body, voice, speed, pitch_st, gain, pan, is_paid, auto_translate, blend, epoch, is_preview, log_event } => {
                         if (panic_flag.load(.Relaxed) || skip_epoch.load(.Relaxed) != epoch) { continue }
                         let body_to_translate = if (!clean_body.is_empty()) { clean_body.clone() } else { text.clone() }
                         let spoken_text = text.clone()
@@ -1523,24 +1540,26 @@ pub fn run_tts_worker(
                             pcm
                         }
                         if (!panic_flag.load(.Relaxed) && skip_epoch.load(.Relaxed) == epoch) {
-                            std.sync.Shared.with_mutex(server_state) { mut st =>
-                                st.active_subtitle = "${user}: ${spoken_text}"
-                                st.subtitle_visible = true
-                                st.subtitle_is_partial = false
-                                st.subtitle_rev += 1u64
-                                st.now_speaking_active = true
-                                st.now_speaking_user = user.clone()
-                                st.now_speaking_text = spoken_text.clone()
-                                st.now_speaking_voice = voice.clone()
-                                if (st.recent_feed.len() >= 30) {
-                                    let trimmed: Vec<tc_ws.OverlayFeedItem> = []
-                                    for i in 1..st.recent_feed.len() { trimmed.push(st.recent_feed[i].clone()) }
-                                    st.recent_feed = trimmed
+                            if (!is_preview) {
+                                std.sync.Shared.with_mutex(server_state) { mut st =>
+                                    st.active_subtitle = "${user}: ${spoken_text}"
+                                    st.subtitle_visible = true
+                                    st.subtitle_is_partial = false
+                                    st.subtitle_rev += 1u64
+                                    st.now_speaking_active = true
+                                    st.now_speaking_user = user.clone()
+                                    st.now_speaking_text = spoken_text.clone()
+                                    st.now_speaking_voice = voice.clone()
+                                    if (st.recent_feed.len() >= 30) {
+                                        let trimmed: Vec<tc_ws.OverlayFeedItem> = []
+                                        for i in 1..st.recent_feed.len() { trimmed.push(st.recent_feed[i].clone()) }
+                                        st.recent_feed = trimmed
+                                    }
+                                    st.recent_feed.push(tc_ws.OverlayFeedItem {
+                                        platform: platform.clone(), user: user.clone(), text: spoken_text.clone(), is_paid: is_paid
+                                    })
+                                    st.overlay_rev += 1u64
                                 }
-                                st.recent_feed.push(tc_ws.OverlayFeedItem {
-                                    platform: platform.clone(), user: user.clone(), text: spoken_text.clone(), is_paid: is_paid
-                                })
-                                st.overlay_rev += 1u64
                             }
                             let _ = job_tx.try_send(AudioJob {
                                 id: id.clone(), user: user.clone(), text: spoken_text.clone(), voice: voice.clone()
@@ -1549,7 +1568,7 @@ pub fn run_tts_worker(
                             })
                         }
                         // Atomic insert routed to persistent dedicated DB worker (zero per-write open/close!)
-                        if (!init_cfg.events_db_path.is_empty()) {
+                        if (!is_preview && log_event && !init_cfg.events_db_path.is_empty()) {
                             let ts = wall_now_ms()
                             let _ = db_tx.try_send(.AppendEvent(EventInsertArgs {
                                 id: id.clone(), platform: platform.clone(), user: user.clone(), text: text.clone()
@@ -1758,14 +1777,83 @@ pub fn run_tts_worker(
                     }
                     .SaveConfig(cfg) => {
                         if (!init_cfg.config_path.is_empty()) {
-                            let ok = save_persisted_config_to(init_cfg.config_path, cfg)
-                            push_toast(ev_tx, if (ok) { "Saved -> ${init_cfg.config_path}" } else { "Failed to save config!" }, !ok)
+                            if (loaded_go_cfg.load_error is .Some(err)) {
+                                push_toast(ev_tx, "Refusing to overwrite corrupt config.json: ${err}", true)
+                            } else {
+                                let ok = save_persisted_config_to(init_cfg.config_path, cfg)
+                                push_toast(ev_tx, if (ok) { "Saved -> ${init_cfg.config_path}" } else { "Failed to save config!" }, !ok)
+                            }
                         }
                     }
                     .SaveConfigSilent(cfg) => {
-                        if (!init_cfg.config_path.is_empty()) {
+                        if (!init_cfg.config_path.is_empty() && (loaded_go_cfg.load_error is .None)) {
                             let _ = save_persisted_config_to(init_cfg.config_path, cfg)
                         }
+                    }
+                    .SaveGoConfig(gcfg) => {
+                        if (!init_cfg.config_path.is_empty()) {
+                            match (tc_config.save_go_config_safe(init_cfg.config_path, loaded_go_cfg, gcfg)) {
+                                .Ok(next_loaded) => {
+                                    let saved_raw = next_loaded.raw_json.clone()
+                                    loaded_go_cfg = next_loaded
+                                    push_ev(ev_tx, .GoConfigSavedRaw(saved_raw))
+                                    push_toast(ev_tx, "Saved -> ${init_cfg.config_path}", false)
+                                }
+                                .Err(err) => push_toast(ev_tx, "Config save blocked: ${err}", true)
+                            }
+                        }
+                    }
+                    .SaveGoConfigSilent(gcfg) => {
+                        if (!init_cfg.config_path.is_empty()) {
+                            if (tc_config.save_go_config_safe(init_cfg.config_path, loaded_go_cfg, gcfg) is .Ok(next_loaded)) {
+                                let saved_raw = next_loaded.raw_json.clone()
+                                loaded_go_cfg = next_loaded
+                                push_ev(ev_tx, .GoConfigSavedRaw(saved_raw))
+                            }
+                        }
+                    }
+                    .ImportBackupZip(zip_path) => {
+                        let base_dir = std.path.parent(init_cfg.config_path) catch { NotFound { .. } => "." }
+                        let paths = resolve_towncrier_paths_from(base_dir, base_dir, base_dir)
+                        paths.config_path = init_cfg.config_path.clone()
+                        paths.events_db_path = init_cfg.events_db_path.clone()
+                        paths.backups_dir = init_cfg.backups_dir.clone()
+                        match (import_backup_zip_to_paths(zip_path, paths, loaded_go_cfg)) {
+                            .Ok(next_loaded) => {
+                                loaded_go_cfg = next_loaded.clone()
+                                push_ev(ev_tx, .BackupImported {
+                                    ok: true
+                                    detail: "Imported backup from ${zip_path}"
+                                    reloaded_cfg: .Some(LoadedGoConfigEvent.from_loaded(next_loaded))
+                                })
+                                push_ev(ev_tx, .ConfigSnapshotsLoaded(list_config_snapshots(init_cfg.config_path)))
+                            }
+                            .Err(err) => push_ev(ev_tx, .BackupImported {
+                                ok: false
+                                detail: "Backup import failed: ${err}"
+                                reloaded_cfg: .None
+                            })
+                        }
+                    }
+                    .ListConfigSnapshots => {
+                        push_ev(ev_tx, .ConfigSnapshotsLoaded(list_config_snapshots(init_cfg.config_path)))
+                    }
+                    .RollbackConfigSnapshot(snap_path) => {
+                        match (rollback_config_snapshot(init_cfg.config_path, snap_path)) {
+                            .Ok(next_loaded) => {
+                                loaded_go_cfg = next_loaded.clone()
+                                push_ev(ev_tx, .ConfigReloaded(LoadedGoConfigEvent.from_loaded(next_loaded)))
+                                push_ev(ev_tx, .ConfigSnapshotsLoaded(list_config_snapshots(init_cfg.config_path)))
+                            }
+                            .Err(err) => push_toast(ev_tx, "Rollback failed: ${err}", true)
+                        }
+                    }
+                    .ClearTranslationCache => {
+                        trans_cache = tc_translate.TwoTierTranslationCache.new(512)
+                        if (!init_cfg.trans_cache_path.is_empty()) {
+                            std.sys.Fs.remove(init_cfg.trans_cache_path) catch { _ => () }
+                        }
+                        push_toast(ev_tx, "Translation cache cleared.", false)
                     }
                     .SaveSecret { key, value } => {
                         let _ = tc_secrets.set_secret(key, value)
@@ -1782,12 +1870,12 @@ pub fn run_tts_worker(
                             created_at: format_wall_hms()
                             os: os_name
                             arch: "amd64"
-                            config_schema_version: 1
+                            config_schema_version: tc_config.GO_CURRENT_VERSION
                             db_schema_version: 4
                         }
                         try {
                             let (z, inc) = tc_core_utils.build_support_backup_zip(cfg_json, db_bytes.view_of(), [], [], "", manifest)?
-                            let out = "${init_cfg.backups_dir}/towncrier-blood-backup.zip"
+                            let out = "${init_cfg.backups_dir}/towncrier-backup.zip"
                             let ok = write_bytes_to_disk(out, z.view_of())
                             push_toast(ev_tx, if (ok) { "Support backup ZIP (${inc.len()} files) -> ${out}" } else { "Failed writing backup ZIP" }, !ok)
                         } catch { err => push_toast(ev_tx, "Backup ZIP failed: ${err}", true) }
@@ -1868,8 +1956,12 @@ pub fn run_tts_worker(
                     .RescanPlugins => {
                         let trusted: Map<str, str> = Map.new()
                         if (!init_cfg.config_path.is_empty()) {
-                            let c = load_persisted_config_from(init_cfg.config_path)
-                            for pin in c.trusted_plugins { trusted.insert(pin.plugin_id.clone(), pin.sha256_hex.clone()) }
+                            let lc = tc_config.load_go_config_safe(init_cfg.config_path)
+                            lc.config.plugins.trusted_native.for_each { pid, pin =>
+                                if (!pin.sha256.is_empty()) {
+                                    trusted.insert(pid.clone(), pin.sha256.clone())
+                                }
+                            }
                         }
                         let found = tc_pluginhost.scan_plugins_dirs(init_cfg.plugins_dirs.view_of(), trusted)
                         let n = found.len()

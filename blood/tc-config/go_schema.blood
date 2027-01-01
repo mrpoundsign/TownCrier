@@ -1,0 +1,1834 @@
+namespace tc_config
+
+// Exact Blood mirror of pkg/config/config.go (all 23 top-level JSON sections and nested structs)
+// for lossless TownCrier config.json interoperability.
+
+pub const GO_CURRENT_VERSION: i64 = 2
+pub const GO_MAX_CONFIG_BACKUPS: u64 = 5
+
+pub const GO_DEFAULT_WINDOW_WIDTH: i64 = 1200
+pub const GO_DEFAULT_WINDOW_HEIGHT: i64 = 820
+pub const GO_MIN_WINDOW_WIDTH: i64 = 800
+pub const GO_MIN_WINDOW_HEIGHT: i64 = 600
+pub const GO_MAX_WINDOW_WIDTH: i64 = 7680
+pub const GO_MAX_WINDOW_HEIGHT: i64 = 4320
+
+pub const GO_DEFAULT_TRANSLATION_TARGET_LANG: str = "en"
+pub const GO_DEFAULT_TRANSLATION_MIN_CONFIDENCE: f64 = 0.65
+pub const GO_DEFAULT_LIBRETRANSLATE_URL: str = "http://localhost:5000"
+pub const GO_DEFAULT_OLLAMA_URL: str = "http://localhost:11434"
+pub const GO_DEFAULT_OLLAMA_MODEL: str = "qwen2.5:3b"
+
+pub const GO_DEFAULT_SPATIAL_STAGE_WIDTH_DEG: f32 = 70.0
+pub const GO_MIN_SPATIAL_STAGE_WIDTH_DEG: f32 = 30.0
+pub const GO_MAX_SPATIAL_STAGE_WIDTH_DEG: f32 = 90.0
+pub const GO_DEFAULT_SPATIAL_DISTANCE_M: f32 = 2.5
+pub const GO_MIN_SPATIAL_DISTANCE_M: f32 = 1.0
+pub const GO_MAX_SPATIAL_DISTANCE_M: f32 = 6.0
+pub const GO_DEFAULT_SPATIAL_ROOM_AMBIENCE: f32 = 0.25
+
+pub const GO_DEFAULT_MIC_THRESHOLD_DB: f32 = -35.0
+pub const GO_DEFAULT_MIC_DUCK_LEVEL: f32 = 0.20
+pub const GO_DEFAULT_MIC_RELEASE_MS: i64 = 600
+
+pub const GO_DEFAULT_IDLE_TIMEOUT_SECONDS: i64 = 15
+pub const GO_DEFAULT_MODE_TOGGLE_HOTKEY: str = "Ctrl+Shift+T"
+pub const GO_DEFAULT_ALERT_COOLDOWN_MS: i64 = 1500
+pub const GO_MAX_CUSTOM_VOICE_BLENDS: u64 = 100
+pub const GO_MAX_AUTO_BLEND_COUNT: i64 = 100
+pub const GO_DEFAULT_COALESCE_CONSECUTIVE_SECONDS: i64 = 20
+pub const GO_DEFAULT_COPYPASTA_WINDOW_SECONDS: i64 = 30
+
+pub const GO_DEFAULT_VOICE_SUBTITLE_MODEL: str = "whisper_turbo"
+pub const GO_DEFAULT_VOICE_SUBTITLE_VAD_THRESH: f32 = 0.50
+pub const GO_DEFAULT_VOICE_SUBTITLE_MIN_SILENCE: i64 = 450
+pub const GO_DEFAULT_VOICE_SUBTITLE_MAX_SPEECH: i64 = 12
+pub const GO_DEFAULT_VOICE_SUBTITLE_PARTIAL_MS: i64 = 750
+pub const GO_DEFAULT_VOICE_SUBTITLE_FADE_SECONDS: i64 = 10
+pub const GO_DEFAULT_VOICE_SUBTITLE_SCALE: i64 = 100
+pub const GO_DEFAULT_VOICE_SUBTITLE_MAX_LINES: i64 = 2
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct GoTrayConfig {
+    @std.Json(omit_empty)
+    pub keep_in_tray_on_close: Option<bool> = .None
+    pub start_minimized_to_tray: bool = false
+}
+
+pub fn GoTrayConfig.effective_keep_in_tray_on_close(t: GoTrayConfig) -> bool {
+    if (t.keep_in_tray_on_close is .Some(v)) { v } else { true }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoUpdateConfig {
+    pub check_on_startup: bool = true
+    @std.Json(omit_empty)
+    pub skipped_version: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoAudioOutputDef {
+    pub id: str = ""
+    pub name: str = ""
+    pub device_id: str = ""
+    pub device_name: str = ""
+    pub volume: f32 = 1.0
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct GoSpatialAudioConfig {
+    pub enabled: bool = false
+    pub stage_width_deg: f32 = GO_DEFAULT_SPATIAL_STAGE_WIDTH_DEG
+    pub distance_m: f32 = GO_DEFAULT_SPATIAL_DISTANCE_M
+    pub room_ambience: f32 = GO_DEFAULT_SPATIAL_ROOM_AMBIENCE
+    pub spatialize_alerts: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoAudioConfig {
+    pub device_id: str = ""
+    pub device_name: str = ""
+    pub volume: f32 = 1.0
+    @std.Json(omit_empty)
+    pub outputs: Vec<GoAudioOutputDef> = []
+    pub spatial_audio: GoSpatialAudioConfig = GoSpatialAudioConfig {}
+    @std.Json(omit_empty)
+    pub mic_gate_mode: str = "off"
+    @std.Json(omit_empty)
+    pub mic_device_id: str = ""
+    @std.Json(omit_empty)
+    pub mic_device_name: str = ""
+    pub mic_threshold_db: f32 = GO_DEFAULT_MIC_THRESHOLD_DB
+    pub mic_duck_level: f32 = GO_DEFAULT_MIC_DUCK_LEVEL
+    pub mic_release_ms: i64 = GO_DEFAULT_MIC_RELEASE_MS
+    pub obs_mic_mute_sync_enabled: bool = false
+    @std.Json(omit_empty)
+    pub obs_mic_mute_sync_input: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoCustomVoiceBlend {
+    pub id: str = ""
+    pub name: str = ""
+    pub family: str = ""
+    pub voice_a: str = ""
+    pub voice_b: str = ""
+    pub weight_b: f32 = 0.5
+    @std.Json(omit_empty)
+    pub gender: str = ""
+    pub pitch: f32 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoTTSConfig {
+    pub enabled: bool = true
+    @std.Json(omit_empty)
+    pub output_mode: str = "always_on"
+    pub idle_timeout_seconds: i64 = GO_DEFAULT_IDLE_TIMEOUT_SECONDS
+    pub play_alert_when_disabled: bool = true
+    @std.Json(omit_empty)
+    pub alert_sound_path: str = ""
+    pub alert_cooldown_ms: i64 = GO_DEFAULT_ALERT_COOLDOWN_MS
+    @std.Json(omit_empty)
+    pub preset: str = ""
+    @std.Json(omit_empty)
+    pub enabled_models: Vec<str> = []
+    pub model_family: str = "supertonic"
+    pub model_path: str = ""
+    pub num_threads: i64 = 4
+    pub use_gpu: bool = false
+    @std.Json(omit_empty)
+    pub kokoro_compute_mode: str = ""
+    pub max_clause_words: i64 = 12
+    pub idle_unload_minutes: i64 = 0
+    @std.Json(omit_empty)
+    pub custom_blends: Vec<GoCustomVoiceBlend> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoSafetyConfig {
+    pub panic_hotkey: str = "Ctrl+Shift+M"
+    @std.Json(omit_empty)
+    pub mode_toggle_hotkey: str = GO_DEFAULT_MODE_TOGGLE_HOTKEY
+    pub block_default_bad_words: bool = true
+    pub blocked_words: Vec<str> = []
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct GoQueueConfig {
+    pub max_age_seconds: i64 = 30
+    pub catchup_threshold: i64 = 5
+    pub catchup_speed: f32 = 1.3
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoBotConfig {
+    pub ignore_known_bots: bool = true
+    pub ignore_broadcaster: bool = false
+    pub auto_update: bool = false
+    @std.Json(omit_empty)
+    pub custom_bots: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoLiveLogPreset {
+    pub id: str = ""
+    pub name: str = ""
+    pub session_mode: str = ""
+    pub hide_bots: bool = false
+    pub show_summary: bool = false
+    pub show_chat_input: bool = false
+    pub show_stt: bool = false
+    @std.Json(omit_empty)
+    pub platform: str = ""
+    @std.Json(omit_empty)
+    pub event_type: str = ""
+    @std.Json(omit_empty)
+    pub outcome: str = ""
+    @std.Json(omit_empty)
+    pub user_query: str = ""
+    @std.Json(omit_empty)
+    pub text_query: str = ""
+    pub chat_scale: i64 = 0
+    @std.Json(omit_empty)
+    pub scroll_direction: str = ""
+    @std.Json(omit_empty)
+    pub summary_position: str = ""
+    @std.Json(omit_empty)
+    pub group_messages: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoLoggingConfig {
+    pub enabled: bool = true
+    @std.Json(omit_empty)
+    pub log_stt: Option<bool> = .None
+    pub log_stt_when_offline: bool = false
+    pub backend: str = "sqlite"
+    @std.Json(omit_empty)
+    pub db_path: str = ""
+    pub chat_retention_days: i64 = 30
+    pub event_retention_days: i64 = 90
+    pub chat_scale: i64 = 100
+    @std.Json(omit_empty)
+    pub chat_scroll_direction: str = ""
+    @std.Json(omit_empty)
+    pub summary_position: str = ""
+    pub animate_emotes: bool = true
+    pub show_chat_input: bool = false
+    pub group_consecutive_messages: bool = false
+    pub session_resume_window_minutes: i64 = 60
+    @std.Json(omit_empty)
+    pub use_chat_overlay_style: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub log_style_json: str = ""
+    @std.Json(omit_empty)
+    pub live_logs: Vec<GoLiveLogPreset> = []
+}
+
+pub fn GoLoggingConfig.effective_log_stt(l: GoLoggingConfig) -> bool {
+    if (l.log_stt is .Some(v)) { v } else { true }
+}
+
+pub fn GoLoggingConfig.effective_use_chat_overlay_style(l: GoLoggingConfig) -> bool {
+    if (l.use_chat_overlay_style is .Some(v)) { v } else { true }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoPluginOverlayStyle {
+    @std.Json(omit_empty)
+    pub values: Map<str, std.json.Value> = Map.new()
+    @std.Json(omit_empty)
+    pub custom_css: str = ""
+    pub use_host_theme: bool = false
+    pub hide_card_borders: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoWebSocketConfig {
+    pub enabled: bool = true
+    @std.Json(omit_empty)
+    pub overlay_mode: str = ""
+    pub tts_overlay_enabled: bool = false
+    @std.Json(omit_empty)
+    pub tts_overlay_position: str = ""
+    pub chat_overlay_enabled: bool = false
+    @std.Json(omit_empty)
+    pub chat_overlay_preset_id: str = ""
+    pub chat_overlay_show_summary: bool = false
+    @std.Json(omit_empty)
+    pub chat_overlay_summary_position: str = ""
+    @std.Json(omit_empty)
+    pub chat_overlay_scroll_direction: str = ""
+    pub chat_overlay_show_tiktok_likes_counter: bool = false
+    pub chat_overlay_show_tiktok_likes_feed: bool = false
+    @std.Json(omit_empty)
+    pub chat_overlay_tiktok_likes_mode: str = ""
+    pub chat_overlay_fade_seconds: i64 = 0
+    pub chat_overlay_group_messages: bool = false
+    pub subtitles_overlay_enabled: bool = false
+    pub unified_overlay_width: i64 = 0
+    pub unified_overlay_height: i64 = 0
+    @std.Json(omit_empty)
+    pub unified_layout_json: str = ""
+    @std.Json(omit_empty)
+    pub overlay_custom_css: str = ""
+    @std.Json(omit_empty)
+    pub overlay_style_json: str = ""
+    pub overlay_designer_enabled: bool = false
+    @std.Json(omit_empty)
+    pub plugin_overlay_styles: Map<str, GoPluginOverlayStyle> = Map.new()
+    pub host: str = DEFAULT_WEBSOCKET_HOST
+    @std.Json(omit_empty)
+    pub overlay_host: str = ""
+    pub port: i64 = DEFAULT_WEBSOCKET_PORT
+    @std.Json(omit_empty)
+    pub auth_token: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoRemoteConfig {
+    pub enabled: bool = false
+    @std.Json(omit_empty)
+    pub endpoint_url: str = ""
+    @std.Json(omit_empty)
+    pub auth_token: str = ""
+    pub offload_tts: bool = false
+    @std.Json(omit_empty)
+    pub tts_models: Vec<str> = []
+    pub offload_stt: bool = false
+    pub offload_translate: bool = false
+    pub fallback_to_local: bool = false
+    @std.Json(omit_empty)
+    pub translate_model: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoTranslationProviderEntry {
+    pub provider: str = ""
+    pub enabled: bool = false
+    @std.Json(omit_empty)
+    pub contact_email: str = ""
+    @std.Json(omit_empty)
+    pub endpoint_url: str = ""
+    @std.Json(omit_empty)
+    pub model: str = ""
+    @std.Json(omit_empty)
+    pub api_key: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoTranslationConfig {
+    pub enabled: bool = false
+    @std.Json(omit_empty)
+    pub routing_mode: str = "priority"
+    pub play_chime_before_speak: bool = true
+    @std.Json(omit_empty)
+    pub chime_sound_path: str = ""
+    @std.Json(omit_empty)
+    pub providers: Vec<GoTranslationProviderEntry> = []
+    pub provider: str = "mymemory"
+    pub target_lang: str = GO_DEFAULT_TRANSLATION_TARGET_LANG
+    pub min_confidence: f64 = GO_DEFAULT_TRANSLATION_MIN_CONFIDENCE
+    @std.Json(omit_empty)
+    pub ignore_phrases: Vec<str> = []
+    @std.Json(omit_empty)
+    pub contact_email: str = ""
+    @std.Json(omit_empty)
+    pub endpoint_url: str = ""
+    @std.Json(omit_empty)
+    pub model: str = ""
+    @std.Json(omit_empty)
+    pub api_key: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoVoiceDetectionConfig {
+    @std.Json(omit_empty)
+    pub enabled: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub wake_word: str = ""
+    pub wake_window_sec: i64 = 0
+    @std.Json(omit_empty)
+    pub wake_sound_enabled: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub response_voice_id: str = ""
+    pub response_speed: f32 = 0.0
+    pub response_pitch: f32 = 0.0
+    @std.Json(omit_empty)
+    pub response_output_id: str = ""
+}
+
+pub fn GoVoiceDetectionConfig.effective_wake_sound_enabled(vd: GoVoiceDetectionConfig) -> bool {
+    if (vd.wake_sound_enabled is .Some(v)) { v } else { true }
+}
+
+pub fn GoVoiceDetectionConfig.effective_wake_window_sec(vd: GoVoiceDetectionConfig) -> i64 {
+    if (vd.wake_window_sec <= 0) {
+        DEFAULT_VOICE_WAKE_WINDOW_SEC
+    } else if (vd.wake_window_sec < 2) {
+        2
+    } else if (vd.wake_window_sec > 30) {
+        30
+    } else {
+        vd.wake_window_sec
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoSTTVocabularyAlias {
+    pub spoken: str = ""
+    pub canonical: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoVoiceSubtitlesConfig {
+    pub enabled: bool = false
+    @std.Json(omit_empty)
+    pub model_family: str = GO_DEFAULT_VOICE_SUBTITLE_MODEL
+    @std.Json(omit_empty)
+    pub compute_device: str = "auto"
+    pub use_gpu: bool = true
+    pub num_threads: i64 = 0
+    pub vad_threshold: f32 = GO_DEFAULT_VOICE_SUBTITLE_VAD_THRESH
+    pub min_silence_ms: i64 = GO_DEFAULT_VOICE_SUBTITLE_MIN_SILENCE
+    pub max_speech_seconds: i64 = GO_DEFAULT_VOICE_SUBTITLE_MAX_SPEECH
+    @std.Json(omit_empty)
+    pub live_partials: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub partial_mode: str = ""
+    pub partial_interval_ms: i64 = GO_DEFAULT_VOICE_SUBTITLE_PARTIAL_MS
+    pub idle_unload_minutes: i64 = 0
+    @std.Json(omit_empty)
+    pub spoken_languages: Vec<str> = []
+    @std.Json(omit_empty)
+    pub target_languages: Vec<str> = []
+    @std.Json(omit_empty)
+    pub vocabulary_terms: Vec<str> = []
+    @std.Json(omit_empty)
+    pub vocabulary_aliases: Vec<GoSTTVocabularyAlias> = []
+    @std.Json(omit_empty)
+    pub auto_seed_chatters: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub auto_seed_voice_commands: Option<bool> = .None
+    pub rolling_prompt_context: bool = false
+    @std.Json(omit_empty)
+    pub overlay_position: str = "bottom"
+    @std.Json(omit_empty)
+    pub overlay_align: str = "center"
+    pub overlay_fade_seconds: i64 = GO_DEFAULT_VOICE_SUBTITLE_FADE_SECONDS
+    pub overlay_scale: i64 = GO_DEFAULT_VOICE_SUBTITLE_SCALE
+    pub overlay_max_lines: i64 = GO_DEFAULT_VOICE_SUBTITLE_MAX_LINES
+    @std.Json(omit_empty)
+    pub overlay_custom_css: str = ""
+    @std.Json(omit_empty)
+    pub overlay_style_json: str = ""
+    pub obs_mute_sync_enabled: bool = false
+    @std.Json(omit_empty)
+    pub obs_mute_sync_input: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoTrustedNativePlugin {
+    @std.Json(omit_empty)
+    pub package_sha256: str = ""
+    pub sha256: str = ""
+    @std.Json(omit_empty)
+    pub dir_sha256: str = ""
+    @std.Json(omit_empty)
+    pub approved_at: str = ""
+    @std.Json(omit_empty)
+    pub binary_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoPluginsConfig {
+    pub enabled: bool = true
+    @std.Json(omit_empty)
+    pub extra_paths: Vec<str> = []
+    @std.Json(omit_empty)
+    pub disabled_plugins: Vec<str> = []
+    @std.Json(omit_empty)
+    pub trusted_native: Map<str, GoTrustedNativePlugin> = Map.new()
+    @std.Json(omit_empty)
+    pub plugin_settings: Map<str, Map<str, std.json.Value>> = Map.new()
+    @std.Json(omit_empty)
+    pub approved_export_paths: Map<str, Map<str, str>> = Map.new()
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoGlobalChatRules {
+    pub speak_names: bool = true
+    pub naturalize_names: bool = true
+    pub coalesce_consecutive_seconds: i64 = GO_DEFAULT_COALESCE_CONSECUTIVE_SECONDS
+    pub speak_emotes: bool = false
+    pub deduplicate_emotes: bool = true
+    pub strip_emote_prefixes: bool = true
+    pub max_duplicate_words: i64 = 2
+    pub strip_zalgo: bool = true
+    pub strip_ascii_art: bool = true
+    pub deduplicate_copypasta_window_seconds: i64 = GO_DEFAULT_COPYPASTA_WINDOW_SECONDS
+    pub speak_platform_name: bool = false
+    @std.Json(omit_empty)
+    pub ignore_mentions_mode: str = ""
+    pub allow_broadcaster_mentions: bool = false
+    pub play_alert_on_ignored_mention: bool = false
+    pub hash_chatter_voices: bool = false
+    pub smart_gender_voices: bool = false
+    @std.Json(omit_empty)
+    pub unknown_gender_policy: str = "balanced"
+    @std.Json(omit_empty)
+    pub disabled_chatter_voices: Vec<str> = []
+    pub auto_blend_count: i64 = 0
+    pub avoid_reserved_chatter_voices: bool = false
+    pub default_voice: str = "supertonic:f1"
+    pub default_speed: f32 = 1.0
+    pub default_pitch: f32 = 0.0
+}
+
+// All 35 PlatformOverrides fields from pkg/config/config.go.
+@derive(std.Json, Eq, Show)
+pub struct GoPlatformOverrides {
+    pub override_rules: bool = false
+    @std.Json(omit_empty)
+    pub speak_names_mode: str = ""
+    @std.Json(omit_empty)
+    pub naturalize_names_mode: str = ""
+    @std.Json(omit_empty)
+    pub coalesce_consecutive_mode: str = ""
+    @std.Json(omit_empty)
+    pub speak_emotes_mode: str = ""
+    @std.Json(omit_empty)
+    pub deduplicate_emotes_mode: str = ""
+    @std.Json(omit_empty)
+    pub strip_emote_prefixes_mode: str = ""
+    @std.Json(omit_empty)
+    pub max_duplicate_words_mode: str = ""
+    @std.Json(omit_empty)
+    pub strip_zalgo_mode: str = ""
+    @std.Json(omit_empty)
+    pub strip_ascii_art_mode: str = ""
+    @std.Json(omit_empty)
+    pub deduplicate_copypasta_mode: str = ""
+    @std.Json(omit_empty)
+    pub speak_platform_name_mode: str = ""
+    @std.Json(omit_empty)
+    pub ignore_mentions_override: str = ""
+    @std.Json(omit_empty)
+    pub allow_broadcaster_mentions_mode: str = ""
+    @std.Json(omit_empty)
+    pub play_alert_on_ignored_mention_mode: str = ""
+    @std.Json(omit_empty)
+    pub hash_chatter_voices_mode: str = ""
+    @std.Json(omit_empty)
+    pub smart_gender_voices_mode: str = ""
+    @std.Json(omit_empty)
+    pub translate_mode: str = ""
+    @std.Json(omit_empty)
+    pub voice_override_mode: str = ""
+    pub speak_names: bool = true
+    pub naturalize_names: bool = true
+    pub coalesce_consecutive_seconds: i64 = GO_DEFAULT_COALESCE_CONSECUTIVE_SECONDS
+    pub speak_emotes: bool = false
+    pub deduplicate_emotes: bool = true
+    pub strip_emote_prefixes: bool = true
+    pub max_duplicate_words: i64 = 2
+    pub speak_platform_name: bool = false
+    @std.Json(omit_empty)
+    pub ignore_mentions_mode: str = ""
+    pub allow_broadcaster_mentions: bool = false
+    pub play_alert_on_ignored_mention: bool = false
+    pub hash_chatter_voices: bool = false
+    pub smart_gender_voices: bool = false
+    pub default_voice: str = ""
+    pub default_speed: f32 = 1.0
+    pub default_pitch: f32 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoReadRules {
+    pub all_chat: bool = true
+    pub prefix: str = "!tts"
+    pub prefix_only: bool = false
+    pub ignore_prefixes: bool = true
+    pub ignored_prefixes: Vec<str> = []
+    pub role_gated: bool = false
+    pub roles: Vec<str> = []
+    pub min_fan_club_level: i64 = 0
+    pub paid_only: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoNotificationEventConfig {
+    pub enabled: bool = false
+    pub template: str = ""
+    pub voice: str = ""
+    pub pitch: f32 = 0.0
+    pub sound_file: str = ""
+    pub threshold: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoPlatformConfig {
+    pub enabled: bool = false
+    pub ever_enabled: bool = false
+    pub account_name: str = ""
+    pub tikfinity_outbound_enabled: bool = false
+    pub read_rules: GoReadRules = GoReadRules {}
+    pub custom_reward_id: str = ""
+    pub mod_commands_enabled: bool = false
+    pub notifications: Map<str, GoNotificationEventConfig> = Map.new()
+    pub overrides: GoPlatformOverrides = GoPlatformOverrides {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoViewerAccount {
+    pub platform: str = ""
+    pub user_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoViewerConfig {
+    pub platform: str = ""
+    pub user_id: str = ""
+    @std.Json(omit_empty)
+    pub accounts: Vec<GoViewerAccount> = []
+    pub voice: str = ""
+    pub speed: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub nickname: str = ""
+    pub ignored: bool = false
+    pub allowed: bool = false
+}
+
+pub fn GoViewerConfig.effective_accounts(v: GoViewerConfig) -> Vec<GoViewerAccount> {
+    let out: Vec<GoViewerAccount> = []
+    let seen: Set<str> = Set.new()
+    for acc in v.accounts {
+        let p = std.text.ascii_lower_str(acc.platform.trim())
+        let u = acc.user_id.trim()
+        if (u.is_empty()) {
+            continue
+        }
+        let u_norm = std.text.ascii_lower_str(u)
+        while (u_norm.starts_with("@")) {
+            u_norm = u_norm[1..u_norm.len()].clone()
+        }
+        let k = "${p}:${u_norm}"
+        if (!seen.contains(k)) {
+            let _ = seen.insert(k)
+            out.push(GoViewerAccount { platform: p, user_id: u })
+        }
+    }
+    let pu = v.user_id.trim()
+    if (!pu.is_empty()) {
+        let pp = std.text.ascii_lower_str(v.platform.trim())
+        let pu_norm = std.text.ascii_lower_str(pu)
+        while (pu_norm.starts_with("@")) {
+            pu_norm = pu_norm[1..pu_norm.len()].clone()
+        }
+        let pk = "${pp}:${pu_norm}"
+        if (!seen.contains(pk)) {
+            let _ = seen.insert(pk)
+            out.push(GoViewerAccount { platform: pp, user_id: pu })
+        }
+    }
+    out
+}
+
+pub fn go_viewer_key(platform: str, id_or_name: str) -> str {
+    "${std.text.ascii_lower_str(platform.trim())}:${std.text.ascii_lower_str(id_or_name.trim())}"
+}
+
+// Complete exact mirror of Go pkg/config.Config (all 23 JSON top-level fields).
+@derive(std.Json, Eq, Show)
+pub struct GoConfig {
+    pub version: i64 = GO_CURRENT_VERSION
+    @std.Json(omit_empty)
+    pub ui_scale: str = "1.0"
+    pub window_width: i64 = GO_DEFAULT_WINDOW_WIDTH
+    pub window_height: i64 = GO_DEFAULT_WINDOW_HEIGHT
+    pub window_maximized: bool = false
+    pub tray: GoTrayConfig = GoTrayConfig {}
+    pub update: GoUpdateConfig = GoUpdateConfig {}
+    pub audio: GoAudioConfig = GoAudioConfig {}
+    pub tts: GoTTSConfig = GoTTSConfig {}
+    pub safety: GoSafetyConfig = GoSafetyConfig {}
+    pub queue: GoQueueConfig = GoQueueConfig {}
+    pub bots: GoBotConfig = GoBotConfig {}
+    pub logging: GoLoggingConfig = GoLoggingConfig {}
+    pub websocket: GoWebSocketConfig = GoWebSocketConfig {}
+    pub remote: GoRemoteConfig = GoRemoteConfig {}
+    pub translation: GoTranslationConfig = GoTranslationConfig {}
+    pub voice_detection: GoVoiceDetectionConfig = GoVoiceDetectionConfig {}
+    pub voice_subtitles: GoVoiceSubtitlesConfig = GoVoiceSubtitlesConfig {}
+    pub plugins: GoPluginsConfig = GoPluginsConfig {}
+    pub bot: GoBotAutomationConfig = GoBotAutomationConfig {}
+    pub global_chat_rules: GoGlobalChatRules = GoGlobalChatRules {}
+    pub viewers: Map<str, GoViewerConfig> = Map.new()
+    pub platforms: Map<str, GoPlatformConfig> = Map.new()
+}
+
+pub fn default_go_remote_config() -> GoRemoteConfig {
+    GoRemoteConfig {
+        enabled: false
+        offload_tts: true
+        tts_models: ["kokoro"]
+        offload_stt: true
+        offload_translate: true
+        fallback_to_local: true
+        translate_model: GO_DEFAULT_OLLAMA_MODEL.clone()
+    }
+}
+
+pub fn default_go_translation_providers() -> Vec<GoTranslationProviderEntry> {
+    [
+        GoTranslationProviderEntry { provider: "mymemory", enabled: true }
+        GoTranslationProviderEntry { provider: "google", enabled: false }
+        GoTranslationProviderEntry { provider: "deepl", enabled: false }
+        GoTranslationProviderEntry { provider: "libretranslate", enabled: false, endpoint_url: GO_DEFAULT_LIBRETRANSLATE_URL.clone() }
+        GoTranslationProviderEntry { provider: "ollama", enabled: false, endpoint_url: GO_DEFAULT_OLLAMA_URL.clone(), model: GO_DEFAULT_OLLAMA_MODEL.clone() }
+    ]
+}
+
+pub fn default_go_live_log_presets() -> Vec<GoLiveLogPreset> {
+    [
+        GoLiveLogPreset {
+            id: "default-latest-session"
+            name: "Latest Session"
+            session_mode: "latest"
+            hide_bots: true
+            show_summary: true
+            platform: "All Platforms"
+            event_type: "All Types"
+            outcome: "All Statuses"
+        }
+        GoLiveLogPreset {
+            id: "default-all-events"
+            name: "All Events"
+            session_mode: "all"
+            hide_bots: true
+            show_summary: true
+            platform: "All Platforms"
+            event_type: "All Types"
+            outcome: "All Statuses"
+        }
+    ]
+}
+
+pub fn default_go_platforms() -> Map<str, GoPlatformConfig> {
+    let platforms: Map<str, GoPlatformConfig> = Map.new()
+
+    let tw_notifs: Map<str, GoNotificationEventConfig> = Map.new()
+    tw_notifs.insert("follow", GoNotificationEventConfig { enabled: false, template: "{user} is now following!" })
+    tw_notifs.insert("sub", GoNotificationEventConfig { enabled: true, template: "{user} just subscribed!" })
+    tw_notifs.insert("resub", GoNotificationEventConfig { enabled: true, template: "{user} resubscribed for {months} months! {message}" })
+    tw_notifs.insert("gift_sub", GoNotificationEventConfig { enabled: true, template: "{user} gifted {count} subscriptions!", threshold: 1.0 })
+    tw_notifs.insert("sub_upgrade", GoNotificationEventConfig { enabled: true, template: "{user} upgraded their subscription! {message}" })
+    tw_notifs.insert("watch_streak", GoNotificationEventConfig { enabled: true, template: "{user} is on a {count} stream watch streak! {message}" })
+    tw_notifs.insert("cheer", GoNotificationEventConfig { enabled: true, template: "{user} cheered {bits} bits: {message}", threshold: 100.0 })
+    tw_notifs.insert("bits_badge_tier", GoNotificationEventConfig { enabled: true, template: "{user} unlocked the {amount} bits badge! {message}" })
+    tw_notifs.insert("raid", GoNotificationEventConfig { enabled: true, template: "{user} raided with {viewers} viewers!", threshold: 5.0 })
+    tw_notifs.insert("outgoing_raid", GoNotificationEventConfig { enabled: true, template: "Raiding {user} with {viewers} viewers!" })
+    tw_notifs.insert("redemption", GoNotificationEventConfig { enabled: true, template: "{user} redeemed {reward}: {message}" })
+    tw_notifs.insert("charity_donation", GoNotificationEventConfig { enabled: true, template: "{user} donated {amount} {currency} to {reward}! {message}" })
+    tw_notifs.insert("announcement", GoNotificationEventConfig { enabled: false, template: "Announcement from {user}: {message}" })
+    platforms.insert("twitch", GoPlatformConfig {
+        ever_enabled: true
+        read_rules: GoReadRules {
+            all_chat: true
+            prefix: "!tts"
+            ignore_prefixes: true
+            ignored_prefixes: ["!"]
+            roles: ["broadcaster", "mod", "vip", "subscriber"]
+        }
+        notifications: tw_notifs
+        overrides: GoPlatformOverrides {}
+    })
+
+    let yt_notifs: Map<str, GoNotificationEventConfig> = Map.new()
+    yt_notifs.insert("super_chat", GoNotificationEventConfig { enabled: true, template: "{user} sent {amount} {currency}! {message}" })
+    yt_notifs.insert("super_sticker", GoNotificationEventConfig { enabled: true, template: "{user} sent a {amount} {currency} super sticker!" })
+    yt_notifs.insert("gift", GoNotificationEventConfig { enabled: true, template: "{user} sent {gift}!" })
+    yt_notifs.insert("sub", GoNotificationEventConfig { enabled: true, template: "{user} just became a member!" })
+    yt_notifs.insert("resub", GoNotificationEventConfig { enabled: true, template: "{user} has been a member for {months} months! {message}" })
+    yt_notifs.insert("gift_sub", GoNotificationEventConfig { enabled: true, template: "{user} gifted {count} memberships!" })
+    yt_notifs.insert("gift_redemption", GoNotificationEventConfig { enabled: false, template: "{user} received a gift membership from {recipient}!" })
+    yt_notifs.insert("raid", GoNotificationEventConfig { enabled: true, template: "{user} raided with a live redirect!" })
+    yt_notifs.insert("charity_donation", GoNotificationEventConfig { enabled: true, template: "{user} donated {amount} {currency}! {message}" })
+    platforms.insert("youtube", GoPlatformConfig {
+        ever_enabled: true
+        read_rules: GoReadRules {
+            all_chat: true
+            prefix: "!tts"
+            ignore_prefixes: true
+            ignored_prefixes: ["!"]
+            roles: ["broadcaster", "mod", "vip", "subscriber"]
+        }
+        notifications: yt_notifs
+        overrides: GoPlatformOverrides {}
+    })
+
+    let tt_notifs: Map<str, GoNotificationEventConfig> = Map.new()
+    tt_notifs.insert("gift", GoNotificationEventConfig { enabled: true, template: "{user} sent {count} {gift}!" })
+    tt_notifs.insert("sub", GoNotificationEventConfig { enabled: true, template: "{user} became a Super Fan!" })
+    tt_notifs.insert("resub", GoNotificationEventConfig { enabled: true, template: "{user} has been a Super Fan for {months} months!" })
+    tt_notifs.insert("gift_sub", GoNotificationEventConfig { enabled: true, template: "{user} gifted {count} Super Fan memberships!", threshold: 1.0 })
+    tt_notifs.insert("follow", GoNotificationEventConfig { enabled: false, template: "{user} followed on TikTok!" })
+    tt_notifs.insert("share", GoNotificationEventConfig { enabled: false, template: "{user} shared the stream!" })
+    platforms.insert("tiktok", GoPlatformConfig {
+        ever_enabled: true
+        read_rules: GoReadRules {
+            all_chat: true
+            prefix: "!tts"
+            ignore_prefixes: true
+            ignored_prefixes: ["!"]
+            roles: ["broadcaster", "mod", "vip", "subscriber"]
+            min_fan_club_level: 1
+        }
+        notifications: tt_notifs
+        overrides: GoPlatformOverrides {}
+    })
+
+    let kk_notifs: Map<str, GoNotificationEventConfig> = Map.new()
+    kk_notifs.insert("follow", GoNotificationEventConfig { enabled: false, template: "{user} followed on Kick!" })
+    kk_notifs.insert("sub", GoNotificationEventConfig { enabled: true, template: "{user} just subscribed on Kick!" })
+    kk_notifs.insert("resub", GoNotificationEventConfig { enabled: true, template: "{user} resubscribed for {months} months!" })
+    kk_notifs.insert("gift_sub", GoNotificationEventConfig { enabled: true, template: "{user} gifted {count} subscriptions!", threshold: 1.0 })
+    kk_notifs.insert("raid", GoNotificationEventConfig { enabled: true, template: "{user} hosted with {viewers} viewers!", threshold: 1.0 })
+    kk_notifs.insert("gift", GoNotificationEventConfig { enabled: true, template: "{user} sent {count} {gift}: {message}", threshold: 1.0 })
+    kk_notifs.insert("redemption", GoNotificationEventConfig { enabled: true, template: "{user} redeemed {reward}: {message}" })
+    platforms.insert("kick", GoPlatformConfig {
+        ever_enabled: true
+        read_rules: GoReadRules {
+            all_chat: true
+            prefix: "!tts"
+            ignore_prefixes: true
+            ignored_prefixes: ["!"]
+            roles: ["broadcaster", "mod", "vip", "og", "subscriber"]
+        }
+        notifications: kk_notifs
+        overrides: GoPlatformOverrides {}
+    })
+
+    platforms
+}
+
+pub fn default_go_config() -> GoConfig {
+    GoConfig {
+        version: GO_CURRENT_VERSION
+        ui_scale: "1.0"
+        window_width: GO_DEFAULT_WINDOW_WIDTH
+        window_height: GO_DEFAULT_WINDOW_HEIGHT
+        window_maximized: false
+        tray: GoTrayConfig {
+            keep_in_tray_on_close: .Some(true)
+            start_minimized_to_tray: false
+        }
+        update: GoUpdateConfig {
+            check_on_startup: true
+        }
+        audio: GoAudioConfig {}
+        tts: GoTTSConfig {
+            enabled: true
+            output_mode: "always_on"
+            idle_timeout_seconds: GO_DEFAULT_IDLE_TIMEOUT_SECONDS
+            play_alert_when_disabled: true
+            alert_cooldown_ms: GO_DEFAULT_ALERT_COOLDOWN_MS
+            preset: "fast_lean"
+            enabled_models: ["supertonic"]
+            model_family: "supertonic"
+            num_threads: 4
+            use_gpu: false
+            max_clause_words: 12
+            idle_unload_minutes: 0
+        }
+        safety: GoSafetyConfig {}
+        queue: GoQueueConfig {}
+        bots: GoBotConfig {}
+        logging: GoLoggingConfig {
+            live_logs: default_go_live_log_presets()
+        }
+        websocket: GoWebSocketConfig {}
+        remote: default_go_remote_config()
+        translation: GoTranslationConfig {
+            providers: default_go_translation_providers()
+        }
+        voice_detection: GoVoiceDetectionConfig {}
+        voice_subtitles: GoVoiceSubtitlesConfig {
+            spoken_languages: ["en", "tl"]
+            target_languages: ["en", "tl", "ja"]
+        }
+        plugins: GoPluginsConfig {}
+        bot: default_go_bot_automation_config()
+        global_chat_rules: GoGlobalChatRules {
+            smart_gender_voices: true
+        }
+        viewers: Map.new()
+        platforms: default_go_platforms()
+    }
+}
+
+fn normalize_go_window_size(w: i64, h: i64) -> (i64, i64) {
+    let nw = if (w <= 0) {
+        GO_DEFAULT_WINDOW_WIDTH
+    } else if (w < GO_MIN_WINDOW_WIDTH) {
+        GO_MIN_WINDOW_WIDTH
+    } else if (w > GO_MAX_WINDOW_WIDTH) {
+        GO_MAX_WINDOW_WIDTH
+    } else {
+        w
+    }
+    let nh = if (h <= 0) {
+        GO_DEFAULT_WINDOW_HEIGHT
+    } else if (h < GO_MIN_WINDOW_HEIGHT) {
+        GO_MIN_WINDOW_HEIGHT
+    } else if (h > GO_MAX_WINDOW_HEIGHT) {
+        GO_MAX_WINDOW_HEIGHT
+    } else {
+        h
+    }
+    (nw, nh)
+}
+
+fn normalize_go_spatial_audio(mut s: GoSpatialAudioConfig) {
+    if (s.stage_width_deg != s.stage_width_deg || s.stage_width_deg <= 0.0f32) {
+        s.stage_width_deg = GO_DEFAULT_SPATIAL_STAGE_WIDTH_DEG
+    } else if (s.stage_width_deg < GO_MIN_SPATIAL_STAGE_WIDTH_DEG) {
+        s.stage_width_deg = GO_MIN_SPATIAL_STAGE_WIDTH_DEG
+    } else if (s.stage_width_deg > GO_MAX_SPATIAL_STAGE_WIDTH_DEG) {
+        s.stage_width_deg = GO_MAX_SPATIAL_STAGE_WIDTH_DEG
+    }
+    if (s.distance_m != s.distance_m || s.distance_m <= 0.0f32) {
+        s.distance_m = GO_DEFAULT_SPATIAL_DISTANCE_M
+    } else if (s.distance_m < GO_MIN_SPATIAL_DISTANCE_M) {
+        s.distance_m = GO_MIN_SPATIAL_DISTANCE_M
+    } else if (s.distance_m > GO_MAX_SPATIAL_DISTANCE_M) {
+        s.distance_m = GO_MAX_SPATIAL_DISTANCE_M
+    }
+    if (s.room_ambience != s.room_ambience) {
+        s.room_ambience = GO_DEFAULT_SPATIAL_ROOM_AMBIENCE
+    } else if (s.room_ambience < 0.0f32) {
+        s.room_ambience = 0.0f32
+    } else if (s.room_ambience > 1.0f32) {
+        s.room_ambience = 1.0f32
+    }
+}
+
+fn normalize_go_audio_outputs(outputs: [GoAudioOutputDef]) -> Vec<GoAudioOutputDef> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<GoAudioOutputDef> = []
+    let idx: u64 = 0
+    for raw in outputs {
+        idx += 1
+        let id = raw.id.trim()
+        let name = raw.name.trim()
+        let dev_id = raw.device_id.trim()
+        let dev_name = raw.device_name.trim()
+        if (id.is_empty() && name.is_empty()) {
+            continue
+        }
+        if (id.is_empty()) {
+            let cand = "out-${idx}"
+            let n: u64 = 1
+            while (seen.contains(std.text.ascii_lower_str(cand))) {
+                cand = "out-${idx}-${n}"
+                n += 1
+            }
+            id = cand
+        }
+        let low_id = std.text.ascii_lower_str(id)
+        if (seen.contains(low_id)) {
+            continue
+        }
+        let _ = seen.insert(low_id)
+        if (name.is_empty()) {
+            name = if (!dev_name.is_empty()) { dev_name.clone() } else { id.clone() }
+        }
+        let vol = if (raw.volume != raw.volume) {
+            1.0f32
+        } else if (raw.volume < 0.0f32) {
+            0.0f32
+        } else if (raw.volume > 1.0f32) {
+            1.0f32
+        } else {
+            raw.volume
+        }
+        out.push(GoAudioOutputDef {
+            id: id
+            name: name
+            device_id: dev_id
+            device_name: dev_name
+            volume: vol
+        })
+    }
+    out
+}
+
+fn normalize_go_mic_gate_mode(mode: str) -> str {
+    let m = std.text.ascii_lower_str(mode.trim())
+    match (m) {
+        "duck" | "duck_volume" | "attenuate" => "duck"
+        "pause" | "pause_speech" | "hold" => "pause"
+        _ => "off"
+    }
+}
+
+fn normalize_go_tts_output_mode(mode: str) -> str {
+    let m = std.text.ascii_lower_str(mode.trim())
+    match (m) {
+        "auto_idle" | "auto" | "idle" | "afk" => "auto_idle"
+        "always_off" | "off" | "disabled" | "muted" => "always_off"
+        _ => "always_on"
+    }
+}
+
+fn normalize_go_remote_tts_models(models: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for raw in models {
+        let fam = std.text.ascii_lower_str(raw.trim())
+        if (fam == "kokoro_intl") {
+            fam = "kokoro"
+        }
+        let valid = fam == "kokoro" || fam == "supertonic" ||
+            fam == "kitten_mini" || fam == "kitten_nano" || fam == "piper"
+        if (!valid || seen.contains(fam)) {
+            continue
+        }
+        let _ = seen.insert(fam.clone())
+        out.push(fam)
+    }
+    out
+}
+
+pub fn normalize_go_remote_config(mut r: GoRemoteConfig) {
+    r.endpoint_url = r.endpoint_url.trim()
+    r.auth_token = r.auth_token.trim()
+    r.translate_model = r.translate_model.trim()
+    if (!r.enabled && r.endpoint_url.is_empty() && r.auth_token.is_empty() &&
+        !r.offload_tts && r.tts_models.len() == 0 && !r.offload_stt &&
+        !r.offload_translate && !r.fallback_to_local && r.translate_model.is_empty()) {
+        r = default_go_remote_config()
+        return
+    }
+    r.tts_models = normalize_go_remote_tts_models(r.tts_models.view_of())
+    if (r.offload_tts && r.tts_models.len() == 0) {
+        r.tts_models = ["kokoro"]
+    }
+    if (r.translate_model.is_empty()) {
+        r.translate_model = GO_DEFAULT_OLLAMA_MODEL.clone()
+    }
+}
+
+fn normalize_go_translation_provider(p: str) -> str {
+    let m = std.text.ascii_lower_str(p.trim())
+    match (m) {
+        "google" | "google_cloud" => "google"
+        "deepl" => "deepl"
+        "libretranslate" | "libre" => "libretranslate"
+        "ollama" | "llm" | "openai" => "ollama"
+        "remote" => "remote"
+        _ => "mymemory"
+    }
+}
+
+fn normalize_go_translation_routing_mode(mode: str) -> str {
+    let m = std.text.ascii_lower_str(mode.trim())
+    match (m) {
+        "round_robin" | "rr" | "round-robin" | "roundrobin" => "round_robin"
+        _ => "priority"
+    }
+}
+
+fn normalize_go_translation_target_lang(lang: str) -> str {
+    let clean = std.text.ascii_lower_str(lang.trim())
+    match (clean) {
+        "en" | "es" | "fr" | "de" | "it" | "pt" | "ja" | "ko" | "zh" | "ru" | "hi" | "tl" => clean
+        _ => GO_DEFAULT_TRANSLATION_TARGET_LANG.clone()
+    }
+}
+
+fn normalize_go_translation_min_confidence(c: f64) -> f64 {
+    if (c != c || c <= 0.0) {
+        GO_DEFAULT_TRANSLATION_MIN_CONFIDENCE
+    } else if (c < 0.10) {
+        0.10
+    } else if (c > 0.99) {
+        0.99
+    } else {
+        c
+    }
+}
+
+fn is_untouched_default_providers(providers: [GoTranslationProviderEntry]) -> bool {
+    let defs = default_go_translation_providers()
+    if (providers.len() != defs.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < defs.len()) {
+        if (providers[i] != defs[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn normalize_go_translation_config(mut t: GoTranslationConfig) {
+    t.routing_mode = normalize_go_translation_routing_mode(t.routing_mode)
+    t.provider = normalize_go_translation_provider(t.provider)
+    t.target_lang = normalize_go_translation_target_lang(t.target_lang)
+    t.min_confidence = normalize_go_translation_min_confidence(t.min_confidence)
+    if (t.ignore_phrases.len() > 0) {
+        let out_ip: Vec<str> = []
+        let seen_ip: Set<str> = Set.new()
+        for raw in t.ignore_phrases {
+            let trimmed = raw.trim()
+            if (trimmed.is_empty()) {
+                continue
+            }
+            let key = std.text.ascii_lower_str(trimmed)
+            if (seen_ip.contains(key)) {
+                continue
+            }
+            let _ = seen_ip.insert(key)
+            out_ip.push(trimmed)
+        }
+        t.ignore_phrases = out_ip
+    }
+
+    let legacy_empty = t.providers.len() == 0 ||
+        (is_untouched_default_providers(t.providers.view_of()) && t.provider != "mymemory")
+    let out: Vec<GoTranslationProviderEntry> = []
+    let seen: Set<str> = Set.new()
+    if (legacy_empty) {
+        let lp = normalize_go_translation_provider(t.provider)
+        if (lp != "mymemory") {
+            let entry = GoTranslationProviderEntry {
+                provider: lp.clone()
+                enabled: true
+                api_key: t.api_key.trim()
+                endpoint_url: if (lp == "libretranslate" || lp == "ollama") { t.endpoint_url.trim() } else { "" }
+                model: if (lp == "ollama") { t.model.trim() } else { "" }
+            }
+            out.push(entry)
+            let _ = seen.insert(lp)
+        }
+        out.push(GoTranslationProviderEntry {
+            provider: "mymemory"
+            enabled: true
+            contact_email: t.contact_email.trim()
+        })
+        let _ = seen.insert("mymemory")
+    } else {
+        for entry in t.providers {
+            let p = normalize_go_translation_provider(entry.provider)
+            if (seen.contains(p)) {
+                continue
+            }
+            let _ = seen.insert(p.clone())
+            let cp = entry.clone()
+            cp.provider = p
+            out.push(cp)
+        }
+    }
+    for def in default_go_translation_providers() {
+        if (!seen.contains(def.provider)) {
+            let _ = seen.insert(def.provider.clone())
+            out.push(def.clone())
+        }
+    }
+    let i: u64 = 0
+    while (i < out.len()) {
+        let entry = out[i].clone()
+        if (entry.provider == "mymemory") {
+            if (entry.contact_email.trim().is_empty() && !t.contact_email.trim().is_empty()) {
+                entry.contact_email = t.contact_email.trim()
+            }
+        } else if (entry.provider == "libretranslate") {
+            if (entry.endpoint_url.trim().is_empty()) {
+                entry.endpoint_url = GO_DEFAULT_LIBRETRANSLATE_URL.clone()
+            }
+        } else if (entry.provider == "ollama") {
+            if (entry.endpoint_url.trim().is_empty()) {
+                entry.endpoint_url = GO_DEFAULT_OLLAMA_URL.clone()
+            }
+            if (entry.model.trim().is_empty()) {
+                entry.model = GO_DEFAULT_OLLAMA_MODEL.clone()
+            }
+        }
+        out[i] = entry
+        i += 1
+    }
+    t.providers = out
+    for p in t.providers {
+        if (p.enabled) {
+            t.provider = p.provider.clone()
+            break
+        }
+    }
+}
+
+fn normalize_go_voice_detection(mut vd: GoVoiceDetectionConfig) {
+    vd.wake_word = vd.wake_word.trim()
+    if (vd.wake_window_sec != 0) {
+        vd.wake_window_sec = vd.effective_wake_window_sec()
+    }
+    vd.response_voice_id = vd.response_voice_id.trim()
+    vd.response_output_id = vd.response_output_id.trim()
+    if (vd.response_speed != vd.response_speed || vd.response_speed < 0.0f32) {
+        vd.response_speed = 0.0f32
+    } else if (vd.response_speed > 0.0f32 && vd.response_speed < 0.5f32) {
+        vd.response_speed = 0.5f32
+    } else if (vd.response_speed > 2.0f32) {
+        vd.response_speed = 2.0f32
+    }
+    vd.response_pitch = clamp_pitch_semitones(vd.response_pitch)
+}
+
+fn normalize_go_subtitle_lang(raw: str) -> str {
+    let clean = std.text.ascii_lower_str(raw.trim())
+    while (clean.starts_with("<") || clean.starts_with(">") || clean.starts_with("|")) {
+        clean = clean[1..clean.len()].clone()
+    }
+    while (clean.ends_with("<") || clean.ends_with(">") || clean.ends_with("|")) {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    let dash = clean.find("-") catch { NotFound => clean.len() }
+    let under = clean.find("_") catch { NotFound => clean.len() }
+    let cut = if (dash < under) { dash } else { under }
+    if (cut > 0 && cut < clean.len()) {
+        clean = clean[0..cut].clone()
+    }
+    match (clean) {
+        "iw" => "he"
+        "fil" | "tgl" | "tagalog" | "filipino" | "philipino" | "philippino" => "tl"
+        _ => clean.clone()
+    }
+}
+
+fn normalize_go_subtitle_model(model: str) -> str {
+    let m = std.text.ascii_lower_str(model.trim())
+    match (m) {
+        "whisper_tiny" | "tiny" => "whisper_tiny"
+        "whisper_base" | "base" => "whisper_base"
+        "whisper_small" | "small" => "whisper_small"
+        "whisper_turbo" | "turbo" | "large-v3-turbo" | "whisper-large-v3-turbo" => "whisper_turbo"
+        _ => GO_DEFAULT_VOICE_SUBTITLE_MODEL.clone()
+    }
+}
+
+fn normalize_go_subtitle_compute_device(dev: str) -> str {
+    let trimmed = dev.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    match (lower) {
+        "" | "auto" | "default" => "auto"
+        "igpu" | "integrated" => "igpu"
+        "dgpu" | "discrete" | "gpu" => "dgpu"
+        "cpu" | "off" | "none" | "cpu_only" => "cpu"
+        _ => {
+            if (lower.starts_with("vulkan:")) {
+                let spec = trimmed[7..trimmed.len()].trim()
+                if (!spec.is_empty()) {
+                    return "vulkan:${spec}"
+                }
+            }
+            "auto"
+        }
+    }
+}
+
+fn normalize_go_subtitle_partial_mode(mode: str) -> str {
+    let m = std.text.ascii_lower_str(mode.trim())
+    match (m) {
+        "off" | "none" | "hidden" | "disabled" => "off"
+        "blocks" | "block" | "redact" | "redacted" | "bars" => "blocks"
+        "garbled" | "garble" | "scramble" | "scrambled" | "cipher" | "decode" => "garbled"
+        "confirmed" | "stable" | "hide_tail" | "progressive" => "confirmed"
+        "italic" | "italics" | "text" | "live" => "italic"
+        _ => ""
+    }
+}
+
+pub fn normalize_go_voice_subtitles(mut vs: GoVoiceSubtitlesConfig) {
+    vs.model_family = normalize_go_subtitle_model(vs.model_family)
+    let raw_dev = vs.compute_device.trim()
+    if (!vs.use_gpu && std.text.ascii_lower_str(raw_dev) == "auto") {
+        vs.compute_device = "cpu"
+        vs.use_gpu = false
+    } else {
+        vs.compute_device = normalize_go_subtitle_compute_device(raw_dev)
+        vs.use_gpu = vs.compute_device != "cpu"
+    }
+    if (vs.num_threads < 0) {
+        vs.num_threads = 0
+    } else if (vs.num_threads > 16) {
+        vs.num_threads = 16
+    }
+    if (vs.vad_threshold != vs.vad_threshold || vs.vad_threshold <= 0.05f32 || vs.vad_threshold >= 0.99f32) {
+        vs.vad_threshold = GO_DEFAULT_VOICE_SUBTITLE_VAD_THRESH
+    }
+    if (vs.min_silence_ms <= 0) {
+        vs.min_silence_ms = GO_DEFAULT_VOICE_SUBTITLE_MIN_SILENCE
+    } else if (vs.min_silence_ms < 150) {
+        vs.min_silence_ms = 150
+    } else if (vs.min_silence_ms > 3000) {
+        vs.min_silence_ms = 3000
+    }
+    if (vs.max_speech_seconds <= 0) {
+        vs.max_speech_seconds = GO_DEFAULT_VOICE_SUBTITLE_MAX_SPEECH
+    } else if (vs.max_speech_seconds < 3) {
+        vs.max_speech_seconds = 3
+    } else if (vs.max_speech_seconds > 30) {
+        vs.max_speech_seconds = 30
+    }
+    if (vs.partial_interval_ms <= 0) {
+        vs.partial_interval_ms = GO_DEFAULT_VOICE_SUBTITLE_PARTIAL_MS
+    } else if (vs.partial_interval_ms < 350) {
+        vs.partial_interval_ms = 350
+    } else if (vs.partial_interval_ms > 3000) {
+        vs.partial_interval_ms = 3000
+    }
+    if (vs.idle_unload_minutes < 0) {
+        vs.idle_unload_minutes = 0
+    }
+    if (!vs.partial_mode.trim().is_empty()) {
+        let pm = normalize_go_subtitle_partial_mode(vs.partial_mode)
+        vs.partial_mode = if (pm.is_empty()) { "italic" } else { pm }
+    }
+    let spoken: Vec<str> = []
+    let seen_spoken: Set<str> = Set.new()
+    for raw in vs.spoken_languages {
+        let c = normalize_go_subtitle_lang(raw)
+        let ok = c == "en" || c == "tl" || c == "ja" || c == "es" || c == "fr" ||
+            c == "de" || c == "it" || c == "pt" || c == "ko" || c == "zh" ||
+            c == "ru" || c == "hi" || c == "id" || c == "vi" || c == "th" ||
+            c == "ar" || c == "nl" || c == "pl" || c == "tr" || c == "uk"
+        if (ok && !seen_spoken.contains(c)) {
+            let _ = seen_spoken.insert(c.clone())
+            spoken.push(c)
+        }
+    }
+    if (spoken.len() == 0) {
+        spoken = ["en", "tl"]
+    }
+    vs.spoken_languages = spoken
+
+    let targets: Vec<str> = []
+    let seen_targets: Set<str> = Set.new()
+    for raw in vs.target_languages {
+        let c = normalize_go_subtitle_lang(raw)
+        let ok = c == "en" || c == "es" || c == "fr" || c == "de" || c == "it" ||
+            c == "pt" || c == "ja" || c == "ko" || c == "zh" || c == "ru" ||
+            c == "hi" || c == "tl"
+        if (ok && !seen_targets.contains(c)) {
+            let _ = seen_targets.insert(c.clone())
+            targets.push(c)
+        }
+    }
+    if (targets.len() == 0) {
+        targets = ["en", "tl", "ja"]
+    }
+    vs.target_languages = targets
+
+    vs.overlay_position = if (std.text.ascii_lower_str(vs.overlay_position.trim()) == "top") { "top" } else { "bottom" }
+    vs.overlay_align = if (std.text.ascii_lower_str(vs.overlay_align.trim()) == "left") { "left" } else { "center" }
+    if (vs.overlay_fade_seconds == 0) {
+        vs.overlay_fade_seconds = GO_DEFAULT_VOICE_SUBTITLE_FADE_SECONDS
+    } else if (vs.overlay_fade_seconds < 0) {
+        vs.overlay_fade_seconds = -1
+    } else if (vs.overlay_fade_seconds > 120) {
+        vs.overlay_fade_seconds = 120
+    }
+    if (vs.overlay_scale <= 0) {
+        vs.overlay_scale = GO_DEFAULT_VOICE_SUBTITLE_SCALE
+    } else if (vs.overlay_scale < 50) {
+        vs.overlay_scale = 50
+    } else if (vs.overlay_scale > 300) {
+        vs.overlay_scale = 300
+    }
+    if (vs.overlay_max_lines == 0) {
+        vs.overlay_max_lines = GO_DEFAULT_VOICE_SUBTITLE_MAX_LINES
+    } else if (vs.overlay_max_lines < 0) {
+        vs.overlay_max_lines = -1
+    } else if (vs.overlay_max_lines > 12) {
+        vs.overlay_max_lines = 12
+    }
+    vs.obs_mute_sync_input = vs.obs_mute_sync_input.trim()
+}
+
+fn voice_family_from_id(voice_id: str) -> str {
+    let id = std.text.ascii_lower_str(voice_id.trim())
+    if (id.is_empty()) {
+        return ""
+    }
+    let colon = id.find(":") catch { NotFound => id.len() }
+    if (colon < id.len()) {
+        let prefix = id[0..colon]
+        match (prefix) {
+            "supertonic" | "kokoro" | "kokoro_intl" | "kitten_mini" | "kitten_nano" | "piper" => return prefix.clone()
+            "kokoro_blend" => return "kokoro"
+            "supertonic_blend" => return "supertonic"
+            _ => ()
+        }
+    }
+    let raw = if (id.starts_with("kokoro:")) { id[7..id.len()].clone() } else { id.clone() }
+    if (raw.len() >= 3 && raw.byte(2) == '_') {
+        let p2 = raw[0..2]
+        match (p2) {
+            "ef" | "em" | "ff" | "hf" | "hm" | "if" | "im" | "jf" | "jm" | "pf" | "pm" | "zf" | "zm" => return "kokoro_intl"
+            _ => ()
+        }
+    }
+    "kokoro"
+}
+
+fn normalize_ignore_mentions_mode_go(mode: str) -> str {
+    let m = std.text.ascii_lower_str(mode.trim())
+    match (m) {
+        "replies_and_leading" | "replies" | "leading" => "replies_and_leading"
+        "all" | "any" => "all"
+        _ => "off"
+    }
+}
+
+fn normalize_preset_scroll_direction_go(raw: str) -> str {
+    let m = std.text.ascii_lower_str(raw.trim())
+    match (m) {
+        "up" => "up"
+        "down" => "down"
+        _ => ""
+    }
+}
+
+fn normalize_preset_summary_position_go(raw: str) -> str {
+    let m = std.text.ascii_lower_str(raw.trim())
+    match (m) {
+        "top" => "top"
+        "bottom" => "bottom"
+        _ => ""
+    }
+}
+
+fn normalize_preset_group_messages_go(raw: str) -> str {
+    let m = std.text.ascii_lower_str(raw.trim())
+    match (m) {
+        "on" | "true" | "1" | "yes" => "on"
+        "off" | "false" | "0" | "no" => "off"
+        _ => ""
+    }
+}
+
+fn normalize_go_chat_overlay_fade_seconds(sec: i64) -> i64 {
+    if (sec <= 0) {
+        0
+    } else if (sec > 3600) {
+        3600
+    } else {
+        sec
+    }
+}
+
+fn sanitize_blend_slug(s: str) -> str {
+    let low = std.text.ascii_lower_str(s.trim())
+    if (low.is_empty()) {
+        return ""
+    }
+    let out = ""
+    let last_under = false
+    let i: u64 = 0
+    while (i < low.len()) {
+        let b = low.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if (is_alnum) {
+            out.push(low[i..i + 1])
+            last_under = false
+            i += 1
+        } else {
+            let next = low.floor_char_boundary(i + 1)
+            let end = if (next <= i) {
+                let j = i + 1
+                while (j < low.len() && !low.is_char_boundary(j)) {
+                    j += 1
+                }
+                j
+            } else {
+                next
+            }
+            if (!last_under && !out.is_empty()) {
+                out.push("_")
+                last_under = true
+            }
+            i = end
+        }
+    }
+    while (out.starts_with("_")) {
+        out = out[1..out.len()].clone()
+    }
+    while (out.ends_with("_")) {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+fn normalize_go_custom_voice_blends(blends: [GoCustomVoiceBlend]) -> Vec<GoCustomVoiceBlend> {
+    if (blends.len() == 0) {
+        return []
+    }
+    let out: Vec<GoCustomVoiceBlend> = []
+    let seen: Set<str> = Set.new()
+    for raw in blends {
+        if (out.len() >= GO_MAX_CUSTOM_VOICE_BLENDS) {
+            break
+        }
+        let fam_raw = std.text.ascii_lower_str(raw.family.trim())
+        let fam = match (fam_raw) {
+            "kokoro" | "kokoro_intl" => "kokoro"
+            "supertonic" => "supertonic"
+            _ => continue
+        }
+        let voice_a = raw.voice_a.trim()
+        let voice_b = raw.voice_b.trim()
+        if (voice_a.is_empty() || voice_b.is_empty()) {
+            continue
+        }
+        let name = raw.name.trim()
+        if (name.is_empty()) {
+            name = "Custom Voice"
+        }
+        let prefix = if (fam == "supertonic") { "supertonic_blend:" } else { "kokoro_blend:" }
+        let raw_id = std.text.ascii_lower_str(raw.id.trim())
+        let slug = if (raw_id.starts_with(prefix)) {
+            sanitize_blend_slug(raw_id[prefix.len()..raw_id.len()])
+        } else {
+            sanitize_blend_slug(name)
+        }
+        if (slug.is_empty() || slug == "__preview__") {
+            slug = "custom_voice"
+        }
+        let cand_id = "${prefix}${slug}"
+        if (seen.contains(cand_id)) {
+            let n: u64 = 2
+            while (seen.contains("${prefix}${slug}_${n}")) {
+                n += 1
+            }
+            cand_id = "${prefix}${slug}_${n}"
+        }
+        let _ = seen.insert(cand_id.clone())
+        let w = if (raw.weight_b != raw.weight_b) {
+            0.5f32
+        } else if (raw.weight_b < 0.0f32) {
+            0.0f32
+        } else if (raw.weight_b > 1.0f32) {
+            1.0f32
+        } else {
+            raw.weight_b
+        }
+        let g = std.text.ascii_lower_str(raw.gender.trim())
+        let gender = match (g) {
+            "f" | "m" | "n" => g
+            _ => ""
+        }
+        out.push(GoCustomVoiceBlend {
+            id: cand_id
+            name: name
+            family: fam
+            voice_a: voice_a
+            voice_b: voice_b
+            weight_b: w
+            gender: gender
+            pitch: clamp_pitch_semitones(raw.pitch)
+        })
+    }
+    out
+}
+
+fn ensure_go_voice_family(voice_id: str, mut enabled_set: Set<str>, mut enabled_models: Vec<str>) {
+    let fam = voice_family_from_id(voice_id)
+    if (!fam.is_empty() && !enabled_set.contains(fam)) {
+        let _ = enabled_set.insert(fam.clone())
+        enabled_models.push(fam)
+    }
+}
+
+// Mirrors Go pkg/config.migrate(cfg) so decoded configs normalize identically to Go.
+pub fn normalize_go_config(mut cfg: GoConfig) {
+    cfg.version = GO_CURRENT_VERSION
+
+    if (cfg.tts.enabled_models.len() == 0) {
+        let fam = std.text.ascii_lower_str(cfg.tts.model_family.trim())
+        cfg.tts.enabled_models = [if (fam.is_empty()) { "kokoro" } else { fam }]
+    }
+    cfg.tts.custom_blends = normalize_go_custom_voice_blends(cfg.tts.custom_blends.view_of())
+    if (cfg.global_chat_rules.auto_blend_count < 0) {
+        cfg.global_chat_rules.auto_blend_count = 0
+    } else if (cfg.global_chat_rules.auto_blend_count > GO_MAX_AUTO_BLEND_COUNT) {
+        cfg.global_chat_rules.auto_blend_count = GO_MAX_AUTO_BLEND_COUNT
+    }
+
+    // Ensure voice families referenced by assigned voices are enabled
+    let enabled_set: Set<str> = Set.new()
+    for m in cfg.tts.enabled_models {
+        let low = std.text.ascii_lower_str(m.trim())
+        if (!low.is_empty()) {
+            let _ = enabled_set.insert(low)
+        }
+    }
+    ensure_go_voice_family(cfg.global_chat_rules.default_voice, mut enabled_set, mut cfg.tts.enabled_models)
+    cfg.viewers.for_each { _, v =>
+        if (!v.ignored) {
+            ensure_go_voice_family(v.voice, mut enabled_set, mut cfg.tts.enabled_models)
+        }
+    }
+    cfg.platforms.for_each { _, p =>
+        let vm = std.text.ascii_lower_str(p.overrides.voice_override_mode.trim())
+        if (p.overrides.override_rules || vm == "custom") {
+            ensure_go_voice_family(p.overrides.default_voice, mut enabled_set, mut cfg.tts.enabled_models)
+        }
+        p.notifications.for_each { _, n =>
+            if (n.enabled) {
+                ensure_go_voice_family(n.voice, mut enabled_set, mut cfg.tts.enabled_models)
+            }
+        }
+    }
+
+    if (cfg.tts.preset.is_empty()) {
+        if (cfg.tts.use_gpu || cfg.tts.enabled_models.len() > 1) {
+            cfg.tts.preset = "custom"
+        } else if (cfg.tts.enabled_models.len() == 1 && cfg.tts.enabled_models[0] == "supertonic") {
+            cfg.tts.preset = "fast_lean"
+        } else {
+            cfg.tts.preset = "balanced"
+        }
+    }
+    if (cfg.tts.max_clause_words <= 0) {
+        cfg.tts.max_clause_words = 12
+    }
+    cfg.tts.output_mode = normalize_go_tts_output_mode(cfg.tts.output_mode)
+    if (cfg.tts.idle_timeout_seconds <= 0) {
+        cfg.tts.idle_timeout_seconds = GO_DEFAULT_IDLE_TIMEOUT_SECONDS
+    }
+    if (cfg.tts.alert_cooldown_ms <= 0) {
+        cfg.tts.alert_cooldown_ms = GO_DEFAULT_ALERT_COOLDOWN_MS
+        cfg.tts.play_alert_when_disabled = true
+    }
+
+    cfg.audio.outputs = normalize_go_audio_outputs(cfg.audio.outputs.view_of())
+    normalize_go_spatial_audio(mut cfg.audio.spatial_audio)
+    cfg.audio.mic_gate_mode = normalize_go_mic_gate_mode(cfg.audio.mic_gate_mode)
+    if (cfg.audio.mic_threshold_db == 0.0f32 || cfg.audio.mic_threshold_db < -58.0f32 || cfg.audio.mic_threshold_db > -5.0f32) {
+        cfg.audio.mic_threshold_db = GO_DEFAULT_MIC_THRESHOLD_DB
+    }
+    if (cfg.audio.mic_duck_level <= 0.0f32 || cfg.audio.mic_duck_level > 1.0f32) {
+        cfg.audio.mic_duck_level = GO_DEFAULT_MIC_DUCK_LEVEL
+    }
+    if (cfg.audio.mic_release_ms <= 0) {
+        cfg.audio.mic_release_ms = GO_DEFAULT_MIC_RELEASE_MS
+    }
+    if (!cfg.audio.obs_mic_mute_sync_enabled && cfg.voice_subtitles.obs_mute_sync_enabled) {
+        cfg.audio.obs_mic_mute_sync_enabled = true
+    }
+    if (cfg.audio.obs_mic_mute_sync_input.trim().is_empty() && !cfg.voice_subtitles.obs_mute_sync_input.trim().is_empty()) {
+        cfg.audio.obs_mic_mute_sync_input = cfg.voice_subtitles.obs_mute_sync_input.trim()
+    }
+    cfg.audio.obs_mic_mute_sync_input = cfg.audio.obs_mic_mute_sync_input.trim()
+    cfg.voice_subtitles.obs_mute_sync_enabled = false
+    cfg.voice_subtitles.obs_mute_sync_input = ""
+
+    if (cfg.safety.mode_toggle_hotkey.trim().is_empty()) {
+        cfg.safety.mode_toggle_hotkey = GO_DEFAULT_MODE_TOGGLE_HOTKEY.clone()
+    }
+
+    let ws_host = cfg.websocket.host.trim()
+    cfg.websocket.host = if (ws_host.is_empty()) { DEFAULT_WEBSOCKET_HOST.clone() } else { ws_host }
+    cfg.websocket.overlay_host = cfg.websocket.overlay_host.trim()
+    cfg.websocket.port = normalize_websocket_port(cfg.websocket.port)
+    cfg.websocket.chat_overlay_fade_seconds = normalize_go_chat_overlay_fade_seconds(cfg.websocket.chat_overlay_fade_seconds)
+    if (!cfg.websocket.chat_overlay_summary_position.trim().is_empty()) {
+        let sp = std.text.ascii_lower_str(cfg.websocket.chat_overlay_summary_position.trim())
+        cfg.websocket.chat_overlay_summary_position = if (sp == "top") { "top" } else { "bottom" }
+    }
+    if (!cfg.websocket.chat_overlay_scroll_direction.trim().is_empty()) {
+        let sd = std.text.ascii_lower_str(cfg.websocket.chat_overlay_scroll_direction.trim())
+        cfg.websocket.chat_overlay_scroll_direction = if (sd == "down") { "down" } else { "up" }
+    }
+    if (!cfg.websocket.chat_overlay_tiktok_likes_mode.trim().is_empty()) {
+        cfg.websocket.chat_overlay_tiktok_likes_mode = normalize_tiktok_likes_mode(cfg.websocket.chat_overlay_tiktok_likes_mode)
+    }
+
+    if (cfg.ui_scale.trim().is_empty()) {
+        cfg.ui_scale = "1.0"
+    }
+    let (ww, wh) = normalize_go_window_size(cfg.window_width, cfg.window_height)
+    cfg.window_width = ww
+    cfg.window_height = wh
+
+    if (cfg.logging.backend.trim().is_empty()) {
+        cfg.logging.backend = "sqlite"
+    }
+    if (cfg.logging.chat_retention_days < 0) {
+        cfg.logging.chat_retention_days = 0
+    }
+    if (cfg.logging.event_retention_days < 0) {
+        cfg.logging.event_retention_days = 0
+    }
+    if (cfg.logging.chat_scale <= 0) {
+        cfg.logging.chat_scale = 100
+    } else if (cfg.logging.chat_scale < 50) {
+        cfg.logging.chat_scale = 50
+    } else if (cfg.logging.chat_scale > 300) {
+        cfg.logging.chat_scale = 300
+    }
+    if (!cfg.logging.chat_scroll_direction.trim().is_empty()) {
+        let d = std.text.ascii_lower_str(cfg.logging.chat_scroll_direction.trim())
+        cfg.logging.chat_scroll_direction = if (d == "up") { "up" } else { "down" }
+    }
+    if (!cfg.logging.summary_position.trim().is_empty()) {
+        let s = std.text.ascii_lower_str(cfg.logging.summary_position.trim())
+        cfg.logging.summary_position = if (s == "bottom") { "bottom" } else { "top" }
+    }
+    if (cfg.logging.live_logs.len() == 0) {
+        cfg.logging.live_logs = default_go_live_log_presets()
+    }
+    let li: u64 = 0
+    while (li < cfg.logging.live_logs.len()) {
+        let pr = cfg.logging.live_logs[li].clone()
+        if (pr.chat_scale < 0) {
+            pr.chat_scale = 0
+        } else if (pr.chat_scale > 0 && pr.chat_scale < 50) {
+            pr.chat_scale = 50
+        } else if (pr.chat_scale > 300) {
+            pr.chat_scale = 300
+        }
+        pr.scroll_direction = normalize_preset_scroll_direction_go(pr.scroll_direction)
+        pr.summary_position = normalize_preset_summary_position_go(pr.summary_position)
+        pr.group_messages = normalize_preset_group_messages_go(pr.group_messages)
+        cfg.logging.live_logs[li] = pr
+        li += 1
+    }
+
+    // Normalize viewer keys and populate multi-platform accounts slice
+    if (cfg.viewers.len() > 0) {
+        let norm_viewers: Map<str, GoViewerConfig> = Map.new()
+        cfg.viewers.for_each { k, v =>
+            let nv = v.clone()
+            let accs = nv.effective_accounts()
+            nv.accounts = accs
+            if (nv.accounts.len() > 0 && nv.user_id.is_empty()) {
+                nv.platform = nv.accounts[0].platform.clone()
+                nv.user_id = nv.accounts[0].user_id.clone()
+            }
+            nv.pitch = clamp_pitch_semitones(nv.pitch)
+            let key = go_viewer_key(nv.platform, nv.user_id)
+            if (key == ":" || nv.user_id.is_empty()) {
+                key = std.text.ascii_lower_str(k)
+            }
+            norm_viewers.insert(key, nv)
+        }
+        cfg.viewers = norm_viewers
+    }
+
+    // Backfill default platforms & notification events
+    let def_platforms = default_go_platforms()
+    if (cfg.platforms.len() == 0) {
+        cfg.platforms = def_platforms
+    } else {
+        def_platforms.for_each { plat_key, def_plat =>
+            if (cfg.platforms.get_view(plat_key) is .Some(existing_v)) {
+                let p = existing_v.to_owned()
+                def_plat.notifications.for_each { ev_key, def_notif =>
+                    if (p.notifications.get_view(ev_key) is .Some(ev_v)) {
+                        let existing = ev_v.to_owned()
+                        if ((ev_key == "follow" || ev_key == "gift_sub") && existing.template == "{user}: {message}") {
+                            existing.template = def_notif.template.clone()
+                            if (ev_key == "follow") {
+                                existing.enabled = def_notif.enabled
+                            }
+                            p.notifications.insert(ev_key.clone(), existing)
+                        }
+                    } else {
+                        p.notifications.insert(ev_key.clone(), def_notif.clone())
+                    }
+                }
+                if (p.overrides.max_duplicate_words == 0) {
+                    p.overrides.max_duplicate_words = 2
+                }
+                if (p.overrides.coalesce_consecutive_seconds == 0) {
+                    p.overrides.coalesce_consecutive_seconds = GO_DEFAULT_COALESCE_CONSECUTIVE_SECONDS
+                }
+                p.overrides.ignore_mentions_mode = normalize_ignore_mentions_mode_go(p.overrides.ignore_mentions_mode)
+                if (p.overrides.override_rules) {
+                    if (p.overrides.speak_names_mode.is_empty()) {
+                        p.overrides.speak_names_mode = if (p.overrides.speak_names) { "on" } else { "off" }
+                    }
+                    if (p.overrides.naturalize_names_mode.is_empty()) {
+                        p.overrides.naturalize_names_mode = if (p.overrides.naturalize_names) { "on" } else { "off" }
+                    }
+                    if (p.overrides.coalesce_consecutive_mode.is_empty() && p.overrides.coalesce_consecutive_seconds != GO_DEFAULT_COALESCE_CONSECUTIVE_SECONDS) {
+                        p.overrides.coalesce_consecutive_mode = if (p.overrides.coalesce_consecutive_seconds < 0) { "off" } else { "${p.overrides.coalesce_consecutive_seconds}" }
+                    }
+                    if (p.overrides.speak_emotes_mode.is_empty()) {
+                        p.overrides.speak_emotes_mode = if (p.overrides.speak_emotes) { "on" } else { "off" }
+                    }
+                    if (p.overrides.deduplicate_emotes_mode.is_empty()) {
+                        p.overrides.deduplicate_emotes_mode = if (p.overrides.deduplicate_emotes) { "on" } else { "off" }
+                    }
+                    if (p.overrides.max_duplicate_words_mode.is_empty()) {
+                        p.overrides.max_duplicate_words_mode = if (p.overrides.max_duplicate_words < 0) { "off" } else { "${p.overrides.max_duplicate_words}" }
+                    }
+                    if (p.overrides.speak_platform_name_mode.is_empty()) {
+                        p.overrides.speak_platform_name_mode = if (p.overrides.speak_platform_name) { "on" } else { "off" }
+                    }
+                    if (p.overrides.ignore_mentions_override.is_empty()) {
+                        p.overrides.ignore_mentions_override = p.overrides.ignore_mentions_mode.clone()
+                    }
+                    if (p.overrides.allow_broadcaster_mentions_mode.is_empty()) {
+                        p.overrides.allow_broadcaster_mentions_mode = if (p.overrides.allow_broadcaster_mentions) { "on" } else { "off" }
+                    }
+                    if (p.overrides.play_alert_on_ignored_mention_mode.is_empty()) {
+                        p.overrides.play_alert_on_ignored_mention_mode = if (p.overrides.play_alert_on_ignored_mention) { "on" } else { "off" }
+                    }
+                    if (p.overrides.voice_override_mode.is_empty() &&
+                        (!p.overrides.default_voice.trim().is_empty() ||
+                            (p.overrides.default_speed > 0.0f32 && p.overrides.default_speed != 1.0f32) ||
+                            clamp_pitch_semitones(p.overrides.default_pitch) != 0.0f32)) {
+                        p.overrides.voice_override_mode = "custom"
+                    }
+                    // Preserve override_rules as loaded from disk: Go v2 Load() only migrates
+                    // empty *_mode fields in memory and does not rewrite v2 config files.
+                }
+                p.overrides.default_pitch = clamp_pitch_semitones(p.overrides.default_pitch)
+                let norm_notifs: Map<str, GoNotificationEventConfig> = Map.new()
+                p.notifications.for_each { nk, nv =>
+                    let cp = nv.clone()
+                    cp.pitch = clamp_pitch_semitones(cp.pitch)
+                    norm_notifs.insert(nk.clone(), cp)
+                }
+                p.notifications = norm_notifs
+                cfg.platforms.insert(plat_key.clone(), p)
+            } else {
+                cfg.platforms.insert(plat_key.clone(), def_plat.clone())
+            }
+        }
+    }
+
+    cfg.global_chat_rules.default_pitch = clamp_pitch_semitones(cfg.global_chat_rules.default_pitch)
+    if (cfg.global_chat_rules.max_duplicate_words == 0) {
+        cfg.global_chat_rules.max_duplicate_words = 2
+    }
+    if (cfg.global_chat_rules.coalesce_consecutive_seconds == 0) {
+        cfg.global_chat_rules.coalesce_consecutive_seconds = GO_DEFAULT_COALESCE_CONSECUTIVE_SECONDS
+    }
+    if (cfg.global_chat_rules.deduplicate_copypasta_window_seconds == 0) {
+        cfg.global_chat_rules.deduplicate_copypasta_window_seconds = GO_DEFAULT_COPYPASTA_WINDOW_SECONDS
+    }
+    cfg.global_chat_rules.ignore_mentions_mode = normalize_ignore_mentions_mode_go(cfg.global_chat_rules.ignore_mentions_mode)
+
+    normalize_go_translation_config(mut cfg.translation)
+    normalize_go_remote_config(mut cfg.remote)
+    normalize_go_voice_detection(mut cfg.voice_detection)
+    normalize_go_voice_subtitles(mut cfg.voice_subtitles)
+    normalize_go_bot_automation_config(mut cfg.bot)
+}

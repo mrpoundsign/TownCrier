@@ -7,22 +7,87 @@ namespace tc_secrets
 // 16 KiB max secret size, in-memory positive/negative read cache, and a
 // memory-only guard for isolated unit testing.
 
-pub const KEY_TWITCH_OAUTH: str = "twitch_oauth"
+// Canonical Go-compatible keyring keys matching pkg/platform/*/oauth.go,
+// pkg/config/config.go, pkg/config/bot.go, and internal/app/session.go.
+pub const KEY_TWITCH_OAUTH: str = "twitch_access_token"
 pub const KEY_TWITCH_REFRESH: str = "twitch_refresh_token"
+pub const KEY_TWITCH_TOKEN_EXPIRY: str = "twitch_token_expiry"
 pub const KEY_TWITCH_USER_ID: str = "twitch_user_id"
 pub const KEY_TWITCH_USER_LOGIN: str = "twitch_user_login"
-pub const KEY_TWITCH_BOT_OAUTH: str = "twitch_bot_oauth"
+pub const KEY_TWITCH_DISPLAY_NAME: str = "twitch_display_name"
+pub const KEY_TWITCH_SCOPES: str = "twitch_scopes"
+// Go uses NewOAuthManagerWithPrefix(clientID, store, "twitch_bot_") in pkg/platform/twitch/oauth.go.
+pub const KEY_TWITCH_BOT_OAUTH: str = "twitch_bot_access_token"
 pub const KEY_TWITCH_BOT_REFRESH: str = "twitch_bot_refresh_token"
-pub const KEY_TWITCH_BOT_LOGIN: str = "twitch_bot_login"
-pub const KEY_OBS_PASSWORD: str = "obs_password"
-pub const KEY_REMOTE_BEARER: str = "remote_bearer"
-pub const KEY_DEEPL_API_KEY: str = "deepl_api_key"
-pub const KEY_GOOGLE_API_KEY: str = "google_api_key"
-pub const KEY_LIBRE_API_KEY: str = "libre_api_key"
-pub const KEY_MYMEMORY_API_KEY: str = "mymemory_api_key"
+pub const KEY_TWITCH_BOT_TOKEN_EXPIRY: str = "twitch_bot_token_expiry"
+pub const KEY_TWITCH_BOT_USER_ID: str = "twitch_bot_user_id"
+pub const KEY_TWITCH_BOT_LOGIN: str = "twitch_bot_user_login"
+pub const KEY_TWITCH_BOT_DISPLAY_NAME: str = "twitch_bot_display_name"
+pub const KEY_TWITCH_BOT_SCOPES: str = "twitch_bot_scopes"
+pub const KEY_YOUTUBE_OAUTH: str = "youtube_oauth_token"
+pub const KEY_YOUTUBE_PROFILES: str = "youtube_oauth_profiles"
+pub const KEY_KICK_OAUTH: str = "kick_oauth_token"
+pub const KEY_OBS_PASSWORD: str = "bot_obs_password"
+pub const KEY_REMOTE_BEARER: str = "remote_auth_token"
+pub const KEY_TRANSLATION_API_KEY: str = "translation_api_key"
+pub const KEY_DEEPL_API_KEY: str = "translation_api_key_deepl"
+pub const KEY_GOOGLE_API_KEY: str = "translation_api_key_google"
+pub const KEY_LIBRE_API_KEY: str = "translation_api_key_libretranslate"
+pub const KEY_MYMEMORY_API_KEY: str = "translation_api_key_mymemory"
 pub const KEY_API_BEARER: str = "api_bearer_token"
 pub const KEY_WEBSOCKET_AUTH_TOKEN: str = "websocket_auth_token"
-pub const KEY_SB_WS_PASSWORD: str = "sb_ws_password"
+pub const KEY_SB_WS_PASSWORD: str = "bot_sb_server_password"
+pub const KEY_SB_BRIDGE_PASSWORD: str = "bot_sb_bridge_password"
+
+// Legacy Blood-only keyring key names retained for transparent read fallback & migration.
+pub const LEGACY_KEY_TWITCH_OAUTH: str = "twitch_oauth"
+pub const LEGACY_KEY_TWITCH_BOT_OAUTH: str = "twitch_bot_oauth"
+pub const LEGACY_KEY_TWITCH_BOT_LOGIN: str = "twitch_bot_login"
+pub const LEGACY_KEY_OBS_PASSWORD: str = "obs_password"
+pub const LEGACY_KEY_REMOTE_BEARER: str = "remote_bearer"
+pub const LEGACY_KEY_DEEPL_API_KEY: str = "deepl_api_key"
+pub const LEGACY_KEY_GOOGLE_API_KEY: str = "google_api_key"
+pub const LEGACY_KEY_LIBRE_API_KEY: str = "libre_api_key"
+pub const LEGACY_KEY_MYMEMORY_API_KEY: str = "mymemory_api_key"
+pub const LEGACY_KEY_SB_WS_PASSWORD: str = "sb_ws_password"
+
+/// Normalizes a translation provider name matching Go config.NormalizeTranslationProvider.
+pub fn normalize_translation_provider(provider: str) -> str {
+    match (std.text.ascii_lower_str(provider.trim())) {
+        "google" | "google_cloud" => "google"
+        "deepl" => "deepl"
+        "libretranslate" | "libre" => "libretranslate"
+        "ollama" | "llm" | "openai" => "ollama"
+        "remote" => "remote"
+        _ => "mymemory"
+    }
+}
+
+/// Returns Go's keyring key for a translation provider (internal/app/session.go).
+pub fn translation_provider_secret_key(provider: str) -> str {
+    "${KEY_TRANSLATION_API_KEY}_${normalize_translation_provider(provider)}"
+}
+
+/// Returns Go's keyring key for a plugin password setting (internal/pluginhost/settings.go).
+pub fn plugin_secret_key(plugin_uuid: str, field_key: str) -> str {
+    "plugin:${plugin_uuid.trim()}:${field_key.trim()}"
+}
+
+fn legacy_fallbacks_for(key: str) -> Vec<str> {
+    match (key) {
+        "twitch_access_token" => [LEGACY_KEY_TWITCH_OAUTH]
+        "twitch_bot_access_token" => [LEGACY_KEY_TWITCH_BOT_OAUTH]
+        "twitch_bot_user_login" => [LEGACY_KEY_TWITCH_BOT_LOGIN]
+        "bot_obs_password" => [LEGACY_KEY_OBS_PASSWORD]
+        "remote_auth_token" => [LEGACY_KEY_REMOTE_BEARER]
+        "bot_sb_server_password" => [LEGACY_KEY_SB_WS_PASSWORD]
+        "translation_api_key_deepl" => [LEGACY_KEY_DEEPL_API_KEY, KEY_TRANSLATION_API_KEY]
+        "translation_api_key_google" => [LEGACY_KEY_GOOGLE_API_KEY, KEY_TRANSLATION_API_KEY]
+        "translation_api_key_libretranslate" => [LEGACY_KEY_LIBRE_API_KEY, KEY_TRANSLATION_API_KEY]
+        "translation_api_key_mymemory" => [LEGACY_KEY_MYMEMORY_API_KEY, KEY_TRANSLATION_API_KEY]
+        _ => []
+    }
+}
 
 pub const MAX_SECRET_BYTES: u64 = 16384u64
 
@@ -114,6 +179,40 @@ pub fn get_secret(key: str) -> Option<str> needs { SecretsSys } {
     try { .Some(bytes.to_str()?) } catch { _ => .None }
 }
 
+/// Looks up the first non-empty secret across `keys` in order.
+/// When a fallback key (index > 0) matches, migrates its value to the canonical first key.
+pub fn get_secret_with_fallbacks(keys: [str]) -> Option<str> needs { SecretsSys } {
+    let canonical = ""
+    for raw_key in keys {
+        let k = raw_key.trim()
+        if (k.is_empty()) { continue }
+        if (canonical.is_empty()) {
+            canonical = k.clone()
+        }
+        if (get_secret(k) is .Some(val)) {
+            if (!val.is_empty()) {
+                if (k != canonical) {
+                    let _ = set_secret(canonical, val)
+                }
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+/// Reads a secret using the canonical Go key first, falling back to legacy Blood key names
+/// (and Go's generic "translation_api_key" for translation provider keys) and migrating on hit.
+pub fn get_secret_compat(key: str) -> Option<str> needs { SecretsSys } {
+    let k = key.trim()
+    if (k.is_empty()) { return .None }
+    let candidates: Vec<str> = [k.clone()]
+    for fb in legacy_fallbacks_for(k) {
+        candidates.push(fb.clone())
+    }
+    get_secret_with_fallbacks(candidates.view_of())
+}
+
 pub fn delete_secret(key: str) -> bool needs { SecretsSys } {
     let k = key.trim()
     if (k.is_empty()) { return false }
@@ -193,7 +292,100 @@ test "MemorySecretStore works cleanly without FFI" {
     assert store.set("k2", "v2")
     assert store.delete("k2")
     assert store.get("k2") is .None
-    assert KEY_MYMEMORY_API_KEY == "mymemory_api_key"
+    assert KEY_MYMEMORY_API_KEY == "translation_api_key_mymemory"
     assert store.set(KEY_MYMEMORY_API_KEY, "mm-secret")
     assert store.get(KEY_MYMEMORY_API_KEY) == .Some("mm-secret")
+}
+
+test "Go-compatible secret key constants and helper builders" {
+    assert KEY_TWITCH_OAUTH == "twitch_access_token"
+    assert KEY_TWITCH_REFRESH == "twitch_refresh_token"
+    assert KEY_TWITCH_TOKEN_EXPIRY == "twitch_token_expiry"
+    assert KEY_TWITCH_USER_ID == "twitch_user_id"
+    assert KEY_TWITCH_USER_LOGIN == "twitch_user_login"
+    assert KEY_TWITCH_DISPLAY_NAME == "twitch_display_name"
+    assert KEY_TWITCH_SCOPES == "twitch_scopes"
+    assert KEY_TWITCH_BOT_OAUTH == "twitch_bot_access_token"
+    assert KEY_TWITCH_BOT_REFRESH == "twitch_bot_refresh_token"
+    assert KEY_TWITCH_BOT_TOKEN_EXPIRY == "twitch_bot_token_expiry"
+    assert KEY_TWITCH_BOT_USER_ID == "twitch_bot_user_id"
+    assert KEY_TWITCH_BOT_LOGIN == "twitch_bot_user_login"
+    assert KEY_TWITCH_BOT_DISPLAY_NAME == "twitch_bot_display_name"
+    assert KEY_TWITCH_BOT_SCOPES == "twitch_bot_scopes"
+    assert KEY_YOUTUBE_OAUTH == "youtube_oauth_token"
+    assert KEY_YOUTUBE_PROFILES == "youtube_oauth_profiles"
+    assert KEY_KICK_OAUTH == "kick_oauth_token"
+    assert KEY_OBS_PASSWORD == "bot_obs_password"
+    assert KEY_REMOTE_BEARER == "remote_auth_token"
+    assert KEY_WEBSOCKET_AUTH_TOKEN == "websocket_auth_token"
+    assert KEY_SB_WS_PASSWORD == "bot_sb_server_password"
+    assert KEY_SB_BRIDGE_PASSWORD == "bot_sb_bridge_password"
+    assert KEY_TRANSLATION_API_KEY == "translation_api_key"
+    assert KEY_DEEPL_API_KEY == "translation_api_key_deepl"
+    assert KEY_GOOGLE_API_KEY == "translation_api_key_google"
+    assert KEY_LIBRE_API_KEY == "translation_api_key_libretranslate"
+    assert KEY_MYMEMORY_API_KEY == "translation_api_key_mymemory"
+
+    assert translation_provider_secret_key("  DeepL ") == "translation_api_key_deepl"
+    assert translation_provider_secret_key("google_cloud") == "translation_api_key_google"
+    assert translation_provider_secret_key("libre") == "translation_api_key_libretranslate"
+    assert translation_provider_secret_key("llm") == "translation_api_key_ollama"
+    assert translation_provider_secret_key("openai") == "translation_api_key_ollama"
+    assert translation_provider_secret_key("remote") == "translation_api_key_remote"
+    assert translation_provider_secret_key("unknown") == "translation_api_key_mymemory"
+
+    assert plugin_secret_key(" com.example.demo ", " api_key ") == "plugin:com.example.demo:api_key"
+}
+
+test "get_secret_compat prefers Go keys, falls back to legacy Blood keys, and migrates" {
+    provide { SecretsSys } {
+        set_memory_only(true)
+        defer { set_memory_only(false) }
+
+        // Ensure clean slate for tested keys
+        let _ = delete_secret(KEY_TWITCH_OAUTH)
+        let _ = delete_secret(LEGACY_KEY_TWITCH_OAUTH)
+        let _ = delete_secret(KEY_OBS_PASSWORD)
+        let _ = delete_secret(LEGACY_KEY_OBS_PASSWORD)
+        let _ = delete_secret(KEY_REMOTE_BEARER)
+        let _ = delete_secret(LEGACY_KEY_REMOTE_BEARER)
+        let _ = delete_secret(KEY_SB_WS_PASSWORD)
+        let _ = delete_secret(LEGACY_KEY_SB_WS_PASSWORD)
+        let _ = delete_secret(KEY_DEEPL_API_KEY)
+        let _ = delete_secret(LEGACY_KEY_DEEPL_API_KEY)
+        let _ = delete_secret(KEY_GOOGLE_API_KEY)
+        let _ = delete_secret(LEGACY_KEY_GOOGLE_API_KEY)
+        let _ = delete_secret(KEY_TRANSLATION_API_KEY)
+        clear_cache()
+
+        // 1. Canonical Go key wins over legacy Blood key
+        assert set_secret(KEY_TWITCH_OAUTH, "go-twitch-token")
+        assert set_secret(LEGACY_KEY_TWITCH_OAUTH, "legacy-twitch-token")
+        clear_cache()
+        assert get_secret_compat(KEY_TWITCH_OAUTH) == .Some("go-twitch-token")
+
+        // 2. Legacy Blood key fallback & migration to canonical Go key
+        assert set_secret(LEGACY_KEY_OBS_PASSWORD, "legacy-obs-pw")
+        clear_cache()
+        assert get_secret_compat(KEY_OBS_PASSWORD) == .Some("legacy-obs-pw")
+        assert get_secret(KEY_OBS_PASSWORD) == .Some("legacy-obs-pw")
+
+        // 3. Translation key: legacy provider key first, then generic translation_api_key
+        assert set_secret(LEGACY_KEY_DEEPL_API_KEY, "legacy-deepl")
+        assert set_secret(KEY_TRANSLATION_API_KEY, "generic-trans")
+        clear_cache()
+        assert get_secret_compat(KEY_DEEPL_API_KEY) == .Some("legacy-deepl")
+        assert get_secret(KEY_DEEPL_API_KEY) == .Some("legacy-deepl")
+
+        // When neither Go key nor legacy provider key exists, falls back to generic translation_api_key
+        assert get_secret_compat(KEY_GOOGLE_API_KEY) == .Some("generic-trans")
+        assert get_secret(KEY_GOOGLE_API_KEY) == .Some("generic-trans")
+
+        // 4. get_secret_with_fallbacks migrates from later candidate to first candidate
+        assert set_secret(LEGACY_KEY_SB_WS_PASSWORD, "sb-legacy")
+        clear_cache()
+        assert get_secret_with_fallbacks([KEY_SB_WS_PASSWORD, LEGACY_KEY_SB_WS_PASSWORD]) == .Some("sb-legacy")
+        assert get_secret(KEY_SB_WS_PASSWORD) == .Some("sb-legacy")
+        assert get_secret_compat("nonexistent_key") is .None
+    }
 }

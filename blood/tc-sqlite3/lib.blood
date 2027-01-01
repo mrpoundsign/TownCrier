@@ -1,0 +1,218 @@
+namespace tc_sqlite3
+
+// Official SQLite 3 amalgamation (3.55.0, FTS5 + trigram enabled, WAL mode)
+// exposed via a handle-table-backed shareable extern service.
+
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+
+pub const SQLITE_INTEGER: i32 = 1
+pub const SQLITE_FLOAT: i32 = 2
+pub const SQLITE_TEXT: i32 = 3
+pub const SQLITE_BLOB: i32 = 4
+pub const SQLITE_NULL: i32 = 5
+
+@derive(Eq, Show)
+pub struct SqliteError {
+    pub code: i32
+    pub message: str
+}
+
+shareable extern service Sqlite3Sys {
+    fn open_raw(@ptr path: [u8], path_len: i32) -> i32 = "tc_sq3_open"
+    fn close_raw(db_h: i32) -> i32 = "tc_sq3_close"
+    fn exec_raw(db_h: i32, @ptr sql: [u8], sql_len: i32) -> i32 = "tc_sq3_exec"
+    fn prepare_raw(db_h: i32, @ptr sql: [u8], sql_len: i32) -> i32 = "tc_sq3_prepare"
+    fn bind_text_raw(stmt_h: i32, idx: i32, @ptr ptr: [u8], len: i32) -> i32 = "tc_sq3_bind_text"
+    fn bind_int64_raw(stmt_h: i32, idx: i32, val: i64) -> i32 = "tc_sq3_bind_int64"
+    fn bind_double_raw(stmt_h: i32, idx: i32, val: f64) -> i32 = "tc_sq3_bind_double"
+    fn bind_null_raw(stmt_h: i32, idx: i32) -> i32 = "tc_sq3_bind_null"
+    fn step_raw(stmt_h: i32) -> i32 = "tc_sq3_step"
+    fn col_count_raw(stmt_h: i32) -> i32 = "tc_sq3_col_count"
+    fn col_type_raw(stmt_h: i32, col: i32) -> i32 = "tc_sq3_col_type"
+    fn col_int64_raw(stmt_h: i32, col: i32) -> i64 = "tc_sq3_col_int64"
+    fn col_double_raw(stmt_h: i32, col: i32) -> f64 = "tc_sq3_col_double"
+    fn col_text_raw(stmt_h: i32, col: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "tc_sq3_col_text"
+    fn finalize_raw(stmt_h: i32) -> i32 = "tc_sq3_finalize"
+    fn changes_raw(db_h: i32) -> i64 = "tc_sq3_changes"
+    fn last_insert_rowid_raw(db_h: i32) -> i64 = "tc_sq3_last_insert_rowid"
+    fn errmsg_raw(db_h: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "tc_sq3_errmsg"
+    fn backup_to_raw(db_h: i32, @ptr dst_path: [u8], dst_path_len: i32) -> i32 = "tc_sq3_backup_to"
+}
+
+@derive(Copy, Eq, Show)
+pub struct Db {
+    pub handle: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stmt {
+    pub handle: i32
+    pub db_handle: i32
+}
+
+fn read_errmsg(db_h: i32) -> str needs { Sqlite3Sys } {
+    let cap: u64 = 512u64
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let dst = buf.items.slice_mut(0u64, cap)
+    let n = Sqlite3Sys.errmsg_raw(db_h, mut dst, cap.to_i32())
+    if (n <= 0) {
+        return "sqlite3 error"
+    }
+    let copy_n = if (n.to_u64() < cap) { n.to_u64() } else { cap }
+    let b = std.bytes.Bytes.with_capacity(copy_n)
+    for i in 0..copy_n {
+        b.push_byte(buf[i])
+    }
+    b.to_str() ?? "sqlite3 error"
+}
+
+pub fn Db.open(path: str) -> Db needs { Sqlite3Sys } fails { SqliteError } {
+    let pb = std.bytes.of_str(path)
+    let h = Sqlite3Sys.open_raw(pb.view_of(), pb.len().to_i32())
+    if (h <= 0) {
+        fail SqliteError { code: h, message: read_errmsg(0) }
+    }
+    Db { handle: h }
+}
+
+pub fn Db.close(db: Db) needs { Sqlite3Sys } {
+    if (db.handle > 0) {
+        let _ = Sqlite3Sys.close_raw(db.handle)
+    }
+}
+
+pub fn Db.exec(db: Db, sql: str) needs { Sqlite3Sys } fails { SqliteError } {
+    let sb = std.bytes.of_str(sql)
+    let rc = Sqlite3Sys.exec_raw(db.handle, sb.view_of(), sb.len().to_i32())
+    if (rc != SQLITE_OK) {
+        fail SqliteError { code: rc, message: read_errmsg(db.handle) }
+    }
+}
+
+pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { Sqlite3Sys } fails { SqliteError } {
+    let sb = std.bytes.of_str(sql)
+    let h = Sqlite3Sys.prepare_raw(db.handle, sb.view_of(), sb.len().to_i32())
+    if (h <= 0) {
+        fail SqliteError { code: h, message: read_errmsg(db.handle) }
+    }
+    Stmt { handle: h, db_handle: db.handle }
+}
+
+pub fn Db.changes(db: Db) -> i64 needs { Sqlite3Sys } {
+    Sqlite3Sys.changes_raw(db.handle)
+}
+
+pub fn Db.last_insert_rowid(db: Db) -> i64 needs { Sqlite3Sys } {
+    Sqlite3Sys.last_insert_rowid_raw(db.handle)
+}
+
+pub fn Db.backup_to(db: Db, dst_path: str) needs { Sqlite3Sys } fails { SqliteError } {
+    let pb = std.bytes.of_str(dst_path)
+    let rc = Sqlite3Sys.backup_to_raw(db.handle, pb.view_of(), pb.len().to_i32())
+    if (rc != SQLITE_OK) {
+        fail SqliteError { code: rc, message: read_errmsg(db.handle) }
+    }
+}
+
+pub fn Stmt.bind_text(s: Stmt, idx: i32, val: str) needs { Sqlite3Sys } fails { SqliteError } {
+    let vb = std.bytes.of_str(val)
+    let rc = Sqlite3Sys.bind_text_raw(s.handle, idx, vb.view_of(), vb.len().to_i32())
+    if (rc != SQLITE_OK) {
+        fail SqliteError { code: rc, message: read_errmsg(s.db_handle) }
+    }
+}
+
+pub fn Stmt.bind_int64(s: Stmt, idx: i32, val: i64) needs { Sqlite3Sys } fails { SqliteError } {
+    let rc = Sqlite3Sys.bind_int64_raw(s.handle, idx, val)
+    if (rc != SQLITE_OK) {
+        fail SqliteError { code: rc, message: read_errmsg(s.db_handle) }
+    }
+}
+
+pub fn Stmt.bind_double(s: Stmt, idx: i32, val: f64) needs { Sqlite3Sys } fails { SqliteError } {
+    let rc = Sqlite3Sys.bind_double_raw(s.handle, idx, val)
+    if (rc != SQLITE_OK) {
+        fail SqliteError { code: rc, message: read_errmsg(s.db_handle) }
+    }
+}
+
+pub fn Stmt.bind_null(s: Stmt, idx: i32) needs { Sqlite3Sys } fails { SqliteError } {
+    let rc = Sqlite3Sys.bind_null_raw(s.handle, idx)
+    if (rc != SQLITE_OK) {
+        fail SqliteError { code: rc, message: read_errmsg(s.db_handle) }
+    }
+}
+
+/// Steps the prepared statement; returns true if a row is available (SQLITE_ROW), false on SQLITE_DONE.
+pub fn Stmt.step(s: Stmt) -> bool needs { Sqlite3Sys } fails { SqliteError } {
+    let rc = Sqlite3Sys.step_raw(s.handle)
+    if (rc == SQLITE_ROW) {
+        return true
+    }
+    if (rc == SQLITE_DONE) {
+        return false
+    }
+    fail SqliteError { code: rc, message: read_errmsg(s.db_handle) }
+}
+
+pub fn Stmt.col_count(s: Stmt) -> i32 needs { Sqlite3Sys } {
+    Sqlite3Sys.col_count_raw(s.handle)
+}
+
+pub fn Stmt.col_type(s: Stmt, col: i32) -> i32 needs { Sqlite3Sys } {
+    Sqlite3Sys.col_type_raw(s.handle, col)
+}
+
+pub fn Stmt.col_int64(s: Stmt, col: i32) -> i64 needs { Sqlite3Sys } {
+    Sqlite3Sys.col_int64_raw(s.handle, col)
+}
+
+pub fn Stmt.col_double(s: Stmt, col: i32) -> f64 needs { Sqlite3Sys } {
+    Sqlite3Sys.col_double_raw(s.handle, col)
+}
+
+pub fn Stmt.col_text(s: Stmt, col: i32) -> str needs { Sqlite3Sys } {
+    let init_cap: u64 = 1024u64
+    let buf: Vec<u8> = Vec.filled(init_cap, 0u8)
+    let dst = buf.items.slice_mut(0u64, init_cap)
+    let need = Sqlite3Sys.col_text_raw(s.handle, col, mut dst, init_cap.to_i32())
+    if (need <= 0) {
+        return ""
+    }
+    let need_u = need.to_u64()
+    if (need_u <= init_cap) {
+        let b = std.bytes.Bytes.with_capacity(need_u)
+        for i in 0..need_u {
+            b.push_byte(buf[i])
+        }
+        return b.to_str() ?? ""
+    }
+    // Re-read into an exact-sized buffer for large text/JSON columns.
+    let big: Vec<u8> = Vec.filled(need_u, 0u8)
+    let big_dst = big.items.slice_mut(0u64, need_u)
+    let got = Sqlite3Sys.col_text_raw(s.handle, col, mut big_dst, need_u.to_i32())
+    let copy_n = if (got > 0 && got.to_u64() < need_u) { got.to_u64() } else { need_u }
+    let b = std.bytes.Bytes.with_capacity(copy_n)
+    for i in 0..copy_n {
+        b.push_byte(big[i])
+    }
+    b.to_str() ?? ""
+}
+
+pub fn Stmt.finalize(s: Stmt) needs { Sqlite3Sys } {
+    if (s.handle > 0) {
+        let _ = Sqlite3Sys.finalize_raw(s.handle)
+    }
+}
+
+pub fn query_i64(db: Db, sql: str) -> i64 needs { Sqlite3Sys } fails { SqliteError } {
+    let stmt = db.prepare(sql)?
+    defer { stmt.finalize() }
+    if (stmt.step()?) {
+        stmt.col_int64(0)
+    } else {
+        0
+    }
+}

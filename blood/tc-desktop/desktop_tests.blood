@@ -96,10 +96,7 @@ test "full desktop app navigates all tabs, bot sub-tabs, settings sections, and 
 
     w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_settings") }, draw_desktop, on_desktop)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    for sec in [
-        SettingsSection.Platforms, .SafetyBots, .TtsBlender, .AudioSpatial,
-        .SpeechSubtitles, .Translation, .ObsOverlays, .Plugins, .RemoteBackups, .GeneralRules
-    ] {
+    for sec in all_settings_sections() {
         w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("set_split").child("set_nav").child("sn_sc").child(sec.key()) }, draw_desktop, on_desktop)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
         assert s.settings_sec == sec
@@ -183,7 +180,7 @@ test "plugin main tabs render in topbar (up to 3 inline), switch body view, and 
 
     apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
     apply_msg(mut s, .OpenPlatformSettings(0u64), mut cmds)
-    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Platforms
+    assert s.active_plugin_tab_id.is_empty() && s.active_tab == .Settings && s.settings_sec == .Twitch
 
     apply_msg(mut s, .SelectPluginMainTab("com.github.mrpoundsign.wordcloud:main"), mut cmds)
     apply_msg(mut s, .OpenLiveLogView("default-latest-session"), mut cmds)
@@ -532,20 +529,20 @@ test "settings view renders hardware presets, multi-lang subtitles, event logs r
 
     let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 880.0)
     let sh = ui.FakeShell {}
-    for sec in [SettingsSection.GeneralRules, .TtsBlender, .SpeechSubtitles, .Plugins, .RemoteBackups] {
+    for sec in [SettingsSection.General, .TextToSpeech, .SpeechRecognition, .Subtitles, .Plugins, .LogsBackups, .RemoteProcessing] {
         s.settings_sec = sec
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     }
 
     // Also exercise live subtitle text & applying a hardware preset
-    s.settings_sec = .SpeechSubtitles
+    s.settings_sec = .Subtitles
     s.active_subtitle = "Testing live multi-language captions!"
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
 
     let cmds = ui.Cmds.new<DesktopMsg>()
     apply_msg(mut s, .ApplyHardwarePreset("beefy"), mut cmds)
     assert s.hardware_preset_id == "beefy"
-    s.settings_sec = .TtsBlender
+    s.settings_sec = .TextToSpeech
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
 
     // Verify Word Cloud full-size aspect-preserving image fitting (no 320x240 clamp) + GPU texture render
@@ -970,4 +967,199 @@ test "mymemory desktop state messages, persistence defaults, keyring secret isol
         }
     }
     assert saw_clear_secret && saw_clear_provider
+}
+
+test "wave 3 settings search indexes all newly exposed parity settings across all 15 sections" {
+    assert all_settings_sections().len() == 15u64
+    assert settings_section_matches_query_full(.General, "ui scale")
+    assert settings_section_matches_query_full(.General, "system overview")
+    assert settings_section_matches_query_full(.RulesSafety, "copypasta")
+    assert settings_section_matches_query_full(.RulesSafety, "auto blend")
+    assert settings_section_matches_query_full(.RulesSafety, "catchup")
+    assert settings_section_matches_query_full(.RulesSafety, "bad words")
+    assert settings_section_matches_query_full(.RulesSafety, "auto update")
+    assert settings_section_matches_query_full(.TikTok, "tikfinity")
+    assert settings_section_matches_query_full(.TikTok, "fan club")
+    assert settings_section_matches_query_full(.TikTok, "eulerstream")
+    assert settings_section_matches_query_full(.Twitch, "custom reward")
+    assert settings_section_matches_query_full(.Twitch, "d42")
+    assert settings_section_matches_query_full(.Twitch, "founder")
+    assert settings_section_matches_query_full(.YouTube, "super chat")
+    assert settings_section_matches_query_full(.Kick, "verified")
+    assert settings_section_matches_query_full(.TextToSpeech, "kokoro_compute_mode") || settings_section_matches_query_full(.TextToSpeech, "compute mode")
+    assert settings_section_matches_query_full(.TextToSpeech, "use gpu")
+    assert settings_section_matches_query_full(.TextToSpeech, "kokoro_intl")
+    assert settings_section_matches_query_full(.TextToSpeech, "idle unload")
+    assert settings_section_matches_query_full(.TextToSpeech, "max clause")
+    assert settings_section_matches_query_full(.AudioDevices, "additional output")
+    assert settings_section_matches_query_full(.AudioDevices, "alert cooldown")
+    assert settings_section_matches_query_full(.AudioDevices, "wake sound")
+    assert settings_section_matches_query_full(.SpeechRecognition, "wake phrase")
+    assert settings_section_matches_query_full(.SpeechRecognition, "vad threshold")
+    assert settings_section_matches_query_full(.SpeechRecognition, "vocabulary alias")
+    assert settings_section_matches_query_full(.SpeechRecognition, "partial mode")
+    assert settings_section_matches_query_full(.SpeechRecognition, "rolling prompt")
+    assert settings_section_matches_query_full(.Subtitles, "custom css")
+    assert settings_section_matches_query_full(.Subtitles, "websocket")
+    assert settings_section_matches_query_full(.Translation, "min confidence")
+    assert settings_section_matches_query_full(.Translation, "ignore phrases")
+    assert settings_section_matches_query_full(.Translation, "provider chain")
+    assert settings_section_matches_query_full(.Plugins, "extra paths")
+    assert settings_section_matches_query_full(.Plugins, "approved export")
+    assert settings_section_matches_query_full(.Plugins, "plugin settings")
+    assert settings_section_matches_query_full(.RemoteProcessing, "offload tts")
+    assert settings_section_matches_query_full(.RemoteProcessing, "lan scan")
+    assert settings_section_matches_query_full(.RemoteProcessing, "kitten_mini")
+    assert settings_section_matches_query_full(.LogsBackups, "pre-blood")
+    assert settings_section_matches_query_full(.LogsBackups, "chat retention")
+    assert settings_section_matches_query_full(.LogsBackups, "session resume")
+    assert settings_section_matches_query_full(.LogsBackups, "events.db")
+    assert !settings_section_matches_query_full(.AudioDevices, "spatial")
+}
+
+test "wave 3 config load error banner renders prominently and write-guard locks saves" {
+    let s = new_docshots_state()
+    s.is_live = true
+    s.config_load_error = "invalid JSON at line 42: unexpected token"
+    s.loaded_go_config = tc_config.LoadedGoConfig {
+        config: tc_config.default_go_config()
+        raw_json: .None
+        from_existing_file: true
+        load_error: .Some("invalid JSON at line 42: unexpected token")
+    }
+
+    // Write-guard blocks SaveGoConfig / SaveGoConfigSilent
+    s.pending_cmds.clear()
+    emit_save_go_config(mut s, false)
+    assert s.pending_cmds.len() == 0u64
+    assert s.toast_is_err
+    emit_save_go_config(mut s, true)
+    assert s.pending_cmds.len() == 0u64
+
+    // Danger banner renders cleanly at the top of Settings without layout errors
+    let w = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let sh = ui.FakeShell {}
+    s.active_tab = .Settings
+    s.settings_sec = .General
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let banner_id = ui.key("root").child("shell").child("body").child("set_split").child("set_scroll").child("cfg_err_banner")
+    assert w.rect_of(banner_id) is .Some(_)
+    w.close()
+}
+
+test "wave 3 settings UI messages dispatch cleanly to apply_go_settings_msg and build_go_config" {
+    let loaded = tc_config.LoadedGoConfig {
+        config: tc_config.default_go_config()
+        raw_json: .None
+        from_existing_file: false
+        load_error: .None
+    }
+    let s = DesktopState.live_init_go(loaded, [], [], [], [])
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // General / Auto-Voices / Queue
+    apply_msg(mut s, .SetUiScale("1.25"), mut cmds)
+    apply_msg(mut s, .ToggleUpdateCheckOnStartup, mut cmds)
+    apply_msg(mut s, .ToggleNaturalizeNames, mut cmds)
+    apply_msg(mut s, .PickIgnoreMentionsMode(2u64), mut cmds)
+    apply_msg(mut s, .ToggleHashChatterVoices, mut cmds)
+    apply_msg(mut s, .SetAutoBlendCount(6.0), mut cmds)
+    apply_msg(mut s, .SetQueueMaxAgeSec(45.0), mut cmds)
+    apply_msg(mut s, .SetQueueCatchupSpeed(1.6), mut cmds)
+
+    // Safety / Bots
+    apply_msg(mut s, .ToggleBlockDefaultBadWords, mut cmds)
+    apply_msg(mut s, .ToggleBotsAutoUpdate, mut cmds)
+    s.new_blocked_word = "badterm"
+    apply_msg(mut s, .AddBlockedWord, mut cmds)
+    assert s.session.config.base.global_chat_rules.blocked_words.len() == 1u64
+    apply_msg(mut s, .RemoveBlockedWord(0u64), mut cmds)
+    assert s.session.config.base.global_chat_rules.blocked_words.len() == 0u64
+
+    // Audio Outputs & Sounds (BD11: spatial_audio untouched)
+    apply_msg(mut s, .SetNewAudioOutputName("Alerts"), mut cmds)
+    apply_msg(mut s, .SetNewAudioOutputDevice("VB-Cable B"), mut cmds)
+    apply_msg(mut s, .SetNewAudioOutputVolume(0.75), mut cmds)
+    apply_msg(mut s, .AddAudioOutput, mut cmds)
+    apply_msg(mut s, .SetAlertCooldownMs(2500.0), mut cmds)
+
+    // TTS tuning
+    apply_msg(mut s, .SetKokoroComputeMode("cpu_fast"), mut cmds)
+    apply_msg(mut s, .SetTtsNumThreads(8.0), mut cmds)
+    apply_msg(mut s, .SetTtsIdleUnloadMin(15.0), mut cmds)
+
+    // Speech & Subtitles
+    apply_msg(mut s, .ToggleVdEnabled, mut cmds)
+    apply_msg(mut s, .SetVdWakeWord("hey crier"), mut cmds)
+    apply_msg(mut s, .SetSttPartialMode("blocks"), mut cmds)
+    apply_msg(mut s, .SetNewVocabAliasSpoken("town crier"), mut cmds)
+    apply_msg(mut s, .SetNewVocabAliasCanonical("TownCrier"), mut cmds)
+    apply_msg(mut s, .AddSttVocabAlias, mut cmds)
+    apply_msg(mut s, .SetSubtitleOverlayPosition("top"), mut cmds)
+
+    // Translation
+    apply_msg(mut s, .SetTransMinConfidence(0.80), mut cmds)
+    apply_msg(mut s, .SetNewTransIgnorePhrase("gg"), mut cmds)
+    apply_msg(mut s, .AddTransIgnorePhrase, mut cmds)
+
+    // Platforms (Twitch ReadRules + Notif + D42 Override)
+    apply_msg(mut s, .TogglePlatformEnabled(0u64), mut cmds)
+    apply_msg(mut s, .SetPlatformCustomRewardId(0u64, "rw-99"), mut cmds)
+    apply_msg(mut s, .TogglePlatformModCommands(0u64), mut cmds)
+    apply_msg(mut s, .SetPlatformNotifTemplate { plat_idx: 0u64, event_key: "sub", template: "{user} subbed!" }, mut cmds)
+    apply_msg(mut s, .SetPlatformOverrideField { plat_idx: 0u64, field: "ignore_mentions_override", val: "all" }, mut cmds)
+
+    // Remote & Logs & Plugins
+    apply_msg(mut s, .ToggleRemoteOffloadStt, mut cmds)
+    apply_msg(mut s, .SetRemoteTranslateModel("gemma4:12b"), mut cmds)
+    apply_msg(mut s, .SetChatRetentionDays(14.0), mut cmds)
+    apply_msg(mut s, .SetEventRetentionDays(120.0), mut cmds)
+    apply_msg(mut s, .SetSessionResumeWindowMin(90.0), mut cmds)
+    apply_msg(mut s, .SetNewPluginExtraPath("D:/ExtraPlugins"), mut cmds)
+    apply_msg(mut s, .AddPluginExtraPath, mut cmds)
+    apply_msg(mut s, .TogglePluginDisabled("com.demo.off"), mut cmds)
+    apply_msg(mut s, .SetPluginSettingJson { plugin_id: "com.demo.ui", key: "count", value_json: "42" }, mut cmds)
+    let exm: Map<str, str> = Map.new()
+    exm.insert("exports", "D:/Out")
+    s.go_approved_export_paths.insert("com.demo.ui", exm)
+    apply_msg(mut s, .RevokeApprovedExportPath { plugin_id: "com.demo.ui", key: "exports" }, mut cmds)
+
+    let cfg = build_go_config(s)
+    assert cfg.ui_scale == "1.25"
+    assert !cfg.update.check_on_startup
+    assert !cfg.global_chat_rules.naturalize_names
+    assert cfg.global_chat_rules.ignore_mentions_mode == "all"
+    assert cfg.global_chat_rules.hash_chatter_voices
+    assert cfg.global_chat_rules.auto_blend_count == 6
+    assert cfg.queue.max_age_seconds == 45
+    assert !cfg.safety.block_default_bad_words
+    assert cfg.bots.auto_update
+    assert cfg.audio.outputs.len() == 1u64 && cfg.audio.outputs[0].name == "Alerts"
+    assert cfg.tts.alert_cooldown_ms == 2500
+    assert cfg.tts.kokoro_compute_mode == "cpu_fast" && cfg.tts.num_threads == 8 && cfg.tts.idle_unload_minutes == 15
+    assert (cfg.voice_detection.enabled ?? false) && cfg.voice_detection.wake_word == "hey crier"
+    assert cfg.voice_subtitles.partial_mode == "blocks" && cfg.voice_subtitles.vocabulary_aliases.len() == 1u64
+    assert cfg.voice_subtitles.overlay_position == "top"
+    assert cfg.translation.ignore_phrases.len() == 1u64 && cfg.translation.ignore_phrases[0] == "gg"
+    assert cfg.platforms.get_view("twitch") is .Some(tw) && tw.enabled && tw.custom_reward_id == "rw-99" && tw.mod_commands_enabled && tw.overrides.ignore_mentions_override == "all"
+    assert cfg.remote.translate_model == "gemma4:12b"
+    assert cfg.logging.chat_retention_days == 14 && cfg.logging.event_retention_days == 120 && cfg.logging.session_resume_window_minutes == 90
+    assert cfg.plugins.extra_paths.len() == 1u64 && cfg.plugins.disabled_plugins.contains("com.demo.off")
+    assert cfg.plugins.plugin_settings.get_view("com.demo.ui") is .Some(ps) && ps.contains("count")
+    assert !cfg.plugins.approved_export_paths.contains("com.demo.ui")
+}
+
+test "wave 3 full settings parity renders cleanly across all 15 sections with populated go state" {
+    let s = new_docshots_state()
+    s.active_tab = .Settings
+    let w = ui.Scene.open<DesktopMsg>(4096, 1280.0, 880.0)
+    let sh = ui.FakeShell {}
+    let sections = all_settings_sections()
+    assert sections.len() == 15u64
+    for sec in sections {
+        s.settings_sec = sec
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+        assert w.rect_of(ui.key("root")) is .Some(_)
+    }
+    w.close()
 }

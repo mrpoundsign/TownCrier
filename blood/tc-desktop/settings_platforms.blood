@@ -1,0 +1,392 @@
+namespace tc_desktop
+
+// Complete Platforms Settings section (Wave 3):
+// Twitch / YouTube / Kick / TikTok enable toggle, OAuth keyring secret inputs,
+// full ReadRules, per-event Notifications editor, and all 18 D42 PlatformOverrides modes.
+
+fn platform_event_keys(plat_id: str, existing: Map<str, tc_config.GoNotificationEventConfig>) -> Vec<str> {
+    let base: Vec<str> = match (plat_id) {
+        "twitch" => [
+            "follow", "sub", "resub", "gift_sub", "sub_upgrade", "watch_streak",
+            "cheer", "bits_badge_tier", "raid", "outgoing_raid", "redemption",
+            "charity_donation", "announcement",
+        ]
+        "youtube" => [
+            "super_chat", "super_sticker", "gift", "sub", "resub",
+            "gift_sub", "gift_redemption", "raid", "charity_donation",
+        ]
+        "tiktok" => [
+            "gift", "sub", "resub", "gift_sub", "follow", "share",
+        ]
+        _ => [
+            "follow", "sub", "resub", "gift_sub", "raid", "gift", "redemption",
+        ]
+    }
+    let out: Vec<str> = []
+    for k in base { out.push(k.clone()) }
+    existing.for_each { k, _v =>
+        if (!out.contains(k)) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+fn override_tri_label(raw: str) -> str {
+    match (std.text.ascii_lower_str(raw.trim())) {
+        "on" | "true" | "1" => "On"
+        "off" | "false" | "0" => "Off"
+        _ => "Global"
+    }
+}
+
+fn draw_override_bool_row(
+    sel_pi: u64,
+    pl: PlatformRow,
+    field: str,
+    label: str,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let cur = get_platform_override_field(pl, field)
+    let is_ov = !cur.trim().is_empty() && cur.trim() != "global"
+    let lbl = "${label}: ${override_tri_label(cur)}"
+    tc_kit.btn(
+        mut v,
+        "ov_${field}",
+        lbl,
+        if (is_ov) { .Primary } else { .Secondary },
+        .None,
+        false,
+        .CyclePlatformOverrideMode { plat_idx: sel_pi, field: field.clone() },
+    )
+}
+
+fn draw_platform_overrides_card(sel_pi: u64, pl: PlatformRow, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+
+    tc_kit.card(mut v, "pl_ov18_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "po18_h", "${pl.label} Rules & All 18 D42 Overrides", "Inherit Global settings or override any individual rule for ${pl.label}") { mut _v => () }
+
+        // 13 Boolean override modes (click to cycle Global -> On -> Off -> Global)
+        v.text("po_bl", "Rule Overrides (click to cycle Global / On / Off):", muted_st)
+        let cols: [ui.GridTrack; 3] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+        v.grid("po_bools", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, cols) { mut v =>
+            draw_override_bool_row(sel_pi, pl, "speak_names_mode", "Names", mut v)
+            draw_override_bool_row(sel_pi, pl, "naturalize_names_mode", "Naturalize", mut v)
+            draw_override_bool_row(sel_pi, pl, "speak_emotes_mode", "Emotes", mut v)
+            draw_override_bool_row(sel_pi, pl, "deduplicate_emotes_mode", "Dedupe Emotes", mut v)
+            draw_override_bool_row(sel_pi, pl, "strip_emote_prefixes_mode", "Strip Emote Pfx", mut v)
+            draw_override_bool_row(sel_pi, pl, "strip_zalgo_mode", "Strip Zalgo", mut v)
+            draw_override_bool_row(sel_pi, pl, "strip_ascii_art_mode", "Strip ASCII Art", mut v)
+            draw_override_bool_row(sel_pi, pl, "speak_platform_name_mode", "Platform Tag", mut v)
+            draw_override_bool_row(sel_pi, pl, "allow_broadcaster_mentions_mode", "Broadcaster @", mut v)
+            draw_override_bool_row(sel_pi, pl, "play_alert_on_ignored_mention_mode", "Alert Ignored @", mut v)
+            draw_override_bool_row(sel_pi, pl, "hash_chatter_voices_mode", "Hash Voices", mut v)
+            draw_override_bool_row(sel_pi, pl, "smart_gender_voices_mode", "Smart Gender", mut v)
+            draw_override_bool_row(sel_pi, pl, "translate_mode", "Translate", mut v)
+        }
+
+        tc_kit.divider(mut v, "po_d1")
+
+        // 5 Multi-value / Enum override modes (14..18)
+        let coal_opts: [str; 5] = ["", "off", "10", "20", "30"]
+        let coal_lbls: [str; 5] = ["Global", "Off", "10s", "20s", "30s"]
+        let coal_cur = get_platform_override_field(pl, "coalesce_consecutive_mode")
+        let coal_idx: u64 = 0u64
+        for i in 0..5u64 { if (coal_opts[i] == coal_cur) { coal_idx = i } }
+        v.row("ov_coal", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("l", "Coalesce:", body_st)
+            tc_kit.segments(mut v, "seg", coal_lbls, coal_idx) { idx =>
+                .SetPlatformOverrideField { plat_idx: sel_pi, field: "coalesce_consecutive_mode", val: coal_opts[idx].clone() }
+            }
+        }
+
+        let dup_opts: [str; 5] = ["", "off", "1", "2", "3"]
+        let dup_lbls: [str; 5] = ["Global", "Off", "1", "2", "3"]
+        let dup_cur = get_platform_override_field(pl, "max_duplicate_words_mode")
+        let dup_idx: u64 = 0u64
+        for i in 0..5u64 { if (dup_opts[i] == dup_cur) { dup_idx = i } }
+        v.row("ov_dup", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("l", "Max Dup Words:", body_st)
+            tc_kit.segments(mut v, "seg", dup_lbls, dup_idx) { idx =>
+                .SetPlatformOverrideField { plat_idx: sel_pi, field: "max_duplicate_words_mode", val: dup_opts[idx].clone() }
+            }
+        }
+
+        let cp_opts: [str; 5] = ["", "off", "15", "30", "60"]
+        let cp_lbls: [str; 5] = ["Global", "Off", "15s", "30s", "60s"]
+        let cp_cur = get_platform_override_field(pl, "deduplicate_copypasta_mode")
+        let cp_idx: u64 = 0u64
+        for i in 0..5u64 { if (cp_opts[i] == cp_cur) { cp_idx = i } }
+        v.row("ov_cp", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("l", "Copypasta:", body_st)
+            tc_kit.segments(mut v, "seg", cp_lbls, cp_idx) { idx =>
+                .SetPlatformOverrideField { plat_idx: sel_pi, field: "deduplicate_copypasta_mode", val: cp_opts[idx].clone() }
+            }
+        }
+
+        let mn_opts: [str; 4] = ["", "off", "replies_and_leading", "all"]
+        let mn_lbls: [str; 4] = ["Global", "Off", "Replies/Lead", "All @"]
+        let mn_cur = get_platform_override_field(pl, "ignore_mentions_override")
+        let mn_idx: u64 = 0u64
+        for i in 0..4u64 { if (mn_opts[i] == mn_cur) { mn_idx = i } }
+        v.row("ov_mn", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("l", "@Mentions:", body_st)
+            tc_kit.segments(mut v, "seg", mn_lbls, mn_idx) { idx =>
+                .SetPlatformOverrideField { plat_idx: sel_pi, field: "ignore_mentions_override", val: mn_opts[idx].clone() }
+            }
+        }
+
+        let vo_opts: [str; 2] = ["", "custom"]
+        let vo_lbls: [str; 2] = ["Global Voice", "Custom Voice Override"]
+        let vo_cur = get_platform_override_field(pl, "voice_override_mode")
+        let vo_idx: u64 = if (vo_cur == "custom") { 1u64 } else { 0u64 }
+        v.row("ov_vo", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("l", "Voice Mode:", body_st)
+            tc_kit.segments(mut v, "seg", vo_lbls, vo_idx) { idx =>
+                .SetPlatformOverrideField { plat_idx: sel_pi, field: "voice_override_mode", val: vo_opts[idx].clone() }
+            }
+        }
+
+        tc_kit.divider(mut v, "po_d2")
+        tc_kit.text_input(mut v, "pv_o", "Voice override (empty = global default)", pl.default_voice, .Fill) { move t => .SetPlatformVoiceOverride(sel_pi, t) }
+        v.row("pv_sp", ui.Box.row(20.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            let spd_lbl = if (pl.speed_override <= 0.0) { "Speed: Global" } else { "Speed: ${pl.speed_override}x" }
+            tc_kit.slider(mut v, "pspd", spd_lbl, pl.speed_override, 0.0, 2.0, 0.05, 250.0) { val => .SetPlatformSpeedOverride(sel_pi, val) }
+            tc_kit.slider(mut v, "ppch", "Pitch Offset: ${pl.pitch_override.to_i32()} st", pl.pitch_override, -12.0, 12.0, 1.0, 250.0) { val => .SetPlatformPitchOverride(sel_pi, val) }
+        }
+    }
+}
+
+fn format_notif_threshold(val: f64) -> str {
+    let rounded = std.f64.round(val)
+    if (std.f64.abs(val - rounded) < 1e-6) {
+        "${rounded.to_i64()}"
+    } else {
+        let raw = tc_ws.fmt_f64_2dp(val)
+        while (raw.contains(".") && raw.ends_with("0")) {
+            raw = raw[0u64..(raw.len() - 1u64)].clone()
+        }
+        if (raw.ends_with(".")) {
+            raw = raw[0u64..(raw.len() - 1u64)].clone()
+        }
+        raw
+    }
+}
+
+fn platform_role_selected(read_roles: str, role_key: str) -> bool {
+    let want = std.text.ascii_lower_str(role_key.trim())
+    for part in read_roles.split(",") {
+        if (std.text.ascii_lower_str(part.trim()) == want) {
+            return true
+        }
+    }
+    false
+}
+
+fn draw_platform_notifications_card(sel_pi: u64, pl: PlatformRow, mut v: ui.View<DesktopMsg>) {
+    let muted_st = tc_kit.st_muted(mut v)
+    let ev_keys = platform_event_keys(pl.id, pl.notifications)
+
+    tc_kit.card(mut v, "pl_notifs_card", .Fill, .Hug, 8.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "pn_h", "${pl.label} Event Notifications (${ev_keys.len()})", "Per-event enable, threshold, spoken template, voice, pitch, and sound file") { mut _v => () }
+        v.text("pn_vars", "Template vars: {user} {amount} {bits} {count} {months} {viewers} {reward} {gift} {message}", muted_st)
+        for ei in 0..ev_keys.len() {
+            let ek = ev_keys[ei].clone()
+            let nc = if (pl.notifications.get_view(ek) is .Some(ev)) {
+                ev.to_owned()
+            } else {
+                tc_config.GoNotificationEventConfig {}
+            }
+            tc_kit.well(mut v, "ntf_${ek}", .Fill, 6.0) { mut v =>
+                v.row("top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    tc_kit.toggle(mut v, "en", ek, nc.enabled, .SetPlatformNotifEnabled { plat_idx: sel_pi, event_key: ek.clone(), enabled: !nc.enabled })
+                    v.space()
+                    let ek_thr = ek.clone()
+                    tc_kit.text_input(mut v, "thr", "Min threshold", format_notif_threshold(nc.threshold), .Fixed { pt: 95.0 }) { move t =>
+                        let parsed = std.num.parse_f64(t.trim()) ?? 0.0
+                        .SetPlatformNotifThreshold { plat_idx: sel_pi, event_key: ek_thr.clone(), threshold: parsed }
+                    }
+                    let ek_vc = ek.clone()
+                    tc_kit.text_input(mut v, "vc", "Voice (blank=default)", nc.voice, .Fixed { pt: 150.0 }) { move t =>
+                        .SetPlatformNotifVoice { plat_idx: sel_pi, event_key: ek_vc.clone(), voice: t }
+                    }
+                }
+                let ek_tpl = ek.clone()
+                tc_kit.text_input(mut v, "tpl", "Spoken template for ${ek}...", nc.template, .Fill) { move t =>
+                    .SetPlatformNotifTemplate { plat_idx: sel_pi, event_key: ek_tpl.clone(), template: t }
+                }
+                v.row("bot", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    let ek_pt = ek.clone()
+                    tc_kit.slider(mut v, "pt", "Pitch: ${nc.pitch.to_i32()} st", nc.pitch, -12.0, 12.0, 1.0, 190.0) { val =>
+                        .SetPlatformNotifPitch { plat_idx: sel_pi, event_key: ek_pt.clone(), pitch: val }
+                    }
+                    let ek_sd = ek.clone()
+                    tc_kit.text_input(mut v, "sd", "Sound file path (optional)", nc.sound_file, .Fill) { move t =>
+                        .SetPlatformNotifSound { plat_idx: sel_pi, event_key: ek_sd.clone(), sound_file: t }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_single_platform_settings(s: DesktopState, plat_id: str, mut v: ui.View<DesktopMsg>) {
+    let body_st = tc_kit.st_body(mut v)
+    let accent_st = tc_kit.st_accent(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let want_id = std.text.ascii_lower_str(plat_id.trim())
+    let sel_pi = s.platforms.len()
+    for i in 0..s.platforms.len() {
+        if (std.text.ascii_lower_str(s.platforms[i].id) == want_id) {
+            sel_pi = i
+            break
+        }
+    }
+    if (sel_pi >= s.platforms.len()) { return }
+    let pl = s.platforms[sel_pi]
+    let hint = match (pl.id) {
+        "twitch" => "Twitch channel (e.g. mrpoundsign)"
+        "youtube" => "YouTube @handle, live URL, or 11-char video ID"
+        "kick" => "Kick slug, URL, or slug#chatroom_id"
+        _ => "TikTok @username (EulerStream)"
+    }
+    let st_bg = if (pl.conn_state == 2u8) { tc_kit.green_bg() } else if (pl.conn_state == 1u8) { tc_kit.amber_bg() } else if (pl.conn_state == 3u8) { tc_kit.red_bg() } else { tc_kit.inset() }
+    let st_fg = if (pl.conn_state == 2u8) { tc_kit.green_bright() } else if (pl.conn_state == 1u8) { tc_kit.amber() } else if (pl.conn_state == 3u8) { tc_kit.red() } else { tc_kit.muted() }
+    let st_bd = if (pl.conn_state == 2u8) { tc_kit.green_border() } else if (pl.conn_state == 1u8) { tc_kit.amber_border() } else if (pl.conn_state == 3u8) { tc_kit.red_dark() } else { tc_kit.border() }
+
+    // Connection, Enable Toggle & Platform-Specific Auth / Controls
+    tc_kit.card(mut v, "pl_conn_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "ph_c", "${pl.label} Connection & Account", "Auto-reconnect enabled (1s → 30s backoff) · OAuth secrets stored in OS keyring") { mut v =>
+            tc_kit.badge(mut v, "p_st_b", pl.status_text, st_bg, st_fg, .Some(st_bd), true)
+            tc_kit.toggle(mut v, "pen", "Enabled", pl.enabled, .TogglePlatformEnabled(sel_pi))
+            tc_kit.btn(mut v, "pconn", if (pl.connected) { "Disconnect" } else { "Connect Live" }, if (pl.connected) { .Secondary } else { .Primary }, .Some(.Plug), false, .TogglePlatformConnect(sel_pi))
+        }
+        v.col("pch_col", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            if (pl.id == "tiktok") {
+                v.text("tt_lbl", "TikTok @username (EulerStream):", tc_kit.st_label(mut v))
+            }
+            tc_kit.text_input(mut v, "pch", hint, pl.channel, .Fill) { move t => .SetPlatformAccountName(sel_pi, t) }
+        }
+
+        if (pl.id == "twitch") {
+            v.row("tw_oauth_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.btn(mut v, "tw_dev", "Sign in with Twitch (Device Code)", .Primary, .Some(.Plug), false, .StartTwitchOAuth(false))
+                tc_kit.btn(mut v, "tw_bdev", "Sign in Bot Account", .Secondary, .Some(.Bot), false, .StartTwitchOAuth(true))
+            }
+            if (!s.twitch_oauth_status.is_empty()) {
+                tc_kit.well(mut v, "tw_oa_w", .Fill, 4.0) { mut v =>
+                    v.text("tw_oa_st", s.twitch_oauth_status, accent_st)
+                }
+            }
+            v.row("tw_auth", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.text_input(mut v, "tw_u", "Username (auto-filled on sign-in)", pl.username, .Fill) { move t => .SetPlatformUsername(sel_pi, t) }
+                tc_kit.secret_input(mut v, "tw_o", "OAuth token (optional, chat:edit)", pl.oauth_token, s.reveal_twitch_oauth, .Fill, { move t => .SetPlatformOauth(sel_pi, t) }, .ToggleRevealTwitchOauth, .ClearTwitchOauth)
+            }
+            tc_kit.divider(mut v, "tw_ext_d")
+            v.row("tw_ext", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.text_input(mut v, "tw_rid", "Custom Channel Point Reward ID (optional)", pl.custom_reward_id, .Fill) { move t => .SetPlatformCustomRewardId(sel_pi, t) }
+                tc_kit.toggle(mut v, "tw_mod", "Mod Chat Commands", pl.mod_commands_enabled, .TogglePlatformModCommands(sel_pi))
+            }
+        } else if (pl.id == "youtube") {
+            let has_tok = !pl.oauth_token.trim().is_empty()
+            v.row("yt_oa_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.badge(
+                    mut v, "yt_st",
+                    if (has_tok) { "OAuth Token Saved" } else { "No OAuth Token" },
+                    if (has_tok) { tc_kit.green_bg() } else { tc_kit.inset() },
+                    if (has_tok) { tc_kit.green_bright() } else { tc_kit.muted() },
+                    .Some(if (has_tok) { tc_kit.green_border() } else { tc_kit.border() }),
+                    true,
+                )
+                v.text("yt_note", "Stored in OS Credential Manager (youtube_oauth_token)", muted_st)
+            }
+            tc_kit.secret_input(mut v, "yt_o", "YouTube OAuth token", pl.oauth_token, s.reveal_youtube_oauth, .Fill, { move t => .SetPlatformOauth(sel_pi, t) }, .ToggleRevealYoutubeOauth, .ClearYoutubeOauth)
+        } else if (pl.id == "kick") {
+            let has_tok = !pl.oauth_token.trim().is_empty()
+            v.row("kk_oa_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.badge(
+                    mut v, "kk_st",
+                    if (has_tok) { "OAuth Token Saved" } else { "No OAuth Token" },
+                    if (has_tok) { tc_kit.green_bg() } else { tc_kit.inset() },
+                    if (has_tok) { tc_kit.green_bright() } else { tc_kit.muted() },
+                    .Some(if (has_tok) { tc_kit.green_border() } else { tc_kit.border() }),
+                    true,
+                )
+                v.text("kk_note", "Stored in OS Credential Manager (kick_oauth_token)", muted_st)
+            }
+            tc_kit.secret_input(mut v, "kk_o", "Kick OAuth token", pl.oauth_token, s.reveal_kick_oauth, .Fill, { move t => .SetPlatformOauth(sel_pi, t) }, .ToggleRevealKickOauth, .ClearKickOauth)
+        } else if (pl.id == "tiktok") {
+            tc_kit.toggle(mut v, "tt_out", "Enable TikFinity Outbound Bridge", pl.tikfinity_outbound_enabled, .TogglePlatformTikfinityOutbound(sel_pi))
+            let lk_opts: [str; 3] = ["Off", "Ticker Only", "Show in Feed"]
+            v.row("tt_lk", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("tt_lkl", "Like Events:", body_st)
+                tc_kit.segments(mut v, "tt_lks", lk_opts, s.likes_mode_idx) { idx => .PickLikesMode(idx) }
+            }
+        }
+    }
+
+    // Full ReadRules Card (all 10 Go roles!)
+    tc_kit.card(mut v, "pl_read_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "prr_h", "${pl.label} Read Rules", "Filter which chat messages are read aloud based on prefixes, roles, or paid status") { mut _v => () }
+        let rm_opts: [str; 4] = ["All Chat", "Prefix Only", "Roles Only", "Paid Only"]
+        let rm_idx: u64 = if (pl.paid_only || pl.read_mode == "paid") { 3u64 } else if (pl.read_mode == "prefix") { 1u64 } else if (pl.role_gated || pl.read_mode == "roles") { 2u64 } else { 0u64 }
+        v.row("rm_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("rm_l", "Read Rule:", body_st)
+            tc_kit.segments(mut v, "rm_seg", rm_opts, rm_idx) { idx => .SetPlatformReadMode(sel_pi, idx) }
+            if (pl.read_mode == "prefix") {
+                tc_kit.text_input(mut v, "rm_pfx", "!tts", pl.read_prefix, .Fixed { pt: 140.0 }) { move t => .SetPlatformReadPrefix(sel_pi, t) }
+            }
+        }
+        v.row("rr_t", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.toggle(mut v, "rr_ip", "Ignore Prefixes", pl.ignore_prefixes, .TogglePlatformIgnorePrefixes(sel_pi))
+            tc_kit.toggle(mut v, "rr_rg", "Role-Gated", pl.role_gated, .TogglePlatformRoleGated(sel_pi))
+            tc_kit.toggle(mut v, "rr_po", "Paid Only", pl.paid_only, .TogglePlatformPaidOnly(sel_pi))
+        }
+        let ign_joined = std.text.join(pl.ignored_prefixes.clone(), ", ")
+        tc_kit.text_input(mut v, "rr_ips", "Ignored prefixes (comma-separated, e.g. !, /, ~)", ign_joined, .Fill) { move t => .SetPlatformIgnoredPrefixes(sel_pi, t) }
+        v.text("rl", "Allowed Roles (10 Go roles):", muted_st)
+        let role_cols: [ui.GridTrack; 5] = [
+            ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0),
+            ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0),
+        ]
+        let roles: [(str, str); 10] = [
+            ("broadcaster", "Broadcaster"),
+            ("mod", "Mod"),
+            ("vip", "VIP"),
+            ("subscriber", "Subscriber"),
+            ("follower", "Follower"),
+            ("member", "Member"),
+            ("fan_club", "Fan Club"),
+            ("founder", "Founder"),
+            ("verified", "Verified"),
+            ("og", "OG"),
+        ]
+        v.grid("rr_roles", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, role_cols) { mut v =>
+            for ri in 0..10u64 {
+                let (rk, rlbl) = roles[ri]
+                let on = platform_role_selected(pl.read_roles, rk)
+                tc_kit.toggle(mut v, "role_${rk}", rlbl, on, .TogglePlatformRole(sel_pi, rk.clone()))
+            }
+        }
+        if (pl.id == "tiktok") {
+            tc_kit.slider(mut v, "tt_fcl", "Min Fan Club Level: ${pl.min_fan_club_level}", pl.min_fan_club_level.to_f32(), 0.0, 50.0, 1.0, 260.0) { val => .SetPlatformMinFanClubLevel(sel_pi, val) }
+        }
+    }
+
+    // All 18 D42 PlatformOverrides
+    draw_platform_overrides_card(sel_pi, pl, mut v)
+
+    // Per-Event Notifications Editor
+    draw_platform_notifications_card(sel_pi, pl, mut v)
+}
+
+pub fn draw_platforms_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let pid = if (s.selected_platform_idx < s.platforms.len()) {
+        s.platforms[s.selected_platform_idx].id.clone()
+    } else {
+        "twitch"
+    }
+    draw_single_platform_settings(s, pid, mut v)
+}

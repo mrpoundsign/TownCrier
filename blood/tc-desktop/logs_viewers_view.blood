@@ -543,9 +543,34 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let tot_disp = if (s.log_total_rows > 0) { s.log_total_rows } else { s.feed.len().to_i64() }
 
     tc_kit.card(mut v, "log_card", .Fill, .Fill, 8.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "lh_hdr", "Event Logs — Page ${page_num} (${rows.len()} / ${tot_disp} rows)", "Persistent indexed SQLite blood-events.db (trigram search)") { mut v =>
+        let sess_sub = if (s.historical_sessions.len() > 0u64) {
+            "SQLite 3.55 logs/events.db (FTS5 trigram) · ${s.historical_sessions.len()} recorded stream session(s)"
+        } else {
+            "SQLite 3.55 logs/events.db (FTS5 trigram)"
+        }
+        tc_kit.card_header(mut v, "lh_hdr", "Event Logs — Page ${page_num} (${rows.len()} / ${tot_disp} rows)", sess_sub) { mut v =>
             tc_kit.btn(mut v, "lp_prev", "Prev", .Secondary, .Some(.ChevronUp), false, .LogsPrevPage)
             tc_kit.btn(mut v, "lp_next", "Next", .Secondary, .Some(.ChevronDown), false, .LogsNextPage)
+        }
+        if (s.historical_sessions.len() > 0u64) {
+            let show_s = std.num.min<u64>(s.historical_sessions.len(), 6u64)
+            v.row("sess_strip", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("sl", "Sessions:", muted_st)
+                for si in 0..show_s {
+                    let sr = s.historical_sessions[si]
+                    let tm_lbl = format_epoch_ms_hms(sr.started_at)
+                    let tag = if (sr.ended_at == 0) { "#${sr.id} · ${tm_lbl} (LIVE)" } else { "#${sr.id} · ${tm_lbl}" }
+                    tc_kit.badge(
+                        mut v,
+                        "sb_${si}",
+                        tag,
+                        if (sr.ended_at == 0) { tc_kit.green_bg() } else { tc_kit.inset() },
+                        if (sr.ended_at == 0) { tc_kit.green_bright() } else { tc_kit.text_secondary() },
+                        .Some(if (sr.ended_at == 0) { tc_kit.green_border() } else { tc_kit.border() }),
+                        false,
+                    )
+                }
+            }
         }
         if (rows.len() == 0u64) {
             tc_kit.empty_state(

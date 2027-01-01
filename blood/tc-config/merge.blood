@@ -1,0 +1,970 @@
+namespace tc_config
+
+// Lossless Go config.json DOM codec, null-safe decoder, patch-merge encoder,
+// hard parse-error write-guard, .pre-blood.bak first-write snapshot, 5-backup rotation,
+// and one-time legacy blood-config.json importer.
+
+pub struct LoadedGoConfig {
+    pub config: GoConfig
+    pub raw_json: Option<str>
+    pub from_existing_file: bool
+    pub load_error: Option<str>
+}
+
+pub fn LoadedGoConfig.empty() -> LoadedGoConfig {
+    LoadedGoConfig {
+        config: default_go_config()
+        raw_json: .None
+        from_existing_file: false
+        load_error: .None
+    }
+}
+
+fn write_json_value_raw(mut w: std.json.Writer, v: std.json.Value) {
+    match (v) {
+        .Null => w.null()
+        .Bool { value } => w.bool(value)
+        .Number { value } => {
+            let _ = try {
+                w.raw(value.text)?
+            } catch {
+                std.json.Bad { .. } => w.null()
+            }
+        }
+        .Str { value } => w.str(value)
+        .List { items } => {
+            w.begin_array()
+            let i: u64 = 0
+            while (i < items.len()) {
+                write_json_value_raw(mut w, items.get(i))
+                i += 1
+            }
+            w.end_array()
+        }
+        .Object { keys, values } => {
+            w.begin_object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while (i < n) {
+                w.key(keys.get(i))
+                write_json_value_raw(mut w, values.get(i))
+                i += 1
+            }
+            w.end_object()
+        }
+    }
+}
+
+fn is_arbitrary_json_map(path: str) -> bool {
+    // Preserve explicit JSON null entries inside plugins.plugin_settings[*][*]
+    // and websocket.plugin_overlay_styles[*].values[*]
+    if (path.starts_with("plugins.plugin_settings.")) {
+        return true
+    }
+    if (path.starts_with("websocket.plugin_overlay_styles.") && path.ends_with(".values")) {
+        return true
+    }
+    if (path.starts_with("websocket.plugin_overlay_styles.") && path.contains(".values.")) {
+        return true
+    }
+    false
+}
+
+fn write_sanitized_value(mut w: std.json.Writer, v: std.json.Value, path: str) {
+    let keep_nulls = is_arbitrary_json_map(path)
+    match (v) {
+        .Null => w.null()
+        .Bool { value } => w.bool(value)
+        .Number { value } => {
+            let _ = try {
+                w.raw(value.text)?
+            } catch {
+                std.json.Bad { .. } => w.null()
+            }
+        }
+        .Str { value } => w.str(value)
+        .List { items } => {
+            w.begin_array()
+            let i: u64 = 0
+            while (i < items.len()) {
+                let elem = items.get(i)
+                if (keep_nulls || !elem.is_null()) {
+                    write_sanitized_value(mut w, elem, path)
+                }
+                i += 1
+            }
+            w.end_array()
+        }
+        .Object { keys, values } => {
+            w.begin_object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let emitted: Set<str> = Set.new()
+            // Walk in order, keeping only the last value if duplicate keys occur,
+            // and dropping explicit null entries for typed config fields (Go nil slices/maps/ptrs).
+            let last_idx: Map<str, u64> = Map.new()
+            let j: u64 = 0
+            while (j < n) {
+                last_idx.insert(keys.get(j).clone(), j)
+                j += 1
+            }
+            let i: u64 = 0
+            while (i < n) {
+                let k = keys.get(i)
+                if (last_idx.get_view(k) is .Some(li_v) && li_v != i) {
+                    i += 1
+                    continue
+                }
+                if (emitted.contains(k)) {
+                    i += 1
+                    continue
+                }
+                let child = values.get(i)
+                if (!keep_nulls && child.is_null()) {
+                    i += 1
+                    continue
+                }
+                let _ = emitted.insert(k.clone())
+                let child_path = if (path.is_empty()) { k.clone() } else { "${path}.${k}" }
+                w.key(k)
+                write_sanitized_value(mut w, child, child_path)
+                i += 1
+            }
+            w.end_object()
+        }
+    }
+}
+
+fn is_dynamic_map_path(path: str) -> bool {
+    path == "plugins.trusted_native" ||
+        path == "plugins.plugin_settings" ||
+        path == "plugins.approved_export_paths" ||
+        path == "websocket.plugin_overlay_styles" ||
+        path == "viewers" ||
+        path == "platforms" ||
+        (path.starts_with("platforms.") && path.ends_with(".notifications")) ||
+        (path.starts_with("plugins.plugin_settings.") && path.len() > 24) ||
+        (path.starts_with("plugins.approved_export_paths.") && path.len() > 30) ||
+        (path.starts_with("websocket.plugin_overlay_styles.") && path.ends_with(".values"))
+}
+
+fn is_cleared_secret_key(path: str, key: str, cfg: GoConfig) -> bool {
+    if (path == "websocket" && key == "auth_token") {
+        return cfg.websocket.auth_token.trim().is_empty()
+    }
+    if (path == "remote" && key == "auth_token") {
+        return cfg.remote.auth_token.trim().is_empty()
+    }
+    if (path == "translation" && key == "api_key") {
+        return cfg.translation.api_key.trim().is_empty()
+    }
+    false
+}
+
+fn is_emptied_omit_empty_map_key(path: str, key: str) -> bool {
+    (path == "plugins" && (key == "trusted_native" || key == "plugin_settings" || key == "approved_export_paths")) ||
+        (path == "websocket" && key == "plugin_overlay_styles")
+}
+
+fn is_bot_sub_action_path(path: str) -> bool {
+    path.starts_with("bot.actions[].") &&
+        (path.ends_with(".sub_actions[]") ||
+            path.ends_with(".then_sub_actions[]") ||
+            path.ends_with(".else_sub_actions[]"))
+}
+
+fn is_bot_deck_visual_path(path: str) -> bool {
+    path == "bot.actions[].deck_visual" ||
+        (path.starts_with("bot.actions[].") && path.ends_with("[].deck_visual"))
+}
+
+fn is_bot_variable_path(path: str) -> bool {
+    path == "bot.variables[]" || path == "bot.actions[].variables[]"
+}
+
+// Mirrors every scalar (bool/int/float32/float64) field carrying `,omitempty` in
+// pkg/config/config.go and pkg/config/bot.go, since Blood's @std.Json(omit_empty)
+// only applies to Option/str/Vec/Map.
+fn is_go_omitempty_scalar(path: str, key: str) -> bool {
+    if (path.is_empty()) {
+        return key == "window_height" || key == "window_maximized" || key == "window_width"
+    }
+    if (path == "tray") {
+        return key == "start_minimized_to_tray"
+    }
+    if (path == "audio") {
+        return key == "mic_duck_level" || key == "mic_release_ms" ||
+            key == "mic_threshold_db" || key == "obs_mic_mute_sync_enabled"
+    }
+    if (path == "audio.spatial_audio") {
+        return key == "distance_m" || key == "enabled" ||
+            key == "spatialize_alerts" || key == "stage_width_deg"
+    }
+    if (path == "tts") {
+        return key == "alert_cooldown_ms" || key == "idle_timeout_seconds" ||
+            key == "idle_unload_minutes" || key == "max_clause_words"
+    }
+    if (path == "tts.custom_blends[]") {
+        return key == "pitch"
+    }
+    if (path == "logging") {
+        return key == "chat_scale" || key == "group_consecutive_messages" ||
+            key == "log_stt_when_offline" || key == "session_resume_window_minutes" ||
+            key == "show_chat_input"
+    }
+    if (path == "logging.live_logs[]") {
+        return key == "chat_scale" || key == "show_chat_input" || key == "show_stt"
+    }
+    if (path == "websocket") {
+        return key == "chat_overlay_enabled" || key == "chat_overlay_fade_seconds" ||
+            key == "chat_overlay_group_messages" || key == "chat_overlay_show_summary" ||
+            key == "chat_overlay_show_tiktok_likes_counter" || key == "chat_overlay_show_tiktok_likes_feed" ||
+            key == "overlay_designer_enabled" || key == "subtitles_overlay_enabled" ||
+            key == "tts_overlay_enabled" || key == "unified_overlay_height" ||
+            key == "unified_overlay_width"
+    }
+    if (path.starts_with("websocket.plugin_overlay_styles.") &&
+        !path.ends_with(".values") && !path.contains(".values.")) {
+        return key == "hide_card_borders" || key == "use_host_theme"
+    }
+    if (path == "voice_detection") {
+        return key == "response_pitch" || key == "response_speed" || key == "wake_window_sec"
+    }
+    if (path == "voice_subtitles") {
+        return key == "idle_unload_minutes" || key == "max_speech_seconds" ||
+            key == "min_silence_ms" || key == "num_threads" ||
+            key == "obs_mute_sync_enabled" || key == "overlay_fade_seconds" ||
+            key == "overlay_max_lines" || key == "overlay_scale" ||
+            key == "partial_interval_ms" || key == "rolling_prompt_context" ||
+            key == "use_gpu" || key == "vad_threshold"
+    }
+    if (path == "global_chat_rules") {
+        return key == "allow_broadcaster_mentions" || key == "auto_blend_count" ||
+            key == "avoid_reserved_chatter_voices" || key == "coalesce_consecutive_seconds" ||
+            key == "deduplicate_copypasta_window_seconds" || key == "default_pitch" ||
+            key == "hash_chatter_voices" || key == "play_alert_on_ignored_mention" ||
+            key == "smart_gender_voices"
+    }
+    if (path.starts_with("viewers.") && !path[8..path.len()].contains(".")) {
+        return key == "pitch"
+    }
+    if (path.starts_with("platforms.")) {
+        let rest = path[10..path.len()]
+        if (!rest.contains(".")) {
+            return key == "tikfinity_outbound_enabled"
+        }
+        if (rest.ends_with(".overrides")) {
+            return key == "allow_broadcaster_mentions" || key == "coalesce_consecutive_seconds" ||
+                key == "default_pitch" || key == "hash_chatter_voices" ||
+                key == "override_rules" || key == "play_alert_on_ignored_mention" ||
+                key == "smart_gender_voices"
+        }
+        if (rest.ends_with(".read_rules")) {
+            return key == "min_fan_club_level"
+        }
+        if (rest.contains(".notifications.") && !rest.ends_with(".notifications")) {
+            return key == "pitch"
+        }
+    }
+    if (path == "bot") {
+        return key == "allow_run_program" || key == "deck_export_migrated" ||
+            key == "timer_min_gap_seconds"
+    }
+    if (path == "bot.commands[]") {
+        return key == "case_sensitive" || key == "consume_tts" ||
+            key == "global_cooldown_sec" || key == "user_cooldown_sec"
+    }
+    if (path == "bot.triggers[]") {
+        return key == "consume_tts" || key == "cooldown_sec" ||
+            key == "max_amount" || key == "min_amount" || key == "user_cooldown_sec"
+    }
+    if (path == "bot.timers[]") {
+        return key == "ignore_min_gap" || key == "initial_delay_seconds" ||
+            key == "live_only" || key == "min_chat_lines" || key == "reset_on_manual_run"
+    }
+    if (path == "bot.voice_commands[]") {
+        return key == "cooldown_sec" || key == "ignore_wake_word"
+    }
+    if (path == "bot.queues[]") {
+        return key == "max_pending"
+    }
+    if (path == "bot.streamerbot") {
+        return key == "allow_csharp_oauth_credentials" || key == "bridge_forward_events" ||
+            key == "bridge_port" || key == "debug_logging" ||
+            key == "dedicated_listener" || key == "server_port"
+    }
+    if (path == "bot.actions[]") {
+        return key == "expose_to_deck" || key == "stop_on_error"
+    }
+    if (is_bot_variable_path(path)) {
+        return key == "sensitive"
+    }
+    if (is_bot_deck_visual_path(path)) {
+        return key == "reset" || key == "state"
+    }
+    if (is_bot_sub_action_path(path)) {
+        return key == "approved" || key == "as_announcement" || key == "count" ||
+            key == "delay_ms" || key == "delete" || key == "delta" ||
+            key == "duration_seconds" || key == "obs_duration_ms" || key == "obs_muted" ||
+            key == "obs_visible" || key == "obs_volume_pct" || key == "obs_zoom_factor" ||
+            key == "parse_json" || key == "pitch" || key == "priority" ||
+            key == "sound_volume" || key == "speed" || key == "stop_on_break" ||
+            key == "stop_on_error" || key == "wait_for_exit" || key == "weight"
+    }
+    false
+}
+
+fn is_json_zero_scalar(v: std.json.Value) -> bool {
+    match (v) {
+        .Bool { value } => !value
+        .Number { value } => numbers_equal(value.text, "0")
+        _ => false
+    }
+}
+
+fn obj_str_field_view(v: std.json.Value, field: str) -> Option<str> {
+    if (v.get_view(field) is .Some(fv)) {
+        if (fv.as_str_view() is .Some(sv)) {
+            return .Some(sv.to_owned())
+        }
+    }
+    .None
+}
+
+fn should_merge_list_elements(be: std.json.Value, pe: std.json.Value) -> bool {
+    if (!be.is_object() || !pe.is_object()) {
+        return false
+    }
+    if (obj_str_field_view(be, "id") is .Some(bid)) {
+        if (obj_str_field_view(pe, "id") is .Some(pid)) {
+            return bid == pid
+        }
+        return false
+    }
+    if (obj_str_field_view(be, "name") is .Some(bn)) {
+        if (obj_str_field_view(pe, "name") is .Some(pn)) {
+            return bn == pn
+        }
+        return false
+    }
+    true
+}
+
+fn is_backfilled_default_notification(path: str, ev_key: str, val: std.json.Value) -> bool {
+    if (!path.starts_with("platforms.") || !path.ends_with(".notifications")) {
+        return false
+    }
+    let plat_key = path[10..path.len() - 14]
+    let defs = default_go_platforms()
+    let .Some(def_plat_v) = defs.get_view(plat_key) else {
+        return false
+    }
+    let .Some(def_notif_v) = def_plat_v.notifications.get_view(ev_key) else {
+        return false
+    }
+    if (!val.is_object()) {
+        return false
+    }
+    let en = if (val.get_view("enabled") is .Some(ev)) {
+        ev.as_bool() ?? false
+    } else {
+        false
+    }
+    let tpl = obj_str_field_view(val, "template") ?? ""
+    let voice = obj_str_field_view(val, "voice") ?? ""
+    let sound = obj_str_field_view(val, "sound_file") ?? ""
+    let pitch_zero = if (val.get_view("pitch") is .Some(pv)) {
+        is_json_zero_scalar(pv)
+    } else {
+        true
+    }
+    let thr = if (val.get_view("threshold") is .Some(tv)) {
+        tv.as_f64() ?? 0.0
+    } else {
+        0.0
+    }
+    en == def_notif_v.enabled &&
+        tpl == def_notif_v.template &&
+        voice == def_notif_v.voice &&
+        sound == def_notif_v.sound_file &&
+        pitch_zero &&
+        thr == def_notif_v.threshold
+}
+
+fn provider_api_key_is_cleared(cfg: GoConfig, provider: str) -> bool {
+    let want = std.text.ascii_lower_str(provider.trim())
+    for p in cfg.translation.providers {
+        if (std.text.ascii_lower_str(p.provider.trim()) == want) {
+            return p.api_key.trim().is_empty()
+        }
+    }
+    true
+}
+
+fn write_provider_array_scrubbed(mut w: std.json.Writer, patch_arr: std.json.Value, cfg: GoConfig) {
+    match (patch_arr) {
+        .List { items } => {
+            w.begin_array()
+            let i: u64 = 0
+            while (i < items.len()) {
+                let elem = items.get(i)
+                match (elem) {
+                    .Object { keys, values } => {
+                        let prov = if (elem.get_view("provider") is .Some(pv)) {
+                            if (pv.as_str_view() is .Some(ps)) { ps.to_owned() } else { "" }
+                        } else {
+                            ""
+                        }
+                        let drop_key = provider_api_key_is_cleared(cfg, prov)
+                        w.begin_object()
+                        let n = std.num.min<u64>(keys.len(), values.len())
+                        let j: u64 = 0
+                        while (j < n) {
+                            let k = keys.get(j)
+                            if (drop_key && k == "api_key") {
+                                j += 1
+                                continue
+                            }
+                            w.key(k)
+                            write_json_value_raw(mut w, values.get(j))
+                            j += 1
+                        }
+                        w.end_object()
+                    }
+                    _ => write_json_value_raw(mut w, elem)
+                }
+                i += 1
+            }
+            w.end_array()
+        }
+        _ => write_json_value_raw(mut w, patch_arr)
+    }
+}
+
+fn numbers_equal(a: str, b: str) -> bool {
+    if (a == b) {
+        return true
+    }
+    let pa: Option<f64> = try { .Some(std.num.parse_f64(a)?) } catch { Malformed { .. } => .None }
+    let pb: Option<f64> = try { .Some(std.num.parse_f64(b)?) } catch { Malformed { .. } => .None }
+    if (pa is .Some(fa) && pb is .Some(fb)) {
+        fa == fb
+    } else {
+        false
+    }
+}
+
+fn write_merged_value(mut w: std.json.Writer, base: std.json.Value, patch: std.json.Value, preserve_spatial: bool, path: str, cfg: GoConfig) {
+    if (preserve_spatial && path == "audio.spatial_audio") {
+        write_json_value_raw(mut w, base)
+        return
+    }
+    if (path == "translation.providers") {
+        write_provider_array_scrubbed(mut w, patch, cfg)
+        return
+    }
+    match (base) {
+        .Number { value: bn } => {
+            match (patch) {
+                .Number { value: pn } => {
+                    let chosen = if (numbers_equal(bn.text, pn.text)) { bn.text } else { pn.text }
+                    let _ = try { w.raw(chosen)? } catch { std.json.Bad { .. } => w.null() }
+                }
+                _ => write_json_value_raw(mut w, patch)
+            }
+        }
+        .List { items: bitems } => {
+            match (patch) {
+                .List { items: pitems } => {
+                    let elem_path = "${path}[]"
+                    w.begin_array()
+                    let i: u64 = 0
+                    while (i < pitems.len()) {
+                        let pe = pitems.get(i)
+                        if (i < bitems.len() && should_merge_list_elements(bitems.get(i), pe)) {
+                            write_merged_value(mut w, bitems.get(i), pe, preserve_spatial, elem_path, cfg)
+                        } else {
+                            write_patch_value_omitting(mut w, pe, elem_path, cfg)
+                        }
+                        i += 1
+                    }
+                    w.end_array()
+                }
+                _ => write_patch_value_omitting(mut w, patch, path, cfg)
+            }
+        }
+        .Object { keys: bkeys, values: bvals } => {
+            match (patch) {
+                .Object { keys: pkeys, values: pvals } => {
+                    let dyn_map = is_dynamic_map_path(path)
+                    let bn = std.num.min<u64>(bkeys.len(), bvals.len())
+                    let pn = std.num.min<u64>(pkeys.len(), pvals.len())
+                    let emitted: Set<str> = Set.new()
+                    let b_last: Map<str, u64> = Map.new()
+                    let bj: u64 = 0
+                    while (bj < bn) {
+                        b_last.insert(bkeys.get(bj).clone(), bj)
+                        bj += 1
+                    }
+                    let p_last: Map<str, u64> = Map.new()
+                    let pj: u64 = 0
+                    while (pj < pn) {
+                        p_last.insert(pkeys.get(pj).clone(), pj)
+                        pj += 1
+                    }
+
+                    w.begin_object()
+                    let i: u64 = 0
+                    while (i < bn) {
+                        let k = bkeys.get(i)
+                        if (b_last.get_view(k) is .Some(li_v) && li_v != i) {
+                            i += 1
+                            continue
+                        }
+                        if (emitted.contains(k)) {
+                            i += 1
+                            continue
+                        }
+                        if (is_cleared_secret_key(path, k, cfg)) {
+                            let _ = emitted.insert(k.clone())
+                            i += 1
+                            continue
+                        }
+                        let child_path = if (path.is_empty()) { k.clone() } else { "${path}.${k}" }
+                        if (p_last.get_view(k) is .Some(pi)) {
+                            let _ = emitted.insert(k.clone())
+                            let pval = pvals.get(pi)
+                            if (is_go_omitempty_scalar(path, k) && is_json_zero_scalar(pval)) {
+                                i += 1
+                                continue
+                            }
+                            w.key(k)
+                            write_merged_value(mut w, bvals.get(i), pval, preserve_spatial, child_path, cfg)
+                        } else if (dyn_map || is_emptied_omit_empty_map_key(path, k)) {
+                            // User removed this entry from a dynamic map or emptied an omit_empty map
+                            let _ = emitted.insert(k.clone())
+                        } else {
+                            // Preserve unknown top-level/nested keys and untouched fields verbatim
+                            let _ = emitted.insert(k.clone())
+                            w.key(k)
+                            write_json_value_raw(mut w, bvals.get(i))
+                        }
+                        i += 1
+                    }
+                    let m: u64 = 0
+                    while (m < pn) {
+                        let pk = pkeys.get(m)
+                        if (p_last.get_view(pk) is .Some(li_v) && li_v != m) {
+                            m += 1
+                            continue
+                        }
+                        if (emitted.contains(pk)) {
+                            m += 1
+                            continue
+                        }
+                        if (is_cleared_secret_key(path, pk, cfg)) {
+                            let _ = emitted.insert(pk.clone())
+                            m += 1
+                            continue
+                        }
+                        let pval = pvals.get(m)
+                        if (is_go_omitempty_scalar(path, pk) && is_json_zero_scalar(pval)) {
+                            let _ = emitted.insert(pk.clone())
+                            m += 1
+                            continue
+                        }
+                        if (is_backfilled_default_notification(path, pk, pval)) {
+                            let _ = emitted.insert(pk.clone())
+                            m += 1
+                            continue
+                        }
+                        let child_path = if (path.is_empty()) { pk.clone() } else { "${path}.${pk}" }
+                        let _ = emitted.insert(pk.clone())
+                        w.key(pk)
+                        if (child_path == "translation.providers") {
+                            write_provider_array_scrubbed(mut w, pval, cfg)
+                        } else {
+                            write_patch_value_omitting(mut w, pval, child_path, cfg)
+                        }
+                        m += 1
+                    }
+                    w.end_object()
+                }
+                _ => write_patch_value_omitting(mut w, patch, path, cfg)
+            }
+        }
+        _ => write_patch_value_omitting(mut w, patch, path, cfg)
+    }
+}
+
+fn write_patch_value_omitting(mut w: std.json.Writer, v: std.json.Value, path: str, cfg: GoConfig) {
+    if (path == "translation.providers") {
+        write_provider_array_scrubbed(mut w, v, cfg)
+        return
+    }
+    match (v) {
+        .List { items } => {
+            let elem_path = "${path}[]"
+            w.begin_array()
+            let i: u64 = 0
+            while (i < items.len()) {
+                write_patch_value_omitting(mut w, items.get(i), elem_path, cfg)
+                i += 1
+            }
+            w.end_array()
+        }
+        .Object { keys, values } => {
+            w.begin_object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while (i < n) {
+                let k = keys.get(i)
+                if (is_cleared_secret_key(path, k, cfg)) {
+                    i += 1
+                    continue
+                }
+                let child = values.get(i)
+                if (is_go_omitempty_scalar(path, k) && is_json_zero_scalar(child)) {
+                    i += 1
+                    continue
+                }
+                let child_path = if (path.is_empty()) { k.clone() } else { "${path}.${k}" }
+                w.key(k)
+                write_patch_value_omitting(mut w, child, child_path, cfg)
+                i += 1
+            }
+            w.end_object()
+        }
+        _ => write_json_value_raw(mut w, v)
+    }
+}
+
+fn scrub_secrets_in_fresh_value(mut w: std.json.Writer, v: std.json.Value, path: str, cfg: GoConfig) {
+    write_patch_value_omitting(mut w, v, path, cfg)
+}
+
+pub fn decode_go_config_lossless(raw: str) -> Result<LoadedGoConfig, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("config JSON is empty")
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let f = if (field is .Some(fnm)) { fnm.clone() } else { "<root>" }
+            return .Err("invalid config JSON syntax at ${at} (${f}): expected ${expected}, found ${std.text.show(found)}")
+        }
+    }
+    if (!parsed.is_object()) {
+        return .Err("config JSON root must be an object")
+    }
+    let w = std.json.Writer.new()
+    write_sanitized_value(mut w, parsed, "")
+    let sanitized = w.finish()
+    let cfg = try {
+        std.json.decode<GoConfig>(sanitized)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let f = if (field is .Some(fnm)) { fnm.clone() } else { "<root>" }
+            return .Err("config JSON schema mismatch at ${at} (${f}): expected ${expected}, found ${std.text.show(found)}")
+        }
+    }
+    normalize_go_config(mut cfg)
+    .Ok(LoadedGoConfig {
+        config: cfg
+        raw_json: .Some(raw.clone())
+        from_existing_file: true
+        load_error: .None
+    })
+}
+
+pub fn encode_go_config_merged(cfg: GoConfig, base_raw_json: Option<str>, preserve_spatial: bool) -> str {
+    let patch_str = std.json.encode(cfg)
+    let patch_parsed = try {
+        std.json.Value.parse(patch_str)?
+    } catch {
+        std.json.Bad { .. } => {
+            return std.json.format_pretty(patch_str) catch { std.json.Bad { .. } => patch_str }
+        }
+    }
+    let compact = if (base_raw_json is .Some(base_raw)) {
+        let base_parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(base_raw)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if (base_parsed is .Some(bv) && bv.is_object()) {
+            let w = std.json.Writer.new()
+            write_merged_value(mut w, bv, patch_parsed, preserve_spatial, "", cfg)
+            w.finish()
+        } else {
+            let w = std.json.Writer.new()
+            scrub_secrets_in_fresh_value(mut w, patch_parsed, "", cfg)
+            w.finish()
+        }
+    } else {
+        let w = std.json.Writer.new()
+        scrub_secrets_in_fresh_value(mut w, patch_parsed, "", cfg)
+        w.finish()
+    }
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}
+
+pub fn load_go_config_safe(path: str) -> LoadedGoConfig needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return LoadedGoConfig {
+            config: default_go_config()
+            raw_json: .None
+            from_existing_file: false
+            load_error: .Some("failed to stat config file: ${path}")
+        }
+    }
+    if (!exists) {
+        return LoadedGoConfig.empty()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return LoadedGoConfig {
+            config: default_go_config()
+            raw_json: .None
+            from_existing_file: true
+            load_error: .Some("failed to read config file: ${path}")
+        }
+        std.Malformed { .. } => return LoadedGoConfig {
+            config: default_go_config()
+            raw_json: .None
+            from_existing_file: true
+            load_error: .Some("config file is not valid UTF-8: ${path}")
+        }
+    }
+    match (decode_go_config_lossless(raw)) {
+        .Ok(loaded) => loaded
+        .Err(err) => LoadedGoConfig {
+            config: default_go_config()
+            raw_json: .Some(raw)
+            from_existing_file: true
+            load_error: .Some(err)
+        }
+    }
+}
+
+pub fn save_go_config_safe(path: str, loaded: LoadedGoConfig, updated: GoConfig) -> Result<LoadedGoConfig, str> needs { std.sys.Fs } {
+    // Hard write-guard: NEVER overwrite a config file that failed to parse on load!
+    if (loaded.load_error is .Some(err)) {
+        return .Err("refusing to overwrite config after load error: ${err}")
+    }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return .Err("failed to check existing config: ${path}")
+    }
+    if (exists) {
+        let cur = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => return .Err("failed to read existing config for backup: ${path}")
+        }
+        // First-write safety snapshot: write .pre-blood.bak once and never clobber it.
+        let pre_bak = "${path}.pre-blood.bak"
+        let has_pre = std.sys.Fs.exists(pre_bak) catch {
+            std.sys.IoError { .. } => return .Err("failed to check pre-blood backup: ${pre_bak}")
+        }
+        if (!has_pre) {
+            std.sys.Fs.write(pre_bak, cur) catch {
+                std.sys.IoError { .. } => return .Err("failed to write pre-blood backup: ${pre_bak}")
+            }
+        }
+        // Rotate 5 backups: .bak.4 -> .bak.5 ... .bak.1 -> .bak.2, current -> .bak.1
+        let i: u64 = GO_MAX_CONFIG_BACKUPS
+        while (i > 1) {
+            let src = "${path}.bak.${i - 1}"
+            let dst = "${path}.bak.${i}"
+            let src_exists = std.sys.Fs.exists(src) catch {
+                std.sys.IoError { .. } => return .Err("failed to check backup: ${src}")
+            }
+            if (src_exists) {
+                let data = std.sys.Fs.read(src) catch {
+                    std.sys.IoError { .. } => return .Err("failed to read backup: ${src}")
+                }
+                std.sys.Fs.write(dst, data) catch {
+                    std.sys.IoError { .. } => return .Err("failed to write rotated backup: ${dst}")
+                }
+            }
+            i -= 1
+        }
+        std.sys.Fs.write("${path}.bak.1", cur) catch {
+            std.sys.IoError { .. } => return .Err("failed to write .bak.1 for: ${path}")
+        }
+    }
+    let preserve_spatial = loaded.raw_json.is_some() &&
+        updated.audio.spatial_audio == loaded.config.audio.spatial_audio
+    let encoded = encode_go_config_merged(updated, loaded.raw_json, preserve_spatial)
+    std.sys.write_text(path, encoded) catch {
+        std.sys.IoError { .. } => return .Err("failed to write config atomically: ${path}")
+    }
+    .Ok(LoadedGoConfig {
+        config: updated.clone()
+        raw_json: .Some(encoded)
+        from_existing_file: true
+        load_error: .None
+    })
+}
+
+fn overlay_legacy_base_config(base: Config, mut cfg: GoConfig) {
+    cfg.audio.volume = base.audio.volume
+    if (!base.audio.output_device_id.trim().is_empty()) {
+        cfg.audio.device_id = base.audio.output_device_id.clone()
+    }
+    if (base.audio.outputs.len() > 0) {
+        let outs: Vec<GoAudioOutputDef> = []
+        for o in base.audio.outputs {
+            outs.push(GoAudioOutputDef {
+                id: o.id.clone()
+                name: o.name.clone()
+                device_id: o.device_id.clone()
+                device_name: o.device_name.clone()
+                volume: o.volume
+            })
+        }
+        cfg.audio.outputs = outs
+    }
+    cfg.audio.spatial_audio.enabled = base.audio.spatial_enabled
+    cfg.audio.spatial_audio.room_ambience = base.audio.spatial_ambience
+    if (!base.tts.model_family.trim().is_empty()) {
+        cfg.tts.model_family = base.tts.model_family.clone()
+    }
+    cfg.queue.max_age_seconds = base.queue.max_age_seconds
+    cfg.queue.catchup_threshold = base.queue.catchup_threshold
+    cfg.queue.catchup_speed = base.queue.catchup_speed
+    cfg.translation.enabled = base.translation.enabled
+    if (!base.translation.target_lang.trim().is_empty()) {
+        cfg.translation.target_lang = base.translation.target_lang.clone()
+    }
+    if (base.translation.min_confidence > 0.0f32) {
+        cfg.translation.min_confidence = base.translation.min_confidence.to_f64()
+    }
+    cfg.websocket.enabled = base.websocket.enabled
+    if (!base.websocket.host.trim().is_empty()) {
+        cfg.websocket.host = base.websocket.host.clone()
+    }
+    cfg.websocket.port = normalize_websocket_port(base.websocket.port)
+    cfg.global_chat_rules.speak_names = base.global_chat_rules.speak_names
+    cfg.global_chat_rules.speak_emotes = base.global_chat_rules.speak_emotes
+    cfg.global_chat_rules.deduplicate_emotes = base.global_chat_rules.deduplicate_emotes
+    cfg.global_chat_rules.strip_emote_prefixes = base.global_chat_rules.strip_emote_prefixes
+    cfg.global_chat_rules.max_duplicate_words = base.global_chat_rules.max_duplicate_words
+    cfg.global_chat_rules.strip_zalgo = base.global_chat_rules.strip_zalgo
+    cfg.global_chat_rules.strip_ascii_art = base.global_chat_rules.strip_ascii_art
+    cfg.global_chat_rules.speak_platform_name = base.global_chat_rules.speak_platform_name
+    if (!base.global_chat_rules.default_voice.trim().is_empty()) {
+        cfg.global_chat_rules.default_voice = base.global_chat_rules.default_voice.clone()
+    }
+    cfg.global_chat_rules.default_speed = base.global_chat_rules.default_speed
+    cfg.global_chat_rules.default_pitch = clamp_pitch_semitones(base.global_chat_rules.default_pitch)
+    if (base.global_chat_rules.blocked_words.len() > 0) {
+        cfg.safety.blocked_words = base.global_chat_rules.blocked_words.clone()
+    }
+    base.viewers.for_each { k, v =>
+        cfg.viewers.insert(k.clone(), GoViewerConfig {
+            platform: ""
+            user_id: k.clone()
+            voice: v.voice.clone()
+            pitch: clamp_pitch_semitones(v.pitch)
+            ignored: v.muted
+        })
+    }
+    base.platforms.for_each { pk, p =>
+        let target = if (cfg.platforms.get_view(pk) is .Some(ev)) {
+            ev.to_owned()
+        } else {
+            GoPlatformConfig {}
+        }
+        target.enabled = p.enabled
+        if (!p.channel.trim().is_empty()) {
+            target.account_name = p.channel.clone()
+        }
+        target.overrides.speak_names_mode = p.overrides.speak_names_mode.clone()
+        target.overrides.speak_emotes_mode = p.overrides.speak_emotes_mode.clone()
+        target.overrides.deduplicate_emotes_mode = p.overrides.deduplicate_emotes_mode.clone()
+        target.overrides.max_duplicate_words_mode = p.overrides.max_duplicate_words_mode.clone()
+        target.overrides.speak_platform_name_mode = p.overrides.speak_platform_name_mode.clone()
+        if (!p.overrides.voice.trim().is_empty()) {
+            target.overrides.default_voice = p.overrides.voice.clone()
+            target.overrides.voice_override_mode = "custom"
+        }
+        if (p.overrides.speed > 0.0f32) {
+            target.overrides.default_speed = p.overrides.speed
+            target.overrides.voice_override_mode = "custom"
+        }
+        cfg.platforms.insert(pk.clone(), target)
+    }
+}
+
+// One-time migration helper from legacy Blood blood-config.json (FullConfig or bare Config)
+// into a GoConfig when no Go config.json exists yet.
+pub fn import_legacy_blood_config_json(blood_json: str, mut cfg: GoConfig) -> Result<(), str> {
+    let trimmed = blood_json.trim()
+    if (trimmed.is_empty()) {
+        return .Err("legacy blood config JSON is empty")
+    }
+    let as_full: Option<FullConfig> = try {
+        .Some(std.json.decode<FullConfig>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if (as_full is .Some(full)) {
+        overlay_legacy_base_config(full.base, mut cfg)
+        cfg.audio.spatial_audio.enabled = full.spatial.enabled
+        cfg.audio.spatial_audio.spatialize_alerts = full.spatial.spatialize_alerts
+        cfg.audio.spatial_audio.room_ambience = full.spatial.room_ambience
+        cfg.bots.ignore_known_bots = full.bots.ignore_known_bots
+        cfg.bots.ignore_broadcaster = full.bots.ignore_broadcaster
+        cfg.bots.auto_update = full.bots.auto_update
+        cfg.bots.custom_bots = full.bots.custom_bots.clone()
+        cfg.logging.enabled = full.logging.enabled
+        cfg.logging.log_stt = .Some(full.logging.log_stt)
+        cfg.logging.log_stt_when_offline = full.logging.log_stt_when_offline
+        cfg.logging.backend = full.logging.backend.clone()
+        cfg.logging.db_path = full.logging.db_path.clone()
+        cfg.logging.chat_retention_days = full.logging.chat_retention_days
+        cfg.logging.event_retention_days = full.logging.event_retention_days
+        cfg.logging.session_resume_window_minutes = full.logging.session_resume_window_minutes
+        cfg.logging.chat_scale = full.logging.chat_scale
+        cfg.logging.chat_scroll_direction = full.logging.chat_scroll_direction.clone()
+        cfg.logging.summary_position = full.logging.summary_position.clone()
+        cfg.logging.animate_emotes = full.logging.animate_emotes
+        cfg.logging.show_chat_input = full.logging.show_chat_input
+        cfg.logging.group_consecutive_messages = full.logging.group_consecutive_messages
+        cfg.logging.use_chat_overlay_style = .Some(full.logging.use_chat_overlay_style)
+        cfg.logging.log_style_json = full.logging.log_style_json.clone()
+        cfg.remote.enabled = full.remote.enabled
+        cfg.remote.endpoint_url = full.remote.endpoint_url.clone()
+        cfg.remote.offload_tts = full.remote.offload_tts
+        cfg.remote.tts_models = full.remote.tts_models.clone()
+        cfg.remote.offload_stt = full.remote.offload_stt
+        cfg.remote.offload_translate = full.remote.offload_translate
+        cfg.remote.fallback_to_local = full.remote.fallback_to_local
+        cfg.remote.translate_model = full.remote.translate_model.clone()
+        cfg.plugins.enabled = full.plugins.enabled
+        cfg.plugins.disabled_plugins = full.plugins.disabled_plugins.clone()
+        full.plugins.trusted_native.for_each { pid, sha =>
+            cfg.plugins.trusted_native.insert(pid.clone(), GoTrustedNativePlugin { sha256: sha.clone() })
+        }
+        cfg.voice_subtitles.enabled = full.subtitles.enabled
+        cfg.voice_detection.enabled = full.voice_detection.enabled
+        cfg.voice_detection.wake_word = full.voice_detection.wake_word.clone()
+        cfg.voice_detection.wake_window_sec = full.voice_detection.wake_window_sec
+        cfg.voice_detection.wake_sound_enabled = full.voice_detection.wake_sound_enabled
+        cfg.voice_detection.response_voice_id = full.voice_detection.response_voice_id.clone()
+        cfg.voice_detection.response_speed = full.voice_detection.response_speed
+        cfg.voice_detection.response_pitch = full.voice_detection.response_pitch
+        cfg.voice_detection.response_output_id = full.voice_detection.response_output_id.clone()
+        normalize_go_config(mut cfg)
+        return .Ok(())
+    }
+    let as_base = try {
+        std.json.decode<Config>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("unrecognized legacy blood config JSON")
+    }
+    overlay_legacy_base_config(as_base, mut cfg)
+    normalize_go_config(mut cfg)
+    .Ok(())
+}
