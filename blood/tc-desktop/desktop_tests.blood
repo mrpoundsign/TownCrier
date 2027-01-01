@@ -85,7 +85,7 @@ test "full desktop app navigates all tabs, bot sub-tabs, settings sections, and 
 
     w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("topbar").child("nav_bot") }, draw_desktop, on_desktop)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("ad_top").child("dryrun") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("ad_top").child("testrun") }, draw_desktop, on_desktop)
     assert s.bot_trace.len() > 0
 
     for bt in [BotSubTab.CommandsVoice, .TriggersTimers, .QueuesVars, .ObsStudio, .StreamerBot, .ActionsSteps] {
@@ -1162,4 +1162,761 @@ test "wave 3 full settings parity renders cleanly across all 15 sections with po
         assert w.rect_of(ui.key("root")) is .Some(_)
     }
     w.close()
+}
+
+test "fix A timer startup seeding, offline gating, initial delay, and min_chat_lines" {
+    let s = DesktopState.live_init_go(
+        tc_config.LoadedGoConfig.empty(),
+        [], [], [], [],
+    )
+    let base_ms: i64 = 1_798_789_122_000
+    s.now_ms = base_ms
+
+    let bot = tc_config.GoBotAutomationConfig {
+        enabled: true
+        timer_min_gap_seconds: 300
+        actions: [
+            tc_config.GoBotActionDef {
+                id: "act-catchup"
+                name: "Catchup"
+                group: "General"
+                enabled: true
+                queue_id: "default"
+                sub_actions: [
+                    tc_config.GoBotSubActionDef { kind: "comment", enabled: true, text: "catchup" }
+                ]
+            }
+        ]
+        timers: [
+            tc_config.GoBotTimerDef {
+                id: "tm-catchup"
+                name: "Catchup"
+                enabled: true
+                interval_seconds: 900
+                initial_delay_seconds: 900
+                live_only: true
+                min_chat_lines: 10
+                action_id: "act-catchup"
+            }
+        ]
+    }
+    hydrate_go_bot_into_state(mut s, bot)
+    assert s.timers.len() == 1u64
+    assert s.timers[0].id == "tm-catchup"
+    assert s.timers[0].live_only
+    assert s.timers[0].initial_delay_sec == 900
+    assert s.timers[0].min_chat_lines == 10
+    assert s.bot_timer_min_gap_sec == 300
+    assert s.timers[0].last_fired_ms == base_ms
+
+    // Tick while offline -> 0 commands emitted even past initial_delay
+    s.pending_cmds.clear()
+    s.now_ms = base_ms + 1_200_000
+    s.tick_count = 29u64
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .Tick, mut cmds)
+    assert s.pending_cmds.len() == 0u64 && s.timers[0].ticks == 0u64
+
+    // Go live at base_ms
+    s.now_ms = base_ms
+    let _ = s.session.stream_sessions.update_platform_live("twitch", "mrpoundsign", true, s.now_ms)
+    s.pending_cmds.clear()
+    s.tick_count = 29u64
+    apply_msg(mut s, .Tick, mut cmds)
+    assert s.pending_cmds.len() == 0u64 && s.timers[0].ticks == 0u64
+
+    // Tick at +300s -> 0 commands emitted
+    s.now_ms = base_ms + 300_000
+    s.pending_cmds.clear()
+    s.tick_count = 29u64
+    apply_msg(mut s, .Tick, mut cmds)
+    assert s.pending_cmds.len() == 0u64 && s.timers[0].ticks == 0u64
+
+    // Add 5 real chat lines
+    for i in 0..5 {
+        ingest_ev(mut s, tc_chat.Event {
+            id: "c-${i}", platform: "twitch", kind: .Message
+            user_name: "viewer${i}", display_name: "Viewer${i}", text: "hello ${i}"
+        }, "", "12:00:00")
+    }
+    s.pending_cmds.clear()
+
+    // Tick at +900s with only 5 chat lines -> 0 commands emitted
+    s.now_ms = base_ms + 900_000
+    s.tick_count = 29u64
+    apply_msg(mut s, .Tick, mut cmds)
+    assert s.pending_cmds.len() == 0u64 && s.timers[0].ticks == 0u64
+
+    // Add 5 more chat lines (total 10)
+    for i in 5..10 {
+        ingest_ev(mut s, tc_chat.Event {
+            id: "c-${i}", platform: "twitch", kind: .Message
+            user_name: "viewer${i}", display_name: "Viewer${i}", text: "hello ${i}"
+        }, "", "12:01:00")
+    }
+    s.pending_cmds.clear()
+
+    // Tick at +900s -> fires Catchup ONCE
+    s.tick_count = 29u64
+    apply_msg(mut s, .Tick, mut cmds)
+    let fired_count: u64 = 0u64
+    for c in s.pending_cmds {
+        if (c is .RunRichBotAction { action_id, .. }) {
+            if (action_id == "act-catchup") { fired_count += 1u64 }
+        }
+    }
+    assert fired_count == 1u64
+    assert s.timers[0].ticks == 1u64
+
+    // Subsequent tick at same time does NOT fire again
+    s.pending_cmds.clear()
+    s.tick_count = 29u64
+    apply_msg(mut s, .Tick, mut cmds)
+    let fired_again: u64 = 0u64
+    for c in s.pending_cmds {
+        if (c is .RunRichBotAction { action_id, .. }) {
+            if (action_id == "act-catchup") { fired_again += 1u64 }
+        }
+    }
+    assert fired_again == 0u64 && s.timers[0].ticks == 1u64
+}
+
+test "fix B go_sub_action_to_step and steps_to_rich preserve Catchup params without _tc_ collisions" {
+    let params: Map<str, str> = Map.new()
+    params.insert("scope", "recent")
+    params.insert("fallback_minutes", "15")
+    params.insert("recent_windows", "3")
+    params.insert("skip_on_invalid_mode", "true")
+
+    let sa = tc_config.GoBotSubActionDef {
+        id: "sa-catchup-0"
+        kind: "plugin_action"
+        enabled: true
+        stop_on_error: true
+        scope: "global_persistent"
+        plugin_uuid: "com.github.mrpoundsign.towncrier.session-summary"
+        plugin_action_id: "catchup"
+        params: params
+    }
+    let step = go_sub_action_to_step(sa)
+    let rich_vec = steps_to_rich([step])
+    assert rich_vec.len() == 1u64
+    let r = rich_vec[0]
+    assert r.kind == "plugin_action"
+    assert r.enabled
+    assert r.stop_on_error
+    assert r.scope == "global_persistent"
+    assert r.plugin_uuid == "com.github.mrpoundsign.towncrier.session-summary"
+    assert r.plugin_action_id == "catchup"
+    assert r.params.lookup("scope") == .Some("recent")
+    assert r.params.lookup("fallback_minutes") == .Some("15")
+    assert r.params.lookup("recent_windows") == .Some("3")
+    assert r.params.lookup("skip_on_invalid_mode") == .Some("true")
+    for k in r.params.keys_view() {
+        assert !k.starts_with("_tc_")
+    }
+}
+
+test "fix C auto_start_eligible_plugins, TogglePluginDisabled, TogglePluginsEnabled, and StartPluginLive honor disabled state" {
+    let s = DesktopState {}
+    s.is_live = true
+    s.plugins_enabled = true
+    s.discovered_plugins = [
+        tc_pluginhost.DiscoveredPlugin {
+            id: "com.example.enabled", name: "Enabled Plugin", backend: "wasm"
+            has_binary: true, artifact_path: "/plugins/enabled.wasm", sha256_hex: "aaa"
+        }
+        tc_pluginhost.DiscoveredPlugin {
+            id: "com.example.disabled", name: "Disabled Plugin", backend: "wasm"
+            has_binary: true, artifact_path: "/plugins/disabled.wasm", sha256_hex: "bbb"
+        }
+    ]
+    s.disabled_plugins = ["  COM.EXAMPLE.DISABLED  "]
+
+    // auto_start_eligible_plugins skips disabled UUID (case-insensitive) and starts only enabled
+    s.pending_cmds.clear()
+    auto_start_eligible_plugins(mut s)
+    assert s.pending_cmds.len() == 1u64
+    match (s.pending_cmds[0]) {
+        .StartPlugin(dp) => assert dp.id == "com.example.enabled"
+        _ => assert false
+    }
+
+    // StartPluginLive refuses disabled plugin
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.pending_cmds.clear()
+    apply_msg(mut s, .StartPluginLive(1u64), mut cmds)
+    assert s.pending_cmds.len() == 0u64
+
+    // TogglePluginDisabled emits .StopPlugin for running/starting plugin
+    s.plugin_running.insert("com.example.enabled", true)
+    s.pending_cmds.clear()
+    let _ = apply_go_settings_msg(mut s, .TogglePluginDisabled("com.example.enabled"))
+    assert !s.plugin_starting.contains("com.example.enabled")
+    assert !(s.plugin_running.lookup("com.example.enabled") ?? false)
+    assert s.pending_cmds.len() == 1u64
+    match (s.pending_cmds[0]) {
+        .StopPlugin(pid) => assert pid == "com.example.enabled"
+        _ => assert false
+    }
+
+    // Re-enable com.example.enabled -> auto-starts again
+    s.pending_cmds.clear()
+    let _ = apply_go_settings_msg(mut s, .TogglePluginDisabled("com.example.enabled"))
+    assert s.pending_cmds.len() == 1u64
+    match (s.pending_cmds[0]) {
+        .StartPlugin(dp) => assert dp.id == "com.example.enabled"
+        _ => assert false
+    }
+
+    // TogglePluginsEnabled off -> stops running plugins; auto_start skips all while off
+    s.plugin_running.insert("com.example.enabled", true)
+    s.pending_cmds.clear()
+    let _ = apply_go_settings_msg(mut s, .TogglePluginsEnabled)
+    assert !s.plugins_enabled
+    assert s.pending_cmds.len() == 1u64
+    match (s.pending_cmds[0]) {
+        .StopPlugin(pid) => assert pid == "com.example.enabled"
+        _ => assert false
+    }
+    s.pending_cmds.clear()
+    auto_start_eligible_plugins(mut s)
+    assert s.pending_cmds.len() == 0u64
+    s.pending_cmds.clear()
+    apply_msg(mut s, .StartPluginLive(0u64), mut cmds)
+    assert s.pending_cmds.len() == 0u64
+
+    // Host config snapshot carries plugins_enabled and disabled_plugins
+    let snap = build_plugin_host_config(s)
+    assert !snap.plugins_enabled
+    assert snap.disabled_plugins.len() == 1u64
+}
+
+priv fn draw_plugins_go_test_root(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    v.col("root", ui.Box.col(8.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+        draw_plugins_go_cards(s, mut v)
+    }
+}
+
+priv fn on_plugins_go_test_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+    let out = cmds
+    apply_msg(mut s, move msg, mut out)
+    move out
+}
+
+test "bot speak_tts emits log_event false even when log_enabled is true" {
+    let s = DesktopState {}
+    s.is_live = true
+    s.log_enabled = true
+    s.default_speed = 1.0
+    s.default_pitch = 0.0
+    s.pending_cmds.clear()
+    let effs: Vec<tc_bot.RichBotEffect> = [
+        tc_bot.RichBotEffect { kind: "speak_tts", target: "af_heart", text: "Hello from bot" }
+    ]
+    dispatch_rich_effects(mut s, effs.view_of())
+    assert s.pending_cmds.len() == 1u64
+    match (s.pending_cmds[0]) {
+        .Speak { platform, user, text, log_event, .. } => {
+            assert platform == "bot"
+            assert user == "Bot"
+            assert text == "Hello from bot"
+            assert !log_event
+        }
+        _ => assert false
+    }
+}
+
+test "build_plugin_host_config populates llm_config and plugin_settings_json" {
+    let s = DesktopState {}
+    s.session.config.remote.enabled = true
+    s.remote_url = "http://192.168.86.125:8088"
+    s.remote_bearer = "tok-abc"
+    s.trans_use_ollama = true
+    s.trans_ollama_url = "http://192.168.86.15:11434"
+    s.trans_ollama_model = "   "
+
+    let pm: Map<str, std.json.Value> = Map.new()
+    pm.insert("greeting", .Str { value: "hi there" })
+    pm.insert("enabled", .Bool { value: true })
+    s.go_plugin_settings.insert("com.example.llm", pm)
+
+    let snap = build_plugin_host_config(s)
+    assert snap.llm_config.remote_enabled
+    assert snap.llm_config.remote_url == "http://192.168.86.125:8088"
+    assert snap.llm_config.remote_bearer == "tok-abc"
+    assert snap.llm_config.remote_client_id == "towncrier-blood"
+    assert snap.llm_config.ollama_enabled
+    assert snap.llm_config.ollama_url == "http://192.168.86.15:11434"
+    assert snap.llm_config.ollama_model == "gemma4:12b"
+    assert snap.llm_config.ollama_api_key == ""
+
+    let encoded_opt = snap.plugin_settings_json.lookup("com.example.llm")
+    assert encoded_opt is .Some(_)
+    let encoded = encoded_opt ?? ""
+    assert encoded.contains("\"greeting\":\"hi there\"")
+    assert encoded.contains("\"enabled\":true")
+}
+
+test "PluginGlobalSettingsSaved merges without clobbering existing keys and marks config dirty" {
+    let s = DesktopState {}
+    s.is_live = true
+    s.config_dirty = false
+    let existing: Map<str, std.json.Value> = Map.new()
+    existing.insert("keep_me", .Str { value: "preserved" })
+    existing.insert("count", std.json.Value.parse("1") catch { _ => .Null })
+    s.go_plugin_settings.insert("com.example.merge", existing)
+
+    apply_backend_event(mut s, .PluginGlobalSettingsSaved {
+        plugin_uuid: "com.example.merge"
+        settings_json: "{\"count\":7,\"added\":\"ok\"}"
+    })
+    assert s.config_dirty
+    let pm_opt = s.go_plugin_settings.get_view("com.example.merge")
+    assert pm_opt is .Some(_)
+    if (pm_opt is .Some(pm)) {
+        assert pm.lookup("keep_me") == .Some(.Str { value: "preserved" })
+        assert pm.lookup("added") == .Some(.Str { value: "ok" })
+        let count_v = pm.get_view("count")
+        assert count_v is .Some(.Number { .. })
+        if (count_v is .Some(cv)) {
+            assert std.json.encode(cv.to_owned()) == "7"
+        }
+    }
+}
+
+test "SetPluginSettingTyped stores clean JSON types, guards invalid input, and emits UpdatePluginGlobalSettings" {
+    let s = DesktopState {}
+    s.is_live = true
+    s.config_dirty = false
+    s.pending_cmds.clear()
+
+    // String is stored as plain JSON string (no double-quoting)
+    let _ = apply_go_settings_msg(mut s, .SetPluginSettingTyped {
+        plugin_id: "com.example.typed", key: "mode", value_json: std.json.encode("fast")
+    })
+    // Bool
+    let _ = apply_go_settings_msg(mut s, .SetPluginSettingTyped {
+        plugin_id: "com.example.typed", key: "active", value_json: "true"
+    })
+    // Number
+    let _ = apply_go_settings_msg(mut s, .SetPluginSettingTyped {
+        plugin_id: "com.example.typed", key: "limit", value_json: "25"
+    })
+    assert s.config_dirty
+    assert s.pending_cmds.len() == 3u64
+    match (s.pending_cmds[2]) {
+        .UpdatePluginGlobalSettings { plugin_uuid, settings_json } => {
+            assert plugin_uuid == "com.example.typed"
+            assert settings_json.contains("\"mode\":\"fast\"")
+            assert settings_json.contains("\"active\":true")
+            assert settings_json.contains("\"limit\":25")
+        }
+        _ => assert false
+    }
+
+    // Invalid/empty value_json does NOT overwrite or corrupt existing numeric value
+    s.pending_cmds.clear()
+    let _ = apply_go_settings_msg(mut s, .SetPluginSettingTyped {
+        plugin_id: "com.example.typed", key: "limit", value_json: ""
+    })
+    let _ = apply_go_settings_msg(mut s, .SetPluginSettingTyped {
+        plugin_id: "com.example.typed", key: "limit", value_json: "not-json"
+    })
+    assert s.pending_cmds.len() == 0u64
+    if (s.go_plugin_settings.get_view("com.example.typed") is .Some(pm)) {
+        assert pm.lookup("mode") == .Some(.Str { value: "fast" })
+        assert pm.lookup("active") == .Some(.Bool { value: true })
+        let lv = pm.get_view("limit")
+        assert lv is .Some(.Number { .. })
+        if (lv is .Some(v)) { assert std.json.encode(v.to_owned()) == "25" }
+    } else {
+        assert false
+    }
+}
+
+test "draw_plugins_go_cards renders schema controls and unschema summary without raw JSON or delete buttons" {
+    let s = DesktopState {}
+    let schema: Vec<tc_proto.SettingField> = [
+        tc_proto.SettingField { key: "enabled", label: "Enable Feature", field_type: .Bool, section: "General", help: "Turns it on." }
+        tc_proto.SettingField {
+            key: "style", label: "Display Style", field_type: .Select, section: "General"
+            options: [
+                tc_proto.SelectOption { label: "Compact", value: "compact" }
+                tc_proto.SelectOption { label: "Expanded", value: "expanded" }
+            ]
+        }
+        tc_proto.SettingField { key: "interval", label: "Interval", field_type: .Number, section: "Timing", unit: "sec", placeholder: "30" }
+        tc_proto.SettingField { key: "prefix", label: "Prefix", field_type: .Text, section: "Timing", placeholder: "Bot:" }
+        tc_proto.SettingField { key: "status_info", label: "Status", field_type: .Info, section: "Info" }
+        tc_proto.SettingField { key: "secret_tok", label: "API Key", field_type: .Password, section: "Auth" }
+        tc_proto.SettingField { key: "docs", label: "Docs", field_type: .Link, section: "Auth" }
+        tc_proto.SettingField { key: "refresh_btn", label: "Refresh", field_type: .Button, section: "Auth" }
+    ]
+    s.plugin_manifest_meta.insert("com.example.ui", PluginManifestLoaded {
+        discovered_id: "com.example.ui"
+        uuid: "com.example.ui"
+        name: "Example UI Plugin"
+        version: "1.0.0"
+        global_settings_schema: schema
+    })
+    let pm: Map<str, std.json.Value> = Map.new()
+    pm.insert("enabled", .Bool { value: false })
+    pm.insert("style", .Str { value: "compact" })
+    pm.insert("interval", std.json.Value.parse("45") catch { _ => .Null })
+    pm.insert("prefix", .Str { value: "Hello" })
+    let info_val = std.json.Value.parse("{\"text\":\"Connected cleanly\",\"copyable\":true}") catch { _ => .Null }
+    pm.insert("status_info", info_val)
+    let link_val = std.json.Value.parse("{\"url\":\"https://example.com\",\"label\":\"Open Docs\"}") catch { _ => .Null }
+    pm.insert("docs", link_val)
+    s.go_plugin_settings.insert("com.example.ui", pm)
+
+    let unm: Map<str, std.json.Value> = Map.new()
+    unm.insert("saved_key", .Str { value: "keep" })
+    s.go_plugin_settings.insert("com.example.native", unm)
+
+    let w = ui.Scene.open<DesktopMsg>(2048, 1280.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_plugins_go_test_root)
+
+    // Toggle the Bool field via the schema UI
+    let field_base = ui.key("root").child("pg_set_card").child("psg_0")
+    w.input_with(mut s, .Activate { id: field_base.child("fld_0").child("cb") }, draw_plugins_go_test_root, on_plugins_go_test_msg)
+    if (s.go_plugin_settings.get_view("com.example.ui") is .Some(updated)) {
+        assert updated.lookup("enabled") == .Some(.Bool { value: true })
+    } else {
+        assert false
+    }
+
+    // Select the second segment option ("expanded")
+    w.input_with(mut s, .Activate { id: field_base.child("fld_1").child("seg").index(1u64) }, draw_plugins_go_test_root, on_plugins_go_test_msg)
+    if (s.go_plugin_settings.get_view("com.example.ui") is .Some(updated)) {
+        assert updated.lookup("style") == .Some(.Str { value: "expanded" })
+    } else {
+        assert false
+    }
+    w.close()
+}
+
+test "bot Say Hello hydration, chat commands, wake-word voice trigger, and platform auto-connect" {
+    let s = DesktopState {}
+    s.is_live = true
+    s.vd_wake_word = "(hey,ok) (octo(,thorpe))"
+    s.vd_wake_window_sec = 4
+    s.now_ms = 50000
+
+    let bot_cfg = tc_config.GoBotAutomationConfig {
+        queues: [
+            tc_config.GoBotQueueDef { id: "default", name: "Default (Blocking)", blocking: true, max_pending: 64 }
+            tc_config.GoBotQueueDef { id: "concurrent", name: "Concurrent (Instant)", blocking: false, max_pending: 128 }
+            tc_config.GoBotQueueDef { id: "q-1796338564562705200", name: "Enhance", blocking: true, max_pending: 1 }
+        ]
+        actions: [
+            tc_config.GoBotActionDef {
+                id: "act-mic"
+                name: "Mic: Unmute"
+                group: "OBS"
+                queue_id: "concurrent"
+                enabled: true
+                sub_actions: [
+                    tc_config.GoBotSubActionDef {
+                        id: "s-mic"
+                        kind: "obs"
+                        enabled: true
+                        obs_operation: "set_mute"
+                        obs_mode: "unmute"
+                        obs_input: "Mic"
+                    }
+                ]
+            }
+            tc_config.GoBotActionDef {
+                id: "act-hello"
+                name: "Say Hello"
+                group: "Aloha"
+                queue_id: "default"
+                enabled: true
+                sub_actions: [
+                    tc_config.GoBotSubActionDef {
+                        id: "s-0"
+                        kind: "run_action"
+                        enabled: true
+                        target_action_id: "act-mic"
+                    }
+                    tc_config.GoBotSubActionDef {
+                        id: "s-1"
+                        kind: "speak_tts"
+                        enabled: true
+                        text: "Hello everyone!"
+                        voice_id: "bm_lewis"
+                        speed: 1.3
+                    }
+                    tc_config.GoBotSubActionDef {
+                        id: "s-2"
+                        kind: "send_chat"
+                        enabled: true
+                        text: "/me Hello everyone!"
+                        platform: "twitch"
+                    }
+                ]
+            }
+        ]
+        commands: [
+            tc_config.GoBotCommandDef {
+                id: "cmd-discord"
+                trigger: "!discord"
+                action_id: "act-hello"
+                global_cooldown_sec: 5
+                enabled: true
+            }
+        ]
+        voice_commands: [
+            tc_config.GoBotVoiceCommandDef {
+                id: "vc-hello"
+                phrase: "say hello"
+                match_mode: "phonetic"
+                ignore_wake_word: false
+                action_id: "act-hello"
+                cooldown_sec: 2
+                enabled: true
+            }
+        ]
+    }
+    hydrate_go_bot_into_state(mut s, bot_cfg)
+    assert s.bot_queues.len() == 3u64
+    let catalog = build_rich_action_catalog(s)
+    assert catalog.len() == 2u64
+    // Mic: Unmute obs_mode -> step.value == "unmute"
+    assert catalog[0].sub_actions[0].value == "unmute"
+    assert catalog[0].sub_actions[0].op == "set_mute"
+    // Say Hello speak_tts speed preserved
+    assert catalog[1].sub_actions[1].params.lookup("speed") == .Some("1.3")
+
+    // Chat command !discord emits RunRichBotAction (NOT legacy no-op Log)
+    s.pending_cmds.clear()
+    ingest_ev(mut s, tc_chat.Event {
+        id: "c1", platform: "twitch", kind: .Message, user_name: "alice", text: "!discord"
+    }, "", "12:00:00")
+    let got_chat_run = false
+    for c in s.pending_cmds {
+        if (c is .RunRichBotAction { action_id, dry_run, .. }) {
+            if (action_id == "act-hello" && !dry_run) { got_chat_run = true }
+        }
+    }
+    assert got_chat_run
+
+    // Voice transcript "Hey octo, say hello" triggers act-hello via wake_word_state + phonetic matching
+    s.pending_cmds.clear()
+    apply_backend_event(mut s, .VoiceTranscript { text: "Hey octo, say hello", now_ms: 55000 })
+    let got_vc_run = false
+    for c in s.pending_cmds {
+        if (c is .RunRichBotAction { action_id, user, dry_run, .. }) {
+            if (action_id == "act-hello" && user == "Voice" && !dry_run) { got_vc_run = true }
+        }
+    }
+    assert got_vc_run
+
+    // auto_connect_enabled_platforms connects enabled Twitch only (skips disabled platforms) and passes refresh_token & expiry
+    s.pending_cmds.clear()
+    s.platforms = [
+        PlatformRow { id: "twitch", label: "Twitch", channel: "mrpoundsign", username: "mrpoundsign", oauth_token: "tok1", enabled: true, connected: false }
+        PlatformRow { id: "youtube", label: "YouTube", channel: "@mrpoundsign", enabled: false, connected: false }
+    ]
+    s.twitch_refresh_token = "rt_bc_1"
+    s.twitch_token_expiry = 1900000000
+    s.bot_obs_enabled = true
+    s.obs_connected = false
+    s.obs_host = "127.0.0.1"
+    s.obs_port = 4455u16
+    auto_connect_enabled_platforms(mut s)
+    let got_tw = false
+    let got_yt = false
+    let got_obs = false
+    for c in s.pending_cmds {
+        match (c) {
+            .ConnectTwitch { channel, refresh_token, token_expiry_unix, .. } => {
+                if (channel == "mrpoundsign" && refresh_token == "rt_bc_1" && token_expiry_unix == 1900000000) {
+                    got_tw = true
+                }
+            }
+            .ConnectYouTube { .. } => got_yt = true
+            .ConnectObs { host, port, .. } => if (host == "127.0.0.1" && port == 4455u16) { got_obs = true }
+            _ => ()
+        }
+    }
+    assert got_tw && !got_yt && got_obs
+}
+
+test "logs filters emit QueryLogsFiltered, preserve s.feed, and return dropped_bot when hide_bots is off" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.now_ms = 1798800000000
+    s.historical_sessions = [
+        tc_eventlog.FullStreamSessionRow { id: 43, started_at: 1798500000000, ended_at: 1798519229500, platforms_json: "[\"twitch\"]", channels_json: "[]" }
+        tc_eventlog.FullStreamSessionRow { id: 42, started_at: 1797700000000, ended_at: 1797730152144, platforms_json: "[\"twitch\"]", channels_json: "[]" }
+    ]
+    s.feed = [
+        FeedEntry { id: "live-1", time_str: "12:00:00", platform: "twitch", user: "LiveUser", text: "live msg", status: "Spoken" }
+    ]
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // Opening Search & History emits QueryLogsFiltered
+    s.pending_cmds.clear()
+    apply_msg(mut s, .SelectLogsSubTab(1u64), mut cmds)
+    assert s.pending_cmds.len() == 1 && (s.pending_cmds[0] is .QueryLogsFiltered(_))
+
+    // PickLogPlatform, TogglePaidOnly, PickLogSession, ToggleLogHideBots, PickLogDatePreset all emit QueryLogsFiltered
+    s.pending_cmds.clear()
+    apply_msg(mut s, .PickLogPlatform(1u64), mut cmds)
+    assert s.pending_cmds.len() == 1
+    assert (s.pending_cmds[0] is .QueryLogsFiltered(f)) && f.platform == "twitch"
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .TogglePaidOnly, mut cmds)
+    assert s.pending_cmds.len() == 1
+    assert (s.pending_cmds[0] is .QueryLogsFiltered(f)) && f.paid_only
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .PickLogSession(42), mut cmds)
+    assert s.pending_cmds.len() == 1
+    assert (s.pending_cmds[0] is .QueryLogsFiltered(f)) && f.session_id == 42
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .ToggleLogHideBots, mut cmds)
+    assert s.pending_cmds.len() == 1
+    assert (s.pending_cmds[0] is .QueryLogsFiltered(f)) && f.hide_bots
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .PickLogDatePreset(2u64), mut cmds) // Last 24h
+    assert s.pending_cmds.len() == 1
+    assert (s.pending_cmds[0] is .QueryLogsFiltered(f)) && f.from_ms == (s.now_ms - 86_400_000)
+
+    // LogsPageLoaded updates s.log_rows & s.log_summary WITHOUT clobbering s.feed
+    let sum = tc_eventlog.AlertSummary { total_bits: 250.0, total_subs: 2 }
+    apply_backend_event(mut s, .LogsPageLoaded {
+        rows: [FeedEntry { id: "db-1", time_str: "10:00:00", platform: "twitch", user: "octothorpebot", text: "Hello!", status: "dropped_bot" }]
+        total: 1
+        offset: 0
+        summary: sum
+    })
+    assert s.log_rows_loaded && s.log_rows.len() == 1u64 && s.log_rows[0].id == "db-1"
+    assert s.log_summary.total_bits == 250.0 && s.log_summary.total_subs == 2
+    assert s.feed.len() == 1u64 && s.feed[0].id == "live-1"
+
+    // Real SQLite query: hide_bots=false returns dropped_bot rows, hide_bots=true hides them
+    provide { tc_sqlite3.Sqlite3Sys } {
+        let conn = tc_sqlite3.Db.open(":memory:") catch { _ => { assert false; return } }
+        defer { conn.close() }
+        tc_sqlite3.init_go_events_schema(conn) catch { _ => { assert false; return } }
+        tc_sqlite3.insert_event(conn, tc_eventlog.EventRecord {
+            id: "bot-msg-1", session_id: 42, created_at: 1797710000000, updated_at: 1797710000000
+            platform: "twitch", channel: "mrpoundsign", kind: "message", is_paid_event: false
+            user_id: "u-bot", user_name: "octothorpebot", display_name: "OctothorpeBot"
+            raw_text: "Hello chat!", spoken_text: "", voice_id: "", outcome: tc_eventlog.OUTCOME_DROPPED_BOT
+        }) catch { _ => { assert false; return } }
+        tc_sqlite3.insert_event(conn, tc_eventlog.EventRecord {
+            id: "chat-msg-1", session_id: 42, created_at: 1797710001000, updated_at: 1797710001000
+            platform: "twitch", channel: "mrpoundsign", kind: "message", is_paid_event: false
+            user_id: "u-1", user_name: "alice", display_name: "Alice"
+            raw_text: "Hi!", spoken_text: "Hi!", voice_id: "af_heart", outcome: tc_eventlog.OUTCOME_SPOKEN, spoken: true
+        }) catch { _ => { assert false; return } }
+
+        let all_r = tc_sqlite3.query_events(conn, tc_eventlog.QueryFilter { session_id: 42, hide_bots: false }) catch { _ => { assert false; return } }
+        assert all_r.total_count == 2
+        let nobot_r = tc_sqlite3.query_events(conn, tc_eventlog.QueryFilter { session_id: 42, hide_bots: true }) catch { _ => { assert false; return } }
+        assert nobot_r.total_count == 1 && nobot_r.entries[0].id == "chat-msg-1"
+    }
+}
+
+test "bot Test Run executes live with Go test_args defaults/overrides and opens trace modal without re-running on View Trace" {
+    let ta: Map<str, str> = Map.new()
+    ta.insert("%arg0%", "@KarenChauDesigns")
+    ta.insert("user", "Alice")
+    let act = ActionItem {
+        id: "act-hello", name: "Say Hello", group: "Aloha", queue_id: "default", enabled: true
+        test_args: ta
+        steps: [
+            PersistedActionStep { kind: "speak_tts", target: "bm_lewis", text: "Hi %user% and %targetUser%!", value: "" }
+            PersistedActionStep { kind: "send_chat", target: "twitch", text: "/me Hi %user%!", value: "" }
+        ]
+    }
+    // Verify build_action_test_run_args matches Go defaults + derived fields
+    let built = build_action_test_run_args(act, "mrpoundsign")
+    assert built.lookup("platform") == .Some("twitch")
+    assert built.lookup("user") == .Some("Alice")
+    assert built.lookup("displayName") == .Some("Alice")
+    assert built.lookup("arg0") == .Some("@KarenChauDesigns")
+    assert built.lookup("targetUser") == .Some("KarenChauDesigns")
+    assert built.lookup("rawInput") == .Some("@KarenChauDesigns")
+    assert built.lookup("channel") == .Some("mrpoundsign")
+
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.platforms = [PlatformRow { id: "twitch", label: "Twitch", channel: "mrpoundsign", enabled: true }]
+    s.actions = [act]
+    s.selected_action_idx = 0u64
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // .RunBotTest emits live RunRichBotAction (dry_run: false, open_modal: true, extra_args populated)
+    s.pending_cmds.clear()
+    apply_msg(mut s, .RunBotTest, mut cmds)
+    assert s.pending_cmds.len() == 1
+    assert (s.pending_cmds[0] is .RunRichBotAction { action_id, dry_run, open_modal, extra_args, .. })
+        && action_id == "act-hello"
+        && !dry_run
+        && open_modal
+        && (extra_args.lookup("targetUser") == .Some("KarenChauDesigns"))
+
+    // .OpenBotTestModal opens modal WITHOUT re-executing any action
+    s.pending_cmds.clear()
+    s.bot_test_modal_open = false
+    apply_msg(mut s, .OpenBotTestModal, mut cmds)
+    assert s.bot_test_modal_open && s.pending_cmds.len() == 0
+
+    // run_bot_worker executes Test Run live (dry_run: false, open_modal: true) and returns TTS + chat effects & open_modal: true
+    let bot_ch = std.sync.Channel.new<BotWorkerCmd>(8u64)
+    let bot_tx = bot_ch.sink()
+    let rpc_ch = std.sync.Channel.new<PluginActionRpcReq>(4u64)
+    let rpc_tx = rpc_ch.sink()
+    let ev_ch = std.sync.Channel.new<BackendEvent>(16u64)
+    let ev_tx = ev_ch.sink()
+    let pan = std.sync.Atomic.new(false)
+    let stop = std.sync.Atomic.new(false)
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        scope {
+            let bt = fork {
+                let b_ev = std.sync.Sink.share(ev_tx)
+                run_bot_worker([], [], bot_ch, rpc_tx, b_ev, pan, stop)
+                std.sync.Sink.release(move b_ev)
+            }
+            let _ = bot_tx.try_send(.EnqueueBotRun {
+                action_id: "act-hello", action_name: "Say Hello", queue_id: "default"
+                steps: steps_to_rich(s.actions[0].steps.view_of())
+                user: "Alice", platform: "twitch", raw_input: "@KarenChauDesigns"
+                dry_run: false, stop_on_error: false
+                extra_args: built, open_modal: true
+            })
+            let got = ev_ch.recv_timeout(5_000_000_000u64)
+            stop.store(true, .Release)
+            let _ = bot_tx.try_send(.Shutdown)
+            bt.join()
+            match (got) {
+                .Ok(.BotRunTrace { action_id, effects, open_modal, .. }) => {
+                    assert action_id == "act-hello"
+                    assert open_modal
+                    let saw_tts = false
+                    let saw_chat = false
+                    for eff in effects {
+                        if (eff.kind == "speak_tts" && eff.text == "Hi Alice and KarenChauDesigns!") { saw_tts = true }
+                        if (eff.kind == "send_chat" && eff.text == "/me Hi Alice!") { saw_chat = true }
+                    }
+                    assert saw_tts && saw_chat
+                }
+                _ => assert false
+            }
+        }
+    }
+    std.sync.Sink.release(move bot_tx)
+    std.sync.Sink.release(move rpc_tx)
+    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.release(move bot_ch)
+    std.sync.Channel.close_drain(move rpc_ch) { move req => release_plugin_rpc_req(move req, "closed") }
+    std.sync.Channel.release(move ev_ch)
 }

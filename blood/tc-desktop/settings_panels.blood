@@ -704,9 +704,162 @@ pub fn draw_backups_and_snapshots_cards(s: DesktopState, mut v: ui.View<DesktopM
     }
 }
 
+fn extract_setting_str(val_opt: Option<std.json.Value>, def_opt: Option<tc_proto.SettingValue>) -> str {
+    if (val_opt is .Some(jv)) {
+        match (jv) {
+            .Str { value } => return value.clone()
+            .Bool { value } => return if (value) { "true" } else { "false" }
+            .Number { value } => return std.text.show(value)
+            .Null => return ""
+            other => return std.json.encode(other)
+        }
+    }
+    if (def_opt is .Some(sv)) {
+        match (sv.kind) {
+            .StringVal(s) => return s.clone()
+            .NumberVal(n) => return std.text.show(n)
+            .BoolVal(b) => return if (b) { "true" } else { "false" }
+            _ => ()
+        }
+    }
+    ""
+}
+
+fn extract_setting_bool(val_opt: Option<std.json.Value>, def_opt: Option<tc_proto.SettingValue>) -> bool {
+    if (val_opt is .Some(jv)) {
+        match (jv) {
+            .Bool { value } => return value
+            .Str { value } => {
+                let low = std.text.ascii_lower_str(value.trim())
+                return low == "true" || low == "1" || low == "yes"
+            }
+            .Number { value } => {
+                let n = std.num.parse_f64(std.text.show(value)) catch { _ => 0.0 }
+                return n != 0.0
+            }
+            _ => return false
+        }
+    }
+    if (def_opt is .Some(sv)) {
+        if (sv.kind is .BoolVal(b)) { return b }
+    }
+    false
+}
+
+fn extract_setting_num_str(val_opt: Option<std.json.Value>, def_opt: Option<tc_proto.SettingValue>) -> str {
+    if (val_opt is .Some(jv)) {
+        match (jv) {
+            .Number { value } => return std.text.show(value)
+            .Str { value } => return value.clone()
+            _ => ()
+        }
+    }
+    if (def_opt is .Some(sv)) {
+        if (sv.kind is .NumberVal(n)) { return std.text.show(n) }
+    }
+    ""
+}
+
+fn extract_json_obj_str(keys: [str], values: [std.json.Value], name: str) -> Option<str> {
+    let n = if (keys.len() < values.len()) { keys.len() } else { values.len() }
+    for i in 0..n {
+        if (keys[i] == name) {
+            if (values[i] is .Str { value }) { return .Some(value.clone()) }
+        }
+    }
+    .None
+}
+
+fn extract_json_obj_bool(keys: [str], values: [std.json.Value], name: str) -> Option<bool> {
+    let n = if (keys.len() < values.len()) { keys.len() } else { values.len() }
+    for i in 0..n {
+        if (keys[i] == name) {
+            if (values[i] is .Bool { value }) { return .Some(value) }
+        }
+    }
+    .None
+}
+
+fn extract_info_value(val_opt: Option<std.json.Value>, def_opt: Option<tc_proto.SettingValue>) -> (str, bool) {
+    if (val_opt is .Some(jv)) {
+        match (jv) {
+            .Object { keys, values } => {
+                let txt = extract_json_obj_str(keys.view_of(), values.view_of(), "text") ?? ""
+                let cp = extract_json_obj_bool(keys.view_of(), values.view_of(), "copyable") ?? false
+                return (txt, cp)
+            }
+            .Str { value } => return (value.clone(), false)
+            _ => ()
+        }
+    }
+    if (def_opt is .Some(sv)) {
+        match (sv.kind) {
+            .InfoVal(iv) => return (iv.text.clone(), iv.copyable)
+            .StringVal(s) => return (s.clone(), false)
+            _ => ()
+        }
+    }
+    ("", false)
+}
+
+fn extract_link_value(val_opt: Option<std.json.Value>, def_opt: Option<tc_proto.SettingValue>, fallback_label: str) -> (str, str) {
+    if (val_opt is .Some(jv)) {
+        match (jv) {
+            .Object { keys, values } => {
+                let u = extract_json_obj_str(keys.view_of(), values.view_of(), "url") ?? ""
+                let l = extract_json_obj_str(keys.view_of(), values.view_of(), "label") ?? fallback_label
+                return (u, if (l.is_empty()) { u.clone() } else { l })
+            }
+            .Str { value } => return (value.clone(), if (fallback_label.is_empty()) { value.clone() } else { fallback_label })
+            _ => ()
+        }
+    }
+    if (def_opt is .Some(sv)) {
+        match (sv.kind) {
+            .LinkVal(lv) => {
+                let l = if (lv.label.is_empty()) { fallback_label } else { lv.label.clone() }
+                return (lv.url.clone(), if (l.is_empty()) { lv.url.clone() } else { l })
+            }
+            .StringVal(s) => return (s.clone(), if (fallback_label.is_empty()) { s.clone() } else { fallback_label })
+            _ => ()
+        }
+    }
+    ("", fallback_label.clone())
+}
+
+fn extract_button_value(val_opt: Option<std.json.Value>, def_opt: Option<tc_proto.SettingValue>, fallback_label: str) -> (str, bool) {
+    if (val_opt is .Some(jv)) {
+        match (jv) {
+            .Object { keys, values } => {
+                let l = extract_json_obj_str(keys.view_of(), values.view_of(), "label") ?? fallback_label
+                let dis = extract_json_obj_bool(keys.view_of(), values.view_of(), "disabled") ?? false
+                return (if (l.is_empty()) { fallback_label } else { l }, dis)
+            }
+            .Str { value } => return (if (value.is_empty()) { fallback_label } else { value.clone() }, false)
+            _ => ()
+        }
+    }
+    if (def_opt is .Some(sv)) {
+        if (sv.kind is .ButtonVal(bv)) {
+            let l = if (bv.label.is_empty()) { fallback_label } else { bv.label.clone() }
+            return (l, bv.disabled)
+        }
+    }
+    (fallback_label.clone(), false)
+}
+
+fn number_input_to_json(raw: str) -> str {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) { return "" }
+    let parsed_opt: Option<f64> = try { .Some(std.num.parse_f64(trimmed)?) } catch { _ => .None }
+    if (parsed_opt is .Some(_)) { trimmed } else { "" }
+}
+
 pub fn draw_plugins_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let body_st = tc_kit.st_body(mut v)
+    let label_st = tc_kit.st_label(mut v)
     let muted_st = tc_kit.st_muted(mut v)
+    let cap_st = tc_kit.st_faint(mut v)
 
     // Master toggle, Extra Paths & Disabled Plugins
     tc_kit.card(mut v, "pg_cfg_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
@@ -721,46 +874,196 @@ pub fn draw_plugins_go_cards(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
     }
 
-    // Declarative Plugin Settings Editor (go_plugin_settings)
-    tc_kit.card(mut v, "pg_set_card", .Fill, .Hug, 8.0, 14.0) { mut v =>
-        tc_kit.card_header(mut v, "ps_h", "Declarative Plugin Settings", "Values stored in plugins.plugin_settings (arbitrary JSON preserved losslessly)") { mut _v => () }
-        let pids: Vec<str> = []
-        s.go_plugin_settings.for_each { pid, _m => pids.push(pid.clone()) }
-        if (pids.len() == 0u64) {
-            v.text("ps_emp", "No plugin settings stored in config.json.", muted_st)
+    // Schema-Driven Plugin Settings (rendered from manifest.global_settings_schema)
+    tc_kit.card(mut v, "pg_set_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
+        tc_kit.card_header(mut v, "ps_h", "Plugin Settings", "Schema-driven plugin configuration synced with config.json and running plugins") { mut _v => () }
+        let schema_pids: Vec<str> = []
+        let schema_pid_set: Set<str> = Set.new()
+        s.plugin_manifest_meta.for_each { pid, meta =>
+            if (meta.global_settings_schema.len() > 0u64) {
+                schema_pids.push(pid.clone())
+                let _ = schema_pid_set.insert(pid.clone())
+            }
+        }
+        let unschema_pids: Vec<str> = []
+        s.go_plugin_settings.for_each { pid, pmap =>
+            if (!schema_pid_set.contains(pid) && pmap.len() > 0u64) {
+                unschema_pids.push(pid.clone())
+            }
+        }
+        if (schema_pids.len() == 0u64 && unschema_pids.len() == 0u64) {
+            v.text("ps_emp", "No plugin settings configured.", muted_st)
         } else {
-            for pi in 0..pids.len() {
-                let pid = pids[pi].clone()
-                if (s.go_plugin_settings.get_view(pid) is .Some(pmap)) {
-                    let ks: Vec<str> = []
-                    pmap.for_each { k, _val => ks.push(k.clone()) }
-                    tc_kit.well(mut v, "psg_${pi}", .Fill, 6.0) { mut v =>
-                        v.text("pid", pid, tc_kit.st_accent(mut v))
-                        for ki in 0..ks.len() {
-                            let k = ks[ki].clone()
-                            let raw_val = if (pmap.get_view(k) is .Some(jv)) {
-                                std.json.encode(jv.to_owned())
-                            } else {
-                                ""
-                            }
-                            let is_bool = raw_val == "true" || raw_val == "false"
-                            v.row("kv_${ki}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                                v.text("k", k, body_st)
-                                if (is_bool) {
-                                    let checked = raw_val == "true"
+            for pi in 0..schema_pids.len() {
+                let pid = schema_pids[pi].clone()
+                let .Some(meta) = s.plugin_manifest_meta.get_view(pid) else { continue }
+                let display_name = if (!meta.name.trim().is_empty()) { meta.name.trim() } else { pid.clone() }
+                let pmap_opt = s.go_plugin_settings.get_view(pid)
+                tc_kit.well(mut v, "psg_${pi}", .Fill, 8.0) { mut v =>
+                    v.row("phdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.text("pname", display_name, tc_kit.st_accent(mut v))
+                        if (!meta.version.trim().is_empty()) {
+                            v.text("pver", "v${meta.version.trim()}", cap_st)
+                        }
+                        v.space()
+                        v.text("pid", pid, cap_st)
+                    }
+                    let last_section = ""
+                    let has_section = false
+                    for fi in 0..meta.global_settings_schema.len() {
+                        let f = meta.global_settings_schema[fi]
+                        let sec = f.section.trim()
+                        if (!sec.is_empty() && (!has_section || sec != last_section)) {
+                            if (has_section) { tc_kit.divider(mut v, "sd_${fi}") }
+                            v.text("sec_${fi}", sec, label_st)
+                            last_section = sec
+                            has_section = true
+                        }
+                        let fld_label = if (!f.label.trim().is_empty()) { f.label.trim() } else { f.key.clone() }
+                        let val_opt: Option<std.json.Value> = match (pmap_opt) {
+                            .Some(pm) => pm.lookup(f.key)
+                            .None => .None
+                        }
+                        v.col("fld_${fi}", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            match (f.field_type) {
+                                .Bool => {
+                                    let checked = extract_setting_bool(val_opt, f.default_value)
                                     let next_s = if (checked) { "false" } else { "true" }
-                                    tc_kit.toggle(mut v, "vb", if (checked) { "true" } else { "false" }, checked, .SetPluginSettingJson { plugin_id: pid.clone(), key: k.clone(), value_json: next_s })
-                                    v.space()
-                                } else {
-                                    let pid_c = pid.clone()
-                                    let k_c = k.clone()
-                                    tc_kit.text_input(mut v, "vi", "JSON value", raw_val, .Fill) { move t =>
-                                        .SetPluginSettingJson { plugin_id: pid_c.clone(), key: k_c.clone(), value_json: t }
+                                    tc_kit.toggle(
+                                        mut v,
+                                        "cb",
+                                        fld_label,
+                                        checked,
+                                        .SetPluginSettingTyped { plugin_id: pid.clone(), key: f.key.clone(), value_json: next_s },
+                                    )
+                                }
+                                .Select => {
+                                    v.text("lbl", fld_label, body_st)
+                                    let cur_str = extract_setting_str(val_opt, f.default_value)
+                                    let labels: Vec<str> = []
+                                    let vals: Vec<str> = []
+                                    let sel_idx: u64 = 0u64
+                                    for oi in 0..f.options.len() {
+                                        let opt = f.options[oi]
+                                        labels.push(if (!opt.label.trim().is_empty()) { opt.label.clone() } else { opt.value.clone() })
+                                        vals.push(opt.value.clone())
+                                        if (opt.value == cur_str) { sel_idx = oi }
+                                    }
+                                    if (vals.len() > 0u64 && vals.len() <= 4u64) {
+                                        let pid_c = pid.clone()
+                                        let k_c = f.key.clone()
+                                        let vals_c = vals.clone()
+                                        tc_kit.segments(mut v, "seg", labels.view_of(), sel_idx) { idx =>
+                                            let chosen = if (idx < vals_c.len()) { vals_c[idx].clone() } else { "" }
+                                            .SetPluginSettingTyped { plugin_id: pid_c.clone(), key: k_c.clone(), value_json: std.json.encode(chosen) }
+                                        }
+                                    } else if (vals.len() > 4u64) {
+                                        let dd_key = "__ps__:${pid}:${f.key}"
+                                        let pid_c = pid.clone()
+                                        let k_c = f.key.clone()
+                                        let vals_c = vals.clone()
+                                        tc_kit.dropdown(
+                                            mut v,
+                                            "dd",
+                                            labels.view_of(),
+                                            sel_idx,
+                                            s.plugin_ui_dd_open == dd_key,
+                                            260.0,
+                                            .TogglePluginUiDd(dd_key),
+                                        ) { idx =>
+                                            let chosen = if (idx < vals_c.len()) { vals_c[idx].clone() } else { "" }
+                                            .SetPluginSettingTyped { plugin_id: pid_c.clone(), key: k_c.clone(), value_json: std.json.encode(chosen) }
+                                        }
+                                    } else {
+                                        let pid_c = pid.clone()
+                                        let k_c = f.key.clone()
+                                        tc_kit.text_input(mut v, "sel_in", f.placeholder, cur_str, .Fill) { move t =>
+                                            .SetPluginSettingTyped { plugin_id: pid_c.clone(), key: k_c.clone(), value_json: std.json.encode(t) }
+                                        }
                                     }
                                 }
-                                tc_kit.btn(mut v, "rm", "×", .Ghost, .None, false, .DeletePluginSetting { plugin_id: pid.clone(), key: k.clone() })
+                                .Number => {
+                                    v.row("nr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        v.text("lbl", fld_label, body_st)
+                                        let cur_num = extract_setting_num_str(val_opt, f.default_value)
+                                        let pid_c = pid.clone()
+                                        let k_c = f.key.clone()
+                                        tc_kit.text_input(mut v, "num", f.placeholder, cur_num, .Fixed(140.0)) { move t =>
+                                            .SetPluginSettingTyped { plugin_id: pid_c.clone(), key: k_c.clone(), value_json: number_input_to_json(t) }
+                                        }
+                                        if (!f.unit.trim().is_empty()) {
+                                            v.text("unit", f.unit.trim(), muted_st)
+                                        }
+                                    }
+                                }
+                                .Password => {
+                                    v.row("pw", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        v.text("lbl", fld_label, body_st)
+                                        v.text("note", "Stored securely (not written to config.json)", muted_st)
+                                    }
+                                }
+                                .Info => {
+                                    let (info_txt, copyable) = extract_info_value(val_opt, f.default_value)
+                                    v.text("lbl", fld_label, body_st)
+                                    if (!info_txt.is_empty()) {
+                                        tc_kit.well(mut v, "inf", .Fill, 6.0) { mut v =>
+                                            v.row("ir", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                                v.text("it", info_txt, body_st)
+                                                if (copyable) {
+                                                    v.space()
+                                                    tc_kit.btn(mut v, "icp", "Copy", .Secondary, .None, false, .CopyUrlToClipboard(info_txt.clone()))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .Link => {
+                                    let (link_url, link_lbl) = extract_link_value(val_opt, f.default_value, f.placeholder)
+                                    v.row("lk", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                        v.text("lbl", fld_label, body_st)
+                                        v.text("ltxt", if (!link_lbl.is_empty()) { link_lbl } else { link_url.clone() }, tc_kit.st_accent(mut v))
+                                        if (link_url.starts_with("http://") || link_url.starts_with("https://")) {
+                                            v.text("lurl", link_url.clone(), cap_st)
+                                            v.space()
+                                            tc_kit.btn(mut v, "lopen", "Open", .Secondary, .None, false, .OpenUrlExternal(link_url))
+                                        }
+                                    }
+                                }
+                                .Button => {
+                                    let (btn_lbl, btn_dis) = extract_button_value(val_opt, f.default_value, fld_label)
+                                    tc_kit.btn(
+                                        mut v,
+                                        "btn",
+                                        btn_lbl,
+                                        .Secondary,
+                                        .None,
+                                        btn_dis,
+                                        .TriggerPluginUiAction { plugin_id: pid.clone(), action_id: f.key.clone() },
+                                    )
+                                }
+                                _ => {
+                                    v.text("lbl", fld_label, body_st)
+                                    let cur_str = extract_setting_str(val_opt, f.default_value)
+                                    let pid_c = pid.clone()
+                                    let k_c = f.key.clone()
+                                    tc_kit.text_input(mut v, "txt", f.placeholder, cur_str, .Fill) { move t =>
+                                        .SetPluginSettingTyped { plugin_id: pid_c.clone(), key: k_c.clone(), value_json: std.json.encode(t) }
+                                    }
+                                }
+                            }
+                            if (!f.help.trim().is_empty()) {
+                                v.text("hlp", f.help.trim(), cap_st)
                             }
                         }
+                    }
+                }
+            }
+            for ui_idx in 0..unschema_pids.len() {
+                let pid = unschema_pids[ui_idx].clone()
+                let n_saved = if (s.go_plugin_settings.get_view(pid) is .Some(pm)) { pm.len() } else { 0u64 }
+                tc_kit.well(mut v, "psu_${ui_idx}", .Fill, 6.0) { mut v =>
+                    v.row("ur", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        v.text("up", "${pid} — ${n_saved} saved settings preserved in config.json (load plugin to edit)", muted_st)
                     }
                 }
             }

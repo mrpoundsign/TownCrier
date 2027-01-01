@@ -145,7 +145,7 @@ pub fn BotQueueManager.enqueue(mut m: BotQueueManager, run: QueuedRun) -> bool {
 // Pops the next eligible run honoring blocking (FIFO: max 1 active) vs concurrent & pause state.
 pub fn BotQueueManager.pop_ready(mut m: BotQueueManager, queue_id: str) -> Option<QueuedRun> {
     if (m.panic_aborted) { return .None }
-    let qid = m.resolve_queue_id(queue_id) ?? return .None
+    let qid = m.resolve_queue_id(queue_id) ?? "default"
     let def = m.defs.lookup(qid) ?? return .None
     if (def.paused) { return .None }
     let act = m.active_count.lookup(qid) ?? 0u64
@@ -174,7 +174,7 @@ pub fn BotQueueManager.pop_any_ready(mut m: BotQueueManager) -> Option<QueuedRun
 }
 
 pub fn BotQueueManager.mark_done(mut m: BotQueueManager, queue_id: str) {
-    let qid = m.resolve_queue_id(queue_id) ?? queue_id.clone()
+    let qid = m.resolve_queue_id(queue_id) ?? "default"
     let act = m.active_count.lookup(qid) ?? 0u64
     if (act > 0u64) {
         m.active_count.insert(qid, act - 1u64)
@@ -315,4 +315,22 @@ test "bot queue manager enforces FIFO blocking, concurrent, pause/resume, custom
     qm.clear_panic()
     assert qm.enqueue(QueuedRun { queue_id: "default", action_id: "a4", user: "u1", enqueued_ms: 4 })
     assert qm.pop_any_ready() is .Some(_)
+
+    // Unregistered custom queue falls back to "default" in enqueue, pop_ready, and mark_done
+    let qm2 = BotQueueManager.new()
+    assert qm2.enqueue(QueuedRun { queue_id: "q-missing-custom", action_id: "act_fb", user: "u1", enqueued_ms: 1 })
+    let .Some(fb) = qm2.pop_ready("q-missing-custom") else { assert false; return }
+    assert fb.action_id == "act_fb" && fb.queue_id == "default"
+    qm2.mark_done("q-missing-custom")
+    assert qm2.active_count.lookup("default") == .Some(0u64)
+
+    // Registering Go custom queue via sync_queues ("Enhance")
+    qm2.sync_queues([
+        BotQueueDef { id: "q-1796338564562705200", name: "Enhance", blocking: true, max_pending: 1u64 }
+    ])
+    assert qm2.enqueue(QueuedRun { queue_id: "q-1796338564562705200", action_id: "enh_1", user: "u1", enqueued_ms: 2 })
+    let .Some(er) = qm2.pop_ready("q-1796338564562705200") else { assert false; return }
+    assert er.action_id == "enh_1" && er.queue_id == "q-1796338564562705200"
+    qm2.mark_done("q-1796338564562705200")
+    assert qm2.active_count.lookup("q-1796338564562705200") == .Some(0u64)
 }

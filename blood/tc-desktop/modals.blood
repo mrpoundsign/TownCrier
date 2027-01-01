@@ -585,7 +585,7 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     } else {
                         tc_kit.empty_state(
                             mut v, "btr_no_steps", .Bolt, "No Steps Executed",
-                            "Add sub-action steps to this action and re-run Dry Run to inspect execution.",
+                            "Add sub-action steps to this action and click Test Run to inspect execution.",
                         )
                     }
                     if (tr.var_changes.len() > 0u64) {
@@ -622,13 +622,13 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             .None => {
                 tc_kit.empty_state(
                     mut v, "btr_empty", .FileText, "No Trace Result Available",
-                    "Run a Dry Run on any Bot Action to capture a full step trace and variable diff.",
+                    "Click Test Run on any Bot Action to capture a full step trace and variable diff.",
                 )
             }
         }
         tc_kit.divider(mut v, "btr_div")
         v.row("btr_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.btn(mut v, "btr_rerun", "Run Again", .Secondary, .Some(.Play), false, .RunBotDryRun)
+            tc_kit.btn(mut v, "btr_rerun", "Run Again", .Secondary, .Some(.Play), false, .RunBotTest)
             v.space()
             tc_kit.btn(mut v, "btr_close", "Close", .Primary, .Some(.Check), false, .CloseBotTestModal)
         }

@@ -28,6 +28,15 @@ pub struct TwitchOAuthTokens {
 }
 
 @derive(Eq, Show)
+pub struct TwitchTokenBundle {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at_unix: i64 = 0
+}
+
+pub const TWITCH_REFRESH_MARGIN_SEC: i64 = 900
+
+@derive(Eq, Show)
 pub struct ValidatedTwitchUser {
     pub user_id: str
     pub login: str
@@ -151,6 +160,41 @@ pub fn validate_oauth_token(access_token: str) -> Result<ValidatedTwitchUser, st
     parse_validate_json(resp.body)
 }
 
+pub fn ensure_valid_twitch_token(
+    client_id: str,
+    bundle: TwitchTokenBundle,
+    now_unix: i64,
+    force_refresh: bool,
+) -> Result<(TwitchTokenBundle, ValidatedTwitchUser, bool), str> needs { http.Client } {
+    let raw_acc = bundle.access_token.trim()
+    let access = if (raw_acc.starts_with("oauth:")) { raw_acc[6..raw_acc.len()].trim() } else { raw_acc }
+    let refresh = bundle.refresh_token.trim()
+    let near_expiry = now_unix > 0 && bundle.expires_at_unix > 0 && (now_unix + TWITCH_REFRESH_MARGIN_SEC) >= bundle.expires_at_unix
+
+    if (!force_refresh && !near_expiry && !access.is_empty()) {
+        if (validate_oauth_token(access) is .Ok(me)) {
+            return .Ok((TwitchTokenBundle {
+                access_token: access
+                refresh_token: refresh
+                expires_at_unix: bundle.expires_at_unix
+            }, me, false))
+        }
+    }
+
+    if (refresh.is_empty()) {
+        return .Err("Twitch OAuth token expired (no refresh token stored — sign in again)")
+    }
+    let toks = refresh_oauth_token(client_id, refresh)?
+    let next_refresh = if (!toks.refresh_token.trim().is_empty()) { toks.refresh_token.trim() } else { refresh }
+    let next_exp = if (toks.expires_in > 0 && now_unix > 0) { now_unix + toks.expires_in } else { 0 }
+    let me = validate_oauth_token(toks.access_token)?
+    .Ok((TwitchTokenBundle {
+        access_token: toks.access_token
+        refresh_token: next_refresh
+        expires_at_unix: next_exp
+    }, me, true))
+}
+
 test "twitch oauth json parsers" {
     let d_json = "{\"device_code\":\"dc123\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://www.twitch.tv/activate\",\"expires_in\":1800,\"interval\":5}"
     let .Ok(dc) = parse_device_code_json(d_json) else { assert false; return }
@@ -227,6 +271,95 @@ test "twitch oauth device flow, refresh, and validate work offline via http.Clie
     }
     provide { http.Client.Stub(move exp_cfg) } {
         assert poll_device_token("cid-test", "dc-9") == .Expired
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "ensure_valid_twitch_token handles valid, near-expiry, 401 refresh, and missing refresh token" {
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+
+    // 1. Valid non-expiring token -> no refresh
+    let valid_json = "{\"user_id\":\"10\",\"login\":\"mrpoundsign\",\"client_id\":\"cid1\"}"
+    let c1 = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: TWITCH_VALIDATE_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(valid_json))
+        ]
+    }
+    provide { http.Client.Stub(move c1) } {
+        let .Ok((b, u, refreshed)) = ensure_valid_twitch_token("cid1", TwitchTokenBundle {
+            access_token: "oauth:tok_ok", refresh_token: "rt_1", expires_at_unix: 20000
+        }, 10000, false) else { assert false; return }
+        assert !refreshed && b.access_token == "tok_ok" && u.login == "mrpoundsign"
+        assert http.ClientStubCtrl.requests().len() == 1u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // 2. Near-expiry (within 900s margin) -> proactive refresh + validate
+    let tok_json = "{\"access_token\":\"tok_new\",\"refresh_token\":\"rt_new\",\"expires_in\":14400}"
+    let c2 = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_TOKEN_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(tok_json))
+            http.StubRoute.ok(.Get, .Url { url: TWITCH_VALIDATE_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(valid_json))
+        ]
+    }
+    provide { http.Client.Stub(move c2) } {
+        let .Ok((b, _u, refreshed)) = ensure_valid_twitch_token("cid1", TwitchTokenBundle {
+            access_token: "tok_old", refresh_token: "rt_1", expires_at_unix: 10500
+        }, 10000, false) else { assert false; return }
+        assert refreshed && b.access_token == "tok_new" && b.refresh_token == "rt_new" && b.expires_at_unix == 24400
+        assert http.ClientStubCtrl.requests().len() == 2u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // 3a. HTTP 401 from /validate -> triggers /token refresh and re-validates with new token
+    // (http.Client.Stub matches routes statically by URL, so the second GET also returns 401;
+    // verify the full 3-request sequence and that req[2] carries the refreshed OAuth token.)
+    let c3a = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: TWITCH_VALIDATE_URL }, 401u16, ok_hdrs.clone(), std.bytes.of_str("{\"status\":401}"))
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_TOKEN_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(tok_json))
+        ]
+    }
+    provide { http.Client.Stub(move c3a) } {
+        assert ensure_valid_twitch_token("cid1", TwitchTokenBundle {
+            access_token: "tok_stale", refresh_token: "rt_1", expires_at_unix: 0
+        }, 10000, false).is_err()
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].url == TWITCH_VALIDATE_URL
+        assert reqs[1].url == TWITCH_TOKEN_URL
+        assert reqs[2].url == TWITCH_VALIDATE_URL
+        assert reqs[2].headers.get("Authorization") == .Some("OAuth tok_new")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // 3b. Empty access token with valid refresh token -> refreshes and validates
+    let c3b = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_TOKEN_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(tok_json))
+            http.StubRoute.ok(.Get, .Url { url: TWITCH_VALIDATE_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(valid_json))
+        ]
+    }
+    provide { http.Client.Stub(move c3b) } {
+        let .Ok((b, u, refreshed)) = ensure_valid_twitch_token("cid1", TwitchTokenBundle {
+            access_token: "", refresh_token: "rt_1", expires_at_unix: 0
+        }, 10000, false) else { assert false; return }
+        assert refreshed && b.access_token == "tok_new" && b.refresh_token == "rt_new" && u.login == "mrpoundsign"
+        assert http.ClientStubCtrl.requests().len() == 2u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // 4. Expired with no refresh token -> error
+    let c4 = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: TWITCH_VALIDATE_URL }, 401u16, ok_hdrs, std.bytes.of_str("{\"status\":401}"))
+        ]
+    }
+    provide { http.Client.Stub(move c4) } {
+        assert ensure_valid_twitch_token("cid1", TwitchTokenBundle {
+            access_token: "tok_stale", refresh_token: "", expires_at_unix: 0
+        }, 10000, false).is_err()
         assert http.ClientStubCtrl.open_body_count() == 0u64
     }
 }

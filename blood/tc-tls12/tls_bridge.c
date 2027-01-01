@@ -554,6 +554,109 @@ int32_t tc_tls12_read(int64_t handle, uint8_t *buf, int32_t cap, int32_t timeout
                 continue;
             } else if (st == SEC_E_INCOMPLETE_MESSAGE) {
                 /* Need more wire bytes below. */
+            } else if (st == SEC_I_RENEGOTIATE) {
+                /* TLS 1.3 post-handshake key/ticket update or TLS 1.2 renegotiation. */
+                SecBuffer *extra_buf = NULL;
+                for (int i = 1; i < 4; i++) {
+                    if (bufs[i].BufferType == SECBUFFER_EXTRA && bufs[i].cbBuffer > 0) extra_buf = &bufs[i];
+                }
+                if (extra_buf) {
+                    size_t ex = extra_buf->cbBuffer;
+                    memmove(c->enc_buf, extra_buf->pvBuffer, ex);
+                    c->enc_len = ex;
+                } else {
+                    c->enc_len = 0;
+                }
+                DWORD req_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT |
+                                  ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY |
+                                  ISC_REQ_STREAM;
+                DWORD out_flags = 0;
+                TimeStamp expiry;
+                SECURITY_STATUS rst = SEC_I_CONTINUE_NEEDED;
+                int ren_iters = 0;
+                while ((rst == SEC_I_CONTINUE_NEEDED || rst == SEC_E_INCOMPLETE_MESSAGE) && ren_iters < 32) {
+                    ren_iters++;
+                    if (c->enc_len == 0 || rst == SEC_E_INCOMPLETE_MESSAGE) {
+                        fd_set rrfds;
+                        FD_ZERO(&rrfds);
+                        FD_SET(c->sock, &rrfds);
+                        struct timeval rtv;
+                        rtv.tv_sec = 5;
+                        rtv.tv_usec = 0;
+                        int rrdy = select(0, &rrfds, NULL, NULL, &rtv);
+                        if (rrdy <= 0) {
+                            set_err("TLS renegotiate timeout");
+                            return -1;
+                        }
+                        int rn = recv(c->sock, (char *)tmp, sizeof(tmp), 0);
+                        if (rn <= 0) {
+                            set_err("TLS renegotiate EOF");
+                            return -1;
+                        }
+                        if (!win_append_bytes(&c->enc_buf, &c->enc_len, &c->enc_cap, tmp, (size_t)rn)) {
+                            set_err("out of memory");
+                            return -1;
+                        }
+                    }
+                    SecBuffer rin_bufs[2];
+                    rin_bufs[0].pvBuffer = c->enc_buf;
+                    rin_bufs[0].cbBuffer = (unsigned long)c->enc_len;
+                    rin_bufs[0].BufferType = SECBUFFER_TOKEN;
+                    rin_bufs[1].pvBuffer = NULL;
+                    rin_bufs[1].cbBuffer = 0;
+                    rin_bufs[1].BufferType = SECBUFFER_EMPTY;
+                    SecBufferDesc rin_desc = { SECBUFFER_VERSION, 2, rin_bufs };
+
+                    SecBuffer rout_bufs[1];
+                    rout_bufs[0].pvBuffer = NULL;
+                    rout_bufs[0].cbBuffer = 0;
+                    rout_bufs[0].BufferType = SECBUFFER_TOKEN;
+                    SecBufferDesc rout_desc = { SECBUFFER_VERSION, 1, rout_bufs };
+
+                    rst = InitializeSecurityContextA(
+                        &c->hcred, &c->hctx, NULL, req_flags, 0, 0,
+                        &rin_desc, 0, NULL, &rout_desc, &out_flags, &expiry
+                    );
+                    if (rst == SEC_E_OK || rst == SEC_I_CONTINUE_NEEDED ||
+                        (FAILED(rst) && (out_flags & ISC_RET_EXTENDED_ERROR))) {
+                        if (rout_bufs[0].cbBuffer > 0 && rout_bufs[0].pvBuffer) {
+                            int rok = win_send_all(c->sock, (const uint8_t *)rout_bufs[0].pvBuffer, rout_bufs[0].cbBuffer);
+                            FreeContextBuffer(rout_bufs[0].pvBuffer);
+                            if (!rok) {
+                                set_err("TLS renegotiate send failed");
+                                return -1;
+                            }
+                        }
+                    } else if (rout_bufs[0].pvBuffer) {
+                        FreeContextBuffer(rout_bufs[0].pvBuffer);
+                    }
+                    if (rst == SEC_E_INCOMPLETE_MESSAGE) {
+                        continue;
+                    }
+                    if (rst == SEC_E_OK || rst == SEC_I_CONTINUE_NEEDED) {
+                        if (rin_bufs[1].BufferType == SECBUFFER_EXTRA && rin_bufs[1].cbBuffer > 0) {
+                            size_t ex = rin_bufs[1].cbBuffer;
+                            memmove(c->enc_buf, c->enc_buf + (c->enc_len - ex), ex);
+                            c->enc_len = ex;
+                        } else {
+                            c->enc_len = 0;
+                        }
+                    }
+                }
+                if (rst != SEC_E_OK) {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "TLS renegotiate failed: 0x%08lx", (unsigned long)rst);
+                    set_err(msg);
+                    return -1;
+                }
+                SECURITY_STATUS qst = QueryContextAttributesA(&c->hctx, SECPKG_ATTR_STREAM_SIZES, &c->sizes);
+                if (qst != SEC_E_OK) {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "QueryContextAttributes after renegotiate failed: 0x%08lx", (unsigned long)qst);
+                    set_err(msg);
+                    return -1;
+                }
+                continue;
             } else if (st == SEC_I_CONTEXT_EXPIRED) {
                 set_err("TLS closed by peer");
                 return -1;

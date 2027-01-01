@@ -66,7 +66,7 @@ pub enum RuntimeCmd {
     UpdateVadConfig { mode_idx: u64, threshold_db: f32, duck_level: f32, hangover_ms: f32 }
     UpdateSttConfig { enabled: bool, subtitles_enabled: bool, voice_commands_enabled: bool, threshold_db: f32, phrase_pause_ms: i64, spoken_langs: str, vocab_terms: str }
     UpdateSttLocalConfig { family: str, compute_device: str, cpu_threads: i64, local_fallback: bool }
-    ConnectTwitch { channel: str, username: str, oauth_token: str }
+    ConnectTwitch { channel: str, username: str, oauth_token: str, refresh_token: str = "", token_expiry_unix: i64 = 0 }
     DisconnectTwitch
     SendTwitchChat(str)
     StartTwitchDeviceOAuth { is_bot: bool }
@@ -108,14 +108,22 @@ pub enum RuntimeCmd {
     SaveBotVar { name: str, value: str }
     DeleteBotVar(str)
     BotAddQuote { platform: str, user_name: str, game_name: str, quote: str }
+    SyncBotCatalog {
+        actions: Vec<tc_bot.RichActionDef>
+        queues: Vec<tc_bot.BotQueueDef>
+    }
     RunRichBotAction {
         action_id: str
+        action_name: str = ""
         queue_id: str
         steps: Vec<tc_bot.RichSubAction>
         user: str
         platform: str
         raw_input: str
         dry_run: bool
+        stop_on_error: bool = false
+        extra_args: Map<str, str> = Map.new()
+        open_modal: bool = false
     }
     ImportSbFile(str)
     RescanPlugins
@@ -159,11 +167,13 @@ pub enum RuntimeCmd {
     }
     CompactHistoricalStt
     QueryLogsFiltered(tc_eventlog.QueryFilter)
+    QueryLiveLogPreset { preset_id: str, filter: tc_eventlog.QueryFilter }
     FetchCuratedCatalog
     InstallCuratedPlugin(tc_pluginhost.CuratedRelease)
     UninstallCuratedPlugin { uuid: str, is_wasm: bool }
     RenderPluginView { plugin_id: str, view_id: str }
     TriggerPluginAction { plugin_uuid: str, action_id: str, args_json: str }
+    UpdatePluginGlobalSettings { plugin_uuid: str, settings_json: str }
     BotPauseQueue(str)
     BotResumeQueue(str)
     BotClearQueue(str)
@@ -212,11 +222,13 @@ pub enum BackendEvent {
     ObsEvent(tc_obs.ObsEvent)
     TwitchDeviceCodeReady { user_code: str, verify_uri: str, is_bot: bool }
     TwitchOAuthComplete { ok: bool, login: str, user_id: str, access_token: str, is_bot: bool, detail: str }
+    TwitchTokenRefreshed { access_token: str, refresh_token: str, expires_at_unix: i64, is_bot: bool }
     ModerationResult { ok: bool, detail: str }
     PluginsScanned(Vec<tc_pluginhost.DiscoveredPlugin>)
     PluginKvLoaded { value: str }
     LogsReloaded(Vec<FeedEntry>)
-    LogsPageLoaded { rows: Vec<FeedEntry>, total: i64, offset: i64 }
+    LogsPageLoaded { rows: Vec<FeedEntry>, total: i64, offset: i64, summary: tc_eventlog.AlertSummary = tc_eventlog.AlertSummary {} }
+    LiveLogRowsLoaded { preset_id: str, rows: Vec<FeedEntry>, summary: tc_eventlog.AlertSummary = tc_eventlog.AlertSummary {} }
     DbBackupResult { ok: bool, detail: str }
     BotRunTrace {
         action_id: str
@@ -231,6 +243,7 @@ pub enum BackendEvent {
     PluginOverlayAssetLoaded { plugin_uuid: str, asset_path: str, content_type: str, body: Vec<u8> }
     PluginMainTabsUpdated { plugin_id: str, tabs: Vec<(str, str)> }
     PluginRuntimeStatus { plugin_id: str, running: bool, detail: str }
+    PluginGlobalSettingsSaved { plugin_uuid: str, settings_json: str }
     CuratedCatalogLoaded { ok: bool, entries: Vec<tc_pluginhost.CuratedRelease>, error: str }
     CuratedPluginInstalled { ok: bool, uuid: str, version: str, detail: str, native_pin: Option<tc_pluginhost.TrustedNativePin> }
     CuratedPluginUninstalled { ok: bool, uuid: str, detail: str }
@@ -1402,6 +1415,46 @@ fn scan_local_models_event(models_root: str, helper_path: str) -> BackendEvent n
     .LocalModelsStatus { vad_ok: vad_ok, stt_installed: stt_inst, tts_installed: tts_inst, gpus: gpus }
 }
 
+fn resolve_and_refresh_twitch_secret(
+    is_bot: bool,
+    fallback_tok: str,
+    ev_tx: std.sync.Sink<BackendEvent>,
+) -> Result<(str, tc_platforms.ValidatedTwitchUser), str> needs { http.Client, std.sys.Clock, tc_secrets.SecretsSys } {
+    let key_tok = if (is_bot) { tc_secrets.KEY_TWITCH_BOT_OAUTH } else { tc_secrets.KEY_TWITCH_OAUTH }
+    let key_ref = if (is_bot) { tc_secrets.KEY_TWITCH_BOT_REFRESH } else { tc_secrets.KEY_TWITCH_REFRESH }
+    let key_exp = if (is_bot) { tc_secrets.KEY_TWITCH_BOT_TOKEN_EXPIRY } else { tc_secrets.KEY_TWITCH_TOKEN_EXPIRY }
+    let stored_tok = (tc_secrets.get_secret_compat(key_tok) ?? "").trim()
+    let access = if (!stored_tok.is_empty()) { stored_tok } else { fallback_tok.trim() }
+    let refresh = (tc_secrets.get_secret_compat(key_ref) ?? "").trim()
+    let exp_unix = std.num.parse_i64((tc_secrets.get_secret_compat(key_exp) ?? "").trim()) ?? 0
+    if (access.is_empty() && refresh.is_empty()) {
+        return .Err("Sign in with Twitch OAuth first.")
+    }
+    let now_s = wall_now_ms() / 1000
+    let (next_b, me, refreshed) = tc_platforms.ensure_valid_twitch_token(
+        tc_platforms.TWITCH_CLIENT_ID,
+        tc_platforms.TwitchTokenBundle { access_token: access, refresh_token: refresh, expires_at_unix: exp_unix },
+        now_s,
+        false,
+    )?
+    if (refreshed) {
+        let _ = tc_secrets.set_secret(key_tok, next_b.access_token)
+        if (!next_b.refresh_token.is_empty()) {
+            let _ = tc_secrets.set_secret(key_ref, next_b.refresh_token)
+        }
+        if (next_b.expires_at_unix > 0) {
+            let _ = tc_secrets.set_secret(key_exp, "${next_b.expires_at_unix}")
+        }
+        push_ev(ev_tx, .TwitchTokenRefreshed {
+            access_token: next_b.access_token.clone()
+            refresh_token: next_b.refresh_token.clone()
+            expires_at_unix: next_b.expires_at_unix
+            is_bot: is_bot
+        })
+    }
+    .Ok((next_b.access_token, me))
+}
+
 pub fn run_tts_worker(
     init_cfg: RuntimeInitConfig,
     cmd_rx: std.sync.Channel<RuntimeCmd>,
@@ -2010,9 +2063,14 @@ pub fn run_tts_worker(
                                         .Authorized(toks) => {
                                             let key_tok = if (is_bot) { tc_secrets.KEY_TWITCH_BOT_OAUTH } else { tc_secrets.KEY_TWITCH_OAUTH }
                                             let key_ref = if (is_bot) { tc_secrets.KEY_TWITCH_BOT_REFRESH } else { tc_secrets.KEY_TWITCH_REFRESH }
+                                            let key_exp = if (is_bot) { tc_secrets.KEY_TWITCH_BOT_TOKEN_EXPIRY } else { tc_secrets.KEY_TWITCH_TOKEN_EXPIRY }
                                             let _ = tc_secrets.set_secret(key_tok, toks.access_token)
                                             if (!toks.refresh_token.is_empty()) {
                                                 let _ = tc_secrets.set_secret(key_ref, toks.refresh_token)
+                                            }
+                                            let exp_unix = if (toks.expires_in > 0) { (wall_now_ms() / 1000) + toks.expires_in } else { 0 }
+                                            if (exp_unix > 0) {
+                                                let _ = tc_secrets.set_secret(key_exp, "${exp_unix}")
                                             }
                                             let v_res = tc_platforms.validate_oauth_token(toks.access_token)
                                             let (uid, login) = match (v_res) {
@@ -2025,6 +2083,12 @@ pub fn run_tts_worker(
                                                 if (!uid.is_empty()) { let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_USER_ID, uid) }
                                                 if (!login.is_empty()) { let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_USER_LOGIN, login) }
                                             }
+                                            push_ev(ev_tx, .TwitchTokenRefreshed {
+                                                access_token: toks.access_token.clone()
+                                                refresh_token: toks.refresh_token.clone()
+                                                expires_at_unix: exp_unix
+                                                is_bot: is_bot
+                                            })
                                             push_ev(ev_tx, .TwitchOAuthComplete {
                                                 ok: true, login: login.clone(), user_id: uid
                                                 access_token: toks.access_token, is_bot: is_bot
@@ -2060,19 +2124,16 @@ pub fn run_tts_worker(
                     .ModerateUser { platform, action, event_id, user_id, user, duration_sec, reason, channel, oauth_token } => {
                         if (platform != "twitch") {
                             push_ev(ev_tx, .ModerationResult { ok: false, detail: "Helix moderation currently supports Twitch (${platform})" })
-                        } else if (oauth_token.trim().is_empty()) {
-                            push_ev(ev_tx, .ModerationResult { ok: false, detail: "Sign in with Twitch OAuth first to moderate." })
                         } else {
-                            let me_res = tc_platforms.validate_oauth_token(oauth_token)
-                            match (me_res) {
+                            match (resolve_and_refresh_twitch_secret(false, oauth_token, ev_tx)) {
                                 .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: "Token invalid: ${e}" })
-                                .Ok(me) => {
-                                    let bid = match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, oauth_token, channel)) {
+                                .Ok((active_tok, me)) => {
+                                    let bid = match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, active_tok, channel)) {
                                         .Ok(id) => id
                                         .Err(_) => me.user_id.clone()
                                     }
                                     if (action == "delete") {
-                                        match (tc_platforms.helix_delete_message(tc_platforms.TWITCH_CLIENT_ID, oauth_token, bid, me.user_id, event_id)) {
+                                        match (tc_platforms.helix_delete_message(tc_platforms.TWITCH_CLIENT_ID, active_tok, bid, me.user_id, event_id)) {
                                             .Ok(()) => push_ev(ev_tx, .ModerationResult { ok: true, detail: "Deleted message from ${user}." })
                                             .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: e })
                                         }
@@ -2080,7 +2141,7 @@ pub fn run_tts_worker(
                                         let tid = if (!user_id.is_empty()) {
                                             user_id.clone()
                                         } else {
-                                            match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, oauth_token, user)) {
+                                            match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, active_tok, user)) {
                                                 .Ok(id) => id
                                                 .Err(_) => ""
                                             }
@@ -2088,7 +2149,7 @@ pub fn run_tts_worker(
                                         if (tid.is_empty()) {
                                             push_ev(ev_tx, .ModerationResult { ok: false, detail: "Could not resolve user ID for ${user}" })
                                         } else {
-                                            match (tc_platforms.helix_ban_or_timeout(tc_platforms.TWITCH_CLIENT_ID, oauth_token, bid, me.user_id, tid, duration_sec, reason)) {
+                                            match (tc_platforms.helix_ban_or_timeout(tc_platforms.TWITCH_CLIENT_ID, active_tok, bid, me.user_id, tid, duration_sec, reason)) {
                                                 .Ok(()) => {
                                                     let lbl = if (duration_sec > 0) { "Timed out ${user} (${duration_sec}s)" } else { "Banned ${user}" }
                                                     push_ev(ev_tx, .ModerationResult { ok: true, detail: lbl })
@@ -2102,30 +2163,56 @@ pub fn run_tts_worker(
                         }
                     }
                     .SendPlatformChat { platform, channel, text, oauth_token } => {
-                        if (platform == "twitch" && !oauth_token.trim().is_empty() && !text.trim().is_empty()) {
-                            if (tc_platforms.validate_oauth_token(oauth_token) is .Ok(me)) {
-                                let bid = match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, oauth_token, channel)) {
-                                    .Ok(id) => id
-                                    .Err(_) => me.user_id.clone()
+                        if (platform == "twitch" && !text.trim().is_empty()) {
+                            let clean_msg = text.trim()
+                            let sent = false
+                            let last_err = ""
+                            // Match Go SendChatMessageAs: prefer secondary bot account (@octothorpebot) when signed in,
+                            // falling back to the broadcaster token on missing/401/403 bot credentials.
+                            let bot_has_cred = !(tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_BOT_OAUTH) ?? "").trim().is_empty()
+                                || !(tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_BOT_REFRESH) ?? "").trim().is_empty()
+                            if (bot_has_cred) {
+                                match (resolve_and_refresh_twitch_secret(true, "", ev_tx)) {
+                                    .Ok((bot_tok, bot_me)) => {
+                                        let bid = match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, bot_tok, channel)) {
+                                            .Ok(id) => id
+                                            .Err(_) => bot_me.user_id.clone()
+                                        }
+                                        match (tc_platforms.helix_send_chat(tc_platforms.TWITCH_CLIENT_ID, bot_tok, bid, bot_me.user_id, clean_msg)) {
+                                            .Ok(()) => { sent = true; push_toast(ev_tx, "Sent chat to #${channel}", false) }
+                                            .Err(e) => { last_err = e }
+                                        }
+                                    }
+                                    .Err(e) => { last_err = e }
                                 }
-                                match (tc_platforms.helix_send_chat(tc_platforms.TWITCH_CLIENT_ID, oauth_token, bid, me.user_id, text.trim())) {
-                                    .Ok(()) => push_toast(ev_tx, "Sent chat to #${channel}", false)
-                                    .Err(e) => push_toast(ev_tx, "Chat send failed: ${e}", true)
+                            }
+                            if (!sent) {
+                                match (resolve_and_refresh_twitch_secret(false, oauth_token, ev_tx)) {
+                                    .Ok((bc_tok, bc_me)) => {
+                                        let bid = match (tc_platforms.helix_resolve_user_id(tc_platforms.TWITCH_CLIENT_ID, bc_tok, channel)) {
+                                            .Ok(id) => id
+                                            .Err(_) => bc_me.user_id.clone()
+                                        }
+                                        match (tc_platforms.helix_send_chat(tc_platforms.TWITCH_CLIENT_ID, bc_tok, bid, bc_me.user_id, clean_msg)) {
+                                            .Ok(()) => { sent = true; push_toast(ev_tx, "Sent chat to #${channel}", false) }
+                                            .Err(e) => { last_err = e }
+                                        }
+                                    }
+                                    .Err(e) => if (last_err.is_empty()) { last_err = e }
                                 }
+                            }
+                            if (!sent && !last_err.is_empty()) {
+                                push_toast(ev_tx, "Chat send failed: ${last_err}", true)
                             }
                         }
                     }
                     .ResolveAutoModMessage { msg_id, action, oauth_token } => {
-                        if (oauth_token.trim().is_empty()) {
-                            push_ev(ev_tx, .ModerationResult { ok: false, detail: "Sign in with Twitch OAuth to resolve AutoMod messages." })
-                        } else {
-                            match (tc_platforms.validate_oauth_token(oauth_token)) {
-                                .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: "Token invalid: ${e}" })
-                                .Ok(me) => {
-                                    match (tc_platforms.helix_resolve_automod_message(tc_platforms.TWITCH_CLIENT_ID, oauth_token, me.user_id, msg_id, action)) {
-                                        .Ok(()) => push_ev(ev_tx, .ModerationResult { ok: true, detail: "AutoMod message ${action}." })
-                                        .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: "AutoMod resolve failed: ${e}" })
-                                    }
+                        match (resolve_and_refresh_twitch_secret(false, oauth_token, ev_tx)) {
+                            .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: "Sign in with Twitch OAuth to resolve AutoMod messages (${e})." })
+                            .Ok((active_tok, me)) => {
+                                match (tc_platforms.helix_resolve_automod_message(tc_platforms.TWITCH_CLIENT_ID, active_tok, me.user_id, msg_id, action)) {
+                                    .Ok(()) => push_ev(ev_tx, .ModerationResult { ok: true, detail: "AutoMod message ${action}." })
+                                    .Err(e) => push_ev(ev_tx, .ModerationResult { ok: false, detail: "AutoMod resolve failed: ${e}" })
                                 }
                             }
                         }

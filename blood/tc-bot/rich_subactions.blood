@@ -56,6 +56,15 @@ pub struct RichSubAction {
     pub stop_on_error: bool = false
     pub case_insensitive: bool = true
     pub weight: f64 = 1.0
+    pub plugin_uuid: str = ""
+    pub plugin_action_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PluginActionOutcome {
+    pub continue_chain: bool = false
+    pub updated_args: Map<str, str> = Map.new()
+    pub error: str = ""
 }
 
 @derive(Eq, Show)
@@ -501,7 +510,7 @@ fn interpolate_params_map(params: Map<str, str>, mut ctx: TemplateContext) -> Ma
     out
 }
 
-fn exec_steps_tree(
+fn exec_steps_tree_with_plugin(
     action_id: str,
     action_name: str,
     steps: [RichSubAction],
@@ -510,6 +519,7 @@ fn exec_steps_tree(
     mut out: RichExecOutput,
     depth: u64,
     dry_run: bool,
+    on_plugin_action: (str, str, Map<str, str>) -> PluginActionOutcome,
 ) -> Vec<StepTrace> {
     let tree_nodes: Vec<StepTrace> = []
     if (depth >= MAX_ACTION_DEPTH) {
@@ -651,9 +661,9 @@ fn exec_steps_tree(
             let detail = "${lhs} ${t_op} ${rhs} -> ${branch_lbl}"
             let header = record_step_trace(mut out, action_id, action_name, depth, "if_else", "If / Else", detail, .Ok, [])
             let children = if (matched) {
-                exec_steps_tree(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                exec_steps_tree_with_plugin(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
             } else {
-                exec_steps_tree(action_id, action_name, sa.else_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                exec_steps_tree_with_plugin(action_id, action_name, sa.else_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
             }
             header.children = children
             tree_nodes.push(header)
@@ -670,7 +680,7 @@ fn exec_steps_tree(
                 ctx.args.insert("loopIndex", "${ri}")
                 ctx.args.insert("loopIteration", "${ri + 1u64}")
                 ctx.args.insert("loopCount", "${cnt}")
-                let iter_kids = exec_steps_tree(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                let iter_kids = exec_steps_tree_with_plugin(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
                 for c in iter_kids { all_kids.push(c.clone()) }
                 if (out.loop_break) { out.loop_break = false; break }
                 if (out.loop_continue) { out.loop_continue = false }
@@ -695,7 +705,7 @@ fn exec_steps_tree(
                 ctx.args.insert("loopIndex", "${fi}")
                 ctx.args.insert("loopIteration", "${fi + 1u64}")
                 ctx.args.insert("loopCount", "${cap}")
-                let iter_kids = exec_steps_tree(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                let iter_kids = exec_steps_tree_with_plugin(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
                 for c in iter_kids { all_kids.push(c.clone()) }
                 if (out.loop_break) { out.loop_break = false; break }
                 if (out.loop_continue) { out.loop_continue = false }
@@ -718,7 +728,7 @@ fn exec_steps_tree(
                 let rhs = render_template(sa.value, mut ctx)
                 if (!eval_rich_condition(sa.target, lhs, t_op, rhs, sa.case_insensitive, rt, ctx)) { break }
                 ran += 1u64
-                let iter_kids = exec_steps_tree(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                let iter_kids = exec_steps_tree_with_plugin(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
                 for c in iter_kids { all_kids.push(c.clone()) }
                 if (out.loop_break) { out.loop_break = false; break }
                 if (out.loop_continue) { out.loop_continue = false }
@@ -750,7 +760,7 @@ fn exec_steps_tree(
                 }
                 let header = record_step_trace(mut out, action_id, action_name, depth, "random_group", "Random Group", "Picked #${idx + 1u64} of ${enabled_steps.len()}", .Ok, [])
                 let chosen: [RichSubAction; 1] = [enabled_steps[idx].clone()]
-                header.children = exec_steps_tree(action_id, action_name, chosen, mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                header.children = exec_steps_tree_with_plugin(action_id, action_name, chosen, mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
                 tree_nodes.push(header)
             }
         } else if (k == "run_action") {
@@ -778,7 +788,7 @@ fn exec_steps_tree(
                         let header = record_step_trace(mut out, action_id, action_name, depth, "run_action", "Run Action", "Running ${sub_act.name}", .Ok, [])
                         let prev_soe = out.stop_on_error
                         out.stop_on_error = sub_act.stop_on_error
-                        header.children = exec_steps_tree(sub_act.id.clone(), sub_act.name.clone(), sub_act.sub_actions.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run)
+                        header.children = exec_steps_tree_with_plugin(sub_act.id.clone(), sub_act.name.clone(), sub_act.sub_actions.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
                         out.stop_on_error = prev_soe
                         tree_nodes.push(header)
                     }
@@ -931,22 +941,56 @@ fn exec_steps_tree(
             }
             tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "voice_subtitles", "Voice Subtitles", "Op: ${cc_op}", .Ok, []))
         } else if (k == "plugin_action") {
-            let p_args = if (is_csharp_plugin_action(t_target)) {
-                pack_csharp_sidecar_args(sa, ctx)
+            let puuid = render_template(
+                if (!sa.plugin_uuid.trim().is_empty()) { sa.plugin_uuid } else { eff_params.lookup("_tc_plugin_uuid") ?? eff_params.lookup("plugin_uuid") ?? t_target },
+                mut ctx,
+            ).trim()
+            let pact = render_template(
+                if (!sa.plugin_action_id.trim().is_empty()) { sa.plugin_action_id } else { eff_params.lookup("_tc_plugin_action_id") ?? eff_params.lookup("plugin_action_id") ?? "" },
+                mut ctx,
+            ).trim()
+            if (is_csharp_plugin_action(pact) || is_csharp_plugin_action(t_target)) {
+                let p_args = pack_csharp_sidecar_args(sa, ctx)
+                if (!dry_run) {
+                    out.effects.push(RichBotEffect { kind: "plugin_action", target: t_target.clone(), text: t_text, value: t_value, op: t_op, args: p_args })
+                }
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "plugin_action", "Plugin Action", t_target, .Ok, []))
             } else {
-                let merged: Map<str, str> = Map.new()
+                let p_args: Map<str, str> = Map.new()
                 for ak in ctx.args.keys_view() {
-                    if (ctx.args.lookup(ak) is .Some(av)) { merged.insert(ak.clone(), av) }
+                    if (ctx.args.lookup(ak) is .Some(av)) { p_args.insert(ak.clone(), av) }
                 }
                 for pk in eff_params.keys_view() {
-                    if (eff_params.lookup(pk) is .Some(pv)) { merged.insert(pk.clone(), pv) }
+                    if (pk.starts_with("_tc_") || pk == "plugin_uuid" || pk == "plugin_action_id") { continue }
+                    if (eff_params.lookup(pk) is .Some(pv)) { p_args.insert(pk.clone(), pv) }
                 }
-                merged
+                if (puuid.is_empty() || pact.is_empty()) {
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "plugin_action", "Plugin Action", "Warning: plugin UUID or action ID missing", .Warning, []))
+                } else if (dry_run) {
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "plugin_action", "Plugin Action", "${puuid}/${pact} (dry run)", .Ok, []))
+                } else {
+                    let outcome = on_plugin_action(puuid.clone(), pact.clone(), p_args)
+                    if (outcome.error.is_empty()) {
+                        for uk in outcome.updated_args.keys_view() {
+                            if (outcome.updated_args.lookup(uk) is .Some(uv)) {
+                                ctx.args.insert(uk.clone(), uv)
+                            }
+                        }
+                    }
+                    if (!outcome.error.is_empty()) {
+                        let err_msg = outcome.error.clone()
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "plugin_action", "Plugin Action", "${pact} — error: ${err_msg}", .Error, []))
+                        out.had_error = true
+                        out.last_error = err_msg
+                        out.broken = true
+                    } else if (!outcome.continue_chain) {
+                        out.broken = true
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "plugin_action", "Plugin Action", "${pact} (stopped chain)", .Break, []))
+                    } else {
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "plugin_action", "Plugin Action", pact, .Ok, []))
+                    }
+                }
             }
-            if (!dry_run) {
-                out.effects.push(RichBotEffect { kind: "plugin_action", target: t_target.clone(), text: t_text, value: t_value, op: t_op, args: p_args })
-            }
-            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "plugin_action", "Plugin Action", t_target, .Ok, []))
         } else if (k == "streamerbot_action") {
             let sb_args: Map<str, str> = Map.new()
             for std_k in ["user", "displayName", "platform", "message", "rawInput"] {
@@ -1162,6 +1206,10 @@ fn exec_steps_tree(
     tree_nodes
 }
 
+fn default_plugin_action_handler(_puuid: str, _pact: str, _args: Map<str, str>) -> PluginActionOutcome {
+    PluginActionOutcome { continue_chain: false, error: "plugin bridge unavailable" }
+}
+
 // Executes rich steps with a full RichRuntimeState (queues, groups, quotes, reward counters, nested actions).
 pub fn run_rich_steps_with_state(
     action_id: str,
@@ -1173,17 +1221,18 @@ pub fn run_rich_steps_with_state(
     depth: u64,
     dry_run: bool,
 ) {
-    let nodes = exec_steps_tree(action_id, action_name, steps, mut ctx, mut rt, mut out, depth, dry_run)
+    let nodes = exec_steps_tree_with_plugin(action_id, action_name, steps, mut ctx, mut rt, mut out, depth, dry_run, default_plugin_action_handler)
     for n in nodes { out.step_tree.push(n.clone()) }
 }
 
-// Executes a full RichActionDef and returns a rich TestRunResult tree (steps, step_tree, var_changes, effects).
-pub fn run_rich_action_traced(
+// Executes a full RichActionDef with a plugin action callback and returns a rich TestRunResult tree.
+pub fn run_rich_action_traced_with_plugin(
     action: RichActionDef,
     mut ctx: TemplateContext,
     mut rt: RichRuntimeState,
     dry_run: bool,
     started_ms: i64,
+    on_plugin_action: (str, str, Map<str, str>) -> PluginActionOutcome,
 ) -> TestRunResult {
     let input_args = ctx.args.clone()
     if (!action.enabled) {
@@ -1200,7 +1249,8 @@ pub fn run_rich_action_traced(
     ctx.args.insert("actionId", action.id.clone())
     ctx.args.insert("actionName", action.name.clone())
     let out = RichExecOutput { stop_on_error: action.stop_on_error }
-    run_rich_steps_with_state(action.id, action.name, action.sub_actions.view_of(), mut ctx, mut rt, mut out, 0u64, dry_run)
+    let nodes = exec_steps_tree_with_plugin(action.id, action.name, action.sub_actions.view_of(), mut ctx, mut rt, mut out, 0u64, dry_run, on_plugin_action)
+    for n in nodes { out.step_tree.push(n.clone()) }
     let status = if (out.had_error) {
         "error"
     } else if (out.broken) {
@@ -1223,6 +1273,17 @@ pub fn run_rich_action_traced(
         final_action_vars: ctx.action_vars.clone()
         final_args: ctx.args.clone()
     }
+}
+
+// Executes a full RichActionDef and returns a rich TestRunResult tree (steps, step_tree, var_changes, effects).
+pub fn run_rich_action_traced(
+    action: RichActionDef,
+    mut ctx: TemplateContext,
+    mut rt: RichRuntimeState,
+    dry_run: bool,
+    started_ms: i64,
+) -> TestRunResult {
+    run_rich_action_traced_with_plugin(action, mut ctx, mut rt, dry_run, started_ms, default_plugin_action_handler)
 }
 
 // Backwards-compatible entry point used by tc-desktop/workers_v4.blood.
@@ -1374,4 +1435,113 @@ test "traced run exercises nested run_action, queue control, groups, quotes, rew
         }
     }
     assert found_obs_json && found_http_post && found_svg
+}
+
+test "plugin_action catchup chain handles error halt, continue=false halt, updated_args with params, and C# sidecar" {
+    let params: Map<str, str> = Map.new()
+    params.insert("scope", "recent")
+    params.insert("fallback_minutes", "15")
+    params.insert("_tc_internal", "drop-me")
+    params.insert("plugin_uuid", "drop-me")
+    params.insert("plugin_action_id", "drop-me")
+
+    let catchup_act = RichActionDef {
+        id: "act-catchup"
+        name: "Catchup"
+        enabled: true
+        stop_on_error: false
+        sub_actions: [
+            RichSubAction {
+                id: "s1"
+                kind: "plugin_action"
+                plugin_uuid: "com.example.summary"
+                plugin_action_id: "catchup"
+                params: params
+            }
+            RichSubAction {
+                id: "s2"
+                kind: "send_chat"
+                target: "twitch"
+                text: "Catchup: %catchup%"
+            }
+            RichSubAction {
+                id: "s3"
+                kind: "speak_tts"
+                target: "af_heart"
+                text: "%catchup%"
+            }
+        ]
+    }
+
+    // (1) Error halts chain unconditionally even with stop_on_error: false
+    let ctx1 = TemplateContext {}
+    let rt1 = RichRuntimeState.new()
+    let res_err = run_rich_action_traced_with_plugin(
+        catchup_act.clone(), mut ctx1, mut rt1, false, 1000,
+        { _u, _a, _args => PluginActionOutcome { continue_chain: false, error: "plugin offline" } },
+    )
+    assert res_err.status == "error"
+    assert res_err.error == "plugin offline"
+    assert res_err.steps.len() == 1u64
+    assert res_err.steps[0].status == .Error
+    assert res_err.effects.len() == 0u64
+
+    // (2) continue_chain: false halts chain with status "stopped"
+    let ctx2 = TemplateContext {}
+    let rt2 = RichRuntimeState.new()
+    let res_stop = run_rich_action_traced_with_plugin(
+        catchup_act.clone(), mut ctx2, mut rt2, false, 1000,
+        { _u, _a, _args => PluginActionOutcome { continue_chain: false } },
+    )
+    assert res_stop.status == "stopped"
+    assert res_stop.steps.len() == 1u64
+    assert res_stop.steps[0].status == .Break
+    assert res_stop.effects.len() == 0u64
+
+    // (3) continue_chain: true merges updated_args and forwards custom params (filtering _tc_*, plugin_uuid, plugin_action_id)
+    let ctx3 = TemplateContext {}
+    let rt3 = RichRuntimeState.new()
+    let res_ok = run_rich_action_traced_with_plugin(
+        catchup_act, mut ctx3, mut rt3, false, 1000,
+        { u, a, p_args =>
+            assert u == "com.example.summary"
+            assert a == "catchup"
+            assert p_args.lookup("scope") == .Some("recent")
+            assert p_args.lookup("fallback_minutes") == .Some("15")
+            assert p_args.lookup("_tc_internal") is .None
+            assert p_args.lookup("plugin_uuid") is .None
+            assert p_args.lookup("plugin_action_id") is .None
+            let upd: Map<str, str> = Map.new()
+            upd.insert("catchup", "Summary text")
+            PluginActionOutcome { continue_chain: true, updated_args: upd }
+        },
+    )
+    assert res_ok.status == "completed"
+    assert res_ok.steps.len() == 3u64
+    assert res_ok.effects.len() == 2u64
+    assert res_ok.effects[0].kind == "send_chat" && res_ok.effects[0].text == "Catchup: Summary text"
+    assert res_ok.effects[1].kind == "speak_tts" && res_ok.effects[1].text == "Summary text"
+
+    // (4) C# run_csharp_script still emits its C# RichBotEffect without invoking WASM callback
+    let ctx4 = TemplateContext {}
+    ctx4.args.insert("platform", "twitch")
+    let rt4 = RichRuntimeState.new()
+    let cs_act = RichActionDef {
+        id: "act-cs"
+        name: "CSharp"
+        sub_actions: [
+            RichSubAction { kind: "plugin_action", target: "run_csharp_script", text: "return true;" }
+        ]
+    }
+    let res_cs = run_rich_action_traced_with_plugin(
+        cs_act, mut ctx4, mut rt4, false, 1000,
+        { _u, _a, _args =>
+            assert false
+            PluginActionOutcome { continue_chain: false, error: "must not be called" }
+        },
+    )
+    assert res_cs.status == "completed"
+    assert res_cs.effects.len() == 1u64
+    assert res_cs.effects[0].kind == "plugin_action" && res_cs.effects[0].target == "run_csharp_script"
+    assert res_cs.effects[0].args.lookup("__tc_method") == .Some("Execute")
 }

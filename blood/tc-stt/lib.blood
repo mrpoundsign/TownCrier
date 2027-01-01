@@ -554,6 +554,10 @@ pub struct VoiceTrigger {
     pub action_id: str
     pub cooldown_ms: i64 = 1500
     pub last_fired_ms: i64 = -999999
+    pub aliases: Vec<str> = []
+    pub match_mode: str = "contains"
+    pub ignore_wake_word: bool = false
+    pub enabled: bool = true
 }
 
 @derive(Eq, Show)
@@ -561,6 +565,114 @@ pub struct TriggerMatch {
     pub trigger_id: str
     pub action_id: str
     pub args: str
+}
+
+fn match_single_voice_phrase(hay_raw: str, phrase_raw: str, match_mode: str) -> (bool, str) {
+    let hay = normalize_voice_text(hay_raw)
+    let phr = normalize_voice_text(phrase_raw)
+    if (hay.is_empty() || phr.is_empty()) {
+        return (false, "")
+    }
+    let mode = std.text.ascii_lower_str(match_mode.trim())
+    if (mode == "exact") {
+        if (hay == phr) {
+            return (true, "")
+        }
+        return (false, "")
+    }
+    if (hay == phr) {
+        return (true, "")
+    }
+    if (hay.starts_with("${phr} ")) {
+        return (true, hay[(phr.len() + 1u64)..hay.len()].trim())
+    }
+    if (mode == "phonetic") {
+        let h_toks = voice_tokens(hay_raw)
+        let p_toks = voice_tokens(phrase_raw)
+        if (p_toks.len() > 0u64 && h_toks.len() >= p_toks.len()) {
+            let (ok, matched_span) = match_tokens_phonetic(h_toks.view_of(), p_toks.view_of())
+            if (ok) {
+                let norm_span = normalize_voice_text(matched_span)
+                if (!norm_span.is_empty() && hay.contains(norm_span)) {
+                    let pos_opt: Option<u64> = try { .Some(hay.find(norm_span)?) } catch { NotFound { .. } => .None }
+                    if (pos_opt is .Some(pos)) {
+                        let tail_start = pos + norm_span.len()
+                        let tail = if (tail_start < hay.len()) { hay[tail_start..hay.len()].trim() } else { "" }
+                        return (true, tail)
+                    }
+                }
+                return (true, "")
+            }
+        }
+    }
+    if (hay.contains(phr)) {
+        let pos_opt: Option<u64> = try { .Some(hay.find(phr)?) } catch { NotFound { .. } => .None }
+        if (pos_opt is .Some(pos)) {
+            let tail_start = pos + phr.len()
+            let tail = if (tail_start < hay.len()) { hay[tail_start..hay.len()].trim() } else { "" }
+            return (true, tail)
+        }
+        return (true, "")
+    }
+    (false, "")
+}
+
+pub fn match_voice_triggers_with_wake(
+    mut triggers: Vec<VoiceTrigger>,
+    mut wake_state: WakeWordState,
+    wake_word: str,
+    wake_window_sec: i64,
+    transcript: str,
+    now_ms: i64,
+) -> Option<TriggerMatch> {
+    let raw_t = transcript.trim()
+    if (raw_t.is_empty()) {
+        return .None
+    }
+    let ww = wake_word.trim()
+    let win_ms = if (wake_window_sec > 0) { wake_window_sec * 1000 } else { 8000 }
+    let eval = if (ww.is_empty()) {
+        WakeEvalResult {
+            state: .Disabled
+            effective_text: normalize_voice_text(raw_t)
+            should_play_earcon: false
+            commands_allowed: true
+        }
+    } else {
+        wake_state.evaluate(raw_t, ww, win_ms, now_ms)
+    }
+
+    for i in 0..triggers.len() {
+        if (!triggers[i].enabled) { continue }
+        if (!eval.commands_allowed && !triggers[i].ignore_wake_word) { continue }
+        let hay = if (eval.commands_allowed && !eval.effective_text.is_empty()) {
+            eval.effective_text.clone()
+        } else if (triggers[i].ignore_wake_word) {
+            raw_t.clone()
+        } else {
+            continue
+        }
+        let candidates: Vec<str> = [triggers[i].phrase.clone()]
+        for al in triggers[i].aliases {
+            if (!al.trim().is_empty()) { candidates.push(al.clone()) }
+        }
+        for cand in candidates {
+            let (hit, args) = match_single_voice_phrase(hay, cand, triggers[i].match_mode)
+            if (hit) {
+                if (now_ms - triggers[i].last_fired_ms < triggers[i].cooldown_ms) {
+                    return .None
+                }
+                triggers[i].last_fired_ms = now_ms
+                wake_state.disarm()
+                return .Some(TriggerMatch {
+                    trigger_id: triggers[i].id.clone()
+                    action_id: triggers[i].action_id.clone()
+                    args: args
+                })
+            }
+        }
+    }
+    .None
 }
 
 pub fn match_voice_triggers(mut triggers: Vec<VoiceTrigger>, transcript: str, now_ms: i64) -> Option<TriggerMatch> {
@@ -702,6 +814,55 @@ test "voice trigger matches phrase, extracts args, and enforces cooldown" {
     assert match_voice_triggers(mut triggers, "computer say again", 5500) is .None
     // Fires again after cooldown
     assert match_voice_triggers(mut triggers, "computer say again", 6500) is .Some(_)
+}
+
+test "match_voice_triggers_with_wake honors choice wake words, phonetic match, armed window, and ignore_wake_word" {
+    let triggers: Vec<VoiceTrigger> = [
+        VoiceTrigger {
+            id: "vt_hello"
+            phrase: "say hello"
+            action_id: "act-1795671079646983500"
+            cooldown_ms: 1500
+            match_mode: "phonetic"
+            ignore_wake_word: false
+            enabled: true
+        }
+        VoiceTrigger {
+            id: "vt_panic"
+            phrase: "panic mute"
+            action_id: "panic_mute"
+            cooldown_ms: 1500
+            match_mode: "exact"
+            ignore_wake_word: true
+            enabled: true
+        }
+    ]
+    let ws = WakeWordState.new()
+    let ww = "(hey,ok) (octo(,thorpe))"
+
+    // Without wake word, normal command is rejected
+    assert match_voice_triggers_with_wake(mut triggers, mut ws, ww, 4, "say hello", 1000) is .None
+
+    // ignore_wake_word fires even while Waiting
+    let .Some(mp) = match_voice_triggers_with_wake(mut triggers, mut ws, ww, 4, "panic mute", 1500) else {
+        assert false; return
+    }
+    assert mp.action_id == "panic_mute"
+
+    // Inline wake word + phonetic command matches
+    let .Some(m1) = match_voice_triggers_with_wake(mut triggers, mut ws, ww, 4, "Hey octo, say hello", 4000) else {
+        assert false; return
+    }
+    assert m1.action_id == "act-1795671079646983500"
+
+    // Standalone wake word arms window, follow-up within 4s fires
+    assert match_voice_triggers_with_wake(mut triggers, mut ws, ww, 4, "ok octothorpe", 10000) is .None
+    assert ws.is_armed(12000)
+    let .Some(m2) = match_voice_triggers_with_wake(mut triggers, mut ws, ww, 4, "say hello", 12000) else {
+        assert false; return
+    }
+    assert m2.action_id == "act-1795671079646983500"
+    assert !ws.is_armed(12100)
 }
 
 test "compact transcripts merges nearby segments" {

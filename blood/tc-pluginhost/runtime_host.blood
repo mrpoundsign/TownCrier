@@ -268,6 +268,9 @@ pub struct PluginHostContext {
     pub exports_base_dir: str = ""
     pub events_db_path: str = ""
     pub global_settings_dir: str = ""
+    pub llm_config: LlmHostConfig = LlmHostConfig {}
+    pub initial_global_settings_json: Map<str, str> = Map.new()
+    pub saved_global_settings_events: Vec<(str, str)> = []
     pub chat_filter_ignored_prefixes: Vec<str> = []
     pub chat_filter_bot_command_triggers: Vec<str> = []
     pub chat_filter_custom_bots: Vec<str> = []
@@ -614,14 +617,41 @@ fn global_settings_file_path(dir: str, uuid: str) -> str {
     std.path.join(dir.trim(), "${sanitize_export_segment(uuid, "plugin")}.json")
 }
 
-/// Hydrates in-memory plugin global settings from `<global_settings_dir>/<sanitized_plugin_id>.json`
-/// if not yet loaded in memory.
+/// Replaces `ctx.initial_global_settings_json` and invalidates cached `ctx.settings`
+/// entries whose initial JSON was added, removed, or changed so fresh values hydrate.
+pub fn PluginHostContext.set_initial_global_settings_json(mut ctx: PluginHostContext, map: Map<str, str>) {
+    let stale: Vec<str> = []
+    for k in ctx.initial_global_settings_json.keys_view() {
+        let old_v = ctx.initial_global_settings_json.lookup(k) ?? ""
+        match (map.lookup(k)) {
+            .Some(new_v) => if (new_v != old_v) { stale.push(k.clone()) }
+            .None => stale.push(k.clone())
+        }
+    }
+    for k in map.keys_view() {
+        if (!ctx.initial_global_settings_json.contains(k)) {
+            stale.push(k.clone())
+        }
+    }
+    for k in stale {
+        let _ = ctx.settings.remove(k)
+    }
+    ctx.initial_global_settings_json = map.clone()
+}
+
+/// Hydrates in-memory plugin global settings from `initial_global_settings_json` first,
+/// falling back to `<global_settings_dir>/<sanitized_plugin_id>.json` when absent.
 pub fn PluginHostContext.hydrate_global_settings(
     mut ctx: PluginHostContext,
     uuid: str,
     schema: [tc_proto.SettingField],
 ) needs { std.sys.Fs } {
     if (ctx.settings.contains(uuid)) { return }
+    if (ctx.initial_global_settings_json.lookup(uuid) is .Some(raw_init)) {
+        let parsed = parse_values_json_to_settings_map(raw_init, schema)
+        ctx.settings.insert(uuid.clone(), parsed)
+        return
+    }
     let dir = ctx.global_settings_dir.trim()
     if (dir.is_empty()) { return }
     let fpath = global_settings_file_path(dir, uuid)
@@ -658,7 +688,7 @@ fn hydrate_global_settings_from_kv(
     uuid: str,
     schema: [tc_proto.SettingField],
 ) needs { std.sys.Fs } {
-    if (ctx.settings.contains(uuid) || !ctx.global_settings_dir.trim().is_empty()) { return }
+    if (ctx.settings.contains(uuid) || ctx.initial_global_settings_json.contains(uuid) || !ctx.global_settings_dir.trim().is_empty()) { return }
     if (kv.get(HOST_GLOBAL_SETTINGS_KV_UUID, uuid) is .Ok(.Some(raw_bytes))) {
         let raw = std.text.from_utf8(raw_bytes) catch { _ => return }
         let parsed = parse_values_json_to_settings_map(raw, schema)
@@ -1003,13 +1033,15 @@ fn list_sessions_via_rpc(
     }
 }
 
-fn dispatch_common_host_call(
+fn dispatch_common_host_call_with_llm(
     mut ctx: PluginHostContext,
     manifest: tc_proto.Manifest,
     runtime: tc_proto.RuntimeKind,
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
     http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    has_llm_exec: bool,
+    llm_exec: tc_proto.LLMChatRequest -> Result<tc_proto.LLMChatResponse, str>,
 ) -> Option<tc_proto.HostCallResponse> needs { std.sys.Fs } {
     let uuid = manifest.uuid.clone()
     let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
@@ -1040,6 +1072,9 @@ fn dispatch_common_host_call(
             if (ctx.persist_global_settings(uuid) is .Err(e)) {
                 return .Some(tc_proto.HostCallResponse.err(.Internal, e))
             }
+            let encoded = encode_settings_map_json(ctx.settings.lookup(uuid) ?? tc_proto.SettingsMap {})
+            ctx.initial_global_settings_json.insert(uuid.clone(), encoded.clone())
+            ctx.saved_global_settings_events.push((uuid.clone(), encoded))
             .Some(tc_proto.HostCallResponse.ok_empty())
         }
         .SetTimer(treq) => {
@@ -1285,7 +1320,13 @@ fn dispatch_common_host_call(
             if (lreq.messages.len() == 0u64) {
                 return .Some(tc_proto.HostCallResponse.err(.InvalidArgument, "llm_chat requires at least one message"))
             }
-            .Some(tc_proto.HostCallResponse.err(.HostNotReady, "llm_chat callback unavailable"))
+            if (!has_llm_exec) {
+                return .Some(tc_proto.HostCallResponse.err(.HostNotReady, "llm_chat callback unavailable"))
+            }
+            match (llm_exec(lreq)) {
+                .Ok(resp) => .Some(tc_proto.HostCallResponse { ok: true, result: .LlmChat(resp) })
+                .Err(err) => .Some(tc_proto.HostCallResponse.err(.Internal, err))
+            }
         }
         .KvGet(_) => .None
         .KvSet(_) => .None
@@ -1295,16 +1336,17 @@ fn dispatch_common_host_call(
     }
 }
 
-/// Dispatches a real proto/plugin/v1 host call with full permission enforcement and in-memory KV.
-pub fn dispatch_host_call_v1(
+fn dispatch_host_call_v1_impl(
     mut ctx: PluginHostContext,
     manifest: tc_proto.Manifest,
     runtime: tc_proto.RuntimeKind,
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
     http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    has_llm_exec: bool,
+    llm_exec: tc_proto.LLMChatRequest -> Result<tc_proto.LLMChatResponse, str>,
 ) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
-    if (dispatch_common_host_call(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec) is .Some(resp)) {
+    if (dispatch_common_host_call_with_llm(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec, has_llm_exec, llm_exec) is .Some(resp)) {
         return resp
     }
     let uuid = manifest.uuid.clone()
@@ -1378,9 +1420,34 @@ pub fn dispatch_host_call_v1(
     }
 }
 
-/// Dispatches a real proto/plugin/v1 host call backed by persistent SQLite `PluginKvStore`
-/// (and its live `eventlog_rpc_tx` bridge when attached).
-pub fn dispatch_host_call_v1_with_kv(
+/// Dispatches a real proto/plugin/v1 host call with LLM chat callback, full permission enforcement, and in-memory KV.
+pub fn handle_host_call_v1_with_llm(
+    mut ctx: PluginHostContext,
+    manifest: tc_proto.Manifest,
+    runtime: tc_proto.RuntimeKind,
+    now_ms: i64,
+    env: tc_proto.PluginEnvelope,
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    llm_exec: tc_proto.LLMChatRequest -> Result<tc_proto.LLMChatResponse, str>,
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    dispatch_host_call_v1_impl(mut ctx, manifest, runtime, now_ms, env, http_exec, true, llm_exec)
+}
+
+/// Dispatches a real proto/plugin/v1 host call with full permission enforcement and in-memory KV.
+pub fn dispatch_host_call_v1(
+    mut ctx: PluginHostContext,
+    manifest: tc_proto.Manifest,
+    runtime: tc_proto.RuntimeKind,
+    now_ms: i64,
+    env: tc_proto.PluginEnvelope,
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    dispatch_host_call_v1_impl(mut ctx, manifest, runtime, now_ms, env, http_exec, false) { _ =>
+        .Err("llm_chat callback unavailable")
+    }
+}
+
+fn dispatch_host_call_v1_with_kv_impl(
     mut ctx: PluginHostContext,
     mut kv: PluginKvStore,
     manifest: tc_proto.Manifest,
@@ -1388,11 +1455,13 @@ pub fn dispatch_host_call_v1_with_kv(
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
     http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    has_llm_exec: bool,
+    llm_exec: tc_proto.LLMChatRequest -> Result<tc_proto.LLMChatResponse, str>,
 ) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
     if (env.body is .GetGlobalSettings) {
         hydrate_global_settings_from_kv(mut ctx, mut kv, manifest.uuid, manifest.global_settings_schema.view_of())
     }
-    if (dispatch_common_host_call(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec) is .Some(resp)) {
+    if (dispatch_common_host_call_with_llm(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec, has_llm_exec, llm_exec) is .Some(resp)) {
         if (resp.ok && env.body is .SaveGlobalSettings(_)) {
             persist_global_settings_to_kv(ctx, mut kv, manifest.uuid, now_ms)
         }
@@ -1443,6 +1512,37 @@ pub fn dispatch_host_call_v1_with_kv(
             .Err(ae) => tc_proto.HostCallResponse { ok: false, error: .Some(ae.clone()), error_msg: ae.message }
         }
         _ => tc_proto.HostCallResponse.err(.Internal, "unexpected SQLite KV dispatch state")
+    }
+}
+
+/// Dispatches a real proto/plugin/v1 host call backed by persistent SQLite `PluginKvStore`
+/// (and its live `eventlog_rpc_tx` bridge when attached) and an LLM chat callback.
+pub fn dispatch_host_call_v1_with_kv_and_llm(
+    mut ctx: PluginHostContext,
+    mut kv: PluginKvStore,
+    manifest: tc_proto.Manifest,
+    runtime: tc_proto.RuntimeKind,
+    now_ms: i64,
+    env: tc_proto.PluginEnvelope,
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    llm_exec: tc_proto.LLMChatRequest -> Result<tc_proto.LLMChatResponse, str>,
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    dispatch_host_call_v1_with_kv_impl(mut ctx, mut kv, manifest, runtime, now_ms, env, http_exec, true, llm_exec)
+}
+
+/// Dispatches a real proto/plugin/v1 host call backed by persistent SQLite `PluginKvStore`
+/// (and its live `eventlog_rpc_tx` bridge when attached).
+pub fn dispatch_host_call_v1_with_kv(
+    mut ctx: PluginHostContext,
+    mut kv: PluginKvStore,
+    manifest: tc_proto.Manifest,
+    runtime: tc_proto.RuntimeKind,
+    now_ms: i64,
+    env: tc_proto.PluginEnvelope,
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
+    dispatch_host_call_v1_with_kv_impl(mut ctx, mut kv, manifest, runtime, now_ms, env, http_exec, false) { _ =>
+        .Err("llm_chat callback unavailable")
     }
 }
 
@@ -1535,18 +1635,41 @@ fn format_wasm_dispatch_error(err: str, wlogs: str) -> str {
     }
 }
 
+/// Returns true when either non-empty candidate ID matches any non-empty entry
+/// in `disabled_ids` (ASCII case-insensitive, trimmed).
+pub fn is_plugin_id_disabled(disabled_ids: [str], id_a: str, id_b: str) -> bool {
+    let na = std.text.ascii_lower_str(id_a.trim())
+    let nb = std.text.ascii_lower_str(id_b.trim())
+    if (na.is_empty() && nb.is_empty()) { return false }
+    for raw in disabled_ids {
+        let d = std.text.ascii_lower_str(raw.trim())
+        if (d.is_empty()) { continue }
+        if ((!na.is_empty() && d == na) || (!nb.is_empty() && d == nb)) {
+            return true
+        }
+    }
+    false
+}
+
+pub enum WasmStartOutcome {
+    Started { session: WasmPluginSession, manifest: tc_proto.Manifest }
+    Disabled { manifest: tc_proto.Manifest }
+}
+
 /// Full TownCrier WASM plugin bootstrap matching internal/pluginhost/wasm_provider.go:
 /// loads with 32 MiB initial cap -> verifies tc_abi_version -> dispatches GetManifest ->
-/// validates version, min_towncrier_version, capabilities, manifest -> re-instantiates if
+/// validates version, min_towncrier_version, capabilities, manifest -> checks `disabled_ids`
+/// (returning `.Disabled` without ever hydrating settings or calling `Init`) -> re-instantiates if
 /// `max_memory_mb > 32` -> hydrates persisted global settings -> dispatches InitRequest
 /// with live SQLite KV (when provided), eventlog, filter config, and resolved granted_capabilities!
-pub fn WasmPluginSession.start_v1_with_kv(
+pub fn WasmPluginSession.start_v1_with_kv_checked(
     wasm_bytes: [u8],
     host_app_version: str,
+    disabled_ids: [str],
     mut ctx: PluginHostContext,
     mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
-) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
+) -> Result<WasmStartOutcome, tc_proto.APIError> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let inst = match (tc_wasm.WasmInstance.load(wasm_bytes, DEFAULT_WASM_MEMORY_MB, DEFAULT_WASM_FUEL_LIMIT)) {
         .Ok(i) => i
         .Err(e) => return .Err(tc_proto.APIError { code: .Internal, message: "load wasm failed: ${e}" })
@@ -1606,6 +1729,11 @@ pub fn WasmPluginSession.start_v1_with_kv(
         return .Err(ae)
     }
 
+    if (is_plugin_id_disabled(disabled_ids, manifest.uuid, "")) {
+        inst.close()
+        return .Ok(.Disabled { manifest: manifest })
+    }
+
     // Re-instantiate with higher memory cap if requested by manifest (32..256 MiB)
     let want_mb = clamp_wasm_memory_mb(manifest.max_memory_mb)
     let active_inst = if (want_mb > DEFAULT_WASM_MEMORY_MB) {
@@ -1655,7 +1783,20 @@ pub fn WasmPluginSession.start_v1_with_kv(
             return .Err(tc_proto.APIError { code: .Internal, message: "plugin Init failed: ${e}" })
         }
     }
-    .Ok((sess, manifest))
+    .Ok(.Started { session: sess, manifest: manifest })
+}
+
+pub fn WasmPluginSession.start_v1_with_kv(
+    wasm_bytes: [u8],
+    host_app_version: str,
+    mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
+    now_ms: i64,
+) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
+    match (WasmPluginSession.start_v1_with_kv_checked(wasm_bytes, host_app_version, [], mut ctx, mut kv_opt, now_ms)?) {
+        .Started { session, manifest } => .Ok((session, manifest))
+        .Disabled { manifest } => .Err(tc_proto.APIError { code: .Internal, message: "plugin ${manifest.uuid} is disabled" })
+    }
 }
 
 pub fn WasmPluginSession.start_v1(
@@ -1711,14 +1852,18 @@ pub fn WasmPluginSession.dispatch_v1_live(
 ) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
     let allow_priv = ctx.allow_private_http
+    let llm_cfg = ctx.llm_config.clone()
+    let timeout_ms: u32 = if (perms.use_llm) { 90_000u32 } else { 30_000u32 }
     let wire = tc_proto.HostEnvelope.encode(env)
-    let raw_resp = match (sess.instance.dispatch(wire.view_of()) { hreq =>
+    let raw_resp = match (sess.instance.dispatch_with_timeout(wire.view_of(), timeout_ms) { hreq =>
         let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
             _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.InvalidArgument, "unmarshal PluginEnvelope failed"))
         }
-        let hresp = dispatch_host_call_v1_with_kv(mut ctx, mut kv, manifest.clone(), .Wasm, now_ms, pen) { http_req =>
-            execute_plugin_https(http_req, perms.allowed_hosts.view_of(), true, allow_priv)
-        }
+        let hresp = dispatch_host_call_v1_with_kv_and_llm(
+            mut ctx, mut kv, manifest.clone(), .Wasm, now_ms, pen,
+            { http_req => execute_plugin_https(http_req, perms.allowed_hosts.view_of(), true, allow_priv) },
+            { lreq => execute_plugin_llm_chat(llm_cfg, lreq) },
+        )
         tc_proto.HostCallResponse.encode(hresp)
     }) {
         .Ok(b) => b
@@ -1754,10 +1899,112 @@ pub fn WasmPluginSession.dispatch_v1_with_kv(
         .None => {
             let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
             let allow_priv = ctx.allow_private_http
-            sess.dispatch_v1(env, manifest, mut ctx, now_ms) { http_req =>
-                execute_plugin_https(http_req, perms.allowed_hosts.view_of(), true, allow_priv)
+            let llm_cfg = ctx.llm_config.clone()
+            let timeout_ms: u32 = if (perms.use_llm) { 90_000u32 } else { 30_000u32 }
+            let wire = tc_proto.HostEnvelope.encode(env)
+            let raw_resp = match (sess.instance.dispatch_with_timeout(wire.view_of(), timeout_ms) { hreq =>
+                let pen = tc_proto.PluginEnvelope.decode(hreq) catch {
+                    _ => return tc_proto.HostCallResponse.encode(tc_proto.HostCallResponse.err(.InvalidArgument, "unmarshal PluginEnvelope failed"))
+                }
+                let hresp = handle_host_call_v1_with_llm(
+                    mut ctx, manifest.clone(), .Wasm, now_ms, pen,
+                    { http_req => execute_plugin_https(http_req, perms.allowed_hosts.view_of(), true, allow_priv) },
+                    { lreq => execute_plugin_llm_chat(llm_cfg, lreq) },
+                )
+                tc_proto.HostCallResponse.encode(hresp)
+            }) {
+                .Ok(b) => b
+                .Err(e) => {
+                    let wlogs = sess.instance.drain_logs()
+                    if (!wlogs.is_empty()) { ctx.append_log(manifest.uuid, wlogs) }
+                    return .Err(format_wasm_dispatch_error(e, wlogs))
+                }
+            }
+            let wlogs = sess.instance.drain_logs()
+            if (!wlogs.is_empty()) { ctx.append_log(manifest.uuid, wlogs) }
+            let decoded = tc_proto.PluginEnvelope.decode(raw_resp.view_of()) catch {
+                err => return .Err("decode PluginEnvelope failed: ${err}")
+            }
+            .Ok(decoded)
+        }
+    }
+}
+
+/// Converts a `tc_proto.ActionValue` scalar variant to its string representation.
+pub fn action_value_to_string(v: tc_proto.ActionValue) -> Option<str> {
+    match (v.kind) {
+        .StringVal(s) => .Some(s.clone())
+        .IntVal(i) => .Some("${i}")
+        .DoubleVal(d) => .Some("${d}")
+        .BoolVal(b) => .Some(if (b) { "true" } else { "false" })
+        .None => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct WasmRunActionResult {
+    pub continue_chain: bool = false
+    pub updated_args: Map<str, str> = Map.new()
+    pub error: str = ""
+}
+
+/// Dispatches a `RunActionRequest` over live v1 Protobuf + SQLite KV and decodes `RunActionResponse`.
+pub fn WasmPluginSession.run_action_v1_with_kv(
+    sess: WasmPluginSession,
+    request_id: u64,
+    action_id: str,
+    args: Map<str, str>,
+    manifest: tc_proto.Manifest,
+    mut ctx: PluginHostContext,
+    mut kv_opt: Option<PluginKvStore>,
+    now_ms: i64,
+) -> Result<WasmRunActionResult, str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
+    let pb_args = tc_proto.ActionArgs {}
+    for k in args.keys_view() {
+        if (args.get_view(k) is .Some(v)) {
+            pb_args.args.insert(k.clone(), tc_proto.ActionValue { kind: .StringVal(v.to_owned()) })
+        }
+    }
+    let env = tc_proto.HostEnvelope {
+        request_id: request_id
+        body: .RunAction(tc_proto.RunActionRequest {
+            action_id: action_id.clone()
+            args: .Some(pb_args)
+        })
+    }
+    let penv = sess.dispatch_v1_with_kv(env, manifest, mut ctx, mut kv_opt, now_ms)?
+    match (penv.body) {
+        .RunActionResponse(resp) => {
+            let upd: Map<str, str> = Map.new()
+            if (resp.updated_args is .Some(ua)) {
+                for k in ua.args.keys_view() {
+                    if (ua.args.get_view(k) is .Some(av)) {
+                        if (action_value_to_string(av.clone()) is .Some(sv)) {
+                            upd.insert(k.clone(), sv)
+                        }
+                    }
+                }
+            }
+            if (resp.error is .Some(ae)) {
+                let msg = if (!ae.message.trim().is_empty()) { ae.message.clone() } else { "plugin action error (${ae.code})" }
+                .Ok(WasmRunActionResult { continue_chain: false, updated_args: upd, error: msg })
+            } else {
+                .Ok(WasmRunActionResult { continue_chain: resp.continue_chain, updated_args: upd, error: "" })
             }
         }
+        .Ack(ack) => {
+            if (!ack.ok) {
+                let msg = if (ack.error is .Some(ae)) {
+                    if (!ae.message.trim().is_empty()) { ae.message.clone() } else { "plugin action error (${ae.code})" }
+                } else {
+                    "plugin action returned ok=false"
+                }
+                .Err(msg)
+            } else {
+                .Err("unexpected Ack response to RunAction")
+            }
+        }
+        _ => .Err("unexpected plugin response to RunAction")
     }
 }
 
@@ -3382,5 +3629,483 @@ test "WasmPluginSession drains WASI stderr into logs and error on trap and norma
         let re_res = sess.dispatch_v1_live(ev_env, man, mut ctx, mut kv, 1002i64)
         assert re_res is .Err(msg2) && msg2.contains("poisoned")
         sess.close()
+    }
+}
+
+test "is_plugin_id_disabled matches case-insensitively with trimming across either id" {
+    let disabled: Vec<str> = ["", "   ", "  Com.Example.DisabledA  ", "com.example.disabled_b"]
+    assert is_plugin_id_disabled(disabled.view_of(), "com.example.disableda", "")
+    assert is_plugin_id_disabled(disabled.view_of(), "other", "COM.EXAMPLE.DISABLED_B ")
+    assert !is_plugin_id_disabled(disabled.view_of(), "com.example.enabled", "")
+    assert !is_plugin_id_disabled(disabled.view_of(), "", "   ")
+    assert !is_plugin_id_disabled([], "com.example.disableda", "com.example.disabled_b")
+}
+
+test "WasmPluginSession start_v1_with_kv_checked skips Init for disabled plugin" {
+    let man_env = tc_proto.PluginEnvelope {
+        request_id: 1u64
+        body: .Manifest(tc_proto.ManifestResponse {
+            manifest: .Some(tc_proto.Manifest {
+                uuid: "com.test.Disabled.Plugin"
+                name: "Disabled Plugin"
+                version: "1.0.0"
+                api_version: .Some(tc_proto.ProtocolVersion { major: 1, minor: 7, patch: 0 })
+                required_capabilities: ["core.v1", "kv.v1"]
+                permissions: .Some(tc_proto.Permissions { kv_storage: true })
+            })
+        })
+    }
+    let man_bytes = tc_proto.PluginEnvelope.encode(man_env)
+    let ack_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 2u64
+        body: .Ack(tc_proto.AckResponse { ok: true })
+    })
+    let init_kvset_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        body: .KvSet(tc_proto.KVSetRequest { key: "init_ran", value: std.bytes.of_str("yes") })
+    })
+
+    // step 0 = Manifest, step 1 = Init (writes KV marker init_ran=yes if invoked)
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    push_sec_rt(mut m, 1u8, [
+        6u8,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7E,
+        0x60, 0, 0,
+        0x60, 0, 1, 0x7E,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7F, 0,
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+    ])
+    push_sec_rt(mut m, 2u8, [
+        1u8,
+        9, 't', 'o', 'w', 'n', 'c', 'r', 'i', 'e', 'r',
+        12, 't', 'c', '_', 'h', 'o', 's', 't', '_', 'c', 'a', 'l', 'l',
+        0x00, 0x05,
+    ])
+    push_sec_rt(mut m, 3u8, [5u8, 1u8, 2u8, 3u8, 4u8, 0u8])
+    push_sec_rt(mut m, 5u8, [1u8, 0u8, 1u8])
+    push_sec_rt(mut m, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 0x00u8, 0x0Bu8])
+    push_sec_rt(mut m, 7u8, [
+        5u8,
+        11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 1,
+        14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 2,
+        8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 3,
+        7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 4,
+        11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 5,
+    ])
+    let code = std.bytes.Bytes.new()
+    code.push_byte(5u8)
+    code.push_bytes([2u8, 0u8, 0x0B])
+    code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B])
+    code.push_bytes([5u8, 0u8, 0x41, 0xC0, 0x00, 0x0B])
+    code.push_bytes([2u8, 0u8, 0x0B])
+    let f5 = std.bytes.Bytes.new()
+    f5.push_bytes([1u8, 1u8, 0x7Fu8])
+    f5.push_bytes([0x23u8, 0u8, 0x22u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 0u8])
+    // step 0 -> Manifest
+    f5.push_bytes([0x20u8, 2u8, 0x45u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f5, 1024u64, man_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 1 -> Init: KvSet("init_ran", "yes"), return Ack
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 3072u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, init_kvset_bytes.len())
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 6144u64)
+    f5.push_byte(0x41u8); push_sleb_pos_rt(mut f5, 1024u64)
+    f5.push_bytes([0x10u8, 0u8, 0x1Au8])
+    push_packed_ptr_len_i64(mut f5, 2048u64, ack_bytes.len())
+    f5.push_byte(0x0Bu8)
+    let f5v = std.bytes.Bytes.into_vec(move f5)
+    push_uleb_rt(mut code, f5v.len()); code.push_bytes(f5v.view_of())
+    let codev = std.bytes.Bytes.into_vec(move code)
+    push_sec_rt(mut m, 10u8, codev.view_of())
+
+    let ds = std.bytes.Bytes.new()
+    ds.push_byte(3u8)
+    push_data_seg_rt(mut ds, 1024u64, man_bytes.view_of())
+    push_data_seg_rt(mut ds, 2048u64, ack_bytes.view_of())
+    push_data_seg_rt(mut ds, 3072u64, init_kvset_bytes.view_of())
+    let dsv = std.bytes.Bytes.into_vec(move ds)
+    push_sec_rt(mut m, 11u8, dsv.view_of())
+    let wasm_bytes = std.bytes.Bytes.into_vec(move m)
+
+    provide { tc_wasm.WasmSys, http.Client.Stub(.empty()), std.sys.MemFs } {
+        let kv_opt: Option<PluginKvStore> = .Some(PluginKvStore.open_memory()?)
+        let ctx = PluginHostContext.new()
+        let disabled: Vec<str> = ["  COM.TEST.DISABLED.PLUGIN  "]
+        let res = WasmPluginSession.start_v1_with_kv_checked(
+            wasm_bytes.view_of(), "0.8.0", disabled.view_of(), mut ctx, mut kv_opt, 1000i64,
+        )
+        match (res) {
+            .Ok(.Disabled { manifest }) => {
+                assert manifest.uuid == "com.test.Disabled.Plugin"
+            }
+            _ => assert false
+        }
+
+        // Verify Init NEVER executed against SQLite KV
+        let cur_kv = std.mem.replace(mut kv_opt, .None)
+        match (move cur_kv) {
+            .Some(kv) => {
+                assert kv.get("com.test.Disabled.Plugin", "init_ran") == .Ok(.None)
+                put_kv_opt_host(mut kv_opt, .Some(move kv))
+            }
+            .None => assert false
+        }
+        close_kv_opt_host(move kv_opt)
+    }
+}
+
+test "action_value_to_string and run_action_v1_with_kv decode RunActionResponse variants" {
+    assert action_value_to_string(tc_proto.ActionValue { kind: .StringVal("hi") }) == .Some("hi")
+    assert action_value_to_string(tc_proto.ActionValue { kind: .IntVal(-42) }) == .Some("-42")
+    assert action_value_to_string(tc_proto.ActionValue { kind: .DoubleVal(2.5) }) == .Some("2.5")
+    assert action_value_to_string(tc_proto.ActionValue { kind: .BoolVal(true) }) == .Some("true")
+    assert action_value_to_string(tc_proto.ActionValue { kind: .BoolVal(false) }) == .Some("false")
+    assert action_value_to_string(tc_proto.ActionValue { kind: .None }) is .None
+
+    let man_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 1u64
+        body: .Manifest(tc_proto.ManifestResponse {
+            manifest: .Some(tc_proto.Manifest {
+                uuid: "com.test.runaction"
+                name: "RunAction Test"
+                version: "1.0.0"
+                api_version: .Some(tc_proto.ProtocolVersion { major: 1, minor: 7, patch: 0 })
+                required_capabilities: ["core.v1"]
+            })
+        })
+    })
+    let ack_ok_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 2u64
+        body: .Ack(tc_proto.AckResponse { ok: true })
+    })
+
+    let ok_args = tc_proto.ActionArgs {}
+    ok_args.args.insert("s", tc_proto.ActionValue { kind: .StringVal("summary") })
+    ok_args.args.insert("n", tc_proto.ActionValue { kind: .IntVal(7) })
+    ok_args.args.insert("d", tc_proto.ActionValue { kind: .DoubleVal(1.5) })
+    ok_args.args.insert("b", tc_proto.ActionValue { kind: .BoolVal(true) })
+    ok_args.args.insert("none", tc_proto.ActionValue { kind: .None })
+    let ra_ok_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 10u64
+        body: .RunActionResponse(tc_proto.RunActionResponse {
+            continue_chain: true
+            updated_args: .Some(ok_args)
+        })
+    })
+
+    let err_args = tc_proto.ActionArgs {}
+    err_args.args.insert("partial", tc_proto.ActionValue { kind: .StringVal("kept") })
+    let ra_err_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 11u64
+        body: .RunActionResponse(tc_proto.RunActionResponse {
+            continue_chain: true
+            updated_args: .Some(err_args)
+            error: .Some(tc_proto.APIError { code: .Internal, message: "boom" })
+        })
+    })
+
+    let ra_empty_err_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 12u64
+        body: .RunActionResponse(tc_proto.RunActionResponse {
+            continue_chain: false
+            error: .Some(tc_proto.APIError { code: .InvalidArgument, message: "   " })
+        })
+    })
+
+    let ack_err_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 13u64
+        body: .Ack(tc_proto.AckResponse {
+            ok: false
+            error: .Some(tc_proto.APIError { code: .PermissionDenied, message: "denied" })
+        })
+    })
+
+    let bad_resp_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 15u64
+        body: .GetOverlayAssetResponse(tc_proto.GetOverlayAssetResponse { found: false })
+    })
+
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    push_sec_rt(mut m, 1u8, [
+        5u8,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7E, // 0: tc_dispatch
+        0x60, 0, 0,                   // 1: _initialize
+        0x60, 0, 1, 0x7E,             // 2: tc_abi_version
+        0x60, 1, 0x7F, 1, 0x7F,       // 3: tc_alloc
+        0x60, 1, 0x7F, 0,             // 4: tc_free
+    ])
+    push_sec_rt(mut m, 3u8, [5u8, 1u8, 2u8, 3u8, 4u8, 0u8])
+    push_sec_rt(mut m, 5u8, [1u8, 0u8, 1u8])
+    push_sec_rt(mut m, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 0x00u8, 0x0Bu8])
+    push_sec_rt(mut m, 7u8, [
+        5u8,
+        11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 0,
+        14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 1,
+        8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 2,
+        7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 3,
+        11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 4,
+    ])
+    let code = std.bytes.Bytes.new()
+    code.push_byte(5u8)
+    code.push_bytes([2u8, 0u8, 0x0B])
+    code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B])
+    code.push_bytes([5u8, 0u8, 0x41, 0xC0, 0x00, 0x0B])
+    code.push_bytes([2u8, 0u8, 0x0B])
+    let f4 = std.bytes.Bytes.new()
+    f4.push_bytes([1u8, 1u8, 0x7Fu8])
+    f4.push_bytes([0x23u8, 0u8, 0x22u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 0u8])
+    // step 0 -> Manifest
+    f4.push_bytes([0x20u8, 2u8, 0x45u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f4, 1024u64, man_bytes.len())
+    f4.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 1 -> Ack (Init)
+    f4.push_bytes([0x20u8, 2u8, 0x41u8, 1u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f4, 2048u64, ack_ok_bytes.len())
+    f4.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 2 -> RunActionResponse ok
+    f4.push_bytes([0x20u8, 2u8, 0x41u8, 2u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f4, 3072u64, ra_ok_bytes.len())
+    f4.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 3 -> RunActionResponse error with message
+    f4.push_bytes([0x20u8, 2u8, 0x41u8, 3u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f4, 4096u64, ra_err_bytes.len())
+    f4.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 4 -> RunActionResponse error with blank message
+    f4.push_bytes([0x20u8, 2u8, 0x41u8, 4u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f4, 5120u64, ra_empty_err_bytes.len())
+    f4.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 5 -> Ack ok=false
+    f4.push_bytes([0x20u8, 2u8, 0x41u8, 5u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f4, 6144u64, ack_err_bytes.len())
+    f4.push_bytes([0x0Fu8, 0x0Bu8])
+    // step 6 -> Ack ok=true
+    f4.push_bytes([0x20u8, 2u8, 0x41u8, 6u8, 0x46u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64(mut f4, 2048u64, ack_ok_bytes.len())
+    f4.push_bytes([0x0Fu8, 0x0Bu8])
+    // default -> unexpected body
+    push_packed_ptr_len_i64(mut f4, 7168u64, bad_resp_bytes.len())
+    f4.push_byte(0x0Bu8)
+    let f4v = std.bytes.Bytes.into_vec(move f4)
+    push_uleb_rt(mut code, f4v.len()); code.push_bytes(f4v.view_of())
+    let codev = std.bytes.Bytes.into_vec(move code)
+    push_sec_rt(mut m, 10u8, codev.view_of())
+
+    let ds = std.bytes.Bytes.new()
+    ds.push_byte(7u8)
+    push_data_seg_rt(mut ds, 1024u64, man_bytes.view_of())
+    push_data_seg_rt(mut ds, 2048u64, ack_ok_bytes.view_of())
+    push_data_seg_rt(mut ds, 3072u64, ra_ok_bytes.view_of())
+    push_data_seg_rt(mut ds, 4096u64, ra_err_bytes.view_of())
+    push_data_seg_rt(mut ds, 5120u64, ra_empty_err_bytes.view_of())
+    push_data_seg_rt(mut ds, 6144u64, ack_err_bytes.view_of())
+    push_data_seg_rt(mut ds, 7168u64, bad_resp_bytes.view_of())
+    let dsv = std.bytes.Bytes.into_vec(move ds)
+    push_sec_rt(mut m, 11u8, dsv.view_of())
+    let wasm_bytes = std.bytes.Bytes.into_vec(move m)
+
+    provide { tc_wasm.WasmSys, http.Client.Stub(.empty()), std.sys.MemFs } {
+        let kv_opt: Option<PluginKvStore> = .Some(PluginKvStore.open_memory()?)
+        let ctx = PluginHostContext.new()
+        let .Ok((sess, man)) = WasmPluginSession.start_v1_with_kv(wasm_bytes.view_of(), "0.8.0", mut ctx, mut kv_opt, 1000i64) else {
+            close_kv_opt_host(move kv_opt)
+            assert false
+            return
+        }
+
+        let in_args: Map<str, str> = Map.new()
+        in_args.insert("scope", "recent")
+
+        let .Ok(r1) = sess.run_action_v1_with_kv(10u64, "catchup", in_args, man, mut ctx, mut kv_opt, 1001i64) else {
+            assert false; sess.close(); close_kv_opt_host(move kv_opt); return
+        }
+        assert r1.continue_chain && r1.error.is_empty()
+        assert r1.updated_args.lookup("s") == .Some("summary")
+        assert r1.updated_args.lookup("n") == .Some("7")
+        assert r1.updated_args.lookup("d") == .Some("1.5")
+        assert r1.updated_args.lookup("b") == .Some("true")
+        assert r1.updated_args.lookup("none") is .None
+
+        let .Ok(r2) = sess.run_action_v1_with_kv(11u64, "catchup", in_args, man, mut ctx, mut kv_opt, 1002i64) else {
+            assert false; sess.close(); close_kv_opt_host(move kv_opt); return
+        }
+        assert !r2.continue_chain && r2.error == "boom"
+        assert r2.updated_args.lookup("partial") == .Some("kept")
+
+        let .Ok(r3) = sess.run_action_v1_with_kv(12u64, "catchup", in_args, man, mut ctx, mut kv_opt, 1003i64) else {
+            assert false; sess.close(); close_kv_opt_host(move kv_opt); return
+        }
+        assert !r3.continue_chain && r3.error == "plugin action error (ErrorCode.InvalidArgument)"
+
+        let r4 = sess.run_action_v1_with_kv(13u64, "catchup", in_args, man, mut ctx, mut kv_opt, 1004i64)
+        assert r4 == .Err("denied")
+
+        let r5 = sess.run_action_v1_with_kv(14u64, "catchup", in_args, man, mut ctx, mut kv_opt, 1005i64)
+        assert r5 == .Err("unexpected Ack response to RunAction")
+
+        let r6 = sess.run_action_v1_with_kv(15u64, "catchup", in_args, man, mut ctx, mut kv_opt, 1006i64)
+        assert r6 == .Err("unexpected plugin response to RunAction")
+
+        sess.close()
+        close_kv_opt_host(move kv_opt)
+    }
+}
+
+test "initial_global_settings_json hydrates settings without disk files and SaveGlobalSettings records events" {
+    provide { std.sys.MemFs } {
+        let schema: Vec<tc_proto.SettingField> = [
+            tc_proto.SettingField { key: "style", field_type: .Text }
+            tc_proto.SettingField { key: "max_items", field_type: .Number }
+            tc_proto.SettingField { key: "api_key", field_type: .Password }
+        ]
+        let man = tc_proto.Manifest {
+            uuid: "com.test.cfgjson"
+            name: "CfgJson"
+            global_settings_schema: schema.clone()
+        }
+
+        // Write a different disk file to prove initial_global_settings_json takes priority
+        std.sys.Fs.make_dir_all("/virtual/plugin_settings_fallback")?
+        std.sys.write_text("/virtual/plugin_settings_fallback/com.test.cfgjson.json", "{\"style\":\"disk-old\",\"max_items\":5}")?
+
+        let ctx = PluginHostContext.new()
+        ctx.global_settings_dir = "/virtual/plugin_settings_fallback"
+        let init_map: Map<str, str> = Map.new()
+        init_map.insert("com.test.cfgjson", "{\"style\":\"config-json\",\"max_items\":42}")
+        ctx.set_initial_global_settings_json(init_map)
+
+        let gs1 = dispatch_host_call_v1(mut ctx, man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .GetGlobalSettings }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert gs1.ok
+        if (gs1.result is .GlobalSettings(g)) {
+            if (g.settings is .Some(m)) {
+                assert m.values.lookup("style") == .Some(tc_proto.SettingValue { kind: .StringVal("config-json") })
+                assert m.values.lookup("max_items") == .Some(tc_proto.SettingValue { kind: .NumberVal(42.0) })
+            } else { assert false }
+        } else { assert false }
+
+        // SaveGlobalSettings queues (uuid, encoded_json) and updates initial_global_settings_json
+        let sm = tc_proto.SettingsMap {}
+        sm.values.insert("style", tc_proto.SettingValue { kind: .StringVal("updated") })
+        sm.values.insert("max_items", tc_proto.SettingValue { kind: .NumberVal(99.0) })
+        sm.values.insert("api_key", tc_proto.SettingValue { kind: .StringVal("must-not-leak") })
+        let sv = dispatch_host_call_v1(mut ctx, man, .Wasm, 1001i64,
+            tc_proto.PluginEnvelope { body: .SaveGlobalSettings(tc_proto.SaveGlobalSettingsRequest { settings: .Some(sm) }) }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert sv.ok
+        assert ctx.saved_global_settings_events.len() == 1u64
+        assert ctx.saved_global_settings_events[0].0 == "com.test.cfgjson"
+        let saved_json = ctx.saved_global_settings_events[0].1.clone()
+        assert saved_json.contains("\"updated\"") && saved_json.contains("99") && !saved_json.contains("must-not-leak")
+        assert ctx.initial_global_settings_json.lookup("com.test.cfgjson") == .Some(saved_json)
+
+        // Updating initial_global_settings_json clears stale cached ctx.settings entry
+        let refreshed: Map<str, str> = Map.new()
+        refreshed.insert("com.test.cfgjson", "{\"style\":\"reloaded\",\"max_items\":7}")
+        ctx.set_initial_global_settings_json(refreshed)
+        assert !ctx.settings.contains("com.test.cfgjson")
+        let gs2 = dispatch_host_call_v1(mut ctx, man, .Wasm, 1002i64,
+            tc_proto.PluginEnvelope { body: .GetGlobalSettings }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert gs2.ok
+        if (gs2.result is .GlobalSettings(g)) {
+            if (g.settings is .Some(m)) {
+                assert m.values.lookup("style") == .Some(tc_proto.SettingValue { kind: .StringVal("reloaded") })
+                assert m.values.lookup("max_items") == .Some(tc_proto.SettingValue { kind: .NumberVal(7.0) })
+            } else { assert false }
+        } else { assert false }
+
+        // Even with SQLite KV attached, initial_global_settings_json wins
+        let kv = PluginKvStore.open_memory()?
+        defer { PluginKvStore.close(move kv) }
+        let _ = kv.set(HOST_GLOBAL_SETTINGS_KV_UUID, "com.test.kvwin", std.bytes.of_str("{\"style\":\"from-kv\"}").view_of(), 100i64)
+        let ctx_kv = PluginHostContext.new()
+        let kv_init: Map<str, str> = Map.new()
+        kv_init.insert("com.test.kvwin", "{\"style\":\"from-config-json\"}")
+        ctx_kv.set_initial_global_settings_json(kv_init)
+        let man_kv = tc_proto.Manifest { uuid: "com.test.kvwin", name: "KvWin", global_settings_schema: schema }
+        let gs_kv = dispatch_host_call_v1_with_kv(mut ctx_kv, mut kv, man_kv, .Wasm, 1003i64,
+            tc_proto.PluginEnvelope { body: .GetGlobalSettings }) { _ => (tc_proto.HTTPResponse {}, .None) }
+        assert gs_kv.ok
+        if (gs_kv.result is .GlobalSettings(g)) {
+            if (g.settings is .Some(m)) {
+                assert m.values.lookup("style") == .Some(tc_proto.SettingValue { kind: .StringVal("from-config-json") })
+            } else { assert false }
+        } else { assert false }
+    }
+}
+
+test "handle_host_call_v1_with_llm enforces use_llm permission, validates messages, and dispatches LlmChat" {
+    provide { std.sys.MemFs } {
+        let ctx = PluginHostContext.new()
+        let no_llm_man = tc_proto.Manifest {
+            uuid: "com.test.nollm"
+            name: "NoLLM"
+            permissions: .Some(tc_proto.Permissions { use_llm: false })
+        }
+        let llm_man = tc_proto.Manifest {
+            uuid: "com.test.llm"
+            name: "WithLLM"
+            permissions: .Some(tc_proto.Permissions { use_llm: true })
+        }
+        let valid_req = tc_proto.LLMChatRequest {
+            messages: [tc_proto.LLMChatMessage { role: "user", content: "Summarize!" }]
+            priority: .Normal
+        }
+
+        // Denied without use_llm permission
+        let called: bool = false
+        let deny = handle_host_call_v1_with_llm(
+            mut ctx, no_llm_man, .Wasm, 1000i64,
+            tc_proto.PluginEnvelope { body: .LlmChat(valid_req.clone()) },
+            { _ => (tc_proto.HTTPResponse {}, .None) },
+            { _ => { called = true; .Ok(tc_proto.LLMChatResponse {}) } },
+        )
+        assert !deny.ok && !called
+        assert deny.error is .Some(ae) && ae.code == .PermissionDenied
+
+        // Rejects empty messages
+        let empty = handle_host_call_v1_with_llm(
+            mut ctx, llm_man, .Wasm, 1001i64,
+            tc_proto.PluginEnvelope { body: .LlmChat(tc_proto.LLMChatRequest {}) },
+            { _ => (tc_proto.HTTPResponse {}, .None) },
+            { _ => { called = true; .Ok(tc_proto.LLMChatResponse {}) } },
+        )
+        assert !empty.ok && !called
+        assert empty.error is .Some(ae) && ae.code == .InvalidArgument
+
+        // Success dispatches callback and returns .LlmChat response
+        let ok_resp = handle_host_call_v1_with_llm(
+            mut ctx, llm_man, .Wasm, 1002i64,
+            tc_proto.PluginEnvelope { body: .LlmChat(valid_req.clone()) },
+            { _ => (tc_proto.HTTPResponse {}, .None) },
+            { lreq =>
+                assert lreq.priority == .Normal && lreq.messages.len() == 1u64
+                .Ok(tc_proto.LLMChatResponse {
+                    content: "All caught up!"
+                    model: "gemma4:12b"
+                    provider: "Ollama (gemma4:12b)"
+                    prompt_tokens: 10
+                    eval_tokens: 4
+                    latency_ms: 55
+                })
+            },
+        )
+        assert ok_resp.ok
+        if (ok_resp.result is .LlmChat(lr)) {
+            assert lr.content == "All caught up!"
+            assert lr.model == "gemma4:12b"
+            assert lr.provider == "Ollama (gemma4:12b)"
+            assert lr.prompt_tokens == 10 && lr.eval_tokens == 4 && lr.latency_ms == 55
+        } else { assert false }
+
+        // Callback error surfaces as ErrorCode.Internal
+        let err_resp = handle_host_call_v1_with_llm(
+            mut ctx, llm_man, .Wasm, 1003i64,
+            tc_proto.PluginEnvelope { body: .LlmChat(valid_req) },
+            { _ => (tc_proto.HTTPResponse {}, .None) },
+            { _ => .Err("upstream timeout") },
+        )
+        assert !err_resp.ok
+        assert err_resp.error is .Some(ae) && ae.code == .Internal && ae.message == "upstream timeout"
     }
 }

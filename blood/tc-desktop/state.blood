@@ -277,15 +277,23 @@ pub struct ActionItem {
     pub group: str
     pub queue_id: str = "default"
     pub enabled: bool = true
+    pub stop_on_error: bool = false
+    pub test_args: Map<str, str> = Map.new()
     pub steps: Vec<PersistedActionStep> = []
 }
 
 @derive(Eq, Show)
 pub struct TimerItem {
+    pub id: str = ""
     pub name: str
     pub action_id: str = ""
     pub interval_sec: i64 = 900
     pub enabled: bool = true
+    pub live_only: bool = false
+    pub initial_delay_sec: i64 = 0
+    pub min_chat_lines: i64 = 0
+    pub reset_on_manual_run: bool = false
+    pub ignore_min_gap: bool = false
     pub ticks: u64 = 0
     pub last_fired_ms: i64 = 0
 }
@@ -382,6 +390,8 @@ pub enum DesktopMsg {
     DeleteStep(u64)
     RunBotDryRun
     RunBotLive
+    RunBotTest
+    OpenBotTestModal
     SetNewCmdTrigger(str)
     AddCommand
     DeleteCommand(u64)
@@ -704,6 +714,10 @@ pub enum DesktopMsg {
     SetLogUserQuery(str)
     CompactHistoricalStt
     ClearLogFilters
+    PickLogSession(i64)
+    ToggleLogHideBots
+    ToggleLogShowSummary
+    PickLogDatePreset(u64)
     OpenCuratedBrowser
     CloseCuratedBrowser
     RefreshCuratedCatalog
@@ -859,6 +873,7 @@ pub enum DesktopMsg {
     RemovePluginExtraPath(u64)
     TogglePluginDisabled(str)
     SetPluginSettingJson { plugin_id: str, key: str, value_json: str }
+    SetPluginSettingTyped { plugin_id: str, key: str, value_json: str }
     DeletePluginSetting { plugin_id: str, key: str }
     RevokeApprovedExportPath { plugin_id: str, key: str }
     // Remaining Go Settings parity messages
@@ -948,6 +963,10 @@ pub struct DesktopState {
     pub new_timer_name: str = ""
     pub new_timer_sec: str = "900"
     pub timers: Vec<TimerItem> = []
+    pub bot_timer_min_gap_sec: i64 = 0
+    pub bot_queues: Vec<tc_bot.BotQueueDef> = []
+    pub timer_scheduler: tc_bot.GoTimerScheduler = tc_bot.GoTimerScheduler.new()
+    pub wake_word_state: tc_stt.WakeWordState = tc_stt.WakeWordState.new()
     pub new_var_name: str = ""
     pub new_var_value: str = ""
     pub obs_scene: str = ""
@@ -1105,6 +1124,10 @@ pub struct DesktopState {
     pub selected_platform_idx: u64 = 0
     pub twitch_bot_username: str = ""
     pub twitch_bot_oauth: str = ""
+    pub twitch_refresh_token: str = ""
+    pub twitch_token_expiry: i64 = 0
+    pub twitch_bot_refresh_token: str = ""
+    pub twitch_bot_token_expiry: i64 = 0
     pub twitch_user_code: str = ""
     pub twitch_verify_uri: str = ""
     pub twitch_oauth_status: str = ""
@@ -1130,6 +1153,17 @@ pub struct DesktopState {
     pub toast_ttl_ticks: u64 = 0
     pub status_text: str = "Ready."
     // Phase 4 fields
+    pub log_rows: Vec<FeedEntry> = []
+    pub log_rows_loaded: bool = false
+    pub log_summary: tc_eventlog.AlertSummary = tc_eventlog.AlertSummary {}
+    pub log_session_id: i64 = 0
+    pub log_hide_bots: bool = false
+    pub log_show_summary: bool = true
+    pub log_date_preset_idx: u64 = 0u64
+    pub log_search_debounce_ticks: i64 = 0
+    pub live_log_rows: Vec<FeedEntry> = []
+    pub live_log_rows_loaded: bool = false
+    pub live_log_summary: tc_eventlog.AlertSummary = tc_eventlog.AlertSummary {}
     pub log_page_offset: i64 = 0
     pub log_total_rows: i64 = 0
     pub log_retention_days: i64 = 30
@@ -1585,6 +1619,30 @@ pub fn log_outcome_labels() -> Vec<str> {
     ["All Statuses", "Spoken Only", "Passed Filters", "Dropped in Queue", "Filtered Out", "Moderation Actions"]
 }
 
+pub fn log_date_preset_labels() -> Vec<str> {
+    ["All Time", "Today", "Last 24h", "Last 7d", "Last 30d"]
+}
+
+fn resolve_log_latest_session_id(s: DesktopState) -> i64 {
+    let active = s.session.stream_sessions.active_session_id()
+    if (active > 0) { return active }
+    if (s.historical_sessions.len() > 0u64) { return s.historical_sessions[0].id }
+    0
+}
+
+fn build_log_excluded_users(s: DesktopState) -> Vec<str> {
+    let out: Vec<str> = []
+    for cb in s.session.config.bots.custom_bots {
+        let tr = cb.trim()
+        if (!tr.is_empty()) { out.push(tr) }
+    }
+    if (s.ignore_broadcaster && s.platforms.len() > 0u64) {
+        let bc = s.platforms[0].channel.trim()
+        if (!bc.is_empty()) { out.push("twitch:${bc}") }
+    }
+    out
+}
+
 fn build_active_log_query_filter(s: DesktopState, limit: i64, offset: i64) -> tc_eventlog.QueryFilter {
     let plats = log_platform_labels()
     let pl = if (s.log_plat_idx == 0u64 || s.log_plat_idx >= plats.len()) {
@@ -1611,7 +1669,28 @@ fn build_active_log_query_filter(s: DesktopState, limit: i64, offset: i64) -> tc
             _ => ""
         }
     }
+    let sid = if (s.log_session_id == -1) {
+        resolve_log_latest_session_id(s)
+    } else if (s.log_session_id > 0) {
+        s.log_session_id
+    } else {
+        0
+    }
+    let from_ms: i64 = if (s.now_ms > 0) {
+        match (s.log_date_preset_idx) {
+            1u64 => s.now_ms - (s.now_ms % 86_400_000)
+            2u64 => std.num.max<i64>(0, s.now_ms - 86_400_000)
+            3u64 => std.num.max<i64>(0, s.now_ms - (7 * 86_400_000))
+            4u64 => std.num.max<i64>(0, s.now_ms - (30 * 86_400_000))
+            _ => 0
+        }
+    } else {
+        0
+    }
+    let excl = if (s.log_hide_bots) { build_log_excluded_users(s) } else { [] }
     tc_eventlog.QueryFilter {
+        session_id: sid
+        from_ms: from_ms
         search: s.log_search.clone()
         user_query: s.log_user_query.clone()
         platform: pl
@@ -1619,8 +1698,45 @@ fn build_active_log_query_filter(s: DesktopState, limit: i64, offset: i64) -> tc
         outcome_mode: om
         show_stt: s.log_show_stt
         paid_only: s.paid_only
+        hide_bots: s.log_hide_bots
+        excluded_users: excl
         limit: limit
         offset: offset
+    }
+}
+
+fn build_live_log_preset_query_filter(s: DesktopState, p: tc_ws.LiveLogPreset, limit: i64) -> tc_eventlog.QueryFilter {
+    let sid = if (p.session_mode == "latest") {
+        resolve_log_latest_session_id(s)
+    } else {
+        0
+    }
+    let pl_low = std.text.ascii_lower_str(p.platform.trim())
+    let pl = if (pl_low == "all" || pl_low == "all platforms") { "" } else { pl_low }
+    let et_low = std.text.ascii_lower_str(p.event_type.trim())
+    let et = if (et_low == "all types" || et_low == "all") { "" } else { p.event_type.clone() }
+    let oc_low = std.text.ascii_lower_str(p.outcome.trim())
+    let om = match (oc_low) {
+        "spoken only" => "spoken_only"
+        "passed filters" => "passed_filters"
+        "dropped in queue" => "dropped_queue"
+        "filtered out" => "filtered_out"
+        "moderation actions" => "moderation"
+        _ => ""
+    }
+    let excl = if (p.hide_bots) { build_log_excluded_users(s) } else { [] }
+    tc_eventlog.QueryFilter {
+        session_id: sid
+        search: p.text_query.clone()
+        user_query: p.user_query.clone()
+        platform: pl
+        event_type: et
+        outcome_mode: om
+        show_stt: p.show_stt
+        hide_bots: p.hide_bots
+        excluded_users: excl
+        limit: limit
+        offset: 0
     }
 }
 
@@ -1823,13 +1939,13 @@ pub fn action_item_to_bot(a: ActionItem) -> tc_bot.BotAction {
     let subs: Vec<tc_bot.SubAction> = []
     for st in a.steps {
         match (st.kind) {
-            "speak" => subs.push(.SpeakTTS { text: st.text.clone(), voice_id: if (st.target.is_empty()) { "af_heart" } else { st.target.clone() } })
-            "sound" => subs.push(.PlaySound { preset_id: if (st.target.is_empty()) { "gentle_chime" } else { st.target.clone() } })
-            "chat" => subs.push(.SendChat { platform: if (st.target.is_empty()) { "twitch" } else { st.target.clone() }, text: st.text.clone() })
+            "speak" | "speak_tts" => subs.push(.SpeakTTS { text: st.text.clone(), voice_id: if (st.target.is_empty()) { "af_heart" } else { st.target.clone() } })
+            "sound" | "play_sound" => subs.push(.PlaySound { preset_id: if (st.target.is_empty()) { "gentle_chime" } else { st.target.clone() } })
+            "chat" | "send_chat" => subs.push(.SendChat { platform: if (st.target.is_empty()) { "twitch" } else { st.target.clone() }, text: st.text.clone() })
             "set_var" => subs.push(.SetVar { scope: "global", name: st.target.clone(), value: st.value.clone() })
             "obs_scene" => subs.push(.ObsSetScene { scene_name: st.target.clone() })
             "obs_mute" => subs.push(.ObsSetMute { input_name: st.target.clone(), muted: st.value == "true" || st.value == "mute" })
-            "http" => subs.push(.HttpRequest { url: st.target.clone(), allow_private: false })
+            "http" | "http_request" => subs.push(.HttpRequest { url: st.target.clone(), allow_private: false })
             _ => subs.push(.Log { message: st.text.clone() })
         }
     }
@@ -1841,10 +1957,31 @@ pub fn action_item_to_bot(a: ActionItem) -> tc_bot.BotAction {
     }
 }
 
+pub fn build_rich_action_catalog(s: DesktopState) -> Vec<tc_bot.RichActionDef> {
+    let out: Vec<tc_bot.RichActionDef> = []
+    for a in s.actions {
+        out.push(tc_bot.RichActionDef {
+            id: a.id.clone()
+            name: a.name.clone()
+            group: a.group.clone()
+            queue_id: if (a.queue_id.is_empty()) { "default" } else { a.queue_id.clone() }
+            enabled: a.enabled
+            stop_on_error: a.stop_on_error
+            sub_actions: steps_to_rich(a.steps.view_of())
+        })
+    }
+    out
+}
+
 fn sync_bot_engine_from_state(mut s: DesktopState) {
     s.session.bot_engine.actions.clear()
     for a in s.actions {
         s.session.bot_engine.register_action(action_item_to_bot(a))
+    }
+    if (s.is_live) {
+        let cat = build_rich_action_catalog(s)
+        let qs = s.bot_queues.clone()
+        emit_cmd(mut s, .SyncBotCatalog { actions: cat, queues: qs })
     }
 }
 
@@ -2085,9 +2222,10 @@ pub fn DesktopState.live_init(
     for pt in cfg.timers {
         s.timers.push(TimerItem {
             name: pt.name.clone(), action_id: pt.action_id.clone()
-            interval_sec: pt.interval_sec, enabled: pt.enabled, ticks: 0, last_fired_ms: 0
+            interval_sec: pt.interval_sec, enabled: pt.enabled, ticks: 0, last_fired_ms: s.now_ms
         })
     }
+    sync_timer_scheduler_from_state(mut s)
     for pv in cfg.voice_triggers {
         s.session.voice_triggers.push(tc_stt.VoiceTrigger {
             id: pv.id.clone(), phrase: pv.phrase.clone(), action_id: pv.action_id.clone(), cooldown_ms: pv.cooldown_ms
@@ -2334,6 +2472,27 @@ fn dispatch_bot_effects(mut s: DesktopState) {
     }
 }
 
+pub fn sync_timer_scheduler_from_state(mut s: DesktopState) {
+    let defs: Vec<tc_bot.IntervalTimerDef> = []
+    for t in s.timers {
+        defs.push(tc_bot.IntervalTimerDef {
+            id: t.id.clone()
+            name: t.name.clone()
+            action_id: t.action_id.clone()
+            interval_sec: t.interval_sec
+            live_only: t.live_only
+            min_chat_lines: t.min_chat_lines
+            initial_delay_sec: t.initial_delay_sec
+            global_min_gap_sec: s.bot_timer_min_gap_sec
+            last_fired_ms: t.last_fired_ms
+            enabled: t.enabled
+            reset_on_manual_run: t.reset_on_manual_run
+            ignore_min_gap: t.ignore_min_gap
+        })
+    }
+    s.timer_scheduler.sync_timers(defs.view_of(), s.bot_timer_min_gap_sec, s.now_ms)
+}
+
 fn steps_to_rich(steps: [PersistedActionStep]) -> Vec<tc_bot.RichSubAction> {
     let out: Vec<tc_bot.RichSubAction> = []
     for st in steps {
@@ -2347,20 +2506,59 @@ fn steps_to_rich(steps: [PersistedActionStep]) -> Vec<tc_bot.RichSubAction> {
             "log" => "comment"
             other => other.clone()
         }
-        let op = if (st.kind == "obs_scene") { "set_scene" } else if (st.kind == "obs_mute") { "set_mute" } else { "" }
-        let params: Map<str, str> = Map.new()
+        let raw_params: Map<str, str> = Map.new()
         if (!st.params_json.is_empty()) {
             let decoded: Map<str, str> = std.json.decode<Map<str, str>>(st.params_json) catch { _ => Map.new() }
             for k in decoded.keys_view() {
-                if (decoded.lookup(k) is .Some(v)) { params.insert(k.clone(), v.clone()) }
+                if (decoded.lookup(k) is .Some(v)) { raw_params.insert(k.clone(), v.clone()) }
+            }
+        }
+        let enabled = (raw_params.lookup("_tc_enabled") ?? raw_params.lookup("enabled") ?? "true") != "false"
+        let stop_on_error = (raw_params.lookup("_tc_stop_on_error") ?? "false") == "true"
+        let scope = raw_params.lookup("_tc_scope") ?? "global"
+        let plugin_uuid = raw_params.lookup("_tc_plugin_uuid") ?? raw_params.lookup("plugin_uuid") ?? ""
+        let plugin_action_id = raw_params.lookup("_tc_plugin_action_id") ?? raw_params.lookup("plugin_action_id") ?? ""
+        let op = if (st.kind == "obs_scene") {
+            "set_scene"
+        } else if (st.kind == "obs_mute") {
+            "set_mute"
+        } else {
+            raw_params.lookup("_tc_obs_operation")
+                ?? raw_params.lookup("obs_operation")
+                ?? raw_params.lookup("_tc_op")
+                ?? raw_params.lookup("op")
+                ?? ""
+        }
+        let params: Map<str, str> = Map.new()
+        for k in raw_params.keys_view() {
+            if (!k.starts_with("_tc_")) {
+                if (raw_params.lookup(k) is .Some(v)) { params.insert(k.clone(), v.clone()) }
+            }
+        }
+        if (norm_k == "speak_tts") {
+            if (!params.contains("speed")) {
+                if (raw_params.lookup("_tc_speed") is .Some(sp)) {
+                    params.insert("speed", sp)
+                }
+            }
+            if (!params.contains("pitch")) {
+                if (raw_params.lookup("_tc_pitch") is .Some(pt)) {
+                    params.insert("pitch", pt)
+                }
             }
         }
         out.push(tc_bot.RichSubAction {
+            id: raw_params.lookup("_tc_id") ?? ""
             kind: norm_k
             target: st.target.clone()
             text: st.text.clone()
             value: st.value.clone()
             op: op
+            scope: scope
+            enabled: enabled
+            stop_on_error: stop_on_error
+            plugin_uuid: plugin_uuid
+            plugin_action_id: plugin_action_id
             params: params
         })
     }
@@ -2372,12 +2570,33 @@ fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
         if (eff.kind == "speak_tts") {
             s.seq += 1
             let vc = if (eff.target.is_empty()) { active_default_voice(s) } else { eff.target.clone() }
+            let eff_speed = match (eff.args.lookup("speed")) {
+                .Some(sp_s) => {
+                    let parsed = std.num.parse_f64(sp_s.trim()) ?? 0.0
+                    if (parsed > 0.0) { parsed.to_f32() } else { s.default_speed }
+                }
+                .None => s.default_speed
+            }
+            let eff_pitch = match (eff.args.lookup("pitch")) {
+                .Some(pt_s) => {
+                    if (!pt_s.trim().is_empty()) {
+                        (std.num.parse_f64(pt_s.trim()) ?? s.default_pitch.to_f64()).to_i32()
+                    } else {
+                        s.default_pitch.to_i32()
+                    }
+                }
+                .None => s.default_pitch.to_i32()
+            }
             emit_cmd(mut s, .Speak {
                 id: "bot-${s.seq}", platform: "bot", user: "Bot", text: eff.text.clone()
-                voice: vc, speed: s.default_speed, pitch_st: s.default_pitch.to_i32()
+                voice: vc, speed: eff_speed, pitch_st: eff_pitch
                 gain: 1.0, pan: 0.0, is_paid: false, auto_translate: false
-                log_event: s.log_enabled
+                log_event: false
             })
+        } else if (eff.kind == "run_action") {
+            if (!eff.target.trim().is_empty()) {
+                run_action_live(mut s, eff.target.trim(), "Bot", false)
+            }
         } else if (eff.kind == "play_sound") {
             let pid = if (eff.target.is_empty()) { "gentle_chime" } else { eff.target.clone() }
             emit_cmd(mut s, .PlayPreset(pid))
@@ -2462,14 +2681,84 @@ fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
     }
 }
 
-fn run_action_live(mut s: DesktopState, action_id: str, user_name: str, dry_run: bool) {
+pub fn build_action_test_run_args(act: ActionItem, channel: str) -> Map<str, str> {
+    let args: Map<str, str> = Map.new()
+    args.insert("platform", "twitch")
+    args.insert("user", "tester")
+    args.insert("displayName", "tester")
+    args.insert("userId", "test-user-1")
+    args.insert("message", "test run")
+    args.insert("arg0", "test")
+    args.insert("targetUser", "test")
+    args.insert("rawInput", "test")
+    if (!channel.trim().is_empty()) {
+        args.insert("channel", channel.trim())
+    }
+    let overridden: Set<str> = Set.new()
+    for raw_k in act.test_args.keys_view() {
+        let k = raw_k.trim()
+        while (k.starts_with("%") && k.ends_with("%") && k.len() >= 2u64) {
+            k = k[1..k.len() - 1u64].trim()
+        }
+        if (k.is_empty()) { continue }
+        if (act.test_args.lookup(raw_k) is .Some(val)) {
+            args.insert(k.clone(), val.clone())
+            let _ = overridden.insert(k)
+        }
+    }
+    if (overridden.contains("arg0") && !overridden.contains("targetUser")) {
+        let a0 = (args.lookup("arg0") ?? "").trim()
+        let clean_a0 = if (a0.starts_with("@")) { a0[1..a0.len()].trim() } else { a0 }
+        args.insert("targetUser", clean_a0)
+    }
+    if (overridden.contains("arg0") && !overridden.contains("rawInput")) {
+        args.insert("rawInput", args.lookup("arg0") ?? "")
+    }
+    if (overridden.contains("user") && !overridden.contains("displayName")) {
+        args.insert("displayName", args.lookup("user") ?? "")
+    }
+    args
+}
+
+fn run_action_test(mut s: DesktopState, action_id: str) {
+    s.timer_scheduler.reset_for_manual_run(action_id, s.now_ms)
+    let tw_ch = if (s.platforms.len() > 0u64) { s.platforms[0].channel.clone() } else { "" }
+    if (s.is_live) {
+        for a in s.actions {
+            if (a.id == action_id) {
+                let args = build_action_test_run_args(a, tw_ch)
+                let u = args.lookup("user") ?? "tester"
+                let p = args.lookup("platform") ?? "twitch"
+                let r = args.lookup("rawInput") ?? ""
+                emit_cmd(mut s, .RunRichBotAction {
+                    action_id: a.id.clone(), action_name: a.name.clone(), queue_id: a.queue_id.clone()
+                    steps: steps_to_rich(a.steps.view_of())
+                    user: u, platform: p, raw_input: r, dry_run: false
+                    stop_on_error: a.stop_on_error
+                    extra_args: args
+                    open_modal: true
+                })
+                return
+            }
+        }
+        s.bot_trace = ["[error] Action '${action_id}' not found."]
+        return
+    }
+    run_action_live_with_ctx(mut s, action_id, "tester", "twitch", "test", false)
+}
+
+fn run_action_live_with_ctx(mut s: DesktopState, action_id: str, user_name: str, platform: str, raw_input: str, dry_run: bool) {
+    if (!dry_run && user_name != "Timer") {
+        s.timer_scheduler.reset_for_manual_run(action_id, s.now_ms)
+    }
     if (s.is_live) {
         for a in s.actions {
             if (a.id == action_id) {
                 emit_cmd(mut s, .RunRichBotAction {
-                    action_id: a.id.clone(), queue_id: a.queue_id.clone()
+                    action_id: a.id.clone(), action_name: a.name.clone(), queue_id: a.queue_id.clone()
                     steps: steps_to_rich(a.steps.view_of())
-                    user: user_name.clone(), platform: "twitch", raw_input: "", dry_run: dry_run
+                    user: user_name.clone(), platform: platform.clone(), raw_input: raw_input.clone(), dry_run: dry_run
+                    stop_on_error: a.stop_on_error
                 })
                 return
             }
@@ -2481,6 +2770,8 @@ fn run_action_live(mut s: DesktopState, action_id: str, user_name: str, dry_run:
     s.session.bot_engine.effects.clear()
     let lv: Map<str, str> = Map.new()
     lv.insert("user", user_name.clone())
+    lv.insert("platform", platform.clone())
+    lv.insert("rawInput", raw_input.clone())
     try {
         s.session.bot_engine.run_action(action_id, mut lv, 0, dry_run)?
     } catch {
@@ -2498,6 +2789,10 @@ fn run_action_live(mut s: DesktopState, action_id: str, user_name: str, dry_run:
     if (!dry_run) {
         dispatch_bot_effects(mut s)
     }
+}
+
+fn run_action_live(mut s: DesktopState, action_id: str, user_name: str, dry_run: bool) {
+    run_action_live_with_ctx(mut s, action_id, user_name, "twitch", "", dry_run)
 }
 
 fn find_platform_idx(s: DesktopState, plat_id: str) -> Option<u64> {
@@ -2658,24 +2953,68 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
         _ => ()
     }
 
+    if (ev.kind == .Message && !ev.moderated) {
+        s.timer_scheduler.record_chat_line()
+    }
+
     // Check matching Bot Command ONCE (suppresses speaking raw !command text!)
     if (ev.kind == .Message && txt.trim().starts_with("!")) {
-        let cmd_hit = try {
-            s.session.bot_engine.match_and_run_command(user, txt, now_ms)?
-        } catch {
-            _ => false
-        }
-        if (cmd_hit) {
-            dispatch_bot_effects(mut s)
-            let next_feed: Vec<FeedEntry> = [
-                FeedEntry {
-                    id: eid, time_str: time_str.clone(), platform: plat
-                    user: user, text: txt, badge: "CMD", voice: "bot", is_paid: false, status: "Command"
+        let cmd_idx_opt: Option<u64> = .None
+        let cmd_action_id = ""
+        let cmd_raw_input = ""
+        let trimmed_txt = txt.trim()
+        let lower_txt = std.text.ascii_lower_str(trimmed_txt)
+        for ci in 0..s.session.bot_engine.commands.len() {
+            let cmd = s.session.bot_engine.commands[ci]
+            if (!cmd.enabled) { continue }
+            let trig = std.text.ascii_lower_str(cmd.trigger.trim())
+            if (trig.is_empty()) { continue }
+            if (lower_txt == trig || lower_txt.starts_with("${trig} ")) {
+                if (now_ms - cmd.last_used_ms < cmd.cooldown_ms) {
+                    continue
                 }
-            ]
-            for row in s.feed { next_feed.push(row.clone()) }
-            s.feed = next_feed
-            return
+                cmd_idx_opt = .Some(ci)
+                cmd_action_id = cmd.action_id.clone()
+                if (trimmed_txt.len() > trig.len()) {
+                    cmd_raw_input = trimmed_txt[trig.len()..trimmed_txt.len()].trim()
+                }
+                break
+            }
+        }
+        if (cmd_idx_opt is .Some(ci)) {
+            if (s.is_live) {
+                s.session.bot_engine.commands[ci].last_used_ms = now_ms
+                run_action_live_with_ctx(mut s, cmd_action_id, user, plat, cmd_raw_input, false)
+                let next_feed: Vec<FeedEntry> = [
+                    FeedEntry {
+                        id: eid, time_str: time_str.clone(), platform: plat
+                        user: user, text: txt, badge: "CMD", voice: "bot", is_paid: false, status: "Command"
+                    }
+                ]
+                for row in s.feed { next_feed.push(row.clone()) }
+                s.feed = next_feed
+                return
+            }
+            let cmd_hit = try {
+                s.session.bot_engine.match_and_run_command(user, txt, now_ms)?
+            } catch {
+                _ => false
+            }
+            if (cmd_hit) {
+                if (!cmd_action_id.is_empty()) {
+                    s.timer_scheduler.reset_for_manual_run(cmd_action_id, now_ms)
+                }
+                dispatch_bot_effects(mut s)
+                let next_feed: Vec<FeedEntry> = [
+                    FeedEntry {
+                        id: eid, time_str: time_str.clone(), platform: plat
+                        user: user, text: txt, badge: "CMD", voice: "bot", is_paid: false, status: "Command"
+                    }
+                ]
+                for row in s.feed { next_feed.push(row.clone()) }
+                s.feed = next_feed
+                return
+            }
         }
     }
 
@@ -2807,15 +3146,22 @@ fn ingest_ev(mut s: DesktopState, move ev: tc_chat.Event, badge: str, time_str: 
     } else {
         "Filtered"
     }
-    let next_feed: Vec<FeedEntry> = [
-        FeedEntry {
-            id: eid, time_str: time_str.clone(), platform: plat
-            user: user, user_id: uid, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: st
-            avatar_url: av_url, user_color: ucol, held_for_review: is_held, ts_ms: now_ms
-        }
-    ]
+    let new_entry = FeedEntry {
+        id: eid, time_str: time_str.clone(), platform: plat
+        user: user, user_id: uid, text: txt, badge: badge.clone(), voice: voice_disp, is_paid: paid, status: st
+        avatar_url: av_url, user_color: ucol, held_for_review: is_held, ts_ms: now_ms
+    }
+    let next_feed: Vec<FeedEntry> = [new_entry.clone()]
     for row in s.feed { next_feed.push(row.clone()) }
     s.feed = next_feed
+    if (s.live_log_rows_loaded && !s.active_live_log_id.is_empty()) {
+        let p = tc_ws.resolve_active_preset(s.live_log_presets.view_of(), s.active_live_log_id)
+        if (tc_ws.feed_item_matches_preset(feed_entry_to_overlay_item(new_entry), p)) {
+            let next_ll: Vec<FeedEntry> = [new_entry]
+            for row in s.live_log_rows { next_ll.push(row.clone()) }
+            s.live_log_rows = next_ll
+        }
+    }
     drain_speech_queue(mut s, now_ms)
 }
 
@@ -3011,16 +3357,19 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .SubtitleUpdate { text } => s.active_subtitle = text
         .VoiceTranscript { text, now_ms } => {
             s.active_subtitle = text.clone()
-            if (s.session.handle_voice_transcript(text, now_ms) is .Some(aid)) {
-                if (aid == "panic_mute") {
+            if (tc_stt.match_voice_triggers_with_wake(
+                mut s.session.voice_triggers, mut s.wake_word_state,
+                s.vd_wake_word, s.vd_wake_window_sec, text, now_ms,
+            ) is .Some(m)) {
+                if (m.action_id == "panic_mute") {
                     s.session.panic_mute()
                     toast(mut s, "Voice trigger: PANIC MUTE", true)
-                } else if (aid == "clear_panic") {
+                } else if (m.action_id == "clear_panic") {
                     s.session.clear_panic()
                     toast(mut s, "Voice trigger: Panic cleared", false)
                 } else {
-                    run_action_live(mut s, aid, "Voice", false)
-                    toast(mut s, "Voice trigger executed: ${aid}", false)
+                    run_action_live_with_ctx(mut s, m.action_id, "Voice", "twitch", m.args, false)
+                    toast(mut s, "Voice trigger executed: ${m.action_id}", false)
                 }
             }
         }
@@ -3239,6 +3588,17 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             }
             toast(mut s, detail, !ok)
         }
+        .TwitchTokenRefreshed { access_token, refresh_token, expires_at_unix, is_bot } => {
+            if (is_bot) {
+                s.twitch_bot_oauth = access_token
+                if (!refresh_token.is_empty()) { s.twitch_bot_refresh_token = refresh_token }
+                if (expires_at_unix > 0) { s.twitch_bot_token_expiry = expires_at_unix }
+            } else {
+                if (s.platforms.len() > 0) { s.platforms[0].oauth_token = access_token }
+                if (!refresh_token.is_empty()) { s.twitch_refresh_token = refresh_token }
+                if (expires_at_unix > 0) { s.twitch_token_expiry = expires_at_unix }
+            }
+        }
         .ModerationResult { ok, detail } => {
             toast(mut s, detail, !ok)
         }
@@ -3255,10 +3615,19 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         .LogsReloaded(rows) => {
             s.feed = rows
         }
-        .LogsPageLoaded { rows, total, offset } => {
-            s.feed = rows
+        .LogsPageLoaded { rows, total, offset, summary } => {
+            s.log_rows = rows
+            s.log_rows_loaded = true
             s.log_total_rows = total
             s.log_page_offset = offset
+            s.log_summary = summary
+        }
+        .LiveLogRowsLoaded { preset_id, rows, summary } => {
+            if (s.active_live_log_id == preset_id) {
+                s.live_log_rows = rows
+                s.live_log_rows_loaded = true
+                s.live_log_summary = summary
+            }
         }
         .DbBackupResult { ok, detail } => {
             toast(mut s, detail, !ok)
@@ -3267,6 +3636,8 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             let _ = action_id
             s.bot_trace = lines
             if (test_result is .Some(tr)) {
+                let msg = "Bot '${tr.action_name}': ${tr.status} (${tr.steps.len()} step(s))"
+                toast(mut s, msg, tr.status == "error")
                 s.bot_test_result = .Some(tr)
                 if (open_modal) {
                     s.bot_test_modal_open = true
@@ -3297,6 +3668,27 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
             let _ = payload_json
         }
         .PluginOverlayAssetLoaded => ()
+        .PluginGlobalSettingsSaved { plugin_uuid, settings_json } => {
+            let trimmed = settings_json.trim()
+            if (!plugin_uuid.trim().is_empty() && !trimmed.is_empty()) {
+                let parsed_opt: Option<std.json.Value> = try {
+                    .Some(std.json.Value.parse(trimmed)?)
+                } catch { _ => .None }
+                if (parsed_opt is .Some(.Object { keys, values })) {
+                    let pmap: Map<str, std.json.Value> = if (s.go_plugin_settings.get_view(plugin_uuid) is .Some(ev)) {
+                        ev.to_owned()
+                    } else {
+                        Map.new()
+                    }
+                    let n = if (keys.len() < values.len()) { keys.len() } else { values.len() }
+                    for i in 0..n {
+                        pmap.insert(keys[i].clone(), values[i].clone())
+                    }
+                    s.go_plugin_settings.insert(plugin_uuid.clone(), pmap)
+                    mark_dirty(mut s)
+                }
+            }
+        }
         .PluginMainTabsUpdated { plugin_id, tabs } => {
             let pfx = "${plugin_id}:"
             let kept: Vec<(str, str)> = []
@@ -3524,7 +3916,15 @@ pub fn close_all_dds(mut s: DesktopState) {
 
 pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>) {
     match (move msg) {
-        .SelectTab(t) => { close_all_dds(mut s); s.show_quick_jump = false; s.active_plugin_tab_id = ""; s.active_tab = t }
+        .SelectTab(t) => {
+            close_all_dds(mut s)
+            s.show_quick_jump = false
+            s.active_plugin_tab_id = ""
+            s.active_tab = t
+            if (t == .Logs && s.logs_sub_tab == 1u64) {
+                emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, s.log_page_offset)))
+            }
+        }
         .SelectBotSub(bt) => { close_all_dds(mut s); s.bot_sub = bt }
         .SelectSettings(ss) => { close_all_dds(mut s); s.show_quick_jump = false; s.active_plugin_tab_id = ""; s.active_tab = .Settings; s.settings_sec = ss }
         .CloseAllDropdowns => close_all_dds(mut s)
@@ -3784,6 +4184,13 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     s.toast_msg = ""
                 }
             }
+            if (s.log_search_debounce_ticks > 0) {
+                s.log_search_debounce_ticks -= 1
+                if (s.log_search_debounce_ticks == 0) {
+                    s.log_page_offset = 0
+                    emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+                }
+            }
             if (s.speech_in_flight) {
                 s.speech_in_flight_ticks += 1
                 // Safety watchdog (~25s) in case an audio job is dropped mid-flight
@@ -3825,15 +4232,22 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                         s.feed = next_feed
                     }
                 }
-                for i in 0..s.timers.len() {
-                    if (s.timers[i].enabled && s.timers[i].interval_sec > 0 && !s.timers[i].action_id.is_empty()) {
-                        let iv_ms = s.timers[i].interval_sec * 1000
-                        if (s.now_ms - s.timers[i].last_fired_ms >= iv_ms) {
-                            s.timers[i].last_fired_ms = s.now_ms
+                let stream_live = s.session.stream_sessions.is_stream_live()
+                let fired = s.timer_scheduler.tick(s.now_ms, stream_live)
+                for f in fired {
+                    for i in 0..s.timers.len() {
+                        let matched = if (!f.timer_id.is_empty()) {
+                            s.timers[i].id == f.timer_id
+                        } else {
+                            s.timers[i].name == f.timer_name && s.timers[i].action_id == f.action_id
+                        }
+                        if (matched) {
                             s.timers[i].ticks += 1
-                            run_action_live(mut s, s.timers[i].action_id.clone(), "Timer", false)
+                            s.timers[i].last_fired_ms = s.now_ms
+                            break
                         }
                     }
+                    run_action_live(mut s, f.action_id.clone(), "Timer", false)
                 }
             }
         }
@@ -3949,8 +4363,11 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (!txt.is_empty() && s.platforms.len() > 0) {
                 s.chat_send_input = ""
                 let tw = s.platforms[0].clone()
-                if (!tw.oauth_token.trim().is_empty()) {
-                    emit_cmd(mut s, .SendTwitchChat(txt.clone()))
+                let has_auth = !tw.oauth_token.trim().is_empty()
+                    || !s.twitch_refresh_token.trim().is_empty()
+                    || !s.twitch_bot_oauth.trim().is_empty()
+                    || !s.twitch_bot_refresh_token.trim().is_empty()
+                if (has_auth) {
                     emit_cmd(mut s, .SendPlatformChat { platform: "twitch", channel: tw.channel.clone(), text: txt.clone(), oauth_token: tw.oauth_token.clone() })
                     toast(mut s, "Sent to #${tw.channel}: ${txt}", false)
                 } else {
@@ -4088,13 +4505,42 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 emit_cmd(mut s, .ObsSetScene(s.obs_scene.clone()))
             }
         }
-        .SetLogSearch(q) => s.log_search = q
-        .PickLogPlatform(i) => s.log_plat_idx = i
-        .TogglePaidOnly => s.paid_only = !s.paid_only
+        .SetLogSearch(q) => {
+            s.log_search = q
+            s.log_search_debounce_ticks = 8
+        }
+        .PickLogPlatform(i) => {
+            let max_n = log_platform_labels().len()
+            s.log_plat_idx = if (max_n > 0u64) { i % max_n } else { 0u64 }
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
+        .TogglePaidOnly => {
+            s.paid_only = !s.paid_only
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
         .ExportLogsJsonl => emit_cmd(mut s, .ExportLogsJsonl)
         .PruneOldLogs => emit_cmd(mut s, .PruneOldLogs(500))
         .RedactLogRow(idx) => {
-            if (idx < s.feed.len()) {
+            let use_db = s.is_live && s.log_rows_loaded
+            if (use_db && idx < s.log_rows.len()) {
+                let eid = s.log_rows[idx].id.clone()
+                let pl = s.log_rows[idx].platform.clone()
+                s.session.moderation.record_deleted_message(pl, eid.clone())
+                s.log_rows[idx].text = "[redacted]"
+                s.log_rows[idx].moderated = true
+                s.log_rows[idx].status = "Moderated"
+                for fi in 0..s.feed.len() {
+                    if (s.feed[fi].id == eid) {
+                        s.feed[fi].text = "[redacted]"
+                        s.feed[fi].moderated = true
+                        s.feed[fi].status = "Moderated"
+                    }
+                }
+                emit_cmd(mut s, .RedactEvent(eid))
+                toast(mut s, "Redacted event in SQLite.", false)
+            } else if (idx < s.feed.len()) {
                 let eid = s.feed[idx].id.clone()
                 let pl = s.feed[idx].platform.clone()
                 s.session.moderation.record_deleted_message(pl, eid)
@@ -4252,15 +4698,27 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .RunBotDryRun => {
             if (s.selected_action_idx < s.actions.len()) {
+                let nm = s.actions[s.selected_action_idx].name.clone()
                 run_action_live(mut s, s.actions[s.selected_action_idx].id.clone(), "Tester", true)
-                toast(mut s, "Dry-run complete (${s.bot_trace.len()} steps).", false)
+                toast(mut s, "Running '${nm}' (dry run)...", false)
             }
         }
         .RunBotLive => {
             if (s.selected_action_idx < s.actions.len()) {
+                let nm = s.actions[s.selected_action_idx].name.clone()
                 run_action_live(mut s, s.actions[s.selected_action_idx].id.clone(), "Streamer", false)
-                toast(mut s, "Executed live (${s.bot_trace.len()} steps).", false)
+                toast(mut s, "Running '${nm}'...", false)
             }
+        }
+        .RunBotTest => {
+            if (s.selected_action_idx < s.actions.len()) {
+                let nm = s.actions[s.selected_action_idx].name.clone()
+                run_action_test(mut s, s.actions[s.selected_action_idx].id.clone())
+                toast(mut s, "Executed Test Run: ${nm}", false)
+            }
+        }
+        .OpenBotTestModal => {
+            s.bot_test_modal_open = true
         }
         .SetNewCmdTrigger(t) => s.new_cmd_trigger = t
         .AddCommand => {
@@ -4320,6 +4778,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (!nm.is_empty() && sec > 0) {
                 let aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
                 s.timers.push(TimerItem { name: nm.clone(), action_id: aid, interval_sec: sec, enabled: true, ticks: 0, last_fired_ms: s.now_ms })
+                sync_timer_scheduler_from_state(mut s)
                 s.new_timer_name = ""
                 toast(mut s, "Added timer '${nm}' (${sec}s).", false)
             }
@@ -4328,6 +4787,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (i < s.timers.len()) {
                 s.timers[i].enabled = !s.timers[i].enabled
                 s.timers[i].last_fired_ms = s.now_ms
+                sync_timer_scheduler_from_state(mut s)
             }
         }
         .DeleteTimer(i) => {
@@ -4337,6 +4797,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                     if (j != i) { kept.push(s.timers[j].clone()) }
                 }
                 s.timers = kept
+                sync_timer_scheduler_from_state(mut s)
             }
         }
         .SetNewVarName(n) => s.new_var_name = n
@@ -4429,7 +4890,13 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 } else if (!p.channel.trim().is_empty()) {
                     s.platforms[i].status_text = "Connecting..."
                     match (p.id) {
-                        "twitch" => emit_cmd(mut s, .ConnectTwitch { channel: p.channel.trim(), username: p.username.trim(), oauth_token: p.oauth_token.trim() })
+                        "twitch" => emit_cmd(mut s, .ConnectTwitch {
+                            channel: p.channel.trim()
+                            username: p.username.trim()
+                            oauth_token: p.oauth_token.trim()
+                            refresh_token: s.twitch_refresh_token.trim()
+                            token_expiry_unix: s.twitch_token_expiry
+                        })
                         "youtube" => emit_cmd(mut s, .ConnectYouTube { channel_or_url: p.channel.trim() })
                         "kick" => emit_cmd(mut s, .ConnectKick { channel: p.channel.trim() })
                         "tiktok" => emit_cmd(mut s, .ConnectTikTok { ws_url: p.channel.trim() })
@@ -5242,13 +5709,19 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             emit_cmd(mut s, .SaveSecret { key: tc_secrets.KEY_API_BEARER, value: "" })
         }
         .StartPluginLive(idx) => {
-            if (idx < s.discovered_plugins.len()) {
+            if (!s.plugins_enabled) {
+                toast(mut s, "Plugin platform is disabled in settings.", true)
+            } else if (idx < s.discovered_plugins.len()) {
                 let dp = s.discovered_plugins[idx].clone()
-                let _ = s.user_stopped_plugins.remove(dp.id)
-                let _ = s.plugin_starting.insert(dp.id.clone())
-                s.plugin_running_sha.insert(dp.id.clone(), dp.sha256_hex.clone())
-                reset_plugin_ui_revisions_for(mut s, dp.id)
-                emit_cmd(mut s, .StartPlugin(dp))
+                if (tc_pluginhost.is_plugin_id_disabled(s.disabled_plugins.view_of(), dp.id, "")) {
+                    toast(mut s, "Enable plugin first before starting '${dp.name}'.", true)
+                } else {
+                    let _ = s.user_stopped_plugins.remove(dp.id)
+                    let _ = s.plugin_starting.insert(dp.id.clone())
+                    s.plugin_running_sha.insert(dp.id.clone(), dp.sha256_hex.clone())
+                    reset_plugin_ui_revisions_for(mut s, dp.id)
+                    emit_cmd(mut s, .StartPlugin(dp))
+                }
             }
         }
         .StopPluginLive(idx) => {
@@ -5564,12 +6037,21 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .SelectLogsSubTab(idx) => {
             s.logs_sub_tab = idx % 3u64
             if (s.logs_sub_tab != 0u64) { s.active_live_log_id = "" }
+            if (s.logs_sub_tab == 1u64) {
+                emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, s.log_page_offset)))
+            }
         }
         .OpenLiveLogView(pid) => {
             s.active_plugin_tab_id = ""
             s.active_tab = .Logs
             s.logs_sub_tab = 0u64
-            s.active_live_log_id = pid
+            s.active_live_log_id = pid.clone()
+            s.live_log_rows_loaded = false
+            let preset = tc_ws.resolve_active_preset(s.live_log_presets.view_of(), pid)
+            emit_cmd(mut s, .QueryLiveLogPreset {
+                preset_id: pid
+                filter: build_live_log_preset_query_filter(s, preset, 200)
+            })
         }
         .CloseLiveLogView => s.active_live_log_id = ""
         .LaunchLiveLogPopout(pid) => {
@@ -5877,6 +6359,7 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .SetLogUserQuery(q) => {
             s.log_user_query = q
+            s.log_search_debounce_ticks = 8
         }
         .CompactHistoricalStt => {
             let _ = s.session.stt_coalescer.bump_epoch()
@@ -5891,6 +6374,29 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             s.log_outcome_idx = 0u64
             s.log_show_stt = false
             s.paid_only = false
+            s.log_session_id = 0
+            s.log_hide_bots = false
+            s.log_date_preset_idx = 0u64
+            s.log_search_debounce_ticks = 0
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
+        .PickLogSession(sid) => {
+            s.log_session_id = sid
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
+        .ToggleLogHideBots => {
+            s.log_hide_bots = !s.log_hide_bots
+            s.log_page_offset = 0
+            emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
+        }
+        .ToggleLogShowSummary => {
+            s.log_show_summary = !s.log_show_summary
+        }
+        .PickLogDatePreset(i) => {
+            let max_n = log_date_preset_labels().len()
+            s.log_date_preset_idx = if (max_n > 0u64) { i % max_n } else { 0u64 }
             s.log_page_offset = 0
             emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
         }
@@ -6285,9 +6791,61 @@ fn is_plugin_auto_start_eligible(dp: tc_pluginhost.DiscoveredPlugin) -> bool {
     dp.backend == "wasm" || dp.trusted
 }
 
+pub fn auto_connect_enabled_platforms(mut s: DesktopState) {
+    if (!s.is_live) { return }
+    for i in 0..s.platforms.len() {
+        let p = s.platforms[i].clone()
+        if (!p.enabled || p.connected || p.channel.trim().is_empty()) { continue }
+        s.platforms[i].status_text = "Connecting..."
+        match (p.id) {
+            "twitch" => {
+                let has_broadcaster = !p.oauth_token.trim().is_empty() || !s.twitch_refresh_token.trim().is_empty()
+                let use_u = if (has_broadcaster) {
+                    p.username.trim()
+                } else if (!s.twitch_bot_oauth.trim().is_empty() || !s.twitch_bot_refresh_token.trim().is_empty()) {
+                    s.twitch_bot_username.trim()
+                } else {
+                    p.username.trim()
+                }
+                let use_tok = if (has_broadcaster) {
+                    p.oauth_token.trim()
+                } else {
+                    s.twitch_bot_oauth.trim()
+                }
+                let use_ref = if (has_broadcaster) {
+                    s.twitch_refresh_token.trim()
+                } else {
+                    s.twitch_bot_refresh_token.trim()
+                }
+                let use_exp = if (has_broadcaster) {
+                    s.twitch_token_expiry
+                } else {
+                    s.twitch_bot_token_expiry
+                }
+                emit_cmd(mut s, .ConnectTwitch {
+                    channel: p.channel.trim()
+                    username: use_u
+                    oauth_token: use_tok
+                    refresh_token: use_ref
+                    token_expiry_unix: use_exp
+                })
+            }
+            "youtube" => emit_cmd(mut s, .ConnectYouTube { channel_or_url: p.channel.trim() })
+            "kick" => emit_cmd(mut s, .ConnectKick { channel: p.channel.trim() })
+            "tiktok" => emit_cmd(mut s, .ConnectTikTok { ws_url: p.channel.trim() })
+            _ => ()
+        }
+    }
+    if (s.bot_obs_enabled && !s.obs_connected && !s.obs_host.trim().is_empty()) {
+        emit_cmd(mut s, .ConnectObs { host: s.obs_host.clone(), port: s.obs_port, password: s.obs_password.clone() })
+    }
+}
+
 pub fn auto_start_eligible_plugins(mut s: DesktopState) {
+    if (!s.plugins_enabled) { return }
     for dp in s.discovered_plugins {
         if (!is_plugin_auto_start_eligible(dp)) { continue }
+        if (tc_pluginhost.is_plugin_id_disabled(s.disabled_plugins.view_of(), dp.id, "")) { continue }
         if (s.user_stopped_plugins.contains(dp.id)) { continue }
         let already_running = s.plugin_running.lookup(dp.id) ?? false
         let running_sha = s.plugin_running_sha.lookup(dp.id) ?? ""
@@ -6466,6 +7024,22 @@ fn push_unique_ci(mut dst: Vec<str>, mut seen: Set<str>, raw: str) {
     }
 }
 
+pub fn encode_json_value_map(pmap: Map<str, std.json.Value>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let count: u64 = 0u64
+    for k in pmap.keys_view() {
+        let .Some(jv) = pmap.get_view(k) else { continue }
+        if (count > 0u64) { out.push_byte(',') }
+        out.push_str(std.json.encode(k))
+        out.push_byte(':')
+        out.push_str(std.json.encode(jv.to_owned()))
+        count += 1u64
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
 pub fn build_plugin_host_config(s: DesktopState) -> PluginHostConfigSnapshot {
     let prefixes: Vec<str> = []
     let seen_p: Set<str> = Set.new()
@@ -6534,6 +7108,23 @@ pub fn build_plugin_host_config(s: DesktopState) -> PluginHostConfigSnapshot {
         }
     }
 
+    let llm_cfg = tc_pluginhost.LlmHostConfig {
+        remote_enabled: s.session.config.remote.enabled
+        remote_url: s.remote_url.clone()
+        remote_bearer: s.remote_bearer.clone()
+        remote_client_id: "towncrier-blood"
+        ollama_enabled: s.trans_use_ollama
+        ollama_url: s.trans_ollama_url.clone()
+        ollama_model: if (s.trans_ollama_model.trim().is_empty()) { "gemma4:12b" } else { s.trans_ollama_model.clone() }
+        ollama_api_key: ""
+    }
+    let ps_json: Map<str, str> = Map.new()
+    for pid in s.go_plugin_settings.keys_view() {
+        if (s.go_plugin_settings.get_view(pid) is .Some(pmap)) {
+            ps_json.insert(pid.clone(), encode_json_value_map(pmap.to_owned()))
+        }
+    }
+
     PluginHostConfigSnapshot {
         chat_filter_ignored_prefixes: prefixes
         chat_filter_bot_command_triggers: triggers
@@ -6545,6 +7136,10 @@ pub fn build_plugin_host_config(s: DesktopState) -> PluginHostConfigSnapshot {
         chat_filter_skip_commands: false
         chat_filter_ignore_bots: s.session.config.bots.ignore_known_bots
         overlay_theme: tc_ws.resolve_host_theme_vars(s.overlay_chat_tts_style)
+        plugins_enabled: s.plugins_enabled
+        disabled_plugins: s.disabled_plugins.clone()
+        llm_config: llm_cfg
+        plugin_settings_json: ps_json
     }
 }
 

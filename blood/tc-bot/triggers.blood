@@ -1145,6 +1145,161 @@ pub struct IntervalTimerDef {
     pub last_fired_ms: i64 = 0
     pub chat_lines_since_fire: i64 = 0
     pub enabled: bool = true
+    pub reset_on_manual_run: bool = false
+    pub ignore_min_gap: bool = false
+    pub last_chat_lines: i64 = 0
+    pub fired_once: bool = false
+}
+
+@derive(Eq, Show)
+pub struct GoTimerFired {
+    pub timer_id: str
+    pub timer_name: str
+    pub action_id: str
+}
+
+pub struct GoTimerScheduler {
+    pub timers: Vec<IntervalTimerDef> = []
+    pub min_gap_sec: i64 = 0
+    pub last_any_timer_ms: i64 = 0
+    pub cursor: u64 = 0u64
+    pub was_live: bool = false
+    pub chat_lines: i64 = 0
+}
+
+pub fn GoTimerScheduler.new() -> GoTimerScheduler {
+    GoTimerScheduler {}
+}
+
+fn go_timer_match_key(t: IntervalTimerDef) -> str {
+    let tid = t.id.trim()
+    if (!tid.is_empty()) { return "i:${tid}" }
+    let tname = t.name.trim()
+    if (!tname.is_empty()) { return "n:${tname}" }
+    ""
+}
+
+pub fn GoTimerScheduler.sync_timers(
+    mut m: GoTimerScheduler,
+    defs: [IntervalTimerDef],
+    min_gap_sec: i64,
+    now_ms: i64,
+) {
+    m.min_gap_sec = if (min_gap_sec < 0) { 0 } else { min_gap_sec }
+    let prev_idx: Map<str, u64> = Map.new()
+    for i in 0..m.timers.len() {
+        let key = go_timer_match_key(m.timers[i])
+        if (!key.is_empty()) {
+            prev_idx.insert(key, i)
+        }
+    }
+    let next_timers: Vec<IntervalTimerDef> = []
+    for d in defs {
+        let item = d.clone()
+        let key = go_timer_match_key(item)
+        let matched: Option<u64> = if (!key.is_empty()) { prev_idx.lookup(key) } else { .None }
+        if (matched is .Some(pi)) {
+            item.last_fired_ms = m.timers[pi].last_fired_ms
+            item.last_chat_lines = m.timers[pi].last_chat_lines
+            item.fired_once = m.timers[pi].fired_once
+        } else {
+            item.last_fired_ms = now_ms
+            item.last_chat_lines = m.chat_lines
+            item.fired_once = false
+        }
+        next_timers.push(item)
+    }
+    m.timers = next_timers
+    if (m.timers.len() > 0u64) {
+        m.cursor = m.cursor % m.timers.len()
+    } else {
+        m.cursor = 0u64
+    }
+}
+
+pub fn GoTimerScheduler.record_chat_line(mut m: GoTimerScheduler) {
+    m.chat_lines += 1
+}
+
+pub fn GoTimerScheduler.reset_for_manual_run(mut m: GoTimerScheduler, action_id: str, now_ms: i64) {
+    let aid = action_id.trim()
+    if (aid.is_empty()) { return }
+    for i in 0..m.timers.len() {
+        if (m.timers[i].action_id.trim() == aid && m.timers[i].reset_on_manual_run) {
+            m.timers[i].last_fired_ms = now_ms
+            m.timers[i].last_chat_lines = m.chat_lines
+        }
+    }
+}
+
+pub fn GoTimerScheduler.tick(mut m: GoTimerScheduler, now_ms: i64, is_live: bool) -> Vec<GoTimerFired> {
+    let went_live = is_live && !m.was_live
+    m.was_live = is_live
+
+    if (went_live) {
+        for i in 0..m.timers.len() {
+            if (m.timers[i].live_only) {
+                m.timers[i].last_fired_ms = now_ms
+                m.timers[i].last_chat_lines = m.chat_lines
+                m.timers[i].fired_once = false
+            }
+        }
+    }
+
+    let n = m.timers.len()
+    if (n == 0u64) { return [] }
+
+    let min_gap_ms = m.min_gap_sec * 1000
+    let in_gap = min_gap_ms > 0 && m.last_any_timer_ms > 0 && (now_ms - m.last_any_timer_ms) < min_gap_ms
+    let paced_fired = false
+    let fired: Vec<GoTimerFired> = []
+    let start = m.cursor % n
+
+    for offset in 0u64..n {
+        let idx = (start + offset) % n
+        if (!m.timers[idx].enabled || m.timers[idx].interval_sec <= 0 || m.timers[idx].action_id.trim().is_empty()) {
+            continue
+        }
+        if (!m.timers[idx].ignore_min_gap && (in_gap || paced_fired)) {
+            continue
+        }
+        if (m.timers[idx].live_only && !is_live) {
+            continue
+        }
+        if (m.timers[idx].last_fired_ms <= 0) {
+            m.timers[idx].last_fired_ms = now_ms
+            m.timers[idx].last_chat_lines = m.chat_lines
+            m.timers[idx].fired_once = false
+            continue
+        }
+        let required_wait_ms = if (!m.timers[idx].fired_once && m.timers[idx].initial_delay_sec > 0) {
+            m.timers[idx].initial_delay_sec * 1000
+        } else {
+            m.timers[idx].interval_sec * 1000
+        }
+        if (now_ms - m.timers[idx].last_fired_ms < required_wait_ms) {
+            continue
+        }
+        if (m.timers[idx].min_chat_lines > 0 && (m.chat_lines - m.timers[idx].last_chat_lines) < m.timers[idx].min_chat_lines) {
+            continue
+        }
+        m.timers[idx].last_fired_ms = now_ms
+        m.timers[idx].last_chat_lines = m.chat_lines
+        m.timers[idx].fired_once = true
+        if (!m.timers[idx].ignore_min_gap) {
+            m.last_any_timer_ms = now_ms
+            m.cursor = (idx + 1u64) % n
+            if (min_gap_ms > 0) {
+                paced_fired = true
+            }
+        }
+        fired.push(GoTimerFired {
+            timer_id: m.timers[idx].id.clone()
+            timer_name: m.timers[idx].name.clone()
+            action_id: m.timers[idx].action_id.clone()
+        })
+    }
+    fired
 }
 
 pub fn IntervalTimerDef.should_fire(
@@ -1265,4 +1420,118 @@ test "all 8 trigger classes honor roles, regex, reply-strip, args, phonetic voic
     assert fired == ["a4"] // global_min_gap_sec=20 paces t2 so both don't spam simultaneously!
     let fired2 = tmgr.tick(95000, true)
     assert fired2 == ["a5"] // 25s later, gap satisfied!
+}
+
+test "GoTimerScheduler startup seeding, live_only transition, initial_delay, min_chat_lines, round-robin min_gap, ignore_min_gap, and manual reset" {
+    let base: i64 = 1700000000000
+
+    // 1. Startup epoch-ms never fires immediately; sync_timers clamps negative min_gap_sec
+    let s1 = GoTimerScheduler.new()
+    s1.sync_timers([
+        IntervalTimerDef { id: "t1", name: "Promo", action_id: "act-promo", interval_sec: 300 }
+        IntervalTimerDef { id: "", name: "UnnamedById", action_id: "act-name", interval_sec: 300 }
+    ], -10, base)
+    assert s1.min_gap_sec == 0
+    assert s1.tick(base, true).len() == 0u64
+    assert s1.tick(base + 299000, true).len() == 0u64
+
+    // Defensive seed: unseeded timer (last_fired_ms <= 0) seeds instead of firing immediately
+    let s_def = GoTimerScheduler {
+        timers: [IntervalTimerDef { id: "u1", name: "Unseeded", action_id: "act-u", interval_sec: 60, last_fired_ms: 0 }]
+    }
+    assert s_def.tick(base, true).len() == 0u64
+    assert s_def.timers[0].last_fired_ms == base
+    assert s_def.tick(base + 59000, true).len() == 0u64
+    assert s_def.tick(base + 60000, true).len() == 1u64
+
+    // Preserve runtime state across sync_timers (by id and fallback name)
+    let s_sync = GoTimerScheduler.new()
+    s_sync.sync_timers([
+        IntervalTimerDef { id: "t-a", name: "A", action_id: "a", interval_sec: 100 }
+        IntervalTimerDef { id: "", name: "ByName", action_id: "b", interval_sec: 100 }
+    ], 0, base)
+    assert s_sync.tick(base + 100000, true).len() == 2u64
+    // Re-sync with updated name/interval and one brand-new timer
+    s_sync.sync_timers([
+        IntervalTimerDef { id: "t-a", name: "A Renamed", action_id: "a", interval_sec: 100 }
+        IntervalTimerDef { id: "", name: "ByName", action_id: "b", interval_sec: 100 }
+        IntervalTimerDef { id: "t-new", name: "New", action_id: "c", interval_sec: 100 }
+    ], 0, base + 150000)
+    assert s_sync.timers[0].last_fired_ms == base + 100000
+    assert s_sync.timers[0].fired_once
+    assert s_sync.timers[1].last_fired_ms == base + 100000
+    assert s_sync.timers[1].fired_once
+    assert s_sync.timers[2].last_fired_ms == base + 150000
+    assert !s_sync.timers[2].fired_once
+
+    // 2. live_only blocked offline; offline->live transition resets live_only & enforces initial_delay_sec
+    let s_live = GoTimerScheduler.new()
+    s_live.sync_timers([
+        IntervalTimerDef { id: "tm-live", name: "Live Promo", action_id: "act-live", interval_sec: 300, initial_delay_sec: 60, live_only: true }
+    ], 0, base)
+    assert s_live.tick(base, false).len() == 0u64
+    assert s_live.tick(base + 1200000, false).len() == 0u64
+    // Flip live at +1200s: must reset anchor, NOT fire immediately
+    assert s_live.tick(base + 1200000, true).len() == 0u64
+    assert s_live.tick(base + 1259000, true).len() == 0u64
+    let live_f1 = s_live.tick(base + 1260000, true)
+    assert live_f1.len() == 1u64 && live_f1[0].action_id == "act-live"
+    // Subsequent fire uses full interval_sec (300s), not initial_delay_sec (60s)
+    assert s_live.tick(base + 1320000, true).len() == 0u64
+    assert s_live.tick(base + 1559000, true).len() == 0u64
+    assert s_live.tick(base + 1560000, true).len() == 1u64
+
+    // 3. min_chat_lines gating
+    let s_chat = GoTimerScheduler.new()
+    s_chat.sync_timers([
+        IntervalTimerDef { id: "tm-c", name: "Chatty", action_id: "act-c", interval_sec: 60, min_chat_lines: 3 }
+    ], 0, base)
+    s_chat.record_chat_line()
+    s_chat.record_chat_line()
+    assert s_chat.tick(base + 60000, true).len() == 0u64 // only 2 lines
+    s_chat.record_chat_line()
+    let cf1 = s_chat.tick(base + 60000, true)
+    assert cf1.len() == 1u64 && cf1[0].timer_id == "tm-c"
+    // Requires 3 more lines for the next fire
+    assert s_chat.tick(base + 120000, true).len() == 0u64
+    s_chat.record_chat_line()
+    s_chat.record_chat_line()
+    s_chat.record_chat_line()
+    assert s_chat.tick(base + 120000, true).len() == 1u64
+
+    // 4. min_gap_sec round-robin pacing + ignore_min_gap bypass
+    let s_rr = GoTimerScheduler.new()
+    s_rr.sync_timers([
+        IntervalTimerDef { id: "tm-a", name: "A", action_id: "act-a", interval_sec: 300 }
+        IntervalTimerDef { id: "tm-b", name: "B", action_id: "act-b", interval_sec: 300 }
+        IntervalTimerDef { id: "tm-x", name: "X", action_id: "act-x", interval_sec: 55, ignore_min_gap: true }
+    ], 100, base)
+    let f300 = s_rr.tick(base + 300000, true)
+    assert f300.len() == 2u64
+    assert f300[0].action_id == "act-a"
+    assert f300[1].action_id == "act-x"
+    // Inside A's 100s gap: X fires again without bumping last_any_timer_ms
+    let f355 = s_rr.tick(base + 355000, true)
+    assert f355.len() == 1u64 && f355[0].action_id == "act-x"
+    assert s_rr.last_any_timer_ms == base + 300000
+    assert s_rr.tick(base + 399000, true).len() == 0u64
+    // At +400s (100s after A, 45s after X): B fires via round-robin
+    let f400 = s_rr.tick(base + 400000, true)
+    assert f400.len() == 1u64 && f400[0].action_id == "act-b"
+
+    // 5. reset_on_manual_run selectively resets matching timer without bumping last_any_timer_ms
+    let s_man = GoTimerScheduler.new()
+    s_man.sync_timers([
+        IntervalTimerDef { id: "tm-reset", name: "Discord", action_id: "act-discord", interval_sec: 300, reset_on_manual_run: true }
+        IntervalTimerDef { id: "tm-keep", name: "Merch", action_id: "act-merch", interval_sec: 300, reset_on_manual_run: false }
+    ], 60, base)
+    s_man.reset_for_manual_run("act-discord", base + 250000)
+    s_man.reset_for_manual_run("act-merch", base + 250000)
+    assert s_man.last_any_timer_ms == 0
+    // At +300s, tm-keep fires immediately while tm-reset waits until +550s
+    let fm300 = s_man.tick(base + 300000, true)
+    assert fm300.len() == 1u64 && fm300[0].action_id == "act-merch"
+    assert s_man.tick(base + 549000, true).len() == 0u64
+    let fm550 = s_man.tick(base + 550000, true)
+    assert fm550.len() == 1u64 && fm550[0].action_id == "act-discord"
 }

@@ -1260,6 +1260,8 @@ pub fn main() -> u8 {
         let s = DesktopState.live_init_go(loaded, saved_feed, legacy_viewers, saved_vars, discovered_plugins)
         s.historical_sessions = saved_sessions
         hydrate_go_secrets_from_keyring(mut s)
+        auto_connect_enabled_platforms(mut s)
+        emit_cmd(mut s, .QueryLogsFiltered(build_active_log_query_filter(s, 50, 0)))
         s.config_snapshots = list_config_snapshots(cfg_path)
         s.now_ms = wall_now_ms()
         let is_win_lan = tc_sherpa.win_audio_available()
@@ -1292,6 +1294,10 @@ pub fn main() -> u8 {
         let evlog_rpc_tx = evlog_rpc_ch.sink()
         let bp_ch = std.sync.Channel.new<BotPluginCmd>(64)
         let bp_tx = bp_ch.sink()
+        let bot_ch = std.sync.Channel.new<BotWorkerCmd>(64)
+        let bot_tx = bot_ch.sink()
+        let plugin_rpc_ch = std.sync.Channel.new<PluginActionRpcReq>(32)
+        let plugin_rpc_tx = plugin_rpc_ch.sink()
         let save_dlg_ch = std.sync.Channel.new<Option<SaveFileDialogJob>>(16)
         let save_dlg_tx = save_dlg_ch.sink()
         let plugin_meta_ch = std.sync.Channel.new<PluginManifestLoaded>(32)
@@ -1432,7 +1438,8 @@ pub fn main() -> u8 {
         let stt_subtitles_atom = std.sync.Atomic.new(s.stt_subtitles_enabled)
         let stt_voice_cmds_atom = std.sync.Atomic.new(s.stt_voice_commands_enabled)
         let stop_flag = std.sync.Atomic.new(false)
-        let tw_stop = std.sync.Atomic.new(false)
+        let tw_irc_stop = std.sync.Atomic.new(false)
+        let tw_es_stop = std.sync.Atomic.new(false)
         let yt_stop = std.sync.Atomic.new(false)
         let kk_stop = std.sync.Atomic.new(false)
         let tt_stop = std.sync.Atomic.new(false)
@@ -1461,6 +1468,8 @@ pub fn main() -> u8 {
 
         let init_plugin_host_cfg = build_plugin_host_config(s)
         let last_plugin_host_cfg_shared = std.sync.Shared.new_mutex(init_plugin_host_cfg.clone())
+        let init_bot_actions = build_rich_action_catalog(s)
+        let init_bot_queues = s.bot_queues.clone()
 
         scope {
             let audio_task = fork {
@@ -1505,6 +1514,21 @@ pub fn main() -> u8 {
                 run_db_worker(init_cfg.events_db_path.clone(), bot_state_db_path.clone(), db_ch, evlog_rpc_ch, d_ev, stop_flag)
                 std.sync.Sink.release(move d_ev)
             }
+            let bot_task = fork {
+                let bot_ev = std.sync.Sink.share(ev_tx)
+                let bot_prpc = std.sync.Sink.share(plugin_rpc_tx)
+                run_bot_worker(
+                    init_bot_actions.clone(),
+                    init_bot_queues.clone(),
+                    bot_ch,
+                    bot_prpc,
+                    bot_ev,
+                    panic_flag,
+                    stop_flag,
+                )
+                std.sync.Sink.release(move bot_prpc)
+                std.sync.Sink.release(move bot_ev)
+            }
             let bp_task = fork {
                 provide { http.Client.Live } {
                     let bp_ev = std.sync.Sink.share(ev_tx)
@@ -1513,7 +1537,7 @@ pub fn main() -> u8 {
                     let bp_evlog_tx = std.sync.Sink.share(evlog_rpc_tx)
                     let plugin_exports_dir = "${plugins_base_dir}/exports"
                     let plugin_settings_dir = "${plugins_base_dir}/settings"
-                    run_bot_plugin_worker(
+                    run_bot_plugin_worker_with_rpc(
                         plugins_base_dir.clone(),
                         plugin_kv_db_path.clone(),
                         init_cfg.events_db_path.clone(),
@@ -1522,6 +1546,7 @@ pub fn main() -> u8 {
                         init_plugin_host_cfg.clone(),
                         bp_srv,
                         bp_ch,
+                        plugin_rpc_ch,
                         move bp_evlog_tx,
                         bp_ev,
                         bp_meta,
@@ -1596,9 +1621,9 @@ pub fn main() -> u8 {
                 while (!stop_flag.load(.Relaxed)) {
                     match (tw_ctrl_ch.try_recv()) {
                         .Ok(.Some(cfg)) => {
-                            tw_stop.store(false, .Release)
+                            tw_irc_stop.store(false, .Release)
                             tc_platforms.run_twitch_live_supervised(
-                                cfg, tw_stop, stop_flag, tw_out_ch,
+                                cfg, tw_irc_stop, stop_flag, tw_out_ch,
                                 { ok, detail => let _ = tw_ev.try_send(.PlatformStatus { platform: "twitch", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
                                     let bdg = if (chat_ev.kind == .Cheer) { "${chat_ev.amount.to_i64()} BITS" } else if (chat_ev.kind == .Sub || chat_ev.kind == .Resub) { "SUB" } else if (chat_ev.kind == .GiftSub) { "GIFT SUB" } else { "" }
@@ -1606,7 +1631,7 @@ pub fn main() -> u8 {
                                 },
                             )
                         }
-                        .Ok(.None) => tw_stop.store(true, .Release)
+                        .Ok(.None) => tw_irc_stop.store(true, .Release)
                         .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(50))
                         .Err(.Closed) => break
                     }
@@ -1615,24 +1640,53 @@ pub fn main() -> u8 {
             }
             let tw_es_task = fork {
                 let es_ev = std.sync.Sink.share(ev_tx)
+                let es_tok_shared = twitch_token_shared.share()
                 while (!stop_flag.load(.Relaxed)) {
                     match (tw_es_ctrl_ch.try_recv()) {
                         .Ok(.Some(cfg)) => {
-                            tw_stop.store(false, .Release)
-                            tc_platforms.run_twitch_eventsub_live(
-                                cfg, tw_stop, stop_flag,
+                            tw_es_stop.store(false, .Release)
+                            tc_platforms.run_twitch_eventsub_live_with_refresh(
+                                cfg, tw_es_stop, stop_flag,
+                                { => wall_now_ms() / 1000 },
+                                { next_b =>
+                                    let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_OAUTH, next_b.access_token)
+                                    if (!next_b.refresh_token.is_empty()) {
+                                        let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_REFRESH, next_b.refresh_token)
+                                    }
+                                    if (next_b.expires_at_unix > 0) {
+                                        let _ = tc_secrets.set_secret(tc_secrets.KEY_TWITCH_TOKEN_EXPIRY, "${next_b.expires_at_unix}")
+                                    }
+                                    std.sync.Shared.with_mutex(es_tok_shared) { mut t => t = next_b.access_token.clone() }
+                                    let _ = es_ev.try_send(.TwitchTokenRefreshed {
+                                        access_token: next_b.access_token.clone()
+                                        refresh_token: next_b.refresh_token.clone()
+                                        expires_at_unix: next_b.expires_at_unix
+                                        is_bot: false
+                                    })
+                                },
                                 { ok, detail => let _ = es_ev.try_send(.PlatformStatus { platform: "twitch", connected: ok, detail: detail.clone() }) },
                                 { chat_ev =>
-                                    let bdg = if (chat_ev.kind == .Cheer) { "${chat_ev.amount.to_i64()} BITS" } else if (chat_ev.kind == .Redemption) { "REDEEM" } else if (chat_ev.kind == .Follow) { "FOLLOW" } else if (chat_ev.kind == .Raid) { "RAID" } else if (chat_ev.kind == .GiftSub) { "GIFT SUB" } else { "SUB" }
+                                    let bdg = match (chat_ev.kind) {
+                                        .Cheer => "${chat_ev.amount.to_i64()} BITS"
+                                        .Redemption => "REDEEM"
+                                        .Follow => "FOLLOW"
+                                        .Raid => "RAID"
+                                        .GiftSub => "GIFT SUB"
+                                        .Sub => "SUB"
+                                        .Resub => "SUB"
+                                        .Announcement => "ANNOUNCE"
+                                        _ => ""
+                                    }
                                     let _ = es_ev.try_send(.IncomingChat { ev: chat_ev.clone(), badge: bdg, time_str: format_wall_hms() })
                                 },
                             )
                         }
-                        .Ok(.None) => tw_stop.store(true, .Release)
+                        .Ok(.None) => tw_es_stop.store(true, .Release)
                         .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(50))
                         .Err(.Closed) => break
                     }
                 }
+                std.sync.Shared.release_mutex(move es_tok_shared)
                 std.sync.Sink.release(move es_ev)
             }
             let yt_task = fork {
@@ -1859,22 +1913,60 @@ pub fn main() -> u8 {
 
                 let had_cmds = state.pending_cmds.len() > 0
                 if (had_cmds) {
+                    // Sync PluginHostConfigSnapshot BEFORE draining commands so TogglePluginDisabled /
+                    // TogglePluginsEnabled (Off -> On) delivers updated disabled_plugins / plugins_enabled
+                    // to workers_v4.blood BEFORE any queued .StartPlugin command is received.
+                    let pre_ph_cfg = build_plugin_host_config(state)
+                    let pre_ph_changed = std.sync.Shared.with_mutex(last_plugin_host_cfg_shared) { mut prev =>
+                        if (pre_ph_cfg != prev) {
+                            prev = pre_ph_cfg.clone()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (pre_ph_changed) {
+                        let _ = bp_tx.try_send(.SyncHostConfig(pre_ph_cfg))
+                    }
                     let drained = std.mem.take(mut state.pending_cmds)
                     for cmd in drained {
                         match (cmd) {
-                            .ConnectTwitch { channel, username, oauth_token } => {
-                                tw_stop.store(true, .Release)
-                                let _ = tw_ctrl_tx.try_send(.Some(tc_platforms.TwitchLiveConfig { channel: channel.clone(), username: username.clone(), oauth_token: oauth_token.clone() }))
-                                if (!oauth_token.trim().is_empty()) {
-                                    let _ = tw_es_ctrl_tx.try_send(.Some(tc_platforms.TwitchEventSubConfig { channel: channel.clone(), oauth_token: oauth_token.clone() }))
+                            .ConnectTwitch { channel, username: _, oauth_token, refresh_token, token_expiry_unix } => {
+                                tw_irc_stop.store(true, .Release)
+                                tw_es_stop.store(true, .Release)
+                                if (!oauth_token.trim().is_empty() || !refresh_token.trim().is_empty()) {
+                                    // Match Go connector.go: EventSub-only when OAuth is present (never send EventSub tokens to legacy IRC).
+                                    let _ = tw_ctrl_tx.try_send(.None)
+                                    let _ = tw_es_ctrl_tx.try_send(.Some(tc_platforms.TwitchEventSubConfig {
+                                        channel: channel.clone()
+                                        oauth_token: oauth_token.clone()
+                                        refresh_token: refresh_token.clone()
+                                        token_expiry_unix: token_expiry_unix
+                                    }))
+                                } else {
+                                    let _ = tw_es_ctrl_tx.try_send(.None)
+                                    let _ = tw_ctrl_tx.try_send(.Some(tc_platforms.TwitchLiveConfig {
+                                        channel: channel.clone()
+                                        username: ""
+                                        oauth_token: ""
+                                    }))
                                 }
                             }
                             .DisconnectTwitch => {
-                                tw_stop.store(true, .Release)
+                                tw_irc_stop.store(true, .Release)
+                                tw_es_stop.store(true, .Release)
                                 let _ = tw_ctrl_tx.try_send(.None)
                                 let _ = tw_es_ctrl_tx.try_send(.None)
                             }
-                            .SendTwitchChat(txt) => { let _ = tw_out_tx.try_send(txt.clone()) }
+                            .SendTwitchChat(txt) => {
+                                let ch = if (state.platforms.len() > 0u64) { state.platforms[0].channel.clone() } else { "" }
+                                let tok = if (state.platforms.len() > 0u64) { state.platforms[0].oauth_token.clone() } else { "" }
+                                if (!ch.trim().is_empty() && !txt.trim().is_empty()) {
+                                    let _ = cmd_tx.try_send(.SendPlatformChat {
+                                        platform: "twitch", channel: ch, text: txt.clone(), oauth_token: tok
+                                    })
+                                }
+                            }
                             .ConnectYouTube { channel_or_url } => {
                                 yt_stop.store(true, .Release)
                                 let _ = yt_ctrl_tx.try_send(.Some(tc_platforms.YouTubeLiveConfig { channel_or_url: channel_or_url.clone() }))
@@ -2081,8 +2173,11 @@ pub fn main() -> u8 {
                             .LoadPluginKv { plugin_id, key } => {
                                 let _ = db_tx.try_send(.PluginKvGet { plugin_id: plugin_id.clone(), key: key.clone() })
                             }
-                            .RunRichBotAction { action_id, queue_id, steps, user, platform, raw_input, dry_run } => {
-                                let _ = bp_tx.try_send(.EnqueueBotRun { action_id: action_id.clone(), queue_id: queue_id.clone(), steps: steps.clone(), user: user.clone(), platform: platform.clone(), raw_input: raw_input.clone(), dry_run: dry_run })
+                            .SyncBotCatalog { actions, queues } => {
+                                let _ = bot_tx.try_send(.SyncBotCatalog { actions: actions.clone(), queues: queues.clone() })
+                            }
+                            .RunRichBotAction { action_id, action_name, queue_id, steps, user, platform, raw_input, dry_run, stop_on_error, extra_args, open_modal } => {
+                                let _ = bot_tx.try_send(.EnqueueBotRun { action_id: action_id.clone(), action_name: action_name.clone(), queue_id: queue_id.clone(), steps: steps.clone(), user: user.clone(), platform: platform.clone(), raw_input: raw_input.clone(), dry_run: dry_run, stop_on_error: stop_on_error, extra_args: extra_args.clone(), open_modal: open_modal })
                             }
                             .StartPlugin(dp) => { let _ = bp_tx.try_send(.StartPlugin(dp.clone())) }
                             .StopPlugin(pid) => { let _ = bp_tx.try_send(.StopPlugin(pid.clone())) }
@@ -2143,14 +2238,18 @@ pub fn main() -> u8 {
                             }
                             .CompactHistoricalStt => { let _ = db_tx.try_send(.CompactHistoricalStt) }
                             .QueryLogsFiltered(f) => { let _ = db_tx.try_send(.QueryLogsFiltered(f.clone())) }
+                            .QueryLiveLogPreset { preset_id, filter } => { let _ = db_tx.try_send(.QueryLiveLogPreset { preset_id: preset_id.clone(), filter: filter.clone() }) }
                             .FetchCuratedCatalog => { let _ = bp_tx.try_send(.FetchCuratedCatalog) }
                             .InstallCuratedPlugin(rel) => { let _ = bp_tx.try_send(.InstallCuratedPlugin(rel.clone())) }
                             .UninstallCuratedPlugin { uuid, is_wasm } => { let _ = bp_tx.try_send(.UninstallCuratedPlugin { uuid: uuid.clone(), is_wasm: is_wasm }) }
                             .RenderPluginView { plugin_id, view_id } => { let _ = bp_tx.try_send(.RenderPluginView { plugin_id: plugin_id.clone(), view_id: view_id.clone() }) }
                             .TriggerPluginAction { plugin_uuid, action_id, args_json } => { let _ = bp_tx.try_send(.TriggerPluginAction { plugin_uuid: plugin_uuid.clone(), action_id: action_id.clone(), args_json: args_json.clone() }) }
-                            .BotPauseQueue(q) => { let _ = bp_tx.try_send(.PauseBotQueue(q.clone())) }
-                            .BotResumeQueue(q) => { let _ = bp_tx.try_send(.ResumeBotQueue(q.clone())) }
-                            .BotClearQueue(q) => { let _ = bp_tx.try_send(.ClearBotQueue(q.clone())) }
+                            .UpdatePluginGlobalSettings { plugin_uuid, settings_json } => {
+                                let _ = bp_tx.try_send(.UpdatePluginGlobalSettings { plugin_uuid: plugin_uuid.clone(), settings_json: settings_json.clone() })
+                            }
+                            .BotPauseQueue(q) => { let _ = bot_tx.try_send(.PauseBotQueue(q.clone())) }
+                            .BotResumeQueue(q) => { let _ = bot_tx.try_send(.ResumeBotQueue(q.clone())) }
+                            .BotClearQueue(q) => { let _ = bot_tx.try_send(.ClearBotQueue(q.clone())) }
                             .CopyToClipboard(txt) => copy_text_to_clipboard(is_win, txt)
                             .OpenExternalUrl(url) => open_external_url(is_win, url)
                             .LaunchLiveLogPopout(pid) => launch_live_log_popout(is_win, pid)
@@ -2342,7 +2441,8 @@ pub fn main() -> u8 {
 
             stop_flag.store(true, .Release)
             srv_stop_cur.store(true, .Release)
-            tw_stop.store(true, .Release)
+            tw_irc_stop.store(true, .Release)
+            tw_es_stop.store(true, .Release)
             yt_stop.store(true, .Release)
             kk_stop.store(true, .Release)
             tt_stop.store(true, .Release)
@@ -2354,6 +2454,7 @@ pub fn main() -> u8 {
             }
             let _ = cmd_tx.try_send(.Shutdown)
             let _ = db_tx.try_send(.Shutdown)
+            let _ = bot_tx.try_send(.Shutdown)
             let _ = bp_tx.try_send(.Shutdown)
             let _ = save_dlg_tx.try_send(.None)
             let _ = avatar_cmd_tx.try_send(.Shutdown)
@@ -2362,6 +2463,7 @@ pub fn main() -> u8 {
             let _ = std.tasks.Task.join_ok(move mic_task)
             let _ = std.tasks.Task.join_ok(move stt_task)
             let _ = std.tasks.Task.join_ok(move db_task)
+            let _ = std.tasks.Task.join_ok(move bot_task)
             let _ = std.tasks.Task.join_ok(move bp_task)
             let _ = std.tasks.Task.join_ok(move save_dlg_task)
             let _ = std.tasks.Task.join_ok(move tts_task)
@@ -2391,6 +2493,8 @@ pub fn main() -> u8 {
         std.sync.Sink.release(move cmd_tx)
         std.sync.Sink.release(move db_tx)
         std.sync.Sink.release(move evlog_rpc_tx)
+        std.sync.Sink.release(move bot_tx)
+        std.sync.Sink.release(move plugin_rpc_tx)
         std.sync.Sink.release(move bp_tx)
         std.sync.Sink.release(move save_dlg_tx)
         std.sync.Sink.release(move plugin_meta_tx)
@@ -2413,6 +2517,8 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move cmd_ch)
         std.sync.Channel.release(move db_ch)
         std.sync.Channel.close_drain(move evlog_rpc_ch) { move req => fail_eventlog_bridge_req(move req, "event log db closed") }
+        std.sync.Channel.release(move bot_ch)
+        std.sync.Channel.close_drain(move plugin_rpc_ch) { move req => release_plugin_rpc_req(move req, "app shutdown") }
         std.sync.Channel.release(move bp_ch)
         std.sync.Channel.release(move save_dlg_ch)
         std.sync.Channel.release(move plugin_meta_ch)
