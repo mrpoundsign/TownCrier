@@ -51,7 +51,7 @@ test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export
         assert export_events_jsonl(db_p, "/exports/events.jsonl") == 1
         assert redact_event_in_db(db_p, "ev1")
         let rows = load_recent_events_from_db(db_p, 10)
-        assert rows.len() == 1 && rows[0].text == "[redacted]"
+        assert rows.len() == 1 && rows[0].text == "[deleted]"
         assert format_epoch_ms_hms(3_661_000) == "01:01:01"
 
         // PersistentDb: lazy session_id, trigram search, pagination, retention, backup, platform-scoped viewers
@@ -109,6 +109,23 @@ test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export
             }
             .None => assert false
         }
+
+        // prune_events_keep_latest removes stale rows from both event_logs and event_logs_fts
+        assert append_event_to_db(db_p, EventInsertArgs {
+            id: "ev-prune-old", platform: "twitch", user: "olduser", text: "ephemeralpruneold", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 10
+        })
+        assert append_event_to_db(db_p, EventInsertArgs {
+            id: "ev-prune-new", platform: "twitch", user: "newuser", text: "keepprunenew", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 500
+        })
+        assert prune_events_keep_latest(db_p, 1)
+        let .Ok(after_prune_pdb) = PersistentDb.open(db_p, 1000) else {
+            assert false
+            return
+        }
+        defer { after_prune_pdb.close(1001) }
+        let (_, old_cnt) = after_prune_pdb.query_logs_page("ephemeralpruneold", "", false, 10, 0)
+        let (new_rows, new_cnt) = after_prune_pdb.query_logs_page("keepprunenew", "", false, 10, 0)
+        assert old_cnt == 0 && new_cnt == 1 && new_rows[0].id == "ev-prune-new"
     }
 }
 

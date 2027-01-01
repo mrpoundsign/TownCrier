@@ -1,153 +1,474 @@
 namespace tc_eventlog
 
-// Extended EventLog v4 features on pure-Blood bsqlite:
-// - UTF-8 / CJK-safe pure-Blood trigram inverted index (event_logs_trigrams) replacing C FTS5
+// Extended EventLog v5 features on pure-Blood bsqlite:
+// - Native bsqlite FTS5 (content='', contentless_delete=1, tokenize='unicode61') storing
+//   pre-trigrammed UTF-8 / CJK-safe tokens in `user_grams` and `text_grams`
 // - Session end + list
-// - Moderation redaction (delete_message -> dropped_moderation)
+// - Moderation redaction (delete_message -> dropped_moderation + FTS5 DELETE)
 
-pub const TRIGRAM_SCHEMA_SQL: str = """
-CREATE TABLE IF NOT EXISTS event_logs_trigrams (
-    trigram TEXT NOT NULL,
-    event_id TEXT NOT NULL,
-    PRIMARY KEY (trigram, event_id)
+pub const FTS5_SCHEMA_SQL: str = """
+CREATE VIRTUAL TABLE IF NOT EXISTS event_logs_fts USING fts5(
+    user_grams,
+    text_grams,
+    content='',
+    contentless_delete=1,
+    tokenize='unicode61'
 );
-CREATE INDEX IF NOT EXISTS idx_trigrams_tg ON event_logs_trigrams(trigram);
 """
 
 fn lower_ascii_scalar(c: u32) -> u32 {
     if (c >= 65u32 && c <= 90u32) { c + 32u32 } else { c }
 }
 
-/// Extracts unique 3-codepoint trigrams safely across ASCII, UTF-8 accented characters, CJK, and emoji.
-pub fn extract_trigrams(text: str) -> Vec<str> {
-    let trimmed = text.trim()
-    let chars: Vec<u32> = []
-    for c in trimmed.chars() {
-        chars.push(lower_ascii_scalar(c))
+/// Separator predicate matching SQLite `unicode61` word boundaries:
+/// ASCII letters/digits are word chars (`_` and ASCII punctuation/whitespace are separators);
+/// common Unicode whitespace and punctuation ranges are treated as separators; CJK/kana/hangul
+/// and all other non-ASCII word codepoints are preserved.
+fn is_unicode61_sep(cp: u32) -> bool {
+    if (cp < 0x80u32) {
+        return !((cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32))
     }
+    cp == 0x00A0u32 ||
+        (cp >= 0x2000u32 && cp <= 0x206Fu32) ||
+        (cp >= 0x3000u32 && cp <= 0x303Fu32) ||
+        (cp >= 0xFE10u32 && cp <= 0xFE1Fu32) ||
+        (cp >= 0xFE30u32 && cp <= 0xFE6Fu32) ||
+        (cp >= 0xFF00u32 && cp <= 0xFF0Fu32) ||
+        (cp >= 0xFF1Au32 && cp <= 0xFF20u32) ||
+        (cp >= 0xFF3Bu32 && cp <= 0xFF40u32) ||
+        (cp >= 0xFF5Bu32 && cp <= 0xFF65u32)
+}
+
+fn split_word_runs(text: str) -> Vec<Vec<u32>> {
+    let runs: Vec<Vec<u32>> = []
+    let cur: Vec<u32> = []
+    for c in text.chars() {
+        let cp: u32 = c
+        if (is_unicode61_sep(cp)) {
+            if (cur.len() > 0u64) {
+                runs.push(cur)
+                cur = []
+            }
+        } else {
+            cur.push(lower_ascii_scalar(cp))
+        }
+    }
+    if (cur.len() > 0u64) {
+        runs.push(cur)
+    }
+    runs
+}
+
+fn push_unique_token(tok: str, mut seen: Set<str>, mut out: Vec<str>) {
+    if (tok.is_empty()) { return }
+    if (!seen.contains(tok)) {
+        let _ = seen.insert(tok.clone())
+        out.push(tok.clone())
+    }
+}
+
+/// Builds space-joined unique index tokens for one FTS5 column:
+/// - For each contiguous non-separator run of length < 3 codepoints, emits the run itself.
+/// - For each run of length >= 3 codepoints, emits all unique 3-codepoint sliding trigrams.
+pub fn build_index_grams(text: str) -> str {
+    let runs = split_word_runs(text)
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
-    if (chars.len() < 3u64) {
-        return out
-    }
-    let i: u64 = 0u64
-    while (i + 3u64 <= chars.len()) {
-        let tg = ""
-        std.text.push_scalar(mut tg, chars[i])
-        std.text.push_scalar(mut tg, chars[i + 1u64])
-        std.text.push_scalar(mut tg, chars[i + 2u64])
-        if (!seen.contains(tg)) {
-            let _ = seen.insert(tg.clone())
-            out.push(tg)
+    for run in runs {
+        if (run.len() < 3u64) {
+            let tok = ""
+            for cp in run {
+                std.text.push_scalar(mut tok, cp)
+            }
+            push_unique_token(tok, mut seen, mut out)
+        } else {
+            let i: u64 = 0u64
+            while (i + 3u64 <= run.len()) {
+                let tg = ""
+                std.text.push_scalar(mut tg, run[i])
+                std.text.push_scalar(mut tg, run[i + 1u64])
+                std.text.push_scalar(mut tg, run[i + 2u64])
+                push_unique_token(tg, mut seen, mut out)
+                i += 1u64
+            }
         }
-        i += 1u64
+    }
+    std.text.join(out, " ")
+}
+
+/// Builds the indexed `user_grams` column value (`user_id`, `user_name`, `display_name`).
+pub fn build_user_grams(user_id: str, user_name: str, display_name: str) -> str {
+    build_index_grams("${user_id} ${user_name} ${display_name}")
+}
+
+/// Builds the indexed `text_grams` column value (`raw_text`, `translated_text`, `spoken_text`,
+/// `item_name`, `reward_title`, `recipient`).
+pub fn build_text_grams(
+    raw_text: str,
+    translated_text: str,
+    spoken_text: str,
+    item_name: str,
+    reward_title: str,
+    recipient: str,
+) -> str {
+    build_index_grams("${raw_text} ${translated_text} ${spoken_text} ${item_name} ${reward_title} ${recipient}")
+}
+
+/// Extracts unique 3-codepoint sliding trigrams from contiguous non-separator runs >= 3 codepoints,
+/// safely handling ASCII, UTF-8 accented characters, and CJK.
+pub fn extract_trigrams(text: str) -> Vec<str> {
+    let runs = split_word_runs(text)
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for run in runs {
+        if (run.len() < 3u64) { continue }
+        let i: u64 = 0u64
+        while (i + 3u64 <= run.len()) {
+            let tg = ""
+            std.text.push_scalar(mut tg, run[i])
+            std.text.push_scalar(mut tg, run[i + 1u64])
+            std.text.push_scalar(mut tg, run[i + 2u64])
+            push_unique_token(tg, mut seen, mut out)
+            i += 1u64
+        }
     }
     out
 }
 
-pub fn init_trigram_index(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec(TRIGRAM_SCHEMA_SQL)?
+fn escape_fts_token(tok: str) -> str {
+    tok.replace("\"", "\"\"")
 }
 
-pub fn index_event_trigrams(mut db: bsqlite.Database, event_id: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for tg in extract_trigrams(text) {
-        let params: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.text(tg)
-            bsqlite.OwnedVal.text(event_id)
-        ]
-        let _ = db.exec_params(
-            "INSERT OR IGNORE INTO event_logs_trigrams(trigram, event_id) VALUES(?, ?)",
-            params.view_of(),
-        )?
-    }
-}
-
-pub fn reindex_event_trigrams(mut db: bsqlite.Database, event_id: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
-    let _ = db.exec_params("DELETE FROM event_logs_trigrams WHERE event_id = ?", del_p.view_of())?
-    index_event_trigrams(mut db, event_id, text)?
-}
-
-pub fn search_trigrams(mut db: bsqlite.Database, query: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Formats query trigrams as space-separated double-quoted FTS5 terms (`"tg1" "tg2" ...`).
+/// Returns `.None` if no >= 3 codepoint trigrams were extracted.
+pub fn format_fts_match_terms(query: str) -> Option<str> {
     let tgs = extract_trigrams(query)
     if (tgs.len() == 0u64) {
-        return search_events(mut db, query)?
+        return .None
     }
-    // Intersect posting lists in Blood for exact trigram match.
-    let counts: Map<str, u64> = Map.new()
+    let quoted: Vec<str> = []
     for tg in tgs {
-        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(tg)]
-        let rs = db.query_params("SELECT event_id FROM event_logs_trigrams WHERE trigram = ?", params.view_of())?
+        quoted.push("\"${escape_fts_token(tg)}\"")
+    }
+    .Some(std.text.join(quoted, " "))
+}
+
+/// Builds an FTS5 subquery predicate for `query_events` using native `bsqlite` v0.0.28
+/// column-qualified `MATCH` syntax (since `{col} :` is `Error.Unsupported` in `bsqlite` v0.0.28).
+/// - When `user_query` is empty and `search` yields trigrams, matches across both `user_grams`
+///   and `text_grams` via `event_logs_fts MATCH ?` (matching `entry_matches_filter`).
+/// - When `user_query` is non-empty, scopes `user_query` to `user_grams MATCH ?` and `search`
+///   to `text_grams MATCH ?`.
+/// - Returns `.None` if neither field produces >= 3 codepoint trigrams.
+pub fn build_fts_where_clause(user_query: str, search: str) -> Option<(str, Vec<str>)> {
+    let uq = user_query.trim()
+    let sq = search.trim()
+    let u_terms = format_fts_match_terms(uq)
+    let s_terms = format_fts_match_terms(sq)
+
+    if (u_terms is .Some(ut)) {
+        if (s_terms is .Some(st)) {
+            return .Some((
+                "rowid IN (SELECT rowid FROM event_logs_fts WHERE user_grams MATCH ? AND text_grams MATCH ?)",
+                [ut, st],
+            ))
+        }
+        return .Some((
+            "rowid IN (SELECT rowid FROM event_logs_fts WHERE user_grams MATCH ?)",
+            [ut],
+        ))
+    }
+    if (s_terms is .Some(st)) {
+        if (uq.is_empty()) {
+            return .Some((
+                "rowid IN (SELECT rowid FROM event_logs_fts WHERE event_logs_fts MATCH ?)",
+                [st],
+            ))
+        }
+        return .Some((
+            "rowid IN (SELECT rowid FROM event_logs_fts WHERE text_grams MATCH ?)",
+            [st],
+        ))
+    }
+    .None
+}
+
+pub fn is_redacted_record(outcome: str, raw_text: str) -> bool {
+    std.text.ascii_lower_str(outcome.trim()) == OUTCOME_DROPPED_MODERATION && raw_text.trim() == "[deleted]"
+}
+
+pub fn fts5_table_exists(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_logs_fts' LIMIT 1")?
+    rs.len() > 0u64
+}
+
+pub fn init_fts5_index(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(FTS5_SCHEMA_SQL)?
+}
+
+pub fn delete_fts_rowid(mut db: bsqlite.Database, rowid: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(rowid)]
+    let _ = db.exec_params("DELETE FROM event_logs_fts WHERE rowid = ?", p.view_of())?
+}
+
+pub fn upsert_fts_for_rowid(mut db: bsqlite.Database, rowid: i64, rec: EventRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    delete_fts_rowid(mut db, rowid)?
+    if (is_redacted_record(rec.outcome, rec.raw_text)) {
+        return
+    }
+    let u_grams = build_user_grams(rec.user_id, rec.user_name, rec.display_name)
+    let t_grams = build_text_grams(
+        rec.raw_text,
+        rec.translated_text,
+        rec.spoken_text,
+        rec.item_name,
+        rec.reward_title,
+        rec.recipient,
+    )
+    if (u_grams.is_empty() && t_grams.is_empty()) {
+        return
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(rowid)
+        bsqlite.OwnedVal.text(u_grams)
+        bsqlite.OwnedVal.text(t_grams)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO event_logs_fts(rowid, user_grams, text_grams) VALUES(?, ?, ?)",
+        p.view_of(),
+    )?
+}
+
+pub fn fetch_event_rowid(mut db: bsqlite.Database, event_id: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
+    let rs = db.query_params("SELECT rowid FROM event_logs WHERE id = ?", p.view_of())?
+    if (rs.len() == 0u64) {
+        return .None
+    }
+    .Some(cell_i64(rs.cell(0, 0)))
+}
+
+/// Reads the persisted row for `event_id` and syncs its `event_logs_fts` entry (deleting it if redacted).
+pub fn sync_fts_for_event_id(mut db: bsqlite.Database, event_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
+    let rs = db.query_params(
+        "SELECT rowid, user_id, user_name, display_name, raw_text, translated_text, spoken_text, item_name, reward_title, recipient, outcome FROM event_logs WHERE id = ?",
+        p.view_of(),
+    )?
+    if (rs.len() == 0u64) {
+        return
+    }
+    let rid = cell_i64(rs.cell(0, 0))
+    let rec = EventRecord {
+        id: event_id.clone()
+        session_id: 0
+        created_at: 0
+        platform: ""
+        kind: ""
+        is_paid_event: false
+        user_id: cell_str(rs.cell(0, 1))
+        user_name: cell_str(rs.cell(0, 2))
+        display_name: cell_str(rs.cell(0, 3))
+        raw_text: cell_str(rs.cell(0, 4))
+        translated_text: cell_str(rs.cell(0, 5))
+        spoken_text: cell_str(rs.cell(0, 6))
+        item_name: cell_str(rs.cell(0, 7))
+        reward_title: cell_str(rs.cell(0, 8))
+        recipient: cell_str(rs.cell(0, 9))
+        voice_id: ""
+        outcome: cell_str(rs.cell(0, 10))
+    }
+    upsert_fts_for_rowid(mut db, rid, rec)?
+}
+
+/// Drops and rebuilds `event_logs_fts` from `event_logs` in keyset-paginated batches of 1000 rows.
+pub fn rebuild_fts5_index(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DROP TABLE IF EXISTS event_logs_fts")?
+    init_fts5_index(mut db)?
+    let last_rowid: i64 = -9223372036854775807
+    let first = true
+    loop {
+        let rs = if (first) {
+            first = false
+            db.query("SELECT rowid, id, user_id, user_name, display_name, raw_text, translated_text, spoken_text, item_name, reward_title, recipient, outcome FROM event_logs ORDER BY rowid ASC LIMIT 1000")?
+        } else {
+            let p: Vec<bsqlite.OwnedVal> = [.Int(last_rowid)]
+            db.query_params("SELECT rowid, id, user_id, user_name, display_name, raw_text, translated_text, spoken_text, item_name, reward_title, recipient, outcome FROM event_logs WHERE rowid > ? ORDER BY rowid ASC LIMIT 1000", p.view_of())?
+        }
+        if (rs.len() == 0u64) {
+            break
+        }
         for i in 0..rs.len() {
-            if (rs.cell(i, 0) is .Some(v)) {
-                if (v.as_str() is .Some(eid)) {
-                    let prev = counts.lookup(eid) ?? 0u64
-                    counts.insert(eid.clone(), prev + 1u64)
-                }
+            let rid = cell_i64(rs.cell(i, 0))
+            last_rowid = rid
+            let rec = EventRecord {
+                id: cell_str(rs.cell(i, 1))
+                session_id: 0
+                created_at: 0
+                platform: ""
+                kind: ""
+                is_paid_event: false
+                user_id: cell_str(rs.cell(i, 2))
+                user_name: cell_str(rs.cell(i, 3))
+                display_name: cell_str(rs.cell(i, 4))
+                raw_text: cell_str(rs.cell(i, 5))
+                translated_text: cell_str(rs.cell(i, 6))
+                spoken_text: cell_str(rs.cell(i, 7))
+                item_name: cell_str(rs.cell(i, 8))
+                reward_title: cell_str(rs.cell(i, 9))
+                recipient: cell_str(rs.cell(i, 10))
+                voice_id: ""
+                outcome: cell_str(rs.cell(i, 11))
             }
+            upsert_fts_for_rowid(mut db, rid, rec)?
+        }
+        if (rs.len() < 1000u64) {
+            break
         }
     }
+}
+
+/// Searches `event_logs` via `event_logs_fts` trigram matching (with exact substring post-verification).
+/// Falls back to `search_events` LIKE scan when the query has no >= 3 codepoint run.
+pub fn search_trigrams(mut db: bsqlite.Database, query: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q = query.trim()
+    let terms_opt = format_fts_match_terms(q)
+    let .Some(terms) = terms_opt else {
+        return search_events(mut db, q)?
+    }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(terms)]
+    let rs = db.query_params(
+        "SELECT id, user_id, user_name, display_name, raw_text, translated_text, spoken_text, item_name, reward_title, recipient FROM event_logs WHERE rowid IN (SELECT rowid FROM event_logs_fts WHERE event_logs_fts MATCH ?) ORDER BY created_at DESC, id DESC",
+        p.view_of(),
+    )?
+    let ql = std.text.ascii_lower_str(q)
     let out: Vec<str> = []
-    let need = tgs.len()
-    for eid in counts.keys_view() {
-        if ((counts.lookup(eid) ?? 0u64) >= need) {
-            out.push(eid.clone())
+    for i in 0..rs.len() {
+        let hit = std.text.ascii_lower_str(cell_str(rs.cell(i, 1))).contains(ql) ||
+            std.text.ascii_lower_str(cell_str(rs.cell(i, 2))).contains(ql) ||
+            std.text.ascii_lower_str(cell_str(rs.cell(i, 3))).contains(ql) ||
+            std.text.ascii_lower_str(cell_str(rs.cell(i, 4))).contains(ql) ||
+            std.text.ascii_lower_str(cell_str(rs.cell(i, 5))).contains(ql) ||
+            std.text.ascii_lower_str(cell_str(rs.cell(i, 6))).contains(ql) ||
+            std.text.ascii_lower_str(cell_str(rs.cell(i, 7))).contains(ql) ||
+            std.text.ascii_lower_str(cell_str(rs.cell(i, 8))).contains(ql) ||
+            std.text.ascii_lower_str(cell_str(rs.cell(i, 9))).contains(ql)
+        if (hit) {
+            out.push(cell_str(rs.cell(i, 0)))
         }
     }
     out
 }
 
 pub fn redact_event_message(mut db: bsqlite.Database, event_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean_id = event_id.trim()
+    if (clean_id.is_empty()) { return }
+    let rid_opt = fetch_event_rowid(mut db, clean_id)?
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(OUTCOME_DROPPED_MODERATION)
         bsqlite.OwnedVal.text("Deleted by moderator")
-        bsqlite.OwnedVal.text(event_id)
+        bsqlite.OwnedVal.text(clean_id)
     ]
     let _ = db.exec_params(
         "UPDATE event_logs SET raw_text = '[deleted]', spoken_text = '', spoken = 0, outcome = ?, outcome_detail = ? WHERE id = ?",
         params.view_of(),
     )?
-    let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
-    let _ = db.exec_params("DELETE FROM event_logs_trigrams WHERE event_id = ?", del_p.view_of()) catch { _ => 0 }
+    if (rid_opt is .Some(rid)) {
+        delete_fts_rowid(mut db, rid)?
+    }
 }
 
 pub fn end_session(mut db: bsqlite.Database, session_id: i64, ended_at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (session_id <= 0) { return }
     let params: Vec<bsqlite.OwnedVal> = [
         .Int(ended_at)
         .Int(session_id)
     ]
-    let _ = db.exec_params("UPDATE stream_sessions SET ended_at = ? WHERE id = ?", params.view_of())?
+    let _ = db.exec_params("UPDATE stream_sessions SET ended_at = MAX(started_at, ?) WHERE id = ?", params.view_of())?
 }
 
-test "pure-blood trigram index replaces fts5 for substring search, CJK UTF-8 safety, and redaction" {
+test "native bsqlite fts5 contentless_delete trigram index handles substring, CJK, user/text scoping, updates, pruning, and redaction" {
     provide { std.sys.MemFs } {
         let db = bsqlite.Database.open_memory_rw()?
         defer { bsqlite.Database.close(move db) }
         init_schema(mut db)?
-        init_trigram_index(mut db)?
         let sid = start_session(mut db, 1000, "[\"twitch\"]")?
 
         insert_event(mut db, EventRecord {
             id: "t1", session_id: sid, created_at: 1001, platform: "twitch", kind: "message"
-            is_paid_event: false, user_name: "alice", raw_text: "supercalifragilistic stream"
-            spoken_text: "alice says supercalifragilistic", voice_id: "af_heart", outcome: "spoken"
+            is_paid_event: false, user_name: "alice_tv", display_name: "AliceTV", raw_text: "supercalifragilistic stream"
+            spoken_text: "alice says supercalifragilistic", voice_id: "af_heart", outcome: OUTCOME_SPOKEN
         })?
-        index_event_trigrams(mut db, "t1", "alice supercalifragilistic stream")?
-
         insert_event(mut db, EventRecord {
             id: "t2", session_id: sid, created_at: 1002, platform: "youtube", kind: "super_chat"
-            is_paid_event: true, user_name: "bob", raw_text: "great audio setup こんにちは世界"
-            spoken_text: "bob says great audio setup", voice_id: "bm_george", outcome: "spoken"
+            is_paid_event: true, user_name: "bob", display_name: "Bobby", raw_text: "great audio setup こんにちは世界"
+            spoken_text: "bob says great audio setup", voice_id: "bm_george", outcome: OUTCOME_SPOKEN
         })?
-        index_event_trigrams(mut db, "t2", "bob great audio setup こんにちは世界")?
+        insert_event(mut db, EventRecord {
+            id: "t3", session_id: sid, created_at: 1003, platform: "twitch", kind: "message"
+            is_paid_event: false, user_name: "carol", raw_text: "hi"
+            spoken_text: "hi", voice_id: "af_heart", outcome: OUTCOME_SPOKEN
+        })?
 
+        // Substring, CJK, and username search via FTS5
         assert search_trigrams(mut db, "fragil")? == ["t1"]
         assert search_trigrams(mut db, "audio")? == ["t2"]
         assert search_trigrams(mut db, "こんにちは")? == ["t2"]
+        assert search_trigrams(mut db, "lic")? == ["t1"]
+        assert search_trigrams(mut db, "bo")? == ["t2"] // < 3 codepoint LIKE fallback
 
+        // query_events with combined user_query + search + short search
+        let r_both = query_events(mut db, QueryFilter { user_query: "bobby", search: "こんにちは" })?
+        assert r_both.total_count == 1 && r_both.entries[0].id == "t2"
+        let r_miss = query_events(mut db, QueryFilter { user_query: "alice", search: "こんにちは" })?
+        assert r_miss.total_count == 0
+        let r_short_user = query_events(mut db, QueryFilter { user_query: "bo", search: "setup" })?
+        assert r_short_user.total_count == 1 && r_short_user.entries[0].id == "t2"
+        let r_short_text = query_events(mut db, QueryFilter { search: "hi" })?
+        assert r_short_text.total_count == 1 && r_short_text.entries[0].id == "t3"
+
+        // update_event_content updates raw_text + translated_text (preserving spoken_text) and re-syncs FTS5
+        assert update_event_content(mut db, "t1", "updated mega_keyword stream", "[ES] hola", "en", "edited", 1010)?
+        assert search_trigrams(mut db, "updated")? == ["t1"]
+        assert search_trigrams(mut db, "keyword")? == ["t1"]
+        assert search_trigrams(mut db, "hola")? == ["t1"]
+        assert search_trigrams(mut db, "fragil")? == ["t1"] // still present in untouched spoken_text
+
+        // Redaction clears raw_text + spoken_text and deletes FTS5 entry so deleted text is no longer searchable
         redact_event_message(mut db, "t1")?
         assert search_trigrams(mut db, "fragil")?.len() == 0u64
+        assert search_trigrams(mut db, "keyword")?.len() == 0u64
+        assert search_trigrams(mut db, "hola")?.len() == 0u64
         assert is_event_moderated(mut db, ["t1"])?
+
+        // Upsert against redacted row must NOT resurrect dropped_moderation or re-index old text
+        insert_event(mut db, EventRecord {
+            id: "t1", session_id: sid, created_at: 1001, platform: "twitch", kind: "message"
+            is_paid_event: false, user_name: "alice_tv", raw_text: "supercalifragilistic stream"
+            spoken_text: "resurrected", voice_id: "af_heart", outcome: OUTCOME_SPOKEN, spoken: true
+        })?
+        assert is_event_moderated(mut db, ["t1"])?
+        assert search_trigrams(mut db, "resurrected")?.len() == 0u64
+
+        // Prune removes FTS5 entries before deleting rows
+        assert prune_events_older_than(mut db, 1003)? == 2
+        assert search_trigrams(mut db, "こんにちは")?.len() == 0u64
+        assert query_events(mut db, QueryFilter {})?.total_count == 1
+
+        // Retention prune removes regular chat while preserving paid events
+        insert_event(mut db, EventRecord {
+            id: "t4", session_id: sid, created_at: 1005, platform: "youtube", kind: "super_chat"
+            is_paid_event: true, user_name: "vip", raw_text: "keepme_paid_alert"
+            spoken_text: "keepme", voice_id: "af_heart", outcome: OUTCOME_SPOKEN, spoken: true
+        })?
+        assert prune_events_with_retention(mut db, 1010, 0)? == 1
+        assert search_trigrams(mut db, "keepme")? == ["t4"]
+        assert prune_events_with_retention(mut db, 0, 1010)? == 1
+        assert search_trigrams(mut db, "keepme")?.len() == 0u64
+
+        // Verify unicode61 word splitting on punctuation / underscore / quotes
+        assert build_index_grams("Hello_World! \"hi\" a-b") == "hel ell llo wor orl rld hi a b"
+        assert extract_trigrams("a_b cd") == []
         end_session(mut db, sid, 5000)?
     }
 }

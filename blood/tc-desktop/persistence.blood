@@ -272,7 +272,7 @@ pub fn data_base_dir() -> str needs { std.sys.Env } {
 //   - bot_state.db (shared with Go)
 //   - plugins/ (shared with Go)
 //   - plugins/plugins_kv.db (shared with Go)
-//   - logs/events.db (shared with Go via tc-sqlite3: SQLite 3.55 + FTS5 trigram + WAL)
+//   - logs/events.db (shared with Go via pure-Blood bsqlite v5 + FTS5 + WAL)
 @derive(Eq, Show)
 pub struct TownCrierPaths {
     pub base_dir: str
@@ -431,7 +431,7 @@ fn ensure_legacy_viewers_table(mut db: bsqlite.Database) needs { std.sys.Fs } fa
 // bot state lives in shared bot_state.db, plugin KV lives in shared plugins/plugins_kv.db).
 fn init_all_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     tc_eventlog.init_schema(mut db)?
-    tc_eventlog.init_trigram_index(mut db)?
+    tc_eventlog.init_fts5_index(mut db)?
 }
 
 pub fn format_epoch_ms_hms(epoch_ms: i64) -> str {
@@ -453,14 +453,16 @@ pub struct PersistentDb {
 }
 
 pub fn PersistentDb.open(db_path: str, now_ms: i64) -> Result<PersistentDb, str> needs { std.sys.Fs } {
-    let _ = now_ms
     ensure_parent_dir(db_path)
-    let db = bsqlite.Database.open_rw(db_path) catch { err => return .Err("open db failed: ${err}") }
-    init_all_tables(mut db) catch {
-        err => {
-            bsqlite.Database.close(move db)
-            return .Err("init db failed: ${err}")
-        }
+    let db = tc_eventlog.open_or_migrate_eventlog(db_path, now_ms) catch {
+        std.sys.IoError { .. } => return .Err("open eventlog io error")
+        bsqlite.Error.Sql { .. } => return .Err("open eventlog sql error")
+        bsqlite.Error.Unsupported => return .Err("open eventlog unsupported sqlite schema")
+        bsqlite.Error.Corrupt => return .Err("open eventlog corrupt database")
+        bsqlite.Error.Busy => return .Err("open eventlog database busy")
+        bsqlite.Error.Io => return .Err("open eventlog database io error")
+        bsqlite.Error.NotFound => return .Err("open eventlog database not found")
+        _ => return .Err("open eventlog db failed")
     }
     .Ok(PersistentDb { db: move db, db_path: db_path.clone(), session_id: 0 })
 }
@@ -510,7 +512,6 @@ pub fn PersistentDb.append_event(mut pdb: PersistentDb, args: EventInsertArgs) -
     if (pdb.session_id > 0 && !plat_low.is_empty() && plat_low != "stt") {
         let _ = tc_eventlog.add_session_platform(mut pdb.db, pdb.session_id, plat_low, args.channel) catch { _ => () }
     }
-    let _ = tc_eventlog.index_event_trigrams(mut pdb.db, args.id, "${args.user} ${args.text} ${args.translated_text}") catch { _ => () }
     true
 }
 
@@ -609,13 +610,18 @@ pub fn event_record_to_feed_entry(rec: tc_eventlog.EventRecord) -> FeedEntry {
     }
 }
 
-pub fn PersistentDb.query_logs_filtered(mut pdb: PersistentDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64) needs { std.sys.Fs } {
-    let qr = tc_eventlog.query_events(mut pdb.db, f) catch { _ => return ([], 0) }
+pub fn PersistentDb.query_logs_filtered_full(mut pdb: PersistentDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64, tc_eventlog.AlertSummary) needs { std.sys.Fs } {
+    let qr = tc_eventlog.query_events(mut pdb.db, f) catch { _ => return ([], 0, tc_eventlog.AlertSummary {}) }
     let out: Vec<FeedEntry> = []
     for rec in qr.entries {
         out.push(event_record_to_feed_entry(rec))
     }
-    (out, qr.total_count)
+    (out, qr.total_count, qr.summary)
+}
+
+pub fn PersistentDb.query_logs_filtered(mut pdb: PersistentDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64) needs { std.sys.Fs } {
+    let (rows, total, _sum) = pdb.query_logs_filtered_full(f)
+    (rows, total)
 }
 
 fn db_cell_str(v: Option<view bsqlite.OwnedVal>) -> str {
@@ -648,67 +654,27 @@ pub fn PersistentDb.query_logs_page(
     limit: i64,
     offset: i64,
 ) -> (Vec<FeedEntry>, i64) needs { std.sys.Fs } {
-    let q = search.trim()
-    let tg_set: Set<str> = Set.new()
-    let use_trigrams = q.len() >= 3u64
-    if (use_trigrams) {
-        let hits = tc_eventlog.search_trigrams(mut pdb.db, q) catch { _ => [] }
-        for h in hits { let _ = tg_set.insert(h.clone()) }
-        if (tg_set.len() == 0u64) { return ([], 0) }
+    let f = tc_eventlog.QueryFilter {
+        search: search.clone()
+        platform: platform.clone()
+        paid_only: paid_only
+        limit: limit
+        offset: offset
     }
-    let plat_low = std.text.ascii_lower_str(platform.trim())
-    let rs = pdb.db.query(
-        "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome, kind, outcome_detail, translated_text FROM event_logs ORDER BY created_at DESC",
-    ) catch { _ => return ([], 0) }
-    let matched: Vec<FeedEntry> = []
-    let ql = std.text.ascii_lower_str(q)
-    for i in 0..rs.len() {
-        let id = db_cell_str(rs.cell(i, 0))
-        if (use_trigrams && !tg_set.contains(id)) { continue }
-        let ts = db_cell_i64(rs.cell(i, 1))
-        let plat = db_cell_str(rs.cell(i, 2))
-        if (!plat_low.is_empty() && plat_low != "all" && std.text.ascii_lower_str(plat) != plat_low) { continue }
-        let usr = db_cell_str(rs.cell(i, 3))
-        let txt = db_cell_str(rs.cell(i, 4))
-        let vc = db_cell_str(rs.cell(i, 5))
-        let paid_i = db_cell_i64(rs.cell(i, 6))
-        if (paid_only && paid_i == 0) { continue }
-        let status = db_cell_str(rs.cell(i, 7))
-        let kind_s = db_cell_str(rs.cell(i, 8))
-        let detail_s = db_cell_str(rs.cell(i, 9))
-        let trans_s = db_cell_str(rs.cell(i, 10))
-        if (!ql.is_empty() && !use_trigrams) {
-            let hay = std.text.ascii_lower_str("${plat} ${usr} ${txt} ${trans_s}")
-            if (!hay.contains(ql)) { continue }
-        }
-        let is_stt = std.text.ascii_lower_str(plat.trim()) == "stt" || std.text.ascii_lower_str(kind_s.trim()) == "stt" || std.text.ascii_lower_str(status.trim()) == "stt"
-        matched.push(FeedEntry {
-            id: id
-            time_str: format_epoch_ms_hms(ts)
-            platform: if (is_stt) { "stt" } else if (plat.is_empty()) { "twitch" } else { plat }
-            user: if (is_stt && usr.trim().is_empty()) { "Streamer" } else { usr }
-            text: txt
-            badge: if (is_stt) { "STT" } else { "" }
-            voice: if (is_stt) { "-" } else if (vc.is_empty()) { "af_heart" } else { vc }
-            is_paid: paid_i != 0
-            status: if (is_stt) { "STT" } else if (status.is_empty()) { "Spoken" } else { status }
-            ts_ms: ts
-            kind: if (is_stt) { "stt" } else { kind_s }
-            outcome_detail: detail_s
-            translated_text: trans_s
-        })
+    pdb.query_logs_filtered(f)
+}
+
+pub fn PersistentDb.load_recent(mut pdb: PersistentDb, limit: i64) -> Vec<FeedEntry> needs { std.sys.Fs } {
+    let recs = tc_eventlog.load_recent_events(mut pdb.db, limit) catch { _ => return [] }
+    let out: Vec<FeedEntry> = []
+    for rec in recs {
+        out.push(event_record_to_feed_entry(rec))
     }
-    let total = matched.len().to_i64()
-    let start_u = if (offset < 0) { 0u64 } else { offset.to_u64() }
-    let lim_u = if (limit <= 0) { 100u64 } else { limit.to_u64() }
-    let end_u = std.num.min<u64>(start_u + lim_u, matched.len())
-    let page: Vec<FeedEntry> = []
-    if (start_u < matched.len()) {
-        for idx in start_u..end_u {
-            page.push(matched[idx].clone())
-        }
-    }
-    (page, total)
+    out
+}
+
+pub fn PersistentDb.list_sessions(mut pdb: PersistentDb, limit: i64) -> Vec<tc_eventlog.FullStreamSessionRow> needs { std.sys.Fs } {
+    tc_eventlog.list_sessions_full(mut pdb.db, limit) catch { _ => [] }
 }
 
 pub fn PersistentDb.redact_event(mut pdb: PersistentDb, event_id: str) -> bool needs { std.sys.Fs } {
@@ -756,9 +722,10 @@ pub fn PersistentDb.delete_viewer(mut pdb: PersistentDb, platform: str, user: st
     true
 }
 
-pub fn PersistentDb.backup_to(pdb: PersistentDb, dst_path: str) -> bool needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read(pdb.db_path) catch { _ => return false }
-    write_bytes_to_disk(dst_path, raw.view_of())
+pub fn PersistentDb.backup_to(mut pdb: PersistentDb, dst_path: str) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(dst_path)
+    tc_eventlog.backup_to(mut pdb.db, pdb.db_path, dst_path) catch { _ => return false }
+    true
 }
 
 pub fn PersistentDb.close(move pdb: PersistentDb, now_ms: i64) needs { std.sys.Fs } {
@@ -766,191 +733,6 @@ pub fn PersistentDb.close(move pdb: PersistentDb, now_ms: i64) needs { std.sys.F
         let _ = tc_eventlog.end_session(mut pdb.db, pdb.session_id, now_ms) catch { _ => () }
     }
     bsqlite.Database.close(move pdb.db)
-}
-
-// Native SQLite 3.55 + FTS5 trigram + WAL backend for Go's real <base_dir>/logs/events.db.
-// NEVER creates viewers, bot_vars, or plugin_kv tables on Go's events.db.
-pub struct NativeEventDb {
-    pub conn: tc_sqlite3.Db
-    pub db_path: str
-    pub session_id: i64
-}
-
-pub fn NativeEventDb.open(db_path: str, now_ms: i64) -> Result<NativeEventDb, str> needs { std.sys.Fs, tc_sqlite3.Sqlite3Sys } {
-    let _ = now_ms
-    ensure_parent_dir(db_path)
-    let conn = tc_sqlite3.Db.open(db_path) catch { err => return .Err("open sqlite3 events.db failed: ${err.message}") }
-    tc_sqlite3.init_go_events_schema(conn) catch {
-        err => {
-            conn.close()
-            return .Err("init sqlite3 events.db schema failed: ${err.message}")
-        }
-    }
-    .Ok(NativeEventDb { conn: conn, db_path: db_path.clone(), session_id: 0 })
-}
-
-pub fn NativeEventDb.append_event(mut ndb: NativeEventDb, args: EventInsertArgs) -> bool needs { tc_sqlite3.Sqlite3Sys } {
-    if (ndb.session_id <= 0) {
-        let sid = tc_sqlite3.start_session(ndb.conn, args.now_ms, "[]", "[]") catch { _ => 0 }
-        if (sid > 0) {
-            ndb.session_id = sid
-        }
-    }
-    let eff_kind = if (!args.kind.trim().is_empty()) {
-        args.kind.trim()
-    } else if (args.is_paid) {
-        "paid"
-    } else {
-        "message"
-    }
-    let spk = if (eff_kind == "stt") {
-        args.spoken_text.clone()
-    } else if (args.spoken_text.is_empty()) {
-        args.text.clone()
-    } else {
-        args.spoken_text.clone()
-    }
-    tc_sqlite3.insert_event(ndb.conn, tc_eventlog.EventRecord {
-        id: args.id.clone()
-        session_id: ndb.session_id
-        created_at: args.now_ms
-        updated_at: args.now_ms
-        platform: args.platform.clone()
-        channel: args.channel.clone()
-        kind: eff_kind
-        is_paid_event: args.is_paid
-        user_id: args.user_id.clone()
-        user_name: args.user.clone()
-        display_name: args.display_name.clone()
-        raw_text: args.text.clone()
-        translated_text: args.translated_text.clone()
-        source_lang: args.source_lang.clone()
-        spoken_text: spk
-        voice_id: args.voice.clone()
-        outcome: args.status.clone()
-        outcome_detail: args.outcome_detail.clone()
-    }) catch { _ => return false }
-    let plat_low = std.text.ascii_lower_str(args.platform.trim())
-    if (ndb.session_id > 0 && !plat_low.is_empty() && plat_low != "stt") {
-        let _ = tc_sqlite3.add_session_platform(ndb.conn, ndb.session_id, plat_low, args.channel) catch { _ => () }
-    }
-    true
-}
-
-pub fn NativeEventDb.update_event_content(
-    mut ndb: NativeEventDb,
-    id: str,
-    raw_text: str,
-    translated_text: str,
-    source_lang: str,
-    outcome_detail: str,
-    updated_at: i64,
-) -> bool needs { tc_sqlite3.Sqlite3Sys } {
-    tc_sqlite3.update_event_content(ndb.conn, id, raw_text, translated_text, source_lang, outcome_detail, updated_at) catch { _ => false }
-}
-
-pub fn NativeEventDb.compact_historical_stt(mut ndb: NativeEventDb, dry_run: bool) -> tc_eventlog.SttCompactResult needs { tc_sqlite3.Sqlite3Sys } {
-    tc_sqlite3.compact_historical_stt(ndb.conn, dry_run) catch { _ => tc_eventlog.SttCompactResult {} }
-}
-
-pub fn NativeEventDb.query_logs_filtered_full(ndb: NativeEventDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64, tc_eventlog.AlertSummary) needs { tc_sqlite3.Sqlite3Sys } {
-    let qr = tc_sqlite3.query_events(ndb.conn, f) catch { _ => return ([], 0, tc_eventlog.AlertSummary {}) }
-    let out: Vec<FeedEntry> = []
-    for rec in qr.entries {
-        out.push(event_record_to_feed_entry(rec))
-    }
-    (out, qr.total_count, qr.summary)
-}
-
-pub fn NativeEventDb.query_logs_filtered(ndb: NativeEventDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64) needs { tc_sqlite3.Sqlite3Sys } {
-    let (rows, total, _sum) = ndb.query_logs_filtered_full(f)
-    (rows, total)
-}
-
-pub fn NativeEventDb.query_logs_page(
-    ndb: NativeEventDb,
-    search: str,
-    platform: str,
-    paid_only: bool,
-    limit: i64,
-    offset: i64,
-) -> (Vec<FeedEntry>, i64) needs { tc_sqlite3.Sqlite3Sys } {
-    let f = tc_eventlog.QueryFilter {
-        search: search.clone()
-        platform: platform.clone()
-        paid_only: paid_only
-        limit: limit
-        offset: offset
-    }
-    ndb.query_logs_filtered(f)
-}
-
-pub fn NativeEventDb.load_recent(ndb: NativeEventDb, limit: i64) -> Vec<FeedEntry> needs { tc_sqlite3.Sqlite3Sys } {
-    let recs = tc_sqlite3.load_recent_events(ndb.conn, limit) catch { _ => return [] }
-    let out: Vec<FeedEntry> = []
-    for rec in recs {
-        out.push(event_record_to_feed_entry(rec))
-    }
-    out
-}
-
-pub fn NativeEventDb.list_sessions(ndb: NativeEventDb, limit: i64) -> Vec<tc_eventlog.FullStreamSessionRow> needs { tc_sqlite3.Sqlite3Sys } {
-    tc_sqlite3.list_sessions_full(ndb.conn, limit) catch { _ => [] }
-}
-
-pub fn NativeEventDb.redact_event(ndb: NativeEventDb, event_id: str) -> bool needs { tc_sqlite3.Sqlite3Sys } {
-    tc_sqlite3.redact_event_message(ndb.conn, event_id) catch { _ => false }
-}
-
-pub fn NativeEventDb.prune_older_than_days(ndb: NativeEventDb, days: i64, now_ms: i64) -> i64 needs { tc_sqlite3.Sqlite3Sys } {
-    let d = if (days < 1) { 1 } else { days }
-    let cutoff = now_ms - (d * 86_400_000)
-    tc_sqlite3.prune_events_older_than(ndb.conn, cutoff) catch { _ => 0 }
-}
-
-pub fn NativeEventDb.backup_to(ndb: NativeEventDb, dst_path: str) -> bool needs { std.sys.Fs, tc_sqlite3.Sqlite3Sys } {
-    ensure_parent_dir(dst_path)
-    tc_sqlite3.backup_to(ndb.conn, dst_path) catch { _ => return false }
-    true
-}
-
-pub fn NativeEventDb.close(move ndb: NativeEventDb, now_ms: i64) needs { tc_sqlite3.Sqlite3Sys } {
-    if (ndb.session_id > 0) {
-        let _ = tc_sqlite3.end_session(ndb.conn, ndb.session_id, now_ms) catch { _ => () }
-    }
-    ndb.conn.close()
-}
-
-pub fn load_recent_events_from_native_db(db_path: str, limit: i64) -> Vec<FeedEntry> needs { std.sys.Fs, tc_sqlite3.Sqlite3Sys } {
-    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
-    if (!exists) { return [] }
-    let .Ok(ndb) = NativeEventDb.open(db_path, 0) else { return [] }
-    let out = ndb.load_recent(limit)
-    ndb.close(0)
-    out
-}
-
-pub fn load_sessions_from_native_db(db_path: str, limit: i64) -> Vec<tc_eventlog.FullStreamSessionRow> needs { std.sys.Fs, tc_sqlite3.Sqlite3Sys } {
-    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
-    if (!exists) { return [] }
-    let .Ok(ndb) = NativeEventDb.open(db_path, 0) else { return [] }
-    let out = ndb.list_sessions(limit)
-    ndb.close(0)
-    out
-}
-
-pub fn export_events_jsonl_native(db_path: str, out_path: str) -> u64 needs { std.sys.Fs, tc_sqlite3.Sqlite3Sys } {
-    ensure_parent_dir(out_path)
-    let rows = load_recent_events_from_native_db(db_path, 50000)
-    let out = std.bytes.Bytes.with_capacity(rows.len() * 128 + 16)
-    for r in rows {
-        let obj = std.json.encode(r)
-        out.push_str(obj)
-        out.push_byte('\n')
-    }
-    let text = out.to_str() ?? ""
-    std.sys.write_text(out_path, text) catch { _ => return 0 }
-    rows.len()
 }
 
 @derive(Eq, Show)
@@ -1023,72 +805,53 @@ pub fn update_event_translation_in_db(db_path: str, event_id: str, translated: s
         bsqlite.OwnedVal.text(event_id)
     ]
     let _ = db.exec_params("UPDATE event_logs SET spoken_text = ? WHERE id = ?", params.view_of()) catch { _ => return false }
+    let _ = tc_eventlog.sync_fts_for_event_id(mut db, event_id) catch { _ => return false }
     true
 }
 
 pub fn load_recent_events_from_db(db_path: str, limit: i64) -> Vec<FeedEntry> needs { std.sys.Fs } {
-    let out: Vec<FeedEntry> = []
     let exists = std.sys.Fs.exists(db_path) catch { _ => false }
-    if (!exists) {
-        return out
-    }
-    let db = bsqlite.Database.open_rw(db_path) catch { _ => return out }
-    defer { bsqlite.Database.close(move db) }
-    init_all_tables(mut db) catch { _ => return out }
-    let params: Vec<bsqlite.OwnedVal> = [.Int(limit)]
-    let rs = db.query_params(
-        "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome, kind, outcome_detail, translated_text FROM event_logs ORDER BY created_at DESC LIMIT ?",
-        params.view_of(),
-    ) catch { _ => return out }
-    for i in 0..rs.len() {
-        let id = db_cell_str(rs.cell(i, 0))
-        let ts = db_cell_i64(rs.cell(i, 1))
-        let plat = db_cell_str(rs.cell(i, 2))
-        let usr = db_cell_str(rs.cell(i, 3))
-        let txt = db_cell_str(rs.cell(i, 4))
-        let vc = db_cell_str(rs.cell(i, 5))
-        let paid_i = db_cell_i64(rs.cell(i, 6))
-        let status = db_cell_str(rs.cell(i, 7))
-        let kind_s = db_cell_str(rs.cell(i, 8))
-        let detail_s = db_cell_str(rs.cell(i, 9))
-        let trans_s = db_cell_str(rs.cell(i, 10))
-        let is_stt = std.text.ascii_lower_str(plat.trim()) == "stt" || std.text.ascii_lower_str(kind_s.trim()) == "stt" || std.text.ascii_lower_str(status.trim()) == "stt"
-        out.push(FeedEntry {
-            id: id
-            time_str: format_epoch_ms_hms(ts)
-            platform: if (is_stt) { "stt" } else if (plat.is_empty()) { "twitch" } else { plat }
-            user: if (is_stt && usr.trim().is_empty()) { "Streamer" } else { usr }
-            text: txt
-            badge: if (is_stt) { "STT" } else { "" }
-            voice: if (is_stt) { "-" } else if (vc.is_empty()) { "af_heart" } else { vc }
-            is_paid: paid_i != 0
-            status: if (is_stt) { "STT" } else if (status.is_empty()) { "Spoken" } else { status }
-            ts_ms: ts
-            kind: if (is_stt) { "stt" } else { kind_s }
-            outcome_detail: detail_s
-            translated_text: trans_s
-        })
-    }
+    if (!exists) { return [] }
+    let .Ok(pdb) = PersistentDb.open(db_path, 0) else { return [] }
+    let out = pdb.load_recent(limit)
+    pdb.close(0)
+    out
+}
+
+pub fn load_sessions_from_db(db_path: str, limit: i64) -> Vec<tc_eventlog.FullStreamSessionRow> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) { return [] }
+    let .Ok(pdb) = PersistentDb.open(db_path, 0) else { return [] }
+    let out = pdb.list_sessions(limit)
+    pdb.close(0)
     out
 }
 
 pub fn redact_event_in_db(db_path: str, event_id: str) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
-    defer { bsqlite.Database.close(move db) }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_id)]
-    let _ = db.exec_params(
-        "UPDATE event_logs SET raw_text = '[redacted]', spoken_text = '[redacted]', outcome = 'moderated' WHERE id = ?",
-        params.view_of(),
-    ) catch { _ => return false }
-    true
+    let .Ok(pdb) = PersistentDb.open(db_path, 0) else { return false }
+    let ok = pdb.redact_event(event_id)
+    pdb.close(0)
+    ok
 }
 
 pub fn prune_events_keep_latest(db_path: str, keep_latest: i64) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
-    defer { bsqlite.Database.close(move db) }
-    init_all_tables(mut db) catch { _ => return false }
-    let params: Vec<bsqlite.OwnedVal> = [.Int(keep_latest)]
-    let _ = db.exec_params(
+    let .Ok(pdb) = PersistentDb.open(db_path, 0) else { return false }
+    defer { pdb.close(0) }
+    let keep = if (keep_latest < 0) { 0 } else { keep_latest }
+    let params: Vec<bsqlite.OwnedVal> = [.Int(keep)]
+    let rs = pdb.db.query_params(
+        "SELECT rowid FROM event_logs WHERE rowid NOT IN (SELECT rowid FROM event_logs ORDER BY created_at DESC LIMIT ?)",
+        params.view_of(),
+    ) catch { _ => return false }
+    if (tc_eventlog.fts5_table_exists(mut pdb.db) catch { _ => false }) {
+        for i in 0..rs.len() {
+            let rid = db_cell_i64(rs.cell(i, 0))
+            if (rid > 0) {
+                tc_eventlog.delete_fts_rowid(mut pdb.db, rid) catch { _ => return false }
+            }
+        }
+    }
+    let _ = pdb.db.exec_params(
         "DELETE FROM event_logs WHERE rowid NOT IN (SELECT rowid FROM event_logs ORDER BY created_at DESC LIMIT ?)",
         params.view_of(),
     ) catch { _ => return false }

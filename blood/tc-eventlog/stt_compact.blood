@@ -514,11 +514,13 @@ SELECT id, session_id, created_at, updated_at, raw_text, translated_text, source
                 "UPDATE event_logs SET raw_text = ?, translated_text = ?, source_lang = ?, outcome_detail = ?, updated_at = ? WHERE id = ?",
                 upd_p.view_of(),
             )?
-            let _ = reindex_event_trigrams(mut tx_db, g.keep_id, "${g.raw_text} ${g.translated_text}") catch { _ => () }
+            sync_fts_for_event_id(mut tx_db, g.keep_id)?
             for del_id in g.absorbed_ids {
+                if (fetch_event_rowid(mut tx_db, del_id)? is .Some(del_rowid)) {
+                    delete_fts_rowid(mut tx_db, del_rowid)?
+                }
                 let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(del_id)]
                 let _ = tx_db.exec_params("DELETE FROM event_logs WHERE id = ?", dp.view_of())?
-                let _ = tx_db.exec_params("DELETE FROM event_logs_trigrams WHERE event_id = ?", dp.view_of()) catch { _ => 0 }
             }
         }
         mark_stt_compacted(mut tx_db)?
@@ -578,5 +580,10 @@ test "compact_historical_stt merges mid-thought fragments, respects sessions and
             }
         }
         assert found_s1
+        // Verify FTS5 index reflects merged row and deleted absorbed row
+        assert search_trigrams(mut db, "audio bug")? == ["s1"]
+        let s1_hit = query_events(mut db, QueryFilter { search: "audio bug", show_stt: true })?
+        assert s1_hit.total_count == 1 && s1_hit.entries[0].id == "s1"
+        assert query_events(mut db, QueryFilter { search: "fixing", show_stt: true })?.entries[0].id == "s1"
     }
 }

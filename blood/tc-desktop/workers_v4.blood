@@ -40,10 +40,20 @@ pub enum DbCmd {
     Shutdown
 }
 
-fn close_ndb_opt(move o: Option<NativeEventDb>, now_ms: i64) needs { tc_sqlite3.Sqlite3Sys } {
+fn close_pdb_opt(move o: Option<PersistentDb>, now_ms: i64) needs { std.sys.Fs } {
     match (move o) {
         .Some(p) => p.close(now_ms)
         .None => ()
+    }
+}
+
+fn try_remove_sidecar(path: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Ok(())
+        e => .Err(e)
     }
 }
 
@@ -54,9 +64,9 @@ fn close_bdb_opt(move o: Option<bsqlite.Database>) needs { std.sys.Fs } {
     }
 }
 
-fn put_ndb(mut slot: Option<NativeEventDb>, move next: Option<NativeEventDb>, now_ms: i64) needs { tc_sqlite3.Sqlite3Sys } {
+fn put_pdb(mut slot: Option<PersistentDb>, move next: Option<PersistentDb>, now_ms: i64) needs { std.sys.Fs } {
     let old = std.mem.replace(mut slot, move next)
-    close_ndb_opt(move old, now_ms)
+    close_pdb_opt(move old, now_ms)
 }
 
 fn put_bdb(mut slot: Option<bsqlite.Database>, move next: Option<bsqlite.Database>) needs { std.sys.Fs } {
@@ -88,35 +98,35 @@ pub fn fail_eventlog_bridge_req(move req: tc_pluginhost.EventLogBridgeReq, msg: 
 }
 
 fn handle_eventlog_bridge_req(
-    mut ndb_opt: Option<NativeEventDb>,
+    mut pdb_opt: Option<PersistentDb>,
     move req: tc_pluginhost.EventLogBridgeReq,
-) needs { tc_sqlite3.Sqlite3Sys } {
+) needs { std.sys.Fs } {
     match (move req) {
         .QueryEvents { filter, reply } => {
-            let cur = std.mem.replace(mut ndb_opt, .None)
+            let cur = std.mem.replace(mut pdb_opt, .None)
             match (move cur) {
-                .Some(ndb) => {
+                .Some(pdb) => {
                     let res: Result<tc_eventlog.QueryResult, str> = try {
-                        .Ok(tc_sqlite3.query_events(ndb.conn, filter)?)
+                        .Ok(tc_eventlog.query_events(mut pdb.db, filter)?)
                     } catch {
-                        e => .Err("${e.message}")
+                        e => .Err("${e}")
                     }
-                    put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                    put_pdb(mut pdb_opt, .Some(move pdb), 0)
                     reply_and_release_query(move reply, move res)
                 }
                 .None => reply_and_release_query(move reply, .Err("event log unavailable"))
             }
         }
         .ListSessions { limit, reply } => {
-            let cur = std.mem.replace(mut ndb_opt, .None)
+            let cur = std.mem.replace(mut pdb_opt, .None)
             match (move cur) {
-                .Some(ndb) => {
+                .Some(pdb) => {
                     let res: Result<Vec<tc_eventlog.FullStreamSessionRow>, str> = try {
-                        .Ok(tc_sqlite3.list_sessions_full(ndb.conn, limit)?)
+                        .Ok(tc_eventlog.list_sessions_full(mut pdb.db, limit)?)
                     } catch {
-                        e => .Err("${e.message}")
+                        e => .Err("${e}")
                     }
-                    put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                    put_pdb(mut pdb_opt, .Some(move pdb), 0)
                     reply_and_release_sessions(move reply, move res)
                 }
                 .None => reply_and_release_sessions(move reply, .Err("event log unavailable"))
@@ -132,12 +142,12 @@ pub fn run_db_worker(
     evlog_rpc_ch: std.sync.Channel<tc_pluginhost.EventLogBridgeReq>,
     ev_tx: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Fs, std.sys.Clock, tc_sqlite3.Sqlite3Sys } {
+) needs { std.sys.Fs, std.sys.Clock } {
     let start_ms = wall_now_ms()
-    let ndb_opt: Option<NativeEventDb> = if (!events_db_path.is_empty()) {
-        match (NativeEventDb.open(events_db_path, start_ms)) {
+    let pdb_opt: Option<PersistentDb> = if (!events_db_path.is_empty()) {
+        match (PersistentDb.open(events_db_path, start_ms)) {
             .Ok(p) => .Some(move p)
-            .Err(e) => { push_toast(ev_tx, "SQLite3 open failed: ${e}", true); .None }
+            .Err(e) => { push_toast(ev_tx, "EventLog open failed: ${e}", true); .None }
         }
     } else {
         .None
@@ -165,7 +175,7 @@ pub fn run_db_worker(
             match (evlog_rpc_ch.try_recv()) {
                 .Ok(req) => {
                     did_work = true
-                    handle_eventlog_bridge_req(mut ndb_opt, move req)
+                    handle_eventlog_bridge_req(mut pdb_opt, move req)
                 }
                 .Err(.Empty) => break
                 .Err(.Closed) => break
@@ -178,37 +188,37 @@ pub fn run_db_worker(
                 match (cmd) {
                 .Shutdown => break
                 .AppendEvent(args) => {
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let _ = ndb.append_event(args)
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                        .Some(pdb) => {
+                            let _ = pdb.append_event(args)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                         }
                         .None => ()
                     }
                 }
                 .UpdateEventContent { id, raw_text, translated_text, source_lang, outcome_detail, updated_at, fallback_args } => {
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let updated = ndb.update_event_content(id, raw_text, translated_text, source_lang, outcome_detail, updated_at)
+                        .Some(pdb) => {
+                            let updated = pdb.update_event_content(id, raw_text, translated_text, source_lang, outcome_detail, updated_at)
                             if (!updated) {
                                 if (fallback_args is .Some(fb)) {
-                                    let _ = ndb.append_event(fb)
+                                    let _ = pdb.append_event(fb)
                                 }
                             }
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                         }
                         .None => ()
                     }
                 }
                 .CompactHistoricalStt => {
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let res = ndb.compact_historical_stt(false)
-                            let (rows, total) = ndb.query_logs_page("", "", false, 100, 0)
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                        .Some(pdb) => {
+                            let res = pdb.compact_historical_stt(false)
+                            let (rows, total) = pdb.query_logs_page("", "", false, 100, 0)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                             push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: 0 })
                             push_ev(ev_tx, .SttCompacted {
                                 scanned: res.scanned_rows
@@ -222,11 +232,11 @@ pub fn run_db_worker(
                     }
                 }
                 .QueryLogsPage { search, platform, paid_only, limit, offset } => {
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let (rows, total) = ndb.query_logs_page(search, platform, paid_only, limit, offset)
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                        .Some(pdb) => {
+                            let (rows, total) = pdb.query_logs_page(search, platform, paid_only, limit, offset)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                             push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: offset })
                         }
                         .None => push_ev(ev_tx, .LogsPageLoaded { rows: [], total: 0, offset: offset })
@@ -234,11 +244,11 @@ pub fn run_db_worker(
                 }
                 .QueryLogsFiltered(f) => {
                     let off = f.offset
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let (rows, total, summary) = ndb.query_logs_filtered_full(f)
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                        .Some(pdb) => {
+                            let (rows, total, summary) = pdb.query_logs_filtered_full(f)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                             push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: off, summary: summary })
                         }
                         .None => push_ev(ev_tx, .LogsPageLoaded { rows: [], total: 0, offset: off, summary: tc_eventlog.AlertSummary {} })
@@ -246,33 +256,33 @@ pub fn run_db_worker(
                 }
                 .QueryLiveLogPreset { preset_id, filter } => {
                     let pid_owned = preset_id.clone()
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let (rows, _total, summary) = ndb.query_logs_filtered_full(filter)
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                        .Some(pdb) => {
+                            let (rows, _total, summary) = pdb.query_logs_filtered_full(filter)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                             push_ev(ev_tx, .LiveLogRowsLoaded { preset_id: pid_owned, rows: rows, summary: summary })
                         }
                         .None => push_ev(ev_tx, .LiveLogRowsLoaded { preset_id: pid_owned, rows: [], summary: tc_eventlog.AlertSummary {} })
                     }
                 }
                 .RedactEvent(eid) => {
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let _ = ndb.redact_event(eid)
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                        .Some(pdb) => {
+                            let _ = pdb.redact_event(eid)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                         }
                         .None => ()
                     }
                 }
                 .PruneRetentionDays { days, now_ms } => {
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let removed = ndb.prune_older_than_days(days, now_ms)
-                            let (rows, total) = ndb.query_logs_page("", "", false, 100, 0)
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                        .Some(pdb) => {
+                            let removed = pdb.prune_older_than_days(days, now_ms)
+                            let (rows, total) = pdb.query_logs_page("", "", false, 100, 0)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                             push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: 0 })
                             push_toast(ev_tx, "Pruned ${removed} log row(s) older than ${days} day(s).", false)
                         }
@@ -281,16 +291,16 @@ pub fn run_db_worker(
                 }
                 .ExportLogsJsonl(out_path) => {
                     if (!events_db_path.is_empty()) {
-                        let cnt = export_events_jsonl_native(events_db_path, out_path)
+                        let cnt = export_events_jsonl(events_db_path, out_path)
                         push_toast(ev_tx, "Exported ${cnt} log row(s) -> ${out_path}", false)
                     }
                 }
                 .BackupDb(dst_path) => {
-                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    let cur = std.mem.replace(mut pdb_opt, .None)
                     match (move cur) {
-                        .Some(ndb) => {
-                            let ok = ndb.backup_to(dst_path)
-                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                        .Some(pdb) => {
+                            let ok = pdb.backup_to(dst_path)
+                            put_pdb(mut pdb_opt, .Some(move pdb), 0)
                             push_ev(ev_tx, .DbBackupResult {
                                 ok: ok
                                 detail: if (ok) { "Backed up DB -> ${dst_path}" } else { "DB backup failed" }
@@ -307,16 +317,23 @@ pub fn run_db_worker(
                     }
                     match (raw_res) {
                         .Ok(bytes) => {
-                            let old_p = std.mem.replace(mut ndb_opt, .None)
-                            close_ndb_opt(move old_p, wall_now_ms())
+                            let old_p = std.mem.replace(mut pdb_opt, .None)
+                            close_pdb_opt(move old_p, wall_now_ms())
                             let ok = if (!events_db_path.is_empty()) {
-                                write_bytes_to_disk(events_db_path, bytes.view_of())
+                                let wrote = write_bytes_to_disk(events_db_path, bytes.view_of())
+                                if (wrote) {
+                                    let wal_ok = try_remove_sidecar("${events_db_path}-wal") is .Ok(())
+                                    let shm_ok = try_remove_sidecar("${events_db_path}-shm") is .Ok(())
+                                    wal_ok && shm_ok
+                                } else {
+                                    false
+                                }
                             } else { false }
                             if (ok) {
-                                if (NativeEventDb.open(events_db_path, wall_now_ms()) is .Ok(np)) {
+                                if (PersistentDb.open(events_db_path, wall_now_ms()) is .Ok(np)) {
                                     let (rows, total) = np.query_logs_page("", "", false, 100, 0)
                                     push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: 0 })
-                                    put_ndb(mut ndb_opt, .Some(move np), 0)
+                                    put_pdb(mut pdb_opt, .Some(move np), 0)
                                 }
                             }
                             push_ev(ev_tx, .DbBackupResult {
@@ -382,7 +399,7 @@ pub fn run_db_worker(
         }
     }
     let end_ms = wall_now_ms()
-    close_ndb_opt(move ndb_opt, end_ms)
+    close_pdb_opt(move pdb_opt, end_ms)
     close_bdb_opt(move bot_db_opt)
 }
 
@@ -2324,7 +2341,7 @@ test "workers_v4 deduplicates UIPatchBatch revisions, emits PluginSaveFile, and 
 }
 
 test "run_db_worker serves EventLogBridgeReq live queries and sessions and closes bridge cleanly on shutdown" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tc_sqlite3.Sqlite3Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("tc-dbworker-bridge-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let db_path = td.join("events.db")?
@@ -2604,7 +2621,7 @@ fn build_disabled_session_summary_mock_wasm() -> Vec<u8> {
 
 test "run_bot_plugin_worker gates Catchup EnqueueBotRun and skips Init for disabled WASM plugin UUID" {
     let wasm_bytes = build_disabled_session_summary_mock_wasm()
-    provide { std.sys.Host, std.tasks.PoolTasks, tc_wasm.WasmSys, http.Client.Stub(.empty()), tc_sqlite3.Sqlite3Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tc_wasm.WasmSys, http.Client.Stub(.empty()) } {
         let td = std.r#test.TempDir.with_prefix("tc-bpworker-disabled-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let wasm_path = td.join("session-summary.wasm")?
@@ -2817,7 +2834,7 @@ fn build_re_enable_settings_mock_wasm() -> Vec<u8> {
 
 test "run_bot_plugin_worker SyncHostConfig before StartPlugin re-enables plugin and flushes PluginGlobalSettingsSaved" {
     let wasm_bytes = build_re_enable_settings_mock_wasm()
-    provide { std.sys.Host, std.tasks.PoolTasks, tc_wasm.WasmSys, http.Client.Stub(.empty()), tc_sqlite3.Sqlite3Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tc_wasm.WasmSys, http.Client.Stub(.empty()) } {
         let td = std.r#test.TempDir.with_prefix("tc-bpworker-reenable-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let wasm_path = td.join("session-summary.wasm")?
