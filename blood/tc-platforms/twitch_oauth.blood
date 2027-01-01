@@ -1,6 +1,6 @@
 namespace tc_platforms
 
-// Twitch OAuth 2.0 Device Code flow over OS-native tc_tls (TLS 1.2 + 1.3).
+// Twitch OAuth 2.0 Device Code flow over Blood's http.Client (via tc_tls.https_request).
 // Matches Go pkg/platform/twitch/oauth.go endpoints and default Client ID.
 
 pub const TWITCH_CLIENT_ID: str = "7i52sdpwfxk26fdt672bsoxcoaenno"
@@ -95,7 +95,7 @@ pub fn parse_validate_json(raw: str) -> Result<ValidatedTwitchUser, str> {
     .Ok(ValidatedTwitchUser { user_id: uid, login: login, client_id: cid })
 }
 
-pub fn start_device_code_flow(client_id: str, scopes: str) -> Result<DeviceCodeInfo, str> needs { tc_tls.TlsSys } {
+pub fn start_device_code_flow(client_id: str, scopes: str) -> Result<DeviceCodeInfo, str> needs { http.Client } {
     let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
     let body = "client_id=${form_encode(cid)}&scopes=${form_encode(scopes)}"
     let resp = tc_tls.https_request("POST", TWITCH_DEVICE_URL, "Content-Type: application/x-www-form-urlencoded\r\n", body, 8000)?
@@ -105,7 +105,7 @@ pub fn start_device_code_flow(client_id: str, scopes: str) -> Result<DeviceCodeI
     parse_device_code_json(resp.body)
 }
 
-pub fn poll_device_token(client_id: str, device_code: str) -> DevicePollResult needs { tc_tls.TlsSys } {
+pub fn poll_device_token(client_id: str, device_code: str) -> DevicePollResult needs { http.Client } {
     let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
     let body = "client_id=${form_encode(cid)}&device_code=${form_encode(device_code)}&grant_type=${form_encode("urn:ietf:params:oauth:grant-type:device_code")}"
     let resp = match (tc_tls.https_request("POST", TWITCH_TOKEN_URL, "Content-Type: application/x-www-form-urlencoded\r\n", body, 8000)) {
@@ -131,7 +131,7 @@ pub fn poll_device_token(client_id: str, device_code: str) -> DevicePollResult n
     .Denied("HTTP ${resp.status}: ${resp.body}")
 }
 
-pub fn refresh_oauth_token(client_id: str, refresh_token: str) -> Result<TwitchOAuthTokens, str> needs { tc_tls.TlsSys } {
+pub fn refresh_oauth_token(client_id: str, refresh_token: str) -> Result<TwitchOAuthTokens, str> needs { http.Client } {
     let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
     let body = "client_id=${form_encode(cid)}&grant_type=refresh_token&refresh_token=${form_encode(refresh_token)}"
     let resp = tc_tls.https_request("POST", TWITCH_TOKEN_URL, "Content-Type: application/x-www-form-urlencoded\r\n", body, 8000)?
@@ -141,7 +141,7 @@ pub fn refresh_oauth_token(client_id: str, refresh_token: str) -> Result<TwitchO
     parse_token_json(resp.body)
 }
 
-pub fn validate_oauth_token(access_token: str) -> Result<ValidatedTwitchUser, str> needs { tc_tls.TlsSys } {
+pub fn validate_oauth_token(access_token: str) -> Result<ValidatedTwitchUser, str> needs { http.Client } {
     let tok = access_token.trim()
     let clean = if (tok.starts_with("oauth:")) { tok[6..tok.len()].clone() } else { tok }
     let resp = tc_tls.https_request("GET", TWITCH_VALIDATE_URL, "Authorization: OAuth ${clean}\r\n", "", 8000)?
@@ -163,4 +163,70 @@ test "twitch oauth json parsers" {
     let v_json = "{\"user_id\":\"12345\",\"login\":\"mrpoundsign\",\"client_id\":\"cid\"}"
     let .Ok(vu) = parse_validate_json(v_json) else { assert false; return }
     assert vu.user_id == "12345" && vu.login == "mrpoundsign"
+}
+
+test "twitch oauth device flow, refresh, and validate work offline via http.Client.Stub" {
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+
+    let dev_json = "{\"device_code\":\"dc-9\",\"user_code\":\"WXYZ-1234\",\"verification_uri\":\"https://www.twitch.tv/activate\",\"expires_in\":1800,\"interval\":5}"
+    let tok_json = "{\"access_token\":\"at-live\",\"refresh_token\":\"rt-live\",\"expires_in\":14400}"
+    let val_json = "{\"user_id\":\"777\",\"login\":\"streamer\",\"client_id\":\"cid-test\"}"
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_DEVICE_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(dev_json))
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_TOKEN_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(tok_json))
+            http.StubRoute.ok(.Get, .Url { url: TWITCH_VALIDATE_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(val_json))
+        ]
+    }
+
+    provide { http.Client.Stub(move cfg) } {
+        let .Ok(dc) = start_device_code_flow("cid-test", "user:read:chat") else { assert false; return }
+        assert dc.device_code == "dc-9" && dc.user_code == "WXYZ-1234"
+
+        let poll = poll_device_token("cid-test", "dc-9")
+        assert (poll is .Authorized(t)) && t.access_token == "at-live" && t.refresh_token == "rt-live"
+
+        let .Ok(ref_tok) = refresh_oauth_token("cid-test", "rt-live") else { assert false; return }
+        assert ref_tok.access_token == "at-live"
+
+        let .Ok(val) = validate_oauth_token("oauth:at-live") else { assert false; return }
+        assert val.user_id == "777" && val.login == "streamer"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[3].headers.get("Authorization") == .Some("OAuth at-live")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    let pending_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_TOKEN_URL }, 400u16, ok_hdrs.clone(), std.bytes.of_str("{\"message\":\"authorization_pending\"}"))
+        ]
+    }
+    provide { http.Client.Stub(move pending_cfg) } {
+        assert poll_device_token("cid-test", "dc-9") == .Pending
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    let slow_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_TOKEN_URL }, 400u16, ok_hdrs.clone(), std.bytes.of_str("{\"message\":\"slow_down\"}"))
+        ]
+    }
+    provide { http.Client.Stub(move slow_cfg) } {
+        assert poll_device_token("cid-test", "dc-9") == .SlowDown
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    let exp_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_TOKEN_URL }, 400u16, ok_hdrs, std.bytes.of_str("{\"message\":\"invalid device code\"}"))
+        ]
+    }
+    provide { http.Client.Stub(move exp_cfg) } {
+        assert poll_device_token("cid-test", "dc-9") == .Expired
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
 }

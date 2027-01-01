@@ -1,24 +1,10 @@
 Package {
     name: "tc_tls"
     version: "0.1.0"
-    ffi: Ffi {
-        symbols: [
-            "tc_tls_connect"
-            "tc_tls_connect_checked"
-            "tc_tls_write"
-            "tc_tls_read"
-            "tc_tls_close"
-            "tc_tls_last_error"
-        ]
-        linux: Link {
-            c_sources: ["tls_bridge.c"]
-            libs: ["dl"]
-            c_flags: ["-O2", "-Wall"]
-        }
-        windows: Link {
-            c_sources: ["tls_bridge.c"]
-            libs: ["ws2_32", "secur32", "crypt32"]
-            c_flags: ["-O2", "-Wall", "-DSECURITY_WIN32"]
-        }
-    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "tc-core-utils", source: .Path { path: "../tc-core-utils" }, caps: [.Clock, .Fs] }
+    ]
 }

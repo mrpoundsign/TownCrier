@@ -3,7 +3,7 @@ namespace tc_platforms
 // Unified outbound chat and moderation HTTP request builders across Twitch Helix,
 // YouTube Data API v3, and Kick Public API v1.
 // Pure request builders allow 100% deterministic offline unit testing while
-// `execute_platform_request` runs them over OS-native TLS via tc_tls.
+// `execute_platform_request` runs them over http.Client via tc_tls.https_request.
 
 @derive(Eq, Show)
 pub struct PlatformHttpRequest {
@@ -342,7 +342,7 @@ pub fn build_kick_unban_req(
     })
 }
 
-pub fn execute_platform_request(req: PlatformHttpRequest, timeout_ms: i32) -> Result<tc_tls.HttpsResponse, str> needs { tc_tls.TlsSys } {
+pub fn execute_platform_request(req: PlatformHttpRequest, timeout_ms: i32) -> Result<tc_tls.HttpsResponse, str> needs { http.Client } {
     let to = if (timeout_ms <= 0) { 10000 } else { timeout_ms }
     tc_tls.https_request(req.method, req.url, req.headers, req.body, to)
 }
@@ -395,4 +395,38 @@ test "unified outbound chat and moderation builders for twitch, youtube, and kic
     assert kk_ban.body == "{\"broadcaster_user_id\":555,\"user_id\":888}"
     let .Ok(kk_unban) = build_kick_unban_req("kk-tok", 555, 888) else { assert false; return }
     assert kk_unban.method == "DELETE" && kk_unban.body == "{\"broadcaster_user_id\":555,\"user_id\":888}"
+}
+
+test "execute_platform_request dispatches outbound requests offline via http.Client.Stub" {
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: "${TWITCH_HELIX_BASE}/chat/messages" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("{\"data\":[{\"is_sent\":true}]}"))
+            http.StubRoute.ok(.Post, .Url { url: "${YOUTUBE_API_BASE}/liveChat/messages?part=snippet" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("{\"id\":\"yt-msg-1\"}"))
+            http.StubRoute.ok(.Post, .Url { url: "${KICK_PUBLIC_API_BASE}/chat" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("{\"data\":{\"is_sent\":true}}"))
+        ]
+    }
+
+    provide { http.Client.Stub(move cfg) } {
+        let .Ok(tw_req) = build_twitch_send_chat_req("cid1", "oauth:twtok", "10", "20", "hi twitch", "") else { assert false; return }
+        let .Ok(tw_resp) = execute_platform_request(tw_req, 5000) else { assert false; return }
+        assert tw_resp.status == 200 && tw_resp.body.contains("\"is_sent\":true")
+
+        let .Ok(yt_req) = build_youtube_insert_chat_message_req("yttok", "chat-1", "hi yt") else { assert false; return }
+        let .Ok(yt_resp) = execute_platform_request(yt_req, 0) else { assert false; return }
+        assert yt_resp.status == 200 && yt_resp.body.contains("yt-msg-1")
+
+        let .Ok(kk_req) = build_kick_send_chat_req("kktok", 555, "hi kick", "") else { assert false; return }
+        let .Ok(kk_resp) = execute_platform_request(kk_req, 5000) else { assert false; return }
+        assert kk_resp.status == 200 && kk_resp.body.contains("\"is_sent\":true")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer twtok")
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer yttok")
+        assert reqs[2].headers.get("Authorization") == .Some("Bearer kktok")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
 }

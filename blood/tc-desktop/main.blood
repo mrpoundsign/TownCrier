@@ -662,9 +662,10 @@ fn run_stt_smoke(remote_url: str, remote_bearer: str) -> u8 needs {
 }
 
 fn run_runtime_smoke(remote_url: str) -> u8 needs {
-    std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs,
+    std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs,
     std.sys.Clock, std.tasks.Tasks, http.Client, tc_sherpa.SherpaSys, tc_sherpa.WinAudioSys,
-    tc_secrets.SecretsSys, tc_tls.TlsSys, tc_proc.ProcSys,
+    tc_secrets.SecretsSys, tc_proc.ProcSys,
 } {
     let cmd_ch = std.sync.Channel.new<RuntimeCmd>(32)
     let cmd_tx = cmd_ch.sink()
@@ -931,7 +932,7 @@ fn save_shot_ppm(
 }
 
 fn run_twitch_smoke(channel: str) -> u8 needs {
-    std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, tc_tls.TlsSys,
+    std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, tc_tls12.Tls12Sys,
 } {
     smoke_print("TWITCH_SMOKE_START: channel=#${channel}")
     let stop_flag = std.sync.Atomic.new(false)
@@ -1073,11 +1074,11 @@ pub fn main() -> u8 {
         std.tasks.PoolTasks,
         tls.awslc.Sys,
         tls.awslc.Live,
+        tc_tls12.Tls12Sys,
         http.DnsLookup,
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
         tc_sherpa.SherpaSys,
         tc_sherpa.WinAudioSys,
-        tc_tls.TlsSys,
         tc_secrets.SecretsSys,
         tc_proc.ProcSys,
         tc_wasm.WasmSys,
@@ -1196,6 +1197,7 @@ pub fn main() -> u8 {
         let deepl_k = tc_secrets.get_secret(tc_secrets.KEY_DEEPL_API_KEY) ?? ""
         let google_k = tc_secrets.get_secret(tc_secrets.KEY_GOOGLE_API_KEY) ?? ""
         let libre_k = tc_secrets.get_secret(tc_secrets.KEY_LIBRE_API_KEY) ?? ""
+        let mymemory_k = tc_secrets.get_secret(tc_secrets.KEY_MYMEMORY_API_KEY) ?? ""
         let sb_pw = tc_secrets.get_secret(tc_secrets.KEY_SB_WS_PASSWORD) ?? ""
         let mroot = tc_models.default_models_root()
         let whisper_helper_bin = tc_stt.resolve_whisper_helper_path() ?? ""
@@ -1215,9 +1217,12 @@ pub fn main() -> u8 {
                 use_deepl: persisted.trans_use_deepl
                 use_google: persisted.trans_use_google
                 use_libre: persisted.trans_use_libre
+                use_mymemory: persisted.trans_use_mymemory
                 deepl_key: deepl_k.clone()
                 google_key: google_k.clone()
                 libre_key: libre_k.clone()
+                mymemory_email: persisted.trans_mymemory_email.clone()
+                mymemory_key: mymemory_k.clone()
             }
             trans_cache_path: "${data_base_dir()}/com.github.mrpoundsign.towncrier/trans-cache.json"
             models_root: mroot.clone()
@@ -1237,6 +1242,7 @@ pub fn main() -> u8 {
         s.deepl_api_key = deepl_k
         s.google_api_key = google_k
         s.libre_api_key = libre_k
+        s.mymemory_api_key = mymemory_k
         s.overlay_token = ws_auth_tok.clone()
         s.api_bearer_token = ws_auth_tok
         s.sb_ws_password = sb_pw
@@ -1485,30 +1491,32 @@ pub fn main() -> u8 {
                 std.sync.Sink.release(move d_ev)
             }
             let bp_task = fork {
-                let bp_ev = std.sync.Sink.share(ev_tx)
-                let bp_meta = std.sync.Sink.share(plugin_meta_tx)
-                let bp_srv = server_state.share()
-                let bp_evlog_tx = std.sync.Sink.share(evlog_rpc_tx)
-                let plugin_exports_dir = "${plugins_base_dir}/exports"
-                let plugin_settings_dir = "${plugins_base_dir}/settings"
-                run_bot_plugin_worker(
-                    plugins_base_dir.clone(),
-                    plugin_kv_db_path.clone(),
-                    init_cfg.events_db_path.clone(),
-                    plugin_exports_dir,
-                    plugin_settings_dir,
-                    init_plugin_host_cfg.clone(),
-                    bp_srv,
-                    bp_ch,
-                    move bp_evlog_tx,
-                    bp_ev,
-                    bp_meta,
-                    panic_flag,
-                    stop_flag,
-                )
-                std.sync.Shared.release_mutex(move bp_srv)
-                std.sync.Sink.release(move bp_meta)
-                std.sync.Sink.release(move bp_ev)
+                provide { http.Client.Live } {
+                    let bp_ev = std.sync.Sink.share(ev_tx)
+                    let bp_meta = std.sync.Sink.share(plugin_meta_tx)
+                    let bp_srv = server_state.share()
+                    let bp_evlog_tx = std.sync.Sink.share(evlog_rpc_tx)
+                    let plugin_exports_dir = "${plugins_base_dir}/exports"
+                    let plugin_settings_dir = "${plugins_base_dir}/settings"
+                    run_bot_plugin_worker(
+                        plugins_base_dir.clone(),
+                        plugin_kv_db_path.clone(),
+                        init_cfg.events_db_path.clone(),
+                        plugin_exports_dir,
+                        plugin_settings_dir,
+                        init_plugin_host_cfg.clone(),
+                        bp_srv,
+                        bp_ch,
+                        move bp_evlog_tx,
+                        bp_ev,
+                        bp_meta,
+                        panic_flag,
+                        stop_flag,
+                    )
+                    std.sync.Shared.release_mutex(move bp_srv)
+                    std.sync.Sink.release(move bp_meta)
+                    std.sync.Sink.release(move bp_ev)
+                }
             }
             let save_dlg_task = fork {
                 let sd_ev = std.sync.Sink.share(ev_tx)
@@ -1531,13 +1539,15 @@ pub fn main() -> u8 {
                 std.sync.Shared.release_mutex(move t_rbr)
             }
             let avatar_task = fork {
-                let av_s = avatar_store.share()
-                let av_ev = std.sync.Sink.share(ev_tx)
-                let tw_s = twitch_token_shared.share()
-                run_avatar_worker(avatar_cmd_ch, av_s, av_ev, tw_s, stop_flag)
-                std.sync.Shared.release_mutex(move tw_s)
-                std.sync.Sink.release(move av_ev)
-                std.sync.Shared.release_mutex(move av_s)
+                provide { http.Client.Live } {
+                    let av_s = avatar_store.share()
+                    let av_ev = std.sync.Sink.share(ev_tx)
+                    let tw_s = twitch_token_shared.share()
+                    run_avatar_worker(avatar_cmd_ch, av_s, av_ev, tw_s, stop_flag)
+                    std.sync.Shared.release_mutex(move tw_s)
+                    std.sync.Sink.release(move av_ev)
+                    std.sync.Shared.release_mutex(move av_s)
+                }
             }
             let srv_cfg_shared = std.sync.Shared.new_mutex((s.server_bind_host.clone(), s.server_port))
             let srv_stop_cur = std.sync.Atomic.new(false)

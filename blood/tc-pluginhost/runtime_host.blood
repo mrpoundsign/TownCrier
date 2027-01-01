@@ -1546,7 +1546,7 @@ pub fn WasmPluginSession.start_v1_with_kv(
     mut ctx: PluginHostContext,
     mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
-) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let inst = match (tc_wasm.WasmInstance.load(wasm_bytes, DEFAULT_WASM_MEMORY_MB, DEFAULT_WASM_FUEL_LIMIT)) {
         .Ok(i) => i
         .Err(e) => return .Err(tc_proto.APIError { code: .Internal, message: "load wasm failed: ${e}" })
@@ -1663,7 +1663,7 @@ pub fn WasmPluginSession.start_v1(
     host_app_version: str,
     mut ctx: PluginHostContext,
     now_ms: i64,
-) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<(WasmPluginSession, tc_proto.Manifest), tc_proto.APIError> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let no_kv: Option<PluginKvStore> = .None
     let res = WasmPluginSession.start_v1_with_kv(wasm_bytes, host_app_version, mut ctx, mut no_kv, now_ms)
     close_kv_opt_host(move no_kv)
@@ -1708,7 +1708,7 @@ pub fn WasmPluginSession.dispatch_v1_live(
     mut ctx: PluginHostContext,
     mut kv: PluginKvStore,
     now_ms: i64,
-) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
     let allow_priv = ctx.allow_private_http
     let wire = tc_proto.HostEnvelope.encode(env)
@@ -1743,7 +1743,7 @@ pub fn WasmPluginSession.dispatch_v1_with_kv(
     mut ctx: PluginHostContext,
     mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
-) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let cur_kv = std.mem.replace(mut kv_opt, .None)
     match (move cur_kv) {
         .Some(kv) => {
@@ -1773,7 +1773,7 @@ pub fn WasmPluginSession.dispatch_overlay_action_v1(
     mut ctx: PluginHostContext,
     mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
-) -> Result<str, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<str, str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let eff_schema = resolve_widget_schema(manifest, widget_id, schema)
     let smap = parse_values_json_to_settings_map(values_json, eff_schema.view_of())
     let env = tc_proto.HostEnvelope {
@@ -1811,7 +1811,7 @@ pub fn WasmPluginSession.dispatch_overlay_style_v1(
     mut ctx: PluginHostContext,
     mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
-) -> Result<(), str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<(), str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let eff_schema = resolve_widget_schema(manifest, widget_id, schema)
     let smap = parse_values_json_to_settings_map(values_json, eff_schema.view_of())
     let env = tc_proto.HostEnvelope {
@@ -1843,7 +1843,7 @@ pub fn WasmPluginSession.dispatch_get_overlay_asset_with_kv(
     mut ctx: PluginHostContext,
     mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
-) -> Result<tc_proto.GetOverlayAssetResponse, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<tc_proto.GetOverlayAssetResponse, str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let env = tc_proto.HostEnvelope {
         request_id: 10u64
         body: .GetOverlayAsset(tc_proto.GetOverlayAssetRequest { path: asset_path.clone() })
@@ -1882,7 +1882,7 @@ pub fn WasmPluginSession.dispatch_shutdown_with_kv(
     mut ctx: PluginHostContext,
     mut kv_opt: Option<PluginKvStore>,
     now_ms: i64,
-) -> Result<tc_proto.AckResponse, str> needs { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<tc_proto.AckResponse, str> needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
     let env = tc_proto.HostEnvelope { request_id: 99u64, body: .Shutdown }
     let penv = sess.dispatch_v1_with_kv(env, manifest, mut ctx, mut kv_opt, now_ms)?
     match (penv.body) {
@@ -2533,7 +2533,7 @@ test "WasmPluginSession end-to-end v1 lifecycle with tc_host_call Speak, SQLite 
     push_sec_rt(mut m, 11u8, dsv.view_of())
     let wasm_bytes = std.bytes.Bytes.into_vec(move m)
 
-    provide { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.MemFs } {
+    provide { tc_wasm.WasmSys, http.Client.Stub(.empty()), std.sys.MemFs } {
         let kv = PluginKvStore.open_memory()?
         defer { PluginKvStore.close(move kv) }
         let ctx = PluginHostContext.new()
@@ -3005,7 +3005,7 @@ test "WasmPluginSession start_v1_with_kv uses SQLite KV during Init and supports
     push_sec_rt(mut m, 11u8, dsv.view_of())
     let wasm_bytes = std.bytes.Bytes.into_vec(move m)
 
-    provide { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.MemFs } {
+    provide { tc_wasm.WasmSys, http.Client.Stub(.empty()), std.sys.MemFs } {
         let kv_opt: Option<PluginKvStore> = .Some(PluginKvStore.open_memory()?)
         let ctx = PluginHostContext.new()
         let .Ok((sess, manifest)) = WasmPluginSession.start_v1_with_kv(wasm_bytes.view_of(), "0.7.0", mut ctx, mut kv_opt, 1000i64) else {
@@ -3359,7 +3359,7 @@ test "WasmPluginSession drains WASI stderr into logs and error on trap and norma
     push_sec_rt(mut m, 11u8, dsv.view_of())
     let wasm_bytes = std.bytes.Bytes.into_vec(move m)
 
-    provide { tc_wasm.WasmSys, tc_tls.TlsSys, std.sys.MemFs } {
+    provide { tc_wasm.WasmSys, http.Client.Stub(.empty()), std.sys.MemFs } {
         let kv = PluginKvStore.open_memory()?
         defer { PluginKvStore.close(move kv) }
         let ctx = PluginHostContext.new()

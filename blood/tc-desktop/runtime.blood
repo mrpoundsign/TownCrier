@@ -44,9 +44,12 @@ pub enum RuntimeCmd {
         use_deepl: bool
         use_google: bool
         use_libre: bool
+        use_mymemory: bool
         deepl_key: str
         google_key: str
         libre_key: str
+        mymemory_email: str
+        mymemory_key: str
     }
     ProbeRemote { url: str, bearer: str }
     UpdateRemoteConfig { enabled: bool, url: str, bearer: str, local_enabled: bool }
@@ -533,9 +536,12 @@ pub struct TranslateProvidersConfig {
     pub use_deepl: bool = false
     pub use_google: bool = false
     pub use_libre: bool = false
+    pub use_mymemory: bool = true
     pub deepl_key: str = ""
     pub google_key: str = ""
     pub libre_key: str = ""
+    pub mymemory_email: str = ""
+    pub mymemory_key: str = ""
 }
 
 fn translate_via_configured_providers(
@@ -548,7 +554,7 @@ fn translate_via_configured_providers(
     mut rr_cursor: u64,
     mut cache: tc_translate.TwoTierTranslationCache,
     cache_path: str,
-) -> Result<(str, str), str> needs { http.Client, tc_tls.TlsSys, std.sys.Fs } {
+) -> Result<(str, str), str> needs { http.Client, std.sys.Fs } {
     let ck = tc_translate.TranslationCache.key(text, src_lang, target_lang)
     if (cache.get(ck) is .Some(cached)) {
         return .Ok((cached, "cache"))
@@ -559,6 +565,7 @@ fn translate_via_configured_providers(
     if (pcfg.use_deepl && !pcfg.deepl_key.trim().is_empty()) { providers.push("deepl") }
     if (pcfg.use_google && !pcfg.google_key.trim().is_empty()) { providers.push("google") }
     if (pcfg.use_libre && !pcfg.libre_url.trim().is_empty()) { providers.push("libre") }
+    if (pcfg.use_mymemory) { providers.push("mymemory") }
     if (providers.len() == 0) {
         return .Err("no translation provider enabled/configured")
     }
@@ -593,6 +600,7 @@ fn translate_via_configured_providers(
             "deepl" => tc_translate.translate_deepl(pcfg.deepl_key, text, target_lang)
             "google" => tc_translate.translate_google(pcfg.google_key, text, target_lang)
             "libre" => tc_translate.translate_libretranslate(pcfg.libre_url, pcfg.libre_key, text, target_lang)
+            "mymemory" => tc_translate.translate_mymemory(text, src_lang, target_lang, pcfg.mymemory_email, pcfg.mymemory_key)
             _ => .Err("unknown provider")
         }
         if (res is .Ok(tr_text)) {
@@ -1392,7 +1400,11 @@ pub fn run_tts_worker(
     remote_bearer_shared: std.sync.Shared<std.sync.Mutex<str>>,
     server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
     db_tx: std.sync.Sink<DbCmd>,
-) needs { http.Client, std.sys.Fs, std.sys.Clock, tc_sherpa.SherpaSys, tc_secrets.SecretsSys, tc_tls.TlsSys, tc_proc.ProcSys } {
+) needs {
+    http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks,
+    tc_sherpa.SherpaSys, tc_secrets.SecretsSys, tc_proc.ProcSys,
+} {
     let remote_enabled = init_cfg.remote_enabled
     let local_enabled = init_cfg.local_sherpa_enabled
     let remote_url: str = init_cfg.remote_url.clone()
@@ -1552,13 +1564,14 @@ pub fn run_tts_worker(
                     }
                     .UpdateTranslateProviders {
                         routing_idx, ollama_url, ollama_model, libre_url,
-                        use_lan, use_ollama, use_deepl, use_google, use_libre,
-                        deepl_key, google_key, libre_key,
+                        use_lan, use_ollama, use_deepl, use_google, use_libre, use_mymemory,
+                        deepl_key, google_key, libre_key, mymemory_email, mymemory_key,
                     } => {
                         trans_providers = TranslateProvidersConfig {
                             routing_idx: routing_idx, ollama_url: ollama_url.clone(), ollama_model: ollama_model.clone(), libre_url: libre_url.clone()
-                            use_lan: use_lan, use_ollama: use_ollama, use_deepl: use_deepl, use_google: use_google, use_libre: use_libre
+                            use_lan: use_lan, use_ollama: use_ollama, use_deepl: use_deepl, use_google: use_google, use_libre: use_libre, use_mymemory: use_mymemory
                             deepl_key: deepl_key.clone(), google_key: google_key.clone(), libre_key: libre_key.clone()
+                            mymemory_email: mymemory_email.clone(), mymemory_key: mymemory_key.clone()
                         }
                     }
                     .TestTranslate { text, source_lang, target_lang: tl } => {
@@ -1584,11 +1597,14 @@ pub fn run_tts_worker(
                     }
                     .DownloadSileroVad => {
                         push_ev(ev_tx, .ModelDownloadProgress { id: "silero_vad", status: "Downloading silero_vad.onnx...", done: false, ok: false })
-                        match (tc_models.download_silero_vad(models_root) { got, total =>
-                            if (total > 0) {
-                                push_ev(ev_tx, .ModelDownloadProgress { id: "silero_vad", status: "silero_vad.onnx: ${got / 1024} / ${total / 1024} KB", done: false, ok: false })
+                        let dl_res = provide { http.Client.Live } {
+                            tc_models.download_silero_vad(models_root) { got, total =>
+                                if (total > 0) {
+                                    push_ev(ev_tx, .ModelDownloadProgress { id: "silero_vad", status: "silero_vad.onnx: ${got / 1024} / ${total / 1024} KB", done: false, ok: false })
+                                }
                             }
-                        }) {
+                        }
+                        match (dl_res) {
                             .Ok(_) => {
                                 push_ev(ev_tx, .ModelDownloadProgress { id: "silero_vad", status: "silero_vad.onnx installed (SHA-256 verified)", done: true, ok: true })
                                 push_ev(ev_tx, scan_local_models_event(models_root, whisper_helper_path))
@@ -1598,11 +1614,14 @@ pub fn run_tts_worker(
                     }
                     .DownloadSttModel(fam) => {
                         push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "Downloading ${fam} (GGML)...", done: false, ok: false })
-                        match (tc_models.download_whisper_ggml(models_root, fam) { got, total =>
-                            let mb = got / 1048576u64
-                            let tmb = if (total > 0) { total / 1048576 } else { 0 }
-                            push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam}: ${mb} / ${tmb} MB", done: false, ok: false })
-                        }) {
+                        let dl_res = provide { http.Client.Live } {
+                            tc_models.download_whisper_ggml(models_root, fam) { got, total =>
+                                let mb = got / 1048576u64
+                                let tmb = if (total > 0) { total / 1048576 } else { 0 }
+                                push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam}: ${mb} / ${tmb} MB", done: false, ok: false })
+                            }
+                        }
+                        match (dl_res) {
                             .Ok(_) => {
                                 push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam} installed (SHA-256 verified)", done: true, ok: true })
                                 push_ev(ev_tx, scan_local_models_event(models_root, whisper_helper_path))
@@ -1612,11 +1631,14 @@ pub fn run_tts_worker(
                     }
                     .DownloadTtsModel(fam) => {
                         push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "Downloading ${fam}...", done: false, ok: false })
-                        match (tc_models.download_tts_family_with_sha256(models_root, fam, "") { got, total =>
-                            let mb = got / 1048576u64
-                            let tmb = if (total > 0) { total / 1048576 } else { 0 }
-                            push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam}: ${mb} / ${tmb} MB", done: false, ok: false })
-                        }) {
+                        let dl_res = provide { http.Client.Live } {
+                            tc_models.download_tts_family_with_sha256(models_root, fam, "") { got, total =>
+                                let mb = got / 1048576u64
+                                let tmb = if (total > 0) { total / 1048576 } else { 0 }
+                                push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam}: ${mb} / ${tmb} MB", done: false, ok: false })
+                            }
+                        }
+                        match (dl_res) {
                             .Ok(_) => {
                                 push_ev(ev_tx, .ModelDownloadProgress { id: fam.clone(), status: "${fam} installed!", done: true, ok: true })
                                 push_ev(ev_tx, scan_local_models_event(models_root, whisper_helper_path))

@@ -189,11 +189,11 @@ pub fn verify_catalog(raw: [u8]) -> Result<Vec<CuratedRelease>, str> {
 }
 
 /// Fetches and Ed25519-verifies the remote curated plugin catalog over HTTPS with per-hop SSRF validation.
-pub fn fetch_curated_catalog() -> Result<Vec<CuratedRelease>, str> needs { tc_tls.TlsSys } {
+pub fn fetch_curated_catalog() -> Result<Vec<CuratedRelease>, str> needs { http.Client } {
     fetch_curated_catalog_from(CURATED_CATALOG_URL, CURATED_CATALOG_PUBLIC_KEY_B64URL)
 }
 
-pub fn fetch_curated_catalog_from(url: str, pubkey_b64url: str) -> Result<Vec<CuratedRelease>, str> needs { tc_tls.TlsSys } {
+pub fn fetch_curated_catalog_from(url: str, pubkey_b64url: str) -> Result<Vec<CuratedRelease>, str> needs { http.Client } {
     let resp = tc_tls.https_get_bytes_checked(url, MAX_CATALOG_BYTES, 15000) { hop =>
         valid_https_url_no_creds(hop)
     }?
@@ -667,7 +667,7 @@ pub fn install_curated_live(
     release: CuratedRelease,
     approved_manual_path: str,
     on_pin_commit: TrustedNativePin -> Result<(), str>,
-) -> Result<(CuratedInstallResult, Option<TrustedNativePin>), str> needs { tc_tls.TlsSys, tc_wasm.WasmSys, std.sys.Fs } {
+) -> Result<(CuratedInstallResult, Option<TrustedNativePin>), str> needs { http.Client, tc_wasm.WasmSys, std.sys.Fs } {
     if (!release.matches_current_platform()) {
         return .Err("unsupported platform: ${release.platform}")
     }
@@ -978,5 +978,70 @@ test "curated WASM install probes manifest, rejects mismatched version, and inst
 
         assert uninstall_curated("/base", "com.ex.hi", true) == .Ok(true)
         assert !(std.sys.Fs.exists("/base/wasm/com.ex.hi.wasm") catch { _ => false })
+    }
+}
+
+test "fetch_curated_catalog_from verifies Ed25519 signature over Client.Stub and rejects SSRF/downgrade/creds redirects" {
+    let seed: [u8; 32] = [19u8; 32]
+    let valid_sha = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    let payload = "[{\"uuid\":\"com.example.stub\",\"name\":\"StubPlugin\",\"version\":\"2.1.0\",\"platform\":\"wasm\",\"url\":\"https://github.com/mrpoundsign/Stub/releases/download/v2.1.0/stub.wasm\",\"sha256\":\"${valid_sha}\",\"description\":\"Stubbed\",\"author\":\"mrpoundsign\"}]"
+    let (pub_b64, signed_bytes) = build_signed_catalog_json(seed, payload)
+
+    let ok_redir_hdrs = http.ClientHeaders.new()
+    ok_redir_hdrs.set("Location", "https://objects.githubusercontent.com/catalog.json") catch { _ => assert false }
+    let ssrf_redir_hdrs = http.ClientHeaders.new()
+    ssrf_redir_hdrs.set("Location", "https://127.0.0.1/evil.json") catch { _ => assert false }
+    let meta_redir_hdrs = http.ClientHeaders.new()
+    meta_redir_hdrs.set("Location", "https://169.254.169.254/latest/meta-data/") catch { _ => assert false }
+    let http_redir_hdrs = http.ClientHeaders.new()
+    http_redir_hdrs.set("Location", "http://objects.githubusercontent.com/catalog.json") catch { _ => assert false }
+    let creds_redir_hdrs = http.ClientHeaders.new()
+    creds_redir_hdrs.set("Location", "https://user:pass@objects.githubusercontent.com/catalog.json") catch { _ => assert false }
+    let json_hdrs = http.ClientHeaders.new()
+    json_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: "https://github.com/mrpoundsign/TownCrier-Plugins/releases/latest/download/catalog.json" }, 302u16, ok_redir_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://objects.githubusercontent.com/catalog.json" }, 200u16, json_hdrs.clone(), signed_bytes.clone())
+            http.StubRoute.ok(.Get, .Url { url: "https://github.com/bad-sig/catalog.json" }, 200u16, json_hdrs.clone(), std.bytes.of_str("{\"payload\":\"W10=\",\"signature\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"}"))
+            http.StubRoute.ok(.Get, .Url { url: "https://github.com/status-503/catalog.json" }, 503u16, http.ClientHeaders.new(), std.bytes.of_str("unavailable"))
+            http.StubRoute.ok(.Get, .Url { url: "https://github.com/redir-ssrf/catalog.json" }, 302u16, ssrf_redir_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://github.com/redir-meta/catalog.json" }, 302u16, meta_redir_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://github.com/redir-http/catalog.json" }, 302u16, http_redir_hdrs, [])
+            http.StubRoute.ok(.Get, .Url { url: "https://github.com/redir-creds/catalog.json" }, 302u16, creds_redir_hdrs, [])
+        ]
+    }
+
+    provide { http.Client.Stub(move cfg) } {
+        // 1. Valid HTTPS redirect + Ed25519 signature succeeds
+        let .Ok(entries) = fetch_curated_catalog_from(CURATED_CATALOG_URL, pub_b64) else {
+            assert false
+            return
+        }
+        assert entries.len() == 1u64
+        assert entries[0].uuid == "com.example.stub" && entries[0].version == "2.1.0"
+
+        // 2. Wrong verifying key or forged signature fails closed
+        assert fetch_curated_catalog_from("https://objects.githubusercontent.com/catalog.json", CURATED_CATALOG_PUBLIC_KEY_B64URL) is .Err(_)
+        assert fetch_curated_catalog_from("https://github.com/bad-sig/catalog.json", pub_b64) is .Err(_)
+
+        // 3. Non-200 HTTP status fails cleanly
+        assert fetch_curated_catalog_from("https://github.com/status-503/catalog.json", pub_b64) is .Err(_)
+
+        // 4. Redirect hops to loopback, metadata IP, HTTP downgrade, or embedded creds are rejected
+        assert fetch_curated_catalog_from("https://github.com/redir-ssrf/catalog.json", pub_b64) is .Err(_)
+        assert fetch_curated_catalog_from("https://github.com/redir-meta/catalog.json", pub_b64) is .Err(_)
+        assert fetch_curated_catalog_from("https://github.com/redir-http/catalog.json", pub_b64) is .Err(_)
+        assert fetch_curated_catalog_from("https://github.com/redir-creds/catalog.json", pub_b64) is .Err(_)
+
+        // 5. Disallowed initial URLs fail before issuing any HTTP request
+        let count_before = http.ClientStubCtrl.request_count()
+        assert fetch_curated_catalog_from("http://github.com/catalog.json", pub_b64) is .Err(_)
+        assert fetch_curated_catalog_from("https://user:pass@github.com/catalog.json", pub_b64) is .Err(_)
+        assert fetch_curated_catalog_from("https://127.0.0.1/catalog.json", pub_b64) is .Err(_)
+        assert fetch_curated_catalog_from("https://169.254.169.254/latest", pub_b64) is .Err(_)
+        assert http.ClientStubCtrl.request_count() == count_before
+        assert http.ClientStubCtrl.open_body_count() == 0u64
     }
 }

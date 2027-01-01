@@ -59,7 +59,7 @@ pub fn parse_helix_user_id(raw_json: str) -> Result<str, str> {
     .Ok(id)
 }
 
-pub fn helix_resolve_user_profile(client_id: str, token: str, login: str) -> Result<(str, str), str> needs { tc_tls.TlsSys } {
+pub fn helix_resolve_user_profile(client_id: str, token: str, login: str) -> Result<(str, str), str> needs { http.Client } {
     let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
     let clean = std.text.ascii_lower_str(login.trim())
     if (clean.starts_with("#")) { clean = clean[1..clean.len()].trim() }
@@ -73,21 +73,12 @@ pub fn helix_resolve_user_profile(client_id: str, token: str, login: str) -> Res
     parse_helix_user_profile(resp.body)
 }
 
-pub fn helix_resolve_user_id(client_id: str, token: str, login: str) -> Result<str, str> needs { tc_tls.TlsSys } {
-    let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
-    let clean = std.text.ascii_lower_str(login.trim())
-    if (clean.starts_with("#")) { clean = clean[1..clean.len()].trim() }
-    if (clean.starts_with("@")) { clean = clean[1..clean.len()].trim() }
-    let url = "${TWITCH_HELIX_BASE}/users?login=${clean}"
-    let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\n"
-    let resp = tc_tls.https_request("GET", url, hdrs, "", 8000)?
-    if (resp.status < 200 || resp.status >= 300) {
-        return .Err("Helix users HTTP ${resp.status}")
-    }
-    parse_helix_user_id(resp.body)
+pub fn helix_resolve_user_id(client_id: str, token: str, login: str) -> Result<str, str> needs { http.Client } {
+    let (id, _img) = helix_resolve_user_profile(client_id, token, login)?
+    .Ok(id)
 }
 
-pub fn helix_send_chat(client_id: str, token: str, broadcaster_id: str, sender_id: str, message: str) -> Result<(), str> needs { tc_tls.TlsSys } {
+pub fn helix_send_chat(client_id: str, token: str, broadcaster_id: str, sender_id: str, message: str) -> Result<(), str> needs { http.Client } {
     let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
     let body = build_helix_chat_body(broadcaster_id, sender_id, message)
     let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
@@ -98,7 +89,7 @@ pub fn helix_send_chat(client_id: str, token: str, broadcaster_id: str, sender_i
     .Ok(())
 }
 
-pub fn helix_delete_message(client_id: str, token: str, broadcaster_id: str, moderator_id: str, message_id: str) -> Result<(), str> needs { tc_tls.TlsSys } {
+pub fn helix_delete_message(client_id: str, token: str, broadcaster_id: str, moderator_id: str, message_id: str) -> Result<(), str> needs { http.Client } {
     let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
     let url = "${TWITCH_HELIX_BASE}/moderation/chat?broadcaster_id=${broadcaster_id}&moderator_id=${moderator_id}&message_id=${message_id}"
     let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\n"
@@ -117,7 +108,7 @@ pub fn helix_ban_or_timeout(
     target_user_id: str,
     duration_sec: i64,
     reason: str,
-) -> Result<(), str> needs { tc_tls.TlsSys } {
+) -> Result<(), str> needs { http.Client } {
     let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
     let url = "${TWITCH_HELIX_BASE}/moderation/bans?broadcaster_id=${broadcaster_id}&moderator_id=${moderator_id}"
     let body = build_helix_ban_body(target_user_id, duration_sec, reason)
@@ -161,7 +152,7 @@ pub fn parse_twitch_gql_avatar_profile(raw_json: str) -> Result<(str, str), str>
 
 /// Resolves a Twitch user's `(id, profile_image_url)` anonymously via Twitch's public GQL endpoint
 /// (`https://gql.twitch.tv/gql`) when no Twitch OAuth token is configured.
-pub fn twitch_gql_resolve_avatar(login: str) -> Result<(str, str), str> needs { tc_tls.TlsSys } {
+pub fn twitch_gql_resolve_avatar(login: str) -> Result<(str, str), str> needs { http.Client } {
     let clean = std.text.ascii_lower_str(login.trim())
     while (clean.starts_with("@") || clean.starts_with("#")) {
         clean = clean[1..clean.len()].trim()
@@ -180,7 +171,7 @@ pub fn twitch_gql_resolve_avatar(login: str) -> Result<(str, str), str> needs { 
 
 /// Resolves a Twitch user's avatar URL via Helix when `oauth_token` is present,
 /// automatically falling back to anonymous GQL lookup when no token is configured (or Helix fails).
-pub fn resolve_twitch_avatar_url(client_id: str, oauth_token: str, login: str) -> str needs { tc_tls.TlsSys } {
+pub fn resolve_twitch_avatar_url(client_id: str, oauth_token: str, login: str) -> str needs { http.Client } {
     if (!oauth_token.trim().is_empty()) {
         if (helix_resolve_user_profile(client_id, oauth_token, login) is .Ok((_id, img))) {
             if (!img.trim().is_empty()) {
@@ -201,7 +192,7 @@ pub fn helix_send_announcement(
     moderator_id: str,
     message: str,
     color: str,
-) -> Result<(), str> needs { tc_tls.TlsSys } {
+) -> Result<(), str> needs { http.Client } {
     let req = build_twitch_announcement_req(client_id, token, broadcaster_id, moderator_id, message, color)?
     let resp = execute_platform_request(req, 8000)?
     if (resp.status != 204 && resp.status != 200) {
@@ -216,7 +207,7 @@ pub fn helix_resolve_automod_message(
     user_id: str,
     msg_id: str,
     action: str,
-) -> Result<(), str> needs { tc_tls.TlsSys } {
+) -> Result<(), str> needs { http.Client } {
     let req = build_twitch_automod_resolve_req(client_id, token, user_id, msg_id, action)?
     let resp = execute_platform_request(req, 8000)?
     if (resp.status != 204 && resp.status != 200) {
@@ -241,4 +232,48 @@ test "twitch helix builders and user parser" {
     let gql_ok = "{\"data\":{\"user\":{\"id\":\"9001\",\"login\":\"mrpoundsign\",\"displayName\":\"MrPoundsign\",\"profileImageURL\":\"https://static-cdn.jtvnw.net/jtv_user_pictures/9001-70x70.png\"}}}"
     assert parse_twitch_gql_avatar_profile(gql_ok) == .Ok(("9001", "https://static-cdn.jtvnw.net/jtv_user_pictures/9001-70x70.png"))
     assert parse_twitch_gql_avatar_profile("{\"data\":{\"user\":null}}").is_err()
+}
+
+test "twitch helix and gql rest helpers work offline via http.Client.Stub" {
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+
+    let helix_user_json = "{\"data\":[{\"id\":\"42\",\"login\":\"alice\",\"profile_image_url\":\"https://static-cdn.jtvnw.net/alice.png\"}]}"
+    let gql_json = "{\"data\":{\"user\":{\"id\":\"9001\",\"login\":\"anonuser\",\"profileImageURL\":\"https://static-cdn.jtvnw.net/anon.png\"}}}"
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Get, .Url { url: "${TWITCH_HELIX_BASE}/users?login=alice" }, 200u16, ok_hdrs.clone(), std.bytes.of_str(helix_user_json))
+            http.StubRoute.ok(.Get, .Url { url: "${TWITCH_HELIX_BASE}/users?login=fallback" }, 401u16, ok_hdrs.clone(), std.bytes.of_str("{\"error\":\"Unauthorized\"}"))
+            http.StubRoute.ok(.Post, .Url { url: TWITCH_GQL_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(gql_json))
+            http.StubRoute.ok(.Post, .Url { url: "${TWITCH_HELIX_BASE}/chat/messages" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("{\"data\":[]}"))
+            http.StubRoute.ok(.Delete, .Url { url: "${TWITCH_HELIX_BASE}/moderation/chat?broadcaster_id=10&moderator_id=20&message_id=m1" }, 204u16, http.ClientHeaders.new(), [])
+            http.StubRoute.ok(.Post, .Url { url: "${TWITCH_HELIX_BASE}/moderation/bans?broadcaster_id=10&moderator_id=20" }, 200u16, ok_hdrs.clone(), std.bytes.of_str("{\"data\":[]}"))
+            http.StubRoute.ok(.Post, .Url { url: "${TWITCH_HELIX_BASE}/chat/announcements?broadcaster_id=10&moderator_id=20" }, 204u16, http.ClientHeaders.new(), [])
+            http.StubRoute.ok(.Post, .Url { url: "${TWITCH_HELIX_BASE}/moderation/automod/message" }, 204u16, http.ClientHeaders.new(), [])
+        ]
+    }
+
+    provide { http.Client.Stub(move cfg) } {
+        assert helix_resolve_user_profile("cid1", "oauth:tok1", "@Alice") == .Ok(("42", "https://static-cdn.jtvnw.net/alice.png"))
+        assert helix_resolve_user_id("cid1", "tok1", "#alice") == .Ok("42")
+        assert twitch_gql_resolve_avatar("@AnonUser") == .Ok(("9001", "https://static-cdn.jtvnw.net/anon.png"))
+        // OAuth token present -> Helix; Helix 401 -> anonymous GQL fallback
+        assert resolve_twitch_avatar_url("cid1", "tok1", "alice") == "https://static-cdn.jtvnw.net/alice.png"
+        assert resolve_twitch_avatar_url("cid1", "badtok", "fallback") == "https://static-cdn.jtvnw.net/anon.png"
+        assert resolve_twitch_avatar_url("cid1", "", "anonuser") == "https://static-cdn.jtvnw.net/anon.png"
+
+        assert helix_send_chat("cid1", "tok1", "10", "20", "hello chat") is .Ok(())
+        assert helix_delete_message("cid1", "tok1", "10", "20", "m1") is .Ok(())
+        assert helix_ban_or_timeout("cid1", "tok1", "10", "20", "99", 60, "spam") is .Ok(())
+        assert helix_send_announcement("cid1", "tok1", "10", "20", "Going live!", "blue") is .Ok(())
+        assert helix_resolve_automod_message("cid1", "tok1", "20", "am-1", "allow") is .Ok(())
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 12u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer tok1")
+        assert reqs[0].headers.get("Client-Id") == .Some("cid1")
+        assert reqs[2].headers.get("Client-ID") == .Some(TWITCH_PUBLIC_CLIENT_ID)
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
 }

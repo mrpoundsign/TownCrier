@@ -5,6 +5,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tc-chat", source: .Path { path: "../tc-chat" } }
-        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, allow_ffi: true }
+        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tc-tls12", source: .Path { path: "../tc-tls12" }, allow_ffi: true }
     ]
 }

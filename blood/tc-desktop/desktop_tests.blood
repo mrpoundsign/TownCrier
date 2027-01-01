@@ -828,3 +828,146 @@ test "plugin UI dropdown state toggles, reports open, and clears across all dism
     close_all_dds(mut s)
     assert s.plugin_ui_dd_open.is_empty()
 }
+
+test "translate_via_configured_providers dispatches mymemory via http.Client.Stub with priority failover and cache" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        http.ClientStubCtrl.on_get(
+            "/get",
+            200,
+            "{\"responseData\":{\"translatedText\":\"Good game!\"},\"responseStatus\":200,\"quotaFinished\":false}",
+        )
+        let pcfg = TranslateProvidersConfig {
+            use_lan: false
+            use_mymemory: true
+            mymemory_email: "streamer@example.com"
+            mymemory_key: "mm-key-42"
+        }
+        let rr: u64 = 0u64
+        let cache = tc_translate.TwoTierTranslationCache.new(32)
+
+        // Zero-setup MyMemory dispatch
+        let res1 = translate_via_configured_providers("Buena partida", "es", "en", "", "", pcfg, mut rr, mut cache, "")
+        assert res1 == .Ok(("Good game!", "mymemory"))
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].url.starts_with("https://api.mymemory.translated.net/get?")
+        assert reqs[0].url.contains("de=streamer%40example.com")
+        assert reqs[0].url.contains("key=mm-key-42")
+
+        // Second identical lookup hits cache without another HTTP call
+        let res_cached = translate_via_configured_providers("Buena partida", "es", "en", "", "", pcfg, mut rr, mut cache, "")
+        assert res_cached == .Ok(("Good game!", "cache"))
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Priority mode: DeepL wins when enabled & healthy; falls back to MyMemory when DeepL fails
+        http.ClientStubCtrl.on(
+            .Post,
+            .Url { url: "https://api-free.deepl.com/v2/translate" },
+            200,
+            "{\"translations\":[{\"text\":\"Nice play!\"}]}",
+        )
+        let pcfg_prio = TranslateProvidersConfig {
+            use_lan: false
+            use_deepl: true
+            deepl_key: "test-key:fx"
+            use_mymemory: true
+        }
+        let res_dl = translate_via_configured_providers("Buen juego", "es", "en", "", "", pcfg_prio, mut rr, mut cache, "")
+        assert res_dl == .Ok(("Nice play!", "deepl"))
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v2/translate", 456, "quota exceeded")
+        http.ClientStubCtrl.on_get(
+            "/get",
+            200,
+            "{\"responseData\":{\"translatedText\":\"Hello chat!\"},\"responseStatus\":200,\"quotaFinished\":false}",
+        )
+        let res_fb = translate_via_configured_providers("Hola chat", "es", "en", "", "", pcfg_prio, mut rr, mut cache, "")
+        assert res_fb == .Ok(("Hello chat!", "mymemory"))
+
+        // Disabling MyMemory when no other provider is configured fails cleanly
+        let pcfg_off = TranslateProvidersConfig { use_lan: false, use_mymemory: false }
+        let res_off = translate_via_configured_providers("Gracias", "es", "en", "", "", pcfg_off, mut rr, mut cache, "")
+        assert res_off == .Err("no translation provider enabled/configured")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "mymemory desktop state messages, persistence defaults, keyring secret isolation, and search keywords" {
+    assert settings_section_matches_query(.Translation, "mymemory")
+
+    // Existing blood-config.json without MyMemory keys decodes with trans_use_mymemory=true
+    let legacy_cfg = std.json.decode<DesktopPersistedConfig>("{}")?
+    assert legacy_cfg.trans_use_mymemory && legacy_cfg.trans_mymemory_email.is_empty()
+
+    let s = DesktopState.live_init(legacy_cfg, [], [], [], [])
+    s.is_live = true
+    assert s.trans_use_mymemory && s.trans_mymemory_email.is_empty() && s.mymemory_api_key.is_empty()
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // ToggleTransUseMyMemory updates state, marks dirty, and emits UpdateTranslateProviders
+    s.pending_cmds.clear()
+    s.config_dirty = false
+    apply_msg(mut s, .ToggleTransUseMyMemory, mut cmds)
+    assert !s.trans_use_mymemory && s.config_dirty
+    let saw_toggle = false
+    for c in s.pending_cmds {
+        if (c is .UpdateTranslateProviders { use_mymemory: false, .. }) { saw_toggle = true }
+    }
+    assert saw_toggle
+
+    // SetTransMyMemoryEmail updates state, marks dirty, and emits UpdateTranslateProviders
+    s.pending_cmds.clear()
+    s.config_dirty = false
+    apply_msg(mut s, .SetTransMyMemoryEmail("me@example.com"), mut cmds)
+    assert s.trans_mymemory_email == "me@example.com" && s.config_dirty
+    let saw_email = false
+    for c in s.pending_cmds {
+        if (c is .UpdateTranslateProviders { mymemory_email, .. } && mymemory_email == "me@example.com") {
+            saw_email = true
+        }
+    }
+    assert saw_email
+
+    // SetMyMemoryApiKey updates state, reveals input, saves to OS keyring, and emits UpdateTranslateProviders
+    s.pending_cmds.clear()
+    apply_msg(mut s, .SetMyMemoryApiKey("secret-mm-key"), mut cmds)
+    assert s.mymemory_api_key == "secret-mm-key" && s.reveal_mymemory_key
+    let saw_save_secret = false
+    let saw_key_provider = false
+    for c in s.pending_cmds {
+        if (c is .SaveSecret { key, value } && key == tc_secrets.KEY_MYMEMORY_API_KEY && value == "secret-mm-key") {
+            saw_save_secret = true
+        }
+        if (c is .UpdateTranslateProviders { mymemory_key, .. } && mymemory_key == "secret-mm-key") {
+            saw_key_provider = true
+        }
+    }
+    assert saw_save_secret && saw_key_provider
+
+    // ToggleRevealMyMemoryKey flips visibility
+    apply_msg(mut s, .ToggleRevealMyMemoryKey, mut cmds)
+    assert !s.reveal_mymemory_key
+
+    // build_persisted_cfg keeps toggle & email but never leaks mymemory_api_key into JSON
+    let persisted = build_persisted_cfg(s)
+    assert !persisted.trans_use_mymemory && persisted.trans_mymemory_email == "me@example.com"
+    let encoded = std.json.encode(persisted)
+    assert !encoded.contains("secret-mm-key")
+
+    // ClearMyMemoryApiKey resets state and clears keyring secret
+    s.pending_cmds.clear()
+    apply_msg(mut s, .ClearMyMemoryApiKey, mut cmds)
+    assert s.mymemory_api_key.is_empty() && !s.reveal_mymemory_key
+    let saw_clear_secret = false
+    let saw_clear_provider = false
+    for c in s.pending_cmds {
+        if (c is .SaveSecret { key, value } && key == tc_secrets.KEY_MYMEMORY_API_KEY && value.is_empty()) {
+            saw_clear_secret = true
+        }
+        if (c is .UpdateTranslateProviders { mymemory_key, .. } && mymemory_key.is_empty()) {
+            saw_clear_provider = true
+        }
+    }
+    assert saw_clear_secret && saw_clear_provider
+}

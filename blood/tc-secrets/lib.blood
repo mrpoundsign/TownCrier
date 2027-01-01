@@ -19,6 +19,7 @@ pub const KEY_REMOTE_BEARER: str = "remote_bearer"
 pub const KEY_DEEPL_API_KEY: str = "deepl_api_key"
 pub const KEY_GOOGLE_API_KEY: str = "google_api_key"
 pub const KEY_LIBRE_API_KEY: str = "libre_api_key"
+pub const KEY_MYMEMORY_API_KEY: str = "mymemory_api_key"
 pub const KEY_API_BEARER: str = "api_bearer_token"
 pub const KEY_WEBSOCKET_AUTH_TOKEN: str = "websocket_auth_token"
 pub const KEY_SB_WS_PASSWORD: str = "sb_ws_password"
@@ -192,4 +193,7 @@ test "MemorySecretStore works cleanly without FFI" {
     assert store.set("k2", "v2")
     assert store.delete("k2")
     assert store.get("k2") is .None
+    assert KEY_MYMEMORY_API_KEY == "mymemory_api_key"
+    assert store.set(KEY_MYMEMORY_API_KEY, "mm-secret")
+    assert store.get(KEY_MYMEMORY_API_KEY) == .Some("mm-secret")
 }

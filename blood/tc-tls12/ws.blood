@@ -1,6 +1,8 @@
-namespace tc_tls
+namespace tc_tls12
 
-// RFC 6455 WebSocket client directly over OS-native TlsStream (TLS 1.2 + 1.3):
+// RFC 6455 WebSocket client directly over OS-native Tls12Stream (TLS 1.2 + 1.3).
+// Exists solely for TLS 1.2-only WebSocket chat endpoints (`ws-us2.pusher.com:443`)
+// until upstream Blood `tls.awslc` adds TLS 1.2 support.
 // - Linux: OpenSSL 3 (libssl.so.3) with system CA + hostname verification.
 // - Windows: Schannel (secur32 + crypt32 + ws2_32) with Windows CertStore verification.
 // Includes pure-Blood SHA-1 (RFC 3174) and Base64 for Sec-WebSocket-Accept validation.
@@ -16,7 +18,7 @@ fn add32(a: u32, b: u32) -> u32 {
 }
 
 @overflow(wrap)
-pub fn sha1(data: [u8]) -> [u8; 20] {
+priv fn sha1(data: [u8]) -> [u8; 20] {
     let h0: u32 = 0x67452301u32
     let h1: u32 = 0xEFCDAB89u32
     let h2: u32 = 0x98BADCFEu32
@@ -90,7 +92,7 @@ pub fn sha1(data: [u8]) -> [u8; 20] {
     ]
 }
 
-pub fn ws_base64_encode(data: [u8]) -> str {
+priv fn ws_base64_encode(data: [u8]) -> str {
     let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     let out = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
     let i: u64 = 0
@@ -117,13 +119,13 @@ pub fn ws_base64_encode(data: [u8]) -> str {
     out.to_str() ?? ""
 }
 
-pub fn ws_accept_key(client_key: str) -> str {
+priv fn ws_accept_key(client_key: str) -> str {
     let combined = "${client_key.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     let h = sha1(std.bytes.of_str(combined).view_of())
     ws_base64_encode(h[0..20])
 }
 
-pub fn parse_wss_url(url: str) -> Result<(str, u16, str), str> {
+priv fn parse_wss_url(url: str) -> Result<(str, u16, str), str> {
     let trimmed = url.trim()
     let is_wss = trimmed.starts_with("wss://")
     let is_https = trimmed.starts_with("https://")
@@ -132,7 +134,7 @@ pub fn parse_wss_url(url: str) -> Result<(str, u16, str), str> {
     }
     let prefix_len: u64 = if (is_wss) { 6u64 } else { 8u64 }
     let rest = trimmed[prefix_len..trimmed.len()].clone()
-    let path_idx_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { _ => .None }
+    let path_idx_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
     let (host_port, path) = match (path_idx_opt) {
         .Some(pi) => (rest[0..pi].clone(), rest[pi..rest.len()].clone())
         .None => (rest, "/")
@@ -140,7 +142,7 @@ pub fn parse_wss_url(url: str) -> Result<(str, u16, str), str> {
     if (host_port.is_empty()) {
         return .Err("empty host in wss:// URL")
     }
-    let colon_opt: Option<u64> = try { .Some(host_port.find(":")?) } catch { _ => .None }
+    let colon_opt: Option<u64> = try { .Some(host_port.find(":")?) } catch { NotFound { .. } => .None }
     match (colon_opt) {
         .Some(ci) => {
             let h = host_port[0..ci].clone()
@@ -155,7 +157,7 @@ pub fn parse_wss_url(url: str) -> Result<(str, u16, str), str> {
     }
 }
 
-pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask: [u8; 4]) -> Vec<u8> {
+priv fn encode_ws_client_frame(opcode: u8, payload: [u8], mask: [u8; 4]) -> Vec<u8> {
     let n = payload.len()
     let b = std.bytes.Bytes.with_capacity(n + 14u64)
     b.push_byte(0x80u8 | (opcode & 0x0Fu8))
@@ -179,7 +181,7 @@ pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask: [u8; 4]) -> Vec<u
 }
 
 @derive(Eq, Show)
-pub enum TlsWsEvent {
+pub enum Tls12WsEvent {
     Text(str)
     Binary(Vec<u8>)
     Ping(Vec<u8>)
@@ -189,7 +191,7 @@ pub enum TlsWsEvent {
     Error(str)
 }
 
-pub struct RawWsFrame {
+priv struct RawWsFrame {
     pub fin: bool
     pub opcode: u8
     pub payload: Vec<u8>
@@ -197,7 +199,7 @@ pub struct RawWsFrame {
 }
 
 // Attempts to parse a single RFC 6455 frame (server->client unmasked or masked) from `buf`.
-pub fn try_decode_ws_frame(buf: [u8]) -> Option<RawWsFrame> {
+priv fn try_decode_ws_frame(buf: [u8]) -> Option<RawWsFrame> {
     let n = buf.len()
     if (n < 2u64) { return .None }
     let b0 = buf[0]
@@ -274,17 +276,17 @@ fn make_mask_4(seq: u64) -> [u8; 4] {
     [h[0], h[1], h[2], h[3]]
 }
 
-pub struct TlsWsClient {
-    priv stream: TlsStream
+pub struct Tls12WsClient {
+    priv stream: Tls12Stream
     priv rx_buf: Vec<u8>
     priv frag_buf: Vec<u8>
     priv frag_opcode: u8
     priv mask_seq: u64
 }
 
-pub fn TlsWsClient.connect(url: str, extra_headers: [(str, str)], timeout_ms: i32) -> Result<TlsWsClient, str> needs { TlsSys, std.sys.Clock } {
+pub fn Tls12WsClient.connect(url: str, extra_headers: [(str, str)], timeout_ms: i32) -> Result<Tls12WsClient, str> needs { Tls12Sys, std.sys.Clock } {
     let (host, port, path) = parse_wss_url(url)?
-    let stream = TlsStream.connect(host, port, timeout_ms)?
+    let stream = Tls12Stream.connect(host, port, timeout_ms)?
     let nonce_seed = "tc-ws-${std.sys.Clock.now()}-${host}:${port}${path}"
     let h = sha1(std.bytes.of_str(nonce_seed).view_of())
     let client_key = ws_base64_encode(h[0..16])
@@ -336,23 +338,23 @@ pub fn TlsWsClient.connect(url: str, extra_headers: [(str, str)], timeout_ms: i3
         stream.close()
         return .Err("ws upgrade rejected: ${first}")
     }
-    let accept_ok = false
-    for li in 1..lines.len() {
+    let accept_ok = for li in 1..lines.len() {
         let low = std.text.ascii_lower_str(lines[li])
         if (low.starts_with("sec-websocket-accept:")) {
             let val = lines[li][21..lines[li].len()].trim()
             if (val == expected_accept) {
-                accept_ok = true
-                break
+                break true
             }
         }
+    } else {
+        false
     }
     if (!accept_ok) {
         stream.close()
         return .Err("ws Sec-WebSocket-Accept mismatch")
     }
     let leftover = drop_prefix_bytes(hdr_buf.view_of(), he + 4u64)
-    .Ok(TlsWsClient {
+    .Ok(Tls12WsClient {
         stream: stream
         rx_buf: leftover
         frag_buf: []
@@ -361,33 +363,29 @@ pub fn TlsWsClient.connect(url: str, extra_headers: [(str, str)], timeout_ms: i3
     })
 }
 
-pub fn TlsWsClient.send_frame(mut ws: TlsWsClient, opcode: u8, payload: [u8]) -> bool needs { TlsSys } {
+priv fn Tls12WsClient.send_frame(mut ws: Tls12WsClient, opcode: u8, payload: [u8]) -> bool needs { Tls12Sys } {
     ws.mask_seq += 1u64
     let mask = make_mask_4(ws.mask_seq)
     let frame = encode_ws_client_frame(opcode, payload, mask)
     ws.stream.write_bytes(frame.view_of())
 }
 
-pub fn TlsWsClient.send_text(mut ws: TlsWsClient, text: str) -> bool needs { TlsSys } {
+pub fn Tls12WsClient.send_text(mut ws: Tls12WsClient, text: str) -> bool needs { Tls12Sys } {
     let b = std.bytes.of_str(text)
     ws.send_frame(0x01u8, b.view_of())
 }
 
-pub fn TlsWsClient.send_pong(mut ws: TlsWsClient, data: [u8]) -> bool needs { TlsSys } {
+priv fn Tls12WsClient.send_pong(mut ws: Tls12WsClient, data: [u8]) -> bool needs { Tls12Sys } {
     ws.send_frame(0x0Au8, data)
 }
 
-pub fn TlsWsClient.send_ping(mut ws: TlsWsClient, data: [u8]) -> bool needs { TlsSys } {
-    ws.send_frame(0x09u8, data)
-}
-
-pub fn TlsWsClient.close(mut ws: TlsWsClient) needs { TlsSys } {
+pub fn Tls12WsClient.close(mut ws: Tls12WsClient) needs { Tls12Sys } {
     let empty: Vec<u8> = []
     let _ = ws.send_frame(0x08u8, empty.view_of())
     ws.stream.close()
 }
 
-pub fn TlsWsClient.recv(mut ws: TlsWsClient, timeout_ms: i32) -> TlsWsEvent needs { TlsSys } {
+pub fn Tls12WsClient.recv(mut ws: Tls12WsClient, timeout_ms: i32) -> Tls12WsEvent needs { Tls12Sys } {
     let tmp: Vec<u8> = Vec.filled(8192u64, 0u8)
     for _ in 0..64 {
         if (try_decode_ws_frame(ws.rx_buf.view_of()) is .Some(fr)) {
@@ -455,8 +453,8 @@ test "sha1 rfc 3174 and rfc 6455 accept key vectors" {
 }
 
 test "ws url parser and client frame encode/decode round trip" {
-    let .Ok((h, p, path)) = parse_wss_url("wss://eventsub.wss.twitch.tv/ws?keepalive=10") else { assert false; return }
-    assert h == "eventsub.wss.twitch.tv" && p == 443u16 && path == "/ws?keepalive=10"
+    let .Ok((h, p, path)) = parse_wss_url("wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7") else { assert false; return }
+    assert h == "ws-us2.pusher.com" && p == 443u16 && path == "/app/34bf7a0ff419a2a775b9?protocol=7"
     let .Ok((h2, p2, path2)) = parse_wss_url("wss://example.com:8443/chat") else { assert false; return }
     assert h2 == "example.com" && p2 == 8443u16 && path2 == "/chat"
 

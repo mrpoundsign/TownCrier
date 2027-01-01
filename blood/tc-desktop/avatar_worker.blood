@@ -21,7 +21,7 @@ pub fn run_avatar_worker(
     ev_tx: std.sync.Sink<BackendEvent>,
     twitch_token_shared: std.sync.Shared<std.sync.Mutex<str>>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Fs, std.sys.Clock, http.Client, tc_tls.TlsSys } {
+) needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let init_now = (std.time.wall_ns() / 1_000_000_000)
     let init_stats = std.sync.Shared.with_mutex(avatar_store) { mut avs =>
         let _ = avs.prune(init_now)

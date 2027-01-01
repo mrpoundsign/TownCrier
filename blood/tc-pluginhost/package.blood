@@ -6,8 +6,9 @@ Package {
         Dep { name: "tc-config", source: .Path { path: "../tc-config" } }
         Dep { name: "tc-core-utils", source: .Path { path: "../tc-core-utils" }, caps: [.Clock, .Fs] }
         Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-proc", source: .Path { path: "../tc-proc" }, allow_ffi: true }
-        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, allow_ffi: true }
+        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-wasm", source: .Path { path: "../tc-wasm" }, allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "zip", source: .Blood }

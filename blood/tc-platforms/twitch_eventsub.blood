@@ -1,6 +1,6 @@
 namespace tc_platforms
 
-// Twitch EventSub WebSocket client over OS-native tc_tls (TLS 1.2 + 1.3):
+// Twitch EventSub WebSocket client over Blood's http.WsConn (TLS 1.3 + system CA roots):
 //   wss://eventsub.wss.twitch.tv/ws
 // Handles session_welcome, keepalive timeout, session_reconnect, revocations,
 // and subscriptions for follows, subs, resubs, giftsubs, cheers, raids,
@@ -176,7 +176,7 @@ fn create_eventsub_sub(
     sub_type: str,
     version: str,
     cond_json: str,
-) -> bool needs { tc_tls.TlsSys } {
+) -> bool needs { http.Client } {
     let cid = if (client_id.trim().is_empty()) { TWITCH_CLIENT_ID } else { client_id.trim() }
     let body = "{\"type\":\"${sub_type}\",\"version\":\"${version}\",\"condition\":${cond_json},\"transport\":{\"method\":\"websocket\",\"session_id\":\"${session_id}\"}}"
     let hdrs = "Authorization: Bearer ${clean_bearer(token)}\r\nClient-Id: ${cid}\r\nContent-Type: application/json\r\n"
@@ -192,7 +192,16 @@ fn run_eventsub_session_once(
     global_stop: std.sync.Atomic<bool>,
     on_status: (bool, str) -> (),
     on_event: tc_chat.Event -> (),
-) -> bool needs { tc_tls.TlsSys, std.sys.Clock } {
+) -> bool needs {
+    http.Client,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    tls.Tls,
+} {
     if (cfg.oauth_token.trim().is_empty()) {
         return false
     }
@@ -213,11 +222,17 @@ fn run_eventsub_session_once(
     }
     let dial_url = cfg.ws_url.clone()
     let connected_once = false
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: false
+        allow_private_ips: false
+        connect_timeout_ms: 8000u64
+        client: http.WsClientConfig {}
+    }
+    let extra_hdrs: Vec<(str, str)> = [("User-Agent", "TownCrier-Blood/1.0")]
 
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
-        let ws = match (tc_tls.TlsWsClient.connect(dial_url, [], 8000)) {
-            .Ok(c) => c
-            .Err(err) => {
+        let ws = http.WsConn.connect(dial_url, extra_hdrs.view_of(), .None, dial_cfg) catch {
+            err => {
                 on_status(false, "EventSub connect failed: ${err}")
                 return connected_once
             }
@@ -227,57 +242,97 @@ fn run_eventsub_session_once(
         let last_frame_ns = std.sys.Clock.now()
         let subscribed = false
         let next_url = ""
+        let ws_dropped = false
+        let session_failed = false
 
         while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
             let now_ns = std.sys.Clock.now()
-            let elapsed_ms = (now_ns - last_frame_ns) / 1_000_000u64
+            let elapsed_ms = if (now_ns > last_frame_ns) { (now_ns - last_frame_ns) / 1_000_000u64 } else { 0u64 }
             if (elapsed_ms > keepalive_ms) {
-                ws.close()
                 on_status(false, "EventSub keepalive timeout")
-                return true
+                session_failed = true
+                break
             }
-            match (ws.recv(250)) {
-                .Timeout => continue
-                .Ping(_) => { last_frame_ns = std.sys.Clock.now() }
-                .Pong(_) => { last_frame_ns = std.sys.Clock.now() }
-                .Binary(_) => { last_frame_ns = std.sys.Clock.now() }
-                .Text(raw) => {
+            let dl = http.read_deadline(std.sys.Clock.now(), 250u64)
+            let timed_out = false
+            let ev_opt: Option<http.WsEvent> = try {
+                ws.next_event(dl)?
+            } catch {
+                http.WsConnError.Transport(http.FetchError.Timeout {}) => {
+                    timed_out = true
+                    .None
+                }
+                err => {
+                    on_status(false, "EventSub disconnected: ${err}")
+                    ws_dropped = true
+                    session_failed = true
+                    break
+                }
+            }
+            if (timed_out) { continue }
+            let .Some(ev) = ev_opt else {
+                ws_dropped = true
+                session_failed = true
+                break
+            }
+            match (ev) {
+                .Ping(_) => {
+                    // http.WsConn replies with Pong automatically (auto_pong: true).
                     last_frame_ns = std.sys.Clock.now()
-                    match (parse_eventsub_envelope(raw, ch)) {
-                        .Welcome { session_id, keepalive_sec } => {
-                            keepalive_ms = (keepalive_sec + 15).to_u64() * 1000u64
-                            if (!subscribed) {
-                                subscribed = true
-                                let bc = "{\"broadcaster_user_id\":\"${broadcaster_id}\"}"
-                                let bcm = "{\"broadcaster_user_id\":\"${broadcaster_id}\",\"moderator_user_id\":\"${me.user_id}\"}"
-                                let br = "{\"to_broadcaster_user_id\":\"${broadcaster_id}\"}"
-                                let bcu = "{\"broadcaster_user_id\":\"${broadcaster_id}\",\"user_id\":\"${me.user_id}\"}"
-                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.follow", "2", bcm)
-                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscribe", "1", bc)
-                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscription.message", "1", bc)
-                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscription.gift", "1", bc)
-                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.cheer", "1", bc)
-                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.raid", "1", br)
-                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.channel_points_custom_reward_redemption.add", "1", bc)
-                                let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.chat.notification", "1", bcu)
-                                on_status(true, "EventSub active (#${ch})")
+                }
+                .Pong(_) => {
+                    last_frame_ns = std.sys.Clock.now()
+                }
+                .Message(msg) => {
+                    last_frame_ns = std.sys.Clock.now()
+                    if (msg is .Text(raw)) {
+                        match (parse_eventsub_envelope(raw, ch)) {
+                            .Welcome { session_id, keepalive_sec } => {
+                                keepalive_ms = (keepalive_sec + 15).to_u64() * 1000u64
+                                if (!subscribed) {
+                                    subscribed = true
+                                    let bc = "{\"broadcaster_user_id\":\"${broadcaster_id}\"}"
+                                    let bcm = "{\"broadcaster_user_id\":\"${broadcaster_id}\",\"moderator_user_id\":\"${me.user_id}\"}"
+                                    let br = "{\"to_broadcaster_user_id\":\"${broadcaster_id}\"}"
+                                    let bcu = "{\"broadcaster_user_id\":\"${broadcaster_id}\",\"user_id\":\"${me.user_id}\"}"
+                                    let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.follow", "2", bcm)
+                                    let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscribe", "1", bc)
+                                    let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscription.message", "1", bc)
+                                    let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.subscription.gift", "1", bc)
+                                    let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.cheer", "1", bc)
+                                    let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.raid", "1", br)
+                                    let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.channel_points_custom_reward_redemption.add", "1", bc)
+                                    let _ = create_eventsub_sub(cfg.client_id, cfg.oauth_token, session_id, "channel.chat.notification", "1", bcu)
+                                    on_status(true, "EventSub active (#${ch})")
+                                }
                             }
+                            .Keepalive => ()
+                            .Reconnect(rurl) => {
+                                next_url = rurl
+                                break
+                            }
+                            .Notification(chat_ev) => on_event(chat_ev)
+                            .Revocation(st) => on_status(false, "EventSub revoked: ${st}")
+                            .Ignored => ()
                         }
-                        .Keepalive => ()
-                        .Reconnect(rurl) => {
-                            next_url = rurl
-                            break
-                        }
-                        .Notification(ev) => on_event(ev)
-                        .Revocation(st) => on_status(false, "EventSub revoked: ${st}")
-                        .Ignored => ()
                     }
                 }
-                .Closed(_) => { ws.close(); return true }
-                .Error(_) => { ws.close(); return true }
+                .Closed(_) => {
+                    ws_dropped = true
+                    session_failed = true
+                    break
+                }
+                _ => ()
             }
         }
-        ws.close()
+        if (ws_dropped) {
+            http.WsConn.abort(move ws)
+        } else {
+            http.WsConn.close(move ws, http.WsClose.normal(), 1500u64)
+        }
+        if (session_failed) {
+            return true
+        }
         if (!next_url.is_empty()) {
             dial_url = next_url
             continue
@@ -293,7 +348,16 @@ pub fn run_twitch_eventsub_live(
     global_stop: std.sync.Atomic<bool>,
     on_status: (bool, str) -> (),
     on_event: tc_chat.Event -> (),
-) needs { tc_tls.TlsSys, std.sys.Clock } {
+) needs {
+    http.Client,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    tls.Tls,
+} {
     run_supervised(2000u64, 30000u64, stop_flag, global_stop, { _a, _d => () }) {
         run_eventsub_session_once(cfg, stop_flag, global_stop, on_status, on_event)
     }
@@ -326,4 +390,33 @@ test "twitch eventsub parser handles welcome, keepalive, reconnect, and all 7 ev
 
     let rs = "{\"metadata\":{\"message_id\":\"m6\",\"message_type\":\"notification\"},\"payload\":{\"subscription\":{\"type\":\"channel.subscription.message\"},\"event\":{\"user_login\":\"zoe\",\"user_name\":\"Zoe\",\"cumulative_months\":24,\"message\":{\"text\":\"2 years!\"}}}}"
     assert (parse_eventsub_envelope(rs, "ch") is .Notification(evs)) && evs.kind == .Resub && evs.months == 24
+}
+
+test "twitch eventsub subscription creation works offline via http.Client.Stub" {
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+
+    let ok_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: "${TWITCH_HELIX_BASE}/eventsub/subscriptions" }, 202u16, ok_hdrs.clone(), std.bytes.of_str("{\"data\":[]}"))
+        ]
+    }
+    provide { http.Client.Stub(move ok_cfg) } {
+        assert create_eventsub_sub("cid1", "oauth:tok1", "sess-1", "channel.follow", "2", "{\"broadcaster_user_id\":\"1\",\"moderator_user_id\":\"2\"}")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer tok1")
+        assert reqs[0].headers.get("Client-Id") == .Some("cid1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    let fail_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: "${TWITCH_HELIX_BASE}/eventsub/subscriptions" }, 403u16, ok_hdrs, std.bytes.of_str("{\"error\":\"Forbidden\"}"))
+        ]
+    }
+    provide { http.Client.Stub(move fail_cfg) } {
+        assert !create_eventsub_sub("cid1", "tok1", "sess-1", "channel.follow", "2", "{}")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
 }

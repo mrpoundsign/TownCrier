@@ -1441,17 +1441,22 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.toggle(mut v, "tu_lan", "LAN Worker", s.trans_use_lan, .ToggleTransUseLan)
                             tc_kit.toggle(mut v, "tu_ol", "Ollama", s.trans_use_ollama, .ToggleTransUseOllama)
                             tc_kit.toggle(mut v, "tu_dl", "DeepL", s.trans_use_deepl, .ToggleTransUseDeepl)
+                        }
+                        v.row("tp_togs2", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                             tc_kit.toggle(mut v, "tu_gg", "Google", s.trans_use_google, .ToggleTransUseGoogle)
                             tc_kit.toggle(mut v, "tu_lb", "LibreTranslate", s.trans_use_libre, .ToggleTransUseLibre)
+                            tc_kit.toggle(mut v, "tu_mm", "MyMemory (Free)", s.trans_use_mymemory, .ToggleTransUseMyMemory)
                         }
                         v.row("tp_ol", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
                             tc_kit.text_input(mut v, "ol_u", "Ollama URL (http://127.0.0.1:11434)", s.trans_ollama_url, .Fill) { move t => .SetTransOllamaUrl(t) }
                             tc_kit.text_input(mut v, "ol_m", "Model (gemma4:12b)", s.trans_ollama_model, .Fixed { pt: 180.0 }) { move t => .SetTransOllamaModel(t) }
                         }
                         tc_kit.text_input(mut v, "lb_u", "LibreTranslate URL (http://127.0.0.1:5000)", s.trans_libre_url, .Fill) { move t => .SetTransLibreUrl(t) }
+                        tc_kit.text_input(mut v, "mm_em", "MyMemory Email (optional — boosts free quota 10x to 50k chars/day)", s.trans_mymemory_email, .Fill) { move t => .SetTransMyMemoryEmail(t) }
                         tc_kit.secret_input(mut v, "dl_k", "DeepL API key (:fx for Free)", s.deepl_api_key, s.reveal_deepl_key, .Fill, { move t => .SetDeeplApiKey(t) }, .ToggleRevealDeeplKey, .ClearDeeplApiKey)
                         tc_kit.secret_input(mut v, "gg_k", "Google Cloud Translation API key", s.google_api_key, s.reveal_google_key, .Fill, { move t => .SetGoogleApiKey(t) }, .ToggleRevealGoogleKey, .ClearGoogleApiKey)
                         tc_kit.secret_input(mut v, "lb_k", "LibreTranslate API key (optional)", s.libre_api_key, s.reveal_libre_key, .Fill, { move t => .SetLibreApiKey(t) }, .ToggleRevealLibreKey, .ClearLibreApiKey)
+                        tc_kit.secret_input(mut v, "mm_k", "MyMemory API key (optional)", s.mymemory_api_key, s.reveal_mymemory_key, .Fill, { move t => .SetMyMemoryApiKey(t) }, .ToggleRevealMyMemoryKey, .ClearMyMemoryApiKey)
                     }
                 }
                 .ObsOverlays => {

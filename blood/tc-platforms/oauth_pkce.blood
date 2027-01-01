@@ -185,7 +185,7 @@ pub fn exchange_youtube_pkce_code(
     code: str,
     redirect_uri: str,
     code_verifier: str,
-) -> Result<OAuthTokenBundle, str> needs { tc_tls.TlsSys } {
+) -> Result<OAuthTokenBundle, str> needs { http.Client } {
     let body = build_youtube_token_exchange_body(client_id, client_secret, code, redirect_uri, code_verifier)
     let resp = tc_tls.https_request(
         "POST",
@@ -207,7 +207,7 @@ pub fn refresh_youtube_oauth_token(
     client_id: str,
     client_secret: str,
     refresh_token: str,
-) -> Result<OAuthTokenBundle, str> needs { tc_tls.TlsSys } {
+) -> Result<OAuthTokenBundle, str> needs { http.Client } {
     let body = build_youtube_refresh_token_body(client_id, client_secret, refresh_token)
     let resp = tc_tls.https_request(
         "POST",
@@ -284,7 +284,7 @@ pub fn exchange_kick_pkce_code(
     code: str,
     redirect_uri: str,
     code_verifier: str,
-) -> Result<OAuthTokenBundle, str> needs { tc_tls.TlsSys } {
+) -> Result<OAuthTokenBundle, str> needs { http.Client } {
     let body = build_kick_token_exchange_body(client_id, client_secret, code, redirect_uri, code_verifier)
     let resp = tc_tls.https_request(
         "POST",
@@ -306,7 +306,7 @@ pub fn refresh_kick_oauth_token(
     client_id: str,
     client_secret: str,
     refresh_token: str,
-) -> Result<OAuthTokenBundle, str> needs { tc_tls.TlsSys } {
+) -> Result<OAuthTokenBundle, str> needs { http.Client } {
     let body = build_kick_refresh_token_body(client_id, client_secret, refresh_token)
     let resp = tc_tls.https_request(
         "POST",
@@ -358,4 +358,34 @@ test "youtube and kick oauth pkce authorize urls, callback parsing, and token pa
     let .Ok(b) = parse_oauth_token_response(tok_ok) else { assert false; return }
     assert b.access_token == "at1" && b.refresh_token == "rt1" && b.expires_in == 7200 && b.scope == "chat:write"
     assert parse_oauth_token_response("{\"error\":\"invalid_grant\",\"error_description\":\"expired\"}").is_err()
+}
+
+test "youtube and kick oauth pkce token exchange and refresh work offline via http.Client.Stub" {
+    let ok_hdrs = http.ClientHeaders.new()
+    ok_hdrs.set("Content-Type", "application/json") catch { _ => assert false }
+
+    let yt_tok = "{\"access_token\":\"yt-at\",\"refresh_token\":\"yt-rt\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+    let kk_tok = "{\"access_token\":\"kk-at\",\"refresh_token\":\"kk-rt\",\"token_type\":\"Bearer\",\"scope\":\"chat:write\",\"expires_in\":7200}"
+
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Url { url: YOUTUBE_OAUTH_TOKEN_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(yt_tok))
+            http.StubRoute.ok(.Post, .Url { url: KICK_OAUTH_TOKEN_URL }, 200u16, ok_hdrs.clone(), std.bytes.of_str(kk_tok))
+        ]
+    }
+
+    provide { http.Client.Stub(move cfg) } {
+        let .Ok(yt1) = exchange_youtube_pkce_code("yt-c", "yt-s", "code1", "http://127.0.0.1:41234/cb", "verif1") else { assert false; return }
+        assert yt1.access_token == "yt-at" && yt1.refresh_token == "yt-rt"
+        let .Ok(yt2) = refresh_youtube_oauth_token("yt-c", "yt-s", "yt-rt") else { assert false; return }
+        assert yt2.access_token == "yt-at"
+
+        let .Ok(kk1) = exchange_kick_pkce_code("kk-c", "", "code2", "http://localhost:54321/kick/callback", "verif2") else { assert false; return }
+        assert kk1.access_token == "kk-at" && kk1.scope == "chat:write"
+        let .Ok(kk2) = refresh_kick_oauth_token("kk-c", "", "kk-rt") else { assert false; return }
+        assert kk2.access_token == "kk-at"
+
+        assert http.ClientStubCtrl.request_count() == 4u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
 }

@@ -30,16 +30,17 @@ Package {
         Dep { name: "tc-queue", source: .Path { path: "../tc-queue" } }
         Dep { name: "tc-audio", source: .Path { path: "../tc-audio" }, caps: [.Clock, .Env, .Fs, .Net, .Scheduler] }
         Dep { name: "tc-bot", source: .Path { path: "../tc-bot" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "tc-pluginhost", source: .Path { path: "../tc-pluginhost" }, caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "tc-pluginhost", source: .Path { path: "../tc-pluginhost" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "tc-platforms", source: .Path { path: "../tc-platforms" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-obs", source: .Path { path: "../tc-obs" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-remote", source: .Path { path: "../tc-remote" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-sherpa", source: .Path { path: "../tc-sherpa" }, allow_ffi: true }
-        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, allow_ffi: true }
+        Dep { name: "tc-tls", source: .Path { path: "../tc-tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tc-tls12", source: .Path { path: "../tc-tls12" }, allow_ffi: true }
         Dep { name: "tc-secrets", source: .Path { path: "../tc-secrets" }, allow_ffi: true }
         Dep { name: "tc-proc", source: .Path { path: "../tc-proc" }, allow_ffi: true }
         Dep { name: "tc-wasm", source: .Path { path: "../tc-wasm" }, allow_ffi: true }
-        Dep { name: "tc-models", source: .Path { path: "../tc-models" }, caps: [.Clock, .Env, .Fs] }
+        Dep { name: "tc-models", source: .Path { path: "../tc-models" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "tc-translate", source: .Path { path: "../tc-translate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-ws", source: .Path { path: "../tc-ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

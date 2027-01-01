@@ -15,7 +15,7 @@ Package {
         Dep { name: "tc-queue", source: .Path { path: "../tc-queue" } }
         Dep { name: "tc-platforms", source: .Path { path: "../tc-platforms" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "tc-pluginhost", source: .Path { path: "../tc-pluginhost" }, caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "tc-pluginhost", source: .Path { path: "../tc-pluginhost" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "tc-bot", source: .Path { path: "../tc-bot" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "tc-ws", source: .Path { path: "../tc-ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
