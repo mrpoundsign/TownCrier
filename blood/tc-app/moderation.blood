@@ -290,7 +290,7 @@ pub fn ModerationTracker.resolve_held_message(mut t: ModerationTracker, msg_id: 
 
 /// Removes all held messages matching `pred`, records deleted-message tombstones for each,
 /// and returns the removed message IDs.
-pub fn ModerationTracker.terminate_held_messages(mut t: ModerationTracker, pred: |HeldMessage| -> bool) -> Vec<str> {
+pub fn ModerationTracker.terminate_held_messages(mut t: ModerationTracker, pred: HeldMessage -> bool) -> Vec<str> {
     let removed_ids: Vec<str> = []
     let kept: Vec<HeldMessage> = []
     for h in t.held_messages {

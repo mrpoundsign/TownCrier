@@ -582,7 +582,7 @@ pub fn https_download_to_file(
     url_in: str,
     dest_path: str,
     timeout_ms: i32,
-    on_progress: |u64, i64| -> (),
+    on_progress: (u64, i64) -> (),
 ) -> Result<u64, str> needs { TlsSys, std.sys.Fs } {
     let .Some(first_u) = parse_url(url_in) else {
         return .Err("invalid URL: ${url_in}")
@@ -772,7 +772,7 @@ pub fn https_get_bytes_checked(
     url_in: str,
     max_bytes: u64,
     timeout_ms: i32,
-    validate_hop: |str| -> bool,
+    validate_hop: str -> bool,
 ) -> Result<HttpsBytesResponse, str> needs { TlsSys } {
     let url = url_in.clone()
     let cur_headers = "Accept: image/*,*/*;q=0.5\r\n"

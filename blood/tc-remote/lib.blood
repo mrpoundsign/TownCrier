@@ -619,7 +619,7 @@ pub fn wait_for_model(
             .Ok(info) => match (check_model_wait_status(info.clone(), kind, id)) {
                 .Ready => return .Ok(info)
                 .Failed(err_msg) => return .Err(err_msg)
-                .Pending { .. } => ()
+                .Pending => ()
             }
             .Err(e) => {
                 if (i + 1 >= limit) { return .Err(e) }
@@ -686,7 +686,7 @@ pub fn synthesize_remote_with_retry(
     let i: u64 = 0
     while (i < attempts && !stop_flag.load(.Relaxed)) {
         let res: Result<SynthesizedPcm, i32> = try {
-            .Ok(synthesize_remote(call.clone())?)
+            .Ok(synthesize_remote(call)?)
         } catch {
             http.ClientError.Response { status, .. } => .Err(status.to_i32())
             _ => .Err(-1)
@@ -848,12 +848,12 @@ pub fn transcribe_remote_with_retry(
     call: RemoteSttCall,
     stop_flag: std.sync.Atomic<bool>,
     max_retries: u64,
-    on_warming: |u64| -> (),
+    on_warming: u64 -> (),
 ) -> Result<RemoteSttResp, str> needs { http.Client, std.sys.Clock } {
     let attempt: u64 = 0
     while (true) {
         let res: Result<RemoteSttResp, i64> = try {
-            .Ok(transcribe_remote(call.clone())?)
+            .Ok(transcribe_remote(call)?)
         } catch {
             http.ClientError.Response { status, .. } => .Err(status.to_i64())
             _ => .Err(-1)

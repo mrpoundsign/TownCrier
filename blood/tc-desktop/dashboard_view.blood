@@ -168,7 +168,7 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
             }
             v.row("quick_speak", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                tc_kit.text_input_submit(mut v, "test_input", "Type message to speak aloud...", s.test_input, .Fill, { move t => DesktopMsg.SetTestInput(t) }, .SpeakTestInput, .None)
+                tc_kit.text_input_submit(mut v, "test_input", "Type message to speak aloud...", s.test_input, .Fill, { move t => .SetTestInput(t) }, .SpeakTestInput, .None)
                 tc_kit.btn(mut v, "speak_btn", "Speak", .Primary, .Some(.Volume), false, .SpeakTestInput)
             }
             if (!s.active_subtitle.is_empty()) {
@@ -185,7 +185,7 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             v.row("mode_row", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                 v.text("mlbl", "TTS Mode:", sec_st)
                 let mode_opts: [str; 3] = ["Always On", "Auto Idle", "Always Off"]
-                tc_kit.dropdown(mut v, "tts_dd", mode_opts, s.tts_mode.index(), s.open_tts_mode_dd, 165.0, .ToggleTtsModeDd) { idx => DesktopMsg.PickTTSMode(idx) }
+                tc_kit.dropdown(mut v, "tts_dd", mode_opts, s.tts_mode.index(), s.open_tts_mode_dd, 165.0, .ToggleTtsModeDd) { idx => .PickTTSMode(idx) }
                 let (dot_col, dot_txt, txt_col) = if (s.session.queue.panicked) {
                     (tc_kit.red(), "Panic Muted", tc_kit.red())
                 } else if (s.session.queue.paused) {
@@ -359,8 +359,8 @@ pub fn draw_dashboard(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
         v.row("send_chat_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.platform_icon(mut v, "sc_ic", send_key, 14.0, if (send_idx == 0u64) { tc_kit.sky() } else { tc_kit.platform_color(send_key) })
-            tc_kit.segments(mut v, "sc_pl", send_plats, send_idx) { idx => DesktopMsg.SetChatSendPlatform(idx) }
-            tc_kit.text_input_submit(mut v, "sc_in", send_ph, s.chat_send_input, .Fill, { move t => DesktopMsg.SetChatSendInput(t) }, .SendChatMessage, .None)
+            tc_kit.segments(mut v, "sc_pl", send_plats, send_idx) { idx => .SetChatSendPlatform(idx) }
+            tc_kit.text_input_submit(mut v, "sc_in", send_ph, s.chat_send_input, .Fill, { move t => .SetChatSendInput(t) }, .SendChatMessage, .None)
             tc_kit.btn(mut v, "sc_btn", "Send Chat", .Secondary, .Some(.Plug), false, .SendChatMessage)
         }
     }

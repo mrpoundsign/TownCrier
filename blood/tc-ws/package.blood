@@ -2,14 +2,13 @@ Package {
     name: "tc_ws"
     version: "0.1.0"
     deps: [
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "image", source: .Blood }
         Dep { name: "proto", source: .Blood }
-        Dep { name: "tc-core-utils", source: .Path { path: "../tc-core-utils" }, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "tc-core-utils", source: .Path { path: "../tc-core-utils" }, caps: [.Clock, .Fs] }
         Dep { name: "tc-proto", source: .Path { path: "../tc-proto" } }
         Dep { name: "tc-config", source: .Path { path: "../tc-config" } }
-        Dep { name: "tc-bot", source: .Path { path: "../tc-bot" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "tc-pluginhost", source: .Path { path: "../tc-pluginhost" }, caps: [.Clock, .Env, .Fs, .Stdio], allow_ffi: true }
-        Dep { name: "tc-compat-streamerbot", source: .Path { path: "../tc-compat-streamerbot" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tc-bot", source: .Path { path: "../tc-bot" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tc-pluginhost", source: .Path { path: "../tc-pluginhost" }, caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "tc-compat-streamerbot", source: .Path { path: "../tc-compat-streamerbot" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 }

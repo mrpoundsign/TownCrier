@@ -1,5 +1,5 @@
 Package {
     name: "tc_eventlog"
     version: "0.1.0"
-    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
 }

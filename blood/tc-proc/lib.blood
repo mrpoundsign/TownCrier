@@ -106,8 +106,8 @@ pub fn file_exists(path: str) -> bool needs { ProcSys } {
 }
 
 test "tc_proc spawns child and round-trips stdin/stdout cleanly" {
-    if (std.os.target() == .Linux) {
-        provide { ProcSys } {
+    provide { ProcSys } {
+        if (std.os.target() == .Linux) {
             let .Some(child) = spawn("/bin/cat", [], []) else {
                 assert false
                 return
@@ -122,15 +122,19 @@ test "tc_proc spawns child and round-trips stdin/stdout cleanly" {
             let s = slice_to_str(got.view_of()) ?? ""
             assert s == "hello-tc-proc"
             child.kill()
+        } else {
+            assert !exe_dir().is_empty()
         }
     }
 }
 
 test "tc_proc keeps stderr separate from binary stdout" {
-    if (std.os.target() == .Linux) {
-        provide { ProcSys } {
+    provide { ProcSys } {
+        if (std.os.target() == .Linux) {
             let out = run_capture("/bin/sh", ["-c", "echo stderr-warning >&2; printf 'TCW2'"], 128, 3000) ?? ""
             assert out == "TCW2"
+        } else {
+            assert !exe_dir().is_empty()
         }
     }
 }

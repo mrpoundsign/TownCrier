@@ -745,7 +745,7 @@ pub fn PulsePlayer.play_mono_pcm(
     skip_epoch: std.sync.Atomic<u64>,
     volume_bits: std.sync.Atomic<u32>,
     duck_bits: std.sync.Atomic<u32>,
-    on_progress: |PlaybackVu| -> (),
+    on_progress: PlaybackVu -> (),
 ) -> bool needs { std.sys.Net, std.sys.Clock } {
     if (mono_in.len() == 0) {
         return true
@@ -758,8 +758,11 @@ pub fn PulsePlayer.play_mono_pcm(
         copy
     }
     // Pad very short clips up to 100ms (2400 frames) so prebuf=19200 always triggers playback
-    while (samples.len() < 2400) {
-        samples.push(0.0f32)
+    if (samples.len() < 2400) {
+        samples.reserve(2400 - samples.len())
+        while (samples.len() < 2400) {
+            samples.push(0.0f32)
+        }
     }
 
     let schan = p.open_stream() catch { _ => return false }

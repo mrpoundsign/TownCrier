@@ -50,8 +50,8 @@ fn run_twitch_session_once(
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
     out_rx: std.sync.Channel<str>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) -> bool needs { tc_tls.TlsSys } {
     let ch = normalize_twitch_channel(cfg.channel)
     if (ch.is_empty()) {
@@ -153,8 +153,8 @@ pub fn run_twitch_live(
     cfg: TwitchLiveConfig,
     stop_flag: std.sync.Atomic<bool>,
     out_rx: std.sync.Channel<str>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) needs { tc_tls.TlsSys } {
     let never_stop = std.sync.Atomic.new(false)
     let _ = run_twitch_session_once(cfg, stop_flag, never_stop, out_rx, on_status, on_event)
@@ -166,8 +166,8 @@ pub fn run_twitch_live_supervised(
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
     out_rx: std.sync.Channel<str>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) needs { tc_tls.TlsSys, std.sys.Clock } {
     let sup = BackoffSupervisor.new(1000u64, 30000u64)
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {

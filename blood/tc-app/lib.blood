@@ -158,7 +158,7 @@ test "end-to-end multi-platform session: twitch, youtube superchat, bots, copypa
     s.bot_engine.register_action(tc_bot.BotAction {
         id: "shoutout"
         name: "Shoutout"
-        sub_actions: [tc_bot.SubAction.SpeakTTS { text: "Shoutout from %user%!", voice_id: "af_heart" }]
+        sub_actions: [.SpeakTTS { text: "Shoutout from %user%!", voice_id: "af_heart" }]
     })
     s.bot_engine.register_command(tc_bot.CommandDef { id: "c1", trigger: "!so", action_id: "shoutout" })
     s.voice_triggers.push(tc_stt.VoiceTrigger { id: "v1", phrase: "computer mute", action_id: "panic_mute" })

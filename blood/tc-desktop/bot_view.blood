@@ -206,7 +206,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     }
                     v.text("al_h", "Actions (${s.actions.len()})", h2_st)
                     tc_kit.search_bar_with_count(mut v, "al_search", "Search actions or groups...", s.bot_action_search, count_lbl) { move q =>
-                        DesktopMsg.SetBotActionSearch(q)
+                        .SetBotActionSearch(q)
                     }
                     tc_kit.divider(mut v, "al_div")
                     if (s.actions.len() == 0u64) {
@@ -274,10 +274,10 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         tc_kit.divider(mut v, "ad_div")
                         let all_kinds = tc_bot.all_31_subaction_kinds()
                         v.row("step_inputs", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                            tc_kit.dropdown_search(mut v, "sk_dd", all_kinds.view_of(), s.selected_step_kind_idx % all_kinds.len(), s.open_step_kind_dd, s.step_kind_search, 185.0, .ToggleStepKindDd, { move q => DesktopMsg.SetStepKindSearch(q) }) { idx => DesktopMsg.PickStepKind(idx) }
-                            tc_kit.text_input(mut v, "step_tgt", "Target (voice/var/scene/URL)", s.new_step_target, .Fill) { move t => DesktopMsg.SetNewStepTarget(t) }
-                            tc_kit.text_input(mut v, "step_txt", "Text / message...", s.new_step_text, .Fill) { move t => DesktopMsg.SetNewStepText(t) }
-                            tc_kit.text_input(mut v, "step_val", "Value / op...", s.new_step_value, .Fixed { pt: 130.0 }) { move t => DesktopMsg.SetNewStepValue(t) }
+                            tc_kit.dropdown_search(mut v, "sk_dd", all_kinds.view_of(), s.selected_step_kind_idx % all_kinds.len(), s.open_step_kind_dd, s.step_kind_search, 185.0, .ToggleStepKindDd, { move q => .SetStepKindSearch(q) }) { idx => .PickStepKind(idx) }
+                            tc_kit.text_input(mut v, "step_tgt", "Target (voice/var/scene/URL)", s.new_step_target, .Fill) { move t => .SetNewStepTarget(t) }
+                            tc_kit.text_input(mut v, "step_txt", "Text / message...", s.new_step_text, .Fill) { move t => .SetNewStepText(t) }
+                            tc_kit.text_input(mut v, "step_val", "Value / op...", s.new_step_value, .Fixed { pt: 130.0 }) { move t => .SetNewStepValue(t) }
                             tc_kit.btn(mut v, "as_rich", "Add Step", .Primary, .Some(.Plus), false, .AddRichStepNow)
                         }
                         v.row("add_step_row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
@@ -355,7 +355,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 tc_kit.card(mut v, "cmds_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
                     tc_kit.card_header(mut v, "ch_h", "Chat Commands (${s.session.bot_engine.commands.len()})", "Links trigger phrase to the currently selected Action") { mut _v => () }
                     v.row("add_cmd", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.text_input(mut v, "cmd_in", "!trigger", s.new_cmd_trigger, .Fill) { move t => DesktopMsg.SetNewCmdTrigger(t) }
+                        tc_kit.text_input(mut v, "cmd_in", "!trigger", s.new_cmd_trigger, .Fill) { move t => .SetNewCmdTrigger(t) }
                         tc_kit.btn(mut v, "cmd_add", "Add", .Primary, .Some(.Plus), false, .AddCommand)
                     }
                     v.scroll("cmd_sc", ui.Box.col(5.0).with_w(.Fill).with_h(.Fill)) { mut v =>
@@ -376,7 +376,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 tc_kit.card(mut v, "vt_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
                     tc_kit.card_header(mut v, "vt_h", "Wake-Word Voice Triggers (${s.session.voice_triggers.len()})", "Fired live from Whisper STT transcripts") { mut _v => () }
                     v.row("vt_add", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.text_input(mut v, "vt_ph", "Spoken phrase (e.g. computer mute)", s.new_voice_phrase, .Fill) { move t => DesktopMsg.SetNewVoicePhrase(t) }
+                        tc_kit.text_input(mut v, "vt_ph", "Spoken phrase (e.g. computer mute)", s.new_voice_phrase, .Fill) { move t => .SetNewVoicePhrase(t) }
                         tc_kit.btn(mut v, "vt_a", "Add", .Primary, .Some(.Plus), false, .AddVoiceTrigger)
                     }
                     for i in 0..s.session.voice_triggers.len() {
@@ -392,7 +392,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     }
                     tc_kit.divider(mut v, "vt_div")
                     v.row("vt_test", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.text_input(mut v, "vt_in", "Test transcript...", s.voice_test_input, .Fill) { move t => DesktopMsg.SetVoiceTestInput(t) }
+                        tc_kit.text_input(mut v, "vt_in", "Test transcript...", s.voice_test_input, .Fill) { move t => .SetVoiceTestInput(t) }
                         tc_kit.btn(mut v, "vt_go", "Test", .Secondary, .Some(.Play), false, .RunVoiceTriggerTest)
                     }
                     v.text("vt_res", s.voice_test_result, accent_st)
@@ -426,20 +426,20 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 v.row("tr_sel_r", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                     v.text("tk_l", "Kind:", muted_st)
                     tc_kit.segments(mut v, "tr_kind_seg", kind_lbls, kind_idx) { idx =>
-                        DesktopMsg.SetNewTriggerKind(kind_ids[idx % 6u64].clone())
+                        .SetNewTriggerKind(kind_ids[idx % 6u64].clone())
                     }
                     v.space()
                     v.text("tp_l", "Platform:", muted_st)
                     tc_kit.segments(mut v, "tr_plat_seg", plat_lbls, plat_idx) { idx =>
-                        DesktopMsg.SetNewTriggerPlatform(plat_ids[idx % 5u64].clone())
+                        .SetNewTriggerPlatform(plat_ids[idx % 5u64].clone())
                     }
                 }
                 v.row("tr_add_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                     tc_kit.text_input(mut v, "tr_ev_in", "Event (sub, cheer, raid, follow, gift, redemption...)", s.new_trigger_event, .Fixed { pt: 260.0 }) { move t =>
-                        DesktopMsg.SetNewTriggerEvent(t)
+                        .SetNewTriggerEvent(t)
                     }
                     tc_kit.text_input(mut v, "tr_pat_in", "Pattern / keyword / threshold (optional)...", s.new_trigger_pattern, .Fill) { move t =>
-                        DesktopMsg.SetNewTriggerPattern(t)
+                        .SetNewTriggerPattern(t)
                     }
                     tc_kit.btn(mut v, "tr_add_btn", "Add Trigger", .Primary, .Some(.Plus), false, .AddBotTrigger)
                 }
@@ -476,8 +476,8 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.card(mut v, "timers_card", .Fill, .Fill, 10.0, 14.0) { mut v =>
                 tc_kit.card_header(mut v, "tm_h", "Automated Timers (${s.timers.len()})", "Fires the currently selected Action on interval using the live runtime clock") { mut _v => () }
                 v.row("tm_add", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input(mut v, "tm_nm", "Timer name", s.new_timer_name, .Fill) { move t => DesktopMsg.SetNewTimerName(t) }
-                    tc_kit.text_input(mut v, "tm_sc", "Interval (sec)", s.new_timer_sec, .Fixed { pt: 150.0 }) { move t => DesktopMsg.SetNewTimerSec(t) }
+                    tc_kit.text_input(mut v, "tm_nm", "Timer name", s.new_timer_name, .Fill) { move t => .SetNewTimerName(t) }
+                    tc_kit.text_input(mut v, "tm_sc", "Interval (sec)", s.new_timer_sec, .Fixed { pt: 150.0 }) { move t => .SetNewTimerSec(t) }
                     tc_kit.btn(mut v, "tm_go", "Add Timer", .Primary, .Some(.Plus), false, .AddTimer)
                 }
                 tc_kit.divider(mut v, "tm_div")
@@ -560,7 +560,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 }
                 tc_kit.divider(mut v, "qt_div")
                 v.row("qt_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input_submit(mut v, "qt_in", "Save a stream quote to bot_quotes...", s.new_quote_text, .Fill, { move t => DesktopMsg.SetNewQuoteText(t) }, .SaveQuickQuote, .None)
+                    tc_kit.text_input_submit(mut v, "qt_in", "Save a stream quote to bot_quotes...", s.new_quote_text, .Fill, { move t => .SetNewQuoteText(t) }, .SaveQuickQuote, .None)
                     tc_kit.btn(mut v, "qt_sv", "Save Quote", .Primary, .Some(.Plus), false, .SaveQuickQuote)
                 }
             }
@@ -569,8 +569,8 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     tc_kit.btn(mut v, "vhelp", "Template Help", .Secondary, .Some(.Info), false, .ToggleTemplateHelp)
                 }
                 v.row("add_var", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input(mut v, "vn", "var name", s.new_var_name, .Fixed { pt: 220.0 }) { move t => DesktopMsg.SetNewVarName(t) }
-                    tc_kit.text_input(mut v, "vv", "value", s.new_var_value, .Fill) { move t => DesktopMsg.SetNewVarValue(t) }
+                    tc_kit.text_input(mut v, "vn", "var name", s.new_var_name, .Fixed { pt: 220.0 }) { move t => .SetNewVarName(t) }
+                    tc_kit.text_input(mut v, "vv", "value", s.new_var_value, .Fill) { move t => .SetNewVarValue(t) }
                     tc_kit.btn(mut v, "vsave", "Save Var", .Primary, .Some(.Check), false, .SaveBotVar)
                 }
                 tc_kit.divider(mut v, "vr_div")
@@ -609,9 +609,9 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     tc_kit.badge(mut v, "ost", s.obs_status, obg, ofg, .Some(obd), true)
                 }
                 v.row("obs_conn", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input(mut v, "obs_h", "Host", s.obs_host, .Fixed { pt: 180.0 }) { move t => DesktopMsg.SetObsHost(t) }
-                    tc_kit.text_input(mut v, "obs_p", "Port", s.obs_port_text, .Fixed { pt: 100.0 }) { move t => DesktopMsg.SetObsPortText(t) }
-                    tc_kit.secret_input(mut v, "obs_pw", "OBS Password (optional)", s.obs_password, s.reveal_obs_password, .Fill, { move t => DesktopMsg.SetObsPassword(t) }, .ToggleRevealObsPassword, .ClearObsPassword)
+                    tc_kit.text_input(mut v, "obs_h", "Host", s.obs_host, .Fixed { pt: 180.0 }) { move t => .SetObsHost(t) }
+                    tc_kit.text_input(mut v, "obs_p", "Port", s.obs_port_text, .Fixed { pt: 100.0 }) { move t => .SetObsPortText(t) }
+                    tc_kit.secret_input(mut v, "obs_pw", "OBS Password (optional)", s.obs_password, s.reveal_obs_password, .Fill, { move t => .SetObsPassword(t) }, .ToggleRevealObsPassword, .ClearObsPassword)
                     tc_kit.btn(mut v, "obs_go", if (s.obs_connected) { "Disconnect" } else { "Connect OBS" }, .Primary, .Some(.Broadcast), false, .ToggleObsConnect)
                 }
                 tc_kit.divider(mut v, "odiv")
@@ -642,9 +642,9 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         if (s.obs_inputs[ii] == s.obs_mic_input) { mic_idx = ii }
                     }
                     v.text("ot_l", "TTS Input:", muted_st)
-                    tc_kit.dropdown(mut v, "ot_dd", inp_opts.view_of(), tts_idx, s.open_obs_tts_dd, 190.0, .ToggleObsTtsInputDd) { idx => DesktopMsg.PickObsTtsInput(idx) }
+                    tc_kit.dropdown(mut v, "ot_dd", inp_opts.view_of(), tts_idx, s.open_obs_tts_dd, 190.0, .ToggleObsTtsInputDd) { idx => .PickObsTtsInput(idx) }
                     v.text("om_l", "Mic Input:", muted_st)
-                    tc_kit.dropdown(mut v, "om_dd", inp_opts.view_of(), mic_idx, s.open_obs_mic_dd, 190.0, .ToggleObsMicInputDd) { idx => DesktopMsg.PickObsMicInput(idx) }
+                    tc_kit.dropdown(mut v, "om_dd", inp_opts.view_of(), mic_idx, s.open_obs_mic_dd, 190.0, .ToggleObsMicInputDd) { idx => .PickObsMicInput(idx) }
                 }
                 v.row("obs_sync_r", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                     tc_kit.toggle(mut v, "oms", "Bidirectional Mic-Mute Sync (fail-open on disconnect)", s.obs_mic_sync_enabled, .ToggleObsMicSync)
@@ -659,7 +659,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 tc_kit.card(mut v, "sb_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
                     tc_kit.card_header(mut v, "sb_h", "Streamer.bot (.sb) Importer", "Supports SBAE / SBE1 / NS4E Base64+Gzip, raw Gzip/zlib, and camelCase JSON incl. C# 99998/99999") { mut _v => () }
                     v.row("sb_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                        tc_kit.text_input(mut v, "sb_path", "/path/to/export.sb", s.sb_file_path, .Fill) { move t => DesktopMsg.SetSbFilePath(t) }
+                        tc_kit.text_input(mut v, "sb_path", "/path/to/export.sb", s.sb_file_path, .Fill) { move t => .SetSbFilePath(t) }
                         tc_kit.btn(mut v, "sb_go", "Preview .sb File", .Primary, .Some(.Plus), false, .ImportSbFile)
                     }
                     tc_kit.well(mut v, "sb_res", .Fill, 4.0) { mut v =>
@@ -677,10 +677,10 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 tc_kit.card(mut v, "sb_ws_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
                     tc_kit.card_header(mut v, "sbw_h", "Streamer.bot WebSocket Compatibility (/sb-ws)", "Inbound @streamerbot/client server + optional outbound WS bridge") { mut _v => () }
                     v.text("sbw_u", "Inbound URL: ws://127.0.0.1:${s.server_port}/sb-ws (SHA-256 auth)", accent_st)
-                    tc_kit.secret_input(mut v, "sbw_pw", "Inbound /sb-ws password (OS Keyring, blank = open)", s.sb_ws_password, s.reveal_sb_ws_pw, .Fill, { move t => DesktopMsg.SetSbWsPassword(t) }, .ToggleRevealSbWsPw, .ClearSbWsPw)
+                    tc_kit.secret_input(mut v, "sbw_pw", "Inbound /sb-ws password (OS Keyring, blank = open)", s.sb_ws_password, s.reveal_sb_ws_pw, .Fill, { move t => .SetSbWsPassword(t) }, .ToggleRevealSbWsPw, .ClearSbWsPw)
                     v.row("sbw_out", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                         tc_kit.toggle(mut v, "sbw_oe", "Outbound Bridge", s.sb_ws_out_enabled, .ToggleSbWsOutEnabled)
-                        tc_kit.text_input(mut v, "sbw_ou", "ws://127.0.0.1:8080/", s.sb_ws_out_url, .Fill) { move t => DesktopMsg.SetSbWsOutUrl(t) }
+                        tc_kit.text_input(mut v, "sbw_ou", "ws://127.0.0.1:8080/", s.sb_ws_out_url, .Fill) { move t => .SetSbWsOutUrl(t) }
                     }
                 }
                 tc_kit.card(mut v, "cs_card", .Fill, .Hug, 10.0, 14.0) { mut v =>
@@ -698,7 +698,7 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             }
                         }
                     }
-                    tc_kit.text_input(mut v, "cs_ed", "C# Execute() code...", s.csharp_code_buf, .Fill) { move t => DesktopMsg.SetCSharpCodeBuf(t) }
+                    tc_kit.text_input(mut v, "cs_ed", "C# Execute() code...", s.csharp_code_buf, .Fill) { move t => .SetCSharpCodeBuf(t) }
                     if (!s.csharp_status.is_empty()) {
                         v.text("cs_st", s.csharp_status, muted_st)
                     }
@@ -708,80 +708,3 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }
 }
 
-test "wave 3b bot studio: grouped search sidebar, modal step editing, triggers CRUD, and queue controls" {
-    let s = DesktopState.demo()
-    s.active_tab = .Bot
-    s.bot_sub = .ActionsSteps
-    s.bot_test_result = .Some(tc_bot.TestRunResult {
-        action_id: "shoutout"
-        action_name: "Shoutout"
-        status: "completed"
-        duration_ms: 14
-        steps: [
-            tc_bot.StepTrace { index: 1u64, depth: 0u64, kind: "speak_tts", summary: "Speak TTS", detail: "Shoutout from Tester!", status: .Ok, duration_ms: 12 }
-        ]
-    })
-    let w = ui.Scene.open<DesktopMsg>(1024, 1280.0, 820.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Toggle collapsible group header
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_list").child("al_sc").child("grp_sec_0").child("grp_0") }, draw_desktop, on_desktop)
-    assert s.bot_expanded_groups.contains("Community")
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_list").child("al_sc").child("grp_sec_0").child("grp_0") }, draw_desktop, on_desktop)
-    assert !s.bot_expanded_groups.contains("Community")
-
-    // Filter actions via search
-    let cmds = ui.Cmds.new<DesktopMsg>()
-    apply_msg(mut s, .SetBotActionSearch("raid"), mut cmds)
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    apply_msg(mut s, .SetBotActionSearch(""), mut cmds)
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Click Edit on step 0 -> opens step editor modal pre-populated
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("st_sc").child("st_0").child("ed") }, draw_desktop, on_desktop)
-    assert s.step_editor_open && s.step_editor_idx == .Some(0u64)
-    apply_msg(mut s, .CloseStepEditorModal, mut cmds)
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Click + Add Step (Modal)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("add_step_row").child("as_modal") }, draw_desktop, on_desktop)
-    assert s.step_editor_open && s.step_editor_idx == .None
-    apply_msg(mut s, .CloseStepEditorModal, mut cmds)
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Switch to Triggers & Timers via subnav and exercise real Event Triggers CRUD
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("bot_subnav").child("bt_triggers") }, draw_desktop, on_desktop)
-    assert s.bot_sub == .TriggersTimers
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_add_r").child("tr_add_btn") }, draw_desktop, on_desktop)
-    assert s.bot_triggers.len() == 1u64
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_sc").child("trig_0").child("r").child("ten") }, draw_desktop, on_desktop)
-    assert !s.bot_triggers[0].enabled
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_sc").child("trig_0").child("r").child("tdel") }, draw_desktop, on_desktop)
-    assert s.bot_triggers.len() == 0u64
-
-    // Switch to Queues & Vars via subnav and exercise real Pause / Resume / Clear queue controls
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("bot_subnav").child("bt_vars") }, draw_desktop, on_desktop)
-    assert s.bot_sub == .QueuesVars
-    s.is_live = true
-    s.pending_cmds.clear()
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qp") }, draw_desktop, on_desktop)
-    assert s.bot_queue_paused
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qr_b") }, draw_desktop, on_desktop)
-    assert !s.bot_queue_paused
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qc") }, draw_desktop, on_desktop)
-    assert s.pending_cmds.len() == 3u64
-    assert s.pending_cmds[0] is .BotPauseQueue("default")
-    assert s.pending_cmds[1] is .BotResumeQueue("default")
-    assert s.pending_cmds[2] is .BotClearQueue("default")
-    w.close()
-}

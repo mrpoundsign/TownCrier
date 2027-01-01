@@ -72,7 +72,7 @@ pub fn read_backup_zip(raw: [u8]) -> Vec<BackupEntry> fails { zip.Error } {
     let arch = zip.Archive.from_bytes_with(raw, opts)?
     let metas = arch.entries()
     if (metas.len() > MAX_BACKUP_ARCHIVE_ENTRIES) {
-        fail zip.Error.TooManyEntries { count: metas.len(), limit: MAX_BACKUP_ARCHIVE_ENTRIES }
+        fail .TooManyEntries { count: metas.len(), limit: MAX_BACKUP_ARCHIVE_ENTRIES }
     }
     let seen: Set<str> = Set.new()
     let out: Vec<BackupEntry> = []
@@ -81,7 +81,7 @@ pub fn read_backup_zip(raw: [u8]) -> Vec<BackupEntry> fails { zip.Error } {
         let m = metas[idx]
         let norm_key = std.text.ascii_lower_str(m.path.replace("\\", "/").trim())
         if (seen.contains(norm_key)) {
-            fail zip.Error.DuplicateEntry
+            fail .DuplicateEntry
         }
         let _ = seen.insert(norm_key)
         let rem = if (total_read <= MAX_BACKUP_TOTAL_BYTES) { MAX_BACKUP_TOTAL_BYTES - total_read } else { 0u64 }

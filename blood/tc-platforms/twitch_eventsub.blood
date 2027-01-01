@@ -190,8 +190,8 @@ fn run_eventsub_session_once(
     cfg: TwitchEventSubConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) -> bool needs { tc_tls.TlsSys, std.sys.Clock } {
     if (cfg.oauth_token.trim().is_empty()) {
         return false
@@ -291,8 +291,8 @@ pub fn run_twitch_eventsub_live(
     cfg: TwitchEventSubConfig,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
-    on_status: |bool, str| -> (),
-    on_event: |tc_chat.Event| -> (),
+    on_status: (bool, str) -> (),
+    on_event: tc_chat.Event -> (),
 ) needs { tc_tls.TlsSys, std.sys.Clock } {
     run_supervised(2000u64, 30000u64, stop_flag, global_stop, { _a, _d => () }) {
         run_eventsub_session_once(cfg, stop_flag, global_stop, on_status, on_event)

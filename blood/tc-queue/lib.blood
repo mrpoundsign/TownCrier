@@ -165,7 +165,7 @@ pub fn SpeechQueue.finish_active(mut q: SpeechQueue, spoken: bool, fallback_outc
     let outcome: ItemOutcome = if (q.active_aborted) {
         q.active_abort_outcome ?? fallback_outcome
     } else if (spoken) {
-        ItemOutcome.Spoken
+        .Spoken
     } else {
         fallback_outcome
     }

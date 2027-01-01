@@ -938,8 +938,8 @@ priv fn save_popout_shot_png(
         width.to_f32(),
         height.to_f32(),
         "TownCrier-popout-shot",
-        ui.tokens.Theme.Dark,
-        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+        .Dark,
+        .Headless { scale: .Scale1x },
     )
     if (!sh.is_open()) {
         smoke_print("SCREENSHOT_FAIL: popout headless window failed to open")
@@ -964,8 +964,8 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
         width.to_f32(),
         height.to_f32(),
         "TownCrier-docshots",
-        ui.tokens.Theme.Dark,
-        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+        .Dark,
+        .Headless { scale: .Scale1x },
     )
     if (!sh.is_open()) {
         smoke_print("SCREENSHOT_FAIL: headless window failed to open")

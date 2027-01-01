@@ -1009,7 +1009,7 @@ fn dispatch_common_host_call(
     runtime: tc_proto.RuntimeKind,
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
-    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
 ) -> Option<tc_proto.HostCallResponse> needs { std.sys.Fs } {
     let uuid = manifest.uuid.clone()
     let perms = if (manifest.permissions is .Some(p)) { p } else { tc_proto.Permissions {} }
@@ -1302,7 +1302,7 @@ pub fn dispatch_host_call_v1(
     runtime: tc_proto.RuntimeKind,
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
-    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
 ) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
     if (dispatch_common_host_call(mut ctx, manifest.clone(), runtime, now_ms, env.clone(), http_exec) is .Some(resp)) {
         return resp
@@ -1387,7 +1387,7 @@ pub fn dispatch_host_call_v1_with_kv(
     runtime: tc_proto.RuntimeKind,
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
-    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
 ) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
     if (env.body is .GetGlobalSettings) {
         hydrate_global_settings_from_kv(mut ctx, mut kv, manifest.uuid, manifest.global_settings_schema.view_of())
@@ -1456,7 +1456,7 @@ pub fn dispatch_host_call_v1_live(
     runtime: tc_proto.RuntimeKind,
     now_ms: i64,
     env: tc_proto.PluginEnvelope,
-    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
 ) -> tc_proto.HostCallResponse needs { std.sys.Fs } {
     let cur_kv = std.mem.replace(mut kv_opt, .None)
     match (move cur_kv) {
@@ -1676,7 +1676,7 @@ pub fn WasmPluginSession.dispatch_v1(
     manifest: tc_proto.Manifest,
     mut ctx: PluginHostContext,
     now_ms: i64,
-    http_exec: |tc_proto.HTTPRequest| -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
+    http_exec: tc_proto.HTTPRequest -> (tc_proto.HTTPResponse, Option<tc_proto.APIError>),
 ) -> Result<tc_proto.PluginEnvelope, str> needs { tc_wasm.WasmSys, std.sys.Fs } {
     let wire = tc_proto.HostEnvelope.encode(env)
     let raw_resp = match (sess.instance.dispatch(wire.view_of()) { hreq =>

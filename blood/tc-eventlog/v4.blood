@@ -113,8 +113,8 @@ pub fn redact_event_message(mut db: bsqlite.Database, event_id: str) needs { std
 
 pub fn end_session(mut db: bsqlite.Database, session_id: i64, ended_at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.Int(ended_at)
-        bsqlite.OwnedVal.Int(session_id)
+        .Int(ended_at)
+        .Int(session_id)
     ]
     let _ = db.exec_params("UPDATE stream_sessions SET ended_at = ? WHERE id = ?", params.view_of())?
 }

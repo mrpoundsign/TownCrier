@@ -12,9 +12,9 @@ pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let add_plats: [str; 4] = ["Twitch", "YouTube", "Kick", "TikTok"]
     tc_kit.card(mut v, "vw_bar", .Fill, .Hug, 0.0, 10.0) { mut v =>
         v.row("vw_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input(mut v, "vw_search", "Search viewers...", s.viewer_search, .Fill) { move t => DesktopMsg.SetViewerSearch(t) }
-            tc_kit.segments(mut v, "vw_pl", add_plats, s.new_viewer_platform_idx) { idx => DesktopMsg.PickNewViewerPlatform(idx) }
-            tc_kit.text_input_submit(mut v, "vw_new", "Add viewer name...", s.new_viewer_name, .Fixed { pt: 190.0 }, { move t => DesktopMsg.SetNewViewerName(t) }, .AddViewer, .None)
+            tc_kit.text_input(mut v, "vw_search", "Search viewers...", s.viewer_search, .Fill) { move t => .SetViewerSearch(t) }
+            tc_kit.segments(mut v, "vw_pl", add_plats, s.new_viewer_platform_idx) { idx => .PickNewViewerPlatform(idx) }
+            tc_kit.text_input_submit(mut v, "vw_new", "Add viewer name...", s.new_viewer_name, .Fixed { pt: 190.0 }, { move t => .SetNewViewerName(t) }, .AddViewer, .None)
             tc_kit.btn(mut v, "vw_add", "Add", .Primary, .Some(.Plus), false, .AddViewer)
         }
     }
@@ -114,7 +114,7 @@ pub fn draw_viewers(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 
 pub fn draw_logs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let sub_labels: [str; 3] = ["Live Logs", "Search & History", "Log Style"]
-    tc_kit.segments(mut v, "log_sub", sub_labels, s.logs_sub_tab) { idx => DesktopMsg.SelectLogsSubTab(idx) }
+    tc_kit.segments(mut v, "log_sub", sub_labels, s.logs_sub_tab) { idx => .SelectLogsSubTab(idx) }
     if (s.logs_sub_tab == 0u64) {
         draw_live_logs_subtab(s, mut v)
     } else if (s.logs_sub_tab == 2u64) {
@@ -237,7 +237,7 @@ priv fn log_filter_stepper<Msg>(
     prefix: str,
     labels: [str],
     selected_idx: u64,
-    on_pick: |u64| -> Msg,
+    on_pick: u64 -> Msg,
 ) {
     let n = labels.len()
     let idx = if (n > 0u64) { selected_idx % n } else { 0u64 }
@@ -385,7 +385,7 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             if (p.show_summary && sum_pos != "top") { draw_live_log_summary_bar(matched.view_of(), mut v) }
             if (p.show_chat_input) {
                 v.row("ll_in", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                    tc_kit.text_input_submit(mut v, "ll_ci", "Send chat message...", s.chat_send_input, .Fill, { move t => DesktopMsg.SetChatSendInput(t) }, .SendChatMessage, .None)
+                    tc_kit.text_input_submit(mut v, "ll_ci", "Send chat message...", s.chat_send_input, .Fill, { move t => .SetChatSendInput(t) }, .SendChatMessage, .None)
                     tc_kit.btn(mut v, "ll_sd", "Send", .Primary, .Some(.Play), false, .SendChatMessage)
                 }
             }
@@ -489,8 +489,8 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     tc_kit.card(mut v, "log_bar", .Fill, .Hug, 6.0, 10.0) { mut v =>
         // Search, user filter, and actions row
         v.row("lb_r", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.text_input_submit(mut v, "log_q", "Trigram search DB (Enter)...", s.log_search, .Fill, { move t => DesktopMsg.SetLogSearch(t) }, .SearchLogsDb, .None)
-            tc_kit.text_input_submit(mut v, "log_uq", "Filter user...", s.log_user_query, .Fixed { pt: 165.0 }, { move t => DesktopMsg.SetLogUserQuery(t) }, .SearchLogsDb, .None)
+            tc_kit.text_input_submit(mut v, "log_q", "Trigram search DB (Enter)...", s.log_search, .Fill, { move t => .SetLogSearch(t) }, .SearchLogsDb, .None)
+            tc_kit.text_input_submit(mut v, "log_uq", "Filter user...", s.log_user_query, .Fixed { pt: 165.0 }, { move t => .SetLogUserQuery(t) }, .SearchLogsDb, .None)
             tc_kit.btn(mut v, "lq_go", "Search DB", .Primary, .Some(.Search), false, .SearchLogsDb)
             tc_kit.btn(mut v, "lclr", "Clear Filters", .Secondary, .Some(.X), false, .ClearLogFilters)
             tc_kit.btn(mut v, "lexp", "JSONL", .Secondary, .Some(.FileText), false, .ExportLogsJsonl)
@@ -498,9 +498,9 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
         // Platform, Event Type, Outcome, Show STT, and Paid filters row
         v.row("lb_f2", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx) { idx => DesktopMsg.PickLogPlatform(idx) }
-            log_filter_stepper(mut v, "let_sel", "Type:", et_labels.view_of(), s.log_event_type_idx) { idx => DesktopMsg.PickLogEventType(idx) }
-            log_filter_stepper(mut v, "lout_sel", "Status:", outcome_labels.view_of(), s.log_outcome_idx) { idx => DesktopMsg.PickLogOutcome(idx) }
+            tc_kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx) { idx => .PickLogPlatform(idx) }
+            log_filter_stepper(mut v, "let_sel", "Type:", et_labels.view_of(), s.log_event_type_idx) { idx => .PickLogEventType(idx) }
+            log_filter_stepper(mut v, "lout_sel", "Status:", outcome_labels.view_of(), s.log_outcome_idx) { idx => .PickLogOutcome(idx) }
             tc_kit.toggle(mut v, "lstt", "Show STT", s.log_show_stt, .ToggleLogShowStt)
             tc_kit.toggle(mut v, "lpaid", "Paid", s.paid_only, .TogglePaidOnly)
         }
@@ -516,9 +516,9 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             }
         }
         v.row("lb_r2", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.slider(mut v, "lret", "Retention: ${s.log_retention_days}d", s.log_retention_days.to_f32(), 1.0, 180.0, 1.0, 180.0) { val => DesktopMsg.SetLogRetentionDays(val) }
+            tc_kit.slider(mut v, "lret", "Retention: ${s.log_retention_days}d", s.log_retention_days.to_f32(), 1.0, 180.0, 1.0, 180.0) { val => .SetLogRetentionDays(val) }
             tc_kit.btn(mut v, "l_bk", "Backup DB", .Secondary, .None, false, .BackupEventsDb)
-            tc_kit.text_input(mut v, "l_rst_p", "Restore DB path...", s.db_restore_path, .Fill) { move t => DesktopMsg.SetDbRestorePath(t) }
+            tc_kit.text_input(mut v, "l_rst_p", "Restore DB path...", s.db_restore_path, .Fill) { move t => .SetDbRestorePath(t) }
             tc_kit.btn(mut v, "l_rst", "Restore", .Secondary, .None, false, .RestoreEventsDb)
         }
         v.row("lb_av", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>

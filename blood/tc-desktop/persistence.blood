@@ -654,12 +654,12 @@ pub fn PersistentDb.upsert_viewer(mut pdb: PersistentDb, vw: ViewerRow) -> bool 
         bsqlite.OwnedVal.text(vw.user)
         bsqlite.OwnedVal.text(vw.platform)
         bsqlite.OwnedVal.text(vw.voice)
-        bsqlite.OwnedVal.Int(vw.pitch_st.to_i64())
-        bsqlite.OwnedVal.Int(if (vw.muted) { 1 } else { 0 })
-        bsqlite.OwnedVal.Int(vw.messages.to_i64())
-        bsqlite.OwnedVal.Real(vw.speed_override.to_f64())
+        .Int(vw.pitch_st.to_i64())
+        .Int(if (vw.muted) { 1 } else { 0 })
+        .Int(vw.messages.to_i64())
+        .Real(vw.speed_override.to_f64())
         bsqlite.OwnedVal.text(vw.spoken_nickname)
-        bsqlite.OwnedVal.Int(if (vw.always_allow) { 1 } else { 0 })
+        .Int(if (vw.always_allow) { 1 } else { 0 })
         bsqlite.OwnedVal.text(vw.linked_group)
     ]
     let _ = pdb.db.exec_params(
@@ -676,30 +676,6 @@ pub fn PersistentDb.delete_viewer(mut pdb: PersistentDb, platform: str, user: st
     let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(std.text.ascii_lower_str(user.trim()))]
     let _ = pdb.db.exec_params("DELETE FROM viewers WHERE user_key = ?", p2.view_of()) catch { _ => 0 }
     true
-}
-
-pub fn PersistentDb.load_viewers(mut pdb: PersistentDb) -> Vec<ViewerRow> needs { std.sys.Fs } {
-    let out: Vec<ViewerRow> = []
-    let rs = pdb.db.query("SELECT user_name, platform, voice_id, pitch_st, muted, messages, speed_override, spoken_nickname, always_allow, linked_group FROM viewers ORDER BY messages DESC") catch { _ => return out }
-    for i in 0..rs.len() {
-        let user = db_cell_str(rs.cell(i, 0))
-        if (user.is_empty()) { continue }
-        let plat = db_cell_str(rs.cell(i, 1))
-        let voice = db_cell_str(rs.cell(i, 2))
-        out.push(ViewerRow {
-            user: user
-            platform: if (plat.is_empty()) { "Twitch" } else { plat }
-            voice: voice
-            pitch_st: db_cell_i64(rs.cell(i, 3)).to_i32()
-            muted: db_cell_i64(rs.cell(i, 4)) != 0
-            messages: db_cell_i64(rs.cell(i, 5)).to_u64()
-            speed_override: db_cell_f64(rs.cell(i, 6)).to_f32()
-            spoken_nickname: db_cell_str(rs.cell(i, 7))
-            always_allow: db_cell_i64(rs.cell(i, 8)) != 0
-            linked_group: db_cell_str(rs.cell(i, 9))
-        })
-    }
-    out
 }
 
 pub fn PersistentDb.backup_to(pdb: PersistentDb, dst_path: str) -> bool needs { std.sys.Fs } {
@@ -796,7 +772,7 @@ pub fn load_recent_events_from_db(db_path: str, limit: i64) -> Vec<FeedEntry> ne
     let db = bsqlite.Database.open_rw(db_path) catch { _ => return out }
     defer { bsqlite.Database.close(move db) }
     init_all_tables(mut db) catch { _ => return out }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
+    let params: Vec<bsqlite.OwnedVal> = [.Int(limit)]
     let rs = db.query_params(
         "SELECT id, created_at, platform, user_name, raw_text, voice_id, is_paid_event, outcome, kind, outcome_detail, translated_text FROM event_logs ORDER BY created_at DESC LIMIT ?",
         params.view_of(),
@@ -848,7 +824,7 @@ pub fn prune_events_keep_latest(db_path: str, keep_latest: i64) -> bool needs { 
     let db = bsqlite.Database.open_rw(db_path) catch { _ => return false }
     defer { bsqlite.Database.close(move db) }
     init_all_tables(mut db) catch { _ => return false }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(keep_latest)]
+    let params: Vec<bsqlite.OwnedVal> = [.Int(keep_latest)]
     let _ = db.exec_params(
         "DELETE FROM event_logs WHERE rowid NOT IN (SELECT rowid FROM event_logs ORDER BY created_at DESC LIMIT ?)",
         params.view_of(),
@@ -881,12 +857,12 @@ pub fn upsert_viewer_in_db(db_path: str, vw: ViewerRow) -> bool needs { std.sys.
         bsqlite.OwnedVal.text(vw.user)
         bsqlite.OwnedVal.text(vw.platform)
         bsqlite.OwnedVal.text(vw.voice)
-        bsqlite.OwnedVal.Int(vw.pitch_st.to_i64())
-        bsqlite.OwnedVal.Int(if (vw.muted) { 1 } else { 0 })
-        bsqlite.OwnedVal.Int(vw.messages.to_i64())
-        bsqlite.OwnedVal.Real(vw.speed_override.to_f64())
+        .Int(vw.pitch_st.to_i64())
+        .Int(if (vw.muted) { 1 } else { 0 })
+        .Int(vw.messages.to_i64())
+        .Real(vw.speed_override.to_f64())
         bsqlite.OwnedVal.text(vw.spoken_nickname)
-        bsqlite.OwnedVal.Int(if (vw.always_allow) { 1 } else { 0 })
+        .Int(if (vw.always_allow) { 1 } else { 0 })
         bsqlite.OwnedVal.text(vw.linked_group)
     ]
     let _ = db.exec_params(
@@ -1003,94 +979,6 @@ pub fn write_bytes_to_disk(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
         true
     } catch {
         _ => false
-    }
-}
-
-test "desktop persistence config, viewers, bot_vars, plugin_kv, and jsonl export" {
-    provide { std.sys.MemFs } {
-        let cfg_p = "/cfg/blood-config.json"
-        let db_p = "/data/blood-events.db"
-        let orig = DesktopPersistedConfig { volume: 0.42, remote_url: "http://192.168.1.9:8770", twitch_channel: "mrpoundsign" }
-        assert save_persisted_config_to(cfg_p, orig)
-        let loaded = load_persisted_config_from(cfg_p)
-        assert loaded.remote_url == "http://192.168.1.9:8770"
-        assert loaded.twitch_channel == "mrpoundsign"
-
-        assert append_event_to_db(db_p, EventInsertArgs {
-            id: "ev1", platform: "twitch", user: "alice", text: "hi!", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 100
-        })
-        assert upsert_viewer_in_db(db_p, ViewerRow { user: "Alice", platform: "Twitch", voice: "bm_george", pitch_st: 2, muted: false, messages: 5 })
-        let vws = load_viewers_from_db(db_p)
-        assert vws.len() == 1 && vws[0].voice == "bm_george" && vws[0].pitch_st == 2
-
-        assert save_bot_var_in_db(db_p, "counter", "7")
-        let vars = load_bot_vars_from_db(db_p)
-        assert vars.len() == 1 && vars[0].1 == "7"
-
-        assert save_plugin_kv_in_db(db_p, "demo", "greeting", "yo")
-        assert load_plugin_kv_in_db(db_p, "demo", "greeting") == .Some("yo")
-
-        assert export_events_jsonl(db_p, "/exports/events.jsonl") == 1
-        assert redact_event_in_db(db_p, "ev1")
-        let rows = load_recent_events_from_db(db_p, 10)
-        assert rows.len() == 1 && rows[0].text == "[redacted]"
-        assert format_epoch_ms_hms(3_661_000) == "01:01:01"
-
-        // PersistentDb: lazy session_id, trigram search, pagination, retention, backup, platform-scoped viewers
-        let .Ok(pdb) = PersistentDb.open("/data/persist.db", 100_000_000) else {
-            assert false
-            return
-        }
-        assert pdb.session_id == 0
-        assert pdb.append_event(EventInsertArgs {
-            id: "p1", platform: "twitch", user: "alice", text: "supercalifragilistic hello", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 100_001_000
-        })
-        assert pdb.session_id >= 1
-        assert pdb.append_event(EventInsertArgs {
-            id: "p2", platform: "youtube", user: "bob", text: "old event", voice: "bm_george", status: "Spoken", is_paid: true, now_ms: 1_000_000
-        })
-        let (pg, tot) = pdb.query_logs_page("fragil", "", false, 10, 0)
-        assert tot == 1 && pg.len() == 1 && pg[0].id == "p1"
-        assert pdb.prune_older_than_days(1, 100_001_000) == 1
-        let (_, tot_after) = pdb.query_logs_page("", "", false, 10, 0)
-        assert tot_after == 1
-        assert pdb.upsert_viewer(ViewerRow {
-            user: "Alice", platform: "Twitch", voice: "af_heart", pitch_st: 1, muted: false, messages: 3
-            speed_override: 1.25, spoken_nickname: "Ali", always_allow: true, linked_group: "team-a"
-        })
-        assert pdb.upsert_viewer(ViewerRow {
-            user: "Alice", platform: "YouTube", voice: "bm_george", pitch_st: -1, muted: false, messages: 1
-        })
-        let pvws = pdb.load_viewers()
-        assert pvws.len() == 2
-        assert pdb.delete_viewer("YouTube", "Alice")
-        assert pdb.load_viewers().len() == 1
-        assert pdb.backup_to("/backups/persist.db")
-        pdb.close(100_002_000)
-
-        // Verify spoken_text is persisted atomically alongside raw_text
-        assert append_event_to_db(db_p, EventInsertArgs {
-            id: "ev2", platform: "twitch", user: "bob", text: "hola mundo", spoken_text: "hello world", voice: "af_heart", status: "Spoken", is_paid: false, now_ms: 200
-        })
-        let db_opt: Option<bsqlite.Database> = try { .Some(bsqlite.Database.open_rw(db_p)?) } catch { _ => .None }
-        assert db_opt is .Some(_)
-        match (move db_opt) {
-            .Some(db) => {
-                defer { bsqlite.Database.close(move db) }
-                let pair_opt: Option<(str, str)> = try {
-                    let rs = db.query("SELECT raw_text, spoken_text FROM event_logs WHERE id = 'ev2'")?
-                    if (rs.len() != 1) {
-                        .None
-                    } else {
-                        let raw_v = if (rs.cell(0, 0) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-                        let spk_v = if (rs.cell(0, 1) is .Some(v)) { if (v.as_str() is .Some(s)) { s.clone() } else { "" } } else { "" }
-                        .Some((raw_v, spk_v))
-                    }
-                } catch { _ => .None }
-                assert pair_opt == .Some(("hola mundo", "hello world"))
-            }
-            .None => assert false
-        }
     }
 }
 

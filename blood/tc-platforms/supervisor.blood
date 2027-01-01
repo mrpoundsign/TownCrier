@@ -54,8 +54,8 @@ pub fn run_supervised(
     max_ms: u64,
     stop_flag: std.sync.Atomic<bool>,
     global_stop: std.sync.Atomic<bool>,
-    on_backoff: |u64, u64| -> (),
-    run_once: || -> bool,
+    on_backoff: (u64, u64) -> (),
+    run_once: () -> bool,
 ) needs { std.sys.Clock } {
     let sup = BackoffSupervisor.new(min_ms, max_ms)
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {

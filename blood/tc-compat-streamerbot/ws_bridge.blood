@@ -361,9 +361,9 @@ pub fn run_sb_bridge_once(
     cfg: SbBridgeConfig,
     stop_flag: std.sync.Atomic<bool>,
     cmd_rx: std.sync.Channel<SbBridgeCommand>,
-    on_status: |SbBridgeState, str| -> (),
-    on_event: |SbBridgeEvent| -> (),
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    on_status: (SbBridgeState, str) -> (),
+    on_event: SbBridgeEvent -> (),
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let url = build_sb_bridge_url(cfg)
     on_status(.Connecting, "Connecting to Streamer.bot at ${url}...")
     let ws = http.WsConn.connect(url, [], .None, http.WsDialConfig {

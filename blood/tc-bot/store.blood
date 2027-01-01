@@ -169,7 +169,7 @@ pub fn store_set_global_var(mut db: bsqlite.Database, key: str, kind: str, val: 
         bsqlite.OwnedVal.text(clean)
         bsqlite.OwnedVal.text(nk)
         bsqlite.OwnedVal.text(eff_val)
-        bsqlite.OwnedVal.Int(now_ms)
+        .Int(now_ms)
     ]
     let _ = db.exec_params("INSERT OR REPLACE INTO global_vars(key, kind, value, updated_at) VALUES(?, ?, ?, ?)", params.view_of())?
 }
@@ -258,7 +258,7 @@ pub fn store_set_session_var(mut db: bsqlite.Database, key: str, kind: str, val:
     let nk = normalize_var_kind(kind)
     let eff_val = if (nk == "list") { format_bot_list(parse_bot_list(val).view_of()) } else { val.clone() }
     let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(clean), bsqlite.OwnedVal.text(nk), bsqlite.OwnedVal.text(eff_val), bsqlite.OwnedVal.Int(now_ms)
+        bsqlite.OwnedVal.text(clean), bsqlite.OwnedVal.text(nk), bsqlite.OwnedVal.text(eff_val), .Int(now_ms)
     ]
     let _ = db.exec_params("INSERT OR REPLACE INTO session_vars(key, kind, value, updated_at) VALUES(?, ?, ?, ?)", params.view_of())?
     store_set_meta(mut db, "session_last_active_at", "${now_ms}")?
@@ -415,7 +415,7 @@ pub fn store_set_user_var(mut db: bsqlite.Database, platform: str, user_id: str,
     let eff_val = if (nk == "list") { format_bot_list(parse_bot_list(val).view_of()) } else { val.clone() }
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(uid), bsqlite.OwnedVal.text(k)
-        bsqlite.OwnedVal.text(nk), bsqlite.OwnedVal.text(eff_val), bsqlite.OwnedVal.Int(now_ms)
+        bsqlite.OwnedVal.text(nk), bsqlite.OwnedVal.text(eff_val), .Int(now_ms)
     ]
     let _ = db.exec_params("INSERT OR REPLACE INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES(?, ?, ?, ?, ?, ?)", params.view_of())?
 }
@@ -679,7 +679,7 @@ pub fn store_list_groups(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.F
 pub fn store_add_quote(mut db: bsqlite.Database, platform: str, user_id: str, user_name: str, game_name: str, quote: str, now_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(platform), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(user_name)
-        bsqlite.OwnedVal.text(game_name), bsqlite.OwnedVal.text(quote), bsqlite.OwnedVal.Int(now_ms)
+        bsqlite.OwnedVal.text(game_name), bsqlite.OwnedVal.text(quote), .Int(now_ms)
     ]
     let _ = db.exec_params("INSERT INTO bot_quotes(platform, user_id, user_name, game_name, quote, created_at) VALUES(?, ?, ?, ?, ?, ?)", params.view_of())?
     let rs = db.query("SELECT MAX(id) FROM bot_quotes")?
@@ -687,14 +687,14 @@ pub fn store_add_quote(mut db: bsqlite.Database, platform: str, user_id: str, us
 }
 
 pub fn store_get_quote(mut db: bsqlite.Database, id: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let params: Vec<bsqlite.OwnedVal> = [.Int(id)]
     let rs = db.query_params("SELECT quote FROM bot_quotes WHERE id = ?", params.view_of())?
     if (rs.len() == 0) { return .None }
     .Some(cell_str(rs.cell(0, 0)))
 }
 
 pub fn store_get_quote_entry(mut db: bsqlite.Database, id: i64) -> Option<QuoteEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let params: Vec<bsqlite.OwnedVal> = [.Int(id)]
     let rs = db.query_params("SELECT id, platform, user_id, user_name, game_name, quote, created_at FROM bot_quotes WHERE id = ?", params.view_of())?
     if (rs.len() == 0) { return .None }
     .Some(QuoteEntry {
@@ -738,7 +738,7 @@ pub fn store_count_quotes(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } 
 }
 
 pub fn store_delete_quote(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let params: Vec<bsqlite.OwnedVal> = [.Int(id)]
     let _ = db.exec_params("DELETE FROM bot_quotes WHERE id = ?", params.view_of())?
 }
 
@@ -749,7 +749,7 @@ pub fn store_inc_reward_counter(mut db: bsqlite.Database, reward_id: str, user_i
     let next = prev + 1
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(reward_id), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(user_login)
-        bsqlite.OwnedVal.text(user_name), bsqlite.OwnedVal.Int(next), bsqlite.OwnedVal.Int(now_ms)
+        bsqlite.OwnedVal.text(user_name), .Int(next), .Int(now_ms)
     ]
     let _ = db.exec_params("INSERT OR REPLACE INTO reward_user_counters(reward_id, user_id, user_login, user_name, count, last_redeemed) VALUES(?, ?, ?, ?, ?, ?)", params.view_of())?
     next
@@ -890,9 +890,7 @@ pub fn BotStateStore.close(move s: BotStateStore) needs { std.sys.Fs } {
 }
 
 pub fn BotStateStore.drain_global_var_changes(mut s: BotStateStore) -> Vec<GlobalVarChange> {
-    let out = s.pending_changes.clone()
-    s.pending_changes.clear()
-    out
+    std.mem.take(mut s.pending_changes)
 }
 
 pub fn BotStateStore.set_var(mut s: BotStateStore, scope: str, key: str, kind: str, val: str, platform: str, user_id: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
