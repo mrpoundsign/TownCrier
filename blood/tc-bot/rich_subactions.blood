@@ -199,31 +199,288 @@ pub fn render_bot_deck_tile_svg(icon: str, color: str, bg: str, title: str, subt
     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"144\" height=\"144\" viewBox=\"0 0 144 144\"><rect width=\"144\" height=\"144\" rx=\"16\" fill=\"${eff_bg}\" stroke=\"${eff_fg}\" stroke-width=\"4\"/>${badge}<text x=\"72\" y=\"52\" text-anchor=\"middle\" fill=\"${eff_fg}\" font-size=\"16\" font-family=\"sans-serif\">${icon_lbl}</text><text x=\"72\" y=\"92\" text-anchor=\"middle\" fill=\"#F8FAFC\" font-size=\"18\" font-weight=\"bold\" font-family=\"sans-serif\">${esc_title}</text><text x=\"72\" y=\"118\" text-anchor=\"middle\" fill=\"#94A3B8\" font-size=\"13\" font-family=\"sans-serif\">${esc_sub}</text></svg>"
 }
 
-// Validates a bot File I/O path against null bytes and directory traversal (internal/bot/subactions.go parity).
+pub const MAX_BOT_FILE_READ_BYTES: u64 = 2_097_152u64
+
+fn has_null_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if (s.byte(i) == 0u8) { return true }
+    }
+    false
+}
+
+fn is_bot_abs_or_volume_path(p: str) -> bool {
+    std.path.is_abs_in(.Posix, p)
+        || std.path.has_win_prefix(p)
+        || p.starts_with("\\")
+        || (p.len() >= 2u64 && p.byte(1u64) == ':')
+}
+
+fn is_win_flavor_path(p: str) -> bool {
+    std.path.has_win_prefix(p) || p.starts_with("\\")
+}
+
+// Validates a bot File I/O path against null bytes, drive/backslash escapes, and directory traversal (internal/bot/subactions.go parity).
 pub fn validate_bot_file_path(template_path: str, resolved_path: str, base_dir: str) -> Result<str, str> {
     let tpl = template_path.trim()
     let res = resolved_path.trim()
+    let clean_base_raw = base_dir.trim()
     if (tpl.is_empty() || res.is_empty()) { return .Err("empty file path") }
-    for i in 0..res.len() {
-        if (res.byte(i) == 0u8) { return .Err("file path contains null byte") }
-    }
-    let norm = std.path.normalize(res)
-    let tpl_abs = tpl.starts_with("/") || (tpl.len() >= 2u64 && tpl.byte(1u64) == ':')
-    let res_abs = res.starts_with("/") || (res.len() >= 2u64 && res.byte(1u64) == ':')
+    if (has_null_byte(tpl) || has_null_byte(res)) { return .Err("file path contains null byte") }
+
+    let tpl_abs = is_bot_abs_or_volume_path(tpl)
+    let res_abs = is_bot_abs_or_volume_path(res)
     if (!tpl_abs) {
         if (res_abs) { return .Err("relative file path resolved to absolute path") }
-        if (norm == ".." || norm.starts_with("../") || norm.contains("/../")) {
-            return .Err("file path escapes bot data directory")
+        let use_win = is_win_flavor_path(clean_base_raw)
+        let flavor = if (use_win) { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+        let res_norm_in = if (use_win) { res.clone() } else { res.replace("\\", "/") }
+        if (!clean_base_raw.is_empty()) {
+            let base_norm = std.path.normalize_in(flavor, clean_base_raw)
+            let joined = std.path.normalize_in(flavor, std.path.join_in(flavor, base_norm, res_norm_in))
+            if (!std.path.is_under_in(flavor, joined, base_norm)) {
+                return .Err("file path escapes bot data directory")
+            }
+            return .Ok(joined)
         }
-        if (!base_dir.trim().is_empty()) {
-            return .Ok(std.path.join(base_dir.trim(), norm))
+        let clean = std.path.normalize_in(.Posix, res.replace("\\", "/"))
+        if (clean == "." || clean == ".." || clean.starts_with("../") || clean.contains("/../")) {
+            return .Err("file path escapes working directory")
         }
-        return .Ok(norm)
+        return .Ok(clean)
     }
-    if (norm.contains("/../") || norm.ends_with("/..")) {
+
+    let use_win = is_win_flavor_path(tpl) || is_win_flavor_path(res)
+    let flavor = if (use_win) { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let res_in = if (use_win) { res.clone() } else { res.replace("\\", "/") }
+    let clean = std.path.normalize_in(flavor, res_in)
+    let pct_opt: Option<u64> = try { .Some(tpl.find("%")?) } catch { NotFound { .. } => .None }
+    if (pct_opt is .Some(pi)) {
+        let prefix = tpl[0..pi].clone()
+        let prefix_in = if (use_win) { prefix.clone() } else { prefix.replace("\\", "/") }
+        let static_base = if (prefix_in.ends_with("/") || prefix_in.ends_with("\\")) {
+            std.path.normalize_in(flavor, prefix_in)
+        } else {
+            let par_opt: Option<str> = try { .Some(std.path.parent_in(flavor, prefix_in)?) } catch { NotFound { .. } => .None }
+            match (par_opt) {
+                .Some(par) => std.path.normalize_in(flavor, par)
+                .None => std.path.normalize_in(flavor, prefix_in)
+            }
+        }
+        if (!std.path.is_under_in(flavor, clean, static_base)) {
+            return .Err("file path escapes base directory")
+        }
+    }
+    if (clean.contains("/../") || clean.ends_with("/..") || clean.contains("\\..\\") || clean.ends_with("\\..")) {
         return .Err("file path contains parent traversal")
     }
-    .Ok(norm)
+    .Ok(clean)
+}
+
+fn split_clean_lines(content: str, drop_empty: bool) -> Vec<str> {
+    let normalized = content.replace("\r\n", "\n")
+    let raw_lines = normalized.split("\n")
+    let out: Vec<str> = []
+    for ln in raw_lines {
+        let clean = if (ln.ends_with("\r")) { ln[0..(ln.len() - 1u64)].clone() } else { ln.clone() }
+        if (drop_empty && clean.is_empty()) { continue }
+        out.push(clean)
+    }
+    out
+}
+
+fn trim_right_crlf(s: str) -> str {
+    let end = s.len()
+    while (end > 0u64) {
+        let b = s.byte(end - 1u64)
+        if (b == '\r' || b == '\n') { end -= 1u64 } else { break }
+    }
+    s[0..end].clone()
+}
+
+fn bot_path_flavor(path: str) -> std.path.PathFlavor {
+    if (is_win_flavor_path(path)) { .Windows } else { .Posix }
+}
+
+fn bot_file_basename(path: str) -> str {
+    let flavor = bot_path_flavor(path)
+    try { std.path.file_name_in(flavor, path)? } catch { NotFound { .. } => path.clone() }
+}
+
+fn bot_parent_dir(path: str) -> Option<str> {
+    let flavor = bot_path_flavor(path)
+    try { .Some(std.path.parent_in(flavor, path)?) } catch { NotFound { .. } => .None }
+}
+
+fn stat_target_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if (st.kind is .Symlink) {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
+        defer std.sys.Fs.close_quiet(move fd)
+        let fst = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+        return .Some(fst.kind)
+    }
+    .Some(st.kind)
+}
+
+fn read_bot_file_capped(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path, MAX_BOT_FILE_READ_BYTES) catch {
+        std.sys.IoError { kind, path: _ } => return .Err("io error: ${kind}")
+    }
+    let text = raw.to_str() catch {
+        _ => return .Err("invalid UTF-8 content")
+    }
+    .Ok(text)
+}
+
+fn append_bot_file_text(path: str, payload: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, payload)?
+}
+
+// Executes a validated bot file_io operation directly against std.sys.Fs (Go execFileIOSubAction parity).
+pub fn exec_file_io_fs(
+    op: str,
+    safe_path: str,
+    text: str,
+    value: str,
+    save_var: str,
+    count: i64,
+    mut ctx: TemplateContext,
+) -> (StepStatus, str) needs { std.sys.Fs } {
+    let fop = std.text.ascii_lower_str(op.trim())
+    let eff_op = if (fop.is_empty()) { "read_random_line" } else { fop }
+    let sv_trimmed = save_var.trim()
+    let eff_save_var = if (sv_trimmed.is_empty()) { "rawLine" } else { sv_trimmed }
+    let base = bot_file_basename(safe_path)
+
+    if (eff_op == "read_random_line") {
+        let content = match (read_bot_file_capped(safe_path)) {
+            .Ok(s) => s
+            .Err(e) => return (.Error, "read_random_line \"${safe_path}\" — error: ${e}")
+        }
+        let lines = split_clean_lines(content, true)
+        ctx.args.insert("lineCount", "${lines.len()}")
+        if (lines.len() == 0u64) {
+            ctx.args.insert(eff_save_var.clone(), "")
+            ctx.args.insert("randomLine", "")
+            return (.Warning, "read_random_line \"${safe_path}\" — file empty")
+        }
+        if (count <= 1) {
+            let idx = next_rand(mut ctx) % lines.len()
+            let picked = lines[idx].clone()
+            ctx.args.insert(eff_save_var.clone(), picked.clone())
+            ctx.args.insert("randomLine", picked.clone())
+            ctx.args.insert("randomLine0", picked)
+            return (.Ok, "read_random_line \"${base}\" -> %${eff_save_var}% (${lines.len()} lines)")
+        }
+        let n_pick = std.num.min<u64>(count.to_u64(), lines.len())
+        let perm: Vec<u64> = []
+        for i in 0..lines.len() { perm.push(i) }
+        for i in 0..n_pick {
+            let rem = lines.len() - i
+            let j = i + (next_rand(mut ctx) % rem)
+            let tmp = perm[i]
+            perm[i] = perm[j]
+            perm[j] = tmp
+        }
+        for i in 0..n_pick {
+            ctx.args.insert("randomLine${i}", lines[perm[i]].clone())
+        }
+        let picked = lines[perm[0]].clone()
+        ctx.args.insert(eff_save_var.clone(), picked.clone())
+        ctx.args.insert("randomLine", picked)
+        return (.Ok, "read_random_line \"${base}\" x${n_pick} (${lines.len()} lines)")
+    }
+
+    if (eff_op == "read_line") {
+        let content = match (read_bot_file_capped(safe_path)) {
+            .Ok(s) => s
+            .Err(e) => return (.Error, "read_line \"${safe_path}\" — error: ${e}")
+        }
+        let lines = split_clean_lines(content, false)
+        let idx_str = value.trim()
+        let idx_opt: Option<i64> = try { .Some(std.num.parse_i64(idx_str)?) } catch { Malformed { .. } | std.Overflow { .. } => .None }
+        let .Some(idx) = idx_opt else {
+            ctx.args.insert(eff_save_var.clone(), "")
+            return (.Warning, "read_line \"${base}\" index \"${idx_str}\" out of range (0..${lines.len().to_i64() - 1})")
+        }
+        if (idx < 0 || idx.to_u64() >= lines.len()) {
+            ctx.args.insert(eff_save_var.clone(), "")
+            return (.Warning, "read_line \"${base}\" index \"${idx_str}\" out of range (0..${lines.len().to_i64() - 1})")
+        }
+        ctx.args.insert(eff_save_var.clone(), lines[idx.to_u64()].clone())
+        return (.Ok, "read_line \"${base}\"[${idx}] -> %${eff_save_var}%")
+    }
+
+    if (eff_op == "read_lines" || eff_op == "read_text") {
+        let content = match (read_bot_file_capped(safe_path)) {
+            .Ok(s) => s
+            .Err(e) => return (.Error, "${eff_op} \"${safe_path}\" — error: ${e}")
+        }
+        let trimmed = trim_right_crlf(content)
+        ctx.args.insert(eff_save_var.clone(), trimmed.clone())
+        let lines = split_clean_lines(trimmed, false)
+        ctx.args.insert("${eff_save_var}Count", "${lines.len()}")
+        let limit = std.num.min<u64>(lines.len(), 200u64)
+        for i in 0..limit {
+            ctx.args.insert("line${i}", lines[i].clone())
+        }
+        return (.Ok, "${eff_op} \"${base}\" -> %${eff_save_var}% (${trimmed.len()} bytes)")
+    }
+
+    if (eff_op == "write_line" || eff_op == "write_text") {
+        if (bot_parent_dir(safe_path) is .Some(par)) {
+            if (!par.is_empty() && par != ".") {
+                std.sys.Fs.make_dir_all(par) catch {
+                    std.sys.IoError { kind, path: _ } => return (.Error, "${eff_op} mkdir \"${safe_path}\" — error: ${kind}")
+                }
+            }
+        }
+        std.sys.write_text(safe_path, text) catch {
+            std.sys.IoError { kind, path: _ } => return (.Error, "${eff_op} \"${safe_path}\" — error: ${kind}")
+        }
+        return (.Ok, "${eff_op} \"${base}\" (${text.len()} bytes)")
+    }
+
+    if (eff_op == "append_line") {
+        let payload = if (text.ends_with("\n")) { text.clone() } else { "${text}\n" }
+        if (bot_parent_dir(safe_path) is .Some(par)) {
+            if (!par.is_empty() && par != ".") {
+                std.sys.Fs.make_dir_all(par) catch {
+                    std.sys.IoError { kind, path: _ } => return (.Error, "append_line mkdir \"${safe_path}\" — error: ${kind}")
+                }
+            }
+        }
+        append_bot_file_text(safe_path, payload) catch {
+            std.sys.IoError { kind, path: _ } => return (.Error, "append_line \"${safe_path}\" — error: ${kind}")
+        }
+        return (.Ok, "append_line \"${base}\" (${payload.len()} bytes)")
+    }
+
+    if (eff_op == "file_exists") {
+        let target_var = if (sv_trimmed.is_empty()) { "fileExists" } else { sv_trimmed }
+        let exists = match (stat_target_kind(safe_path)) {
+            .Some(.File) => true
+            _ => false
+        }
+        let val = if (exists) { "True" } else { "False" }
+        ctx.args.insert(target_var.clone(), val.clone())
+        return (.Ok, "file_exists \"${base}\" -> %${target_var}% = ${val}")
+    }
+
+    if (eff_op == "folder_exists") {
+        let target_var = if (sv_trimmed.is_empty()) { "folderExists" } else { sv_trimmed }
+        let exists = match (stat_target_kind(safe_path)) {
+            .Some(.Dir) => true
+            _ => false
+        }
+        let val = if (exists) { "True" } else { "False" }
+        ctx.args.insert(target_var.clone(), val.clone())
+        return (.Ok, "folder_exists \"${base}\" -> %${target_var}% = ${val}")
+    }
+
+    (.Warning, "Unsupported file operation \"${eff_op}\"")
 }
 
 // Guards interpolated HTTP URLs against control chars, unexpected userinfo, and host injection.
@@ -510,7 +767,24 @@ fn interpolate_params_map(params: Map<str, str>, mut ctx: TemplateContext) -> Ma
     out
 }
 
-fn exec_steps_tree_with_plugin(
+fn find_rich_action(rt: RichRuntimeState, target_id: str) -> Option<RichActionDef> {
+    let clean = target_id.trim()
+    if (clean.is_empty()) { return .None }
+    if (rt.actions.lookup(clean) is .Some(direct)) {
+        return .Some(direct)
+    }
+    let want_l = std.text.ascii_lower_str(clean)
+    for ak in rt.actions.keys_view() {
+        if (rt.actions.lookup(ak) is .Some(a)) {
+            if (std.text.ascii_lower_str(a.name.trim()) == want_l) {
+                return .Some(a)
+            }
+        }
+    }
+    .None
+}
+
+fn exec_steps_tree_with_handlers(
     action_id: str,
     action_name: str,
     steps: [RichSubAction],
@@ -520,6 +794,7 @@ fn exec_steps_tree_with_plugin(
     depth: u64,
     dry_run: bool,
     on_plugin_action: (str, str, Map<str, str>) -> PluginActionOutcome,
+    on_file_io: (str, str, str, str, str, i64, mut TemplateContext) -> (StepStatus, str) from { on_file_io },
 ) -> Vec<StepTrace> {
     let tree_nodes: Vec<StepTrace> = []
     if (depth >= MAX_ACTION_DEPTH) {
@@ -658,61 +933,164 @@ fn exec_steps_tree_with_plugin(
             let rhs = render_template(sa.value, mut ctx)
             let matched = eval_rich_condition(sa.target, lhs, t_op, rhs, sa.case_insensitive, rt, ctx)
             let branch_lbl = if (matched) { "Then" } else { "Else" }
-            let detail = "${lhs} ${t_op} ${rhs} -> ${branch_lbl}"
+            let eff_op_lbl = if (t_op.is_empty()) { "==" } else { t_op.clone() }
+            let detail = "${lhs} ${eff_op_lbl} ${rhs} -> ${branch_lbl}"
             let header = record_step_trace(mut out, action_id, action_name, depth, "if_else", "If / Else", detail, .Ok, [])
             let children = if (matched) {
-                exec_steps_tree_with_plugin(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
+                exec_steps_tree_with_handlers(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
             } else {
-                exec_steps_tree_with_plugin(action_id, action_name, sa.else_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
+                exec_steps_tree_with_handlers(action_id, action_name, sa.else_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
             }
             header.children = children
             tree_nodes.push(header)
         } else if (k == "repeat") {
-            let cnt_f = std.num.parse_f64(t_value.trim()) ?? 0.0
-            let cnt_raw = if (cnt_f > 0.0) { std.f64.trunc(cnt_f).to_u64() } else { 0u64 }
-            let cnt = std.num.min<u64>(cnt_raw, MAX_LOOP_ITERS)
-            let header = record_step_trace(mut out, action_id, action_name, depth, "repeat", "Repeat", "${cnt} iteration(s)", .Ok, [])
-            out.loop_depth += 1u64
-            let all_kids: Vec<StepTrace> = []
-            for ri in 0..cnt {
-                if (out.broken) { break }
-                ctx.args.insert("repeatIndex", "${ri}")
-                ctx.args.insert("loopIndex", "${ri}")
-                ctx.args.insert("loopIteration", "${ri + 1u64}")
-                ctx.args.insert("loopCount", "${cnt}")
-                let iter_kids = exec_steps_tree_with_plugin(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
-                for c in iter_kids { all_kids.push(c.clone()) }
-                if (out.loop_break) { out.loop_break = false; break }
-                if (out.loop_continue) { out.loop_continue = false }
+            let target_act_id = (eff_params.lookup("target_action_id") ?? "").trim()
+            let inline = sa.then_steps.len() > 0u64 || target_act_id.is_empty()
+            if (!inline) {
+                if (depth >= MAX_ACTION_DEPTH) {
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "repeat", "Repeat", "Skipped: max recursion depth reached", .Warning, []))
+                } else {
+                    let found_opt = find_rich_action(rt, target_act_id)
+                    let .Some(sub_act) = found_opt else {
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "repeat", "Repeat", "Skipped: target action '${target_act_id}' unavailable", .Warning, []))
+                        continue
+                    }
+                    if (!sub_act.enabled) {
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "repeat", "Repeat", "Skipped: target action '${target_act_id}' disabled", .Warning, []))
+                    } else {
+                        let cnt_f = std.num.parse_f64(t_value.trim()) ?? -1.0
+                        if (cnt_f < 0.0) {
+                            tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "repeat", "Repeat", "Skipped: invalid repeat count '${t_value}'", .Warning, []))
+                        } else {
+                            let cnt_raw = std.f64.trunc(cnt_f).to_u64()
+                            let cnt = std.num.min<u64>(cnt_raw, MAX_LOOP_ITERS)
+                            let header = record_step_trace(mut out, action_id, action_name, depth, "repeat", "Repeat", "${cnt} time(s) -> ${sub_act.name}", .Ok, [])
+                            let all_kids: Vec<StepTrace> = []
+                            let stop_on_break = (eff_params.lookup("stop_on_break") ?? "false") == "true"
+                            let sub_id = sub_act.id.clone()
+                            let sub_name = sub_act.name.clone()
+                            let sub_steps = sub_act.sub_actions.view_of()
+                            for ri in 0..cnt {
+                                if (out.broken) { break }
+                                ctx.args.insert("repeatIndex", "${ri}")
+                                ctx.args.insert("loopIndex", "${ri}")
+                                ctx.args.insert("loopIteration", "${ri + 1u64}")
+                                ctx.args.insert("loopCount", "${cnt}")
+                                let prev_soe = out.stop_on_error
+                                let prev_brk = out.broken
+                                let prev_ierr = out.had_error
+                                out.stop_on_error = sub_act.stop_on_error
+                                out.broken = false
+                                let iter_kids = exec_steps_tree_with_handlers(sub_id, sub_name, sub_steps, mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
+                                for c in iter_kids { all_kids.push(c.clone()) }
+                                let child_broken = out.broken
+                                out.stop_on_error = prev_soe
+                                out.broken = prev_brk
+                                out.loop_break = false
+                                out.loop_continue = false
+                                if (!prev_ierr && out.had_error && (sa.stop_on_error || prev_soe)) { break }
+                                if (child_broken && stop_on_break) { break }
+                            }
+                            header.children = all_kids
+                            tree_nodes.push(header)
+                        }
+                    }
+                }
+            } else {
+                let cnt_f = std.num.parse_f64(t_value.trim()) ?? 0.0
+                let cnt_raw = if (cnt_f > 0.0) { std.f64.trunc(cnt_f).to_u64() } else { 0u64 }
+                let cnt = std.num.min<u64>(cnt_raw, MAX_LOOP_ITERS)
+                let header = record_step_trace(mut out, action_id, action_name, depth, "repeat", "Repeat", "${cnt} iteration(s)", .Ok, [])
+                out.loop_depth += 1u64
+                let all_kids: Vec<StepTrace> = []
+                for ri in 0..cnt {
+                    if (out.broken) { break }
+                    ctx.args.insert("repeatIndex", "${ri}")
+                    ctx.args.insert("loopIndex", "${ri}")
+                    ctx.args.insert("loopIteration", "${ri + 1u64}")
+                    ctx.args.insert("loopCount", "${cnt}")
+                    let iter_kids = exec_steps_tree_with_handlers(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
+                    for c in iter_kids { all_kids.push(c.clone()) }
+                    if (out.loop_break) { out.loop_break = false; break }
+                    if (out.loop_continue) { out.loop_continue = false }
+                }
+                out.loop_depth -= 1u64
+                header.children = all_kids
+                tree_nodes.push(header)
             }
-            out.loop_depth -= 1u64
-            header.children = all_kids
-            tree_nodes.push(header)
         } else if (k == "foreach") {
+            let target_act_id = (eff_params.lookup("target_action_id") ?? "").trim()
+            let inline = sa.then_steps.len() > 0u64 || target_act_id.is_empty()
             let items = parse_bot_list(t_value)
             let cap = std.num.min<u64>(items.len(), MAX_LOOP_ITERS)
             let item_var = (eff_params.lookup("item_var") ?? "item").trim()
             if (item_var.is_empty() || item_var == "loopIndex" || item_var == "loopIteration" || item_var == "loopCount") {
                 item_var = "item"
             }
-            let header = record_step_trace(mut out, action_id, action_name, depth, "foreach", "For Each", "${cap} item(s) as %${item_var}%", .Ok, [])
-            out.loop_depth += 1u64
-            let all_kids: Vec<StepTrace> = []
-            for fi in 0..cap {
-                if (out.broken) { break }
-                ctx.args.insert(item_var.clone(), items[fi].clone())
-                ctx.args.insert("itemIndex", "${fi}")
-                ctx.args.insert("loopIndex", "${fi}")
-                ctx.args.insert("loopIteration", "${fi + 1u64}")
-                ctx.args.insert("loopCount", "${cap}")
-                let iter_kids = exec_steps_tree_with_plugin(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
-                for c in iter_kids { all_kids.push(c.clone()) }
-                if (out.loop_break) { out.loop_break = false; break }
-                if (out.loop_continue) { out.loop_continue = false }
+            if (!inline) {
+                if (depth >= MAX_ACTION_DEPTH) {
+                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "foreach", "For Each", "Skipped: max recursion depth reached", .Warning, []))
+                } else {
+                    let found_opt = find_rich_action(rt, target_act_id)
+                    let .Some(sub_act) = found_opt else {
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "foreach", "For Each", "Skipped: target action '${target_act_id}' unavailable", .Warning, []))
+                        continue
+                    }
+                    if (!sub_act.enabled) {
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "foreach", "For Each", "Skipped: target action '${target_act_id}' disabled", .Warning, []))
+                    } else {
+                        let header = record_step_trace(mut out, action_id, action_name, depth, "foreach", "For Each", "${cap} item(s) -> ${sub_act.name} (%${item_var}%)", .Ok, [])
+                        let all_kids: Vec<StepTrace> = []
+                        let stop_on_break = (eff_params.lookup("stop_on_break") ?? "false") == "true"
+                        let sub_id = sub_act.id.clone()
+                        let sub_name = sub_act.name.clone()
+                        let sub_steps = sub_act.sub_actions.view_of()
+                        for fi in 0..cap {
+                            if (out.broken) { break }
+                            ctx.args.insert(item_var.clone(), items[fi].clone())
+                            ctx.args.insert("itemIndex", "${fi}")
+                            ctx.args.insert("loopIndex", "${fi}")
+                            ctx.args.insert("loopIteration", "${fi + 1u64}")
+                            ctx.args.insert("loopCount", "${cap}")
+                            let prev_soe = out.stop_on_error
+                            let prev_brk = out.broken
+                            let prev_ierr = out.had_error
+                            out.stop_on_error = sub_act.stop_on_error
+                            out.broken = false
+                            let iter_kids = exec_steps_tree_with_handlers(sub_id, sub_name, sub_steps, mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
+                            for c in iter_kids { all_kids.push(c.clone()) }
+                            let child_broken = out.broken
+                            out.stop_on_error = prev_soe
+                            out.broken = prev_brk
+                            out.loop_break = false
+                            out.loop_continue = false
+                            if (!prev_ierr && out.had_error && (sa.stop_on_error || prev_soe)) { break }
+                            if (child_broken && stop_on_break) { break }
+                        }
+                        header.children = all_kids
+                        tree_nodes.push(header)
+                    }
+                }
+            } else {
+                let header = record_step_trace(mut out, action_id, action_name, depth, "foreach", "For Each", "${cap} item(s) as %${item_var}%", .Ok, [])
+                out.loop_depth += 1u64
+                let all_kids: Vec<StepTrace> = []
+                for fi in 0..cap {
+                    if (out.broken) { break }
+                    ctx.args.insert(item_var.clone(), items[fi].clone())
+                    ctx.args.insert("itemIndex", "${fi}")
+                    ctx.args.insert("loopIndex", "${fi}")
+                    ctx.args.insert("loopIteration", "${fi + 1u64}")
+                    ctx.args.insert("loopCount", "${cap}")
+                    let iter_kids = exec_steps_tree_with_handlers(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
+                    for c in iter_kids { all_kids.push(c.clone()) }
+                    if (out.loop_break) { out.loop_break = false; break }
+                    if (out.loop_continue) { out.loop_continue = false }
+                }
+                out.loop_depth -= 1u64
+                header.children = all_kids
+                tree_nodes.push(header)
             }
-            out.loop_depth -= 1u64
-            header.children = all_kids
-            tree_nodes.push(header)
         } else if (k == "while") {
             let cap_param = std.num.parse_u64(eff_params.lookup("max_iters") ?? "${MAX_WHILE_ITERS}") ?? MAX_WHILE_ITERS
             let max_it = std.num.min<u64>(cap_param, MAX_WHILE_ITERS)
@@ -728,7 +1106,7 @@ fn exec_steps_tree_with_plugin(
                 let rhs = render_template(sa.value, mut ctx)
                 if (!eval_rich_condition(sa.target, lhs, t_op, rhs, sa.case_insensitive, rt, ctx)) { break }
                 ran += 1u64
-                let iter_kids = exec_steps_tree_with_plugin(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
+                let iter_kids = exec_steps_tree_with_handlers(action_id, action_name, sa.then_steps.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
                 for c in iter_kids { all_kids.push(c.clone()) }
                 if (out.loop_break) { out.loop_break = false; break }
                 if (out.loop_continue) { out.loop_continue = false }
@@ -760,7 +1138,7 @@ fn exec_steps_tree_with_plugin(
                 }
                 let header = record_step_trace(mut out, action_id, action_name, depth, "random_group", "Random Group", "Picked #${idx + 1u64} of ${enabled_steps.len()}", .Ok, [])
                 let chosen: [RichSubAction; 1] = [enabled_steps[idx].clone()]
-                header.children = exec_steps_tree_with_plugin(action_id, action_name, chosen, mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
+                header.children = exec_steps_tree_with_handlers(action_id, action_name, chosen, mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
                 tree_nodes.push(header)
             }
         } else if (k == "run_action") {
@@ -768,19 +1146,7 @@ fn exec_steps_tree_with_plugin(
             if (target_id.is_empty()) {
                 tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "run_action", "Run Action", "Skipped: missing target action ID", .Warning, []))
             } else {
-                // Lookup by ID or case-insensitive Name in rt.actions
-                let found_opt: Option<RichActionDef> = rt.actions.lookup(target_id)
-                if (found_opt is .None) {
-                    let want_l = std.text.ascii_lower_str(target_id)
-                    for ak in rt.actions.keys_view() {
-                        if (rt.actions.lookup(ak) is .Some(a)) {
-                            if (std.text.ascii_lower_str(a.name.trim()) == want_l) {
-                                found_opt = .Some(a)
-                                break
-                            }
-                        }
-                    }
-                }
+                let found_opt = find_rich_action(rt, target_id)
                 if (found_opt is .Some(sub_act)) {
                     if (!sub_act.enabled) {
                         tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "run_action", "Run Action", "Skipped: '${sub_act.name}' disabled", .Skipped, []))
@@ -788,7 +1154,7 @@ fn exec_steps_tree_with_plugin(
                         let header = record_step_trace(mut out, action_id, action_name, depth, "run_action", "Run Action", "Running ${sub_act.name}", .Ok, [])
                         let prev_soe = out.stop_on_error
                         out.stop_on_error = sub_act.stop_on_error
-                        header.children = exec_steps_tree_with_plugin(sub_act.id.clone(), sub_act.name.clone(), sub_act.sub_actions.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action)
+                        header.children = exec_steps_tree_with_handlers(sub_act.id.clone(), sub_act.name.clone(), sub_act.sub_actions.view_of(), mut ctx, mut rt, mut out, depth + 1u64, dry_run, on_plugin_action, on_file_io)
                         out.stop_on_error = prev_soe
                         tree_nodes.push(header)
                     }
@@ -1004,17 +1370,25 @@ fn exec_steps_tree_with_plugin(
             }
             tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "streamerbot_action", "Streamer.bot Action", t_target, .Ok, []))
         } else if (k == "file_io") {
-            match (validate_bot_file_path(sa.target, t_target, rt.bot_data_dir)) {
-                .Ok(safe_path) => {
-                    let fop = if (t_op.is_empty()) { "read_random_line" } else { t_op.clone() }
-                    eff_params.insert("safe_path", safe_path.clone())
-                    if (!dry_run) {
-                        out.effects.push(RichBotEffect { kind: "file_io", target: safe_path.clone(), text: t_text, value: t_value, op: fop.clone(), args: eff_params })
+            if (sa.target.trim().is_empty()) {
+                tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "file_io", "File I/O", "Skipped: empty file path", .Warning, []))
+            } else {
+                match (validate_bot_file_path(sa.target, t_target, rt.bot_data_dir)) {
+                    .Ok(safe_path) => {
+                        let fop = if (t_op.is_empty()) { "read_random_line" } else { t_op.clone() }
+                        let save_var = (eff_params.lookup("save_var") ?? "").trim()
+                        let count_raw = (eff_params.lookup("count") ?? "1").trim()
+                        let count = std.num.parse_i64(count_raw) ?? 1
+                        eff_params.insert("safe_path", safe_path.clone())
+                        let (io_status, io_detail) = on_file_io(fop.clone(), safe_path.clone(), t_text.clone(), t_value.clone(), save_var, count, mut ctx)
+                        if (!dry_run) {
+                            out.effects.push(RichBotEffect { kind: "file_io", target: safe_path.clone(), text: t_text, value: t_value, op: fop.clone(), args: eff_params })
+                        }
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "file_io", "File I/O", io_detail, io_status, []))
                     }
-                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "file_io", "File I/O", "${fop}: ${safe_path}", .Ok, []))
-                }
-                .Err(err_msg) => {
-                    tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "file_io", "File I/O", "Blocked: ${err_msg}", .Error, []))
+                    .Err(err_msg) => {
+                        tree_nodes.push(record_step_trace(mut out, action_id, action_name, depth, "file_io", "File I/O", "Blocked: ${err_msg}", .Error, []))
+                    }
                 }
             }
         } else if (k == "bot_control") {
@@ -1210,6 +1584,19 @@ fn default_plugin_action_handler(_puuid: str, _pact: str, _args: Map<str, str>) 
     PluginActionOutcome { continue_chain: false, error: "plugin bridge unavailable" }
 }
 
+fn default_file_io_handler(
+    op: str,
+    safe_path: str,
+    _text: str,
+    _value: str,
+    _save_var: str,
+    _count: i64,
+    mut _ctx: TemplateContext,
+) -> (StepStatus, str) {
+    let eff_op = if (op.trim().is_empty()) { "read_random_line" } else { op.trim() }
+    (.Ok, "${eff_op}: ${safe_path}")
+}
+
 // Executes rich steps with a full RichRuntimeState (queues, groups, quotes, reward counters, nested actions).
 pub fn run_rich_steps_with_state(
     action_id: str,
@@ -1221,18 +1608,19 @@ pub fn run_rich_steps_with_state(
     depth: u64,
     dry_run: bool,
 ) {
-    let nodes = exec_steps_tree_with_plugin(action_id, action_name, steps, mut ctx, mut rt, mut out, depth, dry_run, default_plugin_action_handler)
+    let nodes = exec_steps_tree_with_handlers(action_id, action_name, steps, mut ctx, mut rt, mut out, depth, dry_run, default_plugin_action_handler, default_file_io_handler)
     for n in nodes { out.step_tree.push(n.clone()) }
 }
 
-// Executes a full RichActionDef with a plugin action callback and returns a rich TestRunResult tree.
-pub fn run_rich_action_traced_with_plugin(
+// Executes a full RichActionDef with plugin and file_io callbacks and returns a rich TestRunResult tree.
+pub fn run_rich_action_traced_with_handlers(
     action: RichActionDef,
     mut ctx: TemplateContext,
     mut rt: RichRuntimeState,
     dry_run: bool,
     started_ms: i64,
     on_plugin_action: (str, str, Map<str, str>) -> PluginActionOutcome,
+    on_file_io: (str, str, str, str, str, i64, mut TemplateContext) -> (StepStatus, str) from { on_file_io },
 ) -> TestRunResult {
     let input_args = ctx.args.clone()
     if (!action.enabled) {
@@ -1249,7 +1637,7 @@ pub fn run_rich_action_traced_with_plugin(
     ctx.args.insert("actionId", action.id.clone())
     ctx.args.insert("actionName", action.name.clone())
     let out = RichExecOutput { stop_on_error: action.stop_on_error }
-    let nodes = exec_steps_tree_with_plugin(action.id, action.name, action.sub_actions.view_of(), mut ctx, mut rt, mut out, 0u64, dry_run, on_plugin_action)
+    let nodes = exec_steps_tree_with_handlers(action.id, action.name, action.sub_actions.view_of(), mut ctx, mut rt, mut out, 0u64, dry_run, on_plugin_action, on_file_io)
     for n in nodes { out.step_tree.push(n.clone()) }
     let status = if (out.had_error) {
         "error"
@@ -1273,6 +1661,18 @@ pub fn run_rich_action_traced_with_plugin(
         final_action_vars: ctx.action_vars.clone()
         final_args: ctx.args.clone()
     }
+}
+
+// Executes a full RichActionDef with a plugin action callback and returns a rich TestRunResult tree.
+pub fn run_rich_action_traced_with_plugin(
+    action: RichActionDef,
+    mut ctx: TemplateContext,
+    mut rt: RichRuntimeState,
+    dry_run: bool,
+    started_ms: i64,
+    on_plugin_action: (str, str, Map<str, str>) -> PluginActionOutcome,
+) -> TestRunResult {
+    run_rich_action_traced_with_handlers(action, mut ctx, mut rt, dry_run, started_ms, on_plugin_action, default_file_io_handler)
 }
 
 // Executes a full RichActionDef and returns a rich TestRunResult tree (steps, step_tree, var_changes, effects).
@@ -1544,4 +1944,248 @@ test "plugin_action catchup chain handles error halt, continue=false halt, updat
     assert res_cs.effects.len() == 1u64
     assert res_cs.effects[0].kind == "plugin_action" && res_cs.effects[0].target == "run_csharp_script"
     assert res_cs.effects[0].args.lookup("__tc_method") == .Some("Execute")
+}
+
+test "validate_bot_file_path hardens traversal, Windows drive letters, backslashes, null bytes, and % prefixes" {
+    // 1. Relative traversal escaping bot_data_dir (POSIX & Windows backslash)
+    assert validate_bot_file_path("../secret.txt", "../secret.txt", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("..\\secret.txt", "..\\secret.txt", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("sub/../../secret.txt", "sub/../../secret.txt", "/bot-data") is .Err(_)
+    assert validate_bot_file_path(".", ".", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("sub/..", "sub/..", "/bot-data") is .Err(_)
+
+    // 2. Relative template resolving to absolute POSIX, Windows drive-abs, UNC, or drive-relative
+    assert validate_bot_file_path("%userInput%", "/etc/passwd", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("%userInput%", "C:\\Windows\\win.ini", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("%userInput%", "C:secret.txt", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("%userInput%", "\\\\server\\share\\file.txt", "/bot-data") is .Err(_)
+
+    // 3. Null byte in template or resolved path
+    let nul = std.text.from_utf8([0u8]) ?? ""
+    assert validate_bot_file_path("a${nul}b.txt", "ab.txt", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("%x%", "a${nul}b.txt", "/bot-data") is .Err(_)
+
+    // 4. Absolute template with % prefix confinement (POSIX & Windows)
+    assert validate_bot_file_path("/notes/%evil%.txt", "/notes/../secret.txt", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("/notes/%evil%.txt", "/notes2/file.txt", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("/notes/prefix_%evil%.txt", "/notes/prefix_../../../secret.txt", "/bot-data") is .Err(_)
+    assert validate_bot_file_path("/notes/%name%.txt", "/notes/sub/ok.txt", "/bot-data") == .Ok("/notes/sub/ok.txt")
+    assert validate_bot_file_path("/notes/prefix_%name%.txt", "/notes/prefix_ok.txt", "/bot-data") == .Ok("/notes/prefix_ok.txt")
+    assert validate_bot_file_path("C:\\notes\\%evil%.txt", "C:\\notes\\..\\secret.txt", "") is .Err(_)
+    assert validate_bot_file_path("C:\\notes\\file_%evil%.txt", "C:\\notes\\file_..\\..\\..\\secret.txt", "") is .Err(_)
+    assert validate_bot_file_path("C:\\notes\\%name%.txt", "C:\\notes\\sub\\ok.txt", "") == .Ok("C:\\notes\\sub\\ok.txt")
+
+    // 5. Valid relative anchoring inside bot_data_dir and literal absolute path
+    assert validate_bot_file_path("config/%name%.cfg", "config/demo.cfg", "/bot-data") == .Ok("/bot-data/config/demo.cfg")
+    assert validate_bot_file_path("config\\demo.cfg", "config\\demo.cfg", "/bot-data") == .Ok("/bot-data/config/demo.cfg")
+    assert validate_bot_file_path("config\\demo.cfg", "config\\demo.cfg", "C:\\bot-data") == .Ok("C:\\bot-data\\config\\demo.cfg")
+    assert validate_bot_file_path("/tmp/literal/ok.txt", "/tmp/literal/ok.txt", "/bot-data") == .Ok("/tmp/literal/ok.txt")
+
+    // 6. Relative path with empty base_dir
+    assert validate_bot_file_path("safe.txt", "safe.txt", "") == .Ok("safe.txt")
+    assert validate_bot_file_path("../escape.txt", "../escape.txt", "") is .Err(_)
+    assert validate_bot_file_path("..\\escape.txt", "..\\escape.txt", "") is .Err(_)
+    assert validate_bot_file_path(".", ".", "") is .Err(_)
+}
+
+test "exec_file_io_fs covers all 7 operations, CRLF handling, defaults, count>1, and 2 MiB guard in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bot-data")?
+        std.sys.write_text("/bot-data/quotes.txt", "alpha\r\n\r\nbeta\r\ngamma\r\ndelta\r\n")?
+        std.sys.write_text("/bot-data/empty.txt", "\r\n\n")?
+
+        let ctx = TemplateContext {}
+
+        // 1a. read_random_line (default saveVar = rawLine, skips empty lines)
+        let (s1, _d1) = exec_file_io_fs("read_random_line", "/bot-data/quotes.txt", "", "", "", 1, mut ctx)
+        assert s1 == .Ok
+        assert ctx.args.lookup("lineCount") == .Some("4")
+        let picked = ctx.args.lookup("rawLine") ?? ""
+        assert picked == "alpha" || picked == "beta" || picked == "gamma" || picked == "delta"
+        assert ctx.args.lookup("randomLine") == .Some(picked.clone())
+        assert ctx.args.lookup("randomLine0") == .Some(picked)
+
+        // 1b. read_random_line with count > 1 returns distinct picks in randomLine0..N
+        let (s1b, _d1b) = exec_file_io_fs("read_random_line", "/bot-data/quotes.txt", "", "", "pickMain", 3, mut ctx)
+        assert s1b == .Ok
+        let r0 = ctx.args.lookup("randomLine0") ?? ""
+        let r1 = ctx.args.lookup("randomLine1") ?? ""
+        let r2 = ctx.args.lookup("randomLine2") ?? ""
+        assert !r0.is_empty() && !r1.is_empty() && !r2.is_empty()
+        assert r0 != r1 && r1 != r2 && r0 != r2
+        assert ctx.args.lookup("pickMain") == .Some(r0)
+
+        // 1c. read_random_line on empty file warns and clears vars
+        let (s1c, _d1c) = exec_file_io_fs("read_random_line", "/bot-data/empty.txt", "", "", "emptyPick", 1, mut ctx)
+        assert s1c == .Warning
+        assert ctx.args.lookup("lineCount") == .Some("0")
+        assert ctx.args.lookup("emptyPick") == .Some("")
+        assert ctx.args.lookup("randomLine") == .Some("")
+
+        // 2. read_line preserves empty lines (0:alpha, 1:"", 2:beta, 3:gamma, 4:delta, 5:"")
+        let (s2a, _d2a) = exec_file_io_fs("read_line", "/bot-data/quotes.txt", "", "1", "blankLine", 1, mut ctx)
+        assert s2a == .Ok
+        assert ctx.args.lookup("blankLine") == .Some("")
+        let (s2b, _d2b) = exec_file_io_fs("read_line", "/bot-data/quotes.txt", "", "2", "betaLine", 1, mut ctx)
+        assert s2b == .Ok
+        assert ctx.args.lookup("betaLine") == .Some("beta")
+        let (s2c, _d2c) = exec_file_io_fs("read_line", "/bot-data/quotes.txt", "", "99", "oobLine", 1, mut ctx)
+        assert s2c == .Warning
+        assert ctx.args.lookup("oobLine") == .Some("")
+
+        // 3. write_line / write_text + append_line (creates parent dirs, ensures trailing newline)
+        let (sw, _dw) = exec_file_io_fs("write_line", "/bot-data/nested/out.txt", "first\n", "", "", 1, mut ctx)
+        assert sw == .Ok
+        let (sa, _da) = exec_file_io_fs("append_line", "/bot-data/nested/out.txt", "second", "", "", 1, mut ctx)
+        assert sa == .Ok
+        let raw_out = std.sys.Fs.read_text("/bot-data/nested/out.txt")?
+        assert raw_out == "first\nsecond\n"
+
+        // 4. read_lines / read_text trims trailing CRLF and populates ${saveVar}Count and line0..line1
+        let (sr, _dr) = exec_file_io_fs("read_lines", "/bot-data/nested/out.txt", "", "", "allOut", 1, mut ctx)
+        assert sr == .Ok
+        assert ctx.args.lookup("allOut") == .Some("first\nsecond")
+        assert ctx.args.lookup("allOutCount") == .Some("2")
+        assert ctx.args.lookup("line0") == .Some("first")
+        assert ctx.args.lookup("line1") == .Some("second")
+
+        let (swt, _dwt) = exec_file_io_fs("write_text", "/bot-data/nested/raw.txt", "hello\r\nworld\r\n", "", "", 1, mut ctx)
+        assert swt == .Ok
+        let (srt, _drt) = exec_file_io_fs("read_text", "/bot-data/nested/raw.txt", "", "", "doc", 1, mut ctx)
+        assert srt == .Ok
+        assert ctx.args.lookup("doc") == .Some("hello\r\nworld")
+        assert ctx.args.lookup("docCount") == .Some("2")
+        assert ctx.args.lookup("line0") == .Some("hello")
+        assert ctx.args.lookup("line1") == .Some("world")
+
+        // 5. file_exists (default fileExists + custom var + dir returns False)
+        let (fe1, _dfe1) = exec_file_io_fs("file_exists", "/bot-data/nested/out.txt", "", "", "", 1, mut ctx)
+        assert fe1 == .Ok && ctx.args.lookup("fileExists") == .Some("True")
+        let (fe2, _dfe2) = exec_file_io_fs("file_exists", "/bot-data/nested", "", "", "dirAsFile", 1, mut ctx)
+        assert fe2 == .Ok && ctx.args.lookup("dirAsFile") == .Some("False")
+        let (fe3, _dfe3) = exec_file_io_fs("file_exists", "/bot-data/nope.txt", "", "", "missingFile", 1, mut ctx)
+        assert fe3 == .Ok && ctx.args.lookup("missingFile") == .Some("False")
+
+        // 6. folder_exists (default folderExists + custom var + file returns False)
+        let (de1, _dde1) = exec_file_io_fs("folder_exists", "/bot-data/nested", "", "", "", 1, mut ctx)
+        assert de1 == .Ok && ctx.args.lookup("folderExists") == .Some("True")
+        let (de2, _dde2) = exec_file_io_fs("folder_exists", "/bot-data/nested/out.txt", "", "", "fileAsDir", 1, mut ctx)
+        assert de2 == .Ok && ctx.args.lookup("fileAsDir") == .Some("False")
+        let (de3, _dde3) = exec_file_io_fs("folder_exists", "/bot-data/missing-dir", "", "", "missingDir", 1, mut ctx)
+        assert de3 == .Ok && ctx.args.lookup("missingDir") == .Some("False")
+
+        // 7. Unsupported op warns
+        let (su, _du) = exec_file_io_fs("delete_everything", "/bot-data/nested/out.txt", "", "", "", 1, mut ctx)
+        assert su == .Warning
+
+        // 8. 2 MiB guard rejects oversized file reads
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        for _ in 0..4096u64 { chunk.push_byte('a') }
+        let chunk_s = chunk.to_str()?
+        let big = std.bytes.Bytes.with_capacity(MAX_BOT_FILE_READ_BYTES + 1u64)
+        for _ in 0..512u64 { big.push_str(chunk_s) }
+        big.push_byte('a')
+        std.sys.Fs.write("/bot-data/huge.txt", std.bytes.Bytes.into_vec(move big))?
+        let (sb, _db) = exec_file_io_fs("read_text", "/bot-data/huge.txt", "", "", "huge", 1, mut ctx)
+        assert sb == .Error
+    }
+}
+
+test "multi-step file_io workflow chains file_exists, if_else, write_line, append_line, read_lines, and send_chat" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bot-data")?
+
+        let rt = RichRuntimeState.new()
+        rt.bot_data_dir = "/bot-data"
+        let ctx = TemplateContext {}
+        ctx.args.insert("platform", "twitch")
+        ctx.args.insert("user", "Alice")
+
+        let p_save_doc: Map<str, str> = Map.new()
+        p_save_doc.insert("save_var", "logContent")
+
+        let wf = RichActionDef {
+            id: "act-file-chain"
+            name: "File Chain"
+            sub_actions: [
+                RichSubAction { kind: "file_io", op: "file_exists", target: "logs/%user%.txt" }
+                RichSubAction {
+                    kind: "if_else"
+                    target: "%fileExists%"
+                    op: "=="
+                    value: "False"
+                    then_steps: [
+                        RichSubAction { kind: "file_io", op: "write_line", target: "logs/%user%.txt", text: "created\n" }
+                    ]
+                }
+                RichSubAction { kind: "file_io", op: "append_line", target: "logs/%user%.txt", text: "hi %user%" }
+                RichSubAction { kind: "file_io", op: "read_lines", target: "logs/%user%.txt", params: p_save_doc }
+                RichSubAction { kind: "send_chat", target: "twitch", text: "lines=%logContentCount% last=%line1%" }
+                // Traversal attempt is blocked and logged as Error
+                RichSubAction { kind: "file_io", op: "read_text", target: "../secret.txt" }
+            ]
+        }
+
+        let res = run_rich_action_traced_with_handlers(
+            wf, mut ctx, mut rt, false, 1000,
+            default_plugin_action_handler,
+            { op, path, text, val, sv, cnt, mut c => exec_file_io_fs(op, path, text, val, sv, cnt, mut c) },
+        )
+        assert res.final_args.lookup("fileExists") == .Some("False")
+        assert res.final_args.lookup("logContentCount") == .Some("2")
+        assert res.final_args.lookup("line0") == .Some("created")
+        assert res.final_args.lookup("line1") == .Some("hi Alice")
+        assert res.effects.len() == 5u64
+        assert res.effects[4].kind == "send_chat" && res.effects[4].text == "lines=2 last=hi Alice"
+        // Last step (../secret.txt) was blocked with Error status
+        assert res.status == "error"
+        assert res.steps[res.steps.len() - 1u64].status == .Error
+        let persisted = std.sys.Fs.read_text("/bot-data/logs/Alice.txt")?
+        assert persisted == "created\nhi Alice\n"
+    }
+}
+
+test "foreach and repeat support target_action_id mode alongside inline steps" {
+    let rt = RichRuntimeState.new()
+    rt.register_action(RichActionDef {
+        id: "act-append-item"
+        name: "Append Item"
+        sub_actions: [
+            RichSubAction { kind: "set_var", scope: "global", target: "seen", op: "list_append", value: "%cur%" }
+        ]
+    })
+    rt.register_action(RichActionDef {
+        id: "act-bump"
+        name: "Bump"
+        sub_actions: [
+            RichSubAction { kind: "inc_var", scope: "session", target: "ticks", value: "1" }
+        ]
+    })
+
+    let p_fe: Map<str, str> = Map.new()
+    p_fe.insert("target_action_id", "act-append-item")
+    p_fe.insert("item_var", "cur")
+    let p_rep: Map<str, str> = Map.new()
+    p_rep.insert("target_action_id", "act-bump")
+    let p_miss: Map<str, str> = Map.new()
+    p_miss.insert("target_action_id", "does-not-exist")
+
+    let main = RichActionDef {
+        id: "act-loops"
+        name: "Loops"
+        sub_actions: [
+            RichSubAction { kind: "foreach", value: "red,green,blue", params: p_fe }
+            RichSubAction { kind: "repeat", value: "4", params: p_rep }
+            RichSubAction { kind: "repeat", value: "2", params: p_miss }
+        ]
+    }
+    let ctx = TemplateContext {}
+    let res = run_rich_action_traced(main, mut ctx, mut rt, false, 1000)
+    assert res.status == "completed"
+    assert ctx.global_vars.lookup("seen") == .Some("[\"red\",\"green\",\"blue\"]")
+    assert ctx.session_vars.lookup("ticks") == .Some("4")
+    assert res.step_tree.len() == 3u64
+    assert res.step_tree[0].kind == "foreach" && res.step_tree[0].children.len() == 3u64
+    assert res.step_tree[1].kind == "repeat" && res.step_tree[1].children.len() == 4u64
+    assert res.step_tree[2].kind == "repeat" && res.step_tree[2].status == .Warning
 }

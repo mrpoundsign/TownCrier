@@ -1,0 +1,1985 @@
+namespace tc_desktop
+
+// Natural-English Bot UI labels, grouped searchable picker item builders,
+// Go-matching sub-action summaries (all 31 kinds), recursive step-tree helpers,
+// and action incoming/outgoing link indexing — ported from internal/ui/bot_labels.go
+// and internal/ui/bot_actions_tab.go.
+
+@derive(Eq, Show)
+pub struct BotOpt {
+    pub key: str = ""
+    pub label: str = ""
+}
+
+@derive(Eq, Show)
+pub struct StepBranchRef {
+    pub step_idx: u64 = 0u64
+    // "then", "else", or "body" (for foreach, repeat, while, random_group)
+    pub branch: str = "body"
+}
+
+@derive(Eq, Show)
+pub struct BotActionLink {
+    pub label: str = ""
+    pub kind: str = ""
+    pub target_action_idx: Option<u64> = .None
+    pub target_sub_tab: BotSubTab = .ActionsSteps
+}
+
+pub fn bot_opt_label(opts: [BotOpt], key: str) -> str {
+    let clean = std.text.ascii_lower_str(key.trim())
+    for o in opts {
+        if (std.text.ascii_lower_str(o.key.trim()) == clean) {
+            return o.label.clone()
+        }
+    }
+    if (opts.len() > 0u64 && clean.is_empty()) {
+        return opts[0].label.clone()
+    }
+    key.trim()
+}
+
+pub fn bot_opt_key(opts: [BotOpt], label: str) -> str {
+    let clean = label.trim()
+    let low = std.text.ascii_lower_str(clean)
+    for o in opts {
+        if (o.label == clean || std.text.ascii_lower_str(o.key.trim()) == low) {
+            return o.key.clone()
+        }
+    }
+    if (opts.len() > 0u64 && clean.is_empty()) {
+        return opts[0].key.clone()
+    }
+    clean
+}
+
+pub fn bot_opt_labels(opts: [BotOpt]) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in opts {
+        out.push(o.label.clone())
+    }
+    out
+}
+
+pub fn bot_opt_index(opts: [BotOpt], key: str) -> u64 {
+    let clean = std.text.ascii_lower_str(key.trim())
+    for i in 0..opts.len() {
+        if (std.text.ascii_lower_str(opts[i].key.trim()) == clean) {
+            return i
+        }
+    }
+    0u64
+}
+
+pub fn bot_sub_action_kind_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "send_chat", label: "Send Chat Message" }
+        BotOpt { key: "speak_tts", label: "Speak Text-to-Speech (TTS)" }
+        BotOpt { key: "play_sound", label: "Play Sound / Alert Tone" }
+        BotOpt { key: "platform_action", label: "Platform Action" }
+        BotOpt { key: "moderate", label: "Moderate User / Message" }
+        BotOpt { key: "redemption_status", label: "Fulfill / Refund Channel Point Redemption" }
+        BotOpt { key: "set_var", label: "Set Variable" }
+        BotOpt { key: "inc_var", label: "Increment Variable" }
+        BotOpt { key: "delay", label: "Wait / Delay" }
+        BotOpt { key: "http_request", label: "Send HTTP Request" }
+        BotOpt { key: "obs", label: "Control OBS Studio" }
+        BotOpt { key: "voice_subtitles", label: "Control Voice Subtitles (CC)" }
+        BotOpt { key: "plugin_action", label: "Run Plugin Action" }
+        BotOpt { key: "streamerbot_action", label: "Streamer.bot Remote Action" }
+        BotOpt { key: "overlay_broadcast", label: "Send Overlay Event" }
+        BotOpt { key: "overlay_visibility", label: "Unified Overlay Object (Show / Hide)" }
+        BotOpt { key: "run_action", label: "Run Another Action" }
+        BotOpt { key: "foreach", label: "For Each (Loop Over List)" }
+        BotOpt { key: "repeat", label: "Repeat (Loop N Times)" }
+        BotOpt { key: "while", label: "While Loop" }
+        BotOpt { key: "if_else", label: "If / Else Condition" }
+        BotOpt { key: "random_group", label: "Random Sub-Action Group" }
+        BotOpt { key: "file_io", label: "File I/O (Read / Write)" }
+        BotOpt { key: "bot_control", label: "Bot Control (State / Groups / Queues)" }
+        BotOpt { key: "quote", label: "Quotes (Add / Get / Delete)" }
+        BotOpt { key: "input_dialog", label: "Input Dialog (Prompt User)" }
+        BotOpt { key: "run_program", label: "Run Program (Opt-In)" }
+        BotOpt { key: "notification", label: "OS Desktop Notification" }
+        BotOpt { key: "deck_visual", label: "Set Deck Button Visual" }
+        BotOpt { key: "comment", label: "Comment / Log" }
+        BotOpt { key: "break", label: "Break / Continue / Stop Action" }
+    ]
+}
+
+pub fn bot_sub_action_kind_group(key: str) -> str {
+    match (std.text.ascii_lower_str(key.trim())) {
+        "send_chat" | "speak_tts" | "play_sound" | "voice_subtitles" => "Chat & Audio"
+        "platform_action" | "moderate" | "redemption_status" => "Platform & Moderation"
+        "set_var" | "inc_var" | "delay" | "run_action" | "foreach" | "repeat" | "while" | "if_else" | "random_group" | "comment" | "break" => "Variables & Logic"
+        "obs" | "plugin_action" | "streamerbot_action" | "overlay_broadcast" | "overlay_visibility" | "deck_visual" => "OBS, Plugins & Deck"
+        "http_request" | "file_io" | "bot_control" | "quote" | "input_dialog" | "run_program" | "notification" => "System & Bot Control"
+        _ => "Other"
+    }
+}
+
+pub fn bot_sub_action_kind_picker_items() -> Vec<tc_kit.PickerItem> {
+    let opts = bot_sub_action_kind_options()
+    let out: Vec<tc_kit.PickerItem> = []
+    for o in opts {
+        out.push(tc_kit.PickerItem {
+            key: o.key.clone()
+            label: o.label.clone()
+            group: bot_sub_action_kind_group(o.key)
+            detail: ""
+            keywords: o.key.clone()
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_loop_exec_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "inline", label: "Inline Steps (Code Block)" }
+        BotOpt { key: "action", label: "Run Target Action" }
+    ]
+}
+
+pub fn bot_break_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "action", label: "Stop Action (Halt Remaining Steps)" }
+        BotOpt { key: "loop", label: "Break Loop (Exit Enclosing Loop)" }
+        BotOpt { key: "continue", label: "Continue Loop (Next Iteration)" }
+    ]
+}
+
+pub fn bot_file_io_op_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "read_random_line", label: "Read Random Line" }
+        BotOpt { key: "read_line", label: "Read Specific Line" }
+        BotOpt { key: "read_lines", label: "Read Entire File" }
+        BotOpt { key: "write_line", label: "Write File" }
+        BotOpt { key: "append_line", label: "Append Line to File" }
+        BotOpt { key: "file_exists", label: "Check File Exists" }
+        BotOpt { key: "folder_exists", label: "Check Folder Exists" }
+    ]
+}
+
+pub fn bot_control_op_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "set_action_enabled", label: "Set Action State" }
+        BotOpt { key: "set_action_group_enabled", label: "Set Action Group State" }
+        BotOpt { key: "set_command_enabled", label: "Set Command State" }
+        BotOpt { key: "set_timer_enabled", label: "Set Timer State" }
+        BotOpt { key: "add_user_to_group", label: "Add User to Group" }
+        BotOpt { key: "remove_user_from_group", label: "Remove User from Group" }
+        BotOpt { key: "user_in_group", label: "Check User in Group" }
+        BotOpt { key: "clear_group", label: "Clear User Group" }
+        BotOpt { key: "get_commands", label: "Get Commands" }
+        BotOpt { key: "pause_queue", label: "Pause Queue" }
+        BotOpt { key: "resume_queue", label: "Resume Queue" }
+        BotOpt { key: "pause_all_queues", label: "Pause All Queues" }
+        BotOpt { key: "resume_all_queues", label: "Resume All Queues" }
+    ]
+}
+
+pub fn bot_control_op_group(key: str) -> str {
+    match (std.text.ascii_lower_str(key.trim())) {
+        "set_action_enabled" | "set_action_group_enabled" => "Actions"
+        "set_command_enabled" | "get_commands" | "set_timer_enabled" => "Commands & Timers"
+        "add_user_to_group" | "remove_user_from_group" | "user_in_group" | "clear_group" => "User Groups"
+        "pause_queue" | "resume_queue" | "pause_all_queues" | "resume_all_queues" => "Execution Queues"
+        _ => "Bot Control"
+    }
+}
+
+pub fn bot_control_op_picker_items() -> Vec<tc_kit.PickerItem> {
+    let opts = bot_control_op_options()
+    let out: Vec<tc_kit.PickerItem> = []
+    for o in opts {
+        out.push(tc_kit.PickerItem {
+            key: o.key.clone()
+            label: o.label.clone()
+            group: bot_control_op_group(o.key)
+            detail: ""
+            keywords: o.key.clone()
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_obs_op_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "set_scene", label: "Switch Scene" }
+        BotOpt { key: "previous_scene", label: "Switch to Previous Scene" }
+        BotOpt { key: "set_source_visible", label: "Show / Hide / Toggle Source" }
+        BotOpt { key: "set_filter_enabled", label: "Enable / Disable / Toggle Filter" }
+        BotOpt { key: "zoom_source", label: "Zoom Source (Relative Step)" }
+        BotOpt { key: "set_transform", label: "Set Source Transform" }
+        BotOpt { key: "reset_transform", label: "Reset Source Transform" }
+        BotOpt { key: "set_mute", label: "Mute / Unmute / Toggle Input" }
+        BotOpt { key: "set_volume", label: "Set / Step Input Volume" }
+        BotOpt { key: "set_text", label: "Set Text Source" }
+        BotOpt { key: "media_action", label: "Control Media Playback" }
+        BotOpt { key: "refresh_browser", label: "Refresh Browser Source" }
+        BotOpt { key: "set_transition", label: "Set Scene Transition" }
+        BotOpt { key: "studio_mode", label: "Studio Mode Action" }
+        BotOpt { key: "toggle_record", label: "Toggle Recording" }
+        BotOpt { key: "toggle_stream", label: "Toggle Streaming" }
+        BotOpt { key: "save_replay", label: "Save Replay Buffer" }
+        BotOpt { key: "custom_request", label: "Custom OBS WebSocket Request" }
+    ]
+}
+
+pub fn bot_obs_op_group(key: str) -> str {
+    match (std.text.ascii_lower_str(key.trim())) {
+        "set_scene" | "previous_scene" | "set_transition" | "studio_mode" => "Scenes & Studio"
+        "set_source_visible" | "set_filter_enabled" | "zoom_source" | "set_transform" | "reset_transform" | "set_text" | "refresh_browser" => "Sources & Filters"
+        "set_mute" | "set_volume" | "media_action" => "Audio & Media"
+        "toggle_record" | "toggle_stream" | "save_replay" | "custom_request" => "Stream, Record & Requests"
+        _ => "OBS"
+    }
+}
+
+pub fn bot_obs_op_picker_items() -> Vec<tc_kit.PickerItem> {
+    let opts = bot_obs_op_options()
+    let out: Vec<tc_kit.PickerItem> = []
+    for o in opts {
+        out.push(tc_kit.PickerItem {
+            key: o.key.clone()
+            label: o.label.clone()
+            group: bot_obs_op_group(o.key)
+            detail: ""
+            keywords: o.key.clone()
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_obs_scene_target_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "program", label: "Program (Live)" }
+        BotOpt { key: "preview", label: "Preview (Studio Mode)" }
+    ]
+}
+
+pub fn bot_obs_visibility_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "toggle", label: "Toggle" }
+        BotOpt { key: "show", label: "Show" }
+        BotOpt { key: "hide", label: "Hide" }
+    ]
+}
+
+pub fn bot_obs_filter_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "toggle", label: "Toggle" }
+        BotOpt { key: "enable", label: "Enable" }
+        BotOpt { key: "disable", label: "Disable" }
+    ]
+}
+
+pub fn bot_obs_mute_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "toggle", label: "Toggle" }
+        BotOpt { key: "mute", label: "Mute" }
+        BotOpt { key: "unmute", label: "Unmute" }
+    ]
+}
+
+pub fn bot_obs_volume_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "set", label: "Set Exact Volume (%)" }
+        BotOpt { key: "step", label: "Step Relative (+/- %)" }
+    ]
+}
+
+pub fn bot_obs_media_action_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "play", label: "Play" }
+        BotOpt { key: "pause", label: "Pause" }
+        BotOpt { key: "restart", label: "Restart" }
+        BotOpt { key: "stop", label: "Stop" }
+    ]
+}
+
+pub fn bot_obs_studio_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "transition", label: "Trigger Transition" }
+        BotOpt { key: "toggle", label: "Toggle Studio Mode" }
+        BotOpt { key: "enable", label: "Enable Studio Mode" }
+        BotOpt { key: "disable", label: "Disable Studio Mode" }
+    ]
+}
+
+pub fn bot_obs_stream_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "toggle", label: "Toggle Streaming" }
+        BotOpt { key: "start", label: "Start Streaming" }
+        BotOpt { key: "stop", label: "Stop Streaming" }
+    ]
+}
+
+pub fn bot_voice_subtitles_op_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "toggle", label: "Toggle Pause / Resume" }
+        BotOpt { key: "pause", label: "Pause Subtitles" }
+        BotOpt { key: "resume", label: "Resume Subtitles" }
+        BotOpt { key: "clear", label: "Clear Active Subtitle" }
+    ]
+}
+
+pub fn bot_overlay_visibility_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "toggle", label: "Toggle" }
+        BotOpt { key: "show", label: "Show (Enable)" }
+        BotOpt { key: "hide", label: "Hide (Disable)" }
+    ]
+}
+
+pub fn bot_var_scope_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "global_persistent", label: "Global (Saved)" }
+        BotOpt { key: "session", label: "Session (Current Stream)" }
+        BotOpt { key: "action", label: "Per-Action (Current Run)" }
+        BotOpt { key: "user_persistent", label: "Per-User (Saved)" }
+        BotOpt { key: "arg", label: "Argument (Current Run)" }
+    ]
+}
+
+pub fn canonical_bot_var_scope(scope: str) -> str {
+    match (std.text.ascii_lower_str(scope.trim())) {
+        "session" | "global_ephemeral" | "ephemeral" => "session"
+        "action" | "local" | "per_action" => "action"
+        "user" | "user_persistent" => "user_persistent"
+        "arg" | "argument" => "arg"
+        _ => "global_persistent"
+    }
+}
+
+pub fn clean_bot_scope_label(scope: str) -> str {
+    match (canonical_bot_var_scope(scope)) {
+        "session" => "Session"
+        "action" => "Per-Action"
+        "user_persistent" => "Per-User"
+        "arg" => "Argument"
+        _ => "Global"
+    }
+}
+
+pub fn bot_set_var_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "direct", label: "Direct Value" }
+        BotOpt { key: "list_add_unique", label: "List: Add Unique Item" }
+        BotOpt { key: "list_append", label: "List: Add Item (Append)" }
+        BotOpt { key: "list_remove", label: "List: Remove Item" }
+        BotOpt { key: "list_clear", label: "List: Clear All Items" }
+        BotOpt { key: "regex_extract", label: "Regex Extract (Match → Output)" }
+        BotOpt { key: "regex_replace", label: "Regex Replace (Pattern → Output)" }
+        BotOpt { key: "delete", label: "Delete / Unset Variable" }
+    ]
+}
+
+pub fn bot_var_kind_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "string", label: "Text" }
+        BotOpt { key: "int", label: "Whole Number (Int)" }
+        BotOpt { key: "float", label: "Decimal (Float)" }
+        BotOpt { key: "bool", label: "True / False (Bool)" }
+        BotOpt { key: "list", label: "List / Array" }
+    ]
+}
+
+pub fn bot_condition_op_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "eq", label: "Equals" }
+        BotOpt { key: "neq", label: "Does Not Equal" }
+        BotOpt { key: "contains", label: "Contains" }
+        BotOpt { key: "regex", label: "Matches Regex" }
+        BotOpt { key: "not_regex", label: "Does Not Match Regex" }
+        BotOpt { key: "list_contains", label: "Contains Item (List)" }
+        BotOpt { key: "list_not_contains", label: "Does Not Contain Item (List)" }
+        BotOpt { key: "gt", label: "Greater Than (>)" }
+        BotOpt { key: "gte", label: "Greater Than or Equal (≥)" }
+        BotOpt { key: "lt", label: "Less Than (<)" }
+        BotOpt { key: "lte", label: "Less Than or Equal (≤)" }
+        BotOpt { key: "empty", label: "Is Empty" }
+        BotOpt { key: "not_empty", label: "Is Not Empty" }
+    ]
+}
+
+pub fn bot_is_text_condition_op(op: str) -> bool {
+    match (std.text.ascii_lower_str(op.trim())) {
+        "eq" | "==" | "neq" | "!=" | "contains" | "list_contains" | "list_not_contains" => true
+        _ => false
+    }
+}
+
+pub fn bot_moderation_op_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "delete", label: "Delete Message" }
+        BotOpt { key: "timeout", label: "Timeout User" }
+        BotOpt { key: "ban", label: "Ban User" }
+        BotOpt { key: "unban", label: "Unban User" }
+    ]
+}
+
+pub fn bot_redemption_status_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "FULFILLED", label: "Fulfill Redemption" }
+        BotOpt { key: "CANCELED", label: "Refund / Cancel Redemption" }
+    ]
+}
+
+pub fn bot_platform_action_platform_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "twitch", label: "Twitch" }
+        BotOpt { key: "youtube", label: "YouTube" }
+        BotOpt { key: "kick", label: "Kick" }
+    ]
+}
+
+pub fn bot_platform_op_options_for(platform: str) -> Vec<BotOpt> {
+    match (std.text.ascii_lower_str(platform.trim())) {
+        "youtube" => [
+            BotOpt { key: "update_broadcast", label: "Update Broadcast Title / Description" }
+            BotOpt { key: "ad_break", label: "Insert Ad Break Cuepoint" }
+        ]
+        "kick" => [
+            BotOpt { key: "lookup_user", label: "Lookup Channel / User" }
+            BotOpt { key: "update_channel_info", label: "Update Channel Info (Title / Category / Tags)" }
+            BotOpt { key: "toggle_reward", label: "Toggle / Pause Channel Reward" }
+            BotOpt { key: "ad_break", label: "Run Ad Break" }
+        ]
+        _ => [
+            BotOpt { key: "shoutout", label: "Send Shoutout (/shoutout)" }
+            BotOpt { key: "announcement", label: "Send Announcement (/announce)" }
+            BotOpt { key: "lookup_user", label: "Lookup User (Check If Exists)" }
+            BotOpt { key: "broadcaster_info", label: "Get Broadcaster Info" }
+            BotOpt { key: "follow_age", label: "Get Follow Age Info" }
+            BotOpt { key: "create_clip", label: "Create Clip" }
+            BotOpt { key: "stream_marker", label: "Create Stream Marker" }
+            BotOpt { key: "update_channel_info", label: "Update Channel Info (Title / Category / Tags)" }
+            BotOpt { key: "toggle_reward", label: "Toggle / Pause Channel Point Reward" }
+            BotOpt { key: "clear_chat", label: "Clear Chat (/clear)" }
+            BotOpt { key: "chat_mode", label: "Set Chat Mode (Slow / Emote / Follower / Sub / Unique)" }
+            BotOpt { key: "shield_mode", label: "Toggle Shield Mode" }
+            BotOpt { key: "commercial", label: "Run Commercial / Ad Break" }
+            BotOpt { key: "raid", label: "Start / Cancel Raid" }
+        ]
+    }
+}
+
+pub fn bot_reward_toggle_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "enable", label: "Enable Reward" }
+        BotOpt { key: "disable", label: "Disable Reward" }
+        BotOpt { key: "pause", label: "Pause Reward" }
+        BotOpt { key: "unpause", label: "Unpause Reward" }
+    ]
+}
+
+pub fn bot_twitch_chat_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "slow_on", label: "Enable Slow Mode" }
+        BotOpt { key: "slow_off", label: "Disable Slow Mode" }
+        BotOpt { key: "emote_on", label: "Enable Emote-Only Mode" }
+        BotOpt { key: "emote_off", label: "Disable Emote-Only Mode" }
+        BotOpt { key: "follower_on", label: "Enable Follower-Only Mode" }
+        BotOpt { key: "follower_off", label: "Disable Follower-Only Mode" }
+        BotOpt { key: "subscriber_on", label: "Enable Subscriber-Only Mode" }
+        BotOpt { key: "subscriber_off", label: "Disable Subscriber-Only Mode" }
+        BotOpt { key: "unique_on", label: "Enable Unique-Chat Mode" }
+        BotOpt { key: "unique_off", label: "Disable Unique-Chat Mode" }
+    ]
+}
+
+pub fn bot_shield_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "on", label: "Activate Shield Mode" }
+        BotOpt { key: "off", label: "Deactivate Shield Mode" }
+    ]
+}
+
+pub fn bot_raid_mode_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "start", label: "Start Raid" }
+        BotOpt { key: "cancel", label: "Cancel Pending Raid" }
+    ]
+}
+
+pub fn bot_commercial_length_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "30", label: "30 seconds" }
+        BotOpt { key: "60", label: "60 seconds" }
+        BotOpt { key: "90", label: "90 seconds" }
+        BotOpt { key: "120", label: "120 seconds" }
+        BotOpt { key: "150", label: "150 seconds" }
+        BotOpt { key: "180", label: "180 seconds" }
+    ]
+}
+
+pub fn bot_announcement_color_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "", label: "Primary (Default)" }
+        BotOpt { key: "blue", label: "Blue" }
+        BotOpt { key: "green", label: "Green" }
+        BotOpt { key: "orange", label: "Orange" }
+        BotOpt { key: "purple", label: "Purple" }
+    ]
+}
+
+pub fn bot_deck_icon_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "towncrier", label: "TownCrier Logo (Default)" }
+        BotOpt { key: "mic", label: "Microphone" }
+        BotOpt { key: "mic_off", label: "Microphone Muted" }
+        BotOpt { key: "volume", label: "Speaker / Volume" }
+        BotOpt { key: "volume_off", label: "Speaker Muted" }
+        BotOpt { key: "eye", label: "Eye (Visible)" }
+        BotOpt { key: "eye_off", label: "Eye Off (Hidden)" }
+        BotOpt { key: "broadcast", label: "Broadcast / Live" }
+        BotOpt { key: "record", label: "Record" }
+        BotOpt { key: "alert", label: "Alert / Warning" }
+        BotOpt { key: "check", label: "Checkmark" }
+        BotOpt { key: "play", label: "Play" }
+        BotOpt { key: "pause", label: "Pause" }
+        BotOpt { key: "bolt", label: "Lightning Bolt" }
+    ]
+}
+
+pub fn bot_deck_color_presets() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "#38BDF8", label: "Electric Sky (#38BDF8)" }
+        BotOpt { key: "#22C55E", label: "Live Green (#22C55E)" }
+        BotOpt { key: "#EF4444", label: "Muted Red (#EF4444)" }
+        BotOpt { key: "#F59E0B", label: "Warning Amber (#F59E0B)" }
+        BotOpt { key: "#A855F7", label: "Accent Purple (#A855F7)" }
+        BotOpt { key: "#64748B", label: "Muted Slate (#64748B)" }
+        BotOpt { key: "custom", label: "Custom Hex / %variable%..." }
+    ]
+}
+
+pub fn bot_sound_preset_options() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "gentle_chime", label: "Gentle Chime" }
+        BotOpt { key: "soft_bell", label: "Soft Bell" }
+        BotOpt { key: "alert_ping", label: "Alert Ping" }
+        BotOpt { key: "double_beep", label: "Double Beep" }
+        BotOpt { key: "pop", label: "Pop" }
+        BotOpt { key: "ding", label: "Ding" }
+        BotOpt { key: "wake_up", label: "Wake Up Chime" }
+        BotOpt { key: "success", label: "Success Chord" }
+        BotOpt { key: "error_buzz", label: "Error Buzz" }
+    ]
+}
+
+pub fn bot_sound_preset_label(id: str) -> str {
+    let clean = std.text.ascii_lower_str(id.trim())
+    if (clean.is_empty()) { return "(none)" }
+    let opts = bot_sound_preset_options()
+    for o in opts {
+        if (o.key == clean) { return o.label.clone() }
+    }
+    id.trim()
+}
+
+pub fn bot_is_non_failing_kind(kind: str) -> bool {
+    match (std.text.ascii_lower_str(kind.trim())) {
+        "comment" | "log" | "break" | "delay" => true
+        _ => false
+    }
+}
+
+pub fn bot_sub_action_has_body_block(kind: str) -> bool {
+    match (std.text.ascii_lower_str(kind.trim())) {
+        "foreach" | "repeat" | "while" | "random_group" => true
+        _ => false
+    }
+}
+
+pub fn bot_sub_action_is_inline_loop(sa: tc_config.GoBotSubActionDef) -> bool {
+    sa.sub_actions.len() > 0u64 || sa.target_action_id.trim().is_empty()
+}
+
+pub fn bot_sub_action_break_mode(sa: tc_config.GoBotSubActionDef) -> str {
+    match (std.text.ascii_lower_str(sa.mode.trim())) {
+        "loop" => "loop"
+        "continue" => "continue"
+        _ => "action"
+    }
+}
+
+pub fn bot_normalize_kind_canon(raw: str) -> str {
+    match (std.text.ascii_lower_str(raw.trim())) {
+        "speak" => "speak_tts"
+        "sound" => "play_sound"
+        "chat" => "send_chat"
+        "http" => "http_request"
+        "log" => "comment"
+        "if_condition" => "if_else"
+        "obs_scene" | "obs_mute" | "obs_source_visibility" | "obs_filter" | "obs_zoom" => "obs"
+        "" => "send_chat"
+        other => other
+    }
+}
+
+// Resolves action_id -> human-readable action name. Falls back gracefully if deleted.
+pub fn bot_action_display_name(s: DesktopState, action_id: str) -> str {
+    let clean = action_id.trim()
+    if (clean.is_empty()) { return "(none)" }
+    for a in s.actions {
+        if (a.id == clean) {
+            if (!a.name.trim().is_empty()) { return a.name.clone() }
+            return clean
+        }
+    }
+    for a in s.actions {
+        if (std.text.eq_ignore_ascii_case(a.name.trim(), clean)) {
+            return a.name.clone()
+        }
+    }
+    "Unknown Action"
+}
+
+pub fn bot_action_group_and_name(s: DesktopState, action_id: str) -> str {
+    let clean = action_id.trim()
+    if (clean.is_empty()) { return "" }
+    for a in s.actions {
+        if (a.id == clean) {
+            let grp = a.group.trim()
+            if (grp.is_empty()) { return a.name.clone() }
+            return "${grp} / ${a.name}"
+        }
+    }
+    ""
+}
+
+pub fn bot_action_index_by_id(s: DesktopState, action_id: str) -> Option<u64> {
+    let clean = action_id.trim()
+    if (clean.is_empty()) { return .None }
+    for i in 0..s.actions.len() {
+        if (s.actions[i].id == clean) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn bot_queue_display_name(s: DesktopState, queue_id: str) -> str {
+    let q = queue_id.trim()
+    if (q.is_empty() || q == "default") { return "Default (Blocking)" }
+    if (q == "concurrent") { return "Concurrent (Instant)" }
+    for qd in s.bot_queues {
+        if (qd.id == q && !qd.name.trim().is_empty()) {
+            return qd.name.clone()
+        }
+    }
+    q
+}
+
+pub fn bot_plugin_display_name(s: DesktopState, uuid: str) -> str {
+    let u = uuid.trim()
+    if (u.is_empty()) { return "(none)" }
+    if (s.plugin_manifest_meta.get_view(u) is .Some(mm)) {
+        if (!mm.name.trim().is_empty()) { return mm.name.clone() }
+    }
+    for mk in s.plugin_manifest_meta.keys_view() {
+        if (s.plugin_manifest_meta.get_view(mk) is .Some(mm)) {
+            if (mm.discovered_id == u && !mm.name.trim().is_empty()) {
+                return mm.name.clone()
+            }
+        }
+    }
+    for dp in s.discovered_plugins {
+        if (dp.id == u && !dp.name.trim().is_empty()) {
+            return dp.name.clone()
+        }
+    }
+    u
+}
+
+pub fn bot_find_plugin_manifest(s: DesktopState, uuid: str) -> Option<PluginManifestLoaded> {
+    let u = uuid.trim()
+    if (u.is_empty()) { return .None }
+    if (s.plugin_manifest_meta.get_view(u) is .Some(mm)) {
+        return .Some(mm.to_owned())
+    }
+    for mk in s.plugin_manifest_meta.keys_view() {
+        if (s.plugin_manifest_meta.get_view(mk) is .Some(mm)) {
+            if (mm.discovered_id == u || mm.uuid == u) {
+                return .Some(mm.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn bot_find_plugin_action_desc(s: DesktopState, uuid: str, action_id: str) -> Option<tc_proto.ActionDescriptor> {
+    let aid = action_id.trim()
+    if (aid.is_empty()) { return .None }
+    if (bot_find_plugin_manifest(s, uuid) is .Some(mm)) {
+        for ad in mm.actions {
+            if (ad.id == aid) {
+                return .Some(ad.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn bot_plugin_action_display_name(s: DesktopState, uuid: str, action_id: str) -> str {
+    let aid = action_id.trim()
+    if (aid.is_empty()) { return "(none)" }
+    if (bot_find_plugin_action_desc(s, uuid, aid) is .Some(ad)) {
+        if (!ad.name.trim().is_empty()) { return ad.name.clone() }
+    }
+    aid
+}
+
+pub fn bot_setting_value_to_str(def_opt: Option<tc_proto.SettingValue>) -> str {
+    match (def_opt) {
+        .Some(sv) => match (sv.kind) {
+            .StringVal(x) => x.clone()
+            .NumberVal(n) => "${n}"
+            .BoolVal(b) => if (b) { "true" } else { "false" }
+            _ => ""
+        }
+        .None => ""
+    }
+}
+
+pub fn bot_plugin_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<tc_kit.PickerItem> = []
+    for mk in s.plugin_manifest_meta.keys_view() {
+        if (s.plugin_manifest_meta.get_view(mk) is .Some(mm)) {
+            let pid = if (!mm.uuid.trim().is_empty()) { mm.uuid.trim() } else { mk.clone() }
+            if (pid.is_empty() || seen.contains(pid)) { continue }
+            let _ = seen.insert(pid.clone())
+            if (!mm.discovered_id.trim().is_empty()) {
+                let _ = seen.insert(mm.discovered_id.trim())
+            }
+            let lbl = if (!mm.name.trim().is_empty()) { mm.name.clone() } else { pid.clone() }
+            let backend = if (mm.artifact_path.ends_with(".wasm")) { "WASM Plugins" } else { "Plugins" }
+            let det = if (!mm.version.trim().is_empty()) { "v${mm.version.trim()} • ${mm.actions.len()} action(s)" } else { "${mm.actions.len()} action(s)" }
+            out.push(tc_kit.PickerItem {
+                key: pid.clone()
+                label: lbl.clone()
+                group: backend
+                detail: det
+                keywords: "${lbl} ${pid} ${mm.version}"
+                pinned: false
+            })
+        }
+    }
+    for dp in s.discovered_plugins {
+        let pid = dp.id.trim()
+        if (pid.is_empty() || seen.contains(pid)) { continue }
+        let _ = seen.insert(pid.clone())
+        let lbl = if (!dp.name.trim().is_empty()) { dp.name.clone() } else { pid.clone() }
+        let grp = if (std.text.ascii_lower_str(dp.backend.trim()) == "wasm" || dp.artifact_path.ends_with(".wasm")) {
+            "WASM Plugins"
+        } else {
+            "Native Plugins"
+        }
+        let det = if (!dp.version.trim().is_empty()) { "v${dp.version.trim()} • ${dp.status}" } else { dp.status.clone() }
+        out.push(tc_kit.PickerItem {
+            key: pid.clone()
+            label: lbl.clone()
+            group: grp
+            detail: det
+            keywords: "${lbl} ${pid} ${dp.backend}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_plugin_action_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<tc_kit.PickerItem> = []
+    for mk in s.plugin_manifest_meta.keys_view() {
+        if (s.plugin_manifest_meta.get_view(mk) is .Some(mm)) {
+            let pid = if (!mm.uuid.trim().is_empty()) { mm.uuid.trim() } else { mk.clone() }
+            let pname = if (!mm.name.trim().is_empty()) { mm.name.clone() } else { pid.clone() }
+            for ad in mm.actions {
+                let aid = ad.id.trim()
+                if (aid.is_empty()) { continue }
+                let pair_key = "${pid}|${aid}"
+                if (seen.contains(pair_key)) { continue }
+                let _ = seen.insert(pair_key.clone())
+                let albl = if (!ad.name.trim().is_empty()) { ad.name.clone() } else { aid.clone() }
+                let det = if (!ad.category.trim().is_empty()) { ad.category.clone() } else { pname.clone() }
+                out.push(tc_kit.PickerItem {
+                    key: pair_key
+                    label: albl.clone()
+                    group: pname.clone()
+                    detail: det
+                    keywords: "${albl} ${ad.description} ${ad.category} ${aid} ${pname} ${pid}"
+                    pinned: false
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn bot_overlay_object_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = [
+        tc_kit.PickerItem { key: "tts", label: "TTS Alert Overlay", group: "Built-in Overlays", detail: "tts", keywords: "tts alert speech overlay", pinned: true }
+        tc_kit.PickerItem { key: "chat", label: "Chat Overlay", group: "Built-in Overlays", detail: "chat", keywords: "chat messages overlay", pinned: true }
+        tc_kit.PickerItem { key: "subtitles", label: "Voice Subtitles (CC)", group: "Built-in Overlays", detail: "subtitles", keywords: "subtitles cc captions voice overlay", pinned: true }
+    ]
+    for w in s.plugin_overlay_widgets {
+        let pnm = if (!w.plugin_name.trim().is_empty()) { w.plugin_name.trim() } else { bot_plugin_display_name(s, w.plugin_uuid) }
+        let wnm = if (!w.name.trim().is_empty()) { w.name.trim() } else { w.widget_id.trim() }
+        out.push(tc_kit.PickerItem {
+            key: w.key.clone()
+            label: "${pnm} — ${wnm}"
+            group: "Plugin Overlays"
+            detail: w.widget_id.clone()
+            keywords: "${pnm} ${wnm} ${w.description} ${w.key}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_overlay_object_label(s: DesktopState, target: str) -> str {
+    let clean = target.trim()
+    if (clean.is_empty()) { return "TTS Alert Overlay" }
+    match (std.text.ascii_lower_str(clean)) {
+        "tts" => "TTS Alert Overlay"
+        "chat" => "Chat Overlay"
+        "subtitles" | "cc" => "Voice Subtitles (CC)"
+        _ => {
+            for w in s.plugin_overlay_widgets {
+                if (w.key == clean) {
+                    let pnm = if (!w.plugin_name.trim().is_empty()) { w.plugin_name.trim() } else { bot_plugin_display_name(s, w.plugin_uuid) }
+                    let wnm = if (!w.name.trim().is_empty()) { w.name.trim() } else { w.widget_id.trim() }
+                    return "${pnm} — ${wnm}"
+                }
+            }
+            clean
+        }
+    }
+}
+
+pub fn bot_voice_display_label(s: DesktopState, voice_id: str) -> str {
+    let vid = voice_id.trim()
+    if (vid.is_empty()) { return "(Global Default Voice)" }
+    let low = std.text.ascii_lower_str(vid)
+    if (low.starts_with("supertonic:")) {
+        let rest = vid[11u64..vid.len()].clone()
+        return "Supertonic ${std.text.ascii_upper_str(rest)}"
+    }
+    if (low.starts_with("blend:")) {
+        let rest = vid[6u64..vid.len()].clone()
+        return "Blend: ${rest}"
+    }
+    for cb in s.custom_blends {
+        if (cb.name == vid || "blend:${cb.name}" == vid) {
+            return "Blend: ${cb.name}"
+        }
+    }
+    vid
+}
+
+pub fn bot_voice_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<tc_kit.PickerItem> = []
+    let base = if (s.available_voices.len() > 0u64) { s.available_voices.clone() } else { voice_list() }
+    for v in base {
+        let vid = v.trim()
+        if (vid.is_empty() || seen.contains(vid)) { continue }
+        let _ = seen.insert(vid.clone())
+        let low = std.text.ascii_lower_str(vid)
+        let grp = if (low.starts_with("supertonic:")) {
+            "Supertonic"
+        } else if (low.starts_with("blend:")) {
+            "Custom Blends"
+        } else if (low.starts_with("af_") || low.starts_with("am_") || low.starts_with("bf_") || low.starts_with("bm_") || low.starts_with("kokoro:")) {
+            "Kokoro"
+        } else {
+            "Voices"
+        }
+        out.push(tc_kit.PickerItem {
+            key: vid.clone()
+            label: bot_voice_display_label(s, vid)
+            group: grp
+            detail: vid.clone()
+            keywords: "${vid} ${grp}"
+            pinned: s.favorite_voices.contains(vid)
+        })
+    }
+    out
+}
+
+pub fn bot_audio_output_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = [
+        tc_kit.PickerItem { key: "", label: "Default (Primary Output)", group: "Outputs", detail: "", keywords: "default primary output", pinned: true }
+    ]
+    for ao in s.audio_outputs {
+        let lbl = if (ao.name.trim().is_empty()) { ao.id.clone() } else { ao.name.clone() }
+        out.push(tc_kit.PickerItem {
+            key: ao.id.clone()
+            label: lbl.clone()
+            group: "Configured Outputs"
+            detail: ao.device_name.clone()
+            keywords: "${lbl} ${ao.id} ${ao.device_name}"
+            pinned: false
+        })
+    }
+    for sink in s.audio_sinks {
+        let clean = sink.trim()
+        if (clean.is_empty()) { continue }
+        out.push(tc_kit.PickerItem {
+            key: clean.clone()
+            label: clean.clone()
+            group: "System Devices"
+            detail: ""
+            keywords: clean
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_sound_preset_picker_items() -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    for o in bot_sound_preset_options() {
+        out.push(tc_kit.PickerItem {
+            key: o.key.clone()
+            label: o.label.clone()
+            group: "Built-in Sounds"
+            detail: ""
+            keywords: "${o.label} ${o.key}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_command_display_name(s: DesktopState, cmd_id: str) -> str {
+    let cid = cmd_id.trim()
+    if (cid.is_empty()) { return "(select command)" }
+    for gc in s.go_commands {
+        if (gc.id == cid) {
+            let nm = if (!gc.name.trim().is_empty()) { gc.name.trim() } else { bot_action_display_name(s, gc.action_id) }
+            return "${gc.trigger} — ${nm}"
+        }
+    }
+    for cmd in s.session.bot_engine.commands {
+        if (cmd.id == cid) {
+            return "${cmd.trigger} — ${bot_action_display_name(s, cmd.action_id)}"
+        }
+    }
+    cid
+}
+
+pub fn bot_command_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    if (s.go_commands.len() > 0u64) {
+        for gc in s.go_commands {
+            let anm = bot_action_display_name(s, gc.action_id)
+            let lbl = if (!gc.name.trim().is_empty()) { "${gc.trigger} — ${gc.name.trim()}" } else { "${gc.trigger} — ${anm}" }
+            out.push(tc_kit.PickerItem {
+                key: gc.id.clone()
+                label: lbl
+                group: if (gc.group.trim().is_empty()) { "Chat Commands" } else { gc.group.trim() }
+                detail: if (gc.enabled) { anm.clone() } else { "disabled • ${anm}" }
+                keywords: "${gc.trigger} ${gc.name} ${anm} ${gc.id}"
+                pinned: false
+            })
+        }
+        return out
+    }
+    for cmd in s.session.bot_engine.commands {
+        let anm = bot_action_display_name(s, cmd.action_id)
+        out.push(tc_kit.PickerItem {
+            key: cmd.id.clone()
+            label: "${cmd.trigger} — ${anm}"
+            group: "Chat Commands"
+            detail: if (cmd.enabled) { "" } else { "disabled" }
+            keywords: "${cmd.trigger} ${anm} ${cmd.id}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_timer_display_name(s: DesktopState, timer_id: str) -> str {
+    let tid = timer_id.trim()
+    if (tid.is_empty()) { return "(select timer)" }
+    for tm in s.timers {
+        if (tm.id == tid || tm.name == tid) {
+            return tm.name.clone()
+        }
+    }
+    tid
+}
+
+pub fn bot_timer_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    for tm in s.timers {
+        let tid = if (!tm.id.trim().is_empty()) { tm.id.clone() } else { tm.name.clone() }
+        let anm = bot_action_display_name(s, tm.action_id)
+        out.push(tc_kit.PickerItem {
+            key: tid.clone()
+            label: tm.name.clone()
+            group: "Interval Timers"
+            detail: "Every ${tm.interval_sec}s • ${anm}"
+            keywords: "${tm.name} ${anm} ${tid}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_queue_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = [
+        tc_kit.PickerItem { key: "default", label: "Default (Blocking)", group: "Queues", detail: "FIFO", keywords: "default blocking fifo", pinned: true }
+        tc_kit.PickerItem { key: "concurrent", label: "Concurrent (Instant)", group: "Queues", detail: "Parallel", keywords: "concurrent instant parallel", pinned: true }
+    ]
+    for qd in s.bot_queues {
+        if (qd.id != "default" && qd.id != "concurrent") {
+            out.push(tc_kit.PickerItem {
+                key: qd.id.clone()
+                label: if (qd.name.trim().is_empty()) { qd.id.clone() } else { qd.name.clone() }
+                group: "Custom Queues"
+                detail: if (qd.blocking) { "Blocking" } else { "Concurrent" }
+                keywords: "${qd.name} ${qd.id}"
+                pinned: false
+            })
+        }
+    }
+    out
+}
+
+pub fn bot_var_key_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<tc_kit.PickerItem> = []
+    if (s.selected_action_idx < s.actions.len()) {
+        for av in s.actions[s.selected_action_idx].variables {
+            let nm = av.name.trim()
+            if (nm.is_empty() || seen.contains("action:${nm}")) { continue }
+            let _ = seen.insert("action:${nm}")
+            out.push(tc_kit.PickerItem {
+                key: nm.clone()
+                label: "%action.${nm}%"
+                group: "Per-Action Variables"
+                detail: bot_opt_label(bot_var_kind_options().view_of(), av.kind)
+                keywords: "${nm} action ${av.kind}"
+                pinned: true
+            })
+        }
+    }
+    for gv in s.loaded_go_config.config.bot.variables {
+        let nm = gv.name.trim()
+        let sc = clean_bot_scope_label(gv.scope)
+        if (nm.is_empty() || seen.contains("${sc}:${nm}")) { continue }
+        let _ = seen.insert("${sc}:${nm}")
+        out.push(tc_kit.PickerItem {
+            key: nm.clone()
+            label: "%${std.text.ascii_lower_str(sc)}.${nm}%"
+            group: "${sc} Variables"
+            detail: bot_opt_label(bot_var_kind_options().view_of(), gv.kind)
+            keywords: "${nm} ${sc} ${gv.kind}"
+            pinned: false
+        })
+    }
+    for gk in s.session.bot_engine.global_vars.keys_view() {
+        let nm = gk.trim()
+        if (nm.is_empty() || seen.contains("Global:${nm}")) { continue }
+        let _ = seen.insert("Global:${nm}")
+        out.push(tc_kit.PickerItem {
+            key: nm.clone()
+            label: "%global.${nm}%"
+            group: "Global Variables"
+            detail: "Active"
+            keywords: "${nm} global"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_cond_lhs_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = [
+        tc_kit.PickerItem { key: "%obs.scene%", label: "Current OBS Scene (%obs.scene%)", group: "OBS Studio", detail: "", keywords: "obs scene", pinned: false }
+        tc_kit.PickerItem { key: "%obs.previousScene%", label: "Previous OBS Scene (%obs.previousScene%)", group: "OBS Studio", detail: "", keywords: "obs previous scene", pinned: false }
+        tc_kit.PickerItem { key: "%obs.connected%", label: "OBS Connected (%obs.connected%)", group: "OBS Studio", detail: "", keywords: "obs connected", pinned: false }
+        tc_kit.PickerItem { key: "%obs.streaming%", label: "OBS Streaming (%obs.streaming%)", group: "OBS Studio", detail: "", keywords: "obs streaming", pinned: false }
+        tc_kit.PickerItem { key: "%obs.recording%", label: "OBS Recording (%obs.recording%)", group: "OBS Studio", detail: "", keywords: "obs recording", pinned: false }
+        tc_kit.PickerItem { key: "%overlay.visible(tts)%", label: "Overlay Object Visible (%overlay.visible(tts)%)", group: "Overlays", detail: "", keywords: "overlay visible tts", pinned: false }
+        tc_kit.PickerItem { key: "%cc.paused%", label: "Voice Subtitles Paused (%cc.paused%)", group: "Voice", detail: "", keywords: "subtitles cc paused", pinned: false }
+        tc_kit.PickerItem { key: "%lookupExists%", label: "Lookup User Exists (%lookupExists%)", group: "Event Args", detail: "", keywords: "lookup exists user", pinned: false }
+        tc_kit.PickerItem { key: "%fileExists%", label: "File Exists (%fileExists%)", group: "File I/O", detail: "", keywords: "file exists", pinned: false }
+        tc_kit.PickerItem { key: "%folderExists%", label: "Folder Exists (%folderExists%)", group: "File I/O", detail: "", keywords: "folder exists", pinned: false }
+        tc_kit.PickerItem { key: "%user%", label: "Triggering User (%user%)", group: "Event Args", detail: "", keywords: "user chatter", pinned: false }
+        tc_kit.PickerItem { key: "%arg0%", label: "First Command Arg (%arg0%)", group: "Event Args", detail: "", keywords: "arg0 first argument", pinned: false }
+        tc_kit.PickerItem { key: "%rawInput%", label: "Full Message Input (%rawInput%)", group: "Event Args", detail: "", keywords: "raw input message", pinned: false }
+        tc_kit.PickerItem { key: "%platform%", label: "Platform (%platform%)", group: "Event Args", detail: "", keywords: "platform twitch youtube kick tiktok", pinned: false }
+        tc_kit.PickerItem { key: "%amount%", label: "Event Amount (%amount%)", group: "Event Args", detail: "", keywords: "amount bits cheer superchat", pinned: false }
+        tc_kit.PickerItem { key: "%reward%", label: "Reward / Title (%reward%)", group: "Event Args", detail: "", keywords: "reward redemption title", pinned: false }
+    ]
+    for v in bot_var_key_picker_items(s) {
+        out.push(tc_kit.PickerItem {
+            key: v.label.clone()
+            label: v.label.clone()
+            group: v.group.clone()
+            detail: v.detail.clone()
+            keywords: v.keywords.clone()
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_platform_op_picker_items(platform: str) -> Vec<tc_kit.PickerItem> {
+    let grp = if (platform.trim().is_empty()) { "Twitch" } else { tc_kit.platform_label(platform) }
+    let out: Vec<tc_kit.PickerItem> = []
+    for o in bot_platform_op_options_for(platform) {
+        out.push(tc_kit.PickerItem {
+            key: o.key.clone()
+            label: o.label.clone()
+            group: "${grp} Actions"
+            detail: ""
+            keywords: "${o.label} ${o.key} ${grp}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_set_var_mode_picker_items() -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    for o in bot_set_var_mode_options() {
+        out.push(tc_kit.PickerItem {
+            key: o.key.clone()
+            label: o.label.clone()
+            group: "Variable Modes"
+            detail: ""
+            keywords: "${o.label} ${o.key}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_deck_icon_picker_items() -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    for o in bot_deck_icon_options() {
+        out.push(tc_kit.PickerItem {
+            key: o.key.clone()
+            label: o.label.clone()
+            group: "Deck Icons"
+            detail: o.key.clone()
+            keywords: "${o.label} ${o.key}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_action_picker_items(s: DesktopState, exclude_action_id: str) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    for a in s.actions {
+        if (!exclude_action_id.is_empty() && a.id == exclude_action_id) { continue }
+        let grp = if (a.group.trim().is_empty()) { "Ungrouped" } else { a.group.trim() }
+        let sc = count_total_sub_actions(a.sub_actions.view_of())
+        let detail = if (sc == 1u64) { "1 step" } else { "${sc} steps" }
+        let full_detail = if (a.enabled) { detail } else { "${detail} • disabled" }
+        out.push(tc_kit.PickerItem {
+            key: a.id.clone()
+            label: a.name.clone()
+            group: grp
+            detail: full_detail
+            keywords: "${a.name} ${a.group} ${a.id}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_existing_group_names(actions: [ActionItem]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for a in actions {
+        let g = a.group.trim()
+        if (g.is_empty()) { continue }
+        let low = std.text.ascii_lower_str(g)
+        if (!seen.contains(low)) {
+            let _ = seen.insert(low)
+            out.push(g)
+        }
+    }
+    out.sort_by { a, b => tc_kit.compare_natural_fold(a, b) }
+    out
+}
+
+pub fn bot_group_picker_items(actions: [ActionItem]) -> Vec<tc_kit.PickerItem> {
+    let groups = bot_existing_group_names(actions)
+    let out: Vec<tc_kit.PickerItem> = []
+    for g in groups {
+        out.push(tc_kit.PickerItem {
+            key: g.clone()
+            label: g.clone()
+            group: "Existing Groups"
+            detail: ""
+            keywords: g.clone()
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_str_list_picker_items(items: [str], group_name: str) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    for it in items {
+        let clean = it.trim()
+        if (clean.is_empty()) { continue }
+        out.push(tc_kit.PickerItem {
+            key: clean.clone()
+            label: clean.clone()
+            group: group_name.clone()
+            detail: ""
+            keywords: clean
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_audio_output_options(s: DesktopState) -> Vec<BotOpt> {
+    let out: Vec<BotOpt> = [BotOpt { key: "", label: "Default (Primary Output)" }]
+    for ao in s.audio_outputs {
+        let lbl = if (ao.name.trim().is_empty()) { ao.id.clone() } else { ao.name.clone() }
+        out.push(BotOpt { key: ao.id.clone(), label: lbl })
+    }
+    out
+}
+
+pub fn bot_audio_output_name(s: DesktopState, id: str) -> str {
+    let clean = id.trim()
+    if (clean.is_empty()) { return "" }
+    if (clean == tc_config.GO_BOT_VOICE_AUDIO_OUTPUT_SENTINEL) {
+        return "Bot Output"
+    }
+    for ao in s.audio_outputs {
+        if (ao.id == clean && !ao.name.trim().is_empty()) {
+            return ao.name.clone()
+        }
+    }
+    clean
+}
+
+fn summarize_send_chat_platforms(sa: tc_config.GoBotSubActionDef) -> str {
+    if (sa.platforms.len() == 0u64) {
+        let p = sa.platform.trim()
+        if (p.is_empty()) { return "Triggering / Connected" }
+        if (std.text.ascii_lower_str(p) == "all") { return "All Connected" }
+        return tc_kit.platform_label(p)
+    }
+    if (sa.platforms.len() == 1u64 && std.text.ascii_lower_str(sa.platforms[0].trim()) == "all") {
+        return "All Connected"
+    }
+    let parts: Vec<str> = []
+    for p in sa.platforms {
+        let clean = p.trim()
+        if (!clean.is_empty()) {
+            parts.push(tc_kit.platform_label(clean))
+        }
+    }
+    if (parts.len() == 0u64) { "Triggering / Connected" } else { std.text.join(parts, ", ") }
+}
+
+fn summarize_condition_branch(s: DesktopState, steps: [tc_config.GoBotSubActionDef]) -> str {
+    if (steps.len() == 1u64) {
+        let st = steps[0]
+        let k = std.text.ascii_lower_str(st.kind.trim())
+        if (k == "break" && bot_sub_action_break_mode(st) == "action") {
+            return "Stop"
+        }
+        if (k == "run_action") {
+            return "Run ${bot_action_display_name(s, st.target_action_id)}"
+        }
+        return "1 step"
+    }
+    if (steps.len() == 2u64) {
+        let k0 = std.text.ascii_lower_str(steps[0].kind.trim())
+        let k1 = std.text.ascii_lower_str(steps[1].kind.trim())
+        if (k0 == "run_action" && k1 == "break" && bot_sub_action_break_mode(steps[1]) == "action") {
+            return "Run ${bot_action_display_name(s, steps[0].target_action_id)} & Stop"
+        }
+    }
+    "${steps.len()} steps"
+}
+
+fn bot_format_sub_action_summary_inner(s: DesktopState, sa: tc_config.GoBotSubActionDef) -> str {
+    let k = std.text.ascii_lower_str(sa.kind.trim())
+    match (k) {
+        "speak_tts" | "speak" => {
+            let vmode = tc_config.normalize_go_tts_voice_mode(sa.voice_mode)
+            let base = if (vmode == "bot") {
+                "Speak TTS (Bot Voice): \"${sa.text}\""
+            } else if (!sa.voice_id.trim().is_empty()) {
+                "Speak TTS (${sa.voice_id.trim()}): \"${sa.text}\""
+            } else {
+                "Speak TTS: \"${sa.text}\""
+            }
+            let out_nm = bot_audio_output_name(s, sa.audio_output_id)
+            if (!out_nm.is_empty()) { "${base} -> ${out_nm}" } else { base }
+        }
+        "send_chat" | "chat" => {
+            "Send Chat (${summarize_send_chat_platforms(sa)}): \"${sa.text}\""
+        }
+        "play_sound" | "sound" => {
+            let src = if (!sa.sound_preset.trim().is_empty()) {
+                bot_sound_preset_label(sa.sound_preset)
+            } else if (!sa.sound_path.trim().is_empty()) {
+                sa.sound_path.trim()
+            } else if (!sa.target.trim().is_empty()) {
+                sa.target.trim()
+            } else {
+                "(none)"
+            }
+            let out = "Play Sound: ${src}"
+            if (sa.sound_volume > 0.0) {
+                let pct = std.f64.round((sa.sound_volume * 100.0).to_f64()).to_i64()
+                if (pct != 100) {
+                    out.push(" (${pct}%)")
+                }
+            }
+            let out_nm = bot_audio_output_name(s, sa.audio_output_id)
+            if (!out_nm.is_empty()) { out.push(" -> ${out_nm}") }
+            out
+        }
+        "platform_action" => {
+            let plat = if (sa.platform.trim().is_empty()) { "Twitch" } else { tc_kit.platform_label(sa.platform) }
+            let op = std.text.ascii_lower_str(sa.operation.trim())
+            match (op) {
+                "lookup_user" => {
+                    let tgt = if (sa.target.trim().is_empty()) { "%targetUser%" } else { sa.target.trim() }
+                    "Platform (${plat}): Lookup User ${tgt}"
+                }
+                "shoutout" => {
+                    let tgt = if (sa.target.trim().is_empty()) { "%targetUser%" } else { sa.target.trim() }
+                    "Platform (${plat}): Shoutout ${tgt}"
+                }
+                "announcement" => {
+                    if (!sa.announcement_color.trim().is_empty()) {
+                        "Platform (${plat}): Announcement [${sa.announcement_color}] \"${sa.text}\""
+                    } else {
+                        "Platform (${plat}): Announcement \"${sa.text}\""
+                    }
+                }
+                "commercial" => {
+                    let d = if (sa.duration_seconds > 0) { sa.duration_seconds } else { 30 }
+                    "Platform (${plat}): Commercial (${d}s)"
+                }
+                "ad_break" => {
+                    let d = if (sa.duration_seconds > 0) { sa.duration_seconds } else { 30 }
+                    "Platform (${plat}): Ad Break (${d}s)"
+                }
+                "create_clip" => {
+                    if (!sa.save_var.trim().is_empty()) {
+                        "Platform (${plat}): Create Clip → %${sa.save_var.trim()}%"
+                    } else {
+                        "Platform (${plat}): Create Clip"
+                    }
+                }
+                _ => {
+                    let op_lbl = bot_opt_label(bot_platform_op_options_for(sa.platform).view_of(), sa.operation)
+                    "Platform (${plat}): ${op_lbl}"
+                }
+            }
+        }
+        "moderate" => {
+            let plat = if (sa.platform.trim().is_empty()) { "Twitch" } else { tc_kit.platform_label(sa.platform) }
+            let op_lbl = bot_opt_label(bot_moderation_op_options().view_of(), sa.operation)
+            "Moderate ${plat}: ${op_lbl} ${sa.target}"
+        }
+        "redemption_status" => {
+            let st_key = if (sa.redemption_status.trim().is_empty()) { "FULFILLED" } else { sa.redemption_status }
+            let st_lbl = bot_opt_label(bot_redemption_status_options().view_of(), st_key)
+            if (!sa.reward_id.trim().is_empty()) {
+                "Redemption: ${st_lbl} (reward=${sa.reward_id.trim()})"
+            } else {
+                "Redemption: ${st_lbl}"
+            }
+        }
+        "set_var" => {
+            let sc = clean_bot_scope_label(sa.scope)
+            let mode = std.text.ascii_lower_str(sa.value_mode.trim())
+            match (mode) {
+                "list_add_unique" => "Set Var (${sc}): ${sa.key} += unique \"${sa.value}\""
+                "list_append" => "Set Var (${sc}): ${sa.key} += \"${sa.value}\""
+                "list_remove" => "Set Var (${sc}): ${sa.key} -= \"${sa.value}\""
+                "list_clear" => "Set Var (${sc}): ${sa.key} = [] (Clear List)"
+                "regex_extract" => "Set Var (${sc}): ${sa.key} = regex extract /${sa.regex_pattern}/ -> \"${sa.regex_output}\""
+                "regex_replace" => "Set Var (${sc}): ${sa.key} = regex replace /${sa.regex_pattern}/ -> \"${sa.regex_output}\""
+                _ => "Set Var (${sc}): ${sa.key} = \"${sa.value}\""
+            }
+        }
+        "inc_var" => {
+            let sc = clean_bot_scope_label(sa.scope)
+            let kname = if (!sa.key.trim().is_empty()) { sa.key.trim() } else { sa.target.trim() }
+            let d = if (sa.delta == 0.0) { 1.0 } else { sa.delta }
+            "Inc Var (${sc}): ${kname} += ${d}"
+        }
+        "if_else" | "if_condition" => {
+            let op_lbl = bot_opt_label(bot_condition_op_options().view_of(), sa.operator)
+            let eff_op_lbl = if (bot_is_text_condition_op(sa.operator) && !sa.is_case_insensitive()) {
+                "${op_lbl} (case-sensitive)"
+            } else {
+                op_lbl
+            }
+            let base = "If \"${sa.lhs}\" ${eff_op_lbl} \"${sa.rhs}\""
+            if (sa.then_sub_actions.len() == 0u64 && sa.else_sub_actions.len() == 0u64) {
+                return base
+            }
+            let parts: Vec<str> = []
+            if (sa.then_sub_actions.len() > 0u64) {
+                parts.push("Then: ${summarize_condition_branch(s, sa.then_sub_actions.view_of())}")
+            }
+            if (sa.else_sub_actions.len() > 0u64) {
+                parts.push("Else: ${summarize_condition_branch(s, sa.else_sub_actions.view_of())}")
+            }
+            "${base} (${std.text.join(parts, "; ")})"
+        }
+        "while" => {
+            let op_lbl = bot_opt_label(bot_condition_op_options().view_of(), sa.operator)
+            "While \"${sa.lhs}\" ${op_lbl} \"${sa.rhs}\" (${sa.sub_actions.len()} step(s))"
+        }
+        "foreach" => {
+            let iv = if (sa.item_var.trim().is_empty()) { "item" } else { sa.item_var.trim() }
+            let base = if (bot_sub_action_is_inline_loop(sa)) {
+                let sw = if (sa.sub_actions.len() == 1u64) { "step" } else { "steps" }
+                "For Each %${iv}% in \"${sa.list_source.trim()}\" (${sa.sub_actions.len()} ${sw})"
+            } else {
+                "For Each %${iv}% in \"${sa.list_source.trim()}\" → ${bot_action_display_name(s, sa.target_action_id)}"
+            }
+            if (sa.delay_ms > 0) { "${base} (${sa.delay_ms}ms delay)" } else { base }
+        }
+        "repeat" => {
+            let cnt = if (sa.repeat_count.trim().is_empty()) { "0" } else { sa.repeat_count.trim() }
+            let base = if (bot_sub_action_is_inline_loop(sa)) {
+                let sw = if (sa.sub_actions.len() == 1u64) { "step" } else { "steps" }
+                "Repeat ${cnt} time(s) (${sa.sub_actions.len()} ${sw})"
+            } else {
+                "Repeat ${cnt} time(s) → ${bot_action_display_name(s, sa.target_action_id)}"
+            }
+            if (sa.delay_ms > 0) { "${base} (${sa.delay_ms}ms delay)" } else { base }
+        }
+        "run_action" => {
+            let tid = if (!sa.target_action_id.trim().is_empty()) { sa.target_action_id } else { sa.target }
+            "Run Action → ${bot_action_display_name(s, tid)}"
+        }
+        "delay" => {
+            if (!sa.delay_expr.trim().is_empty()) {
+                "Wait ${sa.delay_expr.trim()} ms"
+            } else {
+                "Wait ${sa.delay_ms} ms"
+            }
+        }
+        "http_request" | "http" => {
+            let m = if (sa.method.trim().is_empty()) { "GET" } else { sa.method.trim() }
+            let u = if (!sa.url.trim().is_empty()) { sa.url.trim() } else { sa.target.trim() }
+            "HTTP ${m} ${u}"
+        }
+        "obs" => {
+            let obs_op = std.text.ascii_lower_str(sa.obs_operation.trim())
+            if (obs_op == "set_scene" && !sa.obs_scene.trim().is_empty()) {
+                if (!sa.obs_mode.trim().is_empty() && std.text.ascii_lower_str(sa.obs_mode.trim()) != "program") {
+                    return "OBS: Switch Scene (${bot_opt_label(bot_obs_scene_target_options().view_of(), sa.obs_mode)}) • ${sa.obs_scene.trim()}"
+                }
+                return "OBS: Switch Scene • ${sa.obs_scene.trim()}"
+            }
+            if (obs_op == "toggle_stream") {
+                return match (std.text.ascii_lower_str(sa.obs_mode.trim())) {
+                    "start" => "OBS: Start Streaming"
+                    "stop" => "OBS: Stop Streaming"
+                    _ => "OBS: Toggle Streaming"
+                }
+            }
+            if (obs_op == "set_mute") {
+                let verb = match (std.text.ascii_lower_str(sa.obs_mode.trim())) {
+                    "mute" => "Mute Input"
+                    "unmute" => "Unmute Input"
+                    _ => "Toggle Mute"
+                }
+                if (!sa.obs_input.trim().is_empty()) {
+                    return "OBS: ${verb} • ${sa.obs_input.trim()}"
+                }
+                return "OBS: ${verb}"
+            }
+            let op_lbl = bot_opt_label(bot_obs_op_options().view_of(), sa.obs_operation)
+            let details: Vec<str> = []
+            if (!sa.obs_scene.trim().is_empty()) { details.push("scene=${sa.obs_scene.trim()}") }
+            if (!sa.obs_source.trim().is_empty()) { details.push("src=${sa.obs_source.trim()}") }
+            if (!sa.obs_filter.trim().is_empty()) { details.push("filter=${sa.obs_filter.trim()}") }
+            if (!sa.obs_input.trim().is_empty()) { details.push("input=${sa.obs_input.trim()}") }
+            if (!sa.obs_transition.trim().is_empty()) { details.push("transition=${sa.obs_transition.trim()}") }
+            if (obs_op == "zoom_source" && sa.obs_zoom_factor > 0.0) {
+                details.push("factor=${sa.obs_zoom_factor}x")
+            }
+            if (obs_op == "set_volume") {
+                let pct = std.f64.round(sa.obs_volume_pct).to_i64()
+                if (std.text.ascii_lower_str(sa.obs_mode.trim()) == "step") {
+                    details.push("delta=${pct}%")
+                } else {
+                    details.push("vol=${pct}%")
+                }
+            }
+            if (obs_op == "custom_request" && !sa.obs_request_type.trim().is_empty()) {
+                details.push("req=${sa.obs_request_type.trim()}")
+            }
+            if (details.len() > 0u64) {
+                "OBS: ${op_lbl} (${std.text.join(details, " ")})"
+            } else {
+                "OBS: ${op_lbl}"
+            }
+        }
+        "voice_subtitles" => {
+            let op = if (sa.operation.trim().is_empty()) { "toggle" } else { sa.operation }
+            "Voice Subtitles (CC): ${bot_opt_label(bot_voice_subtitles_op_options().view_of(), op)}"
+        }
+        "plugin_action" => {
+            if (sa.plugin_action_id == "run_csharp_script") {
+                let nm = sa.params.lookup("script_name") ?? sa.params.lookup("script_id") ?? ""
+                if (!nm.is_empty()) { return "C# Script: Execute() (${nm})" }
+                return "C# Script: Execute()"
+            }
+            if (sa.plugin_action_id == "run_csharp_method") {
+                let meth = sa.params.lookup("method") ?? ""
+                if (!meth.is_empty()) { return "C# Method: ${meth}()" }
+                return "C# Method"
+            }
+            let pname = bot_plugin_display_name(s, sa.plugin_uuid)
+            let aname = bot_plugin_action_display_name(s, sa.plugin_uuid, sa.plugin_action_id)
+            "Plugin Action: ${pname} — ${aname}"
+        }
+        "deck_visual" => {
+            let tgt = if (sa.target_action_id.trim().is_empty()) { "This Action" } else { bot_action_display_name(s, sa.target_action_id) }
+            match (sa.deck_visual) {
+                .Some(dv) => {
+                    if (dv.reset) {
+                        "Set Deck Visual: ${tgt} (Reset to Default)"
+                    } else {
+                        let parts: Vec<str> = []
+                        if (!dv.color.trim().is_empty()) { parts.push(dv.color.trim()) }
+                        if (!dv.title.trim().is_empty()) { parts.push("\"${dv.title.trim()}\"") }
+                        if (!dv.subtitle.trim().is_empty()) { parts.push("(${dv.subtitle.trim()})") }
+                        if (parts.len() == 0u64) {
+                            "Set Deck Visual: ${tgt}"
+                        } else {
+                            "Set Deck Visual: ${tgt} → ${std.text.join(parts, " ")}"
+                        }
+                    }
+                }
+                .None => "Set Deck Visual: ${tgt}"
+            }
+        }
+        "streamerbot_action" => "Streamer.bot Action: ${sa.target_action_id.trim()}"
+        "overlay_broadcast" => "Overlay Event (${bot_plugin_display_name(s, sa.plugin_uuid)}): ${sa.event_name}"
+        "overlay_visibility" => {
+            let md = if (sa.mode.trim().is_empty()) { "toggle" } else { sa.mode }
+            "Unified Overlay: ${bot_opt_label(bot_overlay_visibility_mode_options().view_of(), md)} • ${bot_overlay_object_label(s, sa.target)}"
+        }
+        "file_io" => {
+            let op_lbl = bot_opt_label(bot_file_io_op_options().view_of(), sa.operation)
+            "File I/O (${op_lbl}): ${sa.file_path.trim()}"
+        }
+        "bot_control" => {
+            let op_lbl = bot_opt_label(bot_control_op_options().view_of(), sa.operation)
+            let bcop = std.text.ascii_lower_str(sa.operation.trim())
+            let tgt_lbl = match (bcop) {
+                "set_action_enabled" => bot_action_display_name(s, sa.target)
+                "set_command_enabled" => bot_command_display_name(s, sa.target)
+                "set_timer_enabled" => bot_timer_display_name(s, sa.target)
+                "pause_queue" | "resume_queue" | "clear_queue" => bot_queue_display_name(s, sa.target)
+                _ => sa.target.trim()
+            }
+            if (!tgt_lbl.is_empty() && tgt_lbl != "(none)") {
+                "Bot Control: ${op_lbl} • ${tgt_lbl}"
+            } else {
+                "Bot Control: ${op_lbl}"
+            }
+        }
+        "quote" => {
+            let op = if (sa.operation.trim().is_empty()) { "get" } else { sa.operation.trim() }
+            "Quote (${op})"
+        }
+        "input_dialog" => {
+            if (!sa.title.trim().is_empty()) { "Input Dialog: ${sa.title.trim()}" } else { "Input Dialog" }
+        }
+        "run_program" => {
+            let st = if (sa.approved) { "Approved" } else { "Blocked (Needs Approval)" }
+            if (!sa.file_path.trim().is_empty()) { "Run Program (${st}): ${sa.file_path.trim()}" } else { "Run Program (${st})" }
+        }
+        "notification" => {
+            let t = sa.title.trim()
+            let m = sa.text.trim()
+            if (!t.is_empty() && !m.is_empty()) { "Notification: ${t} — ${m}" }
+            else if (!t.is_empty()) { "Notification: ${t}" }
+            else if (!m.is_empty()) { "Notification: ${m}" }
+            else { "OS Desktop Notification" }
+        }
+        "random_group" => "Random Group (${sa.sub_actions.len()} step(s))"
+        "comment" | "log" => {
+            let pfx = if (std.text.ascii_lower_str(sa.operation.trim()) == "log" || k == "log") { "Log" } else { "Comment" }
+            if (!sa.text.trim().is_empty()) { "${pfx}: ${sa.text.trim()}" } else { pfx }
+        }
+        "break" => match (bot_sub_action_break_mode(sa)) {
+            "loop" => "Break Loop (Exit Enclosing Loop)"
+            "continue" => "Continue Loop (Next Iteration)"
+            _ => "Stop Action (Break)"
+        }
+        _ => bot_opt_label(bot_sub_action_kind_options().view_of(), sa.kind)
+    }
+}
+
+pub fn bot_format_sub_action_summary(s: DesktopState, sa: tc_config.GoBotSubActionDef) -> str {
+    let out = bot_format_sub_action_summary_inner(s, sa)
+    if (sa.stop_on_error && !bot_is_non_failing_kind(sa.kind)) {
+        "${out} [stop on error]"
+    } else {
+        out
+    }
+}
+
+// --- Recursive sub-action tree helpers ---
+
+pub fn count_total_sub_actions(subs: [tc_config.GoBotSubActionDef]) -> u64 {
+    let n: u64 = 0u64
+    for sa in subs {
+        n += 1u64
+        n += count_total_sub_actions(sa.then_sub_actions.view_of())
+        n += count_total_sub_actions(sa.else_sub_actions.view_of())
+        n += count_total_sub_actions(sa.sub_actions.view_of())
+    }
+    n
+}
+
+pub fn branch_expand_key(action_id: str, path: [StepBranchRef], idx: u64, sa_id: str) -> str {
+    let out = "${action_id}"
+    for r in path {
+        out.push("/${r.step_idx}:${r.branch}")
+    }
+    if (!sa_id.trim().is_empty()) {
+        out.push("/id:${sa_id.trim()}")
+    } else {
+        out.push("/i:${idx}")
+    }
+    out
+}
+
+pub fn get_sub_action_at(subs: [tc_config.GoBotSubActionDef], path: [StepBranchRef], idx: u64) -> Option<tc_config.GoBotSubActionDef> {
+    if (path.len() == 0u64) {
+        if (idx < subs.len()) { return .Some(subs[idx].clone()) }
+        return .None
+    }
+    let head = path[0]
+    if (head.step_idx >= subs.len()) { return .None }
+    let parent = subs[head.step_idx]
+    let rest = path[1u64..path.len()]
+    match (head.branch) {
+        "then" => get_sub_action_at(parent.then_sub_actions.view_of(), rest, idx)
+        "else" => get_sub_action_at(parent.else_sub_actions.view_of(), rest, idx)
+        _ => get_sub_action_at(parent.sub_actions.view_of(), rest, idx)
+    }
+}
+
+pub fn set_sub_action_at(mut subs: Vec<tc_config.GoBotSubActionDef>, path: [StepBranchRef], idx: u64, sa: tc_config.GoBotSubActionDef) -> bool {
+    if (path.len() == 0u64) {
+        if (idx >= subs.len()) { return false }
+        subs[idx] = sa.clone()
+        return true
+    }
+    let head = path[0]
+    if (head.step_idx >= subs.len()) { return false }
+    let rest = path[1u64..path.len()]
+    let parent = subs[head.step_idx].clone()
+    let ok = match (head.branch) {
+        "then" => set_sub_action_at(mut parent.then_sub_actions, rest, idx, sa)
+        "else" => set_sub_action_at(mut parent.else_sub_actions, rest, idx, sa)
+        _ => set_sub_action_at(mut parent.sub_actions, rest, idx, sa)
+    }
+    if (ok) { subs[head.step_idx] = parent }
+    ok
+}
+
+pub fn push_sub_action_at(mut subs: Vec<tc_config.GoBotSubActionDef>, path: [StepBranchRef], sa: tc_config.GoBotSubActionDef) -> bool {
+    if (path.len() == 0u64) {
+        subs.push(sa.clone())
+        return true
+    }
+    let head = path[0]
+    if (head.step_idx >= subs.len()) { return false }
+    let rest = path[1u64..path.len()]
+    let parent = subs[head.step_idx].clone()
+    let ok = match (head.branch) {
+        "then" => push_sub_action_at(mut parent.then_sub_actions, rest, sa)
+        "else" => push_sub_action_at(mut parent.else_sub_actions, rest, sa)
+        _ => push_sub_action_at(mut parent.sub_actions, rest, sa)
+    }
+    if (ok) { subs[head.step_idx] = parent }
+    ok
+}
+
+pub fn delete_sub_action_at(mut subs: Vec<tc_config.GoBotSubActionDef>, path: [StepBranchRef], idx: u64) -> bool {
+    if (path.len() == 0u64) {
+        if (idx >= subs.len()) { return false }
+        let kept: Vec<tc_config.GoBotSubActionDef> = []
+        for i in 0..subs.len() {
+            if (i != idx) { kept.push(subs[i].clone()) }
+        }
+        subs = kept
+        return true
+    }
+    let head = path[0]
+    if (head.step_idx >= subs.len()) { return false }
+    let rest = path[1u64..path.len()]
+    let parent = subs[head.step_idx].clone()
+    let ok = match (head.branch) {
+        "then" => delete_sub_action_at(mut parent.then_sub_actions, rest, idx)
+        "else" => delete_sub_action_at(mut parent.else_sub_actions, rest, idx)
+        _ => delete_sub_action_at(mut parent.sub_actions, rest, idx)
+    }
+    if (ok) { subs[head.step_idx] = parent }
+    ok
+}
+
+pub fn move_sub_action_at(mut subs: Vec<tc_config.GoBotSubActionDef>, path: [StepBranchRef], idx: u64, delta: i64) -> bool {
+    if (path.len() == 0u64) {
+        if (idx >= subs.len()) { return false }
+        let target_i = idx.to_i64() + delta
+        if (target_i < 0 || target_i >= subs.len().to_i64()) { return false }
+        let ti = target_i.to_u64()
+        let tmp = subs[ti].clone()
+        subs[ti] = subs[idx].clone()
+        subs[idx] = tmp
+        return true
+    }
+    let head = path[0]
+    if (head.step_idx >= subs.len()) { return false }
+    let rest = path[1u64..path.len()]
+    let parent = subs[head.step_idx].clone()
+    let ok = match (head.branch) {
+        "then" => move_sub_action_at(mut parent.then_sub_actions, rest, idx, delta)
+        "else" => move_sub_action_at(mut parent.else_sub_actions, rest, idx, delta)
+        _ => move_sub_action_at(mut parent.sub_actions, rest, idx, delta)
+    }
+    if (ok) { subs[head.step_idx] = parent }
+    ok
+}
+
+pub fn insert_sub_action_after_at(mut subs: Vec<tc_config.GoBotSubActionDef>, path: [StepBranchRef], idx: u64, sa: tc_config.GoBotSubActionDef) -> bool {
+    if (path.len() == 0u64) {
+        let out: Vec<tc_config.GoBotSubActionDef> = []
+        let inserted = false
+        for i in 0..subs.len() {
+            out.push(subs[i].clone())
+            if (i == idx) {
+                out.push(sa.clone())
+                inserted = true
+            }
+        }
+        if (!inserted) { out.push(sa.clone()) }
+        subs = out
+        return true
+    }
+    let head = path[0]
+    if (head.step_idx >= subs.len()) { return false }
+    let rest = path[1u64..path.len()]
+    let parent = subs[head.step_idx].clone()
+    let ok = match (head.branch) {
+        "then" => insert_sub_action_after_at(mut parent.then_sub_actions, rest, idx, sa)
+        "else" => insert_sub_action_after_at(mut parent.else_sub_actions, rest, idx, sa)
+        _ => insert_sub_action_after_at(mut parent.sub_actions, rest, idx, sa)
+    }
+    if (ok) { subs[head.step_idx] = parent }
+    ok
+}
+
+fn collect_called_action_ids(subs: [tc_config.GoBotSubActionDef], mut out: Vec<str>) {
+    for sa in subs {
+        let k = std.text.ascii_lower_str(sa.kind.trim())
+        if (k == "run_action" || k == "foreach" || k == "repeat" || k == "deck_visual") {
+            let tid = sa.target_action_id.trim()
+            if (!tid.is_empty() && !out.contains(tid)) {
+                out.push(tid)
+            }
+        }
+        collect_called_action_ids(sa.then_sub_actions.view_of(), mut out)
+        collect_called_action_ids(sa.else_sub_actions.view_of(), mut out)
+        collect_called_action_ids(sa.sub_actions.view_of(), mut out)
+    }
+}
+
+pub fn bot_incoming_links_for_action(s: DesktopState, action_id: str) -> Vec<BotActionLink> {
+    let out: Vec<BotActionLink> = []
+    if (s.go_commands.len() > 0u64) {
+        for gc in s.go_commands {
+            if (gc.action_id == action_id) {
+                let lbl = if (!gc.name.trim().is_empty()) { "${gc.trigger} (${gc.name.trim()})" } else { gc.trigger.clone() }
+                out.push(BotActionLink { label: lbl, kind: "cmd", target_action_idx: .None, target_sub_tab: .CommandsVoice })
+            }
+        }
+    } else {
+        for cmd in s.session.bot_engine.commands {
+            if (cmd.action_id == action_id) {
+                out.push(BotActionLink {
+                    label: cmd.trigger.clone()
+                    kind: "cmd"
+                    target_action_idx: .None
+                    target_sub_tab: .CommandsVoice
+                })
+            }
+        }
+    }
+    if (s.go_voice_commands.len() > 0u64) {
+        for gvc in s.go_voice_commands {
+            if (gvc.action_id == action_id) {
+                let lbl = if (!gvc.name.trim().is_empty()) { "Voice: ${gvc.name.trim()}" } else { "Voice: \"${gvc.phrase}\"" }
+                out.push(BotActionLink { label: lbl, kind: "voice", target_action_idx: .None, target_sub_tab: .CommandsVoice })
+            }
+        }
+    } else {
+        for vt in s.session.voice_triggers {
+            if (vt.action_id == action_id) {
+                out.push(BotActionLink {
+                    label: "Voice: \"${vt.phrase}\""
+                    kind: "voice"
+                    target_action_idx: .None
+                    target_sub_tab: .CommandsVoice
+                })
+            }
+        }
+    }
+    if (s.go_triggers.len() > 0u64) {
+        for gt in s.go_triggers {
+            if (gt.action_id == action_id) {
+                let lbl = if (!gt.name.trim().is_empty()) { "Trigger: ${gt.name.trim()}" } else { "Trigger: ${gt.event_kind.trim()}" }
+                out.push(BotActionLink { label: lbl, kind: "trigger", target_action_idx: .None, target_sub_tab: .TriggersTimers })
+            }
+        }
+    } else {
+        for tr in s.bot_triggers {
+            if (tr.action_id == action_id) {
+                let ev = if (!tr.event_type.trim().is_empty()) { tr.event_type.trim() } else { tr.kind.trim() }
+                let plat = if (tr.platform.trim().is_empty() || tr.platform == "all") { "" } else { "${tc_kit.platform_label(tr.platform)} " }
+                out.push(BotActionLink {
+                    label: "Trigger: ${plat}${ev}"
+                    kind: "trigger"
+                    target_action_idx: .None
+                    target_sub_tab: .TriggersTimers
+                })
+            }
+        }
+    }
+    for tm in s.timers {
+        if (tm.action_id == action_id) {
+            out.push(BotActionLink {
+                label: "Timer: ${tm.name}"
+                kind: "timer"
+                target_action_idx: .None
+                target_sub_tab: .TriggersTimers
+            })
+        }
+    }
+    for i in 0..s.actions.len() {
+        let caller = s.actions[i]
+        if (caller.id == action_id) { continue }
+        let calls: Vec<str> = []
+        collect_called_action_ids(caller.sub_actions.view_of(), mut calls)
+        if (calls.contains(action_id)) {
+            out.push(BotActionLink {
+                label: "Action: ${caller.name}"
+                kind: "action"
+                target_action_idx: .Some(i)
+                target_sub_tab: .ActionsSteps
+            })
+        }
+    }
+    out
+}
+
+pub fn bot_outgoing_links_for_action(s: DesktopState, act: ActionItem) -> Vec<BotActionLink> {
+    let calls: Vec<str> = []
+    collect_called_action_ids(act.sub_actions.view_of(), mut calls)
+    let out: Vec<BotActionLink> = []
+    for tid in calls {
+        if (tid == act.id) { continue }
+        let idx_opt = bot_action_index_by_id(s, tid)
+        out.push(BotActionLink {
+            label: "→ ${bot_action_display_name(s, tid)}"
+            kind: "action"
+            target_action_idx: idx_opt
+            target_sub_tab: .ActionsSteps
+        })
+    }
+    out
+}
+
+pub fn bot_parse_header_lines(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in raw.lines() {
+        let clean = line.trim()
+        if (clean.is_empty()) { continue }
+        let col_opt: Option<u64> = try { .Some(clean.find(":")?) } catch { NotFound { .. } => .None }
+        if (col_opt is .Some(ci)) {
+            let k = clean[0u64..ci].trim()
+            let v = clean[(ci + 1u64)..clean.len()].trim()
+            if (!k.is_empty()) { out.insert(k, v) }
+        }
+    }
+    out
+}
+
+pub fn bot_format_header_lines(headers: Map<str, str>) -> str {
+    if (headers.len() == 0u64) { return "" }
+    let keys: Vec<str> = []
+    for k in headers.keys_view() {
+        if (!k.trim().is_empty()) { keys.push(k.clone()) }
+    }
+    keys.sort()
+    let lines: Vec<str> = []
+    for k in keys {
+        if (headers.lookup(k) is .Some(v)) {
+            lines.push("${k.trim()}: ${v}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn bot_parse_kv_lines(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in raw.lines() {
+        let clean = line.trim()
+        if (clean.is_empty()) { continue }
+        let eq_opt: Option<u64> = try { .Some(clean.find("=")?) } catch { NotFound { .. } => .None }
+        if (eq_opt is .Some(ei)) {
+            let k = clean[0u64..ei].trim()
+            let v = clean[(ei + 1u64)..clean.len()].trim()
+            if (!k.is_empty()) { out.insert(k, v) }
+        }
+    }
+    out
+}
+
+pub fn bot_format_kv_lines(m: Map<str, str>) -> str {
+    if (m.len() == 0u64) { return "" }
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        if (!k.trim().is_empty()) { keys.push(k.clone()) }
+    }
+    keys.sort()
+    let lines: Vec<str> = []
+    for k in keys {
+        if (m.lookup(k) is .Some(v) && !v.contains("\n")) {
+            lines.push("${k}=${v}")
+        }
+    }
+    std.text.join(lines, "\n")
+}

@@ -493,61 +493,11 @@ pub fn draw_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         }
     }
 
-    // Typed Bot Step Editor Modal (Add / Edit Sub-Action Step)
-    let se_title = match (s.step_editor_idx) {
-        .Some(si) => "Edit Sub-Action Step #${si + 1}"
-        .None => "Add Sub-Action Step"
-    }
-    tc_kit.modal(mut v, "dlg_step_ed", s.step_editor_open, se_title, 640.0, .CloseStepEditorModal) { mut v =>
-        let active_k = normalize_step_editor_kind(s.step_editor_kind)
-        let (hint, tgt_lbl, tgt_ph, txt_lbl, txt_ph, val_lbl, val_ph) = step_editor_field_meta(active_k)
-        v.text("se_k_lbl", "Sub-Action Kind:", muted_st)
-        let kinds: [(str, str); 16] = [
-            ("speak_tts", "Speak TTS"),
-            ("play_sound", "Play Sound"),
-            ("send_chat", "Send Chat"),
-            ("set_var", "Set Var"),
-            ("obs_scene", "OBS Scene"),
-            ("obs_mute", "OBS Mute"),
-            ("obs_source_visibility", "OBS Visibility"),
-            ("obs_filter", "OBS Filter"),
-            ("obs_zoom", "OBS Zoom"),
-            ("http_request", "HTTP Request"),
-            ("delay", "Delay"),
-            ("if_condition", "If Condition"),
-            ("loop", "Loop"),
-            ("run_action", "Run Action"),
-            ("plugin_action", "Plugin Action"),
-            ("log", "Log"),
-        ]
-        let kcols: [ui.GridTrack; 4] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
-        v.grid("se_kinds", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, kcols) { mut v =>
-            for ki in 0..16u64 {
-                let (kid, klbl) = kinds[ki]
-                tc_kit.btn(mut v, "sk_${kid}", klbl, .SubTab, .None, active_k == kid, .SetStepEditorKind(kid.clone()))
-            }
-        }
-        tc_kit.callout(mut v, "se_hint", false, hint)
-        v.col("se_tgt_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            v.text("l", tgt_lbl, tc_kit.st_label(mut v))
-            tc_kit.text_input(mut v, "in", tgt_ph, s.step_editor_target, .Fill) { move t => .SetStepEditorTarget(t) }
-        }
-        v.col("se_txt_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            v.text("l", txt_lbl, tc_kit.st_label(mut v))
-            tc_kit.text_input(mut v, "in", txt_ph, s.step_editor_text, .Fill) { move t => .SetStepEditorText(t) }
-        }
-        v.col("se_val_c", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
-            v.text("l", val_lbl, tc_kit.st_label(mut v))
-            tc_kit.text_input(mut v, "in", val_ph, s.step_editor_value, .Fill) { move t => .SetStepEditorValue(t) }
-        }
-        tc_kit.divider(mut v, "se_div")
-        v.row("se_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-            tc_kit.btn(mut v, "se_th", "Template Help", .Ghost, .Some(.Info), false, .ToggleTemplateHelp)
-            v.space()
-            tc_kit.btn(mut v, "se_cancel", "Cancel", .Secondary, .None, false, .CloseStepEditorModal)
-            tc_kit.btn(mut v, "se_save", "Save Step", .Primary, .Some(.Check), false, .SaveStepEditorModal)
-        }
-    }
+    // Go-matching Edit Bot Action Modal + Typed 31-Kind Sub-Action Editor + Bot Tab Entity Modals + Shared Searchable Picker
+    draw_bot_action_editor_modal(s, mut v)
+    draw_bot_step_editor_modal(s, mut v)
+    draw_bot_tabs_modals(s, mut v)
+    draw_bot_picker_modal(s, mut v)
 
     // Bot Test Run Results Modal (Structured Step Trace Tree + Variable Diffs)
     let btr_title = match (s.bot_test_result) {

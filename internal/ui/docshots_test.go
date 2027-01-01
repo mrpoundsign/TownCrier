@@ -417,6 +417,22 @@ func newDocShotsConfig() *config.Config {
 						VoiceID: "supertonic:f1",
 						Speed:   1.0,
 					},
+					{
+						ID:             "sa-brb-4",
+						Kind:           "run_action",
+						Enabled:        true,
+						TargetActionID: "act-zoom-drama",
+					},
+					{
+						ID:        "sa-brb-5",
+						Kind:      "file_io",
+						Enabled:   true,
+						Operation: "append_line",
+						FilePath:  "vip_log.txt",
+						Text:      "%user% triggered BRB",
+						Value:     "0",
+						SaveVar:   "lastLine",
+					},
 				},
 			},
 			{
@@ -1489,6 +1505,57 @@ func TestGenerateDocShots(t *testing.T) {
 							ov.Hide()
 							fix.mw.Window.Canvas().Overlays().Remove(ov)
 						}
+					}
+
+					brbIdx, runStepIdx, fileStepIdx := -1, -1, -1
+					for ai, act := range botCfg.Actions {
+						if act.ID != "act-brb-switch" {
+							continue
+						}
+						brbIdx = ai
+						for si, sa := range act.SubActions {
+							if sa.Kind == "run_action" && runStepIdx < 0 {
+								runStepIdx = si
+							}
+							if sa.Kind == "file_io" && fileStepIdx < 0 {
+								fileStepIdx = si
+							}
+						}
+						break
+					}
+					if brbIdx >= 0 && runStepIdx >= 0 {
+						fix.mw.botTab.openSubActionDialog(brbIdx, runStepIdx)
+						shot("bot-subaction-edit.png")
+						for _, ov := range fix.mw.Window.Canvas().Overlays().List() {
+							ov.Hide()
+							fix.mw.Window.Canvas().Overlays().Remove(ov)
+						}
+					}
+					if brbIdx >= 0 && fileStepIdx >= 0 {
+						fix.mw.botTab.openSubActionDialog(brbIdx, fileStepIdx)
+						shot("bot-subaction-file-io.png")
+						for _, ov := range fix.mw.Window.Canvas().Overlays().List() {
+							ov.Hide()
+							fix.mw.Window.Canvas().Overlays().Remove(ov)
+						}
+					}
+					openSearchablePickerDialog(
+						fix.mw.Window,
+						"Pick Sub-Action Kind",
+						"Search step kinds (e.g. obs, plugin, chat, var)...",
+						botSubActionKindPickerItems(),
+						"run_action",
+						func(botPickerItem) {},
+					)
+					if topOv := fix.mw.Window.Canvas().Overlays().Top(); topOv != nil {
+						if catSel := findFirstSelectInCanvas(topOv); catSel != nil {
+							catSel.SetSelected(botPickerAllCategories)
+						}
+					}
+					shot("bot-picker-modal.png")
+					for _, ov := range fix.mw.Window.Canvas().Overlays().List() {
+						ov.Hide()
+						fix.mw.Window.Canvas().Overlays().Remove(ov)
 					}
 				}
 				if idx == 3 && fix.mw.botTab != nil {

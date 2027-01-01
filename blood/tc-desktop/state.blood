@@ -277,8 +277,13 @@ pub struct ActionItem {
     pub group: str
     pub queue_id: str = "default"
     pub enabled: bool = true
+    pub expose_to_deck: bool = false
     pub stop_on_error: bool = false
+    pub deck_visual: Option<tc_config.GoBotDeckVisualDef> = .None
+    pub variables: Vec<tc_config.GoBotVariableDef> = []
     pub test_args: Map<str, str> = Map.new()
+    pub sub_actions: Vec<tc_config.GoBotSubActionDef> = []
+    // Legacy 4-field projection kept synchronized for persistence_tests.blood & blood-config.json fallback.
     pub steps: Vec<PersistedActionStep> = []
 }
 
@@ -734,12 +739,54 @@ pub enum DesktopMsg {
     SetNewTriggerEvent(str)
     SetNewTriggerPattern(str)
     OpenStepEditorModal(Option<u64>)
+    OpenStepEditorAt { path: Vec<StepBranchRef>, idx: Option<u64> }
     CloseStepEditorModal
     SetStepEditorKind(str)
     SetStepEditorTarget(str)
     SetStepEditorText(str)
     SetStepEditorValue(str)
+    SetStepEditorDraft(tc_config.GoBotSubActionDef)
+    SetStepEditorHeadersText(str)
+    SetStepEditorParamsText(str)
+    SetStepEditorTagsText(str)
+    SetStepEditorSoundSource(str)
     SaveStepEditorModal
+    // Step tree operations (root or nested branch)
+    ToggleBotStepExpand(str)
+    ExpandAllBotGroups
+    CollapseAllBotGroups
+    MoveStepAt { path: Vec<StepBranchRef>, idx: u64, delta: i64 }
+    DeleteStepAt { path: Vec<StepBranchRef>, idx: u64 }
+    CopyStepAt { path: Vec<StepBranchRef>, idx: u64 }
+    DuplicateStepAt { path: Vec<StepBranchRef>, idx: u64 }
+    PasteStepAt(Vec<StepBranchRef>)
+    // Edit Bot Action modal (Create & Edit)
+    OpenActionEditorModal(Option<u64>)
+    CloseActionEditorModal
+    SetActionEditorDraft(tc_config.GoBotActionDef)
+    ToggleActionEditorDeckExpanded
+    SetActionEditorNewVarName(str)
+    SetActionEditorNewVarKind(str)
+    SetActionEditorNewVarDefault(str)
+    ToggleActionEditorNewVarSensitive
+    AddActionEditorVar
+    DeleteActionEditorVar(u64)
+    SetActionEditorNewTestKey(str)
+    SetActionEditorNewTestVal(str)
+    AddActionEditorTestArg
+    DeleteActionEditorTestArg(str)
+    SaveActionEditorModal
+    ToggleActionDeck(u64)
+    SelectActionAndFocus(u64)
+    JumpToBotLink(BotActionLink)
+    // Shared Searchable Picker modal (tc_kit.searchable_picker_modal)
+    OpenBotPicker { purpose: str, title: str, placeholder: str, selected_key: str }
+    OpenBotPickerParamSelect { param_key: str, title: str, placeholder: str, selected_key: str }
+    SetStepEditorPluginParam { key: str, value: str }
+    SetBotPickerQuery(str)
+    SetBotPickerCategory(str)
+    PickBotPickerItem(str)
+    CloseBotPicker
     SetBotActionSearch(str)
     ToggleBotGroup(str)
     CloseBotTestModal
@@ -901,6 +948,79 @@ pub enum DesktopMsg {
     PickAudioOutputRowDevice { idx: u64, dev_idx: u64 }
     ToggleSttObsMicInputDd
     PickSttObsMicInput(u64)
+    // Bot Tabs Parity: Commands, Voice Commands, Event Triggers, Timers, Queues, Variables, C# Step Editor, Streamer.bot Config
+    OpenCmdEditorModal(Option<u64>)
+    CloseCmdEditorModal
+    SetCmdEditorDraft(tc_config.GoBotCommandDef)
+    SetCmdEditorAliasesText(str)
+    SetCmdEditorRolesText(str)
+    SetCmdEditorGroupsText(str)
+    SetCmdEditorPlatformsText(str)
+    SaveCmdEditorModal
+    ToggleCommandEnabled(u64)
+    OpenVoiceCmdEditorModal(Option<u64>)
+    CloseVoiceCmdEditorModal
+    SetVoiceCmdEditorDraft(tc_config.GoBotVoiceCommandDef)
+    SaveVoiceCmdEditorModal
+    ToggleVoiceCommandEnabled(u64)
+    OpenTriggerEditorModal(Option<u64>)
+    CloseTriggerEditorModal
+    SetTriggerEditorDraft(tc_config.GoBotTriggerDef)
+    SetTriggerEditorMinText(str)
+    SetTriggerEditorMaxText(str)
+    SaveTriggerEditorModal
+    TestBotTrigger(u64)
+    OpenTimerEditorModal(Option<u64>)
+    CloseTimerEditorModal
+    SetTimerEditorDraft(tc_config.GoBotTimerDef)
+    SaveTimerEditorModal
+    SetTimerMinGapInput(str)
+    ApplyTimerMinGap
+    OpenQueueEditorModal(Option<u64>)
+    CloseQueueEditorModal
+    SetQueueEditorDraft(tc_config.GoBotQueueDef)
+    SetQueueEditorMaxText(str)
+    SaveQueueEditorModal
+    DeleteBotQueue(u64)
+    SetBotVarsScopeFilter(u64)
+    SetBotVarsSearch(str)
+    OpenVarEditorModal { name: str, scope: str }
+    OpenNewVarEditorModal
+    CloseVarEditorModal
+    SetVarEditorDraft(tc_config.GoBotVariableDef)
+    SetVarEditorCurrentVal(str)
+    SetVarEditorNewCurItem(str)
+    SetVarEditorNewDefItem(str)
+    AddVarEditorCurListItem
+    RemoveVarEditorCurListItem(u64)
+    AddVarEditorDefListItem
+    RemoveVarEditorDefListItem(u64)
+    SaveVarEditorModal
+    ResetBotVar { name: str, scope: str }
+    ResetAllSessionVars
+    DeleteBotVarScoped { name: str, scope: str }
+    // C# Step Editor (inline inside Sub-Action Editor modal)
+    SetStepCSharpName(str)
+    SetStepCSharpMethod(str)
+    SetStepCSharpSaveVar(str)
+    SetStepCSharpRefsText(str)
+    SetStepCSharpLine { idx: u64, text: str }
+    AddStepCSharpLine(Option<u64>)
+    RemoveStepCSharpLine(u64)
+    CopyStepCSharpCode
+    VerifyCompileStepCSharp
+    // Streamer.bot config parity
+    ToggleSbServerEnabled
+    ToggleSbDedicatedListener
+    ToggleSbDebugLogging
+    SetSbServerHost(str)
+    SetSbServerPortText(str)
+    ToggleSbBridgeAutoReconnect
+    ToggleSbBridgeForwardEvents
+    SetSbBridgeHost(str)
+    SetSbBridgePortText(str)
+    SetSbBridgeEndpoint(str)
+    ToggleSbAllowCSharpOAuth
 }
 
 pub struct DesktopState {
@@ -1221,6 +1341,17 @@ pub struct DesktopState {
     pub selected_csharp_idx: u64 = 0
     pub csharp_code_buf: str = ""
     pub csharp_status: str = ""
+    pub sb_server_enabled: bool = false
+    pub sb_dedicated_listener: bool = false
+    pub sb_debug_logging: bool = false
+    pub sb_server_host: str = "127.0.0.1"
+    pub sb_server_port_text: str = "8080"
+    pub sb_bridge_auto_reconnect: bool = true
+    pub sb_bridge_forward_events: bool = false
+    pub sb_bridge_host: str = "127.0.0.1"
+    pub sb_bridge_port_text: str = "8080"
+    pub sb_bridge_endpoint: str = "/"
+    pub sb_allow_csharp_oauth: bool = false
     pub win_width: f32 = 1280.0
     pub win_height: f32 = 820.0
     pub win_maximized: bool = false
@@ -1303,6 +1434,34 @@ pub struct DesktopState {
     pub step_editor_target: str = ""
     pub step_editor_text: str = ""
     pub step_editor_value: str = ""
+    pub step_editor_draft: tc_config.GoBotSubActionDef = tc_config.GoBotSubActionDef {}
+    pub step_editor_branch_path: Vec<StepBranchRef> = []
+    pub step_editor_headers_text: str = ""
+    pub step_editor_params_text: str = ""
+    pub step_editor_tags_text: str = ""
+    pub step_editor_sound_source: str = "preset"
+    pub step_clipboard: Option<tc_config.GoBotSubActionDef> = .None
+    pub bot_expanded_steps: Set<str> = Set.new()
+    // Edit Bot Action Modal (Create & Edit)
+    pub action_editor_open: bool = false
+    pub action_editor_idx: Option<u64> = .None
+    pub action_editor_draft: tc_config.GoBotActionDef = tc_config.GoBotActionDef {}
+    pub action_editor_deck_expanded: bool = false
+    pub action_editor_new_var_name: str = ""
+    pub action_editor_new_var_kind: str = "string"
+    pub action_editor_new_var_default: str = ""
+    pub action_editor_new_var_sensitive: bool = false
+    pub action_editor_new_test_key: str = ""
+    pub action_editor_new_test_val: str = ""
+    // Shared Searchable Picker Modal (tc_kit.searchable_picker_modal)
+    pub bot_picker_open: bool = false
+    pub bot_picker_purpose: str = ""
+    pub bot_picker_param_key: str = ""
+    pub bot_picker_title: str = ""
+    pub bot_picker_placeholder: str = ""
+    pub bot_picker_selected_key: str = ""
+    pub bot_picker_category: str = "All Categories"
+    pub bot_picker_query: str = ""
     pub bot_action_search: str = ""
     pub bot_expanded_groups: Set<str> = Set.new()
     pub bot_test_result: Option<tc_bot.TestRunResult> = .None
@@ -1321,6 +1480,60 @@ pub struct DesktopState {
     pub go_viewers_dirty: bool = false
     pub go_platforms_dirty: bool = false
     pub go_bot_dirty: bool = false
+    pub go_bot_actions_dirty: bool = false
+    pub go_bot_tabs_dirty: bool = false
+    // Lossless Go Bot entity lists synced alongside runtime engine state
+    pub go_commands: Vec<tc_config.GoBotCommandDef> = []
+    pub go_voice_commands: Vec<tc_config.GoBotVoiceCommandDef> = []
+    pub go_triggers: Vec<tc_config.GoBotTriggerDef> = []
+    pub go_timers: Vec<tc_config.GoBotTimerDef> = []
+    pub go_queues: Vec<tc_config.GoBotQueueDef> = []
+    pub go_variables: Vec<tc_config.GoBotVariableDef> = []
+    // Variables filter UI
+    pub bot_vars_scope_filter: u64 = 0u64
+    pub bot_vars_search: str = ""
+    // Bot Tab Modal drafts
+    pub cmd_editor_open: bool = false
+    pub cmd_editor_idx: Option<u64> = .None
+    pub cmd_editor_draft: tc_config.GoBotCommandDef = tc_config.GoBotCommandDef {}
+    pub cmd_editor_aliases_text: str = ""
+    pub cmd_editor_roles_text: str = ""
+    pub cmd_editor_groups_text: str = ""
+    pub cmd_editor_platforms_text: str = ""
+    pub vcmd_editor_open: bool = false
+    pub vcmd_editor_idx: Option<u64> = .None
+    pub vcmd_editor_draft: tc_config.GoBotVoiceCommandDef = tc_config.GoBotVoiceCommandDef {}
+    pub trig_editor_open: bool = false
+    pub trig_editor_idx: Option<u64> = .None
+    pub trig_editor_draft: tc_config.GoBotTriggerDef = tc_config.GoBotTriggerDef {}
+    pub trig_editor_min_text: str = ""
+    pub trig_editor_max_text: str = ""
+    pub timer_editor_open: bool = false
+    pub timer_editor_idx: Option<u64> = .None
+    pub timer_editor_draft: tc_config.GoBotTimerDef = tc_config.GoBotTimerDef {}
+    pub timer_min_gap_input: str = "0"
+    pub queue_editor_open: bool = false
+    pub queue_editor_idx: Option<u64> = .None
+    pub queue_editor_draft: tc_config.GoBotQueueDef = tc_config.GoBotQueueDef {}
+    pub queue_editor_max_text: str = "64"
+    pub var_editor_open: bool = false
+    pub var_editor_orig_name: str = ""
+    pub var_editor_orig_scope: str = "global"
+    pub var_editor_is_new: bool = false
+    pub var_editor_draft: tc_config.GoBotVariableDef = tc_config.GoBotVariableDef {}
+    pub var_editor_current_val: str = ""
+    pub var_editor_cur_list_items: Vec<str> = []
+    pub var_editor_def_list_items: Vec<str> = []
+    pub var_editor_new_cur_item: str = ""
+    pub var_editor_new_def_item: str = ""
+    // C# Step Editor inline state
+    pub step_csharp_script_id: str = ""
+    pub step_csharp_name: str = ""
+    pub step_csharp_method: str = ""
+    pub step_csharp_save_var: str = ""
+    pub step_csharp_refs_text: str = ""
+    pub step_csharp_lines: Vec<str> = []
+    pub step_csharp_compile_status: str = ""
     pub go_live_logs_dirty: bool = false
     pub go_unified_layout_dirty: bool = false
     pub go_overlay_styles_dirty: bool = false
@@ -1957,6 +2170,14 @@ pub fn action_item_to_bot(a: ActionItem) -> tc_bot.BotAction {
     }
 }
 
+pub fn action_item_rich_sub_actions(a: ActionItem) -> Vec<tc_bot.RichSubAction> {
+    if (a.sub_actions.len() > 0u64) {
+        go_sub_actions_to_rich(a.sub_actions.view_of())
+    } else {
+        steps_to_rich(a.steps.view_of())
+    }
+}
+
 pub fn build_rich_action_catalog(s: DesktopState) -> Vec<tc_bot.RichActionDef> {
     let out: Vec<tc_bot.RichActionDef> = []
     for a in s.actions {
@@ -1967,7 +2188,7 @@ pub fn build_rich_action_catalog(s: DesktopState) -> Vec<tc_bot.RichActionDef> {
             queue_id: if (a.queue_id.is_empty()) { "default" } else { a.queue_id.clone() }
             enabled: a.enabled
             stop_on_error: a.stop_on_error
-            sub_actions: steps_to_rich(a.steps.view_of())
+            sub_actions: action_item_rich_sub_actions(a)
         })
     }
     out
@@ -2493,6 +2714,295 @@ pub fn sync_timer_scheduler_from_state(mut s: DesktopState) {
     s.timer_scheduler.sync_timers(defs.view_of(), s.bot_timer_min_gap_sec, s.now_ms)
 }
 
+pub fn go_sub_actions_to_rich(subs: [tc_config.GoBotSubActionDef]) -> Vec<tc_bot.RichSubAction> {
+    let out: Vec<tc_bot.RichSubAction> = []
+    for sa in subs {
+        out.push(go_sub_action_to_rich(sa))
+    }
+    out
+}
+
+pub fn go_sub_action_to_rich(sa: tc_config.GoBotSubActionDef) -> tc_bot.RichSubAction {
+    let norm_k = bot_normalize_kind_canon(sa.kind)
+    let raw_k = std.text.ascii_lower_str(sa.kind.trim())
+    let params: Map<str, str> = Map.new()
+    for pk in sa.params.keys_view() {
+        if (!pk.starts_with("_tc_")) {
+            if (sa.params.lookup(pk) is .Some(pv)) {
+                params.insert(pk.clone(), pv.clone())
+            }
+        }
+    }
+    let target = sa.target.clone()
+    let text = sa.text.clone()
+    let value = sa.value.clone()
+    let op = sa.operation.clone()
+    let scope = if (sa.scope.trim().is_empty()) { "global" } else { sa.scope.clone() }
+    let then_steps: Vec<tc_bot.RichSubAction> = []
+    let else_steps: Vec<tc_bot.RichSubAction> = []
+
+    match (norm_k) {
+        "speak_tts" => {
+            target = if (!sa.voice_id.trim().is_empty()) { sa.voice_id.trim() } else { sa.target.clone() }
+            if (sa.speed > 0.0) { params.insert("speed", "${sa.speed}") }
+            if (sa.pitch != 0.0) { params.insert("pitch", "${sa.pitch}") }
+            if (!sa.voice_mode.trim().is_empty()) { params.insert("voice_mode", sa.voice_mode.trim()) }
+            if (!sa.audio_output_id.trim().is_empty()) { params.insert("audio_output_id", sa.audio_output_id.trim()) }
+        }
+        "play_sound" => {
+            target = if (!sa.sound_preset.trim().is_empty()) { sa.sound_preset.trim() }
+                else if (!sa.sound_path.trim().is_empty()) { sa.sound_path.trim() }
+                else { sa.target.clone() }
+            if (sa.sound_volume > 0.0) { params.insert("sound_volume", "${sa.sound_volume}") }
+            if (!sa.audio_output_id.trim().is_empty()) { params.insert("audio_output_id", sa.audio_output_id.trim()) }
+        }
+        "send_chat" => {
+            target = if (sa.platforms.len() > 0u64) { sa.platforms[0].clone() }
+                else if (!sa.platform.trim().is_empty()) { sa.platform.trim() }
+                else { sa.target.clone() }
+            if (!sa.announcement_color.trim().is_empty()) { params.insert("announcement_color", sa.announcement_color.trim()) }
+            if (sa.as_announcement) { params.insert("as_announcement", "true") }
+            if (!sa.reply_to_message_id.trim().is_empty()) { params.insert("reply_to_message_id", sa.reply_to_message_id.trim()) }
+            if (!sa.send_as.trim().is_empty()) { params.insert("send_as", sa.send_as.trim()) }
+        }
+        "moderate" => {
+            if (!sa.platform.trim().is_empty()) { params.insert("platform", sa.platform.trim()) }
+            if (sa.duration_seconds > 0) { value = "${sa.duration_seconds}" }
+            if (!sa.reason.trim().is_empty()) { text = sa.reason.clone() }
+        }
+        "redemption_status" => {
+            if (!sa.platform.trim().is_empty()) { params.insert("platform", sa.platform.trim()) }
+            if (!sa.redemption_status.trim().is_empty()) { op = sa.redemption_status.trim() }
+            if (!sa.reward_id.trim().is_empty()) { target = sa.reward_id.trim(); params.insert("reward_id", sa.reward_id.trim()) }
+            if (!sa.redemption_id.trim().is_empty()) { value = sa.redemption_id.trim(); params.insert("redemption_id", sa.redemption_id.trim()) }
+        }
+        "platform_action" => {
+            if (!sa.platform.trim().is_empty()) { params.insert("platform", sa.platform.trim()) }
+            if (!sa.mode.trim().is_empty()) { params.insert("mode", sa.mode.trim()) }
+            if (sa.duration_seconds > 0) { params.insert("duration_seconds", "${sa.duration_seconds}") }
+            if (!sa.announcement_color.trim().is_empty()) { params.insert("announcement_color", sa.announcement_color.trim()) }
+            if (!sa.channel_category.trim().is_empty()) { params.insert("channel_category", sa.channel_category.trim()) }
+            if (sa.channel_tags.len() > 0u64) { params.insert("channel_tags", std.text.join(sa.channel_tags.clone(), ",")) }
+            if (!sa.reward_id.trim().is_empty()) { params.insert("reward_id", sa.reward_id.trim()) }
+            if (!sa.save_var.trim().is_empty()) { params.insert("save_var", sa.save_var.trim()) }
+        }
+        "set_var" => {
+            target = if (!sa.key.trim().is_empty()) { sa.key.trim() } else { sa.target.clone() }
+            op = if (!sa.value_mode.trim().is_empty()) { sa.value_mode.trim() } else { "direct" }
+            if (!sa.var_kind.trim().is_empty()) { params.insert("var_kind", sa.var_kind.trim()) }
+            if (!sa.regex_pattern.trim().is_empty()) { params.insert("regex_pattern", sa.regex_pattern.clone()) }
+            if (!sa.regex_output.trim().is_empty()) { params.insert("regex_output", sa.regex_output.clone()) }
+        }
+        "inc_var" => {
+            target = if (!sa.key.trim().is_empty()) { sa.key.trim() } else { sa.target.clone() }
+            value = if (sa.delta != 0.0) { "${sa.delta}" } else if (!sa.value.trim().is_empty()) { sa.value.trim() } else { "1" }
+            if (!sa.var_kind.trim().is_empty()) { params.insert("var_kind", sa.var_kind.trim()) }
+        }
+        "if_else" => {
+            target = if (!sa.lhs.is_empty()) { sa.lhs.clone() } else { sa.target.clone() }
+            op = if (!sa.operator.trim().is_empty()) { sa.operator.trim() } else { sa.operation.trim() }
+            value = if (!sa.rhs.is_empty()) { sa.rhs.clone() } else { sa.value.clone() }
+            then_steps = go_sub_actions_to_rich(sa.then_sub_actions.view_of())
+            else_steps = go_sub_actions_to_rich(sa.else_sub_actions.view_of())
+        }
+        "while" => {
+            target = if (!sa.lhs.is_empty()) { sa.lhs.clone() } else { sa.target.clone() }
+            op = if (!sa.operator.trim().is_empty()) { sa.operator.trim() } else { sa.operation.trim() }
+            value = if (!sa.rhs.is_empty()) { sa.rhs.clone() } else { sa.value.clone() }
+            then_steps = go_sub_actions_to_rich(sa.sub_actions.view_of())
+        }
+        "foreach" => {
+            value = if (!sa.list_source.is_empty()) { sa.list_source.clone() } else { sa.value.clone() }
+            if (!sa.item_var.trim().is_empty()) { params.insert("item_var", sa.item_var.trim()) }
+            if (!sa.target_action_id.trim().is_empty()) { params.insert("target_action_id", sa.target_action_id.trim()) }
+            if (sa.stop_on_break) { params.insert("stop_on_break", "true") }
+            if (sa.delay_ms > 0) { params.insert("delay_ms", "${sa.delay_ms}") }
+            then_steps = go_sub_actions_to_rich(sa.sub_actions.view_of())
+        }
+        "repeat" => {
+            value = if (!sa.repeat_count.trim().is_empty()) { sa.repeat_count.trim() } else { sa.value.clone() }
+            if (!sa.target_action_id.trim().is_empty()) { params.insert("target_action_id", sa.target_action_id.trim()) }
+            if (sa.stop_on_break) { params.insert("stop_on_break", "true") }
+            if (sa.delay_ms > 0) { params.insert("delay_ms", "${sa.delay_ms}") }
+            then_steps = go_sub_actions_to_rich(sa.sub_actions.view_of())
+        }
+        "random_group" => {
+            then_steps = go_sub_actions_to_rich(sa.sub_actions.view_of())
+        }
+        "break" => {
+            op = bot_sub_action_break_mode(sa)
+            value = op.clone()
+        }
+        "delay" => {
+            if (!sa.delay_expr.trim().is_empty()) {
+                value = sa.delay_expr.trim()
+                params.insert("delay_expr", sa.delay_expr.trim())
+            } else {
+                value = "${sa.delay_ms}"
+            }
+        }
+        "http_request" => {
+            target = if (!sa.url.trim().is_empty()) { sa.url.trim() } else { sa.target.clone() }
+            op = if (!sa.method.trim().is_empty()) { sa.method.trim() } else { "GET" }
+            text = if (!sa.body.is_empty()) { sa.body.clone() } else { sa.text.clone() }
+            if (!sa.save_var.trim().is_empty()) { params.insert("save_var", sa.save_var.trim()) }
+            if (sa.parse_json) { params.insert("parse_json", "true") }
+            if (sa.headers.len() > 0u64) {
+                params.insert("headers_json", std.json.encode(sa.headers))
+            }
+        }
+        "run_action" => {
+            target = if (!sa.target_action_id.trim().is_empty()) { sa.target_action_id.trim() } else { sa.target.clone() }
+        }
+        "overlay_broadcast" => {
+            target = if (!sa.event_name.trim().is_empty()) { sa.event_name.trim() } else { sa.target.clone() }
+            text = if (!sa.payload.is_empty()) { sa.payload.clone() } else { sa.text.clone() }
+        }
+        "overlay_visibility" => {
+            value = if (!sa.mode.trim().is_empty()) { sa.mode.trim() } else { "toggle" }
+        }
+        "obs" => {
+            op = match (raw_k) {
+                "obs_scene" => "set_scene"
+                "obs_mute" => "set_mute"
+                "obs_source_visibility" => "set_source_visible"
+                "obs_filter" => "set_filter_enabled"
+                "obs_zoom" => "zoom_source"
+                _ => if (!sa.obs_operation.trim().is_empty()) { sa.obs_operation.trim() } else { sa.operation.trim() }
+            }
+            target = if (!sa.obs_input.trim().is_empty()) { sa.obs_input.trim() }
+                else if (!sa.obs_source.trim().is_empty()) { sa.obs_source.trim() }
+                else if (!sa.obs_scene.trim().is_empty()) { sa.obs_scene.trim() }
+                else { sa.target.clone() }
+            value = if (op == "zoom_source" && sa.obs_zoom_factor > 0.0) { "${sa.obs_zoom_factor}" }
+                else if (op == "set_volume" && sa.obs_volume_pct != 0.0) { "${sa.obs_volume_pct}" }
+                else if (!sa.obs_mode.trim().is_empty()) { sa.obs_mode.trim() }
+                else { sa.value.clone() }
+            if (!sa.obs_scene.trim().is_empty()) { params.insert("scene", sa.obs_scene.trim()) }
+            if (!sa.obs_source.trim().is_empty()) { params.insert("source", sa.obs_source.trim()) }
+            if (!sa.obs_input.trim().is_empty()) { params.insert("input", sa.obs_input.trim()) }
+            if (!sa.obs_filter.trim().is_empty()) { params.insert("filter", sa.obs_filter.trim()) }
+            if (!sa.obs_transition.trim().is_empty()) { params.insert("transition", sa.obs_transition.trim()) }
+            if (sa.obs_duration_ms > 0) { params.insert("duration_ms", "${sa.obs_duration_ms}") }
+            if (!sa.obs_request_type.trim().is_empty()) { params.insert("request_type", sa.obs_request_type.trim()) }
+            if (!sa.obs_request_data.trim().is_empty()) { params.insert("request_data", sa.obs_request_data.clone()) }
+            if (sa.obs_mode == "step") { params.insert("relative", "true") }
+        }
+        "voice_subtitles" => {
+            op = if (!sa.operation.trim().is_empty()) { sa.operation.trim() } else { "toggle" }
+        }
+        "streamerbot_action" => {
+            target = if (!sa.target_action_id.trim().is_empty()) { sa.target_action_id.trim() } else { sa.target.clone() }
+        }
+        "file_io" => {
+            target = if (!sa.file_path.trim().is_empty()) { sa.file_path.trim() } else { sa.target.clone() }
+            op = if (!sa.operation.trim().is_empty()) { sa.operation.trim() } else { "read_random_line" }
+            if (!sa.save_var.trim().is_empty()) { params.insert("save_var", sa.save_var.trim()) }
+            if (sa.count > 0) { params.insert("count", "${sa.count}") }
+        }
+        "bot_control" => {
+            op = sa.operation.trim()
+            value = sa.mode.trim()
+            if (!sa.platform.trim().is_empty()) { params.insert("platform", sa.platform.trim()) }
+            if (!sa.key.trim().is_empty()) { params.insert("key", sa.key.trim()); params.insert("user_id", sa.key.trim()) }
+            if (!sa.mode.trim().is_empty()) { params.insert("mode", sa.mode.trim()) }
+        }
+        "deck_visual" => {
+            target = sa.target_action_id.trim()
+            if (sa.deck_visual is .Some(dv)) {
+                if (!dv.title.trim().is_empty()) { params.insert("title", dv.title.clone()) }
+                if (!dv.subtitle.trim().is_empty()) { params.insert("subtitle", dv.subtitle.clone()) }
+                if (!dv.color.trim().is_empty()) { params.insert("color", dv.color.clone()) }
+                if (!dv.background_color.trim().is_empty()) { params.insert("background_color", dv.background_color.clone()) }
+                if (!dv.icon.trim().is_empty()) { params.insert("icon", dv.icon.clone()) }
+                if (dv.reset) { params.insert("reset", "true") }
+            }
+        }
+        "quote" => {
+            op = if (!sa.operation.trim().is_empty()) { sa.operation.trim() } else { "get" }
+        }
+        "input_dialog" => {
+            if (!sa.title.trim().is_empty()) { params.insert("title", sa.title.clone()) }
+            if (!sa.save_var.trim().is_empty()) { params.insert("save_var", sa.save_var.trim()) }
+            if (!sa.default_value.is_empty()) { value = sa.default_value.clone() }
+        }
+        "run_program" => {
+            target = if (!sa.file_path.trim().is_empty()) { sa.file_path.trim() } else { sa.target.clone() }
+            text = sa.program_args.clone()
+            if (!sa.working_dir.trim().is_empty()) { params.insert("working_dir", sa.working_dir.trim()) }
+            if (sa.wait_for_exit) { params.insert("wait_for_exit", "true") }
+            if (sa.approved) { params.insert("approved", "true") }
+        }
+        "notification" => {
+            if (!sa.title.trim().is_empty()) { params.insert("title", sa.title.clone()) }
+        }
+        "comment" => {
+            if (raw_k == "log" || std.text.ascii_lower_str(sa.operation.trim()) == "log") {
+                op = "log"
+            }
+        }
+        _ => ()
+    }
+
+    tc_bot.RichSubAction {
+        id: sa.id.clone()
+        kind: norm_k
+        target: target
+        text: text
+        value: value
+        op: op
+        scope: scope
+        params: params
+        then_steps: then_steps
+        else_steps: else_steps
+        enabled: sa.enabled
+        stop_on_error: sa.stop_on_error
+        case_insensitive: sa.is_case_insensitive()
+        weight: if (sa.weight > 0.0) { sa.weight } else { 1.0 }
+        plugin_uuid: sa.plugin_uuid.clone()
+        plugin_action_id: sa.plugin_action_id.clone()
+    }
+}
+
+pub fn sync_action_legacy_steps(mut a: ActionItem) {
+    let out: Vec<PersistedActionStep> = []
+    for sa in a.sub_actions {
+        out.push(go_sub_action_to_step(sa))
+    }
+    a.steps = out
+}
+
+pub fn action_item_to_go_def(a: ActionItem) -> tc_config.GoBotActionDef {
+    tc_config.GoBotActionDef {
+        id: a.id.clone()
+        name: a.name.clone()
+        group: a.group.clone()
+        enabled: a.enabled
+        expose_to_deck: a.expose_to_deck
+        queue_id: if (a.queue_id.trim().is_empty()) { "default" } else { a.queue_id.clone() }
+        stop_on_error: a.stop_on_error
+        deck_visual: a.deck_visual.clone()
+        variables: a.variables.clone()
+        test_args: a.test_args.clone()
+        sub_actions: a.sub_actions.clone()
+    }
+}
+
+pub fn apply_go_action_def_to_item(mut a: ActionItem, def: tc_config.GoBotActionDef) {
+    a.id = def.id.clone()
+    a.name = def.name.clone()
+    a.group = def.group.clone()
+    a.enabled = def.enabled
+    a.expose_to_deck = def.expose_to_deck
+    a.queue_id = if (def.queue_id.trim().is_empty()) { "default" } else { def.queue_id.clone() }
+    a.stop_on_error = def.stop_on_error
+    a.deck_visual = def.deck_visual.clone()
+    a.variables = def.variables.clone()
+    a.test_args = def.test_args.clone()
+    a.sub_actions = def.sub_actions.clone()
+    sync_action_legacy_steps(mut a)
+}
+
 fn steps_to_rich(steps: [PersistedActionStep]) -> Vec<tc_bot.RichSubAction> {
     let out: Vec<tc_bot.RichSubAction> = []
     for st in steps {
@@ -2611,9 +3121,20 @@ fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
                 emit_cmd(mut s, .ObsCmd(.SetPreviewScene(eff.target.clone())))
             } else if (op == "transition") {
                 emit_cmd(mut s, .ObsCmd(.TriggerStudioModeTransition))
+            } else if (op == "studio_mode") {
+                let sm = std.text.ascii_lower_str(eff.value.trim())
+                if (sm == "enable" || sm == "on" || sm == "true") {
+                    emit_cmd(mut s, .ObsCmd(.SetStudioModeEnabled(true)))
+                } else if (sm == "disable" || sm == "off" || sm == "false") {
+                    emit_cmd(mut s, .ObsCmd(.SetStudioModeEnabled(false)))
+                } else if (sm == "toggle") {
+                    emit_cmd(mut s, .ObsCmd(.SetStudioModeEnabled(true)))
+                } else {
+                    emit_cmd(mut s, .ObsCmd(.TriggerStudioModeTransition))
+                }
             } else if (op == "set_studio_mode") {
                 emit_cmd(mut s, .ObsCmd(.SetStudioModeEnabled(eff.value == "true" || eff.value == "on")))
-            } else if (op == "set_source_visibility") {
+            } else if (op == "set_source_visible" || op == "set_source_visibility") {
                 let sc = eff.args.lookup("scene") ?? s.obs_scene.clone()
                 let md = if (eff.value.trim().is_empty()) { "toggle" } else { eff.value.trim() }
                 emit_cmd(mut s, .ObsCmd(.SetSceneItemEnabled { scene_name: sc, source_name: eff.target.clone(), mode: md }))
@@ -2625,7 +3146,7 @@ fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
                 emit_cmd(mut s, .ObsCmd(.SetInputMute { input_name: eff.target.clone(), muted: eff.value == "true" || eff.value == "mute" }))
             } else if (op == "toggle_input_mute") {
                 emit_cmd(mut s, .ObsCmd(.ToggleInputMute(eff.target.clone())))
-            } else if (op == "set_input_volume") {
+            } else if (op == "set_volume" || op == "set_input_volume") {
                 let pct = std.num.parse_f64(eff.value.trim()) ?? 100.0
                 let rel = (eff.args.lookup("relative") ?? "false") == "true"
                 emit_cmd(mut s, .ObsCmd(.SetInputVolume { input_name: eff.target.clone(), volume_pct: pct, relative: rel }))
@@ -2636,8 +3157,16 @@ fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
                 emit_cmd(mut s, .ObsCmd(.SetBrowserUrl { input_name: eff.target.clone(), url: u }))
             } else if (op == "refresh_browser") {
                 emit_cmd(mut s, .ObsCmd(.RefreshBrowserSource(eff.target.clone())))
-            } else if (op == "set_media_state") {
-                let act = if (!eff.value.trim().is_empty()) { eff.value.trim() } else { "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART" }
+            } else if (op == "media_action" || op == "set_media_state") {
+                let raw_ma = std.text.ascii_lower_str(eff.value.trim())
+                let act = match (raw_ma) {
+                    "play" => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY"
+                    "pause" => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE"
+                    "stop" => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP"
+                    "restart" => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"
+                    "" => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"
+                    _ => eff.value.trim()
+                }
                 emit_cmd(mut s, .ObsCmd(.TriggerMediaAction { input_name: eff.target.clone(), action: act }))
             } else if (op == "start_stream") {
                 emit_cmd(mut s, .ObsCmd(.StartStream))
@@ -2651,17 +3180,17 @@ fn dispatch_rich_effects(mut s: DesktopState, effects: [tc_bot.RichBotEffect]) {
                 emit_cmd(mut s, .ObsCmd(.StopRecord))
             } else if (op == "toggle_record") {
                 emit_cmd(mut s, .ObsCmd(.ToggleRecord))
-            } else if (op == "save_replay_buffer") {
+            } else if (op == "save_replay_buffer" || op == "save_replay") {
                 emit_cmd(mut s, .ObsCmd(.SaveReplayBuffer))
             } else if (op == "toggle_virtual_cam") {
                 emit_cmd(mut s, .ObsCmd(.ToggleVirtualCam))
             } else if (op == "trigger_hotkey") {
                 emit_cmd(mut s, .ObsCmd(.TriggerHotkey(eff.target.clone())))
-            } else if (op == "zoom_scene_item") {
+            } else if (op == "zoom_source" || op == "zoom_scene_item") {
                 let sc = eff.args.lookup("scene") ?? s.obs_scene.clone()
                 let fac = std.num.parse_f64(eff.value.trim()) ?? 1.5
                 emit_cmd(mut s, .ObsCmd(.ZoomSceneItem { scene_name: sc, source_name: eff.target.clone(), factor: fac }))
-            } else if (op == "reset_scene_item_transform") {
+            } else if (op == "reset_transform" || op == "reset_scene_item_transform") {
                 let sc = eff.args.lookup("scene") ?? s.obs_scene.clone()
                 emit_cmd(mut s, .ObsCmd(.ResetSceneItemTransform { scene_name: sc, source_name: eff.target.clone() }))
             }
@@ -2732,7 +3261,7 @@ fn run_action_test(mut s: DesktopState, action_id: str) {
                 let r = args.lookup("rawInput") ?? ""
                 emit_cmd(mut s, .RunRichBotAction {
                     action_id: a.id.clone(), action_name: a.name.clone(), queue_id: a.queue_id.clone()
-                    steps: steps_to_rich(a.steps.view_of())
+                    steps: action_item_rich_sub_actions(a)
                     user: u, platform: p, raw_input: r, dry_run: false
                     stop_on_error: a.stop_on_error
                     extra_args: args
@@ -2756,7 +3285,7 @@ fn run_action_live_with_ctx(mut s: DesktopState, action_id: str, user_name: str,
             if (a.id == action_id) {
                 emit_cmd(mut s, .RunRichBotAction {
                     action_id: a.id.clone(), action_name: a.name.clone(), queue_id: a.queue_id.clone()
-                    steps: steps_to_rich(a.steps.view_of())
+                    steps: action_item_rich_sub_actions(a)
                     user: user_name.clone(), platform: platform.clone(), raw_input: raw_input.clone(), dry_run: dry_run
                     stop_on_error: a.stop_on_error
                 })
@@ -3804,6 +4333,9 @@ pub fn apply_backend_event(mut s: DesktopState, move ev: BackendEvent) {
         }
         .CSharpSidecarResult { ok, detail, output } => {
             s.csharp_status = if (output.is_empty()) { detail.clone() } else { "${detail}: ${output}" }
+            if (s.step_editor_open && is_csharp_sub_action(s.step_editor_draft)) {
+                s.step_csharp_compile_status = s.csharp_status.clone()
+            }
             toast(mut s, detail, !ok)
         }
         .ServerStatus { ok, port, url } => {
@@ -4617,7 +5149,10 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .ToggleActionEnabled(i) => {
             if (i < s.actions.len()) {
                 s.actions[i].enabled = !s.actions[i].enabled
+                s.go_bot_actions_dirty = true
+                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
+                mark_dirty(mut s)
             }
         }
         .DeleteSelectedAction => {
@@ -4628,7 +5163,10 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
                 }
                 s.actions = kept
                 s.selected_action_idx = 0
+                s.go_bot_actions_dirty = true
+                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
+                mark_dirty(mut s)
                 toast(mut s, "Deleted action.", false)
             }
         }
@@ -4669,7 +5207,14 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .MoveStepUp(si) => {
             let ai = s.selected_action_idx
-            if (ai < s.actions.len() && si > 0 && si < s.actions[ai].steps.len()) {
+            if (ai < s.actions.len() && si > 0 && si < s.actions[ai].sub_actions.len()) {
+                let _ = move_sub_action_at(mut s.actions[ai].sub_actions, [], si, -1)
+                sync_action_legacy_steps(mut s.actions[ai])
+                s.go_bot_actions_dirty = true
+                s.go_bot_dirty = true
+                sync_bot_engine_from_state(mut s)
+                mark_dirty(mut s)
+            } else if (ai < s.actions.len() && si > 0 && si < s.actions[ai].steps.len()) {
                 let tmp = s.actions[ai].steps[si - 1].clone()
                 s.actions[ai].steps[si - 1] = s.actions[ai].steps[si].clone()
                 s.actions[ai].steps[si] = tmp
@@ -4678,7 +5223,14 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .MoveStepDown(si) => {
             let ai = s.selected_action_idx
-            if (ai < s.actions.len() && si + 1 < s.actions[ai].steps.len()) {
+            if (ai < s.actions.len() && si + 1 < s.actions[ai].sub_actions.len()) {
+                let _ = move_sub_action_at(mut s.actions[ai].sub_actions, [], si, 1)
+                sync_action_legacy_steps(mut s.actions[ai])
+                s.go_bot_actions_dirty = true
+                s.go_bot_dirty = true
+                sync_bot_engine_from_state(mut s)
+                mark_dirty(mut s)
+            } else if (ai < s.actions.len() && si + 1 < s.actions[ai].steps.len()) {
                 let tmp = s.actions[ai].steps[si + 1].clone()
                 s.actions[ai].steps[si + 1] = s.actions[ai].steps[si].clone()
                 s.actions[ai].steps[si] = tmp
@@ -4687,7 +5239,14 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         }
         .DeleteStep(si) => {
             let ai = s.selected_action_idx
-            if (ai < s.actions.len() && si < s.actions[ai].steps.len()) {
+            if (ai < s.actions.len() && si < s.actions[ai].sub_actions.len()) {
+                let _ = delete_sub_action_at(mut s.actions[ai].sub_actions, [], si)
+                sync_action_legacy_steps(mut s.actions[ai])
+                s.go_bot_actions_dirty = true
+                s.go_bot_dirty = true
+                sync_bot_engine_from_state(mut s)
+                mark_dirty(mut s)
+            } else if (ai < s.actions.len() && si < s.actions[ai].steps.len()) {
                 let kept: Vec<PersistedActionStep> = []
                 for j in 0..s.actions[ai].steps.len() {
                     if (j != si) { kept.push(s.actions[ai].steps[j].clone()) }
@@ -4726,13 +5285,36 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (!trig.is_empty() && s.selected_action_idx < s.actions.len()) {
                 let aid = s.actions[s.selected_action_idx].id.clone()
                 s.seq += 1
-                s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-${s.seq}", trigger: trig.clone(), action_id: aid, cooldown_ms: 2000 })
+                let cid = "cmd-${s.seq}"
+                s.go_commands.push(tc_config.GoBotCommandDef {
+                    id: cid.clone()
+                    name: trig.clone()
+                    enabled: true
+                    trigger: trig.clone()
+                    match_mode: "prefix"
+                    global_cooldown_sec: 2
+                    action_id: aid
+                })
+                sync_bot_commands_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
                 s.new_cmd_trigger = ""
+                mark_dirty(mut s)
                 toast(mut s, "Added command ${trig}.", false)
             }
         }
         .DeleteCommand(i) => {
-            if (i < s.session.bot_engine.commands.len()) {
+            if (i < s.go_commands.len()) {
+                let kept: Vec<tc_config.GoBotCommandDef> = []
+                for j in 0..s.go_commands.len() {
+                    if (j != i) { kept.push(s.go_commands[j].clone()) }
+                }
+                s.go_commands = kept
+                sync_bot_commands_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+            } else if (i < s.session.bot_engine.commands.len()) {
                 let kept: Vec<tc_bot.CommandDef> = []
                 for j in 0..s.session.bot_engine.commands.len() {
                     if (j != i) { kept.push(s.session.bot_engine.commands[j].clone()) }
@@ -4746,13 +5328,35 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             if (!ph.is_empty()) {
                 let aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "panic_mute" }
                 s.seq += 1
-                s.session.voice_triggers.push(tc_stt.VoiceTrigger { id: "vt-${s.seq}", phrase: ph.clone(), action_id: aid, cooldown_ms: 1500 })
+                s.go_voice_commands.push(tc_config.GoBotVoiceCommandDef {
+                    id: "vt-${s.seq}"
+                    name: ph.clone()
+                    enabled: true
+                    phrase: ph.clone()
+                    match_mode: "phonetic"
+                    cooldown_sec: 2
+                    action_id: aid
+                })
+                sync_bot_voice_commands_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
                 s.new_voice_phrase = ""
+                mark_dirty(mut s)
                 toast(mut s, "Added voice trigger '${ph}'.", false)
             }
         }
         .DeleteVoiceTrigger(i) => {
-            if (i < s.session.voice_triggers.len()) {
+            if (i < s.go_voice_commands.len()) {
+                let kept: Vec<tc_config.GoBotVoiceCommandDef> = []
+                for j in 0..s.go_voice_commands.len() {
+                    if (j != i) { kept.push(s.go_voice_commands[j].clone()) }
+                }
+                s.go_voice_commands = kept
+                sync_bot_voice_commands_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+            } else if (i < s.session.voice_triggers.len()) {
                 let kept: Vec<tc_stt.VoiceTrigger> = []
                 for j in 0..s.session.voice_triggers.len() {
                     if (j != i) { kept.push(s.session.voice_triggers[j].clone()) }
@@ -4777,21 +5381,47 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             let sec = std.num.parse_i64(s.new_timer_sec.trim()) ?? 900
             if (!nm.is_empty() && sec > 0) {
                 let aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
-                s.timers.push(TimerItem { name: nm.clone(), action_id: aid, interval_sec: sec, enabled: true, ticks: 0, last_fired_ms: s.now_ms })
-                sync_timer_scheduler_from_state(mut s)
+                s.seq += 1u64
+                s.go_timers.push(tc_config.GoBotTimerDef {
+                    id: "tm-${s.seq}"
+                    name: nm.clone()
+                    enabled: true
+                    interval_seconds: sec
+                    action_id: aid
+                })
+                sync_bot_timers_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
                 s.new_timer_name = ""
+                mark_dirty(mut s)
                 toast(mut s, "Added timer '${nm}' (${sec}s).", false)
             }
         }
         .ToggleTimer(i) => {
-            if (i < s.timers.len()) {
+            if (i < s.go_timers.len()) {
+                s.go_timers[i].enabled = !s.go_timers[i].enabled
+                sync_bot_timers_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+            } else if (i < s.timers.len()) {
                 s.timers[i].enabled = !s.timers[i].enabled
                 s.timers[i].last_fired_ms = s.now_ms
                 sync_timer_scheduler_from_state(mut s)
             }
         }
         .DeleteTimer(i) => {
-            if (i < s.timers.len()) {
+            if (i < s.go_timers.len()) {
+                let kept: Vec<tc_config.GoBotTimerDef> = []
+                for j in 0..s.go_timers.len() {
+                    if (j != i) { kept.push(s.go_timers[j].clone()) }
+                }
+                s.go_timers = kept
+                sync_bot_timers_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+            } else if (i < s.timers.len()) {
                 let kept: Vec<TimerItem> = []
                 for j in 0..s.timers.len() {
                     if (j != i) { kept.push(s.timers[j].clone()) }
@@ -6461,22 +7091,39 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .AddBotTrigger => {
             let aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
             s.seq += 1u64
-            let trig = PersistedTrigger {
+            let src = if (s.new_trigger_kind.trim().is_empty()) { "platform_event" } else { s.new_trigger_kind.trim() }
+            let ev_k = s.new_trigger_event.trim()
+            let plat = if (s.new_trigger_platform.trim().is_empty() || s.new_trigger_platform.trim() == "all") { "" } else { s.new_trigger_platform.trim() }
+            s.go_triggers.push(tc_config.GoBotTriggerDef {
                 id: "trig-${s.seq}"
-                kind: if (s.new_trigger_kind.trim().is_empty()) { "platform_event" } else { s.new_trigger_kind.trim() }
-                platform: if (s.new_trigger_platform.trim().is_empty()) { "all" } else { s.new_trigger_platform.trim() }
-                event_type: s.new_trigger_event.trim()
-                pattern: s.new_trigger_pattern.trim()
-                action_id: aid
+                name: if (ev_k.is_empty()) { src.clone() } else { ev_k.clone() }
                 enabled: true
-            }
-            s.bot_triggers.push(trig)
+                source: src
+                event_kind: ev_k
+                platform: plat
+                reward_filter: s.new_trigger_pattern.trim()
+                action_id: aid
+            })
+            sync_bot_triggers_from_go(mut s)
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
             s.new_trigger_pattern = ""
             mark_dirty(mut s)
             toast(mut s, "Added bot trigger.", false)
         }
         .DeleteBotTrigger(idx) => {
-            if (idx < s.bot_triggers.len()) {
+            if (idx < s.go_triggers.len()) {
+                let kept: Vec<tc_config.GoBotTriggerDef> = []
+                for j in 0..s.go_triggers.len() {
+                    if (j != idx) { kept.push(s.go_triggers[j].clone()) }
+                }
+                s.go_triggers = kept
+                sync_bot_triggers_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+                toast(mut s, "Deleted bot trigger.", false)
+            } else if (idx < s.bot_triggers.len()) {
                 let kept: Vec<PersistedTrigger> = []
                 for j in 0..s.bot_triggers.len() {
                     if (j != idx) { kept.push(s.bot_triggers[j].clone()) }
@@ -6487,7 +7134,13 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
         }
         .ToggleBotTrigger(idx) => {
-            if (idx < s.bot_triggers.len()) {
+            if (idx < s.go_triggers.len()) {
+                s.go_triggers[idx].enabled = !s.go_triggers[idx].enabled
+                sync_bot_triggers_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+            } else if (idx < s.bot_triggers.len()) {
                 s.bot_triggers[idx].enabled = !s.bot_triggers[idx].enabled
                 mark_dirty(mut s)
             }
@@ -6495,56 +7148,622 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
         .OpenStepEditorModal(idx_opt) => {
             s.step_editor_open = true
             s.step_editor_idx = idx_opt
+            s.step_editor_branch_path = []
             if (idx_opt is .Some(si)) {
-                if (s.selected_action_idx < s.actions.len() && si < s.actions[s.selected_action_idx].steps.len()) {
-                    let st = s.actions[s.selected_action_idx].steps[si].clone()
-                    s.step_editor_kind = st.kind
-                    s.step_editor_target = st.target
-                    s.step_editor_text = st.text
-                    s.step_editor_value = st.value
+                if (s.selected_action_idx < s.actions.len()) {
+                    let act = s.actions[s.selected_action_idx]
+                    if (si < act.sub_actions.len()) {
+                        let draft = act.sub_actions[si].clone()
+                        s.step_editor_draft = draft.clone()
+                        s.step_editor_kind = if (draft.kind.trim().is_empty()) { "send_chat" } else { draft.kind.clone() }
+                        s.step_editor_target = draft.target.clone()
+                        s.step_editor_text = draft.text.clone()
+                        s.step_editor_value = draft.value.clone()
+                        s.step_editor_headers_text = bot_format_header_lines(draft.headers.clone())
+                        s.step_editor_params_text = bot_format_kv_lines(draft.params.clone())
+                        s.step_editor_tags_text = std.text.join(draft.channel_tags.clone(), ", ")
+                        s.step_editor_sound_source = if (!draft.sound_path.trim().is_empty() && draft.sound_preset.trim().is_empty()) { "file" } else { "preset" }
+                        hydrate_csharp_step_editor(mut s, draft)
+                        return
+                    }
+                    if (si < act.steps.len()) {
+                        let st = act.steps[si].clone()
+                        s.step_editor_kind = st.kind.clone()
+                        s.step_editor_target = st.target.clone()
+                        s.step_editor_text = st.text.clone()
+                        s.step_editor_value = st.value.clone()
+                        s.step_editor_draft = tc_config.GoBotSubActionDef {
+                            kind: bot_normalize_kind_canon(st.kind)
+                            enabled: true
+                            target: st.target
+                            text: st.text
+                            value: st.value
+                        }
+                        s.step_editor_headers_text = ""
+                        s.step_editor_params_text = ""
+                        s.step_editor_tags_text = ""
+                        s.step_editor_sound_source = "preset"
+                        return
+                    }
+                }
+            }
+            s.seq += 1u64
+            let def_v = active_default_voice(s)
+            s.step_editor_kind = "speak_tts"
+            s.step_editor_target = def_v.clone()
+            s.step_editor_text = ""
+            s.step_editor_value = ""
+            s.step_editor_draft = tc_config.GoBotSubActionDef {
+                id: "step-${s.seq}"
+                kind: "speak_tts"
+                enabled: true
+                voice_id: def_v
+                voice_mode: "custom"
+            }
+            s.step_editor_headers_text = ""
+            s.step_editor_params_text = ""
+            s.step_editor_tags_text = ""
+            s.step_editor_sound_source = "preset"
+        }
+        .OpenStepEditorAt { path, idx } => {
+            s.step_editor_open = true
+            s.step_editor_idx = idx
+            s.step_editor_branch_path = path.clone()
+            if (idx is .Some(si) && s.selected_action_idx < s.actions.len()) {
+                let act = s.actions[s.selected_action_idx]
+                if (get_sub_action_at(act.sub_actions.view_of(), path.view_of(), si) is .Some(draft)) {
+                    s.step_editor_draft = draft.clone()
+                    s.step_editor_kind = if (draft.kind.trim().is_empty()) { "send_chat" } else { draft.kind.clone() }
+                    s.step_editor_target = draft.target.clone()
+                    s.step_editor_text = draft.text.clone()
+                    s.step_editor_value = draft.value.clone()
+                    s.step_editor_headers_text = bot_format_header_lines(draft.headers.clone())
+                    s.step_editor_params_text = bot_format_kv_lines(draft.params.clone())
+                    s.step_editor_tags_text = std.text.join(draft.channel_tags.clone(), ", ")
+                    s.step_editor_sound_source = if (!draft.sound_path.trim().is_empty() && draft.sound_preset.trim().is_empty()) { "file" } else { "preset" }
+                    hydrate_csharp_step_editor(mut s, draft)
                     return
                 }
             }
-            s.step_editor_kind = "speak_tts"
-            s.step_editor_target = active_default_voice(s)
+            s.seq += 1u64
+            s.step_editor_kind = "send_chat"
+            s.step_editor_target = ""
             s.step_editor_text = ""
             s.step_editor_value = ""
+            s.step_editor_draft = tc_config.GoBotSubActionDef {
+                id: "step-${s.seq}"
+                kind: "send_chat"
+                enabled: true
+                platform: "twitch"
+                platforms: ["twitch"]
+            }
+            s.step_editor_headers_text = ""
+            s.step_editor_params_text = ""
+            s.step_editor_tags_text = ""
+            s.step_editor_sound_source = "preset"
         }
         .CloseStepEditorModal => {
             s.step_editor_open = false
             s.step_editor_idx = .None
+            s.step_editor_branch_path = []
         }
-        .SetStepEditorKind(k) => s.step_editor_kind = k
-        .SetStepEditorTarget(t) => s.step_editor_target = t
-        .SetStepEditorText(t) => s.step_editor_text = t
-        .SetStepEditorValue(v) => s.step_editor_value = v
+        .SetStepEditorKind(k) => {
+            s.step_editor_kind = k.clone()
+            s.step_editor_draft.kind = bot_normalize_kind_canon(k)
+        }
+        .SetStepEditorTarget(t) => {
+            s.step_editor_target = t.clone()
+            s.step_editor_draft.target = t
+        }
+        .SetStepEditorText(t) => {
+            s.step_editor_text = t.clone()
+            s.step_editor_draft.text = t
+        }
+        .SetStepEditorValue(v) => {
+            s.step_editor_value = v.clone()
+            s.step_editor_draft.value = v
+        }
+        .SetStepEditorDraft(d) => {
+            s.step_editor_draft = d.clone()
+            s.step_editor_kind = d.kind.clone()
+            s.step_editor_target = d.target.clone()
+            s.step_editor_text = d.text.clone()
+            s.step_editor_value = d.value.clone()
+        }
+        .SetStepEditorHeadersText(t) => s.step_editor_headers_text = t
+        .SetStepEditorParamsText(t) => s.step_editor_params_text = t
+        .SetStepEditorTagsText(t) => s.step_editor_tags_text = t
+        .SetStepEditorSoundSource(src) => s.step_editor_sound_source = src
         .SaveStepEditorModal => {
             if (s.selected_action_idx < s.actions.len()) {
                 let ai = s.selected_action_idx
-                let step = PersistedActionStep {
-                    kind: if (s.step_editor_kind.trim().is_empty()) { "speak_tts" } else { s.step_editor_kind.trim() }
-                    target: s.step_editor_target.clone()
-                    text: s.step_editor_text.clone()
-                    value: s.step_editor_value.clone()
+                let sa = s.step_editor_draft.clone()
+                if (sa.kind.trim().is_empty()) {
+                    sa.kind = bot_normalize_kind_canon(s.step_editor_kind)
+                }
+                if (sa.id.trim().is_empty()) {
+                    s.seq += 1u64
+                    sa.id = "step-${s.seq}"
+                }
+                // Keep text/target/value synced if updated via legacy setters (e.g., tests)
+                let norm_k = std.text.ascii_lower_str(sa.kind.trim())
+                if (norm_k == "http_request") {
+                    sa.headers = bot_parse_header_lines(s.step_editor_headers_text)
+                }
+                if (norm_k == "plugin_action" && is_csharp_sub_action(sa)) {
+                    save_csharp_step_editor(mut s, mut sa, ai)
+                } else if (norm_k == "plugin_action") {
+                    let has_schema = match (bot_find_plugin_action_desc(s, sa.plugin_uuid, sa.plugin_action_id)) {
+                        .Some(ad) => ad.params_schema.len() > 0u64
+                        .None => false
+                    }
+                    if (!has_schema) {
+                        let parsed_params = bot_parse_kv_lines(s.step_editor_params_text)
+                        // Preserve any original params containing newlines (e.g. C# code)
+                        // that the single-line KV box omits so saving never truncates them.
+                        for orig_k in sa.params.keys_view() {
+                            if (sa.params.lookup(orig_k) is .Some(orig_v) && orig_v.contains("\n")) {
+                                parsed_params.insert(orig_k.clone(), orig_v.clone())
+                            }
+                        }
+                        sa.params = parsed_params
+                    }
+                } else if (norm_k == "streamerbot_action") {
+                    let parsed_params = bot_parse_kv_lines(s.step_editor_params_text)
+                    for orig_k in sa.params.keys_view() {
+                        if (sa.params.lookup(orig_k) is .Some(orig_v) && orig_v.contains("\n")) {
+                            parsed_params.insert(orig_k.clone(), orig_v.clone())
+                        }
+                    }
+                    sa.params = parsed_params
+                }
+                if (norm_k == "platform_action") {
+                    let tags: Vec<str> = []
+                    for tg in s.step_editor_tags_text.split(",") {
+                        let cl = tg.trim()
+                        if (!cl.is_empty()) { tags.push(cl) }
+                    }
+                    sa.channel_tags = tags
+                }
+                if (norm_k == "play_sound") {
+                    if (s.step_editor_sound_source == "preset") {
+                        sa.sound_path = ""
+                    } else {
+                        sa.sound_preset = ""
+                    }
+                }
+                if (bot_is_non_failing_kind(norm_k)) {
+                    sa.stop_on_error = false
+                }
+                let path = s.step_editor_branch_path.clone()
+                if (s.actions[ai].sub_actions.len() == 0u64 && s.actions[ai].steps.len() > 0u64) {
+                    let seeded: Vec<tc_config.GoBotSubActionDef> = []
+                    for st in s.actions[ai].steps {
+                        seeded.push(tc_config.GoBotSubActionDef {
+                            kind: bot_normalize_kind_canon(st.kind)
+                            enabled: true
+                            target: st.target.clone()
+                            text: st.text.clone()
+                            value: st.value.clone()
+                        })
+                    }
+                    s.actions[ai].sub_actions = seeded
                 }
                 if (s.step_editor_idx is .Some(si)) {
-                    if (si < s.actions[ai].steps.len()) {
-                        let prev = s.actions[ai].steps[si].clone()
-                        step.params_json = prev.params_json
-                        step.children_json = prev.children_json
-                        s.actions[ai].steps[si] = step
-                    } else {
-                        s.actions[ai].steps.push(step)
+                    if (!set_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), si, sa.clone())) {
+                        let _ = push_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), sa.clone())
                     }
                 } else {
-                    s.actions[ai].steps.push(step)
+                    let new_idx = s.actions[ai].sub_actions.len()
+                    let _ = push_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), sa.clone())
+                    if (norm_k == "if_else" || bot_sub_action_has_body_block(norm_k)) {
+                        let _ = s.bot_expanded_steps.insert(branch_expand_key(s.actions[ai].id, path.view_of(), new_idx, sa.id))
+                    }
                 }
+                // Keep legacy steps projection synchronized with lossless sub_actions.
+                sync_action_legacy_steps(mut s.actions[ai])
+                s.go_bot_actions_dirty = true
+                s.go_bot_dirty = true
                 sync_bot_engine_from_state(mut s)
                 mark_dirty(mut s)
                 toast(mut s, "Saved sub-action step.", false)
             }
             s.step_editor_open = false
             s.step_editor_idx = .None
+            s.step_editor_branch_path = []
+        }
+        .ToggleBotStepExpand(ekey) => {
+            if (s.bot_expanded_steps.contains(ekey)) {
+                let _ = s.bot_expanded_steps.remove(ekey)
+            } else {
+                let _ = s.bot_expanded_steps.insert(ekey)
+            }
+        }
+        .ExpandAllBotGroups => {
+            s.bot_expanded_groups.clear()
+        }
+        .CollapseAllBotGroups => {
+            for a in s.actions {
+                let gn = if (a.group.trim().is_empty()) { "Ungrouped" } else { a.group.trim() }
+                let _ = s.bot_expanded_groups.insert(gn)
+            }
+        }
+        .MoveStepAt { path, idx, delta } => {
+            let ai = s.selected_action_idx
+            if (ai < s.actions.len()) {
+                if (move_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), idx, delta)) {
+                    sync_action_legacy_steps(mut s.actions[ai])
+                    s.go_bot_actions_dirty = true
+                    s.go_bot_dirty = true
+                    sync_bot_engine_from_state(mut s)
+                    mark_dirty(mut s)
+                }
+            }
+        }
+        .DeleteStepAt { path, idx } => {
+            let ai = s.selected_action_idx
+            if (ai < s.actions.len()) {
+                if (delete_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), idx)) {
+                    sync_action_legacy_steps(mut s.actions[ai])
+                    s.go_bot_actions_dirty = true
+                    s.go_bot_dirty = true
+                    sync_bot_engine_from_state(mut s)
+                    mark_dirty(mut s)
+                    toast(mut s, "Deleted sub-action step.", false)
+                }
+            }
+        }
+        .CopyStepAt { path, idx } => {
+            let ai = s.selected_action_idx
+            if (ai < s.actions.len()) {
+                if (get_sub_action_at(s.actions[ai].sub_actions.view_of(), path.view_of(), idx) is .Some(sa)) {
+                    s.step_clipboard = .Some(sa)
+                    toast(mut s, "Copied step to clipboard.", false)
+                }
+            }
+        }
+        .DuplicateStepAt { path, idx } => {
+            let ai = s.selected_action_idx
+            if (ai < s.actions.len()) {
+                if (get_sub_action_at(s.actions[ai].sub_actions.view_of(), path.view_of(), idx) is .Some(sa)) {
+                    s.seq += 1u64
+                    let dup = sa.clone()
+                    dup.id = "step-${s.seq}"
+                    if (insert_sub_action_after_at(mut s.actions[ai].sub_actions, path.view_of(), idx, dup)) {
+                        sync_action_legacy_steps(mut s.actions[ai])
+                        s.go_bot_actions_dirty = true
+                        s.go_bot_dirty = true
+                        sync_bot_engine_from_state(mut s)
+                        mark_dirty(mut s)
+                        toast(mut s, "Duplicated sub-action step.", false)
+                    }
+                }
+            }
+        }
+        .PasteStepAt(path) => {
+            let ai = s.selected_action_idx
+            if (ai < s.actions.len()) {
+                if (s.step_clipboard is .Some(clip)) {
+                    s.seq += 1u64
+                    let copy = clip.clone()
+                    copy.id = "step-${s.seq}"
+                    if (push_sub_action_at(mut s.actions[ai].sub_actions, path.view_of(), copy)) {
+                        sync_action_legacy_steps(mut s.actions[ai])
+                        s.go_bot_actions_dirty = true
+                        s.go_bot_dirty = true
+                        sync_bot_engine_from_state(mut s)
+                        mark_dirty(mut s)
+                        toast(mut s, "Pasted step.", false)
+                    }
+                }
+            }
+        }
+        .OpenActionEditorModal(idx_opt) => {
+            s.action_editor_open = true
+            s.action_editor_idx = idx_opt
+            s.action_editor_deck_expanded = false
+            s.action_editor_new_var_name = ""
+            s.action_editor_new_var_kind = "string"
+            s.action_editor_new_var_default = ""
+            s.action_editor_new_var_sensitive = false
+            s.action_editor_new_test_key = ""
+            s.action_editor_new_test_val = ""
+            if (idx_opt is .Some(ai) && ai < s.actions.len()) {
+                s.action_editor_draft = action_item_to_go_def(s.actions[ai])
+            } else {
+                s.seq += 1u64
+                s.action_editor_draft = tc_config.GoBotActionDef {
+                    id: "act-${s.seq}"
+                    name: ""
+                    group: "Custom"
+                    enabled: true
+                    queue_id: "default"
+                    stop_on_error: true
+                }
+            }
+        }
+        .CloseActionEditorModal => {
+            s.action_editor_open = false
+            s.action_editor_idx = .None
+        }
+        .SetActionEditorDraft(d) => s.action_editor_draft = d
+        .ToggleActionEditorDeckExpanded => s.action_editor_deck_expanded = !s.action_editor_deck_expanded
+        .SetActionEditorNewVarName(t) => s.action_editor_new_var_name = t
+        .SetActionEditorNewVarKind(k) => s.action_editor_new_var_kind = k
+        .SetActionEditorNewVarDefault(t) => s.action_editor_new_var_default = t
+        .ToggleActionEditorNewVarSensitive => s.action_editor_new_var_sensitive = !s.action_editor_new_var_sensitive
+        .AddActionEditorVar => {
+            let nm = s.action_editor_new_var_name.trim()
+            if (!nm.is_empty()) {
+                let nv = tc_config.GoBotVariableDef {
+                    name: nm.clone()
+                    scope: "action"
+                    kind: s.action_editor_new_var_kind.clone()
+                    default_value: s.action_editor_new_var_default.clone()
+                    sensitive: s.action_editor_new_var_sensitive
+                }
+                let replaced = false
+                for i in 0..s.action_editor_draft.variables.len() {
+                    if (std.text.eq_ignore_ascii_case(s.action_editor_draft.variables[i].name, nm)) {
+                        s.action_editor_draft.variables[i] = nv.clone()
+                        replaced = true
+                        break
+                    }
+                }
+                if (!replaced) { s.action_editor_draft.variables.push(nv) }
+                s.action_editor_new_var_name = ""
+                s.action_editor_new_var_default = ""
+                s.action_editor_new_var_sensitive = false
+            }
+        }
+        .DeleteActionEditorVar(vi) => {
+            if (vi < s.action_editor_draft.variables.len()) {
+                let kept: Vec<tc_config.GoBotVariableDef> = []
+                for i in 0..s.action_editor_draft.variables.len() {
+                    if (i != vi) { kept.push(s.action_editor_draft.variables[i].clone()) }
+                }
+                s.action_editor_draft.variables = kept
+            }
+        }
+        .SetActionEditorNewTestKey(t) => s.action_editor_new_test_key = t
+        .SetActionEditorNewTestVal(t) => s.action_editor_new_test_val = t
+        .AddActionEditorTestArg => {
+            let k = s.action_editor_new_test_key.trim()
+            while (k.starts_with("%") && k.ends_with("%") && k.len() >= 2u64) {
+                k = k[1..k.len() - 1u64].trim()
+            }
+            if (!k.is_empty()) {
+                s.action_editor_draft.test_args.insert(k, s.action_editor_new_test_val.clone())
+                s.action_editor_new_test_key = ""
+                s.action_editor_new_test_val = ""
+            }
+        }
+        .DeleteActionEditorTestArg(tk) => {
+            let _ = s.action_editor_draft.test_args.remove(tk)
+        }
+        .SaveActionEditorModal => {
+            let nm = s.action_editor_draft.name.trim()
+            if (nm.is_empty()) {
+                toast(mut s, "Action name cannot be empty.", true)
+                return
+            }
+            s.action_editor_draft.name = nm
+            if (s.action_editor_draft.group.trim().is_empty()) {
+                s.action_editor_draft.group = "General"
+            }
+            if (s.action_editor_draft.queue_id.trim().is_empty()) {
+                s.action_editor_draft.queue_id = "default"
+            }
+            if (s.action_editor_idx is .Some(ai) && ai < s.actions.len()) {
+                let kept_subs = s.actions[ai].sub_actions.clone()
+                apply_go_action_def_to_item(mut s.actions[ai], s.action_editor_draft.clone())
+                s.actions[ai].sub_actions = kept_subs
+                sync_action_legacy_steps(mut s.actions[ai])
+                toast(mut s, "Updated action '${s.actions[ai].name}'.", false)
+            } else {
+                let item = ActionItem { id: s.action_editor_draft.id.clone(), name: s.action_editor_draft.name.clone(), group: s.action_editor_draft.group.clone() }
+                apply_go_action_def_to_item(mut item, s.action_editor_draft.clone())
+                s.actions.push(item)
+                s.selected_action_idx = s.actions.len() - 1u64
+                toast(mut s, "Created action '${s.action_editor_draft.name}'.", false)
+            }
+            s.action_editor_open = false
+            s.action_editor_idx = .None
+            s.go_bot_actions_dirty = true
+            s.go_bot_dirty = true
+            sync_bot_engine_from_state(mut s)
+            mark_dirty(mut s)
+        }
+        .ToggleActionDeck(ai) => {
+            if (ai < s.actions.len()) {
+                s.actions[ai].expose_to_deck = !s.actions[ai].expose_to_deck
+                s.go_bot_actions_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+                let lbl = s.actions[ai].name.clone()
+                if (s.actions[ai].expose_to_deck) {
+                    toast(mut s, "Exported action '${lbl}' to external decks.", false)
+                } else {
+                    toast(mut s, "Hid action '${lbl}' from external decks.", false)
+                }
+            }
+        }
+        .SelectActionAndFocus(ai) => {
+            if (ai < s.actions.len()) {
+                s.bot_sub = .ActionsSteps
+                s.selected_action_idx = ai
+            }
+        }
+        .JumpToBotLink(lnk) => {
+            s.bot_sub = lnk.target_sub_tab
+            if (lnk.target_action_idx is .Some(ai) && ai < s.actions.len()) {
+                s.selected_action_idx = ai
+            }
+        }
+        .OpenBotPicker { purpose, title, placeholder, selected_key } => {
+            s.bot_picker_open = true
+            s.bot_picker_purpose = purpose
+            s.bot_picker_param_key = ""
+            s.bot_picker_title = title
+            s.bot_picker_placeholder = placeholder
+            s.bot_picker_selected_key = selected_key
+            s.bot_picker_category = "All Categories"
+            s.bot_picker_query = ""
+        }
+        .OpenBotPickerParamSelect { param_key, title, placeholder, selected_key } => {
+            s.bot_picker_open = true
+            s.bot_picker_purpose = "plugin_param_select"
+            s.bot_picker_param_key = param_key
+            s.bot_picker_title = title
+            s.bot_picker_placeholder = placeholder
+            s.bot_picker_selected_key = selected_key
+            s.bot_picker_category = "All Categories"
+            s.bot_picker_query = ""
+        }
+        .SetStepEditorPluginParam { key, value } => {
+            s.step_editor_draft.params.insert(key, value)
+            s.step_editor_params_text = bot_format_kv_lines(s.step_editor_draft.params.clone())
+        }
+        .SetBotPickerQuery(q) => s.bot_picker_query = q
+        .SetBotPickerCategory(c) => s.bot_picker_category = c
+        .CloseBotPicker => s.bot_picker_open = false
+        .PickBotPickerItem(picked_key) => {
+            let purpose = s.bot_picker_purpose.clone()
+            let pkey = s.bot_picker_param_key.clone()
+            s.bot_picker_open = false
+            match (purpose) {
+                "step_kind" => {
+                    s.step_editor_kind = picked_key.clone()
+                    s.step_editor_draft.kind = picked_key
+                }
+                "target_action" => {
+                    s.step_editor_draft.target_action_id = picked_key.clone()
+                    s.step_editor_target = picked_key
+                }
+                "plugin_uuid" => {
+                    let prev_uuid = s.step_editor_draft.plugin_uuid.trim()
+                    s.step_editor_draft.plugin_uuid = picked_key.clone()
+                    if (std.text.ascii_lower_str(s.step_editor_draft.kind.trim()) == "plugin_action" && prev_uuid != picked_key.trim()) {
+                        let next_aid = ""
+                        if (bot_find_plugin_manifest(s, picked_key) is .Some(mm)) {
+                            if (mm.actions.len() > 0u64) {
+                                next_aid = mm.actions[0].id.clone()
+                            }
+                        }
+                        s.step_editor_draft.plugin_action_id = next_aid
+                        s.step_editor_params_text = bot_format_kv_lines(s.step_editor_draft.params.clone())
+                    }
+                }
+                "plugin_action" => {
+                    let sep_opt: Option<u64> = try { .Some(picked_key.find("|")?) } catch { NotFound { .. } => .None }
+                    if (sep_opt is .Some(si)) {
+                        let pu = picked_key[0u64..si].trim()
+                        let pa = picked_key[(si + 1u64)..picked_key.len()].trim()
+                        s.step_editor_draft.plugin_uuid = pu
+                        s.step_editor_draft.plugin_action_id = pa
+                    } else {
+                        s.step_editor_draft.plugin_action_id = picked_key
+                    }
+                    s.step_editor_params_text = bot_format_kv_lines(s.step_editor_draft.params.clone())
+                    if (is_csharp_sub_action(s.step_editor_draft)) {
+                        hydrate_csharp_step_editor(mut s, s.step_editor_draft.clone())
+                    }
+                }
+                "plugin_param_select" => {
+                    if (!pkey.is_empty()) {
+                        s.step_editor_draft.params.insert(pkey, picked_key)
+                        s.step_editor_params_text = bot_format_kv_lines(s.step_editor_draft.params.clone())
+                    }
+                }
+                "overlay_object" => {
+                    s.step_editor_draft.target = picked_key
+                }
+                "bc_target_action" | "bc_target_group" | "bc_target_command" | "bc_target_timer" | "bc_target_queue" => {
+                    s.step_editor_draft.target = picked_key
+                }
+                "tts_voice" => {
+                    s.step_editor_draft.voice_id = picked_key
+                }
+                "audio_output" => {
+                    s.step_editor_draft.audio_output_id = picked_key
+                }
+                "sound_preset" => {
+                    s.step_editor_draft.sound_preset = picked_key
+                }
+                "platform_op" => {
+                    s.step_editor_draft.operation = picked_key
+                }
+                "bot_var_key" => {
+                    s.step_editor_draft.key = picked_key
+                }
+                "set_var_mode" => {
+                    if (picked_key == "delete") {
+                        s.step_editor_draft.delete = true
+                        s.step_editor_draft.value_mode = "delete"
+                    } else {
+                        s.step_editor_draft.delete = false
+                        s.step_editor_draft.value_mode = picked_key
+                    }
+                }
+                "cond_lhs" => {
+                    s.step_editor_draft.lhs = picked_key
+                }
+                "deck_icon" => {
+                    let dv = s.step_editor_draft.deck_visual.clone() ?? tc_config.GoBotDeckVisualDef {}
+                    dv.icon = picked_key
+                    s.step_editor_draft.deck_visual = .Some(dv)
+                }
+                "action_deck_icon" => {
+                    let dv = s.action_editor_draft.deck_visual.clone() ?? tc_config.GoBotDeckVisualDef {}
+                    dv.icon = picked_key
+                    s.action_editor_draft.deck_visual = .Some(dv)
+                }
+                "obs_op" => {
+                    s.step_editor_draft.obs_operation = picked_key
+                }
+                "bot_control_op" => {
+                    let prev_op = std.text.ascii_lower_str(s.step_editor_draft.operation.trim())
+                    s.step_editor_draft.operation = picked_key.clone()
+                    if (prev_op != std.text.ascii_lower_str(picked_key.trim())) {
+                        s.step_editor_draft.target = ""
+                        s.step_editor_draft.mode = ""
+                    }
+                }
+                "action_group" => {
+                    s.action_editor_draft.group = picked_key
+                }
+                "obs_scene" => {
+                    s.step_editor_draft.obs_scene = picked_key
+                }
+                "obs_input" => {
+                    s.step_editor_draft.obs_input = picked_key
+                }
+                "file_io_op" => {
+                    s.step_editor_draft.operation = picked_key
+                }
+                "condition_op" => {
+                    s.step_editor_draft.operator = picked_key
+                }
+                "action_queue" => {
+                    s.action_editor_draft.queue_id = picked_key
+                }
+                "action_var_kind" => {
+                    s.action_editor_new_var_kind = picked_key
+                }
+                "cmd_group" => s.cmd_editor_draft.group = picked_key
+                "cmd_target_action" => s.cmd_editor_draft.action_id = picked_key
+                "vcmd_group" => s.vcmd_editor_draft.group = picked_key
+                "vcmd_target_action" => s.vcmd_editor_draft.action_id = picked_key
+                "trig_group" => s.trig_editor_draft.group = picked_key
+                "trig_target_action" => s.trig_editor_draft.action_id = picked_key
+                "trig_platform_event" => s.trig_editor_draft.event_kind = picked_key
+                "trig_obs_event" => s.trig_editor_draft.event_kind = picked_key
+                "trig_obs_input" => s.trig_editor_draft.obs_input_filter = picked_key
+                "trig_plugin_trigger" => s.trig_editor_draft.event_kind = picked_key
+                "timer_group" => s.timer_editor_draft.group = picked_key
+                "timer_target_action" => s.timer_editor_draft.action_id = picked_key
+                _ => ()
+            }
         }
         .SetBotActionSearch(q) => s.bot_action_search = q
         .ToggleBotGroup(g) => {
@@ -6640,7 +7859,10 @@ pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<De
             }
         }
         other => {
-            let _ = apply_go_settings_msg(mut s, move other)
+            let other_cp = other.clone()
+            if (!apply_bot_tabs_msg(mut s, move other)) {
+                let _ = apply_go_settings_msg(mut s, move other_cp)
+            }
         }
     }
 }

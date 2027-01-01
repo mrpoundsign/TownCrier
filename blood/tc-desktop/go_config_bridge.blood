@@ -1010,8 +1010,21 @@ pub fn apply_loaded_go_config(mut s: DesktopState, loaded: tc_config.LoadedGoCon
     s.obs_port_text = "${cfg.bot.obs.port}"
     s.sb_ws_out_enabled = cfg.bot.streamerbot.bridge_enabled
     s.sb_ws_out_url = "ws://${cfg.bot.streamerbot.bridge_host}:${cfg.bot.streamerbot.bridge_port}${cfg.bot.streamerbot.bridge_endpoint}"
+    s.sb_server_enabled = cfg.bot.streamerbot.server_enabled
+    s.sb_dedicated_listener = cfg.bot.streamerbot.dedicated_listener
+    s.sb_debug_logging = cfg.bot.streamerbot.debug_logging
+    s.sb_server_host = if (cfg.bot.streamerbot.server_host.trim().is_empty()) { "127.0.0.1" } else { cfg.bot.streamerbot.server_host.clone() }
+    s.sb_server_port_text = if (cfg.bot.streamerbot.server_port > 0) { "${cfg.bot.streamerbot.server_port}" } else { "8080" }
+    s.sb_bridge_auto_reconnect = cfg.bot.streamerbot.bridge_auto_reconnect
+    s.sb_bridge_forward_events = cfg.bot.streamerbot.bridge_forward_events
+    s.sb_bridge_host = if (cfg.bot.streamerbot.bridge_host.trim().is_empty()) { "127.0.0.1" } else { cfg.bot.streamerbot.bridge_host.clone() }
+    s.sb_bridge_port_text = if (cfg.bot.streamerbot.bridge_port > 0) { "${cfg.bot.streamerbot.bridge_port}" } else { "8080" }
+    s.sb_bridge_endpoint = if (cfg.bot.streamerbot.bridge_endpoint.trim().is_empty()) { "/" } else { cfg.bot.streamerbot.bridge_endpoint.clone() }
+    s.sb_allow_csharp_oauth = cfg.bot.streamerbot.allow_csharp_oauth_credentials
     hydrate_go_bot_into_state(mut s, cfg.bot)
     s.go_bot_dirty = false
+    s.go_bot_actions_dirty = false
+    s.go_bot_tabs_dirty = false
 
     // Viewers & Platforms
     s.viewers = go_viewers_to_rows(cfg.viewers)
@@ -1316,7 +1329,48 @@ pub fn build_go_config(s: DesktopState) -> tc_config.GoConfig {
         cfg.bot.obs.auto_reconnect = s.bot_obs_auto_reconnect
         cfg.bot.obs.host = s.obs_host.clone()
         cfg.bot.obs.port = s.obs_port.to_i64()
+        cfg.bot.streamerbot.server_enabled = s.sb_server_enabled
+        cfg.bot.streamerbot.dedicated_listener = s.sb_dedicated_listener
+        cfg.bot.streamerbot.debug_logging = s.sb_debug_logging
+        cfg.bot.streamerbot.server_host = s.sb_server_host.clone()
+        let sp = std.num.parse_i64(s.sb_server_port_text.trim()) ?? 8080
+        if (sp > 0 && sp <= 65535) { cfg.bot.streamerbot.server_port = sp }
         cfg.bot.streamerbot.bridge_enabled = s.sb_ws_out_enabled
+        cfg.bot.streamerbot.bridge_auto_reconnect = s.sb_bridge_auto_reconnect
+        cfg.bot.streamerbot.bridge_forward_events = s.sb_bridge_forward_events
+        cfg.bot.streamerbot.bridge_host = s.sb_bridge_host.clone()
+        let bp = std.num.parse_i64(s.sb_bridge_port_text.trim()) ?? 8080
+        if (bp > 0 && bp <= 65535) { cfg.bot.streamerbot.bridge_port = bp }
+        cfg.bot.streamerbot.bridge_endpoint = if (s.sb_bridge_endpoint.trim().is_empty()) { "/" } else { s.sb_bridge_endpoint.clone() }
+        cfg.bot.streamerbot.allow_csharp_oauth_credentials = s.sb_allow_csharp_oauth
+    }
+    if (s.go_bot_actions_dirty) {
+        let out_actions: Vec<tc_config.GoBotActionDef> = []
+        for a in s.actions {
+            out_actions.push(action_item_to_go_def(a))
+        }
+        cfg.bot.actions = out_actions
+    }
+    if (s.go_bot_tabs_dirty) {
+        cfg.bot.commands = s.go_commands.clone()
+        cfg.bot.voice_commands = s.go_voice_commands.clone()
+        cfg.bot.triggers = s.go_triggers.clone()
+        cfg.bot.timers = s.go_timers.clone()
+        cfg.bot.timer_min_gap_seconds = s.bot_timer_min_gap_sec
+        cfg.bot.queues = s.go_queues.clone()
+        cfg.bot.variables = s.go_variables.clone()
+        let out_cs: Vec<tc_config.GoBotCSharpScriptDef> = []
+        for sc in s.csharp_scripts {
+            out_cs.push(tc_config.GoBotCSharpScriptDef {
+                id: sc.id.clone()
+                name: sc.sub_action_name.clone()
+                action_id: sc.action_id.clone()
+                action_name: sc.action_name.clone()
+                code: sc.code.clone()
+                references: sc.references.clone()
+            })
+        }
+        cfg.bot.csharp_scripts = out_cs
     }
 
     // Viewers & Platforms (only rebuild when modified so accounts / extra keys stay 100% lossless!)
@@ -1604,13 +1658,19 @@ pub fn hydrate_go_bot_into_state(mut s: DesktopState, bot: tc_config.GoBotAutoma
             group: if (ga.group.is_empty()) { "General" } else { ga.group.clone() }
             queue_id: if (ga.queue_id.is_empty()) { "default" } else { ga.queue_id.clone() }
             enabled: ga.enabled
+            expose_to_deck: ga.expose_to_deck
             stop_on_error: ga.stop_on_error
+            deck_visual: ga.deck_visual.clone()
+            variables: ga.variables.clone()
             test_args: ga.test_args.clone()
+            sub_actions: ga.sub_actions.clone()
             steps: steps
         })
     }
     let hydrated_queues: Vec<tc_bot.BotQueueDef> = []
+    let out_go_queues: Vec<tc_config.GoBotQueueDef> = []
     for gq in bot.queues {
+        out_go_queues.push(gq.clone())
         hydrated_queues.push(tc_bot.BotQueueDef {
             id: gq.id.clone()
             name: gq.name.clone()
@@ -1618,72 +1678,44 @@ pub fn hydrate_go_bot_into_state(mut s: DesktopState, bot: tc_config.GoBotAutoma
             max_pending: if (gq.max_pending > 0) { gq.max_pending.to_u64() } else { 64u64 }
         })
     }
+    s.go_queues = out_go_queues
+    ensure_builtin_go_queues(mut s)
     s.bot_queues = hydrated_queues
+    sync_bot_queues_from_go(mut s)
 
     s.actions = hydrated_actions
     if (s.selected_action_idx >= s.actions.len()) { s.selected_action_idx = 0u64 }
     sync_bot_engine_from_state(mut s)
 
-    s.session.bot_engine.commands.clear()
-    for gc in bot.commands {
-        s.session.bot_engine.register_command(tc_bot.CommandDef {
-            id: gc.id.clone()
-            trigger: gc.trigger.clone()
-            action_id: gc.action_id.clone()
-            cooldown_ms: gc.global_cooldown_sec * 1000
-            enabled: gc.enabled
-        })
-    }
+    s.go_commands = bot.commands.clone()
+    sync_bot_commands_from_go(mut s)
 
-    let hydrated_trigs: Vec<PersistedTrigger> = []
-    for gt in bot.triggers {
-        hydrated_trigs.push(PersistedTrigger {
-            id: gt.id.clone()
-            kind: if (gt.source.is_empty()) { "platform_event" } else { gt.source.clone() }
-            platform: if (gt.platform.is_empty()) { "all" } else { gt.platform.clone() }
-            event_type: gt.event_kind.clone()
-            pattern: if (!gt.reward_filter.is_empty()) { gt.reward_filter.clone() } else { gt.obs_input_filter.clone() }
-            action_id: gt.action_id.clone()
-            enabled: gt.enabled
-        })
-    }
-    s.bot_triggers = hydrated_trigs
+    s.go_triggers = bot.triggers.clone()
+    sync_bot_triggers_from_go(mut s)
 
-    let hydrated_timers: Vec<TimerItem> = []
-    for gtm in bot.timers {
-        hydrated_timers.push(TimerItem {
-            id: gtm.id.clone()
-            name: gtm.name.clone()
-            action_id: gtm.action_id.clone()
-            interval_sec: gtm.interval_seconds
-            enabled: gtm.enabled
-            live_only: gtm.live_only
-            initial_delay_sec: gtm.initial_delay_seconds
-            min_chat_lines: gtm.min_chat_lines
-            reset_on_manual_run: gtm.reset_on_manual_run
-            ignore_min_gap: gtm.ignore_min_gap
-            ticks: 0u64
-            last_fired_ms: s.now_ms
-        })
-    }
-    s.timers = hydrated_timers
+    s.go_timers = bot.timers.clone()
     s.bot_timer_min_gap_sec = bot.timer_min_gap_seconds
-    sync_timer_scheduler_from_state(mut s)
+    s.timer_min_gap_input = "${bot.timer_min_gap_seconds}"
+    sync_bot_timers_from_go(mut s)
 
-    let hydrated_vts: Vec<tc_stt.VoiceTrigger> = []
-    for gvc in bot.voice_commands {
-        let mm = if (gvc.match_mode.trim().is_empty()) { "phonetic" } else { gvc.match_mode.trim() }
-        hydrated_vts.push(tc_stt.VoiceTrigger {
-            id: gvc.id.clone()
-            phrase: gvc.phrase.clone()
-            action_id: gvc.action_id.clone()
-            cooldown_ms: gvc.cooldown_sec * 1000
-            match_mode: mm
-            ignore_wake_word: gvc.ignore_wake_word
-            enabled: gvc.enabled
-        })
+    s.go_voice_commands = bot.voice_commands.clone()
+    sync_bot_voice_commands_from_go(mut s)
+
+    s.go_variables = bot.variables.clone()
+    for dv in s.go_variables {
+        let nm = dv.name.trim()
+        if (nm.is_empty()) { continue }
+        let sc = std.text.ascii_lower_str(dv.scope.trim())
+        if (sc == "session") {
+            if (s.session.bot_engine.session_vars.lookup(nm) is .None) {
+                s.session.bot_engine.session_vars.insert(nm, dv.default_value.clone())
+            }
+        } else {
+            if (s.session.bot_engine.global_vars.lookup(nm) is .None) {
+                s.session.bot_engine.global_vars.insert(nm, dv.default_value.clone())
+            }
+        }
     }
-    s.session.voice_triggers = hydrated_vts
 
     let hydrated_scripts: Vec<tc_compat_streamerbot.ImportedCSharpScript> = []
     for gcs in bot.csharp_scripts {

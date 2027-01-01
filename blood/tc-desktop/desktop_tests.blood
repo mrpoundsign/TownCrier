@@ -205,12 +205,13 @@ test "wave 3b bot studio: grouped search sidebar, modal step editing, triggers C
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
 
-    // Toggle collapsible group header
+    // Toggle collapsible group header (naturally sorted: Alerts before Community)
+    let first_grp = bot_existing_group_names(s.actions.view_of())[0]
     w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_list").child("al_sc").child("grp_sec_0").child("grp_0") }, draw_desktop, on_desktop)
-    assert s.bot_expanded_groups.contains("Community")
+    assert s.bot_expanded_groups.contains(first_grp)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_list").child("al_sc").child("grp_sec_0").child("grp_0") }, draw_desktop, on_desktop)
-    assert !s.bot_expanded_groups.contains("Community")
+    assert !s.bot_expanded_groups.contains(first_grp)
 
     // Filter actions via search
     let cmds = ui.Cmds.new<DesktopMsg>()
@@ -222,29 +223,32 @@ test "wave 3b bot studio: grouped search sidebar, modal step editing, triggers C
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
 
     // Click Edit on step 0 -> opens step editor modal pre-populated
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("st_sc").child("st_0").child("ed") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("st_sc").child("p_st_0").child("row").child("ed") }, draw_desktop, on_desktop)
     assert s.step_editor_open && s.step_editor_idx == .Some(0u64)
     apply_msg(mut s, .CloseStepEditorModal, mut cmds)
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
 
-    // Click + Add Step (Modal)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("add_step_row").child("as_modal") }, draw_desktop, on_desktop)
+    // Click Add Step button in action header
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("act_split").child("act_detail").child("ad_top").child("addstep") }, draw_desktop, on_desktop)
     assert s.step_editor_open && s.step_editor_idx == .None
     apply_msg(mut s, .CloseStepEditorModal, mut cmds)
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
 
-    // Switch to Triggers & Timers via subnav and exercise real Event Triggers CRUD
+    // Switch to Triggers & Timers via subnav and exercise real Event Triggers CRUD modal
     w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("bot_subnav").child("bt_triggers") }, draw_desktop, on_desktop)
     assert s.bot_sub == .TriggersTimers
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_add_r").child("tr_add_btn") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tc_h").child("tr_add_btn") }, draw_desktop, on_desktop)
+    assert s.trig_editor_open
+    apply_msg(mut s, .SaveTriggerEditorModal, mut cmds)
     assert s.bot_triggers.len() == 1u64
+    w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_sc").child("trig_0").child("r").child("ten") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_sc").child("trig_0").child("r_top").child("ten") }, draw_desktop, on_desktop)
     assert !s.bot_triggers[0].enabled
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_sc").child("trig_0").child("r").child("tdel") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("trig_card").child("tr_sc").child("trig_0").child("r_top").child("tdel") }, draw_desktop, on_desktop)
     assert s.bot_triggers.len() == 0u64
 
     // Switch to Queues & Vars via subnav and exercise real Pause / Resume / Clear queue controls
@@ -254,11 +258,13 @@ test "wave 3b bot studio: grouped search sidebar, modal step editing, triggers C
     s.pending_cmds.clear()
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qp") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("qv_split").child("q_ctrl").child("q_sc").child("qrow_0").child("qr_bot").child("qp") }, draw_desktop, on_desktop)
     assert s.bot_queue_paused
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qr_b") }, draw_desktop, on_desktop)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("qv_split").child("q_ctrl").child("q_sc").child("qrow_0").child("qr_bot").child("qres") }, draw_desktop, on_desktop)
     assert !s.bot_queue_paused
-    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("q_ctrl").child("q_rows").child("qrow_0").child("qr").child("qc") }, draw_desktop, on_desktop)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("shell").child("body").child("qv_split").child("q_ctrl").child("q_sc").child("qrow_0").child("qr_bot").child("qc") }, draw_desktop, on_desktop)
     assert s.pending_cmds.len() == 3u64
     assert s.pending_cmds[0] is .BotPauseQueue("default")
     assert s.pending_cmds[1] is .BotResumeQueue("default")
@@ -307,13 +313,15 @@ test "wave 3b modals: curated browser, typed step editor, recursive test trace, 
     w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_curated").child("ctr").child("mid").child("panel").child("cur_hdr").child("cur_cls") }, draw_desktop, on_desktop)
     assert !s.curated_browser_open
 
-    // 2. Typed Bot Step Editor Modal: open -> pick kind -> edit fields -> save
+    // 2. Typed Bot Step Editor Modal + Shared Searchable Picker: open -> open picker -> pick kind -> edit fields -> save
     let cmds = ui.Cmds.new<DesktopMsg>()
     apply_msg(mut s, .OpenStepEditorModal(.None), mut cmds)
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_kinds").child("sk_obs_zoom") }, draw_desktop, on_desktop)
-    assert s.step_editor_kind == "obs_zoom"
+    w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_kind").child("ctl").child("trig") }, draw_desktop, on_desktop)
+    assert s.bot_picker_open && s.bot_picker_purpose == "step_kind"
+    apply_msg(mut s, .PickBotPickerItem("file_io"), mut cmds)
+    assert !s.bot_picker_open && s.step_editor_kind == "file_io"
     apply_msg(mut s, .SetStepEditorTarget("Webcam"), mut cmds)
     apply_msg(mut s, .SetStepEditorText("Gaming"), mut cmds)
     apply_msg(mut s, .SetStepEditorValue("1.75"), mut cmds)
@@ -323,7 +331,7 @@ test "wave 3b modals: curated browser, typed step editor, recursive test trace, 
     w.input_with(mut s, .Activate { id: ui.key("root").child("dlg_step_ed").child("ctr").child("mid").child("panel").child("se_ft").child("se_save") }, draw_desktop, on_desktop)
     assert !s.step_editor_open
     assert s.actions[0].steps.len() == prev_steps + 1u64
-    assert s.actions[0].steps[prev_steps].kind == "obs_zoom"
+    assert s.actions[0].steps[prev_steps].kind == "file_io"
     assert s.actions[0].steps[prev_steps].target == "Webcam"
 
     // 3. Bot Test Run Results Modal: recursive tree + sensitive VarChange + close
@@ -1883,7 +1891,7 @@ test "bot Test Run executes live with Go test_args defaults/overrides and opens 
         scope {
             let bt = fork {
                 let b_ev = std.sync.Sink.share(ev_tx)
-                run_bot_worker([], [], bot_ch, rpc_tx, b_ev, pan, stop)
+                run_bot_worker([], [], "", bot_ch, rpc_tx, b_ev, pan, stop)
                 std.sync.Sink.release(move b_ev)
             }
             let _ = bot_tx.try_send(.EnqueueBotRun {
@@ -1919,4 +1927,462 @@ test "bot Test Run executes live with Go test_args defaults/overrides and opens 
     std.sync.Channel.release(move bot_ch)
     std.sync.Channel.close_drain(move rpc_ch) { move req => release_plugin_rpc_req(move req, "closed") }
     std.sync.Channel.release(move ev_ch)
+}
+
+test "lossless Go bot config hydration, edit, and build_go_config round-trip preserves file_io, run_action, and nested if_else" {
+    let raw_cfg = tc_config.default_go_config()
+    raw_cfg.bot.enabled = true
+    let nested_then: Vec<tc_config.GoBotSubActionDef> = [
+        tc_config.GoBotSubActionDef {
+            id: "sa-nested-1", kind: "file_io", enabled: true
+            operation: "append_line", file_path: "vip_log.txt", text: "VIP %user%", value: "0", save_var: "lastLine"
+        }
+    ]
+    raw_cfg.bot.actions = [
+        tc_config.GoBotActionDef {
+            id: "act-zoom", name: "Zoom Dramatic Camera", group: "OBS & Scenes", enabled: true, queue_id: "default"
+            sub_actions: [
+                tc_config.GoBotSubActionDef { id: "sa-z1", kind: "delay", enabled: true, delay_ms: 250 }
+            ]
+        }
+        tc_config.GoBotActionDef {
+            id: "act-main", name: "VIP Check-In", group: "Community", enabled: true, expose_to_deck: true, queue_id: "default", stop_on_error: true
+            variables: [
+                tc_config.GoBotVariableDef { name: "tier", scope: "action", kind: "string", default_value: "gold" }
+            ]
+            sub_actions: [
+                tc_config.GoBotSubActionDef { id: "sa-m1", kind: "run_action", enabled: true, target_action_id: "act-zoom" }
+                tc_config.GoBotSubActionDef { id: "sa-m2", kind: "if_else", enabled: true, lhs: "%user%", operator: "eq", rhs: "Alice", then_sub_actions: nested_then }
+            ]
+        }
+    ]
+    let loaded = tc_config.LoadedGoConfig { config: raw_cfg, raw_json: .None, from_existing_file: true, load_error: .None }
+    let s = DesktopState.live_init_go(loaded, [], [], [], [])
+    assert s.actions.len() == 2u64
+    assert s.actions[1].expose_to_deck
+    assert s.actions[1].variables.len() == 1u64
+    assert s.actions[1].sub_actions[0].target_action_id == "act-zoom"
+    assert s.actions[1].sub_actions[1].then_sub_actions.len() == 1u64
+    assert s.actions[1].sub_actions[1].then_sub_actions[0].file_path == "vip_log.txt"
+
+    // Edit the nested file_io step via Step Editor Modal and save
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.selected_action_idx = 1u64
+    let path: Vec<StepBranchRef> = [StepBranchRef { step_idx: 1u64, branch: "then" }]
+    apply_msg(mut s, .OpenStepEditorAt { path: path, idx: .Some(0u64) }, mut cmds)
+    assert s.step_editor_open
+    assert s.step_editor_draft.file_path == "vip_log.txt"
+    let edited = s.step_editor_draft.clone()
+    edited.text = "Updated VIP %user%"
+    apply_msg(mut s, .SetStepEditorDraft(edited), mut cmds)
+    apply_msg(mut s, .SaveStepEditorModal, mut cmds)
+    assert s.go_bot_actions_dirty
+
+    let out_cfg = build_go_config(s)
+    assert out_cfg.bot.actions.len() == 2u64
+    assert out_cfg.bot.actions[1].expose_to_deck
+    assert out_cfg.bot.actions[1].variables.len() == 1u64
+    assert out_cfg.bot.actions[1].sub_actions[0].target_action_id == "act-zoom"
+    assert out_cfg.bot.actions[1].sub_actions[1].then_sub_actions[0].text == "Updated VIP %user%"
+    assert out_cfg.bot.actions[1].sub_actions[1].then_sub_actions[0].operation == "append_line"
+    assert out_cfg.bot.actions[1].sub_actions[1].then_sub_actions[0].save_var == "lastLine"
+
+    // Verify recursive go_sub_action_to_rich populates then_steps
+    let rich_if = go_sub_action_to_rich(out_cfg.bot.actions[1].sub_actions[1])
+    assert rich_if.kind == "if_else"
+    assert rich_if.then_steps.len() == 1u64
+    assert rich_if.then_steps[0].kind == "file_io"
+    assert rich_if.then_steps[0].op == "append_line"
+    assert rich_if.then_steps[0].target == "vip_log.txt"
+}
+
+test "bot_format_sub_action_summary resolves run_action, file_io, and if_else names with zero raw IDs" {
+    let s = new_docshots_state()
+    // act-brb-switch (idx 3) has sa-brb-4 run_action -> act-zoom-drama and sa-brb-5 file_io append_line vip_log.txt
+    let ra_sum = bot_format_sub_action_summary(s, s.actions[3].sub_actions[3])
+    assert ra_sum == "Run Action → Zoom Dramatic Camera"
+    assert !ra_sum.contains("act-zoom-drama")
+
+    let fio_sum = bot_format_sub_action_summary(s, s.actions[3].sub_actions[4])
+    assert fio_sum == "File I/O (Append Line to File): vip_log.txt"
+
+    let if_sum = bot_format_sub_action_summary(s, s.actions[1].sub_actions[1])
+    assert if_sum.contains("If \"%obs.scene%\" Equals \"Gaming\"")
+    assert if_sum.contains("Then: 1 step")
+}
+
+test "run_bot_worker executes live file_io write_line -> read_lines -> if_else -> send_chat chain inside bot_data_dir" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tc-bot-fileio-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bdir = td.join("bot-data")?
+
+        let bot_ch = std.sync.Channel.new<BotWorkerCmd>(8u64)
+        let bot_tx = bot_ch.sink()
+        let rpc_ch = std.sync.Channel.new<PluginActionRpcReq>(4u64)
+        let rpc_tx = rpc_ch.sink()
+        let ev_ch = std.sync.Channel.new<BackendEvent>(16u64)
+        let ev_tx = ev_ch.sink()
+        let pan = std.sync.Atomic.new(false)
+        let stop = std.sync.Atomic.new(false)
+
+        let go_steps: Vec<tc_config.GoBotSubActionDef> = [
+            tc_config.GoBotSubActionDef { id: "f1", kind: "file_io", enabled: true, operation: "write_line", file_path: "vip_log.txt", text: "Alice" }
+            tc_config.GoBotSubActionDef { id: "f2", kind: "file_io", enabled: true, operation: "read_lines", file_path: "vip_log.txt", save_var: "vipDoc" }
+            tc_config.GoBotSubActionDef {
+                id: "f3", kind: "if_else", enabled: true, lhs: "%line0%", operator: "eq", rhs: "Alice"
+                then_sub_actions: [
+                    tc_config.GoBotSubActionDef { id: "f4", kind: "send_chat", enabled: true, platform: "twitch", text: "VIP=%line0% count=%vipDocCount%" }
+                ]
+            }
+        ]
+        let rich_steps = go_sub_actions_to_rich(go_steps.view_of())
+
+        scope {
+            let bt = fork {
+                let b_ev = std.sync.Sink.share(ev_tx)
+                run_bot_worker([], [], bdir.clone(), bot_ch, rpc_tx, b_ev, pan, stop)
+                std.sync.Sink.release(move b_ev)
+            }
+            let _ = bot_tx.try_send(.EnqueueBotRun {
+                action_id: "act-fio-chain", action_name: "File Chain", queue_id: "default"
+                steps: rich_steps
+                user: "Alice", platform: "twitch", raw_input: ""
+                dry_run: false, stop_on_error: true
+                extra_args: Map.new(), open_modal: true
+            })
+            let got = ev_ch.recv_timeout(5_000_000_000u64)
+            stop.store(true, .Release)
+            let _ = bot_tx.try_send(.Shutdown)
+            bt.join()
+            match (got) {
+                .Ok(.BotRunTrace { action_id, effects, test_result, .. }) => {
+                    assert action_id == "act-fio-chain"
+                    assert test_result is .Some(tr) && tr.status == "completed"
+                    let saw_chat = false
+                    for eff in effects {
+                        if (eff.kind == "send_chat" && eff.text == "VIP=Alice count=1") {
+                            saw_chat = true
+                        }
+                    }
+                    assert saw_chat
+                }
+                _ => assert false
+            }
+        }
+        let disk_txt = std.sys.Fs.read_text("${bdir}/vip_log.txt") catch { _ => "" }
+
+        std.sync.Sink.release(move bot_tx)
+        std.sync.Sink.release(move rpc_tx)
+        std.sync.Sink.release(move ev_tx)
+        std.sync.Channel.release(move bot_ch)
+        std.sync.Channel.close_drain(move rpc_ch) { move req => release_plugin_rpc_req(move req, "closed") }
+        std.sync.Channel.release(move ev_ch)
+        assert disk_txt.trim() == "Alice"
+    }
+}
+
+test "dispatch_rich_effects handles all 6 canonical Go OBS op names and SaveStepEditorModal preserves multiline plugin params" {
+    let s = DesktopState.live_init(DesktopPersistedConfig {}, [], [], [], [])
+    s.obs_scene = "Gaming"
+    let sc_args: Map<str, str> = Map.new()
+    sc_args.insert("scene", "Main")
+    let rel_args: Map<str, str> = Map.new()
+    rel_args.insert("relative", "true")
+    let effs: Vec<tc_bot.RichBotEffect> = [
+        tc_bot.RichBotEffect { kind: "obs", op: "set_source_visible", target: "Webcam", value: "show", args: sc_args.clone() }
+        tc_bot.RichBotEffect { kind: "obs", op: "set_volume", target: "Mic/Aux", value: "-10", args: rel_args }
+        tc_bot.RichBotEffect { kind: "obs", op: "zoom_source", target: "Webcam", value: "1.6", args: sc_args.clone() }
+        tc_bot.RichBotEffect { kind: "obs", op: "reset_transform", target: "Webcam", value: "", args: sc_args }
+        tc_bot.RichBotEffect { kind: "obs", op: "media_action", target: "Intro", value: "pause" }
+        tc_bot.RichBotEffect { kind: "obs", op: "studio_mode", target: "", value: "disable" }
+        tc_bot.RichBotEffect { kind: "obs", op: "studio_mode", target: "", value: "transition" }
+    ]
+    s.pending_cmds.clear()
+    dispatch_rich_effects(mut s, effs.view_of())
+    assert s.pending_cmds.len() == 7u64
+    assert s.pending_cmds[0] is .ObsCmd(.SetSceneItemEnabled { scene_name: "Main", source_name: "Webcam", mode: "show" })
+    assert s.pending_cmds[1] is .ObsCmd(.SetInputVolume { input_name: "Mic/Aux", relative: true, .. })
+    assert s.pending_cmds[2] is .ObsCmd(.ZoomSceneItem { scene_name: "Main", source_name: "Webcam", .. })
+    assert s.pending_cmds[3] is .ObsCmd(.ResetSceneItemTransform { scene_name: "Main", source_name: "Webcam" })
+    assert s.pending_cmds[4] is .ObsCmd(.TriggerMediaAction { input_name: "Intro", action: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE" })
+    assert s.pending_cmds[5] is .ObsCmd(.SetStudioModeEnabled(false))
+    assert s.pending_cmds[6] is .ObsCmd(.TriggerStudioModeTransition)
+
+    // Verify SaveStepEditorModal preserves multiline plugin_action params on non-C# steps and routes C# steps to csharp_scripts
+    let p: Map<str, str> = Map.new()
+    p.insert("script_name", "Hello")
+    p.insert("code", "public bool Execute()\n{\n    return true;\n}")
+    let p_gen: Map<str, str> = Map.new()
+    p_gen.insert("label", "Test")
+    p_gen.insert("payload", "line1\nline2")
+    s.actions = [
+        ActionItem {
+            id: "act-cs", name: "C# Test", group: "Scripts", enabled: true
+            sub_actions: [
+                tc_config.GoBotSubActionDef {
+                    id: "sa-cs-1", kind: "plugin_action", enabled: true
+                    plugin_uuid: "com.mrpoundsign.towncrier.csharp", plugin_action_id: "run_csharp_script"
+                    params: p
+                }
+                tc_config.GoBotSubActionDef {
+                    id: "sa-gen-1", kind: "plugin_action", enabled: true
+                    plugin_uuid: "com.example.custom", plugin_action_id: "custom_op"
+                    params: p_gen
+                }
+            ]
+        }
+    ]
+    s.selected_action_idx = 0u64
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    apply_msg(mut s, .OpenStepEditorModal(.Some(0u64)), mut cmds)
+    assert s.step_csharp_name == "Hello"
+    assert s.step_csharp_lines.len() == 4u64
+    apply_msg(mut s, .SetStepCSharpName("HelloUpdated"), mut cmds)
+    apply_msg(mut s, .SaveStepEditorModal, mut cmds)
+    assert s.actions[0].sub_actions[0].params.lookup("script_name") == .Some("HelloUpdated")
+    let saved_cs_id = s.actions[0].sub_actions[0].params.lookup("script_id") ?? ""
+    assert !saved_cs_id.is_empty()
+    assert s.csharp_scripts.len() == 1u64
+    assert s.csharp_scripts[0].id == saved_cs_id
+    assert s.csharp_scripts[0].code == "public bool Execute()\n{\n    return true;\n}"
+    assert s.actions[0].steps.len() == 2u64
+    assert s.actions[0].steps[0].kind == "plugin_action"
+
+    // Non-C# plugin_action preserves multiline params across KV text saves
+    apply_msg(mut s, .OpenStepEditorModal(.Some(1u64)), mut cmds)
+    assert !s.step_editor_params_text.contains("line2")
+    assert s.step_editor_params_text.contains("label=Test")
+    apply_msg(mut s, .SetStepEditorParamsText("label=TestUpdated"), mut cmds)
+    apply_msg(mut s, .SaveStepEditorModal, mut cmds)
+    assert s.actions[0].sub_actions[1].params.lookup("label") == .Some("TestUpdated")
+    assert s.actions[0].sub_actions[1].params.lookup("payload") == .Some("line1\nline2")
+}
+
+test "plugin_action cascading pickers, schema params, and context-aware bot pickers resolve human names" {
+    let s = new_docshots_state()
+    // 1. PluginManifestLoaded stores ActionDescriptors into plugin_manifest_meta
+    let loaded = PluginManifestLoaded {
+        discovered_id: "test-plug-stem"
+        uuid: "com.test.dj"
+        name: "Test DJ"
+        version: "2.0.0"
+        actions: [
+            tc_proto.ActionDescriptor {
+                id: "next_song"
+                name: "Next Song"
+                category: "Music"
+                params_schema: [
+                    tc_proto.SettingField {
+                        key: "fade"
+                        label: "Fade Mode"
+                        field_type: .Select
+                        options: [
+                            tc_proto.SelectOption { value: "fast", label: "Fast Crossfade" }
+                            tc_proto.SelectOption { value: "cut", label: "Instant Cut" }
+                        ]
+                    }
+                    tc_proto.SettingField { key: "notify", label: "Notify", field_type: .Bool }
+                ]
+            }
+        ]
+    }
+    apply_plugin_manifest_loaded(mut s, loaded)
+    assert bot_plugin_display_name(s, "com.test.dj") == "Test DJ"
+    assert bot_plugin_action_display_name(s, "com.test.dj", "next_song") == "Next Song"
+
+    // 2. plugin_action picker items show human Plugin Name & Action Name (never raw UUIDs as label)
+    let pa_items = bot_plugin_action_picker_items(s)
+    let found_dj = false
+    let found_crowd = false
+    for it in pa_items {
+        if (it.key == "com.test.dj|next_song") {
+            assert it.label == "Next Song"
+            assert it.group == "Test DJ"
+            found_dj = true
+        }
+        if (it.key == "com.github.mrpoundsign.crowddj|skip_track") {
+            assert it.label == "Skip Current Track"
+            assert it.group == "CrowdDJ Companion"
+            found_crowd = true
+        }
+    }
+    assert found_dj
+    assert found_crowd
+
+    // 3. Cross-plugin pick sets BOTH plugin_uuid & plugin_action_id; schema param edits persist via SaveStepEditorModal
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    s.selected_action_idx = 0u64
+    apply_msg(mut s, .OpenStepEditorModal(.None), mut cmds)
+    apply_msg(mut s, .OpenBotPicker { purpose: "step_kind", title: "Pick", placeholder: "", selected_key: "" }, mut cmds)
+    apply_msg(mut s, .PickBotPickerItem("plugin_action"), mut cmds)
+    apply_msg(mut s, .OpenBotPicker { purpose: "plugin_action", title: "Pick", placeholder: "", selected_key: "" }, mut cmds)
+    apply_msg(mut s, .PickBotPickerItem("com.test.dj|next_song"), mut cmds)
+    assert s.step_editor_draft.plugin_uuid == "com.test.dj"
+    assert s.step_editor_draft.plugin_action_id == "next_song"
+    apply_msg(mut s, .OpenBotPickerParamSelect { param_key: "fade", title: "Pick Fade Mode", placeholder: "", selected_key: "" }, mut cmds)
+    apply_msg(mut s, .PickBotPickerItem("fast"), mut cmds)
+    apply_msg(mut s, .SetStepEditorPluginParam { key: "notify", value: "true" }, mut cmds)
+    assert s.step_editor_draft.params.lookup("fade") == .Some("fast")
+    assert s.step_editor_draft.params.lookup("notify") == .Some("true")
+    let prev_len = s.actions[0].sub_actions.len()
+    apply_msg(mut s, .SaveStepEditorModal, mut cmds)
+    let saved = s.actions[0].sub_actions[prev_len]
+    assert saved.params.lookup("fade") == .Some("fast")
+    assert saved.params.lookup("notify") == .Some("true")
+
+    // 4. Context-aware bot_control, sound_preset, tts_voice, overlay_object, and platform_op pickers
+    assert bot_sound_preset_picker_items().len() >= 5u64
+    assert bot_voice_picker_items(s).len() > 0u64
+    assert bot_overlay_object_picker_items(s).len() >= 3u64
+    assert bot_platform_op_picker_items("twitch").len() >= 10u64
+    assert bot_command_picker_items(s).len() >= 3u64
+    assert bot_timer_picker_items(s).len() >= 2u64
+    assert bot_queue_picker_items(s).len() >= 2u64
+    assert bot_set_var_mode_picker_items().len() == 8u64
+
+    // Switching bot_control_op clears target and updates cleanly via bc_target_queue
+    apply_msg(mut s, .OpenStepEditorModal(.None), mut cmds)
+    s.step_editor_draft.kind = "bot_control"
+    s.step_editor_draft.operation = "set_action_enabled"
+    s.step_editor_draft.target = "act-add-streamer"
+    apply_msg(mut s, .OpenBotPicker { purpose: "bot_control_op", title: "Pick", placeholder: "", selected_key: "" }, mut cmds)
+    apply_msg(mut s, .PickBotPickerItem("pause_queue"), mut cmds)
+    assert s.step_editor_draft.target.is_empty()
+    apply_msg(mut s, .OpenBotPicker { purpose: "bc_target_queue", title: "Pick", placeholder: "", selected_key: "" }, mut cmds)
+    apply_msg(mut s, .PickBotPickerItem("concurrent"), mut cmds)
+    assert s.step_editor_draft.target == "concurrent"
+}
+
+test "bot tabs editors, lossless go config round-trip, and inline C# step editor" {
+    let s = new_docshots_state()
+    let cmds = ui.Cmds.new<DesktopMsg>()
+
+    // 1. Chat Command Add/Edit/Round-Trip
+    let prev_cmds = s.go_commands.len()
+    apply_msg(mut s, .OpenCmdEditorModal(.None), mut cmds)
+    let cd = s.cmd_editor_draft.clone()
+    cd.name = "Raid Shoutout"
+    cd.group = "Community"
+    cd.trigger = "!raider"
+    cd.match_mode = "exact"
+    cd.consume_tts = true
+    cd.global_cooldown_sec = 12
+    cd.user_cooldown_sec = 30
+    cd.action_id = "act-add-streamer"
+    apply_msg(mut s, .SetCmdEditorDraft(cd), mut cmds)
+    apply_msg(mut s, .SetCmdEditorAliasesText("!rs, !raidso"), mut cmds)
+    apply_msg(mut s, .SetCmdEditorRolesText("broadcaster, mod"), mut cmds)
+    apply_msg(mut s, .SaveCmdEditorModal, mut cmds)
+    assert s.go_commands.len() == prev_cmds + 1u64
+    let saved_cmd = s.go_commands[s.go_commands.len() - 1u64]
+    assert saved_cmd.aliases.len() == 2u64
+    assert saved_cmd.allowed_roles.len() == 2u64
+    assert saved_cmd.consume_tts
+
+    // 2. Voice Command Add/Edit
+    let prev_vc = s.go_voice_commands.len()
+    apply_msg(mut s, .OpenVoiceCmdEditorModal(.None), mut cmds)
+    let vcd = s.vcmd_editor_draft.clone()
+    vcd.name = "Start Ending"
+    vcd.phrase = "wrap it up"
+    vcd.match_mode = "contains"
+    vcd.ignore_wake_word = true
+    vcd.cooldown_sec = 8
+    vcd.action_id = "act-brb-switch"
+    apply_msg(mut s, .SetVoiceCmdEditorDraft(vcd), mut cmds)
+    apply_msg(mut s, .SaveVoiceCmdEditorModal, mut cmds)
+    assert s.go_voice_commands.len() == prev_vc + 1u64
+    assert s.session.voice_triggers.len() == prev_vc + 1u64
+
+    // 3. Event Trigger Add + Timer Min Gap
+    let prev_tr = s.go_triggers.len()
+    apply_msg(mut s, .OpenTriggerEditorModal(.None), mut cmds)
+    let td = s.trig_editor_draft.clone()
+    td.name = "Big Cheer"
+    td.source = "platform_event"
+    td.platform = "twitch"
+    td.event_kind = "cheer"
+    td.action_id = "act-zoom-drama"
+    apply_msg(mut s, .SetTriggerEditorDraft(td), mut cmds)
+    apply_msg(mut s, .SetTriggerEditorMinText("500"), mut cmds)
+    apply_msg(mut s, .SaveTriggerEditorModal, mut cmds)
+    assert s.go_triggers.len() == prev_tr + 1u64
+    assert s.go_triggers[s.go_triggers.len() - 1u64].min_amount == 500.0
+    apply_msg(mut s, .SetTimerMinGapInput("180"), mut cmds)
+    apply_msg(mut s, .ApplyTimerMinGap, mut cmds)
+    assert s.bot_timer_min_gap_sec == 180
+
+    // 4. Execution Queue Add + Built-in protection
+    let prev_q = s.go_queues.len()
+    apply_msg(mut s, .OpenQueueEditorModal(.None), mut cmds)
+    let qd = s.queue_editor_draft.clone()
+    qd.name = "Media Queue"
+    qd.blocking = false
+    apply_msg(mut s, .SetQueueEditorDraft(qd), mut cmds)
+    apply_msg(mut s, .SetQueueEditorMaxText("25"), mut cmds)
+    apply_msg(mut s, .SaveQueueEditorModal, mut cmds)
+    assert s.go_queues.len() == prev_q + 1u64
+    let custom_q_idx = s.go_queues.len() - 1u64
+    // Attempt to delete built-in default (idx 0) — must be refused
+    apply_msg(mut s, .DeleteBotQueue(0u64), mut cmds)
+    assert s.go_queues.len() == prev_q + 1u64
+    // Delete custom queue succeeds
+    apply_msg(mut s, .DeleteBotQueue(custom_q_idx), mut cmds)
+    assert s.go_queues.len() == prev_q
+
+    // 5. Global & Session List Variable Edit + Reset + ResetAllSessionVars
+    apply_msg(mut s, .OpenVarEditorModal { name: "vip_streamers", scope: "global" }, mut cmds)
+    assert s.var_editor_cur_list_items.len() == 2u64
+    apply_msg(mut s, .SetVarEditorNewCurItem("SorenDev"), mut cmds)
+    apply_msg(mut s, .AddVarEditorCurListItem, mut cmds)
+    apply_msg(mut s, .SaveVarEditorModal, mut cmds)
+    assert s.session.bot_engine.global_vars.lookup("vip_streamers") == .Some("[\"PixelKnight\",\"MiraK\",\"SorenDev\"]")
+    apply_msg(mut s, .ResetAllSessionVars, mut cmds)
+    assert s.session.bot_engine.session_vars.lookup("session_subs") == .Some("0")
+    assert s.session.bot_engine.session_vars.lookup("shouted_out") == .Some("[]")
+
+    // 6. build_go_config() persists all bot tab edits cleanly
+    let built = build_go_config(s)
+    assert built.bot.commands.len() == s.go_commands.len()
+    assert built.bot.voice_commands.len() == s.go_voice_commands.len()
+    assert built.bot.triggers.len() == s.go_triggers.len()
+    assert built.bot.timer_min_gap_seconds == 180
+    assert built.bot.queues.len() == s.go_queues.len()
+    assert built.bot.variables.len() == s.go_variables.len()
+
+    // 7. Inline C# Step Editor hydrates multiline code and saves without truncating newlines
+    s.csharp_scripts = [
+        tc_compat_streamerbot.ImportedCSharpScript {
+            id: "cs-hello"
+            sub_action_name: "Greet Helper"
+            code: "public class CPHInline\n{\n    public bool Execute()\n    {\n        return true;\n    }\n}"
+            references: ["System.Net.Http.dll"]
+        }
+    ]
+    let cs_params: Map<str, str> = Map.new()
+    cs_params.insert("script_id", "cs-hello")
+    cs_params.insert("script_name", "Greet Helper")
+    cs_params.insert("method", "Execute")
+    s.actions.push(ActionItem {
+        id: "act-cs-ed", name: "CS Action", group: "Scripts", enabled: true
+        sub_actions: [
+            tc_config.GoBotSubActionDef {
+                id: "sa-cs-1", kind: "plugin_action", enabled: true
+                plugin_uuid: "compat.streamerbot.v1", plugin_action_id: "run_csharp_method"
+                params: cs_params
+            }
+        ]
+    })
+    s.selected_action_idx = s.actions.len() - 1u64
+    apply_msg(mut s, .OpenStepEditorAt { path: [], idx: .Some(0u64) }, mut cmds)
+    assert s.step_csharp_name == "Greet Helper"
+    assert s.step_csharp_method == "Execute"
+    assert s.step_csharp_lines.len() == 7u64
+    apply_msg(mut s, .SetStepCSharpLine { idx: 4u64, text: "        return false;" }, mut cmds)
+    apply_msg(mut s, .SaveStepEditorModal, mut cmds)
+    assert s.csharp_scripts[0].code.contains("return false;")
+    assert s.csharp_scripts[0].code.contains("\n")
+    assert s.actions[s.selected_action_idx].sub_actions[0].params.lookup("script_id") == .Some("cs-hello")
+    assert s.actions[s.selected_action_idx].sub_actions[0].params.lookup("method") == .Some("Execute")
 }

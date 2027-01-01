@@ -1470,6 +1470,10 @@ pub fn main() -> u8 {
         let last_plugin_host_cfg_shared = std.sync.Shared.new_mutex(init_plugin_host_cfg.clone())
         let init_bot_actions = build_rich_action_catalog(s)
         let init_bot_queues = s.bot_queues.clone()
+        let bot_data_dir = if (paths.base_dir.trim().is_empty()) { "" } else { "${paths.base_dir}/bot-data" }
+        if (!bot_data_dir.is_empty()) {
+            std.sys.Fs.make_dir_all(bot_data_dir) catch { _ => () }
+        }
 
         scope {
             let audio_task = fork {
@@ -1520,6 +1524,7 @@ pub fn main() -> u8 {
                 run_bot_worker(
                     init_bot_actions.clone(),
                     init_bot_queues.clone(),
+                    bot_data_dir.clone(),
                     bot_ch,
                     bot_prpc,
                     bot_ev,

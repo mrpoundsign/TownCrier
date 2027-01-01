@@ -405,6 +405,8 @@ pub struct PluginManifestLoaded {
     pub sha256_hex: str = ""
     pub overlay_widgets: Vec<tc_ws.PluginOverlayWidget> = []
     pub global_settings_schema: Vec<tc_proto.SettingField> = []
+    pub actions: Vec<tc_proto.ActionDescriptor> = []
+    pub triggers: Vec<tc_proto.TriggerDescriptor> = []
 }
 
 fn extract_nodes_from_snapshot(snap: tc_proto.UISnapshot) -> Vec<tc_proto.UINode> {
@@ -1041,15 +1043,20 @@ fn release_plugin_rpc_req(move req: PluginActionRpcReq, err_msg: str) {
 pub fn run_bot_worker(
     init_actions: Vec<tc_bot.RichActionDef>,
     init_queues: Vec<tc_bot.BotQueueDef>,
+    bot_data_dir: str,
     bot_rx: std.sync.Channel<BotWorkerCmd>,
     plugin_rpc_tx: std.sync.Sink<PluginActionRpcReq>,
     ev_tx: std.sync.Sink<BackendEvent>,
     panic_flag: std.sync.Atomic<bool>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Clock } {
+) needs { std.sys.Clock, std.sys.Fs } {
+    if (!bot_data_dir.trim().is_empty()) {
+        std.sys.Fs.make_dir_all(bot_data_dir.trim()) catch { _ => () }
+    }
     let qmgr = tc_bot.BotQueueManager.new()
     qmgr.sync_queues(init_queues.view_of())
     let rt_state = tc_bot.RichRuntimeState.new()
+    rt_state.bot_data_dir = bot_data_dir.trim()
     sync_rich_actions_map(mut rt_state, init_actions.view_of())
     let pending_runs: Map<str, (str, Vec<tc_bot.RichSubAction>, str, str, str, bool, bool, Map<str, str>, bool)> = Map.new()
     let run_seq: u64 = 0u64
@@ -1140,7 +1147,9 @@ pub fn run_bot_worker(
                                 stop_on_error: rsoe
                                 sub_actions: run_steps
                             }
-                            let res = tc_bot.run_rich_action_traced_with_plugin(act_def, mut ctx, mut rt_state, rdry, now_w) { puuid, pact, p_args =>
+                            let res = tc_bot.run_rich_action_traced_with_handlers(
+                                act_def, mut ctx, mut rt_state, rdry, now_w,
+                                { puuid, pact, p_args =>
                                 let reply_ch = std.sync.Channel.new<tc_bot.PluginActionOutcome>(1u64)
                                 let reply_tx = reply_ch.sink()
                                 let req = PluginActionRpcReq {
@@ -1183,7 +1192,11 @@ pub fn run_bot_worker(
                                 }
                                 std.sync.Channel.release(move reply_ch)
                                 out_res
-                            }
+                                },
+                                { op, path, text, val, sv, cnt, mut fctx =>
+                                    tc_bot.exec_file_io_fs(op, path, text, val, sv, cnt, mut fctx)
+                                },
+                            )
                             let mode_lbl = if (rdry) { "Dry Run" } else if (rom) { "Test Run" } else { "Live" }
                             let lines: Vec<str> = ["[${mode_lbl} • queue=${qid}] Executed ${res.steps.len()} step(s) (${res.status})"]
                             for tl in res.format_lines() { lines.push(tl.clone()) }
@@ -1619,6 +1632,8 @@ pub fn run_bot_plugin_worker_with_rpc(
                                             sha256_hex: dp.sha256_hex.clone()
                                             overlay_widgets: ov_widgets
                                             global_settings_schema: manifest.global_settings_schema.clone()
+                                            actions: manifest.actions.clone()
+                                            triggers: manifest.triggers.clone()
                                         })
                                         if (pid != dp.id) {
                                             push_ev(ev_tx, .PluginRuntimeStatus {
@@ -1658,6 +1673,8 @@ pub fn run_bot_plugin_worker_with_rpc(
                                             sha256_hex: dp.sha256_hex.clone()
                                             overlay_widgets: ov_widgets
                                             global_settings_schema: manifest.global_settings_schema.clone()
+                                            actions: manifest.actions.clone()
+                                            triggers: manifest.triggers.clone()
                                         })
                                         let main_tabs: Vec<(str, str)> = []
                                         for vw in manifest.views {
@@ -2937,7 +2954,7 @@ test "run_bot_worker executes nested Say Hello action and custom Enhance queue o
         let w = fork {
             let w_ev = std.sync.Sink.share(ev_tx)
             let w_rpc = std.sync.Sink.share(rpc_tx)
-            run_bot_worker([mic_act.clone()], queues.clone(), bot_ch, w_rpc, w_ev, panic_flag, stop_flag)
+            run_bot_worker([mic_act.clone()], queues.clone(), "", bot_ch, w_rpc, w_ev, panic_flag, stop_flag)
             std.sync.Sink.release(move w_rpc)
             std.sync.Sink.release(move w_ev)
         }

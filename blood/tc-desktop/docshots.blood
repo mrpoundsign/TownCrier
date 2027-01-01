@@ -14,6 +14,9 @@ pub fn docshot_canonical_names() -> Vec<str> {
         "live-popout"
         "bot-actions"
         "bot-action-edit"
+        "bot-subaction-edit"
+        "bot-subaction-file-io"
+        "bot-picker-modal"
         "bot-commands-voice"
         "bot-triggers-timers"
         "bot-queues-vars"
@@ -722,7 +725,15 @@ pub fn new_docshots_state() -> DesktopState {
         }
     ]
 
-    // Bot Studio: Grouped Actions, Commands, Voice Triggers, Event Triggers, Timers, Vars & OBS
+    // Bot Studio: Grouped Actions with lossless GoBotSubActionDef fixtures (incl. nested if_else, run_action, file_io)
+    let add_ta: Map<str, str> = Map.new()
+    add_ta.insert("arg0", "@KarenChauDesigns")
+    let sub_then: Vec<tc_config.GoBotSubActionDef> = [
+        tc_config.GoBotSubActionDef {
+            id: "sa-sub-then-1", kind: "obs", enabled: true, obs_operation: "set_source_visible"
+            obs_scene: "Gaming", obs_source: "Confetti Overlay", obs_mode: "show"
+        }
+    ]
     s.actions = [
         ActionItem {
             id: "act-add-streamer"
@@ -730,6 +741,16 @@ pub fn new_docshots_state() -> DesktopState {
             group: "Community & Shoutouts"
             queue_id: "default"
             enabled: true
+            variables: [
+                tc_config.GoBotVariableDef { name: "status_note", scope: "action", kind: "string", default_value: "verified" }
+            ]
+            test_args: add_ta
+            sub_actions: [
+                tc_config.GoBotSubActionDef { id: "sa-add-1", kind: "platform_action", enabled: true, platform: "twitch", operation: "lookup_user", target: "%targetUser%" }
+                tc_config.GoBotSubActionDef { id: "sa-add-2", kind: "if_else", enabled: true, lhs: "%lookupExists%", operator: "eq", rhs: "true" }
+                tc_config.GoBotSubActionDef { id: "sa-add-3", kind: "set_var", enabled: true, scope: "global_persistent", key: "vip_streamers", value_mode: "list_add_unique", value: "%lookupUser%" }
+                tc_config.GoBotSubActionDef { id: "sa-add-4", kind: "send_chat", enabled: true, platform: "twitch", platforms: ["twitch"], text: "Added @%lookupDisplayName% to VIP shoutouts!" }
+            ]
             steps: [
                 PersistedActionStep { kind: "plugin_action", target: "twitch:lookup_user", text: "%targetUser%", value: "3000" }
                 PersistedActionStep { kind: "if_condition", target: "%lookupExists%", text: "==", value: "true" }
@@ -743,6 +764,11 @@ pub fn new_docshots_state() -> DesktopState {
             group: "Community & Shoutouts"
             queue_id: "default"
             enabled: true
+            sub_actions: [
+                tc_config.GoBotSubActionDef { id: "sa-sub-1", kind: "inc_var", enabled: true, scope: "session", key: "session_subs", delta: 1.0 }
+                tc_config.GoBotSubActionDef { id: "sa-sub-2", kind: "if_else", enabled: true, lhs: "%obs.scene%", operator: "eq", rhs: "Gaming", then_sub_actions: sub_then }
+                tc_config.GoBotSubActionDef { id: "sa-sub-3", kind: "send_chat", enabled: true, platform: "twitch", platforms: ["twitch"], text: "Welcome %user% to the Pixel Crew! Sub #%session.session_subs%" }
+            ]
             steps: [
                 PersistedActionStep { kind: "inc_var", target: "session_subs", value: "1" }
                 PersistedActionStep { kind: "obs_source_visibility", target: "Confetti Overlay", text: "Gaming", value: "show" }
@@ -755,6 +781,12 @@ pub fn new_docshots_state() -> DesktopState {
             group: "OBS & Scenes"
             queue_id: "default"
             enabled: true
+            sub_actions: [
+                tc_config.GoBotSubActionDef { id: "sa-zoom-1", kind: "obs", enabled: true, obs_operation: "zoom_source", obs_scene: "Gaming", obs_source: "Webcam", obs_zoom_factor: 1.6 }
+                tc_config.GoBotSubActionDef { id: "sa-zoom-2", kind: "delay", enabled: true, delay_ms: 2500 }
+                tc_config.GoBotSubActionDef { id: "sa-zoom-3", kind: "obs", enabled: true, obs_operation: "zoom_source", obs_scene: "Gaming", obs_source: "Webcam", obs_zoom_factor: 1.0 }
+                tc_config.GoBotSubActionDef { id: "sa-zoom-4", kind: "speak_tts", enabled: true, voice_mode: "custom", voice_id: "supertonic:m4", text: "Zooming in for maximum drama!", speed: 1.0 }
+            ]
             steps: [
                 PersistedActionStep { kind: "obs_zoom", target: "Webcam", text: "Gaming", value: "1.6" }
                 PersistedActionStep { kind: "delay", target: "Hold dramatic zoom", value: "2500" }
@@ -768,6 +800,13 @@ pub fn new_docshots_state() -> DesktopState {
             group: "OBS & Scenes"
             queue_id: "concurrent"
             enabled: true
+            sub_actions: [
+                tc_config.GoBotSubActionDef { id: "sa-brb-1", kind: "obs", enabled: true, obs_operation: "set_scene", obs_scene: "Be Right Back", obs_mode: "program" }
+                tc_config.GoBotSubActionDef { id: "sa-brb-2", kind: "obs", enabled: true, obs_operation: "set_mute", obs_input: "Shure MV7", obs_mode: "mute" }
+                tc_config.GoBotSubActionDef { id: "sa-brb-3", kind: "speak_tts", enabled: true, voice_mode: "custom", voice_id: "supertonic:f1", text: "Stepping away for two minutes!", speed: 1.0 }
+                tc_config.GoBotSubActionDef { id: "sa-brb-4", kind: "run_action", enabled: true, target_action_id: "act-zoom-drama" }
+                tc_config.GoBotSubActionDef { id: "sa-brb-5", kind: "file_io", enabled: true, operation: "append_line", file_path: "vip_log.txt", text: "%user% triggered BRB", value: "0", save_var: "lastLine" }
+            ]
             steps: [
                 PersistedActionStep { kind: "obs_scene", target: "Be Right Back" }
                 PersistedActionStep { kind: "obs_mute", target: "Shure MV7", value: "true" }
@@ -775,7 +814,8 @@ pub fn new_docshots_state() -> DesktopState {
             ]
         }
     ]
-    s.selected_action_idx = 0u64
+    let _ = s.bot_expanded_steps.insert(branch_expand_key("act-sub-celebration", [], 1u64, "sa-sub-2"))
+    s.selected_action_idx = 1u64
     sync_bot_engine_from_state(mut s)
     s.bot_trace = [
         "[ok] platform_action: [twitch] \"SorenDev\" -> exists=true (11ms)"
@@ -785,64 +825,99 @@ pub fn new_docshots_state() -> DesktopState {
     ]
     s.bot_test_result = .Some(docshots_rich_test_run())
 
-    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-lurk", trigger: "!lurk", action_id: "act-sub-celebration", cooldown_ms: 5000 })
-    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-so", trigger: "!so", action_id: "act-add-streamer", cooldown_ms: 10000 })
-    s.session.bot_engine.register_command(tc_bot.CommandDef { id: "cmd-discord", trigger: "!discord", action_id: "act-brb-switch", cooldown_ms: 15000 })
-
-    s.session.voice_triggers = [
-        tc_stt.VoiceTrigger { id: "vc-zoom", phrase: "zoom in", action_id: "act-zoom-drama", cooldown_ms: 5000 }
-        tc_stt.VoiceTrigger { id: "vc-brb", phrase: "be right back", action_id: "act-brb-switch", cooldown_ms: 10000 }
-        tc_stt.VoiceTrigger { id: "vc-mute", phrase: "mute my mic", action_id: "act-brb-switch", cooldown_ms: 3000 }
+    s.go_commands = [
+        tc_config.GoBotCommandDef {
+            id: "cmd-lurk", name: "Lurk", group: "Community", enabled: true, trigger: "!lurk"
+            match_mode: "exact", global_cooldown_sec: 5, user_cooldown_sec: 30, action_id: "act-sub-celebration"
+        }
+        tc_config.GoBotCommandDef {
+            id: "cmd-so", name: "Shoutout", group: "Community", enabled: true, trigger: "!so"
+            aliases: ["!shoutout"], match_mode: "prefix", consume_tts: true, global_cooldown_sec: 10
+            allowed_roles: ["broadcaster", "mod"], action_id: "act-add-streamer"
+        }
+        tc_config.GoBotCommandDef {
+            id: "cmd-discord", name: "Discord Link", group: "Info", enabled: true, trigger: "!discord"
+            match_mode: "exact", global_cooldown_sec: 15, action_id: "act-brb-switch"
+        }
     ]
+    sync_bot_commands_from_go(mut s)
+
+    s.go_voice_commands = [
+        tc_config.GoBotVoiceCommandDef {
+            id: "vc-zoom", name: "Zoom Dramatic Camera", group: "OBS", enabled: true
+            phrase: "zoom in", match_mode: "phonetic", cooldown_sec: 5, action_id: "act-zoom-drama"
+        }
+        tc_config.GoBotVoiceCommandDef {
+            id: "vc-brb", name: "BRB Mode", group: "OBS", enabled: true
+            phrase: "be right back", match_mode: "contains", ignore_wake_word: true, cooldown_sec: 10, action_id: "act-brb-switch"
+        }
+        tc_config.GoBotVoiceCommandDef {
+            id: "vc-mute", name: "Mute Microphone", group: "Audio", enabled: true
+            phrase: "mute my mic", match_mode: "phonetic", cooldown_sec: 3, action_id: "act-brb-switch"
+        }
+    ]
+    sync_bot_voice_commands_from_go(mut s)
     s.voice_test_input = "Hey Crier, zoom in!"
     s.voice_test_result = "Matched 'zoom in' -> Zoom Dramatic Camera (142 ms)"
 
-    s.bot_triggers = [
-        PersistedTrigger {
-            id: "trig-sub"
-            kind: "platform_event"
-            platform: "twitch"
-            event_type: "sub"
-            pattern: ""
-            action_id: "act-sub-celebration"
-            enabled: true
+    s.go_triggers = [
+        tc_config.GoBotTriggerDef {
+            id: "trig-sub", name: "Twitch Subscription", group: "Alerts", enabled: true
+            source: "platform_event", platform: "twitch", event_kind: "sub"
+            cooldown_sec: 5, action_id: "act-sub-celebration"
         }
-        PersistedTrigger {
-            id: "trig-superchat"
-            kind: "platform_event"
-            platform: "youtube"
-            event_type: "super_chat"
-            pattern: ">= $5"
-            action_id: "act-zoom-drama"
-            enabled: true
+        tc_config.GoBotTriggerDef {
+            id: "trig-superchat", name: "YouTube Super Chat $5+", group: "Alerts", enabled: true
+            source: "platform_event", platform: "youtube", event_kind: "super_chat"
+            min_amount: 5.0, consume_tts: true, action_id: "act-zoom-drama"
         }
-        PersistedTrigger {
-            id: "trig-obs-scene"
-            kind: "obs_event"
-            platform: "all"
-            event_type: "scene_changed"
-            pattern: "Just Chatting"
+        tc_config.GoBotTriggerDef {
+            id: "trig-obs-scene", name: "Switch to Just Chatting", group: "OBS", enabled: true
+            source: "obs_event", event_kind: "CurrentProgramSceneChanged", obs_input_filter: "Just Chatting"
             action_id: "act-brb-switch"
-            enabled: true
         }
     ]
-    s.new_trigger_kind = "platform_event"
-    s.new_trigger_platform = "twitch"
-    s.new_trigger_event = "cheer"
-    s.new_trigger_pattern = ">= 500"
+    sync_bot_triggers_from_go(mut s)
 
-    s.timers = [
-        TimerItem { name: "Discord & Community Reminder", action_id: "act-sub-celebration", interval_sec: 900, enabled: true, ticks: 3u64 }
-        TimerItem { name: "Hydration Check", action_id: "act-zoom-drama", interval_sec: 1800, enabled: true, ticks: 2u64 }
+    s.go_timers = [
+        tc_config.GoBotTimerDef {
+            id: "tm-discord", name: "Discord & Community Reminder", group: "Reminders", enabled: true
+            interval_seconds: 900, initial_delay_seconds: 120, live_only: true, min_chat_lines: 5, action_id: "act-sub-celebration"
+        }
+        tc_config.GoBotTimerDef {
+            id: "tm-hydrate", name: "Hydration Check", group: "Reminders", enabled: true
+            interval_seconds: 1800, live_only: true, action_id: "act-zoom-drama"
+        }
     ]
+    s.bot_timer_min_gap_sec = 300
+    s.timer_min_gap_input = "300"
+    sync_bot_timers_from_go(mut s)
 
-    s.session.bot_engine.global_vars.insert("session_subs", "14")
-    s.session.bot_engine.global_vars.insert("shoutout_count", "42")
+    s.go_queues = [
+        tc_config.GoBotQueueDef { id: "default", name: "Default Queue", blocking: true, max_pending: 64 }
+        tc_config.GoBotQueueDef { id: "concurrent", name: "Concurrent Queue", blocking: false, max_pending: 64 }
+        tc_config.GoBotQueueDef { id: "q-alerts", name: "Alert Celebrations", blocking: true, max_pending: 32 }
+    ]
+    sync_bot_queues_from_go(mut s)
+
+    s.go_variables = [
+        tc_config.GoBotVariableDef { name: "current_goal", group: "Stream", scope: "global", kind: "string", default_value: "Boss Rush" }
+        tc_config.GoBotVariableDef { name: "shoutout_count", group: "Community", scope: "global", kind: "int", default_value: "0" }
+        tc_config.GoBotVariableDef { name: "vip_streamers", group: "Community", scope: "global", kind: "list", default_value: "[\"PixelKnight\",\"MiraK\"]" }
+        tc_config.GoBotVariableDef { name: "session_subs", group: "Stream", scope: "session", kind: "int", default_value: "0" }
+        tc_config.GoBotVariableDef { name: "hype_streak", group: "Stream", scope: "session", kind: "int", default_value: "0" }
+        tc_config.GoBotVariableDef { name: "shouted_out", group: "Community", scope: "session", kind: "list", default_value: "[]" }
+    ]
     s.session.bot_engine.global_vars.insert("current_goal", "Boss Rush No-Hit")
-    s.session.bot_engine.global_vars.insert("hype_streak", "3")
+    s.session.bot_engine.global_vars.insert("shoutout_count", "42")
     s.session.bot_engine.global_vars.insert("vip_streamers", "[\"PixelKnight\",\"MiraK\"]")
+    s.session.bot_engine.session_vars.insert("session_subs", "14")
+    s.session.bot_engine.session_vars.insert("hype_streak", "3")
+    s.session.bot_engine.session_vars.insert("shouted_out", "[\"SorenDev\"]")
 
     s.obs_connected = true
+    s.bot_obs_enabled = true
+    s.bot_obs_auto_reconnect = true
     s.obs_host = "127.0.0.1"
     s.obs_port = 4455u16
     s.obs_port_text = "4455"
@@ -883,6 +958,75 @@ pub fn new_docshots_state() -> DesktopState {
     ]
     s.plugin_running.insert("com.github.mrpoundsign.hypebar", true)
     s.plugin_runtime_detail.insert("com.github.mrpoundsign.hypebar", "WASM sandbox active · 1 overlay widget")
+    s.plugin_manifest_meta.insert("com.github.mrpoundsign.crowddj", PluginManifestLoaded {
+        discovered_id: "com.github.mrpoundsign.crowddj"
+        uuid: "com.github.mrpoundsign.crowddj"
+        name: "CrowdDJ Companion"
+        version: "1.2.0"
+        actions: [
+            tc_proto.ActionDescriptor {
+                id: "skip_track"
+                name: "Skip Current Track"
+                category: "Playback"
+                description: "Skips the currently playing song in CrowdDJ."
+                params_schema: [
+                    tc_proto.SettingField {
+                        key: "reason"
+                        label: "Skip Reason"
+                        field_type: .Text
+                        placeholder: "Optional reason shown in overlay"
+                    }
+                    tc_proto.SettingField {
+                        key: "announce"
+                        label: "Announce in Chat"
+                        field_type: .Bool
+                        default_value: .Some(tc_proto.SettingValue { kind: .BoolVal(true) })
+                    }
+                ]
+            }
+            tc_proto.ActionDescriptor {
+                id: "set_queue_mode"
+                name: "Set Queue Mode"
+                category: "Queue"
+                description: "Switches CrowdDJ song queue mode."
+                params_schema: [
+                    tc_proto.SettingField {
+                        key: "mode"
+                        label: "Queue Mode"
+                        field_type: .Select
+                        default_value: .Some(tc_proto.SettingValue { kind: .StringVal("open") })
+                        options: [
+                            tc_proto.SelectOption { value: "open", label: "Open Requests" }
+                            tc_proto.SelectOption { value: "subs", label: "Subscribers Only" }
+                            tc_proto.SelectOption { value: "paused", label: "Paused" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    })
+    s.plugin_manifest_meta.insert("com.github.mrpoundsign.hypebar", PluginManifestLoaded {
+        discovered_id: "com.github.mrpoundsign.hypebar"
+        uuid: "com.github.mrpoundsign.hypebar"
+        name: "Hype Bar Overlay"
+        version: "1.1.0"
+        actions: [
+            tc_proto.ActionDescriptor {
+                id: "add_hype"
+                name: "Add Hype Points"
+                category: "Hype"
+                description: "Adds hype points toward the active bar goal."
+                params_schema: [
+                    tc_proto.SettingField {
+                        key: "amount"
+                        label: "Points"
+                        field_type: .Number
+                        default_value: .Some(tc_proto.SettingValue { kind: .StringVal("25") })
+                    }
+                ]
+            }
+        ]
+    })
     s.plugin_kv_key = "hype_goal"
     s.plugin_kv_val = "500"
     s.plugin_kv_saved = "500"
@@ -1073,18 +1217,46 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     ok = save_shot_png(mut sh, s, out_dir, "bot-commands-voice", width, height) && ok
 
     s.bot_sub = .ActionsSteps
-    s.selected_action_idx = 0u64
+    s.selected_action_idx = 1u64
     ok = save_shot_png(mut sh, s, out_dir, "bot-actions", width, height) && ok
 
-    s.step_editor_open = true
-    s.step_editor_idx = .Some(0u64)
-    s.step_editor_kind = "obs_zoom"
-    s.step_editor_target = "Webcam"
-    s.step_editor_text = "Gaming"
-    s.step_editor_value = "1.6"
+    // Go-matching Edit Bot Action modal on Add Verified Streamer
+    s.selected_action_idx = 0u64
+    s.action_editor_open = true
+    s.action_editor_idx = .Some(0u64)
+    s.action_editor_draft = action_item_to_go_def(s.actions[0])
     ok = save_shot_png(mut sh, s, out_dir, "bot-action-edit", width, height) && ok
+    s.action_editor_open = false
+    s.action_editor_idx = .None
+
+    // Edit Sub-Action modal on run_action (sa-brb-4 -> act-zoom-drama)
+    s.selected_action_idx = 3u64
+    s.step_editor_open = true
+    s.step_editor_idx = .Some(3u64)
+    s.step_editor_branch_path = []
+    s.step_editor_draft = s.actions[3].sub_actions[3].clone()
+    s.step_editor_kind = "run_action"
+    ok = save_shot_png(mut sh, s, out_dir, "bot-subaction-edit", width, height) && ok
+
+    // Edit Sub-Action modal on file_io (sa-brb-5 append_line vip_log.txt)
+    s.step_editor_idx = .Some(4u64)
+    s.step_editor_draft = s.actions[3].sub_actions[4].clone()
+    s.step_editor_kind = "file_io"
+    ok = save_shot_png(mut sh, s, out_dir, "bot-subaction-file-io", width, height) && ok
     s.step_editor_open = false
     s.step_editor_idx = .None
+
+    // Shared Grouped Searchable Picker Modal (Pick Sub-Action Kind)
+    s.bot_picker_open = true
+    s.bot_picker_purpose = "step_kind"
+    s.bot_picker_title = "Pick Sub-Action Kind"
+    s.bot_picker_placeholder = "Search step kinds (e.g. obs, plugin, chat, var)..."
+    s.bot_picker_selected_key = "run_action"
+    s.bot_picker_category = "All Categories"
+    s.bot_picker_query = ""
+    ok = save_shot_png(mut sh, s, out_dir, "bot-picker-modal", width, height) && ok
+    s.bot_picker_open = false
+    s.selected_action_idx = 0u64
 
     s.show_template_help = true
     ok = save_shot_png(mut sh, s, out_dir, "bot-vars-helper", width, height) && ok
@@ -1102,11 +1274,9 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     s.new_var_value = ""
     ok = save_shot_png(mut sh, s, out_dir, "bot-queues-vars", width, height) && ok
 
-    s.new_var_name = "vip_streamers"
-    s.new_var_value = "[\"PixelKnight\",\"MiraK\",\"SorenDev\"]"
+    let _ = apply_bot_tabs_msg(mut s, .OpenVarEditorModal { name: "vip_streamers", scope: "global" })
     ok = save_shot_png(mut sh, s, out_dir, "bot-var-edit", width, height) && ok
-    s.new_var_name = ""
-    s.new_var_value = ""
+    s.var_editor_open = false
 
     s.bot_sub = .ObsStudio
     ok = save_shot_png(mut sh, s, out_dir, "bot-obs", width, height) && ok
@@ -1189,9 +1359,9 @@ pub fn run_all_docshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 n
     if (ok) { 0u8 } else { 1u8 }
 }
 
-test "docshots suite covers all 34 canonical names and renders desktop + popout states cleanly" {
+test "docshots suite covers all 37 canonical names and renders desktop + popout states cleanly" {
     let names = docshot_canonical_names()
-    assert names.len() == 34u64
+    assert names.len() == 37u64
     assert names.contains("dashboard")
     assert names.contains("live-popout")
     assert names.contains("logs-search")
@@ -1199,6 +1369,9 @@ test "docshots suite covers all 34 canonical names and renders desktop + popout 
     assert names.contains("settings-plugins-curated")
     assert names.contains("bot-triggers-timers")
     assert names.contains("bot-test-results")
+    assert names.contains("bot-subaction-edit")
+    assert names.contains("bot-subaction-file-io")
+    assert names.contains("bot-picker-modal")
 
     let s = new_docshots_state()
     assert s.overlay_token.is_empty()

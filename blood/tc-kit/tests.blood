@@ -18,6 +18,12 @@ enum KitMsg {
     TokenCopy
     TokenClear
     SttTileClick
+    PickerOpen
+    PickerClose
+    PickerQuery(str)
+    PickerCategory(str)
+    PickerPick(str)
+    BranchAdd(str)
 }
 
 struct KitState {
@@ -37,6 +43,12 @@ struct KitState {
     token_copies: u64 = 0
     token_clears: u64 = 0
     stt_clicks: u64 = 0
+    picker_open: bool = false
+    picker_query: str = ""
+    picker_cat: str = "All Categories"
+    picker_selected: str = ""
+    branch_adds: u64 = 0
+    last_branch: str = ""
 }
 
 fn draw_kit_demo(s: KitState, mut v: ui.View<KitMsg>) {
@@ -75,6 +87,12 @@ fn on_kit_demo(mut s: KitState, move msg: KitMsg, move cmds: ui.Cmds<KitMsg>) ->
         .TokenCopy => s.token_copies += 1
         .TokenClear => { s.token = ""; s.token_revealed = false; s.token_clears += 1 }
         .SttTileClick => s.stt_clicks += 1
+        .PickerOpen => s.picker_open = true
+        .PickerClose => s.picker_open = false
+        .PickerQuery(q) => s.picker_query = q
+        .PickerCategory(c) => s.picker_cat = c
+        .PickerPick(k) => { s.picker_selected = k; s.picker_open = false }
+        .BranchAdd(name) => { s.branch_adds += 1u64; s.last_branch = name }
     }
     move cmds
 }
@@ -334,4 +352,170 @@ test "tc_kit safe_initials handles ASCII, emoji, CJK, and short strings without 
     assert safe_initials("", 2u64) == ""
     assert safe_initials("🎮Pixel", 2u64) == "🎮P"
     assert safe_initials("日本語", 2u64) == "日本"
+}
+
+fn sample_picker_items() -> Vec<PickerItem> {
+    [
+        PickerItem { key: "obs.mute", label: "OBS InputMuteStateChanged", group: "OBS", detail: "Audio", keywords: "mic mute toggle", pinned: false }
+        PickerItem { key: "item.10", label: "Item 10", group: "Core", detail: "Tenth", keywords: "alpha", pinned: false }
+        PickerItem { key: "item.2", label: "Item 2", group: "core", detail: "Second", keywords: "beta", pinned: false }
+        PickerItem { key: "pin.chat", label: "Send Chat Message", group: "Chat", detail: "Outbound", keywords: "say reply", pinned: true }
+        PickerItem { key: "tts.speak", label: "Speak Text", group: "Audio", detail: "Kokoro", keywords: "voice tts", pinned: false }
+        PickerItem { key: "ungrouped", label: "Zebra Action", group: "", detail: "", keywords: "misc", pinned: false }
+    ]
+}
+
+fn draw_picker_demo(s: KitState, mut v: ui.View<KitMsg>) {
+    let items = sample_picker_items()
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("main", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug).with_pad_all(14.0)) { mut v =>
+            searchable_select_trigger(mut v, "trig_ph", "Choose a sub-action...", true, false, ui.Size { w: 280.0, h: 32.0 }, .PickerOpen)
+            searchable_select_trigger(mut v, "trig_val", "Send Chat Message", false, false, ui.Size { w: 0.0, h: 0.0 }, .PickerOpen)
+            searchable_select_trigger(mut v, "trig_dis", "Locked Trigger", false, true, ui.Size { w: 220.0, h: 32.0 }, .PickerOpen)
+            branch_section_header(mut v, "br_then", "Then", 1u64, green(), "+ Add Step", .BranchAdd("then"))
+            branch_section_header(mut v, "br_else", "Else", 0u64, amber(), "Add Step", .BranchAdd("else"))
+        }
+        searchable_picker_modal(
+            mut v, "picker", s.picker_open, "Select Sub-Action", "Filter actions...",
+            items.view_of(), s.picker_selected, s.picker_cat, s.picker_query,
+            .PickerClose,
+            { move q => .PickerQuery(q) },
+            { move c => .PickerCategory(c) },
+            { move k => .PickerPick(k) },
+        )
+    }
+}
+
+test "tc_kit compare_natural_fold sorts numbers, case, and leading zeros naturally" {
+    assert compare_natural_fold("Item 2", "Item 10") is .Less
+    assert compare_natural_fold("Item 10", "Item 2") is .Greater
+    assert compare_natural_fold("30 seconds", "120 seconds") is .Less
+    assert compare_natural_fold("alpha", "Alpha") is .Greater
+    assert compare_natural_fold("item 02", "item 2") is .Greater
+    assert compare_natural_fold("same", "same") is .Equal
+    assert compare_natural_fold("Sub-Action 1", "sub-action 2") is .Less
+    assert compare_natural_fold("a", "ab") is .Less
+    assert compare_natural_fold("ab", "a") is .Greater
+}
+
+test "tc_kit picker_item_groups deduplicates case-insensitively and sorts naturally" {
+    let items = sample_picker_items()
+    let groups = picker_item_groups(items.view_of())
+    assert groups.len() == 4u64
+    assert groups[0] == "Audio"
+    assert groups[1] == "Chat"
+    assert groups[2] == "Core"
+    assert groups[3] == "OBS"
+}
+
+test "tc_kit filter_picker_items supports category, multi-word search, and pinned-first natural order" {
+    let items = sample_picker_items()
+
+    // Empty category and empty query: pinned first, then natural fold label order
+    let all = filter_picker_items(items.view_of(), "", "")
+    assert all.len() == 6u64
+    assert all[0].key == "pin.chat"
+    assert all[1].key == "item.2"
+    assert all[2].key == "item.10"
+    assert all[3].key == "obs.mute"
+    assert all[4].key == "tts.speak"
+    assert all[5].key == "ungrouped"
+
+    // "All Categories" matches everything
+    let all_cat = filter_picker_items(items.view_of(), "All Categories", "")
+    assert all_cat.len() == 6u64
+
+    // Case-insensitive category match ("core" matches "Core" and "core")
+    let core = filter_picker_items(items.view_of(), "core", "")
+    assert core.len() == 2u64
+    assert core[0].key == "item.2"
+    assert core[1].key == "item.10"
+
+    // Multi-word search across label + keywords + detail + key
+    let obs = filter_picker_items(items.view_of(), "", "obs mute toggle")
+    assert obs.len() == 1u64
+    assert obs[0].key == "obs.mute"
+
+    // Search matching key substring
+    let tts = filter_picker_items(items.view_of(), "Audio", "tts.speak kokoro")
+    assert tts.len() == 1u64
+    assert tts[0].key == "tts.speak"
+
+    // No matches
+    let none = filter_picker_items(items.view_of(), "OBS", "nonexistent")
+    assert none.len() == 0u64
+}
+
+test "tc_kit searchable_select_trigger, searchable_picker_modal, and branch_section_header render and dispatch" {
+    let s = KitState { picker_selected: "item.2" }
+    let w = ui.Scene.open<KitMsg>(1024, 900.0, 680.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_picker_demo)
+
+    let root = ui.key("root")
+    let main_id = root.child("main")
+
+    // Trigger sizing & disabled click suppression
+    let .Some(ph_ix) = find_node_ix(w, main_id.child("trig_ph")) else { assert false; return }
+    let .Some(dis_ix) = find_node_ix(w, main_id.child("trig_dis")) else { assert false; return }
+    assert w.slab.shown.presented[ph_ix].w >= 279.0 && w.slab.shown.presented[ph_ix].h >= 31.0
+    assert w.slab.shown.presented[dis_ix].w >= 219.0
+
+    w.input_with(mut s, .Activate { id: main_id.child("trig_dis") }, draw_picker_demo, on_kit_demo)
+    assert !s.picker_open
+
+    // Enabled trigger opens modal
+    w.input_with(mut s, .Activate { id: main_id.child("trig_ph") }, draw_picker_demo, on_kit_demo)
+    assert s.picker_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_picker_demo)
+
+    // Modal is centered at 620pt wide with scrollable 340pt item list
+    let panel_id = root.child("picker").child("ctr").child("mid").child("panel")
+    let .Some(panel_ix) = find_node_ix(w, panel_id) else { assert false; return }
+    assert w.slab.shown.presented[panel_ix].w >= 619.0 && w.slab.shown.presented[panel_ix].w <= 621.0
+
+    let list_id = panel_id.child("list_wrap").child("list")
+    let .Some(list_ix) = find_node_ix(w, list_id) else { assert false; return }
+    assert w.slab.shown.presented[list_ix].h >= 339.0 && w.slab.shown.presented[list_ix].h <= 341.0
+
+    // Selected item ("item.2", sorted at index 1 after pinned "pin.chat") renders check icon
+    assert find_node_ix(w, list_id.child("item_1").child("ck")) is .Some(_)
+    assert find_node_ix(w, list_id.child("item_0").child("ck")) is .None
+
+    // Category filter chip 3 ("Core") dispatches PickerCategory("Core")
+    w.input_with(mut s, .Activate { id: panel_id.child("cats").child("r0").child("cat_3") }, draw_picker_demo, on_kit_demo)
+    assert s.picker_cat == "Core"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_picker_demo)
+
+    // Picking item_1 in filtered Core list picks "item.10" and closes modal
+    w.input_with(mut s, .Activate { id: list_id.child("item_1") }, draw_picker_demo, on_kit_demo)
+    assert s.picker_selected == "item.10" && !s.picker_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_picker_demo)
+
+    // Re-open picker via trigger and filter to 0 matches to verify empty state
+    s.picker_query = "zzz_no_match"
+    w.input_with(mut s, .Activate { id: main_id.child("trig_ph") }, draw_picker_demo, on_kit_demo)
+    assert s.picker_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_picker_demo)
+    assert find_node_ix(w, panel_id.child("empty_wrap").child("empty")) is .Some(_)
+
+    // Cancel button closes modal
+    w.input_with(mut s, .Activate { id: panel_id.child("footer").child("cancel") }, draw_picker_demo, on_kit_demo)
+    assert !s.picker_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_picker_demo)
+
+    // Branch section header buttons dispatch cleanly
+    w.input_with(mut s, .Activate { id: main_id.child("br_then").child("add") }, draw_picker_demo, on_kit_demo)
+    assert s.branch_adds == 1u64 && s.last_branch == "then"
+    w.input_with(mut s, .Activate { id: main_id.child("br_else").child("add") }, draw_picker_demo, on_kit_demo)
+    assert s.branch_adds == 2u64 && s.last_branch == "else"
+
+    // Layout caliper check: zero clip-slice or content-overflow findings
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+    for f in findings {
+        assert !(f.rule is .ClipSlice)
+        assert !(f.rule is .ContentOverflow)
+    }
+
+    w.close()
 }

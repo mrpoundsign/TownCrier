@@ -1,0 +1,1803 @@
+namespace tc_desktop
+
+// Lossless sync helpers, Go-parity Bot tab entity modals (Chat Command, Voice Command,
+// Event Trigger, Interval Timer, Execution Queue, Global/Session Variable), C# inline
+// sub-action editor, and message dispatcher for the remaining Bot Studio sub-tabs.
+
+// ---------- String / List / Formatting Helpers ----------
+
+pub fn bot_split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let tr = part.trim()
+        if (!tr.is_empty()) {
+            out.push(tr)
+        }
+    }
+    out
+}
+
+pub fn bot_join_csv(items: [str]) -> str {
+    std.text.join(items.to_vec(), ", ")
+}
+
+pub fn bot_parse_list_json(raw: str) -> Vec<str> {
+    let tr = raw.trim()
+    if (tr.is_empty()) { return [] }
+    if (tr.starts_with("[")) {
+        let parsed: Option<Vec<str>> = try {
+            .Some(std.json.decode<Vec<str>>(tr)?)
+        } catch { _ => .None }
+        if (parsed is .Some(arr)) {
+            let out: Vec<str> = []
+            for item in arr {
+                let s = item.trim()
+                if (!s.is_empty()) { out.push(s) }
+            }
+            return out
+        }
+    }
+    let out: Vec<str> = []
+    for part in tr.split(",") {
+        let s = part.trim()
+        if (!s.is_empty()) { out.push(s) }
+    }
+    out
+}
+
+pub fn bot_encode_list_json(items: [str]) -> str {
+    let cleaned: Vec<str> = []
+    for item in items {
+        let tr = item.trim()
+        if (!tr.is_empty()) { cleaned.push(tr) }
+    }
+    std.json.encode(cleaned)
+}
+
+pub fn bot_var_kind_label(kind: str) -> str {
+    match (std.text.ascii_lower_str(kind.trim())) {
+        "int" => "Whole Number (Int)"
+        "float" => "Decimal (Float)"
+        "bool" => "True / False (Bool)"
+        "list" => "List / Array"
+        _ => "Text"
+    }
+}
+
+pub fn bot_format_var_preview(kind: str, raw: str, sensitive: bool) -> str {
+    if (sensitive) {
+        if (raw.trim().is_empty()) { return "(empty)" }
+        return "••••••"
+    }
+    let k = std.text.ascii_lower_str(kind.trim())
+    if (k == "list") {
+        let items = bot_parse_list_json(raw)
+        if (items.len() == 0u64) { return "0 items" }
+        let take = std.num.min<u64>(items.len(), 3u64)
+        let prev: Vec<str> = []
+        for i in 0..take { prev.push(items[i].clone()) }
+        let sfx = if (items.len() > 3u64) { ", …" } else { "" }
+        return "${items.len()} items: ${std.text.join(prev, ", ")}${sfx}"
+    }
+    if (raw.is_empty()) { return "\"\"" }
+    "\"${raw}\""
+}
+
+pub fn bot_format_interval_label(sec: i64) -> str {
+    let s = if (sec < 1) { 1 } else { sec }
+    if (s >= 3600 && (s % 3600) == 0) {
+        let h = s / 3600
+        return if (h == 1) { "Every 1 hr" } else { "Every ${h} hr" }
+    }
+    if (s >= 60 && (s % 60) == 0) {
+        let m = s / 60
+        return "Every ${m} min"
+    }
+    "Every ${s}s"
+}
+
+pub fn bot_slugify_id(prefix: str, name: str, seq: u64) -> str {
+    let low = std.text.ascii_lower_str(name.trim())
+    let out = ""
+    let last_dash = true
+    for ch in low.chars() {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+        if (ok) {
+            out.push_char(ch)
+            last_dash = false
+        } else if (!last_dash) {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    if (out.ends_with("-")) {
+        out = out[0u64..(out.len() - 1u64)].clone()
+    }
+    if (out.is_empty()) { "${prefix}-${seq}" } else { "${prefix}-${out}-${seq}" }
+}
+
+pub fn bot_is_builtin_queue_id(id: str) -> bool {
+    let q = std.text.ascii_lower_str(id.trim())
+    q == "default" || q == "concurrent"
+}
+
+// ---------- Lossless Engine Sync Helpers ----------
+
+pub fn ensure_builtin_go_queues(mut s: DesktopState) {
+    let has_def = false
+    let has_conc = false
+    for q in s.go_queues {
+        let qid = std.text.ascii_lower_str(q.id.trim())
+        if (qid == "default") { has_def = true }
+        else if (qid == "concurrent") { has_conc = true }
+    }
+    if (!has_def) {
+        let next: Vec<tc_config.GoBotQueueDef> = [
+            tc_config.GoBotQueueDef { id: "default", name: "Default Queue", blocking: true, max_pending: 64 }
+        ]
+        for q in s.go_queues { next.push(q.clone()) }
+        s.go_queues = next
+    }
+    if (!has_conc) {
+        let next: Vec<tc_config.GoBotQueueDef> = []
+        let inserted = false
+        for q in s.go_queues {
+            next.push(q.clone())
+            if (!inserted && std.text.ascii_lower_str(q.id.trim()) == "default") {
+                next.push(tc_config.GoBotQueueDef { id: "concurrent", name: "Concurrent Queue", blocking: false, max_pending: 64 })
+                inserted = true
+            }
+        }
+        if (!inserted) {
+            next.push(tc_config.GoBotQueueDef { id: "concurrent", name: "Concurrent Queue", blocking: false, max_pending: 64 })
+        }
+        s.go_queues = next
+    }
+}
+
+pub fn sync_bot_queues_from_go(mut s: DesktopState) {
+    ensure_builtin_go_queues(mut s)
+    let out: Vec<tc_bot.BotQueueDef> = []
+    for gq in s.go_queues {
+        out.push(tc_bot.BotQueueDef {
+            id: gq.id.clone()
+            name: if (gq.name.trim().is_empty()) { gq.id.clone() } else { gq.name.clone() }
+            blocking: gq.blocking
+            max_pending: if (gq.max_pending > 0) { gq.max_pending.to_u64() } else { 64u64 }
+        })
+    }
+    s.bot_queues = out
+}
+
+pub fn sync_bot_commands_from_go(mut s: DesktopState) {
+    s.session.bot_engine.commands.clear()
+    for gc in s.go_commands {
+        let cd = if (gc.global_cooldown_sec > 0) { gc.global_cooldown_sec * 1000 } else { 0 }
+        s.session.bot_engine.register_command(tc_bot.CommandDef {
+            id: gc.id.clone()
+            trigger: gc.trigger.clone()
+            action_id: gc.action_id.clone()
+            cooldown_ms: cd
+            enabled: gc.enabled
+        })
+    }
+}
+
+pub fn sync_bot_voice_commands_from_go(mut s: DesktopState) {
+    let out: Vec<tc_stt.VoiceTrigger> = []
+    for gvc in s.go_voice_commands {
+        let mm = if (gvc.match_mode.trim().is_empty()) { "phonetic" } else { gvc.match_mode.trim() }
+        let cd = if (gvc.cooldown_sec > 0) { gvc.cooldown_sec * 1000 } else { 0 }
+        out.push(tc_stt.VoiceTrigger {
+            id: gvc.id.clone()
+            phrase: gvc.phrase.clone()
+            action_id: gvc.action_id.clone()
+            cooldown_ms: cd
+            match_mode: mm
+            ignore_wake_word: gvc.ignore_wake_word
+            enabled: gvc.enabled
+        })
+    }
+    s.session.voice_triggers = out
+}
+
+pub fn sync_bot_triggers_from_go(mut s: DesktopState) {
+    let out: Vec<PersistedTrigger> = []
+    for gt in s.go_triggers {
+        let pat = if (!gt.reward_filter.trim().is_empty()) {
+            gt.reward_filter.clone()
+        } else {
+            gt.obs_input_filter.clone()
+        }
+        out.push(PersistedTrigger {
+            id: gt.id.clone()
+            kind: if (gt.source.trim().is_empty()) { "platform_event" } else { gt.source.clone() }
+            platform: if (gt.platform.trim().is_empty()) { "all" } else { gt.platform.clone() }
+            event_type: gt.event_kind.clone()
+            pattern: pat
+            action_id: gt.action_id.clone()
+            enabled: gt.enabled
+        })
+    }
+    s.bot_triggers = out
+}
+
+pub fn sync_bot_timers_from_go(mut s: DesktopState) {
+    let out: Vec<TimerItem> = []
+    for gtm in s.go_timers {
+        let prev_ticks: u64 = 0u64
+        let prev_fired: i64 = s.now_ms
+        for old in s.timers {
+            let matched = (!gtm.id.trim().is_empty() && old.id == gtm.id)
+                || (old.id.is_empty() && old.name == gtm.name)
+            if (matched) {
+                prev_ticks = old.ticks
+                prev_fired = old.last_fired_ms
+                break
+            }
+        }
+        out.push(TimerItem {
+            id: gtm.id.clone()
+            name: gtm.name.clone()
+            action_id: gtm.action_id.clone()
+            interval_sec: if (gtm.interval_seconds > 0) { gtm.interval_seconds } else { 60 }
+            enabled: gtm.enabled
+            live_only: gtm.live_only
+            initial_delay_sec: gtm.initial_delay_seconds
+            min_chat_lines: gtm.min_chat_lines
+            reset_on_manual_run: gtm.reset_on_manual_run
+            ignore_min_gap: gtm.ignore_min_gap
+            ticks: prev_ticks
+            last_fired_ms: prev_fired
+        })
+    }
+    s.timers = out
+    sync_timer_scheduler_from_state(mut s)
+}
+
+// ---------- Go-Parity Event Trigger Specs ----------
+
+@derive(Eq, Show)
+pub struct PlatformEventSpec {
+    pub key: str = ""
+    pub label: str = ""
+    pub platforms: str = "all"
+    pub has_item_filter: bool = false
+    pub item_label: str = "Item / Reward Filter"
+    pub has_amount: bool = false
+    pub amount_unit: str = ""
+}
+
+pub fn bot_platform_event_specs() -> Vec<PlatformEventSpec> {
+    [
+        PlatformEventSpec { key: "follow", label: "Follow", platforms: "twitch,kick,tiktok" }
+        PlatformEventSpec { key: "sub", label: "Subscription / Member", platforms: "all", has_amount: true, amount_unit: "Months" }
+        PlatformEventSpec { key: "resub", label: "Resubscription", platforms: "twitch,kick", has_amount: true, amount_unit: "Months" }
+        PlatformEventSpec { key: "gift_sub", label: "Gift Subscription", platforms: "all", has_amount: true, amount_unit: "Gifts" }
+        PlatformEventSpec { key: "cheer", label: "Cheer / Bits", platforms: "twitch", has_amount: true, amount_unit: "Bits" }
+        PlatformEventSpec { key: "super_chat", label: "Super Chat", platforms: "youtube", has_amount: true, amount_unit: "USD" }
+        PlatformEventSpec { key: "super_sticker", label: "Super Sticker", platforms: "youtube", has_amount: true, amount_unit: "USD" }
+        PlatformEventSpec { key: "raid", label: "Raid", platforms: "twitch", has_amount: true, amount_unit: "Viewers" }
+        PlatformEventSpec { key: "redemption", label: "Channel Point Redemption", platforms: "twitch,kick", has_item_filter: true, item_label: "Reward Title / ID" }
+        PlatformEventSpec { key: "gift", label: "Gift / Kicks", platforms: "kick,tiktok", has_item_filter: true, item_label: "Gift Name", has_amount: true, amount_unit: "Coins / USD" }
+        PlatformEventSpec { key: "like", label: "Like Milestone", platforms: "tiktok", has_amount: true, amount_unit: "Likes" }
+        PlatformEventSpec { key: "share", label: "Stream Share", platforms: "tiktok" }
+        PlatformEventSpec { key: "first_message", label: "First Chat Message of Stream", platforms: "all" }
+        PlatformEventSpec { key: "stream_online", label: "Stream Online", platforms: "all" }
+        PlatformEventSpec { key: "stream_offline", label: "Stream Offline", platforms: "all" }
+        PlatformEventSpec { key: "hype_train_begin", label: "Hype Train Begin", platforms: "twitch" }
+        PlatformEventSpec { key: "hype_train_end", label: "Hype Train End", platforms: "twitch", has_amount: true, amount_unit: "Level" }
+        PlatformEventSpec { key: "poll_end", label: "Poll Ended", platforms: "twitch,youtube" }
+        PlatformEventSpec { key: "prediction_end", label: "Prediction Ended", platforms: "twitch" }
+    ]
+}
+
+pub fn bot_find_platform_event_spec(key: str) -> Option<PlatformEventSpec> {
+    let k = std.text.ascii_lower_str(key.trim())
+    for sp in bot_platform_event_specs() {
+        if (sp.key == k) { return .Some(sp.clone()) }
+    }
+    .None
+}
+
+pub fn bot_platform_event_label(key: str) -> str {
+    let k = std.text.ascii_lower_str(key.trim())
+    if (k.is_empty()) { return "Select event..." }
+    if (bot_find_platform_event_spec(k) is .Some(sp)) {
+        return sp.label
+    }
+    key.trim()
+}
+
+pub fn bot_platform_event_picker_items(platform: str) -> Vec<tc_kit.PickerItem> {
+    let p = std.text.ascii_lower_str(platform.trim())
+    let out: Vec<tc_kit.PickerItem> = []
+    for sp in bot_platform_event_specs() {
+        let ok = p.is_empty() || p == "all" || sp.platforms == "all" || sp.platforms.contains(p)
+        if (!ok) { continue }
+        let det = if (sp.has_amount) { "Amount: ${sp.amount_unit}" } else if (sp.has_item_filter) { "Filterable" } else { "" }
+        out.push(tc_kit.PickerItem {
+            key: sp.key.clone()
+            label: sp.label.clone()
+            group: if (sp.platforms == "all") { "All Platforms" } else { tc_kit.platform_label(p) }
+            detail: det
+            keywords: "${sp.label} ${sp.key} ${sp.platforms}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_obs_event_presets() -> Vec<BotOpt> {
+    [
+        BotOpt { key: "CurrentProgramSceneChanged", label: "Program Scene Changed" }
+        BotOpt { key: "CurrentPreviewSceneChanged", label: "Preview Scene Changed" }
+        BotOpt { key: "InputMuteStateChanged", label: "Audio Input Mute Changed" }
+        BotOpt { key: "StreamStateChanged", label: "Stream State Changed" }
+        BotOpt { key: "RecordStateChanged", label: "Record State Changed" }
+        BotOpt { key: "Connected", label: "OBS Connected" }
+        BotOpt { key: "scene_changed", label: "Scene Changed (Legacy Alias)" }
+        BotOpt { key: "custom", label: "Custom OBS Event..." }
+    ]
+}
+
+pub fn bot_obs_event_label(key: str) -> str {
+    let k = key.trim()
+    if (k.is_empty()) { return "Select OBS event..." }
+    for o in bot_obs_event_presets() {
+        if (std.text.eq_ignore_ascii_case(o.key, k)) {
+            return o.label.clone()
+        }
+    }
+    "Custom: ${k}"
+}
+
+pub fn bot_obs_event_picker_items() -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    for o in bot_obs_event_presets() {
+        out.push(tc_kit.PickerItem {
+            key: o.key.clone()
+            label: o.label.clone()
+            group: "OBS Studio Events"
+            detail: if (o.key == "custom") { "" } else { o.key.clone() }
+            keywords: "${o.label} ${o.key}"
+            pinned: false
+        })
+    }
+    out
+}
+
+pub fn bot_plugin_trigger_picker_items(s: DesktopState) -> Vec<tc_kit.PickerItem> {
+    let out: Vec<tc_kit.PickerItem> = []
+    for k in s.plugin_manifest_meta.keys_view() {
+        if (s.plugin_manifest_meta.get_view(k) is .Some(mm)) {
+            let pname = if (!mm.name.trim().is_empty()) { mm.name.trim() } else { mm.uuid.clone() }
+            for tr in mm.triggers {
+                let tid = "${mm.uuid}:${tr.id}"
+                let tlbl = if (!tr.name.trim().is_empty()) { tr.name.trim() } else { tr.id.clone() }
+                out.push(tc_kit.PickerItem {
+                    key: tid
+                    label: tlbl.clone()
+                    group: pname.clone()
+                    detail: tr.description.clone()
+                    keywords: "${pname} ${tlbl} ${tr.id} ${tr.description}"
+                    pinned: false
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn bot_trigger_source_label(src: str) -> str {
+    match (std.text.ascii_lower_str(src.trim())) {
+        "obs_event" => "OBS Studio Event"
+        "plugin_trigger" => "Plugin Trigger"
+        _ => "Platform Event"
+    }
+}
+
+pub fn bot_match_mode_label(mm: str) -> str {
+    match (std.text.ascii_lower_str(mm.trim())) {
+        "exact" => "Exact"
+        "regex" => "Regex"
+        "contains" => "Contains"
+        "phonetic" => "Phonetic"
+        _ => "Prefix"
+    }
+}
+
+// ---------- C# Inline Sub-Action Editor Helpers ----------
+
+pub fn is_csharp_sub_action(sa: tc_config.GoBotSubActionDef) -> bool {
+    let k = std.text.ascii_lower_str(sa.kind.trim())
+    if (k != "plugin_action") { return false }
+    let aid = std.text.ascii_lower_str(sa.plugin_action_id.trim())
+    aid == "run_csharp_script" || aid == "run_csharp_method"
+}
+
+pub fn default_csharp_template_lines() -> Vec<str> {
+    [
+        "public class CPHInline"
+        "{"
+        "    public bool Execute()"
+        "    {"
+        "        return true;"
+        "    }"
+        "}"
+    ]
+}
+
+pub fn split_csharp_lines(code: str) -> Vec<str> {
+    let norm = code.replace("\r\n", "\n")
+    if (norm.trim().is_empty()) {
+        return default_csharp_template_lines()
+    }
+    let out: Vec<str> = []
+    for line in norm.split("\n") {
+        out.push(line.clone())
+    }
+    if (out.len() == 0u64) { return default_csharp_template_lines() }
+    out
+}
+
+pub fn hydrate_csharp_step_editor(mut s: DesktopState, sa: tc_config.GoBotSubActionDef) {
+    s.step_csharp_compile_status = ""
+    if (!is_csharp_sub_action(sa)) {
+        s.step_csharp_script_id = ""
+        s.step_csharp_name = ""
+        s.step_csharp_method = ""
+        s.step_csharp_save_var = ""
+        s.step_csharp_refs_text = ""
+        s.step_csharp_lines = []
+        return
+    }
+    let sid = (sa.params.lookup("script_id") ?? "").trim()
+    let found_code = ""
+    let found_name = ""
+    let found_refs: Vec<str> = []
+    if (!sid.is_empty()) {
+        for sc in s.csharp_scripts {
+            if (sc.id == sid) {
+                found_code = sc.code.clone()
+                found_name = sc.sub_action_name.clone()
+                found_refs = sc.references.clone()
+                break
+            }
+        }
+    }
+    let param_name = (sa.params.lookup("script_name") ?? "").trim()
+    let param_code = sa.params.lookup("code") ?? ""
+    s.step_csharp_script_id = sid
+    s.step_csharp_name = if (!param_name.is_empty()) {
+        param_name
+    } else if (!found_name.is_empty()) {
+        found_name
+    } else {
+        "C# Script"
+    }
+    s.step_csharp_method = sa.params.lookup("method") ?? ""
+    s.step_csharp_save_var = sa.params.lookup("save_result_var") ?? ""
+    s.step_csharp_refs_text = bot_join_csv(found_refs.view_of())
+    let eff_code = if (!found_code.trim().is_empty()) { found_code } else { param_code }
+    s.step_csharp_lines = split_csharp_lines(eff_code)
+}
+
+pub fn save_csharp_step_editor(mut s: DesktopState, mut sa: tc_config.GoBotSubActionDef, action_idx: u64) {
+    let sid = s.step_csharp_script_id.trim()
+    if (sid.is_empty()) {
+        s.seq += 1u64
+        sid = "cs-${s.seq}"
+        s.step_csharp_script_id = sid.clone()
+    }
+    let nm = s.step_csharp_name.trim()
+    if (nm.is_empty()) { nm = "C# Script" }
+    let code = std.text.join(s.step_csharp_lines.clone(), "\n")
+    let refs = bot_split_csv(s.step_csharp_refs_text)
+    let act_id = if (action_idx < s.actions.len()) { s.actions[action_idx].id.clone() } else { "" }
+    let act_nm = if (action_idx < s.actions.len()) { s.actions[action_idx].name.clone() } else { "" }
+
+    sa.params.insert("script_id", sid.clone())
+    sa.params.insert("script_name", nm.clone())
+    if (std.text.ascii_lower_str(sa.plugin_action_id.trim()) == "run_csharp_method") {
+        let m = s.step_csharp_method.trim()
+        if (!m.is_empty()) { sa.params.insert("method", m) } else { let _ = sa.params.remove("method") }
+    }
+    let sv = s.step_csharp_save_var.trim()
+    if (!sv.is_empty()) { sa.params.insert("save_result_var", sv) } else { let _ = sa.params.remove("save_result_var") }
+    // Keep inline code out of params when stored in csharp_scripts so config.json stays compact & lossless
+    let _ = sa.params.remove("code")
+
+    let updated = false
+    for i in 0..s.csharp_scripts.len() {
+        if (s.csharp_scripts[i].id == sid) {
+            s.csharp_scripts[i].sub_action_name = nm.clone()
+            s.csharp_scripts[i].code = code.clone()
+            s.csharp_scripts[i].references = refs.clone()
+            if (!act_id.is_empty()) { s.csharp_scripts[i].action_id = act_id.clone() }
+            if (!act_nm.is_empty()) { s.csharp_scripts[i].action_name = act_nm.clone() }
+            updated = true
+            break
+        }
+    }
+    if (!updated) {
+        s.csharp_scripts.push(tc_compat_streamerbot.ImportedCSharpScript {
+            id: sid
+            action_id: act_id
+            action_name: act_nm
+            sub_action_name: nm
+            code: code
+            references: refs
+        })
+    }
+    s.go_bot_tabs_dirty = true
+    s.go_bot_dirty = true
+}
+
+fn draw_csharp_line_row(mut v: ui.View<DesktopMsg>, idx: u64, line_text: str) {
+    let ln_st = tc_kit.st_mono_muted(mut v)
+    let code_in_st = v.style(ui.Style {
+        bg: .Some(tc_kit.canvas())
+        border_w: 1.0
+        border: .Some(tc_kit.border_subtle())
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.5)
+        color: .Some(tc_kit.white())
+        font: tc_kit.font_mono()
+    })
+    v.row("csl_${idx}", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("ln_w", ui.Box.row(0.0).with_w(.Fixed { pt: 30.0 }).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("ln", "${idx + 1u64}", ln_st)
+        }
+        v.row("in_w", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(code_in_st)) { mut v =>
+            v.field("f", "", line_text, ui.FieldSpec { h: .Fixed { pt: 24.0 } }) { move t =>
+                .SetStepCSharpLine { idx: idx, text: t }
+            }
+        }
+        tc_kit.btn(mut v, "add", "", .Ghost, .Some(.Plus), false, .AddStepCSharpLine(.Some(idx)))
+        tc_kit.btn(mut v, "del", "", .Ghost, .Some(.X), false, .RemoveStepCSharpLine(idx))
+    }
+}
+
+pub fn draw_csharp_step_editor_section(
+    s: DesktopState,
+    draft: tc_config.GoBotSubActionDef,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let muted_st = tc_kit.st_muted(mut v)
+    let accent_st = tc_kit.st_accent(mut v)
+    let is_method = std.text.ascii_lower_str(draft.plugin_action_id.trim()) == "run_csharp_method"
+    let step_badge = if (is_method) { "Execute C# Method (99998)" } else { "Execute C# Script (99999)" }
+    let pair_sel = "${draft.plugin_uuid.trim()}|${draft.plugin_action_id.trim()}"
+
+    v.row("cs_hdr_b", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        tc_kit.badge(mut v, "cs_kind_b", step_badge, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
+        v.space()
+        tc_kit.btn(mut v, "cs_chg", "Change Action...", .Ghost, .Some(.ChevronDown), false, .OpenBotPicker {
+            purpose: "plugin_action"
+            title: "Pick Plugin Action"
+            placeholder: "Search across all plugins..."
+            selected_key: pair_sel
+        })
+    }
+    form_row(mut v, "cs_nm", "Script Name") { mut v =>
+        tc_kit.text_input(mut v, "in", "Script display name", s.step_csharp_name, .Fill) { move t => .SetStepCSharpName(t) }
+    }
+    if (is_method) {
+        form_row(mut v, "cs_meth", "Entry Method") { mut v =>
+            tc_kit.text_input(mut v, "in", "e.g. Execute or SendMessageToPlatform", s.step_csharp_method, .Fill) { move t => .SetStepCSharpMethod(t) }
+        }
+    }
+    form_row(mut v, "cs_sv", "Save Result Var") { mut v =>
+        tc_kit.text_input(mut v, "in", "Optional variable name", s.step_csharp_save_var, .Fill) { move t => .SetStepCSharpSaveVar(t) }
+    }
+    form_row(mut v, "cs_refs", "Assembly Refs") { mut v =>
+        tc_kit.text_input(mut v, "in", "Optional .dll names, comma-separated", s.step_csharp_refs_text, .Fill) { move t => .SetStepCSharpRefsText(t) }
+    }
+    tc_kit.divider(mut v, "cs_src_div")
+    v.row("cs_src_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.text("lbl", "C# Source (${s.step_csharp_lines.len()} line(s))", tc_kit.st_h2(mut v))
+        v.space()
+        tc_kit.btn(mut v, "add_ln", "Line", .Secondary, .Some(.Plus), false, .AddStepCSharpLine(.None))
+        tc_kit.btn(mut v, "cpy", "Copy Code", .Secondary, .Some(.Copy), false, .CopyStepCSharpCode)
+        tc_kit.btn(mut v, "cmp", "Verify Compile", .Secondary, .Some(.Check), false, .VerifyCompileStepCSharp)
+    }
+    let well_st = v.style(ui.Style {
+        bg: .Some(tc_kit.inset())
+        border_w: 1.0
+        border: .Some(tc_kit.border_strong())
+        radius: 6.0
+        pad: ui.Insets.all(8.0)
+    })
+    v.scroll("cs_lines_sc", ui.Box.col(3.0).with_w(.Fill).with_h(.Fixed { pt: 220.0 }).with_style(well_st)) { mut v =>
+        for i in 0..s.step_csharp_lines.len() {
+            draw_csharp_line_row(mut v, i, s.step_csharp_lines[i])
+        }
+    }
+    if (!s.step_csharp_compile_status.trim().is_empty()) {
+        v.text("cs_cmp_st", s.step_csharp_compile_status, accent_st)
+    } else {
+        v.text("cs_hint", "Full source is saved with the script and executed via the optional .NET 8 Roslyn sidecar.", muted_st)
+    }
+}
+
+// ---------- Bot Tab Entity Message Dispatcher ----------
+
+fn draft_cmd_with_name(d: tc_config.GoBotCommandDef, v: str) -> tc_config.GoBotCommandDef { let n = d.clone(); n.name = v.clone(); n }
+fn draft_cmd_with_group(d: tc_config.GoBotCommandDef, v: str) -> tc_config.GoBotCommandDef { let n = d.clone(); n.group = v.clone(); n }
+fn draft_cmd_with_trigger(d: tc_config.GoBotCommandDef, v: str) -> tc_config.GoBotCommandDef { let n = d.clone(); n.trigger = v.clone(); n }
+fn draft_cmd_with_gcd(d: tc_config.GoBotCommandDef, v: str) -> tc_config.GoBotCommandDef { let n = d.clone(); n.global_cooldown_sec = std.num.max<i64>(0, std.num.parse_i64(v.trim()) ?? 0); n }
+fn draft_cmd_with_ucd(d: tc_config.GoBotCommandDef, v: str) -> tc_config.GoBotCommandDef { let n = d.clone(); n.user_cooldown_sec = std.num.max<i64>(0, std.num.parse_i64(v.trim()) ?? 0); n }
+
+fn draft_vcmd_with_name(d: tc_config.GoBotVoiceCommandDef, v: str) -> tc_config.GoBotVoiceCommandDef { let n = d.clone(); n.name = v.clone(); n }
+fn draft_vcmd_with_group(d: tc_config.GoBotVoiceCommandDef, v: str) -> tc_config.GoBotVoiceCommandDef { let n = d.clone(); n.group = v.clone(); n }
+fn draft_vcmd_with_phrase(d: tc_config.GoBotVoiceCommandDef, v: str) -> tc_config.GoBotVoiceCommandDef { let n = d.clone(); n.phrase = v.clone(); n }
+fn draft_vcmd_with_cd(d: tc_config.GoBotVoiceCommandDef, v: str) -> tc_config.GoBotVoiceCommandDef { let n = d.clone(); n.cooldown_sec = std.num.max<i64>(0, std.num.parse_i64(v.trim()) ?? 0); n }
+
+fn draft_trig_with_name(d: tc_config.GoBotTriggerDef, v: str) -> tc_config.GoBotTriggerDef { let n = d.clone(); n.name = v.clone(); n }
+fn draft_trig_with_group(d: tc_config.GoBotTriggerDef, v: str) -> tc_config.GoBotTriggerDef { let n = d.clone(); n.group = v.clone(); n }
+fn draft_trig_with_event(d: tc_config.GoBotTriggerDef, v: str) -> tc_config.GoBotTriggerDef { let n = d.clone(); n.event_kind = v.clone(); n }
+fn draft_trig_with_reward(d: tc_config.GoBotTriggerDef, v: str) -> tc_config.GoBotTriggerDef { let n = d.clone(); n.reward_filter = v.clone(); n }
+fn draft_trig_with_obs_inp(d: tc_config.GoBotTriggerDef, v: str) -> tc_config.GoBotTriggerDef { let n = d.clone(); n.obs_input_filter = v.clone(); n }
+fn draft_trig_with_gcd(d: tc_config.GoBotTriggerDef, v: str) -> tc_config.GoBotTriggerDef { let n = d.clone(); n.cooldown_sec = std.num.max<i64>(0, std.num.parse_i64(v.trim()) ?? 0); n }
+fn draft_trig_with_ucd(d: tc_config.GoBotTriggerDef, v: str) -> tc_config.GoBotTriggerDef { let n = d.clone(); n.user_cooldown_sec = std.num.max<i64>(0, std.num.parse_i64(v.trim()) ?? 0); n }
+
+fn draft_tm_with_name(d: tc_config.GoBotTimerDef, v: str) -> tc_config.GoBotTimerDef { let n = d.clone(); n.name = v.clone(); n }
+fn draft_tm_with_group(d: tc_config.GoBotTimerDef, v: str) -> tc_config.GoBotTimerDef { let n = d.clone(); n.group = v.clone(); n }
+fn draft_tm_with_interval(d: tc_config.GoBotTimerDef, v: str) -> tc_config.GoBotTimerDef { let n = d.clone(); n.interval_seconds = std.num.max<i64>(1, std.num.parse_i64(v.trim()) ?? 60); n }
+fn draft_tm_with_delay(d: tc_config.GoBotTimerDef, v: str) -> tc_config.GoBotTimerDef { let n = d.clone(); n.initial_delay_seconds = std.num.max<i64>(0, std.num.parse_i64(v.trim()) ?? 0); n }
+fn draft_tm_with_lines(d: tc_config.GoBotTimerDef, v: str) -> tc_config.GoBotTimerDef { let n = d.clone(); n.min_chat_lines = std.num.max<i64>(0, std.num.parse_i64(v.trim()) ?? 0); n }
+
+fn draft_q_with_name(d: tc_config.GoBotQueueDef, v: str) -> tc_config.GoBotQueueDef { let n = d.clone(); n.name = v.clone(); n }
+fn draft_var_with_name(d: tc_config.GoBotVariableDef, v: str) -> tc_config.GoBotVariableDef { let n = d.clone(); n.name = v.clone(); n }
+fn draft_var_with_group(d: tc_config.GoBotVariableDef, v: str) -> tc_config.GoBotVariableDef { let n = d.clone(); n.group = v.clone(); n }
+fn draft_var_with_def(d: tc_config.GoBotVariableDef, v: str) -> tc_config.GoBotVariableDef { let n = d.clone(); n.default_value = v.clone(); n }
+
+fn remove_u64_str_item(list: [str], idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if (i != idx) { out.push(list[i].clone()) }
+    }
+    out
+}
+
+pub fn apply_bot_tabs_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool {
+    match (move msg) {
+        // ---- Chat Commands ----
+        .OpenCmdEditorModal(idx_opt) => {
+            s.cmd_editor_open = true
+            s.cmd_editor_idx = idx_opt
+            if (idx_opt is .Some(ci) && ci < s.go_commands.len()) {
+                let d = s.go_commands[ci].clone()
+                s.cmd_editor_aliases_text = bot_join_csv(d.aliases.view_of())
+                s.cmd_editor_roles_text = bot_join_csv(d.allowed_roles.view_of())
+                s.cmd_editor_groups_text = bot_join_csv(d.allowed_groups.view_of())
+                s.cmd_editor_platforms_text = bot_join_csv(d.platforms.view_of())
+                s.cmd_editor_draft = d
+            } else {
+                let def_aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
+                s.cmd_editor_draft = tc_config.GoBotCommandDef {
+                    id: ""
+                    name: ""
+                    enabled: true
+                    trigger: "!"
+                    match_mode: "prefix"
+                    global_cooldown_sec: 5
+                    action_id: def_aid
+                }
+                s.cmd_editor_aliases_text = ""
+                s.cmd_editor_roles_text = ""
+                s.cmd_editor_groups_text = ""
+                s.cmd_editor_platforms_text = ""
+            }
+            true
+        }
+        .CloseCmdEditorModal => { s.cmd_editor_open = false; s.cmd_editor_idx = .None; true }
+        .SetCmdEditorDraft(d) => { s.cmd_editor_draft = d; true }
+        .SetCmdEditorAliasesText(t) => { s.cmd_editor_aliases_text = t; true }
+        .SetCmdEditorRolesText(t) => { s.cmd_editor_roles_text = t; true }
+        .SetCmdEditorGroupsText(t) => { s.cmd_editor_groups_text = t; true }
+        .SetCmdEditorPlatformsText(t) => { s.cmd_editor_platforms_text = t; true }
+        .SaveCmdEditorModal => {
+            let d = s.cmd_editor_draft.clone()
+            d.trigger = d.trigger.trim()
+            if (d.trigger.is_empty()) {
+                toast(mut s, "Command trigger is required (e.g. !so).", true)
+                return true
+            }
+            if (d.action_id.trim().is_empty()) {
+                toast(mut s, "Pick a target Action for this command.", true)
+                return true
+            }
+            if (d.name.trim().is_empty()) { d.name = d.trigger.clone() }
+            if (d.match_mode.trim().is_empty()) { d.match_mode = "prefix" }
+            d.aliases = bot_split_csv(s.cmd_editor_aliases_text)
+            d.allowed_roles = bot_split_csv(s.cmd_editor_roles_text)
+            d.allowed_groups = bot_split_csv(s.cmd_editor_groups_text)
+            d.platforms = bot_split_csv(s.cmd_editor_platforms_text)
+            if (d.id.trim().is_empty()) {
+                s.seq += 1u64
+                d.id = bot_slugify_id("cmd", d.trigger, s.seq)
+            }
+            if (s.cmd_editor_idx is .Some(ci) && ci < s.go_commands.len()) {
+                s.go_commands[ci] = d.clone()
+            } else {
+                s.go_commands.push(d.clone())
+            }
+            sync_bot_commands_from_go(mut s)
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
+            s.cmd_editor_open = false
+            s.cmd_editor_idx = .None
+            mark_dirty(mut s)
+            toast(mut s, "Saved command ${d.trigger}.", false)
+            true
+        }
+        .ToggleCommandEnabled(ci) => {
+            if (ci < s.go_commands.len()) {
+                s.go_commands[ci].enabled = !s.go_commands[ci].enabled
+                sync_bot_commands_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+
+        // ---- Voice Commands ----
+        .OpenVoiceCmdEditorModal(idx_opt) => {
+            s.vcmd_editor_open = true
+            s.vcmd_editor_idx = idx_opt
+            if (idx_opt is .Some(vi) && vi < s.go_voice_commands.len()) {
+                s.vcmd_editor_draft = s.go_voice_commands[vi].clone()
+            } else {
+                let def_aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
+                s.vcmd_editor_draft = tc_config.GoBotVoiceCommandDef {
+                    id: ""
+                    name: ""
+                    enabled: true
+                    phrase: ""
+                    match_mode: "phonetic"
+                    cooldown_sec: 5
+                    action_id: def_aid
+                }
+            }
+            true
+        }
+        .CloseVoiceCmdEditorModal => { s.vcmd_editor_open = false; s.vcmd_editor_idx = .None; true }
+        .SetVoiceCmdEditorDraft(d) => { s.vcmd_editor_draft = d; true }
+        .SaveVoiceCmdEditorModal => {
+            let d = s.vcmd_editor_draft.clone()
+            d.phrase = d.phrase.trim()
+            if (d.phrase.is_empty()) {
+                toast(mut s, "Spoken phrase is required.", true)
+                return true
+            }
+            if (d.action_id.trim().is_empty()) {
+                toast(mut s, "Pick a target Action for this voice command.", true)
+                return true
+            }
+            if (d.name.trim().is_empty()) { d.name = d.phrase.clone() }
+            if (d.match_mode.trim().is_empty()) { d.match_mode = "phonetic" }
+            if (d.id.trim().is_empty()) {
+                s.seq += 1u64
+                d.id = bot_slugify_id("vc", d.phrase, s.seq)
+            }
+            if (s.vcmd_editor_idx is .Some(vi) && vi < s.go_voice_commands.len()) {
+                s.go_voice_commands[vi] = d.clone()
+            } else {
+                s.go_voice_commands.push(d.clone())
+            }
+            sync_bot_voice_commands_from_go(mut s)
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
+            s.vcmd_editor_open = false
+            s.vcmd_editor_idx = .None
+            mark_dirty(mut s)
+            toast(mut s, "Saved voice command '${d.name}'.", false)
+            true
+        }
+        .ToggleVoiceCommandEnabled(vi) => {
+            if (vi < s.go_voice_commands.len()) {
+                s.go_voice_commands[vi].enabled = !s.go_voice_commands[vi].enabled
+                sync_bot_voice_commands_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+            }
+            true
+        }
+
+        // ---- Event Triggers ----
+        .OpenTriggerEditorModal(idx_opt) => {
+            s.trig_editor_open = true
+            s.trig_editor_idx = idx_opt
+            if (idx_opt is .Some(ti) && ti < s.go_triggers.len()) {
+                let d = s.go_triggers[ti].clone()
+                if (d.source.trim().is_empty()) { d.source = "platform_event" }
+                s.trig_editor_min_text = if (d.min_amount > 0.0) { "${d.min_amount}" } else { "" }
+                s.trig_editor_max_text = if (d.max_amount > 0.0) { "${d.max_amount}" } else { "" }
+                s.trig_editor_draft = d
+            } else {
+                let def_aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
+                s.trig_editor_draft = tc_config.GoBotTriggerDef {
+                    id: ""
+                    name: ""
+                    enabled: true
+                    source: "platform_event"
+                    event_kind: "sub"
+                    platform: ""
+                    item_filter_mode: "contains"
+                    action_id: def_aid
+                }
+                s.trig_editor_min_text = ""
+                s.trig_editor_max_text = ""
+            }
+            true
+        }
+        .CloseTriggerEditorModal => { s.trig_editor_open = false; s.trig_editor_idx = .None; true }
+        .SetTriggerEditorDraft(d) => { s.trig_editor_draft = d; true }
+        .SetTriggerEditorMinText(t) => { s.trig_editor_min_text = t; true }
+        .SetTriggerEditorMaxText(t) => { s.trig_editor_max_text = t; true }
+        .SaveTriggerEditorModal => {
+            let d = s.trig_editor_draft.clone()
+            if (d.action_id.trim().is_empty()) {
+                toast(mut s, "Pick a target Action for this trigger.", true)
+                return true
+            }
+            if (d.source.trim().is_empty()) { d.source = "platform_event" }
+            if (d.event_kind.trim().is_empty()) {
+                toast(mut s, "Select or enter an event for this trigger.", true)
+                return true
+            }
+            d.min_amount = parse_opt_f64(s.trig_editor_min_text) ?? 0.0
+            d.max_amount = parse_opt_f64(s.trig_editor_max_text) ?? 0.0
+            if (d.name.trim().is_empty()) {
+                d.name = if (d.source == "obs_event") { bot_obs_event_label(d.event_kind) } else { bot_platform_event_label(d.event_kind) }
+            }
+            if (d.id.trim().is_empty()) {
+                s.seq += 1u64
+                d.id = bot_slugify_id("trig", d.name, s.seq)
+            }
+            if (s.trig_editor_idx is .Some(ti) && ti < s.go_triggers.len()) {
+                s.go_triggers[ti] = d.clone()
+            } else {
+                s.go_triggers.push(d.clone())
+            }
+            sync_bot_triggers_from_go(mut s)
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
+            s.trig_editor_open = false
+            s.trig_editor_idx = .None
+            mark_dirty(mut s)
+            toast(mut s, "Saved trigger '${d.name}'.", false)
+            true
+        }
+        .TestBotTrigger(ti) => {
+            if (ti < s.go_triggers.len()) {
+                let tr = s.go_triggers[ti].clone()
+                if (bot_action_index_by_id(s, tr.action_id) is .Some(ai)) {
+                    s.selected_action_idx = ai
+                    let tmp_cmds = ui.Cmds.new<DesktopMsg>()
+                    apply_msg(mut s, .RunBotTest, mut tmp_cmds)
+                    toast(mut s, "Tested trigger '${tr.name}'.", false)
+                } else {
+                    toast(mut s, "Trigger '${tr.name}' points to a missing action.", true)
+                }
+            }
+            true
+        }
+
+        // ---- Interval Timers ----
+        .OpenTimerEditorModal(idx_opt) => {
+            s.timer_editor_open = true
+            s.timer_editor_idx = idx_opt
+            if (idx_opt is .Some(ti) && ti < s.go_timers.len()) {
+                s.timer_editor_draft = s.go_timers[ti].clone()
+            } else {
+                let def_aid = if (s.selected_action_idx < s.actions.len()) { s.actions[s.selected_action_idx].id.clone() } else { "" }
+                s.timer_editor_draft = tc_config.GoBotTimerDef {
+                    id: ""
+                    name: ""
+                    enabled: true
+                    interval_seconds: 900
+                    initial_delay_seconds: 0
+                    live_only: true
+                    min_chat_lines: 0
+                    action_id: def_aid
+                }
+            }
+            true
+        }
+        .CloseTimerEditorModal => { s.timer_editor_open = false; s.timer_editor_idx = .None; true }
+        .SetTimerEditorDraft(d) => { s.timer_editor_draft = d; true }
+        .SaveTimerEditorModal => {
+            let d = s.timer_editor_draft.clone()
+            d.name = d.name.trim()
+            if (d.name.is_empty()) {
+                toast(mut s, "Timer name is required.", true)
+                return true
+            }
+            if (d.interval_seconds < 1) { d.interval_seconds = 60 }
+            if (d.initial_delay_seconds < 0) { d.initial_delay_seconds = 0 }
+            if (d.min_chat_lines < 0) { d.min_chat_lines = 0 }
+            if (d.id.trim().is_empty()) {
+                s.seq += 1u64
+                d.id = bot_slugify_id("tm", d.name, s.seq)
+            }
+            if (s.timer_editor_idx is .Some(ti) && ti < s.go_timers.len()) {
+                s.go_timers[ti] = d.clone()
+            } else {
+                s.go_timers.push(d.clone())
+            }
+            sync_bot_timers_from_go(mut s)
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
+            s.timer_editor_open = false
+            s.timer_editor_idx = .None
+            mark_dirty(mut s)
+            toast(mut s, "Saved timer '${d.name}'.", false)
+            true
+        }
+        .SetTimerMinGapInput(t) => { s.timer_min_gap_input = t; true }
+        .ApplyTimerMinGap => {
+            let v = std.num.max<i64>(0, std.num.parse_i64(s.timer_min_gap_input.trim()) ?? 0)
+            s.bot_timer_min_gap_sec = v
+            s.timer_min_gap_input = "${v}"
+            sync_timer_scheduler_from_state(mut s)
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
+            mark_dirty(mut s)
+            toast(mut s, "Timer min gap set to ${v}s.", false)
+            true
+        }
+
+        // ---- Execution Queues ----
+        .OpenQueueEditorModal(idx_opt) => {
+            ensure_builtin_go_queues(mut s)
+            s.queue_editor_open = true
+            s.queue_editor_idx = idx_opt
+            if (idx_opt is .Some(qi) && qi < s.go_queues.len()) {
+                let d = s.go_queues[qi].clone()
+                s.queue_editor_max_text = if (d.max_pending > 0) { "${d.max_pending}" } else { "64" }
+                s.queue_editor_draft = d
+            } else {
+                s.queue_editor_draft = tc_config.GoBotQueueDef { id: "", name: "", blocking: true, max_pending: 64 }
+                s.queue_editor_max_text = "64"
+            }
+            true
+        }
+        .CloseQueueEditorModal => { s.queue_editor_open = false; s.queue_editor_idx = .None; true }
+        .SetQueueEditorDraft(d) => { s.queue_editor_draft = d; true }
+        .SetQueueEditorMaxText(t) => { s.queue_editor_max_text = t; true }
+        .SaveQueueEditorModal => {
+            let d = s.queue_editor_draft.clone()
+            d.name = d.name.trim()
+            if (d.name.is_empty()) {
+                toast(mut s, "Queue display name is required.", true)
+                return true
+            }
+            d.max_pending = std.num.clamp<i64>(std.num.parse_i64(s.queue_editor_max_text.trim()) ?? 64, 1, 1024)
+            if (d.id.trim().is_empty()) {
+                s.seq += 1u64
+                d.id = bot_slugify_id("q", d.name, s.seq)
+            }
+            if (s.queue_editor_idx is .Some(qi) && qi < s.go_queues.len()) {
+                s.go_queues[qi] = d.clone()
+            } else {
+                s.go_queues.push(d.clone())
+            }
+            sync_bot_queues_from_go(mut s)
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
+            s.queue_editor_open = false
+            s.queue_editor_idx = .None
+            mark_dirty(mut s)
+            toast(mut s, "Saved queue '${d.name}'.", false)
+            true
+        }
+        .DeleteBotQueue(qi) => {
+            if (qi < s.go_queues.len()) {
+                let qid = s.go_queues[qi].id.clone()
+                if (bot_is_builtin_queue_id(qid)) {
+                    toast(mut s, "Built-in queues cannot be deleted.", true)
+                    return true
+                }
+                let qnm = s.go_queues[qi].name.clone()
+                let kept: Vec<tc_config.GoBotQueueDef> = []
+                for i in 0..s.go_queues.len() {
+                    if (i != qi) { kept.push(s.go_queues[i].clone()) }
+                }
+                s.go_queues = kept
+                sync_bot_queues_from_go(mut s)
+                s.go_bot_tabs_dirty = true
+                s.go_bot_dirty = true
+                mark_dirty(mut s)
+                toast(mut s, "Deleted queue '${qnm}'.", false)
+            }
+            true
+        }
+
+        // ---- Variables (Global & Session) ----
+        .SetBotVarsScopeFilter(idx) => { s.bot_vars_scope_filter = idx; true }
+        .SetBotVarsSearch(q) => { s.bot_vars_search = q; true }
+        .OpenNewVarEditorModal => {
+            s.var_editor_open = true
+            s.var_editor_is_new = true
+            s.var_editor_orig_name = ""
+            s.var_editor_orig_scope = "global"
+            s.var_editor_draft = tc_config.GoBotVariableDef {
+                name: "", group: "", scope: "global", kind: "string", default_value: "", sensitive: false
+            }
+            s.var_editor_current_val = ""
+            s.var_editor_cur_list_items = []
+            s.var_editor_def_list_items = []
+            s.var_editor_new_cur_item = ""
+            s.var_editor_new_def_item = ""
+            true
+        }
+        .OpenVarEditorModal { name, scope } => {
+            let clean_nm = name.trim()
+            let clean_sc = if (std.text.ascii_lower_str(scope.trim()) == "session") { "session" } else { "global" }
+            let found_opt: Option<tc_config.GoBotVariableDef> = .None
+            for gv in s.go_variables {
+                let gsc = if (std.text.ascii_lower_str(gv.scope.trim()) == "session") { "session" } else { "global" }
+                if (gv.name.trim() == clean_nm && gsc == clean_sc) {
+                    found_opt = .Some(gv.clone())
+                    break
+                }
+            }
+            let draft = match (found_opt) {
+                .Some(fv) => {
+                    let cp = fv.clone()
+                    cp.scope = clean_sc.clone()
+                    if (cp.kind.trim().is_empty()) { cp.kind = "string" }
+                    cp
+                }
+                .None => tc_config.GoBotVariableDef {
+                    name: clean_nm.clone(), group: "", scope: clean_sc.clone(), kind: "string", default_value: "", sensitive: false
+                }
+            }
+            let cur_val = if (clean_sc == "session") {
+                s.session.bot_engine.session_vars.lookup(clean_nm) ?? draft.default_value.clone()
+            } else {
+                s.session.bot_engine.global_vars.lookup(clean_nm) ?? draft.default_value.clone()
+            }
+            s.var_editor_open = true
+            s.var_editor_is_new = false
+            s.var_editor_orig_name = clean_nm
+            s.var_editor_orig_scope = clean_sc
+            s.var_editor_current_val = cur_val.clone()
+            s.var_editor_cur_list_items = bot_parse_list_json(cur_val)
+            s.var_editor_def_list_items = bot_parse_list_json(draft.default_value)
+            s.var_editor_new_cur_item = ""
+            s.var_editor_new_def_item = ""
+            s.var_editor_draft = draft
+            true
+        }
+        .CloseVarEditorModal => { s.var_editor_open = false; true }
+        .SetVarEditorDraft(d) => {
+            let prev_k = std.text.ascii_lower_str(s.var_editor_draft.kind.trim())
+            let next_k = std.text.ascii_lower_str(d.kind.trim())
+            if (prev_k != "list" && next_k == "list") {
+                s.var_editor_cur_list_items = bot_parse_list_json(s.var_editor_current_val)
+                s.var_editor_def_list_items = bot_parse_list_json(d.default_value)
+            } else if (prev_k == "list" && next_k != "list") {
+                s.var_editor_current_val = bot_join_csv(s.var_editor_cur_list_items.view_of())
+            }
+            s.var_editor_draft = d
+            true
+        }
+        .SetVarEditorCurrentVal(v) => { s.var_editor_current_val = v; true }
+        .SetVarEditorNewCurItem(v) => { s.var_editor_new_cur_item = v; true }
+        .SetVarEditorNewDefItem(v) => { s.var_editor_new_def_item = v; true }
+        .AddVarEditorCurListItem => {
+            let it = s.var_editor_new_cur_item.trim()
+            if (!it.is_empty()) {
+                s.var_editor_cur_list_items.push(it)
+                s.var_editor_new_cur_item = ""
+            }
+            true
+        }
+        .RemoveVarEditorCurListItem(idx) => {
+            s.var_editor_cur_list_items = remove_u64_str_item(s.var_editor_cur_list_items.view_of(), idx)
+            true
+        }
+        .AddVarEditorDefListItem => {
+            let it = s.var_editor_new_def_item.trim()
+            if (!it.is_empty()) {
+                s.var_editor_def_list_items.push(it)
+                s.var_editor_new_def_item = ""
+            }
+            true
+        }
+        .RemoveVarEditorDefListItem(idx) => {
+            s.var_editor_def_list_items = remove_u64_str_item(s.var_editor_def_list_items.view_of(), idx)
+            true
+        }
+        .SaveVarEditorModal => {
+            let d = s.var_editor_draft.clone()
+            d.name = d.name.trim()
+            if (d.name.is_empty()) {
+                toast(mut s, "Variable name is required.", true)
+                return true
+            }
+            let sc = if (std.text.ascii_lower_str(d.scope.trim()) == "session") { "session" } else { "global" }
+            d.scope = sc.clone()
+            let k = if (d.kind.trim().is_empty()) { "string" } else { std.text.ascii_lower_str(d.kind.trim()) }
+            d.kind = k.clone()
+            let final_cur = if (k == "list") {
+                d.default_value = bot_encode_list_json(s.var_editor_def_list_items.view_of())
+                bot_encode_list_json(s.var_editor_cur_list_items.view_of())
+            } else {
+                s.var_editor_current_val.clone()
+            }
+            // Handle rename or scope change cleanly
+            if (!s.var_editor_is_new && (s.var_editor_orig_name != d.name || s.var_editor_orig_scope != sc)) {
+                if (s.var_editor_orig_scope == "session") {
+                    let _ = s.session.bot_engine.session_vars.remove(s.var_editor_orig_name)
+                } else {
+                    let _ = s.session.bot_engine.global_vars.remove(s.var_editor_orig_name)
+                    emit_cmd(mut s, .DeleteBotVar(s.var_editor_orig_name.clone()))
+                }
+                let kept: Vec<tc_config.GoBotVariableDef> = []
+                for gv in s.go_variables {
+                    let gsc = if (std.text.ascii_lower_str(gv.scope.trim()) == "session") { "session" } else { "global" }
+                    if (!(gv.name.trim() == s.var_editor_orig_name && gsc == s.var_editor_orig_scope)) {
+                        kept.push(gv.clone())
+                    }
+                }
+                s.go_variables = kept
+            }
+            let replaced = false
+            for i in 0..s.go_variables.len() {
+                let gsc = if (std.text.ascii_lower_str(s.go_variables[i].scope.trim()) == "session") { "session" } else { "global" }
+                if (s.go_variables[i].name.trim() == d.name && gsc == sc) {
+                    s.go_variables[i] = d.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if (!replaced) {
+                s.go_variables.push(d.clone())
+            }
+            if (sc == "session") {
+                s.session.bot_engine.session_vars.insert(d.name.clone(), final_cur)
+            } else {
+                s.session.bot_engine.global_vars.insert(d.name.clone(), final_cur.clone())
+                emit_cmd(mut s, .SaveBotVar { name: d.name.clone(), value: final_cur })
+            }
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
+            s.var_editor_open = false
+            mark_dirty(mut s)
+            toast(mut s, "Saved %${sc}.${d.name}%.", false)
+            true
+        }
+        .ResetBotVar { name, scope } => {
+            let clean_nm = name.trim()
+            let clean_sc = if (std.text.ascii_lower_str(scope.trim()) == "session") { "session" } else { "global" }
+            let def_v = ""
+            for gv in s.go_variables {
+                let gsc = if (std.text.ascii_lower_str(gv.scope.trim()) == "session") { "session" } else { "global" }
+                if (gv.name.trim() == clean_nm && gsc == clean_sc) {
+                    def_v = gv.default_value.clone()
+                    break
+                }
+            }
+            if (clean_sc == "session") {
+                s.session.bot_engine.session_vars.insert(clean_nm.clone(), def_v)
+            } else {
+                s.session.bot_engine.global_vars.insert(clean_nm.clone(), def_v.clone())
+                emit_cmd(mut s, .SaveBotVar { name: clean_nm.clone(), value: def_v })
+            }
+            toast(mut s, "Reset %${clean_sc}.${clean_nm}% to default.", false)
+            true
+        }
+        .ResetAllSessionVars => {
+            let next_map: Map<str, str> = Map.new()
+            for gv in s.go_variables {
+                if (std.text.ascii_lower_str(gv.scope.trim()) == "session" && !gv.name.trim().is_empty()) {
+                    next_map.insert(gv.name.trim(), gv.default_value.clone())
+                }
+            }
+            s.session.bot_engine.session_vars = next_map
+            toast(mut s, "Reset all Session variables to defaults.", false)
+            true
+        }
+        .DeleteBotVarScoped { name, scope } => {
+            let clean_nm = name.trim()
+            let clean_sc = if (std.text.ascii_lower_str(scope.trim()) == "session") { "session" } else { "global" }
+            if (clean_sc == "session") {
+                let _ = s.session.bot_engine.session_vars.remove(clean_nm)
+            } else {
+                let _ = s.session.bot_engine.global_vars.remove(clean_nm)
+                emit_cmd(mut s, .DeleteBotVar(clean_nm.clone()))
+            }
+            let kept: Vec<tc_config.GoBotVariableDef> = []
+            for gv in s.go_variables {
+                let gsc = if (std.text.ascii_lower_str(gv.scope.trim()) == "session") { "session" } else { "global" }
+                if (!(gv.name.trim() == clean_nm && gsc == clean_sc)) {
+                    kept.push(gv.clone())
+                }
+            }
+            s.go_variables = kept
+            s.go_bot_tabs_dirty = true
+            s.go_bot_dirty = true
+            mark_dirty(mut s)
+            toast(mut s, "Deleted %${clean_sc}.${clean_nm}%.", false)
+            true
+        }
+
+        // ---- C# Inline Step Editor ----
+        .SetStepCSharpName(t) => { s.step_csharp_name = t; true }
+        .SetStepCSharpMethod(t) => { s.step_csharp_method = t; true }
+        .SetStepCSharpSaveVar(t) => { s.step_csharp_save_var = t; true }
+        .SetStepCSharpRefsText(t) => { s.step_csharp_refs_text = t; true }
+        .SetStepCSharpLine { idx, text } => {
+            if (idx < s.step_csharp_lines.len()) {
+                s.step_csharp_lines[idx] = text
+            }
+            true
+        }
+        .AddStepCSharpLine(after_opt) => {
+            match (after_opt) {
+                .Some(idx) => {
+                    let next: Vec<str> = []
+                    for i in 0..s.step_csharp_lines.len() {
+                        next.push(s.step_csharp_lines[i].clone())
+                        if (i == idx) { next.push("") }
+                    }
+                    s.step_csharp_lines = next
+                }
+                .None => s.step_csharp_lines.push("")
+            }
+            true
+        }
+        .RemoveStepCSharpLine(idx) => {
+            if (s.step_csharp_lines.len() <= 1u64) {
+                s.step_csharp_lines = [""]
+            } else {
+                s.step_csharp_lines = remove_u64_str_item(s.step_csharp_lines.view_of(), idx)
+            }
+            true
+        }
+        .CopyStepCSharpCode => {
+            let code = std.text.join(s.step_csharp_lines.clone(), "\n")
+            emit_cmd(mut s, .CopyToClipboard(code))
+            s.step_csharp_compile_status = "Copied C# source (${s.step_csharp_lines.len()} line(s)) to clipboard."
+            true
+        }
+        .VerifyCompileStepCSharp => {
+            let sid = if (s.step_csharp_script_id.trim().is_empty()) { "draft" } else { s.step_csharp_script_id.trim() }
+            let nm = if (s.step_csharp_name.trim().is_empty()) { "C# Script" } else { s.step_csharp_name.trim() }
+            let code = std.text.join(s.step_csharp_lines.clone(), "\n")
+            s.step_csharp_compile_status = "Sending '${nm}' to C# Roslyn Sidecar for compile check..."
+            emit_cmd(mut s, .RunCSharpScript { script_id: sid, name: nm, code: code, compile_only: true })
+            true
+        }
+
+        // ---- Streamer.bot Config Parity ----
+        .ToggleSbServerEnabled => { s.sb_server_enabled = !s.sb_server_enabled; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .ToggleSbDedicatedListener => { s.sb_dedicated_listener = !s.sb_dedicated_listener; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .ToggleSbDebugLogging => { s.sb_debug_logging = !s.sb_debug_logging; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .SetSbServerHost(h) => { s.sb_server_host = h; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .SetSbServerPortText(p) => { s.sb_server_port_text = p; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .ToggleSbBridgeAutoReconnect => { s.sb_bridge_auto_reconnect = !s.sb_bridge_auto_reconnect; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .ToggleSbBridgeForwardEvents => { s.sb_bridge_forward_events = !s.sb_bridge_forward_events; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .SetSbBridgeHost(h) => { s.sb_bridge_host = h; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .SetSbBridgePortText(p) => { s.sb_bridge_port_text = p; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .SetSbBridgeEndpoint(e) => { s.sb_bridge_endpoint = e; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        .ToggleSbAllowCSharpOAuth => { s.sb_allow_csharp_oauth = !s.sb_allow_csharp_oauth; s.go_bot_dirty = true; mark_dirty(mut s); true }
+        _ => false
+    }
+}
+
+// ---------- Modal Renderers ----------
+
+fn draw_bot_cmd_editor_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if (!s.cmd_editor_open) { return }
+    let title = if (s.cmd_editor_idx is .Some(_)) { "Edit Chat Command" } else { "New Chat Command" }
+    let d = s.cmd_editor_draft.clone()
+    tc_kit.modal(mut v, "dlg_bot_cmd", s.cmd_editor_open, title, 600.0, .CloseCmdEditorModal) { mut v =>
+        v.scroll("cmd_m_sc", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            form_row(mut v, "cm_nm", "Name") { mut v =>
+                let dn = d.clone()
+                tc_kit.text_input(mut v, "in", "e.g. Shoutout Command", d.name, .Fill) { move t => .SetCmdEditorDraft(draft_cmd_with_name(dn.clone(), t)) }
+            }
+            form_row(mut v, "cm_grp", "Group") { mut v =>
+                let dg = d.clone()
+                tc_kit.text_input(mut v, "in", "Optional group", d.group, .Fill) { move t => .SetCmdEditorDraft(draft_cmd_with_group(dg.clone(), t)) }
+                tc_kit.btn(mut v, "pick", "Groups", .Secondary, .Some(.ChevronDown), false, .OpenBotPicker {
+                    purpose: "cmd_group", title: "Pick Group", placeholder: "Search groups...", selected_key: d.group.clone()
+                })
+            }
+            form_row(mut v, "cm_tr", "Trigger") { mut v =>
+                let dt = d.clone()
+                tc_kit.text_input(mut v, "in", "e.g. !so or !lurk", d.trigger, .Fill) { move t => .SetCmdEditorDraft(draft_cmd_with_trigger(dt.clone(), t)) }
+            }
+            let mm_modes: [str; 3] = ["prefix", "exact", "regex"]
+            let cur_mm = std.text.ascii_lower_str(d.match_mode.trim())
+            let mm_i: u64 = if (cur_mm == "exact") { 1u64 } else if (cur_mm == "regex") { 2u64 } else { 0u64 }
+            form_row(mut v, "cm_mm", "Match Mode") { mut v =>
+                let dm = d.clone()
+                tc_kit.segments(mut v, "seg", ["Starts With (Prefix)", "Exact Match", "Regex"], mm_i) { idx =>
+                    let n = dm.clone(); n.match_mode = mm_modes[idx % 3u64].clone()
+                    .SetCmdEditorDraft(n)
+                }
+            }
+            form_row(mut v, "cm_al", "Aliases") { mut v =>
+                tc_kit.text_input(mut v, "in", "Comma-separated (e.g. !shoutout, !so2)", s.cmd_editor_aliases_text, .Fill) { move t => .SetCmdEditorAliasesText(t) }
+            }
+            let act_empty = d.action_id.trim().is_empty()
+            let act_lbl = if (act_empty) { "Select target action..." } else { bot_action_group_and_name(s, d.action_id) }
+            form_row(mut v, "cm_act", "Target Action") { mut v =>
+                tc_kit.searchable_select_trigger(mut v, "trig", act_lbl, act_empty, false, ui.Size { w: 0.0, h: 0.0 }, .OpenBotPicker {
+                    purpose: "cmd_target_action", title: "Pick Target Action", placeholder: "Search Bot actions...", selected_key: d.action_id.clone()
+                })
+            }
+            form_row(mut v, "cm_cd", "Cooldowns (s)") { mut v =>
+                let dgcd = d.clone()
+                let ducd = d.clone()
+                v.text("gl", "Global:", tc_kit.st_muted(mut v))
+                tc_kit.text_input(mut v, "gcd", "0", "${d.global_cooldown_sec}", .Fixed { pt: 76.0 }) { move t => .SetCmdEditorDraft(draft_cmd_with_gcd(dgcd.clone(), t)) }
+                v.text("ul", "User:", tc_kit.st_muted(mut v))
+                tc_kit.text_input(mut v, "ucd", "0", "${d.user_cooldown_sec}", .Fixed { pt: 76.0 }) { move t => .SetCmdEditorDraft(draft_cmd_with_ucd(ducd.clone(), t)) }
+            }
+            form_row(mut v, "cm_ro", "Allowed Roles") { mut v =>
+                tc_kit.text_input(mut v, "in", "broadcaster, mod, vip, subscriber (blank = everyone)", s.cmd_editor_roles_text, .Fill) { move t => .SetCmdEditorRolesText(t) }
+            }
+            form_row(mut v, "cm_gr", "Allowed Groups") { mut v =>
+                tc_kit.text_input(mut v, "in", "Optional permission groups, comma-separated", s.cmd_editor_groups_text, .Fill) { move t => .SetCmdEditorGroupsText(t) }
+            }
+            form_row(mut v, "cm_pl", "Platforms") { mut v =>
+                tc_kit.text_input(mut v, "in", "twitch, youtube, kick, tiktok (blank = all)", s.cmd_editor_platforms_text, .Fill) { move t => .SetCmdEditorPlatformsText(t) }
+            }
+            let cs_t = d.clone(); cs_t.case_sensitive = !d.case_sensitive
+            let ct_t = d.clone(); ct_t.consume_tts = !d.consume_tts
+            v.row("cm_opts", ui.Box.row(16.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                tc_kit.toggle(mut v, "cs", "Case Sensitive", d.case_sensitive, .SetCmdEditorDraft(cs_t))
+                tc_kit.toggle(mut v, "ct", "Suppress TTS Speech (consume message)", d.consume_tts, .SetCmdEditorDraft(ct_t))
+            }
+        }
+        tc_kit.divider(mut v, "cm_div")
+        v.row("cm_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "cancel", "Cancel", .Secondary, .Some(.X), false, .CloseCmdEditorModal)
+            tc_kit.btn(mut v, "save", "Save Command", .Primary, .Some(.Check), false, .SaveCmdEditorModal)
+        }
+    }
+}
+
+fn draw_bot_vcmd_editor_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if (!s.vcmd_editor_open) { return }
+    let title = if (s.vcmd_editor_idx is .Some(_)) { "Edit Voice Command" } else { "New Voice Command" }
+    let d = s.vcmd_editor_draft.clone()
+    tc_kit.modal(mut v, "dlg_bot_vcmd", s.vcmd_editor_open, title, 560.0, .CloseVoiceCmdEditorModal) { mut v =>
+        form_row(mut v, "vc_nm", "Name") { mut v =>
+            let dn = d.clone()
+            tc_kit.text_input(mut v, "in", "e.g. Zoom Dramatic Camera", d.name, .Fill) { move t => .SetVoiceCmdEditorDraft(draft_vcmd_with_name(dn.clone(), t)) }
+        }
+        form_row(mut v, "vc_grp", "Group") { mut v =>
+            let dg = d.clone()
+            tc_kit.text_input(mut v, "in", "Optional group", d.group, .Fill) { move t => .SetVoiceCmdEditorDraft(draft_vcmd_with_group(dg.clone(), t)) }
+            tc_kit.btn(mut v, "pick", "Groups", .Secondary, .Some(.ChevronDown), false, .OpenBotPicker {
+                purpose: "vcmd_group", title: "Pick Group", placeholder: "Search groups...", selected_key: d.group.clone()
+            })
+        }
+        form_row(mut v, "vc_ph", "Spoken Phrase") { mut v =>
+            let dp = d.clone()
+            tc_kit.text_input(mut v, "in", "e.g. switch to brb or zoom in", d.phrase, .Fill) { move t => .SetVoiceCmdEditorDraft(draft_vcmd_with_phrase(dp.clone(), t)) }
+        }
+        let vm_modes: [str; 4] = ["contains", "phonetic", "exact", "regex"]
+        let cur_vm = std.text.ascii_lower_str(d.match_mode.trim())
+        let vm_i: u64 = if (cur_vm == "phonetic") { 1u64 } else if (cur_vm == "exact") { 2u64 } else if (cur_vm == "regex") { 3u64 } else { 0u64 }
+        form_row(mut v, "vc_mm", "Match Mode") { mut v =>
+            let dm = d.clone()
+            tc_kit.segments(mut v, "seg", ["Contains", "Phonetic", "Exact", "Regex"], vm_i) { idx =>
+                let n = dm.clone(); n.match_mode = vm_modes[idx % 4u64].clone()
+                .SetVoiceCmdEditorDraft(n)
+            }
+        }
+        form_row(mut v, "vc_cd", "Cooldown (s)") { mut v =>
+            let dcd = d.clone()
+            tc_kit.text_input(mut v, "in", "0", "${d.cooldown_sec}", .Fixed { pt: 100.0 }) { move t => .SetVoiceCmdEditorDraft(draft_vcmd_with_cd(dcd.clone(), t)) }
+        }
+        let act_empty = d.action_id.trim().is_empty()
+        let act_lbl = if (act_empty) { "Select target action..." } else { bot_action_group_and_name(s, d.action_id) }
+        form_row(mut v, "vc_act", "Target Action") { mut v =>
+            tc_kit.searchable_select_trigger(mut v, "trig", act_lbl, act_empty, false, ui.Size { w: 0.0, h: 0.0 }, .OpenBotPicker {
+                purpose: "vcmd_target_action", title: "Pick Target Action", placeholder: "Search Bot actions...", selected_key: d.action_id.clone()
+            })
+        }
+        let iw_t = d.clone(); iw_t.ignore_wake_word = !d.ignore_wake_word
+        tc_kit.toggle(mut v, "vc_iw", "Always listen (bypass global wake phrase)", d.ignore_wake_word, .SetVoiceCmdEditorDraft(iw_t))
+        tc_kit.divider(mut v, "vc_div")
+        v.row("vc_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "cancel", "Cancel", .Secondary, .Some(.X), false, .CloseVoiceCmdEditorModal)
+            tc_kit.btn(mut v, "save", "Save Voice Command", .Primary, .Some(.Check), false, .SaveVoiceCmdEditorModal)
+        }
+    }
+}
+
+fn draw_bot_trigger_editor_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if (!s.trig_editor_open) { return }
+    let title = if (s.trig_editor_idx is .Some(_)) { "Edit Event Trigger" } else { "New Event Trigger" }
+    let d = s.trig_editor_draft.clone()
+    let src = if (d.source.trim().is_empty()) { "platform_event" } else { std.text.ascii_lower_str(d.source.trim()) }
+    tc_kit.modal(mut v, "dlg_bot_trig", s.trig_editor_open, title, 620.0, .CloseTriggerEditorModal) { mut v =>
+        v.scroll("tr_m_sc", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            form_row(mut v, "tr_nm", "Name") { mut v =>
+                let dn = d.clone()
+                tc_kit.text_input(mut v, "in", "e.g. Twitch Sub Celebration", d.name, .Fill) { move t => .SetTriggerEditorDraft(draft_trig_with_name(dn.clone(), t)) }
+            }
+            form_row(mut v, "tr_grp", "Group") { mut v =>
+                let dg = d.clone()
+                tc_kit.text_input(mut v, "in", "Optional group", d.group, .Fill) { move t => .SetTriggerEditorDraft(draft_trig_with_group(dg.clone(), t)) }
+                tc_kit.btn(mut v, "pick", "Groups", .Secondary, .Some(.ChevronDown), false, .OpenBotPicker {
+                    purpose: "trig_group", title: "Pick Group", placeholder: "Search groups...", selected_key: d.group.clone()
+                })
+            }
+            let src_keys: [str; 3] = ["platform_event", "obs_event", "plugin_trigger"]
+            let src_i: u64 = if (src == "obs_event") { 1u64 } else if (src == "plugin_trigger") { 2u64 } else { 0u64 }
+            form_row(mut v, "tr_src", "Source") { mut v =>
+                let ds = d.clone()
+                tc_kit.segments(mut v, "seg", ["Platform Event", "OBS Studio Event", "Plugin Trigger"], src_i) { idx =>
+                    let n = ds.clone()
+                    let next_s = src_keys[idx % 3u64].clone()
+                    n.source = next_s.clone()
+                    if (next_s == "obs_event" && (n.event_kind.is_empty() || bot_find_platform_event_spec(n.event_kind) is .Some(_))) {
+                        n.event_kind = "CurrentProgramSceneChanged"
+                    } else if (next_s == "platform_event" && n.event_kind.is_empty()) {
+                        n.event_kind = "sub"
+                    }
+                    .SetTriggerEditorDraft(n)
+                }
+            }
+            if (src == "platform_event") {
+                let plats: [str; 5] = ["", "twitch", "youtube", "kick", "tiktok"]
+                let cur_p = std.text.ascii_lower_str(d.platform.trim())
+                let pi: u64 = 0u64
+                for i in 0..5u64 { if (cur_p == plats[i] || (i == 0u64 && cur_p == "all")) { pi = i } }
+                form_row(mut v, "tr_plat", "Platform") { mut v =>
+                    let dp = d.clone()
+                    tc_kit.segments(mut v, "seg", ["Any", "Twitch", "YouTube", "Kick", "TikTok"], pi) { idx =>
+                        let n = dp.clone(); n.platform = plats[idx % 5u64].clone()
+                        .SetTriggerEditorDraft(n)
+                    }
+                }
+                let ev_empty = d.event_kind.trim().is_empty()
+                let ev_lbl = bot_platform_event_label(d.event_kind)
+                form_row(mut v, "tr_ev", "Event") { mut v =>
+                    tc_kit.searchable_select_trigger(mut v, "trig", ev_lbl, ev_empty, false, ui.Size { w: 0.0, h: 0.0 }, .OpenBotPicker {
+                        purpose: "trig_platform_event", title: "Pick Platform Event", placeholder: "Search events...", selected_key: d.event_kind.clone()
+                    })
+                }
+                let spec_opt = bot_find_platform_event_spec(d.event_kind)
+                let show_filter = match (spec_opt) { .Some(sp) => sp.has_item_filter, .None => false }
+                let filter_lbl = match (spec_opt) { .Some(sp) => sp.item_label.clone(), .None => "Item / Reward Filter" }
+                let show_amt = match (spec_opt) { .Some(sp) => sp.has_amount, .None => false }
+                let amt_unit = match (spec_opt) { .Some(sp) => sp.amount_unit.clone(), .None => "" }
+                if (show_filter) {
+                    form_row(mut v, "tr_flt", filter_lbl) { mut v =>
+                        let dr = d.clone()
+                        tc_kit.text_input(mut v, "in", "Blank = match any", d.reward_filter, .Fill) { move t => .SetTriggerEditorDraft(draft_trig_with_reward(dr.clone(), t)) }
+                    }
+                    let fm_keys: [str; 3] = ["exact", "contains", "regex"]
+                    let cur_fm = std.text.ascii_lower_str(d.item_filter_mode.trim())
+                    let fm_i: u64 = if (cur_fm == "exact") { 0u64 } else if (cur_fm == "regex") { 2u64 } else { 1u64 }
+                    form_row(mut v, "tr_fmd", "Filter Mode") { mut v =>
+                        let dfm = d.clone()
+                        tc_kit.segments(mut v, "seg", ["Exact", "Contains", "Regex"], fm_i) { idx =>
+                            let n = dfm.clone(); n.item_filter_mode = fm_keys[idx % 3u64].clone()
+                            .SetTriggerEditorDraft(n)
+                        }
+                    }
+                }
+                if (show_amt) {
+                    form_row(mut v, "tr_amt", "Amount (${amt_unit})") { mut v =>
+                        v.text("min_l", "Min:", tc_kit.st_muted(mut v))
+                        tc_kit.text_input(mut v, "min_in", "0", s.trig_editor_min_text, .Fixed { pt: 90.0 }) { move t => .SetTriggerEditorMinText(t) }
+                        v.text("max_l", "Max:", tc_kit.st_muted(mut v))
+                        tc_kit.text_input(mut v, "max_in", "any", s.trig_editor_max_text, .Fixed { pt: 90.0 }) { move t => .SetTriggerEditorMaxText(t) }
+                    }
+                }
+            } else if (src == "obs_event") {
+                let ev_lbl = bot_obs_event_label(d.event_kind)
+                form_row(mut v, "tr_oe", "OBS Event") { mut v =>
+                    tc_kit.searchable_select_trigger(mut v, "trig", ev_lbl, d.event_kind.trim().is_empty(), false, ui.Size { w: 0.0, h: 0.0 }, .OpenBotPicker {
+                        purpose: "trig_obs_event", title: "Pick OBS Event", placeholder: "Search OBS events...", selected_key: d.event_kind.clone()
+                    })
+                }
+                if (d.event_kind == "custom" || ev_lbl.starts_with("Custom:")) {
+                    form_row(mut v, "tr_oc", "Custom Event") { mut v =>
+                        let de = d.clone()
+                        tc_kit.text_input(mut v, "in", "OBS WebSocket v5 eventType", d.event_kind, .Fill) { move t => .SetTriggerEditorDraft(draft_trig_with_event(de.clone(), t)) }
+                    }
+                }
+                form_row(mut v, "tr_oi", "Scene / Input") { mut v =>
+                    let di = d.clone()
+                    tc_kit.text_input(mut v, "in", "Blank = any scene/input", d.obs_input_filter, .Fill) { move t => .SetTriggerEditorDraft(draft_trig_with_obs_inp(di.clone(), t)) }
+                    tc_kit.btn(mut v, "pick", "OBS", .Secondary, .Some(.ChevronDown), false, .OpenBotPicker {
+                        purpose: "trig_obs_input", title: "Pick OBS Scene or Input", placeholder: "Search discovered OBS items...", selected_key: d.obs_input_filter.clone()
+                    })
+                }
+                if (std.text.eq_ignore_ascii_case(d.event_kind.trim(), "InputMuteStateChanged")) {
+                    let ms_keys: [str; 3] = ["", "muted", "unmuted"]
+                    let cur_ms = std.text.ascii_lower_str(d.obs_mute_state.trim())
+                    let ms_i: u64 = if (cur_ms == "muted") { 1u64 } else if (cur_ms == "unmuted") { 2u64 } else { 0u64 }
+                    form_row(mut v, "tr_ms", "Mute State") { mut v =>
+                        let dms = d.clone()
+                        tc_kit.segments(mut v, "seg", ["Any", "Muted Only", "Unmuted Only"], ms_i) { idx =>
+                            let n = dms.clone(); n.obs_mute_state = ms_keys[idx % 3u64].clone()
+                            .SetTriggerEditorDraft(n)
+                        }
+                    }
+                }
+            } else {
+                let p_trigs = bot_plugin_trigger_picker_items(s)
+                if (p_trigs.len() > 0u64) {
+                    form_row(mut v, "tr_pt", "Plugin Trigger") { mut v =>
+                        tc_kit.searchable_select_trigger(mut v, "trig", if (d.event_kind.trim().is_empty()) { "Select plugin trigger..." } else { d.event_kind.clone() }, d.event_kind.trim().is_empty(), false, ui.Size { w: 0.0, h: 0.0 }, .OpenBotPicker {
+                            purpose: "trig_plugin_trigger", title: "Pick Plugin Trigger", placeholder: "Search plugin triggers...", selected_key: d.event_kind.clone()
+                        })
+                    }
+                }
+                form_row(mut v, "tr_ptid", "Trigger ID") { mut v =>
+                    let de = d.clone()
+                    tc_kit.text_input(mut v, "in", "plugin_uuid:trigger_id", d.event_kind, .Fill) { move t => .SetTriggerEditorDraft(draft_trig_with_event(de.clone(), t)) }
+                }
+            }
+            tc_kit.divider(mut v, "tr_sh_div")
+            let act_empty = d.action_id.trim().is_empty()
+            let act_lbl = if (act_empty) { "Select target action..." } else { bot_action_group_and_name(s, d.action_id) }
+            form_row(mut v, "tr_act", "Target Action") { mut v =>
+                tc_kit.searchable_select_trigger(mut v, "trig", act_lbl, act_empty, false, ui.Size { w: 0.0, h: 0.0 }, .OpenBotPicker {
+                    purpose: "trig_target_action", title: "Pick Target Action", placeholder: "Search Bot actions...", selected_key: d.action_id.clone()
+                })
+            }
+            form_row(mut v, "tr_cd", "Cooldowns (s)") { mut v =>
+                let dgcd = d.clone()
+                let ducd = d.clone()
+                v.text("gl", "Global:", tc_kit.st_muted(mut v))
+                tc_kit.text_input(mut v, "gcd", "0", "${d.cooldown_sec}", .Fixed { pt: 76.0 }) { move t => .SetTriggerEditorDraft(draft_trig_with_gcd(dgcd.clone(), t)) }
+                v.text("ul", "User:", tc_kit.st_muted(mut v))
+                tc_kit.text_input(mut v, "ucd", "0", "${d.user_cooldown_sec}", .Fixed { pt: 76.0 }) { move t => .SetTriggerEditorDraft(draft_trig_with_ucd(ducd.clone(), t)) }
+            }
+            let ct_t = d.clone(); ct_t.consume_tts = !d.consume_tts
+            tc_kit.toggle(mut v, "tr_ct", "Suppress TTS Speech (consume event alert)", d.consume_tts, .SetTriggerEditorDraft(ct_t))
+        }
+        tc_kit.divider(mut v, "tr_div")
+        v.row("tr_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "cancel", "Cancel", .Secondary, .Some(.X), false, .CloseTriggerEditorModal)
+            tc_kit.btn(mut v, "save", "Save Trigger", .Primary, .Some(.Check), false, .SaveTriggerEditorModal)
+        }
+    }
+}
+
+fn draw_bot_timer_editor_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if (!s.timer_editor_open) { return }
+    let title = if (s.timer_editor_idx is .Some(_)) { "Edit Interval Timer" } else { "New Interval Timer" }
+    let d = s.timer_editor_draft.clone()
+    tc_kit.modal(mut v, "dlg_bot_timer", s.timer_editor_open, title, 560.0, .CloseTimerEditorModal) { mut v =>
+        form_row(mut v, "tm_nm", "Name") { mut v =>
+            let dn = d.clone()
+            tc_kit.text_input(mut v, "in", "e.g. Discord & Community Reminder", d.name, .Fill) { move t => .SetTimerEditorDraft(draft_tm_with_name(dn.clone(), t)) }
+        }
+        form_row(mut v, "tm_grp", "Group") { mut v =>
+            let dg = d.clone()
+            tc_kit.text_input(mut v, "in", "Optional group", d.group, .Fill) { move t => .SetTimerEditorDraft(draft_tm_with_group(dg.clone(), t)) }
+            tc_kit.btn(mut v, "pick", "Groups", .Secondary, .Some(.ChevronDown), false, .OpenBotPicker {
+                purpose: "timer_group", title: "Pick Group", placeholder: "Search groups...", selected_key: d.group.clone()
+            })
+        }
+        form_row(mut v, "tm_int", "Interval (sec)") { mut v =>
+            let di = d.clone()
+            tc_kit.text_input(mut v, "in", "900", "${d.interval_seconds}", .Fixed { pt: 110.0 }) { move t => .SetTimerEditorDraft(draft_tm_with_interval(di.clone(), t)) }
+            v.text("hlp", bot_format_interval_label(d.interval_seconds), tc_kit.st_muted(mut v))
+        }
+        form_row(mut v, "tm_del", "Initial Delay (s)") { mut v =>
+            let dd = d.clone()
+            tc_kit.text_input(mut v, "in", "0", "${d.initial_delay_seconds}", .Fixed { pt: 110.0 }) { move t => .SetTimerEditorDraft(draft_tm_with_delay(dd.clone(), t)) }
+        }
+        form_row(mut v, "tm_ln", "Min Chat Lines") { mut v =>
+            let dl = d.clone()
+            tc_kit.text_input(mut v, "in", "0", "${d.min_chat_lines}", .Fixed { pt: 110.0 }) { move t => .SetTimerEditorDraft(draft_tm_with_lines(dl.clone(), t)) }
+        }
+        let act_empty = d.action_id.trim().is_empty()
+        let act_lbl = if (act_empty) { "Select target action..." } else { bot_action_group_and_name(s, d.action_id) }
+        form_row(mut v, "tm_act", "Target Action") { mut v =>
+            tc_kit.searchable_select_trigger(mut v, "trig", act_lbl, act_empty, false, ui.Size { w: 0.0, h: 0.0 }, .OpenBotPicker {
+                purpose: "timer_target_action", title: "Pick Target Action", placeholder: "Search Bot actions...", selected_key: d.action_id.clone()
+            })
+        }
+        let lo_t = d.clone(); lo_t.live_only = !d.live_only
+        let rm_t = d.clone(); rm_t.reset_on_manual_run = !d.reset_on_manual_run
+        let ig_t = d.clone(); ig_t.ignore_min_gap = !d.ignore_min_gap
+        v.col("tm_opts", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            tc_kit.toggle(mut v, "lo", "Live Stream Only", d.live_only, .SetTimerEditorDraft(lo_t))
+            tc_kit.toggle(mut v, "rm", "Reset timer on manual run", d.reset_on_manual_run, .SetTimerEditorDraft(rm_t))
+            tc_kit.toggle(mut v, "ig", "Ignore global min gap between timers", d.ignore_min_gap, .SetTimerEditorDraft(ig_t))
+        }
+        tc_kit.divider(mut v, "tm_div")
+        v.row("tm_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "cancel", "Cancel", .Secondary, .Some(.X), false, .CloseTimerEditorModal)
+            tc_kit.btn(mut v, "save", "Save Timer", .Primary, .Some(.Check), false, .SaveTimerEditorModal)
+        }
+    }
+}
+
+fn draw_bot_queue_editor_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if (!s.queue_editor_open) { return }
+    let title = if (s.queue_editor_idx is .Some(_)) { "Edit Execution Queue" } else { "New Execution Queue" }
+    let d = s.queue_editor_draft.clone()
+    tc_kit.modal(mut v, "dlg_bot_queue", s.queue_editor_open, title, 520.0, .CloseQueueEditorModal) { mut v =>
+        form_row(mut v, "q_nm", "Display Name") { mut v =>
+            let dn = d.clone()
+            tc_kit.text_input(mut v, "in", "e.g. Alerts Queue", d.name, .Fill) { move t => .SetQueueEditorDraft(draft_q_with_name(dn.clone(), t)) }
+        }
+        form_row(mut v, "q_mp", "Max Pending") { mut v =>
+            tc_kit.text_input(mut v, "in", "64", s.queue_editor_max_text, .Fixed { pt: 110.0 }) { move t => .SetQueueEditorMaxText(t) }
+        }
+        let bl_t = d.clone(); bl_t.blocking = !d.blocking
+        tc_kit.toggle(mut v, "q_bl", "Blocking (run one action at a time in FIFO order)", d.blocking, .SetQueueEditorDraft(bl_t))
+        tc_kit.divider(mut v, "q_div")
+        v.row("q_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "cancel", "Cancel", .Secondary, .Some(.X), false, .CloseQueueEditorModal)
+            tc_kit.btn(mut v, "save", "Save Queue", .Primary, .Some(.Check), false, .SaveQueueEditorModal)
+        }
+    }
+}
+
+fn draw_var_list_editor_col(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    heading: str,
+    items: [str],
+    new_text: str,
+    is_current: bool,
+) {
+    let body_st = tc_kit.st_body(mut v)
+    let muted_st = tc_kit.st_muted(mut v)
+    let well_st = v.style(ui.Style {
+        bg: .Some(tc_kit.inset())
+        border_w: 1.0
+        border: .Some(tc_kit.border_strong())
+        radius: 6.0
+        pad: ui.Insets.all(8.0)
+    })
+    v.col(key, ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_style(well_st)) { mut v =>
+        v.text("h", heading, tc_kit.st_h2(mut v))
+        if (items.len() == 0u64) {
+            v.text("empty", "(no items)", muted_st)
+        } else {
+            for i in 0..items.len() {
+                let row_st = v.style(ui.Style {
+                    bg: .Some(tc_kit.surface())
+                    border_w: 1.0
+                    border: .Some(tc_kit.border_subtle())
+                    radius: 4.0
+                    pad: ui.Insets.xy(8.0, 4.0)
+                })
+                let rm_msg = if (is_current) { DesktopMsg.RemoveVarEditorCurListItem(i) } else { DesktopMsg.RemoveVarEditorDefListItem(i) }
+                v.row("li_${i}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                    v.text("ix", "${i + 1u64}.", muted_st)
+                    v.text("vl", items[i], body_st)
+                    v.space()
+                    tc_kit.btn(mut v, "rm", "", .Ghost, .Some(.X), false, rm_msg)
+                }
+            }
+        }
+        let add_msg = if (is_current) { DesktopMsg.AddVarEditorCurListItem } else { DesktopMsg.AddVarEditorDefListItem }
+        v.row("add_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            if (is_current) {
+                tc_kit.text_input(mut v, "in", "Add list item...", new_text, .Fill) { move t => .SetVarEditorNewCurItem(t) }
+            } else {
+                tc_kit.text_input(mut v, "in", "Add list item...", new_text, .Fill) { move t => .SetVarEditorNewDefItem(t) }
+            }
+            tc_kit.btn(mut v, "add", "Add", .Secondary, .Some(.Plus), false, add_msg)
+        }
+    }
+}
+
+fn draw_bot_var_editor_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if (!s.var_editor_open) { return }
+    let title = if (s.var_editor_is_new) { "Declare Variable" } else { "Edit Variable" }
+    let d = s.var_editor_draft.clone()
+    let sc = if (std.text.ascii_lower_str(d.scope.trim()) == "session") { "session" } else { "global" }
+    let k = if (d.kind.trim().is_empty()) { "string" } else { std.text.ascii_lower_str(d.kind.trim()) }
+    tc_kit.modal(mut v, "dlg_bot_var", s.var_editor_open, title, 640.0, .CloseVarEditorModal) { mut v =>
+        if (!s.var_editor_is_new) {
+            v.row("vr_tok_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                if (sc == "session") {
+                    tc_kit.badge(mut v, "scb", "Session", tc_kit.amber_bg(), tc_kit.amber(), .Some(tc_kit.amber_border()), true)
+                } else {
+                    tc_kit.badge(mut v, "scb", "Global", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                }
+                tc_kit.badge(mut v, "tkb", "%${sc}.${d.name}%", tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border_strong()), false)
+            }
+        }
+        v.row("vr_row1", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.col("c_nm", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                let dn = d.clone()
+                v.text("l", "VARIABLE NAME", tc_kit.st_muted(mut v))
+                tc_kit.text_input(mut v, "in", "e.g. vip_streamers", d.name, .Fill) { move t => .SetVarEditorDraft(draft_var_with_name(dn.clone(), t)) }
+            }
+            v.col("c_grp", ui.Box.col(3.0).with_w(.Fixed { pt: 200.0 }).with_h(.Hug)) { mut v =>
+                let dg = d.clone()
+                v.text("l", "GROUP", tc_kit.st_muted(mut v))
+                tc_kit.text_input(mut v, "in", "Optional group", d.group, .Fill) { move t => .SetVarEditorDraft(draft_var_with_group(dg.clone(), t)) }
+            }
+        }
+        form_row(mut v, "vr_sc", "Scope") { mut v =>
+            let ds = d.clone()
+            tc_kit.segments(mut v, "seg", ["Global (Saved)", "Session (Current Stream)"], if (sc == "session") { 1u64 } else { 0u64 }) { idx =>
+                let n = ds.clone(); n.scope = if (idx == 1u64) { "session" } else { "global" }
+                .SetVarEditorDraft(n)
+            }
+        }
+        let kind_keys: [str; 5] = ["string", "int", "float", "bool", "list"]
+        let ki: u64 = 0u64
+        for i in 0..5u64 { if (k == kind_keys[i]) { ki = i } }
+        form_row(mut v, "vr_kd", "Type") { mut v =>
+            let dk = d.clone()
+            tc_kit.segments(mut v, "seg", ["Text", "Int", "Float", "Bool", "List / Array"], ki) { idx =>
+                let n = dk.clone(); n.kind = kind_keys[idx % 5u64].clone()
+                .SetVarEditorDraft(n)
+            }
+        }
+        if (k == "list") {
+            let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+            v.grid("vr_lists", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, cols) { mut v =>
+                draw_var_list_editor_col(mut v, "cur_l", "CURRENT VALUE", s.var_editor_cur_list_items.view_of(), s.var_editor_new_cur_item, true)
+                draw_var_list_editor_col(mut v, "def_l", "DEFAULT VALUE", s.var_editor_def_list_items.view_of(), s.var_editor_new_def_item, false)
+            }
+        } else if (k == "bool") {
+            let cur_b = std.text.eq_ignore_ascii_case(s.var_editor_current_val.trim(), "true")
+            let def_b = std.text.eq_ignore_ascii_case(d.default_value.trim(), "true")
+            form_row(mut v, "vr_cv", "Current Value") { mut v =>
+                tc_kit.segments(mut v, "seg", ["False", "True"], if (cur_b) { 1u64 } else { 0u64 }) { idx =>
+                    .SetVarEditorCurrentVal(if (idx == 1u64) { "true" } else { "false" })
+                }
+            }
+            form_row(mut v, "vr_dv", "Default Value") { mut v =>
+                let dd = d.clone()
+                tc_kit.segments(mut v, "seg", ["False", "True"], if (def_b) { 1u64 } else { 0u64 }) { idx =>
+                    let n = dd.clone(); n.default_value = if (idx == 1u64) { "true" } else { "false" }
+                    .SetVarEditorDraft(n)
+                }
+            }
+        } else {
+            form_row(mut v, "vr_cv", "Current Value") { mut v =>
+                tc_kit.text_input(mut v, "in", "Current value", s.var_editor_current_val, .Fill) { move t => .SetVarEditorCurrentVal(t) }
+            }
+            form_row(mut v, "vr_dv", "Default Value") { mut v =>
+                let dd = d.clone()
+                tc_kit.text_input(mut v, "in", "Default / reset value", d.default_value, .Fill) { move t => .SetVarEditorDraft(draft_var_with_def(dd.clone(), t)) }
+            }
+        }
+        let sn_t = d.clone(); sn_t.sensitive = !d.sensitive
+        tc_kit.toggle(mut v, "vr_sens", "Sensitive (mask value in UI & test traces)", d.sensitive, .SetVarEditorDraft(sn_t))
+        tc_kit.divider(mut v, "vr_div")
+        v.row("vr_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.space()
+            tc_kit.btn(mut v, "cancel", "Cancel", .Secondary, .Some(.X), false, .CloseVarEditorModal)
+            tc_kit.btn(mut v, "save", "Save Changes", .Primary, .Some(.Check), false, .SaveVarEditorModal)
+        }
+    }
+}
+
+/// Renders all Bot tab entity modals. Must be called BEFORE draw_bot_picker_modal so
+/// searchable pickers always float on top of these modals.
+pub fn draw_bot_tabs_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    draw_bot_cmd_editor_modal(s, mut v)
+    draw_bot_vcmd_editor_modal(s, mut v)
+    draw_bot_trigger_editor_modal(s, mut v)
+    draw_bot_timer_editor_modal(s, mut v)
+    draw_bot_queue_editor_modal(s, mut v)
+    draw_bot_var_editor_modal(s, mut v)
+}
