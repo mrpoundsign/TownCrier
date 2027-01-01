@@ -290,6 +290,7 @@ fn launch_live_log_popout(is_win: bool, preset_id: str) needs { tc_sherpa.WinAud
 @derive(Eq, Show)
 struct PopoutState {
     preset: tc_ws.LiveLogPreset
+    chat_behavior: tc_ws.ChatOverlayBehavior = tc_ws.ChatOverlayBehavior {}
     entries: Vec<tc_ws.OverlayFeedItem> = []
     server_port: u16 = 8765u16
     overlay_token: str = ""
@@ -330,8 +331,8 @@ fn draw_popout_window(s: PopoutState, mut v: ui.View<PopoutMsg>) {
             if (s.entries.len() == 0u64) {
                 v.text("pem", "No matching events yet.", muted_st)
             } else {
-                let scroll_dn = s.preset.scroll_direction == "down"
-                let grp_on = s.preset.group_messages == "on"
+                let scroll_dn = if (!s.preset.scroll_direction.is_empty()) { s.preset.scroll_direction == "down" } else { s.chat_behavior.scroll_direction == "down" }
+                let grp_on = if (s.preset.group_messages == "on") { true } else if (s.preset.group_messages == "off") { false } else { s.chat_behavior.group_messages }
                 let prev_key = ""
                 let total = s.entries.len()
                 for idx in 0..total {
@@ -373,7 +374,7 @@ struct ChatSnapshotResp {
     pub entries: Vec<tc_ws.OverlayFeedItem> = []
 }
 
-fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, preset: tc_ws.LiveLogPreset) -> (Vec<tc_ws.OverlayFeedItem>, str) needs { http.Client, std.sys.Fs, tc_sqlite3.Sqlite3Sys } {
+fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, preset: tc_ws.LiveLogPreset) -> (Vec<tc_ws.OverlayFeedItem>, str) needs { http.Client, std.sys.Fs } {
     let eff_port = normalize_server_port_u16(port)
     let q: Map<str, str> = Map.new()
     if (!preset_id.trim().is_empty()) {
@@ -388,7 +389,7 @@ fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, pre
     if (http_res is .Some(list)) {
         return (list, "Live")
     }
-    let fb_rows = load_recent_events_from_native_db(db_path, 80)
+    let fb_rows = load_recent_events_from_db(db_path, 80)
     let out: Vec<tc_ws.OverlayFeedItem> = []
     for r in fb_rows {
         let it = feed_entry_to_overlay_item(r)
@@ -400,7 +401,7 @@ fn fetch_popout_entries(port: u16, preset_id: str, token: str, db_path: str, pre
 }
 
 fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig, auth_token: str, db_path: str) -> u8 needs {
-    ui.WindowHost, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys, tc_sqlite3.Sqlite3Sys,
+    ui.WindowHost, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tc_sherpa.WinAudioSys, tc_sherpa.SherpaSys,
 } {
     let presets = if (persisted.live_log_presets.len() == 0u64) { tc_ws.default_live_log_presets() } else { persisted.live_log_presets.clone() }
     let preset = tc_ws.resolve_active_preset(presets.view_of(), preset_id)
@@ -415,6 +416,7 @@ fn run_live_log_popout_window(preset_id: str, persisted: DesktopPersistedConfig,
     let (init_entries, init_st) = fetch_popout_entries(eff_port, preset.id, eff_tok, db_path, preset)
     let s = PopoutState {
         preset: preset.clone()
+        chat_behavior: persisted.chat_overlay_behavior.clone()
         entries: init_entries
         server_port: eff_port
         overlay_token: eff_tok.clone()
@@ -1067,6 +1069,29 @@ fn run_screenshots(out_dir: str, persisted: DesktopPersistedConfig) -> u8 needs 
     run_all_docshots(out_dir, persisted)
 }
 
+pub fn build_cli_persisted_config(cfg: tc_config.GoConfig) -> DesktopPersistedConfig {
+    let llps: Vec<tc_ws.LiveLogPreset> = []
+    for gp in cfg.logging.live_logs {
+        llps.push(go_live_log_to_ws(gp))
+    }
+    DesktopPersistedConfig {
+        remote_url: cfg.remote.endpoint_url.clone()
+        server_port: normalize_server_port_u16(cfg.websocket.port.to_u16())
+        overlay_token: ""
+        live_log_presets: llps
+        chat_overlay_behavior: tc_ws.ChatOverlayBehavior {
+            preset_id: cfg.websocket.chat_overlay_preset_id.clone()
+            show_summary: cfg.websocket.chat_overlay_show_summary
+            summary_position: cfg.websocket.chat_overlay_summary_position.clone()
+            scroll_direction: cfg.websocket.chat_overlay_scroll_direction.clone()
+            fade_seconds: cfg.websocket.chat_overlay_fade_seconds
+            group_messages: cfg.websocket.chat_overlay_group_messages
+            show_tiktok_likes_counter: cfg.websocket.chat_overlay_show_tiktok_likes_counter
+            tiktok_likes_mode: tc_ws.normalize_tiktok_likes_mode(cfg.websocket.chat_overlay_tiktok_likes_mode)
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         ui.WindowHost,
@@ -1082,7 +1107,6 @@ pub fn main() -> u8 {
         tc_secrets.SecretsSys,
         tc_proc.ProcSys,
         tc_wasm.WasmSys,
-        tc_sqlite3.Sqlite3Sys,
     } {
         let cli_minimized = false
         let config_dir_override = std.sys.Env.var("TOWNCRIER_CONFIG_DIR") ?? ""
@@ -1109,11 +1133,7 @@ pub fn main() -> u8 {
         let loaded = load_go_config_with_legacy_fallback(paths)
         let saved_bearer = tc_secrets.get_secret_compat(tc_secrets.KEY_REMOTE_BEARER) ?? ""
         let saved_ws_auth = tc_secrets.get_secret_compat(tc_secrets.KEY_WEBSOCKET_AUTH_TOKEN) ?? ""
-        let legacy_persisted = DesktopPersistedConfig {
-            remote_url: loaded.config.remote.endpoint_url.clone()
-            server_port: normalize_server_port_u16(loaded.config.websocket.port.to_u16())
-            overlay_token: ""
-        }
+        let legacy_persisted = build_cli_persisted_config(loaded.config)
 
         for i in 0..args.len() {
             let arg = args[i]
@@ -1176,8 +1196,8 @@ pub fn main() -> u8 {
             }
         }
         let discovered_plugins = tc_pluginhost.scan_plugins_dirs(plugins_dirs.view_of(), trusted_map)
-        let saved_feed = load_recent_events_from_native_db(db_path, 100)
-        let saved_sessions = load_sessions_from_native_db(db_path, 50)
+        let saved_feed = load_recent_events_from_db(db_path, 100)
+        let saved_sessions = load_sessions_from_db(db_path, 50)
         // One-time read-only viewer import fallback ONLY from legacy blood-events.db (never open Go's events.db in bsqlite)
         let legacy_viewers: Vec<ViewerRow> = []
         if (loaded.config.viewers.len() == 0u64 && !paths.legacy_events_db_path.is_empty()) {
@@ -2571,4 +2591,31 @@ test "execute_plugin_save_file falls back to sanitized atomic write inside expor
         let out_txt = std.sys.Fs.read_text("/exports/${entries[0].name}")?
         assert out_txt == "<svg/>"
     }
+}
+
+test "build_cli_persisted_config preserves custom Go live_log presets and overlay behavior for popout windows" {
+    let cfg = tc_config.GoConfig {}
+    cfg.logging.live_logs = [
+        tc_config.GoLiveLogPreset {
+            id: "live-log-custom"
+            name: "Desktop Chat"
+            session_mode: "all"
+            hide_bots: false
+            show_summary: true
+            show_stt: true
+            scroll_direction: "down"
+            group_messages: "off"
+        }
+    ]
+    cfg.websocket.chat_overlay_group_messages = true
+    let persisted = build_cli_persisted_config(cfg)
+    assert persisted.live_log_presets.len() == 1u64
+    let resolved = tc_ws.resolve_active_preset(persisted.live_log_presets.view_of(), "live-log-custom")
+    assert resolved.id == "live-log-custom"
+    assert resolved.name == "Desktop Chat"
+    assert resolved.session_mode == "all"
+    assert resolved.show_stt
+    assert resolved.scroll_direction == "down"
+    assert resolved.group_messages == "off"
+    assert persisted.chat_overlay_behavior.group_messages
 }

@@ -13,6 +13,5 @@ Package {
         Dep { name: "tc-bot", source: .Path { path: "../tc-bot" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "tc-pluginhost", source: .Path { path: "../tc-pluginhost" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "tc-eventlog", source: .Path { path: "../tc-eventlog" }, caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "tc-sqlite3", source: .Path { path: "../tc-sqlite3" }, caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
     ]
 }

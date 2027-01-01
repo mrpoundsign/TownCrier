@@ -2,9 +2,11 @@ namespace tc_eventlog
 
 // Pure-Blood SQLite 3 event log & session store backed by pkg/bsqlite.
 // Runs 100% in-memory via bsqlite.Database.open_memory_rw() in tests (zero disk I/O).
-// Mirrors Go internal/eventlog (schema v4, safe ALTER TABLE migrations, STT logging,
-// in-place content updates, historical STT compaction, guarded moderation updates,
-// QueryFilter + AlertSummary).
+// Mirrors Go internal/eventlog (schema v5, native bsqlite FTS5 contentless_delete=1
+// pre-trigrammed search, safe ALTER TABLE migrations, STT logging, in-place content
+// updates, historical STT compaction, guarded moderation updates, QueryFilter + AlertSummary).
+
+pub const SCHEMA_VERSION: i64 = 5
 
 pub const OUTCOME_QUEUED: str = "queued"
 pub const OUTCOME_SPOKEN: str = "spoken"
@@ -211,8 +213,26 @@ CREATE INDEX IF NOT EXISTS idx_event_logs_outcome_created ON event_logs(outcome,
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let had_events = table_exists_on(mut db, "event_logs")?
+    let had_fts = fts5_table_exists(mut db)?
+    let uv_rs = db.query("PRAGMA user_version")?
+    let user_ver = if (uv_rs.len() > 0u64) { cell_i64(uv_rs.cell(0, 0)) } else { 0 }
+
     let _ = db.exec(SCHEMA_SQL)?
     migrate_schema(mut db)?
+
+    let _ = db.exec("DROP TABLE IF EXISTS event_logs_trigrams")?
+    init_fts5_index(mut db)?
+
+    if (user_ver < SCHEMA_VERSION || (had_events && !had_fts)) {
+        let cnt = count_rows(mut db, "event_logs")?
+        if (cnt > 0) {
+            rebuild_fts5_index(mut db)?
+        }
+    }
+    if (user_ver < SCHEMA_VERSION) {
+        let _ = db.exec("PRAGMA user_version = 5")?
+    }
 }
 
 pub fn make_stt_record(
@@ -383,9 +403,28 @@ INSERT INTO event_logs(
             amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
             months, count, passed_filters, spoken, outcome, outcome_detail
         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+            session_id         = CASE WHEN excluded.session_id > 0 THEN excluded.session_id ELSE event_logs.session_id END,
+            updated_at         = excluded.updated_at,
+            stream_id          = CASE WHEN excluded.stream_id != '' THEN excluded.stream_id ELSE event_logs.stream_id END,
+            stream_title       = CASE WHEN excluded.stream_title != '' THEN excluded.stream_title ELSE event_logs.stream_title END,
+            stream_orientation = CASE WHEN excluded.stream_orientation != '' THEN excluded.stream_orientation ELSE event_logs.stream_orientation END,
+            avatar_url         = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE event_logs.avatar_url END,
+            user_color         = CASE WHEN excluded.user_color != '' THEN excluded.user_color ELSE event_logs.user_color END,
+            emotes_json        = CASE WHEN excluded.emotes_json != '[]' THEN excluded.emotes_json ELSE event_logs.emotes_json END,
+            translated_text    = CASE WHEN excluded.translated_text != '' THEN excluded.translated_text ELSE event_logs.translated_text END,
+            source_lang        = CASE WHEN excluded.source_lang != '' THEN excluded.source_lang ELSE event_logs.source_lang END,
+            spoken_text        = CASE WHEN excluded.spoken_text != '' THEN excluded.spoken_text ELSE event_logs.spoken_text END,
+            voice_id           = CASE WHEN excluded.voice_id != '' THEN excluded.voice_id ELSE event_logs.voice_id END,
+            speed              = CASE WHEN excluded.speed > 0 THEN excluded.speed ELSE event_logs.speed END,
+            passed_filters     = CASE WHEN event_logs.outcome = 'dropped_moderation' THEN event_logs.passed_filters ELSE excluded.passed_filters END,
+            spoken             = CASE WHEN event_logs.outcome = 'dropped_moderation' THEN event_logs.spoken ELSE excluded.spoken END,
+            outcome            = CASE WHEN event_logs.outcome = 'dropped_moderation' THEN event_logs.outcome ELSE excluded.outcome END,
+            outcome_detail     = CASE WHEN event_logs.outcome = 'dropped_moderation' THEN event_logs.outcome_detail ELSE excluded.outcome_detail END
 """,
         params.view_of(),
     )?
+    sync_fts_for_event_id(mut db, rec.id)?
 }
 
 pub fn insert_stt_event(
@@ -400,7 +439,6 @@ pub fn insert_stt_event(
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rec = make_stt_record(id, session_id, created_at, raw_text, translated_text, source_lang, outcome_detail)
     insert_event(mut db, rec)?
-    let _ = reindex_event_trigrams(mut db, id, "${raw_text} ${translated_text}") catch { _ => () }
 }
 
 /// Updates raw_text, translated_text, source_lang, outcome_detail, and updated_at in place
@@ -431,7 +469,7 @@ pub fn update_event_content(
         params.view_of(),
     )?
     if (affected > 0) {
-        let _ = reindex_event_trigrams(mut db, clean_id, "${raw_text} ${translated_text}") catch { _ => () }
+        sync_fts_for_event_id(mut db, clean_id)?
         return true
     }
     false
@@ -636,12 +674,14 @@ pub fn search_events(mut db: bsqlite.Database, needle: str) -> Vec<str> needs { 
 
 pub fn prune_events_older_than(mut db: bsqlite.Database, cutoff_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ms)]
-    let cnt_rs = db.query_params("SELECT COUNT(*) FROM event_logs WHERE created_at < ?", params.view_of())?
-    let removed: i64 = if (cnt_rs.len() > 0) { cell_i64(cnt_rs.cell(0, 0)) } else { 0 }
-    let _ = db.exec_params(
-        "DELETE FROM event_logs_trigrams WHERE event_id IN (SELECT id FROM event_logs WHERE created_at < ?)",
-        params.view_of(),
-    ) catch { _ => 0 }
+    let rid_rs = db.query_params("SELECT rowid FROM event_logs WHERE created_at < ?", params.view_of())?
+    let removed = rid_rs.len().to_i64()
+    if (removed == 0) {
+        return 0
+    }
+    for i in 0..rid_rs.len() {
+        delete_fts_rowid(mut db, cell_i64(rid_rs.cell(i, 0)))?
+    }
     let _ = db.exec_params("DELETE FROM event_logs WHERE created_at < ?", params.view_of())?
     removed
 }
@@ -652,21 +692,52 @@ pub fn prune_events_with_retention(mut db: bsqlite.Database, chat_cutoff_ms: i64
     let removed: i64 = 0
     if (chat_cutoff_ms > 0) {
         let p: Vec<bsqlite.OwnedVal> = [.Int(chat_cutoff_ms)]
-        let _ = db.exec_params(
-            "DELETE FROM event_logs_trigrams WHERE event_id IN (SELECT id FROM event_logs WHERE is_paid_event = 0 AND created_at < ?)",
-            p.view_of(),
-        ) catch { _ => 0 }
+        let rid_rs = db.query_params("SELECT rowid FROM event_logs WHERE is_paid_event = 0 AND created_at < ?", p.view_of())?
+        for i in 0..rid_rs.len() {
+            delete_fts_rowid(mut db, cell_i64(rid_rs.cell(i, 0)))?
+        }
         removed += db.exec_params("DELETE FROM event_logs WHERE is_paid_event = 0 AND created_at < ?", p.view_of())?
     }
     if (event_cutoff_ms > 0) {
         let p: Vec<bsqlite.OwnedVal> = [.Int(event_cutoff_ms)]
-        let _ = db.exec_params(
-            "DELETE FROM event_logs_trigrams WHERE event_id IN (SELECT id FROM event_logs WHERE is_paid_event != 0 AND created_at < ?)",
-            p.view_of(),
-        ) catch { _ => 0 }
+        let rid_rs = db.query_params("SELECT rowid FROM event_logs WHERE is_paid_event != 0 AND created_at < ?", p.view_of())?
+        for i in 0..rid_rs.len() {
+            delete_fts_rowid(mut db, cell_i64(rid_rs.cell(i, 0)))?
+        }
         removed += db.exec_params("DELETE FROM event_logs WHERE is_paid_event != 0 AND created_at < ?", p.view_of())?
     }
     removed
+}
+
+/// Loads up to `limit` (clamped to 1..=1000, default 100) most recent events ordered by created_at DESC, id DESC.
+pub fn load_recent_events(mut db: bsqlite.Database, limit: i64) -> Vec<EventRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let eff_limit = if (limit <= 0) { 100 } else if (limit > 1000) { 1000 } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(eff_limit)]
+    let rs = db.query_params(
+        """
+SELECT
+        id, session_id, created_at, updated_at, platform, channel,
+        stream_id, stream_title, stream_orientation, kind, is_paid_event, is_action,
+        user_id, user_name, display_name, avatar_url, user_color, roles_json,
+        raw_text, emotes_json, translated_text, source_lang, spoken_text, voice_id, speed,
+        amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
+        months, count, passed_filters, spoken, outcome, outcome_detail
+    FROM event_logs ORDER BY created_at DESC, id DESC LIMIT ?
+""",
+        p.view_of(),
+    )?
+    let out: Vec<EventRecord> = []
+    for i in 0..rs.len() {
+        out.push(scan_event_row(rs, i))
+    }
+    out
+}
+
+/// Checkpoints the WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and copies `db_path` to `dst_path`.
+pub fn backup_to(mut db: bsqlite.Database, db_path: str, dst_path: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+    ensure_parent_dir(dst_path)?
+    let _ = std.sys.Fs.copy_file(db_path, dst_path)?
 }
 
 pub fn list_sessions(mut db: bsqlite.Database, limit: i64) -> Vec<(i64, i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -1017,21 +1088,22 @@ test "guarded moderation outcome updates prevent late playback callbacks from un
     }
 }
 
-test "probe whether bsqlite v0.0.28 supports FTS5 trigram tokenizer" {
+test "probe whether bsqlite v0.0.28 supports FTS5 trigram tokenizer vs contentless_delete" {
     provide { std.sys.MemFs } {
         let db = bsqlite.Database.open_memory_rw()?
         defer { bsqlite.Database.close(move db) }
         init_schema(mut db)?
-        let fts_ok = try {
-            let _ = db.exec("CREATE VIRTUAL TABLE event_logs_fts USING fts5(raw_text, tokenize='trigram')")?
+        let fts_trigram_ok = try {
+            let _ = db.exec("CREATE VIRTUAL TABLE event_logs_fts_tri USING fts5(raw_text, tokenize='trigram')")?
             true
         } catch {
             bsqlite.Error.Unsupported => false
             bsqlite.Error.Sql { .. } => false
             _ => ?
         }
-        // Record whether FTS5 trigram tokenizer is supported (bsqlite v0.0.28 supports unicode61/porter, not trigram).
-        assert !fts_ok
+        // bsqlite v0.0.28 rejects tokenize='trigram' while supporting content='', contentless_delete=1, tokenize='unicode61'.
+        assert !fts_trigram_ok
+        assert fts5_table_exists(mut db)?
     }
 }
 

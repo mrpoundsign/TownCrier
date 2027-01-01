@@ -404,6 +404,12 @@ SELECT
     if (f.paid_only) {
         sql.push(" AND is_paid_event != 0")
     }
+    if (build_fts_where_clause(f.user_query, f.search) is .Some((fts_sql, fts_params))) {
+        sql.push(" AND ${fts_sql}")
+        for fp in fts_params {
+            params.push(bsqlite.OwnedVal.text(fp))
+        }
+    }
     sql.push(" ORDER BY created_at DESC, id DESC")
 
     let rs = db.query_params(sql, params.view_of())?

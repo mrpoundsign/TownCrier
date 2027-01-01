@@ -1809,27 +1809,28 @@ test "logs filters emit QueryLogsFiltered, preserve s.feed, and return dropped_b
     assert s.log_summary.total_bits == 250.0 && s.log_summary.total_subs == 2
     assert s.feed.len() == 1u64 && s.feed[0].id == "live-1"
 
-    // Real SQLite query: hide_bots=false returns dropped_bot rows, hide_bots=true hides them
-    provide { tc_sqlite3.Sqlite3Sys } {
-        let conn = tc_sqlite3.Db.open(":memory:") catch { _ => { assert false; return } }
-        defer { conn.close() }
-        tc_sqlite3.init_go_events_schema(conn) catch { _ => { assert false; return } }
-        tc_sqlite3.insert_event(conn, tc_eventlog.EventRecord {
+    // Real pure-Blood bsqlite v5 query: hide_bots=false returns dropped_bot rows, hide_bots=true hides them
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw() catch { _ => { assert false; return } }
+        defer { bsqlite.Database.close(move db) }
+        tc_eventlog.init_schema(mut db) catch { _ => { assert false; return } }
+        tc_eventlog.init_fts5_index(mut db) catch { _ => { assert false; return } }
+        tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
             id: "bot-msg-1", session_id: 42, created_at: 1797710000000, updated_at: 1797710000000
             platform: "twitch", channel: "mrpoundsign", kind: "message", is_paid_event: false
             user_id: "u-bot", user_name: "octothorpebot", display_name: "OctothorpeBot"
             raw_text: "Hello chat!", spoken_text: "", voice_id: "", outcome: tc_eventlog.OUTCOME_DROPPED_BOT
         }) catch { _ => { assert false; return } }
-        tc_sqlite3.insert_event(conn, tc_eventlog.EventRecord {
+        tc_eventlog.insert_event(mut db, tc_eventlog.EventRecord {
             id: "chat-msg-1", session_id: 42, created_at: 1797710001000, updated_at: 1797710001000
             platform: "twitch", channel: "mrpoundsign", kind: "message", is_paid_event: false
             user_id: "u-1", user_name: "alice", display_name: "Alice"
             raw_text: "Hi!", spoken_text: "Hi!", voice_id: "af_heart", outcome: tc_eventlog.OUTCOME_SPOKEN, spoken: true
         }) catch { _ => { assert false; return } }
 
-        let all_r = tc_sqlite3.query_events(conn, tc_eventlog.QueryFilter { session_id: 42, hide_bots: false }) catch { _ => { assert false; return } }
+        let all_r = tc_eventlog.query_events(mut db, tc_eventlog.QueryFilter { session_id: 42, hide_bots: false }) catch { _ => { assert false; return } }
         assert all_r.total_count == 2
-        let nobot_r = tc_sqlite3.query_events(conn, tc_eventlog.QueryFilter { session_id: 42, hide_bots: true }) catch { _ => { assert false; return } }
+        let nobot_r = tc_eventlog.query_events(mut db, tc_eventlog.QueryFilter { session_id: 42, hide_bots: true }) catch { _ => { assert false; return } }
         assert nobot_r.total_count == 1 && nobot_r.entries[0].id == "chat-msg-1"
     }
 }

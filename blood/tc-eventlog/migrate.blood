@@ -1,0 +1,1247 @@
+namespace tc_eventlog
+
+// Automatic one-way migrator for TownCrier EventLog v5 backed by pure-Blood bsqlite:
+// - Existing v5 (or legacy Blood v0-v4 without tokenize='trigram') DBs open read-write in place,
+//   create a canonical versioned pre-migration backup when schema changes are needed, upgrade
+//   columns via ALTER TABLE, drop legacy event_logs_trigrams, create v5 event_logs_fts, backfill
+//   FTS5 if needed, and stamp PRAGMA user_version = 5.
+// - Go v2-v4 DBs using unsupported FTS5 `tokenize='trigram'` (bsqlite.Error.Unsupported) are
+//   copied read-only (including uncheckpointed -wal) into `${db_path}.migrating`, verified by
+//   row count, WAL-checkpointed, BOTH handles closed before any rename, backed up to canonical
+//   `<stem>.YYYY-MM-DD-HHMMSS[-seq]-v<ver>.db` (preserving uncheckpointed `-wal` sidecar),
+//   atomically swapped in, rotated to MAX_DB_BACKUPS (protecting the latest backup per distinct
+//   schema version), and reopened.
+
+pub const MAX_DB_BACKUPS: u64 = 5u64
+
+@derive(Eq, Show)
+pub struct DbBackupInfo {
+    pub path: str
+    pub schema_version: i64
+    pub created_at_ms: i64
+    pub size_bytes: i64
+}
+
+@derive(Eq, Show)
+pub struct SchemaRegressionInfo {
+    pub saved_version: i64
+    pub supported_version: i64
+    pub candidate: Option<DbBackupInfo>
+    pub regressed: bool
+}
+
+fn try_remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        e => fail e
+    }
+}
+
+fn try_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn file_size_bytes(path: str) -> i64 needs { std.sys.Fs } {
+    let st_res: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if (st_res is .Some(st)) { st.len.to_i64() } else { 0 }
+}
+
+fn file_size_nonzero(path: str) -> bool needs { std.sys.Fs } {
+    file_size_bytes(path) > 0
+}
+
+fn file_mtime_ms(path: str) -> i64 needs { std.sys.Fs } {
+    let st_res: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if (st_res is .Some(st)) {
+        if (st.modified.ns > 0) {
+            return st.modified.ns / 1_000_000
+        }
+    }
+    0
+}
+
+fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => return }
+    if (!parent.is_empty()) {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            e => fail e
+        }
+    }
+}
+
+fn split_db_dir_and_stem(db_path: str) -> (str, str) {
+    let flavor = std.path.host_flavor()
+    let raw_dir = std.path.parent(db_path) catch { NotFound { .. } => "." }
+    let dir = if (raw_dir.is_empty()) { "." } else { raw_dir }
+    let base = std.path.file_name_in(flavor, db_path) catch { NotFound { .. } => db_path.clone() }
+    let dot_idx: Option<u64> = .None
+    let i: u64 = base.len()
+    while (i > 0u64) {
+        i -= 1u64
+        if (base.byte(i) == 46u8) { // '.'
+            dot_idx = .Some(i)
+            break
+        }
+    }
+    let stem = if (dot_idx is .Some(di)) {
+        if (di > 0u64) { base[0u64..di].clone() } else { base.clone() }
+    } else {
+        base.clone()
+    }
+    let clean_stem = if (stem.is_empty()) { base } else { stem }
+    (dir, clean_stem)
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if (s.is_empty()) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 48u8 || b > 57u8) { return false }
+    }
+    true
+}
+
+fn parse_digits_i64(s: str) -> Option<i64> {
+    if (!is_ascii_digits(s)) { return .None }
+    let v: i64 = 0
+    for i in 0..s.len() {
+        let d = (s.byte(i) - 48u8).to_i64()
+        if (v > (std.i64.MAX - d) / 10) { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month_i64(year: i64, month: i64) -> i64 {
+    if (month == 2) {
+        if (is_leap_year(year)) { 29 } else { 28 }
+    } else if (month == 4 || month == 6 || month == 9 || month == 11) {
+        30
+    } else {
+        31
+    }
+}
+
+/// Howard Hinnant `days_from_civil`: converts Gregorian UTC date to days since 1970-01-01.
+fn days_from_civil_i64(year: i64, month: i64, day: i64) -> i64 {
+    let y = if (month <= 2) { year - 1 } else { year }
+    let era = if (y >= 0) { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if (month > 2) { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Howard Hinnant `civil_from_days`: converts days since 1970-01-01 to `(year, month, day)`.
+fn civil_from_days_i64(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = if (z >= 0) { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if (mp < 10) { mp + 3 } else { mp - 9 }
+    let year = if (m <= 2) { y + 1 } else { y }
+    (year, m, d)
+}
+
+fn push_padded_digits(mut out: str, val: i64, width: u64) {
+    let s = "${val}"
+    let i = s.len()
+    while (i < width) {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(s)
+}
+
+/// Formats UTC `epoch_ms` as `YYYY-MM-DD-HHMMSS` (negative timestamps clamp to Unix epoch).
+pub fn format_utc_backup_ts(epoch_ms: i64) -> str {
+    let eff_ms = if (epoch_ms > 0) { epoch_ms } else { 0 }
+    let total_sec = eff_ms / 1000
+    let days = total_sec / 86400
+    let sod = total_sec % 86400
+    let hour = sod / 3600
+    let minute = (sod % 3600) / 60
+    let second = sod % 60
+    let (year, month, day) = civil_from_days_i64(days)
+    let out = ""
+    push_padded_digits(mut out, year, 4u64)
+    out.push("-")
+    push_padded_digits(mut out, month, 2u64)
+    out.push("-")
+    push_padded_digits(mut out, day, 2u64)
+    out.push("-")
+    push_padded_digits(mut out, hour, 2u64)
+    push_padded_digits(mut out, minute, 2u64)
+    push_padded_digits(mut out, second, 2u64)
+    out
+}
+
+fn ymd_hms_to_epoch_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    if (month < 1 || month > 12) { return .None }
+    if (day < 1 || day > days_in_month_i64(year, month)) { return .None }
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) { return .None }
+    let days = days_from_civil_i64(year, month, day)
+    let total_sec = days * 86400 + hour * 3600 + minute * 60 + second
+    .Some(total_sec * 1000)
+}
+
+fn parse_canonical_ts_ms(ts: str) -> Option<i64> {
+    if (ts.len() != 17u64) { return .None }
+    if (ts.byte(4u64) != 45u8 || ts.byte(7u64) != 45u8 || ts.byte(10u64) != 45u8) { return .None }
+    let .Some(year) = parse_digits_i64(ts[0u64..4u64]) else { return .None }
+    let .Some(month) = parse_digits_i64(ts[5u64..7u64]) else { return .None }
+    let .Some(day) = parse_digits_i64(ts[8u64..10u64]) else { return .None }
+    let .Some(hour) = parse_digits_i64(ts[11u64..13u64]) else { return .None }
+    let .Some(minute) = parse_digits_i64(ts[13u64..15u64]) else { return .None }
+    let .Some(second) = parse_digits_i64(ts[15u64..17u64]) else { return .None }
+    ymd_hms_to_epoch_ms(year, month, day, hour, minute, second)
+}
+
+fn parse_legacy_ts_ms(ts_part: str) -> i64 {
+    let parts = ts_part.split("-")
+    if (parts.len() < 2u64) { return 0 }
+    let d_part = parts[0]
+    let t_part = parts[1]
+    if (d_part.len() != 8u64 || t_part.len() < 6u64) { return 0 }
+    let .Some(year) = parse_digits_i64(d_part[0u64..4u64]) else { return 0 }
+    let .Some(month) = parse_digits_i64(d_part[4u64..6u64]) else { return 0 }
+    let .Some(day) = parse_digits_i64(d_part[6u64..8u64]) else { return 0 }
+    let .Some(hour) = parse_digits_i64(t_part[0u64..2u64]) else { return 0 }
+    let .Some(minute) = parse_digits_i64(t_part[2u64..4u64]) else { return 0 }
+    let .Some(second) = parse_digits_i64(t_part[4u64..6u64]) else { return 0 }
+    ymd_hms_to_epoch_ms(year, month, day, hour, minute, second) ?? 0
+}
+
+fn last_index_of(hay: str, needle: str) -> Option<u64> {
+    let nlen = needle.len()
+    if (nlen == 0u64 || nlen > hay.len()) { return .None }
+    let found: Option<u64> = .None
+    let pos: u64 = 0u64
+    loop {
+        let hit_opt: Option<u64> = try { .Some(hay.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(hi) = hit_opt else { break }
+        found = .Some(hi)
+        pos = hi + 1u64
+        if (pos + nlen > hay.len()) { break }
+    }
+    found
+}
+
+/// Parses a versioned backup filename matching either:
+/// - Canonical Go format: `<stem>.YYYY-MM-DD-HHMMSS[-seq]-v<ver>.db`
+/// - Legacy Go format: `<stem>.v<ver>.<YYYYMMDD-HHMMSS>.bak.db`
+/// Returns `Some((schema_version, created_at_ms, seq))` on match.
+pub fn parse_db_backup_filename(file_name: str, stem: str) -> Option<(i64, i64, i64)> {
+    // Format 1 (canonical): <stem>.YYYY-MM-DD-HHMMSS[-seq]-v<ver>.db
+    let dot_prefix = "${stem}."
+    if (file_name.starts_with(dot_prefix) &&
+        file_name.ends_with(".db") &&
+        !file_name.ends_with(".bak.db") &&
+        file_name != "${stem}.db") {
+        let mid_end = file_name.len() - 3u64
+        let mid = file_name[dot_prefix.len()..mid_end].clone()
+        if (last_index_of(mid, "-v") is .Some(v_idx)) {
+            if (v_idx > 0u64) {
+                let ts_part = mid[0u64..v_idx].clone()
+                let ver_str = mid[(v_idx + 2u64)..mid.len()].clone()
+                if (parse_digits_i64(ver_str) is .Some(ver)) {
+                    if (ts_part.len() >= 17u64) {
+                        if (parse_canonical_ts_ms(ts_part[0u64..17u64].clone()) is .Some(ts_ms)) {
+                            if (ts_part.len() == 17u64) {
+                                return .Some((ver, ts_ms, 0))
+                            }
+                            if (ts_part.len() > 18u64 && ts_part.byte(17u64) == 45u8) {
+                                if (parse_digits_i64(ts_part[18u64..ts_part.len()].clone()) is .Some(seq)) {
+                                    return .Some((ver, ts_ms, seq))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Format 2 (legacy): <stem>.v<ver>.<ts>.bak.db
+    let leg_prefix = "${stem}.v"
+    let leg_suffix = ".bak.db"
+    if (!file_name.starts_with(leg_prefix) || !file_name.ends_with(leg_suffix)) {
+        return .None
+    }
+    let leg_end = file_name.len() - leg_suffix.len()
+    let leg_mid = file_name[leg_prefix.len()..leg_end].clone()
+    let dot_opt: Option<u64> = try { .Some(leg_mid.find(".")?) } catch { NotFound { .. } => .None }
+    let .Some(dot_i) = dot_opt else { return .None }
+    let ver_str = leg_mid[0u64..dot_i].clone()
+    let ts_part = leg_mid[(dot_i + 1u64)..leg_mid.len()].clone()
+    if (ver_str.is_empty() || ts_part.is_empty()) { return .None }
+    let .Some(ver) = parse_digits_i64(ver_str) else { return .None }
+    .Some((ver, parse_legacy_ts_ms(ts_part), 0))
+}
+
+fn resolve_backup_epoch_ms(db_path: str, now_ms: i64) -> i64 needs { std.sys.Fs } {
+    if (now_ms > 0) {
+        return now_ms
+    }
+    file_mtime_ms(db_path)
+}
+
+fn choose_versioned_backup_path(dir: str, stem: str, ts_str: str, old_ver: i64) -> str needs { std.sys.Fs } {
+    let ver_tok = if (old_ver >= 0) { old_ver } else { 0 }
+    let first = std.path.join(dir, "${stem}.${ts_str}-v${ver_tok}.db")
+    if (!path_exists(first)) {
+        return first
+    }
+    let seq: i64 = 1
+    loop {
+        let cand = std.path.join(dir, "${stem}.${ts_str}-${seq}-v${ver_tok}.db")
+        if (!path_exists(cand)) {
+            return cand
+        }
+        seq += 1
+    }
+}
+
+struct BackupSortEntry {
+    name: str
+    path: str
+    schema_version: i64
+    created_at_ms: i64
+    seq: i64
+    size_bytes: i64
+}
+
+fn cmp_backup_oldest_first(a: BackupSortEntry, b: BackupSortEntry) -> Ordering {
+    if (a.created_at_ms != b.created_at_ms) {
+        return a.created_at_ms.cmp(b.created_at_ms)
+    }
+    if (a.seq != b.seq) {
+        return a.seq.cmp(b.seq)
+    }
+    a.name.cmp(b.name)
+}
+
+fn cmp_backup_newest_first(a: BackupSortEntry, b: BackupSortEntry) -> Ordering {
+    if (a.created_at_ms != b.created_at_ms) {
+        return b.created_at_ms.cmp(a.created_at_ms)
+    }
+    if (a.seq != b.seq) {
+        return b.seq.cmp(a.seq)
+    }
+    b.path.cmp(a.path)
+}
+
+fn collect_backup_entries(dir: str, stem: str) -> Vec<BackupSortEntry> needs { std.sys.Fs } {
+    let list_res: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = list_res else { return [] }
+    let out: Vec<BackupSortEntry> = []
+    for e in entries {
+        if (e.kind == .Dir) { continue }
+        if (parse_db_backup_filename(e.name, stem) is .Some((ver, ts_ms, seq))) {
+            let full = std.path.join(dir, e.name)
+            let sz = file_size_bytes(full)
+            let eff_ts = if (ts_ms > 0) { ts_ms } else { file_mtime_ms(full) }
+            out.push(BackupSortEntry {
+                name: e.name.clone()
+                path: full
+                schema_version: ver
+                created_at_ms: eff_ts
+                seq: seq
+                size_bytes: sz
+            })
+        }
+    }
+    out
+}
+
+/// Lists metadata for all versioned SQLite backups matching `db_path`, sorted newest-first.
+pub fn list_backup_infos(db_path: str) -> Vec<DbBackupInfo> needs { std.sys.Fs } {
+    let trimmed = db_path.trim()
+    if (trimmed.is_empty() || trimmed == ":memory:") {
+        return []
+    }
+    let (dir, stem) = split_db_dir_and_stem(trimmed)
+    let entries = collect_backup_entries(dir, stem)
+    entries.sort_by(cmp_backup_newest_first)
+    let out: Vec<DbBackupInfo> = []
+    for e in entries {
+        out.push(DbBackupInfo {
+            path: e.path.clone()
+            schema_version: e.schema_version
+            created_at_ms: e.created_at_ms
+            size_bytes: e.size_bytes
+        })
+    }
+    out
+}
+
+/// Keeps at most `keep` backups (default `MAX_DB_BACKUPS`), sorting oldest-first and always
+/// protecting the newest backup of each distinct `schema_version`. Quietly removes matching
+/// `-wal` and `-shm` sidecars alongside any pruned backup file.
+fn prune_old_backups(dir: str, stem: str, keep: u64) needs { std.sys.Fs } {
+    let eff_keep = if (keep == 0u64) { MAX_DB_BACKUPS } else { keep }
+    let all = collect_backup_entries(dir, stem)
+    if (all.len() <= eff_keep) {
+        return
+    }
+    all.sort_by(cmp_backup_oldest_first)
+
+    let latest_for_ver: Map<i64, str> = Map.new()
+    for it in all {
+        latest_for_ver.insert(it.schema_version, it.name.clone())
+    }
+    let protected: Set<str> = Set.new()
+    for ver in latest_for_ver.keys_view() {
+        if (latest_for_ver.lookup(ver) is .Some(name)) {
+            let _ = protected.insert(name)
+        }
+    }
+
+    let remaining = all.len()
+    for it in all {
+        if (remaining <= eff_keep) {
+            break
+        }
+        if (protected.contains(it.name)) {
+            continue
+        }
+        try_remove_quiet(it.path)
+        try_remove_quiet("${it.path}-wal")
+        try_remove_quiet("${it.path}-shm")
+        remaining -= 1u64
+    }
+}
+
+/// Checks whether the database's `PRAGMA user_version` is newer than `SCHEMA_VERSION` and, if so,
+/// selects the highest compatible backup (`schema_version <= SCHEMA_VERSION`, newest on tie).
+pub fn check_schema_regression(mut db: bsqlite.Database, db_path: str) -> SchemaRegressionInfo needs { std.sys.Fs } fails { bsqlite.Error } {
+    let uv_rs = db.query("PRAGMA user_version")?
+    let saved = if (uv_rs.len() > 0u64) { cell_i64(uv_rs.cell(0, 0)) } else { 0 }
+    if (saved <= SCHEMA_VERSION) {
+        return SchemaRegressionInfo {
+            saved_version: saved
+            supported_version: SCHEMA_VERSION
+            candidate: .None
+            regressed: false
+        }
+    }
+    let infos = list_backup_infos(db_path)
+    let best: Option<DbBackupInfo> = .None
+    for info in infos {
+        if (info.schema_version > SCHEMA_VERSION) {
+            continue
+        }
+        if (best is .Some(cur)) {
+            if (info.schema_version > cur.schema_version) {
+                best = .Some(info.clone())
+            }
+        } else {
+            best = .Some(info.clone())
+        }
+    }
+    SchemaRegressionInfo {
+        saved_version: saved
+        supported_version: SCHEMA_VERSION
+        candidate: best
+        regressed: true
+    }
+}
+
+fn table_exists_on(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+    let rs = db.query_params("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1", p.view_of())?
+    rs.len() > 0u64
+}
+
+fn table_columns_on(mut db: bsqlite.Database, table_name: str) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA table_info(${table_name})")?
+    let cols: Set<str> = Set.new()
+    for i in 0..rs.len() {
+        let name = std.text.ascii_lower_str(cell_str(rs.cell(i, 1)).trim())
+        if (!name.is_empty()) {
+            let _ = cols.insert(name)
+        }
+    }
+    cols
+}
+
+fn has_all_columns(cols: Set<str>, required: [str]) -> bool {
+    for c in required {
+        if (!cols.contains(c)) {
+            return false
+        }
+    }
+    true
+}
+
+fn required_session_columns() -> Vec<str> {
+    ["id", "started_at", "ended_at", "platforms_json", "channels_json"]
+}
+
+fn required_event_columns() -> Vec<str> {
+    [
+        "id", "session_id", "created_at", "updated_at", "platform", "channel",
+        "stream_id", "stream_title", "stream_orientation", "kind", "is_paid_event", "is_action",
+        "user_id", "user_name", "display_name", "avatar_url", "user_color", "roles_json",
+        "raw_text", "emotes_json", "translated_text", "source_lang", "spoken_text", "voice_id", "speed",
+        "amount", "unit_amount", "currency", "item_name", "sub_tier", "recipient", "reward_id", "reward_title",
+        "months", "count", "passed_filters", "spoken", "outcome", "outcome_detail",
+    ]
+}
+
+/// Reports whether an existing database requires an in-place v5 schema migration and returns its
+/// current `PRAGMA user_version`. Returns `(false, user_version)` for brand-new databases where
+/// `event_logs` does not yet exist.
+pub fn needs_migration(mut db: bsqlite.Database) -> (bool, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let uv_rs = db.query("PRAGMA user_version")?
+    let old_ver = if (uv_rs.len() > 0u64) { cell_i64(uv_rs.cell(0, 0)) } else { 0 }
+    if (!table_exists_on(mut db, "event_logs")?) {
+        return (false, old_ver)
+    }
+    if (old_ver < SCHEMA_VERSION) {
+        return (true, old_ver)
+    }
+    if (!table_exists_on(mut db, "stream_sessions")?) {
+        return (true, old_ver)
+    }
+    if (!fts5_table_exists(mut db)?) {
+        return (true, old_ver)
+    }
+    if (table_exists_on(mut db, "event_logs_trigrams")?) {
+        return (true, old_ver)
+    }
+    let ss_cols = table_columns_on(mut db, "stream_sessions")?
+    let req_ss = required_session_columns()
+    if (!has_all_columns(ss_cols, req_ss.view_of())) {
+        return (true, old_ver)
+    }
+    let ev_cols = table_columns_on(mut db, "event_logs")?
+    let req_ev = required_event_columns()
+    if (!has_all_columns(ev_cols, req_ev.view_of())) {
+        return (true, old_ver)
+    }
+    (false, old_ver)
+}
+
+fn try_wal_checkpoint(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = try {
+        let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        true
+    } catch {
+        bsqlite.Error.Unsupported => false
+        bsqlite.Error.Usage => false
+        e => fail e
+    }
+}
+
+fn create_pre_migration_backup_inplace(mut db: bsqlite.Database, db_path: str, old_ver: i64, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    if (!file_size_nonzero(db_path)) {
+        return
+    }
+    try_wal_checkpoint(mut db)?
+    let (dir, stem) = split_db_dir_and_stem(db_path)
+    let ts_str = format_utc_backup_ts(resolve_backup_epoch_ms(db_path, now_ms))
+    let bak_path = choose_versioned_backup_path(dir, stem, ts_str, old_ver)
+    let tmp_path = "${bak_path}.tmp"
+
+    let copy_res: Result<(), std.sys.IoError> = try {
+        let _ = std.sys.Fs.copy_file(db_path, tmp_path)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if (copy_res is .Err(copy_err)) {
+        try_remove_quiet(tmp_path)
+        fail copy_err
+    }
+
+    let ren_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp_path, bak_path)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if (ren_res is .Err(ren_err)) {
+        try_remove_quiet(tmp_path)
+        fail ren_err
+    }
+    prune_old_backups(dir, stem, MAX_DB_BACKUPS)
+}
+
+fn col_or_default(cols: Set<str>, name: str, default_sql: str) -> str {
+    if (cols.contains(name)) { name.clone() } else { default_sql.clone() }
+}
+
+fn build_session_select_sql(cols: Set<str>) -> str {
+    let c_id = col_or_default(cols, "id", "rowid")
+    let c_started = col_or_default(cols, "started_at", "0")
+    let c_ended = col_or_default(cols, "ended_at", "0")
+    let c_plats = col_or_default(cols, "platforms_json", "'[]'")
+    let c_chans = col_or_default(cols, "channels_json", "'[]'")
+    "SELECT ${c_id}, ${c_started}, ${c_ended}, ${c_plats}, ${c_chans} FROM stream_sessions ORDER BY id ASC"
+}
+
+fn build_event_select_sql(cols: Set<str>, with_rowid_filter: bool) -> str {
+    let c_id = col_or_default(cols, "id", "CAST(rowid AS TEXT)")
+    let c_sid = col_or_default(cols, "session_id", "0")
+    let c_created = col_or_default(cols, "created_at", "0")
+    let c_updated = col_or_default(cols, "updated_at", "0")
+    let c_plat = col_or_default(cols, "platform", "''")
+    let c_chan = col_or_default(cols, "channel", "''")
+    let c_stream_id = col_or_default(cols, "stream_id", "''")
+    let c_stream_title = col_or_default(cols, "stream_title", "''")
+    let c_stream_orient = col_or_default(cols, "stream_orientation", "''")
+    let c_kind = col_or_default(cols, "kind", "'message'")
+    let c_paid = col_or_default(cols, "is_paid_event", "0")
+    let c_action = col_or_default(cols, "is_action", "0")
+    let c_uid = col_or_default(cols, "user_id", "''")
+    let c_uname = col_or_default(cols, "user_name", "''")
+    let c_dname = col_or_default(cols, "display_name", "''")
+    let c_avatar = col_or_default(cols, "avatar_url", "''")
+    let c_color = col_or_default(cols, "user_color", "''")
+    let c_roles = col_or_default(cols, "roles_json", "'[]'")
+    let c_raw = col_or_default(cols, "raw_text", "''")
+    let c_emotes = col_or_default(cols, "emotes_json", "'[]'")
+    let c_trans = col_or_default(cols, "translated_text", "''")
+    let c_lang = col_or_default(cols, "source_lang", "''")
+    let c_spoken_txt = col_or_default(cols, "spoken_text", "''")
+    let c_voice = col_or_default(cols, "voice_id", "''")
+    let c_speed = col_or_default(cols, "speed", "1.0")
+    let c_amount = col_or_default(cols, "amount", "0.0")
+    let c_unit_amount = col_or_default(cols, "unit_amount", "0.0")
+    let c_curr = col_or_default(cols, "currency", "''")
+    let c_item = col_or_default(cols, "item_name", "''")
+    let c_sub_tier = col_or_default(cols, "sub_tier", "''")
+    let c_recip = col_or_default(cols, "recipient", "''")
+    let c_rew_id = col_or_default(cols, "reward_id", "''")
+    let c_rew_title = col_or_default(cols, "reward_title", "''")
+    let c_months = col_or_default(cols, "months", "0")
+    let c_count = col_or_default(cols, "count", "0")
+    let c_passed = col_or_default(cols, "passed_filters", "0")
+    let c_spoken = col_or_default(cols, "spoken", "0")
+    let c_outcome = col_or_default(cols, "outcome", "''")
+    let c_detail = col_or_default(cols, "outcome_detail", "''")
+    let where_clause = if (with_rowid_filter) { " WHERE rowid > ?" } else { "" }
+    "SELECT rowid, ${c_id}, ${c_sid}, ${c_created}, ${c_updated}, ${c_plat}, ${c_chan}, ${c_stream_id}, ${c_stream_title}, ${c_stream_orient}, ${c_kind}, ${c_paid}, ${c_action}, ${c_uid}, ${c_uname}, ${c_dname}, ${c_avatar}, ${c_color}, ${c_roles}, ${c_raw}, ${c_emotes}, ${c_trans}, ${c_lang}, ${c_spoken_txt}, ${c_voice}, ${c_speed}, ${c_amount}, ${c_unit_amount}, ${c_curr}, ${c_item}, ${c_sub_tier}, ${c_recip}, ${c_rew_id}, ${c_rew_title}, ${c_months}, ${c_count}, ${c_passed}, ${c_spoken}, ${c_outcome}, ${c_detail} FROM event_logs${where_clause} ORDER BY rowid ASC LIMIT 1000"
+}
+
+fn count_rows(mut db: bsqlite.Database, table_name: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT COUNT(*) FROM ${table_name}")?
+    if (rs.len() == 0u64) { 0 } else { cell_i64(rs.cell(0, 0)) }
+}
+
+/// Copies a Go v2-v4 database (opened read-only, including uncheckpointed WAL) into a brand-new
+/// v5 database file at `mig_path`, verifies row counts, checkpoints WAL, closes BOTH handles
+/// before returning so callers can safely perform file renames on Windows and POSIX, and returns
+/// the source database's `PRAGMA user_version`.
+fn build_migrated_v5_file(src_path: str, mig_path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let src = bsqlite.Database.open(src_path)?
+    defer { bsqlite.Database.close(move src) }
+
+    let uv_rs = src.query("PRAGMA user_version")?
+    let old_ver = if (uv_rs.len() > 0u64) { cell_i64(uv_rs.cell(0, 0)) } else { 0 }
+
+    let has_sessions = table_exists_on(mut src, "stream_sessions")?
+    let has_events = table_exists_on(mut src, "event_logs")?
+    let has_meta = table_exists_on(mut src, "eventlog_meta")?
+
+    let dst = bsqlite.Database.open_rw(mig_path)?
+    defer { bsqlite.Database.close(move dst) }
+
+    let src_session_count: i64 = if (has_sessions) { count_rows(mut src, "stream_sessions")? } else { 0 }
+    let src_event_count: i64 = if (has_events) { count_rows(mut src, "event_logs")? } else { 0 }
+
+    let sess_cols: Set<str> = if (has_sessions) { table_columns_on(mut src, "stream_sessions")? } else { Set.new() }
+    let ev_cols: Set<str> = if (has_events) { table_columns_on(mut src, "event_logs")? } else { Set.new() }
+    let sess_sql = build_session_select_sql(sess_cols)
+    let ev_first_sql = build_event_select_sql(ev_cols, false)
+    let ev_next_sql = build_event_select_sql(ev_cols, true)
+
+    dst.transaction { mut tx =>
+        let _ = tx.exec(SCHEMA_SQL)?
+        init_fts5_index(mut tx)?
+
+        // Copy stream_sessions preserving exact IDs
+        if (has_sessions) {
+            let srs = src.query(sess_sql)?
+            for i in 0..srs.len() {
+                let p: Vec<bsqlite.OwnedVal> = [
+                    .Int(cell_i64(srs.cell(i, 0)))
+                    .Int(cell_i64(srs.cell(i, 1)))
+                    .Int(cell_i64(srs.cell(i, 2)))
+                    bsqlite.OwnedVal.text(cell_str(srs.cell(i, 3)))
+                    bsqlite.OwnedVal.text(cell_str(srs.cell(i, 4)))
+                ]
+                let _ = tx.exec_params(
+                    "INSERT INTO stream_sessions(id, started_at, ended_at, platforms_json, channels_json) VALUES(?, ?, ?, ?, ?)",
+                    p.view_of(),
+                )?
+            }
+        }
+
+        // Copy eventlog_meta if present
+        if (has_meta) {
+            let mrs = src.query("SELECT key, value FROM eventlog_meta")?
+            for i in 0..mrs.len() {
+                let p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(cell_str(mrs.cell(i, 0)))
+                    bsqlite.OwnedVal.text(cell_str(mrs.cell(i, 1)))
+                ]
+                let _ = tx.exec_params(
+                    "INSERT OR REPLACE INTO eventlog_meta(key, value) VALUES(?, ?)",
+                    p.view_of(),
+                )?
+            }
+        }
+
+        // Stream event_logs in keyset-paginated batches of 1000 and populate event_logs_fts
+        if (has_events) {
+            let last_src_rowid: i64 = 0
+            let first = true
+            loop {
+                let rs = if (first) {
+                    first = false
+                    src.query(ev_first_sql)?
+                } else {
+                    let bp: Vec<bsqlite.OwnedVal> = [.Int(last_src_rowid)]
+                    src.query_params(ev_next_sql, bp.view_of())?
+                }
+                if (rs.len() == 0u64) {
+                    break
+                }
+                for i in 0..rs.len() {
+                    last_src_rowid = cell_i64(rs.cell(i, 0))
+                    let raw_speed = cell_f64(rs.cell(i, 25))
+                    let roles_raw = cell_str(rs.cell(i, 18))
+                    let emotes_raw = cell_str(rs.cell(i, 20))
+                    let rec = EventRecord {
+                        id: cell_str(rs.cell(i, 1))
+                        session_id: cell_i64(rs.cell(i, 2))
+                        created_at: cell_i64(rs.cell(i, 3))
+                        updated_at: cell_i64(rs.cell(i, 4))
+                        platform: cell_str(rs.cell(i, 5))
+                        channel: cell_str(rs.cell(i, 6))
+                        stream_id: cell_str(rs.cell(i, 7))
+                        stream_title: cell_str(rs.cell(i, 8))
+                        stream_orientation: cell_str(rs.cell(i, 9))
+                        kind: cell_str(rs.cell(i, 10))
+                        is_paid_event: cell_i64(rs.cell(i, 11)) != 0
+                        is_action: cell_i64(rs.cell(i, 12)) != 0
+                        user_id: cell_str(rs.cell(i, 13))
+                        user_name: cell_str(rs.cell(i, 14))
+                        display_name: cell_str(rs.cell(i, 15))
+                        avatar_url: cell_str(rs.cell(i, 16))
+                        user_color: cell_str(rs.cell(i, 17))
+                        roles_json: if (roles_raw.trim().is_empty()) { "[]" } else { roles_raw }
+                        raw_text: cell_str(rs.cell(i, 19))
+                        emotes_json: if (emotes_raw.trim().is_empty()) { "[]" } else { emotes_raw }
+                        translated_text: cell_str(rs.cell(i, 21))
+                        source_lang: cell_str(rs.cell(i, 22))
+                        spoken_text: cell_str(rs.cell(i, 23))
+                        voice_id: cell_str(rs.cell(i, 24))
+                        speed: if (raw_speed > 0.0) { raw_speed } else { 1.0 }
+                        amount: cell_f64(rs.cell(i, 26))
+                        unit_amount: cell_f64(rs.cell(i, 27))
+                        currency: cell_str(rs.cell(i, 28))
+                        item_name: cell_str(rs.cell(i, 29))
+                        sub_tier: cell_str(rs.cell(i, 30))
+                        recipient: cell_str(rs.cell(i, 31))
+                        reward_id: cell_str(rs.cell(i, 32))
+                        reward_title: cell_str(rs.cell(i, 33))
+                        months: cell_i64(rs.cell(i, 34))
+                        count: cell_i64(rs.cell(i, 35))
+                        passed_filters: cell_i64(rs.cell(i, 36)) != 0
+                        spoken: cell_i64(rs.cell(i, 37)) != 0
+                        outcome: cell_str(rs.cell(i, 38))
+                        outcome_detail: cell_str(rs.cell(i, 39))
+                    }
+                    let ins_p: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(rec.id)
+                        .Int(rec.session_id)
+                        .Int(rec.created_at)
+                        .Int(if (rec.updated_at > 0) { rec.updated_at } else { rec.created_at })
+                        bsqlite.OwnedVal.text(rec.platform)
+                        bsqlite.OwnedVal.text(rec.channel)
+                        bsqlite.OwnedVal.text(rec.stream_id)
+                        bsqlite.OwnedVal.text(rec.stream_title)
+                        bsqlite.OwnedVal.text(rec.stream_orientation)
+                        bsqlite.OwnedVal.text(rec.kind)
+                        .Int(if (rec.is_paid_event) { 1 } else { 0 })
+                        .Int(if (rec.is_action) { 1 } else { 0 })
+                        bsqlite.OwnedVal.text(rec.user_id)
+                        bsqlite.OwnedVal.text(rec.user_name)
+                        bsqlite.OwnedVal.text(rec.display_name)
+                        bsqlite.OwnedVal.text(rec.avatar_url)
+                        bsqlite.OwnedVal.text(rec.user_color)
+                        bsqlite.OwnedVal.text(rec.roles_json)
+                        bsqlite.OwnedVal.text(rec.raw_text)
+                        bsqlite.OwnedVal.text(rec.emotes_json)
+                        bsqlite.OwnedVal.text(rec.translated_text)
+                        bsqlite.OwnedVal.text(rec.source_lang)
+                        bsqlite.OwnedVal.text(rec.spoken_text)
+                        bsqlite.OwnedVal.text(rec.voice_id)
+                        .Real(rec.speed)
+                        .Real(rec.amount)
+                        .Real(rec.unit_amount)
+                        bsqlite.OwnedVal.text(rec.currency)
+                        bsqlite.OwnedVal.text(rec.item_name)
+                        bsqlite.OwnedVal.text(rec.sub_tier)
+                        bsqlite.OwnedVal.text(rec.recipient)
+                        bsqlite.OwnedVal.text(rec.reward_id)
+                        bsqlite.OwnedVal.text(rec.reward_title)
+                        .Int(rec.months)
+                        .Int(rec.count)
+                        .Int(if (rec.passed_filters) { 1 } else { 0 })
+                        .Int(if (rec.spoken) { 1 } else { 0 })
+                        bsqlite.OwnedVal.text(rec.outcome)
+                        bsqlite.OwnedVal.text(rec.outcome_detail)
+                    ]
+                    let _ = tx.exec_params(
+                        """
+INSERT INTO event_logs(
+    id, session_id, created_at, updated_at, platform, channel,
+    stream_id, stream_title, stream_orientation, kind, is_paid_event, is_action,
+    user_id, user_name, display_name, avatar_url, user_color, roles_json,
+    raw_text, emotes_json, translated_text, source_lang, spoken_text, voice_id, speed,
+    amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
+    months, count, passed_filters, spoken, outcome, outcome_detail
+) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+                        ins_p.view_of(),
+                    )?
+                    let dst_rowid = tx.last_insert_rowid()
+                    upsert_fts_for_rowid(mut tx, dst_rowid, rec)?
+                }
+                if (rs.len() < 1000u64) {
+                    break
+                }
+            }
+        }
+
+        let dst_session_count = count_rows(mut tx, "stream_sessions")?
+        let dst_event_count = count_rows(mut tx, "event_logs")?
+        if (dst_session_count != src_session_count || dst_event_count != src_event_count) {
+            fail bsqlite.Error.Corrupt
+        }
+        let _ = tx.exec("PRAGMA user_version = 5")?
+    }?
+
+    try_wal_checkpoint(mut dst)?
+    // Both `dst` and `src` are closed by their `defer` blocks right here upon function exit.
+    old_ver
+}
+
+fn configure_open_rw_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        true
+    } catch {
+        bsqlite.Error.Unsupported | bsqlite.Error.Usage | bsqlite.Error.Sql { .. } => false
+        bsqlite.Error.Io | bsqlite.Error.Busy | bsqlite.Error.Truncated => false
+        bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.NotFound => false
+        bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit => false
+        bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Constraint => false
+        bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+    }
+}
+
+/// Opens a pure-Blood bsqlite v5 EventLog database at `db_path`, automatically migrating:
+/// - Legacy Blood v0-v4 databases in place (creates versioned backup `<stem>.YYYY-MM-DD-HHMMSS[-seq]-v<ver>.db`
+///   before modifying, ALTER TABLE columns, drop `event_logs_trigrams`, create v5 `event_logs_fts`,
+///   backfill FTS5, set `user_version = 5`, rotate backups keeping `MAX_DB_BACKUPS`).
+/// - Go v2-v4 databases containing unsupported `tokenize='trigram'` virtual tables via a
+///   crash-safe one-way migration creating a versioned backup (preserving uncheckpointed `-wal`
+///   sidecar alongside it), rotating old backups, and preserving all data.
+/// When `now_ms <= 0`, falls back to `db_path`'s filesystem mtime (or Unix epoch if unavailable).
+pub fn open_or_migrate_eventlog(db_path: str, now_ms: i64 = 0) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    ensure_parent_dir(db_path)?
+
+    let open_res: Result<bsqlite.Database, bsqlite.Error> = try {
+        let db = bsqlite.Database.open_rw(db_path)?
+        .Ok(move db)
+    } catch {
+        e => .Err(e)
+    }
+    match (move open_res) {
+        .Ok(db) => {
+            errdefer { bsqlite.Database.close(move db) }
+            configure_open_rw_pragmas(mut db)
+            let (mig_needed, old_ver) = needs_migration(mut db)?
+            if (mig_needed) {
+                create_pre_migration_backup_inplace(mut db, db_path, old_ver, now_ms)?
+            }
+            init_schema(mut db)?
+            return move db
+        }
+        .Err(bsqlite.Error.Unsupported) => ()
+        .Err(e) => fail e
+    }
+
+    // One-way migration from Go v2-v4 (tokenize='trigram') -> v5 (contentless_delete=1 unicode61)
+    let mig_path = "${db_path}.migrating"
+    try_remove_file(mig_path)?
+    try_remove_file("${mig_path}-wal")?
+    try_remove_file("${mig_path}-shm")?
+
+    // build_migrated_v5_file guarantees BOTH src and dst handles are closed before any rename!
+    let old_ver = build_migrated_v5_file(db_path, mig_path)?
+
+    let (dir, stem) = split_db_dir_and_stem(db_path)
+    let ts_str = format_utc_backup_ts(resolve_backup_epoch_ms(db_path, now_ms))
+    let bak_path = choose_versioned_backup_path(dir, stem, ts_str, old_ver)
+
+    std.sys.Fs.rename(db_path, bak_path)?
+    let wal_path = "${db_path}-wal"
+    let bak_wal_path = "${bak_path}-wal"
+    let moved_wal = false
+    if (file_size_nonzero(wal_path)) {
+        std.sys.Fs.rename(wal_path, bak_wal_path)?
+        moved_wal = true
+    } else {
+        try_remove_file(wal_path)?
+    }
+    try_remove_file("${db_path}-shm")?
+
+    let swap_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(mig_path, db_path)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if (swap_res is .Err(swap_err)) {
+        // Restore original database (and preserved WAL sidecar) on swap failure
+        let _ = try {
+            std.sys.Fs.rename(bak_path, db_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (moved_wal) {
+            let _ = try {
+                std.sys.Fs.rename(bak_wal_path, wal_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        fail swap_err
+    }
+    try_remove_file("${mig_path}-wal")?
+    try_remove_file("${mig_path}-shm")?
+    prune_old_backups(dir, stem, MAX_DB_BACKUPS)
+
+    let final_db = bsqlite.Database.open_rw(db_path)?
+    configure_open_rw_pragmas(mut final_db)
+    move final_db
+}
+
+test "backup filename format, round-trip UTC parsing, and legacy Go format" {
+    // Known epoch: 2027-01-01T19:55:00Z = 1798833300000 ms
+    let ts_ms: i64 = 1798833300000
+    assert format_utc_backup_ts(ts_ms) == "2027-01-01-195500"
+    assert format_utc_backup_ts(0) == "1970-01-01-000000"
+
+    assert parse_db_backup_filename("events.2027-01-01-195500-v4.db", "events") == .Some((4, ts_ms, 0))
+    assert parse_db_backup_filename("events.2027-01-01-195500-2-v4.db", "events") == .Some((4, ts_ms, 2))
+    assert parse_db_backup_filename("events.v3.20270101-195500.bak.db", "events") == .Some((3, ts_ms, 0))
+    assert parse_db_backup_filename("events.db", "events") == .None
+    assert parse_db_backup_filename("other.2027-01-01-195500-v4.db", "events") == .None
+    assert parse_db_backup_filename("events.2027-02-29-000000-v4.db", "events") == .None // 2027 not leap
+    assert parse_db_backup_filename("events.2024-02-29-000000-v4.db", "events").is_some()
+}
+
+test "open_or_migrate_eventlog migrates real Go v4 fixture to v5 with canonical backup and backup_to" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tc-ev-v5-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let dst_path = "${td.path()}/events.db"
+        let backup_path = "${td.path()}/backup/events_bk.db"
+        let _ = std.sys.Fs.copy_file("tc-eventlog/testdata/go_events_v4.db", dst_path)?
+
+        let fixed_ms: i64 = 1798833300000 // 2027-01-01-195500 UTC
+        {
+            let db = open_or_migrate_eventlog(dst_path, fixed_ms)?
+            defer { bsqlite.Database.close(move db) }
+
+            let bks = list_backup_infos(dst_path)
+            assert bks.len() == 1u64
+            assert bks[0].schema_version == 4
+            assert bks[0].created_at_ms == fixed_ms
+            assert bks[0].size_bytes > 0
+            assert bks[0].path.ends_with("events.2027-01-01-195500-v4.db")
+            assert !path_exists("${dst_path}.pre-v5.bak")
+
+            let uv_rs = db.query("PRAGMA user_version")?
+            assert cell_i64(uv_rs.cell(0, 0)) == SCHEMA_VERSION
+
+            // Exact 2 sessions and 5 events preserved
+            let sessions = list_sessions_full(mut db, 50)?
+            assert sessions.len() == 2u64
+            let all_events = query_events(mut db, QueryFilter { show_stt: true })?
+            assert all_events.total_count == 5
+
+            // FTS5 trigram substring searches
+            let cheer = query_events(mut db, QueryFilter { search: "poggers" })?
+            assert cheer.total_count == 1 && cheer.entries[0].id == "ev-go-2"
+
+            let cjk = query_events(mut db, QueryFilter { search: "こんにちは" })?
+            assert cjk.total_count == 1 && cjk.entries[0].id == "ev-go-3"
+
+            // Partial username search (both via search when user_query is empty and via user_query)
+            let u_via_search = query_events(mut db, QueryFilter { search: "harl" })?
+            assert u_via_search.total_count == 1 && u_via_search.entries[0].id == "ev-go-3"
+            let u_via_uq = query_events(mut db, QueryFilter { user_query: "alic" })?
+            assert u_via_uq.total_count == 1 && u_via_uq.entries[0].id == "ev-go-1"
+
+            // show_stt bypasses platform filter
+            let tw_stt = query_events(mut db, QueryFilter { platform: "twitch", show_stt: true })?
+            assert tw_stt.total_count == 3
+            let stt_found = false
+            for rec in tw_stt.entries {
+                if (rec.id == "ev-go-4") { stt_found = true }
+            }
+            assert stt_found
+
+            // Insert new event & verify immediate FTS5 search
+            insert_event(mut db, EventRecord {
+                id: "ev-v5-new"
+                session_id: sessions[0].id
+                created_at: 1700000200000
+                platform: "twitch"
+                kind: "message"
+                is_paid_event: false
+                user_name: "eve"
+                display_name: "Eve"
+                raw_text: "fresh pure-blood v5 eventlog message"
+                spoken_text: "eve says fresh pure-blood v5 eventlog message"
+                voice_id: "af_heart"
+                outcome: OUTCOME_SPOKEN
+                spoken: true
+            })?
+            let new_hit = query_events(mut db, QueryFilter { search: "eventlog" })?
+            assert new_hit.total_count == 2 // ev-go-1 ("eventlog parity") + ev-v5-new
+
+            // WAL-checkpointed backup_to produces a readable, searchable v5 DB
+            backup_to(mut db, dst_path, backup_path)?
+        }
+
+        // Re-opening already-v5 DB creates 0 new backups
+        {
+            let reopened = open_or_migrate_eventlog(dst_path, fixed_ms + 5000)?
+            defer { bsqlite.Database.close(move reopened) }
+            assert list_backup_infos(dst_path).len() == 1u64
+        }
+
+        let bk = open_or_migrate_eventlog(backup_path, fixed_ms)?
+        defer { bsqlite.Database.close(move bk) }
+        let bk_hit = query_events(mut bk, QueryFilter { search: "pure-blood" })?
+        assert bk_hit.total_count == 1 && bk_hit.entries[0].id == "ev-v5-new"
+        assert load_recent_events(mut bk, 2)?.len() == 2u64
+        assert list_backup_infos(backup_path).len() == 0u64
+    }
+}
+
+test "open_or_migrate_eventlog upgrades legacy Blood DB in place with v0 pre-migration backup" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tc-ev-legacy-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let dst_path = "${td.path()}/blood-events.db"
+        {
+            let seed_db = bsqlite.Database.open_rw(dst_path)?
+            defer { bsqlite.Database.close(move seed_db) }
+            let _ = seed_db.exec("""
+CREATE TABLE stream_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL DEFAULT 0,
+    platforms_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE event_logs (
+    id TEXT PRIMARY KEY,
+    session_id INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    platform TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    is_paid_event INTEGER NOT NULL DEFAULT 0,
+    user_name TEXT NOT NULL,
+    raw_text TEXT NOT NULL DEFAULT '',
+    spoken_text TEXT NOT NULL DEFAULT '',
+    voice_id TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL
+);
+CREATE TABLE event_logs_trigrams (
+    trigram TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (trigram, event_id)
+);
+INSERT INTO stream_sessions(id, started_at, ended_at, platforms_json) VALUES(1, 1000, 0, '["twitch"]');
+INSERT INTO event_logs(id, session_id, created_at, platform, kind, is_paid_event, user_name, raw_text, spoken_text, voice_id, outcome)
+VALUES('leg-1', 1, 1001, 'twitch', 'message', 0, 'alice', 'legacy blood upgrade test', 'legacy blood upgrade test', 'af_heart', 'spoken');
+""")?
+        }
+
+        let fixed_ms: i64 = 1798833360000 // 2027-01-01-195600 UTC
+        let db = open_or_migrate_eventlog(dst_path, fixed_ms)?
+        defer { bsqlite.Database.close(move db) }
+
+        let uv_rs = db.query("PRAGMA user_version")?
+        assert cell_i64(uv_rs.cell(0, 0)) == SCHEMA_VERSION
+        assert !table_exists_on(mut db, "event_logs_trigrams")?
+        assert fts5_table_exists(mut db)?
+
+        let bks = list_backup_infos(dst_path)
+        assert bks.len() == 1u64
+        assert bks[0].schema_version == 0
+        assert bks[0].path.ends_with("blood-events.2027-01-01-195600-v0.db")
+
+        let hit = query_events(mut db, QueryFilter { search: "upgrade" })?
+        assert hit.total_count == 1 && hit.entries[0].id == "leg-1"
+    }
+}
+
+test "Go v4 migration preserves non-empty -wal sidecar alongside canonical -v4.db backup" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tc-ev-wal-bak-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let dst_path = "${td.path()}/events.db"
+        let _ = std.sys.Fs.copy_file("tc-eventlog/testdata/go_events_v4.db", dst_path)?
+        // 32-byte SQLite WAL header (magic 0x377f0682, format 3007000, page size 4096, 0 frames).
+        let wal_hdr: Vec<u8> = [
+            0x37u8, 0x7fu8, 0x06u8, 0x82u8,
+            0x00u8, 0x2du8, 0xe2u8, 0x18u8,
+            0x00u8, 0x00u8, 0x10u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x01u8, 0x02u8, 0x03u8, 0x04u8,
+            0x05u8, 0x06u8, 0x07u8, 0x08u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]
+        std.sys.Fs.write("${dst_path}-wal", wal_hdr)?
+
+        let fixed_ms: i64 = 1798833420000 // 2027-01-01-195700 UTC
+        let db = open_or_migrate_eventlog(dst_path, fixed_ms)?
+        defer { bsqlite.Database.close(move db) }
+
+        let bks = list_backup_infos(dst_path)
+        assert bks.len() == 1u64
+        assert bks[0].schema_version == 4
+        assert path_exists("${bks[0].path}-wal")
+        assert file_size_bytes("${bks[0].path}-wal") == 32
+    }
+}
+
+test "prune_old_backups enforces MAX_DB_BACKUPS while protecting latest backup per schema version" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tc-ev-prune-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let dir = td.path()
+        let stem = "events"
+        let seed_bytes: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+
+        // 1x old v4 + 6x newer v5 = 7 total backups -> keeps v4 + 4 newest v5 (5 total).
+        let names: Vec<str> = [
+            "events.2027-01-01-100000-v4.db",
+            "events.2027-01-01-110000-v5.db",
+            "events.2027-01-01-120000-v5.db",
+            "events.2027-01-01-130000-v5.db",
+            "events.2027-01-01-140000-v5.db",
+            "events.2027-01-01-150000-v5.db",
+            "events.2027-01-01-160000-v5.db",
+        ]
+        for n in names {
+            std.sys.Fs.write(std.path.join(dir, n), seed_bytes)?
+        }
+        // Attach sidecars to a pruned v5 backup to verify quiet cleanup.
+        std.sys.Fs.write(std.path.join(dir, "events.2027-01-01-110000-v5.db-wal"), seed_bytes)?
+        std.sys.Fs.write(std.path.join(dir, "events.2027-01-01-110000-v5.db-shm"), seed_bytes)?
+
+        prune_old_backups(dir, stem, MAX_DB_BACKUPS)
+        let kept = list_backup_infos(std.path.join(dir, "events.db"))
+        assert kept.len() == 5u64
+        // Newest-first: 16:00 v5, 15:00 v5, 14:00 v5, 13:00 v5, 10:00 v4
+        assert kept[0].path.ends_with("events.2027-01-01-160000-v5.db")
+        assert kept[1].path.ends_with("events.2027-01-01-150000-v5.db")
+        assert kept[2].path.ends_with("events.2027-01-01-140000-v5.db")
+        assert kept[3].path.ends_with("events.2027-01-01-130000-v5.db")
+        assert kept[4].path.ends_with("events.2027-01-01-100000-v4.db")
+        assert !path_exists(std.path.join(dir, "events.2027-01-01-110000-v5.db-wal"))
+        assert !path_exists(std.path.join(dir, "events.2027-01-01-110000-v5.db-shm"))
+    }
+}
+
+test "check_schema_regression flags newer user_version and picks highest compatible backup" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tc-ev-regress-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let dir = td.path()
+        let db_path = std.path.join(dir, "events.db")
+        let seed_bytes: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+
+        // Seed compatible v4, compatible v5 (older and newer), and incompatible v7 backups.
+        std.sys.Fs.write(std.path.join(dir, "events.2027-01-01-100000-v4.db"), seed_bytes)?
+        std.sys.Fs.write(std.path.join(dir, "events.2027-01-01-110000-v5.db"), seed_bytes)?
+        std.sys.Fs.write(std.path.join(dir, "events.2027-01-01-120000-v5.db"), seed_bytes)?
+        std.sys.Fs.write(std.path.join(dir, "events.2027-01-01-130000-v7.db"), seed_bytes)?
+
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let _ = db.exec("PRAGMA user_version = 5")?
+        let ok_info = check_schema_regression(mut db, db_path)?
+        assert !ok_info.regressed && ok_info.candidate.is_none()
+
+        let _ = db.exec("PRAGMA user_version = 9")?
+        let reg_info = check_schema_regression(mut db, db_path)?
+        assert reg_info.regressed
+        assert reg_info.saved_version == 9
+        assert reg_info.supported_version == SCHEMA_VERSION
+        let .Some(cand) = reg_info.candidate else { assert false; return }
+        assert cand.schema_version == 5
+        assert cand.path.ends_with("events.2027-01-01-120000-v5.db")
+    }
+}
