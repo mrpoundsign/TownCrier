@@ -78,8 +78,9 @@ fn run_twitch_session_once(
             return false
         }
     }
-    on_status(true, "Connected TLS to #${ch}")
+    on_status(false, "Authenticating #${ch}...")
 
+    let welcomed = false
     let pending: str = ""
     while (!stop_flag.load(.Relaxed) && !global_stop.load(.Relaxed)) {
         // Send any queued outbound chat messages (PRIVMSG)
@@ -98,7 +99,7 @@ fn run_twitch_session_once(
             .Timeout => continue
             .Closed(err) => {
                 on_status(false, "Twitch disconnected (#${ch}): ${err}")
-                return true
+                return welcomed
             }
             .Data(chunk) => {
                 pending.push(chunk)
@@ -114,11 +115,18 @@ fn run_twitch_session_once(
                         let _ = stream.write_str("PONG ${rest}\r\n")
                         continue
                     }
+                    if (line.contains("Login authentication failed") || line.contains("Improperly formatted auth")) {
+                        on_status(false, "Twitch IRC auth failed (#${ch})")
+                        return false
+                    }
                     if (line.contains(" 001 ")) {
+                        welcomed = true
                         on_status(true, "IRC welcome (#${ch})")
                     } else if (line.contains(" JOIN #${ch}")) {
+                        welcomed = true
                         on_status(true, "Joined #${ch}")
                     } else if (line.contains(" ROOMSTATE #${ch}")) {
+                        welcomed = true
                         on_status(true, "Room active (#${ch})")
                     }
                     if (parse_twitch_irc_moderation(line) is .Some(mod_n)) {

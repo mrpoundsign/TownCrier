@@ -224,6 +224,56 @@ priv fn build_client_log_filter(s: DesktopState) -> tc_eventlog.QueryFilter {
         outcome_mode: om
         show_stt: s.log_show_stt
         paid_only: s.paid_only
+        hide_bots: s.log_hide_bots
+    }
+}
+
+fn format_log_outcome_label(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match (low) {
+        "spoken" => "Spoken"
+        "queued" => "Queued"
+        "skipped" => "Skipped"
+        "dropped_bot" => "Filtered (Bot)"
+        "dropped_bot_command" => "Filtered (Cmd)"
+        "dropped_read_rules" => "Filtered (Rules)"
+        "dropped_sanitized" => "Filtered (Sanitized)"
+        "dropped_disabled" => "Disabled"
+        "dropped_stale" => "Dropped (Stale)"
+        "dropped_panic" => "Panic Mute"
+        "dropped_threshold" => "Below Threshold"
+        "dropped_moderation" => "Moderated"
+        "held_for_review" => "Held"
+        "error_tts" => "TTS Error"
+        "tts_disabled" => "TTS Off"
+        "stt" => "STT"
+        _ => if (raw.trim().is_empty()) { "Spoken" } else { raw.trim() }
+    }
+}
+
+fn draw_alert_summary_bar(key: str, summary: tc_eventlog.AlertSummary, mut v: ui.View<DesktopMsg>) {
+    let pills: Vec<str> = []
+    if (summary.total_bits > 0.0) { pills.push("${summary.total_bits.to_i64()} Bits") }
+    if (summary.total_diamonds > 0.0) { pills.push("${summary.total_diamonds.to_i64()} Diamonds") }
+    if (summary.total_jewels > 0.0) { pills.push("${summary.total_jewels.to_i64()} Jewels") }
+    for curr in summary.super_chat_by_curr.keys_view() {
+        let amt = summary.super_chat_by_curr.lookup(curr) ?? 0.0
+        if (amt > 0.0) { pills.push("${amt.to_i64()} ${curr}") }
+    }
+    if (summary.total_subs > 0) { pills.push("${summary.total_subs} Sub(s)") }
+    if (summary.total_gift_subs > 0) { pills.push("${summary.total_gift_subs} Gift Sub(s)") }
+    if (summary.total_kicks > 0.0) { pills.push("${summary.total_kicks.to_i64()} Kicks") }
+    if (summary.total_follows > 0) { pills.push("${summary.total_follows} Follow(s)") }
+    if (summary.total_raids > 0) { pills.push("${summary.total_raids} Raid(s)") }
+    if (summary.total_redemptions > 0) { pills.push("${summary.total_redemptions} Redeem(s)") }
+    if (pills.len() == 0u64) { return }
+    tc_kit.well(mut v, key, .Fill, 6.0) { mut v =>
+        v.row("sum_r", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("sum_l", "Totals:", tc_kit.st_muted(mut v))
+            for i in 0..pills.len() {
+                tc_kit.badge(mut v, "sp_${i}", pills[i], tc_kit.inset(), tc_kit.text_secondary(), .Some(tc_kit.border()), false)
+            }
+        }
     }
 }
 
@@ -296,10 +346,14 @@ fn draw_live_logs_subtab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     if (!s.active_live_log_id.is_empty()) {
         let p = tc_ws.resolve_active_preset(s.live_log_presets.view_of(), s.active_live_log_id)
         let matched: Vec<FeedEntry> = []
-        for r in s.feed {
-            let item = feed_entry_to_overlay_item(r)
-            if (tc_ws.feed_item_matches_preset(item, p)) {
-                matched.push(r.clone())
+        if (s.is_live && s.live_log_rows_loaded) {
+            for r in s.live_log_rows { matched.push(r.clone()) }
+        } else {
+            for r in s.feed {
+                let item = feed_entry_to_overlay_item(r)
+                if (tc_ws.feed_item_matches_preset(item, p)) {
+                    matched.push(r.clone())
+                }
             }
         }
         let sum_pos = if (!p.summary_position.is_empty()) { p.summary_position.clone() } else { s.chat_overlay_behavior.summary_position.clone() }
@@ -475,15 +529,25 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let plat_labels = log_platform_labels()
     let et_labels = log_event_type_labels()
     let outcome_labels = log_outcome_labels()
+    let date_labels = log_date_preset_labels()
     let active_filter = build_client_log_filter(s)
+    let use_db_rows = s.is_live && s.log_rows_loaded
 
     let rows: Vec<FeedEntry> = []
     let row_indices: Vec<u64> = []
-    for i in 0..s.feed.len() {
-        let r = s.feed[i]
-        if (!feed_entry_matches_log_filter(r, active_filter)) { continue }
-        rows.push(r.clone())
-        row_indices.push(i)
+    if (use_db_rows) {
+        // SQLite already applied session, date, platform, event_type, outcome, hide_bots, show_stt, paid, and FTS5 filters.
+        for i in 0..s.log_rows.len() {
+            rows.push(s.log_rows[i].clone())
+            row_indices.push(i)
+        }
+    } else {
+        for i in 0..s.feed.len() {
+            let r = s.feed[i]
+            if (!feed_entry_matches_log_filter(r, active_filter)) { continue }
+            rows.push(r.clone())
+            row_indices.push(i)
+        }
     }
 
     tc_kit.card(mut v, "log_bar", .Fill, .Hug, 6.0, 10.0) { mut v =>
@@ -496,13 +560,19 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.btn(mut v, "lexp", "JSONL", .Secondary, .Some(.FileText), false, .ExportLogsJsonl)
             tc_kit.btn(mut v, "lprune", "Prune", .Secondary, .Some(.Trash), false, .RequestPruneLogs)
         }
-        // Platform, Event Type, Outcome, Show STT, and Paid filters row
+        // Platform, Event Type, Outcome, Date, and Show STT filters row
         v.row("lb_f2", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
             tc_kit.segments(mut v, "lplat", plat_labels.view_of(), s.log_plat_idx) { idx => .PickLogPlatform(idx) }
             log_filter_stepper(mut v, "let_sel", "Type:", et_labels.view_of(), s.log_event_type_idx) { idx => .PickLogEventType(idx) }
             log_filter_stepper(mut v, "lout_sel", "Status:", outcome_labels.view_of(), s.log_outcome_idx) { idx => .PickLogOutcome(idx) }
+            log_filter_stepper(mut v, "ldate_sel", "Date:", date_labels.view_of(), s.log_date_preset_idx) { idx => .PickLogDatePreset(idx) }
             tc_kit.toggle(mut v, "lstt", "Show STT", s.log_show_stt, .ToggleLogShowStt)
-            tc_kit.toggle(mut v, "lpaid", "Paid", s.paid_only, .TogglePaidOnly)
+        }
+        // Hide Bots, Show Summary, and Paid filters row
+        v.row("lb_f3", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            tc_kit.toggle(mut v, "lhbot", "Hide Bots", s.log_hide_bots, .ToggleLogHideBots)
+            tc_kit.toggle(mut v, "lsum", "Show Summary", s.log_show_summary, .ToggleLogShowSummary)
+            tc_kit.toggle(mut v, "lpaid", "Paid Only", s.paid_only, .TogglePaidOnly)
         }
         // Event Logging & STT settings bar (Go parity)
         tc_kit.well(mut v, "lb_stt_well", .Fill, 4.0) { mut v =>
@@ -540,7 +610,7 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     ]
 
     let page_num = (s.log_page_offset / 50) + 1
-    let tot_disp = if (s.log_total_rows > 0) { s.log_total_rows } else { s.feed.len().to_i64() }
+    let tot_disp = if (use_db_rows || s.log_total_rows > 0) { s.log_total_rows } else { s.feed.len().to_i64() }
 
     tc_kit.card(mut v, "log_card", .Fill, .Fill, 8.0, 14.0) { mut v =>
         let sess_sub = if (s.historical_sessions.len() > 0u64) {
@@ -552,25 +622,22 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
             tc_kit.btn(mut v, "lp_prev", "Prev", .Secondary, .Some(.ChevronUp), false, .LogsPrevPage)
             tc_kit.btn(mut v, "lp_next", "Next", .Secondary, .Some(.ChevronDown), false, .LogsNextPage)
         }
-        if (s.historical_sessions.len() > 0u64) {
-            let show_s = std.num.min<u64>(s.historical_sessions.len(), 6u64)
-            v.row("sess_strip", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
-                v.text("sl", "Sessions:", muted_st)
+        v.row("sess_strip", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("sl", "Session:", muted_st)
+            tc_kit.btn(mut v, "sb_all", "All Sessions", .SubTab, .None, s.log_session_id == 0, .PickLogSession(0))
+            if (s.historical_sessions.len() > 0u64) {
+                tc_kit.btn(mut v, "sb_latest", "Latest", .SubTab, .None, s.log_session_id == -1, .PickLogSession(-1))
+                let show_s = std.num.min<u64>(s.historical_sessions.len(), 6u64)
                 for si in 0..show_s {
                     let sr = s.historical_sessions[si]
                     let tm_lbl = format_epoch_ms_hms(sr.started_at)
                     let tag = if (sr.ended_at == 0) { "#${sr.id} · ${tm_lbl} (LIVE)" } else { "#${sr.id} · ${tm_lbl}" }
-                    tc_kit.badge(
-                        mut v,
-                        "sb_${si}",
-                        tag,
-                        if (sr.ended_at == 0) { tc_kit.green_bg() } else { tc_kit.inset() },
-                        if (sr.ended_at == 0) { tc_kit.green_bright() } else { tc_kit.text_secondary() },
-                        .Some(if (sr.ended_at == 0) { tc_kit.green_border() } else { tc_kit.border() }),
-                        false,
-                    )
+                    tc_kit.btn(mut v, "sb_${si}", tag, .SubTab, .None, s.log_session_id == sr.id, .PickLogSession(sr.id))
                 }
             }
+        }
+        if (s.log_show_summary) {
+            draw_alert_summary_bar("log_sum_bar", s.log_summary, mut v)
         }
         if (rows.len() == 0u64) {
             tc_kit.empty_state(
@@ -641,7 +708,7 @@ fn draw_logs_search_history(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             } else if (r.held_for_review || r.status == "Held") {
                                 tc_kit.badge(mut v, "hldb", "HELD", tc_kit.amber_bg(), tc_kit.amber(), .None, true)
                             } else {
-                                v.text("st", r.status, muted_st)
+                                v.text("st", format_log_outcome_label(r.status), muted_st)
                             }
                         }
                         v.row("rd_c", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>

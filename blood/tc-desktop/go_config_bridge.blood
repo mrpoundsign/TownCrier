@@ -336,8 +336,12 @@ pub fn scrub_go_config_secrets(cfg_in: tc_config.GoConfig) -> (tc_config.GoConfi
 // Hydrates all Go-canonical keyring secrets into DesktopState memory (never plaintext JSON).
 pub fn hydrate_go_secrets_from_keyring(mut s: DesktopState) needs { tc_secrets.SecretsSys } {
     let tw_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_OAUTH) ?? ""
+    let tw_refresh = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_REFRESH) ?? ""
+    let tw_exp = std.num.parse_i64((tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_TOKEN_EXPIRY) ?? "").trim()) ?? 0
     let tw_login = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_USER_LOGIN) ?? ""
     let tw_bot_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_BOT_OAUTH) ?? ""
+    let tw_bot_refresh = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_BOT_REFRESH) ?? ""
+    let tw_bot_exp = std.num.parse_i64((tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_BOT_TOKEN_EXPIRY) ?? "").trim()) ?? 0
     let tw_bot_login = tc_secrets.get_secret_compat(tc_secrets.KEY_TWITCH_BOT_LOGIN) ?? ""
     let yt_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_YOUTUBE_OAUTH) ?? ""
     let kk_oauth = tc_secrets.get_secret_compat(tc_secrets.KEY_KICK_OAUTH) ?? ""
@@ -370,7 +374,11 @@ pub fn hydrate_go_secrets_from_keyring(mut s: DesktopState) needs { tc_secrets.S
             _ => ()
         }
     }
+    s.twitch_refresh_token = tw_refresh
+    s.twitch_token_expiry = tw_exp
     s.twitch_bot_oauth = tw_bot_oauth
+    s.twitch_bot_refresh_token = tw_bot_refresh
+    s.twitch_bot_token_expiry = tw_bot_exp
     if (s.twitch_bot_username.trim().is_empty() && !tw_bot_login.trim().is_empty()) {
         s.twitch_bot_username = tw_bot_login.trim()
     }
@@ -1026,6 +1034,7 @@ pub fn DesktopState.live_init_go(
 ) -> DesktopState {
     let s = DesktopState {}
     s.is_live = true
+    s.logs_sub_tab = 1u64
     s.available_voices = voice_list()
     apply_loaded_go_config(mut s, loaded)
     s.feed = saved_feed.clone()
@@ -1536,6 +1545,8 @@ fn go_sub_action_to_step(sa: tc_config.GoBotSubActionDef) -> PersistedActionStep
     }
     let value = if (!sa.value.is_empty()) {
         sa.value.clone()
+    } else if (!sa.obs_mode.is_empty()) {
+        sa.obs_mode.clone()
     } else if (!sa.obs_operation.is_empty()) {
         sa.obs_operation.clone()
     } else if (sa.delay_ms > 0) {
@@ -1544,22 +1555,30 @@ fn go_sub_action_to_step(sa: tc_config.GoBotSubActionDef) -> PersistedActionStep
         sa.default_value.clone()
     }
     let pmap: Map<str, str> = Map.new()
-    if (!sa.id.is_empty()) { pmap.insert("id", sa.id.clone()) }
-    if (!sa.enabled) { pmap.insert("enabled", "false") }
-    if (!sa.scope.is_empty()) { pmap.insert("scope", sa.scope.clone()) }
-    if (!sa.operation.is_empty()) { pmap.insert("op", sa.operation.clone()) }
-    if (!sa.obs_operation.is_empty()) { pmap.insert("obs_operation", sa.obs_operation.clone()) }
-    if (!sa.obs_scene.is_empty()) { pmap.insert("obs_scene", sa.obs_scene.clone()) }
-    if (!sa.obs_source.is_empty()) { pmap.insert("obs_source", sa.obs_source.clone()) }
-    if (!sa.obs_input.is_empty()) { pmap.insert("obs_input", sa.obs_input.clone()) }
-    if (!sa.obs_filter.is_empty()) { pmap.insert("obs_filter", sa.obs_filter.clone()) }
-    if (!sa.obs_mode.is_empty()) { pmap.insert("obs_mode", sa.obs_mode.clone()) }
-    if (!sa.platform.is_empty()) { pmap.insert("platform", sa.platform.clone()) }
-    if (!sa.url.is_empty()) { pmap.insert("url", sa.url.clone()) }
-    if (!sa.method.is_empty()) { pmap.insert("method", sa.method.clone()) }
-    if (!sa.plugin_uuid.is_empty()) { pmap.insert("plugin_uuid", sa.plugin_uuid.clone()) }
-    if (!sa.plugin_action_id.is_empty()) { pmap.insert("plugin_action_id", sa.plugin_action_id.clone()) }
-    if (!sa.target_action_id.is_empty()) { pmap.insert("target_action_id", sa.target_action_id.clone()) }
+    for pk in sa.params.keys_view() {
+        if (sa.params.lookup(pk) is .Some(pv)) {
+            pmap.insert(pk.clone(), pv.clone())
+        }
+    }
+    if (!sa.id.is_empty()) { pmap.insert("_tc_id", sa.id.clone()) }
+    if (!sa.enabled) { pmap.insert("_tc_enabled", "false") }
+    if (sa.stop_on_error) { pmap.insert("_tc_stop_on_error", "true") }
+    if (!sa.scope.is_empty()) { pmap.insert("_tc_scope", sa.scope.clone()) }
+    if (!sa.operation.is_empty()) { pmap.insert("_tc_op", sa.operation.clone()) }
+    if (!sa.obs_operation.is_empty()) { pmap.insert("_tc_obs_operation", sa.obs_operation.clone()) }
+    if (!sa.obs_scene.is_empty()) { pmap.insert("_tc_obs_scene", sa.obs_scene.clone()) }
+    if (!sa.obs_source.is_empty()) { pmap.insert("_tc_obs_source", sa.obs_source.clone()) }
+    if (!sa.obs_input.is_empty()) { pmap.insert("_tc_obs_input", sa.obs_input.clone()) }
+    if (!sa.obs_filter.is_empty()) { pmap.insert("_tc_obs_filter", sa.obs_filter.clone()) }
+    if (!sa.obs_mode.is_empty()) { pmap.insert("_tc_obs_mode", sa.obs_mode.clone()) }
+    if (!sa.platform.is_empty()) { pmap.insert("_tc_platform", sa.platform.clone()) }
+    if (!sa.url.is_empty()) { pmap.insert("_tc_url", sa.url.clone()) }
+    if (!sa.method.is_empty()) { pmap.insert("_tc_method", sa.method.clone()) }
+    if (!sa.plugin_uuid.is_empty()) { pmap.insert("_tc_plugin_uuid", sa.plugin_uuid.clone()) }
+    if (!sa.plugin_action_id.is_empty()) { pmap.insert("_tc_plugin_action_id", sa.plugin_action_id.clone()) }
+    if (!sa.target_action_id.is_empty()) { pmap.insert("_tc_target_action_id", sa.target_action_id.clone()) }
+    if (sa.speed > 0.0) { pmap.insert("_tc_speed", "${sa.speed}") }
+    if (sa.pitch != 0.0) { pmap.insert("_tc_pitch", "${sa.pitch}") }
     let pjson = if (pmap.len() == 0u64) { "" } else { std.json.encode(pmap) }
     let cjson = if (sa.sub_actions.len() > 0u64) { std.json.encode(sa.sub_actions) } else { "" }
     PersistedActionStep {
@@ -1585,9 +1604,22 @@ pub fn hydrate_go_bot_into_state(mut s: DesktopState, bot: tc_config.GoBotAutoma
             group: if (ga.group.is_empty()) { "General" } else { ga.group.clone() }
             queue_id: if (ga.queue_id.is_empty()) { "default" } else { ga.queue_id.clone() }
             enabled: ga.enabled
+            stop_on_error: ga.stop_on_error
+            test_args: ga.test_args.clone()
             steps: steps
         })
     }
+    let hydrated_queues: Vec<tc_bot.BotQueueDef> = []
+    for gq in bot.queues {
+        hydrated_queues.push(tc_bot.BotQueueDef {
+            id: gq.id.clone()
+            name: gq.name.clone()
+            blocking: gq.blocking
+            max_pending: if (gq.max_pending > 0) { gq.max_pending.to_u64() } else { 64u64 }
+        })
+    }
+    s.bot_queues = hydrated_queues
+
     s.actions = hydrated_actions
     if (s.selected_action_idx >= s.actions.len()) { s.selected_action_idx = 0u64 }
     sync_bot_engine_from_state(mut s)
@@ -1620,23 +1652,35 @@ pub fn hydrate_go_bot_into_state(mut s: DesktopState, bot: tc_config.GoBotAutoma
     let hydrated_timers: Vec<TimerItem> = []
     for gtm in bot.timers {
         hydrated_timers.push(TimerItem {
+            id: gtm.id.clone()
             name: gtm.name.clone()
             action_id: gtm.action_id.clone()
             interval_sec: gtm.interval_seconds
             enabled: gtm.enabled
+            live_only: gtm.live_only
+            initial_delay_sec: gtm.initial_delay_seconds
+            min_chat_lines: gtm.min_chat_lines
+            reset_on_manual_run: gtm.reset_on_manual_run
+            ignore_min_gap: gtm.ignore_min_gap
             ticks: 0u64
-            last_fired_ms: 0
+            last_fired_ms: s.now_ms
         })
     }
     s.timers = hydrated_timers
+    s.bot_timer_min_gap_sec = bot.timer_min_gap_seconds
+    sync_timer_scheduler_from_state(mut s)
 
     let hydrated_vts: Vec<tc_stt.VoiceTrigger> = []
     for gvc in bot.voice_commands {
+        let mm = if (gvc.match_mode.trim().is_empty()) { "phonetic" } else { gvc.match_mode.trim() }
         hydrated_vts.push(tc_stt.VoiceTrigger {
             id: gvc.id.clone()
             phrase: gvc.phrase.clone()
             action_id: gvc.action_id.clone()
             cooldown_ms: gvc.cooldown_sec * 1000
+            match_mode: mm
+            ignore_wake_word: gvc.ignore_wake_word
+            enabled: gvc.enabled
         })
     }
     s.session.voice_triggers = hydrated_vts
@@ -1681,7 +1725,33 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
             mark_dirty(mut s); true
         }
         .ToggleBotEnabled => { s.bot_enabled = !s.bot_enabled; mark_dirty(mut s); true }
-        .TogglePluginsEnabled => { s.plugins_enabled = !s.plugins_enabled; mark_dirty(mut s); true }
+        .TogglePluginsEnabled => {
+            s.plugins_enabled = !s.plugins_enabled
+            if (!s.plugins_enabled) {
+                let to_stop: Vec<str> = []
+                let seen_stop: Set<str> = Set.new()
+                for k in s.plugin_running.keys_view() {
+                    if ((s.plugin_running.lookup(k) ?? false) && !seen_stop.contains(k)) {
+                        let _ = seen_stop.insert(k.clone())
+                        to_stop.push(k.clone())
+                    }
+                }
+                for k in s.plugin_starting.items_view() {
+                    if (!seen_stop.contains(k)) {
+                        let _ = seen_stop.insert(k.clone())
+                        to_stop.push(k.clone())
+                    }
+                }
+                s.plugin_starting.clear()
+                for pid in to_stop {
+                    s.plugin_running.insert(pid.clone(), false)
+                    emit_cmd(mut s, .StopPlugin(pid.clone()))
+                }
+            } else {
+                auto_start_eligible_plugins(mut s)
+            }
+            mark_dirty(mut s); true
+        }
         .SetPlatformEnabled(pi, en) => {
             if (pi < s.platforms.len()) { s.platforms[pi].enabled = en; s.go_platforms_dirty = true; mark_dirty(mut s) }
             true
@@ -2172,6 +2242,14 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
         }
         .TogglePluginDisabled(pid) => {
             s.disabled_plugins = toggle_str_in_vec(s.disabled_plugins.view_of(), pid)
+            if (tc_pluginhost.is_plugin_id_disabled(s.disabled_plugins.view_of(), pid, "")) {
+                let _ = s.plugin_starting.remove(pid)
+                s.plugin_running.insert(pid.clone(), false)
+                emit_cmd(mut s, .StopPlugin(pid.clone()))
+            } else if (s.plugins_enabled) {
+                let _ = s.user_stopped_plugins.remove(pid)
+                auto_start_eligible_plugins(mut s)
+            }
             mark_dirty(mut s); true
         }
         .SetPluginSettingJson { plugin_id, key, value_json } => {
@@ -2186,7 +2264,29 @@ pub fn apply_go_settings_msg(mut s: DesktopState, move msg: DesktopMsg) -> bool 
                 Map.new()
             }
             pmap.insert(key, val)
-            s.go_plugin_settings.insert(plugin_id, pmap)
+            let encoded = encode_json_value_map(pmap.clone())
+            s.go_plugin_settings.insert(plugin_id.clone(), pmap)
+            emit_cmd(mut s, .UpdatePluginGlobalSettings { plugin_uuid: plugin_id, settings_json: encoded })
+            mark_dirty(mut s); true
+        }
+        .SetPluginSettingTyped { plugin_id, key, value_json } => {
+            let trimmed = value_json.trim()
+            if (trimmed.is_empty()) { return true }
+            let parsed_opt: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(trimmed)?)
+            } catch {
+                _ => .None
+            }
+            let .Some(val) = parsed_opt else { return true }
+            let pmap: Map<str, std.json.Value> = if (s.go_plugin_settings.get_view(plugin_id) is .Some(ev)) {
+                ev.to_owned()
+            } else {
+                Map.new()
+            }
+            pmap.insert(key, val)
+            let encoded = encode_json_value_map(pmap.clone())
+            s.go_plugin_settings.insert(plugin_id.clone(), pmap)
+            emit_cmd(mut s, .UpdatePluginGlobalSettings { plugin_uuid: plugin_id, settings_json: encoded })
             mark_dirty(mut s); true
         }
         .DeletePluginSetting { plugin_id, key } => {

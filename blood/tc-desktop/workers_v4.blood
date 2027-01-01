@@ -24,6 +24,7 @@ pub enum DbCmd {
     CompactHistoricalStt
     QueryLogsPage { search: str, platform: str, paid_only: bool, limit: i64, offset: i64 }
     QueryLogsFiltered(tc_eventlog.QueryFilter)
+    QueryLiveLogPreset { preset_id: str, filter: tc_eventlog.QueryFilter }
     RedactEvent(str)
     PruneRetentionDays { days: i64, now_ms: i64 }
     ExportLogsJsonl(str)
@@ -236,11 +237,23 @@ pub fn run_db_worker(
                     let cur = std.mem.replace(mut ndb_opt, .None)
                     match (move cur) {
                         .Some(ndb) => {
-                            let (rows, total) = ndb.query_logs_filtered(f)
+                            let (rows, total, summary) = ndb.query_logs_filtered_full(f)
                             put_ndb(mut ndb_opt, .Some(move ndb), 0)
-                            push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: off })
+                            push_ev(ev_tx, .LogsPageLoaded { rows: rows, total: total, offset: off, summary: summary })
                         }
-                        .None => push_ev(ev_tx, .LogsPageLoaded { rows: [], total: 0, offset: off })
+                        .None => push_ev(ev_tx, .LogsPageLoaded { rows: [], total: 0, offset: off, summary: tc_eventlog.AlertSummary {} })
+                    }
+                }
+                .QueryLiveLogPreset { preset_id, filter } => {
+                    let pid_owned = preset_id.clone()
+                    let cur = std.mem.replace(mut ndb_opt, .None)
+                    match (move cur) {
+                        .Some(ndb) => {
+                            let (rows, _total, summary) = ndb.query_logs_filtered_full(filter)
+                            put_ndb(mut ndb_opt, .Some(move ndb), 0)
+                            push_ev(ev_tx, .LiveLogRowsLoaded { preset_id: pid_owned, rows: rows, summary: summary })
+                        }
+                        .None => push_ev(ev_tx, .LiveLogRowsLoaded { preset_id: pid_owned, rows: [], summary: tc_eventlog.AlertSummary {} })
                     }
                 }
                 .RedactEvent(eid) => {
@@ -391,6 +404,7 @@ pub struct PluginManifestLoaded {
     pub artifact_path: str = ""
     pub sha256_hex: str = ""
     pub overlay_widgets: Vec<tc_ws.PluginOverlayWidget> = []
+    pub global_settings_schema: Vec<tc_proto.SettingField> = []
 }
 
 fn extract_nodes_from_snapshot(snap: tc_proto.UISnapshot) -> Vec<tc_proto.UINode> {
@@ -726,6 +740,15 @@ fn flush_host_ctx_effects(
     mut last_ui_patch_revs: Map<str, u64>,
 ) -> Vec<(str, str)> {
     let resync_views: Vec<(str, str)> = []
+    if (host_ctx.saved_global_settings_events.len() > 0u64) {
+        let saved = std.mem.take(mut host_ctx.saved_global_settings_events)
+        for (pu, sj) in saved {
+            push_ev(ev_tx, .PluginGlobalSettingsSaved {
+                plugin_uuid: pu.clone()
+                settings_json: sj.clone()
+            })
+        }
+    }
     if (host_ctx.overlay_broadcasts.len() > 0u64) {
         let bcasts = std.mem.take(mut host_ctx.overlay_broadcasts)
         for (pu, en, pj) in bcasts {
@@ -909,6 +932,10 @@ pub struct PluginHostConfigSnapshot {
     pub chat_filter_skip_commands: bool = false
     pub chat_filter_ignore_bots: bool = true
     pub overlay_theme: Map<str, str> = Map.new()
+    pub plugins_enabled: bool = true
+    pub disabled_plugins: Vec<str> = []
+    pub llm_config: tc_pluginhost.LlmHostConfig = tc_pluginhost.LlmHostConfig {}
+    pub plugin_settings_json: Map<str, str> = Map.new()
 }
 
 pub fn apply_host_config_to_ctx(
@@ -925,6 +952,8 @@ pub fn apply_host_config_to_ctx(
     host_ctx.chat_filter_skip_commands = cfg.chat_filter_skip_commands
     host_ctx.chat_filter_ignore_bots = cfg.chat_filter_ignore_bots
     host_ctx.overlay_theme = cfg.overlay_theme.clone()
+    host_ctx.llm_config = cfg.llm_config.clone()
+    host_ctx.set_initial_global_settings_json(cfg.plugin_settings_json.clone())
 }
 
 @derive(Eq, Show)
@@ -938,6 +967,7 @@ pub enum BotPluginCmd {
         platform: str
         raw_input: str
         dry_run: bool
+        stop_on_error: bool = false
     }
     PauseBotQueue(str)
     ResumeBotQueue(str)
@@ -959,8 +989,296 @@ pub enum BotPluginCmd {
         custom_css: str
         use_host_theme: bool
     }
+    UpdatePluginGlobalSettings { plugin_uuid: str, settings_json: str }
     RunCSharpScript { script_id: str, name: str, code: str, compile_only: bool }
     Shutdown
+}
+
+pub struct PluginActionRpcReq {
+    pub plugin_uuid: str
+    pub action_id: str
+    pub args: Map<str, str>
+    pub reply_tx: std.sync.Sink<tc_bot.PluginActionOutcome>
+}
+
+@derive(Eq, Show)
+pub enum BotWorkerCmd {
+    SyncBotCatalog {
+        actions: Vec<tc_bot.RichActionDef>
+        queues: Vec<tc_bot.BotQueueDef>
+    }
+    EnqueueBotRun {
+        action_id: str
+        action_name: str = ""
+        queue_id: str
+        steps: Vec<tc_bot.RichSubAction>
+        user: str
+        platform: str
+        raw_input: str
+        dry_run: bool
+        stop_on_error: bool = false
+        extra_args: Map<str, str> = Map.new()
+        open_modal: bool = false
+    }
+    PauseBotQueue(str)
+    ResumeBotQueue(str)
+    ClearBotQueue(str)
+    Shutdown
+}
+
+fn sync_rich_actions_map(mut rt_state: tc_bot.RichRuntimeState, actions: [tc_bot.RichActionDef]) {
+    rt_state.actions.clear()
+    for a in actions {
+        rt_state.register_action(a.clone())
+    }
+}
+
+fn release_plugin_rpc_req(move req: PluginActionRpcReq, err_msg: str) {
+    let _ = req.reply_tx.try_send(tc_bot.PluginActionOutcome { continue_chain: false, error: err_msg.clone() })
+    std.sync.Sink.release(move req.reply_tx)
+}
+
+pub fn run_bot_worker(
+    init_actions: Vec<tc_bot.RichActionDef>,
+    init_queues: Vec<tc_bot.BotQueueDef>,
+    bot_rx: std.sync.Channel<BotWorkerCmd>,
+    plugin_rpc_tx: std.sync.Sink<PluginActionRpcReq>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    panic_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Clock } {
+    let qmgr = tc_bot.BotQueueManager.new()
+    qmgr.sync_queues(init_queues.view_of())
+    let rt_state = tc_bot.RichRuntimeState.new()
+    sync_rich_actions_map(mut rt_state, init_actions.view_of())
+    let pending_runs: Map<str, (str, Vec<tc_bot.RichSubAction>, str, str, str, bool, bool, Map<str, str>, bool)> = Map.new()
+    let run_seq: u64 = 0u64
+    let was_panicked = false
+
+    while (!stop_flag.load(.Relaxed)) {
+        let pan = panic_flag.load(.Relaxed)
+        if (pan && !was_panicked) {
+            qmgr.panic_abort()
+            pending_runs.clear()
+        } else if (!pan && was_panicked) {
+            qmgr.clear_panic()
+        }
+        was_panicked = pan
+
+        match (bot_rx.try_recv()) {
+            .Ok(cmd) => match (cmd) {
+                .Shutdown => break
+                .SyncBotCatalog { actions, queues } => {
+                    sync_rich_actions_map(mut rt_state, actions.view_of())
+                    qmgr.sync_queues(queues.view_of())
+                }
+                .PauseBotQueue(qid) => {
+                    let q = if (qid.trim().is_empty()) { "default" } else { qid.trim() }
+                    let _ = qmgr.pause_queue(q)
+                    push_toast(ev_tx, "Paused bot queue '${q}'.", false)
+                }
+                .ResumeBotQueue(qid) => {
+                    let q = if (qid.trim().is_empty()) { "default" } else { qid.trim() }
+                    let _ = qmgr.resume_queue(q, false)
+                    push_toast(ev_tx, "Resumed bot queue '${q}'.", false)
+                }
+                .ClearBotQueue(qid) => {
+                    let q = if (qid.trim().is_empty()) { "default" } else { qid.trim() }
+                    let _ = qmgr.clear_queue(q)
+                    push_toast(ev_tx, "Cleared bot queue '${q}'.", false)
+                }
+                .EnqueueBotRun { action_id, action_name, queue_id, steps, user, platform, raw_input, dry_run, stop_on_error, extra_args, open_modal } => {
+                    if (pan && !dry_run) {
+                        push_ev(ev_tx, .BotRunTrace {
+                            action_id: action_id.clone()
+                            lines: ["Skipped: Panic Mute is active."]
+                            effects: []
+                            test_result: .None
+                            open_modal: false
+                        })
+                        continue
+                    }
+                    run_seq += 1u64
+                    let run_id = "run-${run_seq}"
+                    let qid = if (queue_id.is_empty()) { "default" } else { queue_id.clone() }
+                    let now_w = wall_now_ms()
+                    let ok = qmgr.enqueue(tc_bot.QueuedRun {
+                        action_id: run_id.clone(), queue_id: qid.clone(), user: user.clone(), enqueued_ms: now_w
+                    })
+                    if (!ok) {
+                        push_toast(ev_tx, "Bot queue '${qid}' is full!", true)
+                        continue
+                    }
+                    let eff_name = if (action_name.trim().is_empty()) { action_id.clone() } else { action_name.clone() }
+                    pending_runs.insert(run_id, (eff_name, steps.clone(), user.clone(), platform.clone(), raw_input.clone(), dry_run, stop_on_error, extra_args.clone(), open_modal))
+                    if (qmgr.pop_ready(qid) is .Some(qr)) {
+                        if (pending_runs.remove(qr.action_id) is .Some((aname, run_steps, ruser, rplat, rinput, rdry, rsoe, rextra, rom))) {
+                            let ctx = tc_bot.TemplateContext {}
+                            for ak in rextra.keys_view() {
+                                if (rextra.lookup(ak) is .Some(av)) {
+                                    ctx.args.insert(ak.clone(), av.clone())
+                                }
+                            }
+                            if (!ctx.args.contains("user") && !ruser.is_empty()) {
+                                ctx.args.insert("user", ruser.clone())
+                            }
+                            if (!ctx.args.contains("displayName") && !ruser.is_empty()) {
+                                ctx.args.insert("displayName", ruser)
+                            }
+                            if (!ctx.args.contains("platform") && !rplat.is_empty()) {
+                                ctx.args.insert("platform", rplat)
+                            }
+                            if (!ctx.args.contains("rawInput") && !rinput.is_empty()) {
+                                ctx.args.insert("rawInput", rinput)
+                            }
+                            rt_state.now_ms = now_w
+                            let act_def = tc_bot.RichActionDef {
+                                id: action_id.clone()
+                                name: aname
+                                queue_id: qid.clone()
+                                enabled: true
+                                stop_on_error: rsoe
+                                sub_actions: run_steps
+                            }
+                            let res = tc_bot.run_rich_action_traced_with_plugin(act_def, mut ctx, mut rt_state, rdry, now_w) { puuid, pact, p_args =>
+                                let reply_ch = std.sync.Channel.new<tc_bot.PluginActionOutcome>(1u64)
+                                let reply_tx = reply_ch.sink()
+                                let req = PluginActionRpcReq {
+                                    plugin_uuid: puuid.clone()
+                                    action_id: pact.clone()
+                                    args: p_args.clone()
+                                    reply_tx: move reply_tx
+                                }
+                                let out_res = match (plugin_rpc_tx.try_send(move req)) {
+                                    .Ok(()) => {
+                                        let waited: u64 = 0u64
+                                        let got: Option<tc_bot.PluginActionOutcome> = .None
+                                        while (waited < 90_000u64 && !stop_flag.load(.Relaxed)) {
+                                            if (panic_flag.load(.Relaxed) && !rdry) {
+                                                got = .Some(tc_bot.PluginActionOutcome { continue_chain: false, error: "canceled by panic mute" })
+                                                break
+                                            }
+                                            match (reply_ch.try_recv()) {
+                                                .Ok(o) => { got = .Some(o.clone()); break }
+                                                .Err(.Closed) => {
+                                                    got = .Some(tc_bot.PluginActionOutcome { continue_chain: false, error: "plugin worker stopped" })
+                                                    break
+                                                }
+                                                .Err(.Empty) => {
+                                                    std.sys.Clock.sleep(std.time.millis(5))
+                                                    waited += 5u64
+                                                }
+                                            }
+                                        }
+                                        got ?? tc_bot.PluginActionOutcome { continue_chain: false, error: "plugin action '${pact}' timed out after 90s" }
+                                    }
+                                    .Err(.Full { item }) => {
+                                        release_plugin_rpc_req(move item, "plugin worker queue full")
+                                        tc_bot.PluginActionOutcome { continue_chain: false, error: "plugin worker queue full" }
+                                    }
+                                    .Err(.Closed { item }) => {
+                                        release_plugin_rpc_req(move item, "plugin worker unavailable")
+                                        tc_bot.PluginActionOutcome { continue_chain: false, error: "plugin worker unavailable" }
+                                    }
+                                }
+                                std.sync.Channel.release(move reply_ch)
+                                out_res
+                            }
+                            let mode_lbl = if (rdry) { "Dry Run" } else if (rom) { "Test Run" } else { "Live" }
+                            let lines: Vec<str> = ["[${mode_lbl} • queue=${qid}] Executed ${res.steps.len()} step(s) (${res.status})"]
+                            for tl in res.format_lines() { lines.push(tl.clone()) }
+                            if (!res.error.is_empty()) { lines.push("Error: ${res.error}") }
+                            let effs = res.effects.clone()
+                            push_ev(ev_tx, .BotRunTrace {
+                                action_id: action_id.clone()
+                                lines: lines
+                                effects: effs
+                                test_result: .Some(res)
+                                open_modal: rom || rdry
+                            })
+                        }
+                        qmgr.mark_done(qid)
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(4))
+            .Err(.Closed) => break
+        }
+    }
+}
+
+fn dispatch_plugin_action_sync(
+    puuid: str,
+    pact: str,
+    p_args: Map<str, str>,
+    plugins_enabled: bool,
+    disabled_plugins: [str],
+    mut wasm_sessions: Map<str, tc_pluginhost.WasmPluginSession>,
+    mut wasm_manifests: Map<str, tc_proto.Manifest>,
+    mut rpc_req_seq: u64,
+    mut host_ctx: tc_pluginhost.PluginHostContext,
+    mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
+    mut last_ui_patch_revs: Map<str, u64>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    now_w: i64,
+) -> tc_bot.PluginActionOutcome needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
+    if (!plugins_enabled) {
+        return tc_bot.PluginActionOutcome { continue_chain: false, error: "plugin platform is disabled" }
+    }
+    if (tc_pluginhost.is_plugin_id_disabled(disabled_plugins, puuid, "")) {
+        return tc_bot.PluginActionOutcome { continue_chain: false, error: "plugin '${puuid}' is disabled" }
+    }
+    if (wasm_sessions.remove(puuid) is .Some(sess)) {
+        let fatal_err: Option<str> = .None
+        let outcome = if (wasm_manifests.lookup(puuid) is .Some(man)) {
+            rpc_req_seq += 1u64
+            match (sess.run_action_v1_with_kv(rpc_req_seq, pact, p_args, man, mut host_ctx, mut kv_opt, now_w)) {
+                .Ok(r) => tc_bot.PluginActionOutcome {
+                    continue_chain: r.continue_chain
+                    updated_args: r.updated_args
+                    error: r.error
+                }
+                .Err(e) => {
+                    if (is_fatal_wasm_dispatch_err(e)) {
+                        fatal_err = .Some(e.clone())
+                    }
+                    tc_bot.PluginActionOutcome { continue_chain: false, error: e }
+                }
+            }
+        } else {
+            tc_bot.PluginActionOutcome { continue_chain: false, error: "plugin '${puuid}' has no v1 manifest" }
+        }
+        let p_resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
+        reinsert_or_evict_wasm_session(puuid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
+        if (p_resyncs.len() > 0u64) {
+            resync_patched_views(p_resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+        }
+        return outcome
+    }
+    tc_bot.PluginActionOutcome { continue_chain: false, error: "plugin '${puuid}' is not running" }
+}
+
+fn handle_plugin_rpc_req(
+    move req: PluginActionRpcReq,
+    plugins_enabled: bool,
+    disabled_plugins: [str],
+    mut wasm_sessions: Map<str, tc_pluginhost.WasmPluginSession>,
+    mut wasm_manifests: Map<str, tc_proto.Manifest>,
+    mut rpc_req_seq: u64,
+    mut host_ctx: tc_pluginhost.PluginHostContext,
+    mut kv_opt: Option<tc_pluginhost.PluginKvStore>,
+    mut last_ui_patch_revs: Map<str, u64>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    now_w: i64,
+) needs { tc_wasm.WasmSys, http.Client, std.sys.Fs } {
+    let outcome = dispatch_plugin_action_sync(
+        req.plugin_uuid, req.action_id, req.args,
+        plugins_enabled, disabled_plugins,
+        mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq,
+        mut host_ctx, mut kv_opt, mut last_ui_patch_revs, ev_tx, now_w,
+    )
+    let _ = req.reply_tx.try_send(outcome)
+    std.sync.Sink.release(move req.reply_tx)
 }
 
 pub fn run_bot_plugin_worker(
@@ -978,6 +1296,30 @@ pub fn run_bot_plugin_worker(
     panic_flag: std.sync.Atomic<bool>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { tc_wasm.WasmSys, http.Client, std.sys.Fs, std.sys.Clock } {
+    let empty_rpc_ch = std.sync.Channel.new<PluginActionRpcReq>(1u64)
+    run_bot_plugin_worker_with_rpc(
+        plugins_base_dir, plugin_kv_db_path, events_db_path, exports_dir, global_settings_dir,
+        init_host_cfg, server_state, bp_rx, empty_rpc_ch, move evlog_rpc_tx, ev_tx, plugin_meta_tx, panic_flag, stop_flag,
+    )
+    std.sync.Channel.close_drain(move empty_rpc_ch) { move req => release_plugin_rpc_req(move req, "plugin worker stopped") }
+}
+
+pub fn run_bot_plugin_worker_with_rpc(
+    plugins_base_dir: str,
+    plugin_kv_db_path: str,
+    events_db_path: str,
+    exports_dir: str,
+    global_settings_dir: str,
+    init_host_cfg: PluginHostConfigSnapshot,
+    server_state: std.sync.Shared<std.sync.Mutex<tc_ws.LiveServerState>>,
+    bp_rx: std.sync.Channel<BotPluginCmd>,
+    plugin_rpc_ch: std.sync.Channel<PluginActionRpcReq>,
+    move evlog_rpc_tx: std.sync.Sink<tc_pluginhost.EventLogBridgeReq>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    plugin_meta_tx: std.sync.Sink<PluginManifestLoaded>,
+    panic_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { tc_wasm.WasmSys, http.Client, std.sys.Fs, std.sys.Clock } {
     let qmgr = tc_bot.BotQueueManager.new()
     let rt_state = tc_bot.RichRuntimeState.new()
     let rpc_state = tc_pluginhost.HostRpcState {}
@@ -986,6 +1328,8 @@ pub fn run_bot_plugin_worker(
     host_ctx.exports_base_dir = exports_dir.clone()
     host_ctx.global_settings_dir = global_settings_dir.clone()
     apply_host_config_to_ctx(mut host_ctx, init_host_cfg)
+    let plugins_enabled = init_host_cfg.plugins_enabled
+    let disabled_plugins = init_host_cfg.disabled_plugins.clone()
     let wasm_sessions: Map<str, tc_pluginhost.WasmPluginSession> = Map.new()
     let wasm_manifests: Map<str, tc_proto.Manifest> = Map.new()
     let last_ui_patch_revs: Map<str, u64> = Map.new()
@@ -1085,10 +1429,30 @@ pub fn run_bot_plugin_worker(
             }
         }
 
+        let handled_rpc = false
+        for _ in 0..4 {
+            match (plugin_rpc_ch.try_recv()) {
+                .Ok(req) => {
+                    handled_rpc = true
+                    let now_r = wall_now_ms()
+                    handle_plugin_rpc_req(
+                        move req,
+                        plugins_enabled, disabled_plugins.view_of(),
+                        mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq,
+                        mut host_ctx, mut kv_opt, mut last_ui_patch_revs, ev_tx, now_r,
+                    )
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => break
+            }
+        }
+
         match (bp_rx.try_recv()) {
             .Ok(cmd) => match (cmd) {
                 .Shutdown => break
                 .SyncHostConfig(cfg) => {
+                    plugins_enabled = cfg.plugins_enabled
+                    disabled_plugins = cfg.disabled_plugins.clone()
                     apply_host_config_to_ctx(mut host_ctx, cfg)
                 }
                 .PauseBotQueue(qid) => {
@@ -1106,7 +1470,7 @@ pub fn run_bot_plugin_worker(
                     let _ = qmgr.clear_queue(q)
                     push_toast(ev_tx, "Cleared bot queue '${q}'.", false)
                 }
-                .EnqueueBotRun { action_id, queue_id, steps, user, platform, raw_input, dry_run } => {
+                .EnqueueBotRun { action_id, queue_id, steps, user, platform, raw_input, dry_run, stop_on_error } => {
                     if (pan && !dry_run) {
                         push_ev(ev_tx, .BotRunTrace {
                             action_id: action_id.clone()
@@ -1141,9 +1505,17 @@ pub fn run_bot_plugin_worker(
                                 name: action_id.clone()
                                 queue_id: qid.clone()
                                 enabled: true
+                                stop_on_error: stop_on_error
                                 sub_actions: run_steps
                             }
-                            let res = tc_bot.run_rich_action_traced(act_def, mut ctx, mut rt_state, dry_run, now_w)
+                            let res = tc_bot.run_rich_action_traced_with_plugin(act_def, mut ctx, mut rt_state, dry_run, now_w) { puuid, pact, p_args =>
+                                dispatch_plugin_action_sync(
+                                    puuid, pact, p_args,
+                                    plugins_enabled, disabled_plugins.view_of(),
+                                    mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq,
+                                    mut host_ctx, mut kv_opt, mut last_ui_patch_revs, ev_tx, now_w,
+                                )
+                            }
                             let mode_lbl = if (dry_run) { "Dry Run" } else { "Live" }
                             let lines: Vec<str> = ["[${mode_lbl} • queue=${qid}] Executed ${res.steps.len()} step(s) (${res.status})"]
                             for tl in res.format_lines() { lines.push(tl.clone()) }
@@ -1203,6 +1575,14 @@ pub fn run_bot_plugin_worker(
                     }
                 }
                 .StartPlugin(dp) => {
+                    if (!plugins_enabled) {
+                        push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: dp.id.clone(), running: false, detail: "Plugin platform disabled" })
+                        continue
+                    }
+                    if (tc_pluginhost.is_plugin_id_disabled(disabled_plugins.view_of(), dp.id, "")) {
+                        push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: dp.id.clone(), running: false, detail: "Disabled in settings" })
+                        continue
+                    }
                     if (dp.backend == "wasm") {
                         if (!dp.has_binary || dp.artifact_path.is_empty()) {
                             push_ev(ev_tx, .PluginRuntimeStatus { plugin_id: dp.id.clone(), running: false, detail: "Missing .wasm artifact" })
@@ -1226,8 +1606,34 @@ pub fn run_bot_plugin_worker(
                                 }
                                 let _ = host_ctx.settings.remove(dp.id)
                                 clear_patch_revs_for(mut last_ui_patch_revs, dp.id)
-                                match (tc_pluginhost.WasmPluginSession.start_v1_with_kv(wasm_bytes.view_of(), HOST_APP_VERSION, mut host_ctx, mut kv_opt, now_w)) {
-                                    .Ok((sess, manifest)) => {
+                                match (tc_pluginhost.WasmPluginSession.start_v1_with_kv_checked(wasm_bytes.view_of(), HOST_APP_VERSION, disabled_plugins.view_of(), mut host_ctx, mut kv_opt, now_w)) {
+                                    .Ok(.Disabled { manifest }) => {
+                                        let pid = if (!manifest.uuid.trim().is_empty()) { manifest.uuid.trim() } else { dp.id.clone() }
+                                        let ov_widgets = manifest_overlay_widgets_to_ws(pid, manifest.name, manifest.overlay_widgets.view_of())
+                                        let _ = plugin_meta_tx.try_send(PluginManifestLoaded {
+                                            discovered_id: dp.id.clone()
+                                            uuid: pid.clone()
+                                            name: manifest.name.clone()
+                                            version: manifest.version.clone()
+                                            artifact_path: dp.artifact_path.clone()
+                                            sha256_hex: dp.sha256_hex.clone()
+                                            overlay_widgets: ov_widgets
+                                            global_settings_schema: manifest.global_settings_schema.clone()
+                                        })
+                                        if (pid != dp.id) {
+                                            push_ev(ev_tx, .PluginRuntimeStatus {
+                                                plugin_id: dp.id.clone()
+                                                running: false
+                                                detail: "Disabled in settings"
+                                            })
+                                        }
+                                        push_ev(ev_tx, .PluginRuntimeStatus {
+                                            plugin_id: pid
+                                            running: false
+                                            detail: "Disabled in settings"
+                                        })
+                                    }
+                                    .Ok(.Started { session: sess, manifest }) => {
                                         let pid = if (!manifest.uuid.trim().is_empty()) { manifest.uuid.trim() } else { dp.id.clone() }
                                         tc_pluginhost.PluginHostContext.hydrate_global_settings(mut host_ctx, pid, manifest.global_settings_schema.view_of())
                                         // Cleanly close any prior session under canonical pid (e.g. if dp.id was a filename stem)
@@ -1251,6 +1657,7 @@ pub fn run_bot_plugin_worker(
                                             artifact_path: dp.artifact_path.clone()
                                             sha256_hex: dp.sha256_hex.clone()
                                             overlay_widgets: ov_widgets
+                                            global_settings_schema: manifest.global_settings_schema.clone()
                                         })
                                         let main_tabs: Vec<(str, str)> = []
                                         for vw in manifest.views {
@@ -1652,6 +2059,36 @@ pub fn run_bot_plugin_worker(
                         }
                     }
                 }
+                .UpdatePluginGlobalSettings { plugin_uuid, settings_json } => {
+                    host_ctx.initial_global_settings_json.insert(plugin_uuid.clone(), settings_json.clone())
+                    let _ = host_ctx.settings.remove(plugin_uuid)
+                    if (wasm_manifests.lookup(plugin_uuid) is .Some(man)) {
+                        let sm = tc_pluginhost.parse_values_json_to_settings_map(
+                            settings_json,
+                            man.global_settings_schema.view_of(),
+                        )
+                        host_ctx.settings.insert(plugin_uuid.clone(), sm.clone())
+                        if (wasm_sessions.remove(plugin_uuid) is .Some(sess)) {
+                            let now_w = wall_now_ms()
+                            rpc_req_seq += 1u64
+                            let gs_env = tc_proto.HostEnvelope {
+                                request_id: rpc_req_seq
+                                body: .OnGlobalSettings(tc_proto.OnGlobalSettingsRequest {
+                                    settings: .Some(sm)
+                                })
+                            }
+                            let fatal_err: Option<str> = match (dispatch_v1_with_kv(sess, gs_env, man, mut host_ctx, mut kv_opt, now_w)) {
+                                .Ok(_) => .None
+                                .Err(e) => if (is_fatal_wasm_dispatch_err(e)) { .Some(e) } else { .None }
+                            }
+                            reinsert_or_evict_wasm_session(plugin_uuid, move sess, fatal_err, mut wasm_sessions, mut wasm_manifests, mut last_ui_patch_revs, ev_tx)
+                            let resyncs = flush_host_ctx_effects(mut host_ctx, ev_tx, mut last_ui_patch_revs)
+                            if (resyncs.len() > 0u64) {
+                                resync_patched_views(resyncs.view_of(), mut wasm_sessions, mut wasm_manifests, mut rpc_req_seq, mut host_ctx, mut kv_opt, ev_tx, mut last_ui_patch_revs, now_w)
+                            }
+                        }
+                    }
+                }
                 .RunCSharpScript { script_id, name, code, compile_only } => {
                     let act = if (compile_only) { "compile_csharp_script" } else { "run_csharp_script" }
                     let p: Map<str, str> = Map.new()
@@ -1708,7 +2145,7 @@ pub fn run_bot_plugin_worker(
                         }
                     }
                 }
-                if (!handled_assets) {
+                if (!handled_assets && !handled_rpc) {
                     std.sys.Clock.sleep(std.time.millis(2))
                 }
             }
@@ -2021,5 +2458,531 @@ test "is_fatal_wasm_dispatch_err classifies trapped/poisoned errors and evicts p
 
         std.sync.Sink.release(move ev_tx)
         std.sync.Channel.release(move ev_ch)
+    }
+}
+
+fn push_uleb_w4(mut out: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let b = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if (v == 0u64) { out.push_byte(b); break }
+        out.push_byte(b | 0x80u8)
+    }
+}
+
+fn push_sleb_pos_w4(mut out: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let b = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if (v == 0u64 && (b & 0x40u8) == 0u8) { out.push_byte(b); break }
+        out.push_byte(b | 0x80u8)
+    }
+}
+
+fn push_sec_w4(mut m: std.bytes.Bytes, id: u8, payload: [u8]) {
+    m.push_byte(id)
+    push_uleb_w4(mut m, payload.len())
+    m.push_bytes(payload)
+}
+
+fn push_data_seg_w4(mut ds: std.bytes.Bytes, offset: u64, data: [u8]) {
+    ds.push_bytes([0u8, 0x41u8])
+    push_sleb_pos_w4(mut ds, offset)
+    ds.push_byte(0x0Bu8)
+    push_uleb_w4(mut ds, data.len())
+    ds.push_bytes(data)
+}
+
+fn push_packed_ptr_len_i64_w4(mut code: std.bytes.Bytes, ptr: u64, len: u64) {
+    code.push_byte(0x41u8); push_sleb_pos_w4(mut code, ptr)
+    code.push_bytes([0xADu8, 0x42u8, 32u8, 0x86u8, 0x41u8])
+    push_sleb_pos_w4(mut code, len)
+    code.push_bytes([0xADu8, 0x84u8])
+}
+
+fn build_disabled_session_summary_mock_wasm() -> Vec<u8> {
+    let man_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 1u64
+        body: .Manifest(tc_proto.ManifestResponse {
+            manifest: .Some(tc_proto.Manifest {
+                uuid: "com.github.mrpoundsign.towncrier.session-summary"
+                name: "Session Summary"
+                version: "1.2.3"
+                api_version: .Some(tc_proto.ProtocolVersion { major: 1, minor: 7, patch: 0 })
+                required_capabilities: ["core.v1"]
+                permissions: .Some(tc_proto.Permissions { speak_tts: true })
+            })
+        })
+    })
+    let ack_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 2u64
+        body: .Ack(tc_proto.AckResponse { ok: true })
+    })
+    let init_speak_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        body: .Speak(tc_proto.SpeakRequest { text: "INIT_RAN_BUG" })
+    })
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    push_sec_w4(mut m, 1u8, [
+        6u8,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7E,
+        0x60, 0, 0,
+        0x60, 0, 1, 0x7E,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7F, 0,
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+    ])
+    push_sec_w4(mut m, 2u8, [
+        1u8,
+        9, 't', 'o', 'w', 'n', 'c', 'r', 'i', 'e', 'r',
+        12, 't', 'c', '_', 'h', 'o', 's', 't', '_', 'c', 'a', 'l', 'l',
+        0x00, 0x05,
+    ])
+    push_sec_w4(mut m, 3u8, [5u8, 1u8, 2u8, 3u8, 4u8, 0u8])
+    push_sec_w4(mut m, 5u8, [1u8, 0u8, 1u8])
+    push_sec_w4(mut m, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 0x00u8, 0x0Bu8])
+    push_sec_w4(mut m, 7u8, [
+        5u8,
+        11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 1,
+        14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 2,
+        8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 3,
+        7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 4,
+        11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 5,
+    ])
+    let code = std.bytes.Bytes.new()
+    code.push_byte(5u8)
+    code.push_bytes([2u8, 0u8, 0x0B])
+    code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B])
+    code.push_bytes([5u8, 0u8, 0x41, 0xC0, 0x00, 0x0B])
+    code.push_bytes([2u8, 0u8, 0x0B])
+    let f5 = std.bytes.Bytes.new()
+    f5.push_bytes([1u8, 1u8, 0x7Fu8])
+    f5.push_bytes([0x23u8, 0u8, 0x22u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 0u8])
+    f5.push_bytes([0x20u8, 2u8, 0x45u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64_w4(mut f5, 1024u64, man_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    f5.push_byte(0x41u8); push_sleb_pos_w4(mut f5, 3072u64)
+    f5.push_byte(0x41u8); push_sleb_pos_w4(mut f5, init_speak_bytes.len())
+    f5.push_byte(0x41u8); push_sleb_pos_w4(mut f5, 6144u64)
+    f5.push_byte(0x41u8); push_sleb_pos_w4(mut f5, 1024u64)
+    f5.push_bytes([0x10u8, 0u8, 0x1Au8])
+    push_packed_ptr_len_i64_w4(mut f5, 2048u64, ack_bytes.len())
+    f5.push_byte(0x0Bu8)
+    let f5v = std.bytes.Bytes.into_vec(move f5)
+    push_uleb_w4(mut code, f5v.len()); code.push_bytes(f5v.view_of())
+    let codev = std.bytes.Bytes.into_vec(move code)
+    push_sec_w4(mut m, 10u8, codev.view_of())
+
+    let ds = std.bytes.Bytes.new()
+    ds.push_byte(3u8)
+    push_data_seg_w4(mut ds, 1024u64, man_bytes.view_of())
+    push_data_seg_w4(mut ds, 2048u64, ack_bytes.view_of())
+    push_data_seg_w4(mut ds, 3072u64, init_speak_bytes.view_of())
+    let dsv = std.bytes.Bytes.into_vec(move ds)
+    push_sec_w4(mut m, 11u8, dsv.view_of())
+    std.bytes.Bytes.into_vec(move m)
+}
+
+test "run_bot_plugin_worker gates Catchup EnqueueBotRun and skips Init for disabled WASM plugin UUID" {
+    let wasm_bytes = build_disabled_session_summary_mock_wasm()
+    provide { std.sys.Host, std.tasks.PoolTasks, tc_wasm.WasmSys, http.Client.Stub(.empty()), tc_sqlite3.Sqlite3Sys } {
+        let td = std.r#test.TempDir.with_prefix("tc-bpworker-disabled-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let wasm_path = td.join("session-summary.wasm")?
+        std.sys.Fs.write(wasm_path, wasm_bytes.clone())?
+
+        let srv_state = std.sync.Shared.new(std.sync.Mutex.new(tc_ws.LiveServerState {}))
+        let bp_ch = std.sync.Channel.new<BotPluginCmd>(16u64)
+        let bp_tx = bp_ch.sink()
+        let evlog_ch = std.sync.Channel.new<tc_pluginhost.EventLogBridgeReq>(8u64)
+        let evlog_tx = evlog_ch.sink()
+        let ev_ch = std.sync.Channel.new<BackendEvent>(32u64)
+        let ev_tx = ev_ch.sink()
+        let meta_ch = std.sync.Channel.new<PluginManifestLoaded>(8u64)
+        let meta_tx = meta_ch.sink()
+        let panic_flag = std.sync.Atomic.new(false)
+        let stop_flag = std.sync.Atomic.new(false)
+        let init_cfg = PluginHostConfigSnapshot {
+            plugins_enabled: true
+            disabled_plugins: ["com.github.mrpoundsign.towncrier.session-summary"]
+        }
+        let plugins_dir = td.path().clone()
+
+        scope {
+            let worker_task = fork {
+                let w_ev = std.sync.Sink.share(ev_tx)
+                let w_meta = std.sync.Sink.share(meta_tx)
+                let w_evlog = std.sync.Sink.share(evlog_tx)
+                run_bot_plugin_worker(
+                    plugins_dir, "", "", "", "", init_cfg,
+                    srv_state, bp_ch, move w_evlog, w_ev, w_meta, panic_flag, stop_flag,
+                )
+                std.sync.Sink.release(move w_ev)
+                std.sync.Sink.release(move w_meta)
+            }
+
+            // 1. EnqueueBotRun for Catchup when session-summary is disabled produces 0 send_chat/speak_tts effects
+            let catchup_steps: Vec<tc_bot.RichSubAction> = [
+                tc_bot.RichSubAction {
+                    kind: "plugin_action"
+                    plugin_uuid: "com.github.mrpoundsign.towncrier.session-summary"
+                    plugin_action_id: "catchup"
+                }
+                tc_bot.RichSubAction { kind: "send_chat", target: "twitch", text: "should not send" }
+                tc_bot.RichSubAction { kind: "speak_tts", target: "af_bella", text: "should not speak" }
+            ]
+            let _ = bp_tx.try_send(.EnqueueBotRun {
+                action_id: "act-catchup"
+                queue_id: "default"
+                steps: catchup_steps
+                user: "Timer"
+                platform: "twitch"
+                raw_input: ""
+                dry_run: false
+                stop_on_error: false
+            })
+
+            // 2. StartPlugin with filename-stem dp.id whose manifest UUID is disabled emits PluginManifestLoaded + running:false without Init
+            let _ = bp_tx.try_send(.StartPlugin(tc_pluginhost.DiscoveredPlugin {
+                id: "session-summary"
+                name: "session-summary"
+                backend: "wasm"
+                has_binary: true
+                artifact_path: wasm_path.clone()
+                sha256_hex: "deadbeef"
+            }))
+            let _ = bp_tx.try_send(.Shutdown)
+            let _ = std.tasks.Task.join_ok(move worker_task)
+        }
+
+        let got_trace = false
+        let got_init_speak = false
+        let got_stem_stopped = false
+        let got_uuid_stopped = false
+        loop {
+            match (ev_ch.try_recv()) {
+                .Ok(.BotRunTrace { action_id, effects, test_result, .. }) => {
+                    assert action_id == "act-catchup"
+                    assert effects.len() == 0u64
+                    assert test_result is .Some(tr) && tr.status == "error"
+                    got_trace = true
+                }
+                .Ok(.ServerApiSpeak { .. }) => got_init_speak = true
+                .Ok(.PluginRuntimeStatus { plugin_id, running, detail }) => {
+                    if (plugin_id == "session-summary" && !running && detail == "Disabled in settings") {
+                        got_stem_stopped = true
+                    }
+                    if (plugin_id == "com.github.mrpoundsign.towncrier.session-summary" && !running && detail == "Disabled in settings") {
+                        got_uuid_stopped = true
+                    }
+                }
+                _ => break
+            }
+        }
+        assert got_trace
+        assert !got_init_speak
+        assert got_stem_stopped
+        assert got_uuid_stopped
+
+        match (meta_ch.try_recv()) {
+            .Ok(m) => {
+                assert m.discovered_id == "session-summary"
+                assert m.uuid == "com.github.mrpoundsign.towncrier.session-summary"
+                assert m.name == "Session Summary"
+                assert m.version == "1.2.3"
+            }
+            _ => assert false
+        }
+
+        std.sync.Sink.release(move bp_tx)
+        std.sync.Sink.release(move evlog_tx)
+        std.sync.Sink.release(move ev_tx)
+        std.sync.Sink.release(move meta_tx)
+        std.sync.Channel.release(move bp_ch)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Channel.release(move meta_ch)
+        std.sync.Channel.close_drain(move evlog_ch) { move req => fail_eventlog_bridge_req(move req, "closed") }
+        std.sync.Shared.release_mutex(move srv_state)
+    }
+}
+
+fn build_re_enable_settings_mock_wasm() -> Vec<u8> {
+    let schema: Vec<tc_proto.SettingField> = [
+        tc_proto.SettingField { key: "greeting", label: "Greeting", field_type: .Text }
+    ]
+    let man_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 1u64
+        body: .Manifest(tc_proto.ManifestResponse {
+            manifest: .Some(tc_proto.Manifest {
+                uuid: "com.github.mrpoundsign.towncrier.session-summary"
+                name: "Session Summary"
+                version: "1.2.3"
+                api_version: .Some(tc_proto.ProtocolVersion { major: 1, minor: 7, patch: 0 })
+                required_capabilities: ["core.v1"]
+                permissions: .Some(tc_proto.Permissions { speak_tts: true })
+                global_settings_schema: schema
+            })
+        })
+    })
+    let ack_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        request_id: 2u64
+        body: .Ack(tc_proto.AckResponse { ok: true })
+    })
+    // Host call: SaveGlobalSettings writing {"greeting":"saved-from-init"}
+    let sm = tc_proto.SettingsMap {}
+    sm.values.insert("greeting", tc_proto.SettingValue { kind: .StringVal("saved-from-init") })
+    let save_bytes = tc_proto.PluginEnvelope.encode(tc_proto.PluginEnvelope {
+        body: .SaveGlobalSettings(tc_proto.SaveGlobalSettingsRequest { settings: .Some(sm) })
+    })
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    push_sec_w4(mut m, 1u8, [
+        6u8,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7E,
+        0x60, 0, 0,
+        0x60, 0, 1, 0x7E,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7F, 0,
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+    ])
+    push_sec_w4(mut m, 2u8, [
+        1u8,
+        9, 't', 'o', 'w', 'n', 'c', 'r', 'i', 'e', 'r',
+        12, 't', 'c', '_', 'h', 'o', 's', 't', '_', 'c', 'a', 'l', 'l',
+        0x00, 0x05,
+    ])
+    push_sec_w4(mut m, 3u8, [5u8, 1u8, 2u8, 3u8, 4u8, 0u8])
+    push_sec_w4(mut m, 5u8, [1u8, 0u8, 1u8])
+    push_sec_w4(mut m, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 0x00u8, 0x0Bu8])
+    push_sec_w4(mut m, 7u8, [
+        5u8,
+        11, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0, 1,
+        14, 't', 'c', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 2,
+        8, 't', 'c', '_', 'a', 'l', 'l', 'o', 'c', 0, 3,
+        7, 't', 'c', '_', 'f', 'r', 'e', 'e', 0, 4,
+        11, 't', 'c', '_', 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 5,
+    ])
+    let code = std.bytes.Bytes.new()
+    code.push_byte(5u8)
+    code.push_bytes([2u8, 0u8, 0x0B])
+    code.push_bytes([8u8, 0u8, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B])
+    code.push_bytes([5u8, 0u8, 0x41, 0xC0, 0x00, 0x0B])
+    code.push_bytes([2u8, 0u8, 0x0B])
+    let f5 = std.bytes.Bytes.new()
+    f5.push_bytes([1u8, 1u8, 0x7Fu8])
+    f5.push_bytes([0x23u8, 0u8, 0x22u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 0u8])
+    f5.push_bytes([0x20u8, 2u8, 0x45u8, 0x04u8, 0x40u8])
+    push_packed_ptr_len_i64_w4(mut f5, 1024u64, man_bytes.len())
+    f5.push_bytes([0x0Fu8, 0x0Bu8])
+    f5.push_byte(0x41u8); push_sleb_pos_w4(mut f5, 3072u64)
+    f5.push_byte(0x41u8); push_sleb_pos_w4(mut f5, save_bytes.len())
+    f5.push_byte(0x41u8); push_sleb_pos_w4(mut f5, 6144u64)
+    f5.push_byte(0x41u8); push_sleb_pos_w4(mut f5, 1024u64)
+    f5.push_bytes([0x10u8, 0u8, 0x1Au8])
+    push_packed_ptr_len_i64_w4(mut f5, 2048u64, ack_bytes.len())
+    f5.push_byte(0x0Bu8)
+    let f5v = std.bytes.Bytes.into_vec(move f5)
+    push_uleb_w4(mut code, f5v.len()); code.push_bytes(f5v.view_of())
+    let codev = std.bytes.Bytes.into_vec(move code)
+    push_sec_w4(mut m, 10u8, codev.view_of())
+
+    let ds = std.bytes.Bytes.new()
+    ds.push_byte(3u8)
+    push_data_seg_w4(mut ds, 1024u64, man_bytes.view_of())
+    push_data_seg_w4(mut ds, 2048u64, ack_bytes.view_of())
+    push_data_seg_w4(mut ds, 3072u64, save_bytes.view_of())
+    let dsv = std.bytes.Bytes.into_vec(move ds)
+    push_sec_w4(mut m, 11u8, dsv.view_of())
+    std.bytes.Bytes.into_vec(move m)
+}
+
+test "run_bot_plugin_worker SyncHostConfig before StartPlugin re-enables plugin and flushes PluginGlobalSettingsSaved" {
+    let wasm_bytes = build_re_enable_settings_mock_wasm()
+    provide { std.sys.Host, std.tasks.PoolTasks, tc_wasm.WasmSys, http.Client.Stub(.empty()), tc_sqlite3.Sqlite3Sys } {
+        let td = std.r#test.TempDir.with_prefix("tc-bpworker-reenable-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let wasm_path = td.join("session-summary.wasm")?
+        std.sys.Fs.write(wasm_path, wasm_bytes.clone())?
+
+        let srv_state = std.sync.Shared.new(std.sync.Mutex.new(tc_ws.LiveServerState {}))
+        let bp_ch = std.sync.Channel.new<BotPluginCmd>(16u64)
+        let bp_tx = bp_ch.sink()
+        let evlog_ch = std.sync.Channel.new<tc_pluginhost.EventLogBridgeReq>(8u64)
+        let evlog_tx = evlog_ch.sink()
+        let ev_ch = std.sync.Channel.new<BackendEvent>(32u64)
+        let ev_tx = ev_ch.sink()
+        let meta_ch = std.sync.Channel.new<PluginManifestLoaded>(8u64)
+        let meta_tx = meta_ch.sink()
+        let panic_flag = std.sync.Atomic.new(false)
+        let stop_flag = std.sync.Atomic.new(false)
+        // Start with plugin disabled
+        let init_cfg = PluginHostConfigSnapshot {
+            plugins_enabled: true
+            disabled_plugins: ["com.github.mrpoundsign.towncrier.session-summary"]
+        }
+        let plugins_dir = td.path().clone()
+
+        scope {
+            let worker_task = fork {
+                let w_ev = std.sync.Sink.share(ev_tx)
+                let w_meta = std.sync.Sink.share(meta_tx)
+                let w_evlog = std.sync.Sink.share(evlog_tx)
+                run_bot_plugin_worker(
+                    plugins_dir, "", "", "", "", init_cfg,
+                    srv_state, bp_ch, move w_evlog, w_ev, w_meta, panic_flag, stop_flag,
+                )
+                std.sync.Sink.release(move w_ev)
+                std.sync.Sink.release(move w_meta)
+            }
+
+            // Deliver SyncHostConfig (re-enabling plugin + carrying config.json plugin_settings) BEFORE StartPlugin
+            let init_ps: Map<str, str> = Map.new()
+            init_ps.insert("com.github.mrpoundsign.towncrier.session-summary", "{\"greeting\":\"from-config\"}")
+            let _ = bp_tx.try_send(.SyncHostConfig(PluginHostConfigSnapshot {
+                plugins_enabled: true
+                disabled_plugins: []
+                plugin_settings_json: init_ps
+            }))
+            let _ = bp_tx.try_send(.StartPlugin(tc_pluginhost.DiscoveredPlugin {
+                id: "com.github.mrpoundsign.towncrier.session-summary"
+                name: "Session Summary"
+                backend: "wasm"
+                has_binary: true
+                artifact_path: wasm_path.clone()
+                sha256_hex: "deadbeef"
+            }))
+            let _ = bp_tx.try_send(.Shutdown)
+            let _ = std.tasks.Task.join_ok(move worker_task)
+        }
+
+        let got_running = false
+        let got_saved = false
+        loop {
+            match (ev_ch.try_recv()) {
+                .Ok(.PluginRuntimeStatus { plugin_id, running, .. }) => {
+                    if (plugin_id == "com.github.mrpoundsign.towncrier.session-summary" && running) {
+                        got_running = true
+                    }
+                }
+                .Ok(.PluginGlobalSettingsSaved { plugin_uuid, settings_json }) => {
+                    if (plugin_uuid == "com.github.mrpoundsign.towncrier.session-summary") {
+                        assert settings_json.contains("saved-from-init")
+                        got_saved = true
+                    }
+                }
+                .Ok(_) => ()
+                .Err(_) => break
+            }
+        }
+        assert got_running
+        assert got_saved
+
+        match (meta_ch.try_recv()) {
+            .Ok(m) => {
+                assert m.uuid == "com.github.mrpoundsign.towncrier.session-summary"
+                assert m.global_settings_schema.len() == 1u64
+                assert m.global_settings_schema[0].key == "greeting"
+            }
+            _ => assert false
+        }
+
+        std.sync.Sink.release(move bp_tx)
+        std.sync.Sink.release(move evlog_tx)
+        std.sync.Sink.release(move ev_tx)
+        std.sync.Sink.release(move meta_tx)
+        std.sync.Channel.release(move bp_ch)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Channel.release(move meta_ch)
+        std.sync.Channel.close_drain(move evlog_ch) { move req => fail_eventlog_bridge_req(move req, "closed") }
+        std.sync.Shared.release_mutex(move srv_state)
+    }
+}
+
+test "run_bot_worker executes nested Say Hello action and custom Enhance queue off plugin thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let bot_ch = std.sync.Channel.new<BotWorkerCmd>(16u64)
+    let bot_tx = bot_ch.sink()
+    let rpc_ch = std.sync.Channel.new<PluginActionRpcReq>(8u64)
+    let rpc_tx = rpc_ch.sink()
+    let ev_ch = std.sync.Channel.new<BackendEvent>(16u64)
+    let ev_tx = ev_ch.sink()
+    let panic_flag = std.sync.Atomic.new(false)
+    let stop_flag = std.sync.Atomic.new(false)
+
+    let mic_act = tc_bot.RichActionDef {
+        id: "act-mic"
+        name: "Mic: Unmute"
+        queue_id: "concurrent"
+        enabled: true
+        sub_actions: [
+            tc_bot.RichSubAction { kind: "obs", target: "Mic", value: "unmute", op: "set_mute" }
+        ]
+    }
+    let hello_steps: Vec<tc_bot.RichSubAction> = [
+        tc_bot.RichSubAction { kind: "run_action", target: "act-mic" }
+        tc_bot.RichSubAction { kind: "speak_tts", target: "bm_lewis", text: "Hello everyone!", params: Map.new() }
+        tc_bot.RichSubAction { kind: "send_chat", target: "twitch", text: "/me Hello everyone!" }
+    ]
+    hello_steps[1].params.insert("speed", "1.3")
+    let enh_steps: Vec<tc_bot.RichSubAction> = [
+        tc_bot.RichSubAction { kind: "speak_tts", target: "bm_daniel", text: "Enhancing!" }
+    ]
+    let queues: Vec<tc_bot.BotQueueDef> = [
+        tc_bot.BotQueueDef { id: "q-1796338564562705200", name: "Enhance", blocking: true, max_pending: 1u64 }
+    ]
+
+    scope {
+        let w = fork {
+            let w_ev = std.sync.Sink.share(ev_tx)
+            let w_rpc = std.sync.Sink.share(rpc_tx)
+            run_bot_worker([mic_act.clone()], queues.clone(), bot_ch, w_rpc, w_ev, panic_flag, stop_flag)
+            std.sync.Sink.release(move w_rpc)
+            std.sync.Sink.release(move w_ev)
+        }
+        let _ = bot_tx.try_send(.EnqueueBotRun {
+            action_id: "act-hello", action_name: "Say Hello", queue_id: "default"
+            steps: hello_steps, user: "Streamer", platform: "twitch", raw_input: "", dry_run: false, stop_on_error: false
+        })
+        let _ = bot_tx.try_send(.EnqueueBotRun {
+            action_id: "act-enh", action_name: "Enhance", queue_id: "q-1796338564562705200"
+            steps: enh_steps, user: "Voice", platform: "twitch", raw_input: "", dry_run: false, stop_on_error: false
+        })
+        let _ = bot_tx.try_send(.Shutdown)
+        let _ = std.tasks.Task.join_ok(move w)
+    }
+
+    let got_hello = false
+    let got_enh = false
+    loop {
+        match (ev_ch.try_recv()) {
+            .Ok(.BotRunTrace { action_id, effects, test_result, open_modal, .. }) => {
+                if (action_id == "act-hello") {
+                    assert !open_modal
+                    assert test_result is .Some(tr) && tr.status == "completed" && tr.action_name == "Say Hello"
+                    assert effects.len() == 3u64
+                    assert effects[0].kind == "obs" && effects[0].op == "set_mute" && effects[0].target == "Mic" && effects[0].value == "unmute"
+                    assert effects[1].kind == "speak_tts" && effects[1].target == "bm_lewis" && effects[1].args.lookup("speed") == .Some("1.3")
+                    assert effects[2].kind == "send_chat" && effects[2].target == "twitch" && effects[2].text == "/me Hello everyone!"
+                    got_hello = true
+                } else if (action_id == "act-enh") {
+                    assert test_result is .Some(tr) && tr.status == "completed" && tr.action_name == "Enhance"
+                    assert effects.len() == 1u64 && effects[0].kind == "speak_tts"
+                    got_enh = true
+                }
+            }
+            .Ok(_) => ()
+            .Err(_) => break
+        }
+    }
+    assert got_hello && got_enh
+
+    std.sync.Sink.release(move bot_tx)
+    std.sync.Sink.release(move rpc_tx)
+    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.release(move bot_ch)
+    std.sync.Channel.close_drain(move rpc_ch) { move req => release_plugin_rpc_req(move req, "closed") }
+    std.sync.Channel.release(move ev_ch)
     }
 }

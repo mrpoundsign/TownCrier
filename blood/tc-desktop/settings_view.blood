@@ -931,11 +931,15 @@ pub fn draw_plugin_main_tab(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     if (title.is_empty()) { title = pid.clone() }
     let is_run = s.plugin_running.lookup(pid) ?? false
     let rt_det = s.plugin_runtime_detail.lookup(pid) ?? ""
+    let is_pl_dis = str_list_contains_ci(s.disabled_plugins.view_of(), pid)
+    let is_dis_status = is_pl_dis || rt_det == "Disabled in settings" || rt_det == "Plugin platform disabled"
 
     tc_kit.card(mut v, "pmt_hdr", .Fill, .Hug, 8.0, 14.0) { mut v =>
         tc_kit.card_header(mut v, "pmt_ch", title, sub) { mut v =>
             if (is_run) {
                 tc_kit.badge(mut v, "pmt_run", "RUNNING", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+            } else if (is_dis_status) {
+                tc_kit.badge(mut v, "pmt_dis", "DISABLED", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
             } else if (!rt_det.is_empty() && rt_det != "Stopped") {
                 tc_kit.badge(mut v, "pmt_err", "ERRORED", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
             }
@@ -1498,13 +1502,16 @@ pub fn draw_settings(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                     tc_kit.badge(mut v, "pk", dp.backend, tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), false)
                                     let is_run = s.plugin_running.lookup(dp.id) ?? false
                                     let rt_det = s.plugin_runtime_detail.lookup(dp.id) ?? ""
+                                    let is_pl_dis = str_list_contains_ci(s.disabled_plugins.view_of(), dp.id)
+                                    let is_dis_status = is_pl_dis || rt_det == "Disabled in settings" || rt_det == "Plugin platform disabled"
                                     if (is_run) {
                                         tc_kit.badge(mut v, "prun", "RUNNING", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
+                                    } else if (is_dis_status) {
+                                        tc_kit.badge(mut v, "pdis", "DISABLED", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
                                     } else if (!rt_det.is_empty() && rt_det != "Stopped") {
                                         tc_kit.badge(mut v, "perr", "ERRORED", tc_kit.red_bg(), tc_kit.red(), .Some(tc_kit.red_dark()), true)
                                     }
                                     v.space()
-                                    let is_pl_dis = str_list_contains_ci(s.disabled_plugins.view_of(), dp.id)
                                     tc_kit.toggle(mut v, "pen", if (is_pl_dis) { "Off" } else { "On" }, !is_pl_dis, .TogglePluginDisabled(dp.id.clone()))
                                     if (is_run) {
                                         tc_kit.btn(mut v, "pstop", "Stop", .Secondary, .Some(.StopSquare), false, .StopPluginLive(i))

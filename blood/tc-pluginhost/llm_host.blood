@@ -1,0 +1,708 @@
+namespace tc_pluginhost
+
+// Host-side LLM chat RPC execution for plugins (`llm.chat.v1`).
+// Mirrors `internal/app/session_llm.go` and `pkg/remote/protocol.go`:
+//   1. Remote LAN worker (`POST <base>/v1/llm/chat`) when enabled + configured.
+//   2. Local Ollama native `/api/chat` fallback when enabled + configured, with
+//      `num_ctx` clamping [512..16384], Bearer-over-non-loopback-HTTP rejection,
+//      and a single `think: false` retry when thinking exhausts content.
+
+pub const DEFAULT_OLLAMA_MODEL: str = "gemma4:12b"
+pub const DEFAULT_LLM_NUM_CTX: i32 = 4096
+pub const MIN_LLM_NUM_CTX: i32 = 512
+pub const MAX_LLM_NUM_CTX: i32 = 16384
+pub const DEFAULT_LLM_TEMPERATURE: f64 = 0.35
+pub const MAX_LLM_RESPONSE_BYTES: u64 = 4_194_304
+pub const LLM_HTTP_ERROR_SNIPPET_BYTES: u64 = 512
+
+@derive(Eq, Show)
+pub struct LlmHostConfig {
+    pub remote_enabled: bool = false
+    pub remote_url: str = ""
+    pub remote_bearer: str = ""
+    pub remote_client_id: str = "towncrier-blood"
+    pub ollama_enabled: bool = false
+    pub ollama_url: str = ""
+    pub ollama_model: str = "gemma4:12b"
+    pub ollama_api_key: str = ""
+}
+
+fn llm_http_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000u64
+        headers_ms: 60_000u64
+        total_ms: 65_000u64
+        idle_ms: 60_000u64
+    }
+}
+
+fn llm_priority_str(p: tc_proto.LLMPriority) -> str {
+    if (p == .Normal) { "normal" } else { "low" }
+}
+
+fn normalize_remote_base_url(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if (s.is_empty()) {
+        return .Err("remote endpoint URL is empty")
+    }
+    if (!s.contains("://")) {
+        s = "http://${s}"
+    }
+    while (s.ends_with("/")) {
+        s = s[0..s.len() - 1u64].clone()
+    }
+    if (s.is_empty()) {
+        return .Err("remote endpoint URL is empty")
+    }
+    .Ok(s)
+}
+
+fn is_valid_json_value(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) { return false }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    try {
+        cur.skip_value()?
+        cur.at_end()
+    } catch {
+        _ => false
+    }
+}
+
+fn truncate_utf8_snippet(raw: [u8], max_bytes: u64) -> str {
+    let s = std.text.from_utf8_slice(raw) catch { _ => return "" }
+    let trimmed = s.trim()
+    if (trimmed.len() <= max_bytes) {
+        trimmed
+    } else {
+        let cut = trimmed.floor_char_boundary(max_bytes)
+        trimmed[0..cut].trim()
+    }
+}
+
+fn parse_url_parts_for_ollama(raw: str) -> Option<(str, str, str, str)> {
+    let trimmed = raw.trim()
+    let sep = trimmed.find("://") catch { _ => return .None }
+    let scheme = std.text.ascii_lower_str(trimmed[0..sep].clone())
+    let after = trimmed[sep + 3u64..trimmed.len()].clone()
+
+    let auth_end = after.len()
+    for i in 0..after.len() {
+        let b = after.byte(i)
+        if (b == '/' || b == '?' || b == '#') {
+            auth_end = i
+            break
+        }
+    }
+    let authority = after[0..auth_end].clone()
+    if (authority.is_empty()) {
+        return .None
+    }
+    // Check that host portion (after optional userinfo@) is non-empty.
+    let host_part = authority.clone()
+    let at_opt: Option<u64> = try { .Some(authority.find("@")?) } catch { _ => .None }
+    if (at_opt is .Some(ai)) {
+        host_part = authority[ai + 1u64..authority.len()].clone()
+    }
+    if (host_part.is_empty() || host_part.starts_with(":")) {
+        return .None
+    }
+
+    let rest = after[auth_end..after.len()].clone()
+    let q_idx = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if (b == '?' || b == '#') {
+            q_idx = i
+            break
+        }
+    }
+    let path = rest[0..q_idx].clone()
+    let suffix = rest[q_idx..rest.len()].clone()
+    .Some((scheme, authority, path, suffix))
+}
+
+/// Normalizes an Ollama base/chat URL to its native `/api/chat` endpoint while
+/// requiring `http://` or `https://` and a non-empty host.
+pub fn resolve_ollama_native_chat_url(raw_url: str) -> Result<str, str> {
+    let trimmed = raw_url.trim()
+    if (trimmed.is_empty()) {
+        return .Err("empty Ollama URL")
+    }
+    let .Some((scheme, authority, path_raw, suffix)) = parse_url_parts_for_ollama(trimmed) else {
+        return .Err("invalid Ollama URL \"${raw_url}\"")
+    }
+    if (scheme != "http" && scheme != "https") {
+        return .Err("invalid Ollama URL \"${raw_url}\"")
+    }
+    let p = path_raw.clone()
+    while (p.ends_with("/")) {
+        p = p[0..p.len() - 1u64].clone()
+    }
+    if (p.ends_with("/api/chat")) {
+        // already complete
+    } else if (p.ends_with("/v1/chat/completions")) {
+        p = "${p[0..p.len() - "/v1/chat/completions".len()]}/api/chat"
+    } else if (p.ends_with("/v1")) {
+        p = "${p[0..p.len() - "/v1".len()]}/api/chat"
+    } else {
+        p = "${p}/api/chat"
+    }
+    .Ok("${scheme}://${authority}${p}${suffix}")
+}
+
+fn is_valid_ipv4_loopback(host: str) -> bool {
+    if (!host.starts_with("127.")) { return false }
+    let parts = host.split(".")
+    if (parts.len() != 4u64) { return false }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if (p.is_empty() || p.len() > 3u64) { return false }
+        let n = std.num.parse_u64(p) catch { _ => return false }
+        if (n > 255u64) { return false }
+        if (i == 0u64 && n != 127u64) { return false }
+    }
+    true
+}
+
+fn extract_hostname_ci(raw_url: str) -> str {
+    let s = raw_url.trim()
+    let sep_opt: Option<u64> = try { .Some(s.find("://")?) } catch { _ => .None }
+    let after = if (sep_opt is .Some(sep)) { s[sep + 3u64..s.len()].clone() } else { s }
+    let auth_end = after.len()
+    for i in 0..after.len() {
+        let b = after.byte(i)
+        if (b == '/' || b == '?' || b == '#') {
+            auth_end = i
+            break
+        }
+    }
+    let authority = after[0..auth_end].clone()
+    let at_opt: Option<u64> = try { .Some(authority.find("@")?) } catch { _ => .None }
+    if (at_opt is .Some(ai)) {
+        authority = authority[ai + 1u64..authority.len()].clone()
+    }
+    let host = if (authority.starts_with("[")) {
+        let rb_opt: Option<u64> = try { .Some(authority.find("]")?) } catch { _ => .None }
+        if (rb_opt is .Some(rb)) { authority[1..rb].clone() } else { "" }
+    } else if (authority.starts_with("::1") && authority.len() == 3u64) {
+        "::1"
+    } else {
+        let col_opt: Option<u64> = try { .Some(authority.find(":")?) } catch { _ => .None }
+        if (col_opt is .Some(ci)) {
+            let second_col = authority.find_from(":", ci + 1u64) catch { _ => authority.len() }
+            if (second_col < authority.len()) {
+                authority.clone() // bare IPv6 literal without port
+            } else {
+                authority[0..ci].clone()
+            }
+        } else {
+            authority.clone()
+        }
+    }
+    let low = std.text.ascii_lower_str(host.trim())
+    while (low.ends_with(".")) {
+        low = low[0..low.len() - 1u64].clone()
+    }
+    low
+}
+
+/// Returns true for loopback hosts (`localhost`, `127.0.0.1`, `127.*` valid IPv4, `::1`, `[::1]`).
+pub fn is_loopback_http_host(url: str) -> bool {
+    let host = extract_hostname_ci(url)
+    if (host.is_empty()) { return false }
+    host == "localhost" || host == "::1" || host == "127.0.0.1" || is_valid_ipv4_loopback(host)
+}
+
+fn push_messages_json(mut out: std.bytes.Bytes, messages: [tc_proto.LLMChatMessage]) {
+    out.push_byte('[')
+    for i in 0..messages.len() {
+        if (i > 0u64) { out.push_byte(',') }
+        let m = messages[i]
+        out.push_str("{\"role\":")
+        out.push_str(std.json.encode(m.role))
+        out.push_str(",\"content\":")
+        out.push_str(std.json.encode(m.content))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+fn build_remote_llm_request_json(req: tc_proto.LLMChatRequest) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"messages\":")
+    push_messages_json(mut out, req.messages.view_of())
+    if (req.has_temperature) {
+        out.push_str(",\"temperature\":")
+        out.push_str(std.json.encode(req.temperature))
+    }
+    if (req.num_ctx > 0) {
+        out.push_str(",\"num_ctx\":")
+        out.push_i64(req.num_ctx.to_i64())
+    }
+    if (req.think) {
+        out.push_str(",\"think\":true")
+    }
+    if (req.format_json) {
+        out.push_str(",\"format_json\":true")
+    }
+    let schema = req.format_schema_json.trim()
+    if (!schema.is_empty() && is_valid_json_value(schema)) {
+        out.push_str(",\"format_schema\":")
+        out.push_str(schema)
+    }
+    out.push_str(",\"priority\":")
+    out.push_str(std.json.encode(llm_priority_str(req.priority)))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+fn clamp_llm_num_ctx(raw: i32) -> i32 {
+    let n = if (raw <= 0) { DEFAULT_LLM_NUM_CTX } else { raw }
+    if (n < MIN_LLM_NUM_CTX) {
+        MIN_LLM_NUM_CTX
+    } else if (n > MAX_LLM_NUM_CTX) {
+        MAX_LLM_NUM_CTX
+    } else {
+        n
+    }
+}
+
+fn resolve_ollama_model(req_model: str, cfg_model: str) -> str {
+    let rm = req_model.trim()
+    if (!rm.is_empty()) { return rm }
+    let cm = cfg_model.trim()
+    if (!cm.is_empty()) { return cm }
+    DEFAULT_OLLAMA_MODEL
+}
+
+fn build_ollama_chat_request_json(
+    model: str,
+    req: tc_proto.LLMChatRequest,
+    num_ctx: i32,
+    temp: f64,
+    think: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    out.push_str(std.json.encode(model))
+    out.push_str(",\"messages\":")
+    push_messages_json(mut out, req.messages.view_of())
+    out.push_str(",\"stream\":false,\"think\":")
+    out.push_str(if (think) { "true" } else { "false" })
+    out.push_str(",\"keep_alive\":\"30m\"")
+    let schema = req.format_schema_json.trim()
+    if (!schema.is_empty() && is_valid_json_value(schema)) {
+        out.push_str(",\"format\":")
+        out.push_str(schema)
+    } else if (req.format_json) {
+        out.push_str(",\"format\":\"json\"")
+    }
+    out.push_str(",\"options\":{\"num_ctx\":")
+    out.push_i64(num_ctx.to_i64())
+    out.push_str(",\"temperature\":")
+    out.push_str(std.json.encode(temp))
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+fn post_json_with_headers(
+    url: str,
+    body_json: str,
+    client_id: str,
+    bearer_token: str,
+) -> Result<(u16, Vec<u8>), str> needs { http.Client } {
+    let req = http.ClientRequest.post(url)
+        .with_timeout(llm_http_timeout())
+        .with_max_response_bytes(MAX_LLM_RESPONSE_BYTES)
+        .with_bytes_body(std.bytes.of_str(body_json))
+    req = req.with_header("Content-Type", "application/json") catch {
+        e => return .Err("invalid Content-Type header: ${e}")
+    }
+    let cid = client_id.trim()
+    if (!cid.is_empty()) {
+        req = req.with_header("X-TownCrier-Client-Id", cid) catch {
+            e => return .Err("invalid X-TownCrier-Client-Id header: ${e}")
+        }
+    }
+    let tok = bearer_token.trim()
+    if (!tok.is_empty()) {
+        req = req.with_header("Authorization", "Bearer ${tok}") catch {
+            e => return .Err("invalid Authorization header: ${e}")
+        }
+    }
+    let resp = http.Client.execute(req) catch {
+        e => return .Err("HTTP request failed: ${e}")
+    }
+    .Ok((resp.status, resp.body))
+}
+
+fn parse_remote_llm_response(body: [u8]) -> Result<tc_proto.LLMChatResponse, str> {
+    let cur = std.json.Cursor.new(body)
+    let kind = cur.kind() catch {
+        e => return .Err("decode remote LLM response: ${e}")
+    }
+    if (kind != .Object) {
+        return .Err("decode remote LLM response: expected JSON object")
+    }
+    let content = cur.str_or("content", "") catch { e => return .Err("decode remote LLM response content: ${e}") }
+    let model = cur.str_or("model", "") catch { _ => "" }
+    let provider = cur.str_or("provider", "") catch { _ => "" }
+    let prompt_tokens = cur.i64_or("prompt_tokens", 0) catch { _ => 0 }
+    let eval_tokens = cur.i64_or("eval_tokens", 0) catch { _ => 0 }
+    let latency_ms = cur.i64_or("latency_ms", 0) catch { _ => 0 }
+    .Ok(tc_proto.LLMChatResponse {
+        content: content
+        model: model
+        provider: provider
+        prompt_tokens: prompt_tokens.to_i32()
+        eval_tokens: eval_tokens.to_i32()
+        latency_ms: latency_ms
+    })
+}
+
+enum OllamaParseOutcome {
+    Ok(tc_proto.LLMChatResponse)
+    EmptyThinkRetry
+    Err(str)
+}
+
+fn parse_ollama_chat_response(body: [u8], model: str, think: bool) -> OllamaParseOutcome {
+    let cur = std.json.Cursor.new(body)
+    let kind = cur.kind() catch {
+        e => return .Err("decode ollama chat response: ${e}")
+    }
+    if (kind != .Object) {
+        return .Err("decode ollama chat response: expected JSON object")
+    }
+    let err_msg = cur.str_or("error", "") catch { _ => "" }
+    if (!err_msg.is_empty()) {
+        return .Err("ollama chat error: ${err_msg}")
+    }
+    let done_reason = cur.str_or("done_reason", "") catch { _ => "" }
+    let prompt_eval_count = cur.i64_or("prompt_eval_count", 0) catch { _ => 0 }
+    let eval_count = cur.i64_or("eval_count", 0) catch { _ => 0 }
+    let raw_content = ""
+    let raw_thinking = ""
+    let msg_opt = cur.opt_field("message") catch { _ => .None }
+    if (msg_opt is .Some(mcur)) {
+        raw_content = mcur.str_or("content", "") catch { _ => "" }
+        raw_thinking = mcur.str_or("thinking", "") catch { _ => "" }
+    }
+    let content = raw_content.trim()
+    if (content.is_empty()) {
+        if (think && (!raw_thinking.trim().is_empty() || done_reason == "length")) {
+            return .EmptyThinkRetry
+        }
+        return .Err("ollama chat returned empty content")
+    }
+    .Ok(tc_proto.LLMChatResponse {
+        content: content
+        model: model.clone()
+        provider: "Ollama (${model})"
+        prompt_tokens: prompt_eval_count.to_i32()
+        eval_tokens: eval_count.to_i32()
+        latency_ms: 0
+    })
+}
+
+fn execute_ollama_with_sender(
+    chat_url: str,
+    model: str,
+    api_key: str,
+    req: tc_proto.LLMChatRequest,
+    send_fn: (str, str) -> Result<(u16, Vec<u8>), str>,
+) -> Result<tc_proto.LLMChatResponse, str> {
+    let scheme_low = std.text.ascii_lower_str(chat_url)
+    if (!api_key.trim().is_empty() && !scheme_low.starts_with("https://") && !is_loopback_http_host(chat_url)) {
+        return .Err("refusing to send Ollama Bearer credential over non-loopback insecure http:// URL")
+    }
+    let num_ctx = clamp_llm_num_ctx(req.num_ctx)
+    let temp = if (req.has_temperature) { req.temperature } else { DEFAULT_LLM_TEMPERATURE }
+
+    let body1 = build_ollama_chat_request_json(model, req, num_ctx, temp, req.think)
+    let (st1, resp1) = match (send_fn(chat_url, body1)) {
+        .Ok(v) => v
+        .Err(e) => return .Err("ollama chat failed: ${e}")
+    }
+    if (st1 != 200u16) {
+        return .Err("ollama chat HTTP ${st1}: ${truncate_utf8_snippet(resp1.view_of(), LLM_HTTP_ERROR_SNIPPET_BYTES)}")
+    }
+    match (parse_ollama_chat_response(resp1.view_of(), model, req.think)) {
+        .Ok(r) => .Ok(r)
+        .Err(e) => .Err(e)
+        .EmptyThinkRetry => {
+            let body2 = build_ollama_chat_request_json(model, req, num_ctx, temp, false)
+            let (st2, resp2) = match (send_fn(chat_url, body2)) {
+                .Ok(v) => v
+                .Err(e) => return .Err("ollama chat failed: ${e}")
+            }
+            if (st2 != 200u16) {
+                return .Err("ollama chat HTTP ${st2}: ${truncate_utf8_snippet(resp2.view_of(), LLM_HTTP_ERROR_SNIPPET_BYTES)}")
+            }
+            match (parse_ollama_chat_response(resp2.view_of(), model, false)) {
+                .Ok(r) => .Ok(r)
+                .Err(e) => .Err(e)
+                .EmptyThinkRetry => .Err("ollama chat returned empty content")
+            }
+        }
+    }
+}
+
+/// Executes a plugin `LLMChatRequest` against the configured remote LAN worker
+/// (`/v1/llm/chat`) or falls back to local Ollama (`/api/chat`).
+pub fn execute_plugin_llm_chat(
+    cfg: LlmHostConfig,
+    req: tc_proto.LLMChatRequest,
+) -> Result<tc_proto.LLMChatResponse, str> needs { http.Client } {
+    if (req.messages.len() == 0u64) {
+        return .Err("llm_chat requires at least one message")
+    }
+
+    // Path 1: Remote LAN worker
+    if (cfg.remote_enabled && !cfg.remote_url.trim().is_empty()) {
+        let base = normalize_remote_base_url(cfg.remote_url)?
+        let url = "${base}/v1/llm/chat"
+        let body = build_remote_llm_request_json(req)
+        let (status, resp_body) = match (post_json_with_headers(url, body, cfg.remote_client_id, cfg.remote_bearer)) {
+            .Ok(v) => v
+            .Err(e) => return .Err("remote LLM chat failed: ${e}")
+        }
+        if (status != 200u16) {
+            return .Err("remote LLM chat HTTP ${status}: ${truncate_utf8_snippet(resp_body.view_of(), LLM_HTTP_ERROR_SNIPPET_BYTES)}")
+        }
+        return parse_remote_llm_response(resp_body.view_of())
+    }
+
+    // Path 2: Local Ollama native /api/chat fallback
+    if (cfg.ollama_enabled && !cfg.ollama_url.trim().is_empty()) {
+        let chat_url = resolve_ollama_native_chat_url(cfg.ollama_url)?
+        let model = resolve_ollama_model(req.model, cfg.ollama_model)
+        let api_key = cfg.ollama_api_key.trim()
+        return execute_ollama_with_sender(chat_url, model, api_key, req) { u, b =>
+            post_json_with_headers(u, b, "", api_key)
+        }
+    }
+
+    .Err("no remote LLM worker enabled and no enabled Ollama provider configured in Translation settings")
+}
+
+// =========================================================================
+// Unit Tests
+// =========================================================================
+
+fn stub_body_text(req: http.ClientRequest) -> str {
+    match (req.body) {
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) catch { _ => "" }
+        .Text { data } => data.clone()
+        .Json { data } => data.clone()
+        .Empty => ""
+    }
+}
+
+test "llm host remote LAN /v1/llm/chat routing, headers, schema, priority, and response decoding" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(
+                .Post,
+                .Url { url: "http://192.168.86.125:8765/v1/llm/chat" },
+                200u16,
+                http.ClientHeaders.new(),
+                std.bytes.of_str("{\"content\":\"summary text\",\"model\":\"gemma4:12b\",\"provider\":\"LAN GPU\",\"prompt_tokens\":42,\"eval_tokens\":18,\"latency_ms\":312}"),
+            )
+            http.StubRoute.ok(
+                .Post,
+                .Url { url: "http://192.168.86.125:8765/v1/llm/chat-err" },
+                503u16,
+                http.ClientHeaders.new(),
+                std.bytes.of_str("worker busy"),
+            )
+        ]
+    }
+    let cfg = LlmHostConfig {
+        remote_enabled: true
+        remote_url: "192.168.86.125:8765/"
+        remote_bearer: "lan-secret-token"
+        remote_client_id: "towncrier-blood-test"
+        ollama_enabled: true
+        ollama_url: "http://127.0.0.1:11434"
+    }
+    let req = tc_proto.LLMChatRequest {
+        model: "ignored-by-remote"
+        messages: [
+            tc_proto.LLMChatMessage { role: "system", content: "Be concise." }
+            tc_proto.LLMChatMessage { role: "user", content: "Summarize chat." }
+        ]
+        temperature: 0.25
+        has_temperature: true
+        num_ctx: 8192
+        think: true
+        format_json: true
+        format_schema_json: "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}"
+        priority: .Normal
+    }
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let .Ok(resp) = execute_plugin_llm_chat(cfg, req) else {
+            assert false
+            return
+        }
+        assert resp.content == "summary text"
+        assert resp.model == "gemma4:12b"
+        assert resp.provider == "LAN GPU"
+        assert resp.prompt_tokens == 42
+        assert resp.eval_tokens == 18
+        assert resp.latency_ms == 312
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "http://192.168.86.125:8765/v1/llm/chat"
+        assert sent[0].headers.get("Content-Type") == .Some("application/json")
+        assert sent[0].headers.get("Authorization") == .Some("Bearer lan-secret-token")
+        assert sent[0].headers.get("X-TownCrier-Client-Id") == .Some("towncrier-blood-test")
+        let body = stub_body_text(sent[0])
+        assert body.contains("\"priority\":\"normal\"")
+        assert body.contains("\"temperature\":0.25")
+        assert body.contains("\"num_ctx\":8192")
+        assert body.contains("\"think\":true")
+        assert body.contains("\"format_json\":true")
+        assert body.contains("\"format_schema\":{\"type\":\"object\"")
+        assert !body.contains("ignored-by-remote")
+    }
+
+    // Non-200 HTTP response surfaces status and body snippet cleanly
+    let err_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(
+                .Post,
+                .Url { url: "http://192.168.86.125:8765/v1/llm/chat" },
+                503u16,
+                http.ClientHeaders.new(),
+                std.bytes.of_str("worker busy"),
+            )
+        ]
+    }
+    provide { http.Client.Stub(move err_stub) } {
+        let r = execute_plugin_llm_chat(cfg, tc_proto.LLMChatRequest {
+            messages: [tc_proto.LLMChatMessage { role: "user", content: "hi" }]
+        })
+        assert r is .Err(msg) && msg.contains("503") && msg.contains("worker busy")
+    }
+}
+
+test "llm host ollama URL normalization, loopback check, num_ctx clamp, empty-think retry, and Bearer guard" {
+    assert resolve_ollama_native_chat_url("http://localhost:11434") == .Ok("http://localhost:11434/api/chat")
+    assert resolve_ollama_native_chat_url("http://localhost:11434/") == .Ok("http://localhost:11434/api/chat")
+    assert resolve_ollama_native_chat_url("http://localhost:11434/v1") == .Ok("http://localhost:11434/api/chat")
+    assert resolve_ollama_native_chat_url("http://localhost:11434/v1/chat/completions") == .Ok("http://localhost:11434/api/chat")
+    assert resolve_ollama_native_chat_url("https://llm.example.com/proxy/api/chat?v=1") == .Ok("https://llm.example.com/proxy/api/chat?v=1")
+    assert resolve_ollama_native_chat_url("  ") is .Err(_)
+    assert resolve_ollama_native_chat_url("ftp://localhost:11434") is .Err(_)
+    assert resolve_ollama_native_chat_url("http:///api/chat") is .Err(_)
+
+    assert is_loopback_http_host("http://localhost:11434/api/chat")
+    assert is_loopback_http_host("http://LOCALHOST:11434")
+    assert is_loopback_http_host("http://127.0.0.1:11434")
+    assert is_loopback_http_host("http://127.4.5.6:11434")
+    assert is_loopback_http_host("http://[::1]:11434/api/chat")
+    assert is_loopback_http_host("::1")
+    assert !is_loopback_http_host("http://192.168.86.15:11434")
+    assert !is_loopback_http_host("http://127.evil.com:11434")
+
+    assert clamp_llm_num_ctx(0) == 4096
+    assert clamp_llm_num_ctx(128) == 512
+    assert clamp_llm_num_ctx(99999) == 16384
+    assert clamp_llm_num_ctx(8192) == 8192
+
+    // Empty-think retry via http.Client.Stub verifies two POSTs: think:true then think:false
+    let retry_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(
+                .Post,
+                .Url { url: "http://127.0.0.1:11434/api/chat" },
+                200u16,
+                http.ClientHeaders.new(),
+                std.bytes.of_str("{\"message\":{\"content\":\"\",\"thinking\":\"still reasoning\"},\"done_reason\":\"length\"}"),
+            )
+        ]
+    }
+    let ollama_cfg = LlmHostConfig {
+        ollama_enabled: true
+        ollama_url: "http://127.0.0.1:11434/v1/chat/completions"
+        ollama_model: "gemma4:12b"
+        ollama_api_key: "loopback-ok-key"
+    }
+    provide { http.Client.Stub(move retry_stub) } {
+        let r = execute_plugin_llm_chat(ollama_cfg, tc_proto.LLMChatRequest {
+            messages: [tc_proto.LLMChatMessage { role: "user", content: "think hard" }]
+            num_ctx: 64
+            think: true
+        })
+        assert r is .Err(msg) && msg.contains("empty content")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].url == "http://127.0.0.1:11434/api/chat"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer loopback-ok-key")
+        let b0 = stub_body_text(sent[0])
+        let b1 = stub_body_text(sent[1])
+        assert b0.contains("\"num_ctx\":512") && b0.contains("\"think\":true") && b0.contains("\"temperature\":0.35")
+        assert b1.contains("\"think\":false")
+    }
+
+    // Empty-think retry succeeds on second attempt returning think:false answer
+    let attempt: u64 = 0u64
+    let req_think = tc_proto.LLMChatRequest {
+        messages: [tc_proto.LLMChatMessage { role: "user", content: "summarize" }]
+        num_ctx: 99999
+        think: true
+        format_json: true
+    }
+    let ok_retry = execute_ollama_with_sender("http://127.0.0.1:11434/api/chat", "gemma4:12b", "", req_think) { _u, b =>
+        attempt += 1u64
+        if (attempt == 1u64) {
+            assert b.contains("\"think\":true") && b.contains("\"num_ctx\":16384") && b.contains("\"format\":\"json\"")
+            .Ok((200u16, std.bytes.of_str("{\"message\":{\"content\":\"\",\"thinking\":\"hmm\"},\"done_reason\":\"length\"}")))
+        } else {
+            assert b.contains("\"think\":false")
+            .Ok((200u16, std.bytes.of_str("{\"message\":{\"content\":\"{\\\"ok\\\":true}\"},\"prompt_eval_count\":12,\"eval_count\":6}")))
+        }
+    }
+    let .Ok(rr) = ok_retry else {
+        assert false
+        return
+    }
+    assert attempt == 2u64
+    assert rr.content == "{\"ok\":true}"
+    assert rr.model == "gemma4:12b"
+    assert rr.provider == "Ollama (gemma4:12b)"
+    assert rr.prompt_tokens == 12 && rr.eval_tokens == 6
+
+    // Refuse sending Bearer token over non-loopback insecure http:// URL
+    let insecure_cfg = LlmHostConfig {
+        ollama_enabled: true
+        ollama_url: "http://192.168.86.15:11434"
+        ollama_model: "gemma4:12b"
+        ollama_api_key: "secret-key"
+    }
+    provide { http.Client.Stub(.empty()) } {
+        let r = execute_plugin_llm_chat(insecure_cfg, tc_proto.LLMChatRequest {
+            messages: [tc_proto.LLMChatMessage { role: "user", content: "hi" }]
+        })
+        assert r is .Err(msg) && msg.contains("non-loopback")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "llm host returns clean error when neither remote nor Ollama is configured" {
+    provide { http.Client.Stub(.empty()) } {
+        let r = execute_plugin_llm_chat(LlmHostConfig {}, tc_proto.LLMChatRequest {
+            messages: [tc_proto.LLMChatMessage { role: "user", content: "hi" }]
+        })
+        assert r is .Err(msg) && msg.contains("no remote LLM worker enabled")
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let empty_msg = execute_plugin_llm_chat(LlmHostConfig {}, tc_proto.LLMChatRequest {})
+        assert empty_msg is .Err(msg) && msg.contains("at least one message")
+    }
+}

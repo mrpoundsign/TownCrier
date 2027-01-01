@@ -853,13 +853,18 @@ pub fn NativeEventDb.compact_historical_stt(mut ndb: NativeEventDb, dry_run: boo
     tc_sqlite3.compact_historical_stt(ndb.conn, dry_run) catch { _ => tc_eventlog.SttCompactResult {} }
 }
 
-pub fn NativeEventDb.query_logs_filtered(ndb: NativeEventDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64) needs { tc_sqlite3.Sqlite3Sys } {
-    let qr = tc_sqlite3.query_events(ndb.conn, f) catch { _ => return ([], 0) }
+pub fn NativeEventDb.query_logs_filtered_full(ndb: NativeEventDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64, tc_eventlog.AlertSummary) needs { tc_sqlite3.Sqlite3Sys } {
+    let qr = tc_sqlite3.query_events(ndb.conn, f) catch { _ => return ([], 0, tc_eventlog.AlertSummary {}) }
     let out: Vec<FeedEntry> = []
     for rec in qr.entries {
         out.push(event_record_to_feed_entry(rec))
     }
-    (out, qr.total_count)
+    (out, qr.total_count, qr.summary)
+}
+
+pub fn NativeEventDb.query_logs_filtered(ndb: NativeEventDb, f: tc_eventlog.QueryFilter) -> (Vec<FeedEntry>, i64) needs { tc_sqlite3.Sqlite3Sys } {
+    let (rows, total, _sum) = ndb.query_logs_filtered_full(f)
+    (rows, total)
 }
 
 pub fn NativeEventDb.query_logs_page(

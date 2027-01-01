@@ -264,10 +264,9 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                             tc_kit.btn(mut v, "aq", q_lbl, .Ghost, .Some(.Layers), false, .ToggleActionQueue(ai))
                             v.space()
                             tc_kit.toggle(mut v, "aen", "Enabled", a.enabled, .ToggleActionEnabled(ai))
-                            tc_kit.btn(mut v, "dryrun", "Dry Run", .Secondary, .Some(.Play), false, .RunBotDryRun)
-                            tc_kit.btn(mut v, "runlive", "Run Live", .Primary, .Some(.Bolt), false, .RunBotLive)
+                            tc_kit.btn(mut v, "testrun", "Test Run", .Primary, .Some(.Play), false, .RunBotTest)
                             if (s.bot_test_result is .Some(_)) {
-                                tc_kit.btn(mut v, "view_trace", "View Trace", .Secondary, .Some(.FileText), false, .RunBotDryRun)
+                                tc_kit.btn(mut v, "view_trace", "View Trace", .Secondary, .Some(.FileText), false, .OpenBotTestModal)
                             }
                             tc_kit.btn(mut v, "delact", "", .Ghost, .Some(.Trash), false, .RequestDeleteAction)
                         }
@@ -328,11 +327,11 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                             tc_kit.badge(mut v, "tr_vc", "${tr.var_changes.len()} vars", tc_kit.green_bg(), tc_kit.green_bright(), .Some(tc_kit.green_border()), true)
                                         }
                                         v.space()
-                                        tc_kit.btn(mut v, "tr_open", "View Trace", .Secondary, .Some(.FileText), false, .RunBotDryRun)
+                                        tc_kit.btn(mut v, "tr_open", "View Trace", .Secondary, .Some(.FileText), false, .OpenBotTestModal)
                                     }
                                 }
                                 if (s.bot_trace.len() == 0u64) {
-                                    v.text("tr_e", "Click Dry Run or Run Live to inspect step execution.", muted_st)
+                                    v.text("tr_e", "Click Test Run to execute this action and inspect step execution.", muted_st)
                                 }
                                 for ti in 0..s.bot_trace.len() {
                                     v.text("tr_${ti}", s.bot_trace[ti], accent_st)
@@ -494,6 +493,9 @@ pub fn draw_bot_studio(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                                 v.row("tr", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
                                     v.text("tn", tm.name, body_st)
                                     tc_kit.badge(mut v, "ti", "Every ${tm.interval_sec}s · ${tm.action_id}", tc_kit.inset(), tc_kit.muted(), .Some(tc_kit.border()), true)
+                                    if (tm.live_only) {
+                                        tc_kit.badge(mut v, "tlo", "Live Only", tc_kit.sky_tint(), tc_kit.sky(), .Some(tc_kit.sky_deep()), true)
+                                    }
                                     v.text("tf", "${tm.ticks} fires", tc_kit.st_mono_muted(mut v))
                                     v.space()
                                     tc_kit.toggle(mut v, "ten", "Enabled", tm.enabled, .ToggleTimer(i))
